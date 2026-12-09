@@ -30,10 +30,11 @@ double median_of(std::array<double, 5> v) {
 PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::BytesCallback on_dev_bytes,
                            PagePool::BytesCallback on_host_bytes, bool register_audit)
     : dev_pool_(/*host=*/false, device, std::numeric_limits<size_t>::max(), std::move(on_dev_bytes)),
-      host_pool_(/*host=*/true, dev_pool_.device(), std::numeric_limits<size_t>::max(), std::move(on_host_bytes)),
+      host_pool_(/*host=*/true, dev_pool_.device(), std::numeric_limits<size_t>::max(), on_host_bytes),
       table_(dev_pool_, host_pool_, register_audit),
       executor_(table_),
       active_classes_mask_(active_classes_mask) {
+  if (on_host_bytes) executor_.set_stage_bytes_callback(std::move(on_host_bytes));
   probe_vmm_cost();
 }
 
@@ -258,6 +259,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
                                   "' declares keep=resident with resident=0");
     }
+    if (fo.keep == FLYX_RES_KEEP_HOST_READ && fo.host_pageable != 0) {
+      throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
+                                  "' declares keep=host_read with host_pageable=1 (host_read requires pinned memory)");
+    }
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
     if (!seen_keys.insert(key).second) {
       throw std::invalid_argument("paged PagedRuntime::load_plan: duplicate object key in plan");
@@ -312,6 +317,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       d.key = key;
       d.slices = std::max<int>(fo.slices, 1);
       d.persistent = fo.persistent != 0;
+      d.host_pageable = fo.host_pageable != 0;
       d.bytes = size_t(fo.bytes);
       d.va_bytes = size_t(std::max(fo.max_bytes, fo.bytes));
       tid = table_.add_object(d);
@@ -319,6 +325,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     } else {
       tid = it->second;
       table_.set_logical_bytes(tid, size_t(fo.bytes));
+      if (plan->phase == 2u || fo.keep != FLYX_RES_KEEP_RESIDENT) {
+        table_.set_host_pageable(tid, fo.host_pageable != 0);
+      }
     }
     tid_keep[tid] = fo.keep;
     if (fo.id >= 0 && uint32_t(fo.id) < next_manifest_to_table.size()) {
@@ -552,14 +561,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         }
       }
     }
-    // The pinned staging ring ((pull_ahead + 1) slots of the largest staged piece) is live for the whole pass
-    // alongside the write-back backing, so it adds to both the prewarm target and the cap check.
-    size_t max_stage_piece = 0;
-    for (const auto& p : next_lists.stage_before_first) max_stage_piece = std::max(max_stage_piece, p.bytes);
-    for (const auto& st : next_lists.steps)
-      for (const auto& p : st.stage) max_stage_piece = std::max(max_stage_piece, p.bytes);
-    const size_t stage_ring_bytes = max_stage_piece > 0 ? size_t(pull_ahead + 1) * max_stage_piece : 0;
-    host_prewarm_bytes = host_peak + stage_ring_bytes;
+    // The pinned staging ring (StepExecutor allocates directly via cudaHostAlloc, so it adds to the cap check
+    // without prewarming host_pool_ to avoid double-reserving pinned RAM).
+    const size_t stage_ring_bytes = compute_stage_ring_bytes(next_lists);
+    host_prewarm_bytes = host_peak;
+    const size_t host_total_need = host_peak + stage_ring_bytes;
     const size_t dev_cap = dev_pool_.cap_bytes();
     if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +
@@ -570,14 +576,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
                               "plan's live bytes at the peak step");
     }
     const size_t host_cap = host_pool_.cap_bytes();
-    if (host_cap < std::numeric_limits<size_t>::max() && host_prewarm_bytes > host_cap) {
+    if (host_cap < std::numeric_limits<size_t>::max() && host_total_need > host_cap) {
       const int step = host_exceed_step >= 0 ? host_exceed_step : int(next_lists.steps.size()) - 1;
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated pinned-host peak (" +
-                              std::to_string(host_prewarm_bytes) + " B at step " + std::to_string(step) +
-                              ") exceeds host pool cap (" + std::to_string(host_cap) + " B) by " +
-                              std::to_string(host_prewarm_bytes - host_cap) +
-                              " B; the cap is the pinned-RAM budget for write-back backing, so raise it or shrink "
-                              "the plan's write-back footprint");
+                              std::to_string(host_total_need) + " B at step " + std::to_string(step) +
+                              ", stage_ring=" + std::to_string(stage_ring_bytes) +
+                              " B) exceeds host pool cap (" + std::to_string(host_cap) + " B) by " +
+                              std::to_string(host_total_need - host_cap) +
+                              " B; the cap is the pinned-RAM budget for write-back backing and staging, so raise it "
+                              "or shrink the plan's pinned footprint");
     }
   }
 

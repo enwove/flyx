@@ -169,7 +169,8 @@ PagedPassScope::~PagedPassScope() {
     }
 
     if (m_->verbose && m_->paged) {
-      const auto& ev = m_->paged->executor().stats().vmm;
+      const auto& es = m_->paged->executor().stats();
+      const auto& ev = es.vmm;
       const uint64_t maps = (ev.map_calls - start_exec_vmm_.map_calls) + direct_vmm_.map_calls;
       const uint64_t unmaps = (ev.unmap_calls - start_exec_vmm_.unmap_calls) + direct_vmm_.unmap_calls;
       const uint64_t acc = (ev.access_calls - start_exec_vmm_.access_calls) + direct_vmm_.access_calls;
@@ -184,14 +185,21 @@ PagedPassScope::~PagedPassScope() {
         std::fprintf(stderr,
                      "flyx-cuda: paged pass (%s): steps=%zu maps=%llu (%llu g, %.3f ms) unmaps=%llu (%llu g, %.3f ms) "
                      "access=%llu (%.3f ms) creates=%llu (%.3f ms) total_vmm=%.3f ms pass_peak_ws=%.1f MiB "
-                     "arena=%.1f MiB pass_peak_lent=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB\n",
+                     "arena=%.1f MiB pass_peak_lent=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB "
+                     "stage_ops=%llu stage=%.2f MiB stage_ms=%.3f ms stage_bw=%.2f GB/s stage_wait_ms=%.3f ms "
+                     "pinned=%.1f MiB pinned_weights=%.1f MiB pageable_weights=%.1f MiB\n",
                      plan_active_ ? "manifest" : "direct", cursor_, (unsigned long long)maps, (unsigned long long)m_g,
                      map_ms, (unsigned long long)unmaps, (unsigned long long)u_g, unmap_ms, (unsigned long long)acc,
                      acc_ms, (unsigned long long)creates, create_ms, map_ms + unmap_ms + acc_ms + create_ms,
                      double(pass_peak_ws_bytes_) / double(1 << 20),
                      double(m_->paged->stream_arena_mapped_bytes()) / double(1 << 20),
                      double(pass_peak_lent_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
-                     double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20));
+                     double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20),
+                     (unsigned long long)es.stage_ops, double(es.stage_bytes) / double(1 << 20), es.stage_ms,
+                     es.stage_ms > 0.0 ? (double(es.stage_bytes) / (es.stage_ms * 1e6)) : 0.0, es.stage_wait_ms,
+                     double(m_->pinned_bytes.load(std::memory_order_relaxed)) / double(1 << 20),
+                     double(m_->pinned_weight_bytes.load(std::memory_order_relaxed)) / double(1 << 20),
+                     double(m_->pageable_weight_bytes.load(std::memory_order_relaxed)) / double(1 << 20));
       }
     }
   } catch (...) {

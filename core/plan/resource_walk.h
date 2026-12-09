@@ -40,6 +40,8 @@ struct WalkPlan {
   int pull_ahead = 1;                          // how many steps ahead to issue H2D pulls (>= 1)
   std::vector<uint8_t> host_pageable;          // per object id (empty: all pinned): host copy lives in pageable RAM,
                                                // staged into the pinned ring before its pull (one CPU copy thread)
+  std::vector<uint8_t> host_file_backed;       // per object id (empty: private RAM): host copy maps file bytes verbatim,
+                                               // allocating zero private pageable RAM (still counts in pageable_bytes)
   int stage_ahead = 0;                         // steps before the pull issue to stage pageable pieces (0 = pull_ahead)
 };
 
@@ -132,8 +134,9 @@ struct WalkResult {
   std::vector<Piece> pull_before_first;  // the first step's pieces: nothing runs before them
   std::vector<Piece> stage_before_first;  // pageable pieces to stage before the first pull (same timing as pull_before_first)
   double stage_ms_total = 0.0;
-  uint64_t stage_ring_bytes = 0;  // (pull_ahead + 1) pinned staging slots of the largest staged piece; in the pinned peak
-  uint64_t pageable_bytes = 0;    // whole-object bytes whose host copies live in pageable RAM (against RAM, not the pinned cap)
+  uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
+  uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
+  uint64_t private_pageable_bytes = 0;  // pageable host bytes backed by private allocations (not file mapping; checked vs RAM)
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;

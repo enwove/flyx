@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
@@ -1541,6 +1542,7 @@ class Engine {
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
+  std::unordered_set<uint64_t> session_pinned_keys_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
   int active_resource_phase_ = -1;

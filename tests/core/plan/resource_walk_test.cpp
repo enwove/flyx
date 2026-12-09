@@ -558,11 +558,42 @@ int main() {
           "second pageable pull is staged at step 0 (pull_step 3 - stage_ahead 3)");
     check(r.stage_ms_total > 0.39 && r.stage_ms_total < 0.41, "stage time priced at the measured bandwidth");
     check(r.pageable_bytes == 200, "pageable whole-object bytes counted against RAM");
+    check(r.private_pageable_bytes == 200, "private pageable bytes match pageable_bytes by default");
     check(r.stage_ring_bytes == 3 * 200, "staging ring is (pull_ahead+1) slots of the largest staged piece");
     check(r.host_peak_bytes == 100 + 600, "pinned peak is persistent KV plus the staging ring, not the pageable object");
     check(r.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 0 &&
               r.host_peak_by_kind[size_t(ObjectKind::staging)] == 600,
           "pinned peak by kind: ring under staging, pageable weights excluded");
+    wp.host_file_backed.assign(m.objects.size(), 0);
+    wp.host_file_backed[size_t(w)] = 1;
+    const auto r_fb = plan::walk(m, wp, o);
+    check(r_fb.valid && r_fb.pageable_bytes == 200 && r_fb.private_pageable_bytes == 0,
+          "file-backed pageable object counts 0 private pageable bytes while retaining logical pageable_bytes");
+  }
+  {
+    // Multi-piece stage_ahead=2 walk: 3 consecutive steps share stage_ahead=2, pull_ahead=1, multiple pieces/step;
+    // compute_stage_ring_bytes sizes stage_ring_bytes for all simultaneously live pieces across steps (not just (pull_ahead+1)*max_piece).
+    ResourceManifest m;
+    const size_t piece_bytes = 512;
+    std::vector<int> w_ids;
+    for (int s = 0; s < 5; ++s) {
+      w_ids.push_back(add(m, ("w" + std::to_string(s) + "_a").c_str(), ObjectKind::dense_weights, OwnerKind::layer, s, piece_bytes));
+      w_ids.push_back(add(m, ("w" + std::to_string(s) + "_b").c_str(), ObjectKind::expert_group, OwnerKind::layer, s, piece_bytes));
+    }
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    for (int s = 0; s < 5; ++s) {
+      m.steps.push_back(step("s", s, {rd(w_ids[size_t(s * 2)], piece_bytes), rd(w_ids[size_t(s * 2 + 1)], piece_bytes)}));
+    }
+    plan::WalkPlan wp = plan::floor_plan(m);
+    wp.host_pageable.assign(m.objects.size(), 1);
+    wp.pull_ahead = 1;
+    wp.stage_ahead = 2;
+    const auto r = plan::walk(m, wp);
+    check(r.valid, "multi-piece stage_ahead=2 walk is valid");
+    // L0+L1 staged before first (4 pieces = 2048 B), L2 staged at step 0 before L0 pull completes (6 pieces = 3072 B).
+    check(r.stage_ring_bytes >= 6 * piece_bytes,
+          "multi-piece stage_ahead=2 staging ring holds peak live pieces across 3 in-flight layers (" +
+              std::to_string(r.stage_ring_bytes) + ")");
   }
   return test::finish("resource_walk_test");
 }

@@ -309,15 +309,36 @@ void fit_refusals_name_the_peak() {
             contains(err, "shortfall 1 bytes"),
         "the pinned refusal names need, budget and shortfall: " + err);
   check(plan::check_hand_plan_fit(wr, m, 0, 0, &err), "a 0 budget is unchecked");
-  {  // Pageable copies count against available RAM, not the pinned cap (fabricated walk result).
+  {  // Only private pageable copies count against available RAM, not file-backed bytes or the pinned cap.
     plan::WalkResult pw = wr;
     pw.pageable_bytes = 500;
-    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 500), "pageable bytes exactly at the RAM budget fit");
+    pw.private_pageable_bytes = 500;
+    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 500), "private pageable bytes exactly at the RAM budget fit");
     check(!plan::check_hand_plan_fit(pw, m, 220, 300, &err, 499), "one byte over the RAM budget refuses");
-    check(contains(err, "pageable") && contains(err, "500 bytes") && contains(err, "499 bytes") &&
+    check(contains(err, "private pageable") && contains(err, "500 bytes") && contains(err, "499 bytes") &&
               contains(err, "shortfall 1 bytes"),
-          "the RAM refusal names pageable bytes, available RAM and shortfall: " + err);
+          "the RAM refusal names private pageable bytes, available RAM and shortfall: " + err);
     check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 0), "a 0 RAM budget is unchecked");
+    pw.private_pageable_bytes = 0;
+    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 100),
+          "file-backed pageable bytes (private_pageable_bytes == 0) fit inside small RAM budget");
+  }
+  {  // Pinned session union forces decode host_read keys pinned across prefill and refuses host_read+pageable rules.
+    plan::HandPlan hp;
+    hp.rules.push_back({ObjectKind::dense_weights, Keep::streamed, false, 0, true, plan::HostTier::pageable, true, {0}});
+    plan::WalkPlan wp;
+    check(plan::build_hand_plan_walk(hp, m, &wp, &err), "valid pageable rule builds (" + err + ")");
+    const uint64_t l0_key = m.objects[0].key ? m.objects[0].key
+                                             : interfaces::default_object_key(m.objects[0].kind, m.objects[0].owner, m.objects[0].part);
+    std::unordered_set<uint64_t> pinned_union{l0_key};
+    plan::apply_pinned_object_keys(m, pinned_union, &wp);
+    check(wp.host_pageable[0] == 0, "apply_pinned_object_keys forces decode host_read object to pinned");
+
+    plan::HandPlan bad_hp;
+    bad_hp.rules.push_back({ObjectKind::dense_weights, Keep::host_read, false, 0, true, plan::HostTier::pageable});
+    plan::WalkPlan bad_wp;
+    check(!plan::build_hand_plan_walk(bad_hp, m, &bad_wp, &err),
+          "host_read paired with host=pageable refuses in build_hand_plan_walk");
   }
 }
 
@@ -491,11 +512,32 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         popt.stage_bw_bytes_per_ms = 27700000.0;  // measured one-thread pageable->pinned bandwidth (home)
         const auto pwr = plan::walk(m, pwp, popt);
         check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
-        std::printf("hand_plan_test inkling2(real model) ring-2-pageable: device peak %llu B (step %d), pinned host "
-                    "peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.1f ms\n",
+        std::printf("hand_plan_test inkling2(real model) ring-2-pageable (all pageable): device peak %llu B (step %d), "
+                    "pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, private_pageable %llu B, "
+                    "stage %.1f ms\n",
                     (unsigned long long)pwr.peak_bytes, pwr.peak_step, (unsigned long long)pwr.host_peak_bytes,
                     pwr.host_peak_step, (unsigned long long)pwr.stage_ring_bytes,
-                    (unsigned long long)pwr.pageable_bytes, pwr.stage_ms_total);
+                    (unsigned long long)pwr.pageable_bytes, (unsigned long long)pwr.private_pageable_bytes,
+                    pwr.stage_ms_total);
+        // Also simulate default decode host_read union (embed + L20-23 parts 3..15 pinned) to show session pinned peak.
+        std::unordered_set<uint64_t> dec_pinned;
+        for (const auto& o : m.objects) {
+          if (o.kind == ObjectKind::embed_weights ||
+              (o.kind == ObjectKind::expert_group && o.owner.index >= 20 && o.expert_first >= 24)) {
+            dec_pinned.insert(o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part));
+          }
+        }
+        plan::WalkPlan uwp = pwp;
+        plan::apply_pinned_object_keys(m, dec_pinned, &uwp);
+        const auto uwr = plan::walk(m, uwp, popt);
+        check(uwr.valid, "pageable ring-2 session-union walk is valid on the real manifest");
+        std::printf("hand_plan_test inkling2(real model) ring-2-pageable (session pinned union): device peak %llu B (step %d), "
+                    "pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, private_pageable %llu B, "
+                    "stage %.1f ms\n",
+                    (unsigned long long)uwr.peak_bytes, uwr.peak_step, (unsigned long long)uwr.host_peak_bytes,
+                    uwr.host_peak_step, (unsigned long long)uwr.stage_ring_bytes,
+                    (unsigned long long)uwr.pageable_bytes, (unsigned long long)uwr.private_pageable_bytes,
+                    uwr.stage_ms_total);
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable: pinned peak by kind dense=%llu experts=%llu "
                     "embed=%llu head=%llu kv=%llu rows=%llu staging=%llu\n",
                     (unsigned long long)pwr.host_peak_by_kind[size_t(ObjectKind::dense_weights)],

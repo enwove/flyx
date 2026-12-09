@@ -13,6 +13,7 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 
 #include <cuda_runtime.h>
 
@@ -1714,6 +1715,7 @@ void test_mask_gates_resident_collection() {
 
     auto dropped = flat;
     dropped.objects[0].resident = 0;
+    dropped.objects[0].keep = FLYX_RES_KEEP_STREAMED;
     rt.set_active_classes_mask(0);
     rt.load_plan(dropped.c_plan());
     EXPECT(rt.resident_pieces().size() == 1);  // inactive class: pin carried, not retired under it
@@ -1831,6 +1833,107 @@ void test_pageable_stage_pull() {
 
   std::free(ha);
   std::free(hb);
+}
+
+// Pageable tier: multi-piece stage_ahead=2 across multiple steps (simulating layer_by_layer with 4 pieces/layer)
+// sizes the contiguous pinned staging ring to avoid overwriting still-unpulled pieces and rejects host_read + host_pageable=1.
+void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/true);
+  const size_t g = rt.device_pool().granule();
+  const size_t piece_bytes = 4096;
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  std::vector<int> w_ids;
+  for (int l = 0; l < 5; ++l) {
+    for (int part = 0; part < 4; ++part) {
+      ResourceObject o;
+      o.name = "L" + std::to_string(l) + "_p" + std::to_string(part);
+      o.kind = part == 0 ? ObjectKind::dense_weights : ObjectKind::expert_group;
+      o.owner = {OwnerKind::layer, l};
+      o.part = part;
+      o.bytes = piece_bytes;
+      w_ids.push_back(m.add_object(o));
+    }
+  }
+  for (int l = 0; l < 5; ++l) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(l);
+    st.visit = l;
+    st.physical_layer = l;
+    for (int part = 0; part < 4; ++part) {
+      st.uses.push_back({w_ids[size_t(l * 4 + part)], 0, piece_bytes, Access::read, 0, 0, 0, 0});
+    }
+    m.steps.push_back(std::move(st));
+  }
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.host_pageable.assign(m.objects.size(), 1);
+  wp.pull_ahead = 1;
+  wp.stage_ahead = 2;
+  const auto wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  const auto arena_plan = flyx::plan::plan_stream_arena(m, wp, wr);
+  EXPECT(arena_plan.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = 1;
+  req.pass_rows = 1;
+  auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &arena_plan);
+  flat.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat.c_plan());
+  flat.mutable_c_plan()->phase = 0u;
+  rt.load_plan(flat.c_plan());
+
+  std::vector<uint8_t*> pageable_bufs;
+  for (int i = 0; i < int(m.objects.size()); ++i) {
+    uint8_t* buf = static_cast<uint8_t*>(std::malloc(piece_bytes));
+    EXPECT(buf != nullptr);
+    const uint32_t tag = 0x55000000u + uint32_t(i) * 16u;
+    for (size_t off = 0; off < piece_bytes; off += 4) {
+      const uint32_t val = tag + uint32_t(off / 4);
+      std::memcpy(buf + off, &val, 4);
+    }
+    const int tid = rt.find_object_by_key(m.objects[size_t(i)].key);
+    EXPECT(tid >= 0);
+    EXPECT(rt.objects().get(tid).host_pageable == true);
+    rt.objects().bind_external_host(tid, buf, true, piece_bytes);
+    pageable_bufs.push_back(buf);
+  }
+
+  CudaStream compute;
+  compute.create();
+  rt.executor().start_pass(rt.lists(), compute);
+  for (int l = 0; l < 5; ++l) {
+    rt.executor().begin_step(size_t(l));
+    for (int part = 0; part < 4; ++part) {
+      const int id = l * 4 + part;
+      const int tid = rt.find_object_by_key(m.objects[size_t(id)].key);
+      const uint8_t* dptr = rt.objects().current_device_ptr(tid);
+      const uint32_t want = 0x55000000u + uint32_t(id) * 16u;
+      EXPECT(read_device_u32(dptr) == want);
+      EXPECT(read_device_u32(dptr + piece_bytes - 4) == want + uint32_t(piece_bytes / 4 - 1));
+    }
+    rt.executor().end_step(size_t(l));
+  }
+  rt.executor().finish_pass();
+  EXPECT(rt.executor().stats().stage_ops == 20);
+  EXPECT(rt.executor().stats().stage_bytes == 20 * piece_bytes);
+  for (uint8_t* buf : pageable_bufs) std::free(buf);
+
+  // Verify load_plan rejects FLYX_RES_KEEP_HOST_READ with host_pageable=1.
+  bool threw_host_read_pageable = false;
+  try {
+    flat.objects[0].keep = FLYX_RES_KEEP_HOST_READ;
+    flat.objects[0].host_pageable = 1;
+    flat.mutable_c_plan()->phase = 1u;
+    rt.load_plan(flat.c_plan());
+  } catch (const std::invalid_argument&) {
+    threw_host_read_pageable = true;
+  }
+  EXPECT(threw_host_read_pageable);
+  (void)g;
 }
 
 // Streaming arena Case A1: mapped once at load_plan, never unmapped during a pass, grows only at a larger publish,
@@ -3107,41 +3210,50 @@ int main() {
     std::printf("paged_test: no CUDA device, skipping\n");
     return 77;
   }
-  test_page_pool_edge_cases();
-  test_delta_remap_and_shrink_preservation();
-  test_pull_without_host_copy_throws();
-  test_nonzero_offsets_slices_and_partial_writeback();
-  test_async_overlap_untimed_and_deferred_timing();
-  test_release_pull_overlap_rejected();
-  test_error_injection_and_state_machine();
-  test_unmap_without_pinned_destination();
-  test_paged_runtime_walk_integration_and_stats_parity();
-  test_audit_enabled_lifecycle();
-  test_resident_objects_pinned_at_load();
-  test_abort_pass_releases_acquisitions();
-  test_dirty_tracking_and_persistent_guard();
-  test_external_host_length_checked();
-  test_map_mode_exclusivity();
-  test_prewarm_refuses_over_cap_plan();
-  test_pull_ahead_ring();
-  test_finish_pass_refuses_unreleased_acquisitions();
-  test_pull_clears_dirty_on_completion();
-  test_pull_ahead_bounds();
-  test_resident_resize_preserves_contents();
-  test_pin_failure_leaves_old_plan_live();
-  test_mask_gates_resident_collection();
-  test_external_length_required();
-  test_pageable_stage_pull();
-  test_stream_arena_zero_vmm_and_grow_at_publish();
-  test_stream_arena_coalesced_expert_copies();
-  test_stream_arena_looped_offset_reuse_and_wb_hazard();
-  test_decode_plan_streamed_refused();
-  test_expert_range_and_disjoint_pin_peak();
-  test_stream_arena_mixed_resident_streamed_and_decode_retire();
-  test_stream_arena_rebind_kv_and_weights_end_to_end();
-  test_stream_arena_overlap_guard();
-  test_stream_arena_rebind_row_pointers_and_restore();
-  test_stream_arena_row_multislice_and_host_release_sync();
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  try {
+#define RUN_T(fn) do { std::printf("  [run] %s\n", #fn); fn(); } while (0)
+  RUN_T(test_page_pool_edge_cases);
+  RUN_T(test_delta_remap_and_shrink_preservation);
+  RUN_T(test_pull_without_host_copy_throws);
+  RUN_T(test_nonzero_offsets_slices_and_partial_writeback);
+  RUN_T(test_async_overlap_untimed_and_deferred_timing);
+  RUN_T(test_release_pull_overlap_rejected);
+  RUN_T(test_error_injection_and_state_machine);
+  RUN_T(test_unmap_without_pinned_destination);
+  RUN_T(test_paged_runtime_walk_integration_and_stats_parity);
+  RUN_T(test_audit_enabled_lifecycle);
+  RUN_T(test_resident_objects_pinned_at_load);
+  RUN_T(test_abort_pass_releases_acquisitions);
+  RUN_T(test_dirty_tracking_and_persistent_guard);
+  RUN_T(test_external_host_length_checked);
+  RUN_T(test_map_mode_exclusivity);
+  RUN_T(test_prewarm_refuses_over_cap_plan);
+  RUN_T(test_pull_ahead_ring);
+  RUN_T(test_finish_pass_refuses_unreleased_acquisitions);
+  RUN_T(test_pull_clears_dirty_on_completion);
+  RUN_T(test_pull_ahead_bounds);
+  RUN_T(test_resident_resize_preserves_contents);
+  RUN_T(test_pin_failure_leaves_old_plan_live);
+  RUN_T(test_mask_gates_resident_collection);
+  RUN_T(test_external_length_required);
+  RUN_T(test_pageable_stage_pull);
+  RUN_T(test_pageable_multi_piece_stage_ahead2_and_tier_validation);
+  RUN_T(test_stream_arena_zero_vmm_and_grow_at_publish);
+  RUN_T(test_stream_arena_coalesced_expert_copies);
+  RUN_T(test_stream_arena_looped_offset_reuse_and_wb_hazard);
+  RUN_T(test_decode_plan_streamed_refused);
+  RUN_T(test_expert_range_and_disjoint_pin_peak);
+  RUN_T(test_stream_arena_mixed_resident_streamed_and_decode_retire);
+  RUN_T(test_stream_arena_rebind_kv_and_weights_end_to_end);
+  RUN_T(test_stream_arena_overlap_guard);
+  RUN_T(test_stream_arena_rebind_row_pointers_and_restore);
+  RUN_T(test_stream_arena_row_multislice_and_host_release_sync);
+#undef RUN_T
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "paged_test: uncaught exception: %s\n", e.what());
+    return 2;
+  }
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

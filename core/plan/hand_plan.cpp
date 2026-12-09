@@ -409,10 +409,23 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
       return fail(err, "hand plan leaves graph object '" + o.name + "' (id " + std::to_string(o.id) + ") " +
                            keep_name(wp.keep[size_t(o.id)]) +
                            ", but a CUDA graph exists only on the device: a rule must keep it resident");
+    if (wp.keep[size_t(o.id)] == Keep::host_read && !wp.host_pageable.empty() && wp.host_pageable[size_t(o.id)] != 0)
+      return fail(err, "hand plan places '" + o.name + "' (id " + std::to_string(o.id) +
+                           ") at host_read with host=pageable, but host_read requires pinned, GPU-accessible memory");
   }
 
   *out = std::move(wp);
   return true;
+}
+
+void apply_pinned_object_keys(const ResourceManifest& manifest, const std::unordered_set<uint64_t>& pinned_keys,
+                              WalkPlan* wp) {
+  if (!wp || wp->host_pageable.empty() || pinned_keys.empty()) return;
+  for (const auto& o : manifest.objects) {
+    if (size_t(o.id) >= wp->host_pageable.size()) continue;
+    const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+    if (pinned_keys.count(k) > 0) wp->host_pageable[size_t(o.id)] = 0;
+  }
 }
 
 ManifestRequest hand_plan_request(const HandPlan& plan, const ManifestRequest& base) {
@@ -456,10 +469,10 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +
                          fmt_bytes(wr.host_peak_bytes) + ", budget " + fmt_bytes(pinned_budget_bytes) +
                          ", shortfall " + fmt_bytes(wr.host_peak_bytes - pinned_budget_bytes));
-  if (ram_budget_bytes > 0 && wr.pageable_bytes > ram_budget_bytes)
-    return fail(err, "hand plan does not fit available RAM for its pageable host copies: pageable bytes " +
-                         fmt_bytes(wr.pageable_bytes) + ", available " + fmt_bytes(ram_budget_bytes) +
-                         ", shortfall " + fmt_bytes(wr.pageable_bytes - ram_budget_bytes));
+  if (ram_budget_bytes > 0 && wr.private_pageable_bytes > ram_budget_bytes)
+    return fail(err, "hand plan does not fit available RAM for its private pageable host copies: private pageable bytes " +
+                         fmt_bytes(wr.private_pageable_bytes) + ", available " + fmt_bytes(ram_budget_bytes) +
+                         ", shortfall " + fmt_bytes(wr.private_pageable_bytes - ram_budget_bytes));
   return true;
 }
 

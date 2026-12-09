@@ -47,6 +47,162 @@ uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
   return (bytes + gran - 1) / gran;
 }
 
+// Simulate the contiguous pinned staging ring FIFO and cursor wrap across a walk to size stage_ring_bytes without
+// slot overwrites or mid-pass wrap stalls. Matches StepExecutor's slot reuse schedule: slot s completes before
+// step s's next stage (s >= 0, slot_for(s) reclaims slot_for(s - ring_slots)).
+uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t max_stage_piece_bytes) {
+  if (max_stage_piece_bytes == 0) return 0;
+  const uint64_t align = max_stage_piece_bytes >= 256 ? 256 : 1;
+  auto align_up = [&](uint64_t v) -> uint64_t { return align == 1 ? v : ((v + align - 1) & ~(align - 1)); };
+
+  const int ring_slots = std::max(1, pull_ahead) + 1;
+  auto slot_for = [&](int64_t issuer) -> int {
+    int64_t s = issuer % ring_slots;
+    return int(s < 0 ? s + ring_slots : s);
+  };
+
+  enum class OpKind : uint8_t { alloc, tag, reclaim };
+  struct Op {
+    OpKind kind;
+    int id = 0;
+    uint64_t len = 0;
+    int slot = -1;
+  };
+  struct PendingStage {
+    int object;
+    int slice;
+    uint64_t offset;
+    uint64_t bytes;
+    int alloc_id;
+  };
+
+  std::vector<Op> ops;
+  std::deque<PendingStage> pending;
+  std::vector<uint64_t> alloc_len;
+  std::vector<int> alloc_slot;
+  std::vector<uint8_t> alloc_released;
+
+  uint64_t live_now = 0;
+  uint64_t peak_live = 0;
+  size_t front_idx = 0;
+
+  auto emit_stage = [&](const std::vector<Piece>& pieces) {
+    for (const Piece& p : pieces) {
+      if (p.bytes == 0) continue;
+      const uint64_t len = align_up(p.bytes);
+      const int id = int(alloc_len.size());
+      alloc_len.push_back(len);
+      alloc_slot.push_back(-1);
+      alloc_released.push_back(0);
+      pending.push_back({p.object, p.slice, p.offset, p.bytes, id});
+      ops.push_back({OpKind::alloc, id, len, -1});
+      live_now += len;
+      peak_live = std::max(peak_live, live_now);
+    }
+  };
+  auto emit_pull = [&](const std::vector<Piece>& pieces, int slot) {
+    for (const Piece& p : pieces) {
+      if (p.bytes == 0) continue;
+      for (auto it = pending.begin(); it != pending.end(); ++it) {
+        if (it->object == p.object && it->slice == p.slice && it->offset == p.offset && it->bytes == p.bytes) {
+          alloc_slot[size_t(it->alloc_id)] = slot;
+          ops.push_back({OpKind::tag, it->alloc_id, 0, slot});
+          pending.erase(it);
+          break;
+        }
+      }
+    }
+  };
+  auto emit_reclaim = [&](int slot) {
+    ops.push_back({OpKind::reclaim, 0, 0, slot});
+    for (size_t i = front_idx; i < alloc_len.size(); ++i) {
+      if (alloc_slot[i] == slot) alloc_released[i] = 1;
+    }
+    while (front_idx < alloc_len.size() && alloc_released[front_idx] != 0) {
+      live_now -= alloc_len[front_idx];
+      ++front_idx;
+    }
+  };
+
+  emit_stage(r.stage_before_first);
+  emit_pull(r.pull_before_first, slot_for(-1));
+  for (size_t s = 0; s < r.steps.size(); ++s) {
+    const int cur = slot_for(int64_t(s));
+    emit_reclaim(cur);
+    emit_stage(r.steps[s].stage);
+    emit_pull(r.steps[s].pull_for_next, cur);
+  }
+
+  const uint64_t max_piece_aligned = align_up(max_stage_piece_bytes);
+  const uint64_t lo = std::max(uint64_t(ring_slots) * max_piece_aligned, peak_live);
+  const uint64_t hi = std::max(lo, peak_live + 2 * max_piece_aligned);
+
+  struct LiveSpan {
+    uint64_t off = 0;
+    int slot = -1;
+    bool released = false;
+  };
+  auto fits = [&](uint64_t cap) -> bool {
+    std::vector<LiveSpan> spans(alloc_len.size());
+    size_t f = 0, n_alloc = 0;
+    uint64_t head = 0, tail = 0;
+    for (const Op& op : ops) {
+      if (op.kind == OpKind::alloc) {
+        const uint64_t len = op.len;
+        if (f == n_alloc) {
+          head = 0;
+          tail = 0;
+        }
+        uint64_t off = 0;
+        if (tail >= head) {
+          if (cap - tail >= len) {
+            off = tail;
+            tail += len;
+          } else if (head >= len) {
+            off = 0;
+            tail = len;
+          } else {
+            return false;
+          }
+        } else {
+          if (head - tail >= len) {
+            off = tail;
+            tail += len;
+          } else {
+            return false;
+          }
+        }
+        spans[size_t(op.id)] = {off, -1, false};
+        ++n_alloc;
+      } else if (op.kind == OpKind::tag) {
+        spans[size_t(op.id)].slot = op.slot;
+      } else {
+        for (size_t i = f; i < n_alloc; ++i) {
+          if (spans[i].slot == op.slot) spans[i].released = true;
+        }
+        while (f < n_alloc && spans[f].released) ++f;
+        if (f == n_alloc) {
+          head = 0;
+          tail = 0;
+        } else {
+          head = spans[f].off;
+        }
+      }
+    }
+    return true;
+  };
+
+  if (fits(lo)) return lo;
+  uint64_t l = align == 1 ? lo : (lo / align);
+  uint64_t h = align == 1 ? hi : ((hi + align - 1) / align);
+  while (l < h) {
+    const uint64_t mid = l + (h - l) / 2;
+    if (fits(mid * align)) h = mid;
+    else l = mid + 1;
+  }
+  return h * align;
+}
+
 }  // namespace
 
 WalkPlan keep_everything(const ResourceManifest& m, Keep how) {
@@ -83,6 +239,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   if (plan.stage_ahead < 0) return invalid("stage_ahead must be at least 0 (0 = pull_ahead)");
   if (!plan.host_pageable.empty() && plan.host_pageable.size() != m.objects.size())
     return invalid("host_pageable does not match the objects");
+  if (!plan.host_file_backed.empty() && plan.host_file_backed.size() != m.objects.size())
+    return invalid("host_file_backed does not match the objects");
   if (options.stage_bw_bytes_per_ms < 0.0)
     return invalid("stage bandwidth must be positive when given (measured, never hard-coded)");
   if (options.vmm.has_value() && !options.vmm->valid())
@@ -435,6 +593,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       r.host_bytes_ever_needed += o.bytes;
       if (!plan.host_pageable.empty() && plan.host_pageable[size_t(o.id)] != 0) {
         r.pageable_bytes += o.bytes;  // sits in pageable RAM whole-pass; staged through the pinned ring instead
+        const bool file_backed = !plan.host_file_backed.empty() && plan.host_file_backed[size_t(o.id)] != 0;
+        if (!file_backed) r.private_pageable_bytes += o.bytes;
         continue;
       }
       int b = 0, e = int(n) - 1;
@@ -454,9 +614,9 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       }
       for (int s = b; s <= e; ++s) host_by_step[size_t(s)][size_t(o.kind)] += o.bytes;
     }
-    // The pinned staging ring lives for the whole pass: (pull_ahead + 1) slots of the largest staged piece,
-    // counted in the pinned peak under staging.
-    r.stage_ring_bytes = max_stage_piece_bytes > 0 ? uint64_t(plan.pull_ahead + 1) * max_stage_piece_bytes : 0;
+    // The pinned staging ring lives for the whole pass: sized from peak live staged pieces plus ring wrap margin,
+    // floored at (pull_ahead + 1) slots of the largest staged piece, counted in the pinned peak under staging.
+    r.stage_ring_bytes = compute_stage_ring_bytes(r, plan.pull_ahead, max_stage_piece_bytes);
     if (r.stage_ring_bytes > 0) {
       for (size_t s = 0; s < n; ++s) host_by_step[s][size_t(ObjectKind::staging)] += r.stage_ring_bytes;
     }

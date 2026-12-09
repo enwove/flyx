@@ -41,6 +41,7 @@ struct Driver {
   decltype(&cuMemMap) map = driver_entry<decltype(map)>("cuMemMap");
   decltype(&cuMemUnmap) unmap = driver_entry<decltype(unmap)>("cuMemUnmap");
   decltype(&cuMemSetAccess) access = driver_entry<decltype(access)>("cuMemSetAccess");
+  decltype(&cuPointerGetAttribute) pointer_get_attr = driver_entry<decltype(pointer_get_attr)>("cuPointerGetAttribute");
 };
 
 inline const Driver& driver() {

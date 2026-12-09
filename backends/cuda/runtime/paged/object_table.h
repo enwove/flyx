@@ -57,6 +57,7 @@ struct ObjectDesc {
   size_t bytes = 0;       // logical size for the current request
   int slices = 1;
   bool persistent = false;
+  bool host_pageable = false;  // plan tier: true = pageable host copy (staged before pull); false = pinned host copy
   uint8_t* external_host = nullptr;
   size_t external_host_bytes = 0;  // required when external_host is set: the bound buffer's exact length
   bool has_host_copy = false;
@@ -88,6 +89,7 @@ struct ObjectRecord {
   uint64_t key = 0;
   int slices = 1;
   bool persistent = false;
+  bool host_pageable = false;
 
   size_t va_bytes = 0;
   size_t logical_bytes = 0;
@@ -142,6 +144,7 @@ class ObjectTable {
 
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);
+  void set_host_pageable(int id, bool host_pageable);
 
   // Grow the reserved device VA span (re-reserves at a new base). Only valid with nothing mapped on the object
   // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.

@@ -6,10 +6,12 @@
 #include "backends/cuda/runtime/offload/staging_ring.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -70,6 +72,8 @@ struct StepExecStats {
   uint64_t unreleased_pass_bytes = 0;
   uint64_t stage_ops = 0;     // pageable->pinned staging copies issued
   uint64_t stage_bytes = 0;
+  double stage_ms = 0.0;       // cumulative memcpy duration measured inside the CPU stage thread
+  double stage_wait_ms = 0.0;  // cumulative main-thread wait for stage completion before issue_pull
   double h2d_ms = 0.0;
   double d2h_ms = 0.0;
   double compute_ms = 0.0;
@@ -125,6 +129,9 @@ class StepExecutor {
   void reset_stats() { stats_.reset(); }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
+  using StageBytesCallback = std::function<void(int64_t)>;
+  void set_stage_bytes_callback(StageBytesCallback cb) { on_stage_bytes_ = std::move(cb); }
+
  private:
   struct PendingWriteBack {
     int object = -1;
@@ -148,6 +155,9 @@ class StepExecutor {
   // budget and unregister stalls streams). A pull matching a staged piece waits for its copy, H2Ds from the slot,
   // and the slot frees when that pull's event completes. No policy: the walk's lists alone drive both sides.
   void ensure_stage_pool();
+  size_t alloc_stage_space(size_t aligned_len);
+  void reclaim_stage_slot(int slot);
+  void pop_released_stage_front();
   void issue_stage(const std::vector<StepPiece>& pieces);
   void wait_stage(uint64_t seq);
   void stop_stage_pool();
@@ -216,13 +226,26 @@ class StepExecutor {
   };
   struct StagePending {
     StepPiece piece;
-    int slot = -1;
+    size_t ring_off = 0;
+    size_t ring_len = 0;
     uint64_t seq = 0;
   };
-  std::vector<uint8_t*> stage_ring_;       // pinned staging slots (cudaHostAlloc)
-  std::vector<int> slot_pull_event_;       // per slot: pull_done ring slot whose completion frees it (-1 = free)
-  int stage_next_slot_ = 0;
+  struct StageAlloc {
+    size_t off = 0;
+    size_t len = 0;
+    uint64_t seq = 0;
+    int pull_slot = -1;
+    bool released = false;
+  };
+  uint8_t* stage_buf_ = nullptr;   // single contiguous pinned ring buffer (cudaHostAlloc)
+  size_t stage_buf_bytes_ = 0;
+  size_t stage_align_ = 256;
+  size_t stage_head_ = 0;
+  size_t stage_tail_ = 0;
+  std::deque<StageAlloc> stage_live_;
   std::deque<StagePending> stage_pending_;
+  StageBytesCallback on_stage_bytes_;
+  size_t stage_bytes_accounted_ = 0;
   std::thread stage_thread_;
   std::mutex stage_mu_;
   std::condition_variable stage_cv_, stage_done_cv_;
@@ -231,6 +254,7 @@ class StepExecutor {
   bool stage_stop_ = false;
   bool stage_running_ = false;
   uint64_t stage_next_seq_ = 0;
+  std::atomic<uint64_t> stage_copy_ns_{0};
 
   // Per-pass deferred timing spans: recorded asynchronously during the pass and read once in finish_pass() so
   // time_events=true never injects host synchronization observer effects between steps.
@@ -240,5 +264,9 @@ class StepExecutor {
 
   StepExecStats stats_;
 };
+
+// Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring
+// buffer capacity in bytes (0 when no staged pieces exist). Matches core/plan/resource_walk.cpp's ring sizing.
+size_t compute_stage_ring_bytes(const StepLists& lists);
 
 }  // namespace flyx::cuda::paged

@@ -13718,9 +13718,16 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   return true;
 }
 
+namespace {
+bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
+                                   bool decode_phase, const flyx_backend_api* api, flyx_bmodel* bm,
+                                   plan::WalkPlan* wp, std::string* err);
+}  // namespace
+
 bool Engine::publish_load_resource_manifest(std::string* err) {
   resource_plan_error_.clear();
   hand_plan_.reset();
+  session_pinned_keys_.clear();
 
   // If the caller supplied a hand-written plan file, parse it first (even before checking backend hook).
   if (!opt_.resource_plan_file.empty()) {
@@ -13799,9 +13806,43 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     absorb(model_->resource_manifest(dec_req));
   }
 
+  // Query default decode residency before validating any hand plan: any object decode accesses directly from the GPU
+  // (Keep::host_read) must stay pinned for the entire session (no per-phase re-tiering between prefill and decode).
+  default_resource_layers_.clear();
+  active_resource_phase_ = -1;
+  {
+    ResidencyFacts open_facts;
+    if (shape_executor().residency_facts(&open_facts, nullptr) && open_facts.available) {
+      default_resource_layers_ = std::move(open_facts.current);
+    }
+  }
+  if (!default_resource_layers_.empty()) {
+    interfaces::ManifestRequest dec_pin_req = primary_req;
+    dec_pin_req.phase = interfaces::ManifestPhase::decode;
+    dec_pin_req.order = interfaces::ManifestOrder::pass_by_pass;
+    dec_pin_req.rows = 1;
+    dec_pin_req.pass_rows = 1;
+    dec_pin_req.sub_rows = 0;
+    dec_pin_req.round_rows = 1;
+    const interfaces::ResourceManifest dec_m = model_->resource_manifest(dec_pin_req);
+    if (!dec_m.objects.empty()) {
+      plan::WalkPlan dec_wp = plan::floor_plan(dec_m);
+      if (apply_layer_residency_to_walk(dec_m, default_resource_layers_, /*decode_phase=*/true, nullptr, nullptr,
+                                        &dec_wp, nullptr)) {
+        for (const auto& o : dec_m.objects) {
+          if (dec_wp.keep[size_t(o.id)] == plan::Keep::host_read) {
+            const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+            session_pinned_keys_.insert(k);
+          }
+        }
+      }
+    }
+  }
+
   // Validate a hand-written plan file at load: walk its own shape's manifest (detail on, for the refusal's
-  // by-kind breakdown) and refuse it if the peak live bytes or the host-backed bytes exceed the budgets the
-  // engine already knows (device total less the reserve floor; the backend's pinned capacity).
+  // by-kind breakdown) and refuse it if the peak live bytes, pinned union, or private pageable RAM exceed the
+  // budgets the engine already knows.
+  std::unordered_map<uint64_t, uint8_t> hand_pageable_by_key;
   if (hand_plan_) {
     const interfaces::ResourceManifest check_m =
         model_->resource_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
@@ -13818,6 +13859,13 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
+    }
+    plan::apply_pinned_object_keys(check_m, session_pinned_keys_, &wp);
+    for (const auto& o : check_m.objects) {
+      if (size_t(o.id) < wp.host_pageable.size()) {
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        hand_pageable_by_key[k] = wp.host_pageable[size_t(o.id)];
+      }
     }
     plan::WalkOptions detail;
     detail.detail = true;
@@ -13842,17 +13890,34 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       return false;
     }
     if (opt_.verbose) {
-      log::info("flyx: hand plan '%s' validated: peak %.1f MiB (step %d), host peak %.1f MiB (step %d), pull_ahead=%d",
-                opt_.resource_plan_file.c_str(), double(check_wr.peak_bytes) / double(1ull << 20),
-                check_wr.peak_step, double(check_wr.host_peak_bytes) / double(1ull << 20),
-                check_wr.host_peak_step, wp.pull_ahead);
+      log::info(
+          "flyx: hand plan '%s' validated: peak %.1f MiB (step %d), pinned peak %.1f MiB (step %d, stage_ring %.1f MiB), "
+          "private pageable %.1f MiB, pull_ahead=%d, stage_ahead=%d",
+          opt_.resource_plan_file.c_str(), double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
+          double(check_wr.host_peak_bytes) / double(1ull << 20), check_wr.host_peak_step,
+          double(check_wr.stage_ring_bytes) / double(1ull << 20),
+          double(check_wr.private_pageable_bytes) / double(1ull << 20), wp.pull_ahead, wp.stage_ahead);
     }
   }
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
-  const plan::WalkPlan floor_wp = plan::floor_plan(manifest);
-  const plan::WalkResult wr = plan::walk(manifest, floor_wp, wopt);
+  plan::WalkPlan load_wp = plan::floor_plan(manifest);
+  if (hand_plan_) {
+    load_wp.pull_ahead = hand_plan_->pull_ahead;
+    load_wp.stage_ahead = hand_plan_->stage_ahead;
+    if (!hand_pageable_by_key.empty()) {
+      load_wp.host_pageable.assign(manifest.objects.size(), 0);
+      for (const auto& o : manifest.objects) {
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (auto it = hand_pageable_by_key.find(k); it != hand_pageable_by_key.end()) {
+          load_wp.host_pageable[size_t(o.id)] = it->second;
+        }
+      }
+      plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &load_wp);
+    }
+  }
+  const plan::WalkResult wr = plan::walk(manifest, load_wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
     log::warn("flyx: load resource walk failed: %s", resource_plan_error_.c_str());
@@ -13862,16 +13927,8 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     }
     return true;
   }
-  default_resource_layers_.clear();
-  active_resource_phase_ = -1;
-  {
-    ResidencyFacts open_facts;
-    if (shape_executor().residency_facts(&open_facts, nullptr) && open_facts.available) {
-      default_resource_layers_ = std::move(open_facts.current);
-    }
-  }
   plan::FlatResourcePlan flat =
-      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
+      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &load_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
@@ -14130,6 +14187,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
       if (err) *err = why;
       return false;
     }
+    plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &wp);
   } else {
     std::string res_err;
     if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/false, api_, bm_, &wp, &res_err)) {

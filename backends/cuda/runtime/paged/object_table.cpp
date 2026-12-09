@@ -289,6 +289,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.key = desc.key;
     rec.slices = std::max(desc.slices, 1);
     rec.persistent = desc.persistent;
+    rec.host_pageable = desc.host_pageable;
     rec.va_bytes = va_bytes;
     rec.logical_bytes = desc.bytes;
     rec.granule = gran;
@@ -370,6 +371,8 @@ void ObjectTable::set_logical_bytes(int id, size_t bytes) {
                             std::to_string(rec.va_bytes) + ") for " + rec.name);
   rec.logical_bytes = bytes;
 }
+
+void ObjectTable::set_host_pageable(int id, bool host_pageable) { get(id).host_pageable = host_pageable; }
 
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
   auto& rec = get(id);
