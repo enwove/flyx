@@ -809,38 +809,72 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
     for (const auto& t : spec.taps) seen_tap |= t.after_visits == tap.after_visits && t.normed == tap.normed;
     if (!seen_tap) spec.taps.push_back(tap);
   }
+  auto is_q8_weight = [&](int w) -> bool {
+    if (w < 0 || w >= d.n_weights || !d.weights[w].t) return false;
+    const int32_t dt = int32_t(d.weights[w].t->dtype);
+    return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
+  };
   for (int b = 0; b < d.n_blocks; ++b) {
-    if (d.blocks[b].kind != FLYX_BLOCK_DSPARK) continue;
-    const auto& ds = d.blocks[b].dspark;
-    DrafterShape& dr = spec.drafter;
-    dr.present = true;
-    dr.hidden = ds.hidden;
-    dr.n_heads = ds.n_heads;
-    dr.n_kv = ds.n_kv;
-    dr.head_dim = ds.head_dim;
-    dr.inter = ds.inter;
-    dr.layers = ds.layers;
-    dr.block = ds.block;
-    dr.n_taps = ds.n_taps;
-    dr.markov_rank = ds.markov_rank;
-    dr.vocab_out = ds.vocab_out;
-    auto weight_bytes = [&](int w) -> uint64_t {
-      if (w < 0 || w >= d.n_weights) return 0;
-      return view_bytes(d.weights[w].t) + view_bytes(d.weights[w].scale) + view_bytes(d.weights[w].scale2);
-    };
-    uint64_t total = 0;
-    for (int w : {ds.tok_norm.w, ds.norm.w, ds.markov_ctx_norm.w, ds.mask_embd, ds.markov_ctx_mix, ds.markov_w1,
-                  ds.markov_w2, ds.markov_w2_b, ds.joint_proj, ds.joint_proj_b})
-      total += weight_bytes(w);
-    for (int i = 0; i < ds.layers; ++i) {
-      const auto& l = d.blocks[ds.first_layer + i].dspark_layer;
-      dr.window.push_back(l.window);
-      for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.q, l.k, l.v, l.o,
-                    l.k_ctx, l.v_ctx, l.ctx_mix, l.gate, l.up, l.down})
-        total += weight_bytes(w);
+    const flyx_block& blk = d.blocks[b];
+    if (blk.kind == FLYX_BLOCK_DSPARK) {
+      const auto& ds = blk.dspark;
+      if (is_q8_weight(ds.markov_w2) || is_q8_weight(ds.joint_proj)) spec.extra_q8_gemm = true;
+      for (int i = 0; i < ds.layers; ++i) {
+        const auto& l = d.blocks[ds.first_layer + i].dspark_layer;
+        for (int w : {l.q, l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down})
+          if (is_q8_weight(w)) spec.extra_q8_gemm = true;
+      }
+      if (!spec.drafter.present) {
+        DrafterShape& dr = spec.drafter;
+        dr.present = true;
+        dr.hidden = ds.hidden;
+        dr.n_heads = ds.n_heads;
+        dr.n_kv = ds.n_kv;
+        dr.head_dim = ds.head_dim;
+        dr.inter = ds.inter;
+        dr.layers = ds.layers;
+        dr.block = ds.block;
+        dr.n_taps = ds.n_taps;
+        dr.markov_rank = ds.markov_rank;
+        dr.vocab_out = ds.vocab_out;
+        auto weight_bytes = [&](int w) -> uint64_t {
+          if (w < 0 || w >= d.n_weights) return 0;
+          return view_bytes(d.weights[w].t) + view_bytes(d.weights[w].scale) + view_bytes(d.weights[w].scale2);
+        };
+        uint64_t total = 0;
+        for (int w : {ds.tok_norm.w, ds.norm.w, ds.markov_ctx_norm.w, ds.mask_embd, ds.markov_ctx_mix, ds.markov_w1,
+                      ds.markov_w2, ds.markov_w2_b, ds.joint_proj, ds.joint_proj_b})
+          total += weight_bytes(w);
+        for (int i = 0; i < ds.layers; ++i) {
+          const auto& l = d.blocks[ds.first_layer + i].dspark_layer;
+          dr.window.push_back(l.window);
+          for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.q, l.k, l.v,
+                        l.o, l.k_ctx, l.v_ctx, l.ctx_mix, l.gate, l.up, l.down})
+            total += weight_bytes(w);
+        }
+        dr.weight_bytes = total;
+      }
+    } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
+      const auto& df = blk.dflash2;
+      spec.extra_k_max = std::max({spec.extra_k_max, df.hidden, df.inter, df.n_heads * df.head_dim,
+                                   df.n_taps * d.hidden});
+      if (df.q8_weights || is_q8_weight(df.fc) || is_q8_weight(df.sel_hid)) spec.extra_q8_gemm = true;
+      for (int i = 0; i < df.layers; ++i) {
+        const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
+        for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj})
+          if (is_q8_weight(w)) spec.extra_q8_gemm = true;
+      }
+    } else if (blk.kind == FLYX_BLOCK_DSPINE) {
+      const auto& sp = blk.dspine;
+      spec.extra_k_max = std::max({spec.extra_k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim,
+                                   sp.n_taps * d.hidden, sp.code, sp.rank});
+      if (is_q8_weight(sp.fc)) spec.extra_q8_gemm = true;
+      for (int i = 0; i < sp.layers; ++i) {
+        const auto& l = d.blocks[sp.first_layer + i].dspine_layer;
+        for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down})
+          if (is_q8_weight(w)) spec.extra_q8_gemm = true;
+      }
     }
-    dr.weight_bytes = total;
-    break;
   }
   const interfaces::ModuleNode tree = build_inkling_model_tree(spec);
   interfaces::ManifestGenOptions opts;

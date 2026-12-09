@@ -66,6 +66,8 @@ struct InklingTreeSpec {
   int head_lora_rank = 0;
   std::vector<TapShape> taps;
   DrafterShape drafter;
+  int extra_k_max = 0;
+  bool extra_q8_gemm = false;
 };
 
 // Read an Inkling-2-Mini tree spec directly from a GGUF ModelFile (metadata + tensor byte sizes).

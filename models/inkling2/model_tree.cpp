@@ -397,7 +397,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
 
   const int H = spec.hidden;
   bool model_has_q8_experts = false;
-  bool model_has_q8_gemm = false;
+  bool model_has_q8_gemm = spec.extra_q8_gemm;
   for (const auto& ls : spec.layers) {
     if (ls.expert_dtype != FLYX_DT_NVFP4 && ls.expert_dtype != FLYX_DT_GGML_NVFP4) model_has_q8_experts = true;
     if (ls.has_q8_dense || is_q8_block_dtype(ls.expert_dtype)) model_has_q8_gemm = true;
@@ -407,6 +407,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
   root.dims.hidden = H;
   root.dims.inter = spec.vocab_unpadded;
   root.dims.loop_rank = spec.gate_rank;
+  root.dims.hc = model_has_q8_gemm;
+  root.dims.qsa_index_dim = spec.extra_k_max;
   root.inputs.push_back({"tokens", TokenIds{0, FLYX_DT_I32}, ObjectKind::row_result, false, 0});
   root.outputs.push_back({"probabilities", Probabilities{spec.vocab_unpadded, FLYX_DT_F32}, ObjectKind::row_result,
                           false, 0});
@@ -696,7 +698,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   std::map<int, std::vector<int>> phys_layer_ancestors;
   std::map<int, PhysicalLayerSpec> phys_specs;
   bool model_has_q8_experts = false;
-  bool model_has_q8_gemm = false;
+  bool model_has_q8_gemm = tree.dims.hc;
 
   int core_start_visit = -1;
   auto record_layer_visit = [&](const ModuleNode& layer, const std::vector<int>& anc, int pass, bool in_loop,
@@ -783,7 +785,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   const int V = int(visits.size());
   m.visits = V;
 
-  int model_k_max = H;
+  int model_k_max = std::max(H, tree.dims.qsa_index_dim);
   int model_lora_floats = 0;
   int model_lora_part_floats = 0;
   bool model_has_moe_lora = false;
