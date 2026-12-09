@@ -229,8 +229,8 @@ int gemm_tuning_prefetch_experts(int tuning) {
   return tuning >= 0 && tuning < tables::kSkuCount ? tables::kPrefetchExperts[tuning] : 0;
 }
 
-int gemm_tuning_ahead_blocks(int tuning, int arch_cc) {
-  return !arch_cc && tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
+int gemm_tuning_ahead_blocks(int tuning) {
+  return tuning >= 0 && tuning < tables::kSkuCount ? tables::kAheadBlocks[tuning] : 0;
 }
 int gemm_tuning_round_wide(int tuning) {
   const int rows = tuning >= 0 && tuning < tables::kSkuCount ? tables::kBlocksRoundWide[tuning] : 0;
@@ -302,14 +302,14 @@ int gemm_tuning_q8_0_pass_rows(int tuning) {
   return INT_MAX;  // not reached: the defaults have the rule (gen_gemm_tables.py)
 }
 
-void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four) {
-  const bool own = !arch_cc && tuning >= 0 && tuning < tables::kSkuCount;
+void gemm_tuning_loop_gate(int tuning, int* two, int* four) {
+  const bool own = tuning >= 0 && tuning < tables::kSkuCount;
   *two = own ? tables::kLoopGateTwo[tuning] : 0;
   *four = own ? tables::kLoopGateFour[tuning] : 0;
 }
 
-void gemm_tuning_attn_far(int tuning, int arch_cc, int* round_far, int* far_pairs) {
-  const bool own = !arch_cc && tuning >= 0 && tuning < tables::kSkuCount;
+void gemm_tuning_attn_far(int tuning, int* round_far, int* far_pairs) {
+  const bool own = tuning >= 0 && tuning < tables::kSkuCount;
   *round_far = own ? tables::kAttnRoundFar[tuning] : 0;
   *far_pairs = own ? tables::kAttnFarPairs[tuning] : 0;
 }

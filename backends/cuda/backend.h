@@ -2503,20 +2503,20 @@ size_t prefill_rows_bytes(const flyx_bmodel* m, int rows);
 void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out_row);
 // The options' kernel tuning table (kernels.tuning) for device 0: none with tuning=defaults, the one tuning= names
 // (refused, saying why, where it is no table or not compiled for the loaded code), else the GPU's own or its
-// architecture's (gemm_tuning_auto; kernels.tuning_arch says which, and *arch_cc where given).  open_model and
-// estimate_load share it, so an estimate sizes a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open
-// does.
-bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc = nullptr);
+// architecture's (gemm_tuning_auto; kernels.tuning_arch says which).  open_model and estimate_load share it, so an
+// estimate sizes a session's round scratch (gemm_tuning_nvfp4_planes_at) as the open does.
+bool resolve_tuning(BackendOptions* r, std::string* why);
 // The counts of the options' table into the options, where the options name none: its guessed experts (guess_experts,
 // prefetch_experts), its far key tiles of relative-position attention (attn_round_far, a round's row; and
 // attn_far_pairs, a prompt pass), the rows a launch of a wide round's packed GEMMs takes (blocks_round_wide), the
-// blocks a wide round's relative attention gives a row and KV head (rel_round_wide_waves, rel_round_wide_least) and
-// the rows a round of several sequences takes (batch_rows).  A count is the measurement of the GPUs the table names,
-// so a GPU that runs the table as its architecture's (arch_cc, as resolve_tuning gives it: no table of its own)
-// keeps the options' own: no far tile on tensor cores in a round, whose rows then have the float32 kernel's bits on
-// every such GPU.  open_model and estimate_load share it, so an estimate sizes a session's rows (settle_rows) as the
-// open does.
-void take_table_counts(BackendOptions* r, int arch_cc);
+// blocks a wide round's relative attention gives a row and KV head (rel_round_wide_waves, rel_round_wide_least),
+// the rows a round of several sequences takes (batch_rows), the rule for the loop gate's outputs (loop_gate_two,
+// loop_gate_four) and the blocks that ask L2 ahead (ahead_blocks).  A count is the measurement of the GPUs the table
+// names, so each is read by own_table (resolve_tuning's kernels.tuning_arch): a GPU that runs the table as its
+// architecture's has no table of its own and keeps the options' own, no far tile on tensor cores in a round, whose
+// rows then have the float32 kernel's bits on every such GPU.  open_model and estimate_load share it, so an estimate
+// sizes a session's rows (settle_rows) as the open does.
+void take_table_counts(BackendOptions* r);
 // Whether a model's rounds of several sequences take a wide round's rows (more than FLYX_MAX_ROWS in all): a stack
 // of relative-position attention that shares rounds (rel_round_model), a head that scores a wide round's rows at
 // once (its round GEMM its packed blocks' with inputs in 8 bits) and every MoE block on its fused layer for such

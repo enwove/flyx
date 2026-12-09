@@ -3250,9 +3250,8 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   // gemm_tuning_nvfp4_planes_at) and its counts (a session's buffers hold the rows of a round of several sequences:
   // settle_rows).
   std::string err;
-  int arch_cc = 0;
-  if (!resolve_tuning(&bo, &err, &arch_cc)) return fail(err);
-  take_table_counts(&bo, arch_cc);
+  if (!resolve_tuning(&bo, &err)) return fail(err);
+  take_table_counts(&bo);
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))

@@ -2311,6 +2311,15 @@ void scratch_group_room() {
 // 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide), the
 // blocks of its wide rounds' relative attention and the rows a round of several sequences takes
 // (gemm_tuning_batch_rows): its table's.
+// The table a launch asks a table's own counts by (own_table) on a GPU that runs `tuning` as the table of compute
+// capability arch_cc (0: its own table, or the one the options name).
+int own_table_of(int tuning, int arch_cc) {
+  KernelOptions k;
+  k.tuning = tuning;
+  k.tuning_arch = arch_cc;
+  return own_table(k);
+}
+
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
   require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
@@ -2325,10 +2334,10 @@ void tuning_ahead_blocks() {
   int arch_cc = -1;
   require(gemm_tuning_for(unnamed, 120, &by_arch) == rtx5090 && by_arch &&
               gemm_tuning_auto(unnamed, 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 120 &&
-              gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 0,
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
           "a GPU that runs the RTX 5090's table as its architecture's asks none");
   require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
-              gemm_tuning_ahead_blocks(rtx5090, arch_cc) == 8,
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
           "the RTX 5090 asks from its own table's blocks");
   // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
   // else 16.
@@ -2529,7 +2538,9 @@ void tuning_loop_gate() {
   int rank = 64;
   bool down_f32 = false;
   auto outs = [&](const char* table, int rows, int n, int arch_cc = 0) {
-    gemm_tuning_loop_gate(table ? gemm_tuning_named(table) : -1, arch_cc, &o.loop_gate_two, &o.loop_gate_four);
+    o.tuning = table ? gemm_tuning_named(table) : -1;
+    o.tuning_arch = arch_cc;
+    gemm_tuning_loop_gate(own_table(o), &o.loop_gate_two, &o.loop_gate_four);
     return loop_gate_outs(L, rows, n, rank, down_f32);
   };
   require(outs("rtxpro6000", 1, 3) == 1 && outs("rtxpro6000", 2, 3) == 2 && outs("rtxpro6000", 5, 3) == 2 &&
@@ -6115,7 +6126,8 @@ void env_aliases() {
   const auto counts = [](const char* table, const char* text, int arch_cc) {
     BackendOptions o = resolved(text, {});
     o.kernels.tuning = gemm_tuning_named(table);
-    take_table_counts(&o, arch_cc);
+    o.kernels.tuning_arch = arch_cc;
+    take_table_counts(&o);
     return std::pair<int, int>(o.kernels.guess_k, o.kernels.prefetch_k);
   };
   const KernelOptions own;  // the options' defaults
@@ -6154,7 +6166,8 @@ void env_aliases() {
   const auto wide_of = [](const char* table, const char* text, int arch_cc) {
     BackendOptions o = resolved(text, {});
     o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
-    take_table_counts(&o, arch_cc);
+    o.kernels.tuning_arch = arch_cc;
+    take_table_counts(&o);
     return std::array<int, 3>{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_waves,
                               o.kernels.rel_wide_least};
   };
@@ -6173,7 +6186,8 @@ void env_aliases() {
   const auto batch_rows_of = [](const char* table, const char* text, int arch_cc) {
     BackendOptions o = resolved(text, {});
     o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
-    take_table_counts(&o, arch_cc);
+    o.kernels.tuning_arch = arch_cc;
+    take_table_counts(&o);
     return o.batch_rows;
   };
   require(batch_rows_of("rtxpro6000", nullptr, 0) == 32 &&
@@ -6205,14 +6219,13 @@ void env_aliases() {
                              Settled{"tuning=defaults", FLYX_MAX_ROWS, false, {16, 0, 1}}}) {
       BackendOptions o = resolved(c.text, {});
       std::string why;
-      int arch_cc = -1;
-      if (!resolve_tuning(&o, &why, &arch_cc)) {
+      if (!resolve_tuning(&o, &why)) {
         require(why.find("is not compiled for") != std::string::npos, c.text);
         continue;
       }
-      take_table_counts(&o, arch_cc);
+      take_table_counts(&o);
       ++checked;
-      held += arch_cc == 0 && o.batch_rows == c.batch_rows && o.batch_rows_given == c.given &&
+      held += o.kernels.tuning_arch == 0 && o.batch_rows == c.batch_rows && o.batch_rows_given == c.given &&
               Wide{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_waves,
                    o.kernels.rel_wide_least} == c.wide;
     }
@@ -8580,15 +8593,14 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
 }
 
 // resolve_tuning leaves in the options how the GPU came by its table (kernels.tuning_arch), on this device: the
-// compute capability whose table it runs as an architecture's, as *arch_cc says, and 0 for its own table, for a
-// table the options name and for none.  A launch tells a table's own rules from an architecture's by it.
+// compute capability whose table it runs as an architecture's, and 0 for its own table, for a table the options
+// name and for none.  A launch tells a table's own rules from an architecture's by it.
 void tuning_resolved() {
   std::string why;
-  int arch_cc = -1;
   BackendOptions o = resolved(nullptr, {});
   o.kernels.tuning_arch = 77;
-  require(resolve_tuning(&o, &why, &arch_cc) && arch_cc >= 0 && o.kernels.tuning_arch == arch_cc &&
-              (o.kernels.tuning >= 0 || arch_cc == 0),
+  require(resolve_tuning(&o, &why) && o.kernels.tuning_arch != 77 && o.kernels.tuning_arch >= 0 &&
+              (o.kernels.tuning >= 0 || o.kernels.tuning_arch == 0),
           "resolve_tuning: the options say whether the GPU runs its table as its architecture's");
   BackendOptions none = resolved("tuning=defaults", {});
   none.kernels.tuning_arch = 77;
@@ -8606,7 +8618,7 @@ void tuning_resolved() {
   // own_table: what a launch asks a table's own rules by.
   KernelOptions k;
   require(own_table(k) == -1 && own_table(none.kernels) == -1 &&
-              own_table(o.kernels) == (arch_cc ? -1 : o.kernels.tuning),
+              own_table(o.kernels) == (o.kernels.tuning_arch ? -1 : o.kernels.tuning),
           "own_table: none without a table, this device's table only where the table names it");
   k.tuning = 3, k.tuning_arch = 0;
   require(own_table(k) == 3, "own_table: the GPU's own table");
@@ -8621,7 +8633,7 @@ BackendOptions settled_on(const char* device, int cc, const char* text = nullptr
   BackendOptions o = resolved(text, {});
   o.kernels.tuning =
       gemm_tuning_auto(device, cc, cc, &o.kernels.tuning_arch, [](int, int) { return true; });
-  take_table_counts(&o, o.kernels.tuning_arch);
+  take_table_counts(&o);
   return o;
 }
 
@@ -8657,15 +8669,15 @@ void tuning_attn_far() {
     at = end + 2;
     const int tuning = gemm_tuning_named(name.c_str());
     int round_far = -1, far_pairs = -1;
-    gemm_tuning_attn_far(tuning, 0, &round_far, &far_pairs);
+    gemm_tuning_attn_far(tuning, &round_far, &far_pairs);
     const bool measured = name == "rtxpro6000" || name == "rtx5090";
     require(measured ? round_far > 0 && far_pairs > 0 : round_far == 0,
             ("table " + name + ": far tiles on tensor cores on the GPUs they were measured on alone").c_str());
-    gemm_tuning_attn_far(tuning, 120, &round_far, &far_pairs);
+    gemm_tuning_attn_far(own_table_of(tuning, 120), &round_far, &far_pairs);
     require(round_far == 0 && far_pairs == 0, ("table " + name + " as an architecture's: no far tiles").c_str());
   }
   int round_far = -1, far_pairs = -1;
-  gemm_tuning_attn_far(-1, 0, &round_far, &far_pairs);
+  gemm_tuning_attn_far(-1, &round_far, &far_pairs);
   require(round_far == 0 && far_pairs == 0, "no table: no far tiles");
   struct Device {
     const char* name;
@@ -8688,7 +8700,7 @@ void tuning_attn_far() {
             (std::string(d.name) + ": the table it runs").c_str());
     // a prompt pass's far kernel: by the count of the GPU's own table, where the table names the GPU
     int own_round = -1, own_pairs = -1;
-    gemm_tuning_attn_far(o.kernels.tuning, 0, &own_round, &own_pairs);
+    gemm_tuning_attn_far(o.kernels.tuning, &own_round, &own_pairs);
     const int pairs = d.arch ? 0 : own_pairs;
     require(o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == pairs &&
                 (pairs || describe(o) == "defaults"),
@@ -8758,15 +8770,13 @@ void tuning_unlisted_device() {
               unlisted.kernels.prefetch_k == own.prefetch_k,
           "an unlisted GPU: the options' own counts of guessed experts");
   // the blocks that ask L2 ahead
-  require(gemm_tuning_ahead_blocks(table, named.kernels.tuning_arch) == 8 &&
-              gemm_tuning_ahead_blocks(table, unlisted.kernels.tuning_arch) == 0,
+  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks,
           "an unlisted GPU: no block asks L2 ahead");
   // the loop gate's outputs
-  int two = -1, four = -1;
-  gemm_tuning_loop_gate(table, unlisted.kernels.tuning_arch, &two, &four);
-  require(two == 0 && four == 0, "an unlisted GPU: no count for the loop gate's outputs");
-  gemm_tuning_loop_gate(table, named.kernels.tuning_arch, &two, &four);
-  require(two == 6 && four == 16, "the RTX 5090: its table's counts for the loop gate's outputs");
+  require(unlisted.kernels.loop_gate_two == 0 && unlisted.kernels.loop_gate_four == 0,
+          "an unlisted GPU: no count for the loop gate's outputs");
+  require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
+          "the RTX 5090: its table's counts for the loop gate's outputs");
   // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
   // launch_rel_flash asks it, by the launch's options: the table has the entry, an unlisted GPU does not take it
   // (a pass of 4,096 rows on a sliding-window layer and on a full-context one)
@@ -8800,7 +8810,9 @@ void tuning_unlisted_device() {
   // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
   // row and KV head
   require(named.kernels.round_wide == 32 && named.kernels.rel_wide_waves == 3 && named.kernels.rel_wide_least == 5 &&
-              unlisted.kernels.round_wide == own.round_wide && unlisted.kernels.rel_wide_waves == own.rel_wide_waves &&
+              round_wide_rows(Launch{nullptr, nullptr, &unlisted.kernels}) ==
+                  round_wide_rows(Launch{nullptr, nullptr, &own}) &&
+              unlisted.kernels.rel_wide_waves == own.rel_wide_waves &&
               unlisted.kernels.rel_wide_least == own.rel_wide_least,
           "an unlisted GPU: the options' own launches of a wide round");
   // the rows a round of several sequences takes in all: the RTX 5090's table names none, the RTX PRO 6000's 32
@@ -8814,7 +8826,7 @@ void tuning_unlisted_device() {
     require(o.kernels.tuning >= 0 && o.kernels.tuning_arch == cc && own_table(o.kernels) == -1 &&
                 o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 &&
                 o.kernels.guess_k == own.guess_k && o.kernels.prefetch_k == own.prefetch_k &&
-                gemm_tuning_ahead_blocks(o.kernels.tuning, o.kernels.tuning_arch) == 0,
+                o.kernels.ahead_blocks == own.ahead_blocks,
             (std::string(device) + ": its architecture's table, none of that table's own counts").c_str());
   }
 }

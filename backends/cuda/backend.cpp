@@ -1428,7 +1428,7 @@ int probe(flyx_device_info* out) {
   return 0;
 }
 
-bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
+bool resolve_tuning(BackendOptions* r, std::string* why) {
   cudaDeviceProp prop{};
   if (cudaGetDeviceProperties(&prop, kBackendDevice) != cudaSuccess) {
     cudaGetLastError();
@@ -1449,23 +1449,23 @@ bool resolve_tuning(BackendOptions* r, std::string* why, int* arch_cc) {
   } else {
     r->kernels.tuning = gemm_tuning_auto(prop.name, dev_cc, code_cc, &r->kernels.tuning_arch);
   }
-  if (arch_cc) *arch_cc = r->kernels.tuning_arch;
   return true;
 }
 
-void take_table_counts(BackendOptions* r, int arch_cc) {
+void take_table_counts(BackendOptions* r) {
+  const int own = own_table(r->kernels);
   int round_far = 0, far_pairs = 0;
-  gemm_tuning_attn_far(r->kernels.tuning, arch_cc, &round_far, &far_pairs);
+  gemm_tuning_attn_far(own, &round_far, &far_pairs);
   if (!r->attn_round_far_given) r->kernels.attn_round_far = round_far;
   if (!r->attn_far_pairs_given) r->kernels.attn_far_pairs = far_pairs;
-  if (arch_cc) return;
-  if (const int n = gemm_tuning_guess_experts(r->kernels.tuning); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
-  if (const int n = gemm_tuning_prefetch_experts(r->kernels.tuning); n > 0 && !r->prefetch_k_given)
-    r->kernels.prefetch_k = n;
-  if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(r->kernels.tuning);
-  r->kernels.rel_wide_waves = gemm_tuning_rel_round_wide_waves(r->kernels.tuning);
-  r->kernels.rel_wide_least = gemm_tuning_rel_round_wide_least(r->kernels.tuning);
-  if (!r->batch_rows_given) r->batch_rows = gemm_tuning_batch_rows(r->kernels.tuning);
+  if (const int n = gemm_tuning_guess_experts(own); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
+  if (const int n = gemm_tuning_prefetch_experts(own); n > 0 && !r->prefetch_k_given) r->kernels.prefetch_k = n;
+  if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(own);
+  r->kernels.rel_wide_waves = gemm_tuning_rel_round_wide_waves(own);
+  r->kernels.rel_wide_least = gemm_tuning_rel_round_wide_least(own);
+  if (!r->batch_rows_given) r->batch_rows = gemm_tuning_batch_rows(own);
+  gemm_tuning_loop_gate(own, &r->kernels.loop_gate_two, &r->kernels.loop_gate_four);
+  if (!r->ahead_blocks_given) r->kernels.ahead_blocks = gemm_tuning_ahead_blocks(own);
 }
 
 // Whether a model's head scores a wide round's rows at once: its round GEMM is its packed blocks' with inputs in 8
@@ -1686,8 +1686,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     const int code_cc = compiled_arch();
     resolved.kernels.fp8_mma = dev_cc >= 90 && code_cc >= 89;
     // The GPU's own table, else its architecture's, unless the options name one or none.
-    int arch_cc = 0;
-    if (!resolve_tuning(&resolved, &err, &arch_cc)) return fail(err);
+    if (!resolve_tuning(&resolved, &err)) return fail(err);
     if (resolved.prefill_layer_major != 0 && resolved.prefill_layer_major != kLayerMajorAuto &&
         (resolved.prefill_layer_major < kMinLayerMajorSubRows || resolved.prefill_layer_major > kMaxPrefillRows))
       return fail("options: prefill_layer_major takes 0 (off), auto, or a sub-pass's rows, " +
@@ -1695,11 +1694,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (resolved.expert_prefill_min < 0)
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
-    gemm_tuning_loop_gate(resolved.kernels.tuning, arch_cc, &resolved.kernels.loop_gate_two,
-                          &resolved.kernels.loop_gate_four);
-    take_table_counts(&resolved, arch_cc);
-    if (!resolved.ahead_blocks_given)
-      resolved.kernels.ahead_blocks = gemm_tuning_ahead_blocks(resolved.kernels.tuning, arch_cc);
+    take_table_counts(&resolved);
     // The rows a launch of a wide round takes: the GPU's own table's (take_table_counts), or the option's where the
     // loaded code has the kernel of a wide launch (a release build compiles it, for every block type, where a GPU
     // table of its architecture names blocks_round_wide); 16 where it has none.
@@ -1726,7 +1721,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       std::call_once(told, [late] { std::fprintf(stderr, "flyx-cuda: %s\n", late); });
     }
     if (m->verbose) {
-      const std::string table = gemm_tuning_label(m->opt.kernels.tuning, arch_cc, dev_cc);
+      const std::string table = gemm_tuning_label(m->opt.kernels.tuning, m->opt.kernels.tuning_arch, dev_cc);
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());

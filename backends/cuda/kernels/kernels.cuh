@@ -661,8 +661,8 @@ bool gemm_tuning_compiled_for(int tuning, int cc);
 bool gemm_tuning_pdl(int tuning);
 // The blocks a launch's weights are asked of L2 from at once on the GPU this table names (blocks_ahead; the table's
 // own ahead_blocks, which no table inherits): the count its rounds were timed with.  0, none are asked: without a
-// table, where it says none, and on a GPU that runs the table as an architecture's (arch_cc: gemm_tuning_auto's).
-int gemm_tuning_ahead_blocks(int tuning, int arch_cc = 0);
+// table and where it says none.  A launch's GPU asks by own_table.
+int gemm_tuning_ahead_blocks(int tuning);
 int gemm_tuning_expert_prefill(int tuning);
 // Automatic prefill passes wider than the engine's own for a model of MXFP4 pass experts (mxfp4_pass_model) on the
 // GPU of this table (its wide_prefill rules, inherited as a family): the rule an expert's rows of such a pass fall in
@@ -686,16 +686,16 @@ int gemm_tuning_guess_experts(int tuning);
 int gemm_tuning_prefetch_experts(int tuning);
 // The rows times controllers of a loop_control launch from which a block of its gate kernel takes two outputs and
 // four on the GPU this table names (its loop_gate_two and loop_gate_four, a table's own, which no table inherits):
-// the rule its visits were timed with.  0, no count: without a table, where it names none, and on a GPU that runs the
-// table as an architecture's (arch_cc: gemm_tuning_auto's).
-void gemm_tuning_loop_gate(int tuning, int arch_cc, int* two, int* four);
+// the rule its visits were timed with.  0, no count: without a table and where it names none.  A launch's GPU asks
+// by own_table.
+void gemm_tuning_loop_gate(int tuning, int* two, int* four);
 // The far key tiles of relative-position attention on the GPU this table names: the tiles from which a round's row
 // takes them on binary16 tensor cores (its attn_round_far: other bits for such a row, so a table names it for the
 // GPUs it was timed on, with the count its accuracy was held with, and for no other) and the rows times far keys
 // from which a prompt pass takes them on a kernel of their own (its attn_far_pairs: the same bits).  A table's own
-// counts, which no table inherits.  0, never: without a table, where it names none, and on a GPU that runs the
-// table as an architecture's (arch_cc: gemm_tuning_auto's).
-void gemm_tuning_attn_far(int tuning, int arch_cc, int* round_far, int* far_pairs);
+// counts, which no table inherits.  0, never: without a table and where it names none.  A launch's GPU asks by
+// own_table.
+void gemm_tuning_attn_far(int tuning, int* round_far, int* far_pairs);
 // Whether the 1..16-row bf16 GEMM takes the least carveout that keeps its occupancy (KernelOptions::skinny_l1) on the
 // GPU of this table where the rule that serves it does not say: the table's default.
 bool gemm_tuning_skinny_l1(int tuning);
