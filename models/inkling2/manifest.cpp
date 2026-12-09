@@ -17,7 +17,7 @@ interfaces::ResourceManifest build_manifest(const Layout& layout, const interfac
   const interfaces::ModuleNode tree = build_inkling_model_tree(spec);
   interfaces::ManifestGenOptions opts;
   opts.granularity = interfaces::StepGranularity::layer_visit;
-  opts.expert_group_size = 8;
+  opts.expert_group_size = request.expert_group > 0 ? request.expert_group : 8;
   opts.per_layer_moe_stage_dtype = false;
   return generate_manifest(tree, request, opts).manifest;
 }
