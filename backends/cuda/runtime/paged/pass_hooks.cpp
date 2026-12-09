@@ -182,7 +182,9 @@ uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
                                  : 0;
   if (plan_active_ && m_->paged && m_->paged->workspace_object() >= 0) {
     const int ws_id = m_->paged->workspace_object();
-    const size_t target = vmm::round_up(bytes, m_->paged->objects().granule());
+    // Grow-only: this helper backs carve extents inside an open step, so it must never shrink the mapping under
+    // buffers the step already carved (the next begin_step resizes to the manifest size anyway).
+    const size_t target = std::max(vmm::round_up(bytes, m_->paged->objects().granule()), prev_mapped);
     if (target < prev_mapped && st_) CK(cudaStreamSynchronize(st_));
     m_->paged->objects().map_device(ws_id, target, &direct_vmm_);
     refresh_ws_base(prev_mapped);

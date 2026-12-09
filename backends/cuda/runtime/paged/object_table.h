@@ -128,6 +128,10 @@ class ObjectTable {
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);
 
+  // Grow the reserved device VA span (re-reserves at a new base). Only valid with nothing mapped on the object
+  // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.
+  void grow_device_va(int id, size_t new_va_bytes);
+
   // Ensure pinned host backing covers [offset, offset + bytes) (uses external_host if bound, else host_pool_).
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
   void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr) {

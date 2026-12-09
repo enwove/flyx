@@ -305,6 +305,23 @@ void ObjectTable::bind_external_host(int id, uint8_t* host_ptr, bool has_copy, s
   }
 }
 
+void ObjectTable::grow_device_va(int id, size_t new_va_bytes) {
+  auto& rec = get(id);
+  const size_t gran = device_pool_.granule();
+  const size_t rounded = vmm::round_up(new_va_bytes, gran);
+  if (rounded <= rec.va_bytes) return;
+  if (rec.mapped_bytes > 0 || rec.host_mapped_bytes > 0) {
+    throw std::logic_error("paged ObjectTable::grow_device_va: object '" + rec.name +
+                           "' has mapped pages; growing its VA reservation is only valid between passes");
+  }
+  if (rec.device_va && rec.va_bytes > 0) vmm::driver().free_va(rec.device_va, rec.va_bytes);
+  rec.va_bytes = rounded;
+  rec.device_va = rounded > 0 ? vmm::reserve(rounded) : 0;
+  rec.device_granules.assign(rounded / gran, 0);
+  rec.device_refs.assign(rounded / gran, 0);
+  if (!rec.host_va) rec.host_granules.assign(rounded / gran, 0);
+}
+
 void ObjectTable::set_logical_bytes(int id, size_t bytes) {
   auto& rec = get(id);
   if (bytes > rec.va_bytes)

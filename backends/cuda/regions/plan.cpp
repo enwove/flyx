@@ -697,6 +697,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
                                      std::holds_alternative<HeadBlock>(*ps.p->block[i + 1]));
           opened_step = !head_follows;
         } else if (kind == WorkspaceOpKind::head && paged_pass.active_step_index() >= 0) {
+          // The head op carves past the res_mix need that opened this step (scratch + h): grow the mapping to the
+          // head extent before bind_op carves into it (map_workspace_only maps at least need_ws when smaller).
+          paged_pass.map_workspace_only(need_ws);
           opened_step = true;
         } else {
           paged_pass.map_workspace_only(need_ws);
