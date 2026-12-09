@@ -1016,7 +1016,9 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
   }
-  if (ps.batch) return gdn_seqs(ps, g, fused);  // a round of several sequences: the rest in regions/batch_hc.cpp
+  // (a round of several sequences: the rest in regions/batch_hc.cpp.  A model with adapters shares no round,
+  // hc_round_model: fused is fused_mixer there.)
+  if (ps.batch) return gdn_seqs(ps, g, fused);
   const float* b = rv.b.proj + C + vd;
   const float* a = b + gd.nv;
   // Plain decoding (no drafts) always keeps its one row: the pass writes the
@@ -1882,7 +1884,7 @@ void sublayer_boundary(const Pass& ps, int sconv, const SublayerPostConv& sc, co
   if (ps.batch)
     return sublayer_seqs(ps, sconv, sc, x_src, x_dst, queries, n_queries, mix_out, norm_mode, norm_w, norm_offset,
                          norm_eps, norm_y, msc, moe_mins);
-  const int H = ps.s->m->hidden;
+  const int H = ps.s->m->hidden;  // the residual's width (flush_pending_post_conv's H, for the same pending rows)
   shortconv_res_mix_norm(sc, x_src, x_dst, ps.v.b.res_bank, ps.res->res_n, queries, n_queries, mix_out, norm_mode,
                          norm_w, norm_offset, norm_eps, norm_y, H, msc, moe_mins, ps.s->P, ps.rows, H, ps.v.L);
 }
