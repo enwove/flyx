@@ -248,5 +248,85 @@ int main() {
     check(in_place > 0 && in_place < full, "8 rows touch some of a layer's experts, not all");
   }
 
+  {  // K/V reads/writes follow the backend layout (KvRef::slot_of): only positions that exist are read,
+     // new rows are written at their positions, and a ring visit's ranges wrap as real slot intervals.
+    const auto find_step = [](const ResourceManifest& m, const std::string& name) {
+      for (size_t i = 0; i < m.steps.size(); ++i)
+        if (m.steps[i].name == name) return int(i);
+      return -1;
+    };
+    const auto pieces_named = [&](const ResourceManifest& m, const std::vector<plan::Piece>& pieces,
+                                  const std::string& object) {
+      std::vector<plan::Piece> out;
+      for (const auto& p : pieces)
+        if (m.objects[size_t(p.object)].name == object) out.push_back(p);
+      return out;
+    };
+    const auto any_pull_for = [&](const ResourceManifest& m, const plan::WalkResult& r, const std::string& object) {
+      for (const auto& p : pieces_named(m, r.pull_before_first, object)) return true;
+      for (const auto& st : r.steps)
+        if (!pieces_named(m, st.pull_for_next, object).empty()) return true;
+      return false;
+    };
+
+    {  // fresh 32768-row prompt, one step a visit: visit 0 (window 8, 128 B/row) reads/writes only its own rows
+      ManifestRequest fresh;
+      fresh.rows = 32768;
+      fresh.pass_rows = 32768;
+      fresh.context = 33280;
+      const ResourceManifest m = build_manifest(L, fresh);
+      const int v0 = find_step(m, "visit 0 L0");
+      check(v0 > 0, "fresh 32768: visit 0 step exists");
+      const auto r = plan::walk(m, plan::floor_plan(m));
+      check(r.valid, "fresh 32768 walk is valid");
+      check(!any_pull_for(m, r, "K/V visit 0 (L0)"),
+            "fresh 32768: no KV pull at all for visit 0 (no earlier rows exist)");
+      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0)");
+      check(alloc.size() == 1 && alloc[0].bytes == 32768ull * 128 && alloc[0].offset == 0,
+            "fresh 32768: visit 0 KV allocated whole at slot 0");
+    }
+    {  // second pass with existing context, window layer past its window: prefix pulled, tail allocated.
+       // rows 1000 in two 500-row chunks; visit 0's ring holds 512 slots at 128 B/row.
+      ManifestRequest second;
+      second.rows = 1000;
+      second.pass_rows = 500;
+      second.context = 1200;
+      const ResourceManifest m = build_manifest(L, second);
+      const int v0c1 = find_step(m, "visit 0 L0 chunk 1");
+      const int embc1 = v0c1 - 1;
+      check(v0c1 > 0 && m.steps[size_t(embc1)].name.find("embedding") != std::string::npos,
+            "second pass: chunk 1 visit 0 follows its embedding");
+      const auto r = plan::walk(m, plan::floor_plan(m));
+      check(r.valid, "second pass walk is valid");
+      // chunk 1 reads positions [493, 1000): slots [493,512) then [0,488); writes [500,1000).
+      const auto pull = pieces_named(m, r.steps[size_t(embc1)].pull_for_next, "K/V visit 0 (L0)");
+      check(pull.size() == 1 && pull[0].bytes == 7ull * 128 && pull[0].offset == 493ull * 128,
+            "second pass: only the 7 existing window rows [493,500) are pulled");
+      const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0)");
+      check(alloc.size() == 2 && alloc[0].offset == 500ull * 128 && alloc[0].bytes == 12ull * 128 &&
+                alloc[1].offset == 0 && alloc[1].bytes == 488ull * 128,
+            "second pass: new rows allocated at slots [500,512) and wrapped [0,488)");
+      // global layer (visit 1, 80 B/row): chunk 1 allocates its [500,1000) tail at offset 500*80.
+      const int v1c1 = find_step(m, "visit 1 L1 chunk 1");
+      const auto g_alloc = pieces_named(m, r.steps[size_t(v1c1)].allocate, "K/V visit 1 (L1)");
+      check(g_alloc.size() == 1 && g_alloc[0].offset == 500ull * 80 && g_alloc[0].bytes == 500ull * 80,
+            "second pass global: new tail allocated at its position offset");
+    }
+    {  // a window layer whose position passes its window (fresh, 100 rows, window 8): reads only [0,100)
+      ManifestRequest small;
+      small.rows = 100;
+      small.pass_rows = 100;
+      small.context = 1000;
+      const ResourceManifest m = build_manifest(L, small);
+      const int v0 = find_step(m, "visit 0 L0");
+      const auto r = plan::walk(m, plan::floor_plan(m));
+      check(r.valid && !any_pull_for(m, r, "K/V visit 0 (L0)"),
+            "window passed, fresh: no KV pulled for visit 0");
+      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0)");
+      check(alloc.size() == 1 && alloc[0].bytes == 100ull * 128 && alloc[0].offset == 0,
+            "window passed, fresh: visit 0 allocates its 100 rows at slot 0");
+    }
+  }
+
   return flyx::test::finish("inkling2_manifest_test");
 }

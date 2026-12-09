@@ -181,6 +181,7 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
   std::vector<int> kv(size_t(V) + 0), kv_draft(size_t(V), -1), conv(size_t(V) + 0);
   std::vector<uint64_t> kv_row(size_t(V) + 0);
   std::vector<int64_t> kv_slots(size_t(V) + 0);
+  std::vector<bool> kv_ring(size_t(V), false);  // window layer kept as a ring of slots (backend slot_of: p % slots)
   const int rows_cap = lbl && req.sub_rows > 0 ? req.sub_rows : (req.pass_rows > 0 ? req.pass_rows : req.rows);
   for (int v = 0; v < V; ++v) {
     const VisitShape& s = L.visits[size_t(v)];
@@ -195,10 +196,12 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
                                              rows_cap);
       const int64_t ring_slots = (s.window + span + 63) / 64 * 64;
       kv_slots[size_t(v)] = ring_slots < kv_cap ? ring_slots : kv_cap;
+      kv_ring[size_t(v)] = ring_slots < kv_cap;  // else a slot a position (KvRef::slot_of with ring 0)
     }
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(s.physical_layer) + ")";
+    // A ring visit's step uses at most two slot intervals (its read range can wrap the ring), one per slice.
     kv[size_t(v)] = add("K/V" + at, ObjectKind::kv_exact, {OwnerKind::visit, v},
-                        u(kv_slots[size_t(v)]) * kv_row[size_t(v)], 1, true);
+                        u(kv_slots[size_t(v)]) * kv_row[size_t(v)], kv_ring[size_t(v)] ? 2 : 1, true);
     if (req.kv_draft && global) {  // 2-bit codes of K and V, and a 16-bit scale and offset per group of 16 values
       const uint64_t codes = 2 * kvd * 2 / 8, grids = 2 * kvd / 16 * 4;
       kv_draft[size_t(v)] = add("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
@@ -297,14 +300,50 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
         use.read_in_place_bytes = uint64_t(std::ceil(double(group_bytes[size_t(p)][g]) * share));
         st.uses.push_back(use);
       }
-      // K/V: a window layer reads its window and the step's rows, a global layer every position so far
+      // K/V, in the backend's layout (KvRef::slot_of, backends/cuda/kernels/kernels.cuh): a step's queries are
+      // positions [pos_begin, pos_end); a global layer reads every position so far, a window layer the last
+      // `window` positions each row reads, [max(0, pos_begin - window + 1), pos_end) over the step.  Only rows
+      // before pos_begin exist before the step; the step writes its own rows at their positions.  A ring visit
+      // (slots < cap) places position p in slot p % slots (sink 0), so a range can wrap into two slot intervals:
+      // emit one use per interval (slice 0 then 1), never a pretended-contiguous prefix.  Linear (global, and a
+      // window layer whose ring would hold the whole context): slot = position, one interval.
       const int64_t pos_end = prefill ? int64_t(c) * chunk_rows_all + row_begin + r : req.context;
+      const int64_t pos_begin = pos_end - r;
       const uint64_t row = kv_row[size_t(v)];
-      const int64_t seen = sh.window > 0 ? std::min<int64_t>(int64_t(sh.window) + r, kv_slots[size_t(v)])
-                                         : std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
-      const int64_t written = std::min<int64_t>(r, seen);
-      const uint64_t kv_write_off = u(seen - written) * row;
-      st.uses.push_back({kv[size_t(v)], 0, u(seen) * row, Access::read_write, u(written) * row, 0, 0, kv_write_off});
+      const int64_t read_lo = sh.window > 0 ? std::max<int64_t>(0, pos_begin - sh.window + 1) : 0;
+      if (kv_ring[size_t(v)]) {
+        const int64_t slots = kv_slots[size_t(v)];
+        struct Interval {
+          int64_t slot_begin, len, write_begin, write_len;  // positions, in slot space
+        };
+        std::vector<Interval> ivs;
+        int64_t at = read_lo;
+        while (at < pos_end) {
+          const int64_t slot = at % slots;
+          const int64_t len = std::min(pos_end - at, slots - slot);
+          const int64_t wb = std::max(at, pos_begin), we = std::min(at + len, pos_end);
+          ivs.push_back({slot, len, wb > at ? wb % slots : slot, we > wb ? we - wb : 0});
+          at += len;
+        }
+        for (size_t i = 0; i < ivs.size(); ++i) {
+          const Interval& iv = ivs[i];
+          StepUse use;
+          use.object = kv[size_t(v)];
+          use.slice = int(i);
+          use.bytes = u(iv.len) * row;
+          use.access = iv.write_len > 0 ? Access::read_write : Access::read;
+          use.write_bytes = u(iv.write_len) * row;
+          use.offset = u(iv.slot_begin) * row;
+          use.write_offset = u(iv.write_begin) * row;
+          st.uses.push_back(use);
+        }
+      } else {
+        const int64_t seen = std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
+        const int64_t from = std::min(read_lo, seen);
+        const int64_t written = std::max<int64_t>(0, std::min(pos_end, seen) - std::max(pos_begin, from));
+        st.uses.push_back({kv[size_t(v)], 0, u(seen - from) * row, Access::read_write, u(written) * row, 0,
+                           u(from) * row, u(std::max<int64_t>(0, pos_begin)) * row});
+      }
       if (kv_draft[size_t(v)] >= 0) {
         const uint64_t draft_row = m.objects[size_t(kv_draft[size_t(v)])].bytes / u(kv_slots[size_t(v)]);
         const int64_t draft_seen = std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
