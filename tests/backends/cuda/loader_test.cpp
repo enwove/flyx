@@ -4565,9 +4565,12 @@ void backend_abilities_report() {
   require(api->prefill_workspace_budget(&model, abilities.prefill_launch_rows, FLYX_PROGRAM_ORDER_PASS_BY_PASS,
                                         &room) == 0 &&
               room.workspace_bytes <= room.workspace_budget_bytes &&
-              api->prefill_workspace_budget(&model, model.prefill_launch_rows + 1,
-                                            FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0,
-          "workspace query permits a launch-limit pass and refuses a width past the launch grid limit");
+              api->prefill_workspace_budget(&model, abilities.prefill_launch_rows + 1,
+                                            FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0 &&
+              (model.prefill_launch_rows <= abilities.prefill_launch_rows ||
+               api->prefill_workspace_budget(&model, model.prefill_launch_rows,
+                                             FLYX_PROGRAM_ORDER_PASS_BY_PASS, &room) != 0),
+          "workspace query permits a launch-limit pass and refuses a width past the limit lower() enforces");
   model.max_ctx = 4096 + FLYX_MAX_ROWS;
   flyx_backend_abilities shorter{};
   require(flyx_backend_query_abilities(api, &model, &shorter) == 0 &&
