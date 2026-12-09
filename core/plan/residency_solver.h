@@ -44,6 +44,15 @@ struct PrefillBudgets {
   uint64_t ram_bytes = 0;     // available private host RAM (pinned peak + pageable weights)
 };
 
+// Counts how each GPU stage in extract_prefill_step_speeds was priced from SpeedTable.
+struct SpeedExtractionStats {
+  int exact_stages = 0;               // exact measured point in SpeedTable
+  int interpolated_stages = 0;        // bracketed two-rule bound between measured points
+  int extrapolated_rows_stages = 0;   // roofline affine continuation above max measured rows
+  int extrapolated_ctx_stages = 0;    // affine continuation above max measured context_pos
+  int extrapolated_attn_split_stages = 0;  // causal split across max_ctx_rows (with affine ctx if needed)
+};
+
 // Measured hardware speeds used to price one walk pass.
 struct PrefillStepSpeeds {
   std::vector<double> step_compute_ms;   // GPU compute time per manifest step (from SpeedTable)
@@ -51,6 +60,7 @@ struct PrefillStepSpeeds {
   double pcie_d2h_bytes_per_ms = 0.0;    // measured pinned PCIe D2H rate (B/ms)
   double stage_bytes_per_ms = 0.0;       // measured 1-thread CPU pageable->pinned copy rate (B/ms)
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
+  SpeedExtractionStats stats;
 };
 
 // Caller-supplied model work callback for one step at (rows, context_pos); keeps core/plan independent of models/.
@@ -115,6 +125,39 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
 // True for weight object kinds whose residency/host-tier the solver decides.
 bool is_weight_object_kind(interfaces::ObjectKind kind);
 
+// Summary of one candidate pass shape evaluated during joint shape + residency search.
+struct ShapeCandidateSummary {
+  HandPlanShape shape;
+  bool feasible = false;
+  std::string error;
+  double total_ms = 0.0;
+  double compute_ms = 0.0;
+  double exposed_transfer_ms = 0.0;
+  double vmm_pass_ms = 0.0;
+  uint64_t held_vram_bytes = 0;
+  uint64_t resident_weight_bytes = 0;
+  int resident_weight_objects = 0;
+  uint64_t pinned_peak_bytes = 0;
+  uint64_t pageable_bytes = 0;
+  uint64_t private_host_ram_bytes = 0;
+  uint64_t h2d_total_bytes = 0;
+  uint64_t d2h_total_bytes = 0;
+  uint64_t stage_bytes_total = 0;
+  int pull_ahead = 1;
+  int stage_ahead = 0;
+  size_t walks_evaluated = 0;
+  SpeedExtractionStats speed_stats;
+};
+
+// Generates the default power-of-2 candidate shapes (pass_rows x sub_rows) from request_rows down to min_rows,
+// capping step sub-batch rows (and pass_by_pass pass_rows) at max_sub_rows when max_sub_rows > 0.
+std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows = 512, int max_sub_rows = 0);
+
+using ManifestBuilderFn = std::function<interfaces::ResourceManifest(const HandPlanShape&)>;
+using SpeedBuilderFn = std::function<bool(const interfaces::ResourceManifest&, const HandPlanShape&,
+                                          PrefillStepSpeeds*, std::string*)>;
+using OtherPhaseMaskFn = std::function<std::vector<uint8_t>(const interfaces::ResourceManifest&)>;
+
 struct ResidencySolverInput {
   const interfaces::ResourceManifest* manifest = nullptr;
   HandPlanShape shape;
@@ -123,6 +166,15 @@ struct ResidencySolverInput {
   // Optional per-object flag (empty = single-phase): 1 if another plan in the session (e.g. decode layout) moves the
   // object off GPU, forcing a host copy even when prefill keeps it resident.
   std::vector<uint8_t> moves_off_device_in_other_phase;
+  // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
+  // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
+  // weight residency, host tier, and ring depth.
+  ManifestBuilderFn build_manifest;
+  SpeedBuilderFn build_speeds;
+  OtherPhaseMaskFn build_other_phase_mask;
+  std::vector<HandPlanShape> candidate_shapes;
+  int min_shape_rows = 512;
+  int max_shape_rows = 0;  // 0 = uncapped (up to shape.rows); >0 caps sub-pass rows (e.g. CUDA kMaxPrefillRows=16384)
   // Candidate ring depths to search. Empty defaults to {1, 2} for pull_ahead and {1, 2} for stage_ahead.
   std::vector<int> candidate_pull_ahead;
   std::vector<int> candidate_stage_ahead;
@@ -152,6 +204,8 @@ struct ResidencySolverResult {
   int streamed_pinned_weight_objects = 0;
   int streamed_pageable_weight_objects = 0;
   size_t walks_evaluated = 0;
+  SpeedExtractionStats speed_stats;
+  std::vector<ShapeCandidateSummary> evaluated_shapes;
 };
 
 // Solves per-weight-object residency (resident vs streamed), host tier (pinned vs pageable), and ring depth

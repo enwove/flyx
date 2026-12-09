@@ -18,10 +18,11 @@ namespace flyx::plan {
 
 // The shape one request runs as, in the manifest's own variables (core/interfaces/resource_manifest.h).
 struct HandPlanShape {
-  int rows = 0;  // rows of the (single) prefill pass the plan names
+  int rows = 0;  // total prompt rows of the prefill request the plan names
   interfaces::ManifestOrder order = interfaces::ManifestOrder::pass_by_pass;
-  int sub_rows = 0;  // layer_by_layer: rows of one sub-batch (sub_rows >= rows is one sub-batch a visit,
-                     // the same steps as pass_by_pass); pass_by_pass: 0 (the pass's rows)
+  int sub_rows = 0;   // layer_by_layer: rows of one sub-batch within a pass (sub_rows >= pass_rows is one sub-batch a
+                      // visit, the same steps as pass_by_pass); pass_by_pass: 0 (the pass's rows)
+  int pass_rows = 0;  // rows per prefill pass (chunk); 0 or >= rows: one pass of all `rows`
 };
 
 // Where an object's host copy lives: pinned memory (counts against the pinned cap) or pageable RAM (counts

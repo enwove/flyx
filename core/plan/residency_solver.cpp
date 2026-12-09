@@ -266,8 +266,16 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     return a < b;
   });
 
-  EvaluatedPlan best;
-  bool have_best = false;
+  // Analytically choose the optimal max_pageable_piece threshold M across all distinct streamed sizes in O(N):
+  // minimizing startup pageable traffic first, then total pageable staging traffic (sum of bytes * pull_count),
+  // then staging-ring bytes. Then run ONE exact walk on that winning tier assignment (instead of walking every M).
+  bool have_cand = false;
+  uint64_t best_startup_pg = UINT64_MAX;
+  uint64_t best_stage_traffic = UINT64_MAX;
+  uint64_t best_ring_bytes = UINT64_MAX;
+  uint64_t best_M = 0;
+  std::vector<uint8_t> best_pageable;
+
   for (uint64_t max_pageable_piece : distinct_sizes) {
     const uint64_t ring_bytes = uint64_t(pull_ahead + 1) * max_pageable_piece;
     uint64_t forced_pinned = 0;
@@ -277,43 +285,61 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     if (fixed_pinned + ring_bytes + forced_pinned > input.budgets.pinned_bytes) continue;
 
     uint64_t room = input.budgets.pinned_bytes - fixed_pinned - ring_bytes - forced_pinned;
-    WalkPlan cand_wp = wp;
-    cand_wp.host_pageable.assign(m.objects.size(), 0);
-    // Mark all <= max_pageable_piece as pageable first, then promote in pin_order while room allows.
+    std::vector<uint8_t> cand_pg(m.objects.size(), 0);
     for (int id : streamed_weights) {
-      if (m.objects[size_t(id)].bytes <= max_pageable_piece) cand_wp.host_pageable[size_t(id)] = 1;
+      if (m.objects[size_t(id)].bytes <= max_pageable_piece) cand_pg[size_t(id)] = 1;
     }
     for (int id : pin_order) {
       const uint64_t b = m.objects[size_t(id)].bytes;
-      if (b > max_pageable_piece) continue;  // already pinned
+      if (b > max_pageable_piece) continue;
       if (b <= room) {
-        cand_wp.host_pageable[size_t(id)] = 0;
+        cand_pg[size_t(id)] = 0;
         room -= b;
       }
     }
-    EvaluatedPlan ev = eval_wp(cand_wp);
-    if (!ev.wr.valid) continue;
-    // Guard against any minor peak shift when pinned weights interact with transient row_results:
-    // if host_peak_bytes still exceeds pinned_bytes, demote lowest-priority pinned streamed weights to pageable.
-    if (ev.wr.host_peak_bytes > input.budgets.pinned_bytes) {
-      for (auto it = pin_order.rbegin(); it != pin_order.rend() && ev.wr.host_peak_bytes > input.budgets.pinned_bytes;
-           ++it) {
-        const int id = *it;
-        if (cand_wp.host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes <= max_pageable_piece) {
-          cand_wp.host_pageable[size_t(id)] = 1;
-          ev = eval_wp(cand_wp);
-        }
-      }
+    uint64_t startup_pg = 0;
+    uint64_t stage_traffic = 0;
+    for (int id : streamed_weights) {
+      if (!cand_pg[size_t(id)]) continue;
+      const auto& om = meta[size_t(id)];
+      if (om.first_use_step >= 0 && om.first_use_step < startup_cutoff) startup_pg += om.bytes;
+      stage_traffic += om.bytes * uint64_t(std::max(om.pull_count, 1));
     }
-    if (ev.wr.host_peak_bytes <= input.budgets.pinned_bytes) {
-      if (!have_best || better_plan(ev.timing, ev.wr, best.timing, best.wr)) {
-        best = std::move(ev);
-        have_best = true;
-      }
+    const bool better_m =
+        !have_cand || startup_pg < best_startup_pg ||
+        (startup_pg == best_startup_pg &&
+         (stage_traffic < best_stage_traffic ||
+          (stage_traffic == best_stage_traffic && ring_bytes < best_ring_bytes)));
+    if (better_m) {
+      have_cand = true;
+      best_startup_pg = startup_pg;
+      best_stage_traffic = stage_traffic;
+      best_ring_bytes = ring_bytes;
+      best_M = max_pageable_piece;
+      best_pageable = std::move(cand_pg);
     }
   }
 
-  if (have_best) return best;
+  if (have_cand) {
+    WalkPlan cand_wp = wp;
+    cand_wp.host_pageable = std::move(best_pageable);
+    EvaluatedPlan ev = eval_wp(cand_wp);
+    if (ev.wr.valid) {
+      // Guard against any minor peak shift when pinned weights interact with transient row_results:
+      // if host_peak_bytes still exceeds pinned_bytes, demote lowest-priority pinned streamed weights to pageable.
+      if (ev.wr.host_peak_bytes > input.budgets.pinned_bytes) {
+        for (auto it = pin_order.rbegin(); it != pin_order.rend() && ev.wr.host_peak_bytes > input.budgets.pinned_bytes;
+             ++it) {
+          const int id = *it;
+          if (cand_wp.host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes <= best_M) {
+            cand_wp.host_pageable[size_t(id)] = 1;
+            ev = eval_wp(cand_wp);
+          }
+        }
+      }
+      if (ev.wr.host_peak_bytes <= input.budgets.pinned_bytes) return ev;
+    }
+  }
 
   // Even making all streamed weights pageable didn't fit pinned_bytes: return the all-pageable walk so callers see
   // the exact shortfall.
@@ -504,6 +530,50 @@ bool is_weight_object_kind(ObjectKind kind) {
          kind == ObjectKind::drafter_weights;
 }
 
+// Roofline affine continuation strictly above the highest measured healthy point of a LogicalMeasurementSeries.
+// Physics: t(w) = t_0 + c * w with t_0 >= 0 anchored at (hi.work, hi.max_ms). Because measured max_ms points carry
+// non-negative timing jitter, any roofline that does not contradict an earlier upper-regime point (w_i, t_i) obeys
+// t_hi - c * (w_hi - w_i) <= t_i, i.e., c >= (t_hi - t_i) / (w_hi - w_i). Taking the maximum secant over
+// w_i in [hi.work / 8, hi.work) (at least the previous healthy point) ignores positive mid-point jitter bumps while
+// preserving the measured fixed overhead t_0 >= 0 (clamping c <= hi.max_ms / hi.work for Varies::rows).
+std::optional<double> extrapolate_series_above(const LogicalMeasurementSeries& ls, double w) {
+  if (ls.healthy_indices.empty() || !(w > 0.0) || !std::isfinite(w)) return std::nullopt;
+  const auto& hi = ls.points[ls.healthy_indices.back()];
+  if (!(hi.work > 0.0) || !(hi.max_ms > 0.0) || w <= hi.work) return std::nullopt;
+
+  double max_secant = -1.0;
+  for (size_t k = 0; k + 1 < ls.healthy_indices.size(); ++k) {
+    const auto& pt = ls.points[ls.healthy_indices[k]];
+    const bool in_upper = (pt.work >= hi.work * 0.125 - 1e-9);
+    const bool is_prev = (k + 2 == ls.healthy_indices.size());
+    if (!in_upper && !is_prev) continue;
+    if (pt.work < hi.work && pt.max_ms > 0.0) {
+      const double sec = (hi.max_ms - pt.max_ms) / (hi.work - pt.work);
+      if (sec > max_secant) max_secant = sec;
+    }
+  }
+
+  double slope = (max_secant >= 0.0) ? max_secant : (hi.max_ms / hi.work);
+  if (ls.varies == MeasurementSeries::Varies::rows) {
+    slope = std::clamp(slope, 0.0, hi.max_ms / hi.work);
+  } else {
+    slope = std::max(0.0, slope);
+  }
+  const double ms = hi.max_ms + slope * (w - hi.work);
+  if (!(ms > 0.0) || !std::isfinite(ms)) return std::nullopt;
+  return ms;
+}
+
+bool matches_stage_scope(const LogicalMeasurementSeries& ls, const WorkStage& stage, int cpu_threads,
+                         bool allow_l2_suffix) {
+  if (ls.device != stage.device || ls.precision != stage.precision) return false;
+  if (ls.device == WorkStage::Device::cpu && ls.cpu_threads != cpu_threads) return false;
+  if (!(ls.dims == stage.dims)) return false;
+  if (ls.kernel == stage.kernel) return true;
+  if (allow_l2_suffix && ls.kernel == stage.kernel + "_l2") return true;
+  return false;
+}
+
 bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTable& speed, const StepWorkFn& step_work,
                                  double stage_bytes_per_ms, const std::optional<VmmCostModel>& vmm,
                                  PrefillStepSpeeds* out, std::string* err) {
@@ -526,7 +596,7 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
   if (!d2h.ok || !(d2h.ms > 0.0))
     return fail("extract_prefill_step_speeds: unmeasured pinned PCIe D2H rate: " + d2h.missing);
 
-  // Largest fixed_rows measured for Varies::context_length series (e.g., 16384 when pricing 32768 rows):
+  // Largest fixed_rows measured for Varies::context_length series (e.g., 16384 when pricing 32768/65536 rows):
   // causal/windowed attention work over [ctx_pos, ctx_pos + R) is additive across sub-chunks of size <= max_ctx_rows.
   int max_ctx_rows = 0;
   for (const auto& ls : ts.index()) {
@@ -534,6 +604,49 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
       max_ctx_rows = std::max(max_ctx_rows, ls.fixed_rows);
     }
   }
+
+  // Exact causal starting context position per (chunk, slice) across multi-chunk and multi-slice manifests.
+  std::map<std::pair<int, int>, int> slice_rows;
+  for (const auto& st : manifest.steps) {
+    if (st.rows <= 0) continue;
+    const std::pair<int, int> key{st.chunk, st.slice};
+    auto it = slice_rows.find(key);
+    if (it == slice_rows.end() || st.kind == interfaces::StepKind::layer) {
+      slice_rows[key] = st.rows;
+    }
+  }
+  std::map<std::pair<int, int>, int> slice_ctx_pos;
+  int running_pos = 0;
+  for (const auto& [key, r] : slice_rows) {
+    slice_ctx_pos[key] = running_pos;
+    running_pos += r;
+  }
+
+  auto try_extrapolate_stage = [&](const WorkStage& stage, double axis, int q_rows,
+                                   bool* is_ctx_extrap) -> std::optional<double> {
+    // 1. Exact fixed_rows Varies::context_length series with axis > max_measured_work (e.g. ctx > 33280).
+    for (const auto& ls : ts.index()) {
+      if (ls.varies != MeasurementSeries::Varies::context_length) continue;
+      if (ls.fixed_rows != q_rows) continue;
+      if (!matches_stage_scope(ls, stage, /*cpu_threads=*/1, /*allow_l2_suffix=*/false)) continue;
+      if (auto ms = extrapolate_series_above(ls, axis)) {
+        if (is_ctx_extrap) *is_ctx_extrap = true;
+        return ms;
+      }
+    }
+    // 2. Varies::rows series (GEMMs, router, embed) with axis > max_measured_work (e.g. rows > 16384).
+    for (bool allow_l2 : {false, true}) {
+      for (const auto& ls : ts.index()) {
+        if (ls.varies != MeasurementSeries::Varies::rows) continue;
+        if (!matches_stage_scope(ls, stage, /*cpu_threads=*/1, allow_l2)) continue;
+        if (auto ms = extrapolate_series_above(ls, axis)) {
+          if (is_ctx_extrap) *is_ctx_extrap = false;
+          return ms;
+        }
+      }
+    }
+    return std::nullopt;
+  };
 
   PrefillStepSpeeds res;
   res.pcie_h2d_bytes_per_ms = kProbeBytes / h2d.ms;
@@ -545,7 +658,8 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
   for (size_t s = 0; s < manifest.steps.size(); ++s) {
     const auto& st = manifest.steps[s];
     const int rows = std::max(st.rows, 1);
-    const int ctx_pos = st.slice * rows;
+    const auto pos_it = slice_ctx_pos.find({st.chunk, st.slice});
+    const int ctx_pos = (pos_it != slice_ctx_pos.end()) ? pos_it->second : (st.slice * rows);
     const auto lw = step_work(int(s), rows, ctx_pos);
     if (!lw.has_value() || !lw->valid) {
       return fail("extract_prefill_step_speeds: step_work failed for step " + std::to_string(s) + " ('" + st.name +
@@ -563,8 +677,28 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
       const int q_rows = stage.measurement_rows > 0 ? stage.measurement_rows : rows;
       StageBound sb = ts.stage_ms(stage, axis, /*cpu_threads=*/1, q_rows, ctx_pos, ctx_pos + q_rows,
                                   /*collect_basis=*/false);
-      if (!sb.ok && max_ctx_rows > 0 && q_rows > max_ctx_rows) {
-        // Additive causal/windowed split across measured fixed_rows sub-chunks using only SpeedTable measurements.
+      if (sb.ok) {
+        if (sb.seg_tag == 1)
+          ++res.stats.exact_stages;
+        else
+          ++res.stats.interpolated_stages;
+        step_ms += sb.ms;
+        continue;
+      }
+
+      bool is_ctx_extrap = false;
+      if (auto ext = try_extrapolate_stage(stage, axis, q_rows, &is_ctx_extrap)) {
+        if (is_ctx_extrap)
+          ++res.stats.extrapolated_ctx_stages;
+        else
+          ++res.stats.extrapolated_rows_stages;
+        step_ms += *ext;
+        continue;
+      }
+
+      if (max_ctx_rows > 0 && q_rows > max_ctx_rows) {
+        // Causal/windowed attention split across measured fixed_rows sub-chunks (with affine ctx continuation above
+        // the highest measured context_pos when ctx_pos + q_rows exceeds the SpeedTable's context grid).
         double split_ms = 0.0;
         bool split_ok = true;
         int done = 0;
@@ -582,11 +716,14 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
             const double sub_axis = stage_work(sub_st);
             const StageBound sub_sb = ts.stage_ms(sub_st, sub_axis, /*cpu_threads=*/1, chunk_r, sub_ctx,
                                                   sub_ctx + chunk_r, /*collect_basis=*/false);
-            if (!sub_sb.ok) {
-              split_ok = false;
-            } else {
+            if (sub_sb.ok) {
               split_ms += sub_sb.ms;
               matched = true;
+            } else if (auto sub_ext = try_extrapolate_stage(sub_st, sub_axis, chunk_r, nullptr)) {
+              split_ms += *sub_ext;
+              matched = true;
+            } else {
+              split_ok = false;
             }
             break;
           }
@@ -594,15 +731,13 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
           done += chunk_r;
         }
         if (split_ok) {
+          ++res.stats.extrapolated_attn_split_stages;
           step_ms += split_ms;
           continue;
         }
       }
-      if (!sb.ok) {
-        return fail("extract_prefill_step_speeds: step " + std::to_string(s) + " ('" + st.name + "') stage '" +
-                    stage.stage_id + "' unmeasured: " + sb.missing);
-      }
-      step_ms += sb.ms;
+      return fail("extract_prefill_step_speeds: step " + std::to_string(s) + " ('" + st.name + "') stage '" +
+                  stage.stage_id + "' unmeasured: " + sb.missing);
     }
     res.step_compute_ms[s] = step_ms;
   }
@@ -789,9 +924,14 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
   if (!description.empty()) j["description"] = description;
   nlohmann::json shape = nlohmann::json::object();
   shape["rows"] = plan.shape.rows;
+  if (plan.shape.pass_rows > 0 && plan.shape.pass_rows < plan.shape.rows) {
+    shape["pass_rows"] = plan.shape.pass_rows;
+  }
   shape["order"] = plan.shape.order == ManifestOrder::layer_by_layer ? "layer_by_layer" : "pass_by_pass";
   if (plan.shape.order == ManifestOrder::layer_by_layer) {
-    shape["sub_rows"] = plan.shape.sub_rows > 0 ? plan.shape.sub_rows : plan.shape.rows;
+    const int eff_pass =
+        (plan.shape.pass_rows > 0 && plan.shape.pass_rows < plan.shape.rows) ? plan.shape.pass_rows : plan.shape.rows;
+    shape["sub_rows"] = plan.shape.sub_rows > 0 ? std::min(plan.shape.sub_rows, eff_pass) : eff_pass;
   }
   j["shape"] = std::move(shape);
   j["pull_ahead"] = plan.pull_ahead;
@@ -814,7 +954,50 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
   return j.dump(2) + "\n";
 }
 
-ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input) {
+std::vector<HandPlanShape> default_candidate_shapes(int request_rows, int min_rows, int max_sub_rows) {
+  std::vector<HandPlanShape> out;
+  if (request_rows <= 0) return out;
+  const int lo = std::max(1, std::min(min_rows, request_rows));
+  const int sub_cap = (max_sub_rows > 0 && max_sub_rows < request_rows) ? max_sub_rows : request_rows;
+  // Power-of-2 widths from request_rows down to lo (always including request_rows itself).
+  std::vector<int> widths;
+  widths.push_back(request_rows);
+  int p = 1;
+  while (p < request_rows && p <= (1 << 29)) p <<= 1;
+  if (p > request_rows) p >>= 1;
+  while (p >= lo) {
+    if (p != request_rows) widths.push_back(p);
+    p >>= 1;
+  }
+  if (widths.back() > lo) widths.push_back(lo);
+
+  for (int pr : widths) {
+    // 1. Single sub-batch per pass (pass_by_pass with pass_rows = pr), only when pr <= sub_cap.
+    if (pr <= sub_cap) {
+      HandPlanShape sh;
+      sh.rows = request_rows;
+      sh.pass_rows = (pr < request_rows) ? pr : 0;
+      sh.order = ManifestOrder::pass_by_pass;
+      sh.sub_rows = 0;
+      out.push_back(sh);
+    }
+    // 2. layer_by_layer sub-batches strictly narrower than pr and <= sub_cap.
+    for (int sr : widths) {
+      if (sr >= pr || sr > sub_cap) continue;
+      HandPlanShape sh;
+      sh.rows = request_rows;
+      sh.pass_rows = (pr < request_rows) ? pr : 0;
+      sh.order = ManifestOrder::layer_by_layer;
+      sh.sub_rows = sr;
+      out.push_back(sh);
+    }
+  }
+  return out;
+}
+
+namespace {
+
+ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   ResidencySolverResult out;
   auto fail = [&](const std::string& msg) {
     out.ok = false;
@@ -830,6 +1013,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       input.moves_off_device_in_other_phase.size() != m.objects.size()) {
     return fail("solve_prefill_residency: moves_off_device_in_other_phase size does not match manifest objects");
   }
+  out.speed_stats = input.speeds.stats;
 
   const std::vector<ObjectMeta> meta = analyze_weight_objects(m, input.moves_off_device_in_other_phase);
   const std::vector<EquivalenceClass> classes = build_weight_classes(m, meta);
@@ -910,6 +1094,17 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
           last_infeasible_reason = cur.wr.error ? cur.wr.error : "walk failed";
           continue;
         }
+        // Fast floor refusal: making weights resident can shrink held VRAM by at most stream_arena_bytes.
+        // If even arena_peak_bytes - stream_arena_bytes exceeds device_bytes, no residency can fit this shape/depth.
+        if (input.budgets.device_bytes > 0 &&
+            cur.wr.arena_peak_bytes > input.budgets.device_bytes + cur.wr.stream_arena_bytes) {
+          std::ostringstream ss;
+          ss << "pull_ahead=" << pull_ahead << " floor non-arena VRAM ("
+             << (cur.wr.arena_peak_bytes - cur.wr.stream_arena_bytes) << " B, held=" << cur.wr.arena_peak_bytes
+             << " B) exceeds device budget (" << input.budgets.device_bytes << " B)";
+          last_infeasible_reason = ss.str();
+          continue;
+        }
 
         // Check device-budget floor (streaming everything); if even streaming everything exceeds held VRAM, this
         // pull_ahead cannot fit unless making some peak-arena layer resident shrinks the arena.
@@ -927,23 +1122,60 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
           return input.budgets.pinned_bytes == 0 || cand.wr.host_peak_bytes <= input.budgets.pinned_bytes;
         };
 
+        // Map object id -> equivalence class index for fast stalled-pull attribution.
+        std::vector<int> obj_to_class(m.objects.size(), -1);
+        for (size_t g = 0; g < classes.size(); ++g) {
+          for (int id : classes[g].object_ids) obj_to_class[size_t(id)] = int(g);
+        }
+
         // Phase 1: Stall-Elimination Marginal-Gain Loop (directly minimizes total_ms).
+        // Attributes exposed transfer stalls directly to the equivalence classes pulled/staged into stalled steps,
+        // evaluating only top stalled classes per round and promoting whole-class batches when profitable.
         while (cur.timing.valid && cur.timing.exposed_transfer_total_ms > kMsEps) {
-          int last_stalled_step = -1;
+          std::vector<double> class_stall_weight(classes.size(), 0.0);
+          auto credit_pieces = [&](const std::vector<Piece>& pieces, double exp_ms) {
+            for (const Piece& p : pieces) {
+              if (p.object < 0 || size_t(p.object) >= obj_to_class.size()) continue;
+              const int g = obj_to_class[size_t(p.object)];
+              if (g >= 0 && res_counts[size_t(g)] < int(classes[size_t(g)].object_ids.size())) {
+                class_stall_weight[size_t(g)] += exp_ms;
+              }
+            }
+          };
           for (const auto& st : cur.timing.steps) {
-            if (st.exposed_transfer_ms > kMsEps) last_stalled_step = std::max(last_stalled_step, st.step_index);
+            if (st.exposed_transfer_ms <= kMsEps) continue;
+            if (st.step_index < pull_ahead) {
+              credit_pieces(cur.wr.pull_before_first, st.exposed_transfer_ms);
+              credit_pieces(cur.wr.stage_before_first, st.exposed_transfer_ms);
+            } else {
+              const int issuer = st.step_index - pull_ahead;
+              credit_pieces(cur.wr.steps[size_t(issuer)].pull_for_next, st.exposed_transfer_ms);
+              const int stager = issuer - (stage_ahead > 0 ? stage_ahead : pull_ahead);
+              if (stager >= 0) credit_pieces(cur.wr.steps[size_t(stager)].stage, st.exposed_transfer_ms);
+              else credit_pieces(cur.wr.stage_before_first, st.exposed_transfer_ms);
+            }
           }
-          if (last_stalled_step < 0) break;
+
+          std::vector<size_t> cand_classes;
+          for (size_t g = 0; g < classes.size(); ++g) {
+            if (class_stall_weight[g] > 0.0) cand_classes.push_back(g);
+          }
+          if (cand_classes.empty()) break;
+
+          // Rank candidate stalled classes by analytical stall-ms / byte (keep top 8 for exact walk evaluation).
+          std::sort(cand_classes.begin(), cand_classes.end(), [&](size_t a, size_t b) {
+            const double da = class_stall_weight[a] / double(std::max<uint64_t>(classes[a].bytes, 1));
+            const double db = class_stall_weight[b] / double(std::max<uint64_t>(classes[b].bytes, 1));
+            if (da != db) return da > db;
+            return a < b;
+          });
+          if (cand_classes.size() > 8) cand_classes.resize(8);
 
           int best_g = -1;
           double best_density = -1.0;
           EvaluatedPlan best_cand;
 
-          for (size_t g = 0; g < classes.size(); ++g) {
-            if (res_counts[g] >= int(classes[g].object_ids.size())) continue;
-            // Only classes that can feed a stalled step (pulled/staged at or before last_stalled_step).
-            if (classes[g].first_use_step > last_stalled_step) continue;
-
+          for (size_t g : cand_classes) {
             res_counts[g] += 1;
             EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, pull_ahead, stage_ahead, input, wopt,
                                                     &out.walks_evaluated);
@@ -967,6 +1199,33 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
           if (best_g < 0) break;
           res_counts[size_t(best_g)] += 1;
           cur = std::move(best_cand);
+          // While best_g still has remaining identical objects and adding another reduces total_ms by at least 95%
+          // of the marginal gain, continue advancing best_g in exponential steps (avoids re-scanning all classes for
+          // each identical expert group in the same layer).
+          const int rem_after = int(classes[size_t(best_g)].object_ids.size()) - res_counts[size_t(best_g)];
+          if (rem_after > 0 && cur.timing.exposed_transfer_total_ms > kMsEps) {
+            int step = 1;
+            while (res_counts[size_t(best_g)] < int(classes[size_t(best_g)].object_ids.size()) &&
+                   cur.timing.exposed_transfer_total_ms > kMsEps) {
+              const int try_k =
+                  std::min(step, int(classes[size_t(best_g)].object_ids.size()) - res_counts[size_t(best_g)]);
+              res_counts[size_t(best_g)] += try_k;
+              EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, pull_ahead, stage_ahead, input,
+                                                      wopt, &out.walks_evaluated);
+              if (cand.timing.valid && dev_fits(cand) && pinned_fits(cand) && ram_ok_or_improved(cand, cur) &&
+                  cur.timing.total_ms - cand.timing.total_ms > kMsEps) {
+                cur = std::move(cand);
+                step = std::min(step * 2, 8);
+              } else {
+                res_counts[size_t(best_g)] -= try_k;
+                if (step > 1) {
+                  step /= 2;
+                } else {
+                  break;
+                }
+              }
+            }
+          }
         }
 
         // Phase 2: Value-Density Packing for RAM feasibility and minimum bus/staging traffic within device_bytes.
@@ -1060,19 +1319,35 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
         // smaller byte size / better host-copy elimination than out_g) to keep runtime sub-second.
         bool improved_swap = true;
         int swap_rounds = 0;
-        while (improved_swap && swap_rounds < 4) {
+        while (improved_swap && swap_rounds < 3) {
           improved_swap = false;
           ++swap_rounds;
           const bool stalled = cur.timing.exposed_transfer_total_ms > kMsEps;
+          std::vector<uint8_t> feeds_stall(classes.size(), 0);
+          if (stalled) {
+            for (const auto& st : cur.timing.steps) {
+              if (st.exposed_transfer_ms <= kMsEps) continue;
+              const auto& pieces = (st.step_index < pull_ahead)
+                                       ? cur.wr.pull_before_first
+                                       : cur.wr.steps[size_t(st.step_index - pull_ahead)].pull_for_next;
+              for (const Piece& p : pieces) {
+                if (p.object >= 0 && size_t(p.object) < obj_to_class.size()) {
+                  const int g = obj_to_class[size_t(p.object)];
+                  if (g >= 0) feeds_stall[size_t(g)] = 1;
+                }
+              }
+            }
+          }
           for (size_t out_g = 0; out_g < classes.size() && !improved_swap; ++out_g) {
             if (res_counts[out_g] <= 0) continue;
             for (size_t in_g = 0; in_g < classes.size(); ++in_g) {
               if (in_g == out_g || res_counts[in_g] >= int(classes[in_g].object_ids.size())) continue;
+              const bool stall_swap = stalled && feeds_stall[in_g] != 0 && feeds_stall[out_g] == 0;
               const bool better_density = classes[in_g].pull_count > classes[out_g].pull_count;
               const bool equal_density_better_ram =
                   (classes[in_g].pull_count == classes[out_g].pull_count) &&
                   (!classes[in_g].moves_off_other_phase && classes[out_g].moves_off_other_phase);
-              if (!stalled && !better_density && !equal_density_better_ram) continue;
+              if (!stall_swap && !better_density && !equal_density_better_ram) continue;
               res_counts[out_g] -= 1;
               res_counts[in_g] += 1;
               EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, pull_ahead, stage_ahead, input,
@@ -1151,6 +1426,116 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
        << out.timing.total_ms << " ms";
   out.plan_json = format_hand_plan_json(out.hand_plan, desc.str());
   return out;
+}
+
+}  // namespace
+
+ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input) {
+  if (!input.build_manifest || !input.build_speeds) {
+    return solve_single_shape(input);
+  }
+  ResidencySolverResult best;
+  std::vector<ShapeCandidateSummary> summaries;
+  size_t total_walks = 0;
+
+  std::vector<HandPlanShape> shapes =
+      input.candidate_shapes.empty()
+          ? default_candidate_shapes(input.shape.rows, input.min_shape_rows, input.max_shape_rows)
+          : input.candidate_shapes;
+  if (input.max_shape_rows > 0) {
+    shapes.erase(std::remove_if(shapes.begin(), shapes.end(),
+                                [&](const HandPlanShape& sh) {
+                                  const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+                                  const int step_r =
+                                      (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pr)
+                                          ? sh.sub_rows
+                                          : pr;
+                                  return step_r > input.max_shape_rows;
+                                }),
+                 shapes.end());
+  }
+  if (shapes.empty()) {
+    best.ok = false;
+    best.error = "solve_prefill_residency: no candidate shapes to evaluate";
+    return best;
+  }
+
+  std::string last_err;
+  for (const HandPlanShape& sh : shapes) {
+    ShapeCandidateSummary sum;
+    sum.shape = sh;
+
+    const ResourceManifest m = input.build_manifest(sh);
+    if (m.steps.empty()) {
+      sum.feasible = false;
+      sum.error = "empty manifest";
+      last_err = sum.error;
+      summaries.push_back(std::move(sum));
+      continue;
+    }
+
+    PrefillStepSpeeds sp;
+    std::string sp_err;
+    if (!input.build_speeds(m, sh, &sp, &sp_err)) {
+      sum.feasible = false;
+      sum.error = sp_err.empty() ? "speed extraction failed" : sp_err;
+      last_err = sum.error;
+      summaries.push_back(std::move(sum));
+      continue;
+    }
+    sum.speed_stats = sp.stats;
+
+    ResidencySolverInput sub = input;
+    sub.build_manifest = {};
+    sub.build_speeds = {};
+    sub.build_other_phase_mask = {};
+    sub.candidate_shapes.clear();
+    sub.manifest = &m;
+    sub.shape = sh;
+    sub.speeds = std::move(sp);
+    if (input.build_other_phase_mask) {
+      sub.moves_off_device_in_other_phase = input.build_other_phase_mask(m);
+    } else {
+      sub.moves_off_device_in_other_phase.clear();
+    }
+
+    ResidencySolverResult r = solve_single_shape(sub);
+    total_walks += r.walks_evaluated;
+    sum.walks_evaluated = r.walks_evaluated;
+    if (r.ok) {
+      sum.feasible = true;
+      sum.total_ms = r.timing.total_ms;
+      sum.compute_ms = r.timing.compute_total_ms;
+      sum.exposed_transfer_ms = r.timing.exposed_transfer_total_ms;
+      sum.vmm_pass_ms = r.timing.vmm_pass_total_ms;
+      sum.held_vram_bytes = r.held_vram_bytes;
+      sum.resident_weight_bytes = r.resident_weight_bytes;
+      sum.resident_weight_objects = r.resident_weight_objects;
+      sum.pinned_peak_bytes = r.pinned_peak_bytes;
+      sum.pageable_bytes = r.walk_result.pageable_bytes;
+      sum.private_host_ram_bytes = r.private_host_ram_bytes;
+      sum.h2d_total_bytes = r.walk_result.h2d_total;
+      sum.d2h_total_bytes = r.walk_result.d2h_total;
+      sum.stage_bytes_total = r.timing.stage_bytes_total;
+      sum.pull_ahead = r.walk_plan.pull_ahead;
+      sum.stage_ahead = r.walk_plan.stage_ahead;
+      if (!best.ok || better_plan(r.timing, r.walk_result, best.timing, best.walk_result)) {
+        best = std::move(r);
+      }
+    } else {
+      sum.feasible = false;
+      sum.error = r.error;
+      last_err = r.error;
+    }
+    summaries.push_back(std::move(sum));
+  }
+
+  best.walks_evaluated = total_walks;
+  best.evaluated_shapes = std::move(summaries);
+  if (!best.ok) {
+    best.error = "solve_prefill_residency: no candidate shape fits budgets (" + last_err + ")";
+  }
+  return best;
 }
 
 }  // namespace flyx::plan

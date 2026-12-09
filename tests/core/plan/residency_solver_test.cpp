@@ -42,6 +42,7 @@ using interfaces::ResourceStep;
 using interfaces::StepKind;
 using interfaces::StepUse;
 using plan::HandPlan;
+using plan::HandPlanShape;
 using plan::Keep;
 using plan::PrefillBudgets;
 using plan::PrefillStepSpeeds;
@@ -372,6 +373,125 @@ void test_monotonic_device_budget_sweep_synthetic() {
   check(!refused.ok, "device budget below floor is refused cleanly (never yields a plan that does not fit)");
 }
 
+// Verifies joint shape (pass_rows x sub_rows) + residency trade-off and pass_rows JSON round-trip.
+void test_joint_shape_and_residency_tradeoff() {
+  // Helper: build a synthetic 2-layer manifest whose workspace scales linearly with step rows and whose
+  // per-row compute is faster at wider step rows (simulating GEMM saturation).
+  auto build_m = [](const HandPlanShape& sh) -> ResourceManifest {
+    const int total = sh.rows;
+    const int pr = (sh.pass_rows > 0 && sh.pass_rows < total) ? sh.pass_rows : total;
+    const int sr = (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pr) ? sh.sub_rows : pr;
+    const int chunks = (total + pr - 1) / pr;
+    const int slices = (pr + sr - 1) / sr;
+    ResourceManifest m;
+    // 2 layer weights (256 KiB each) + 1 embed (256 KiB).
+    auto add_w = [&](int id, ObjectKind kind, OwnerKind ok, int oidx, const char* name) {
+      interfaces::ResourceObject o;
+      o.id = id;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {ok, oidx};
+      o.bytes = 256ull << 10;
+      o.slices = 1;
+      o.persistent = false;
+      m.objects.push_back(std::move(o));
+    };
+    add_w(0, ObjectKind::embed_weights, OwnerKind::model, 0, "embed");
+    add_w(1, ObjectKind::dense_weights, OwnerKind::layer, 0, "L0");
+    add_w(2, ObjectKind::dense_weights, OwnerKind::layer, 1, "L1");
+    for (int c = 0; c < chunks; ++c) {
+      for (int s = 0; s < slices; ++s) {
+        ResourceStep em;
+        em.kind = StepKind::embed;
+        em.name = "embed c" + std::to_string(c) + " s" + std::to_string(s);
+        em.chunk = c;
+        em.slice = s;
+        em.rows = sr;
+        em.uses.push_back({0, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+        em.workspace_ops = {{"ws", uint64_t(sr) * 128ull, {{"ws", uint64_t(sr) * 128ull}}}};
+        m.steps.push_back(std::move(em));
+      }
+      for (int l = 0; l < 2; ++l) {
+        for (int s = 0; s < slices; ++s) {
+          ResourceStep st;
+          st.kind = StepKind::layer;
+          st.name = "L" + std::to_string(l) + " c" + std::to_string(c) + " s" + std::to_string(s);
+          st.visit = l;
+          st.physical_layer = l;
+          st.chunk = c;
+          st.slice = s;
+          st.rows = sr;
+          st.uses.push_back({1 + l, 0, 256ull << 10, Access::read, 0, 0, 0, 0});
+          st.workspace_ops = {{"ws", uint64_t(sr) * 256ull, {{"ws", uint64_t(sr) * 256ull}}}};
+          m.steps.push_back(std::move(st));
+        }
+      }
+    }
+    return m;
+  };
+  auto build_sp = [](const ResourceManifest& m, const HandPlanShape&, PrefillStepSpeeds* out, std::string*) -> bool {
+    out->step_compute_ms.assign(m.steps.size(), 0.0);
+    // Wider step rows are strictly faster per row: fixed 2.0 ms overhead per launch + 0.001 ms/row.
+    for (size_t i = 0; i < m.steps.size(); ++i) {
+      out->step_compute_ms[i] = 2.0 + 0.001 * double(m.steps[i].rows);
+    }
+    out->pcie_h2d_bytes_per_ms = 256.0 * 1024.0 / 0.5;  // 0.5 ms per 256 KiB weight (fast enough to hide behind compute)
+    out->pcie_d2h_bytes_per_ms = out->pcie_h2d_bytes_per_ms;
+    out->stage_bytes_per_ms = out->pcie_h2d_bytes_per_ms;
+    return true;
+  };
+
+  // Case 1: Generous VRAM (2048 KiB) -> solver prefers widest single-pass shape (4096 rows, 1024 KiB ws) over narrower.
+  ResidencySolverInput in;
+  in.shape.rows = 4096;
+  in.min_shape_rows = 1024;
+  in.build_manifest = build_m;
+  in.build_speeds = build_sp;
+  in.budgets.device_bytes = 2048ull << 10;
+  in.budgets.pinned_bytes = 4096ull << 10;
+  in.budgets.ram_bytes = 8192ull << 10;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  const auto wide_res = plan::solve_prefill_residency(in);
+  check(wide_res.ok, "joint wide solve succeeded (" + wide_res.error + ")");
+  check(wide_res.evaluated_shapes.size() >= 4, "joint solve evaluated multiple candidate shapes");
+  check(wide_res.hand_plan.shape.pass_rows == 0 && wide_res.hand_plan.shape.order == ManifestOrder::pass_by_pass,
+        "joint solve picks widest single-pass shape when it fits");
+
+  // Case 2: Tight VRAM (1152 KiB) -> 4096-row workspace (1024 KiB) + arena (512 KiB) = 1536 KiB overflows!
+  // Solver must narrow to 2048-row width (512 KiB ws + 512 KiB arena = 1024 KiB <= 1152 KiB) and round-trip pass_rows.
+  in.budgets.device_bytes = 1152ull << 10;
+  const auto tight_res = plan::solve_prefill_residency(in);
+  check(tight_res.ok, "joint tight solve succeeded by narrowing shape (" + tight_res.error + ")");
+  check(tight_res.held_vram_bytes <= in.budgets.device_bytes, "narrowed shape fits tight device budget");
+  check(tight_res.hand_plan.shape.pass_rows == 2048 || tight_res.hand_plan.shape.sub_rows == 2048,
+        "narrowed shape chose 2048-row width");
+  {
+    const ResourceManifest tm = build_m(tight_res.hand_plan.shape);
+    verify_json_roundtrip_and_fit(tm, tight_res, in.budgets, "joint_tight");
+    ManifestRequest base;
+    base.context = 4096;
+    const ManifestRequest req = plan::hand_plan_request(tight_res.hand_plan, base);
+    std::string serr;
+    check(plan::check_hand_plan_shape(tight_res.hand_plan, req, &serr),
+          "narrowed shape passes check_hand_plan_shape (" + serr + ")");
+  }
+
+  // Case 3: max_shape_rows cap (like CUDA kMaxPrefillRows = 16384) filters shapes with step rows > cap.
+  in.budgets.device_bytes = 2048ull << 10;
+  in.max_shape_rows = 2048;
+  const auto capped_res = plan::solve_prefill_residency(in);
+  check(capped_res.ok, "joint capped solve succeeded (" + capped_res.error + ")");
+  for (const auto& s : capped_res.evaluated_shapes) {
+    const int pr = (s.shape.pass_rows > 0 && s.shape.pass_rows < s.shape.rows) ? s.shape.pass_rows : s.shape.rows;
+    const int step_r =
+        (s.shape.order == ManifestOrder::layer_by_layer && s.shape.sub_rows > 0 && s.shape.sub_rows < pr)
+            ? s.shape.sub_rows
+            : pr;
+    check(step_r <= 2048, "max_shape_rows cap excludes shapes exceeding cap");
+  }
+}
+
 std::vector<std::pair<std::string, std::string>> default_stage_kernels() {
   return {
       {"attn_qkv", "cuda_attn_qkv"},
@@ -521,42 +641,71 @@ void test_real_inkling_model(const std::string& plans_dir) {
     }
   }
 
-  plan::StepWorkFn step_work = [&](int step_idx, int rows, int ctx_pos) -> std::optional<interfaces::LayerWork> {
-    const auto& st = m.steps[size_t(step_idx)];
-    interfaces::LayerWorkInput lwi;
-    lwi.shape.rows = rows;
-    lwi.shape.rows_per_pass = rows;
-    lwi.shape.context_pos = ctx_pos;
-    lwi.shape.weight_dtype = FLYX_DT_BF16;
-    lwi.shape.compute_dtype = FLYX_DT_BF16;
-    lwi.shape.kv_dtype = FLYX_DT_BF16;
-    lwi.stage_kernels = kernels;
-    if (st.kind == StepKind::embed) {
-      lwi.kind = interfaces::LayerKind::embed;
-      lwi.placement.dense_on_device = false;  // matches measured prefill_embed_host in model startup cache
-      return model->layer_work(lwi);
-    }
-    if (st.kind == StepKind::head) {
-      lwi.kind = interfaces::LayerKind::head;
-      lwi.shape.logits_rows = 1;
+  auto make_step_work = [&](const ResourceManifest& target_m) -> plan::StepWorkFn {
+    return [&model, &kernels, &visit_moe, &target_m](int step_idx, int rows, int ctx_pos) -> std::optional<interfaces::LayerWork> {
+      const auto& st = target_m.steps[size_t(step_idx)];
+      interfaces::LayerWorkInput lwi;
+      lwi.shape.rows = rows;
+      lwi.shape.rows_per_pass = rows;
+      lwi.shape.context_pos = ctx_pos;
+      lwi.shape.weight_dtype = FLYX_DT_BF16;
+      lwi.shape.compute_dtype = FLYX_DT_BF16;
+      lwi.shape.kv_dtype = FLYX_DT_BF16;
+      lwi.stage_kernels = kernels;
+      if (st.kind == StepKind::embed) {
+        lwi.kind = interfaces::LayerKind::embed;
+        lwi.placement.dense_on_device = false;  // matches measured prefill_embed_host in model startup cache
+        return model->layer_work(lwi);
+      }
+      if (st.kind == StepKind::head) {
+        bool uses_head_w = false;
+        for (const auto& u : st.uses) {
+          if (u.object >= 0 && size_t(u.object) < target_m.objects.size() &&
+              target_m.objects[size_t(u.object)].kind == ObjectKind::head_weights) {
+            uses_head_w = true;
+            break;
+          }
+        }
+        if (!uses_head_w) {
+          // Earlier sub-batch of head in layer_by_layer only runs residual mix / taps (no head GEMM).
+          interfaces::LayerWork empty_lw;
+          empty_lw.valid = true;
+          return empty_lw;
+        }
+        lwi.kind = interfaces::LayerKind::head;
+        lwi.shape.logits_rows = 1;
+        lwi.placement.dense_on_device = true;
+        return model->layer_work(lwi);
+      }
+      lwi.kind = interfaces::LayerKind::transformer;
+      lwi.layer_index = st.visit;
       lwi.placement.dense_on_device = true;
+      lwi.placement.gpu_kv_positions = ctx_pos + rows;
+      if (st.visit >= 0 && size_t(st.visit) < visit_moe.size()) {
+        interfaces::LayerWorkInput::ScalarExpertSummary se;
+        se.resident_count = visit_moe[size_t(st.visit)].first;
+        se.hot_distinct = double(se.resident_count);
+        se.hot_rows = double(rows) * double(visit_moe[size_t(st.visit)].second);
+        se.cold_distinct = 0.0;
+        se.cold_rows = 0.0;
+        se.counted_by = interfaces::BytesCountedBy::bound;
+        lwi.scalar_experts = se;
+      }
       return model->layer_work(lwi);
+    };
+  };
+
+  auto build_decode_mask = [](const ResourceManifest& target_m) -> std::vector<uint8_t> {
+    std::vector<uint8_t> mask(target_m.objects.size(), 0);
+    for (const auto& o : target_m.objects) {
+      if (!plan::is_weight_object_kind(o.kind)) continue;
+      if (o.kind == ObjectKind::embed_weights ||
+          (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && o.owner.index >= 20 &&
+           o.expert_first >= 20)) {
+        mask[size_t(o.id)] = 1;
+      }
     }
-    lwi.kind = interfaces::LayerKind::transformer;
-    lwi.layer_index = st.visit;
-    lwi.placement.dense_on_device = true;
-    lwi.placement.gpu_kv_positions = ctx_pos + rows;
-    if (st.visit >= 0 && size_t(st.visit) < visit_moe.size()) {
-      interfaces::LayerWorkInput::ScalarExpertSummary se;
-      se.resident_count = visit_moe[size_t(st.visit)].first;
-      se.hot_distinct = double(se.resident_count);
-      se.hot_rows = double(rows) * double(visit_moe[size_t(st.visit)].second);
-      se.cold_distinct = 0.0;
-      se.cold_rows = 0.0;
-      se.counted_by = interfaces::BytesCountedBy::bound;
-      lwi.scalar_experts = se;
-    }
-    return model->layer_work(lwi);
+    return mask;
   };
 
   PrefillStepSpeeds speeds;
@@ -566,7 +715,8 @@ void test_real_inkling_model(const std::string& plans_dir) {
   vmm_home.map_ms_per_granule = 0.001;
   vmm_home.unmap_ms_per_granule = 0.064;
   vmm_home.access_ms_per_granule = 0.017;
-  const bool extracted = plan::extract_prefill_step_speeds(m, speed, step_work, 27700000.0, vmm_home, &speeds, &err);
+  const bool extracted =
+      plan::extract_prefill_step_speeds(m, speed, make_step_work(m), 27700000.0, vmm_home, &speeds, &err);
   check(extracted, "extract_prefill_step_speeds succeeded on real Inkling-2-Mini (" + err + ")");
   if (speeds.step_compute_ms.empty()) return;
 
@@ -679,6 +829,197 @@ void test_real_inkling_model(const std::string& plans_dir) {
     const auto r = plan::solve_prefill_residency(too_small);
     check(!r.ok, "real Inkling 8192 MiB device budget is refused cleanly");
   }
+
+  // Joint Shape x Residency Comparison for 32K, 64K (main case), and 128K.
+  auto format_shape_label = [](const HandPlanShape& sh) {
+    const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+    char buf[96];
+    if (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pr) {
+      std::snprintf(buf, sizeof(buf), "lbl p=%d s=%d", pr, sh.sub_rows);
+    } else {
+      std::snprintf(buf, sizeof(buf), "pbp p=%d", pr);
+    }
+    return std::string(buf);
+  };
+
+  auto run_joint_request = [&](const char* title, int req_rows, int64_t ctx_len,
+                               const std::vector<HandPlanShape>& cands, const char* out_env_var,
+                               ResidencySolverResult* best_out) {
+    ResidencySolverInput jin;
+    jin.shape.rows = req_rows;
+    jin.budgets = home_budgets;
+    jin.candidate_shapes = cands;
+    jin.candidate_pull_ahead = {1};
+    jin.candidate_stage_ahead = {2};
+    jin.plan_name = std::string("inkling2-") + std::to_string(req_rows / 1024) + "k-solved";
+    jin.model_name = "inkling2";
+    jin.build_manifest = [&](const HandPlanShape& sh) {
+      ManifestRequest b;
+      b.context = ctx_len;
+      HandPlan hp;
+      hp.shape = sh;
+      return model->resource_manifest(plan::hand_plan_request(hp, b));
+    };
+    jin.build_speeds = [&](const ResourceManifest& tm, const HandPlanShape&, PrefillStepSpeeds* out_sp,
+                           std::string* serr) {
+      return plan::extract_prefill_step_speeds(tm, speed, make_step_work(tm), 27700000.0, vmm_home, out_sp, serr);
+    };
+    jin.build_other_phase_mask = build_decode_mask;
+
+    const auto res = plan::solve_prefill_residency(jin);
+    check(res.ok, std::string(title) + " joint solve succeeded (" + res.error + ")");
+    if (res.ok) {
+      const ResourceManifest bm = jin.build_manifest(res.hand_plan.shape);
+      verify_json_roundtrip_and_fit(bm, res, home_budgets, title);
+    }
+
+    std::printf("\n=== %s (rows=%d, ctx=%lld, 15109 MiB VRAM, 14.93 GB pinned, 28 GiB RAM) ===\n", title, req_rows,
+                static_cast<long long>(ctx_len));
+    std::printf("  %-18s | status |  total ms |   comp ms |  exp ms |  vmm ms |  res MiB | held MiB |  H2D MiB |  D2H MiB | privRAM MiB | ex/in/xr/xc/as\n",
+                "shape");
+    for (const auto& s : res.evaluated_shapes) {
+      const std::string lbl = format_shape_label(s.shape);
+      if (!s.feasible) {
+        std::printf("  %-18s | REFUSE | %s\n", lbl.c_str(), s.error.c_str());
+        continue;
+      }
+      const bool is_best = res.ok &&
+                           s.shape.pass_rows == res.hand_plan.shape.pass_rows &&
+                           s.shape.order == res.hand_plan.shape.order &&
+                           s.shape.sub_rows == res.hand_plan.shape.sub_rows;
+      std::printf("  %-18s | %s | %9.1f | %9.1f | %7.1f | %7.1f | %8.1f | %8.1f | %8.1f | %8.1f | %11.1f | %d/%d/%d/%d/%d\n",
+                  lbl.c_str(), is_best ? " BEST " : "  ok  ", s.total_ms, s.compute_ms, s.exposed_transfer_ms,
+                  s.vmm_pass_ms, double(s.resident_weight_bytes) / double(1ull << 20),
+                  double(s.held_vram_bytes) / double(1ull << 20), double(s.h2d_total_bytes) / double(1ull << 20),
+                  double(s.d2h_total_bytes) / double(1ull << 20),
+                  double(s.private_host_ram_bytes) / double(1ull << 20), s.speed_stats.exact_stages,
+                  s.speed_stats.interpolated_stages, s.speed_stats.extrapolated_rows_stages,
+                  s.speed_stats.extrapolated_ctx_stages, s.speed_stats.extrapolated_attn_split_stages);
+    }
+    if (res.ok && out_env_var) {
+      if (const char* p = std::getenv(out_env_var); p && *p) {
+        std::ofstream ofs(p);
+        ofs << res.plan_json;
+        std::printf("  wrote %s JSON to %s\n", title, p);
+      }
+    }
+    if (best_out) *best_out = res;
+    std::fflush(stdout);
+  };
+
+  auto mk_shape = [](int rows, int pr, ManifestOrder ord, int sr) {
+    HandPlanShape sh;
+    sh.rows = rows;
+    sh.pass_rows = (pr < rows) ? pr : 0;
+    sh.order = ord;
+    sh.sub_rows = (ord == ManifestOrder::layer_by_layer) ? sr : 0;
+    return sh;
+  };
+
+  // 1) 32K Joint Shape x Residency (sub_rows 4096/8192/16384/32768 + pass_by_pass 4096/8192/16384).
+  ResidencySolverResult best_32k;
+  run_joint_request("Joint 32K", 32768, 33280,
+                    std::vector<HandPlanShape>{
+                        mk_shape(32768, 32768, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(32768, 32768, ManifestOrder::layer_by_layer, 16384),
+                        mk_shape(32768, 32768, ManifestOrder::layer_by_layer, 8192),
+                        mk_shape(32768, 32768, ManifestOrder::layer_by_layer, 4096),
+                        mk_shape(32768, 16384, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(32768, 8192, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(32768, 4096, ManifestOrder::pass_by_pass, 0),
+                    },
+                    "FLYX_SOLVER_OUT_32K_JOINT_JSON", &best_32k);
+
+  // 2) 64K Joint Shape x Residency (MAIN CASE).
+  ResidencySolverResult best_64k;
+  run_joint_request("Joint 64K", 65536, 66048,
+                    std::vector<HandPlanShape>{
+                        mk_shape(65536, 65536, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 32768),
+                        mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 16384),
+                        mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 8192),
+                        mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 4096),
+                        mk_shape(65536, 32768, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(65536, 32768, ManifestOrder::layer_by_layer, 16384),
+                        mk_shape(65536, 32768, ManifestOrder::layer_by_layer, 8192),
+                        mk_shape(65536, 16384, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(65536, 8192, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(65536, 4096, ManifestOrder::pass_by_pass, 0),
+                    },
+                    "FLYX_SOLVER_OUT_64K_JSON", &best_64k);
+
+  // Direct 64K alternatives comparison:
+  //   (a) 64K solver pick
+  //   (b) Owner-style all-streamed ring-2 pageable at 64K (tested on key shapes: pbp 65536, lbl 32768, lbl 16384, pbp 32768, pbp 16384)
+  //   (c) 32K solved residency (5341.8 MiB) reused at 64K (tested on key shapes)
+  std::printf("\n=== 64K Main Case: Solver Pick vs Owner-Style All-Streamed Ring-2 vs 32K Solved Residency Reused ===\n");
+  auto eval_fixed_rules_64k = [&](const char* label, const HandPlan& rules_src, const HandPlanShape& sh) {
+    HandPlan hp = rules_src;
+    hp.shape = sh;
+    ManifestRequest b;
+    b.context = 66048;
+    const ResourceManifest m64 = model->resource_manifest(plan::hand_plan_request(hp, b));
+    plan::WalkPlan wp64;
+    std::string werr;
+    if (!plan::build_hand_plan_walk(hp, m64, &wp64, &werr)) {
+      std::printf("  %-34s | %-18s | BUILD_FAIL: %s\n", label, format_shape_label(sh).c_str(), werr.c_str());
+      return;
+    }
+    wp64.moves_off_device_in_other_phase = build_decode_mask(m64);
+    plan::WalkOptions wo64;
+    wo64.vmm = vmm_home;
+    wo64.stage_bw_bytes_per_ms = 27700000.0;
+    const auto wr64 = plan::walk(m64, wp64, wo64);
+    PrefillStepSpeeds sp64;
+    std::string serr;
+    const bool ok_sp =
+        plan::extract_prefill_step_speeds(m64, speed, make_step_work(m64), 27700000.0, vmm_home, &sp64, &serr);
+    const auto pt64 = ok_sp ? plan::price_walk_pass(m64, wp64, wr64, sp64) : plan::PassTiming{};
+    const uint64_t priv_ram = wr64.host_peak_bytes + wr64.pageable_bytes;
+    const bool fits = wr64.valid && pt64.valid && wr64.arena_peak_bytes <= home_budgets.device_bytes &&
+                      wr64.host_peak_bytes <= home_budgets.pinned_bytes && priv_ram <= home_budgets.ram_bytes;
+    std::printf("  %-34s | %-18s | %s | total=%7.1f ms (comp=%7.1f exp=%5.1f vmm=%5.1f) | res=%7.1f MiB held=%7.1f MiB | H2D=%8.1f D2H=%7.1f | pinned=%7.1f pg=%7.1f privRAM=%7.1f MiB\n",
+                label, format_shape_label(sh).c_str(), fits ? " FITS " : "OVERFL", pt64.total_ms,
+                pt64.compute_total_ms, pt64.exposed_transfer_total_ms, pt64.vmm_pass_total_ms,
+                double(wr64.resident_bytes) / double(1ull << 20), double(wr64.arena_peak_bytes) / double(1ull << 20),
+                double(wr64.h2d_total) / double(1ull << 20), double(wr64.d2h_total) / double(1ull << 20),
+                double(wr64.host_peak_bytes) / double(1ull << 20), double(wr64.pageable_bytes) / double(1ull << 20),
+                double(priv_ram) / double(1ull << 20));
+  };
+
+  if (best_64k.ok) {
+    eval_fixed_rules_64k("64K Solver Pick", best_64k.hand_plan, best_64k.hand_plan.shape);
+  }
+  for (const HandPlanShape& sh : {
+           mk_shape(65536, 65536, ManifestOrder::pass_by_pass, 0),
+           mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 32768),
+           mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 16384),
+           mk_shape(65536, 32768, ManifestOrder::pass_by_pass, 0),
+           mk_shape(65536, 16384, ManifestOrder::pass_by_pass, 0),
+       }) {
+    eval_fixed_rules_64k("Owner all-streamed ring2-pageable", owner_plan, sh);
+  }
+  for (const HandPlanShape& sh : {
+           mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 32768),
+           mk_shape(65536, 65536, ManifestOrder::layer_by_layer, 16384),
+           mk_shape(65536, 32768, ManifestOrder::pass_by_pass, 0),
+           mk_shape(65536, 16384, ManifestOrder::pass_by_pass, 0),
+       }) {
+    eval_fixed_rules_64k("32K solved residency reused @64K", solved.hand_plan, sh);
+  }
+
+  // 3) 128K Joint Shape x Residency (context permitting: Inkling-2-Mini supports 1M ctx).
+  ResidencySolverResult best_128k;
+  run_joint_request("Joint 128K", 131072, 131584,
+                    std::vector<HandPlanShape>{
+                        mk_shape(131072, 131072, ManifestOrder::layer_by_layer, 32768),
+                        mk_shape(131072, 131072, ManifestOrder::layer_by_layer, 16384),
+                        mk_shape(131072, 65536, ManifestOrder::layer_by_layer, 16384),
+                        mk_shape(131072, 32768, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(131072, 16384, ManifestOrder::pass_by_pass, 0),
+                        mk_shape(131072, 8192, ManifestOrder::pass_by_pass, 0),
+                    },
+                    nullptr, &best_128k);
 }
 
 }  // namespace
@@ -690,6 +1031,7 @@ int main(int argc, char** argv) {
   test_pinned_tier_shrinks_stage_ring();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
+  test_joint_shape_and_residency_tradeoff();
   test_real_inkling_model(plans_dir);
   return test::finish("residency_solver_test");
 }
