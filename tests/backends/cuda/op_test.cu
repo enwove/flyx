@@ -47,11 +47,9 @@ void test_sublayer_boundary() {
   test_inkling2_sublayer_seqs();
 }
 
-// The run's long families, Inkling-2's rounds: the sublayer boundary and the relative attention on the rows of
-// rounds of several sequences, and a round's relative attention with the lean key loop and with far key tiles.
-// --smoke runs every family but these and DV's, and the others without their long cases (g_long_cases); --filter
-// inkling2_rounds runs these alone.  A new long family goes into this list (or one like it), not among main()'s
-// calls; a long case of a family that stays goes under g_long_cases.
+// The run's long families (docs/testing.md).  --smoke runs every family but these and DV's, and the others without
+// their long cases (g_long_cases); --filter inkling2_rounds runs these alone.  A new long family goes into this
+// list (or one like it), not among main()'s calls; a long case of a family that stays goes under g_long_cases.
 void test_inkling2_rounds() {
   test_inkling2_sublayer_seqs();
   test_inkling2_rel_seqs();

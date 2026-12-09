@@ -27,10 +27,8 @@ using Vec = std::vector<double>;
 
 inline int g_fail = 0;
 
-// The families' long cases: a kernel's further shapes (a model's own sizes), the sizes whose float64 reference takes
-// seconds, the sweeps of every row count or configuration.  cuda_op_test --smoke (ctest's cuda_ops, which the quick
-// preset takes) leaves them out: every family but DV's runs there, on its shorter cases (DV's, which is not in
-// production, runs with the long cases).  Every other run has them (ctest's cuda_ops_whole: the run without an
+// The families' long cases (docs/testing.md says which they are).  cuda_op_test --smoke (ctest's cuda_ops, which
+// the quick preset takes) leaves them out; every other run has them (ctest's cuda_ops_whole: the run without an
 // argument).  A new case that takes long goes under this.
 inline bool g_long_cases = true;
 

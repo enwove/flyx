@@ -7289,21 +7289,10 @@ int main(int argc, char** argv) {
       return flyx::test::finish("inkling2_wide_rounds");
     }
     // The CUDA run's cases are two sets: the ones ctest's inkling2_cuda runs, a smoke test (the quick preset takes it),
-    // and the long ones, which quick leaves out: rounds of several sequences, Inkling-2-Mini's head shape, the file of
-    // Q8_0 projections, the loop controllers of gate rank 32, a ring's checkpoints by position and after the reply, an
-    // adapter's parts on wide rounds, far key tiles and the loop controllers; and, of cases the smoke test keeps one
-    // form of, the other forms: the longer prompt from a checkpoint on the FP8, low-bit, mixed-weight and
-    // host K/V loads and its sampled requests, the fused rounds on the mixed-weight and mixed-expert files, on the CPU
-    // path and at the placements with no expert on the GPU and with expert_prefill_min, the decode defaults on the
-    // files of other experts beside NVFP4, the layer-major passes' generic and DSpark forms, their banks of one expert
-    // and pageable K/V, the mapped experts' copies a projection at a time and reads through the pages, the hybrid
-    // experts' other shares and the whole-expert model, DFlash2's wide and adaptive rounds on the mixed-quant file,
-    // that file with exact activations, StrataFlux's 3 bits and its binary16 cache, the two-stage draft head from bf16
-    // weights, Class K's widths between and its other files' wide passes, and the float64 backend's own drafters and
-    // its decode of 65 experts a row (its own run has them).  The run without an argument has both (ctest's
-    // inkling2_cuda_pdl and inkling2_cuda_no_pdl); --smoke leaves the long ones out and says so: a run that names no
-    // set is never the short one.  A new case of the CUDA run goes under `long_cases`.  Arguments that name none of the
-    // runs above are refused: they are not this run by another name.
+    // and the long ones, which quick leaves out (docs/testing.md lists them).  The run without an argument has both
+    // (ctest's inkling2_cuda_pdl and inkling2_cuda_no_pdl); --smoke leaves the long ones out and says so: a run that
+    // names no set is never the short one.  A new case of the CUDA run goes under `long_cases`.  Arguments that name
+    // none of the runs above are refused: they are not this run by another name.
     const bool smoke = argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--smoke";
     if (argc > 3 && !smoke) {
       std::string run = backend;
