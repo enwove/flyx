@@ -2305,12 +2305,6 @@ void scratch_group_room() {
     }
 }
 
-// The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
-// names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
-// count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
-// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide), the
-// blocks of its wide rounds' relative attention and the rows a round of several sequences takes
-// (gemm_tuning_batch_rows): its table's.
 // The table a launch asks a table's own counts by (own_table) on a GPU that runs `tuning` as the table of compute
 // capability arch_cc (0: its own table, or the one the options name).
 int own_table_of(int tuning, int arch_cc) {
@@ -2320,6 +2314,12 @@ int own_table_of(int tuning, int arch_cc) {
   return own_table(k);
 }
 
+// The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
+// names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
+// count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
+// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide), the
+// blocks of its wide rounds' relative attention and the rows a round of several sequences takes
+// (gemm_tuning_batch_rows): its table's.
 void tuning_ahead_blocks() {
   const int rtx5090 = gemm_tuning_named("rtx5090");
   require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
