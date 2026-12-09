@@ -445,10 +445,12 @@ bool batch_takes(const flyx_plan* p) {
   return true;
 }
 
-bool rows_node(const flyx_node& n) {
-  return n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_RES_RESET ||
-         n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT || n.kind == FLYX_NODE_RES_MIX;
+bool bank_node(const flyx_node& n) {
+  return n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT ||
+         n.kind == FLYX_NODE_RES_MIX;
 }
+
+bool rows_node(const flyx_node& n) { return n.kind == FLYX_NODE_RUN || n.kind == FLYX_NODE_TAP || bank_node(n); }
 
 void run_batch(const BatchPass& bp, BatchPart part) {
   // The round's parts (BatchPart): what is launched on the sequences' own state ahead of the rows, the rows' pass,

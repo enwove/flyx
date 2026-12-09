@@ -565,9 +565,7 @@ bool rel_commit(SharedRows& sr) {
 bool rel_node(SharedRows& sr, const flyx_node& n, const Block* b, bool) {
   if (n.kind == FLYX_NODE_ACCEPT) return sr.bp.seq[0].s->m->opt.fusion && rel_accept(sr);
   if (n.kind == FLYX_NODE_COMMIT) return sr.bp.seq[0].s->m->opt.fusion && rel_commit(sr);
-  if (n.kind != FLYX_NODE_RES_RESET && n.kind != FLYX_NODE_LOOP_PRELUDE && n.kind != FLYX_NODE_LOOP_NEXT &&
-      n.kind != FLYX_NODE_RES_MIX)
-    return false;
+  if (!bank_node(n)) return false;
   run_node(sr.all, n, b);
   return true;
 }

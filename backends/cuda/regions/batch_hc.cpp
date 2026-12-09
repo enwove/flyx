@@ -244,12 +244,8 @@ bool hc_context(SharedRows& sr, const flyx_node& n, const Block*, size_t at) {
 // of the loop (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX).  No hook of this stack runs one on every row (they are
 // the relative-attention stack's: rel_node), and a sequence's own pass of a shared round has no ResState for one.
 bool hc_round_target(const flyx_plan* p) {
-  for (size_t k = target_start(p); k < p->nodes.size(); ++k) {
-    const flyx_node& n = p->nodes[k];
-    if (n.kind == FLYX_NODE_RES_RESET || n.kind == FLYX_NODE_LOOP_PRELUDE || n.kind == FLYX_NODE_LOOP_NEXT ||
-        n.kind == FLYX_NODE_RES_MIX)
-      return false;
-  }
+  for (size_t k = target_start(p); k < p->nodes.size(); ++k)
+    if (bank_node(p->nodes[k])) return false;
   return true;
 }
 

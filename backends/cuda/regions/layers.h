@@ -231,6 +231,10 @@ struct SharedStack {
   void (*draft)(SharedRows& sr, std::vector<bool>* conf);
   bool (*context)(SharedRows& sr, const flyx_node& n, const Block* b, size_t at);
 };
+// Whether a node is of the AttnRes bank or of the loop (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX): among the
+// rows' nodes (rows_node), the relative-attention stack's on every row (rel_node), and in no round the
+// hyper-connection stack shares (hc_round_target).
+bool bank_node(const flyx_node& n);
 extern const SharedStack kRelStack;
 extern const SharedStack kHcStack;
 // A model's stack of a shared round: the one of its AttnRes bank, else the one of its hyper-connection streams;

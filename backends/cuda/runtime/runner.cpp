@@ -2549,7 +2549,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // (run_batch's own rows, in a model without a stack of relative-position attention or of hyper-connections:
   // the rounds of a plan with a block they do not take run one after the other too, batch_takes.)
   if (!m->batch || serial_batch_model(m) || !shares_round(plans, seqs, gens, n) ||
-      (m->need.max_bank == 0 && m->need.hc_streams == 0 && !batch_takes(plans[0])))
+      (!shared_stack(m) && !batch_takes(plans[0])))
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
