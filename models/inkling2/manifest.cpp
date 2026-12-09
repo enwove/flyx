@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 namespace flyx::models::inkling2 {
@@ -211,6 +213,11 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
       const int64_t ring_slots = (s.window + span + 63) / 64 * 64;
       kv_slots[size_t(v)] = ring_slots < kv_cap ? ring_slots : kv_cap;
       kv_ring[size_t(v)] = ring_slots < kv_cap;  // else a slot a position (KvRef::slot_of with ring 0)
+      if (std::getenv("FLYX_PRINT_KV_RING")) {  // TEMP-VERIFY (Part B sink/ring_pad check): remove after checking
+        std::fprintf(stderr, "KV_RING manifest visit=%d window=%lld slots=%lld ring=%d span=%lld ring_slots=%lld kv_cap=%lld rows_cap=%lld context=%lld\n",
+                     v, (long long)s.window, (long long)kv_slots[size_t(v)], int(kv_ring[size_t(v)]), (long long)span,
+                     (long long)ring_slots, (long long)kv_cap, (long long)rows_cap, (long long)req.context);
+      }
     }
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(s.physical_layer) + ")";
     // A ring visit's step uses at most two slot intervals (its read range can wrap the ring), one per slice.

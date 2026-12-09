@@ -3228,6 +3228,15 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
                             k.fp8 ? s->alloc<float>(w) : nullptr, k.fp8 ? s->alloc<float>(w) : nullptr};
       s->P_window = s->alloc<DevParams>(1);
     }
+    if (std::getenv("FLYX_PRINT_KV_RING") && k.window > 0) {  // TEMP-VERIFY (Part B sink/ring_pad check)
+      const int eff_ring = b.pageable ? b.page_ring : b.ring;
+      const int eff_sink = b.pageable ? b.device_positions : b.sink;
+      const int eff_pad = b.pageable ? b.page_ring_base - b.device_positions : (b.qsa_host() ? b.qsa.slots * b.qsa.group : 0);
+      std::fprintf(stderr,
+                   "KV_RING backend kv=%d window=%d sink=%d ring=%d ring_pad=%d pageable=%d qsa=%d cap=%d rows_cap=%d wide_rows=%d positions=%d\n",
+                   int(s->kv.size()), k.window, eff_sink, eff_ring, eff_pad, int(b.pageable), int(b.qsa_host()), s->cap,
+                   s->rows_cap, m->wide_rows, positions);
+    }
     s->kv.push_back(b);
   }
   if (max_qsa_enc_k_row > 0 || max_qsa_enc_v_row > 0) {

@@ -23,6 +23,7 @@ void PagedPassScope::build_active_lists() {
     }
   };
   active_lists_ = {};
+  active_lists_.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
   active_lists_.workspace_object =
       (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
   filter(src.pull_before_first, &active_lists_.pull_before_first);
@@ -69,7 +70,14 @@ PagedPassScope::~PagedPassScope() {
       if (active_step_ >= 0) {
         m_->paged->executor().abort_pass();
       } else {
-        m_->paged->executor().finish_pass();
+        try {
+          m_->paged->executor().finish_pass();
+        } catch (const std::exception& e) {
+          // finish_pass refuses loudly when the lists left acquisitions unreleased (M-2); a scope-guard
+          // destructor cannot propagate that, so surface it on stderr before aborting the remnants.
+          std::fprintf(stderr, "flyx-cuda: paged pass finish refused: %s\n", e.what());
+          m_->paged->executor().abort_pass();
+        }
       }
       if (release_on_exit_ && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
