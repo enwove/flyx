@@ -35,6 +35,17 @@ std::runtime_error mismatch(const ObjectRecord& rec, const std::string& need) {
 
 }  // namespace
 
+int64_t paged_kv_slots(const flyx_bmodel* m, int visit, size_t plane_row, bool fp8, size_t scale_row) {
+  if (!m || !m->paged || visit < 0) return -1;
+  const int id = find_plane(m, ObjectClass::kv_exact, visit, 0);
+  if (id < 0) return -1;
+  const ObjectRecord& rec = m->paged->objects().get(id);
+  const size_t row_all = plane_row + (fp8 ? scale_row : 0);
+  if (row_all == 0 || rec.logical_bytes % row_all != 0)
+    throw mismatch(rec, "a whole number of slots at " + std::to_string(row_all) + " B a slot");
+  return int64_t(rec.logical_bytes / row_all);
+}
+
 PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
                               size_t scale_row, bool ring) {
   PagedKvPlanes out;

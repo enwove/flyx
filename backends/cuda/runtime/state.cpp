@@ -2653,8 +2653,21 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     const int g = std::max(1, ix.group);
     add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
   }
+  int target_ord = 0;
   for (size_t i = 0; i < m->states.kv.size(); ++i) {
-    if (const int ring = swa_ring_slots(m, s, i)) {
+    // A bound window cache's ring is the manifest's slot count (alloc_state overrides b.ring to it),
+    // so its checkpoint slot is sized by the same count, not the sequence-width formula.
+    int ring = swa_ring_slots(m, s, i);
+    if (!m->states.kv[i].draft && m->states.kv[i].window > 0 && m->states.kv[i].layers == 1) {
+      const KvSpec& k = m->states.kv[i];
+      if (const int64_t slots = paged::paged_kv_slots(
+              m, target_ord, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
+              k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
+          slots > 0)
+        ring = int(slots);
+    }
+    if (!m->states.kv[i].draft) ++target_ord;
+    if (ring) {
       const KvSpec& k = m->states.kv[i];
       const size_t heads = size_mul(ring, k.nkv);
       add(size_mul(size_mul(heads, k.hd), k.fp8 ? 1 : sizeof(kv16)), 2);
@@ -3014,6 +3027,26 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         if (const int ring = swa_ring_slots(m, s, s->kv.size())) {  // option mtp_ring, and fewer slots than positions
           b.swa_ring = true;
           b.ring = positions = ring;
+        }
+      }
+    }
+    if (!mtp.on && !k.draft && k.window > 0 && k.layers == 1) {
+      // Class 2 (paged K/V): a bound window cache's ring is the manifest's slot count (bind_kv.h
+      // paged_kv_slots), not swa_ring_slots' sequence-width formula — the width varies with the
+      // widest permanent plan lowered before this sequence existed, and the walk maps the manifest's
+      // ring. Slots at or past this sequence's cap stay linear (a slot a position).
+      const int ord = target_ord_of[int(s->kv.size())];
+      const int64_t slots = paged::paged_kv_slots(
+          m, ord, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
+          k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
+      if (slots > 0) {
+        if (slots < s->cap) {
+          b.swa_ring = true;
+          b.ring = positions = int(slots);
+        } else {
+          b.swa_ring = false;
+          b.ring = 0;
+          positions = s->cap;
         }
       }
     }

@@ -15,6 +15,12 @@ struct flyx_seq;
 
 namespace flyx::cuda::paged {
 
+// The visit's K/V object slot count (logical bytes / bytes a slot), or -1 when the visit is not
+// covered. A window cache's ring is sized by this count, not by the backend's sequence-width
+// formula: the manifest's ring is the layout the walk maps, so the kernels' slot_of must walk it
+// (the backend formula varies with the widest permanent plan lowered before sequence creation).
+int64_t paged_kv_slots(const flyx_bmodel* m, int visit, size_t plane_row, bool fp8, size_t scale_row);
+
 struct PagedKvPlanes {
   uint8_t* k = nullptr;
   uint8_t* v = nullptr;
