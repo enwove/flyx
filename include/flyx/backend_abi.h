@@ -2178,8 +2178,8 @@ typedef struct flyx_backend_api {
    * sequence's own round FLYX_MAX_ROWS at most and the round's sequences FLYX_MAX_ROWS at most: FLYX_MAX_ROWS, or
    * more, up to FLYX_MAX_WIDE_ROWS, where the model's sequences hold a wider round's rows for the rounds they share
    * (the CUDA backend: a model whose shared rounds take them, by its GPU's tuning table or backend option
-   * batch_rows).  The same for as long as the model is open: the engine asks once and plans no round of several
-   * sequences of more rows.  NULL: FLYX_MAX_ROWS. */
+   * batch_rows).  The same for as long as the model is open: the engine asks once, at the load, which fails on an
+   * answer outside that range, and plans no round of several sequences of more rows.  NULL: FLYX_MAX_ROWS. */
   int32_t (*batch_rows)(flyx_bmodel* m);
 } flyx_backend_api;
 

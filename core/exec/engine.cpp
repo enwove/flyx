@@ -230,9 +230,16 @@ std::string nvfp4_adjustment(const interfaces::Model& m) {
 }
 
 // The rows a round of several sequences takes in all on the model the backend opened (flyx_backend_api::batch_rows),
-// FLYX_MAX_ROWS where it says nothing.
-int backend_batch_rows(const flyx_backend_api* api, flyx_bmodel* bm) {
-  return api->batch_rows ? std::clamp(int(api->batch_rows(bm)), FLYX_MAX_ROWS, FLYX_MAX_WIDE_ROWS) : FLYX_MAX_ROWS;
+// FLYX_MAX_ROWS where it says nothing.  An answer outside FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS, the range the ABI
+// gives it, fails the load: false, *why the answer and the range, *rows as it was.
+bool backend_batch_rows(const flyx_backend_api* api, flyx_bmodel* bm, int* rows, std::string* why) {
+  const int said = api->batch_rows ? int(api->batch_rows(bm)) : FLYX_MAX_ROWS;
+  if (said < FLYX_MAX_ROWS || said > FLYX_MAX_WIDE_ROWS)
+    return *why = "backend batch_rows() reported " + std::to_string(said) + " (a round of several sequences takes " +
+                  std::to_string(FLYX_MAX_ROWS) + " to " + std::to_string(FLYX_MAX_WIDE_ROWS) + " rows in all)",
+           false;
+  *rows = said;
+  return true;
 }
 
 }  // namespace
@@ -6155,8 +6162,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     }
     if (opt_.verbose) log::info("flyx: the record of plain decoding's load holds at this open (%s)", why.c_str());
   }
+  if (!backend_batch_rows(api_, bm_, &batch_rows_, err)) return false;
   wanted_ctx_ = asked_ctx;
-  batch_rows_ = backend_batch_rows(api_, bm_);
   if (budget_.layout.device_positions < opt_.max_ctx ||
       (budget_.layout.copy_host > 0 && full_session_.size.copies > 0)) {
     measure_link_rate();
@@ -9573,6 +9580,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (err) *err = r;
     return false;
   }
+  if (std::string r; !backend_batch_rows(api_, bm_, &batch_rows_, &r)) {
+    req.teardown_open();
+    emit_trace_refusal(r);
+    if (err) *err = r;
+    return false;
+  }
 
   std::vector<int32_t> pending_kv_dev_pos = out.winner.device_positions_per_cache;
   std::vector<int32_t> pending_kv_copy_host = out.winner.copy_host_per_cache;
@@ -9748,7 +9761,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   budget_.host_budget = host_ledger_.budget();
   budget_.host_pageable_budget = host_pageable_budget_;
   wanted_ctx_ = opt_.max_ctx;
-  batch_rows_ = backend_batch_rows(api_, bm_);
   loaded_open_ = build_open_opts(out.winner.gpu_layers, out.winner.gpu_experts_per_layer, opt_.max_ctx);
   loaded_open_text_ = clean_backend_opts;
   loaded_open_.options = nullptr;

@@ -2527,6 +2527,86 @@ void blocking4_round2_alignment_mismatch_and_legal_width_e2e() {
   }
 }
 
+void opened_batch_rows_answer_e2e() {
+  // The opened backend's batch_rows() (ABI 93: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS) on the load of Probe 4b above:
+  // - an answer outside that range -> MUST refuse, naming the answer and the range, and tear the opened backend down;
+  // - an answer inside it -> loads cleanly, and Engine::batch_rows() is the answer.
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx-new-planner-batch-rows-e2e";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+
+  const std::string model_path = (tmp_dir / "tiny_batch_rows.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx(1)), "batch_rows E2E: write tiny .flyx");
+
+  EngineOptions probe_eo;
+  probe_eo.backend = "cpu_ref";
+  std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu_api = nullptr;
+  flyx_device_info dinfo{};
+  std::string perr;
+  check(open_backend(probe_eo, &lib, &cpu_api, &dinfo, &perr) && cpu_api != nullptr,
+        "batch_rows E2E: open cpu_ref delegate");
+  if (!cpu_api) return;
+  register_builtin_backend("test-pr4-delegate", delegated_entry);
+
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"},
+      {"kv_writeback", "cpu_ref"}, {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed128 = build_real_model_speed_table(model_path, 1, 128, 128, stage_kernels);
+
+  struct Answer {
+    int32_t (*batch_rows)(flyx_bmodel*);
+    int rows;
+  };
+  for (const Answer& a : {Answer{[](flyx_bmodel*) -> int32_t { return 99; }, 99},
+                          Answer{[](flyx_bmodel*) -> int32_t { return 8; }, 8},
+                          Answer{[](flyx_bmodel*) -> int32_t { return 24; }, 24}}) {
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    os::HostMemory fixed_hm{};
+    fixed_hm.total = fixed_hm.host_total = 32ull << 30;
+    fixed_hm.available = fixed_hm.host_available = 16ull << 30;
+    os::ScopedHostMemoryForTest hm_guard([fixed_hm]() { return fixed_hm; });
+
+    reset_delegated(cpu_api);
+    g_del.align = 128;
+    g_del.api.batch_rows = a.batch_rows;
+
+    EngineOptions eo;
+    eo.backend = "test-pr4-delegate";
+    eo.max_ctx = 128;
+    eo.ctx_given = true;
+    eo.prefill_chunk = 128;
+    eo.speculative = false;
+
+    Engine e;
+    e.set_speed_table_for_test(speed128, stage_kernels);
+    std::string err;
+    const bool ok = e.load(model_path, eo, &err);
+    const std::string said = "batch_rows E2E, an answer of " + std::to_string(a.rows);
+    if (a.rows >= FLYX_MAX_ROWS && a.rows <= FLYX_MAX_WIDE_ROWS) {
+      check(ok && g_del.open_calls == 1 && g_del.close_calls == 0 && e.batch_rows() == a.rows,
+            said + ": loads cleanly, and the engine's rounds of several sessions take that many rows (" + err + ")");
+      continue;
+    }
+    check(!ok && g_del.open_calls == 1 && g_del.close_calls == 1,
+          said + ": refuses and tears down the opened backend");
+    check(err.find("backend batch_rows() reported " + std::to_string(a.rows) + " (a round of several sequences takes " +
+                   std::to_string(FLYX_MAX_ROWS) + " to " + std::to_string(FLYX_MAX_WIDE_ROWS) + " rows in all)") !=
+              std::string::npos,
+          said + ": refusal names the answer and the range: " + err);
+  }
+}
+
 void round3_blocking1_observed_placement_verification() {
   // Exact reviewer probe (Blocking 1):
   // Delegated backend wrapping cpu_ref is quoted for gpu_layers = 1 (nonzero
@@ -5205,6 +5285,7 @@ int main() {
   blocking2_round2_drafter_loop_no_reopen_and_fatal_errors();
   blocking3_round2_disk_probe_per_layer_and_required_teardown();
   blocking4_round2_alignment_mismatch_and_legal_width_e2e();
+  opened_batch_rows_answer_e2e();
   round3_blocking1_observed_placement_verification();
   round3_blocking2_failed_live_vram_refuses_pre_open();
   round3_backlog_exact_byte_host_snapshot();

@@ -1175,7 +1175,8 @@ void check_refused_sessions(const char* model, EngineOptions eo, const Scheduler
 
 // Rounds of several sessions of more rows than FLYX_MAX_ROWS in all: the engine plans them for a model whose backend
 // says its rounds take them (the ABI's batch_rows, Engine::batch_rows()), and none where the backend says
-// FLYX_MAX_ROWS or nothing.  The delegate answers batch_rows for cpu_ref (which has none) and runs a round of
+// FLYX_MAX_ROWS or nothing; an answer outside FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS fails the load, which says the
+// answer and the range.  The delegate answers batch_rows for cpu_ref (which has none) and runs a round of
 // several sessions that cpu_ref's launch_batch refuses (more than FLYX_MAX_ROWS rows in all; it checks before it
 // runs anything) one sequence after the other, counting it: what a backend whose sessions hold the rows runs at
 // once.  Six requests at once at a fixed width of 3 drafts (4 rows a round): 24 rows a round of all of them.
@@ -1243,11 +1244,19 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
     r.wide = wide_launches.load();
     return r;
   };
+  // An answer outside FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS, the range the ABI gives the backend: the load's error
+  // ("": it loaded).
+  auto refused = [&](int rows) {
+    backend_batch_rows = rows;
+    wide.batch_rows = answer;
+    Scheduler sched(model, eo, so);
+    std::string why;
+    return sched.ok(&why) ? std::string() : why;
+  };
   const Run narrow = run(0);
   const Run rows16 = run(FLYX_MAX_ROWS);
   const Run rows24 = run(24);
-  const Run rows8 = run(8);    // (answers outside FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS: the engine plans within them)
-  const Run rows99 = run(99);
+  const std::string rows8 = refused(8), rows99 = refused(99);
   check(narrow.done && narrow.limit == FLYX_MAX_ROWS && narrow.shared > 0 && narrow.wide == 0,
         "a backend without batch_rows: a round of several sessions takes FLYX_MAX_ROWS rows at most (" +
             std::to_string(narrow.shared) + " rounds of several sessions, " + std::to_string(narrow.wide) +
@@ -1261,10 +1270,12 @@ void check_wide_rounds(const char* model, EngineOptions eo, SchedulerOptions so)
         "... and fewer rounds of several sessions for the same requests (" + std::to_string(rows24.shared) +
             " against " + std::to_string(narrow.shared) + ")");
   check(narrow.done && rows24.done && narrow.texts == rows24.texts, "every request's text is the same either way");
-  check(rows8.done && rows8.limit == FLYX_MAX_ROWS && rows8.wide == 0 && rows8.texts == narrow.texts,
-        "an answer below FLYX_MAX_ROWS plans FLYX_MAX_ROWS rows");
-  check(rows99.done && rows99.limit == FLYX_MAX_WIDE_ROWS && rows99.wide > 0 && rows99.texts == narrow.texts,
-        "an answer past FLYX_MAX_WIDE_ROWS plans FLYX_MAX_WIDE_ROWS rows");
+  const std::string range = " (a round of several sequences takes " + std::to_string(FLYX_MAX_ROWS) + " to " +
+                            std::to_string(FLYX_MAX_WIDE_ROWS) + " rows in all)";
+  check(rows8.find("backend batch_rows() reported 8" + range) != std::string::npos,
+        "an answer below FLYX_MAX_ROWS fails the load, which says the answer and the range (" + rows8 + ")");
+  check(rows99.find("backend batch_rows() reported 99" + range) != std::string::npos,
+        "an answer past FLYX_MAX_WIDE_ROWS fails the load, which says the answer and the range (" + rows99 + ")");
 
   struct Crowd {
     int limit = 0, most = 0, wide = 0;
