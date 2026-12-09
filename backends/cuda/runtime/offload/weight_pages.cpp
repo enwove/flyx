@@ -392,6 +392,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
     Slot old_slot, new_slot;
     WeightPageTiming* timing;
     bool donor_unmapped = false, mapped = false, copied = false;
+    bool fresh = false;  // new_slot's handle was created here (no donor): old_slot is new_slot itself
   };
   const size_t granule = vmm_granularity();
   size_t pool_bytes = 0, reclaimable_before = 0;
@@ -406,23 +407,59 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
         reclaimable_before += grain;
         if (!changing.contains(&chunk)) spare.push_back({plane, &chunk, i});
       }
+  // Destination demand first (the assignment loop below consumes spare, then fresh slots):
+  // plan_pinned_slots splits it so the fresh count is known before any slot is touched.
+  size_t demand = 0;
+  for (auto& page : pages) {
+    if (!page.chunk->granular && !page.chunk->host.front()) page.chunk->granular = true;
+    if (page.to_device) continue;
+    for (size_t i = 0; i < page.chunk->host_slots(); ++i)
+      if (!page.chunk->host[i]) ++demand;
+  }
+  const auto [slot_reused, slot_fresh] = plan_pinned_slots(demand, spare.size());
+  (void)slot_reused;
+  size_t fresh_left = slot_fresh;
   std::vector<HostChange> host_changes;
-  size_t pinned_shortfall = 0;
+  host_changes.reserve(demand);
   for (auto& page : pages) {
     if (!page.chunk->granular && !page.chunk->host.front()) page.chunk->granular = true;
     for (size_t i = 0; i < page.chunk->host_slots(); ++i) {
       if (page.chunk->host[i]) continue;
       if (page.to_device) throw std::logic_error("a host weight chunk lost part of its pinned backing");
-      if (spare.empty()) {
-        pinned_shortfall += granule;
+      if (!spare.empty()) {
+        host_changes.push_back({spare.back(), {page.plane, page.chunk, i}, page.timing});
+        spare.pop_back();
         continue;
       }
-      host_changes.push_back({spare.back(), {page.plane, page.chunk, i}, page.timing});
-      spare.pop_back();
+      // No spare slot to reuse. Reuse is only an optimisation (it avoids a cuMemCreate per slot): the
+      // hard limit is the system commit limit, which create() itself enforces by refusing
+      // (OutOfHostMemory). Allocate a fresh pinned granule for this destination instead of refusing
+      // the move on the spare estimate — the estimate depends on which chunks the load layout left
+      // cached, and layouts that fit the device budget can still leave spare short (measured:
+      // 137 granules on the 32K forced shape).
+      if (!fresh_left) throw std::logic_error("paged weights: pinned slot plan undercounts fresh demand");
+      --fresh_left;
+      Slot dest{page.plane, page.chunk, i};
+      const auto cstart = Clock::now();
+      uint64_t fresh_handle = 0;
+      try {
+        fresh_handle = create(granule, /*host=*/true, device);
+        check(api.map(dest.address(), granule, 0, fresh_handle, 0), "mapping fresh pinned slot");
+      } catch (...) {
+        if (fresh_handle) (void)api.release(fresh_handle);
+        for (auto& done : host_changes) {
+          if (!done.fresh || !done.mapped) continue;
+          (void)api.unmap(done.new_slot.address(), granule);
+          (void)api.release(done.new_slot.handle());
+          done.new_slot.handle() = 0;
+        }
+        throw OutOfHostMemory("paged weights: pinned pool short: fresh pinned slot allocation refused");
+      }
+      page.timing->create += elapsed(cstart);
+      dest.handle() = fresh_handle;
+      host_changes.push_back({dest, dest, page.timing, false, true, false, true});
     }
   }
-  if (pinned_shortfall)
-    throw OutOfHostMemory("paged weights: pinned pool short by " + std::to_string(pinned_shortfall) + " destination B");
   const bool copy_out = !host_changes.empty();
   struct CopyTiming {
     WeightPageTiming* summary;
@@ -449,6 +486,7 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
     if (prepare) prepare();
     const auto host_begin = Clock::now();
     for (auto& change : host_changes) {
+      if (change.fresh) continue;  // handle already created and mapped at the destination above
       auto start = Clock::now();
       check(api.unmap(change.old_slot.address(), granule), "reclaiming a pinned slot");
       change.donor_unmapped = true;
@@ -568,6 +606,15 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
       if (page.fresh) restored &= api.release(page.fresh) == CUDA_SUCCESS;
     }
     for (auto& change : host_changes) {
+      if (change.fresh) {
+        // Release the fresh pinned slot; the destination chunk returns to having no host backing.
+        if (change.mapped) {
+          restored &= api.unmap(change.new_slot.address(), granule) == CUDA_SUCCESS;
+          restored &= api.release(change.new_slot.handle()) == CUDA_SUCCESS;
+          change.new_slot.handle() = 0;
+        }
+        continue;
+      }
       if (!change.donor_unmapped) continue;
       if (change.mapped) {
         restored &= api.unmap(change.new_slot.address(), granule) == CUDA_SUCCESS;
@@ -585,7 +632,8 @@ void WeightPages::move(std::span<const Change> changes, std::span<WeightPages* c
     *restore_failed |= !restored;
     throw;
   }
-  for (const auto& change : host_changes) change.old_slot.handle() = 0;
+  for (const auto& change : host_changes)
+    if (!change.fresh) change.old_slot.handle() = 0;  // donors moved; fresh slots keep their handle
   for (auto& page : pages) {
     if (page.to_device) {
       page.chunk->device = page.fresh;
