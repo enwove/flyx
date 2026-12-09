@@ -55,6 +55,9 @@ struct ResourceObject {
   bool persistent = false;
   // Stable cross-shape identity key owned by the model (0: auto-derived from kind, owner, and part in add_object).
   uint64_t key = 0;
+  // Expert range held by an expert_group object (first expert index and count); 0 and 0 for every other object kind.
+  uint32_t expert_first = 0;
+  uint32_t expert_count = 0;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {

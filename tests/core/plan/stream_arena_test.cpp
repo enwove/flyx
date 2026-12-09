@@ -1,0 +1,416 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Tests for the static streaming-arena memory planner (core/plan/stream_arena.{h,cpp}):
+//   * lifetime extraction (pull_before_first, pull_for_next with pull_ahead, allocate, release, looped re-pulls);
+//   * zero address overlap among simultaneously live lifetimes, 256-byte alignment, arena_bytes >= peak lower bound;
+//   * coalescing of adjacent same-layer experts in ascending model order at group sizes 1, 8, and scattered subsets;
+//   * negative validation checks;
+//   * real Inkling-2-Mini-NVFP4.gguf suite (when argv[2] is passed): 32K ring-2 Mode A & Mode B, 32K sub-8192 floor,
+//     and decode g=1 with scattered hot experts (CPU only).
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "core/interfaces/model_tree.h"
+#include "core/modelfile/modelfile.h"
+#include "core/plan/hand_plan.h"
+#include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
+#include "models/inkling2/manifest.h"
+#include "models/inkling2/model_tree.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+using interfaces::Access;
+using interfaces::ManifestGenOptions;
+using interfaces::ManifestOrder;
+using interfaces::ManifestPhase;
+using interfaces::ManifestRequest;
+using interfaces::ModuleNode;
+using interfaces::ObjectKind;
+using interfaces::ObjectLocation;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+using interfaces::ResourceObject;
+using interfaces::ResourceStep;
+using interfaces::StepGranularity;
+using interfaces::StepKind;
+using interfaces::TreePlacementRule;
+using interfaces::TreePlacementSpec;
+namespace inkling2 = flyx::models::inkling2;
+
+namespace {
+
+inkling2::Layout small_layout() {
+  inkling2::Layout L;
+  L.hidden = 64;
+  L.vocab = 100;
+  L.core_start = 2;
+  L.core_end = 4;
+  L.n_passes = 3;
+  const int physical = 5;
+  L.dense_bytes.assign(size_t(physical), 4096);
+  L.expert_bytes.assign(size_t(physical), 16 * 8192);  // 16 experts x 8 KiB each
+  L.embed_bytes = 16384;
+  L.head_bytes = 16384;
+  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
+    inkling2::VisitShape v;
+    v.physical_layer = layer;
+    v.pass = pass;
+    v.res_push = push;
+    v.window = window;
+    v.loop_rank = loop;
+    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
+    v.n_experts = 16, v.top_k = 2, v.inter = 32;
+    L.visits.push_back(v);
+  };
+  visit(0, 0, true, 8, 0);
+  visit(1, 0, false, 0, 0);
+  for (int pass = 0; pass < 3; ++pass) {
+    visit(2, pass, true, 8, pass > 0 ? 2 : 0);
+    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
+  }
+  visit(4, 0, true, 0, 0);
+  return L;
+}
+
+plan::WalkPlan to_walk_plan(const interfaces::ResolvedTreePlacement& rp) {
+  plan::WalkPlan wp;
+  wp.pull_ahead = rp.pull_ahead;
+  wp.hold_between_uses = rp.hold_between_uses;
+  wp.keep.resize(rp.locations.size(), plan::Keep::streamed);
+  for (size_t i = 0; i < rp.locations.size(); ++i) {
+    switch (rp.locations[i]) {
+      case ObjectLocation::resident: wp.keep[i] = plan::Keep::resident; break;
+      case ObjectLocation::streamed: wp.keep[i] = plan::Keep::streamed; break;
+      case ObjectLocation::lent: wp.keep[i] = plan::Keep::lent; break;
+      case ObjectLocation::host_read:
+      case ObjectLocation::host_compute: wp.keep[i] = plan::Keep::host_read; break;
+    }
+  }
+  return wp;
+}
+
+void test_looped_lifetimes_and_alignment() {
+  const auto spec = inkling2::spec_from_layout(small_layout());
+  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.order = ManifestOrder::layer_by_layer;
+  req.rows = 1024;
+  req.pass_rows = 1024;
+  req.sub_rows = 1024;
+  req.context = 1200;
+
+  for (int g : {1, 8}) {
+    ManifestGenOptions opt;
+    opt.granularity = StepGranularity::layer_visit;
+    opt.expert_group_size = g;
+    const auto gen = inkling2::generate_manifest(tree, req, opt);
+    const plan::WalkPlan wp = plan::floor_plan(gen.manifest);
+    const plan::WalkResult wr = plan::walk(gen.manifest, wp);
+    check(wr.valid, "synthetic walk valid for g=" + std::to_string(g));
+
+    for (auto strat : {plan::StreamArenaStrategy::step_order_first_fit, plan::StreamArenaStrategy::largest_first}) {
+      plan::StreamArenaOptions aopt;
+      aopt.strategy = strat;
+      const plan::StreamArenaPlan ap = plan::plan_stream_arena(gen.manifest, wp, wr, aopt);
+      std::string err;
+      check(ap.valid && plan::validate_stream_arena(gen.manifest, wp, wr, ap, &err),
+            "validate_stream_arena passes for g=" + std::to_string(g) + " (" + err + ")");
+      check(ap.arena_bytes >= ap.peak_streamed_bytes, "arena_bytes >= walk lower bound");
+
+      // Physical layer L2 is inside the 3x loop: each of its expert objects must produce 3 separate lifetimes.
+      std::map<int, int> l2_expert_lifetimes;
+      for (const auto& lt : ap.lifetimes) {
+        const auto& o = gen.manifest.objects[size_t(lt.object)];
+        if (o.kind == ObjectKind::expert_group && o.owner.index == 2) ++l2_expert_lifetimes[lt.object];
+      }
+      const int expected_objs = 16 / g;
+      bool all_three = int(l2_expert_lifetimes.size()) == expected_objs;
+      for (const auto& [oid, cnt] : l2_expert_lifetimes) all_three = all_three && (cnt == 3);
+      check(all_three, "looped L2 experts produce 3 independent lifetimes per pass at g=" + std::to_string(g));
+
+      // All experts of a layer pulled in one step must coalesce into a single CoalescedCopy!
+      int coalesced_expert_copies = 0;
+      auto count_exp_copies = [&](const std::vector<plan::CoalescedCopy>& cs) {
+        for (const auto& c : cs) {
+          const auto& first_o = gen.manifest.objects[size_t(c.first_object)];
+          if (first_o.kind == ObjectKind::expert_group) {
+            check(c.object_count == expected_objs,
+                  "all " + std::to_string(expected_objs) + " expert objects coalesce into 1 copy per layer visit");
+            ++coalesced_expert_copies;
+          }
+        }
+      };
+      count_exp_copies(ap.pull_before_first_copies);
+      for (const auto& cs : ap.step_pull_copies) count_exp_copies(cs);
+      check(coalesced_expert_copies == 9, "9 visits -> exactly 9 coalesced expert copies at g=" + std::to_string(g));
+    }
+  }
+}
+
+void test_scattered_hot_coalescing_and_non_streamed_exclusion() {
+  const auto spec = inkling2::spec_from_layout(small_layout());
+  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+
+  ManifestRequest dec;
+  dec.phase = ManifestPhase::decode;
+  dec.round_rows = 1;
+  dec.context = 1200;
+
+  // Keep dense, KV, ShortConv, head, graph resident; embed host_read; experts {0, 5, 10, 15} resident, rest streamed.
+  // Contiguous cold runs per layer: [1..4] (4), [6..9] (4), [11..14] (4) -> 3 coalesced copies per layer visit!
+  TreePlacementSpec tp;
+  tp.default_location = ObjectLocation::resident;
+  TreePlacementRule cold_exp;
+  cold_exp.object_kind = ObjectKind::expert_group;
+  cold_exp.location = ObjectLocation::streamed;
+  tp.rules.push_back(cold_exp);
+  TreePlacementRule hot_exp;
+  hot_exp.object_kind = ObjectKind::expert_group;
+  hot_exp.experts = {0, 5, 10, 15};
+  hot_exp.location = ObjectLocation::resident;
+  tp.rules.push_back(hot_exp);
+  TreePlacementRule emb_r;
+  emb_r.object_kind = ObjectKind::embed_weights;
+  emb_r.location = ObjectLocation::host_read;
+  tp.rules.push_back(emb_r);
+
+  ManifestGenOptions opt;
+  opt.granularity = StepGranularity::layer_visit;
+  opt.expert_group_size = 1;
+  const auto gen = inkling2::generate_manifest(tree, dec, opt, &tp);
+  const plan::WalkPlan wp = to_walk_plan(gen.placement);
+  const plan::WalkResult wr = plan::walk(gen.manifest, wp);
+  check(wr.valid, "scattered decode walk valid");
+
+  const plan::StreamArenaPlan ap = plan::plan_stream_arena(gen.manifest, wp, wr);
+  std::string err;
+  check(ap.valid && plan::validate_stream_arena(gen.manifest, wp, wr, ap, &err),
+        "scattered decode arena validates (" + err + ")");
+  // 9 visits * 12 cold experts = 108 raw pulls, coalescing into 9 visits * 3 contiguous runs of 4 = 27 copies!
+  check(ap.raw_pull_pieces == 9 * 12, "9 visits x 12 cold experts = 108 raw pull pieces");
+  check(ap.coalesced_pull_copies == 9 * 3, "scattered cold runs [1-4],[6-9],[11-14] coalesce into 27 copies");
+
+  // Confirm zero resident/host_read objects appear in arena lifetimes.
+  bool only_streamed = true;
+  for (const auto& lt : ap.lifetimes) {
+    if (wp.keep[size_t(lt.object)] != plan::Keep::streamed) only_streamed = false;
+  }
+  check(only_streamed, "only Keep::streamed objects enter the streaming arena");
+}
+
+void test_pull_ahead_2_and_negative_validation() {
+  // Hand-built 4-step manifest with pull_ahead = 2 and 3 streamed objects to test validator catches injected faults.
+  ResourceManifest m;
+  m.visits = 4;
+  for (int i = 0; i < 4; ++i) {
+    ResourceObject o;
+    o.name = "L" + std::to_string(i) + " dense";
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = 1024 * uint64_t(i + 1);
+    m.add_object(o);
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "step " + std::to_string(i);
+    st.visit = i;
+    st.physical_layer = i;
+    st.rows = 16;
+    st.uses.push_back({i, 0, o.bytes, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.pull_ahead = 2;
+  const plan::WalkResult wr = plan::walk(m, wp);
+  check(wr.valid, "pull_ahead=2 walk valid");
+
+  const plan::StreamArenaPlan ap = plan::plan_stream_arena(m, wp, wr);
+  std::string err;
+  check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &err), "pull_ahead=2 arena validates (" + err + ")");
+
+  // Fault 1: inject address overlap between two simultaneously live lifetimes (objects 0 and 1 both live at step 0).
+  {
+    plan::StreamArenaPlan bad = ap;
+    bad.lifetimes[0].arena_offset = 0;
+    bad.lifetimes[1].arena_offset = 0;
+    check(!plan::validate_stream_arena(m, wp, wr, bad, &err), "validator catches overlapping live lifetimes");
+  }
+  // Fault 2: inject misaligned offset.
+  {
+    plan::StreamArenaPlan bad = ap;
+    bad.lifetimes[0].arena_offset = 128;
+    bad.pull_before_first_copies[0].arena_offset = 128;
+    check(!plan::validate_stream_arena(m, wp, wr, bad, &err), "validator catches unaligned arena offset");
+  }
+  // Fault 3: arena_bytes below peak_streamed_bytes.
+  {
+    plan::StreamArenaPlan bad = ap;
+    bad.arena_bytes = ap.peak_streamed_bytes - 256;
+    check(!plan::validate_stream_arena(m, wp, wr, bad, &err), "validator catches arena_bytes < peak_streamed_bytes");
+  }
+}
+
+void run_real_model_suite(const std::string& plans_dir, const std::string& model_path) {
+  std::printf("\n================ REAL MODEL STREAMING ARENA SUITE: %s ================\n", model_path.c_str());
+  ModelFile file;
+  std::string err;
+  check(file.open(model_path, &err), "open GGUF (" + err + ")");
+  inkling2::InklingTreeSpec spec;
+  check(inkling2::read_inkling_tree_spec(file, &spec, &err), "read_inkling_tree_spec (" + err + ")");
+  const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+
+  plan::HandPlan ring2;
+  check(plan::load_hand_plan_file(plans_dir + "/inkling2-32k-ring2.json", &ring2, &err), "load ring2 plan");
+  ManifestRequest base;
+  base.context = 33280;
+  const ManifestRequest ring_req = plan::hand_plan_request(ring2, base);
+
+  plan::VmmCostModel vmm_model;
+  vmm_model.granule_bytes = plan::kLegacyVmmGranuleBytes;
+  vmm_model.map_ms_per_granule = 0.001;
+  vmm_model.unmap_ms_per_granule = 0.064;
+  vmm_model.access_ms_per_granule = 0.017;
+  plan::WalkOptions wo;
+  wo.vmm = vmm_model;
+
+  auto run_case = [&](const char* label, const ResourceManifest& m, const plan::WalkPlan& wp) {
+    const plan::WalkResult wr = plan::walk(m, wp, wo);
+    check(wr.valid, std::string("walk valid: ") + label);
+
+    for (auto strat : {plan::StreamArenaStrategy::step_order_first_fit, plan::StreamArenaStrategy::largest_first}) {
+      plan::StreamArenaOptions opt;
+      opt.strategy = strat;
+      const plan::StreamArenaPlan ap = plan::plan_stream_arena(m, wp, wr, opt);
+      std::string verr;
+      check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
+            std::string("arena valid (") + label + "): " + verr);
+      // Verify streamed VMM granule counts are balanced and sum with resident + workspace granules to walk()'s totals.
+      bool has_lent = false;
+      uint64_t res_g = 0, ws_map_g = 0, ws_unmap_g = 0, prev_ws = 0;
+      const uint64_t gran = plan::kLegacyVmmGranuleBytes;
+      for (size_t i = 0; i < wp.keep.size(); ++i) {
+        if (wp.keep[i] == plan::Keep::lent) has_lent = true;
+        if (wp.keep[i] == plan::Keep::resident && m.objects[i].bytes > 0)
+          res_g += (m.objects[i].bytes + gran - 1) / gran;
+      }
+      for (const auto& sw : wr.steps) {
+        const uint64_t wg = sw.workspace_bytes > 0 ? (sw.workspace_bytes + gran - 1) / gran : 0;
+        if (wg > prev_ws) ws_map_g += wg - prev_ws;
+        else if (wg < prev_ws) ws_unmap_g += prev_ws - wg;
+        prev_ws = wg;
+      }
+      ws_unmap_g += prev_ws;  // finish_pass() unmaps remaining workspace (resource_walk.cpp:490)
+      if (!has_lent) {
+        check(ap.legacy_vmm_mapped_granules == ap.legacy_vmm_unmapped_granules &&
+                  ap.legacy_vmm_mapped_granules + res_g + ws_map_g == wr.vmm_mapped_granules_total &&
+                  ap.legacy_vmm_unmapped_granules + ws_unmap_g == wr.vmm_unmapped_granules_total,
+              std::string("legacy streamed VMM granules reconcile with walk() exactly on ") + label);
+      }
+
+      const double peak_mib = double(ap.peak_streamed_bytes) / double(1ull << 20);
+      const double arena_mib = double(ap.arena_bytes) / double(1ull << 20);
+      const double gap_mib = arena_mib - peak_mib;
+      const double gap_pct = ap.peak_streamed_bytes > 0 ? (100.0 * gap_mib / peak_mib) : 0.0;
+      const char* sname = strat == plan::StreamArenaStrategy::step_order_first_fit ? "step_first_fit" : "largest_first ";
+      std::printf("  %-44s | %s | peak=%8.2f MiB | arena=%8.2f MiB | gap=%+7.2f MiB (%5.2f%%) | "
+                  "copies=%5llu -> %4llu | vmm_gran=%5llu/%5llu\n",
+                  label, sname, peak_mib, arena_mib, gap_mib, gap_pct, (unsigned long long)ap.raw_pull_pieces,
+                  (unsigned long long)ap.coalesced_pull_copies, (unsigned long long)ap.legacy_vmm_mapped_granules,
+                  (unsigned long long)ap.legacy_vmm_unmapped_granules);
+    }
+  };
+
+  // 1. 32K ring-2 Mode A (g=8, global moe_stage)
+  {
+    ManifestGenOptions opt;
+    opt.granularity = StepGranularity::layer_visit;
+    opt.expert_group_size = 8;
+    opt.per_layer_moe_stage_dtype = false;
+    const auto g = inkling2::generate_manifest(tree, ring_req, opt);
+    plan::WalkPlan wp;
+    check(plan::build_hand_plan_walk(ring2, g.manifest, &wp, &err), "ring2 Mode A g8");
+    run_case("32K ring-2 Mode A (g=8)", g.manifest, wp);
+  }
+  // 2. 32K ring-2 Mode B (g=8 and g=1, default and hold_between_uses=1 on row_result)
+  for (int eg : {8, 1}) {
+    ManifestGenOptions opt;
+    opt.granularity = StepGranularity::leaf;
+    opt.expert_group_size = eg;
+    opt.per_layer_moe_stage_dtype = false;
+    const auto g = inkling2::generate_manifest(tree, ring_req, opt);
+    plan::WalkPlan wp;
+    check(plan::build_hand_plan_walk(ring2, g.manifest, &wp, &err), "ring2 Mode B g=" + std::to_string(eg));
+    const std::string lbl = "32K ring-2 Mode B (g=" + std::to_string(eg) + ")";
+    run_case(lbl.c_str(), g.manifest, wp);
+
+    plan::WalkPlan wp_hold = wp;
+    wp_hold.hold_between_uses.assign(g.manifest.objects.size(), 0);
+    for (size_t i = 0; i < g.manifest.objects.size(); ++i)
+      if (g.manifest.objects[i].kind == ObjectKind::row_result) wp_hold.hold_between_uses[i] = 1;
+    const std::string lbl_h = "32K ring-2 Mode B (g=" + std::to_string(eg) + ", hold row_res)";
+    run_case(lbl_h.c_str(), g.manifest, wp_hold);
+  }
+  // 3. 32K sub-8192 floor (Mode A g=8)
+  {
+    ManifestRequest sub8192 = ring_req;
+    sub8192.sub_rows = 8192;
+    ManifestGenOptions opt;
+    opt.granularity = StepGranularity::layer_visit;
+    opt.expert_group_size = 8;
+    opt.per_layer_moe_stage_dtype = false;
+    const auto g = inkling2::generate_manifest(tree, sub8192, opt);
+    run_case("32K sub-8192 floor Mode A (g=8)", g.manifest, plan::floor_plan(g.manifest));
+  }
+  // 4. Decode g=1 with scattered hot experts (24 hot experts/layer at stride 5 resident; 104 cold experts/layer
+  //    streamed into the arena, verifying coalescing of 4-expert contiguous cold runs; dense/KV/head resident)
+  {
+    ManifestRequest dec1;
+    dec1.phase = ManifestPhase::decode;
+    dec1.round_rows = 1;
+    dec1.context = 33280;
+    std::vector<int> hot_ids;
+    for (int e = 0; e < 24; ++e) hot_ids.push_back(e * 5);
+
+    TreePlacementSpec dp;
+    dp.default_location = ObjectLocation::resident;
+    TreePlacementRule cold_r;
+    cold_r.object_kind = ObjectKind::expert_group;
+    cold_r.location = ObjectLocation::streamed;
+    dp.rules.push_back(cold_r);
+    TreePlacementRule hot_r;
+    hot_r.object_kind = ObjectKind::expert_group;
+    hot_r.experts = hot_ids;
+    hot_r.location = ObjectLocation::resident;
+    dp.rules.push_back(hot_r);
+    TreePlacementRule emb_r;
+    emb_r.object_kind = ObjectKind::embed_weights;
+    emb_r.location = ObjectLocation::host_read;
+    dp.rules.push_back(emb_r);
+
+    ManifestGenOptions opt;
+    opt.granularity = StepGranularity::leaf;
+    opt.expert_group_size = 1;
+    const auto g = inkling2::generate_manifest(tree, dec1, opt, &dp);
+    run_case("Decode g=1 scattered 24 hot (104 streamed)", g.manifest, to_walk_plan(g.placement));
+  }
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
+  test_looped_lifetimes_and_alignment();
+  test_scattered_hot_coalescing_and_non_streamed_exclusion();
+  test_pull_ahead_2_and_negative_validation();
+
+  if (argc > 2 && argv[2][0] != '\0') {
+    run_real_model_suite(plans_dir, argv[2]);
+  }
+  return flyx::test::finish("stream_arena_test");
+}

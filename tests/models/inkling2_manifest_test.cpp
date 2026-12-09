@@ -284,8 +284,8 @@ int main() {
       check(!any_pull_for(m, r, "K/V visit 0 (L0) K"),
             "fresh 32768: no KV pull at all for visit 0 (no earlier rows exist)");
       const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
-      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 40 && alloc[0].offset == 0,
-            "fresh 32768: visit 0 K object allocated whole-ring at slot 0");
+      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 64 && alloc[0].offset == 0,
+            "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (320 slots x 64 B bf16 plane)");
     }
     {  // second pass with existing context, window layer past its window: the ring is pulled whole (all
        // of it was written back) and nothing is allocated. Rows 1000 in two 500-row chunks; visit 0's
@@ -303,8 +303,8 @@ int main() {
       check(r.valid, "second pass walk is valid");
       // chunk 1 reads positions [493, 1000), more than the ring's 320 slots: the whole ring, written back whole.
       const auto pull = pieces_named(m, r.steps[size_t(embc1)].pull_for_next, "K/V visit 0 (L0) K");
-      check(pull.size() == 1 && pull[0].bytes == 320ull * 40 && pull[0].offset == 0,
-            "second pass: the written-back ring is pulled whole");
+      check(pull.size() == 1 && pull[0].bytes == 320ull * 64 && pull[0].offset == 0,
+            "second pass: the written-back ring is pulled whole (320 slots x 64 B bf16 plane)");
       const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0) K");
       check(alloc.empty(), "second pass: no ring range is allocated (the pull covers it)");
       // global layer (visit 1): chunk 1 pulls chunk 0's written-back union (the K gap between chunk 0's
@@ -325,8 +325,8 @@ int main() {
       check(r.valid && !any_pull_for(m, r, "K/V visit 0 (L0) K"),
             "window passed, fresh: no KV pulled for visit 0");
       const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
-      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 32 + 100ull * 8 && alloc[0].offset == 0,
-            "window passed, fresh: visit 0 K object allocates its 100 rows (and their scales) at slot 0");
+      check(alloc.size() == 1 && alloc[0].bytes == 100ull * 64 && alloc[0].offset == 0,
+            "window passed, fresh: visit 0 K object allocates its 100 bf16 rows at slot 0");
     }
   }
 
