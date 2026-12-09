@@ -1745,6 +1745,32 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
   }
 }
 
+// Backend option round_wide=32 (a wide round's packed GEMMs in launches of 32 rows) where the build has it: a release
+// build compiles the kernel of such a launch for the architectures of the GPU tables that name blocks_round_wide and
+// refuses the option for other loaded code, naming the option, its value and what the build lacks.  The wide rounds'
+// run asks once, with the load a user would make (ask_round_wide_32: any other failure of that load is the test's);
+// where the build refuses, the refusal is held to that wording and every case whose options name round_wide=32 is
+// passed over, saying why (passed_over).
+std::string g_round_wide_32_refused;  // the load's refusal; empty: the build takes the option, or was not asked
+
+void ask_round_wide_32(const std::string& model) {
+  try {
+    load_engine(model, "cuda", {.backend_opts = "round_wide=32"});
+  } catch (const std::runtime_error& err) {
+    g_round_wide_32_refused = err.what();
+    if (g_round_wide_32_refused.find("round_wide=32") == std::string::npos) throw;
+    check(g_round_wide_32_refused.find("is not compiled for loaded sm_") != std::string::npos,
+          "round_wide=32 in a build without the kernel of a 32-row launch: the load is refused, saying what the "
+          "build lacks (" + g_round_wide_32_refused + ")");
+  }
+}
+
+bool passed_over(const std::string& what, const std::string& opts) {
+  if (g_round_wide_32_refused.empty() || opts.find("round_wide=32") == std::string::npos) return false;
+  std::printf("  skip %s: %s\n", what.c_str(), g_round_wide_32_refused.c_str());
+  return true;
+}
+
 // Numerics class R on a wide lookup round (backend option wide=1: 17 to FLYX_MAX_WIDE_ROWS rows of one sequence):
 // after the prompt, a lookup round of 31, 47 or 63 given drafts (plain decoding's own continuation, so every row is
 // accepted) gives plain decoding's tokens, and the two plain rounds after it the logits plain decoding has at those
@@ -1756,6 +1782,7 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
 void test_wide_round_rows(const std::filesystem::path& path, const std::string& what,
                           const std::vector<int32_t>& prompt, const std::string& opts, int kv = FLYX_KV_16,
                           const std::string& lora = "", const std::vector<int32_t>* reference = nullptr) {
+  if (passed_over(what, opts)) return;
   auto plain = load_engine(path.string(), "cuda",
                            {.prefill_chunk = 64, .kv = kv, .backend_opts = "head_cert=0," + opts, .lora = lora});
   auto wide = load_engine(path.string(), "cuda",
@@ -5106,6 +5133,8 @@ void test_wide_shared_rounds(const std::filesystem::path& dir, const std::string
   const std::string opts = "batch_rows=64," + how;
   const std::string tag = " (" + opts + (kv == FLYX_KV_FP8 ? ", FP8 K/V" : "") +
                           (longer ? ", prompts of " + std::to_string(longer) + " tokens more)" : ")");
+  if (passed_over("rounds of several sequences of more than " + std::to_string(FLYX_MAX_ROWS) + " rows" + tag, opts))
+    return;
   // A prompt of n tokens, and `longer` more (within the tiny files' vocabulary).
   auto prompt_of = [&](int n, int first, int step) {
     return seeded_prompt(n + longer, first, step, longer ? 150 : 200);
@@ -5328,11 +5357,11 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
       if (e.lookup_widths()[i] == w) return e.lookup_plan(i);
     throw std::runtime_error("no lookup round of " + std::to_string(w) + " drafts");
   };
-  {
-    const std::string opts = "batch_rows=32,round_wide=32" + (more.empty() ? "" : "," + more),
-                      tag = " (" + opts + (two_stage ? ", the two-stage draft head" : "") +
-                            (kv == FLYX_KV_FP8 ? ", FP8 K/V" : "") +
-                            (longer ? ", prompts of " + std::to_string(longer) + " tokens more)" : ")");
+  if (const std::string opts = "batch_rows=32,round_wide=32" + (more.empty() ? "" : "," + more),
+                        tag = " (" + opts + (two_stage ? ", the two-stage draft head" : "") +
+                              (kv == FLYX_KV_FP8 ? ", FP8 K/V" : "") +
+                              (longer ? ", prompts of " + std::to_string(longer) + " tokens more)" : ")");
+      !passed_over("rounds of several sequences by the backend's batch_rows" + tag, opts)) {
     std::printf("Inkling-2 rounds of several sequences by the backend's batch_rows%s\n", tag.c_str());
     StderrCapture log(dir / "batch_rows_rounds.log");
     DraftTally tally;
@@ -5409,10 +5438,10 @@ void test_batch_rows_rounds(const std::filesystem::path& dir, const std::string&
       check(drafts.as(tally),
             "batch_rows" + tag + ": the sequences that draft drafted together, in the fewest groups of 16 rows (" +
                 drafts.counts(tally) + ")");
-      return;
     }
-    if (!more.empty() || kv != FLYX_KV_16 || longer) return;  // (the rounds of 32 rows on another file or cache)
   }
+  // (the rounds of 32 rows alone: with the two-stage head, on another file or cache)
+  if (two_stage || !more.empty() || kv != FLYX_KV_16 || longer) return;
   {
     const std::string tag = " (batch_rows=16)";
     StderrCapture log(dir / "batch_rows_16.log");
@@ -5623,9 +5652,11 @@ void test_scheduler_wide(const std::filesystem::path& dir, const std::string& mo
 // reach it.  Each sequence gets the entries of its rounds alone throughout and ends in their state.
 void test_wide_shared_copy(const std::filesystem::path& dir, const std::string& model, const std::string& dspark) {
   const flyx_gen_params greedy = greedy_params();
+  const std::string opts = "batch_rows=32,round_wide=32,strata_denom=8,strata_least=1,strata_from=48";
   for (const int kv : {FLYX_KV_16, FLYX_KV_FP8}) {
     const std::string what = std::string("wide rounds, a low-bit copy past 48 positions, ") +
                              (kv == FLYX_KV_FP8 ? "FP8" : "binary16") + " K/V (batch_rows=32)";
+    if (passed_over(what, opts)) continue;
     StderrCapture log(dir / "wide_shared_copy.log");
     int launched = 0;
     {
@@ -5638,7 +5669,7 @@ void test_wide_shared_copy(const std::filesystem::path& dir, const std::string& 
                             .kv_method = "auto",
                             .drafter = "dspark",
                             .drafter_files = {dspark},
-                            .backend_opts = "batch_rows=32,round_wide=32,strata_denom=8,strata_least=1,strata_from=48",
+                            .backend_opts = opts,
                             .verbose = 1});
       check(e->batch_rows() == 32, what + ": the backend says its rounds of several sequences take 32 rows");
       std::vector<RoundMember> threes;
@@ -5668,7 +5699,8 @@ void test_wide_shared_copy(const std::filesystem::path& dir, const std::string& 
 // takes; and requests through the scheduler, which plans its rounds within them.  And the same rounds on a file of
 // Inkling-2-Mini's head shape (head dim 128, three query heads a KV head, relative dim 16: k_rel_round_gqa_seqs and
 // k_rel_round_far_seqs, whose last kernel writes the output projection's 8-bit rows of a wide round), with far key
-// tiles from the first and without the far kernel, on binary16 and FP8 caches.
+// tiles from the first and without the far kernel, on binary16 and FP8 caches.  The cases with the launches of 32
+// rows run where the build has their kernel (ask_round_wide_32).
 void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, const std::vector<int32_t>& prompt) {
   TinySpec packed = spec;
   packed.gguf_experts = true;
@@ -5676,6 +5708,7 @@ void test_wide_rounds(const std::filesystem::path& dir, const TinySpec& spec, co
   const auto path = dir / "tiny_inkling2_q8_proj.gguf", dspark = dir / "dspark-tiny-q8.gguf";
   write_tiny_inkling2(path, packed, true, 2006);
   write_tiny_dspark(dspark, spec, true, 4004);
+  ask_round_wide_32(path.string());
   const std::string q8x = "moe_nvfp4_rounds=q8,moe_situ=exact,";
   for (const std::string o : {"round_wide=16", "round_wide=32", "round_wide=32,attn_group=0",
                               "round_wide=16,fusion=0", "round_wide=32,graphs=0", "round_wide=32,pdl=0",

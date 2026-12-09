@@ -1060,6 +1060,14 @@ const std::vector<OptionSpec>& option_specs() {
          if (!parse_whole_val(key, val, &o->kernels.round_wide, err)) return false;
          if (o->kernels.round_wide != 16 && o->kernels.round_wide != kRoundWideRows)
            return *err = key + " takes 16 or " + std::to_string(kRoundWideRows), false;
+         // A launch of more than 16 rows is the split kernel's: a release build compiles it, for every block type,
+         // for the architectures of the GPU tables that name blocks_round_wide.
+         if (o->kernels.round_wide > 16 &&
+             !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, o->kernels.round_wide))
+           return *err = key + "=" + val + ": the kernel of a " + std::to_string(o->kernels.round_wide) +
+                         "-row launch is not compiled for loaded sm_" + std::to_string(compiled_arch()) +
+                         " code in this release build (configure with -DFLYX_TUNE_CANDIDATES=ON)",
+                  false;
          o->round_wide_given = true;
          return true;
        },
@@ -1695,11 +1703,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     take_table_counts(&resolved);
-    // The rows a launch of a wide round takes: the GPU's own table's (take_table_counts), or the option's where the
-    // loaded code has the kernel of a wide launch (a release build compiles it, for every block type, where a GPU
-    // table of its architecture names blocks_round_wide); 16 where it has none.
-    if (resolved.round_wide_given && !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows))
-      resolved.kernels.round_wide = 16;
     // The far key tiles of a round's row (attn_round_far) change the bits of the rows that take them, and a table
     // names its count with the accuracy held on the model as its file has it.  A stack with an adapter on a relative
     // attention's linears, which the tiles' queries and keys come from, takes the table's count by the option alone:

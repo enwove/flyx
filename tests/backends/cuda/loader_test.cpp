@@ -6147,11 +6147,25 @@ void env_aliases() {
               describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
           "ahead_blocks given by option, and said where given");
   // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
-  // blocks_round_wide applies unless the option is given.
+  // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
+  // the split kernel's rows (a release build, for an architecture none of whose GPU tables names blocks_round_wide)
+  // refuses those rows, naming the option, its value and what the build lacks.
   require(!resolved(nullptr, {}).round_wide_given && resolved("round_wide=16", {}).round_wide_given &&
-              resolved("round_wide=16", {}).kernels.round_wide == 16 &&
-              resolved("round_wide=32", {}).kernels.round_wide == kRoundWideRows,
-          "round_wide given: 16 rows a launch or the split kernel's");
+              resolved("round_wide=16", {}).kernels.round_wide == 16,
+          "round_wide given: 16 rows a launch");
+  const bool wide_launch = gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows);
+  {
+    BackendOptions o;
+    std::string why;
+    if (parse_options("round_wide=32", &o, &why))
+      require(wide_launch && o.round_wide_given && o.kernels.round_wide == kRoundWideRows,
+              "round_wide=32 given: the split kernel's rows, where the loaded code has that kernel");
+    else
+      require(!wide_launch && why.find("round_wide=32") != std::string::npos &&
+                  why.find("is not compiled for loaded sm_") != std::string::npos,
+              ("round_wide=32 refused: only where the loaded code has no kernel of such a launch, saying so (" + why +
+               ")").c_str());
+  }
   // The rows a round of several sequences takes (batch_rows): a round's 16 up to a wide round's; a GPU table's
   // batch_rows applies unless the option is given.
   require(!resolved(nullptr, {}).batch_rows_given && resolved(nullptr, {}).batch_rows == FLYX_MAX_ROWS &&
@@ -6179,7 +6193,7 @@ void env_aliases() {
               wide_of("rtx5070", nullptr, 0) == Wide{16, 0, 1} && wide_of("h100sxm", nullptr, 0) == Wide{16, 0, 1} &&
               wide_of(nullptr, nullptr, 0) == Wide{16, 0, 1} &&
               wide_of("rtx5090", "round_wide=16", 0) == Wide{16, 3, 5} &&
-              wide_of("rtx5090", "round_wide=32", 120) == Wide{kRoundWideRows, 0, 1},
+              (!wide_launch || wide_of("rtx5090", "round_wide=32", 120) == Wide{kRoundWideRows, 0, 1}),
           "a wide round's table values: the GPUs the table names, no option given");
   // So with the table's batch_rows where the option names none (the RTX PRO 6000 Blackwell Server Edition's: 32; the
   // Workstation Edition's table and the RTX 5090's name none); a given option stands on any GPU.
