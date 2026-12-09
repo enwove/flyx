@@ -65,6 +65,10 @@ class PagedRuntime {
   const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
   int workspace_object() const { return workspace_id_; }
   size_t workspace_va_bytes() const { return workspace_va_bytes_; }
+  size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
+  size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
+  const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
+  void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
   uint64_t plan_peak_bytes() const { return peak_bytes_; }
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
@@ -115,6 +119,7 @@ class PagedRuntime {
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;
+  VmmStats load_vmm_stats_{};
 };
 
 }  // namespace flyx::cuda::paged

@@ -354,10 +354,14 @@ int main() {
     o.vmm = vm;
     const auto r = plan::walk(m, plan::floor_plan(m), o);
     check(r.valid, "floor_plan walk is valid");
-    check(r.vmm_map_calls_total > 0 && r.vmm_unmap_calls_total >= 3 && r.vmm_overhead_total_ms > 0.0,
-          "vmm mapping overhead is counted per step");
-    check(r.vmm_mapped_granules_total == r.vmm_unmapped_granules_total,
-          "every mapped granule is unmapped by the end of the walk");
+    check(r.stream_arena_bytes > 0 && r.arena_peak_bytes >= r.peak_bytes,
+          "walk sizes the single streaming arena and arena_peak_bytes");
+    // Under the streaming arena, streamed objects map once at step 0 (as one arena) and make ZERO unmaps during the
+    // pass; only workspace delta-resizes (10 -> 20 -> 30 -> 0 = 2 granules of 20 B) unmap during/after the pass.
+    const uint64_t arena_g = (r.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
+    check(r.vmm_map_calls_total == arena_g + 2 && r.vmm_unmap_calls_total == 1 &&
+              r.vmm_unmapped_granules_total == 2 && r.vmm_overhead_total_ms > 0.0,
+          "streaming arena maps once at step 0 and streamed objects emit zero unmaps");
     interfaces::ManifestRequest req;
     req.rows = 128;
     req.pass_rows = 128;
@@ -368,6 +372,10 @@ int main() {
     check(cp->n_steps == m.steps.size(), "flat resource plan carries all steps");
     check(cp->n_pull_before_first == r.pull_before_first.size(), "flat resource plan carries pull_before_first");
     check(cp->peak_bytes == r.peak_bytes, "flat resource plan carries peak_bytes");
+    check(cp->stream_arena_bytes == r.stream_arena_bytes && cp->stream_arena_bytes > 0,
+          "flat resource plan carries stream_arena_bytes");
+    check(cp->pull_before_first[0].arena_offset != FLYX_RES_NO_ARENA_OFFSET,
+          "flat resource plan stamps streaming-arena offsets onto pull pieces");
 
     // Zero-timed VMM cost model is rejected (no silent 0.0 production pricing, F-08).
     plan::WalkOptions bad_vmm;
@@ -469,15 +477,18 @@ int main() {
     o.vmm = vm;
     const auto wr = plan::walk(m, wp, o);
     check(wr.valid, "resident+streamed walk is valid");
-    check(wr.vmm_mapped_granules_total == wr.vmm_unmapped_granules_total + 5,
-          "resident 100B maps once (5 granules of 20B), never unmapped");
+    const uint64_t arena_g = (wr.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
+    check(wr.vmm_mapped_granules_total == 5 + arena_g && wr.vmm_unmapped_granules_total == 0,
+          "resident 100B (5 granules) and streaming arena map once at step 0 with zero unmaps");
     interfaces::ManifestRequest req;
     req.rows = 8;
     req.pass_rows = 8;
     const auto flat = plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
     check(flat.header.pull_ahead == 2, "flatten carries WalkPlan pull_ahead into the header");
-    check(flat.objects[size_t(resident_obj)].resident == 1 && flat.objects[size_t(streamed_obj)].resident == 0,
-          "flatten carries Keep::resident into fo.resident");
+    check(flat.objects[size_t(resident_obj)].resident == 1 && flat.objects[size_t(streamed_obj)].resident == 0 &&
+              flat.objects[size_t(resident_obj)].keep == FLYX_RES_KEEP_RESIDENT &&
+              flat.objects[size_t(streamed_obj)].keep == FLYX_RES_KEEP_STREAMED,
+          "flatten carries Keep placements into fo.resident and fo.keep");
   }
   {
     // Live host peak, not the ever-touched sum: persistent KV and streamed weights count whole for the pass,

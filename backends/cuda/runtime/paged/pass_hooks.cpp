@@ -51,8 +51,8 @@ void PagedPassScope::build_active_lists() {
 }
 
 PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major,
-                               bool active, bool release_on_exit, const flyx_seq* seq)
-    : m_(m), st_(st), active_(active), release_on_exit_(release_on_exit) {
+                               bool active, bool release_on_exit, flyx_seq* seq)
+    : m_(m), seq_(seq), st_(st), active_(active), release_on_exit_(release_on_exit) {
   if (!active_ || !m_) return;
   if (m_->paged) {
     start_exec_vmm_ = m_->paged->executor().stats().vmm;
@@ -89,6 +89,7 @@ PagedPassScope::~PagedPassScope() {
           m_->paged->executor().abort_pass();
         }
       }
+      if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (release_on_exit_ && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
@@ -112,16 +113,19 @@ PagedPassScope::~PagedPassScope() {
         std::fprintf(stderr,
                      "flyx-cuda: paged pass (%s): steps=%zu maps=%llu (%llu g, %.3f ms) unmaps=%llu (%llu g, %.3f ms) "
                      "access=%llu (%.3f ms) creates=%llu (%.3f ms) total_vmm=%.3f ms pass_peak_ws=%.1f MiB "
-                     "direct_grows=%llu pool_peak_lent=%.1f MiB\n",
+                     "arena=%.1f MiB direct_grows=%llu pool_peak_lent=%.1f MiB\n",
                      plan_active_ ? "manifest" : "direct", cursor_, (unsigned long long)maps, (unsigned long long)m_g,
                      map_ms, (unsigned long long)unmaps, (unsigned long long)u_g, unmap_ms, (unsigned long long)acc,
                      acc_ms, (unsigned long long)creates, create_ms, map_ms + unmap_ms + acc_ms + create_ms,
-                     double(pass_peak_ws_bytes_) / double(1 << 20), (unsigned long long)direct_grows_,
+                     double(pass_peak_ws_bytes_) / double(1 << 20),
+                     double(m_->paged->stream_arena_mapped_bytes()) / double(1 << 20),
+                     (unsigned long long)direct_grows_,
                      double(m_->paged->device_pool().peak_lent_bytes()) / double(1 << 20));
       }
     }
   } catch (...) {
     if (plan_active_ && m_->paged) m_->paged->executor().abort_pass();
+    if (plan_active_ && seq_) restore_fixed_kv_pointers(m_, seq_);
   }
 }
 
@@ -155,14 +159,21 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
         m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
       }
       refresh_ws_base(prev_mapped);
+      // Refresh this visit's paged K/V and ShortConv pointers on the sequence from ObjectTable so kernels read
+      // the active streaming-arena addresses (or fixed VA when resident).
+      if (seq_ && kind == FLYX_RES_STEP_LAYER && visit >= 0) {
+        rebind_step_kv_pointers(m_, seq_, visit);
+      }
       // A recurrent_state range the walk allocated (no host copy precedes it) starts as the zero state
       // the old arena allocation was memset to: the first ShortConv rows read that history. Zeroing is
       // this step's binding, on the compute stream ahead of the step's kernels.
       if (st_)
         for (const StepPiece& piece : steps[step_idx].allocate) {
           const ObjectRecord& rec = m_->paged->objects().get(piece.object);
-          if (rec.kind == ObjectClass::recurrent_state && piece.bytes > 0)
-            CK(cudaMemsetAsync(rec.device_ptr() + piece.offset, 0, piece.bytes, st_));
+          if (rec.kind == ObjectClass::recurrent_state && piece.bytes > 0) {
+            uint8_t* dst = m_->paged->objects().current_device_ptr(piece.object, piece.offset, piece.bytes);
+            CK(cudaMemsetAsync(dst, 0, piece.bytes, st_));
+          }
         }
       return base_;
     }

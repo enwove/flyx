@@ -226,9 +226,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
                                 "has no step to serve)");
   }
 
-  // Report live GPU measured VMM costs back to core if requested.
+  // Report live GPU measured VMM costs and active ObjectClass bitmask back to core if requested.
   if (plan->out_vmm_cost) {
     *plan->out_vmm_cost = vmm_cost_;
+  }
+  if (plan->out_active_classes_mask) {
+    *plan->out_active_classes_mask = active_classes_mask_;
   }
 
   // Phase 1: validate every object and step header BEFORE mutating ObjectTable or active lists.
@@ -240,6 +243,16 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     if (fo.kind < 0 || fo.kind > kMaxObjectClass) {
       throw std::invalid_argument("paged PagedRuntime::load_plan: out-of-range ObjectClass " +
                                   std::to_string(fo.kind));
+    }
+    const auto kind = static_cast<ObjectClass>(fo.kind);
+    // Decode uses captured CUDA graphs that hold fixed device pointers: refuse any decode plan that streams an
+    // active-class object through the streaming arena (resident, lent, or host_read only).
+    if (plan->phase == 1u && (active_classes_mask_ & object_class_bit(kind)) != 0 &&
+        fo.keep == FLYX_RES_KEEP_STREAMED) {
+      throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: decode plan marks active object '") +
+                                  (fo.name ? fo.name : "") +
+                                  "' as streamed; captured CUDA graphs hold fixed pointers, so decode objects must be "
+                                  "resident, lent, or host_read");
     }
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
     if (!seen_keys.insert(key).second) {
@@ -275,6 +288,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
 
   // Phase 2: bind/register objects into ObjectTable (reusing fixed VAs for existing keys).
   std::vector<int> next_manifest_to_table(plan->n_objects, -1);
+  std::unordered_map<int, int> tid_keep;
+  tid_keep.reserve(plan->n_objects);
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& fo = plan->objects[i];
     const auto kind = static_cast<ObjectClass>(fo.kind);
@@ -299,6 +314,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       tid = it->second;
       table_.set_logical_bytes(tid, size_t(fo.bytes));
     }
+    tid_keep[tid] = fo.keep;
     if (fo.id >= 0 && uint32_t(fo.id) < next_manifest_to_table.size()) {
       next_manifest_to_table[size_t(fo.id)] = tid;
     } else {
@@ -310,8 +326,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     ensure_workspace_va(size_t(plan->max_workspace_bytes));
   }
 
+  auto is_active = [&](int tid) -> bool {
+    if (tid < 0) return false;
+    return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
+  };
+
   // Phase 3: validate and translate every piece into next_lists before swapping lists_.
-  auto translate = [&](const flyx_res_piece& fp) -> StepPiece {
+  size_t active_arena_end = 0;
+  auto translate = [&](const flyx_res_piece& fp, bool is_pull, bool is_device_lifecycle) -> StepPiece {
     if (fp.object < 0 || size_t(fp.object) >= next_manifest_to_table.size() ||
         next_manifest_to_table[size_t(fp.object)] < 0) {
       throw std::out_of_range("paged PagedRuntime::load_plan: piece references invalid object id " +
@@ -329,6 +351,28 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     sp.slice = fp.slice;
     sp.bytes = size_t(fp.bytes);
     sp.offset = size_t(fp.offset);
+    sp.arena_offset = (fp.arena_offset == FLYX_RES_NO_ARENA_OFFSET) ? kNoArenaOffset : size_t(fp.arena_offset);
+    sp.copy_group = fp.copy_group;
+    if (plan->phase != 2u && is_active(tid) && sp.bytes > 0) {
+      const auto kit = tid_keep.find(tid);
+      const bool obj_streamed = (kit != tid_keep.end() && kit->second == FLYX_RES_KEEP_STREAMED);
+      if (sp.arena_offset != kNoArenaOffset) {
+        if (plan->phase == 1u) {
+          throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan uses streaming-arena offset on '" +
+                                      rec.name + "' (captured CUDA graphs hold fixed pointers)");
+        }
+        if (sp.arena_offset > plan->stream_arena_bytes || sp.bytes > plan->stream_arena_bytes - sp.arena_offset) {
+          throw std::out_of_range("paged PagedRuntime::load_plan: piece arena range [" +
+                                  std::to_string(sp.arena_offset) + ", " +
+                                  std::to_string(sp.arena_offset + sp.bytes) + ") exceeds stream_arena_bytes (" +
+                                  std::to_string(plan->stream_arena_bytes) + ") for " + rec.name);
+        }
+        active_arena_end = std::max(active_arena_end, sp.arena_offset + sp.bytes);
+      } else if (is_pull || (is_device_lifecycle && obj_streamed)) {
+        throw std::invalid_argument("paged PagedRuntime::load_plan: streamed piece on '" + rec.name +
+                                    "' has no arena_offset (per-pull VMM mapping is deleted; provide a StreamArenaPlan)");
+      }
+    }
     return sp;
   };
 
@@ -338,11 +382,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   next_lists.stage_ahead = plan->stage_ahead;
   next_lists.pull_before_first.reserve(plan->n_pull_before_first);
   for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) {
-    next_lists.pull_before_first.push_back(translate(plan->pull_before_first[i]));
+    next_lists.pull_before_first.push_back(translate(plan->pull_before_first[i], /*is_pull=*/true, /*is_dev=*/true));
   }
   next_lists.stage_before_first.reserve(plan->n_stage_before_first);
   for (uint32_t i = 0; i < plan->n_stage_before_first; ++i) {
-    next_lists.stage_before_first.push_back(translate(plan->stage_before_first[i]));
+    next_lists.stage_before_first.push_back(translate(plan->stage_before_first[i], /*is_pull=*/false, /*is_dev=*/false));
   }
 
   next_lists.steps.reserve(plan->n_steps);
@@ -356,27 +400,35 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     e.slice = fs.slice;
     e.rows = fs.rows;
     e.workspace_bytes = size_t(fs.workspace_bytes);
-    auto copy_range = [&](uint32_t off, uint32_t cnt, std::vector<StepPiece>* dst) {
+    auto copy_range = [&](uint32_t off, uint32_t cnt, std::vector<StepPiece>* dst, bool is_pull, bool is_dev) {
       if (cnt == 0) return;
       if (uint64_t(off) + uint64_t(cnt) > plan->n_pieces) {
         throw std::out_of_range("paged PagedRuntime::load_plan: piece range out of bounds");
       }
       dst->reserve(cnt);
-      for (uint32_t k = 0; k < cnt; ++k) dst->push_back(translate(plan->pieces[off + k]));
+      for (uint32_t k = 0; k < cnt; ++k) dst->push_back(translate(plan->pieces[off + k], is_pull, is_dev));
     };
-    copy_range(fs.pull_offset, fs.pull_count, &e.pull_for_next);
-    copy_range(fs.alloc_offset, fs.alloc_count, &e.allocate);
-    copy_range(fs.write_back_offset, fs.write_back_count, &e.write_back);
-    copy_range(fs.release_offset, fs.release_count, &e.release);
-    copy_range(fs.host_release_offset, fs.host_release_count, &e.release_host);
-    copy_range(fs.stage_offset, fs.stage_count, &e.stage);
+    copy_range(fs.pull_offset, fs.pull_count, &e.pull_for_next, /*is_pull=*/true, /*is_dev=*/true);
+    copy_range(fs.alloc_offset, fs.alloc_count, &e.allocate, /*is_pull=*/false, /*is_dev=*/true);
+    copy_range(fs.write_back_offset, fs.write_back_count, &e.write_back, /*is_pull=*/false, /*is_dev=*/false);
+    copy_range(fs.release_offset, fs.release_count, &e.release, /*is_pull=*/false, /*is_dev=*/true);
+    copy_range(fs.host_release_offset, fs.host_release_count, &e.release_host, /*is_pull=*/false, /*is_dev=*/false);
+    copy_range(fs.stage_offset, fs.stage_count, &e.stage, /*is_pull=*/false, /*is_dev=*/false);
 
-    // Reject release overlapping pull_for_next on the same object & granule range.
+    // Reject release overlapping pull_for_next on the same arena bytes or fixed-VA granule range.
     for (const auto& r : e.release) {
       if (r.bytes == 0) continue;
-      const size_t rg0 = r.offset / gran, rg1 = (r.offset + r.bytes + gran - 1) / gran;
       for (const auto& p : e.pull_for_next) {
-        if (p.bytes == 0 || p.object != r.object) continue;
+        if (p.bytes == 0) continue;
+        if (r.arena_offset != kNoArenaOffset && p.arena_offset != kNoArenaOffset) {
+          if (r.arena_offset < p.arena_offset + p.bytes && p.arena_offset < r.arena_offset + r.bytes) {
+            throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
+                                   " release arena range overlaps pull_for_next");
+          }
+          continue;
+        }
+        if (p.object != r.object) continue;
+        const size_t rg0 = r.offset / gran, rg1 = (r.offset + r.bytes + gran - 1) / gran;
         const size_t pg0 = p.offset / gran, pg1 = (p.offset + p.bytes + gran - 1) / gran;
         if (rg0 < pg1 && pg0 < rg1) {
           throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
@@ -390,14 +442,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   // Phase 3b: whole-object ranges this plan keeps resident. Only executable plans (phase 0/1) of currently migrated
   // classes pin anything; phase 2 (load VA reservation) leaves any existing pins alone. A resident object's bytes
   // are its logical bytes for this request, not the grid-max VA reservation.
-  auto is_active = [&](int tid) -> bool {
-    if (tid < 0) return false;
-    return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
-  };
   // Pool simulation/prewarm stays gated on having any active class; resident collection is gated per object on
   // its own class bit only (M-8), so flipping the mask cannot conflate the two switches.
   const bool simulate_pools = active_classes_mask_ != 0 && plan->phase != 2u;
   const bool keep_resident_holds = plan->phase == 2u;
+  const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
   if (!keep_resident_holds) {
     for (uint32_t i = 0; i < plan->n_objects; ++i) {
@@ -410,18 +459,21 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     }
   }
 
-  // Phase 4a: simulate the device peak (resident pins included, live at every step) and the pinned-host write-back
-  // footprint for the active classes, and refuse the plan here if either exceeds its pool cap. The caps are the
-  // VRAM / pinned-RAM budgets the caller configured; a plan over budget fails at load naming the peak, the step it
-  // occurs at, and the shortfall, instead of loading and throwing mid-pass.
+  // Phase 4a: simulate the device peak (resident pins + single streaming arena counted once + lent + workspace)
+  // and the pinned-host write-back footprint for the active classes, refusing here if either exceeds its pool cap.
   size_t peak_dev_bytes = 0;
   size_t host_prewarm_bytes = 0;
   if (simulate_pools) {
+    const size_t arena_mapped_target =
+        needed_arena_bytes > 0
+            ? std::max(table_.stream_arena_mapped_bytes(), vmm::round_up(needed_arena_bytes, gran))
+            : table_.stream_arena_mapped_bytes();
     size_t cur_dev_bytes = 0;
     int peak_step = 0;
     std::unordered_map<int, std::vector<uint32_t>> sim_refs;
     auto sim_add = [&](const StepPiece& p) {
-      if (p.bytes == 0 || !is_active(p.object)) return;
+      // Streamed pieces live inside the pre-mapped streaming arena (counted once via arena_mapped_target).
+      if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
       auto& refs = sim_refs[p.object];
       const size_t g0 = p.offset / gran, g1 = (p.offset + p.bytes + gran - 1) / gran;
       if (refs.size() < g1) refs.resize(g1, 0);
@@ -430,22 +482,23 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       }
     };
     auto sim_sub = [&](const StepPiece& p) {
-      if (p.bytes == 0 || !is_active(p.object)) return;
+      if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
       auto& refs = sim_refs[p.object];
       const size_t g0 = p.offset / gran, g1 = (p.offset + p.bytes + gran - 1) / gran;
       for (size_t g = g0; g < g1 && g < refs.size(); ++g) {
         if (refs[g] > 0 && --refs[g] == 0) cur_dev_bytes -= gran;
       }
     };
-    auto consider_peak = [&](int step) {
-      if (cur_dev_bytes > peak_dev_bytes) {
-        peak_dev_bytes = cur_dev_bytes;
+    auto consider_peak = [&](int step, size_t ws_bytes) {
+      const size_t total = cur_dev_bytes + arena_mapped_target + ws_bytes;
+      if (total > peak_dev_bytes) {
+        peak_dev_bytes = total;
         peak_step = step;
       }
     };
     for (const auto& p : next_resident) sim_add(p);
     for (const auto& p : next_lists.pull_before_first) sim_add(p);
-    consider_peak(0);
+    consider_peak(0, 0);
     // Live host-backing peak, not the cumulative sum: an object's backing (pool-backed write-back targets only)
     // grows to its furthest write-back end and is freed at its release_host step, so prewarm and the cap check
     // size to what is simultaneously live (49 transient row-results peak at ~7 live, not 49).
@@ -460,14 +513,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
       if (ws_active) cur_ws_bytes = vmm::round_up(st.workspace_bytes, gran);
       for (const auto& p : st.allocate) sim_add(p);
       for (const auto& p : st.pull_for_next) sim_add(p);
-      {
-        const size_t saved = peak_dev_bytes;
-        const size_t total = cur_dev_bytes + cur_ws_bytes;
-        if (total > saved) {
-          peak_dev_bytes = total;
-          peak_step = int(si);
-        }
-      }
+      consider_peak(int(si), cur_ws_bytes);
       for (const auto& p : st.write_back) {
         if (p.bytes == 0 || !is_active(p.object)) continue;
         const auto& rec = table_.get(p.object);
@@ -523,10 +569,16 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     }
   }
 
-  // Phase 4b (before commit): acquire/grow the new resident pins so a pin failure leaves the previous plan live
-  // (M-7). Same-size pins are kept untouched (contents survive); a size change resizes in place by acquiring or
-  // releasing only the delta granules, preserving the overlapping contents (M-3). Shrink deltas and dropped pins
-  // are retired after the commit below, so rolling back a failed pin attempt restores the old pins exactly.
+  // Phase 4b (before commit): reserve/map the streaming arena (grow-only at publish) and acquire/grow the new
+  // resident pins so any failure leaves the previous plan live (M-7).
+  if (plan->phase == 2u && plan->stream_arena_bytes > 0 && table_.stream_arena_mapped_bytes() == 0) {
+    table_.reserve_stream_arena_va(size_t(plan->stream_arena_bytes));
+  }
+  const size_t prev_arena_mapped = table_.stream_arena_mapped_bytes();
+  if (simulate_pools && needed_arena_bytes > 0) {
+    table_.ensure_stream_arena(needed_arena_bytes, &load_vmm_stats_);
+  }
+
   struct PendingShrink {
     int object = -1;
     size_t offset = 0;
@@ -550,7 +602,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
           }
         }
         if (old_idx < 0) {
-          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, nullptr);
+          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, &load_vmm_stats_);
           rollback_acquired.push_back(piece);
           planned_resident_holds.push_back(piece);
           continue;
@@ -560,14 +612,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         planned_resident_holds.push_back(piece);
         if (old_piece.offset != 0) {
           retire_resident_after.push_back(old_piece);
-          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, nullptr);
+          table_.acquire_device_range(piece.object, piece.offset, piece.bytes, &load_vmm_stats_);
           rollback_acquired.push_back(piece);
         } else if (piece.bytes > old_piece.bytes) {
           const size_t d0 = granule_end(old_piece.bytes);
           const size_t d1 = granule_end(piece.bytes);
           if (d1 > d0) {
             const StepPiece delta{piece.object, 0, d1 - d0, d0};
-            table_.acquire_device_range(delta.object, delta.offset, delta.bytes, nullptr);
+            table_.acquire_device_range(delta.object, delta.offset, delta.bytes, &load_vmm_stats_);
             rollback_acquired.push_back(delta);
           }
         } else if (piece.bytes < old_piece.bytes) {
@@ -591,6 +643,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         } catch (...) {
         }
       }
+      table_.unmap_stream_arena_tail(prev_arena_mapped);
       throw;
     }
   }

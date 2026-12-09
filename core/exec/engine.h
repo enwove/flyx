@@ -1536,8 +1536,10 @@ class Engine {
   uint64_t host_keep_planned_host_ = 0, host_keep_planned_mapped_ = 0;
   uint64_t host_keep_max_extra_ = 0;
   std::atomic<bool> host_keep_measured_{false};
-  // Backend-measured per-granule VMM costs reported by ABI 100 set_resource_plan (F-08), plus last error (F-12).
+  // Backend-measured per-granule VMM costs and active ObjectClass bitmask reported by set_resource_plan (ABI 100/103),
+  // plus last error (F-12).
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
+  uint32_t resource_active_classes_mask_ = ~0u;
   std::optional<plan::HandPlan> hand_plan_;
   std::string resource_plan_error_;
 };

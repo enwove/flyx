@@ -85,9 +85,14 @@ uint64_t lowest_free_aligned_offset(std::vector<std::pair<uint64_t, uint64_t>>& 
   return candidate;
 }
 
-// Simulate per-object 2 MiB VMM granule map/unmap refcounts for streamed pieces (mirrors resource_walk.cpp:391-432).
+bool kind_in_mask(ObjectKind k, uint32_t mask) {
+  const uint32_t bit = uint32_t(k);
+  return bit < 32u && (mask & (1u << bit)) != 0u;
+}
+
+// Simulate per-object 2 MiB VMM granule map/unmap refcounts for streamed pieces (mirrors resource_walk.cpp).
 void count_legacy_vmm_granules(const ResourceManifest& m, const WalkPlan& wp, const WalkResult& walk, uint64_t gran,
-                               uint64_t* out_mapped, uint64_t* out_unmapped) {
+                               uint32_t object_kind_mask, uint64_t* out_mapped, uint64_t* out_unmapped) {
   *out_mapped = 0;
   *out_unmapped = 0;
   if (gran == 0) return;
@@ -95,7 +100,7 @@ void count_legacy_vmm_granules(const ResourceManifest& m, const WalkPlan& wp, co
 
   auto acquire = [&](const Piece& p) {
     if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= wp.keep.size() ||
-        wp.keep[size_t(p.object)] != Keep::streamed)
+        wp.keep[size_t(p.object)] != Keep::streamed || !kind_in_mask(m.objects[size_t(p.object)].kind, object_kind_mask))
       return;
     auto& r = refs[size_t(p.object)];
     const uint64_t g0 = p.offset / gran;
@@ -107,7 +112,7 @@ void count_legacy_vmm_granules(const ResourceManifest& m, const WalkPlan& wp, co
   };
   auto release = [&](const Piece& p) {
     if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= wp.keep.size() ||
-        wp.keep[size_t(p.object)] != Keep::streamed)
+        wp.keep[size_t(p.object)] != Keep::streamed || !kind_in_mask(m.objects[size_t(p.object)].kind, object_kind_mask))
       return;
     auto& r = refs[size_t(p.object)];
     const uint64_t g0 = p.offset / gran;
@@ -137,25 +142,19 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   StreamArenaPlan plan;
   plan.alignment_bytes = options.alignment_bytes;
   plan.strategy = options.strategy;
+  plan.object_kind_mask = options.object_kind_mask;
   const int n_steps = int(walk.steps.size());
   plan.step_pull_copies.resize(size_t(n_steps));
 
-  // ---- 1. Compute walk lower bound: peak streamed + prefetch bytes across all steps
-  for (int s = 0; s < n_steps; ++s) {
-    const uint64_t live = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes;
-    if (live > plan.peak_streamed_bytes || plan.peak_streamed_step < 0) {
-      plan.peak_streamed_bytes = live;
-      plan.peak_streamed_step = s;
-    }
-  }
-  count_legacy_vmm_granules(m, wp, walk, options.legacy_vmm_granule_bytes, &plan.legacy_vmm_mapped_granules,
-                            &plan.legacy_vmm_unmapped_granules);
+  count_legacy_vmm_granules(m, wp, walk, options.legacy_vmm_granule_bytes, options.object_kind_mask,
+                            &plan.legacy_vmm_mapped_granules, &plan.legacy_vmm_unmapped_granules);
 
-  // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every Keep::streamed piece
+  // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every Keep::streamed piece in object_kind_mask
   std::map<PieceKey, std::deque<int>> open_by_key;
   auto open_piece = [&](const Piece& p, int acquire_step, bool from_pull) -> bool {
     if (p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
     if (wp.keep[size_t(p.object)] != Keep::streamed) return true;  // resident / lent / host_read skip arena
+    if (!kind_in_mask(m.objects[size_t(p.object)].kind, options.object_kind_mask)) return true;
     if (p.bytes == 0) return true;
     StreamLifetime lt;
     lt.id = int(plan.lifetimes.size());
@@ -186,7 +185,9 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
     for (const Piece& p : sw.release) {
       if (p.object < 0 || size_t(p.object) >= m.objects.size()) return fail_plan("step release references invalid id");
-      if (wp.keep[size_t(p.object)] != Keep::streamed || p.bytes == 0) continue;
+      if (wp.keep[size_t(p.object)] != Keep::streamed ||
+          !kind_in_mask(m.objects[size_t(p.object)].kind, options.object_kind_mask) || p.bytes == 0)
+        continue;
       const PieceKey key{p.object, p.slice, p.offset, p.bytes};
       const auto it = open_by_key.find(key);
       if (it == open_by_key.end() || it->second.empty()) {
@@ -201,6 +202,23 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   for (const auto& [key, q] : open_by_key) {
     if (!q.empty()) {
       return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[size_t(key.object)].name);
+    }
+  }
+
+  // ---- 2b. Compute walk lower bound: peak live bytes of the included streamed lifetimes across all steps.
+  // When object_kind_mask includes all kinds, this equals max_s (walk.steps[s].streamed_bytes + prefetch_bytes).
+  {
+    std::vector<uint64_t> step_live(size_t(n_steps), 0);
+    for (const StreamLifetime& lt : plan.lifetimes) {
+      for (int s = lt.first_live_step; s <= lt.release_step && s < n_steps; ++s) {
+        step_live[size_t(s)] += lt.bytes;
+      }
+    }
+    for (int s = 0; s < n_steps; ++s) {
+      if (step_live[size_t(s)] > plan.peak_streamed_bytes || plan.peak_streamed_step < 0) {
+        plan.peak_streamed_bytes = step_live[size_t(s)];
+        plan.peak_streamed_step = s;
+      }
     }
   }
 
@@ -251,17 +269,49 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
 
+  // ---- 3b. Group contiguous same-(object, slice, release_step) intervals (e.g. a read-after-write KV run split into
+  // a pulled prefix [0, P) and an allocated tail [P, E)) into ONE contiguous AllocationBlock so kernels addressing the
+  // object via one base pointer see [0, E) laid out back-to-back in the streaming arena.
+  using SameRunKey = std::tuple<int, int, int>;  // (object, slice, release_step)
+  std::map<SameRunKey, std::vector<int>> same_run_buckets;
   for (const StreamLifetime& lt : plan.lifetimes) {
     if (grouped[size_t(lt.id)]) continue;
-    AllocationBlock blk;
-    blk.block_id = int(blocks.size());
-    blk.acquire_step = lt.acquire_step;
-    blk.first_live_step = lt.first_live_step;
-    blk.release_step = lt.release_step;
-    blk.from_pull = lt.from_pull;
-    blk.total_bytes = lt.bytes;
-    blk.lifetime_ids.push_back(lt.id);
-    blocks.push_back(std::move(blk));
+    same_run_buckets[{lt.object, lt.slice, lt.release_step}].push_back(lt.id);
+  }
+  for (auto& [rkey, ids] : same_run_buckets) {
+    std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+      const auto& la = plan.lifetimes[size_t(a)];
+      const auto& lb = plan.lifetimes[size_t(b)];
+      if (la.piece_offset != lb.piece_offset) return la.piece_offset < lb.piece_offset;
+      return la.id < lb.id;
+    });
+    size_t i = 0;
+    while (i < ids.size()) {
+      AllocationBlock blk;
+      blk.block_id = int(blocks.size());
+      const StreamLifetime& first_lt = plan.lifetimes[size_t(ids[i])];
+      blk.acquire_step = first_lt.acquire_step;
+      blk.first_live_step = first_lt.first_live_step;
+      blk.release_step = first_lt.release_step;
+      blk.from_pull = first_lt.from_pull;
+      blk.lifetime_ids.push_back(ids[i]);
+      blk.total_bytes = first_lt.bytes;
+      uint64_t cur_end = first_lt.piece_offset + first_lt.bytes;
+      size_t j = i + 1;
+      while (j < ids.size()) {
+        const StreamLifetime& next_lt = plan.lifetimes[size_t(ids[j])];
+        if (next_lt.piece_offset != cur_end) break;
+        blk.lifetime_ids.push_back(ids[j]);
+        blk.total_bytes += next_lt.bytes;
+        blk.acquire_step = std::min(blk.acquire_step, next_lt.acquire_step);
+        blk.first_live_step = std::min(blk.first_live_step, next_lt.first_live_step);
+        blk.from_pull = blk.from_pull && next_lt.from_pull;
+        cur_end = next_lt.piece_offset + next_lt.bytes;
+        ++j;
+      }
+      blocks.push_back(std::move(blk));
+      i = j;
+    }
   }
 
   // ---- 4. Assign non-overlapping aligned offsets to all AllocationBlocks
@@ -338,30 +388,56 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
 
   plan.arena_bytes = align_up(max_end, align);
 
-  // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced blocks) and emit coalesced copies
+  // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced/contiguous blocks) and emit copies
   for (const AllocationBlock& blk : blocks) {
     uint64_t cursor = blk.arena_offset;
+    bool all_pull = true;
+    int common_acq = plan.lifetimes[size_t(blk.lifetime_ids.front())].acquire_step;
+    bool same_acq = true;
     for (int lid : blk.lifetime_ids) {
       StreamLifetime& lt = plan.lifetimes[size_t(lid)];
       lt.arena_offset = cursor;
       lt.coalesced_block_id = blk.block_id;
       cursor += lt.bytes;
+      all_pull = all_pull && lt.from_pull;
+      same_acq = same_acq && (lt.acquire_step == common_acq);
     }
-    if (blk.from_pull) {
+    if (all_pull && same_acq) {
       CoalescedCopy copy;
-      copy.acquire_step = blk.acquire_step;
+      copy.acquire_step = common_acq;
       copy.release_step = blk.release_step;
       copy.arena_offset = blk.arena_offset;
       copy.bytes = blk.total_bytes;
       copy.first_object = plan.lifetimes[size_t(blk.lifetime_ids.front())].object;
       copy.object_count = int(blk.lifetime_ids.size());
       copy.lifetime_ids = blk.lifetime_ids;
-      if (blk.acquire_step < 0) {
+      if (common_acq < 0) {
         plan.pull_before_first_copies.push_back(std::move(copy));
       } else {
-        plan.step_pull_copies[size_t(blk.acquire_step)].push_back(std::move(copy));
+        plan.step_pull_copies[size_t(common_acq)].push_back(std::move(copy));
       }
       ++plan.coalesced_pull_copies;
+    } else {
+      // Mixed pull+allocate contiguous same-object run: emit a copy strictly for each pulled sub-interval (zero H2D
+      // for the allocated tail), while keeping the full object range contiguous in the streaming arena.
+      for (int lid : blk.lifetime_ids) {
+        const StreamLifetime& lt = plan.lifetimes[size_t(lid)];
+        if (!lt.from_pull) continue;
+        CoalescedCopy copy;
+        copy.acquire_step = lt.acquire_step;
+        copy.release_step = lt.release_step;
+        copy.arena_offset = lt.arena_offset;
+        copy.bytes = lt.bytes;
+        copy.first_object = lt.object;
+        copy.object_count = 1;
+        copy.lifetime_ids = {lid};
+        if (lt.acquire_step < 0) {
+          plan.pull_before_first_copies.push_back(std::move(copy));
+        } else {
+          plan.step_pull_copies[size_t(lt.acquire_step)].push_back(std::move(copy));
+        }
+        ++plan.coalesced_pull_copies;
+      }
     }
   }
 
@@ -397,35 +473,57 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
   std::vector<uint64_t> step_sum(size_t(n_steps), 0);
 
   // Check bounds and accumulate per-step live sum.
+  std::map<int, uint64_t> block_min_offset;
   for (const StreamLifetime& lt : plan.lifetimes) {
     if (lt.object < 0 || size_t(lt.object) >= m.objects.size()) return fail("lifetime has invalid object id");
     if (wp.keep[size_t(lt.object)] != Keep::streamed) return fail("non-streamed object placed in streaming arena");
+    if (!kind_in_mask(m.objects[size_t(lt.object)].kind, plan.object_kind_mask))
+      return fail("filtered-out object kind placed in streaming arena");
     if (lt.first_live_step < 0 || lt.release_step < lt.first_live_step || lt.release_step >= n_steps) {
       return fail("lifetime step range out of bounds on object " + m.objects[size_t(lt.object)].name);
     }
     if (lt.arena_offset > plan.arena_bytes || lt.bytes > plan.arena_bytes - lt.arena_offset) {
       return fail("lifetime range exceeds arena_bytes on object " + m.objects[size_t(lt.object)].name);
     }
+    auto it = block_min_offset.find(lt.coalesced_block_id);
+    if (it == block_min_offset.end() || lt.arena_offset < it->second) {
+      block_min_offset[lt.coalesced_block_id] = lt.arena_offset;
+    }
     for (int s = lt.first_live_step; s <= lt.release_step; ++s) {
       step_sum[size_t(s)] += lt.bytes;
     }
   }
 
-  for (int s = 0; s < n_steps; ++s) {
-    const uint64_t want = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes;
-    if (step_sum[size_t(s)] != want) {
-      return fail("step " + std::to_string(s) + " streamed live sum (" + std::to_string(step_sum[size_t(s)]) +
-                  ") != walk streamed+prefetch (" + std::to_string(want) + ")");
+  for (const auto& [bid, base_off] : block_min_offset) {
+    if (base_off % plan.alignment_bytes != 0) {
+      return fail("allocation block " + std::to_string(bid) + " base offset is not aligned");
     }
   }
 
-  // Check coalesced copies: base alignment, exact back-to-back layout, ascending model order, and full pull coverage.
+  if (plan.object_kind_mask == ~0u) {
+    for (int s = 0; s < n_steps; ++s) {
+      const uint64_t want = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes;
+      if (step_sum[size_t(s)] != want) {
+        return fail("step " + std::to_string(s) + " streamed live sum (" + std::to_string(step_sum[size_t(s)]) +
+                    ") != walk streamed+prefetch (" + std::to_string(want) + ")");
+      }
+    }
+  }
+
+  // Check coalesced copies: base alignment (for multi-object or block-start copies), exact back-to-back layout,
+  // ascending model order, and full pull coverage.
   std::vector<uint8_t> covered_pull(plan.lifetimes.size(), 0);
   auto check_copy_list = [&](const std::vector<CoalescedCopy>& copies, int expected_acquire) -> bool {
     for (const CoalescedCopy& c : copies) {
       if (c.acquire_step != expected_acquire) return fail("copy acquire_step mismatch");
-      if (c.arena_offset % plan.alignment_bytes != 0) return fail("coalesced copy base offset is not aligned");
       if (c.lifetime_ids.empty()) return fail("empty coalesced copy");
+      const int first_bid = plan.lifetimes[size_t(c.lifetime_ids.front())].coalesced_block_id;
+      if (c.lifetime_ids.size() > 1 && c.arena_offset % plan.alignment_bytes != 0) {
+        return fail("coalesced copy base offset is not aligned");
+      }
+      if (c.arena_offset == block_min_offset[first_bid] && c.arena_offset % plan.alignment_bytes != 0) {
+        return fail("block-start copy base offset is not aligned");
+      }
       uint64_t cursor = c.arena_offset;
       for (size_t i = 0; i < c.lifetime_ids.size(); ++i) {
         const int lid = c.lifetime_ids[i];
@@ -458,11 +556,11 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     if (!check_copy_list(plan.step_pull_copies[size_t(s)], s)) return false;
   }
 
-  // Every standalone (non-pull allocate) lifetime must also start on alignment_bytes; every pull lifetime covered once.
+  // Every pull lifetime covered once; every standalone allocate lifetime starts on alignment_bytes.
   for (const StreamLifetime& lt : plan.lifetimes) {
     if (lt.from_pull) {
       if (!covered_pull[size_t(lt.id)]) return fail("pull lifetime missing from coalesced copy lists");
-    } else {
+    } else if (lt.arena_offset == block_min_offset[lt.coalesced_block_id]) {
       if (lt.arena_offset % plan.alignment_bytes != 0) {
         return fail("allocate lifetime offset is not aligned on object " + m.objects[size_t(lt.object)].name);
       }

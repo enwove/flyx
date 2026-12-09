@@ -170,6 +170,9 @@ int main(int argc, char** argv) {
                   {"round_rows", req.round_rows}, {"experts_resident", experts_resident}, {"hold", hold}};
   j["peak_step"] = r.peak_step;
   j["peak_bytes"] = r.peak_bytes;
+  j["stream_arena_bytes"] = r.stream_arena_bytes;
+  j["arena_peak_step"] = r.arena_peak_step;
+  j["arena_peak_bytes"] = r.arena_peak_bytes;
   j["host_peak_step"] = r.host_peak_step;
   j["host_peak_bytes"] = r.host_peak_bytes;
   j["host_bytes_ever_needed"] = r.host_bytes_ever_needed;
@@ -200,8 +203,9 @@ int main(int argc, char** argv) {
     const auto& w = r.steps[s];
     json js = {{"index", s}, {"name", st.name}, {"kind", step_kind_name(st.kind)}, {"visit", st.visit},
                {"layer", st.physical_layer}, {"chunk", st.chunk}, {"slice", st.slice}, {"rows", st.rows},
-               {"live_bytes", w.live_bytes}, {"resident", w.resident_bytes}, {"lent", w.lent_bytes},
-               {"streamed", w.streamed_bytes}, {"prefetch", w.prefetch_bytes}, {"workspace", w.workspace_bytes},
+               {"live_bytes", w.live_bytes}, {"arena_live_bytes", w.arena_live_bytes}, {"resident", w.resident_bytes},
+               {"lent", w.lent_bytes}, {"streamed", w.streamed_bytes}, {"prefetch", w.prefetch_bytes},
+               {"workspace", w.workspace_bytes},
                {"workspace_carry", st.workspace_carry_bytes}, {"h2d_before", w.h2d_before}, {"d2h_after", w.d2h_after},
                {"host_read", w.host_read_bytes}};
     json ops = json::array();

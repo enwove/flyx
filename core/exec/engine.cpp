@@ -57,6 +57,7 @@
 #include "core/plan/residency_fitter.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/split_passes.h"
+#include "core/plan/stream_arena.h"
 #include "core/plan/time_source.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -13865,7 +13866,9 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
   flyx_res_vmm_cost measured_vmm{};
+  uint32_t active_mask = ~0u;
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
+  flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
@@ -13876,6 +13879,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     }
     return true;
   }
+  resource_active_classes_mask_ = active_mask;
   if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
       measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
     plan::VmmCostModel vm;
@@ -13943,7 +13947,16 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
     if (err) *err = std::string("prefill resource walk failed: ") + resource_plan_error_;
     return false;
   }
-  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
+  plan::StreamArenaOptions arena_opt;
+  arena_opt.object_kind_mask = resource_active_classes_mask_;
+  const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+  if (!arena_plan.valid) {
+    resource_plan_error_ = arena_plan.error.empty() ? "stream arena planning failed" : arena_plan.error;
+    if (err) *err = std::string("prefill stream arena planning failed: ") + resource_plan_error_;
+    return false;
+  }
+  const plan::FlatResourcePlan flat =
+      plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
@@ -13987,7 +14000,16 @@ bool Engine::publish_decode_resource_plan(const Session& s, int64_t context_pos,
     if (err) *err = std::string("decode resource walk failed: ") + resource_plan_error_;
     return false;
   }
-  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
+  plan::StreamArenaOptions arena_opt;
+  arena_opt.object_kind_mask = resource_active_classes_mask_;
+  const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+  if (!arena_plan.valid) {
+    resource_plan_error_ = arena_plan.error.empty() ? "decode stream arena planning failed" : arena_plan.error;
+    if (err) *err = std::string("decode stream arena planning failed: ") + resource_plan_error_;
+    return false;
+  }
+  const plan::FlatResourcePlan flat =
+      plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";

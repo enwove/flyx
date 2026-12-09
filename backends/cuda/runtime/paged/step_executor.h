@@ -18,11 +18,15 @@
 
 namespace flyx::cuda::paged {
 
+inline constexpr size_t kNoArenaOffset = ~size_t(0);
+
 struct StepPiece {
   int object = -1;
   int slice = 0;
   size_t bytes = 0;
   size_t offset = 0;
+  size_t arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (lent/fixed-VA)
+  int copy_group = -1;                   // >= 0: consecutive pull pieces sharing copy_group form one CoalescedCopy
 };
 
 struct StepEntry {
@@ -57,7 +61,8 @@ struct StepExecStats {
   VmmStats host_vmm;  // pinned host pool VMM operations (ensure_host_backing)
   uint64_t h2d_bytes = 0;
   uint64_t d2h_bytes = 0;
-  uint64_t pull_ops = 0;
+  uint64_t pull_ops = 0;     // H2D cudaMemcpyAsync transfers issued (1 per contiguous CoalescedCopy run)
+  uint64_t pull_pieces = 0;  // raw pull pieces transferred across those copies
   uint64_t alloc_ops = 0;
   uint64_t write_back_ops = 0;
   uint64_t release_ops = 0;
@@ -106,13 +111,10 @@ class StepExecutor {
   // Non-throwing stream drain for teardown ordering (~PagedRuntime calls this before release_all_device).
   void drain() noexcept;
 
-  // Two-phase pull helper: validates every piece (including valid host range), acquires all device pages atomically,
-  // enqueues H2D copies on copy_stream_, and records done_event. Throws if any bytes > 0 piece lacks valid host copy.
-  // A failure while enqueuing (phase 3) drains the copy stream and rolls back every acquired range before rethrowing.
-  // Ranges acquired during a pass are tracked and released by abort_pass(), and finish_pass() refuses loudly if any
-  // remain (M-2). A pull issued outside a pass stays the caller's to release. Pulled ranges' dirtiness is cleared
-  // when the copy completes (deferred per ring slot, M-5), not at enqueue; a pull with no ring event drains the
-  // copy stream first, so its clears are still completion-time.
+  // Two-phase streamed pull helper: validates every piece (valid host range + arena offset inside the pre-mapped
+  // streaming arena), binds every piece in ObjectTable with zero VMM calls, coalesces adjacent members of each
+  // copy_group whose host sources and arena offsets are contiguous into one cudaMemcpyAsync on copy_stream_, and
+  // records done_event. Throws if any bytes > 0 piece lacks a valid host copy or streaming-arena offset.
   void issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t done_event);
 
   PassState state() const { return state_; }
@@ -128,6 +130,7 @@ class StepExecutor {
     int object = -1;
     size_t offset = 0;
     size_t bytes = 0;
+    size_t arena_offset = kNoArenaOffset;
   };
 
   struct TimedSpan {
@@ -155,6 +158,9 @@ class StepExecutor {
   void issue_allocate(const std::vector<StepPiece>& pieces);
   void commit_pending_wb(size_t slot);
   void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
+  // True iff every dirty sub-range of `object` inside [offset, offset + bytes) is already covered by an in-flight
+  // D2H write-back or H2D pull clear on copy_stream_ (so releasing its arena binding needs no host stall).
+  bool dirty_covered_by_pending(int object, size_t offset, size_t bytes) const;
   // Pull dirtiness clears queued per ring slot, applied once that slot's event has completed (M-5).
   void queue_pull_clears(size_t slot, const std::vector<StepPiece>& pieces);
   void commit_pending_pull_clears(size_t slot);

@@ -222,7 +222,8 @@ void test_pull_without_host_copy_throws() {
   bad.external_host = nullptr;
   EXPECT(throws_type<std::invalid_argument>([&] { table.add_object(bad); }));
 
-  // Object without host copy: pull must throw std::logic_error, leaving 0 mapped pages and 0 pull_ops.
+  // Object without host copy: pull must throw std::logic_error, leaving 0 arena bindings and 0 pull_ops.
+  table.ensure_stream_arena(2 * g);
   ObjectDesc d;
   d.name = "unbacked_weight";
   d.kind = ObjectClass::dense_weights;
@@ -232,7 +233,7 @@ void test_pull_without_host_copy_throws() {
   EXPECT(throws_type<std::invalid_argument>([&] { table.bind_external_host(id, nullptr, true); }));
 
   StepLists lists;
-  lists.pull_before_first.push_back({id, 0, 2 * g, 0});
+  lists.pull_before_first.push_back({id, 0, 2 * g, 0, /*arena_offset=*/0});
   lists.steps.push_back(StepEntry{});
 
   CudaStream compute;
@@ -241,9 +242,17 @@ void test_pull_without_host_copy_throws() {
   EXPECT(throws_type<std::logic_error>([&] { exec.start_pass(lists, compute); }));
   EXPECT(!exec.in_pass());
   EXPECT(table.get(id).mapped_bytes == 0);
-  EXPECT(dev_pool.lent_bytes() == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0);
   EXPECT(exec.stats().pull_ops == 0);
   EXPECT(exec.stats().h2d_bytes == 0);
+
+  // Pull piece missing an arena_offset must be refused loudly (no per-pull VMM fallback).
+  uint8_t* h = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&h), 2 * g, cudaHostAllocDefault));
+  table.bind_external_host(id, h, true, 2 * g);
+  EXPECT(throws_type<std::invalid_argument>([&] { exec.issue_pull({{id, 0, 2 * g, 0, kNoArenaOffset}}, nullptr); }));
+  EXPECT(table.stream_arena_live_bytes() == 0 && table.get(id).mapped_bytes == 0);
+  CK(cudaFreeHost(h));
 }
 
 // Case 3 (F-01, F-05): Non-zero offsets, interleaved multi-slice live/release, sub-granule refcount, partial WB.
@@ -252,6 +261,7 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(4 * g);
 
   // Two slices of one 4g object: slice 0 at [0, 2g), slice 1 at [2g, 4g).
   ObjectDesc d;
@@ -263,20 +273,20 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   d.persistent = true;
   const int rows = table.add_object(d);
 
-  // Step 0: allocate slice 0 [0, 2g), fill with 0xAAA00000+i.
-  // Step 1: allocate slice 1 [2g, 4g), fill with 0xBBB00000+i; write-back ONLY slice 1 tail [2g, 3g) and release slice 0!
-  // Step 2: verify slice 1 is STILL mapped and intact; write-back slice 1 [2g, 4g), release slice 1.
-  // Step 3: pull slice 1 [2g, 4g) back in and verify exact data!
+  // Step 0: allocate slice 0 [0, 2g) at arena 0, fill with 0xAAA00000+i.
+  // Step 1: allocate slice 1 [2g, 4g) at arena 2g, fill with 0xBBB00000+i; write-back & release slice 0.
+  // Step 2: verify slice 1 is STILL bound and intact; write-back & release slice 1; pull slice 0 back at arena 0.
+  // Step 3: verify slice 0 exact data, release slice 0.
   StepLists lists;
   StepEntry s0, s1, s2, s3;
-  s0.allocate.push_back({rows, 0, 2 * g, 0});
-  s1.allocate.push_back({rows, 1, 2 * g, 2 * g});
-  s1.write_back.push_back({rows, 0, 2 * g, 0});
-  s1.release.push_back({rows, 0, 2 * g, 0});
-  s2.write_back.push_back({rows, 1, 2 * g, 2 * g});
-  s2.release.push_back({rows, 1, 2 * g, 2 * g});
-  s2.pull_for_next.push_back({rows, 0, 2 * g, 0});  // pull slice 0 back for step 3 (disjoint from slice 1 release!)
-  s3.release.push_back({rows, 0, 2 * g, 0});
+  s0.allocate.push_back({rows, 0, 2 * g, 0, /*arena_offset=*/0});
+  s1.allocate.push_back({rows, 1, 2 * g, 2 * g, /*arena_offset=*/2 * g});
+  s1.write_back.push_back({rows, 0, 2 * g, 0, /*arena_offset=*/0});
+  s1.release.push_back({rows, 0, 2 * g, 0, /*arena_offset=*/0});
+  s2.write_back.push_back({rows, 1, 2 * g, 2 * g, /*arena_offset=*/2 * g});
+  s2.release.push_back({rows, 1, 2 * g, 2 * g, /*arena_offset=*/2 * g});
+  s2.pull_for_next.push_back({rows, 0, 2 * g, 0, /*arena_offset=*/0});  // disjoint arena range from slice 1 release!
+  s3.release.push_back({rows, 0, 2 * g, 0, /*arena_offset=*/0});
   lists.steps = {s0, s1, s2, s3};
 
   CudaStream compute;
@@ -286,29 +296,30 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
 
   // Step 0: produce slice 0.
   exec.begin_step(0);
-  EXPECT(table.get(rows).mapped_bytes == 2 * g);
-  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(rows).device_ptr()), (2 * g) / 4, 0xAAA00000u, compute));
+  EXPECT(table.stream_arena_live_bytes() == 2 * g);
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(rows, 0, 2 * g)), (2 * g) / 4, 0xAAA00000u,
+                     compute));
   table.mark_dirty_range(rows, 0, 2 * g);
   exec.end_step(0);
 
   // Step 1: produce slice 1 while slice 0 is still live; write-back & release ONLY slice 0.
   exec.begin_step(1);
-  EXPECT(table.get(rows).mapped_bytes == 4 * g);
-  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(rows).device_ptr() + 2 * g), (2 * g) / 4, 0xBBB00000u,
-                     compute));
+  EXPECT(table.stream_arena_live_bytes() == 4 * g);
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(rows, 2 * g, 2 * g)), (2 * g) / 4,
+                     0xBBB00000u, compute));
   table.mark_dirty_range(rows, 2 * g, 2 * g);
   exec.end_step(1);
 
-  // After step 1: slice 0 is unmapped (2g), slice 1 STILL mapped (2g)!
-  EXPECT(table.get(rows).mapped_bytes == 2 * g);
+  // After step 1: slice 0 is unbound (2g live), slice 1 STILL bound!
+  EXPECT(table.stream_arena_live_bytes() == 2 * g);
+
+  // Step 2: slice 1 data MUST still be intact in the arena! Pulling slice 0 commits step 1's write-back first.
+  exec.begin_step(2);
   EXPECT(table.get(rows).host_range_valid(0, 2 * g));
   EXPECT(!table.get(rows).host_range_valid(2 * g, 2 * g));
   EXPECT(!table.get(rows).host_range_valid(0, 4 * g));  // partial WB must NOT claim full object valid (F-05)!
-
-  // Step 2: slice 1 data MUST still be intact on device!
-  exec.begin_step(2);
   uint32_t s1_word = 0;
-  CK(cudaMemcpyAsync(&s1_word, table.get(rows).device_ptr() + 2 * g, sizeof(uint32_t), cudaMemcpyDeviceToHost,
+  CK(cudaMemcpyAsync(&s1_word, table.current_device_ptr(rows, 2 * g, 2 * g), sizeof(uint32_t), cudaMemcpyDeviceToHost,
                      compute));
   CK(cudaStreamSynchronize(compute));
   EXPECT(s1_word == 0xBBB00000u);
@@ -316,20 +327,19 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
 
   // Step 3: slice 0 was pulled back from host [0, 2g) -> verify exact pattern!
   exec.begin_step(3);
-  EXPECT(table.get(rows).mapped_bytes == 2 * g);
+  EXPECT(table.stream_arena_live_bytes() == 2 * g);
   uint32_t s0_head = 0, s0_tail = 0;
-  CK(cudaMemcpyAsync(&s0_head, table.get(rows).device_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost, compute));
-  CK(cudaMemcpyAsync(&s0_tail, table.get(rows).device_ptr() + 2 * g - 4, sizeof(uint32_t), cudaMemcpyDeviceToHost,
-                     compute));
+  const uint8_t* s0_ptr = table.current_device_ptr(rows, 0, 2 * g);
+  CK(cudaMemcpyAsync(&s0_head, s0_ptr, sizeof(uint32_t), cudaMemcpyDeviceToHost, compute));
+  CK(cudaMemcpyAsync(&s0_tail, s0_ptr + 2 * g - 4, sizeof(uint32_t), cudaMemcpyDeviceToHost, compute));
   CK(cudaStreamSynchronize(compute));
   EXPECT(s0_head == 0xAAA00000u);
   EXPECT(s0_tail == 0xAAA00000u + uint32_t((2 * g) / 4 - 1));
   exec.end_step(3);
   exec.finish_pass();
+  EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0);
 
-  // Partial write-back + oversize pull MUST throw (F-05). Non-persistent here: this subcase releases the whole
-  // range after a partial write-back, which the persistent-dirty guard (now fed by begin_step) rightly refuses;
-  // that guard has its own case below.
+  // Partial write-back + oversize pull MUST throw (F-05).
   ObjectDesc kv_desc;
   kv_desc.name = "partial_kv";
   kv_desc.kind = ObjectClass::kv_exact;
@@ -340,29 +350,30 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   {
     StepLists wb_lists;
     StepEntry e0;
-    e0.allocate.push_back({kv, 0, 4 * g, 0});
-    e0.write_back.push_back({kv, 0, g, 2 * g});  // write-back ONLY [2g, 3g)
-    e0.release.push_back({kv, 0, 4 * g, 0});
+    e0.allocate.push_back({kv, 0, 4 * g, 0, /*arena_offset=*/0});
+    e0.write_back.push_back({kv, 0, g, 2 * g, /*arena_offset=*/2 * g});  // write-back ONLY [2g, 3g)
+    e0.release.push_back({kv, 0, 4 * g, 0, /*arena_offset=*/0});
     wb_lists.steps.push_back(e0);
     exec.start_pass(wb_lists, compute);
     exec.begin_step(0);
-    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(kv).device_ptr() + 2 * g), g / 4, 0x55500000u, compute));
+    CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(kv, 2 * g, g)), g / 4, 0x55500000u,
+                       compute));
     exec.end_step(0);
     exec.finish_pass();
     EXPECT(table.get(kv).host_range_valid(2 * g, g));
     EXPECT(!table.get(kv).host_range_valid(0, 4 * g));
     // Pulling full [0, 4g) MUST throw!
-    EXPECT(throws_type<std::logic_error>([&] { exec.issue_pull({{kv, 0, 4 * g, 0}}, nullptr); }));
+    EXPECT(throws_type<std::logic_error>([&] { exec.issue_pull({{kv, 0, 4 * g, 0, /*arena_offset=*/0}}, nullptr); }));
     // Pulling ONLY the valid tail [2g, 3g) succeeds and reads back exact data!
-    exec.issue_pull({{kv, 0, g, 2 * g}}, nullptr);
+    exec.issue_pull({{kv, 0, g, 2 * g, /*arena_offset=*/0}}, nullptr);
     CK(cudaStreamSynchronize(exec.copy_stream()));
     uint32_t tail_val = 0;
-    CK(cudaMemcpy(&tail_val, table.get(kv).device_ptr() + 2 * g, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&tail_val, table.current_device_ptr(kv, 2 * g, g), sizeof(uint32_t), cudaMemcpyDeviceToHost));
     EXPECT(tail_val == 0x55500000u);
-    table.release_device_range(kv, 2 * g, g);
+    table.unbind_arena_range(kv, 2 * g, g, 0);
   }
 
-  // Sub-granule shared granule refcount: [0, 1024) and [1024, 2048) share granule 0.
+  // Sub-granule shared granule refcount on fixed-VA interval mapping (used for resident/lent):
   table.acquire_device_range(kv, 0, 1024);
   table.acquire_device_range(kv, 1024, 1024);
   EXPECT(table.get(kv).mapped_bytes == g);
@@ -370,7 +381,8 @@ void test_nonzero_offsets_slices_and_partial_writeback() {
   EXPECT(table.get(kv).mapped_bytes == g);  // granule 0 stays mapped for second slice!
   table.release_device_range(kv, 1024, 1024);
   EXPECT(table.get(kv).mapped_bytes == 0);  // now unmapped!
-  EXPECT(dev_pool.lent_bytes() == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0);
+  EXPECT(dev_pool.lent_bytes() == 4 * g);  // only the pre-mapped streaming arena remains mapped
 }
 
 // Case 4 (F-04, F-14): Untimed async overlap (>2 steps, NO per-step compute sync, slow kernel, empty pull_for_next).
@@ -383,6 +395,7 @@ void test_async_overlap_untimed_and_deferred_timing() {
   constexpr int kSteps = 5;
 
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * w_bytes);  // double-buffered arena slots at 0 and w_bytes
   std::vector<uint32_t*> host_w(kSteps, nullptr);
   std::vector<int> w_ids(kSteps, -1);
   for (int i = 0; i < kSteps; ++i) {
@@ -404,27 +417,26 @@ void test_async_overlap_untimed_and_deferred_timing() {
   ws_d.va_bytes = w_bytes;
   const int ws_id = table.add_object(ws_d);
 
-  // Step 0 uses w0 (pulls w1); step 1 uses w1 (empty pull_for_next -> slot skip); step 2 uses ws only (pulls w3);
-  // step 3 uses w3 (pulls w4); step 4 uses w4.
+  // Step 0 uses w0@0 (pulls w1@w_bytes); step 1 uses w1@w_bytes (empty pull_for_next); step 2 uses ws only
+  // (pulls w3@0); step 3 uses w3@0 (pulls w4@w_bytes); step 4 uses w4@w_bytes.
   StepLists lists;
   lists.workspace_object = ws_id;
-  lists.pull_before_first.push_back({w_ids[0], 0, w_bytes, 0});
+  lists.pull_before_first.push_back({w_ids[0], 0, w_bytes, 0, /*arena_offset=*/0});
   for (int i = 0; i < kSteps; ++i) {
     StepEntry e;
     e.workspace_bytes = w_bytes;
     if (i == 0) {
-      e.pull_for_next.push_back({w_ids[1], 0, w_bytes, 0});
-      e.release.push_back({w_ids[0], 0, w_bytes, 0});
+      e.pull_for_next.push_back({w_ids[1], 0, w_bytes, 0, w_bytes});
+      e.release.push_back({w_ids[0], 0, w_bytes, 0, 0});
     } else if (i == 1) {
-      // Alternating empty pull_for_next!
-      e.release.push_back({w_ids[1], 0, w_bytes, 0});
+      e.release.push_back({w_ids[1], 0, w_bytes, 0, w_bytes});
     } else if (i == 2) {
-      e.pull_for_next.push_back({w_ids[3], 0, w_bytes, 0});
+      e.pull_for_next.push_back({w_ids[3], 0, w_bytes, 0, 0});
     } else if (i == 3) {
-      e.pull_for_next.push_back({w_ids[4], 0, w_bytes, 0});
-      e.release.push_back({w_ids[3], 0, w_bytes, 0});
+      e.pull_for_next.push_back({w_ids[4], 0, w_bytes, 0, w_bytes});
+      e.release.push_back({w_ids[3], 0, w_bytes, 0, 0});
     } else if (i == 4) {
-      e.release.push_back({w_ids[4], 0, w_bytes, 0});
+      e.release.push_back({w_ids[4], 0, w_bytes, 0, w_bytes});
     }
     lists.steps.push_back(std::move(e));
   }
@@ -444,14 +456,14 @@ void test_async_overlap_untimed_and_deferred_timing() {
       exec.begin_step(size_t(i));
       // NO cudaStreamSynchronize(compute) inside the loop! Slow kernel stays in flight at end_step release!
       if (i != 2) {
-        CK(launch_slow_add_u32(reinterpret_cast<uint32_t*>(table.get(ws_id).device_ptr()),
-                               reinterpret_cast<const uint32_t*>(table.get(w_ids[size_t(i)]).device_ptr()), count, 11u,
-                               /*delay_cycles=*/2000000ull, compute));
-        CK(cudaMemcpyAsync(&host_results[i], table.get(ws_id).device_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost,
+        CK(launch_slow_add_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(ws_id)),
+                               reinterpret_cast<const uint32_t*>(table.current_device_ptr(w_ids[size_t(i)])), count,
+                               11u, /*delay_cycles=*/2000000ull, compute));
+        CK(cudaMemcpyAsync(&host_results[i], table.current_device_ptr(ws_id), sizeof(uint32_t), cudaMemcpyDeviceToHost,
                            compute));
       } else {
-        CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.get(ws_id).device_ptr()), 16, 0x9999u, compute));
-        CK(cudaMemcpyAsync(&host_results[i], table.get(ws_id).device_ptr(), sizeof(uint32_t), cudaMemcpyDeviceToHost,
+        CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(ws_id)), 16, 0x9999u, compute));
+        CK(cudaMemcpyAsync(&host_results[i], table.current_device_ptr(ws_id), sizeof(uint32_t), cudaMemcpyDeviceToHost,
                            compute));
       }
       exec.end_step(size_t(i));
@@ -462,7 +474,9 @@ void test_async_overlap_untimed_and_deferred_timing() {
     EXPECT(host_results[2] == 0x9999u);
     EXPECT(host_results[3] == 40011u);
     EXPECT(host_results[4] == 50011u);
-    EXPECT(dev_pool.lent_bytes() == 0);
+    EXPECT(table.stream_arena_live_bytes() == 0);
+    EXPECT(dev_pool.lent_bytes() == 2 * w_bytes);  // only the pre-mapped streaming arena stays mapped
+    EXPECT(exec.stats().vmm.unmap_calls == 1);     // workspace teardown only; 0 streamed unmaps
     if (timed) {
       EXPECT(exec.stats().h2d_ms > 0.0);
       EXPECT(exec.stats().compute_ms > 0.0);
@@ -473,12 +487,13 @@ void test_async_overlap_untimed_and_deferred_timing() {
   for (uint32_t* p : host_w) CK(cudaFreeHost(p));
 }
 
-// Case 5 (F-04): Release overlapping in-flight pull_for_next is rejected.
+// Case 5 (F-04): Release overlapping in-flight pull_for_next is rejected (both arena range and fixed-VA).
 void test_release_pull_overlap_rejected() {
   PagePool dev_pool(/*host=*/false);
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * g);
 
   uint32_t* hb = nullptr;
   CK(cudaHostAlloc(&hb, 2 * g, cudaHostAllocDefault));
@@ -493,8 +508,8 @@ void test_release_pull_overlap_rejected() {
 
   StepLists lists;
   StepEntry s0;
-  s0.release.push_back({obj, 0, g, 0});
-  s0.pull_for_next.push_back({obj, 0, g, 0});
+  s0.release.push_back({obj, 0, g, 0, /*arena_offset=*/0});
+  s0.pull_for_next.push_back({obj, 0, g, 0, /*arena_offset=*/0});
   lists.steps.push_back(s0);
 
   CudaStream compute;
@@ -556,9 +571,11 @@ void test_error_injection_and_state_machine() {
     table.unmap_device(o1);
   }
 
-  // Two-phase pull: piece 0 valid, piece 1 missing host copy -> throws, piece 0 stays UNMAPPED!
-  EXPECT(throws_type<std::logic_error>([&] { exec.issue_pull({{o0, 0, g, 0}, {o1, 0, g, 0}}, nullptr); }));
-  EXPECT(table.get(o0).mapped_bytes == 0 && table.get(o1).mapped_bytes == 0);
+  // Two-phase pull: piece 0 valid, piece 1 missing host copy -> throws, piece 0 stays UNBOUND!
+  table.ensure_stream_arena(2 * g);
+  EXPECT(throws_type<std::logic_error>(
+      [&] { exec.issue_pull({{o0, 0, g, 0, 0}, {o1, 0, g, 0, g}}, nullptr); }));
+  EXPECT(table.stream_arena_live_bytes() == 0 && table.get(o0).mapped_bytes == 0 && table.get(o1).mapped_bytes == 0);
 
   // Two-phase release: piece 0 clean, piece 1 dirty persistent -> throws, piece 0 stays MAPPED!
   {
@@ -603,13 +620,15 @@ void test_error_injection_and_state_machine() {
   CK(cudaFreeHost(ext_hb));
 }
 
-// Regression test for step 1 run b's refusal: releasing with external host copy + zero-cap pinned pool succeeds.
+// Regression test for step 1 run b's refusal: releasing with external host copy + zero-cap pinned pool succeeds
+// via the pre-mapped streaming arena with zero per-pull VMM calls.
 void test_unmap_without_pinned_destination() {
   PagePool dev_pool(/*host=*/false);
   PagePool empty_host_pool(/*host=*/true, -1, /*cap_bytes=*/0);
   const size_t g = dev_pool.granule();
   const size_t bytes = 4 * g;
   ObjectTable table(dev_pool, empty_host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(bytes);
 
   uint32_t* host_buf = nullptr;
   CK(cudaHostAlloc(&host_buf, bytes, cudaHostAllocDefault));
@@ -626,9 +645,9 @@ void test_unmap_without_pinned_destination() {
   const int obj = table.add_object(d);
 
   StepLists lists;
-  lists.pull_before_first.push_back({obj, 0, bytes, 0});
+  lists.pull_before_first.push_back({obj, 0, bytes, 0, /*arena_offset=*/0});
   StepEntry s0;
-  s0.release.push_back({obj, 0, bytes, 0});
+  s0.release.push_back({obj, 0, bytes, 0, /*arena_offset=*/0});
   lists.steps.push_back(s0);
 
   CudaStream compute;
@@ -636,15 +655,16 @@ void test_unmap_without_pinned_destination() {
   StepExecutor exec(table);
   exec.start_pass(lists, compute);
   exec.begin_step(0);
-  EXPECT(table.get(obj).mapped_bytes == bytes);
+  EXPECT(table.stream_arena_live_bytes() == bytes);
   uint32_t readback = 0;
-  CK(cudaMemcpyAsync(&readback, table.get(obj).device_ptr(), 4, cudaMemcpyDeviceToHost, compute));
+  CK(cudaMemcpyAsync(&readback, table.current_device_ptr(obj), 4, cudaMemcpyDeviceToHost, compute));
   CK(cudaStreamSynchronize(compute));
   EXPECT(readback == 0xCAFE0000u);
   exec.end_step(0);
   exec.finish_pass();
 
-  EXPECT(table.get(obj).mapped_bytes == 0 && dev_pool.lent_bytes() == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == bytes);
+  EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
   EXPECT(empty_host_pool.created_bytes() == 0 && exec.stats().d2h_bytes == 0 && exec.stats().h2d_bytes == bytes);
   CK(cudaFreeHost(host_buf));
 }
@@ -769,8 +789,10 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
 
   for (size_t s = 0; s < rt.lists().steps.size(); ++s) {
     rt.executor().begin_step(s);
-    // All sizes in this manifest are exact multiples of g, so live_bytes matches exactly!
-    EXPECT(rt.objects().total_mapped_device_bytes() == wr.steps[s].live_bytes);
+    // All sizes in this manifest are exact multiples of g: total mapped bytes equal the single streaming arena +
+    // workspace (arena_live_bytes), and live bytes inside the arena equal streamed + prefetch!
+    EXPECT(rt.objects().total_mapped_device_bytes() == wr.steps[s].arena_live_bytes);
+    EXPECT(rt.objects().stream_arena_live_bytes() == wr.steps[s].streamed_bytes + wr.steps[s].prefetch_bytes);
     rt.executor().end_step(s);
   }
   rt.executor().finish_pass();
@@ -778,16 +800,19 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
   // Zero cuMemCreate during serving (prewarmed at load, F-06)!
   EXPECT(rt.executor().stats().vmm.create_calls == 0);
   EXPECT(rt.executor().stats().vmm.release_calls == 0);
-  EXPECT(rt.device_pool().lent_bytes() == 0);
+  EXPECT(rt.objects().stream_arena_live_bytes() == 0);
+  EXPECT(rt.device_pool().lent_bytes() == vmm::round_up(wr.stream_arena_bytes, g));
 
-  // EXACT walk-vs-executor VMM stats parity (F-08)!
+  // EXACT walk-vs-executor VMM stats parity under the streaming arena: load maps the arena once; pass unmaps
+  // workspace only (ZERO streamed unmaps)!
   const auto& vmm = rt.executor().stats().vmm;
-  EXPECT(vmm.map_calls == wr.vmm_map_calls_total);
+  const auto& lvmm = rt.load_vmm_stats();
+  EXPECT(lvmm.map_calls + vmm.map_calls == wr.vmm_map_calls_total);
   EXPECT(vmm.unmap_calls == wr.vmm_unmap_calls_total);
-  EXPECT(vmm.access_calls == wr.vmm_access_calls_total);
-  EXPECT(vmm.map_granules == wr.vmm_mapped_granules_total);
+  EXPECT(lvmm.access_calls + vmm.access_calls == wr.vmm_access_calls_total);
+  EXPECT(lvmm.map_granules + vmm.map_granules == wr.vmm_mapped_granules_total);
   EXPECT(vmm.unmap_granules == wr.vmm_unmapped_granules_total);
-  EXPECT(vmm.access_granules == wr.vmm_access_granules_total);
+  EXPECT(lvmm.access_granules + vmm.access_granules == wr.vmm_access_granules_total);
 
   // Re-publish validation checks (F-07, F-13, F-15):
   {
@@ -868,7 +893,7 @@ void test_audit_enabled_lifecycle() {
 // --- Hand-built flat plans for the runtime-level cases below ---
 
 void hand_add_object(flyx::plan::FlatResourcePlan& flat, const char* name, int kind, uint64_t key, uint64_t bytes,
-                     int resident = 0, int persistent = 0, uint64_t max_bytes = 0) {
+                     int resident = 0, int persistent = 0, uint64_t max_bytes = 0, int keep = -1) {
   flat.names.emplace_back(name);
   flyx_res_object o{};
   o.id = int(flat.objects.size());
@@ -879,18 +904,22 @@ void hand_add_object(flyx::plan::FlatResourcePlan& flat, const char* name, int k
   o.slices = 1;
   o.persistent = persistent;
   o.resident = resident;
+  o.keep = keep >= 0 ? keep : (resident ? FLYX_RES_KEEP_RESIDENT : FLYX_RES_KEEP_STREAMED);
   o.key = key;
   o.bytes = bytes;
   o.max_bytes = max_bytes > 0 ? max_bytes : bytes;
   flat.objects.push_back(o);
 }
 
-flyx_res_piece hand_piece(int object, uint64_t bytes, uint64_t offset = 0) {
+flyx_res_piece hand_piece(int object, uint64_t bytes, uint64_t offset = 0,
+                          uint64_t arena_offset = FLYX_RES_NO_ARENA_OFFSET, int32_t copy_group = -1) {
   flyx_res_piece p{};
   p.object = object;
   p.slice = 0;
   p.bytes = bytes;
   p.offset = offset;
+  p.arena_offset = arena_offset;
+  p.copy_group = copy_group;
   return p;
 }
 
@@ -912,16 +941,19 @@ void hand_step(flyx::plan::FlatResourcePlan& flat, const std::vector<flyx_res_pi
   flat.steps.push_back(s);
 }
 
-void hand_finish(flyx::plan::FlatResourcePlan& flat, int pull_ahead = 1, uint64_t max_workspace = 0) {
+void hand_finish(flyx::plan::FlatResourcePlan& flat, int pull_ahead = 1, uint64_t max_workspace = 0,
+                 uint64_t stream_arena_bytes = 0, uint32_t phase = 0) {
   flat.header = flyx_resource_plan{};
   flat.header.struct_size = uint32_t(sizeof(flyx_resource_plan));
-  flat.header.phase = 0;
+  flat.header.phase = phase;
   flat.header.rows = 1;
   flat.header.pass_rows = 1;
   flat.header.sub_rows = 1;
   flat.header.order = 0;
   flat.header.pull_ahead = pull_ahead;
   flat.header.max_workspace_bytes = max_workspace;
+  flat.header.stream_arena_bytes = stream_arena_bytes;
+  flat.header.stream_arena_align = 256;
   flat.rebind_pointers();
 }
 
@@ -940,18 +972,18 @@ void test_resident_objects_pinned_at_load() {
   flyx::plan::FlatResourcePlan flat;
   hand_add_object(flat, "resident experts", /*kind=*/1, /*key=*/101, 2 * g, /*resident=*/1);
   hand_add_object(flat, "dense", /*kind=*/0, /*key=*/102, 2 * g);
-  flat.pull_before_first.push_back(hand_piece(1, 2 * g));
-  hand_step(flat, {}, {}, {}, {hand_piece(1, 2 * g)});
-  hand_finish(flat, /*pull_ahead=*/1);
+  flat.pull_before_first.push_back(hand_piece(1, 2 * g, 0, /*arena_offset=*/0));
+  hand_step(flat, {}, {}, {}, {hand_piece(1, 2 * g, 0, /*arena_offset=*/0)});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/2 * g);
 
   rt.load_plan(flat.c_plan());
   EXPECT(rt.plan_pull_ahead() == 1 && rt.lists().pull_ahead == 1);
   const int expert = rt.find_object_by_key(101);
   EXPECT(expert >= 0);
   EXPECT(rt.resident_pieces().size() == 1);
-  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // pinned before step 0
-  EXPECT(rt.device_pool().created_bytes() == 4 * g);          // resident + prefetch peak prewarmed
-  EXPECT(rt.device_pool().lent_bytes() == 2 * g);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // 2g resident pin + 2g streaming arena mapped at load
+  EXPECT(rt.device_pool().created_bytes() == 4 * g);
+  EXPECT(rt.device_pool().lent_bytes() == 4 * g);
 
   // Resident contents live on the device from load on.
   CK(launch_fill_u32(reinterpret_cast<uint32_t*>(rt.objects().get(expert).device_ptr()), (2 * g) / 4, 0xE5000000u,
@@ -968,24 +1000,28 @@ void test_resident_objects_pinned_at_load() {
   compute.create();
   rt.executor().start_pass(rt.lists(), compute);
   rt.executor().begin_step(0);
-  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // resident pin + pulled dense
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // resident pin + streaming arena (zero VMM on pull!)
+  EXPECT(rt.objects().stream_arena_live_bytes() == 2 * g);
   rt.executor().end_step(0);
   rt.executor().finish_pass();
-  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // executor released dense only, never the pin
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);  // arena stays mapped; resident pin untouched
+  EXPECT(rt.objects().stream_arena_live_bytes() == 0);
   EXPECT(rt.objects().get(expert).mapped_bytes == 2 * g);
   EXPECT(read_device_u32(rt.objects().get(expert).device_ptr()) == 0xE5000000u);
 
   // Re-publishing the same resident set keeps the pin (no remap, contents survive).
   rt.load_plan(flat.c_plan());
-  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);
   EXPECT(read_device_u32(rt.objects().get(expert).device_ptr()) == 0xE5000000u);
 
-  // A plan that no longer marks the object resident retires the pin.
+  // A plan that no longer marks the object resident retires the pin (streaming arena stays mapped).
   auto flat2 = flat;
   flat2.objects[0].resident = 0;
+  flat2.objects[0].keep = FLYX_RES_KEEP_HOST_READ;
   rt.load_plan(flat2.c_plan());
   EXPECT(rt.resident_pieces().empty());
-  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+  EXPECT(rt.objects().get(expert).mapped_bytes == 0);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);  // streaming arena only
 
   CK(cudaFreeHost(host_dense));
 }
@@ -996,6 +1032,7 @@ void test_abort_pass_releases_acquisitions() {
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * g);
 
   uint32_t *ha = nullptr, *hb = nullptr;
   CK(cudaHostAlloc(reinterpret_cast<void**>(&ha), g, cudaHostAllocDefault));
@@ -1031,28 +1068,30 @@ void test_abort_pass_releases_acquisitions() {
   dd.bytes = g;
   const int d = table.add_object(dd);
 
-  // Held before the pass (e.g. a resident pin): abort must return mapped bytes to exactly this.
+  // Held before the pass (e.g. a resident pin): abort must return mapped bytes to pin + streaming arena.
   table.acquire_device_range(x, 0, g);
-  EXPECT(table.total_mapped_device_bytes() == g);
+  EXPECT(table.total_mapped_device_bytes() == 3 * g);
 
   CudaStream compute;
   compute.create();
   StepExecutor exec(table);
   {
     StepLists lists;
-    lists.pull_before_first.push_back({a, 0, g, 0});
+    lists.pull_before_first.push_back({a, 0, g, 0, /*arena_offset=*/0});
     StepEntry s0;
-    s0.pull_for_next.push_back({b, 0, g, 0});
-    s0.allocate.push_back({c, 0, g, 0});
-    s0.release.push_back({a, 0, g, 0});
+    s0.pull_for_next.push_back({b, 0, g, 0, /*arena_offset=*/g});
+    s0.allocate.push_back({c, 0, g, 0});  // Keep::lent fixed-VA allocate
+    s0.release.push_back({a, 0, g, 0, /*arena_offset=*/0});
     lists.steps = {s0, StepEntry{}};
     exec.start_pass(lists, compute);
     exec.begin_step(0);
     exec.end_step(0);
-    EXPECT(table.total_mapped_device_bytes() == 3 * g);  // pin + b pulled + c allocated
+    EXPECT(table.total_mapped_device_bytes() == 4 * g);  // pin + 2g arena + lent c
+    EXPECT(table.stream_arena_live_bytes() == g);        // b bound in arena
     exec.begin_step(1);
     exec.abort_pass();  // mid-pass abort, inside a step
-    EXPECT(table.total_mapped_device_bytes() == g);      // back to the pre-pass value, pin untouched
+    EXPECT(table.total_mapped_device_bytes() == 3 * g);  // pin + 2g arena, lent c freed
+    EXPECT(table.stream_arena_live_bytes() == 0);        // b unbound
     EXPECT(table.get(b).mapped_bytes == 0 && table.get(c).mapped_bytes == 0);
     EXPECT(table.get(x).mapped_bytes == g);
   }
@@ -1060,17 +1099,17 @@ void test_abort_pass_releases_acquisitions() {
     // A begin_step that fails (pull with no host copy) leaves the pass Aborted; aborting still cleans up.
     StepLists lists;
     StepEntry s0;
-    s0.pull_for_next.push_back({d, 0, g, 0});
+    s0.pull_for_next.push_back({d, 0, g, 0, /*arena_offset=*/0});
     lists.steps = {s0};
     exec.start_pass(lists, compute);
     EXPECT(throws_type<std::logic_error>([&] { exec.begin_step(0); }));
     EXPECT(exec.state() == PassState::Aborted);
     exec.abort_pass();
-    EXPECT(table.total_mapped_device_bytes() == g);
+    EXPECT(table.total_mapped_device_bytes() == 3 * g && table.stream_arena_live_bytes() == 0);
   }
 
   table.release_device_range(x, 0, g);
-  EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+  EXPECT(table.total_mapped_device_bytes() == 2 * g && dev_pool.lent_bytes() == 2 * g);
   CK(cudaFreeHost(ha));
   CK(cudaFreeHost(hb));
 }
@@ -1243,9 +1282,9 @@ void test_prewarm_refuses_over_cap_plan() {
     rt.prewarm_pools(0, 0, /*dev_cap=*/4 * g, unlimited);
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "dense4", /*kind=*/0, /*key=*/201, 4 * g);
-    flat.pull_before_first.push_back(hand_piece(0, 4 * g));
-    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g);  // peak at step 0: 4g pulled + 2g workspace = 6g
-    hand_finish(flat, 1, /*max_workspace=*/2 * g);
+    flat.pull_before_first.push_back(hand_piece(0, 4 * g, 0, /*arena_offset=*/0));
+    hand_step(flat, {}, {}, {}, {}, /*workspace=*/2 * g);  // peak at step 0: 4g arena + 2g workspace = 6g
+    hand_finish(flat, 1, /*max_workspace=*/2 * g, /*stream_arena_bytes=*/4 * g);
 
     std::string msg;
     bool caught = false;
@@ -1268,8 +1307,9 @@ void test_prewarm_refuses_over_cap_plan() {
     rt.prewarm_pools(0, 0, unlimited, /*host_cap=*/2 * g);
     flyx::plan::FlatResourcePlan flat;
     hand_add_object(flat, "kv4", /*kind=*/5, /*key=*/202, 4 * g, /*resident=*/0, /*persistent=*/1);
-    hand_step(flat, {}, {hand_piece(0, 4 * g)}, {hand_piece(0, 4 * g)}, {});
-    hand_finish(flat);
+    hand_step(flat, {}, {hand_piece(0, 4 * g, 0, /*arena_offset=*/0)}, {hand_piece(0, 4 * g, 0, /*arena_offset=*/0)},
+              {});
+    hand_finish(flat, 1, 0, /*stream_arena_bytes=*/4 * g);
 
     std::string msg;
     bool caught = false;
@@ -1301,6 +1341,9 @@ void test_pull_ahead_ring() {
       const size_t bytes = g;
       const size_t count = bytes / sizeof(uint32_t);
       ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+      // Ring of (k + 1) slots in the streaming arena so pull_ahead=k never collides with live steps.
+      const size_t ring_slots = size_t(k) + 1;
+      table.ensure_stream_arena(ring_slots * bytes);
       std::vector<int> w_ids(kSteps, -1);
       for (int i = 0; i < kSteps; ++i) {
         CK(cudaHostAlloc(reinterpret_cast<void**>(&hosts[size_t(i)]), bytes, cudaHostAllocDefault));
@@ -1321,17 +1364,18 @@ void test_pull_ahead_ring() {
       ws_d.va_bytes = bytes;
       const int ws = table.add_object(ws_d);
 
+      auto slot_off = [&](int idx) -> size_t { return (size_t(idx) % ring_slots) * bytes; };
       StepLists lists;
       lists.workspace_object = ws;
       lists.pull_ahead = k;
       for (int t = 0; t < kSteps; ++t) {
-        if (t < k) lists.pull_before_first.push_back({w_ids[size_t(t)], 0, bytes, 0});
+        if (t < k) lists.pull_before_first.push_back({w_ids[size_t(t)], 0, bytes, 0, slot_off(t)});
       }
       for (int i = 0; i < kSteps; ++i) {
         StepEntry e;
         e.workspace_bytes = bytes;
-        e.release.push_back({w_ids[size_t(i)], 0, bytes, 0});
-        if (i + k < kSteps) e.pull_for_next.push_back({w_ids[size_t(i + k)], 0, bytes, 0});
+        e.release.push_back({w_ids[size_t(i)], 0, bytes, 0, slot_off(i)});
+        if (i + k < kSteps) e.pull_for_next.push_back({w_ids[size_t(i + k)], 0, bytes, 0, slot_off(i + k)});
         lists.steps.push_back(std::move(e));
       }
 
@@ -1343,11 +1387,11 @@ void test_pull_ahead_ring() {
       EXPECT(exec.pull_ahead() == k);
       for (int i = 0; i < kSteps; ++i) {
         exec.begin_step(size_t(i));
-        CK(launch_add_u32(reinterpret_cast<uint32_t*>(table.get(ws).device_ptr()),
-                          reinterpret_cast<const uint32_t*>(table.get(w_ids[size_t(i)]).device_ptr()), count, 11u,
+        CK(launch_add_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(ws)),
+                          reinterpret_cast<const uint32_t*>(table.current_device_ptr(w_ids[size_t(i)])), count, 11u,
                           compute));
-        CK(cudaMemcpyAsync(&results[size_t(i)], table.get(ws).device_ptr(), sizeof(uint32_t),
-                           cudaMemcpyDeviceToHost, compute));
+        CK(cudaMemcpyAsync(&results[size_t(i)], table.current_device_ptr(ws), sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                           compute));
         exec.end_step(size_t(i));  // no host sync inside the loop: waits ride on the ring events
       }
       exec.finish_pass();
@@ -1356,7 +1400,8 @@ void test_pull_ahead_ring() {
       }
       EXPECT(exec.stats().pull_ops == size_t(kSteps));
       EXPECT(exec.stats().h2d_bytes == size_t(kSteps) * bytes);
-      EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+      EXPECT(exec.stats().vmm.unmap_calls == 1);  // workspace teardown only; 0 streamed unmaps
+      EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == ring_slots * bytes);
     }
     for (uint32_t* h : hosts) CK(cudaFreeHost(h));
   }
@@ -1403,8 +1448,9 @@ void test_finish_pass_refuses_unreleased_acquisitions() {
   };
 
   {  // Pulled before the first step, never released: finish must refuse, naming the leftover.
+    table.ensure_stream_arena(2 * g);
     StepLists lists;
-    lists.pull_before_first.push_back({obj, 0, 2 * g, 0});
+    lists.pull_before_first.push_back({obj, 0, 2 * g, 0, /*arena_offset=*/0});
     lists.steps.push_back(StepEntry{});
     exec.start_pass(lists, compute);
     exec.begin_step(0);
@@ -1416,7 +1462,7 @@ void test_finish_pass_refuses_unreleased_acquisitions() {
     EXPECT(msg.find("[0, " + std::to_string(2 * g) + ")") != std::string::npos);
     EXPECT(msg.find("acquired at step -1") != std::string::npos);
     EXPECT(!exec.in_pass());  // refusal still resets to Idle
-    EXPECT(table.get(obj).mapped_bytes == 0);  // and the leftover was retired, not leaked
+    EXPECT(table.stream_arena_live_bytes() == 0);  // and the leftover was unbound, not leaked
     EXPECT(exec.stats().unreleased_pass_acquisitions == 1);
     EXPECT(exec.stats().unreleased_pass_bytes == 2 * g);
   }
@@ -1449,7 +1495,7 @@ void test_finish_pass_refuses_unreleased_acquisitions() {
     exec.end_step(0);
     exec.begin_step(1);
     exec.abort_pass();
-    EXPECT(table.get(obj2).mapped_bytes == 0 && dev_pool.lent_bytes() == 0);
+    EXPECT(table.get(obj2).mapped_bytes == 0 && dev_pool.lent_bytes() == 2 * g);
   }
 
   CK(cudaFreeHost(host));
@@ -1461,6 +1507,7 @@ void test_pull_clears_dirty_on_completion() {
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * g);
 
   uint8_t* host = nullptr;
   CK(cudaHostAlloc(reinterpret_cast<void**>(&host), 2 * g, cudaHostAllocDefault));
@@ -1482,8 +1529,8 @@ void test_pull_clears_dirty_on_completion() {
   StepExecutor exec(table);
   StepLists lists;
   StepEntry s0, s1;
-  s0.pull_for_next.push_back({obj, 0, 2 * g, 0});
-  s1.release.push_back({obj, 0, 2 * g, 0});
+  s0.pull_for_next.push_back({obj, 0, 2 * g, 0, /*arena_offset=*/0});
+  s1.release.push_back({obj, 0, 2 * g, 0, /*arena_offset=*/0});
   lists.steps = {s0, s1};
 
   exec.start_pass(lists, compute);
@@ -1492,11 +1539,11 @@ void test_pull_clears_dirty_on_completion() {
   exec.end_step(0);
   exec.begin_step(1);  // compute stream now waits on the pull event; host flag still deferred
   EXPECT(table.get(obj).is_dirty());
-  exec.end_step(1);  // release path synchronises the pulls, then commits the clears before the dirty guard
+  exec.end_step(1);  // streamed release checks pending pull clears without host stall
   exec.finish_pass();
   EXPECT(!table.get(obj).is_dirty());
   EXPECT(table.get(obj).host_range_valid(0, 2 * g));
-  EXPECT(table.get(obj).mapped_bytes == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0);
 
   CK(cudaFreeHost(host));
 }
@@ -1717,13 +1764,14 @@ void test_external_length_required() {
 }
 
 // Pageable tier (executor): pulls of pageable objects wait for their pinned-ring stage (one CPU copy thread),
-// H2D from the slot, and slots recycle across pulls. Source buffers are plain pageable malloc memory.
+// H2D from the slot into the streaming arena, and slots recycle across pulls with zero VMM calls.
 void test_pageable_stage_pull() {
   PagePool dev_pool(/*host=*/false);
   PagePool host_pool(/*host=*/true);
   const size_t g = dev_pool.granule();
   const size_t bytes = 2 * g;
   ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * bytes);
 
   auto make_pageable = [&](const char* name, uint32_t seed) {
     uint32_t* buf = static_cast<uint32_t*>(std::malloc(bytes));
@@ -1744,15 +1792,15 @@ void test_pageable_stage_pull() {
   StepLists lists;
   lists.pull_ahead = 1;
   lists.stage_before_first.push_back({a, 0, bytes, 0});
-  lists.pull_before_first.push_back({a, 0, bytes, 0});
+  lists.pull_before_first.push_back({a, 0, bytes, 0, /*arena_offset=*/0});
   StepEntry s0, s1, s2;
   s0.stage.push_back({b, 0, bytes, 0});
-  s0.pull_for_next.push_back({b, 0, bytes, 0});
-  s0.release.push_back({a, 0, bytes, 0});
+  s0.pull_for_next.push_back({b, 0, bytes, 0, /*arena_offset=*/bytes});
+  s0.release.push_back({a, 0, bytes, 0, /*arena_offset=*/0});
   s1.stage.push_back({a, 0, bytes, 0});
-  s1.pull_for_next.push_back({a, 0, bytes, 0});
-  s1.release.push_back({b, 0, bytes, 0});
-  s2.release.push_back({a, 0, bytes, 0});
+  s1.pull_for_next.push_back({a, 0, bytes, 0, /*arena_offset=*/0});
+  s1.release.push_back({b, 0, bytes, 0, /*arena_offset=*/bytes});
+  s2.release.push_back({a, 0, bytes, 0, /*arena_offset=*/0});
   lists.steps = {s0, s1, s2};
 
   CudaStream compute;
@@ -1760,23 +1808,308 @@ void test_pageable_stage_pull() {
   StepExecutor exec(table);
   exec.start_pass(lists, compute);
   exec.begin_step(0);
-  EXPECT(read_device_u32(table.get(a).device_ptr()) == 0xA1000000u);
-  EXPECT(read_device_u32(table.get(a).device_ptr() + bytes - 4) == 0xA1000000u + uint32_t(bytes / 4 - 1));
+  EXPECT(read_device_u32(table.current_device_ptr(a)) == 0xA1000000u);
+  EXPECT(read_device_u32(table.current_device_ptr(a) + bytes - 4) == 0xA1000000u + uint32_t(bytes / 4 - 1));
   exec.end_step(0);
   exec.begin_step(1);
-  EXPECT(read_device_u32(table.get(b).device_ptr()) == 0xB2000000u);
-  EXPECT(read_device_u32(table.get(b).device_ptr() + bytes - 4) == 0xB2000000u + uint32_t(bytes / 4 - 1));
+  EXPECT(read_device_u32(table.current_device_ptr(b)) == 0xB2000000u);
+  EXPECT(read_device_u32(table.current_device_ptr(b) + bytes - 4) == 0xB2000000u + uint32_t(bytes / 4 - 1));
   exec.end_step(1);
   exec.begin_step(2);
-  EXPECT(read_device_u32(table.get(a).device_ptr()) == 0xA1000000u);
+  EXPECT(read_device_u32(table.current_device_ptr(a)) == 0xA1000000u);
   exec.end_step(2);
   exec.finish_pass();
   EXPECT(exec.stats().stage_ops == 3);
   EXPECT(exec.stats().stage_bytes == 3 * bytes);
-  EXPECT(table.total_mapped_device_bytes() == 0 && dev_pool.lent_bytes() == 0);
+  EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0 && dev_pool.lent_bytes() == 2 * bytes);
 
   std::free(ha);
   std::free(hb);
+}
+
+// Streaming arena Case A1: mapped once at load_plan, never unmapped during a pass, grows only at a larger publish,
+// and emits 0 streamed map/unmap/set-access calls across a multi-step looped pass.
+void test_stream_arena_zero_vmm_and_grow_at_publish() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/true);
+  const size_t g = rt.device_pool().granule();
+
+  using namespace flyx::interfaces;
+  auto build_plan = [&](size_t obj_bytes) {
+    ResourceManifest m;
+    auto add = [&](const char* name, int layer) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, layer};
+      o.bytes = obj_bytes;
+      return m.add_object(o);
+    };
+    const int w0 = add("L0", 0);
+    const int w1 = add("L1", 1);
+    for (int p = 0; p < 2; ++p) {  // 2 passes over L0, L1 (looped)
+      ResourceStep s0, s1;
+      s0.name = "p" + std::to_string(p) + "_L0";
+      s0.visit = p * 2;
+      s0.physical_layer = 0;
+      s0.uses.push_back({w0, 0, obj_bytes, Access::read, 0, 0, 0, 0});
+      s1.name = "p" + std::to_string(p) + "_L1";
+      s1.visit = p * 2 + 1;
+      s1.physical_layer = 1;
+      s1.uses.push_back({w1, 0, obj_bytes, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(std::move(s0));
+      m.steps.push_back(std::move(s1));
+    }
+    const auto wp = flyx::plan::floor_plan(m);
+    const auto wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.rows = 8;
+    req.pass_rows = 8;
+    std::unordered_map<uint64_t, uint64_t> max_b;
+    for (const auto& o : m.objects) max_b[o.key] = 4 * g;
+    return flyx::plan::flatten_resource_plan(m, wr, req, 0, &max_b, &wp);
+  };
+
+  // First publish: 2 x 1g objects -> 2g streaming arena mapped once.
+  auto flat1 = build_plan(g);
+  rt.reset_load_vmm_stats();
+  rt.load_plan(flat1.c_plan());
+  EXPECT(rt.stream_arena_mapped_bytes() == 2 * g);
+  EXPECT(rt.load_vmm_stats().map_granules == 2 && rt.load_vmm_stats().unmap_granules == 0);
+
+  uint32_t *h0 = nullptr, *h1 = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&h0), 2 * g, cudaHostAllocDefault));
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&h1), 2 * g, cudaHostAllocDefault));
+  for (size_t i = 0; i < (2 * g) / 4; ++i) {
+    h0[i] = 0x11000000u + uint32_t(i);
+    h1[i] = 0x22000000u + uint32_t(i);
+  }
+  const int tid0 = rt.find_object_by_key(flat1.objects[0].key);
+  const int tid1 = rt.find_object_by_key(flat1.objects[1].key);
+  rt.objects().bind_external_host(tid0, reinterpret_cast<uint8_t*>(h0), true, 2 * g);
+  rt.objects().bind_external_host(tid1, reinterpret_cast<uint8_t*>(h1), true, 2 * g);
+
+  CudaStream compute;
+  compute.create();
+  rt.executor().reset_stats();
+  rt.executor().start_pass(rt.lists(), compute);
+  for (size_t s = 0; s < rt.lists().steps.size(); ++s) {
+    rt.executor().begin_step(s);
+    const int cur_tid = (s % 2 == 0) ? tid0 : tid1;
+    const uint32_t want = (s % 2 == 0) ? 0x11000000u : 0x22000000u;
+    uint32_t got = 0;
+    CK(cudaMemcpyAsync(&got, rt.objects().current_device_ptr(cur_tid), 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    EXPECT(got == want);
+    EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
+    rt.executor().end_step(s);
+  }
+  rt.executor().finish_pass();
+  EXPECT(rt.executor().stats().vmm.map_calls == 0);
+  EXPECT(rt.executor().stats().vmm.unmap_calls == 0);
+  EXPECT(rt.executor().stats().vmm.access_calls == 0);
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+
+  // Re-publishing the same size does 0 VMM calls.
+  rt.reset_load_vmm_stats();
+  rt.load_plan(flat1.c_plan());
+  EXPECT(rt.load_vmm_stats().map_calls == 0 && rt.load_vmm_stats().unmap_calls == 0);
+
+  // Publishing a larger plan (2 x 2g -> 4g arena) grows the streaming arena at publish.
+  auto flat2 = build_plan(2 * g);
+  rt.reset_load_vmm_stats();
+  rt.load_plan(flat2.c_plan());
+  EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
+  EXPECT(rt.load_vmm_stats().map_granules >= 2);
+
+  // Publishing a smaller plan afterwards keeps the 4g arena mapped (0 VMM calls, never shrinks).
+  rt.reset_load_vmm_stats();
+  rt.load_plan(flat1.c_plan());
+  EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
+  EXPECT(rt.load_vmm_stats().map_calls == 0 && rt.load_vmm_stats().unmap_calls == 0);
+
+  CK(cudaFreeHost(h0));
+  CK(cudaFreeHost(h1));
+}
+
+// Streaming arena Case A2: 4 packed adjacent experts in one CoalescedCopy transfer in 1 cudaMemcpyAsync (pull_ops==1).
+void test_stream_arena_coalesced_expert_copies() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t exp_bytes = 64 * 1024;  // sub-granule (64 KiB each, 256 KiB total) -> no 2 MiB rounding per expert!
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  for (int e = 0; e < 4; ++e) {
+    ResourceObject o;
+    o.name = "L0 expert " + std::to_string(e);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 0};
+    o.part = e;
+    o.expert_first = uint32_t(e);
+    o.expert_count = 1;
+    o.bytes = exp_bytes;
+    m.add_object(o);
+  }
+  ResourceStep s0;
+  s0.name = "L0";
+  for (int e = 0; e < 4; ++e) s0.uses.push_back({e, 0, exp_bytes, Access::read, 0, 0, 0, 0});
+  m.steps.push_back(std::move(s0));
+
+  const auto wp = flyx::plan::floor_plan(m);
+  const auto wr = flyx::plan::walk(m, wp);
+  ManifestRequest req;
+  req.rows = 8;
+  req.pass_rows = 8;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+  EXPECT(flat.header.stream_arena_bytes == 4 * exp_bytes);
+  rt.load_plan(flat.c_plan());
+
+  // One packed contiguous host buffer backing all 4 experts back-to-back (matching WeightPages packed layout).
+  uint32_t* host_packed = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_packed), 4 * exp_bytes, cudaHostAllocDefault));
+  for (int e = 0; e < 4; ++e) {
+    uint32_t* dst = host_packed + size_t(e) * (exp_bytes / 4);
+    for (size_t i = 0; i < exp_bytes / 4; ++i) dst[i] = uint32_t(0xE0000000u + (e << 20)) + uint32_t(i);
+    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
+    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(dst), true, exp_bytes);
+  }
+
+  CudaStream compute;
+  compute.create();
+  rt.executor().reset_stats();
+  rt.executor().start_pass(rt.lists(), compute);
+  rt.executor().begin_step(0);
+  // All 4 adjacent experts must be strictly back-to-back in the arena and transferred in ONE H2D copy!
+  const uint8_t* base0 = rt.objects().current_device_ptr(rt.find_object_by_key(flat.objects[0].key));
+  for (int e = 0; e < 4; ++e) {
+    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
+    const uint8_t* ptr = rt.objects().current_device_ptr(tid);
+    EXPECT(ptr == base0 + size_t(e) * exp_bytes);
+    uint32_t first_word = 0;
+    CK(cudaMemcpyAsync(&first_word, ptr, 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    EXPECT(first_word == uint32_t(0xE0000000u + (e << 20)));
+  }
+  rt.executor().end_step(0);
+  rt.executor().finish_pass();
+
+  EXPECT(rt.executor().stats().pull_ops == 1);      // ONE coalesced cudaMemcpyAsync!
+  EXPECT(rt.executor().stats().pull_pieces == 4);   // covering all 4 expert objects
+  EXPECT(rt.executor().stats().h2d_bytes == 4 * exp_bytes);
+  EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
+  CK(cudaFreeHost(host_packed));
+}
+
+// Streaming arena Case A3: async D2H write-back + immediate arena-offset reuse hazard guard, plus re-pull at a
+// different arena offset on a later step (verifying current_device_ptr tracks the new offset).
+void test_stream_arena_looped_offset_reuse_and_wb_hazard() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  const size_t bytes = 2 * g;
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(4 * g);  // slot A = [0, 2g), slot B = [2g, 4g)
+
+  ObjectDesc dk;
+  dk.name = "kv_loop";
+  dk.kind = ObjectClass::kv_exact;
+  dk.va_bytes = bytes;
+  dk.bytes = bytes;
+  dk.persistent = true;
+  const int kv = table.add_object(dk);
+
+  ObjectDesc ds;
+  ds.name = "scratch_reuser";
+  ds.kind = ObjectClass::row_result;
+  ds.va_bytes = bytes;
+  ds.bytes = bytes;
+  ds.persistent = false;
+  const int reuser = table.add_object(ds);
+
+  // Step 0: allocate kv at arena offset 0, fill 0xAA000000+i, write-back & release (async D2H on copy_stream_).
+  // Step 1: immediately allocate reuser at THE SAME arena offset 0 and overwrite with 0xFF000000+i on compute_stream_
+  //         (begin_step must wait compute_stream_ on wb_done_ so reuser does not clobber kv's D2H!), and pull kv
+  //         back into slot B (arena offset 2g) for step 2.
+  // Step 2: verify kv is now at arena_base + 2g and holds step 0's exact 0xAA000000+i pattern!
+  StepLists lists;
+  StepEntry s0, s1, s2;
+  s0.allocate.push_back({kv, 0, bytes, 0, /*arena_offset=*/0});
+  s0.write_back.push_back({kv, 0, bytes, 0, /*arena_offset=*/0});
+  s0.release.push_back({kv, 0, bytes, 0, /*arena_offset=*/0});
+  s1.allocate.push_back({reuser, 0, bytes, 0, /*arena_offset=*/0});
+  s1.pull_for_next.push_back({kv, 0, bytes, 0, /*arena_offset=*/2 * g});
+  s1.release.push_back({reuser, 0, bytes, 0, /*arena_offset=*/0});
+  s2.release.push_back({kv, 0, bytes, 0, /*arena_offset=*/2 * g});
+  lists.steps = {s0, s1, s2};
+
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  exec.start_pass(lists, compute);
+
+  exec.begin_step(0);
+  EXPECT(table.current_device_ptr(kv) == table.stream_arena_ptr());
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(kv)), bytes / 4, 0xAA000000u, compute));
+  exec.end_step(0);
+
+  exec.begin_step(1);
+  EXPECT(table.current_device_ptr(reuser) == table.stream_arena_ptr());
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(table.current_device_ptr(reuser)), bytes / 4, 0xFF000000u, compute));
+  exec.end_step(1);
+
+  exec.begin_step(2);
+  const uint8_t* kv_new_ptr = table.current_device_ptr(kv);
+  EXPECT(kv_new_ptr == table.stream_arena_ptr() + 2 * g);
+  uint32_t head = 0, tail = 0;
+  CK(cudaMemcpyAsync(&head, kv_new_ptr, 4, cudaMemcpyDeviceToHost, compute));
+  CK(cudaMemcpyAsync(&tail, kv_new_ptr + bytes - 4, 4, cudaMemcpyDeviceToHost, compute));
+  CK(cudaStreamSynchronize(compute));
+  EXPECT(head == 0xAA000000u);
+  EXPECT(tail == 0xAA000000u + uint32_t(bytes / 4 - 1));
+  exec.end_step(2);
+  exec.finish_pass();
+
+  EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0);
+}
+
+// Streaming arena Case A4: decode plan (phase == 1) marking an active object streamed is refused loudly because
+// captured CUDA graphs hold fixed pointers; resident decode plans succeed and keep fixed VAs.
+void test_decode_plan_streamed_refused() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  // Bad decode plan: active object marked streamed -> MUST throw std::invalid_argument.
+  flyx::plan::FlatResourcePlan bad_dec;
+  hand_add_object(bad_dec, "decode_streamed_kv", /*kind=*/5, /*key=*/901, 2 * g, /*resident=*/0, /*persistent=*/1,
+                  2 * g, FLYX_RES_KEEP_STREAMED);
+  hand_step(bad_dec, {}, {}, {}, {});
+  hand_finish(bad_dec, 1, 0, 2 * g, /*phase=*/1);
+  std::string msg;
+  bool caught = false;
+  try {
+    rt.load_plan(bad_dec.c_plan());
+  } catch (const std::invalid_argument& e) {
+    caught = true;
+    msg = e.what();
+  }
+  EXPECT(caught);
+  EXPECT(msg.find("decode plan") != std::string::npos);
+  EXPECT(msg.find("captured CUDA graphs") != std::string::npos);
+  EXPECT(!rt.has_plan());
+
+  // Good decode plan: active KV marked resident -> succeeds and pins on fixed VA.
+  flyx::plan::FlatResourcePlan ok_dec;
+  hand_add_object(ok_dec, "decode_resident_kv", /*kind=*/5, /*key=*/901, 2 * g, /*resident=*/1, /*persistent=*/1,
+                  2 * g, FLYX_RES_KEEP_RESIDENT);
+  hand_step(ok_dec, {}, {}, {}, {});
+  hand_finish(ok_dec, 1, 0, 0, /*phase=*/1);
+  rt.load_plan(ok_dec.c_plan());
+  const int tid = rt.find_object_by_key(901);
+  EXPECT(tid >= 0 && rt.is_resident_object(tid));
+  EXPECT(rt.objects().current_device_ptr(tid) == rt.objects().get(tid).fixed_device_ptr());
+  EXPECT(rt.stream_arena_mapped_bytes() == 0);
 }
 
 }  // namespace
@@ -1812,6 +2145,10 @@ int main() {
   test_mask_gates_resident_collection();
   test_external_length_required();
   test_pageable_stage_pull();
+  test_stream_arena_zero_vmm_and_grow_at_publish();
+  test_stream_arena_coalesced_expert_copies();
+  test_stream_arena_looped_offset_reuse_and_wb_hazard();
+  test_decode_plan_streamed_refused();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

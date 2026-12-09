@@ -65,6 +65,14 @@ struct ObjectDesc {
 // object: map_device computes its prefix length from the mapped granule count, which is meaningless for intervals.
 enum class DeviceMapMode : uint8_t { none = 0, whole_prefix = 1, interval = 2 };
 
+// One active streaming-arena placement for logical range [piece_offset, piece_offset + bytes) of a Keep::streamed
+// object. Multiple lifetimes of an object in a pass (e.g. looped layers) may receive different arena offsets.
+struct ArenaBinding {
+  size_t piece_offset = 0;
+  size_t bytes = 0;
+  size_t arena_offset = 0;
+};
+
 struct ObjectRecord {
   bool active = false;
   int id = 0;
@@ -87,6 +95,7 @@ struct ObjectRecord {
   // Indexed by granule slot [0, va_bytes / granule): 0 = unmapped, non-zero = lent 1-granule handle.
   std::vector<uint64_t> device_granules;
   std::vector<uint32_t> device_refs;
+  std::vector<ArenaBinding> arena_bindings;  // active placements inside ObjectTable's streaming arena
 
   uintptr_t host_va = 0;
   size_t host_mapped_bytes = 0;
@@ -98,9 +107,11 @@ struct ObjectRecord {
   std::vector<std::pair<size_t, size_t>> host_valid;
   std::vector<std::pair<size_t, size_t>> dirty_ranges;
 
+  uint8_t* fixed_device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* host_ptr() const { return external_host ? external_host : reinterpret_cast<uint8_t*>(host_va); }
   bool is_mapped() const { return mapped_bytes > 0; }
+  bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
   bool is_dirty() const { return !dirty_ranges.empty(); }
 
@@ -167,7 +178,35 @@ class ObjectTable {
   void clear_dirty_range(int id, size_t offset, size_t bytes);
   void mark_dirty(int id, bool dirty = true);
 
-  // Unmap all objects' device pages and return them to device_pool_.
+  // --- Streaming arena (DESIGN_paged-inkling.md §12.2) ---
+  // One pre-mapped device range holding all Keep::streamed lifetimes across a pass so streamed pulls and releases
+  // perform zero VMM map/unmap/set-access calls. Reserved at load, mapped/grown only at plan publish, never unmapped
+  // during a pass.
+  void reserve_stream_arena_va(size_t va_bytes);
+  void ensure_stream_arena(size_t target_bytes, VmmStats* stats = nullptr);
+  // Rollback helper used only if a later pin fails inside the same load_plan call (M-7 atomicity).
+  void unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept;
+
+  uint8_t* stream_arena_ptr() const { return reinterpret_cast<uint8_t*>(stream_arena_va_); }
+  size_t stream_arena_va_bytes() const { return stream_arena_va_bytes_; }
+  size_t stream_arena_mapped_bytes() const { return stream_arena_mapped_bytes_; }
+  size_t stream_arena_live_bytes() const { return stream_arena_live_bytes_; }
+
+  // Bind/unbind a streamed object's logical range [piece_offset, piece_offset + bytes) at arena_offset inside the
+  // pre-mapped streaming arena. Pure metadata updates: zero VMM calls.
+  void bind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset);
+  void unbind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset);
+  void clear_all_arena_bindings() noexcept;
+
+  // Canonical current device address lookup for step callers: returns the live streaming-arena address when `id` has
+  // an active arena binding covering [offset, offset + bytes), or the object's fixed VA + offset otherwise.
+  uint8_t* current_device_ptr(int id, size_t offset = 0, size_t bytes = 0) const;
+  // Logical base pointer (address of logical offset 0) for kernels that index `base + pos * row`: returns
+  // `stream_arena_ptr() + arena_offset - piece_offset` when arena-bound, or `fixed_device_ptr()` otherwise.
+  uint8_t* current_device_base_ptr(int id) const;
+  bool device_range_resident_or_bound(int id, size_t offset, size_t bytes) const;
+
+  // Unmap all objects' device pages and the streaming arena, returning every handle to device_pool_.
   // Precondition: all GPU streams accessing any object have been drained.
   void release_all_device(VmmStats* stats = nullptr);
 
@@ -182,6 +221,7 @@ class ObjectTable {
 
  private:
   void register_audit_for(int id);
+  void ensure_stream_arena_audit();
   // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
   // (so a throwing unmap cannot strand handles), and zeroing their slots/refcounts. Updates mapped_bytes per run.
   void force_unmap_granule_range(ObjectRecord& rec, size_t first_g, size_t end_g, VmmStats* stats);
@@ -192,6 +232,13 @@ class ObjectTable {
   std::vector<ObjectRecord> objects_;
   // Stable audit identity tokens (pointer addresses remain valid across vector growth).
   std::vector<std::unique_ptr<int>> audit_tokens_;
+
+  uintptr_t stream_arena_va_ = 0;
+  size_t stream_arena_va_bytes_ = 0;
+  size_t stream_arena_mapped_bytes_ = 0;
+  size_t stream_arena_live_bytes_ = 0;
+  std::vector<uint64_t> stream_arena_granules_;
+  std::unique_ptr<int> stream_arena_audit_token_;
 };
 
 }  // namespace flyx::cuda::paged

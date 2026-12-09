@@ -26,6 +26,10 @@ struct PagedKvPlanes {
   uint8_t* v = nullptr;
   float* ks = nullptr;
   float* vs = nullptr;
+  int k_id = -1;
+  int v_id = -1;
+  size_t k_scale_off = 0;
+  size_t v_scale_off = 0;
   bool bound = false;  // the visit's planes are ObjectTable objects (false: the old per-visit allocation)
 };
 
@@ -37,8 +41,16 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
                               size_t scale_row, bool ring);
 
 // The visit's ShortConv window VA (win_bytes the backend's win allocation takes), or nullptr when the
-// visit is not covered. Throws on a size disagreement, as above.
-uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes);
+// visit is not covered. Throws on a size disagreement, as above. When out_id is non-null, writes the table id.
+uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id = nullptr);
+
+// Rebind one visit's paged K/V and ShortConv pointers on `s` to their current addresses in ObjectTable (streaming
+// arena offset during streamed prefill, fixed VA when resident). Called from PagedPassScope::begin_step.
+void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit);
+
+// Restore every paged K/V and ShortConv pointer on `s` back to its fixed VA in ObjectTable at pass exit (for decode,
+// checkpoints, reset, and direct calibration).
+void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
 
 // Whether [ptr, ptr+bytes) is currently mapped in its object (a direct hold or a resident pin), so a
 // reset may zero it in place; unmapped ranges are zeroed by the next pass's allocate binding instead.

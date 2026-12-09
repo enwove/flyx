@@ -197,7 +197,11 @@ void StepExecutor::commit_all_pull_clears() {
 void StepExecutor::release_pass_acquisitions() noexcept {
   for (auto it = pass_acquisitions_.rbegin(); it != pass_acquisitions_.rend(); ++it) {
     try {
-      table_.release_device_range(it->piece.object, it->piece.offset, it->piece.bytes, &stats_.vmm);
+      if (it->piece.arena_offset != kNoArenaOffset) {
+        table_.unbind_arena_range(it->piece.object, it->piece.offset, it->piece.bytes, it->piece.arena_offset);
+      } else {
+        table_.release_device_range(it->piece.object, it->piece.offset, it->piece.bytes, &stats_.vmm);
+      }
       ++stats_.release_ops;
     } catch (...) {
       // Best effort: one bad entry must not strand the rest of the pass's ranges.
@@ -225,7 +229,7 @@ void StepExecutor::forget_acquisition(const StepPiece& piece) {
 
   // The release cancels one layer of tracked references over its range, newest contributions first (M-2): walk
   // entries backwards, carving the still-unconsumed part of the release interval out of each entry (splitting
-  // entries on partial overlaps) so what remains tracked matches granule refcounts exactly.
+  // entries on partial overlaps) so what remains tracked matches active bindings/refcounts exactly.
   std::vector<Interval> remaining{{piece.offset, piece.offset + piece.bytes}};
   std::vector<PassAcquisition> reversed;
   reversed.reserve(pass_acquisitions_.size());
@@ -244,6 +248,9 @@ void StepExecutor::forget_acquisition(const StepPiece& piece) {
       PassAcquisition kept = entry;
       kept.piece.offset = frag.first;
       kept.piece.bytes = frag.second - frag.first;
+      if (entry.piece.arena_offset != kNoArenaOffset) {
+        kept.piece.arena_offset = entry.piece.arena_offset + (frag.first - begin);
+      }
       reversed.push_back(kept);
     }
   }
@@ -279,16 +286,64 @@ void StepExecutor::sync_and_commit_wb_for(const std::vector<StepPiece>& pieces) 
   }
 }
 
+bool StepExecutor::dirty_covered_by_pending(int object, size_t offset, size_t bytes) const {
+  if (bytes == 0) return true;
+  const auto& rec = table_.get(object);
+  using Interval = std::pair<size_t, size_t>;
+  std::vector<Interval> uncovered;
+  const size_t lo = offset, hi = offset + bytes;
+  for (const auto& iv : rec.dirty_ranges) {
+    const size_t a = std::max(iv.first, lo), b = std::min(iv.second, hi);
+    if (a < b) uncovered.push_back({a, b});
+  }
+  if (uncovered.empty()) return true;
+  auto subtract = [&](size_t begin, size_t end) {
+    if (end <= begin || uncovered.empty()) return;
+    std::vector<Interval> next;
+    for (const auto& iv : uncovered) {
+      if (iv.second <= begin || iv.first >= end) {
+        next.push_back(iv);
+      } else {
+        if (iv.first < begin) next.push_back({iv.first, begin});
+        if (iv.second > end) next.push_back({end, iv.second});
+      }
+    }
+    uncovered.swap(next);
+  };
+  for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
+    if (!wb_pending_[slot]) continue;
+    for (const auto& wb : pending_wb_[slot]) {
+      if (wb.object == object) subtract(wb.offset, wb.offset + wb.bytes);
+    }
+  }
+  for (size_t slot = 0; slot < pending_pull_clears_.size(); ++slot) {
+    for (const auto& p : pending_pull_clears_[slot]) {
+      if (p.object == object) subtract(p.offset, p.offset + p.bytes);
+    }
+  }
+  return uncovered.empty();
+}
+
 void StepExecutor::check_no_release_pull_overlap(const std::vector<StepPiece>& release,
                                                  const std::vector<StepPiece>& pull_for_next) const {
   if (release.empty() || pull_for_next.empty()) return;
   const size_t gran = table_.granule();
   for (const auto& r : release) {
     if (r.bytes == 0) continue;
-    const size_t r_g0 = r.offset / gran;
-    const size_t r_g1 = (r.offset + r.bytes + gran - 1) / gran;
     for (const auto& p : pull_for_next) {
-      if (p.bytes == 0 || p.object != r.object) continue;
+      if (p.bytes == 0) continue;
+      if (r.arena_offset != kNoArenaOffset && p.arena_offset != kNoArenaOffset) {
+        if (r.arena_offset < p.arena_offset + p.bytes && p.arena_offset < r.arena_offset + r.bytes) {
+          throw std::logic_error("paged StepExecutor: release arena range [" + std::to_string(r.arena_offset) + ", " +
+                                 std::to_string(r.arena_offset + r.bytes) + ") overlaps in-flight pull_for_next [" +
+                                 std::to_string(p.arena_offset) + ", " + std::to_string(p.arena_offset + p.bytes) +
+                                 ")");
+        }
+        continue;
+      }
+      if (p.object != r.object) continue;
+      const size_t r_g0 = r.offset / gran;
+      const size_t r_g1 = (r.offset + r.bytes + gran - 1) / gran;
       const size_t p_g0 = p.offset / gran;
       const size_t p_g1 = (p.offset + p.bytes + gran - 1) / gran;
       if (r_g0 < p_g1 && p_g0 < r_g1) {
@@ -303,43 +358,63 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
   ensure_streams();
   sync_and_commit_wb_for(pieces);
 
-  // Phase 1: validate EVERY piece before acquiring pages or enqueuing any H2D copy.
+  // Phase 1: validate EVERY piece before mutating bindings or enqueuing any H2D copy.
+  // Every streamed pull MUST land inside the pre-mapped streaming arena (zero per-pull VMM calls, no fallback).
+  const size_t arena_mapped = table_.stream_arena_mapped_bytes();
   for (const auto& p : pieces) {
     if (p.object < 0) throw std::invalid_argument("paged StepExecutor::issue_pull: negative object id");
     const auto& rec = table_.get(p.object);
     if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
       throw std::out_of_range("paged StepExecutor::issue_pull: range exceeds VA for " + rec.name);
     }
-    if (p.bytes > 0 && !rec.host_range_valid(p.offset, p.bytes)) {
+    if (p.bytes == 0) continue;
+    if (!rec.host_range_valid(p.offset, p.bytes)) {
       throw std::logic_error("paged StepExecutor::issue_pull: no valid host copy for " + rec.name + " [" +
                              std::to_string(p.offset) + ", " + std::to_string(p.offset + p.bytes) + ")");
     }
+    if (p.arena_offset == kNoArenaOffset) {
+      throw std::invalid_argument("paged StepExecutor::issue_pull: piece for '" + rec.name +
+                                  "' has no streaming-arena offset (per-pull VMM mapping is deleted; streamed pulls "
+                                  "must carry an arena_offset from plan_stream_arena)");
+    }
+    if (p.arena_offset > arena_mapped || p.bytes > arena_mapped - p.arena_offset) {
+      throw std::out_of_range("paged StepExecutor::issue_pull: arena range [" + std::to_string(p.arena_offset) + ", " +
+                              std::to_string(p.arena_offset + p.bytes) + ") exceeds mapped streaming arena (" +
+                              std::to_string(arena_mapped) + " B) for " + rec.name);
+    }
   }
 
-  // Phase 2: acquire device ranges for all pieces atomically (roll back on any failure).
-  std::vector<StepPiece> acquired;
-  acquired.reserve(pieces.size());
+  // Phase 2: bind every piece in ObjectTable atomically (metadata only: zero VMM calls).
+  std::vector<StepPiece> bound;
+  bound.reserve(pieces.size());
   try {
     for (const auto& p : pieces) {
       if (p.bytes == 0) continue;
-      table_.acquire_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
-      acquired.push_back(p);
+      table_.bind_arena_range(p.object, p.offset, p.bytes, p.arena_offset);
+      bound.push_back(p);
     }
   } catch (...) {
-    for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
-      table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+    for (auto it = bound.rbegin(); it != bound.rend(); ++it) {
+      try {
+        table_.unbind_arena_range(it->object, it->offset, it->bytes, it->arena_offset);
+      } catch (...) {
+      }
     }
     throw;
   }
 
-  // Phase 3: enqueue H2D copies and count only issued copies. A failure here must not strand the phase-2 acquires:
-  // drain the copy stream (copies already issued are in flight into those ranges), then roll every acquire back.
-  // A piece the walk staged waits for its pinned-ring copy and H2Ds from the slot; the slot frees when this pull's
-  // event completes (tracked per slot, synced before reuse).
+  // Phase 3: resolve host sources (waiting on staged pinned-ring slots where staged) and issue one cudaMemcpyAsync
+  // per contiguous CoalescedCopy run into the pre-mapped streaming arena.
+  uint8_t* const arena_base = table_.stream_arena_ptr();
   std::vector<StagePending> consumed_stages;
+  struct ResolvedPull {
+    const StepPiece* piece = nullptr;
+    const uint8_t* src = nullptr;
+  };
+  std::vector<ResolvedPull> resolved;
+  resolved.reserve(bound.size());
   try {
-    for (const auto& p : pieces) {
-      if (p.bytes == 0) continue;
+    for (const auto& p : bound) {
       const auto& rec = table_.get(p.object);
       const uint8_t* src_ptr = rec.host_ptr() + p.offset;
       for (auto it = stage_pending_.begin(); it != stage_pending_.end(); ++it) {
@@ -351,9 +426,34 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
           break;
         }
       }
-      CK(cudaMemcpyAsync(rec.device_ptr() + p.offset, src_ptr, p.bytes, cudaMemcpyHostToDevice, copy_stream_));
-      stats_.h2d_bytes += p.bytes;
+      resolved.push_back({&p, src_ptr});
+    }
+
+    size_t i = 0;
+    while (i < resolved.size()) {
+      const StepPiece& first = *resolved[i].piece;
+      const uint8_t* run_src = resolved[i].src;
+      const size_t run_arena_off = first.arena_offset;
+      size_t run_bytes = first.bytes;
+      size_t run_pieces = 1;
+      size_t j = i + 1;
+      // Coalesce consecutive members sharing a copy_group >= 0 whose host sources and arena offsets are back-to-back.
+      if (first.copy_group >= 0) {
+        while (j < resolved.size()) {
+          const StepPiece& next = *resolved[j].piece;
+          if (next.copy_group != first.copy_group) break;
+          if (next.arena_offset != run_arena_off + run_bytes) break;
+          if (resolved[j].src != run_src + run_bytes) break;
+          run_bytes += next.bytes;
+          ++run_pieces;
+          ++j;
+        }
+      }
+      CK(cudaMemcpyAsync(arena_base + run_arena_off, run_src, run_bytes, cudaMemcpyHostToDevice, copy_stream_));
+      stats_.h2d_bytes += run_bytes;
+      stats_.pull_pieces += run_pieces;
       ++stats_.pull_ops;
+      i = j;
     }
     if (done_event) CK(cudaEventRecord(done_event, copy_stream_));
   } catch (...) {
@@ -364,9 +464,9 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
     for (const auto& c : consumed_stages) {
       if (c.slot >= 0 && size_t(c.slot) < slot_pull_event_.size()) slot_pull_event_[size_t(c.slot)] = -1;
     }
-    for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
+    for (auto it = bound.rbegin(); it != bound.rend(); ++it) {
       try {
-        table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+        table_.unbind_arena_range(it->object, it->offset, it->bytes, it->arena_offset);
       } catch (...) {
       }
     }
@@ -378,18 +478,15 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
     }
   }
 
-  // The copies land after any earlier device-resident version of these ranges: once they complete, device matches
-  // host and the ranges are clean. (A step's compute writes re-dirty them when they are allocate/write-back
-  // pieces.) Clear dirtiness on completion, not now at enqueue (M-5): queue the clear on the pull's ring slot,
-  // or drain the copy stream first when this pull has no ring slot.
+  // Clear dirtiness on completion (deferred per ring slot, M-5), or drain copy_stream_ when called with no ring slot.
   const int slot = find_pull_slot(done_event);
   if (slot >= 0) {
-    queue_pull_clears(size_t(slot), acquired);
+    queue_pull_clears(size_t(slot), bound);
   } else {
     CK(cudaStreamSynchronize(copy_stream_));
-    for (const auto& p : acquired) table_.clear_dirty_range(p.object, p.offset, p.bytes);
+    for (const auto& p : bound) table_.clear_dirty_range(p.object, p.offset, p.bytes);
   }
-  for (const auto& p : acquired) {
+  for (const auto& p : bound) {
     PassAcquisition entry;
     entry.piece = p;
     entry.step = tracking_step_;
@@ -400,6 +497,7 @@ void StepExecutor::issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t 
 
 void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
   if (pieces.empty()) return;
+  const size_t arena_mapped = table_.stream_arena_mapped_bytes();
   // Phase 1: validate all pieces.
   for (const auto& p : pieces) {
     if (p.object < 0) throw std::invalid_argument("paged StepExecutor::allocate: negative object id");
@@ -407,20 +505,59 @@ void StepExecutor::issue_allocate(const std::vector<StepPiece>& pieces) {
     if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
       throw std::out_of_range("paged StepExecutor::allocate: range exceeds VA for " + rec.name);
     }
+    if (p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
+      if (p.arena_offset > arena_mapped || p.bytes > arena_mapped - p.arena_offset) {
+        throw std::out_of_range("paged StepExecutor::allocate: arena range [" + std::to_string(p.arena_offset) + ", " +
+                                std::to_string(p.arena_offset + p.bytes) + ") exceeds mapped streaming arena (" +
+                                std::to_string(arena_mapped) + " B) for " + rec.name);
+      }
+    }
   }
-  // Phase 2: acquire all device ranges atomically.
+  // If any newly allocated arena range overlaps an in-flight D2H write-back on copy_stream_, order compute_stream_
+  // after that write-back's event (GPU-side wait, zero host stall) so compute never overwrites unread D2H bytes.
+  if (compute_stream_) {
+    for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
+      if (!wb_pending_[slot]) continue;
+      bool overlaps = false;
+      for (const auto& p : pieces) {
+        if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) continue;
+        for (const auto& wb : pending_wb_[slot]) {
+          if (wb.arena_offset == kNoArenaOffset || wb.bytes == 0) continue;
+          if (p.arena_offset < wb.arena_offset + wb.bytes && wb.arena_offset < p.arena_offset + p.bytes) {
+            overlaps = true;
+            break;
+          }
+        }
+        if (overlaps) break;
+      }
+      if (overlaps) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
+    }
+  }
+
+  // Phase 2: bind arena ranges (Keep::streamed, zero VMM) or acquire fixed-VA ranges (Keep::lent) atomically.
   std::vector<StepPiece> acquired;
   acquired.reserve(pieces.size());
   try {
     for (const auto& p : pieces) {
       if (p.bytes == 0) continue;
-      table_.acquire_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
+      if (p.arena_offset != kNoArenaOffset) {
+        table_.bind_arena_range(p.object, p.offset, p.bytes, p.arena_offset);
+      } else {
+        table_.acquire_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
+      }
       acquired.push_back(p);
       ++stats_.alloc_ops;
     }
   } catch (...) {
     for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
-      table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+      try {
+        if (it->arena_offset != kNoArenaOffset) {
+          table_.unbind_arena_range(it->object, it->offset, it->bytes, it->arena_offset);
+        } else {
+          table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+        }
+      } catch (...) {
+      }
     }
     throw;
   }
@@ -638,7 +775,7 @@ void StepExecutor::end_step(size_t step_index) {
     const bool has_rel = !step.release.empty();
     const bool has_hrel = !step.release_host.empty();
 
-    // Two-phase validation for write_back and release BEFORE enqueuing any D2H or unmapping any VA.
+    // Two-phase validation for write_back and release BEFORE enqueuing any D2H or mutating any binding/VA.
     if (has_wb) {
       for (const auto& p : step.write_back) {
         if (p.object < 0) throw std::invalid_argument("paged StepExecutor::end_step: negative write_back object id");
@@ -646,8 +783,9 @@ void StepExecutor::end_step(size_t step_index) {
         if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
           throw std::out_of_range("paged StepExecutor::end_step: write_back range exceeds VA for " + rec.name);
         }
-        if (p.bytes > 0 && !rec.device_range_mapped(p.offset, p.bytes)) {
-          throw std::logic_error("paged StepExecutor::end_step: write_back device range is not mapped for " + rec.name);
+        if (p.bytes > 0 && !table_.device_range_resident_or_bound(p.object, p.offset, p.bytes)) {
+          throw std::logic_error("paged StepExecutor::end_step: write_back device range is not mapped/bound for " +
+                                 rec.name);
         }
       }
     }
@@ -691,9 +829,13 @@ void StepExecutor::end_step(size_t step_index) {
       for (const auto& p : step.write_back) {
         if (p.bytes == 0) continue;
         const auto& rec = table_.get(p.object);
-        CK(cudaMemcpyAsync(rec.host_ptr() + p.offset, rec.device_ptr() + p.offset, p.bytes, cudaMemcpyDeviceToHost,
-                           copy_stream_));
-        pending_wb_[cur].push_back({p.object, p.offset, p.bytes});
+        const uint8_t* dev_src = table_.current_device_ptr(p.object, p.offset, p.bytes);
+        size_t wb_arena_off = p.arena_offset;
+        if (wb_arena_off == kNoArenaOffset && rec.is_arena_bound() && table_.stream_arena_ptr()) {
+          wb_arena_off = size_t(dev_src - table_.stream_arena_ptr());
+        }
+        CK(cudaMemcpyAsync(rec.host_ptr() + p.offset, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
+        pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off});
         stats_.d2h_bytes += p.bytes;
         ++stats_.write_back_ops;
       }
@@ -706,35 +848,53 @@ void StepExecutor::end_step(size_t step_index) {
     }
 
     if (has_rel) {
-      // cuMemUnmap does not synchronize GPU streams: wait until compute AND any in-flight copy-stream work
-      // (write-back or prefetched H2Ds for the coming pull_ahead steps) have completed before unmapping.
-      if (has_wb) {
-        // wb_done_[cur] sits on copy_stream_ after every pull issued up to now and compute_done_[cur].
-        commit_pending_wb(cur);
-      } else {
-        CK(cudaEventSynchronize(compute_done_[cur]));
-        for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
-          if (pull_pending_[slot]) CK(cudaEventSynchronize(pull_done_[slot]));
-        }
+      bool has_vmm_release = false;
+      bool has_arena_release = false;
+      for (const auto& p : step.release) {
+        if (p.bytes == 0) continue;
+        if (p.arena_offset != kNoArenaOffset)
+          has_arena_release = true;
+        else
+          has_vmm_release = true;
       }
-      // Every in-flight pull has now completed (wb_done_ is copy-stream-ordered after them; the else branch synced
-      // them directly), so their deferred dirtiness clears are completion-time true before the guard below.
-      commit_all_pull_clears();
 
-      // Two-phase persistent-dirty verification across ALL release pieces BEFORE unmapping piece 0.
+      if (has_vmm_release) {
+        // Keep::lent VMM unmap does not synchronize GPU streams: drain compute + copy before cuMemUnmap.
+        if (has_wb) {
+          commit_pending_wb(cur);
+        } else {
+          CK(cudaEventSynchronize(compute_done_[cur]));
+          for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
+            if (pull_pending_[slot]) CK(cudaEventSynchronize(pull_done_[slot]));
+          }
+        }
+        commit_all_pull_clears();
+      } else if (has_arena_release && !has_wb) {
+        // Streamed arena release: zero VMM calls and zero host stall. Order copy_stream_ after compute_done_[cur]
+        // on the GPU so a subsequent step's H2D pull reusing these arena offsets never overwrites unread compute data.
+        // (When has_wb is true, copy_stream_ already waited on compute_done_[cur] and FIFO-orders future H2Ds after D2H.)
+        CK(cudaStreamWaitEvent(copy_stream_, compute_done_[cur], 0));
+      }
+
+      // Two-phase persistent-dirty verification across ALL release pieces BEFORE unbinding or unmapping piece 0.
       for (const auto& p : step.release) {
         if (p.bytes == 0) continue;
         const auto& rec = table_.get(p.object);
-        if (rec.persistent && rec.has_dirty_in(p.offset, p.bytes)) {
+        if (rec.persistent && rec.has_dirty_in(p.offset, p.bytes) &&
+            !dirty_covered_by_pending(p.object, p.offset, p.bytes)) {
           throw std::logic_error("paged StepExecutor: releasing dirty persistent range without write-back: " +
                                  rec.name);
         }
       }
 
-      // Unmap released per-piece intervals (retaining any other live slices of the same object).
+      // Apply releases: streamed pieces unbind in ObjectTable (0 VMM calls); lent pieces unmap their intervals.
       for (const auto& p : step.release) {
         if (p.bytes == 0) continue;
-        table_.release_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
+        if (p.arena_offset != kNoArenaOffset) {
+          table_.unbind_arena_range(p.object, p.offset, p.bytes, p.arena_offset);
+        } else {
+          table_.release_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
+        }
         ++stats_.release_ops;
         forget_acquisition(p);  // this pass no longer owns the range; abort/finish must not release it again
       }
@@ -808,7 +968,11 @@ void StepExecutor::finish_pass() {
   for (auto it = leftover.rbegin(); it != leftover.rend(); ++it) {
     leftover_bytes += it->piece.bytes;
     try {
-      table_.release_device_range(it->piece.object, it->piece.offset, it->piece.bytes, &stats_.vmm);
+      if (it->piece.arena_offset != kNoArenaOffset) {
+        table_.unbind_arena_range(it->piece.object, it->piece.offset, it->piece.bytes, it->piece.arena_offset);
+      } else {
+        table_.release_device_range(it->piece.object, it->piece.offset, it->piece.bytes, &stats_.vmm);
+      }
       ++stats_.release_ops;
     } catch (...) {
     }

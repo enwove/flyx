@@ -707,6 +707,14 @@ struct KvBuf {
   }
   kv16* k16(int layer = 0) const { return static_cast<kv16*>(k) + size_t(layer) * layer_stride; }
   kv16* v16(int layer = 0) const { return static_cast<kv16*>(v) + size_t(layer) * layer_stride; }
+  // Class 2 (paged K/V): table ids and FP8 scale byte offsets for step-level pointer rebinding into the streaming
+  // arena during prefill and restoration to fixed VAs at pass exit.
+  int paged_visit = -1;
+  int paged_k_id = -1;
+  int paged_v_id = -1;
+  size_t paged_k_scale_off = 0;
+  size_t paged_v_scale_off = 0;
+
   KvRef draft_ref(int layer) const {
     KvRef r;
     r.saturate = true;  // a block drafter's binary16 cache, including a sliding-window ring
@@ -729,7 +737,9 @@ struct ShortConvBuf {
   float *win = nullptr, *replay = nullptr;  // FLYX_ROUND_SLOTS and kGdnReplaySlots slots each
   size_t w_stride = 0, r_stride = 0;        // floats per slot
   float* ckp_win[FLYX_CHECKPOINTS]{};       // host checkpoints
-  bool paged = false;  // win is the visit's paged recurrent_state VA (class 2), not arena memory
+  bool paged = false;  // win is the visit's paged recurrent_state object (class 2), not sequence arena memory
+  int paged_visit = -1;
+  int paged_obj_id = -1;
 };
 // Pre-cached materialized QSA group keys + bounded raw-key ring for incomplete tail groups and speculative trees.
 struct IndexBuf {

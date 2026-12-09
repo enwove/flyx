@@ -30,6 +30,8 @@
 
 namespace flyx::plan {
 
+struct StreamArenaPlan;
+
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
 
 struct WalkPlan {
@@ -66,7 +68,8 @@ struct LiveItem {
 };
 
 struct StepWalk {
-  uint64_t live_bytes = 0;       // everything on the card during the step, its workspace included
+  uint64_t live_bytes = 0;        // logical bytes live during the step (resident + lent + streamed + prefetch + ws)
+  uint64_t arena_live_bytes = 0;  // physical VRAM need with the streaming arena mapped once (resident + lent + arena + ws)
   uint64_t resident_bytes = 0, lent_bytes = 0, streamed_bytes = 0, prefetch_bytes = 0, workspace_bytes = 0;
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
   uint64_t d2h_after = 0;        // written back after it
@@ -131,6 +134,10 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
+  uint64_t stream_arena_bytes = 0;  // pre-mapped streaming arena size holding all Keep::streamed lifetimes
+  uint64_t peak_streamed_bytes = 0; // walk lower bound: max_s (streamed_bytes + prefetch_bytes)
+  uint64_t arena_peak_bytes = 0;    // peak physical VRAM need with the streaming arena mapped once
+  int arena_peak_step = -1;
   uint64_t host_bytes_ever_needed = 0;  // sum over objects that ever need host backing (NOT the live peak: see below)
   uint64_t host_peak_bytes = 0;         // peak live host-backed bytes at any step (the pinned-pool sizing number)
   int host_peak_step = -1;
@@ -225,11 +232,13 @@ struct FlatResourcePlan {
 };
 
 // When walk_plan is given, its placements ride along: Keep::resident becomes flyx_res_object::resident (the backend
-// pins those ranges at load) and its pull_ahead becomes the plan header's (the executor sizes its event ring from
-// it). Without it, resident is 0 everywhere and pull_ahead is 0 (the runtime's legacy default of 1).
+// pins those ranges at load), Keep becomes flyx_res_object::keep, and pull_ahead becomes the plan header's (the
+// executor sizes its event ring from it). When arena_plan is null, flatten_resource_plan computes it from the walk so
+// every Keep::streamed piece carries its streaming-arena offset and coalesced copy group.
 FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr,
-                                       const WalkPlan* walk_plan = nullptr);
+                                       const WalkPlan* walk_plan = nullptr,
+                                       const StreamArenaPlan* arena_plan = nullptr);
 
 }  // namespace flyx::plan

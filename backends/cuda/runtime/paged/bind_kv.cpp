@@ -68,26 +68,67 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
       throw mismatch(rec, std::to_string(need_end) + " B per plane object" +
                               (ring ? " (ring slots must match exactly)" : ""));
   }
-  out.k = table.get(k_id).device_ptr();
-  out.v = table.get(v_id).device_ptr();
+  out.k = table.get(k_id).fixed_device_ptr();
+  out.v = table.get(v_id).fixed_device_ptr();
+  out.k_id = k_id;
+  out.v_id = v_id;
   if (fp8) {
     const size_t slots_k = table.get(k_id).logical_bytes / row_all;
     const size_t slots_v = table.get(v_id).logical_bytes / row_all;
-    out.ks = reinterpret_cast<float*>(out.k + slots_k * plane_row);
-    out.vs = reinterpret_cast<float*>(out.v + slots_v * plane_row);
+    out.k_scale_off = slots_k * plane_row;
+    out.v_scale_off = slots_v * plane_row;
+    out.ks = reinterpret_cast<float*>(out.k + out.k_scale_off);
+    out.vs = reinterpret_cast<float*>(out.v + out.v_scale_off);
   }
   out.bound = true;
   return out;
 }
 
-uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes) {
+uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id) {
   if (!m || !m->paged || visit < 0) return nullptr;
   const int id = find_plane(m, ObjectClass::recurrent_state, visit, 0);
   if (id < 0) return nullptr;
   const ObjectRecord& rec = m->paged->objects().get(id);
   if (rec.va_bytes < win_bytes || rec.logical_bytes != win_bytes)
     throw mismatch(rec, std::to_string(win_bytes) + " B of ShortConv window");
-  return rec.device_ptr();
+  if (out_id) *out_id = id;
+  return rec.fixed_device_ptr();
+}
+
+void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
+  if (!m || !m->paged || !s || visit < 0) return;
+  const ObjectTable& table = m->paged->objects();
+  for (KvBuf& kb : s->kv) {
+    if (kb.paged_visit != visit || kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    uint8_t* k_base = table.current_device_base_ptr(kb.paged_k_id);
+    uint8_t* v_base = table.current_device_base_ptr(kb.paged_v_id);
+    kb.k = k_base;
+    kb.v = v_base;
+    if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
+    if (kb.paged_v_scale_off > 0) kb.vs = reinterpret_cast<float*>(v_base + kb.paged_v_scale_off);
+  }
+  for (ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || sc.paged_visit != visit || sc.paged_obj_id < 0) continue;
+    sc.win = reinterpret_cast<float*>(table.current_device_base_ptr(sc.paged_obj_id));
+  }
+}
+
+void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
+  if (!m || !m->paged || !s) return;
+  const ObjectTable& table = m->paged->objects();
+  for (KvBuf& kb : s->kv) {
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    uint8_t* k_base = table.get(kb.paged_k_id).fixed_device_ptr();
+    uint8_t* v_base = table.get(kb.paged_v_id).fixed_device_ptr();
+    kb.k = k_base;
+    kb.v = v_base;
+    if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
+    if (kb.paged_v_scale_off > 0) kb.vs = reinterpret_cast<float*>(v_base + kb.paged_v_scale_off);
+  }
+  for (ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || sc.paged_obj_id < 0) continue;
+    sc.win = reinterpret_cast<float*>(table.get(sc.paged_obj_id).fixed_device_ptr());
+  }
 }
 
 size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero) {

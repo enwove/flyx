@@ -99,7 +99,10 @@ extern "C" {
  * can say when a non-persistent object's host backing is freed, instead of the executor inferring it. */
 /* ABI 102: pageable host tier, all appended: flyx_res_object::host_pageable, flyx_res_step stage_offset/count, and
  * flyx_resource_plan stage_before_first/stage_ahead. Existing field offsets unchanged. */
-#define FLYX_BACKEND_ABI_VERSION 102u
+/* ABI 103: streaming arena for Keep::streamed objects (DESIGN_paged-inkling.md §12.2): flyx_res_keep enum and
+ * flyx_res_object::keep, flyx_res_piece::arena_offset and copy_group (coalesced H2D spans), and
+ * flyx_resource_plan::stream_arena_bytes / stream_arena_align / out_active_classes_mask. */
+#define FLYX_BACKEND_ABI_VERSION 103u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2107,6 +2110,17 @@ typedef enum {
   FLYX_RES_STEP_DRAFTER_ROUND = 4
 } flyx_res_step_kind;
 
+typedef enum {
+  FLYX_RES_KEEP_RESIDENT = 0,
+  FLYX_RES_KEEP_STREAMED = 1,
+  FLYX_RES_KEEP_LENT = 2,
+  FLYX_RES_KEEP_HOST_READ = 3
+} flyx_res_keep;
+
+/* Sentinel for flyx_res_piece::arena_offset when a piece does not live in the streaming arena (e.g. Keep::lent,
+ * stage, or release_host). */
+#define FLYX_RES_NO_ARENA_OFFSET (~(uint64_t)0)
+
 typedef struct {
   int32_t id;
   int32_t kind;        /* flyx_res_object_kind */
@@ -2121,7 +2135,7 @@ typedef struct {
   uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
   const char* name;
   int32_t host_pageable;  /* ABI 102: 1 = host copy lives in pageable RAM, staged into the pinned ring before pulls */
-  int32_t pad_host;
+  int32_t keep;           /* ABI 103: flyx_res_keep (resident, streamed, lent, host_read) */
 } flyx_res_object;
 
 typedef struct {
@@ -2129,6 +2143,9 @@ typedef struct {
   int32_t slice;
   uint64_t bytes;
   uint64_t offset;
+  uint64_t arena_offset;  /* ABI 103: byte offset in the streaming arena, or FLYX_RES_NO_ARENA_OFFSET */
+  int32_t copy_group;     /* ABI 103: >= 0 groups consecutive pull pieces into one CoalescedCopy block; -1 = none */
+  int32_t pad_copy;
 } flyx_res_piece;
 
 typedef struct {
@@ -2182,6 +2199,9 @@ typedef struct {
   uint32_t n_stage_before_first;
   int32_t stage_ahead;  /* ABI 102: steps before the pull issue a stage is emitted (informational; lists carry it) */
   int32_t pad_stage;
+  uint64_t stream_arena_bytes;        /* ABI 103: pre-mapped streaming arena size from plan_stream_arena */
+  uint64_t stream_arena_align;        /* ABI 103: base alignment of arena offsets (256 B) */
+  uint32_t* out_active_classes_mask;  /* ABI 103: optional; if non-NULL, backend writes its active ObjectClass bitmask */
 } flyx_resource_plan;
 
 typedef struct flyx_backend_api {

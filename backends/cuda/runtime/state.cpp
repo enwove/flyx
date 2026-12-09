@@ -3123,6 +3123,11 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.row = size_t(k.nkv) * k.hd * elem;
       b.k = planes.k;
       b.v = planes.v;
+      b.paged_visit = target_ord_of[size_t(kv_idx)];
+      b.paged_k_id = planes.k_id;
+      b.paged_v_id = planes.v_id;
+      b.paged_k_scale_off = planes.k_scale_off;
+      b.paged_v_scale_off = planes.v_scale_off;
       b.device_positions = positions;
       b.cap = s->cap;
       if (s->dry) {  // the paged pool owns these bytes; seq_size still prices the cache whole
@@ -3541,9 +3546,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.w_stride = size_t(sc.conv - 1) * size_t(sc.channels);
       b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
       const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * b.w_stride * sizeof(float);
-      if (uint8_t* win = paged::paged_recurrent_win(m, sconv_visit[i], win_bytes)) {
+      int sc_tid = -1;
+      if (uint8_t* win = paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid)) {
         b.win = reinterpret_cast<float*>(win);
         b.paged = true;
+        b.paged_visit = sconv_visit[i];
+        b.paged_obj_id = sc_tid;
         if (s->dry) s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(win_bytes));
       } else {
         b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);

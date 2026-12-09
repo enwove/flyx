@@ -134,6 +134,28 @@ ObjectTable::ObjectTable(PagePool& device_pool, PagePool& host_pool, bool regist
 ObjectTable::~ObjectTable() {
   const auto& api = vmm::driver();
   const size_t gran = device_pool_.granule();
+  if (stream_arena_audit_token_) audit::dynamic_drop(stream_arena_audit_token_.get());
+  if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
+    const size_t mapped_g = stream_arena_mapped_bytes_ / gran;
+    api.unmap(stream_arena_va_, stream_arena_mapped_bytes_);
+    std::vector<uint64_t> ret;
+    ret.reserve(mapped_g);
+    for (size_t g = 0; g < mapped_g && g < stream_arena_granules_.size(); ++g) {
+      if (stream_arena_granules_[g]) ret.push_back(stream_arena_granules_[g]);
+    }
+    stream_arena_granules_.clear();
+    stream_arena_mapped_bytes_ = 0;
+    stream_arena_live_bytes_ = 0;
+    try {
+      device_pool_.give_back(ret);
+    } catch (...) {
+    }
+  }
+  if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
+    api.free_va(stream_arena_va_, stream_arena_va_bytes_);
+    stream_arena_va_ = 0;
+    stream_arena_va_bytes_ = 0;
+  }
   for (size_t i = 0; i < objects_.size(); ++i) {
     if (i < audit_tokens_.size() && audit_tokens_[i]) audit::dynamic_drop(audit_tokens_[i].get());
     auto& rec = objects_[i];
@@ -732,7 +754,362 @@ void ObjectTable::mark_dirty(int id, bool dirty) {
   }
 }
 
+void ObjectTable::ensure_stream_arena_audit() {
+  if (!register_audit_ || !audit::on() || stream_arena_audit_token_) return;
+  auto token = std::make_unique<int>(-1);
+  const void* token_ptr = token.get();
+  const audit::Scope scope("stream_arena", "streaming arena");
+  audit::dynamic(token_ptr, "paged_stream_arena", [this]() -> size_t { return stream_arena_mapped_bytes_; });
+  stream_arena_audit_token_ = std::move(token);
+}
+
+void ObjectTable::reserve_stream_arena_va(size_t va_bytes) {
+  if (va_bytes == 0) return;
+  const size_t gran = device_pool_.granule();
+  const size_t rounded = vmm::round_up(va_bytes, gran);
+  if (rounded <= stream_arena_va_bytes_) return;
+  if (stream_arena_mapped_bytes_ > 0) {
+    throw std::logic_error(
+        "paged ObjectTable::reserve_stream_arena_va: streaming arena already has mapped pages (use "
+        "ensure_stream_arena between passes to grow)");
+  }
+  if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
+    vmm::driver().free_va(stream_arena_va_, stream_arena_va_bytes_);
+  }
+  stream_arena_va_ = vmm::reserve(rounded);
+  stream_arena_va_bytes_ = rounded;
+  stream_arena_granules_.assign(rounded / gran, 0);
+}
+
+void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
+  if (target_bytes == 0) return;
+  const size_t gran = device_pool_.granule();
+  const size_t target = vmm::round_up(target_bytes, gran);
+  ensure_stream_arena_audit();
+  if (target <= stream_arena_mapped_bytes_) return;  // already mapped large enough: 0 VMM calls
+
+  const size_t cur_g = stream_arena_mapped_bytes_ / gran;
+  const size_t target_g = target / gran;
+  const size_t need = target_g - cur_g;
+  const auto& api = vmm::driver();
+  const int dev = device_pool_.device();
+
+  if (target <= stream_arena_va_bytes_) {
+    // Fast grow-in-place: map strictly [cur_g, target_g) with zero unmaps.
+    std::vector<uint64_t> fresh;
+    device_pool_.acquire_granules(need, &fresh, stats);
+    std::vector<size_t> mapped_slots;
+    mapped_slots.reserve(need);
+    try {
+      size_t f_idx = 0;
+      for (size_t g = cur_g; g < target_g; ++g) {
+        const uint64_t h = fresh[f_idx++];
+        const auto t0 = vmm::Clock::now();
+        vmm::check(api.map(stream_arena_va_ + g * gran, gran, 0, h, 0), "mapping streaming arena");
+        if (stats) {
+          stats->map_calls += 1;
+          stats->map_granules += 1;
+          stats->map_ms += vmm::elapsed_ms(t0);
+        }
+        stream_arena_granules_[g] = h;
+        mapped_slots.push_back(g);
+      }
+      const auto t0 = vmm::Clock::now();
+      vmm::access(stream_arena_va_ + cur_g * gran, need * gran, dev, /*cpu=*/false);
+      if (stats) {
+        stats->access_calls += 1;
+        stats->access_granules += need;
+        stats->access_ms += vmm::elapsed_ms(t0);
+      }
+    } catch (...) {
+      for (size_t slot : mapped_slots) {
+        api.unmap(stream_arena_va_ + slot * gran, gran);
+        stream_arena_granules_[slot] = 0;
+      }
+      device_pool_.give_back(fresh);
+      throw;
+    }
+    stream_arena_mapped_bytes_ = target;
+    return;
+  }
+
+  // Grow VA reservation between passes (requires zero active streamed bindings).
+  if (stream_arena_live_bytes_ > 0) {
+    throw std::logic_error(
+        "paged ObjectTable::ensure_stream_arena: cannot grow arena VA while streamed lifetimes are bound");
+  }
+  uintptr_t new_va = vmm::reserve(target);
+  std::vector<uint64_t> fresh;
+  try {
+    device_pool_.acquire_granules(need, &fresh, stats);
+  } catch (...) {
+    api.free_va(new_va, target);
+    throw;
+  }
+
+  // Keep existing handles alive while relocating VA from old reservation to new_va.
+  std::vector<uint64_t> all_handles;
+  all_handles.reserve(target_g);
+  for (size_t g = 0; g < cur_g; ++g) all_handles.push_back(stream_arena_granules_[g]);
+  for (uint64_t h : fresh) all_handles.push_back(h);
+
+  if (stream_arena_va_ && cur_g > 0) {
+    const auto t0 = vmm::Clock::now();
+    vmm::check(api.unmap(stream_arena_va_, cur_g * gran), "relocating streaming arena VA");
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += cur_g;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+  }
+  if (stream_arena_va_ && stream_arena_va_bytes_ > 0) {
+    api.free_va(stream_arena_va_, stream_arena_va_bytes_);
+    stream_arena_va_ = 0;
+    stream_arena_va_bytes_ = 0;
+    stream_arena_mapped_bytes_ = 0;
+    stream_arena_granules_.clear();
+  }
+
+  std::vector<size_t> mapped_slots;
+  mapped_slots.reserve(target_g);
+  try {
+    for (size_t g = 0; g < target_g; ++g) {
+      const auto t0 = vmm::Clock::now();
+      vmm::check(api.map(new_va + g * gran, gran, 0, all_handles[g], 0), "mapping streaming arena");
+      if (stats) {
+        stats->map_calls += 1;
+        stats->map_granules += 1;
+        stats->map_ms += vmm::elapsed_ms(t0);
+      }
+      mapped_slots.push_back(g);
+    }
+    const auto t0 = vmm::Clock::now();
+    vmm::access(new_va, target, dev, /*cpu=*/false);
+    if (stats) {
+      stats->access_calls += 1;
+      stats->access_granules += target_g;
+      stats->access_ms += vmm::elapsed_ms(t0);
+    }
+  } catch (...) {
+    for (size_t slot : mapped_slots) api.unmap(new_va + slot * gran, gran);
+    api.free_va(new_va, target);
+    device_pool_.give_back(all_handles);
+    throw;
+  }
+
+  stream_arena_va_ = new_va;
+  stream_arena_va_bytes_ = target;
+  stream_arena_mapped_bytes_ = target;
+  stream_arena_granules_ = std::move(all_handles);
+}
+
+void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept {
+  const size_t gran = device_pool_.granule();
+  const size_t keep = vmm::round_up(keep_mapped_bytes, gran);
+  if (!stream_arena_va_ || keep >= stream_arena_mapped_bytes_) return;
+  const size_t keep_g = keep / gran;
+  const size_t cur_g = stream_arena_mapped_bytes_ / gran;
+  const size_t drop_g = cur_g - keep_g;
+  const auto& api = vmm::driver();
+  api.unmap(stream_arena_va_ + keep_g * gran, drop_g * gran);
+  std::vector<uint64_t> ret;
+  ret.reserve(drop_g);
+  for (size_t g = keep_g; g < cur_g && g < stream_arena_granules_.size(); ++g) {
+    if (stream_arena_granules_[g]) {
+      ret.push_back(stream_arena_granules_[g]);
+      stream_arena_granules_[g] = 0;
+    }
+  }
+  stream_arena_mapped_bytes_ = keep;
+  try {
+    device_pool_.give_back(ret);
+  } catch (...) {
+  }
+}
+
+void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset) {
+  auto& rec = get(id);
+  if (bytes == 0) return;
+  check_range(rec, piece_offset, bytes, "bind_arena_range");
+  if (rec.mapped_bytes > 0) {
+    throw std::logic_error("paged ObjectTable::bind_arena_range: object '" + rec.name +
+                           "' has fixed-VA mapped pages; cannot mix fixed-VA mapping with streaming-arena binding");
+  }
+  if (!stream_arena_va_ || arena_offset > stream_arena_mapped_bytes_ ||
+      bytes > stream_arena_mapped_bytes_ - arena_offset) {
+    throw std::out_of_range("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) + ", " +
+                            std::to_string(arena_offset + bytes) + ") exceeds mapped streaming arena (" +
+                            std::to_string(stream_arena_mapped_bytes_) + " B) for " + rec.name);
+  }
+  rec.arena_bindings.push_back({piece_offset, bytes, arena_offset});
+  stream_arena_live_bytes_ += bytes;
+}
+
+void ObjectTable::unbind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset) {
+  auto& rec = get(id);
+  if (bytes == 0) return;
+  check_range(rec, piece_offset, bytes, "unbind_arena_range");
+
+  // Prefer exact match (newest first), then split-range fallback for partial releases.
+  const bool match_arena = arena_offset != ~size_t(0);
+  for (auto it = rec.arena_bindings.rbegin(); it != rec.arena_bindings.rend(); ++it) {
+    if (it->piece_offset == piece_offset && it->bytes == bytes &&
+        (!match_arena || it->arena_offset == arena_offset)) {
+      rec.arena_bindings.erase(std::next(it).base());
+      stream_arena_live_bytes_ = stream_arena_live_bytes_ >= bytes ? (stream_arena_live_bytes_ - bytes) : 0;
+      return;
+    }
+  }
+
+  // Partial overlap subtraction on arena bindings (newest first).
+  size_t remaining = bytes;
+  const size_t rel_begin = piece_offset;
+  const size_t rel_end = piece_offset + bytes;
+  std::vector<ArenaBinding> next;
+  next.reserve(rec.arena_bindings.size() + 1);
+  for (auto it = rec.arena_bindings.rbegin(); it != rec.arena_bindings.rend(); ++it) {
+    const ArenaBinding b = *it;
+    const size_t b_begin = b.piece_offset;
+    const size_t b_end = b.piece_offset + b.bytes;
+    if (remaining == 0 || b_end <= rel_begin || b_begin >= rel_end) {
+      next.push_back(b);
+      continue;
+    }
+    const size_t ov_begin = std::max(b_begin, rel_begin);
+    const size_t ov_end = std::min(b_end, rel_end);
+    const size_t ov_len = ov_end - ov_begin;
+    remaining = remaining >= ov_len ? (remaining - ov_len) : 0;
+    if (b_begin < ov_begin) {
+      next.push_back({b_begin, ov_begin - b_begin, b.arena_offset});
+    }
+    if (ov_end < b_end) {
+      next.push_back({ov_end, b_end - ov_end, b.arena_offset + (ov_end - b_begin)});
+    }
+  }
+  if (remaining > 0) {
+    throw std::logic_error("paged ObjectTable::unbind_arena_range: range [" + std::to_string(piece_offset) + ", " +
+                           std::to_string(piece_offset + bytes) + ") is not bound in streaming arena for " + rec.name);
+  }
+  rec.arena_bindings.assign(next.rbegin(), next.rend());
+  stream_arena_live_bytes_ = stream_arena_live_bytes_ >= bytes ? (stream_arena_live_bytes_ - bytes) : 0;
+}
+
+void ObjectTable::clear_all_arena_bindings() noexcept {
+  for (auto& rec : objects_) rec.arena_bindings.clear();
+  stream_arena_live_bytes_ = 0;
+}
+
+namespace {
+
+bool resolve_arena_span(const ObjectRecord& rec, uintptr_t arena_va, size_t offset, size_t bytes,
+                        uintptr_t* out_addr) {
+  if (rec.arena_bindings.empty() || !arena_va) return false;
+  if (bytes == 0) {
+    for (const auto& b : rec.arena_bindings) {
+      if (offset >= b.piece_offset && offset <= b.piece_offset + b.bytes) {
+        *out_addr = arena_va + b.arena_offset + (offset - b.piece_offset);
+        return true;
+      }
+    }
+    return false;
+  }
+  // Check whether arena_bindings cover [offset, offset + bytes) contiguously with one consistent linear base.
+  const size_t target_end = offset + bytes;
+  std::vector<ArenaBinding> sorted = rec.arena_bindings;
+  std::sort(sorted.begin(), sorted.end(), [](const ArenaBinding& a, const ArenaBinding& b) {
+    if (a.piece_offset != b.piece_offset) return a.piece_offset < b.piece_offset;
+    return a.bytes > b.bytes;
+  });
+  size_t covered = offset;
+  bool have_base = false;
+  uintptr_t linear_base = 0;
+  for (const auto& b : sorted) {
+    const size_t b_end = b.piece_offset + b.bytes;
+    if (b_end <= covered) continue;
+    if (b.piece_offset > covered) return false;
+    const uintptr_t b_base = arena_va + b.arena_offset - b.piece_offset;
+    if (!have_base) {
+      linear_base = b_base;
+      have_base = true;
+    } else if (b_base != linear_base) {
+      return false;
+    }
+    covered = std::max(covered, b_end);
+    if (covered >= target_end) {
+      *out_addr = linear_base + offset;
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+uint8_t* ObjectTable::current_device_ptr(int id, size_t offset, size_t bytes) const {
+  const auto& rec = get(id);
+  if (!rec.arena_bindings.empty()) {
+    uintptr_t addr = 0;
+    if (!resolve_arena_span(rec, stream_arena_va_, offset, bytes, &addr)) {
+      throw std::logic_error("paged ObjectTable::current_device_ptr: range [" + std::to_string(offset) + ", " +
+                             std::to_string(offset + bytes) + ") is not contiguously bound in streaming arena for " +
+                             rec.name);
+    }
+    return reinterpret_cast<uint8_t*>(addr);
+  }
+  return rec.fixed_device_ptr() + offset;
+}
+
+uint8_t* ObjectTable::current_device_base_ptr(int id) const {
+  const auto& rec = get(id);
+  if (!rec.arena_bindings.empty()) {
+    const auto& first = rec.arena_bindings.front();
+    const uintptr_t base = stream_arena_va_ + first.arena_offset - first.piece_offset;
+    for (size_t i = 1; i < rec.arena_bindings.size(); ++i) {
+      const auto& b = rec.arena_bindings[i];
+      if (stream_arena_va_ + b.arena_offset - b.piece_offset != base) {
+        throw std::logic_error("paged ObjectTable::current_device_base_ptr: object '" + rec.name +
+                               "' has non-contiguous arena bindings; use current_device_ptr(id, offset, bytes)");
+      }
+    }
+    return reinterpret_cast<uint8_t*>(base);
+  }
+  return rec.fixed_device_ptr();
+}
+
+bool ObjectTable::device_range_resident_or_bound(int id, size_t offset, size_t bytes) const {
+  const auto& rec = get(id);
+  if (bytes == 0) return true;
+  if (!rec.arena_bindings.empty()) {
+    uintptr_t unused = 0;
+    return resolve_arena_span(rec, stream_arena_va_, offset, bytes, &unused);
+  }
+  return rec.device_range_mapped(offset, bytes);
+}
+
 void ObjectTable::release_all_device(VmmStats* stats) {
+  clear_all_arena_bindings();
+  if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
+    const auto& api = vmm::driver();
+    const size_t gran = device_pool_.granule();
+    const size_t cur_g = stream_arena_mapped_bytes_ / gran;
+    const auto t0 = vmm::Clock::now();
+    vmm::check(api.unmap(stream_arena_va_, stream_arena_mapped_bytes_), "unmapping streaming arena");
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += cur_g;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+    std::vector<uint64_t> ret;
+    ret.reserve(cur_g);
+    for (size_t g = 0; g < cur_g && g < stream_arena_granules_.size(); ++g) {
+      if (stream_arena_granules_[g]) {
+        ret.push_back(stream_arena_granules_[g]);
+        stream_arena_granules_[g] = 0;
+      }
+    }
+    stream_arena_mapped_bytes_ = 0;
+    device_pool_.give_back(ret);
+  }
   for (size_t i = 0; i < objects_.size(); ++i) {
     if (objects_[i].active && objects_[i].mapped_bytes > 0) unmap_device(int(i), stats);
   }
@@ -751,7 +1128,7 @@ ObjectRecord& ObjectTable::get(int id) {
 }
 
 size_t ObjectTable::total_mapped_device_bytes() const {
-  size_t total = 0;
+  size_t total = stream_arena_mapped_bytes_;
   for (const auto& rec : objects_) {
     if (rec.active) total += rec.mapped_bytes;
   }

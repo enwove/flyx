@@ -44,6 +44,10 @@ struct StreamArenaOptions {
   bool coalesce_adjacent_experts = true;
   uint64_t legacy_vmm_granule_bytes = kLegacyVmmGranuleBytes;
   StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
+  // Bitmask of interfaces::ObjectKind values to pack into the streaming arena (bit i = 1u << uint32_t(kind)).
+  // Defaults to all kinds; callers with incremental backend class activation pass the backend's active class mask so
+  // unmigrated classes do not inflate the mapped arena.
+  uint32_t object_kind_mask = ~0u;
 };
 
 // One live span of a streamed piece (object, slice, piece_offset, bytes) inside the streaming arena.
@@ -80,6 +84,7 @@ struct StreamArenaPlan {
   int peak_streamed_step = -1;
   uint64_t alignment_bytes = kStreamArenaAlignBytes;
   StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
+  uint32_t object_kind_mask = ~0u;
 
   std::vector<StreamLifetime> lifetimes;
   std::vector<CoalescedCopy> pull_before_first_copies;

@@ -306,11 +306,14 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
         prev_ws = wg;
       }
       ws_unmap_g += prev_ws;  // finish_pass() unmaps remaining workspace (resource_walk.cpp:490)
+      // Verify walk() maps the single streaming arena once at step 0 with zero streamed unmaps,
+      // while legacy_vmm_*_granules still records the per-object map/unmap granules avoided.
       if (!has_lent) {
+        const uint64_t arena_g = wr.stream_arena_bytes > 0 ? (wr.stream_arena_bytes + gran - 1) / gran : 0;
         check(ap.legacy_vmm_mapped_granules == ap.legacy_vmm_unmapped_granules &&
-                  ap.legacy_vmm_mapped_granules + res_g + ws_map_g == wr.vmm_mapped_granules_total &&
-                  ap.legacy_vmm_unmapped_granules + ws_unmap_g == wr.vmm_unmapped_granules_total,
-              std::string("legacy streamed VMM granules reconcile with walk() exactly on ") + label);
+                  arena_g + res_g + ws_map_g == wr.vmm_mapped_granules_total &&
+                  ws_unmap_g == wr.vmm_unmapped_granules_total,
+              std::string("streaming-arena VMM granules reconcile with walk() exactly (0 streamed unmaps) on ") + label);
       }
 
       const double peak_mib = double(ap.peak_streamed_bytes) / double(1ull << 20);
@@ -401,6 +404,49 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
   }
 }
 
+void test_contiguous_raw_split_and_kind_mask() {
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes, bool persistent = false) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.bytes = bytes;
+    o.persistent = persistent;
+    return m.add_object(o);
+  };
+  const int kv = add("KV v0 K", ObjectKind::kv_exact, OwnerKind::visit, 0, 8192, true);
+  const int w = add("L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 16384);
+  ResourceStep s0;
+  s0.name = "s0";
+  // KV reads [0, 8192) and writes tail [4096, 8192): walk pulls [0, 4096) and allocates [4096, 8192).
+  s0.uses = {{w, 0, 16384, Access::read, 0, 0, 0, 0}, {kv, 0, 8192, Access::read_write, 4096, 0, 0, 4096}};
+  m.steps.push_back(s0);
+  const auto wp = plan::floor_plan(m);
+  const auto wr = plan::walk(m, wp);
+  check(wr.valid && wr.pull_before_first.size() == 2 && wr.steps[0].allocate.size() == 1,
+        "read-after-write KV splits into pull prefix + allocate tail");
+  const auto ap = plan::plan_stream_arena(m, wp, wr);
+  std::string verr;
+  check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
+        "contiguous pull+allocate arena valid: " + verr);
+  uint64_t kv_pull_off = UINT64_MAX, kv_alloc_off = UINT64_MAX;
+  for (const auto& lt : ap.lifetimes) {
+    if (lt.object == kv && lt.from_pull) kv_pull_off = lt.arena_offset;
+    if (lt.object == kv && !lt.from_pull) kv_alloc_off = lt.arena_offset;
+  }
+  check(kv_pull_off != UINT64_MAX && kv_alloc_off == kv_pull_off + 4096,
+        "read-after-write KV pull [0,4096) and allocate [4096,8192) sit strictly back-to-back in arena");
+
+  // Mask to kv_exact only: dense_weights is excluded, arena shrinks from 24 KiB to 8 KiB.
+  plan::StreamArenaOptions masked_opt;
+  masked_opt.object_kind_mask = 1u << uint32_t(ObjectKind::kv_exact);
+  const auto ap_kv = plan::plan_stream_arena(m, wp, wr, masked_opt);
+  check(ap_kv.valid && plan::validate_stream_arena(m, wp, wr, ap_kv, &verr),
+        "masked arena (kv_exact only) valid: " + verr);
+  check(ap_kv.arena_bytes == 8192, "masked arena sizes strictly to active class (8192 B, not 24576 B)");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -408,6 +454,7 @@ int main(int argc, char** argv) {
   test_looped_lifetimes_and_alignment();
   test_scattered_hot_coalescing_and_non_streamed_exclusion();
   test_pull_ahead_2_and_negative_validation();
+  test_contiguous_raw_split_and_kind_mask();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);
