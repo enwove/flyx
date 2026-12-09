@@ -666,6 +666,36 @@ void test_mode_b_and_group1_synthetic(const std::string& plans_dir) {
     max_live_experts_b = std::max(max_live_experts_b, exp_live);
   }
   check(max_live_experts_b == 16000, "Mode B holds at most one layer's experts (16000 B) live at any step");
+
+  // Verify ResourceObject::expert_first and expert_count for group sizes 1, 8, and non-divisor 6 (16 experts/layer).
+  auto check_expert_ranges = [&](const ResourceManifest& m, uint32_t g, const std::string& label) {
+    std::map<int, std::vector<std::pair<uint32_t, uint32_t>>> by_layer;
+    bool non_experts_zero = true;
+    for (const auto& o : m.objects) {
+      if (o.kind == ObjectKind::expert_group) {
+        by_layer[o.owner.index].push_back({o.expert_first, o.expert_count});
+      } else {
+        non_experts_zero = non_experts_zero && o.expert_first == 0 && o.expert_count == 0;
+      }
+    }
+    check(non_experts_zero, label + ": non-expert objects have expert_first == 0 && expert_count == 0");
+    bool ranges_ok = (by_layer.size() == 5);
+    for (const auto& [layer, spans] : by_layer) {
+      uint32_t expected_first = 0;
+      for (const auto& [first, count] : spans) {
+        const uint32_t want_count = std::min<uint32_t>(g, 16u - expected_first);
+        if (first != expected_first || count != want_count) ranges_ok = false;
+        expected_first += count;
+      }
+      if (expected_first != 16u) ranges_ok = false;
+    }
+    check(ranges_ok, label + ": every layer's expert_group objects cover [0, 16) via expert_first/expert_count");
+  };
+  check_expert_ranges(ga8.manifest, 8u, "Mode A g=8");
+  check_expert_ranges(gb8.manifest, 8u, "Mode B g=8");
+  check_expert_ranges(gb1.manifest, 1u, "Mode B g=1");
+  ManifestGenOptions opt_b6{StepGranularity::leaf, 6};
+  check_expert_ranges(inkling2::generate_manifest(tree, ring_req, opt_b6).manifest, 6u, "Mode B g=6 (partial tail)");
 }
 
 void print_walk_report(const char* tag, const ResourceManifest& m, const plan::WalkResult& wr) {
@@ -773,7 +803,8 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
       const auto& ob = b.objects[i];
       if (oa.name != ob.name || oa.kind != ob.kind || oa.owner.kind != ob.owner.kind ||
           oa.owner.index != ob.owner.index || oa.bytes != ob.bytes || oa.slices != ob.slices ||
-          oa.persistent != ob.persistent || oa.part != ob.part || oa.key != ob.key)
+          oa.persistent != ob.persistent || oa.part != ob.part || oa.key != ob.key ||
+          oa.expert_first != ob.expert_first || oa.expert_count != ob.expert_count)
         return false;
     }
     for (size_t i = 0; i < a.steps.size(); ++i) {

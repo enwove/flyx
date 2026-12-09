@@ -746,6 +746,10 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     o.slices = std::max(slices, 1);
     o.persistent = persistent;
     o.part = part;
+    if (kind == ObjectKind::expert_group && prov.expert_begin >= 0 && prov.expert_count > 0) {
+      o.expert_first = uint32_t(prov.expert_begin);
+      o.expert_count = uint32_t(prov.expert_count);
+    }
     const int id = m.add_object(std::move(o));
     prov.object_id = id;
     gen.provenance.push_back(std::move(prov));
@@ -895,6 +899,9 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     const int E = int(exp_leaves.size());
     for (int first = 0, part = 0; first < E; first += expert_group, ++part) {
       const int n = std::min(expert_group, E - first);
+      const int first_expert = exp_leaves[size_t(first)]->expert_index >= 0
+                                   ? exp_leaves[size_t(first)]->expert_index
+                                   : first;
       uint64_t gbytes = 0;
       for (int i = 0; i < n; ++i) gbytes += exp_leaves[size_t(first + i)]->weights[0].bytes;
       const uint64_t packed_off = exp_leaves[size_t(first)]->weights[0].packed_offset;
@@ -902,9 +909,10 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
 
       std::string ename;
       if (n == 1 && expert_group == 1) {
-        ename = "L" + std::to_string(p) + " expert " + std::to_string(first);
+        ename = "L" + std::to_string(p) + " expert " + std::to_string(first_expert);
       } else {
-        ename = "L" + std::to_string(p) + " experts " + std::to_string(first) + "-" + std::to_string(first + n - 1);
+        ename = "L" + std::to_string(p) + " experts " + std::to_string(first_expert) + "-" +
+                std::to_string(first_expert + n - 1);
       }
       ObjectProvenance eprov;
       if (n == 1) {
@@ -918,7 +926,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
         eprov.ancestor_node_ids = moe_anc;
       }
       eprov.physical_layer = p;
-      eprov.expert_begin = first;
+      eprov.expert_begin = first_expert;
       eprov.expert_count = n;
       eprov.packed_group_id = packed_gid;
       eprov.packed_offset = packed_off;
