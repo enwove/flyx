@@ -776,8 +776,12 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
     ls.top_k = m.top_k;
     ls.inter = m.inter;
     ls.has_q8_dense = false;
-    ls.lora_rank = a.lora.rank;
-    ls.moe_lora_rank = m.lora.rank;
+    int a_rank = 0;
+    for (const auto& lr : a.lora) a_rank = std::max(a_rank, lr.rank);
+    int m_rank = 0;
+    for (const auto& lr : m.lora) m_rank = std::max(m_rank, lr.rank);
+    ls.lora_rank = a_rank;
+    ls.moe_lora_rank = m_rank;
   }
   populate_layer_weights(d, &spec.layers);
   const auto layers = pass_layers();
