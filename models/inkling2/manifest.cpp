@@ -192,13 +192,14 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
   }
 
   // ---- per visit: K/V, draft, ShortConv state
-  // K/V is four plane objects per visit (K, V, and with FP8 caches their per-head scales): the backend's
-  // KvRef holds one pointer per plane (backends/cuda/blocks.h KvBuf: k, v, ks, vs are separate planes
-  // indexed by slot), so the manifest declares the planes the kernels address, one object each (part
-  // 0=K, 1=V, 2=K scales, 3=V scales). A position's row across the planes is kvd position bytes per
-  // plane (FP8: 1 B/elem, else binary16) plus, FP8 only, n_kv floats of scale per plane.
+  // K/V is two objects per visit (K with its scales, V with its scales): the backend's KvRef holds
+  // one pointer per plane (backends/cuda/blocks.h KvBuf: k, v, ks, vs are separate planes indexed by
+  // slot), and each object lays its scale plane after all its position slots ([plane slots][scale
+  // slots]), so the walk's per-step ranges and the kernels' slot indexing name the same bytes. A
+  // position's row is kvd bytes per plane (FP8: 1 B/elem, else binary16) plus, FP8 only, n_kv floats
+  // of scale per plane.
   struct KvPlanes {
-    int k = -1, v = -1, ks = -1, vs = -1;
+    int k = -1, v = -1;
   };
   std::vector<KvPlanes> kv(size_t(V) + 0);
   std::vector<int> kv_draft(size_t(V), -1), conv(size_t(V) + 0);
@@ -232,15 +233,9 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
     const int kv_slices = kv_ring[size_t(v)] ? 3 : 1;
     const uint64_t slots_b = u(kv_slots[size_t(v)]);
     kv[size_t(v)].k = add("K/V" + at + " K", ObjectKind::kv_exact, {OwnerKind::visit, v},
-                          slots_b * kv_plane_row[size_t(v)], kv_slices, true, 0);
+                          slots_b * (kv_plane_row[size_t(v)] + kv_scale_row[size_t(v)]), kv_slices, true, 0);
     kv[size_t(v)].v = add("K/V" + at + " V", ObjectKind::kv_exact, {OwnerKind::visit, v},
-                          slots_b * kv_plane_row[size_t(v)], kv_slices, true, 1);
-    if (req.kv_fp8) {
-      kv[size_t(v)].ks = add("K/V" + at + " K scales", ObjectKind::kv_exact, {OwnerKind::visit, v},
-                             slots_b * kv_scale_row[size_t(v)], kv_slices, true, 2);
-      kv[size_t(v)].vs = add("K/V" + at + " V scales", ObjectKind::kv_exact, {OwnerKind::visit, v},
-                             slots_b * kv_scale_row[size_t(v)], kv_slices, true, 3);
-    }
+                          slots_b * (kv_plane_row[size_t(v)] + kv_scale_row[size_t(v)]), kv_slices, true, 1);
     if (req.kv_draft && global) {  // 2-bit codes of K and V, and a 16-bit scale and offset per group of 16 values
       const uint64_t codes = 2 * kvd * 2 / 8, grids = 2 * kvd / 16 * 4;
       kv_draft[size_t(v)] = add("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
@@ -403,28 +398,31 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
         kv_ivs.push_back({0, from, seen - from, wb, written, Access::read_write});
       }
       {
+        // One use per plane segment: the data plane at [slot*row) and (FP8) its scale plane after all
+        // slots, [slots*row + slot*scale_row). The walk unions the segments of one slice into the
+        // contiguous range the executor maps.
         const KvPlanes& pl = kv[size_t(v)];
-        const struct {
-          int object;
-          uint64_t row;
-        } planes[] = {{pl.k, kv_plane_row[size_t(v)]},
-                      {pl.v, kv_plane_row[size_t(v)]},
-                      {pl.ks, kv_scale_row[size_t(v)]},
-                      {pl.vs, kv_scale_row[size_t(v)]}};
-        for (const auto& iv : kv_ivs)
-          for (const auto& plane : planes) {
-            if (plane.object < 0 || iv.len <= 0) continue;
-            StepUse use;
-            use.object = plane.object;
-            use.slice = iv.slice;
-            use.bytes = u(iv.len) * plane.row;
-            use.access = iv.access;
-            use.write_bytes = u(iv.write_len) * plane.row;
-            use.read_in_place_bytes = 0;
-            use.offset = u(iv.slot_begin) * plane.row;
-            use.write_offset = u(iv.write_begin) * plane.row;
-            st.uses.push_back(use);
-          }
+        const uint64_t prow = kv_plane_row[size_t(v)], srow = kv_scale_row[size_t(v)];
+        const uint64_t scale_base = u(kv_slots[size_t(v)]) * prow;
+        for (const auto& iv : kv_ivs) {
+          if (iv.len <= 0) continue;
+          for (int object : {pl.k, pl.v})
+            for (int plane = 0; plane < 2; ++plane) {
+              if (plane == 1 && srow == 0) continue;
+              const uint64_t row = plane == 0 ? prow : srow;
+              const uint64_t base = plane == 0 ? 0 : scale_base;
+              StepUse use;
+              use.object = object;
+              use.slice = iv.slice;
+              use.bytes = u(iv.len) * row;
+              use.access = iv.access;
+              use.write_bytes = u(iv.write_len) * row;
+              use.read_in_place_bytes = 0;
+              use.offset = base + u(iv.slot_begin) * row;
+              use.write_offset = base + u(iv.write_begin) * row;
+              st.uses.push_back(use);
+            }
+        }
       }
       if (kv_draft[size_t(v)] >= 0) {
         const uint64_t draft_row = m.objects[size_t(kv_draft[size_t(v)])].bytes / u(kv_slots[size_t(v)]);

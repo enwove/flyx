@@ -44,26 +44,26 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
   if (k_id < 0) return out;  // not covered by the manifest: the old allocation path serves this visit
   const int v_id = find_plane(m, ObjectClass::kv_exact, visit, 1);
   if (v_id < 0) throw mismatch(table.get(k_id), "a V plane the manifest did not declare");
-  const size_t need = size_t(positions) * plane_row;
+  // Each object is [data plane: slots][scale plane: slots] (scales only when fp8): slots from its
+  // logical bytes, the scale plane right after the data plane.
+  const size_t row_all = plane_row + (fp8 ? scale_row : 0);
   for (int id : {k_id, v_id}) {
     const ObjectRecord& rec = table.get(id);
-    if (rec.va_bytes < need || (ring && rec.logical_bytes != need))
-      throw mismatch(rec, std::to_string(need) + " B per plane" + (ring ? " (ring slots must match exactly)" : ""));
+    if (rec.logical_bytes % row_all != 0)
+      throw mismatch(rec, "a whole number of slots at " + std::to_string(row_all) + " B a slot");
+    const size_t slots = rec.logical_bytes / row_all;
+    const size_t need_end = slots * plane_row + size_t(positions) * (fp8 ? scale_row : 0);
+    if (rec.va_bytes < need_end || (ring && slots != size_t(positions)))
+      throw mismatch(rec, std::to_string(need_end) + " B per plane object" +
+                              (ring ? " (ring slots must match exactly)" : ""));
   }
   out.k = table.get(k_id).device_ptr();
   out.v = table.get(v_id).device_ptr();
   if (fp8) {
-    const int ks_id = find_plane(m, ObjectClass::kv_exact, visit, 2);
-    const int vs_id = find_plane(m, ObjectClass::kv_exact, visit, 3);
-    const size_t sneed = size_t(positions) * scale_row;
-    for (int id : {ks_id, vs_id}) {
-      if (id < 0) throw mismatch(table.get(k_id), "FP8 scale planes the manifest did not declare");
-      const ObjectRecord& rec = table.get(id);
-      if (rec.va_bytes < sneed || (ring && rec.logical_bytes != sneed))
-        throw mismatch(rec, std::to_string(sneed) + " B of scales" + (ring ? " (ring slots must match exactly)" : ""));
-    }
-    out.ks = reinterpret_cast<float*>(table.get(ks_id).device_ptr());
-    out.vs = reinterpret_cast<float*>(table.get(vs_id).device_ptr());
+    const size_t slots_k = table.get(k_id).logical_bytes / row_all;
+    const size_t slots_v = table.get(v_id).logical_bytes / row_all;
+    out.ks = reinterpret_cast<float*>(out.k + slots_k * plane_row);
+    out.vs = reinterpret_cast<float*>(out.v + slots_v * plane_row);
   }
   out.bound = true;
   return out;
@@ -110,11 +110,19 @@ void PagedRuntime::release_direct_kv_holds() {
 
 namespace {
 
-// The table id whose fixed VA is `ptr`, or -1 (an old-allocation pointer matches nothing).
-int find_by_va(const ObjectTable& table, const void* ptr) {
+// The table id whose fixed VA range contains `ptr` (a scale plane sits inside its data plane's
+// object), or -1 (an old-allocation pointer matches nothing). Also yields ptr's offset in the object.
+int find_containing(const ObjectTable& table, const void* ptr, size_t* offset) {
   if (!ptr) return -1;
-  for (size_t i = 0; i < table.size(); ++i)
-    if (table.get(int(i)).device_ptr() == ptr) return int(i);
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  for (size_t i = 0; i < table.size(); ++i) {
+    const ObjectRecord& rec = table.get(int(i));
+    const auto base = reinterpret_cast<uintptr_t>(rec.device_ptr());
+    if (base && addr >= base && addr < base + rec.va_bytes) {
+      *offset = size_t(addr - base);
+      return int(i);
+    }
+  }
   return -1;
 }
 
@@ -135,17 +143,20 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
       size_t need;
     } planes[] = {{kb.k, plane_need}, {kb.v, plane_need}, {kb.ks, scale_need}, {kb.vs, scale_need}};
     for (const auto& plane : planes) {
-      const int tid = find_by_va(table, plane.ptr);
+      size_t off = 0;
+      const int tid = find_containing(table, plane.ptr, &off);
       if (tid < 0 || plane.need == 0) continue;
-      rt.ensure_direct_range(tid, plane.need, stream, /*zero=*/false);
+      rt.ensure_direct_range(tid, off + plane.need, stream, /*zero=*/false);
       any = true;
     }
   }
   for (const ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || !sc.win) continue;
-    const int tid = find_by_va(table, sc.win);
+    size_t off = 0;
+    const int tid = find_containing(table, sc.win, &off);
     if (tid < 0) continue;
-    rt.ensure_direct_range(tid, size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float), stream, /*zero=*/true);
+    rt.ensure_direct_range(tid, off + size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float), stream,
+                           /*zero=*/true);
     any = true;
   }
   return any;
