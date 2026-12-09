@@ -34,6 +34,10 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
 // visit is not covered. Throws on a size disagreement, as above.
 uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes);
 
+// Whether [ptr, ptr+bytes) is currently mapped in its object (a direct hold or a resident pin), so a
+// reset may zero it in place; unmapped ranges are zeroed by the next pass's allocate binding instead.
+bool paged_range_mapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes);
+
 // Map (and hold) the ranges a bound sequence's caches touch, for a pass that runs without a matching
 // published plan (load calibration's scratch sequence: its prefill passes and rounds run directly on
 // the fixed VAs). Ranges grow to the sequence's cache sizes and stay held until the next load_plan

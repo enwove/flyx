@@ -2,6 +2,7 @@
 // Prefill passes and rounds (graphs, the token ring), waiting for the device, rollback, checkpoints and their
 // snapshots in host memory.
 #include "backends/cuda/runtime/checked_size.h"
+#include "backends/cuda/runtime/paged/bind_kv.h"
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
@@ -345,8 +346,12 @@ void reset_state(flyx_seq* s, int anchor) {
   }
   for (auto& sc : s->sconv) {
     // A paged window (class 2) is unmapped outside the executor's steps: its fresh zero comes from the
-    // allocate zeroing at the next pass's first step, not from a memset here.
-    if (!sc.paged) CK(cudaMemsetAsync(sc.win, 0, FLYX_ROUND_SLOTS * sc.w_stride * sizeof(float), s->st));
+    // allocate zeroing at the next pass's first step, not from a memset here — unless it is mapped
+    // right now (a direct hold from calibration, or a decode resident pin), when the reset zeroes it
+    // in place, exactly as the arena window was zeroed.
+    const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+    if (!sc.paged || paged::paged_range_mapped(s->m, reinterpret_cast<uint8_t*>(sc.win), win_bytes))
+      CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
   }
   for (auto& mt : s->meta) mt = {};
   s->rope_delta = 0;

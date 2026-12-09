@@ -22,6 +22,11 @@ using interfaces::StepUse;
 
 constexpr uint64_t kF32 = 4;
 constexpr int kRoundSlots = 3, kMaxRows = 16;  // FLYX_ROUND_SLOTS, FLYX_MAX_ROWS: the rows a ring keeps for rewinds
+// The backend session's rows_cap when its K/V ring is sized at seq allocation (alloc_state in
+// backends/cuda/runtime/state.cpp: sequence_prefill_width(plans, prefill_rows), falling back to 256 rows when no
+// plan is lowered yet — the state at the 32768-row bench load, where window layers measured sink 0, ring_pad 0,
+// ring 1280 for window 1024). Mirrored here so manifest slot offsets match KvRef::slot_of as allocated.
+constexpr int64_t kRingSessionRowsCap = 256;
 constexpr int kPrefillSplits = 8;              // split-K parts of a prompt pass's attention
 constexpr int kFlashStateExtra = 8;            // a flash row's softmax state: head_dim + 8 floats a head
 constexpr uint64_t kGraphBase = 128u << 10, kGraphKernelBytes = 3584;  // runtime/graphs.cpp's prices
@@ -208,10 +213,8 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
   std::vector<bool> kv_ring(size_t(V), false);  // window layer kept as a ring of slots (backend slot_of: p % slots)
   // The backend's ring span (window_ring_slots, backends/cuda/runtime/window_ring.h): the window plus
   // max(FLYX_ROUND_SLOTS*FLYX_MAX_ROWS + wide_rows, rows_cap) in whole 64s, where rows_cap is a fresh
-  // sequence's prefill width (build_seq, backends/cuda/runtime/state.cpp: sequence_prefill_width of
-  // the permanent plans, falling back to 256 rows before any wider plan is lowered). The manifest
-  // mirrors that fallback so the ring it declares is the ring the kernels' slot_of walks.
-  constexpr int64_t kSeqRowsCap = 256;
+  // sequence's prefill width (kRingSessionRowsCap above). The manifest mirrors that fallback so the
+  // ring it declares is the ring the kernels' slot_of walks.
   for (int v = 0; v < V; ++v) {
     const VisitShape& s = L.visits[size_t(v)];
     const bool global = s.window == 0;
@@ -220,9 +223,12 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
     kv_scale_row[size_t(v)] = req.kv_fp8 ? u(s.n_kv) * kF32 : 0;
     if (global) {
       kv_slots[size_t(v)] = kv_cap;
-    } else {  // a ring: the window plus one sequence-width span of rows, in whole 64s
+    } else {  // a ring: the window plus the backend session rows cap its ring is sized with, in whole 64s
+              // (window_ring_slots, fed by kRingSessionRowsCap — NOT this request's sub_rows/pass_rows:
+              // measured at the 32768 load, backend ring 1280 = round64(1024+256), while a sub_rows-fed
+              // span would claim 9216)
       const int64_t span = std::max<int64_t>(int64_t(kRoundSlots) * kMaxRows + std::max(req.round_rows, kMaxRows),
-                                             kSeqRowsCap);
+                                             kRingSessionRowsCap);
       const int64_t ring_slots = (s.window + span + 63) / 64 * 64;
       kv_slots[size_t(v)] = ring_slots < kv_cap ? ring_slots : kv_cap;
       kv_ring[size_t(v)] = ring_slots < kv_cap;  // else a slot a position (KvRef::slot_of with ring 0)

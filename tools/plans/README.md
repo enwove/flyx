@@ -114,29 +114,29 @@ sub-batch is a shape mismatch. `--resource-plan` is accepted as the same flag as
 Measured peaks on the current manifest (Inkling-2-Mini-NVFP4.gguf, walk with detail, context 33280, no
 speculation; `hand_plan_test` prints the same breakdown when `FLYX_HAND_PLAN_MODEL` names the file):
 
-- Ring-2 (one 32768-row batch): peak **12,232,722,176 bytes (11,666.0 MiB)** at step 30
-  (`visit 29 L17 pass 1`). Live there, by kind: workspace 7,917,797,376 bytes (7,551.0 MiB), row_result
+- Ring-2 (one 32768-row batch): peak **10,531,081,984 bytes (10,043.2 MiB)** at step 30
+  (`visit 29 L17 pass 1`). Live there, by kind: workspace 6,214,909,952 bytes (5,927.0 MiB), row_result
   3,019,898,880 (2,880.0 MiB), expert_group 1,146,619,904 (1,093.5 MiB), dense_weights 79,093,504
-  (75.4 MiB), kv_exact 69,206,016 (66.0 MiB), recurrent_state 106,496 (0.1 MiB). By placement: streamed
-  3,400,174,976 bytes, prefetch 914,749,824, workspace 7,917,797,376, resident/lent 0; host-backed
-  objects 23,943,735,296 bytes.
-- Sub-8192 floor (same pass in 8192-row sub-batches): peak **4,874,526,464 bytes (4,648.7 MiB)** at step 191
+  (75.4 MiB), kv_exact 70,320,128 (67.1 MiB), recurrent_state 239,616 (0.2 MiB). By placement: streamed
+  3,401,422,208 bytes, prefetch 914,749,824, workspace 6,214,909,952, resident/lent 0; host-backed
+  objects 18,600,421,376 bytes.
+- Sub-8192 floor (same pass in 8192-row sub-batches): peak **4,499,089,152 bytes (4,290.7 MiB)** at step 191
   (`visit 46 L22 sub-batch 3`).
 
 Window-layer K/V follows the backend layout (`KvRef::slot_of`): position p lives in slot p % ring_slots
-(sink 0) when the ring is smaller than the context cap, else slot = p. A step reads only positions that
-exist before it (global: [0, pos_end); window: [max(0, pos_begin - window + 1), pos_end)) plus its own
-rows, and writes its rows at their positions; a range that wraps the ring is two slot intervals (slices
-0 and 1), never a pretended-contiguous prefix. Visit-0 KV on a fresh 32768-row prompt therefore pulls
-nothing: before the manifest fix the embedding step pulled 136,445,952 bytes of `K/V visit 0 (L0)`
-(2,228,224 bytes of it after the walk's read-after-write split), rows that do not exist yet; after, the
-whole 134,217,728-byte KV range at offset 0 is allocated at the visit step and written back after it.
-
-Visit-0 KV at 32768 rows, before/after the read-after-write fix (embedding step's `pull_for_next`, and the
-visit step's lists): before, the step pulled `K/V visit 0 (L0)` 136,445,952 bytes and `ShortConv visit 0
-(L0)` 106,496 bytes, asking the host for rows produced during visit 0; after, it pulls only the
-2,228,224-byte KV prefix that precedes the run's first write, allocates the remaining 134,217,728 bytes of
-KV and the whole ShortConv object at the visit step, and writes the KV back 134,217,728 bytes after it.
+(sink 0, no ring pad) when the ring is smaller than the context cap, else slot = p. The ring is the
+window plus one fresh sequence's row span (256 rows, the backend's `window_ring_slots` at sequence
+creation), in whole 64s — 1280 slots at window 1024 — not the prompt's sub-batch width. A step reads
+only positions that exist before it (global: [0, pos_end); window:
+[max(0, pos_begin - window + 1), pos_end)) plus its own rows, and writes its rows at their positions; a
+range that wraps the ring is two slot intervals (slices 0 and 1), and a range covering the whole ring
+is one whole-ring interval, never a pretended-contiguous prefix. Each visit's K and V are objects of
+their own with their FP8 scale planes laid after all their data slots. Visit-0 KV on a fresh 32768-row
+prompt therefore pulls nothing: the step writes more rows than the ring holds, so the whole ring
+(1,351,680 bytes per K/V object at FP8) is allocated at the visit step and written back whole after it,
+and the whole ShortConv window (239,616 bytes: 3 slots of conv-1 rows) with it. (Before the manifest
+followed `slot_of` at all, the embedding step pulled 136,445,952 bytes of visit 0's KV — rows that do
+not exist yet.)
 
 ## Tests
 

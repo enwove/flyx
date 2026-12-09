@@ -106,6 +106,7 @@ void PagedRuntime::release_direct_kv_holds() {
   }
   direct_holds_.clear();
   direct_held_end_.clear();
+  direct_seq_ = nullptr;
 }
 
 namespace {
@@ -128,10 +129,21 @@ int find_containing(const ObjectTable& table, const void* ptr, size_t* offset) {
 
 }  // namespace
 
+bool paged_range_mapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes) {
+  if (!m || !m->paged || !ptr || bytes == 0) return false;
+  size_t off = 0;
+  const int tid = find_containing(m->paged->objects(), ptr, &off);
+  return tid >= 0 && m->paged->objects().get(tid).device_range_mapped(off, bytes);
+}
+
 bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream) {
   if (!m || !m->paged || !s) return false;
   PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
+  // Holds outlive the sequence that acquired them (load calibration's scratch sequence frees its seq
+  // while the holds persist until the next load_plan). A different sequence's first direct pass must
+  // not read the previous sequence's ShortConv history: zero the recurrent windows on a change.
+  const bool seq_changed = rt.direct_seq() != s;
   bool any = false;
   for (const KvBuf& kb : s->kv) {
     const int64_t positions = kb.ring > 0 ? kb.ring : s->cap;
@@ -155,10 +167,12 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
     size_t off = 0;
     const int tid = find_containing(table, sc.win, &off);
     if (tid < 0) continue;
-    rt.ensure_direct_range(tid, off + size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float), stream,
-                           /*zero=*/true);
+    const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+    rt.ensure_direct_range(tid, off + win_bytes, stream, /*zero=*/true);
+    if (seq_changed && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
     any = true;
   }
+  if (any) rt.set_direct_seq(s);
   return any;
 }
 
