@@ -410,10 +410,23 @@ bool build_hand_plan_walk(const HandPlan& plan, const ResourceManifest& manifest
       return fail(err, "hand plan leaves graph object '" + o.name + "' (id " + std::to_string(o.id) + ") " +
                            keep_name(wp.keep[size_t(o.id)]) +
                            ", but a CUDA graph exists only on the device: a rule must keep it resident");
+    if (wp.keep[size_t(o.id)] == Keep::host_read && !wp.host_pageable.empty() && wp.host_pageable[size_t(o.id)] != 0)
+      return fail(err, "hand plan places '" + o.name + "' (id " + std::to_string(o.id) +
+                           ") at host_read with host=pageable, but host_read requires pinned, GPU-accessible memory");
   }
 
   *out = std::move(wp);
   return true;
+}
+
+void apply_pinned_object_keys(const ResourceManifest& manifest, const std::unordered_set<uint64_t>& pinned_keys,
+                              WalkPlan* wp) {
+  if (!wp || wp->host_pageable.empty() || pinned_keys.empty()) return;
+  for (const auto& o : manifest.objects) {
+    if (size_t(o.id) >= wp->host_pageable.size()) continue;
+    const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+    if (pinned_keys.count(k) > 0) wp->host_pageable[size_t(o.id)] = 0;
+  }
 }
 
 ManifestRequest hand_plan_request(const HandPlan& plan, const ManifestRequest& base) {
@@ -445,7 +458,8 @@ bool check_hand_plan_shape(const HandPlan& plan, const ManifestRequest& actual, 
 }
 
 bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
-                         uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes) {
+                         uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes,
+                         uint64_t legacy_freed_host_bytes) {
   if (!wr.valid)
     return fail(err, std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest"));
   // Fit against what the physical VRAM pool actually holds (granule-rounded resident + lent + pre-mapped
@@ -465,10 +479,24 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +
                          fmt_bytes(wr.host_peak_bytes) + ", budget " + fmt_bytes(pinned_budget_bytes) +
                          ", shortfall " + fmt_bytes(wr.host_peak_bytes - pinned_budget_bytes));
-  if (ram_budget_bytes > 0 && wr.pageable_bytes > ram_budget_bytes)
-    return fail(err, "hand plan does not fit available RAM for its pageable host copies: pageable bytes " +
-                         fmt_bytes(wr.pageable_bytes) + ", available " + fmt_bytes(ram_budget_bytes) +
-                         ", shortfall " + fmt_bytes(wr.pageable_bytes - ram_budget_bytes));
+  // Net private pageable RAM fit:
+  // `ram_budget_bytes` (`os::system_memory().available`) is observed after backend open(), so it already excludes
+  // `legacy_freed_host_bytes` held by legacy LayerRing / MappedExperts weight caches. Paged migration frees those
+  // legacy host buffers layer-by-layer as it fills the paged slabs (peak = final + 1 layer), so the net new
+  // private RAM that migration adds beyond what open() already holds is:
+  //   net_private_bytes = max(0, wr.private_pageable_bytes - legacy_freed_host_bytes).
+  // (Equivalently: wr.private_pageable_bytes <= ram_budget_bytes + legacy_freed_host_bytes; standalone callers
+  // after migration or without legacy caches pass legacy_freed_host_bytes = 0.)
+  if (ram_budget_bytes > 0) {
+    const uint64_t credited = std::min(wr.private_pageable_bytes, legacy_freed_host_bytes);
+    const uint64_t net_private_bytes = wr.private_pageable_bytes - credited;
+    if (net_private_bytes > ram_budget_bytes)
+      return fail(err, "hand plan does not fit available RAM for its private pageable host copies: final private " +
+                           fmt_bytes(wr.private_pageable_bytes) + ", legacy freed " +
+                           fmt_bytes(legacy_freed_host_bytes) + ", net need " + fmt_bytes(net_private_bytes) +
+                           ", available " + fmt_bytes(ram_budget_bytes) + ", shortfall " +
+                           fmt_bytes(net_private_bytes - ram_budget_bytes));
+  }
   return true;
 }
 

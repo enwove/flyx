@@ -1037,6 +1037,9 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
+  // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
+  std::atomic<size_t> pinned_weight_bytes{0};
+  std::atomic<size_t> pageable_weight_bytes{0};
   ~ModelAllocations() {
     for (const auto& entry : allocs) cudaFree(entry.first);
     for (void* p : host_allocs) cudaFreeHost(p);

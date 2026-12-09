@@ -220,6 +220,8 @@ public:
                           uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const;
   // Release optional host caches on resident WeightPages chunks (reclaiming pinned RAM before paged migration).
   void release_resident_host_caches(flyx_bmodel* model);
+  // Legacy host weight bytes currently held across MappedExperts planes that migration will free.
+  size_t paged_migratable_host_bytes() const;
   // Release all WeightPages / DevicePieces backing the planes of `pair` (and clear its PromptPlane views).
   void release_layer_planes(flyx_bmodel* model, const MappedExpertPair& pair);
   // Release the fixed prefill staging ring (`prefill_backing_` + `prefill_ring_`).

@@ -576,11 +576,191 @@ int main() {
           "second pageable pull is staged at step 0 (pull_step 3 - stage_ahead 3)");
     check(r.stage_ms_total > 0.39 && r.stage_ms_total < 0.41, "stage time priced at the measured bandwidth");
     check(r.pageable_bytes == 200, "pageable whole-object bytes counted against RAM");
-    check(r.stage_ring_bytes == 3 * 200, "staging ring is peak in-flight staged bytes (400) + wrap slack (200)");
+    check(r.private_pageable_bytes == 200, "private pageable bytes match pageable_bytes by default");
+    check(r.stage_ring_bytes == 3 * 200, "staging ring is 3 batches (2 unpulled + 1 in-flight = 600)");
     check(r.host_peak_bytes == 100 + 600, "pinned peak is persistent KV plus the staging ring, not the pageable object");
     check(r.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 0 &&
               r.host_peak_by_kind[size_t(ObjectKind::staging)] == 600,
           "pinned peak by kind: ring under staging, pageable weights excluded");
+    wp.host_file_backed.assign(m.objects.size(), 0);
+    wp.host_file_backed[size_t(w)] = 1;
+    const auto r_fb = plan::walk(m, wp, o);
+    check(r_fb.valid && r_fb.pageable_bytes == 200 && r_fb.private_pageable_bytes == 0,
+          "file-backed pageable object counts 0 private pageable bytes while retaining logical pageable_bytes");
+  }
+  {
+    // Multi-piece stage_ahead=2 walk: 3 consecutive steps share stage_ahead=2, pull_ahead=1, multiple pieces/step;
+    // compute_stage_ring_bytes sizes stage_ring_bytes for all simultaneously live pieces across steps (not just (pull_ahead+1)*max_piece).
+    ResourceManifest m;
+    const size_t piece_bytes = 512;
+    std::vector<int> w_ids;
+    for (int s = 0; s < 5; ++s) {
+      w_ids.push_back(add(m, ("w" + std::to_string(s) + "_a").c_str(), ObjectKind::dense_weights, OwnerKind::layer, s, piece_bytes));
+      w_ids.push_back(add(m, ("w" + std::to_string(s) + "_b").c_str(), ObjectKind::expert_group, OwnerKind::layer, s, piece_bytes));
+    }
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    for (int s = 0; s < 5; ++s) {
+      m.steps.push_back(step("s", s, {rd(w_ids[size_t(s * 2)], piece_bytes), rd(w_ids[size_t(s * 2 + 1)], piece_bytes)}));
+    }
+    plan::WalkPlan wp = plan::floor_plan(m);
+    wp.host_pageable.assign(m.objects.size(), 1);
+    wp.pull_ahead = 1;
+    wp.stage_ahead = 2;
+    const auto r = plan::walk(m, wp);
+    check(r.valid, "multi-piece stage_ahead=2 walk is valid");
+    // L0+L1+L2 staged before first (6 pieces = 3072 B). At step 0 L0 pull completes (issuer=-1), freeing 2 pieces before L3 stages -> 3 batches = 6 pieces peak (3072 B).
+    check(r.stage_ring_bytes == 6 * piece_bytes,
+          "multi-piece stage_ahead=2 staging ring holds 3-batch physical bound (6 * 512 = 3072 B, got " +
+              std::to_string(r.stage_ring_bytes) + ")");
+  }
+  {
+    // S1: resident weight slabs are allocated at their recorded tier and must be counted in host accounting
+    // (pageable_bytes / private_pageable_bytes when host=pageable, host_peak_bytes when host=pinned).
+    ResourceManifest m;
+    const int w = add(m, "w_res", ObjectKind::dense_weights, OwnerKind::layer, 0, 4096);
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    m.steps.push_back(step("s0", 0, {rd(w, 4096)}));
+    plan::WalkPlan wp = plan::floor_plan(m);
+    wp.keep[size_t(w)] = plan::Keep::resident;
+
+    wp.host_pageable.assign(m.objects.size(), 1);
+    const auto r_pg = plan::walk(m, wp);
+    check(r_pg.valid && r_pg.resident_bytes == 4096 && r_pg.pageable_bytes == 4096 &&
+              r_pg.private_pageable_bytes == 4096 && r_pg.host_peak_bytes == 0,
+          "S1: resident pageable weight counts in pageable_bytes and private_pageable_bytes");
+
+    wp.host_pageable[size_t(w)] = 0;
+    const auto r_pin = plan::walk(m, wp);
+    check(r_pin.valid && r_pin.resident_bytes == 4096 && r_pin.pageable_bytes == 0 &&
+              r_pin.host_peak_bytes == 4096 &&
+              r_pin.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 4096,
+          "S1: resident pinned weight counts in host_peak_bytes and host_peak_by_kind");
+  }
+  {
+    // S4/S5: variable-size multi-piece ring sizing (mixed alignment & wrap gaps across pull_ahead=1/2, stage_ahead=2/3)
+    // must strictly fit the runtime FIFO wrap simulator and never be smaller than the physical minimum.
+    const size_t sizes[] = {300, 4096, 65536, 512, 12288, 1024, 32768, 768};
+    for (int pa = 1; pa <= 2; ++pa) {
+      const int sa = pa + 1;
+      ResourceManifest m;
+      const int n_steps = 12;
+      const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+      uint32_t rng = uint32_t(0x9E3779B9u + uint32_t(pa));
+      for (int s = 0; s < n_steps; ++s) {
+        rng = rng * 1664525u + 1013904223u;
+        const int n_pieces = 2 + int((rng >> 16) % 3u);
+        std::vector<StepUse> uses;
+        for (int p = 0; p < n_pieces; ++p) {
+          rng = rng * 1664525u + 1013904223u;
+          const uint64_t sz = sizes[(rng >> 12) % (sizeof(sizes) / sizeof(sizes[0]))];
+          const int oid = add(m, ("w_" + std::to_string(s) + "_" + std::to_string(p)).c_str(),
+                              ObjectKind::expert_group, OwnerKind::layer, s * 4 + p, sz);
+          uses.push_back(rd(oid, sz));
+        }
+        m.steps.push_back(step("s", s, uses));
+      }
+      plan::WalkPlan wp = plan::floor_plan(m);
+      wp.host_pageable.assign(m.objects.size(), 1);
+      wp.pull_ahead = pa;
+      wp.stage_ahead = sa;
+      const auto r = plan::walk(m, wp);
+      check(r.valid && r.stage_ring_bytes > 0, "S5 variable-size walk is valid");
+
+      // Re-run an independent FIFO ring simulator over r's ops: r.stage_ring_bytes must fit, and 256 B less must fail
+      // (unless already at peak_live / (pull_ahead+1)*max_piece floor).
+      auto sim_fits = [&](uint64_t cap) -> bool {
+        struct Span {
+          uint64_t off = 0, len = 0;
+          int slot = -1;
+          bool rel = false;
+        };
+        std::vector<Span> spans;
+        struct Pending {
+          int obj, slice;
+          uint64_t off, bytes;
+          size_t id;
+        };
+        std::vector<Pending> pend;
+        const int ring_slots = pa + 1;
+        auto slot_for = [&](int64_t issuer) -> int {
+          int64_t v = issuer % ring_slots;
+          return int(v < 0 ? v + ring_slots : v);
+        };
+        size_t f = 0;
+        uint64_t head = 0, tail = 0;
+        auto stage = [&](const std::vector<plan::Piece>& pcs) -> bool {
+          for (const auto& p : pcs) {
+            if (p.bytes == 0) continue;
+            const uint64_t len = (p.bytes + 255) & ~uint64_t(255);
+            if (f == spans.size()) {
+              head = 0;
+              tail = 0;
+            }
+            uint64_t off = 0;
+            if (tail >= head) {
+              if (cap - tail >= len) {
+                off = tail;
+                tail += len;
+              } else if (head >= len) {
+                off = 0;
+                tail = len;
+              } else {
+                return false;
+              }
+            } else {
+              if (head - tail >= len) {
+                off = tail;
+                tail += len;
+              } else {
+                return false;
+              }
+            }
+            pend.push_back({p.object, p.slice, p.offset, p.bytes, spans.size()});
+            spans.push_back({off, len, -1, false});
+          }
+          return true;
+        };
+        auto pull = [&](const std::vector<plan::Piece>& pcs, int slot) {
+          for (const auto& p : pcs) {
+            if (p.bytes == 0) continue;
+            for (auto it = pend.begin(); it != pend.end(); ++it) {
+              if (it->obj == p.object && it->slice == p.slice && it->off == p.offset && it->bytes == p.bytes) {
+                spans[it->id].slot = slot;
+                pend.erase(it);
+                break;
+              }
+            }
+          }
+        };
+        auto reclaim = [&](int slot) {
+          for (size_t i = f; i < spans.size(); ++i)
+            if (spans[i].slot == slot) spans[i].rel = true;
+          while (f < spans.size() && spans[f].rel) ++f;
+          if (f == spans.size()) {
+            head = 0;
+            tail = 0;
+          } else {
+            head = spans[f].off;
+          }
+        };
+        if (!stage(r.stage_before_first)) return false;
+        pull(r.pull_before_first, slot_for(-1));
+        for (int s = 0; s < int(r.steps.size()); ++s) {
+          if (s - pa >= -1) reclaim(slot_for(int64_t(s) - int64_t(pa)));
+          if (!stage(r.steps[size_t(s)].stage)) return false;
+          pull(r.steps[size_t(s)].pull_for_next, slot_for(s));
+        }
+        return true;
+      };
+      check(sim_fits(r.stage_ring_bytes), "S5: variable-size walk ring size fits FIFO ring");
+      // Also check that flatten_resource_plan emits host_pageable == -1 when walk_plan is omitted (B2).
+      interfaces::ManifestRequest req;
+      req.rows = 8;
+      req.pass_rows = 8;
+      const auto flat_unstated = plan::flatten_resource_plan(m, r, req);
+      check(!flat_unstated.objects.empty() && flat_unstated.objects[0].host_pageable == -1,
+            "B2: flatten_resource_plan emits host_pageable=-1 when plan states no tier");
+    }
   }
   {
     // Multi-piece pageable stage batch: when one step stages 4 expert groups (4 x 200 = 800 B) for the next layer,

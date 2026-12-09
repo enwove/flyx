@@ -407,7 +407,17 @@ void test_subtree_placement_and_host_compute() {
   check(wr.valid, "walk() accepts host_compute split manifest");
   check(wr.h2d_total == 0 && wr.host_read_total == 0,
         "walk() pulls 0 bytes and bills 0 GPU PCIe host_read bytes for host_compute cold experts");
-  check(wr.host_bytes_ever_needed == 5ull * 12000, "walk() still accounts for host RAM of the 5x12 host_compute experts");
+  uint64_t expected_weight_host = 0;
+  for (const auto& o : dec_gen.manifest.objects) {
+    if (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
+        o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
+        o.kind == ObjectKind::drafter_weights) {
+      expected_weight_host += o.bytes;
+    }
+  }
+  // S1: bind_weights allocates host slabs for resident weights as well as host_compute cold experts.
+  check(wr.host_bytes_ever_needed == expected_weight_host && wr.host_bytes_ever_needed >= 5ull * 12000,
+        "walk() accounts for host RAM of both host_compute experts and resident weights");
 }
 
 // Structured diff summary between manifest.cpp (ref) and tree Mode A (got).

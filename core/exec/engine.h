@@ -13,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
@@ -1546,6 +1547,7 @@ class Engine {
   uint32_t resource_active_classes_mask_ = ~0u;
   uint64_t pre_load_ram_available_ = 0;  // os::system_memory().available captured before legacy host weights load
   std::optional<plan::HandPlan> hand_plan_;
+  std::unordered_set<uint64_t> session_pinned_keys_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;
