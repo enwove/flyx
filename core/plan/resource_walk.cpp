@@ -234,7 +234,11 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
     std::vector<uint64_t> run_begin(runs.size(), 0), run_bytes(runs.size(), 0);
     std::vector<uint64_t> run_w_begin(runs.size(), 0), run_w_bytes(runs.size(), 0);
-    std::vector<bool> run_pulls(runs.size(), false), run_writes(runs.size(), false);
+    std::vector<bool> run_writes(runs.size(), false);
+    // The first write of each run, in step order: bytes of the read union before it are the only bytes a first
+    // (or write-less) run may legitimately pull, because the rest is produced on the device during the run
+    // (growing KV, ShortConv state).  Absent: no write in the run, so the whole read union precedes any write.
+    std::vector<std::optional<uint64_t>> run_first_write_begin(runs.size());
     for (size_t k = 0; k < runs.size(); ++k) {
       uint64_t rb = 0, re = 0;
       bool has_r = false;
@@ -252,6 +256,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
           }
         }
         if (uses[i].has_write) {
+          if (!run_first_write_begin[k].has_value()) run_first_write_begin[k] = uses[i].write_begin;
           if (!has_w) {
             wb = uses[i].write_begin;
             we = uses[i].write_end;
@@ -267,42 +272,96 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       run_writes[k] = has_w;
       run_w_begin[k] = wb;
       run_w_bytes[k] = has_w ? (we - wb) : 0;
-      run_pulls[k] = reads(uses[runs[k].first_use].access);
     }
+    // Host-valid byte ranges of this piece, carried across its runs: what earlier runs pulled plus what they
+    // wrote back.  A run pulls only (its read union intersected with host-valid-before plus the pre-first-write
+    // prefix) and allocates the rest of the union at its first step with no H2D, releasing each interval it
+    // mapped so per-granule refcounts balance at granule boundaries between a pull and an allocate interval.
+    using Interval = std::pair<uint64_t, uint64_t>;  // [begin, end)
+    const auto merge_into = [](std::vector<Interval>& xs, uint64_t begin, uint64_t end) {
+      if (begin >= end) return;
+      xs.push_back({begin, end});
+      std::sort(xs.begin(), xs.end());
+      std::vector<Interval> merged;
+      for (const Interval& x : xs) {
+        if (!merged.empty() && x.first <= merged.back().second)
+          merged.back().second = std::max(merged.back().second, x.second);
+        else
+          merged.push_back(x);
+      }
+      xs = std::move(merged);
+    };
+    std::vector<Interval> host_valid;
     for (size_t k = 0; k < runs.size(); ++k) {
       const Run& run = runs[k];
       const uint64_t bytes = run_bytes[k];
       const uint64_t off = run_begin[k];
       add(streamed, run.a, run.b, bytes);
       for (int s = run.a; s <= run.b; ++s) item(s, key.first, key.second, Keep::streamed, false, bytes);
-      if (run_pulls[k]) {
-        needs_host[size_t(key.first)] = 1;
-        r.steps[size_t(run.a)].h2d_before += bytes;
-        r.h2d_total += bytes;
-        const int pull_step = run.a - plan.pull_ahead;
-        if (pull_step < 0) {
-          r.pull_before_first.push_back({key.first, key.second, bytes, off});
-          if (run.a > 0) {
-            add(prefetch, 0, run.a - 1, bytes);
-            for (int ps = 0; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, bytes);
-          }
-        } else {
-          r.steps[size_t(pull_step)].pull_for_next.push_back({key.first, key.second, bytes, off});
-          add(prefetch, pull_step, run.a - 1, bytes);
-          for (int ps = pull_step; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, bytes);
+
+      std::vector<Interval> pull_intervals, allocate_intervals;
+      if (bytes > 0) {
+        const uint64_t re = off + bytes;
+        std::vector<Interval> candidate;
+        for (const Interval& v : host_valid) {
+          const uint64_t b = std::max(v.first, off), e = std::min(v.second, re);
+          if (b < e) candidate.push_back({b, e});
         }
-      } else {
-        // Write-only piece: mapped on device at run.a without H2D.
-        r.steps[size_t(run.a)].allocate.push_back({key.first, key.second, bytes, off});
+        const uint64_t prefix_end = run_first_write_begin[k].has_value()
+                                        ? std::min(*run_first_write_begin[k], re)
+                                        : re;
+        merge_into(candidate, off, prefix_end);
+        uint64_t at = off;
+        for (const Interval& p : candidate) {
+          if (p.first > at) allocate_intervals.push_back({at, p.first});
+          pull_intervals.push_back(p);
+          at = std::max(at, p.second);
+        }
+        if (at < re) allocate_intervals.push_back({at, re});
       }
-      r.steps[size_t(run.b)].release.push_back({key.first, key.second, bytes, off});
+
+      uint64_t pull_bytes = 0;
+      for (const Interval& p : pull_intervals) pull_bytes += p.second - p.first;
+      if (pull_bytes > 0) {
+        needs_host[size_t(key.first)] = 1;
+        r.steps[size_t(run.a)].h2d_before += pull_bytes;
+        r.h2d_total += pull_bytes;
+        const int pull_step = run.a - plan.pull_ahead;
+        for (const Interval& p : pull_intervals) {
+          const uint64_t plen = p.second - p.first;
+          if (pull_step < 0) {
+            r.pull_before_first.push_back({key.first, key.second, plen, p.first});
+            if (run.a > 0) {
+              add(prefetch, 0, run.a - 1, plen);
+              for (int ps = 0; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, plen);
+            }
+          } else {
+            r.steps[size_t(pull_step)].pull_for_next.push_back({key.first, key.second, plen, p.first});
+            add(prefetch, pull_step, run.a - 1, plen);
+            for (int ps = pull_step; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, plen);
+          }
+        }
+      }
+      for (const Interval& a : allocate_intervals)
+        r.steps[size_t(run.a)].allocate.push_back({key.first, key.second, a.second - a.first, a.first});
+      if (!pull_intervals.empty() || !allocate_intervals.empty()) {
+        for (const Interval& p : pull_intervals)
+          r.steps[size_t(run.b)].release.push_back({key.first, key.second, p.second - p.first, p.first});
+        for (const Interval& a : allocate_intervals)
+          r.steps[size_t(run.b)].release.push_back({key.first, key.second, a.second - a.first, a.first});
+      } else {
+        r.steps[size_t(run.b)].release.push_back({key.first, key.second, bytes, off});
+      }
       const bool later = k + 1 < runs.size();
-      if (run_writes[k] && (o.persistent || later)) {
+      const bool writes_back = run_writes[k] && (o.persistent || later);
+      if (writes_back) {
         needs_host[size_t(key.first)] = 1;
         r.steps[size_t(run.b)].d2h_after += run_w_bytes[k];
         r.d2h_total += run_w_bytes[k];
         r.steps[size_t(run.b)].write_back.push_back({key.first, key.second, run_w_bytes[k], run_w_begin[k]});
       }
+      for (const Interval& p : pull_intervals) merge_into(host_valid, p.first, p.second);
+      if (writes_back) merge_into(host_valid, run_w_begin[k], run_w_begin[k] + run_w_bytes[k]);
     }
     // the gaps between uses, priced both ways, from the raw use sequence
     for (size_t i = 0; i + 1 < uses.size(); ++i) {

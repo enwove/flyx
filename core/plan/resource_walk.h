@@ -7,8 +7,11 @@
 //
 // A piece is (object, slice): what one use touches.  Placements:
 //   resident   on the card for the whole walk, the object's bytes once.
-//   streamed   in host memory; a run of consecutive steps that use the piece pulls it in (copied during the step
-//              before), and releases it after the run; a run that wrote it writes it back first (D2H).
+//   streamed   in host memory; a run of consecutive steps that use the piece pulls in only the part of its read
+//              union that was host-valid before the run (written back by an earlier run, or read before the run's
+//              first write) and allocates the rest on the device at the run's first step with no H2D — growing
+//              KV and ShortConv state are produced during the run, so no host copy of them can exist at its start.
+//              The run releases every interval it mapped; a run that wrote the piece writes it back first (D2H).
 //   lent       on the card from its first use to its last, no PCIe: lent from the pool between layers.
 //   host_read  never on the card; each use reads its bytes in place over PCIe.
 // A streamed piece used again later is released and pulled again (`hold_between_uses` 0) or held (1): the walk
