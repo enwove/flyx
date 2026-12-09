@@ -8,7 +8,7 @@
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
-#include "backends/cuda/runtime/paged/bind_rows.h"
+#include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "ops/vision/ref.h"
@@ -647,10 +647,12 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   bool skipped_any = false;
   auto* bm = const_cast<flyx_bmodel*>(s->m);
   paged::PagedPassScope paged_pass(bm, cur.v.L.st, ps.rows, 0, /*layer_major=*/false, !ps.round, ps.p->temporary, s);
+  PagedRowPassScope row_scope(bm, &paged_pass);
   const int zero_first = 0;
   const int single_rows = ps.rows;
-  paged_pass.attach_row_states(&res_state, &zero_first, &single_rows, 1);
+  row_scope.attach(&res_state, &zero_first, &single_rows, 1);
   int visit_idx = 0;
+  bool in_paired_visit = false;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -698,29 +700,33 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         };
         if (nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<EmbedBlock>(*blk)) {
           paged_pass.begin_step(FLYX_RES_STEP_EMBED, -1, 0, need_ws);
-          paged_pass.bind_row_step(FLYX_RES_STEP_EMBED, -1, 0, /*need_loop=*/false, &cur);
+          row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, 0, /*need_loop=*/false, &cur);
           opened_step = !next_is_tap(i);
         } else if (kind == WorkspaceOpKind::rel_attn) {
           paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, 0, need_ws);
-          paged_pass.bind_row_step(FLYX_RES_STEP_LAYER, visit_idx, 0, has_loop, &cur);
+          row_scope.bind_step(FLYX_RES_STEP_LAYER, visit_idx, 0, has_loop, &cur);
+          in_paired_visit = paired_moe;
           opened_step = !paired_moe && !next_is_tap(i);  // when paired with MoeBlock, end_step runs after MoeBlock(+taps)
-        } else if (kind == WorkspaceOpKind::moe && paged_pass.active_step_index() >= 0) {
+          if (!paired_moe) ++visit_idx;
+        } else if (kind == WorkspaceOpKind::moe && (paged_pass.active_step_index() >= 0 || in_paired_visit)) {
           // Second half of paired (RelAttn, Moe) visit: keep the active step open through any trailing TAP.
-          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+          if (!paged_pass.plan_active()) paged_pass.map_workspace_only(need_ws);
+          in_paired_visit = false;
           opened_step = !next_is_tap(i);
           ++visit_idx;
         } else if (kind == WorkspaceOpKind::res_mix) {
           paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, 0, need_ws);
-          paged_pass.bind_row_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &cur);
+          row_scope.bind_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &cur);
           opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
         } else if (kind == WorkspaceOpKind::tap && paged_pass.active_step_index() >= 0) {
-          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
-        } else if (kind == WorkspaceOpKind::head && paged_pass.active_step_index() >= 0) {
-          // The head op carves past the res_mix need that opened this step (scratch + h): grow the mapping to the
-          // head extent before bind_op carves into it (map_workspace_only maps at least need_ws when smaller).
+        } else if (kind == WorkspaceOpKind::head && (paged_pass.active_step_index() >= 0 || row_scope.rows_active())) {
+          // The head op carves past the res_mix need that opened this step (scratch + h): verify arena workspace
+          // or grow fixed-VA mapping before bind_op carves into it.
           paged_pass.map_workspace_only(need_ws);
-          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           opened_step = true;
         } else if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
           paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, need_ws);
@@ -730,7 +736,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         }
         paged_pass.bind_op(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, &cur);
       } else {
-        if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+        if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
         if (nd.kind == FLYX_NODE_TAP && paged_pass.active_step_index() >= 0) {
           const bool more_tap = i + 1 < end && !skipped(i + 1) && ps.p->nodes[i + 1].kind == FLYX_NODE_TAP;
           size_t k = i + 1;
@@ -814,6 +820,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     if (opened_step) {
       flush_pending_post_conv(cur, false);
       paged_pass.end_step();
+      row_scope.on_step_end(0);
+    } else if (nd.kind == FLYX_NODE_LOOP_NEXT) {
+      row_scope.on_step_end(0);
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
@@ -980,7 +989,8 @@ void forward_layer_major(const Pass& ps) {
   const bool aligned_slices = (subs <= 1) || (pos0 % lm.alignment == 0);
   paged::PagedPassScope paged_pass(bm, st, ps.rows, lm.sub_rows, /*layer_major=*/true, /*active=*/true,
                                    ps.p->temporary, s, aligned_slices);
-  paged_pass.attach_row_states(res.data(), first.data(), sub_rows_vec.data(), subs);
+  PagedRowPassScope row_scope(bm, &paged_pass);
+  row_scope.attach(res.data(), first.data(), sub_rows_vec.data(), subs);
   int visit_idx = 0;
   for (size_t i = 0; i < nodes; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
@@ -1008,25 +1018,26 @@ void forward_layer_major(const Pass& ps) {
           const size_t ws_moe = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false,
                                                         moe_next->loop_rank > 0, moe_next->n_experts, nullptr, nullptr);
           paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, j, std::max(ws_attn, ws_moe));
-          paged_pass.bind_row_step(FLYX_RES_STEP_LAYER, visit_idx, j, rel_blk->loop_rank > 0, &cur);
+          row_scope.bind_step(FLYX_RES_STEP_LAYER, visit_idx, j, rel_blk->loop_rank > 0, &cur);
           paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::rel_attn, rel_blk->window == 0,
                              rel_blk->loop_rank > 0, 0, &cur);
           if (audit::on()) audit::step("attn", nd.block, cur.rows);
           ps.p->impl[i]->fn(cur, nd, blk);
           if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
-          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false, moe_next->loop_rank > 0,
                              moe_next->n_experts, &cur);
           if (audit::on()) audit::step("moe", nd_moe.block, cur.rows);
           ps.p->impl[i + 1]->fn(cur, nd_moe, blk_moe);
           for (size_t ti = i + 2; ti < tap_end; ++ti) {
-            if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+            if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
             paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
             if (audit::on()) audit::step("tap", ps.p->nodes[ti].block, cur.rows);
             ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
           }
           flush_pending_post_conv(cur, false);
           paged_pass.end_step();
+          row_scope.on_step_end(j);
         }
       };
       if (s->m->offload && s->m->offload->wraps_node(size_t(nd.block))) {
@@ -1086,15 +1097,15 @@ void forward_layer_major(const Pass& ps) {
               carve_prefill_workspace(m, cur_op_r, ps.rows, ws_kind, ws_global, ws_loop, ws_moe_e, nullptr, nullptr);
           if (is_embed) {
             paged_pass.begin_step(FLYX_RES_STEP_EMBED, -1, j, need_ws);
-            paged_pass.bind_row_step(FLYX_RES_STEP_EMBED, -1, j, /*need_loop=*/false, &cur);
+            row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, j, /*need_loop=*/false, &cur);
             close_step = true;
           } else if (is_res_mix) {
             paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, j, need_ws);
-            paged_pass.bind_row_step(FLYX_RES_STEP_HEAD, -1, j, /*need_loop=*/false, &cur);
+            row_scope.bind_step(FLYX_RES_STEP_HEAD, -1, j, /*need_loop=*/false, &cur);
             close_step = !(head_follows_mix && j + 1 == subs);
-          } else if (is_head && paged_pass.active_step_index() >= 0) {
+          } else if (is_head && (paged_pass.active_step_index() >= 0 || row_scope.rows_active())) {
             paged_pass.map_workspace_only(need_ws);
-            if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+            if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
             close_step = true;
           } else if (is_dspark_ctx) {
             paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, j, need_ws);
@@ -1103,7 +1114,7 @@ void forward_layer_major(const Pass& ps) {
             paged_pass.map_workspace_only(need_ws);
           }
           paged_pass.bind_op(m, cur_op_r, ps.rows, ws_kind, ws_global, ws_loop, ws_moe_e, &cur);
-        } else if (paged_pass.rows_active()) {
+        } else if (row_scope.rows_active()) {
           cur.v.b.x = cur.res->x_cur;
         }
         if (!takes_pending) flush_pending_post_conv(cur, true);
@@ -1111,7 +1122,7 @@ void forward_layer_major(const Pass& ps) {
           if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         ps.p->impl[i]->fn(cur, nd, blk);
         for (size_t ti = i + 1; ti < trailing_tap_end; ++ti) {
-          if (paged_pass.rows_active()) cur.v.b.x = cur.res->x_cur;
+          if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
           if (audit::on()) audit::step("tap", ps.p->nodes[ti].block, cur.rows);
           ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
@@ -1120,6 +1131,9 @@ void forward_layer_major(const Pass& ps) {
         if (close_step) {
           flush_pending_post_conv(cur, false);
           paged_pass.end_step();
+          row_scope.on_step_end(j);
+        } else if (nd.kind == FLYX_NODE_LOOP_NEXT) {
+          row_scope.on_step_end(j);
         }
       }
     };

@@ -28,6 +28,9 @@ namespace flyx::plan {
 inline constexpr uint64_t kStreamArenaAlignBytes = 256;
 // Windows/CUDA WDDM VMM granule size used when reporting legacy map/unmap granule counts avoided by the arena.
 inline constexpr uint64_t kLegacyVmmGranuleBytes = 2ull << 20;
+// Bit position for per-step workspace in active_classes_mask (matches backends/cuda/runtime/paged/object_table.h
+// ObjectClass::workspace == 12; pinned by static_assert there).
+inline constexpr uint32_t kWorkspaceClassBit = 1u << 12;
 
 enum class StreamArenaStrategy : uint8_t {
   // Scan steps in execution order: free lifetimes released before step s, place blocks acquired at step s (largest
@@ -45,9 +48,13 @@ struct StreamArenaOptions {
   uint64_t legacy_vmm_granule_bytes = kLegacyVmmGranuleBytes;
   StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   // Bitmask of interfaces::ObjectKind values to pack into the streaming arena (bit i = 1u << uint32_t(kind)).
+  // Bit 12 (kWorkspaceClassBit) gates packing per-step workspace [s, s] lifetimes into the same arena.
   // Defaults to all kinds; callers with incremental backend class activation pass the backend's active class mask so
   // unmigrated classes do not inflate the mapped arena.
   uint32_t object_kind_mask = ~0u;
+  // Pack each step's workspace as a transient [s, s] lifetime in the same pre-mapped arena (gated also by
+  // object_kind_mask & kWorkspaceClassBit). Set false for decode plans, which do not use the streaming arena.
+  bool include_workspace = true;
 };
 
 // One live span of a streamed piece (object, slice, piece_offset, bytes) inside the streaming arena.
@@ -79,14 +86,18 @@ struct CoalescedCopy {
 };
 
 struct StreamArenaPlan {
-  uint64_t arena_bytes = 0;          // total pre-mapped arena size (aligned up to alignment_bytes)
-  uint64_t peak_streamed_bytes = 0;  // walk lower bound: max_s (streamed_bytes + prefetch_bytes)
+  uint64_t arena_bytes = 0;           // total pre-mapped transient arena size (aligned up to alignment_bytes)
+  uint64_t peak_streamed_bytes = 0;   // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
   int peak_streamed_step = -1;
+  uint64_t peak_transient_bytes = 0;  // combined lower bound: max_s (streamed + prefetch + workspace_in_arena)
+  int peak_transient_step = -1;
   uint64_t alignment_bytes = kStreamArenaAlignBytes;
   StreamArenaStrategy strategy = StreamArenaStrategy::largest_first;
   uint32_t object_kind_mask = ~0u;
+  bool include_workspace = false;
 
   std::vector<StreamLifetime> lifetimes;
+  std::vector<uint64_t> step_workspace_offsets;  // per step: aligned offset in arena, or ~0ull when outside arena / 0 B
   std::vector<CoalescedCopy> pull_before_first_copies;
   std::vector<std::vector<CoalescedCopy>> step_pull_copies;  // indexed by acquire_step (0..steps.size()-1)
 

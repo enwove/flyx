@@ -478,8 +478,9 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
-  // ABI 100: publish the model's resource object table at load and step lists before each prefill pass.
-  // Returns false with *err if a user-supplied --resource-plan-file fails parsing, manifest validation, or fit check.
+  // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 2, zero
+  // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
+  bool reserve_load_resource_vas(std::string* err = nullptr);
   bool publish_load_resource_manifest(std::string* err = nullptr);
   // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
@@ -1540,6 +1541,7 @@ class Engine {
   // plus last error (F-12).
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   uint32_t resource_active_classes_mask_ = ~0u;
+  uint64_t pre_load_ram_available_ = 0;  // os::system_memory().available captured before legacy host weights load
   std::optional<plan::HandPlan> hand_plan_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;

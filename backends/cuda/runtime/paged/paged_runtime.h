@@ -71,6 +71,7 @@ class PagedRuntime {
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
   uint64_t plan_peak_bytes() const { return peak_bytes_; }
+  size_t simulated_peak_dev_bytes() const { return simulated_peak_dev_bytes_; }
   int plan_rows() const { return plan_rows_; }
   int plan_sub_rows() const { return plan_sub_rows_; }
   int plan_order() const { return plan_order_; }
@@ -118,6 +119,7 @@ class PagedRuntime {
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   uint64_t peak_bytes_ = 0;
+  size_t simulated_peak_dev_bytes_ = 0;
   int plan_rows_ = 0;
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;

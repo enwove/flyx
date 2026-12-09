@@ -39,9 +39,10 @@ struct AllocationBlock {
   int first_live_step = 0;
   int release_step = 0;
   bool from_pull = true;
+  int workspace_step = -1;  // >= 0: per-step transient workspace [s, s] packed into the same arena
   uint64_t total_bytes = 0;
   uint64_t arena_offset = 0;
-  std::vector<int> lifetime_ids;  // ordered in ascending model order
+  std::vector<int> lifetime_ids;  // ordered in ascending model order (empty for workspace blocks)
 };
 
 StreamArenaPlan fail_plan(std::string why) {
@@ -143,8 +144,11 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   plan.alignment_bytes = options.alignment_bytes;
   plan.strategy = options.strategy;
   plan.object_kind_mask = options.object_kind_mask;
+  const bool pack_workspace = options.include_workspace && ((options.object_kind_mask & kWorkspaceClassBit) != 0u);
+  plan.include_workspace = pack_workspace;
   const int n_steps = int(walk.steps.size());
   plan.step_pull_copies.resize(size_t(n_steps));
+  plan.step_workspace_offsets.assign(size_t(n_steps), ~uint64_t(0));
 
   count_legacy_vmm_granules(m, wp, walk, options.legacy_vmm_granule_bytes, options.object_kind_mask,
                             &plan.legacy_vmm_mapped_granules, &plan.legacy_vmm_unmapped_granules);
@@ -205,19 +209,25 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
 
-  // ---- 2b. Compute walk lower bound: peak live bytes of the included streamed lifetimes across all steps.
-  // When object_kind_mask includes all kinds, this equals max_s (walk.steps[s].streamed_bytes + prefetch_bytes).
+  // ---- 2b. Compute walk lower bounds: peak streamed-only bytes and peak combined transient bytes (streamed +
+  // workspace when workspace is packed into the same arena).
   {
-    std::vector<uint64_t> step_live(size_t(n_steps), 0);
+    std::vector<uint64_t> step_streamed(size_t(n_steps), 0);
     for (const StreamLifetime& lt : plan.lifetimes) {
       for (int s = lt.first_live_step; s <= lt.release_step && s < n_steps; ++s) {
-        step_live[size_t(s)] += lt.bytes;
+        step_streamed[size_t(s)] += lt.bytes;
       }
     }
     for (int s = 0; s < n_steps; ++s) {
-      if (step_live[size_t(s)] > plan.peak_streamed_bytes || plan.peak_streamed_step < 0) {
-        plan.peak_streamed_bytes = step_live[size_t(s)];
+      const uint64_t st_b = step_streamed[size_t(s)];
+      if (st_b > plan.peak_streamed_bytes || plan.peak_streamed_step < 0) {
+        plan.peak_streamed_bytes = st_b;
         plan.peak_streamed_step = s;
+      }
+      const uint64_t tr_b = st_b + (pack_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
+      if (tr_b > plan.peak_transient_bytes || plan.peak_transient_step < 0) {
+        plan.peak_transient_bytes = tr_b;
+        plan.peak_transient_step = s;
       }
     }
   }
@@ -314,6 +324,24 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
 
+  // ---- 3c. Add per-step transient workspace [s, s] blocks into the same arena so steps whose streamed peak and
+  // workspace peak occur at different steps share one pre-mapped transient pool instead of summing two maxima.
+  if (pack_workspace) {
+    for (int s = 0; s < n_steps; ++s) {
+      const uint64_t ws_b = walk.steps[size_t(s)].workspace_bytes;
+      if (ws_b == 0) continue;
+      AllocationBlock blk;
+      blk.block_id = int(blocks.size());
+      blk.acquire_step = s;
+      blk.first_live_step = s;
+      blk.release_step = s;
+      blk.from_pull = false;
+      blk.workspace_step = s;
+      blk.total_bytes = ws_b;
+      blocks.push_back(std::move(blk));
+    }
+  }
+
   // ---- 4. Assign non-overlapping aligned offsets to all AllocationBlocks
   const uint64_t align = options.alignment_bytes;
   uint64_t max_end = 0;
@@ -353,43 +381,69 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       }
     }
   } else {
-    // Offline largest-first static interval packing: sort all blocks by (bytes desc, duration desc, first_live asc).
-    std::vector<int> order(blocks.size());
-    std::iota(order.begin(), order.end(), 0);
-    std::sort(order.begin(), order.end(), [&](int a, int b) {
-      const auto& ba = blocks[size_t(a)];
-      const auto& bb = blocks[size_t(b)];
-      if (ba.total_bytes != bb.total_bytes) return ba.total_bytes > bb.total_bytes;
-      const int dur_a = ba.release_step - ba.first_live_step;
-      const int dur_b = bb.release_step - bb.first_live_step;
-      if (dur_a != dur_b) return dur_a > dur_b;
-      if (ba.first_live_step != bb.first_live_step) return ba.first_live_step < bb.first_live_step;
-      return ba.block_id < bb.block_id;
-    });
-
-    std::vector<int> placed;
-    placed.reserve(blocks.size());
-    std::vector<std::pair<uint64_t, uint64_t>> occupied;
-
-    for (int bid : order) {
-      AllocationBlock& blk = blocks[size_t(bid)];
-      occupied.clear();
-      for (int pid : placed) {
-        const AllocationBlock& other = blocks[size_t(pid)];
-        if (other.first_live_step <= blk.release_step && blk.first_live_step <= other.release_step) {
-          occupied.push_back({other.arena_offset, other.arena_offset + other.total_bytes});
+    // Offline static interval packing: evaluate two deterministic orders — (1) largest-first (bytes desc,
+    // duration desc) and (2) longest-first (duration desc, bytes desc) — and keep whichever packs into the
+    // smaller arena. Long-lived row_result bands packed first form flat shelves at low offsets so single-step
+    // [s, s] workspaces drop cleanly atop each step's ceiling without cross-step height fragmentation; when
+    // workspaces dominate without long shelves, largest-first wins.
+    auto pack_order = [&](bool duration_primary, std::vector<uint64_t>* out_offsets) -> uint64_t {
+      std::vector<int> order(blocks.size());
+      std::iota(order.begin(), order.end(), 0);
+      std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const auto& ba = blocks[size_t(a)];
+        const auto& bb = blocks[size_t(b)];
+        const int dur_a = ba.release_step - ba.first_live_step;
+        const int dur_b = bb.release_step - bb.first_live_step;
+        if (duration_primary) {
+          if (dur_a != dur_b) return dur_a > dur_b;
+          if (ba.total_bytes != bb.total_bytes) return ba.total_bytes > bb.total_bytes;
+        } else {
+          if (ba.total_bytes != bb.total_bytes) return ba.total_bytes > bb.total_bytes;
+          if (dur_a != dur_b) return dur_a > dur_b;
         }
+        if (ba.first_live_step != bb.first_live_step) return ba.first_live_step < bb.first_live_step;
+        return ba.block_id < bb.block_id;
+      });
+
+      out_offsets->assign(blocks.size(), 0);
+      std::vector<int> placed;
+      placed.reserve(blocks.size());
+      std::vector<std::pair<uint64_t, uint64_t>> occupied;
+      uint64_t end_max = 0;
+      for (int bid : order) {
+        const AllocationBlock& blk = blocks[size_t(bid)];
+        occupied.clear();
+        for (int pid : placed) {
+          const AllocationBlock& other = blocks[size_t(pid)];
+          if (other.first_live_step <= blk.release_step && blk.first_live_step <= other.release_step) {
+            const uint64_t off = (*out_offsets)[size_t(pid)];
+            occupied.push_back({off, off + other.total_bytes});
+          }
+        }
+        const uint64_t off = lowest_free_aligned_offset(occupied, blk.total_bytes, align);
+        (*out_offsets)[size_t(bid)] = off;
+        end_max = std::max(end_max, off + blk.total_bytes);
+        placed.push_back(bid);
       }
-      blk.arena_offset = lowest_free_aligned_offset(occupied, blk.total_bytes, align);
-      max_end = std::max(max_end, blk.arena_offset + blk.total_bytes);
-      placed.push_back(bid);
-    }
+      return end_max;
+    };
+
+    std::vector<uint64_t> off_size, off_dur;
+    const uint64_t end_size = pack_order(/*duration_primary=*/false, &off_size);
+    const uint64_t end_dur = pack_order(/*duration_primary=*/true, &off_dur);
+    const auto& best_off = (end_dur < end_size) ? off_dur : off_size;
+    max_end = std::min(end_size, end_dur);
+    for (size_t i = 0; i < blocks.size(); ++i) blocks[i].arena_offset = best_off[i];
   }
 
   plan.arena_bytes = align_up(max_end, align);
 
   // ---- 5. Propagate offsets to member lifetimes (back-to-back inside coalesced/contiguous blocks) and emit copies
   for (const AllocationBlock& blk : blocks) {
+    if (blk.workspace_step >= 0) {
+      plan.step_workspace_offsets[size_t(blk.workspace_step)] = blk.arena_offset;
+      continue;
+    }
     uint64_t cursor = blk.arena_offset;
     bool all_pull = true;
     int common_acq = plan.lifetimes[size_t(blk.lifetime_ids.front())].acquire_step;
@@ -468,8 +522,15 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     return fail("arena_bytes (" + std::to_string(plan.arena_bytes) + ") < peak_streamed_bytes (" +
                 std::to_string(plan.peak_streamed_bytes) + ")");
   }
+  if (plan.arena_bytes < plan.peak_transient_bytes) {
+    return fail("arena_bytes (" + std::to_string(plan.arena_bytes) + ") < peak_transient_bytes (" +
+                std::to_string(plan.peak_transient_bytes) + ")");
+  }
 
   const int n_steps = int(walk.steps.size());
+  if (plan.step_workspace_offsets.size() != size_t(n_steps)) {
+    return fail("step_workspace_offsets size mismatch");
+  }
   std::vector<uint64_t> step_sum(size_t(n_steps), 0);
 
   // Check bounds and accumulate per-step live sum.
@@ -494,6 +555,21 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     }
   }
 
+  for (int s = 0; s < n_steps; ++s) {
+    const uint64_t ws_b = walk.steps[size_t(s)].workspace_bytes;
+    const uint64_t ws_off = plan.step_workspace_offsets[size_t(s)];
+    if (plan.include_workspace && ws_b > 0) {
+      if (ws_off == ~uint64_t(0)) return fail("step " + std::to_string(s) + " missing workspace arena offset");
+      if (ws_off % plan.alignment_bytes != 0)
+        return fail("step " + std::to_string(s) + " workspace arena offset is not aligned");
+      if (ws_off > plan.arena_bytes || ws_b > plan.arena_bytes - ws_off)
+        return fail("step " + std::to_string(s) + " workspace range exceeds arena_bytes");
+      step_sum[size_t(s)] += ws_b;
+    } else if (ws_off != ~uint64_t(0)) {
+      return fail("step " + std::to_string(s) + " has unexpected workspace arena offset");
+    }
+  }
+
   for (const auto& [bid, base_off] : block_min_offset) {
     if (base_off % plan.alignment_bytes != 0) {
       return fail("allocation block " + std::to_string(bid) + " base offset is not aligned");
@@ -502,10 +578,11 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
 
   if (plan.object_kind_mask == ~0u) {
     for (int s = 0; s < n_steps; ++s) {
-      const uint64_t want = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes;
+      const uint64_t want = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes +
+                            (plan.include_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
       if (step_sum[size_t(s)] != want) {
-        return fail("step " + std::to_string(s) + " streamed live sum (" + std::to_string(step_sum[size_t(s)]) +
-                    ") != walk streamed+prefetch (" + std::to_string(want) + ")");
+        return fail("step " + std::to_string(s) + " transient live sum (" + std::to_string(step_sum[size_t(s)]) +
+                    ") != walk streamed+prefetch+workspace (" + std::to_string(want) + ")");
       }
     }
   }
@@ -575,6 +652,10 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
       if (lt.first_live_step <= s && s <= lt.release_step && lt.bytes > 0) {
         live_ranges.push_back({lt.arena_offset, lt.arena_offset + lt.bytes});
       }
+    }
+    if (plan.include_workspace && walk.steps[size_t(s)].workspace_bytes > 0) {
+      const uint64_t ws_off = plan.step_workspace_offsets[size_t(s)];
+      live_ranges.push_back({ws_off, ws_off + walk.steps[size_t(s)].workspace_bytes});
     }
     std::sort(live_ranges.begin(), live_ranges.end());
     for (size_t i = 1; i < live_ranges.size(); ++i) {

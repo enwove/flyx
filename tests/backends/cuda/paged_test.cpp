@@ -2,6 +2,7 @@
 // Unit and GPU tests for the paged VMM infrastructure (PagePool, ObjectTable, StepExecutor, PagedRuntime)
 // including all review regression cases (F-01..F-15) and walk-vs-executor stats parity.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
@@ -13,6 +14,7 @@
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 
 #include <cuda_runtime.h>
 
@@ -794,10 +796,11 @@ void test_paged_runtime_walk_integration_and_stats_parity() {
 
   for (size_t s = 0; s < rt.lists().steps.size(); ++s) {
     rt.executor().begin_step(s);
-    // All sizes in this manifest are exact multiples of g: total mapped bytes equal the single streaming arena +
-    // workspace (arena_live_bytes), and live bytes inside the arena equal streamed + prefetch!
+    // All sizes in this manifest are exact multiples of g: total mapped bytes equal the unified transient arena
+    // (arena_live_bytes == held_bytes), and live bytes inside the arena equal streamed + prefetch + workspace!
     EXPECT(rt.objects().total_mapped_device_bytes() == wr.steps[s].arena_live_bytes);
-    EXPECT(rt.objects().stream_arena_live_bytes() == wr.steps[s].streamed_bytes + wr.steps[s].prefetch_bytes);
+    EXPECT(rt.objects().stream_arena_live_bytes() ==
+           wr.steps[s].streamed_bytes + wr.steps[s].prefetch_bytes + wr.steps[s].workspace_bytes);
     rt.executor().end_step(s);
   }
   rt.executor().finish_pass();
@@ -930,10 +933,12 @@ flyx_res_piece hand_piece(int object, uint64_t bytes, uint64_t offset = 0,
 
 void hand_step(flyx::plan::FlatResourcePlan& flat, const std::vector<flyx_res_piece>& pull,
                const std::vector<flyx_res_piece>& alloc, const std::vector<flyx_res_piece>& wb,
-               const std::vector<flyx_res_piece>& rel, uint64_t workspace = 0) {
+               const std::vector<flyx_res_piece>& rel, uint64_t workspace = 0,
+               uint64_t workspace_arena_offset = FLYX_RES_NO_ARENA_OFFSET) {
   flyx_res_step s{};
   s.kind = 0;
   s.workspace_bytes = workspace;
+  s.workspace_arena_offset = workspace_arena_offset;
   auto add = [&](const std::vector<flyx_res_piece>& src, uint32_t* off, uint32_t* cnt) {
     *off = uint32_t(flat.pieces.size());
     *cnt = uint32_t(src.size());
@@ -1714,6 +1719,7 @@ void test_mask_gates_resident_collection() {
 
     auto dropped = flat;
     dropped.objects[0].resident = 0;
+    dropped.objects[0].keep = FLYX_RES_KEEP_STREAMED;
     rt.set_active_classes_mask(0);
     rt.load_plan(dropped.c_plan());
     EXPECT(rt.resident_pieces().size() == 1);  // inactive class: pin carried, not retired under it
@@ -2463,9 +2469,13 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
 
   auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
   const int w_objs[] = {emb, d0, eg0_0, eg0_1, d1, eg1_0, eg1_1, head};
+  // Allocate one packed host slab for all 8 weight objects (matching production's packed LayerHostSlab) so
+  // coalesced cudaMemcpyAsync across adjacent expert groups stays strictly within one cudaHostAlloc object.
+  uint32_t* host_slab = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_slab), 8 * w_bytes, cudaHostAllocDefault));
   uint32_t* hbufs[8] = {};
   for (int i = 0; i < 8; ++i) {
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&hbufs[i]), w_bytes, cudaHostAllocDefault));
+    hbufs[i] = host_slab + size_t(i) * (w_bytes / 4);
     for (size_t k = 0; k < w_bytes / 4; ++k) hbufs[i][k] = uint32_t(0xC0000000u + (i << 20)) + uint32_t(k);
     rt.objects().bind_external_host(tid_of(w_objs[i]), reinterpret_cast<uint8_t*>(hbufs[i]), true, w_bytes);
   }
@@ -2650,7 +2660,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   EXPECT(rest_b0[0] == base_eg0[0] && rest_b0[1] == base_eg0[1]);
   EXPECT(rest_b1[0] == base_eg1[0] && rest_b1[1] == base_eg1[1]);
 
-  for (int i = 0; i < 8; ++i) CK(cudaFreeHost(hbufs[i]));
+  CK(cudaFreeHost(host_slab));
 }
 
 // Streaming arena L3 guard: ObjectTable::bind_arena_range must throw loudly if a new binding overlaps any
@@ -2826,23 +2836,25 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     rt.executor().reset_stats();
     PagedPassScope scope(&bm, compute, /*pass_rows=*/rows, /*sub_rows=*/0, /*layer_major=*/false, /*active=*/true,
                          /*release_on_exit=*/false);
+    PagedRowPassScope row_scope(&bm, &scope);
     EXPECT(scope.plan_active());
-    scope.attach_row_states(&res_state, &zero_first, &rows, 1);
-    EXPECT(scope.rows_active() && res_state.paged_rows != nullptr);
+    row_scope.attach(&res_state, &zero_first, &rows, 1);
+    EXPECT(row_scope.rows_active() && res_state.paged_rows != nullptr);
     auto* pr = res_state.paged_rows;
 
     // Step 0: EMBED writes h0 into streaming arena.
     scope.begin_step(FLYX_RES_STEP_EMBED, -1, 0, 0);
-    scope.bind_row_step(FLYX_RES_STEP_EMBED, -1, 0, false, &pass);
+    row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, 0, false, &pass);
     EXPECT(res_state.x_cur == pass.v.b.x);
     EXPECT(reinterpret_cast<uint8_t*>(res_state.x_cur) >= arena_lo &&
            reinterpret_cast<uint8_t*>(res_state.x_cur) < arena_hi);
     CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res_state.x_cur), row_bytes / 4, 0x50000000u, compute));
     scope.end_step();
+    row_scope.on_step_end(0);
 
     // Step 1: visit 0 pushes h0 to res_objs[0], writes h1 (resident fixed VA!).
     scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, 0);
-    scope.bind_row_step(FLYX_RES_STEP_LAYER, 0, 0, false, &pass);
+    row_scope.bind_step(FLYX_RES_STEP_LAYER, 0, 0, false, &pass);
     EXPECT(pr->visit_out == h1_fixed);  // resident object stays on fixed VA
     EXPECT(read_u32(res_state.x_cur) == 0x50000000u);
     pr->res_objs[res_state.res_n] = pr->x_cur_obj;
@@ -2852,6 +2864,7 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     res_state.x_cur = pr->visit_out;
     pr->x_cur_obj = pr->visit_out_obj;
     scope.end_step();
+    row_scope.on_step_end(0);
 
     // LOOP_PRELUDE between v0 and v1: save h1 + res_objs[0]=h0 by logical ID only.
     pr->prelude_cur_obj = pr->x_cur_obj;
@@ -2860,7 +2873,7 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
 
     // Step 2: visit 1 reads h0 (bank[0]) and h1 (x_cur), pushes h1 to bank[1], writes h2 into arena -> spills on end!
     scope.begin_step(FLYX_RES_STEP_LAYER, 1, 0, 0);
-    scope.bind_row_step(FLYX_RES_STEP_LAYER, 1, 0, false, &pass);
+    row_scope.bind_step(FLYX_RES_STEP_LAYER, 1, 0, false, &pass);
     EXPECT(res_state.x_cur == h1_fixed);
     EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
     EXPECT(read_u32(res_state.x_cur) == 0x51000000u);
@@ -2874,6 +2887,7 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     res_state.x_cur = h2_write_ptr;
     pr->x_cur_obj = pr->visit_out_obj;
     scope.end_step();
+    row_scope.on_step_end(0);
 
     // LOOP_NEXT between v1 and v2: loop_bank_out_obj = h2, x_cur_obj = prelude_cur_obj (h1), res_n = 1 (h0).
     pr->loop_bank_out_obj = pr->x_cur_obj;
@@ -2884,7 +2898,7 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
 
     // Step 3: visit 2 (need_loop=false: h2 is spilled & unbound; stale loop_bank_out_obj must NOT be dereferenced).
     scope.begin_step(FLYX_RES_STEP_LAYER, 2, 0, 0);
-    scope.bind_row_step(FLYX_RES_STEP_LAYER, 2, 0, /*need_loop=*/false, &pass);
+    row_scope.bind_step(FLYX_RES_STEP_LAYER, 2, 0, /*need_loop=*/false, &pass);
     EXPECT(res_state.x_cur == h1_fixed);
     EXPECT(pr->loop_bank_out == nullptr);  // cleared when need_loop=false
     pr->res_objs[res_state.res_n] = pr->x_cur_obj;
@@ -2894,10 +2908,11 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     res_state.x_cur = pr->visit_out;
     pr->x_cur_obj = pr->visit_out_obj;
     scope.end_step();
+    row_scope.on_step_end(0);
 
     // Step 4: visit 3 (need_loop=true): h2 has been re-pulled from pinned host RAM into the streaming arena!
     scope.begin_step(FLYX_RES_STEP_LAYER, 3, 0, 0);
-    scope.bind_row_step(FLYX_RES_STEP_LAYER, 3, 0, /*need_loop=*/true, &pass);
+    row_scope.bind_step(FLYX_RES_STEP_LAYER, 3, 0, /*need_loop=*/true, &pass);
     h2_repull_ptr = pr->loop_bank_out;
     EXPECT(h2_repull_ptr != nullptr);
     EXPECT(h2_repull_ptr != h2_write_ptr);  // blocker occupied [0, 4x) at step 3, relocating h2's re-pull
@@ -2916,16 +2931,18 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     res_state.x_cur = pr->visit_out;
     pr->x_cur_obj = pr->visit_out_obj;
     scope.end_step();
+    row_scope.on_step_end(0);
 
     // Step 5: HEAD reads h0, h1 (fixed VA), h2 (re-pulled), and h4 (x_cur).
     scope.begin_step(FLYX_RES_STEP_HEAD, -1, 0, 0);
-    scope.bind_row_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &pass);
+    row_scope.bind_step(FLYX_RES_STEP_HEAD, -1, 0, /*need_loop=*/false, &pass);
     EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
     EXPECT(pr->res_ptrs.ptr[1] == h1_fixed && read_u32(pr->res_ptrs.ptr[1]) == 0x51000000u);
     EXPECT(pr->res_ptrs.ptr[2] == h2_repull_ptr && read_u32(pr->res_ptrs.ptr[2]) == 0x52000000u);
     EXPECT(read_u32(res_state.x_cur) == 0x54000000u);
     scope.end_step();
-  }  // ~PagedPassScope calls finish_pass + restore_fixed_row_pointers
+    row_scope.on_step_end(0);
+  }  // ~PagedRowPassScope restores fixed pointers; ~PagedPassScope calls finish_pass
 
   // Zero streamed VMM calls, arena fully unbound, host backing of h2 released by walk's release_host, and
   // pass-exit restore returned res_state.x_cur to h4's fixed VA and cleared paged_rows.
@@ -3067,36 +3084,328 @@ void test_stream_arena_row_multislice_and_host_release_sync() {
   {
     PagedPassScope scope(&bm, compute, total_rows, sub_rows, /*layer_major=*/true, /*active=*/true,
                          /*release_on_exit=*/false);
+    PagedRowPassScope row_scope(&bm, &scope);
     EXPECT(scope.plan_active());
-    scope.attach_row_states(res, first_rows, row_cnts, 2);
+    row_scope.attach(res, first_rows, row_cnts, 2);
     for (int j = 0; j < 2; ++j) {
       scope.begin_step(FLYX_RES_STEP_EMBED, -1, j, 0);
-      scope.bind_row_step(FLYX_RES_STEP_EMBED, -1, j, false, &sub[j]);
+      row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, j, false, &sub[j]);
       CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res[j].x_cur), slice_bytes / 4, 0x60000000u + uint32_t(j),
                          compute));
       scope.end_step();
+      row_scope.on_step_end(j);
     }
     for (int j = 0; j < 2; ++j) {
       scope.begin_step(FLYX_RES_STEP_LAYER, 0, j, 0);
-      scope.bind_row_step(FLYX_RES_STEP_LAYER, 0, j, false, &sub[j]);
+      row_scope.bind_step(FLYX_RES_STEP_LAYER, 0, j, false, &sub[j]);
       EXPECT(read_u32(res[j].x_cur) == 0x60000000u + uint32_t(j));
       CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res[j].paged_rows->visit_out), slice_bytes / 4,
                          0x61000000u + uint32_t(j), compute));
       res[j].x_cur = res[j].paged_rows->visit_out;
       res[j].paged_rows->x_cur_obj = res[j].paged_rows->visit_out_obj;
       scope.end_step();
+      row_scope.on_step_end(j);
     }
     for (int j = 0; j < 2; ++j) {
       scope.begin_step(FLYX_RES_STEP_HEAD, -1, j, 0);
-      scope.bind_row_step(FLYX_RES_STEP_HEAD, -1, j, false, &sub[j]);
+      row_scope.bind_step(FLYX_RES_STEP_HEAD, -1, j, false, &sub[j]);
       EXPECT(read_u32(res[j].x_cur) == 0x61000000u + uint32_t(j));
       scope.end_step();
+      row_scope.on_step_end(j);
     }
   }
 
   EXPECT(rt.stream_arena_live_bytes() == 0);
   EXPECT(rt.host_pool().lent_bytes() == 0);  // both h0 and h1 freed by walk's release_host
   EXPECT(res[0].paged_rows == nullptr && res[1].paged_rows == nullptr);
+}
+
+// B2: unified transient arena packs per-step workspace [s, s] alongside streamed weights with zero VMM calls
+// during the pass, reclaims temporal slack between streamed peak and workspace peak, and matches walk held_peak.
+void test_unified_transient_arena_workspace_and_vmm_zero() {
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, int layer, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, layer};
+    o.bytes = bytes;
+    return m.add_object(std::move(o));
+  };
+  // Step 0: 2g weight + 1g ws (total 3g + 1g prefetch = 4g); Step 1: 1g weight + 2g ws (total 3g + 2g prefetch = 5g);
+  // Step 2: 2g weight + 1g ws (total 3g). Arena packs streamed + workspace together; 0 VMM calls during pass.
+  const int w0 = add("L0", 0, 2 * g);
+  const int w1 = add("L1", 1, g);
+  const int w2 = add("L2", 2, 2 * g);
+  auto mk = [&](int v, int obj, uint64_t bytes, uint64_t ws) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "v" + std::to_string(v);
+    st.visit = v;
+    st.physical_layer = v;
+    st.rows = 16;
+    st.workspace_carry_bytes = ws;
+    st.uses = {{obj, 0, bytes, Access::read, 0, 0, 0, 0}};
+    return st;
+  };
+  m.steps = {mk(0, w0, 2 * g, g), mk(1, w1, g, 2 * g), mk(2, w2, 2 * g, g)};
+  m.visits = 3;
+
+  const auto wp = flyx::plan::floor_plan(m);
+  flyx::plan::WalkOptions wo;
+  wo.held_granule_bytes = g;
+  const auto wr = flyx::plan::walk(m, wp, wo);
+  EXPECT(wr.valid && wr.stream_arena_bytes == 5 * g && wr.held_peak_bytes == 5 * g);
+
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = 16;
+  req.pass_rows = 16;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 2 * g, nullptr, &wp);
+  rt.load_plan(flat.c_plan());
+  EXPECT(rt.simulated_peak_dev_bytes() == wr.held_peak_bytes);
+  EXPECT(rt.stream_arena_mapped_bytes() == 5 * g);
+
+  uint32_t *h0 = nullptr, *h1 = nullptr, *h2 = nullptr;
+  CK(cudaHostAlloc(&h0, 2 * g, cudaHostAllocDefault));
+  CK(cudaHostAlloc(&h1, g, cudaHostAllocDefault));
+  CK(cudaHostAlloc(&h2, 2 * g, cudaHostAllocDefault));
+  std::memset(h0, 0xA1, 2 * g);
+  std::memset(h1, 0xB2, g);
+  std::memset(h2, 0xC3, 2 * g);
+  const int tid0 = rt.find_object_by_key(flat.objects[0].key);
+  const int tid1 = rt.find_object_by_key(flat.objects[1].key);
+  const int tid2 = rt.find_object_by_key(flat.objects[2].key);
+  rt.objects().bind_external_host(tid0, reinterpret_cast<uint8_t*>(h0), true, 2 * g);
+  rt.objects().bind_external_host(tid1, reinterpret_cast<uint8_t*>(h1), true, g);
+  rt.objects().bind_external_host(tid2, reinterpret_cast<uint8_t*>(h2), true, 2 * g);
+
+  CudaStream compute;
+  compute.create();
+  uint8_t* const arena_lo = rt.objects().stream_arena_ptr();
+  uint8_t* const arena_hi = arena_lo + rt.stream_arena_mapped_bytes();
+
+  rt.executor().reset_stats();
+  {
+    PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/false);
+    EXPECT(scope.plan_active());
+    const int tids[3] = {tid0, tid1, tid2};
+    const uint32_t want[3] = {0xA1A1A1A1u, 0xB2B2B2B2u, 0xC3C3C3C3u};
+    const size_t ws_sz[3] = {g, 2 * g, g};
+    for (int s = 0; s < 3; ++s) {
+      uint8_t* ws_ptr = scope.begin_step(FLYX_RES_STEP_LAYER, s, 0, ws_sz[s]);
+      EXPECT(ws_ptr >= arena_lo && ws_ptr + ws_sz[s] <= arena_hi);
+      // Writing to workspace must not corrupt the concurrently live weight object in the same arena.
+      CK(launch_fill_u32(reinterpret_cast<uint32_t*>(ws_ptr), ws_sz[s] / 4, 0x55550000u + uint32_t(s), compute));
+      uint32_t got = 0;
+      CK(cudaMemcpyAsync(&got, rt.objects().current_device_ptr(tids[s]), 4, cudaMemcpyDeviceToHost, compute));
+      CK(cudaStreamSynchronize(compute));
+      EXPECT(got == want[s]);
+      EXPECT(rt.objects().total_mapped_device_bytes() == wr.held_peak_bytes);
+      // Requesting more workspace than the manifest step declared throws loudly (no silent fixed-VA fallback).
+      EXPECT(throws_type<std::out_of_range>([&] { scope.map_workspace_only(ws_sz[s] + 4096); }));
+      scope.end_step();
+    }
+  }
+  EXPECT(rt.executor().stats().vmm.map_calls == 0);
+  EXPECT(rt.executor().stats().vmm.unmap_calls == 0);
+  EXPECT(rt.executor().stats().vmm.access_calls == 0);
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+  CK(cudaFreeHost(h0));
+  CK(cudaFreeHost(h1));
+  CK(cudaFreeHost(h2));
+}
+
+// B1 + S1 + S5: direct unaligned row pass acquires only live-root slices and releases dead slices on step exit
+// (never whole-segment 13*slice_bytes), S1 throws when max_bank > 0 lacks row objects, and S5 ProbeRowGuard
+// refuses inside an active pass and releases partial acquisitions on VA overflow.
+void test_direct_unaligned_row_pass_bounded_by_live_roots() {
+  flyx_bmodel bm;
+  bm.hidden = 256;
+  bm.need.max_bank = 6;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+
+  // S1: attach() throws when model has max_bank > 0 but no row_result objects are loaded yet.
+  {
+    CudaStream compute;
+    compute.create();
+    PagedPassScope scope(&bm, compute, 64, 32, /*layer_major=*/true, /*active=*/true, /*release_on_exit=*/false,
+                         nullptr, /*aligned_slices=*/false);
+    PagedRowPassScope row_scope(&bm, &scope);
+    ResState rs{};
+    int f0 = 0, r0 = 64;
+    EXPECT(throws_type<std::logic_error>([&] { row_scope.attach(&rs, &f0, &r0, 1); }));
+  }
+
+  // Register 13 hidden objects (embed + 12 visits) across 3 unaligned slices [16, 32, 16] = 64 rows.
+  using namespace flyx::interfaces;
+  const int n_visits = 12;
+  const int total_rows = 64;
+  const int slice_first[3] = {0, 16, 48};
+  const int slice_rows[3] = {16, 32, 16};
+  const size_t row_bytes = size_t(bm.hidden) * sizeof(float);
+  const size_t seg_bytes = size_t(total_rows) * row_bytes;
+
+  ResourceManifest m;
+  auto add_h = [&](const char* name, OwnerKind ok, int idx) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::row_result;
+    o.owner = {ok, idx};
+    o.part = 0;
+    o.bytes = seg_bytes;
+    o.slices = 2;
+    return m.add_object(std::move(o));
+  };
+  add_h("embed", OwnerKind::model, 0);
+  for (int v = 0; v < n_visits; ++v) add_h(("v" + std::to_string(v)).c_str(), OwnerKind::visit, v);
+  ResourceStep dummy;
+  dummy.kind = StepKind::embed;
+  dummy.rows = total_rows;
+  dummy.uses = {{0, 0, seg_bytes, Access::write, seg_bytes, 0, 0, 0}};
+  m.steps = {dummy};
+  m.visits = n_visits;
+
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = total_rows;
+  req.pass_rows = total_rows;
+  auto wr = flyx::plan::walk(m, flyx::plan::floor_plan(m));
+  auto flat = flyx::plan::flatten_resource_plan(m, wr, req);
+  flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation only (no plan-active prefill)
+  rt.load_plan(flat.c_plan());
+
+  CudaStream compute;
+  compute.create();
+  auto read_u32 = [&](const float* dev_ptr) {
+    uint32_t val = 0;
+    CK(cudaMemcpyAsync(&val, dev_ptr, 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return val;
+  };
+
+  ResState res[3]{};
+  Pass sub[3]{};
+  for (int j = 0; j < 3; ++j) {
+    sub[j].rows = slice_rows[j];
+    sub[j].res = &res[j];
+  }
+
+  size_t observed_peak_direct = 0;
+  {
+    PagedPassScope scope(&bm, compute, total_rows, 32, /*layer_major=*/true, /*active=*/true,
+                         /*release_on_exit=*/false, nullptr, /*aligned_slices=*/false);
+    PagedRowPassScope row_scope(&bm, &scope);
+    EXPECT(!scope.plan_active());
+    row_scope.attach(res, slice_first, slice_rows, 3);
+    EXPECT(row_scope.rows_active());
+    // Must map ZERO bytes upfront at attach() (no whole-segment 13 * seg_bytes blowup).
+    EXPECT(row_scope.direct_live_bytes() == 0);
+
+    for (int j = 0; j < 3; ++j) {
+      row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, j, false, &sub[j]);
+      CK(launch_fill_u32(reinterpret_cast<uint32_t*>(res[j].x_cur), size_t(slice_rows[j]) * bm.hidden,
+                         0x70000000u + uint32_t(j), compute));
+      row_scope.on_step_end(j);
+    }
+    for (int v = 0; v < n_visits; ++v) {
+      const bool push = (v % 4 == 0);
+      for (int j = 0; j < 3; ++j) {
+        row_scope.bind_step(FLYX_RES_STEP_LAYER, v, j, false, &sub[j]);
+        const uint32_t want_in = (v == 0 ? 0x70000000u : (0x71000000u + uint32_t(v - 1) * 16u)) + uint32_t(j);
+        EXPECT(read_u32(res[j].x_cur) == want_in);
+        auto* pr = res[j].paged_rows;
+        if (push) {
+          pr->res_objs[res[j].res_n] = pr->x_cur_obj;
+          pr->res_ptrs.ptr[res[j].res_n] = res[j].x_cur;
+          ++res[j].res_n;
+        }
+        CK(launch_fill_u32(reinterpret_cast<uint32_t*>(pr->visit_out), size_t(slice_rows[j]) * bm.hidden,
+                           0x71000000u + uint32_t(v) * 16u + uint32_t(j), compute));
+        res[j].x_cur = pr->visit_out;
+        pr->x_cur_obj = pr->visit_out_obj;
+        row_scope.on_step_end(j);
+      }
+    }
+    for (int j = 0; j < 3; ++j) {
+      row_scope.bind_step(FLYX_RES_STEP_HEAD, -1, j, false, &sub[j]);
+      EXPECT(read_u32(res[j].x_cur) == 0x71000000u + uint32_t(n_visits - 1) * 16u + uint32_t(j));
+      row_scope.on_step_end(j);
+    }
+    observed_peak_direct = row_scope.direct_peak_bytes();
+  }
+  // 12 visits pushing every 4 => at most 3 bank entries + x_cur + visit_out = 5 live objects (vs 13 whole-segment).
+  EXPECT(observed_peak_direct > 0 && observed_peak_direct <= 5 * seg_bytes && observed_peak_direct < 13 * seg_bytes / 2);
+  EXPECT(rt.device_pool().lent_bytes() == 0);
+
+  // S5: ProbeRowGuard partial-failure cleanup when requested rows exceed reserved VA.
+  {
+    ProbeRowGuard guard;
+    PagedRowState prs{};
+    float* px = nullptr;
+    const size_t huge_rows = (rt.device_pool().granule() / row_bytes) * 4;  // exceeds reserved 1-granule VA
+    EXPECT(!guard.init(&bm, int(huge_rows), 2, 1, &prs, &px, compute));
+    EXPECT(rt.device_pool().lent_bytes() == 0);  // released immediately before returning false, not at ~guard
+  }
+}
+
+// S2: decode plan publish sim ignores Keep::lent row_result pieces (decode rows live in seq round arena, never
+// ObjectTable), so simulated_peak_dev_bytes matches resident weights alone (0 phantom row granules).
+void test_decode_sim_skips_phantom_lent_row_granules() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  ResourceObject w;
+  w.name = "L0 dense";
+  w.kind = ObjectKind::dense_weights;
+  w.owner = {OwnerKind::layer, 0};
+  w.bytes = g;
+  const int wid = m.add_object(std::move(w));
+  std::vector<int> rids;
+  for (int i = 0; i < 10; ++i) {
+    ResourceObject r;
+    r.name = "dec_h" + std::to_string(i);
+    r.kind = ObjectKind::row_result;
+    r.owner = {OwnerKind::visit, i};
+    r.bytes = 9216;
+    rids.push_back(m.add_object(std::move(r)));
+  }
+  ResourceStep s0;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.rows = 1;
+  s0.uses.push_back({wid, 0, g, Access::read, 0, 0, 0, 0});
+  for (int rid : rids) s0.uses.push_back({rid, 0, 9216, Access::write, 9216, 0, 0, 0});
+  m.steps = {s0};
+
+  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(m, flyx::plan::Keep::resident);
+  for (int rid : rids) wp.keep[size_t(rid)] = flyx::plan::Keep::lent;
+  flyx::plan::WalkOptions wo;
+  wo.include_workspace_in_arena = false;
+  wo.exclude_decode_lent_rows = true;
+  wo.held_granule_bytes = g;
+  const auto wr = flyx::plan::walk(m, wp, wo);
+  EXPECT(wr.valid && wr.held_peak_bytes == g);
+
+  ManifestRequest req;
+  req.phase = ManifestPhase::decode;
+  req.round_rows = 1;
+  flyx::plan::StreamArenaOptions aopt;
+  aopt.include_workspace = false;
+  const auto ap = flyx::plan::plan_stream_arena(m, wp, wr, aopt);
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &ap);
+  rt.load_plan(flat.c_plan());
+  EXPECT(rt.simulated_peak_dev_bytes() == g);
+  EXPECT(rt.simulated_peak_dev_bytes() == wr.held_peak_bytes);
 }
 
 }  // namespace
@@ -3107,41 +3416,60 @@ int main() {
     std::printf("paged_test: no CUDA device, skipping\n");
     return 77;
   }
-  test_page_pool_edge_cases();
-  test_delta_remap_and_shrink_preservation();
-  test_pull_without_host_copy_throws();
-  test_nonzero_offsets_slices_and_partial_writeback();
-  test_async_overlap_untimed_and_deferred_timing();
-  test_release_pull_overlap_rejected();
-  test_error_injection_and_state_machine();
-  test_unmap_without_pinned_destination();
-  test_paged_runtime_walk_integration_and_stats_parity();
-  test_audit_enabled_lifecycle();
-  test_resident_objects_pinned_at_load();
-  test_abort_pass_releases_acquisitions();
-  test_dirty_tracking_and_persistent_guard();
-  test_external_host_length_checked();
-  test_map_mode_exclusivity();
-  test_prewarm_refuses_over_cap_plan();
-  test_pull_ahead_ring();
-  test_finish_pass_refuses_unreleased_acquisitions();
-  test_pull_clears_dirty_on_completion();
-  test_pull_ahead_bounds();
-  test_resident_resize_preserves_contents();
-  test_pin_failure_leaves_old_plan_live();
-  test_mask_gates_resident_collection();
-  test_external_length_required();
-  test_pageable_stage_pull();
-  test_stream_arena_zero_vmm_and_grow_at_publish();
-  test_stream_arena_coalesced_expert_copies();
-  test_stream_arena_looped_offset_reuse_and_wb_hazard();
-  test_decode_plan_streamed_refused();
-  test_expert_range_and_disjoint_pin_peak();
-  test_stream_arena_mixed_resident_streamed_and_decode_retire();
-  test_stream_arena_rebind_kv_and_weights_end_to_end();
-  test_stream_arena_overlap_guard();
-  test_stream_arena_rebind_row_pointers_and_restore();
-  test_stream_arena_row_multislice_and_host_release_sync();
+  auto run = [](const char* name, void (*fn)()) {
+    (void)cudaGetLastError();
+    try {
+      fn();
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "UNCAUGHT in %s: %s\n", name, e.what());
+      (void)cudaGetLastError();
+      ++g_failed;
+    } catch (...) {
+      std::fprintf(stderr, "UNCAUGHT unknown exception in %s\n", name);
+      (void)cudaGetLastError();
+      ++g_failed;
+    }
+  };
+  run("test_page_pool_edge_cases", test_page_pool_edge_cases);
+  run("test_delta_remap_and_shrink_preservation", test_delta_remap_and_shrink_preservation);
+  run("test_pull_without_host_copy_throws", test_pull_without_host_copy_throws);
+  run("test_nonzero_offsets_slices_and_partial_writeback", test_nonzero_offsets_slices_and_partial_writeback);
+  run("test_async_overlap_untimed_and_deferred_timing", test_async_overlap_untimed_and_deferred_timing);
+  run("test_release_pull_overlap_rejected", test_release_pull_overlap_rejected);
+  run("test_error_injection_and_state_machine", test_error_injection_and_state_machine);
+  run("test_unmap_without_pinned_destination", test_unmap_without_pinned_destination);
+  run("test_paged_runtime_walk_integration_and_stats_parity", test_paged_runtime_walk_integration_and_stats_parity);
+  run("test_audit_enabled_lifecycle", test_audit_enabled_lifecycle);
+  run("test_resident_objects_pinned_at_load", test_resident_objects_pinned_at_load);
+  run("test_abort_pass_releases_acquisitions", test_abort_pass_releases_acquisitions);
+  run("test_dirty_tracking_and_persistent_guard", test_dirty_tracking_and_persistent_guard);
+  run("test_external_host_length_checked", test_external_host_length_checked);
+  run("test_map_mode_exclusivity", test_map_mode_exclusivity);
+  run("test_prewarm_refuses_over_cap_plan", test_prewarm_refuses_over_cap_plan);
+  run("test_pull_ahead_ring", test_pull_ahead_ring);
+  run("test_finish_pass_refuses_unreleased_acquisitions", test_finish_pass_refuses_unreleased_acquisitions);
+  run("test_pull_clears_dirty_on_completion", test_pull_clears_dirty_on_completion);
+  run("test_pull_ahead_bounds", test_pull_ahead_bounds);
+  run("test_resident_resize_preserves_contents", test_resident_resize_preserves_contents);
+  run("test_pin_failure_leaves_old_plan_live", test_pin_failure_leaves_old_plan_live);
+  run("test_mask_gates_resident_collection", test_mask_gates_resident_collection);
+  run("test_external_length_required", test_external_length_required);
+  run("test_pageable_stage_pull", test_pageable_stage_pull);
+  run("test_stream_arena_zero_vmm_and_grow_at_publish", test_stream_arena_zero_vmm_and_grow_at_publish);
+  run("test_stream_arena_coalesced_expert_copies", test_stream_arena_coalesced_expert_copies);
+  run("test_stream_arena_looped_offset_reuse_and_wb_hazard", test_stream_arena_looped_offset_reuse_and_wb_hazard);
+  run("test_decode_plan_streamed_refused", test_decode_plan_streamed_refused);
+  run("test_expert_range_and_disjoint_pin_peak", test_expert_range_and_disjoint_pin_peak);
+  run("test_stream_arena_mixed_resident_streamed_and_decode_retire",
+      test_stream_arena_mixed_resident_streamed_and_decode_retire);
+  run("test_stream_arena_rebind_kv_and_weights_end_to_end", test_stream_arena_rebind_kv_and_weights_end_to_end);
+  run("test_stream_arena_overlap_guard", test_stream_arena_overlap_guard);
+  run("test_stream_arena_rebind_row_pointers_and_restore", test_stream_arena_rebind_row_pointers_and_restore);
+  run("test_stream_arena_row_multislice_and_host_release_sync",
+      test_stream_arena_row_multislice_and_host_release_sync);
+  run("test_unified_transient_arena_workspace_and_vmm_zero", test_unified_transient_arena_workspace_and_vmm_zero);
+  run("test_direct_unaligned_row_pass_bounded_by_live_roots", test_direct_unaligned_row_pass_bounded_by_live_roots);
+  run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

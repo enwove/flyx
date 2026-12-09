@@ -18,6 +18,10 @@ struct MoeBlock;
 
 namespace flyx::cuda::paged {
 
+// Migrates legacy WeightPages/LayerRing weights out of VRAM into packed host slabs before the first
+// executable plan (phase 0/1) pins resident weights into ObjectTable, so legacy and paged VRAM never coexist.
+void migrate_paged_weights_if_needed(flyx_bmodel* m);
+
 // Called right after PagedRuntime::load_plan(plan).
 void bind_paged_weights(flyx_bmodel* m);
 

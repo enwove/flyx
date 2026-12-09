@@ -491,24 +491,81 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
 
-  // Size the single pre-mapped streaming arena holding active Keep::streamed lifetimes (DESIGN_paged-inkling.md §12.2).
-  // Threading options.stream_arena_kind_mask ensures walk() sizes the exact arena the backend maps and stamps into
-  // FlatResourcePlan::header.stream_arena_bytes.
+  // Size the single pre-mapped transient arena holding active Keep::streamed lifetimes plus (when enabled) per-step
+  // workspace [s, s] lifetimes (DESIGN_paged-inkling.md §12.2). Packing workspace into the same arena prevents
+  // holding max_s(streamed_s) + max_s(workspace_s) when their peaks occur on different steps.
+  const bool ws_in_arena =
+      options.include_workspace_in_arena && ((options.stream_arena_kind_mask & kWorkspaceClassBit) != 0u);
   StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = options.stream_arena_kind_mask;
+  arena_opt.include_workspace = options.include_workspace_in_arena;
   const StreamArenaPlan arena = plan_stream_arena(m, plan, r, arena_opt);
   if (arena.valid) {
     r.stream_arena_bytes = arena.arena_bytes;
     r.peak_streamed_bytes = arena.peak_streamed_bytes;
+    r.peak_transient_bytes = arena.peak_transient_bytes;
+    r.arena_packing_waste_bytes =
+        arena.arena_bytes >= arena.peak_transient_bytes ? (arena.arena_bytes - arena.peak_transient_bytes) : 0;
   }
 
-  // Exact per-granule VMM state tracking matching ObjectTable + PagePool under the streaming arena:
-  // resident objects and the single streaming arena map once at step 0 and are never unmapped during the pass;
-  // only Keep::lent pieces and step workspace delta-resizes make VMM calls during steps.
+  // Exact per-granule held-VRAM tracking (mirrors PagedRuntime::load_plan Phase 4a byte-for-byte) plus optional VMM
+  // call/time pricing: resident objects and the single transient arena map once at step 0 and are never unmapped
+  // during the pass; only Keep::lent pieces (and unarena'd workspace, if outside the arena) touch VMM during steps.
   const bool price_vmm = options.vmm.has_value();
-  const uint64_t gran = price_vmm ? options.vmm->granule_bytes : 0;
+  const uint64_t gran = price_vmm ? options.vmm->granule_bytes : options.held_granule_bytes;
+  const uint64_t round_gran = gran > 0 ? gran : kLegacyVmmGranuleBytes;
+  const auto kind_active = [&](interfaces::ObjectKind k) -> bool {
+    const uint32_t bit = uint32_t(k);
+    return bit < 32u && (options.stream_arena_kind_mask & (1u << bit)) != 0u;
+  };
+  const bool ws_class_active = (options.stream_arena_kind_mask & kWorkspaceClassBit) != 0u;
+
   std::vector<std::vector<uint32_t>> gran_refs;
   if (price_vmm) gran_refs.resize(m.objects.size());
+
+  std::vector<std::vector<uint32_t>> held_refs(m.objects.size());
+  uint64_t held_cur_dev = 0;
+  auto held_add = [&](int obj_id, uint64_t offset, uint64_t bytes) {
+    if (bytes == 0 || obj_id < 0 || size_t(obj_id) >= m.objects.size()) return;
+    const auto& obj = m.objects[size_t(obj_id)];
+    if (!kind_active(obj.kind)) return;
+    auto& refs = held_refs[size_t(obj_id)];
+    const uint64_t g0 = offset / round_gran;
+    const uint64_t g1 = (offset + bytes + round_gran - 1) / round_gran;
+    if (refs.size() < g1) refs.resize(size_t(g1), 0);
+    for (uint64_t g = g0; g < g1; ++g) {
+      if (refs[size_t(g)]++ == 0) held_cur_dev += round_gran;
+    }
+  };
+  auto held_sub = [&](int obj_id, uint64_t offset, uint64_t bytes) {
+    if (bytes == 0 || obj_id < 0 || size_t(obj_id) >= m.objects.size()) return;
+    const auto& obj = m.objects[size_t(obj_id)];
+    if (!kind_active(obj.kind)) return;
+    auto& refs = held_refs[size_t(obj_id)];
+    const uint64_t g0 = offset / round_gran;
+    const uint64_t g1 = (offset + bytes + round_gran - 1) / round_gran;
+    for (uint64_t g = g0; g < g1 && g < refs.size(); ++g) {
+      if (refs[size_t(g)] > 0 && --refs[size_t(g)] == 0) held_cur_dev -= round_gran;
+    }
+  };
+  auto is_active_lent_piece = [&](const Piece& p) -> bool {
+    if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
+    if (plan.keep[size_t(p.object)] != Keep::lent) return false;
+    if (options.exclude_decode_lent_rows && m.objects[size_t(p.object)].kind == interfaces::ObjectKind::row_result)
+      return false;
+    return kind_active(m.objects[size_t(p.object)].kind);
+  };
+  for (const auto& o : m.objects) {
+    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) held_add(o.id, 0, o.bytes);
+  }
+  for (const auto& p : r.pull_before_first) {
+    if (is_active_lent_piece(p)) held_add(p.object, p.offset, p.bytes);
+  }
+  const uint64_t held_arena_bytes = ceil_granules(r.stream_arena_bytes, round_gran) * round_gran;
+  if (n == 0) {
+    r.held_peak_bytes = held_cur_dev + held_arena_bytes;
+    r.held_peak_step = 0;
+  }
 
   auto sim_acquire = [&](const Piece& p, StepWalk& w) {
     if (!price_vmm || p.bytes == 0) return;
@@ -566,15 +623,35 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   uint64_t prev_ws_g = 0;
   for (size_t s = 0; s < n; ++s) {
     StepWalk& w = r.steps[s];
-    w.arena_live_bytes = w.resident_bytes + w.lent_bytes + r.stream_arena_bytes + w.workspace_bytes;
+    const uint64_t unarena_ws = ws_in_arena ? 0 : w.workspace_bytes;
+    w.arena_live_bytes = w.resident_bytes + w.lent_bytes + r.stream_arena_bytes + unarena_ws;
     if (w.arena_live_bytes > r.arena_peak_bytes || r.arena_peak_step < 0) {
       r.arena_peak_bytes = w.arena_live_bytes;
       r.arena_peak_step = int(s);
     }
 
+    for (const auto& p : w.allocate) {
+      if (is_active_lent_piece(p)) held_add(p.object, p.offset, p.bytes);
+    }
+    for (const auto& p : w.pull_for_next) {
+      if (is_active_lent_piece(p)) held_add(p.object, p.offset, p.bytes);
+    }
+    const uint64_t held_ws_bytes =
+        (!ws_in_arena && ws_class_active && w.workspace_bytes > 0)
+            ? ceil_granules(w.workspace_bytes, round_gran) * round_gran
+            : 0;
+    w.held_bytes = held_cur_dev + held_arena_bytes + held_ws_bytes;
+    if (w.held_bytes > r.held_peak_bytes || r.held_peak_step < 0) {
+      r.held_peak_bytes = w.held_bytes;
+      r.held_peak_step = int(s);
+    }
+    for (const auto& p : w.release) {
+      if (is_active_lent_piece(p)) held_sub(p.object, p.offset, p.bytes);
+    }
+
     if (price_vmm) {
       if (s == 0) {
-        // Resident objects and the single streaming arena are mapped once at publish (before step 0) and never
+        // Resident objects and the single transient arena are mapped once at publish (before step 0) and never
         // unmapped during the pass, so their maps are priced here, at step 0, exactly once.
         for (const auto& o : m.objects) {
           if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
@@ -589,22 +666,24 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
           w.vmm_access_granules += arena_g;
         }
       }
-      // Workspace delta remapping (uniform 1-granule handles, exact prefix preserve on shrink).
-      const uint64_t ws_g = ceil_granules(w.workspace_bytes, gran);
-      if (ws_g > prev_ws_g) {
-        const uint32_t delta = uint32_t(ws_g - prev_ws_g);
-        w.vmm_map_calls += delta;
-        w.vmm_mapped_granules += delta;
-        w.vmm_access_calls += 1;
-        w.vmm_access_granules += delta;
-      } else if (ws_g < prev_ws_g) {
-        const uint32_t delta = uint32_t(prev_ws_g - ws_g);
-        w.vmm_unmap_calls += 1;
-        w.vmm_unmapped_granules += delta;
+      // Workspace delta remapping runs only when workspace stays outside the transient arena.
+      if (!ws_in_arena) {
+        const uint64_t ws_g = ceil_granules(w.workspace_bytes, gran);
+        if (ws_g > prev_ws_g) {
+          const uint32_t delta = uint32_t(ws_g - prev_ws_g);
+          w.vmm_map_calls += delta;
+          w.vmm_mapped_granules += delta;
+          w.vmm_access_calls += 1;
+          w.vmm_access_granules += delta;
+        } else if (ws_g < prev_ws_g) {
+          const uint32_t delta = uint32_t(prev_ws_g - ws_g);
+          w.vmm_unmap_calls += 1;
+          w.vmm_unmapped_granules += delta;
+        }
+        prev_ws_g = ws_g;
       }
-      prev_ws_g = ws_g;
 
-      // Only Keep::lent pieces map/unmap per step; Keep::streamed pieces copy into the pre-mapped streaming arena
+      // Only Keep::lent pieces map/unmap per step; Keep::streamed pieces copy into the pre-mapped transient arena
       // with zero VMM calls.
       for (const auto& p : w.allocate) {
         if (plan.keep[size_t(p.object)] == Keep::lent) sim_acquire(p, w);
@@ -613,8 +692,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         if (plan.keep[size_t(p.object)] == Keep::lent) sim_release(p, w);
       }
 
-      // finish_pass() unmaps remaining workspace after the final step.
-      if (s + 1 == n && prev_ws_g > 0) {
+      // finish_pass() unmaps remaining workspace after the final step (only if workspace was outside the arena).
+      if (!ws_in_arena && s + 1 == n && prev_ws_g > 0) {
         w.vmm_unmap_calls += 1;
         w.vmm_unmapped_granules += uint32_t(prev_ws_g);
         prev_ws_g = 0;
@@ -645,7 +724,9 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   StreamArenaPlan computed_arena;
   const StreamArenaPlan* arena = arena_plan;
   if (!arena) {
-    computed_arena = plan_stream_arena(manifest, wp, walk_result);
+    StreamArenaOptions default_aopt;
+    default_aopt.include_workspace = (req.phase != interfaces::ManifestPhase::decode);
+    computed_arena = plan_stream_arena(manifest, wp, walk_result, default_aopt);
     arena = &computed_arena;
   }
 
@@ -794,6 +875,9 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     fs.rows = st.rows;
     fs.workspace_bytes = st.workspace_bytes();
     fs.workspace_carry_bytes = st.workspace_carry_bytes;
+    fs.workspace_arena_offset = (arena && arena->valid && i < arena->step_workspace_offsets.size())
+                                    ? arena->step_workspace_offsets[i]
+                                    : FLYX_RES_NO_ARENA_OFFSET;
     if (fs.workspace_bytes > max_ws) max_ws = fs.workspace_bytes;
     if (i < walk_result.steps.size()) {
       const auto& ws = walk_result.steps[i];
@@ -859,6 +943,114 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
   out.header.out_active_classes_mask = nullptr;
   return out;
+}
+
+uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
+                                      uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes,
+                                      int* peak_step_out) {
+  if (peak_step_out) *peak_step_out = 0;
+  if (active_classes_mask == 0 || plan.phase == 2u) return 0;
+  const uint64_t gran = granule_bytes > 0 ? granule_bytes : kLegacyVmmGranuleBytes;
+  auto round_up_g = [&](uint64_t b) { return ceil_granules(b, gran) * gran; };
+  auto obj_active = [&](int32_t obj_idx) -> bool {
+    if (obj_idx < 0 || uint32_t(obj_idx) >= plan.n_objects) return false;
+    const int32_t k = plan.objects[obj_idx].kind;
+    return k >= 0 && k < 32 && (active_classes_mask & (1u << uint32_t(k))) != 0u;
+  };
+  const bool ws_active = (active_classes_mask & kWorkspaceClassBit) != 0u;
+
+  uint64_t active_arena_end = 0;
+  auto scan_piece = [&](const flyx_res_piece& p) {
+    if (p.bytes > 0 && obj_active(p.object) && p.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+      active_arena_end = std::max(active_arena_end, p.arena_offset + p.bytes);
+    }
+  };
+  for (uint32_t i = 0; i < plan.n_pull_before_first; ++i) scan_piece(plan.pull_before_first[i]);
+  for (uint32_t i = 0; i < plan.n_steps; ++i) {
+    const auto& st = plan.steps[i];
+    if (ws_active && st.workspace_bytes > 0 && st.workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+      active_arena_end = std::max(active_arena_end, st.workspace_arena_offset + st.workspace_bytes);
+    }
+    for (uint32_t k = 0; k < st.pull_count; ++k) scan_piece(plan.pieces[st.pull_offset + k]);
+    for (uint32_t k = 0; k < st.alloc_count; ++k) scan_piece(plan.pieces[st.alloc_offset + k]);
+    for (uint32_t k = 0; k < st.release_count; ++k) scan_piece(plan.pieces[st.release_offset + k]);
+  }
+  const uint64_t needed_arena_bytes = active_arena_end > 0 ? plan.stream_arena_bytes : 0;
+  const bool release_arena_for_decode = (plan.phase == 1u && needed_arena_bytes == 0);
+  const uint64_t arena_mapped_target =
+      release_arena_for_decode
+          ? 0
+          : (needed_arena_bytes > 0 ? std::max(existing_arena_mapped_bytes, round_up_g(needed_arena_bytes))
+                                    : existing_arena_mapped_bytes);
+
+  uint64_t cur_dev_bytes = 0;
+  uint64_t peak_dev_bytes = 0;
+  int peak_step = 0;
+  std::unordered_map<int32_t, std::vector<uint32_t>> sim_refs;
+  auto skip_decode_lent_row = [&](int32_t obj_idx, bool is_resident) {
+    return plan.phase == 1u && !is_resident && obj_idx >= 0 && uint32_t(obj_idx) < plan.n_objects &&
+           plan.objects[obj_idx].kind == int32_t(interfaces::ObjectKind::row_result);
+  };
+  auto sim_add = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off, bool is_resident) {
+    if (bytes == 0 || !obj_active(obj_idx) || arena_off != FLYX_RES_NO_ARENA_OFFSET) return;
+    if (skip_decode_lent_row(obj_idx, is_resident)) return;
+    auto& refs = sim_refs[obj_idx];
+    const uint64_t g0 = offset / gran;
+    const uint64_t g1 = (offset + bytes + gran - 1) / gran;
+    if (refs.size() < g1) refs.resize(size_t(g1), 0);
+    for (uint64_t g = g0; g < g1; ++g) {
+      if (refs[size_t(g)]++ == 0) cur_dev_bytes += gran;
+    }
+  };
+  auto sim_sub = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off) {
+    if (bytes == 0 || !obj_active(obj_idx) || arena_off != FLYX_RES_NO_ARENA_OFFSET) return;
+    if (skip_decode_lent_row(obj_idx, false)) return;
+    auto& refs = sim_refs[obj_idx];
+    const uint64_t g0 = offset / gran;
+    const uint64_t g1 = (offset + bytes + gran - 1) / gran;
+    for (uint64_t g = g0; g < g1 && g < refs.size(); ++g) {
+      if (refs[size_t(g)] > 0 && --refs[size_t(g)] == 0) cur_dev_bytes -= gran;
+    }
+  };
+  auto consider_peak = [&](int step, uint64_t ws_bytes) {
+    const uint64_t total = cur_dev_bytes + arena_mapped_target + ws_bytes;
+    if (total > peak_dev_bytes) {
+      peak_dev_bytes = total;
+      peak_step = step;
+    }
+  };
+
+  for (uint32_t i = 0; i < plan.n_objects; ++i) {
+    const auto& fo = plan.objects[i];
+    if (fo.resident != 0 && fo.bytes > 0) sim_add(int32_t(i), 0, fo.bytes, FLYX_RES_NO_ARENA_OFFSET, true);
+  }
+  for (uint32_t i = 0; i < plan.n_pull_before_first; ++i) {
+    const auto& p = plan.pull_before_first[i];
+    sim_add(p.object, p.offset, p.bytes, p.arena_offset, false);
+  }
+  consider_peak(0, 0);
+  for (uint32_t si = 0; si < plan.n_steps; ++si) {
+    const auto& st = plan.steps[si];
+    const uint64_t cur_ws_bytes =
+        (ws_active && st.workspace_bytes > 0 && st.workspace_arena_offset == FLYX_RES_NO_ARENA_OFFSET)
+            ? round_up_g(st.workspace_bytes)
+            : 0;
+    for (uint32_t k = 0; k < st.alloc_count; ++k) {
+      const auto& p = plan.pieces[st.alloc_offset + k];
+      sim_add(p.object, p.offset, p.bytes, p.arena_offset, false);
+    }
+    for (uint32_t k = 0; k < st.pull_count; ++k) {
+      const auto& p = plan.pieces[st.pull_offset + k];
+      sim_add(p.object, p.offset, p.bytes, p.arena_offset, false);
+    }
+    consider_peak(int(si), cur_ws_bytes);
+    for (uint32_t k = 0; k < st.release_count; ++k) {
+      const auto& p = plan.pieces[st.release_offset + k];
+      sim_sub(p.object, p.offset, p.bytes, p.arena_offset);
+    }
+  }
+  if (peak_step_out) *peak_step_out = peak_step;
+  return peak_dev_bytes;
 }
 
 }  // namespace flyx::plan

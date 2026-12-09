@@ -712,8 +712,50 @@ void StepExecutor::begin_step(size_t step_index) {
     // Finalize any older write-back occupying this slot before reusing it (a write-back from ring_size_ steps ago).
     if (wb_pending_[cur]) commit_pending_wb(cur);
 
-    // 1. Delta-resize workspace for this step.
-    resize_workspace_for(step.workspace_bytes);
+    // 1. Bind per-step workspace inside the pre-mapped transient streaming arena (zero VMM calls) when the walk
+    // packed workspace into the arena, or delta-resize the fixed-VA workspace otherwise.
+    const bool ws_in_arena = (lists_->workspace_object >= 0 && step.workspace_bytes > 0 &&
+                              step.workspace_arena_offset != kNoArenaOffset);
+    if (ws_in_arena) {
+      const int ws_id = lists_->workspace_object;
+      const size_t arena_mapped = table_.stream_arena_mapped_bytes();
+      if (step.workspace_arena_offset > arena_mapped ||
+          step.workspace_bytes > arena_mapped - step.workspace_arena_offset) {
+        throw std::out_of_range("paged StepExecutor::begin_step: workspace arena range [" +
+                                std::to_string(step.workspace_arena_offset) + ", " +
+                                std::to_string(step.workspace_arena_offset + step.workspace_bytes) +
+                                ") exceeds mapped streaming arena (" + std::to_string(arena_mapped) + " B)");
+      }
+      if (table_.get(ws_id).mapped_bytes > 0) {
+        if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
+        table_.unmap_device(ws_id, &stats_.vmm);
+      }
+      // Order compute_stream_ after any in-flight D2H write-back reading overlapping arena bytes (GPU-side wait).
+      if (compute_stream_) {
+        const size_t ws_lo = step.workspace_arena_offset;
+        const size_t ws_hi = ws_lo + step.workspace_bytes;
+        for (size_t slot = 0; slot < wb_pending_.size(); ++slot) {
+          if (!wb_pending_[slot]) continue;
+          bool overlaps = false;
+          for (const auto& wb : pending_wb_[slot]) {
+            if (wb.arena_offset == kNoArenaOffset || wb.bytes == 0) continue;
+            if (ws_lo < wb.arena_offset + wb.bytes && wb.arena_offset < ws_hi) {
+              overlaps = true;
+              break;
+            }
+          }
+          if (overlaps) CK(cudaStreamWaitEvent(compute_stream_, wb_done_[slot], 0));
+        }
+      }
+      table_.bind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
+      PassAcquisition ws_acq;
+      ws_acq.piece = {ws_id, 0, step.workspace_bytes, 0, step.workspace_arena_offset, -1};
+      ws_acq.step = tracking_step_;
+      ws_acq.target_step = tracking_step_;
+      pass_acquisitions_.push_back(ws_acq);
+    } else {
+      resize_workspace_for(step.workspace_bytes);
+    }
 
     // 2. Map write-only / lent pieces for this step (zero H2D).
     issue_allocate(step.allocate);
@@ -792,6 +834,8 @@ void StepExecutor::end_step(size_t step_index) {
     const bool has_wb = !step.write_back.empty();
     const bool has_rel = !step.release.empty();
     const bool has_hrel = !step.release_host.empty();
+    const bool ws_in_arena = (lists_->workspace_object >= 0 && step.workspace_bytes > 0 &&
+                              step.workspace_arena_offset != kNoArenaOffset);
 
     // Two-phase validation for write_back and release BEFORE enqueuing any D2H or mutating any binding/VA.
     if (has_wb) {
@@ -836,7 +880,7 @@ void StepExecutor::end_step(size_t step_index) {
       }
     }
 
-    if (has_wb || has_rel) {
+    if (has_wb || has_rel || ws_in_arena) {
       CK(cudaEventRecord(compute_done_[cur], compute_stream_));
     }
 
@@ -865,9 +909,9 @@ void StepExecutor::end_step(size_t step_index) {
       wb_pending_[cur] = 1;
     }
 
-    if (has_rel) {
+    if (has_rel || ws_in_arena) {
       bool has_vmm_release = false;
-      bool has_arena_release = false;
+      bool has_arena_release = ws_in_arena;
       for (const auto& p : step.release) {
         if (p.bytes == 0) continue;
         if (p.arena_offset != kNoArenaOffset)
@@ -906,8 +950,9 @@ void StepExecutor::end_step(size_t step_index) {
           }
         }
       } else if (has_arena_release && !has_wb) {
-        // Streamed arena release: zero VMM calls and zero host stall. Order copy_stream_ after compute_done_[cur]
-        // on the GPU so a subsequent step's H2D pull reusing these arena offsets never overwrites unread compute data.
+        // Streamed arena release (including transient workspace): zero VMM calls and zero host stall. Order
+        // copy_stream_ after compute_done_[cur] on the GPU so a subsequent step's H2D pull reusing these arena
+        // offsets never overwrites unread compute data or in-use workspace.
         // (When has_wb is true, copy_stream_ already waited on compute_done_[cur] and FIFO-orders future H2Ds after D2H.)
         CK(cudaStreamWaitEvent(copy_stream_, compute_done_[cur], 0));
       }
@@ -933,6 +978,12 @@ void StepExecutor::end_step(size_t step_index) {
         }
         ++stats_.release_ops;
         forget_acquisition(p);  // this pass no longer owns the range; abort/finish must not release it again
+      }
+      if (ws_in_arena) {
+        const int ws_id = lists_->workspace_object;
+        const StepPiece ws_piece{ws_id, 0, step.workspace_bytes, 0, step.workspace_arena_offset, -1};
+        table_.unbind_arena_range(ws_id, 0, step.workspace_bytes, step.workspace_arena_offset);
+        forget_acquisition(ws_piece);
       }
     }
 

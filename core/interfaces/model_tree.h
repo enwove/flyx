@@ -119,7 +119,10 @@ class KvCache {
   int sink = 0;     // leading positions pinned before the ring wrap (KvRef::sink)
   int ring_pad = 0; // optional VMM granule gap between sink and ring start (KvRef::ring_pad)
   int64_t ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
-  bool allow_fp8 = true;  // global target caches honor ManifestRequest::kv_fp8; SWA and drafter caches stay 16-bit
+  // True when this attention block honors ManifestRequest::kv_fp8 (e.g., all FLYX_BLOCK_REL_ATTN visits,
+  // both global and sliding-window: backends/cuda/loader/bind.cpp:132,3727,3743). Set false for caches whose
+  // kernel requires binary16 (FLYX_BLOCK_ATTN sliding-window layers at bind.cpp:574,1992 and drafter caches).
+  bool allow_fp8 = true;
   bool is_draft_2bit = false;  // true: 2-bit strata draft copy (kv_draft); false: exact K/V (kv_exact)
 
   bool is_global() const { return window <= 0; }
@@ -128,7 +131,7 @@ class KvCache {
     return std::max<int64_t>(req.context, 1) + std::max(2 * FLYX_MAX_ROWS, req.round_rows);
   }
 
-  bool uses_fp8(const ManifestRequest& req) const { return !is_draft_2bit && is_global() && allow_fp8 && req.kv_fp8; }
+  bool uses_fp8(const ManifestRequest& req) const { return !is_draft_2bit && allow_fp8 && req.kv_fp8; }
 
   uint64_t row_bytes(const ManifestRequest& req) const {
     if (is_draft_2bit) return op_sizing::kv_draft_2bit_row_bytes(n_kv, head_dim);

@@ -18,6 +18,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 
@@ -295,16 +296,21 @@ void fit_refusals_name_the_peak() {
   const auto wr = plan::walk(m, plan::keep_everything(m, Keep::streamed), detail);
   check(wr.valid && wr.peak_bytes == 220 && wr.host_bytes_ever_needed == 300 && wr.host_peak_bytes == 300,
         "the toy walk's peak and host bytes for the fit checks (weights live whole-pass, so peak == ever)");
+  // Default held_granule_bytes is 2 MiB: the pre-mapped transient arena rounds up to 1 granule (2 MiB).
+  const uint64_t gran = plan::kLegacyVmmGranuleBytes;
+  check(wr.held_peak_bytes == gran, "held_peak_bytes rounds the unified transient arena to 2 MiB granules");
 
   std::string err;
-  check(plan::check_hand_plan_fit(wr, m, 220, 300, &err), "an exact budget fits (" + err + ")");
-  check(!plan::check_hand_plan_fit(wr, m, 219, 300, &err), "one byte over the device budget refuses");
-  check(contains(err, "step 1") && contains(err, "220 bytes") && contains(err, "219 bytes") &&
+  check(plan::check_hand_plan_fit(wr, m, gran, 300, &err), "an exact held-VRAM budget fits (" + err + ")");
+  check(!plan::check_hand_plan_fit(wr, m, 220, 300, &err),
+        "logical peak alone (220 B) refuses when held VRAM is 2 MiB");
+  check(!plan::check_hand_plan_fit(wr, m, gran - 1, 300, &err), "one byte under the held-VRAM budget refuses");
+  check(contains(err, "step ") && contains(err, "peak held") && contains(err, "220 bytes") &&
             contains(err, "shortfall 1 bytes"),
-        "the device refusal names peak step, need, budget and shortfall: " + err);
+        "the device refusal names peak step, held peak, logical peak and shortfall: " + err);
   check(contains(err, "dense_weights") && contains(err, "workspace"),
         "and what is live at the peak step: " + err);
-  check(!plan::check_hand_plan_fit(wr, m, 220, 299, &err), "one byte over the pinned budget refuses");
+  check(!plan::check_hand_plan_fit(wr, m, gran, 299, &err), "one byte over the pinned budget refuses");
   check(contains(err, "pinned") && contains(err, "300 bytes") && contains(err, "299 bytes") &&
             contains(err, "shortfall 1 bytes"),
         "the pinned refusal names need, budget and shortfall: " + err);
@@ -312,12 +318,12 @@ void fit_refusals_name_the_peak() {
   {  // Pageable copies count against available RAM, not the pinned cap (fabricated walk result).
     plan::WalkResult pw = wr;
     pw.pageable_bytes = 500;
-    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 500), "pageable bytes exactly at the RAM budget fit");
-    check(!plan::check_hand_plan_fit(pw, m, 220, 300, &err, 499), "one byte over the RAM budget refuses");
+    check(plan::check_hand_plan_fit(pw, m, gran, 300, &err, 500), "pageable bytes exactly at the RAM budget fit");
+    check(!plan::check_hand_plan_fit(pw, m, gran, 300, &err, 499), "one byte over the RAM budget refuses");
     check(contains(err, "pageable") && contains(err, "500 bytes") && contains(err, "499 bytes") &&
               contains(err, "shortfall 1 bytes"),
           "the RAM refusal names pageable bytes, available RAM and shortfall: " + err);
-    check(plan::check_hand_plan_fit(pw, m, 220, 300, &err, 0), "a 0 RAM budget is unchecked");
+    check(plan::check_hand_plan_fit(pw, m, gran, 300, &err, 0), "a 0 RAM budget is unchecked");
   }
 }
 
@@ -453,9 +459,20 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
       const auto pwr = plan::walk(m, pwp, popt);
       check(pwr.valid && pwr.pageable_bytes > 0 && pwr.stage_ring_bytes > 0 && pwr.stage_ms_total > 0.0,
             "pageable ring-2 walk stages and prices its pulls");
-      std::printf("hand_plan_test inkling2(synthetic) ring-2-pageable: device peak %llu B, pinned host peak %llu B "
-                  "(step %d, ring %llu B), pageable %llu B, stage %.3f ms\n",
-                  (unsigned long long)pwr.peak_bytes, (unsigned long long)pwr.host_peak_bytes, pwr.host_peak_step,
+      const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
+      const uint64_t sim_peak =
+          plan::simulate_flat_plan_held_peak(*pflat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes);
+      check(pwr.held_peak_bytes == sim_peak,
+            "synthetic ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
+      std::string fit_err;
+      check(plan::check_hand_plan_fit(pwr, m, pwr.held_peak_bytes, 0, &fit_err),
+            "synthetic ring-2-pageable fits at exact held_peak_bytes (" + fit_err + ")");
+      check(!plan::check_hand_plan_fit(pwr, m, pwr.held_peak_bytes - 1, 0, &fit_err),
+            "synthetic ring-2-pageable refuses 1 byte under held_peak_bytes");
+      std::printf("hand_plan_test inkling2(synthetic) ring-2-pageable: logical peak %llu B, held peak %llu B "
+                  "(sim %llu B), pinned host peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.3f ms\n",
+                  (unsigned long long)pwr.peak_bytes, (unsigned long long)pwr.held_peak_bytes,
+                  (unsigned long long)sim_peak, (unsigned long long)pwr.host_peak_bytes, pwr.host_peak_step,
                   (unsigned long long)pwr.stage_ring_bytes, (unsigned long long)pwr.pageable_bytes,
                   pwr.stage_ms_total);
     }
@@ -491,9 +508,17 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
         popt.stage_bw_bytes_per_ms = 27700000.0;  // measured one-thread pageable->pinned bandwidth (home)
         const auto pwr = plan::walk(m, pwp, popt);
         check(pwr.valid, "pageable ring-2 walk is valid on the real manifest");
-        std::printf("hand_plan_test inkling2(real model) ring-2-pageable: device peak %llu B (step %d), pinned host "
-                    "peak %llu B (step %d, ring %llu B), pageable %llu B, stage %.1f ms\n",
-                    (unsigned long long)pwr.peak_bytes, pwr.peak_step, (unsigned long long)pwr.host_peak_bytes,
+        const auto pflat = plan::flatten_resource_plan(m, pwr, ring_req, 0, nullptr, &pwp);
+        const uint64_t sim_peak =
+            plan::simulate_flat_plan_held_peak(*pflat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes);
+        check(pwr.held_peak_bytes == sim_peak,
+              "real ring-2-pageable walk held_peak_bytes equals backend publish sim byte-for-byte");
+        std::printf("hand_plan_test inkling2(real model) ring-2-pageable: logical peak %llu B (step %d), held peak "
+                    "%llu B (step %d, sim %llu B, arena %llu B, waste %llu B), pinned host peak %llu B (step %d, "
+                    "ring %llu B), pageable %llu B, stage %.1f ms\n",
+                    (unsigned long long)pwr.peak_bytes, pwr.peak_step, (unsigned long long)pwr.held_peak_bytes,
+                    pwr.held_peak_step, (unsigned long long)sim_peak, (unsigned long long)pwr.stream_arena_bytes,
+                    (unsigned long long)pwr.arena_packing_waste_bytes, (unsigned long long)pwr.host_peak_bytes,
                     pwr.host_peak_step, (unsigned long long)pwr.stage_ring_bytes,
                     (unsigned long long)pwr.pageable_bytes, pwr.stage_ms_total);
         std::printf("hand_plan_test inkling2(real model) ring-2-pageable: pinned peak by kind dense=%llu experts=%llu "

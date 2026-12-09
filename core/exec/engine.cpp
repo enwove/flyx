@@ -1299,6 +1299,7 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   if (drafter_.empty()) drafter_ = "none";
   *t_plans = os::now_ms();
+  if (!reserve_load_resource_vas(err)) return false;
   if (!time_load_rounds(err)) return false;
   *t_rounds = os::now_ms();
   return true;
@@ -2479,6 +2480,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   bool cold_path_mapped = false;  // the load gave auto's CPU path up for the GPU's bits, beside the named drafter
   tiers.pageable_host = backend_name_ == "cpu_ref" || device_.mem_total == 0;
   const os::HostMemory init_host = os::host_memory();
+  pre_load_ram_available_ = init_host.available;
   host_keep_dir_ = os::strata_profile_dir();
   host_keep_cache_on_ = plan::host_keep_cache_enabled(host_keep_dir_, clean_backend_opts);
   host_keep_max_extra_ = init_host.host_total / 2;
@@ -9880,6 +9882,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
 
   const bool has_device_budget = (device_.mem_total > 0) || (api_->estimate_load != nullptr);
+  pre_load_ram_available_ = os::host_memory().available;
   const int target_ctx =
       opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
   if (target_ctx <= 0) {
@@ -11740,6 +11743,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
   }
   if (drafter_.empty()) drafter_ = "none";
+  // Reserve ObjectTable fixed VAs (phase 2, no physical pool prewarm or weight migration) before calibration
+  // rounds run prefill, so paged models with Class 5 row_result objects resolve their hidden banks cleanly.
+  {
+    std::string va_err;
+    if (!reserve_load_resource_vas(&va_err)) {
+      req.teardown_open();
+      emit_trace_refusal(va_err);
+      if (err) *err = va_err;
+      return false;
+    }
+  }
   // The speculation chooser starts from the rounds' timed costs on these lowered plans, as the other load path's.
   {
     std::string round_err;
@@ -13718,6 +13732,105 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   return true;
 }
 
+bool Engine::reserve_load_resource_vas(std::string* err) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
+  if (active_resource_phase_ >= 0) return true;
+
+  const int max_prefill = std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows());
+  const bool spec = (drafter_ != "none" && model_->drafters() > 0);
+  const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  const bool kv_draft = (opt_.kv_method != "exact");
+
+  interfaces::ManifestRequest primary_req;
+  primary_req.phase = interfaces::ManifestPhase::prefill;
+  primary_req.order = interfaces::ManifestOrder::pass_by_pass;
+  primary_req.rows = max_prefill;
+  primary_req.pass_rows = max_prefill;
+  primary_req.sub_rows = 0;
+  primary_req.context = std::max<int64_t>(opt_.max_ctx, max_prefill);
+  primary_req.speculation = spec;
+  primary_req.kv_fp8 = kv_fp8;
+  primary_req.kv_draft = kv_draft;
+
+  interfaces::ResourceManifest manifest = model_->resource_manifest(primary_req);
+  if (manifest.objects.empty()) return true;
+
+  std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
+  uint64_t max_ws_bytes = 0;
+  auto absorb = [&](const interfaces::ResourceManifest& m) {
+    for (const auto& o : m.objects) {
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      uint64_t& slot = max_obj_bytes[k];
+      if (o.bytes > slot) slot = o.bytes;
+    }
+    for (const auto& st : m.steps) {
+      const uint64_t ws = st.workspace_bytes();
+      if (ws > max_ws_bytes) max_ws_bytes = ws;
+    }
+  };
+  absorb(manifest);
+  if (max_prefill > 8192) {
+    interfaces::ManifestRequest lbl_req = primary_req;
+    lbl_req.order = interfaces::ManifestOrder::layer_by_layer;
+    lbl_req.sub_rows = 8192;
+    absorb(model_->resource_manifest(lbl_req));
+  }
+  {
+    interfaces::ManifestRequest dec_req = primary_req;
+    dec_req.phase = interfaces::ManifestPhase::decode;
+    dec_req.order = interfaces::ManifestOrder::pass_by_pass;
+    dec_req.rows = 0;
+    dec_req.pass_rows = 0;
+    dec_req.sub_rows = 0;
+    dec_req.round_rows = FLYX_MAX_WIDE_ROWS;
+    absorb(model_->resource_manifest(dec_req));
+  }
+
+  plan::WalkOptions wopt;
+  wopt.vmm = resource_vmm_cost_;
+  const plan::WalkPlan floor_wp = plan::floor_plan(manifest);
+  const plan::WalkResult wr = plan::walk(manifest, floor_wp, wopt);
+  if (!wr.valid) {
+    resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
+    log::warn("flyx: load VA reservation walk failed: %s", resource_plan_error_.c_str());
+    if (!opt_.resource_plan_file.empty()) {
+      if (err) *err = std::string("load VA reservation walk failed: ") + resource_plan_error_;
+      return false;
+    }
+    return true;
+  }
+
+  plan::FlatResourcePlan flat =
+      plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &floor_wp);
+  flat.mutable_c_plan()->phase = 2u;  // VA reservation + VMM cost probe only (no pool prewarm, no weight migration)
+  flyx_res_vmm_cost measured_vmm{};
+  uint32_t active_mask = ~0u;
+  flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
+  flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
+    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+    log::warn("flyx: set_resource_plan (VA reserve): %s", resource_plan_error_.c_str());
+    if (!opt_.resource_plan_file.empty()) {
+      if (err) *err = std::string("set_resource_plan (VA reserve): ") + resource_plan_error_;
+      return false;
+    }
+    return true;
+  }
+  resource_active_classes_mask_ = active_mask;
+  active_resource_phase_ = 2;
+  if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
+      measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
+    plan::VmmCostModel vm;
+    vm.granule_bytes = measured_vmm.granule_bytes;
+    vm.map_ms_per_granule = measured_vmm.map_ms_per_granule;
+    vm.unmap_ms_per_granule = measured_vmm.unmap_ms_per_granule;
+    vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
+    resource_vmm_cost_ = vm;
+  }
+  return true;
+}
+
 bool Engine::publish_load_resource_manifest(std::string* err) {
   resource_plan_error_.clear();
   hand_plan_.reset();
@@ -13821,6 +13934,12 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     }
     plan::WalkOptions detail;
     detail.detail = true;
+    detail.vmm = resource_vmm_cost_;
+    if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
+      detail.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+    }
+    detail.stream_arena_kind_mask = resource_active_classes_mask_;
+    detail.include_workspace_in_arena = true;
     const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
     if (!check_wr.valid) {
       why = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest");
@@ -13831,21 +13950,34 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     const uint64_t vram_budget =
         device_.mem_total > device_.reserve_floor ? (device_.mem_total - device_.reserve_floor) : device_.mem_total;
     uint64_t pinned_budget = 0;
+    uint64_t pinned_usage = 0;
     if (api_->host_pinned) {
       uint64_t usage = 0, cap = 0;
-      if (api_->host_pinned(&usage, &cap) == 0 && cap > 0) pinned_budget = cap;
+      if (api_->host_pinned(&usage, &cap) == 0) {
+        pinned_usage = usage;
+        if (cap > 0) pinned_budget = cap;
+      }
     }
-    const uint64_t ram_available = os::system_memory().available;
+    // Legacy host weight slabs (WeightPages + embed/head) are already allocated before publish_load_resource_manifest
+    // runs and are released in place as migrate_weights() replaces them with paged host slabs; include them so the
+    // model's own host copies are not double-counted against os::system_memory().available.
+    const auto smem = os::system_memory();
+    const uint64_t reclaimed_avail = std::max(smem.available + pinned_usage, pre_load_ram_available_);
+    const uint64_t ram_available = smem.total > 0 ? std::min(smem.total, reclaimed_avail) : reclaimed_avail;
     if (!plan::check_hand_plan_fit(check_wr, check_m, vram_budget, pinned_budget, &why, ram_available)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
     }
     if (opt_.verbose) {
-      log::info("flyx: hand plan '%s' validated: peak %.1f MiB (step %d), host peak %.1f MiB (step %d), pull_ahead=%d",
-                opt_.resource_plan_file.c_str(), double(check_wr.peak_bytes) / double(1ull << 20),
-                check_wr.peak_step, double(check_wr.host_peak_bytes) / double(1ull << 20),
-                check_wr.host_peak_step, wp.pull_ahead);
+      log::info(
+          "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
+          "logical peak %.1f MiB (step %d), host peak %.1f MiB (step %d), pull_ahead=%d",
+          opt_.resource_plan_file.c_str(), double(check_wr.held_peak_bytes) / double(1ull << 20),
+          check_wr.held_peak_step, double(check_wr.stream_arena_bytes) / double(1ull << 20),
+          double(check_wr.arena_packing_waste_bytes) / double(1ull << 20),
+          double(check_wr.peak_bytes) / double(1ull << 20), check_wr.peak_step,
+          double(check_wr.host_peak_bytes) / double(1ull << 20), check_wr.host_peak_step, wp.pull_ahead);
     }
   }
 
@@ -14054,7 +14186,14 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
+  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
+    wopt.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+  }
   wopt.stream_arena_kind_mask = resource_active_classes_mask_;
+  // Decode runs captured CUDA graphs with fixed seq-arena workspace and row buffers; it never maps a
+  // transient streaming arena or paged row_result granules (S2).
+  wopt.include_workspace_in_arena = false;
+  wopt.exclude_decode_lent_rows = true;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid decode resource walk";
@@ -14063,6 +14202,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   }
   plan::StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = resource_active_classes_mask_;
+  arena_opt.include_workspace = false;
   const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
   std::string arena_why;
   if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
@@ -14140,7 +14280,11 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   }
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
+  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
+    wopt.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+  }
   wopt.stream_arena_kind_mask = resource_active_classes_mask_;
+  wopt.include_workspace_in_arena = true;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
@@ -14149,6 +14293,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   }
   plan::StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = resource_active_classes_mask_;
+  arena_opt.include_workspace = true;
   const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
   std::string arena_why;
   if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {

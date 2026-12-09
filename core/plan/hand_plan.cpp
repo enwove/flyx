@@ -139,10 +139,10 @@ std::string describe_shape(const EffectiveShape& e) {
   return ss.str();
 }
 
-// What is live at the walk's peak step, by kind (detail) or by placement category, for a refusal message.
-std::string live_at_peak(const WalkResult& wr, const ResourceManifest& m) {
+// What is live at the given step (defaulting to the walk's held peak step), by kind (detail) or by placement
+// category, for a refusal message.
+std::string live_at_step(const WalkResult& wr, const ResourceManifest& m, int step) {
   std::ostringstream head;
-  int step = wr.peak_step;
   if (step < 0 || size_t(step) >= wr.steps.size()) return "no steps";
   if (size_t(step) < m.steps.size() && !m.steps[size_t(step)].name.empty())
     head << "step " << step << " ('" << m.steps[size_t(step)].name << "')";
@@ -153,6 +153,7 @@ std::string live_at_peak(const WalkResult& wr, const ResourceManifest& m) {
   ss << head.str() << ": resident " << fmt_bytes(w.resident_bytes) << ", lent " << fmt_bytes(w.lent_bytes)
      << ", streamed " << fmt_bytes(w.streamed_bytes) << ", prefetch (pulled for a later step) "
      << fmt_bytes(w.prefetch_bytes) << ", workspace " << fmt_bytes(w.workspace_bytes);
+  if (wr.stream_arena_bytes > 0) ss << ", transient arena " << fmt_bytes(wr.stream_arena_bytes);
   if (!w.live.empty()) {
     std::map<std::string, uint64_t> by_kind;
     for (const auto& item : w.live)
@@ -447,10 +448,18 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64
                          uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes) {
   if (!wr.valid)
     return fail(err, std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest"));
-  if (device_budget_bytes > 0 && wr.peak_bytes > device_budget_bytes)
-    return fail(err, "hand plan does not fit the device budget at " + live_at_peak(wr, m) + ": peak live " +
-                         fmt_bytes(wr.peak_bytes) + " exceeds budget " + fmt_bytes(device_budget_bytes) +
-                         " by shortfall " + fmt_bytes(wr.peak_bytes - device_budget_bytes));
+  // Fit against what the physical VRAM pool actually holds (granule-rounded resident + lent + pre-mapped
+  // transient arena), not the unrounded logical sum: the pool maps 2 MiB granules and holds the transient arena
+  // for the whole pass.
+  const uint64_t device_need =
+      wr.held_peak_bytes > 0 ? wr.held_peak_bytes : (wr.arena_peak_bytes > 0 ? wr.arena_peak_bytes : wr.peak_bytes);
+  const int need_step =
+      wr.held_peak_bytes > 0 && wr.held_peak_step >= 0 ? wr.held_peak_step : wr.peak_step;
+  if (device_budget_bytes > 0 && device_need > device_budget_bytes)
+    return fail(err, "hand plan does not fit the device budget at " + live_at_step(wr, m, need_step) +
+                         ": peak held " + fmt_bytes(device_need) + " (logical peak " + fmt_bytes(wr.peak_bytes) +
+                         ") exceeds budget " + fmt_bytes(device_budget_bytes) + " by shortfall " +
+                         fmt_bytes(device_need - device_budget_bytes));
   if (pinned_budget_bytes > 0 && wr.host_peak_bytes > pinned_budget_bytes)
     return fail(err, "hand plan does not fit the pinned host budget at step " +
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +

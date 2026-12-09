@@ -2130,16 +2130,14 @@ struct PendingPostConv {
   bool res_push = false;
 };
 
-namespace paged {
 struct PagedRowState;
-}
 
 // Pass-local host counters for Inkling-2 Block Attention Residuals / loop passes (compile-time constants per node,
 // safe during CUDA graph capture).
 struct ResState {
   int res_n = 0, prelude_n = 0, loop_n = 0;
-  float* x_cur = nullptr;                      // active residual buffer (rv.b.x or rv.b.post_out)
-  paged::PagedRowState* paged_rows = nullptr;  // Class 5 zero-copy streaming-arena / fixed-VA bank state (prefill)
+  float* x_cur = nullptr;              // active residual buffer (rv.b.x or rv.b.post_out)
+  PagedRowState* paged_rows = nullptr;  // Class 5 zero-copy streaming-arena / fixed-VA bank state (prefill)
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
   const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch

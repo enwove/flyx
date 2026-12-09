@@ -69,7 +69,8 @@ struct LiveItem {
 
 struct StepWalk {
   uint64_t live_bytes = 0;        // logical bytes live during the step (resident + lent + streamed + prefetch + ws)
-  uint64_t arena_live_bytes = 0;  // physical VRAM need with the streaming arena mapped once (resident + lent + arena + ws)
+  uint64_t arena_live_bytes = 0;  // physical VRAM need with the transient arena mapped once (resident + lent + arena [+ ws if outside])
+  uint64_t held_bytes = 0;        // exact granule-rounded VRAM held by PagePool at this step (matches PagedRuntime::load_plan sim)
   uint64_t resident_bytes = 0, lent_bytes = 0, streamed_bytes = 0, prefetch_bytes = 0, workspace_bytes = 0;
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
   uint64_t d2h_after = 0;        // written back after it
@@ -119,8 +120,16 @@ struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
   std::optional<VmmCostModel> vmm;  // nullopt: VMM overhead unpriced; when set, must be valid()
   // Bitmask of interfaces::ObjectKind included in the streaming arena (bit k = 1u << uint32_t(kind)).
-  // Defaults to ~0u (all kinds); pass the backend's active_classes_mask so walk() sizes the exact arena the backend maps.
+  // Bit 12 (kWorkspaceClassBit) gates per-step workspace. Defaults to ~0u (all kinds); pass the backend's
+  // active_classes_mask so walk() sizes the exact arena the backend maps.
   uint32_t stream_arena_kind_mask = ~0u;
+  // Pack per-step workspace [s, s] into the same pre-mapped transient arena (false for decode plans).
+  bool include_workspace_in_arena = true;
+  // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
+  uint64_t held_granule_bytes = 2ull << 20;
+  // Decode plans keep row_result buffers in the sequence round arena (never mapped through ObjectTable); exclude
+  // decode Keep::lent row_result pieces from held_peak_bytes so walk matches the backend publish sim.
+  bool exclude_decode_lent_rows = false;
   // Measured pageable->pinned staging bandwidth in bytes/ms (one CPU copy thread saturates DRAM bandwidth:
   // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
   // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.
@@ -137,10 +146,14 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
-  uint64_t stream_arena_bytes = 0;  // pre-mapped streaming arena size holding all Keep::streamed lifetimes
-  uint64_t peak_streamed_bytes = 0; // walk lower bound: max_s (streamed_bytes + prefetch_bytes)
-  uint64_t arena_peak_bytes = 0;    // peak physical VRAM need with the streaming arena mapped once
+  uint64_t stream_arena_bytes = 0;         // pre-mapped transient arena size (streamed + workspace when packed)
+  uint64_t peak_streamed_bytes = 0;        // streamed-only lower bound: max_s (streamed_bytes + prefetch_bytes)
+  uint64_t peak_transient_bytes = 0;       // combined transient lower bound: max_s (streamed + prefetch + workspace_in_arena)
+  uint64_t arena_packing_waste_bytes = 0;  // stream_arena_bytes - peak_transient_bytes
+  uint64_t arena_peak_bytes = 0;           // unrounded peak VRAM need with the transient arena mapped once
   int arena_peak_step = -1;
+  uint64_t held_peak_bytes = 0;            // granule-rounded held VRAM peak matching PagedRuntime::load_plan Phase 4a
+  int held_peak_step = -1;
   uint64_t host_bytes_ever_needed = 0;  // sum over objects that ever need host backing (NOT the live peak: see below)
   uint64_t host_peak_bytes = 0;         // peak live host-backed bytes at any step (the pinned-pool sizing number)
   int host_peak_step = -1;
@@ -243,5 +256,11 @@ FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manif
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr,
                                        const WalkPlan* walk_plan = nullptr,
                                        const StreamArenaPlan* arena_plan = nullptr);
+
+// Pure-CPU mirror of PagedRuntime::load_plan Phase 4a device-pool simulation: returns the exact granule-rounded
+// device VRAM peak (resident pins + single pre-mapped transient arena + active lent pieces + any unarena'd workspace).
+uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t active_classes_mask,
+                                      uint64_t granule_bytes, uint64_t existing_arena_mapped_bytes = 0,
+                                      int* peak_step_out = nullptr);
 
 }  // namespace flyx::plan

@@ -2407,6 +2407,18 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (s->m->residency_failed) return fail("launch: unusable weight residency");
   s->m->residency_barrier.store(nullptr);
   if (const int rc = validate_round(p, s, g)) return rc;
+  // During load-time VA reservation (phase 2, before publish_decode_resource_plan pins resident decode KV),
+  // calibration/startup-probe sequences that launch a decode round directly (e.g. startup_measure_graph_capture,
+  // round_dispatch) have ObjectTable-bound KV/ShortConv fixed VAs with no physical pages yet: map them directly
+  // for the probe sequence (released on seq_free).
+  if (s->m->paged && s->m->paged->plan_phase() == 2u) {
+    try {
+      std::lock_guard<std::mutex> plock(s->m->prefill_mu);
+      paged::ensure_direct_kv_mapped(s->m, s, s->st);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "launch: ");
+    }
+  }
   return submit_round(p, s, g);
 }
 

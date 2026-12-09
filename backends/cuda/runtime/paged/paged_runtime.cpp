@@ -395,6 +395,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     next_lists.stage_before_first.push_back(translate(plan->stage_before_first[i], /*is_pull=*/false, /*is_dev=*/false));
   }
 
+  const bool ws_active = (active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
   next_lists.steps.reserve(plan->n_steps);
   for (uint32_t i = 0; i < plan->n_steps; ++i) {
     const flyx_res_step& fs = plan->steps[i];
@@ -406,6 +407,23 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     e.slice = fs.slice;
     e.rows = fs.rows;
     e.workspace_bytes = size_t(fs.workspace_bytes);
+    e.workspace_arena_offset = (fs.workspace_arena_offset == FLYX_RES_NO_ARENA_OFFSET)
+                                   ? kNoArenaOffset
+                                   : size_t(fs.workspace_arena_offset);
+    if (plan->phase != 2u && ws_active && e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset) {
+      if (plan->phase == 1u) {
+        throw std::invalid_argument("paged PagedRuntime::load_plan: decode plan places workspace in streaming arena "
+                                    "(captured CUDA graphs hold fixed pointers)");
+      }
+      if (e.workspace_arena_offset > plan->stream_arena_bytes ||
+          e.workspace_bytes > plan->stream_arena_bytes - e.workspace_arena_offset) {
+        throw std::out_of_range("paged PagedRuntime::load_plan: step " + std::to_string(i) +
+                                " workspace arena range [" + std::to_string(e.workspace_arena_offset) + ", " +
+                                std::to_string(e.workspace_arena_offset + e.workspace_bytes) +
+                                ") exceeds stream_arena_bytes (" + std::to_string(plan->stream_arena_bytes) + " B)");
+      }
+      active_arena_end = std::max(active_arena_end, e.workspace_arena_offset + e.workspace_bytes);
+    }
     auto copy_range = [&](uint32_t off, uint32_t cnt, std::vector<StepPiece>* dst, bool is_pull, bool is_dev) {
       if (cnt == 0) return;
       if (uint64_t(off) + uint64_t(cnt) > plan->n_pieces) {
@@ -421,7 +439,17 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     copy_range(fs.host_release_offset, fs.host_release_count, &e.release_host, /*is_pull=*/false, /*is_dev=*/false);
     copy_range(fs.stage_offset, fs.stage_count, &e.stage, /*is_pull=*/false, /*is_dev=*/false);
 
-    // Reject release overlapping pull_for_next on the same arena bytes or fixed-VA granule range.
+    // Reject release or arena-bound workspace overlapping pull_for_next on the same arena bytes or fixed-VA granules.
+    if (e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset) {
+      for (const auto& p : e.pull_for_next) {
+        if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) continue;
+        if (e.workspace_arena_offset < p.arena_offset + p.bytes &&
+            p.arena_offset < e.workspace_arena_offset + e.workspace_bytes) {
+          throw std::logic_error("paged PagedRuntime::load_plan: step " + std::to_string(i) +
+                                 " workspace arena range overlaps pull_for_next");
+        }
+      }
+    }
     for (const auto& r : e.release) {
       if (r.bytes == 0) continue;
       for (const auto& p : e.pull_for_next) {
@@ -486,6 +514,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     auto sim_add = [&](const StepPiece& p) {
       // Streamed pieces live inside the pre-mapped streaming arena (counted once via arena_mapped_target).
       if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
+      // S2: decode row buffers live in the seq round arena (fixed addresses for CUDA graphs), never in ObjectTable.
+      if (plan->phase == 1u && table_.get(p.object).kind == ObjectClass::row_result) return;
       auto& refs = sim_refs[p.object];
       const size_t g0 = p.offset / gran, g1 = (p.offset + p.bytes + gran - 1) / gran;
       if (refs.size() < g1) refs.resize(g1, 0);
@@ -495,6 +525,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     };
     auto sim_sub = [&](const StepPiece& p) {
       if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
+      if (plan->phase == 1u && table_.get(p.object).kind == ObjectClass::row_result) return;
       auto& refs = sim_refs[p.object];
       const size_t g0 = p.offset / gran, g1 = (p.offset + p.bytes + gran - 1) / gran;
       for (size_t g = g0; g < g1 && g < refs.size(); ++g) {
@@ -519,10 +550,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     size_t host_peak = 0;
     int host_exceed_step = -1;
     size_t cur_ws_bytes = 0;
-    const bool ws_active = (active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
     for (size_t si = 0; si < next_lists.steps.size(); ++si) {
       const auto& st = next_lists.steps[si];
-      if (ws_active) cur_ws_bytes = vmm::round_up(st.workspace_bytes, gran);
+      if (ws_active) {
+        // When workspace is packed inside the pre-mapped transient arena, its bytes are already counted once in
+        // arena_mapped_target (zero extra granules outside the arena).
+        cur_ws_bytes = (st.workspace_arena_offset != kNoArenaOffset) ? 0 : vmm::round_up(st.workspace_bytes, gran);
+      }
       for (const auto& p : st.allocate) sim_add(p);
       for (const auto& p : st.pull_for_next) sim_add(p);
       consider_peak(int(si), cur_ws_bytes);
@@ -707,6 +741,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   lists_ = std::move(next_lists);
   pull_ahead_ = pull_ahead;
   peak_bytes_ = plan->peak_bytes;
+  if (simulate_pools) simulated_peak_dev_bytes_ = peak_dev_bytes;
   plan_rows_ = plan->rows;
   plan_sub_rows_ = plan->sub_rows;
   plan_order_ = plan->order;

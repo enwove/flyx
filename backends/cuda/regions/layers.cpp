@@ -14,7 +14,7 @@
 
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/moe_pairs16.h"
-#include "backends/cuda/runtime/paged/bind_rows.h"
+#include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 namespace flyx::cuda {

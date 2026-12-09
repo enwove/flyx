@@ -24,6 +24,7 @@ static_assert(int(ObjectClass::row_result) == int(interfaces::ObjectKind::row_re
 static_assert(int(ObjectClass::feature_tap) == int(interfaces::ObjectKind::feature_tap));
 static_assert(int(ObjectClass::staging) == int(interfaces::ObjectKind::staging));
 static_assert(int(ObjectClass::graph) == int(interfaces::ObjectKind::graph));
+static_assert(int(ObjectClass::workspace) == 12);  // matches kWorkspaceClassBit in core/plan/stream_arena.h
 
 namespace {
 

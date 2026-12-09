@@ -2309,6 +2309,11 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
       drain_model_weight_streams(m);
     }
+    // Before the first executable plan (phase 0/1) pins resident weights into ObjectTable, migrate legacy
+    // WeightPages/LayerRing weights out of VRAM into packed host slabs so legacy and paged VRAM never coexist.
+    if (plan->phase != 2u && m->paged->has_plan()) {
+      paged::migrate_paged_weights_if_needed(m);
+    }
     m->paged->load_plan(plan);
     paged::bind_active_class_objects(m);
     if (plan->out_active_classes_mask) {

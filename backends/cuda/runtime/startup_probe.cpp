@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Section 11b startup measurement probes for the CUDA backend (ABI 90).
 #include "backends/cuda/backend.h"
-#include "backends/cuda/runtime/paged/bind_rows.h"
+#include "backends/cuda/regions/paged_row_banks.h"
 
 #include <algorithm>
 #include <atomic>
@@ -910,8 +910,8 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         }
       }
     } ws_guard{m, s.st, false};
-    paged::ProbeRowGuard row_guard;
-    paged::PagedRowState probe_row_state{};
+    ProbeRowGuard row_guard;
+    PagedRowState probe_row_state{};
     bool probe_rows_active = false;
     if (!is_round) {
       WorkspaceOpKind pkind = WorkspaceOpKind::generic;

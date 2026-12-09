@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -352,16 +353,18 @@ int main() {
     vm.unmap_ms_per_granule = 0.10;
     vm.access_ms_per_granule = 0.12;
     o.vmm = vm;
+    o.held_granule_bytes = vm.granule_bytes;
     const auto r = plan::walk(m, plan::floor_plan(m), o);
     check(r.valid, "floor_plan walk is valid");
-    check(r.stream_arena_bytes > 0 && r.arena_peak_bytes >= r.peak_bytes,
-          "walk sizes the single streaming arena and arena_peak_bytes");
-    // Under the streaming arena, streamed objects map once at step 0 (as one arena) and make ZERO unmaps during the
-    // pass; only workspace delta-resizes (10 -> 20 -> 30 -> 0 = 2 granules of 20 B) unmap during/after the pass.
+    check(r.stream_arena_bytes > 0 && r.arena_peak_bytes >= r.peak_bytes &&
+              r.arena_peak_bytes == r.stream_arena_bytes,
+          "unified transient arena packs workspace inside the arena so arena_peak_bytes == stream_arena_bytes");
+    // Under the unified transient arena, streamed objects AND per-step workspace map once at step 0 (as one arena)
+    // and emit ZERO map/unmap VMM calls during or after the pass.
     const uint64_t arena_g = (r.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
-    check(r.vmm_map_calls_total == arena_g + 2 && r.vmm_unmap_calls_total == 1 &&
-              r.vmm_unmapped_granules_total == 2 && r.vmm_overhead_total_ms > 0.0,
-          "streaming arena maps once at step 0 and streamed objects emit zero unmaps");
+    check(r.vmm_map_calls_total == arena_g && r.vmm_unmap_calls_total == 0 &&
+              r.vmm_unmapped_granules_total == 0 && r.vmm_overhead_total_ms > 0.0,
+          "unified transient arena maps once at step 0 with zero workspace or streamed unmaps");
     interfaces::ManifestRequest req;
     req.rows = 128;
     req.pass_rows = 128;
@@ -376,6 +379,21 @@ int main() {
           "flat resource plan carries stream_arena_bytes");
     check(cp->pull_before_first[0].arena_offset != FLYX_RES_NO_ARENA_OFFSET,
           "flat resource plan stamps streaming-arena offsets onto pull pieces");
+    check(cp->steps[0].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET &&
+              cp->steps[1].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET &&
+              cp->steps[2].workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET,
+          "flat resource plan stamps workspace_arena_offset onto every workspace step");
+    check(r.held_peak_bytes == plan::simulate_flat_plan_held_peak(*cp, ~0u, vm.granule_bytes),
+          "walk held_peak_bytes matches backend publish sim byte-for-byte");
+
+    // Decode / non-arena workspace mode: workspace stays outside the arena and delta-resizes (10->20->30->0 = 2g).
+    plan::WalkOptions o_sep = o;
+    o_sep.include_workspace_in_arena = false;
+    const auto r_sep = plan::walk(m, plan::floor_plan(m), o_sep);
+    const uint64_t sep_arena_g = (r_sep.stream_arena_bytes + vm.granule_bytes - 1) / vm.granule_bytes;
+    check(r_sep.valid && r_sep.vmm_map_calls_total == sep_arena_g + 2 && r_sep.vmm_unmap_calls_total == 1 &&
+              r_sep.vmm_unmapped_granules_total == 2,
+          "include_workspace_in_arena=false preserves fixed-VA workspace delta-resize accounting");
 
     // Zero-timed VMM cost model is rejected (no silent 0.0 production pricing, F-08).
     plan::WalkOptions bad_vmm;
@@ -563,6 +581,168 @@ int main() {
     check(r.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 0 &&
               r.host_peak_by_kind[size_t(ObjectKind::staging)] == 600,
           "pinned peak by kind: ring under staging, pageable weights excluded");
+  }
+  {
+    // S2: decode Keep::lent row_result pieces live in the seq round arena (never ObjectTable), so decode walk +
+    // publish sim must add 0 phantom row granules when exclude_decode_lent_rows is enabled.
+    ResourceManifest m;
+    const int res_w = add(m, "L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 100000);
+    const int r0 = add(m, "h0", ObjectKind::row_result, OwnerKind::model, 0, 9216);
+    const int r1 = add(m, "h1", ObjectKind::row_result, OwnerKind::visit, 0, 9216);
+    const int r2 = add(m, "h2", ObjectKind::row_result, OwnerKind::visit, 1, 9216);
+    m.steps.push_back(step("s0", 0, {{res_w, 0, 100000, Access::read, 0, 0, 0, 0},
+                                     {r0, 0, 9216, Access::write, 9216, 0, 0, 0},
+                                     {r1, 0, 9216, Access::write, 9216, 0, 0, 0}}));
+    m.steps.push_back(step("s1", 0, {{res_w, 0, 100000, Access::read, 0, 0, 0, 0},
+                                     {r0, 0, 9216, Access::read, 0, 0, 0, 0},
+                                     {r1, 0, 9216, Access::read, 0, 0, 0, 0},
+                                     {r2, 0, 9216, Access::write, 9216, 0, 0, 0}}));
+    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::resident);
+    wp.keep[size_t(r0)] = plan::Keep::lent;
+    wp.keep[size_t(r1)] = plan::Keep::lent;
+    wp.keep[size_t(r2)] = plan::Keep::lent;
+    plan::WalkOptions wo;
+    wo.include_workspace_in_arena = false;
+    wo.exclude_decode_lent_rows = true;
+    wo.held_granule_bytes = plan::kLegacyVmmGranuleBytes;
+    const auto wr = plan::walk(m, wp, wo);
+    interfaces::ManifestRequest dreq;
+    dreq.phase = interfaces::ManifestPhase::decode;
+    dreq.round_rows = 1;
+    plan::StreamArenaOptions aopt;
+    aopt.include_workspace = false;
+    const auto ap = plan::plan_stream_arena(m, wp, wr, aopt);
+    const auto flat = plan::flatten_resource_plan(m, wr, dreq, 0, nullptr, &wp, &ap);
+    const uint64_t sim_peak =
+        plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes);
+    check(wr.valid && wr.held_peak_bytes == plan::kLegacyVmmGranuleBytes && sim_peak == wr.held_peak_bytes,
+          "S2: decode held_peak_bytes and publish sim count only resident weights (0 phantom lent row granules)");
+  }
+  {
+    // B1: unaligned follow-up turn (pos0 = 1000 cached prefix + 32768 new rows, sub_rows = 8192, alignment = 1024).
+    // Slices cut by layer_major_boundaries are [24, 8192, 8192, 8192, 8168] (total 32768 rows, H = 2304 -> 288 MiB
+    // per hidden object). Whole-segment direct mapping of all 49 hidden objects would map 49 * 288 MiB = 14,112 MiB
+    // (13.78 GiB). Verify the per-step live-root direct acquire/release policy bounds mapped row bytes by the live
+    // root set across all 48 Inkling-2 visits (6 prelude + 3x12 core + 6 coda, attn_res_block = 4) and releases to 0.
+    constexpr int kHidden = 2304;
+    constexpr uint64_t kRowBytes = uint64_t(kHidden) * sizeof(float);
+    constexpr int kTotalRows = 32768;
+    constexpr int kPos0 = 1000;
+    constexpr int kAlign = 1024;
+    constexpr int kSubRows = 8192;
+    std::vector<int> slice_rows;
+    {
+      int cur = 0;
+      const int rem_align = (kAlign - (kPos0 % kAlign)) % kAlign;
+      if (rem_align > 0 && rem_align < kTotalRows) {
+        slice_rows.push_back(rem_align);
+        cur += rem_align;
+      }
+      while (cur < kTotalRows) {
+        const int take = std::min(kSubRows, kTotalRows - cur);
+        slice_rows.push_back(take);
+        cur += take;
+      }
+    }
+    check(slice_rows.size() == 5 && slice_rows[0] == 24 && slice_rows[1] == 8192 && slice_rows[4] == 8168,
+          "unaligned follow-up turn (pos0=1000, 32768 rows, sub=8192) cuts into 5 slices [24, 8192, 8192, 8192, 8168]");
+
+    struct SliceSim {
+      int x_cur = -1, prelude_cur = -1, loop_bank_out = -1;
+      std::vector<int> res, prelude, loop;
+      std::vector<int> mapped;
+    };
+    std::vector<SliceSim> ss(slice_rows.size());
+    uint64_t live_bytes = 0, peak_bytes = 0;
+    size_t peak_live_objs = 0;
+    auto has_id = [](const std::vector<int>& v, int id) {
+      return std::find(v.begin(), v.end(), id) != v.end();
+    };
+    auto acquire = [&](size_t j, int id) {
+      if (id < 0 || has_id(ss[j].mapped, id)) return;
+      ss[j].mapped.push_back(id);
+      live_bytes += uint64_t(slice_rows[j]) * kRowBytes;
+      if (live_bytes > peak_bytes) peak_bytes = live_bytes;
+      if (ss[j].mapped.size() > peak_live_objs) peak_live_objs = ss[j].mapped.size();
+    };
+    auto gc = [&](size_t j) {
+      std::vector<int> roots;
+      auto add_r = [&](int id) {
+        if (id >= 0 && !has_id(roots, id)) roots.push_back(id);
+      };
+      add_r(ss[j].x_cur);
+      add_r(ss[j].prelude_cur);
+      add_r(ss[j].loop_bank_out);
+      for (int id : ss[j].res) add_r(id);
+      for (int id : ss[j].prelude) add_r(id);
+      for (int id : ss[j].loop) add_r(id);
+      std::vector<int> kept;
+      for (int id : ss[j].mapped) {
+        if (has_id(roots, id))
+          kept.push_back(id);
+        else
+          live_bytes -= uint64_t(slice_rows[j]) * kRowBytes;
+      }
+      ss[j].mapped.swap(kept);
+    };
+
+    // Embed writes h0 across all slices.
+    for (size_t j = 0; j < ss.size(); ++j) {
+      acquire(j, 0);
+      ss[j].x_cur = 0;
+      gc(j);
+    }
+    // 48 Inkling visits: prelude L0..L5 (v=0..5), 3x loop L6..L17 (v=6..41), coda L18..L23 (v=42..47).
+    int v = 0;
+    auto run_visit = [&](int phys, bool need_loop) {
+      const bool res_push = (phys % 4 == 0);
+      for (size_t j = 0; j < ss.size(); ++j) {
+        acquire(j, ss[j].x_cur);
+        acquire(j, v + 1);
+        for (int id : ss[j].res) acquire(j, id);
+        if (need_loop) {
+          acquire(j, ss[j].loop_bank_out);
+          for (int id : ss[j].loop) acquire(j, id);
+        }
+        if (res_push) ss[j].res.push_back(ss[j].x_cur);
+        ss[j].x_cur = v + 1;
+        gc(j);
+      }
+      ++v;
+    };
+    for (int p = 0; p < 6; ++p) run_visit(p, false);
+    for (size_t j = 0; j < ss.size(); ++j) {  // LOOP_PRELUDE
+      ss[j].prelude_cur = ss[j].x_cur;
+      ss[j].prelude = ss[j].res;
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+      if (pass > 0) {
+        for (size_t j = 0; j < ss.size(); ++j) {  // LOOP_NEXT
+          const size_t skip = ss[j].prelude.size() + 1;
+          ss[j].loop_bank_out = ss[j].x_cur;
+          ss[j].loop.clear();
+          for (size_t k = skip; k < ss[j].res.size(); ++k) ss[j].loop.push_back(ss[j].res[k]);
+          ss[j].x_cur = ss[j].prelude_cur;
+          ss[j].res = ss[j].prelude;
+          gc(j);
+        }
+      }
+      for (int p = 6; p < 18; ++p) run_visit(p, pass > 0);
+    }
+    for (int p = 18; p < 24; ++p) run_visit(p, false);
+    for (size_t j = 0; j < ss.size(); ++j) {  // HEAD + pass exit release
+      acquire(j, ss[j].x_cur);
+      for (int id : ss[j].res) acquire(j, id);
+      live_bytes -= uint64_t(ss[j].mapped.size()) * uint64_t(slice_rows[j]) * kRowBytes;
+      ss[j].mapped.clear();
+    }
+    const uint64_t one_hidden_bytes = uint64_t(kTotalRows) * kRowBytes;  // 288 MiB
+    const uint64_t whole_segment_bytes = 49ull * one_hidden_bytes;       // 14,112 MiB
+    check(v == 48 && live_bytes == 0, "unaligned 48-visit follow-up pass completes and releases all direct row bytes");
+    // Worst-case live root set across Inkling's 48 visits: res_depth(6) + loop_depth(2) + prelude_cur(1) +
+    // loop_bank_out(1) + x_cur(1) + visit_out(1) = 12 objects (12*288 = 3,456 MiB, < 25% of 49*288 = 14,112 MiB).
+    check(peak_live_objs <= 12 && peak_bytes <= 12ull * one_hidden_bytes && peak_bytes < whole_segment_bytes / 4,
+          "B1: live-root direct row GC bounds peak mapped bytes to live-slice need (<= 12x288 MiB vs 49x288 MiB)");
   }
   return test::finish("resource_walk_test");
 }

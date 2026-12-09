@@ -406,9 +406,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
   if (prefill) {
     // Carried prefill buffers only; all per-step temporaries (including loop_msg) live in the paged workspace
     // (carve_prefill_workspace). Class 5 (row_result) owns prefill x and every AttnRes/loop bank entry via the
-    // streaming arena / ObjectTable (bind_rows.h), so carried row-bank slabs (res_bank, prelude_*, loop_bank*) are
-    // deleted from prefill with no fallback; non-manifest models (n.max_bank == 0 && !has_paged_row_results) keep x.
-    const bool paged_rows = (n.max_bank > 0) || paged::has_paged_row_results(m);
+    // streaming arena / ObjectTable (bind_rows.h / paged_row_banks.h), so carried row-bank slabs (res_bank,
+    // prelude_*, loop_bank*) are deleted from prefill with no fallback; b->x is skipped iff Class 5 is active (S1).
+    const bool paged_rows = paged::has_paged_row_results(m);
     b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
     b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
     if (!paged_rows) b->x = carry_floats(H);
@@ -4027,6 +4027,14 @@ void seq_free(flyx_seq* s) {
     v.erase(std::remove(v.begin(), v.end(), s), v.end());
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
+  if (m && m->paged) {
+    std::lock_guard<std::mutex> plock(m->prefill_mu);
+    if (m->paged->direct_seq() == s) {
+      if (s->st) (void)cudaStreamSynchronize(s->st);
+      m->paged->release_direct_kv_holds();
+      if (m->paged->device_pool().lent_bytes() == 0) m->paged->device_pool().trim(0);
+    }
+  }
   if (m && m->offload) m->offload->on_session_close(m, s);
   delete s;
 }

@@ -41,6 +41,7 @@ void PagedPassScope::build_active_lists() {
     e.slice = st.slice;
     e.rows = st.rows;
     e.workspace_bytes = st.workspace_bytes;
+    e.workspace_arena_offset = st.workspace_arena_offset;
     filter(st.pull_for_next, &e.pull_for_next);
     filter(st.allocate, &e.allocate);
     filter(st.write_back, &e.write_back);
@@ -77,70 +78,6 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
   }
 }
 
-void PagedPassScope::attach_row_states(ResState* states, const int* slice_first_rows, const int* slice_rows,
-                                       int count) {
-  if (!active_ || !m_ || !states || !slice_first_rows || !slice_rows || count <= 0) return;
-  if (!has_paged_row_results(m_)) return;
-  if (!resolve_paged_hidden_objects(m_, /*chunk=*/0, &hidden_ids_)) return;
-
-  const size_t row_bytes = size_t(m_->hidden) * sizeof(float);
-  row_states_.assign(size_t(count), PagedRowState{});
-  attached_states_.resize(size_t(count), nullptr);
-  slice_offsets_.resize(size_t(count), 0);
-  slice_bytes_.resize(size_t(count), 0);
-  for (int j = 0; j < count; ++j) {
-    attached_states_[size_t(j)] = &states[j];
-    slice_offsets_[size_t(j)] = size_t(slice_first_rows[j]) * row_bytes;
-    slice_bytes_[size_t(j)] = size_t(slice_rows[j]) * row_bytes;
-    states[j].paged_rows = &row_states_[size_t(j)];
-  }
-
-  if (!plan_active_) {
-    // No matching published plan (direct api->prefill, calibration scratch, or unaligned multi-slice cut): map
-    // hidden[0..V] directly on their fixed VAs for this pass and release them on pass exit.
-    const size_t total_bytes = size_t(pass_rows_) * row_bytes;
-    if (total_bytes == 0) return;
-    auto& objs = m_->paged->objects();
-    direct_row_bytes_ = total_bytes;
-    direct_row_objs_.reserve(hidden_ids_.size());
-    for (int tid : hidden_ids_) {
-      if (tid < 0) continue;
-      objs.acquire_device_range(tid, 0, total_bytes, &direct_vmm_);
-      direct_row_objs_.push_back(tid);
-    }
-  }
-}
-
-void PagedPassScope::bind_row_step(int kind, int visit, int slice, bool need_loop, Pass* p) {
-  if (!rows_active() || !p || !p->res || slice < 0 || size_t(slice) >= row_states_.size()) return;
-  rebind_step_row_pointers(m_, kind, visit, hidden_ids_, slice_offsets_[size_t(slice)], slice_bytes_[size_t(slice)],
-                           need_loop, p->res, &p->v.b);
-}
-
-void PagedPassScope::restore_and_release_rows() noexcept {
-  for (size_t j = 0; j < attached_states_.size(); ++j) {
-    if (!attached_states_[j]) continue;
-    try {
-      restore_fixed_row_pointers(m_, attached_states_[j], slice_offsets_[j]);
-    } catch (...) {
-    }
-    attached_states_[j]->paged_rows = nullptr;
-  }
-  attached_states_.clear();
-  if (!direct_row_objs_.empty() && m_ && m_->paged) {
-    if (st_) (void)cudaStreamSynchronize(st_);
-    auto& objs = m_->paged->objects();
-    for (auto it = direct_row_objs_.rbegin(); it != direct_row_objs_.rend(); ++it) {
-      try {
-        objs.release_device_range(*it, 0, direct_row_bytes_, &direct_vmm_);
-      } catch (...) {
-      }
-    }
-    direct_row_objs_.clear();
-    direct_row_bytes_ = 0;
-  }
-}
-
 PagedPassScope::~PagedPassScope() {
   if (!active_ || !m_) return;
   try {
@@ -159,12 +96,10 @@ PagedPassScope::~PagedPassScope() {
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
-      restore_and_release_rows();
       if (release_on_exit_ && !has_paged_weights(m_) && m_->paged->device_pool().lent_bytes() == 0) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {
-      restore_and_release_rows();
       unmap_prefill_workspace(m_, st_, release_on_exit_);
     }
 
@@ -203,7 +138,6 @@ PagedPassScope::~PagedPassScope() {
       } catch (...) {
       }
     }
-    restore_and_release_rows();
   }
 }
 
@@ -233,12 +167,30 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
       active_step_ = int(step_idx);
       ++cursor_;
       const int ws_id = m_->paged->workspace_object();
-      const size_t mapped = ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes : 0;
-      if (min_ws_bytes > mapped) {
-        ++direct_grows_;
-        m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
+      const auto& st_entry = steps[step_idx];
+      const bool ws_in_arena =
+          (ws_id >= 0 && st_entry.workspace_bytes > 0 && st_entry.workspace_arena_offset != kNoArenaOffset);
+      if (ws_in_arena) {
+        if (min_ws_bytes > st_entry.workspace_bytes) {
+          throw std::out_of_range("PagedPassScope::begin_step: op workspace need (" + std::to_string(min_ws_bytes) +
+                                  " B) exceeds manifest step " + std::to_string(step_idx) +
+                                  " arena workspace (" + std::to_string(st_entry.workspace_bytes) +
+                                  " B); manifest op_sizing must match carve_prefill_workspace");
+        }
+        base_ = m_->paged->objects().current_device_ptr(ws_id, 0, st_entry.workspace_bytes);
+        // Workspace moved into a freshly bound arena slice that may contain prior step bytes: re-zero tile counters.
+        last_zeroed_sc_ = nullptr;
+        if (st_entry.workspace_bytes > pass_peak_ws_bytes_) pass_peak_ws_bytes_ = st_entry.workspace_bytes;
+        const size_t lent = m_->paged->device_pool().lent_bytes();
+        if (lent > pass_peak_lent_bytes_) pass_peak_lent_bytes_ = lent;
+      } else {
+        const size_t mapped = ws_id >= 0 ? m_->paged->objects().get(ws_id).mapped_bytes : 0;
+        if (min_ws_bytes > mapped) {
+          ++direct_grows_;
+          m_->paged->objects().map_device(ws_id, min_ws_bytes, &direct_vmm_);
+        }
+        refresh_ws_base(prev_mapped);
       }
-      refresh_ws_base(prev_mapped);
       // Refresh this step's paged K/V, ShortConv, and streamed weight pointers (expert_group dev_bases +
       // paged_groups, dense_weights, embed_weights, head_weights) from ObjectTable so kernels read the
       // active streaming-arena addresses (or fixed VA when resident).
@@ -262,7 +214,7 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
         }
       return base_;
     }
-    if (has_paged_weights(m_) || rows_active()) {
+    if (has_paged_weights(m_) || strict_steps_) {
       throw std::logic_error("PagedPassScope::begin_step: step mismatch at cursor=" + std::to_string(cursor_) +
                              " (expected kind=" + std::to_string(kind) + " visit=" + std::to_string(visit) +
                              " slice=" + std::to_string(slice) + ")");
@@ -287,8 +239,19 @@ uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
                                  : 0;
   if (plan_active_ && m_->paged && m_->paged->workspace_object() >= 0) {
     const int ws_id = m_->paged->workspace_object();
-    // Grow-only: this helper backs carve extents inside an open step, so it must never shrink the mapping under
-    // buffers the step already carved (the next begin_step resizes to the manifest size anyway).
+    if (active_step_ >= 0 && size_t(active_step_) < active_lists_.steps.size()) {
+      const auto& st_entry = active_lists_.steps[size_t(active_step_)];
+      if (st_entry.workspace_bytes > 0 && st_entry.workspace_arena_offset != kNoArenaOffset) {
+        if (bytes > st_entry.workspace_bytes) {
+          throw std::out_of_range("PagedPassScope::map_workspace_only: op workspace need (" +
+                                  std::to_string(bytes) + " B) exceeds active step " + std::to_string(active_step_) +
+                                  " arena workspace (" + std::to_string(st_entry.workspace_bytes) + " B)");
+        }
+        return base_;
+      }
+    }
+    // Grow-only: this helper backs carve extents inside an open fixed-VA step, so it must never shrink the mapping
+    // under buffers the step already carved (the next begin_step resizes to the manifest size anyway).
     const size_t target = std::max(vmm::round_up(bytes, m_->paged->objects().granule()), prev_mapped);
     if (target < prev_mapped && st_) CK(cudaStreamSynchronize(st_));
     m_->paged->objects().map_device(ws_id, target, &direct_vmm_);

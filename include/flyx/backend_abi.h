@@ -103,7 +103,9 @@ extern "C" {
 /* ABI 104: streaming arena for Keep::streamed objects (DESIGN_paged-inkling.md §12.2): flyx_res_keep enum and
  * flyx_res_object::keep, flyx_res_piece::arena_offset and copy_group (coalesced H2D spans), and
  * flyx_resource_plan::stream_arena_bytes / stream_arena_align / out_active_classes_mask. */
-#define FLYX_BACKEND_ABI_VERSION 104u
+/* ABI 105: unified transient arena packing per-step workspace [s, s] into the pre-mapped streaming arena:
+ * flyx_res_step::workspace_arena_offset (appended; FLYX_RES_NO_ARENA_OFFSET when workspace stays outside the arena). */
+#define FLYX_BACKEND_ABI_VERSION 105u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2166,6 +2168,7 @@ typedef struct {
   uint32_t release_offset, release_count;
   uint32_t host_release_offset, host_release_count;  /* ABI 101: whole-object host-backing releases after this step */
   uint32_t stage_offset, stage_count;  /* ABI 102: pageable pieces to copy into the pinned staging ring at this step */
+  uint64_t workspace_arena_offset;     /* ABI 105: offset of this step's workspace inside the streaming arena (FLYX_RES_NO_ARENA_OFFSET if outside) */
 } flyx_res_step;
 
 /* Measured per-granule VMM costs reported by the backend during set_resource_plan (ABI 100). */

@@ -693,6 +693,31 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
 }  // namespace
 
+void migrate_paged_weights_if_needed(flyx_bmodel* m) {
+  if (!m || !m->paged || !m->paged->has_plan()) return;
+  PagedRuntime& rt = *m->paged;
+  const ObjectTable& tbl = rt.objects();
+  bool any_weight_obj = false;
+  for (int tid = 0; tid < int(tbl.size()); ++tid) {
+    const auto& rec = tbl.get(tid);
+    if (rec.active && is_weight_class(rec.kind)) {
+      any_weight_obj = true;
+      break;
+    }
+  }
+  if (!any_weight_obj) return;
+  if (!m->offload || !m->offload->layers() || m->offload->layers()->weight_layers().empty()) {
+    rt.set_active_classes_mask(rt.active_classes_mask() & ~kWeightClassesMask);
+    return;
+  }
+  if (!m->paged_weights) {
+    m->paged_weights.reset(new PagedWeightsState());
+  }
+  if (!m->paged_weights->migrated) {
+    migrate_weights(m, *m->paged_weights);
+  }
+}
+
 void bind_paged_weights(flyx_bmodel* m) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
@@ -715,6 +740,11 @@ void bind_paged_weights(flyx_bmodel* m) {
     rt.set_active_classes_mask(rt.active_classes_mask() & ~kWeightClassesMask);
     return;
   }
+
+  // Phase 2 (load-time VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
+  // weight migration until the first executable plan (phase 0 prefill or phase 1 decode) publishes so
+  // load-time calibration rounds and startup layer-move measurements still see opened WeightPages intact.
+  if (rt.plan_phase() == 2u) return;
 
   if (!m->paged_weights) {
     m->paged_weights.reset(new PagedWeightsState());

@@ -37,6 +37,7 @@ struct StepEntry {
   int slice = 0;
   int rows = 0;
   size_t workspace_bytes = 0;
+  size_t workspace_arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (fixed VA)
   std::vector<StepPiece> pull_for_next;
   std::vector<StepPiece> allocate;
   std::vector<StepPiece> write_back;

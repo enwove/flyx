@@ -290,40 +290,38 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
       std::string verr;
       check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
             std::string("arena valid (") + label + "): " + verr);
-      // Verify streamed VMM granule counts are balanced and sum with resident + workspace granules to walk()'s totals.
+      // Verify streamed + workspace VMM granule counts reconcile with walk() (0 streamed/workspace unmaps).
       bool has_lent = false;
-      uint64_t res_g = 0, ws_map_g = 0, ws_unmap_g = 0, prev_ws = 0;
+      uint64_t res_g = 0;
       const uint64_t gran = plan::kLegacyVmmGranuleBytes;
       for (size_t i = 0; i < wp.keep.size(); ++i) {
         if (wp.keep[i] == plan::Keep::lent) has_lent = true;
         if (wp.keep[i] == plan::Keep::resident && m.objects[i].bytes > 0)
           res_g += (m.objects[i].bytes + gran - 1) / gran;
       }
-      for (const auto& sw : wr.steps) {
-        const uint64_t wg = sw.workspace_bytes > 0 ? (sw.workspace_bytes + gran - 1) / gran : 0;
-        if (wg > prev_ws) ws_map_g += wg - prev_ws;
-        else if (wg < prev_ws) ws_unmap_g += prev_ws - wg;
-        prev_ws = wg;
-      }
-      ws_unmap_g += prev_ws;  // finish_pass() unmaps remaining workspace (resource_walk.cpp:490)
-      // Verify walk() maps the single streaming arena once at step 0 with zero streamed unmaps,
-      // while legacy_vmm_*_granules still records the per-object map/unmap granules avoided.
       if (!has_lent) {
         const uint64_t arena_g = wr.stream_arena_bytes > 0 ? (wr.stream_arena_bytes + gran - 1) / gran : 0;
         check(ap.legacy_vmm_mapped_granules == ap.legacy_vmm_unmapped_granules &&
-                  arena_g + res_g + ws_map_g == wr.vmm_mapped_granules_total &&
-                  ws_unmap_g == wr.vmm_unmapped_granules_total,
-              std::string("streaming-arena VMM granules reconcile with walk() exactly (0 streamed unmaps) on ") + label);
+                  arena_g + res_g == wr.vmm_mapped_granules_total &&
+                  wr.vmm_unmapped_granules_total == 0,
+              std::string("unified transient-arena VMM granules reconcile with walk() (0 unmaps) on ") + label);
+      }
+      if (strat == plan::StreamArenaStrategy::largest_first) {
+        const auto flat = plan::flatten_resource_plan(m, wr, ring_req, 0, nullptr, &wp, &ap);
+        const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, gran);
+        check(wr.held_peak_bytes == sim_peak,
+              std::string("walk held_peak_bytes matches backend publish sim byte-for-byte on ") + label);
       }
 
-      const double peak_mib = double(ap.peak_streamed_bytes) / double(1ull << 20);
+      const double peak_mib = double(ap.peak_transient_bytes) / double(1ull << 20);
       const double arena_mib = double(ap.arena_bytes) / double(1ull << 20);
+      const double held_mib = double(wr.held_peak_bytes) / double(1ull << 20);
       const double gap_mib = arena_mib - peak_mib;
-      const double gap_pct = ap.peak_streamed_bytes > 0 ? (100.0 * gap_mib / peak_mib) : 0.0;
+      const double gap_pct = ap.peak_transient_bytes > 0 ? (100.0 * gap_mib / peak_mib) : 0.0;
       const char* sname = strat == plan::StreamArenaStrategy::step_order_first_fit ? "step_first_fit" : "largest_first ";
-      std::printf("  %-44s | %s | peak=%8.2f MiB | arena=%8.2f MiB | gap=%+7.2f MiB (%5.2f%%) | "
-                  "copies=%5llu -> %4llu | vmm_gran=%5llu/%5llu\n",
-                  label, sname, peak_mib, arena_mib, gap_mib, gap_pct, (unsigned long long)ap.raw_pull_pieces,
+      std::printf("  %-44s | %s | trans=%8.2f MiB | arena=%8.2f MiB | waste=%+6.2f MiB (%4.2f%%) | "
+                  "held=%8.2f MiB | copies=%5llu -> %4llu | vmm_gran=%5llu/%5llu\n",
+                  label, sname, peak_mib, arena_mib, gap_mib, gap_pct, held_mib, (unsigned long long)ap.raw_pull_pieces,
                   (unsigned long long)ap.coalesced_pull_copies, (unsigned long long)ap.legacy_vmm_mapped_granules,
                   (unsigned long long)ap.legacy_vmm_unmapped_granules);
     }
@@ -357,7 +355,8 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
 
     const uint32_t mask_c14 = (1u << uint32_t(ObjectKind::kv_exact)) | (1u << uint32_t(ObjectKind::recurrent_state)) |
                               (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::expert_group)) |
-                              (1u << uint32_t(ObjectKind::embed_weights)) | (1u << uint32_t(ObjectKind::head_weights));
+                              (1u << uint32_t(ObjectKind::embed_weights)) | (1u << uint32_t(ObjectKind::head_weights)) |
+                              plan::kWorkspaceClassBit;
     const uint32_t mask_c15 = mask_c14 | (1u << uint32_t(ObjectKind::row_result));
     auto dump_mask = [&](const char* tag, uint32_t mask) {
       plan::WalkOptions wmo = wo;
@@ -365,10 +364,11 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& model
       const plan::WalkResult wrm = plan::walk(g.manifest, wp, wmo);
       check(wrm.valid, std::string("ring2 pageable walk valid (") + tag + ")");
       const double mib = double(1ull << 20);
-      std::printf("  %-44s | vram_peak=%8.2f MiB (s%d) | arena_peak=%8.2f MiB (s%d) | arena=%8.2f MiB | "
+      std::printf("  %-44s | vram_peak=%8.2f MiB (s%d) | held_peak=%8.2f MiB (s%d) | arena=%8.2f MiB (waste %5.2f) | "
                   "pinned_peak=%8.2f MiB (s%d) | pageable=%8.2f MiB\n",
-                  tag, double(wrm.peak_bytes) / mib, wrm.peak_step, double(wrm.arena_peak_bytes) / mib,
-                  wrm.arena_peak_step, double(wrm.stream_arena_bytes) / mib, double(wrm.host_peak_bytes) / mib,
+                  tag, double(wrm.peak_bytes) / mib, wrm.peak_step, double(wrm.held_peak_bytes) / mib,
+                  wrm.held_peak_step, double(wrm.stream_arena_bytes) / mib,
+                  double(wrm.arena_packing_waste_bytes) / mib, double(wrm.host_peak_bytes) / mib,
                   wrm.host_peak_step, double(wrm.pageable_bytes) / mib);
     };
     dump_mask("ring2-pageable [before: Classes 1-4 mask]", mask_c14);
@@ -513,21 +513,22 @@ void test_walk_masked_arena_parity() {
   const auto wp = plan::floor_plan(m);
   const auto wr_unmasked = plan::walk(m, wp);
   check(wr_unmasked.valid, "unmasked mixed-kind walk valid");
-  check(wr_unmasked.stream_arena_bytes == 16384 + 8192 + 65536,
-        "unmasked walk sizes arena for dense + kv + row_result");
+  check(wr_unmasked.stream_arena_bytes == 16384 + 8192 + 65536 + 4096,
+        "unmasked unified transient arena sizes for dense + kv + row_result + workspace");
 
-  // Restrictive mask matching backend classes 1-4 (excludes row_result).
-  const uint32_t mask = (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::kv_exact));
+  // Restrictive mask matching backend classes 1-4 (excludes row_result; includes workspace).
+  const uint32_t mask = (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::kv_exact)) |
+                        plan::kWorkspaceClassBit;
   plan::WalkOptions wopt;
   wopt.stream_arena_kind_mask = mask;
   const auto wr_masked = plan::walk(m, wp, wopt);
   check(wr_masked.valid, "masked mixed-kind walk valid");
-  check(wr_masked.stream_arena_bytes == 16384 + 8192,
-        "masked walk excludes row_result from stream_arena_bytes");
+  check(wr_masked.stream_arena_bytes == 16384 + 8192 + 4096,
+        "masked walk excludes row_result and includes workspace in stream_arena_bytes");
   check(wr_masked.stream_arena_bytes < wr_unmasked.stream_arena_bytes,
         "masked walk stream_arena_bytes strictly smaller than unmasked");
-  check(wr_masked.arena_peak_bytes == wr_masked.stream_arena_bytes + 4096,
-        "masked walk arena_peak_bytes reflects masked arena + workspace");
+  check(wr_masked.arena_peak_bytes == wr_masked.stream_arena_bytes,
+        "masked walk arena_peak_bytes equals unified arena size (no double-counted workspace)");
 
   plan::StreamArenaOptions aopt;
   aopt.object_kind_mask = mask;
@@ -541,6 +542,68 @@ void test_walk_masked_arena_parity() {
   const auto flat = plan::flatten_resource_plan(m, wr_masked, req, 0, nullptr, &wp, &ap_masked);
   check(wr_masked.stream_arena_bytes == flat.header.stream_arena_bytes,
         "walk stream_arena_bytes equals flattened plan header stream_arena_bytes under restrictive mask");
+  check(wr_masked.held_peak_bytes ==
+            plan::simulate_flat_plan_held_peak(*flat.c_plan(), mask, plan::kLegacyVmmGranuleBytes),
+        "walk held_peak_bytes equals backend publish sim under restrictive mask");
+}
+
+// B2: packing per-step workspace [s, s] into the same transient arena eliminates temporal slack when the streamed
+// peak and the workspace peak occur on different steps.
+void test_workspace_in_arena_reclaims_temporal_slack() {
+  ResourceManifest m;
+  auto add = [&](const char* name, int layer, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, layer};
+    o.bytes = bytes;
+    return m.add_object(o);
+  };
+  const uint64_t KiB = 1024;
+  // Steps 0..3: streamed peak is at step 0 (w0=200 + prefetch w1=200 = 400 KiB, ws=4 KiB), while workspace peak
+  // is at step 2 (w2=20 + prefetch w3=20 = 40 KiB, ws=160 KiB). Separate arenas hold max(streamed)+ws_max =
+  // 400 + 160 = 560 KiB; unified transient arena holds max_s(streamed_s + prefetch_s + ws_s) = 404 KiB.
+  const int w0 = add("L0", 0, 200 * KiB);
+  const int w1 = add("L1", 1, 200 * KiB);
+  const int w2 = add("L2", 2, 20 * KiB);
+  const int w3 = add("L3", 3, 20 * KiB);
+  auto mk = [&](const char* name, int layer, int obj, uint64_t bytes, uint64_t ws) {
+    ResourceStep st;
+    st.name = name;
+    st.kind = StepKind::layer;
+    st.visit = layer;
+    st.physical_layer = layer;
+    st.workspace_carry_bytes = ws;
+    st.uses = {{obj, 0, bytes, Access::read, 0, 0, 0, 0}};
+    return st;
+  };
+  m.steps = {mk("s0", 0, w0, 200 * KiB, 4 * KiB), mk("s1", 1, w1, 200 * KiB, 4 * KiB),
+             mk("s2", 2, w2, 20 * KiB, 160 * KiB), mk("s3", 3, w3, 20 * KiB, 4 * KiB)};
+  const auto wp = plan::floor_plan(m);
+
+  plan::WalkOptions wo_sep;
+  wo_sep.include_workspace_in_arena = false;
+  const auto wr_sep = plan::walk(m, wp, wo_sep);
+
+  plan::WalkOptions wo_uni;
+  wo_uni.include_workspace_in_arena = true;
+  const auto wr_uni = plan::walk(m, wp, wo_uni);
+  check(wr_sep.valid && wr_uni.valid, "temporal-slack walks valid");
+  check(wr_uni.arena_peak_bytes < wr_sep.arena_peak_bytes,
+        "unified transient arena strictly beats separate streaming-arena + workspace peak");
+  check(wr_uni.arena_peak_bytes == wr_uni.stream_arena_bytes,
+        "unified arena_peak_bytes equals stream_arena_bytes (all objects streamed + workspace inside arena)");
+  const auto ap_uni = plan::plan_stream_arena(m, wp, wr_uni);
+  std::string verr;
+  check(ap_uni.valid && plan::validate_stream_arena(m, wp, wr_uni, ap_uni, &verr),
+        "unified temporal-slack arena validates: " + verr);
+  ManifestRequest req;
+  req.rows = 16;
+  req.pass_rows = 16;
+  const auto flat = plan::flatten_resource_plan(m, wr_uni, req, 0, nullptr, &wp, &ap_uni);
+  check(wr_uni.held_peak_bytes ==
+            plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, plan::kLegacyVmmGranuleBytes),
+        "unified temporal-slack held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
 }  // namespace
@@ -552,6 +615,7 @@ int main(int argc, char** argv) {
   test_pull_ahead_2_and_negative_validation();
   test_contiguous_raw_split_and_kind_mask();
   test_walk_masked_arena_parity();
+  test_workspace_in_arena_reclaims_temporal_slack();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);
