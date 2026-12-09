@@ -5903,7 +5903,9 @@ struct DecodeOnceDesc {
 };
 
 // Through estimate_load's shape model and its quote.  Needs a device to read the tuning table's GPU from
-// (resolve_tuning queries device 0), so it is skipped where none is visible; the same quote on the host is
+// (resolve_tuning queries device 0), so it is skipped where none is visible, and the kernels of the table its options
+// name (the RTX 5070 Ti's) for the loaded code, so it is skipped where the build has none (a release build on another
+// architecture's code, where resolve_tuning refuses the name); the same quote on the host is
 // lora_decode_once_estimate_quote's.
 void decode_once_estimate_quote() {
   size_t free_b = 0, total_b = 0;
@@ -5914,6 +5916,11 @@ void decode_once_estimate_quote() {
   }
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
+  if (const int code_cc = compiled_arch(); !gemm_tuning_compiled_for(target, code_cc)) {
+    std::printf("decode_once_estimate_quote: table rtx5070ti is not compiled for loaded sm_%d code, skipped\n",
+                code_cc);
+    return;
+  }
   DecodeOnceDesc layer(0);
   flyx_open_options opts{};
   opts.max_ctx = 4096;
