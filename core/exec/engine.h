@@ -479,6 +479,11 @@ class Engine {
   // Returns false with *err if a user-supplied --resource-plan file fails parsing, manifest validation, or fit check.
   bool publish_load_resource_manifest(std::string* err = nullptr);
   void publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned);
+  bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
+                                               std::span<const LayerShape> layers, std::string* err = nullptr);
+  bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
+  void ensure_decode_resource_plan();
+  bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
@@ -1527,6 +1532,11 @@ class Engine {
   std::optional<plan::VmmCostModel> resource_vmm_cost_;
   std::optional<plan::ResourcePlanFile> resource_plan_file_;
   std::string resource_plan_error_;
+  std::vector<LayerShape> default_resource_layers_;
+  int active_resource_phase_ = -1;
+  int active_prefill_res_rows_ = 0;
+  int active_prefill_res_sub_ = 0;
+  interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

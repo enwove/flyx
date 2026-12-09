@@ -744,8 +744,16 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
   }
   layer_weight_bytes(d, n_phys_, &layout.dense_bytes, &layout.expert_bytes);
   const auto layers = pass_layers();
-  layout.embed_bytes = layers.embed_bytes;
-  layout.head_bytes = layers.tied ? 0 : layers.head_bytes;
+  auto align256 = [](uint64_t b) { return (b + 255ull) & ~255ull; };
+  uint64_t embed_norm = 0, head_norm = 0;
+  for (int b = 0; b < d.n_blocks; ++b) {
+    if (d.blocks[b].kind == FLYX_BLOCK_EMBED && d.blocks[b].embed.has_norm && d.blocks[b].embed.norm.w >= 0)
+      embed_norm = view_bytes(d.weights[d.blocks[b].embed.norm.w].t);
+    if (d.blocks[b].kind == FLYX_BLOCK_HEAD && d.blocks[b].head.norm.w >= 0)
+      head_norm = view_bytes(d.weights[d.blocks[b].head.norm.w].t);
+  }
+  layout.embed_bytes = embed_norm ? align256(layers.embed_bytes) + embed_norm : layers.embed_bytes;
+  layout.head_bytes = layers.tied ? 0 : (head_norm ? align256(layers.head_bytes) + head_norm : layers.head_bytes);
   // The taps the program makes: after k visits' moe blocks (k = 0: the embedding's output).
   int done = 0;
   for (const flyx_node& n : prefill_program()) {

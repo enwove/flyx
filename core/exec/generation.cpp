@@ -897,6 +897,7 @@ bool Generation::finish_prefill() {
     s_->discard_after_isolation(iso_why);
     return fail(iso_why, false);
   }
+  e_->ensure_decode_resource_plan();
   result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;

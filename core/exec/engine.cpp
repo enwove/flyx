@@ -13841,6 +13841,14 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     log::warn("flyx: load resource walk failed: %s", resource_plan_error_.c_str());
     return true;
   }
+  default_resource_layers_.clear();
+  active_resource_phase_ = -1;
+  {
+    ResidencyFacts open_facts;
+    if (shape_executor().residency_facts(&open_facts, nullptr) && open_facts.available) {
+      default_resource_layers_ = std::move(open_facts.current);
+    }
+  }
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
@@ -13852,6 +13860,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     log::warn("flyx: set_resource_plan (load): %s", resource_plan_error_.c_str());
     return true;
   }
+  active_resource_phase_ = 2;
   if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
       measured_vmm.unmap_ms_per_granule > 0.0 && measured_vmm.access_ms_per_granule > 0.0) {
     plan::VmmCostModel vm;
@@ -13861,31 +13870,107 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
     resource_vmm_cost_ = vm;
   }
+  if (!default_resource_layers_.empty()) {
+    std::string dec_err;
+    if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
+      log::warn("flyx: initial decode resource plan failed: %s", dec_err.c_str());
+    }
+  }
   return true;
 }
 
-void Engine::publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned) {
-  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return;
+namespace {
+void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
+                                   int expert_group_size, bool decode_phase, plan::WalkPlan* wp) {
+  if (layers.size() < 2 || !wp) return;
+  const int g = std::max(expert_group_size, 1);
+  const size_t n_phys = layers.size() - 2;  // layers[0]=embed, layers[1..n_phys]=dense+experts, layers.back()=head
+  for (const auto& o : manifest.objects) {
+    if (o.id < 0 || size_t(o.id) >= wp->keep.size()) continue;
+    if (o.kind == interfaces::ObjectKind::embed_weights) {
+      wp->keep[size_t(o.id)] = layers.front().dense_on_device ? plan::Keep::resident : plan::Keep::host_read;
+    } else if (o.kind == interfaces::ObjectKind::head_weights) {
+      wp->keep[size_t(o.id)] =
+          layers.back().dense_on_device ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
+    } else if (o.kind == interfaces::ObjectKind::dense_weights && o.owner.kind == interfaces::OwnerKind::layer) {
+      const int p = o.owner.index;
+      if (p >= 0 && size_t(p) < n_phys) {
+        wp->keep[size_t(o.id)] =
+            layers[size_t(p) + 1].dense_on_device ? plan::Keep::resident : plan::Keep::streamed;
+      }
+    } else if (o.kind == interfaces::ObjectKind::expert_group && o.owner.kind == interfaces::OwnerKind::layer) {
+      const int p = o.owner.index;
+      if (p >= 0 && size_t(p) < n_phys) {
+        const int first_expert = o.part * g;
+        const bool resident = first_expert < layers[size_t(p) + 1].resident_experts;
+        wp->keep[size_t(o.id)] =
+            resident ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
+      }
+    }
+  }
+}
+}  // namespace
+
+bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   interfaces::ManifestRequest req;
-  req.phase = interfaces::ManifestPhase::prefill;
-  req.rows = rows;
-  req.pass_rows = rows;
-  req.context = std::max<int64_t>(opt_.max_ctx, rows);
+  req.phase = interfaces::ManifestPhase::decode;
+  req.rows = 1;
+  req.pass_rows = 1;
+  req.round_rows = 1;
+  req.context = std::max<int64_t>(opt_.max_ctx, 1);
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = (opt_.kv_method != "exact");
 
-  interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
-  int sub_rows = 0;
-  if (planned) {
-    order = planned->order;
-    sub_rows = planned->sub_rows;
-  } else if (owns_forced_shape(s)) {
-    std::lock_guard<std::mutex> lock(borrow_mu_);
-    order = forced_.shape.order;
-    sub_rows = forced_.shape.sub_rows;
+  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  if (manifest.objects.empty()) return true;
+
+  plan::WalkPlan wp = plan::floor_plan(manifest);
+  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
+  apply_layer_residency_to_walk(manifest, target, req.expert_group, /*decode_phase=*/true, &wp);
+
+  plan::WalkOptions wopt;
+  wopt.vmm = resource_vmm_cost_;
+  const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
+  if (!wr.valid) {
+    resource_plan_error_ = wr.error ? wr.error : "invalid decode resource walk";
+    if (err) *err = resource_plan_error_;
+    return false;
   }
-  if (order == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && rows > sub_rows) {
+  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
+    const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+    resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+    if (err) *err = resource_plan_error_;
+    return false;
+  }
+  active_resource_phase_ = 1;
+  active_prefill_res_rows_ = 0;
+  return true;
+}
+
+void Engine::ensure_decode_resource_plan() {
+  if (active_resource_phase_ == 1 || default_resource_layers_.empty()) return;
+  std::string dec_err;
+  if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
+    log::warn("flyx: decode resource plan transition failed: %s", dec_err.c_str());
+  }
+}
+
+bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
+                                                     std::span<const LayerShape> layers, std::string* err) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || width <= 0) return true;
+  interfaces::ManifestRequest req;
+  req.phase = interfaces::ManifestPhase::prefill;
+  req.rows = width;
+  req.pass_rows = width;
+  req.context = std::max<int64_t>(opt_.max_ctx, width);
+  req.speculation = (drafter_ != "none" && model_->drafters() > 0);
+  req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  req.kv_draft = (opt_.kv_method != "exact");
+
+  if (order == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && width > sub_rows) {
     req.order = interfaces::ManifestOrder::layer_by_layer;
     req.sub_rows = sub_rows;
   } else {
@@ -13894,31 +13979,65 @@ void Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
   }
 
   const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
-  if (manifest.objects.empty()) return;
+  if (manifest.objects.empty()) return true;
 
   plan::WalkPlan wp = plan::floor_plan(manifest);
   if (resource_plan_file_) {
     std::string why;
     if (!plan::build_walk_plan_from_file(*resource_plan_file_, manifest, &wp, &why)) {
       resource_plan_error_ = why;
+      if (err) *err = why;
       log::warn("flyx: prefill resource plan file failed: %s", why.c_str());
-      return;
+      return false;
     }
+  } else {
+    const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
+    apply_layer_residency_to_walk(manifest, target, req.expert_group, /*decode_phase=*/false, &wp);
   }
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
+    if (err) *err = resource_plan_error_;
     log::warn("flyx: prefill resource walk failed: %s", resource_plan_error_.c_str());
-    return;
+    return false;
   }
   const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+    if (err) *err = resource_plan_error_;
     log::warn("flyx: set_resource_plan (prefill): %s", resource_plan_error_.c_str());
+    return false;
   }
+  active_resource_phase_ = 0;
+  active_prefill_res_rows_ = width;
+  active_prefill_res_order_ = order;
+  active_prefill_res_sub_ = sub_rows;
+  return true;
+}
+
+void Engine::publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return;
+  interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+  int sub_rows = 0;
+  std::vector<LayerShape> layers;
+  if (planned) {
+    order = planned->order;
+    sub_rows = planned->sub_rows;
+    for (const auto& l : planned->layers) layers.push_back({l.dense_on_device, l.resident_experts});
+  } else if (owns_forced_shape(s)) {
+    std::lock_guard<std::mutex> lock(borrow_mu_);
+    order = forced_.shape.order;
+    sub_rows = forced_.shape.sub_rows;
+    layers = forced_.shape.layers;
+  }
+  if (active_resource_phase_ == 0 && active_prefill_res_rows_ == rows && active_prefill_res_order_ == order &&
+      active_prefill_res_sub_ == sub_rows) {
+    return;
+  }
+  (void)publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, nullptr);
 }
 
 }  // namespace flyx

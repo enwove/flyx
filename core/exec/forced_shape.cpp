@@ -107,7 +107,17 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
   note_forced_memory(0);
   ex.graph_captures(&forced_.captures_before, &forced_.capture_s_before);
   ShapeMoveReport out_move;
-  if (!forced_.shape.layers.empty() && !ex.apply_residency(forced_.shape.layers, &out_move, &err)) {
+  if (has_paged_resource_plan()) {
+    const double mt0 = os::now_ms();
+    if (!publish_prefill_resource_plan_for_shape(forced_.shape.width, forced_.shape.order, forced_.shape.sub_rows,
+                                                 forced_.shape.layers, &err)) {
+      rep = forced_.report;
+      return refuse(err);
+    }
+    out_move.wall_ms = os::now_ms() - mt0;
+    out_move.call_ms = out_move.wall_ms;
+    out_move.moved = true;
+  } else if (!forced_.shape.layers.empty() && !ex.apply_residency(forced_.shape.layers, &out_move, &err)) {
     rep = forced_.report;
     return refuse(err);
   }
@@ -120,7 +130,12 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
   const double t0 = os::now_ms();
   if (!ex.lower_prefill(forced_.shape, /*temporary=*/true, &plan, &err)) {
     // Put the residency back where it was before refusing, so the refusal leaves nothing moved.
-    if (out_move.moved) {
+    if (has_paged_resource_plan()) {
+      std::string back_err;
+      if (!publish_decode_resource_plan(facts.current, &back_err)) {
+        err += "; restoring the initial decode resource plan failed: " + back_err;
+      }
+    } else if (out_move.moved) {
       ShapeMoveReport back;
       std::string back_err;
       if (!ex.apply_residency(facts.current, &back, &back_err)) {
@@ -145,7 +160,17 @@ bool Engine::settle_forced_return_locked(std::string* note) {
   const ShapeExecutor ex = shape_executor();
   std::string err;
   ShapeMoveReport back;
-  if (!ex.apply_residency(forced_.default_layers, &back, &err)) {
+  if (has_paged_resource_plan()) {
+    const double t0 = os::now_ms();
+    if (!publish_decode_resource_plan(forced_.default_layers, &err)) {
+      forced_.report.refused = "return to the default decode resource plan refused: " + err;
+      if (note) *note = forced_.report.refused;
+      return false;
+    }
+    back.wall_ms = os::now_ms() - t0;
+    back.call_ms = back.wall_ms;
+    back.moved = true;
+  } else if (!ex.apply_residency(forced_.default_layers, &back, &err)) {
     forced_.report.refused = "return to the default residency refused: " + err;
     if (note) *note = forced_.report.refused;
     return false;
@@ -172,7 +197,8 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
   }
   forced_.width = 0;
   bool ok = true;
-  if (forced_.shape.decode == DecodeLayout::return_to_default && forced_.has_default && !forced_.shape.layers.empty()) {
+  if (forced_.shape.decode == DecodeLayout::return_to_default && forced_.has_default &&
+      (!forced_.shape.layers.empty() || has_paged_resource_plan())) {
     const bool another = inside_request && api_->request_boundary && s.seq() && api_->request_boundary(s.seq(), 2) != 0;
     forced_.return_due = true;
     if (another) {
@@ -207,11 +233,25 @@ bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx
   shape.sub_rows = plan.sub_rows;
   shape.decode = DecodeLayout::planner_choice;
   for (const auto& layer : plan.layers) shape.layers.push_back({layer.dense_on_device, layer.resident_experts});
-  if (!executor.check(shape, facts, err) || !executor.apply_residency(shape.layers, moved, err)) return false;
+  if (!executor.check(shape, facts, err)) return false;
+  if (has_paged_resource_plan()) {
+    const double mt0 = os::now_ms();
+    if (!publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, err))
+      return false;
+    moved->wall_ms = os::now_ms() - mt0;
+    moved->call_ms = moved->wall_ms;
+    moved->moved = true;
+  } else if (!executor.apply_residency(shape.layers, moved, err)) {
+    return false;
+  }
   if (!executor.lower_prefill(shape, true, handle, err)) {
     ShapeMoveReport back;
     std::string restoration;
-    if (moved->moved && !executor.apply_residency(facts.current, &back, &restoration)) {
+    if (has_paged_resource_plan()) {
+      if (!publish_decode_resource_plan(facts.current, &restoration)) {
+        *err += "; restoring the initial decode resource plan failed: " + restoration;
+      }
+    } else if (moved->moved && !executor.apply_residency(facts.current, &back, &restoration)) {
       *err += "; restoring the initial residency failed: " + restoration;
       isolate_plan_residency(*err);
     }
@@ -235,6 +275,14 @@ bool Engine::end_planned_shape(Session& s, flyx_plan* handle, std::span<const pl
   const auto& target = decode.empty() ? planned_shape_return_ : decode;
   const auto executor = shape_executor();
   auto apply = [&] {
+    if (has_paged_resource_plan()) {
+      const double t0 = os::now_ms();
+      if (!publish_decode_resource_plan(target, err)) return false;
+      moved->wall_ms = os::now_ms() - t0;
+      moved->call_ms = moved->wall_ms;
+      moved->moved = true;
+      return true;
+    }
     if (handle || !decode.empty()) return executor.apply_residency(target, moved, err);
     // A decode layout can be a VRAM-filling repartition. At the response boundary
     // there is no prefill workspace left to make room for simultaneous old and new pages.
