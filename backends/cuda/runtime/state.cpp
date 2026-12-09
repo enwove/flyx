@@ -1209,8 +1209,11 @@ uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_s
   }
   int ws_id = m->paged->workspace_object();
   if (ws_id < 0) {
-    const int max_r = std::min(std::max(m->max_ctx, 1), std::max(m->prefill_launch_rows, 1));
-    const size_t max_ws = std::max(bytes, prefill_max_workspace_bytes(m, max_r, std::max(m->max_ctx, max_r)));
+    // Reserve VA for the largest shape the model can run (rows up to max_ctx, as the load grid publishes):
+    // VA is address space only and pages map on demand, while a later grow would move the base under every
+    // pointer (session arenas, captured graphs) already carved from it.
+    const int max_r = std::max(m->max_ctx, 1);
+    const size_t max_ws = std::max(bytes, prefill_max_workspace_bytes(m, max_r, max_r));
     ws_id = m->paged->ensure_workspace_va(max_ws);
   }
   auto& objs = m->paged->objects();
@@ -1604,6 +1607,11 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
     }
   }
   decode_once_critical_widths(m, w_max, widths);
+  // Granule rounding of the steep per-row buffers steps at arbitrary widths; between sparse samples the aligned
+  // curve can bulge above the chord (measured short at 416 and at 4095 rows after the class-1 workspace carve),
+  // and a step can land between any two sampled widths. w_max is capped by kMaxPrefillRows, so sample every width:
+  // the envelope then bounds each width by construction. (Dry sizing only; this runs once at load.)
+  for (int w = 1; w <= w_max; ++w) widths.push_back(w);
   if (widths.empty()) {
     const uint64_t narrow = prefill_rows_bytes(m, 256), wide = prefill_rows_bytes(m, 1024);
     *out_row = wide > narrow ? (wide - narrow) / 768 : 0;
