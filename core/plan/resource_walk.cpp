@@ -173,8 +173,13 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     r.steps[size_t(step)].live.push_back(li);
   };
 
-  // resident objects: whole, always; host_bytes_needed tracks objects requiring host backing
+  // resident objects: whole, always; needs_host tracks objects requiring host backing, and the per-object
+  // first/last write-back and pull steps bound each one's live host-backing interval (peak computed below).
   std::vector<uint8_t> needs_host(m.objects.size(), 0);
+  const int kNoStep = int(n) + 1;
+  std::vector<int> host_first_wb(m.objects.size(), kNoStep), host_last_wb(m.objects.size(), -1);
+  std::vector<int> host_first_pull(m.objects.size(), kNoStep), host_last_pull(m.objects.size(), -1);
+  std::vector<int> host_first_use(m.objects.size(), kNoStep), host_last_use(m.objects.size(), -1);
   for (const ResourceObject& o : m.objects) {
     if (plan.keep[size_t(o.id)] == Keep::resident) {
       r.resident_bytes += o.bytes;
@@ -187,6 +192,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   for (const auto& [key, uses] : pieces) {
     const ResourceObject& o = m.objects[size_t(key.first)];
     const Keep how = plan.keep[size_t(key.first)];
+    host_first_use[size_t(key.first)] = std::min(host_first_use[size_t(key.first)], uses.front().step);
+    host_last_use[size_t(key.first)] = std::max(host_last_use[size_t(key.first)], uses.back().step);
     if (how == Keep::resident) continue;
     if (how == Keep::host_read) {
       for (const PieceUse& u : uses) {
@@ -324,6 +331,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       for (const Interval& p : pull_intervals) pull_bytes += p.second - p.first;
       if (pull_bytes > 0) {
         needs_host[size_t(key.first)] = 1;
+        host_first_pull[size_t(key.first)] = std::min(host_first_pull[size_t(key.first)], run.a);
+        host_last_pull[size_t(key.first)] = std::max(host_last_pull[size_t(key.first)], run.a);
         r.steps[size_t(run.a)].h2d_before += pull_bytes;
         r.h2d_total += pull_bytes;
         const int pull_step = run.a - plan.pull_ahead;
@@ -356,6 +365,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       const bool writes_back = run_writes[k] && (o.persistent || later);
       if (writes_back) {
         needs_host[size_t(key.first)] = 1;
+        host_first_wb[size_t(key.first)] = std::min(host_first_wb[size_t(key.first)], run.b);
+        host_last_wb[size_t(key.first)] = std::max(host_last_wb[size_t(key.first)], run.b);
         r.steps[size_t(run.b)].d2h_after += run_w_bytes[k];
         r.d2h_total += run_w_bytes[k];
         r.steps[size_t(run.b)].write_back.push_back({key.first, key.second, run_w_bytes[k], run_w_begin[k]});
@@ -378,8 +389,47 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
 
-  for (const ResourceObject& o : m.objects) {
-    if (needs_host[size_t(o.id)]) r.host_bytes_needed += o.bytes;
+  // Live host-backed peak: a persistent object and a weight object's host copy live for the whole pass (their
+  // backing exists before step 0 and is never freed inside it); a non-persistent object's pool backing lives from
+  // its first write-back (when the host copy materializes) to its last pull (after which the device copy is
+  // final), and the walk frees it there via release_host. host_bytes_ever_needed stays the plain sum for callers
+  // that need the ever-touched total; the peak is the number pinned-pool sizing and fit checks must use.
+  {
+    auto is_weight_kind = [](ObjectKind k) {
+      return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+             k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+    };
+    std::vector<std::array<uint64_t, 12>> host_by_step(n);
+    for (auto& a : host_by_step) a.fill(0);
+    for (const ResourceObject& o : m.objects) {
+      if (!needs_host[size_t(o.id)] || o.bytes == 0 || n == 0) continue;
+      r.host_bytes_ever_needed += o.bytes;
+      int b = 0, e = int(n) - 1;
+      if (!o.persistent && !is_weight_kind(o.kind)) {
+        if (host_first_wb[size_t(o.id)] < kNoStep) {
+          b = host_first_wb[size_t(o.id)];
+          e = std::max(host_last_pull[size_t(o.id)], host_last_wb[size_t(o.id)]);
+        } else {
+          b = host_first_pull[size_t(o.id)] < kNoStep ? host_first_pull[size_t(o.id)]
+                                                       : host_first_use[size_t(o.id)];
+          e = host_last_pull[size_t(o.id)] >= 0 ? host_last_pull[size_t(o.id)] : host_last_use[size_t(o.id)];
+        }
+        b = std::max(b, 0);
+        e = std::min(e, int(n) - 1);
+        if (e < b) continue;
+        r.steps[size_t(e)].release_host.push_back({o.id, 0, o.bytes, 0});
+      }
+      for (int s = b; s <= e; ++s) host_by_step[size_t(s)][size_t(o.kind)] += o.bytes;
+    }
+    for (size_t s = 0; s < n; ++s) {
+      uint64_t total = 0;
+      for (uint64_t v : host_by_step[s]) total += v;
+      if (total > r.host_peak_bytes) {
+        r.host_peak_bytes = total;
+        r.host_peak_step = int(s);
+        r.host_peak_by_kind = host_by_step[s];
+      }
+    }
   }
 
   // Exact per-granule VMM state tracking matching ObjectTable + PagePool (uniform 1-granule handles).
@@ -588,6 +638,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       add_pieces(ws.allocate, &fs.alloc_offset, &fs.alloc_count);
       add_pieces(ws.write_back, &fs.write_back_offset, &fs.write_back_count);
       add_pieces(ws.release, &fs.release_offset, &fs.release_count);
+      add_pieces(ws.release_host, &fs.host_release_offset, &fs.host_release_count);
     }
     out.steps.push_back(fs);
   }

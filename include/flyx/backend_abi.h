@@ -95,7 +95,9 @@ extern "C" {
 /* ABI 96 exposes unbacked expert prefixes and measures donor remaps separately from backing changes. */
 /* ABI 100 (paged-inkling step 2; 98-99 reserved by planner phase 2 step 3): additive resource manifest and walk
  * step-list structs plus optional flyx_backend_api::set_resource_plan so the backend executes from the manifest. */
-#define FLYX_BACKEND_ABI_VERSION 100u
+/* ABI 101: flyx_res_step gains host_release_offset/count (appended; existing field offsets unchanged) so the walk
+ * can say when a non-persistent object's host backing is freed, instead of the executor inferring it. */
+#define FLYX_BACKEND_ABI_VERSION 101u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2138,6 +2140,7 @@ typedef struct {
   uint32_t alloc_offset, alloc_count;
   uint32_t write_back_offset, write_back_count;
   uint32_t release_offset, release_count;
+  uint32_t host_release_offset, host_release_count;  /* ABI 101: whole-object host-backing releases after this step */
 } flyx_res_step;
 
 /* Measured per-granule VMM costs reported by the backend during set_resource_plan (ABI 100). */

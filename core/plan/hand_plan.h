@@ -72,7 +72,8 @@ interfaces::ManifestRequest hand_plan_request(const HandPlan& plan, const interf
 bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestRequest& actual, std::string* err);
 
 // Refuses (false, *err naming the peak step, what is live there, the need, the budget and the shortfall) when the
-// walk's peak live bytes exceed `device_budget_bytes`, or its host-backed bytes exceed `pinned_budget_bytes`.
+// walk's peak live bytes exceed `device_budget_bytes`, or its LIVE host-backed peak (host_peak_bytes, not the
+// ever-touched sum) exceeds `pinned_budget_bytes`.
 // A budget of 0 is unchecked (the engine does not know one).  For the by-kind breakdown of the peak step, walk
 // with WalkOptions::detail; without it the breakdown is by placement category.
 bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,

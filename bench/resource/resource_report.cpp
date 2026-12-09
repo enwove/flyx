@@ -170,6 +170,19 @@ int main(int argc, char** argv) {
                   {"round_rows", req.round_rows}, {"experts_resident", experts_resident}, {"hold", hold}};
   j["peak_step"] = r.peak_step;
   j["peak_bytes"] = r.peak_bytes;
+  j["host_peak_step"] = r.host_peak_step;
+  j["host_peak_bytes"] = r.host_peak_bytes;
+  j["host_bytes_ever_needed"] = r.host_bytes_ever_needed;
+  {
+    json by_kind = json::object();
+    static const ObjectKind kinds[] = {ObjectKind::dense_weights, ObjectKind::expert_group, ObjectKind::embed_weights,
+                                       ObjectKind::head_weights,    ObjectKind::drafter_weights, ObjectKind::kv_exact,
+                                       ObjectKind::kv_draft,       ObjectKind::recurrent_state, ObjectKind::row_result,
+                                       ObjectKind::feature_tap,    ObjectKind::staging,        ObjectKind::graph};
+    for (size_t k = 0; k < 12; ++k)
+      if (r.host_peak_by_kind[k] > 0) by_kind[kind_name(kinds[k])] = r.host_peak_by_kind[k];
+    j["host_peak_by_kind"] = by_kind;
+  }
   j["resident_bytes"] = r.resident_bytes;
   j["h2d_total"] = r.h2d_total;
   j["d2h_total"] = r.d2h_total;

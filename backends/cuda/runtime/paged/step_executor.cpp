@@ -499,6 +499,7 @@ void StepExecutor::end_step(size_t step_index) {
 
     const bool has_wb = !step.write_back.empty();
     const bool has_rel = !step.release.empty();
+    const bool has_hrel = !step.release_host.empty();
 
     // Two-phase validation for write_back and release BEFORE enqueuing any D2H or unmapping any VA.
     if (has_wb) {
@@ -520,6 +521,16 @@ void StepExecutor::end_step(size_t step_index) {
         const auto& rec = table_.get(p.object);
         if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
           throw std::out_of_range("paged StepExecutor::end_step: release range exceeds VA for " + rec.name);
+        }
+      }
+    }
+    if (has_hrel) {
+      for (const auto& p : step.release_host) {
+        if (p.object < 0)
+          throw std::invalid_argument("paged StepExecutor::end_step: negative release_host object id");
+        const auto& rec = table_.get(p.object);
+        if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset) {
+          throw std::out_of_range("paged StepExecutor::end_step: release_host range exceeds VA for " + rec.name);
         }
       }
     }
@@ -589,6 +600,21 @@ void StepExecutor::end_step(size_t step_index) {
         table_.release_device_range(p.object, p.offset, p.bytes, &stats_.vmm);
         ++stats_.release_ops;
         forget_acquisition(p);  // this pass no longer owns the range; abort/finish must not release it again
+      }
+    }
+
+    if (has_hrel) {
+      // Free whole-object host backing the walk retired at this step, after any write-back into it has committed
+      // (sync_and_commit_wb_for is a no-op when the release block above already committed this step's write-back).
+      sync_and_commit_wb_for(step.release_host);
+      std::vector<int> freed;
+      for (const auto& p : step.release_host) {
+        if (p.bytes == 0) continue;
+        bool seen = false;
+        for (int id : freed) seen = seen || id == p.object;
+        if (seen) continue;
+        freed.push_back(p.object);
+        table_.release_host_backing(p.object, &stats_.host_vmm);
       }
     }
   } catch (...) {

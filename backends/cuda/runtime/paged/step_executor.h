@@ -31,6 +31,7 @@ struct StepEntry {
   std::vector<StepPiece> allocate;
   std::vector<StepPiece> write_back;
   std::vector<StepPiece> release;
+  std::vector<StepPiece> release_host;  // whole objects whose host backing is freed after this step (walk-driven)
 };
 
 struct StepLists {
@@ -79,7 +80,8 @@ class StepExecutor {
   void begin_step(size_t step_index);
 
   // Finish step `i`: issue write_back(i) on the copy stream, drain streams before cuMemUnmap, verify persistent
-  // cleanliness, and release per-piece intervals back to PagePool.
+  // cleanliness, release per-piece intervals back to PagePool, then free host backing for release_host(i) objects
+  // (after their write-backs have committed).
   void end_step(size_t step_index);
 
   // Complete the pass, drain streams, finalize deferred timings and pending write-backs, and unmap workspace.

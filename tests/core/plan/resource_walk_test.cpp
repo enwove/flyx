@@ -442,7 +442,7 @@ int main() {
     check(l1_before_first, "pull_ahead=2 puts step 1 pull into pull_before_first");
     check(wr.steps[0].live_bytes == 310 && wr.peak_bytes == 310 && wr.peak_step == 0,
           "pull_ahead=2 keeps the earlier pull live at step 0 (peak 310 there)");
-    check(wr.host_bytes_needed == 300, "pull_ahead=2 host bytes are the three streamed layers");
+    check(wr.host_bytes_ever_needed == 300, "pull_ahead=2 host bytes are the three streamed layers");
     wp.pull_ahead = 0;
     check(!plan::walk(m, wp).valid, "pull_ahead=0 is refused");
   }
@@ -478,6 +478,45 @@ int main() {
     check(flat.header.pull_ahead == 2, "flatten carries WalkPlan pull_ahead into the header");
     check(flat.objects[size_t(resident_obj)].resident == 1 && flat.objects[size_t(streamed_obj)].resident == 0,
           "flatten carries Keep::resident into fo.resident");
+  }
+  {
+    // Live host peak, not the ever-touched sum: persistent KV and streamed weights count whole for the pass,
+    // transient row results count from first write-back to last pull, and the walk frees their host backing
+    // (release_host) at that last step — two disjoint transients never overlap, so peak < ever-needed sum.
+    ResourceManifest m;
+    const int w = add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, 0, 200);
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 100, 1, true);
+    const int ta = add(m, "tmpA", ObjectKind::row_result, OwnerKind::visit, 0, 50);
+    const int tb = add(m, "tmpB", ObjectKind::row_result, OwnerKind::visit, 1, 50);
+    const auto rd = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read, 0, 0, 0, 0}; };
+    const auto wr = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::write, b, 0, 0, 0}; };
+    const auto rw = [](int o, uint64_t b) { return StepUse{o, 0, b, Access::read_write, b, 0, 0, 0}; };
+    m.steps.push_back(step("s0", 0, {rd(w, 200), rw(kv, 100), wr(ta, 50)}));
+    m.steps.push_back(step("s1", 0, {rd(w, 200), rd(kv, 100)}));
+    m.steps.push_back(step("s2", 0, {rd(w, 200), rd(kv, 100), rd(ta, 50)}));
+    m.steps.push_back(step("s3", 0, {rd(w, 200), rd(kv, 100), wr(tb, 50)}));
+    m.steps.push_back(step("s4", 0, {rd(w, 200), rd(kv, 100)}));
+    m.steps.push_back(step("s5", 0, {rd(w, 200), rd(kv, 100), rd(tb, 50)}));
+    const auto r = plan::walk(m, plan::floor_plan(m));
+    check(r.valid, "host-peak walk is valid");
+    check(r.host_bytes_ever_needed == 400, "host ever-needed sums all four objects (200+100+50+50)");
+    check(r.host_peak_bytes == 350 && r.host_peak_step == 0,
+          "host peak is the live maximum (weights+KV+one transient), not the sum");
+    check(r.host_peak_by_kind[size_t(ObjectKind::dense_weights)] == 200 &&
+              r.host_peak_by_kind[size_t(ObjectKind::kv_exact)] == 100 &&
+              r.host_peak_by_kind[size_t(ObjectKind::row_result)] == 50,
+          "host peak breaks down by kind at the peak step");
+    const auto has_hrel = [&](size_t s, int obj) {
+      for (const auto& p : r.steps[s].release_host)
+        if (p.object == obj) return true;
+      return false;
+    };
+    check(has_hrel(2, ta) && has_hrel(5, tb) && !has_hrel(2, tb) && !has_hrel(5, ta),
+          "release_host frees each transient after its last pull");
+    bool kv_or_w_released = false;
+    for (const auto& st : r.steps)
+      for (const auto& p : st.release_host) kv_or_w_released = kv_or_w_released || p.object == kv || p.object == w;
+    check(!kv_or_w_released, "persistent objects and weights never release host backing mid-pass");
   }
   return test::finish("resource_walk_test");
 }

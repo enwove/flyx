@@ -13840,9 +13840,10 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
       return false;
     }
     if (opt_.verbose) {
-      log::info("flyx: hand plan '%s' validated: peak %.1f MiB (step %d), host %.1f MiB, pull_ahead=%d",
+      log::info("flyx: hand plan '%s' validated: peak %.1f MiB (step %d), host peak %.1f MiB (step %d), pull_ahead=%d",
                 opt_.resource_plan_file.c_str(), double(check_wr.peak_bytes) / double(1ull << 20),
-                check_wr.peak_step, double(check_wr.host_bytes_needed) / double(1ull << 20), wp.pull_ahead);
+                check_wr.peak_step, double(check_wr.host_peak_bytes) / double(1ull << 20),
+                check_wr.host_peak_step, wp.pull_ahead);
     }
   }
 

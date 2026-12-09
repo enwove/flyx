@@ -41,6 +41,7 @@ void PagedPassScope::build_active_lists() {
     filter(st.allocate, &e.allocate);
     filter(st.write_back, &e.write_back);
     filter(st.release, &e.release);
+    filter(st.release_host, &e.release_host);
     active_lists_.steps.push_back(std::move(e));
   }
 }

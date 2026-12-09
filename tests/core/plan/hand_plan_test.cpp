@@ -263,7 +263,7 @@ void pull_ahead_priced_by_hand() {
         "pull_ahead 1 issues each pull one step ahead");
   check(r1.pull_before_first.size() == 1 && r1.pull_before_first[0].object == 0,
         "pull_ahead 1 pulls layer 0 before the first step");
-  check(r1.host_bytes_needed == 300, "pull_ahead 1 host bytes: the three streamed layers, 300");
+  check(r1.host_bytes_ever_needed == 300, "pull_ahead 1 host bytes: the three streamed layers, 300");
 
   // pull_ahead 2, by hand: layer 1 is pulled before step 0 and live during step 0; layer 2 is pulled during
   // step 0 and live during steps 0 and 1.
@@ -283,7 +283,7 @@ void pull_ahead_priced_by_hand() {
   check(r2.steps[0].pull_for_next.size() == 1 && r2.steps[0].pull_for_next[0].object == 2 &&
             r2.steps[1].pull_for_next.empty(),
         "pull_ahead 2 issues layer 2's pull at step 0, still live at step 1");
-  check(r2.h2d_total == 300 && r2.host_bytes_needed == 300,
+  check(r2.h2d_total == 300 && r2.host_bytes_ever_needed == 300,
         "pull_ahead 2 moves the same bytes, only earlier (300 H2D, 300 host-backed)");
   check(!plan::walk(m, plan::WalkPlan{p1.keep, {}, 0}).valid, "pull_ahead 0 is refused by the walk");
 }
@@ -293,8 +293,8 @@ void fit_refusals_name_the_peak() {
   plan::WalkOptions detail;
   detail.detail = true;
   const auto wr = plan::walk(m, plan::keep_everything(m, Keep::streamed), detail);
-  check(wr.valid && wr.peak_bytes == 220 && wr.host_bytes_needed == 300,
-        "the toy walk's peak and host bytes for the fit checks");
+  check(wr.valid && wr.peak_bytes == 220 && wr.host_bytes_ever_needed == 300 && wr.host_peak_bytes == 300,
+        "the toy walk's peak and host bytes for the fit checks (weights live whole-pass, so peak == ever)");
 
   std::string err;
   check(plan::check_hand_plan_fit(wr, m, 220, 300, &err), "an exact budget fits (" + err + ")");
@@ -360,7 +360,7 @@ void print_peak_breakdown(const char* what, const ResourceManifest& m, const pla
               static_cast<unsigned long long>(w.lent_bytes), static_cast<unsigned long long>(w.streamed_bytes),
               static_cast<unsigned long long>(w.prefetch_bytes),
               static_cast<unsigned long long>(w.workspace_bytes),
-              static_cast<unsigned long long>(wr.host_bytes_needed));
+              static_cast<unsigned long long>(wr.host_bytes_ever_needed));
   std::map<std::string, uint64_t> by_kind;
   for (const auto& item : w.live)
     by_kind[item.object < 0 ? "workspace" : plan::hand_plan_object_kind_name(item.kind)] += item.bytes;

@@ -352,6 +352,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     copy_range(fs.alloc_offset, fs.alloc_count, &e.allocate);
     copy_range(fs.write_back_offset, fs.write_back_count, &e.write_back);
     copy_range(fs.release_offset, fs.release_count, &e.release);
+    copy_range(fs.host_release_offset, fs.host_release_count, &e.release_host);
 
     // Reject release overlapping pull_for_next on the same object & granule range.
     for (const auto& r : e.release) {
@@ -428,8 +429,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
     for (const auto& p : next_resident) sim_add(p);
     for (const auto& p : next_lists.pull_before_first) sim_add(p);
     consider_peak(0);
-    std::unordered_map<int, size_t> host_need_by_obj;
+    // Live host-backing peak, not the cumulative sum: an object's backing (pool-backed write-back targets only)
+    // grows to its furthest write-back end and is freed at its release_host step, so prewarm and the cap check
+    // size to what is simultaneously live (49 transient row-results peak at ~7 live, not 49).
+    std::unordered_map<int, size_t> host_live_by_obj;
     size_t host_total = 0;
+    size_t host_peak = 0;
     int host_exceed_step = -1;
     size_t cur_ws_bytes = 0;
     const bool ws_active = (active_classes_mask_ & object_class_bit(ObjectClass::workspace)) != 0;
@@ -451,20 +456,28 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
         const auto& rec = table_.get(p.object);
         if (!rec.external_host) {
           const size_t need = vmm::round_up(p.offset + p.bytes, gran);
-          size_t& slot = host_need_by_obj[p.object];
+          size_t& slot = host_live_by_obj[p.object];
           if (need > slot) {
             host_total += need - slot;
             slot = need;
           }
         }
       }
+      if (host_total > host_peak) host_peak = host_total;
       if (host_exceed_step < 0 && host_pool_.cap_bytes() < std::numeric_limits<size_t>::max() &&
           host_total > host_pool_.cap_bytes()) {
         host_exceed_step = int(si);
       }
       for (const auto& p : st.release) sim_sub(p);
+      for (const auto& p : st.release_host) {
+        const auto it = host_live_by_obj.find(p.object);
+        if (it != host_live_by_obj.end()) {
+          host_total -= it->second;
+          host_live_by_obj.erase(it);
+        }
+      }
     }
-    host_prewarm_bytes = host_total;
+    host_prewarm_bytes = host_peak;
     const size_t dev_cap = dev_pool_.cap_bytes();
     if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +

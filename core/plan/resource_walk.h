@@ -18,6 +18,7 @@
 // lists both costs in `gaps` so the planner can choose.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -71,6 +72,7 @@ struct StepWalk {
   std::vector<Piece> allocate;       // write-only or lent pieces mapped at this step with no H2D
   std::vector<Piece> release;        // pieces that leave the card after this step
   std::vector<Piece> write_back;     // pieces of host-resident objects this step changed (D2H before release)
+  std::vector<Piece> release_host;   // whole objects whose host backing is freed after this step (non-persistent, last use)
   std::vector<LiveItem> live;        // when WalkOptions::detail
   // VMM mapping counts and priced time under uniform 1-granule pool handles (populated when WalkOptions::vmm is set).
   uint32_t vmm_map_calls = 0;
@@ -116,7 +118,10 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
-  uint64_t host_bytes_needed = 0;  // total host-backed bytes required by streamed/host_read objects in this walk
+  uint64_t host_bytes_ever_needed = 0;  // sum over objects that ever need host backing (NOT the live peak: see below)
+  uint64_t host_peak_bytes = 0;         // peak live host-backed bytes at any step (the pinned-pool sizing number)
+  int host_peak_step = -1;
+  std::array<uint64_t, 12> host_peak_by_kind{};  // host_peak_bytes at host_peak_step, indexed by ObjectKind
   uint64_t resident_bytes = 0;  // objects resident for the whole walk
   uint64_t h2d_total = 0, d2h_total = 0, host_read_total = 0;
   uint64_t vmm_map_calls_total = 0;
