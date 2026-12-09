@@ -5987,8 +5987,9 @@ int main(int argc, char** argv) {
       }
 
       // A rewind into a committed round after prefill passes appended past it: the passes move the position on and
-      // not the round, so the round is still a rollback source of the recurrent state (ShortConv); the SWA ring (128
-      // slots, window 8) holds the positions the row there reads only while the passes have not gone round it.
+      // not the round, so the round is still a rollback source of the recurrent state (ShortConv); the SWA ring
+      // (320 manifest slots from kDefaultRingSessionRowsCap=256, window 8) holds the positions the row there reads
+      // only while the passes have not gone round it.
       // Within the ring, the rewind is taken and the rounds after it are those of the same rewind without the passes;
       // past it, the rewind is refused (0: the caller restores a checkpoint or prefills again), never a rollback that
       // reads slots overwritten since.
@@ -5999,8 +6000,8 @@ int main(int argc, char** argv) {
         flyx_gen_params gp{};
         gp.top_p = 1.f;
         const int P = int(prompt.size());
-        std::vector<int32_t> extra(240);
-        for (int i = 0; i < 240; ++i) extra[size_t(i)] = 7 + (i * 19) % 230;
+        std::vector<int32_t> extra(360);
+        for (int i = 0; i < 360; ++i) extra[size_t(i)] = 7 + (i * 19) % 230;
         // Prefill the prompt, three plain rounds (from positions P, P + 1 and P + 2), then `appended` tokens in passes
         // of at most 32 and of `appends` calls; then the rewind to P + 2 with another anchor, and 8 rounds.
         auto rewound = [&](int appended, int appends, int* rc) {
@@ -6035,12 +6036,12 @@ int main(int argc, char** argv) {
         int rc_none = -1, rc_within = -1, rc_past = -1;
         const auto after_none = rewound(0, 1, &rc_none);
         const auto after_within = rewound(8, 1, &rc_within);
-        (void)rewound(240, 2, &rc_past);
+        (void)rewound(360, 2, &rc_past);
         check(rc_none == 1 && rc_within == 1 && after_none.size() == 8 && same_tokens(after_within, after_none),
               "a rewind into a round after 8 appended tokens (inside the SWA ring) is taken, its rounds those of the "
               "rewind without them");
         check(rc_past == 0,
-              "a rewind into a round after prefill passes went round the SWA ring (240 tokens in two appends) is "
+              "a rewind into a round after prefill passes went round the SWA ring (360 tokens in two appends) is "
               "refused, not rolled back over overwritten slots (" + std::to_string(rc_past) + ")");
 
         // The same through sessions, from plain and DSpark rounds: a reply, a long continuation of the conversation
@@ -6056,7 +6057,7 @@ int main(int argc, char** argv) {
           std::vector<int32_t> convo = prompt;
           convo.insert(convo.end(), reply.begin(), reply.end());
           for (int turn = 0; turn < 2; ++turn) {
-            convo.insert(convo.end(), extra.begin() + 120 * turn, extra.begin() + 120 * (turn + 1));
+            convo.insert(convo.end(), extra.begin() + 180 * turn, extra.begin() + 180 * (turn + 1));
             (void)run_gen(s, convo, 1, false, {int32_t(convo.size())});
           }
           std::vector<int32_t> edit = prompt;
@@ -6065,7 +6066,7 @@ int main(int argc, char** argv) {
           GenerateResult res;
           const auto got = run_gen(s, edit, 12, false, {}, -1, &res);
           check(same_tokens(got, fresh_gen(*cu_plain, edit, 12, false)),
-                tag + ": the conversation edited back into a reply after 240 appended tokens == a fresh prefill (" +
+                tag + ": the conversation edited back into a reply after 360 appended tokens == a fresh prefill (" +
                     std::to_string(res.usage.reused_tokens) + " of " + std::to_string(edit.size()) + " reused)");
         }
       }
