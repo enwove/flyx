@@ -1247,7 +1247,9 @@ void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream, bool rele
       objs.unmap_device(ws_id);
     }
   }
-  if (release_to_driver && m->paged->device_pool().lent_bytes() == 0) {
+  // PagePool::trim(0) destroys only idle unlent granules; never gate it on lent_bytes() == 0,
+  // or freed workspace granules stay stranded in the pool whenever resident objects are mapped.
+  if (release_to_driver) {
     m->paged->device_pool().trim(0);
   }
 }
@@ -2416,7 +2418,10 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
     const int rc = fail_exception(e, "seq_new: ");
     return rc == -1 && dynamic_cast<const OutOfHostMemory*>(&e) ? FLYX_ERR_HOST_OOM : rc;
   }
-  {
+  // Capture-only scratch sequences (count_round_graphs) never execute kernels and are destroyed
+  // directly via delete without calling seq_free; registering them in active_seqs leaves a dangling
+  // flyx_seq* whose destroyed cudaStream_t crashes drain_model_weight_streams in nvcuda64.dll.
+  if (!capture_only) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
     if (allow_paged_kv && m->paged_kv_owner == nullptr) {
@@ -4059,12 +4064,23 @@ void seq_free(flyx_seq* s) {
       it = uses ? B.hits.erase(it) : std::next(it);
     }
   }
+  bool release_direct_kv = false;
   if (s && s->m) {
     std::lock_guard<std::mutex> slock(s->m->active_seqs_mu);
     auto& v = s->m->active_seqs;
     v.erase(std::remove(v.begin(), v.end(), s), v.end());
     if (s->m->paged_kv_owner == s) const_cast<flyx_bmodel*>(s->m)->paged_kv_owner = nullptr;
-    if (s->m->paged && s->m->paged->direct_seq() == s) s->m->paged->set_direct_seq(nullptr);
+    if (s->m->paged && s->m->paged->direct_seq() == s) {
+      s->m->paged->set_direct_seq(nullptr);
+      release_direct_kv = true;
+    }
+  }
+  if (release_direct_kv) {
+    // Return direct-path KV pages owned by this dying sequence so calibration / scratch
+    // sequences do not pin KV VRAM across subsequent load probes.
+    if (s->st) (void)cudaStreamSynchronize(s->st);
+    s->m->paged->release_direct_kv_holds();
+    s->m->paged->device_pool().trim(0);
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->offload) m->offload->on_session_close(m, s);

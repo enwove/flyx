@@ -338,6 +338,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       d.key = key;
       d.slices = std::max<int>(fo.slices, 1);
       d.persistent = fo.persistent != 0;
+      d.host_pageable = fo.host_pageable != 0;
       d.bytes = size_t(fo.bytes);
       d.va_bytes = size_t(std::max(fo.max_bytes, fo.bytes));
       tid = table_.add_object(d);
@@ -578,14 +579,16 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         }
       }
     }
-    // The pinned staging ring ((pull_ahead + 1) slots of the largest staged piece) is live for the whole pass
-    // alongside the write-back backing, so it adds to both the prewarm target and the cap check.
+    // The pinned staging ring (cudaHostAlloc inside StepExecutor) is live for the whole pass alongside the
+    // pool-backed write-back backing: include it in the host_cap fit check, while host_pool_.prewarm sizes to
+    // host_peak alone so we never double-allocate staging bytes in both host_pool_ and cudaHostAlloc.
     size_t max_stage_piece = 0;
     for (const auto& p : next_lists.stage_before_first) max_stage_piece = std::max(max_stage_piece, p.bytes);
     for (const auto& st : next_lists.steps)
       for (const auto& p : st.stage) max_stage_piece = std::max(max_stage_piece, p.bytes);
     const size_t stage_ring_bytes = max_stage_piece > 0 ? size_t(pull_ahead + 1) * max_stage_piece : 0;
-    host_prewarm_bytes = host_peak + stage_ring_bytes;
+    host_prewarm_bytes = host_peak;
+    const size_t host_cap_need = host_peak + stage_ring_bytes;
     const size_t dev_cap = dev_pool_.cap_bytes();
     if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +
@@ -596,12 +599,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                               "plan's live bytes at the peak step");
     }
     const size_t host_cap = host_pool_.cap_bytes();
-    if (host_cap < std::numeric_limits<size_t>::max() && host_prewarm_bytes > host_cap) {
+    if (host_cap < std::numeric_limits<size_t>::max() && host_cap_need > host_cap) {
       const int step = host_exceed_step >= 0 ? host_exceed_step : int(next_lists.steps.size()) - 1;
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated pinned-host peak (" +
-                              std::to_string(host_prewarm_bytes) + " B at step " + std::to_string(step) +
+                              std::to_string(host_cap_need) + " B at step " + std::to_string(step) +
                               ") exceeds host pool cap (" + std::to_string(host_cap) + " B) by " +
-                              std::to_string(host_prewarm_bytes - host_cap) +
+                              std::to_string(host_cap_need - host_cap) +
                               " B; the cap is the pinned-RAM budget for write-back backing, so raise it or shrink "
                               "the plan's write-back footprint");
     }

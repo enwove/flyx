@@ -289,6 +289,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.key = desc.key;
     rec.slices = std::max(desc.slices, 1);
     rec.persistent = desc.persistent;
+    rec.host_pageable = desc.host_pageable;
     rec.va_bytes = va_bytes;
     rec.logical_bytes = desc.bytes;
     rec.granule = gran;

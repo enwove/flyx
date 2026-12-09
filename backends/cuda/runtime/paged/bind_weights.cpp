@@ -79,7 +79,8 @@ struct HostSlab {
 
   uint8_t* ptr() const { return vmm_va ? reinterpret_cast<uint8_t*>(vmm_va) : pageable_ptr; }
 
-  void allocate(flyx_bmodel* m, size_t bytes, bool require_pinned, int device, size_t gran) {
+  void allocate(flyx_bmodel* m, size_t bytes, bool require_pinned, int device, size_t gran,
+                size_t pinned_reserve = kPinnedOverflowReserve, bool prefer_pageable = false) {
     release();
     if (!bytes) return;
     owner = m;
@@ -87,13 +88,13 @@ struct HostSlab {
     const size_t rounded = vmm::round_up(bytes, gran);
 
     bool use_pinned = require_pinned;
-    if (!use_pinned) {
+    if (!use_pinned && !prefer_pageable) {
       uint64_t room = query_pinned_budget(m->opt);
       if (m->opt.pinned_host_mb >= 0) {
         const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
         room = room > used ? (room - used) : 0;
       }
-      use_pinned = (rounded + kPinnedOverflowReserve <= room) && ensure_commit_headroom(rounded);
+      use_pinned = (rounded + pinned_reserve <= room) && ensure_commit_headroom(rounded);
     }
 
     if (use_pinned) {
@@ -406,6 +407,27 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     });
   }
 
+  // Reserve WDDM pinned headroom for host_pool_ write-backs (persistent KV/ShortConv + live row-result
+  // bank window) plus session/staging buffers before optional decode-resident weight slabs take pinned VMM.
+  // Without this reserve, optional weight slabs consume WDDM's non-local pinned budget down to 1 GiB and
+  // host_pool_'s cuMemSetAccess fails with CUDA_ERROR_OUT_OF_MEMORY mid-prefill.
+  size_t persistent_wb_bytes = 0;
+  size_t max_row_obj_bytes = 0;
+  size_t row_obj_count = 0;
+  for (int tid = 0; tid < int(tbl.size()); ++tid) {
+    const auto& rec = tbl.get(tid);
+    if (!rec.active) continue;
+    if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+      persistent_wb_bytes = size_add(persistent_wb_bytes, rec.va_bytes);
+    } else if (rec.kind == ObjectClass::row_result || rec.kind == ObjectClass::feature_tap) {
+      max_row_obj_bytes = std::max(max_row_obj_bytes, rec.va_bytes);
+      ++row_obj_count;
+    }
+  }
+  const size_t live_row_slots = std::min(row_obj_count, size_t(std::max(1, m->need.max_bank)) + 4);
+  const size_t pinned_reserve =
+      size_add(kPinnedOverflowReserve, size_add(persistent_wb_bytes, size_mul(live_row_slots, max_row_obj_bytes)));
+
   // Helper to migrate one dense/embed/head object (across all visits sharing physical layer) from LayerRing
   // into a HostSlab and immediately free its Band(s).
   auto migrate_dense_obj = [&](int tid, ObjectClass kind, int phys_layer, std::span<const int> wl_list,
@@ -434,7 +456,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     obj.weight_layers.assign(wl_list.begin(), wl_list.end());
     obj.blocks = std::move(blocks);
     obj.packed_bytes = probe.total_bytes;
-    obj.host.allocate(m, slab_bytes, require_pinned || probe.host_read, st.device, st.host_granule);
+    obj.host.allocate(m, slab_bytes, require_pinned || probe.host_read, st.device, st.host_granule, pinned_reserve,
+                      rec.host_pageable);
     if (slab_bytes > probe.total_bytes) {
       // Zero-pad slack between packed weights and manifest logical_bytes so whole-object copies are deterministic.
       if (obj.host.gpu_accessible)
@@ -502,9 +525,12 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       pe.old_pair = moe0.mapped;
       const int n_groups = int(tids.size());
       const int E = moe0.n_experts;
-      const int wl0 = pe.el.weight_layers.front();
-      pe.init_res =
-          size_t(wl0) < m->opt.layer_residency.size() ? m->opt.layer_residency[size_t(wl0)].resident_experts : 0;
+      pe.init_res = E;
+      for (int wl : pe.el.weight_layers) {
+        const int r =
+            size_t(wl) < m->opt.layer_residency.size() ? m->opt.layer_residency[size_t(wl)].resident_experts : 0;
+        if (r < pe.init_res) pe.init_res = r;
+      }
       pe.el.n_experts = E;
       pe.el.groups.resize(size_t(n_groups));
 
@@ -575,7 +601,15 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         total_layer_bytes += slab_bytes;
       }
 
-      pe.el.layer_host.allocate(m, total_layer_bytes, require_pinned, st.device, st.host_granule);
+      bool layer_prefers_pageable = n_groups > 0;
+      for (int gi = 0; gi < n_groups; ++gi) {
+        if (!tbl.get(pe.el.groups[size_t(gi)].tid).host_pageable) {
+          layer_prefers_pageable = false;
+          break;
+        }
+      }
+      pe.el.layer_host.allocate(m, total_layer_bytes, require_pinned, st.device, st.host_granule, pinned_reserve,
+                                layer_prefers_pageable);
       uint8_t* const layer_base = pe.el.layer_host.ptr();
       for (int gi = 0; gi < n_groups; ++gi) {
         auto& entry = pe.el.groups[size_t(gi)];

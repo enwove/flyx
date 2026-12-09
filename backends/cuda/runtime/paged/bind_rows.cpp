@@ -272,9 +272,9 @@ ProbeRowGuard::~ProbeRowGuard() {
       } catch (...) {
       }
     }
-    if (m_->paged->device_pool().lent_bytes() == 0) {
-      m_->paged->device_pool().trim(0);
-    }
+    // trim(0) releases only idle unlent granules; do not leave freed probe row granules stranded
+    // when resident objects are mapped.
+    m_->paged->device_pool().trim(0);
   }
 }
 

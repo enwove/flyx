@@ -216,13 +216,20 @@ class StepExecutor {
   };
   struct StagePending {
     StepPiece piece;
-    int slot = -1;
+    size_t buf_off = 0;
+    size_t buf_bytes = 0;
     uint64_t seq = 0;
   };
-  std::vector<uint8_t*> stage_ring_;       // pinned staging slots (cudaHostAlloc)
-  std::vector<int> slot_pull_event_;       // per slot: pull_done ring slot whose completion frees it (-1 = free)
-  int stage_next_slot_ = 0;
+  struct StageInFlight {
+    size_t buf_off = 0;
+    size_t buf_bytes = 0;
+    int pull_slot = -1;  // pull_done_ ring slot whose completion frees [buf_off, buf_off + buf_bytes)
+  };
+  uint8_t* stage_buf_ = nullptr;      // single contiguous pinned ring buffer (cudaHostAlloc)
+  size_t stage_cap_ = 0;              // capacity of stage_buf_ in bytes
+  size_t stage_write_pos_ = 0;        // next write cursor inside stage_buf_
   std::deque<StagePending> stage_pending_;
+  std::deque<StageInFlight> stage_in_flight_;
   std::thread stage_thread_;
   std::mutex stage_mu_;
   std::condition_variable stage_cv_, stage_done_cv_;

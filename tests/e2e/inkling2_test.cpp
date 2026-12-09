@@ -1884,10 +1884,11 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
                                     .backend_opts = base_opts + ",prefill_layer_major=auto"});
     const int w_plain = plain_auto->prefill_chunk();
     const int w_draft = dspark_auto->prefill_chunk();
-    // Class 1's carve counts DSpark taps as carried rows (once, on both sides of the budget), so DSpark now
-    // widens past plain; the invariant that matters is both widen past base with identical logits (below).
-    check(w_plain > base_chunk && w_draft > base_chunk && w_draft > w_plain,
-          "layer-major auto: DSpark widens past plain (plain=" + std::to_string(w_plain) +
+    // Class 5 removed carried row-bank slabs (x, res_bank) from the static prefill_slab, so plain now has
+    // zero carried row-bank overhead while DSpark still carries its feats tap buffer; the invariant that
+    // matters is that both widen past base with bit-identical logits and greedy tokens (below).
+    check(w_plain > base_chunk && w_draft > base_chunk,
+          "layer-major auto: both plain and DSpark widen past base (plain=" + std::to_string(w_plain) +
               ", dspark=" + std::to_string(w_draft) + ", base=" + std::to_string(base_chunk) + ")");
     check(plain_auto->prefill_base() == base_chunk && dspark_auto->prefill_base() == base_chunk,
           "layer-major auto: both plain and DSpark preserve prefill_base=" + std::to_string(base_chunk) +

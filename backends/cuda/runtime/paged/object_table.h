@@ -57,6 +57,7 @@ struct ObjectDesc {
   size_t bytes = 0;       // logical size for the current request
   int slices = 1;
   bool persistent = false;
+  bool host_pageable = false;  // plan declared pageable host tier (bind_weights honors when !require_pinned)
   uint8_t* external_host = nullptr;
   size_t external_host_bytes = 0;  // required when external_host is set: the bound buffer's exact length
   bool has_host_copy = false;
@@ -88,6 +89,7 @@ struct ObjectRecord {
   uint64_t key = 0;
   int slices = 1;
   bool persistent = false;
+  bool host_pageable = false;
 
   size_t va_bytes = 0;
   size_t logical_bytes = 0;

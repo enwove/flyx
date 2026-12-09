@@ -2234,6 +2234,13 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    // Load-time phase-2 startup probes (round_dispatch, graph_capture) can launch a decode round
+    // on a fresh scratch sequence without a preceding prefill pass. Ensure direct KV/ShortConv
+    // holds are mapped before the round touches their fixed VAs; seq_free releases them on exit.
+    if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 2u &&
+        !paged::has_paged_weights(s->m)) {
+      paged::ensure_direct_kv_mapped(s->m, s, s->st);
+    }
     if (s->m->offload) {
       if (take_cold) s->m->offload->take_cold_error(s);
       // A prompt end's expert moves, after its first token went out and before the rounds they pay for (no page lock

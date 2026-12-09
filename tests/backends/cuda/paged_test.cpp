@@ -1834,6 +1834,105 @@ void test_pageable_stage_pull() {
   std::free(hb);
 }
 
+// Multi-piece pageable staging ring: when one step stages many pageable pieces (e.g. dense + 16 expert
+// groups) with stage_ahead=2 and pull_ahead=1, every staged piece must survive in the circular pinned
+// staging buffer until its pull consumes it (never overwritten by sibling pieces in the same step),
+// consecutive pieces coalesce into fewer H2D copies, and streamed VMM calls stay zero.
+void test_stream_arena_multipiece_pageable_stage_ring() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  const size_t piece_bytes = 256 * 1024;  // 256 KiB per piece; 6 pieces = 1.5 MiB < 1 granule
+  constexpr int kPiecesPerStep = 6;
+  constexpr int kSteps = 3;
+  const size_t step_bytes = size_t(kPiecesPerStep) * piece_bytes;
+  const size_t arena_bytes = ((2 * step_bytes + g - 1) / g) * g;
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(arena_bytes);
+
+  // Create 2*kPiecesPerStep distinct pageable objects (group A used at steps 0 & 2, group B at step 1).
+  std::vector<int> ids;
+  std::vector<uint32_t*> bufs;
+  std::vector<uint32_t> seeds;
+  for (int i = 0; i < 2 * kPiecesPerStep; ++i) {
+    uint32_t* buf = static_cast<uint32_t*>(std::malloc(piece_bytes));
+    EXPECT(buf != nullptr);
+    const uint32_t seed = 0x51000000u + (uint32_t(i) << 16);
+    for (size_t w = 0; w < piece_bytes / sizeof(uint32_t); ++w) buf[w] = seed + uint32_t(w);
+    ObjectDesc d;
+    d.name = "mp_" + std::to_string(i);
+    d.kind = ObjectClass::expert_group;
+    d.va_bytes = piece_bytes;
+    d.bytes = piece_bytes;
+    d.host_pageable = true;
+    const int id = table.add_object(d);
+    table.bind_external_host(id, reinterpret_cast<uint8_t*>(buf), true, piece_bytes);
+    ids.push_back(id);
+    bufs.push_back(buf);
+    seeds.push_back(seed);
+  }
+
+  StepLists lists;
+  lists.pull_ahead = 1;
+  lists.stage_ahead = 2;
+  // Step 0 uses group A (ids[0..5]) at arena offset 0; step 1 uses group B (ids[6..11]) at step_bytes;
+  // step 2 reuses group A at arena offset 0 after step 0 releases it.
+  for (int k = 0; k < kPiecesPerStep; ++k) {
+    lists.stage_before_first.push_back({ids[k], 0, piece_bytes, 0});
+    lists.pull_before_first.push_back({ids[k], 0, piece_bytes, 0, size_t(k) * piece_bytes, /*copy_group=*/0});
+  }
+  StepEntry s0, s1, s2;
+  // With stage_ahead=2: before_first stages step 0 & step 1, s0 stages step 2.
+  for (int k = 0; k < kPiecesPerStep; ++k) {
+    lists.stage_before_first.push_back({ids[kPiecesPerStep + k], 0, piece_bytes, 0});
+    s0.stage.push_back({ids[k], 0, piece_bytes, 0});
+    s0.pull_for_next.push_back(
+        {ids[kPiecesPerStep + k], 0, piece_bytes, 0, step_bytes + size_t(k) * piece_bytes, /*copy_group=*/1});
+    s0.release.push_back({ids[k], 0, piece_bytes, 0, size_t(k) * piece_bytes});
+    s1.pull_for_next.push_back({ids[k], 0, piece_bytes, 0, size_t(k) * piece_bytes, /*copy_group=*/2});
+    s1.release.push_back({ids[kPiecesPerStep + k], 0, piece_bytes, 0, step_bytes + size_t(k) * piece_bytes});
+    s2.release.push_back({ids[k], 0, piece_bytes, 0, size_t(k) * piece_bytes});
+  }
+  lists.steps = {s0, s1, s2};
+
+  CudaStream compute;
+  compute.create();
+  StepExecutor exec(table);
+  exec.start_pass(lists, compute);
+
+  auto check_group = [&](int base_idx) {
+    for (int k = 0; k < kPiecesPerStep; ++k) {
+      const int idx = base_idx + k;
+      const uint8_t* ptr = table.current_device_ptr(ids[idx]);
+      EXPECT(ptr != nullptr);
+      EXPECT(read_device_u32(ptr) == seeds[idx]);
+      EXPECT(read_device_u32(ptr + piece_bytes - 4) == seeds[idx] + uint32_t(piece_bytes / 4 - 1));
+    }
+  };
+
+  exec.begin_step(0);
+  check_group(0);
+  exec.end_step(0);
+
+  exec.begin_step(1);
+  check_group(kPiecesPerStep);
+  exec.end_step(1);
+
+  exec.begin_step(2);
+  check_group(0);
+  exec.end_step(2);
+
+  exec.finish_pass();
+  EXPECT(exec.stats().stage_ops == size_t(kSteps * kPiecesPerStep));
+  EXPECT(exec.stats().stage_bytes == size_t(kSteps) * step_bytes);
+  // Consecutive pieces in the circular staging buffer coalesce into 1-2 H2D copies per step (at most 1 wrap).
+  EXPECT(exec.stats().pull_ops <= size_t(kSteps * 2));
+  EXPECT(exec.stats().vmm.map_calls == 0 && exec.stats().vmm.unmap_calls == 0 && exec.stats().vmm.access_calls == 0);
+  EXPECT(table.stream_arena_live_bytes() == 0);
+
+  for (uint32_t* p : bufs) std::free(p);
+}
+
 // Streaming arena Case A1: mapped once at load_plan, never unmapped during a pass, grows only at a larger publish,
 // and emits 0 streamed map/unmap/set-access calls across a multi-step looped pass.
 void test_stream_arena_zero_vmm_and_grow_at_publish() {
@@ -3147,6 +3246,7 @@ int main() {
   run("test_mask_gates_resident_collection", test_mask_gates_resident_collection);
   run("test_external_length_required", test_external_length_required);
   run("test_pageable_stage_pull", test_pageable_stage_pull);
+  run("test_stream_arena_multipiece_pageable_stage_ring", test_stream_arena_multipiece_pageable_stage_ring);
   run("test_stream_arena_zero_vmm_and_grow_at_publish", test_stream_arena_zero_vmm_and_grow_at_publish);
   run("test_stream_arena_coalesced_expert_copies", test_stream_arena_coalesced_expert_copies);
   run("test_stream_arena_looped_offset_reuse_and_wb_hazard", test_stream_arena_looped_offset_reuse_and_wb_hazard);
