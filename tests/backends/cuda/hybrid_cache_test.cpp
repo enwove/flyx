@@ -52,14 +52,14 @@ int main() {
   std::vector<HybridTakeEntry> untouched(1);
   std::string flipped = text;
   flipped[text.find("shape") + 8] ^= 1;  // a digit of the first shape's dtype
-  std::string old_v3 = "flyx hybrid takes 3\n" + text.substr(text.find('\n') + 1);
-  old_v3 = old_v3.substr(0, old_v3.rfind("sum "));
+  std::string old_v4 = "flyx hybrid takes 4\n" + text.substr(text.find('\n') + 1);
+  old_v4 = old_v4.substr(0, old_v4.rfind("sum "));
   char old_sum[32];
   std::snprintf(old_sum, sizeof(old_sum), "sum %016llx\n",
-                static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, old_v3.data(), old_v3.size())));
-  old_v3 += old_sum;
+                static_cast<unsigned long long>(fingerprint_bytes(kFingerprintSeed, old_v4.data(), old_v4.size())));
+  old_v4 += old_sum;
   const bool refused = !decode_hybrid_takes(text, key + 1, &untouched) && !decode_hybrid_takes(flipped, key, &untouched) &&
-                       !decode_hybrid_takes(old_v3, key, &untouched) &&
+                       !decode_hybrid_takes(old_v4, key, &untouched) &&
                        !decode_hybrid_takes(text.substr(0, text.rfind("sum")), key, &untouched) &&
                        !decode_hybrid_takes("", key, &untouched) && untouched.size() == 1;
   const bool keyed = hybrid_cache_key("another machine", kernel, entries) != key &&
