@@ -3254,15 +3254,26 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     CK(cudaMemcpyAsync(rv.b.moe_idx, ps.probe_routes, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
   if (!f.paged_groups.empty()) {
     // Paged Class 4 (expert_group) execution path: sole path for paged MoE layers (no MappedExpertPair / prefill_ring_).
+    // B1: Never silently bypass a requested CPU or hybrid cold-expert split onto the GPU; refuse loudly until
+    // host_compute wires ColdWorkExecutor/HybridPool directly to paged host slabs.
+    if (!ps.bypass_cold_cpu && !f.paged_all_resident && (cold_plan.run_cpu_path || cold_plan.hand_to_hybrid)) {
+      throw std::runtime_error(
+          "paged expert_group: CPU/hybrid cold-expert split requested on a paged MoE layer "
+          "(host_compute wiring onto paged host slabs is not yet implemented; run with expert_hybrid=0)");
+    }
+    const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
+                                 f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+    const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
+                                 f.paged_dn_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
     const bool use_grouped_dp4a =
         !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
         f.paged_group_experts > 0 && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L) &&
         moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
+    const bool use_grouped_nvfp4_mma =
+        !use_grouped_dp4a && !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
+        f.paged_group_experts > 0 && moe_grouped_nvfp4_mma_takes(f.gate_up, R, K, H, msc, L) &&
+        moe_grouped_nvfp4_mma_takes(f.down, R, K, I, msc, L);
     if (use_grouped_dp4a) {
-      const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
-                                   f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
-      const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
-                                   f.paged_dn_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
       const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                           (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
       const bool q8_in = round_q8 || pre_q8;
@@ -3341,9 +3352,20 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
                               moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, false}, false);
       }
+    } else if (use_grouped_nvfp4_mma) {
+      // Single-launch grouped NVFP4 BF16-MMA prefill across all E experts (bit-identical to unified moe_gate_up/down,
+      // eliminating the 32-launch / 32-group_tasks per-group loop on NVFP4 visits).
+      const int grouped = moe_bank_gate_up_grouped_nvfp4(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act,
+                                                         fused, fused ? rv.b.moe_act : rv.b.moe_gu,
+                                                         fused ? I : 2 * I, msc, L);
+      if (!fused)
+        moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
+                     moe_situ_exact(L, R, f.gate_up));
+      moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
+                                  moe_sum_adds(f), msc, L, grouped);
     } else {
-      // Prefill (R > FLYX_MAX_ROWS) or non-dp4a fallback: loop over all paged expert_group objects,
-      // quantizing inputs once via shared MoeStaged and running one final weighted reduction.
+      // Non-NVFP4-MMA prefill (e.g. Q8_0 coda visits) or non-uniform group fallback: loop over all paged expert_group
+      // objects, quantizing inputs once via shared MoeStaged and running one final weighted reduction.
       MoeStaged gu_staged = MoeStaged::none;
       MoeStaged dn_staged = MoeStaged::none;
       for (const auto& g : f.paged_groups) {

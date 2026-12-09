@@ -53,4 +53,17 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
                            bool accumulate, const MoeScratch* sc, const Launch& L, const bf16* act_bf16 = nullptr,
                            int grouped = 0, BankDispatch dispatch = {}, bool q8_ready = false);
 
+// Whether single-launch grouped NVFP4 BF16-MMA handles this prefill pass (all E experts in one launch, bit-identical
+// to unified moe_gate_up / moe_down).
+bool moe_grouped_nvfp4_mma_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                                 const Launch& L);
+
+int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                   const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
+                                   bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L);
+
+void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                 const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
+                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0);
+
 }  // namespace flyx::cuda

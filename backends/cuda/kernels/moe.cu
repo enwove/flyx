@@ -1169,7 +1169,7 @@ __global__ void __launch_bounds__(32 * NW)
                     const int* eidx, const MoeTask* tasks, const int* n_tasks, const int* pairs, int top_k,
                     float situ_beta, float situ_linear_beta, float* __restrict__ out, int ld_out,
                     const float* ew = nullptr, int* counts = nullptr, float* __restrict__ final_out = nullptr,
-                    int accumulate = 0, MoeAct mact = {}) {
+                    int accumulate = 0, MoeAct mact = {}, ExpertGroupTable gt = {}) {
   pdl_trigger();
   pdl_wait();  // x or bf16_a, the experts and the tasks: the kernels before
   static constexpr int VPL = SPAN / 4, WORDS = VPL / 8, BW = VPL / 2;
@@ -1202,6 +1202,15 @@ __global__ void __launch_bounds__(32 * NW)
       s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
     }
     __syncthreads();
+  }
+
+  if (gt.group_base) {
+    const int grp = e / gt.group_experts;
+    e -= grp * gt.group_experts;
+    const uint8_t* base = gt.group_base[grp];
+    Q = base + gt.data_off;
+    S = base + gt.scales_off;
+    RS = gt.has_rs ? reinterpret_cast<const float*>(base + gt.rs_off) : nullptr;
   }
 
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
@@ -1883,7 +1892,7 @@ bool stage_inputs(MoeStaged* staged, MoeStaged kind, int rc, int rows) {
 template <int SPAN>
 int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                     const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
-                    int first, MoeStaged* staged = nullptr) {
+                    int first, MoeStaged* staged = nullptr, ExpertGroupTable gt = {}) {
   cudaStream_t st = L.st;
   const int N_work = fuse_act ? I : W.N;
   // A fused activation that is not SwiGLU or SiTU with no biases (kernels.cuh moe_act_base: gpt-oss's clamped SwiGLU
@@ -1967,13 +1976,13 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
           launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, true, 2, 1, o.value>, dim3(ceil_div(N_work, 16), top_k),
                            dim3(64), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
                            situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
-                           (float*)nullptr, 0, mact);
+                           (float*)nullptr, 0, mact, gt);
         });
       else
         launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2>, dim3(ceil_div(N_work, 64), top_k),
                          dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, nullptr, nullptr, nullptr, top_k,
                          situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
-                         (float*)nullptr, 0, mact);
+                         (float*)nullptr, 0, mact, gt);
     } else if (has_sc) {
       const int M = rc * top_k;
       const int mt = max_work_tiles(M, W.n_experts, 16);
@@ -1984,13 +1993,13 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
           launch_dependent(k_moe_nvfp4_mma<SPAN, true, false, false, 4, 1, o.value>, dim3(ceil_div(N_work, 32), mt),
                            dim3(128), L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks,
                            sc->pairs, top_k, situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr,
-                           (int*)nullptr, (float*)nullptr, 0, mact);
+                           (int*)nullptr, (float*)nullptr, 0, mact, gt);
         });
       else
         launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, false, 4, 2>, dim3(ceil_div(N_work, 64), mt), dim3(128),
                          L, xc, ldx, bf_a, W.q, W.s, W.rs, W.N, I, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k,
                          situ_beta, situ_linear_beta, oc, ld_out, (const float*)nullptr, (int*)nullptr,
-                         (float*)nullptr, 0, mact);
+                         (float*)nullptr, 0, mact, gt);
     } else {
       // No-scratch multi-row fallback: 1 row at a time via DIRECT_R1 (exact same bits).
       for (int rr = 0; rr < rc; ++rr) {
@@ -2001,14 +2010,14 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
                              (const bf16*)nullptr, W.q, W.s, W.rs, W.N, I, K, ec + size_t(rr) * top_k,
                              (const MoeTask*)nullptr, (const int*)nullptr, (const int*)nullptr, top_k, situ_beta,
                              situ_linear_beta, oc + size_t(rr) * top_k * ld_out, ld_out, (const float*)nullptr,
-                             (int*)nullptr, (float*)nullptr, 0, mact);
+                             (int*)nullptr, (float*)nullptr, 0, mact, gt);
           });
         else
           launch_dependent(k_moe_nvfp4_mma<SPAN, false, false, true, 4, 2>, dim3(ceil_div(N_work, 64), top_k),
                            dim3(128), L, xc + size_t(rr) * ldx, ldx, (const bf16*)nullptr, W.q, W.s, W.rs, W.N, I, K,
                            ec + size_t(rr) * top_k, (const MoeTask*)nullptr, (const int*)nullptr, (const int*)nullptr,
                            top_k, situ_beta, situ_linear_beta, oc + size_t(rr) * top_k * ld_out, ld_out,
-                           (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, mact);
+                           (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, mact, gt);
       }
     }
   }
@@ -2020,7 +2029,7 @@ template <int SPAN>
 void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                        int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                        const Launch& L, const bf16* act_bf16, int grouped, int first, bool defer_reduce,
-                       MoeStaged* staged = nullptr, const float* bias = nullptr) {
+                       MoeStaged* staged = nullptr, const float* bias = nullptr, ExpertGroupTable gt = {}) {
   cudaStream_t st = L.st;
   const bool has_down = sc && sc->down_buf && sc->tasks && sc->n_tasks && sc->pairs &&
                         W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
@@ -2110,14 +2119,14 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
                        bf_a, W.q, W.s, W.rs, H, H, K, ec, (const MoeTask*)nullptr, (const int*)nullptr,
                        (const int*)nullptr, top_k, 0.f, 0.f, pairs_out(r0), H,
                        fused_sum ? (ew + size_t(r0) * top_k) : (const float*)nullptr, counts,
-                       fused_sum ? (out + size_t(r0) * ld_out) : (float*)nullptr, int(accumulate), MoeAct{});
+                       fused_sum ? (out + size_t(r0) * ld_out) : (float*)nullptr, int(accumulate), MoeAct{}, gt);
     } else {
       const int mt = max_work_tiles(M, W.n_experts, 16);
       if (rc != rows || !tiles_serve(grouped, 16, rc))
         group_tasks(ec, M, W.n_experts, 16, sc, st, first, opts(L).moe_group_wide);
       launch_dependent(k_moe_nvfp4_mma<SPAN, false, true, false, 4, 2>, dim3(ceil_div(H, 64), mt), dim3(128), L,
                        ac, ld_act, bf_a, W.q, W.s, W.rs, H, H, K, ec, sc->tasks, sc->n_tasks, sc->pairs, top_k, 0.f,
-                       0.f, pairs_out(r0), H, (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, MoeAct{});
+                       0.f, pairs_out(r0), H, (const float*)nullptr, (int*)nullptr, (float*)nullptr, 0, MoeAct{}, gt);
     }
     if (!defer_reduce && !fused_sum)
       launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
@@ -3777,6 +3786,8 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
                              bf16* act_bf16, BankRange bank) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_bank_gate_up_grouped: missing ExpertGroupTable");
+  if (W_meta.N != 2 * I)
+    throw std::logic_error("moe_bank_gate_up_grouped: requires packed gate|up (N == 2*I)");
   if (bank.first > 0) throw std::logic_error("moe_bank_gate_up_grouped: bank.first must be <= 0");
   if (mact.bias) throw std::logic_error("moe_bank_gate_up_grouped: expert biases unsupported");
   const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
@@ -3827,6 +3838,49 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
   if (wrote_buf && !dispatch.defer_reduce)
     launch_weighted_sum(sc->down_buf, ew, rows, top_k, H, out, ld_out, accumulate, L, packed_pdl(L), nullptr, eidx,
                         nullptr);
+}
+
+bool moe_grouped_nvfp4_mma_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                                 const Launch& L) {
+  if (rows <= FLYX_MAX_ROWS || W_meta.packed() || !W_meta.q || (K % 64 != 0)) return false;
+  if (moe_nvfp4_vec(L, rows) || moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8) return false;
+  if (!sc || !sc->tasks || !sc->n_tasks || !sc->pairs || !sc->down_buf || W_meta.n_experts > sc->max_experts ||
+      top_k > sc->max_top_k)
+    return false;
+  bool a4 = false;
+  (void)nvfp4_chunk_rows(L, rows, W_meta.n_experts, top_k, K, size_t(top_k) * size_t(K), sc, true, &a4);
+  return !a4;
+}
+
+int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                   const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
+                                   bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: missing ExpertGroupTable");
+  if (W_meta.N != 2 * I)
+    throw std::logic_error("moe_bank_gate_up_grouped_nvfp4: requires packed gate|up (N == 2*I)");
+  if (K % 128 == 0)
+    return launch_nvfp4_gu<128>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L, -1,
+                                nullptr, gt);
+  if (K % 64 == 0)
+    return launch_nvfp4_gu<64>(x, ldx, W_meta, eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L, -1,
+                               nullptr, gt);
+  throw std::runtime_error("moe_bank_gate_up_grouped_nvfp4: K must be multiple of 64");
+}
+
+void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                 const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
+                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_down_grouped_nvfp4: missing ExpertGroupTable");
+  if (K % 128 == 0)
+    launch_nvfp4_down<128>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
+                           grouped, -1, false, nullptr, nullptr, gt);
+  else if (K % 64 == 0)
+    launch_nvfp4_down<64>(act, ld_act, W_meta, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, nullptr,
+                          grouped, -1, false, nullptr, nullptr, gt);
+  else
+    throw std::runtime_error("moe_bank_down_grouped_nvfp4: K must be multiple of 64");
 }
 
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
