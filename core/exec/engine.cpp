@@ -6475,7 +6475,13 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
   const double warm_t0 = os::now_ms();
   if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
-      !publish_load_resource_manifest(err))
+      !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active))
+    return false;
+  // When a hand plan or forced prefill shape is active, the first pass that runs is that prefill
+  // plan, not decode: defer ensure_decode_resource_plan until decode starts so load does not map
+  // and immediately unmap the decode-resident expert set before prefill.
+  if (active_resource_phase_ == 2 && !default_resource_layers_.empty() &&
+      !hand_plan_.has_value() && !forced_.active && !ensure_decode_resource_plan(err))
     return false;
   if (opt_.warm_prefill && api_->warm_prefill_rows) {
     constexpr int kMostWarmPasses = 32;
@@ -12685,15 +12691,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
 
-    exec::StartupMeasurementReport startup_rep;
-    // A hand plan drives placement itself: nothing in the run reads the planner kernel scopes this
-    // measurement fills, so do not measure them and do not let a noisy sample refuse the load.
-    bool measured = true;
+    const auto& active_prefill = new_planner_.active.placement;
+    // A hand plan drives placement itself: nothing in the run reads the planner kernel scopes,
+    // row-buffer/move probes, or PlanPrices tables built from them, so skip measurement and price
+    // building and proceed directly to publishing the resource plan.
     if (!opt_.resource_plan_file.empty()) {
-      log::info("flyx: hand plan given: skipping startup measurement (no planner scopes consumed)");
+      log::info("flyx: hand plan given: skipping startup measurement and planner price tables (no planner scopes consumed)");
+      step4_prices_mgr_.reset();
+      new_planner_.single_plan_prices.reset();
     } else {
-      measured = exec::run_startup_measurement(scopes, probe_ops, probe_opts, &new_planner_speed_, &startup_rep);
-    }
+    exec::StartupMeasurementReport startup_rep;
+    bool measured = exec::run_startup_measurement(scopes, probe_ops, probe_opts, &new_planner_speed_, &startup_rep);
     log::info("flyx: wide-width room: %s (backend per-layer %d, exact load %d, max experts %d, facts layers %zu, "
               "residency %zu/%zu)",
               can_make_room ? "available" : "not available", int(flyx_backend_has_residency_layers(api_)),
@@ -13471,7 +13479,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
     }  // else (built_single valid)
-    if (!publish_load_resource_manifest(err)) return false;
+    if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
+        !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active))
+      return false;
+    // Defer the decode plan until decode starts when a hand plan or forced prefill shape will run
+    // first, avoiding an unnecessary decode->prefill layout switch of resident weights at load.
+    if (active_resource_phase_ == 2 && !default_resource_layers_.empty() &&
+        !hand_plan_.has_value() && !forced_.active && !ensure_decode_resource_plan(err))
+      return false;
 
     // Block probes do not exercise embedding, the full prefill program, and
     // first-token sampling together. Use the regular calibration prompt on
@@ -14169,8 +14184,8 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
 
 namespace {
 bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
-                                   bool decode_phase, const flyx_backend_api* api, flyx_bmodel* bm,
-                                   plan::WalkPlan* wp, std::string* err) {
+                                   bool decode_phase, bool check_host_accessibility, const flyx_backend_api* api,
+                                   flyx_bmodel* bm, plan::WalkPlan* wp, std::string* err) {
   if (layers.size() < 2 || !wp) return true;
   // Map physical_layer -> (LayerShape, first target-layer visit) using manifest.steps (which records
   // visit -> physical_layer for looped models where layers[1..V] is indexed by visit while weight objects
@@ -14240,8 +14255,12 @@ bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
           // GPU kernels can only read host_read objects directly from GPU-accessible pinned memory, and captured
           // decode CUDA graphs cannot stream objects through the streaming arena. Refuse loudly at load/publish
           // rather than demoting to streamed and failing after prefill.
+          // Before the first real publish migrates weights off legacy MappedExperts (active_resource_phase_ == 2),
+          // expert_host_copy inspects MappedExperts' histogram-reordered slots (where a resident slot without a
+          // duplicate mirror returns 0); bind_paged_weights migrates Phase-A layers into pinned HostSlabs and
+          // enforces gpu_accessible on every host_read group itself.
           bool gpu_host_ok = true;
-          if (can_query_host_copy && visit_idx >= 0) {
+          if (check_host_accessibility && can_query_host_copy && visit_idx >= 0) {
             const int hc = api->expert_host_copy(bm, visit_idx, int(o.expert_first));
             if (hc == 0) gpu_host_ok = false;
           }
@@ -14291,7 +14310,9 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   plan::WalkPlan wp = plan::floor_plan(manifest);
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
   std::string res_err;
-  if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/true, api_, bm_, &wp, &res_err)) {
+  if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/true,
+                                     /*check_host_accessibility=*/active_resource_phase_ != 2, api_, bm_, &wp,
+                                     &res_err)) {
     resource_plan_error_ = res_err;
     if (err) *err = res_err;
     return false;
@@ -14410,7 +14431,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &wp);
   } else {
     std::string res_err;
-    if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/false, api_, bm_, &wp, &res_err)) {
+    if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/false, /*check_host_accessibility=*/false,
+                                       api_, bm_, &wp, &res_err)) {
       resource_plan_error_ = res_err;
       if (err) *err = res_err;
       return false;

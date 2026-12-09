@@ -115,7 +115,9 @@ PagedPassScope::~PagedPassScope() {
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
-      if (release_on_exit_ && !has_paged_weights(m_) && m_->paged->device_pool().lent_bytes() == 0) {
+      // trim(0) releases only idle unlent granules; never gate on !has_paged_weights or lent==0
+      // or transient pass granules stay stranded in the pool after a temporary pass exits.
+      if (release_on_exit_) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {

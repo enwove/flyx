@@ -10282,6 +10282,38 @@ void decode_once_workspace_conditional() {
   }
 }
 
+// Capture-only scratch sequences (count_round_graphs) are destroyed with plain delete (bypassing seq_free)
+// and must never register in flyx_bmodel::active_seqs, otherwise drain_model_weight_streams dereferences a
+// dangling flyx_seq* and passes a destroyed cudaStream_t to cudaStreamSynchronize.
+void capture_only_seq_not_in_active_seqs() {
+  flyx_bmodel m;
+  m.hidden = m.vocab = m.need.k_max = 64;
+  flyx_seq* cap = nullptr;
+  require(seq_new_capture(&m, 64, &cap) == 0 && cap != nullptr, "seq_new_capture succeeds");
+  require(cap->capture_only, "seq_new_capture marks sequence capture_only");
+  {
+    std::lock_guard<std::mutex> lock(m.active_seqs_mu);
+    require(m.active_seqs.empty(), "capture_only sequence must not be registered in active_seqs");
+  }
+  delete cap;  // exact destruction path used by count_round_graphs
+  {
+    std::lock_guard<std::mutex> lock(m.active_seqs_mu);
+    require(m.active_seqs.empty(), "active_seqs stays empty after deleting capture_only sequence");
+  }
+  flyx_seq* live = nullptr;
+  require(seq_new(&m, 64, &live) == 0 && live != nullptr, "regular seq_new succeeds");
+  {
+    std::lock_guard<std::mutex> lock(m.active_seqs_mu);
+    require(m.active_seqs.size() == 1 && m.active_seqs[0] == live,
+            "regular sequence is registered in active_seqs");
+  }
+  seq_free(live);
+  {
+    std::lock_guard<std::mutex> lock(m.active_seqs_mu);
+    require(m.active_seqs.empty(), "seq_free removes regular sequence from active_seqs");
+  }
+}
+
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
@@ -10476,6 +10508,7 @@ int main(int argc, char** argv) {
     explicit_program_order_overrides_option();
     mapped_observation_and_router_hits();
     mapped_prefill_through_cold_executor();
+    capture_only_seq_not_in_active_seqs();
   } catch (const std::exception& e) {
     std::fprintf(stderr, "%s\n", e.what());
     return 1;
