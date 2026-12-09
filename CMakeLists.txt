@@ -265,7 +265,7 @@ endif()
 add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
-            models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp
+            models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp models/inkling2/model_tree.cpp
             models/qwen4exp/qwen4exp.cpp
             models/gpt_oss/gpt_oss.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
