@@ -1153,6 +1153,13 @@ class Engine {
     ForcedShape shape;
     flyx_plan* plan = nullptr;
     int width = 0;
+    // Cached forced prefill plan reused across requests under a paged resource plan (when Class 5 owns row banks,
+    // owned_prefill_alloc holds only DevParams/token indices, <= 2 MiB, avoiding per-request lower + plan_free).
+    flyx_plan* cached_plan = nullptr;
+    const flyx_bmodel* cached_plan_bm = nullptr;
+    int cached_width = 0;
+    interfaces::PrefillOrder cached_order = interfaces::PrefillOrder::pass_by_pass;
+    int cached_sub_rows = 0;
     std::vector<LayerShape> default_layers;  // the residency before the first forced request
     bool has_default = false;
     bool return_due = false;  // a return end_forced_shape could not make inside its request
@@ -1557,6 +1564,39 @@ class Engine {
   int active_prefill_res_sub_ = 0;
   interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
   std::vector<LayerShape> active_prefill_res_layers_;
+  struct CachedDecodeResourcePlan {
+    bool valid = false;
+    const flyx_bmodel* bm = nullptr;
+    int64_t context = 0;
+    bool speculation = false;
+    bool kv_fp8 = false;
+    bool kv_draft = false;
+    uint32_t active_classes_mask = 0;
+    uint64_t vmm_granule_bytes = 0;
+    std::vector<LayerShape> layers;
+    plan::FlatResourcePlan flat;
+    std::vector<uint64_t> host_read_keys;
+  };
+  struct CachedPrefillResourcePlan {
+    bool valid = false;
+    const flyx_bmodel* bm = nullptr;
+    int width = 0;
+    interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+    int sub_rows = 0;
+    int64_t pos_begin = 0;
+    int64_t context = 0;
+    bool speculation = false;
+    bool kv_fp8 = false;
+    bool kv_draft = false;
+    bool has_hand_plan = false;
+    uint32_t active_classes_mask = 0;
+    uint64_t vmm_granule_bytes = 0;
+    size_t session_pinned_count = 0;
+    std::vector<LayerShape> layers;
+    plan::FlatResourcePlan flat;
+  };
+  CachedDecodeResourcePlan cached_decode_plan_;
+  CachedPrefillResourcePlan cached_prefill_plan_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

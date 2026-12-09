@@ -640,6 +640,15 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<st
 
 Engine::~Engine() {
   if (api_) {
+    if (forced_.cached_plan) {
+      api_->plan_free(forced_.cached_plan);
+      forced_.cached_plan = nullptr;
+      forced_.cached_plan_bm = nullptr;
+    }
+    if (forced_.plan) {
+      api_->plan_free(forced_.plan);
+      forced_.plan = nullptr;
+    }
     if (borrow_.wide_plan) {
       api_->plan_free(borrow_.wide_plan);
       borrow_.wide_plan = nullptr;
@@ -13975,6 +13984,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   };
   default_resource_layers_.clear();
   active_resource_phase_ = -1;
+  cached_decode_plan_.valid = false;
+  cached_prefill_plan_.valid = false;
   {
     ResidencyFacts open_facts;
     if (shape_executor().residency_facts(&open_facts, nullptr) && open_facts.available) {
@@ -14308,11 +14319,35 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = (opt_.kv_method != "exact");
 
+  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
+  const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
+                                ? resource_vmm_cost_->granule_bytes
+                                : 0;
+  const bool cache_hit = cached_decode_plan_.valid && active_resource_phase_ != 2 &&
+                         cached_decode_plan_.bm == bm_ && cached_decode_plan_.context == req.context &&
+                         cached_decode_plan_.speculation == req.speculation &&
+                         cached_decode_plan_.kv_fp8 == req.kv_fp8 && cached_decode_plan_.kv_draft == req.kv_draft &&
+                         cached_decode_plan_.active_classes_mask == resource_active_classes_mask_ &&
+                         cached_decode_plan_.vmm_granule_bytes == vmm_gran &&
+                         layer_shapes_equal(cached_decode_plan_.layers, target);
+  if (cache_hit) {
+    if (api_->set_resource_plan(bm_, cached_decode_plan_.flat.c_plan()) != 0) {
+      const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+      resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+      if (err) *err = resource_plan_error_;
+      return false;
+    }
+    for (uint64_t k : cached_decode_plan_.host_read_keys) session_pinned_keys_.insert(k);
+    active_resource_phase_ = 1;
+    active_prefill_res_rows_ = 0;
+    active_prefill_res_layers_.clear();
+    return true;
+  }
+
   const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
   if (manifest.objects.empty()) return true;
 
   plan::WalkPlan wp = plan::floor_plan(manifest);
-  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
   std::string res_err;
   if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/true,
                                      /*check_host_accessibility=*/active_resource_phase_ != 2, api_, bm_, &wp,
@@ -14340,9 +14375,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
-  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-    wopt.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-  }
+  if (vmm_gran > 0) wopt.held_granule_bytes = vmm_gran;
   wopt.stream_arena_kind_mask = resource_active_classes_mask_;
   // Decode runs captured CUDA graphs with fixed seq-arena workspace and row buffers; it never maps a
   // transient streaming arena or paged row_result granules (S2).
@@ -14366,19 +14399,33 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     if (err) *err = std::string("decode stream arena planning failed: ") + resource_plan_error_;
     return false;
   }
-  const plan::FlatResourcePlan flat =
-      plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
+  plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     if (err) *err = resource_plan_error_;
     return false;
   }
+  std::vector<uint64_t> host_read_keys;
   for (const auto& o : manifest.objects) {
     if (wp.keep[size_t(o.id)] == plan::Keep::host_read) {
       const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
       session_pinned_keys_.insert(k);
+      host_read_keys.push_back(k);
     }
+  }
+  if (active_resource_phase_ != 2) {
+    cached_decode_plan_.valid = true;
+    cached_decode_plan_.bm = bm_;
+    cached_decode_plan_.context = req.context;
+    cached_decode_plan_.speculation = req.speculation;
+    cached_decode_plan_.kv_fp8 = req.kv_fp8;
+    cached_decode_plan_.kv_draft = req.kv_draft;
+    cached_decode_plan_.active_classes_mask = resource_active_classes_mask_;
+    cached_decode_plan_.vmm_granule_bytes = vmm_gran;
+    cached_decode_plan_.layers.assign(target.begin(), target.end());
+    cached_decode_plan_.flat = std::move(flat);
+    cached_decode_plan_.host_read_keys = std::move(host_read_keys);
   }
   active_resource_phase_ = 1;
   active_prefill_res_rows_ = 0;
@@ -14415,6 +14462,37 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     req.sub_rows = 0;
   }
 
+  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
+  const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
+                                ? resource_vmm_cost_->granule_bytes
+                                : 0;
+  const bool cache_hit = cached_prefill_plan_.valid && cached_prefill_plan_.bm == bm_ &&
+                         cached_prefill_plan_.width == width && cached_prefill_plan_.order == order &&
+                         cached_prefill_plan_.sub_rows == sub_rows && cached_prefill_plan_.pos_begin == req.pos_begin &&
+                         cached_prefill_plan_.context == req.context &&
+                         cached_prefill_plan_.speculation == req.speculation &&
+                         cached_prefill_plan_.kv_fp8 == req.kv_fp8 && cached_prefill_plan_.kv_draft == req.kv_draft &&
+                         cached_prefill_plan_.has_hand_plan == hand_plan_.has_value() &&
+                         cached_prefill_plan_.active_classes_mask == resource_active_classes_mask_ &&
+                         cached_prefill_plan_.vmm_granule_bytes == vmm_gran &&
+                         cached_prefill_plan_.session_pinned_count == session_pinned_keys_.size() &&
+                         layer_shapes_equal(cached_prefill_plan_.layers, target);
+  if (cache_hit) {
+    if (api_->set_resource_plan(bm_, cached_prefill_plan_.flat.c_plan()) != 0) {
+      const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+      resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+      if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
+      return false;
+    }
+    active_resource_phase_ = 0;
+    active_prefill_res_rows_ = width;
+    active_prefill_res_pos_ = req.pos_begin;
+    active_prefill_res_order_ = order;
+    active_prefill_res_sub_ = sub_rows;
+    active_prefill_res_layers_.assign(target.begin(), target.end());
+    return true;
+  }
+
   const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
   if (manifest.objects.empty()) return true;
 
@@ -14423,7 +14501,6 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   // walk, or a backend-rejected plan fails the request with the reason (see generation.cpp) rather than
   // silently running on stale lists or floor placement.
   plan::WalkPlan wp = plan::floor_plan(manifest);
-  const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
   if (hand_plan_) {
     std::string why;
     if (!plan::check_hand_plan_shape(*hand_plan_, req, &why) ||
@@ -14444,9 +14521,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   }
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
-  if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-    wopt.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-  }
+  if (vmm_gran > 0) wopt.held_granule_bytes = vmm_gran;
   wopt.stream_arena_kind_mask = resource_active_classes_mask_;
   wopt.include_workspace_in_arena = true;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
@@ -14467,14 +14542,29 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     if (err) *err = std::string("prefill stream arena planning failed: ") + resource_plan_error_;
     return false;
   }
-  const plan::FlatResourcePlan flat =
-      plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
+  plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
     return false;
   }
+  cached_prefill_plan_.valid = true;
+  cached_prefill_plan_.bm = bm_;
+  cached_prefill_plan_.width = width;
+  cached_prefill_plan_.order = order;
+  cached_prefill_plan_.sub_rows = sub_rows;
+  cached_prefill_plan_.pos_begin = req.pos_begin;
+  cached_prefill_plan_.context = req.context;
+  cached_prefill_plan_.speculation = req.speculation;
+  cached_prefill_plan_.kv_fp8 = req.kv_fp8;
+  cached_prefill_plan_.kv_draft = req.kv_draft;
+  cached_prefill_plan_.has_hand_plan = hand_plan_.has_value();
+  cached_prefill_plan_.active_classes_mask = resource_active_classes_mask_;
+  cached_prefill_plan_.vmm_granule_bytes = vmm_gran;
+  cached_prefill_plan_.session_pinned_count = session_pinned_keys_.size();
+  cached_prefill_plan_.layers.assign(target.begin(), target.end());
+  cached_prefill_plan_.flat = std::move(flat);
   active_resource_phase_ = 0;
   active_prefill_res_rows_ = width;
   active_prefill_res_pos_ = req.pos_begin;

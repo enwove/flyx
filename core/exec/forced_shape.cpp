@@ -38,6 +38,15 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
     if (err) *err = "a forced request is running";
     return false;
   }
+  if (forced_.cached_plan &&
+      (forced_.cached_plan_bm != bm_ || forced_.cached_width != shape.width || forced_.cached_order != shape.order ||
+       forced_.cached_sub_rows != shape.sub_rows)) {
+    api_->plan_free(forced_.cached_plan);
+    forced_.cached_plan = nullptr;
+    forced_.cached_plan_bm = nullptr;
+    forced_.cached_width = 0;
+    forced_.cached_sub_rows = 0;
+  }
   forced_.shape = shape;
   forced_.report = {};
   forced_.active.store(true, std::memory_order_release);
@@ -48,6 +57,13 @@ void Engine::clear_forced_shape() {
   auto locks = acquire_borrow_session_locks(true);
   forced_.active.store(false, std::memory_order_release);
   if (forced_.owner.load() != nullptr) return;  // its request's end clears the rest
+  if (forced_.cached_plan) {
+    api_->plan_free(forced_.cached_plan);
+    forced_.cached_plan = nullptr;
+    forced_.cached_plan_bm = nullptr;
+    forced_.cached_width = 0;
+    forced_.cached_sub_rows = 0;
+  }
   if (forced_.has_default) {
     std::string note;
     forced_.return_due = true;
@@ -128,23 +144,37 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
   rep.workspace = quote;
   flyx_plan* plan = nullptr;
   const double t0 = os::now_ms();
-  if (!ex.lower_prefill(forced_.shape, /*temporary=*/true, &plan, &err)) {
-    // Put the residency back where it was before refusing, so the refusal leaves nothing moved.
-    if (has_paged_resource_plan()) {
-      std::string back_err;
-      if (!publish_decode_resource_plan(facts.current, &back_err)) {
-        err += "; restoring the initial decode resource plan failed: " + back_err;
-      }
-    } else if (out_move.moved) {
-      ShapeMoveReport back;
-      std::string back_err;
-      if (!ex.apply_residency(facts.current, &back, &back_err)) {
-        err += "; restoring the initial residency failed: " + back_err;
-        isolate_plan_residency(err);
-      }
+  const bool can_reuse_plan = has_paged_resource_plan() && forced_.cached_plan != nullptr &&
+                              forced_.cached_plan_bm == bm_ && forced_.cached_width == forced_.shape.width &&
+                              forced_.cached_order == forced_.shape.order &&
+                              forced_.cached_sub_rows == forced_.shape.sub_rows;
+  if (can_reuse_plan) {
+    plan = forced_.cached_plan;
+    forced_.cached_plan = nullptr;
+  } else {
+    if (forced_.cached_plan) {
+      api_->plan_free(forced_.cached_plan);
+      forced_.cached_plan = nullptr;
+      forced_.cached_plan_bm = nullptr;
     }
-    forced_.report = rep;
-    return refuse(err);
+    if (!ex.lower_prefill(forced_.shape, /*temporary=*/true, &plan, &err)) {
+      // Put the residency back where it was before refusing, so the refusal leaves nothing moved.
+      if (has_paged_resource_plan()) {
+        std::string back_err;
+        if (!publish_decode_resource_plan(facts.current, &back_err)) {
+          err += "; restoring the initial decode resource plan failed: " + back_err;
+        }
+      } else if (out_move.moved) {
+        ShapeMoveReport back;
+        std::string back_err;
+        if (!ex.apply_residency(facts.current, &back, &back_err)) {
+          err += "; restoring the initial residency failed: " + back_err;
+          isolate_plan_residency(err);
+        }
+      }
+      forced_.report = rep;
+      return refuse(err);
+    }
   }
   rep.lower_ms = os::now_ms() - t0;
   forced_.plan = plan;
@@ -191,7 +221,18 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
   note_forced_memory(2);
   if (forced_.plan) {
     const double t0 = os::now_ms();
-    api_->plan_free(forced_.plan);
+    if (has_paged_resource_plan() && forced_.active.load(std::memory_order_acquire)) {
+      if (forced_.cached_plan && forced_.cached_plan != forced_.plan) {
+        api_->plan_free(forced_.cached_plan);
+      }
+      forced_.cached_plan = forced_.plan;
+      forced_.cached_plan_bm = bm_;
+      forced_.cached_width = forced_.shape.width;
+      forced_.cached_order = forced_.shape.order;
+      forced_.cached_sub_rows = forced_.shape.sub_rows;
+    } else {
+      api_->plan_free(forced_.plan);
+    }
     forced_.report.free_ms = os::now_ms() - t0;
     forced_.plan = nullptr;
   }

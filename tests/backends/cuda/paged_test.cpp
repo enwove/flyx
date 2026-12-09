@@ -3672,7 +3672,8 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
   EXPECT(rt.executor().stats().vmm.access_calls == 0);
   EXPECT(rt.stream_arena_live_bytes() == 0);
   EXPECT(rt.objects().get(tid_of(h2)).host_mapped_bytes == 0);
-  EXPECT(rt.host_pool().lent_bytes() == 0);
+  EXPECT(rt.objects().get(tid_of(h2)).host_ptr() == nullptr);
+  EXPECT(rt.host_pool().lent_bytes() == rt.objects().host_scratch_arena_mapped_bytes());
   EXPECT(res_state.paged_rows == nullptr);
   EXPECT(res_state.x_cur == h4_fixed);
 
@@ -3837,7 +3838,9 @@ void test_stream_arena_row_multislice_and_host_release_sync() {
   }
 
   EXPECT(rt.stream_arena_live_bytes() == 0);
-  EXPECT(rt.host_pool().lent_bytes() == 0);  // both h0 and h1 freed by walk's release_host
+  EXPECT(rt.objects().get(rt.find_object_by_key(m.objects[size_t(h0)].key)).host_ptr() == nullptr);
+  EXPECT(rt.objects().get(rt.find_object_by_key(m.objects[size_t(h1)].key)).host_ptr() == nullptr);
+  EXPECT(rt.host_pool().lent_bytes() == rt.objects().host_scratch_arena_mapped_bytes());  // h0/h1 scratch slices freed; arena stays pre-mapped
   EXPECT(res[0].paged_rows == nullptr && res[1].paged_rows == nullptr);
 }
 

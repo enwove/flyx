@@ -87,6 +87,7 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
                            (m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() >= pass_rows))));
     if (plan_matches && !m_->paged->executor().in_pass()) {
       build_active_lists();
+      if (has_paged_weights(m_)) prepare_tail_decode_preload(m_, active_lists_);
       if (!m_->opt.paged_step_trace.empty() && !m_->paged->executor().trace_enabled()) {
         m_->paged->executor().set_trace_path(m_->opt.paged_step_trace);
       }
@@ -106,6 +107,7 @@ PagedPassScope::~PagedPassScope() {
   try {
     if (plan_active_ && m_->paged) {
       if (active_step_ >= 0) {
+        if (has_paged_weights(m_)) cancel_tail_decode_preload(m_);
         m_->paged->executor().abort_pass();
       } else {
         try {
@@ -114,14 +116,15 @@ PagedPassScope::~PagedPassScope() {
           // finish_pass refuses loudly when the lists left acquisitions unreleased (M-2); a scope-guard
           // destructor cannot propagate that, so surface it on stderr before aborting the remnants.
           std::fprintf(stderr, "flyx-cuda: paged pass finish refused: %s\n", e.what());
+          if (has_paged_weights(m_)) cancel_tail_decode_preload(m_);
           m_->paged->executor().abort_pass();
         }
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
-      // trim(0) releases only idle unlent granules; never gate on !has_paged_weights or lent==0
-      // or transient pass granules stay stranded in the pool after a temporary pass exits.
-      if (release_on_exit_) {
+      // When all object classes are paged, keep decode's pre-created device granules warm across temporary prefill
+      // passes so publish_decode_resource_plan does not re-run cuMemCreate on 2,000+ granules every request.
+      if (release_on_exit_ && (!has_paged_weights(m_) || m_->paged->active_classes_mask() != kAllObjectClasses)) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {
@@ -163,6 +166,7 @@ PagedPassScope::~PagedPassScope() {
       }
     }
   } catch (...) {
+    if (plan_active_ && has_paged_weights(m_)) cancel_tail_decode_preload(m_);
     if (plan_active_ && m_->paged) m_->paged->executor().abort_pass();
     if (plan_active_ && seq_) restore_fixed_kv_pointers(m_, seq_);
     if (plan_active_ && has_paged_weights(m_)) {
@@ -275,6 +279,9 @@ void PagedPassScope::end_step() {
   const size_t idx = size_t(active_step_);
   active_step_ = -1;
   m_->paged->executor().end_step(idx);
+  if (has_paged_weights(m_)) {
+    advance_tail_decode_preload(m_, idx, idx + 1 == active_lists_.steps.size());
+  }
 }
 
 uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {

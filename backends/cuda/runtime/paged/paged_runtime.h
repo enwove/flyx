@@ -49,6 +49,7 @@ class PagedRuntime {
   // Objects marked resident in the phase-2 load plan stay resident across every plan in the session (no host copy).
   bool is_session_resident_object(int tid) const;
   void pin_resident_object(int tid, size_t bytes);
+  void unpin_resident_object(int tid);
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
@@ -69,6 +70,9 @@ class PagedRuntime {
   int plan_pull_ahead() const { return pull_ahead_; }
   // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
   const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
+  // Weight objects pinned as resident in the last committed decode (phase 1) plan; used to preload
+  // decode-resident weights asynchronously during the tail of subsequent prefill passes within VRAM headroom.
+  const std::vector<StepPiece>& last_decode_resident_holds() const { return last_decode_resident_holds_; }
   int workspace_object() const { return workspace_id_; }
   size_t workspace_va_bytes() const { return workspace_va_bytes_; }
   size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
@@ -129,6 +133,7 @@ class PagedRuntime {
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
+  std::vector<StepPiece> last_decode_resident_holds_;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly

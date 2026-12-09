@@ -18,6 +18,8 @@ struct MoeBlock;
 
 namespace flyx::cuda::paged {
 
+struct StepLists;
+
 // Migrates legacy WeightPages/LayerRing weights out of VRAM into packed host slabs before the first
 // executable plan (phase 0/1) pins resident weights into ObjectTable, so legacy and paged VRAM never coexist.
 void migrate_paged_weights_if_needed(flyx_bmodel* m);
@@ -58,6 +60,12 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
 // Restore every weight block pointer and expert dev_bases table to its plan-publish fixed-VA / host_read baseline
 // on stream `st` when a prefill pass finishes.
 void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
+
+// Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
+// whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
+void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);
+void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, bool is_last_step);
+void cancel_tail_decode_preload(flyx_bmodel* m) noexcept;
 
 // Synthetic binding descriptors used by paged_test to drive PagedPassScope::begin_step ->
 // rebind_step_weight_pointers -> restore_fixed_weight_pointers end-to-end without a GGUF checkpoint.

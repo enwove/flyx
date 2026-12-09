@@ -158,6 +158,17 @@ void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
   resident_holds_.push_back({tid, 0, bytes, 0});
 }
 
+void PagedRuntime::unpin_resident_object(int tid) {
+  for (auto it = resident_holds_.begin(); it != resident_holds_.end(); ++it) {
+    if (it->object == tid) {
+      const StepPiece p = *it;
+      resident_holds_.erase(it);
+      if (p.bytes > 0) table_.release_device_range(p.object, p.offset, p.bytes, &load_vmm_stats_);
+      return;
+    }
+  }
+}
+
 size_t PagedRuntime::resident_bytes_for_object(int tid) const {
   for (const auto& piece : resident_holds_) {
     if (piece.object == tid && piece.bytes > 0) return piece.bytes;
@@ -227,6 +238,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   release_direct_kv_holds();
   if (!plan) {
     retire_resident_holds();
+    last_decode_resident_holds_.clear();
     session_resident_tids_.clear();
     table_.release_host_scratch_arena(nullptr);
     executor_.release_stage_ring();
@@ -916,14 +928,27 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
        needed_arena_bytes > 0);
   has_plan_ = true;
   if (!keep_resident_holds) resident_holds_ = planned_resident_holds;
+  if (plan->phase == 1u) {
+    last_decode_resident_holds_.clear();
+    for (const auto& p : resident_holds_) {
+      if (p.object < 0 || p.bytes == 0) continue;
+      const auto k = table_.get(p.object).kind;
+      if (k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
+          k == ObjectClass::head_weights) {
+        last_decode_resident_holds_.push_back(p);
+      }
+    }
+  }
 
   // Prewarm to the simulated peaks (phase 4a already refused any peak over a pool cap, so this never silently
-  // under-caps), and release any excess idle handles left over from a larger previous plan (e.g. decode -> prefill)
-  // so unmigrated allocations (such as Class 5 carried row buffers) see the freed VRAM immediately.
+  // under-caps). When all classes are paged (kAllObjectClasses), keep decode's created device granules warm in
+  // dev_pool_ across prefill (phase 0) instead of trimming 2,000+ handles before prefill and cuMemCreate-ing them
+  // right back on decode publish; trim only when unmigrated classes still need raw VRAM or on decode (phase 1).
   if (simulate_pools) {
     if (peak_dev_bytes > dev_pool_.created_bytes()) {
       dev_pool_.prewarm(peak_dev_bytes);
-    } else if (dev_pool_.created_bytes() > peak_dev_bytes) {
+    } else if (dev_pool_.created_bytes() > peak_dev_bytes &&
+               (plan->phase != 0u || active_classes_mask_ != kAllObjectClasses)) {
       const size_t lent = dev_pool_.lent_bytes();
       dev_pool_.trim(peak_dev_bytes > lent ? (peak_dev_bytes - lent) : 0);
     }
@@ -932,7 +957,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         (host_cap < std::numeric_limits<size_t>::max() && host_cap > sim_stage_ring_bytes)
             ? (host_cap - sim_stage_ring_bytes)
             : host_cap;
-    if (plan->phase == 1u || non_pers_host_peak == 0) {
+    // Keep the pinned host scratch arena mapped across phase 1 (decode) so warm prefill passes avoid ~900 WDDM
+    // cuMemUnmap + cuMemMap + cuMemSetAccess calls per request; release only if phase 0 needs none or cap requires.
+    if ((plan->phase == 0u && non_pers_host_peak == 0) ||
+        (plan->phase == 1u && table_.host_scratch_arena_mapped_bytes() > 0 &&
+         pers_host_total + table_.host_scratch_arena_mapped_bytes() > host_pool_cap_after_stage)) {
       table_.release_host_scratch_arena(nullptr);
     }
     const size_t desired_pool = std::max(host_prewarm_bytes, pers_host_total + non_pers_host_peak);

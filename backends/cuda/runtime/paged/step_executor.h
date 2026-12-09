@@ -158,6 +158,7 @@ class StepExecutor {
   const StepExecStats& stats() const { return stats_; }
   void reset_stats() { stats_.reset(); }
   size_t stage_ring_bytes() const { return stage_buf_bytes_; }
+  bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
   using StageBytesCallback = std::function<void(int64_t)>;
@@ -316,6 +317,7 @@ class StepExecutor {
   std::queue<StageWorkItem> stage_queue_;
   std::unordered_set<uint64_t> stage_done_;
   size_t stage_inflight_tasks_ = 0;
+  std::atomic<size_t> stage_inflight_atomic_{0};
   bool stage_stop_ = false;
   bool stage_running_ = false;
   uint64_t stage_next_seq_ = 0;

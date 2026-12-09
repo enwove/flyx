@@ -280,6 +280,7 @@ void StepExecutor::ensure_stage_pool() {
                 std::lock_guard<std::mutex> lock(stage_mu_);
                 stage_done_.insert(task->seq);
                 if (stage_inflight_tasks_ > 0) --stage_inflight_tasks_;
+                stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
               }
               stage_done_cv_.notify_all();
             }
@@ -289,6 +290,7 @@ void StepExecutor::ensure_stage_pool() {
                 std::lock_guard<std::mutex> lock(stage_mu_);
                 stage_done_.insert(task->seq);
                 if (stage_inflight_tasks_ > 0) --stage_inflight_tasks_;
+                stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
               }
               stage_done_cv_.notify_all();
             }
@@ -442,6 +444,7 @@ void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size
   {
     std::lock_guard<std::mutex> lock(stage_mu_);
     ++stage_inflight_tasks_;
+    stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
     for (size_t si = 0; si < task->n_stripes; ++si) {
       stage_queue_.push({task, si});
     }
@@ -538,6 +541,7 @@ void StepExecutor::stop_stage_pool() {
   stage_running_ = false;
   stage_stop_ = false;
   stage_inflight_tasks_ = 0;
+  stage_inflight_atomic_.store(0, std::memory_order_release);
   const uint64_t ns = stage_copy_ns_.exchange(0, std::memory_order_relaxed);
   stats_.stage_ms += double(ns) * 1e-6;
 }
@@ -567,6 +571,7 @@ void StepExecutor::release_stage_ring() {
     stage_queue_.swap(empty);
     stage_done_.clear();
     stage_inflight_tasks_ = 0;
+    stage_inflight_atomic_.store(0, std::memory_order_release);
   }
 }
 
