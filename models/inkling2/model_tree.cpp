@@ -94,7 +94,7 @@ bool is_q8_block_dtype(int32_t dt) {
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
 std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows,
                                                  bool prefill, bool include_compact_loop_msg_scratch,
-                                                 bool model_has_q8_gemm) {
+                                                 bool model_has_q8_gemm, int model_k_max = 0) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t nh = u(l.n_heads), hd = u(l.head_dim), kv_dim = u(l.n_kv) * hd, q_dim = nh * hd;
   const bool global = l.window == 0;
@@ -103,7 +103,8 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 
   const uint64_t proj = std::max<uint64_t>({2 * q_dim + nh * u(l.d_rel), kv_dim, nh});
   const uint64_t q_buf_dim = std::max<uint64_t>(q_dim, H);  // state.cpp:871 (qbuf aliases h)
-  const uint64_t attn_k_max = looped ? std::max<uint64_t>(2 * H, q_dim) : std::max<uint64_t>(H, q_dim);
+  const uint64_t attn_k_max =
+      looped ? std::max<uint64_t>({2 * H, q_dim, u(model_k_max)}) : std::max<uint64_t>(H, q_dim);
 
   const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   std::vector<WorkspaceItem> attn_items = {
@@ -142,11 +143,12 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 
 // Compute MoE leaf workspace ops using shared op_sizing functions (zero magic constants).
 WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows, bool prefill,
-                             bool per_layer_dtype, bool model_has_q8_experts, bool model_has_q8_gemm) {
+                             bool per_layer_dtype, bool model_has_q8_experts, bool model_has_q8_gemm,
+                             int model_k_max = 0) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t top_k = u(l.top_k), inter = u(l.inter);
   const bool looped = loop_rank > 0;
-  const uint64_t moe_k_max = looped ? 2 * H : H;
+  const uint64_t moe_k_max = looped ? std::max<uint64_t>(2 * H, u(model_k_max)) : H;
   const uint64_t moe_scratch =
       op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense || model_has_q8_gemm);
   const uint64_t moe_stage =
@@ -565,6 +567,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     dr.dims.n_experts = d.layers;     // drafter layer count carried in dims
     dr.dims.top_k = d.block;          // drafter block size
     dr.dims.shared_inter = d.vocab_out;
+    dr.dims.loop_rank = d.markov_rank;  // markov_rank contributes to model-wide n.k_max
 
     WeightBlock dw;
     dw.name = "drafter weights";
@@ -757,6 +760,18 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
 
   const int V = int(visits.size());
   m.visits = V;
+
+  int model_k_max = H;
+  for (const auto& [p, spec_l] : phys_specs) {
+    (void)p;
+    model_k_max = std::max({model_k_max, spec_l.n_heads * spec_l.head_dim, spec_l.inter, 2 * H});
+  }
+  if (drafter_node) {
+    const auto& dd = drafter_node->dims;
+    model_k_max = std::max({model_k_max, dd.hidden, dd.inter, dd.n_heads * dd.head_dim,
+                            2 * dd.hidden + 2 * dd.loop_rank, dd.loop_rank});
+  }
+  model_k_max = op_sizing::round_up_64(model_k_max);
 
   auto add_obj = [&](const std::string& name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int slices,
                      bool persistent, int part, ObjectProvenance prov) -> int {
@@ -1371,11 +1386,11 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (gather >= 0) st.uses.push_back({gather, 0, m.objects[size_t(gather)].bytes, Access::read_write, 0, 0, 0, 0});
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
-      st.workspace_ops =
-          attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill, false, model_has_q8_gemm);
+      st.workspace_ops = attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill, false,
+                                                 model_has_q8_gemm, model_k_max);
       st.workspace_ops.push_back(moe_workspace_op(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
                                                   opts.per_layer_moe_stage_dtype, model_has_q8_experts,
-                                                  model_has_q8_gemm));
+                                                  model_has_q8_gemm, model_k_max));
       if (uv.active_loop_rank > 0) st.workspace_carry_bytes = 4ull * u(ctx.rows) * u(H) * sizeof(float);
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1418,7 +1433,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
       st.workspace_ops = attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
-                                                 opts.compact_loop_msg_in_leaf_mode, model_has_q8_gemm);
+                                                 opts.compact_loop_msg_in_leaf_mode, model_has_q8_gemm, model_k_max);
       st.workspace_carry_bytes = 0;
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1481,7 +1496,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
       st.workspace_ops = {moe_workspace_op(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
-                                           opts.per_layer_moe_stage_dtype, model_has_q8_experts, model_has_q8_gemm)};
+                                           opts.per_layer_moe_stage_dtype, model_has_q8_experts, model_has_q8_gemm,
+                                           model_k_max)};
       st.workspace_carry_bytes = 0;
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
