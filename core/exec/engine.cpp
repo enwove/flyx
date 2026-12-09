@@ -1313,7 +1313,7 @@ bool Engine::time_load_rounds(std::string* err) {
   // (weight migration and full-context KV pinning) until after wide-width room and startup measurement so
   // MappedExperts and VRAM headroom remain available during load probes.
   if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
-    if (!publish_load_resource_manifest(err)) return false;
+    if (!publish_load_resource_manifest(err, /*publish_initial_decode=*/false)) return false;
   }
   round_ms_.assign(plans_.widths.size(), 1.0);
   round_timed_.assign(plans_.widths.size(), false);
@@ -6475,7 +6475,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // pass a prompt in the context runs (the passes' rows, or the context's longest prompt where that is shorter:
   // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
   const double warm_t0 = os::now_ms();
-  if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0) && !publish_load_resource_manifest(err)) return false;
+  if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0) &&
+      !publish_load_resource_manifest(err, /*publish_initial_decode=*/true))
+    return false;
+  if (active_resource_phase_ == 2 && !default_resource_layers_.empty() && !ensure_decode_resource_plan(err))
+    return false;
   if (opt_.warm_prefill && api_->warm_prefill_rows) {
     constexpr int kMostWarmPasses = 32;
     int32_t rows[kMostWarmPasses] = {};
@@ -13449,7 +13453,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         },
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
-    if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0) && !publish_load_resource_manifest(err)) return false;
+    if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0) &&
+        !publish_load_resource_manifest(err, /*publish_initial_decode=*/true))
+      return false;
+    if (active_resource_phase_ == 2 && !default_resource_layers_.empty() && !ensure_decode_resource_plan(err))
+      return false;
 
     // Block probes do not exercise embedding, the full prefill program, and
     // first-token sampling together. Use the regular calibration prompt on
@@ -13734,7 +13742,7 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   return true;
 }
 
-bool Engine::publish_load_resource_manifest(std::string* err) {
+bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode) {
   resource_plan_error_.clear();
   hand_plan_.reset();
 
@@ -13924,7 +13932,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
     resource_vmm_cost_ = vm;
   }
-  if (!default_resource_layers_.empty()) {
+  if (publish_initial_decode && !default_resource_layers_.empty()) {
     std::string dec_err;
     if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
       resource_plan_error_ = std::string("initial decode resource plan failed: ") + dec_err;

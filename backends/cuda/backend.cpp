@@ -2314,10 +2314,14 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
       preserve_resident_kv = (m->paged_kv_owner != nullptr && m->paged_kv_owner->position > 0);
     }
-    m->paged->load_plan(plan, preserve_resident_kv);
     // Phase-2 load publishes reserve fixed VA ranges in ObjectTable before load-time probes (time_load_rounds,
     // wide-width room, startup_measurement); keep legacy MappedExperts intact until the first real prefill (phase 0)
-    // or decode (phase 1) plan commits.
+    // or decode (phase 1) plan commits. Before that first real plan allocates resident VMM pins or the streaming
+    // arena, migrate and release legacy weight VRAM first so legacy + paged VRAM are never simultaneously live.
+    if (plan->phase != 2u && !paged::has_paged_weights(m) && m->paged->objects().size() > 0) {
+      paged::bind_paged_weights(m);
+    }
+    m->paged->load_plan(plan, preserve_resident_kv);
     if (plan->phase != 2u) {
       paged::bind_active_class_objects(m);
     }
