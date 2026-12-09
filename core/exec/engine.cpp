@@ -1263,6 +1263,12 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
                 chunk, double(info.free) / 1e9, wide_prefill_.rows, double(wide_prefill_.free) / 1e9);
   }
   prefill_chunk_ = std::max(prefill_align_, chunk / prefill_align_ * prefill_align_);
+  if (opt_.prefill_chunk > 0) {
+    std::string why;
+    if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, opt_.prefill_chunk,
+                                         interfaces::PrefillOrder::pass_by_pass, /*explicit_order=*/false, &why))
+      return *err = why, false;
+  }
 
   // Lookup rounds are speculation too: none when the caller asks for plain decoding.
   if (!plan::build(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative, opt_.draft_trees,
@@ -9348,6 +9354,11 @@ bool lower_plans_explicit(const flyx_backend_api* api, flyx_bmodel* bm, const in
   const int32_t explicit_prefill_order = to_program_order(order);
   out->oom = false;
   {
+    std::string why;
+    if (plan::user_prefill_width_refused(api, bm, "", prefill_chunk, order, /*explicit_order=*/true, &why))
+      return *err = why, false;
+  }
+  {
     auto pre = model.prefill_program();
     flyx_program pp{FLYX_PHASE_PREFILL, 0, prefill_chunk, static_cast<int32_t>(pre.size()), pre.data()};
     pp.cold_path = explicit_cold;
@@ -10825,14 +10836,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const int backend_max = backend_max_prefill_rows();
     const int cap_rows = backend_max > 0 ? std::min(target_ctx, backend_max) : target_ctx;
     if (opt_.prefill_chunk > 0) {
-      if (backend_max > 0 && opt_.prefill_chunk > backend_max) {
-        if (why) {
-          *why = fit_refusal_reason("unmeasured_scope",
-                                    "requested prefill_chunk=" + std::to_string(opt_.prefill_chunk) +
-                                        " exceeds backend max_prefill_rows=" + std::to_string(backend_max));
-        }
-        return false;
-      }
+      // No width refusal here: this fit runs before any model is opened, so the abilities that name
+      // the real limit are not available yet. A user width past the launch limit is refused at load
+      // against the opened model's abilities (lower_plans_explicit / build_and_calibrate_plans);
+      // the planner's legal-width rule bounds it meanwhile. backend_max (the grid ceiling) only
+      // sizes automatic widths above.
       opts.base_rows = opt_.prefill_chunk;
       opts.align_rows = 1;
       opts.max_rows = opt_.prefill_chunk;

@@ -459,7 +459,9 @@ class Engine {
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
-  // Maximum rows per prefill pass reported by the backend (flyx_device_info::max_prefill_rows; 0 = unlimited).
+  // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), used only to
+  // bound automatic pass sizing. User-requested widths are validated against the opened model's
+  // abilities instead (plan::user_prefill_width_refused).
   int backend_max_prefill_rows() const {
     return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
   }

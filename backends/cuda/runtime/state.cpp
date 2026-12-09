@@ -1042,7 +1042,10 @@ int prefill_workspace_budget(flyx_bmodel* m, int32_t rows, int32_t order, flyx_p
     sub = explicit_layer_major_sub_rows(m);
     if (sub <= 0 || rows <= sub || rows > layer_major_group_limit(m))
       return fail("prefill_workspace: unsupported layer_by_layer width");
-  } else if (order != FLYX_PROGRAM_ORDER_PASS_BY_PASS || rows <= 0 || rows > m->prefill_launch_rows) {
+  } else if (order != FLYX_PROGRAM_ORDER_PASS_BY_PASS || rows <= 0 ||
+             rows > std::min(m->prefill_launch_rows, kMaxPrefillRows)) {
+    // The pass-by-pass limit lower() enforces (also abilities' prefill_launch_rows), so a
+    // successful quote implies lower() accepts the width.
     return fail("prefill_workspace: unsupported order or pass width");
   }
   *out = {workspace_bytes(m, rows, sub), workspace_budget(m)};
