@@ -2667,7 +2667,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       key = BatchKey{};
       key.n = 1;
       key.cert = bp.cert;
-      key.seqs[0] = {uintptr_t(lead), uintptr_t(target), rows | kRowsGraph};
+      key.rows = rows;
+      key.target = target;
+      key.seqs[0].seq = uintptr_t(lead);
     }
     auto record = [&] {
       if (rows_only) return run_batch(bp, kBatchRows);

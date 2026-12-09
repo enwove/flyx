@@ -722,12 +722,13 @@ struct PlanGraph {
 constexpr unsigned long long kGraphRecent = 8;
 
 // Fixed-capacity graph cache key for a batch round (no heap allocation per launch).  A graph of a round's rows alone
-// (launch_batch: a stack whose rows' pass launches nothing of a sequence's own) has one entry: the lead sequence,
-// whose buffers hold the rows, the target's class in `plan` and the rows with kRowsGraph in `flags`.
-constexpr int kRowsGraph = 1 << 30;
+// (launch_batch: a stack whose rows' pass launches nothing of a sequence's own) is kept by `rows`, the round's rows,
+// and `target`, the class of the plans' target (runner.cpp target_class), with one entry: the lead sequence, whose
+// buffers hold the rows.  Both are 0 in the key of a graph of the sequences' whole rounds, an entry for each sequence.
 struct BatchKey {
   int n = 0;
   bool cert = false;
+  int rows = 0, target = 0;
   struct Entry {
     uintptr_t seq = 0;
     uintptr_t plan = 0;
@@ -745,7 +746,8 @@ struct BatchKey {
     if (cert != o.cert) return cert < o.cert;
     for (int i = 0; i < n; ++i)
       if (seqs[i] != o.seqs[i]) return seqs[i] < o.seqs[i];
-    return false;
+    if (target != o.target) return target < o.target;
+    return rows < o.rows;
   }
 };
 
@@ -788,7 +790,7 @@ struct DraftGroups {
 // rows after the one before it, at most FLYX_MAX_ROWS sequences and seq_rows rows in all, borrowing the lead
 // sequence's row/logits/cert buffers on the batch stream (every participating sequence is synchronised on ready_ev /
 // done).  Its graphs are kept by the sequences and plans they ran, each in its sequences' rooms for graphs: an equal
-// share of what it takes in each one's graph_held; a graph of a round's rows alone (kRowsGraph) by the lead
+// share of what it takes in each one's graph_held; a graph of a round's rows alone (BatchKey::rows) by the lead
 // sequence, the rows and the target, in the lead's room.
 struct BatchRounds {
   // LRU cap on cached batch graphs: a graph of the rows alone for every count of rows a round takes
