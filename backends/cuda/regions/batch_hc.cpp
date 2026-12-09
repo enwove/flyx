@@ -6,9 +6,11 @@
 // router, the experts and the head read their weights once.  What reads or writes a sequence's own state runs here
 // for each sequence on its rows, with the launchers of a round of its own: the gated delta net's convolution window
 // and recurrent state, rotary and the K/V a block writes and attends over at the sequence's positions (a QSA
-// layer's index keys, groups and selection among them), the PLE block's token window.  A row's mix, projection,
-// expert and head bits are its own whatever rows run with it, so a sequence's blocks are those of a round of its
-// own, on its rows' values: the same bits.
+// layer's index keys, groups and selection among them), the PLE block's token window.  A gated delta net and an
+// attention hand the round over once, after their in-projection (gdn_seqs, attn_seqs): the rest of the layer is
+// here with it, to the out projection of every row, as batch.cpp's gdn_rows and attn_rows hold theirs.  A row's
+// mix, projection, expert and head bits are its own whatever rows run with it, so a sequence's blocks are those of
+// a round of its own, on its rows' values: the same bits.
 // An MTP layer between hyper-connections drafts for each sequence with its plan's own node, in the sequence's own
 // buffers (the fused node's on a stream a sequence, side by side), and takes its context a sequence at a time (its
 // plan's own node).

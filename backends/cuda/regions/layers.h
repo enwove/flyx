@@ -194,11 +194,12 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 // DSpark), kHcStack (regions/batch_hc.cpp: hyper-connections, and their MTP layer).  shared_stack chooses a model's
 // by what the model needs; run_batch reaches the hooks through SharedRows, launch_batch through shares_round.
 // A stack has more than its hooks, each part where these two have theirs: its line in shared_stack and in
-// serial_batch_model (backend.h: the models whose rounds are never shared); the branch of its layers that takes a
-// round's rows (Pass::batch, regions/layers.cpp) and what the model keeps for it (alloc_batch); in run_batch, its
-// blocks that the chain of blocks runs on SharedRows::all (relative attention and MoE blocks) and its nodes among
-// the rows' (rows_node: the AttnRes bank's and the loop's); in launch_batch, a sequence's rows of its buffers
-// (slice), its tables of a round (seq_tables) and the graph of its rows alone (rows_apart).
+// serial_batch_model (backend.h: the models whose rounds are never shared); where its layers hand a round's rows
+// over (Pass::batch, regions/layers.cpp: to the stack's *_seqs functions above) and what the model keeps for it
+// (alloc_batch); in run_batch, its blocks that the chain of blocks runs on SharedRows::all (relative attention and
+// MoE blocks) and its nodes among the rows' (rows_node: the AttnRes bank's and the loop's); in launch_batch, a
+// sequence's rows of its buffers (slice), its tables of a round (seq_tables) and the graph of its rows alone
+// (rows_apart).
 //   shares: whether these sequences' rounds run as one; the rounds that share none run one after the other.  It
 //     runs before launch_batch validates the sequences.  Given: two sequences or more, each with a plan of its own
 //     model, the first one's model with BatchRounds and no serial_batch_model.  Not checked by then: that a round
