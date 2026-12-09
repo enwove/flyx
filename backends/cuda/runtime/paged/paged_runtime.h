@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct flyx_seq;
@@ -44,6 +45,9 @@ class PagedRuntime {
   size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
   const uint8_t* resident_device_ptr(int tid) const;  // fixed VA of the pin (nullptr when not resident)
   void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
+  // Objects marked resident in the phase-2 load plan stay resident across every plan in the session (no host copy).
+  bool is_session_resident_object(int tid) const;
+  void pin_resident_object(int tid, size_t bytes);
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
@@ -114,6 +118,7 @@ class PagedRuntime {
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
+  std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for

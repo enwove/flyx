@@ -83,6 +83,9 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   if (plan.stage_ahead < 0) return invalid("stage_ahead must be at least 0 (0 = pull_ahead)");
   if (!plan.host_pageable.empty() && plan.host_pageable.size() != m.objects.size())
     return invalid("host_pageable does not match the objects");
+  if (!plan.moves_off_device_in_other_phase.empty() &&
+      plan.moves_off_device_in_other_phase.size() != m.objects.size())
+    return invalid("moves_off_device_in_other_phase does not match the objects");
   if (options.stage_bw_bytes_per_ms < 0.0)
     return invalid("stage bandwidth must be positive when given (measured, never hard-coded)");
   if (options.vmm.has_value() && !options.vmm->valid())
@@ -194,6 +197,12 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     if (plan.keep[size_t(o.id)] == Keep::resident) {
       r.resident_bytes += o.bytes;
       for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, o.bytes);
+      // A resident object needs a host copy only if another plan in the session moves it off the GPU.
+      if (!plan.moves_off_device_in_other_phase.empty() &&
+          plan.moves_off_device_in_other_phase[size_t(o.id)] != 0) {
+        needs_host[size_t(o.id)] = 1;
+        r.other_phase_host_bytes += o.bytes;
+      }
     } else if (plan.keep[size_t(o.id)] == Keep::host_read) {
       needs_host[size_t(o.id)] = 1;
     }

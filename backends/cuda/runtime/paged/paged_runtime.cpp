@@ -141,6 +141,22 @@ int PagedRuntime::find_object_by_key(uint64_t key) const {
 
 bool PagedRuntime::is_resident_object(int tid) const { return resident_bytes_for_object(tid) > 0; }
 
+bool PagedRuntime::is_session_resident_object(int tid) const {
+  return session_resident_tids_.find(tid) != session_resident_tids_.end();
+}
+
+void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
+  if (bytes == 0) return;
+  const size_t existing = resident_bytes_for_object(tid);
+  if (existing >= bytes) return;
+  if (existing > 0) {
+    throw std::logic_error("paged PagedRuntime::pin_resident_object: object " + std::to_string(tid) +
+                           " is already pinned at a smaller size");
+  }
+  table_.acquire_device_range(tid, 0, bytes, &load_vmm_stats_);
+  resident_holds_.push_back({tid, 0, bytes, 0});
+}
+
 size_t PagedRuntime::resident_bytes_for_object(int tid) const {
   for (const auto& piece : resident_holds_) {
     if (piece.object == tid && piece.bytes > 0) return piece.bytes;
@@ -184,6 +200,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   release_direct_kv_holds();
   if (!plan) {
     retire_resident_holds();
+    session_resident_tids_.clear();
     lists_ = {};
     manifest_to_table_.clear();
     has_plan_ = false;
@@ -454,6 +471,17 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   const bool keep_resident_holds = plan->phase == 2u;
   const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
+  if (plan->phase == 2u) {
+    session_resident_tids_.clear();
+    for (uint32_t i = 0; i < plan->n_objects; ++i) {
+      const flyx_res_object& fo = plan->objects[i];
+      if (fo.resident == 0 || fo.bytes == 0) continue;
+      const int tid = (fo.id >= 0 && uint32_t(fo.id) < next_manifest_to_table.size())
+                            ? next_manifest_to_table[size_t(fo.id)]
+                            : next_manifest_to_table[i];
+      if (tid >= 0 && is_active(tid)) session_resident_tids_.insert(tid);
+    }
+  }
   if (!keep_resident_holds) {
     for (uint32_t i = 0; i < plan->n_objects; ++i) {
       const flyx_res_object& fo = plan->objects[i];
