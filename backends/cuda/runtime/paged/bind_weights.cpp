@@ -461,27 +461,6 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     });
   }
 
-  // Reserve WDDM pinned headroom for host_pool_ write-backs (persistent KV/ShortConv + live row-result
-  // bank window) plus session/staging buffers before optional decode-resident weight slabs take pinned VMM.
-  // Without this reserve, optional weight slabs consume WDDM's non-local pinned budget down to 1 GiB and
-  // host_pool_'s cuMemSetAccess fails with CUDA_ERROR_OUT_OF_MEMORY mid-prefill.
-  size_t persistent_wb_bytes = 0;
-  size_t max_row_obj_bytes = 0;
-  size_t row_obj_count = 0;
-  for (int tid = 0; tid < int(tbl.size()); ++tid) {
-    const auto& rec = tbl.get(tid);
-    if (!rec.active) continue;
-    if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
-      persistent_wb_bytes = size_add(persistent_wb_bytes, rec.va_bytes);
-    } else if (rec.kind == ObjectClass::row_result || rec.kind == ObjectClass::feature_tap) {
-      max_row_obj_bytes = std::max(max_row_obj_bytes, rec.va_bytes);
-      ++row_obj_count;
-    }
-  }
-  const size_t live_row_slots = std::min(row_obj_count, size_t(std::max(1, m->need.max_bank)) + 4);
-  const size_t pinned_reserve =
-      size_add(kPinnedOverflowReserve, size_add(persistent_wb_bytes, size_mul(live_row_slots, max_row_obj_bytes)));
-
   // Helper to migrate one dense/embed/head object (across all visits sharing physical layer) from LayerRing
   // into a HostSlab (strictly honoring ObjectTable::host_pageable) and immediately free its Band(s).
   auto migrate_dense_obj = [&](int tid, ObjectClass kind, int phys_layer, std::span<const int> wl_list) {

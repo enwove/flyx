@@ -13479,6 +13479,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
     }  // else (built_single valid)
+    }  // else (measurement + PlanPrices::build)
     if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
         !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active))
       return false;
@@ -13773,8 +13774,8 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
 
 namespace {
 bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
-                                   bool decode_phase, const flyx_backend_api* api, flyx_bmodel* bm,
-                                   plan::WalkPlan* wp, std::string* err);
+                                   bool decode_phase, bool check_host_accessibility, const flyx_backend_api* api,
+                                   flyx_bmodel* bm, plan::WalkPlan* wp, std::string* err);
 }  // namespace
 
 bool Engine::reserve_load_resource_vas(std::string* err) {
@@ -13877,7 +13878,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
   return true;
 }
 
-bool Engine::publish_load_resource_manifest(std::string* err) {
+bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode) {
   resource_plan_error_.clear();
   hand_plan_.reset();
   session_pinned_keys_.clear();
@@ -13983,8 +13984,8 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   std::unordered_set<uint64_t> decode_off_gpu_keys;
   if (!default_resource_layers_.empty() && !dec_manifest.objects.empty()) {
     plan::WalkPlan dec_wp = plan::floor_plan(dec_manifest);
-    if (apply_layer_residency_to_walk(dec_manifest, default_resource_layers_, /*decode_phase=*/true, nullptr, nullptr,
-                                      &dec_wp, nullptr)) {
+    if (apply_layer_residency_to_walk(dec_manifest, default_resource_layers_, /*decode_phase=*/true,
+                                      /*check_host_accessibility=*/false, nullptr, nullptr, &dec_wp, nullptr)) {
       for (const auto& o : dec_manifest.objects) {
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
         if (dec_wp.keep[size_t(o.id)] == plan::Keep::host_read) {
@@ -14035,7 +14036,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
         if (decode_off_gpu_keys.count(k) != 0) wp.moves_off_device_in_other_phase[size_t(o.id)] = 1;
       }
     }
-    if (!default_resource_layers_.empty()) {
+    if (publish_initial_decode && !default_resource_layers_.empty()) {
       for (const auto& o : check_m.objects) {
         if (!is_weight_kind(o.kind)) continue;
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
@@ -14171,7 +14172,7 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
     vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
     resource_vmm_cost_ = vm;
   }
-  if (!default_resource_layers_.empty()) {
+  if (publish_initial_decode && !default_resource_layers_.empty()) {
     std::string dec_err;
     if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
       resource_plan_error_ = std::string("initial decode resource plan failed: ") + dec_err;
