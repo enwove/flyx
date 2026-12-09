@@ -60,6 +60,7 @@ class PagedRuntime {
   void set_active_classes_mask(uint32_t mask) { active_classes_mask_ = mask; }
 
   bool has_plan() const { return has_plan_; }
+  uint32_t plan_phase() const { return plan_phase_; }
   int plan_pull_ahead() const { return pull_ahead_; }
   // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
   const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
@@ -110,6 +111,7 @@ class PagedRuntime {
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;
   bool has_plan_ = false;
+  uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order

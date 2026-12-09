@@ -1,10 +1,14 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit and GPU tests for the paged VMM infrastructure (PagePool, ObjectTable, StepExecutor, PagedRuntime)
 // including all review regression cases (F-01..F-15) and walk-vs-executor stats parity.
+#include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/alloc_audit.h"
+#include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/plan/resource_walk.h"
@@ -1933,7 +1937,9 @@ void test_stream_arena_zero_vmm_and_grow_at_publish() {
   CK(cudaFreeHost(h1));
 }
 
-// Streaming arena Case A2: 4 packed adjacent experts in one CoalescedCopy transfer in 1 cudaMemcpyAsync (pull_ops==1).
+// Streaming arena Case A2: 4 adjacent experts backed by a production-style packed VMM layer host slab coalesce
+// into 1 cudaMemcpyAsync (pull_ops==1); separate non-contiguous host allocations fall back cleanly per slab
+// (pull_ops==4) without reading across slab boundaries.
 void test_stream_arena_coalesced_expert_copies() {
   PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
   const size_t exp_bytes = 64 * 1024;  // sub-granule (64 KiB each, 256 KiB total) -> no 2 MiB rounding per expert!
@@ -1965,9 +1971,18 @@ void test_stream_arena_coalesced_expert_copies() {
   EXPECT(flat.header.stream_arena_bytes == 4 * exp_bytes);
   rt.load_plan(flat.c_plan());
 
-  // One packed contiguous host buffer backing all 4 experts back-to-back (matching WeightPages packed layout).
-  uint32_t* host_packed = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&host_packed), 4 * exp_bytes, cudaHostAllocDefault));
+  // Part 1: Production packed-layer VMM host slab (matching bind_weights.cpp ExpertLayer::layer_host):
+  // one cuMemAddressReserve + cuMemCreate(host) + cuMemMap + cuMemSetAccess sliced strictly back-to-back per expert.
+  int dev = 0;
+  CK(cudaGetDevice(&dev));
+  const size_t hgran = vmm::granularity(/*host=*/true, dev);
+  const size_t hbytes = vmm::round_up(4 * exp_bytes, hgran);
+  const auto& vapi = vmm::driver();
+  const uintptr_t hva = vmm::reserve(hbytes);
+  const uint64_t hhandle = vmm::create(hbytes, /*host=*/true, dev);
+  vmm::check(vapi.map(hva, hbytes, 0, hhandle, 0), "A2 map packed host slab");
+  vmm::access(hva, hbytes, dev, /*cpu=*/true);
+  auto* host_packed = reinterpret_cast<uint32_t*>(hva);
   for (int e = 0; e < 4; ++e) {
     uint32_t* dst = host_packed + size_t(e) * (exp_bytes / 4);
     for (size_t i = 0; i < exp_bytes / 4; ++i) dst[i] = uint32_t(0xE0000000u + (e << 20)) + uint32_t(i);
@@ -1980,7 +1995,7 @@ void test_stream_arena_coalesced_expert_copies() {
   rt.executor().reset_stats();
   rt.executor().start_pass(rt.lists(), compute);
   rt.executor().begin_step(0);
-  // All 4 adjacent experts must be strictly back-to-back in the arena and transferred in ONE H2D copy!
+  // All 4 adjacent experts sit strictly back-to-back in both layer_host and the arena -> ONE H2D copy!
   const uint8_t* base0 = rt.objects().current_device_ptr(rt.find_object_by_key(flat.objects[0].key));
   for (int e = 0; e < 4; ++e) {
     const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
@@ -1998,7 +2013,34 @@ void test_stream_arena_coalesced_expert_copies() {
   EXPECT(rt.executor().stats().pull_pieces == 4);   // covering all 4 expert objects
   EXPECT(rt.executor().stats().h2d_bytes == 4 * exp_bytes);
   EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
-  CK(cudaFreeHost(host_packed));
+  (void)vapi.unmap(hva, hbytes);
+  (void)vapi.release(hhandle);
+  (void)vapi.free_va(hva, hbytes);
+
+  // Part 2: Non-contiguous separate host allocations fallback -> executor splits into 4 exact copies without overrunning.
+  uint32_t* sep[4] = {};
+  for (int e = 0; e < 4; ++e) {
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&sep[e]), exp_bytes + 4096, cudaHostAllocDefault));
+    for (size_t i = 0; i < exp_bytes / 4; ++i) sep[e][i] = uint32_t(0xD0000000u + (e << 20)) + uint32_t(i);
+    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
+    rt.objects().bind_external_host(tid, reinterpret_cast<uint8_t*>(sep[e]), true, exp_bytes);
+  }
+  rt.executor().reset_stats();
+  rt.executor().start_pass(rt.lists(), compute);
+  rt.executor().begin_step(0);
+  for (int e = 0; e < 4; ++e) {
+    const int tid = rt.find_object_by_key(flat.objects[size_t(e)].key);
+    uint32_t first_word = 0;
+    CK(cudaMemcpyAsync(&first_word, rt.objects().current_device_ptr(tid), 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    EXPECT(first_word == uint32_t(0xD0000000u + (e << 20)));
+  }
+  rt.executor().end_step(0);
+  rt.executor().finish_pass();
+  EXPECT(rt.executor().stats().pull_ops == 4);
+  EXPECT(rt.executor().stats().pull_pieces == 4);
+  EXPECT(rt.executor().stats().h2d_bytes == 4 * exp_bytes);
+  for (int e = 0; e < 4; ++e) CK(cudaFreeHost(sep[e]));
 }
 
 // Streaming arena Case A3: async D2H write-back + immediate arena-offset reuse hazard guard, plus re-pull at a
@@ -2302,6 +2344,350 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   for (int i = 0; i < 5; ++i) CK(cudaFreeHost(hbuf[i]));
 }
 
+// Streaming arena Case A6 (B1): end-to-end PagedPassScope::begin_step -> rebind_step_kv_pointers +
+// rebind_step_weight_pointers -> ~PagedPassScope restore across embed, 2 physical layers, 3 visits (including a
+// looped physical layer's 2nd visit at a DIFFERENT arena offset), and head. Asserts kb.k/v/ks/vs, sc.win (zeroed
+// on allocate), dense/embed/head fixups, moe.paged_groups, GPU dev_bases contents, and pass-exit restore.
+void test_stream_arena_rebind_kv_and_weights_end_to_end() {
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+  const size_t w_bytes = 64 * 1024;
+  const size_t kv_bytes = 32 * 1024;
+  const size_t kv_scale_off = 24 * 1024;
+  const size_t sc_bytes = 16 * 1024;
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, int part, size_t bytes,
+                 bool persistent = false, uint32_t e0 = 0, uint32_t ec = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = persistent;
+    o.expert_first = e0;
+    o.expert_count = ec;
+    return m.add_object(std::move(o));
+  };
+
+  // Embed, 2 physical layers (phys 0 has 1 resident + 1 streamed expert group; phys 1 has 2 streamed expert groups),
+  // head, and 3 visits (v0 -> phys 0, v1 -> phys 1, v2 -> phys 0 looped) with separate K/V planes + ShortConv windows.
+  const int emb = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0, 0, w_bytes);
+  const int d0 = add("L0_dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 0, w_bytes);
+  const int eg0_0 = add("L0_eg0", ObjectKind::expert_group, OwnerKind::layer, 0, 0, w_bytes, false, 0, 8);
+  const int eg0_1 = add("L0_eg1", ObjectKind::expert_group, OwnerKind::layer, 0, 1, w_bytes, false, 8, 8);
+  const int d1 = add("L1_dense", ObjectKind::dense_weights, OwnerKind::layer, 1, 0, w_bytes);
+  const int eg1_0 = add("L1_eg0", ObjectKind::expert_group, OwnerKind::layer, 1, 0, w_bytes, false, 0, 8);
+  const int eg1_1 = add("L1_eg1", ObjectKind::expert_group, OwnerKind::layer, 1, 1, w_bytes, false, 8, 8);
+  const int head = add("head", ObjectKind::head_weights, OwnerKind::model, 0, 0, w_bytes);
+  // A larger live blocker held across v1..v2 forces looped phys 0 (v2) to land at a DIFFERENT arena offset than v0!
+  const int blocker = add("blocker_v1", ObjectKind::row_result, OwnerKind::visit, 1, 0, 4 * w_bytes);
+
+  int kv_k[3], kv_v[3], sc[3];
+  for (int v = 0; v < 3; ++v) {
+    kv_k[v] = add(("v" + std::to_string(v) + "_K").c_str(), ObjectKind::kv_exact, OwnerKind::visit, v, 0, kv_bytes, true);
+    kv_v[v] = add(("v" + std::to_string(v) + "_V").c_str(), ObjectKind::kv_exact, OwnerKind::visit, v, 1, kv_bytes, true);
+    sc[v] = add(("v" + std::to_string(v) + "_SC").c_str(), ObjectKind::recurrent_state, OwnerKind::visit, v, 0, sc_bytes, true);
+  }
+
+  // Steps: embed, v0 (phys 0), v1 (phys 1), v2 (phys 0 looped), head.
+  ResourceStep s_emb, s_v0, s_v1, s_v2, s_head;
+  s_emb.kind = StepKind::embed;
+  s_emb.name = "embed";
+  s_emb.rows = 8;
+  s_emb.uses = {{emb, 0, w_bytes, Access::read, 0, 0, 0, 0}};
+
+  s_v0.kind = StepKind::layer;
+  s_v0.name = "v0_phys0";
+  s_v0.visit = 0;
+  s_v0.physical_layer = 0;
+  s_v0.rows = 8;
+  s_v0.uses = {{d0, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {eg0_0, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {eg0_1, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {kv_k[0], 0, kv_bytes, Access::write, 0, 0, 0, 0},
+               {kv_v[0], 0, kv_bytes, Access::write, 0, 0, 0, 0},
+               {sc[0], 0, sc_bytes, Access::write, 0, 0, 0, 0}};
+
+  s_v1.kind = StepKind::layer;
+  s_v1.name = "v1_phys1";
+  s_v1.visit = 1;
+  s_v1.physical_layer = 1;
+  s_v1.rows = 8;
+  s_v1.uses = {{d1, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {eg1_0, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {eg1_1, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {blocker, 0, 4 * w_bytes, Access::write, 0, 0, 0, 0},
+               {kv_k[1], 0, kv_bytes, Access::write, 0, 0, 0, 0},
+               {kv_v[1], 0, kv_bytes, Access::write, 0, 0, 0, 0},
+               {sc[1], 0, sc_bytes, Access::write, 0, 0, 0, 0}};
+
+  s_v2.kind = StepKind::layer;
+  s_v2.name = "v2_phys0_looped";
+  s_v2.visit = 2;
+  s_v2.physical_layer = 0;
+  s_v2.rows = 8;
+  s_v2.uses = {{d0, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {eg0_0, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {eg0_1, 0, w_bytes, Access::read, 0, 0, 0, 0},
+               {blocker, 0, 4 * w_bytes, Access::read, 0, 0, 0, 0},
+               {kv_k[2], 0, kv_bytes, Access::write, 0, 0, 0, 0},
+               {kv_v[2], 0, kv_bytes, Access::write, 0, 0, 0, 0},
+               {sc[2], 0, sc_bytes, Access::write, 0, 0, 0, 0}};
+
+  s_head.kind = StepKind::head;
+  s_head.name = "head";
+  s_head.rows = 8;
+  s_head.uses = {{head, 0, w_bytes, Access::read, 0, 0, 0, 0}};
+
+  m.steps = {s_emb, s_v0, s_v1, s_v2, s_head};
+  m.visits = 3;
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.keep[size_t(eg0_0)] = flyx::plan::Keep::resident;  // mixed: eg0_0 resident on fixed VA, eg0_1 streamed!
+  wp.hold_between_uses.assign(m.objects.size(), 0);
+  wp.hold_between_uses[size_t(blocker)] = 1;  // keep blocker live across v1 -> v2
+  const auto wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = 8;
+  req.pass_rows = 8;
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  rt.load_plan(flat.c_plan());
+
+  auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
+  const int w_objs[] = {emb, d0, eg0_0, eg0_1, d1, eg1_0, eg1_1, head};
+  uint32_t* hbufs[8] = {};
+  for (int i = 0; i < 8; ++i) {
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&hbufs[i]), w_bytes, cudaHostAllocDefault));
+    for (size_t k = 0; k < w_bytes / 4; ++k) hbufs[i][k] = uint32_t(0xC0000000u + (i << 20)) + uint32_t(k);
+    rt.objects().bind_external_host(tid_of(w_objs[i]), reinterpret_cast<uint8_t*>(hbufs[i]), true, w_bytes);
+  }
+  CudaStream compute;
+  compute.create();
+  rt.load_resident_contents(tid_of(eg0_0), reinterpret_cast<uint8_t*>(hbufs[2]), w_bytes, compute);
+  CK(cudaStreamSynchronize(compute));
+
+  // Build synthetic MoeBlocks on bm.blocks and install PagedWeightsState via production bind_weights machinery.
+  bm.blocks.emplace_back(MoeBlock{});  // block 0 -> phys 0
+  bm.blocks.emplace_back(MoeBlock{});  // block 1 -> phys 1
+  uint8_t *p_emb = nullptr, *p_d0 = nullptr, *p_d1 = nullptr, *p_head = nullptr;
+  const size_t kFixOff = 256;
+  install_paged_weight_bindings_for_test(
+      &bm,
+      {
+          {tid_of(emb), int(ObjectClass::embed_weights), -1, w_bytes, &p_emb, kFixOff, true},
+          {tid_of(d0), int(ObjectClass::dense_weights), 0, w_bytes, &p_d0, kFixOff, true},
+          {tid_of(d1), int(ObjectClass::dense_weights), 1, w_bytes, &p_d1, kFixOff, true},
+          {tid_of(head), int(ObjectClass::head_weights), -1, w_bytes, &p_head, kFixOff, true},
+      },
+      {
+          {0, 0, {tid_of(eg0_0), tid_of(eg0_1)}, {0, 8}, {8, 8}, {w_bytes, w_bytes}, true},
+          {1, 1, {tid_of(eg1_0), tid_of(eg1_1)}, {0, 8}, {8, 8}, {w_bytes, w_bytes}, true},
+      });
+
+  // Build synthetic flyx_seq with 3 visits of FP8 KvBuf + ShortConvBuf bound to fixed VAs.
+  flyx_seq seq;
+  for (int v = 0; v < 3; ++v) {
+    KvBuf kb;
+    kb.paged_visit = v;
+    kb.paged_k_id = tid_of(kv_k[v]);
+    kb.paged_v_id = tid_of(kv_v[v]);
+    kb.paged_k_scale_off = kv_scale_off;
+    kb.paged_v_scale_off = kv_scale_off;
+    kb.k = rt.objects().get(kb.paged_k_id).fixed_device_ptr();
+    kb.v = rt.objects().get(kb.paged_v_id).fixed_device_ptr();
+    kb.ks = reinterpret_cast<float*>(static_cast<uint8_t*>(kb.k) + kv_scale_off);
+    kb.vs = reinterpret_cast<float*>(static_cast<uint8_t*>(kb.v) + kv_scale_off);
+    seq.kv.push_back(kb);
+
+    ShortConvBuf sb;
+    sb.paged = true;
+    sb.paged_visit = v;
+    sb.paged_obj_id = tid_of(sc[v]);
+    sb.win = reinterpret_cast<float*>(rt.objects().get(sb.paged_obj_id).fixed_device_ptr());
+    seq.sconv.push_back(sb);
+  }
+
+  // Record baselines to assert exact restore at pass exit.
+  uint8_t* const base_emb = p_emb;
+  uint8_t* const base_d0 = p_d0;
+  uint8_t* const base_d1 = p_d1;
+  uint8_t* const base_head = p_head;
+  const uint8_t* base_eg0[2] = {rt.objects().get(tid_of(eg0_0)).fixed_device_ptr(),
+                                rt.objects().get(tid_of(eg0_1)).fixed_device_ptr()};
+  const uint8_t* base_eg1[2] = {rt.objects().get(tid_of(eg1_0)).fixed_device_ptr(),
+                                rt.objects().get(tid_of(eg1_1)).fixed_device_ptr()};
+  uint8_t* const arena_lo = rt.objects().stream_arena_ptr();
+  uint8_t* const arena_hi = arena_lo + rt.stream_arena_mapped_bytes();
+
+  // Poison the streaming arena with 0xDEADBEEF before the pass so allocate-zeroing of ShortConv is provably tested.
+  CK(launch_fill_u32(reinterpret_cast<uint32_t*>(arena_lo), rt.stream_arena_mapped_bytes() / 4, 0xDEAD0000u, compute));
+  CK(cudaStreamSynchronize(compute));
+
+  auto read_u32 = [&](const uint8_t* dev_ptr) {
+    uint32_t val = 0;
+    CK(cudaMemcpyAsync(&val, dev_ptr, 4, cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+    return val;
+  };
+  auto read_bases = [&](const MoeBlock& moe, const uint8_t* out[2]) {
+    CK(cudaMemcpyAsync(out, moe.paged_group_bases_dev, 2 * sizeof(const uint8_t*), cudaMemcpyDeviceToHost, compute));
+    CK(cudaStreamSynchronize(compute));
+  };
+
+  uint8_t* d0_ptr_v0 = nullptr;
+  const uint8_t* eg0_1_ptr_v0 = nullptr;
+
+  {
+    rt.executor().reset_stats();
+    PagedPassScope scope(&bm, compute, /*pass_rows=*/8, /*sub_rows=*/0, /*layer_major=*/false, /*active=*/true,
+                         /*release_on_exit=*/false, &seq);
+
+    // Step 0: EMBED
+    scope.begin_step(FLYX_RES_STEP_EMBED, -1, 0, 0);
+    EXPECT(p_emb == rt.objects().current_device_ptr(tid_of(emb)) + kFixOff);
+    EXPECT(p_emb >= arena_lo && p_emb < arena_hi);
+    EXPECT(read_u32(p_emb - kFixOff) == 0xC0000000u);
+    scope.end_step();
+
+    // Step 1: VISIT 0 (physical layer 0)
+    scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, 0);
+    EXPECT(seq.kv[0].k == rt.objects().current_device_base_ptr(tid_of(kv_k[0])));
+    EXPECT(seq.kv[0].v == rt.objects().current_device_base_ptr(tid_of(kv_v[0])));
+    EXPECT(seq.kv[0].ks == reinterpret_cast<float*>(static_cast<uint8_t*>(seq.kv[0].k) + kv_scale_off));
+    EXPECT(seq.kv[0].vs == reinterpret_cast<float*>(static_cast<uint8_t*>(seq.kv[0].v) + kv_scale_off));
+    EXPECT(static_cast<uint8_t*>(seq.kv[0].k) >= arena_lo && static_cast<uint8_t*>(seq.kv[0].k) < arena_hi);
+    EXPECT(seq.sconv[0].win == reinterpret_cast<float*>(rt.objects().current_device_base_ptr(tid_of(sc[0]))));
+    EXPECT(read_u32(reinterpret_cast<const uint8_t*>(seq.sconv[0].win)) == 0u);  // zeroed on allocate!
+    EXPECT(p_d0 == rt.objects().current_device_ptr(tid_of(d0)) + kFixOff);
+    EXPECT(read_u32(p_d0 - kFixOff) == 0xC0100000u);
+    d0_ptr_v0 = p_d0;
+
+    const auto& moe0 = std::get<MoeBlock>(bm.blocks[0]);
+    const uint8_t* got_b0[2] = {};
+    read_bases(moe0, got_b0);
+    EXPECT(got_b0[0] == base_eg0[0]);  // resident group 0 stays on fixed VA
+    EXPECT(got_b0[1] == rt.objects().current_device_ptr(tid_of(eg0_1)));  // streamed group 1 in arena
+    EXPECT(got_b0[1] >= arena_lo && got_b0[1] < arena_hi);
+    EXPECT(moe0.paged_groups[0].gate_up.q == got_b0[0]);
+    EXPECT(moe0.paged_groups[1].gate_up.q == got_b0[1]);
+    EXPECT(read_u32(got_b0[0]) == 0xC0200000u);
+    EXPECT(read_u32(got_b0[1]) == 0xC0300000u);
+    eg0_1_ptr_v0 = got_b0[1];
+    scope.end_step();
+
+    // Step 2: VISIT 1 (physical layer 1)
+    scope.begin_step(FLYX_RES_STEP_LAYER, 1, 0, 0);
+    EXPECT(seq.kv[1].k == rt.objects().current_device_base_ptr(tid_of(kv_k[1])));
+    EXPECT(seq.kv[1].v == rt.objects().current_device_base_ptr(tid_of(kv_v[1])));
+    EXPECT(seq.kv[1].ks == reinterpret_cast<float*>(static_cast<uint8_t*>(seq.kv[1].k) + kv_scale_off));
+    EXPECT(seq.kv[1].vs == reinterpret_cast<float*>(static_cast<uint8_t*>(seq.kv[1].v) + kv_scale_off));
+    EXPECT(seq.sconv[1].win == reinterpret_cast<float*>(rt.objects().current_device_base_ptr(tid_of(sc[1]))));
+    EXPECT(read_u32(reinterpret_cast<const uint8_t*>(seq.sconv[1].win)) == 0u);
+    EXPECT(p_d1 == rt.objects().current_device_ptr(tid_of(d1)) + kFixOff);
+    EXPECT(read_u32(p_d1 - kFixOff) == 0xC0400000u);
+    const auto& moe1 = std::get<MoeBlock>(bm.blocks[1]);
+    const uint8_t* got_b1[2] = {};
+    read_bases(moe1, got_b1);
+    EXPECT(got_b1[0] == rt.objects().current_device_ptr(tid_of(eg1_0)));
+    EXPECT(got_b1[1] == rt.objects().current_device_ptr(tid_of(eg1_1)));
+    EXPECT(read_u32(got_b1[0]) == 0xC0500000u);
+    EXPECT(read_u32(got_b1[1]) == 0xC0600000u);
+    scope.end_step();
+
+    // Step 3: VISIT 2 (physical layer 0 LOOPED second visit — re-pulled into a DIFFERENT arena offset!)
+    scope.begin_step(FLYX_RES_STEP_LAYER, 2, 0, 0);
+    EXPECT(seq.kv[2].k == rt.objects().current_device_base_ptr(tid_of(kv_k[2])));
+    EXPECT(seq.kv[2].v == rt.objects().current_device_base_ptr(tid_of(kv_v[2])));
+    EXPECT(seq.kv[2].ks == reinterpret_cast<float*>(static_cast<uint8_t*>(seq.kv[2].k) + kv_scale_off));
+    EXPECT(seq.kv[2].vs == reinterpret_cast<float*>(static_cast<uint8_t*>(seq.kv[2].v) + kv_scale_off));
+    EXPECT(seq.sconv[2].win == reinterpret_cast<float*>(rt.objects().current_device_base_ptr(tid_of(sc[2]))));
+    EXPECT(read_u32(reinterpret_cast<const uint8_t*>(seq.sconv[2].win)) == 0u);
+    EXPECT(p_d0 == rt.objects().current_device_ptr(tid_of(d0)) + kFixOff);
+    EXPECT(read_u32(p_d0 - kFixOff) == 0xC0100000u);
+    const uint8_t* got_b0_loop[2] = {};
+    read_bases(moe0, got_b0_loop);
+    EXPECT(got_b0_loop[0] == base_eg0[0]);  // resident group 0 unchanged
+    EXPECT(got_b0_loop[1] == rt.objects().current_device_ptr(tid_of(eg0_1)));
+    EXPECT(got_b0_loop[1] >= arena_lo && got_b0_loop[1] < arena_hi);
+    EXPECT(p_d0 != d0_ptr_v0 || got_b0_loop[1] != eg0_1_ptr_v0);  // looped visit placed at a different arena offset!
+    EXPECT(read_u32(got_b0_loop[0]) == 0xC0200000u);
+    EXPECT(read_u32(got_b0_loop[1]) == 0xC0300000u);
+    scope.end_step();
+
+    // Step 4: HEAD
+    scope.begin_step(FLYX_RES_STEP_HEAD, -1, 0, 0);
+    EXPECT(p_head == rt.objects().current_device_ptr(tid_of(head)) + kFixOff);
+    EXPECT(read_u32(p_head - kFixOff) == 0xC0700000u);
+    scope.end_step();
+  }  // ~PagedPassScope runs finish_pass + restore_fixed_kv_pointers + restore_fixed_weight_pointers
+
+  // Verify zero streamed VMM calls and complete pass-exit restore to fixed-VA baselines.
+  EXPECT(rt.executor().stats().vmm.map_calls == 0);
+  EXPECT(rt.executor().stats().vmm.unmap_calls == 0);
+  EXPECT(rt.executor().stats().vmm.access_calls == 0);
+  EXPECT(rt.stream_arena_live_bytes() == 0);
+  for (int v = 0; v < 3; ++v) {
+    uint8_t* fk = rt.objects().get(tid_of(kv_k[v])).fixed_device_ptr();
+    uint8_t* fv = rt.objects().get(tid_of(kv_v[v])).fixed_device_ptr();
+    EXPECT(seq.kv[size_t(v)].k == fk && seq.kv[size_t(v)].v == fv);
+    EXPECT(seq.kv[size_t(v)].ks == reinterpret_cast<float*>(fk + kv_scale_off));
+    EXPECT(seq.kv[size_t(v)].vs == reinterpret_cast<float*>(fv + kv_scale_off));
+    EXPECT(seq.sconv[size_t(v)].win == reinterpret_cast<float*>(rt.objects().get(tid_of(sc[v])).fixed_device_ptr()));
+  }
+  EXPECT(p_emb == base_emb && p_d0 == base_d0 && p_d1 == base_d1 && p_head == base_head);
+  const uint8_t* rest_b0[2] = {};
+  const uint8_t* rest_b1[2] = {};
+  read_bases(std::get<MoeBlock>(bm.blocks[0]), rest_b0);
+  read_bases(std::get<MoeBlock>(bm.blocks[1]), rest_b1);
+  EXPECT(rest_b0[0] == base_eg0[0] && rest_b0[1] == base_eg0[1]);
+  EXPECT(rest_b1[0] == base_eg1[0] && rest_b1[1] == base_eg1[1]);
+
+  for (int i = 0; i < 8; ++i) CK(cudaFreeHost(hbufs[i]));
+}
+
+// Streaming arena L3 guard: ObjectTable::bind_arena_range must throw loudly if a new binding overlaps any
+// currently live streaming-arena binding (same object or different object).
+void test_stream_arena_overlap_guard() {
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  const size_t g = dev_pool.granule();
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false);
+  table.ensure_stream_arena(2 * g);
+
+  ObjectDesc da, db;
+  da.name = "obj_a";
+  da.kind = ObjectClass::dense_weights;
+  da.va_bytes = g;
+  da.bytes = g;
+  db.name = "obj_b";
+  db.kind = ObjectClass::dense_weights;
+  db.va_bytes = g;
+  db.bytes = g;
+  const int a = table.add_object(da);
+  const int b = table.add_object(db);
+
+  table.bind_arena_range(a, 0, g, 0);
+  bool threw_other = false;
+  try {
+    table.bind_arena_range(b, 0, g, g / 2);  // overlaps [0, g)
+  } catch (const std::logic_error&) {
+    threw_other = true;
+  }
+  EXPECT(threw_other);
+  // Disjoint range [g, 2g) succeeds cleanly.
+  table.bind_arena_range(b, 0, g, g);
+  table.unbind_arena_range(b, 0, g, g);
+  table.unbind_arena_range(a, 0, g, 0);
+  EXPECT(table.stream_arena_live_bytes() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -2341,6 +2727,8 @@ int main() {
   test_decode_plan_streamed_refused();
   test_expert_range_and_disjoint_pin_peak();
   test_stream_arena_mixed_resident_streamed_and_decode_retire();
+  test_stream_arena_rebind_kv_and_weights_end_to_end();
+  test_stream_arena_overlap_guard();
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

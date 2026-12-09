@@ -909,18 +909,19 @@ bool Generation::finish_prefill() {
     s_->discard_after_isolation(iso_why);
     return fail(iso_why, false);
   }
-  e_->ensure_decode_resource_plan();
-  result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   {
+    std::string dec_err;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
     // them again. Publish the decode plan (phase 1: resident pins filled from the host write-backs)
-    // here, with the borrow return, so its cost rides in prefill_ms like the return's does. A fully
-    // reused prompt ran no prefill: its pins are already resident holding the live state.
+    // here, with the borrow return, so its cost rides in prefill_ms like the return's does. Even on a
+    // fully reused prompt, verify the decode plan is active before entering decode rounds/graph capture.
     if (result_.usage.reused_tokens < n_) {
-      std::string dec_err;
       if (!e_->publish_decode_resource_plan({}, &dec_err)) return fail(dec_err, false);
+    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
+      return fail(dec_err, false);
     }
   }
+  result_.plan.experts = e_->plan_facts(s_->plan()).experts;
   result_.usage.prefill_ms = os::now_ms() - started_ms_;
   const bool multimodal = !req_.media_spans.empty() || !req_.prompt_embed_rows.empty() || req_.has_mrope;
   if (!multimodal && !prefill_borrowed_ && result_.usage.reused_tokens == 0 && !replayed_first_ && tail_start_ < 0 &&
@@ -1536,6 +1537,14 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
       return false;
     }
     plan = explicit_plan;
+  }
+  {
+    std::string dec_err;
+    if (!e_->ensure_decode_resource_plan(&dec_err)) {
+      if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
+      fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
+      return false;
+    }
   }
   launch_epoch_[in_flight_] = e_->generation_epoch();
   const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)

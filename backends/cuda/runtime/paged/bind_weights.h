@@ -52,4 +52,30 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
 // on stream `st` when a prefill pass finishes.
 void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
 
+// Synthetic binding descriptors used by paged_test to drive PagedPassScope::begin_step ->
+// rebind_step_weight_pointers -> restore_fixed_weight_pointers end-to-end without a GGUF checkpoint.
+struct PagedDenseTestBinding {
+  int tid = -1;
+  int kind = 0;                 // ObjectClass (embed_weights, head_weights, dense_weights)
+  int layer_index = -1;         // physical layer (-1 for embed/head)
+  size_t packed_bytes = 0;
+  uint8_t** target_ptr = nullptr;
+  size_t fixup_offset = 0;
+  bool gpu_accessible = true;
+};
+
+struct PagedExpertLayerTestBinding {
+  int physical_layer = -1;
+  int moe_block_index = -1;
+  std::vector<int> group_tids;
+  std::vector<int> group_first_expert;
+  std::vector<int> group_counts;
+  std::vector<size_t> group_packed_bytes;
+  bool gpu_accessible = true;
+};
+
+void install_paged_weight_bindings_for_test(flyx_bmodel* m,
+                                            const std::vector<PagedDenseTestBinding>& dense_descs,
+                                            const std::vector<PagedExpertLayerTestBinding>& expert_descs);
+
 }  // namespace flyx::cuda::paged

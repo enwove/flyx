@@ -254,6 +254,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
                                   "' as streamed; captured CUDA graphs hold fixed pointers, so decode objects must be "
                                   "resident, lent, or host_read");
     }
+    if (plan->phase != 2u && fo.keep == FLYX_RES_KEEP_RESIDENT && fo.bytes > 0 && fo.resident == 0) {
+      throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
+                                  "' declares keep=resident with resident=0");
+    }
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
     if (!seen_keys.insert(key).second) {
       throw std::invalid_argument("paged PagedRuntime::load_plan: duplicate object key in plan");
@@ -706,6 +710,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan) {
   plan_rows_ = plan->rows;
   plan_sub_rows_ = plan->sub_rows;
   plan_order_ = plan->order;
+  plan_phase_ = plan->phase;
   has_plan_ = true;
   if (!keep_resident_holds) resident_holds_ = planned_resident_holds;
 

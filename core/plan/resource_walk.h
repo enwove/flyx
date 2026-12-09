@@ -118,6 +118,9 @@ struct VmmCostModel {
 struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
   std::optional<VmmCostModel> vmm;  // nullopt: VMM overhead unpriced; when set, must be valid()
+  // Bitmask of interfaces::ObjectKind included in the streaming arena (bit k = 1u << uint32_t(kind)).
+  // Defaults to ~0u (all kinds); pass the backend's active_classes_mask so walk() sizes the exact arena the backend maps.
+  uint32_t stream_arena_kind_mask = ~0u;
   // Measured pageable->pinned staging bandwidth in bytes/ms (one CPU copy thread saturates DRAM bandwidth:
   // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
   // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.

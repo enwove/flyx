@@ -13,6 +13,7 @@
 
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/moe_pairs16.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
 
 namespace flyx::cuda {
 
@@ -4042,6 +4043,10 @@ void commit(const Pass& ps) {
   auto* s = ps.s;
   if (ps.p->width == 0) return;  // plain rounds wrote the next window and state in the pass
   if (!s->sconv.empty()) {
+    // s->sconv_layers holds alloc-time fixed VAs and is valid only in decode rounds (after pass-exit restore).
+    if (!ps.round || (s->m->paged && s->m->paged->executor().in_pass())) {
+      throw std::logic_error("shortconv_fold (commit): sconv_layers must never be read during a paged prefill pass");
+    }
     if (s->sconv_alike) {
       const ShortConvBuf& f = s->sconv[0];
       shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotLast, kSlotAfterLast,

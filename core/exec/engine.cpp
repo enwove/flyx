@@ -13901,17 +13901,19 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   if (!default_resource_layers_.empty()) {
     std::string dec_err;
     if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
-      log::warn("flyx: initial decode resource plan failed: %s", dec_err.c_str());
+      resource_plan_error_ = std::string("initial decode resource plan failed: ") + dec_err;
+      if (err) *err = resource_plan_error_;
+      return false;
     }
   }
   return true;
 }
 
 namespace {
-void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
+bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest, std::span<const LayerShape> layers,
                                    bool decode_phase, const flyx_backend_api* api, flyx_bmodel* bm,
-                                   plan::WalkPlan* wp) {
-  if (layers.size() < 2 || !wp) return;
+                                   plan::WalkPlan* wp, std::string* err) {
+  if (layers.size() < 2 || !wp) return true;
   // Map physical_layer -> (LayerShape, first target-layer visit) using manifest.steps (which records
   // visit -> physical_layer for looped models where layers[1..V] is indexed by visit while weight objects
   // are owned by physical_layer).
@@ -13959,7 +13961,10 @@ void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
     } else if (o.kind == interfaces::ObjectKind::dense_weights && o.owner.kind == interfaces::OwnerKind::layer) {
       LayerShape ls{};
       if (lookup_phys(o.owner.index, &ls, nullptr)) {
-        wp->keep[size_t(o.id)] = ls.dense_on_device ? plan::Keep::resident : plan::Keep::streamed;
+        // Non-resident dense layers in decode read from GPU-accessible pinned host memory (as embed and head do),
+        // never streamed through the streaming arena (captured decode CUDA graphs hold fixed pointers).
+        wp->keep[size_t(o.id)] =
+            ls.dense_on_device ? plan::Keep::resident : (decode_phase ? plan::Keep::host_read : plan::Keep::streamed);
       }
     } else if (o.kind == interfaces::ObjectKind::expert_group && o.owner.kind == interfaces::OwnerKind::layer) {
       if (o.expert_count == 0) {
@@ -13974,26 +13979,31 @@ void apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
         if (resident) {
           wp->keep[size_t(o.id)] = plan::Keep::resident;
         } else if (decode_phase) {
-          // GPU kernels can only read host_read objects directly from GPU-accessible pinned memory; until the
-          // pageable staging tier lands, demote any pageable-backed object to streamed in the walk plan (B5).
+          // GPU kernels can only read host_read objects directly from GPU-accessible pinned memory, and captured
+          // decode CUDA graphs cannot stream objects through the streaming arena. Refuse loudly at load/publish
+          // rather than demoting to streamed and failing after prefill.
           bool gpu_host_ok = true;
           if (can_query_host_copy && visit_idx >= 0) {
             const int hc = api->expert_host_copy(bm, visit_idx, int(o.expert_first));
             if (hc == 0) gpu_host_ok = false;
           }
-          if (gpu_host_ok) {
-            wp->keep[size_t(o.id)] = plan::Keep::host_read;
-          } else {
-            wp->keep[size_t(o.id)] = plan::Keep::streamed;
-            log::warn("flyx: decode resource walk demoted %s from host_read to streamed (host slab is pageable)",
-                      o.name.c_str());
+          if (!gpu_host_ok) {
+            if (err) {
+              *err = "decode resource plan: cold expert group '" + o.name +
+                     "' is in pageable host memory (not GPU-accessible for host_read), and captured decode CUDA "
+                     "graphs cannot stream objects through the streaming arena; raise pinned host memory or keep "
+                     "more experts resident";
+            }
+            return false;
           }
+          wp->keep[size_t(o.id)] = plan::Keep::host_read;
         } else {
           wp->keep[size_t(o.id)] = plan::Keep::streamed;
         }
       }
     }
   }
+  return true;
 }
 
 bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShape> b) {
@@ -14022,7 +14032,12 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
 
   plan::WalkPlan wp = plan::floor_plan(manifest);
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
-  apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/true, api_, bm_, &wp);
+  std::string res_err;
+  if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/true, api_, bm_, &wp, &res_err)) {
+    resource_plan_error_ = res_err;
+    if (err) *err = res_err;
+    return false;
+  }
   // The visit K/V planes and ShortConv windows stay resident whole for decode: prefill released each
   // visit's cache after its visit, and every round reads them all again (class 2's decode publish,
   // reconciled into this one decode publish that also carries the weights residency above).
@@ -14033,6 +14048,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
+  wopt.stream_arena_kind_mask = resource_active_classes_mask_;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid decode resource walk";
@@ -14042,8 +14058,11 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   plan::StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = resource_active_classes_mask_;
   const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
-  if (!arena_plan.valid) {
-    resource_plan_error_ = arena_plan.error.empty() ? "decode stream arena planning failed" : arena_plan.error;
+  std::string arena_why;
+  if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
+    resource_plan_error_ = !arena_plan.valid
+                               ? (arena_plan.error.empty() ? "decode stream arena planning failed" : arena_plan.error)
+                               : arena_why;
     if (err) *err = std::string("decode stream arena planning failed: ") + resource_plan_error_;
     return false;
   }
@@ -14061,12 +14080,11 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   return true;
 }
 
-void Engine::ensure_decode_resource_plan() {
-  if (active_resource_phase_ == 1 || default_resource_layers_.empty()) return;
-  std::string dec_err;
-  if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
-    log::warn("flyx: decode resource plan transition failed: %s", dec_err.c_str());
-  }
+bool Engine::ensure_decode_resource_plan(std::string* err) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
+  if (active_resource_phase_ == 1) return true;
+  if (active_resource_phase_ < 0 && default_resource_layers_.empty()) return true;
+  return publish_decode_resource_plan(default_resource_layers_, err);
 }
 
 bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
@@ -14107,10 +14125,16 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
       return false;
     }
   } else {
-    apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/false, api_, bm_, &wp);
+    std::string res_err;
+    if (!apply_layer_residency_to_walk(manifest, target, /*decode_phase=*/false, api_, bm_, &wp, &res_err)) {
+      resource_plan_error_ = res_err;
+      if (err) *err = res_err;
+      return false;
+    }
   }
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
+  wopt.stream_arena_kind_mask = resource_active_classes_mask_;
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
@@ -14120,8 +14144,11 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   plan::StreamArenaOptions arena_opt;
   arena_opt.object_kind_mask = resource_active_classes_mask_;
   const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
-  if (!arena_plan.valid) {
-    resource_plan_error_ = arena_plan.error.empty() ? "stream arena planning failed" : arena_plan.error;
+  std::string arena_why;
+  if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
+    resource_plan_error_ = !arena_plan.valid
+                               ? (arena_plan.error.empty() ? "stream arena planning failed" : arena_plan.error)
+                               : arena_why;
     if (err) *err = std::string("prefill stream arena planning failed: ") + resource_plan_error_;
     return false;
   }

@@ -3,6 +3,8 @@
 // snapshots in host memory.
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
@@ -2145,6 +2147,15 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   if (!p || !g || p->m != s->m) return fail("launch: missing inputs or plan belongs to another model");
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
+  // Decode rounds (and captured CUDA graphs) require fixed-VA resident/host_read pointers: never enter a decode
+  // round while a prefill plan (phase 0) is active, or with migrated paged weights under any non-decode plan.
+  if (s->m->paged && s->m->paged->has_plan()) {
+    const uint32_t active_phase = s->m->paged->plan_phase();
+    if (active_phase == 0u || (paged::has_paged_weights(s->m) && active_phase != 1u)) {
+      return fail("launch: decode round refused because active resource plan phase is " +
+                  std::to_string(active_phase) + " (expected phase 1 decode plan)");
+    }
+  }
   const int rows = p->width + 1;
   // A wide round's strata attention goes 16 rows at a time as a chain's rows (shift_params): a tree's rows past 16
   // read every position exactly.
@@ -3104,6 +3115,10 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
                       rows, nullptr, false, s->st);
       }
       if (!s->sconv.empty()) {
+        // s->sconv_layers holds alloc-time fixed VAs; rollback runs between passes, never during a streamed prefill.
+        if (s->m->paged && s->m->paged->executor().in_pass()) {
+          throw std::logic_error("shortconv_fold (rollback): sconv_layers must never be read during a paged prefill pass");
+        }
         if (s->sconv_alike) {
           const ShortConvBuf& f = s->sconv[0];
           shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotExplicit + sl,

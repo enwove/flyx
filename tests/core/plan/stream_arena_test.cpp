@@ -447,6 +447,67 @@ void test_contiguous_raw_split_and_kind_mask() {
   check(ap_kv.arena_bytes == 8192, "masked arena sizes strictly to active class (8192 B, not 24576 B)");
 }
 
+// B3 regression: walk() with WalkOptions::stream_arena_kind_mask must size the exact same arena as the flattened
+// plan header built with that mask (so walk reports and hand-plan fit checks match the VRAM the backend maps).
+void test_walk_masked_arena_parity() {
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes, bool persistent = false) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.bytes = bytes;
+    o.persistent = persistent;
+    return m.add_object(o);
+  };
+  const int w0 = add("L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 16384);
+  const int kv0 = add("KV v0 K", ObjectKind::kv_exact, OwnerKind::visit, 0, 8192, true);
+  const int rr0 = add("Row bank 0", ObjectKind::row_result, OwnerKind::visit, 0, 65536);
+
+  ResourceStep s0;
+  s0.name = "L0";
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.physical_layer = 0;
+  s0.workspace_carry_bytes = 4096;
+  s0.uses = {{w0, 0, 16384, Access::read, 0, 0, 0, 0},
+             {kv0, 0, 8192, Access::write, 0, 0, 0, 0},
+             {rr0, 0, 65536, Access::write, 0, 0, 0, 0}};
+  m.steps.push_back(s0);
+
+  const auto wp = plan::floor_plan(m);
+  const auto wr_unmasked = plan::walk(m, wp);
+  check(wr_unmasked.valid, "unmasked mixed-kind walk valid");
+  check(wr_unmasked.stream_arena_bytes == 16384 + 8192 + 65536,
+        "unmasked walk sizes arena for dense + kv + row_result");
+
+  // Restrictive mask matching backend classes 1-4 (excludes row_result).
+  const uint32_t mask = (1u << uint32_t(ObjectKind::dense_weights)) | (1u << uint32_t(ObjectKind::kv_exact));
+  plan::WalkOptions wopt;
+  wopt.stream_arena_kind_mask = mask;
+  const auto wr_masked = plan::walk(m, wp, wopt);
+  check(wr_masked.valid, "masked mixed-kind walk valid");
+  check(wr_masked.stream_arena_bytes == 16384 + 8192,
+        "masked walk excludes row_result from stream_arena_bytes");
+  check(wr_masked.stream_arena_bytes < wr_unmasked.stream_arena_bytes,
+        "masked walk stream_arena_bytes strictly smaller than unmasked");
+  check(wr_masked.arena_peak_bytes == wr_masked.stream_arena_bytes + 4096,
+        "masked walk arena_peak_bytes reflects masked arena + workspace");
+
+  plan::StreamArenaOptions aopt;
+  aopt.object_kind_mask = mask;
+  const auto ap_masked = plan::plan_stream_arena(m, wp, wr_masked, aopt);
+  std::string verr;
+  check(ap_masked.valid && plan::validate_stream_arena(m, wp, wr_masked, ap_masked, &verr),
+        "masked arena valid: " + verr);
+  ManifestRequest req;
+  req.rows = 8;
+  req.pass_rows = 8;
+  const auto flat = plan::flatten_resource_plan(m, wr_masked, req, 0, nullptr, &wp, &ap_masked);
+  check(wr_masked.stream_arena_bytes == flat.header.stream_arena_bytes,
+        "walk stream_arena_bytes equals flattened plan header stream_arena_bytes under restrictive mask");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -455,6 +516,7 @@ int main(int argc, char** argv) {
   test_scattered_hot_coalescing_and_non_streamed_exclusion();
   test_pull_ahead_2_and_negative_validation();
   test_contiguous_raw_split_and_kind_mask();
+  test_walk_masked_arena_parity();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

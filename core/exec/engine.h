@@ -490,7 +490,7 @@ class Engine {
   bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
                                                std::span<const LayerShape> layers, std::string* err = nullptr);
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
-  void ensure_decode_resource_plan();
+  bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);

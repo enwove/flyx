@@ -3,11 +3,28 @@
 
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "core/interfaces/resource_manifest.h"
 
 #include <algorithm>
 #include <stdexcept>
 
 namespace flyx::cuda::paged {
+
+// Pin ObjectClass bit positions to core/interfaces/resource_manifest.h ObjectKind so active_classes_mask
+// bitmasks passed across the ABI never drift silently if an enum gains a mid-list entry.
+static_assert(int(ObjectClass::dense_weights) == int(interfaces::ObjectKind::dense_weights));
+static_assert(int(ObjectClass::expert_group) == int(interfaces::ObjectKind::expert_group));
+static_assert(int(ObjectClass::embed_weights) == int(interfaces::ObjectKind::embed_weights));
+static_assert(int(ObjectClass::head_weights) == int(interfaces::ObjectKind::head_weights));
+static_assert(int(ObjectClass::drafter_weights) == int(interfaces::ObjectKind::drafter_weights));
+static_assert(int(ObjectClass::kv_exact) == int(interfaces::ObjectKind::kv_exact));
+static_assert(int(ObjectClass::kv_draft) == int(interfaces::ObjectKind::kv_draft));
+static_assert(int(ObjectClass::recurrent_state) == int(interfaces::ObjectKind::recurrent_state));
+static_assert(int(ObjectClass::row_result) == int(interfaces::ObjectKind::row_result));
+static_assert(int(ObjectClass::feature_tap) == int(interfaces::ObjectKind::feature_tap));
+static_assert(int(ObjectClass::staging) == int(interfaces::ObjectKind::staging));
+static_assert(int(ObjectClass::graph) == int(interfaces::ObjectKind::graph));
+
 namespace {
 
 using Intervals = std::vector<std::pair<size_t, size_t>>;
@@ -913,7 +930,10 @@ void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept {
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
   const size_t drop_g = cur_g - keep_g;
   const auto& api = vmm::driver();
-  api.unmap(stream_arena_va_ + keep_g * gran, drop_g * gran);
+  if (api.unmap(stream_arena_va_ + keep_g * gran, drop_g * gran) != 0) {
+    // Do not return handles to device_pool_ if cuMemUnmap failed while they are still mapped.
+    return;
+  }
   std::vector<uint64_t> ret;
   ret.reserve(drop_g);
   for (size_t g = keep_g; g < cur_g && g < stream_arena_granules_.size(); ++g) {
@@ -942,6 +962,20 @@ void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, si
     throw std::out_of_range("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) + ", " +
                             std::to_string(arena_offset + bytes) + ") exceeds mapped streaming arena (" +
                             std::to_string(stream_arena_mapped_bytes_) + " B) for " + rec.name);
+  }
+  // Runtime interval-overlap guard: no two simultaneously live streaming-arena bindings may share arena bytes.
+  const size_t new_end = arena_offset + bytes;
+  for (const auto& other : objects_) {
+    if (!other.active || other.arena_bindings.empty()) continue;
+    for (const auto& b : other.arena_bindings) {
+      const size_t b_end = b.arena_offset + b.bytes;
+      if (arena_offset < b_end && b.arena_offset < new_end) {
+        throw std::logic_error("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) +
+                               ", " + std::to_string(new_end) + ") for '" + rec.name +
+                               "' overlaps live arena binding [" + std::to_string(b.arena_offset) + ", " +
+                               std::to_string(b_end) + ") of '" + other.name + "'");
+      }
+    }
   }
   rec.arena_bindings.push_back({piece_offset, bytes, arena_offset});
   stream_arena_live_bytes_ += bytes;

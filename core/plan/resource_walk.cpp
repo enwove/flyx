@@ -491,9 +491,12 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
 
-  // Size the single pre-mapped streaming arena holding all Keep::streamed lifetimes (DESIGN_paged-inkling.md §12.2).
-  // Streamed objects live inside this arena and perform zero per-pull VMM map/unmap/set-access calls during the pass.
-  const StreamArenaPlan arena = plan_stream_arena(m, plan, r);
+  // Size the single pre-mapped streaming arena holding active Keep::streamed lifetimes (DESIGN_paged-inkling.md §12.2).
+  // Threading options.stream_arena_kind_mask ensures walk() sizes the exact arena the backend maps and stamps into
+  // FlatResourcePlan::header.stream_arena_bytes.
+  StreamArenaOptions arena_opt;
+  arena_opt.object_kind_mask = options.stream_arena_kind_mask;
+  const StreamArenaPlan arena = plan_stream_arena(m, plan, r, arena_opt);
   if (arena.valid) {
     r.stream_arena_bytes = arena.arena_bytes;
     r.peak_streamed_bytes = arena.peak_streamed_bytes;
@@ -682,7 +685,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
                         walk_plan->host_pageable[size_t(o.id)] != 0)
                            ? 1
                            : 0;
-    fo.keep = walk_plan ? keep_to_abi(k) : (k == Keep::resident ? FLYX_RES_KEEP_RESIDENT : keep_to_abi(k));
+    fo.keep = keep_to_abi(k);
     fo.key = key;
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;
