@@ -46,6 +46,8 @@ struct PhysicalLayerSpec {
   uint64_t expert_bytes = 0;  // all routed experts + per-expert scales combined
   flyx_dtype expert_dtype = FLYX_DT_GGML_Q8_0;
   bool has_q8_dense = true;
+  int lora_rank = 0;
+  int moe_lora_rank = 0;
 };
 
 struct InklingTreeSpec {
@@ -61,6 +63,7 @@ struct InklingTreeSpec {
   uint64_t embed_bytes = 0;
   uint64_t head_bytes = 0;
   bool head_tied = false;
+  int head_lora_rank = 0;
   std::vector<TapShape> taps;
   DrafterShape drafter;
 };

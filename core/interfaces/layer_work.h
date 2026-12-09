@@ -135,6 +135,7 @@ struct LayerDims {
   int residual_bank_depth = 0;
   int loop_bank_depth = 0;
   int loop_rank = 0;
+  int lora_rank = 0;
   bool operator==(const LayerDims&) const = default;  // exact struct equality for KernelScope (Fix 1)
 };
 

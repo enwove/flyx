@@ -776,6 +776,8 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
     ls.top_k = m.top_k;
     ls.inter = m.inter;
     ls.has_q8_dense = false;
+    ls.lora_rank = a.lora.rank;
+    ls.moe_lora_rank = m.lora.rank;
   }
   populate_layer_weights(d, &spec.layers);
   const auto layers = pass_layers();
@@ -790,6 +792,9 @@ interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::Manif
   spec.embed_bytes = embed_norm ? align256(layers.embed_bytes) + embed_norm : layers.embed_bytes;
   spec.head_tied = layers.tied;
   spec.head_bytes = layers.tied ? 0 : (head_norm ? align256(layers.head_bytes) + head_norm : layers.head_bytes);
+  if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
+    spec.head_lora_rank = d.blocks[head_].head.lora.rank;
+  }
   // The taps the program makes: after k visits' moe blocks (k = 0: the embedding's output).
   int done = 0;
   for (const flyx_node& n : prefill_program()) {

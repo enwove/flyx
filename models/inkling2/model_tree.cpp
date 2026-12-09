@@ -94,7 +94,8 @@ bool is_q8_block_dtype(int32_t dt) {
 // Compute attention leaf workspace ops using shared op_sizing functions (zero magic constants).
 std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows,
                                                  bool prefill, bool include_compact_loop_msg_scratch,
-                                                 bool model_has_q8_gemm, int model_k_max = 0) {
+                                                 bool model_has_q8_gemm, int model_k_max = 0,
+                                                 int model_lora_floats = 0, int model_lora_part_floats = 0) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t nh = u(l.n_heads), hd = u(l.head_dim), kv_dim = u(l.n_kv) * hd, q_dim = nh * hd;
   const bool global = l.window == 0;
@@ -124,6 +125,13 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
     // Attention mixes 4 loop messages (layers.cpp:1948), consumes [0..2] inside Attention, and outputs [3] to MoE.
     attn_items.push_back({"attention loop messages (q,k,v)", a256(3 * r * H * sizeof(float))});
   }
+  if (model_lora_floats > 0) {
+    attn_items.push_back({"adapter projections", a256(r * u(model_lora_floats) * sizeof(float))});
+  }
+  if (model_lora_part_floats > 0) {
+    attn_items.push_back(
+        {"adapter partials", a256(std::min<uint64_t>(r, 128) * u(model_lora_part_floats) * sizeof(float))});
+  }
   // Backend scratch_bytes uses model-wide RowNeeds::q8 (true whenever any dense or expert weight is a GGML block type).
   attn_items.push_back(
       {"GEMM staging", op_sizing::gemm_scratch_bytes(rows, int(attn_k_max), l.has_q8_dense || model_has_q8_gemm)});
@@ -144,7 +152,8 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 // Compute MoE leaf workspace ops using shared op_sizing functions (zero magic constants).
 WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows, bool prefill,
                              bool per_layer_dtype, bool model_has_q8_experts, bool model_has_q8_gemm,
-                             int model_k_max = 0) {
+                             int model_k_max = 0, int model_lora_floats = 0, int model_lora_part_floats = 0,
+                             bool model_has_moe_lora = false) {
   const uint64_t r = u(rows), H = u(hidden);
   const uint64_t top_k = u(l.top_k), inter = u(l.inter);
   const bool looped = loop_rank > 0;
@@ -167,6 +176,14 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
       {"normed input", a256(r * H * sizeof(float))},
       {"GEMM staging", moe_scratch},
   };
+  if (model_has_moe_lora) moe_items.push_back({"expert adapter ids", a256(r * top_k * sizeof(int32_t))});
+  if (model_lora_floats > 0) {
+    moe_items.push_back({"adapter projections", a256(r * u(model_lora_floats) * sizeof(float))});
+  }
+  if (model_lora_part_floats > 0) {
+    moe_items.push_back(
+        {"adapter partials", a256(std::min<uint64_t>(r, 128) * u(model_lora_part_floats) * sizeof(float))});
+  }
   return {"moe", items_total(moe_items), std::move(moe_items)};
 }
 
@@ -205,6 +222,8 @@ PhysicalLayerSpec layer_spec_from_nodes(const ModuleNode& layer, const ModuleNod
   s.top_k = moe.dims.top_k;
   s.inter = moe.dims.expert_inter;
   s.has_q8_dense = attn.dims.hc;  // carried flag: whether dense weights use Q8 block inputs
+  s.lora_rank = attn.dims.lora_rank;
+  s.moe_lora_rank = moe.dims.lora_rank;
   for (const auto& w : attn.weights) s.attn_dense_bytes += w.bytes;
   for (const auto& w : moe.weights) s.moe_dense_bytes += w.bytes;
   for (const auto& child : moe.children) {
@@ -432,6 +451,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     attn.dims.gdn_dk = ls.d_rel;
     attn.dims.gdn_conv = ls.conv;
     attn.dims.residual_bank_depth = ls.res_push ? 1 : 0;
+    attn.dims.lora_rank = ls.lora_rank;
     attn.dims.hc = ls.has_q8_dense;
     attn.dims.attn_qkv_bytes = double(ls.attn_dense_bytes);
 
@@ -480,6 +500,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     moe.dims.top_k = ls.top_k;
     moe.dims.expert_inter = ls.inter;
     moe.dims.loop_rank = in_loop ? spec.gate_rank : 0;
+    moe.dims.lora_rank = ls.moe_lora_rank;
     moe.dims.moe_router_bytes = double(ls.moe_dense_bytes);
     if (ls.n_experts > 0) moe.dims.moe_expert_one_bytes = double(ls.expert_bytes) / double(ls.n_experts);
 
@@ -603,6 +624,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     ModuleNode head = make_node("head", ModuleKind::head);
     head.dims.hidden = H;
     head.dims.inter = spec.vocab_unpadded;
+    head.dims.lora_rank = spec.head_lora_rank;
     head.dims.hc = model_has_q8_gemm;
     WeightBlock hw;
     hw.name = "head";
@@ -762,9 +784,29 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
   m.visits = V;
 
   int model_k_max = H;
+  int model_lora_floats = 0;
+  int model_lora_part_floats = 0;
+  bool model_has_moe_lora = false;
+  auto ceil_div_i = [](int num, int den) { return (num + den - 1) / den; };
   for (const auto& [p, spec_l] : phys_specs) {
     (void)p;
-    model_k_max = std::max({model_k_max, spec_l.n_heads * spec_l.head_dim, spec_l.inter, 2 * H});
+    const int q_dim = spec_l.n_heads * spec_l.head_dim;
+    model_k_max = std::max({model_k_max, q_dim, spec_l.inter, 2 * H, spec_l.lora_rank, spec_l.moe_lora_rank});
+    if (spec_l.lora_rank > 0) {
+      model_lora_floats = std::max(model_lora_floats, 3 * spec_l.lora_rank);
+      model_lora_part_floats =
+          std::max({model_lora_part_floats, ceil_div_i(H, 256) * 3 * spec_l.lora_rank,
+                    ceil_div_i(q_dim, 256) * spec_l.lora_rank});
+    }
+    if (spec_l.moe_lora_rank > 0) {
+      model_has_moe_lora = true;
+      model_lora_floats = std::max(model_lora_floats, 2 * spec_l.moe_lora_rank);
+      model_lora_part_floats = std::max({model_lora_part_floats, ceil_div_i(H, 256) * 2 * spec_l.moe_lora_rank,
+                                         ceil_div_i(H, 256) * spec_l.moe_lora_rank});
+    }
+  }
+  if (head_node && head_node->dims.lora_rank > 0) {
+    model_lora_floats = std::max(model_lora_floats, head_node->dims.lora_rank);
   }
   if (drafter_node) {
     const auto& dd = drafter_node->dims;
@@ -1387,10 +1429,12 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
       st.workspace_ops = attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill, false,
-                                                 model_has_q8_gemm, model_k_max);
+                                                 model_has_q8_gemm, model_k_max, model_lora_floats,
+                                                 model_lora_part_floats);
       st.workspace_ops.push_back(moe_workspace_op(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
                                                   opts.per_layer_moe_stage_dtype, model_has_q8_experts,
-                                                  model_has_q8_gemm, model_k_max));
+                                                  model_has_q8_gemm, model_k_max, model_lora_floats,
+                                                  model_lora_part_floats, model_has_moe_lora));
       if (uv.active_loop_rank > 0) st.workspace_carry_bytes = 4ull * u(ctx.rows) * u(H) * sizeof(float);
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1433,7 +1477,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0, 0, 0});
 
       st.workspace_ops = attention_workspace_ops(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
-                                                 opts.compact_loop_msg_in_leaf_mode, model_has_q8_gemm, model_k_max);
+                                                 opts.compact_loop_msg_in_leaf_mode, model_has_q8_gemm, model_k_max,
+                                                 model_lora_floats, model_lora_part_floats);
       st.workspace_carry_bytes = 0;
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1497,7 +1542,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
 
       st.workspace_ops = {moe_workspace_op(uv.spec, H, uv.active_loop_rank, ctx.rows, prefill,
                                            opts.per_layer_moe_stage_dtype, model_has_q8_experts, model_has_q8_gemm,
-                                           model_k_max)};
+                                           model_k_max, model_lora_floats, model_lora_part_floats,
+                                           model_has_moe_lora)};
       st.workspace_carry_bytes = 0;
       finalize_split(split, ctx.rows);
       push_step(std::move(st), std::move(split));
@@ -1540,6 +1586,21 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
         if (!ctx.is_last_slice && ops.size() > 1) {
           ops[1].bytes = 0;
           ops[1].items.clear();
+        } else if (ops.size() > 1) {
+          const int head_rows = prefill ? 1 : ctx.rows;
+          if (model_lora_floats > 0) {
+            const uint64_t b = op_sizing::align_up(u(head_rows) * u(model_lora_floats) * sizeof(float),
+                                                   op_sizing::kBufferAlignBytes);
+            ops[1].items.push_back({"adapter projections", b});
+            ops[1].bytes += b;
+          }
+          if (model_lora_part_floats > 0) {
+            const uint64_t b = op_sizing::align_up(
+                std::min<uint64_t>(u(head_rows), 128) * u(model_lora_part_floats) * sizeof(float),
+                op_sizing::kBufferAlignBytes);
+            ops[1].items.push_back({"adapter partials", b});
+            ops[1].bytes += b;
+          }
         }
         st.workspace_ops = std::move(ops);
         finalize_split(split, ctx.rows);
