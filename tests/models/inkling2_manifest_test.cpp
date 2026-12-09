@@ -9,6 +9,7 @@
 #include <string>
 
 #include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 
@@ -270,8 +271,8 @@ int main() {
     };
 
     {  // fresh 32768-row prompt, one step a visit: visit 0 (window 8) is a 320-slot ring (window plus the
-       // 256-row sequence span, in whole 64s), 32 B per K/V position; its step writes more rows than the
-       // ring holds, so it reads and writes the whole ring and pulls nothing (no earlier rows exist).
+       // 256-row sequence span, in whole 64s), 40 B per K/V plane slot in FP8 (32 B data + 8 B scale); its step
+       // writes more rows than the ring holds, so it reads and writes the whole ring and pulls nothing.
       ManifestRequest fresh;
       fresh.rows = 32768;
       fresh.pass_rows = 32768;
@@ -284,12 +285,12 @@ int main() {
       check(!any_pull_for(m, r, "K/V visit 0 (L0) K"),
             "fresh 32768: no KV pull at all for visit 0 (no earlier rows exist)");
       const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
-      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 64 && alloc[0].offset == 0,
-            "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (320 slots x 64 B bf16 plane)");
+      check(alloc.size() == 1 && alloc[0].bytes == 320ull * 40 && alloc[0].offset == 0,
+            "fresh 32768: visit 0 K object allocated whole-ring at slot 0 (320 slots x 40 B fp8 data+scale plane)");
     }
     {  // second pass with existing context, window layer past its window: the ring is pulled whole (all
        // of it was written back) and nothing is allocated. Rows 1000 in two 500-row chunks; visit 0's
-       // ring holds 320 slots at 32 B per K/V position.
+       // ring holds 320 slots at 40 B per K/V plane slot in FP8.
       ManifestRequest second;
       second.rows = 1000;
       second.pass_rows = 500;
@@ -303,8 +304,8 @@ int main() {
       check(r.valid, "second pass walk is valid");
       // chunk 1 reads positions [493, 1000), more than the ring's 320 slots: the whole ring, written back whole.
       const auto pull = pieces_named(m, r.steps[size_t(embc1)].pull_for_next, "K/V visit 0 (L0) K");
-      check(pull.size() == 1 && pull[0].bytes == 320ull * 64 && pull[0].offset == 0,
-            "second pass: the written-back ring is pulled whole (320 slots x 64 B bf16 plane)");
+      check(pull.size() == 1 && pull[0].bytes == 320ull * 40 && pull[0].offset == 0,
+            "second pass: the written-back ring is pulled whole (320 slots x 40 B fp8 plane)");
       const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0) K");
       check(alloc.empty(), "second pass: no ring range is allocated (the pull covers it)");
       // global layer (visit 1): chunk 1 pulls chunk 0's written-back union (the K gap between chunk 0's
@@ -315,18 +316,92 @@ int main() {
             "second pass global: only the new scales tail is allocated");
     }
     {  // a window layer whose position passes its window (fresh, 100 rows, window 8): reads only [0,100)
+       // under kv_fp8=true (union of data [0, 3200) and scales [320*32, 320*32 + 800)) and kv_fp8=false (bf16 [0, 6400)).
       ManifestRequest small;
       small.rows = 100;
       small.pass_rows = 100;
       small.context = 1000;
-      const ResourceManifest m = build_manifest(L, small);
+      const ResourceManifest m_fp8 = build_manifest(L, small);
+      const int v0_fp8 = find_step(m_fp8, "visit 0 L0");
+      const auto r_fp8 = plan::walk(m_fp8, plan::floor_plan(m_fp8));
+      check(r_fp8.valid && !any_pull_for(m_fp8, r_fp8, "K/V visit 0 (L0) K"),
+            "window passed, fresh (fp8): no KV pulled for visit 0");
+      const auto alloc_fp8 = pieces_named(m_fp8, r_fp8.steps[size_t(v0_fp8)].allocate, "K/V visit 0 (L0) K");
+      check(alloc_fp8.size() == 1 && alloc_fp8[0].bytes == 320ull * 32 + 100ull * 8 && alloc_fp8[0].offset == 0,
+            "window passed, fresh (fp8): visit 0 K object allocates data + scales span at slot 0");
+
+      small.kv_fp8 = false;
+      const ResourceManifest m_bf16 = build_manifest(L, small);
+      const int v0_bf16 = find_step(m_bf16, "visit 0 L0");
+      const auto r_bf16 = plan::walk(m_bf16, plan::floor_plan(m_bf16));
+      check(r_bf16.valid && !any_pull_for(m_bf16, r_bf16, "K/V visit 0 (L0) K"),
+            "window passed, fresh (bf16): no KV pulled for visit 0");
+      const auto alloc_bf16 = pieces_named(m_bf16, r_bf16.steps[size_t(v0_bf16)].allocate, "K/V visit 0 (L0) K");
+      check(alloc_bf16.size() == 1 && alloc_bf16[0].bytes == 100ull * 64 && alloc_bf16[0].offset == 0,
+            "window passed, fresh (bf16): visit 0 K object allocates its 100 bf16 rows at slot 0");
+    }
+    {  // Continuation prefill pass (pos_begin > 0, e.g. chunk 1 of prefill_chunk=8 or turn 2 after decode):
+       // walk() must pull prior ShortConv state (never zero-allocate) and pull prior KV [0, prev_end) + allocate tail.
+      ManifestRequest cont;
+      cont.rows = 8;
+      cont.pass_rows = 8;
+      cont.pos_begin = 8;
+      cont.context = 1000;
+      const ResourceManifest m = build_manifest(L, cont);
       const int v0 = find_step(m, "visit 0 L0");
+      const int v1 = find_step(m, "visit 1 L1");
       const auto r = plan::walk(m, plan::floor_plan(m));
-      check(r.valid && !any_pull_for(m, r, "K/V visit 0 (L0) K"),
-            "window passed, fresh: no KV pulled for visit 0");
-      const auto alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "K/V visit 0 (L0) K");
-      check(alloc.size() == 1 && alloc[0].bytes == 100ull * 64 && alloc[0].offset == 0,
-            "window passed, fresh: visit 0 K object allocates its 100 bf16 rows at slot 0");
+      check(r.valid, "continuation pass walk is valid");
+      const auto sc0_pull = pieces_named(m, r.steps[size_t(v0 - 1)].pull_for_next, "ShortConv visit 0 (L0)");
+      const auto sc0_alloc = pieces_named(m, r.steps[size_t(v0)].allocate, "ShortConv visit 0 (L0)");
+      check(sc0_pull.size() == 1 && sc0_alloc.empty(),
+            "continuation pass: ShortConv is pulled from prior host state, not zero-allocated");
+      const auto g_pull = pieces_named(m, r.steps[size_t(v1 - 1)].pull_for_next, "K/V visit 1 (L1) K");
+      const auto g_alloc = pieces_named(m, r.steps[size_t(v1)].allocate, "K/V visit 1 (L1) K");
+      const uint64_t g_slots = 1000ull + 32ull;
+      check(g_pull.size() == 1 && g_pull[0].offset == 0 && g_pull[0].bytes == g_slots * 32ull + 8ull * 8ull,
+            "continuation pass global FP8 KV pulls prior [0, scale_base + 8*srow)");
+      check(g_alloc.size() == 1 && g_alloc[0].offset == g_slots * 32ull + 8ull * 8ull && g_alloc[0].bytes == 8ull * 8ull,
+            "continuation pass global FP8 KV allocates only the new 8-row scales tail");
+    }
+    {  // Wrapped SWA ring (pos_begin near ring boundary so valid_spans splits into two segments):
+       // K/V plane objects must share slice 0 so walk() and plan_stream_arena() keep one linear
+       // arena base (arena_offset - piece_offset) for KvBuf::k/v + ks/vs pointer rebinding.
+      for (bool kv_fp8 : {true, false}) {
+        ManifestRequest wrap;
+        wrap.rows = 8;
+        wrap.pass_rows = 8;
+        wrap.pos_begin = 316;  // ring_slots = 320 -> [309, 320) + [0, 4) wraps across 0
+        wrap.context = 1000;
+        wrap.kv_fp8 = kv_fp8;
+        const ResourceManifest m = build_manifest(L, wrap);
+        const auto* kv0 = find_object(m, "K/V visit 0 (L0) K");
+        check(kv0 != nullptr && kv0->slices == 1,
+              std::string("wrapped SWA ring (") + (kv_fp8 ? "fp8" : "bf16") + ") K object uses a single slice");
+        const auto pl = plan::floor_plan(m);
+        const auto w = plan::walk(m, pl);
+        const auto ar = plan::plan_stream_arena(m, pl, w);
+        check(w.valid && ar.valid,
+              std::string("wrapped SWA ring (") + (kv_fp8 ? "fp8" : "bf16") + ") walk and arena plan valid");
+        bool one_base = true;
+        for (int s = 0; s < int(m.steps.size()); ++s) {
+          bool have = false;
+          int64_t base = 0;
+          for (const auto& lt : ar.lifetimes) {
+            if (lt.object != kv0->id || lt.first_live_step > s || s > lt.release_step) continue;
+            const int64_t b = int64_t(lt.arena_offset) - int64_t(lt.piece_offset);
+            if (!have) {
+              base = b;
+              have = true;
+            } else if (b != base) {
+              one_base = false;
+            }
+          }
+        }
+        check(one_base,
+              std::string("wrapped SWA ring (") + (kv_fp8 ? "fp8" : "bf16") +
+                  ") K object has one linear arena base per step");
+      }
     }
   }
 

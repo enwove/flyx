@@ -309,6 +309,9 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       xs = std::move(merged);
     };
     std::vector<Interval> host_valid;
+    if (o.prior_host_valid_bytes > 0) {
+      host_valid.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
+    }
     for (size_t k = 0; k < runs.size(); ++k) {
       const Run& run = runs[k];
       const uint64_t bytes = run_bytes[k];

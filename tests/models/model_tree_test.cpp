@@ -1098,11 +1098,85 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
   }
 }
 
+void test_kv_slot_size_matches_backend_layout() {
+  // Verify every KV object's per-plane slot size matches the CUDA backend's KvBuf layout
+  // (row_all = n_kv * head_dim * (fp8 ? 1 : 2) + (fp8 ? n_kv * 4 : 0), backends/cuda/runtime/paged/bind_kv.cpp)
+  // for BOTH kv_fp8=true and kv_fp8=false, across global layers, sliding-window layers, and drafter layers.
+  auto check_layout = [](const inkling2::Layout& L, const char* tag) {
+    const auto spec = inkling2::spec_from_layout(L);
+    const ModuleNode tree = inkling2::build_inkling_model_tree(spec);
+    for (bool kv_fp8 : {true, false}) {
+      ManifestRequest req;
+      req.phase = ManifestPhase::prefill;
+      req.rows = 1024;
+      req.pass_rows = 1024;
+      req.context = 4096;
+      req.kv_fp8 = kv_fp8;
+      req.speculation = L.drafter.present;
+      ManifestGenOptions opts;
+      opts.granularity = StepGranularity::layer_visit;
+      const GeneratedManifest gen = inkling2::generate_manifest(tree, req, opts);
+      int target_global_checked = 0, target_window_checked = 0, drafter_checked = 0;
+      for (size_t i = 0; i < gen.manifest.objects.size(); ++i) {
+        const auto& o = gen.manifest.objects[i];
+        if (o.kind != ObjectKind::kv_exact) continue;
+        if (o.owner.kind == OwnerKind::visit) {
+          const auto& vs = L.visits[size_t(o.owner.index)];
+          // RelAttnBlock honors req.kv_fp8 on BOTH global and sliding-window layers (bind.cpp:132,1050).
+          const uint64_t plane_row = uint64_t(vs.n_kv) * uint64_t(vs.head_dim) * (kv_fp8 ? 1u : 2u);
+          const uint64_t scale_row = kv_fp8 ? uint64_t(vs.n_kv) * sizeof(float) : 0u;
+          const uint64_t slot_bytes = plane_row + scale_row;
+          check(slot_bytes > 0 && (o.bytes % slot_bytes) == 0,
+                std::string(tag) + " kv_fp8=" + (kv_fp8 ? "1" : "0") + " " + o.name +
+                    " bytes is an exact multiple of backend slot_bytes=" + std::to_string(slot_bytes));
+          if (vs.window > 0) ++target_window_checked;
+          else ++target_global_checked;
+        } else if (o.name.find("drafter K/V") == 0) {
+          // Drafter KV stays binary16 regardless of req.kv_fp8 (bind.cpp:1310).
+          const uint64_t slot_bytes = 2ull * uint64_t(L.drafter.n_kv) * uint64_t(L.drafter.head_dim) * 2u;
+          check(slot_bytes > 0 && (o.bytes % slot_bytes) == 0,
+                std::string(tag) + " kv_fp8=" + (kv_fp8 ? "1" : "0") + " " + o.name +
+                    " drafter KV stays bf16 (slot_bytes=" + std::to_string(slot_bytes) + ")");
+          ++drafter_checked;
+        }
+      }
+      check(target_global_checked > 0 && target_window_checked > 0,
+            std::string(tag) + " checked both global and window KV planes");
+      if (L.drafter.present) check(drafter_checked > 0, std::string(tag) + " checked drafter KV");
+    }
+  };
+
+  check_layout(small_layout(true), "synthetic");
+
+  // Also check Inkling-2-Mini production dimensions (n_kv=8, head_dim=128, window=1024):
+  // window K/V plane slot must be 1056 B (fp8) and 2048 B (bf16), with 1280 ring slots at ctx=33280.
+  KvCache mini_swa;
+  mini_swa.n_kv = 8;
+  mini_swa.head_dim = 128;
+  mini_swa.window = 1024;
+  mini_swa.allow_fp8 = true;
+  ManifestRequest r32;
+  r32.rows = 32768;
+  r32.pass_rows = 32768;
+  r32.context = 33280;
+  r32.kv_fp8 = true;
+  check(mini_swa.uses_fp8(r32), "Inkling-2-Mini SWA-1024 cache uses FP8 when req.kv_fp8=true");
+  check(mini_swa.row_bytes(r32) == 2ull * 1056, "Inkling-2-Mini SWA-1024 FP8 K+V row is 2 * 1056 B");
+  check(mini_swa.capacity_bytes(r32) / 2 == 1280ull * 1056,
+        "Inkling-2-Mini SWA-1024 FP8 plane is 1280 * 1056 = 1351680 B");
+  r32.kv_fp8 = false;
+  check(!mini_swa.uses_fp8(r32), "Inkling-2-Mini SWA-1024 cache uses BF16 when req.kv_fp8=false");
+  check(mini_swa.row_bytes(r32) == 2ull * 2048, "Inkling-2-Mini SWA-1024 BF16 K+V row is 2 * 2048 B");
+  check(mini_swa.capacity_bytes(r32) / 2 == 1280ull * 2048,
+        "Inkling-2-Mini SWA-1024 BF16 plane is 1280 * 2048 = 2621440 B");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
   test_typed_ports_and_valid_bytes();
+  test_kv_slot_size_matches_backend_layout();
   test_op_sizing_formulas();
   test_tree_structure_and_time_hook();
   test_subtree_placement_and_host_compute();
