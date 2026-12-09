@@ -5914,6 +5914,15 @@ void decode_once_quote_dry_sizing() {
     require(fixed <= sparse_fixed + 16 * vmm_granularity(),
             "dense quote fixed stays within the granule bulge of the sparse envelope");
   }
+  {  // Pinned slot planning for WeightPages::move: spare reuse first, fresh allocation for the rest —
+     // never a refusal on the spare estimate alone (137 granules short on the 32K forced shape while
+     // pinned room remained, because which chunks carry host slots is a layout outcome, see weight_pages.h).
+    const auto both = plan_pinned_slots(200, 63);
+    require(both.first == 63 && both.second == 137, "pinned slot plan reuses spare first, allocates the rest fresh");
+    require(plan_pinned_slots(0, 5) == std::pair<size_t, size_t>{0, 0}, "no demand allocates nothing");
+    require(plan_pinned_slots(5, 9) == std::pair<size_t, size_t>{5, 0}, "all-spare demand allocates nothing fresh");
+    require(plan_pinned_slots(7, 0) == std::pair<size_t, size_t>{0, 7}, "no spare allocates all fresh");
+  }
   for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 4096}) {
     require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
     const size_t extra = prefill_rows_bytes(&m, w) - prefill_rows_bytes(&defaults, w);

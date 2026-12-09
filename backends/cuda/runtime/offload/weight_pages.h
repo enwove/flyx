@@ -3,6 +3,8 @@
 
 #include "backends/cuda/runtime/offload/staging_ring.h"
 
+#include <utility>
+
 namespace flyx::cuda {
 
 struct WeightPageTiming {
@@ -90,5 +92,15 @@ class WeightPages {
   size_t bytes_ = 0, granule_ = 0;
   bool cpu_access_ = false;
 };
+
+// How a move's destination pinned slots split between spare reuse and fresh allocation.
+// Reuse is an optimisation (it avoids a cuMemCreate per slot); the hard limit is the system commit
+// limit, which creation itself enforces. A layout that fits the device budget can still leave
+// spare short (measured: 137 granules on the 32K forced shape), so the remainder is allocated
+// fresh, never refused on the spare estimate alone. Returns {reused_from_spare, fresh}.
+inline std::pair<size_t, size_t> plan_pinned_slots(size_t demand, size_t spare) {
+  const size_t reused = demand < spare ? demand : spare;
+  return {reused, demand - reused};
+}
 
 }  // namespace flyx::cuda
