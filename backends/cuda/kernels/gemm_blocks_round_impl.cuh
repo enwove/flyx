@@ -1082,7 +1082,7 @@ k_round_blocks_split(Tables T, const int8_t* A, const float* dA, const float* sA
                      std::conditional_t<GROUP, GroupRuns, NoRuns> runs) {
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!round_tc_active<F, COLS ? 5
-                                       : R > 16 ? kRoundWideTcBit
+                                       : (R > 16) ? kRoundWideTcBit
                                        : SLOTS_P == 1 ? (R == 8 ? 8 : 9)
                                                       : (R == 8 ? 3 : 4)>(__CUDA_ARCH__ / 10)) {
     __trap();
