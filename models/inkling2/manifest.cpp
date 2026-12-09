@@ -1,0 +1,396 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "models/inkling2/manifest.h"
+
+#include <algorithm>
+#include <cmath>
+#include <string>
+
+namespace flyx::models::inkling2 {
+namespace {
+
+using interfaces::Access;
+using interfaces::ManifestOrder;
+using interfaces::ManifestPhase;
+using interfaces::ObjectKind;
+using interfaces::ObjectOwner;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+using interfaces::ResourceObject;
+using interfaces::ResourceStep;
+using interfaces::StepKind;
+using interfaces::StepUse;
+
+constexpr uint64_t kF32 = 4;
+constexpr int kRoundSlots = 3, kMaxRows = 16;  // FLYX_ROUND_SLOTS, FLYX_MAX_ROWS: the rows a ring keeps for rewinds
+constexpr int kPrefillSplits = 8;              // split-K parts of a prompt pass's attention
+constexpr int kFlashStateExtra = 8;            // a flash row's softmax state: head_dim + 8 floats a head
+constexpr uint64_t kGraphBase = 128u << 10, kGraphKernelBytes = 3584;  // runtime/graphs.cpp's prices
+
+uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
+
+std::vector<int> slice_rows(int rows, int sub) {
+  std::vector<int> out;
+  if (sub <= 0 || rows <= sub) return {rows};
+  for (int at = 0; at < rows; at += sub) out.push_back(std::min(sub, rows - at));
+  return out;
+}
+
+// The experts of a group a round of `rows` rows touches, expected, with every row routing uniformly to top_k.
+double touched_share(int rows, int top_k, int n_experts) {
+  if (n_experts <= 0) return 0.0;
+  const double miss = 1.0 - double(top_k) / double(n_experts);
+  return 1.0 - std::pow(miss, double(std::max(rows, 0)));
+}
+
+}  // namespace
+
+std::vector<interfaces::WorkspaceOp> visit_workspace_ops(const VisitShape& v, int hidden, int rows, bool prefill) {
+  const uint64_t r = u(rows), H = u(hidden);
+  const uint64_t nh = u(v.n_heads), hd = u(v.head_dim), kv_dim = u(v.n_kv) * hd, q_dim = nh * hd;
+  const bool global = v.window == 0;
+  const uint64_t nq = global ? 3 : 1;  // the bank mix's queries: a global layer's q, k and v
+  // Attention: its projections, the queries, the split-K partials and softmax state of the prompt kernels, the mixed
+  // inputs, the relative-position and sink inputs, the dynamic K/V shortconv inputs, and 8-bit rows for the GEMMs.
+  const uint64_t proj = std::max<uint64_t>({2 * q_dim + nh * u(v.d_rel), kv_dim, nh});
+  uint64_t attn = r * proj * kF32;
+  attn += r * q_dim * kF32;                                                      // attention output rows
+  attn += r * q_dim * kF32;                                                      // queries
+  attn += (prefill ? r : std::min<uint64_t>(r, kMaxRows)) * nh * kPrefillSplits * (hd + 2) * kF32;  // partials
+  attn += r * nh * (hd + kFlashStateExtra) * kF32;                               // softmax state
+  attn += r * nq * H * kF32;                                                     // mixed inputs
+  attn += r * nh * u(v.d_rel) * kF32 + r * nh * kF32;                            // relative inputs, sinks
+  attn += r * 2 * kv_dim * kF32;                                                 // K/V shortconv inputs
+  if (global) attn += r * 2 * u(v.n_kv) * u(v.conv) * kF32;                      // dynamic shortconv taps
+  attn += r * std::max(H, q_dim) * (1 + 4 / 32.0);                               // 8-bit GEMM rows and scales
+  // MoE: the router's logits, the routes, the gate|up rows of every routed expert, the activated rows, the pairs,
+  // the staged inputs of the expert GEMMs, and the mixed input.
+  const uint64_t top_k = u(v.top_k), inter = u(v.inter);
+  uint64_t moe = r * u(v.n_experts) * kF32;
+  moe += r * top_k * (4 + kF32);                                                 // expert ids, weights
+  moe += r * top_k * std::max<uint64_t>(2 * inter, H) * kF32;                    // gate|up rows (down aliases them)
+  moe += r * top_k * inter * kF32;                                               // activated rows
+  moe += r * top_k * 4;                                                          // pairs
+  moe += r * std::max<uint64_t>(H, top_k * inter) * 2;                           // staged expert inputs, bf16 view
+  moe += r * H * kF32;                                                           // mixed input
+  std::vector<interfaces::WorkspaceOp> ops;
+  if (v.loop_rank > 0) {
+    // Loop control: the concatenated and gated inputs and the gate.
+    ops.push_back({"loop control", r * (2 * H + 2 * H + u(v.loop_rank)) * kF32});
+  }
+  ops.push_back({"attention", attn});
+  ops.push_back({"moe", moe});
+  return ops;
+}
+
+ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestRequest& req) {
+  ResourceManifest m;
+  const int V = int(L.visits.size());
+  m.visits = V;
+  const uint64_t H = u(L.hidden);
+  const bool prefill = req.phase == ManifestPhase::prefill;
+  const bool lbl = prefill && req.order == ManifestOrder::layer_by_layer;
+  const int physical = int(L.dense_bytes.size());
+  const int core_len = L.core_end - L.core_start;
+
+  auto add = [&](const std::string& name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int slices = 1,
+                 bool persistent = false, int part = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = owner;
+    o.bytes = bytes;
+    o.slices = std::max(slices, 1);
+    o.persistent = persistent;
+    o.part = part;
+    return m.add_object(o);
+  };
+
+  // ---- model-owned objects
+  const int embed_w = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, L.embed_bytes);
+  const int head_w = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, L.head_bytes);
+  int drafter_w = -1;
+  std::vector<int> drafter_kv;
+  const int64_t kv_cap = std::max<int64_t>(req.context, 1) + std::max(2 * kMaxRows, req.round_rows);
+  if (req.speculation && L.drafter.present) {
+    drafter_w = add("drafter weights", ObjectKind::drafter_weights, {OwnerKind::model, 0}, L.drafter.weight_bytes);
+    for (int i = 0; i < L.drafter.layers; ++i) {
+      const int w = i < int(L.drafter.window.size()) ? L.drafter.window[size_t(i)] : 0;
+      const int64_t positions = w > 0 ? std::min<int64_t>(kv_cap, w + std::max(kRoundSlots * kMaxRows + req.round_rows,
+                                                                            std::max(req.sub_rows, req.pass_rows)))
+                                      : kv_cap;
+      const uint64_t row = 2ull * u(L.drafter.n_kv) * u(L.drafter.head_dim) * 2;  // K and V, binary16
+      drafter_kv.push_back(add("drafter K/V " + std::to_string(i), ObjectKind::kv_exact, {OwnerKind::model, 0},
+                               u(positions) * row, 1, true));
+    }
+  }
+  int gather = -1, ring = -1, graph = -1;
+  if (req.gather_rows > 0) {
+    uint64_t largest = 0;
+    for (int p = 0; p < physical; ++p) {
+      const int e = std::max(L.visits.empty() ? 1 : L.visits[0].n_experts, 1);
+      largest = std::max(largest, L.expert_bytes[size_t(p)] / u(e));
+    }
+    const int top_k = L.visits.empty() ? 0 : L.visits[0].top_k;
+    gather = add("expert gather buffer", ObjectKind::staging, {OwnerKind::mover, 0},
+                 u(req.gather_rows) * u(top_k) * largest);
+  }
+  if (req.ring_slots > 0)
+    ring = add("layer streaming ring", ObjectKind::staging, {OwnerKind::mover, 0},
+               u(req.ring_slots) * req.ring_slot_bytes);
+  if (!prefill)
+    graph = add("round graph", ObjectKind::graph, {OwnerKind::region, 0},
+                kGraphBase + u(req.graph_kernel_nodes) * kGraphKernelBytes);
+  (void)gather, (void)ring, (void)graph;
+
+  // ---- per physical layer: dense weights and expert groups
+  std::vector<int> dense(size_t(physical), -1);
+  std::vector<std::vector<int>> groups(size_t(physical) + 0);
+  std::vector<std::vector<uint64_t>> group_bytes(size_t(physical) + 0);
+  std::vector<int> layer_experts(size_t(physical), 0), layer_top_k(size_t(physical), 0);
+  for (const VisitShape& v : L.visits) {
+    layer_experts[size_t(v.physical_layer)] = v.n_experts;
+    layer_top_k[size_t(v.physical_layer)] = v.top_k;
+  }
+  for (int p = 0; p < physical; ++p) {
+    dense[size_t(p)] = add("L" + std::to_string(p) + " dense", ObjectKind::dense_weights, {OwnerKind::layer, p},
+                           L.dense_bytes[size_t(p)]);
+    const int E = layer_experts[size_t(p)], g = std::max(req.expert_group, 1);
+    for (int first = 0, part = 0; first < E; first += g, ++part) {
+      const int n = std::min(g, E - first);
+      const uint64_t bytes = L.expert_bytes[size_t(p)] * u(n) / u(E);
+      group_bytes[size_t(p)].push_back(bytes);
+      groups[size_t(p)].push_back(add("L" + std::to_string(p) + " experts " + std::to_string(first) + "-" +
+                                          std::to_string(first + n - 1),
+                                      ObjectKind::expert_group, {OwnerKind::layer, p}, bytes, 1, false, part));
+    }
+  }
+
+  // ---- per visit: K/V, draft, ShortConv state
+  std::vector<int> kv(size_t(V) + 0), kv_draft(size_t(V), -1), conv(size_t(V) + 0);
+  std::vector<uint64_t> kv_row(size_t(V) + 0);
+  std::vector<int64_t> kv_slots(size_t(V) + 0);
+  const int rows_cap = lbl && req.sub_rows > 0 ? req.sub_rows : (req.pass_rows > 0 ? req.pass_rows : req.rows);
+  for (int v = 0; v < V; ++v) {
+    const VisitShape& s = L.visits[size_t(v)];
+    const bool global = s.window == 0;
+    const uint64_t kvd = u(s.n_kv) * u(s.head_dim);
+    if (global) {
+      kv_row[size_t(v)] = req.kv_fp8 ? 2 * kvd + 2 * u(s.n_kv) * kF32 : 2 * kvd * 2;  // K, V (+ per-head scales)
+      kv_slots[size_t(v)] = kv_cap;
+    } else {  // a ring: the window and the rows one pass writes at once, in whole 64s
+      kv_row[size_t(v)] = 2 * kvd * 2;
+      const int64_t span = std::max<int64_t>(int64_t(kRoundSlots) * kMaxRows + std::max(req.round_rows, kMaxRows),
+                                             rows_cap);
+      const int64_t ring_slots = (s.window + span + 63) / 64 * 64;
+      kv_slots[size_t(v)] = ring_slots < kv_cap ? ring_slots : kv_cap;
+    }
+    const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(s.physical_layer) + ")";
+    kv[size_t(v)] = add("K/V" + at, ObjectKind::kv_exact, {OwnerKind::visit, v},
+                        u(kv_slots[size_t(v)]) * kv_row[size_t(v)], 1, true);
+    if (req.kv_draft && global) {  // 2-bit codes of K and V, and a 16-bit scale and offset per group of 16 values
+      const uint64_t codes = 2 * kvd * 2 / 8, grids = 2 * kvd / 16 * 4;
+      kv_draft[size_t(v)] = add("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
+                                u(kv_slots[size_t(v)]) * (codes + grids), 1, true);
+    }
+    const uint64_t channels = 2 * kvd + 2 * H;
+    conv[size_t(v)] = add("ShortConv" + at, ObjectKind::recurrent_state, {OwnerKind::visit, v},
+                          channels * u(s.conv) * kF32, 1, true);
+  }
+
+  // ---- dependencies between visits: which visits' outputs each visit reads (the bank and the loop state)
+  // hidden index i: i == 0 the embedding's output, i == v + 1 visit v's.
+  std::vector<int> input_of(size_t(V) + 0);
+  std::vector<std::vector<int>> bank(size_t(V) + 0), loop_in(size_t(V) + 0);
+  {
+    std::vector<int> res, loop_bank;
+    int prelude_n = 0, loop_out = -1;
+    for (int v = 0; v < V; ++v) {
+      if (v == L.core_start) prelude_n = int(res.size());  // LOOP_PRELUDE
+      const bool pass_start = core_len > 0 && v > L.core_start && v < L.core_start + L.n_passes * core_len &&
+                              (v - L.core_start) % core_len == 0;
+      if (pass_start) {  // LOOP_NEXT: this pass's bank beyond the prelude's and the first push becomes the loop bank
+        const int skip = prelude_n + 1;
+        loop_bank.assign(res.begin() + std::min<size_t>(size_t(skip), res.size()), res.end());
+        loop_out = v;  // the output of the visit before, the pass's last
+        res.resize(size_t(prelude_n));
+      }
+      input_of[size_t(v)] = pass_start ? L.core_start : v;  // the prelude's last output starts every pass
+      if (L.visits[size_t(v)].res_push) res.push_back(input_of[size_t(v)]);
+      bank[size_t(v)] = res;
+      if (L.visits[size_t(v)].loop_rank > 0) {
+        loop_in[size_t(v)] = loop_bank;
+        if (loop_out >= 0) loop_in[size_t(v)].push_back(loop_out);
+      }
+    }
+    bank.push_back(res);  // after the coda: the head's mix reads it (index V)
+  }
+
+  // ---- per chunk of rows (prefill) or the round
+  const int chunk_rows_all = prefill ? (req.pass_rows > 0 ? std::min(req.pass_rows, req.rows) : req.rows) : req.round_rows;
+  const int chunks = prefill ? std::max(1, (req.rows + std::max(chunk_rows_all, 1) - 1) / std::max(chunk_rows_all, 1)) : 1;
+  for (int c = 0; c < chunks; ++c) {
+    const int chunk_rows = prefill ? std::min(chunk_rows_all, req.rows - c * chunk_rows_all) : req.round_rows;
+    const std::vector<int> rows = lbl ? slice_rows(chunk_rows, req.sub_rows) : std::vector<int>{chunk_rows};
+    const int S = int(rows.size());
+    const std::string cn = chunks > 1 ? " chunk " + std::to_string(c) : "";
+    // row results: hidden[i], pending[v]
+    std::vector<int> hidden(size_t(V) + 1), pending(size_t(V) + 0);
+    hidden[0] = add("embedding output" + cn, ObjectKind::row_result, {OwnerKind::model, 0}, u(chunk_rows) * H * kF32, S);
+    for (int v = 0; v < V; ++v) {
+      hidden[size_t(v) + 1] = add("output of visit " + std::to_string(v) + cn, ObjectKind::row_result,
+                                  {OwnerKind::visit, v}, u(chunk_rows) * H * kF32, S);
+      pending[size_t(v)] = add("pending rows of visit " + std::to_string(v) + cn, ObjectKind::row_result,
+                               {OwnerKind::visit, v}, u(chunk_rows) * H * kF32, S);
+    }
+    std::vector<int> taps;
+    if (req.speculation && L.drafter.present)
+      for (size_t t = 0; t < L.taps.size(); ++t)
+        taps.push_back(add("feature tap " + std::to_string(t) + cn, ObjectKind::feature_tap,
+                           {OwnerKind::visit, std::max(L.taps[t].after_visits - 1, 0)}, u(chunk_rows) * H * kF32, S));
+    auto tap_uses = [&](int after_visits, bool normed, int slice, uint64_t row_bytes, std::vector<StepUse>* uses) {
+      for (size_t t = 0; t < L.taps.size() && t < taps.size(); ++t)
+        if (L.taps[t].after_visits == after_visits && L.taps[t].normed == normed)
+          uses->push_back({taps[t], slice, row_bytes, Access::write, row_bytes});
+    };
+    auto slice_bytes = [&](int slice) { return u(rows[size_t(slice)]) * H * kF32; };
+
+    // steps of one visit for slice s
+    auto layer_step = [&](int v, int s, int row_begin) {
+      const VisitShape& sh = L.visits[size_t(v)];
+      const int p = sh.physical_layer, r = rows[size_t(s)];
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.name = "visit " + std::to_string(v) + " L" + std::to_string(p) + (sh.pass ? " pass " + std::to_string(sh.pass) : "") +
+                (S > 1 ? " sub-batch " + std::to_string(s) : "") + (chunks > 1 ? " chunk " + std::to_string(c) : "");
+      st.visit = v;
+      st.physical_layer = p;
+      st.chunk = c;
+      st.slice = s;
+      st.rows = r;
+      const uint64_t sb = slice_bytes(s);
+      st.uses.push_back({dense[size_t(p)], 0, m.objects[size_t(dense[size_t(p)])].bytes, Access::read, 0, 0});
+      const double share = touched_share(r, sh.top_k, sh.n_experts);
+      for (size_t g = 0; g < groups[size_t(p)].size(); ++g) {
+        StepUse use{groups[size_t(p)][g], 0, group_bytes[size_t(p)][g], Access::read, 0, 0};
+        use.read_in_place_bytes = uint64_t(std::ceil(double(group_bytes[size_t(p)][g]) * share));
+        st.uses.push_back(use);
+      }
+      // K/V: a window layer reads its window and the step's rows, a global layer every position so far
+      const int64_t pos_end = prefill ? int64_t(c) * chunk_rows_all + row_begin + r : req.context;
+      const uint64_t row = kv_row[size_t(v)];
+      const int64_t seen = sh.window > 0 ? std::min<int64_t>(int64_t(sh.window) + r, kv_slots[size_t(v)])
+                                         : std::min<int64_t>(pos_end, kv_slots[size_t(v)]);
+      st.uses.push_back({kv[size_t(v)], 0, u(seen) * row, Access::read_write, u(r) * row, 0});
+      if (kv_draft[size_t(v)] >= 0)
+        st.uses.push_back({kv_draft[size_t(v)], 0, u(std::min<int64_t>(pos_end, kv_slots[size_t(v)])) *
+                                                       (m.objects[size_t(kv_draft[size_t(v)])].bytes /
+                                                        u(kv_slots[size_t(v)])),
+                           Access::read_write, u(r) * (m.objects[size_t(kv_draft[size_t(v)])].bytes / u(kv_slots[size_t(v)])), 0});
+      st.uses.push_back({conv[size_t(v)], 0, m.objects[size_t(conv[size_t(v)])].bytes, Access::read_write,
+                         m.objects[size_t(conv[size_t(v)])].bytes, 0});
+      // rows in: the previous visit's output and pending rows (a looped pass starts from the prelude's last output)
+      st.uses.push_back({hidden[size_t(input_of[size_t(v)])], s, sb, Access::read, 0, 0});
+      if (v > 0 && input_of[size_t(v)] == v) st.uses.push_back({pending[size_t(v) - 1], s, sb, Access::read, 0, 0});
+      else if (v > 0) st.uses.push_back({pending[size_t(input_of[size_t(v)]) - 1], s, sb, Access::read, 0, 0});
+      for (int h : bank[size_t(v)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0});
+      for (int h : loop_in[size_t(v)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0});
+      st.uses.push_back({hidden[size_t(v) + 1], s, sb, Access::write, sb, 0});
+      st.uses.push_back({pending[size_t(v)], s, sb, Access::write, sb, 0});
+      tap_uses(v + 1, false, s, sb, &st.uses);
+      if (gather >= 0) st.uses.push_back({gather, 0, m.objects[size_t(gather)].bytes, Access::read_write, 0, 0});
+      if (ring >= 0) st.uses.push_back({ring, 0, m.objects[size_t(ring)].bytes, Access::read_write, 0, 0});
+      st.workspace_ops = visit_workspace_ops(sh, L.hidden, r, prefill);
+      if (sh.loop_rank > 0) st.workspace_carry_bytes = 4 * u(r) * H * kF32;  // the four loop messages, attention to MoE
+      return st;
+    };
+
+    if (!prefill && req.speculation && L.drafter.present) {
+      const DrafterShape& d = L.drafter;
+      ResourceStep st;
+      st.kind = StepKind::drafter_round;
+      st.name = "drafter round";
+      st.rows = d.block;
+      st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0});
+      for (int k : drafter_kv)
+        st.uses.push_back({k, 0, m.objects[size_t(k)].bytes, Access::read_write, u(d.block) * 2ull * u(d.n_kv) * u(d.head_dim) * 2, 0});
+      for (int t : taps) st.uses.push_back({t, 0, slice_bytes(0), Access::read, 0, 0});
+      const uint64_t B = u(d.block);
+      const uint64_t proj = std::max<uint64_t>(u(d.n_heads + 2 * d.n_kv) * u(d.head_dim), 2 * u(d.inter));
+      st.workspace_ops = {{"drafter block",
+                           B * (2 * u(d.hidden) + proj + std::max<uint64_t>(u(d.n_heads) * u(d.head_dim), u(d.inter)) +
+                                u(d.n_heads) * u(d.head_dim) + u(d.hidden)) * kF32 +
+                               B * u(d.vocab_out) * kF32}};
+      m.steps.push_back(std::move(st));
+    }
+
+    {  // the embedding
+      for (int s = 0; s < S; ++s) {
+        ResourceStep st;
+        st.kind = StepKind::embed;
+        st.name = "embedding" + (S > 1 ? " sub-batch " + std::to_string(s) : std::string()) + cn;
+        st.chunk = c;
+        st.slice = s;
+        st.rows = rows[size_t(s)];
+        const uint64_t table = u(L.embed_bytes) / std::max<uint64_t>(u(L.vocab), 1) * u(rows[size_t(s)]);
+        StepUse use{embed_w, 0, L.embed_bytes, Access::read, 0, table};
+        st.uses.push_back(use);
+        st.uses.push_back({hidden[0], s, slice_bytes(s), Access::write, slice_bytes(s), 0});
+        tap_uses(0, false, s, slice_bytes(s), &st.uses);
+        m.steps.push_back(std::move(st));
+      }
+    }
+    auto begin_of = [&](int s) {
+      int b = 0;
+      for (int i = 0; i < s; ++i) b += rows[size_t(i)];
+      return b;
+    };
+    if (lbl) {
+      for (int v = 0; v < V; ++v)
+        for (int s = 0; s < S; ++s) m.steps.push_back(layer_step(v, s, begin_of(s)));
+    } else {
+      for (int v = 0; v < V; ++v) m.steps.push_back(layer_step(v, 0, 0));
+    }
+    if (req.speculation && L.drafter.present && prefill) {  // the drafter takes the pass's rows as context
+      const DrafterShape& d = L.drafter;
+      for (int s = 0; s < S; ++s) {
+        ResourceStep st;
+        st.kind = StepKind::drafter_context;
+        st.name = "drafter context" + (S > 1 ? " sub-batch " + std::to_string(s) : std::string()) + cn;
+        st.chunk = c;
+        st.slice = s;
+        st.rows = rows[size_t(s)];
+        st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0});
+        const uint64_t r = u(rows[size_t(s)]);
+        for (int k : drafter_kv)
+          st.uses.push_back({k, 0, std::min<uint64_t>(m.objects[size_t(k)].bytes, u(int64_t(c) * chunk_rows_all + begin_of(s) + rows[size_t(s)]) * 2ull * u(d.n_kv) * u(d.head_dim) * 2),
+                             Access::read_write, r * 2ull * u(d.n_kv) * u(d.head_dim) * 2, 0});
+        for (int t : taps) st.uses.push_back({t, s, slice_bytes(s), Access::read, 0, 0});
+        st.workspace_ops = {{"context", r * (u(d.hidden) + 2 * u(d.n_kv) * u(d.head_dim)) * kF32 * u(std::max(d.layers, 1))}};
+        m.steps.push_back(std::move(st));
+      }
+    }
+    // The final bank mix over the pass's rows, and the head on the last row (a round's: every row).
+    for (int s = 0; s < S; ++s) {
+      ResourceStep st;
+      st.kind = StepKind::head;
+      st.name = "head" + (S > 1 ? " sub-batch " + std::to_string(s) : std::string()) + cn;
+      st.chunk = c;
+      st.slice = s;
+      st.rows = rows[size_t(s)];
+      const uint64_t sb = slice_bytes(s);
+      for (int h : bank[size_t(V)]) st.uses.push_back({hidden[size_t(h)], s, sb, Access::read, 0, 0});
+      st.uses.push_back({hidden[size_t(V)], s, sb, Access::read, 0, 0});
+      st.uses.push_back({pending[size_t(V) - 1], s, sb, Access::read, 0, 0});
+      tap_uses(V, true, s, sb, &st.uses);
+      const bool last = s + 1 == S;
+      if (last) st.uses.push_back({head_w, 0, L.head_bytes, Access::read, 0, 0});
+      const uint64_t head_rows = prefill ? 1 : u(rows[size_t(s)]);
+      st.workspace_ops = {{"bank mix", u(rows[size_t(s)]) * H * kF32},
+                          {"head", last ? head_rows * u(L.vocab) * kF32 * 3 : 0}};
+      m.steps.push_back(std::move(st));
+    }
+  }
+  return m;
+}
+
+}  // namespace flyx::models::inkling2

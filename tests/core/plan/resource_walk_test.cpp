@@ -1,0 +1,228 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// plan::walk (core/plan/resource_walk.h) on small synthetic manifests: the live set of each step by placement, the
+// pull, release and write-back lists, the peak step, and the gaps between uses.
+#include <vector>
+
+#include "core/plan/resource_walk.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using interfaces::Access;
+using interfaces::ObjectKind;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+using interfaces::ResourceObject;
+using interfaces::ResourceStep;
+using interfaces::StepUse;
+using test::check;
+
+namespace {
+
+int add(ResourceManifest& m, const char* name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes,
+        int slices = 1, bool persistent = false) {
+  ResourceObject o;
+  o.name = name;
+  o.kind = kind;
+  o.owner = {owner, index};
+  o.bytes = bytes;
+  o.slices = slices;
+  o.persistent = persistent;
+  return m.add_object(o);
+}
+
+ResourceStep step(const char* name, uint64_t workspace, std::vector<StepUse> uses) {
+  ResourceStep s;
+  s.name = name;
+  s.uses = std::move(uses);
+  s.workspace_ops = {{"op", workspace}};
+  return s;
+}
+
+// Three layers, one weight object each, steps 0..2, workspaces 10, 20, 30.
+ResourceManifest three_layers() {
+  ResourceManifest m;
+  int w[3];
+  for (int i = 0; i < 3; ++i) w[i] = add(m, "w", ObjectKind::dense_weights, OwnerKind::layer, i, 100);
+  m.steps.push_back(step("l0", 10, {{w[0], 0, 100, Access::read}}));
+  m.steps.push_back(step("l1", 20, {{w[1], 0, 100, Access::read}}));
+  m.steps.push_back(step("l2", 30, {{w[2], 0, 100, Access::read}}));
+  return m;
+}
+
+void resident_is_the_sum() {
+  const auto m = three_layers();
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::resident));
+  check(r.valid, "a valid walk");
+  check(r.resident_bytes == 300, "resident objects add up");
+  check(r.steps[0].live_bytes == 310 && r.steps[1].live_bytes == 320 && r.steps[2].live_bytes == 330,
+        "resident: all weights and the step's workspace");
+  check(r.peak_step == 2 && r.peak_bytes == 330, "peak is the largest step");
+  check(r.h2d_total == 0, "nothing crosses PCIe");
+}
+
+void streamed_holds_this_and_the_next() {
+  const auto m = three_layers();
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  // step 0: its weights, the next layer's prefetch, its workspace
+  check(r.steps[0].live_bytes == 100 + 100 + 10, "step 0: own weights + next layer's prefetch + workspace");
+  check(r.steps[1].live_bytes == 100 + 100 + 20, "step 1: own + next prefetch + workspace");
+  check(r.steps[2].live_bytes == 100 + 30, "last step: own weights + workspace");
+  check(r.peak_step == 1 && r.peak_bytes == 220, "peak 220 at step 1, not the sum 360");
+  check(r.pull_before_first.size() == 1 && r.pull_before_first[0].object == 0, "layer 0 is pulled before the first step");
+  check(r.steps[0].pull_for_next.size() == 1 && r.steps[0].pull_for_next[0].object == 1,
+        "step 0 copies layer 1 in");
+  check(r.steps[1].h2d_before == 100 && r.steps[2].h2d_before == 100, "each later step's weights cross before it");
+  check(r.h2d_total == 300, "three layers cross once");
+  check(r.steps[0].release.size() == 1 && r.steps[0].release[0].object == 0, "layer 0 is released after step 0");
+  check(r.steps[1].release.size() == 1 && r.steps[2].release.size() == 1, "every layer is released after its step");
+  check(r.steps[0].d2h_after == 0 && r.d2h_total == 0, "read-only weights are never written back");
+}
+
+void sub_batches_share_the_weights() {
+  // layer-by-layer: layer 0 over two sub-batches, then layer 1 over two: the weights are one copy for both steps
+  ResourceManifest m;
+  const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
+  const int w1 = add(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 1, 100);
+  for (int k = 0; k < 2; ++k) m.steps.push_back(step("l0", 5, {{w0, 0, 100, Access::read}}));
+  for (int k = 0; k < 2; ++k) m.steps.push_back(step("l1", 5, {{w1, 0, 100, Access::read}}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  check(r.steps[0].live_bytes == 105 && r.steps[1].live_bytes == 100 + 100 + 5,
+        "layer 1's weights arrive during layer 0's last sub-batch");
+  check(r.h2d_total == 200, "each layer's weights cross once for all its sub-batches");
+  check(r.steps[1].release.size() == 1 && r.steps[0].release.empty(), "released after the last sub-batch only");
+}
+
+void lent_rows_live_between_producer_and_last_reader() {
+  // rows produced by step 0, read by steps 1 and 3 (an earlier layer's output a later layer reads)
+  ResourceManifest m;
+  const int rows = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 40);
+  m.steps.push_back(step("s0", 0, {{rows, 0, 40, Access::write}}));
+  m.steps.push_back(step("s1", 0, {{rows, 0, 40, Access::read}}));
+  m.steps.push_back(step("s2", 0, {}));
+  m.steps.push_back(step("s3", 0, {{rows, 0, 40, Access::read}}));
+  m.steps.push_back(step("s4", 0, {}));
+  auto p = plan::keep_everything(m, plan::Keep::lent);
+  auto r = plan::walk(m, p);
+  check(r.steps[0].live_bytes == 40 && r.steps[2].live_bytes == 40 && r.steps[3].live_bytes == 40 &&
+            r.steps[4].live_bytes == 0,
+        "lent: on the card from the write to the last read");
+  check(r.steps[3].release.size() == 1, "released after the last reader");
+  check(r.h2d_total == 0 && r.d2h_total == 0, "lent rows cost no PCIe");
+
+  // streamed, released between uses: steps 0 and 1 are one run (written, then read in place), released after step 1
+  // and written back for the reader at step 3, which pulls it again
+  p = plan::keep_everything(m, plan::Keep::streamed);
+  r = plan::walk(m, p);
+  check(r.steps[0].h2d_before == 0 && r.steps[1].h2d_before == 0, "an output step 0 produces is not pulled for step 1");
+  check(r.steps[1].d2h_after == 40 && r.steps[1].write_back.size() == 1,
+        "the rows go back to host before they are released, since step 3 needs them");
+  check(r.steps[3].h2d_before == 40, "pulled again for the later reader");
+  check(r.steps[2].live_bytes == 40, "step 2 holds the prefetch for step 3");
+  check(r.gaps.size() == 1 && r.gaps[0].from == 1 && r.gaps[0].to == 3, "one gap between the readers");
+  check(r.gaps[0].hold_byte_steps == 40 && r.gaps[0].repull_h2d == 40, "gap: hold 40 B one step or pull 40 B again");
+
+  // hold: one run from the write to the last read, no pull and no write-back
+  p.hold_between_uses.assign(m.objects.size(), 1);
+  r = plan::walk(m, p);
+  check(r.steps[2].live_bytes == 40 && r.h2d_total == 0, "hold: kept over the gap, never pulled");
+  check(r.d2h_total == 0, "hold: it never left the card, so nothing is written back");
+}
+
+void persistent_kv_is_written_back() {
+  ResourceManifest m;
+  const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1000, 1, true);
+  StepUse u{kv, 0, 600, Access::read_write, 200};
+  m.steps.push_back(step("s0", 0, {u}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  check(r.steps[0].h2d_before == 600, "the pages the step reads are pulled");
+  check(r.steps[0].d2h_after == 200, "the pages it wrote are written back: persistent, even with no later use");
+}
+
+void write_only_row_results_need_no_pull() {
+  ResourceManifest m;
+  const int out = add(m, "out", ObjectKind::row_result, OwnerKind::visit, 0, 50);
+  m.steps.push_back(step("s0", 0, {{out, 0, 50, Access::write}}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  check(r.h2d_total == 0 && r.pull_before_first.empty(), "an output nothing has produced yet is not pulled");
+  check(r.d2h_total == 0, "and with no later reader it is not written back either");
+}
+
+void host_read_never_lives_on_the_card() {
+  ResourceManifest m;
+  const int e = add(m, "experts", ObjectKind::expert_group, OwnerKind::layer, 0, 1000);
+  StepUse u{e, 0, 1000, Access::read, 0, 300};
+  m.steps.push_back(step("s0", 7, {u}));
+  m.steps.push_back(step("s1", 7, {u}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::host_read));
+  check(r.steps[0].live_bytes == 7, "only the workspace is on the card");
+  check(r.steps[0].host_read_bytes == 300 && r.host_read_total == 600, "each step reads its routed bytes in place");
+}
+
+void slices_are_separate_pieces() {
+  ResourceManifest m;
+  const int rows = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 80, 2);
+  m.steps.push_back(step("sb0", 0, {{rows, 0, 40, Access::write}}));
+  m.steps.push_back(step("sb1", 0, {{rows, 1, 40, Access::write}}));
+  m.steps.push_back(step("sb0", 0, {{rows, 0, 40, Access::read}}));
+  m.steps.push_back(step("sb1", 0, {{rows, 1, 40, Access::read}}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::lent));
+  check(r.steps[1].live_bytes == 80, "both sub-batches' rows are live while the second is produced");
+  check(r.steps[3].live_bytes == 40, "slice 0 is gone after its last reader");
+  const auto res = plan::walk(m, plan::keep_everything(m, plan::Keep::resident));
+  check(res.steps[0].live_bytes == 80, "resident: the whole object once, not per slice");
+}
+
+void peak_detail_names_owners() {
+  const auto m = three_layers();
+  plan::WalkOptions o;
+  o.detail = true;
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed), o);
+  const auto& live = r.steps[1].live;
+  uint64_t sum = 0;
+  int prefetch = 0, workspace = 0;
+  for (const auto& l : live) {
+    sum += l.bytes;
+    prefetch += l.prefetch;
+    workspace += l.object < 0;
+  }
+  check(sum == r.steps[1].live_bytes, "the detail adds up to the step's live bytes");
+  check(prefetch == 1 && workspace == 1 && live.size() == 3, "own weights, one prefetch, one workspace");
+  bool owned = false;
+  for (const auto& l : live) owned |= l.object == 1 && l.owner.kind == OwnerKind::layer && l.owner.index == 1;
+  check(owned, "each item names its object and owner");
+}
+
+void workspace_is_the_largest_op_not_the_sum() {
+  ResourceStep s;
+  s.workspace_carry_bytes = 5;
+  s.workspace_ops = {{"attention", 70}, {"moe", 100}, {"bank mix", 20}};
+  check(s.workspace_bytes() == 105, "carry plus the largest op");
+}
+
+void invalid_manifests_are_refused() {
+  ResourceManifest m = three_layers();
+  plan::WalkPlan p;
+  check(!plan::walk(m, p).valid, "a plan without placements is refused");
+  m.steps[0].uses.push_back({99, 0, 1, Access::read});
+  check(!plan::walk(m, plan::keep_everything(m)).valid, "a use of a missing object is refused");
+  m = three_layers();
+  m.steps[0].uses.push_back({0, 3, 1, Access::read});
+  check(!plan::walk(m, plan::keep_everything(m)).valid, "a use of a slice the object lacks is refused");
+}
+
+}  // namespace
+
+int main() {
+  resident_is_the_sum();
+  streamed_holds_this_and_the_next();
+  sub_batches_share_the_weights();
+  lent_rows_live_between_producer_and_last_reader();
+  persistent_kv_is_written_back();
+  write_only_row_results_need_no_pull();
+  host_read_never_lives_on_the_card();
+  slices_are_separate_pieces();
+  peak_detail_names_owners();
+  workspace_is_the_largest_op_not_the_sum();
+  invalid_manifests_are_refused();
+  return test::finish("resource_walk_test");
+}

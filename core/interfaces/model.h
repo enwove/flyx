@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/interfaces/resource_manifest.h"
 #include "core/interfaces/vision.h"
 #include "flyx/backend_abi.h"
 
@@ -114,6 +115,9 @@ class Model {
   // model class implements it next to its layer kind's code in models/.
   virtual LayerWork layer_work(const LayerWorkInput&) const { return {}; }
   virtual ModelPassLayers pass_layers() const { return {}; }
+  // Every object the model owns and every step a request runs, in execution order, with sizes from the plan's
+  // variables (core/interfaces/resource_manifest.h).  Empty where a model has not declared them.
+  virtual ResourceManifest resource_manifest(const ManifestRequest&) const { return {}; }
   // Zero-alloc in-place variant reusing `out` (and optional `stage_pool` for
   // preserving per-stage vector capacities). Returns false if not overridden.
   virtual bool layer_work_into(const LayerWorkInput&, LayerWork&, std::vector<WorkStage>* /*stage_pool*/ = nullptr) const {

@@ -1,0 +1,134 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The resource manifest: what a model says it needs at every step of a request, in its own code, so one walk
+// (core/plan/resource_walk.h) can say what must be on the card at each step.  Generic: no model, backend or kernel
+// is named here; the sizes are the model's, as functions of the plan's variables (ManifestRequest).
+//
+// Objects and owners.  Every byte the model needs belongs to exactly one object, and every object to exactly one
+// owner: weights to their physical layer (shared by its visits), KV pages and a visit's per-row results to the
+// visit that produces them (readers name the object, they never copy it), a feature tap to the tapped visit, graphs
+// to their region.  A step's workspace is not an object: it belongs to the step.
+//
+// Steps.  A step is one visit of one layer for the rows it is given (one sub-batch in layer-by-layer order, one row
+// chunk in pass-by-pass order, one round in generation), or the embedding, the head or the drafter.  A step
+// declares everything it reads or writes (`uses`), each a reference to the producer's object, and one workspace:
+// the largest of its internal ops (they run in turn and reuse it) beside what lives through the whole layer.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace flyx::interfaces {
+
+enum class ObjectKind {
+  dense_weights,    // a physical layer's attention projections, router, norms, shortconv, loop controllers
+  expert_group,     // a residency group of a layer's routed experts (today 8 experts)
+  embed_weights,
+  head_weights,
+  drafter_weights,
+  kv_exact,         // a visit's K/V pages (a sliding-window layer: its ring)
+  kv_draft,         // a visit's 2-bit draft of the K/V (strata), where used
+  recurrent_state,  // a visit's ShortConv window
+  row_result,       // a visit's output rows (hidden) and pending post-convolution rows
+  feature_tap,      // rows tapped for the drafter: read by the drafter step only
+  staging,          // the mover's: expert gather buffer, layer streaming ring
+  graph,            // a region's or a round's CUDA graph
+};
+
+enum class OwnerKind { model, layer, visit, region, mover };
+
+struct ObjectOwner {
+  OwnerKind kind = OwnerKind::model;
+  int index = 0;  // layer: the physical layer; visit: the logical visit (0..47 on Inkling); region: its first visit
+};
+
+struct ResourceObject {
+  int id = 0;
+  std::string name;
+  ObjectKind kind = ObjectKind::dense_weights;
+  ObjectOwner owner;
+  uint64_t bytes = 0;  // the whole object, every slice of it
+  int part = 0;        // an expert group's index inside its layer
+  int slices = 1;      // a row result: the sub-batches (or chunks) its rows come in; bytes covers all of them
+  // Written before the request's end and needed after it (KV, recurrent state): a streamed piece is written back.
+  bool persistent = false;
+};
+
+enum class Access : uint8_t { read = 1, write = 2, read_write = 3 };
+
+// One use of a piece of an object by a step.  The piece is (object, slice): two uses of the same piece in
+// consecutive steps are one copy on the card.
+struct StepUse {
+  int object = 0;
+  int slice = 0;
+  uint64_t bytes = 0;        // what must be on the card for this use
+  Access access = Access::read;
+  uint64_t write_bytes = 0;  // of those, what the step changes (written back when the piece lives in host memory)
+  // The use reads this many bytes in place from host memory when the object is read in place (decode's experts:
+  // the routed ones only); 0: `bytes`.
+  uint64_t read_in_place_bytes = 0;
+};
+
+enum class StepKind { layer, embed, head, drafter_context, drafter_round };
+
+// One op inside a step's workspace, for the per-op detail the audit shows.
+struct WorkspaceOp {
+  std::string name;
+  uint64_t bytes = 0;
+};
+
+struct ResourceStep {
+  StepKind kind = StepKind::layer;
+  std::string name;
+  int visit = -1;           // logical visit; -1 for embed, head and the drafter
+  int physical_layer = -1;
+  int chunk = 0;            // row chunk (pass-by-pass: a pass; layer-by-layer: an outer group)
+  int slice = 0;            // sub-batch inside the chunk
+  int rows = 0;
+  std::vector<StepUse> uses;
+  // What lives through the whole layer step beside the ops (loop messages the attention writes and the MoE reads).
+  uint64_t workspace_carry_bytes = 0;
+  std::vector<WorkspaceOp> workspace_ops;  // run in turn: the workspace holds the largest
+  uint64_t workspace_bytes() const {
+    uint64_t most = 0;
+    for (const auto& op : workspace_ops) most = op.bytes > most ? op.bytes : most;
+    return workspace_carry_bytes + most;
+  }
+};
+
+struct ResourceManifest {
+  std::vector<ResourceObject> objects;
+  std::vector<ResourceStep> steps;
+  int visits = 0;  // logical visits in one execution of the layers (Inkling: 48)
+  int add_object(ResourceObject o) {
+    o.id = int(objects.size());
+    objects.push_back(std::move(o));
+    return objects.back().id;
+  }
+};
+
+// The plan's variables a manifest's sizes depend on.
+enum class ManifestOrder { pass_by_pass, layer_by_layer };
+enum class ManifestPhase { prefill, decode };
+
+struct ManifestRequest {
+  ManifestPhase phase = ManifestPhase::prefill;
+  ManifestOrder order = ManifestOrder::pass_by_pass;
+  int rows = 0;             // prefill: tokens the request puts through the layers
+  int pass_rows = 0;        // prefill: rows of one pass (chunk); 0: all of them
+  int sub_rows = 0;         // layer-by-layer: rows of one sub-batch; 0: the pass's
+  int64_t context = 0;      // KV positions the sessions holds at the end of the request (cap)
+  int round_rows = 0;       // decode: rows of one round (width + 1)
+  bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)
+  bool kv_draft = false;    // the 2-bit draft of the K/V is kept (strata)
+  bool kv_fp8 = true;       // global layers' exact K/V in FP8
+  int expert_group = 8;     // experts a residency group holds
+  int graph_kernel_nodes = 0;  // kernel nodes of one round graph (0: unknown, the graph's own bytes only)
+  // The mover's staging, as the plan sizes it (objects of the mover, priced like any other).
+  int gather_rows = 0;         // rows of the expert gather buffer (decode): rows x top_k experts of the largest layer
+  int ring_slots = 0;          // layer streaming ring: slots ...
+  uint64_t ring_slot_bytes = 0;  // ... of this many bytes
+};
+
+}  // namespace flyx::interfaces

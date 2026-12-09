@@ -1,0 +1,241 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Inkling-2's resource manifest on a small synthetic layout (2 prelude layers, 2 core layers run 3 times, 1 coda
+// layer: 9 visits): the steps in execution order, one owner for every object, the bank and loop-state reads, sizes as
+// functions of the plan's variables, and the walk over it.
+#include <algorithm>
+#include <cstdint>
+#include <map>
+#include <set>
+#include <string>
+
+#include "core/plan/resource_walk.h"
+#include "models/inkling2/manifest.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using flyx::test::check;
+using namespace flyx::models::inkling2;
+using interfaces::ManifestOrder;
+using interfaces::ManifestPhase;
+using interfaces::ManifestRequest;
+using interfaces::ObjectKind;
+using interfaces::OwnerKind;
+using interfaces::ResourceManifest;
+using interfaces::StepKind;
+
+namespace {
+
+Layout small_layout(bool drafter) {
+  Layout L;
+  L.hidden = 64;
+  L.vocab = 100;
+  L.core_start = 2;
+  L.core_end = 4;
+  L.n_passes = 3;
+  const int physical = 5;
+  L.dense_bytes.assign(size_t(physical), 1000);
+  L.expert_bytes.assign(size_t(physical), 16000);
+  L.embed_bytes = 5000;
+  L.head_bytes = 6000;
+  auto visit = [&](int layer, int pass, bool push, int window, int loop) {
+    VisitShape v;
+    v.physical_layer = layer;
+    v.pass = pass;
+    v.res_push = push;
+    v.window = window;
+    v.loop_rank = loop;
+    v.n_heads = 4, v.n_kv = 2, v.head_dim = 16, v.d_rel = 4, v.conv = 4;
+    v.n_experts = 16, v.top_k = 2, v.inter = 32;
+    L.visits.push_back(v);
+  };
+  visit(0, 0, true, 8, 0);
+  visit(1, 0, false, 0, 0);
+  for (int pass = 0; pass < 3; ++pass) {
+    visit(2, pass, pass == 0, 8, pass > 0 ? 2 : 0);
+    visit(3, pass, false, 0, pass > 0 ? 2 : 0);
+  }
+  visit(4, 0, true, 0, 0);
+  if (drafter) {
+    L.taps = {{3, false}, {9, true}};
+    L.drafter.present = true;
+    L.drafter.hidden = 64, L.drafter.n_heads = 4, L.drafter.n_kv = 2, L.drafter.head_dim = 16, L.drafter.inter = 64;
+    L.drafter.layers = 2, L.drafter.block = 8, L.drafter.n_taps = 2, L.drafter.vocab_out = 100;
+    L.drafter.window = {0, 16};
+    L.drafter.weight_bytes = 7000;
+  }
+  return L;
+}
+
+const interfaces::ResourceObject* find_object(const ResourceManifest& m, const std::string& name) {
+  for (const auto& o : m.objects)
+    if (o.name == name) return &o;
+  return nullptr;
+}
+
+bool step_reads(const ResourceManifest& m, const interfaces::ResourceStep& st, const std::string& object) {
+  for (const auto& u : st.uses)
+    if (m.objects[size_t(u.object)].name == object && (int(u.access) & int(interfaces::Access::read))) return true;
+  return false;
+}
+
+}  // namespace
+
+int main() {
+  const Layout L = small_layout(true);
+  ManifestRequest req;
+  req.rows = 1000;
+  req.context = 1200;
+
+  {  // a prompt pass: embedding, the 9 visits in order, the head
+    const ResourceManifest m = build_manifest(L, req);
+    check(m.visits == 9, "9 visits");
+    check(m.steps.size() == 11, "embedding, 9 visits and the head are 11 steps");
+    check(m.steps.front().kind == StepKind::embed && m.steps.back().kind == StepKind::head, "embedding first, head last");
+    std::vector<int> layers;
+    for (const auto& st : m.steps)
+      if (st.kind == StepKind::layer) layers.push_back(st.physical_layer);
+    check(layers == std::vector<int>({0, 1, 2, 3, 2, 3, 2, 3, 4}), "the core's two layers run three times in order");
+
+    // one owner each, in range; weights belong to a layer, K/V and ShortConv to a visit, taps to the tapped visit
+    std::set<std::string> names;
+    bool owners_ok = true, names_unique = true;
+    for (const auto& o : m.objects) {
+      names_unique = names_unique && names.insert(o.name).second;
+      switch (o.kind) {
+        case ObjectKind::dense_weights:
+        case ObjectKind::expert_group: owners_ok = owners_ok && o.owner.kind == OwnerKind::layer && o.owner.index < 5; break;
+        case ObjectKind::kv_exact:
+        case ObjectKind::kv_draft:
+        case ObjectKind::recurrent_state: owners_ok = owners_ok && o.owner.kind == OwnerKind::visit && o.owner.index < 9; break;
+        case ObjectKind::embed_weights:
+        case ObjectKind::head_weights: owners_ok = owners_ok && o.owner.kind == OwnerKind::model; break;
+        default: break;
+      }
+    }
+    check(owners_ok, "weights belong to layers, K/V and state to visits, embedding and head to the model");
+    check(names_unique, "no two objects share a name (each is one object with one owner)");
+    int dense = 0, groups = 0, kv = 0;
+    for (const auto& o : m.objects) {
+      dense += o.kind == ObjectKind::dense_weights;
+      groups += o.kind == ObjectKind::expert_group;
+      kv += o.kind == ObjectKind::kv_exact;
+    }
+    check(dense == 5, "dense weights once per physical layer (not per visit)");
+    check(groups == 5 * 2, "16 experts on the 8-expert grid: two groups a layer");
+    check(kv == 9, "K/V once per visit");
+    uint64_t expert_sum = 0;
+    for (const auto& o : m.objects)
+      if (o.kind == ObjectKind::expert_group && o.owner.index == 3) expert_sum += o.bytes;
+    check(expert_sum == 16000, "a layer's groups sum to its expert bytes");
+
+    // the repeat visits of a physical layer read the same weights; each visit its own K/V
+    const auto& first = m.steps[3];   // visit 2 (layer 2, first pass)
+    const auto& second = m.steps[5];  // visit 4 (layer 2, second pass)
+    check(first.physical_layer == 2 && second.physical_layer == 2, "visits 2 and 4 are layer 2");
+    check(step_reads(m, first, "L2 dense") && step_reads(m, second, "L2 dense"), "both read L2's dense weights");
+    check(step_reads(m, first, "K/V visit 2 (L2)") && !step_reads(m, second, "K/V visit 2 (L2)") &&
+              step_reads(m, second, "K/V visit 4 (L2)"),
+          "each visit reads its own K/V");
+
+    // the bank and loop state: a pass's first visit starts from the prelude's last output; a looped visit reads the
+    // visit that ended the pass before
+    check(step_reads(m, second, "output of visit 1"), "the second pass starts from the prelude's last output");
+    check(step_reads(m, second, "output of visit 3"), "the second pass reads the first pass's last output (loop state)");
+    check(!step_reads(m, first, "output of visit 3"), "the first pass reads no loop state");
+    check(step_reads(m, m.steps.back(), "output of visit 8"), "the head reads the last visit's output");
+    // no copies: no object is named a bank entry or a loop output
+    bool copies = false;
+    for (const auto& o : m.objects) copies = copies || o.name.find("bank") != std::string::npos || o.name.find("copy") != std::string::npos;
+    check(!copies, "the bank, prelude copy and loop output are other visits' rows, not objects");
+    // the loop messages live through a looped visit's step
+    check(m.steps[3].workspace_carry_bytes == 0 && m.steps[5].workspace_carry_bytes == 4ull * 1000 * 64 * 4,
+          "a looped visit carries four loop messages through its step; others none");
+    check(m.steps[5].workspace_bytes() ==
+              m.steps[5].workspace_carry_bytes + std::max({m.steps[5].workspace_ops[0].bytes, m.steps[5].workspace_ops[1].bytes,
+                                                           m.steps[5].workspace_ops[2].bytes}),
+          "the workspace is the carry and the largest op");
+  }
+
+  {  // sizes follow the plan's variables
+    const auto rows_of = [&](int rows) {
+      ManifestRequest r = req;
+      r.rows = rows;
+      return build_manifest(L, r);
+    };
+    const ResourceManifest a = rows_of(500), b = rows_of(1000);
+    check(a.steps[3].workspace_bytes() < b.steps[3].workspace_bytes(), "the workspace grows with the rows");
+    const auto* out_a = find_object(a, "output of visit 0");
+    const auto* out_b = find_object(b, "output of visit 0");
+    check(out_a && out_b && out_b->bytes == 2 * out_a->bytes && out_b->bytes == 1000ull * 64 * 4, "a row result is rows x hidden x 4 B");
+    ManifestRequest longer = req;
+    longer.context = 5000;
+    const ResourceManifest c = build_manifest(L, longer);
+    check(find_object(c, "K/V visit 1 (L1)")->bytes > find_object(b, "K/V visit 1 (L1)")->bytes,
+          "a global layer's K/V grows with the context");
+    check(find_object(c, "K/V visit 0 (L0)")->bytes == find_object(b, "K/V visit 0 (L0)")->bytes,
+          "a window layer's ring does not");
+    ManifestRequest fp16 = req;
+    fp16.kv_fp8 = false;
+    check(find_object(build_manifest(L, fp16), "K/V visit 1 (L1)")->bytes > find_object(b, "K/V visit 1 (L1)")->bytes,
+          "16-bit K/V is larger than FP8");
+    ManifestRequest draft = req;
+    draft.kv_draft = true;
+    bool has_draft = false;
+    for (const auto& o : build_manifest(L, draft).objects) has_draft = has_draft || o.kind == ObjectKind::kv_draft;
+    check(has_draft, "the 2-bit draft K/V exists only when asked for");
+  }
+
+  {  // layer by layer: the sub-batches of a visit are consecutive steps sharing the layer's weights
+    ManifestRequest lbl = req;
+    lbl.order = ManifestOrder::layer_by_layer;
+    lbl.sub_rows = 400;
+    const ResourceManifest m = build_manifest(L, lbl);
+    int layer_steps = 0;
+    for (const auto& st : m.steps) layer_steps += st.kind == StepKind::layer;
+    check(layer_steps == 9 * 3, "1000 rows in sub-batches of 400: 3 steps a visit");
+    // the embedding is a step per sub-batch too: steps 0..2, then visit 0's three, then visit 1's
+    check(m.steps[3].visit == 0 && m.steps[4].visit == 0 && m.steps[5].visit == 0 && m.steps[6].visit == 1,
+          "visit-major: a visit's sub-batches run in turn");
+    check(m.steps[3].rows == 400 && m.steps[5].rows == 200, "the last sub-batch holds the rest");
+    plan::WalkPlan wp;
+    wp.keep.assign(m.objects.size(), plan::Keep::streamed);
+    const auto r = plan::walk(m, wp);
+    check(r.valid, "the walk accepts the manifest");
+    check(r.peak_step >= 0 && r.peak_bytes > 0, "it names a peak step");
+    // a layer's weights are pulled once for its sub-batches, not per sub-batch
+    uint64_t dense1 = 0;
+    for (const auto& step : r.steps)
+      for (const auto& p : step.pull_for_next)
+        if (m.objects[size_t(p.object)].name == "L1 dense") dense1 += p.bytes;
+    check(dense1 == 1000, "L1's dense weights are pulled once for three sub-batches");
+  }
+
+  {  // one decode round, with the drafter as its own step first
+    ManifestRequest dec = req;
+    dec.phase = ManifestPhase::decode;
+    dec.round_rows = 8;
+    dec.speculation = true;
+    const ResourceManifest m = build_manifest(L, dec);
+    check(m.steps.front().kind == StepKind::drafter_round, "the drafter's round is the first step of a round");
+    int taps = 0;
+    for (const auto& o : m.objects) taps += o.kind == ObjectKind::feature_tap;
+    check(taps == 2, "taps exist while speculating");
+    ManifestRequest plain = dec;
+    plain.speculation = false;
+    const ResourceManifest p = build_manifest(L, plain);
+    taps = 0;
+    for (const auto& o : p.objects) taps += o.kind == ObjectKind::feature_tap;
+    check(taps == 0 && p.steps.front().kind != StepKind::drafter_round, "without speculation: no taps, no drafter step");
+    // a round reads in place only the experts its rows route to
+    const auto& st = m.steps[2];
+    uint64_t in_place = 0, full = 0;
+    for (const auto& use : st.uses) {
+      if (m.objects[size_t(use.object)].kind != ObjectKind::expert_group) continue;
+      in_place += use.read_in_place_bytes;
+      full += use.bytes;
+    }
+    check(in_place > 0 && in_place < full, "8 rows touch some of a layer's experts, not all");
+  }
+
+  return flyx::test::finish("inkling2_manifest_test");
+}

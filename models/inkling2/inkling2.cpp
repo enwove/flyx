@@ -19,6 +19,7 @@
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/formats/inkling2.h"
+#include "models/inkling2/manifest.h"
 #include "models/layer_work.h"
 #include "models/vision/preprocess.h"
 
@@ -163,6 +164,7 @@ class Inkling2 final : public Model {
   interfaces::ModelPassLayers pass_layers() const override;
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
+  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
 
  private:
   struct LogicalLayer {
@@ -684,6 +686,111 @@ interfaces::LayerWork Inkling2::layer_work(const interfaces::LayerWorkInput& in)
 }
 
 }  // namespace
+
+// ---- the resource manifest (models/inkling2/manifest.h): this model's layout, read from its description ----------
+
+namespace {
+
+uint64_t view_bytes(const flyx_tensor_view* t) { return t ? t->nbytes : 0; }
+
+// The bytes of the weights of the physical layer named "blk.<n>." in the file: routed experts (planes and scales)
+// apart from everything else.
+void layer_weight_bytes(const flyx_model_desc& d, int layers, std::vector<uint64_t>* dense,
+                        std::vector<uint64_t>* experts) {
+  dense->assign(size_t(layers), 0);
+  experts->assign(size_t(layers), 0);
+  for (int w = 0; w < d.n_weights; ++w) {
+    const flyx_weight& weight = d.weights[w];
+    if (!weight.t || !weight.t->name || std::strncmp(weight.t->name, "blk.", 4) != 0) continue;
+    const int layer = std::atoi(weight.t->name + 4);
+    if (layer < 0 || layer >= layers) continue;
+    const uint64_t bytes = view_bytes(weight.t) + view_bytes(weight.scale) + view_bytes(weight.scale2);
+    (std::strstr(weight.t->name, "_exps") ? *experts : *dense)[size_t(layer)] += bytes;
+  }
+}
+
+}  // namespace
+
+interfaces::ResourceManifest Inkling2::resource_manifest(const interfaces::ManifestRequest& request) const {
+  const flyx_model_desc& d = desc();
+  Layout layout;
+  layout.hidden = d.hidden;
+  layout.vocab = d.vocab;
+  layout.core_start = core_start_;
+  layout.core_end = core_end_;
+  layout.n_passes = n_passes_;
+  const int core_len = core_end_ - core_start_;
+  for (size_t v = 0; v < visits_.size(); ++v) {
+    const auto& a = d.blocks[visits_[v].attn].rel_attn;
+    const auto& m = d.blocks[visits_[v].moe].moe;
+    VisitShape s;
+    const int iv = int(v);
+    s.physical_layer = iv < core_start_ ? iv : iv < core_start_ + n_passes_ * core_len
+                                                  ? core_start_ + (iv - core_start_) % core_len
+                                                  : core_end_ + (iv - core_start_ - n_passes_ * core_len);
+    s.pass = iv >= core_start_ && iv < core_start_ + n_passes_ * core_len ? (iv - core_start_) / core_len : 0;
+    s.res_push = a.res_push != 0;
+    s.window = a.window;
+    s.loop_rank = a.loop_rank;
+    s.n_heads = a.n_heads;
+    s.n_kv = a.n_kv;
+    s.head_dim = a.head_dim;
+    s.d_rel = a.d_rel;
+    s.conv = a.conv;
+    s.n_experts = m.n_experts;
+    s.top_k = m.top_k;
+    s.inter = m.inter;
+    layout.visits.push_back(s);
+  }
+  layer_weight_bytes(d, n_phys_, &layout.dense_bytes, &layout.expert_bytes);
+  const auto layers = pass_layers();
+  layout.embed_bytes = layers.embed_bytes;
+  layout.head_bytes = layers.tied ? 0 : layers.head_bytes;
+  // The taps the program makes: after k visits' moe blocks (k = 0: the embedding's output).
+  int done = 0;
+  for (const flyx_node& n : prefill_program()) {
+    if (n.kind == FLYX_NODE_RUN && n.block >= 0 && d.blocks[n.block].kind == FLYX_BLOCK_MOE) ++done;
+    if (n.kind != FLYX_NODE_TAP) continue;
+    const TapShape tap{done, (n.arg1 & FLYX_TAP_NORMED) != 0};
+    bool seen = false;
+    for (const auto& t : layout.taps) seen |= t.after_visits == tap.after_visits && t.normed == tap.normed;
+    if (!seen) layout.taps.push_back(tap);
+  }
+  for (int b = 0; b < d.n_blocks; ++b) {
+    if (d.blocks[b].kind != FLYX_BLOCK_DSPARK) continue;
+    const auto& ds = d.blocks[b].dspark;
+    DrafterShape& dr = layout.drafter;
+    dr.present = true;
+    dr.hidden = ds.hidden;
+    dr.n_heads = ds.n_heads;
+    dr.n_kv = ds.n_kv;
+    dr.head_dim = ds.head_dim;
+    dr.inter = ds.inter;
+    dr.layers = ds.layers;
+    dr.block = ds.block;
+    dr.n_taps = ds.n_taps;
+    dr.markov_rank = ds.markov_rank;
+    dr.vocab_out = ds.vocab_out;
+    auto weight_bytes = [&](int w) -> uint64_t {
+      if (w < 0 || w >= d.n_weights) return 0;
+      return view_bytes(d.weights[w].t) + view_bytes(d.weights[w].scale) + view_bytes(d.weights[w].scale2);
+    };
+    uint64_t total = 0;
+    for (int w : {ds.tok_norm.w, ds.norm.w, ds.markov_ctx_norm.w, ds.mask_embd, ds.markov_ctx_mix, ds.markov_w1,
+                  ds.markov_w2, ds.markov_w2_b, ds.joint_proj, ds.joint_proj_b})
+      total += weight_bytes(w);
+    for (int i = 0; i < ds.layers; ++i) {
+      const auto& l = d.blocks[ds.first_layer + i].dspark_layer;
+      dr.window.push_back(l.window);
+      for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.q, l.k, l.v, l.o,
+                    l.k_ctx, l.v_ctx, l.ctx_mix, l.gate, l.up, l.down})
+        total += weight_bytes(w);
+    }
+    dr.weight_bytes = total;
+    break;
+  }
+  return build_manifest(layout, request);
+}
 
 std::unique_ptr<Model> open(const ModelFile& file, const ModelOptions& o, std::string* err) {
   auto m = std::make_unique<Inkling2>(file);
