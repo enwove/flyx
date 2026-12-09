@@ -1155,6 +1155,9 @@ if(TARGET flyx-cuda)
   set_tests_properties(tree_bench_context PROPERTIES FIXTURES_REQUIRED assets)
   add_executable(step4_startup_cuda_test e2e/step4_startup_cuda_test.cpp)
   target_link_libraries(step4_startup_cuda_test PRIVATE flyx_core)
+  target_include_directories(step4_startup_cuda_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include
+                                 ${CMAKE_BINARY_DIR}/generated)
+  add_dependencies(step4_startup_cuda_test flyx_gemm_tables)
   add_test(NAME step4_startup_cuda
            COMMAND step4_startup_cuda_test ${ASSETS}/tiny_qwen3_gguf.gguf ${qwen4exp_assets}/qwen4exp_official_moe.gguf)
   set_tests_properties(step4_startup_cuda PROPERTIES FIXTURES_REQUIRED "gguf_assets;qwen4exp_models")
