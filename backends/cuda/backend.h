@@ -1007,7 +1007,16 @@ std::vector<int> layer_major_boundaries(int rows, const LayerMajor& lm, int posi
 
 }  // namespace flyx::cuda
 
-namespace flyx::cuda { struct ColdWorkspace; struct LayerRing; }
+namespace flyx::cuda {
+struct ColdWorkspace;
+struct LayerRing;
+namespace paged {
+class PagedRuntime;
+struct PagedRuntimeDeleter {
+  void operator()(PagedRuntime* p) const noexcept;
+};
+}  // namespace paged
+}  // namespace flyx::cuda
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
 struct ModelAllocations {
@@ -1056,6 +1065,7 @@ struct flyx_bmodel : ModelAllocations {
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
+  std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)

@@ -38,6 +38,31 @@ WalkPlan keep_everything(const ResourceManifest& m, Keep how) {
   return p;
 }
 
+WalkPlan floor_plan(const ResourceManifest& m) {
+  return keep_everything(m, Keep::streamed);
+}
+
+namespace {
+
+uint64_t round_up_gran(uint64_t bytes, uint64_t gran) {
+  if (bytes == 0 || gran == 0) return bytes;
+  return ((bytes + gran - 1) / gran) * gran;
+}
+
+// Block count under PagePool's 16x / 4x / 1x granule composition.
+uint32_t vmm_blocks_for(uint64_t bytes, uint64_t gran) {
+  if (bytes == 0 || gran == 0) return 0;
+  uint64_t rem = round_up_gran(bytes, gran) / gran;
+  uint32_t calls = uint32_t(rem / 16);
+  rem %= 16;
+  calls += uint32_t(rem / 4);
+  rem %= 4;
+  calls += uint32_t(rem);
+  return calls;
+}
+
+}  // namespace
+
 WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptions& options) {
   const size_t n = m.steps.size();
   if (plan.keep.size() != m.objects.size()) return invalid("the plan has no placement for some object");
@@ -183,6 +208,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   }
 
   int64_t run_lent = 0, run_streamed = 0, run_prefetch = 0;
+  uint64_t prev_ws_mapped = 0;
+  const uint64_t gran = options.vmm_granule_bytes;
   for (size_t s = 0; s < n; ++s) {
     run_lent += lent[s];
     run_streamed += streamed[s];
@@ -195,12 +222,124 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     w.workspace_bytes = m.steps[s].workspace_bytes();
     if (w.workspace_bytes) item(int(s), -1, 0, Keep::lent, false, w.workspace_bytes);
     w.live_bytes = w.resident_bytes + w.lent_bytes + w.streamed_bytes + w.prefetch_bytes + w.workspace_bytes;
+    if (gran > 0) {
+      // Workspace delta remapping cost.
+      const uint64_t ws_mapped = round_up_gran(w.workspace_bytes, gran);
+      if (ws_mapped > prev_ws_mapped) {
+        w.vmm_map_calls += vmm_blocks_for(ws_mapped - prev_ws_mapped, gran);
+        w.vmm_access_calls += 1;
+      } else if (ws_mapped < prev_ws_mapped) {
+        w.vmm_unmap_calls += 1;
+      }
+      prev_ws_mapped = ws_mapped;
+      // Pulls issued before step 0 (on step 0) and pull_for_next on step s.
+      if (s == 0) {
+        for (const auto& p : r.pull_before_first) {
+          w.vmm_map_calls += vmm_blocks_for(p.bytes, gran);
+          w.vmm_access_calls += 1;
+        }
+      }
+      for (const auto& p : w.pull_for_next) {
+        w.vmm_map_calls += vmm_blocks_for(p.bytes, gran);
+        w.vmm_access_calls += 1;
+      }
+      w.vmm_unmap_calls += uint32_t(w.release.size());
+      w.vmm_overhead_ms = double(w.vmm_map_calls) * options.vmm_map_ms_per_call +
+                          double(w.vmm_unmap_calls) * options.vmm_unmap_ms_per_call +
+                          double(w.vmm_access_calls) * options.vmm_access_ms_per_call;
+      r.vmm_map_calls_total += w.vmm_map_calls;
+      r.vmm_unmap_calls_total += w.vmm_unmap_calls;
+      r.vmm_access_calls_total += w.vmm_access_calls;
+      r.vmm_overhead_total_ms += w.vmm_overhead_ms;
+    }
     if (w.live_bytes > r.peak_bytes || r.peak_step < 0) {
       r.peak_bytes = w.live_bytes;
       r.peak_step = int(s);
     }
   }
   return r;
+}
+
+FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
+                                       const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes) {
+  FlatResourcePlan out;
+  out.names.reserve(manifest.objects.size());
+  out.objects.reserve(manifest.objects.size());
+  for (const auto& o : manifest.objects) out.names.push_back(o.name);
+  for (size_t i = 0; i < manifest.objects.size(); ++i) {
+    const auto& o = manifest.objects[i];
+    flyx_res_object fo{};
+    fo.id = o.id;
+    fo.kind = int32_t(o.kind);
+    fo.owner_kind = int32_t(o.owner.kind);
+    fo.owner_index = o.owner.index;
+    fo.part = o.part;
+    fo.slices = o.slices;
+    fo.persistent = o.persistent ? 1 : 0;
+    fo.bytes = o.bytes;
+    fo.max_bytes = o.bytes;
+    fo.name = out.names[i].c_str();
+    out.objects.push_back(fo);
+  }
+  auto add_pieces = [&](const std::vector<Piece>& src, uint32_t* off, uint32_t* cnt) {
+    *off = uint32_t(out.pieces.size());
+    *cnt = uint32_t(src.size());
+    for (const auto& p : src) {
+      flyx_res_piece fp{};
+      fp.object = p.object;
+      fp.slice = p.slice;
+      fp.bytes = p.bytes;
+      fp.offset = 0;
+      out.pieces.push_back(fp);
+    }
+  };
+  for (const auto& p : walk_result.pull_before_first) {
+    flyx_res_piece fp{};
+    fp.object = p.object;
+    fp.slice = p.slice;
+    fp.bytes = p.bytes;
+    fp.offset = 0;
+    out.pull_before_first.push_back(fp);
+  }
+  uint64_t max_ws = max_workspace_bytes;
+  out.steps.reserve(manifest.steps.size());
+  for (size_t i = 0; i < manifest.steps.size(); ++i) {
+    const auto& st = manifest.steps[i];
+    flyx_res_step fs{};
+    fs.kind = int32_t(st.kind);
+    fs.visit = st.visit;
+    fs.physical_layer = st.physical_layer;
+    fs.chunk = st.chunk;
+    fs.slice = st.slice;
+    fs.rows = st.rows;
+    fs.workspace_bytes = st.workspace_bytes();
+    fs.workspace_carry_bytes = st.workspace_carry_bytes;
+    if (fs.workspace_bytes > max_ws) max_ws = fs.workspace_bytes;
+    if (i < walk_result.steps.size()) {
+      const auto& ws = walk_result.steps[i];
+      add_pieces(ws.pull_for_next, &fs.pull_offset, &fs.pull_count);
+      add_pieces(ws.write_back, &fs.write_back_offset, &fs.write_back_count);
+      add_pieces(ws.release, &fs.release_offset, &fs.release_count);
+    }
+    out.steps.push_back(fs);
+  }
+  out.header.struct_size = uint32_t(sizeof(flyx_resource_plan));
+  out.header.phase = req.phase == interfaces::ManifestPhase::decode ? 1u : 0u;
+  out.header.rows = req.rows;
+  out.header.pass_rows = req.pass_rows;
+  out.header.sub_rows = req.sub_rows;
+  out.header.order = req.order == interfaces::ManifestOrder::layer_by_layer ? 1 : 0;
+  out.header.peak_bytes = walk_result.peak_bytes;
+  out.header.max_workspace_bytes = max_ws;
+  out.header.objects = out.objects.empty() ? nullptr : out.objects.data();
+  out.header.n_objects = uint32_t(out.objects.size());
+  out.header.steps = out.steps.empty() ? nullptr : out.steps.data();
+  out.header.n_steps = uint32_t(out.steps.size());
+  out.header.pull_before_first = out.pull_before_first.empty() ? nullptr : out.pull_before_first.data();
+  out.header.n_pull_before_first = uint32_t(out.pull_before_first.size());
+  out.header.pieces = out.pieces.empty() ? nullptr : out.pieces.data();
+  out.header.n_pieces = uint32_t(out.pieces.size());
+  return out;
 }
 
 }  // namespace flyx::plan

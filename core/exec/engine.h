@@ -470,6 +470,9 @@ class Engine {
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
+  // ABI 100: publish the model's resource object table at load and step lists before each prefill pass.
+  void publish_load_resource_manifest();
+  void publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned);
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and

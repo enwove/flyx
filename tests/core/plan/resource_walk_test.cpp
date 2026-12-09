@@ -224,5 +224,27 @@ int main() {
   peak_detail_names_owners();
   workspace_is_the_largest_op_not_the_sum();
   invalid_manifests_are_refused();
+  {
+    ResourceManifest m = three_layers();
+    plan::WalkOptions o;
+    o.vmm_granule_bytes = 20;
+    o.vmm_map_ms_per_call = 0.01;
+    o.vmm_unmap_ms_per_call = 0.10;
+    o.vmm_access_ms_per_call = 0.02;
+    const auto r = plan::walk(m, plan::floor_plan(m), o);
+    check(r.valid, "floor_plan walk is valid");
+    check(r.vmm_map_calls_total > 0 && r.vmm_unmap_calls_total >= 3 && r.vmm_overhead_total_ms > 0.0,
+          "vmm mapping overhead is counted per step");
+    interfaces::ManifestRequest req;
+    req.rows = 128;
+    req.pass_rows = 128;
+    const auto flat = plan::flatten_resource_plan(m, r, req);
+    const flyx_resource_plan* cp = flat.c_plan();
+    check(cp->struct_size == sizeof(flyx_resource_plan), "flat resource plan struct_size matches");
+    check(cp->n_objects == m.objects.size(), "flat resource plan carries all objects");
+    check(cp->n_steps == m.steps.size(), "flat resource plan carries all steps");
+    check(cp->n_pull_before_first == r.pull_before_first.size(), "flat resource plan carries pull_before_first");
+    check(cp->peak_bytes == r.peak_bytes, "flat resource plan carries peak_bytes");
+  }
   return test::finish("resource_walk_test");
 }

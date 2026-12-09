@@ -55,6 +55,7 @@
 #include "core/plan/plan_trace.h"
 #include "core/plan/residency.h"
 #include "core/plan/residency_fitter.h"
+#include "core/plan/resource_walk.h"
 #include "core/plan/split_passes.h"
 #include "core/plan/time_source.h"
 #include "core/resources/core_ledger.h"
@@ -6459,6 +6460,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // pass a prompt in the context runs (the passes' rows, or the context's longest prompt where that is shorter:
   // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
   const double warm_t0 = os::now_ms();
+  publish_load_resource_manifest();
   if (opt_.warm_prefill && api_->warm_prefill_rows) {
     constexpr int kMostWarmPasses = 32;
     int32_t rows[kMostWarmPasses] = {};
@@ -13422,6 +13424,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         },
         /*debounce_ms=*/25);
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
+    publish_load_resource_manifest();
 
     // Block probes do not exercise embedding, the full prefill program, and
     // first-token sampling together. Use the regular calibration prompt on
@@ -13704,6 +13707,70 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   }
   layers->push_back({1, 0});  // head
   return true;
+}
+
+void Engine::publish_load_resource_manifest() {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return;
+  interfaces::ManifestRequest req;
+  req.phase = interfaces::ManifestPhase::prefill;
+  req.order = interfaces::ManifestOrder::pass_by_pass;
+  const int max_step_rows = std::min(std::max(opt_.max_ctx, 1), std::min(backend_max_prefill_rows(), 16384));
+  req.rows = max_step_rows;
+  req.pass_rows = max_step_rows;
+  req.sub_rows = 0;
+  req.context = std::max<int64_t>(opt_.max_ctx, 1);
+  req.speculation = (drafter_ != "none" && model_->drafters() > 0);
+  req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  req.kv_draft = (opt_.kv_method != "exact");
+  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  if (manifest.objects.empty()) return;
+  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest));
+  if (!wr.valid) return;
+  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0 && opt_.verbose) {
+    const char* err = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+    log::info("flyx: set_resource_plan (load): %s", err ? err : "");
+  }
+}
+
+void Engine::publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return;
+  interfaces::ManifestRequest req;
+  req.phase = interfaces::ManifestPhase::prefill;
+  req.rows = rows;
+  req.pass_rows = rows;
+  req.context = std::max<int64_t>(opt_.max_ctx, rows);
+  req.speculation = (drafter_ != "none" && model_->drafters() > 0);
+  req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  req.kv_draft = (opt_.kv_method != "exact");
+
+  interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
+  int sub_rows = 0;
+  if (planned) {
+    order = planned->order;
+    sub_rows = planned->sub_rows;
+  } else if (owns_forced_shape(s)) {
+    std::lock_guard<std::mutex> lock(borrow_mu_);
+    order = forced_.shape.order;
+    sub_rows = forced_.shape.sub_rows;
+  }
+  if (order == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && rows > sub_rows) {
+    req.order = interfaces::ManifestOrder::layer_by_layer;
+    req.sub_rows = sub_rows;
+  } else {
+    req.order = interfaces::ManifestOrder::pass_by_pass;
+    req.sub_rows = 0;
+  }
+
+  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  if (manifest.objects.empty()) return;
+  const plan::WalkResult wr = plan::walk(manifest, plan::floor_plan(manifest));
+  if (!wr.valid) return;
+  const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
+  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0 && opt_.verbose) {
+    const char* err = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+    log::info("flyx: set_resource_plan (prefill): %s", err ? err : "");
+  }
 }
 
 }  // namespace flyx

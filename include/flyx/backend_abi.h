@@ -93,7 +93,9 @@ extern "C" {
 /* ABI 94 merges the planner measurement hooks with ABI 93. ABI 93: exact whole-layer weight residency, directional move measurements, explicit prefill sub-pass width and a prefill workspace quote. */
 /* ABI 95 adds the reusable pinned expert budget and separates copied bytes from remapped backing. */
 /* ABI 96 exposes unbacked expert prefixes and measures donor remaps separately from backing changes. */
-#define FLYX_BACKEND_ABI_VERSION 96u
+/* ABI 100 (paged-inkling step 2; 98-99 reserved by planner phase 2 step 3): additive resource manifest and walk
+ * step-list structs plus optional flyx_backend_api::set_resource_plan so the backend executes from the manifest. */
+#define FLYX_BACKEND_ABI_VERSION 100u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2066,6 +2068,97 @@ typedef struct {
   char error[192];
 } flyx_startup_concurrent_ram_result;
 
+/* ABI 100: manifest-driven paged execution (flat C structs for the resource object table and walk step lists). */
+typedef enum {
+  FLYX_RES_OBJ_DENSE_WEIGHTS = 0,
+  FLYX_RES_OBJ_EXPERT_GROUP = 1,
+  FLYX_RES_OBJ_EMBED_WEIGHTS = 2,
+  FLYX_RES_OBJ_HEAD_WEIGHTS = 3,
+  FLYX_RES_OBJ_DRAFTER_WEIGHTS = 4,
+  FLYX_RES_OBJ_KV_EXACT = 5,
+  FLYX_RES_OBJ_KV_DRAFT = 6,
+  FLYX_RES_OBJ_RECURRENT_STATE = 7,
+  FLYX_RES_OBJ_ROW_RESULT = 8,
+  FLYX_RES_OBJ_FEATURE_TAP = 9,
+  FLYX_RES_OBJ_STAGING = 10,
+  FLYX_RES_OBJ_GRAPH = 11,
+  FLYX_RES_OBJ_WORKSPACE = 12
+} flyx_res_object_kind;
+
+typedef enum {
+  FLYX_RES_OWNER_MODEL = 0,
+  FLYX_RES_OWNER_LAYER = 1,
+  FLYX_RES_OWNER_VISIT = 2,
+  FLYX_RES_OWNER_REGION = 3,
+  FLYX_RES_OWNER_MOVER = 4
+} flyx_res_owner_kind;
+
+typedef enum {
+  FLYX_RES_STEP_LAYER = 0,
+  FLYX_RES_STEP_EMBED = 1,
+  FLYX_RES_STEP_HEAD = 2,
+  FLYX_RES_STEP_DRAFTER_CONTEXT = 3,
+  FLYX_RES_STEP_DRAFTER_ROUND = 4
+} flyx_res_step_kind;
+
+typedef struct {
+  int32_t id;
+  int32_t kind;        /* flyx_res_object_kind */
+  int32_t owner_kind;  /* flyx_res_owner_kind */
+  int32_t owner_index;
+  int32_t part;
+  int32_t slices;
+  int32_t persistent;
+  int32_t pad0;
+  uint64_t bytes;      /* logical bytes for this request */
+  uint64_t max_bytes;  /* max VA span reserved once across planner shapes */
+  const char* name;
+} flyx_res_object;
+
+typedef struct {
+  int32_t object;
+  int32_t slice;
+  uint64_t bytes;
+  uint64_t offset;
+} flyx_res_piece;
+
+typedef struct {
+  int32_t kind;  /* flyx_res_step_kind */
+  int32_t visit;
+  int32_t physical_layer;
+  int32_t chunk;
+  int32_t slice;
+  int32_t rows;
+  uint64_t workspace_bytes;
+  uint64_t workspace_carry_bytes;
+  uint32_t pull_offset, pull_count;
+  uint32_t write_back_offset, write_back_count;
+  uint32_t release_offset, release_count;
+} flyx_res_step;
+
+typedef struct {
+  uint32_t struct_size;
+  uint32_t phase;  /* 0 = prefill, 1 = decode */
+  int32_t rows;
+  int32_t pass_rows;
+  int32_t sub_rows;
+  int32_t order;   /* 0 = pass_by_pass, 1 = layer_by_layer */
+  uint64_t peak_bytes;
+  uint64_t max_workspace_bytes;
+  const flyx_res_object* objects;
+  uint32_t n_objects;
+  uint32_t pad0;
+  const flyx_res_step* steps;
+  uint32_t n_steps;
+  uint32_t pad1;
+  const flyx_res_piece* pull_before_first;
+  uint32_t n_pull_before_first;
+  uint32_t pad2;
+  const flyx_res_piece* pieces;
+  uint32_t n_pieces;
+  uint32_t pad3;
+} flyx_resource_plan;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2451,6 +2544,10 @@ typedef struct flyx_backend_api {
   /* Optional read-only limit on expert backing bytes that can become host-resident in one shrink.
    * Counts the pool already allocated, including mirrors of resident pages, before any new host allocation. */
   int (*expert_move_room)(flyx_bmodel* m, flyx_expert_move_room* room);
+  /* ABI 100: optional. Supply the model's resource object table and walk step lists (pull, write-back, release, and
+   * per-step workspace bytes) so the backend executes directly from the manifest without making placement decisions.
+   * plan == NULL clears the active step plan. Returns 0 on success, negative on error. */
+  int (*set_resource_plan)(flyx_bmodel* m, const flyx_resource_plan* plan);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
@@ -2534,6 +2631,12 @@ static inline int flyx_backend_has_prefill_workspace_budget(const flyx_backend_a
   return api && api->abi_version >= 90u &&
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, prefill_workspace_budget) + sizeof(api->prefill_workspace_budget)) &&
          api->prefill_workspace_budget;
+}
+
+static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
+  return api && api->abi_version >= 100u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_resource_plan) + sizeof(api->set_resource_plan)) &&
+         api->set_resource_plan != 0;
 }
 
 /* Query the optional extension, including the fixed host-only contract of the built-in CPU reference backend.

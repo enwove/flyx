@@ -11,6 +11,7 @@
 //   committing the accepted rows and rolling back inside the last rounds are
 //   both folds of a saved state, never a recompute of the prompt.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -2245,6 +2246,23 @@ static int expert_move_room(flyx_bmodel* m, flyx_expert_move_room* room) {
   return offload && offload->maps_experts() ? offload->mapped_experts().expert_move_room(room) : 1;
 }
 
+static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
+  if (!m) return fail("set_resource_plan: null model");
+  if (device_lost()) return fail_device_lost();
+  try {
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    if (!plan) {
+      if (m->paged) m->paged->load_plan(nullptr);
+      return 0;
+    }
+    if (!m->paged) m->paged.reset(new paged::PagedRuntime());
+    m->paged->load_plan(plan);
+    return 0;
+  } catch (const std::exception& e) {
+    return fail_exception(e, "set_resource_plan: ");
+  }
+}
+
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {
   if (!m || !cost) return fail("measure_layer_move: missing model or output");
   *cost = {};
@@ -2355,6 +2373,7 @@ const flyx_backend_api kApi = {
     expert_prefill_copy,
     startup_measure_clocked_stages,
     expert_move_room,
+    set_resource_plan,
 };
 
 }  // namespace flyx::cuda

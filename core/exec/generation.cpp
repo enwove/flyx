@@ -599,6 +599,7 @@ bool Generation::prefill(bool wait) {
   const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
   flyx_plan* active_pf_plan = use_request_prefill_plan ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
   if (!active_pf_plan) return fail("new planner prefill refused: no lowered prefill plan handle", false);
+  e_->publish_prefill_resource_plan(*s_, end - pos_, use_request_prefill_plan ? &step4_prefill_plan_ : nullptr);
   bool waited_for_pass = false;
   if (!multimodal) {
     ++shadow_passes_;

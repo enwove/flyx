@@ -16,9 +16,11 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
+#include "flyx/backend_abi.h"
 
 namespace flyx::plan {
 
@@ -31,6 +33,9 @@ struct WalkPlan {
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
 WalkPlan keep_everything(const interfaces::ResourceManifest& m, Keep how = Keep::resident);
+
+// Floor placement: every object streamed from host memory (pull before use, release after; write-back only changed).
+WalkPlan floor_plan(const interfaces::ResourceManifest& m);
 
 struct Piece {
   int object = 0;
@@ -58,6 +63,11 @@ struct StepWalk {
   std::vector<Piece> release;        // pieces that leave the card after this step
   std::vector<Piece> write_back;     // pieces of host-resident objects this step changed (D2H before release)
   std::vector<LiveItem> live;        // when WalkOptions::detail
+  // VMM mapping cost of this step's pulls, releases, and workspace delta (0 when WalkOptions::vmm_granule_bytes == 0).
+  uint32_t vmm_map_calls = 0;
+  uint32_t vmm_unmap_calls = 0;
+  uint32_t vmm_access_calls = 0;
+  double vmm_overhead_ms = 0.0;
 };
 
 // A streamed piece used at steps `from` and `to` with none between: hold it (live_steps steps of its bytes held)
@@ -71,6 +81,11 @@ struct ReuseGap {
 
 struct WalkOptions {
   bool detail = false;  // fill StepWalk::live
+  // Optional VMM call cost model (measured per-call times in ms, with 16x/4x/1x granule block composition).
+  uint64_t vmm_granule_bytes = 2ull << 20;
+  double vmm_map_ms_per_call = 0.0;
+  double vmm_unmap_ms_per_call = 0.0;
+  double vmm_access_ms_per_call = 0.0;
 };
 
 struct WalkResult {
@@ -81,10 +96,29 @@ struct WalkResult {
   uint64_t peak_bytes = 0;
   uint64_t resident_bytes = 0;  // objects resident for the whole walk
   uint64_t h2d_total = 0, d2h_total = 0, host_read_total = 0;
+  uint64_t vmm_map_calls_total = 0;
+  uint64_t vmm_unmap_calls_total = 0;
+  uint64_t vmm_access_calls_total = 0;
+  double vmm_overhead_total_ms = 0.0;
   bool valid = true;
   const char* error = nullptr;
 };
 
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
+
+// Owning flat C-ABI representation of a manifest + walk result for flyx_backend_api::set_resource_plan (ABI 100).
+struct FlatResourcePlan {
+  std::vector<std::string> names;
+  std::vector<flyx_res_object> objects;
+  std::vector<flyx_res_step> steps;
+  std::vector<flyx_res_piece> pull_before_first;
+  std::vector<flyx_res_piece> pieces;
+  flyx_resource_plan header{};
+
+  const flyx_resource_plan* c_plan() const { return &header; }
+};
+
+FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manifest, const WalkResult& walk_result,
+                                       const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0);
 
 }  // namespace flyx::plan
