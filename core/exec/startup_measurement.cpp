@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/startup_probe.h"
@@ -1931,6 +1932,23 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   report->branch_points = scopes.branch_points;
   const auto now_fn = ops.now_ms ? ops.now_ms : []() { return os::now_ms(); };
   const double start_ms = now_fn();
+  // Machine load over the measurement window, named in any refusal: a stage-sum mismatch under a loaded
+  // machine (concurrent builds/workers delaying event timing) is a different fact from a quiet-machine
+  // mismatch, and the refusal text must say which it was. Real clock/CPU counters, not the probe clock.
+  const double load_wall0_ms = os::now_ms();
+  const double load_cpu0_s = os::system_cpu_seconds();
+  const auto machine_load_text = [&]() -> std::string {
+    const double wall_s = (os::now_ms() - load_wall0_ms) / 1000.0;
+    const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+    double pct = 0.0;
+    if (wall_s > 0.001) {
+      pct = 100.0 * (os::system_cpu_seconds() - load_cpu0_s) / (wall_s * double(cores));
+      pct = std::clamp(pct, 0.0, 100.0);
+    }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "machine load ~%.0f%% cpu over %u cores during measurement", pct, cores);
+    return buf;
+  };
   const int repeats = std::max(3, opts.repeats);
   const double budget_ms = std::min(kMaxStartupBudgetMs, std::max(1.0, opts.budget_ms));
 
@@ -3067,14 +3085,22 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
   report->startup_measurement_ms = std::max(0.0, now_fn() - start_ms);
 
   if (!report->missing_scopes.empty()) {
-    report->ok = false;
-    std::string reason = "startup measurement refused: missing required scopes: ";
+    std::string reason = opts.scopes_optional ? "startup measurement incomplete (optional scopes): missing scopes: "
+                                              : "startup measurement refused: missing required scopes: ";
     for (size_t i = 0; i < report->missing_scopes.size(); ++i) {
       if (i) reason += "; ";
       reason += report->missing_scopes[i];
     }
+    reason += " (" + machine_load_text() + ")";
     report->refusal_reason = std::move(reason);
-    return false;
+    if (opts.scopes_optional) {
+      // Nothing in this run consumes the missing scopes (e.g. a hand plan drives placement): report and proceed.
+      // The sanity checks above stay strict for consumed scopes; an unused planner path must not block the load.
+      log::warn("flyx: %s", report->refusal_reason.c_str());
+    } else {
+      report->ok = false;
+      return false;
+    }
   }
 
   // Check if any required scope's logical series was completely invalidated by rule(a) contradictions.
@@ -3103,14 +3129,16 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
                                  std::to_string(int(target_batch)) + ", count=" +
                                  std::to_string(active_rows.size()) + ", row0=" +
                                  std::to_string(active_rows.empty() ? -1 : active_rows.front()) + ")";
-        return false;
+        if (!opts.scopes_optional) return false;
+        continue;
       }
       if (entry.depends_on_context && active_ctxs.size() < 2) {
         report->ok = false;
         const std::string lbl = format_kernel_scope(entry.scope);
         report->missing_scopes.push_back(lbl + " (<2 context points)");
         report->refusal_reason = "startup measurement refused: <2 context points in series: " + lbl;
-        return false;
+        if (!opts.scopes_optional) return false;
+        continue;
       }
       int verified_rows = 0;
       int vram_skipped_rows = 0;
@@ -3149,7 +3177,8 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
           }
           report->refusal_reason =
               "startup measurement refused: physical contradiction invalidated scope: " + b.missing;
-          return false;
+          if (!opts.scopes_optional) return false;
+          continue;
         }
         ++verified_rows;
       }
@@ -3175,12 +3204,25 @@ bool run_startup_measurement(const ScopesToMeasure& scopes, const StartupProbeOp
         report->refusal_reason = "startup measurement refused: <2 points remained after VRAM skips: " + lbl +
                                  " (batch=" + std::to_string(int(target_batch)) + ", rows=[" + rows_text +
                                  "], verified=" + std::to_string(verified_rows) + ", skipped rows [" + skipped_text + "])";
-        return false;
+        if (!opts.scopes_optional) return false;
       }
     }
   }
 
-  if (opts.persist_on_success && !opts.cache_dir.empty() && !cache_key.empty()) {
+  if (opts.scopes_optional && !report->missing_scopes.empty()) {
+    std::string reason = "startup measurement incomplete (optional scopes): missing scopes: ";
+    for (size_t i = 0; i < report->missing_scopes.size(); ++i) {
+      if (i) reason += "; ";
+      reason += report->missing_scopes[i];
+    }
+    reason += " (" + machine_load_text() + ")";
+    report->refusal_reason = std::move(reason);
+    log::warn("flyx: %s", report->refusal_reason.c_str());
+  }
+
+  // Never persist a partial table: an optional-scope run may legitimately miss scopes, and caching that
+  // partial table would poison later strict loads that reuse it.
+  if (opts.persist_on_success && report->missing_scopes.empty() && !opts.cache_dir.empty() && !cache_key.empty()) {
     const bool saved_shared =
         save_startup_measurements(opts.cache_dir, cache_key, *speed, report->event_overhead_ms);
     const bool saved_model =
