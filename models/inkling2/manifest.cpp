@@ -3,8 +3,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <string>
 
 namespace flyx::models::inkling2 {
@@ -24,6 +22,11 @@ using interfaces::StepUse;
 
 constexpr uint64_t kF32 = 4;
 constexpr int kRoundSlots = 3, kMaxRows = 16;  // FLYX_ROUND_SLOTS, FLYX_MAX_ROWS: the rows a ring keeps for rewinds
+// The backend session's rows_cap when its K/V ring is sized at seq allocation (alloc_state in
+// backends/cuda/runtime/state.cpp: sequence_prefill_width(plans, prefill_rows), falling back to 256 rows when no
+// plan is lowered yet — the state at the 32768-row bench load, where window layers measured sink 0, ring_pad 0,
+// ring 1280 for window 1024). Mirrored here so manifest slot offsets match KvRef::slot_of as allocated.
+constexpr int64_t kRingSessionRowsCap = 256;
 constexpr int kPrefillSplits = 8;              // split-K parts of a prompt pass's attention
 constexpr int kFlashStateExtra = 8;            // a flash row's softmax state: head_dim + 8 floats a head
 constexpr uint64_t kGraphBase = 128u << 10, kGraphKernelBytes = 3584;  // runtime/graphs.cpp's prices
@@ -198,7 +201,6 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
   std::vector<uint64_t> kv_row(size_t(V) + 0);
   std::vector<int64_t> kv_slots(size_t(V) + 0);
   std::vector<bool> kv_ring(size_t(V), false);  // window layer kept as a ring of slots (backend slot_of: p % slots)
-  const int rows_cap = lbl && req.sub_rows > 0 ? req.sub_rows : (req.pass_rows > 0 ? req.pass_rows : req.rows);
   for (int v = 0; v < V; ++v) {
     const VisitShape& s = L.visits[size_t(v)];
     const bool global = s.window == 0;
@@ -206,18 +208,16 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
     if (global) {
       kv_row[size_t(v)] = req.kv_fp8 ? 2 * kvd + 2 * u(s.n_kv) * kF32 : 2 * kvd * 2;  // K, V (+ per-head scales)
       kv_slots[size_t(v)] = kv_cap;
-    } else {  // a ring: the window and the rows one pass writes at once, in whole 64s
+    } else {  // a ring: the window plus the backend session rows cap its ring is sized with, in whole 64s
+              // (window_ring_slots in backends/cuda/runtime/window_ring.h, fed by the session rows_cap above —
+              // NOT this request's sub_rows/pass_rows: measured at the 32768 load, backend ring 1280 = round64(1024+256)
+              // while a sub_rows-fed span would claim 9216)
       kv_row[size_t(v)] = 2 * kvd * 2;
       const int64_t span = std::max<int64_t>(int64_t(kRoundSlots) * kMaxRows + std::max(req.round_rows, kMaxRows),
-                                             rows_cap);
+                                             kRingSessionRowsCap);
       const int64_t ring_slots = (s.window + span + 63) / 64 * 64;
       kv_slots[size_t(v)] = ring_slots < kv_cap ? ring_slots : kv_cap;
       kv_ring[size_t(v)] = ring_slots < kv_cap;  // else a slot a position (KvRef::slot_of with ring 0)
-      if (std::getenv("FLYX_PRINT_KV_RING")) {  // TEMP-VERIFY (Part B sink/ring_pad check): remove after checking
-        std::fprintf(stderr, "KV_RING manifest visit=%d window=%lld slots=%lld ring=%d span=%lld ring_slots=%lld kv_cap=%lld rows_cap=%lld context=%lld\n",
-                     v, (long long)s.window, (long long)kv_slots[size_t(v)], int(kv_ring[size_t(v)]), (long long)span,
-                     (long long)ring_slots, (long long)kv_cap, (long long)rows_cap, (long long)req.context);
-      }
     }
     const std::string at = " visit " + std::to_string(v) + " (L" + std::to_string(s.physical_layer) + ")";
     // A ring visit's step uses at most two slot intervals (its read range can wrap the ring), one per slice.
@@ -337,13 +337,29 @@ ResourceManifest build_manifest(const Layout& L, const interfaces::ManifestReque
         struct Interval {
           int64_t slot_begin, len, write_begin, write_len;  // positions, in slot space
         };
+        // Merge segments by slot_begin: a read range longer than the ring wraps it repeatedly, but in slot space
+        // it is still at most two intervals (from read_lo % slots, and from 0 after the first wrap) — the object
+        // has exactly those two slices. Repeated wraps land on the same slot interval and merge into it.
         std::vector<Interval> ivs;
         int64_t at = read_lo;
         while (at < pos_end) {
           const int64_t slot = at % slots;
           const int64_t len = std::min(pos_end - at, slots - slot);
           const int64_t wb = std::max(at, pos_begin), we = std::min(at + len, pos_end);
-          ivs.push_back({slot, len, wb > at ? wb % slots : slot, we > wb ? we - wb : 0});
+          const int64_t w_begin = wb > at ? wb % slots : slot;
+          const int64_t w_len = we > wb ? we - wb : 0;
+          bool merged = false;
+          for (auto& iv : ivs) {
+            if (iv.slot_begin != slot) continue;
+            iv.len = std::max(iv.len, len);
+            if (w_len > 0) {
+              if (iv.write_len == 0 || w_begin < iv.write_begin) iv.write_begin = w_begin;
+              iv.write_len = std::max(iv.write_len, w_begin + w_len - iv.write_begin);
+            }
+            merged = true;
+            break;
+          }
+          if (!merged) ivs.push_back({slot, len, w_begin, w_len});
           at += len;
         }
         for (size_t i = 0; i < ivs.size(); ++i) {
