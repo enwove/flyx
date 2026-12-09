@@ -860,6 +860,7 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
     return q;
   };
   carve_prefill(m, rows, &lm, &m->prefill_bufs, carve);
+  audit::row_extents(m->prefill_bufs, base, off);
   if (lm.sub_rows) {
     // The kernel a layer-major pass starts with, run once now: its module's lazy load took 1.5 s of the first
     // pass's host time on an RTX 5070 Ti (Linux, CUDA 13.0), the GPU idle.
@@ -892,6 +893,7 @@ constexpr int kSlabRows = 4096;
 // the header a pass needs zeroed is zeroed again then (prefill_dirty).  Else made anew: the old ones released first
 // (their room is the new ones'), throwing as the allocations do and leaving none.
 void make_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_layer_major = std::nullopt) {
+  const audit::Scope audit_scope("workspace", "prefill rows");
   const LayerMajor lm = layer_major_for_rows(m, rows, force_layer_major);
   const size_t total = prefill_set_bytes(m, rows, lm.sub_rows);
   if (m->prefill_slab) {
@@ -1286,6 +1288,7 @@ int ensure_prefill_rows(flyx_bmodel* m, int rows, std::optional<bool> force_laye
 // of them the buffers leave freed: no device memory a lend freed is taken again (LentPages).
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
   std::lock_guard<std::mutex> lock(m->prefill_mu);
+  const audit::Scope audit_scope("workspace", "loan prefill buffers");
   void* base = nullptr;
   size_t total = 0, held = 0;
   auto pieces = std::make_unique<DevicePieces>();
@@ -1311,6 +1314,7 @@ int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows) {
       off += (bytes + 255) / 256 * 256;
       return q;
     });
+    audit::row_extents(p->owned_prefill_bufs, base, off);
     CK(cudaDeviceSynchronize());
   } catch (const std::exception& e) {
     if (pieces)
@@ -3091,6 +3095,7 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
 }
 
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
+  const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
   // row buffers for rounds (m->wide_rows: up to FLYX_MAX_WIDE_ROWS for a wide lookup round); prefill uses the model's
   const int H = m->hidden, V = m->vocab, R = m->wide_rows;

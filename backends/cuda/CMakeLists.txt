@@ -126,7 +126,7 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/offload/cold_pool.cpp runtime/offload/cold_driver.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
   runtime/offload/hybrid_pool.cpp runtime/offload/hybrid_cache.cpp runtime/offload/ddr_envelope.cpp
   runtime/offload/cold_work_executor.cpp
-  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/tiers.cpp
+  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp runtime/startup_probe.cpp
   regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
 # The CPU path's ggml dots give their scalar form's bits only with their roundings as

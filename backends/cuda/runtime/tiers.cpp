@@ -204,6 +204,7 @@ void DevicePieces::release() {
   if (!va && handles.empty()) return;
   const Vmm& v = vmm();
   if (va) {
+    audit::release(reinterpret_cast<void*>(va));
     // Unlike cudaFree, cuMemUnmap does not synchronize pending GPU transfers or kernels; drain before unmapping so
     // in-flight work (e.g. asynchronous H2D copies into a weight arena) cannot fault the CUDA context.
     if (mapped) (void)cudaDeviceSynchronize();
@@ -331,11 +332,19 @@ void* DeviceArena::carve(size_t bytes) {
   }
 }
 
-void* device_pieces(size_t bytes, DevicePieces* out) {
+namespace {
+// The allocation audit's record of a range just mapped (alloc_audit.h).
+void* audited(void* p, size_t bytes, const char* api, const std::source_location& where) {
+  audit::alloc(p, bytes, api, where);
+  return p;
+}
+}  // namespace
+
+void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location& where) {
   const Vmm& v = vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;
   device_room(round_up(bytes, v.gran), floor_of(v));
-  return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
+  return audited(map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     create_pieces(v, total, &out->handles, "allocating device memory in pieces");
     const size_t piece = piece_of(v);
     for (size_t i = 0; out->mapped < total; ++i) {
@@ -344,7 +353,7 @@ void* device_pieces(size_t bytes, DevicePieces* out) {
                   "mapping device memory in pieces", total);
       out->mapped += n;
     }
-  });
+  }), bytes, "device_pieces", where);
 }
 
 void copy_expert_pages(const DevicePieces& a, size_t ai, const DevicePieces& b, size_t bi, uint8_t* scratch) {
@@ -400,12 +409,12 @@ void LentPages::free_kept() {
   for (auto h : out) v.release(CUmemGenericAllocationHandle(h));
 }
 
-void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent) {
+void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent, const std::source_location& where) {
   const Vmm& v = vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;
   const size_t total = round_up(bytes, v.gran), kept = std::min(lent->kept() * v.gran, total);
   if (kept < total) device_room(total - kept, floor_of(v));  // the room the kept pages do not give
-  return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
+  return audited(map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true;
     out->lent = lent;  // on any error below, the pages back to it (map_range's release)
     out->handles.reserve(total / v.gran);
@@ -424,7 +433,7 @@ void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent) {
                   "mapping a prefill loan's device page", v.gran);
       out->mapped += v.gran;
     }
-  });
+  }), bytes, "lent_pages_range", where);
 }
 
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out) {
@@ -770,8 +779,16 @@ void expert_page_check(int result, bool host, size_t bytes, const char* what) {
   piece_check(CUresult(result), what, bytes);
 }
 
-void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<const uint8_t> placement) {
-  return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
+void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<const uint8_t> placement,
+                   const std::source_location& where) {
+  // The device's part (a page the placement leaves in host memory takes no device memory), for the allocation audit.
+  size_t on_device = 0;
+  if (placement.empty()) {
+    on_device = std::min(resident, bytes);
+  } else {
+    for (const uint8_t d : placement) on_device += d ? vmm_granularity() : 0;
+  }
+  return audited(map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true; // each mapping occupies one granule
     out->handles.reserve(total / v.gran);
     if (resident) device_room(resident, floor_of(v));
@@ -790,7 +807,7 @@ void* expert_pages(size_t bytes, size_t resident, DevicePieces* out, std::span<c
       piece_check(v.map(va + offset, v.gran, 0, handle, 0), "mapping expert page", v.gran);
       out->mapped += v.gran;
     }
-  }, /*device_only=*/false);
+  }, /*device_only=*/false), on_device, "expert_pages", where);
 }
 
 namespace {
@@ -853,17 +870,17 @@ std::string expert_pages_refusal() {
   return g_expert_pages_refusal.empty() ? "the driver refused a host-backed page of experts" : g_expert_pages_refusal;
 }
 
-void* device_alias(size_t bytes, DevicePieces* out) {
+void* device_alias(size_t bytes, DevicePieces* out, const std::source_location& where) {
   const Vmm& v = vmm();
   if (!vmm_supported() || bytes == 0) return nullptr;
   device_room(v.gran, floor_of(v));
-  return map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
+  return audited(map_range(bytes, out, [&](const Vmm& v, CUdeviceptr va, size_t total) {
     out->granule_mappings = true;
     create_pieces(v, v.gran, &out->handles, "allocating device memory to alias");
     for (; out->mapped < total; out->mapped += v.gran)
       piece_check(v.map(va + out->mapped, v.gran, 0, CUmemGenericAllocationHandle(out->handles[0]), 0),
                   "mapping aliased device memory", total);
-  });
+  }), bytes, "device_alias", where);
 }
 
 VmmSlab::~VmmSlab() {
@@ -895,6 +912,7 @@ void prefill_vmm_free(flyx_bmodel* m) {
   if (!m) return;
   const Vmm& v = vmm();
   if (m->prefill_va && v.missing.empty() && m->prefill_slab) {
+    audit::release(reinterpret_cast<void*>(m->prefill_va));
     (void)cudaDeviceSynchronize();
     const size_t g = m->prefill_slab->gran;
     for (size_t o = 0; o < m->prefill_va_bytes; o += g) v.unmap(CUdeviceptr(m->prefill_va) + o, g);
@@ -915,7 +933,7 @@ std::atomic<int> g_prefill_zero_fault{0};  // prefill_zero_fault_for_test's erro
 
 void prefill_zero_fault_for_test(int error) { g_prefill_zero_fault.store(error, std::memory_order_relaxed); }
 
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve) {
+void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve, const std::source_location& where) {
   const Vmm& v = vmm();
   if (!v.missing.empty() || bytes == 0) return nullptr;
   const size_t total = round_up(bytes, v.gran);
@@ -967,6 +985,7 @@ void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size
   m->prefill_va_reserved = reserved;
   m->prefill_slab = std::move(slab);
   if (actual_bytes) *actual_bytes = total;
+  audit::alloc(reinterpret_cast<void*>(va), total, "prefill_slab", where);
   return reinterpret_cast<void*>(va);
 }
 
@@ -1069,6 +1088,7 @@ bool prefill_vmm_resize(flyx_bmodel* m, size_t bytes, size_t* fresh) {
   }
   slab->bytes = total;
   m->prefill_va_bytes = total;
+  audit::alloc(reinterpret_cast<void*>(m->prefill_va), total, "prefill_slab");
   return true;
 }
 

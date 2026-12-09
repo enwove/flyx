@@ -27,6 +27,7 @@
 #include <optional>
 #include <stdexcept>
 #include <set>
+#include <source_location>
 #include <span>
 #include <string>
 #include <thread>
@@ -39,6 +40,7 @@
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/runtime/draft_ring.h"
 #include "backends/cuda/runtime/bus_bill.h"
+#include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
@@ -67,7 +69,7 @@ void device_room(size_t bytes, size_t floor);
 // The most one allocation could take now that device_room with `floor` lets through: free memory less the floor on
 // Windows, the free memory elsewhere (the driver refuses past it).
 size_t device_spare(size_t floor);
-void* device_malloc(size_t bytes);
+void* device_malloc(size_t bytes, const std::source_location& where = std::source_location::current());
 // Stream and event creation wrappers: call the CUDA runtime directly in production, or the loader test's fault
 // injection hook when compiled with FLYX_TEST_DEVICE_ALLOC.
 cudaError_t create_stream_flags(cudaStream_t* out, unsigned flags);
@@ -223,6 +225,7 @@ enum class PageableKvMode { off, on, automatic };  // option pageable_kv=off|on|
 struct BackendOptions {
   KernelOptions kernels;  // the ones launches consult
   bool ddr_probe = false;
+  std::string alloc_audit;  // option alloc_audit=FILE: write every device allocation and the live set at each step to FILE
   int bus_bill = 0;  // measure one fixed-width round per this many decode launches
   // At a request's end, pin this many more of the session's checkpoint slots (the ones its next checkpoints take),
   // between requests, rather than at the next request's first checkpoints on its way to the first token (cudaHostAlloc
@@ -782,7 +785,8 @@ struct VmmSlab {
 };
 
 // reserve: the addresses to reserve for the slab and the wider ones it may become (at least `bytes`).
-void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0);
+void* prefill_vmm_alloc(flyx_bmodel* m, size_t bytes, size_t* actual_bytes, size_t reserve = 0,
+                        const std::source_location& where = std::source_location::current());
 void prefill_vmm_free(flyx_bmodel* m);
 // Testing: the next prefill_vmm_alloc's zeroing of its fresh slab fails with `error` (a cudaError_t) instead of
 // reaching the device; 0 disarms.
@@ -837,12 +841,13 @@ struct DevicePieces {
 // takes none of its operations, for the caller's device_malloc.  Throws OutOfDeviceMemory where they do not fit
 // (device_room, pieces_floor) or the driver refuses a piece.  device_alias: the same range over one piece of physical
 // memory.
-void* device_pieces(size_t bytes, DevicePieces* out);
-void* device_alias(size_t bytes, DevicePieces* out);
-void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<const uint8_t> placement = {});
+void* device_pieces(size_t bytes, DevicePieces* out, const std::source_location& where = std::source_location::current());
+void* device_alias(size_t bytes, DevicePieces* out, const std::source_location& where = std::source_location::current());
+void* expert_pages(size_t total, size_t resident, DevicePieces* out, std::span<const uint8_t> placement = {},
+                   const std::source_location& where = std::source_location::current());
 // `bytes` of device memory a granule a page, the pages `lent` keeps first, new ones for the rest (device_room's for
 // them); its release gives them back to `lent` while it keeps pages.  Null as device_pieces; throws as it does.
-void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent);
+void* lent_pages_range(size_t bytes, DevicePieces* out, LentPages* lent, const std::source_location& where = std::source_location::current());
 // A contiguous view of existing granule handles. The mappings borrow their backing.
 void* expert_page_view(const std::vector<unsigned long long>& handles, DevicePieces* out);
 cudaError_t movable_weight_copy_done(cudaStream_t stream);
@@ -1204,7 +1209,7 @@ struct flyx_bmodel : ModelAllocations {
     if (vision_disk_stage) cudaFreeHost(vision_disk_stage);
   }
   template <class T>
-  T* alloc(size_t n) {
+  T* alloc(size_t n, const std::source_location& where = std::source_location::current()) {
     const size_t amount = flyx::cuda::size_mul(n, sizeof(T));
     if (packing && amount) {
       const size_t before = arena.pieces.mapped;
@@ -1218,11 +1223,12 @@ struct flyx_bmodel : ModelAllocations {
       bytes = flyx::cuda::size_add(bytes, arena.pieces.mapped - before);
       if (p) {
         carved.emplace(p, amount);
+        flyx::cuda::audit::alloc(p, amount, "carve", where);
         return static_cast<T*>(p);
       }
     }
     const size_t total = flyx::cuda::size_add(bytes, amount);
-    void* p = flyx::cuda::device_malloc(amount);
+    void* p = flyx::cuda::device_malloc(amount, where);
     try {
       allocs.emplace(p, amount);
     } catch (...) {
@@ -2049,7 +2055,7 @@ struct flyx_seq {
     return static_cast<T*>(p);
   }
   template <class T>
-  T* alloc(size_t n) {
+  T* alloc(size_t n, const std::source_location& where = std::source_location::current()) {
     const size_t bytes = flyx::cuda::size_mul(n, sizeof(T));
     const size_t aligned = flyx::cuda::checkpoint_align(bytes);
     if (dry) {
@@ -2061,10 +2067,11 @@ struct flyx_seq {
     if (dev_arena && aligned <= dev_arena_cap - dev_arena_off) {
       unsigned char* p = dev_arena + dev_arena_off;
       dev_arena_off += aligned;
+      flyx::cuda::audit::extent(p, aligned, "session arena", where);
       return reinterpret_cast<T*>(p);  // zeroed once with the arena on st
     }
     allocs.reserve(allocs.size() + 1);
-    void* p = flyx::cuda::device_malloc(bytes);
+    void* p = flyx::cuda::device_malloc(bytes, where);
     allocs.push_back(p);
     CK(cudaMemsetAsync(p, 0, bytes, st));  // through the session's stream (runner.cpp: set_params)
     return static_cast<T*>(p);

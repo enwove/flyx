@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/weight_pages.h"
+#include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 
 #include <cuda.h>
@@ -112,6 +113,7 @@ void WeightSwapTiming::report(size_t slots) const {
 }
 
 WeightPages::~WeightPages() {
+  audit::dynamic_drop(this);
   if (!object_) return;
   const auto& api = driver();
   for (const auto& chunk : chunks_) {
@@ -147,6 +149,11 @@ void WeightPages::bind(std::span<const Placement> placement, bool map_host_for_u
   }
   object_ = reserve(bytes_);
   host_ = reserve(bytes_);
+  audit::dynamic(this, "weight_pages", [this] {  // the chunks on the device now (they move while the model serves)
+    size_t on_device = 0;
+    for (const auto& chunk : chunks_) on_device += chunk.device ? chunk.bytes : 0;
+    return on_device;
+  });
   for (size_t i = 0; i < chunks_.size(); ++i) {
     auto& chunk = chunks_[i];
     if (placement[i].resident) {

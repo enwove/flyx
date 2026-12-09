@@ -175,7 +175,7 @@ size_t device_spare(size_t floor) {
 #endif
 }
 
-void* device_malloc(size_t bytes) {
+void* device_malloc(size_t bytes, const std::source_location& where) {
   device_room(bytes, kPagedFloor);
   char m[240];
   // The driver refuses elsewhere; on Windows it may too (another program between device_room and the allocation).
@@ -191,6 +191,7 @@ void* device_malloc(size_t bytes) {
     throw OutOfDeviceMemory(m);
   }
   CK(e);
+  audit::alloc(p, bytes, "cudaMalloc", where);
   return p;
 }
 
@@ -498,6 +499,14 @@ OptionSpec share_opt(const char* name, int BackendOptions::*field) {
 const std::vector<OptionSpec>& option_specs() {
   static const std::vector<OptionSpec> specs = {
       flag_opt("ddr_probe", &BackendOptions::ddr_probe),
+      {"alloc_audit",
+       [](const std::string&, const std::string& val, BackendOptions* o, std::string*) {
+         o->alloc_audit = val;
+         return true;
+       },
+       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
+         return o.alloc_audit == def.alloc_audit ? std::string{} : "alloc_audit=" + o.alloc_audit;
+       }},
       whole_opt("bus_bill", &BackendOptions::bus_bill),
       whole_opt("checkpoint_ahead", &BackendOptions::checkpoint_ahead),
       whole_opt("strata_warm", &BackendOptions::strata_warm),
@@ -1427,6 +1436,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         resolved.draft_weights = interfaces::DraftWeightsMode::kAuto;
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
+    audit::start(resolved.alloc_audit.c_str());
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
     if (!read_weight_residency_options(exact, &resolved)) return fail("invalid exact layer residency");
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.

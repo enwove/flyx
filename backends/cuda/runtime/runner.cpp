@@ -2192,6 +2192,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     RoundPass r = round_pass(p, s, g, shared, !device_stops);
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
+    flyx::cuda::audit::step("round", 0, ps.rows);
     int row_class = ps.rows >= kHybridTakeWideRows;
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
     // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.

@@ -423,6 +423,19 @@ bool fused_dspark_draft(const flyx_bmodel*, const Block& blk) {
 
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);
 
+namespace {
+// The allocation audit's name for the step a node starts (alloc_audit.h).
+const char* audit_step_kind(const flyx_node& n, const Block* b) {
+  if (n.kind == FLYX_NODE_RES_MIX) return "head";  // the final bank mix starts the head's step (every sub-pass's)
+  if (n.kind != FLYX_NODE_RUN || !b) return nullptr;
+  if (std::holds_alternative<RelAttnBlock>(*b)) return "attn";
+  if (std::holds_alternative<MoeBlock>(*b)) return "moe";
+  if (std::holds_alternative<EmbedBlock>(*b)) return "embed";
+  if (std::holds_alternative<HeadBlock>(*b)) return "headrun";  // the last row's logits: inside the head's step
+  return nullptr;
+}
+}  // namespace
+
 // RegionImpl (backend.h) lists an implementation; the table below is what resolve() picks from.
 const RegionImpl kGeneric = {0, "generic", 1 << 30, nullptr, run_node};
 const RegionImpl kOverrides[] = {
@@ -587,6 +600,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
       continue;
     }
+    if (audit::on())
+      if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, ps.rows);
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
@@ -820,6 +835,8 @@ void forward_layer_major(const Pass& ps) {
         at(j);
         Pass& cur = sub[size_t(j)];
         if (!takes_pending) flush_pending_post_conv(cur, true);
+        if (audit::on())
+          if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
         ps.p->impl[i]->fn(cur, nd, blk);
         if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
       }

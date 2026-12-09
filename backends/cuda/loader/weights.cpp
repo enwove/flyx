@@ -535,6 +535,7 @@ void WeightLoader::forget_read() {
 const flyx_tensor_view* WeightLoader::t(int w) const {
   if (w < 0 || w >= n_weights_ || !weights_[w].t) throw std::runtime_error("weight " + std::to_string(w) + " missing");
   asked_[size_t(w)] = true;
+  if (audit::on()) audit::weight(weights_[w].t->name);  // the allocations that follow are this weight's
   if (!noted_[size_t(w)]) {
     noted_[size_t(w)] = true;
     read_.push_back(w);

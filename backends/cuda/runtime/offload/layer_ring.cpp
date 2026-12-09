@@ -508,6 +508,15 @@ void LayerRing::place_bands(flyx_bmodel* m) {
     if (!resident && !cached)
       throw OutOfHostMemory("the paged dense weight backing needs " + std::to_string(capacity) + " pinned bytes");
     const WeightPages::Placement placement{capacity, resident, cached, true};
+    if (audit::on()) {  // names the band by the dense layer of its first user, for the allocation audit
+      for (size_t layer = 0; layer < weight_layers_.size(); ++layer) {
+        const auto& blocks = weight_layers_[layer].blocks;
+        if (std::find(blocks.begin(), blocks.end(), users.front()) != blocks.end()) {
+          audit::weight("blk." + std::to_string(layer) + ".dense_band");
+          break;
+        }
+      }
+    }
     band.pages.bind(std::span<const WeightPages::Placement>(&placement, 1), false);
     if (cached) {
       m->host_bytes += capacity;
@@ -551,6 +560,7 @@ void LayerRing::place_bands(flyx_bmodel* m) {
 }
 
 std::array<uint8_t*, 2> LayerRing::Buffers::allocate(const std::array<size_t, 2>& capacity) {
+  const audit::Scope audit_scope("staging", "layer ring");
   std::array<uint8_t*, 2> pointers{};
   for (size_t i = 0; i < capacity.size(); ++i) {
     if (!capacity[i]) continue;

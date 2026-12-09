@@ -103,6 +103,7 @@ void MappedExpertPair::PromptPlane::upload(cudaStream_t stream) const {
 }
 
 void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_t, 3>& slots) {
+  const audit::Scope audit_scope("staging", "expert prompt slots");
   std::array<uint8_t*, 3> backing{};
   for (size_t i = 0; i < slots.size(); ++i) {
     backing[i] = static_cast<uint8_t*>(expert_pages(slots[i], slots[i], &prefill_backing_[i]));
