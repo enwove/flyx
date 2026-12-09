@@ -31,6 +31,7 @@ enum class Keep : uint8_t { resident, streamed, lent, host_read };
 struct WalkPlan {
   std::vector<Keep> keep;                      // per object id
   std::vector<uint8_t> hold_between_uses;      // per object id (empty: release between runs)
+  int pull_ahead = 1;                          // how many steps ahead to issue H2D pulls (>= 1)
 };
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
@@ -112,6 +113,7 @@ struct WalkResult {
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;
+  uint64_t host_bytes_needed = 0;  // total host-backed bytes required by streamed/host_read objects in this walk
   uint64_t resident_bytes = 0;  // objects resident for the whole walk
   uint64_t h2d_total = 0, d2h_total = 0, host_read_total = 0;
   uint64_t vmm_map_calls_total = 0;

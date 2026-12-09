@@ -75,6 +75,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   if (plan.keep.size() != m.objects.size()) return invalid("the plan has no placement for some object");
   if (!plan.hold_between_uses.empty() && plan.hold_between_uses.size() != m.objects.size())
     return invalid("hold_between_uses does not match the objects");
+  if (plan.pull_ahead < 1) return invalid("pull_ahead must be at least 1");
   if (options.vmm.has_value() && !options.vmm->valid())
     return invalid("VMM cost model requires positive granule_bytes and per-granule timings");
 
@@ -172,12 +173,16 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     r.steps[size_t(step)].live.push_back(li);
   };
 
-  // resident objects: whole, always
-  for (const ResourceObject& o : m.objects)
+  // resident objects: whole, always; host_bytes_needed tracks objects requiring host backing
+  std::vector<uint8_t> needs_host(m.objects.size(), 0);
+  for (const ResourceObject& o : m.objects) {
     if (plan.keep[size_t(o.id)] == Keep::resident) {
       r.resident_bytes += o.bytes;
       for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, o.bytes);
+    } else if (plan.keep[size_t(o.id)] == Keep::host_read) {
+      needs_host[size_t(o.id)] = 1;
     }
+  }
 
   for (const auto& [key, uses] : pieces) {
     const ResourceObject& o = m.objects[size_t(key.first)];
@@ -271,16 +276,20 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       add(streamed, run.a, run.b, bytes);
       for (int s = run.a; s <= run.b; ++s) item(s, key.first, key.second, Keep::streamed, false, bytes);
       if (run_pulls[k]) {
+        needs_host[size_t(key.first)] = 1;
         r.steps[size_t(run.a)].h2d_before += bytes;
         r.h2d_total += bytes;
-        if (run.a == 0) {
+        const int pull_step = run.a - plan.pull_ahead;
+        if (pull_step < 0) {
           r.pull_before_first.push_back({key.first, key.second, bytes, off});
+          if (run.a > 0) {
+            add(prefetch, 0, run.a - 1, bytes);
+            for (int ps = 0; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, bytes);
+          }
         } else {
-          r.steps[size_t(run.a) - 1].pull_for_next.push_back({key.first, key.second, bytes, off});
-        }
-        if (run.a > 0) {  // beside the step before it: the pulled copy lands there while that step computes
-          add(prefetch, run.a - 1, run.a - 1, bytes);
-          item(run.a - 1, key.first, key.second, Keep::streamed, true, bytes);
+          r.steps[size_t(pull_step)].pull_for_next.push_back({key.first, key.second, bytes, off});
+          add(prefetch, pull_step, run.a - 1, bytes);
+          for (int ps = pull_step; ps < run.a; ++ps) item(ps, key.first, key.second, Keep::streamed, true, bytes);
         }
       } else {
         // Write-only piece: mapped on device at run.a without H2D.
@@ -289,6 +298,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       r.steps[size_t(run.b)].release.push_back({key.first, key.second, bytes, off});
       const bool later = k + 1 < runs.size();
       if (run_writes[k] && (o.persistent || later)) {
+        needs_host[size_t(key.first)] = 1;
         r.steps[size_t(run.b)].d2h_after += run_w_bytes[k];
         r.d2h_total += run_w_bytes[k];
         r.steps[size_t(run.b)].write_back.push_back({key.first, key.second, run_w_bytes[k], run_w_begin[k]});
@@ -307,6 +317,10 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       g.repull_d2h = uses[i].has_write ? uses[i].write_bytes() : 0;
       r.gaps.push_back(g);
     }
+  }
+
+  for (const ResourceObject& o : m.objects) {
+    if (needs_host[size_t(o.id)]) r.host_bytes_needed += o.bytes;
   }
 
   // Exact per-granule VMM state tracking matching ObjectTable + PagePool (uniform 1-granule handles).

@@ -1,0 +1,19 @@
+{
+  "name": "inkling_32k_sub8192_floor",
+  "description": "Forced 32768 x 1 layer-by-layer sub-batch 8192 floor placement (every host-backed object streamed, 1 step pull-ahead).",
+  "shape": {
+    "width": 32768,
+    "order": "layer_by_layer",
+    "sub_rows": 8192
+  },
+  "pull_ahead": 1,
+  "default": "streamed",
+  "dense": {
+    "default": "streamed",
+    "resident_layers": []
+  },
+  "experts": {
+    "default": "streamed",
+    "resident_groups": {}
+  }
+}

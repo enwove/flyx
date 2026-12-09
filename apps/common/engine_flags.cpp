@@ -191,6 +191,8 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
       std::fprintf(stderr, "error: cannot read %s\n", path.c_str()), std::exit(2);
   } else if (a == "--plan-trace") {
     eo->plan_trace_path = value();
+  } else if (a == "--resource-plan") {
+    eo->resource_plan_path = value();
   } else {
     return false;
   }
@@ -298,7 +300,9 @@ std::string engine_flags_help(int ctx) {
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n"
           "  --plan-trace F       JSONL plan trace file for planner decisions (startup, prices built, decode_layout,\n"
-          "                       load admission, opened placement, and per-unit picks); off by default (zero overhead)\n";
+          "                       load admission, opened placement, and per-unit picks); off by default (zero overhead)\n"
+          "  --resource-plan F    hand-written JSON resource plan (shape, per-layer dense/expert residency, pull-ahead)\n"
+          "                       validated against the manifest and VRAM/pinned budgets; default is floor placement\n";
 }
 
 }  // namespace flyx::apps
