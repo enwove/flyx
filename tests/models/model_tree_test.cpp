@@ -227,9 +227,11 @@ void test_typed_ports_and_valid_bytes() {
             sink_spans[1].bytes == 106ull * sink_kv.row_bytes(req),
         "ring span starts after sink + ring_pad = slot 6 and covers 106 positions [4, 110)");
 
-  // RecurrentState (ShortConv): (conv - 1) frames, NOT conv frames (state.cpp:3460, 2651)
+  // RecurrentState (ShortConv): the backend window is FLYX_ROUND_SLOTS rounds of (conv - 1) frames
+  // (ShortConvBuf::win, state.cpp), and paged binding requires the object to hold exactly that.
   RecurrentState sc{2 * 1024 + 2 * 2304, 4, FLYX_DT_F32};
-  check(sc.capacity_bytes(req) == 3ull * 6656 * 4, "ShortConv state = (conv - 1) * channels * 4 = 79,872 B");
+  check(sc.capacity_bytes(req) == 3ull * 3 * 6656 * 4,
+        "ShortConv state = FLYX_ROUND_SLOTS * (conv - 1) * channels * 4 = 239,616 B");
 
   // Probabilities
   Probabilities prob{200058, FLYX_DT_F32};
@@ -405,7 +407,7 @@ void test_subtree_placement_and_host_compute() {
   check(wr.valid, "walk() accepts host_compute split manifest");
   check(wr.h2d_total == 0 && wr.host_read_total == 0,
         "walk() pulls 0 bytes and bills 0 GPU PCIe host_read bytes for host_compute cold experts");
-  check(wr.host_bytes_needed == 5ull * 12000, "walk() still accounts for host RAM of the 5x12 host_compute experts");
+  check(wr.host_bytes_ever_needed == 5ull * 12000, "walk() still accounts for host RAM of the 5x12 host_compute experts");
 }
 
 // Structured diff summary between manifest.cpp (ref) and tree Mode A (got).
@@ -414,6 +416,7 @@ struct RegressionSummary {
   int ref_steps = 0, got_steps = 0;
   int pending_objs_removed = 0;
   int shortconv_diffs = 0;
+  int kv_split_diffs = 0;
   int kv_ring_overlap_fixes = 0;
   int workspace_diffs = 0;
   int unexpected_diffs = 0;
@@ -435,7 +438,9 @@ RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const
   for (const auto& [name, ro] : ref_by_name) {
     const auto it = got_by_name.find(name);
     if (it == got_by_name.end()) {
-      if (prefill && name.find("pending rows of visit") == 0) {
+      if (got_by_name.count(name + " K") && got_by_name.count(name + " V")) {
+        ++s.kv_split_diffs;  // class-2 split planes: one legacy combined K/V object becomes K and V objects
+      } else if (prefill && name.find("pending rows of visit") == 0) {
         ++s.pending_objs_removed;
       } else {
         ++s.unexpected_diffs;
@@ -464,8 +469,12 @@ RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const
   }
   for (const auto& [name, go] : got_by_name) {
     if (ref_by_name.find(name) == ref_by_name.end()) {
-      ++s.unexpected_diffs;
-      s.notes.push_back(label + " EXTRA object in tree: " + name);
+      const bool split_plane = (name.ends_with(" K") || name.ends_with(" V")) &&
+                               ref_by_name.count(name.substr(0, name.size() - 2));
+      if (!split_plane) {
+        ++s.unexpected_diffs;
+        s.notes.push_back(label + " EXTRA object in tree: " + name);
+      }
     }
   }
 
@@ -492,7 +501,12 @@ RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const
     // conv-1, KV ring double-count overlap, embed vocab_padded row stride).
     std::map<std::string, std::vector<StepUse>> ru, gu;
     for (const auto& u : rs.uses) ru[ref.objects[size_t(u.object)].name].push_back(u);
-    for (const auto& u : gs.uses) gu[got.objects[size_t(u.object)].name].push_back(u);
+    for (const auto& u : gs.uses) {
+      std::string nm = got.objects[size_t(u.object)].name;
+      if ((nm.ends_with(" K") || nm.ends_with(" V")) && ref_by_name.count(nm.substr(0, nm.size() - 2)))
+        nm = nm.substr(0, nm.size() - 2);  // fold split planes onto the legacy combined name (K/V branch below)
+      gu[nm].push_back(u);
+    }
 
     for (const auto& [oname, rlist] : ru) {
       const auto it = gu.find(oname);
@@ -703,9 +717,9 @@ void print_walk_report(const char* tag, const ResourceManifest& m, const plan::W
   std::printf("  objects=%zu steps=%zu peak=%llu B (%.2f MiB) at step %d ('%s')\n", m.objects.size(), m.steps.size(),
               (unsigned long long)wr.peak_bytes, double(wr.peak_bytes) / double(1ull << 20), wr.peak_step,
               wr.peak_step >= 0 ? m.steps[size_t(wr.peak_step)].name.c_str() : "-");
-  std::printf("  h2d_total=%.2f MiB  d2h_total=%.2f MiB  host_read_total=%.2f MiB  host_bytes_needed=%.2f MiB\n",
+  std::printf("  h2d_total=%.2f MiB  d2h_total=%.2f MiB  host_read_total=%.2f MiB  host_bytes_ever_needed=%.2f MiB\n",
               double(wr.h2d_total) / double(1ull << 20), double(wr.d2h_total) / double(1ull << 20),
-              double(wr.host_read_total) / double(1ull << 20), double(wr.host_bytes_needed) / double(1ull << 20));
+              double(wr.host_read_total) / double(1ull << 20), double(wr.host_bytes_ever_needed) / double(1ull << 20));
   if (wr.peak_step >= 0) {
     const auto& w = wr.steps[size_t(wr.peak_step)];
     std::printf("  peak breakdown: resident=%.2f lent=%.2f streamed=%.2f prefetch=%.2f workspace=%.2f MiB\n",
