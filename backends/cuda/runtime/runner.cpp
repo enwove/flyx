@@ -2561,9 +2561,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       return fail("launch_batch: tree, adaptive, and relaxed rounds run alone");
     rows += plans[i]->width + 1;
   }
-  // (a stack of relative-position attention that shares the round: its SharedStack::shares held the rows to its
-  // tables')
-  if (rows > (m->batch->seq_dev ? m->batch->seq_rows : FLYX_MAX_ROWS))
+  // (flyx_bmodel::batch_rows, the ABI's batch_rows: a stack of relative-position attention that shares the round
+  // has tables of that many rows, BatchRounds::seq_rows, and its SharedStack::shares held the rows to them)
+  if (rows > m->batch_rows)
     return fail("launch_batch: more rows than a round of several sequences takes");
   // Canonicalize sequence order by pointer so equivalent batches share one cached graph regardless of caller order.
   int ord[FLYX_MAX_ROWS];
