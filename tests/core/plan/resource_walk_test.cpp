@@ -3,7 +3,6 @@
 // pull, release and write-back lists, the peak step, and the gaps between uses.
 #include <vector>
 
-#include "core/plan/resource_plan_file.h"
 #include "core/plan/resource_walk.h"
 #include "tests/common/check.h"
 
@@ -132,10 +131,16 @@ void lent_rows_live_between_producer_and_last_reader() {
 void persistent_kv_is_written_back() {
   ResourceManifest m;
   const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1000, 1, true);
+  // read [0,600), writes [0,200) (write_offset 0): the first write is at 0, so nothing of the read union was
+  // host-valid before the run — it is allocated whole, and only the written pages are written back.
   StepUse u{kv, 0, 600, Access::read_write, 200};
   m.steps.push_back(step("s0", 0, {u}));
   const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
-  check(r.steps[0].h2d_before == 600, "the pages the step reads are pulled");
+  check(r.steps[0].h2d_before == 0 && r.h2d_total == 0,
+        "a read-after-write run pulls nothing it writes itself from byte 0");
+  check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 600 &&
+            r.steps[0].allocate[0].offset == 0,
+        "the whole read union is allocated at the run's first step");
   check(r.steps[0].d2h_after == 200, "the pages it wrote are written back: persistent, even with no later use");
 }
 
@@ -200,6 +205,115 @@ void workspace_is_the_largest_op_not_the_sum() {
   check(s.workspace_bytes() == 105, "carry plus the largest op");
 }
 
+// Read-after-write pieces (F-01 residue): a run pulls only what was host-valid before it started and
+// allocates the rest of its read union at its first step.  Growing KV / ShortConv state is produced during
+// the run, so asking the host for the whole union would ask for rows that do not exist there yet.
+
+// Layer-by-layer KV over 4 slices of one visit: reads grow [0,seen), writes append each slice's tail.
+void read_after_write_kv_layer_by_layer_slices() {
+  ResourceManifest m;
+  const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 4000, 1, true);
+  for (int slice = 0; slice < 4; ++slice) {
+    const uint64_t seen = uint64_t(slice + 1) * 1000;  // 10 bytes/row x 100 rows a slice
+    StepUse u{kv, 0, seen, Access::read_write, 1000, 0, 0, seen - 1000};
+    m.steps.push_back(step("slice", 0, {u}));
+  }
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  check(r.valid, "the 4-slice KV walk is valid");
+  check(r.h2d_total == 0 && r.pull_before_first.empty(),
+        "fresh KV over 4 slices: nothing is pulled, every slice's rows are produced during the run");
+  bool no_pulls_in_steps = true;
+  for (const auto& st : r.steps) no_pulls_in_steps &= st.pull_for_next.empty() && st.h2d_before == 0;
+  check(no_pulls_in_steps, "no step pulls KV");
+  check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 4000 &&
+            r.steps[0].allocate[0].offset == 0,
+        "the run's whole union [0,4000) is allocated at its first step");
+  check(r.steps[1].allocate.empty() && r.steps[2].allocate.empty() && r.steps[3].allocate.empty(),
+        "later slices allocate nothing (already mapped by the run)");
+  check(r.steps[3].release.size() == 1 && r.steps[3].release[0].bytes == 4000,
+        "the run releases the union once, after its last slice");
+  check(r.steps[3].write_back.size() == 1 && r.steps[3].write_back[0].bytes == 4000 &&
+            r.steps[3].d2h_after == 4000,
+        "persistent KV is written back whole after the run");
+  check(r.steps[0].live_bytes == 4000 && r.steps[3].live_bytes == 4000,
+        "the run's union is live throughout its steps");
+}
+
+// The owner's 32768-row single-step visit (no sub-batching): attention reads the KV it writes in the same step.
+void read_after_write_kv_single_step_32768() {
+  ResourceManifest m;
+  constexpr uint64_t kBytes = 32768 * 8;  // 32768 rows at 8 bytes a row, one visit, one step
+  const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, kBytes, 1, true);
+  StepUse u{kv, 0, kBytes, Access::read_write, kBytes, 0, 0, 0};
+  m.steps.push_back(step("visit", 0, {u}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  check(r.valid && r.h2d_total == 0 && r.pull_before_first.empty(),
+        "one 32768-row step: the KV it reads is the KV it writes, so nothing is pulled");
+  check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == kBytes &&
+            r.steps[0].allocate[0].offset == 0,
+        "the full 32768-row KV range is allocated at the step");
+}
+
+// A second prefill pass with existing context: the earlier prefix is pulled, the new tail allocated.  Both as
+// one run starting mid-context, and as two chunks of one manifest separated by a gap.
+void read_after_write_kv_existing_context() {
+  {
+    ResourceManifest m;
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1500, 1, true);
+    StepUse u{kv, 0, 1500, Access::read_write, 500, 0, 0, 1000};  // context 1000, then 500 new rows
+    m.steps.push_back(step("second pass", 0, {u}));
+    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+    check(r.pull_before_first.size() == 1 && r.pull_before_first[0].bytes == 1000 &&
+              r.pull_before_first[0].offset == 0,
+        "existing context: the 1000-byte prefix is pulled before the step");
+    check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 500 &&
+              r.steps[0].allocate[0].offset == 1000,
+        "and the new 500-byte tail is allocated, not pulled");
+    check(r.steps[0].h2d_before == 1000 && r.steps[0].release.size() == 2,
+        "h2d_before counts only the prefix; both intervals release at the run's end");
+  }
+  {
+    ResourceManifest m;
+    const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1500, 1, true);
+    m.steps.push_back(step("chunk 0", 0, {StepUse{kv, 0, 1000, Access::read_write, 1000, 0, 0, 0}}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("chunk 1", 0, {StepUse{kv, 0, 1500, Access::read_write, 500, 0, 0, 1000}}));
+    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+    check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 1000 &&
+              r.steps[0].h2d_before == 0,
+        "chunk 0 (fresh) allocates its KV whole, pulls nothing");
+    check(r.steps[0].write_back.size() == 1 && r.steps[0].write_back[0].bytes == 1000,
+        "chunk 0 writes its KV back (a later chunk reads it)");
+    check(r.steps[1].pull_for_next.size() == 1 && r.steps[1].pull_for_next[0].bytes == 1000 &&
+              r.steps[1].live_bytes == 1000,
+        "the written-back prefix is pulled during the gap step and live there");
+    check(r.steps[2].h2d_before == 1000 && r.steps[2].allocate.size() == 1 &&
+              r.steps[2].allocate[0].bytes == 500 && r.steps[2].allocate[0].offset == 1000,
+        "chunk 1 pulls the prefix and allocates only its new tail");
+  }
+}
+
+// ShortConv state: read-write whole every step.  First run allocates (state is produced in-run); a later run
+// after write-back pulls the whole state again.
+void read_after_write_shortconv_state() {
+  ResourceManifest m;
+  const int conv = add(m, "conv", ObjectKind::recurrent_state, OwnerKind::visit, 0, 400, 1, true);
+  const StepUse u{conv, 0, 400, Access::read_write, 400, 0, 0, 0};
+  m.steps.push_back(step("s0", 0, {u}));
+  m.steps.push_back(step("s1", 0, {u}));
+  m.steps.push_back(step("gap", 0, {}));
+  m.steps.push_back(step("s3", 0, {u}));
+  const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+  check(r.valid, "the ShortConv walk is valid");
+  check(r.steps[0].allocate.size() == 1 && r.steps[0].allocate[0].bytes == 400 && r.steps[0].h2d_before == 0,
+        "first run: state allocated whole at s0, nothing pulled");
+  check(r.steps[1].write_back.size() == 1 && r.steps[1].write_back[0].bytes == 400,
+        "state written back after the first run (persistent)");
+  check(r.steps[2].pull_for_next.size() == 1 && r.steps[2].pull_for_next[0].bytes == 400 &&
+            r.steps[3].h2d_before == 400 && r.steps[3].allocate.empty(),
+        "later run: the written-back state is pulled whole, nothing allocated");
+}
+
 void invalid_manifests_are_refused() {
   ResourceManifest m = three_layers();
   plan::WalkPlan p;
@@ -224,6 +338,10 @@ int main() {
   slices_are_separate_pieces();
   peak_detail_names_owners();
   workspace_is_the_largest_op_not_the_sum();
+  read_after_write_kv_layer_by_layer_slices();
+  read_after_write_kv_single_step_32768();
+  read_after_write_kv_existing_context();
+  read_after_write_shortconv_state();
   invalid_manifests_are_refused();
   {
     ResourceManifest m = three_layers();
@@ -277,9 +395,16 @@ int main() {
     check(r.steps[0].write_back.size() == 1 && r.steps[0].write_back[0].offset == 400 &&
               r.steps[0].write_back[0].bytes == 200,
           "KV write-back preserves tail write_offset=400, bytes=200");
-    check(r.steps[0].allocate.size() == 2 && r.steps[0].allocate[1].offset == 100 &&
-              r.steps[0].allocate[1].bytes == 100,
-          "write-only row_result slices emit allocate pieces with real slice offsets");
+    // KV reads [0,600) and first writes at 400: only [0,400) was host-valid before the run (pulled before
+    // step 0), the tail [400,600) is allocated.  Row slices are write-only here: allocated whole, at their
+    // real slice offsets.
+    check(r.pull_before_first.size() == 1 && r.pull_before_first[0].object == kv &&
+              r.pull_before_first[0].offset == 0 && r.pull_before_first[0].bytes == 400,
+          "KV pull is only the range before the run's first write");
+    check(r.steps[0].allocate.size() == 3 && r.steps[0].allocate[0].object == kv &&
+              r.steps[0].allocate[0].offset == 400 && r.steps[0].allocate[0].bytes == 200 &&
+              r.steps[0].allocate[2].offset == 100 && r.steps[0].allocate[2].bytes == 100,
+          "KV remainder and write-only row slices emit allocate pieces with real offsets");
     check(r.steps[1].release.size() == 1 && r.steps[1].release[0].offset == 100 &&
               r.steps[1].release[0].bytes == 100,
           "slice 1 release carries offset=100");
@@ -288,8 +413,11 @@ int main() {
     const auto& fs0 = flat.steps[0];
     check(fs0.write_back_count == 1 && flat.pieces[fs0.write_back_offset].offset == 400,
           "flatten carries write_back offset");
-    check(fs0.alloc_count == 2 && flat.pieces[fs0.alloc_offset + 1].offset == 100,
-          "flatten carries allocate offset");
+    check(fs0.alloc_count == 3 && flat.pieces[fs0.alloc_offset].offset == 400 &&
+              flat.pieces[fs0.alloc_offset + 2].offset == 100,
+          "flatten carries allocate offsets");
+    check(flat.pull_before_first.size() == 1 && flat.pull_before_first[0].bytes == 400,
+          "flatten carries the KV prefix pull");
 
     // Duplicate object keys and out-of-bounds offsets are refused.
     ResourceManifest dup = three_layers();
@@ -301,69 +429,23 @@ int main() {
     check(!plan::walk(oob, plan::floor_plan(oob)).valid, "out-of-bounds use offset is refused");
   }
   {
-    // Hand-written resource plan file + pull_ahead + VRAM/pinned fit validation.
+    // pull_ahead > 1: the earlier pull stays live for the extra steps (walk alone; the plan file refuses
+    // pull_ahead > 1 until the executor has an event ring — see the plan-file tests).
     ResourceManifest m = three_layers();
-    // Add 2 expert groups to layer 0.
-    ResourceObject g0, g1;
-    g0.name = "L0 e0";
-    g0.kind = ObjectKind::expert_group;
-    g0.owner = {OwnerKind::layer, 0};
-    g0.bytes = 50;
-    g0.part = 0;
-    g1 = g0;
-    g1.name = "L0 e1";
-    g1.part = 1;
-    const int eg0 = m.add_object(g0);
-    const int eg1 = m.add_object(g1);
-    m.steps[0].uses.push_back({eg0, 0, 50, Access::read});
-    m.steps[0].uses.push_back({eg1, 0, 50, Access::read});
-
-    plan::ResourcePlanFile pf;
-    std::string err;
-    const char* valid_json = R"({
-      "shape": {"width": 32768, "order": "layer_by_layer", "sub_rows": 8192},
-      "pull_ahead": 2,
-      "default": "streamed",
-      "dense": {"default": "streamed", "resident_layers": [0]},
-      "experts": {"default": "streamed", "resident_groups": {"0": [0]}}
-    })";
-    check(plan::parse_resource_plan_json(valid_json, &pf, &err), "valid hand-written plan JSON parses");
-    check(pf.pull_ahead == 2 && pf.width == 32768 && pf.sub_rows == 8192, "plan file shape & pull_ahead parsed");
-
-    plan::WalkPlan wp;
-    check(plan::build_walk_plan_from_file(pf, m, &wp, &err), "build_walk_plan_from_file succeeds");
-    check(wp.pull_ahead == 2, "WalkPlan carries pull_ahead=2");
-    check(wp.keep[0] == plan::Keep::resident && wp.keep[1] == plan::Keep::streamed, "dense layer 0 resident, layer 1 streamed");
-    check(wp.keep[size_t(eg0)] == plan::Keep::resident && wp.keep[size_t(eg1)] == plan::Keep::streamed,
-          "expert group 0 resident, group 1 streamed");
-
+    plan::WalkPlan wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 2;
     const auto wr = plan::walk(m, wp);
     check(wr.valid, "walk with pull_ahead=2 succeeds");
-    // Layer 2 (step 2) pulled 2 steps ahead -> pulled at step 0!
     check(wr.steps[0].pull_for_next.size() == 1 && wr.steps[0].pull_for_next[0].object == 2,
           "pull_ahead=2 issues layer 2 pull at step 0");
-    // Layer 1 (step 1) pulled 2 steps ahead -> pull_before_first!
     bool l1_before_first = false;
-    for (const auto& p : wr.pull_before_first) l1_before_first |= (p.object == 1);
+    for (const auto& piece : wr.pull_before_first) l1_before_first |= (piece.object == 1);
     check(l1_before_first, "pull_ahead=2 puts step 1 pull into pull_before_first");
-
-    // Fit checks: refuse VRAM overflow and pinned overflow with clear messages.
-    check(plan::check_resource_plan_fit(wr, wr.peak_bytes, wr.host_bytes_needed, &err), "exact budget fits");
-    check(!plan::check_resource_plan_fit(wr, wr.peak_bytes - 1, wr.host_bytes_needed, &err), "VRAM over-budget refused");
-    check(!plan::check_resource_plan_fit(wr, wr.peak_bytes, wr.host_bytes_needed - 1, &err), "pinned over-budget refused");
-
-    // Unknown keys and out-of-range layers/groups are refused.
-    check(!plan::parse_resource_plan_json(R"({"bogus": 1})", &pf, &err), "unknown top-level key refused");
-    check(!plan::parse_resource_plan_json(R"({"pull_ahead": 0})", &pf, &err), "pull_ahead=0 refused");
-    check(plan::parse_resource_plan_json(R"({"dense": {"resident_layers": [99]}})", &pf, &err), "parses layer 99");
-    check(!plan::build_walk_plan_from_file(pf, m, &wp, &err), "out-of-range dense layer refused against manifest");
-    check(plan::parse_resource_plan_json(R"({"experts": {"resident_groups": {"0": [7]}}})", &pf, &err), "parses group 7");
-    check(!plan::build_walk_plan_from_file(pf, m, &wp, &err), "out-of-range expert group refused against manifest");
-    // ring_visits = 3 sets pull_ahead = 2; ring_visits < 2 is refused.
-    check(plan::parse_resource_plan_json(R"({"ring_visits": 3})", &pf, &err) && pf.ring_visits == 3 &&
-              pf.pull_ahead == 2,
-          "ring_visits=3 sets pull_ahead=2");
-    check(!plan::parse_resource_plan_json(R"({"ring_visits": 1})", &pf, &err), "ring_visits=1 refused");
+    check(wr.steps[0].live_bytes == 310 && wr.peak_bytes == 310 && wr.peak_step == 0,
+          "pull_ahead=2 keeps the earlier pull live at step 0 (peak 310 there)");
+    check(wr.host_bytes_needed == 300, "pull_ahead=2 host bytes are the three streamed layers");
+    wp.pull_ahead = 0;
+    check(!plan::walk(m, wp).valid, "pull_ahead=0 is refused");
   }
   return test::finish("resource_walk_test");
 }
