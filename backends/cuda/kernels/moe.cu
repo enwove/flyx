@@ -3048,6 +3048,56 @@ void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int 
     });
 }
 
+struct GroupedGatherLaunch {
+  GroupedGatherPlane plane[3]{};
+  int count = 0, blocks = 0;
+};
+
+__global__ void k_gather_copy_grouped(GroupedGatherLaunch planes, int group_experts, const int* ids,
+                                      const int* copy_slot) {
+  const int pair = blockIdx.y, slot = copy_slot[pair];
+  if (slot < 0) return;
+  const int id = ids[pair];
+  const int g = id / group_experts;
+  const int le = id - g * group_experts;
+  int block = blockIdx.x, which = 0;
+  while (block >= planes.plane[which].blocks) block -= planes.plane[which++].blocks;
+  const auto plane = planes.plane[which];
+  const uint8_t* src = plane.group_base[g] + plane.group_off + size_t(le) * plane.stride;
+  uint8_t* dst = plane.target + size_t(slot) * plane.stride;
+  size_t i = size_t(block) * blockDim.x + threadIdx.x;
+  const size_t step = size_t(plane.blocks) * blockDim.x;
+  if (!(plane.stride % 16) && !(reinterpret_cast<uintptr_t>(src) % 16) && !(reinterpret_cast<uintptr_t>(dst) % 16)) {
+    for (; i < plane.stride / 16; i += step) reinterpret_cast<uint4*>(dst)[i] = reinterpret_cast<const uint4*>(src)[i];
+  } else {
+    for (; i < plane.stride; i += step) dst[i] = src[i];
+  }
+}
+
+void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st) {
+  if (!planes.blocks || planes.group_experts <= 0) return;
+  auto launch = [&](const GroupedGatherLaunch& g) {
+    k_gather_copy_grouped<<<dim3(g.blocks, pairs), 128, 0, st>>>(g, planes.group_experts, ids, copy_slot);
+  };
+  if (planes.count <= 3) {
+    GroupedGatherLaunch g;
+    for (int i = 0; i < planes.count; ++i) g.plane[i] = planes.plane[i];
+    g.count = planes.count;
+    g.blocks = planes.blocks;
+    launch(g);
+    return;
+  }
+  for (int first : {0, 3}) {
+    GroupedGatherLaunch g;
+    g.count = first ? 1 : 3;
+    for (int i = 0; i < g.count; ++i) {
+      g.plane[i] = planes.plane[first + i];
+      g.blocks += g.plane[i].blocks;
+    }
+    launch(g);
+  }
+}
+
 void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int resident, const float* weights,
                     int rows, int top_k, int hidden, float* out, bool accumulate, cudaStream_t st,
                     const uint32_t* published, uint32_t generation) {
@@ -3386,7 +3436,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       // moe_situ=exact's sequence applies to SwiGLU and SiTU alone (moe_act_base): the others have no exact form.
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, mma,
               moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), L, act_bf16,
-              moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up);
+              moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up, nullptr);
     }
     return grouped;
   }
@@ -3640,7 +3690,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         csc = &chunk_sc;
       }
       const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
-                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L, dispatch.range, bias);
+                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L, dispatch.range, bias,
+                                       nullptr);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);
@@ -3707,6 +3758,76 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
   return false;
 }
 }  // namespace
+
+bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                            const Launch& L) {
+  if (rows <= 0 || rows > FLYX_MAX_ROWS) return false;
+  if (!W_meta.packed() && W_meta.q) {
+    if (moe_nvfp4_rounds_kind(L, rows) != kNvfp4RoundsQ8) return false;
+    return moe_round_q8(nvfp4_q8_view(W_meta), rows, top_k, K, sc);
+  }
+  if (!W_meta.packed() || !W_meta.blk.q8) return false;
+  if (W_meta.blk.mxfp8 || W_meta.blk.bf16) return false;
+  return moe_round_q8(W_meta, rows, top_k, K, sc);
+}
+
+int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                             const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact, bool fuse_act,
+                             float* out, int ld_out, const MoeScratch* sc, const Launch& L, bool q8_ready,
+                             bf16* act_bf16, BankRange bank) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_gate_up_grouped: missing ExpertGroupTable");
+  if (bank.first > 0) throw std::logic_error("moe_bank_gate_up_grouped: bank.first must be <= 0");
+  if (mact.bias) throw std::logic_error("moe_bank_gate_up_grouped: expert biases unsupported");
+  const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
+  check_bank(bank, W, rows, top_k, sc, L);
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  if (!ops) throw std::runtime_error("moe_bank_gate_up_grouped: unsupported block dtype");
+  if (!q8_ready && stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
+    stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
+  const int M = rows * top_k;
+  int mt = 0, grouped = 0;
+  if (rows > 1) {
+    mt = max_work_tiles(M, W.n_experts, 4);
+    group_tasks(eidx, M, W.n_experts, 4, sc, L.st, bank.first, opts(L).moe_group_wide);
+    grouped = 4;
+  }
+  ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, 0,
+          moe_dp4a_cfg(opts(L), W.blk.dtype, rows, fuse_act), L, act_bf16,
+          moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, nullptr, &gt);
+  return grouped;
+}
+
+void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                           const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
+                           bool accumulate, const MoeScratch* sc, const Launch& L, const bf16* act_bf16, int grouped,
+                           BankDispatch dispatch, bool q8_ready) {
+  if (!gt.group_base || gt.group_experts <= 0)
+    throw std::logic_error("moe_bank_down_grouped: missing ExpertGroupTable");
+  if (dispatch.range.first > 0) throw std::logic_error("moe_bank_down_grouped: bank.first must be <= 0");
+  if (act_bf16) throw std::logic_error("moe_bank_down_grouped: bf16 activations unsupported on dp4a path");
+  const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
+  check_bank(dispatch.range, W, rows, top_k, sc, L);
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
+  if (!ops) throw std::runtime_error("moe_bank_down_grouped: unsupported block dtype");
+  const int M = rows * top_k;
+  if (!q8_ready && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
+    stage_q8_dependent(act, ld_act, K, M, *sc, ops->mins, L);
+  int mt = 0;
+  if (rows > 1) {
+    mt = max_work_tiles(M, W.n_experts, 4);
+    if (!tiles_serve(grouped, 4, rows))
+      group_tasks(eidx, M, W.n_experts, 4, sc, L.st, dispatch.range.first, opts(L).moe_group_wide);
+  }
+  const bool wrote_buf =
+      ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0,
+                moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false), L, dispatch.range, nullptr, &gt);
+  if (wrote_buf && !dispatch.defer_reduce)
+    launch_weighted_sum(sc->down_buf, ew, rows, top_k, H, out, ld_out, accumulate, L, packed_pdl(L), nullptr, eidx,
+                        nullptr);
+}
 
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
