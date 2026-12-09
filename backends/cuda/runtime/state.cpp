@@ -485,14 +485,19 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->loop_bank = carry_floats(loop_depth * H);
       b->loop_bank_out = carry_floats(H);
       b->loop_msg = carry_floats(size_t(4) * H);  // a looped attention's four messages: the MoE after it reads one
-      b->ctrl_cat = f(size_t(R) * 2 * H);
+      // A prompt pass with MoE blocks carves the controller's float32 rows inside moe_gu (below): they are dead
+      // before the experts' GEMMs write it.
+      if (!(prefill && n.moe_experts > 0)) b->ctrl_cat = f(size_t(R) * 2 * H);
       b->ctrl_gate = f(size_t(R) * n.max_loop_rank);
-      b->ctrl_gf = f(size_t(R) * 2 * H);
+      if (!(prefill && n.moe_experts > 0)) b->ctrl_gf = f(size_t(R) * 2 * H);
       b->ctrl_scratch = f(size_t(kLoopGates) * (prefill ? std::min(R, FLYX_MAX_ROWS) : R) *
                           loop_row_floats(n.max_loop_rank));
     }
   }
-  if (n.rel_q > 0) {
+  // A prompt pass with MoE blocks carves the attention's own buffers (the relative queries, sinks and ShortConv inputs of
+  // a K/V row) inside moe_act (below): an attention layer is done with them before the MoE after it writes moe_act.
+  const bool attn_in_moe_act = prefill && n.moe_experts > 0;
+  if (n.rel_q > 0 && !attn_in_moe_act) {
     b->rel_q = f(size_t(R) * n.rel_q);
     b->sink = f(size_t(R) * n.sink);
     b->kv_conv = f(size_t(R) * 2 * n.kv_dim);
@@ -516,8 +521,27 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     if (!prefill) b->moe_guess = f(size_t(n.moe_experts) + size_t(H));  // scores, then a mixed row (R == 1)
     // moe_gu is dead during moe_down (and unused when fused), so down_buf safely aliases it.
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    b->moe_gu = f(size_t(R) * size_t(n.moe_topk) * gu_or_down);
-    b->moe_act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
+    const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
+    const size_t ctrl_rows = align_f(size_t(R) * 2 * H);
+    const bool ctrl_in_gu = prefill && n.max_bank > 0 && n.max_loop_rank > 0;
+    float* gu = f(std::max(gu_floats, ctrl_in_gu ? 2 * ctrl_rows : size_t(0)));
+    b->moe_gu = gu;
+    if (ctrl_in_gu) {
+      b->ctrl_cat = gu;
+      b->ctrl_gf = gu + ctrl_rows;
+    }
+    const size_t act_floats = size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter);
+    const size_t rel_q_floats = align_f(size_t(R) * n.rel_q), sink_floats = align_f(size_t(R) * n.sink),
+                 kv_conv_floats = align_f(size_t(R) * 2 * n.kv_dim), kv_dyn_floats = align_f(size_t(R) * 2 * n.kv_dyn);
+    const size_t attn_floats = attn_in_moe_act && n.rel_q > 0 ? rel_q_floats + sink_floats + kv_conv_floats + kv_dyn_floats : 0;
+    float* act = f(std::max(act_floats, attn_floats));
+    b->moe_act = act;
+    if (attn_floats) {
+      b->rel_q = act;
+      b->sink = b->rel_q + rel_q_floats;
+      b->kv_conv = b->sink + sink_floats;
+      if (n.kv_dyn > 0) b->kv_dyn = b->kv_conv + kv_conv_floats;
+    }
     // The pairs and tasks hold all R rows' (down_buf, moe_gu, does too): a prompt pass groups whole
     // (MoeScratch::group_rows); the kernels that stage their inputs take what moe_stage_size gives, chunks of
     // moe_chunk_rows rows.
