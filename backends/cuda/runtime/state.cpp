@@ -461,7 +461,12 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       if (prefill && a->index_state >= 0)
         part = std::max(part, attention_partial_floats(std::min(R, FLYX_MAX_ROWS), a->nh, a->hd, kQsaDecodeSplits));
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
-      part = std::max(part, attention_partial_floats(R, r->nh, r->hd, prefill ? kPrefillSplits : kRoundSplits));
+      // A prompt pass above FLYX_MAX_ROWS rows runs launch_rel_flash (dispatch_rel_attention), which writes the output
+      // itself and takes no partials: only passes of up to FLYX_MAX_ROWS rows (and the split fallback, where the
+      // option forces it or d_rel is past the flash kernel's 64) read `part`.
+      const bool flash = m->opt.kernels.attention != kAttnSplit && r->d_rel <= 64;
+      part = std::max(part, attention_partial_floats(prefill && flash ? std::min(R, FLYX_MAX_ROWS) : R, r->nh, r->hd,
+                                                     prefill ? kPrefillSplits : kRoundSplits));
     } else if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !prefill) {
       // Wide-block DFlash2 rounds can attend over up to max(d->block, FLYX_MAX_ROWS) rows (draft_block).
       part = std::max(part, attention_partial_floats(std::max(d->block, FLYX_MAX_ROWS), d->nh, d->hd, kRoundSplits));
