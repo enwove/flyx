@@ -13844,16 +13844,25 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
     log::warn("flyx: load resource walk failed: %s", resource_plan_error_.c_str());
+    if (hand_plan_) {  // F-12: with a plan file, a refused load publish fails the load, never stale lists
+      if (err) *err = std::string("load resource walk failed: ") + resource_plan_error_;
+      return false;
+    }
     return true;
   }
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes);
+  flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
   flyx_res_vmm_cost measured_vmm{};
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     log::warn("flyx: set_resource_plan (load): %s", resource_plan_error_.c_str());
+    if (hand_plan_) {  // F-12, as the walk failure above
+      if (err) *err = std::string("set_resource_plan (load): ") + resource_plan_error_;
+      return false;
+    }
     return true;
   }
   if (measured_vmm.granule_bytes > 0 && measured_vmm.map_ms_per_granule > 0.0 &&
@@ -13868,8 +13877,9 @@ bool Engine::publish_load_resource_manifest(std::string* err) {
   return true;
 }
 
-void Engine::publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned) {
-  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return;
+bool Engine::publish_prefill_resource_plan(const Session& s, int rows, const plan::OffloadPlan* planned,
+                                           std::string* err) {
+  if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return true;
   interfaces::ManifestRequest req;
   req.phase = interfaces::ManifestPhase::prefill;
   req.rows = rows;
@@ -13898,19 +13908,20 @@ void Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
   }
 
   const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
-  if (manifest.objects.empty()) return;
+  if (manifest.objects.empty()) return true;
 
   // The one hook: with a hand plan file, its walk plan replaces floor_plan() here (load already parsed and
-  // fit-checked it); a request whose shape is not the plan's shape is refused (logged, nothing published)
-  // rather than silently run on floor placement.
+  // fit-checked it).  Publishing is fatal (F-12): a request whose shape is not the plan's shape, an invalid
+  // walk, or a backend-rejected plan fails the request with the reason (see generation.cpp) rather than
+  // silently running on stale lists or floor placement.
   plan::WalkPlan wp = plan::floor_plan(manifest);
   if (hand_plan_) {
     std::string why;
     if (!plan::check_hand_plan_shape(*hand_plan_, req, &why) ||
         !plan::build_hand_plan_walk(*hand_plan_, manifest, &wp, &why)) {
       resource_plan_error_ = why;
-      log::warn("flyx: hand plan refused for this prefill: %s", why.c_str());
-      return;
+      if (err) *err = why;
+      return false;
     }
   }
   plan::WalkOptions wopt;
@@ -13918,15 +13929,17 @@ void Engine::publish_prefill_resource_plan(const Session& s, int rows, const pla
   const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
-    log::warn("flyx: prefill resource walk failed: %s", resource_plan_error_.c_str());
-    return;
+    if (err) *err = std::string("prefill resource walk failed: ") + resource_plan_error_;
+    return false;
   }
   const plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req);
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
-    log::warn("flyx: set_resource_plan (prefill): %s", resource_plan_error_.c_str());
+    if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
+    return false;
   }
+  return true;
 }
 
 }  // namespace flyx
