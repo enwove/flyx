@@ -1285,8 +1285,10 @@ typedef struct {
   /* Minimum free device bytes at discovery (ABI 53; 0 when unconstrained). May include a live system memory budget
    * beside the allocator's floor. The planner clamps any smaller --vram-reserve to this value for the initial fit. */
   uint64_t reserve_floor;
-  /* Maximum rows a FLYX_PHASE_PREFILL program accepts in lower() (ABI 66; 0 = unlimited).  Filled by probe().
-   * Core clamps automatic and widened prefill pass widths to it when > 0. */
+  /* Launch-grid ceiling (ABI 66; 0 = unlimited), filled by probe(): the most rows a single kernel
+   * launch can place, one row per grid.y or grid.z entry, before any opened model's narrower
+   * kernel limits. This is not a prefill pass limit: lower() takes pass-by-pass passes up to the
+   * opened model's flyx_backend_abilities::prefill_launch_rows. */
   int32_t max_prefill_rows;
   /* The card as a model repository's flyx-tiers.json names the cards it was measured on (ABI 78): whether a display
    * is active on it (1), none is (0) or that is unknown (-1), and its whole memory as nvidia-smi's memory.total says
