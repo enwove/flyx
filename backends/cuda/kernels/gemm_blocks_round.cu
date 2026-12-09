@@ -392,12 +392,11 @@ __global__ void k_blocks_ahead(AheadRanges r) {
       if (t < pieces) {
         const size_t off = t * kAheadPiece;
         const uint32_t bytes = uint32_t(min(kAheadPiece, r.n[i] - off)) & ~15u;
-        const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
         if (bytes && (reinterpret_cast<uintptr_t>(a) & 15u) == 0)
           asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"(bytes) : "memory");
 #else
-        (void)a;
         (void)bytes;
 #endif
         break;
