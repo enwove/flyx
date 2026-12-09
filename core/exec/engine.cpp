@@ -6788,6 +6788,14 @@ int Engine::image_token_budget(const std::string& detail, size_t /*n_images*/) c
   return image_token_budget_for(opt_.max_ctx, opt_.vision_max_tokens, detail);
 }
 
+int32_t Engine::image_full_embeds(const interfaces::ImageInput& img, int max_tokens, int32_t n_embeds) const {
+  std::string detail;
+  if (!interfaces::normalize_image_detail(img.detail, &detail, nullptr)) return n_embeds;
+  vision::VisionGrant grant;
+  if (!vision_cache_.granted({img.sha256, detail, max_tokens}, &grant) || grant.budget >= max_tokens) return n_embeds;
+  return std::max(grant.full_embeds, n_embeds);
+}
+
 bool Engine::encode_image(const interfaces::ImageInput& img, int max_tokens,
                           std::shared_ptr<const vision::CachedVision>* out, std::string* err,
                           bool* client_error) const {

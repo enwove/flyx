@@ -408,6 +408,9 @@ class Engine {
   // failures.
   bool encode_image(const interfaces::ImageInput& img, int max_tokens, std::shared_ptr<const vision::CachedVision>* out,
                     std::string* err, bool* client_error = nullptr) const;
+  // The rows an image encoded at `n_embeds` rows takes at `max_tokens`: more where the GPU's memory capped it (its
+  // grant in the vision cache), without encoding it.
+  int32_t image_full_embeds(const interfaces::ImageInput& img, int max_tokens, int32_t n_embeds) const;
   // Tests: the cache's eviction of every encoded image, the budgets capped images got kept.
   void drop_encoded_images_for_test() const { vision_cache_.clear_embeddings(); }
   // Prefill passes reproduce a longer pass bit for bit when they start at a multiple of this.

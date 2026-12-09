@@ -263,6 +263,7 @@ bool Generation::start() {
     reused = s_->prepare(prompt, &result_.reuse, &err, media, true, fresh_);
     if (reused < 0) return fail(err, true);
   }
+  if (!encode_held(reused)) return false;
   result_.plan = e_->plan_facts(s_->plan());
   pos_ = reused;
   phase_ = Phase::kAdmission;
@@ -338,6 +339,7 @@ bool Generation::admit(bool wait) {
     std::string err;
     reused = s_->prepare(prompt, &result_.reuse, &err, media, /*allow_replay=*/false, fresh_);
     if (reused < 0) return fail(err, true);
+    if (!encode_held(reused)) return false;
     if (!req_.prefill_only && penalized() && api_->set_reply(s_->seq(), nullptr, 0) != 0)
       return fail(std::string("set_reply: ") + api_->last_error(), true);
   }
@@ -357,6 +359,53 @@ bool Generation::admit(bool wait) {
   if (cuts_.size() > 2) cuts_.erase(cuts_.begin(), cuts_.end() - 2);
   pos_ = reused;
   phase_ = Phase::kPrefill;
+  return true;
+}
+
+bool Generation::encode_held(int from) {
+  const auto& held = req_.held_images;
+  const size_t done = std::min(held_from_, held.size());
+  size_t first = done;
+  for (; first > 0; --first) {
+    const auto& ms = req_.media_spans[held[first - 1].span];
+    if (ms.token_pos + ms.n_tokens <= from) break;
+  }
+  if (first == done) return true;
+  std::vector<int32_t> rows;
+  std::vector<float> embeds;
+  for (size_t i = first; i < done; ++i) {
+    const auto& ms = req_.media_spans[held[i].span];
+    std::shared_ptr<const vision::CachedVision> cv;
+    std::string err;
+    if (!e_->encode_image(*held[i].image, held[i].budget, &cv, &err))
+      return fail("image " + std::to_string(held[i].span + 1) + " of the conversation: " + err, true);
+    // The session's history holds its span as the image was encoded then: encoded again at other tokens (the GPU's
+    // memory capped it otherwise), the prompt is not the history's, and the session's state goes with the request.
+    int32_t grid[3] = {0, 0, 0};
+    for (size_t g = 0; g < 3 && g < cv->grid_thw.size(); ++g) grid[g] = cv->grid_thw[g];
+    if (cv->n_embeds != ms.n_embeds || cv->embed_offsets != ms.embed_offsets ||
+        cv->tokens.size() != size_t(ms.n_tokens) ||
+        !std::equal(cv->tokens.begin(), cv->tokens.end(), req_.prompt.begin() + ms.token_pos) ||
+        !std::equal(grid, grid + 3, ms.grid_thw))
+      return fail("image " + std::to_string(held[i].span + 1) + " of the conversation encodes to " +
+                      std::to_string(cv->n_embeds) + " rows now, " + std::to_string(ms.n_embeds) +
+                      " in its session (the GPU's memory): send the request again",
+                  true);
+    embeds.insert(embeds.end(), cv->embeds.begin(), cv->embeds.end());
+    if (ms.embed_offsets.empty()) {
+      for (int32_t j = 0; j < ms.n_embeds; ++j) rows.push_back(ms.token_pos + j);
+    } else {
+      for (int32_t off : ms.embed_offsets) rows.push_back(ms.token_pos + off);
+    }
+  }
+  const bool first_time = held_from_ == SIZE_MAX;
+  const auto& was_rows = first_time ? req_.prompt_embed_rows : held_rows_;
+  const auto& was_embeds = first_time ? req_.prompt_embeds : held_embeds_;
+  rows.insert(rows.end(), was_rows.begin(), was_rows.end());
+  embeds.insert(embeds.end(), was_embeds.begin(), was_embeds.end());
+  held_rows_ = std::move(rows);
+  held_embeds_ = std::move(embeds);
+  held_from_ = first;
   return true;
 }
 
@@ -592,14 +641,16 @@ bool Generation::prefill(bool wait) {
     in.tokens = prompt.data() + pos_;
     in.n = end - pos_;
     std::vector<int32_t> local_rows;
-    if (!req_.prompt_embed_rows.empty()) {
-      const auto lo = std::lower_bound(req_.prompt_embed_rows.begin(), req_.prompt_embed_rows.end(), pos_);
-      const auto hi = std::lower_bound(lo, req_.prompt_embed_rows.end(), end);
+    const auto& embed_rows = held_from_ == SIZE_MAX ? req_.prompt_embed_rows : held_rows_;
+    const auto& embeds = held_from_ == SIZE_MAX ? req_.prompt_embeds : held_embeds_;
+    if (!embed_rows.empty()) {
+      const auto lo = std::lower_bound(embed_rows.begin(), embed_rows.end(), pos_);
+      const auto hi = std::lower_bound(lo, embed_rows.end(), end);
       if (lo != hi) {
-        const size_t first_idx = size_t(lo - req_.prompt_embed_rows.begin());
+        const size_t first_idx = size_t(lo - embed_rows.begin());
         local_rows.reserve(size_t(hi - lo));
         for (auto it = lo; it != hi; ++it) local_rows.push_back(*it - pos_);
-        in.embeds = req_.prompt_embeds.data() + first_idx * size_t(e_->model().desc().hidden);
+        in.embeds = embeds.data() + first_idx * size_t(e_->model().desc().hidden);
         in.embed_rows = local_rows.data();
         in.n_embeds = static_cast<int32_t>(local_rows.size());
       }

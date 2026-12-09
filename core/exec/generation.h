@@ -110,6 +110,14 @@ struct GenerateRequest {
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major
   std::vector<int32_t> prompt_embed_rows;    // sorted ascending absolute token indices in `prompt`
+  // The prompt's leading images the session's state held as it was prepared (prepare_request): their spans are in
+  // media_spans, their rows not in prompt_embeds; a prefill that reaches one encodes it (Generation).
+  struct HeldImage {
+    size_t span = 0;  // its index in media_spans
+    std::shared_ptr<const interfaces::ImageInput> image;
+    int budget = 0;   // its token budget (Engine::image_token_budget)
+  };
+  std::vector<HeldImage> held_images;
   std::vector<int32_t> pos_3d;               // optional [prompt.size() * 3] = (t, h, w) per token
   std::vector<int32_t> pos_rope_deltas;      // optional [prompt.size() + 1] decode rope_delta per boundary
   int32_t rope_delta = 0;                    // scalar decode offset after prompt when has_mrope
@@ -238,6 +246,9 @@ class Generation {
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;
+  // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows go before the
+  // request's in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session holds it.
+  bool encode_held(int from);
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
   bool finish_up();
@@ -271,6 +282,10 @@ class Generation {
   Engine* e_;
   const flyx_backend_api* api_;
   const GenerateRequest& req_;
+  // The prompt's embedding rows with the held images' a prefill reaches (encode_held), where held_from_ names one.
+  std::vector<int32_t> held_rows_;
+  std::vector<float> held_embeds_;
+  size_t held_from_ = SIZE_MAX;  // the first held image encoded (SIZE_MAX: none)
   bool request_started_ = false;
   // The plan chooser's shadow (Engine::plan_shadow): its counters at the request's start, the prompt's passes.
   PlanShadow::Begin shadow_;

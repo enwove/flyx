@@ -84,25 +84,25 @@ bool prepare_multimodal_prompt(Engine& e, const Session& s, const RenderedChat& 
     return false;
   }
   const size_t n_imgs = rc.images.size();
-  std::vector<std::shared_ptr<const vision::CachedVision>> encoded(n_imgs);
-  for (size_t i = 0; i < n_imgs; ++i) {
-    if (!rc.images[i].image) {
+  for (const auto& ri : rc.images)
+    if (!ri.image) {
       out->invalid = true;
       *err = "missing image data in multimodal message";
       return false;
     }
-    const int budget = e.image_token_budget(rc.images[i].image->detail, n_imgs);
-    bool client_err = true;
-    if (!e.encode_image(*rc.images[i].image, budget, &encoded[i], err, &client_err)) {
-      out->invalid = client_err;
-      return false;
+  std::vector<int> budgets(n_imgs);
+  for (size_t i = 0; i < n_imgs; ++i) budgets[i] = e.image_token_budget(rc.images[i].image->detail, n_imgs);
+  std::vector<std::shared_ptr<const vision::CachedVision>> encoded(n_imgs);
+  auto encode = [&](size_t from, size_t to) {
+    for (size_t i = from; i < to; ++i) {
+      bool client_err = true;
+      if (!e.encode_image(*rc.images[i].image, budgets[i], &encoded[i], err, &client_err)) {
+        out->invalid = client_err;
+        return false;
+      }
     }
-    ImageRows& im = out->images;
-    ++im.images;
-    im.rows += encoded[i]->n_embeds;
-    im.full_rows += std::max(encoded[i]->full_embeds, encoded[i]->n_embeds);
-    im.capped += encoded[i]->n_embeds < encoded[i]->full_embeds;
-  }
+    return true;
+  };
 
   GenerateRequest& gen = out->gen;
   const Tokenizer& tok = e.tokenizer();
@@ -114,25 +114,50 @@ bool prepare_multimodal_prompt(Engine& e, const Session& s, const RenderedChat& 
         ri.byte_end > rc.text.size())
       exact_offsets = false;
 
+  // Reuse session history tokens when rc continues history_text_ with matching leading images.
+  const auto& htext = s.history_text();
+  const auto& himgs = s.history_images();
+  const auto& hmed = s.history_media();
+  bool reuse_history = exact_offsets && !htext.empty() && rc.text.size() >= htext.size() &&
+                       rc.text.compare(0, htext.size(), htext) == 0 && himgs.size() <= n_imgs &&
+                       hmed.size() == himgs.size() &&
+                       (himgs.size() == n_imgs || rc.images[himgs.size()].byte_offset >= htext.size());
+  for (size_t k = 0; reuse_history && k < himgs.size(); ++k) {
+    const auto &ha = himgs[k], &rb = rc.images[k];
+    if (!ha.image || !rb.image || ha.byte_offset != rb.byte_offset || ha.byte_end != rb.byte_end ||
+        ha.image->sha256 != rb.image->sha256 || ha.image->detail != rb.image->detail)
+      reuse_history = false;
+  }
+  // The history's leading images the session's state holds: their spans are the history's and they are not encoded
+  // here, only where a prefill reaches them (GenerateRequest::held_images), so a conversation whose images outgrow the
+  // vision cache is not encoded again at every turn.
+  size_t held = 0;
+  if (reuse_history) {
+    const size_t live = s.common_prefix(s.history(), &hmed);
+    while (held < himgs.size() && size_t(hmed[held].token_pos) + size_t(hmed[held].n_tokens) <= live) ++held;
+  }
+  if (!encode(held, n_imgs)) return false;
+  for (size_t k = held; reuse_history && k < himgs.size(); ++k)
+    if (hmed[k].n_tokens != static_cast<int32_t>(encoded[k]->tokens.size()) || hmed[k].n_embeds != encoded[k]->n_embeds)
+      reuse_history = false;
+  if (!reuse_history && held > 0) {
+    if (!encode(0, held)) return false;
+    held = 0;
+  }
+  ImageRows& im = out->images;
+  for (size_t i = 0; i < n_imgs; ++i) {
+    const int32_t rows = i < held ? hmed[i].n_embeds : encoded[i]->n_embeds;
+    const int32_t full =
+        i < held ? e.image_full_embeds(*rc.images[i].image, budgets[i], rows) : encoded[i]->full_embeds;
+    ++im.images;
+    im.rows += rows;
+    im.full_rows += std::max(full, rows);
+    im.capped += rows < full;
+  }
+
   if (exact_offsets) {
-    // Reuse session history tokens when rc continues history_text_ with matching leading images.
     size_t start_byte = 0;
     size_t start_img = 0;
-    const auto& htext = s.history_text();
-    const auto& himgs = s.history_images();
-    const auto& hmed = s.history_media();
-    bool reuse_history = !htext.empty() && rc.text.size() >= htext.size() &&
-                         rc.text.compare(0, htext.size(), htext) == 0 && himgs.size() <= n_imgs &&
-                         hmed.size() == himgs.size() &&
-                         (himgs.size() == n_imgs || rc.images[himgs.size()].byte_offset >= htext.size());
-    for (size_t k = 0; reuse_history && k < himgs.size(); ++k) {
-      const auto &ha = himgs[k], &rb = rc.images[k];
-      if (!ha.image || !rb.image || ha.byte_offset != rb.byte_offset || ha.byte_end != rb.byte_end ||
-          ha.image->sha256 != rb.image->sha256 || ha.image->detail != rb.image->detail ||
-          hmed[k].n_tokens != static_cast<int32_t>(encoded[k]->tokens.size()) ||
-          hmed[k].n_embeds != encoded[k]->n_embeds)
-        reuse_history = false;
-    }
     if (reuse_history) {
       gen.prompt = s.history();
       out->tokenized = "history kept its tokens";
@@ -144,7 +169,12 @@ bool prepare_multimodal_prompt(Engine& e, const Session& s, const RenderedChat& 
         if (ri.byte_offset > bcur || ms.token_pos > tcur)
           segs.push_back({bcur, ri.byte_offset, tcur, ms.token_pos, false});
         segs.push_back({ri.byte_offset, ri.byte_end, ms.token_pos, ms.token_pos + ms.n_tokens, true});
-        append_media_embeds(*encoded[k], ms.token_pos, *ri.image, &gen);
+        if (k < held) {
+          gen.media_spans.push_back(ms);
+          gen.held_images.push_back({gen.media_spans.size() - 1, ri.image, budgets[k]});
+        } else {
+          append_media_embeds(*encoded[k], ms.token_pos, *ri.image, &gen);
+        }
         bcur = ri.byte_end;
         tcur = ms.token_pos + ms.n_tokens;
       }

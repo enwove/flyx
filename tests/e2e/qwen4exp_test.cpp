@@ -966,6 +966,92 @@ void test_vision_room(const std::string& dir) {
   g_vroom = {g_vroom.cpu, 0, INT32_MAX, 0, 0};
   const Cached one = encode(roomy, *img_none, budget);
   check(one->n_embeds == 1 && same(one, encode(ref, *img_none, 1)), "an encoder with no room encodes one token");
+
+  // A conversation's images the session's state holds are not encoded again at its next turn, the vision cache
+  // evicted or not (#261): only the turn's new image is, and the reply is a fresh session's.  Where a prefill reaches
+  // one after all (the state gone), it is encoded then; encoded at other tokens there, the request fails and its
+  // session's history goes, so that the request sent again is prepared as a fresh one.
+  auto convo_opt = room_opt;
+  convo_opt.max_ctx = 1024;
+  Engine convo;
+  load_or_throw(convo, model_path, convo_opt, "vision room mock load (a conversation)");
+  g_vroom = {g_vroom.cpu, INT32_MAX, INT32_MAX, 0, 0};
+  const std::string pad = "<|vision_start|><|image_pad|><|vision_end|>";
+  auto with_image = [&](RenderedChat* rc, const std::string& text, uint8_t bias) {
+    rc->text += text;
+    rc->images.push_back({rc->text.size(), rc->text.size() + pad.size(), make_test_ppm(64, 64, bias)});
+    rc->text += pad;
+  };
+  auto prepare = [&](const Session& s, const RenderedChat& rc) {
+    Request rq;
+    rq.chat = false;
+    rq.gen = make_text_req({}, 6, false);
+    PreparedRequest p;
+    std::string err;
+    require(prepare_request(convo, s, rq, rc, &p, &err), "prepare_request: " + err);
+    return p;
+  };
+  Session talk(&convo);
+  std::string err;
+  require(talk.init(&err), err);
+  RenderedChat first;
+  with_image(&first, "user: look at ", 11);
+  with_image(&first, " and ", 22);
+  first.text += " please<|im_end|>assistant: ";
+  run_generate(convo, talk, prepare(talk, first).gen);
+  require(talk.history_images().size() == 2, "the first turn's history holds its two images");
+
+  RenderedChat next = first;
+  next.text = talk.history_text();
+  with_image(&next, "<|im_end|>user: and ", 33);
+  next.text += "<|im_end|>assistant: ";
+  auto fresh_reply = [&] {
+    Session s(&convo);
+    std::string why;
+    require(s.init(&why), why);
+    return run_generate(convo, s, prepare(s, next).gen);
+  };
+  const auto want = fresh_reply();
+  convo.drop_encoded_images_for_test();
+  g_vroom.encodes = 0;
+  const PreparedRequest held = prepare(talk, next);
+  GenerateResult res;
+  const auto got = run_generate(convo, talk, held.gen, &res);
+  check(held.tokenized == "history kept its tokens" && held.gen.held_images.size() == 2 && g_vroom.encodes == 1 &&
+            held.images.images == 3 && held.images.rows == int(held.gen.media_spans[0].n_embeds) * 3,
+        "a conversation's next turn encodes its new image alone, the vision cache evicted (" +
+            std::to_string(g_vroom.encodes) + " encodes)");
+  check(got == want && res.usage.reused_tokens >= int(held.gen.media_spans[1].token_pos),
+        "and replies as a fresh session does, its images' state kept (" + std::to_string(res.usage.reused_tokens) +
+            " tokens reused)");
+
+  // The state gone after the request was prepared: the held images a prefill reaches are encoded then.
+  RenderedChat later = next;
+  later.text = talk.history_text() + "<|im_end|>user: once more<|im_end|>assistant: ";
+  next = later;
+  const auto want_later = fresh_reply();
+  convo.drop_encoded_images_for_test();
+  const PreparedRequest lazy = prepare(talk, later);
+  require(lazy.gen.held_images.size() == 3, "the third turn holds all three images");
+  talk.reset_after_error();
+  g_vroom.encodes = 0;
+  check(run_generate(convo, talk, lazy.gen, &res) == want_later && res.usage.reused_tokens == 0 &&
+            g_vroom.encodes == 3,
+        "held images a prefill reaches are encoded then, and the reply is a fresh session's (" +
+            std::to_string(g_vroom.encodes) + " encodes)");
+
+  // Encoded at other tokens there (the encoder's room smaller now): the request fails, the session's history goes.
+  later.text = talk.history_text() + "<|im_end|>user: last<|im_end|>assistant: ";
+  convo.drop_encoded_images_for_test();
+  const PreparedRequest stale = prepare(talk, later);
+  require(stale.gen.held_images.size() == 3, "the fourth turn holds all three images");
+  talk.reset_after_error();
+  g_vroom.room = 64;
+  std::string why;
+  const int rc = generate(talk, stale.gen, [](std::string_view, const int32_t*, int) { return true; }, &res, &why);
+  check(rc != 0 && why.find("send the request again") != std::string::npos && talk.history_text().empty(),
+        "a held image encoded at other tokens fails its request and drops the session's history (" + why + ")");
+  g_vroom.room = INT32_MAX;
 }
 
 void test_vision(const std::string& dir, const std::string& backend, bool fused) {
