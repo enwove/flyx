@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "core/interfaces/layer_work.h"
+#include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/interfaces/vision.h"
 #include "flyx/backend_abi.h"
@@ -118,6 +119,22 @@ class Model {
   // Every object the model owns and every step a request runs, in execution order, with sizes from the plan's
   // variables (core/interfaces/resource_manifest.h).  Empty where a model has not declared them.
   virtual ResourceManifest resource_manifest(const ManifestRequest&) const { return {}; }
+  // The immutable nested object tree (Model -> Region -> (Loop) -> Layer -> Attention/MoE/MLP -> ExpertGroup).
+  // Null only for synthetic unit-test stubs that do not declare a model tree.
+  virtual const ModuleNode* model_tree() const { return nullptr; }
+  // Emit a full GeneratedManifest (ResourceManifest + tree provenance + CPU/GPU compute splits) for a request.
+  virtual GeneratedManifest generate_tree_manifest(const ManifestRequest& req,
+                                                   const ManifestGenOptions& /*opts*/ = {},
+                                                   const TreePlacementSpec* /*placement*/ = nullptr) const {
+    GeneratedManifest out;
+    out.manifest = resource_manifest(req);
+    return out;
+  }
+  // Zero-copy session binding: attaches per-session Scope::Session state (KV, 2-bit draft, recurrent state) to this
+  // model's immutable object tree so planner, walk, and executor see one uniform object graph.
+  BoundModelTree bind_session(const SessionBinding& session) const {
+    return BoundModelTree{model_tree(), session};
+  }
   // Zero-alloc in-place variant reusing `out` (and optional `stage_pool` for
   // preserving per-stage vector capacities). Returns false if not overridden.
   virtual bool layer_work_into(const LayerWorkInput&, LayerWork&, std::vector<WorkStage>* /*stage_pool*/ = nullptr) const {

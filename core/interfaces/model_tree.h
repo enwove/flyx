@@ -372,6 +372,7 @@ struct PortDecl {
   ObjectKind object_kind = ObjectKind::row_result;
   bool persistent = false;
   int part = 0;
+  ObjectScope scope = ObjectScope::pass;
 };
 
 // A directed data-flow edge referencing a producer module's output port (producer owns the data; readers reference it).
@@ -440,6 +441,9 @@ enum class ModuleKind : uint8_t {
   loop_control = 12,
   residual_mix = 13,
   drafter = 14,
+  region = 15,
+  gdn = 16,
+  per_layer_input = 17,
 };
 
 inline const char* module_kind_name(ModuleKind kind) {
@@ -459,6 +463,9 @@ inline const char* module_kind_name(ModuleKind kind) {
     case ModuleKind::loop_control: return "loop_control";
     case ModuleKind::residual_mix: return "residual_mix";
     case ModuleKind::drafter: return "drafter";
+    case ModuleKind::region: return "region";
+    case ModuleKind::gdn: return "gdn";
+    case ModuleKind::per_layer_input: return "per_layer_input";
   }
   return "?";
 }
@@ -678,6 +685,56 @@ inline ResolvedTreePlacement resolve_tree_placement(const GeneratedManifest& gen
     }
   }
   return out;
+}
+
+// ---- zero-copy session binding (model_tree.bind(session)) -----------------------------------
+// Separates the immutable model blueprint (ModelTree: weights, layer topology, state slots, ports) from per-session
+// dynamic state (session_id, valid KV prefix, KV cap, KV format, speculation). Binding a session produces a uniform
+// view where Shared weights, Session KV/2-bit draft/recurrent states, and Pass activations share one object model.
+
+struct SessionBinding {
+  uint64_t session_id = 0;  // 0: primary/default session; >0: distinct session key for multi-session KV
+  int64_t pos_begin = 0;    // tokens already resident/valid in session KV before this step
+  int64_t context_cap = 0;  // allocated max_ctx of this session
+  bool kv_fp8 = true;
+  bool kv_draft = false;    // 2-bit strata draft KV active
+  bool speculation = false;
+  int expert_group_size = 8;
+};
+
+struct BoundModelTree {
+  const ModuleNode* tree = nullptr;
+  SessionBinding session;
+
+  bool valid() const { return tree != nullptr; }
+
+  uint64_t resolve_key(ObjectKind kind, ObjectOwner owner, int part) const {
+    const ObjectScope sc = default_object_scope(kind);
+    return scoped_object_key(kind, owner, part, sc, sc == ObjectScope::session ? session.session_id : 0);
+  }
+
+  ManifestRequest make_request(int rows, bool is_decode_round, ManifestOrder order = ManifestOrder::pass_by_pass,
+                               int sub_rows = 0, int pass_rows = 0) const {
+    ManifestRequest req;
+    req.phase = is_decode_round ? ManifestPhase::decode : ManifestPhase::prefill;
+    req.order = order;
+    req.rows = std::max(rows, 1);
+    req.pass_rows = pass_rows > 0 ? pass_rows : req.rows;
+    req.sub_rows = sub_rows;
+    req.pos_begin = std::max<int64_t>(session.pos_begin, 0);
+    req.context = std::max<int64_t>(session.context_cap, req.pos_begin + req.rows);
+    req.session_id = session.session_id;
+    req.round_rows = is_decode_round ? std::max(rows, 1) : 1;
+    req.speculation = session.speculation;
+    req.kv_fp8 = session.kv_fp8;
+    req.kv_draft = session.kv_draft;
+    req.expert_group = session.expert_group_size > 0 ? session.expert_group_size : 8;
+    return req;
+  }
+};
+
+inline BoundModelTree bind_model_tree(const ModuleNode& tree, const SessionBinding& session) {
+  return BoundModelTree{&tree, session};
 }
 
 }  // namespace flyx::interfaces

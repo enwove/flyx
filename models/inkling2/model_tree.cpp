@@ -609,6 +609,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     dr.dims.top_k = d.block;          // drafter block size
     dr.dims.shared_inter = d.vocab_out;
     dr.dims.loop_rank = d.markov_rank;  // markov_rank contributes to model-wide n.k_max
+    dr.dims.lora_rank = d.stage_taps;   // DFlash2 tap_stage slots (0 for DSpark)
 
     WeightBlock dw;
     dw.name = "drafter weights";
@@ -777,7 +778,7 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       drafter_node = &child;
       drafter_anc = root_anc;
       drafter_anc.push_back(child.id);
-    } else if (child.kind == ModuleKind::sequence) {
+    } else if (child.kind == ModuleKind::sequence || child.kind == ModuleKind::region) {
       std::vector<int> seq_anc = root_anc;
       seq_anc.push_back(child.id);
       for (const ModuleNode& layer : child.children) {
@@ -841,6 +842,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     o.name = name;
     o.kind = kind;
     o.owner = owner;
+    o.scope = interfaces::default_object_scope(kind);
+    if (o.scope == interfaces::ObjectScope::session) o.session_id = req.session_id;
     o.bytes = bytes;
     o.slices = std::max(slices, 1);
     o.persistent = persistent;
@@ -1655,7 +1658,13 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
         const uint64_t cx_b = op_sizing::align_up(u(ctx.rows) * eff_cx * sizeof(float), op_sizing::kBufferAlignBytes);
         const uint64_t ckv_b = op_sizing::align_up(u(ctx.rows) * eff_ckv * sizeof(float), op_sizing::kBufferAlignBytes);
         const uint64_t hp_b = op_sizing::align_up(u(ctx.rows) * u(H) * sizeof(float), op_sizing::kBufferAlignBytes);
-        const uint64_t ctx_bufs = cx_b + ckv_b + hp_b;
+        const uint64_t stage_b =
+            drafter_node->dims.lora_rank > 0
+                ? op_sizing::align_up(std::min<uint64_t>(u(ctx.rows), 256) * u(drafter_node->dims.lora_rank) * u(H) *
+                                          sizeof(float),
+                                      op_sizing::kBufferAlignBytes)
+                : 0;
+        const uint64_t ctx_bufs = cx_b + ckv_b + hp_b + stage_b;
         const uint64_t ctx_scratch =
             op_sizing::gemm_scratch_bytes(ctx.rows, std::max({dh, H, model_k_max}), model_has_q8_gemm);
         const uint64_t ws_b = ctx_bufs + ctx_scratch;

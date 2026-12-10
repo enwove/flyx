@@ -38,6 +38,33 @@ enum class ObjectKind {
 
 enum class OwnerKind { model, layer, visit, region, mover };
 
+// Lifecycle & ownership scope of a resource object declared on a ModelTree node:
+//   shared  - model-global immutable weights & compiled graphs (shared across all sessions)
+//   session - per-session persistent state (kv_exact, kv_draft, recurrent_state), bound via model_tree.bind(session)
+//   pass    - pass-local dataflow objects (row_result, feature_tap, staging), released automatically at last consumer
+enum class ObjectScope : uint8_t { shared = 0, session = 1, pass = 2 };
+
+inline ObjectScope default_object_scope(ObjectKind kind) {
+  switch (kind) {
+    case ObjectKind::dense_weights:
+    case ObjectKind::expert_group:
+    case ObjectKind::embed_weights:
+    case ObjectKind::head_weights:
+    case ObjectKind::drafter_weights:
+    case ObjectKind::graph:
+      return ObjectScope::shared;
+    case ObjectKind::kv_exact:
+    case ObjectKind::kv_draft:
+    case ObjectKind::recurrent_state:
+      return ObjectScope::session;
+    case ObjectKind::row_result:
+    case ObjectKind::feature_tap:
+    case ObjectKind::staging:
+      return ObjectScope::pass;
+  }
+  return ObjectScope::shared;
+}
+
 struct ObjectOwner {
   OwnerKind kind = OwnerKind::model;
   int index = 0;  // layer: the physical layer; visit: the logical visit (0..47 on Inkling); region: its first visit
@@ -48,6 +75,8 @@ struct ResourceObject {
   std::string name;
   ObjectKind kind = ObjectKind::dense_weights;
   ObjectOwner owner;
+  ObjectScope scope = ObjectScope::shared;
+  uint64_t session_id = 0;  // 0: default/shared; >0: owning session id for ObjectScope::session objects
   uint64_t bytes = 0;  // the whole object, every slice of it
   int part = 0;        // distinguishes sibling objects with the same (kind, owner)
   int slices = 1;      // a row result: the sub-batches (or chunks) its rows come in; bytes covers all of them
@@ -70,6 +99,20 @@ inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part)
   const uint64_t oi = uint64_t(uint32_t(owner.index)) & 0xFFFFFFu;
   const uint64_t pt = uint64_t(uint32_t(part)) & 0xFFFFFFu;
   return (k << 56) | (ok << 48) | (oi << 24) | pt;
+}
+
+inline uint64_t scoped_object_key(ObjectKind kind, ObjectOwner owner, int part, ObjectScope scope,
+                                  uint64_t session_id) {
+  const uint64_t base = default_object_key(kind, owner, part);
+  if (scope != ObjectScope::session || session_id == 0) return base;
+  // Mix session_id via splitmix64 while preserving the top kind byte so keys stay human-debuggable and disjoint
+  // from session_id == 0 primary keys.
+  uint64_t z = session_id + 0x9e3779b97f4a7c15ull;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+  z = z ^ (z >> 31);
+  const uint64_t kind_bits = base & 0xFF00000000000000ull;
+  return kind_bits | ((base ^ (z & 0x00FFFFFFFFFFFFFFull)) & 0x00FFFFFFFFFFFFFFull);
 }
 
 enum class Access : uint8_t { read = 1, write = 2, read_write = 3 };
@@ -130,7 +173,9 @@ struct ResourceManifest {
   int visits = 0;  // logical visits in one execution of the layers (Inkling: 48)
   int add_object(ResourceObject o) {
     o.id = int(objects.size());
-    if (o.key == 0) o.key = default_object_key(o.kind, o.owner, o.part);
+    o.scope = default_object_scope(o.kind);
+    if (o.scope != ObjectScope::session) o.session_id = 0;
+    if (o.key == 0) o.key = scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
     objects.push_back(std::move(o));
     return objects.back().id;
   }
@@ -148,6 +193,7 @@ struct ManifestRequest {
   int sub_rows = 0;         // layer-by-layer: rows of one sub-batch; 0: the pass's
   int64_t context = 0;      // KV positions the sessions holds at the end of the request (cap)
   int64_t pos_begin = 0;    // prefill: starting KV position for this pass (0 for fresh prompt; >0 for continuation chunks/turns)
+  uint64_t session_id = 0;  // 0: primary/default session; >0: session id stamped onto ObjectScope::session objects
   int round_rows = 0;       // decode: rows of one round (width + 1)
   bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)
   bool kv_draft = false;    // the 2-bit draft of the K/V is kept (strata)

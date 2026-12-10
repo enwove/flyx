@@ -45,6 +45,7 @@ struct DrafterShape {
   bool present = false;
   int hidden = 0, n_heads = 0, n_kv = 0, head_dim = 0, inter = 0, layers = 0, block = 0, n_taps = 0;
   int markov_rank = 0, vocab_out = 0;
+  int stage_taps = 0, ckv_layers = 1;
   std::vector<int> window;       // per layer, 0: full
   uint64_t weight_bytes = 0;
 };
