@@ -3025,16 +3025,18 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       if (!m->states.kv[i].draft) cache_dev_pos[i] = s->device_positions;
   } else {
     const size_t gran = vmm_granularity();
+    bool any_tiered = false;
     int min_dp = INT32_MAX;
     for (size_t i = 0; i < m->states.kv.size(); ++i) {
       if (!tiered_cache(m, m->states.kv[i])) continue;
+      any_tiered = true;
       if (cache_dev_pos[i] >= 0 && cache_dev_pos[i] < s->cap) {
         const size_t row = kv_row_bytes(m->states.kv[i]);
         cache_dev_pos[i] = tiered_device_positions(cache_dev_pos[i], &row, 1, gran, page_eligible);
       }
       min_dp = std::min(min_dp, cache_dev_pos[i]);
     }
-    if (min_dp != INT32_MAX) s->device_positions = min_dp;
+    if (any_tiered) s->device_positions = min_dp;
   }
   auto is_pageable_k = [&](int i, int k) {
     if (k <= 0) return false;

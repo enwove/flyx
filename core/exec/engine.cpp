@@ -10272,6 +10272,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           }
         } else {
           int ord = 0;
+          bool any_tiered = false;
           int min_dp = INT32_MAX;
           for (int si = 0; si < md.n_states; ++si) {
             const auto& st = md.states[si];
@@ -10282,6 +10283,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               int cnt = 0;
               for (size_t o : cand_rows) cnt += (o == rb);
               if (cnt >= 2 && c_ord < int(q.device_positions_per_cache.size())) {
+                any_tiered = true;
                 int dp = q.device_positions_per_cache[size_t(c_ord)];
                 if (dp >= 0 && dp < q_layout.max_ctx) {
                   dp = kv_storage::tiered_device_positions(dp, &rb, 1, size_t(est.kv_mapping_granularity), even_pairs);
@@ -10290,7 +10292,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               }
             }
           }
-          if (min_dp != INT32_MAX) sz.device_positions = min_dp;
+          if (any_tiered) sz.device_positions = min_dp;
         }
       }
       if (q_layout.method == FLYX_KV_STRATA) {
@@ -10975,11 +10977,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const int kv_pos =
             !last_layer_meta[size_t(l)].has_kv
                 ? 0
-                : (opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu)
-                                    : (have_r0_l
-                                           ? std::clamp(last_decode_residency[size_t(l)].kv_device_positions, 0,
-                                                        target_ctx)
-                                           : target_ctx));
+                : (last_layer_meta[size_t(l)].kv_window > 0
+                       ? target_ctx
+                       : (opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu)
+                                           : (have_r0_l
+                                                  ? std::clamp(last_decode_residency[size_t(l)].kv_device_positions, 0,
+                                                               target_ctx)
+                                                  : target_ctx)));
         r0_layers[size_t(l)].kv_device_positions = kv_pos;
         if (last_layer_meta[size_t(l)].has_kv && have_r0_l && opt_.kv_gpu < 0) {
           r0_kv_dev_pos.push_back(kv_pos);
