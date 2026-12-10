@@ -14363,6 +14363,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
   plan::WalkPlan load_wp = plan::floor_plan(manifest);
+  if (!hand_plan_) {
+    // Session KV caches and recurrent states that reside on GPU (not offloaded to host RAM) never occupy host pinned
+    // memory; marking them resident here keeps load phase=2's pinned-budget check accurate at 256K-512K contexts.
+    const bool kv_on_device =
+        (budget_.layout.max_ctx > 0) ? (budget_.layout.device_positions >= budget_.layout.max_ctx)
+                                     : (opt_.kv_gpu < 0);
+    for (const auto& o : manifest.objects) {
+      if (o.kind == interfaces::ObjectKind::recurrent_state ||
+          (kv_on_device && o.kind == interfaces::ObjectKind::kv_exact)) {
+        load_wp.keep[size_t(o.id)] = plan::Keep::resident;
+      }
+    }
+  }
   if (hand_plan_) {
     load_wp.pull_ahead = hand_plan_->pull_ahead;
     load_wp.stage_ahead = hand_plan_->stage_ahead;
@@ -14497,10 +14510,56 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                       double(load_budgets.pinned_bytes) / double(1ull << 20));
           }
         } else {
-          // Even all spillable weights pageable exceeds pinned budget (e.g. session_pinned + KV > pinned budget):
-          // check if spilling all weights makes pinned fit for phase=2 VA reservation (re-tiering happens on decode).
-          log::warn("flyx: load floor_plan exceeds budgets (%s); deferring weight migration", fit_why.c_str());
-          return true;
+          // Even all non-session-pinned weights pageable exceeds pinned budget (e.g. >10 GiB of cold experts at
+          // 384K-512K contexts): allow spilling excess session_pinned weights too (prioritizing session_pinned first)
+          // so load phase=2 still establishes pageable HostSlabs instead of deferring to all-pinned migration.
+          std::vector<int> all_weights;
+          for (const auto& o : manifest.objects) {
+            if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
+            const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+            if (session_pinned_keys_.count(k) != 0) all_weights.push_back(o.id);
+          }
+          all_weights.insert(all_weights.end(), spillable.begin(), spillable.end());
+          auto eval_all = [&](size_t keep_cnt, uint64_t cap, plan::WalkPlan* wp_out, plan::WalkResult* wr_out) -> bool {
+            plan::WalkPlan trial = load_wp;
+            trial.host_pageable.assign(manifest.objects.size(), 0);
+            for (size_t i = keep_cnt; i < all_weights.size(); ++i) {
+              trial.host_pageable[size_t(all_weights[i])] = 1;
+            }
+            plan::WalkResult twr = plan::walk(manifest, trial, wopt);
+            if (!twr.valid || twr.host_peak_bytes > cap) return false;
+            *wp_out = std::move(trial);
+            *wr_out = std::move(twr);
+            return true;
+          };
+          const uint64_t all_cap =
+              eval_all(0, load_pin_target, &best_wp, &best_wr) ? load_pin_target : load_budgets.pinned_bytes;
+          if (eval_all(0, all_cap, &best_wp, &best_wr)) {
+            size_t lo = 0, hi = all_weights.size();
+            while (lo < hi) {
+              const size_t mid = lo + (hi - lo + 1) / 2;
+              plan::WalkPlan twp;
+              plan::WalkResult twr;
+              if (eval_all(mid, all_cap, &twp, &twr)) {
+                lo = mid;
+                best_wp = std::move(twp);
+                best_wr = std::move(twr);
+              } else {
+                hi = mid - 1;
+              }
+            }
+            load_wp = std::move(best_wp);
+            wr = std::move(best_wr);
+            if (opt_.verbose) {
+              log::info("flyx: load phase=2 spilled %zu/%zu total weight objects to pageable host slabs (pinned %.1f / %.1f MiB)",
+                        all_weights.size() - lo, all_weights.size(),
+                        double(wr.host_peak_bytes) / double(1ull << 20),
+                        double(load_budgets.pinned_bytes) / double(1ull << 20));
+            }
+          } else {
+            log::warn("flyx: load floor_plan exceeds budgets (%s); deferring weight migration", fit_why.c_str());
+            return true;
+          }
         }
       } else {
         log::warn("flyx: load floor_plan exceeds budgets (%s); deferring weight migration", fit_why.c_str());

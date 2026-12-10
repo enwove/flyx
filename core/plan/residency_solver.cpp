@@ -258,6 +258,27 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   if (!input.moves_off_device_in_other_phase.empty()) {
     wp.moves_off_device_in_other_phase = input.moves_off_device_in_other_phase;
   }
+  // Keep session KV and recurrent states resident on GPU during prefill when decode also keeps them resident
+  // and VRAM comfortably fits them (eliminates phantom 4-8 GiB host pinned/RAM charges at 256K-512K contexts
+  // and avoids redundant KV D2H/H2D round-trips).
+  if (input.decode_resident_in_other_phase.size() == m.objects.size()) {
+    uint64_t kv_res_bytes = 0;
+    for (const auto& o : m.objects) {
+      if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
+          input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
+        kv_res_bytes += o.bytes;
+      }
+    }
+    if (kv_res_bytes > 0 &&
+        (input.budgets.device_bytes == 0 || kv_res_bytes <= (input.budgets.device_bytes * 2u) / 3u)) {
+      for (const auto& o : m.objects) {
+        if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
+            input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
+          wp.keep[size_t(o.id)] = Keep::resident;
+        }
+      }
+    }
+  }
 
   std::vector<int> streamed_weights;
   for (size_t g = 0; g < classes.size(); ++g) {
