@@ -1277,6 +1277,9 @@ bool Engine::plan_boundary(Session& s, const GenerateRequest& req, int reused, s
     *note = "forced shape";
     return false;
   }
+  if (unified_loop_available() && !plan::use_new_planner()) {
+    return false;
+  }
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
     ++dyn_.boundary;
@@ -4677,7 +4680,7 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
       }
     }
     if (const auto rc = begin_forced_shape_locked(s, note); rc && *rc != 0) return *rc;
-  } else if (from < to && !plan::use_new_planner() && !owns_forced_shape(s)) {
+  } else if (from < to && !plan::use_new_planner() && !owns_forced_shape(s) && !unified_loop_available()) {
     const BorrowAttempt attempt = begin_prefill_borrow_locked(s, from, to, note);
     if (attempt == BorrowAttempt::kIsolated) {
       s.discard_after_isolation(borrow_.isolated_reason);

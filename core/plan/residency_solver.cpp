@@ -291,6 +291,23 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     return ev;
   };
 
+  // 0. If live runtime HostSlabs have already locked each object's host tier (pinned vs pageable),
+  //    honor those exact tiers directly in ONE walk (zero tier mismatches, zero host-tier re-search).
+  if (input.fixed_host_pageable.size() == m.objects.size()) {
+    wp.host_pageable = input.fixed_host_pageable;
+    bool any_streamed_pageable = false;
+    for (size_t id = 0; id < m.objects.size(); ++id) {
+      if (wp.keep[id] == Keep::host_read) wp.host_pageable[id] = 0;
+      if (wp.keep[id] == Keep::streamed && wp.host_pageable[id] != 0) any_streamed_pageable = true;
+    }
+    if (!any_streamed_pageable) {
+      wp.stage_ahead = 0;
+    } else if (wp.stage_ahead <= 0) {
+      wp.stage_ahead = std::max(pull_ahead, 1);
+    }
+    return eval_wp(wp);
+  }
+
   // 1. Try all streamed weights pinned first (0 staging time, 0 staging ring).
   EvaluatedPlan all_pinned = eval_wp(wp);
   if (!all_pinned.wr.valid) return all_pinned;
@@ -1496,7 +1513,12 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
           if (!dev_fits(cur)) return cur;
 
           // Phase 1: Stall-Elimination Marginal-Gain Loop (weights and row_result holds compete on dt / dv).
-          while (cur.timing.valid && cur.timing.exposed_transfer_total_ms > kMsEps) {
+          const size_t seed_walk_start = out.walks_evaluated;
+          const size_t kMaxSeedWalks = input.max_seed_walks > 0 ? input.max_seed_walks : 120;
+          int phase1_iters = 0;
+          while (cur.timing.valid && cur.timing.exposed_transfer_total_ms > kMsEps && phase1_iters < 32 &&
+                 (out.walks_evaluated - seed_walk_start) < kMaxSeedWalks) {
+            ++phase1_iters;
             std::vector<double> class_stall_weight(classes.size(), 0.0);
             std::vector<double> row_stall_weight(row_gap_objs.size(), 0.0);
             auto credit_pieces = [&](const std::vector<Piece>& pieces, double exp_ms) {
@@ -1536,7 +1558,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               const double db = class_stall_weight[b] / double(std::max<uint64_t>(classes[b].bytes, 1));
               return da != db ? da > db : a < b;
             });
-            if (cand_classes.size() > 8) cand_classes.resize(8);
+            if (cand_classes.size() > 4) cand_classes.resize(4);
 
             std::vector<size_t> cand_rows;
             for (size_t r = 0; r < row_gap_objs.size(); ++r) {
@@ -1547,7 +1569,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               const double db = row_stall_weight[b] / double(std::max<uint64_t>(row_gap_objs[b].bytes, 1));
               return da != db ? da > db : a < b;
             });
-            if (cand_rows.size() > 6) cand_rows.resize(6);
+            if (cand_rows.size() > 3) cand_rows.resize(3);
 
             if (cand_classes.empty() && cand_rows.empty()) break;
 
@@ -1633,6 +1655,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
           std::vector<uint8_t> row_rejected(row_gap_objs.size(), 0);
           std::vector<uint8_t> class_rejected(classes.size(), 0);
           for (;;) {
+            if ((out.walks_evaluated - seed_walk_start) >= kMaxSeedWalks) break;
             const bool need_ram_repair =
                 (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes);
             std::vector<PackItem> items;
@@ -1743,10 +1766,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             if (!added_any) break;
           }
 
-          // Phase 3: Local 1-Swap Refinement at the VRAM boundary (bounded top-16 candidates when classes > 16).
+          // Phase 3: Local 1-Swap Refinement at the VRAM boundary (bounded top-6 candidates).
           bool improved_swap = true;
           int swap_rounds = 0;
-          while (improved_swap && swap_rounds < 3) {
+          while (improved_swap && swap_rounds < 2 && (out.walks_evaluated - seed_walk_start) < kMaxSeedWalks) {
             improved_swap = false;
             ++swap_rounds;
             const bool stalled = cur.timing.exposed_transfer_total_ms > kMsEps;
@@ -1788,13 +1811,14 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 return classes[a].moves_off_other_phase < classes[b].moves_off_other_phase;
               return classes[a].bytes < classes[b].bytes;
             });
-            constexpr size_t kMaxPhase3Cands = 16;
+            constexpr size_t kMaxPhase3Cands = 6;
             if (out_cands.size() > kMaxPhase3Cands) out_cands.resize(kMaxPhase3Cands);
             if (in_cands.size() > kMaxPhase3Cands) in_cands.resize(kMaxPhase3Cands);
 
             for (size_t out_g : out_cands) {
-              if (improved_swap) break;
+              if (improved_swap || (out.walks_evaluated - seed_walk_start) >= kMaxSeedWalks) break;
               for (size_t in_g : in_cands) {
+                if ((out.walks_evaluated - seed_walk_start) >= kMaxSeedWalks) break;
                 if (in_g == out_g) continue;
                 if (input.budgets.device_bytes > 0 &&
                     classes[in_g].bytes > classes[out_g].bytes + dev_spare + wopt.held_granule_bytes) {
@@ -1825,7 +1849,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
 
         std::vector<uint8_t> hold_none(m.objects.size(), 0);
         EvaluatedPlan cur = run_knapsack_seed(hold_none);
-        if (!row_gap_objs.empty()) {
+        if (!row_gap_objs.empty() && (!cur.feasible || cur.timing.exposed_transfer_total_ms > kMsEps)) {
           // Seed B: start with all gap row_result objects held in shared stream_arena slots (capturing time-multiplexed
           // lifetime sharing across sequential hidden vectors), then pack remaining VRAM with weights.
           std::vector<uint8_t> hold_all(m.objects.size(), 0);
@@ -1975,6 +1999,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     sub.build_other_phase_mask = {};
     sub.build_pinned_in_other_phase_mask = {};
     sub.build_decode_resident_mask = {};
+    sub.build_fixed_host_pageable_mask = {};
     sub.budget_for_shape = {};
     sub.candidate_shapes.clear();
     sub.manifest = &m;
@@ -1997,6 +2022,11 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       sub.decode_resident_in_other_phase = input.build_decode_resident_mask(m);
     } else {
       sub.decode_resident_in_other_phase.clear();
+    }
+    if (input.build_fixed_host_pageable_mask) {
+      sub.fixed_host_pageable = input.build_fixed_host_pageable_mask(m);
+    } else {
+      sub.fixed_host_pageable.clear();
     }
 
     ResidencySolverResult r = solve_single_shape(sub);

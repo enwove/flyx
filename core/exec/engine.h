@@ -17,9 +17,12 @@
 #include <vector>
 
 #include "core/exec/apply_candidate.h"
+#include "core/exec/execution_loop.h"
 #include "core/exec/measurement_sink.h"
+#include "core/exec/plan_allocator.h"
 #include "core/exec/plan_runtime.h"
 #include "core/exec/plan_shadow.h"
+#include "core/exec/probe_lite.h"
 #include "core/exec/shape_executor.h"
 #include "core/exec/step4_plan_trace.h"
 #include "core/exec/telemetry.h"
@@ -37,9 +40,11 @@
 #include "core/plan/request_plan.h"
 #include "core/plan/residency.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/hardware_speeds.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/speed_table.h"
+#include "core/plan/unified_planner.h"
 #include "core/os/os.h"
 #include "core/render/chat.h"
 #include "core/speculation/calibrate.h"
@@ -497,6 +502,16 @@ class Engine {
                                     bool seed_only = false);
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
+
+  // Unified execution loop entry points (core/exec/execution_loop.h):
+  // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
+  bool unified_loop_available() const;
+  exec::LoopContext make_unified_loop_context();
+  flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
+  const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
+  const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
+  const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
+  void clear_unified_runtime();
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
@@ -1612,6 +1627,15 @@ class Engine {
   };
   CachedDecodeResourcePlan cached_decode_plan_;
   CachedPrefillResourcePlan cached_prefill_plan_;
+
+  // Unified 2D offload planner + probe-lite hardware speeds + compiled PlanAllocator + lowered wide prefill cache.
+  plan::HardwareSpeeds hardware_speeds_;
+  plan::SpeedFeedbackQueue speed_feedback_;
+  plan::UnifiedPlanner unified_planner_;
+  exec::PlanAllocator plan_allocator_;
+  std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
+  std::optional<plan::PrefillBudgets> steady_decode_budgets_;
+  bool unified_manifest_ready_ = false;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

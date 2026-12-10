@@ -383,6 +383,23 @@ bool Generation::admit(bool wait) {
   }
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
+  if (e_->unified_loop_available() && !e_->owns_forced_shape(*s_) && !plan::use_new_planner()) {
+    interfaces::SessionBinding sb;
+    sb.session_id = 0;  // primary paged KV slot; multi-session binding enabled in CUDA paged runtime (Step 5)
+    sb.pos_begin = reused;
+    sb.context_cap = e_->options().max_ctx;
+    sb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
+    sb.kv_draft = (e_->options().kv_method != "exact");
+    sb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
+    sb.expert_group_size = 8;
+    unified_loop_.bind(e_->make_unified_loop_context(), sb);
+    unified_active_ = true;
+    unified_prefill_planned_ = false;
+    unified_prefill_passes_.clear();
+    unified_prefill_pass_idx_ = 0;
+    unified_prefill_handle_ = nullptr;
+    unified_prefill_timing_pending_ = false;
+  }
   shadow_begin(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   for (int32_t at : req_.checkpoints) {
@@ -474,7 +491,17 @@ bool Generation::prefill(bool wait) {
   int end = 0;
   int crossed = -1;
   const bool use_request_prefill_plan = plan::use_new_planner() && !e_->owns_forced_shape(*s_);
-  if (use_request_prefill_plan) {
+  const bool use_unified_prefill = unified_active_ && !use_request_prefill_plan && !e_->owns_forced_shape(*s_);
+  flyx_plan* unified_handle = nullptr;
+  if (use_unified_prefill) {
+    if (unified_prefill_timing_pending_ && unified_prefill_pass_rows_ > 0) {
+      unified_record_prefill_metrics(unified_prefill_pass_rows_, unified_prefill_pass_pos_,
+                                     std::max(0.0, os::now_ms() - unified_prefill_pass_t0_));
+      unified_prefill_timing_pending_ = false;
+    }
+    const flyx_seq_limits lim = e_->pass_limits(*s_);
+    if (!unified_prepare_prefill_pass(align, lim, &end, &crossed, &unified_handle)) return false;
+  } else if (use_request_prefill_plan) {
     const flyx_seq_limits lim = e_->pass_limits(*s_);
     if (!step4_prefill_picked_) {
       if (!step4_prepare_prefill_once(align, lim)) return false;
@@ -597,13 +624,21 @@ bool Generation::prefill(bool wait) {
   const bool trace_prefill_pass = use_request_prefill_plan && step4_prefill_trace_active_;
   const double step4_pass_t0 = trace_prefill_pass ? os::now_ms() : 0.0;
   const double submitted = (epoch || shadow_sub) ? os::now_ms() : 0;
-  flyx_plan* active_pf_plan = use_request_prefill_plan ? step4_prefill_handle_ : e_->active_prefill_plan(*s_);
-  if (!active_pf_plan) return fail("new planner prefill refused: no lowered prefill plan handle", false);
-  {
+  flyx_plan* active_pf_plan = use_unified_prefill ? unified_handle
+                              : use_request_prefill_plan ? step4_prefill_handle_
+                                                         : e_->active_prefill_plan(*s_);
+  if (!active_pf_plan) return fail("prefill refused: no lowered prefill plan handle", false);
+  if (!use_unified_prefill) {
     std::string publish_err;
     if (!e_->publish_prefill_resource_plan(*s_, end - pos_, pos_, use_request_prefill_plan ? &step4_prefill_plan_ : nullptr,
                                            &publish_err, n_))
       return fail(publish_err, false);  // F-12: a refused resource plan fails the request, never stale lists
+  }
+  if (use_unified_prefill) {
+    unified_prefill_pass_t0_ = os::now_ms();
+    unified_prefill_pass_rows_ = end - pos_;
+    unified_prefill_pass_pos_ = pos_;
+    unified_prefill_timing_pending_ = true;
   }
   bool waited_for_pass = false;
   if (!multimodal) {
@@ -856,7 +891,11 @@ bool Generation::finish_prefill() {
     // reused prompt ran no prefill (its pins are already resident with the live state).
     if (result_.usage.reused_tokens < n_) {
       std::string dec_err;
-      if (!e_->ensure_decode_resource_plan(&dec_err)) return fail(dec_err, false);
+      if (unified_active_) {
+        if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
+      } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
+        return fail(dec_err, false);
+      }
     }
     if (!checkpoint_prompt_end()) return fail("could not checkpoint the prefilled prompt", true);
     step4_complete_pending_last_pass();
@@ -880,6 +919,11 @@ bool Generation::finish_prefill() {
   }
   flyx_round_result r{};
   if (api_->read(s_->seq(), &r) != 0) return fail(std::string("read: ") + api_->last_error(), true);
+  if (unified_active_ && unified_prefill_timing_pending_ && unified_prefill_pass_rows_ > 0) {
+    unified_record_prefill_metrics(unified_prefill_pass_rows_, unified_prefill_pass_pos_,
+                                   std::max(0.0, os::now_ms() - unified_prefill_pass_t0_));
+    unified_prefill_timing_pending_ = false;
+  }
   step4_complete_pending_last_pass();
   s_->record(r, -2);
   if (rejected(r, false) >= 0) return fail("the first token does not fit the reply's grammar", true);
@@ -912,10 +956,11 @@ bool Generation::finish_prefill() {
   {
     std::string dec_err;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
-    // them again. Ensure the decode plan (phase 1: resident pins filled from the host write-backs)
-    // is active here so its cost rides in prefill_ms, without re-publishing when end_prefill_borrow /
-    // forced_shape already transitioned active_resource_phase_ to 1 (avoids duplicate 650 MiB KV H2D).
-    if (!e_->ensure_decode_resource_plan(&dec_err)) {
+    // them again. Transition to the canonical steady decode layout R_home(n_) via the unified loop
+    // (or legacy ensure_decode_resource_plan when unified loop is inactive) so its cost rides in prefill_ms.
+    if (unified_active_) {
+      if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
+    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
       return fail(dec_err, false);
     }
   }
@@ -1538,7 +1583,27 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
   }
   {
     std::string dec_err;
-    if (!e_->ensure_decode_resource_plan(&dec_err)) {
+    if (unified_active_) {
+      // Unified loop stage 1-3 for decode/speculative round:
+      // Steady rounds #2..#N hit UnifiedPlanner + PlanAllocator fast-path cache in microseconds (0 moves, 0 VMM).
+      plan::WorkBatch dec_work;
+      dec_work.rows = 1 + std::max(0, round.width);
+      dec_work.pos_begin = static_cast<int64_t>(s_->tokens().size());
+      dec_work.max_ctx = e_->options().max_ctx;
+      dec_work.session_id = 0;
+      dec_work.round_width = std::max(0, round.width);
+      dec_work.is_decode_round = true;
+      dec_work.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
+      dec_work.kv_draft = (e_->options().kv_method != "exact");
+      dec_work.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
+      dec_work.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
+      const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
+      if (!prep.ok) {
+        if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
+        fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
+        return false;
+      }
+    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
       if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
       fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
       return false;
@@ -1724,6 +1789,9 @@ bool Generation::round(bool wait, bool* busy) {
     const int drafted = was.adaptive && r.n_drafts > 0 ? r.n_drafts : was.width;
     u.drafted += drafted;
     const int obs_rows = 1 + std::max(0, drafted);
+    if (unified_active_ && took > 0.0) {
+      unified_record_decode_metrics(obs_rows, ran_at, took);
+    }
     if (step4_planned_decode_) {
       e_->step4_record_decode_timing(obs_rows, ran_at, r.n_tokens, took, step4_prefill_plan_.decode_layers);
     } else if (was_step4_valid) {
@@ -1843,6 +1911,344 @@ bool Generation::finish_up() {
   restore_forced_width();
   phase_ = Phase::kDone;
   return false;
+}
+
+bool Generation::unified_ensure_decode_home(std::string* err) {
+  if (!unified_active_) return true;
+  plan::WorkBatch dec_work;
+  dec_work.rows = 1;
+  dec_work.pos_begin = pos_;
+  dec_work.max_ctx = e_->options().max_ctx;
+  dec_work.session_id = 0;
+  dec_work.round_width = 0;
+  dec_work.is_decode_round = true;
+  dec_work.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
+  dec_work.kv_draft = (e_->options().kv_method != "exact");
+  dec_work.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
+  dec_work.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
+  const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
+  if (!prep.ok) {
+    if (err) *err = prep.error;
+    return false;
+  }
+  return true;
+}
+
+bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& lim, int* end_out, int* crossed_out,
+                                              flyx_plan** handle_out) {
+  const int remaining = std::max(1, n_ - pos_);
+  const int next_cut = cut_ < cuts_.size() ? cuts_[cut_] : n_;
+
+  auto build_wide_work = [&](int rows) {
+    plan::WorkBatch wb;
+    wb.rows = rows;
+    wb.pos_begin = pos_;
+    wb.max_ctx = e_->options().max_ctx;
+    wb.session_id = 0;
+    wb.round_width = 0;
+    wb.is_decode_round = false;
+    wb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
+    wb.kv_draft = (e_->options().kv_method != "exact");
+    wb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
+    wb.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
+    return wb;
+  };
+
+  if (!unified_prefill_planned_) {
+    // Plan once across the whole remaining prompt (e.g. 32K or 128K) so multi-pass chunked prefill never
+    // ping-pongs back to R_home between chunks!
+    const plan::WorkBatch full_work = build_wide_work(remaining);
+    const exec::PreparedStep prep = unified_loop_.prepare_step(full_work);
+    if (!prep.ok) return fail(prep.error, false);
+    result_.plan_ms += prep.plan_ms;
+    unified_prefill_plan_ = prep.plan;
+    if (e_->options().verbose) {
+      const auto& sh = prep.plan.shape;
+      const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+      log::info("flyx: unified plan (rows=%d, pos=%lld): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
+                "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_home=%.1f ms | held=%.1f MiB",
+                remaining, (long long)pos_, pr,
+                sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
+                prep.plan.cache_hit ? 1 : 0, prep.plan_ms, prep.allocate_ms, prep.plan.move_in_ms, prep.plan.exec_ms,
+                prep.plan.move_home_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20));
+    }
+
+    const int planned_pass = (prep.plan.shape.pass_rows > 0 && prep.plan.shape.pass_rows < remaining)
+                                 ? prep.plan.shape.pass_rows
+                                 : remaining;
+    const int explicit_chunk = e_->options().prefill_chunk;
+    int capped_pass = std::max(1, std::min(planned_pass, lim.max_rows > 0 ? lim.max_rows : planned_pass));
+    if (explicit_chunk > 0) capped_pass = std::min(capped_pass, explicit_chunk);
+
+    // Materialize exact pass widths respecting checkpoint cuts, explicit prefill_chunk, and backend alignment.
+    unified_prefill_passes_.clear();
+    unified_prefill_pass_idx_ = 0;
+    int cur = pos_;
+    size_t cidx = cut_;
+    while (cur < n_) {
+      int step_end = std::min(n_, cur + capped_pass);
+      while (cidx < cuts_.size() && cuts_[cidx] <= cur) ++cidx;
+      if (cidx < cuts_.size() && cuts_[cidx] < step_end) {
+        const int c = cuts_[cidx];
+        const bool alone = cidx + 1 >= cuts_.size() || cuts_[cidx + 1] >= step_end;
+        const bool kept = align > 1 && (c == step_end / align * align || (api_->prefill_snapshot && alone));
+        if (!(kept && step_end - c <= lim.max_snap_lag)) step_end = c;
+      }
+      if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && cur >= fresh_.cut) {
+        if (const int rows = Session::first_long_pass(n_ - cur, capped_pass)) {
+          step_end = std::min(step_end, cur + rows);
+        }
+      }
+      if (step_end <= cur) step_end = std::min(n_, cur + std::max(align, 1));
+      unified_prefill_passes_.push_back(step_end - cur);
+      cur = step_end;
+    }
+    unified_prefill_planned_ = true;
+
+    // Helper: project the already-solved multi-pass UnifiedPlan onto an individual chunk width without re-running
+    // the multi-shape solver or changing resident weights between chunks.
+    auto make_chunk_plan = [&](int chunk_rows) -> plan::UnifiedPlan {
+      plan::UnifiedPlan cp = unified_prefill_plan_;
+      cp.shape.rows = chunk_rows;
+      cp.shape.pass_rows = chunk_rows;
+      if (cp.shape.order == interfaces::ManifestOrder::layer_by_layer &&
+          (cp.shape.sub_rows <= 0 || cp.shape.sub_rows >= chunk_rows)) {
+        cp.shape.order = interfaces::ManifestOrder::pass_by_pass;
+        cp.shape.sub_rows = 0;
+      }
+      const auto& bs = unified_prefill_plan_.shape;
+      const bool shape_changed =
+          (cp.shape.rows != bs.rows || cp.shape.pass_rows != bs.pass_rows || cp.shape.order != bs.order ||
+           cp.shape.sub_rows != bs.sub_rows);
+      if (shape_changed) {
+        cp.walk_plan.keep.clear();  // force key-based projection in PlanAllocator for the chunk manifest
+        uint64_t h = cp.layout_hash;
+        h ^= uint64_t(cp.shape.rows) * 1099511628211ull;
+        h ^= (uint64_t(int(cp.shape.order)) << 32) ^ uint64_t(cp.shape.sub_rows);
+        cp.layout_hash = h;
+      }
+      return cp;
+    };
+
+    // If the first chunk was narrowed by a cut/limit/explicit_chunk relative to the full planned pass width,
+    // publish the exact chunk width so StepExecutor's step lists and lowered plan match `end - pos_` 1-to-1.
+    const int first_rows = unified_prefill_passes_.front();
+    plan::HandPlanShape pass_shape = unified_prefill_plan_.shape;
+    if (first_rows != planned_pass) {
+      const plan::WorkBatch chunk_work = build_wide_work(first_rows);
+      const plan::UnifiedPlan chunk_plan = make_chunk_plan(first_rows);
+      exec::PreparedStep chunk_prep = unified_loop_.prepare_with_plan(chunk_work, chunk_plan);
+      if (!chunk_prep.ok) {
+        chunk_prep = unified_loop_.prepare_step(chunk_work);
+        if (!chunk_prep.ok) return fail(chunk_prep.error, false);
+        result_.plan_ms += chunk_prep.plan_ms;
+      }
+      pass_shape = chunk_prep.plan.shape;
+      const int eff_first = (pass_shape.pass_rows > 0 && pass_shape.pass_rows < first_rows)
+                                ? pass_shape.pass_rows
+                                : first_rows;
+      if (eff_first < first_rows) {
+        unified_prefill_passes_[0] = eff_first;
+        unified_prefill_passes_.insert(unified_prefill_passes_.begin() + 1, first_rows - eff_first);
+      }
+    }
+    std::string low_err;
+    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(pass_shape, &low_err);
+    if (!unified_prefill_handle_) {
+      return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, false);
+    }
+  } else {
+    if (unified_prefill_pass_idx_ >= unified_prefill_passes_.size()) {
+      return fail("unified prefill pass schedule exhausted", false);
+    }
+    const int next_rows = unified_prefill_passes_[unified_prefill_pass_idx_];
+    const plan::WorkBatch chunk_work = build_wide_work(next_rows);
+    plan::UnifiedPlan chunk_plan = unified_prefill_plan_;
+    chunk_plan.shape.rows = next_rows;
+    chunk_plan.shape.pass_rows = next_rows;
+    if (chunk_plan.shape.order == interfaces::ManifestOrder::layer_by_layer &&
+        (chunk_plan.shape.sub_rows <= 0 || chunk_plan.shape.sub_rows >= next_rows)) {
+      chunk_plan.shape.order = interfaces::ManifestOrder::pass_by_pass;
+      chunk_plan.shape.sub_rows = 0;
+    }
+    const auto& bs = unified_prefill_plan_.shape;
+    const bool shape_changed =
+        (chunk_plan.shape.rows != bs.rows || chunk_plan.shape.pass_rows != bs.pass_rows ||
+         chunk_plan.shape.order != bs.order || chunk_plan.shape.sub_rows != bs.sub_rows);
+    if (shape_changed) {
+      chunk_plan.walk_plan.keep.clear();
+      uint64_t h = chunk_plan.layout_hash;
+      h ^= uint64_t(chunk_plan.shape.rows) * 1099511628211ull;
+      h ^= (uint64_t(int(chunk_plan.shape.order)) << 32) ^ uint64_t(chunk_plan.shape.sub_rows);
+      chunk_plan.layout_hash = h;
+    }
+    exec::PreparedStep chunk_prep = unified_loop_.prepare_with_plan(chunk_work, chunk_plan);
+    if (!chunk_prep.ok) {
+      chunk_prep = unified_loop_.prepare_step(chunk_work);
+      if (!chunk_prep.ok) return fail(chunk_prep.error, false);
+      result_.plan_ms += chunk_prep.plan_ms;
+    }
+    const plan::HandPlanShape pass_shape = chunk_prep.plan.shape;
+    const int eff_next = (pass_shape.pass_rows > 0 && pass_shape.pass_rows < next_rows)
+                             ? pass_shape.pass_rows
+                             : next_rows;
+    if (eff_next < next_rows) {
+      unified_prefill_passes_[unified_prefill_pass_idx_] = eff_next;
+      unified_prefill_passes_.insert(unified_prefill_passes_.begin() + int(unified_prefill_pass_idx_) + 1,
+                                     next_rows - eff_next);
+    }
+    std::string low_err;
+    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(pass_shape, &low_err);
+    if (!unified_prefill_handle_) {
+      return fail(low_err.empty() ? "unified prefill chunk plan lowering failed" : low_err, false);
+    }
+  }
+
+  const int pass_rows = unified_prefill_passes_[unified_prefill_pass_idx_++];
+  const int end = pos_ + pass_rows;
+  int crossed = -1;
+  if (next_cut < end) {
+    const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
+    const bool kept = align > 1 && (next_cut == end / align * align || (api_->prefill_snapshot && alone));
+    if (kept && end - next_cut <= lim.max_snap_lag) crossed = next_cut;
+  }
+  *end_out = end;
+  *crossed_out = crossed;
+  *handle_out = unified_prefill_handle_;
+  return true;
+}
+
+void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
+  if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  plan::ExecutionMetrics m;
+  m.rows = rows;
+  m.ctx_pos = pos_begin;
+  m.is_decode_round = false;
+  m.compute_ms = elapsed_ms;
+  // Only feed total_flops into pure GPU compute FLOP/s when the pass did not stream weights from pageable host slabs
+  // (otherwise wall_ms mixes CPU staging + PCIe transfer with GPU compute and underestimates gpu_compute_flops_per_ms).
+  if (unified_prefill_plan_.walk_result.pageable_bytes == 0) {
+    // Count visits per physical block from prefill_program() so looped architectures (e.g. Inkling-2) account for
+    // every visit, plus causal/windowed SDPA FLOPs.
+    const flyx_model_desc& d = e_->model().desc();
+    std::vector<int> block_visits(size_t(std::max(d.n_blocks, 0)), 0);
+    const auto prog = e_->model().prefill_program();
+    if (!prog.empty()) {
+      for (const flyx_node& n : prog) {
+        if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
+          ++block_visits[size_t(n.block)];
+        }
+      }
+    } else {
+      std::fill(block_visits.begin(), block_visits.end(), 1);
+    }
+    const double avg_ctx = double(std::max<int64_t>(pos_begin, 0)) + 0.5 * double(rows);
+    double flops_per_row = 0.0;
+    double fixed_flops = 0.0;
+    for (int32_t i = 0; i < d.n_blocks; ++i) {
+      const int visits = block_visits[size_t(i)];
+      if (visits <= 0) continue;
+      const flyx_block& blk = d.blocks[i];
+      double blk_flops = 0.0;
+      if (blk.kind == FLYX_BLOCK_ATTN) {
+        const auto& a = blk.attn;
+        const double eff_ctx = a.window > 0 ? std::min(avg_ctx, double(a.window)) : avg_ctx;
+        blk_flops = 2.0 * double(a.hidden) * (2.0 * double(a.n_heads + a.n_kv) * double(a.head_dim)) +
+                    4.0 * double(a.n_heads) * double(a.head_dim) * eff_ctx;
+      } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
+        const auto& a = blk.rel_attn;
+        const double eff_ctx = a.window > 0 ? std::min(avg_ctx, double(a.window)) : avg_ctx;
+        blk_flops = 2.0 * double(a.hidden) *
+                        (2.0 * double(a.n_heads + a.n_kv) * double(a.head_dim) + double(a.n_heads) * double(a.d_rel)) +
+                    4.0 * double(a.n_heads) * double(a.head_dim) * eff_ctx;
+      } else if (blk.kind == FLYX_BLOCK_GDN) {
+        const auto& g = blk.gdn;
+        const double c = double(2 * g.nk * g.dk + g.nv * g.dv);
+        blk_flops = 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
+      } else if (blk.kind == FLYX_BLOCK_MLP) {
+        blk_flops = 6.0 * double(blk.mlp.hidden) * double(blk.mlp.inter);
+      } else if (blk.kind == FLYX_BLOCK_MOE) {
+        blk_flops = 6.0 * double(blk.moe.hidden) * double(blk.moe.inter) * double(std::max(blk.moe.top_k, 1)) +
+                    (blk.moe.shared_inter > 0 ? 6.0 * double(blk.moe.hidden) * double(blk.moe.shared_inter) : 0.0);
+      } else if (blk.kind == FLYX_BLOCK_HEAD) {
+        fixed_flops += 2.0 * double(blk.head.hidden) * double(blk.head.vocab_out) * double(visits);
+      }
+      flops_per_row += blk_flops * double(visits);
+    }
+    m.total_flops = flops_per_row * double(rows) + fixed_flops;
+  }
+  unified_loop_.observe_step(m);
+}
+
+void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
+  if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  plan::ExecutionMetrics m;
+  m.rows = rows;
+  m.ctx_pos = pos_begin;
+  m.is_decode_round = true;
+  m.compute_ms = elapsed_ms;
+  // Only feed decode weight bytes into GPU HBM bandwidth when the active decode layout is 100% GPU-resident;
+  // otherwise PCIe host_read / CPU host_compute stalls would drag gpu_hbm_bytes_per_ms downward and bust wide_cache_.
+  bool all_gpu_resident = true;
+  if (const auto* alloc = unified_loop_.context().allocator) {
+    const auto& layers = alloc->active_layers();
+    if (layers.empty()) all_gpu_resident = false;
+    for (const auto& l : layers) {
+      if (!l.dense_on_device || (l.total_experts > 0 && l.resident_experts < l.total_experts)) {
+        all_gpu_resident = false;
+        break;
+      }
+    }
+  } else {
+    all_gpu_resident = false;
+  }
+  if (all_gpu_resident) {
+    const flyx_model_desc& d = e_->model().desc();
+    std::vector<int> block_visits(size_t(std::max(d.n_blocks, 0)), 0);
+    const auto prog = e_->model().prefill_program();
+    if (!prog.empty()) {
+      for (const flyx_node& n : prog) {
+        if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
+          ++block_visits[size_t(n.block)];
+        }
+      }
+    } else {
+      std::fill(block_visits.begin(), block_visits.end(), 1);
+    }
+    double dec_bytes = 0.0;
+    auto wb = [&](int w) -> double {
+      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0.0;
+      double b = double(d.weights[w].t->nbytes);
+      if (d.weights[w].scale) b += double(d.weights[w].scale->nbytes);
+      if (d.weights[w].scale2) b += double(d.weights[w].scale2->nbytes);
+      return b;
+    };
+    for (int32_t i = 0; i < d.n_blocks; ++i) {
+      const int visits = block_visits[size_t(i)];
+      if (visits <= 0) continue;
+      const flyx_block& blk = d.blocks[i];
+      double blk_b = 0.0;
+      if (blk.kind == FLYX_BLOCK_ATTN) {
+        blk_b = wb(blk.attn.q) + wb(blk.attn.k) + wb(blk.attn.v) + wb(blk.attn.o);
+      } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
+        blk_b = wb(blk.rel_attn.q) + wb(blk.rel_attn.k) + wb(blk.rel_attn.v) + wb(blk.rel_attn.o) + wb(blk.rel_attn.rel);
+      } else if (blk.kind == FLYX_BLOCK_GDN) {
+        blk_b = wb(blk.gdn.qkv) + wb(blk.gdn.z) + wb(blk.gdn.out);
+      } else if (blk.kind == FLYX_BLOCK_MLP) {
+        blk_b = wb(blk.mlp.gate) + wb(blk.mlp.up) + wb(blk.mlp.down);
+      } else if (blk.kind == FLYX_BLOCK_MOE && blk.moe.n_experts > 0) {
+        const double share =
+            double(std::min(blk.moe.n_experts, rows * std::max(blk.moe.top_k, 1))) / double(blk.moe.n_experts);
+        blk_b = (wb(blk.moe.gate_up) + wb(blk.moe.gate) + wb(blk.moe.up) + wb(blk.moe.down)) * share +
+                wb(blk.moe.router);
+      } else if (blk.kind == FLYX_BLOCK_HEAD) {
+        blk_b = wb(blk.head.w);
+      }
+      dec_bytes += blk_b * double(visits);
+    }
+    m.total_weight_bytes = dec_bytes;
+  }
+  unified_loop_.observe_step(m);
 }
 
 int generate(Session& s, const GenerateRequest& req, const TextSink& sink, GenerateResult* result, std::string* err) {

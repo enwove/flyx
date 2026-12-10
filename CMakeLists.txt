@@ -207,9 +207,11 @@ add_library(flyx_core STATIC
   core/plan/price.cpp
   core/plan/residency.cpp
   core/plan/hand_plan.cpp
+  core/plan/hardware_speeds.cpp
   core/plan/residency_solver.cpp
   core/plan/resource_walk.cpp
   core/plan/stream_arena.cpp
+  core/plan/unified_planner.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
   core/plan/stage_schedule.cpp
@@ -224,8 +226,11 @@ add_library(flyx_core STATIC
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
+  core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp
+  core/exec/plan_allocator.cpp
+  core/exec/probe_lite.cpp
   core/exec/generation.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp

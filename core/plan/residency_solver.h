@@ -195,6 +195,10 @@ struct ResidencySolverInput {
   // Optional per-object flag: 1 if decode keeps the object Keep::resident (weights + visit kv_exact / recurrent_state).
   // Used together with decode_held_peak_bytes to price non-overlappable decode copy-back, KV reload, and transition VMM.
   std::vector<uint8_t> decode_resident_in_other_phase;
+  // Optional per-object flag (non-empty when runtime HostSlabs are already allocated at load phase=2):
+  // 1 if the object's host slab is pageable, 0 if pinned. When set, the solver respects the exact live host slab
+  // tiers (never emitting tier mismatches) and evaluates one exact walk instead of searching host-tier splits.
+  std::vector<uint8_t> fixed_host_pageable;
   uint64_t decode_held_peak_bytes = 0;
   // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
@@ -204,10 +208,12 @@ struct ResidencySolverInput {
   OtherPhaseMaskFn build_other_phase_mask;
   OtherPhaseMaskFn build_pinned_in_other_phase_mask;
   OtherPhaseMaskFn build_decode_resident_mask;
+  OtherPhaseMaskFn build_fixed_host_pageable_mask;
   BudgetForShapeFn budget_for_shape;
   std::vector<HandPlanShape> candidate_shapes;
   int min_shape_rows = 512;
   int max_shape_rows = 0;  // 0 = uncapped (up to shape.rows); >0 caps sub-pass rows (e.g. CUDA kMaxPrefillRows=16384)
+  size_t max_seed_walks = 120;  // per-seed walk cap for marginal-gain knapsack (0 = default 120)
   // Candidate ring depths to search. Empty defaults to {1, 2} for pull_ahead and {1, 2} for stage_ahead.
   std::vector<int> candidate_pull_ahead;
   std::vector<int> candidate_stage_ahead;

@@ -738,9 +738,11 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     if (options.include_lent_in_arena) return false;
     if (p.bytes == 0 || p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
     if (plan.keep[size_t(p.object)] != Keep::lent) return false;
-    if (options.exclude_decode_lent_rows && m.objects[size_t(p.object)].kind == interfaces::ObjectKind::row_result)
+    const auto kind = m.objects[size_t(p.object)].kind;
+    if (options.exclude_decode_lent_rows &&
+        (kind == interfaces::ObjectKind::row_result || kind == interfaces::ObjectKind::feature_tap))
       return false;
-    return kind_active(m.objects[size_t(p.object)].kind);
+    return kind_active(kind);
   };
   for (const auto& o : m.objects) {
     if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) held_add(o.id, 0, o.bytes);
@@ -1181,7 +1183,8 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
   std::unordered_map<int32_t, std::vector<uint32_t>> sim_refs;
   auto skip_decode_lent_row = [&](int32_t obj_idx, bool is_resident) {
     return plan.phase == 1u && !is_resident && obj_idx >= 0 && uint32_t(obj_idx) < plan.n_objects &&
-           plan.objects[obj_idx].kind == int32_t(interfaces::ObjectKind::row_result);
+           (plan.objects[obj_idx].kind == int32_t(interfaces::ObjectKind::row_result) ||
+            plan.objects[obj_idx].kind == int32_t(interfaces::ObjectKind::feature_tap));
   };
   auto sim_add = [&](int32_t obj_idx, uint64_t offset, uint64_t bytes, uint64_t arena_off, bool is_resident) {
     if (bytes == 0 || !obj_active(obj_idx) || arena_off != FLYX_RES_NO_ARENA_OFFSET) return;

@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/execution_loop.h"
 #include "core/exec/reply_text.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -392,6 +393,24 @@ class Generation {
   bool step4_prefill_explicit_ = false;
   bool step4_planned_decode_ = false;
   std::array<uint64_t, FLYX_MAX_WIDE_ROWS + 1> step4_round_widths_{};
+  // Unified execution loop state (core/exec/execution_loop.h):
+  // Runs every prompt pass and decode/speculative round through UnifiedPlanner -> PlanAllocator -> async feedback.
+  exec::UnifiedExecutionLoop unified_loop_;
+  bool unified_active_ = false;
+  bool unified_prefill_planned_ = false;
+  plan::UnifiedPlan unified_prefill_plan_{};
+  std::vector<int> unified_prefill_passes_;
+  size_t unified_prefill_pass_idx_ = 0;
+  flyx_plan* unified_prefill_handle_ = nullptr;
+  double unified_prefill_pass_t0_ = 0.0;
+  int unified_prefill_pass_rows_ = 0;
+  int64_t unified_prefill_pass_pos_ = 0;
+  bool unified_prefill_timing_pending_ = false;
+  bool unified_ensure_decode_home(std::string* err);
+  bool unified_prepare_prefill_pass(int align, const flyx_seq_limits& lim, int* end_out, int* crossed_out,
+                                    flyx_plan** handle_out);
+  void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
+  void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   bool step4_prefill_moved_ = false;
   bool step4_prefill_loan_ = false;
   bool step4_prefill_owns_handle_ = false;
