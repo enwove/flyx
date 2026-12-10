@@ -33,7 +33,7 @@ bool is_kv_or_state_kind(ObjectClass k) {
 
 bool is_weight_class(ObjectClass k) {
   return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
-         k == ObjectClass::head_weights;
+         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
 }
 
 }  // namespace
@@ -774,7 +774,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       std::unordered_set<int> perm_fixed = session_resident_tids_;
       for (const auto& sp : next_resident) {
         const bool keep_fixed = (session_resident_tids_.count(sp.object) != 0) ||
-                                (decode_resident_tids_.count(sp.object) != 0) ||
+                                (table_.get(sp.object).mapped_bytes > 0) ||
+                                (decode_resident_tids_.count(sp.object) != 0 && decode_pool_layout_.empty()) ||
                                 (!has_seen_phase2_ && decode_resident_tids_.empty() && plan_phase_ != 1u);
         if (keep_fixed) {
           next_fixed_resident.push_back(sp);
@@ -783,18 +784,46 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           prefill_only_res.push_back(sp);
         }
       }
-      std::sort(prefill_only_res.begin(), prefill_only_res.end(),
-                [](const StepPiece& a, const StepPiece& b) { return a.object < b.object; });
-      size_t cursor = needed_arena_bytes;
+      // Preserve existing decode_pool_layout_ slots that lie strictly at/above needed_arena_bytes so phase=1 ->
+      // phase=0 never double-allocates fixed VA on top of stream_arena_va_ and reuses resident weights zero-copy.
+      std::vector<std::pair<size_t, size_t>> reserved_spans;
+      std::vector<StepPiece> to_pack;
+      size_t prefill_end = needed_arena_bytes;
       for (const auto& sp : prefill_only_res) {
-        cursor = align256(cursor);
         const auto& rec = table_.get(sp.object);
         const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-        next_pool_slots.push_back(PoolSlot{sp.object, cursor, slot_bytes});
-        cursor += slot_bytes;
+        const auto dit = decode_pool_layout_.find(sp.object);
+        if (dit != decode_pool_layout_.end() && dit->second.offset >= needed_arena_bytes &&
+            dit->second.bytes >= slot_bytes) {
+          next_pool_slots.push_back(PoolSlot{sp.object, dit->second.offset, dit->second.bytes});
+          reserved_spans.push_back({dit->second.offset, dit->second.offset + dit->second.bytes});
+          prefill_end = std::max(prefill_end, dit->second.offset + dit->second.bytes);
+        } else {
+          to_pack.push_back(sp);
+        }
       }
-      next_prefill_pool_end = cursor;
-      if (!decode_resident_specs_.empty()) {
+      std::sort(reserved_spans.begin(), reserved_spans.end());
+      std::sort(to_pack.begin(), to_pack.end(),
+                [](const StepPiece& a, const StepPiece& b) { return a.object < b.object; });
+      size_t cursor = needed_arena_bytes;
+      for (const auto& sp : to_pack) {
+        const auto& rec = table_.get(sp.object);
+        const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
+        cursor = align256(cursor);
+        for (const auto& [lo, hi] : reserved_spans) {
+          if (cursor + slot_bytes <= lo) break;
+          if (cursor < hi) cursor = align256(hi);
+        }
+        next_pool_slots.push_back(PoolSlot{sp.object, cursor, slot_bytes});
+        reserved_spans.push_back({cursor, cursor + slot_bytes});
+        std::sort(reserved_spans.begin(), reserved_spans.end());
+        cursor += slot_bytes;
+        prefill_end = std::max(prefill_end, cursor);
+      }
+      std::sort(next_pool_slots.begin(), next_pool_slots.end(),
+                [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
+      next_prefill_pool_end = prefill_end;
+      if (!decode_resident_specs_.empty() && decode_pool_layout_.empty()) {
         build_decode_pool_layout(decode_resident_specs_, perm_fixed, &next_decode_layout, &next_decode_pool_end);
       }
     } else if (plan->phase == 1u) {
@@ -852,8 +881,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     auto sim_add = [&](const StepPiece& p) {
       // Streamed and pool-resident pieces live inside the shared pre-mapped pool (counted once via arena_mapped_target).
       if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
-      // S2: decode row buffers live in the seq round arena (fixed addresses for CUDA graphs), never in ObjectTable.
-      if (plan->phase == 1u && table_.get(p.object).kind == ObjectClass::row_result) return;
+      // S2: decode row and feature-tap buffers live in the seq round arena (fixed addresses for CUDA graphs).
+      const ObjectClass sim_kind = table_.get(p.object).kind;
+      if (plan->phase == 1u && (sim_kind == ObjectClass::row_result || sim_kind == ObjectClass::feature_tap)) return;
       auto& refs = sim_refs[p.object];
       const size_t g0 = p.offset / gran, g1 = (p.offset + p.bytes + gran - 1) / gran;
       if (refs.size() < g1) refs.resize(g1, 0);
@@ -863,7 +893,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     };
     auto sim_sub = [&](const StepPiece& p) {
       if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
-      if (plan->phase == 1u && table_.get(p.object).kind == ObjectClass::row_result) return;
+      const ObjectClass sim_kind = table_.get(p.object).kind;
+      if (plan->phase == 1u && (sim_kind == ObjectClass::row_result || sim_kind == ObjectClass::feature_tap)) return;
       auto& refs = sim_refs[p.object];
       const size_t g0 = p.offset / gran, g1 = (p.offset + p.bytes + gran - 1) / gran;
       for (size_t g = g0; g < g1 && g < refs.size(); ++g) {
@@ -1222,12 +1253,25 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       pool_valid_va_base_ = cur_va;
     }
     if (plan->phase == 0u) {
-      // Prefill touches [0, needed_arena_bytes) via streaming arena and [align256(needed_arena_bytes),
-      // prefill_pool_end_bytes_) via prefill-only resident objects. Decode objects at offset >= prefill_pool_end_bytes_
-      // live in the disjoint high zone and survive untouched.
-      const size_t clobber_end = (prev_plan_phase == 0u) ? needed_arena_bytes : prefill_pool_end_bytes_;
+      // Prefill streaming arena clobbers [0, needed_arena_bytes), and any resident pool slot in next_pool_slots
+      // clobbers only OTHER objects whose previous pool span overlaps that slot. Any object staying at its exact
+      // same (offset, bytes) in next_pool_slots (e.g., high-zone or stay-at-R_home reuse) survives untouched.
       for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
-        if (it->second.offset < clobber_end)
+        const size_t lo = it->second.offset;
+        const size_t hi = lo + it->second.bytes;
+        bool clobbered = (lo < needed_arena_bytes);
+        if (!clobbered) {
+          for (const PoolSlot& slot : next_pool_slots) {
+            const size_t slo = slot.offset;
+            const size_t shi = slo + slot.bytes;
+            if (hi <= slo || lo >= shi) continue;
+            if (slot.tid != it->first || slo != lo || slot.bytes != it->second.bytes) {
+              clobbered = true;
+              break;
+            }
+          }
+        }
+        if (clobbered)
           it = pool_valid_contents_.erase(it);
         else
           ++it;

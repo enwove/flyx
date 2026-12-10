@@ -1132,11 +1132,6 @@ int cmd_template(const Args& a) {
 }
 
 int cmd_solve_plan(const Args& a) {
-#ifdef _WIN32
-  _putenv_s("FLYX_USE_NEW_PLANNER", "1");
-#else
-  setenv("FLYX_USE_NEW_PLANNER", "1", 1);
-#endif
   Args load_args = a;
   if (load_args.engine.max_ctx < load_args.solve_rows) {
     load_args.engine.max_ctx = load_args.solve_rows + 512;

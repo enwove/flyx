@@ -232,6 +232,8 @@ class HybridPool {
   // Pages change between readable and not only while quiesced.
   void add_plane(const uint8_t* base, size_t pages, size_t granule);
   void set_readable(const uint8_t* base, size_t page, bool readable);
+  void clear_planes();
+  void register_readable_slab(const uint8_t* base, size_t bytes);
   bool readable(const void* at, size_t bytes);
   // A sequence's mailbox.  remove returns once no worker uses it.
   void add(HybridMailbox* box);

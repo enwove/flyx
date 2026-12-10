@@ -2922,6 +2922,12 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   for (int i = 0; i < d.n_blocks; ++i) {
     if (!is_draft[size_t(i)]) continue;
     const flyx_block& b = d.blocks[i];
+    // On the paged path, bind Inkling-2 drafters with individual m->allocs entries so bind_paged_weights migrates them
+    // into the drafter_weights ObjectTable object (rather than permanently packing them in m->arena).
+    const bool unpack_drafter =
+        movable_weights && (b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER ||
+                            b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER);
+    if (unpack_drafter) m->packing = false;
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
@@ -3081,6 +3087,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       }
       default: throw std::runtime_error("unexpected draft block kind " + std::to_string(b.kind));
     }
+    if (unpack_drafter) m->packing = true;
     L.trim_read();
   }
   // EAGLE-4 keeps its state where MTP keeps its own (the sequence's ring, its draft tokens and candidates): never both

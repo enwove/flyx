@@ -409,6 +409,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     // streaming arena / ObjectTable (bind_rows.h / paged_row_banks.h), so carried row-bank slabs (res_bank,
     // prelude_*, loop_bank*) are deleted from prefill with no fallback; b->x is skipped iff Class 5 is active (S1).
     const bool paged_rows = paged::has_paged_row_results(m);
+    const bool paged_taps = paged::has_paged_feature_taps(m);
     b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
     b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
     if (!paged_rows) b->x = carry_floats(H);
@@ -417,7 +418,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->hc_norm = f(size_t(R) * n.hc_streams * H);
       b->hc_inject = f(size_t(R) * n.hc_streams);
     }
-    if (n.feats) b->feats = carry_floats(n.feats);      // DFlash2/DSpark taps survive across layers
+    if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
     (void)enclosing_rows;
     return;
@@ -979,17 +980,26 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
 
   if (kind == WorkspaceOpKind::drafter_context) {
-    // DSpark prefill context projection reads only scratch, cx (R x n.cx), and ckv (R x n.ckv).
+    // DSpark/DFlash2 prefill context reads only scratch, cx (R x n.cx), ckv (R x n.ckv), and (for DFlash2)
+    // a small chunked tap staging buffer (<= 256 rows).
     carve_scratch_k(scratch_rows, n.k_max);
     float* cx = n.cx ? f(size_t(R) * size_t(n.cx)) : nullptr;
     float* ckv = n.ckv ? f(size_t(R) * size_t(n.ckv)) : nullptr;
     float* hp = f(size_t(R) * size_t(H));
+    float* tap_stage = nullptr;
+    if (m->dflash_block >= 0) {
+      const auto& df = block<DFlashBlock>(m, m->dflash_block);
+      if (!df.dspine && df.n_taps > 0 && df.target_hidden > 0) {
+        tap_stage = f(size_t(std::min(R, 256)) * size_t(df.n_taps) * size_t(df.target_hidden));
+      }
+    }
     if (b) {
       b->cx = cx;
       b->act = cx;
       b->ckv = ckv;
       b->proj = ckv;
       b->h = hp;
+      b->tap_stage = tap_stage;
     }
     return off;
   }

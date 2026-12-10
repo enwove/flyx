@@ -16,6 +16,10 @@ class ObjectTable;
 // active row_result objects. Non-manifest models return false.
 bool has_paged_row_results(const flyx_bmodel* m);
 
+// Returns true when ObjectClass::feature_tap is enabled in active_classes_mask() and the loaded ObjectTable holds
+// active feature_tap objects. Non-manifest models return false.
+bool has_paged_feature_taps(const flyx_bmodel* m);
+
 // Called by bind_active_class_objects() after PagedRuntime::load_plan(plan).
 void bind_paged_rows(flyx_bmodel* m);
 

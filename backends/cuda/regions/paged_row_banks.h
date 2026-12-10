@@ -14,15 +14,18 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <unordered_map>
 #include <vector>
 
 struct flyx_bmodel;
+struct flyx_plan;
 
 namespace flyx::cuda {
 
 struct Pass;
 struct ResState;
 struct RowBufs;
+class PagedRowPassScope;
 
 // Per-sub-batch row-result bank state for Block Attention Residuals and cross-pass loop control.
 // Logical ObjectTable IDs (*_obj / *_objs) survive across steps even when a streamed row_result is written back
@@ -43,6 +46,18 @@ struct PagedRowState {
   PagedBankPtrs loop_ptrs{};
   float* loop_bank_out = nullptr;
   float* visit_out = nullptr;
+
+  // Paged feature_tap buffers for prefill FLYX_NODE_TAP / drafter_context steps.
+  std::vector<int> tap_obj_ids;
+  std::vector<const float*> tap_ptrs;
+  const std::unordered_map<int, std::vector<int>>* block_tap_slots = nullptr;
+  PagedRowPassScope* scope = nullptr;
+  int slice_index = 0;
+  size_t slice_offset_bytes = 0;
+  size_t slice_bytes = 0;
+  bool taps_consumed = false;
+
+  std::vector<const float*> taps_for_block(int block_idx) const;
 
   PagedRowState() {
     for (int i = 0; i < kPagedBankMaxStates; ++i) {
@@ -69,6 +84,10 @@ void rebind_step_row_pointers(const flyx_bmodel* m, int step_kind, int visit, st
 void restore_fixed_row_pointers(const flyx_bmodel* m, ResState* res, size_t slice_offset_bytes = 0,
                                 RowBufs* bufs = nullptr);
 
+// Resolves the writable [slice_rows, H] feature_tap device pointer for `(block, slot)` in an active prefill pass, or
+// returns nullptr when paged feature taps are not active.
+float* resolve_paged_tap_write(const flyx_bmodel* m, const Pass& ps, int block, int slot);
+
 // RAII pass scope for AttnRes / loop paged row-result banks, paired with paged::PagedPassScope (declared right
 // after PagedPassScope so destruction restores fixed pointers and releases direct slices before ~PagedPassScope).
 //
@@ -84,6 +103,8 @@ class PagedRowPassScope {
   PagedRowPassScope& operator=(const PagedRowPassScope&) = delete;
   ~PagedRowPassScope();
 
+  void set_tap_program(const flyx_plan* p);
+
   // Attach per-sub-batch ResState entries. Throws loudly if m->need.max_bank > 0 and paged row-result objects
   // are missing or fail to resolve for the pass's chunk (S1, S4).
   void attach(ResState* states, const int* slice_first_rows, const int* slice_rows, int count);
@@ -96,19 +117,25 @@ class PagedRowPassScope {
   void on_step_end(int slice);
 
   bool rows_active() const { return !hidden_ids_.empty() && !row_states_.empty(); }
+  bool plan_active() const;
   int resolved_chunk() const { return resolved_chunk_; }
   size_t direct_live_bytes() const { return direct_live_bytes_; }
   size_t direct_peak_bytes() const { return direct_peak_bytes_; }
 
- private:
   void ensure_direct_slice(int slice, int tid);
+
+ private:
   void release_all_direct_slices() noexcept;
   void restore_and_release() noexcept;
 
   flyx_bmodel* m_ = nullptr;
   paged::PagedPassScope* pass_ = nullptr;
   int resolved_chunk_ = 0;
+  bool active_step_is_drafter_ctx_ = false;
   std::vector<int> hidden_ids_;
+  std::vector<int> tap_ids_;
+  std::unordered_map<int, std::vector<int>> block_tap_slots_;
+  int total_manifest_taps_ = 0;
   std::vector<PagedRowState> row_states_;
   std::vector<ResState*> attached_states_;
   std::vector<size_t> slice_offsets_;

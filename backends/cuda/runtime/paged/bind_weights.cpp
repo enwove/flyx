@@ -39,10 +39,10 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-constexpr uint32_t kWeightClassesMask = object_class_bit(ObjectClass::dense_weights) |
-                                        object_class_bit(ObjectClass::expert_group) |
-                                        object_class_bit(ObjectClass::embed_weights) |
-                                        object_class_bit(ObjectClass::head_weights);
+constexpr uint32_t kWeightClassesMask =
+    object_class_bit(ObjectClass::dense_weights) | object_class_bit(ObjectClass::expert_group) |
+    object_class_bit(ObjectClass::embed_weights) | object_class_bit(ObjectClass::head_weights) |
+    object_class_bit(ObjectClass::drafter_weights);
 
 bool is_weight_class(ObjectClass c) {
   return (kWeightClassesMask & object_class_bit(c)) != 0;
@@ -237,6 +237,7 @@ struct ExpertLayer {
   const uint8_t** dev_bases = nullptr;   // device [n_groups]
   const uint8_t** dev_hosts = nullptr;   // device [n_groups]
   uint8_t* dev_resident = nullptr;       // device [n_experts]
+  uint8_t* dev_cpu_ok = nullptr;         // device [n_experts] 0/1: off-GPU & CPU-readable pinned host slab
   const uint8_t** host_bases_ring = nullptr;       // cudaHostAlloc [kDevBasesSlots * n_groups]
   cudaEvent_t base_slot_done[kDevBasesSlots] = {}; // compute-stream completion fence per ring slot
   uint8_t base_slot_pending[kDevBasesSlots] = {};
@@ -244,6 +245,7 @@ struct ExpertLayer {
   std::vector<const uint8_t*> baseline_bases;  // fixed-VA / host_read baseline set by bind_paged_weights
   std::vector<const uint8_t*> last_bases;
   std::vector<uint8_t> last_resident;
+  std::vector<uint8_t> last_cpu_ok;
   int resident_experts = 0;
 
   ExpertLayer() = default;
@@ -262,11 +264,13 @@ struct ExpertLayer {
         dev_bases(std::exchange(o.dev_bases, nullptr)),
         dev_hosts(std::exchange(o.dev_hosts, nullptr)),
         dev_resident(std::exchange(o.dev_resident, nullptr)),
+        dev_cpu_ok(std::exchange(o.dev_cpu_ok, nullptr)),
         host_bases_ring(std::exchange(o.host_bases_ring, nullptr)),
         next_base_slot(std::exchange(o.next_base_slot, 0)),
         baseline_bases(std::move(o.baseline_bases)),
         last_bases(std::move(o.last_bases)),
         last_resident(std::move(o.last_resident)),
+        last_cpu_ok(std::move(o.last_cpu_ok)),
         resident_experts(o.resident_experts) {
     for (int s = 0; s < kDevBasesSlots; ++s) {
       base_slot_done[s] = std::exchange(o.base_slot_done[s], nullptr);
@@ -281,6 +285,7 @@ struct ExpertLayer {
     if (dev_bases) cudaFree(dev_bases);
     if (dev_hosts) cudaFree(dev_hosts);
     if (dev_resident) cudaFree(dev_resident);
+    if (dev_cpu_ok) cudaFree(dev_cpu_ok);
   }
 };
 
@@ -510,6 +515,132 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
   copy_ring.copy_pageable(dev_dst, host_src, bytes, stream, /*parallel=*/true);
 }
 
+struct DrafterPlaneCopy {
+  void* src = nullptr;
+  size_t offset = 0;
+  size_t bytes = 0;
+};
+
+struct DrafterImageProbe {
+  std::vector<int> blocks;
+  std::vector<DrafterPlaneCopy> planes;
+  std::vector<LayerRing::PagedFixup> fixups;
+  size_t total_bytes = 0;
+};
+
+// Collect every device allocation owned by DSpark or DFlash2 drafter blocks (excluding post-bind optional
+// draft-head copies such as markov_coarse, which stay separately trimmable via trim_draft_heads).
+DrafterImageProbe probe_drafter_image(flyx_bmodel* m) {
+  DrafterImageProbe out;
+  std::unordered_map<const void*, size_t> off_of;
+
+  auto track_ptr = [&](const void* p, std::function<void(uint8_t*)> set) {
+    if (!p) return;
+    auto oit = off_of.find(p);
+    if (oit == off_of.end()) {
+      auto ait = m->allocs.find(const_cast<void*>(p));
+      if (ait == m->allocs.end()) return;
+      const size_t off = (out.total_bytes + 255) & ~size_t(255);
+      out.total_bytes = off + ait->second;
+      off_of[p] = off;
+      out.planes.push_back({ait->first, off, ait->second});
+      oit = off_of.find(p);
+    }
+    out.fixups.push_back({oit->second, std::move(set)});
+  };
+
+  auto track_norm = [&](Norm& n) {
+    track_ptr(n.w, [&n](uint8_t* p) { n.w = reinterpret_cast<float*>(p); });
+  };
+  auto track_bmat = [&](BlockMat& bm) {
+    track_ptr(bm.data, [&bm](uint8_t* p) { bm.data = p; });
+    track_ptr(bm.scales, [&bm](uint8_t* p) { bm.scales = reinterpret_cast<const uint16_t*>(p); });
+    track_ptr(bm.e8, [&bm](uint8_t* p) { bm.e8 = p; });
+  };
+  auto track_lin = [&](Lin& lin) {
+    track_ptr(lin.w, [&lin](uint8_t* p) { lin.w = reinterpret_cast<bf16*>(p); });
+    track_ptr(lin.q, [&lin](uint8_t* p) { lin.q = p; });
+    track_ptr(lin.s, [&lin](uint8_t* p) { lin.s = p; });
+    track_ptr(lin.rs, [&lin](uint8_t* p) { lin.rs = reinterpret_cast<float*>(p); });
+    track_ptr(lin.round.f32, [&lin](uint8_t* p) { lin.round.f32 = reinterpret_cast<const float*>(p); });
+    track_ptr(lin.round.b16, [&lin](uint8_t* p) { lin.round.b16 = reinterpret_cast<const bf16*>(p); });
+    for (BlockMat& bm : lin.blk) track_bmat(bm);
+  };
+
+  if (m->dspark_block >= 0) {
+    auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
+    out.blocks.push_back(m->dspark_block);
+    track_norm(ds.tok_norm);
+    track_norm(ds.norm);
+    track_norm(ds.markov_ctx_norm);
+    track_ptr(ds.mask_embd, [&ds](uint8_t* p) { ds.mask_embd = reinterpret_cast<float*>(p); });
+    track_ptr(ds.markov_ctx_mix, [&ds](uint8_t* p) { ds.markov_ctx_mix = reinterpret_cast<float*>(p); });
+    track_ptr(ds.markov_w1, [&ds](uint8_t* p) { ds.markov_w1 = reinterpret_cast<bf16*>(p); });
+    track_bmat(ds.markov_w1_blk);
+    track_lin(ds.markov_w2);
+    track_ptr(ds.markov_w2_b, [&ds](uint8_t* p) { ds.markov_w2_b = reinterpret_cast<float*>(p); });
+    track_lin(ds.joint_proj);
+    track_ptr(ds.joint_proj_b, [&ds](uint8_t* p) { ds.joint_proj_b = reinterpret_cast<float*>(p); });
+    for (int j = 0; j < ds.layers(); ++j) {
+      const int bi = ds.first_layer + j;
+      out.blocks.push_back(bi);
+      auto& l = std::get<DSparkLayer>(m->blocks[size_t(bi)]);
+      track_norm(l.norm);
+      track_norm(l.post_norm);
+      track_norm(l.q_norm);
+      track_norm(l.k_norm);
+      track_norm(l.k_ctx_norm);
+      track_norm(l.ctx_norm);
+      track_lin(l.w_qkv);
+      track_lin(l.w_q);
+      track_lin(l.w_k);
+      track_lin(l.w_v);
+      track_lin(l.w_o);
+      track_lin(l.w_ctx_kv);
+      track_lin(l.w_k_ctx);
+      track_lin(l.w_v_ctx);
+      track_lin(l.w_gu);
+      track_lin(l.w_gate);
+      track_lin(l.w_up);
+      track_lin(l.w_down);
+      track_ptr(l.ctx_mix, [&l](uint8_t* p) { l.ctx_mix = reinterpret_cast<float*>(p); });
+    }
+  }
+  if (m->dflash_block >= 0) {
+    auto& df = std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]);
+    if (!df.dspine) {
+      out.blocks.push_back(m->dflash_block);
+      track_lin(df.fc);
+      track_lin(df.ctx);
+      track_lin(df.sel_hid);
+      track_ptr(df.sel_pred, [&df](uint8_t* p) { df.sel_pred = reinterpret_cast<bf16*>(p); });
+      track_ptr(df.sel_succ, [&df](uint8_t* p) { df.sel_succ = reinterpret_cast<bf16*>(p); });
+      track_norm(df.hidden_norm);
+      track_norm(df.norm);
+      track_norm(df.k_norms);
+      track_ptr(df.unit_hid, [&df](uint8_t* p) { df.unit_hid = reinterpret_cast<float*>(p); });
+      for (int j = 0; j < df.layers(); ++j) {
+        const int bi = df.first_layer + j;
+        out.blocks.push_back(bi);
+        auto& l = std::get<DFlashLayer>(m->blocks[size_t(bi)]);
+        track_norm(l.norm);
+        track_norm(l.post_norm);
+        track_norm(l.q_norm);
+        track_norm(l.k_norm);
+        track_lin(l.w_qkv);
+        track_lin(l.w_o);
+        track_lin(l.w_gu);
+        track_lin(l.w_down);
+        track_lin(l.attn_proj);
+        track_lin(l.mlp_proj);
+        track_ptr(l.attn_base, [&l](uint8_t* p) { l.attn_base = reinterpret_cast<float*>(p); });
+        track_ptr(l.mlp_base, [&l](uint8_t* p) { l.mlp_base = reinterpret_cast<float*>(p); });
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 struct PagedWeightsState {
@@ -527,6 +658,7 @@ struct PagedWeightsState {
   std::unordered_map<int, size_t> phys_to_expert;     // physical layer -> expert_layers index
   int embed_obj_idx = -1;
   int head_obj_idx = -1;
+  int drafter_obj_idx = -1;
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
   // identical decode CUDA graphs) when bouncing decode -> prefill -> identical decode across requests.
@@ -547,6 +679,7 @@ struct PagedWeightsState {
   size_t tail_preloaded_bytes = 0;
   std::vector<int> tail_pinned_tids;
   flyx_bmodel* tail_owner = nullptr;
+  HybridPool* hybrid_pool = nullptr;
   std::mutex tail_mu;
   std::condition_variable tail_cv;
   std::condition_variable tail_done_cv;
@@ -580,12 +713,31 @@ struct PagedWeightsState {
 
   ~PagedWeightsState() {
     stop_tail_worker();
+    if (hybrid_pool) {
+      hybrid_pool->quiesce();
+      hybrid_pool->clear_planes();
+    }
     if (copy_stream) {
       (void)cudaStreamSynchronize(copy_stream);
       (void)cudaStreamDestroy(copy_stream);
     }
   }
 };
+
+namespace {
+void sync_hybrid_planes_quiesced(PagedWeightsState& st) {
+  if (!st.hybrid_pool) return;
+  st.hybrid_pool->clear_planes();
+  auto reg = [&](const HostSlab& s) {
+    if (s.ptr() && s.logical_bytes > 0) st.hybrid_pool->register_readable_slab(s.ptr(), s.logical_bytes);
+  };
+  for (const auto& el : st.expert_layers) {
+    reg(el.layer_host_pinned);
+    reg(el.layer_host_pageable);
+    for (const auto& ge : el.groups) reg(ge.owned_host);
+  }
+}
+}  // namespace
 
 void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { delete p; }
 
@@ -622,20 +774,16 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                          (migrate_experts ? m->offload->mapped_experts().paged_migratable_host_bytes() : 0);
     if (cur > peak_host_bytes) peak_host_bytes = cur;
   };
-  if (has_separate_experts) {
-    // M3: fail-soft when a model keeps separate gate and up expert matrices instead of refusing the model.
+  if (!migrate_experts) {
+    // Leave expert_group unpaged when experts are not mapped (e.g. planes < 2 MiB granule staying in DeviceArena)
+    // or when separate gate/up matrices are used (M3).
     rt.set_active_classes_mask(rt.active_classes_mask() & ~object_class_bit(ObjectClass::expert_group));
     if (m->verbose) {
       std::fprintf(stderr,
-                   "flyx-cuda: paged bind_weights: leaving expert_group unpaged (separate gate/up matrices)\n");
+                   "flyx-cuda: paged bind_weights: leaving expert_group unpaged (%s)\n",
+                   has_separate_experts ? "separate gate/up matrices" : "unmapped experts");
     }
   }
-  if (migrate_experts) {
-    m->offload->mapped_experts().release_prefill_ring(m);
-    m->offload->mapped_experts().release_resident_host_caches(m);
-  }
-  // Free legacy resident dense/head host caches up front too so they do not overlap expert slab allocations.
-  ring->release_resident_host_caches(m);
 
   // Classify weight_layers() entries: embed, head, and visit-ordered dense layers; then group visits that share
   // the same physical weights (e.g. looped core layers) into physical layers 0..P-1 by shared MoeBlock::mapped
@@ -685,7 +833,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   // Collect manifest weight objects from ObjectTable.
-  int embed_tid = -1, head_tid = -1;
+  int embed_tid = -1, head_tid = -1, drafter_tid = -1;
   std::map<int, int> dense_tids;               // physical layer -> tid
   std::map<int, std::vector<int>> expert_tids; // physical layer -> [tid] sorted by manifest expert_first
   for (int tid = 0; tid < int(tbl.size()); ++tid) {
@@ -693,6 +841,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (!rec.active) continue;
     if (rec.kind == ObjectClass::embed_weights) embed_tid = tid;
     else if (rec.kind == ObjectClass::head_weights) head_tid = tid;
+    else if (rec.kind == ObjectClass::drafter_weights) drafter_tid = tid;
     else if (rec.kind == ObjectClass::dense_weights && rec.owner_kind == 1) dense_tids[rec.owner_index] = tid;
     else if (rec.kind == ObjectClass::expert_group && rec.owner_kind == 1)
       expert_tids[rec.owner_index].push_back(tid);
@@ -705,6 +854,101 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       return ra.part < rb.part;
     });
   }
+
+  // 0. Atomic pre-flight validation BEFORE mutating or releasing any LayerRing band, MappedExperts plane, or HybridPool.
+  //    If any manifest logical_bytes or host_pageable constraint fails (e.g. blocks=bf16 dequantizing packed experts
+  //    beyond raw file size), bind_weights refuses cleanly with zero side effects on `m`.
+  auto preflight_dense = [&](int tid, std::span<const int> wl_list) {
+    if (tid < 0 || wl_list.empty()) return;
+    std::vector<int> blocks;
+    for (int wl : wl_list) {
+      if (wl < 0 || size_t(wl) >= wlayers.size()) continue;
+      for (int blk : wlayers[size_t(wl)].blocks) blocks.push_back(blk);
+    }
+    if (blocks.empty()) return;
+    const auto& rec = tbl.get(tid);
+    auto probe = ring->extract_blocks_for_paged(m, blocks, nullptr, 0, st.copy_stream);
+    if (probe.total_bytes > rec.logical_bytes) {
+      throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
+                              std::to_string(probe.total_bytes) + ") exceed manifest logical_bytes (" +
+                              std::to_string(rec.logical_bytes) + ")");
+    }
+    if (probe.host_read && rec.host_pageable) {
+      throw std::logic_error("paged bind_weights: object '" + rec.name +
+                             "' is read in place by the GPU (host_read) and cannot be placed in pageable memory");
+    }
+  };
+  if (embed_wl >= 0) {
+    const int ew[1] = {embed_wl};
+    preflight_dense(embed_tid, ew);
+  }
+  for (const auto& [p, tid] : dense_tids) {
+    if (p < 0 || size_t(p) >= phys_wls.size())
+      throw std::out_of_range("paged bind_weights: dense_weights layer " + std::to_string(p) + " out of range");
+    preflight_dense(tid, phys_wls[size_t(p)]);
+  }
+  if (head_wl >= 0) {
+    const int hw[1] = {head_wl};
+    preflight_dense(head_tid, hw);
+  }
+  if (drafter_tid >= 0) {
+    DrafterImageProbe probe = probe_drafter_image(m);
+    if (probe.total_bytes > 0) {
+      const auto& rec = tbl.get(drafter_tid);
+      if (probe.total_bytes > rec.logical_bytes) {
+        throw std::logic_error("paged bind_weights: packed drafter weights (" + std::to_string(probe.total_bytes) +
+                               ") exceed manifest logical_bytes (" + std::to_string(rec.logical_bytes) + ")");
+      }
+    }
+  }
+  if (migrate_experts && !expert_tids.empty()) {
+    auto& mapped_exp = m->offload->mapped_experts();
+    for (const auto& [p, tids] : expert_tids) {
+      if (p < 0 || size_t(p) >= phys_wls.size())
+        throw std::out_of_range("paged bind_weights: expert_group layer " + std::to_string(p) + " out of range");
+      int moe_blk = -1;
+      for (int wl : phys_wls[size_t(p)]) {
+        for (int blk : wlayers[size_t(wl)].blocks) {
+          if (std::holds_alternative<MoeBlock>(m->blocks[size_t(blk)])) {
+            moe_blk = blk;
+            break;
+          }
+        }
+        if (moe_blk >= 0) break;
+      }
+      if (moe_blk < 0)
+        throw std::logic_error("paged bind_weights: no MoeBlock found for layer " + std::to_string(p));
+      const auto& moe0 = std::get<MoeBlock>(m->blocks[size_t(moe_blk)]);
+      if (!moe0.mapped)
+        throw std::logic_error("paged bind_weights: MoeBlock for layer " + std::to_string(p) + " is not mapped");
+      const int E = moe0.n_experts;
+      int covered = 0;
+      for (int tid : tids) {
+        const auto& rec = tbl.get(tid);
+        if (rec.expert_count == 0 || int(rec.expert_first) != covered || int(rec.expert_first + rec.expert_count) > E) {
+          throw std::logic_error("paged bind_weights: expert_group '" + rec.name + "' range invalid");
+        }
+        const auto lo = mapped_exp.describe_paged_group(*moe0.mapped, int(rec.expert_count));
+        if (lo.group_bytes > rec.logical_bytes) {
+          throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
+                                  std::to_string(lo.group_bytes) + ") exceed manifest logical_bytes (" +
+                                  std::to_string(rec.logical_bytes) + ")");
+        }
+        covered += int(rec.expert_count);
+      }
+      if (covered != E) {
+        throw std::logic_error("paged bind_weights: layer " + std::to_string(p) + " expert_group objects cover " +
+                               std::to_string(covered) + " of " + std::to_string(E) + " experts");
+      }
+    }
+  }
+
+  // Pre-flight passed: release legacy resident host caches before allocating paged slabs so they do not overlap.
+  if (migrate_experts) {
+    m->offload->mapped_experts().release_prefill_ring(m);
+    m->offload->mapped_experts().release_resident_host_caches(m);
+  }
+  ring->release_resident_host_caches(m);
 
   // Helper to migrate one dense/embed/head object (across all visits sharing physical layer) from LayerRing
   // into a HostSlab (strictly honoring ObjectTable::host_pageable) and immediately free its Band(s).
@@ -788,6 +1032,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   //      resident parts spill to pageable host overflow.
   if (migrate_experts && !expert_tids.empty()) {
     auto& mapped_exp = m->offload->mapped_experts();
+    st.hybrid_pool = m->offload->hybrid();
+    if (st.hybrid_pool) {
+      st.hybrid_pool->quiesce();
+      st.hybrid_pool->clear_planes();
+    }
     struct PendingExpert {
       int p = -1;
       int init_res = 0;
@@ -947,6 +1196,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
     auto finalize_expert_layer = [&](PendingExpert& pe) {
       const int n_groups = int(pe.el.groups.size());
+      // Preserve HybridPool metadata from MappedExpertPair BEFORE detaching/releasing legacy planes.
+      const bool had_hybrid = pe.old_pair && (pe.old_pair->cpu_ok != nullptr);
+      const HybridTake htake0 = pe.old_pair ? pe.old_pair->hybrid_take[0] : HybridTake{};
+      const HybridTake htake1 = pe.old_pair ? pe.old_pair->hybrid_take[1] : HybridTake{};
+      const std::atomic<bool>* hpays = pe.old_pair ? pe.old_pair->hybrid_pays : nullptr;
+      const volatile uint8_t* hshare = pe.old_pair ? pe.old_pair->hybrid_share : nullptr;
+      const int hidx = pe.old_pair ? pe.old_pair->hybrid_index : 0;
+      const bool hdown = pe.old_pair && pe.old_pair->hybrid_down && (pe.old_pair->cpu_ok_down != nullptr);
       for (int blk : pe.el.moe_blocks) {
         std::get<MoeBlock>(m->blocks[size_t(blk)]).mapped = nullptr;
       }
@@ -955,6 +1212,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_resident), size_t(pe.el.n_experts) * sizeof(uint8_t)));
+      CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_cpu_ok), size_t(pe.el.n_experts) * sizeof(uint8_t)));
+      CK(cudaMemsetAsync(pe.el.dev_cpu_ok, 0, size_t(pe.el.n_experts) * sizeof(uint8_t), st.copy_stream));
       CK(cudaHostAlloc(reinterpret_cast<void**>(&pe.el.host_bases_ring),
                        size_t(ExpertLayer::kDevBasesSlots) * size_t(n_groups) * sizeof(const uint8_t*),
                        cudaHostAllocDefault));
@@ -987,6 +1246,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_has_rs = pe.el.layout.has_rs;
         moe.paged_gather_r1 = pe.el.layout.gather_r1;
         moe.paged_gather_multi = pe.el.layout.gather_multi;
+        moe.paged_cpu_ok_dev = pe.el.dev_cpu_ok;
+        moe.paged_hybrid_take[0] = htake0;
+        moe.paged_hybrid_take[1] = htake1;
+        moe.paged_hybrid_pays = hpays;
+        moe.paged_hybrid_share = hshare;
+        moe.paged_hybrid_index = hidx;
+        moe.paged_hybrid_down = hdown;
+        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0;
         moe.paged_groups.resize(size_t(n_groups));
       }
       st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
@@ -1021,6 +1288,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         sample_peak_host();
       }
     }
+    if (st.hybrid_pool) {
+      sync_hybrid_planes_quiesced(st);
+      st.hybrid_pool->resume();
+    }
   }
 
   // 3. Migrate dense layers 0..P-1 and head (host-backed first, then session-permanent resident).
@@ -1034,6 +1305,55 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (head_wl >= 0 && rt.is_session_resident_object(head_tid) == (pass == 1)) {
       const int hw[1] = {head_wl};
       migrate_dense_obj(head_tid, ObjectClass::head_weights, -1, hw);
+    }
+    if (drafter_tid >= 0 && rt.is_session_resident_object(drafter_tid) == (pass == 1)) {
+      DrafterImageProbe probe = probe_drafter_image(m);
+      if (probe.total_bytes > 0) {
+        const auto& rec = tbl.get(drafter_tid);
+        if (probe.total_bytes > rec.logical_bytes) {
+          throw std::logic_error("paged bind_weights: packed drafter weights (" + std::to_string(probe.total_bytes) +
+                                 ") exceed manifest logical_bytes (" + std::to_string(rec.logical_bytes) + ")");
+        }
+        const size_t slab_bytes = std::max(probe.total_bytes, rec.logical_bytes);
+        DenseObject obj;
+        obj.tid = drafter_tid;
+        obj.kind = ObjectClass::drafter_weights;
+        obj.layer_index = -1;
+        obj.blocks = std::move(probe.blocks);
+        obj.packed_bytes = probe.total_bytes;
+        if (rt.is_session_resident_object(drafter_tid)) {
+          rt.pin_resident_object(drafter_tid, slab_bytes);
+          uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(drafter_tid));
+          for (const auto& pl : probe.planes) {
+            CK(cudaMemcpyAsync(dev_dst + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToDevice, st.copy_stream));
+          }
+          if (slab_bytes > probe.total_bytes) {
+            CK(cudaMemsetAsync(dev_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
+          }
+          CK(cudaStreamSynchronize(st.copy_stream));
+          for (const auto& pl : probe.planes) m->release(pl.src, pl.bytes);
+          obj.fixups = std::move(probe.fixups);
+          st.resident_populated[drafter_tid] = slab_bytes;
+        } else {
+          obj.host.allocate(m, slab_bytes, rec.host_pageable, st.device, st.host_granule);
+          for (const auto& pl : probe.planes) {
+            CK(cudaMemcpyAsync(obj.host.ptr() + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToHost, st.copy_stream));
+          }
+          CK(cudaStreamSynchronize(st.copy_stream));
+          if (slab_bytes > probe.total_bytes) {
+            std::memset(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
+          }
+          for (const auto& pl : probe.planes) m->release(pl.src, pl.bytes);
+          sample_peak_host();
+          obj.fixups = std::move(probe.fixups);
+          tbl.bind_external_host(drafter_tid, obj.host.ptr(), /*has_copy=*/true, slab_bytes);
+        }
+        sample_peak_host();
+        const size_t idx = st.dense_objs.size();
+        for (int blk : obj.blocks) st.block_to_dense[blk] = idx;
+        st.drafter_obj_idx = int(idx);
+        st.dense_objs.push_back(std::move(obj));
+      }
     }
   }
 
@@ -1386,6 +1706,11 @@ void bind_paged_weights(flyx_bmodel* m) {
       any_ptr_changed = true;
     }
     if (st.last_retier_moves > 0) {
+      if (st.hybrid_pool) {
+        st.hybrid_pool->quiesce();
+        sync_hybrid_planes_quiesced(st);
+        st.hybrid_pool->resume();
+      }
       const auto retier_t1 = std::chrono::steady_clock::now();
       st.last_retier_ms = std::chrono::duration<double, std::milli>(retier_t1 - retier_t0).count();
       if (m->verbose) {
@@ -1455,6 +1780,7 @@ void bind_paged_weights(flyx_bmodel* m) {
     const int n_groups = int(el.groups.size());
     std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
     std::vector<uint8_t> cur_resident(size_t(el.n_experts), 0);
+    std::vector<uint8_t> cur_cpu_ok(size_t(el.n_experts), 0);
     std::vector<PagedExpertGroup> new_groups(static_cast<size_t>(n_groups));
     int res_experts = 0;
 
@@ -1498,6 +1824,9 @@ void bind_paged_weights(flyx_bmodel* m) {
         res_experts += ge.count;
         for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
           cur_resident[size_t(e)] = 1;
+      } else if (!streamed && ge.host_ptr && ge.gpu_accessible) {
+        for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
+          cur_cpu_ok[size_t(e)] = 1;
       }
     }
 
@@ -1530,6 +1859,13 @@ void bind_paged_weights(flyx_bmodel* m) {
       CK(cudaMemcpyAsync(el.dev_resident, cur_resident.data(), size_t(el.n_experts) * sizeof(uint8_t),
                          cudaMemcpyHostToDevice, st.copy_stream));
       el.last_resident = std::move(cur_resident);
+      any_copy = true;
+      any_ptr_changed = true;
+    }
+    if (el.dev_cpu_ok && cur_cpu_ok != el.last_cpu_ok) {
+      CK(cudaMemcpyAsync(el.dev_cpu_ok, cur_cpu_ok.data(), size_t(el.n_experts) * sizeof(uint8_t),
+                         cudaMemcpyHostToDevice, st.copy_stream));
+      el.last_cpu_ok = std::move(cur_cpu_ok);
       any_copy = true;
       any_ptr_changed = true;
     }
@@ -1962,6 +2298,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   // Compute the last prefill step that uses each layer / embed / head and each object tid.
   int last_embed_step = -1;
   int last_head_step = -1;
+  int last_drafter_step = -1;
   std::unordered_map<int, int> last_phys_step;
   std::unordered_map<int, int> last_tid_step;
   auto bump = [](std::unordered_map<int, int>& map, int key, int step) {
@@ -1972,6 +2309,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     const auto& step = active_lists.steps[size_t(si)];
     if (step.kind == FLYX_RES_STEP_EMBED) last_embed_step = si;
     else if (step.kind == FLYX_RES_STEP_HEAD) last_head_step = si;
+    else if (step.kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step.kind == FLYX_RES_STEP_DRAFTER_ROUND)
+      last_drafter_step = si;
     else if (step.kind == FLYX_RES_STEP_LAYER && step.physical_layer >= 0) bump(last_phys_step, step.physical_layer, si);
     for (const auto& p : step.release) bump(last_tid_step, p.object, si);
     for (const auto& p : step.pull_for_next) bump(last_tid_step, p.object, si);
@@ -2010,6 +2349,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       ready_step = last_embed_step;
     } else if (rec.kind == ObjectClass::head_weights) {
       ready_step = last_head_step;
+    } else if (rec.kind == ObjectClass::drafter_weights) {
+      ready_step = last_drafter_step;
     } else if ((rec.kind == ObjectClass::dense_weights || rec.kind == ObjectClass::expert_group) &&
                rec.owner_kind == FLYX_RES_OWNER_LAYER) {
       if (auto pit = last_phys_step.find(rec.owner_index); pit != last_phys_step.end()) ready_step = pit->second;
@@ -2260,6 +2601,10 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
     if (wst.head_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl);
     return;
   }
+  if (step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step_kind == FLYX_RES_STEP_DRAFTER_ROUND) {
+    if (wst.drafter_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.drafter_obj_idx)], rt, tbl);
+    return;
+  }
   if (step_kind != FLYX_RES_STEP_LAYER || physical_layer < 0) return;
 
   if (auto dit = wst.phys_to_dense.find(physical_layer); dit != wst.phys_to_dense.end()) {
@@ -2332,6 +2677,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     const size_t idx = st.dense_objs.size();
     if (obj.kind == ObjectClass::embed_weights) st.embed_obj_idx = int(idx);
     else if (obj.kind == ObjectClass::head_weights) st.head_obj_idx = int(idx);
+    else if (obj.kind == ObjectClass::drafter_weights) st.drafter_obj_idx = int(idx);
     else if (obj.kind == ObjectClass::dense_weights && obj.layer_index >= 0) st.phys_to_dense[obj.layer_index] = idx;
     st.dense_objs.push_back(std::move(obj));
   }

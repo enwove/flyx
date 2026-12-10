@@ -2064,9 +2064,21 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     s_rid[0] = pair / a.top_k;
   }
   __syncthreads();
-  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, a.W_up, a.D_up, a.RS_up,
-                                      a.N, a.I, a.K, slot, 1, s_pid, s_rid, a.situ_beta, a.situ_linear_beta, a.out,
-                                      a.ld_out, a.act_bf16, a.exact_situ, MoeAct{});
+  const uint8_t* W = a.W;
+  const uint16_t* D = a.D;
+  const float* RS = a.RS;
+  int local_slot = slot;
+  if (a.gt.group_base && a.gt.group_experts > 0) {
+    const int g = slot / a.gt.group_experts;
+    local_slot = slot - g * a.gt.group_experts;
+    const uint8_t* base = a.gt.group_base[g];
+    W = base + a.gt.data_off;
+    D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
+    RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
+  }
+  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, a.W_up, a.D_up, a.RS_up,
+                                      a.N, a.I, a.K, local_slot, 1, s_pid, s_rid, a.situ_beta, a.situ_linear_beta,
+                                      a.out, a.ld_out, a.act_bf16, a.exact_situ, MoeAct{});
 }
 
 template <class F>
@@ -2099,8 +2111,20 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish_down(Table
     s_rid[0] = pair;
   }
   __syncthreads();
-  moe_dp4a_tile<F, false, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, a.W, a.D, a.RS, nullptr, nullptr, nullptr, a.N,
-                                   a.N, a.K, slot, 1, s_pid, s_rid, 0.f, 0.f, a.out, a.ld_out, nullptr, false,
+  const uint8_t* W = a.W;
+  const uint16_t* D = a.D;
+  const float* RS = a.RS;
+  int local_slot = slot;
+  if (a.gt.group_base && a.gt.group_experts > 0) {
+    const int g = slot / a.gt.group_experts;
+    local_slot = slot - g * a.gt.group_experts;
+    const uint8_t* base = a.gt.group_base[g];
+    W = base + a.gt.data_off;
+    D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
+    RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
+  }
+  moe_dp4a_tile<F, false, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, nullptr, nullptr, nullptr, a.N,
+                                   a.N, a.K, local_slot, 1, s_pid, s_rid, 0.f, 0.f, a.out, a.ld_out, nullptr, false,
                                    MoeAct{});
 }
 

@@ -516,8 +516,8 @@ struct RowBufs {
   int* mcand = nullptr;  // a batched MTP step's kMtpCands candidates a row, and their logits (mtp_choose)
   float* mval = nullptr;
   float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *gdn_o = nullptr, *qbuf = nullptr,
-        *part = nullptr, *attn_state = nullptr, *split_state = nullptr, *feats = nullptr, *cx = nullptr,
-        *ckv = nullptr, *mcat = nullptr, *mx = nullptr, *mhn = nullptr;
+        *part = nullptr, *attn_state = nullptr, *split_state = nullptr, *feats = nullptr, *tap_stage = nullptr,
+        *cx = nullptr, *ckv = nullptr, *mcat = nullptr, *mx = nullptr, *mhn = nullptr;
   float* lora = nullptr;  // the target's adapters' first products (RowNeeds::lora a row; none without adapters)
   float* lora_part = nullptr;  // their slices' sums (lora_down_rows; RowNeeds::lora_part a row, kLoraEarlyRows rows)
   float* pli = nullptr;  // the pass's per-layer inputs (RowNeeds::per_layer a row; Gemma 4's E2B / E4B)

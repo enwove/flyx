@@ -458,8 +458,12 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
         draft.at(size_t(b.kv_shared_mtp.first_layer + j)) = 1;
     if (b.kind != FLYX_BLOCK_MOE) continue;
     const auto& f = b.moe;
-    if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.n_experts > kMoeRouteMaxExperts ||
-        f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK))
+    if (f.top_k > kMoeRouteMaxTopK || f.n_experts > kMoeRouteMaxExperts)
+      throw std::runtime_error("MoE block " + std::to_string(i) + ": " + std::to_string(f.top_k) + " of " +
+                               std::to_string(f.n_experts) +
+                               " experts a row, where the CUDA kernels route to up to " +
+                               std::to_string(kMoeRouteMaxTopK) + " of up to " + std::to_string(kMoeRouteMaxExperts));
+    if (f.hidden < 1 || f.inter < 1 || f.inter > INT_MAX / 2 || f.n_experts < 1 || f.top_k < 1 || f.top_k > f.n_experts)
       throw std::runtime_error("invalid MoE dimensions");
     dimensions(f.router, {f.n_experts, f.hidden});
     check_linear_payload(weight(f.router));
@@ -576,7 +580,6 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
     for (const auto& bound : bounds)
       for (const int w : bound.weights)
         plan.layer_max_stride[size_t(w)] = std::max(plan.layer_max_stride[size_t(w)], max_stride);
-    const bool can_move = plan.movable_experts[first(f)];
     const bool has_cold = plan.hot[first(f)] < f.n_experts;
     const bool can_lend_full = exact && mapped && (movable || o.expert_adapt) &&
         requested[size_t(first(f))] >= 0 && own(f) &&
@@ -584,6 +587,10 @@ static LoadLayout make_plan(const flyx_model_desc& d, const BackendOptions& o) {
           return b.layout.payload_bytes() >= vmm_granularity();
         });
     const bool map_layer = mapped && (has_cold || can_lend_full);
+    if (!map_layer && plan.movable_experts[first(f)]) {
+      for (int w : projections(f)) plan.movable_experts[w] = 0;
+    }
+    const bool can_move = plan.movable_experts[first(f)];
     if (map_layer) {
       if (exact && !plan.movable_experts[first(f)] && !exact_mapped_expert_count(e, size_t(plan.hot[first(f)]), max_stride, vmm_granularity()))
         throw std::runtime_error("exact expert split is not aligned to the mapped page granularity");

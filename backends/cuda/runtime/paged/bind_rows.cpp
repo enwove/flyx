@@ -20,6 +20,17 @@ bool has_paged_row_results(const flyx_bmodel* m) {
   return false;
 }
 
+bool has_paged_feature_taps(const flyx_bmodel* m) {
+  if (!m || !m->paged) return false;
+  if ((m->paged->active_classes_mask() & object_class_bit(ObjectClass::feature_tap)) == 0) return false;
+  const auto& objs = m->paged->objects();
+  for (size_t id = 0; id < objs.size(); ++id) {
+    const auto& rec = objs.get(int(id));
+    if (rec.active && rec.kind == ObjectClass::feature_tap) return true;
+  }
+  return false;
+}
+
 void bind_paged_rows(flyx_bmodel* /*m*/) {
   // Row results are transient activations produced during a prefill pass (no load-time contents to copy into
   // resident pins; PagedRuntime already maps/pins any Keep::resident row_result objects at load_plan, and

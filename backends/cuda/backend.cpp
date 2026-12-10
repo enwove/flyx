@@ -2380,6 +2380,10 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     }
     return 0;
   } catch (const std::exception& e) {
+    if (m && m->paged && !paged::has_paged_weights(m)) {
+      m->paged->load_plan(nullptr);
+      paged::on_paged_plan_cleared(m);
+    }
     return fail_exception(e, "set_resource_plan: ");
   }
 }

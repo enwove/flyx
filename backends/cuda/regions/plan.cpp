@@ -497,6 +497,13 @@ namespace {
 
 bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
 
+bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
+  if (nd.kind != FLYX_NODE_CONTEXT || !blk) return false;
+  if (std::holds_alternative<DSparkBlock>(*blk)) return true;
+  if (const auto* df = std::get_if<DFlashBlock>(blk)) return !df->dspine;
+  return false;
+}
+
 void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
                              WorkspaceOpKind* kind, bool* is_global, bool* has_loop, int* moe_experts, int* op_rows,
                              bool* leave_unchanged) {
@@ -522,7 +529,7 @@ void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Bl
     }
     return;
   }
-  if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
+  if (is_paged_drafter_context(nd, blk)) {
     *kind = WorkspaceOpKind::drafter_context;
     return;
   }
@@ -652,6 +659,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   auto* bm = const_cast<flyx_bmodel*>(s->m);
   paged::PagedPassScope paged_pass(bm, cur.v.L.st, ps.rows, 0, /*layer_major=*/false, !ps.round, ps.p->temporary, s);
   PagedRowPassScope row_scope(bm, &paged_pass);
+  row_scope.set_tap_program(ps.p);
   const int zero_first = 0;
   const int single_rows = ps.rows;
   row_scope.attach(&res_state, &zero_first, &single_rows, 1);
@@ -681,6 +689,21 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       int moe_e = 0, op_r = ps.rows;
       classify_node_workspace(s->m, nd, blk, ps.rows, ps.enclosing_rows, &kind, &is_global, &has_loop, &moe_e, &op_r,
                               &leave);
+      const auto is_step_transparent = [&](size_t idx) {
+        const int k = ps.p->nodes[idx].kind;
+        return skipped(idx) || k == FLYX_NODE_RES_RESET || k == FLYX_NODE_LOOP_PRELUDE;
+      };
+      const auto next_is_tap = [&](size_t idx) {
+        size_t k = idx + 1;
+        while (k < end && is_step_transparent(k)) ++k;
+        return k < end && ps.p->nodes[k].kind == FLYX_NODE_TAP;
+      };
+      const auto head_follows_after_taps = [&](size_t idx) {
+        size_t k = idx + 1;
+        while (k < end && (is_step_transparent(k) || ps.p->nodes[k].kind == FLYX_NODE_TAP)) ++k;
+        return k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] &&
+               std::holds_alternative<HeadBlock>(*ps.p->block[k]);
+      };
       if (!leave) {
         size_t need_ws =
             carve_prefill_workspace(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, nullptr, nullptr);
@@ -693,15 +716,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
             paired_moe = true;
           }
         }
-        const auto next_is_tap = [&](size_t idx) {
-          return idx + 1 < end && !skipped(idx + 1) && ps.p->nodes[idx + 1].kind == FLYX_NODE_TAP;
-        };
-        const auto head_follows_after_taps = [&](size_t idx) {
-          size_t k = idx + 1;
-          while (k < end && (skipped(k) || ps.p->nodes[k].kind == FLYX_NODE_TAP)) ++k;
-          return k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] &&
-                 std::holds_alternative<HeadBlock>(*ps.p->block[k]);
-        };
         if (nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<EmbedBlock>(*blk)) {
           paged_pass.begin_step(FLYX_RES_STEP_EMBED, -1, 0, need_ws);
           row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, 0, /*need_loop=*/false, &cur);
@@ -732,9 +746,17 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
           paged_pass.map_workspace_only(need_ws);
           if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           opened_step = true;
-        } else if (nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk)) {
-          paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, need_ws);
-          opened_step = true;
+        } else if (is_paged_drafter_context(nd, blk)) {
+          if (paged_pass.active_step_index() < 0) {
+            paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, need_ws);
+            row_scope.bind_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, 0, /*need_loop=*/false, &cur);
+          } else {
+            paged_pass.map_workspace_only(need_ws);
+            if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+          }
+          size_t nc = i + 1;
+          while (nc < end && is_step_transparent(nc)) ++nc;
+          opened_step = !(nc < end && is_paged_drafter_context(ps.p->nodes[nc], ps.p->block[nc]));
         } else {
           paged_pass.map_workspace_only(need_ws);
         }
@@ -742,12 +764,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       } else {
         if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
         if (nd.kind == FLYX_NODE_TAP && paged_pass.active_step_index() >= 0) {
-          const bool more_tap = i + 1 < end && !skipped(i + 1) && ps.p->nodes[i + 1].kind == FLYX_NODE_TAP;
-          size_t k = i + 1;
-          while (k < end && (skipped(k) || ps.p->nodes[k].kind == FLYX_NODE_TAP)) ++k;
-          const bool head_next = k < end && ps.p->nodes[k].kind == FLYX_NODE_RUN && ps.p->block[k] &&
-                                 std::holds_alternative<HeadBlock>(*ps.p->block[k]);
-          opened_step = !more_tap && !head_next;
+          opened_step = !next_is_tap(i) && !head_follows_after_taps(i);
         }
       }
     }
@@ -995,6 +1012,7 @@ void forward_layer_major(const Pass& ps) {
   paged::PagedPassScope paged_pass(bm, st, ps.rows, lm.sub_rows, /*layer_major=*/true, /*active=*/true,
                                    ps.p->temporary, s, aligned_slices);
   PagedRowPassScope row_scope(bm, &paged_pass);
+  row_scope.set_tap_program(ps.p);
   row_scope.attach(res.data(), first.data(), sub_rows_vec.data(), subs);
   int visit_idx = 0;
   for (size_t i = 0; i < nodes; ++i) {
@@ -1077,15 +1095,26 @@ void forward_layer_major(const Pass& ps) {
     const bool last_only = nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
     const bool is_embed = nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<EmbedBlock>(*blk);
     const bool is_res_mix = nd.kind == FLYX_NODE_RES_MIX;
+    const bool is_drafter_ctx = is_paged_drafter_context(nd, blk);
     size_t trailing_tap_end = i + 1;
     if (is_embed || is_res_mix) {
-      while (trailing_tap_end < nodes && ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_TAP) ++trailing_tap_end;
+      while (trailing_tap_end < nodes &&
+             (ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_TAP ||
+              (is_embed && (ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_RES_RESET ||
+                            ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_LOOP_PRELUDE)))) {
+        ++trailing_tap_end;
+      }
+      while (trailing_tap_end > i + 1 && ps.p->nodes[trailing_tap_end - 1].kind != FLYX_NODE_TAP) --trailing_tap_end;
+    } else if (is_drafter_ctx) {
+      while (trailing_tap_end < nodes &&
+             is_paged_drafter_context(ps.p->nodes[trailing_tap_end], ps.p->block[trailing_tap_end])) {
+        ++trailing_tap_end;
+      }
     }
     const bool head_follows_mix =
         is_res_mix && trailing_tap_end < nodes && ps.p->nodes[trailing_tap_end].kind == FLYX_NODE_RUN &&
         ps.p->block[trailing_tap_end] && std::holds_alternative<HeadBlock>(*ps.p->block[trailing_tap_end]);
     const bool is_head = nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<HeadBlock>(*blk);
-    const bool is_dspark_ctx = nd.kind == FLYX_NODE_CONTEXT && blk && std::holds_alternative<DSparkBlock>(*blk);
     const int flushed_kv = pageable ? kv_of(i) : -1;
     WorkspaceOpKind ws_kind;
     bool ws_global = true, ws_loop = false, ws_leave = false;
@@ -1113,8 +1142,9 @@ void forward_layer_major(const Pass& ps) {
             paged_pass.map_workspace_only(need_ws);
             if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
             close_step = true;
-          } else if (is_dspark_ctx) {
+          } else if (is_drafter_ctx) {
             paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, j, need_ws);
+            row_scope.bind_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, j, /*need_loop=*/false, &cur);
             close_step = true;
           } else {
             paged_pass.map_workspace_only(need_ws);
@@ -1130,9 +1160,19 @@ void forward_layer_major(const Pass& ps) {
         if (close_step) paged_pass.issue_next_pull();
         for (size_t ti = i + 1; ti < trailing_tap_end; ++ti) {
           if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
-          paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
-          if (audit::on()) audit::step("tap", ps.p->nodes[ti].block, cur.rows);
-          ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
+          if (ps.p->nodes[ti].kind == FLYX_NODE_TAP) {
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::tap, false, false, 0, &cur);
+            if (audit::on()) audit::step("tap", ps.p->nodes[ti].block, cur.rows);
+            ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
+          } else if (is_paged_drafter_context(ps.p->nodes[ti], ps.p->block[ti])) {
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::drafter_context, true, ws_loop, 0, &cur);
+            if (audit::on())
+              if (const char* kind = audit_step_kind(ps.p->nodes[ti], ps.p->block[ti]))
+                audit::step(kind, ps.p->nodes[ti].block, cur.rows);
+            ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
+          } else {
+            ps.p->impl[ti]->fn(cur, ps.p->nodes[ti], ps.p->block[ti]);
+          }
         }
         if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
         if (close_step) {
@@ -1299,9 +1339,12 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         head_idx = ds.head;
         feats_off = ds.feats_offset;
       }
+      float* paged_tap_dst = resolve_paged_tap_write(s->m, ps, n.block, n.arg0);
+      float* tap_dst = paged_tap_dst ? paged_tap_dst : (rv.b.feats + feats_off);
+      const int tap_ld = paged_tap_dst ? s->m->hidden : rv.ld_feats;
+      const int tap_slot = paged_tap_dst ? 0 : n.arg0;
       if (n.arg1 == FLYX_TAP_HC_MEAN) {
-        tap_copy(rv.b.hc_wide, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st,
-                 s->m->need.hc_streams);
+        tap_copy(rv.b.hc_wide, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st, s->m->need.hc_streams);
       } else if (n.arg1 == FLYX_TAP_NORMED) {
         const auto& hb = block<HeadBlock>(s->m, head_idx);
         if (hb.norm.w) {
@@ -1311,16 +1354,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
           else
             rmsnorm(rv.b.x, s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
                     s->m->hidden, st);
-          tap_copy(rv.b.h, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+          tap_copy(rv.b.h, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
         } else if (residual16(ps)) {
-          tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+          tap_copy(x16_of(rv), s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
         } else {
-          tap_copy(rv.b.x, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+          tap_copy(rv.b.x, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
         }
       } else if (residual16(ps)) {
-        tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        tap_copy(x16_of(rv), s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
       } else {
-        tap_copy(rv.b.x, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        tap_copy(rv.b.x, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
       }
       break;
     }

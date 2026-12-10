@@ -166,6 +166,19 @@ void HybridPool::set_readable(const uint8_t* base, size_t page, bool readable) {
     if (p.base == base && page < p.pages) p.readable[page] = readable ? 1 : 0;
 }
 
+void HybridPool::clear_planes() {
+  std::lock_guard lock(planes_mu_);
+  planes_.clear();
+}
+
+void HybridPool::register_readable_slab(const uint8_t* base, size_t bytes) {
+  if (!base || bytes == 0) return;
+  constexpr size_t kPage = 4096;
+  const size_t pages = (bytes + kPage - 1) / kPage;
+  std::lock_guard lock(planes_mu_);
+  planes_.push_back({base, pages, kPage, std::vector<uint8_t>(pages, 1)});
+}
+
 bool HybridPool::readable(const void* at, size_t bytes) {
   if (!bytes) return true;
   std::lock_guard lock(planes_mu_);

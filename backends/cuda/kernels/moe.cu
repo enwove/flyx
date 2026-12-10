@@ -1672,7 +1672,19 @@ __global__ void __launch_bounds__(32 * kVecWarps) k_hybrid_finish_nvfp4(HybridFi
   }
   const int pid[1] = {pair};
   float acc[1][kVecRows];
-  nvfp4_vec_products<FUSE_ACT, false, 1>(a.xf, a.K, a.W, a.S, a.RS, a.N, a.I, a.K, a.top_k, slot, pid, 1, c0, acc);
+  const uint8_t* W = a.W;
+  const uint8_t* S = a.S;
+  const float* RS = a.RS;
+  int local_slot = slot;
+  if (a.gt.group_base && a.gt.group_experts > 0) {
+    const int g = slot / a.gt.group_experts;
+    local_slot = slot - g * a.gt.group_experts;
+    const uint8_t* base = a.gt.group_base[g];
+    W = base + a.gt.data_off;
+    S = base + a.gt.scales_off;
+    RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
+  }
+  nvfp4_vec_products<FUSE_ACT, false, 1>(a.xf, a.K, W, S, RS, a.N, a.I, a.K, a.top_k, local_slot, pid, 1, c0, acc);
   if (lane != 0) return;
 #pragma unroll
   for (int c = 0; c < COLS; ++c) {
@@ -3052,7 +3064,8 @@ void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st) {
 
 void hybrid_finish(const HybridFinish& a, int dtype, bool fuse_act, int pairs, cudaStream_t st) {
   if (dtype == FLYX_DT_NVFP4) {
-    if (a.act_bf16 || !a.xf || !a.W || !a.S) throw std::logic_error("hybrid_finish: NVFP4 takes float32 rows");
+    if (a.act_bf16 || !a.xf || (!a.gt.group_base && (!a.W || !a.S)))
+      throw std::logic_error("hybrid_finish: NVFP4 takes float32 rows");
     if (pairs <= 0) return;
     const dim3 grid(ceil_div(fuse_act ? a.I : a.N, kVecWarps * (fuse_act ? kVecRows / 2 : kVecRows)), pairs);
     if (fuse_act) k_hybrid_finish_nvfp4<true><<<grid, 32 * kVecWarps, 0, st>>>(a);

@@ -10,19 +10,6 @@
 
 namespace flyx::cuda {
 
-// Device-side lookup table for resolving physical expert `e` across per-group fixed-VA buffers:
-//   g = e / group_experts, local_e = e % group_experts
-//   base = group_base[g] (either rec.device_ptr() for resident/streamed groups or rec.host_ptr() for host_read)
-//   W = base + data_off, D = base + scales_off, RS = has_rs ? (base + rs_off) : nullptr.
-struct ExpertGroupTable {
-  const uint8_t* const* group_base = nullptr;
-  size_t data_off = 0;
-  size_t scales_off = 0;
-  size_t rs_off = 0;
-  int group_experts = 0;
-  int has_rs = 0;
-};
-
 struct GroupedGatherPlane {
   const uint8_t* const* group_base = nullptr;  // device array of [n_groups] host pointers
   size_t group_off = 0;                        // byte offset of this plane inside each group

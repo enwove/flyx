@@ -1912,6 +1912,10 @@ void dspine_walk(const DevParams* P, const int* cand, const int* pick, int k, in
 // Copy rows of x into feats at column block `slot` (taps); streams > 1 averages `streams` HC streams of x [rows, streams, H].
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams = 1);
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
+// Gather rows [row_offset, row_offset + rows) across `n_taps` separate [*, H] tap planes into contiguous
+// [rows, ld_out] output (`t * H` offset per tap). Exact float32 copy for DFlash2 context GEMM staging.
+void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int rows, int H, float* out, int ld_out,
+                   cudaStream_t st);
 // Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
 // ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
@@ -2898,6 +2902,12 @@ struct HybridPublish {
   const void* down_scales = nullptr;
   size_t down_expert_payload = 0, down_expert_scales = 0;
   const float* down_gains = nullptr;
+  // Optional paged Class 4 expert_group table (non-null: resolve per-expert host pointers from paged slabs).
+  const uint8_t* const* paged_group_hosts = nullptr;
+  int paged_group_experts = 0;
+  int paged_has_rs = 0;
+  size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
+  size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
@@ -2906,6 +2916,18 @@ struct HybridPublish {
 };
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
+// Device-side lookup table for resolving physical expert `e` across per-group fixed-VA buffers:
+//   g = e / group_experts, local_e = e % group_experts
+//   base = group_base[g] (either rec.device_ptr() for resident/streamed groups or rec.host_ptr() for host_read)
+//   W = base + data_off, D = base + scales_off, RS = has_rs ? (base + rs_off) : nullptr.
+struct ExpertGroupTable {
+  const uint8_t* const* group_base = nullptr;
+  size_t data_off = 0;
+  size_t scales_off = 0;
+  size_t rs_off = 0;
+  int group_experts = 0;
+  int has_rs = 0;
+};
 struct HybridFinish {
   const HybridMailbox* box = nullptr;
   const HybridVisit* visit = nullptr;
@@ -2928,6 +2950,8 @@ struct HybridFinish {
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
+  // Optional paged Class 4 expert_group table (group_base != nullptr: late GPU fallback resolves per-group pointers).
+  ExpertGroupTable gt{};
 };
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type); NVFP4
 // takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
@@ -2975,9 +2999,14 @@ void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* 
                    const float* bias = nullptr, bool q8_ready = false);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
+// Maximum feature_tap planes passed by value to dspark_ctx_mix_norm_taps.
+constexpr int kMaxPagedTaps = 32;
 // Weighted sum of n_taps tapped features [rows, ld_feats] -> RMSNorm -> out [rows, H].
 void dspark_ctx_mix_norm(const float* feats, int ld_feats, const float* mix, const float* norm_w, float eps, int n_taps,
                          int rows, int H, float* out, cudaStream_t st);
+// Paged variant of dspark_ctx_mix_norm reading separate [rows, H] tap planes with identical FMA/sum order.
+void dspark_ctx_mix_norm_taps(const float* const* taps, const float* mix, const float* norm_w, float eps, int n_taps,
+                              int rows, int H, float* out, cudaStream_t st);
 // Initialize DSpark draft block: row 0 = rmsnorm(anchor_emb, tok_norm), rows 1..B-1 = mask_embd[0..B-2],
 // *prev_out = P->anchor, state_out[0..markov_rank) = 0.
 void dspark_prep_block(const DevParams* P, const float* anchor_emb, const float* tok_norm_w, float eps,
