@@ -567,11 +567,13 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Decide cold expert execution target per physical layer from post-router MoE overlap physics:
-    // CPU cold experts cannot launch until after Attention + Router select top-k experts, so they overlap ONLY with
-    // hot GPU MoE experts (never with pre-router Attention/KV):
-    //   gpu_host_read: T_hot_moe + B_cold / R_host_read
-    //   cpu_cold:      max(T_hot_moe, B_cold / R_cpu_cold + T_handoff)
+    // Decide cold expert execution target per physical layer from hardware bandwidth & post-router MoE overlap physics.
+    // CPU cold experts cannot launch until after Attention + Router select top-k experts, so they overlap only with
+    // hot GPU MoE experts (never with pre-router Attention/KV). To preserve Gate 4 determinism across plain and
+    // speculative decode (and across context lengths), auto-select host_compute only when CPU cold-expert bandwidth
+    // strictly beats PCIe host_read (e.g., PCIe 3.0/4.0 where DDR5 outpaces PCIe) AND wins at single-row cost
+    // (independent of speculation width dec_rows). When GPU host_read is already faster (PCIe 5.0+), keep cold
+    // experts on gpu_host_read unless force_host_compute is explicitly requested.
     std::unordered_map<int, bool> layer_use_cpu_cold;
     if (req.work.force_host_compute) {
       for (const ResourceObject& o : m.objects) {
@@ -579,7 +581,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           layer_use_cpu_cold[o.owner.index] = true;
         }
       }
-    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bytes_per_ms > 0.0) {
+    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
+               req.speeds->cpu_cold_bytes_per_ms > std::max(req.speeds->host_read_bytes_per_ms, 1.0)) {
       std::unordered_map<int, double> layer_pcie_ms;
       std::unordered_map<int, double> layer_cpu_ms;
       const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
@@ -600,10 +603,14 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           }
         }
         if (exp_layer < 0 || cold_exp_bytes == 0) continue;
-        const double t_hot_moe_ms = double(hot_exp_bytes) / hbm_rate;
-        const double cost_pcie = t_hot_moe_ms + req.speeds->price_host_read_ms(cold_exp_bytes);
+        // Price single-row overlap so speculation width (dec_rows > 1) never flips cold-expert compute targets.
+        const double scale_1row = 1.0 / double(std::max(dec_rows, 1));
+        const uint64_t cold_1 = uint64_t(std::max(1.0, double(cold_exp_bytes) * scale_1row));
+        const uint64_t hot_1 = uint64_t(double(hot_exp_bytes) * scale_1row);
+        const double t_hot_moe_ms = double(hot_1) / hbm_rate;
+        const double cost_pcie = t_hot_moe_ms + req.speeds->price_host_read_ms(cold_1);
         const double cost_cpu =
-            std::max(t_hot_moe_ms, req.speeds->price_host_compute_ms(cold_exp_bytes, uint64_t(dec_rows) * 4096ull));
+            std::max(t_hot_moe_ms, req.speeds->price_host_compute_ms(cold_1, 4096ull));
         layer_pcie_ms[exp_layer] += cost_pcie;
         layer_cpu_ms[exp_layer] += cost_cpu;
       }

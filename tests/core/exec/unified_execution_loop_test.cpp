@@ -743,6 +743,15 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     const UnifiedPlan p = planner.solve_steady_layout(req, 1024);
     CHECK(p.ok);
     CHECK(p.host_compute_keys.empty());
+
+    // Gate 4 invariance: speculative decode (rows=8, speculation=true) with the same PCIe 5.0 speeds must also keep
+    // cold experts on gpu_host_read rather than flipping to CPU due to larger multi-row hot MoE overlap.
+    PlanRequest spec_req = req;
+    spec_req.work.rows = 8;
+    spec_req.work.speculation = true;
+    const UnifiedPlan ps = planner.solve_steady_layout(spec_req, 1024);
+    CHECK(ps.ok);
+    CHECK(ps.host_compute_keys.empty());
   }
 }
 
