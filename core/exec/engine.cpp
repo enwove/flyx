@@ -14220,7 +14220,36 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     vm.access_ms_per_granule = measured_vmm.access_ms_per_granule;
     resource_vmm_cost_ = vm;
   }
-  if (publish_initial_decode && !default_resource_layers_.empty()) {
+  if (hand_plan_) {
+    // Load-time prefill preparation: when a hand plan is active, request 0 runs that prefill plan first.
+    // 1. Seed decode's cached plan, dev_pool_ peak, and resident weight hold list (phase 4: zero decode mapping or
+    //    weight copy at load) so request 0 gets full tail-of-pass decode preload and zero mid-session cuMemCreate.
+    // 2. Publish the validated hand prefill plan (phase 0) right at load so host_pool_, host_scratch_arena_,
+    //    persistent KV backing, pinned stage ring, and the streaming arena are all allocated and warm before
+    //    request 0 starts (eliminating the cold request-0 setup stall and PCIe Gen1 drop).
+    if (!default_resource_layers_.empty()) {
+      std::string dec_err;
+      if (!publish_decode_resource_plan(default_resource_layers_, &dec_err, /*seed_only=*/true)) {
+        resource_plan_error_ = std::string("decode resource plan seed failed: ") + dec_err;
+        if (err) *err = resource_plan_error_;
+        return false;
+      }
+    }
+    const int hp_width = (hand_plan_->shape.pass_rows > 0 && hand_plan_->shape.pass_rows < hand_plan_->shape.rows)
+                             ? hand_plan_->shape.pass_rows
+                             : hand_plan_->shape.rows;
+    const interfaces::PrefillOrder hp_order =
+        (hand_plan_->shape.order == interfaces::ManifestOrder::layer_by_layer)
+            ? interfaces::PrefillOrder::layer_by_layer
+            : interfaces::PrefillOrder::pass_by_pass;
+    std::string pf_err;
+    if (!publish_prefill_resource_plan_for_shape(hp_width, hp_order, hand_plan_->shape.sub_rows, {}, &pf_err,
+                                                 /*pos_begin=*/0, /*request_rows=*/hand_plan_->shape.rows)) {
+      resource_plan_error_ = std::string("initial hand prefill resource plan failed: ") + pf_err;
+      if (err) *err = resource_plan_error_;
+      return false;
+    }
+  } else if (publish_initial_decode && !default_resource_layers_.empty()) {
     std::string dec_err;
     if (!publish_decode_resource_plan(default_resource_layers_, &dec_err)) {
       resource_plan_error_ = std::string("initial decode resource plan failed: ") + dec_err;
@@ -14341,7 +14370,7 @@ bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShap
 }
 }  // namespace
 
-bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err) {
+bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   interfaces::ManifestRequest req;
   req.phase = interfaces::ManifestPhase::decode;
@@ -14357,7 +14386,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
                                 ? resource_vmm_cost_->granule_bytes
                                 : 0;
-  const bool cache_hit = cached_decode_plan_.valid && active_resource_phase_ != 2 &&
+  const bool cache_hit = !seed_only && cached_decode_plan_.valid && active_resource_phase_ != 2 &&
                          cached_decode_plan_.bm == bm_ && cached_decode_plan_.context == req.context &&
                          cached_decode_plan_.speculation == req.speculation &&
                          cached_decode_plan_.kv_fp8 == req.kv_fp8 && cached_decode_plan_.kv_draft == req.kv_draft &&
@@ -14365,6 +14394,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
                          cached_decode_plan_.vmm_granule_bytes == vmm_gran &&
                          layer_shapes_equal(cached_decode_plan_.layers, target);
   if (cache_hit) {
+    if (active_resource_phase_ == 1) return true;
     if (api_->set_resource_plan(bm_, cached_decode_plan_.flat.c_plan()) != 0) {
       const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
       resource_plan_error_ = berr ? berr : "set_resource_plan failed";
@@ -14434,7 +14464,16 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     return false;
   }
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp, &arena_plan);
-  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
+  if (seed_only) {
+    flyx_resource_plan seed_plan = *flat.c_plan();
+    seed_plan.phase = 4u;
+    if (api_->set_resource_plan(bm_, &seed_plan) != 0) {
+      const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
+      resource_plan_error_ = berr ? berr : "set_resource_plan failed";
+      if (err) *err = resource_plan_error_;
+      return false;
+    }
+  } else if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     if (err) *err = resource_plan_error_;
@@ -14448,7 +14487,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
       host_read_keys.push_back(k);
     }
   }
-  if (active_resource_phase_ != 2) {
+  if (seed_only || active_resource_phase_ != 2) {
     cached_decode_plan_.valid = true;
     cached_decode_plan_.bm = bm_;
     cached_decode_plan_.context = req.context;
@@ -14461,9 +14500,11 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     cached_decode_plan_.flat = std::move(flat);
     cached_decode_plan_.host_read_keys = std::move(host_read_keys);
   }
-  active_resource_phase_ = 1;
-  active_prefill_res_rows_ = 0;
-  active_prefill_res_layers_.clear();
+  if (!seed_only) {
+    active_resource_phase_ = 1;
+    active_prefill_res_rows_ = 0;
+    active_prefill_res_layers_.clear();
+  }
   return true;
 }
 
@@ -14529,6 +14570,12 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
                          cached_prefill_plan_.session_pinned_count == session_pinned_keys_.size() &&
                          layer_shapes_equal(cached_prefill_plan_.layers, target);
   if (cache_hit) {
+    if (active_resource_phase_ == 0 && active_prefill_res_rows_ == width &&
+        (active_prefill_pos_invariant_ || active_prefill_res_pos_ == req.pos_begin) &&
+        active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows &&
+        layer_shapes_equal(active_prefill_res_layers_, target)) {
+      return true;
+    }
     if (api_->set_resource_plan(bm_, cached_prefill_plan_.flat.c_plan()) != 0) {
       const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
       resource_plan_error_ = berr ? berr : "set_resource_plan failed";

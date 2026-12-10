@@ -3618,7 +3618,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (!s->dry) {
       std::vector<ShortConvLayer> host;
       host.reserve(s->sconv.size());
-      for (const ShortConvBuf& b : s->sconv) host.push_back({b.win, b.replay});
+      s->sconv_layers_wins.clear();
+      s->sconv_layers_wins.reserve(s->sconv.size());
+      for (const ShortConvBuf& b : s->sconv) {
+        host.push_back({b.win, b.replay});
+        s->sconv_layers_wins.push_back(b.win);
+      }
       CK(cudaMemcpyAsync(s->sconv_layers, host.data(), host.size() * sizeof(ShortConvLayer), cudaMemcpyHostToDevice,
                          s->st));
       CK(cudaStreamSynchronize(s->st));

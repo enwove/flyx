@@ -351,6 +351,15 @@ __global__ void __launch_bounds__(512, 2)
   attn_res_mix_ptrs_block<4, true>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
 }
 
+struct PagedPtrChunk {
+  const uint8_t* ptr[kPagedPtrChunkMax]{};
+};
+
+__global__ void k_write_paged_ptr_table(const uint8_t** __restrict__ dst, PagedPtrChunk chunk, int n) {
+  const int i = threadIdx.x;
+  if (i < n) dst[i] = chunk.ptr[i];
+}
+
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
 constexpr int kLoopNormCache = 10;
 
@@ -3605,6 +3614,17 @@ void attn_res_mix_ptrs(const PagedBankPtrs& bank_ptrs, int n_blocks, const float
         k_attn_res_mix_ptrs<4><<<rows, 512, 0, st>>>(bank_ptrs, n_blocks, cur, queries, q0, rows, H, vec4, out);
         break;
     }
+  }
+}
+
+void write_paged_ptr_table(const uint8_t** dst, const uint8_t* const* src, int n, cudaStream_t st) {
+  if (!dst || !src || n <= 0) return;
+  for (int off = 0; off < n; off += kPagedPtrChunkMax) {
+    const int cnt = std::min(kPagedPtrChunkMax, n - off);
+    PagedPtrChunk chunk{};
+    for (int i = 0; i < cnt; ++i) chunk.ptr[i] = src[off + i];
+    const int threads = ((cnt + 31) / 32) * 32;
+    k_write_paged_ptr_table<<<1, threads, 0, st>>>(dst + off, chunk, cnt);
   }
 }
 

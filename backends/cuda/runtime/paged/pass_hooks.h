@@ -81,6 +81,7 @@ class PagedPassScope {
   bool direct_kv_ = false;  // bound caches mapped whole (no matching plan); held by the runtime
   size_t cursor_ = 0;
   int active_step_ = -1;
+  int pending_tail_step_ = -1;
   uint8_t* base_ = nullptr;
   const void* last_zeroed_sc_ = nullptr;
   StepLists active_lists_;

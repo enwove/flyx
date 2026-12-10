@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/bind_weights.h"
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -296,17 +297,17 @@ bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }
 
-// Persistent 2 x 32 MiB ping-pong pinned staging ring + 4-thread striped memcpy pool for populating resident
-// weight objects from pageable host slabs without per-chunk cudaStreamSynchronize stalls or per-publish
-// cudaHostAlloc/cudaFreeHost churn.
+// Persistent 4 x 16 MiB (64 MiB total) pipelined pinned staging ring + 4-thread striped memcpy pool for populating
+// resident weight objects from pageable host slabs without 2-slot tail-chunk bubbles (e.g. 64.55 MiB Q8_0 groups),
+// per-chunk cudaStreamSynchronize stalls, or per-publish cudaHostAlloc/cudaFreeHost churn.
 struct ResidentCopyRing {
-  static constexpr int kSlots = 2;
-  static constexpr size_t kChunkBytes = size_t(64) << 20;
+  static constexpr int kSlots = 4;
+  static constexpr size_t kChunkBytes = size_t(16) << 20;
   static constexpr size_t kParallelThreshold = size_t(4) << 20;
 
-  uint8_t* buf[kSlots] = {nullptr, nullptr};
-  cudaEvent_t done[kSlots] = {nullptr, nullptr};
-  bool pending[kSlots] = {false, false};
+  uint8_t* buf[kSlots] = {nullptr, nullptr, nullptr, nullptr};
+  cudaEvent_t done[kSlots] = {nullptr, nullptr, nullptr, nullptr};
+  bool pending[kSlots] = {false, false, false, false};
   int next_slot = 0;
 
   // Persistent striped memcpy helper threads (caller runs stripe 0; helpers run stripes 1..n_threads-1).
@@ -462,6 +463,7 @@ struct TailPreloadItem {
   int ready_after_step = -1;
   size_t bytes = 0;
   size_t gran_bytes = 0;
+  size_t pool_offset = ObjectRecord::kNoPoolOffset;  // != kNoPoolOffset: already mapped in shared phase pool high zone
   const uint8_t* host_src = nullptr;
   bool gpu_accessible = false;
 };
@@ -471,8 +473,28 @@ struct TailCopyJob {
   uint8_t* dev_dst = nullptr;
   const uint8_t* host_src = nullptr;
   size_t bytes = 0;
+  size_t pool_offset = ObjectRecord::kNoPoolOffset;
   bool gpu_accessible = false;
 };
+
+struct TailCompleted {
+  int tid = -1;
+  size_t bytes = 0;
+  size_t pool_offset = ObjectRecord::kNoPoolOffset;
+};
+
+void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
+                         ResidentCopyRing& copy_ring, cudaStream_t stream) {
+  if (bytes == 0) return;
+  if (!dev_dst || !host_src) {
+    throw std::logic_error("paged copy_resident_bytes: null device or host pointer");
+  }
+  if (host_gpu_accessible) {
+    CK(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
+    return;
+  }
+  copy_ring.copy_pageable(dev_dst, host_src, bytes, stream, /*parallel=*/true);
+}
 
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
                           ResidentCopyRing& copy_ring, cudaStream_t stream) {
@@ -506,6 +528,12 @@ struct PagedWeightsState {
   int embed_obj_idx = -1;
   int head_obj_idx = -1;
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
+  // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
+  // identical decode CUDA graphs) when bouncing decode -> prefill -> identical decode across requests.
+  bool has_decode_sig = false;
+  std::vector<uint8_t*> last_decode_dense_bases;
+  std::vector<std::vector<const uint8_t*>> last_decode_expert_bases;
+  std::vector<std::vector<uint8_t>> last_decode_expert_resident;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -523,7 +551,7 @@ struct PagedWeightsState {
   std::condition_variable tail_cv;
   std::condition_variable tail_done_cv;
   std::deque<TailCopyJob> tail_queue;
-  std::vector<std::pair<int, size_t>> tail_completed;
+  std::vector<TailCompleted> tail_completed;
   size_t tail_inflight = 0;
   bool tail_stop = false;
   bool tail_running = false;
@@ -1068,6 +1096,12 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       }
     }
   }
+  if (pageable_total > 0) {
+    // Pre-allocate the 4 x 16 MiB resident-copy ring and spawn its striped memcpy helpers at load so the first
+    // post-pass decode populate pays zero cudaHostAlloc or thread-creation latency.
+    st.copy_ring.ensure_allocated();
+    st.copy_ring.ensure_helpers();
+  }
   if (m->verbose) {
     sample_peak_host();
     const ProcessMemorySample pm_after = sample_process_memory();
@@ -1129,8 +1163,10 @@ void bind_paged_weights(flyx_bmodel* m) {
   if (!any_weight_obj) return;
 
   // Non-offloaded models (e.g. tiny all-VRAM golden_test models carved in DeviceArena without LayerRing)
-  // keep their arena weights and mask weight classes off in PagedRuntime.
-  if (!m->offload || !m->offload->layers() || m->offload->layers()->weight_layers().empty()) {
+  // keep their arena weights and mask weight classes off in PagedRuntime. Synthetic test bindings (from_test)
+  // deliberately construct paged_weights without a LayerRing.
+  const bool from_test = m->paged_weights && m->paged_weights->from_test;
+  if (!from_test && (!m->offload || !m->offload->layers() || m->offload->layers()->weight_layers().empty())) {
     rt.set_active_classes_mask(rt.active_classes_mask() & ~kWeightClassesMask);
     return;
   }
@@ -1150,7 +1186,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   // Finish any in-flight tail-of-pass decode preload jobs and commit their populated tids before checking
   // resident_populated / copying any remaining non-overlapped decode-resident weights.
   {
-    std::vector<std::pair<int, size_t>> completed;
+    std::vector<TailCompleted> completed;
     std::exception_ptr err;
     if (st.tail_running) {
       st.tail_flush.store(true, std::memory_order_release);
@@ -1164,8 +1200,11 @@ void bind_paged_weights(flyx_bmodel* m) {
     st.tail_cursor = 0;
     st.tail_pinned_tids.clear();
     if (err) std::rethrow_exception(err);
-    for (const auto& [tid, bytes] : completed) {
-      st.resident_populated[tid] = bytes;
+    for (const auto& done : completed) {
+      if (done.pool_offset != ObjectRecord::kNoPoolOffset) {
+        rt.mark_pool_contents_valid(done.tid, done.pool_offset, done.bytes);
+      }
+      st.resident_populated[done.tid] = done.bytes;
     }
   }
   st.last_retier_moves = 0;
@@ -1184,12 +1223,17 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
   }
 
-  // Drop resident_populated entries for any object that is no longer resident or whose logical size changed (M4).
+  // Drop resident_populated entries for any object that is no longer resident, was overwritten in the shared pool,
+  // or whose logical size changed (M4).
   for (auto it = st.resident_populated.begin(); it != st.resident_populated.end();) {
     const int tid = it->first;
     const size_t populated_bytes = it->second;
     const auto& rec = tbl.get(tid);
-    if (!is_object_resident(rt, tid) || rec.mapped_bytes < rec.logical_bytes || populated_bytes != rec.logical_bytes)
+    const bool still_valid =
+        is_object_resident(rt, tid) && populated_bytes == rec.logical_bytes &&
+        (rec.is_pool_resident() ? rt.is_pool_contents_valid(tid, populated_bytes)
+                                : (rec.mapped_bytes >= rec.logical_bytes));
+    if (!still_valid)
       it = st.resident_populated.erase(it);
     else
       ++it;
@@ -1218,7 +1262,8 @@ void bind_paged_weights(flyx_bmodel* m) {
     const auto& rec = tbl.get(obj.tid);
     const bool resident = is_object_resident(rt, obj.tid);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
-    if (!obj.host.ptr()) {
+    const uint8_t* hptr = obj.host.ptr() ? obj.host.ptr() : (st.from_test ? rec.host_ptr() : nullptr);
+    if (!hptr) {
       if (!resident && !lists.steps.empty()) {
         throw std::logic_error("paged bind_weights: object " + rec.name +
                                " is session-resident with no host copy and cannot move off GPU");
@@ -1352,14 +1397,22 @@ void bind_paged_weights(flyx_bmodel* m) {
 
   auto populate_if_resident = [&](int tid, const uint8_t* host_ptr, bool host_gpu_accessible) -> bool {
     if (!is_object_resident(rt, tid)) return false;
-    const size_t n = tbl.get(tid).logical_bytes;
-    auto it = st.resident_populated.find(tid);
-    if (it == st.resident_populated.end() || it->second != n) {
+    const auto& rec = tbl.get(tid);
+    const size_t n = rec.logical_bytes;
+    bool already_valid = false;
+    if (rec.is_pool_resident()) {
+      already_valid = rt.is_pool_contents_valid(tid, n);
+    } else {
+      auto it = st.resident_populated.find(tid);
+      already_valid = (it != st.resident_populated.end() && it->second == n);
+    }
+    if (!already_valid) {
       if (!host_ptr) {
-        throw std::logic_error("paged bind_weights: resident object " + tbl.get(tid).name +
+        throw std::logic_error("paged bind_weights: resident object " + rec.name +
                                " has no host copy (cannot repopulate after eviction)");
       }
       copy_resident_object(rt, tid, host_ptr, n, host_gpu_accessible, st.copy_ring, st.copy_stream);
+      if (rec.is_pool_resident()) rt.mark_pool_contents_valid(tid, rec.resident_pool_offset, n);
       st.resident_populated[tid] = n;
       any_copy = true;
       resident_copied_bytes += n;
@@ -1367,18 +1420,21 @@ void bind_paged_weights(flyx_bmodel* m) {
     return true;
   };
 
-  // 1. Populate resident dense/embed/head objects and rebind their block pointers to fixed-VA / host_read baselines.
-  //    Streamed objects stay on their fixed-VA placeholder here and are rebound to streaming-arena addresses at each
-  //    prefill step by rebind_step_weight_pointers().
+  // 1. Populate resident dense/embed/head objects and rebind their block pointers to fixed-VA / shared-pool /
+  //    host_read baselines. Streamed objects stay on their fixed-VA placeholder here and are rebound to streaming-
+  //    arena addresses at each prefill step by rebind_step_weight_pointers().
   for (auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
-    const bool resident = populate_if_resident(obj.tid, obj.host.ptr(), obj.host.gpu_accessible);
+    const uint8_t* hptr = obj.host.ptr() ? obj.host.ptr() : rec.host_ptr();
+    const bool resident = populate_if_resident(obj.tid, hptr, obj.host.gpu_accessible);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
     uint8_t* target_base = nullptr;
-    if (resident || streamed) {
+    if (resident) {
+      target_base = tbl.current_device_base_ptr(obj.tid);
+    } else if (streamed) {
       target_base = rec.fixed_device_ptr();
     } else {
-      if (!obj.host.gpu_accessible && !lists.steps.empty()) {
+      if (!st.from_test && !obj.host.gpu_accessible && !lists.steps.empty()) {
         throw std::logic_error("paged bind_weights: host_read " + rec.name +
                                " is not in GPU-accessible pinned memory");
       }
@@ -1409,7 +1465,9 @@ void bind_paged_weights(flyx_bmodel* m) {
       const bool streamed = !resident && streamed_tids.count(ge.tid) != 0;
       const bool host_read = !resident && !streamed;
       uint8_t* base = nullptr;
-      if (resident || streamed) {
+      if (resident) {
+        base = tbl.current_device_base_ptr(ge.tid);
+      } else if (streamed) {
         base = rec.fixed_device_ptr();
       } else {
         if (!ge.gpu_accessible && !lists.steps.empty()) {
@@ -1477,14 +1535,73 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
   }
 
+  // 3. When publishing prefill (phase 0) with the shared phase pool active, pre-populate any decode-resident weight
+  //    objects in the disjoint high zone (offset >= prefill_pool_end) that are not yet valid in VRAM. On load's
+  //    phase=0 publish this populates the high zone ONCE outside request 0's timer; on warm phase=1 -> phase=0
+  //    transitions every high-zone object is already valid so 0 bytes are copied and warm passes have 0 tail drain.
+  size_t high_zone_copied_bytes = 0;
+  if (rt.plan_phase() == 0u && rt.has_shared_phase_pool() && tbl.stream_arena_ptr()) {
+    const auto high_zone = rt.high_zone_decode_pool_weights();
+    if (!high_zone.empty()) {
+      struct HostRef {
+        const uint8_t* ptr = nullptr;
+        bool gpu_accessible = false;
+      };
+      std::unordered_map<int, HostRef> host_by_tid;
+      host_by_tid.reserve(st.dense_objs.size() + st.expert_layers.size() * 16);
+      for (const auto& d : st.dense_objs) {
+        const uint8_t* ptr = d.host.ptr() ? d.host.ptr() : tbl.get(d.tid).host_ptr();
+        if (ptr) host_by_tid[d.tid] = {ptr, d.host.gpu_accessible};
+      }
+      for (const auto& el : st.expert_layers) {
+        for (const auto& ge : el.groups) {
+          const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : tbl.get(ge.tid).host_ptr();
+          if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
+        }
+      }
+      for (const auto& slot : high_zone) {
+        if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
+        const auto hit = host_by_tid.find(slot.tid);
+        if (hit == host_by_tid.end() || !hit->second.ptr) continue;
+        copy_resident_bytes(tbl.stream_arena_ptr() + slot.offset, hit->second.ptr, slot.bytes,
+                            hit->second.gpu_accessible, st.copy_ring, st.copy_stream);
+        rt.mark_pool_contents_valid(slot.tid, slot.offset, slot.bytes);
+        any_copy = true;
+        high_zone_copied_bytes += slot.bytes;
+      }
+    }
+  }
+
   if (any_copy) {
     CK(cudaStreamSynchronize(st.copy_stream));
     st.copy_ring.clear_pending();
   }
-  if (any_ptr_changed) {
+  if (rt.plan_phase() == 1u) {
+    std::vector<uint8_t*> cur_dense_sig;
+    cur_dense_sig.reserve(st.dense_objs.size());
+    for (const auto& obj : st.dense_objs) cur_dense_sig.push_back(obj.last_bound_base);
+    std::vector<std::vector<const uint8_t*>> cur_exp_bases;
+    std::vector<std::vector<uint8_t>> cur_exp_res;
+    cur_exp_bases.reserve(st.expert_layers.size());
+    cur_exp_res.reserve(st.expert_layers.size());
+    for (const auto& el : st.expert_layers) {
+      cur_exp_bases.push_back(el.last_bases);
+      cur_exp_res.push_back(el.last_resident);
+    }
+    const bool decode_sig_changed = !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
+                                    cur_exp_bases != st.last_decode_expert_bases ||
+                                    cur_exp_res != st.last_decode_expert_resident;
+    if (decode_sig_changed) {
+      st.has_decode_sig = true;
+      st.last_decode_dense_bases = std::move(cur_dense_sig);
+      st.last_decode_expert_bases = std::move(cur_exp_bases);
+      st.last_decode_expert_resident = std::move(cur_exp_res);
+      m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
+  } else if (any_ptr_changed && rt.plan_phase() != 0u) {
     m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
   }
-  if (m->verbose && (resident_copied_bytes > 0 || st.tail_preloaded_bytes > 0)) {
+  if (m->verbose && (resident_copied_bytes > 0 || st.tail_preloaded_bytes > 0 || high_zone_copied_bytes > 0)) {
     const double pop_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pop_t0).count();
     if (st.tail_preloaded_bytes > 0) {
@@ -1499,6 +1616,14 @@ void bind_paged_weights(flyx_bmodel* m) {
       st.tail_total_decode_only_bytes = 0;
       st.tail_scheduled_bytes = 0;
       st.tail_headroom_bytes = 0;
+    } else if (high_zone_copied_bytes > 0) {
+      std::fprintf(stderr,
+                   "flyx-cuda: paged weights populated %.1f MiB newly resident + %.1f MiB high-zone decode in %.2f ms "
+                   "(shared_pool=%.1f MiB, prefill_end=%.1f MiB, decode_end=%.1f MiB)\n",
+                   double(resident_copied_bytes) / double(1 << 20), double(high_zone_copied_bytes) / double(1 << 20),
+                   pop_ms, double(tbl.stream_arena_mapped_bytes()) / double(1 << 20),
+                   double(rt.shared_pool_prefill_end_bytes()) / double(1 << 20),
+                   double(rt.shared_pool_decode_end_bytes()) / double(1 << 20));
     } else if (resident_copied_bytes > 0) {
       std::fprintf(stderr, "flyx-cuda: paged weights populated %.1f MiB of newly resident objects in %.2f ms\n",
                    double(resident_copied_bytes) / double(1 << 20), pop_ms);
@@ -1584,6 +1709,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
     }
   }
 
+  if (rt.has_shared_phase_pool() && plan->phase != rt.plan_phase()) return true;
   for (const auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
     const auto it = next_resident_bytes.find(obj.tid);
@@ -1657,12 +1783,14 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
             if (job.gpu_accessible) {
               CK(cudaMemcpyAsync(job.dev_dst, job.host_src, job.bytes, cudaMemcpyHostToDevice, st.copy_stream));
             } else {
-              st.copy_ring.copy_pageable(job.dev_dst, job.host_src, job.bytes, st.copy_stream, /*parallel=*/false,
+              // Staging is idle right now (or pass has finished and tail_flush is set); 4-thread striped copy on
+              // 16 MiB chunks finishes each chunk in ~0.4 ms and yields to wait_until_stage_idle between chunks.
+              st.copy_ring.copy_pageable(job.dev_dst, job.host_src, job.bytes, st.copy_stream, /*parallel=*/true,
                                          wait_until_stage_idle);
             }
             if (!st.tail_cancel.load(std::memory_order_acquire)) {
               std::lock_guard<std::mutex> lk(st.tail_mu);
-              st.tail_completed.emplace_back(job.tid, job.bytes);
+              st.tail_completed.push_back(TailCompleted{job.tid, job.bytes, job.pool_offset});
             }
           }
         }
@@ -1683,7 +1811,7 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
 void drain_tail_preload_locked(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
   PagedWeightsState& st = *m->paged_weights;
-  std::vector<std::pair<int, size_t>> completed;
+  std::vector<TailCompleted> completed;
   std::exception_ptr err;
   if (st.tail_running) {
     st.tail_flush.store(true, std::memory_order_release);
@@ -1696,8 +1824,11 @@ void drain_tail_preload_locked(flyx_bmodel* m) {
   st.tail_schedule.clear();
   st.tail_cursor = 0;
   if (err) std::rethrow_exception(err);
-  for (const auto& [tid, bytes] : completed) {
-    st.resident_populated[tid] = bytes;
+  for (const auto& done : completed) {
+    if (done.pool_offset != ObjectRecord::kNoPoolOffset && m->paged) {
+      m->paged->mark_pool_contents_valid(done.tid, done.pool_offset, done.bytes);
+    }
+    st.resident_populated[done.tid] = done.bytes;
   }
 }
 
@@ -1764,6 +1895,60 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     cancel_tail_decode_preload(m);
   }
   if (rt.plan_phase() != 0u || active_lists.steps.empty() || rt.last_decode_resident_holds().empty()) return;
+
+  // Shared phase pool mode: high-zone decode weights live at offset >= prefill_pool_end in the already-mapped
+  // shared pool (disjoint from prefill, zero VMM). When bind_paged_weights already pre-populated them at load this
+  // schedule is empty (zero tail contention / zero drain on warm passes); otherwise copy any unpopulated high-zone
+  // weights asynchronously into their pool offsets starting at step 0.
+  if (rt.has_shared_phase_pool()) {
+    const auto high_zone = rt.high_zone_decode_pool_weights();
+    if (high_zone.empty() || !rt.objects().stream_arena_ptr()) return;
+    const ObjectTable& tbl = rt.objects();
+    struct HostInfo {
+      const uint8_t* ptr = nullptr;
+      bool gpu_accessible = false;
+    };
+    std::unordered_map<int, HostInfo> host_by_tid;
+    for (const auto& d : st.dense_objs) {
+      const uint8_t* ptr = d.host.ptr() ? d.host.ptr() : tbl.get(d.tid).host_ptr();
+      if (ptr) host_by_tid[d.tid] = {ptr, d.host.gpu_accessible};
+    }
+    for (const auto& el : st.expert_layers) {
+      for (const auto& ge : el.groups) {
+        const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : tbl.get(ge.tid).host_ptr();
+        if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
+      }
+    }
+    size_t sched_bytes = 0;
+    st.tail_schedule.clear();
+    for (const auto& slot : high_zone) {
+      if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
+      auto hit = host_by_tid.find(slot.tid);
+      if (hit == host_by_tid.end() || !hit->second.ptr) continue;
+      TailPreloadItem item;
+      item.tid = slot.tid;
+      item.ready_after_step = 0;
+      item.bytes = slot.bytes;
+      item.gran_bytes = 0;
+      item.pool_offset = slot.offset;
+      item.host_src = hit->second.ptr;
+      item.gpu_accessible = hit->second.gpu_accessible;
+      st.tail_schedule.push_back(item);
+      sched_bytes += slot.bytes;
+    }
+    if (st.tail_schedule.empty()) return;
+    st.tail_cursor = 0;
+    st.tail_total_decode_only_bytes = sched_bytes;
+    st.tail_scheduled_bytes = sched_bytes;
+    st.tail_headroom_bytes = rt.objects().stream_arena_mapped_bytes() > rt.shared_pool_prefill_end_bytes()
+                                 ? (rt.objects().stream_arena_mapped_bytes() - rt.shared_pool_prefill_end_bytes())
+                                 : 0;
+    st.tail_preloaded_bytes = 0;
+    st.tail_cancel.store(false, std::memory_order_release);
+    st.tail_flush.store(false, std::memory_order_release);
+    ensure_tail_worker(m, st);
+    return;
+  }
 
   const size_t created = rt.device_pool().created_bytes();
   const size_t sim_peak = rt.simulated_peak_dev_bytes();
@@ -1872,23 +2057,46 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   ensure_tail_worker(m, st);
 }
 
-void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, bool is_last_step) {
+void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step) {
   if (!has_paged_weights(m) || !m->paged) return;
   PagedWeightsState& st = *m->paged_weights;
   if (st.tail_cursor >= st.tail_schedule.size()) return;
   PagedRuntime& rt = *m->paged;
   const ObjectTable& tbl = rt.objects();
 
-  // Spread cuMemMap across remaining steps (~256 MiB/step, ~3 ms CPU, overlapped with GPU compute) and flush any
-  // remaining ready items on the final step so no single step incurs a large VMM spike.
-  constexpr size_t kMaxMapPerStep = size_t(256) << 20;
+  // Spread cuMemMap across the first half of the remaining steps so late-ready looped layers (e.g. L6-L17
+  // finishing at step 83) finish mapping well before the pass ends, giving tail_thread time to complete H2D
+  // copies while the final layers compute and reducing post-pass drain to ~0 ms.
+  constexpr size_t kMinMapPerStep = size_t(512) << 20;
+  constexpr size_t kMaxMapPerStep = size_t(2048) << 20;
+  size_t map_budget = kMinMapPerStep;
+  if (!is_last_step) {
+    size_t ready_bytes = 0;
+    for (size_t i = st.tail_cursor; i < st.tail_schedule.size(); ++i) {
+      if (st.tail_schedule[i].ready_after_step > int(completed_step)) break;
+      ready_bytes += st.tail_schedule[i].gran_bytes;
+    }
+    const size_t rem_steps =
+        (total_steps > completed_step + 6) ? (total_steps - completed_step - 6) : size_t(1);
+    const size_t target_steps_left = std::max<size_t>(1, rem_steps / 2);
+    const size_t pace_bytes = (ready_bytes + target_steps_left - 1) / target_steps_left;
+    map_budget = std::clamp(pace_bytes, kMinMapPerStep, kMaxMapPerStep);
+  }
   size_t mapped_this_step = 0;
   std::vector<TailCopyJob> batch;
   while (st.tail_cursor < st.tail_schedule.size()) {
     const auto& item = st.tail_schedule[st.tail_cursor];
     if (item.ready_after_step > int(completed_step)) break;
-    if (!is_last_step && mapped_this_step >= kMaxMapPerStep) break;
+    if (!is_last_step && mapped_this_step >= map_budget) break;
     ++st.tail_cursor;
+    if (item.pool_offset != ObjectRecord::kNoPoolOffset) {
+      uint8_t* arena_base = tbl.stream_arena_ptr();
+      if (!arena_base || item.pool_offset + item.bytes > tbl.stream_arena_mapped_bytes()) continue;
+      st.tail_preloaded_bytes += item.bytes;
+      batch.push_back({item.tid, arena_base + item.pool_offset, item.host_src, item.bytes, item.pool_offset,
+                       item.gpu_accessible});
+      continue;
+    }
     const auto& rec = tbl.get(item.tid);
     if (rec.is_arena_bound() || rec.mapped_bytes > 0 || is_object_resident(rt, item.tid)) continue;
     if (rt.device_pool().free_bytes() < item.gran_bytes) continue;
@@ -1898,7 +2106,7 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, bool is_
     st.tail_pinned_tids.push_back(item.tid);
     st.tail_preloaded_bytes += item.bytes;
     mapped_this_step += item.gran_bytes;
-    batch.push_back({item.tid, dev_dst, item.host_src, item.bytes, item.gpu_accessible});
+    batch.push_back({item.tid, dev_dst, item.host_src, item.bytes, ObjectRecord::kNoPoolOffset, item.gpu_accessible});
   }
   if (!batch.empty()) {
     {
@@ -1965,28 +2173,21 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
   cancel_tail_decode_preload(m);
   m->paged_weights->resident_populated.clear();
+  m->paged_weights->has_decode_sig = false;
+  m->paged_weights->last_decode_dense_bases.clear();
+  m->paged_weights->last_decode_expert_bases.clear();
+  m->paged_weights->last_decode_expert_resident.clear();
 }
 
 namespace {
 
-// Upload a new expert-group base pointer table into el.dev_bases asynchronously on `stream` using the per-layer
-// pinned host ring, keeping stream-ordered writes after prior kernels on `stream` and ahead of this step's kernels
-// without host stalls or cross-loop races on the host staging buffer.
+// Upload a new expert-group base pointer table into el.dev_bases on `stream` via a 1-block compute kernel (constant-
+// memory parameters), avoiding any H2D Copy Engine DMA on compute_stream that would serialize compute behind
+// concurrent weight pulls or tail decode preload copies.
 void upload_expert_bases_async(ExpertLayer& el, const std::vector<const uint8_t*>& bases, cudaStream_t stream) {
   const int n_groups = int(el.groups.size());
-  if (n_groups <= 0 || !el.dev_bases || !el.host_bases_ring) return;
-  const int slot = el.next_base_slot;
-  el.next_base_slot = (slot + 1) % ExpertLayer::kDevBasesSlots;
-  if (el.base_slot_pending[slot]) {
-    CK(cudaEventSynchronize(el.base_slot_done[slot]));
-    el.base_slot_pending[slot] = 0;
-  }
-  const uint8_t** slot_ptr = el.host_bases_ring + size_t(slot) * size_t(n_groups);
-  const size_t bytes = size_t(n_groups) * sizeof(const uint8_t*);
-  std::memcpy(slot_ptr, bases.data(), bytes);
-  CK(cudaMemcpyAsync(el.dev_bases, slot_ptr, bytes, cudaMemcpyHostToDevice, stream));
-  CK(cudaEventRecord(el.base_slot_done[slot], stream));
-  el.base_slot_pending[slot] = 1;
+  if (n_groups <= 0 || !el.dev_bases) return;
+  write_paged_ptr_table(el.dev_bases, bases.data(), n_groups, stream);
 }
 
 void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const uint8_t*>& bases,
@@ -2030,7 +2231,7 @@ uint8_t* resolve_step_weight_base(const PagedRuntime& rt, const ObjectTable& tbl
     return tbl.current_device_ptr(tid, 0, packed_bytes);
   }
   if (is_object_resident(rt, tid) || rec.mapped_bytes > 0) {
-    return rec.fixed_device_ptr();
+    return tbl.current_device_base_ptr(tid);
   }
   return host_gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
 }

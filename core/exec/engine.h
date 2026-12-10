@@ -493,7 +493,8 @@ class Engine {
   bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
                                                std::span<const LayerShape> layers, std::string* err = nullptr,
                                                int64_t pos_begin = 0, int request_rows = 0);
-  bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
+  bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr,
+                                    bool seed_only = false);
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),

@@ -1488,6 +1488,7 @@ struct flyx_seq {
   flyx::cuda::GdnLayer* gdn_layers = nullptr;
   // Every ShortConv layer's window and replay buffers on the device, for a round's commit in one launch.
   flyx::cuda::ShortConvLayer* sconv_layers = nullptr;
+  std::vector<float*> sconv_layers_wins;  // last window pointers uploaded to sconv_layers (synced when pool VA moves)
   bool sconv_alike = false;
   float* ring = nullptr;               // the hidden ring (MTP/DSpark input), kHring x ring_width
   float* ring_snap = nullptr;          // 1-row hidden snapshot at pass_snap - 1 (preserved past kHring overwrites)

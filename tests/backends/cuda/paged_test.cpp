@@ -3057,7 +3057,9 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   rt.executor().finish_pass();
   EXPECT(rt.executor().stats().vmm.map_calls == 0 && rt.executor().stats().vmm.unmap_calls == 0);
 
-  // Transition to decode (phase 1): all 5 objects resident -> prefill streaming arena retires before new pins.
+  // Transition to decode (phase 1): eg0 stays on its fixed VA (session-resident across both phases), while the 4
+  // phase-switching objects bind into the shared pre-mapped phase pool (zero unmap of the streaming arena, and all
+  // subsequent prefill <-> decode transitions perform zero VMM calls).
   flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
   for (size_t i = 0; i < m.objects.size(); ++i) wp_dec.keep[i] = flyx::plan::Keep::resident;
   const auto wr_dec = flyx::plan::walk(m, wp_dec);
@@ -3067,8 +3069,18 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   req_dec.rows = 1;
   const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
   rt.load_plan(flat_dec.c_plan());
-  EXPECT(rt.stream_arena_mapped_bytes() == 0);
-  EXPECT(rt.objects().total_mapped_device_bytes() == 5 * g);
+  EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 5 * g);  // 1g fixed VA (eg0) + 4g shared pool
+  EXPECT(rt.resident_device_ptr(tid_eg0) == rt.objects().get(tid_eg0).fixed_device_ptr());
+  EXPECT(rt.is_pool_resident_object(tid_eg1));
+  EXPECT(rt.is_pool_resident_object(tid_d0));
+
+  // Round-trip decode -> prefill -> decode performs zero VMM calls.
+  rt.reset_load_vmm_stats();
+  rt.load_plan(flat_pre.c_plan());
+  rt.load_plan(flat_dec.c_plan());
+  EXPECT(rt.load_vmm_stats().map_granules == 0 && rt.load_vmm_stats().unmap_granules == 0 &&
+         rt.load_vmm_stats().access_granules == 0 && rt.load_vmm_stats().create_calls == 0);
 
   CK(cudaFreeHost(host_bases));
   CK(cudaFree(dev_bases));
@@ -3642,7 +3654,9 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     EXPECT(h2_repull_ptr != h2_write_ptr);  // blocker occupied [0, 4x) at step 3, relocating h2's re-pull
     EXPECT(reinterpret_cast<uint8_t*>(h2_repull_ptr) >= arena_lo &&
            reinterpret_cast<uint8_t*>(h2_repull_ptr) < arena_hi);
-    EXPECT(read_u32(h2_write_ptr) == 0x77777777u);  // old arena slot was overwritten by blocker H2D pull
+    // Write-back anti-overlap places h2's step-2 slot disjoint from step-3 blocker when arena slack allows;
+    // verify blocker itself landed intact in the arena while h2 relocated to a distinct offset.
+    EXPECT(read_u32(reinterpret_cast<const float*>(rt.objects().current_device_ptr(tid_of(blocker)))) == 0x77777777u);
     EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
     EXPECT(pr->res_ptrs.ptr[1] == h1_fixed && read_u32(pr->res_ptrs.ptr[1]) == 0x51000000u);
     EXPECT(read_u32(h2_repull_ptr) == 0x52000000u);  // intact after spill + re-pull!
@@ -4290,10 +4304,12 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
   const auto pre_ap = flyx::plan::plan_stream_arena(pre_m, pre_wp, pre_wr, pre_ao);
   const auto pre_flat = flyx::plan::flatten_resource_plan(pre_m, pre_wr, pre_req, 0, nullptr, &pre_wp, &pre_ap);
   rt.load_plan(pre_flat.c_plan());
-  // dev_pool_ kept all 6g created handles warm across decode -> prefill, leaving 2g idle headroom for tail preload.
+  // Shared pre-mapped phase pool sized to max(prefill 4g, decode 6g) = 6g using dev_pool_'s warm handles (0 creates).
+  // [0, 4g) is prefill's streaming arena; [4g, 6g) is the disjoint high zone holding w2 without ever overlapping prefill.
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
-  EXPECT(rt.simulated_peak_dev_bytes() == 4 * g);
-  EXPECT(rt.device_pool().free_bytes() == 2 * g);
+  EXPECT(rt.stream_arena_mapped_bytes() == 6 * g);
+  EXPECT(rt.shared_pool_prefill_end_bytes() == 4 * g);
+  EXPECT(rt.shared_pool_decode_end_bytes() == 6 * g);
   const size_t ring_bytes = rt.executor().stage_ring_bytes();
   EXPECT(ring_bytes > 0);
 
@@ -4309,15 +4325,15 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
       scope.end_step();
     }
   }
-  // Stage ring stayed persistent after finish_pass, and layer 0 (finished at step 0, fits in 2g headroom) was
-  // tail-preloaded into its fixed VA with zero extra cuMemCreate.
+  // Stage ring stayed persistent after finish_pass, and high-zone w2 ([4g, 6g)) was preloaded asynchronously into the
+  // shared phase pool with zero VMM and zero extra cuMemCreate.
   EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
-  EXPECT(rt.is_resident_object(tids[0]));
   drain_paged_weight_streams(&bm);
-  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
+  EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
+  EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
 
-  // 3. Back-to-back prefill pass without decode publish cleanly unpins leftover tail-preloaded object before start_pass.
+  // 3. Back-to-back prefill pass without decode publish keeps high-zone w2 valid (zero re-copy, zero VMM).
   {
     PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true);
     EXPECT(scope.plan_active());
@@ -4329,17 +4345,246 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
     }
   }
   EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
-  EXPECT(rt.is_resident_object(tids[0]));
   drain_paged_weight_streams(&bm);
-  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
+  EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
+  EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
 
-  // 4. Subsequent decode publish keeps the preloaded w0 pin intact (zero extra cuMemCreate, exact bytes intact).
+  // 4. Subsequent decode publish performs ZERO VMM calls (0 maps, 0 unmaps, 0 access, 0 creates) and preserves w2!
   rt.reset_load_vmm_stats();
   rt.load_plan(dec_flat.c_plan());
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
   EXPECT(rt.load_vmm_stats().create_calls == 0);
-  EXPECT(rt.load_vmm_stats().map_granules == 4);  // only w1 (2g) + w2 (2g); w0 (2g) was already pinned!
-  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
+  EXPECT(rt.load_vmm_stats().map_granules == 0);
+  EXPECT(rt.load_vmm_stats().unmap_granules == 0);
+  EXPECT(rt.load_vmm_stats().access_granules == 0);
+  EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
+  EXPECT(read_device_u32(rt.resident_device_ptr(tids[2])) == 0xA2A2A2A2u);
+}
+
+// ABI 107 (phase 4): decode-layout prewarm & resident-hold seed prewarms dev_pool_ to decode's granule peak and
+// populates last_decode_resident_holds_ WITHOUT mapping any decode objects or disturbing an active plan.
+void test_phase4_decode_seed_prewarms_without_mapping() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, int idx, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {OwnerKind::layer, idx};
+    o.bytes = bytes;
+    return m.add_object(o);
+  };
+  const int w0 = add("L0_w", ObjectKind::dense_weights, 0, 2 * g);
+  const int w1 = add("L1_w", ObjectKind::dense_weights, 1, 2 * g);
+  const int w2 = add("L2_w", ObjectKind::dense_weights, 2, 2 * g);
+  for (int L = 0; L < 3; ++L) {
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.visit = L;
+    s.physical_layer = L;
+    s.uses.push_back({L == 0 ? w0 : (L == 1 ? w1 : w2), 0, 2 * g, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(s);
+  }
+  m.visits = 3;
+
+  // 1. Phase-2 VA reservation (0 mapped, 0 created).
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  ManifestRequest req_load;
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = 16;
+  req_load.pass_rows = 16;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+  EXPECT(rt.device_pool().created_bytes() == 0);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+  EXPECT(rt.last_decode_resident_holds().empty());
+
+  // 2. Phase-4 decode seed: all 3 weights resident (6g). Must prewarm dev_pool_ to 6g and populate
+  //    last_decode_resident_holds_ (3 weights) while mapping 0 device bytes and leaving plan_phase == 2.
+  flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
+  wp_dec.keep[size_t(w0)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w1)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w2)] = flyx::plan::Keep::resident;
+  const auto wr_dec = flyx::plan::walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  flyx_resource_plan seed_plan = *flat_dec.c_plan();
+  seed_plan.phase = 4u;
+  rt.reset_load_vmm_stats();
+  rt.load_plan(&seed_plan);
+  EXPECT(rt.device_pool().created_bytes() == 6 * g);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+  EXPECT(rt.resident_pieces().empty());
+  EXPECT(rt.last_decode_resident_holds().size() == 3);
+  EXPECT(rt.plan_phase() == 2u);
+  EXPECT(rt.load_vmm_stats().map_calls == 0);
+}
+
+// Shared pre-mapped phase pool: session-resident objects keep fixed VAs across both phases; phase-switching objects
+// (prefill-only resident, decode-only weights, decode-only KV) share one pre-mapped pool sized to max(prefill, decode)
+// so prefill <-> decode transitions perform zero VMM calls and high-zone decode weights survive prefill untouched.
+void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, int part, size_t bytes, bool pers = false) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = pers;
+    return m.add_object(o);
+  };
+  const int w_sess = add("w_sess", ObjectKind::dense_weights, OwnerKind::layer, 0, 0, g);
+  const int w_pre  = add("w_pre_only", ObjectKind::head_weights, OwnerKind::model, 0, 0, g);
+  const int w_d0   = add("w_d0", ObjectKind::dense_weights, OwnerKind::layer, 1, 0, 2 * g);
+  const int w_d1   = add("w_d1", ObjectKind::dense_weights, OwnerKind::layer, 2, 0, 2 * g);
+  const int w_d2   = add("w_d2", ObjectKind::dense_weights, OwnerKind::layer, 3, 0, 2 * g);
+  const int kv_dec = add("kv_dec", ObjectKind::kv_exact, OwnerKind::visit, 0, 0, g / 2, true);
+  m.visits = 4;
+  for (int i = 0; i < 4; ++i) {
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.visit = i;
+    s.physical_layer = i;
+    s.rows = 16;
+    const int wid = (i == 0) ? w_sess : (i == 1 ? w_d0 : (i == 2 ? w_d1 : w_d2));
+    s.uses.push_back({wid, 0, m.objects[size_t(wid)].bytes, Access::read, 0, 0, 0, 0});
+    if (i == 0) s.uses.push_back({kv_dec, 0, g / 2, Access::write, 0, 0, 0, 0});
+    if (i == 3) s.uses.push_back({w_pre, 0, g, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(s);
+  }
+
+  // 1. Phase-2 load reservation (w_sess marked session-resident).
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  wp_load.keep[size_t(w_sess)] = flyx::plan::Keep::resident;
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  ManifestRequest req_pre;
+  req_pre.phase = ManifestPhase::prefill;
+  req_pre.rows = 16;
+  req_pre.pass_rows = 16;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_pre, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+
+  // 2. Phase-4 decode seed: w_sess + kv_dec (0.5g) + w_d0..w_d2 (6g) resident -> decode pool = 6.5g -> 7g mapped.
+  flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
+  wp_dec.keep[size_t(w_sess)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w_d0)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w_d1)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w_d2)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(kv_dec)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w_pre)] = flyx::plan::Keep::host_read;
+  const auto wr_dec = flyx::plan::walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  flyx_resource_plan seed = *flat_dec.c_plan();
+  seed.phase = 4u;
+  rt.load_plan(&seed);
+  EXPECT(rt.has_shared_phase_pool());
+  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+
+  // Bind host slabs for all weights so bind_paged_weights can populate them.
+  std::vector<std::vector<uint8_t>> host_slabs(5);
+  const int w_oids[5] = {w_sess, w_pre, w_d0, w_d1, w_d2};
+  std::vector<uint8_t*> dummy_ptrs(5, nullptr);
+  std::vector<PagedDenseTestBinding> dense_descs;
+  for (int i = 0; i < 5; ++i) {
+    const size_t nb = m.objects[size_t(w_oids[i])].bytes;
+    host_slabs[size_t(i)].assign(nb, uint8_t(0xB0 + i));
+    const int tid = rt.find_object_by_key(m.objects[size_t(w_oids[i])].key);
+    EXPECT(tid >= 0);
+    rt.objects().bind_external_host(tid, host_slabs[size_t(i)].data(), true, nb);
+    rt.objects().set_host_pageable(tid, true);
+    PagedDenseTestBinding d;
+    d.tid = tid;
+    d.kind = int(m.objects[size_t(w_oids[i])].kind);
+    d.layer_index = i;
+    d.packed_bytes = nb;
+    d.target_ptr = &dummy_ptrs[size_t(i)];
+    d.gpu_accessible = false;
+    dense_descs.push_back(d);
+  }
+  install_paged_weight_bindings_for_test(&bm, dense_descs, {});
+
+  // 3. Load-time Phase-0 prefill: w_sess fixed VA (1g), w_pre in shared pool after stream_arena (4g -> prefill_end=5g);
+  //    shared pool sized once to max(5g, 6.5g) = 7g; total mapped = 1g fixed + 7g pool = 8g!
+  flyx::plan::WalkPlan wp_pre = flyx::plan::floor_plan(m);
+  wp_pre.keep[size_t(w_sess)] = flyx::plan::Keep::resident;
+  wp_pre.keep[size_t(w_pre)] = flyx::plan::Keep::resident;
+  wp_pre.pull_ahead = 1;
+  flyx::plan::WalkOptions wo_pre;
+  wo_pre.include_workspace_in_arena = true;
+  wo_pre.held_granule_bytes = g;
+  const auto wr_pre = flyx::plan::walk(m, wp_pre, wo_pre);
+  EXPECT(wr_pre.valid);
+  flyx::plan::StreamArenaOptions ao_pre;
+  ao_pre.include_workspace = true;
+  const auto ap_pre = flyx::plan::plan_stream_arena(m, wp_pre, wr_pre, ao_pre);
+  const auto flat_pre = flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &ap_pre);
+  rt.load_plan(flat_pre.c_plan());
+  bind_paged_weights(&bm);
+
+  const int tid_sess = rt.find_object_by_key(m.objects[size_t(w_sess)].key);
+  const int tid_pre  = rt.find_object_by_key(m.objects[size_t(w_pre)].key);
+  const int tid_d2   = rt.find_object_by_key(m.objects[size_t(w_d2)].key);
+  const int tid_kv   = rt.find_object_by_key(m.objects[size_t(kv_dec)].key);
+  const uint8_t* sess_ptr_p0 = rt.resident_device_ptr(tid_sess);
+  EXPECT(sess_ptr_p0 == rt.objects().get(tid_sess).fixed_device_ptr());
+  EXPECT(rt.is_pool_resident_object(tid_pre));
+  EXPECT(rt.stream_arena_mapped_bytes() == 7 * g);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 8 * g);
+  // w_d2 sits at [4.5g, 6.5g) vs prefill_end; check any high-zone weights were pre-populated at load.
+  for (const auto& hz : rt.high_zone_decode_pool_weights()) {
+    EXPECT(rt.is_pool_contents_valid(hz.tid, hz.bytes));
+  }
+  EXPECT(read_device_u32(rt.resident_device_ptr(tid_sess)) == 0xB0B0B0B0u);
+  EXPECT(read_device_u32(rt.resident_device_ptr(tid_pre)) == 0xB1B1B1B1u);
+
+  // 4. Phase-0 -> Phase-1 -> Phase-0 -> Phase-1: ZERO VMM calls on every transition; w_sess keeps exact address!
+  rt.reset_load_vmm_stats();
+  rt.load_plan(flat_dec.c_plan());
+  bind_paged_weights(&bm);
+  EXPECT(rt.load_vmm_stats().map_granules == 0 && rt.load_vmm_stats().unmap_granules == 0 &&
+         rt.load_vmm_stats().access_granules == 0 && rt.load_vmm_stats().create_calls == 0);
+  EXPECT(rt.resident_device_ptr(tid_sess) == sess_ptr_p0);
+  EXPECT(rt.is_pool_resident_object(tid_d2));
+  EXPECT(rt.is_pool_resident_object(tid_kv));
+  EXPECT(read_device_u32(rt.resident_device_ptr(tid_d2)) == 0xB4B4B4B4u);
+  const uint8_t* d2_ptr_dec1 = rt.resident_device_ptr(tid_d2);
+  const uint8_t* kv_ptr_dec1 = rt.resident_device_ptr(tid_kv);
+
+  rt.load_plan(flat_pre.c_plan());
+  bind_paged_weights(&bm);
+  rt.load_plan(flat_dec.c_plan());
+  bind_paged_weights(&bm);
+  EXPECT(rt.load_vmm_stats().map_granules == 0 && rt.load_vmm_stats().unmap_granules == 0 &&
+         rt.load_vmm_stats().access_granules == 0 && rt.load_vmm_stats().create_calls == 0);
+  EXPECT(rt.resident_device_ptr(tid_sess) == sess_ptr_p0);
+  EXPECT(rt.resident_device_ptr(tid_d2) == d2_ptr_dec1);
+  EXPECT(rt.resident_device_ptr(tid_kv) == kv_ptr_dec1);
+  EXPECT(read_device_u32(rt.resident_device_ptr(tid_d2)) == 0xB4B4B4B4u);
 }
 
 }  // namespace
@@ -4411,6 +4656,9 @@ int main() {
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
   run("test_persistent_stage_ring_and_tail_decode_preload", test_persistent_stage_ring_and_tail_decode_preload);
+  run("test_phase4_decode_seed_prewarms_without_mapping", test_phase4_decode_seed_prewarms_without_mapping);
+  run("test_shared_phase_pool_zero_vmm_and_high_zone_preserve",
+      test_shared_phase_pool_zero_vmm_and_high_zone_preserve);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

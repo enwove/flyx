@@ -94,9 +94,10 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
       plan_active_ = true;
     } else if (seq) {
-      // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): map the
-      // bound caches' ranges directly (bind_kv.h) and hold them until the next load_plan, as the workspace direct
-      // path below maps its VA. The step executor stays out of it.
+      // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): sync live
+      // KV/ShortConv pointers to ObjectTable's active backing (shared pool if pool-resident, fixed VA otherwise)
+      // before mapping any unmapped ranges directly (bind_kv.h).
+      sync_paged_kv_pointers(m_, seq);
       direct_kv_ = ensure_direct_kv_mapped(m_, seq, st_);
     }
   }
@@ -274,6 +275,13 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
 void PagedPassScope::issue_next_pull() {
   if (!active_ || !plan_active_ || active_step_ < 0 || !m_ || !m_->paged) return;
   m_->paged->executor().issue_next_pull();
+  // Advance tail-of-pass decode preload here — after this step's compute kernels are already queued on st_ —
+  // so cuMemMap/cuMemSetAccess overlaps with GPU compute rather than stalling an empty compute stream at step exit.
+  if (pending_tail_step_ >= 0 && has_paged_weights(m_)) {
+    const size_t done_idx = size_t(pending_tail_step_);
+    pending_tail_step_ = -1;
+    advance_tail_decode_preload(m_, done_idx, active_lists_.steps.size(), /*is_last_step=*/false);
+  }
 }
 
 void PagedPassScope::end_step() {
@@ -282,7 +290,12 @@ void PagedPassScope::end_step() {
   active_step_ = -1;
   m_->paged->executor().end_step(idx);
   if (has_paged_weights(m_)) {
-    advance_tail_decode_preload(m_, idx, idx + 1 == active_lists_.steps.size());
+    if (idx + 1 == active_lists_.steps.size()) {
+      pending_tail_step_ = -1;
+      advance_tail_decode_preload(m_, idx, active_lists_.steps.size(), /*is_last_step=*/true);
+    } else {
+      pending_tail_step_ = int(idx);
+    }
   }
 }
 

@@ -684,6 +684,78 @@ void test_lent_rows_packed_in_prefill_arena() {
         "lent-in-arena held_peak_bytes matches backend publish sim byte-for-byte");
 }
 
+// Zero-growth write-back anti-overlap: when step s writes back a persistent object released at step s and step s+1
+// has slack inside arena_bytes, step s+1's workspace is placed disjoint from step s's write-back range without
+// increasing arena_bytes (eliminating compute_stream_ -> wb_done_ stalls across s -> s+1 boundaries).
+void test_write_back_zero_growth_anti_overlap() {
+  constexpr uint64_t MiB = 1ull << 20;
+  ResourceManifest m;
+  auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes, bool persistent) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.bytes = bytes;
+    o.persistent = persistent;
+    return m.add_object(o);
+  };
+  const int w0 = add_obj("L0_w", ObjectKind::dense_weights, OwnerKind::layer, 0, 8 * MiB, false);
+  const int w1 = add_obj("L1_w", ObjectKind::dense_weights, OwnerKind::layer, 1, 8 * MiB, false);
+  const int w2 = add_obj("L2_w", ObjectKind::dense_weights, OwnerKind::layer, 2, 24 * MiB, false);
+  const int kv0 = add_obj("v0_k", ObjectKind::kv_exact, OwnerKind::visit, 0, 4 * MiB, true);
+
+  ResourceStep s0, s1, s2;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.physical_layer = 0;
+  s0.workspace_carry_bytes = 16 * MiB;
+  s0.uses = {{w0, 0, 8 * MiB, Access::read, 0, 0, 0, 0}, {kv0, 0, 4 * MiB, Access::write, 4 * MiB, 0, 0, 0}};
+
+  s1.kind = StepKind::layer;
+  s1.visit = 1;
+  s1.physical_layer = 1;
+  s1.workspace_carry_bytes = 16 * MiB;
+  s1.uses = {{w1, 0, 8 * MiB, Access::read, 0, 0, 0, 0}};
+
+  // Peak step s2 sets arena_bytes = 24 (w2) + 24 (ws2) = 48 MiB, leaving plenty of slack at s1 (ws1=16, w1=8, w2=24
+  // prefetch = 48? Use ws2=24 and w2=20 => peak 44 MiB at s2, while s1 has ws1=16 + w1=8 + kv0_wb=4 = 28 MiB).
+  s2.kind = StepKind::layer;
+  s2.visit = 2;
+  s2.physical_layer = 2;
+  s2.workspace_carry_bytes = 28 * MiB;
+  s2.uses = {{w2, 0, 24 * MiB, Access::read, 0, 0, 0, 0}};
+  m.steps = {s0, s1, s2};
+
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.pull_ahead = 1;
+  plan::WalkOptions wo;
+  wo.include_workspace_in_arena = true;
+  const auto wr = plan::walk(m, wp, wo);
+  check(wr.valid, "wb anti-overlap walk valid");
+
+  plan::StreamArenaOptions ao;
+  ao.include_workspace = true;
+  const auto ap = plan::plan_stream_arena(m, wp, wr, ao);
+  std::string verr;
+  check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr), "wb anti-overlap validates: " + verr);
+  // Peak transient bytes occur at s2 (24 + 28 = 52 MiB); arena_bytes must NOT exceed 52 MiB.
+  check(ap.arena_bytes == ap.peak_transient_bytes, "wb anti-overlap adds zero bytes to arena_bytes");
+
+  // Locate kv0's arena range at step 0 and verify step 1's workspace is completely disjoint from it.
+  uint64_t kv0_lo = ~uint64_t(0), kv0_hi = 0;
+  for (const auto& lt : ap.lifetimes) {
+    if (lt.object == kv0 && lt.release_step == 0) {
+      kv0_lo = lt.arena_offset;
+      kv0_hi = lt.arena_offset + lt.bytes;
+    }
+  }
+  check(kv0_lo != ~uint64_t(0), "kv0 lifetime found");
+  const uint64_t ws1_lo = ap.step_workspace_offsets[1];
+  const uint64_t ws1_hi = ws1_lo + wr.steps[1].workspace_bytes;
+  check(!(kv0_lo < ws1_hi && ws1_lo < kv0_hi),
+        "step 1 workspace placed disjoint from step 0 write-back kv0 inside unchanged arena_bytes");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -695,6 +767,7 @@ int main(int argc, char** argv) {
   test_walk_masked_arena_parity();
   test_workspace_in_arena_reclaims_temporal_slack();
   test_lent_rows_packed_in_prefill_arena();
+  test_write_back_zero_growth_anti_overlap();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

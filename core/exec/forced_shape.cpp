@@ -49,6 +49,24 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
   }
   forced_.shape = shape;
   forced_.report = {};
+  if (has_paged_resource_plan()) {
+    // Prepare the prefill plan and lower its program at shape configuration time (before request 0's prefill timer)
+    // so request 0 sees the same warm host backing, streaming arena, and lowered plan as subsequent requests.
+    std::string prep_err;
+    if (publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, &prep_err)) {
+      if (!forced_.cached_plan) {
+        flyx_plan* pre_plan = nullptr;
+        std::string lower_err;
+        if (ex.lower_prefill(shape, /*temporary=*/true, &pre_plan, &lower_err) && pre_plan) {
+          forced_.cached_plan = pre_plan;
+          forced_.cached_plan_bm = bm_;
+          forced_.cached_width = shape.width;
+          forced_.cached_order = shape.order;
+          forced_.cached_sub_rows = shape.sub_rows;
+        }
+      }
+    }
+  }
   forced_.active.store(true, std::memory_order_release);
   return true;
 }
@@ -115,7 +133,8 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
   std::string err;
   if (!ex.residency_facts(&facts, &err)) return refuse(err);
   if (!forced_.has_default) {
-    forced_.default_layers = facts.current;
+    forced_.default_layers =
+        (has_paged_resource_plan() && !default_resource_layers_.empty()) ? default_resource_layers_ : facts.current;
     forced_.has_default = true;
   }
   if (!ex.check(forced_.shape, facts, &err)) return refuse(err);  // exact-or-refuse: nothing has moved

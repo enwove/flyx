@@ -678,6 +678,10 @@ void ObjectTable::acquire_device_range(int id, size_t offset, size_t bytes, VmmS
     throw std::logic_error("paged ObjectTable::acquire_device_range: object '" + rec.name +
                            "' is mapped as a whole prefix (map_device); interval acquires may not mix with it");
   }
+  if (rec.is_pool_resident()) {
+    throw std::logic_error("paged ObjectTable::acquire_device_range: object '" + rec.name +
+                           "' is bound in the shared phase pool; cannot mix fixed-VA mapping with pool residency");
+  }
 
   const size_t gran = device_pool_.granule();
   const size_t first_g = offset / gran;
@@ -1074,7 +1078,7 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
   stream_arena_granules_ = std::move(all_handles);
 }
 
-void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept {
+void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats) noexcept {
   const size_t gran = device_pool_.granule();
   const size_t keep = vmm::round_up(keep_mapped_bytes, gran);
   if (!stream_arena_va_ || keep >= stream_arena_mapped_bytes_) return;
@@ -1082,9 +1086,15 @@ void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept {
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
   const size_t drop_g = cur_g - keep_g;
   const auto& api = vmm::driver();
+  const auto t0 = vmm::Clock::now();
   if (api.unmap(stream_arena_va_ + keep_g * gran, drop_g * gran) != 0) {
     // Do not return handles to device_pool_ if cuMemUnmap failed while they are still mapped.
     return;
+  }
+  if (stats) {
+    stats->unmap_calls += 1;
+    stats->unmap_granules += drop_g;
+    stats->unmap_ms += vmm::elapsed_ms(t0);
   }
   std::vector<uint64_t> ret;
   ret.reserve(drop_g);
@@ -1109,16 +1119,32 @@ void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, si
     throw std::logic_error("paged ObjectTable::bind_arena_range: object '" + rec.name +
                            "' has fixed-VA mapped pages; cannot mix fixed-VA mapping with streaming-arena binding");
   }
+  if (rec.is_pool_resident()) {
+    throw std::logic_error("paged ObjectTable::bind_arena_range: object '" + rec.name +
+                           "' is bound in the shared phase pool; cannot mix pool residency with streaming-arena binding");
+  }
   if (!stream_arena_va_ || arena_offset > stream_arena_mapped_bytes_ ||
       bytes > stream_arena_mapped_bytes_ - arena_offset) {
     throw std::out_of_range("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) + ", " +
                             std::to_string(arena_offset + bytes) + ") exceeds mapped streaming arena (" +
                             std::to_string(stream_arena_mapped_bytes_) + " B) for " + rec.name);
   }
-  // Runtime interval-overlap guard: no two simultaneously live streaming-arena bindings may share arena bytes.
+  // Runtime interval-overlap guard: no two simultaneously live streaming-arena bindings or active resident pool
+  // bindings may share pool bytes.
   const size_t new_end = arena_offset + bytes;
   for (const auto& other : objects_) {
-    if (!other.active || other.arena_bindings.empty()) continue;
+    if (!other.active) continue;
+    if (other.is_pool_resident()) {
+      const size_t r_lo = other.resident_pool_offset;
+      const size_t r_hi = r_lo + other.resident_pool_bytes;
+      if (arena_offset < r_hi && r_lo < new_end) {
+        throw std::logic_error("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) +
+                               ", " + std::to_string(new_end) + ") for '" + rec.name +
+                               "' overlaps resident pool range [" + std::to_string(r_lo) + ", " +
+                               std::to_string(r_hi) + ") of '" + other.name + "'");
+      }
+    }
+    if (other.arena_bindings.empty()) continue;
     for (const auto& b : other.arena_bindings) {
       const size_t b_end = b.arena_offset + b.bytes;
       if (arena_offset < b_end && b.arena_offset < new_end) {
@@ -1187,6 +1213,64 @@ void ObjectTable::clear_all_arena_bindings() noexcept {
   stream_arena_live_bytes_ = 0;
 }
 
+void ObjectTable::bind_resident_pool_range(int id, size_t pool_offset, size_t bytes) {
+  auto& rec = get(id);
+  if (bytes == 0) return;
+  if (rec.mapped_bytes > 0) {
+    throw std::logic_error("paged ObjectTable::bind_resident_pool_range: object '" + rec.name +
+                           "' has fixed-VA mapped pages; cannot mix fixed-VA mapping with shared pool residency");
+  }
+  if (!rec.arena_bindings.empty()) {
+    throw std::logic_error("paged ObjectTable::bind_resident_pool_range: object '" + rec.name +
+                           "' has active streaming-arena bindings");
+  }
+  if (!stream_arena_va_ || pool_offset > stream_arena_mapped_bytes_ ||
+      bytes > stream_arena_mapped_bytes_ - pool_offset) {
+    throw std::out_of_range("paged ObjectTable::bind_resident_pool_range: pool range [" + std::to_string(pool_offset) +
+                            ", " + std::to_string(pool_offset + bytes) + ") exceeds mapped shared pool (" +
+                            std::to_string(stream_arena_mapped_bytes_) + " B) for " + rec.name);
+  }
+  const size_t new_end = pool_offset + bytes;
+  for (const auto& other : objects_) {
+    if (!other.active || other.id == id) continue;
+    if (other.is_pool_resident()) {
+      const size_t o_lo = other.resident_pool_offset;
+      const size_t o_hi = o_lo + other.resident_pool_bytes;
+      if (pool_offset < o_hi && o_lo < new_end) {
+        throw std::logic_error("paged ObjectTable::bind_resident_pool_range: pool range [" +
+                               std::to_string(pool_offset) + ", " + std::to_string(new_end) + ") for '" + rec.name +
+                               "' overlaps resident pool range [" + std::to_string(o_lo) + ", " +
+                               std::to_string(o_hi) + ") of '" + other.name + "'");
+      }
+    }
+    for (const auto& b : other.arena_bindings) {
+      const size_t b_end = b.arena_offset + b.bytes;
+      if (pool_offset < b_end && b.arena_offset < new_end) {
+        throw std::logic_error("paged ObjectTable::bind_resident_pool_range: pool range [" +
+                               std::to_string(pool_offset) + ", " + std::to_string(new_end) + ") for '" + rec.name +
+                               "' overlaps live arena binding [" + std::to_string(b.arena_offset) + ", " +
+                               std::to_string(b_end) + ") of '" + other.name + "'");
+      }
+    }
+  }
+  rec.resident_pool_offset = pool_offset;
+  rec.resident_pool_bytes = bytes;
+}
+
+void ObjectTable::unbind_resident_pool_range(int id) noexcept {
+  if (id < 0 || size_t(id) >= objects_.size()) return;
+  auto& rec = objects_[size_t(id)];
+  rec.resident_pool_offset = ObjectRecord::kNoPoolOffset;
+  rec.resident_pool_bytes = 0;
+}
+
+void ObjectTable::clear_all_resident_pool_bindings() noexcept {
+  for (auto& rec : objects_) {
+    rec.resident_pool_offset = ObjectRecord::kNoPoolOffset;
+    rec.resident_pool_bytes = 0;
+  }
+}
+
 namespace {
 
 bool resolve_arena_span(const ObjectRecord& rec, uintptr_t arena_va, size_t offset, size_t bytes,
@@ -1244,6 +1328,14 @@ uint8_t* ObjectTable::current_device_ptr(int id, size_t offset, size_t bytes) co
     }
     return reinterpret_cast<uint8_t*>(addr);
   }
+  if (rec.is_pool_resident()) {
+    if (!stream_arena_va_ || offset > rec.resident_pool_bytes || bytes > rec.resident_pool_bytes - offset) {
+      throw std::out_of_range("paged ObjectTable::current_device_ptr: range [" + std::to_string(offset) + ", " +
+                              std::to_string(offset + bytes) + ") exceeds resident pool slot (" +
+                              std::to_string(rec.resident_pool_bytes) + " B) for " + rec.name);
+    }
+    return reinterpret_cast<uint8_t*>(stream_arena_va_ + rec.resident_pool_offset + offset);
+  }
   return rec.fixed_device_ptr() + offset;
 }
 
@@ -1261,6 +1353,9 @@ uint8_t* ObjectTable::current_device_base_ptr(int id) const {
     }
     return reinterpret_cast<uint8_t*>(base);
   }
+  if (rec.is_pool_resident() && stream_arena_va_) {
+    return reinterpret_cast<uint8_t*>(stream_arena_va_ + rec.resident_pool_offset);
+  }
   return rec.fixed_device_ptr();
 }
 
@@ -1271,11 +1366,15 @@ bool ObjectTable::device_range_resident_or_bound(int id, size_t offset, size_t b
     uintptr_t unused = 0;
     return resolve_arena_span(rec, stream_arena_va_, offset, bytes, &unused);
   }
+  if (rec.is_pool_resident()) {
+    return stream_arena_va_ != 0 && offset <= rec.resident_pool_bytes && bytes <= rec.resident_pool_bytes - offset;
+  }
   return rec.device_range_mapped(offset, bytes);
 }
 
 void ObjectTable::release_all_device(VmmStats* stats) {
   clear_all_arena_bindings();
+  clear_all_resident_pool_bindings();
   if (stream_arena_va_ && stream_arena_mapped_bytes_ > 0) {
     const auto& api = vmm::driver();
     const size_t gran = device_pool_.granule();

@@ -25,6 +25,17 @@ double median_of(std::array<double, 5> v) {
   return v[2];
 }
 
+size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+
+bool is_kv_or_state_kind(ObjectClass k) {
+  return k == ObjectClass::kv_exact || k == ObjectClass::recurrent_state;
+}
+
+bool is_weight_class(ObjectClass k) {
+  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
+         k == ObjectClass::head_weights;
+}
+
 }  // namespace
 
 PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::BytesCallback on_dev_bytes,
@@ -47,13 +58,49 @@ PagedRuntime::~PagedRuntime() {
 }
 
 void PagedRuntime::retire_resident_holds() noexcept {
-  for (auto it = resident_holds_.rbegin(); it != resident_holds_.rend(); ++it) {
+  table_.clear_all_resident_pool_bindings();
+  for (auto it = fixed_resident_holds_.rbegin(); it != fixed_resident_holds_.rend(); ++it) {
     try {
       table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
     } catch (...) {
     }
   }
+  fixed_resident_holds_.clear();
   resident_holds_.clear();
+  pool_valid_contents_.clear();
+}
+
+void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
+                                            const std::unordered_set<int>& permanent_fixed_tids,
+                                            std::unordered_map<int, PoolSlot>* out_layout,
+                                            size_t* out_end_bytes) const {
+  out_layout->clear();
+  *out_end_bytes = 0;
+  std::vector<StepPiece> ordered;
+  ordered.reserve(specs.size());
+  for (const auto& sp : specs) {
+    if (sp.object < 0 || sp.bytes == 0) continue;
+    if (permanent_fixed_tids.count(sp.object) != 0) continue;
+    ordered.push_back(sp);
+  }
+  // Place KV/ShortConv first starting at offset 0 (overlap zone: prefill always writes and decode reloads them),
+  // followed by decode-only weights sorted deterministically by table id so weights at offset >= prefill_pool_end
+  // live in the high zone disjoint from prefill and survive across requests without re-copy.
+  std::sort(ordered.begin(), ordered.end(), [&](const StepPiece& a, const StepPiece& b) {
+    const bool a_kv = is_kv_or_state_kind(table_.get(a.object).kind);
+    const bool b_kv = is_kv_or_state_kind(table_.get(b.object).kind);
+    if (a_kv != b_kv) return a_kv > b_kv;
+    return a.object < b.object;
+  });
+  size_t cursor = 0;
+  for (const auto& sp : ordered) {
+    cursor = align256(cursor);
+    const auto& rec = table_.get(sp.object);
+    const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
+    (*out_layout)[sp.object] = PoolSlot{sp.object, cursor, slot_bytes};
+    cursor += slot_bytes;
+  }
+  *out_end_bytes = cursor;
 }
 
 void PagedRuntime::probe_vmm_cost() {
@@ -155,14 +202,27 @@ void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
                            " is already pinned at a smaller size");
   }
   table_.acquire_device_range(tid, 0, bytes, &load_vmm_stats_);
-  resident_holds_.push_back({tid, 0, bytes, 0});
+  const StepPiece sp{tid, 0, bytes, 0};
+  resident_holds_.push_back(sp);
+  fixed_resident_holds_.push_back(sp);
 }
 
 void PagedRuntime::unpin_resident_object(int tid) {
   for (auto it = resident_holds_.begin(); it != resident_holds_.end(); ++it) {
     if (it->object == tid) {
-      const StepPiece p = *it;
       resident_holds_.erase(it);
+      break;
+    }
+  }
+  if (table_.get(tid).is_pool_resident()) {
+    table_.unbind_resident_pool_range(tid);
+    pool_valid_contents_.erase(tid);
+    return;
+  }
+  for (auto it = fixed_resident_holds_.begin(); it != fixed_resident_holds_.end(); ++it) {
+    if (it->object == tid) {
+      const StepPiece p = *it;
+      fixed_resident_holds_.erase(it);
       if (p.bytes > 0) table_.release_device_range(p.object, p.offset, p.bytes, &load_vmm_stats_);
       return;
     }
@@ -178,7 +238,55 @@ size_t PagedRuntime::resident_bytes_for_object(int tid) const {
 
 const uint8_t* PagedRuntime::resident_device_ptr(int tid) const {
   if (!is_resident_object(tid)) return nullptr;
-  return table_.get(tid).device_ptr();
+  return table_.current_device_base_ptr(tid);
+}
+
+bool PagedRuntime::is_pool_resident_object(int tid) const {
+  return tid >= 0 && size_t(tid) < table_.size() && table_.get(tid).is_pool_resident();
+}
+
+bool PagedRuntime::is_pool_contents_valid(int tid, size_t bytes) const {
+  if (!table_.stream_arena_ptr() || uintptr_t(table_.stream_arena_ptr()) != pool_valid_va_base_) return false;
+  const auto it = pool_valid_contents_.find(tid);
+  if (it == pool_valid_contents_.end() || it->second.bytes != bytes) return false;
+  const auto& rec = table_.get(tid);
+  if (rec.is_pool_resident()) {
+    return it->second.offset == rec.resident_pool_offset;
+  }
+  const auto dit = decode_pool_layout_.find(tid);
+  return dit != decode_pool_layout_.end() && dit->second.offset == it->second.offset;
+}
+
+void PagedRuntime::mark_pool_contents_valid(int tid, size_t offset, size_t bytes) {
+  const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
+  if (!cur_va || bytes == 0) return;
+  if (cur_va != pool_valid_va_base_) {
+    pool_valid_contents_.clear();
+    pool_valid_va_base_ = cur_va;
+  }
+  pool_valid_contents_[tid] = PoolSlot{tid, offset, bytes};
+}
+
+std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights() const {
+  std::vector<PoolSlot> out;
+  if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;
+  const size_t mapped = table_.stream_arena_mapped_bytes();
+  for (const auto& [tid, slot] : decode_pool_layout_) {
+    if (!is_weight_class(table_.get(tid).kind)) continue;
+    if (slot.offset >= prefill_pool_end_bytes_ && slot.offset + slot.bytes <= mapped) {
+      out.push_back(slot);
+    }
+  }
+  std::sort(out.begin(), out.end(), [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
+  return out;
+}
+
+uint8_t* PagedRuntime::decode_pool_ptr(int tid) const {
+  if (!table_.stream_arena_ptr()) return nullptr;
+  const auto it = decode_pool_layout_.find(tid);
+  if (it == decode_pool_layout_.end()) return nullptr;
+  if (it->second.offset + it->second.bytes > table_.stream_arena_mapped_bytes()) return nullptr;
+  return table_.stream_arena_ptr() + it->second.offset;
 }
 
 void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream) {
@@ -240,6 +348,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     retire_resident_holds();
     last_decode_resident_holds_.clear();
     session_resident_tids_.clear();
+    decode_resident_specs_.clear();
+    decode_resident_tids_.clear();
+    decode_pool_layout_.clear();
+    decode_pool_end_bytes_ = 0;
+    prefill_pool_end_bytes_ = 0;
+    pool_valid_va_base_ = 0;
+    shared_phase_pool_enabled_ = false;
+    has_seen_phase2_ = false;
     table_.release_host_scratch_arena(nullptr);
     executor_.release_stage_ring();
     lists_ = {};
@@ -290,6 +406,54 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   }
   if (plan->out_active_classes_mask) {
     *plan->out_active_classes_mask = active_classes_mask_;
+  }
+
+  // Phase 4 (ABI 107): decode-layout prewarm & shared-pool layout seed at load (no device mapping or active-plan
+  // mutation). Records decode's resident objects (KV/SC + weights), builds the deterministic shared-pool layout for
+  // non-session-resident decode objects, and prewarms dev_pool_ to decode's exact VRAM footprint.
+  if (plan->phase == 4u) {
+    const size_t gran = dev_pool_.granule();
+    auto is_active_tid = [&](int tid) {
+      return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
+    };
+    std::vector<StepPiece> decode_all;
+    std::vector<StepPiece> decode_weights;
+    std::unordered_set<int> decode_tids;
+    size_t fixed_dev_bytes = 0;
+    for (uint32_t i = 0; i < plan->n_objects; ++i) {
+      const flyx_res_object& fo = plan->objects[i];
+      if (fo.resident == 0 || fo.bytes == 0) continue;
+      const uint64_t key = fo.key ? fo.key : fallback_key(fo);
+      const auto it = key_to_id_.find(key);
+      if (it == key_to_id_.end()) continue;
+      const int tid = it->second;
+      if (!is_active_tid(tid)) continue;
+      const StepPiece sp{tid, 0, size_t(fo.bytes), 0};
+      decode_all.push_back(sp);
+      decode_tids.insert(tid);
+      if (session_resident_tids_.count(tid) != 0 || table_.get(tid).mapped_bytes > 0) {
+        fixed_dev_bytes += vmm::round_up(size_t(fo.bytes), gran);
+      }
+      if (is_weight_class(table_.get(tid).kind)) {
+        decode_weights.push_back(sp);
+      }
+    }
+    shared_phase_pool_enabled_ = true;
+    decode_resident_specs_ = std::move(decode_all);
+    decode_resident_tids_ = std::move(decode_tids);
+    last_decode_resident_holds_ = std::move(decode_weights);
+    std::unordered_set<int> perm_fixed = session_resident_tids_;
+    for (const auto& sp : fixed_resident_holds_) perm_fixed.insert(sp.object);
+    build_decode_pool_layout(decode_resident_specs_, perm_fixed, &decode_pool_layout_, &decode_pool_end_bytes_);
+    const size_t decode_dev_bytes = fixed_dev_bytes + vmm::round_up(decode_pool_end_bytes_, gran);
+    if (active_classes_mask_ != 0 && decode_dev_bytes > dev_pool_.created_bytes()) {
+      const size_t dev_cap = dev_pool_.cap_bytes();
+      const size_t target = (dev_cap < std::numeric_limits<size_t>::max())
+                                ? std::min(decode_dev_bytes, dev_cap)
+                                : decode_dev_bytes;
+      if (target > dev_pool_.created_bytes()) dev_pool_.prewarm(target);
+    }
+    return;
   }
 
   // Phase 1: validate every object and step header BEFORE mutating ObjectTable or active lists.
@@ -564,6 +728,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
   if (plan->phase == 2u) {
+    has_seen_phase2_ = true;
+    shared_phase_pool_enabled_ = true;
     session_resident_tids_.clear();
     for (uint32_t i = 0; i < plan->n_objects; ++i) {
       const flyx_res_object& fo = plan->objects[i];
@@ -585,9 +751,76 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     }
   }
 
-  // Phase 4a: simulate the device peak (resident pins + single streaming arena counted once + lent + workspace)
+  // Classify active resident objects into:
+  // 1) Permanent fixed-VA holds (objects that stay resident across both prefill and decode: keep their fixed VA
+  //    address and pages forever, zero copy and zero VMM across phase switches); and
+  // 2) Phase-switching pool-resident objects (packed 256B-aligned inside the shared pre-mapped phase pool
+  //    ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end) so prefill <-> decode switches
+  //    perform zero cuMemMap / cuMemUnmap / cuMemSetAccess).
+  const bool next_shared_pool_enabled =
+      shared_phase_pool_enabled_ || (plan->phase == 2u) || (plan->phase == 4u) ||
+      (plan->phase == 0u && (needed_arena_bytes > 0 || plan_phase_ == 1u || table_.stream_arena_mapped_bytes() > 0)) ||
+      (plan->phase == 1u && (plan_phase_ == 0u || table_.stream_arena_mapped_bytes() > 0));
+  std::vector<StepPiece> next_fixed_resident;
+  std::vector<PoolSlot> next_pool_slots;
+  std::unordered_map<int, PoolSlot> next_decode_layout = decode_pool_layout_;
+  size_t next_decode_pool_end = decode_pool_end_bytes_;
+  size_t next_prefill_pool_end = prefill_pool_end_bytes_;
+  if (!keep_resident_holds) {
+    if (!next_shared_pool_enabled) {
+      next_fixed_resident = next_resident;
+    } else if (plan->phase == 0u) {
+      std::vector<StepPiece> prefill_only_res;
+      std::unordered_set<int> perm_fixed = session_resident_tids_;
+      for (const auto& sp : next_resident) {
+        const bool keep_fixed = (session_resident_tids_.count(sp.object) != 0) ||
+                                (decode_resident_tids_.count(sp.object) != 0) ||
+                                (!has_seen_phase2_ && decode_resident_tids_.empty() && plan_phase_ != 1u);
+        if (keep_fixed) {
+          next_fixed_resident.push_back(sp);
+          perm_fixed.insert(sp.object);
+        } else {
+          prefill_only_res.push_back(sp);
+        }
+      }
+      std::sort(prefill_only_res.begin(), prefill_only_res.end(),
+                [](const StepPiece& a, const StepPiece& b) { return a.object < b.object; });
+      size_t cursor = needed_arena_bytes;
+      for (const auto& sp : prefill_only_res) {
+        cursor = align256(cursor);
+        const auto& rec = table_.get(sp.object);
+        const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
+        next_pool_slots.push_back(PoolSlot{sp.object, cursor, slot_bytes});
+        cursor += slot_bytes;
+      }
+      next_prefill_pool_end = cursor;
+      if (!decode_resident_specs_.empty()) {
+        build_decode_pool_layout(decode_resident_specs_, perm_fixed, &next_decode_layout, &next_decode_pool_end);
+      }
+    } else if (plan->phase == 1u) {
+      std::unordered_set<int> perm_fixed = session_resident_tids_;
+      for (const auto& sp : next_resident) {
+        const bool keep_fixed =
+            (session_resident_tids_.count(sp.object) != 0) || (table_.get(sp.object).mapped_bytes > 0);
+        if (keep_fixed) {
+          next_fixed_resident.push_back(sp);
+          perm_fixed.insert(sp.object);
+        }
+      }
+      build_decode_pool_layout(next_resident, perm_fixed, &next_decode_layout, &next_decode_pool_end);
+      next_pool_slots.reserve(next_decode_layout.size());
+      for (const auto& [tid, slot] : next_decode_layout) next_pool_slots.push_back(slot);
+      std::sort(next_pool_slots.begin(), next_pool_slots.end(),
+                [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
+    } else {
+      next_fixed_resident = next_resident;
+    }
+  }
+
+  // Phase 4a: simulate the device peak (fixed-VA resident pins + shared phase pool counted once + lent + workspace)
   // and the pinned-host write-back footprint for the active classes, refusing here if either exceeds its pool cap.
   size_t peak_dev_bytes = 0;
+  size_t arena_mapped_target = table_.stream_arena_mapped_bytes();
   size_t host_prewarm_bytes = 0;
   size_t sim_stage_ring_bytes = 0;
   size_t non_pers_host_peak = 0;
@@ -595,21 +828,29 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   std::unordered_map<int, size_t> non_pers_max_wb;
   std::unordered_map<int, size_t> pers_max_wb;
   if (simulate_pools) {
-    // Decode (phase 1) forbids streamed objects and needs the full VRAM budget for decode-resident weights and KV,
-    // so publishing a decode plan retires the prefill streaming arena before acquiring decode pins (matching the
-    // decode walk's stream_arena_bytes == 0). Prefill publishes (phase 0) keep the arena mapped and grow-only.
-    const bool release_arena_for_decode = (plan->phase == 1u && needed_arena_bytes == 0);
-    const size_t arena_mapped_target =
-        release_arena_for_decode
-            ? 0
-            : (needed_arena_bytes > 0
-                   ? std::max(table_.stream_arena_mapped_bytes(), vmm::round_up(needed_arena_bytes, gran))
-                   : table_.stream_arena_mapped_bytes());
+    const size_t cur_mapped_pool = table_.stream_arena_mapped_bytes();
+    size_t min_pool_need = 0;
+    size_t desired_pool_need = 0;
+    if (!next_shared_pool_enabled) {
+      const bool release_arena_for_decode = (plan->phase == 1u && needed_arena_bytes == 0);
+      min_pool_need = release_arena_for_decode
+                          ? 0
+                          : (needed_arena_bytes > 0 ? std::max(cur_mapped_pool, vmm::round_up(needed_arena_bytes, gran))
+                                                    : cur_mapped_pool);
+      desired_pool_need = min_pool_need;
+    } else {
+      const size_t this_phase_need =
+          vmm::round_up(plan->phase == 0u ? next_prefill_pool_end : next_decode_pool_end, gran);
+      const size_t other_phase_need =
+          vmm::round_up(plan->phase == 0u ? next_decode_pool_end : next_prefill_pool_end, gran);
+      min_pool_need = std::max(cur_mapped_pool, this_phase_need);
+      desired_pool_need = std::max(min_pool_need, other_phase_need);
+    }
     size_t cur_dev_bytes = 0;
     int peak_step = 0;
     std::unordered_map<int, std::vector<uint32_t>> sim_refs;
     auto sim_add = [&](const StepPiece& p) {
-      // Streamed pieces live inside the pre-mapped streaming arena (counted once via arena_mapped_target).
+      // Streamed and pool-resident pieces live inside the shared pre-mapped pool (counted once via arena_mapped_target).
       if (p.bytes == 0 || !is_active(p.object) || p.arena_offset != kNoArenaOffset) return;
       // S2: decode row buffers live in the seq round arena (fixed addresses for CUDA graphs), never in ObjectTable.
       if (plan->phase == 1u && table_.get(p.object).kind == ObjectClass::row_result) return;
@@ -629,6 +870,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         if (refs[g] > 0 && --refs[g] == 0) cur_dev_bytes -= gran;
       }
     };
+    for (const auto& p : next_fixed_resident) sim_add(p);
+    // Clamp speculative other-phase pool growth to device cap so a tight single-phase cap is never falsely tripped.
+    const size_t dev_cap = dev_pool_.cap_bytes();
+    arena_mapped_target = desired_pool_need;
+    if (dev_cap < std::numeric_limits<size_t>::max() && cur_dev_bytes + arena_mapped_target > dev_cap) {
+      const size_t avail = dev_cap > cur_dev_bytes ? ((dev_cap - cur_dev_bytes) / gran) * gran : 0;
+      arena_mapped_target = std::max(min_pool_need, avail);
+    }
     auto consider_peak = [&](int step, size_t ws_bytes) {
       const size_t total = cur_dev_bytes + arena_mapped_target + ws_bytes;
       if (total > peak_dev_bytes) {
@@ -636,7 +885,6 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         peak_step = step;
       }
     };
-    for (const auto& p : next_resident) sim_add(p);
     for (const auto& p : next_lists.pull_before_first) sim_add(p);
     consider_peak(0, 0);
     // Live host-backing peak, not the cumulative sum: an object's backing (pool-backed write-back targets only)
@@ -714,7 +962,6 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     sim_stage_ring_bytes = stage_ring_bytes;
     host_prewarm_bytes = host_peak;
     const size_t host_total_need = host_peak + stage_ring_bytes;
-    const size_t dev_cap = dev_pool_.cap_bytes();
     if (dev_cap < std::numeric_limits<size_t>::max() && peak_dev_bytes > dev_cap) {
       throw std::out_of_range("paged PagedRuntime::load_plan: simulated device peak (" +
                               std::to_string(peak_dev_bytes) + " B at step " + std::to_string(peak_step) +
@@ -736,15 +983,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     }
   }
 
-  // Phase 4b (before commit): reserve/grow the streaming arena and transition resident pins without transient
-  // old-union-new VRAM spikes (M5) while preserving atomic rollback on failure (M-7).
-  // 1. Pre-validate every object that will need a new or grown interval acquire (e.g. reject whole_prefix mode
-  //    conflicts before mutating any existing hold).
-  // 2. Retire dropped pins and shrink deltas FIRST (and on decode publish, retire the prefill streaming arena) so
-  //    their 1-granule handles return to dev_pool_'s free list and are immediately reused by the streaming arena or
-  //    new resident pins (eliminating the decode-union-prefill peak spike).
-  // 3. Map/grow the streaming arena (grow-only across prefill publishes; never unmapped during a pass) and acquire
-  //    new pins and grow deltas; on failure, roll back everything from dev_pool_'s still-cached free list.
+  // Phase 4b (before commit): reserve/grow the shared phase pool and transition fixed-VA pins without transient
+  // old-union-new VRAM spikes (M5) while preserving atomic rollback on failure (M-7). In steady state with the shared
+  // phase pool enabled, fixed-VA deltas are empty and the shared pool is already mapped to max(prefill, decode), so
+  // prefill <-> decode transitions perform zero VMM calls.
   if (is_load_va_phase && plan->stream_arena_bytes > 0 && table_.stream_arena_mapped_bytes() == 0) {
     table_.reserve_stream_arena_va(size_t(plan->stream_arena_bytes));
   }
@@ -754,17 +996,18 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     size_t bytes = 0;
     StepPiece old_piece;
   };
+  std::vector<StepPiece> planned_fixed_holds;
   std::vector<StepPiece> planned_resident_holds;
   if (!keep_resident_holds) {
     auto granule_end = [&](size_t bytes) { return vmm::round_up(bytes, gran); };
     std::vector<StepPiece> to_acquire;
     std::vector<StepPiece> to_retire;
     std::vector<PendingShrink> to_shrink;
-    std::vector<char> old_used(resident_holds_.size(), 0);
-    for (const auto& piece : next_resident) {
+    std::vector<char> old_fixed_used(fixed_resident_holds_.size(), 0);
+    for (const auto& piece : next_fixed_resident) {
       int old_idx = -1;
-      for (size_t i = 0; i < resident_holds_.size(); ++i) {
-        if (!old_used[i] && resident_holds_[i].object == piece.object) {
+      for (size_t i = 0; i < fixed_resident_holds_.size(); ++i) {
+        if (!old_fixed_used[i] && fixed_resident_holds_[i].object == piece.object) {
           old_idx = int(i);
           break;
         }
@@ -775,12 +1018,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                                  "' while mapped in whole_prefix mode");
         }
         to_acquire.push_back(piece);
-        planned_resident_holds.push_back(piece);
+        planned_fixed_holds.push_back(piece);
         continue;
       }
-      old_used[size_t(old_idx)] = 1;
-      const StepPiece old_piece = resident_holds_[size_t(old_idx)];
-      planned_resident_holds.push_back(piece);
+      old_fixed_used[size_t(old_idx)] = 1;
+      const StepPiece old_piece = fixed_resident_holds_[size_t(old_idx)];
+      planned_fixed_holds.push_back(piece);
       if (old_piece.offset != 0) {
         to_retire.push_back(old_piece);
         to_acquire.push_back(piece);
@@ -794,18 +1037,33 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         if (d1 > d0) to_shrink.push_back({piece.object, d0, d1 - d0, old_piece});
       }
     }
-    for (size_t i = 0; i < resident_holds_.size(); ++i) {
-      if (old_used[i]) continue;
-      if (!is_active(resident_holds_[i].object)) {
-        planned_resident_holds.push_back(resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
+    for (size_t i = 0; i < fixed_resident_holds_.size(); ++i) {
+      if (old_fixed_used[i]) continue;
+      if (!is_active(fixed_resident_holds_[i].object)) {
+        planned_fixed_holds.push_back(fixed_resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
       } else {
-        to_retire.push_back(resident_holds_[i]);
+        to_retire.push_back(fixed_resident_holds_[i]);
       }
     }
 
-    // Before retiring any resident persistent object (e.g. decode KV/ShortConv pins when switching back to a
-    // continuation prefill pass with pos_begin > 0, or while another live session owns the paged KV slots),
-    // save ranges back to pinned host backing so tokens written on-device during decode or loaded via
+    // Build planned_resident_holds = next_resident + any preserved unmigrated-class holds (M-8).
+    planned_resident_holds = next_resident;
+    std::unordered_set<int> next_res_tids;
+    next_res_tids.reserve(next_resident.size());
+    for (const auto& p : next_resident) next_res_tids.insert(p.object);
+    std::vector<StepPiece> retired_from_residency;
+    for (const auto& old : resident_holds_) {
+      if (next_res_tids.count(old.object) != 0) continue;
+      if (!is_active(old.object)) {
+        planned_resident_holds.push_back(old);
+      } else {
+        retired_from_residency.push_back(old);
+      }
+    }
+
+    // Before retiring any resident persistent object (fixed-VA OR pool-resident, e.g. decode KV/ShortConv when
+    // switching back to a continuation prefill pass with pos_begin > 0, or while another live session owns the paged
+    // KV slots), save ranges back to pinned host backing so tokens written on-device during decode or loaded via
     // snapshot_load survive. Fresh single-session prefill passes (pos_begin == 0, preserve_resident_kv == false)
     // emit zero KV/ShortConv pulls, so this copies 0 bytes on fresh prompts.
     {
@@ -820,9 +1078,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
 
       cudaStream_t save_st = nullptr;
       try {
-        for (const auto& old : to_retire) {
+        for (const auto& old : retired_from_residency) {
           const ObjectRecord& rec = table_.get(old.object);
-          if (!rec.persistent || !rec.device_ptr()) continue;
+          if (!rec.persistent) continue;
           const auto it = incoming_pulls.find(old.object);
           const bool save_whole =
               preserve_resident_kv &&
@@ -833,10 +1091,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             const size_t clamped_hi = std::min(hi, old.offset + old.bytes);
             if (clamped_hi <= clamped_lo) return;
             const size_t len = clamped_hi - clamped_lo;
-            if (!rec.device_range_mapped(clamped_lo, len)) return;
+            if (!table_.device_range_resident_or_bound(old.object, clamped_lo, len)) return;
             table_.ensure_host_backing_range(old.object, clamped_lo, len, &load_vmm_stats_);
             if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
-            CK(cudaMemcpyAsync(table_.get(old.object).host_ptr() + clamped_lo, rec.device_ptr() + clamped_lo, len,
+            CK(cudaMemcpyAsync(table_.get(old.object).host_ptr() + clamped_lo,
+                               table_.current_device_ptr(old.object, clamped_lo, len), len,
                                cudaMemcpyDeviceToHost, save_st));
             table_.add_host_valid_range(old.object, clamped_lo, len);
           };
@@ -856,6 +1115,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       }
     }
 
+    // Snapshot previous pool bindings for M-7 atomic rollback.
+    std::vector<PoolSlot> prev_pool_bindings;
+    for (size_t i = 0; i < table_.size(); ++i) {
+      const auto& rec = table_.get(int(i));
+      if (rec.is_pool_resident()) {
+        prev_pool_bindings.push_back(PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes});
+      }
+    }
+
     const size_t prev_arena_mapped = table_.stream_arena_mapped_bytes();
     std::vector<StepPiece> retired_before;
     std::vector<PendingShrink> shrunk_before;
@@ -869,17 +1137,21 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, &load_vmm_stats_);
         shrunk_before.push_back(shrink);
       }
-      if (plan->phase == 1u && needed_arena_bytes == 0 && prev_arena_mapped > 0) {
-        // Release the prefill streaming arena at decode publish so decode-resident weights reuse its handles.
-        table_.unmap_stream_arena_tail(0);
-      } else if (simulate_pools && needed_arena_bytes > 0) {
-        table_.ensure_stream_arena(needed_arena_bytes, &load_vmm_stats_);
+      table_.clear_all_resident_pool_bindings();
+      if (!next_shared_pool_enabled && plan->phase == 1u && needed_arena_bytes == 0 && prev_arena_mapped > 0) {
+        table_.unmap_stream_arena_tail(0, &load_vmm_stats_);
+      } else if (simulate_pools && arena_mapped_target > prev_arena_mapped) {
+        table_.ensure_stream_arena(arena_mapped_target, &load_vmm_stats_);
       }
       for (const auto& acq : to_acquire) {
         table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &load_vmm_stats_);
         rollback_acquired.push_back(acq);
       }
+      for (const auto& slot : next_pool_slots) {
+        table_.bind_resident_pool_range(slot.tid, slot.offset, slot.bytes);
+      }
     } catch (...) {
+      table_.clear_all_resident_pool_bindings();
       for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
         try {
           table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
@@ -906,11 +1178,18 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         } catch (...) {
         }
       }
+      for (const auto& prev : prev_pool_bindings) {
+        try {
+          table_.bind_resident_pool_range(prev.tid, prev.offset, prev.bytes);
+        } catch (...) {
+        }
+      }
       throw;
     }
   }
 
   // Commit translated plan.
+  const uint32_t prev_plan_phase = plan_phase_;
   manifest_to_table_.swap(next_manifest_to_table);
   lists_ = std::move(next_lists);
   pull_ahead_ = pull_ahead;
@@ -929,14 +1208,51 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       (!is_load_va_phase && ws_active && saw_ws_in_arena && !saw_ws_outside_arena && workspace_id_ >= 0 &&
        needed_arena_bytes > 0);
   has_plan_ = true;
-  if (!keep_resident_holds) resident_holds_ = planned_resident_holds;
+  if (!keep_resident_holds) {
+    resident_holds_ = std::move(planned_resident_holds);
+    fixed_resident_holds_ = std::move(planned_fixed_holds);
+    shared_phase_pool_enabled_ = next_shared_pool_enabled;
+    decode_pool_layout_ = std::move(next_decode_layout);
+    decode_pool_end_bytes_ = next_decode_pool_end;
+    prefill_pool_end_bytes_ = next_prefill_pool_end;
+
+    const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
+    if (cur_va != pool_valid_va_base_) {
+      pool_valid_contents_.clear();
+      pool_valid_va_base_ = cur_va;
+    }
+    if (plan->phase == 0u) {
+      // Prefill touches [0, needed_arena_bytes) via streaming arena and [align256(needed_arena_bytes),
+      // prefill_pool_end_bytes_) via prefill-only resident objects. Decode objects at offset >= prefill_pool_end_bytes_
+      // live in the disjoint high zone and survive untouched.
+      const size_t clobber_end = (prev_plan_phase == 0u) ? needed_arena_bytes : prefill_pool_end_bytes_;
+      for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
+        if (it->second.offset < clobber_end)
+          it = pool_valid_contents_.erase(it);
+        else
+          ++it;
+      }
+    } else if (plan->phase == 1u) {
+      // Keep only decode pool entries whose (offset, bytes) still match decode_pool_layout_.
+      for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
+        const auto dit = decode_pool_layout_.find(it->first);
+        if (dit == decode_pool_layout_.end() || dit->second.offset != it->second.offset ||
+            dit->second.bytes != it->second.bytes) {
+          it = pool_valid_contents_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
   if (plan->phase == 1u) {
+    decode_resident_specs_ = resident_holds_;
+    decode_resident_tids_.clear();
     last_decode_resident_holds_.clear();
     for (const auto& p : resident_holds_) {
       if (p.object < 0 || p.bytes == 0) continue;
-      const auto k = table_.get(p.object).kind;
-      if (k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
-          k == ObjectClass::head_weights) {
+      decode_resident_tids_.insert(p.object);
+      if (is_weight_class(table_.get(p.object).kind)) {
         last_decode_resident_holds_.push_back(p);
       }
     }

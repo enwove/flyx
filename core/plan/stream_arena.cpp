@@ -39,6 +39,7 @@ struct AllocationBlock {
   int first_live_step = 0;
   int release_step = 0;
   bool from_pull = true;
+  bool has_write_back = false;  // true if any member lifetime is written back (D2H) at end of release_step
   int workspace_step = -1;  // >= 0: per-step transient workspace [s, s] packed into the same arena
   uint64_t total_bytes = 0;
   uint64_t arena_offset = 0;
@@ -184,6 +185,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   for (const Piece& p : walk.pull_before_first) {
     if (!open_piece(p, -1, true)) return fail_plan("pull_before_first references invalid object id");
   }
+  std::vector<uint8_t> lifetime_has_wb;
   for (int s = 0; s < n_steps; ++s) {
     const StepWalk& sw = walk.steps[size_t(s)];
     for (const Piece& p : sw.allocate) {
@@ -192,6 +194,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     for (const Piece& p : sw.pull_for_next) {
       if (!open_piece(p, s, true)) return fail_plan("step pull_for_next references invalid object id");
     }
+    if (lifetime_has_wb.size() < plan.lifetimes.size()) lifetime_has_wb.resize(plan.lifetimes.size(), 0);
     for (const Piece& p : sw.release) {
       if (p.object < 0 || size_t(p.object) >= m.objects.size()) return fail_plan("step release references invalid id");
       if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent) ||
@@ -205,9 +208,18 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       }
       const int lid = it->second.front();
       it->second.pop_front();
-      plan.lifetimes[size_t(lid)].release_step = s;
+      auto& lt = plan.lifetimes[size_t(lid)];
+      lt.release_step = s;
+      for (const Piece& wb : sw.write_back) {
+        if (wb.bytes > 0 && wb.object == lt.object && wb.slice == lt.slice &&
+            wb.offset < lt.piece_offset + lt.bytes && lt.piece_offset < wb.offset + wb.bytes) {
+          lifetime_has_wb[size_t(lid)] = 1;
+          break;
+        }
+      }
     }
   }
+  if (lifetime_has_wb.size() < plan.lifetimes.size()) lifetime_has_wb.resize(plan.lifetimes.size(), 0);
   for (const auto& [key, q] : open_by_key) {
     if (!q.empty()) {
       return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[size_t(key.object)].name);
@@ -309,6 +321,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       blk.first_live_step = first_lt.first_live_step;
       blk.release_step = first_lt.release_step;
       blk.from_pull = first_lt.from_pull;
+      blk.has_write_back = lifetime_has_wb[size_t(ids[i])] != 0;
       blk.lifetime_ids.push_back(ids[i]);
       blk.total_bytes = first_lt.bytes;
       uint64_t cur_end = first_lt.piece_offset + first_lt.bytes;
@@ -321,6 +334,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         blk.acquire_step = std::min(blk.acquire_step, next_lt.acquire_step);
         blk.first_live_step = std::min(blk.first_live_step, next_lt.first_live_step);
         blk.from_pull = blk.from_pull && next_lt.from_pull;
+        blk.has_write_back = blk.has_write_back || (lifetime_has_wb[size_t(ids[j])] != 0);
         cur_end = next_lt.piece_offset + next_lt.bytes;
         ++j;
       }
@@ -391,7 +405,8 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     // smaller arena. Long-lived row_result bands packed first form flat shelves at low offsets so single-step
     // [s, s] workspaces drop cleanly atop each step's ceiling without cross-step height fragmentation; when
     // workspaces dominate without long shelves, largest-first wins.
-    auto pack_order = [&](bool duration_primary, std::vector<uint64_t>* out_offsets) -> uint64_t {
+    auto pack_order = [&](bool duration_primary, bool avoid_wb_overlap, uint64_t cap_end,
+                          std::vector<uint64_t>* out_offsets, size_t* out_wb_overlaps) -> uint64_t {
       std::vector<int> order(blocks.size());
       std::iota(order.begin(), order.end(), 0);
       std::sort(order.begin(), order.end(), [&](int a, int b) {
@@ -414,30 +429,88 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       std::vector<int> placed;
       placed.reserve(blocks.size());
       std::vector<std::pair<uint64_t, uint64_t>> occupied;
+      std::vector<std::pair<uint64_t, uint64_t>> occupied_wb;
       uint64_t end_max = 0;
       for (int bid : order) {
         const AllocationBlock& blk = blocks[size_t(bid)];
         occupied.clear();
+        if (avoid_wb_overlap) occupied_wb.clear();
         for (int pid : placed) {
           const AllocationBlock& other = blocks[size_t(pid)];
-          if (other.first_live_step <= blk.release_step && blk.first_live_step <= other.release_step) {
+          const bool live_ov = (other.first_live_step <= blk.release_step && blk.first_live_step <= other.release_step);
+          if (live_ov) {
             const uint64_t off = (*out_offsets)[size_t(pid)];
             occupied.push_back({off, off + other.total_bytes});
+            if (avoid_wb_overlap) occupied_wb.push_back({off, off + other.total_bytes});
+          } else if (avoid_wb_overlap) {
+            // Soft write-back drain anti-overlap: a piece written back at end of step s is read by async D2H during
+            // step s+1. Keeping step s+1's workspace/allocate disjoint from step s's write-back bytes avoids
+            // cudaStreamWaitEvent(compute_stream_, wb_done_[s]) without growing arena_bytes past cap_end.
+            const bool wb_ov = (other.has_write_back && other.release_step + 1 == blk.first_live_step) ||
+                               (blk.has_write_back && blk.release_step + 1 == other.first_live_step);
+            if (wb_ov) {
+              const uint64_t off = (*out_offsets)[size_t(pid)];
+              occupied_wb.push_back({off, off + other.total_bytes});
+            }
           }
         }
-        const uint64_t off = lowest_free_aligned_offset(occupied, blk.total_bytes, align);
+        uint64_t off = 0;
+        if (avoid_wb_overlap && occupied_wb.size() > occupied.size()) {
+          const uint64_t cand = lowest_free_aligned_offset(occupied_wb, blk.total_bytes, align);
+          if (cand + blk.total_bytes <= cap_end) {
+            off = cand;
+          } else {
+            off = lowest_free_aligned_offset(occupied, blk.total_bytes, align);
+          }
+        } else {
+          off = lowest_free_aligned_offset(occupied, blk.total_bytes, align);
+        }
         (*out_offsets)[size_t(bid)] = off;
         end_max = std::max(end_max, off + blk.total_bytes);
         placed.push_back(bid);
+      }
+      if (out_wb_overlaps) {
+        size_t ovs = 0;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+          if (!blocks[i].has_write_back) continue;
+          const uint64_t a0 = (*out_offsets)[i];
+          const uint64_t a1 = a0 + blocks[i].total_bytes;
+          const int next_s = blocks[i].release_step + 1;
+          for (size_t j = 0; j < blocks.size(); ++j) {
+            if (blocks[j].first_live_step != next_s) continue;
+            const uint64_t b0 = (*out_offsets)[j];
+            const uint64_t b1 = b0 + blocks[j].total_bytes;
+            if (a0 < b1 && b0 < a1) ++ovs;
+          }
+        }
+        *out_wb_overlaps = ovs;
       }
       return end_max;
     };
 
     std::vector<uint64_t> off_size, off_dur;
-    const uint64_t end_size = pack_order(/*duration_primary=*/false, &off_size);
-    const uint64_t end_dur = pack_order(/*duration_primary=*/true, &off_dur);
-    const auto& best_off = (end_dur < end_size) ? off_dur : off_size;
-    max_end = std::min(end_size, end_dur);
+    size_t wb_ov_size = 0, wb_ov_dur = 0;
+    const uint64_t end_size = pack_order(/*duration_primary=*/false, /*avoid_wb_overlap=*/false, 0, &off_size, &wb_ov_size);
+    const uint64_t end_dur = pack_order(/*duration_primary=*/true, /*avoid_wb_overlap=*/false, 0, &off_dur, &wb_ov_dur);
+    const uint64_t cap_end = std::min(end_size, end_dur);
+    std::vector<uint64_t> best_off = (end_dur < end_size) ? off_dur : off_size;
+    size_t best_wb_ov = (end_dur < end_size) ? wb_ov_dur : wb_ov_size;
+    max_end = cap_end;
+
+    // Zero-growth write-back anti-overlap refinement: re-pack within the exact same cap_end to eliminate
+    // compute_stream_ -> wb_done_ stalls on steps with slack inside the pre-mapped arena.
+    if (best_wb_ov > 0) {
+      for (bool dur_primary : {true, false}) {
+        std::vector<uint64_t> cand_off;
+        size_t cand_ov = 0;
+        const uint64_t cand_end = pack_order(dur_primary, /*avoid_wb_overlap=*/true, cap_end, &cand_off, &cand_ov);
+        if (cand_end <= cap_end && (cand_ov < best_wb_ov || (cand_ov == best_wb_ov && cand_end < max_end))) {
+          best_off = std::move(cand_off);
+          best_wb_ov = cand_ov;
+          max_end = cand_end;
+        }
+      }
+    }
     for (size_t i = 0; i < blocks.size(); ++i) blocks[i].arena_offset = best_off[i];
   }
 

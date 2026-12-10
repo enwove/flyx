@@ -48,9 +48,13 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
 // arena offset during streamed prefill, fixed VA when resident). Called from PagedPassScope::begin_step.
 void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit);
 
-// Restore every paged K/V and ShortConv pointer on `s` back to its fixed VA in ObjectTable at pass exit (for decode,
-// checkpoints, reset, and direct calibration).
+// Restore every paged K/V and ShortConv pointer on `s` back to its resident/fixed VA in ObjectTable at pass exit
+// (for decode, checkpoints, reset, and direct calibration).
 void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
+
+// Synchronize every paged K/V and ShortConv pointer on `s` to its live ObjectTable base address (shared phase pool
+// offset when decode-pool-resident, fixed VA when session-resident). Called before decode rounds.
+void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
 
 // Whether [ptr, ptr+bytes) is currently mapped in its object (a direct hold or a resident pin), so a
 // reset may zero it in place; unmapped ranges are zeroed by the next pass's allocate binding instead.
@@ -65,7 +69,8 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
 // Called after every load_plan (class_bindings.h). A decode plan (phase 1) pins the visit K/V planes
 // and ShortConv windows resident whole; this fills the pinned ranges from the host ranges the prefill
 // write-backs committed, so the rounds read the prompt's K/V. No-op when nothing of this class is
-// pinned (load and prefill publishes).
-void bind_paged_kv(const flyx_bmodel* m);
+// pinned (load and prefill publishes). When async_stream is non-null, enqueues on *async_stream without
+// synchronizing so the caller can overlap it with bind_paged_weights and synchronize afterward.
+void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream = nullptr);
 
 }  // namespace flyx::cuda::paged

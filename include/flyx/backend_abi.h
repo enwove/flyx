@@ -108,7 +108,9 @@ extern "C" {
  * flyx_backend_api::legacy_migratable_host_bytes so RAM fit credits legacy host caches freed during migration. */
 /* ABI 106: expose live paged/reclaimable memory counters in flyx_memory_info, primary unpaged_device session footprint
  * in flyx_seq_size, and prefill_carried_workspace so solver and runtime share one source of truth for budgets. */
-#define FLYX_BACKEND_ABI_VERSION 106u
+/* ABI 107: flyx_resource_plan::phase = 4 (decode layout prewarm & resident-hold seed at load without mapping/copying
+ * decode weights onto the device, so load prepares directly for prefill while keeping tail-of-pass decode preload). */
+#define FLYX_BACKEND_ABI_VERSION 107u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2195,7 +2197,7 @@ typedef struct {
 
 typedef struct {
   uint32_t struct_size;
-  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation + weight migration, 3 = early VA reservation only */
+  uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation + weight migration, 3 = early VA reservation only, 4 = decode prewarm + resident-hold seed */
   int32_t rows;
   int32_t pass_rows;
   int32_t sub_rows;
