@@ -4005,11 +4005,13 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
 
 namespace {
 
-// Option attn_prep_warp (prompt passes; head dim 128, d_rel <= 128, no fused K/V ShortConv, no low-bit copy): a warp
-// per (row, head), four heads a block, lane l holding a head's values l, l + 32, l + 64 and l + 96, and no barrier.
+// Option attn_prep_warp (prompt passes; head dim 128, d_rel <= 128, no fused K/V ShortConv): a warp per (row, head),
+// four heads a block, lane l holding a head's values l, l + 32, l + 64 and l + 96, and no cross-warp barrier.
 // Its sums are k_rel_attn_prep's block sums over 128 threads to the bit: each 32-value quarter by warp_sum's xor tree
-// (as each warp there), then the quarters as block_sum's second level adds them, (s0 + s2) + (s1 + s3) (its other
-// lanes add +0, and every sum here is of squares); maxima are exact in any order.
+// (as each warp there), then the quarters as block_sum's second level adds them, (s0 + s2) + (s1 + s3); maxima are
+// exact in any order.  When WriteStrata is true (hd == 128, non-compact low-bit K/V copy), the 128-point FWHT runs
+// purely in registers (5 in-warp xor stages + 2 cross-quarter register butterflies, bit-identical to write_strata_codes)
+// and packs codes through per-warp scratch with __syncwarp() only.
 __device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
   float s[4];
 #pragma unroll
@@ -4017,15 +4019,153 @@ __device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
   return (s[0] + s[2]) + (s[1] + s[3]);
 }
 
+__device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, int pos, int kh, int lane,
+                                                           int strata_base, const float (&ko)[4], const float (&vo)[4],
+                                                           uint8_t* codes_k, uint8_t* codes_v) {
+  float fk[4] = {ko[0], ko[1], ko[2], ko[3]};
+  float fv[4] = {vo[0], vo[1], vo[2], vo[3]};
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+#pragma unroll
+    for (int len = 1; len < 32; len <<= 1) {
+      const float ok = __shfl_xor_sync(0xffffffffu, fk[j], len);
+      const float ov = __shfl_xor_sync(0xffffffffu, fv[j], len);
+      fk[j] = (lane & len) ? (ok - fk[j]) : (fk[j] + ok);
+      fv[j] = (lane & len) ? (ov - fv[j]) : (fv[j] + ov);
+    }
+  }
+  // Cross-quarter stages len = 32 and len = 64 in registers (exact match to write_strata_codes for hd = 128).
+  const float k01p = fk[0] + fk[1], k01m = fk[0] - fk[1];
+  const float k23p = fk[2] + fk[3], k23m = fk[2] - fk[3];
+  const float v01p = fv[0] + fv[1], v01m = fv[0] - fv[1];
+  const float v23p = fv[2] + fv[3], v23m = fv[2] - fv[3];
+  fk[0] = k01p + k23p, fk[2] = k01p - k23p, fk[1] = k01m + k23m, fk[3] = k01m - k23m;
+  fv[0] = v01p + v23p, fv[2] = v01p - v23p, fv[1] = v01m + v23m, fv[3] = v01m - v23m;
+
+  const float inv_s = rsqrtf(128.f);
+  float xrk[4], xrv[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) xrk[j] = fk[j] * inv_s, xrv[j] = fv[j] * inv_s;
+
+  const int top = (1 << kv.bits) - 1;
+  float lok, stepk, lov, stepv;
+  if (kv.grid) {
+    const float mk = prep_quarter_sum(xrk) / 128.f;
+    const float mv = prep_quarter_sum(xrv) / 128.f;
+    float vk[4], vv[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) vk[j] = (xrk[j] - mk) * (xrk[j] - mk), vv[j] = (xrv[j] - mv) * (xrv[j] - mv);
+    const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
+    stepk = c * sqrtf(prep_quarter_sum(vk) / 128.f);
+    stepv = c * sqrtf(prep_quarter_sum(vv) / 128.f);
+    lok = mk - float((top + 1) / 2) * stepk;
+    lov = mv - float((top + 1) / 2) * stepv;
+  } else {
+    float kmax = -INFINITY, knmax = -INFINITY, vmax = -INFINITY, vnmax = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      kmax = fmaxf(kmax, xrk[j]), knmax = fmaxf(knmax, -xrk[j]);
+      vmax = fmaxf(vmax, xrv[j]), vnmax = fmaxf(vnmax, -xrv[j]);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      kmax = fmaxf(kmax, __shfl_xor_sync(0xffffffffu, kmax, o));
+      knmax = fmaxf(knmax, __shfl_xor_sync(0xffffffffu, knmax, o));
+      vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+      vnmax = fmaxf(vnmax, __shfl_xor_sync(0xffffffffu, vnmax, o));
+    }
+    lok = -knmax;
+    stepk = (kmax - lok) / float(top + 1);
+    lov = -vnmax;
+    stepv = (vmax - lov) / float(top + 1);
+  }
+  const __half2 gridk = __floats2half2_rn(lok, stepk);
+  const __half2 gridv = __floats2half2_rn(lov, stepv);
+  lok = __low2float(gridk);
+  stepk = __high2float(gridk);
+  lov = __low2float(gridv);
+  stepv = __high2float(gridv);
+
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    codes_k[lane + 32 * j] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk[j] - lok) / stepk)))) : 0);
+    codes_v[lane + 32 * j] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv[j] - lov) / stepv)))) : 0);
+  }
+  __syncwarp();
+
+  const StrataLayout L(128, kv.bits);
+  const int sslot = pos - strata_base;
+  const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
+  const int p16 = sslot & 15;
+  const int kw = L.kwords();
+  const int vw = L.vwords();
+  // Lanes [0..kv.words) pack and store K words; lanes [16..16+kv.words) pack and store V words in parallel
+  // (kv.words <= 16 for hd == 128 and bits <= 4).
+  if (lane < kw) {
+    uint32_t w = 0;
+    if (lane < 4 * L.kown) {
+      const int t = lane / L.kown, j0 = (lane % L.kown) * L.cph;
+      for (int s = 0; s < L.cph; ++s) {
+        const int first = 8 * (j0 + s) + 2 * t;
+        w |= uint32_t(codes_k[first]) << (s * kv.bits);
+        w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
+      }
+    } else {
+      const int t0 = (lane - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
+      for (int t = t0; t < t_end; ++t) {
+        for (int rr = 0; rr < L.kleft; ++rr) {
+          const int s = (t - t0) * L.kleft + rr;
+          const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
+          w |= uint32_t(codes_k[first]) << (s * kv.bits);
+          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
+        }
+      }
+    }
+    kv.kq[woff + L.k_index(p16, lane)] = w;
+  } else if (lane < kv.words) {
+    kv.kq[woff + lane * 16 + p16] = 0u;
+  } else if (lane >= 16 && lane < 16 + vw) {
+    const int vd = lane - 16;
+    uint32_t w = 0;
+    if (vd < 8 * L.vown) {
+      const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
+      for (int s = 0; s < L.cph; ++s) {
+        const int first = 16 * (m0 + s) + g;
+        w |= uint32_t(codes_v[first]) << (s * kv.bits);
+        w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
+      }
+    } else {
+      const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
+      for (int g = g0; g < g_end; ++g) {
+        for (int rr = 0; rr < L.vleft; ++rr) {
+          const int s = (g - g0) * L.vleft + rr;
+          const int first = 16 * (L.vown * L.cph + rr) + g;
+          w |= uint32_t(codes_v[first]) << (s * kv.bits);
+          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
+        }
+      }
+    }
+    kv.vq[woff + L.v_index(p16, vd)] = w;
+  } else if (lane >= 16 + vw && lane < 16 + kv.words) {
+    kv.vq[woff + (lane - 16) * 16 + p16] = 0u;
+  }
+  if (lane == 0) {
+    kv.kqs[size_t(sslot) * nkv + kh] = gridk;
+    kv.vqs[size_t(sslot) * nkv + kh] = gridv;
+  }
+}
+
+template <bool WriteStrata = false>
 __global__ void __launch_bounds__(128)
     k_rel_attn_prep_warp(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
                          const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
                          const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
                          float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
                          int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                         float* __restrict__ r_out, KvRef kv, int pos_add) {
+                         float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base) {
   pdl_trigger();
-  const int lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + (threadIdx.x >> 5), r = blockIdx.y;
+  __shared__ uint8_t strata_codes[WriteStrata ? 4 : 1][2][WriteStrata ? 128 : 1];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + warp, r = blockIdx.y;
   if (hidx >= nh + nkv) return;
   const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
   const int pos = base + r;
@@ -4074,7 +4214,7 @@ __global__ void __launch_bounds__(128)
   }
   const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(ks)) + 1e-6f)));
   const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + v_eps);
-  float ko[4], vo[4];
+  float ko[4], vo[4], ko_s[4], vo_s[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) ko[j] = kx[j] * kfac, vo[j] = vx[j] * vinv;
   const int cell = kv.slot_of(pos);
@@ -4092,11 +4232,18 @@ __global__ void __launch_bounds__(128)
     const float ksc = ka / 448.f, vsc = va / 448.f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      if (lane + 32 * j >= hd) continue;
-      static_cast<uint8_t*>(kv.k)[at + 32 * j] =
-          ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
-      static_cast<uint8_t*>(kv.v)[at + 32 * j] =
-          vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+      if (lane + 32 * j >= hd) {
+        ko_s[j] = 0.f, vo_s[j] = 0.f;
+        continue;
+      }
+      const uint8_t kc = ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
+      const uint8_t vc = vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+      static_cast<uint8_t*>(kv.k)[at + 32 * j] = kc;
+      static_cast<uint8_t*>(kv.v)[at + 32 * j] = vc;
+      if constexpr (WriteStrata) {
+        ko_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3)) * ksc;
+        vo_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3)) * vsc;
+      }
     }
     if (lane == 0) {
       kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
@@ -4105,10 +4252,23 @@ __global__ void __launch_bounds__(128)
   } else {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      if (lane + 32 * j >= hd) continue;
-      static_cast<kv16*>(kv.k)[at + 32 * j] = __float2half_rn(ko[j]);
-      static_cast<kv16*>(kv.v)[at + 32 * j] = __float2half_rn(vo[j]);
+      if (lane + 32 * j >= hd) {
+        ko_s[j] = 0.f, vo_s[j] = 0.f;
+        continue;
+      }
+      const kv16 kh16 = __float2half_rn(ko[j]);
+      const kv16 vh16 = __float2half_rn(vo[j]);
+      static_cast<kv16*>(kv.k)[at + 32 * j] = kh16;
+      static_cast<kv16*>(kv.v)[at + 32 * j] = vh16;
+      if constexpr (WriteStrata) {
+        ko_s[j] = __half2float(kh16);
+        vo_s[j] = __half2float(vh16);
+      }
     }
+  }
+  if constexpr (WriteStrata) {
+    write_strata_codes_warp128(kv, nkv, pos, kh, lane, strata_base, ko_s, vo_s, strata_codes[warp][0],
+                               strata_codes[warp][1]);
   }
   if (kv.host_writes) host_writes_done();
 }
@@ -4131,15 +4291,23 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
                    cudaStream_t st, int pos_add, int strata_base, const KvShortConv* kv_sc, bool warp_heads) {
   const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
-  if (warp_heads && threads == 128 && !kv.kq && !(kv_sc && kv_sc->k_w && kv_sc->v_w)) {  // option attn_prep_warp
-    k_rel_attn_prep_warp<<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
-        q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor, log_alpha,
-        nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add);
-    return;
+  const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
+  if (warp_heads && threads == 128 && !has_sc) {  // option attn_prep_warp
+    if (!kv.kq) {
+      k_rel_attn_prep_warp<false><<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
+          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
+      return;
+    }
+    if (hd == 128 && kv.words > 0 && kv.words <= 16) {
+      k_rel_attn_prep_warp<true><<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
+          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
+      return;
+    }
   }
   const size_t smem = kv.kq ? size_t(2) * size_t(hd) * sizeof(float) : 0;
   const bool compact = kv.kq && hd == 256 && kv.bits == 3 && kv.words == 24;
-  const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
   KvShortConv sc{};
   if (has_sc) {
     sc = *kv_sc;

@@ -1755,6 +1755,26 @@ void test_inkling2_rel_strata() {
                       std::memcmp(svqs.data(), vqs_all.data() + goff, sg * sizeof(__half2)) == 0;
       std::printf("  %-4s rel_attn_prep strata_base=16 staged==direct (%s)\n", eq ? "ok" : "FAIL", tag.c_str());
       if (!eq) ++g_fail;
+      // 1b. Warp-FWHT path (attn_prep_warp with Strata) must match block prep byte-for-byte.
+      CK(cudaMemset(staged.kq, 0xcd, sw * sizeof(uint32_t)));
+      CK(cudaMemset(staged.vq, 0xcd, sw * sizeof(uint32_t)));
+      CK(cudaMemset(staged.kqs, 0xcd, sg * sizeof(__half2)));
+      CK(cudaMemset(staged.vqs, 0xcd, sg * sizeof(__half2)));
+      rel_attn_prep(dq_in + size_t(base) * q_dim, q_dim, dk_in + size_t(base) * kv_dim, kv_dim,
+                    dv_in + size_t(base) * kv_dim, kv_dim, dr_in + size_t(base) * c.nh * c.d_rel, c.nh * c.d_rel,
+                    d_qcw, d_rcw, qk_clip, rel_clip, v_eps, log_floor, log_alpha, c.nh, c.nkv, c.hd, c.d_rel, nr, Pb,
+                    kPosPosition, false, dq_out + size_t(base) * q_dim, dr_out + size_t(base) * c.nh * c.d_rel,
+                    staged, 0, 0, base, nullptr, true);
+      CK(cudaMemcpy(skq.data(), staged.kq, sw * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(svq.data(), staged.vq, sw * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(skqs.data(), staged.kqs, sg * 4, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(svqs.data(), staged.vqs, sg * 4, cudaMemcpyDeviceToHost));
+      const bool weq = std::equal(skq.begin(), skq.end(), kq_all.begin() + ptrdiff_t(woff)) &&
+                       std::equal(svq.begin(), svq.end(), vq_all.begin() + ptrdiff_t(woff)) &&
+                       std::memcmp(skqs.data(), kqs_all.data() + goff, sg * sizeof(__half2)) == 0 &&
+                       std::memcmp(svqs.data(), vqs_all.data() + goff, sg * sizeof(__half2)) == 0;
+      std::printf("  %-4s rel_attn_prep warp_strata==block (%s)\n", weq ? "ok" : "FAIL", tag.c_str());
+      if (!weq) ++g_fail;
       cudaFree(Pb);
       cudaFree(staged.kq);
       cudaFree(staged.vq);
