@@ -51,15 +51,15 @@ blocks_round_wide = 32
 # The relative attention's blocks a row and KV head in a wide round: as many as three waves of the blocks that run at
 # once hold, 5 at least, and no block of the grid beyond them (kernels/inkling2.cu: rel_round_ctas).  `cuda_bench
 # relround POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all all 8` (8 sequences: the table's count, 5 at 24 to 48 rows, beside
-# 3, 4 and 6 blocks a row and KV head), us a visit of a sliding-window layer at position 500 / of a global layer at
-# position 2000, RTX 5090 32 GB, driver 595.112.07, 600 W, the mean of two runs.  Binary16 K/V, the table's count
-# against 3, 4 and 6 blocks: 24 rows 31.47 / 84.24 against 32.38 / 90.20, 34.34 / 97.93 and 34.45 / 91.23; 32 rows
-# 40.31 / 109.34 against 43.01 / 124.32, 43.92 / 123.06 and 42.36 / 113.67; 40 rows 49.58 / 135.18 against 47.69 /
-# 135.19, 48.84 / 135.94 and 50.78 / 137.05; 48 rows 61.15 / 163.35 against 59.61 / 172.75, 61.25 / 167.54 and 61.45 /
-# 163.71.  FP8 K/V, a sliding-window layer at position 500: 24 rows 33.55 against 34.98, 36.53 and 35.59; 32 rows 43.23
-# against 45.70, 47.03 and 45.24; 48 rows 64.94 against 63.78, 66.06 and 65.06.  The rule of a round of 16 rows is
-# timed beside the two keys with `FLYX_BENCH_TUNING=rtx5070` (this table's rules without them).  A table's own values
-# as well: the RTX 5090's alone.
+# 3, 4 and 6 blocks a row and KV head), us a visit of a sliding-window layer at position 500 / at position 2000 (a full
+# window), RTX 5090 32 GB, driver 595.112.07, 600 W, the mean of two runs.  Binary16 K/V, the table's count against 3, 4
+# and 6 blocks: 24 rows 31.47 / 52.59 against 32.38 / 55.86, 34.34 / 57.45 and 34.45 / 55.05; 32 rows 40.31 / 67.98
+# against 43.01 / 73.55, 43.92 / 74.41 and 42.36 / 70.31; 40 rows 49.58 / 83.57 against 47.69 / 82.62, 48.84 / 83.52 and
+# 50.78 / 84.88; 48 rows 61.15 / 101.69 against 59.61 / 102.90, 61.25 / 103.40 and 61.45 / 101.50.  FP8 K/V, a
+# sliding-window layer at position 500: 24 rows 33.55 against 34.98, 36.53 and 35.59; 32 rows 43.23 against 45.70, 47.03
+# and 45.24; 48 rows 64.94 against 63.78, 66.06 and 65.06.  The rule of a round of 16 rows is timed beside the two keys
+# with `FLYX_BENCH_TUNING=rtx5070` (this table's rules without them).  A table's own values as well: the RTX 5090's
+# alone.
 rel_round_wide_waves = 3
 rel_round_wide_least = 5
 # A prompt pass (more than 16 rows) of relative-position attention on a layer without a sliding window (Inkling-2-Mini's
