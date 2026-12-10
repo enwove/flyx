@@ -1039,7 +1039,7 @@ bool Generation::step4_prepare_prefill_once(int align, const flyx_seq_limits& li
   split_in.uniform_decode_experts = req_.uniform_decode_experts;
 
   step4_prefill_trace_active_ = false;
-  step4_prefill_trace_ = {};
+  step4_prefill_trace_ = exec::UnitTraceRecord{};
   step4_last_pass_pending_ = false;
   step4_prefill_owns_handle_ = false;
   const bool trace_on = e_->plan_trace_writer() && e_->plan_trace_writer()->enabled();
@@ -1382,7 +1382,7 @@ void Generation::step4_write_prefill_trace() {
   step4_trace_prefill_pick();
   e_->step4_write_unit_trace(step4_prefill_trace_);
   step4_prefill_trace_active_ = false;
-  step4_prefill_trace_ = {};
+  step4_prefill_trace_ = exec::UnitTraceRecord{};
 }
 
 void Generation::step4_flush_decode_cache() {
@@ -1390,7 +1390,7 @@ void Generation::step4_flush_decode_cache() {
     if (step4_launched_has_trace_[i]) {
       step4_launched_has_trace_[i] = false;
       e_->step4_write_unit_trace(step4_launched_trace_[i]);
-      step4_launched_trace_[i] = {};
+      step4_launched_trace_[i] = exec::UnitTraceRecord{};
     }
   }
   e_->step4_flush_round_distribution();
@@ -1794,7 +1794,7 @@ bool Generation::choose_again(const flyx_round_result& r, int bad) {
     if (step4_launched_has_trace_[k]) {
       step4_launched_has_trace_[k] = false;
       e_->step4_write_unit_trace(step4_launched_trace_[k]);
-      step4_launched_trace_[k] = {};
+      step4_launched_trace_[k] = exec::UnitTraceRecord{};
     }
   }
   in_flight_ = 0;

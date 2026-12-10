@@ -48,7 +48,7 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
     forced_.cached_sub_rows = 0;
   }
   forced_.shape = shape;
-  forced_.report = {};
+  forced_.report = ForcedShapeReport{};
   if (has_paged_resource_plan()) {
     // Prepare the prefill plan and lower its program at shape configuration time (before request 0's prefill timer)
     // so request 0 sees the same warm host backing, streaming arena, and lowered plan as subsequent requests.

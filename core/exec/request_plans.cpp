@@ -4664,7 +4664,7 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
                                 : 0;
       auto_shape.decode = DecodeLayout::return_to_default;
       forced_.shape = std::move(auto_shape);
-      forced_.report = {};
+      forced_.report = ForcedShapeReport{};
       forced_.active.store(true, std::memory_order_release);
     }
   }
