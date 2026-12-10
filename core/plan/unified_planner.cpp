@@ -110,7 +110,8 @@ void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPla
 }
 
 ManifestRequest make_manifest_request(const PlanRequest& req, int rows, bool is_decode, ManifestOrder order,
-                                      int sub_rows, int pass_rows, int64_t ctx_override = 0) {
+                                      int sub_rows, int pass_rows, int64_t ctx_override = 0,
+                                      bool kv_indexed = false) {
   ManifestRequest mr;
   if (req.bound_model && req.bound_model->valid()) {
     mr = req.bound_model->make_request(rows, is_decode, order, sub_rows, pass_rows);
@@ -129,6 +130,7 @@ ManifestRequest make_manifest_request(const PlanRequest& req, int rows, bool is_
     mr.kv_draft = req.work.kv_draft;
     mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
   }
+  mr.kv_indexed = is_decode ? kv_indexed : false;
   if (ctx_override > 0) mr.context = std::max<int64_t>(mr.context, ctx_override);
   return mr;
 }
@@ -173,10 +175,11 @@ double estimate_transition_ms(const std::vector<LayerResidency2D>& from, const s
 }  // namespace
 
 uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPlan& wp, const HandPlanShape& shape,
-                                  int phase, uint32_t active_classes_mask) {
+                                  int phase, uint32_t active_classes_mask, bool kv_indexed) {
   uint64_t h = 14695981039346656037ull;
   h = fnv1a_mix(h, uint64_t(phase));
   h = fnv1a_mix(h, uint64_t(active_classes_mask));
+  h = fnv1a_mix(h, uint64_t(kv_indexed ? 1 : 0));
   h = fnv1a_mix(h, uint64_t(shape.rows));
   h = fnv1a_mix(h, uint64_t(int(shape.order)));
   h = fnv1a_mix(h, uint64_t(shape.pass_rows));
@@ -195,6 +198,7 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
 size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const noexcept {
   uint64_t h = 14695981039346656037ull;
   h = fnv1a_mix(h, uint64_t(k.ctx_bucket));
+  h = fnv1a_mix(h, uint64_t(k.max_ctx));
   h = fnv1a_mix(h, k.device_budget);
   h = fnv1a_mix(h, k.pinned_budget);
   h = fnv1a_mix(h, k.ram_budget);
@@ -202,7 +206,9 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
   h = fnv1a_mix(h, k.session_id);
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
-                       (uint64_t(k.allow_host_compute) << 3));
+                       (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
+                       (uint64_t(k.prev_kv_indexed) << 6));
+  h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   return size_t(h);
 }
@@ -231,22 +237,36 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     out.error = "UnifiedPlanner::solve_steady_layout: missing build_manifest callback";
     return out;
   }
-  const int64_t eff_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});
+  const int64_t alloc_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});
+  const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
   const PrefillBudgets home_b = req.state.home_budgets.value_or(req.state.budgets);
+  const uint8_t force_mode = req.work.force_kv_indexed.has_value() ? (*req.work.force_kv_indexed ? 2u : 1u) : 0u;
+  uint64_t coarse_speeds_key = (req.speeds && req.speeds->is_cpu_backend) ? 1ull : 0ull;
+  if (req.speeds && req.speeds->valid()) {
+    // Coarse quantized hardware bandwidth buckets (100 GB/s HBM, 5 GB/s PCIe) so minor EWMA drift never flaps
+    // R_home mid-generation while distinct GPUs or host links price Exact vs Indexed accurately.
+    const uint64_t hbm_b = uint64_t(std::max<int64_t>(0, std::llround(req.speeds->gpu_hbm_bytes_per_ms / 1e8)));
+    const double hr = req.speeds->host_read_bytes_per_ms > 0.0 ? req.speeds->host_read_bytes_per_ms
+                                                               : req.speeds->pcie_h2d_bytes_per_ms;
+    const uint64_t pcie_b = uint64_t(std::max<int64_t>(0, std::llround(hr / 5e6)));
+    coarse_speeds_key |= ((hbm_b & 0x7fffull) << 1) | ((pcie_b & 0xffffull) << 16);
+  }
   HomeCacheKey ckey;
-  ckey.ctx_bucket = ctx_bucket_of(eff_ctx);
+  ckey.ctx_bucket = ctx_bucket_of(active_ctx);
+  ckey.max_ctx = alloc_ctx;
   ckey.device_budget = home_b.device_bytes;
   ckey.pinned_budget = home_b.pinned_bytes;
   ckey.ram_budget = home_b.ram_bytes;
-  // R_home placement depends only on memory budgets, ctx_bucket, session, and host_compute mode — NOT on minor
-  // runtime speed drift — so steady decode rounds NEVER flap R_home or recapture CUDA graphs mid-generation.
-  ckey.speeds_version = (req.speeds && req.speeds->is_cpu_backend) ? 1 : 0;
+  ckey.speeds_version = coarse_speeds_key;
   ckey.active_classes_mask = req.state.active_classes_mask;
   ckey.session_id = req.work.session_id;
   ckey.kv_fp8 = req.work.kv_fp8;
   ckey.kv_draft = req.work.kv_draft;
+  ckey.force_kv_indexed_mode = force_mode;
+  ckey.prev_kv_indexed = req.state.active_kv_indexed;
   ckey.speculation = req.work.speculation;
   ckey.allow_host_compute = req.work.allow_host_compute;
+  ckey.round_width = std::max(req.work.round_width, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
 
   if (auto it = home_cache_.find(ckey); it != home_cache_.end()) {
@@ -256,53 +276,6 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ++home_cache_misses_;
 
   const int dec_rows = std::max(1, 1 + req.work.round_width);
-  const ManifestRequest dec_req =
-      make_manifest_request(req, dec_rows, /*is_decode=*/true, ManifestOrder::pass_by_pass, 0, dec_rows, eff_ctx);
-  const ResourceManifest m = req.build_manifest(dec_req);
-  if (m.objects.empty()) {
-    out.error = "UnifiedPlanner::solve_steady_layout: model emitted empty resource manifest";
-    return out;
-  }
-
-  // Count visits per physical layer so looped layers (visited 3x per round on Inkling) get higher priority per VRAM
-  // byte when packing 2D expert groups onto GPU.
-  std::map<int, int> phys_visit_count;
-  for (const auto& st : m.steps) {
-    if (st.kind == interfaces::StepKind::layer && st.physical_layer >= 0) {
-      ++phys_visit_count[st.physical_layer];
-    }
-  }
-
-  const size_t N = m.objects.size();
-  WalkPlan wp = floor_plan(m);
-  wp.host_pageable.assign(N, 0);
-  std::vector<ObjectLocation> locs(N, ObjectLocation::host_read);
-
-  // Base steady decode placement:
-  //   - Visit kv_exact, recurrent_state, drafter_weights, graph -> resident
-  //   - Non-visit kv_exact/recurrent_state (drafter KV), row_result, staging -> lent (fixed round arena)
-  //   - Weights start as host_read (or host_compute for cold experts) and get promoted to resident in 2D priority order
-  //     until held_peak_bytes reaches the real VRAM budget.
-  for (const ResourceObject& o : m.objects) {
-    const size_t id = size_t(o.id);
-    if (o.kind == ObjectKind::graph || o.kind == ObjectKind::drafter_weights) {
-      wp.keep[id] = Keep::resident;
-      locs[id] = ObjectLocation::resident;
-    } else if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
-               o.owner.kind == OwnerKind::visit) {
-      wp.keep[id] = Keep::resident;
-      locs[id] = ObjectLocation::resident;
-    } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state ||
-               o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap ||
-               o.kind == ObjectKind::staging || o.kind == ObjectKind::kv_draft) {
-      wp.keep[id] = Keep::lent;
-      locs[id] = ObjectLocation::lent;
-    } else if (is_weight_kind(o.kind)) {
-      wp.keep[id] = Keep::host_read;
-      locs[id] = ObjectLocation::host_read;
-    }
-  }
-
   WalkOptions wopt;
   wopt.vmm = req.state.vmm_cost;
   wopt.held_granule_bytes =
@@ -312,191 +285,395 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   wopt.include_workspace_in_arena = false;
   wopt.exclude_decode_lent_rows = true;
 
-  auto check_fit = [&](const WalkPlan& cand, WalkResult* wr_out) -> bool {
-    WalkResult wr = walk(m, cand, wopt);
-    if (!wr.valid) return false;
-    const uint64_t dev_need = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
-    if (home_b.device_bytes > 0 && dev_need > home_b.device_bytes) return false;
-    if (wr_out) *wr_out = std::move(wr);
-    return true;
-  };
-
   const bool cpu_backend = req.speeds && req.speeds->is_cpu_backend;
   const bool unlimited_vram = (home_b.device_bytes == 0) || cpu_backend;
 
-  // Priority order for 2D steady decode placement (tall-narrow first):
-  //   Tier 0: dense_weights across ALL layers (height axis: whole-layer offload cannot be hidden in fast decode)
-  //   Tier 1: head_weights (executed every round)
-  //   Tier 2: expert_group leaves (width axis: balanced round-robin across layers, looped layers weighted by visit count)
-  //   Tier 3: embed_weights (small 1-row lookup per decode round, cheap over PCIe host_read if VRAM is tight)
-  std::vector<int> dense_ids, head_ids, embed_ids;
-  std::map<int, std::vector<int>> layer_expert_groups;
-  for (const ResourceObject& o : m.objects) {
-    if (o.bytes == 0) continue;
-    if (o.kind == ObjectKind::dense_weights) dense_ids.push_back(o.id);
-    else if (o.kind == ObjectKind::head_weights) head_ids.push_back(o.id);
-    else if (o.kind == ObjectKind::embed_weights) embed_ids.push_back(o.id);
-    else if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
-      layer_expert_groups[o.owner.index].push_back(o.id);
-    }
-  }
-  for (auto& [p, vec] : layer_expert_groups) {
-    std::sort(vec.begin(), vec.end(), [&](int a, int b) {
-      if (m.objects[size_t(a)].expert_first != m.objects[size_t(b)].expert_first)
-        return m.objects[size_t(a)].expert_first < m.objects[size_t(b)].expert_first;
-      return a < b;
-    });
-  }
-  // Sort dense layers: looped layers (highest visit count) first, then ascending layer index.
-  std::sort(dense_ids.begin(), dense_ids.end(), [&](int a, int b) {
-    const int va = phys_visit_count[m.objects[size_t(a)].owner.index];
-    const int vb = phys_visit_count[m.objects[size_t(b)].owner.index];
-    if (va != vb) return va > vb;
-    return a < b;
-  });
+  struct SteadyCandidate {
+    UnifiedPlan plan;
+    bool any_kv_demoted = false;
+    bool any_draft_demoted = false;
+    int global_indexed_visits = 0;
+  };
 
-  if (unlimited_vram) {
+  auto solve_candidate = [&](bool use_indexed) -> SteadyCandidate {
+    SteadyCandidate cand;
+    ManifestRequest dec_req = make_manifest_request(req, dec_rows, /*is_decode=*/true, ManifestOrder::pass_by_pass, 0,
+                                                    dec_rows, alloc_ctx, use_indexed);
+    dec_req.pos_begin = (active_ctx < alloc_ctx) ? std::max<int64_t>(active_ctx - dec_rows, 1)
+                                                 : std::max<int64_t>(alloc_ctx - dec_rows, 0);
+    const ResourceManifest m = req.build_manifest(dec_req);
+    if (m.objects.empty()) {
+      cand.plan.error = "UnifiedPlanner::solve_steady_layout: model emitted empty resource manifest";
+      return cand;
+    }
+
+    // Identify global visits that declare a KV indexer (`ObjectKind::kv_draft`) purely from the manifest.
+    std::unordered_set<int> indexed_visits;
     for (const ResourceObject& o : m.objects) {
-      if (is_weight_kind(o.kind)) {
-        wp.keep[size_t(o.id)] = Keep::resident;
-        locs[size_t(o.id)] = ObjectLocation::resident;
+      if (o.kind == ObjectKind::kv_draft && o.owner.kind == OwnerKind::visit && o.bytes > 0) {
+        indexed_visits.insert(o.owner.index);
       }
     }
-  } else {
-    auto try_promote_batch = [&](const std::vector<int>& ids) -> bool {
-      if (ids.empty()) return true;
-      WalkPlan trial = wp;
-      for (int id : ids) trial.keep[size_t(id)] = Keep::resident;
-      if (check_fit(trial, nullptr)) {
-        wp = std::move(trial);
-        for (int id : ids) locs[size_t(id)] = ObjectLocation::resident;
-        return true;
+    bool any_draft_step_use = false;
+    if (use_indexed) {
+      for (const auto& st : m.steps) {
+        for (const auto& u : st.uses) {
+          if (u.object >= 0 && size_t(u.object) < m.objects.size() &&
+              m.objects[size_t(u.object)].kind == ObjectKind::kv_draft) {
+            any_draft_step_use = true;
+            break;
+          }
+        }
+        if (any_draft_step_use) break;
       }
-      return false;
+      if (indexed_visits.empty() || !any_draft_step_use) {
+        cand.plan.error = "model manifest declares no active kv_draft indexer";
+        return cand;
+      }
+    }
+    cand.global_indexed_visits = int(indexed_visits.size());
+
+    // Count visits per physical layer so looped layers (visited 3x per round on Inkling) get higher priority per VRAM
+    // byte when packing 2D expert groups onto GPU.
+    std::map<int, int> phys_visit_count;
+    for (const auto& st : m.steps) {
+      if (st.kind == interfaces::StepKind::layer && st.physical_layer >= 0) {
+        ++phys_visit_count[st.physical_layer];
+      }
+    }
+
+    const size_t N = m.objects.size();
+    WalkPlan wp = floor_plan(m);
+    wp.host_pageable.assign(N, 0);
+    std::vector<ObjectLocation> locs(N, ObjectLocation::host_read);
+
+    // Base steady decode placement:
+    //   Exact mode:
+    //     - Visit kv_exact & recurrent_state, drafter_weights, graph -> resident
+    //     - kv_draft -> lent (0 step uses -> 0 VRAM, 0 Host RAM, 0 PCIe)
+    //   Indexed mode (e.g., Strata 2-bit):
+    //     - kv_draft -> resident (demoted to host_read if even kv_draft overflows VRAM on 1M+ ctx)
+    //     - Sliding-window kv_exact & recurrent_state, drafter_weights, graph -> resident
+    //     - Global (indexed) kv_exact -> host_read (pays only sparse_read_ratio over PCIe, freeing VRAM for 2D experts;
+    //       promoted back to resident in Tier 4 if leftover VRAM remains after ALL weights fit on GPU!)
+    std::map<int, std::vector<int>> exact_global_kv_by_visit;
+    std::map<int, std::vector<int>> indexed_global_kv_by_visit;
+    std::vector<int> draft_ids;
+    for (const ResourceObject& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind == ObjectKind::graph || o.kind == ObjectKind::drafter_weights) {
+        wp.keep[id] = Keep::resident;
+        locs[id] = ObjectLocation::resident;
+      } else if (o.kind == ObjectKind::recurrent_state && o.owner.kind == OwnerKind::visit) {
+        wp.keep[id] = Keep::resident;
+        locs[id] = ObjectLocation::resident;
+      } else if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit) {
+        const bool is_indexed_visit = indexed_visits.count(o.owner.index) != 0;
+        if (use_indexed && is_indexed_visit) {
+          wp.keep[id] = Keep::host_read;
+          locs[id] = ObjectLocation::host_read;
+          indexed_global_kv_by_visit[o.owner.index].push_back(o.id);
+        } else {
+          wp.keep[id] = Keep::resident;
+          locs[id] = ObjectLocation::resident;
+          if (is_indexed_visit) exact_global_kv_by_visit[o.owner.index].push_back(o.id);
+        }
+      } else if (o.kind == ObjectKind::kv_draft && o.owner.kind == OwnerKind::visit) {
+        if (use_indexed) {
+          wp.keep[id] = Keep::resident;
+          locs[id] = ObjectLocation::resident;
+          draft_ids.push_back(o.id);
+        } else {
+          wp.keep[id] = Keep::lent;
+          locs[id] = ObjectLocation::lent;
+        }
+      } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state ||
+                 o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap ||
+                 o.kind == ObjectKind::staging || o.kind == ObjectKind::kv_draft) {
+        wp.keep[id] = Keep::lent;
+        locs[id] = ObjectLocation::lent;
+      } else if (is_weight_kind(o.kind)) {
+        wp.keep[id] = Keep::host_read;
+        locs[id] = ObjectLocation::host_read;
+      }
+    }
+
+    auto check_fit = [&](const WalkPlan& cand_wp, WalkResult* wr_out) -> bool {
+      WalkResult wr = walk(m, cand_wp, wopt);
+      if (!wr.valid) return false;
+      const uint64_t dev_need = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+      if (home_b.device_bytes > 0 && dev_need > home_b.device_bytes) return false;
+      if (wr_out) *wr_out = std::move(wr);
+      return true;
     };
 
-    // Tier 0: promote all dense layers at once if they fit, else greedily by visit weight.
-    if (!try_promote_batch(dense_ids)) {
-      for (int id : dense_ids) {
-        (void)try_promote_batch({id});
-      }
-    }
-    // Tier 1: head weights.
-    for (int id : head_ids) (void)try_promote_batch({id});
-
-    // Tier 2: 2D width-wise expert_group allocation ranked by benefit per VRAM byte (visits / bytes).
-    // On looped architectures (e.g., 3x-visited core vs 1x-visited larger coda), this naturally keeps the
-    // high-visit-density core experts resident first (matching tall-narrow 2D decode optimality) before filling
-    // leftover VRAM into lower-density layers, purely from the model manifest and walk.
-    std::vector<int> all_experts;
-    for (const auto& [p, vec] : layer_expert_groups)
-      all_experts.insert(all_experts.end(), vec.begin(), vec.end());
-    if (!try_promote_batch(all_experts) && !all_experts.empty()) {
-      // Build priority-ordered list: (quantized density tier desc, expert_first asc, visit_count desc, layer asc).
-      struct RankedExpertGroup {
-        int obj_id = -1;
-        int phys_layer = -1;
-        int expert_first = 0;
-        int visits = 1;
-        uint64_t bytes = 1;
-        int64_t density_bucket = 0;
-      };
-      std::vector<RankedExpertGroup> ranked;
-      ranked.reserve(all_experts.size());
-      for (int id : all_experts) {
-        const ResourceObject& o = m.objects[size_t(id)];
-        const int p = o.owner.index;
-        const int v = std::max(1, phys_visit_count[p]);
-        const uint64_t bytes = std::max<uint64_t>(o.bytes, 1);
-        // Quantize visits/GiB into ~5% buckets so equal-shape layers share width evenly round-robin while
-        // strictly higher benefit/byte layers (e.g. 3x-looped core vs 1x-coda) fill completely first.
-        const double visits_per_gib = double(v) * double(1ull << 30) / double(bytes);
-        const int64_t bucket = int64_t(std::llround(visits_per_gib * 4.0));
-        ranked.push_back({id, p, int(o.expert_first), v, bytes, bucket});
-      }
-      std::sort(ranked.begin(), ranked.end(), [](const RankedExpertGroup& a, const RankedExpertGroup& b) {
-        if (a.density_bucket != b.density_bucket) return a.density_bucket > b.density_bucket;
-        if (a.expert_first != b.expert_first) return a.expert_first < b.expert_first;
-        if (a.visits != b.visits) return a.visits > b.visits;
-        if (a.phys_layer != b.phys_layer) return a.phys_layer < b.phys_layer;
-        return a.obj_id < b.obj_id;
-      });
-      // O(log N) prefix binary search to pack all highest-benefit expert groups in <= 10 walks.
-      size_t lo = 0, hi = ranked.size();
-      while (lo < hi) {
-        const size_t mid = lo + (hi - lo + 1) / 2;
-        WalkPlan trial = wp;
-        for (size_t i = 0; i < mid; ++i) trial.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-        if (check_fit(trial, nullptr)) lo = mid;
-        else hi = mid - 1;
-      }
-      for (size_t i = 0; i < lo; ++i) {
-        wp.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-        locs[size_t(ranked[i].obj_id)] = ObjectLocation::resident;
-      }
-      // One quick greedy pass for any smaller leftover groups that still fit in remaining VRAM headroom.
-      for (size_t i = lo; i < ranked.size(); ++i) {
-        if (ranked[i].bytes < ranked[lo].bytes) {
-          (void)try_promote_batch({ranked[i].obj_id});
+    // If base state alone overflows VRAM (ultra-long context), demote global KV (in Exact mode) or kv_draft
+    // (in Indexed mode at 1M+ ctx) to GPU-accessible pinned host_read rather than OOMing.
+    if (!unlimited_vram && !check_fit(wp, nullptr)) {
+      if (!use_indexed && !exact_global_kv_by_visit.empty()) {
+        for (auto it = exact_global_kv_by_visit.rbegin(); it != exact_global_kv_by_visit.rend(); ++it) {
+          for (int id : it->second) {
+            wp.keep[size_t(id)] = Keep::host_read;
+            locs[size_t(id)] = ObjectLocation::host_read;
+          }
+          cand.any_kv_demoted = true;
+          if (check_fit(wp, nullptr)) break;
+        }
+      } else if (use_indexed && !draft_ids.empty()) {
+        for (auto it = draft_ids.rbegin(); it != draft_ids.rend(); ++it) {
+          wp.keep[size_t(*it)] = Keep::host_read;
+          locs[size_t(*it)] = ObjectLocation::host_read;
+          cand.any_draft_demoted = true;
+          if (check_fit(wp, nullptr)) break;
         }
       }
     }
 
-    // Tier 3: embed weights if VRAM still has headroom.
-    for (int id : embed_ids) (void)try_promote_batch({id});
-  }
+    // Priority order for 2D steady decode placement (tall-narrow first):
+    //   Tier 0: dense_weights across ALL layers (height axis: whole-layer offload cannot be hidden in fast decode)
+    //   Tier 1: head_weights (executed every round)
+    //   Tier 2: expert_group leaves (width axis: balanced round-robin across layers, looped layers weighted by visit count)
+    //   Tier 3: embed_weights (small 1-row lookup per decode round, cheap over PCIe host_read if VRAM is tight)
+    //   Tier 4 (Indexed only): promote global kv_exact back to resident if ALL weights fit and VRAM still has room
+    std::vector<int> dense_ids, head_ids, embed_ids;
+    std::map<int, std::vector<int>> layer_expert_groups;
+    for (const ResourceObject& o : m.objects) {
+      if (o.bytes == 0) continue;
+      if (o.kind == ObjectKind::dense_weights) dense_ids.push_back(o.id);
+      else if (o.kind == ObjectKind::head_weights) head_ids.push_back(o.id);
+      else if (o.kind == ObjectKind::embed_weights) embed_ids.push_back(o.id);
+      else if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
+        layer_expert_groups[o.owner.index].push_back(o.id);
+      }
+    }
+    for (auto& [p, vec] : layer_expert_groups) {
+      std::sort(vec.begin(), vec.end(), [&](int a, int b) {
+        if (m.objects[size_t(a)].expert_first != m.objects[size_t(b)].expert_first)
+          return m.objects[size_t(a)].expert_first < m.objects[size_t(b)].expert_first;
+        return a < b;
+      });
+    }
+    std::sort(dense_ids.begin(), dense_ids.end(), [&](int a, int b) {
+      const int va = phys_visit_count[m.objects[size_t(a)].owner.index];
+      const int vb = phys_visit_count[m.objects[size_t(b)].owner.index];
+      if (va != vb) return va > vb;
+      return a < b;
+    });
 
-  // Decide cold expert execution mode: CPU host_compute vs GPU PCIe host_read.
-  const bool prefer_cpu_cold =
-      req.work.allow_host_compute && req.speeds &&
-      (req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
-       (req.speeds->host_read_bytes_per_ms <= 0.0 ||
-        req.speeds->cpu_cold_bytes_per_ms >= req.speeds->host_read_bytes_per_ms * 0.65));
-  for (const ResourceObject& o : m.objects) {
-    const size_t id = size_t(o.id);
-    if (o.kind == ObjectKind::expert_group && wp.keep[id] != Keep::resident) {
-      if (prefer_cpu_cold) {
-        locs[id] = ObjectLocation::host_compute;
-        // Walk still records host_read backing so host slab stays allocated, while object_locations signals CPU execution.
+    if (unlimited_vram) {
+      for (const ResourceObject& o : m.objects) {
+        if (is_weight_kind(o.kind)) {
+          wp.keep[size_t(o.id)] = Keep::resident;
+          locs[size_t(o.id)] = ObjectLocation::resident;
+        }
+      }
+      if (use_indexed) {
+        for (const auto& [v, ids] : indexed_global_kv_by_visit) {
+          for (int id : ids) {
+            wp.keep[size_t(id)] = Keep::resident;
+            locs[size_t(id)] = ObjectLocation::resident;
+          }
+        }
+      }
+    } else {
+      auto try_promote_batch = [&](const std::vector<int>& ids) -> bool {
+        if (ids.empty()) return true;
+        WalkPlan trial = wp;
+        for (int id : ids) trial.keep[size_t(id)] = Keep::resident;
+        if (check_fit(trial, nullptr)) {
+          wp = std::move(trial);
+          for (int id : ids) locs[size_t(id)] = ObjectLocation::resident;
+          return true;
+        }
+        return false;
+      };
+
+      bool all_weights_resident = true;
+      if (!try_promote_batch(dense_ids)) {
+        all_weights_resident = false;
+        for (int id : dense_ids) (void)try_promote_batch({id});
+      }
+      for (int id : head_ids) {
+        if (!try_promote_batch({id})) all_weights_resident = false;
+      }
+
+      std::vector<int> all_experts;
+      for (const auto& [p, vec] : layer_expert_groups)
+        all_experts.insert(all_experts.end(), vec.begin(), vec.end());
+      if (!try_promote_batch(all_experts) && !all_experts.empty()) {
+        all_weights_resident = false;
+        struct RankedExpertGroup {
+          int obj_id = -1;
+          int phys_layer = -1;
+          int expert_first = 0;
+          int visits = 1;
+          uint64_t bytes = 1;
+          int64_t density_bucket = 0;
+        };
+        std::vector<RankedExpertGroup> ranked;
+        ranked.reserve(all_experts.size());
+        for (int id : all_experts) {
+          const ResourceObject& o = m.objects[size_t(id)];
+          const int p = o.owner.index;
+          const int v = std::max(1, phys_visit_count[p]);
+          const uint64_t bytes = std::max<uint64_t>(o.bytes, 1);
+          const double visits_per_gib = double(v) * double(1ull << 30) / double(bytes);
+          const int64_t bucket = int64_t(std::llround(visits_per_gib * 4.0));
+          ranked.push_back({id, p, int(o.expert_first), v, bytes, bucket});
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const RankedExpertGroup& a, const RankedExpertGroup& b) {
+          if (a.density_bucket != b.density_bucket) return a.density_bucket > b.density_bucket;
+          if (a.expert_first != b.expert_first) return a.expert_first < b.expert_first;
+          if (a.visits != b.visits) return a.visits > b.visits;
+          if (a.phys_layer != b.phys_layer) return a.phys_layer < b.phys_layer;
+          return a.obj_id < b.obj_id;
+        });
+        size_t lo = 0, hi = ranked.size();
+        while (lo < hi) {
+          const size_t mid = lo + (hi - lo + 1) / 2;
+          WalkPlan trial = wp;
+          for (size_t i = 0; i < mid; ++i) trial.keep[size_t(ranked[i].obj_id)] = Keep::resident;
+          if (check_fit(trial, nullptr)) lo = mid;
+          else hi = mid - 1;
+        }
+        for (size_t i = 0; i < lo; ++i) {
+          wp.keep[size_t(ranked[i].obj_id)] = Keep::resident;
+          locs[size_t(ranked[i].obj_id)] = ObjectLocation::resident;
+        }
+        for (size_t i = lo; i < ranked.size(); ++i) {
+          if (ranked[i].bytes < ranked[lo].bytes) {
+            (void)try_promote_batch({ranked[i].obj_id});
+          }
+        }
+      }
+
+      for (int id : embed_ids) {
+        if (!try_promote_batch({id})) all_weights_resident = false;
+      }
+
+      // Tier 4: on large-VRAM GPUs where ALL model weights already fit, keep global kv_exact resident too (0 PCIe refine).
+      if (use_indexed && all_weights_resident && !cand.any_draft_demoted) {
+        for (const auto& [v, ids] : indexed_global_kv_by_visit) {
+          (void)try_promote_batch(ids);
+        }
+      }
+    }
+
+    // Decide cold expert execution mode: CPU host_compute vs GPU PCIe host_read.
+    const bool prefer_cpu_cold =
+        req.work.allow_host_compute && req.speeds &&
+        (req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
+         (req.speeds->host_read_bytes_per_ms <= 0.0 ||
+          req.speeds->cpu_cold_bytes_per_ms >= req.speeds->host_read_bytes_per_ms * 0.65));
+    for (const ResourceObject& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind == ObjectKind::expert_group && wp.keep[id] != Keep::resident) {
+        locs[id] = prefer_cpu_cold ? ObjectLocation::host_compute : ObjectLocation::host_read;
+      }
+    }
+
+    WalkResult wr = walk(m, wp, wopt);
+    if (!wr.valid) {
+      cand.plan.error = wr.error ? wr.error : "UnifiedPlanner::solve_steady_layout: decode walk invalid";
+      return cand;
+    }
+
+    cand.plan.ok = true;
+    cand.plan.is_steady_home = true;
+    cand.plan.kv_indexed = use_indexed;
+    cand.plan.phase = 1;
+    cand.plan.shape = {dec_rows, ManifestOrder::pass_by_pass, 0, dec_rows};
+    cand.plan.walk_plan = wp;
+    cand.plan.walk_result = wr;
+    cand.plan.object_locations = locs;
+    cand.plan.layers = summarize_layers(m, wp, locs);
+    populate_key_sets(m, wp, &cand.plan);
+    cand.plan.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
+    cand.plan.layout_hash =
+        compute_plan_layout_hash(m, wp, cand.plan.shape, cand.plan.phase, req.state.active_classes_mask, use_indexed);
+
+    // Price steady decode round latency accurately (separating GPU HBM, PCIe host_read, and CPU host_compute).
+    if (req.speeds && req.speeds->valid()) {
+      double step_sum = 0.0;
+      for (size_t s = 0; s < m.steps.size(); ++s) {
+        StepWorkEstimate w = req.estimate_step_work ? req.estimate_step_work(m, int(s), dec_rows, active_ctx)
+                                                    : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        uint64_t cpu_cold_bytes = 0;
+        uint64_t pcie_weight_bytes = 0;
+        uint64_t pcie_kv_bytes = 0;
+        for (const auto& u : m.steps[s].uses) {
+          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
+          if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
+          const uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          const ObjectKind kind = m.objects[size_t(u.object)].kind;
+          if (locs[size_t(u.object)] == ObjectLocation::host_compute) {
+            cpu_cold_bytes += b;
+          } else if (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft) {
+            pcie_kv_bytes += b;
+          } else {
+            pcie_weight_bytes += b;
+          }
+        }
+        w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
+        w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_bytes));
+        if (cpu_cold_bytes > 0) w.cold_weight_bytes += double(cpu_cold_bytes);
+        step_sum += req.speeds->price_step_compute_ms(w, dec_rows);
+        step_sum += req.speeds->price_host_read_ms(pcie_weight_bytes + pcie_kv_bytes);
+      }
+      if (use_indexed && cand.global_indexed_visits > 0) {
+        // Two-stage Strata scan + pair selection + refine launch/sync overhead per global attention visit.
+        const double per_visit_ms = std::max(0.05, req.speeds->gpu_launch_overhead_ms * 4.0);
+        step_sum += double(cand.global_indexed_visits) * per_visit_ms;
+      }
+      cand.plan.exec_ms = step_sum;
+      cand.plan.total_cost_ms = step_sum;
+    }
+    return cand;
+  };
+
+  const bool force_exact = req.work.force_kv_indexed.has_value() && !*req.work.force_kv_indexed;
+  const bool force_indexed = req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
+  const bool can_indexed = req.work.kv_draft && !force_exact;
+
+  SteadyCandidate winner;
+  if (force_indexed) {
+    winner = solve_candidate(/*use_indexed=*/true);
+    if (!winner.plan.ok) winner = solve_candidate(/*use_indexed=*/false);
+  } else {
+    SteadyCandidate exact = solve_candidate(/*use_indexed=*/false);
+    const bool eval_indexed =
+        can_indexed && (!exact.plan.ok || exact.any_kv_demoted || active_ctx >= 4096 || req.state.active_kv_indexed);
+    if (!eval_indexed) {
+      winner = std::move(exact);
+    } else {
+      SteadyCandidate indexed = solve_candidate(/*use_indexed=*/true);
+      if (!exact.plan.ok && indexed.plan.ok) {
+        winner = std::move(indexed);
+      } else if (!indexed.plan.ok) {
+        winner = std::move(exact);
+      } else if (exact.any_kv_demoted && !indexed.any_draft_demoted) {
+        // Exact spilled full KV onto host_read while Indexed keeps 2-bit kv_draft resident on GPU.
+        winner = std::move(indexed);
+      } else if (req.speeds && req.speeds->valid() && exact.plan.exec_ms > 0.0 && indexed.plan.exec_ms > 0.0) {
+        bool pick_indexed = false;
+        if (req.state.active_kv_indexed) {
+          // Hysteresis: stay Indexed unless Exact beats it by >5% or context shrank below 4K without spilling KV.
+          pick_indexed = (active_ctx >= 4096 || exact.any_kv_demoted) &&
+                         !(exact.plan.exec_ms < indexed.plan.exec_ms * 0.95);
+        } else {
+          // Hysteresis: switch Exact -> Indexed when Indexed beats Exact by >10%.
+          pick_indexed = (indexed.plan.exec_ms < exact.plan.exec_ms * 0.90);
+        }
+        winner = pick_indexed ? std::move(indexed) : std::move(exact);
       } else {
-        locs[id] = ObjectLocation::host_read;
+        winner = std::move(exact);
       }
     }
   }
 
-  WalkResult wr = walk(m, wp, wopt);
-  if (!wr.valid) {
-    out.error = wr.error ? wr.error : "UnifiedPlanner::solve_steady_layout: decode walk invalid";
-    return out;
-  }
-
-  out.ok = true;
-  out.is_steady_home = true;
-  out.phase = 1;
-  out.shape = {dec_rows, ManifestOrder::pass_by_pass, 0, dec_rows};
-  out.walk_plan = wp;
-  out.walk_result = wr;
-  out.object_locations = locs;
-  out.layers = summarize_layers(m, wp, locs);
-  populate_key_sets(m, wp, &out);
-  out.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
-  out.layout_hash = compute_plan_layout_hash(m, wp, out.shape, out.phase, req.state.active_classes_mask);
-
-  // Price steady decode round latency.
-  if (req.speeds && req.speeds->valid()) {
-    double step_sum = 0.0;
-    for (size_t s = 0; s < m.steps.size(); ++s) {
-      const StepWorkEstimate w = req.estimate_step_work ? req.estimate_step_work(m, int(s), dec_rows, eff_ctx)
-                                                        : estimate_manifest_step_work(m, int(s), eff_ctx, nullptr);
-      step_sum += req.speeds->price_step_compute_ms(w, dec_rows);
-      step_sum += req.speeds->price_host_read_ms(wr.steps[s].host_read_bytes);
-    }
-    out.exec_ms = step_sum;
-    out.total_cost_ms = step_sum;
-  }
-
-  home_cache_[ckey] = out;
-  return out;
+  if (!winner.plan.ok) return winner.plan;
+  home_cache_[ckey] = winner.plan;
+  return winner.plan;
 }
 
 UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
@@ -523,8 +700,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     // Round #1 right after a wide pass (e.g. 32K prefill -> decode): transition delta P_32k -> R_home.
     r_home.cache_hit = false;
     if (req.speeds) {
-      const ManifestRequest dec_req =
-          make_manifest_request(req, rows, /*is_decode=*/true, ManifestOrder::pass_by_pass, 0, rows, post_ctx);
+      const ManifestRequest dec_req = make_manifest_request(req, rows, /*is_decode=*/true, ManifestOrder::pass_by_pass,
+                                                            0, rows, post_ctx, r_home.kv_indexed);
       const ResourceManifest dm = req.build_manifest(dec_req);
       r_home.move_in_ms = estimate_transition_ms(req.state.current_layers, r_home.layers, dm, *req.speeds);
       r_home.total_cost_ms = r_home.move_in_ms + r_home.exec_ms;
@@ -676,6 +853,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
           }
         } else if (o.kind == ObjectKind::graph) {
           swp.keep[id] = Keep::resident;
+        } else if (o.kind == ObjectKind::kv_draft) {
+          swp.keep[id] = Keep::lent;
         } else {
           swp.keep[id] = Keep::streamed;
         }
@@ -740,28 +919,32 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
 
   const int max_sub = req.state.max_prefill_rows > 0 ? req.state.max_prefill_rows : 16384;
   // Scale the lower bound of candidate sub-batch widths with prompt length so 32K/128K prompts evaluate
-  // realistic wide shapes (4K..16K sub-batches, <= 10 candidates) instead of 3,000-step 512-row manifests.
-  const int scaled_min = rows >= 16384 ? 4096 : rows >= 4096 ? 2048 : std::max(1, req.state.min_shape_rows);
+  // realistic wide shapes (4K..32K sub-batches) instead of 1500+ step narrow manifests; fall back to a narrower
+  // floor automatically if no wide shape fits VRAM/RAM budgets.
+  const int scaled_min = (rows >= 65536 && max_sub >= 8192) ? 8192
+                         : rows >= 16384                    ? 4096
+                         : rows >= 4096                     ? 2048
+                                                            : std::max(1, req.state.min_shape_rows);
   const int min_sh = std::min(rows, std::max(scaled_min, req.state.min_shape_rows));
-  std::vector<HandPlanShape> cands = req.candidate_shapes;
-  if (cands.empty()) {
-    if (rows <= min_sh) {
-      cands.push_back({rows, ManifestOrder::pass_by_pass, 0, rows});
+  auto build_cands = [&](int floor_rows) {
+    std::vector<HandPlanShape> cs;
+    if (rows <= floor_rows) {
+      cs.push_back({rows, ManifestOrder::pass_by_pass, 0, rows});
     } else {
-      cands = default_candidate_shapes(rows, min_sh, max_sub);
+      cs = default_candidate_shapes(rows, floor_rows, max_sub);
       // Drop redundant lbl shapes where sub_rows >= pass_rows (identical to pass_by_pass of the same pass_rows).
-      cands.erase(std::remove_if(cands.begin(), cands.end(),
-                                 [](const HandPlanShape& sh) {
-                                   const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
-                                   return sh.order == ManifestOrder::layer_by_layer &&
-                                          (sh.sub_rows <= 0 || sh.sub_rows >= pr);
-                                 }),
-                  cands.end());
+      cs.erase(std::remove_if(cs.begin(), cs.end(),
+                              [](const HandPlanShape& sh) {
+                                const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+                                return sh.order == ManifestOrder::layer_by_layer &&
+                                       (sh.sub_rows <= 0 || sh.sub_rows >= pr);
+                              }),
+               cs.end());
     }
-  }
-  if (cands.empty()) {
-    cands.push_back({rows, ManifestOrder::pass_by_pass, 0, std::min(rows, max_sub)});
-  }
+    if (cs.empty()) cs.push_back({rows, ManifestOrder::pass_by_pass, 0, std::min(rows, max_sub)});
+    return cs;
+  };
+  std::vector<HandPlanShape> cands = req.candidate_shapes.empty() ? build_cands(min_sh) : req.candidate_shapes;
 
   ResidencySolverInput sin;
   sin.shape.rows = rows;
@@ -835,6 +1018,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   }
 
   ResidencySolverResult solved = solve_prefill_residency(sin);
+  if (!solved.ok && req.candidate_shapes.empty() && min_sh > std::max(1, req.state.min_shape_rows)) {
+    const int fb_min = std::max(1, std::min(min_sh / 2, std::max(req.state.min_shape_rows, 2048)));
+    sin.min_shape_rows = fb_min;
+    sin.candidate_shapes = build_cands(fb_min);
+    solved = solve_prefill_residency(sin);
+  }
   if (!solved.ok) {
     if (stay_home_cand.ok) {
       store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes);

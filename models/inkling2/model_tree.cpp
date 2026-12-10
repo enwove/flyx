@@ -497,6 +497,8 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     if (kv.is_global()) {
       KvCache draft_kv = kv;
       draft_kv.is_draft_2bit = true;
+      draft_kv.rebuildable_from_kv = true;
+      draft_kv.indexer_bits = 2;
       attn.states.push_back({"kv_draft", draft_kv, ObjectKind::kv_draft, true, 0});
     }
     const int channels = 2 * ls.n_kv * ls.head_dim + 2 * H;
@@ -1089,6 +1091,8 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     if (req.kv_draft && uv.kv_spec.is_global()) {
       KvCache dk = uv.kv_spec;
       dk.is_draft_2bit = true;
+      dk.rebuildable_from_kv = true;
+      dk.indexer_bits = 2;
       kv_draft_specs[size_t(v)] = dk;
       kv_draft_obj[size_t(v)] =
           add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v}, dk.capacity_bytes(req), 1, true, 0,
@@ -1292,9 +1296,10 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
       ctx.slice = s;
       ctx.rows = co.rows[size_t(s)];
       ctx.slice_row_begin = begin_of(s);
-      ctx.pos_end =
-          prefill ? req.pos_begin + int64_t(c) * chunk_rows_all + ctx.slice_row_begin + ctx.rows : req.context;
-      ctx.pos_begin = ctx.pos_end - ctx.rows;
+      ctx.pos_end = prefill
+                        ? (req.pos_begin + int64_t(c) * chunk_rows_all + ctx.slice_row_begin + ctx.rows)
+                        : (req.pos_begin > 0 ? std::min<int64_t>(req.context, req.pos_begin + ctx.rows) : req.context);
+      ctx.pos_begin = std::max<int64_t>(ctx.pos_end - ctx.rows, 0);
       ctx.visit = v;
       ctx.pass = pass;
       ctx.is_last_slice = (s + 1 == S);
@@ -1315,6 +1320,10 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
     };
     auto add_kv_and_sc_uses = [&](ResourceStep& st, int v, const StepContext& ctx) {
       const UnfoldedVisit& uv = visits[size_t(v)];
+      const bool visit_indexed =
+          !prefill && req.kv_indexed && uv.kv_spec.is_global() && kv_draft_obj[size_t(v)] >= 0;
+      const double sparse_ratio =
+          visit_indexed ? kv_draft_specs[size_t(v)].sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1)) : 1.0;
       {  // One use per plane segment per plane object: data at [slot*prow), scales (FP8) after all slots.
         const uint64_t rb = uv.kv_spec.row_bytes(req);
         const bool fp8 = uv.kv_spec.uses_fp8(req);
@@ -1331,13 +1340,22 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
               if (plane == 1 && srow == 0) continue;
               const uint64_t row = plane == 0 ? prow : srow;
               const uint64_t base = plane == 0 ? 0 : scale_base;
-              st.uses.push_back({object, 0, uint64_t(len) * row,
-                                 sp.has_write ? Access::read_write : Access::read, uint64_t(w_len) * row, 0,
+              const uint64_t use_bytes = uint64_t(len) * row;
+              const uint64_t w_bytes = uint64_t(w_len) * row;
+              const uint64_t sparse_in_place =
+                  visit_indexed ? std::max<uint64_t>(std::max<uint64_t>(row, w_bytes),
+                                                     uint64_t(std::ceil(double(use_bytes) * sparse_ratio)))
+                                : 0;
+              st.uses.push_back({object, 0, use_bytes,
+                                 sp.has_write ? Access::read_write : Access::read, w_bytes, sparse_in_place,
                                  base + uint64_t(slot_begin) * row, base + uint64_t(w_begin) * row});
             }
         }
       }
-      if (kv_draft_obj[size_t(v)] >= 0) {
+      // Emit kv_draft uses ONLY when active (indexed decode) OR when the indexer is not rebuildable from kv_exact
+      // (e.g. hidden-projected QSA indexers that must be flushed to host during prefill). Rebuildable indexers
+      // (Strata 2-bit) stay 0-byte empty during Exact mode and prefill, then materialize lazily from kv_exact.
+      if (kv_draft_obj[size_t(v)] >= 0 && (visit_indexed || !kv_draft_specs[size_t(v)].rebuildable_from_kv)) {
         for (const ValidSpan& sp : kv_draft_specs[size_t(v)].valid_spans(req, ctx)) {
           st.uses.push_back({kv_draft_obj[size_t(v)], sp.slice, sp.bytes,
                              sp.has_write ? Access::read_write : Access::read, sp.write_bytes, 0, sp.offset,

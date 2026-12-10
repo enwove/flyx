@@ -311,6 +311,8 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
         expert_in_place_bytes += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
         break;
       case interfaces::ObjectKind::kv_exact:
+        kv_bytes += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+        break;
       case interfaces::ObjectKind::kv_draft:
         kv_bytes += u.bytes;
         break;

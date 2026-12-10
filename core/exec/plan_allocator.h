@@ -69,6 +69,7 @@ class PlanAllocator {
 
   // Current active state tracked by the allocator (fed back into UnifiedPlanner's RuntimeStateSnapshot).
   int active_phase() const { return active_phase_; }
+  bool active_kv_indexed() const { return active_kv_indexed_; }
   uint64_t active_layout_hash() const { return active_layout_hash_; }
   const std::vector<plan::LayerResidency2D>& active_layers() const { return active_layers_; }
   const std::unordered_set<uint64_t>& session_pinned_keys() const { return session_pinned_keys_; }
@@ -84,6 +85,7 @@ class PlanAllocator {
     const flyx_bmodel* bm = nullptr;
     uint64_t layout_hash = 0;
     int phase = 0;
+    bool kv_indexed = false;
     int rows = 0;
     int pass_rows = 0;
     int sub_rows = 0;
@@ -108,6 +110,7 @@ class PlanAllocator {
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
   const flyx_bmodel* active_bm_ = nullptr;
   int active_phase_ = -1;
+  bool active_kv_indexed_ = false;
   uint64_t active_layout_hash_ = 0;
   int active_rows_ = 0;
   int64_t active_pos_begin_ = -1;

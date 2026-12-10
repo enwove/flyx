@@ -84,9 +84,21 @@ ResourceManifest build_synthetic_moe_manifest(const ManifestRequest& req, int n_
     }
   }
   int kv_id[5] = {};
-  const uint64_t kv_bytes = std::max<uint64_t>(uint64_t(ctx) * 1024ull, 1ull << 20);
+  int kv_draft_id[5] = {-1, -1, -1, -1, -1};
+  const uint64_t kv_bytes = std::max<uint64_t>(uint64_t(ctx) * 4096ull, 1ull << 20);
+  const uint64_t draft_bytes = std::max<uint64_t>(uint64_t(ctx) * 1024ull, 1ull << 20);
+  const int64_t active_ctx =
+      (req.phase == ManifestPhase::decode && req.pos_begin > 0) ? std::min<int64_t>(ctx, req.pos_begin + rows) : ctx;
+  const uint64_t active_kv_bytes = std::max<uint64_t>(uint64_t(active_ctx) * 4096ull, 4096ull);
+  const uint64_t active_draft_bytes = std::max<uint64_t>(uint64_t(active_ctx) * 1024ull, 1024ull);
+  const double sparse_ratio = op_sizing::kv_indexer_sparse_read_ratio(active_ctx, 2);
   for (int v = 0; v < 5; ++v) {
     kv_id[v] = add_obj("V" + std::to_string(v) + ".kv", ObjectKind::kv_exact, {OwnerKind::visit, v}, kv_bytes);
+    // Global attention visits (0, 2, 4) declare a rebuildable 2-bit kv_draft indexer; visits (1, 3) are SWA.
+    if (req.kv_draft && (v % 2 == 0)) {
+      kv_draft_id[v] =
+          add_obj("V" + std::to_string(v) + ".kv_draft", ObjectKind::kv_draft, {OwnerKind::visit, v}, draft_bytes);
+    }
   }
 
   // Embed step (produces all row slices)
@@ -123,9 +135,16 @@ ResourceManifest build_synthetic_moe_manifest(const ManifestRequest& req, int n_
       s.workspace_carry_bytes = uint64_t(c_rows) * 8192ull;
       s.uses.push_back(StepUse{row_id, c, cb, Access::read_write, cb, 0, off, off});
       s.uses.push_back(StepUse{dense_id[p], 0, m.objects[size_t(dense_id[p])].bytes, Access::read, 0, 0});
-      s.uses.push_back(StepUse{kv_id[v], 0, m.objects[size_t(kv_id[v])].bytes,
-                               req.pos_begin > 0 ? Access::read_write : Access::write,
-                               uint64_t(c_rows) * 1024ull, 0});
+      const bool visit_indexed = (req.phase == ManifestPhase::decode) && req.kv_indexed && kv_draft_id[v] >= 0;
+      const uint64_t kv_use_b = (req.phase == ManifestPhase::decode) ? active_kv_bytes : m.objects[size_t(kv_id[v])].bytes;
+      const uint64_t sparse_in_place =
+          visit_indexed ? std::max<uint64_t>(4096ull, uint64_t(std::ceil(double(kv_use_b) * sparse_ratio))) : 0ull;
+      s.uses.push_back(StepUse{kv_id[v], 0, kv_use_b, req.pos_begin > 0 ? Access::read_write : Access::write,
+                               uint64_t(c_rows) * 4096ull, sparse_in_place});
+      if (visit_indexed) {
+        s.uses.push_back(StepUse{kv_draft_id[v], 0, active_draft_bytes, Access::read_write,
+                                 uint64_t(c_rows) * 1024ull, 0});
+      }
       for (int eid : exp_ids[p]) {
         const uint64_t ob = m.objects[size_t(eid)].bytes;
         const uint64_t rip = std::min<uint64_t>(ob, uint64_t(c_rows) * (4ull << 20));
@@ -427,6 +446,112 @@ void test_feedback_queue_bounded_and_ewma() {
   CHECK(sp.online_samples == 4);
 }
 
+void test_kv_indexer_auto_switch_and_hysteresis() {
+  HardwareSpeeds speeds = make_test_speeds();
+  UnifiedPlanner planner;
+
+  auto make_req = [&](int64_t active_ctx, int64_t max_ctx, uint64_t dev_bytes, bool active_indexed,
+                      std::optional<bool> force_indexed = std::nullopt) {
+    PlanRequest req;
+    req.speeds = &speeds;
+    req.state.budgets = {dev_bytes, 32ull << 30, 64ull << 30};
+    req.state.active_kv_indexed = active_indexed;
+    req.work.rows = 1;
+    req.work.pos_begin = active_ctx > 0 ? active_ctx - 1 : 0;
+    req.work.max_ctx = max_ctx;
+    req.work.is_decode_round = true;
+    req.work.kv_draft = true;
+    req.work.force_kv_indexed = force_indexed;
+    req.work.allow_host_compute = false;
+    req.build_manifest = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
+    return req;
+  };
+
+  auto make_dec_mr = [](int64_t pos_begin, int64_t context, bool kv_indexed) {
+    ManifestRequest mr;
+    mr.phase = ManifestPhase::decode;
+    mr.rows = 1;
+    mr.pos_begin = pos_begin;
+    mr.context = context;
+    mr.kv_draft = true;
+    mr.kv_indexed = kv_indexed;
+    return mr;
+  };
+
+  // 1) Short context (2K) under large --ctx 131072 where Exact fits VRAM: stays Exact, kv_draft stays 0-byte empty!
+  {
+    const auto req = make_req(/*active_ctx=*/2048, /*max_ctx=*/131072, /*dev_bytes=*/3200ull << 20, false);
+    const UnifiedPlan p = planner.solve_steady_layout(req, 2048);
+    CHECK(p.ok);
+    CHECK(!p.kv_indexed);
+    const ResourceManifest m = req.build_manifest(make_dec_mr(2047, 131072, false));
+    for (const auto& o : m.objects) {
+      if (o.kind == ObjectKind::kv_draft) {
+        CHECK(p.walk_plan.keep[size_t(o.id)] == Keep::lent);
+      }
+    }
+    for (const auto& st : m.steps) {
+      for (const auto& u : st.uses) {
+        CHECK(m.objects[size_t(u.object)].kind != ObjectKind::kv_draft);
+      }
+    }
+  }
+
+  // 2) Long context (128K) under tight VRAM where demoting global kv_exact to host_read frees VRAM for GPU experts:
+  //    Auto switches to Indexed (kv_draft resident, global kv_exact host_read, strictly more GPU experts than Exact!).
+  {
+    const uint64_t tight_vram = 2800ull << 20;
+    const auto req_auto = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
+    const auto req_exact = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, false);
+    const UnifiedPlan p_auto = planner.solve_steady_layout(req_auto, 131072);
+    const UnifiedPlan p_exact = planner.solve_steady_layout(req_exact, 131072);
+    CHECK(p_auto.ok && p_exact.ok);
+    CHECK(p_auto.kv_indexed);
+    CHECK(!p_exact.kv_indexed);
+    CHECK(p_auto.exec_ms < p_exact.exec_ms);
+
+    int exp_auto = 0, exp_exact = 0;
+    for (size_t i = 1; i + 1 < p_auto.layers.size(); ++i) exp_auto += p_auto.layers[i].resident_experts;
+    for (size_t i = 1; i + 1 < p_exact.layers.size(); ++i) exp_exact += p_exact.layers[i].resident_experts;
+    CHECK(exp_auto > exp_exact);  // demoting global kv_exact freed VRAM for extra 2D resident GPU experts!
+
+    // Verify global kv_exact visits (0, 2, 4) are host_read while SWA visits (1, 3) & kv_draft (0, 2, 4) are resident!
+    const ResourceManifest dm = req_auto.build_manifest(make_dec_mr(131071, 131072, true));
+    for (const auto& o : dm.objects) {
+      if (o.kind == ObjectKind::kv_draft) {
+        CHECK(p_auto.walk_plan.keep[size_t(o.id)] == Keep::resident);
+      } else if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit) {
+        if (o.owner.index % 2 == 0) CHECK(p_auto.walk_plan.keep[size_t(o.id)] == Keep::host_read);
+        else CHECK(p_auto.walk_plan.keep[size_t(o.id)] == Keep::resident);
+      }
+    }
+  }
+
+  // 3) Forced --kv-method strata honors Indexed even at short context (512).
+  {
+    const auto req = make_req(/*active_ctx=*/512, /*max_ctx=*/32768, /*dev_bytes=*/2800ull << 20, false, true);
+    const UnifiedPlan p = planner.solve_steady_layout(req, 512);
+    CHECK(p.ok);
+    CHECK(p.kv_indexed);
+  }
+
+  // 4) Extreme VRAM limit where even kv_draft overflows VRAM (1M+ ctx): demotes kv_draft to host_read without OOM!
+  {
+    const auto req = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false, true);
+    const UnifiedPlan p = planner.solve_steady_layout(req, 524288);
+    CHECK(p.ok);
+    CHECK(p.kv_indexed);
+    const ResourceManifest dm = req.build_manifest(make_dec_mr(524287, 524288, true));
+    bool any_draft_host_read = false;
+    for (const auto& o : dm.objects) {
+      if (o.kind == ObjectKind::kv_draft && p.walk_plan.keep[size_t(o.id)] == Keep::host_read) {
+        any_draft_host_read = true;
+      }
+    }
+    CHECK(any_draft_host_read);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -434,6 +559,7 @@ int main() {
   test_2d_steady_home_prioritizes_high_density_layers();
   test_unified_loop_prefill_to_steady_decode_no_horizon();
   test_feedback_queue_bounded_and_ewma();
+  test_kv_indexer_auto_switch_and_hysteresis();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

@@ -196,7 +196,8 @@ struct ManifestRequest {
   uint64_t session_id = 0;  // 0: primary/default session; >0: session id stamped onto ObjectScope::session objects
   int round_rows = 0;       // decode: rows of one round (width + 1)
   bool speculation = false; // a drafter takes part (feature taps exist; the drafter is a step)
-  bool kv_draft = false;    // the 2-bit draft of the K/V is kept (strata)
+  bool kv_draft = false;    // session may declare a KV indexer (e.g. Strata 2-bit draft) on global layers
+  bool kv_indexed = false;  // this pass/round actively runs indexed sparse attention (reads kv_draft + sparse kv_exact)
   bool kv_fp8 = true;       // global layers' exact K/V in FP8
   int expert_group = 8;     // experts a residency group holds
   int graph_kernel_nodes = 0;  // kernel nodes of one round graph (0: unknown, the graph's own bytes only)

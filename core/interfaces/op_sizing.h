@@ -13,6 +13,7 @@
 #include <cstdint>
 
 #include "flyx/backend_abi.h"
+#include "flyx/kv_storage.h"
 
 namespace flyx::interfaces::op_sizing {
 
@@ -303,12 +304,84 @@ inline uint64_t kv_exact_row_bytes(int n_kv, int head_dim, bool fp8) {
              : (2ull * kvd * sizeof(uint16_t));
 }
 
-// 2-bit strata draft K/V bytes for one position: 2-bit codes + 16-bit scale & offset per 16 values.
+// Exact Strata 2..4-bit tile sizing (mirrors StrataLayout & strata_positions in backends/cuda/kernels/kernels.cuh:972-1030).
+inline int strata_words(int head_dim, int bits) {
+  if (head_dim <= 0 || bits < 2 || bits > 4) return 0;
+  const int cph = 16 / bits;
+  const int kown = head_dim / 8 / cph;
+  const int kleft = head_dim / 8 - kown * cph;
+  const int kgpw = kleft ? cph / kleft : 1;
+  const int ksh = kleft ? (4 + kgpw - 1) / kgpw : 0;
+  const int kwords = 4 * kown + ksh;
+  const int vown = head_dim / 16 / cph;
+  const int vleft = head_dim / 16 - vown * cph;
+  const int vgpw = vleft ? cph / vleft : 1;
+  const int vsh = vleft ? (8 + vgpw - 1) / vgpw : 0;
+  const int vwords = 8 * vown + vsh;
+  return kwords > vwords ? kwords : vwords;
+}
+
+inline int64_t strata_positions(int64_t cap) {
+  if (cap <= 0) return 0;
+  return (cap + 31) / 32 * 32;
+}
+
+inline int64_t strata_span(int64_t pos) {
+  if (pos <= 0) return 0;
+  return (pos + 15) / 16 * 16;
+}
+
+// Exact packed byte layout of one visit's ObjectKind::kv_draft object:
+//   [kq: q_span][vq: q_span][kqs: grid_span][vqs: grid_span], each sub-plane 256-byte aligned.
+struct KvDraftLayout {
+  int words = 0;
+  int64_t q_positions = 0;
+  uint64_t q_bytes = 0;
+  uint64_t q_span = 0;
+  uint64_t grid_bytes = 0;
+  uint64_t grid_span = 0;
+  uint64_t kq_off = 0;
+  uint64_t vq_off = 0;
+  uint64_t kqs_off = 0;
+  uint64_t vqs_off = 0;
+  uint64_t total_bytes = 0;
+};
+
+inline KvDraftLayout kv_draft_layout(int64_t cap, int n_kv, int head_dim, int bits = 2) {
+  KvDraftLayout out;
+  if (cap <= 0 || n_kv <= 0 || head_dim <= 0) return out;
+  out.words = strata_words(head_dim, bits);
+  out.q_positions = strata_positions(cap);
+  out.q_bytes = uint64_t(out.q_positions) * uint64_t(n_kv) * uint64_t(out.words) * sizeof(uint32_t);
+  out.q_span = align_up(out.q_bytes, kBufferAlignBytes);
+  out.grid_bytes = uint64_t(cap) * uint64_t(n_kv) * sizeof(uint32_t);  // __half2 = 4 B per (pos, kv_head)
+  out.grid_span = align_up(out.grid_bytes, kBufferAlignBytes);
+  out.kq_off = 0;
+  out.vq_off = out.q_span;
+  out.kqs_off = 2 * out.q_span;
+  out.vqs_off = 2 * out.q_span + out.grid_span;
+  out.total_bytes = 2 * out.q_span + 2 * out.grid_span;
+  return out;
+}
+
+// Expected fraction of global exact K/V positions read during sparse indexed decode (mirrors StrataSel).
+inline double kv_indexer_sparse_read_ratio(int64_t ctx, int bits = 2, int denom = 0,
+                                           int least = flyx::kv_storage::kStrataLeast,
+                                           int most = flyx::kv_storage::kStrataMost) {
+  if (ctx <= 0) return 1.0;
+  const int eff_denom = denom > 0 ? denom : flyx::kv_storage::strata_default_denom(bits);
+  const int total = int(std::min<int64_t>(ctx, INT32_MAX));
+  const int pairs = std::max(total / 2 + (total & 1), 1);
+  const int selected = flyx::kv_storage::strata_groups(total, eff_denom, least, /*recent_pairs=*/0, most);
+  return std::clamp(double(selected) / double(pairs), 0.0, 1.0);
+}
+
+// 2-bit strata draft K/V bytes for one position (approximate per-row helper).
 inline uint64_t kv_draft_2bit_row_bytes(int n_kv, int head_dim) {
   if (n_kv <= 0 || head_dim <= 0) return 0;
-  const uint64_t kvd = uint64_t(n_kv) * uint64_t(head_dim);
-  const uint64_t codes = (2ull * kvd * 2ull) / 8ull;
-  const uint64_t grids = (2ull * kvd / 16ull) * 4ull;
+  const uint64_t words = uint64_t(strata_words(head_dim, 2));
+  const uint64_t codes = 2ull * uint64_t(n_kv) * words * sizeof(uint32_t);
+  const uint64_t grids = 2ull * uint64_t(n_kv) * sizeof(uint32_t);
   return codes + grids;
 }
 

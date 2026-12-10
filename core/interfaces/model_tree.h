@@ -123,9 +123,22 @@ class KvCache {
   // both global and sliding-window: backends/cuda/loader/bind.cpp:132,3727,3743). Set false for caches whose
   // kernel requires binary16 (FLYX_BLOCK_ATTN sliding-window layers at bind.cpp:574,1992 and drafter caches).
   bool allow_fp8 = true;
-  bool is_draft_2bit = false;  // true: 2-bit strata draft copy (kv_draft); false: exact K/V (kv_exact)
+  bool is_draft_2bit = false;  // true: KV indexer state (e.g. 2-bit strata draft kv_draft); false: exact K/V (kv_exact)
+  // True when this KV indexer can be reconstructed on demand from kv_exact (e.g. Strata 2-bit FWHT+quant), so it may
+  // stay completely unallocated (0 bytes VRAM/Host) while Exact mode is active; false for hidden-projected indexers
+  // (e.g. QSA Lightning Indexer) that must be written to host during prefill even when GPU-empty.
+  bool rebuildable_from_kv = true;
+  int indexer_bits = 2;  // quantization width for Strata-family indexers (2..4)
 
   bool is_global() const { return window <= 0; }
+
+  double sparse_read_ratio(int64_t ctx) const {
+    return op_sizing::kv_indexer_sparse_read_ratio(ctx, indexer_bits);
+  }
+
+  op_sizing::KvDraftLayout draft_layout(const ManifestRequest& req) const {
+    return op_sizing::kv_draft_layout(total_slots(req), n_kv, head_dim, indexer_bits);
+  }
 
   int64_t context_cap(const ManifestRequest& req) const {
     return std::max<int64_t>(req.context, 1) + std::max(2 * FLYX_MAX_ROWS, req.round_rows);
@@ -159,18 +172,46 @@ class KvCache {
   }
 
   uint64_t capacity_bytes(const ManifestRequest& req) const {
+    if (is_draft_2bit) return draft_layout(req).total_bytes;
     return uint64_t(std::max<int64_t>(total_slots(req), 0)) * row_bytes(req);
   }
 
   // Exact non-overlapping physical slot spans touched by `step` ([read_lo, pos_end) read, [pos_begin, pos_end) written),
   // honoring sink, ring_pad, and KvRef::slot_of wrapping without double-counting when the step spans >= ring period.
   std::vector<ValidSpan> valid_spans(const ManifestRequest& req, const StepContext& step) const {
-    const uint64_t rb = row_bytes(req);
     const int64_t slots = total_slots(req);
-    if (rb == 0 || slots <= 0 || step.pos_end <= 0) return {};
+    if (slots <= 0 || step.pos_end <= 0) return {};
 
     const int64_t pos_begin = std::max<int64_t>(0, step.pos_begin);
     const int64_t pos_end = std::max<int64_t>(pos_begin, step.pos_end);
+
+    if (is_draft_2bit) {
+      const op_sizing::KvDraftLayout dl = draft_layout(req);
+      if (dl.total_bytes == 0) return {};
+      const int64_t seen = std::min<int64_t>(pos_end, slots);
+      const int64_t q_end = std::min<int64_t>(op_sizing::strata_span(seen), dl.q_positions);
+      const int64_t q_wb = std::min<int64_t>((pos_begin / 16) * 16, q_end);
+      const uint64_t q_row = uint64_t(std::max(n_kv, 0)) * uint64_t(dl.words) * sizeof(uint32_t);
+      const uint64_t g_row = uint64_t(std::max(n_kv, 0)) * sizeof(uint32_t);
+      const int64_t w_begin = std::min<int64_t>(pos_begin, seen);
+      const bool has_w = seen > w_begin;
+      std::vector<ValidSpan> out;
+      out.reserve(4);
+      const uint64_t q_read_b = uint64_t(q_end) * q_row;
+      const uint64_t q_write_off = uint64_t(q_wb) * q_row;
+      const uint64_t q_write_b = uint64_t(std::max<int64_t>(0, q_end - q_wb)) * q_row;
+      out.push_back({0, dl.kq_off, q_read_b, has_w, dl.kq_off + q_write_off, q_write_b});
+      out.push_back({0, dl.vq_off, q_read_b, has_w, dl.vq_off + q_write_off, q_write_b});
+      const uint64_t g_read_b = uint64_t(seen) * g_row;
+      const uint64_t g_write_off = uint64_t(w_begin) * g_row;
+      const uint64_t g_write_b = uint64_t(std::max<int64_t>(0, seen - w_begin)) * g_row;
+      out.push_back({0, dl.kqs_off, g_read_b, has_w, dl.kqs_off + g_write_off, g_write_b});
+      out.push_back({0, dl.vqs_off, g_read_b, has_w, dl.vqs_off + g_write_off, g_write_b});
+      return out;
+    }
+
+    const uint64_t rb = row_bytes(req);
+    if (rb == 0) return {};
     const int64_t read_lo = (!is_draft_2bit && window > 0) ? std::max<int64_t>(0, pos_begin - window + 1) : 0;
 
     if (!is_ring(req)) {

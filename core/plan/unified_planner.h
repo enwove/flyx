@@ -43,7 +43,8 @@ struct WorkBatch {
   int round_width = 0;             // drafts verified in this round (0 for plain 1-token decode or wide pass)
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
   bool kv_fp8 = true;
-  bool kv_draft = false;           // 2-bit strata draft KV active
+  bool kv_draft = false;           // model/session supports KV indexer (e.g. 2-bit Strata draft KV)
+  std::optional<bool> force_kv_indexed;  // nullopt = auto planner choice; false = force exact; true = force indexed
   bool speculation = false;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs
   int expert_group_size = 8;       // configurable leaf unit G (e.g. 8 or 16 experts/group)
@@ -56,6 +57,7 @@ struct RuntimeStateSnapshot {
   PrefillBudgets budgets;
   uint64_t active_layout_hash = 0;
   int active_phase = -1;  // 0 = streamed/prefill, 1 = steady/decode, -1 = none
+  bool active_kv_indexed = false;  // current active decode KV indexing mode (used for switch hysteresis)
   std::vector<LayerResidency2D> current_layers;
   uint32_t active_classes_mask = ~0u;
   std::optional<VmmCostModel> vmm_cost;
@@ -75,6 +77,7 @@ struct UnifiedPlan {
   std::string error;
   bool is_steady_home = false;
   bool cache_hit = false;
+  bool kv_indexed = false;  // true when steady decode uses KV indexer (e.g. 2-bit Strata) + sparse global KV refine
   uint64_t layout_hash = 0;
   int phase = 0;  // 0 = streamed/wide pass, 1 = steady/decode
   HandPlanShape shape;
@@ -112,9 +115,10 @@ struct PlanRequest {
   std::string model_name;
 };
 
-// Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask for fast cache lookup.
+// Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.
 uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, const WalkPlan& wp,
-                                  const HandPlanShape& shape, int phase, uint32_t active_classes_mask);
+                                  const HandPlanShape& shape, int phase, uint32_t active_classes_mask,
+                                  bool kv_indexed = false);
 
 class UnifiedPlanner {
  public:
@@ -140,6 +144,7 @@ class UnifiedPlanner {
  private:
   struct HomeCacheKey {
     int64_t ctx_bucket = 0;
+    int64_t max_ctx = 0;
     uint64_t device_budget = 0;
     uint64_t pinned_budget = 0;
     uint64_t ram_budget = 0;
@@ -148,8 +153,11 @@ class UnifiedPlanner {
     uint64_t session_id = 0;
     bool kv_fp8 = true;
     bool kv_draft = false;
+    uint8_t force_kv_indexed_mode = 0;  // 0 = auto, 1 = exact, 2 = indexed
+    bool prev_kv_indexed = false;
     bool speculation = false;
     bool allow_host_compute = false;
+    int round_width = 0;
     int expert_group_size = 8;
     bool operator==(const HomeCacheKey&) const = default;
   };

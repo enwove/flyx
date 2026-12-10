@@ -46,6 +46,7 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work) {
     state = ctx_.snapshot_state(work);
   }
   state.active_phase = ctx_.allocator->active_phase();
+  state.active_kv_indexed = ctx_.allocator->active_kv_indexed();
   state.active_layout_hash = ctx_.allocator->active_layout_hash();
   state.current_layers = ctx_.allocator->active_layers();
   state.host_tiers_fixed = ctx_.allocator->host_tiers_fixed();

@@ -23,6 +23,7 @@ size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noex
   h = mix64(h, reinterpret_cast<uintptr_t>(k.bm));
   h = mix64(h, k.layout_hash);
   h = mix64(h, uint64_t(k.phase));
+  h = mix64(h, uint64_t(k.kv_indexed ? 1 : 0));
   h = mix64(h, uint64_t(k.rows));
   h = mix64(h, uint64_t(k.pass_rows));
   h = mix64(h, uint64_t(k.sub_rows));
@@ -39,6 +40,7 @@ void PlanAllocator::clear() {
   cache_.clear();
   active_bm_ = nullptr;
   active_phase_ = -1;
+  active_kv_indexed_ = false;
   active_layout_hash_ = 0;
   active_rows_ = 0;
   active_pos_begin_ = -1;
@@ -106,6 +108,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   ckey.bm = req.bmodel;
   ckey.layout_hash = p.layout_hash;
   ckey.phase = p.phase;
+  ckey.kv_indexed = (p.phase == 1) && p.kv_indexed;
   ckey.rows = p.phase == 1 ? 1 : pass_rows;
   ckey.pass_rows = ckey.rows;
   ckey.sub_rows = p.phase == 1 ? 0 : sub_rows;
@@ -146,6 +149,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                                          ckey.pass_rows);
       mr.pos_begin = ckey.pos_begin;
       mr.context = ctx;
+      mr.kv_indexed = ckey.kv_indexed;
     } else {
       mr.phase = p.phase == 1 ? interfaces::ManifestPhase::decode : interfaces::ManifestPhase::prefill;
       mr.order = static_cast<interfaces::ManifestOrder>(ckey.order);
@@ -159,6 +163,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       mr.speculation = req.work.speculation;
       mr.kv_fp8 = req.work.kv_fp8;
       mr.kv_draft = req.work.kv_draft;
+      mr.kv_indexed = ckey.kv_indexed;
       mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
     }
 
@@ -183,6 +188,8 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         const size_t id = size_t(o.id);
         if (p.resident_keys.count(k)) wp.keep[id] = plan::Keep::resident;
         else if (p.host_read_keys.count(k)) wp.keep[id] = plan::Keep::host_read;
+        else if (o.kind == interfaces::ObjectKind::kv_draft && !ckey.kv_indexed)
+          wp.keep[id] = plan::Keep::lent;
         else if (o.kind == interfaces::ObjectKind::row_result || o.kind == interfaces::ObjectKind::staging ||
                  o.kind == interfaces::ObjectKind::feature_tap)
           wp.keep[id] = (p.phase == 1) ? plan::Keep::lent : plan::Keep::streamed;
@@ -291,6 +298,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   if (!req.seed_only) {
     active_bm_ = req.bmodel;
     active_phase_ = p.phase;
+    active_kv_indexed_ = (p.phase == 1) ? p.kv_indexed : active_kv_indexed_;
     active_layout_hash_ = p.layout_hash;
     active_rows_ = ckey.rows;
     active_pos_begin_ = ckey.pos_begin;

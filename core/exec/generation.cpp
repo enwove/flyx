@@ -11,6 +11,7 @@
 #include "nlohmann/json.hpp"
 
 #include "core/grammar/grammar.h"
+#include "core/interfaces/options.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/plan/memory_table.h"
@@ -24,6 +25,41 @@ namespace {
 int output_limit(const Engine& engine, const GenerateRequest& request) {
   const int limit = request.max_new_tokens > 0 ? request.max_new_tokens : engine.default_max_new_tokens();
   return limit > 0 ? limit : engine.options().max_ctx;
+}
+
+int64_t unified_ctx_bucket(int64_t ctx) {
+  return ctx <= 4096 ? 4096 : ((ctx + 4095) / 4096) * 4096;
+}
+
+void fill_kv_indexer_policy(const EngineOptions& opt, bool* kv_draft_out,
+                            std::optional<bool>* force_kv_indexed_out) {
+  interfaces::KvMethodSpec spec;
+  if (!interfaces::parse_kv_method(opt.kv_method, &spec, nullptr) ||
+      spec.kind == interfaces::KvMethodKind::kExact || opt.draft_trees) {
+    *kv_draft_out = false;
+    *force_kv_indexed_out = false;
+  } else if (spec.kind == interfaces::KvMethodKind::kStrata ||
+             !interfaces::backend_opt_get_switch(opt.backend_options).empty()) {
+    *kv_draft_out = true;
+    *force_kv_indexed_out = true;
+  } else {
+    *kv_draft_out = true;
+    *force_kv_indexed_out = std::nullopt;
+  }
+}
+
+// Representative speculative verify draft width for steady R_home planning: reflects the real multi-row cold-expert
+// touch rate when a drafter is active without oscillating per adaptive round.
+int unified_decode_round_width(const Engine& e) {
+  if (std::string(e.drafter()) == "none" || e.model().drafters() == 0) return 0;
+  if (e.options().width > 0) return e.options().width;
+  int max_w = 0;
+  const auto& ws = e.widths();
+  const auto& ds = e.round_drafters();
+  for (size_t i = 0; i < ws.size() && i < ds.size(); ++i) {
+    if (ds[i] >= 0 && ws[i] > max_w) max_w = ws[i];
+  }
+  return std::min(max_w, 4);
 }
 }
 
@@ -389,7 +425,8 @@ bool Generation::admit(bool wait) {
     sb.pos_begin = reused;
     sb.context_cap = e_->options().max_ctx;
     sb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-    sb.kv_draft = (e_->options().kv_method != "exact");
+    std::optional<bool> unused_force_idx;
+    fill_kv_indexer_policy(e_->options(), &sb.kv_draft, &unused_force_idx);
     sb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
     sb.expert_group_size = 8;
     unified_loop_.bind(e_->make_unified_loop_context(), sb);
@@ -399,6 +436,9 @@ bool Generation::admit(bool wait) {
     unified_prefill_pass_idx_ = 0;
     unified_prefill_handle_ = nullptr;
     unified_prefill_timing_pending_ = false;
+    unified_decode_ctx_bucket_ = -1;
+    unified_decode_bucket_pos_ = 0;
+    unified_replan_due_ = false;
   }
   shadow_begin(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
@@ -1586,15 +1626,17 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
     if (unified_active_) {
       // Unified loop stage 1-3 for decode/speculative round:
       // Steady rounds #2..#N hit UnifiedPlanner + PlanAllocator fast-path cache in microseconds (0 moves, 0 VMM).
+      // Bucket-crossing replans are drained cleanly in Generation::round() when in_flight_ == 0.
       plan::WorkBatch dec_work;
       dec_work.rows = 1 + std::max(0, round.width);
-      dec_work.pos_begin = static_cast<int64_t>(s_->tokens().size());
+      dec_work.pos_begin =
+          unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
       dec_work.max_ctx = e_->options().max_ctx;
       dec_work.session_id = 0;
-      dec_work.round_width = std::max(0, round.width);
+      dec_work.round_width = unified_decode_round_width(*e_);
       dec_work.is_decode_round = true;
       dec_work.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-      dec_work.kv_draft = (e_->options().kv_method != "exact");
+      fill_kv_indexer_policy(e_->options(), &dec_work.kv_draft, &dec_work.force_kv_indexed);
       dec_work.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
       dec_work.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
       const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
@@ -1643,7 +1685,7 @@ long Generation::ran_as(const RoundChoice& was, const flyx_round_result& r) cons
 }
 
 bool Generation::round_ready() const {
-  return in_rounds() && !stage_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
+  return in_rounds() && !stage_due_ && !unified_replan_due_ && int64_t(emitted_) + in_flight_ < max_new_ &&
          in_flight_ < (every_ ? 1 : s_->rounds().in_flight_limit());
 }
 
@@ -1690,6 +1732,10 @@ bool Generation::round(bool wait, bool* busy) {
                           req_.media_spans.empty() ? nullptr : &req_.media_spans);
     next_disk_stage_ = s_->disk_cache() ? (int64_t(pos) / kAnchorTokens + 1) * kAnchorTokens : 0;
     stage_due_ = false;
+  }
+  if (unified_active_ && unified_replan_due_ && !in_flight_) {
+    std::string dec_err;
+    if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
   // Rounds in flight (two, FLYX_MAX_IN_FLIGHT): the device runs round k + 1 while the host handles round k.
   bool launched = false;
@@ -1845,6 +1891,12 @@ bool Generation::round(bool wait, bool* busy) {
   if (bad >= 0) return choose_again(r, bad);
   if (!deliver(r) || r.stopped) launching_ = false;
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
+  if (unified_active_ && launching_) {
+    const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
+    if (unified_decode_ctx_bucket_ > 0 && unified_ctx_bucket(live_pos) != unified_decode_ctx_bucket_) {
+      unified_replan_due_ = true;
+    }
+  }
   return true;
 }
 
@@ -1915,21 +1967,40 @@ bool Generation::finish_up() {
 
 bool Generation::unified_ensure_decode_home(std::string* err) {
   if (!unified_active_) return true;
+  const int64_t live_pos =
+      std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   plan::WorkBatch dec_work;
   dec_work.rows = 1;
-  dec_work.pos_begin = pos_;
+  dec_work.pos_begin = live_pos;
   dec_work.max_ctx = e_->options().max_ctx;
   dec_work.session_id = 0;
-  dec_work.round_width = 0;
+  dec_work.round_width = unified_decode_round_width(*e_);
   dec_work.is_decode_round = true;
   dec_work.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-  dec_work.kv_draft = (e_->options().kv_method != "exact");
+  fill_kv_indexer_policy(e_->options(), &dec_work.kv_draft, &dec_work.force_kv_indexed);
   dec_work.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
   dec_work.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
   const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
     return false;
+  }
+  unified_decode_bucket_pos_ = live_pos;
+  unified_decode_ctx_bucket_ = unified_ctx_bucket(live_pos);
+  unified_replan_due_ = false;
+  if (e_->options().verbose && !prep.allocated.already_active) {
+    int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0;
+    for (size_t li = 1; li + 1 < prep.plan.layers.size(); ++li) {
+      ++n_layers;
+      if (prep.plan.layers[li].dense_on_device) ++dense_gpu;
+      min_exp = std::min(min_exp, prep.plan.layers[li].resident_experts);
+      max_exp = std::max(max_exp, prep.plan.layers[li].resident_experts);
+    }
+    if (min_exp == INT32_MAX) min_exp = 0;
+    log::info("flyx: unified decode R_home (pos=%lld, kv=%s): %d/%d dense, experts/layer %d..%d, held=%.1f MiB, "
+              "alloc=%.1f ms",
+              (long long)live_pos, prep.plan.kv_indexed ? "strata" : "exact", dense_gpu, n_layers, min_exp, max_exp,
+              double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.allocate_ms);
   }
   return true;
 }
@@ -1945,10 +2016,10 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
     wb.pos_begin = pos_;
     wb.max_ctx = e_->options().max_ctx;
     wb.session_id = 0;
-    wb.round_width = 0;
+    wb.round_width = unified_decode_round_width(*e_);
     wb.is_decode_round = false;
     wb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-    wb.kv_draft = (e_->options().kv_method != "exact");
+    fill_kv_indexer_policy(e_->options(), &wb.kv_draft, &wb.force_kv_indexed);
     wb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
     wb.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
     return wb;

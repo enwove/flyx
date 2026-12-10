@@ -13911,7 +13911,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
   const int max_prefill = std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows());
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
   const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = (opt_.kv_method != "exact");
+  const bool kv_draft = (opt_.kv_method != "exact" && !opt_.draft_trees);
 
   interfaces::ManifestRequest primary_req;
   primary_req.phase = interfaces::ManifestPhase::prefill;
@@ -14030,7 +14030,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const int max_prefill = std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows());
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
   const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = (opt_.kv_method != "exact");
+  const bool kv_draft = (opt_.kv_method != "exact" && !opt_.draft_trees);
 
   interfaces::ManifestRequest primary_req;
   primary_req.phase = interfaces::ManifestPhase::prefill;
@@ -14447,8 +14447,33 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     load_dec_work.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
     load_dec_work.is_decode_round = true;
     load_dec_work.kv_fp8 = kv_fp8;
-    load_dec_work.kv_draft = kv_draft;
+    {
+      interfaces::KvMethodSpec kv_spec;
+      if (!interfaces::parse_kv_method(opt_.kv_method, &kv_spec, nullptr) ||
+          kv_spec.kind == interfaces::KvMethodKind::kExact || opt_.draft_trees) {
+        load_dec_work.kv_draft = false;
+        load_dec_work.force_kv_indexed = false;
+      } else if (kv_spec.kind == interfaces::KvMethodKind::kStrata ||
+                 !interfaces::backend_opt_get_switch(opt_.backend_options).empty()) {
+        load_dec_work.kv_draft = true;
+        load_dec_work.force_kv_indexed = true;
+      } else {
+        load_dec_work.kv_draft = true;
+        load_dec_work.force_kv_indexed = std::nullopt;
+      }
+    }
     load_dec_work.speculation = spec;
+    if (spec) {
+      if (opt_.width > 0) {
+        load_dec_work.round_width = opt_.width;
+      } else {
+        int max_w = 0;
+        for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i) {
+          if (plans_.drafters[i] >= 0 && plans_.widths[i] > max_w) max_w = plans_.widths[i];
+        }
+        load_dec_work.round_width = std::min(max_w, 4);
+      }
+    }
     load_dec_work.allow_host_compute = (opt_.backend_options.find("expert_hybrid=0") == std::string::npos);
     const exec::LoopContext lctx = make_unified_loop_context();
     plan::PlanRequest hreq;
@@ -14458,7 +14483,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.work = load_dec_work;
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return model_->resource_manifest(mr); };
     hreq.model_name = model_file().arch();
-    load_r_home = unified_planner_.solve_steady_layout(hreq, load_dec_work.max_ctx);
+    // At load time (before any prompt arrives), active_ctx = 1 while max_ctx = opt_.max_ctx:
+    // stays Exact with 0-byte kv_draft unless --kv-method strata or global KV overflows VRAM.
+    load_r_home = unified_planner_.solve_steady_layout(hreq, /*post_ctx=*/1);
     if (load_r_home.ok) {
       if (default_resource_layers_.empty() && !load_r_home.layers.empty()) {
         default_resource_layers_.reserve(load_r_home.layers.size());
@@ -14479,8 +14506,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         max_exp = std::max(max_exp, load_r_home.layers[li].resident_experts);
       }
       if (min_exp == INT32_MAX) min_exp = 0;
-      log::info("flyx: unified R_home solved from walk: %d/%d dense on GPU, experts/layer %d..%d, held peak %.1f MiB",
-                dense_gpu, n_layers, min_exp, max_exp, double(load_r_home.held_peak_bytes) / double(1ull << 20));
+      log::info("flyx: unified R_home solved from walk (kv=%s): %d/%d dense on GPU, experts/layer %d..%d, held peak %.1f MiB",
+                load_r_home.kv_indexed ? "strata" : "exact", dense_gpu, n_layers, min_exp, max_exp,
+                double(load_r_home.held_peak_bytes) / double(1ull << 20));
     }
   }
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
@@ -14721,8 +14749,9 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
          o.owner.kind == interfaces::OwnerKind::visit) ||
         o.kind == interfaces::ObjectKind::drafter_weights) {
       wp.keep[size_t(o.id)] = plan::Keep::resident;
-    } else if (o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::recurrent_state ||
-               o.kind == interfaces::ObjectKind::row_result || o.kind == interfaces::ObjectKind::feature_tap) {
+    } else if (o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
+               o.kind == interfaces::ObjectKind::recurrent_state || o.kind == interfaces::ObjectKind::row_result ||
+               o.kind == interfaces::ObjectKind::feature_tap) {
       // Non-visit K/V (e.g. drafter K/V), decode row results, and decode feature taps live in fixed-address
       // sequence buffers for captured CUDA graphs, never streamed through the prefill streaming arena.
       wp.keep[size_t(o.id)] = plan::Keep::lent;
@@ -15239,7 +15268,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
   }
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
   const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = (opt_.kv_method != "exact");
+  const bool kv_draft = (opt_.kv_method != "exact" && !opt_.draft_trees);
   const int64_t eff_ctx = std::max<int64_t>({ctx_len, opt_.max_ctx, rows});
   const plan::PassDtypes dtypes = step4_runtime_dtypes_;
 
@@ -15404,7 +15433,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
                o.owner.kind == interfaces::OwnerKind::visit) ||
               o.kind == interfaces::ObjectKind::drafter_weights) {
             dec_wp.keep[size_t(o.id)] = plan::Keep::resident;
-          } else if (o.kind == interfaces::ObjectKind::kv_exact ||
+          } else if (o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
                      o.kind == interfaces::ObjectKind::recurrent_state ||
                      o.kind == interfaces::ObjectKind::row_result ||
                      o.kind == interfaces::ObjectKind::feature_tap) {
