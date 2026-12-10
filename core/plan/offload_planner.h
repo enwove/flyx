@@ -30,14 +30,16 @@ void trace_optimal_prefill_loans(const PlanPrices& base, const PlanFacts& facts,
                                 int64_t device_room, const WorkKey& key, const SplitInput& split,
                                 SessionKvState session_kv, PickScratch& scratch);
 
+struct OffloadPlannerOptions {
+  bool plain_mode = true;          // Step 3 Plain seam first; false uses compiled PlanPrices
+  bool compile_hot_decode = true;  // Compile hot decode profiles when plain_mode is true
+  bool collect_trace = true;
+  bool operator==(const OffloadPlannerOptions&) const = default;
+};
+
 class OffloadPlanner {
  public:
-  struct Options {
-    bool plain_mode = true;          // Step 3 Plain seam first; false uses compiled PlanPrices
-    bool compile_hot_decode = true;  // Compile hot decode profiles when plain_mode is true
-    bool collect_trace = true;
-    bool operator==(const Options&) const = default;
-  };
+  using Options = OffloadPlannerOptions;
 
   static const char* implementation_name();
 
