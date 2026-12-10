@@ -1052,6 +1052,72 @@ void test_vision_room(const std::string& dir) {
   check(rc != 0 && why.find("send the request again") != std::string::npos && talk.history_text().empty(),
         "a held image encoded at other tokens fails its request and drops the session's history (" + why + ")");
   g_vroom.room = INT32_MAX;
+
+  // The same through a chat template (render_request): a generic Jinja one places its images by their placeholder
+  // tokens and its history text is not the next turn's, yet the session's images are held all the same.  Text edited
+  // before them: the state does not hold them in that prompt, so they are encoded.
+  auto jinja_opt = convo_opt;
+  jinja_opt.chat_template =
+      "{% for m in messages %}{{ m.role }}: {% if m.content is string %}{{ m.content }}{% else %}"
+      "{% for c in m.content %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+      "{% else %}{{ c.text }}{% endif %}{% endfor %}{% endif %}<|im_end|>{% endfor %}"
+      "{% if add_generation_prompt %}assistant: {% endif %}";
+  Engine chat;
+  load_or_throw(chat, model_path, jinja_opt, "vision room mock load (a chat template)");
+  auto user = [](const std::string& text, std::vector<uint8_t> biases) {
+    ChatMessage m;
+    m.role = "user";
+    m.parts.push_back(ContentPart::make_text(text));
+    for (uint8_t b : biases) m.parts.push_back(ContentPart::make_image(make_test_ppm(64, 64, b)));
+    return m;
+  };
+  auto ask = [&](Session& s, const std::vector<ChatMessage>& msgs, PreparedRequest* p, std::vector<int32_t>* reply) {
+    Request rq;
+    rq.messages = msgs;
+    rq.gen = make_text_req({}, 6, false);
+    RenderedChat rc;
+    std::string why;
+    require(render_request(chat.chat(), chat.tokenizer(), rq, &rc, &why) &&
+                prepare_request(chat, s, rq, rc, p, &why),
+            "a chat request: " + why);
+    *reply = run_generate(chat, s, p->gen);
+  };
+  auto fresh_chat = [&](const std::vector<ChatMessage>& msgs) {
+    Session s(&chat);
+    std::string why;
+    require(s.init(&why), why);
+    PreparedRequest p;
+    std::vector<int32_t> reply;
+    ask(s, msgs, &p, &reply);
+    return reply;
+  };
+  Session talked(&chat);
+  require(talked.init(&err), err);
+  std::vector<ChatMessage> msgs = {user("look at these", {11, 22})};
+  PreparedRequest p;
+  std::vector<int32_t> reply;
+  ask(talked, msgs, &p, &reply);
+  ChatMessage said;
+  said.role = "assistant";
+  said.content = chat.tokenizer().decode(reply);
+  msgs.push_back(said);
+  msgs.push_back(user("and this one?", {33}));
+  const auto want_chat = fresh_chat(msgs);
+  chat.drop_encoded_images_for_test();
+  g_vroom.encodes = 0;
+  ask(talked, msgs, &p, &reply);
+  check(p.gen.held_images.size() == 2 && g_vroom.encodes == 1 && reply == want_chat,
+        "a chat template's next turn encodes its new image alone, the vision cache evicted, and replies as a fresh "
+        "session (" + std::to_string(g_vroom.encodes) + " encodes, " + std::to_string(p.gen.held_images.size()) +
+            " held)");
+  msgs.front().parts.front().text = "look at these again";
+  const auto want_edited = fresh_chat(msgs);
+  chat.drop_encoded_images_for_test();
+  g_vroom.encodes = 0;
+  ask(talked, msgs, &p, &reply);
+  check(p.gen.held_images.empty() && g_vroom.encodes == 3 && reply == want_edited,
+        "text edited before the images: none held, all three encoded, the reply a fresh session's (" +
+            std::to_string(g_vroom.encodes) + " encodes)");
 }
 
 void test_vision(const std::string& dir, const std::string& backend, bool fused) {

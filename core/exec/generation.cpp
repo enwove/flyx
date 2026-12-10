@@ -398,13 +398,23 @@ bool Generation::encode_held(int from) {
       for (int32_t off : ms.embed_offsets) rows.push_back(ms.token_pos + off);
     }
   }
+  // Merged with the rows the request has by position (an image the request encoded can sit between held ones).
   const bool first_time = held_from_ == SIZE_MAX;
   const auto& was_rows = first_time ? req_.prompt_embed_rows : held_rows_;
   const auto& was_embeds = first_time ? req_.prompt_embeds : held_embeds_;
-  rows.insert(rows.end(), was_rows.begin(), was_rows.end());
-  embeds.insert(embeds.end(), was_embeds.begin(), was_embeds.end());
-  held_rows_ = std::move(rows);
-  held_embeds_ = std::move(embeds);
+  const size_t hidden = size_t(e_->model().desc().hidden);
+  std::vector<int32_t> all_rows;
+  std::vector<float> all_embeds;
+  all_rows.reserve(rows.size() + was_rows.size());
+  all_embeds.reserve(embeds.size() + was_embeds.size());
+  for (size_t a = 0, b = 0; a < rows.size() || b < was_rows.size();) {
+    const bool take_new = b == was_rows.size() || (a < rows.size() && rows[a] < was_rows[b]);
+    const float* src = take_new ? embeds.data() + a * hidden : was_embeds.data() + b * hidden;
+    all_rows.push_back(take_new ? rows[a++] : was_rows[b++]);
+    all_embeds.insert(all_embeds.end(), src, src + hidden);
+  }
+  held_rows_ = std::move(all_rows);
+  held_embeds_ = std::move(all_embeds);
   held_from_ = first;
   return true;
 }

@@ -110,8 +110,8 @@ struct GenerateRequest {
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major
   std::vector<int32_t> prompt_embed_rows;    // sorted ascending absolute token indices in `prompt`
-  // The prompt's leading images the session's state held as it was prepared (prepare_request): their spans are in
-  // media_spans, their rows not in prompt_embeds; a prefill that reaches one encodes it (Generation).
+  // The prompt's images the session's state held as it was prepared (prepare_request): their spans are in media_spans,
+  // their rows not in prompt_embeds; a prefill that reaches one encodes it (Generation).
   struct HeldImage {
     size_t span = 0;  // its index in media_spans
     std::shared_ptr<const interfaces::ImageInput> image;
@@ -246,8 +246,9 @@ class Generation {
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;
-  // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows go before the
-  // request's in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session holds it.
+  // The held images (GenerateRequest::held_images) a prefill from `from` reaches, encoded: their rows with the
+  // request's, by position, in held_rows_ and held_embeds_.  false (failed) where one does not encode as the session
+  // holds it.
   bool encode_held(int from);
   bool round(bool wait, bool* busy);
   long ran_as(const RoundChoice& was, const flyx_round_result& r) const;
