@@ -42,6 +42,8 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("run",), "run needs a model"),
                    (("serve", model, "--frobnicate"), "unknown option --frobnicate"),
                    (("serve", model, "--port"), "--port needs a value"),
+                   (("serve", model, "--host", "0.0.0.0:3456"), "(--host 0.0.0.0 --port 3456)"),
+                   (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)"),
                    (("run", model, "--joint-fit", "maybe"), "invalid --joint-fit"),
                    (("serve", model, "--plan-switch", "maybe"), "invalid --plan-switch"),
                    (("run", model, "-p", "hello", "--strict"), "--strict applies to bench")]:

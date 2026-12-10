@@ -158,6 +158,21 @@ void pause_owned_console() {
   std::exit(2);
 }
 
+// --host takes an address alone.  "0.0.0.0:3456" or "[::]:3456" would be looked up as a host name, and its failed
+// listen would read as a port in use, so a port after the address is refused with the flags that say it.  An IPv6
+// address without brackets ("::", "fe80::1") has more than one colon and is taken as it is.
+std::string host_flag(const std::string& v) {
+  const size_t colon = v.rfind(':');
+  if (colon == std::string::npos || colon + 1 == v.size() ||
+      v.find_first_not_of("0123456789", colon + 1) != std::string::npos)
+    return v;
+  const bool bracketed = v.front() == '[' && colon > 0 && v[colon - 1] == ']';
+  if (!bracketed && v.find(':') != colon) return v;
+  const std::string address = bracketed ? v.substr(1, colon - 2) : v.substr(0, colon);
+  bad_usage("--host " + v + ": the address alone, the port with --port (--host " + address + " --port " +
+            v.substr(colon + 1) + ")");
+}
+
 // --kv-disk DIR[:GB]: GB after the last colon when it is a number (a Windows drive's colon is not).
 void kv_disk(const std::string& v, flyx::SchedulerOptions* so) {
   const size_t colon = v.rfind(':');
@@ -215,7 +230,7 @@ ServeArgs parse_args(int argc, char** argv) {
       if (i + 1 >= argc) bad_usage(f + " needs a value");
       return argv[++i];
     };
-    if (f == "--host") a.host = next();
+    if (f == "--host") a.host = host_flag(next());
     else if (f == "--port") {
       a.port = apps::whole_flag("--port", next(), 0, 65535);
       a.port_given = true;
