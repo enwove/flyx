@@ -685,6 +685,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   arena_opt.object_kind_mask = options.stream_arena_kind_mask;
   arena_opt.include_workspace = options.include_workspace_in_arena;
   arena_opt.include_lent = options.include_lent_in_arena;
+  arena_opt.optimize_wb_overlap = false;
+  arena_opt.compute_legacy_vmm = false;
   const StreamArenaPlan arena = plan_stream_arena(m, plan, r, arena_opt);
   if (arena.valid) {
     r.stream_arena_bytes = arena.arena_bytes;

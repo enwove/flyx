@@ -1596,6 +1596,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             };
 
             for (size_t g : cand_classes) {
+              if ((out.walks_evaluated - seed_walk_start) >= kMaxSeedWalks) break;
               res_counts[g] += 1;
               EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
                                                       input, wopt, &out.walks_evaluated);
@@ -1603,6 +1604,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               consider(int(g), -1, std::move(cand));
             }
             for (size_t rr : cand_rows) {
+              if ((out.walks_evaluated - seed_walk_start) >= kMaxSeedWalks) break;
               const int id = row_gap_objs[rr].id;
               hold_flags[size_t(id)] = 1;
               EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
@@ -1622,7 +1624,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               if (rem_after > 0 && cur.timing.exposed_transfer_total_ms > kMsEps) {
                 int step = 1;
                 while (res_counts[size_t(best_g)] < int(classes[size_t(best_g)].object_ids.size()) &&
-                       cur.timing.exposed_transfer_total_ms > kMsEps) {
+                       cur.timing.exposed_transfer_total_ms > kMsEps &&
+                       (out.walks_evaluated - seed_walk_start) < kMaxSeedWalks) {
                   const int try_k =
                       std::min(step, int(classes[size_t(best_g)].object_ids.size()) - res_counts[size_t(best_g)]);
                   res_counts[size_t(best_g)] += try_k;
@@ -1686,6 +1689,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             bool added_any = false;
             const uint64_t prev_held = held_vram_of(cur.wr);
             for (const PackItem& item : items) {
+              if ((out.walks_evaluated - seed_walk_start) >= kMaxSeedWalks) break;
               if (item.is_row) {
                 const int id = row_gap_objs[item.idx].id;
                 hold_flags[size_t(id)] = 1;
@@ -1744,7 +1748,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               }
               int lo = 1, hi = rem - 1;
               EvaluatedPlan best_k = std::move(cand_one);
-              while (lo < hi) {
+              while (lo < hi && (out.walks_evaluated - seed_walk_start) < kMaxSeedWalks) {
                 const int mid = lo + (hi - lo + 1) / 2;
                 EvaluatedPlan cand_mid;
                 if (try_add(mid, &cand_mid)) {

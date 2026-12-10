@@ -58,6 +58,10 @@ struct StreamArenaOptions {
   // Pack Keep::lent prefill lifetimes (e.g. run c's non-evicting row_result slices) into the same pre-mapped
   // transient arena so allocate/release emit zero per-step cuMemMap/cuMemUnmap calls. Set false for decode plans.
   bool include_lent = false;
+  // When false (used by walk() during residency search), skip offset-only write-back anti-overlap refinement and
+  // legacy VMM granule stats that never change arena_bytes or peak_*_bytes.
+  bool optimize_wb_overlap = true;
+  bool compute_legacy_vmm = true;
 };
 
 // One live span of a streamed piece (object, slice, piece_offset, bytes) inside the streaming arena.
