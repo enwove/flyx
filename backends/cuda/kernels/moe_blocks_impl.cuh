@@ -1572,10 +1572,10 @@ constexpr int kQ8FastWarps = 8;
 constexpr int kQ8FastThreads = 32 * kQ8FastWarps;
 
 struct MoeQ8FastSmem {
-  int8_t a[kQ8FastStages][kMmqRows][kQ8FastBK];
-  int8_t b[kQ8FastStages][kQ8FastBN][kQ8FastBK];
-  float da[kQ8FastStages][kMmqRows][2];
-  uint16_t db[kQ8FastStages][kQ8FastBN][2];
+  alignas(16) int8_t a[kQ8FastStages][kMmqRows][kQ8FastBK];
+  alignas(16) int8_t b[kQ8FastStages][kQ8FastBN][kQ8FastBK];
+  alignas(16) float da[kQ8FastStages][kMmqRows][2];
+  alignas(16) uint16_t db[kQ8FastStages][kQ8FastBN][2];
   int pids[kMmqRows];
   int rids[kMmqRows];
 };
@@ -1621,29 +1621,45 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
     *ok = oc < N_work && col < N_exp;
     return size_t(e) * N_exp + min(col, N_exp - 1);
   };
+
+  // Precompute per-thread cp.async addresses once outside the K loop.
+  const int a_chunks = staged * 4;  // <= 256 == kQ8FastThreads
+  const int ar_ld = tid >> 2, ac_ld = tid & 3;
+  const int a_swz_ld = q8_swz(ar_ld, ac_ld);
+  const int a_rid_ld = tid < a_chunks ? sm.rids[ar_ld] : -1;
+  const int8_t* const a_src0 = a_rid_ld >= 0 ? q8_a + size_t(a_rid_ld) * K + 16 * ac_ld : q8_a;
+
+  const int b_swz_ld = q8_swz(ar_ld, ac_ld);  // (64 >> 1) & 3 == 0 so identical across both stripes
+  const uint8_t* b_src0[2];
+  bool b_ok[2];
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const int br = ar_ld + 64 * j;
+    const size_t wr = b_row(br, &b_ok[j]);
+    b_src0[j] = b_ok[j] ? W + wr * K + 16 * ac_ld : W;
+  }
+
+  const int da_rid_ld = tid < staged ? sm.rids[tid] : -1;
+  const float* const da_src0 = da_rid_ld >= 0 ? q8_d + size_t(da_rid_ld) * units : q8_d;
+  bool db_ok = false;
+  const int db_br = tid - 64;
+  const size_t db_wr = (tid >= 64 && tid < 64 + kQ8FastBN) ? b_row(db_br, &db_ok) : 0;
+  const uint16_t* const db_src0 = db_ok ? D + db_wr * units : D;
+
   auto load_stage = [&](int st, int kt) {
-    const int a_chunks = staged * 4;
-    for (int idx = tid; idx < a_chunks; idx += kQ8FastThreads) {
-      const int r = idx >> 2, c = idx & 3, rid = sm.rids[r];
-      const int8_t* src = rid >= 0 ? q8_a + size_t(rid) * K + kt * kQ8FastBK + 16 * c : q8_a;
-      cp_async16(&sm.a[st][r][q8_swz(r, c)], src, rid >= 0);
+    const size_t k_off = size_t(kt) * kQ8FastBK;
+    const size_t u_off = size_t(kt) * 2;
+    if (tid < a_chunks) {
+      cp_async16(&sm.a[st][ar_ld][a_swz_ld], a_rid_ld >= 0 ? a_src0 + k_off : q8_a, a_rid_ld >= 0);
     }
-    for (int idx = tid; idx < kQ8FastBN * 4; idx += kQ8FastThreads) {
-      const int br = idx >> 2, c = idx & 3;
-      bool ok;
-      const size_t wr = b_row(br, &ok);
-      cp_async16(&sm.b[st][br][q8_swz(br, c)], ok ? W + wr * K + kt * kQ8FastBK + 16 * c : W, ok);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+      cp_async16(&sm.b[st][ar_ld + 64 * j][b_swz_ld], b_ok[j] ? b_src0[j] + k_off : W, b_ok[j]);
     }
-    for (int idx = tid; idx < staged + kQ8FastBN; idx += kQ8FastThreads) {
-      if (idx < staged) {
-        const int rid = sm.rids[idx];
-        cp_async8(&sm.da[st][idx][0], rid >= 0 ? q8_d + size_t(rid) * units + 2 * kt : q8_d, rid >= 0);
-      } else {
-        const int br = idx - staged;
-        bool ok;
-        const size_t wr = b_row(br, &ok);
-        cp_async4(&sm.db[st][br][0], ok ? D + wr * units + 2 * kt : D, ok);
-      }
+    if (tid < staged) {
+      cp_async8(&sm.da[st][tid][0], da_rid_ld >= 0 ? da_src0 + u_off : q8_d, da_rid_ld >= 0);
+    } else if (tid >= 64 && tid < 64 + kQ8FastBN) {
+      cp_async4(&sm.db[st][db_br][0], db_ok ? db_src0 + u_off : D, db_ok);
     }
   };
 
@@ -1697,22 +1713,25 @@ __global__ void __launch_bounds__(kQ8FastThreads, 2)
         const int ar = sl * 16 + (lane & 15), ac = 2 * ks + (lane >> 4);
         ldmatrix_x4(af, &sm.a[st][ar][q8_swz(ar, ac)]);
         const float dr[2] = {sm.da[st][sl * 16 + g][ks], sm.da[st][sl * 16 + g + 8][ks]};
+        int c0[4][4];
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) {
-          int c0[4];
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
-          mma_s8_k32_zero(c0, af, bf[ni]);
+          mma_s8_k32_zero(c0[ni], af, bf[ni]);
 #else
-          c0[0] = c0[1] = c0[2] = c0[3] = kMagicBits;
-          mma_s8_k32(c0, af, bf[ni]);
+          c0[ni][0] = c0[ni][1] = c0[ni][2] = c0[ni][3] = kMagicBits;
+          mma_s8_k32(c0[ni], af, bf[ni]);
 #endif
+        }
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
 #pragma unroll
           for (int e4 = 0; e4 < 4; ++e4) {
             const int h = e4 >> 1, c = e4 & 1;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 860
-            const float s0f = __int2float_rn(c0[e4]);
+            const float s0f = __int2float_rn(c0[ni][e4]);
 #else
-            const float s0f = __int_as_float(c0[e4]) - kMagic;
+            const float s0f = __int_as_float(c0[ni][e4]) - kMagic;
 #endif
             acc[mi][ni][e4] = fmaf(s0f, dr[h] * dw[ni][c], acc[mi][ni][e4]);
           }
