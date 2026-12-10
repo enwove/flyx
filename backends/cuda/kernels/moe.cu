@@ -3932,7 +3932,7 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
 
 bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
                              const Launch& L) {
-  if (rows <= FLYX_MAX_ROWS || W_meta.packed() || !W_meta.q || (K % 64 != 0)) return false;
+  if (rows <= 0 || W_meta.packed() || !W_meta.q || (K % 64 != 0)) return false;
   if (moe_nvfp4_vec(L, rows) || moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8) return false;
   if (!sc || !sc->tasks || !sc->n_tasks || !sc->pairs || !sc->down_buf || W_meta.n_experts > sc->max_experts ||
       top_k > sc->max_top_k)

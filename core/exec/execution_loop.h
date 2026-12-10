@@ -44,6 +44,8 @@ struct LoopContext {
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;
   std::function<std::optional<plan::PrefillBudgets>(const plan::HandPlanShape&)> budget_for_shape;
+  // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
+  std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
   const plan::HandPlan* hand_plan_override = nullptr;
   std::string model_name;
 };

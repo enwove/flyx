@@ -52,7 +52,8 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work) {
   state.host_tiers_fixed = ctx_.allocator->host_tiers_fixed();
   state.fixed_host_pageable_keys = ctx_.allocator->host_pageable_keys();
 
-  auto build_manifest = [model = ctx_.model](const interfaces::ManifestRequest& mr) {
+  auto build_manifest = [fn = ctx_.build_manifest, model = ctx_.model](const interfaces::ManifestRequest& mr) {
+    if (fn) return fn(mr);
     return model ? model->resource_manifest(mr) : interfaces::ResourceManifest{};
   };
 
@@ -127,7 +128,8 @@ PreparedStep UnifiedExecutionLoop::prepare_with_plan(const plan::WorkBatch& work
   if (ctx_.snapshot_state) {
     state = ctx_.snapshot_state(work);
   }
-  auto build_manifest = [model = ctx_.model](const interfaces::ManifestRequest& mr) {
+  auto build_manifest = [fn = ctx_.build_manifest, model = ctx_.model](const interfaces::ManifestRequest& mr) {
+    if (fn) return fn(mr);
     return model ? model->resource_manifest(mr) : interfaces::ResourceManifest{};
   };
 

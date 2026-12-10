@@ -3357,14 +3357,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                  f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
     const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
                                  f.paged_dn_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
-    const bool use_grouped_dp4a =
-        !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
-        f.paged_group_experts > 0 && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L) &&
-        moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
-    const bool use_grouped_nvfp4 =
-        !use_grouped_dp4a && !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
-        f.paged_group_experts > 0 && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L) &&
-        moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
+    const bool can_grouped = !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
+                             f.paged_group_experts > 0;
+    const bool gu_dp4a = can_grouped && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L);
+    const bool dn_dp4a = can_grouped && moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
+    const bool gu_nvfp4 = !gu_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L);
+    const bool dn_nvfp4 = !dn_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
+    const bool use_grouped_dp4a = gu_dp4a && dn_dp4a;
+    const bool use_grouped_nvfp4 = gu_nvfp4 && dn_nvfp4;
     if (use_grouped_dp4a) {
       const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                           (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
@@ -3485,25 +3485,45 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
                                   moe_sum_adds(f), msc, L, grouped);
     } else {
-      // Non-NVFP4 prefill (e.g. Q8_0 coda visits) or non-uniform group fallback: loop over all paged expert_group
-      // objects, quantizing inputs once via shared MoeStaged and running one final weighted reduction.
-      MoeStaged gu_staged = MoeStaged::none;
-      MoeStaged dn_staged = MoeStaged::none;
-      for (const auto& g : f.paged_groups) {
-        const BankRange bank{g.first_expert, g.count, &gu_staged};
-        moe_bank_gate_up(moe_in, H, g.gate_up, rv.b.moe_idx, R, K, I, H, f.act, fused,
-                         fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr,
-                         bank);
+      // Mixed-dtype layers (e.g. GGML IQ2/IQ3 gate_up + NVFP4 MMA down in UD-IQ3_XXS) or non-NVFP4 prefill:
+      // dispatch each projection via its single-launch grouped kernel whenever eligible (preserving compact CUDA
+      // round graphs), falling back to the per-group loop only for projections without a grouped kernel.
+      if (gu_dp4a) {
+        const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
+                            (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
+        moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
+                                 fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, round_q8 || pre_q8,
+                                 nullptr, BankRange{});
+      } else if (gu_nvfp4) {
+        moe_bank_gate_up_grouped_nvfp4(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
+                                       fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
+      } else {
+        MoeStaged gu_staged = MoeStaged::none;
+        for (const auto& g : f.paged_groups) {
+          const BankRange bank{g.first_expert, g.count, &gu_staged};
+          moe_bank_gate_up(moe_in, H, g.gate_up, rv.b.moe_idx, R, K, I, H, f.act, fused,
+                           fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr,
+                           bank);
+        }
       }
       if (!fused)
         moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
                      moe_situ_exact(L, R, f.gate_up));
-      for (const auto& g : f.paged_groups) {
-        const BankRange bank{g.first_expert, g.count, &dn_staged};
-        moe_bank_down(rv.b.moe_act, I, g.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, /*accumulate=*/false,
-                      msc, L, nullptr, 0, {bank, /*defer_reduce=*/true});
+      if (dn_dp4a) {
+        moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
+                              moe_sum_adds(f), msc, L, nullptr, /*grouped=*/0, {BankRange{}, false}, false);
+      } else if (dn_nvfp4) {
+        moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
+                                    moe_sum_adds(f), msc, L, /*grouped=*/0);
+      } else {
+        MoeStaged dn_staged = MoeStaged::none;
+        for (const auto& g : f.paged_groups) {
+          const BankRange bank{g.first_expert, g.count, &dn_staged};
+          moe_bank_down(rv.b.moe_act, I, g.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, /*accumulate=*/false,
+                        msc, L, nullptr, 0, {bank, /*defer_reduce=*/true});
+        }
+        moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
       }
-      moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
     }
   } else {
     // The unified cold-path entry point (cold_work_executor.h): every cold-expert execution (decode and prefill:

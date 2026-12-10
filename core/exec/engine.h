@@ -507,6 +507,8 @@ class Engine {
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
   exec::LoopContext make_unified_loop_context();
+  interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
+  void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   void fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const;
   int unified_decode_round_width() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
@@ -1410,6 +1412,7 @@ class Engine {
     if (plan::use_new_planner() && plan_shadow_) plan_shadow_->advance_shadow_version(true);
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;
+    backend_weight_bytes_by_key_.clear();
   }
   // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
   // reopen, live apply, borrow/return, and request-boundary
@@ -1587,6 +1590,9 @@ class Engine {
   std::optional<plan::HandPlan> hand_plan_;
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> decode_off_gpu_keys_;
+  // ABI 109: exact backend-packed weight object sizes reported at load-time set_resource_plan (phase 2/3),
+  // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
+  std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;

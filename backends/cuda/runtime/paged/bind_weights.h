@@ -20,6 +20,10 @@ namespace flyx::cuda::paged {
 
 struct StepLists;
 
+// Read-only load-time probe (ABI 109): raises each weight object's bytes/max_bytes to at least its actual
+// backend-packed byte size (e.g. GGML K-quant/IQ repacking or blocks=bf16) before VA reservation and migration.
+void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects);
+
 // Migrates legacy WeightPages/LayerRing weights out of VRAM into packed host slabs before the first
 // executable plan (phase 0/1) pins resident weights into ObjectTable, so legacy and paged VRAM never coexist.
 void migrate_paged_weights_if_needed(flyx_bmodel* m);

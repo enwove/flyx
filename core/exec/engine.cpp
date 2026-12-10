@@ -13932,7 +13932,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
   primary_req.kv_fp8 = kv_fp8;
   primary_req.kv_draft = kv_draft;
 
-  interfaces::ResourceManifest manifest = model_->resource_manifest(primary_req);
+  interfaces::ResourceManifest manifest = build_adjusted_manifest(primary_req);
   if (manifest.objects.empty()) return true;
 
   std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
@@ -13953,7 +13953,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
     interfaces::ManifestRequest lbl_req = primary_req;
     lbl_req.order = interfaces::ManifestOrder::layer_by_layer;
     lbl_req.sub_rows = 8192;
-    absorb(model_->resource_manifest(lbl_req));
+    absorb(build_adjusted_manifest(lbl_req));
   }
   {
     interfaces::ManifestRequest dec_req = primary_req;
@@ -13963,7 +13963,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
     dec_req.pass_rows = 0;
     dec_req.sub_rows = 0;
     dec_req.round_rows = FLYX_MAX_WIDE_ROWS;
-    absorb(model_->resource_manifest(dec_req));
+    absorb(build_adjusted_manifest(dec_req));
   }
 
   plan::WalkOptions wopt;
@@ -13985,8 +13985,10 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
   flat.mutable_c_plan()->phase = 3u;  // early VA reservation + VMM cost probe only (no pool prewarm, no weight migration)
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
+  std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
   flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
+  flat.mutable_c_plan()->out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
@@ -13997,6 +13999,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
     }
     return true;
   }
+  record_backend_object_bytes(flat, actual_obj_bytes);
   resource_active_classes_mask_ = active_mask;
   resource_plan_bm_ = bm_;
   active_resource_phase_ = 3;
@@ -14051,7 +14054,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   primary_req.kv_fp8 = kv_fp8;
   primary_req.kv_draft = kv_draft;
 
-  interfaces::ResourceManifest manifest = model_->resource_manifest(primary_req);
+  interfaces::ResourceManifest manifest = build_adjusted_manifest(primary_req);
   if (manifest.objects.empty()) {
     if (hand_plan_) {
       const std::string why = "hand plan file specified, but this model does not expose a resource manifest";
@@ -14082,7 +14085,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     interfaces::ManifestRequest lbl_req = primary_req;
     lbl_req.order = interfaces::ManifestOrder::layer_by_layer;
     lbl_req.sub_rows = 8192;
-    absorb(model_->resource_manifest(lbl_req));
+    absorb(build_adjusted_manifest(lbl_req));
   }
   interfaces::ResourceManifest dec_manifest;
   {
@@ -14093,7 +14096,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     dec_req.pass_rows = 0;
     dec_req.sub_rows = 0;
     dec_req.round_rows = FLYX_MAX_WIDE_ROWS;
-    dec_manifest = model_->resource_manifest(dec_req);
+    dec_manifest = build_adjusted_manifest(dec_req);
     absorb(dec_manifest);
   }
 
@@ -14144,7 +14147,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   std::unordered_set<uint64_t> session_resident_keys;
   if (hand_plan_) {
     const interfaces::ResourceManifest check_m =
-        model_->resource_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
+        build_adjusted_manifest(plan::hand_plan_request(*hand_plan_, primary_req));
     absorb(check_m);
     if (check_m.objects.empty()) {
       const std::string why = "hand plan file specified, but this model does not expose a resource manifest";
@@ -14391,8 +14394,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
+  std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
   flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
+  flat.mutable_c_plan()->out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
   if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
@@ -14403,6 +14408,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     return true;
   }
+  record_backend_object_bytes(flat, actual_obj_bytes);
   resource_active_classes_mask_ = active_mask;
   resource_plan_bm_ = bm_;
   active_resource_phase_ = 2;
@@ -14458,7 +14464,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     steady_decode_budgets_ = hreq.state.budgets;
     hreq.speeds = &hardware_speeds_;
     hreq.work = load_dec_work;
-    hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return model_->resource_manifest(mr); };
+    hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.model_name = model_file().arch();
     // At load time (before any prompt arrives), active_ctx = 1 while max_ctx = opt_.max_ctx:
     // stays Exact with 0-byte kv_draft unless --kv-method strata or global KV overflows VRAM.
@@ -14531,7 +14537,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       areq.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }
-    areq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return model_->resource_manifest(mr); };
+    areq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     const exec::PreparedExecution prep = plan_allocator_.prepare(areq);
     if (!prep.ok) {
       resource_plan_error_ = std::string("initial unified decode R_home failed: ") + prep.error;
@@ -14706,7 +14712,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     return true;
   }
 
-  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  const interfaces::ResourceManifest manifest = build_adjusted_manifest(req);
   if (manifest.objects.empty()) return true;
 
   plan::WalkPlan wp = plan::floor_plan(manifest);
@@ -14895,7 +14901,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     return true;
   }
 
-  const interfaces::ResourceManifest manifest = model_->resource_manifest(req);
+  const interfaces::ResourceManifest manifest = build_adjusted_manifest(req);
   if (manifest.objects.empty()) return true;
 
   // The one hook: with a hand plan file, its walk plan replaces floor_plan() here (load already parsed and
@@ -15277,7 +15283,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     base.kv_draft = kv_draft;
     plan::HandPlan hp;
     hp.shape = sh;
-    return model_->resource_manifest(plan::hand_plan_request(hp, base));
+    return build_adjusted_manifest(plan::hand_plan_request(hp, base));
   };
   sin.budget_for_shape = [&](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
     if (auto it = shape_budgets.find(shape_key(sh)); it != shape_budgets.end()) return it->second;
@@ -15405,7 +15411,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     dec_req.speculation = spec;
     dec_req.kv_fp8 = kv_fp8;
     dec_req.kv_draft = kv_draft;
-    const interfaces::ResourceManifest dec_m = model_->resource_manifest(dec_req);
+    const interfaces::ResourceManifest dec_m = build_adjusted_manifest(dec_req);
     if (!dec_m.objects.empty()) {
       plan::WalkPlan dec_wp = plan::floor_plan(dec_m);
       if (apply_layer_residency_to_walk(dec_m, default_resource_layers_, /*decode_phase=*/true,
@@ -15486,7 +15492,60 @@ void Engine::clear_unified_runtime() {
   steady_decode_budgets_.reset();
   unified_planner_.clear_cache();
   plan_allocator_.clear();
+  backend_weight_bytes_by_key_.clear();
   unified_manifest_ready_ = false;
+}
+
+interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
+  if (!model_) return {};
+  interfaces::ResourceManifest m = model_->resource_manifest(req);
+  if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return m;
+  std::vector<uint64_t> old_bytes(m.objects.size(), 0);
+  bool any_changed = false;
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    auto& o = m.objects[i];
+    old_bytes[i] = o.bytes;
+    const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+    auto it = backend_weight_bytes_by_key_.find(k);
+    if (it != backend_weight_bytes_by_key_.end() && it->second > o.bytes) {
+      o.bytes = it->second;
+      any_changed = true;
+    }
+  }
+  if (!any_changed) return m;
+  for (auto& st : m.steps) {
+    for (auto& u : st.uses) {
+      if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+      const uint64_t ob = old_bytes[size_t(u.object)];
+      const uint64_t nb = m.objects[size_t(u.object)].bytes;
+      if (nb <= ob || ob == 0) continue;
+      if (u.bytes == ob) {
+        u.bytes = nb;
+      } else if (u.bytes > 0) {
+        u.bytes = std::min(nb, uint64_t(std::ceil(double(u.bytes) * double(nb) / double(ob))));
+      }
+      if (u.read_in_place_bytes == ob) {
+        u.read_in_place_bytes = nb;
+      } else if (u.read_in_place_bytes > 0) {
+        u.read_in_place_bytes =
+            std::min(nb, uint64_t(std::ceil(double(u.read_in_place_bytes) * double(nb) / double(ob))));
+      }
+    }
+  }
+  return m;
+}
+
+void Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
+                                         const std::vector<uint64_t>& actual_bytes) {
+  const size_t n = std::min(flat.objects.size(), actual_bytes.size());
+  for (size_t i = 0; i < n; ++i) {
+    const auto& fo = flat.objects[i];
+    if (actual_bytes[i] <= fo.bytes) continue;
+    const uint64_t k = fo.key;
+    if (k == 0) continue;
+    uint64_t& slot = backend_weight_bytes_by_key_[k];
+    if (actual_bytes[i] > slot) slot = actual_bytes[i];
+  }
 }
 
 bool Engine::unified_loop_available() const {
@@ -15540,6 +15599,7 @@ exec::LoopContext Engine::make_unified_loop_context() {
     if (prefill_budgets(sh, &b, nullptr)) return b;
     return std::nullopt;
   };
+  ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
   return ctx;
 }
 

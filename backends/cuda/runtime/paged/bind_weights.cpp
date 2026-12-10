@@ -1577,6 +1577,143 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
 }  // namespace
 
+void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects) {
+  if (!m || !objects || objects->empty()) return;
+  auto raise_bytes = [](flyx_res_object& fo, uint64_t packed) {
+    if (packed > fo.bytes) fo.bytes = packed;
+    if (fo.bytes > fo.max_bytes) fo.max_bytes = fo.bytes;
+  };
+  if (m->paged_weights && m->paged_weights->migrated) {
+    const PagedWeightsState& st = *m->paged_weights;
+    for (flyx_res_object& fo : *objects) {
+      const auto kind = static_cast<ObjectClass>(fo.kind);
+      if (kind == ObjectClass::embed_weights && st.embed_obj_idx >= 0) {
+        raise_bytes(fo, st.dense_objs[size_t(st.embed_obj_idx)].packed_bytes);
+      } else if (kind == ObjectClass::head_weights && st.head_obj_idx >= 0) {
+        raise_bytes(fo, st.dense_objs[size_t(st.head_obj_idx)].packed_bytes);
+      } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1) {
+        if (auto it = st.phys_to_dense.find(fo.owner_index); it != st.phys_to_dense.end()) {
+          raise_bytes(fo, st.dense_objs[it->second].packed_bytes);
+        }
+      } else if (kind == ObjectClass::drafter_weights) {
+        for (const auto& obj : st.dense_objs) {
+          if (obj.kind == ObjectClass::drafter_weights) {
+            raise_bytes(fo, obj.packed_bytes);
+            break;
+          }
+        }
+      } else if (kind == ObjectClass::expert_group && fo.owner_kind == 1) {
+        if (auto it = st.phys_to_expert.find(fo.owner_index); it != st.phys_to_expert.end()) {
+          const auto& el = st.expert_layers[it->second];
+          for (const auto& g : el.groups) {
+            if (g.first_expert == int(fo.expert_first) && g.count == int(fo.expert_count)) {
+              raise_bytes(fo, g.packed_bytes);
+              break;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (!m->offload || !m->offload->layers() || m->offload->layers()->weight_layers().empty()) return;
+  auto* ring = m->offload->layers();
+  const auto& wlayers = ring->weight_layers();
+
+  int embed_wl = -1, head_wl = -1;
+  std::vector<int> dense_wl;
+  for (int i = 0; i < int(wlayers.size()); ++i) {
+    if (wlayers[size_t(i)].kind == FLYX_WEIGHT_EMBED) embed_wl = i;
+    else if (wlayers[size_t(i)].kind == FLYX_WEIGHT_HEAD) head_wl = i;
+    else if (wlayers[size_t(i)].kind == FLYX_WEIGHT_DENSE_LAYER) dense_wl.push_back(i);
+  }
+
+  std::vector<std::vector<int>> phys_wls;
+  std::unordered_map<uint64_t, int> owner_key_to_phys;
+  for (int wl : dense_wl) {
+    uint64_t key = 0;
+    for (int blk : wlayers[size_t(wl)].blocks) {
+      if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(blk)]);
+          moe && moe->mapped && moe->mapped->weights.first >= 0) {
+        key = (uint64_t(1u) << 63) | (uint64_t(uint32_t(moe->mapped->weights.first)) << 32) |
+              uint64_t(uint32_t(moe->mapped->weights.second));
+        break;
+      }
+    }
+    if (!key) {
+      for (int blk : wlayers[size_t(wl)].blocks) {
+        if (const void* bk = ring->first_band_key(blk)) {
+          key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bk)) & ~(uint64_t(1u) << 63);
+          break;
+        }
+      }
+    }
+    if (key) {
+      auto it = owner_key_to_phys.find(key);
+      if (it != owner_key_to_phys.end()) {
+        phys_wls[size_t(it->second)].push_back(wl);
+        continue;
+      }
+      const int p = int(phys_wls.size());
+      owner_key_to_phys.emplace(key, p);
+      phys_wls.push_back({wl});
+    } else {
+      phys_wls.push_back({wl});
+    }
+  }
+
+  auto probe_dense = [&](std::span<const int> wl_list) -> uint64_t {
+    std::vector<int> blocks;
+    for (int wl : wl_list) {
+      if (wl < 0 || size_t(wl) >= wlayers.size()) continue;
+      for (int blk : wlayers[size_t(wl)].blocks) blocks.push_back(blk);
+    }
+    if (blocks.empty()) return 0;
+    return ring->extract_blocks_for_paged(m, blocks, nullptr, 0, nullptr).total_bytes;
+  };
+
+  const bool has_separate_experts = [&]() -> bool {
+    if (!m->offload->maps_experts()) return false;
+    for (const auto& blk : m->blocks) {
+      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
+    }
+    return false;
+  }();
+  const bool migrate_experts = m->offload->maps_experts() && !has_separate_experts;
+
+  for (flyx_res_object& fo : *objects) {
+    const auto kind = static_cast<ObjectClass>(fo.kind);
+    if (kind == ObjectClass::embed_weights && embed_wl >= 0) {
+      const int ew[1] = {embed_wl};
+      raise_bytes(fo, probe_dense(ew));
+    } else if (kind == ObjectClass::head_weights && head_wl >= 0) {
+      const int hw[1] = {head_wl};
+      raise_bytes(fo, probe_dense(hw));
+    } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1 && fo.owner_index >= 0 &&
+               size_t(fo.owner_index) < phys_wls.size()) {
+      raise_bytes(fo, probe_dense(phys_wls[size_t(fo.owner_index)]));
+    } else if (kind == ObjectClass::drafter_weights) {
+      const DrafterImageProbe dp = probe_drafter_image(m);
+      raise_bytes(fo, dp.total_bytes);
+    } else if (kind == ObjectClass::expert_group && migrate_experts && fo.owner_kind == 1 && fo.owner_index >= 0 &&
+               size_t(fo.owner_index) < phys_wls.size() && fo.expert_count > 0) {
+      for (int wl : phys_wls[size_t(fo.owner_index)]) {
+        bool found = false;
+        for (int blk : wlayers[size_t(wl)].blocks) {
+          if (const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(blk)]); moe && moe->mapped) {
+            const auto lo = m->offload->mapped_experts().describe_paged_group(*moe->mapped, int(fo.expert_count));
+            raise_bytes(fo, lo.group_bytes);
+            found = true;
+            break;
+          }
+        }
+        if (found) break;
+      }
+    }
+  }
+}
+
 void migrate_paged_weights_if_needed(flyx_bmodel* m) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;

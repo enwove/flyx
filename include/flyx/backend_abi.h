@@ -112,7 +112,10 @@ extern "C" {
  * decode weights onto the device, so load prepares directly for prefill while keeping tail-of-pass decode preload). */
 /* ABI 108: per-object compute target (flyx_res_compute_target) on flyx_res_object so any object (e.g. cold MoE
  * expert_group, future CPU attention KV) explicitly declares whether GPU, GPU host_read, or CPU executes it. */
-#define FLYX_BACKEND_ABI_VERSION 108u
+/* ABI 109: flyx_resource_plan::out_object_bytes lets the backend report exact backend-packed weight sizes (e.g. GGML
+ * K-quant / IQ block repacking or blocks=bf16) during load-time phase 2/3 set_resource_plan without violating
+ * model/backend layering. */
+#define FLYX_BACKEND_ABI_VERSION 109u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2234,6 +2237,7 @@ typedef struct {
   uint64_t stream_arena_align;        /* ABI 103: base alignment of arena offsets (256 B) */
   uint32_t* out_active_classes_mask;  /* ABI 103: optional; if non-NULL, backend writes its active ObjectClass bitmask */
   uint64_t host_peak_bytes;           /* ABI 105: walk's pinned host pool peak (KV/row write-backs + pageable stage ring) */
+  uint64_t* out_object_bytes;         /* ABI 109: optional; if non-NULL on phase 2/3, backend writes actual packed bytes per object (length n_objects) */
 } flyx_resource_plan;
 
 typedef struct flyx_backend_api {
