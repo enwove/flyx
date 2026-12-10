@@ -10482,8 +10482,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           kv_dev = new_planner_sat_add(kv_dev, new_planner_sat_mul(positions, lm.kv_bytes_per_pos));
         }
       }
+      const uint64_t extra_sess_dev = std::max(kv_dev, bound_session_overhead);
       const uint64_t sess_b = new_planner_sat_mul(
-          new_planner_sat_add(uint64_t(std::max<int64_t>(0, sess_one)), kv_dev), eff_sessions);
+          new_planner_sat_add(uint64_t(std::max<int64_t>(0, sess_one)), extra_sess_dev), eff_sessions);
       return new_planner_sat_add(new_planner_sat_add(est.weights_bytes, sess_b),
                                  new_planner_sat_add(ws_b, kPreOpenReturnFence));
     };
@@ -10851,9 +10852,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                       : new_planner_sat_add(
                             dest->bill.prefill_fixed_bytes,
                             new_planner_sat_mul(uint64_t(std::max(1, pre_base_rows)), dest->bill.prefill_row_bytes));
-              const uint64_t sess_b = new_planner_sat_mul(dest->bill.session_bytes, eff_sessions);
-              const uint64_t base_need = new_planner_sat_add(
-                  new_planner_sat_add(dense_w, sess_b), new_planner_sat_add(ws_b, kPreOpenReturnFence));
+              const uint64_t base_need = estimate_vram_need(dest->bill);
               lightest_layout_text =
                   "; the layout with no resident expert needs " + std::to_string(estimate_vram_need(dest->bill) >> 20) +
                   " MB (weights " + std::to_string(dense_w >> 20) + " + sessions with their device K/V " +
@@ -15050,7 +15049,9 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   in.reclaimable_pinned_bytes = mi.reclaimable_pinned;
   in.live_paged_host_bytes = mi.paged_pinned + mi.paged_pageable;
 
-  if (api_->seq_size) {
+  // Only reserve pending unpaged session bytes before the first session exists; once a session is live,
+  // its unpaged device/pinned buffers are already reflected in mi.free, pinned_usage_bytes, and ram_available_bytes.
+  if (api_->seq_size && ledger_.reservations("session") == 0) {
     flyx_seq_layout sl = budget_.layout;
     if (sl.max_ctx <= 0) {
       sl.max_ctx = std::max<int32_t>({opt_.max_ctx, shape.rows, 1});

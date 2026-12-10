@@ -1032,17 +1032,23 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         for (const auto& s : m.steps) peak = std::max(peak, s.workspace_carry_bytes);
         return double(peak);
       };
-      auto manifest_act_bytes = [](const ResourceManifest& m) {
-        uint64_t sum = 0;
-        for (const auto& o : m.objects) {
-          if (o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap) sum += o.bytes;
+      auto manifest_act_peak = [](const ResourceManifest& m) {
+        uint64_t peak = 0;
+        for (const auto& s : m.steps) {
+          uint64_t step_sum = 0;
+          for (const auto& u : s.uses) {
+            if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+            const auto& o = m.objects[size_t(u.object)];
+            if (o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap) step_sum += o.bytes;
+          }
+          peak = std::max(peak, step_sum);
         }
-        return double(sum);
+        return double(peak);
       };
       const double ws_lo = manifest_ws_peak(m_lo);
       const double ws_hi = manifest_ws_peak(m_hi);
-      const double act_lo = manifest_act_bytes(m_lo);
-      const double act_hi = manifest_act_bytes(m_hi);
+      const double act_lo = manifest_act_peak(m_lo);
+      const double act_hi = manifest_act_peak(m_hi);
       const double dr = double(r_hi - r_lo);
       const double ws_slope = std::max(0.0, (ws_hi - ws_lo) / dr);
       const double ws_base = std::max(0.0, ws_lo - ws_slope * double(r_lo));
@@ -1113,7 +1119,6 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         const int sub_r =
             (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows : 0;
         const int w_kern = sub_r > 0 ? sub_r : pass_r;
-        const int n_chunks = sub_r > 0 ? ((pass_r + sub_r - 1) / sub_r) : 1;
         const int n_passes = (rows + pass_r - 1) / pass_r;
 
         PrefillBudgets sb = req.state.budgets;
@@ -1135,11 +1140,6 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         const double eff_flops = std::max(req.speeds->effective_flops_per_ms(w_kern), 1.0);
         const double attn_rate =
             (req.speeds->gpu_attn_flops_per_ms > 0.0) ? req.speeds->gpu_attn_flops_per_ms : eff_flops;
-        const double t_comp_flops =
-            (gemm_flops_per_row * double(pass_r)) / eff_flops + (attn_flops_per_row * double(pass_r)) / attn_rate;
-        const double t_comp_hbm = total_hbm_bytes / hbm_rate;
-        const double t_comp = std::max(t_comp_flops, t_comp_hbm) + base_launch_ms * double(n_chunks);
-
         const double v_keep = (sb.device_bytes == 0) ? double(w_total) : std::max(0.0, v_budget - v_low);
         const double f_res = (w_total > 0) ? std::clamp(v_keep / double(w_total), 0.0, 1.0) : 1.0;
         const double f_str = 1.0 - f_res;
@@ -1149,8 +1149,16 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         const double t_h2d = w_stream_pass / h2d_rate;
         const double t_stage = (stage_rate > 0.0) ? (w_stream_pg_pass / stage_rate) : 0.0;
         const double t_io = std::max(t_h2d, t_stage);
-        const double t_pass = f_res * t_comp + std::max(f_str * t_comp, t_io);
-        const double t_exec = double(n_passes) * t_pass;
+        double t_exec = 0.0;
+        for (int p = 0; p < n_passes; ++p) {
+          const int pr = std::min(pass_r, rows - p * pass_r);
+          const int pc = sub_r > 0 ? ((pr + sub_r - 1) / sub_r) : 1;
+          const double t_comp_flops =
+              (gemm_flops_per_row * double(pr)) / eff_flops + (attn_flops_per_row * double(pr)) / attn_rate;
+          const double t_comp_hbm = (total_hbm_bytes * (double(pr) / double(r_hi))) / hbm_rate;
+          const double t_comp = std::max(t_comp_flops, t_comp_hbm) + base_launch_ms * double(pc);
+          t_exec += f_res * t_comp + std::max(f_str * t_comp, t_io);
+        }
 
         // Eq 3: Shared-phase-pool reload cost P -> R_home.
         const double v_home = double(r_home.held_peak_bytes);

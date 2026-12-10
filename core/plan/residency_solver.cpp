@@ -1695,8 +1695,9 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 hold_flags[size_t(id)] = 1;
                 EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
                                                         stage_ahead, input, wopt, &out.walks_evaluated);
+                const bool repairs_ram = need_ram_repair && private_ram_of(cand.wr) < private_ram_of(cur.wr);
                 if (cand.timing.valid && dev_fits(cand) && pinned_fits(cand) && ram_ok_or_improved(cand, cur) &&
-                    cand.timing.total_ms <= cur.timing.total_ms + kMsEps) {
+                    (repairs_ram || cand.timing.total_ms <= cur.timing.total_ms + kMsEps)) {
                   cur = std::move(cand);
                   if (held_vram_of(cur.wr) < prev_held) {
                     std::fill(row_rejected.begin(), row_rejected.end(), 0);
@@ -1720,7 +1721,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 res_counts[g] -= k;
                 if (!cand.timing.valid || !dev_fits(cand) || !pinned_fits(cand)) return false;
                 if (!ram_ok_or_improved(cand, cur)) return false;
-                if (cand.timing.total_ms > cur.timing.total_ms + kMsEps) return false;
+                const bool repairs_ram = need_ram_repair && private_ram_of(cand.wr) < private_ram_of(cur.wr);
+                if (!repairs_ram && cand.timing.total_ms > cur.timing.total_ms + kMsEps) return false;
                 *ev_out = std::move(cand);
                 return true;
               };
