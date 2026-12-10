@@ -192,6 +192,83 @@ void resplit_v1_noop() {
         "v1 resplit is a clean no-op keeping admission boundaries");
 }
 
+void deterministic_decode_layout_under_jitter() {
+  constexpr uint64_t kMB = 1000000ull;  // decimal MB matching mixed GGUF chunk ratios
+  auto make_inkling_like_facts = [&](double budget_gib) {
+    plan::PlanFacts facts;
+    facts.memory.max_ctx = 33280;
+    facts.memory.kv_chunk_positions = 4160;
+    facts.memory.committed_sessions = 1;
+    facts.memory.vram_budget_bytes = uint64_t(budget_gib * double(1ull << 30));
+    facts.abilities.per_layer_expert_counts_at_load = true;
+    facts.forced_resident_layers = 4;
+    // 2 NVFP4-size SWA layers (1280 window) and 2 Q8_0-size full-attention layers (like Inkling-2-Mini mix).
+    facts.memory.layers.resize(4);
+    for (int l = 0; l < 4; ++l) {
+      auto& lm = facts.memory.layers[size_t(l)];
+      const bool q8 = (l >= 2);
+      lm.kind = interfaces::LayerKind::transformer;
+      lm.layer_index = l;
+      lm.dense_bytes = 30 * kMB;
+      lm.experts = 128;
+      lm.top_k = 8;
+      lm.one_expert_bytes = q8 ? 8460288ull : 4478984ull;
+      lm.expert_move_granularity = 1;
+      lm.has_kv = true;
+      lm.kv_bytes_per_pos = 2048;
+      lm.sliding_window = q8 ? 0 : 1280;
+    }
+    return facts;
+  };
+
+  // Case A: Jittered startup PCIe probe where 33.55 MB min_ms/B slightly exceeds 8.46 MB max_ms/B (dropping rule (b)).
+  // Previously an 8.52 MB SWA KV chunk jumped 4x onto the 33.55 MB Rule-(a) ceiling and evicted experts down to 0.
+  plan::PlanFacts f_fast_8m = make_inkling_like_facts(2.65);
+  {
+    plan::MeasurementSeries ms;
+    ms.varies = plan::MeasurementSeries::Varies::bytes;
+    ms.device = interfaces::WorkStage::Device::pcie_h2d;
+    ms.host_memory_class = plan::HostMemoryClass::pinned;
+    ms.points = {
+        {0, 0, 0, 16384.0, 0.042, 0.048, 3, 0.0},
+        {0, 0, 0, 8460288.0, 0.190, 0.193, 3, 0.0},     // 0.0228 ms/MB
+        {0, 0, 0, 33554432.0, 0.770, 0.850, 3, 0.0},    // 0.0229 ms/MB -> drops rule (b) on [8.46M, 33.55M]
+    };
+    f_fast_8m.speed_table.measurement_series.push_back(std::move(ms));
+  }
+  plan::PlanFacts f_slow_8m = make_inkling_like_facts(2.65);
+  {
+    plan::MeasurementSeries ms;
+    ms.varies = plan::MeasurementSeries::Varies::bytes;
+    ms.device = interfaces::WorkStage::Device::pcie_h2d;
+    ms.host_memory_class = plan::HostMemoryClass::pinned;
+    ms.points = {
+        {0, 0, 0, 16384.0, 0.042, 0.048, 3, 0.0},
+        {0, 0, 0, 8460288.0, 0.250, 0.289, 3, 0.0},     // 0.0342 ms/MB
+        {0, 0, 0, 33554432.0, 0.613, 0.630, 3, 0.0},    // 0.0183 ms/MB -> rule (b) intact
+    };
+    f_slow_8m.speed_table.measurement_series.push_back(std::move(ms));
+  }
+  plan::DecodeLayoutReport r_fast, r_slow;
+  const auto res_fast = plan::decode_layout(f_fast_8m, &r_fast);
+  const auto res_slow = plan::decode_layout(f_slow_8m, &r_slow);
+  check(r_fast.ok && r_slow.ok && res_fast == res_slow,
+        "decode_layout produces identical residency despite PCIe interval_b_dropped jitter");
+  check(res_fast[0].kv_device_positions == 0 && res_fast[1].kv_device_positions == 0 &&
+            res_fast[2].kv_device_positions == 33280 && res_fast[3].kv_device_positions == 33280,
+        "full-attention KV kept resident while SWA KV never displaces routed experts");
+  check(res_fast[0].resident_experts == 128 && res_fast[1].resident_experts == 128,
+        "smaller NVFP4-size expert layers stay 100% resident before larger layers offload");
+
+  // Case B: Deterministic unmeasured byte pricing (hand-plan open path) matches exact same layout.
+  plan::PlanFacts f_det = make_inkling_like_facts(2.65);
+  f_det.price_unmeasured_transfers_by_bytes = true;
+  plan::DecodeLayoutReport r_det;
+  const auto res_det = plan::decode_layout(f_det, &r_det);
+  check(r_det.ok && res_det == res_fast,
+        "unmeasured hand-plan decode_layout matches identical deterministic residency");
+}
+
 }  // namespace
 
 int main() {
@@ -199,6 +276,7 @@ int main() {
   greedy_kv_and_tight_budget();
   measured_round_mix_and_refusals();
   dense_prefix_and_uniform_experts_at_load();
+  deterministic_decode_layout_under_jitter();
   resplit_v1_noop();
   return flyx::test::finish("residency_test");
 }

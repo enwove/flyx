@@ -4663,7 +4663,6 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
                                        : eff_pass)
                                 : 0;
       auto_shape.decode = DecodeLayout::return_to_default;
-      std::lock_guard<std::mutex> lock(borrow_mu_);
       forced_.shape = std::move(auto_shape);
       forced_.report = {};
       forced_.active.store(true, std::memory_order_release);

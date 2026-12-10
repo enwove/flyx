@@ -1402,15 +1402,22 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   uint64_t mandatory_weight_bytes = 0;
 
   // Helper: PCIe H2D ms per single round weight/KV read.
+  // When startup probe jitter triggers rule-(b) exclusion on an interval (hi.min_ms/work > lo.max_ms/work),
+  // TwoRuleSeriesBound falls back to the flat hi.max_ms plateau, which can jump an 8.1 MiB KV chunk just past
+  // a measured 8.46 MiB expert size 4x up to the 32 MiB measurement. Use the continuous linear interpolation
+  // on rule-(b)-dropped intervals instead so decode residency never flips with probe noise.
+  // When transfers are unmeasured and byte-priced (deterministic hand-plan load), include a sub-percent
+  // per-transfer launch proxy (1e-6 ms) strictly above the layer-balance tie decay (1e-12) so smaller experts
+  // fill before larger ones, concentrating any host-gather fallback into as few MoE layers as possible.
   auto read_pcie_ms = [&](HostMemoryClass cls, uint64_t bytes, std::string* miss) -> double {
     if (bytes == 0) return 0.0;
     const TransferBound tb = time.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, cls, double(bytes));
     if (!tb.ok) {
-      if (facts.price_unmeasured_transfers_by_bytes) return double(bytes) * 1e-9;
+      if (facts.price_unmeasured_transfers_by_bytes) return 1e-6 + double(bytes) * 1e-9;
       if (miss) *miss = tb.missing;
       return -1.0;
     }
-    return tb.ms;
+    return (tb.rule_b_dropped && tb.linear_interp_ms > 0.0) ? tb.linear_interp_ms : tb.ms;
   };
 
   // 1. Dense weight items.

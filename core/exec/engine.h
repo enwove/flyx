@@ -925,6 +925,7 @@ class Engine {
   // Test hook: the lock acquisition order recorded by the last
   // acquire_borrow_session_locks on this thread.
   static std::vector<std::string> recorded_lock_order_for_test();
+  void set_hand_plan_for_test(const plan::HandPlan& hp) { hand_plan_ = hp; }
 
  private:
   // The per-request plans' state (request_plans.cpp).

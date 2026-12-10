@@ -10299,7 +10299,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     const bool live_startup_probe = !new_planner_speed_injected_ && flyx_backend_has_startup_probe(api_);
-    if (live_startup_probe) {
+    // When a hand/solved resource plan is active, decode_layout must be a deterministic function of the plan and
+    // budgets only: skip loading prior strata/round-distribution caches and skip live 3-sample startup PCIe probes
+    // that otherwise shift decode residency from run to run on identical hardware and budgets.
+    const bool deterministic_hand_plan_decode = !new_planner_speed_injected_ && !opt_.resource_plan_file.empty();
+    if (live_startup_probe && !deterministic_hand_plan_decode) {
       std::error_code ec;
       step4_cache_dir_ = os::strata_profile_dir() + "/plan_cache";
       std::filesystem::create_directories(os::to_path(step4_cache_dir_), ec);
@@ -10450,6 +10454,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     {
       plan::PlanFacts res_facts;
       res_facts.speed_table = new_planner_speed_;
+      res_facts.price_unmeasured_transfers_by_bytes = deterministic_hand_plan_decode;
       // ABI 90 describes an opened model. Admission instead uses the backend's load quotes.
       res_facts.abilities.place_whole_layer_at_load = have_r0_est && has_device_budget;
       res_facts.abilities.per_layer_expert_counts_at_load = exact_load;
@@ -11605,7 +11610,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (err) *err = r;
     return false;
   }
-  if (!step4_cache_dir_.empty() && step4_cache_id_.decode_path != int(opened_cold_path)) {
+  if (!step4_cache_dir_.empty() && opt_.resource_plan_file.empty() &&
+      step4_cache_id_.decode_path != int(opened_cold_path)) {
     // An automatically resolved opening can use another path than the load
     // quote. Reuse measurements only from the mode the backend will run.
     step4_cache_id_.decode_path = int(opened_cold_path);
