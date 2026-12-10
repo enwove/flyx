@@ -225,8 +225,10 @@ struct KernelOptions {
   int attn_round_far = 0;     // ... a row of a layer without a sliding window takes its key tiles of 32 keys that lie
                               // wholly beyond the bias extent on binary16 tensor cores (k_rel_round_far) where they
                               // number this many or more (the row's own position decides), and the float32 kernel
-                              // the keys after them; 0: every key the float32 kernel.  Other bits for such a row:
-                              // the count is option attn_round_far's alone, and no tuning table names one
+                              // the keys after them; 0: every key the float32 kernel.  Other bits for such a row,
+                              // so 0 but on the GPUs whose own table names the tiles they were measured and their
+                              // accuracy held with (gemm_tuning_attn_far; the backend, unless option attn_round_far
+                              // says)
   int sc_cluster = 8;         // a fused sublayer's float4 row over a cluster of this many blocks, 4 or 8 (sm_90 and
                               // later, where the device fits it); 1: one block a row.  Same bits
   int loop_gate_outs = 0;     // loop_control: the outputs a block of its gate kernel takes, 1, 2 or 4; 0: by the
@@ -322,7 +324,7 @@ struct KernelOptions {
                                    // (12 warps a block), its softmax state handed to the other (RelWindow::far_state)
   int attn_far_pairs = 0;          // ... in the passes whose rows times the keys their last row has beyond the bias
                                    // extent number this many or more (rel_far_pass); 0: in no pass.  The backend: the
-                                   // GPU's own table's (gemm_tuning_attn_far_pairs) unless the option says
+                                   // GPU's own table's (gemm_tuning_attn_far) unless option attn_far_pairs says
   bool attn_prep_warp = true;      // ... its prep (clips, norms, K/V cache writes, a low-bit copy on the range grid):
                                    // a warp a (row, head), no barriers
   bool attn_out_q8 = true;         // ... FP8 caches: the flash kernel writes the out projection's 8-bit rows
@@ -687,11 +689,13 @@ int gemm_tuning_prefetch_experts(int tuning);
 // the rule its visits were timed with.  0, no count: without a table and where it names none.  A launch's GPU asks
 // by own_table.
 void gemm_tuning_loop_gate(int tuning, int* two, int* four);
-// The rows times far keys from which a prompt pass of relative-position attention takes its far key tiles on a
-// kernel of their own on the GPU this table names (its attn_far_pairs: the same bits either way).  A table's own
-// count, which no table inherits.  0, never: without a table and where it names none.  A launch's GPU asks by
+// The far key tiles of relative-position attention on the GPU this table names: the tiles from which a round's row
+// takes them on binary16 tensor cores (its attn_round_far: other bits for such a row, so a table names it for the
+// GPUs it was timed on, with the count its accuracy was held with, and for no other) and the rows times far keys
+// from which a prompt pass takes them on a kernel of their own (its attn_far_pairs: the same bits).  A table's own
+// counts, which no table inherits.  0, never: without a table and where it names none.  A launch's GPU asks by
 // own_table.
-int gemm_tuning_attn_far_pairs(int tuning);
+void gemm_tuning_attn_far(int tuning, int* round_far, int* far_pairs);
 // Whether the 1..16-row bf16 GEMM takes the least carveout that keeps its occupancy (KernelOptions::skinny_l1) on the
 // GPU of this table where the rule that serves it does not say: the table's default.
 bool gemm_tuning_skinny_l1(int tuning);

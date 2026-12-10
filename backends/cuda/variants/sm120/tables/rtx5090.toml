@@ -51,23 +51,53 @@ blocks_round_wide = 32
 # The relative attention's blocks a row and KV head in a wide round: as many as three waves of the blocks that run at
 # once hold, 5 at least, and no block of the grid beyond them (kernels/inkling2.cu: rel_round_ctas).  `cuda_bench
 # relround POSITION 12 200 L1C3,L1C4,L1C5,L1C6 all all 8` (8 sequences: the table's count, 5 at 24 to 48 rows, beside
-# 3, 4 and 6 blocks a row and KV head), us a visit of a sliding-window layer at position 500 / at position 2000 (a full
-# window), RTX 5090 32 GB, driver 595.112.07, 600 W, the mean of two runs.  Binary16 K/V, the table's count against 3, 4
-# and 6 blocks: 24 rows 31.47 / 52.59 against 32.38 / 55.86, 34.34 / 57.45 and 34.45 / 55.05; 32 rows 40.31 / 67.98
-# against 43.01 / 73.55, 43.92 / 74.41 and 42.36 / 70.31; 40 rows 49.58 / 83.57 against 47.69 / 82.62, 48.84 / 83.52 and
-# 50.78 / 84.88; 48 rows 61.15 / 101.69 against 59.61 / 102.90, 61.25 / 103.40 and 61.45 / 101.50.  FP8 K/V, a
-# sliding-window layer at position 500: 24 rows 33.55 against 34.98, 36.53 and 35.59; 32 rows 43.23 against 45.70, 47.03
-# and 45.24; 48 rows 64.94 against 63.78, 66.06 and 65.06.  The rule of a round of 16 rows is timed beside the two keys
-# with `FLYX_BENCH_TUNING=rtx5070` (this table's rules without them).  A table's own values as well: the RTX 5090's
-# alone.
+# 3, 4 and 6 blocks a row and KV head), us a visit of a sliding-window layer at position 500 / of a global layer at
+# position 2000, RTX 5090 32 GB, driver 595.112.07, 600 W, the mean of two runs.  Binary16 K/V, the table's count
+# against 3, 4 and 6 blocks: 24 rows 31.47 / 84.24 against 32.38 / 90.20, 34.34 / 97.93 and 34.45 / 91.23; 32 rows
+# 40.31 / 109.34 against 43.01 / 124.32, 43.92 / 123.06 and 42.36 / 113.67; 40 rows 49.58 / 135.18 against 47.69 /
+# 135.19, 48.84 / 135.94 and 50.78 / 137.05; 48 rows 61.15 / 163.35 against 59.61 / 172.75, 61.25 / 167.54 and 61.45 /
+# 163.71.  FP8 K/V, a sliding-window layer at position 500: 24 rows 33.55 against 34.98, 36.53 and 35.59; 32 rows 43.23
+# against 45.70, 47.03 and 45.24; 48 rows 64.94 against 63.78, 66.06 and 65.06.  The rule of a round of 16 rows is
+# timed beside the two keys with `FLYX_BENCH_TUNING=rtx5070` (this table's rules without them).  A table's own values
+# as well: the RTX 5090's alone.
 rel_round_wide_waves = 3
 rel_round_wide_least = 5
-# A prompt pass (more than 16 rows) of relative-position attention on a layer without a sliding window (Inkling-2-Mini's
-# head shape, a cache of a slot a position) takes its key tiles of 32 keys that lie wholly beyond the bias extent on a
-# kernel of their own, which carries no bias and hands its softmax state to the pass's other kernel
-# (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows times the keys its last row has beyond the
-# bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).  The same bits whatever the count.  A table's
-# own count: a GPU without one keeps every pass on one kernel.
+# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of a
+# slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
+# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key of a
+# table that changes output bits: such a row has other bits than the float32 kernel gives it.  So it is this GPU's
+# alone, as the RTX PRO 6000 Blackwell Server Edition's is that GPU's: no table inherits it, and an sm_120 GPU that
+# runs this table as its architecture's takes none and keeps the float32 kernel alone.  128 is the count the kernel's
+# accuracy was held with (docs/design/numerics.md: on the RTX PRO 6000 Blackwell, over binary16 caches and over FP8
+# caches, this GPU's by default; the kernel's sums are in one order whatever the GPU). `cuda_bench relround CTX 0 200
+# L1C0F0,L1C0F1 global all` (a round of 1, 2, 4, 8 and 16 rows whose first row has (CTX - 1023) / 32 far tiles: the
+# float32 kernel alone against every far tile on tensor cores), RTX 5090 32 GB, driver 595.112.07, 600 W, the median of
+# three runs (their ratios 1.5 points apart at most), us a global visit, alone -> with the far tiles.
+# FP8 caches (this GPU's): two rows level at 128 tiles (20.64 -> 20.76), 7% faster at 160, 16 to 22% from 192 tiles to
+# 250K keys (644.13 -> 510.61); four rows gain from 48 tiles (32.32 -> 25.02 at 128, 1,320.99 -> 514.47 at 250K), eight
+# from 16, sixteen from 4 (118.04 -> 49.50 at 128, 4,707.87 -> 552.79 at 250K).  One row does not gain on this GPU:
+# 14.87 -> 18.21 at 128 tiles and 18.14 -> 19.46 at 160, 3.5 to 10% faster from 192 to 768 tiles (22.94 -> 20.64, 59.19
+# -> 57.14), 1.3 to 1.6% slower from 1,024 to 2,048, and 7.4 and 7.7% slower at 132K and 250K keys (254.56 -> 273.52,
+# 471.36 -> 507.72).  Binary16 caches (`--kv 16`): one row 9.3 and 7.3% faster at 96 and 128 tiles (22.58 -> 20.94 at
+# 128) and 0.5 to 5.1% slower from 160 tiles on (620.29 -> 623.15 at 250K keys); two rows 3.2 to 17.0% faster from 32
+# tiles, four 24.4 to 45.5% from 128, sixteen 58.1 to 84.6%.
+# A row's count cannot go by its round's rows (the row would have other bits drafted than plain), so the count is the
+# one the rounds of two rows and more gain from.
+# End to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF), FP8 caches: `flyx bench MODEL [--no-spec] --prompts DOCUMENTS
+# --backend cuda --no-vision --ctx max --temperature 0 -n 128` with and without `--backend-opt attn_round_far=0`, one
+# build, the two taking turns, two pairs, four documents after a warm-up, driver 595.112.07, 600 W, tok/s of the decode
+# without the count -> with it.  After documents of 28K to 47K tokens: with the DSpark drafter 308.1 -> 368.1 (the
+# other bits give other answers, of 2.81 -> 2.99 and 3.06 tokens a round), plain (`--no-spec`) 217.3 -> 217.7.  After
+# documents of 113K to 167K tokens read exactly (`--kv-method exact --ctx 262144`): with the drafter 243.6 -> 332.5,
+# plain 162.2 -> 158.5 (2.3% slower in both pairs).  By default (`--kv-method auto`) a load with the drafter reads K/V
+# exactly up to 65,536 tokens without the count and up to 141,950 with it, a plain load up to 141,950 either way, and
+# three of those four documents are longer: with the drafter 308.4 -> 311.7 (the document of 113K tokens 292.3 and
+# 286.0 -> 300.1 and 300.5), plain 176.8 -> 176.4.
+attn_round_far = 128
+# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands its
+# softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows
+# times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).
+# The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
 # The kernels alone, `cuda_bench relflash ROWS POSITION` (a pass of ROWS rows whose last row has POSITION + ROWS - 1024
 # far keys; passes of 32 to 4,096 rows, 64 to 131,072 far keys), RTX 5090 32 GB, driver 595.112.07, 600 W, the median
 # of three runs, ms a global visit on one kernel -> with the far kernel beside it, behind this table's block (a head a
@@ -81,10 +111,9 @@ rel_round_wide_least = 5
 # rows at 131,072 8.044 -> 9.549).  So with 2^20 a short pass deep in a context (a turn of some hundred tokens after a
 # long one) pays those percent of its global visits, and 2^27, the smallest power of two from which no measured pass
 # loses, gives up the passes of 1,024 rows and more below it, which a document's prefill is made of.  The two counts
-# are told apart end to end by the prompt processing of documents of 3.6K to 5.1K, of 28K to 47K and of 113K to 167K
-# tokens, four of a size after a warm-up (`flyx bench MODEL [--no-spec] --prompts DOCUMENTS --backend cuda --no-vision
-# --ctx max --temperature 0 -n 128`, a build of each count taking turns, or `--backend-opt attn_far_pairs=134217728`;
-# the same answers in every run).
+# are told apart end to end by the prompt processing of documents (`flyx bench MODEL [--no-spec] --prompts DOCUMENTS
+# --backend cuda --no-vision --ctx max --temperature 0 -n 128`, a build of each count taking turns, or `--backend-opt
+# attn_far_pairs=134217728`; the same answers in every run).
 attn_far_pairs = 1048576
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
