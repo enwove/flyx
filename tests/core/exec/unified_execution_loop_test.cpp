@@ -1,0 +1,443 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Unit tests for UnifiedExecutionLoop, UnifiedPlanner (2D offload without horizon), PlanAllocator,
+// HardwareSpeeds + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#include "core/exec/execution_loop.h"
+#include "core/exec/plan_allocator.h"
+#include "core/interfaces/model.h"
+#include "core/interfaces/model_tree.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/unified_planner.h"
+
+namespace {
+
+using namespace flyx;
+using namespace flyx::interfaces;
+using namespace flyx::plan;
+using namespace flyx::exec;
+
+int g_checks = 0;
+int g_fails = 0;
+
+void check_impl(bool ok, const char* expr, int line) {
+  ++g_checks;
+  if (!ok) {
+    ++g_fails;
+    std::fprintf(stderr, "FAIL unified_execution_loop_test.cpp:%d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(expr) check_impl(!!(expr), #expr, __LINE__)
+
+// Synthetic MoE + looped model (2 looped core layers visited 2x + 1 larger coda layer visited 1x)
+// that mirrors Inkling/Qwen3.5/Llama 2D offload structure purely in memory without touching a GGUF or GPU.
+ResourceManifest build_synthetic_moe_manifest(const ManifestRequest& req, int n_groups = 8,
+                                              uint64_t core_group_bytes = 64ull << 20,
+                                              uint64_t coda_group_bytes = 128ull << 20) {
+  ResourceManifest m;
+  m.visits = 5;
+  const int rows = std::max(req.rows, 1);
+  const int64_t ctx = std::max<int64_t>(req.context, rows);
+
+  auto add_obj = [&](std::string name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int part = 0,
+                     int exp_first = 0, int exp_cnt = 0) -> int {
+    ResourceObject o;
+    o.kind = kind;
+    o.owner = owner;
+    o.part = part;
+    o.scope = default_object_scope(kind);
+    o.session_id = (o.scope == ObjectScope::session) ? req.session_id : 0;
+    o.name = std::move(name);
+    o.bytes = bytes;
+    o.expert_first = exp_first;
+    o.expert_count = exp_cnt;
+    o.persistent = (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft ||
+                    kind == ObjectKind::recurrent_state);
+    return m.add_object(std::move(o));
+  };
+
+  const int n_chunks =
+      (req.order == ManifestOrder::layer_by_layer && req.sub_rows > 0 && req.sub_rows < rows)
+          ? (rows + req.sub_rows - 1) / req.sub_rows
+          : 1;
+  const int emb_id = add_obj("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 32ull << 20);
+  const int head_id = add_obj("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 32ull << 20);
+  const int row_id =
+      add_obj("rows", ObjectKind::row_result, {OwnerKind::region, 0}, uint64_t(rows) * 4096ull * 2ull);
+  m.objects[size_t(row_id)].slices = n_chunks;
+
+  int dense_id[3] = {};
+  std::vector<int> exp_ids[3];
+  for (int p = 0; p < 3; ++p) {
+    dense_id[p] = add_obj("L" + std::to_string(p) + ".dense", ObjectKind::dense_weights, {OwnerKind::layer, p},
+                          32ull << 20);
+    const uint64_t gbytes = (p < 2) ? core_group_bytes : coda_group_bytes;
+    for (int g = 0; g < n_groups; ++g) {
+      exp_ids[p].push_back(add_obj("L" + std::to_string(p) + ".exp." + std::to_string(g), ObjectKind::expert_group,
+                                   {OwnerKind::layer, p}, gbytes, g, g * 8, 8));
+    }
+  }
+  int kv_id[5] = {};
+  const uint64_t kv_bytes = std::max<uint64_t>(uint64_t(ctx) * 1024ull, 1ull << 20);
+  for (int v = 0; v < 5; ++v) {
+    kv_id[v] = add_obj("V" + std::to_string(v) + ".kv", ObjectKind::kv_exact, {OwnerKind::visit, v}, kv_bytes);
+  }
+
+  // Embed step (produces all row slices)
+  {
+    ResourceStep s;
+    s.kind = StepKind::embed;
+    s.name = "embed";
+    s.rows = rows;
+    s.uses.push_back(StepUse{emb_id, 0, m.objects[size_t(emb_id)].bytes, Access::read, 0, uint64_t(rows) * 4096ull});
+    for (int c = 0; c < n_chunks; ++c) {
+      const int c_rows = (n_chunks > 1) ? std::min(req.sub_rows, rows - c * req.sub_rows) : rows;
+      const uint64_t cb = uint64_t(c_rows) * 4096ull * 2ull;
+      s.uses.push_back(StepUse{row_id, c, cb, Access::write, cb, 0, uint64_t(c) * uint64_t(std::max(req.sub_rows, 1)) * 4096ull * 2ull,
+                               uint64_t(c) * uint64_t(std::max(req.sub_rows, 1)) * 4096ull * 2ull});
+    }
+    m.steps.push_back(std::move(s));
+  }
+
+  // 5 visits: physical layers {0, 1, 0, 1, 2}
+  const int visit_phys[5] = {0, 1, 0, 1, 2};
+  for (int v = 0; v < 5; ++v) {
+    const int p = visit_phys[v];
+    for (int c = 0; c < n_chunks; ++c) {
+      const int c_rows = (n_chunks > 1) ? std::min(req.sub_rows, rows - c * req.sub_rows) : rows;
+      const uint64_t cb = uint64_t(c_rows) * 4096ull * 2ull;
+      const uint64_t off = (n_chunks > 1) ? uint64_t(c) * uint64_t(req.sub_rows) * 4096ull * 2ull : 0ull;
+      ResourceStep s;
+      s.kind = StepKind::layer;
+      s.name = "v" + std::to_string(v) + ".c" + std::to_string(c);
+      s.visit = v;
+      s.physical_layer = p;
+      s.slice = c;
+      s.rows = c_rows;
+      s.workspace_carry_bytes = uint64_t(c_rows) * 8192ull;
+      s.uses.push_back(StepUse{row_id, c, cb, Access::read_write, cb, 0, off, off});
+      s.uses.push_back(StepUse{dense_id[p], 0, m.objects[size_t(dense_id[p])].bytes, Access::read, 0, 0});
+      s.uses.push_back(StepUse{kv_id[v], 0, m.objects[size_t(kv_id[v])].bytes,
+                               req.pos_begin > 0 ? Access::read_write : Access::write,
+                               uint64_t(c_rows) * 1024ull, 0});
+      for (int eid : exp_ids[p]) {
+        const uint64_t ob = m.objects[size_t(eid)].bytes;
+        const uint64_t rip = std::min<uint64_t>(ob, uint64_t(c_rows) * (4ull << 20));
+        s.uses.push_back(StepUse{eid, 0, ob, Access::read, 0, rip});
+      }
+      m.steps.push_back(std::move(s));
+    }
+  }
+
+  // Head step (reads last slice)
+  {
+    ResourceStep s;
+    s.kind = StepKind::head;
+    s.name = "head";
+    s.rows = 1;
+    const int last_c = n_chunks - 1;
+    const int last_rows = (n_chunks > 1) ? std::min(req.sub_rows, rows - last_c * req.sub_rows) : rows;
+    const uint64_t last_b = uint64_t(last_rows) * 4096ull * 2ull;
+    const uint64_t last_off = (n_chunks > 1) ? uint64_t(last_c) * uint64_t(req.sub_rows) * 4096ull * 2ull : 0ull;
+    s.uses.push_back(StepUse{row_id, last_c, last_b, Access::read, 0, 0, last_off, 0});
+    s.uses.push_back(StepUse{head_id, 0, m.objects[size_t(head_id)].bytes, Access::read, 0, 0});
+    m.steps.push_back(std::move(s));
+  }
+  return m;
+}
+
+class SyntheticModel final : public Model {
+ public:
+  SyntheticModel() {
+    desc_ = {};
+    tree_.name = "synthetic_moe";
+    tree_.kind = ModuleKind::model;
+    ModuleNode reg;
+    reg.name = "core_region";
+    reg.kind = ModuleKind::region;
+    tree_.children.push_back(std::move(reg));
+  }
+  const flyx_model_desc& desc() const override { return desc_; }
+  int drafters() const override { return 0; }
+  const char* drafter_name(int) const override { return "none"; }
+  const char* drafter() const override { return "none"; }
+  std::vector<int> draft_widths(int) const override { return {}; }
+  int block_drafts(int) const override { return 0; }
+  int trained_ctx() const override { return 32768; }
+  bool kv_fp8_by_default() const override { return true; }
+  std::vector<flyx_node> prefill_program() const override { return {}; }
+  std::vector<flyx_node> round_program(int, int, bool) const override { return {}; }
+  const ModuleNode* model_tree() const override { return &tree_; }
+  ResourceManifest resource_manifest(const ManifestRequest& req) const override {
+    return build_synthetic_moe_manifest(req);
+  }
+  GeneratedManifest generate_tree_manifest(const ManifestRequest& req, const ManifestGenOptions& = {},
+                                           const TreePlacementSpec* = nullptr) const override {
+    GeneratedManifest gm;
+    gm.manifest = build_synthetic_moe_manifest(req);
+    return gm;
+  }
+
+ private:
+  flyx_model_desc desc_{};
+  ModuleNode tree_;
+};
+
+HardwareSpeeds make_test_speeds() {
+  HardwareSpeeds sp;
+  sp.pcie_h2d_bytes_per_ms = 24.0 * 1e6;          // 24 GB/s
+  sp.pcie_d2h_bytes_per_ms = 22.0 * 1e6;          // 22 GB/s
+  sp.stage_bytes_per_ms = 14.0 * 1e6;             // 14 GB/s
+  sp.decode_copy_bytes_per_ms = 20.0 * 1e6;       // 20 GB/s
+  sp.host_read_bytes_per_ms = 18.0 * 1e6;         // 18 GB/s
+  sp.cpu_cold_bytes_per_ms = 14.0 * 1e6;          // 14 GB/s (fast enough for CPU host_compute)
+  sp.gpu_hbm_bytes_per_ms = 600.0 * 1e6;          // 600 GB/s
+  sp.gpu_compute_flops_per_ms = 200.0 * 1e9;      // 200 TFLOP/s
+  sp.gpu_attn_flops_per_ms = 160.0 * 1e9;
+  sp.gemm_anchors = {{1, 8.0e9}, {64, 80.0e9}, {512, 160.0e9}, {4096, 200.0e9}};
+  return sp;
+}
+
+// Mock backend counting set_resource_plan invocations (verifies steady decode fast-path skips backend calls).
+struct MockBackendState {
+  int set_plan_calls = 0;
+  int last_phase = -1;
+};
+
+int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+  auto* st = reinterpret_cast<MockBackendState*>(bm);
+  ++st->set_plan_calls;
+  st->last_phase = plan ? int(plan->phase) : -1;
+  return 0;
+}
+
+void test_scope_and_session_binding() {
+  CHECK(default_object_scope(ObjectKind::dense_weights) == ObjectScope::shared);
+  CHECK(default_object_scope(ObjectKind::expert_group) == ObjectScope::shared);
+  CHECK(default_object_scope(ObjectKind::kv_exact) == ObjectScope::session);
+  CHECK(default_object_scope(ObjectKind::kv_draft) == ObjectScope::session);
+  CHECK(default_object_scope(ObjectKind::recurrent_state) == ObjectScope::session);
+  CHECK(default_object_scope(ObjectKind::row_result) == ObjectScope::pass);
+  CHECK(default_object_scope(ObjectKind::feature_tap) == ObjectScope::pass);
+
+  // Shared keys ignore session_id; session keys are distinct across sessions and preserve legacy key when session_id==0.
+  const ObjectOwner v0{OwnerKind::visit, 0};
+  const uint64_t kv_s0 = scoped_object_key(ObjectKind::kv_exact, v0, 0, ObjectScope::session, 0);
+  const uint64_t kv_legacy = default_object_key(ObjectKind::kv_exact, v0, 0);
+  const uint64_t kv_s1 = scoped_object_key(ObjectKind::kv_exact, v0, 0, ObjectScope::session, 1);
+  const uint64_t kv_s2 = scoped_object_key(ObjectKind::kv_exact, v0, 0, ObjectScope::session, 2);
+  CHECK(kv_s0 == kv_legacy);
+  CHECK(kv_s1 != kv_s0);
+  CHECK(kv_s2 != kv_s1);
+
+  const ObjectOwner l0{OwnerKind::layer, 0};
+  const uint64_t w_s1 = scoped_object_key(ObjectKind::dense_weights, l0, 0, ObjectScope::shared, 1);
+  const uint64_t w_s2 = scoped_object_key(ObjectKind::dense_weights, l0, 0, ObjectScope::shared, 2);
+  CHECK(w_s1 == w_s2);
+
+  SyntheticModel model;
+  SessionBinding s1;
+  s1.session_id = 42;
+  s1.pos_begin = 65536;
+  s1.context_cap = 131072;
+  s1.kv_draft = true;
+  const BoundModelTree bm = model.bind_session(s1);
+  CHECK(bm.valid());
+  CHECK(bm.resolve_key(ObjectKind::kv_exact, v0, 0) != kv_legacy);
+  CHECK(bm.resolve_key(ObjectKind::dense_weights, l0, 0) == default_object_key(ObjectKind::dense_weights, l0, 0));
+  const ManifestRequest mr = bm.make_request(32768, /*is_decode=*/false, ManifestOrder::layer_by_layer, 4096, 32768);
+  CHECK(mr.pos_begin == 65536);
+  CHECK(mr.context == 131072);
+  CHECK(mr.session_id == 42);
+  CHECK(mr.kv_draft);
+}
+
+void test_2d_steady_home_prioritizes_high_density_layers() {
+  SyntheticModel model;
+  HardwareSpeeds speeds = make_test_speeds();
+  UnifiedPlanner planner;
+
+  // Budget = 1.4 GiB: fits all 3 dense layers (96 MiB) + head/embed (64 MiB) + KV (~40 MiB) + all 16 core expert
+  // groups (2 layers x 8 groups x 64 MiB = 1024 MiB), leaving room for only ~1 coda group (128 MiB) instead of
+  // starving the 2x-visited core layers!
+  PlanRequest req;
+  req.speeds = &speeds;
+  req.build_manifest = [&](const ManifestRequest& mr) { return model.resource_manifest(mr); };
+  req.state.budgets.device_bytes = 1400ull << 20;
+  req.state.budgets.pinned_bytes = 4096ull << 20;
+  req.state.budgets.ram_bytes = 8192ull << 20;
+  req.work.rows = 1;
+  req.work.max_ctx = 8192;
+  req.work.is_decode_round = true;
+  req.work.allow_host_compute = true;
+
+  const UnifiedPlan r_home = planner.solve_steady_layout(req, 8192);
+  CHECK(r_home.ok);
+  CHECK(r_home.is_steady_home);
+  CHECK(r_home.phase == 1);
+  CHECK(r_home.layers.size() == 7);  // embed + 5 visits + head
+  // All dense layers resident (height axis kept whole for fast decode).
+  for (size_t i = 1; i <= 5; ++i) CHECK(r_home.layers[i].dense_on_device);
+  // Looped core visits (visits 0..3 -> layers 0,1) should hold MORE resident experts than coda visit 4 (layer 2).
+  CHECK(r_home.layers[1].resident_experts > r_home.layers[5].resident_experts);
+  CHECK(r_home.layers[1].resident_experts == 64);  // all 8 groups x 8 experts resident on high-density core!
+  CHECK(r_home.layers[5].cold_on_cpu);             // cold coda experts assigned to host_compute!
+
+  // Second call at ctx 7900 (same 8K bucket as 8192) hits home cache immediately.
+  const UnifiedPlan r_home2 = planner.solve_steady_layout(req, 7900);
+  CHECK(r_home2.ok);
+  CHECK(r_home2.layout_hash == r_home.layout_hash);
+  CHECK(planner.home_cache_hits() >= 1);
+}
+
+void test_unified_loop_prefill_to_steady_decode_no_horizon() {
+  SyntheticModel model;
+  HardwareSpeeds speeds = make_test_speeds();
+  SpeedFeedbackQueue feedback_q;
+  UnifiedPlanner planner;
+  PlanAllocator allocator;
+
+  MockBackendState mock_bm{};
+  flyx_backend_api mock_api{};
+  mock_api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  mock_api.struct_size = sizeof(flyx_backend_api);
+  mock_api.set_resource_plan = mock_set_resource_plan;
+
+  LoopContext lctx;
+  lctx.api = &mock_api;
+  lctx.bmodel = reinterpret_cast<flyx_bmodel*>(&mock_bm);
+  lctx.model = &model;
+  lctx.planner = &planner;
+  lctx.allocator = &allocator;
+  lctx.speeds = &speeds;
+  lctx.feedback_queue = &feedback_q;
+  lctx.model_name = "synthetic_moe";
+  lctx.snapshot_state = [&](const WorkBatch&) {
+    RuntimeStateSnapshot st;
+    st.active_phase = allocator.active_phase();
+    st.active_layout_hash = allocator.active_layout_hash();
+    st.current_layers = allocator.active_layers();
+    st.budgets.device_bytes = 1900ull << 20;
+    st.budgets.pinned_bytes = 4096ull << 20;
+    st.budgets.ram_bytes = 8192ull << 20;
+    st.max_prefill_rows = 8192;
+    st.min_shape_rows = 512;
+    return st;
+  };
+
+  SessionBinding sb;
+  sb.session_id = 7;
+  sb.pos_begin = 0;
+  sb.context_cap = 16384;
+
+  UnifiedExecutionLoop loop;
+  loop.bind(lctx, sb);
+
+  // Run one unified while(!done) loop: 1 wide prefill pass (4096 rows) followed by 10 decode rounds!
+  WorkBatch init;
+  init.rows = 4096;
+  init.pos_begin = 0;
+  init.max_ctx = 16384;
+  init.session_id = 7;
+  init.is_decode_round = false;
+
+  int prefill_steps = 0;
+  int decode_steps = 0;
+  int set_plans_after_first_decode = 0;
+  std::string err;
+
+  const bool ok = loop.run_while_not_done(
+      init,
+      [&](const PreparedStep& prep, const WorkBatch& w) -> StepExecutionResult {
+        StepExecutionResult res;
+        res.ok = prep.ok;
+        if (!w.is_decode_round) {
+          ++prefill_steps;
+          CHECK(prep.plan.phase == 0);
+          CHECK(prep.plan.exec_ms > 0.0);
+          CHECK(prep.plan.move_home_ms >= 0.0);
+          res.metrics.rows = w.rows;
+          res.metrics.is_decode_round = false;
+          res.metrics.total_flops = 1e12;
+          res.metrics.total_weight_bytes = 1e9;
+          res.metrics.compute_ms = 25.0;
+          res.metrics.h2d_bytes = 512ull << 20;
+          res.metrics.h2d_ms = 22.0;
+        } else {
+          ++decode_steps;
+          CHECK(prep.plan.phase == 1);
+          if (decode_steps == 1) {
+            set_plans_after_first_decode = mock_bm.set_plan_calls;
+          } else {
+            // Steady decode rounds 2..10 MUST hit fast path: 0 new set_resource_plan calls, 0 moves!
+            CHECK(prep.allocated.already_active);
+            CHECK(mock_bm.set_plan_calls == set_plans_after_first_decode);
+          }
+          res.metrics.rows = 1;
+          res.metrics.is_decode_round = true;
+          res.metrics.total_weight_bytes = 256ull << 20;
+          res.metrics.compute_ms = 5.0;
+        }
+        res.done = (decode_steps >= 10);
+        return res;
+      },
+      [&](const StepExecutionResult& res, WorkBatch* w) -> bool {
+        if (res.done) return false;
+        w->pos_begin += w->rows;
+        w->rows = 1;
+        w->is_decode_round = true;
+        return true;
+      },
+      &err);
+
+  if (!ok) std::fprintf(stderr, "run_while_not_done error: %s\n", err.c_str());
+  CHECK(ok);
+  CHECK(prefill_steps == 1);
+  CHECK(decode_steps == 10);
+  CHECK(loop.steady_fast_path_hits() >= 9);
+  CHECK(allocator.fast_path_skips() >= 9);
+  CHECK(mock_bm.set_plan_calls == 2);  // exactly 1 prefill publish + 1 return-to-R_home publish!
+  CHECK(feedback_q.pending() >= 1);    // async feedback queued without mutating speeds mid-decode!
+  CHECK(feedback_q.drain_into(&speeds) >= 1);
+  CHECK(speeds.online_samples >= 1);   // async feedback queue refined HardwareSpeeds for next request!
+}
+
+void test_feedback_queue_bounded_and_ewma() {
+  HardwareSpeeds sp = make_test_speeds();
+  const double orig_h2d = sp.pcie_h2d_bytes_per_ms;
+  SpeedFeedbackQueue q(4);
+  for (int i = 0; i < 6; ++i) {
+    ExecutionMetrics m;
+    m.rows = 1024;
+    m.h2d_bytes = 128ull << 20;
+    m.h2d_ms = 4.0;  // ~33.5 GB/s > 24 GB/s
+    q.push(m);
+  }
+  CHECK(q.dropped() == 2);
+  CHECK(q.pending() == 4);
+  const size_t drained = q.drain_into(&sp);
+  CHECK(drained == 4);
+  CHECK(sp.pcie_h2d_bytes_per_ms > orig_h2d);
+  CHECK(sp.online_samples == 4);
+}
+
+}  // namespace
+
+int main() {
+  test_scope_and_session_binding();
+  test_2d_steady_home_prioritizes_high_density_layers();
+  test_unified_loop_prefill_to_steady_decode_no_horizon();
+  test_feedback_queue_bounded_and_ewma();
+  if (g_fails > 0) {
+    std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
+    return 1;
+  }
+  std::printf("unified_execution_loop_test: PASSED (%d checks)\n", g_checks);
+  return 0;
+}

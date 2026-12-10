@@ -3101,6 +3101,7 @@ void test_prefill_borrows_exec(const std::string& model_path) {
   auto cpu_eng = load_engine(model_path, "cpu_ref", {.max_ctx = 2048, .prefill_chunk = 256});
   g_fake_borrow.cpu = cpu_eng->api();
   g_fake_borrow_api = *g_fake_borrow.cpu;
+  g_fake_borrow_api.set_resource_plan = nullptr;
   g_fake_borrow_api.name = "test-prefill-borrow";
   g_fake_borrow_api.last_error = fake_borrow_last_error;
   g_fake_borrow_api.probe = fake_borrow_probe;

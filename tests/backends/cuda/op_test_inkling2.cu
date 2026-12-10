@@ -5613,6 +5613,29 @@ void test_dspark() {
       ops::rmsnorm(mixed.data(), nw.data(), H, eps, 0.0, &want[size_t(r) * H]);
     }
     expect("dspark_ctx_mix_norm", got, want, 1e-5);
+    // Paged feature_tap variant must be bit-identical to interleaved dspark_ctx_mix_norm.
+    std::vector<float*> d_taps(size_t(nt), nullptr);
+    std::vector<const float*> tap_ptrs(size_t(nt), nullptr);
+    for (int t = 0; t < nt; ++t) {
+      Vec plane(size_t(R) * H);
+      for (int r = 0; r < R; ++r)
+        for (int i = 0; i < H; ++i) plane[size_t(r) * H + i] = feats[(size_t(r) * nt + t) * H + i];
+      d_taps[size_t(t)] = up(plane);
+      tap_ptrs[size_t(t)] = d_taps[size_t(t)];
+    }
+    float* dout_taps = dev<float>(size_t(R) * H);
+    dspark_ctx_mix_norm_taps(tap_ptrs.data(), dm, dnw, eps, nt, R, H, dout_taps, 0);
+    Vec got_taps = down(dout_taps, size_t(R) * H);
+    expect("dspark_ctx_mix_norm_taps", got_taps, got, 0.0);
+    float* d_packed = dev<float>(size_t(4) * nt * H);
+    tap_pack_rows(tap_ptrs.data(), nt, 3, 4, H, d_packed, nt * H, 0);
+    Vec got_packed = down(d_packed, size_t(4) * nt * H);
+    Vec want_packed(feats.begin() + size_t(3) * nt * H, feats.begin() + size_t(7) * nt * H);
+    for (double& x : want_packed) x = double(float(x));
+    expect("tap_pack_rows", got_packed, want_packed, 0.0);
+    cudaFree(d_packed);
+    cudaFree(dout_taps);
+    for (float* p : d_taps) cudaFree(p);
     cudaFree(df);
     cudaFree(dm);
     cudaFree(dnw);

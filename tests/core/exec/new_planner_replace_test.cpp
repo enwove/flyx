@@ -277,6 +277,7 @@ void reset_replace_delegate(const flyx_backend_api* base) {
   g_rep = ReplaceDelegateState{};
   g_rep.base = base;
   g_rep.api = *base;
+  g_rep.api.set_resource_plan = nullptr;
   g_rep.api.name = "test-p7-replace";
   g_rep.api.abi_version = FLYX_BACKEND_ABI_VERSION;
   g_rep.api.struct_size = sizeof(flyx_backend_api);
