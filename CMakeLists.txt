@@ -270,6 +270,7 @@ endif()
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
 add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.cpp
+            models/common/model_tree_builder.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp models/inkling2/model_tree.cpp

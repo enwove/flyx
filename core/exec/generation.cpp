@@ -30,37 +30,6 @@ int output_limit(const Engine& engine, const GenerateRequest& request) {
 int64_t unified_ctx_bucket(int64_t ctx) {
   return ctx <= 4096 ? 4096 : ((ctx + 4095) / 4096) * 4096;
 }
-
-void fill_kv_indexer_policy(const EngineOptions& opt, bool* kv_draft_out,
-                            std::optional<bool>* force_kv_indexed_out) {
-  interfaces::KvMethodSpec spec;
-  if (!interfaces::parse_kv_method(opt.kv_method, &spec, nullptr) ||
-      spec.kind == interfaces::KvMethodKind::kExact || opt.draft_trees) {
-    *kv_draft_out = false;
-    *force_kv_indexed_out = false;
-  } else if (spec.kind == interfaces::KvMethodKind::kStrata ||
-             !interfaces::backend_opt_get_switch(opt.backend_options).empty()) {
-    *kv_draft_out = true;
-    *force_kv_indexed_out = true;
-  } else {
-    *kv_draft_out = true;
-    *force_kv_indexed_out = std::nullopt;
-  }
-}
-
-// Representative speculative verify draft width for steady R_home planning: reflects the real multi-row cold-expert
-// touch rate when a drafter is active without oscillating per adaptive round.
-int unified_decode_round_width(const Engine& e) {
-  if (std::string(e.drafter()) == "none" || e.model().drafters() == 0) return 0;
-  if (e.options().width > 0) return e.options().width;
-  int max_w = 0;
-  const auto& ws = e.widths();
-  const auto& ds = e.round_drafters();
-  for (size_t i = 0; i < ws.size() && i < ds.size(); ++i) {
-    if (ds[i] >= 0 && ws[i] > max_w) max_w = ws[i];
-  }
-  return std::min(max_w, 4);
-}
 }
 
 Generation::Generation(Session* s, const GenerateRequest& req, TextSink sink)
@@ -426,7 +395,7 @@ bool Generation::admit(bool wait) {
     sb.context_cap = e_->options().max_ctx;
     sb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
     std::optional<bool> unused_force_idx;
-    fill_kv_indexer_policy(e_->options(), &sb.kv_draft, &unused_force_idx);
+    e_->fill_kv_indexer_policy(&sb.kv_draft, &unused_force_idx);
     sb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
     sb.expert_group_size = 8;
     unified_loop_.bind(e_->make_unified_loop_context(), sb);
@@ -1627,18 +1596,9 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
       // Unified loop stage 1-3 for decode/speculative round:
       // Steady rounds #2..#N hit UnifiedPlanner + PlanAllocator fast-path cache in microseconds (0 moves, 0 VMM).
       // Bucket-crossing replans are drained cleanly in Generation::round() when in_flight_ == 0.
-      plan::WorkBatch dec_work;
-      dec_work.rows = 1 + std::max(0, round.width);
-      dec_work.pos_begin =
+      const int64_t dec_pos =
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
-      dec_work.max_ctx = e_->options().max_ctx;
-      dec_work.session_id = 0;
-      dec_work.round_width = unified_decode_round_width(*e_);
-      dec_work.is_decode_round = true;
-      dec_work.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-      fill_kv_indexer_policy(e_->options(), &dec_work.kv_draft, &dec_work.force_kv_indexed);
-      dec_work.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
-      dec_work.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
+      const plan::WorkBatch dec_work = e_->make_unified_work_batch(1 + std::max(0, round.width), dec_pos, true);
       const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
       if (!prep.ok) {
         if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
@@ -1969,17 +1929,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   if (!unified_active_) return true;
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  plan::WorkBatch dec_work;
-  dec_work.rows = 1;
-  dec_work.pos_begin = live_pos;
-  dec_work.max_ctx = e_->options().max_ctx;
-  dec_work.session_id = 0;
-  dec_work.round_width = unified_decode_round_width(*e_);
-  dec_work.is_decode_round = true;
-  dec_work.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-  fill_kv_indexer_policy(e_->options(), &dec_work.kv_draft, &dec_work.force_kv_indexed);
-  dec_work.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
-  dec_work.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
+  const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, live_pos, true);
   const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
@@ -2010,20 +1960,7 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
   const int remaining = std::max(1, n_ - pos_);
   const int next_cut = cut_ < cuts_.size() ? cuts_[cut_] : n_;
 
-  auto build_wide_work = [&](int rows) {
-    plan::WorkBatch wb;
-    wb.rows = rows;
-    wb.pos_begin = pos_;
-    wb.max_ctx = e_->options().max_ctx;
-    wb.session_id = 0;
-    wb.round_width = unified_decode_round_width(*e_);
-    wb.is_decode_round = false;
-    wb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-    fill_kv_indexer_policy(e_->options(), &wb.kv_draft, &wb.force_kv_indexed);
-    wb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
-    wb.allow_host_compute = (e_->options().backend_options.find("expert_hybrid=0") == std::string::npos);
-    return wb;
-  };
+  auto build_wide_work = [&](int rows) { return e_->make_unified_work_batch(rows, pos_, false); };
 
   if (!unified_prefill_planned_) {
     // Plan once across the whole remaining prompt (e.g. 32K or 128K) so multi-pass chunked prefill never

@@ -507,6 +507,10 @@ class Engine {
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
   exec::LoopContext make_unified_loop_context();
+  void fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const;
+  int unified_decode_round_width() const;
+  plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
+                                          uint64_t session_id = 0) const;
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
   const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
   const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }

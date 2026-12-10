@@ -14442,39 +14442,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan::UnifiedPlan load_r_home;
   plan::WorkBatch load_dec_work;
   if (hardware_speeds_.valid()) {
-    load_dec_work.rows = 1;
-    load_dec_work.pos_begin = 0;
-    load_dec_work.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
-    load_dec_work.is_decode_round = true;
-    load_dec_work.kv_fp8 = kv_fp8;
-    {
-      interfaces::KvMethodSpec kv_spec;
-      if (!interfaces::parse_kv_method(opt_.kv_method, &kv_spec, nullptr) ||
-          kv_spec.kind == interfaces::KvMethodKind::kExact || opt_.draft_trees) {
-        load_dec_work.kv_draft = false;
-        load_dec_work.force_kv_indexed = false;
-      } else if (kv_spec.kind == interfaces::KvMethodKind::kStrata ||
-                 !interfaces::backend_opt_get_switch(opt_.backend_options).empty()) {
-        load_dec_work.kv_draft = true;
-        load_dec_work.force_kv_indexed = true;
-      } else {
-        load_dec_work.kv_draft = true;
-        load_dec_work.force_kv_indexed = std::nullopt;
-      }
-    }
-    load_dec_work.speculation = spec;
-    if (spec) {
-      if (opt_.width > 0) {
-        load_dec_work.round_width = opt_.width;
-      } else {
-        int max_w = 0;
-        for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i) {
-          if (plans_.drafters[i] >= 0 && plans_.widths[i] > max_w) max_w = plans_.widths[i];
-        }
-        load_dec_work.round_width = std::min(max_w, 4);
-      }
-    }
-    load_dec_work.allow_host_compute = (opt_.backend_options.find("expert_hybrid=0") == std::string::npos);
+    load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext lctx = make_unified_loop_context();
     plan::PlanRequest hreq;
     hreq.state = lctx.snapshot_state(load_dec_work);
@@ -15559,6 +15527,48 @@ exec::LoopContext Engine::make_unified_loop_context() {
     return std::nullopt;
   };
   return ctx;
+}
+
+void Engine::fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const {
+  interfaces::KvMethodSpec kv_spec;
+  if (!interfaces::parse_kv_method(opt_.kv_method, &kv_spec, nullptr) ||
+      kv_spec.kind == interfaces::KvMethodKind::kExact || opt_.draft_trees) {
+    if (kv_draft_out) *kv_draft_out = false;
+    if (force_kv_indexed_out) *force_kv_indexed_out = false;
+  } else if (kv_spec.kind == interfaces::KvMethodKind::kStrata ||
+             !interfaces::backend_opt_get_switch(opt_.backend_options).empty()) {
+    if (kv_draft_out) *kv_draft_out = true;
+    if (force_kv_indexed_out) *force_kv_indexed_out = true;
+  } else {
+    if (kv_draft_out) *kv_draft_out = true;
+    if (force_kv_indexed_out) *force_kv_indexed_out = std::nullopt;
+  }
+}
+
+int Engine::unified_decode_round_width() const {
+  if (!model_ || drafter() == "none" || model_->drafters() == 0) return 0;
+  if (opt_.width > 0) return opt_.width;
+  int max_w = 0;
+  for (size_t i = 0; i < plans_.widths.size() && i < plans_.drafters.size(); ++i) {
+    if (plans_.drafters[i] >= 0 && plans_.widths[i] > max_w) max_w = plans_.widths[i];
+  }
+  return std::min(max_w, 4);
+}
+
+plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
+                                                uint64_t session_id) const {
+  plan::WorkBatch wb;
+  wb.rows = std::max(rows, 1);
+  wb.pos_begin = std::max<int64_t>(pos_begin, 0);
+  wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
+  wb.session_id = session_id;
+  wb.round_width = unified_decode_round_width();
+  wb.is_decode_round = is_decode_round;
+  wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+  fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);
+  wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
+  wb.allow_host_compute = (opt_.backend_options.find("expert_hybrid=0") == std::string::npos);
+  return wb;
 }
 
 flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err) {
