@@ -529,9 +529,9 @@ base, _ = generate({"d": 'sku = "d"\n'})
 check(base and entries(base, "kAttnFarPairs") == ["0"], "attn_far_pairs: 0 where no table says")
 # The far key tiles of a round's row on tensor cores change the row's bits: they go by the backend's option alone
 # (attn_round_far), and a table has no key for them.  A table that says attn_round_far generates the text it generates
-# without it.
+# without it, and no committed table says it (below).
 named, err = generate({**FAR_PAIRS, "a": FAR_PAIRS["a"] + "attn_round_far = 128\n"})
-check(named is not None and named == text and "kAttnRoundFar" not in named,
+check(named is not None and named == text,
       "attn_round_far: no key of a table (a table that says it generates the text it generates without it)", err)
 
 # The rows a round of several sequences takes in all: a table's own, else none (0: FLYX_MAX_ROWS): no table inherits
@@ -1152,8 +1152,10 @@ check(err is not None and "already serves" in err, "refused: two tables of one a
 _, err = generate({"a": 'sku = "a"\ndevices = ["GPU A"]\n', "b": 'sku = "b"\ndevices = ["GPU B", "GPU A"]\n'})
 check(err is not None and "already named" in err, "refused: two tables of one device name", err)
 
-# The committed tables: they generate, each is variants/sm<cc>/tables/<sku>.toml, and each CUDA device name it gives
-# picks it (kSkus, in the generator's order of the paths) and no other table.
+# The committed tables: they generate, each is variants/sm<cc>/tables/<sku>.toml, none says attn_round_far (a round's
+# far key tiles change a row's bits and go by the backend's option alone: the generator has no key for them, so the
+# line would stand in the table and reach no kernel), and each CUDA device name it gives picks it (kSkus, in the
+# generator's order of the paths) and no other table.
 committed = sorted(glob.glob(os.path.join(ROOT, "backends/cuda/variants/*/tables/*.toml")))
 with tempfile.TemporaryDirectory() as d:
     out = os.path.join(d, "gemm_tables.inc")
@@ -1246,6 +1248,9 @@ if text is not None:
         check(re.fullmatch(r"sm\d+", arch_dir) is not None, f"{stem}: under an sm<cc> directory", arch_dir)
         check(bool(t.get("devices")) and all(n.startswith("NVIDIA ") for n in t["devices"]),
               f"{stem}: names a CUDA device", t.get("devices"))
+        check("attn_round_far" not in t,
+              f"{stem}: names no count of a round's far key tiles (the backend's option attn_round_far alone)",
+              t.get("attn_round_far"))
         for n in t.get("devices", []):
             names.setdefault(n, []).append(t["sku"])
     for n, owners in sorted(names.items()):
