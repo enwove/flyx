@@ -9899,7 +9899,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                    int dw_abi, int session_limit, bool requested_trees, std::string* err) {
   new_planner_ = {};
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
-  const ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
+  const bool unified_manifest_load =
+      !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) && flyx_backend_has_exact_load(api_) &&
+      model_ && model_->model_tree() != nullptr;
+  ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
+  if (unified_manifest_load && cold_opt_res.forced_path == interfaces::ColdExpertPath::gpu_and_cpu) {
+    // On the unified paged manifest path, PagedRuntime lazily owns HybridPool per object according to
+    // UnifiedPlanner's ComputeTarget::cpu, so initial load stays on mapped host slabs (avoiding legacy hybrid
+    // double-billing and duplicate pool startup when --backend-opt expert_hybrid=1 is passed).
+    cold_opt_res.forced_path = interfaces::ColdExpertPath::gpu_reads_ram;
+  }
   auto emit_trace_refusal = [&](const std::string& reason) {
     if (!opt_.plan_trace_path.empty()) {
       trace_append_line(opt_.plan_trace_path, plan::format_load_refusal_trace(reason));
@@ -14466,17 +14475,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
     }
     if (load_r_home.ok && opt_.verbose) {
-      int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0;
+      int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
       for (size_t li = 1; li + 1 < load_r_home.layers.size(); ++li) {
         ++n_layers;
         if (load_r_home.layers[li].dense_on_device) ++dense_gpu;
+        if (load_r_home.layers[li].cold_on_cpu) ++cpu_cold_layers;
         min_exp = std::min(min_exp, load_r_home.layers[li].resident_experts);
         max_exp = std::max(max_exp, load_r_home.layers[li].resident_experts);
       }
       if (min_exp == INT32_MAX) min_exp = 0;
-      log::info("flyx: unified R_home solved from walk (kv=%s): %d/%d dense on GPU, experts/layer %d..%d, held peak %.1f MiB",
-                load_r_home.kv_indexed ? "strata" : "exact", dense_gpu, n_layers, min_exp, max_exp,
-                double(load_r_home.held_peak_bytes) / double(1ull << 20));
+      log::info("flyx: unified R_home solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, experts/layer %d..%d, "
+                "held peak %.1f MiB",
+                load_r_home.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
+                dense_gpu, n_layers, min_exp, max_exp, double(load_r_home.held_peak_bytes) / double(1ull << 20));
     }
   }
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
@@ -15567,7 +15578,10 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);
   wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
-  wb.allow_host_compute = (opt_.backend_options.find("expert_hybrid=0") == std::string::npos);
+  const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
+  const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
+  wb.allow_host_compute = (eh != "0" && ep != "mapped");
+  wb.force_host_compute = (eh == "1" || eh == "2" || ep == "hybrid");
   return wb;
 }
 

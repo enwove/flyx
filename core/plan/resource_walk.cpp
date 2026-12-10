@@ -962,6 +962,11 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
       fo.host_pageable = -1;
     }
     fo.keep = keep_to_abi(k);
+    if (walk_plan && o.id >= 0 && size_t(o.id) < walk_plan->compute_target.size()) {
+      fo.compute_target = int32_t(walk_plan->compute_target[size_t(o.id)]);
+    } else {
+      fo.compute_target = (k == Keep::host_read) ? FLYX_RES_COMPUTE_GPU_HOST_READ : FLYX_RES_COMPUTE_GPU;
+    }
     fo.key = key;
     fo.bytes = o.bytes;
     fo.max_bytes = max_b;

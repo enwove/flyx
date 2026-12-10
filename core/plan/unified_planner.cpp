@@ -93,15 +93,19 @@ std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const 
 void populate_key_sets(const ResourceManifest& m, const WalkPlan& wp, UnifiedPlan* out) {
   out->resident_keys.clear();
   out->host_read_keys.clear();
+  out->host_compute_keys.clear();
   out->off_gpu_keys.clear();
   for (const ResourceObject& o : m.objects) {
     if (o.id < 0 || size_t(o.id) >= wp.keep.size()) continue;
+    const size_t id = size_t(o.id);
     const uint64_t k = object_key_of(o);
-    const Keep keep = wp.keep[size_t(o.id)];
+    const Keep keep = wp.keep[id];
+    const bool is_cpu_compute = (id < wp.compute_target.size() && wp.compute_target[id] == FLYX_RES_COMPUTE_CPU);
     if (keep == Keep::resident) {
       out->resident_keys.insert(k);
     } else if (keep == Keep::host_read) {
       out->host_read_keys.insert(k);
+      if (is_cpu_compute) out->host_compute_keys.insert(k);
       out->off_gpu_keys.insert(k);
     } else if (keep == Keep::streamed) {
       out->off_gpu_keys.insert(k);
@@ -189,6 +193,7 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
   for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i) {
     h = fnv1a_mix(h, object_key_of(manifest.objects[i]));
     h = fnv1a_mix(h, uint64_t(wp.keep[i]));
+    if (i < wp.compute_target.size()) h = fnv1a_mix(h, uint64_t(wp.compute_target[i]));
     if (i < wp.host_pageable.size()) h = fnv1a_mix(h, uint64_t(wp.host_pageable[i]));
     if (i < wp.hold_between_uses.size()) h = fnv1a_mix(h, uint64_t(wp.hold_between_uses[i]));
   }
@@ -207,7 +212,7 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, k.session_id);
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
                        (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
-                       (uint64_t(k.prev_kv_indexed) << 6));
+                       (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7));
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   return size_t(h);
@@ -249,7 +254,9 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     const double hr = req.speeds->host_read_bytes_per_ms > 0.0 ? req.speeds->host_read_bytes_per_ms
                                                                : req.speeds->pcie_h2d_bytes_per_ms;
     const uint64_t pcie_b = uint64_t(std::max<int64_t>(0, std::llround(hr / 5e6)));
-    coarse_speeds_key |= ((hbm_b & 0x7fffull) << 1) | ((pcie_b & 0xffffull) << 16);
+    const uint64_t cpu_b =
+        uint64_t(std::max<int64_t>(0, std::llround(req.speeds->cpu_cold_bytes_per_ms / 5e6)));
+    coarse_speeds_key |= ((hbm_b & 0x7fffull) << 1) | ((pcie_b & 0xffffull) << 16) | ((cpu_b & 0xffffull) << 32);
   }
   HomeCacheKey ckey;
   ckey.ctx_bucket = ctx_bucket_of(active_ctx);
@@ -266,6 +273,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.prev_kv_indexed = req.state.active_kv_indexed;
   ckey.speculation = req.work.speculation;
   ckey.allow_host_compute = req.work.allow_host_compute;
+  ckey.force_host_compute = req.work.force_host_compute;
   ckey.round_width = std::max(req.work.round_width, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
 
@@ -559,17 +567,73 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Decide cold expert execution mode: CPU host_compute vs GPU PCIe host_read.
-    const bool prefer_cpu_cold =
-        req.work.allow_host_compute && req.speeds &&
-        (req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
-         (req.speeds->host_read_bytes_per_ms <= 0.0 ||
-          req.speeds->cpu_cold_bytes_per_ms >= req.speeds->host_read_bytes_per_ms * 0.65));
+    // Decide cold expert execution target per physical layer from first-principles overlap physics:
+    //   gpu_host_read: T_gpu(hot) + B_cold / R_host_read
+    //   cpu:           max(T_gpu(hot), B_cold / R_cpu_cold + T_handoff)
+    // A layer assigns its off-GPU expert_group objects to ComputeTarget::cpu when CPU overlap is strictly
+    // faster than PCIe host_read (or when force_host_compute is explicitly requested).
+    std::unordered_map<int, bool> layer_use_cpu_cold;
+    if (req.work.force_host_compute) {
+      for (const ResourceObject& o : m.objects) {
+        if (o.kind == ObjectKind::expert_group && wp.keep[size_t(o.id)] != Keep::resident) {
+          layer_use_cpu_cold[o.owner.index] = true;
+        }
+      }
+    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bytes_per_ms > 0.0) {
+      std::unordered_map<int, double> layer_pcie_ms;
+      std::unordered_map<int, double> layer_cpu_ms;
+      for (size_t s = 0; s < m.steps.size(); ++s) {
+        int exp_layer = -1;
+        uint64_t cold_exp_bytes = 0;
+        uint64_t other_pcie_bytes = 0;
+        uint64_t other_pcie_kv = 0;
+        for (const auto& u : m.steps[s].uses) {
+          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
+          if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
+          const ResourceObject& o = m.objects[size_t(u.object)];
+          const uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          if (o.kind == ObjectKind::expert_group) {
+            exp_layer = o.owner.index;
+            cold_exp_bytes += b;
+          } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
+            other_pcie_kv += b;
+          } else {
+            other_pcie_bytes += b;
+          }
+        }
+        if (exp_layer < 0 || cold_exp_bytes == 0) continue;
+        StepWorkEstimate w_hot = req.estimate_step_work ? req.estimate_step_work(m, int(s), dec_rows, active_ctx)
+                                                        : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        w_hot.weight_read_bytes = std::max(0.0, w_hot.weight_read_bytes - double(cold_exp_bytes + other_pcie_bytes));
+        w_hot.kv_read_bytes = std::max(0.0, w_hot.kv_read_bytes - double(other_pcie_kv));
+
+        const double other_pcie = req.speeds->price_host_read_ms(other_pcie_bytes + other_pcie_kv);
+        const double cost_pcie =
+            req.speeds->price_step_compute_ms(w_hot, dec_rows) + req.speeds->price_host_read_ms(cold_exp_bytes) +
+            other_pcie;
+
+        StepWorkEstimate w_cpu = w_hot;
+        w_cpu.cold_weight_bytes += double(cold_exp_bytes);
+        w_cpu.row_handoff_bytes += double(dec_rows) * 4096.0;
+        const double cost_cpu = req.speeds->price_step_compute_ms(w_cpu, dec_rows) + other_pcie;
+
+        layer_pcie_ms[exp_layer] += cost_pcie;
+        layer_cpu_ms[exp_layer] += cost_cpu;
+      }
+      for (const auto& [p, pcie_ms] : layer_pcie_ms) {
+        layer_use_cpu_cold[p] = (layer_cpu_ms[p] < pcie_ms);
+      }
+    }
+
+    wp.compute_target.assign(N, FLYX_RES_COMPUTE_GPU);
     for (const ResourceObject& o : m.objects) {
       const size_t id = size_t(o.id);
       if (o.kind == ObjectKind::expert_group && wp.keep[id] != Keep::resident) {
-        locs[id] = prefer_cpu_cold ? ObjectLocation::host_compute : ObjectLocation::host_read;
+        const auto it = layer_use_cpu_cold.find(o.owner.index);
+        const bool use_cpu = (it != layer_use_cpu_cold.end()) && it->second;
+        locs[id] = use_cpu ? ObjectLocation::host_compute : ObjectLocation::host_read;
       }
+      wp.compute_target[id] = uint8_t(interfaces::compute_target_of(locs[id]));
     }
 
     WalkResult wr = walk(m, wp, wopt);

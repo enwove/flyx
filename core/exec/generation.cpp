@@ -1939,17 +1939,19 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   unified_decode_ctx_bucket_ = unified_ctx_bucket(live_pos);
   unified_replan_due_ = false;
   if (e_->options().verbose && !prep.allocated.already_active) {
-    int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0;
+    int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
     for (size_t li = 1; li + 1 < prep.plan.layers.size(); ++li) {
       ++n_layers;
       if (prep.plan.layers[li].dense_on_device) ++dense_gpu;
+      if (prep.plan.layers[li].cold_on_cpu) ++cpu_cold_layers;
       min_exp = std::min(min_exp, prep.plan.layers[li].resident_experts);
       max_exp = std::max(max_exp, prep.plan.layers[li].resident_experts);
     }
     if (min_exp == INT32_MAX) min_exp = 0;
-    log::info("flyx: unified decode R_home (pos=%lld, kv=%s): %d/%d dense, experts/layer %d..%d, held=%.1f MiB, "
-              "alloc=%.1f ms",
-              (long long)live_pos, prep.plan.kv_indexed ? "strata" : "exact", dense_gpu, n_layers, min_exp, max_exp,
+    log::info("flyx: unified decode R_home (pos=%lld, kv=%s, cold=%s): %d/%d dense, experts/layer %d..%d, "
+              "held=%.1f MiB, alloc=%.1f ms",
+              (long long)live_pos, prep.plan.kv_indexed ? "strata" : "exact",
+              cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers, min_exp, max_exp,
               double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.allocate_ms);
   }
   return true;

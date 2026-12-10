@@ -1895,6 +1895,9 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
   copy_for(s, ps.strata, rows, r->prefix, true, prefill_locked);
   r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (r->flat >= 0) r->key.second |= (r->flat + 1) << 10;
+  if (s->m->offload && s->m->offload->hybrid()) {
+    ensure_seq_hybrid_box(s->m, s);
+  }
   if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
     // One revision read per row class so a round's graph key, wake and timing arm always agree:
     // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).

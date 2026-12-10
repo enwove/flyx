@@ -183,20 +183,26 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       wp.pull_ahead = p.walk_plan.pull_ahead;
       wp.stage_ahead = p.walk_plan.stage_ahead;
       wp.host_pageable.assign(manifest.objects.size(), 0);
+      wp.compute_target.assign(manifest.objects.size(), FLYX_RES_COMPUTE_GPU);
       for (const auto& o : manifest.objects) {
         const uint64_t k = key_of(o);
         const size_t id = size_t(o.id);
-        if (p.resident_keys.count(k)) wp.keep[id] = plan::Keep::resident;
-        else if (p.host_read_keys.count(k)) wp.keep[id] = plan::Keep::host_read;
-        else if (o.kind == interfaces::ObjectKind::kv_draft && !ckey.kv_indexed)
-          wp.keep[id] = plan::Keep::lent;
-        else if (o.kind == interfaces::ObjectKind::row_result || o.kind == interfaces::ObjectKind::staging ||
-                 o.kind == interfaces::ObjectKind::feature_tap)
-          wp.keep[id] = (p.phase == 1) ? plan::Keep::lent : plan::Keep::streamed;
-        else if (o.kind == interfaces::ObjectKind::graph)
+        if (p.resident_keys.count(k)) {
           wp.keep[id] = plan::Keep::resident;
-        else
+        } else if (p.host_read_keys.count(k)) {
+          wp.keep[id] = plan::Keep::host_read;
+          wp.compute_target[id] =
+              p.host_compute_keys.count(k) ? FLYX_RES_COMPUTE_CPU : FLYX_RES_COMPUTE_GPU_HOST_READ;
+        } else if (o.kind == interfaces::ObjectKind::kv_draft && !ckey.kv_indexed) {
+          wp.keep[id] = plan::Keep::lent;
+        } else if (o.kind == interfaces::ObjectKind::row_result || o.kind == interfaces::ObjectKind::staging ||
+                   o.kind == interfaces::ObjectKind::feature_tap) {
+          wp.keep[id] = (p.phase == 1) ? plan::Keep::lent : plan::Keep::streamed;
+        } else if (o.kind == interfaces::ObjectKind::graph) {
+          wp.keep[id] = plan::Keep::resident;
+        } else {
           wp.keep[id] = plan::Keep::streamed;
+        }
       }
     }
     plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &wp);

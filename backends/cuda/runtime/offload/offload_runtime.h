@@ -47,9 +47,12 @@ class OffloadRuntime {
   void reset_cold_driver(const flyx_seq* sequence);
   // expert_cold_routes (ABI 66): entries written, 0 without mapped experts or the CPU path's placement.
   int expert_cold_routes(int rows, double* out, int n_out);
-  // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
+  // The hybrid cold experts' workers (mapped experts or paged ComputeTarget::cpu): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;
+  int hybrid_K() const;
+  int hybrid_N() const;
+  void set_paged_hybrid(HybridPool* pool, bool has_down, int hybrid_K, int hybrid_N);
   void hybrid_wake(bool hands_off = true) const;  // HybridPool::wake
   // Shared while a pass or round is enqueued (ExpertAddressSpace::reading); empty without mapped experts.
   std::shared_lock<std::shared_mutex> expert_reads();
@@ -91,6 +94,10 @@ class OffloadRuntime {
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;
   std::unique_ptr<ColdWorkspace> cold_;
+  HybridPool* paged_hybrid_ = nullptr;
+  bool paged_hybrid_down_ = false;
+  int paged_hybrid_K_ = 0;
+  int paged_hybrid_N_ = 0;
 };
 
 }  // namespace flyx::cuda

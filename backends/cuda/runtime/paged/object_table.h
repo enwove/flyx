@@ -59,6 +59,7 @@ struct ObjectDesc {
   bool persistent = false;
   bool host_pageable = false;        // actual backing tier: true = pageable host copy (staged before pull); false = pinned
   int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
+  int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
   uint8_t* external_host = nullptr;
   size_t external_host_bytes = 0;  // required when external_host is set: the bound buffer's exact length
   bool has_host_copy = false;
@@ -92,6 +93,7 @@ struct ObjectRecord {
   bool persistent = false;
   bool host_pageable = false;        // actual host slab/backing tier: always describes reality (B2)
   int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
+  int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
 
   size_t va_bytes = 0;
   size_t logical_bytes = 0;
@@ -173,6 +175,7 @@ class ObjectTable {
   void set_logical_bytes(int id, size_t bytes);
   void set_host_pageable(int id, bool host_pageable);
   void set_planned_host_pageable(int id, int8_t planned_host_pageable);
+  void set_compute_target(int id, int8_t compute_target);
 
   // Grow the reserved device VA span (re-reserves at a new base). Only valid with nothing mapped on the object
   // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.

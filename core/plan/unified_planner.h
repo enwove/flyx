@@ -47,6 +47,7 @@ struct WorkBatch {
   std::optional<bool> force_kv_indexed;  // nullopt = auto planner choice; false = force exact; true = force indexed
   bool speculation = false;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs
+  bool force_host_compute = false; // true when caller explicitly requested CPU cold experts (e.g. expert_hybrid=1)
   int expert_group_size = 8;       // configurable leaf unit G (e.g. 8 or 16 experts/group)
 
   int64_t post_ctx() const { return std::max<int64_t>(pos_begin + std::max(rows, 0), 1); }
@@ -87,6 +88,7 @@ struct UnifiedPlan {
   std::vector<interfaces::ObjectLocation> object_locations;
   std::unordered_set<uint64_t> resident_keys;
   std::unordered_set<uint64_t> host_read_keys;
+  std::unordered_set<uint64_t> host_compute_keys;
   std::unordered_set<uint64_t> off_gpu_keys;
   uint64_t held_peak_bytes = 0;
   HandPlan hand_plan;
@@ -157,6 +159,7 @@ class UnifiedPlanner {
     bool prev_kv_indexed = false;
     bool speculation = false;
     bool allow_host_compute = false;
+    bool force_host_compute = false;
     int round_width = 0;
     int expert_group_size = 8;
     bool operator==(const HomeCacheKey&) const = default;

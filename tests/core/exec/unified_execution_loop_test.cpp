@@ -215,7 +215,7 @@ HardwareSpeeds make_test_speeds() {
   sp.stage_bytes_per_ms = 14.0 * 1e6;             // 14 GB/s
   sp.decode_copy_bytes_per_ms = 20.0 * 1e6;       // 20 GB/s
   sp.host_read_bytes_per_ms = 18.0 * 1e6;         // 18 GB/s
-  sp.cpu_cold_bytes_per_ms = 14.0 * 1e6;          // 14 GB/s (fast enough for CPU host_compute)
+  sp.cpu_cold_bytes_per_ms = 22.0 * 1e6;          // 22 GB/s (beats 18 GB/s PCIe host_read via CPU overlap)
   sp.gpu_hbm_bytes_per_ms = 600.0 * 1e6;          // 600 GB/s
   sp.gpu_compute_flops_per_ms = 200.0 * 1e9;      // 200 TFLOP/s
   sp.gpu_attn_flops_per_ms = 160.0 * 1e9;
@@ -552,6 +552,78 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   }
 }
 
+void test_object_level_compute_target_propagation() {
+  UnifiedPlanner planner;
+  auto build_m = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
+
+  // Budget = 1.4 GiB: core expert groups stay resident on GPU, while coda cold expert groups stay off-GPU.
+  auto make_req = [&](double host_read_gbps, double cpu_cold_gbps, bool allow_cpu, bool force_cpu,
+                      HardwareSpeeds* sp_out) {
+    *sp_out = make_test_speeds();
+    sp_out->host_read_bytes_per_ms = host_read_gbps * 1e6;
+    sp_out->cpu_cold_bytes_per_ms = cpu_cold_gbps * 1e6;
+    PlanRequest req;
+    req.speeds = sp_out;
+    req.build_manifest = build_m;
+    req.work.rows = 1;
+    req.work.pos_begin = 1024;
+    req.work.max_ctx = 4096;
+    req.work.is_decode_round = true;
+    req.work.allow_host_compute = allow_cpu;
+    req.work.force_host_compute = force_cpu;
+    req.state.budgets.device_bytes = 1400ull << 20;
+    req.state.budgets.pinned_bytes = 4096ull << 20;
+    req.state.budgets.ram_bytes = 8192ull << 20;
+    req.state.active_classes_mask = ~0u;
+    return req;
+  };
+
+  // Case A: Fast PCIe 5.0 host_read (58 GB/s) vs moderate CPU (30 GB/s) -> auto chooses gpu_host_read.
+  HardwareSpeeds sp_fast_pcie;
+  const PlanRequest req_gpu = make_req(58.0, 30.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_fast_pcie);
+  const UnifiedPlan p_gpu = planner.solve_steady_layout(req_gpu, 1024);
+  CHECK(p_gpu.ok);
+  CHECK(p_gpu.host_compute_keys.empty());
+
+  // Case B: Slower PCIe (24 GB/s) vs fast AVX-512 CPU (32 GB/s) -> auto promotes off-GPU expert_group to ComputeTarget::cpu.
+  HardwareSpeeds sp_slow_pcie;
+  const PlanRequest req_cpu = make_req(24.0, 32.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_slow_pcie);
+  const UnifiedPlan p_cpu = planner.solve_steady_layout(req_cpu, 1024);
+  CHECK(p_cpu.ok);
+  CHECK(!p_cpu.host_compute_keys.empty());
+  CHECK(p_cpu.layout_hash != p_gpu.layout_hash);  // ComputeTarget flip must invalidate cached decode graph hash!
+
+  // Case C: Explicit force_host_compute overrides fast PCIe and serializes FLYX_RES_COMPUTE_CPU into FlatResourcePlan.
+  HardwareSpeeds sp_forced;
+  const PlanRequest req_forced = make_req(58.0, 20.0, /*allow_cpu=*/true, /*force_cpu=*/true, &sp_forced);
+  const UnifiedPlan p_forced = planner.solve_steady_layout(req_forced, 1024);
+  CHECK(p_forced.ok);
+  CHECK(!p_forced.host_compute_keys.empty());
+
+  ManifestRequest mr;
+  mr.phase = ManifestPhase::decode;
+  mr.order = ManifestOrder::pass_by_pass;
+  mr.rows = 1;
+  mr.pass_rows = 1;
+  mr.context = 4096;
+  mr.pos_begin = 1023;
+  const ResourceManifest dm = build_m(mr);
+  const FlatResourcePlan flat = flatten_resource_plan(dm, p_forced.walk_result, mr, 0, nullptr, &p_forced.walk_plan);
+  int n_gpu = 0, n_cpu = 0;
+  for (const auto& fo : flat.objects) {
+    if (fo.kind != FLYX_RES_OBJ_EXPERT_GROUP) continue;
+    if (fo.keep == FLYX_RES_KEEP_RESIDENT) {
+      CHECK(fo.compute_target == FLYX_RES_COMPUTE_GPU);
+      ++n_gpu;
+    } else {
+      CHECK(fo.compute_target == FLYX_RES_COMPUTE_CPU);
+      ++n_cpu;
+    }
+  }
+  CHECK(n_gpu > 0);
+  CHECK(n_cpu > 0);
+}
+
 }  // namespace
 
 int main() {
@@ -560,6 +632,7 @@ int main() {
   test_unified_loop_prefill_to_steady_decode_no_horizon();
   test_feedback_queue_bounded_and_ewma();
   test_kv_indexer_auto_switch_and_hysteresis();
+  test_object_level_compute_target_propagation();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

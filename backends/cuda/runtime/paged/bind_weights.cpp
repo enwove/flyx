@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -666,6 +667,7 @@ struct PagedWeightsState {
   std::vector<uint8_t*> last_decode_dense_bases;
   std::vector<std::vector<const uint8_t*>> last_decode_expert_bases;
   std::vector<std::vector<uint8_t>> last_decode_expert_resident;
+  std::vector<std::vector<uint8_t>> last_decode_expert_cpu_ok;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -679,7 +681,13 @@ struct PagedWeightsState {
   size_t tail_preloaded_bytes = 0;
   std::vector<int> tail_pinned_tids;
   flyx_bmodel* tail_owner = nullptr;
+  flyx_bmodel* owner_model = nullptr;
   HybridPool* hybrid_pool = nullptr;
+  std::unique_ptr<HybridPool> owned_hybrid_pool;
+  uint8_t* owned_hybrid_share = nullptr;
+  bool owned_hybrid_down = false;
+  int owned_hybrid_K = 0;
+  int owned_hybrid_N = 0;
   std::mutex tail_mu;
   std::condition_variable tail_cv;
   std::condition_variable tail_done_cv;
@@ -717,6 +725,17 @@ struct PagedWeightsState {
       hybrid_pool->quiesce();
       hybrid_pool->clear_planes();
     }
+    if (owned_hybrid_pool) {
+      if (owner_model && owner_model->offload) {
+        owner_model->offload->set_paged_hybrid(nullptr, false, 0, 0);
+      }
+      owned_hybrid_pool.reset();
+      hybrid_pool = nullptr;
+    }
+    if (owned_hybrid_share) {
+      (void)cudaFreeHost(owned_hybrid_share);
+      owned_hybrid_share = nullptr;
+    }
     if (copy_stream) {
       (void)cudaStreamSynchronize(copy_stream);
       (void)cudaStreamDestroy(copy_stream);
@@ -735,6 +754,123 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st) {
     reg(el.layer_host_pinned);
     reg(el.layer_host_pageable);
     for (const auto& ge : el.groups) reg(ge.owned_host);
+  }
+}
+
+void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
+  if (st.hybrid_pool || !m || !m->offload || st.expert_layers.empty()) return;
+  st.owner_model = m;
+  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  auto mat_dtype = [&](const ExpertMat& mat) -> int {
+    if (mat.packed()) return mat.blk.q8 ? mat.blk.dtype : 0;
+    if (mat.q && mat.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
+    return 0;
+  };
+  HybridScratchShape scratch_shape{};
+  int max_K = 0, max_N = 0, eligible = 0;
+  bool any_down = false;
+  std::vector<uint8_t> layer_ok(st.expert_layers.size(), 0);
+  std::vector<uint8_t> layer_down(st.expert_layers.size(), 0);
+  for (size_t li = 0; li < st.expert_layers.size() && int(li) < kHybridSlots / 2; ++li) {
+    const auto& el = st.expert_layers[li];
+    if (el.moe_blocks.empty() || el.group_experts <= 0) continue;
+    const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+    const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
+    const int gu_dt = mat_dtype(el.layout.gu_template);
+    const int align = cold_split_block_align(gu_dt);
+    if (!base_act || moe.act.bias || moe.separate_gate_up || !cold_split_dot_type(gu_dt) || align <= 0 ||
+        (moe.hidden % align) != 0 || moe.hidden > kColdSplitMaxK) {
+      continue;
+    }
+    layer_ok[li] = 1;
+    ++eligible;
+    max_K = std::max(max_K, moe.hidden);
+    max_N = std::max(max_N, el.layout.gu_template.N);
+    scratch_shape.max_K = std::max(scratch_shape.max_K, moe.hidden);
+    if (cold_split_f32_input(gu_dt)) {
+      scratch_shape.need_f32 = true;
+    } else {
+      scratch_shape.need_q8 = true;
+      if (gu_dt == FLYX_DT_GGML_Q4_K) scratch_shape.need_f32 = true;
+    }
+    if (gu_dt != FLYX_DT_GGML_Q8_0 && gu_dt != FLYX_DT_GGML_NVFP4) {
+      scratch_shape.worker_K = std::max(scratch_shape.worker_K, moe.hidden);
+    }
+    const int dn_dt = mat_dtype(el.layout.dn_template);
+    const int dn_align = cold_split_block_align(dn_dt);
+    const bool dn_nvfp4 = !el.layout.dn_template.packed() && el.layout.dn_template.q && el.layout.dn_template.s &&
+                          rounds == kNvfp4RoundsQ8;
+    if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
+        (dn_nvfp4 || (el.layout.dn_template.packed() && el.layout.dn_template.blk.q8)) && dn_align > 0 &&
+        (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
+      layer_down[li] = 1;
+      any_down = true;
+      scratch_shape.max_down_I = std::max(scratch_shape.max_down_I, moe.inter);
+      max_N = std::max(max_N, el.layout.dn_template.N);
+      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
+        scratch_shape.worker_K = std::max(scratch_shape.worker_K, moe.inter);
+      }
+    }
+  }
+  if (eligible == 0) return;
+
+  const CpuIsa widest = cold_fast_isa();
+  const CpuIsa isa = m->opt.expert_simd >= 512 ? widest
+                     : m->opt.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2)
+                                                 : CpuIsa::scalar;
+  const int threads =
+      m->opt.expert_hybrid_threads > 0 ? m->opt.expert_hybrid_threads : hybrid_pool_threads(m->opt);
+  try {
+    st.owned_hybrid_pool = std::make_unique<HybridPool>(threads, isa);
+  } catch (const std::exception& e) {
+    if (m->verbose) {
+      std::fprintf(stderr, "flyx-cuda: paged object-level CPU cold experts could not start (%s)\n", e.what());
+    }
+    return;
+  }
+  if (!st.owned_hybrid_pool->reserve_scratch(scratch_shape)) {
+    st.owned_hybrid_pool.reset();
+    return;
+  }
+  if (any_down && !st.owned_hybrid_pool->reserve_whole(scratch_shape.max_down_I)) {
+    any_down = false;
+    std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
+  }
+  void* share_raw = nullptr;
+  CK(cudaHostAlloc(&share_raw, size_t(kHybridSlots), cudaHostAllocMapped));
+  std::memset(share_raw, 128, size_t(kHybridSlots));
+  void* share_dev = nullptr;
+  CK(cudaHostGetDevicePointer(&share_dev, share_raw, 0));
+  st.owned_hybrid_share = static_cast<uint8_t*>(share_raw);
+  st.owned_hybrid_down = any_down;
+  st.owned_hybrid_K = max_K;
+  st.owned_hybrid_N = max_N;
+  st.hybrid_pool = st.owned_hybrid_pool.get();
+  sync_hybrid_planes_quiesced(st);
+  st.owned_hybrid_pool->tune(static_cast<volatile uint8_t*>(share_dev), /*start=*/128, /*ceiling=*/255,
+                             /*per_token=*/false, /*spin_first=*/false, /*whole_pair=*/false,
+                             /*both_modes=*/any_down);
+  m->offload->set_paged_hybrid(st.owned_hybrid_pool.get(), any_down, max_K, max_N);
+
+  const HybridTake full_take = hybrid_share_take(1000);
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    if (!layer_ok[li]) continue;
+    for (int blk : st.expert_layers[li].moe_blocks) {
+      auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+      moe.paged_hybrid_ready = true;
+      moe.paged_hybrid_down = (layer_down[li] != 0);
+      moe.paged_hybrid_take[0] = full_take;
+      moe.paged_hybrid_take[1] = full_take;
+      moe.paged_hybrid_pays = nullptr;
+      moe.paged_hybrid_share = static_cast<const volatile uint8_t*>(share_dev);
+      moe.paged_hybrid_index = int(li);
+    }
+  }
+  if (m->verbose) {
+    std::fprintf(stderr,
+                 "flyx-cuda: paged object-level CPU cold experts active: %d workers (isa=%d), %d/%zu layers "
+                 "(whole_pair=%d)\n",
+                 st.owned_hybrid_pool->threads(), int(isa), eligible, st.expert_layers.size(), int(any_down));
   }
 }
 }  // namespace
@@ -1776,6 +1912,22 @@ void bind_paged_weights(flyx_bmodel* m) {
   }
 
   // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.
+  bool any_cpu_expert_requested = false;
+  for (const auto& el : st.expert_layers) {
+    for (const auto& ge : el.groups) {
+      const auto& rec = tbl.get(ge.tid);
+      if (!is_object_resident(rt, ge.tid) && streamed_tids.count(ge.tid) == 0 && ge.host_ptr && ge.gpu_accessible &&
+          rec.compute_target == FLYX_RES_COMPUTE_CPU) {
+        any_cpu_expert_requested = true;
+        break;
+      }
+    }
+    if (any_cpu_expert_requested) break;
+  }
+  if (any_cpu_expert_requested && !st.hybrid_pool) {
+    ensure_paged_hybrid_pool(m, st);
+  }
+
   for (auto& el : st.expert_layers) {
     const int n_groups = int(el.groups.size());
     std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
@@ -1783,6 +1935,7 @@ void bind_paged_weights(flyx_bmodel* m) {
     std::vector<uint8_t> cur_cpu_ok(size_t(el.n_experts), 0);
     std::vector<PagedExpertGroup> new_groups(static_cast<size_t>(n_groups));
     int res_experts = 0;
+    bool any_cpu_in_layer = false;
 
     for (int gi = 0; gi < n_groups; ++gi) {
       const auto& ge = el.groups[size_t(gi)];
@@ -1824,7 +1977,8 @@ void bind_paged_weights(flyx_bmodel* m) {
         res_experts += ge.count;
         for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
           cur_resident[size_t(e)] = 1;
-      } else if (!streamed && ge.host_ptr && ge.gpu_accessible) {
+      } else if (!streamed && ge.host_ptr && ge.gpu_accessible && rec.compute_target == FLYX_RES_COMPUTE_CPU) {
+        any_cpu_in_layer = true;
         for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
           cur_cpu_ok[size_t(e)] = 1;
       }
@@ -1846,6 +2000,10 @@ void bind_paged_weights(flyx_bmodel* m) {
         if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
       }
       moe.paged_all_resident = (res_experts >= el.n_experts);
+      if (moe.paged_any_cpu_compute != any_cpu_in_layer) {
+        moe.paged_any_cpu_compute = any_cpu_in_layer;
+        any_ptr_changed = true;
+      }
     }
 
     if (cur_bases != el.last_bases) {
@@ -1918,20 +2076,25 @@ void bind_paged_weights(flyx_bmodel* m) {
     for (const auto& obj : st.dense_objs) cur_dense_sig.push_back(obj.last_bound_base);
     std::vector<std::vector<const uint8_t*>> cur_exp_bases;
     std::vector<std::vector<uint8_t>> cur_exp_res;
+    std::vector<std::vector<uint8_t>> cur_exp_cpu;
     cur_exp_bases.reserve(st.expert_layers.size());
     cur_exp_res.reserve(st.expert_layers.size());
+    cur_exp_cpu.reserve(st.expert_layers.size());
     for (const auto& el : st.expert_layers) {
       cur_exp_bases.push_back(el.last_bases);
       cur_exp_res.push_back(el.last_resident);
+      cur_exp_cpu.push_back(el.last_cpu_ok);
     }
     const bool decode_sig_changed = !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
                                     cur_exp_bases != st.last_decode_expert_bases ||
-                                    cur_exp_res != st.last_decode_expert_resident;
+                                    cur_exp_res != st.last_decode_expert_resident ||
+                                    cur_exp_cpu != st.last_decode_expert_cpu_ok;
     if (decode_sig_changed) {
       st.has_decode_sig = true;
       st.last_decode_dense_bases = std::move(cur_dense_sig);
       st.last_decode_expert_bases = std::move(cur_exp_bases);
       st.last_decode_expert_resident = std::move(cur_exp_res);
+      st.last_decode_expert_cpu_ok = std::move(cur_exp_cpu);
       m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
     }
   } else if (any_ptr_changed && rt.plan_phase() != 0u) {
@@ -2019,6 +2182,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
   if (!st.tail_pinned_tids.empty() || !st.tail_schedule.empty()) return true;
 
   std::unordered_map<int, uint64_t> next_resident_bytes;
+  std::unordered_map<int, int32_t> next_compute_target;
   std::vector<int> manifest_to_tid(plan->n_objects, -1);
   for (uint32_t i = 0; i < plan->n_objects; ++i) {
     const flyx_res_object& fo = plan->objects[i];
@@ -2029,6 +2193,7 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
     const int tid = rt.find_object_by_key(key);
     if (fo.id >= 0 && uint32_t(fo.id) < manifest_to_tid.size()) manifest_to_tid[size_t(fo.id)] = tid;
     else manifest_to_tid[i] = tid;
+    if (tid >= 0) next_compute_target[tid] = fo.compute_target;
     if (tid >= 0 && fo.resident != 0 && fo.bytes > 0) next_resident_bytes[tid] = fo.bytes;
   }
   std::unordered_set<int> next_streamed;
@@ -2075,6 +2240,8 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
                                ? rec.fixed_device_ptr()
                                : (ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr());
       if (will_base != el.last_bases[size_t(gi)]) return true;
+      const auto ct_it = next_compute_target.find(ge.tid);
+      if (ct_it != next_compute_target.end() && int8_t(ct_it->second) != rec.compute_target) return true;
     }
   }
   return false;

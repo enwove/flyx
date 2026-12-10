@@ -2400,6 +2400,9 @@ int set_expert_residency_layers(flyx_bmodel* m, const int32_t* experts_per_layer
                                 flyx_residency_cost* out);
 // The target layers' block indices in layer order (a mixer and the feed-forward it holds), draft blocks left out.
 std::vector<std::vector<int>> collect_target_layers(const flyx_bmodel* m);
+// Lazily attach HybridMailbox + GPU buffers to `s` when HybridPool activates after seq_new (e.g. paged ComputeTarget::cpu).
+void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s);
+
 // runtime/plan_facts.cpp: the plan chooser's figures (ABI 67).
 int plan_facts(flyx_bmodel* m, flyx_plan_facts* out);
 // The hybrid's online take restarted between requests (ABI 68).

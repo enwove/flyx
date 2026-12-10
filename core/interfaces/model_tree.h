@@ -567,6 +567,33 @@ inline const char* object_location_name(ObjectLocation loc) {
   return "?";
 }
 
+// Per-object execution target derived from ObjectLocation (or set explicitly by the planner):
+//   gpu           -> GPU reads object from device VRAM (resident / streamed / lent)
+//   gpu_host_read -> GPU reads object directly from pinned host memory over PCIe
+//   cpu           -> CPU computes with this object in host RAM (e.g. cold MoE experts or future CPU attention)
+enum class ComputeTarget : uint8_t {
+  gpu = 0,
+  gpu_host_read = 1,
+  cpu = 2,
+};
+
+inline ComputeTarget compute_target_of(ObjectLocation loc) {
+  switch (loc) {
+    case ObjectLocation::host_compute: return ComputeTarget::cpu;
+    case ObjectLocation::host_read: return ComputeTarget::gpu_host_read;
+    default: return ComputeTarget::gpu;
+  }
+}
+
+inline const char* compute_target_name(ComputeTarget target) {
+  switch (target) {
+    case ComputeTarget::gpu: return "gpu";
+    case ComputeTarget::gpu_host_read: return "gpu_host_read";
+    case ComputeTarget::cpu: return "cpu";
+  }
+  return "?";
+}
+
 // A placement rule attached to a tree node (or node selector) that inherits down to its entire subtree by default.
 // Later rules win per field they set, so descending below a node (e.g. a layer's hot experts resident while cold
 // experts are host_compute, or pass p's KV without dragging pass p' != p) overrides only that subtree.

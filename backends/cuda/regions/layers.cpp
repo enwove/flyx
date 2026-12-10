@@ -2764,16 +2764,17 @@ static bool hybrid_q8_rows(const Pass& ps, const ExpertMat& g) { return !cold_sp
 
 static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc, const ColdWorkPlan& cold_plan) {
   const RowView& rv = ps.v;
-  if (!cold_plan.read_mapped_pages || !cold_plan.hand_to_hybrid || !ps.round || !rv.b.hybrid_box) return false;
+  if (!ps.round || !rv.b.hybrid_box) return false;
   if ((ps.hybrid_plain >> int(ps.rows >= kHybridTakeWideRows)) & 1) return false;
   if (ps.rows > kHybridMaxRows || ps.rows * f.top_k > kHybridPublishPairs || rv.L.st != ps.s->st) return false;
   if (!hybrid_kernel(ps, f, msc)) return false;
   if (const auto* m = f.mapped) {
+    if (!cold_plan.read_mapped_pages || !cold_plan.hand_to_hybrid) return false;
     return m->cpu_ok && m->hybrid_pays_for(ps.rows) &&
            hybrid_takes_any(m->hybrid_take_for(ps.rows), std::min(ps.rows * f.top_k, f.n_experts));
   }
-  if (!f.paged_groups.empty() && f.paged_hybrid_ready && !f.paged_all_resident && f.paged_group_experts > 0 &&
-      f.paged_group_hosts_dev && f.paged_cpu_ok_dev && !f.separate_gate_up) {
+  if (!f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
+      f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev && !f.separate_gate_up) {
     const int cls = ps.rows >= kHybridTakeWideRows;
     const bool pays = !f.paged_hybrid_pays || f.paged_hybrid_pays[cls].load(std::memory_order_relaxed);
     return pays && hybrid_takes_any(f.paged_hybrid_take[cls], std::min(ps.rows * f.top_k, f.n_experts));
@@ -2784,15 +2785,15 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
 // Never of a layer with down biases: the CPU's down pairs and moe_sum_slots add none.
 static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc,
                               const ColdWorkPlan& cold_plan) {
-  const bool have_down = (f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down) ||
-                         (!f.paged_groups.empty() && f.paged_hybrid_ready && f.paged_hybrid_down &&
-                          f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev &&
-                          !f.separate_gate_up);
-  return cold_plan.hand_to_hybrid && have_down && !f.down_b &&
-          ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
-          hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
-          (!moe_q8_mins(f.down) || msc->q8_s) &&
-          msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
+  const bool mapped_down = cold_plan.hand_to_hybrid && f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down;
+  const bool paged_down = !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready &&
+                          f.paged_hybrid_down && f.paged_group_experts > 0 && f.paged_group_hosts_dev &&
+                          f.paged_cpu_ok_dev && !f.separate_gate_up;
+  return (mapped_down || paged_down) && !f.down_b &&
+         ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
+         hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
+         (!moe_q8_mins(f.down) || msc->q8_s) &&
+         msc->q8_capacity() >= size_t(ps.rows) * size_t(f.top_k) * size_t(f.inter);
 }
 
 // Rings the CPU for this visit (ids: the gate|up GEMM's; copies: gather_plan's, or null) and returns the ids the GPU's
@@ -3370,9 +3371,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       const bool q8_in = round_q8 || pre_q8;
       const int M = R * K;
       const bool gather_ok = ps.round && !ps.probe_routes && R >= 1 && R <= rv.b.gather_rows && !f.paged_all_resident &&
-                             f.paged_resident_dev && f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gathered &&
-                             s->m->opt.expert_overlap && s->gather_side.st && st == s->st && M <= E &&
-                             M <= kGatherPlanPairs && (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
+                             !f.paged_any_cpu_compute && f.paged_resident_dev && f.paged_group_hosts_dev &&
+                             rv.b.gather_slot && rv.b.gathered && s->m->opt.expert_overlap && s->gather_side.st &&
+                             st == s->st && M <= E && M <= kGatherPlanPairs &&
+                             (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
       if (gather_ok) {
         gather_plan(rv.b.moe_idx, M, f.paged_resident_dev, E, M, rv.b.gather_ids, rv.b.gather_slot, st);
         auto make_copies = [&](const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off,

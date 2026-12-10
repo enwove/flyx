@@ -224,7 +224,7 @@ bool run_probe_lite(const ProbeLiteInputs& in, plan::HardwareSpeeds* out, std::s
     flyx_plan_facts pf{};
     if (in.api->plan_facts(in.bmodel, &pf) == 0) {
       if (pf.link > 0.0) out->host_read_bytes_per_ms = pf.link / 1000.0;
-      const double cpu_dot = std::max(pf.cpu_dot[0], pf.cpu_dot[1]);
+      const double cpu_dot = std::max({pf.cpu_dot[0], pf.cpu_dot[1], pf.hybrid_dot[0], pf.hybrid_dot[1]});
       if (cpu_dot > 0.0) out->cpu_cold_bytes_per_ms = cpu_dot / 1000.0;
       if (pf.link > 0.0 && !(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = pf.link / 1000.0;
     }
@@ -280,11 +280,11 @@ bool run_probe_lite(const ProbeLiteInputs& in, plan::HardwareSpeeds* out, std::s
 
   const double elapsed_ms = os::now_ms() - t_start;
   log::info("flyx: probe-lite %.1f ms (PCIe H2D %.1f / D2H %.1f GB/s, stage %.1f / mt %.1f GB/s, "
-            "host_read %.1f GB/s, HBM %.0f GB/s, compute %.1f TFLOP/s)",
+            "host_read %.1f / cpu_cold %.1f GB/s, HBM %.0f GB/s, compute %.1f TFLOP/s)",
             elapsed_ms, out->pcie_h2d_bytes_per_ms / 1e6, out->pcie_d2h_bytes_per_ms / 1e6,
             out->stage_bytes_per_ms / 1e6, out->decode_copy_bytes_per_ms / 1e6,
-            out->host_read_bytes_per_ms / 1e6, out->gpu_hbm_bytes_per_ms / 1e6,
-            out->gpu_compute_flops_per_ms / 1e9);
+            out->host_read_bytes_per_ms / 1e6, out->cpu_cold_bytes_per_ms / 1e6,
+            out->gpu_hbm_bytes_per_ms / 1e6, out->gpu_compute_flops_per_ms / 1e9);
   return true;
 }
 

@@ -487,6 +487,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
                                   "' declares keep=host_read with host_pageable=1 (host_read requires pinned memory)");
     }
+    if (fo.compute_target < FLYX_RES_COMPUTE_GPU || fo.compute_target > FLYX_RES_COMPUTE_CPU) {
+      throw std::invalid_argument("paged PagedRuntime::load_plan: out-of-range compute_target " +
+                                  std::to_string(fo.compute_target));
+    }
+    if (fo.compute_target == FLYX_RES_COMPUTE_CPU && fo.host_pageable > 0) {
+      throw std::invalid_argument(std::string("paged PagedRuntime::load_plan: object '") + (fo.name ? fo.name : "") +
+                                  "' declares compute_target=cpu with host_pageable=1 (CPU compute requires pinned slab)");
+    }
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
     if (!seen_keys.insert(key).second) {
       throw std::invalid_argument("paged PagedRuntime::load_plan: duplicate object key in plan");
@@ -544,6 +552,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       d.persistent = fo.persistent != 0;
       d.host_pageable = (stated_tier > 0);
       d.planned_host_pageable = stated_tier;
+      d.compute_target = int8_t(fo.compute_target);
       d.bytes = size_t(fo.bytes);
       d.va_bytes = size_t(std::max(fo.max_bytes, fo.bytes));
       tid = table_.add_object(d);
@@ -553,6 +562,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       const bool has_ext = table_.get(tid).external_host != nullptr;
       table_.set_logical_bytes(tid, size_t(fo.bytes));
       table_.set_planned_host_pageable(tid, stated_tier);
+      table_.set_compute_target(tid, int8_t(fo.compute_target));
       // Keep ObjectRecord::host_pageable describing the actual host slab: never overwrite from plans that state
       // no tier (< 0, floor/decode plans) or once a host slab is bound (bind_weights updates it on a re-tier move).
       if (stated_tier >= 0 && !has_ext && (plan->phase == 2u || fo.keep != FLYX_RES_KEEP_RESIDENT)) {

@@ -45,6 +45,7 @@ struct WalkPlan {
   int stage_ahead = 0;                         // steps before the pull issue to stage pageable pieces (0 = pull_ahead)
   std::vector<uint8_t> moves_off_device_in_other_phase;  // per object id (empty: single-phase): 1 if another plan in
                                                          // the session (e.g. decode layout) moves this object off GPU
+  std::vector<uint8_t> compute_target;         // per object id (empty: derive from keep): flyx_res_compute_target
 };
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.

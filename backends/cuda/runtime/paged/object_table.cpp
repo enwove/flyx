@@ -296,6 +296,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.persistent = desc.persistent;
     rec.host_pageable = desc.host_pageable;
     rec.planned_host_pageable = desc.planned_host_pageable;
+    rec.compute_target = desc.compute_target;
     rec.va_bytes = va_bytes;
     rec.logical_bytes = desc.bytes;
     rec.granule = gran;
@@ -386,6 +387,8 @@ void ObjectTable::set_host_pageable(int id, bool host_pageable) { get(id).host_p
 void ObjectTable::set_planned_host_pageable(int id, int8_t planned_host_pageable) {
   get(id).planned_host_pageable = planned_host_pageable;
 }
+
+void ObjectTable::set_compute_target(int id, int8_t compute_target) { get(id).compute_target = compute_target; }
 
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
   auto& rec = get(id);

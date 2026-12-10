@@ -3910,9 +3910,8 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
 
   if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
     // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes) and records.
-    auto& experts = m->offload->mapped_experts();
     HybridMailbox layout{};
-    const size_t bytes = hybrid_mailbox_layout(experts.hybrid_K(), experts.hybrid_N(), &layout);
+    const size_t bytes = hybrid_mailbox_layout(m->offload->hybrid_K(), m->offload->hybrid_N(), &layout);
     auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
     s->own.hybrid_visit = s->alloc<HybridVisit>(1);
     const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
@@ -4226,6 +4225,31 @@ void seq_free(flyx_seq* s) {
   }
   if (m && m->offload) m->offload->on_session_close(m, s);
   delete s;
+}
+
+void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
+  if (!m || !s || s->dry || s->own.hybrid_box) return;
+  if (!m->offload || !m->offload->hybrid() || m->need.moe_topk <= 0) return;
+  const int hk = m->offload->hybrid_K();
+  const int hn = m->offload->hybrid_N();
+  if (hk <= 0 || hn <= 0) return;
+  HybridMailbox layout{};
+  const size_t bytes = hybrid_mailbox_layout(hk, hn, &layout);
+  auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
+  s->own.hybrid_visit = s->alloc<HybridVisit>(1);
+  const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
+  s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
+  s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
+  void* device = nullptr;
+  CK(cudaHostGetDevicePointer(&device, box, 0));
+  if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
+  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
+  box->ld_out = layout.ld_out;
+  box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
+  box->doorbell = box->ticket = 0;
+  CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
+  s->own.hybrid_box = box;
+  m->offload->hybrid()->add(s->own.hybrid_box);
 }
 
 void alloc_batch(flyx_bmodel* m) {

@@ -110,7 +110,9 @@ extern "C" {
  * in flyx_seq_size, and prefill_carried_workspace so solver and runtime share one source of truth for budgets. */
 /* ABI 107: flyx_resource_plan::phase = 4 (decode layout prewarm & resident-hold seed at load without mapping/copying
  * decode weights onto the device, so load prepares directly for prefill while keeping tail-of-pass decode preload). */
-#define FLYX_BACKEND_ABI_VERSION 107u
+/* ABI 108: per-object compute target (flyx_res_compute_target) on flyx_res_object so any object (e.g. cold MoE
+ * expert_group, future CPU attention KV) explicitly declares whether GPU, GPU host_read, or CPU executes it. */
+#define FLYX_BACKEND_ABI_VERSION 108u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2135,6 +2137,12 @@ typedef enum {
   FLYX_RES_KEEP_HOST_READ = 3
 } flyx_res_keep;
 
+typedef enum {
+  FLYX_RES_COMPUTE_GPU = 0,
+  FLYX_RES_COMPUTE_GPU_HOST_READ = 1,
+  FLYX_RES_COMPUTE_CPU = 2
+} flyx_res_compute_target;
+
 /* Sentinel for flyx_res_piece::arena_offset when a piece does not live in the streaming arena (e.g. Keep::lent,
  * stage, or release_host). */
 #define FLYX_RES_NO_ARENA_OFFSET (~(uint64_t)0)
@@ -2157,6 +2165,7 @@ typedef struct {
   uint32_t expert_first; /* ABI 103: expert_group first routed expert id in this object (0 otherwise) */
   uint32_t expert_count; /* ABI 103: expert_group routed expert count in this object (0 otherwise) */
   int32_t keep;          /* ABI 104: flyx_res_keep (resident, streamed, lent, host_read) */
+  int32_t compute_target; /* ABI 108: flyx_res_compute_target (gpu, gpu_host_read, cpu) */
 } flyx_res_object;
 
 typedef struct {

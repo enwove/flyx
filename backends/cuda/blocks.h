@@ -585,6 +585,7 @@ struct MoeBlock {
   int paged_hybrid_index = 0;
   bool paged_hybrid_down = false;
   bool paged_hybrid_ready = false;
+  bool paged_any_cpu_compute = false;  // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU
 };
 
 // DSpark companion drafter (Inkling-2): 3-layer DFlash with block-uniform SWA/Full + Markov RNN head.

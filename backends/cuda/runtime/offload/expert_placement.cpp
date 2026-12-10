@@ -256,9 +256,28 @@ void OffloadRuntime::report_first_decode_routes(int rounds) {
 
 uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_gen() : 0; }
 
-HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
+HybridPool* OffloadRuntime::hybrid() const {
+  return paged_hybrid_ ? paged_hybrid_ : (mapped_ ? mapped_->hybrid() : nullptr);
+}
 
-bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
+bool OffloadRuntime::has_hybrid_down() const {
+  return paged_hybrid_ ? paged_hybrid_down_ : (mapped_ && mapped_->has_hybrid_down());
+}
+
+int OffloadRuntime::hybrid_K() const {
+  return paged_hybrid_ ? paged_hybrid_K_ : (mapped_ ? mapped_->hybrid_K() : 0);
+}
+
+int OffloadRuntime::hybrid_N() const {
+  return paged_hybrid_ ? paged_hybrid_N_ : (mapped_ ? mapped_->hybrid_N() : 0);
+}
+
+void OffloadRuntime::set_paged_hybrid(HybridPool* pool, bool has_down, int hybrid_K, int hybrid_N) {
+  paged_hybrid_ = pool;
+  paged_hybrid_down_ = pool && has_down;
+  paged_hybrid_K_ = pool ? hybrid_K : 0;
+  paged_hybrid_N_ = pool ? hybrid_N : 0;
+}
 
 void OffloadRuntime::hybrid_wake(bool hands_off) const {
   if (auto* pool = hybrid()) pool->wake(hands_off);
