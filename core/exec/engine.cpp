@@ -15518,17 +15518,19 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
       const uint64_t ob = old_bytes[size_t(u.object)];
       const uint64_t nb = m.objects[size_t(u.object)].bytes;
-      if (nb <= ob || ob == 0) continue;
-      if (u.bytes == ob) {
+      if (nb <= ob) continue;
+      if (ob == 0 || u.bytes == ob) {
         u.bytes = nb;
       } else if (u.bytes > 0) {
         u.bytes = std::min(nb, uint64_t(std::ceil(double(u.bytes) * double(nb) / double(ob))));
       }
-      if (u.read_in_place_bytes == ob) {
-        u.read_in_place_bytes = nb;
-      } else if (u.read_in_place_bytes > 0) {
-        u.read_in_place_bytes =
-            std::min(nb, uint64_t(std::ceil(double(u.read_in_place_bytes) * double(nb) / double(ob))));
+      if (ob > 0) {
+        if (u.read_in_place_bytes == ob) {
+          u.read_in_place_bytes = nb;
+        } else if (u.read_in_place_bytes > 0) {
+          u.read_in_place_bytes =
+              std::min(nb, uint64_t(std::ceil(double(u.read_in_place_bytes) * double(nb) / double(ob))));
+        }
       }
     }
   }

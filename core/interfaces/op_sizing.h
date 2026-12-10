@@ -196,6 +196,103 @@ inline uint64_t flash_state_floats(int head_dim) {
   return head_dim > 0 ? uint64_t(head_dim + kFlashStateExtraFloats) : 0;
 }
 
+// Split-window carry state per head (mirrors kSplitStateFloats in backends/cuda/kernels/kernels.cuh:1527).
+inline uint64_t split_state_floats(int head_dim) { return head_dim > 0 ? 4ull * uint64_t(head_dim + 40) : 0; }
+
+// Chunked GDN prefill scratch floats (mirrors GdnBufs::prefill(max(R, 64), gd).floats() in kernels.cuh:1718-1739).
+constexpr int kGdnChunkSize = 32;
+inline uint64_t gdn_prefill_floats(int rows, int nk, int nv, int dk, int dv) {
+  if (rows <= 0 || nk <= 0 || nv <= 0 || dk <= 0 || dv <= 0) return 0;
+  const uint64_t rg = uint64_t(std::max(rows, 2 * kGdnChunkSize));
+  const uint64_t max_chunks = (rg + 2ull * kGdnChunkSize - 2ull) / uint64_t(kGdnChunkSize);
+  const uint64_t o_v = max_chunks * uint64_t(nv) * (2ull * kGdnChunkSize * kGdnChunkSize + 2ull * kGdnChunkSize);
+  return o_v + rg * (uint64_t(nv) * uint64_t(dv) + 2ull * uint64_t(nk) * uint64_t(dk) + 2ull * uint64_t(nv));
+}
+
+// Decode-once Q8 weight staging sub-block size (mirrors gemm_blocks_decode_once_sub in gemm_blocks_decode_once.cu).
+inline int decode_once_sub(int dtype) {
+  switch (dtype) {
+    case FLYX_DT_GGML_IQ3_XXS:
+    case FLYX_DT_GGML_IQ3_S:
+    case FLYX_DT_GGML_IQ4_XS:
+    case FLYX_DT_GGML_IQ2_XXS:
+    case FLYX_DT_GGML_IQ1_S: return 32;
+    case FLYX_DT_GGML_IQ2_S:
+    case FLYX_DT_GGML_IQ2_XS:
+    case FLYX_DT_GGML_Q3_K:
+    case FLYX_DT_GGML_IQ1_M: return 16;
+    default: return 0;
+  }
+}
+
+// Exact workspace bytes for WorkspaceOpKind::generic on standard linear-residual transformer/GDN models
+// (mirrors carve_prefill_workspace generic branch in backends/cuda/runtime/state.cpp:1007-1175).
+struct GenericWorkspaceDims {
+  int hidden = 0;
+  int k_max = 0;
+  int proj = 0;
+  int act = 0;
+  int q = 0;
+  int gdn_o = 0;
+  int n_heads = 0;
+  int head_dim = 0;
+  int gdn_nk = 0;
+  int gdn_nv = 0;
+  int gdn_dk = 0;
+  int gdn_dv = 0;
+  int lora = 0;
+  int lora_part = 0;
+  uint64_t decode_once_codes_bytes = 0;
+  uint64_t decode_once_scales_bytes = 0;
+  bool q8_parts = false;
+  bool need_glu = false;
+  bool has_mtp = false;
+  bool has_global_attn = false;
+};
+
+inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
+  if (rows <= 0 || d.hidden <= 0) return 0;
+  const uint64_t r = uint64_t(rows);
+  const auto af = [](uint64_t n) { return align_up(n, kFloatAlignElems); };
+  uint64_t off = gemm_scratch_bytes(rows, d.k_max, d.q8_parts, /*f32_rows=*/false, d.need_glu);
+  if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
+    off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
+          align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
+  }
+  auto take_f = [&](uint64_t floats) {
+    if (floats == 0) return;
+    off = align_up(off, kBufferAlignBytes) + floats * sizeof(float);
+  };
+  if (d.lora > 0) take_f(r * uint64_t(d.lora));
+  if (d.lora_part > 0) take_f(uint64_t(std::min(rows, 256)) * uint64_t(d.lora_part));
+
+  uint64_t slot_p = r * uint64_t(d.proj);
+  if (d.has_mtp) slot_p = std::max(slot_p, af(r * 2ull * uint64_t(d.hidden)) + r * uint64_t(d.hidden));
+  take_f(slot_p);
+
+  const uint64_t pre_floats = gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv);
+  uint64_t slot_a = std::max(r * uint64_t(d.act), pre_floats);
+  if (d.has_mtp) slot_a = std::max(slot_a, r * uint64_t(d.hidden));
+  take_f(slot_a);
+
+  uint64_t part = attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
+                                           prefill ? kPrefillAttentionSplits : kRoundAttentionSplits);
+  if (prefill && rows > FLYX_MAX_ROWS && d.has_global_attn && d.n_heads > 0 && d.head_dim > 0) {
+    // Upper bound for split-KV flash prefill partials (up to 7 splits on narrow bands <= 736 rows, 2 splits wide).
+    const uint64_t split_rows_eff = std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r);
+    part = std::max(part, split_rows_eff * uint64_t(d.n_heads) * uint64_t(d.head_dim + 2));
+  }
+  const uint64_t q_off = af(r * uint64_t(d.q));
+  const uint64_t part_span = af(part);
+  const uint64_t split_st = 2ull * uint64_t(std::min(rows, FLYX_MAX_ROWS)) *
+                            uint64_t(d.n_heads) * split_state_floats(d.head_dim);
+  const uint64_t state_floats = r * uint64_t(d.n_heads) * flash_state_floats(d.head_dim);
+  const uint64_t attn_aux = std::max(state_floats, part_span + split_st);
+  const uint64_t slot_b = std::max({r * uint64_t(d.hidden), r * uint64_t(d.gdn_o), q_off + attn_aux});
+  take_f(slot_b);
+  return align_up(off, kBufferAlignBytes);
+}
+
 inline uint64_t flash_state_bytes(int rows, int n_heads, int head_dim) {
   if (rows <= 0 || n_heads <= 0 || head_dim <= 0) return 0;
   return uint64_t(rows) * uint64_t(n_heads) * flash_state_floats(head_dim) * sizeof(float);

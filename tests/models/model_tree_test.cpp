@@ -26,6 +26,7 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
+#include "models/common/model_tree_builder.h"
 #include "models/inkling2/manifest.h"
 #include "models/inkling2/model_tree.h"
 #include "tests/common/check.h"
@@ -1182,6 +1183,158 @@ void test_kv_slot_size_matches_backend_layout() {
         "Inkling-2-Mini SWA-1024 BF16 plane is 1280 * 2048 = 2621440 B");
 }
 
+void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
+  // Verify ModelTreeBuilder + generate_tree_manifest(hooks=nullptr) on a Qwen3.5/Qwen3.8-style hybrid
+  // 3xGDN + 1xGlobalAttn linear-residual architecture, plus generic_workspace_bytes decode-once & split-KV sizing.
+  op_sizing::GenericWorkspaceDims ws{};
+  ws.hidden = 5120;
+  ws.k_max = 17408;
+  ws.proj = 2 * 17408;
+  ws.act = 17408;
+  ws.q = 24 * 256;
+  ws.gdn_o = 48 * 128;
+  ws.n_heads = 24;
+  ws.head_dim = 256;
+  ws.gdn_nk = 16;
+  ws.gdn_nv = 48;
+  ws.gdn_dk = 128;
+  ws.gdn_dv = 128;
+  ws.q8_parts = true;
+  ws.has_global_attn = true;
+  check(op_sizing::decode_once_sub(FLYX_DT_GGML_IQ3_XXS) == 32, "IQ3_XXS decode-once sub-block is 32");
+  check(op_sizing::decode_once_sub(FLYX_DT_GGML_IQ2_S) == 16, "IQ2_S decode-once sub-block is 16");
+  check(op_sizing::decode_once_sub(FLYX_DT_GGML_Q4_K) == 0, "Q4_K has no decode-once weight staging");
+  const uint64_t ws_no_do = op_sizing::generic_workspace_bytes(16384, ws, /*prefill=*/true);
+  ws.decode_once_codes_bytes = 34816ull * 5120ull;
+  ws.decode_once_scales_bytes = 34816ull * (5120ull / 16ull) * sizeof(float);
+  const uint64_t ws_with_do = op_sizing::generic_workspace_bytes(16384, ws, /*prefill=*/true);
+  check(ws_with_do == ws_no_do + ws.decode_once_codes_bytes + ws.decode_once_scales_bytes,
+        "generic_workspace_bytes adds exact decode-once codes + scales staging for prefill (>16 rows)");
+  const uint64_t ws_dec = op_sizing::generic_workspace_bytes(1, ws, /*prefill=*/false);
+  op_sizing::GenericWorkspaceDims ws_dec_no_do = ws;
+  ws_dec_no_do.decode_once_codes_bytes = 0;
+  ws_dec_no_do.decode_once_scales_bytes = 0;
+  check(ws_dec == op_sizing::generic_workspace_bytes(1, ws_dec_no_do, /*prefill=*/false),
+        "generic_workspace_bytes omits decode-once staging on decode rows (<=16)");
+
+  auto layer_ws_fn = [ws](int rows, bool prefill) -> std::vector<interfaces::WorkspaceOp> {
+    const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
+    return {{"layer workspace", b, {{"layer workspace", b}}}};
+  };
+
+  flyx::models::common::ModelTreeBuilder tb;
+  ModuleNode root = tb.make_node("qwen35_synth", ModuleKind::model);
+  root.dims.hidden = 5120;
+  root.children.push_back(tb.make_embed(5120, 248320, 300ull << 20, FLYX_DT_GGML_Q4_K,
+                                        [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; }));
+  ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
+  body.dims.hidden = 5120;
+  for (int p = 0; p < 4; ++p) {
+    const std::string lp = "L" + std::to_string(p);
+    ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
+    layer.dims.hidden = 5120;
+    if (p < 3) {
+      ModuleNode g = tb.make_node(lp + ".gdn", ModuleKind::gdn, p);
+      g.dims.hidden = 5120;
+      g.dims.gdn_nk = 16;
+      g.dims.gdn_nv = 48;
+      g.dims.gdn_dk = 128;
+      g.dims.gdn_dv = 128;
+      g.dims.gdn_conv = 4;
+      WeightBlock wb;
+      wb.name = lp + " gdn dense";
+      wb.kind = ObjectKind::dense_weights;
+      wb.bytes = 50ull << 20;
+      g.weights.push_back(std::move(wb));
+      g.scratch_fn = layer_ws_fn;
+      layer.children.push_back(std::move(g));
+    } else {
+      ModuleNode a = tb.make_node(lp + ".attn", ModuleKind::attention, p);
+      a.dims.hidden = 5120;
+      a.dims.n_heads = 24;
+      a.dims.n_kv = 4;
+      a.dims.head_dim = 256;
+      WeightBlock wb;
+      wb.name = lp + " attn dense";
+      wb.kind = ObjectKind::dense_weights;
+      wb.bytes = 60ull << 20;
+      a.weights.push_back(std::move(wb));
+      KvCache kv{};
+      kv.n_kv = 4;
+      kv.head_dim = 256;
+      kv.window = 0;
+      flyx::models::common::ModelTreeBuilder::add_kv_states(a, kv, /*attach_rebuildable_draft_2bit=*/true);
+      a.scratch_fn = layer_ws_fn;
+      layer.children.push_back(std::move(a));
+    }
+    ModuleNode mlp = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
+    mlp.dims.hidden = 5120;
+    mlp.dims.inter = 17408;
+    WeightBlock mwb;
+    mwb.name = lp + " mlp dense";
+    mwb.kind = ObjectKind::dense_weights;
+    mwb.bytes = 90ull << 20;
+    mlp.weights.push_back(std::move(mwb));
+    mlp.scratch_fn = layer_ws_fn;
+    layer.children.push_back(std::move(mlp));
+    body.children.push_back(std::move(layer));
+  }
+  root.children.push_back(std::move(body));
+  root.children.push_back(tb.make_head(5120, 248320, 350ull << 20, /*tied=*/false, 0, true, FLYX_DT_GGML_Q6_K));
+
+  // 1) Prefill pass-by-pass with zero custom hooks
+  ManifestRequest pbp;
+  pbp.phase = ManifestPhase::prefill;
+  pbp.order = ManifestOrder::pass_by_pass;
+  pbp.rows = 1024;
+  pbp.pass_rows = 1024;
+  pbp.context = 4096;
+  pbp.kv_fp8 = true;
+  const GeneratedManifest gm_pbp = flyx::models::common::generate_tree_manifest(root, pbp, {}, nullptr, nullptr);
+  check(gm_pbp.manifest.visits == 4 && gm_pbp.manifest.steps.size() == 6,
+        "hybrid GDN+Attn pbp emits embed + 4 layers + head = 6 steps");
+  int kv_objs = 0;
+  for (const auto& o : gm_pbp.manifest.objects) {
+    if (o.kind == ObjectKind::kv_exact) {
+      check(o.owner.kind == OwnerKind::visit && o.owner.index == 3,
+            "KV objects bind only to attention visit 3 (not GDN visits 0..2)");
+      ++kv_objs;
+    }
+  }
+  check(kv_objs == 2, "single attention layer emits exactly 2 split KV plane objects (K and V)");
+  check(plan::walk(gm_pbp.manifest, plan::floor_plan(gm_pbp.manifest)).valid, "hybrid GDN+Attn pbp walk valid");
+
+  // 2) Prefill layer-by-layer (2 slices): linear-residual model emits StepKind::head ONLY on the last slice.
+  ManifestRequest lbl = pbp;
+  lbl.order = ManifestOrder::layer_by_layer;
+  lbl.rows = 4096;
+  lbl.pass_rows = 4096;
+  lbl.sub_rows = 2048;
+  lbl.context = 8192;
+  const GeneratedManifest gm_lbl = flyx::models::common::generate_tree_manifest(root, lbl, {}, nullptr, nullptr);
+  int head_steps = 0;
+  int head_slice = -1;
+  for (const auto& st : gm_lbl.manifest.steps) {
+    if (st.kind == StepKind::head) {
+      ++head_steps;
+      head_slice = st.slice;
+    }
+  }
+  check(head_steps == 1 && head_slice == 1,
+        "linear-residual lbl emits StepKind::head only on the last slice (slice 1 of 2)");
+  check(plan::walk(gm_lbl.manifest, plan::floor_plan(gm_lbl.manifest)).valid, "hybrid GDN+Attn lbl walk valid");
+
+  // 3) Decode round
+  ManifestRequest dec;
+  dec.phase = ManifestPhase::decode;
+  dec.round_rows = 1;
+  dec.context = 8192;
+  dec.kv_fp8 = true;
+  const GeneratedManifest gm_dec = flyx::models::common::generate_tree_manifest(root, dec, {}, nullptr, nullptr);
+  check(gm_dec.manifest.steps.size() == 6, "hybrid GDN+Attn decode emits 6 steps");
+  check(plan::walk(gm_dec.manifest, plan::floor_plan(gm_dec.manifest)).valid, "hybrid GDN+Attn decode walk valid");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1193,6 +1346,7 @@ int main(int argc, char** argv) {
   test_subtree_placement_and_host_compute();
   test_mode_a_regression_synthetic();
   test_mode_b_and_group1_synthetic(plans_dir);
+  test_generic_hybrid_gdn_attn_tree_and_op_sizing();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

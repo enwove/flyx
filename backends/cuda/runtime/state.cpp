@@ -2795,6 +2795,23 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     const int g = std::max(1, ix.group);
     add(size_mul(size_mul(size_t(g), size_t(ix.dim + 3)), sizeof(float)));
   }
+  // Map each target KV cache index to its execution visit index across all mixer blocks (RelAttn, Attn, GDN),
+  // matching ModelTreeBuilder's {OwnerKind::visit, v} even on hybrid GDN+Attention architectures (Qwen3.5/3.8).
+  std::vector<int> ckpt_kv_visit(m->states.kv.size(), -1);
+  {
+    int visit_ord = 0;
+    for (const Block& blk : m->blocks) {
+      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+        if (r->kv >= 0 && size_t(r->kv) < ckpt_kv_visit.size() && !m->states.kv[size_t(r->kv)].draft)
+          ckpt_kv_visit[size_t(r->kv)] = visit_ord++;
+      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+        if (a->kv >= 0 && size_t(a->kv) < ckpt_kv_visit.size() && !m->states.kv[size_t(a->kv)].draft)
+          ckpt_kv_visit[size_t(a->kv)] = visit_ord++;
+      } else if (std::holds_alternative<GdnBlock>(blk)) {
+        ++visit_ord;
+      }
+    }
+  }
   int target_ord = 0;
   for (size_t i = 0; i < m->states.kv.size(); ++i) {
     // A bound window cache's ring is the manifest's slot count (alloc_state overrides b.ring to it),
@@ -2802,8 +2819,9 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
     int ring = swa_ring_slots(m, s, i);
     if (!m->states.kv[i].draft && m->states.kv[i].window > 0 && m->states.kv[i].layers == 1) {
       const KvSpec& k = m->states.kv[i];
+      const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : target_ord;
       if (const int64_t slots = paged::paged_kv_slots(
-              m, target_ord, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
+              m, v_idx, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
               k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
           slots > 0)
         ring = int(slots);
@@ -2908,8 +2926,21 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Priority 3 (pageable RAM overflow): remaining tiered K/V layers spill cold K/V + scales to VirtualAlloc/mmap
   // (0 bytes WDDM non-local) while keeping a rolling GPU tail ring and hot-pair cache.
   std::vector<int> target_ord_of(m->states.kv.size(), -1);
+  std::vector<int> kv_visit(m->states.kv.size(), -1);
   std::vector<int> cache_dev_pos(m->states.kv.size(), s->device_positions);
   {
+    int visit_ord = 0;
+    for (const Block& blk : m->blocks) {
+      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+        if (r->kv >= 0 && size_t(r->kv) < kv_visit.size() && !m->states.kv[size_t(r->kv)].draft)
+          kv_visit[size_t(r->kv)] = visit_ord++;
+      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+        if (a->kv >= 0 && size_t(a->kv) < kv_visit.size() && !m->states.kv[size_t(a->kv)].draft)
+          kv_visit[size_t(a->kv)] = visit_ord++;
+      } else if (std::holds_alternative<GdnBlock>(blk)) {
+        ++visit_ord;
+      }
+    }
     int ord = 0;
     for (size_t i = 0; i < m->states.kv.size(); ++i) {
       if (!m->states.kv[i].draft) {
@@ -3188,9 +3219,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       // paged_kv_slots), not swa_ring_slots' sequence-width formula — the width varies with the
       // widest permanent plan lowered before this sequence existed, and the walk maps the manifest's
       // ring. Slots at or past this sequence's cap stay linear (a slot a position).
-      const int ord = target_ord_of[int(s->kv.size())];
+      const int cur_kv = int(s->kv.size());
+      const int v_idx = kv_visit[size_t(cur_kv)] >= 0 ? kv_visit[size_t(cur_kv)] : target_ord_of[size_t(cur_kv)];
       const int64_t slots = paged::paged_kv_slots(
-          m, ord, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
+          m, v_idx, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
           k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
       if (slots > 0) {
         if (slots < s->cap) {
@@ -3258,9 +3290,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // Class 2 (paged K/V): a target visit's planes are ObjectTable objects (bind_kv.h); the cache's
     // pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does
     // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
+    const int paged_v = kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
     const paged::PagedKvPlanes planes =
         (s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 && !(strata && tiered_cache(m, k)))
-            ? paged::paged_kv_planes(m, target_ord_of[size_t(kv_idx)], positions,
+            ? paged::paged_kv_planes(m, paged_v, positions,
                                      size_t(k.nkv) * size_t(k.hd) * elem, k.fp8,
                                      k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring)
             : paged::PagedKvPlanes{};
@@ -3268,7 +3301,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.row = size_t(k.nkv) * k.hd * elem;
       b.k = planes.k;
       b.v = planes.v;
-      b.paged_visit = target_ord_of[size_t(kv_idx)];
+      b.paged_visit = paged_v;
       b.paged_k_id = planes.k_id;
       b.paged_v_id = planes.v_id;
       b.paged_k_scale_off = planes.k_scale_off;
@@ -3278,7 +3311,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.cap = s->cap;
       if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
-            paged::paged_kv_draft(m, target_ord_of[size_t(kv_idx)], s->cap, k.nkv, k.hd, 2);
+            paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2);
         if (draft.bound) {
           b.paged_draft_id = draft.id;
           b.paged_draft_vq_off = draft.vq_off;

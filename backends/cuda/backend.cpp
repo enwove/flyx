@@ -2310,7 +2310,14 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         if (delta >= 0) m->pinned_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
         else m->pinned_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
       };
-      m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kActivePagedClasses, std::move(on_dev),
+      uint32_t classes = paged::kActivePagedClasses;
+      if (m->need.max_bank == 0) {
+        // Linear-residual models update one carried hidden buffer in place (no AttnRes/loop residual banks),
+        // so row_result / feature_tap objects do not need streaming-arena VRAM or host write-backs.
+        classes &= ~(paged::object_class_bit(paged::ObjectClass::row_result) |
+                     paged::object_class_bit(paged::ObjectClass::feature_tap));
+      }
+      m->paged.reset(new paged::PagedRuntime(/*device=*/-1, classes, std::move(on_dev),
                                              std::move(on_host), /*register_audit=*/true));
     }
     if (plan->phase == 4u) {

@@ -1050,7 +1050,13 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
 
     // (d) Head steps
     if (unfolded.head_node) {
-      for (int s = 0; s < S; ++s) {
+      bool has_post_norm_tap = false;
+      for (const auto& t : taps_spec) {
+        if (t.after_visits == V && t.normed) has_post_norm_tap = true;
+      }
+      const bool head_all_slices = !edges.head_extra_reads.empty() || edges.has_pending_post_conv || has_post_norm_tap;
+      const int head_s0 = (prefill && S > 1 && !head_all_slices) ? (S - 1) : 0;
+      for (int s = head_s0; s < S; ++s) {
         const StepContext ctx = make_step_ctx(s, -1, 0);
         ResourceStep st;
         StepComputeSplit split;

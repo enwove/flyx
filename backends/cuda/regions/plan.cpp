@@ -707,12 +707,26 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       if (!leave) {
         size_t need_ws =
             carve_prefill_workspace(s->m, op_r, ps.enclosing_rows, kind, is_global, has_loop, moe_e, nullptr, nullptr);
-        if (kind == WorkspaceOpKind::rel_attn && i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
-            ps.p->block[i + 1]) {
-          if (const auto* f = std::get_if<MoeBlock>(ps.p->block[i + 1]); f && is_compact_moe(*f)) {
-            const size_t moe_ws = carve_prefill_workspace(s->m, ps.rows, ps.enclosing_rows, WorkspaceOpKind::moe, false,
-                                                          f->loop_rank > 0, f->n_experts, nullptr, nullptr);
+        const bool is_layer_mixer =
+            nd.kind == FLYX_NODE_RUN && blk &&
+            (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
+             std::holds_alternative<GdnBlock>(*blk));
+        const bool is_layer_ffn =
+            nd.kind == FLYX_NODE_RUN && blk &&
+            (std::holds_alternative<MoeBlock>(*blk) || std::holds_alternative<MlpBlock>(*blk));
+        if (is_layer_mixer && i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1]) {
+          const Block* nb = ps.p->block[i + 1];
+          if (const auto* f = std::get_if<MoeBlock>(nb); f && (kind != WorkspaceOpKind::rel_attn || is_compact_moe(*f))) {
+            const WorkspaceOpKind ffn_kind = is_compact_moe(*f) ? WorkspaceOpKind::moe : WorkspaceOpKind::generic;
+            const size_t moe_ws = carve_prefill_workspace(s->m, ps.rows, ps.enclosing_rows, ffn_kind,
+                                                          ffn_kind == WorkspaceOpKind::generic, f->loop_rank > 0,
+                                                          f->n_experts, nullptr, nullptr);
             need_ws = std::max(need_ws, moe_ws);
+            paired_moe = true;
+          } else if (std::holds_alternative<MlpBlock>(*nb)) {
+            const size_t mlp_ws = carve_prefill_workspace(s->m, ps.rows, ps.enclosing_rows, WorkspaceOpKind::generic,
+                                                          true, false, 0, nullptr, nullptr);
+            need_ws = std::max(need_ws, mlp_ws);
             paired_moe = true;
           }
         }
@@ -720,14 +734,14 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
           paged_pass.begin_step(FLYX_RES_STEP_EMBED, -1, 0, need_ws);
           row_scope.bind_step(FLYX_RES_STEP_EMBED, -1, 0, /*need_loop=*/false, &cur);
           opened_step = !next_is_tap(i);
-        } else if (kind == WorkspaceOpKind::rel_attn) {
+        } else if (is_layer_mixer) {
           paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, 0, need_ws);
           row_scope.bind_step(FLYX_RES_STEP_LAYER, visit_idx, 0, has_loop, &cur);
           in_paired_visit = paired_moe;
-          opened_step = !paired_moe && !next_is_tap(i);  // when paired with MoeBlock, end_step runs after MoeBlock(+taps)
+          opened_step = !paired_moe && !next_is_tap(i);  // when paired with FFN/MoE, end_step runs after FFN(+taps)
           if (!paired_moe) ++visit_idx;
-        } else if (kind == WorkspaceOpKind::moe && (paged_pass.active_step_index() >= 0 || in_paired_visit)) {
-          // Second half of paired (RelAttn, Moe) visit: keep the active step open through any trailing TAP.
+        } else if (is_layer_ffn && (paged_pass.active_step_index() >= 0 || in_paired_visit)) {
+          // Second half of paired (Mixer, FFN/MoE) visit: keep the active step open through any trailing TAP.
           if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
           if (!paged_pass.plan_active()) paged_pass.map_workspace_only(need_ws);
           in_paired_visit = false;
@@ -745,6 +759,10 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
           // or grow fixed-VA mapping before bind_op carves into it.
           paged_pass.map_workspace_only(need_ws);
           if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+          opened_step = true;
+        } else if (kind == WorkspaceOpKind::head && paged_pass.plan_active()) {
+          // Standalone HeadBlock (linear-residual architectures without a preceding FLYX_NODE_RES_MIX).
+          paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, 0, need_ws);
           opened_step = true;
         } else if (is_paged_drafter_context(nd, blk)) {
           if (paged_pass.active_step_index() < 0) {
@@ -1019,15 +1037,21 @@ void forward_layer_major(const Pass& ps) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
     const auto* rel_blk = (nd.kind == FLYX_NODE_RUN && blk) ? std::get_if<RelAttnBlock>(blk) : nullptr;
-    const auto* moe_next = (rel_blk && i + 1 < nodes && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1])
-                               ? std::get_if<MoeBlock>(ps.p->block[i + 1])
-                               : nullptr;
-    const bool pair_visit =
+    const bool is_std_mixer = (nd.kind == FLYX_NODE_RUN && blk) &&
+                              (std::holds_alternative<AttnBlock>(*blk) || std::holds_alternative<GdnBlock>(*blk));
+    const Block* next_blk = (i + 1 < nodes && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN) ? ps.p->block[i + 1] : nullptr;
+    const auto* moe_next = next_blk ? std::get_if<MoeBlock>(next_blk) : nullptr;
+    const bool mlp_next = next_blk && std::holds_alternative<MlpBlock>(*next_blk);
+    const bool pair_rel_moe =
         rel_blk && moe_next && is_compact_moe(*moe_next) &&
         !(s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block)));
+    const bool pair_std_ffn =
+        is_std_mixer && (mlp_next || moe_next != nullptr) &&
+        !(s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block)));
+    const bool pair_visit = pair_rel_moe || pair_std_ffn;
     if (pair_visit) {
-      const flyx_node& nd_moe = ps.p->nodes[i + 1];
-      const Block* blk_moe = ps.p->block[i + 1];
+      const flyx_node& nd_ffn = ps.p->nodes[i + 1];
+      const Block* blk_ffn = ps.p->block[i + 1];
       size_t tap_end = i + 2;
       while (tap_end < nodes && ps.p->nodes[tap_end].kind == FLYX_NODE_TAP) ++tap_end;
       const int flushed_kv = pageable ? kv_of(i) : -1;
@@ -1035,23 +1059,42 @@ void forward_layer_major(const Pass& ps) {
         for (int j = 0; j < subs; ++j) {
           at(j);
           Pass& cur = sub[size_t(j)];
-          const size_t ws_attn = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::rel_attn,
-                                                         rel_blk->window == 0, rel_blk->loop_rank > 0, 0, nullptr,
-                                                         nullptr);
-          const size_t ws_moe = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false,
-                                                        moe_next->loop_rank > 0, moe_next->n_experts, nullptr, nullptr);
-          paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, j, std::max(ws_attn, ws_moe));
-          row_scope.bind_step(FLYX_RES_STEP_LAYER, visit_idx, j, rel_blk->loop_rank > 0, &cur);
-          paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::rel_attn, rel_blk->window == 0,
-                             rel_blk->loop_rank > 0, 0, &cur);
-          if (audit::on()) audit::step("attn", nd.block, cur.rows);
-          ps.p->impl[i]->fn(cur, nd, blk);
-          if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
-          if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
-          paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false, moe_next->loop_rank > 0,
-                             moe_next->n_experts, &cur);
-          if (audit::on()) audit::step("moe", nd_moe.block, cur.rows);
-          ps.p->impl[i + 1]->fn(cur, nd_moe, blk_moe);
+          if (pair_rel_moe) {
+            const size_t ws_attn = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::rel_attn,
+                                                           rel_blk->window == 0, rel_blk->loop_rank > 0, 0, nullptr,
+                                                           nullptr);
+            const size_t ws_moe = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false,
+                                                          moe_next->loop_rank > 0, moe_next->n_experts, nullptr,
+                                                          nullptr);
+            paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, j, std::max(ws_attn, ws_moe));
+            row_scope.bind_step(FLYX_RES_STEP_LAYER, visit_idx, j, rel_blk->loop_rank > 0, &cur);
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::rel_attn, rel_blk->window == 0,
+                               rel_blk->loop_rank > 0, 0, &cur);
+            if (audit::on()) audit::step("attn", nd.block, cur.rows);
+            ps.p->impl[i]->fn(cur, nd, blk);
+            if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
+            if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::moe, false, moe_next->loop_rank > 0,
+                               moe_next->n_experts, &cur);
+            if (audit::on()) audit::step("moe", nd_ffn.block, cur.rows);
+            ps.p->impl[i + 1]->fn(cur, nd_ffn, blk_ffn);
+          } else {
+            const size_t ws_gen = carve_prefill_workspace(m, cur.rows, ps.rows, WorkspaceOpKind::generic, true,
+                                                          m->need.max_loop_rank > 0, m->need.moe_experts, nullptr,
+                                                          nullptr);
+            paged_pass.begin_step(FLYX_RES_STEP_LAYER, visit_idx, j, ws_gen);
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::generic, true, m->need.max_loop_rank > 0,
+                               m->need.moe_experts, &cur);
+            if (audit::on())
+              if (const char* k = audit_step_kind(nd, blk)) audit::step(k, nd.block, cur.rows);
+            ps.p->impl[i]->fn(cur, nd, blk);
+            if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
+            paged_pass.bind_op(m, cur.rows, ps.rows, WorkspaceOpKind::generic, true, m->need.max_loop_rank > 0,
+                               m->need.moe_experts, &cur);
+            if (audit::on())
+              if (const char* k = audit_step_kind(nd_ffn, blk_ffn)) audit::step(k, nd_ffn.block, cur.rows);
+            ps.p->impl[i + 1]->fn(cur, nd_ffn, blk_ffn);
+          }
           paged_pass.issue_next_pull();
           for (size_t ti = i + 2; ti < tap_end; ++ti) {
             if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
@@ -1141,6 +1184,9 @@ void forward_layer_major(const Pass& ps) {
           } else if (is_head && (paged_pass.active_step_index() >= 0 || row_scope.rows_active())) {
             paged_pass.map_workspace_only(need_ws);
             if (row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+            close_step = true;
+          } else if (is_head && paged_pass.plan_active()) {
+            paged_pass.begin_step(FLYX_RES_STEP_HEAD, -1, j, need_ws);
             close_step = true;
           } else if (is_drafter_ctx) {
             paged_pass.begin_step(FLYX_RES_STEP_DRAFTER_CONTEXT, -1, j, need_ws);

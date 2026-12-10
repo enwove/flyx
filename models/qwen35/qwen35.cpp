@@ -20,6 +20,8 @@
 #include <mutex>
 #include <stdexcept>
 
+#include "core/interfaces/op_sizing.h"
+#include "models/common/model_tree_builder.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/layer_work.h"
@@ -197,8 +199,14 @@ class Qwen35 final : public Model {
   std::vector<flyx_node> round_program(int width, int d, bool given) const override;
   interfaces::LayerWork layer_work(const interfaces::LayerWorkInput& in) const override;
   interfaces::ModelPassLayers pass_layers() const override;
+  const interfaces::ModuleNode* model_tree() const override;
+  interfaces::GeneratedManifest generate_tree_manifest(
+      const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
+      const interfaces::TreePlacementSpec* placement = nullptr) const override;
+  interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
 
  private:
+  void ensure_model_tree() const;
   int attention(const std::string& p, const Config& c, bool draft);
   int gdn(const std::string& p, const Config& c);
   int mlp(const std::string& p, const Config& c);
@@ -229,6 +237,8 @@ class Qwen35 final : public Model {
   };
   mutable std::vector<StageStorageReps> weight_storage_reps_;
   drafters::DrafterRegistry drafters_reg_;
+  mutable std::once_flag tree_once_;
+  mutable interfaces::ModuleNode cached_tree_;
 };
 
 // "<p>attn.*" (p = "target.L3." or "mtp.L0."): q carries the output gate.
@@ -655,6 +665,289 @@ interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) c
     }
   }
   return out;
+}
+
+void Qwen35::ensure_model_tree() const {
+  std::call_once(tree_once_, [this] {
+    using namespace interfaces;
+    const flyx_model_desc& d = desc();
+    auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+    auto is_q8_block = [](int32_t dt) {
+      return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
+    };
+    auto view_numel = [](const flyx_tensor_view* t) -> uint64_t {
+      if (!t) return 0;
+      uint64_t n = 1;
+      for (int di = 0; di < t->ndim; ++di) n *= uint64_t(t->shape[di]);
+      return n;
+    };
+    auto w_packed_bytes = [&](int wi) -> uint64_t {
+      if (wi < 0 || wi >= d.n_weights) return 0;
+      const flyx_weight& w = d.weights[wi];
+      uint64_t b = 0;
+      if (w.t) {
+        uint64_t payload = w.t->nbytes;
+        if (w.t->ndim == 1 && w.t->shape[0] > 0) {
+          payload = std::max(payload, uint64_t(w.t->shape[0]) * sizeof(float));
+        }
+        b += align256(payload);
+      }
+      if (w.scale) b += align256(w.scale->nbytes);
+      if (w.scale2) b += align256(w.scale2->nbytes);
+      if (b > 0) b += 2 * op_sizing::kBufferAlignBytes;
+      return b;
+    };
+    auto lora_bytes = [&](const flyx_lora& l) -> uint64_t {
+      return l.rank > 0 ? (w_packed_bytes(l.a) + w_packed_bytes(l.b)) : 0;
+    };
+
+    op_sizing::GenericWorkspaceDims ws{};
+    ws.hidden = d.hidden;
+    ws.k_max = d.hidden;
+    for (int w = 0; w < d.n_weights; ++w) {
+      if (d.weights[w].t && is_q8_block(d.weights[w].t->dtype)) ws.q8_parts = true;
+    }
+    auto add_lora_part = [&](int count, int rank, int in_dim, int out_dim) {
+      if (rank <= 0) return;
+      ws.lora = std::max(ws.lora, count * rank);
+      ws.lora_part = std::max(ws.lora_part, std::max(in_dim, out_dim) > 0 ? rank : 0);
+      ws.k_max = std::max(ws.k_max, rank);
+    };
+    auto consider_decode_once = [&](std::initializer_list<int> wis, int K) {
+      if (K <= 0 || K % 256 != 0) return;
+      // Stacked linears group consecutive matrices of identical dtype into one BlockMat run.
+      int run_dt = -1;
+      uint64_t run_rows = 0;
+      auto flush_run = [&]() {
+        const int sub = op_sizing::decode_once_sub(run_dt);
+        if (sub > 0 && run_rows > 0) {
+          ws.decode_once_codes_bytes = std::max(ws.decode_once_codes_bytes, run_rows * uint64_t(K));
+          ws.decode_once_scales_bytes =
+              std::max(ws.decode_once_scales_bytes, run_rows * uint64_t(K / sub) * sizeof(float));
+        }
+        run_dt = -1;
+        run_rows = 0;
+      };
+      for (int wi : wis) {
+        if (wi < 0 || wi >= d.n_weights || !d.weights[wi].t || d.weights[wi].t->ndim < 2) {
+          flush_run();
+          continue;
+        }
+        const auto* t = d.weights[wi].t;
+        if (t->dtype == run_dt) {
+          run_rows += uint64_t(t->shape[0]);
+        } else {
+          flush_run();
+          run_dt = t->dtype;
+          run_rows = uint64_t(t->shape[0]);
+        }
+      }
+      flush_run();
+    };
+    for (int b = 0; b < d.n_blocks; ++b) {
+      const flyx_block& blk = d.blocks[b];
+      if (blk.kind == FLYX_BLOCK_MTP) {
+        ws.has_mtp = true;
+        ws.k_max = std::max(ws.k_max, 2 * d.hidden);
+      } else if (blk.kind == FLYX_BLOCK_ATTN) {
+        const auto& a = blk.attn;
+        const int q_dim = a.n_heads * a.head_dim;
+        const int kv_dim = a.n_kv * a.head_dim;
+        const int n_in = (a.gate ? 2 * q_dim : q_dim) + 2 * kv_dim;
+        ws.proj = std::max(ws.proj, n_in);
+        ws.act = std::max(ws.act, q_dim);
+        ws.q = std::max(ws.q, q_dim);
+        ws.n_heads = std::max(ws.n_heads, a.n_heads);
+        ws.head_dim = std::max(ws.head_dim, a.head_dim);
+        ws.k_max = std::max({ws.k_max, a.hidden, q_dim});
+        if (a.window == 0) ws.has_global_attn = true;
+        consider_decode_once({a.q, a.k, a.v}, a.hidden);
+        consider_decode_once({a.o}, q_dim);
+        int r_max = 0;
+        for (const auto& lr : a.lora) r_max = std::max(r_max, lr.rank);
+        add_lora_part(3, r_max, a.hidden, q_dim);
+      } else if (blk.kind == FLYX_BLOCK_GDN) {
+        const auto& g = blk.gdn;
+        const int vw = g.nv * g.dv;
+        const int n_in = 2 * g.nk * g.dk + 2 * vw + 2 * g.nv;
+        ws.proj = std::max(ws.proj, n_in);
+        ws.act = std::max(ws.act, vw);
+        ws.gdn_o = std::max(ws.gdn_o, vw);
+        ws.gdn_nk = std::max(ws.gdn_nk, g.nk);
+        ws.gdn_nv = std::max(ws.gdn_nv, g.nv);
+        ws.gdn_dk = std::max(ws.gdn_dk, g.dk);
+        ws.gdn_dv = std::max(ws.gdn_dv, g.dv);
+        ws.k_max = std::max({ws.k_max, g.hidden, vw});
+        consider_decode_once({g.qkv, g.z, g.b, g.a}, g.hidden);
+        consider_decode_once({g.out}, vw);
+        int r_max = 0;
+        for (const auto& lr : g.lora) r_max = std::max(r_max, lr.rank);
+        add_lora_part(4, r_max, g.hidden, vw);
+      } else if (blk.kind == FLYX_BLOCK_MLP) {
+        const auto& f = blk.mlp;
+        ws.proj = std::max(ws.proj, 2 * f.inter);
+        ws.act = std::max(ws.act, f.inter);
+        ws.k_max = std::max({ws.k_max, f.hidden, f.inter});
+        const bool packed_gu = f.gate >= 0 && d.weights[f.gate].t && is_q8_block(d.weights[f.gate].t->dtype);
+        const bool packed_dn = f.down >= 0 && d.weights[f.down].t && is_q8_block(d.weights[f.down].t->dtype);
+        if (!packed_gu && !packed_dn) ws.need_glu = true;
+        consider_decode_once({f.gate, f.up}, f.hidden);
+        consider_decode_once({f.down}, f.inter);
+        int r_max = 0;
+        for (const auto& lr : f.lora) r_max = std::max(r_max, lr.rank);
+        add_lora_part(2, r_max, f.hidden, f.inter);
+      }
+    }
+
+    auto layer_ws_fn = [ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+      const uint64_t b = op_sizing::generic_workspace_bytes(rows, ws, prefill);
+      return {{"layer workspace", b, {{"layer workspace", b}}}};
+    };
+    const int head_lora_rank = (head_ >= 0 && head_ < d.n_blocks) ? d.blocks[head_].head.lora.rank : 0;
+    auto head_ws_fn = [H = d.hidden, ws](int rows, bool prefill) -> std::vector<WorkspaceOp> {
+      const int hr = prefill ? 1 : rows;
+      uint64_t b = op_sizing::gemm_scratch_bytes(hr, H, ws.q8_parts, /*f32_rows=*/false, ws.need_glu);
+      b = op_sizing::align_up(b, op_sizing::kBufferAlignBytes) + uint64_t(hr) * uint64_t(H) * sizeof(float);
+      if (ws.lora > 0) {
+        b = op_sizing::align_up(b, op_sizing::kBufferAlignBytes) + uint64_t(hr) * uint64_t(ws.lora) * sizeof(float);
+      }
+      if (ws.lora_part > 0) {
+        b = op_sizing::align_up(b, op_sizing::kBufferAlignBytes) +
+            uint64_t(std::min(hr, 256)) * uint64_t(ws.lora_part) * sizeof(float);
+      }
+      b = op_sizing::align_up(b, op_sizing::kBufferAlignBytes);
+      return {{"head", b, {{"head", b}}}};
+    };
+
+    common::ModelTreeBuilder tb;
+    ModuleNode root = tb.make_node("qwen35", ModuleKind::model);
+    root.dims.hidden = d.hidden;
+    root.dims.hc = ws.q8_parts;
+
+    const auto pl = pass_layers();
+    const int vocab_pad = (embed_ >= 0 && embed_ < d.n_blocks) ? d.blocks[embed_].embed.vocab : d.vocab;
+    const int vocab_out = (head_ >= 0 && head_ < d.n_blocks) ? d.blocks[head_].head.vocab_out : d.vocab;
+    const flyx_dtype emb_dt =
+        (embed_ >= 0 && d.blocks[embed_].embed.table >= 0 && d.weights[d.blocks[embed_].embed.table].t)
+            ? static_cast<flyx_dtype>(d.weights[d.blocks[embed_].embed.table].t->dtype)
+            : FLYX_DT_GGML_Q8_0;
+    const flyx_dtype head_dt =
+        (head_ >= 0 && d.blocks[head_].head.w >= 0 && d.weights[d.blocks[head_].head.w].t)
+            ? static_cast<flyx_dtype>(d.weights[d.blocks[head_].head.w].t->dtype)
+            : emb_dt;
+    uint64_t head_norm_bytes = 0;
+    if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].head.norm.w >= 0) {
+      const auto* t = d.weights[d.blocks[head_].head.norm.w].t;
+      head_norm_bytes = align256(std::max(t ? t->nbytes : 0ull, view_numel(t) * sizeof(float)));
+    }
+    const uint64_t embed_bytes = align256(pl.embed_bytes);
+    const uint64_t head_bytes = align256(pl.head_bytes) + head_norm_bytes;
+
+    root.children.push_back(tb.make_embed(d.hidden, vocab_pad, embed_bytes, emb_dt,
+                                          [](int, bool) -> std::vector<WorkspaceOp> { return {}; }));
+
+    ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
+    body.dims.hidden = d.hidden;
+    for (size_t i = 0; i < mixer_.size() && i < mlp_.size(); ++i) {
+      const int p = int(i);
+      const std::string lp = "L" + std::to_string(p);
+      ModuleNode layer = tb.make_node(lp, ModuleKind::layer, p);
+      layer.dims.hidden = d.hidden;
+
+      const flyx_block& mb = d.blocks[mixer_[i]];
+      if (mb.kind == FLYX_BLOCK_GDN) {
+        const auto& g = mb.gdn;
+        ModuleNode gn = tb.make_node(lp + ".gdn", ModuleKind::gdn, p);
+        gn.dims.hidden = g.hidden;
+        gn.dims.gdn_nk = g.nk;
+        gn.dims.gdn_nv = g.nv;
+        gn.dims.gdn_dk = g.dk;
+        gn.dims.gdn_dv = g.dv;
+        gn.dims.gdn_conv = g.conv;
+        uint64_t gb = 0;
+        for (int wi : {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias, g.out_norm.w}) {
+          gb += w_packed_bytes(wi);
+        }
+        for (const auto& lr : g.lora) gb += lora_bytes(lr);
+        WeightBlock wb;
+        wb.name = lp + " gdn dense";
+        wb.kind = ObjectKind::dense_weights;
+        wb.bytes = gb;
+        gn.weights.push_back(std::move(wb));
+        gn.scratch_fn = layer_ws_fn;
+        layer.children.push_back(std::move(gn));
+      } else if (mb.kind == FLYX_BLOCK_ATTN) {
+        const auto& a = mb.attn;
+        ModuleNode an = tb.make_node(lp + ".attn", ModuleKind::attention, p);
+        an.dims.hidden = a.hidden;
+        an.dims.n_heads = a.n_heads;
+        an.dims.n_kv = a.n_kv;
+        an.dims.head_dim = a.head_dim;
+        an.dims.sliding_window = a.window;
+        uint64_t ab = 0;
+        for (int wi : {a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b, a.sinks}) {
+          ab += w_packed_bytes(wi);
+        }
+        for (const auto& lr : a.lora) ab += lora_bytes(lr);
+        WeightBlock wb;
+        wb.name = lp + " attn dense";
+        wb.kind = ObjectKind::dense_weights;
+        wb.bytes = ab;
+        an.weights.push_back(std::move(wb));
+        KvCache kv{};
+        kv.n_kv = a.n_kv;
+        kv.head_dim = a.head_dim;
+        kv.window = a.window;
+        common::ModelTreeBuilder::add_kv_states(an, kv, /*attach_rebuildable_draft_2bit=*/(a.window == 0));
+        an.scratch_fn = layer_ws_fn;
+        layer.children.push_back(std::move(an));
+      }
+
+      const flyx_block& fb = d.blocks[mlp_[i]];
+      if (fb.kind == FLYX_BLOCK_MLP) {
+        const auto& f = fb.mlp;
+        ModuleNode mn = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
+        mn.dims.hidden = f.hidden;
+        mn.dims.inter = f.inter;
+        uint64_t mb_bytes = 0;
+        for (int wi : {f.norm.w, f.gate, f.up, f.down}) mb_bytes += w_packed_bytes(wi);
+        for (const auto& lr : f.lora) mb_bytes += lora_bytes(lr);
+        WeightBlock wb;
+        wb.name = lp + " mlp dense";
+        wb.kind = ObjectKind::dense_weights;
+        wb.bytes = mb_bytes;
+        mn.weights.push_back(std::move(wb));
+        mn.scratch_fn = layer_ws_fn;
+        layer.children.push_back(std::move(mn));
+      }
+
+      body.children.push_back(std::move(layer));
+    }
+    root.children.push_back(std::move(body));
+
+    // Even when tied (pl.tied == true), HeadBlock owns output_norm + a GPU head table copy when embed=host,
+    // so keep head_weights non-zero (head_bytes) and let ABI 109 report exact packed bytes from HeadBlock.
+    root.children.push_back(
+        tb.make_head(d.hidden, vocab_out, head_bytes, /*tied=*/false, head_lora_rank, ws.q8_parts, head_dt, head_ws_fn));
+
+    cached_tree_ = std::move(root);
+  });
+}
+
+const interfaces::ModuleNode* Qwen35::model_tree() const {
+  ensure_model_tree();
+  return &cached_tree_;
+}
+
+interfaces::GeneratedManifest Qwen35::generate_tree_manifest(const interfaces::ManifestRequest& request,
+                                                             const interfaces::ManifestGenOptions& opts,
+                                                             const interfaces::TreePlacementSpec* placement) const {
+  ensure_model_tree();
+  return common::generate_tree_manifest(cached_tree_, request, opts, placement, /*hooks=*/nullptr);
+}
+
+interfaces::ResourceManifest Qwen35::resource_manifest(const interfaces::ManifestRequest& request) const {
+  return generate_tree_manifest(request).manifest;
 }
 
 }  // namespace

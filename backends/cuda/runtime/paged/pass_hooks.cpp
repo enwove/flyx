@@ -123,11 +123,16 @@ PagedPassScope::~PagedPassScope() {
       }
       if (seq_) restore_fixed_kv_pointers(m_, seq_);
       if (has_paged_weights(m_)) restore_fixed_weight_pointers(m_, st_);
-      // When Class 5 (row_result) is paged, keep decode's pre-created device granules warm across temporary prefill
-      // passes so publish_decode_resource_plan does not re-run cuMemCreate on thousands of granules every request.
+      if (direct_grows_ > 0) unmap_prefill_workspace(m_, st_, false);
+      // When Class 5 (row_result) is paged (or on linear-residual models with max_bank == 0 where workspace is paged),
+      // keep decode's pre-created device granules warm across temporary prefill passes so publish_decode_resource_plan
+      // does not re-run cuMemCreate on thousands of granules every request.
       const bool rows_paged =
           (m_->paged->active_classes_mask() & object_class_bit(ObjectClass::row_result)) != 0u;
-      if (release_on_exit_ && (!has_paged_weights(m_) || !rows_paged)) {
+      const bool linear_ws_paged =
+          (m_->need.max_bank == 0) &&
+          ((m_->paged->active_classes_mask() & object_class_bit(ObjectClass::workspace)) != 0u);
+      if (release_on_exit_ && (!has_paged_weights(m_) || (!rows_paged && !linear_ws_paged))) {
         m_->paged->device_pool().trim(0, &direct_vmm_);
       }
     } else {
