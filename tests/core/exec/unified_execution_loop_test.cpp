@@ -672,6 +672,80 @@ void test_physics_ranker_and_online_compute_convergence() {
   CHECK(cal.version == v0 + 1);
 }
 
+void test_stay_home_minimal_trim_and_post_router_overlap() {
+  // 1) Short prefill (rows=16, e.g. Turn-2 continuation / Vision) when R_home fills nearly 100% of device_bytes:
+  //    stay_home_cand trims only a small tail of lowest-priority resident weights to fit prefill workspace instead of
+  //    evicting the entire model into wide streaming.
+  {
+    HardwareSpeeds speeds = make_test_speeds();
+    UnifiedPlanner planner;
+    auto build_m = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
+
+    // First solve R_home at 1600 MiB (fills device_bytes closely with resident dense + expert groups).
+    PlanRequest dec_req;
+    dec_req.speeds = &speeds;
+    dec_req.build_manifest = build_m;
+    dec_req.work.rows = 1;
+    dec_req.work.pos_begin = 1024;
+    dec_req.work.max_ctx = 4096;
+    dec_req.work.is_decode_round = true;
+    dec_req.state.budgets.device_bytes = 1600ull << 20;
+    dec_req.state.budgets.pinned_bytes = 4096ull << 20;
+    dec_req.state.budgets.ram_bytes = 8192ull << 20;
+    dec_req.state.active_classes_mask = ~0u;
+    const UnifiedPlan r_home = planner.solve_steady_layout(dec_req, 1024);
+    CHECK(r_home.ok);
+    int home_experts = 0;
+    for (const auto& lr : r_home.layers) home_experts += lr.resident_experts;
+    CHECK(home_experts > 0);
+
+    // Now run a short 16-row continuation with device_bytes tightly equal to R_home's held peak so extra prefill
+    // workspace forces stay_home_cand to minimally tail-trim rather than failing and evicting everything.
+    PlanRequest pf_req = dec_req;
+    pf_req.work.rows = 16;
+    pf_req.work.pos_begin = 1024;
+    pf_req.work.is_decode_round = false;
+    pf_req.state.current_layers = r_home.layers;
+    pf_req.state.home_budgets = dec_req.state.budgets;
+    pf_req.state.budgets.device_bytes = r_home.held_peak_bytes;
+    pf_req.state.max_prefill_rows = 4096;
+    pf_req.state.min_shape_rows = 512;
+    const UnifiedPlan pf = planner.plan(pf_req);
+    CHECK(pf.ok);
+    CHECK(pf.phase == 0);
+    CHECK(pf.shape.order == ManifestOrder::pass_by_pass);
+    int pf_experts = 0;
+    for (const auto& lr : pf.layers) pf_experts += lr.resident_experts;
+    // Retained >= 75% of R_home's resident experts (minimal tail-trim, not full eviction).
+    CHECK(pf_experts * 4 >= home_experts * 3);
+  }
+
+  // 2) Post-router MoE overlap physics: when PCIe 5.0 host_read (58 GB/s) exceeds CPU cold compute (51 GB/s),
+  //    post-router overlap must NOT illegally hide CPU work behind pre-router Attention/KV -> picks gpu_host_read.
+  {
+    UnifiedPlanner planner;
+    HardwareSpeeds sp = make_test_speeds();
+    sp.host_read_bytes_per_ms = 58.0e6;
+    sp.cpu_cold_bytes_per_ms = 51.0e6;
+    sp.gpu_hbm_bytes_per_ms = 800.0e6;
+    PlanRequest req;
+    req.speeds = &sp;
+    req.build_manifest = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
+    req.work.rows = 1;
+    req.work.pos_begin = 1024;
+    req.work.max_ctx = 4096;
+    req.work.is_decode_round = true;
+    req.work.allow_host_compute = true;
+    req.state.budgets.device_bytes = 1400ull << 20;
+    req.state.budgets.pinned_bytes = 4096ull << 20;
+    req.state.budgets.ram_bytes = 8192ull << 20;
+    req.state.active_classes_mask = ~0u;
+    const UnifiedPlan p = planner.solve_steady_layout(req, 1024);
+    CHECK(p.ok);
+    CHECK(p.host_compute_keys.empty());
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -682,6 +756,7 @@ int main() {
   test_kv_indexer_auto_switch_and_hysteresis();
   test_object_level_compute_target_propagation();
   test_physics_ranker_and_online_compute_convergence();
+  test_stay_home_minimal_trim_and_post_router_overlap();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

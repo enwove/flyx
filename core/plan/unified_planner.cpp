@@ -567,11 +567,11 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Decide cold expert execution target per physical layer from first-principles overlap physics:
-    //   gpu_host_read: T_gpu(hot) + B_cold / R_host_read
-    //   cpu:           max(T_gpu(hot), B_cold / R_cpu_cold + T_handoff)
-    // A layer assigns its off-GPU expert_group objects to ComputeTarget::cpu when CPU overlap is strictly
-    // faster than PCIe host_read (or when force_host_compute is explicitly requested).
+    // Decide cold expert execution target per physical layer from post-router MoE overlap physics:
+    // CPU cold experts cannot launch until after Attention + Router select top-k experts, so they overlap ONLY with
+    // hot GPU MoE experts (never with pre-router Attention/KV):
+    //   gpu_host_read: T_hot_moe + B_cold / R_host_read
+    //   cpu_cold:      max(T_hot_moe, B_cold / R_cpu_cold + T_handoff)
     std::unordered_map<int, bool> layer_use_cpu_cold;
     if (req.work.force_host_compute) {
       for (const ResourceObject& o : m.objects) {
@@ -582,41 +582,28 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bytes_per_ms > 0.0) {
       std::unordered_map<int, double> layer_pcie_ms;
       std::unordered_map<int, double> layer_cpu_ms;
+      const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
       for (size_t s = 0; s < m.steps.size(); ++s) {
         int exp_layer = -1;
         uint64_t cold_exp_bytes = 0;
-        uint64_t other_pcie_bytes = 0;
-        uint64_t other_pcie_kv = 0;
+        uint64_t hot_exp_bytes = 0;
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
-          if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
           const ResourceObject& o = m.objects[size_t(u.object)];
+          if (o.kind != ObjectKind::expert_group) continue;
           const uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
-          if (o.kind == ObjectKind::expert_group) {
+          if (wp.keep[size_t(u.object)] == Keep::host_read) {
             exp_layer = o.owner.index;
             cold_exp_bytes += b;
-          } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
-            other_pcie_kv += b;
-          } else {
-            other_pcie_bytes += b;
+          } else if (wp.keep[size_t(u.object)] == Keep::resident) {
+            hot_exp_bytes += b;
           }
         }
         if (exp_layer < 0 || cold_exp_bytes == 0) continue;
-        StepWorkEstimate w_hot = req.estimate_step_work ? req.estimate_step_work(m, int(s), dec_rows, active_ctx)
-                                                        : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
-        w_hot.weight_read_bytes = std::max(0.0, w_hot.weight_read_bytes - double(cold_exp_bytes + other_pcie_bytes));
-        w_hot.kv_read_bytes = std::max(0.0, w_hot.kv_read_bytes - double(other_pcie_kv));
-
-        const double other_pcie = req.speeds->price_host_read_ms(other_pcie_bytes + other_pcie_kv);
-        const double cost_pcie =
-            req.speeds->price_step_compute_ms(w_hot, dec_rows) + req.speeds->price_host_read_ms(cold_exp_bytes) +
-            other_pcie;
-
-        StepWorkEstimate w_cpu = w_hot;
-        w_cpu.cold_weight_bytes += double(cold_exp_bytes);
-        w_cpu.row_handoff_bytes += double(dec_rows) * 4096.0;
-        const double cost_cpu = req.speeds->price_step_compute_ms(w_cpu, dec_rows) + other_pcie;
-
+        const double t_hot_moe_ms = double(hot_exp_bytes) / hbm_rate;
+        const double cost_pcie = t_hot_moe_ms + req.speeds->price_host_read_ms(cold_exp_bytes);
+        const double cost_cpu =
+            std::max(t_hot_moe_ms, req.speeds->price_host_compute_ms(cold_exp_bytes, uint64_t(dec_rows) * 4096ull));
         layer_pcie_ms[exp_layer] += cost_pcie;
         layer_cpu_ms[exp_layer] += cost_cpu;
       }
@@ -887,10 +874,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     return out;
   }
 
-  // Candidate 0 (Stay at R_home): run pass_by_pass keeping R_home's exact resident weights on GPU with
-  // host_read cold weights and streamed transient activations/KV (0 weight eviction, 0 move_home!).
-  // On short prompts (e.g. 11..512 tokens) this beats evicting & reloading R_home by 10-30x with 0 VMM ops.
+  // Candidate 0 (Stay at R_home): run pass_by_pass keeping R_home's resident weights on GPU (trimming only the
+  // minimum lowest-priority cold weight objects if prefill workspace slightly exceeds device_bytes) with host_read
+  // pinned cold weights and streamed transient activations/KV. On short prompts and multi-turn continuations
+  // (e.g. 14..256 tokens) this avoids evicting & streaming the whole model, cutting TTFT by 10-30x with 0 VMM ops.
   UnifiedPlan stay_home_cand;
+  double stay_trimmed_frac = 0.0;
   {
     const int stay_pass = std::min(rows, std::max(1, std::min(256, req.state.max_prefill_rows)));
     const ManifestRequest smr = make_manifest_request(req, stay_pass, /*is_decode=*/false,
@@ -898,32 +887,39 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                                       std::max<int64_t>(req.work.max_ctx, post_ctx));
     const ResourceManifest sm = req.build_manifest(smr);
     if (!sm.objects.empty()) {
-      WalkPlan swp = floor_plan(sm);
-      swp.pull_ahead = 1;
-      swp.stage_ahead = 0;
-      swp.host_pageable.assign(sm.objects.size(), 0);
-      bool stay_any_pg = false;
+      WalkPlan base_swp = floor_plan(sm);
+      base_swp.pull_ahead = 1;
+      base_swp.stage_ahead = 0;
+      base_swp.host_pageable.assign(sm.objects.size(), 0);
+      bool base_any_pg = false;
+      uint64_t base_res_weight_bytes = 0;
       for (const ResourceObject& o : sm.objects) {
         const size_t id = size_t(o.id);
         const uint64_t k = object_key_of(o);
         if (is_weight_kind(o.kind)) {
-          if (r_home.resident_keys.count(k) != 0) swp.keep[id] = Keep::resident;
-          else if (r_home.host_read_keys.count(k) != 0) swp.keep[id] = Keep::host_read;
-          else swp.keep[id] = Keep::streamed;
-          if (req.state.host_tiers_fixed && swp.keep[id] != Keep::host_read &&
+          if (r_home.resident_keys.count(k) != 0) {
+            base_swp.keep[id] = Keep::resident;
+            base_res_weight_bytes += o.bytes;
+          } else if (r_home.host_read_keys.count(k) != 0) {
+            base_swp.keep[id] = Keep::host_read;
+          } else {
+            base_swp.keep[id] = Keep::streamed;
+          }
+          if (req.state.host_tiers_fixed && base_swp.keep[id] != Keep::host_read &&
               req.state.fixed_host_pageable_keys.count(k) != 0) {
-            swp.host_pageable[id] = 1;
-            if (swp.keep[id] == Keep::streamed) stay_any_pg = true;
+            base_swp.host_pageable[id] = 1;
+            if (base_swp.keep[id] == Keep::streamed) base_any_pg = true;
           }
         } else if (o.kind == ObjectKind::graph) {
-          swp.keep[id] = Keep::resident;
+          base_swp.keep[id] = Keep::resident;
         } else if (o.kind == ObjectKind::kv_draft) {
-          swp.keep[id] = Keep::lent;
+          base_swp.keep[id] = Keep::lent;
         } else {
-          swp.keep[id] = Keep::streamed;
+          base_swp.keep[id] = Keep::streamed;
         }
       }
-      if (stay_any_pg) swp.stage_ahead = 2;
+      if (base_any_pg) base_swp.stage_ahead = 2;
+
       WalkOptions swopt;
       swopt.vmm = req.state.vmm_cost;
       swopt.held_granule_bytes = (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0)
@@ -932,22 +928,132 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       swopt.stream_arena_kind_mask = req.state.active_classes_mask;
       swopt.include_workspace_in_arena = true;
       swopt.include_lent_in_arena = req.state.include_lent_in_arena;
-      WalkResult swr = walk(sm, swp, swopt);
       PrefillBudgets sb = req.state.budgets;
       if (req.budget_for_shape) {
         if (auto bq = req.budget_for_shape({rows, ManifestOrder::pass_by_pass, 0, stay_pass})) sb = *bq;
       }
-      const uint64_t dev_need = swr.held_peak_bytes > 0 ? swr.held_peak_bytes : swr.arena_peak_bytes;
-      const bool dev_ok = (sb.device_bytes == 0 || dev_need <= sb.device_bytes);
-      const bool pin_ok = (sb.pinned_bytes == 0 || swr.host_peak_bytes <= sb.pinned_bytes);
-      if (swr.valid && dev_ok && pin_ok) {
+
+      auto fits_stay = [&](const WalkResult& r) {
+        const uint64_t dn = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
+        const bool d_ok = (sb.device_bytes == 0 || dn <= sb.device_bytes);
+        const bool p_ok = (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
+        return r.valid && d_ok && p_ok;
+      };
+
+      WalkPlan swp = base_swp;
+      WalkResult swr = walk(sm, swp, swopt);
+      bool stay_fits = fits_stay(swr);
+
+      // R_home typically packs resident weights right up to home_budgets.device_bytes; trim only the minimum
+      // lowest-priority resident weight objects needed to make room for prefill workspace + row activations.
+      if (!stay_fits && base_res_weight_bytes > 0) {
+        std::map<int, int> phys_visits;
+        for (const auto& st : sm.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= sm.objects.size()) continue;
+            const auto& o = sm.objects[size_t(u.object)];
+            if (o.owner.kind == OwnerKind::layer && o.kind == ObjectKind::dense_weights) {
+              phys_visits[o.owner.index] += 1;
+            }
+          }
+        }
+        std::vector<int> trim_ids;
+        for (const ResourceObject& o : sm.objects) {
+          const size_t id = size_t(o.id);
+          if (base_swp.keep[id] != Keep::resident || o.bytes == 0) continue;
+          if (o.kind == ObjectKind::expert_group || o.kind == ObjectKind::dense_weights) trim_ids.push_back(o.id);
+        }
+        std::sort(trim_ids.begin(), trim_ids.end(), [&](int a, int b) {
+          const auto& oa = sm.objects[size_t(a)];
+          const auto& ob = sm.objects[size_t(b)];
+          const bool a_exp = (oa.kind == ObjectKind::expert_group);
+          const bool b_exp = (ob.kind == ObjectKind::expert_group);
+          if (a_exp != b_exp) return a_exp;  // trim cold expert groups before dense layer weights
+          const int va = std::max(1, phys_visits[oa.owner.index]);
+          const int vb = std::max(1, phys_visits[ob.owner.index]);
+          const double da = double(va) * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
+          const double db = double(vb) * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
+          const int64_t ba = int64_t(std::llround(da * 4.0));
+          const int64_t bb = int64_t(std::llround(db * 4.0));
+          if (ba != bb) return ba < bb;  // lowest visit density first
+          if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
+          if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
+          return a > b;
+        });
+
+        auto build_trimmed = [&](size_t k_trim, WalkPlan* wp_out, WalkResult* wr_out, uint64_t* trimmed_bytes) -> bool {
+          WalkPlan trial = base_swp;
+          bool any_pg = base_any_pg;
+          uint64_t tb = 0;
+          for (size_t i = 0; i < k_trim && i < trim_ids.size(); ++i) {
+            const int id = trim_ids[i];
+            const auto& o = sm.objects[size_t(id)];
+            const uint64_t key = object_key_of(o);
+            tb += o.bytes;
+            const bool is_pg = req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(key) != 0;
+            if (!is_pg) {
+              trial.keep[size_t(id)] = Keep::host_read;
+              trial.host_pageable[size_t(id)] = 0;
+            } else {
+              trial.keep[size_t(id)] = Keep::streamed;
+              trial.host_pageable[size_t(id)] = 1;
+              any_pg = true;
+            }
+          }
+          trial.stage_ahead = any_pg ? 2 : 0;
+          WalkResult twr = walk(sm, trial, swopt);
+          if (!fits_stay(twr)) return false;
+          *wp_out = std::move(trial);
+          *wr_out = std::move(twr);
+          *trimmed_bytes = tb;
+          return true;
+        };
+
+        const size_t max_trim = std::min(trim_ids.size(), std::max<size_t>(1, trim_ids.size() / 2));
+        WalkPlan best_wp;
+        WalkResult best_wr;
+        uint64_t best_tb = 0;
+        if (!trim_ids.empty() && build_trimmed(max_trim, &best_wp, &best_wr, &best_tb)) {
+          size_t lo = 1, hi = max_trim;
+          while (lo < hi) {
+            const size_t mid = lo + (hi - lo) / 2;
+            WalkPlan twp;
+            WalkResult twr;
+            uint64_t tb = 0;
+            if (build_trimmed(mid, &twp, &twr, &tb)) {
+              hi = mid;
+              best_wp = std::move(twp);
+              best_wr = std::move(twr);
+              best_tb = tb;
+            } else {
+              lo = mid + 1;
+            }
+          }
+          swp = std::move(best_wp);
+          swr = std::move(best_wr);
+          stay_trimmed_frac = double(best_tb) / double(base_res_weight_bytes);
+          stay_fits = true;
+        }
+      }
+
+      if (stay_fits) {
+        const uint64_t dev_need = swr.held_peak_bytes > 0 ? swr.held_peak_bytes : swr.arena_peak_bytes;
         const int n_passes = (rows + stay_pass - 1) / stay_pass;
+        const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
+        const double stage_rate = req.speeds->stage_bytes_per_ms;
         double one_pass_ms = 0.0;
         for (size_t s = 0; s < sm.steps.size(); ++s) {
           const StepWorkEstimate w = req.estimate_step_work ? req.estimate_step_work(sm, int(s), stay_pass, post_ctx)
                                                             : estimate_manifest_step_work(sm, int(s), post_ctx, nullptr);
-          one_pass_ms += req.speeds->price_step_compute_ms(w, stay_pass);
-          one_pass_ms += req.speeds->price_host_read_ms(swr.steps[s].host_read_bytes);
+          const double comp_ms = req.speeds->price_step_compute_ms(w, stay_pass) +
+                                 req.speeds->price_host_read_ms(swr.steps[s].host_read_bytes);
+          double io_ms = double(swr.steps[s].h2d_before) / h2d_rate;
+          if (stage_rate > 0.0 && !swr.steps[s].stage.empty()) {
+            uint64_t stg_bytes = 0;
+            for (const auto& sp : swr.steps[s].stage) stg_bytes += sp.bytes;
+            io_ms = std::max(io_ms, double(stg_bytes) / stage_rate);
+          }
+          one_pass_ms += std::max(comp_ms, io_ms);
         }
         stay_home_cand.ok = true;
         stay_home_cand.phase = 0;
@@ -970,13 +1076,13 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                                               stay_home_cand.phase, req.state.active_classes_mask);
         stay_home_cand.exec_ms = one_pass_ms * double(n_passes);
         stay_home_cand.move_in_ms = estimate_transition_ms(req.state.current_layers, stay_home_cand.layers, sm, *req.speeds);
-        stay_home_cand.move_home_ms = 0.0;  // already at R_home weights: zero weight copy back!
-        stay_home_cand.total_cost_ms = stay_home_cand.move_in_ms + stay_home_cand.exec_ms;
+        stay_home_cand.move_home_ms = estimate_transition_ms(stay_home_cand.layers, r_home.layers, sm, *req.speeds);
+        stay_home_cand.total_cost_ms = stay_home_cand.move_in_ms + stay_home_cand.exec_ms + stay_home_cand.move_home_ms;
       }
     }
   }
-  // Short prompts (<= 256 rows) where stay-at-R_home fits cleanly skip the multi-shape wide solver completely.
-  if (stay_home_cand.ok && rows <= 256 && req.candidate_shapes.empty()) {
+  // Short prompts (<= 256 rows) where stay-at-R_home keeps >= 75% of R_home weights skip the multi-shape wide solver.
+  if (stay_home_cand.ok && rows <= 256 && stay_trimmed_frac <= 0.25 && req.candidate_shapes.empty()) {
     store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes);
     return stay_home_cand;
   }
