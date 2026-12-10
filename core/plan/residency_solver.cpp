@@ -1631,12 +1631,13 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             int tie_id = 0;
           };
           std::vector<uint8_t> row_rejected(row_gap_objs.size(), 0);
+          std::vector<uint8_t> class_rejected(classes.size(), 0);
           for (;;) {
             const bool need_ram_repair =
                 (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes);
             std::vector<PackItem> items;
             for (size_t g = 0; g < classes.size(); ++g) {
-              if (res_counts[g] >= int(classes[g].object_ids.size())) continue;
+              if (res_counts[g] >= int(classes[g].object_ids.size()) || class_rejected[g]) continue;
               const int next_id = classes[g].object_ids[size_t(res_counts[g])];
               const bool pg = size_t(next_id) < cur.wp.host_pageable.size() && cur.wp.host_pageable[size_t(next_id)] != 0;
               items.push_back({false, g, double(classes[g].pull_count) * (pg ? 2.0 : 1.0),
@@ -1670,7 +1671,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 if (cand.timing.valid && dev_fits(cand) && pinned_fits(cand) && ram_ok_or_improved(cand, cur) &&
                     cand.timing.total_ms <= cur.timing.total_ms + kMsEps) {
                   cur = std::move(cand);
-                  if (held_vram_of(cur.wr) < prev_held) std::fill(row_rejected.begin(), row_rejected.end(), 0);
+                  if (held_vram_of(cur.wr) < prev_held) {
+                    std::fill(row_rejected.begin(), row_rejected.end(), 0);
+                    std::fill(class_rejected.begin(), class_rejected.end(), 0);
+                  }
                   added_any = true;
                   break;
                 }
@@ -1698,14 +1702,23 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               if (try_add(rem, &cand_all)) {
                 res_counts[g] += rem;
                 cur = std::move(cand_all);
-                if (held_vram_of(cur.wr) < prev_held) std::fill(row_rejected.begin(), row_rejected.end(), 0);
+                if (held_vram_of(cur.wr) < prev_held) {
+                  std::fill(row_rejected.begin(), row_rejected.end(), 0);
+                  std::fill(class_rejected.begin(), class_rejected.end(), 0);
+                }
                 added_any = true;
                 break;
               }
-              if (rem == 1) continue;
+              if (rem == 1) {
+                class_rejected[g] = 1;
+                continue;
+              }
 
               EvaluatedPlan cand_one;
-              if (!try_add(1, &cand_one)) continue;
+              if (!try_add(1, &cand_one)) {
+                class_rejected[g] = 1;
+                continue;
+              }
               int lo = 1, hi = rem - 1;
               EvaluatedPlan best_k = std::move(cand_one);
               while (lo < hi) {
@@ -1720,21 +1733,24 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               }
               res_counts[g] += lo;
               cur = std::move(best_k);
-              if (held_vram_of(cur.wr) < prev_held) std::fill(row_rejected.begin(), row_rejected.end(), 0);
+              if (held_vram_of(cur.wr) < prev_held) {
+                std::fill(row_rejected.begin(), row_rejected.end(), 0);
+                std::fill(class_rejected.begin(), class_rejected.end(), 0);
+              }
               added_any = true;
               break;
             }
             if (!added_any) break;
           }
 
-          // Phase 3: Local 1-Swap Refinement at the VRAM boundary (weights + row_result toggles).
+          // Phase 3: Local 1-Swap Refinement at the VRAM boundary (bounded top-16 candidates when classes > 16).
           bool improved_swap = true;
           int swap_rounds = 0;
           while (improved_swap && swap_rounds < 3) {
             improved_swap = false;
             ++swap_rounds;
             const bool stalled = cur.timing.exposed_transfer_total_ms > kMsEps;
-            std::vector<uint8_t> feeds_stall(classes.size(), 0);
+            std::vector<double> class_stall_ms(classes.size(), 0.0);
             if (stalled) {
               for (const auto& st : cur.timing.steps) {
                 if (st.exposed_transfer_ms <= kMsEps) continue;
@@ -1744,22 +1760,47 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 for (const Piece& p : pieces) {
                   if (p.object >= 0 && size_t(p.object) < obj_to_class.size()) {
                     const int g = obj_to_class[size_t(p.object)];
-                    if (g >= 0) feeds_stall[size_t(g)] = 1;
+                    if (g >= 0) class_stall_ms[size_t(g)] += st.exposed_transfer_ms;
                   }
                 }
               }
             }
             const uint64_t dev_spare =
                 (input.budgets.device_bytes > held_vram_of(cur.wr)) ? (input.budgets.device_bytes - held_vram_of(cur.wr)) : 0;
-            for (size_t out_g = 0; out_g < classes.size() && !improved_swap; ++out_g) {
-              if (res_counts[out_g] <= 0) continue;
-              for (size_t in_g = 0; in_g < classes.size(); ++in_g) {
-                if (in_g == out_g || res_counts[in_g] >= int(classes[in_g].object_ids.size())) continue;
+
+            std::vector<size_t> out_cands, in_cands;
+            for (size_t g = 0; g < classes.size(); ++g) {
+              if (res_counts[g] > 0) out_cands.push_back(g);
+              if (res_counts[g] < int(classes[g].object_ids.size())) in_cands.push_back(g);
+            }
+            std::sort(out_cands.begin(), out_cands.end(), [&](size_t a, size_t b) {
+              const bool as = class_stall_ms[a] > kMsEps, bs = class_stall_ms[b] > kMsEps;
+              if (as != bs) return as < bs;
+              if (classes[a].pull_count != classes[b].pull_count) return classes[a].pull_count < classes[b].pull_count;
+              if (classes[a].moves_off_other_phase != classes[b].moves_off_other_phase)
+                return classes[a].moves_off_other_phase > classes[b].moves_off_other_phase;
+              return classes[a].bytes > classes[b].bytes;
+            });
+            std::sort(in_cands.begin(), in_cands.end(), [&](size_t a, size_t b) {
+              if (std::abs(class_stall_ms[a] - class_stall_ms[b]) > kMsEps) return class_stall_ms[a] > class_stall_ms[b];
+              if (classes[a].pull_count != classes[b].pull_count) return classes[a].pull_count > classes[b].pull_count;
+              if (classes[a].moves_off_other_phase != classes[b].moves_off_other_phase)
+                return classes[a].moves_off_other_phase < classes[b].moves_off_other_phase;
+              return classes[a].bytes < classes[b].bytes;
+            });
+            constexpr size_t kMaxPhase3Cands = 16;
+            if (out_cands.size() > kMaxPhase3Cands) out_cands.resize(kMaxPhase3Cands);
+            if (in_cands.size() > kMaxPhase3Cands) in_cands.resize(kMaxPhase3Cands);
+
+            for (size_t out_g : out_cands) {
+              if (improved_swap) break;
+              for (size_t in_g : in_cands) {
+                if (in_g == out_g) continue;
                 if (input.budgets.device_bytes > 0 &&
                     classes[in_g].bytes > classes[out_g].bytes + dev_spare + wopt.held_granule_bytes) {
                   continue;
                 }
-                const bool stall_swap = stalled && feeds_stall[in_g] != 0 && feeds_stall[out_g] == 0;
+                const bool stall_swap = stalled && class_stall_ms[in_g] > kMsEps && class_stall_ms[out_g] <= kMsEps;
                 const bool better_density = classes[in_g].pull_count > classes[out_g].pull_count;
                 const bool equal_density_better_ram =
                     (classes[in_g].pull_count == classes[out_g].pull_count) &&

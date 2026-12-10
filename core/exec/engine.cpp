@@ -12619,7 +12619,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (probe_ops.measure_residency) probe_ops.measure_residency = at_home(probe_ops.measure_residency);
       if (probe_ops.measure_residency_ladder)
         probe_ops.measure_residency_ladder = at_home(probe_ops.measure_residency_ladder);
-      if (probe_ops.measure_graph_capture) probe_ops.measure_graph_capture = at_home(probe_ops.measure_graph_capture);
+      if (probe_ops.measure_graph_capture) {
+        auto gc_inner = at_home(probe_ops.measure_graph_capture);
+        probe_ops.measure_graph_capture = [gc_inner](int repeats) {
+          auto res = gc_inner(repeats);
+          if (!res.ok) {
+            log::warn("flyx: graph_capture probe failed: %s (vram_skipped=%d)", res.error.c_str(),
+                      int(res.vram_skipped));
+          }
+          return res;
+        };
+      }
       if (probe_ops.measure_event_overhead) probe_ops.measure_event_overhead = at_home(probe_ops.measure_event_overhead);
       if (probe_ops.measure_concurrent_ram) probe_ops.measure_concurrent_ram = at_home(probe_ops.measure_concurrent_ram);
       auto block_inner = probe_ops.measure_block_stages;
