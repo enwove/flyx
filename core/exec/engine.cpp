@@ -8211,23 +8211,30 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::new_planner_live_avail
   if (rooms.pinned != UINT64_MAX) snap.total_host_budget = rooms.pinned;
   if (has_device_budget) {
     uint64_t free_vram = 0, total_vram = 0;
+    uint64_t rsv_floor = device_.reserve_floor;
+    uint64_t dev_gran = 0;
     bool have_room = false;
     flyx_device_stats ds{};
     if (device_stats(&ds) && ds.mem_total > 0) {
       total_vram = ds.mem_total;
       free_vram = ds.mem_total > ds.mem_used ? ds.mem_total - ds.mem_used : 0;
       have_room = true;
-    } else if (bm_ && api_ && api_->memory) {
+    }
+    if (bm_ && api_ && api_->memory) {
       flyx_memory_info mi{};
       if (api_->memory(bm_, &mi) == 0 && mi.total > 0) {
-        total_vram = mi.total;
-        free_vram = mi.free;
-        have_room = true;
+        rsv_floor = std::max(rsv_floor, mi.reserve_floor);
+        dev_gran = mi.granularity;
+        if (!have_room) {
+          total_vram = mi.total;
+          free_vram = mi.free;
+          have_room = true;
+        }
       }
     }
     if (have_room) {
-      const uint64_t reserve = plan::effective_device_reserve(
-          total_vram, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+      const uint64_t reserve = plan::paged_prefill_device_reserve(
+          total_vram, os::gpu_memory_paged(), opt_.vram_reserve, rsv_floor, dev_gran);
       snap.free_vram = free_vram > reserve ? free_vram - reserve : 0;
       snap.device_free_before_reserve = free_vram;
       snap.device_total = total_vram;
@@ -11390,8 +11397,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       std::optional<uint64_t> dev_free =
           live_snap->free_vram_known ? std::optional<uint64_t>(live_snap->free_vram) : std::nullopt;
       if (have_mi && mi.total > 0) {
-        const uint64_t reserve = plan::effective_device_reserve(
-            mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+        const uint64_t reserve = plan::paged_prefill_device_reserve(
+            mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+            std::max(mi.reserve_floor, device_.reserve_floor), mi.granularity);
         const uint64_t total_room = mi.total > reserve ? mi.total - reserve : 0;
         const uint64_t mi_free = mi.free > reserve ? mi.free - reserve : 0;
         obs.device_total_room = total_room;
@@ -11399,8 +11407,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       obs.device_free = dev_free;
       if (prebind_weight_quote && prebind_device_room && have_mi && obs.device_free) {
-        const uint64_t reserve = plan::effective_device_reserve(
-            mi.total, os::gpu_memory_paged(), opt_.vram_reserve, std::max(mi.reserve_floor, device_.reserve_floor));
+        const uint64_t reserve = plan::paged_prefill_device_reserve(
+            mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+            std::max(mi.reserve_floor, device_.reserve_floor), mi.granularity);
         const uint64_t device_room_spent = *prebind_device_room - std::min(*prebind_device_room, *obs.device_free);
         // Preserve a negative post-bind balance. Saturating it to zero for
         // admission would understate the footprint used to re-quote the load.
@@ -11714,8 +11723,9 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       std::optional<uint64_t> dev_free =
           post_lower_live->free_vram_known ? std::optional<uint64_t>(post_lower_live->free_vram) : std::nullopt;
       if (have_post_lower_mi && post_lower_mi.total > 0) {
-        final_device_reserve = plan::effective_device_reserve(
-            post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve, device_.reserve_floor);
+        final_device_reserve = plan::paged_prefill_device_reserve(
+            post_lower_mi.total, os::gpu_memory_paged(), opt_.vram_reserve,
+            std::max(post_lower_mi.reserve_floor, device_.reserve_floor), post_lower_mi.granularity);
         final_total_room = post_lower_mi.total > final_device_reserve ? post_lower_mi.total - final_device_reserve : 0;
         const uint64_t mi_free =
             post_lower_mi.free > final_device_reserve ? post_lower_mi.free - final_device_reserve : 0;
@@ -12654,7 +12664,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     exec::StartupMeasurementOptions probe_opts;
     probe_opts.repeats = 3;
-    probe_opts.budget_ms = 240000.0;
+    probe_opts.budget_ms = 300000.0;
     probe_opts.cache_dir = step4_cache_dir_;
     probe_opts.cache_id = step4_cache_id_;
     probe_opts.persist_on_success = true;
@@ -14142,6 +14152,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     return true;
   }
+  if (!hand_plan_) {
+    // Check floor_plan fit BEFORE publishing phase=2 so models whose all-pinned floor_plan exceeds pinned/RAM
+    // budgets (e.g. during `flyx solve-plan` on large models before a plan is chosen) do not abort mid-migration
+    // and leave half-migrated paged slabs behind; keep the phase=3 VA reservation + VMM cost intact.
+    plan::PrefillBudgets load_budgets;
+    std::string fit_why;
+    if (!prefill_budgets(plan::HandPlanShape{max_prefill, interfaces::ManifestOrder::pass_by_pass, 0, 0},
+                         &load_budgets, &fit_why) ||
+        !plan::check_hand_plan_fit(wr, manifest, load_budgets, &fit_why)) {
+      log::warn("flyx: load floor_plan exceeds budgets (%s); deferring weight migration", fit_why.c_str());
+      return true;
+    }
+  }
   plan::FlatResourcePlan flat =
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &load_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
@@ -14699,31 +14722,8 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     return false;
   }
 
-  // Compute real load-time budgets across all candidate shapes (same function used by publish_load_resource_manifest).
-  plan::PrefillBudgets tight_budgets;
-  bool have_budgets = false;
-  for (const auto& sh : cands) {
-    plan::PrefillBudgets b;
-    std::string berr;
-    if (!prefill_budgets(sh, &b, &berr)) {
-      if (err) *err = berr;
-      return false;
-    }
-    if (!have_budgets) {
-      tight_budgets = b;
-      have_budgets = true;
-    } else {
-      if (b.device_bytes > 0 && (tight_budgets.device_bytes == 0 || b.device_bytes < tight_budgets.device_bytes))
-        tight_budgets.device_bytes = b.device_bytes;
-      if (b.pinned_bytes > 0 && (tight_budgets.pinned_bytes == 0 || b.pinned_bytes < tight_budgets.pinned_bytes))
-        tight_budgets.pinned_bytes = b.pinned_bytes;
-      if (b.ram_bytes > 0 && (tight_budgets.ram_bytes == 0 || b.ram_bytes < tight_budgets.ram_bytes))
-        tight_budgets.ram_bytes = b.ram_bytes;
-    }
-  }
-
-  // Measure real multi-thread CPU pageable->pinned copy bandwidth (matching StepExecutor / ResidentCopyRing's
-  // std::clamp(hw/4, 2, 4) striped workers) over a buffer larger than L3 cache so rates reflect true DRAM bandwidth.
+  // Measure real multi-thread CPU pageable->pinned copy bandwidth BEFORE snapshotting live budgets so host_alloc/free
+  // does not perturb subsequent CUDA/WDDM budget queries (matches StepExecutor / ResidentCopyRing striped workers).
   double measured_decode_copy_rate = 0.0;
   if (api_->host_alloc && api_->host_free) {
     constexpr size_t kProbeBytes = size_t(128) << 20;
@@ -14783,6 +14783,36 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     measured_decode_copy_rate = measured_stage_rate;
   }
 
+  // Snapshot live per-shape budgets once from Engine::prefill_budgets() so every candidate shape uses its own exact
+  // carried-workspace budget and final validation uses the exact snapshot the solver solved against.
+  using ShapeKey = std::tuple<int, int, int, int>;
+  auto shape_key = [](const plan::HandPlanShape& sh) -> ShapeKey {
+    return {sh.rows, int(sh.order), sh.pass_rows, sh.sub_rows};
+  };
+  std::map<ShapeKey, plan::PrefillBudgets> shape_budgets;
+  plan::PrefillBudgets tight_budgets;
+  bool have_budgets = false;
+  for (const auto& sh : cands) {
+    plan::PrefillBudgets b;
+    std::string berr;
+    if (!prefill_budgets(sh, &b, &berr)) {
+      if (err) *err = berr;
+      return false;
+    }
+    shape_budgets[shape_key(sh)] = b;
+    if (!have_budgets) {
+      tight_budgets = b;
+      have_budgets = true;
+    } else {
+      if (b.device_bytes > 0 && (tight_budgets.device_bytes == 0 || b.device_bytes < tight_budgets.device_bytes))
+        tight_budgets.device_bytes = b.device_bytes;
+      if (b.pinned_bytes > 0 && (tight_budgets.pinned_bytes == 0 || b.pinned_bytes < tight_budgets.pinned_bytes))
+        tight_budgets.pinned_bytes = b.pinned_bytes;
+      if (b.ram_bytes > 0 && (tight_budgets.ram_bytes == 0 || b.ram_bytes < tight_budgets.ram_bytes))
+        tight_budgets.ram_bytes = b.ram_bytes;
+    }
+  }
+
   const flyx_model_desc& desc = model_->desc();
   std::vector<std::pair<int, int>> visit_moe;
   for (int32_t bi = 0; bi < desc.n_blocks; ++bi) {
@@ -14820,6 +14850,10 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     plan::HandPlan hp;
     hp.shape = sh;
     return model_->resource_manifest(plan::hand_plan_request(hp, base));
+  };
+  sin.budget_for_shape = [&](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
+    if (auto it = shape_budgets.find(shape_key(sh)); it != shape_budgets.end()) return it->second;
+    return std::nullopt;
   };
 
   sin.build_speeds = [&](const interfaces::ResourceManifest& tm, const plan::HandPlanShape&,
@@ -14958,8 +14992,10 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     if (err) *err = out->error;
     return false;
   }
-  plan::PrefillBudgets win_budgets;
-  if (!prefill_budgets(out->hand_plan.shape, &win_budgets, err)) return false;
+  plan::PrefillBudgets win_budgets = tight_budgets;
+  if (auto it = shape_budgets.find(shape_key(out->hand_plan.shape)); it != shape_budgets.end()) {
+    win_budgets = it->second;
+  }
   const interfaces::ResourceManifest win_m = sin.build_manifest(out->hand_plan.shape);
   if (!plan::check_hand_plan_fit(out->walk_result, win_m, win_budgets, err)) return false;
   return true;

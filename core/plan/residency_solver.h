@@ -179,6 +179,7 @@ using ManifestBuilderFn = std::function<interfaces::ResourceManifest(const HandP
 using SpeedBuilderFn = std::function<bool(const interfaces::ResourceManifest&, const HandPlanShape&,
                                           PrefillStepSpeeds*, std::string*)>;
 using OtherPhaseMaskFn = std::function<std::vector<uint8_t>(const interfaces::ResourceManifest&)>;
+using BudgetForShapeFn = std::function<std::optional<PrefillBudgets>(const HandPlanShape&)>;
 
 struct ResidencySolverInput {
   const interfaces::ResourceManifest* manifest = nullptr;
@@ -203,6 +204,7 @@ struct ResidencySolverInput {
   OtherPhaseMaskFn build_other_phase_mask;
   OtherPhaseMaskFn build_pinned_in_other_phase_mask;
   OtherPhaseMaskFn build_decode_resident_mask;
+  BudgetForShapeFn budget_for_shape;
   std::vector<HandPlanShape> candidate_shapes;
   int min_shape_rows = 512;
   int max_shape_rows = 0;  // 0 = uncapped (up to shape.rows); >0 caps sub-pass rows (e.g. CUDA kMaxPrefillRows=16384)

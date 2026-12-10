@@ -3737,9 +3737,14 @@ void ExpertAddressSpace::release_resident_host_caches(flyx_bmodel* model) {
 
 size_t ExpertAddressSpace::paged_migratable_host_bytes() const { return paged_migratable_pinned_bytes(); }
 
-size_t ExpertAddressSpace::paged_migratable_device_bytes() const {
+size_t ExpertAddressSpace::paged_migratable_device_bytes(const flyx_bmodel* model) const {
   std::lock_guard lock(mutex_);
   size_t total = 0;
+  for (size_t i = 0; i < prefill_backing_.size(); ++i) {
+    if (prefill_backing_[i].va) {
+      total += prefill_backing_[i].mapped;
+    }
+  }
   for (const auto& pl : planes_) {
     if (pl.paged) {
       for (const auto& ch : pl.paged->chunks()) {
@@ -3747,6 +3752,10 @@ size_t ExpertAddressSpace::paged_migratable_device_bytes() const {
       }
     } else if (pl.memory.va) {
       total += size_t(std::count(pl.hot.begin(), pl.hot.end(), uint8_t(1))) * granule_;
+    } else if (pl.data && model) {
+      if (auto it = model->allocs.find(pl.data); it != model->allocs.end()) {
+        total += it->second;
+      }
     }
   }
   return total;

@@ -222,7 +222,7 @@ public:
   void release_resident_host_caches(flyx_bmodel* model);
   // Legacy weight bytes currently held across MappedExperts planes that migration will free.
   size_t paged_migratable_host_bytes() const;
-  size_t paged_migratable_device_bytes() const;
+  size_t paged_migratable_device_bytes(const flyx_bmodel* model = nullptr) const;
   size_t paged_migratable_pinned_bytes() const;
   // Release all WeightPages / DevicePieces backing the planes of `pair` (and clear its PromptPlane views).
   void release_layer_planes(flyx_bmodel* model, const MappedExpertPair& pair);

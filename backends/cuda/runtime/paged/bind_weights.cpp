@@ -1539,7 +1539,7 @@ uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m) {
 uint64_t legacy_migratable_device_bytes(const flyx_bmodel* m) {
   return sum_legacy_migratable(
       m, [](const LayerRing& lr) { return lr.paged_migratable_device_bytes(); },
-      [](const ExpertAddressSpace& ex) { return ex.paged_migratable_device_bytes(); });
+      [m](const ExpertAddressSpace& ex) { return ex.paged_migratable_device_bytes(m); });
 }
 
 uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m) {

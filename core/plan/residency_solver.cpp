@@ -441,14 +441,38 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     }
     if (ev.wr.valid) {
       // Guard against any minor peak shift when pinned weights interact with transient row_results:
-      // if host_peak_bytes still exceeds pinned_bytes, demote lowest-priority pinned streamed weights to pageable.
+      // if host_peak_bytes still exceeds pinned_bytes, binary-search the smallest suffix of lowest-priority
+      // pinned streamed weights to demote to pageable (O(log N) walks instead of O(N)).
       if (ev.wr.host_peak_bytes > input.budgets.pinned_bytes) {
-        for (auto it = pin_order.rbegin(); it != pin_order.rend() && ev.wr.host_peak_bytes > input.budgets.pinned_bytes;
-             ++it) {
+        std::vector<int> demote_ids;
+        for (auto it = pin_order.rbegin(); it != pin_order.rend(); ++it) {
           const int id = *it;
           if (cand_wp.host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes <= best_M) {
-            cand_wp.host_pageable[size_t(id)] = 1;
-            ev = eval_wp(cand_wp);
+            demote_ids.push_back(id);
+          }
+        }
+        if (!demote_ids.empty()) {
+          auto eval_demote = [&](size_t k) {
+            WalkPlan twp = cand_wp;
+            for (size_t i = 0; i < k; ++i) twp.host_pageable[size_t(demote_ids[i])] = 1;
+            return eval_wp(twp);
+          };
+          EvaluatedPlan all_demoted = eval_demote(demote_ids.size());
+          if (!all_demoted.wr.valid || all_demoted.wr.host_peak_bytes > input.budgets.pinned_bytes) {
+            ev = std::move(all_demoted);
+          } else {
+            size_t lo = 1, hi = demote_ids.size();
+            ev = std::move(all_demoted);
+            while (lo < hi) {
+              const size_t mid = lo + (hi - lo) / 2;
+              EvaluatedPlan cand_d = eval_demote(mid);
+              if (cand_d.wr.valid && cand_d.wr.host_peak_bytes <= input.budgets.pinned_bytes) {
+                hi = mid;
+                ev = std::move(cand_d);
+              } else {
+                lo = mid + 1;
+              }
+            }
           }
         }
       }
@@ -1438,20 +1462,35 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             last_infeasible_reason = ss.str();
             return cur;
           }
-          // If this seed starts with held row_results that overflow device_bytes, greedily release lowest-density
-          // row_result holds until held VRAM fits device_bytes.
+          // If this seed starts with held row_results that overflow device_bytes, binary-search the longest
+          // highest-density prefix [0, k) of row_gap_objs whose held VRAM fits device_bytes.
           if (!dev_fits(cur) && !row_gap_objs.empty()) {
-            for (size_t r = row_gap_objs.size(); r-- > 0 && !dev_fits(cur);) {
-              const int id = row_gap_objs[r].id;
-              if (!hold_flags[size_t(id)]) continue;
-              hold_flags[size_t(id)] = 0;
-              EvaluatedPlan cand = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead, stage_ahead,
-                                                      input, wopt, &out.walks_evaluated);
-              if (cand.wr.valid && held_vram_of(cand.wr) < held_vram_of(cur.wr)) {
-                cur = std::move(cand);
-              } else {
-                hold_flags[size_t(id)] = 1;
+            size_t lo = 0;
+            size_t hi = row_gap_objs.size();
+            for (const auto& rm : row_gap_objs) hold_flags[size_t(rm.id)] = 0;
+            EvaluatedPlan best_prefix = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
+                                                           stage_ahead, input, wopt, &out.walks_evaluated);
+            if (best_prefix.wr.valid && dev_fits(best_prefix)) {
+              while (lo + 1 < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                for (size_t r = 0; r < row_gap_objs.size(); ++r) {
+                  hold_flags[size_t(row_gap_objs[r].id)] = (r < mid) ? 1 : 0;
+                }
+                EvaluatedPlan probe = evaluate_residency(m, classes, meta, res_counts, hold_flags, pull_ahead,
+                                                         stage_ahead, input, wopt, &out.walks_evaluated);
+                if (probe.wr.valid && dev_fits(probe)) {
+                  lo = mid;
+                  best_prefix = std::move(probe);
+                } else {
+                  hi = mid;
+                }
               }
+              for (size_t r = 0; r < row_gap_objs.size(); ++r) {
+                hold_flags[size_t(row_gap_objs[r].id)] = (r < lo) ? 1 : 0;
+              }
+              cur = std::move(best_prefix);
+            } else {
+              cur = std::move(best_prefix);
             }
           }
           if (!dev_fits(cur)) return cur;
@@ -1591,6 +1630,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             int first_use = 0;
             int tie_id = 0;
           };
+          std::vector<uint8_t> row_rejected(row_gap_objs.size(), 0);
           for (;;) {
             const bool need_ram_repair =
                 (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes);
@@ -1604,7 +1644,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                                classes[g].object_ids.front()});
             }
             for (size_t r = 0; r < row_gap_objs.size(); ++r) {
-              if (hold_flags[size_t(row_gap_objs[r].id)]) continue;
+              if (hold_flags[size_t(row_gap_objs[r].id)] || row_rejected[r]) continue;
               items.push_back({true, r, row_gap_objs[r].traffic_density, true, false, row_gap_objs[r].first_use_step,
                                row_gap_objs[r].id});
             }
@@ -1620,6 +1660,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             });
 
             bool added_any = false;
+            const uint64_t prev_held = held_vram_of(cur.wr);
             for (const PackItem& item : items) {
               if (item.is_row) {
                 const int id = row_gap_objs[item.idx].id;
@@ -1629,10 +1670,12 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 if (cand.timing.valid && dev_fits(cand) && pinned_fits(cand) && ram_ok_or_improved(cand, cur) &&
                     cand.timing.total_ms <= cur.timing.total_ms + kMsEps) {
                   cur = std::move(cand);
+                  if (held_vram_of(cur.wr) < prev_held) std::fill(row_rejected.begin(), row_rejected.end(), 0);
                   added_any = true;
                   break;
                 }
                 hold_flags[size_t(id)] = 0;
+                row_rejected[item.idx] = 1;
                 continue;
               }
               const size_t g = item.idx;
@@ -1655,6 +1698,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               if (try_add(rem, &cand_all)) {
                 res_counts[g] += rem;
                 cur = std::move(cand_all);
+                if (held_vram_of(cur.wr) < prev_held) std::fill(row_rejected.begin(), row_rejected.end(), 0);
                 added_any = true;
                 break;
               }
@@ -1676,6 +1720,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               }
               res_counts[g] += lo;
               cur = std::move(best_k);
+              if (held_vram_of(cur.wr) < prev_held) std::fill(row_rejected.begin(), row_rejected.end(), 0);
               added_any = true;
               break;
             }
@@ -1704,10 +1749,16 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 }
               }
             }
+            const uint64_t dev_spare =
+                (input.budgets.device_bytes > held_vram_of(cur.wr)) ? (input.budgets.device_bytes - held_vram_of(cur.wr)) : 0;
             for (size_t out_g = 0; out_g < classes.size() && !improved_swap; ++out_g) {
               if (res_counts[out_g] <= 0) continue;
               for (size_t in_g = 0; in_g < classes.size(); ++in_g) {
                 if (in_g == out_g || res_counts[in_g] >= int(classes[in_g].object_ids.size())) continue;
+                if (input.budgets.device_bytes > 0 &&
+                    classes[in_g].bytes > classes[out_g].bytes + dev_spare + wopt.held_granule_bytes) {
+                  continue;
+                }
                 const bool stall_swap = stalled && feeds_stall[in_g] != 0 && feeds_stall[out_g] == 0;
                 const bool better_density = classes[in_g].pull_count > classes[out_g].pull_count;
                 const bool equal_density_better_ram =
@@ -1883,9 +1934,13 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     sub.build_other_phase_mask = {};
     sub.build_pinned_in_other_phase_mask = {};
     sub.build_decode_resident_mask = {};
+    sub.budget_for_shape = {};
     sub.candidate_shapes.clear();
     sub.manifest = &m;
     sub.shape = sh;
+    if (input.budget_for_shape) {
+      if (auto sb = input.budget_for_shape(sh)) sub.budgets = *sb;
+    }
     sub.speeds = std::move(sp);
     if (input.build_other_phase_mask) {
       sub.moves_off_device_in_other_phase = input.build_other_phase_mask(m);
