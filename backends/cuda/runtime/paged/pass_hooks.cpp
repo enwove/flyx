@@ -94,9 +94,10 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
       m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
       plan_active_ = true;
     } else if (seq) {
-      // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): map the
-      // bound caches' ranges directly (bind_kv.h) and hold them until the next load_plan, as the workspace direct
-      // path below maps its VA. The step executor stays out of it.
+      // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): sync live
+      // KV/ShortConv pointers to ObjectTable's active backing (shared pool if pool-resident, fixed VA otherwise)
+      // before mapping any unmapped ranges directly (bind_kv.h).
+      sync_paged_kv_pointers(m_, seq);
       direct_kv_ = ensure_direct_kv_mapped(m_, seq, st_);
     }
   }

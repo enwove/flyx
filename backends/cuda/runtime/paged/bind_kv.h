@@ -48,9 +48,13 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
 // arena offset during streamed prefill, fixed VA when resident). Called from PagedPassScope::begin_step.
 void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit);
 
-// Restore every paged K/V and ShortConv pointer on `s` back to its fixed VA in ObjectTable at pass exit (for decode,
-// checkpoints, reset, and direct calibration).
+// Restore every paged K/V and ShortConv pointer on `s` back to its resident/fixed VA in ObjectTable at pass exit
+// (for decode, checkpoints, reset, and direct calibration).
 void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
+
+// Synchronize every paged K/V and ShortConv pointer on `s` to its live ObjectTable base address (shared phase pool
+// offset when decode-pool-resident, fixed VA when session-resident). Called before decode rounds.
+void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
 
 // Whether [ptr, ptr+bytes) is currently mapped in its object (a direct hold or a resident pin), so a
 // reset may zero it in place; unmapped ranges are zeroed by the next pass's allocate binding instead.

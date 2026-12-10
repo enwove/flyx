@@ -2340,7 +2340,13 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       paged::migrate_paged_weights_if_needed(m);
     }
     const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
+    const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     m->paged->load_plan(plan, preserve_resident_kv);
+    const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
+    if (arena_va_before != 0 && arena_va_after != arena_va_before) {
+      // Shared phase pool VA relocated on growth: invalidate any captured decode graphs holding the old base.
+      m->opened_epoch.fetch_add(1, std::memory_order_relaxed);
+    }
     const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
     if (plan->phase != 3u) {

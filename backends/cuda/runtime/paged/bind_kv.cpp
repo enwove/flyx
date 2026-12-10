@@ -68,8 +68,8 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
       throw mismatch(rec, std::to_string(need_end) + " B per plane object" +
                               (ring ? " (ring slots must match exactly)" : ""));
   }
-  out.k = table.get(k_id).fixed_device_ptr();
-  out.v = table.get(v_id).fixed_device_ptr();
+  out.k = table.current_device_base_ptr(k_id);
+  out.v = table.current_device_base_ptr(v_id);
   out.k_id = k_id;
   out.v_id = v_id;
   if (fp8) {
@@ -92,7 +92,7 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
   if (rec.va_bytes < win_bytes || rec.logical_bytes != win_bytes)
     throw mismatch(rec, std::to_string(win_bytes) + " B of ShortConv window");
   if (out_id) *out_id = id;
-  return rec.fixed_device_ptr();
+  return m->paged->objects().current_device_base_ptr(id);
 }
 
 void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
@@ -115,11 +115,16 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
 
 void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
   if (!m || !m->paged || !s) return;
-  const ObjectTable& table = m->paged->objects();
+  const PagedRuntime& rt = *m->paged;
+  const ObjectTable& table = rt.objects();
+  auto resolve = [&](int id) -> uint8_t* {
+    if (uint8_t* dp = rt.decode_pool_ptr(id)) return dp;
+    return table.current_device_base_ptr(id);
+  };
   for (KvBuf& kb : s->kv) {
     if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
-    uint8_t* k_base = table.get(kb.paged_k_id).fixed_device_ptr();
-    uint8_t* v_base = table.get(kb.paged_v_id).fixed_device_ptr();
+    uint8_t* k_base = resolve(kb.paged_k_id);
+    uint8_t* v_base = resolve(kb.paged_v_id);
     kb.k = k_base;
     kb.v = v_base;
     if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
@@ -127,7 +132,48 @@ void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
   }
   for (ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || sc.paged_obj_id < 0) continue;
-    sc.win = reinterpret_cast<float*>(table.get(sc.paged_obj_id).fixed_device_ptr());
+    sc.win = reinterpret_cast<float*>(resolve(sc.paged_obj_id));
+  }
+}
+
+void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
+  if (!m || !m->paged || !s) return;
+  const ObjectTable& table = m->paged->objects();
+  for (KvBuf& kb : s->kv) {
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    uint8_t* k_base = table.current_device_base_ptr(kb.paged_k_id);
+    uint8_t* v_base = table.current_device_base_ptr(kb.paged_v_id);
+    kb.k = k_base;
+    kb.v = v_base;
+    if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
+    if (kb.paged_v_scale_off > 0) kb.vs = reinterpret_cast<float*>(v_base + kb.paged_v_scale_off);
+  }
+  for (ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || sc.paged_obj_id < 0) continue;
+    sc.win = reinterpret_cast<float*>(table.current_device_base_ptr(sc.paged_obj_id));
+  }
+  if (s->sconv_layers && !s->sconv.empty()) {
+    bool dirty = (s->sconv_layers_wins.size() != s->sconv.size());
+    if (!dirty) {
+      for (size_t i = 0; i < s->sconv.size(); ++i) {
+        if (s->sconv[i].win != s->sconv_layers_wins[i]) {
+          dirty = true;
+          break;
+        }
+      }
+    }
+    if (dirty) {
+      std::vector<ShortConvLayer> host;
+      host.reserve(s->sconv.size());
+      s->sconv_layers_wins.resize(s->sconv.size());
+      for (size_t i = 0; i < s->sconv.size(); ++i) {
+        host.push_back({s->sconv[i].win, s->sconv[i].replay});
+        s->sconv_layers_wins[i] = s->sconv[i].win;
+      }
+      CK(cudaMemcpyAsync(s->sconv_layers, host.data(), host.size() * sizeof(ShortConvLayer), cudaMemcpyHostToDevice,
+                         s->st));
+      CK(cudaStreamSynchronize(s->st));
+    }
   }
 }
 
@@ -135,6 +181,16 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
   size_t& held = direct_held_end_[tid];
   if (bytes <= held) return held;
   const ObjectRecord& rec = table_.get(tid);
+  if (rec.is_pool_resident()) {
+    if (bytes > rec.resident_pool_bytes) {
+      throw std::out_of_range("paged K/V binding: direct range for '" + rec.name + "' exceeds its shared pool slot");
+    }
+    const size_t was = held;
+    held = bytes;
+    if (zero && was == 0 && stream)
+      CK(cudaMemsetAsync(table_.current_device_base_ptr(tid), 0, bytes, stream));
+    return held;
+  }
   if (bytes > rec.va_bytes)
     throw std::out_of_range("paged K/V binding: direct range for '" + rec.name + "' exceeds its VA");
   const StepPiece piece{tid, 0, bytes - held, held};
@@ -148,7 +204,11 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
 }
 
 void PagedRuntime::release_direct_kv_holds() {
-  if (direct_holds_.empty()) return;
+  if (direct_holds_.empty()) {
+    direct_held_end_.clear();
+    direct_seq_ = nullptr;
+    return;
+  }
   executor_.drain();
   for (auto it = direct_holds_.rbegin(); it != direct_holds_.rend(); ++it) {
     try {
@@ -168,8 +228,16 @@ namespace {
 int find_containing(const ObjectTable& table, const void* ptr, size_t* offset) {
   if (!ptr) return -1;
   const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  const auto arena = reinterpret_cast<uintptr_t>(table.stream_arena_ptr());
   for (size_t i = 0; i < table.size(); ++i) {
     const ObjectRecord& rec = table.get(int(i));
+    if (rec.is_pool_resident() && arena) {
+      const uintptr_t pbase = arena + rec.resident_pool_offset;
+      if (addr >= pbase && addr < pbase + rec.resident_pool_bytes) {
+        *offset = size_t(addr - pbase);
+        return int(i);
+      }
+    }
     const auto base = reinterpret_cast<uintptr_t>(rec.device_ptr());
     if (base && addr >= base && addr < base + rec.va_bytes) {
       *offset = size_t(addr - base);
@@ -183,9 +251,25 @@ int find_containing(const ObjectTable& table, const void* ptr, size_t* offset) {
 
 bool paged_range_mapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes) {
   if (!m || !m->paged || !ptr || bytes == 0) return false;
-  size_t off = 0;
-  const int tid = find_containing(m->paged->objects(), ptr, &off);
-  return tid >= 0 && m->paged->objects().get(tid).device_range_mapped(off, bytes);
+  const ObjectTable& table = m->paged->objects();
+  const auto addr = reinterpret_cast<uintptr_t>(ptr);
+  const auto arena = reinterpret_cast<uintptr_t>(table.stream_arena_ptr());
+  for (size_t i = 0; i < table.size(); ++i) {
+    const ObjectRecord& rec = table.get(int(i));
+    if (rec.is_pool_resident() && arena) {
+      const uintptr_t pbase = arena + rec.resident_pool_offset;
+      if (addr >= pbase && addr < pbase + rec.resident_pool_bytes) {
+        const size_t off = size_t(addr - pbase);
+        return bytes <= rec.resident_pool_bytes - off;
+      }
+    }
+    const auto base = reinterpret_cast<uintptr_t>(rec.fixed_device_ptr());
+    if (base && addr >= base && addr < base + rec.va_bytes) {
+      const size_t off = size_t(addr - base);
+      return rec.device_range_mapped(off, bytes);
+    }
+  }
+  return false;
 }
 
 bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream) {
@@ -259,10 +343,12 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
       // copies (clamped to the VA reservation, which the pin's granule rounding covers): a decode
       // plan's logical bytes can be smaller than the prefill layout's extent (its slots come from
       // the decode context), and truncating to them would cut the scale planes' tail.
+      const size_t cap = rec.is_pool_resident() ? rec.resident_pool_bytes : rec.va_bytes;
       for (const auto& [begin, end] : rec.host_valid) {
-        const size_t lo = begin, hi = end < rec.va_bytes ? end : rec.va_bytes;
+        const size_t lo = begin, hi = end < cap ? end : cap;
         if (hi <= lo) continue;
-        CK(cudaMemcpyAsync(rec.device_ptr() + lo, host + lo, hi - lo, cudaMemcpyHostToDevice, stream));
+        uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
+        CK(cudaMemcpyAsync(dst, host + lo, hi - lo, cudaMemcpyHostToDevice, stream));
         copied += hi - lo;
       }
     }

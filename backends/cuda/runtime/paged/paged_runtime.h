@@ -44,12 +44,29 @@ class PagedRuntime {
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
   bool is_resident_object(int tid) const;
   size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
-  const uint8_t* resident_device_ptr(int tid) const;  // fixed VA of the pin (nullptr when not resident)
+  const uint8_t* resident_device_ptr(int tid) const;  // fixed VA or shared-pool ptr (nullptr when not resident)
   void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
   // Objects marked resident in the phase-2 load plan stay resident across every plan in the session (no host copy).
   bool is_session_resident_object(int tid) const;
   void pin_resident_object(int tid, size_t bytes);
   void unpin_resident_object(int tid);
+
+  // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
+  // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
+  // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
+  struct PoolSlot {
+    int tid = -1;
+    size_t offset = 0;
+    size_t bytes = 0;
+  };
+  bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
+  bool is_pool_resident_object(int tid) const;
+  bool is_pool_contents_valid(int tid, size_t bytes) const;
+  void mark_pool_contents_valid(int tid, size_t offset, size_t bytes);
+  std::vector<PoolSlot> high_zone_decode_pool_weights() const;
+  uint8_t* decode_pool_ptr(int tid) const;
+  size_t shared_pool_prefill_end_bytes() const { return prefill_pool_end_bytes_; }
+  size_t shared_pool_decode_end_bytes() const { return decode_pool_end_bytes_; }
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
@@ -114,6 +131,10 @@ class PagedRuntime {
   void probe_vmm_cost();
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
+  void build_decode_pool_layout(const std::vector<StepPiece>& specs,
+                                const std::unordered_set<int>& permanent_fixed_tids,
+                                std::unordered_map<int, PoolSlot>* out_layout,
+                                size_t* out_end_bytes) const;
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -133,8 +154,18 @@ class PagedRuntime {
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
+  std::vector<StepPiece> fixed_resident_holds_;             // subset of resident_holds_ backed by per-object fixed VAs
   std::vector<StepPiece> last_decode_resident_holds_;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
+  bool has_seen_phase2_ = false;
+  bool shared_phase_pool_enabled_ = false;
+  std::vector<StepPiece> decode_resident_specs_;            // all active decode-resident objects (KV/SC + weights)
+  std::unordered_set<int> decode_resident_tids_;
+  std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
+  size_t decode_pool_end_bytes_ = 0;
+  size_t prefill_pool_end_bytes_ = 0;                       // high-water end of [0, prefill_pool_end) touched by prefill
+  uintptr_t pool_valid_va_base_ = 0;
+  std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for

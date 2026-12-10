@@ -182,10 +182,10 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     auto* m = const_cast<flyx_bmodel*>(s->m);
     auto& objs = m->paged->objects();
     const auto& rec = objs.get(tid);
-    const bool dev_mapped = rec.device_range_mapped(offset, bytes);
+    const bool dev_mapped = objs.device_range_resident_or_bound(tid, offset, bytes);
     if (save) {
       if (dev_mapped) {
-        CK(cudaMemcpyAsync(ckpt_host, rec.device_ptr() + offset, bytes, cudaMemcpyDeviceToHost, s->st));
+        CK(cudaMemcpyAsync(ckpt_host, objs.current_device_ptr(tid, offset, bytes), bytes, cudaMemcpyDeviceToHost, s->st));
       } else if (rec.host_range_valid(offset, bytes)) {
         CK(cudaMemcpyAsync(ckpt_host, rec.host_ptr() + offset, bytes, cudaMemcpyHostToHost, s->st));
       } else {
@@ -194,7 +194,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       }
     } else {
       if (dev_mapped) {
-        CK(cudaMemcpyAsync(rec.device_ptr() + offset, ckpt_host, bytes, cudaMemcpyHostToDevice, s->st));
+        CK(cudaMemcpyAsync(objs.current_device_ptr(tid, offset, bytes), ckpt_host, bytes, cudaMemcpyHostToDevice, s->st));
       }
       if (!dev_mapped || rec.has_host_copy()) {
         objs.ensure_host_backing_range(tid, offset, bytes);
@@ -206,6 +206,9 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   for (auto& g : s->gdn) {
     move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
+  }
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    paged::sync_paged_kv_pointers(s->m, s);
   }
   for (auto& sc : s->sconv) {
     const size_t bytes = size_t(sc.w_stride) * sizeof(float);
@@ -393,6 +396,9 @@ void reset_state(flyx_seq* s, int anchor) {
   for (auto& g : s->gdn) {
     CK(cudaMemsetAsync(g.S, 0, FLYX_ROUND_SLOTS * g.s_stride * sizeof(float), s->st));
     CK(cudaMemsetAsync(g.win, 0, FLYX_ROUND_SLOTS * g.w_stride * sizeof(float), s->st));
+  }
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    paged::sync_paged_kv_pointers(s->m, s);
   }
   for (auto& sc : s->sconv) {
     // A paged window (class 2) is unmapped outside the executor's steps: its fresh zero comes from the
@@ -2237,9 +2243,12 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     // Load-time phase-2 startup probes (round_dispatch, graph_capture) can launch a decode round
     // on a fresh scratch sequence without a preceding prefill pass. Ensure direct KV/ShortConv
     // holds are mapped before the round touches their fixed VAs; seq_free releases them on exit.
-    if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 2u &&
-        !paged::has_paged_weights(s->m)) {
-      paged::ensure_direct_kv_mapped(s->m, s, s->st);
+    if (s->m->paged && s->m->paged->has_plan()) {
+      if (s->m->paged->plan_phase() == 2u && !paged::has_paged_weights(s->m)) {
+        paged::ensure_direct_kv_mapped(s->m, s, s->st);
+      } else if (s->m->paged->plan_phase() == 1u) {
+        paged::sync_paged_kv_pointers(s->m, s);
+      }
     }
     if (s->m->offload) {
       if (take_cold) s->m->offload->take_cold_error(s);
@@ -2865,6 +2874,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   for (int i = 0; i < n; ++i) ord[i] = i;
   std::sort(ord, ord + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
 
+  if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+    for (int i = 0; i < n; ++i) paged::sync_paged_kv_pointers(m, seqs[ord[i]]);
+  }
   BatchRounds& B = *m->batch;
   bool any_shared = false, any_qsa = false;
   for (int i = 0; i < n; ++i) {
@@ -3182,9 +3194,12 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
                       rows, nullptr, false, s->st);
       }
       if (!s->sconv.empty()) {
-        // s->sconv_layers holds alloc-time fixed VAs; rollback runs between passes, never during a streamed prefill.
+        // s->sconv_layers holds decode window pointers; rollback runs between passes, never during a streamed prefill.
         if (s->m->paged && s->m->paged->executor().in_pass()) {
           throw std::logic_error("shortconv_fold (rollback): sconv_layers must never be read during a paged prefill pass");
+        }
+        if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+          paged::sync_paged_kv_pointers(s->m, s);
         }
         if (s->sconv_alike) {
           const ShortConvBuf& f = s->sconv[0];

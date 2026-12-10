@@ -104,6 +104,11 @@ struct ObjectRecord {
   std::vector<uint64_t> device_granules;
   std::vector<uint32_t> device_refs;
   std::vector<ArenaBinding> arena_bindings;  // active placements inside ObjectTable's streaming arena
+  // Active placement inside ObjectTable's shared pre-mapped phase pool (stream_arena_va_) for phase-switching
+  // resident objects (zero VMM on prefill <-> decode transitions; kNoPoolOffset when not pool-resident).
+  static constexpr size_t kNoPoolOffset = ~size_t(0);
+  size_t resident_pool_offset = kNoPoolOffset;
+  size_t resident_pool_bytes = 0;
 
   uintptr_t host_va = 0;
   size_t host_mapped_bytes = 0;
@@ -138,6 +143,7 @@ struct ObjectRecord {
   bool is_host_arena_backed() const { return host_arena_ptr != nullptr; }
   bool is_mapped() const { return mapped_bytes > 0; }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
+  bool is_pool_resident() const { return resident_pool_offset != kNoPoolOffset && resident_pool_bytes > 0; }
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
   bool is_dirty() const { return !dirty_ranges.empty(); }
 
@@ -234,6 +240,13 @@ class ObjectTable {
   void bind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset);
   void unbind_arena_range(int id, size_t piece_offset, size_t bytes, size_t arena_offset);
   void clear_all_arena_bindings() noexcept;
+
+  // Bind/unbind a phase-switching resident object at [pool_offset, pool_offset + bytes) inside the shared pre-mapped
+  // phase pool (stream_arena_va_). Pure metadata updates: zero VMM calls, mutually disjoint from all other active
+  // resident pool bindings and per-step arena_bindings.
+  void bind_resident_pool_range(int id, size_t pool_offset, size_t bytes);
+  void unbind_resident_pool_range(int id) noexcept;
+  void clear_all_resident_pool_bindings() noexcept;
 
   // Canonical current device address lookup for step callers: returns the live streaming-arena address when `id` has
   // an active arena binding covering [offset, offset + bytes), or the object's fixed VA + offset otherwise.
