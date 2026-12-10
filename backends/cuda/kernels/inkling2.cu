@@ -503,8 +503,12 @@ __global__ void __launch_bounds__(512, 2)
 // float32 values gemm writes.  Then k_loop_ctrl_apply's operations: out = fma(tanh(gain), msg, fma(-tanh(forget),
 // cur, cur)), the bits of gemm + loop_ctrl_apply without the 2 H floats a row written and read back.  A block 64 rows x
 // 64 columns of H, a warp 16 rows; rank % 32 == 0 (gemm's k-tiles), up to kLcMaxRank.  out may alias cur.
-constexpr int kLcRows = 64, kLcCols = 64, kLcMaxRank = 128;
-constexpr size_t lc_smem(int rank) { return size_t(kLcRows + 2 * kLcCols) * (rank + 8) * sizeof(bf16); }
+constexpr int kLcRows = 64, kLcCols = 64, kLcMaxRank = 128, kLcEpiLd = kLcCols + 8;
+constexpr size_t lc_smem(int rank) {
+  const size_t mma = size_t(kLcRows + 2 * kLcCols) * (rank + 8) * sizeof(bf16);
+  const size_t epi = size_t(4) * 2 * 8 * kLcEpiLd * sizeof(float);
+  return mma > epi ? mma : epi;
+}
 
 __global__ void __launch_bounds__(128)
     k_loop_ctrl_up_apply(const float* __restrict__ gate, const bf16* __restrict__ W, int rank, const float* cur,
@@ -551,18 +555,41 @@ __global__ void __launch_bounds__(128)
       mma_bf16(af[ni], a, b);
     }
   }
+  // Transpose each warp's 8-row tanh(gain) and tanh(forget) through the now-free MMA SMEM so every warp streams
+  // cur, msg, and out in 256-byte coalesced float2 lines instead of 8-row-scattered 32-byte sectors.
+  __syncthreads();
+  float* eg = reinterpret_cast<float*>(lc_raw) + warp * (2 * 8 * kLcEpiLd);
+  float* ef = eg + 8 * kLcEpiLd;
 #pragma unroll
-  for (int ni = 0; ni < 8; ++ni)
+  for (int h = 0; h < 2; ++h) {
 #pragma unroll
-    for (int h = 0; h < 2; ++h) {
-      const int r = m0 + warp * 16 + g + 8 * h, c = n0 + ni * 8 + 2 * t;
-      if (r >= rows || c >= H) continue;
-      const size_t at = size_t(r) * H + c;
-      const float2 cv = *reinterpret_cast<const float2*>(cur + at), mv = *reinterpret_cast<const float2*>(msg + at);
-      const float v0 = __fmaf_rn(tanhf(ag[ni][2 * h]), mv.x, __fmaf_rn(-tanhf(af[ni][2 * h]), cv.x, cv.x));
-      const float v1 = __fmaf_rn(tanhf(ag[ni][2 * h + 1]), mv.y, __fmaf_rn(-tanhf(af[ni][2 * h + 1]), cv.y, cv.y));
-      *reinterpret_cast<float2*>(out + at) = make_float2(v0, v1);
+    for (int ni = 0; ni < 8; ++ni) {
+      const int c0 = ni * 8 + 2 * t;
+      *reinterpret_cast<float2*>(eg + g * kLcEpiLd + c0) =
+          make_float2(tanhf(ag[ni][2 * h]), tanhf(ag[ni][2 * h + 1]));
+      *reinterpret_cast<float2*>(ef + g * kLcEpiLd + c0) =
+          make_float2(tanhf(af[ni][2 * h]), tanhf(af[ni][2 * h + 1]));
     }
+    __syncwarp();
+    const int c_off = 2 * lane;
+    const int c = n0 + c_off;
+    if (c < H) {
+#pragma unroll
+      for (int rr = 0; rr < 8; ++rr) {
+        const int r = m0 + warp * 16 + h * 8 + rr;
+        if (r >= rows) break;
+        const size_t at = size_t(r) * H + c;
+        const float2 cv = *reinterpret_cast<const float2*>(cur + at);
+        const float2 mv = *reinterpret_cast<const float2*>(msg + at);
+        const float2 gn = *reinterpret_cast<const float2*>(eg + rr * kLcEpiLd + c_off);
+        const float2 fg = *reinterpret_cast<const float2*>(ef + rr * kLcEpiLd + c_off);
+        const float v0 = __fmaf_rn(gn.x, mv.x, __fmaf_rn(-fg.x, cv.x, cv.x));
+        const float v1 = __fmaf_rn(gn.y, mv.y, __fmaf_rn(-fg.y, cv.y, cv.y));
+        *reinterpret_cast<float2*>(out + at) = make_float2(v0, v1);
+      }
+    }
+    __syncwarp();
+  }
 }
 
 // k_loop_ctrl_apply_norm's norm of rows k_loop_ctrl_up_apply applied: the same values in the same order (each thread
@@ -1799,10 +1826,14 @@ __global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const f
 
   if (hidx < nh) {
     const int hh = hidx;
-    const float tau =
-        (!is_swa && log_floor > 0 && log_alpha > 0.f)
-            ? float(1.0 + double(log_alpha) * log(fmax(1.0, double(pos + 1) / double(log_floor))))
-            : 1.f;
+    __shared__ float sm_tau;
+    if (d == 0) {
+      sm_tau = (!is_swa && log_floor > 0 && log_alpha > 0.f && pos + 1 > log_floor)
+                   ? float(1.0 + double(log_alpha) * log(double(pos + 1) / double(log_floor)))
+                   : 1.f;
+    }
+    __syncthreads();
+    const float tau = sm_tau;
     // Q head: L2 clip with q_clip_w, then * tau.
     const float qv = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
     const float qsq = block_sum(qv * qv);
@@ -4987,7 +5018,8 @@ __device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
 
 __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, int pos, int kh, int lane,
                                                            int strata_base, const float (&ko)[4], const float (&vo)[4],
-                                                           uint8_t* codes_k, uint8_t* codes_v) {
+                                                           uint8_t* codes_k, uint8_t* codes_v,
+                                                           uint32_t* kq_tile = nullptr, uint32_t* vq_tile = nullptr) {
   float fk[4] = {ko[0], ko[1], ko[2], ko[3]};
   float fv[4] = {vo[0], vo[1], vo[2], vo[3]};
 #pragma unroll
@@ -5062,6 +5094,8 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
   const StrataLayout L(128, kv.bits);
   const int sslot = pos - strata_base;
   const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
+  uint32_t* kq_dst = kq_tile ? kq_tile : (kv.kq + woff);
+  uint32_t* vq_dst = vq_tile ? vq_tile : (kv.vq + woff);
   const int p16 = sslot & 15;
   const int kw = L.kwords();
   const int vw = L.vwords();
@@ -5087,9 +5121,9 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
         }
       }
     }
-    kv.kq[woff + L.k_index(p16, lane)] = w;
+    kq_dst[L.k_index(p16, lane)] = w;
   } else if (lane < kv.words) {
-    kv.kq[woff + lane * 16 + p16] = 0u;
+    kq_dst[lane * 16 + p16] = 0u;
   } else if (lane >= 16 && lane < 16 + vw) {
     const int vd = lane - 16;
     uint32_t w = 0;
@@ -5111,14 +5145,148 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
         }
       }
     }
-    kv.vq[woff + L.v_index(p16, vd)] = w;
+    vq_dst[L.v_index(p16, vd)] = w;
   } else if (lane >= 16 + vw && lane < 16 + kv.words) {
-    kv.vq[woff + (lane - 16) * 16 + p16] = 0u;
+    vq_dst[(lane - 16) * 16 + p16] = 0u;
   }
   if (lane == 0) {
     kv.kqs[size_t(sslot) * nkv + kh] = gridk;
     kv.vqs[size_t(sslot) * nkv + kh] = gridv;
   }
+}
+
+// Q/R-only warp kernel for Strata passes: avoids compiling Strata FWHT register state into the 75% Q/R CTAs.
+__global__ void __launch_bounds__(128)
+    k_rel_attn_prep_qr_warp(const float* __restrict__ q_in, int ldq, const float* __restrict__ r_in, int ldr,
+                            const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
+                            float rel_clip, int log_floor, float log_alpha, int nh, int hd, int d_rel,
+                            const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+                            float* __restrict__ r_out, int pos_add) {
+  pdl_trigger();
+  __shared__ float sm_tau;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, hh = blockIdx.x * 4 + warp, r = blockIdx.y;
+  if (threadIdx.x == 0) {
+    const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+    const int pos = base + r;
+    sm_tau = (!is_swa && log_floor > 0 && log_alpha > 0.f && pos + 1 > log_floor)
+                 ? float(1.0 + double(log_alpha) * log(double(pos + 1) / double(log_floor)))
+                 : 1.f;
+  }
+  __syncthreads();
+  if (hh >= nh) return;
+  const float tau = sm_tau;
+  float x[4], sq[4];
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane + 32 * j;
+    x[j] = d < hd ? q_in[size_t(r) * ldq + hh * hd + d] * q_clip_w[size_t(hh) * hd + d] : 0.f;
+    sq[j] = x[j] * x[j];
+  }
+  const float qfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    if (lane + 32 * j < hd) q_out[(size_t(r) * nh + hh) * hd + lane + 32 * j] = x[j] * qfac;
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const int d = lane + 32 * j;
+    x[j] = d < d_rel ? r_in[size_t(r) * ldr + hh * d_rel + d] * r_clip_w[size_t(hh) * d_rel + d] : 0.f;
+    sq[j] = x[j] * x[j];
+  }
+  const float rfac = fminf(1.f, fmaxf(0.f, rel_clip / (sqrtf(prep_quarter_sum(sq)) + 1e-6f))) * tau;
+#pragma unroll
+  for (int j = 0; j < 4; ++j)
+    if (lane + 32 * j < d_rel) r_out[(size_t(r) * nh + hh) * d_rel + lane + 32 * j] = x[j] * rfac;
+}
+
+// 16-position Strata-aligned K/V prep kernel: each 4-warp CTA owns one (kh, 16-pos strata block), stages full tiles
+// in 2 KiB SMEM, and flushes kv.kq / kv.vq in contiguous coalesced writes instead of 16-way 64-byte scattered sectors.
+__global__ void __launch_bounds__(128)
+    k_rel_attn_prep_kv_strata16(const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in, int ldv,
+                                float qk_clip, float v_eps, int nkv, int hd, int rows, const DevParams* P, int pos_sel,
+                                KvRef kv, int pos_add, int strata_base) {
+  pdl_trigger();
+  __shared__ uint8_t strata_codes[4][2][128];
+  __shared__ uint32_t sm_kq[256], sm_vq[256];
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int kh = blockIdx.x;
+  if (kh >= nkv) return;
+  const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
+  const int s0 = base - strata_base;
+  const int first_blk = s0 >= 0 ? (s0 >> 4) : -((-s0 + 15) >> 4);
+  const int s_tile0 = (first_blk + int(blockIdx.y)) << 4;
+  const int r_tile0 = s_tile0 - s0;
+  if (r_tile0 >= rows || r_tile0 + 16 <= 0) return;
+  const bool full_tile = (r_tile0 >= 0) && (r_tile0 + 16 <= rows) && (s_tile0 >= 0) && (s_tile0 + strata_base >= 0);
+
+  for (int g = 0; g < 4; ++g) {
+    const int p16 = g * 4 + warp;
+    const int r = r_tile0 + p16;
+    if (r < 0 || r >= rows) continue;
+    const int pos = base + r;
+    if (pos < 0) continue;
+    float kx[4], vx[4], ks[4], vs[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int d = lane + 32 * j;
+      kx[j] = k_in[size_t(r) * ldk + kh * hd + d];
+      vx[j] = v_in[size_t(r) * ldv + kh * hd + d];
+      ks[j] = kx[j] * kx[j];
+      vs[j] = vx[j] * vx[j];
+    }
+    const float kfac = fminf(1.f, fmaxf(0.f, qk_clip / (sqrtf(prep_quarter_sum(ks)) + 1e-6f)));
+    const float vinv = rsqrtf(prep_quarter_sum(vs) / float(hd) + v_eps);
+    float ko[4], vo[4], ko_s[4], vo_s[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) ko[j] = kx[j] * kfac, vo[j] = vx[j] * vinv;
+    const int cell = kv.slot_of(pos);
+    const size_t at = (size_t(cell) * nkv + kh) * hd + lane;
+    if (kv.fp8()) {
+      float ka = 0.f, va = 0.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) ka = fmaxf(ka, fabsf(ko[j])), va = fmaxf(va, fabsf(vo[j]));
+#pragma unroll
+      for (int o = 16; o > 0; o >>= 1) {
+        ka = fmaxf(ka, __shfl_xor_sync(0xffffffffu, ka, o));
+        va = fmaxf(va, __shfl_xor_sync(0xffffffffu, va, o));
+      }
+      const float ksc = ka / 448.f, vsc = va / 448.f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint8_t kc = ksc > 0.f ? __nv_cvt_float_to_fp8(ko[j] / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
+        const uint8_t vc = vsc > 0.f ? __nv_cvt_float_to_fp8(vo[j] / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+        static_cast<uint8_t*>(kv.k)[at + 32 * j] = kc;
+        static_cast<uint8_t*>(kv.v)[at + 32 * j] = vc;
+        ko_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3)) * ksc;
+        vo_s[j] = __half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3)) * vsc;
+      }
+      if (lane == 0) {
+        kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
+        kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
+      }
+    } else {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const kv16 kh16 = __float2half_rn(ko[j]);
+        const kv16 vh16 = __float2half_rn(vo[j]);
+        static_cast<kv16*>(kv.k)[at + 32 * j] = kh16;
+        static_cast<kv16*>(kv.v)[at + 32 * j] = vh16;
+        ko_s[j] = __half2float(kh16);
+        vo_s[j] = __half2float(vh16);
+      }
+    }
+    write_strata_codes_warp128(kv, nkv, pos, kh, lane, strata_base, ko_s, vo_s, strata_codes[warp][0],
+                               strata_codes[warp][1], full_tile ? sm_kq : nullptr, full_tile ? sm_vq : nullptr);
+  }
+  if (full_tile) {
+    __syncthreads();
+    const size_t woff = strata_words_at(s_tile0, kh, nkv, kv.words);
+    const int total_words = kv.words * 16;
+    for (int i = tid; i < total_words; i += 128) {
+      kv.kq[woff + i] = sm_kq[i];
+      kv.vq[woff + i] = sm_vq[i];
+    }
+  }
+  if (kv.host_writes) host_writes_done();
 }
 
 template <bool WriteStrata = false>
@@ -5131,17 +5299,21 @@ __global__ void __launch_bounds__(128)
                          float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base) {
   pdl_trigger();
   __shared__ uint8_t strata_codes[WriteStrata ? 4 : 1][2][WriteStrata ? 128 : 1];
+  __shared__ float sm_tau;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, hidx = blockIdx.x * 4 + warp, r = blockIdx.y;
-  if (hidx >= nh + nkv) return;
   const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
   const int pos = base + r;
+  if (threadIdx.x == 0) {
+    sm_tau = (!is_swa && log_floor > 0 && log_alpha > 0.f && pos + 1 > log_floor)
+                 ? float(1.0 + double(log_alpha) * log(double(pos + 1) / double(log_floor)))
+                 : 1.f;
+  }
+  __syncthreads();
+  if (hidx >= nh + nkv) return;
 
   if (hidx < nh) {
     const int hh = hidx;
-    const float tau =
-        (!is_swa && log_floor > 0 && log_alpha > 0.f)
-            ? float(1.0 + double(log_alpha) * log(fmax(1.0, double(pos + 1) / double(log_floor))))
-            : 1.f;
+    const float tau = sm_tau;
     float x[4], sq[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {  // Q: L2 clip with q_clip_w, then * tau
@@ -5266,9 +5438,17 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
       return;
     }
     if (hd == 128 && kv.words > 0 && kv.words <= 16) {
-      k_rel_attn_prep_warp<true><<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
-          q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
-          log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
+      if (rows >= 16) {
+        k_rel_attn_prep_qr_warp<<<dim3(ceil_div(nh, 4), rows), 128, 0, st>>>(
+            q_in, ldq, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, log_floor, log_alpha, nh, hd, d_rel, P,
+            pos_sel, int(is_swa), q_out, r_out, pos_add);
+        k_rel_attn_prep_kv_strata16<<<dim3(nkv, ceil_div(rows, 16) + 1), 128, 0, st>>>(
+            k_in, ldk, v_in, ldv, qk_clip, v_eps, nkv, hd, rows, P, pos_sel, kv, pos_add, strata_base);
+      } else {
+        k_rel_attn_prep_warp<true><<<dim3(ceil_div(nh + nkv, 4), rows), 128, 0, st>>>(
+            q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+            log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base);
+      }
       return;
     }
   }
