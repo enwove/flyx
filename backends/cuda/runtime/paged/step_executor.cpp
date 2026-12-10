@@ -626,7 +626,7 @@ void StepExecutor::ensure_ring(int pull_ahead) {
   wb_pending_.assign(want, 0);
   pending_wb_.assign(want, {});
   pending_pull_clears_.assign(want, {});
-  pending_arena_releases_.assign(want, {});
+  arena_release_log_.clear();
   next_pull_pending_ = false;
 }
 
@@ -1043,24 +1043,41 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       resolved.push_back({&p, src_ptr, from_stage});
     }
 
-    // Overlap-aware GPU WAR fence: only order copy_stream_ after a prior step's compute_done_[slot] when this pull's
-    // arena destination actually overlaps an arena interval released by that slot (zero host stall; non-overlapping
-    // ping-pong pulls overlap freely with prior compute).
-    for (size_t slot = 0; slot < pending_arena_releases_.size(); ++slot) {
-      if (pending_arena_releases_[slot].empty()) continue;
-      bool overlaps = false;
+    // Overlap-aware GPU WAR fence: prune completed GPU steps from arena_release_log_, then order copy_stream_
+    // after the highest still-in-flight step whose released arena interval overlaps this pull's destination
+    // (zero host stall; safe even when CPU submission runs arbitrarily many steps ahead of compute_stream_).
+    while (!arena_release_log_.empty()) {
+      const size_t st_idx = arena_release_log_.front().step_idx;
+      if (st_idx >= compute_done_step_.size()) {
+        arena_release_log_.pop_front();
+        continue;
+      }
+      const cudaError_t q = cudaEventQuery(compute_done_step_[st_idx]);
+      if (q == cudaSuccess) {
+        arena_release_log_.pop_front();
+      } else if (q == cudaErrorNotReady) {
+        break;
+      } else {
+        CK(q);
+      }
+    }
+    bool any_overlap = false;
+    size_t max_overlap_step = 0;
+    for (const auto& rel : arena_release_log_) {
       for (const auto& r : resolved) {
         const size_t p_lo = r.piece->arena_offset;
         const size_t p_hi = p_lo + r.piece->bytes;
-        for (const auto& iv : pending_arena_releases_[slot]) {
-          if (p_lo < iv.second && iv.first < p_hi) {
-            overlaps = true;
-            break;
+        if (p_lo < rel.hi && rel.lo < p_hi) {
+          if (!any_overlap || rel.step_idx > max_overlap_step) {
+            any_overlap = true;
+            max_overlap_step = rel.step_idx;
           }
+          break;
         }
-        if (overlaps) break;
       }
-      if (overlaps) CK(cudaStreamWaitEvent(copy_stream_, compute_done_[slot], 0));
+    }
+    if (any_overlap && max_overlap_step < compute_done_step_.size()) {
+      CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[max_overlap_step], 0));
     }
 
     auto same_host_alloc = [](const ResolvedPull& a, const ResolvedPull& b) -> bool {
@@ -1363,7 +1380,12 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
-  for (auto& rels : pending_arena_releases_) rels.clear();
+  if (compute_done_step_.size() < lists.steps.size()) {
+    const size_t prev = compute_done_step_.size();
+    compute_done_step_.resize(lists.steps.size());
+    for (size_t i = prev; i < compute_done_step_.size(); ++i) compute_done_step_[i].create();
+  }
+  arena_release_log_.clear();
   next_pull_pending_ = false;
   pass_acquisitions_.clear();  // tracking starts fresh; ranges from between passes are the caller's to release
   tracking_step_ = -1;
@@ -1669,11 +1691,11 @@ void StepExecutor::end_step(size_t step_index) {
     }
 
     if (has_wb || has_rel || ws_in_arena) {
-      CK(cudaEventRecord(compute_done_[cur], compute_stream_));
+      CK(cudaEventRecord(compute_done_step_[step_index], compute_stream_));
     }
 
     if (has_wb) {
-      CK(cudaStreamWaitEvent(copy_stream_, compute_done_[cur], 0));
+      CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[step_index], 0));
       if (record_events) CK(cudaEventRecord(timed_d2h_[step_index].start, copy_stream_));
       pending_wb_[cur].clear();
       uint64_t step_d2h_bytes = 0;
@@ -1706,7 +1728,6 @@ void StepExecutor::end_step(size_t step_index) {
     }
 
     // Track arena intervals released by this step for overlap-aware GPU WAR fencing in subsequent issue_pull calls.
-    pending_arena_releases_[cur].clear();
     if (has_rel || ws_in_arena) {
       bool has_vmm_release = false;
       bool has_arena_release = ws_in_arena;
@@ -1726,7 +1747,7 @@ void StepExecutor::end_step(size_t step_index) {
           commit_pending_wb(cur);
           commit_all_pull_clears();
         } else {
-          CK(cudaEventSynchronize(compute_done_[cur]));
+          CK(cudaEventSynchronize(compute_done_step_[step_index]));
           // Only sync an in-flight pull slot if its pending pieces overlap a VMM piece being released here.
           const size_t gran = table_.granule();
           for (size_t slot = 0; slot < pull_pending_.size(); ++slot) {
@@ -1748,17 +1769,32 @@ void StepExecutor::end_step(size_t step_index) {
             if (overlaps) commit_pending_pull_clears(slot);
           }
         }
-      } else if (has_arena_release && !has_wb) {
-        // Record released arena intervals for slot `cur`; issue_pull will insert a GPU-side wait on
-        // compute_done_[cur] ONLY if a later H2D pull actually overlaps one of these intervals.
+      } else if (has_arena_release) {
+        // Prune already-completed GPU steps and record every released arena interval tagged with step_index so any
+        // future overlapping H2D pull waits on compute_done_step_[step_index] even across deep CPU lookahead.
+        while (!arena_release_log_.empty()) {
+          const size_t st_idx = arena_release_log_.front().step_idx;
+          if (st_idx >= compute_done_step_.size()) {
+            arena_release_log_.pop_front();
+            continue;
+          }
+          const cudaError_t q = cudaEventQuery(compute_done_step_[st_idx]);
+          if (q == cudaSuccess) {
+            arena_release_log_.pop_front();
+          } else if (q == cudaErrorNotReady) {
+            break;
+          } else {
+            CK(q);
+          }
+        }
         for (const auto& p : step.release) {
           if (p.bytes > 0 && p.arena_offset != kNoArenaOffset) {
-            pending_arena_releases_[cur].push_back({p.arena_offset, p.arena_offset + p.bytes});
+            arena_release_log_.push_back({step_index, p.arena_offset, p.arena_offset + p.bytes});
           }
         }
         if (ws_in_arena) {
-          pending_arena_releases_[cur].push_back(
-              {step.workspace_arena_offset, step.workspace_arena_offset + step.workspace_bytes});
+          arena_release_log_.push_back(
+              {step_index, step.workspace_arena_offset, step.workspace_arena_offset + step.workspace_bytes});
         }
       }
 
@@ -2093,7 +2129,7 @@ void StepExecutor::finish_pass() {
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
-  for (auto& rels : pending_arena_releases_) rels.clear();
+  arena_release_log_.clear();
   next_pull_pending_ = false;
   tracking_step_ = -1;
   timed_h2d_.clear();
@@ -2154,7 +2190,7 @@ void StepExecutor::abort_pass() noexcept {
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
-  for (auto& rels : pending_arena_releases_) rels.clear();
+  arena_release_log_.clear();
   next_pull_pending_ = false;
   timed_h2d_.clear();
   timed_d2h_.clear();

@@ -916,7 +916,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   pull_ahead_ = pull_ahead;
   peak_bytes_ = plan->peak_bytes;
   if (simulate_pools) simulated_peak_dev_bytes_ = peak_dev_bytes;
-  if (plan->host_peak_bytes > reserved_host_pool_bytes_) {
+  if (plan->phase == 2u || plan->phase == 0u) {
+    reserved_host_pool_bytes_ = size_t(plan->host_peak_bytes);
+  } else if (plan->host_peak_bytes > reserved_host_pool_bytes_) {
     reserved_host_pool_bytes_ = size_t(plan->host_peak_bytes);
   }
   plan_rows_ = plan->rows;

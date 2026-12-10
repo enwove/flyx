@@ -249,9 +249,16 @@ class StepExecutor {
   std::vector<uint8_t> wb_pending_;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
-  // Arena intervals released at end_step per ring slot: issue_pull waits on compute_done_[slot] ONLY when an
-  // incoming H2D overlaps a released interval (zero false serialization across non-overlapping ping-pong pulls).
-  std::vector<std::vector<std::pair<size_t, size_t>>> pending_arena_releases_;
+  // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
+  // compute_done_step_[max_overlap_step] whenever an incoming H2D overlaps ANY still-in-flight step's released
+  // arena range, even when CPU submission runs many steps ahead of compute_stream_.
+  struct PendingArenaRelease {
+    size_t step_idx = 0;
+    size_t lo = 0;
+    size_t hi = 0;
+  };
+  std::vector<CudaEvent> compute_done_step_;
+  std::deque<PendingArenaRelease> arena_release_log_;
   bool next_pull_pending_ = false;
   // One tracked acquisition contribution (may be a fragment of a piece after partial-overlap releases, see
   // forget_acquisition). `step` is the issuing step (-1 for pull_before_first), `target_step` the step it serves.
