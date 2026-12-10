@@ -15068,6 +15068,20 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
       return false;
     }
   }
+  if (plan_allocator_.host_tiers_fixed()) {
+    const auto& pg_keys = plan_allocator_.host_pageable_keys();
+    wp.host_pageable.assign(manifest.objects.size(), 0);
+    bool any_streamed_pageable = false;
+    for (const auto& o : manifest.objects) {
+      const size_t id = size_t(o.id);
+      const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+      if (id < wp.keep.size() && wp.keep[id] != plan::Keep::host_read && pg_keys.count(k) != 0) {
+        wp.host_pageable[id] = 1;
+        if (wp.keep[id] == plan::Keep::streamed) any_streamed_pageable = true;
+      }
+    }
+    wp.stage_ahead = any_streamed_pageable ? std::max(wp.stage_ahead, 2) : 0;
+  }
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
   if (vmm_gran > 0) wopt.held_granule_bytes = vmm_gran;
@@ -15727,6 +15741,10 @@ exec::LoopContext Engine::make_unified_loop_context() {
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;
+    st.host_tiers_fixed = plan_allocator_.host_tiers_fixed();
+    if (st.host_tiers_fixed) {
+      st.fixed_host_pageable_keys = plan_allocator_.host_pageable_keys();
+    }
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }

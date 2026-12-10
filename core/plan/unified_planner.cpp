@@ -1145,20 +1145,24 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // First-principles 3-equation analytical shape ranker:
   // Probe 2 lightweight pass_by_pass manifests (r_lo = 1, r_hi = min(rows, max(min_sh, 4096))) to extract exact
   // model geometry (weights, loop visit multiplier, linear workspace & row-activation scaling, step FLOPs/HBM),
-  // score all candidate shapes in < 0.1 ms, and verify only the Top-2 diverse candidates via exact walk()/StreamArena.
-  std::vector<HandPlanShape> ranked_cands = cands;
-  std::vector<HandPlanShape> top_verify_cands;
-  if (req.candidate_shapes.empty() && cands.size() > 2 && rows > 1 && req.speeds && req.speeds->valid()) {
+  // score any candidate shape set in < 0.1 ms, and verify only the Top-2..3 diverse candidates via exact walk().
+  bool have_geom = false;
+  double g_ws_base = 0.0, g_ws_slope = 0.0, g_act_base = 0.0, g_act_slope = 0.0;
+  uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pair_max = 0, g_kv_step_max = 0;
+  double g_visit_mult = 1.0, g_gemm_flops_per_row = 0.0, g_attn_flops_per_row = 0.0;
+  double g_total_hbm_bytes = 0.0, g_base_launch_ms = 0.0;
+  int g_r_hi = 1;
+  if (req.candidate_shapes.empty() && rows > 1 && req.speeds && req.speeds->valid()) {
     const int64_t alloc_ctx = std::max<int64_t>(req.work.max_ctx, post_ctx);
     const int r_lo = 1;
-    const int r_hi = std::min(rows, std::max({min_sh, 4096, r_lo + 1}));
+    g_r_hi = std::min(rows, std::max({min_sh, 4096, r_lo + 1}));
     const ResourceManifest m_lo =
         req.build_manifest(make_manifest_request(req, r_lo, /*is_decode=*/false, ManifestOrder::pass_by_pass, 0,
                                                  r_lo, alloc_ctx));
     const ResourceManifest m_hi =
-        req.build_manifest(make_manifest_request(req, r_hi, /*is_decode=*/false, ManifestOrder::pass_by_pass, 0,
-                                                 r_hi, alloc_ctx));
-    if (!m_lo.objects.empty() && !m_hi.objects.empty() && r_hi > r_lo) {
+        req.build_manifest(make_manifest_request(req, g_r_hi, /*is_decode=*/false, ManifestOrder::pass_by_pass, 0,
+                                                 g_r_hi, alloc_ctx));
+    if (!m_lo.objects.empty() && !m_hi.objects.empty() && g_r_hi > r_lo) {
       auto manifest_ws_peak = [](const ResourceManifest& m) {
         uint64_t peak = 0;
         for (const auto& s : m.steps) peak = std::max(peak, s.workspace_carry_bytes);
@@ -1181,33 +1185,26 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const double ws_hi = manifest_ws_peak(m_hi);
       const double act_lo = manifest_act_peak(m_lo);
       const double act_hi = manifest_act_peak(m_hi);
-      const double dr = double(r_hi - r_lo);
-      const double ws_slope = std::max(0.0, (ws_hi - ws_lo) / dr);
-      const double ws_base = std::max(0.0, ws_lo - ws_slope * double(r_lo));
-      const double act_slope = std::max(0.0, (act_hi - act_lo) / dr);
-      const double act_base = std::max(0.0, act_lo - act_slope * double(r_lo));
+      const double dr = double(g_r_hi - r_lo);
+      g_ws_slope = std::max(0.0, (ws_hi - ws_lo) / dr);
+      g_ws_base = std::max(0.0, ws_lo - g_ws_slope * double(r_lo));
+      g_act_slope = std::max(0.0, (act_hi - act_lo) / dr);
+      g_act_base = std::max(0.0, act_lo - g_act_slope * double(r_lo));
 
-      uint64_t w_total = 0;
-      uint64_t w_pageable = 0;
       for (const auto& o : m_hi.objects) {
         if (!is_weight_kind(o.kind)) continue;
-        w_total += o.bytes;
+        g_w_total += o.bytes;
         if (req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0) {
-          w_pageable += o.bytes;
+          g_w_pageable += o.bytes;
         }
       }
-      if (!req.state.host_tiers_fixed && req.state.budgets.pinned_bytes > 0 && w_total > req.state.budgets.pinned_bytes) {
-        w_pageable = w_total - req.state.budgets.pinned_bytes;
+      if (!req.state.host_tiers_fixed && req.state.budgets.pinned_bytes > 0 &&
+          g_w_total > req.state.budgets.pinned_bytes) {
+        g_w_pageable = g_w_total - req.state.budgets.pinned_bytes;
       }
 
-      uint64_t w_pair_max = 0;
-      uint64_t prev_sw = 0;
-      uint64_t kv_step_max = 0;
-      uint64_t w_step_sum = 0;
-      double total_gemm_flops = 0.0;
-      double total_attn_flops = 0.0;
-      double total_hbm_bytes = 0.0;
-      double base_launch_ms = 0.0;
+      uint64_t prev_sw = 0, w_step_sum = 0;
+      double total_gemm_flops = 0.0, total_attn_flops = 0.0;
       for (size_t s = 0; s < m_hi.steps.size(); ++s) {
         uint64_t sw = 0, skv = 0;
         for (const auto& u : m_hi.steps[s].uses) {
@@ -1216,121 +1213,131 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
           if (is_weight_kind(o.kind)) sw += u.bytes;
           else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) skv += u.bytes;
         }
-        w_pair_max = std::max(w_pair_max, prev_sw + sw);
+        g_w_pair_max = std::max(g_w_pair_max, prev_sw + sw);
         prev_sw = sw;
-        kv_step_max = std::max(kv_step_max, skv);
+        g_kv_step_max = std::max(g_kv_step_max, skv);
         w_step_sum += sw;
 
         const StepWorkEstimate w = req.estimate_step_work
-                                       ? req.estimate_step_work(m_hi, int(s), r_hi, post_ctx)
+                                       ? req.estimate_step_work(m_hi, int(s), g_r_hi, post_ctx)
                                        : estimate_manifest_step_work(m_hi, int(s), post_ctx, nullptr);
         total_gemm_flops += std::max(0.0, w.compute_flops - w.attn_flops);
         total_attn_flops += std::max(0.0, w.attn_flops);
-        total_hbm_bytes += std::max(0.0, w.weight_read_bytes) + std::max(0.0, w.kv_read_bytes) +
-                           std::max(0.0, w.act_bytes);
-        base_launch_ms += std::max(0.0, req.speeds->gpu_launch_overhead_ms) * double(std::max(w.launch_count, 1));
+        g_total_hbm_bytes += std::max(0.0, w.weight_read_bytes) + std::max(0.0, w.kv_read_bytes) +
+                             std::max(0.0, w.act_bytes);
+        g_base_launch_ms += std::max(0.0, req.speeds->gpu_launch_overhead_ms) * double(std::max(w.launch_count, 1));
       }
-      const double visit_mult = (w_total > 0) ? std::max(1.0, double(w_step_sum) / double(w_total)) : 1.0;
-      const double gemm_flops_per_row = total_gemm_flops / double(r_hi);
-      const double attn_flops_per_row = total_attn_flops / double(r_hi);
-      const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
-      const double stage_rate = req.speeds->stage_bytes_per_ms;
-      const double dec_copy_rate =
-          std::max(req.speeds->decode_copy_bytes_per_ms > 0.0 ? req.speeds->decode_copy_bytes_per_ms : h2d_rate, 1.0);
-      const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
-
-      struct ScoredShape {
-        HandPlanShape shape;
-        bool vram_ok = true;
-        double score_ms = 0.0;
-      };
-      std::vector<ScoredShape> scored;
-      scored.reserve(cands.size());
-      for (const auto& sh : cands) {
-        const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
-        const int sub_r =
-            (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows : 0;
-        const int w_kern = sub_r > 0 ? sub_r : pass_r;
-        const int n_passes = (rows + pass_r - 1) / pass_r;
-
-        PrefillBudgets sb = req.state.budgets;
-        if (req.budget_for_shape) {
-          if (auto bq = req.budget_for_shape(sh)) sb = *bq;
-        }
-        const double v_budget = double(sb.device_bytes);
-
-        // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + workspace + row_result + KV).
-        const double ws_need = ws_base + ws_slope * double(w_kern);
-        const double act_need = act_base + act_slope * double(pass_r);
-        const double v_low = double(w_pair_max) + ws_need + act_need + double(kv_step_max);
-        const bool vram_ok = (sb.device_bytes == 0) || (v_low <= v_budget * 1.08);
-
-        // Eq 2: 3-timeline pipelined pass time with exact resident/streamed separation:
-        //   T_pass = f_res * T_comp + max(f_str * T_comp, T_io)
-        // Resident layers run at pure GPU speed and cannot hide I/O stalls on streamed layers, so single-pass lbl
-        // (n_passes=1, weights streamed once for all sub-chunks) naturally dominates multi-pass pbp when I/O-bound.
-        const double eff_flops = std::max(req.speeds->effective_flops_per_ms(w_kern), 1.0);
-        const double attn_rate =
-            (req.speeds->gpu_attn_flops_per_ms > 0.0) ? req.speeds->gpu_attn_flops_per_ms : eff_flops;
-        const double v_keep = (sb.device_bytes == 0) ? double(w_total) : std::max(0.0, v_budget - v_low);
-        const double f_res = (w_total > 0) ? std::clamp(v_keep / double(w_total), 0.0, 1.0) : 1.0;
-        const double f_str = 1.0 - f_res;
-        const double w_stream_unique = double(w_total) * f_str;
-        const double w_stream_pass = w_stream_unique * visit_mult;
-        const double w_stream_pg_pass = std::min(w_stream_unique, double(w_pageable)) * visit_mult;
-        const double t_h2d = w_stream_pass / h2d_rate;
-        const double t_stage = (stage_rate > 0.0) ? (w_stream_pg_pass / stage_rate) : 0.0;
-        const double t_io = std::max(t_h2d, t_stage);
-        double t_exec = 0.0;
-        for (int p = 0; p < n_passes; ++p) {
-          const int pr = std::min(pass_r, rows - p * pass_r);
-          const int pc = sub_r > 0 ? ((pr + sub_r - 1) / sub_r) : 1;
-          const double t_comp_flops =
-              (gemm_flops_per_row * double(pr)) / eff_flops + (attn_flops_per_row * double(pr)) / attn_rate;
-          const double t_comp_hbm = (total_hbm_bytes * (double(pr) / double(r_hi))) / hbm_rate;
-          const double t_comp = std::max(t_comp_flops, t_comp_hbm) + base_launch_ms * double(pc);
-          t_exec += f_res * t_comp + std::max(f_str * t_comp, t_io);
-        }
-
-        // Eq 3: Shared-phase-pool reload cost P -> R_home.
-        const double v_home = double(r_home.held_peak_bytes);
-        const double b_evict =
-            (sb.device_bytes == 0) ? 0.0 : std::min(v_home, std::max(0.0, v_low + v_home - v_budget));
-        const double t_home = b_evict / h2d_rate + std::min(b_evict, double(w_pageable)) / dec_copy_rate;
-
-        scored.push_back({sh, vram_ok, t_exec + t_home});
-      }
-      std::stable_sort(scored.begin(), scored.end(), [](const ScoredShape& a, const ScoredShape& b) {
-        if (a.vram_ok != b.vram_ok) return a.vram_ok;
-        return a.score_ms < b.score_ms;
-      });
-      ranked_cands.clear();
-      ranked_cands.reserve(scored.size());
-      for (const auto& sc : scored) ranked_cands.push_back(sc.shape);
-
-      // Verify Top-2..3 diverse candidates: #1 overall, #2 overall (if competitive), plus best complementary order.
-      top_verify_cands.push_back(scored[0].shape);
-      if (scored.size() > 1 && scored[1].vram_ok && scored[1].score_ms <= scored[0].score_ms * 1.15) {
-        top_verify_cands.push_back(scored[1].shape);
-      }
-      for (size_t i = 1; i < scored.size(); ++i) {
-        if (scored[i].vram_ok && scored[i].shape.order != scored[0].shape.order &&
-            scored[i].score_ms <= scored[0].score_ms * 1.35) {
-          bool dup = false;
-          for (const auto& tc : top_verify_cands) {
-            if (tc.order == scored[i].shape.order && tc.pass_rows == scored[i].shape.pass_rows &&
-                tc.sub_rows == scored[i].shape.sub_rows) {
-              dup = true;
-              break;
-            }
-          }
-          if (!dup) top_verify_cands.push_back(scored[i].shape);
-          break;
-        }
-      }
-      if (top_verify_cands.size() < 2 && scored.size() > 1) top_verify_cands.push_back(scored[1].shape);
+      g_visit_mult = (g_w_total > 0) ? std::max(1.0, double(w_step_sum) / double(g_w_total)) : 1.0;
+      g_gemm_flops_per_row = total_gemm_flops / double(g_r_hi);
+      g_attn_flops_per_row = total_attn_flops / double(g_r_hi);
+      have_geom = true;
     }
   }
+
+  auto rank_candidates = [&](const std::vector<HandPlanShape>& in_cands, std::vector<HandPlanShape>* ranked_out,
+                             std::vector<HandPlanShape>* top_out) {
+    *ranked_out = in_cands;
+    top_out->clear();
+    if (!have_geom || in_cands.size() <= 2) return;
+    const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
+    const double stage_rate = req.speeds->stage_bytes_per_ms;
+    const double dec_copy_rate =
+        std::max(req.speeds->decode_copy_bytes_per_ms > 0.0 ? req.speeds->decode_copy_bytes_per_ms : h2d_rate, 1.0);
+    const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
+
+    struct ScoredShape {
+      HandPlanShape shape;
+      bool vram_ok = true;
+      double score_ms = 0.0;
+    };
+    std::vector<ScoredShape> scored;
+    scored.reserve(in_cands.size());
+    for (const auto& sh : in_cands) {
+      const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
+      const int sub_r =
+          (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r) ? sh.sub_rows : 0;
+      const int w_kern = sub_r > 0 ? sub_r : pass_r;
+      const int n_passes = (rows + pass_r - 1) / pass_r;
+
+      PrefillBudgets sb = req.state.budgets;
+      if (req.budget_for_shape) {
+        if (auto bq = req.budget_for_shape(sh)) sb = *bq;
+      }
+      const double v_budget = double(sb.device_bytes);
+
+      // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + workspace + row_result + KV).
+      const double ws_need = g_ws_base + g_ws_slope * double(w_kern);
+      const double act_need = g_act_base + g_act_slope * double(pass_r);
+      const double v_low = double(g_w_pair_max) + ws_need + act_need + double(g_kv_step_max);
+      const bool vram_ok = (sb.device_bytes == 0) || (v_low <= v_budget * 1.08);
+
+      // Eq 2: 3-timeline pipelined pass time with exact resident/streamed separation:
+      //   T_pass = f_res * T_comp + max(f_str * T_comp, T_io)
+      const double eff_flops = std::max(req.speeds->effective_flops_per_ms(w_kern), 1.0);
+      const double attn_rate =
+          (req.speeds->gpu_attn_flops_per_ms > 0.0) ? req.speeds->gpu_attn_flops_per_ms : eff_flops;
+      const double v_keep = (sb.device_bytes == 0) ? double(g_w_total) : std::max(0.0, v_budget - v_low);
+      const double f_res = (g_w_total > 0) ? std::clamp(v_keep / double(g_w_total), 0.0, 1.0) : 1.0;
+      const double f_str = 1.0 - f_res;
+      const double w_stream_unique = double(g_w_total) * f_str;
+      const double w_stream_pass = w_stream_unique * g_visit_mult;
+      const double w_stream_pg_pass = std::min(w_stream_unique, double(g_w_pageable)) * g_visit_mult;
+      const double t_h2d = w_stream_pass / h2d_rate;
+      const double t_stage = (stage_rate > 0.0) ? (w_stream_pg_pass / stage_rate) : 0.0;
+      const double t_io = std::max(t_h2d, t_stage);
+      double t_exec = 0.0;
+      for (int p = 0; p < n_passes; ++p) {
+        const int pr = std::min(pass_r, rows - p * pass_r);
+        const int pc = sub_r > 0 ? ((pr + sub_r - 1) / sub_r) : 1;
+        const double t_comp_flops =
+            (g_gemm_flops_per_row * double(pr)) / eff_flops + (g_attn_flops_per_row * double(pr)) / attn_rate;
+        const double t_comp_hbm = (g_total_hbm_bytes * (double(pr) / double(g_r_hi))) / hbm_rate;
+        const double t_comp = std::max(t_comp_flops, t_comp_hbm) + g_base_launch_ms * double(pc);
+        t_exec += f_res * t_comp + std::max(f_str * t_comp, t_io);
+      }
+
+      // Eq 3: Shared-phase-pool reload cost P -> R_home.
+      const double v_home = double(r_home.held_peak_bytes);
+      const double b_evict =
+          (sb.device_bytes == 0) ? 0.0 : std::min(v_home, std::max(0.0, v_low + v_home - v_budget));
+      const double t_home = b_evict / h2d_rate + std::min(b_evict, double(g_w_pageable)) / dec_copy_rate;
+
+      scored.push_back({sh, vram_ok, t_exec + t_home});
+    }
+    std::stable_sort(scored.begin(), scored.end(), [](const ScoredShape& a, const ScoredShape& b) {
+      if (a.vram_ok != b.vram_ok) return a.vram_ok;
+      return a.score_ms < b.score_ms;
+    });
+    ranked_out->clear();
+    ranked_out->reserve(scored.size());
+    for (const auto& sc : scored) ranked_out->push_back(sc.shape);
+
+    // Verify Top-2..3 diverse candidates: #1 overall, #2 overall (if competitive), plus best complementary order.
+    top_out->push_back(scored[0].shape);
+    if (scored.size() > 1 && scored[1].vram_ok && scored[1].score_ms <= scored[0].score_ms * 1.15) {
+      top_out->push_back(scored[1].shape);
+    }
+    for (size_t i = 1; i < scored.size(); ++i) {
+      if (scored[i].vram_ok && scored[i].shape.order != scored[0].shape.order &&
+          scored[i].score_ms <= scored[0].score_ms * 1.35) {
+        bool dup = false;
+        for (const auto& tc : *top_out) {
+          if (tc.order == scored[i].shape.order && tc.pass_rows == scored[i].shape.pass_rows &&
+              tc.sub_rows == scored[i].shape.sub_rows) {
+            dup = true;
+            break;
+          }
+        }
+        if (!dup) top_out->push_back(scored[i].shape);
+        break;
+      }
+    }
+    if (top_out->size() < 2 && scored.size() > 1) top_out->push_back(scored[1].shape);
+  };
+
+  std::vector<HandPlanShape> ranked_cands;
+  std::vector<HandPlanShape> top_verify_cands;
+  rank_candidates(cands, &ranked_cands, &top_verify_cands);
 
   ResidencySolverInput sin;
   sin.shape.rows = rows;
@@ -1403,32 +1410,51 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     };
   }
 
+  std::vector<HandPlanShape> tried_shapes = sin.candidate_shapes;
+  auto was_tried = [&](const HandPlanShape& s) {
+    for (const auto& t : tried_shapes) {
+      if (t.rows == s.rows && t.order == s.order && t.sub_rows == s.sub_rows && t.pass_rows == s.pass_rows) return true;
+    }
+    return false;
+  };
   ResidencySolverResult solved = solve_prefill_residency(sin);
-  // If exact walk/StreamArena refused the Top-2 analytical picks (e.g. tight granule boundary), retry the remaining
-  // analytically ranked candidates before shrinking min_shape_rows.
-  if (!solved.ok && !top_verify_cands.empty() && ranked_cands.size() > top_verify_cands.size()) {
-    std::vector<HandPlanShape> rest;
-    for (const auto& rc : ranked_cands) {
-      bool tried = false;
-      for (const auto& tc : top_verify_cands) {
-        if (rc.rows == tc.rows && rc.order == tc.order && rc.sub_rows == tc.sub_rows &&
-            rc.pass_rows == tc.pass_rows) {
-          tried = true;
-          break;
-        }
-      }
-      if (!tried) rest.push_back(rc);
+  auto run_batch = [&](const std::vector<HandPlanShape>& batch) {
+    std::vector<HandPlanShape> fresh;
+    for (const auto& s : batch) {
+      if (!was_tried(s)) fresh.push_back(s);
     }
-    if (!rest.empty()) {
-      sin.candidate_shapes = std::move(rest);
-      solved = solve_prefill_residency(sin);
-    }
-  }
-  if (!solved.ok && req.candidate_shapes.empty() && min_sh > std::max(1, req.state.min_shape_rows)) {
-    const int fb_min = std::max(1, std::min(min_sh / 2, std::max(req.state.min_shape_rows, 2048)));
-    sin.min_shape_rows = fb_min;
-    sin.candidate_shapes = build_cands(fb_min);
+    if (fresh.empty()) return false;
+    tried_shapes.insert(tried_shapes.end(), fresh.begin(), fresh.end());
+    sin.candidate_shapes = std::move(fresh);
     solved = solve_prefill_residency(sin);
+    return solved.ok;
+  };
+  // If exact walk/StreamArena refused the Top-2..3 analytical picks (e.g. tight granule boundary), retry the remaining
+  // analytically ranked candidates before stepping min_shape_rows down.
+  if (!solved.ok && !top_verify_cands.empty() && ranked_cands.size() > top_verify_cands.size()) {
+    run_batch(ranked_cands);
+  }
+  // Step min_shape_rows down cleanly by 2x at a time (e.g. 8192 -> 4096 -> 2048) using the same analytical ranker
+  // and deduplicating against already-tried shapes instead of brute-forcing 20+ huge multi-thousand-step manifests.
+  const int hard_min = std::max(1, req.state.min_shape_rows);
+  int cur_min = min_sh;
+  while (!solved.ok && req.candidate_shapes.empty() && cur_min > hard_min) {
+    cur_min = std::max(hard_min, cur_min / 2);
+    sin.min_shape_rows = cur_min;
+    std::vector<HandPlanShape> fb_raw = build_cands(cur_min);
+    fb_raw.erase(std::remove_if(fb_raw.begin(), fb_raw.end(),
+                                [&](const HandPlanShape& sh) {
+                                  if (was_tried(sh)) return true;
+                                  const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+                                  return sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 &&
+                                         pr > sh.sub_rows * 8;
+                                }),
+                 fb_raw.end());
+    if (fb_raw.empty()) continue;
+    std::vector<HandPlanShape> fb_ranked, fb_top;
+    rank_candidates(fb_raw, &fb_ranked, &fb_top);
+    if (!fb_top.empty() && run_batch(fb_top)) break;
+    run_batch(fb_ranked);
   }
   if (!solved.ok) {
     if (stay_home_cand.ok) {
