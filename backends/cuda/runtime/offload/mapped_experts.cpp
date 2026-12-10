@@ -1039,10 +1039,10 @@ void ExpertAddressSpace::promote(Placement mode, double rows) {
         for (auto& [pair, h] : histograms_) publish_residency(pair, h);
       select_gather(warm_start_ && !observed_rows_);
       if (verbose_ && mode == Placement::ColdPrompt)
-        std::fprintf(stderr, "flyx-cuda: paged prompt adaptation swapped %zu bytes in %.3f ms (%.0f expected decode rows)\n",
-                     swapped, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started)
-                                  .count(),
-                     rows);
+        std::fprintf(stderr,
+                     "flyx-cuda: paged prompt adaptation in %.3f ms, %.3f MB of experts swapped (%zu bytes, %.0f expected decode rows)\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count(),
+                     double(swapped) / 1e6, swapped, rows);
     }
     return;
   }

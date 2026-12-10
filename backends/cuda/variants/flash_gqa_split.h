@@ -118,44 +118,41 @@ inline void prefill_linear_upper_envelope(std::vector<int> widths, int w_max, ui
   widths.erase(std::remove_if(widths.begin(), widths.end(), [&](int w) { return w < 1 || w > w_max; }), widths.end());
 
   const uint64_t pad = vmm_gran > 1 ? vmm_gran - 1 : 0;
-  // Upper-bound continuous curve u(w) = unaligned(w) + (vmm_gran - 1) >= aligned(w) everywhere.
-  auto upper_at = [&](int w) -> uint64_t {
-    const uint64_t u = unaligned_bytes_at(w) + pad;
-    const uint64_t a = aligned_bytes_at(w);
-    return u > a ? u : a;
-  };
-
+  // Upper-bound continuous curve u(w) = unaligned(w) + pad >= aligned(w) everywhere (where `vmm_gran`
+  // is the total granule rounding budget across the independent VMM slabs summed into `aligned`).
+  // Compute both slope `per_row` and `fixed` on the smooth upper curve (capped up to `aligned` if ever
+  // tighter) so VMM granule staircases cannot distort per-row slope or break monotonicity across models.
+  std::vector<uint64_t> raw(widths.size());
   std::vector<uint64_t> vals(widths.size());
-  for (size_t i = 0; i < widths.size(); ++i) vals[i] = upper_at(widths[i]);
+  for (size_t i = 0; i < widths.size(); ++i) {
+    const uint64_t r = unaligned_bytes_at(widths[i]);
+    const uint64_t a = aligned_bytes_at(widths[i]);
+    raw[i] = r;
+    const uint64_t u = r + pad;
+    vals[i] = u > a ? u : a;
+  }
 
-  const uint64_t y_max = vals.back();
-  // per_row must be the real per-row slope, not a granule plateau between neighbouring widths: over a span of
-  // dw rows the aligned curve can sit flat for dw up to ~granule/slope rows, faking a slope near zero (with a
-  // dense every-width sweep the pair 16383/16384 collapsed per_row to 193,536 B/row and fixed absorbed ~2.9 GB).
-  // Restrict slope candidates to pairs at least min_span rows from w_max, where the plateau error is at most
-  // granule/min_span bytes per row (2 KiB/row at min_span 1024 against slopes of ~10^5 B/row), and round each
-  // candidate up so the chord still reaches y_max. The dense sweep below then raises fixed only by the actual
-  // bulge of the aligned curve above that line (about one granule per buffer, a few MB).
+  const uint64_t r_max = raw.back();
   const int min_span = std::min(w_max, std::max(1, std::min(1024, w_max / 2)));
   uint64_t per_row = UINT64_MAX;
   for (size_t i = 0; i + 1 < widths.size(); ++i) {
     const uint64_t dw = uint64_t(w_max - widths[i]);
     if (dw < uint64_t(min_span)) continue;
-    if (y_max <= vals[i]) {
+    if (r_max <= raw[i]) {
       per_row = 0;
       break;
     }
-    const uint64_t slope = (y_max - vals[i] + dw - 1) / dw;
+    const uint64_t slope = (r_max - raw[i] + dw - 1) / dw;
     if (slope < per_row) per_row = slope;
   }
   if (per_row == UINT64_MAX) {  // narrower than min_span: fall back to every pair
     for (size_t i = 0; i + 1 < widths.size(); ++i) {
       const uint64_t dw = uint64_t(w_max - widths[i]);
-      if (y_max <= vals[i]) {
+      if (r_max <= raw[i]) {
         per_row = 0;
         break;
       }
-      const uint64_t slope = (y_max - vals[i] + dw - 1) / dw;
+      const uint64_t slope = (r_max - raw[i] + dw - 1) / dw;
       if (slope < per_row) per_row = slope;
     }
   }

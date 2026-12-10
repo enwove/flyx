@@ -1653,10 +1653,15 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
   }
   for (int w : {FLYX_MAX_ROWS, FLYX_MAX_ROWS + 1, 256, 512, 1024, 2048, 4096}) widths.push_back(w);
   const size_t gran = vmm_granularity();
+  // Prefill buffers span two independently VMM-granule-rounded slabs: persistent carried buffers
+  // (`prefill_slab`) and on-demand paged transient workspace (`PagedRuntime`), so rounding adds up to 2 granules.
   prefill_linear_upper_envelope(
-      std::move(widths), w_max, uint64_t(gran),
+      std::move(widths), w_max, uint64_t(gran) * 2u,
       [&](int w) -> uint64_t {
-        return uint64_t(prefill_set_bytes(m, w, 0) + m->qsa_stage_cap_bytes + prefill_inputs_bytes(m, w));
+        const LayerMajor lm = prefill_layout(m, w, 0, m->layer_major);
+        const size_t raw_set =
+            size_add(prefill_carried_bytes(m, w, lm, nullptr), prefill_max_workspace_bytes(m, w, 0));
+        return uint64_t(raw_set + m->qsa_stage_cap_bytes + prefill_inputs_bytes(m, w));
       },
       [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
