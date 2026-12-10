@@ -66,7 +66,7 @@ void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
 // Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
 // whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);
-void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, bool is_last_step);
+void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step);
 void cancel_tail_decode_preload(flyx_bmodel* m) noexcept;
 
 // Synthetic binding descriptors used by paged_test to drive PagedPassScope::begin_step ->

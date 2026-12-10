@@ -3642,7 +3642,9 @@ void test_stream_arena_rebind_row_pointers_and_restore() {
     EXPECT(h2_repull_ptr != h2_write_ptr);  // blocker occupied [0, 4x) at step 3, relocating h2's re-pull
     EXPECT(reinterpret_cast<uint8_t*>(h2_repull_ptr) >= arena_lo &&
            reinterpret_cast<uint8_t*>(h2_repull_ptr) < arena_hi);
-    EXPECT(read_u32(h2_write_ptr) == 0x77777777u);  // old arena slot was overwritten by blocker H2D pull
+    // Write-back anti-overlap places h2's step-2 slot disjoint from step-3 blocker when arena slack allows;
+    // verify blocker itself landed intact in the arena while h2 relocated to a distinct offset.
+    EXPECT(read_u32(reinterpret_cast<const float*>(rt.objects().current_device_ptr(tid_of(blocker)))) == 0x77777777u);
     EXPECT(read_u32(pr->res_ptrs.ptr[0]) == 0x50000000u);
     EXPECT(pr->res_ptrs.ptr[1] == h1_fixed && read_u32(pr->res_ptrs.ptr[1]) == 0x51000000u);
     EXPECT(read_u32(h2_repull_ptr) == 0x52000000u);  // intact after spill + re-pull!
@@ -4342,6 +4344,75 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
   EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
 }
 
+// ABI 107 (phase 4): decode-layout prewarm & resident-hold seed prewarms dev_pool_ to decode's granule peak and
+// populates last_decode_resident_holds_ WITHOUT mapping any decode objects or disturbing an active plan.
+void test_phase4_decode_seed_prewarms_without_mapping() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+
+  using namespace flyx::interfaces;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, int idx, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {OwnerKind::layer, idx};
+    o.bytes = bytes;
+    return m.add_object(o);
+  };
+  const int w0 = add("L0_w", ObjectKind::dense_weights, 0, 2 * g);
+  const int w1 = add("L1_w", ObjectKind::dense_weights, 1, 2 * g);
+  const int w2 = add("L2_w", ObjectKind::dense_weights, 2, 2 * g);
+  for (int L = 0; L < 3; ++L) {
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.visit = L;
+    s.physical_layer = L;
+    s.uses.push_back({L == 0 ? w0 : (L == 1 ? w1 : w2), 0, 2 * g, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(s);
+  }
+  m.visits = 3;
+
+  // 1. Phase-2 VA reservation (0 mapped, 0 created).
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  ManifestRequest req_load;
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = 16;
+  req_load.pass_rows = 16;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+  EXPECT(rt.device_pool().created_bytes() == 0);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+  EXPECT(rt.last_decode_resident_holds().empty());
+
+  // 2. Phase-4 decode seed: all 3 weights resident (6g). Must prewarm dev_pool_ to 6g and populate
+  //    last_decode_resident_holds_ (3 weights) while mapping 0 device bytes and leaving plan_phase == 2.
+  flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
+  wp_dec.keep[size_t(w0)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w1)] = flyx::plan::Keep::resident;
+  wp_dec.keep[size_t(w2)] = flyx::plan::Keep::resident;
+  const auto wr_dec = flyx::plan::walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  flyx_resource_plan seed_plan = *flat_dec.c_plan();
+  seed_plan.phase = 4u;
+  rt.reset_load_vmm_stats();
+  rt.load_plan(&seed_plan);
+  EXPECT(rt.device_pool().created_bytes() == 6 * g);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 0);
+  EXPECT(rt.resident_pieces().empty());
+  EXPECT(rt.last_decode_resident_holds().size() == 3);
+  EXPECT(rt.plan_phase() == 2u);
+  EXPECT(rt.load_vmm_stats().map_calls == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -4411,6 +4482,7 @@ int main() {
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
   run("test_persistent_stage_ring_and_tail_decode_preload", test_persistent_stage_ring_and_tail_decode_preload);
+  run("test_phase4_decode_seed_prewarms_without_mapping", test_phase4_decode_seed_prewarms_without_mapping);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

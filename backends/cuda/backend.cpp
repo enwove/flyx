@@ -2313,11 +2313,20 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kActivePagedClasses, std::move(on_dev),
                                              std::move(on_host), /*register_audit=*/true));
     }
+    if (plan->phase == 4u) {
+      m->paged->load_plan(plan, false);
+      if (plan->out_active_classes_mask) {
+        *plan->out_active_classes_mask = m->paged->active_classes_mask();
+      }
+      return 0;
+    }
+    const auto pub_t0 = std::chrono::steady_clock::now();
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
     // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
     if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
       drain_model_weight_streams(m);
     }
+    const auto pub_t1 = std::chrono::steady_clock::now();
     bool preserve_resident_kv = false;
     {
       std::lock_guard<std::mutex> slock(m->active_seqs_mu);
@@ -2330,10 +2339,14 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (plan->phase != 2u && plan->phase != 3u && m->paged->has_plan()) {
       paged::migrate_paged_weights_if_needed(m);
     }
+    const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
     m->paged->load_plan(plan, preserve_resident_kv);
+    const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
+    const auto pub_t2 = std::chrono::steady_clock::now();
     if (plan->phase != 3u) {
       paged::bind_active_class_objects(m);
     }
+    const auto pub_t3 = std::chrono::steady_clock::now();
     if (plan->out_active_classes_mask) {
       *plan->out_active_classes_mask = m->paged->active_classes_mask();
     }
@@ -2341,6 +2354,23 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     // have full VRAM room while resident weight pins stay untouched.
     if (plan->phase == 1u && m->paged) {
       m->paged->device_pool().trim(0);
+    }
+    const auto pub_t4 = std::chrono::steady_clock::now();
+    if (m->verbose && (plan->phase == 0u || plan->phase == 1u)) {
+      const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+      const uint64_t map_g = vmm_after.map_granules - vmm_before.map_granules;
+      const uint64_t unmap_g = vmm_after.unmap_granules - vmm_before.unmap_granules;
+      const uint64_t acc_g = vmm_after.access_granules - vmm_before.access_granules;
+      const double map_ms = vmm_after.map_ms - vmm_before.map_ms;
+      const double unmap_ms = vmm_after.unmap_ms - vmm_before.unmap_ms;
+      const double acc_ms = vmm_after.access_ms - vmm_before.access_ms;
+      const double create_ms = vmm_after.create_ms - vmm_before.create_ms;
+      std::fprintf(stderr,
+                   "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
+                   "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f] bind=%.2f trim=%.2f)\n",
+                   plan->phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
+                   (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
+                   (unsigned long long)acc_g, acc_ms, create_ms, ms(pub_t2, pub_t3), ms(pub_t3, pub_t4));
     }
     return 0;
   } catch (const std::exception& e) {

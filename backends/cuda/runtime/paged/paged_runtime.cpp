@@ -292,6 +292,42 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     *plan->out_active_classes_mask = active_classes_mask_;
   }
 
+  // Phase 4 (ABI 107): decode-layout prewarm & resident-hold seed at load (no device mapping or active-plan mutation).
+  // Records decode's resident weight objects for tail-of-pass preloading on request 0 and prewarms dev_pool_ to
+  // decode's granule-rounded peak so request 0 never pays cuMemCreate or misses tail preload.
+  if (plan->phase == 4u) {
+    const size_t gran = dev_pool_.granule();
+    auto is_active_tid = [&](int tid) {
+      return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
+    };
+    std::vector<StepPiece> decode_weights;
+    size_t decode_dev_bytes = 0;
+    for (uint32_t i = 0; i < plan->n_objects; ++i) {
+      const flyx_res_object& fo = plan->objects[i];
+      if (fo.resident == 0 || fo.bytes == 0) continue;
+      const uint64_t key = fo.key ? fo.key : fallback_key(fo);
+      const auto it = key_to_id_.find(key);
+      if (it == key_to_id_.end()) continue;
+      const int tid = it->second;
+      if (!is_active_tid(tid)) continue;
+      decode_dev_bytes += vmm::round_up(size_t(fo.bytes), gran);
+      const auto k = table_.get(tid).kind;
+      if (k == ObjectClass::dense_weights || k == ObjectClass::expert_group ||
+          k == ObjectClass::embed_weights || k == ObjectClass::head_weights) {
+        decode_weights.push_back({tid, 0, size_t(fo.bytes), 0});
+      }
+    }
+    last_decode_resident_holds_ = std::move(decode_weights);
+    if (active_classes_mask_ != 0 && decode_dev_bytes > dev_pool_.created_bytes()) {
+      const size_t dev_cap = dev_pool_.cap_bytes();
+      const size_t target = (dev_cap < std::numeric_limits<size_t>::max())
+                                ? std::min(decode_dev_bytes, dev_cap)
+                                : decode_dev_bytes;
+      if (target > dev_pool_.created_bytes()) dev_pool_.prewarm(target);
+    }
+    return;
+  }
+
   // Phase 1: validate every object and step header BEFORE mutating ObjectTable or active lists.
   const bool is_load_va_phase = (plan->phase == 2u || plan->phase == 3u);
   const size_t gran = dev_pool_.granule();
@@ -871,7 +907,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       }
       if (plan->phase == 1u && needed_arena_bytes == 0 && prev_arena_mapped > 0) {
         // Release the prefill streaming arena at decode publish so decode-resident weights reuse its handles.
-        table_.unmap_stream_arena_tail(0);
+        table_.unmap_stream_arena_tail(0, &load_vmm_stats_);
       } else if (simulate_pools && needed_arena_bytes > 0) {
         table_.ensure_stream_arena(needed_arena_bytes, &load_vmm_stats_);
       }

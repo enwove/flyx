@@ -229,7 +229,7 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   return any;
 }
 
-void bind_paged_kv(const flyx_bmodel* m) {
+void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
   if (!m || !m->paged) return;
   PagedRuntime& rt = *m->paged;
   // Nothing of this class pinned (load/prefill publishes): the executor's lists own the mapping then.
@@ -240,8 +240,12 @@ void bind_paged_kv(const flyx_bmodel* m) {
   }
   if (!any) return;
 
-  cudaStream_t stream = nullptr;
-  CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+  cudaStream_t stream = rt.executor().copy_stream();
+  bool owns_stream = false;
+  if (!stream) {
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    owns_stream = true;
+  }
   uint64_t copied = 0;
   const auto t0 = std::chrono::steady_clock::now();
   try {
@@ -262,13 +266,17 @@ void bind_paged_kv(const flyx_bmodel* m) {
         copied += hi - lo;
       }
     }
-    CK(cudaStreamSynchronize(stream));
+    if (async_stream && !owns_stream) {
+      *async_stream = copied > 0 ? stream : nullptr;
+    } else {
+      CK(cudaStreamSynchronize(stream));
+    }
   } catch (...) {
-    CK(cudaStreamDestroy(stream));
+    if (owns_stream) (void)cudaStreamDestroy(stream);
     throw;
   }
-  CK(cudaStreamDestroy(stream));
-  if (m->verbose && copied > 0) {
+  if (owns_stream) CK(cudaStreamDestroy(stream));
+  if (m->verbose && copied > 0 && !(async_stream && !owns_stream)) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "flyx-cuda: paged decode reload: %.1f MiB host-valid K/V and ShortConv copied in %.3f ms\n",
                  double(copied) / double(1 << 20), ms);

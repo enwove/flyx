@@ -65,7 +65,8 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
 // Called after every load_plan (class_bindings.h). A decode plan (phase 1) pins the visit K/V planes
 // and ShortConv windows resident whole; this fills the pinned ranges from the host ranges the prefill
 // write-backs committed, so the rounds read the prompt's K/V. No-op when nothing of this class is
-// pinned (load and prefill publishes).
-void bind_paged_kv(const flyx_bmodel* m);
+// pinned (load and prefill publishes). When async_stream is non-null, enqueues on *async_stream without
+// synchronizing so the caller can overlap it with bind_paged_weights and synchronize afterward.
+void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream = nullptr);
 
 }  // namespace flyx::cuda::paged

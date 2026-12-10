@@ -1074,7 +1074,7 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
   stream_arena_granules_ = std::move(all_handles);
 }
 
-void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept {
+void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats) noexcept {
   const size_t gran = device_pool_.granule();
   const size_t keep = vmm::round_up(keep_mapped_bytes, gran);
   if (!stream_arena_va_ || keep >= stream_arena_mapped_bytes_) return;
@@ -1082,9 +1082,15 @@ void ObjectTable::unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept {
   const size_t cur_g = stream_arena_mapped_bytes_ / gran;
   const size_t drop_g = cur_g - keep_g;
   const auto& api = vmm::driver();
+  const auto t0 = vmm::Clock::now();
   if (api.unmap(stream_arena_va_ + keep_g * gran, drop_g * gran) != 0) {
     // Do not return handles to device_pool_ if cuMemUnmap failed while they are still mapped.
     return;
+  }
+  if (stats) {
+    stats->unmap_calls += 1;
+    stats->unmap_granules += drop_g;
+    stats->unmap_ms += vmm::elapsed_ms(t0);
   }
   std::vector<uint64_t> ret;
   ret.reserve(drop_g);

@@ -221,8 +221,8 @@ class ObjectTable {
   // during a pass.
   void reserve_stream_arena_va(size_t va_bytes);
   void ensure_stream_arena(size_t target_bytes, VmmStats* stats = nullptr);
-  // Rollback helper used only if a later pin fails inside the same load_plan call (M-7 atomicity).
-  void unmap_stream_arena_tail(size_t keep_mapped_bytes) noexcept;
+  // Rollback helper used only if a later pin fails inside the same load_plan call (M-7 atomicity) or at decode publish.
+  void unmap_stream_arena_tail(size_t keep_mapped_bytes, VmmStats* stats = nullptr) noexcept;
 
   uint8_t* stream_arena_ptr() const { return reinterpret_cast<uint8_t*>(stream_arena_va_); }
   size_t stream_arena_va_bytes() const { return stream_arena_va_bytes_; }

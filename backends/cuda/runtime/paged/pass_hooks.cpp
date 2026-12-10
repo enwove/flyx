@@ -274,6 +274,13 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
 void PagedPassScope::issue_next_pull() {
   if (!active_ || !plan_active_ || active_step_ < 0 || !m_ || !m_->paged) return;
   m_->paged->executor().issue_next_pull();
+  // Advance tail-of-pass decode preload here — after this step's compute kernels are already queued on st_ —
+  // so cuMemMap/cuMemSetAccess overlaps with GPU compute rather than stalling an empty compute stream at step exit.
+  if (pending_tail_step_ >= 0 && has_paged_weights(m_)) {
+    const size_t done_idx = size_t(pending_tail_step_);
+    pending_tail_step_ = -1;
+    advance_tail_decode_preload(m_, done_idx, active_lists_.steps.size(), /*is_last_step=*/false);
+  }
 }
 
 void PagedPassScope::end_step() {
@@ -282,7 +289,12 @@ void PagedPassScope::end_step() {
   active_step_ = -1;
   m_->paged->executor().end_step(idx);
   if (has_paged_weights(m_)) {
-    advance_tail_decode_preload(m_, idx, idx + 1 == active_lists_.steps.size());
+    if (idx + 1 == active_lists_.steps.size()) {
+      pending_tail_step_ = -1;
+      advance_tail_decode_preload(m_, idx, active_lists_.steps.size(), /*is_last_step=*/true);
+    } else {
+      pending_tail_step_ = int(idx);
+    }
   }
 }
 
