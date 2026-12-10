@@ -70,8 +70,23 @@ blocks_round_wide = 32
 # timed with `cuda_bench relround POSITION 12 100 L1C4,L1C5,L1C8 all KV 8` (8 sequences; beside the table's count 4, 5
 # and 8 blocks) against the same with `FLYX_BENCH_TUNING=rtxpro6000ws` (this table without the two keys: the rule of a
 # round of 16 rows), us a visit of a sliding-window layer and of a global layer at 24, 32, 40 and 48 rows, positions
-# 500, 2000, 8000 and 37000, binary16 and FP8 K/V.  A table's own values, which no table inherits: the Workstation
-# Edition's says none.
+# 500, 2000, 8000 and 37000, binary16 and FP8 K/V.  The keys against the rule of 16 rows at 24 / 32 / 40 / 48 rows,
+# driver 620.70.06, 600 W, the card at 41 to 72 C and 2,212 to 2,422 MHz, the two by turns, the mean of two runs (a
+# cell's two within 0.5%).  A sliding-window layer, binary16 K/V: position 500 36.4 / 43.9 / 53.5 / 68.3 against 38.7 /
+# 51.0 / 62.5 / 74.8; 2000 60.5 / 73.3 / 88.0 / 113.1 against 60.4 / 76.1 / 93.4 / 126.9 (8000 and 37000 within 0.5 us
+# of it); FP8 K/V: 500 38.8 / 47.2 / 56.7 / 72.4 against 41.4 / 54.4 / 66.3 / 80.1; 2000 64.0 / 78.5 / 93.9 / 120.9
+# against 64.0 / 81.2 / 100.1 / 136.3 (8000 and 37000 within 0.5 us of it).  A global layer, binary16 K/V: 500 34.5 /
+# 41.7 / 50.8 / 66.0 against 37.2 / 48.7 / 60.4 / 72.7; 2000 91.8 / 110.6 / 141.5 / 175.2 against 91.6 / 110.3 / 141.1 /
+# 200.3; 8000 269.9 / 330.4 / 410.7 / 504.8 against 270.9 / 338.4 / 411.3 / 493.1; 37000 1,073.4 / 1,299.5 / 1,625.3 /
+# 1,982.5 against 985.1 / 1,245.1 / 1,534.6 / 1,830.3; FP8 K/V: 500 36.7 / 44.6 / 53.6 / 69.4 against 39.5 / 51.7 / 64.0
+# / 77.2; 2000 96.0 / 117.9 / 145.0 / 185.4 against 95.7 / 117.6 / 152.2 / 211.7; 8000 277.0 / 344.5 / 410.2 / 518.8
+# against 259.9 / 338.9 / 416.2 / 503.3; 37000 1,102.9 / 1,388.8 / 1,687.2 / 2,120.2 against 989.0 / 1,329.7 / 1,646.4 /
+# 1,972.2.  A row of short splits takes as long with the keys (within 0.3%) or less, to 16% less; a long row
+# (kRelRoundLongTiles: a global layer's from position 6,128) has a block a split by the rule of 16 rows, and its visits
+# with the keys are from 2.4% shorter to 6.6% longer at position 8000 and 2.5 to 11.5% longer at 37000.  Over
+# Inkling-2-Mini's 40 sliding-window and 8 global visits a round the keys' attention is 6 to 15% shorter at position
+# 500, from 12% shorter to 3% longer at 2000 and 8000, and 0.4 to 8.8% longer at 37000.  A table's own values, which no
+# table inherits: the Workstation Edition's says none.
 rel_round_wide_waves = 3
 rel_round_wide_least = 4
 # The outputs a block of loop_control's gate kernel takes (kernels/inkling2.cu: loop_gate_outs), by a launch's rows
