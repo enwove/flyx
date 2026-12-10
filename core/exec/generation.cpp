@@ -510,8 +510,7 @@ bool Generation::prefill(bool wait) {
                                      std::max(0.0, os::now_ms() - unified_prefill_pass_t0_));
       unified_prefill_timing_pending_ = false;
     }
-    const flyx_seq_limits lim = e_->pass_limits(*s_);
-    if (!unified_prepare_prefill_pass(align, lim, &end, &crossed, &unified_handle)) return false;
+    if (!unified_prepare_prefill_pass(align, &end, &crossed, &unified_handle)) return false;
   } else if (use_request_prefill_plan) {
     const flyx_seq_limits lim = e_->pass_limits(*s_);
     if (!step4_prefill_picked_) {
@@ -1977,10 +1976,18 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   return true;
 }
 
-bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& lim, int* end_out, int* crossed_out,
-                                              flyx_plan** handle_out) {
+bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
   const int remaining = std::max(1, n_ - pos_);
   const int next_cut = cut_ < cuts_.size() ? cuts_[cut_] : n_;
+  bool has_lim = false;
+  flyx_seq_limits lim{};
+  auto get_limits = [&]() -> const flyx_seq_limits& {
+    if (!has_lim) {
+      lim = e_->pass_limits(*s_);
+      has_lim = true;
+    }
+    return lim;
+  };
 
   auto build_wide_work = [&](int rows) { return e_->make_unified_work_batch(rows, pos_, false); };
 
@@ -2008,8 +2015,15 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
                                  ? prep.plan.shape.pass_rows
                                  : remaining;
     const int explicit_chunk = e_->options().prefill_chunk;
-    int capped_pass = std::max(1, std::min(planned_pass, lim.max_rows > 0 ? lim.max_rows : planned_pass));
+    const int base_cap = e_->prefill_base() > 0 ? e_->prefill_base() : explicit_chunk;
+    int capped_pass = std::max(1, planned_pass);
     if (explicit_chunk > 0) capped_pass = std::min(capped_pass, explicit_chunk);
+    // Only query seq_limits.max_rows when widening past the session's already-admitted base chunk
+    // (ABI 75: normal passes within base_cap use the session's pass_cap without polling seq_limits).
+    if (base_cap > 0 && capped_pass > base_cap) {
+      const int max_r = get_limits().max_rows;
+      if (max_r > 0) capped_pass = std::max(base_cap, std::min(capped_pass, max_r));
+    }
 
     // Materialize exact pass widths respecting checkpoint cuts, explicit prefill_chunk, and backend alignment.
     unified_prefill_passes_.clear();
@@ -2023,7 +2037,7 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
         const int c = cuts_[cidx];
         const bool alone = cidx + 1 >= cuts_.size() || cuts_[cidx + 1] >= step_end;
         const bool kept = align > 1 && (c == step_end / align * align || (api_->prefill_snapshot && alone));
-        if (!(kept && step_end - c <= lim.max_snap_lag)) step_end = c;
+        if (!(kept && step_end - c <= get_limits().max_snap_lag)) step_end = c;
       }
       if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && cur >= fresh_.cut) {
         if (const int rows = Session::first_long_pass(n_ - cur, capped_pass)) {
@@ -2143,7 +2157,7 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
   if (next_cut < end) {
     const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
     const bool kept = align > 1 && (next_cut == end / align * align || (api_->prefill_snapshot && alone));
-    if (kept && end - next_cut <= lim.max_snap_lag) crossed = next_cut;
+    if (kept && end - next_cut <= get_limits().max_snap_lag) crossed = next_cut;
   }
   *end_out = end;
   *crossed_out = crossed;

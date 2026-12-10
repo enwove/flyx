@@ -412,8 +412,7 @@ class Generation {
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
   bool unified_ensure_decode_home(std::string* err);
-  bool unified_prepare_prefill_pass(int align, const flyx_seq_limits& lim, int* end_out, int* crossed_out,
-                                    flyx_plan** handle_out);
+  bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   bool step4_prefill_moved_ = false;
