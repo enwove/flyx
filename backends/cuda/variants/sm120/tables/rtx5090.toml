@@ -81,9 +81,10 @@ rel_round_wide_least = 5
 # rows at 131,072 8.044 -> 9.549).  So with 2^20 a short pass deep in a context (a turn of some hundred tokens after a
 # long one) pays those percent of its global visits, and 2^27, the smallest power of two from which no measured pass
 # loses, gives up the passes of 1,024 rows and more below it, which a document's prefill is made of.  The two counts
-# are told apart end to end by the prompt processing of documents (`flyx bench MODEL [--no-spec] --prompts DOCUMENTS
-# --backend cuda --no-vision --ctx max --temperature 0 -n 128`, a build of each count taking turns, or `--backend-opt
-# attn_far_pairs=134217728`; the same answers in every run).
+# are told apart end to end by the prompt processing of documents of 3.6K to 5.1K, of 28K to 47K and of 113K to 167K
+# tokens, four of a size after a warm-up (`flyx bench MODEL [--no-spec] --prompts DOCUMENTS --backend cuda --no-vision
+# --ctx max --temperature 0 -n 128`, a build of each count taking turns, or `--backend-opt attn_far_pairs=134217728`;
+# the same answers in every run).
 attn_far_pairs = 1048576
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a head
