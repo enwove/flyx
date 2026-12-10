@@ -850,7 +850,7 @@ void mtp_context(const Pass& ps, const MtpBlock& b, bool fused) {
       embed_scatter(rv.b.h, nullptr, H, ps.embeds, ps.embed_rows, ps.n_embeds, st);
     }
     const bf16* mtp_table = (E.blk.data || ps.n_embeds > 0) ? nullptr : E.table;
-    const int cap = ps.round ? m->wide_rows : ps.p->max_rows;
+    const int cap = ps.round ? m->wide_rows : std::max(R, C);
     const int chunk = std::max(1, cap / C);
     for (int r0 = 0; r0 < R; r0 += chunk) {
       const int cnt = std::min(chunk, R - r0);

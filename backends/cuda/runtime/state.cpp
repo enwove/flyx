@@ -413,6 +413,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->tokens = static_cast<int*>(alloc(across_layers(sizeof(int))));
     b->choice = static_cast<int*>(alloc(size_t(R) * sizeof(int)));
     if (!paged_rows) b->x = carry_floats(H);
+    if (n.ple_heads) {
+      b->ple_ids = static_cast<int*>(alloc(across_layers(size_t(n.ple_heads) * sizeof(int))));
+    }
     if (n.hc_streams) {
       b->hc_wide = f(size_t(R) * n.hc_streams * H);
       b->hc_norm = f(size_t(R) * n.hc_streams * H);
@@ -628,6 +631,7 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   if (b.x) v.x = b.x + j * R * H;
   if (b.feats) v.feats = b.feats + j * R * size_t(n.feats);
   if (b.pli) v.pli = b.pli + j * R * size_t(n.per_layer);
+  if (b.ple_ids) v.ple_ids = b.ple_ids + j * R * size_t(n.ple_heads);
   if (b.loop_msg) v.loop_msg = b.loop_msg + j * size_t(4) * R * H;
   return v;
 }
@@ -1011,11 +1015,9 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
   carve_scratch_k(scratch_rows, n.k_max);
   if (n.ple_heads) {
-    int* pids = static_cast<int*>(take(size_t(R) * size_t(n.ple_heads) * sizeof(int)));
     float* pemb = f(size_t(R) * size_t(n.ple_embed));
     float* pin = f(size_t(R) * size_t(n.ple_input));
     if (b) {
-      b->ple_ids = pids;
       b->ple_embed = pemb;
       b->ple_input = pin;
     }
