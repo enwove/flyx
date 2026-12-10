@@ -82,6 +82,9 @@ struct Args {
   std::string out_file;       // solve-plan --out FILE
   int solve_rows = 32768;     // solve-plan --rows N
   int solve_max_sub_rows = 16384; // solve-plan --max-sub-rows N
+  int solve_pass_rows = 0;    // solve-plan --solve-pass-rows N (optional single-shape filter)
+  int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
+  std::string solve_order;    // solve-plan --solve-order lbl|pbp
   std::string solve_plan_name; // solve-plan --plan-name NAME
   apps::ShapeFlags shape;   // bench --shape-*: the 2D shape a request is forced to (apps/flyx-cli/shape_flags.h)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
@@ -213,7 +216,17 @@ Args parse(int argc, char** argv) {
     else if (a.cmd == "solve-plan" && s == "--rows") a.solve_rows = apps::whole_flag("--rows", next(), 1, INT_MAX);
     else if (a.cmd == "solve-plan" && s == "--max-sub-rows")
       a.solve_max_sub_rows = apps::whole_flag("--max-sub-rows", next(), 0, INT_MAX);
-    else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
+    else if (a.cmd == "solve-plan" && s == "--solve-pass-rows")
+      a.solve_pass_rows = apps::whole_flag("--solve-pass-rows", next(), 1, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--solve-sub-rows")
+      a.solve_sub_rows = apps::whole_flag("--solve-sub-rows", next(), 0, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--solve-order") {
+      a.solve_order = next();
+      if (a.solve_order != "lbl" && a.solve_order != "layer_by_layer" && a.solve_order != "pbp" &&
+          a.solve_order != "pass_by_pass") {
+        bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
+      }
+    } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
     else if (apps::shape_flag(s, next, &a.shape)) {
       if (a.cmd != "bench") bad_usage(s + " applies to bench");
     } else if (apps::engine_flag(s, next, &a.engine)) {
@@ -1142,11 +1155,48 @@ int cmd_solve_plan(const Args& a) {
   std::fprintf(stderr, "runtime prefill budgets: device %.1f MiB, pinned %.1f MiB, ram %.1f MiB\n",
                double(b.device_bytes) / double(1ull << 20), double(b.pinned_bytes) / double(1ull << 20),
                double(b.ram_bytes) / double(1ull << 20));
+  std::vector<plan::HandPlanShape> forced_cands;
+  if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
+    plan::HandPlanShape sh;
+    sh.rows = a.solve_rows;
+    const int pr = a.solve_pass_rows > 0 ? a.solve_pass_rows : a.solve_rows;
+    sh.pass_rows = (pr < a.solve_rows) ? pr : 0;
+    const bool is_lbl = a.solve_order == "lbl" || a.solve_order == "layer_by_layer" ||
+                        (a.solve_order.empty() && a.solve_sub_rows > 0 && a.solve_sub_rows < pr);
+    sh.order = is_lbl ? interfaces::ManifestOrder::layer_by_layer : interfaces::ManifestOrder::pass_by_pass;
+    sh.sub_rows = is_lbl ? (a.solve_sub_rows > 0 ? a.solve_sub_rows : pr) : 0;
+    forced_cands.push_back(sh);
+  }
   plan::ResidencySolverResult solved;
   if (!e->solve_prefill_plan(a.solve_rows, load_args.engine.max_ctx, a.solve_max_sub_rows, a.solve_plan_name,
-                              &solved, &err)) {
+                              &solved, &err, 0.0, forced_cands)) {
     std::fprintf(stderr, "error: solve_prefill_plan: %s\n", err.c_str());
     return 1;
+  }
+  if (!solved.evaluated_shapes.empty()) {
+    std::fprintf(stderr, "solve candidate shapes (%zu):\n", solved.evaluated_shapes.size());
+    for (const auto& cs : solved.evaluated_shapes) {
+      const int c_pr = cs.shape.pass_rows > 0 ? cs.shape.pass_rows : cs.shape.rows;
+      const char* c_ord = cs.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp";
+      if (cs.feasible) {
+        const uint64_t total_weights = 0;  // printed per-category below
+        (void)total_weights;
+        std::fprintf(
+            stderr,
+            "  cand pass_rows=%d order=%s sub_rows=%d pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f "
+            "vmm=%.1f dec_cb=%.1f kv_rel=%.1f tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f "
+            "h2d=%.1f d2h=%.1f stg=%.1f MiB | FEASIBLE\n",
+            c_pr, c_ord, cs.shape.sub_rows, cs.pull_ahead, cs.stage_ahead, cs.total_ms, cs.pass_ms, cs.compute_ms,
+            cs.exposed_transfer_ms, cs.vmm_pass_ms, cs.decode_copy_back_ms, cs.kv_reload_ms, cs.transition_vmm_ms,
+            double(cs.held_vram_bytes) / double(1ull << 20), double(cs.resident_weight_bytes) / double(1ull << 20),
+            double(cs.pinned_peak_bytes) / double(1ull << 20), double(cs.pageable_bytes) / double(1ull << 20),
+            double(cs.private_host_ram_bytes) / double(1ull << 20), double(cs.h2d_total_bytes) / double(1ull << 20),
+            double(cs.d2h_total_bytes) / double(1ull << 20), double(cs.stage_bytes_total) / double(1ull << 20));
+      } else {
+        std::fprintf(stderr, "  cand pass_rows=%d order=%s sub_rows=%d | INFEASIBLE: %s\n", c_pr, c_ord,
+                     cs.shape.sub_rows, cs.error.c_str());
+      }
+    }
   }
   std::fprintf(stderr,
                "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "

@@ -4646,6 +4646,29 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
     }
     if (settle != SettleAttempt::kApplied) return std::nullopt;
   }
+  if (hand_plan_ && !forced_shape_active()) {
+    const int eff_pass =
+        (hand_plan_->shape.pass_rows > 0 && hand_plan_->shape.pass_rows < hand_plan_->shape.rows)
+            ? hand_plan_->shape.pass_rows
+            : hand_plan_->shape.rows;
+    if (eff_pass > 0) {
+      ForcedShape auto_shape;
+      auto_shape.width = eff_pass;
+      auto_shape.order = hand_plan_->shape.order == interfaces::ManifestOrder::layer_by_layer
+                             ? interfaces::PrefillOrder::layer_by_layer
+                             : interfaces::PrefillOrder::pass_by_pass;
+      auto_shape.sub_rows = auto_shape.order == interfaces::PrefillOrder::layer_by_layer
+                                ? ((hand_plan_->shape.sub_rows > 0 && hand_plan_->shape.sub_rows < eff_pass)
+                                       ? hand_plan_->shape.sub_rows
+                                       : eff_pass)
+                                : 0;
+      auto_shape.decode = DecodeLayout::return_to_default;
+      std::lock_guard<std::mutex> lock(borrow_mu_);
+      forced_.shape = std::move(auto_shape);
+      forced_.report = {};
+      forced_.active.store(true, std::memory_order_release);
+    }
+  }
   if (forced_shape_active() && !owns_forced_shape(s)) {
     if (forced_.return_due) {  // a return the last close could not make comes first (no request is open here)
       std::string settle_note;

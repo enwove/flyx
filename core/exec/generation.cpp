@@ -602,7 +602,7 @@ bool Generation::prefill(bool wait) {
   {
     std::string publish_err;
     if (!e_->publish_prefill_resource_plan(*s_, end - pos_, pos_, use_request_prefill_plan ? &step4_prefill_plan_ : nullptr,
-                                           &publish_err))
+                                           &publish_err, n_))
       return fail(publish_err, false);  // F-12: a refused resource plan fails the request, never stale lists
   }
   bool waited_for_pass = false;

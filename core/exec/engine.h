@@ -489,10 +489,10 @@ class Engine {
   // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
   // manifest applies (the pass runs as it always did).
   bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, const plan::OffloadPlan* planned,
-                                     std::string* err = nullptr);
+                                     std::string* err = nullptr, int request_rows = 0);
   bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
                                                std::span<const LayerShape> layers, std::string* err = nullptr,
-                                               int64_t pos_begin = 0);
+                                               int64_t pos_begin = 0, int request_rows = 0);
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
@@ -503,7 +503,8 @@ class Engine {
   // `prefill_budgets()` and the Engine's live SpeedTable / VmmCostModel / decode phase masks.
   bool solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, const std::string& plan_name,
                           plan::ResidencySolverResult* out, std::string* err = nullptr,
-                          double stage_bytes_per_ms = 0.0) const;
+                          double stage_bytes_per_ms = 0.0,
+                          std::span<const plan::HandPlanShape> candidate_shapes = {}) const;
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
@@ -1571,6 +1572,7 @@ class Engine {
   int active_resource_phase_ = -1;
   int active_prefill_res_rows_ = 0;
   int64_t active_prefill_res_pos_ = 0;
+  bool active_prefill_pos_invariant_ = false;
   int active_prefill_res_sub_ = 0;
   interfaces::PrefillOrder active_prefill_res_order_ = interfaces::PrefillOrder::pass_by_pass;
   std::vector<LayerShape> active_prefill_res_layers_;
@@ -1594,6 +1596,7 @@ class Engine {
     interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
     int sub_rows = 0;
     int64_t pos_begin = 0;
+    bool pos_invariant = false;
     int64_t context = 0;
     bool speculation = false;
     bool kv_fp8 = false;

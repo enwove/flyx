@@ -14034,6 +14034,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // by-kind breakdown) and refuse it if the peak live bytes, pinned union, or private pageable RAM exceed the
   // budgets the engine already knows.
   uint64_t hand_plan_host_peak = 0;
+  uint64_t hand_plan_stream_arena = 0;
   std::unordered_map<uint64_t, uint8_t> hand_pageable_by_key;
   std::unordered_set<uint64_t> session_resident_keys;
   if (hand_plan_) {
@@ -14103,6 +14104,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       return false;
     }
     hand_plan_host_peak = check_wr.host_peak_bytes;
+    hand_plan_stream_arena = check_wr.stream_arena_bytes;
     if (opt_.verbose) {
       log::info(
           "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
@@ -14179,8 +14181,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       plan::flatten_resource_plan(manifest, wr, primary_req, max_ws_bytes, &max_obj_bytes, &load_wp);
   flat.mutable_c_plan()->phase = 2u;  // load-time VA reservation + VMM cost probe (no physical pool prewarm)
   if (hand_plan_) {
-    // Use the validated hand plan's exact pinned peak (never the unoptimized floor_plan's ~18 GiB peak).
+    // Use the validated hand plan's exact pinned peak (never the unoptimized floor_plan's ~18 GiB peak),
+    // and reserve stream_arena VA for the full multi-chunk peak so later passes grow in-place without relocating.
     flat.mutable_c_plan()->host_peak_bytes = hand_plan_host_peak;
+    if (hand_plan_stream_arena > flat.c_plan()->stream_arena_bytes) {
+      flat.mutable_c_plan()->stream_arena_bytes = hand_plan_stream_arena;
+    }
   }
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
@@ -14464,7 +14470,7 @@ bool Engine::ensure_decode_resource_plan(std::string* err) {
 
 bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
                                                      std::span<const LayerShape> layers, std::string* err,
-                                                     int64_t pos_begin) {
+                                                     int64_t pos_begin, int request_rows) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || width <= 0) return true;
   interfaces::ManifestRequest req;
   req.phase = interfaces::ManifestPhase::prefill;
@@ -14484,13 +14490,30 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     req.sub_rows = 0;
   }
 
+  if (hand_plan_) {
+    // When a plan splits a full-request prompt into pass_rows < rows passes, runtime executes each pass
+    // over the per-pass manifest (width == pass_rows); verify the request matches the plan's request shape
+    // (total rows + per-pass width/order/sub_rows) before reusing or building any per-pass resource plan.
+    interfaces::ManifestRequest shape_req = req;
+    if (hand_plan_->shape.pass_rows > 0 && hand_plan_->shape.pass_rows < hand_plan_->shape.rows) {
+      shape_req.rows = (request_rows > 0) ? request_rows : hand_plan_->shape.rows;
+    }
+    std::string why;
+    if (!plan::check_hand_plan_shape(*hand_plan_, shape_req, &why)) {
+      resource_plan_error_ = why;
+      if (err) *err = why;
+      return false;
+    }
+  }
+
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
   const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
                                 ? resource_vmm_cost_->granule_bytes
                                 : 0;
   const bool cache_hit = cached_prefill_plan_.valid && cached_prefill_plan_.bm == bm_ &&
                          cached_prefill_plan_.width == width && cached_prefill_plan_.order == order &&
-                         cached_prefill_plan_.sub_rows == sub_rows && cached_prefill_plan_.pos_begin == req.pos_begin &&
+                         cached_prefill_plan_.sub_rows == sub_rows &&
+                         (cached_prefill_plan_.pos_invariant || cached_prefill_plan_.pos_begin == req.pos_begin) &&
                          cached_prefill_plan_.context == req.context &&
                          cached_prefill_plan_.speculation == req.speculation &&
                          cached_prefill_plan_.kv_fp8 == req.kv_fp8 && cached_prefill_plan_.kv_draft == req.kv_draft &&
@@ -14509,6 +14532,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     active_resource_phase_ = 0;
     active_prefill_res_rows_ = width;
     active_prefill_res_pos_ = req.pos_begin;
+    active_prefill_pos_invariant_ = cached_prefill_plan_.pos_invariant;
     active_prefill_res_order_ = order;
     active_prefill_res_sub_ = sub_rows;
     active_prefill_res_layers_.assign(target.begin(), target.end());
@@ -14525,8 +14549,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   plan::WalkPlan wp = plan::floor_plan(manifest);
   if (hand_plan_) {
     std::string why;
-    if (!plan::check_hand_plan_shape(*hand_plan_, req, &why) ||
-        !plan::build_hand_plan_walk(*hand_plan_, manifest, &wp, &why)) {
+    if (!plan::build_hand_plan_walk(*hand_plan_, manifest, &wp, &why)) {
       resource_plan_error_ = why;
       if (err) *err = why;
       return false;
@@ -14573,12 +14596,24 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
     if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
     return false;
   }
+  // A pass manifest is position-invariant across chunks when all stateful objects (KV and recurrent_state)
+  // are resident on device (streamed KV/ShortConv must vary with pos_begin for valid spans and prior state pulls).
+  bool pos_invariant = true;
+  for (const auto& o : manifest.objects) {
+    if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
+         o.kind == interfaces::ObjectKind::recurrent_state) &&
+        o.bytes > 0 && size_t(o.id) < wp.keep.size() && wp.keep[size_t(o.id)] != plan::Keep::resident) {
+      pos_invariant = false;
+      break;
+    }
+  }
   cached_prefill_plan_.valid = true;
   cached_prefill_plan_.bm = bm_;
   cached_prefill_plan_.width = width;
   cached_prefill_plan_.order = order;
   cached_prefill_plan_.sub_rows = sub_rows;
   cached_prefill_plan_.pos_begin = req.pos_begin;
+  cached_prefill_plan_.pos_invariant = pos_invariant;
   cached_prefill_plan_.context = req.context;
   cached_prefill_plan_.speculation = req.speculation;
   cached_prefill_plan_.kv_fp8 = req.kv_fp8;
@@ -14592,6 +14627,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   active_resource_phase_ = 0;
   active_prefill_res_rows_ = width;
   active_prefill_res_pos_ = req.pos_begin;
+  active_prefill_pos_invariant_ = pos_invariant;
   active_prefill_res_order_ = order;
   active_prefill_res_sub_ = sub_rows;
   active_prefill_res_layers_.assign(target.begin(), target.end());
@@ -14599,7 +14635,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
 }
 
 bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin,
-                                           const plan::OffloadPlan* planned, std::string* err) {
+                                           const plan::OffloadPlan* planned, std::string* err, int request_rows) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return true;
   interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
   int sub_rows = 0;
@@ -14617,12 +14653,16 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t p
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
                                      : std::span<const LayerShape>(layers);
   const int64_t pos0 = std::max<int64_t>(pos_begin, 0);
-  if (active_resource_phase_ == 0 && active_prefill_res_rows_ == rows && active_prefill_res_pos_ == pos0 &&
-      active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows &&
+  const bool req_rows_ok =
+      !hand_plan_ || request_rows <= 0 || request_rows == hand_plan_->shape.rows ||
+      hand_plan_->shape.pass_rows <= 0 || hand_plan_->shape.pass_rows >= hand_plan_->shape.rows;
+  if (active_resource_phase_ == 0 && active_prefill_res_rows_ == rows &&
+      (active_prefill_pos_invariant_ || active_prefill_res_pos_ == pos0) &&
+      active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows && req_rows_ok &&
       (hand_plan_ || layer_shapes_equal(target, active_prefill_res_layers_))) {
     return true;
   }
-  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0);
+  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0, request_rows);
 }
 
 bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {
@@ -14708,7 +14748,8 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
 
 bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, const std::string& plan_name,
                                  plan::ResidencySolverResult* out, std::string* err,
-                                 double stage_bytes_per_ms) const {
+                                 double stage_bytes_per_ms,
+                                 std::span<const plan::HandPlanShape> candidate_shapes) const {
   if (!out) return false;
   *out = {};
   if (!api_ || !bm_ || !model_) {
@@ -14726,7 +14767,9 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
 
   const int dev_cap = backend_max_prefill_rows();
   const int shape_cap = max_sub_rows > 0 ? std::min(max_sub_rows, dev_cap) : dev_cap;
-  const std::vector<plan::HandPlanShape> cands = plan::default_candidate_shapes(rows, 4096, shape_cap);
+  const std::vector<plan::HandPlanShape> cands =
+      candidate_shapes.empty() ? plan::default_candidate_shapes(rows, 4096, shape_cap)
+                               : std::vector<plan::HandPlanShape>(candidate_shapes.begin(), candidate_shapes.end());
   if (cands.empty()) {
     if (err) *err = "solve_prefill_plan: no candidate shapes available for rows=" + std::to_string(rows);
     return false;

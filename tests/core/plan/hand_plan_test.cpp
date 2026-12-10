@@ -247,6 +247,32 @@ void shape_mismatch_refusals() {
   decode.phase = ManifestPhase::decode;
   check(!plan::check_hand_plan_shape(plan, decode, &err) && contains(err, "decode"),
         "a decode request refuses a prefill plan shape: " + err);
+
+  // Solved plans with pass_rows < rows split the prompt into ceil(rows / pass_rows) per-pass executions.
+  HandPlan chunked;
+  check(plan::parse_hand_plan_json(
+            R"({"shape": {"rows": 32768, "pass_rows": 8192, "order": "layer_by_layer", "sub_rows": 4096}})",
+            &chunked, &err),
+        "pass_rows < rows shape parses");
+  ManifestRequest base_req;
+  base_req.context = 33280;
+  const ManifestRequest chunked_req = plan::hand_plan_request(chunked, base_req);
+  check(chunked_req.rows == 32768 && chunked_req.pass_rows == 8192 &&
+            chunked_req.order == ManifestOrder::layer_by_layer && chunked_req.sub_rows == 4096,
+        "hand_plan_request preserves request rows and per-pass pass_rows/sub_rows");
+  check(plan::check_hand_plan_shape(chunked, chunked_req, &err),
+        "pass_rows < rows request passes shape check (" + err + ")");
+  check(plan::check_hand_plan_shape(chunked, req_of(32768, ManifestOrder::layer_by_layer, 4096, 8192), &err),
+        "explicit pass_rows < rows request matches (" + err + ")");
+  check(!plan::check_hand_plan_shape(chunked, req_of(32768, ManifestOrder::layer_by_layer, 4096, 16384), &err) &&
+            contains(err, "pass_rows=8192"),
+        "pass_rows < rows refuses mismatched pass_rows: " + err);
+  check(!plan::check_hand_plan_shape(chunked, req_of(16384, ManifestOrder::layer_by_layer, 4096, 8192), &err) &&
+            contains(err, "32768"),
+        "pass_rows < rows refuses mismatched total prompt rows: " + err);
+  check(!plan::check_hand_plan_shape(chunked, req_of(32768, ManifestOrder::layer_by_layer, 8192, 8192), &err) &&
+            contains(err, "sub_rows=4096"),
+        "pass_rows < rows refuses mismatched sub_rows: " + err);
 }
 
 void pull_ahead_priced_by_hand() {
