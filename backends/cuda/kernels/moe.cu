@@ -1950,21 +1950,22 @@ int launch_nvfp4_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx
       has_sc ? nvfp4_chunk_rows(L, rows, W.n_experts, top_k, K, size_t(K), sc, !fuse_act || W.N == 2 * I, &a4)
              : rows;
   if (a4) {
-    // A prompt pass's groups on NVFP4 inputs: 64-row tasks (one group: its tiles serve the down GEMM).  Gate|up
-    // stacked and fused: the activation of the pairs; otherwise the matrix's raw columns.
+    // A prompt pass's groups on NVFP4 inputs: 128-row tasks when routed rows exceed 64/expert (higher arithmetic
+    // intensity, 2x4 consumer warps), else 64-row tasks (one group: its tiles serve the down GEMM).
     int grouped = 0;
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
-      const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
-      group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, kMoeA4Rows, sc, st, first, opts(L).moe_group_wide);
-      grouped = rc == rows ? kMoeA4Rows : 0;
+      const int a4_rows = (M > W.n_experts * kMoeA4Rows) ? kMoeA4RowsWide : kMoeA4Rows;
+      const int mt = max_work_tiles(M, W.n_experts, a4_rows);
+      group_tasks(eidx + size_t(r0) * top_k, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
+      grouped = rc == rows ? a4_rows : 0;
       if (stage_inputs(staged, MoeStaged::a4, rc, rows)) moe_quant_a4(x + size_t(r0) * ldx, ldx, rc, K, sc->a4, L);
       if (gt.group_base)
         moe_w4a4_grouped(fuse_act, false, sc->a4, rc, W, gt, fuse_act ? I : W.N, K, top_k, mact, fuse_act,
-                         out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L);
+                         out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows);
       else
         moe_w4a4(fuse_act, false, sc->a4, rc, W, fuse_act ? I : W.N, K, top_k, mact, fuse_act,
-                 out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L);
+                 out + size_t(r0) * top_k * ld_out, ld_out, sc, mt, L, false, a4_rows);
     }
     return grouped;
   }
@@ -2126,17 +2127,19 @@ void launch_nvfp4_down(const float* act, int ld_act, const ExpertMat& W, const i
     for (int r0 = 0; r0 < rows; r0 += capacity) {
       const int rc = std::min(capacity, rows - r0), M = rc * top_k;
       const int* ec = eidx + size_t(r0) * top_k;
-      const int mt = max_work_tiles(M, W.n_experts, kMoeA4Rows);
-      if (rc != rows || !tiles_serve(grouped, kMoeA4Rows, rc))
-        group_tasks(ec, M, W.n_experts, kMoeA4Rows, sc, st, first, opts(L).moe_group_wide);
+      const int a4_rows = (M > W.n_experts * kMoeA4Rows) ? kMoeA4RowsWide : kMoeA4Rows;
+      const int mt = max_work_tiles(M, W.n_experts, a4_rows);
+      if (rc != rows || !tiles_serve(grouped, a4_rows, rc))
+        group_tasks(ec, M, W.n_experts, a4_rows, sc, st, first, opts(L).moe_group_wide);
       if (stage_inputs(staged, MoeStaged::a4, rc, rows))
         moe_quant_a4(act + size_t(r0) * top_k * ld_act, ld_act, M, K, sc->a4, L);
       if (gt.group_base)
         moe_w4a4_grouped(false, true, sc->a4, M, W, gt, H, K, top_k, MoeAct{}, false,
-                         out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16);
+                         out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16,
+                         a4_rows);
       else
         moe_w4a4(false, true, sc->a4, M, W, H, K, top_k, MoeAct{}, false,
-                 out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16);
+                 out16 ? reinterpret_cast<float*>(pairs16_out(r0)) : pairs_out(r0), H, sc, mt, L, out16, a4_rows);
       if (!defer_reduce)
         launch_weighted_sum(sc->down_buf, ew + size_t(r0) * top_k, rc, top_k, H, out + size_t(r0) * ld_out, ld_out,
                             accumulate, L, true, out16 ? sc->down16 : nullptr, ec, bias);

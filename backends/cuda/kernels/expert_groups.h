@@ -43,7 +43,8 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
 // Single-launch grouped-expert W4A4 prefill GEMM (sm_120a, moe_nvfp4=2; bit-identical to unified moe_w4a4).
 void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
                       const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
-                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false);
+                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false,
+                      int tile_rows = kMoeA4Rows);
 
 // Whether single-launch grouped NVFP4 prefill (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA) handles this pass
 // (all E experts in one launch, bit-identical to unified moe_gate_up / moe_down).

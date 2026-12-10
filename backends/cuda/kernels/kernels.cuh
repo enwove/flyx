@@ -2546,6 +2546,7 @@ struct MoeScratch {
 constexpr int kMoeA4Terms = 2;
 // The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
 constexpr int kMoeA4Rows = 64;
+constexpr int kMoeA4RowsWide = 128;
 // Whether this build has the kernels and the device runs them (compute capability 12.0).
 bool moe_w4a4_supported();
 // The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
@@ -2555,14 +2556,14 @@ size_t moe_a4_bytes(int rows, int K);
 // scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
-// the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): mact's
-// activation (fuse; kernels.cuh MoeAct, its biases by the tasks' experts) or both raw columns of each output; else the
-// raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
+// the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
+// mact's activation (fuse; kernels.cuh MoeAct, its biases by the tasks' experts) or both raw columns of each output; else
+// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
 // out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
-              const Launch& L, bool out16 = false);
+              const Launch& L, bool out16 = false, int tile_rows = kMoeA4Rows);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
