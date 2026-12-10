@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // CUDA kernel tests for Inkling-2 target ops (softcap, AttnRes, loop control, ShortConv,
 // relative-position-bias attention, sparse MoE) and DSpark drafter kernels against float64 refs.
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>

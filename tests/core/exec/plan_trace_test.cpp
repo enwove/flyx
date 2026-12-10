@@ -4,6 +4,7 @@
 //   (1) --plan-trace off -> zero file created;
 //   (2) valid Engine::load -> choose_residency, load_admission, opened_placement emitted (0 refusals);
 //   (3) refused Engine::load (post-lower opened_placement error) -> ONLY load_refusal emitted (0 admissions/placements).
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>

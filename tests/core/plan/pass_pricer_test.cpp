@@ -3,6 +3,7 @@
 // only. Layer inputs from the plan, expert rows from the section-6 bound,
 // stages scheduled by dependencies, times from the L1 series. Unmeasured
 // refuses naming the exact scope.
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <optional>

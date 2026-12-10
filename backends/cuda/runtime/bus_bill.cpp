@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/backend.h"
 
+#include <algorithm>
+
 #ifdef _WIN32
 #include <windows.h>
 #else

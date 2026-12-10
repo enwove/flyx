@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 
+#include <algorithm>
 #include <set>
 
 namespace flyx::cuda {

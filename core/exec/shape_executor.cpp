@@ -263,7 +263,7 @@ bool ShapeExecutor::apply_residency(const std::vector<LayerShape>& layers, Shape
                                     std::string* err) const {
   ShapeMoveReport local;
   ShapeMoveReport& rep = report ? *report : local;
-  rep = {};
+  rep = ShapeMoveReport{};
   ResidencyFacts facts;
   if (!residency_facts(&facts, err)) return false;
   if (!facts.available) {

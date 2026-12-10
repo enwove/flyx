@@ -5,6 +5,7 @@
 // all mandatory Section 12 cases.
 #include "core/plan/plan_prices.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>

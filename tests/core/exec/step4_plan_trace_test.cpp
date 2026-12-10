@@ -2,6 +2,7 @@
 // Step 4 --plan-trace JSONL formatting & writer end-to-end tests (Section 8 R5).
 #include "core/exec/step4_plan_trace.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -247,7 +248,7 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
   plan::PlanPrices prices;
   prices.baked.residency = {plan::LayerResidency{true, 8, 256}};  // fully resident (no streamed layers)
   prices.baked.layer_static = {plan::LayerStatic{8, 2, 0, 0, false, false, false, std::nullopt, std::nullopt,
-                                                 std::nullopt, 0.0}};
+                                                 std::nullopt, false, 0.0}};
   prices.baked.split_rules.max_rows = 64;
   prices.baked.split_rules.align = 1;
 
@@ -364,7 +365,7 @@ void test_distinct_runner_up_tie_label_and_decode_reuse() {
     plan::PlanPrices streamed_prices;
     streamed_prices.baked.residency = {plan::LayerResidency{false, 4, 256}};  // streamed dense layer
     streamed_prices.baked.layer_static = {plan::LayerStatic{8, 2, 0, 0, false, false, false, std::nullopt,
-                                                            std::nullopt, std::nullopt, 0.0}};
+                                                            std::nullopt, std::nullopt, false, 0.0}};
     streamed_prices.baked.split_rules.max_rows = 64;
     streamed_prices.baked.split_rules.align = 1;
     const plan::OffloadPlan p_lbl_higher = plan::make_uniform_plan(

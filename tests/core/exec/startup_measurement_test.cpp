@@ -986,7 +986,7 @@ void test_one_stage_one_axis_and_per_model_cache() {
     plan::BakedState baked;
     baked.residency = {plan::LayerResidency{true, 0, 256}};
     baked.layer_static = {plan::LayerStatic{16, 4, 0, 0, false, false, false, std::nullopt, std::nullopt,
-                                            std::nullopt, 0.0}};
+                                            std::nullopt, false, 0.0}};
     baked.shared_row_buffers = 16;
     baked.cpu_threads = 4;
 

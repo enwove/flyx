@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // plan::walk (core/plan/resource_walk.h) on small synthetic manifests: the live set of each step by placement, the
 // pull, release and write-back lists, the peak step, and the gaps between uses.
+#include <algorithm>
 #include <vector>
 
 #include "core/plan/resource_walk.h"

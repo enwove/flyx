@@ -4,6 +4,7 @@
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
+#include <algorithm>
 #include <set>
 
 namespace flyx::cuda {
