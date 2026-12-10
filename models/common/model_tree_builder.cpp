@@ -1048,8 +1048,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       }
     }
 
-    // (d) Head steps
-    if (unfolded.head_node) {
+    auto emit_head_steps = [&]() {
+      if (!unfolded.head_node) return;
       bool has_post_norm_tap = false;
       for (const auto& t : taps_spec) {
         if (t.after_visits == V && t.normed) has_post_norm_tap = true;
@@ -1087,10 +1087,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         finalize_split(split, ctx.rows);
         push_step(std::move(st), std::move(split));
       }
-    }
+    };
 
-    // (e) Drafter context steps (prefill + speculation, after head's post-norm taps)
-    if (prefill && req.speculation && unfolded.drafter_node && drafter_w >= 0) {
+    auto emit_drafter_context_steps = [&]() {
+      if (!(prefill && req.speculation && unfolded.drafter_node && drafter_w >= 0)) return;
       const auto& dd = unfolded.drafter_node->dims;
       const int dh = dd.hidden;
       const int dnkv = dd.n_kv;
@@ -1114,6 +1114,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx, Access::read);
         if (hooks && hooks->drafter_context_workspace_ops) {
           st.workspace_ops = hooks->drafter_context_workspace_ops(tree, *unfolded.drafter_node, ctx.rows);
+        } else if (unfolded.drafter_node->scratch_fn) {
+          st.workspace_ops = unfolded.drafter_node->scratch_fn(ctx.rows, prefill);
         } else {
           const uint64_t eff_cx = std::max(u(dh), u(tree.dims.gdn_nk));
           const uint64_t eff_ckv = std::max(2 * u(dnkv) * u(dhd), u(tree.dims.gdn_nv));
@@ -1135,6 +1137,15 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         finalize_split(split, ctx.rows);
         push_step(std::move(st), std::move(split));
       }
+    };
+
+    // (d) & (e) Head and drafter context steps in program order.
+    if (opts.drafter_context_before_head) {
+      emit_drafter_context_steps();
+      emit_head_steps();
+    } else {
+      emit_head_steps();
+      emit_drafter_context_steps();
     }
   }
 

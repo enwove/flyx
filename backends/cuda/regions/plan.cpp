@@ -546,7 +546,7 @@ void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Bl
     return;
   }
   if (const auto* f = std::get_if<MoeBlock>(blk)) {
-    if (is_compact_moe(*f)) {
+    if (m->need.rel_q > 0 && is_compact_moe(*f)) {
       *kind = WorkspaceOpKind::moe;
       *is_global = false;
       *has_loop = (f->loop_rank > 0);
@@ -717,7 +717,8 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
         if (is_layer_mixer && i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN && ps.p->block[i + 1]) {
           const Block* nb = ps.p->block[i + 1];
           if (const auto* f = std::get_if<MoeBlock>(nb); f && (kind != WorkspaceOpKind::rel_attn || is_compact_moe(*f))) {
-            const WorkspaceOpKind ffn_kind = is_compact_moe(*f) ? WorkspaceOpKind::moe : WorkspaceOpKind::generic;
+            const WorkspaceOpKind ffn_kind =
+                (s->m->need.rel_q > 0 && is_compact_moe(*f)) ? WorkspaceOpKind::moe : WorkspaceOpKind::generic;
             const size_t moe_ws = carve_prefill_workspace(s->m, ps.rows, ps.enclosing_rows, ffn_kind,
                                                           ffn_kind == WorkspaceOpKind::generic, f->loop_rank > 0,
                                                           f->n_experts, nullptr, nullptr);

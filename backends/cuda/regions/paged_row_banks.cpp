@@ -226,7 +226,9 @@ void PagedRowPassScope::set_tap_program(const flyx_plan* p) {
   for (size_t i = 0; i < p->nodes.size(); ++i) {
     const flyx_node& nd = p->nodes[i];
     const Block* blk = p->block[i];
-    if (nd.kind == FLYX_NODE_RUN && blk && std::holds_alternative<MoeBlock>(*blk)) ++moe_done;
+    if (nd.kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<MoeBlock>(*blk) || std::holds_alternative<MlpBlock>(*blk)))
+      ++moe_done;
     if (nd.kind != FLYX_NODE_TAP) continue;
     const std::pair<int, bool> key{moe_done, (nd.arg1 & FLYX_TAP_NORMED) != 0};
     int manifest_idx = -1;

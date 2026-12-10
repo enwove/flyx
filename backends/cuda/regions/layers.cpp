@@ -143,7 +143,7 @@ bool residual16_model(flyx_bmodel* m) {
 
 bool residual16_pass(const Pass& ps) {
   if (ps.round || ps.rows <= 16) return false;
-  return residual16_model(ps.s->m) && ps.v.L.scratch && ps.v.L.scratch->af32;
+  return residual16_model(ps.s->m);
 }
 
 bool residual16(const Pass& ps) { return ps.s->m->opt.fusion && residual16_pass(ps); }
@@ -3671,6 +3671,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       // pass's sub-pass, after which the next node runs every other sub-pass first
       const AttnBlock* na = ps.next_fused_attn;
       const bool then_norm = fused && na && ps.res && !ps.round && ps.sub < 0 && R > FLYX_MAX_ROWS && !f.post_conv &&
+                             !(s->m->paged && s->m->paged->has_plan() && s->m->paged->executor().in_pass()) &&
                              down_out == rv.b.x && !f.body_only && !f.shared_inter && !na->body_only && !na->lora &&
                              na->hidden == H && na->w_in.q8_inputs() && !residual16(ps);
       moe_down(rv.b.moe_act, I, down, ids, rv.b.moe_w, R, K, H, I, down_out, H, moe_sum_adds(f), msc, L, act_bf16,

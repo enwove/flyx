@@ -79,8 +79,8 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
   if (m_->paged) {
     start_exec_vmm_ = m_->paged->executor().stats().vmm;
     const bool plan_matches =
-        aligned_slices && m_->paged->has_plan() && !m_->paged->lists().steps.empty() &&
-        m_->paged->plan_rows() == pass_rows &&
+        aligned_slices && m_->paged->has_plan() && m_->paged->plan_phase() == 0u &&
+        !m_->paged->lists().steps.empty() && m_->paged->plan_rows() == pass_rows &&
         ((layer_major && m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() == sub_rows) ||
          (layer_major && sub_rows >= pass_rows && m_->paged->plan_order() == 0) ||
          (!layer_major && (m_->paged->plan_order() == 0 ||
@@ -325,7 +325,15 @@ uint8_t* PagedPassScope::map_workspace_only(size_t bytes) {
     // Grow-only: this helper backs carve extents inside an open fixed-VA step, so it must never shrink the mapping
     // under buffers the step already carved (the next begin_step resizes to the manifest size anyway).
     const size_t target = std::max(vmm::round_up(bytes, m_->paged->objects().granule()), prev_mapped);
-    if (target < prev_mapped && st_) CK(cudaStreamSynchronize(st_));
+    if (target > m_->paged->objects().get(ws_id).va_bytes) {
+      if (prev_mapped > 0) {
+        if (st_) CK(cudaStreamSynchronize(st_));
+        m_->paged->objects().unmap_device(ws_id, &direct_vmm_);
+      }
+      m_->paged->ensure_workspace_va(target);
+    } else if (target < prev_mapped && st_) {
+      CK(cudaStreamSynchronize(st_));
+    }
     m_->paged->objects().map_device(ws_id, target, &direct_vmm_);
     refresh_ws_base(prev_mapped);
     return base_;

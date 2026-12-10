@@ -640,6 +640,11 @@ struct ManifestGenOptions {
   // (396 MiB at 32K / 99 MiB at 8192 on Inkling-2-Mini-NVFP4, because L20-L23 use Q8 MMQ).  When true, sizes per-layer
   // (325 MiB on NVFP4 layers L0-L19, 396 MiB on Q8 layers L20-L23) for what-if projections.
   bool per_layer_moe_stage_dtype = false;
+  // Emit prefill drafter_context steps before head steps (matches architectures whose prefill_program runs
+  // add_contexts before HeadBlock, e.g. Qwen3.5/3.8; false = head before drafter_context for post-norm taps).
+  bool drafter_context_before_head = false;
+  // Backend quantized a drafter's float weights to Q8_0 (e.g. draft_weights=q8), enabling Q8 GEMM scratch buffers.
+  bool force_q8_workspace = false;
 };
 
 // Where each generated ResourceObject came from in the model tree (1:1 with ResourceManifest::objects).

@@ -922,7 +922,8 @@ int startup_measure_clocked_stages(flyx_bmodel* m, const flyx_startup_stage_req*
         pglobal = (r->window == 0);
         ploop = (r->loop_rank > 0);
         pmoe_e = 0;
-      } else if (const auto* f = std::get_if<MoeBlock>(&blk); f && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
+      } else if (const auto* f = std::get_if<MoeBlock>(&blk);
+                 f && m->need.rel_q > 0 && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
         pkind = WorkspaceOpKind::moe;
         pglobal = false;
         ploop = (f->loop_rank > 0);

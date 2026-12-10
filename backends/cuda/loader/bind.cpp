@@ -3336,6 +3336,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
     return fail("invalid model tables");
+  if (!nvfp4_inputs(*desc, &bo.kernels.prefill_fp4, &err)) return fail(err);
   // The automatic prefill passes wider than the engine's own that this GPU's table names for the model (ABI 88).
   int32_t wide_rows = 0;
   uint64_t wide_free = 0;

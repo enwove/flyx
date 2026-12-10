@@ -225,6 +225,13 @@ inline int decode_once_sub(int dtype) {
   }
 }
 
+// LoRA down-projection split-K partial buffer floats (mirrors lora_down_part_floats in gemm.cu:548).
+constexpr int kLoraSliceK = 256;
+inline int lora_down_part_floats(int n, int k, int rows = 1) {
+  if (n <= 0 || k <= 0 || rows <= 0) return 0;
+  return ((k + kLoraSliceK - 1) / kLoraSliceK) * n * rows;
+}
+
 // Exact workspace bytes for WorkspaceOpKind::generic on standard linear-residual transformer/GDN models
 // (mirrors carve_prefill_workspace generic branch in backends/cuda/runtime/state.cpp:1007-1175).
 struct GenericWorkspaceDims {
@@ -242,11 +249,15 @@ struct GenericWorkspaceDims {
   int gdn_dv = 0;
   int lora = 0;
   int lora_part = 0;
+  int cx = 0;
+  int ckv = 0;
   uint64_t decode_once_codes_bytes = 0;
   uint64_t decode_once_scales_bytes = 0;
   bool q8_parts = false;
   bool need_glu = false;
+  bool f32_rows = false;
   bool has_mtp = false;
+  bool has_feats = false;
   bool has_global_attn = false;
 };
 
@@ -254,7 +265,7 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
   if (rows <= 0 || d.hidden <= 0) return 0;
   const uint64_t r = uint64_t(rows);
   const auto af = [](uint64_t n) { return align_up(n, kFloatAlignElems); };
-  uint64_t off = gemm_scratch_bytes(rows, d.k_max, d.q8_parts, /*f32_rows=*/false, d.need_glu);
+  uint64_t off = gemm_scratch_bytes(rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
   if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
     off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
           align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
@@ -268,11 +279,13 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
 
   uint64_t slot_p = r * uint64_t(d.proj);
   if (d.has_mtp) slot_p = std::max(slot_p, af(r * 2ull * uint64_t(d.hidden)) + r * uint64_t(d.hidden));
+  if (d.has_feats) slot_p = std::max(slot_p, r * uint64_t(d.ckv));
   take_f(slot_p);
 
   const uint64_t pre_floats = gdn_prefill_floats(rows, d.gdn_nk, d.gdn_nv, d.gdn_dk, d.gdn_dv);
   uint64_t slot_a = std::max(r * uint64_t(d.act), pre_floats);
   if (d.has_mtp) slot_a = std::max(slot_a, r * uint64_t(d.hidden));
+  if (d.has_feats) slot_a = std::max(slot_a, r * uint64_t(d.cx));
   take_f(slot_a);
 
   uint64_t part = attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
@@ -290,6 +303,28 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
   const uint64_t attn_aux = std::max(state_floats, part_span + split_st);
   const uint64_t slot_b = std::max({r * uint64_t(d.hidden), r * uint64_t(d.gdn_o), q_off + attn_aux});
   take_f(slot_b);
+  return align_up(off, kBufferAlignBytes);
+}
+
+// Exact workspace bytes for WorkspaceOpKind::drafter_context (mirrors state.cpp:982-1005).
+inline uint64_t drafter_context_workspace_bytes(int rows, const GenericWorkspaceDims& d, int stage_taps) {
+  if (rows <= 0 || d.hidden <= 0) return 0;
+  const uint64_t r = uint64_t(rows);
+  uint64_t off = gemm_scratch_bytes(rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
+  if (rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
+    off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
+          align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
+  }
+  auto take_f = [&](uint64_t floats) {
+    if (floats == 0) return;
+    off = align_up(off, kBufferAlignBytes) + floats * sizeof(float);
+  };
+  if (d.cx > 0) take_f(r * uint64_t(d.cx));
+  if (d.ckv > 0) take_f(r * uint64_t(d.ckv));
+  take_f(r * uint64_t(d.hidden));
+  if (stage_taps > 0) {
+    take_f(uint64_t(std::min(rows, 256)) * uint64_t(stage_taps) * uint64_t(d.hidden));
+  }
   return align_up(off, kBufferAlignBytes);
 }
 

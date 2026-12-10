@@ -9994,10 +9994,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   uint64_t last_observed_backend_epoch = 0;
   uint64_t bound_weight_overhead = 0;
   uint64_t bound_session_overhead = 0;
+  int bound_prefill_align = 1;
   uint64_t prebind_weight_quote = 0;
   std::optional<uint64_t> prebind_device_room;
   uint64_t observed_weight_overhead = 0;
   uint64_t observed_session_overhead = 0;
+  int observed_prefill_align = 1;
   bool lowered_for_admission = false;
   plan::PlanFacts last_decode_facts;
   plan::DecodeLayoutReport last_decode_report;
@@ -10236,13 +10238,63 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                     gather
               : 0;
       sz.device = new_planner_sat_add(uint64_t(std::max<int64_t>(0, sess)), bound_session_overhead);
-      sz.device_positions = q_layout.device_positions;
-      if (q_layout.method == FLYX_KV_STRATA) {
-        int32_t global_kv = 0;
-        const flyx_model_desc& md = model_->desc();
-        for (int si = 0; si < md.n_states; ++si) {
-          if (md.states[si].kind == FLYX_STATE_KV && !md.states[si].draft && md.states[si].window == 0) ++global_kv;
+      const flyx_model_desc& md = model_->desc();
+      std::vector<bool> kv_indexed(size_t(std::max(0, md.n_states)), false);
+      for (int bi = 0; bi < md.n_blocks; ++bi) {
+        if (md.blocks[bi].kind == FLYX_BLOCK_ATTN && md.blocks[bi].attn.has_indexer &&
+            md.blocks[bi].attn.kv >= 0 && md.blocks[bi].attn.kv < md.n_states) {
+          kv_indexed[size_t(md.blocks[bi].attn.kv)] = true;
         }
+      }
+      const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+      std::vector<size_t> cand_rows;
+      for (int si = 0; si < md.n_states; ++si) {
+        const auto& st = md.states[si];
+        if (st.kind == FLYX_STATE_KV &&
+            kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, kv_indexed[size_t(si)], st.head_dim)) {
+          cand_rows.push_back(size_t(kv_storage::row_bytes(st.n_kv, st.head_dim, kv_fp8)));
+        }
+      }
+      std::vector<size_t> tier_rows;
+      for (size_t rb : cand_rows) {
+        int cnt = 0;
+        for (size_t o : cand_rows) cnt += (o == rb);
+        if (cnt >= 2) tier_rows.push_back(rb);
+      }
+      sz.device_positions = q_layout.device_positions;
+      if (est.kv_mapping_granularity > 0 && !tier_rows.empty()) {
+        const bool even_pairs = (q_layout.method == FLYX_KV_STRATA);
+        if (q.device_positions_per_cache.empty()) {
+          if (sz.device_positions >= 0 && sz.device_positions < q_layout.max_ctx) {
+            sz.device_positions = kv_storage::tiered_device_positions(
+                sz.device_positions, tier_rows.data(), tier_rows.size(), size_t(est.kv_mapping_granularity),
+                even_pairs);
+          }
+        } else {
+          int ord = 0;
+          int min_dp = INT32_MAX;
+          for (int si = 0; si < md.n_states; ++si) {
+            const auto& st = md.states[si];
+            if (st.kind != FLYX_STATE_KV || st.draft) continue;
+            const int c_ord = ord++;
+            if (kv_storage::tier_candidate(st.layers, false, st.window, kv_indexed[size_t(si)], st.head_dim)) {
+              const size_t rb = size_t(kv_storage::row_bytes(st.n_kv, st.head_dim, kv_fp8));
+              int cnt = 0;
+              for (size_t o : cand_rows) cnt += (o == rb);
+              if (cnt >= 2 && c_ord < int(q.device_positions_per_cache.size())) {
+                int dp = q.device_positions_per_cache[size_t(c_ord)];
+                if (dp >= 0 && dp < q_layout.max_ctx) {
+                  dp = kv_storage::tiered_device_positions(dp, &rb, 1, size_t(est.kv_mapping_granularity), even_pairs);
+                }
+                min_dp = std::min(min_dp, dp);
+              }
+            }
+          }
+          if (min_dp != INT32_MAX) sz.device_positions = min_dp;
+        }
+      }
+      if (q_layout.method == FLYX_KV_STRATA) {
+        const int32_t global_kv = int32_t(tier_rows.size());
         sz.strata_from = std::clamp(q.kv_full_precision_rows, 0, q_layout.max_ctx);
         sz.copies = (sz.strata_from < q_layout.max_ctx) ? global_kv : 0;
       } else if (q_layout.method == FLYX_KV_AUTO) {
@@ -10255,18 +10307,29 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             if (endp && *endp == '\0' && parsed >= 0 && parsed <= INT_MAX) user_sf = int(parsed);
           }
         }
-        if (user_sf && *user_sf < q_layout.max_ctx) {
-          int32_t global_kv = 0;
-          const flyx_model_desc& md = model_->desc();
-          for (int si = 0; si < md.n_states; ++si) {
-            if (md.states[si].kind == FLYX_STATE_KV && !md.states[si].draft && md.states[si].window == 0) ++global_kv;
+        bool strata_unsupported = false;
+        for (int bi = 0; bi < md.n_blocks; ++bi) {
+          if (md.blocks[bi].kind == FLYX_BLOCK_ATTN && md.blocks[bi].attn.sinks >= 0) {
+            strata_unsupported = true;
+            break;
           }
-          sz.strata_from = std::clamp(*user_sf, 0, q_layout.max_ctx);
-          sz.copies = global_kv;
-        } else {
-          sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
-                                                         : q_layout.max_ctx;
         }
+        int from = q_layout.max_ctx;
+        if (strata_unsupported) {
+          from = q_layout.max_ctx;
+        } else if (user_sf) {
+          from = *user_sf;
+        } else if (q.kv_full_precision_rows > 0) {
+          from = q.kv_full_precision_rows;
+        } else if (q_layout.strata_from == FLYX_STRATA_AT_ZERO) {
+          from = 0;
+        } else if (opt_.kv_gpu >= 0 && opt_.kv_ram != 0) {
+          from = opt_.kv_gpu;
+        } else {
+          from = sz.device_positions;
+        }
+        sz.strata_from = std::clamp(from, 0, q_layout.max_ctx);
+        sz.copies = (sz.strata_from < q_layout.max_ctx) ? int32_t(tier_rows.size()) : 0;
       } else {
         sz.strata_from = q.kv_full_precision_rows > 0 ? std::min(q.kv_full_precision_rows, q_layout.max_ctx)
                                                        : q_layout.max_ctx;
@@ -10942,11 +11005,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       // against the opened model's abilities (lower_plans_explicit / build_and_calibrate_plans);
       // the planner's legal-width rule bounds it meanwhile. backend_max (the grid ceiling) only
       // sizes automatic widths above.
-      opts.base_rows = opt_.prefill_chunk;
-      opts.align_rows = 1;
-      opts.max_rows = opt_.prefill_chunk;
+      const int eff_align = std::max(1, bound_prefill_align);
+      const int aligned_chunk = std::max(eff_align, opt_.prefill_chunk / eff_align * eff_align);
+      opts.base_rows = aligned_chunk;
+      opts.align_rows = eff_align;
+      opts.max_rows = aligned_chunk;
     } else {
-      opts.align_rows = has_device_budget ? 16 : 1;
+      opts.align_rows = std::max(has_device_budget ? 16 : 1, bound_prefill_align);
       const int raw_base = std::min(256, std::max(1, cap_rows));
       opts.base_rows = has_device_budget && raw_base >= opts.align_rows
                            ? (raw_base / opts.align_rows * opts.align_rows)
@@ -11001,7 +11066,32 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     layout.method = tiers.method;
     layout.method_arg = tiers.method_arg;
-    layout.copy_host = opt_.kv_copy_gpu >= 0 ? opt_.kv_copy_gpu : 0;
+    {
+      int tiered_kv_caches = 0;
+      const flyx_model_desc& md = model_->desc();
+      std::vector<bool> kv_indexed(size_t(std::max(0, md.n_states)), false);
+      for (int bi = 0; bi < md.n_blocks; ++bi) {
+        if (md.blocks[bi].kind == FLYX_BLOCK_ATTN && md.blocks[bi].attn.has_indexer &&
+            md.blocks[bi].attn.kv >= 0 && md.blocks[bi].attn.kv < md.n_states) {
+          kv_indexed[size_t(md.blocks[bi].attn.kv)] = true;
+        }
+      }
+      const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+      std::vector<size_t> cand_rows;
+      for (int si = 0; si < md.n_states; ++si) {
+        const auto& st = md.states[si];
+        if (st.kind == FLYX_STATE_KV &&
+            kv_storage::tier_candidate(st.layers, st.draft != 0, st.window, kv_indexed[size_t(si)], st.head_dim)) {
+          cand_rows.push_back(size_t(kv_storage::row_bytes(st.n_kv, st.head_dim, kv_fp8)));
+        }
+      }
+      for (size_t rb : cand_rows) {
+        int cnt = 0;
+        for (size_t o : cand_rows) cnt += (o == rb);
+        if (cnt >= 2) ++tiered_kv_caches;
+      }
+      layout.copy_host = opt_.kv_copy_gpu >= 0 ? std::max(0, tiered_kv_caches - opt_.kv_copy_gpu) : 0;
+    }
     layout.strata_from = initial_kv_rows;
 
     plan::MemoryTable::ObservedSizing observed;
@@ -11084,8 +11174,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       st.sliding_window = last_layer_meta[size_t(l)].kv_window;
       target_req->layer_has_kv[size_t(l)] = last_layer_meta[size_t(l)].has_kv;
     }
-    target_req->workload_rows =
-        opt_.prefill_chunk > 0 ? opt_.prefill_chunk : std::max(1, opts.base_rows);
+    target_req->workload_rows = std::min(target_ctx, std::max(1, opts.base_rows));
     target_req->workload_context_length = 0;
     target_req->plan_trace_path = opt_.plan_trace_path;
     target_req->live_snapshot = query_live_available;
@@ -11408,6 +11497,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                       std::to_string(last_observed_backend_epoch) + ")");
     }
     const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
+    observed_prefill_align = std::max(observed_prefill_align, actual_align);
     if (winner.rows_per_pass < actual_align || (winner.rows_per_pass % actual_align) != 0) {
       return fail_obs(fit_refusal_reason(
           "unmeasured_scope",
@@ -11435,7 +11525,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         winner.device_positions >= winner.max_ctx ? INT32_MAX : winner.device_positions;
     opened_layout.method = tiers.method;
     opened_layout.method_arg = tiers.method_arg;
-    opened_layout.copy_host = winner.hosted_copies;
+    opened_layout.copy_host = winner.active_hosted_copies();
     opened_layout.strata_from = winner.kv_full_precision_rows;
     std::vector<int32_t> opened_dev_pos;
     if (!winner.device_positions_per_cache.empty()) {
@@ -11584,8 +11674,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     std::lock_guard lock(generations_mu_);
     if (generations_.load() == 0) {
       auto result = run_new_planner_load(req);
-      // Binding can reveal extra weight storage or a larger committed sequence.
-      // Requote the same load with the observed difference in its own byte term.
+      // Binding can reveal extra weight storage, a larger committed sequence, or a stricter prefill_align.
+      // Requote the same load with the observed difference in its own term.
+      if (!result.ok && observed_prefill_align > bound_prefill_align &&
+          result.refuse_reason.find("requires prefill_align=") != std::string::npos) {
+        bound_prefill_align = observed_prefill_align;
+        std::string sizing_error;
+        if (rebuild_for_current_model(&req, &sizing_error)) {
+          result = run_new_planner_load(req);
+        } else if (!sizing_error.empty()) {
+          result.refuse_reason = std::move(sizing_error);
+        }
+      }
       if (!result.ok && (observed_weight_overhead > bound_weight_overhead ||
                          observed_session_overhead > bound_session_overhead) &&
           result.refuse_reason.starts_with("vram: real opened")) {
@@ -11622,6 +11722,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
 
   opt_.max_ctx = out.winner.max_ctx;
+  if (opt_.prefill_chunk > 0) {
+    std::string width_why;
+    if (plan::user_prefill_width_refused(api_, bm_, opt_.backend_options, opt_.prefill_chunk, out.winner.order,
+                                         /*explicit_order=*/false, &width_why)) {
+      req.teardown_open();
+      emit_trace_refusal(width_why);
+      if (err) *err = width_why;
+      return false;
+    }
+  }
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (out.winner.rows_per_pass < actual_align || (out.winner.rows_per_pass % actual_align) != 0) {
     req.teardown_open();
@@ -11750,7 +11860,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   loaded_layout.device_positions = out.winner.device_positions;
   loaded_layout.method = tiers.method;
   loaded_layout.method_arg = tiers.method_arg;
-  loaded_layout.copy_host = out.winner.hosted_copies;
+  loaded_layout.copy_host = out.winner.active_hosted_copies();
   loaded_layout.strata_from = out.winner.kv_full_precision_rows;
   if (!pending_kv_dev_pos.empty()) {
     loaded_layout.n_device_positions = int32_t(pending_kv_dev_pos.size());
@@ -12225,7 +12335,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
       const int eff_align = std::max(1, prefill_align_);
       if (opt_.prefill_chunk > 0) {
-        qgrid.legal_widths = {opt_.prefill_chunk};
+        qgrid.legal_widths = {std::max(eff_align, opt_.prefill_chunk / eff_align * eff_align)};
       } else {
         qgrid.legal_widths.clear();
         for (int w = eff_align; w <= std::min(FLYX_MAX_ROWS, engine_max_rows); w += eff_align) {
@@ -15498,7 +15608,11 @@ void Engine::clear_unified_runtime() {
 
 interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
   if (!model_) return {};
-  interfaces::ResourceManifest m = model_->resource_manifest(req);
+  interfaces::ManifestGenOptions opts{};
+  opts.force_q8_workspace =
+      (active_draft_weights_ == "q8" || interfaces::backend_opt_get(opt_.backend_options, "draft_weights") == "q8");
+  interfaces::ResourceManifest m =
+      model_->model_tree() ? model_->generate_tree_manifest(req, opts).manifest : model_->resource_manifest(req);
   if (backend_weight_bytes_by_key_.empty() || m.objects.empty()) return m;
   std::vector<uint64_t> old_bytes(m.objects.size(), 0);
   bool any_changed = false;

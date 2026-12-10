@@ -206,6 +206,7 @@ class Qwen35 final : public Model {
   interfaces::ResourceManifest resource_manifest(const interfaces::ManifestRequest& request) const override;
 
  private:
+  interfaces::ModuleNode build_model_tree(bool force_q8) const;
   void ensure_model_tree() const;
   int attention(const std::string& p, const Config& c, bool draft);
   int gdn(const std::string& p, const Config& c);
@@ -239,6 +240,8 @@ class Qwen35 final : public Model {
   drafters::DrafterRegistry drafters_reg_;
   mutable std::once_flag tree_once_;
   mutable interfaces::ModuleNode cached_tree_;
+  mutable std::once_flag tree_q8_once_;
+  mutable interfaces::ModuleNode cached_tree_q8_;
 };
 
 // "<p>attn.*" (p = "target.L3." or "mtp.L0."): q carries the output gate.
@@ -667,8 +670,7 @@ interfaces::LayerWork Qwen35::layer_work(const interfaces::LayerWorkInput& in) c
   return out;
 }
 
-void Qwen35::ensure_model_tree() const {
-  std::call_once(tree_once_, [this] {
+interfaces::ModuleNode Qwen35::build_model_tree(bool force_q8) const {
     using namespace interfaces;
     const flyx_model_desc& d = desc();
     auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
@@ -704,13 +706,20 @@ void Qwen35::ensure_model_tree() const {
     op_sizing::GenericWorkspaceDims ws{};
     ws.hidden = d.hidden;
     ws.k_max = d.hidden;
+    if (force_q8) ws.q8_parts = true;
     for (int w = 0; w < d.n_weights; ++w) {
       if (d.weights[w].t && is_q8_block(d.weights[w].t->dtype)) ws.q8_parts = true;
+      if (d.weights[w].t &&
+          (d.weights[w].t->dtype == FLYX_DT_NVFP4 || d.weights[w].t->dtype == FLYX_DT_GGML_NVFP4) &&
+          d.weights[w].activations == FLYX_ACT_NVFP4_BF16) {
+        ws.f32_rows = true;
+      }
     }
-    auto add_lora_part = [&](int count, int rank, int in_dim, int out_dim) {
+    auto add_lora_part = [&](int count, int rank, int in_dim, int last_in) {
       if (rank <= 0) return;
       ws.lora = std::max(ws.lora, count * rank);
-      ws.lora_part = std::max(ws.lora_part, std::max(in_dim, out_dim) > 0 ? rank : 0);
+      ws.lora_part = std::max({ws.lora_part, op_sizing::lora_down_part_floats(count * rank, in_dim, 1),
+                               op_sizing::lora_down_part_floats(rank, last_in, 1)});
       ws.k_max = std::max(ws.k_max, rank);
     };
     auto consider_decode_once = [&](std::initializer_list<int> wis, int K) {
@@ -796,6 +805,52 @@ void Qwen35::ensure_model_tree() const {
         int r_max = 0;
         for (const auto& lr : f.lora) r_max = std::max(r_max, lr.rank);
         add_lora_part(2, r_max, f.hidden, f.inter);
+      } else if (blk.kind == FLYX_BLOCK_HEAD) {
+        if (blk.head.lora.rank > 0) {
+          ws.lora = std::max(ws.lora, blk.head.lora.rank);
+          ws.k_max = std::max(ws.k_max, blk.head.lora.rank);
+        }
+      } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+        const auto& g = blk.kv_shared_mtp;
+        ws.has_mtp = true;
+        ws.k_max = std::max({ws.k_max, 2 * g.target_hidden, g.hidden});
+        if (g.float_weights == FLYX_DRAFT_WEIGHTS_Q8) ws.q8_parts = true;
+      } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
+        const auto& e = blk.eagle4;
+        const int eq = e.n_heads * e.head_dim;
+        const int ekv = e.n_kv * e.head_dim;
+        const int en_in = eq + 2 * ekv;
+        ws.has_mtp = true;
+        ws.has_feats = true;
+        ws.proj = std::max({ws.proj, en_in, 2 * e.inter});
+        ws.act = std::max({ws.act, en_in, eq, e.inter});
+        ws.q = std::max(ws.q, eq);
+        ws.n_heads = std::max(ws.n_heads, e.n_heads);
+        ws.head_dim = std::max(ws.head_dim, e.head_dim);
+        ws.k_max = std::max({ws.k_max, 2 * e.hidden, eq, e.inter, e.n_taps * e.target_hidden, e.cand_rank});
+        if (e.float_weights == FLYX_DRAFT_WEIGHTS_Q8) ws.q8_parts = true;
+      } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
+        const auto& df = blk.dflash2;
+        ws.has_feats = true;
+        ws.cx = std::max(ws.cx, df.hidden);
+        ws.ckv = std::max(ws.ckv, df.layers * 2 * df.n_kv * df.head_dim);
+        ws.k_max = std::max({ws.k_max, df.hidden, df.inter, df.n_heads * df.head_dim, df.n_taps * d.hidden});
+        if (df.q8_weights || df.sel_rank == 0 || df.draft_from == 0) ws.q8_parts = true;
+      } else if (blk.kind == FLYX_BLOCK_DSPINE) {
+        const auto& sp = blk.dspine;
+        ws.has_feats = true;
+        ws.cx = std::max(ws.cx, sp.hidden);
+        ws.ckv = std::max(ws.ckv, sp.layers * 2 * sp.n_kv * sp.head_dim);
+        ws.k_max =
+            std::max({ws.k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim, sp.n_taps * d.hidden, sp.code, sp.rank});
+        if (sp.float_weights == FLYX_DRAFT_WEIGHTS_Q8) ws.q8_parts = true;
+      } else if (blk.kind == FLYX_BLOCK_DSPARK) {
+        const auto& sp = blk.dspark;
+        ws.has_feats = true;
+        ws.cx = std::max(ws.cx, sp.hidden);
+        ws.ckv = std::max(ws.ckv, 2 * sp.n_kv * sp.head_dim);
+        ws.k_max = std::max({ws.k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim,
+                             2 * sp.hidden + 2 * sp.markov_rank, sp.markov_rank});
       }
     }
 
@@ -925,13 +980,114 @@ void Qwen35::ensure_model_tree() const {
     }
     root.children.push_back(std::move(body));
 
+    // Optional paged block drafter leaf (DFlash2 / DSpark): emits FLYX_RES_STEP_DRAFTER_CONTEXT matching plan.cpp.
+    {
+      bool has_paged_drafter = false;
+      ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
+      uint64_t dr_bytes = 0;
+      int stage_taps = 0;
+      int dr_kv_idx = 0;
+      for (int b = 0; b < d.n_blocks; ++b) {
+        const flyx_block& blk = d.blocks[b];
+        if (blk.kind == FLYX_BLOCK_DFLASH2) {
+          const auto& df = blk.dflash2;
+          has_paged_drafter = true;
+          dr.dims.hidden = std::max(dr.dims.hidden, df.hidden);
+          dr.dims.n_heads = std::max(dr.dims.n_heads, df.n_heads);
+          dr.dims.n_kv = std::max(dr.dims.n_kv, df.n_kv);
+          dr.dims.head_dim = std::max(dr.dims.head_dim, df.head_dim);
+          dr.dims.inter = std::max(dr.dims.inter, df.inter);
+          dr.dims.n_experts += df.layers;
+          dr.dims.top_k = std::max(dr.dims.top_k, df.block);
+          dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
+          stage_taps = std::max(stage_taps, df.n_taps);
+          for (int w : {df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ}) {
+            dr_bytes += w_packed_bytes(w);
+          }
+          if (df.layers > 0 && df.head_dim > 0) {
+            dr_bytes += align256(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float)) +
+                        2 * op_sizing::kBufferAlignBytes;
+          }
+          if (df.sel_rank > 0 && df.sel_hid < 0) {
+            dr_bytes += align256(uint64_t(FLYX_MAX_ROWS) * uint64_t(df.sel_rank) * sizeof(float)) +
+                        2 * op_sizing::kBufferAlignBytes;
+          }
+          for (int i = 0; i < df.layers; ++i) {
+            const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
+            for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base,
+                          l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj}) {
+              dr_bytes += w_packed_bytes(w);
+            }
+            // df.ctx packs a second stacked copy of each layer's K and V weights.
+            dr_bytes += w_packed_bytes(l.k) + w_packed_bytes(l.v);
+            KvCache dkv{};
+            dkv.n_kv = df.n_kv;
+            dkv.head_dim = df.head_dim;
+            dkv.window = df.window;
+            dkv.allow_fp8 = false;
+            dr.states.push_back({"drafter K/V " + std::to_string(dr_kv_idx), dkv, ObjectKind::kv_exact, true,
+                                 dr_kv_idx});
+            ++dr_kv_idx;
+          }
+        } else if (blk.kind == FLYX_BLOCK_DSPARK) {
+          const auto& sp = blk.dspark;
+          has_paged_drafter = true;
+          dr.dims.hidden = std::max(dr.dims.hidden, sp.hidden);
+          dr.dims.n_heads = std::max(dr.dims.n_heads, sp.n_heads);
+          dr.dims.n_kv = std::max(dr.dims.n_kv, sp.n_kv);
+          dr.dims.head_dim = std::max(dr.dims.head_dim, sp.head_dim);
+          dr.dims.inter = std::max(dr.dims.inter, sp.inter);
+          dr.dims.n_experts += sp.layers;
+          dr.dims.top_k = std::max(dr.dims.top_k, sp.block);
+          dr.dims.shared_inter = std::max(dr.dims.shared_inter, sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
+          dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
+          for (int w : {sp.tok_norm.w, sp.norm.w, sp.markov_ctx_norm.w, sp.mask_embd, sp.markov_ctx_mix,
+                        sp.markov_w1, sp.markov_w2, sp.markov_w2_b, sp.joint_proj, sp.joint_proj_b}) {
+            dr_bytes += w_packed_bytes(w);
+          }
+          for (int i = 0; i < sp.layers; ++i) {
+            const auto& l = d.blocks[sp.first_layer + i].dspark_layer;
+            for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix,
+                          l.q, l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down}) {
+              dr_bytes += w_packed_bytes(w);
+            }
+            KvCache dkv{};
+            dkv.n_kv = sp.n_kv;
+            dkv.head_dim = sp.head_dim;
+            dkv.window = l.window;
+            dkv.allow_fp8 = false;
+            dr.states.push_back({"drafter K/V " + std::to_string(dr_kv_idx), dkv, ObjectKind::kv_exact, true,
+                                 dr_kv_idx});
+            ++dr_kv_idx;
+          }
+        }
+      }
+      if (has_paged_drafter) {
+        dr.dims.lora_rank = stage_taps;
+        WeightBlock dw;
+        dw.name = "drafter weights";
+        dw.kind = ObjectKind::drafter_weights;
+        dw.bytes = dr_bytes;
+        dw.dtype = ws.q8_parts ? FLYX_DT_GGML_Q8_0 : emb_dt;
+        dr.weights.push_back(std::move(dw));
+        dr.scratch_fn = [ws, stage_taps](int rows, bool) -> std::vector<WorkspaceOp> {
+          const uint64_t b = op_sizing::drafter_context_workspace_bytes(rows, ws, stage_taps);
+          return {{"context", b, {{"context", b}}}};
+        };
+        root.children.push_back(std::move(dr));
+      }
+    }
+
     // Even when tied (pl.tied == true), HeadBlock owns output_norm + a GPU head table copy when embed=host,
     // so keep head_weights non-zero (head_bytes) and let ABI 109 report exact packed bytes from HeadBlock.
     root.children.push_back(
         tb.make_head(d.hidden, vocab_out, head_bytes, /*tied=*/false, head_lora_rank, ws.q8_parts, head_dt, head_ws_fn));
 
-    cached_tree_ = std::move(root);
-  });
+    return root;
+}
+
+void Qwen35::ensure_model_tree() const {
+  std::call_once(tree_once_, [this] { cached_tree_ = build_model_tree(/*force_q8=*/false); });
 }
 
 const interfaces::ModuleNode* Qwen35::model_tree() const {
@@ -942,8 +1098,14 @@ const interfaces::ModuleNode* Qwen35::model_tree() const {
 interfaces::GeneratedManifest Qwen35::generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                              const interfaces::ManifestGenOptions& opts,
                                                              const interfaces::TreePlacementSpec* placement) const {
+  interfaces::ManifestGenOptions o = opts;
+  o.drafter_context_before_head = true;
+  if (o.force_q8_workspace) {
+    std::call_once(tree_q8_once_, [this] { cached_tree_q8_ = build_model_tree(/*force_q8=*/true); });
+    return common::generate_tree_manifest(cached_tree_q8_, request, o, placement, /*hooks=*/nullptr);
+  }
   ensure_model_tree();
-  return common::generate_tree_manifest(cached_tree_, request, opts, placement, /*hooks=*/nullptr);
+  return common::generate_tree_manifest(cached_tree_, request, o, placement, /*hooks=*/nullptr);
 }
 
 interfaces::ResourceManifest Qwen35::resource_manifest(const interfaces::ManifestRequest& request) const {

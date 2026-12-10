@@ -313,18 +313,23 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
     const auto t0 = std::chrono::steady_clock::now();
     for (KvBuf& kb : s->kv) {
       if (kb.paged_draft_id < 0 || !kb.kq || kb.paged_kv_hd <= 0) continue;
+      if (s->position < kb.paged_draft_valid_pos) {
+        kb.paged_draft_valid_pos = s->position & ~15;
+      }
       if (s->position > kb.paged_draft_valid_pos) {
-        if (kb.paged_draft_valid_pos == 0) {
-          const size_t q_bytes =
-              size_t(strata_span(s->position)) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
-          CK(cudaMemsetAsync(kb.kq, 0, q_bytes, s->st));
-          CK(cudaMemsetAsync(kb.vq, 0, q_bytes, s->st));
+        const int start_pos = kb.paged_draft_valid_pos & ~15;
+        const size_t tile_bytes = size_t(16) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
+        const size_t off_bytes = size_t(start_pos / 16) * tile_bytes;
+        const size_t end_bytes = size_t(strata_span(s->position) / 16) * tile_bytes;
+        if (end_bytes > off_bytes) {
+          CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(kb.kq) + off_bytes, 0, end_bytes - off_bytes, s->st));
+          CK(cudaMemsetAsync(reinterpret_cast<uint8_t*>(kb.vq) + off_bytes, 0, end_bytes - off_bytes, s->st));
         }
-        mat_from = std::min(mat_from, kb.paged_draft_valid_pos);
+        mat_from = std::min(mat_from, start_pos);
         // Materialization only writes kv_draft (kq/vq/kqs/vqs); only fence system memory when kv_draft itself is host_read.
         KvRef mat_ref = kb.ref();
         mat_ref.host_writes = kb.paged_draft_host_read;
-        materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, kb.paged_draft_valid_pos, s->position, s->st);
+        materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, start_pos, s->position, s->st);
         kb.paged_draft_valid_pos = s->position;
         ++mat_layers;
       }

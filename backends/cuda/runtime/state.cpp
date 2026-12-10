@@ -1186,7 +1186,8 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::rel_attn, r->window == 0,
                                                     r->loop_rank > 0, 0, nullptr, nullptr));
-    } else if (const auto* f = std::get_if<MoeBlock>(&blk); f && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
+    } else if (const auto* f = std::get_if<MoeBlock>(&blk);
+               f && m->need.rel_q > 0 && f->mlp < 0 && f->shared_inter == 0 && !f->router_in) {
       any_rel_moe = true;
       peak = std::max(peak, carve_prefill_workspace(m, R, enclosing_rows, WorkspaceOpKind::moe, false,
                                                     f->loop_rank > 0, f->n_experts, nullptr, nullptr));
@@ -1240,13 +1241,20 @@ uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_s
     ws_id = m->paged->ensure_workspace_va(max_ws);
   }
   auto& objs = m->paged->objects();
-  const auto& rec = objs.get(ws_id);
   const size_t target = vmm::round_up(bytes, objs.granule());
+  if (target > objs.get(ws_id).va_bytes) {
+    if (objs.get(ws_id).mapped_bytes > 0) {
+      if (wait_stream_on_shrink) CK(cudaStreamSynchronize(wait_stream_on_shrink));
+      objs.unmap_device(ws_id);
+    }
+    m->paged->ensure_workspace_va(target);
+  }
+  const auto& rec = objs.get(ws_id);
   if (target < rec.mapped_bytes && wait_stream_on_shrink) {
     CK(cudaStreamSynchronize(wait_stream_on_shrink));
   }
   objs.map_device(ws_id, target);
-  return rec.device_ptr();
+  return objs.get(ws_id).device_ptr();
 }
 
 void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream, bool release_to_driver) {
@@ -2852,12 +2860,59 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
 
 // The state the table declares, for positions [0, s->cap).
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
+  std::vector<int> target_ord_of(m->states.kv.size(), -1);
+  std::vector<int> kv_visit(m->states.kv.size(), -1);
+  std::vector<int> cache_dev_pos(m->states.kv.size(), s->device_positions);
+  {
+    int visit_ord = 0;
+    for (const Block& blk : m->blocks) {
+      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
+        if (r->kv >= 0 && size_t(r->kv) < kv_visit.size() && !m->states.kv[size_t(r->kv)].draft)
+          kv_visit[size_t(r->kv)] = visit_ord++;
+      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+        if (a->kv >= 0 && size_t(a->kv) < kv_visit.size() && !m->states.kv[size_t(a->kv)].draft)
+          kv_visit[size_t(a->kv)] = visit_ord++;
+      } else if (std::holds_alternative<GdnBlock>(blk)) {
+        ++visit_ord;
+      }
+    }
+    int ord = 0;
+    for (size_t i = 0; i < m->states.kv.size(); ++i) {
+      if (!m->states.kv[i].draft) {
+        target_ord_of[i] = ord;
+        if (!s->device_positions_per_cache.empty()) cache_dev_pos[i] = s->device_positions_per_cache[size_t(ord)];
+        ++ord;
+      } else {
+        cache_dev_pos[i] = s->cap;
+      }
+    }
+  }
+  bool any_host_tiered = false;
+  for (size_t i = 0; i < m->states.kv.size(); ++i) {
+    if (tiered_cache(m, m->states.kv[i]) && cache_dev_pos[i] >= 0 && cache_dev_pos[i] < s->cap) {
+      any_host_tiered = true;
+      break;
+    }
+  }
+  bool has_non_rel_global_attn = false;
+  for (const Block& blk : m->blocks) {
+    if (const auto* a = std::get_if<AttnBlock>(&blk)) {
+      if (a->kv >= 0 && size_t(a->kv) < m->states.kv.size() && tiered_cache(m, m->states.kv[size_t(a->kv)])) {
+        has_non_rel_global_attn = true;
+        break;
+      }
+    }
+  }
   // Strata attention reads those caches through a low-bit copy; the query heads each one's attention
   // blocks have, for the shapes its kernels take and the scratch (and none with sinks, which the copy's kernels do not
-  // have, nor with proportional rotary: strata_takes). When ObjectTable holds paged ObjectClass::kv_draft objects,
-  // paged runtime owns both exact KV and low-bit draft copies (0 bytes allocated while Exact; lazily materialized).
+  // have, nor with proportional rotary: strata_takes). When ObjectTable holds paged ObjectClass::kv_draft objects
+  // and caches are not split into tiered host K/V, paged runtime owns both exact KV and 2-bit draft copies.
+  // For non-RelAttn models (whose eager k_attn_prep quantizes pre-rounding float32 K/V), keep explicit FLYX_KV_STRATA
+  // on the eager Strata path so GPU-resident and host-tiered caches produce bit-identical codes and logits.
   const bool use_paged_draft =
-      s->allow_paged_kv && paged::has_paged_kv_draft(m) && m->opt.pageable_kv != PageableKvMode::on;
+      s->allow_paged_kv && paged::has_paged_kv_draft(m) && !any_host_tiered &&
+      !(s->kv_method == FLYX_KV_STRATA && (s->kv_bits != 2 || has_non_rel_global_attn)) &&
+      m->opt.pageable_kv != PageableKvMode::on;
   const bool strata = (s->kv_method == FLYX_KV_STRATA) && !use_paged_draft;
   int nh_most = 0, nkv_most = 0, hd_most = 0, g_hd_most = 0;  // the most of each, and of query heads times head dim
   int paged_nh_most = 0, paged_nkv_most = 0, paged_hd_most = 0, paged_g_hd_most = 0;
@@ -2927,40 +2982,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Priority 2 (pinned up to remaining WDDM budget): as many tiered K/V layers as fit in pinned RAM (zero overhead).
   // Priority 3 (pageable RAM overflow): remaining tiered K/V layers spill cold K/V + scales to VirtualAlloc/mmap
   // (0 bytes WDDM non-local) while keeping a rolling GPU tail ring and hot-pair cache.
-  std::vector<int> target_ord_of(m->states.kv.size(), -1);
-  std::vector<int> kv_visit(m->states.kv.size(), -1);
-  std::vector<int> cache_dev_pos(m->states.kv.size(), s->device_positions);
-  {
-    int visit_ord = 0;
-    for (const Block& blk : m->blocks) {
-      if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
-        if (r->kv >= 0 && size_t(r->kv) < kv_visit.size() && !m->states.kv[size_t(r->kv)].draft)
-          kv_visit[size_t(r->kv)] = visit_ord++;
-      } else if (const auto* a = std::get_if<AttnBlock>(&blk)) {
-        if (a->kv >= 0 && size_t(a->kv) < kv_visit.size() && !m->states.kv[size_t(a->kv)].draft)
-          kv_visit[size_t(a->kv)] = visit_ord++;
-      } else if (std::holds_alternative<GdnBlock>(blk)) {
-        ++visit_ord;
-      }
-    }
-    int ord = 0;
-    for (size_t i = 0; i < m->states.kv.size(); ++i) {
-      if (!m->states.kv[i].draft) {
-        target_ord_of[i] = ord;
-        if (!s->device_positions_per_cache.empty()) cache_dev_pos[i] = s->device_positions_per_cache[size_t(ord)];
-        ++ord;
-      } else {
-        cache_dev_pos[i] = s->cap;
-      }
-    }
-  }
-  bool any_host_tiered = false;
-  for (size_t i = 0; i < m->states.kv.size(); ++i) {
-    if (tiered_cache(m, m->states.kv[i]) && cache_dev_pos[i] >= 0 && cache_dev_pos[i] < s->cap) {
-      any_host_tiered = true;
-      break;
-    }
-  }
   auto is_copy_hosted = [&](int copy_idx, int kv_idx) {
     if (!s->copy_host_per_cache.empty()) {
       const int ord = target_ord_of[size_t(kv_idx)];
@@ -3294,7 +3315,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
     const int paged_v = kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
     const paged::PagedKvPlanes planes =
-        (s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 && !(strata && tiered_cache(m, k)))
+        (s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
+         !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap))))
             ? paged::paged_kv_planes(m, paged_v, positions,
                                      size_t(k.nkv) * size_t(k.hd) * elem, k.fp8,
                                      k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring)
