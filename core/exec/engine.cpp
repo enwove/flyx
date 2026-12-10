@@ -11678,12 +11678,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       // Requote the same load with the observed difference in its own term.
       if (!result.ok && observed_prefill_align > bound_prefill_align &&
           result.refuse_reason.find("requires prefill_align=") != std::string::npos) {
+        const std::string align_refusal = result.refuse_reason;
         bound_prefill_align = observed_prefill_align;
         std::string sizing_error;
         if (rebuild_for_current_model(&req, &sizing_error)) {
-          result = run_new_planner_load(req);
+          auto requoted = run_new_planner_load(req);
+          if (requoted.ok) {
+            result = std::move(requoted);
+          } else {
+            result.refuse_reason = align_refusal + "; requote: " + requoted.refuse_reason;
+          }
         } else if (!sizing_error.empty()) {
-          result.refuse_reason = std::move(sizing_error);
+          result.refuse_reason = align_refusal + "; " + sizing_error;
         }
       }
       if (!result.ok && (observed_weight_overhead > bound_weight_overhead ||
@@ -15715,6 +15721,7 @@ exec::LoopContext Engine::make_unified_loop_context() {
     st.vmm_cost = resource_vmm_cost_;
     st.max_prefill_rows = backend_max_prefill_rows();
     st.min_shape_rows = 512;
+    st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;

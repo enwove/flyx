@@ -1126,12 +1126,14 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       cs.push_back({rows, ManifestOrder::pass_by_pass, 0, rows});
     } else {
       cs = default_candidate_shapes(rows, floor_rows, max_sub);
-      // Drop redundant lbl shapes where sub_rows >= pass_rows (identical to pass_by_pass of the same pass_rows).
+      // Drop redundant lbl shapes where sub_rows >= pass_rows (identical to pass_by_pass of the same pass_rows),
+      // and drop all layer_by_layer shapes when the active backend only runs whole pass_by_pass prefills (e.g. cpu_ref).
       cs.erase(std::remove_if(cs.begin(), cs.end(),
-                              [](const HandPlanShape& sh) {
+                              [&](const HandPlanShape& sh) {
+                                if (sh.order != ManifestOrder::layer_by_layer) return false;
+                                if (!req.state.allow_layer_by_layer) return true;
                                 const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
-                                return sh.order == ManifestOrder::layer_by_layer &&
-                                       (sh.sub_rows <= 0 || sh.sub_rows >= pr);
+                                return sh.sub_rows <= 0 || sh.sub_rows >= pr;
                               }),
                cs.end());
     }

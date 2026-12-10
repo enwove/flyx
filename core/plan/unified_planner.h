@@ -64,6 +64,7 @@ struct RuntimeStateSnapshot {
   std::optional<VmmCostModel> vmm_cost;
   int max_prefill_rows = 16384;
   int min_shape_rows = 512;
+  bool allow_layer_by_layer = true;
   bool include_lent_in_arena = true;
   uint64_t held_granule_bytes = 2ull << 20;
   bool host_tiers_fixed = false;

@@ -4730,11 +4730,17 @@ int device_memory(const std::string& model, const std::string& backend, const st
                           api->estimate_load(&spec->model().desc(), &opts, di.mem_free, di.mem_total, &estimate) == 0 &&
                           api->estimate_load(&plain->model().desc(), &opts, di.mem_free, di.mem_total, &plain_est) == 0 &&
                           api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
-    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes &&
-              without.weights == plain_est.weights_bytes && with.weights >= without.weights,
-          "DSpine weights: " + std::to_string(with.weights) + " bytes resident (estimated " +
-              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(without.weights) + ", draft " +
-              std::to_string(estimate.draft_weights_bytes) + ")");
+    const uint64_t with_resident = with.weights + with.paged_device;
+    const uint64_t plain_resident = without.weights + without.paged_device;
+    const bool plain_ok = without.paged_device > 0
+                              ? (without.weights == 0 && plain_resident > 0 && plain_resident <= plain_est.weights_bytes)
+                              : (without.weights == plain_est.weights_bytes);
+    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes && plain_ok &&
+              with_resident >= plain_resident,
+          "DSpine weights: " + std::to_string(with_resident) + " bytes resident (estimated " +
+              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(plain_resident) +
+              " [legacy " + std::to_string(without.weights) + ", paged " + std::to_string(without.paged_device) +
+              "], draft " + std::to_string(estimate.draft_weights_bytes) + ")");
   }
   return flyx::test::finish("golden_test");
 }
