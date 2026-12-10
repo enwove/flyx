@@ -803,16 +803,32 @@ size_t LayerRing::release_resident_host_caches(flyx_bmodel* m) {
 }
 
 size_t LayerRing::paged_migratable_host_bytes() const {
+  size_t total = paged_migratable_pinned_bytes();
+  for (const auto& img : images) {
+    if (!img.pinned && !img.pageable.empty()) {
+      total += img.bytes;
+    }
+  }
+  return total;
+}
+
+size_t LayerRing::paged_migratable_device_bytes() const {
+  size_t total = buffers_ ? buffers_->bytes() : 0;
+  for (const auto& band : bands_) {
+    if (band.pages.bytes() && !band.pages.chunks().empty() && band.pages.chunks().front().resident()) {
+      total += band.pages.bytes();
+    }
+  }
+  return total;
+}
+
+size_t LayerRing::paged_migratable_pinned_bytes() const {
   size_t total = 0;
   for (const auto& band : bands_) {
     if (band.pages.bytes()) total += band.pages.pinned_bytes();
   }
   for (const auto& img : images) {
-    if (img.pinned) {
-      total += img.bytes;
-    } else if (!img.pageable.empty()) {
-      total += img.bytes;
-    }
+    if (img.pinned) total += img.bytes;
   }
   return total;
 }

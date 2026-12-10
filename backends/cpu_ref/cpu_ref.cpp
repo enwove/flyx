@@ -3503,6 +3503,7 @@ int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
     return fail("seq_size: per-cache boundaries this backend does not place");
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
+  out->unpaged_device = out->device;
   return 0;
 }
 
@@ -3883,6 +3884,7 @@ const flyx_backend_api kApi = {
     nullptr,  // expert_move_room
     nullptr,  // set_resource_plan
     nullptr,  // legacy_migratable_host_bytes
+    nullptr,  // prefill_carried_workspace
 };
 
 }  // namespace

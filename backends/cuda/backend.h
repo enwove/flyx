@@ -2357,6 +2357,8 @@ void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
 uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink = nullptr);
 void unmap_prefill_workspace(flyx_bmodel* m, cudaStream_t wait_stream = nullptr, bool release_to_driver = false);
 int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row);
+int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
+                              uint64_t* carried_bytes_per_row);
 int alloc_prefill_buffers(flyx_bmodel* m, flyx_plan* p, int rows);
 void free_prefill_buffers(flyx_bmodel* m, flyx_plan* p);
 // The device bytes ensure_prefill_rows takes for passes of `rows` rows (the buffers alloc_rows lays out, in the

@@ -85,6 +85,49 @@ interfaces::ManifestRequest hand_plan_request(const HandPlan& plan, const interf
 // visit (sub_rows >= rows) and pass_by_pass are the same steps, so they are the same shape here.
 bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestRequest& actual, std::string* err);
 
+// Real load-time memory budgets for the prefill pass (0 = unchecked).
+struct PrefillBudgets {
+  uint64_t device_bytes = 0;  // held VRAM limit (resident + lent + stream_arena + workspace)
+  uint64_t pinned_bytes = 0;  // live pinned host limit (non-weight pinned + pinned weights + staging ring)
+  uint64_t ram_bytes = 0;     // available private host RAM (pinned peak + private pageable weights)
+};
+
+// Runtime state inputs to compute_prefill_budgets (the single source of truth shared by load fit and solver).
+struct PrefillBudgetInputs {
+  // Device VRAM (all bytes):
+  uint64_t device_total_bytes = 0;            // flyx_memory_info::total (0 = unchecked, e.g. CPU backend)
+  uint64_t device_free_bytes = 0;             // flyx_memory_info::free (excludes desktop, CUDA ctx, active seqs, live pool, legacy)
+  uint64_t device_reserve_floor_bytes = 0;    // flyx_memory_info::reserve_floor (includes WDDM DXGI reserve when active)
+  int64_t device_reserve_override_bytes = -1; // EngineOptions::vram_reserve (< 0 = automatic)
+  uint64_t device_granularity_bytes = 0;      // flyx_memory_info::granularity (VMM piece granule, 0 if non-VMM)
+  bool gpu_memory_paged = false;              // os::gpu_memory_paged() (true on WSL where WDDM is unseen by DXGI)
+  uint64_t live_paged_pool_device_bytes = 0;  // PagePool device bytes already excluded from free
+  uint64_t reclaimable_device_bytes = 0;      // legacy GPU weight bytes freed on paged migration
+  uint64_t pending_unpaged_session_device_bytes = 0;  // primary session arena + graph room if not yet open
+  uint64_t pending_prefill_carried_device_bytes = 0;  // carried workspace allocated at lower_prefill
+
+  // Pinned host (all bytes):
+  uint64_t pinned_cap_bytes = 0;              // api_->host_pinned cap (0 = uncapped)
+  uint64_t pinned_usage_bytes = 0;            // api_->host_pinned current process usage
+  uint64_t live_paged_pinned_bytes = 0;       // current PagedRuntime host pool + HostSlab pinned weights
+  uint64_t reclaimable_pinned_bytes = 0;      // legacy pinned host weights freed on paged migration
+  uint64_t pending_session_pinned_host_bytes = 0; // session pinned bytes (checkpoints/structs) if not yet open
+
+  // Private host RAM (all bytes):
+  uint64_t ram_available_bytes = 0;           // os::system_memory().available (MEMORYSTATUSEX.ullAvailPhys)
+  uint64_t legacy_freed_host_bytes = 0;       // legacy host caches (pinned + pageable) freed on migration
+  uint64_t live_paged_host_bytes = 0;         // current PagedRuntime host pool + HostSlab pinned + pageable weights
+};
+
+// Device reserve used by both paged prefill planning/budgeting and ShapeExecutor::lower_prefill: when the backend
+// allocates in VMM pieces and reports its real allocator + DXGI WDDM floor (`granularity > 0 && live_reserve_floor > 0`),
+// honors `live_reserve_floor` directly without adding un-derived total/40 or +64 MiB margins.
+uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
+                                      uint64_t live_reserve_floor, uint64_t granularity);
+
+// Computes real load-time device, pinned, and private host RAM budgets from live backend/OS observations.
+PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& inputs);
+
 // Refuses (false, *err naming the peak step, what is live there, the need, the budget and the shortfall) when the
 // walk's peak live bytes exceed `device_budget_bytes`, or its LIVE host-backed peak (host_peak_bytes, not the
 // ever-touched sum) exceeds `pinned_budget_bytes`.
@@ -93,5 +136,10 @@ bool check_hand_plan_shape(const HandPlan& plan, const interfaces::ManifestReque
 bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
                          uint64_t device_budget_bytes, uint64_t pinned_budget_bytes, std::string* err,
                          uint64_t ram_budget_bytes = 0, uint64_t legacy_freed_host_bytes = 0);
+
+// Unified prefill fit check against PrefillBudgets (device held VRAM, live pinned peak, and joint private host RAM
+// `host_peak_bytes + private_pageable_bytes <= budgets.ram_bytes`). Shared by runtime validation and the solver.
+bool check_hand_plan_fit(const WalkResult& walk_result, const interfaces::ResourceManifest& manifest,
+                         const PrefillBudgets& budgets, std::string* err);
 
 }  // namespace flyx::plan

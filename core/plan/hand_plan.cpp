@@ -10,6 +10,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/plan/budget.h"
+
 namespace flyx::plan {
 namespace {
 
@@ -463,11 +465,49 @@ bool check_hand_plan_shape(const HandPlan& plan, const ManifestRequest& actual, 
   return true;
 }
 
-bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
-                         uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes,
-                         uint64_t legacy_freed_host_bytes) {
-  if (!wr.valid)
-    return fail(err, std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest"));
+uint64_t paged_prefill_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
+                                      uint64_t live_reserve_floor, uint64_t granularity) {
+  if (granularity > 0 && live_reserve_floor > 0) {
+    return override_bytes >= 0 ? std::max(uint64_t(override_bytes), live_reserve_floor) : live_reserve_floor;
+  }
+  return effective_device_reserve(total_vram, gpu_paged, override_bytes, live_reserve_floor);
+}
+
+PrefillBudgets compute_prefill_budgets(const PrefillBudgetInputs& in) {
+  PrefillBudgets out;
+  if (in.device_total_bytes > 0) {
+    const uint64_t reserve = paged_prefill_device_reserve(
+        in.device_total_bytes, in.gpu_memory_paged, in.device_reserve_override_bytes,
+        in.device_reserve_floor_bytes, in.device_granularity_bytes);
+    const uint64_t usable_base = in.device_free_bytes + in.live_paged_pool_device_bytes + in.reclaimable_device_bytes;
+    const uint64_t non_pool_need =
+        reserve + in.pending_unpaged_session_device_bytes + in.pending_prefill_carried_device_bytes;
+    out.device_bytes = usable_base > non_pool_need ? std::max<uint64_t>(1, usable_base - non_pool_need) : 1;
+  }
+  if (in.pinned_cap_bytes > 0) {
+    const uint64_t reusable = std::min(in.pinned_usage_bytes, in.live_paged_pinned_bytes + in.reclaimable_pinned_bytes);
+    const uint64_t non_weight_pinned =
+        (in.pinned_usage_bytes - reusable) + in.pending_session_pinned_host_bytes;
+    out.pinned_bytes = in.pinned_cap_bytes > non_weight_pinned
+                           ? std::max<uint64_t>(1, in.pinned_cap_bytes - non_weight_pinned)
+                           : 1;
+  }
+  if (in.ram_available_bytes > 0) {
+    const uint64_t total_ram_pool = in.ram_available_bytes + in.legacy_freed_host_bytes + in.live_paged_host_bytes;
+    out.ram_bytes = total_ram_pool > in.pending_session_pinned_host_bytes
+                        ? std::max<uint64_t>(1, total_ram_pool - in.pending_session_pinned_host_bytes)
+                        : 1;
+  }
+  return out;
+}
+
+namespace {
+bool check_device_and_pinned_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
+                                 uint64_t pinned_budget_bytes, std::string* err) {
+  if (!wr.valid) {
+    if (err) *err = std::string("hand plan walk failed: ") + (wr.error ? wr.error : "invalid manifest");
+    return false;
+  }
   // Fit against what the physical VRAM pool actually holds (granule-rounded resident + lent + pre-mapped
   // transient arena), not the unrounded logical sum: the pool maps 2 MiB granules and holds the transient arena
   // for the whole pass.
@@ -475,16 +515,28 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64
       wr.held_peak_bytes > 0 ? wr.held_peak_bytes : (wr.arena_peak_bytes > 0 ? wr.arena_peak_bytes : wr.peak_bytes);
   const int need_step =
       wr.held_peak_bytes > 0 && wr.held_peak_step >= 0 ? wr.held_peak_step : wr.peak_step;
-  if (device_budget_bytes > 0 && device_need > device_budget_bytes)
+  if (device_budget_bytes > 0 && device_need > device_budget_bytes) {
+    if (!err) return false;
     return fail(err, "hand plan does not fit the device budget at " + live_at_step(wr, m, need_step) +
                          ": peak held " + fmt_bytes(device_need) + " (logical peak " + fmt_bytes(wr.peak_bytes) +
                          ") exceeds budget " + fmt_bytes(device_budget_bytes) + " by shortfall " +
                          fmt_bytes(device_need - device_budget_bytes));
-  if (pinned_budget_bytes > 0 && wr.host_peak_bytes > pinned_budget_bytes)
+  }
+  if (pinned_budget_bytes > 0 && wr.host_peak_bytes > pinned_budget_bytes) {
+    if (!err) return false;
     return fail(err, "hand plan does not fit the pinned host budget at step " +
                          std::to_string(wr.host_peak_step) + ": live host-backed peak " +
                          fmt_bytes(wr.host_peak_bytes) + ", budget " + fmt_bytes(pinned_budget_bytes) +
                          ", shortfall " + fmt_bytes(wr.host_peak_bytes - pinned_budget_bytes));
+  }
+  return true;
+}
+}  // namespace
+
+bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64_t device_budget_bytes,
+                         uint64_t pinned_budget_bytes, std::string* err, uint64_t ram_budget_bytes,
+                         uint64_t legacy_freed_host_bytes) {
+  if (!check_device_and_pinned_fit(wr, m, device_budget_bytes, pinned_budget_bytes, err)) return false;
   // Net private pageable RAM fit:
   // `ram_budget_bytes` (`os::system_memory().available`) is observed after backend open(), so it already excludes
   // `legacy_freed_host_bytes` held by legacy LayerRing / MappedExperts weight caches. Paged migration frees those
@@ -496,12 +548,31 @@ bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, uint64
   if (ram_budget_bytes > 0) {
     const uint64_t credited = std::min(wr.private_pageable_bytes, legacy_freed_host_bytes);
     const uint64_t net_private_bytes = wr.private_pageable_bytes - credited;
-    if (net_private_bytes > ram_budget_bytes)
+    if (net_private_bytes > ram_budget_bytes) {
+      if (!err) return false;
       return fail(err, "hand plan does not fit available RAM for its private pageable host copies: final private " +
                            fmt_bytes(wr.private_pageable_bytes) + ", legacy freed " +
                            fmt_bytes(legacy_freed_host_bytes) + ", net need " + fmt_bytes(net_private_bytes) +
                            ", available " + fmt_bytes(ram_budget_bytes) + ", shortfall " +
                            fmt_bytes(net_private_bytes - ram_budget_bytes));
+    }
+  }
+  return true;
+}
+
+bool check_hand_plan_fit(const WalkResult& wr, const ResourceManifest& m, const PrefillBudgets& budgets,
+                         std::string* err) {
+  if (!check_device_and_pinned_fit(wr, m, budgets.device_bytes, budgets.pinned_bytes, err)) return false;
+  if (budgets.ram_bytes > 0) {
+    const uint64_t total_private = wr.host_peak_bytes + wr.private_pageable_bytes;
+    if (total_private > budgets.ram_bytes) {
+      if (!err) return false;
+      return fail(err, "hand plan does not fit private host RAM budget: pinned peak " +
+                           fmt_bytes(wr.host_peak_bytes) + " + private pageable " +
+                           fmt_bytes(wr.private_pageable_bytes) + " = " + fmt_bytes(total_private) +
+                           ", budget " + fmt_bytes(budgets.ram_bytes) + ", shortfall " +
+                           fmt_bytes(total_private - budgets.ram_bytes));
+    }
   }
   return true;
 }

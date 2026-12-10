@@ -79,6 +79,10 @@ struct Args {
   std::vector<std::string> images;   // run --image FILE (repeatable)
   std::vector<std::string> read_files;  // -f FILE, --chat-template FILE: read as the command line is parsed
   std::vector<std::string> command;  // the command line, for a prompt set's record
+  std::string out_file;       // solve-plan --out FILE
+  int solve_rows = 32768;     // solve-plan --rows N
+  int solve_max_sub_rows = 16384; // solve-plan --max-sub-rows N
+  std::string solve_plan_name; // solve-plan --plan-name NAME
   apps::ShapeFlags shape;   // bench --shape-*: the 2D shape a request is forced to (apps/flyx-cli/shape_flags.h)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
@@ -158,7 +162,7 @@ Args parse(int argc, char** argv) {
   if (argc >= 2 && (asks_help(argv[1]) || std::strcmp(argv[1], "help") == 0)) usage(true);
   if (argc < 2) usage();
   a.cmd = argv[1];
-  static const char* const kCommands[] = {"run", "chat", "bench", "tokenize", "template"};
+  static const char* const kCommands[] = {"run", "chat", "bench", "tokenize", "template", "solve-plan"};
   if (std::none_of(std::begin(kCommands), std::end(kCommands), [&](const char* c) { return a.cmd == c; }))
     bad_usage("unknown command '" + a.cmd + "'");
   if (argc < 3) bad_usage(a.cmd + " needs a model: a .gguf or .flyx file, or a Hugging Face name");
@@ -205,6 +209,11 @@ Args parse(int argc, char** argv) {
       if (a.cmd != "bench") bad_usage("--strict applies to bench");
       a.strict = true;
     } else if (s == "--rounds") a.rounds = next();
+    else if (a.cmd == "solve-plan" && s == "--out") a.out_file = next();
+    else if (a.cmd == "solve-plan" && s == "--rows") a.solve_rows = apps::whole_flag("--rows", next(), 1, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--max-sub-rows")
+      a.solve_max_sub_rows = apps::whole_flag("--max-sub-rows", next(), 0, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
     else if (apps::shape_flag(s, next, &a.shape)) {
       if (a.cmd != "bench") bad_usage(s + " applies to bench");
     } else if (apps::engine_flag(s, next, &a.engine)) {
@@ -1109,6 +1118,71 @@ int cmd_template(const Args& a) {
   return 0;
 }
 
+int cmd_solve_plan(const Args& a) {
+#ifdef _WIN32
+  _putenv_s("FLYX_USE_NEW_PLANNER", "1");
+#else
+  setenv("FLYX_USE_NEW_PLANNER", "1", 1);
+#endif
+  Args load_args = a;
+  if (load_args.engine.max_ctx < load_args.solve_rows) {
+    load_args.engine.max_ctx = load_args.solve_rows + 512;
+  }
+  auto e = load(load_args);
+  plan::PrefillBudgets b;
+  std::string err;
+  plan::HandPlanShape shape;
+  shape.rows = a.solve_rows;
+  shape.order = interfaces::ManifestOrder::layer_by_layer;
+  shape.sub_rows = std::min(a.solve_max_sub_rows > 0 ? a.solve_max_sub_rows : a.solve_rows, a.solve_rows);
+  if (!e->prefill_budgets(shape, &b, &err)) {
+    std::fprintf(stderr, "error: prefill_budgets: %s\n", err.c_str());
+    return 1;
+  }
+  std::fprintf(stderr, "runtime prefill budgets: device %.1f MiB, pinned %.1f MiB, ram %.1f MiB\n",
+               double(b.device_bytes) / double(1ull << 20), double(b.pinned_bytes) / double(1ull << 20),
+               double(b.ram_bytes) / double(1ull << 20));
+  plan::ResidencySolverResult solved;
+  if (!e->solve_prefill_plan(a.solve_rows, load_args.engine.max_ctx, a.solve_max_sub_rows, a.solve_plan_name,
+                              &solved, &err)) {
+    std::fprintf(stderr, "error: solve_prefill_plan: %s\n", err.c_str());
+    return 1;
+  }
+  std::fprintf(stderr,
+               "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "
+               "ttft=%.1f ms (pass=%.1f comp=%.1f exp=%.1f vmm=%.1f | dec_cb=%.1f kv_reload=%.1f trans_vmm=%.1f) | "
+               "dec_only=%.1f MiB tail_ovlp=%.1f MiB non_ovlp=(pin=%.1f, pg=%.1f) MiB kv_reload=%.1f MiB | "
+               "held=%.1f MiB res=%.1f MiB pinned=%.1f MiB pg=%.1f MiB privRAM=%.1f MiB\n",
+               solved.hand_plan.shape.pass_rows > 0 ? solved.hand_plan.shape.pass_rows : solved.hand_plan.shape.rows,
+               solved.hand_plan.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp",
+               solved.hand_plan.shape.sub_rows, solved.hand_plan.pull_ahead, solved.hand_plan.stage_ahead,
+               solved.timing.ttft_ms, solved.timing.pass_ms, solved.timing.compute_total_ms,
+               solved.timing.exposed_transfer_total_ms, solved.timing.vmm_pass_total_ms,
+               solved.timing.decode_copy_back_ms, solved.timing.kv_reload_ms, solved.timing.transition_vmm_ms,
+               double(solved.timing.decode_only_weight_bytes) / double(1ull << 20),
+               double(solved.timing.tail_overlapped_decode_bytes) / double(1ull << 20),
+               double(solved.timing.non_overlappable_pinned_bytes) / double(1ull << 20),
+               double(solved.timing.non_overlappable_pageable_bytes) / double(1ull << 20),
+               double(solved.timing.kv_reload_bytes) / double(1ull << 20),
+               double(solved.held_vram_bytes) / double(1ull << 20),
+               double(solved.resident_weight_bytes) / double(1ull << 20),
+               double(solved.pinned_peak_bytes) / double(1ull << 20),
+               double(solved.walk_result.private_pageable_bytes) / double(1ull << 20),
+               double(solved.private_host_ram_bytes) / double(1ull << 20));
+  if (!a.out_file.empty()) {
+    std::ofstream ofs(os::to_path(a.out_file), std::ios::binary);
+    ofs << solved.plan_json;
+    if (!ofs) {
+      std::fprintf(stderr, "error: cannot write %s\n", a.out_file.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "wrote solved plan JSON to %s\n", a.out_file.c_str());
+  } else {
+    print(solved.plan_json);
+  }
+  return 0;
+}
+
 // Whether the executable was called by this name (the last part of argv[0], without a ".exe").
 bool called_as(const char* argv0, std::string_view name) {
   std::string_view s = argv0 ? argv0 : "";
@@ -1161,7 +1235,7 @@ int run_command(int argc, char** argv) {
   if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
     std::string err;
-    const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench";
+    const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench" || a.cmd == "solve-plan";
     EngineOptions files_only;
     files_only.speculative = false;
     files_only.vision = false;
@@ -1178,5 +1252,6 @@ int run_command(int argc, char** argv) {
   if (a.cmd == "bench") return cmd_bench(a);
   if (a.cmd == "tokenize") return cmd_tokenize(a);
   if (a.cmd == "template") return cmd_template(a);
+  if (a.cmd == "solve-plan") return cmd_solve_plan(a);
   usage();
 }

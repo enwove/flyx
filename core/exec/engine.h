@@ -37,6 +37,7 @@
 #include "core/plan/request_plan.h"
 #include "core/plan/residency.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/speed_table.h"
 #include "core/os/os.h"
@@ -495,6 +496,14 @@ class Engine {
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr);
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
+  // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
+  // shared between load-time hand-plan validation and the prefill residency solver.
+  bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
+  // Solves the fastest feasible prefill residency + shape plan for `rows` tokens at context `ctx_len` using
+  // `prefill_budgets()` and the Engine's live SpeedTable / VmmCostModel / decode phase masks.
+  bool solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, const std::string& plan_name,
+                          plan::ResidencySolverResult* out, std::string* err = nullptr,
+                          double stage_bytes_per_ms = 0.0) const;
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and
@@ -1555,6 +1564,7 @@ class Engine {
   uint64_t pre_load_ram_available_ = 0;  // os::system_memory().available captured before legacy host weights load
   std::optional<plan::HandPlan> hand_plan_;
   std::unordered_set<uint64_t> session_pinned_keys_;
+  std::unordered_set<uint64_t> decode_off_gpu_keys_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;

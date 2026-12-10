@@ -132,6 +132,9 @@ struct LayerRing {
   size_t release_resident_host_caches(flyx_bmodel* m);
   // Total legacy host bytes currently held across LayerRing bands and images that migration will free.
   size_t paged_migratable_host_bytes() const;
+  // Total legacy device and pinned host bytes currently held across LayerRing that migration will free.
+  size_t paged_migratable_device_bytes() const;
+  size_t paged_migratable_pinned_bytes() const;
   // Release LayerRing's staging ring and every Band whose users have all been migrated to paged objects.
   void release_paged_blocks(flyx_bmodel* m, std::span<const int> blocks);
   // Stable identity key for grouping visits that share the same physical dense bands (e.g. looped core layers).

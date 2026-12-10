@@ -2470,6 +2470,7 @@ const flyx_backend_api kApi = {
     expert_move_room,
     set_resource_plan,
     legacy_migratable_host_bytes,
+    prefill_carried_workspace,
 };
 
 }  // namespace flyx::cuda

@@ -249,13 +249,21 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
   return 0;
 }
 
-// Usable room is min(free, available) - allocator_floor, so the reserve is free less that room. It exceeds `free` when
-// the local budget is overcommitted: the excess is the room the process must release before a new allocation fits.
-// A release of n backed bytes adds n to both free and available, so room after a release is this signed room plus n.
+// Two independent physical limits bound any new local-VRAM allocation `x`:
+//   1. keep at least `allocator_floor` physical NVML VRAM free so VMM/driver pieces stay off shared host memory
+//      (measured below: 61..73 MiB for 2 MiB pieces, 121..137 MiB for 8 MiB; kPiecesFloor = 256 MiB);
+//   2. stay inside WDDM's DXGI local segment budget (`budget - used`, signed when overcommitted so a release covers
+//      the overcommit before creating usable room).
+// DXGI `budget` already excludes WDDM's OS/desktop reserve (~768 MiB below NVML total); stacking `allocator_floor`
+// below DXGI `available` double-counts WDDM's reserve. Combining both bounds gives:
+//   usable = min(free - allocator_floor, budget - used)
+//   reserve = free - usable = max(allocator_floor, unbudgeted + overcommit)
+// where unbudgeted = free - min(free, budget - min(budget, used)) and overcommit = used - min(budget, used).
 uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor) {
   const uint64_t available = budget - std::min(budget, used);
   const uint64_t unbudgeted = free - std::min(free, available);
-  return unbudgeted + allocator_floor;
+  const uint64_t overcommit = used - std::min(budget, used);
+  return std::max(allocator_floor, unbudgeted + overcommit);
 }
 
 uint64_t wddm_budget_reserve([[maybe_unused]] uint64_t free, uint64_t allocator_floor) {

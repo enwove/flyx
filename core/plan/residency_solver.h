@@ -37,13 +37,6 @@
 
 namespace flyx::plan {
 
-// Real load-time memory budgets for the prefill pass (0 = unchecked).
-struct PrefillBudgets {
-  uint64_t device_bytes = 0;  // held VRAM limit (resident + lent + stream_arena + workspace)
-  uint64_t pinned_bytes = 0;  // live pinned host limit (non-weight pinned + pinned weights + staging ring)
-  uint64_t ram_bytes = 0;     // available private host RAM (pinned peak + pageable weights)
-};
-
 // Counts how each GPU stage in extract_prefill_step_speeds was priced from SpeedTable.
 struct SpeedExtractionStats {
   int exact_stages = 0;               // exact measured point in SpeedTable
@@ -58,7 +51,8 @@ struct PrefillStepSpeeds {
   std::vector<double> step_compute_ms;   // GPU compute time per manifest step (from SpeedTable)
   double pcie_h2d_bytes_per_ms = 0.0;    // measured pinned PCIe H2D rate (B/ms)
   double pcie_d2h_bytes_per_ms = 0.0;    // measured pinned PCIe D2H rate (B/ms)
-  double stage_bytes_per_ms = 0.0;       // measured 1-thread CPU pageable->pinned copy rate (B/ms)
+  double stage_bytes_per_ms = 0.0;       // measured CPU pageable->pinned staging rate (B/ms)
+  double decode_pageable_copy_bytes_per_ms = 0.0;  // multi-thread CPU pageable->pinned copy-back rate (0 = stage rate)
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
   SpeedExtractionStats stats;
 };
@@ -105,8 +99,26 @@ struct PassTiming {
   double stage_total_ms = 0.0;             // total CPU staging busy time (stage_before_first + all stage)
   double vmm_pass_total_ms = 0.0;          // workspace delta + Keep::lent VMM inside the pass
   double vmm_publish_ms = 0.0;             // one-time resident + streaming-arena map at plan publish (informational)
+  double pass_ms = 0.0;                    // prefill pass makespan alone (max(t_gpu, t_copy, t_stage))
+  double decode_copy_back_ms = 0.0;        // non-overlappable decode-only weight copy-back before decode step 0
+  double kv_reload_ms = 0.0;               // reload of decode-resident kv_exact / recurrent_state after prefill
+  double transition_vmm_ms = 0.0;          // prefill<->decode VMM unmap/map/access for non-overlapped + arena granules
+  double ttft_ms = 0.0;                    // pass_ms + decode_copy_back_ms + kv_reload_ms + transition_vmm_ms
+  uint64_t decode_only_weight_bytes = 0;   // decode-resident weight bytes not kept resident in prefill
+  uint64_t tail_overlapped_decode_bytes = 0;  // decode-only weight bytes overlapped via idle VRAM headroom during pass
+  uint64_t non_overlappable_pinned_bytes = 0;
+  uint64_t non_overlappable_pageable_bytes = 0;
+  uint64_t kv_reload_bytes = 0;
   uint64_t stage_bytes_total = 0;          // total bytes copied pageable->pinned during the pass
   std::vector<StepTiming> steps;
+};
+
+// Optional decode-phase transition context for pricing non-overlappable decode weight copy-back, KV/ShortConv reload,
+// and prefill<->decode VMM transition cost into TTFT (empty = single-phase prefill pass only).
+struct DecodeTransitionContext {
+  std::span<const uint8_t> decode_resident_in_other_phase;
+  uint64_t decode_held_peak_bytes = 0;
+  uint64_t held_granule_bytes = 2ull << 20;
 };
 
 // Prices a WalkResult under the exact three-timeline ring overlap model of StepExecutor:
@@ -116,8 +128,11 @@ struct PassTiming {
 //     ranges;
 //   - GPU compute stream starts step s at max(prev_comp_end + step_vmm_ms, pull_end[issuer(s)]) where
 //     issuer(s) = (s < pull_ahead) ? -1 : (s - pull_ahead).
+// When `transition` supplies decode residency, adds non-overlappable decode copy-back, KV reload, and transition VMM
+// into `ttft_ms` and `total_ms` (keeping `pass_ms` for the pass makespan alone).
 PassTiming price_walk_pass(const interfaces::ResourceManifest& manifest, const WalkPlan& plan,
-                           const WalkResult& walk_result, const PrefillStepSpeeds& speeds);
+                           const WalkResult& walk_result, const PrefillStepSpeeds& speeds,
+                           const DecodeTransitionContext* transition = nullptr);
 
 // Serializes a HandPlan into the canonical JSON schema accepted by parse_hand_plan_json (tools/plans/*.json).
 std::string format_hand_plan_json(const HandPlan& plan, const std::string& description = {});
@@ -131,6 +146,10 @@ struct ShapeCandidateSummary {
   bool feasible = false;
   std::string error;
   double total_ms = 0.0;
+  double pass_ms = 0.0;
+  double decode_copy_back_ms = 0.0;
+  double kv_reload_ms = 0.0;
+  double transition_vmm_ms = 0.0;
   double compute_ms = 0.0;
   double exposed_transfer_ms = 0.0;
   double vmm_pass_ms = 0.0;
@@ -169,12 +188,21 @@ struct ResidencySolverInput {
   // Optional per-object flag (empty = single-phase): 1 if another plan in the session (e.g. decode layout) moves the
   // object off GPU, forcing a host copy even when prefill keeps it resident.
   std::vector<uint8_t> moves_off_device_in_other_phase;
+  // Optional per-object flag: 1 if another phase reads the object directly from GPU (Keep::host_read), forcing its
+  // host copy (when not resident) onto pinned host memory rather than pageable RAM.
+  std::vector<uint8_t> pinned_in_other_phase;
+  // Optional per-object flag: 1 if decode keeps the object Keep::resident (weights + visit kv_exact / recurrent_state).
+  // Used together with decode_held_peak_bytes to price non-overlappable decode copy-back, KV reload, and transition VMM.
+  std::vector<uint8_t> decode_resident_in_other_phase;
+  uint64_t decode_held_peak_bytes = 0;
   // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
   // weight residency, host tier, and ring depth.
   ManifestBuilderFn build_manifest;
   SpeedBuilderFn build_speeds;
   OtherPhaseMaskFn build_other_phase_mask;
+  OtherPhaseMaskFn build_pinned_in_other_phase_mask;
+  OtherPhaseMaskFn build_decode_resident_mask;
   std::vector<HandPlanShape> candidate_shapes;
   int min_shape_rows = 512;
   int max_shape_rows = 0;  // 0 = uncapped (up to shape.rows); >0 caps sub-pass rows (e.g. CUDA kMaxPrefillRows=16384)
@@ -189,6 +217,8 @@ struct ResidencySolverInput {
   std::string model_name;
   // Mask passed to WalkOptions::stream_arena_kind_mask (~0u = all kinds).
   uint32_t stream_arena_kind_mask = ~0u;
+  // Passed to WalkOptions::include_lent_in_arena (true when backend packs prefill Keep::lent slices into arena).
+  bool include_lent_in_arena = false;
   // Granule size passed to WalkOptions::held_granule_bytes (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
 };
@@ -204,7 +234,7 @@ struct ResidencySolverResult {
   PassTiming timing;
   uint64_t held_vram_bytes = 0;         // walk_result.arena_peak_bytes
   uint64_t pinned_peak_bytes = 0;       // walk_result.host_peak_bytes
-  uint64_t private_host_ram_bytes = 0;  // walk_result.host_peak_bytes + walk_result.pageable_bytes
+  uint64_t private_host_ram_bytes = 0;  // walk_result.host_peak_bytes + walk_result.private_pageable_bytes
   uint64_t resident_weight_bytes = 0;
   uint64_t streamed_pinned_weight_bytes = 0;
   uint64_t streamed_pageable_weight_bytes = 0;

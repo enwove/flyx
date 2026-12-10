@@ -27,8 +27,10 @@ void migrate_paged_weights_if_needed(flyx_bmodel* m);
 // Called right after PagedRuntime::load_plan(plan).
 void bind_paged_weights(flyx_bmodel* m);
 
-// Legacy host weight bytes currently held on `m` that migrate_weights() frees (0 once migrated or unoffloaded).
+// Legacy weight bytes currently held on `m` that migrate_weights() frees (0 once migrated or unoffloaded).
 uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m);
+uint64_t legacy_migratable_device_bytes(const flyx_bmodel* m);
+uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m);
 
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);

@@ -39,13 +39,8 @@ uint64_t held_vram_of(const WalkResult& wr) {
   return wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
 }
 
-bool fits_budgets(const WalkResult& wr, const PrefillBudgets& budgets) {
-  if (!wr.valid) return false;
-  if (budgets.device_bytes > 0 && held_vram_of(wr) > budgets.device_bytes) return false;
-  if (budgets.pinned_bytes > 0 && wr.host_peak_bytes > budgets.pinned_bytes) return false;
-  const uint64_t private_ram = wr.host_peak_bytes + wr.private_pageable_bytes;
-  if (budgets.ram_bytes > 0 && private_ram > budgets.ram_bytes) return false;
-  return true;
+bool fits_budgets(const ResourceManifest& m, const WalkResult& wr, const PrefillBudgets& budgets) {
+  return check_hand_plan_fit(wr, m, budgets, nullptr);
 }
 
 uint64_t private_ram_of(const WalkResult& wr) { return wr.host_peak_bytes + wr.private_pageable_bytes; }
@@ -285,8 +280,13 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     ev.wr = walk(m, cand_wp, base_wopt);
     if (walk_counter) ++(*walk_counter);
     if (ev.wr.valid) {
-      ev.timing = price_walk_pass(m, cand_wp, ev.wr, input.speeds);
-      ev.feasible = ev.timing.valid && fits_budgets(ev.wr, input.budgets);
+      DecodeTransitionContext trans;
+      trans.decode_resident_in_other_phase = input.decode_resident_in_other_phase;
+      trans.decode_held_peak_bytes = input.decode_held_peak_bytes;
+      trans.held_granule_bytes = base_wopt.held_granule_bytes;
+      ev.timing = price_walk_pass(m, cand_wp, ev.wr, input.speeds,
+                                  input.decode_resident_in_other_phase.empty() ? nullptr : &trans);
+      ev.feasible = ev.timing.valid && fits_budgets(m, ev.wr, input.budgets);
     }
     return ev;
   };
@@ -308,17 +308,32 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   //    For every distinct object byte size M among streamed_weights, evaluate placing all objects with bytes > M
   //    in pinned RAM (capping stage_ring_bytes at (pull_ahead + 1) * M) and packing remaining pinned room with
   //    highest-value streamed objects (startup-critical first, then highest pull_count / byte).
+  const bool has_pin_mask = input.pinned_in_other_phase.size() == m.objects.size();
+  auto is_session_pinned = [&](int id) {
+    return has_pin_mask && id >= 0 && size_t(id) < input.pinned_in_other_phase.size() &&
+           input.pinned_in_other_phase[size_t(id)] != 0;
+  };
+  std::vector<int> pageable_eligible;
+  uint64_t must_pin_bytes = 0;
   uint64_t streamed_total_bytes = 0;
   std::vector<uint64_t> distinct_sizes;
   for (int id : streamed_weights) {
     streamed_total_bytes += m.objects[size_t(id)].bytes;
-    distinct_sizes.push_back(m.objects[size_t(id)].bytes);
+    if (is_session_pinned(id)) {
+      must_pin_bytes += m.objects[size_t(id)].bytes;
+    } else {
+      pageable_eligible.push_back(id);
+      distinct_sizes.push_back(m.objects[size_t(id)].bytes);
+    }
   }
+  if (pageable_eligible.empty()) return all_pinned;
   std::sort(distinct_sizes.begin(), distinct_sizes.end());
   distinct_sizes.erase(std::unique(distinct_sizes.begin(), distinct_sizes.end()), distinct_sizes.end());
 
-  const uint64_t fixed_pinned =
-      all_pinned.wr.host_peak_bytes >= streamed_total_bytes ? (all_pinned.wr.host_peak_bytes - streamed_total_bytes) : 0;
+  const uint64_t base_pinned =
+      (all_pinned.wr.host_peak_bytes >= streamed_total_bytes ? (all_pinned.wr.host_peak_bytes - streamed_total_bytes)
+                                                             : 0) +
+      must_pin_bytes;
 
   // Priority order for keeping streamed weights pinned when pinned memory is scarce:
   //   (a) objects pulled before the pass or staged before step 0 (directly impact startup latency);
@@ -327,7 +342,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   //   (d) earlier first use, then object id.
   const int stage_eff = stage_ahead > 0 ? stage_ahead : pull_ahead;
   const int startup_cutoff = pull_ahead + stage_eff;
-  std::vector<int> pin_order = streamed_weights;
+  std::vector<int> pin_order = pageable_eligible;
   std::sort(pin_order.begin(), pin_order.end(), [&](int a, int b) {
     const bool a_start = meta[size_t(a)].first_use_step >= 0 && meta[size_t(a)].first_use_step < startup_cutoff;
     const bool b_start = meta[size_t(b)].first_use_step >= 0 && meta[size_t(b)].first_use_step < startup_cutoff;
@@ -353,14 +368,14 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   for (uint64_t max_pageable_piece : distinct_sizes) {
     const uint64_t ring_bytes = uint64_t(pull_ahead + 1) * max_pageable_piece;
     uint64_t forced_pinned = 0;
-    for (int id : streamed_weights) {
+    for (int id : pageable_eligible) {
       if (m.objects[size_t(id)].bytes > max_pageable_piece) forced_pinned += m.objects[size_t(id)].bytes;
     }
-    if (fixed_pinned + ring_bytes + forced_pinned > input.budgets.pinned_bytes) continue;
+    if (base_pinned + ring_bytes + forced_pinned > input.budgets.pinned_bytes) continue;
 
-    uint64_t room = input.budgets.pinned_bytes - fixed_pinned - ring_bytes - forced_pinned;
+    uint64_t room = input.budgets.pinned_bytes - base_pinned - ring_bytes - forced_pinned;
     std::vector<uint8_t> cand_pg(m.objects.size(), 0);
-    for (int id : streamed_weights) {
+    for (int id : pageable_eligible) {
       if (m.objects[size_t(id)].bytes <= max_pageable_piece) cand_pg[size_t(id)] = 1;
     }
     for (int id : pin_order) {
@@ -373,7 +388,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     }
     uint64_t startup_pg = 0;
     uint64_t stage_traffic = 0;
-    for (int id : streamed_weights) {
+    for (int id : pageable_eligible) {
       if (!cand_pg[size_t(id)]) continue;
       const auto& om = meta[size_t(id)];
       if (om.first_use_step >= 0 && om.first_use_step < startup_cutoff) startup_pg += om.bytes;
@@ -403,15 +418,15 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       // per-piece lower bound (pull_ahead + 1) * M when steps carry multiple pieces; re-pack using the
       // measured `ev.wr.stage_ring_bytes` before falling back to demotion.
       uint64_t forced_pinned = 0;
-      for (int id : streamed_weights) {
+      for (int id : pageable_eligible) {
         if (m.objects[size_t(id)].bytes > best_M) forced_pinned += m.objects[size_t(id)].bytes;
       }
       const uint64_t non_weight_and_ring =
-          fixed_pinned + ev.wr.stage_ring_bytes + forced_pinned;
+          base_pinned + ev.wr.stage_ring_bytes + forced_pinned;
       if (non_weight_and_ring <= input.budgets.pinned_bytes) {
         uint64_t room2 = input.budgets.pinned_bytes - non_weight_and_ring;
         cand_wp.host_pageable.assign(m.objects.size(), 0);
-        for (int id : streamed_weights) {
+        for (int id : pageable_eligible) {
           if (m.objects[size_t(id)].bytes <= best_M) cand_wp.host_pageable[size_t(id)] = 1;
         }
         for (int id : pin_order) {
@@ -441,10 +456,10 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     }
   }
 
-  // Even making all streamed weights pageable didn't fit pinned_bytes: return the all-pageable walk so callers see
+  // Even making all eligible streamed weights pageable didn't fit pinned_bytes: return the walk so callers see
   // the exact shortfall.
   WalkPlan all_pg = wp;
-  for (int id : streamed_weights) all_pg.host_pageable[size_t(id)] = 1;
+  for (int id : pageable_eligible) all_pg.host_pageable[size_t(id)] = 1;
   return eval_wp(all_pg);
 }
 
@@ -931,7 +946,7 @@ bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTa
 }
 
 PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& plan, const WalkResult& walk_result,
-                           const PrefillStepSpeeds& speeds) {
+                           const PrefillStepSpeeds& speeds, const DecodeTransitionContext* transition) {
   PassTiming out;
   auto fail = [&](const std::string& msg) {
     out.valid = false;
@@ -1096,7 +1111,91 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   // finish_pass() drains copy_stream_, compute_stream_, and stage_thread_.
   const double tail_copy = std::max(0.0, t_copy - t_gpu);
   out.exposed_transfer_total_ms += tail_copy;
-  out.total_ms = std::max({t_gpu, t_copy, t_stage});
+  out.pass_ms = std::max({t_gpu, t_copy, t_stage});
+
+  // Prefill->decode TTFT extension (Section 11.5): price non-overlappable decode-only weights (tail preload overlaps
+  // finished layers greedily into decode_held_peak - prefill_held_peak headroom), KV/ShortConv reload, and VMM
+  // map/unmap/access granules across non_overlapped + kv_reload + prefill_arena.
+  if (transition && !transition->decode_resident_in_other_phase.empty()) {
+    if (transition->decode_resident_in_other_phase.size() != manifest.objects.size()) {
+      return fail("decode_resident_in_other_phase does not match manifest objects");
+    }
+    std::vector<int> last_use_step(manifest.objects.size(), -1);
+    for (int s = 0; s < int(n); ++s) {
+      for (const auto& u : manifest.steps[size_t(s)].uses) {
+        if (u.object >= 0 && size_t(u.object) < last_use_step.size()) {
+          last_use_step[size_t(u.object)] = std::max(last_use_step[size_t(u.object)], s);
+        }
+      }
+    }
+    const uint64_t gran = (speeds.vmm && speeds.vmm->granule_bytes > 0)
+                              ? speeds.vmm->granule_bytes
+                              : (transition->held_granule_bytes > 0 ? transition->held_granule_bytes : (2ull << 20));
+    struct TailCand {
+      int last_step = -1;
+      int id = -1;
+      uint64_t bytes = 0;
+      uint64_t gran_bytes = 0;
+      bool is_pageable = false;
+    };
+    std::vector<TailCand> decode_cands;
+    for (const auto& o : manifest.objects) {
+      if (o.bytes == 0 || o.id < 0 || size_t(o.id) >= transition->decode_resident_in_other_phase.size()) continue;
+      if (transition->decode_resident_in_other_phase[size_t(o.id)] == 0) continue;
+      const Keep prefill_keep = size_t(o.id) < plan.keep.size() ? plan.keep[size_t(o.id)] : Keep::streamed;
+      if (prefill_keep == Keep::resident) continue;
+      if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+        out.kv_reload_bytes += o.bytes;
+      } else if (is_weight_object_kind(o.kind)) {
+        out.decode_only_weight_bytes += o.bytes;
+        const bool is_pg = size_t(o.id) < plan.host_pageable.size() && plan.host_pageable[size_t(o.id)] != 0;
+        const uint64_t gbytes = gran > 0 ? (ceil_granules(o.bytes, gran) * gran) : o.bytes;
+        decode_cands.push_back({last_use_step[size_t(o.id)], o.id, o.bytes, gbytes, is_pg});
+      }
+    }
+    std::sort(decode_cands.begin(), decode_cands.end(), [](const TailCand& a, const TailCand& b) {
+      if (a.last_step != b.last_step) return a.last_step < b.last_step;
+      return a.id < b.id;
+    });
+    uint64_t rem_headroom =
+        (transition->decode_held_peak_bytes > walk_result.held_peak_bytes)
+            ? (transition->decode_held_peak_bytes - walk_result.held_peak_bytes)
+            : 0;
+    for (const TailCand& c : decode_cands) {
+      if (c.last_step >= 0 && c.gran_bytes <= rem_headroom) {
+        rem_headroom -= c.gran_bytes;
+        out.tail_overlapped_decode_bytes += c.bytes;
+      } else if (c.is_pageable) {
+        out.non_overlappable_pageable_bytes += c.bytes;
+      } else {
+        out.non_overlappable_pinned_bytes += c.bytes;
+      }
+    }
+    if (out.non_overlappable_pageable_bytes > 0) {
+      const double r_copy =
+          (speeds.decode_pageable_copy_bytes_per_ms > 0.0 && std::isfinite(speeds.decode_pageable_copy_bytes_per_ms))
+              ? speeds.decode_pageable_copy_bytes_per_ms
+              : r_stage;
+      if (!(r_copy > 0.0) || !std::isfinite(r_copy)) {
+        return fail("stage_bytes_per_ms or decode_pageable_copy_bytes_per_ms must be positive for pageable decode copy-back");
+      }
+      out.decode_copy_back_ms += double(out.non_overlappable_pageable_bytes) / std::min(r_copy, r_h2d);
+    }
+    if (out.non_overlappable_pinned_bytes > 0) {
+      out.decode_copy_back_ms += double(out.non_overlappable_pinned_bytes) / r_h2d;
+    }
+    out.kv_reload_ms = double(out.kv_reload_bytes) / r_h2d;
+    if (speeds.vmm.has_value() && speeds.vmm->valid()) {
+      const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
+      const uint64_t trans_granules =
+          ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes, speeds.vmm->granule_bytes);
+      out.transition_vmm_ms =
+          double(trans_granules) *
+          (speeds.vmm->map_ms_per_granule + speeds.vmm->unmap_ms_per_granule + speeds.vmm->access_ms_per_granule);
+    }
+  }
+  out.ttft_ms = out.pass_ms + out.decode_copy_back_ms + out.kv_reload_ms + out.transition_vmm_ms;
+  out.total_ms = out.ttft_ms;
   out.valid = true;
   return out;
 }
@@ -1197,6 +1296,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
       input.moves_off_device_in_other_phase.size() != m.objects.size()) {
     return fail("solve_prefill_residency: moves_off_device_in_other_phase size does not match manifest objects");
   }
+  if (!input.decode_resident_in_other_phase.empty() &&
+      input.decode_resident_in_other_phase.size() != m.objects.size()) {
+    return fail("solve_prefill_residency: decode_resident_in_other_phase size does not match manifest objects");
+  }
   out.speed_stats = input.speeds.stats;
 
   const std::vector<ObjectMeta> meta = analyze_weight_objects(m, input.moves_off_device_in_other_phase);
@@ -1244,6 +1347,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   WalkOptions wopt;
   wopt.vmm = input.speeds.vmm;
   wopt.stream_arena_kind_mask = input.stream_arena_kind_mask;
+  wopt.include_lent_in_arena = input.include_lent_in_arena;
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
 
@@ -1708,8 +1812,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   desc << "Solved by " << out.search_method << ": held VRAM "
        << (double(out.held_vram_bytes) / double(1ull << 20)) << " MiB, pinned peak "
        << (double(out.pinned_peak_bytes) / double(1ull << 20)) << " MiB, private host RAM "
-       << (double(out.private_host_ram_bytes) / double(1ull << 20)) << " MiB, priced prefill "
-       << out.timing.total_ms << " ms";
+       << (double(out.private_host_ram_bytes) / double(1ull << 20)) << " MiB, priced pass "
+       << out.timing.pass_ms << " ms, decode_copy " << out.timing.decode_copy_back_ms << " ms, kv_reload "
+       << out.timing.kv_reload_ms << " ms, trans_vmm " << out.timing.transition_vmm_ms << " ms, TTFT "
+       << out.timing.ttft_ms << " ms";
   out.plan_json = format_hand_plan_json(out.hand_plan, desc.str());
   return out;
 }
@@ -1775,6 +1881,8 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     sub.build_manifest = {};
     sub.build_speeds = {};
     sub.build_other_phase_mask = {};
+    sub.build_pinned_in_other_phase_mask = {};
+    sub.build_decode_resident_mask = {};
     sub.candidate_shapes.clear();
     sub.manifest = &m;
     sub.shape = sh;
@@ -1784,6 +1892,16 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     } else {
       sub.moves_off_device_in_other_phase.clear();
     }
+    if (input.build_pinned_in_other_phase_mask) {
+      sub.pinned_in_other_phase = input.build_pinned_in_other_phase_mask(m);
+    } else {
+      sub.pinned_in_other_phase.clear();
+    }
+    if (input.build_decode_resident_mask) {
+      sub.decode_resident_in_other_phase = input.build_decode_resident_mask(m);
+    } else {
+      sub.decode_resident_in_other_phase.clear();
+    }
 
     ResidencySolverResult r = solve_single_shape(sub);
     total_walks += r.walks_evaluated;
@@ -1791,6 +1909,10 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     if (r.ok) {
       sum.feasible = true;
       sum.total_ms = r.timing.total_ms;
+      sum.pass_ms = r.timing.pass_ms;
+      sum.decode_copy_back_ms = r.timing.decode_copy_back_ms;
+      sum.kv_reload_ms = r.timing.kv_reload_ms;
+      sum.transition_vmm_ms = r.timing.transition_vmm_ms;
       sum.compute_ms = r.timing.compute_total_ms;
       sum.exposed_transfer_ms = r.timing.exposed_transfer_total_ms;
       sum.vmm_pass_ms = r.timing.vmm_pass_total_ms;

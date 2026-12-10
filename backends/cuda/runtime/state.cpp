@@ -2515,6 +2515,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
+  s.allow_paged_kv = (m->paged != nullptr && m->paged_kv_owner == nullptr);
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t room = 0;  // for its round graphs: the device memory the driver takes for them
@@ -2547,6 +2548,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   const uint64_t locked = s.dry_host_bytes - std::min(s.dry_host_bytes, s.dry_pageable_bytes);
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->pinned = locked;
+  out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
@@ -2588,13 +2590,19 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->total = tot;
   out->process = gpu_process_memory();
   out->reserve_floor = device_reserve_floor();
-  // A temporary shape on a movable model must stay inside the live local segment budget, even when a CUDA
-  // allocation would succeed by paging device allocations into the shared segment.
-  if (m->opt.wddm_budget || !m->opt.layer_residency.empty())
+  // Query live WDDM local-segment headroom whenever WDDM budget or paged residency/Pool is active so temporary
+  // prefill allocations and the solver share the exact same live DXGI limit.
+  if (m->opt.wddm_budget || !m->opt.layer_residency.empty() || m->paged)
     out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
+  out->paged_device = m->paged_dev_bytes.load(std::memory_order_relaxed);
+  out->paged_pinned = m->pinned_weight_bytes.load(std::memory_order_relaxed) +
+                      (m->paged ? uint64_t(m->paged->host_pool().created_bytes()) : 0);
+  out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
+  out->reclaimable_device = paged::legacy_migratable_device_bytes(m);
+  out->reclaimable_pinned = paged::legacy_migratable_pinned_bytes(m);
   return 0;
 }
 

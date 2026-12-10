@@ -106,7 +106,9 @@ extern "C" {
 /* ABI 105: unified transient arena packing per-step workspace [s, s] into the pre-mapped streaming arena
  * (flyx_res_step::workspace_arena_offset), flyx_resource_plan::host_peak_bytes / phase = 3, and
  * flyx_backend_api::legacy_migratable_host_bytes so RAM fit credits legacy host caches freed during migration. */
-#define FLYX_BACKEND_ABI_VERSION 105u
+/* ABI 106: expose live paged/reclaimable memory counters in flyx_memory_info, primary unpaged_device session footprint
+ * in flyx_seq_size, and prefill_carried_workspace so solver and runtime share one source of truth for budgets. */
+#define FLYX_BACKEND_ABI_VERSION 106u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1729,6 +1731,13 @@ typedef struct {
    * session's own use maps (CUDA: the strata pools over the prefill slab).  A narrower width gives back the workspace
    * past max(its own, this).  0: all of it. */
   uint64_t workspace_kept;
+  /* ABI 106: live PagedRuntime pool + HostSlab footprint already excluded from `free`, and legacy weight allocations
+   * about to be freed by paged weight migration (0 once migrated or when PagedRuntime is inactive). */
+  uint64_t paged_device;
+  uint64_t paged_pinned;
+  uint64_t paged_pageable;
+  uint64_t reclaimable_device;
+  uint64_t reclaimable_pinned;
 } flyx_memory_info;
 
 typedef struct flyx_bmodel flyx_bmodel;
@@ -1811,6 +1820,9 @@ typedef struct {
    * at another time (host_pinned) prices the session there with them: where they fit, so do the bytes no spill to
    * pageable memory takes back.  0: none. */
   uint64_t pinned;
+  /* ABI 106: device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers +
+   * VMM padding + page spill ring + decode round graph pool) when paged KV is active, else equal to `device`. */
+  uint64_t unpaged_device;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -2605,6 +2617,9 @@ typedef struct flyx_backend_api {
   /* ABI 105: optional. Return the legacy host weight bytes currently held by `m` that paged migration will free
    * layer-by-layer (0 if unoffloaded or already migrated). */
   int (*legacy_migratable_host_bytes)(flyx_bmodel* m, uint64_t* out_bytes);
+  /* ABI 106: optional. Quote carried-only prefill workspace assuming per-step workspace lives in the streaming arena. */
+  int (*prefill_carried_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
+                                   uint64_t* carried_bytes_per_row);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

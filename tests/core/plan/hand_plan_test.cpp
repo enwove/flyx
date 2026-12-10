@@ -630,6 +630,62 @@ void ring2_on_inkling_manifest(const std::string& plans_dir) {
   }
 }
 
+void prefill_budgets_and_reserve_fit() {
+  constexpr uint64_t kMiB = 1ull << 20;
+  constexpr uint64_t kGiB = 1ull << 30;
+  // On a VMM piece backend reporting its live WDDM/allocator reserve floor, paged_prefill_device_reserve
+  // uses live_reserve_floor directly without adding un-derived total/40 or +64 MiB fixed margins.
+  check(plan::paged_prefill_device_reserve(16 * kGiB, false, -1, 256 * kMiB, 2 * kMiB) == 256 * kMiB,
+        "VMM backend with 256 MiB piece floor keeps 256 MiB (no un-derived total/40 margin)");
+  check(plan::paged_prefill_device_reserve(16 * kGiB, true, -1, 672636928ull, 2 * kMiB) == 672636928ull,
+        "VMM backend with 641.5 MiB DXGI WDDM reserve keeps 641.5 MiB (no +64 MiB margin)");
+  check(plan::paged_prefill_device_reserve(16 * kGiB, false, int64_t(1024 * kMiB), 256 * kMiB, 2 * kMiB) ==
+            1024 * kMiB,
+        "explicit --vram-reserve above floor is honored");
+  check(plan::paged_prefill_device_reserve(16 * kGiB, false, int64_t(128 * kMiB), 256 * kMiB, 2 * kMiB) ==
+            256 * kMiB,
+        "explicit --vram-reserve below floor clamps up to live_reserve_floor");
+
+  // One source of truth: any plan whose held_peak_bytes <= budgets.device_bytes leaves at least carried_workspace
+  // room above reserve at lower_prefill. Model Home WDDM numbers: NVML total 15994.5 MiB, free_with_pool =
+  // 719822848 B (686.48 MiB) + 14818 MiB, unbudgeted WDDM reserve = 672636928 B (641.48 MiB -> 45.00 MiB DXGI room
+  // left above 14818 MiB), carried workspace = 2 MiB, pending unpaged session = 128 MiB.
+  plan::PrefillBudgetInputs home_in;
+  home_in.device_total_bytes = 16302ull * kMiB;
+  home_in.device_free_bytes = 719822848ull + (128 * kMiB) + (14818ull * kMiB);
+  home_in.device_reserve_floor_bytes = 672636928ull;
+  home_in.device_granularity_bytes = 2 * kMiB;
+  home_in.pending_unpaged_session_device_bytes = 128 * kMiB;
+  home_in.pending_prefill_carried_device_bytes = 2 * kMiB;
+  home_in.pinned_cap_bytes = 15000ull * kMiB;
+  home_in.pinned_usage_bytes = 100 * kMiB;
+  home_in.reclaimable_pinned_bytes = 40 * kMiB;
+  home_in.pending_session_pinned_host_bytes = 60 * kMiB;
+  home_in.ram_available_bytes = 16 * kGiB;
+  home_in.legacy_freed_host_bytes = 12 * kGiB;
+  const plan::PrefillBudgets b = plan::compute_prefill_budgets(home_in);
+  const uint64_t expected_dev = (14818ull * kMiB) + 47185920ull - (2 * kMiB);
+  check(b.device_bytes == expected_dev, "compute_prefill_budgets leaves exact carried workspace above DXGI budget");
+  check(b.pinned_bytes == (15000ull * kMiB) - (60 * kMiB + 60 * kMiB),
+        "compute_prefill_budgets credits reclaimable pinned weights and deducts non-weight + pending session pinned");
+  check(b.ram_bytes == 28 * kGiB - (60 * kMiB),
+        "compute_prefill_budgets credits legacy freed host bytes and deducts pending session pinned");
+
+  const ResourceManifest m = three_layers();
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.keep = {Keep::streamed, Keep::streamed, Keep::streamed};
+  plan::WalkResult wr = plan::walk(m, wp);
+  wr.held_peak_bytes = b.device_bytes;
+  wr.host_peak_bytes = 200;
+  wr.private_pageable_bytes = 300;
+  std::string err;
+  check(plan::check_hand_plan_fit(wr, m, b, &err), "unified PrefillBudgets overload accepts exact fit (" + err + ")");
+  plan::PrefillBudgets tight_ram = b;
+  tight_ram.ram_bytes = 499;  // 200 pinned + 300 private pageable = 500 > 499
+  check(!plan::check_hand_plan_fit(wr, m, tight_ram, &err) && contains(err, "shortfall 1 bytes"),
+        "unified PrefillBudgets overload rejects joint pinned+private pageable RAM over 499 B: " + err);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -639,6 +695,7 @@ int main(int argc, char** argv) {
   shape_mismatch_refusals();
   pull_ahead_priced_by_hand();
   fit_refusals_name_the_peak();
+  prefill_budgets_and_reserve_fit();
   ring2_on_inkling_manifest(plans_dir);
   return test::finish("hand_plan_test");
 }

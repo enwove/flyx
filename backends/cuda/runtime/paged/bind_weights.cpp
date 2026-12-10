@@ -1510,12 +1510,13 @@ bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
 }
 
-uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m) {
+template <class LayerRingFn, class ExpertsFn>
+uint64_t sum_legacy_migratable(const flyx_bmodel* m, LayerRingFn&& layer_fn, ExpertsFn&& expert_fn) {
   if (!m || has_paged_weights(m) || !m->offload || !m->offload->layers() ||
       m->offload->layers()->weight_layers().empty()) {
     return 0;
   }
-  uint64_t total = m->offload->layers()->paged_migratable_host_bytes();
+  uint64_t total = layer_fn(*m->offload->layers());
   bool separate_experts = false;
   if (m->offload->maps_experts()) {
     for (const auto& blk : m->blocks) {
@@ -1524,9 +1525,27 @@ uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m) {
         break;
       }
     }
-    if (!separate_experts) total += m->offload->mapped_experts().paged_migratable_host_bytes();
+    if (!separate_experts) total += expert_fn(m->offload->mapped_experts());
   }
   return total;
+}
+
+uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m) {
+  return sum_legacy_migratable(
+      m, [](const LayerRing& lr) { return lr.paged_migratable_host_bytes(); },
+      [](const ExpertAddressSpace& ex) { return ex.paged_migratable_host_bytes(); });
+}
+
+uint64_t legacy_migratable_device_bytes(const flyx_bmodel* m) {
+  return sum_legacy_migratable(
+      m, [](const LayerRing& lr) { return lr.paged_migratable_device_bytes(); },
+      [](const ExpertAddressSpace& ex) { return ex.paged_migratable_device_bytes(); });
+}
+
+uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m) {
+  return sum_legacy_migratable(
+      m, [](const LayerRing& lr) { return lr.paged_migratable_pinned_bytes(); },
+      [](const ExpertAddressSpace& ex) { return ex.paged_migratable_pinned_bytes(); });
 }
 
 bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan) {

@@ -7,6 +7,7 @@
 
 #include "core/os/os.h"
 #include "core/plan/budget.h"
+#include "core/plan/hand_plan.h"
 
 namespace flyx {
 
@@ -322,8 +323,8 @@ bool ShapeExecutor::lower_prefill(const ForcedShape& shape, bool temporary, flyx
       return false;
     }
     if (live.total) {
-      const uint64_t reserve = plan::effective_device_reserve(live.total, os::gpu_memory_paged(), device_reserve_,
-                                                              live.reserve_floor);
+      const uint64_t reserve = plan::paged_prefill_device_reserve(
+          live.total, os::gpu_memory_paged(), device_reserve_, live.reserve_floor, live.granularity);
       const uint64_t room = live.free - std::min(live.free, reserve);
       if (workspace.device_bytes > room) {
         if (err) *err = "prefill workspace shortfall " + std::to_string(workspace.device_bytes - room) +

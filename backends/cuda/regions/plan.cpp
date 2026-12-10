@@ -1520,14 +1520,16 @@ int explicit_prefill_layout(flyx_bmodel* m, const flyx_program& prog, LayerMajor
 }
 }  // namespace
 
-int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row) {
+int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assume_ws_in_arena, uint64_t* bytes,
+                          uint64_t* carried_bytes_per_row) {
   if (!m || !prog || !bytes || !carried_bytes_per_row) return fail("prefill_workspace: missing argument");
   try {
     LayerMajor lm;
     if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
     // When the active prefill PagedRuntime places per-step workspace inside the streaming arena, that arena
     // already holds carve_prefill_workspace; lower_prefill only allocates the carried buffers.
-    const bool ws_in_arena = m->paged && m->paged->owns_prefill_workspace_in_arena(prog->max_rows, lm.sub_rows);
+    const bool ws_in_arena =
+        assume_ws_in_arena || (m->paged && m->paged->owns_prefill_workspace_in_arena(prog->max_rows, lm.sub_rows));
     const size_t layout_bytes = ws_in_arena
                                     ? prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row)
                                     : prefill_layout_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
@@ -1537,6 +1539,15 @@ int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
   } catch (const std::exception& e) {
     return fail_exception(e, "prefill_workspace: ");
   }
+}
+
+int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row) {
+  return prefill_workspace_quote(m, prog, /*assume_ws_in_arena=*/false, bytes, carried_bytes_per_row);
+}
+
+int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
+                              uint64_t* carried_bytes_per_row) {
+  return prefill_workspace_quote(m, prog, /*assume_ws_in_arena=*/true, bytes, carried_bytes_per_row);
 }
 
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {

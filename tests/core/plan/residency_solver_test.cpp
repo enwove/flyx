@@ -100,8 +100,8 @@ void verify_json_roundtrip_and_fit(const ResourceManifest& m, const ResidencySol
   }
   check(tier_match, std::string(label) + ": host_pageable[] round-trips bit-for-bit on streamed objects");
   const bool fit_ok =
-      plan::check_hand_plan_fit(res.walk_result, m, budgets.device_bytes, budgets.pinned_bytes, &err, budgets.ram_bytes);
-  check(fit_ok, std::string(label) + ": passes check_hand_plan_fit (" + err + ")");
+      plan::check_hand_plan_fit(res.walk_result, m, budgets, &err);
+  check(fit_ok, std::string(label) + ": passes check_hand_plan_fit(PrefillBudgets) (" + err + ")");
   if (budgets.device_bytes > 0) {
     check(res.held_vram_bytes <= budgets.device_bytes, std::string(label) + ": held VRAM <= device budget");
   }
@@ -689,6 +689,48 @@ bool load_speed_table_from_files(const std::string& gpu_json_path, const std::st
   return true;
 }
 
+void test_pinned_in_other_phase_constraint() {
+  ResourceManifest m;
+  const int w0 = add_obj(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 256);
+  const int w1 = add_obj(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 1, 256);
+  const int w2 = add_obj(m, "w2", ObjectKind::dense_weights, OwnerKind::layer, 2, 256);
+  const int w3 = add_obj(m, "w3", ObjectKind::dense_weights, OwnerKind::layer, 3, 256);
+  m.steps.push_back(make_step("l0", StepKind::layer, 0, 0, 16, 10, {{w0, 0, 256, Access::read}}));
+  m.steps.push_back(make_step("l1", StepKind::layer, 1, 1, 16, 10, {{w1, 0, 256, Access::read}}));
+  m.steps.push_back(make_step("l2", StepKind::layer, 2, 2, 16, 10, {{w2, 0, 256, Access::read}}));
+  m.steps.push_back(make_step("l3", StepKind::layer, 3, 3, 16, 10, {{w3, 0, 256, Access::read}}));
+
+  plan::WalkOptions fw_opt;
+  fw_opt.held_granule_bytes = 1;
+  const plan::WalkResult floor_wr = plan::walk(m, plan::floor_plan(m), fw_opt);
+
+  PrefillStepSpeeds sp;
+  sp.step_compute_ms = {1.0, 1.0, 1.0, 1.0};
+  sp.pcie_h2d_bytes_per_ms = 256.0;
+  sp.pcie_d2h_bytes_per_ms = 256.0;
+  sp.stage_bytes_per_ms = 128.0;
+
+  ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape = {16, ManifestOrder::pass_by_pass, 0, 0};
+  in.budgets.device_bytes = floor_wr.held_peak_bytes;  // exact floor: no weight fits resident
+  in.budgets.pinned_bytes = 900;   // all-pinned=1024>900; w0 pinned(256) + stage_ring(512) = 768 <= 900
+  in.speeds = sp;
+  in.held_granule_bytes = 1;
+  in.pinned_in_other_phase = {1, 0, 0, 0};  // w0 must stay pinned, remaining weights must go pageable
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+
+  const ResidencySolverResult res = plan::solve_prefill_residency(in);
+  check(res.ok, "solver keeps pinned_in_other_phase object w0 pinned while placing w1..w3 pageable (" + res.error + ")");
+  if (res.ok) {
+    check(res.walk_plan.keep[w0] == Keep::resident || res.walk_plan.host_pageable[w0] == 0,
+          "pinned_in_other_phase w0 is never placed in pageable host RAM");
+    check(res.streamed_pageable_weight_bytes == 768,
+          "only non-session-pinned streamed weights w1..w3 move to pageable RAM");
+  }
+}
+
 void test_real_inkling_model(const std::string& plans_dir) {
   const char* model_path = std::getenv("FLYX_HAND_PLAN_MODEL");
   if (!model_path || !*model_path) {
@@ -1229,6 +1271,99 @@ void test_real_inkling_model(const std::string& plans_dir) {
                     nullptr, &best_128k);
 }
 
+void test_decode_transition_ttft_formula() {
+  ResourceManifest m;
+  m.steps.resize(3);
+  for (int i = 0; i < 3; ++i) m.steps[size_t(i)].name = "s" + std::to_string(i);
+
+  auto add_obj = [&](int id, ObjectKind k, const char* nm, uint64_t bytes) {
+    ResourceObject o;
+    o.id = id;
+    o.kind = k;
+    o.name = nm;
+    o.owner = {OwnerKind::visit, id};
+    o.bytes = bytes;
+    o.key = interfaces::default_object_key(k, o.owner, 0);
+    m.objects.push_back(o);
+  };
+  constexpr uint64_t MiB = 1ull << 20;
+  // Obj 0 (L0 dense, pageable): finished at step 0, fits inside headroom (overlapped -> 0 ms TTFT).
+  add_obj(0, ObjectKind::dense_weights, "w0", 20 * MiB);
+  // Obj 1 (L1 dense, pageable): finished at step 1, leftover after headroom consumed -> priced at min(copy, h2d).
+  add_obj(1, ObjectKind::dense_weights, "w1", 20 * MiB);
+  // Obj 2 (L2 dense, pinned): finished at step 2 -> priced at h2d.
+  add_obj(2, ObjectKind::dense_weights, "w2", 10 * MiB);
+  // Obj 3 (visit KV): reloaded before decode -> priced at h2d.
+  add_obj(3, ObjectKind::kv_exact, "kv", 8 * MiB);
+
+  for (int s = 0; s < 3; ++s) {
+    interfaces::StepUse u;
+    u.object = s;
+    u.slice = 0;
+    u.bytes = m.objects[size_t(s)].bytes;
+    u.access = interfaces::Access::read;
+    m.steps[size_t(s)].uses.push_back(u);
+  }
+  {
+    interfaces::StepUse kvu;
+    kvu.object = 3;
+    kvu.slice = 0;
+    kvu.bytes = 8 * MiB;
+    kvu.access = interfaces::Access::read_write;
+    kvu.write_bytes = 8 * MiB;
+    m.steps[0].uses.push_back(kvu);
+  }
+  m.objects[3].persistent = true;
+
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.pull_ahead = 1;
+  wp.stage_ahead = 1;
+  wp.host_pageable = {1, 1, 0, 0};
+
+  plan::WalkOptions wopt;
+  wopt.held_granule_bytes = 2 * MiB;
+  const plan::WalkResult wr = plan::walk(m, wp, wopt);
+  check(wr.valid, "ttft test walk valid");
+
+  plan::PrefillStepSpeeds sp;
+  sp.step_compute_ms = {10.0, 10.0, 10.0};
+  sp.pcie_h2d_bytes_per_ms = double(50 * MiB);  // 50 MiB/ms
+  sp.pcie_d2h_bytes_per_ms = double(50 * MiB);
+  sp.stage_bytes_per_ms = double(10 * MiB);
+  sp.decode_pageable_copy_bytes_per_ms = double(20 * MiB);  // < h2d (50) -> pageable priced at 20 MiB/ms
+  plan::VmmCostModel vmm;
+  vmm.granule_bytes = 2 * MiB;
+  vmm.map_ms_per_granule = 0.2;
+  vmm.unmap_ms_per_granule = 0.3;
+  vmm.access_ms_per_granule = 0.5;
+  sp.vmm = vmm;  // 1.0 ms per 2 MiB granule for (map + unmap + access)
+
+  plan::DecodeTransitionContext ctx;
+  const std::vector<uint8_t> dec_res = {1, 1, 1, 1};
+  ctx.decode_resident_in_other_phase = dec_res;
+  ctx.decode_held_peak_bytes = wr.held_peak_bytes + 20 * MiB;  // exact 20 MiB headroom overlaps w0 only
+  ctx.held_granule_bytes = 2 * MiB;
+
+  const plan::PassTiming no_trans = plan::price_walk_pass(m, wp, wr, sp);
+  const plan::PassTiming with_trans = plan::price_walk_pass(m, wp, wr, sp, &ctx);
+  check(no_trans.valid && with_trans.valid, "ttft timing valid");
+  check(with_trans.decode_only_weight_bytes == 50 * MiB, "decode_only = 50 MiB");
+  check(with_trans.tail_overlapped_decode_bytes == 20 * MiB, "w0 overlapped in 20 MiB headroom");
+  check(with_trans.non_overlappable_pageable_bytes == 20 * MiB, "w1 is non-overlappable pageable");
+  check(with_trans.non_overlappable_pinned_bytes == 10 * MiB, "w2 is non-overlappable pinned");
+  check(with_trans.kv_reload_bytes == 8 * MiB, "kv reload = 8 MiB");
+  check(std::abs(with_trans.decode_copy_back_ms - (1.0 + 0.2)) < 1e-6,
+        "pageable 20/20=1.0 ms + pinned 10/50=0.2 ms");
+  check(std::abs(with_trans.kv_reload_ms - (8.0 / 50.0)) < 1e-6, "kv reload 8/50 ms");
+  const uint64_t expect_gran = (20 * MiB + 10 * MiB + 8 * MiB + wr.stream_arena_bytes + 2 * MiB - 1) / (2 * MiB);
+  check(std::abs(with_trans.transition_vmm_ms - double(expect_gran) * 1.0) < 1e-6, "transition VMM granules");
+  check(std::abs(with_trans.pass_ms - no_trans.pass_ms) < 1e-6, "pass_ms unchanged");
+  check(std::abs(with_trans.ttft_ms - (with_trans.pass_ms + with_trans.decode_copy_back_ms + with_trans.kv_reload_ms +
+                                      with_trans.transition_vmm_ms)) < 1e-6,
+        "ttft = pass + decode_copy_back + kv_reload + trans_vmm");
+  check(std::abs(with_trans.total_ms - with_trans.ttft_ms) < 1e-6, "total_ms tracks ttft_ms");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1240,6 +1375,8 @@ int main(int argc, char** argv) {
   test_monotonic_device_budget_sweep_synthetic();
   test_joint_shape_and_residency_tradeoff();
   test_row_result_hold_decision();
+  test_pinned_in_other_phase_constraint();
+  test_decode_transition_ttft_formula();
   test_real_inkling_model(plans_dir);
   return test::finish("residency_solver_test");
 }
