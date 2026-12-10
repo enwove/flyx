@@ -232,6 +232,8 @@ class Generation {
   bool round_ready() const;
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
+  // Ensure the backend's active resource plan is in decode phase (phase 1) for this generation.
+  bool ensure_decode_resource_plan(std::string* err = nullptr);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
   // Follow with commit_round() for the selected candidate before launching.
   bool round_candidates(std::vector<RoundCandidate>* out);

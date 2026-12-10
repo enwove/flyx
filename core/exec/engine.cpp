@@ -14001,11 +14001,18 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   // The embedding streams from host unless the options keep it on the device (embed=gpu): where the backend places it by
   // itself (embed=host, what a tight device takes), an exact layout otherwise puts it on the device and the open overshoots
   // the room the scalar fit left.
-  // DSpark gathers its anchor rows directly through the pinned embedding alias.
-  // Other drafters retain their existing placement.
+  // Only FLYX_BLOCK_DSPARK reads the embedding through its pinned alias; every other drafter block
+  // (including DeepSpec's DSpark, which uses FLYX_BLOCK_DFLASH2) pins the embedding on device.
   bool needs_device_embed = interfaces::backend_opt_get(opt_.backend_options, "embed") == "gpu";
-  for (int d = 0; d < model_->drafters(); ++d)
-    needs_device_embed |= std::string_view(model_->drafter_name(d)) != "dspark";
+  const flyx_model_desc& desc = model_->desc();
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const int32_t k = desc.blocks[i].kind;
+    if (k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DSPINE || k == FLYX_BLOCK_EAGLE4 ||
+        k == FLYX_BLOCK_KV_SHARED_MTP || k == FLYX_BLOCK_DV) {
+      needs_device_embed = true;
+      break;
+    }
+  }
   layers->push_back({needs_device_embed ? 1 : 0, 0});  // embed
   for (int l = 0; l < n_layers; ++l) {
     const int n = meta[size_t(l)].n_experts > 0 ? std::min(meta[size_t(l)].n_experts, cap_experts) : 0;
@@ -14782,6 +14789,7 @@ bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShap
 }  // namespace
 
 bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   if (!seed_only && !hand_plan_ && !resource_plan_error_.empty() &&
       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
@@ -14808,13 +14816,14 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
                          cached_decode_plan_.vmm_granule_bytes == vmm_gran &&
                          layer_shapes_equal(cached_decode_plan_.layers, target);
   if (cache_hit) {
-    if (active_resource_phase_ == 1) return true;
+    if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0) return true;
     if (api_->set_resource_plan(bm_, cached_decode_plan_.flat.c_plan()) != 0) {
       const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
       resource_plan_error_ = berr ? berr : "set_resource_plan failed";
       if (err) *err = resource_plan_error_;
       return false;
     }
+    plan_allocator_.invalidate_active_phase();
     for (uint64_t k : cached_decode_plan_.host_read_keys) session_pinned_keys_.insert(k);
     active_resource_phase_ = 1;
     active_prefill_res_rows_ = 0;
@@ -14917,6 +14926,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     cached_decode_plan_.host_read_keys = std::move(host_read_keys);
   }
   if (!seed_only) {
+    plan_allocator_.invalidate_active_phase();
     active_resource_phase_ = 1;
     active_prefill_res_rows_ = 0;
     active_prefill_res_layers_.clear();
@@ -14924,9 +14934,19 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   return true;
 }
 
+void Engine::note_resource_phase(int phase) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  active_resource_phase_ = phase;
+  if (phase != 0) {
+    active_prefill_res_rows_ = 0;
+    active_prefill_res_layers_.clear();
+  }
+}
+
 bool Engine::ensure_decode_resource_plan(std::string* err) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
-  if (active_resource_phase_ == 1) return true;
+  if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0) return true;
   if (active_resource_phase_ < 0 && default_resource_layers_.empty()) return true;
   return publish_decode_resource_plan(default_resource_layers_, err);
 }
@@ -14934,6 +14954,7 @@ bool Engine::ensure_decode_resource_plan(std::string* err) {
 bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
                                                      std::span<const LayerShape> layers, std::string* err,
                                                      int64_t pos_begin, int request_rows) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || width <= 0) return true;
   if (!hand_plan_ && !resource_plan_error_.empty() &&
       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
@@ -15001,6 +15022,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
       if (err) *err = std::string("set_resource_plan (prefill): ") + resource_plan_error_;
       return false;
     }
+    plan_allocator_.invalidate_active_phase();
     active_resource_phase_ = 0;
     active_prefill_res_rows_ = width;
     active_prefill_res_pos_ = req.pos_begin;
@@ -15096,6 +15118,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   cached_prefill_plan_.session_pinned_count = session_pinned_keys_.size();
   cached_prefill_plan_.layers.assign(target.begin(), target.end());
   cached_prefill_plan_.flat = std::move(flat);
+  plan_allocator_.invalidate_active_phase();
   active_resource_phase_ = 0;
   active_prefill_res_rows_ = width;
   active_prefill_res_pos_ = req.pos_begin;
@@ -15108,6 +15131,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
 
 bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin,
                                            const plan::OffloadPlan* planned, std::string* err, int request_rows) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return true;
   if (!hand_plan_ && !resource_plan_error_.empty() &&
       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
@@ -15593,6 +15617,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
 }
 
 void Engine::clear_unified_runtime() {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (api_) {
     for (auto& [key, p] : unified_prefill_plans_) {
       if (p) api_->plan_free(p);

@@ -502,7 +502,9 @@ bool Generation::prefill(bool wait) {
   const bool use_request_prefill_plan = plan::use_new_planner() && !e_->owns_forced_shape(*s_);
   const bool use_unified_prefill = unified_active_ && !use_request_prefill_plan && !e_->owns_forced_shape(*s_);
   flyx_plan* unified_handle = nullptr;
+  std::unique_lock<std::recursive_mutex> resource_lock(e_->resource_plan_mu(), std::defer_lock);
   if (use_unified_prefill) {
+    resource_lock.lock();
     if (unified_prefill_timing_pending_ && unified_prefill_pass_rows_ > 0) {
       unified_record_prefill_metrics(unified_prefill_pass_rows_, unified_prefill_pass_pos_,
                                      std::max(0.0, os::now_ms() - unified_prefill_pass_t0_));
@@ -638,6 +640,7 @@ bool Generation::prefill(bool wait) {
                                                          : e_->active_prefill_plan(*s_);
   if (!active_pf_plan) return fail("prefill refused: no lowered prefill plan handle", false);
   if (!use_unified_prefill) {
+    resource_lock.lock();
     std::string publish_err;
     if (!e_->publish_prefill_resource_plan(*s_, end - pos_, pos_, use_request_prefill_plan ? &step4_prefill_plan_ : nullptr,
                                            &publish_err, n_))
@@ -652,8 +655,10 @@ bool Generation::prefill(bool wait) {
   bool waited_for_pass = false;
   if (!multimodal) {
     ++shadow_passes_;
-    if (api_->prefill(active_pf_plan, s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr) !=
-        0)
+    const int prefill_rc =
+        api_->prefill(active_pf_plan, s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr);
+    if (resource_lock.owns_lock()) resource_lock.unlock();
+    if (prefill_rc != 0)
       return fail(std::string("prefill: ") + api_->last_error(), true);
     if (epoch) {
       int ready = 0;
@@ -737,7 +742,9 @@ bool Generation::prefill(bool wait) {
       }
     }
     ++shadow_passes_;
-    if (api_->prefill_ex(active_pf_plan, s_->seq(), &in, sample ? &g_ : nullptr) != 0)
+    const int prefill_rc = api_->prefill_ex(active_pf_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+    if (resource_lock.owns_lock()) resource_lock.unlock();
+    if (prefill_rc != 0)
       return fail(std::string("prefill_ex: ") + api_->last_error(), true);
   }
   if (trace_prefill_pass) {
@@ -1590,7 +1597,10 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
     }
     plan = explicit_plan;
   }
+  const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
+  int launch_rc = 0;
   {
+    std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
     std::string dec_err;
     if (unified_active_) {
       // Unified loop stage 1-3 for decode/speculative round:
@@ -1605,15 +1615,16 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
         return false;
       }
+      e_->note_resource_phase(prep.allocated.phase);
     } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
       if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
       fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
       return false;
     }
+    launch_epoch_[in_flight_] = e_->generation_epoch();
+    launch_rc = api_->launch(plan, s_->seq(), &params);
   }
-  launch_epoch_[in_flight_] = e_->generation_epoch();
-  const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
-  if (api_->launch(plan, s_->seq(), &params) != 0) {
+  if (launch_rc != 0) {
     if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
     fail(std::string("launch: ") + api_->last_error(), true);
     return false;
@@ -1651,11 +1662,18 @@ bool Generation::round_ready() const {
 
 bool Generation::next_round(NextRound* out) {
   if (!round_ready()) return false;
+  (void)ensure_decode_resource_plan();
   const RoundChoice round = s_->rounds().next(s_->tokens(), in_flight_);
   prepare_round(round, every_, false, &out->g, &out->plan);
   out->round = round;
   out->rows = round.width + 1;
   return true;
+}
+
+bool Generation::ensure_decode_resource_plan(std::string* err) {
+  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
+  if (unified_active_) return unified_ensure_decode_home(err);
+  return e_->ensure_decode_resource_plan(err);
 }
 
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
@@ -1927,6 +1945,7 @@ bool Generation::finish_up() {
 
 bool Generation::unified_ensure_decode_home(std::string* err) {
   if (!unified_active_) return true;
+  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, live_pos, true);
@@ -1935,6 +1954,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
     if (err) *err = prep.error;
     return false;
   }
+  e_->note_resource_phase(prep.allocated.phase);
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_ctx_bucket_ = unified_ctx_bucket(live_pos);
   unified_replan_due_ = false;
@@ -1970,6 +1990,7 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
     const plan::WorkBatch full_work = build_wide_work(remaining);
     const exec::PreparedStep prep = unified_loop_.prepare_step(full_work);
     if (!prep.ok) return fail(prep.error, false);
+    e_->note_resource_phase(prep.allocated.phase);
     result_.plan_ms += prep.plan_ms;
     unified_prefill_plan_ = prep.plan;
     if (e_->options().verbose) {
@@ -2053,6 +2074,7 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
         if (!chunk_prep.ok) return fail(chunk_prep.error, false);
         result_.plan_ms += chunk_prep.plan_ms;
       }
+      e_->note_resource_phase(chunk_prep.allocated.phase);
       pass_shape = chunk_prep.plan.shape;
       const int eff_first = (pass_shape.pass_rows > 0 && pass_shape.pass_rows < first_rows)
                                 ? pass_shape.pass_rows
@@ -2098,6 +2120,7 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
       if (!chunk_prep.ok) return fail(chunk_prep.error, false);
       result_.plan_ms += chunk_prep.plan_ms;
     }
+    e_->note_resource_phase(chunk_prep.allocated.phase);
     const plan::HandPlanShape pass_shape = chunk_prep.plan.shape;
     const int eff_next = (pass_shape.pass_rows > 0 && pass_shape.pass_rows < next_rows)
                              ? pass_shape.pass_rows

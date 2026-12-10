@@ -502,6 +502,8 @@ class Engine {
                                     bool seed_only = false);
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
+  std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
+  void note_resource_phase(int phase);
 
   // Unified execution loop entry points (core/exec/execution_loop.h):
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
@@ -1595,6 +1597,7 @@ class Engine {
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
   std::string resource_plan_error_;
   std::vector<LayerShape> default_resource_layers_;
+  mutable std::recursive_mutex resource_plan_mu_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;
   int active_resource_phase_ = -1;
   int active_prefill_res_rows_ = 0;

@@ -1039,17 +1039,35 @@ bool Scheduler::launch_rounds() {
     if (lower_failed) continue;
     // A batch the backend refuses (it checks before it runs anything): each round on its own
     // (still using the explicitly lowered batch_plans_[i] honoring picked_plan->cold_path).
-    const bool ok = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
-                                      static_cast<int32_t>(n)) == 0;
-    if (ok && new_planner && b.picked_plan.has_value()) {
-      engine_->step4_record_captured_graph(*b.picked_plan);
+    // Hold engine_->resource_plan_mu() across decode-phase publication and launch_batch so another
+    // session's prefill cannot switch the active resource plan to phase 0 mid-submission.
+    std::string dec_err;
+    bool dec_ok = true;
+    bool ok = false;
+    {
+      std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
+      Generation* g0 = n > 0 ? batch_ready_[b.items[0].session] : nullptr;
+      dec_ok = g0 ? g0->ensure_decode_resource_plan(&dec_err) : engine_->ensure_decode_resource_plan(&dec_err);
+      if (dec_ok) {
+        ok = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
+                               static_cast<int32_t>(n)) == 0;
+        if (ok && new_planner && b.picked_plan.has_value()) {
+          engine_->step4_record_captured_graph(*b.picked_plan);
+        }
+        for (size_t i = 0; i < n; ++i) {
+          Generation* g = batch_ready_[b.items[i].session];
+          if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))
+            g->launched(batch_nr_[i]);
+          else
+            g->launch_failed(api->last_error());
+        }
+      }
     }
-    for (size_t i = 0; i < n; ++i) {
-      Generation* g = batch_ready_[b.items[i].session];
-      if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))
-        g->launched(batch_nr_[i]);
-      else
-        g->launch_failed(api->last_error());
+    if (!dec_ok) {
+      const std::string detail = dec_err.empty() ? "decode resource plan is not active before batch launch" : dec_err;
+      for (size_t i = 0; i < n; ++i) {
+        if (Generation* g = batch_ready_[b.items[i].session]) g->launch_failed(detail);
+      }
     }
   }
   return true;

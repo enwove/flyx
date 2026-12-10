@@ -58,6 +58,10 @@ class PlanAllocator {
   // Reset all cached compiled plans and active-state tracking (called on model reload / close).
   void clear();
 
+  // Invalidate only the tracked active phase when an external Engine::publish_* path directly
+  // called set_resource_plan, without dropping compiled plans or session keys.
+  void invalidate_active_phase() { active_phase_ = -1; }
+
   // Seed session-wide pinned and off-GPU weight keys (from load-time R_home) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
   void seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,

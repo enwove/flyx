@@ -2333,6 +2333,10 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
       drain_model_weight_streams(m);
     }
+    if (m->prefill_ev && (plan->phase == 0u || plan->phase == 1u) && m->paged->has_plan() &&
+        m->paged->plan_phase() != plan->phase) {
+      CK(cudaEventSynchronize(m->prefill_ev));
+    }
     const auto pub_t1 = std::chrono::steady_clock::now();
     bool preserve_resident_kv = false;
     {
