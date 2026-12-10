@@ -382,6 +382,11 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   forget_canvas(s, s->st);
   s->position = position;
   s->round = round;
+  for (auto& kb : s->kv) {
+    if (kb.paged_draft_id >= 0 && kb.paged_draft_valid_pos > position) {
+      kb.paged_draft_valid_pos = position;
+    }
+  }
   s->update_write_hi();
 }
 
@@ -1770,6 +1775,22 @@ int flyx_seq::rewind_floor() const {
 // rounds in flight move it on by at most their rows), the last at most their rows plus this round's further.
 int flyx_seq::strata_phase(int rows) const {
   using namespace flyx::cuda;
+  bool has_paged_draft = false, any_active_paged_draft = false;
+  for (const KvBuf& kb : kv) {
+    if (kb.paged_draft_id >= 0) {
+      has_paged_draft = true;
+      if (kb.kq != nullptr) any_active_paged_draft = true;
+    }
+  }
+  if (has_paged_draft) {
+    if (!any_active_paged_draft) return kStrataNone;
+    if (m->opt.kernels.strata_from > 0) {
+      if (position >= m->opt.kernels.strata_from) return kStrataAll;
+      const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
+      return last < m->opt.kernels.strata_from ? kStrataNone : kStrataBoth;
+    }
+    return kStrataAll;
+  }
   if (kv_method != FLYX_KV_STRATA) return kStrataNone;
   if (position >= strata_from) return kStrataAll;
   const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
@@ -2247,7 +2268,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       if (s->m->paged->plan_phase() == 2u && !paged::has_paged_weights(s->m)) {
         paged::ensure_direct_kv_mapped(s->m, s, s->st);
       } else if (s->m->paged->plan_phase() == 1u) {
-        paged::sync_paged_kv_pointers(s->m, s);
+        paged::sync_paged_kv_pointers(s->m, s, /*materialize_draft=*/true, p->width + 1);
       }
     }
     if (s->m->offload) {
@@ -2875,7 +2896,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::sort(ord, ord + n, [&](int a, int b) { return uintptr_t(seqs[a]) < uintptr_t(seqs[b]); });
 
   if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
-    for (int i = 0; i < n; ++i) paged::sync_paged_kv_pointers(m, seqs[ord[i]]);
+    for (int i = 0; i < n; ++i) paged::sync_paged_kv_pointers(m, seqs[ord[i]], /*materialize_draft=*/true, rows);
   }
   BatchRounds& B = *m->batch;
   bool any_shared = false, any_qsa = false;
@@ -3087,6 +3108,11 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     if (kind == 'R') {
       const int start = out->position - out->n_tokens;
       ring_wrote(s, start, start + std::max(rows, FLYX_MAX_ROWS));
+      for (auto& kb : s->kv) {
+        if (kb.paged_draft_id >= 0 && kb.kq != nullptr && out->position > kb.paged_draft_valid_pos) {
+          kb.paged_draft_valid_pos = out->position;
+        }
+      }
     }
     s->update_write_hi();
     return 0;
@@ -3641,6 +3667,9 @@ int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
   if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
   // A ring is saved as its slots are now: the checkpoint's window must still be there.
   if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    paged::sync_paged_kv_pointers(s->m, s);
+  }
   const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
   *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
   return 0;
@@ -3654,6 +3683,21 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
   return guarded([&] {
     check_idle(s);
+    if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+      paged::sync_paged_kv_pointers(s->m, s);
+      for (KvBuf& kb : s->kv) {
+        const int mat_end = std::max(pos, std::min(s->position, strata_span(pos)));
+        if (kb.paged_draft_id >= 0 && kb.kq && kb.paged_kv_hd > 0 && mat_end > kb.paged_draft_valid_pos) {
+          if (kb.paged_draft_valid_pos == 0) {
+            const size_t q_bytes = size_t(strata_span(mat_end)) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
+            CK(cudaMemsetAsync(kb.kq, 0, q_bytes, s->st));
+            CK(cudaMemsetAsync(kb.vq, 0, q_bytes, s->st));
+          }
+          materialize_strata_from_kv(kb.ref(), kb.nkv, kb.paged_kv_hd, kb.paged_draft_valid_pos, mat_end, s->st);
+          kb.paged_draft_valid_pos = mat_end;
+        }
+      }
+    }
     const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
     const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s, pos), pos, begin, need,
                            s->ckp[c].rope_delta, flags};
@@ -3669,6 +3713,9 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
 
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
   if (!s) return no_sequence("snapshot_load");
+  if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    paged::sync_paged_kv_pointers(s->m, s);
+  }
   SnapshotHeader h{};
   std::string err;
   // The layout depends on the snapshot's position (the rows exact attention computed): its header says which.
@@ -3702,6 +3749,12 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
     s->ring_hi = h.pos;  // as restore: the rings the snapshot's checkpoint saved
     set_params(s, h.pos, anchor, s->round);
+    for (auto& kb : s->kv) {
+      if (kb.paged_draft_id >= 0) {
+        if (kb.kq) kb.paged_draft_valid_pos = std::max(kb.paged_draft_valid_pos, h.pos);
+        else kb.paged_draft_valid_pos = std::min(kb.paged_draft_valid_pos, h.begin);
+      }
+    }
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
     if (s->ple_failed.exchange(false) || std::exchange(s->unread_dropped, false)) {

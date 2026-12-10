@@ -1727,6 +1727,7 @@ struct flyx_seq {
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
+    if (paged_strata_buf) cudaFree(paged_strata_buf);
     release_mapped();
     for (auto e : stage_ready)
       if (e) cudaEventDestroy(e);
@@ -1797,6 +1798,11 @@ struct flyx_seq {
                              std::to_string(strata_rows) + " rows)");
   }
   size_t strata_lse_bytes = 0;  // device bytes of strata.lse (reused for head logits / sampling sort after layers)
+  // Lazy standalone Strata scratch for paged kv_draft (0 bytes allocated while in Exact mode; allocated on first
+  // activation of ObjectClass::kv_draft in sync_paged_kv_pointers and freed in ~flyx_seq).
+  uint8_t* paged_strata_buf = nullptr;
+  size_t paged_strata_buf_bytes = 0;
+  int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
   struct Mapped {
     unsigned long long va = 0, view = 0;
     size_t dev = 0, bytes = 0, va_bytes = 0, stage = 0;  // stage: the view's bytes past dev, its staging's
@@ -2428,6 +2434,9 @@ void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // s->strata_lse_bytes.
 void strata_scratch(const flyx_bmodel* m, flyx_seq* s, flyx::cuda::StrataScratch& st, int rows, int nh, int nkv,
                     int hd, int g_hd = 0);
+// Lazily allocate (or grow) standalone s->strata scratch when a paged kv_draft object first activates.
+// Returns true when the scratch buffer was newly allocated or reallocated (so captured graphs must recapture).
+bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_rows = 0);
 // runtime/tiers.cpp: the copy ring of a session with copies in host memory, by its cap and layout:
 // s->copy_chunk_positions, copy_chunks_cap and copy_ring (strata_copy_chunks a copy at the full context, 0: where
 // copy_ring_buys, kCopyChunksAuto; whole copies where a wide round plan is lowered, flyx_bmodel::wide_round, or where

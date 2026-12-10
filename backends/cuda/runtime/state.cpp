@@ -2651,6 +2651,83 @@ void strata_scratch(const flyx_bmodel* m, flyx_seq* s, StrataScratch& st, int ro
     st.delta = s->alloc<float>(delta_floats);
 }
 
+bool ensure_paged_strata_scratch(const flyx_bmodel* m, flyx_seq* s, int want_rows) {
+  if (!m || !s || s->dry || s->paged_strata_nh <= 0 || s->paged_strata_nkv <= 0 || s->paged_strata_hd <= 0) {
+    return false;
+  }
+  const int rows = std::clamp(std::max({want_rows, m->round_rows, 1}), 1, FLYX_MAX_ROWS);
+  if (s->paged_strata_buf && s->strata_rows >= rows) return false;
+  if (s->paged_strata_buf) {
+    CK(cudaStreamSynchronize(s->st));
+    cudaFree(s->paged_strata_buf);
+    s->paged_strata_buf = nullptr;
+    s->paged_strata_buf_bytes = 0;
+  }
+  StrataScratch& st = s->strata;
+  st = {};
+  st.how.denom =
+      m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom : kv_storage::strata_default_denom(2);
+  st.how.least = m->opt.kernels.strata_least;
+  st.how.recent = m->opt.kernels.strata_recent;
+  st.how.most = m->opt.kernels.strata_most;
+  const int nh = s->paged_strata_nh;
+  const int nkv = s->paged_strata_nkv;
+  const int hd = s->paged_strata_hd;
+  const int g_hd = s->paged_strata_g_hd > 0 ? s->paged_strata_g_hd : (nh / nkv * hd);
+  st.lse_stride = ((s->cap + 1) / 2 + 7) / 8 * 8;
+  st.sel_stride = std::max(1, st.how.groups(s->cap));
+  const int per = m->opt.kernels.strata_chunk;
+  st.chunks = std::clamp((st.lse_stride + per - 1) / per, 1, kStrataSelChunks);
+  if ((st.lse_stride + st.chunks - 1) / st.chunks > kStrataSelChunk)
+    throw std::runtime_error("flyx-cuda: strata attention takes contexts up to " +
+                             std::to_string(2 * kStrataSelChunk * kStrataSelChunks) + " positions");
+  size_t total = 0;
+  auto reserve = [&](size_t bytes) -> size_t {
+    const size_t off = total;
+    total += (bytes + 255u) & ~size_t(255u);
+    return off;
+  };
+  const size_t sel_off = reserve(size_t(rows) * nkv * st.sel_stride * sizeof(int));
+  const size_t sel_n_off = reserve(size_t(rows) * nkv * sizeof(int));
+  size_t lse_off = 0, lse_bytes = 0, cand_off = 0, cand_key_off = 0, cand_n_off = 0, gath_off = 0, gath_key_off = 0;
+  const size_t ncand = size_t(rows) * nkv * st.chunks * st.sel_stride;
+  if (!st.how.recent_only()) {
+    lse_bytes = size_t(rows) * nh * st.lse_stride * sizeof(__half);
+    lse_off = reserve(lse_bytes);
+    cand_off = reserve(ncand * sizeof(int));
+    cand_key_off = reserve(ncand * sizeof(uint32_t));
+    cand_n_off = reserve(size_t(rows) * nkv * st.chunks * sizeof(int));
+    gath_off = reserve(ncand * sizeof(int));
+    gath_key_off = reserve(ncand * sizeof(uint32_t));
+  }
+  const size_t qr_off = reserve(size_t(rows) * nh * hd * sizeof(float));
+  const size_t delta_bytes = size_t(rows) * nkv * kStrataSlices * (2 * size_t(g_hd) + 8) * sizeof(float);
+  const bool alias_delta = !st.how.recent_only() && lse_bytes >= delta_bytes;
+  const size_t delta_off = alias_delta ? lse_off : reserve(delta_bytes);
+  CK(cudaMalloc(&s->paged_strata_buf, total));
+  s->paged_strata_buf_bytes = total;
+  uint8_t* base = s->paged_strata_buf;
+  st.sel = reinterpret_cast<int*>(base + sel_off);
+  st.sel_n = reinterpret_cast<int*>(base + sel_n_off);
+  if (!st.how.recent_only()) {
+    st.lse = reinterpret_cast<__half*>(base + lse_off);
+    st.cand = reinterpret_cast<int*>(base + cand_off);
+    st.cand_key = reinterpret_cast<uint32_t*>(base + cand_key_off);
+    st.cand_n = reinterpret_cast<int*>(base + cand_n_off);
+    st.gathered = reinterpret_cast<int*>(base + gath_off);
+    st.gathered_key = reinterpret_cast<uint32_t*>(base + gath_key_off);
+  }
+  st.qr = reinterpret_cast<float*>(base + qr_off);
+  st.delta = reinterpret_cast<float*>(base + delta_off);
+  s->strata_rows = rows;
+  s->strata_lse_bytes = lse_bytes;
+  if (m->verbose) {
+    std::fprintf(stderr, "flyx-cuda: lazy paged strata scratch allocated: %.1f MiB (rows=%d, cap=%d)\n",
+                 double(total) / double(1 << 20), rows, s->cap);
+  }
+  return true;
+}
+
 namespace {
 // The MTP layer's part of the state table's cache i past 8 of option mtp_window's windows (a whole cache of fewer is
 // small, and its every position read exactly anyway): its draft steps read its last `window` positions exactly and
@@ -2757,11 +2834,22 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
 void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // Strata attention reads those caches through a low-bit copy; the query heads each one's attention
   // blocks have, for the shapes its kernels take and the scratch (and none with sinks, which the copy's kernels do not
-  // have, nor with proportional rotary: strata_takes).
-  const bool strata = s->kv_method == FLYX_KV_STRATA;
+  // have, nor with proportional rotary: strata_takes). When ObjectTable holds paged ObjectClass::kv_draft objects,
+  // paged runtime owns both exact KV and low-bit draft copies (0 bytes allocated while Exact; lazily materialized).
+  const bool use_paged_draft =
+      s->allow_paged_kv && paged::has_paged_kv_draft(m) && m->opt.pageable_kv != PageableKvMode::on;
+  const bool strata = (s->kv_method == FLYX_KV_STRATA) && !use_paged_draft;
   int nh_most = 0, nkv_most = 0, hd_most = 0, g_hd_most = 0;  // the most of each, and of query heads times head dim
+  int paged_nh_most = 0, paged_nkv_most = 0, paged_hd_most = 0, paged_g_hd_most = 0;
   auto check_strata = [&](int kv_idx, int nh, int nkv, int hd, bool sinks = false, bool own_rotary = false) {
     const KvSpec& k = m->states.kv[size_t(kv_idx)];
+    if (use_paged_draft && !k.draft && k.layers == 1 && k.window == 0 && !sinks && !own_rotary &&
+        strata_supported(nh, nkv, hd, 2)) {
+      paged_nh_most = std::max(paged_nh_most, nh);
+      paged_nkv_most = std::max(paged_nkv_most, nkv);
+      paged_g_hd_most = std::max(paged_g_hd_most, nh / nkv * hd);
+      paged_hd_most = std::max(paged_hd_most, hd);
+    }
     if (!strata || !tiered_cache(m, k)) return;
     if (sinks) throw std::runtime_error("strata attention: its low-bit copy's kernels take no attention sinks");
     if (own_rotary)
@@ -3185,8 +3273,22 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.paged_v_id = planes.v_id;
       b.paged_k_scale_off = planes.k_scale_off;
       b.paged_v_scale_off = planes.v_scale_off;
+      b.paged_kv_hd = k.hd;
       b.device_positions = positions;
       b.cap = s->cap;
+      if (use_paged_draft && k.window == 0) {
+        const paged::PagedKvDraft draft =
+            paged::paged_kv_draft(m, target_ord_of[size_t(kv_idx)], s->cap, k.nkv, k.hd, 2);
+        if (draft.bound) {
+          b.paged_draft_id = draft.id;
+          b.paged_draft_vq_off = draft.vq_off;
+          b.paged_draft_kqs_off = draft.kqs_off;
+          b.paged_draft_vqs_off = draft.vqs_off;
+          b.bits = 2;
+          b.words = draft.words;
+          b.grid = m->opt.kernels.strata_grid;
+        }
+      }
       if (s->dry) {  // the paged pool owns these bytes; seq_size still prices the cache whole
         const size_t plane_bytes = size_t(positions) * b.row;
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(plane_bytes));
@@ -3372,6 +3474,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   s->pool_finish();  // the stagings and the copy's device home
   s->forget_hot();
   s->create_stage_stream();  // the copies to those caches' stagings
+  if (use_paged_draft && paged_nh_most > 0) {
+    s->paged_strata_nh = paged_nh_most;
+    s->paged_strata_nkv = paged_nkv_most;
+    s->paged_strata_hd = paged_hd_most;
+    s->paged_strata_g_hd = paged_g_hd_most;
+  }
   if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;
     st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom

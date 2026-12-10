@@ -707,7 +707,8 @@ struct KvBuf {
     r.hot_scale = hot_scale;
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
     if (qsa_host()) r.ring = qsa_cells(), r.sink = qsa.sink, r.ring_pad = qsa.slots * qsa.group;
-    r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host);
+    r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host) || paged_kv_host_read ||
+                    paged_draft_host_read;
     return r;
   }
   // What an attention reads: the caches, or after stage() their views.
@@ -740,13 +741,22 @@ struct KvBuf {
   }
   kv16* k16(int layer = 0) const { return static_cast<kv16*>(k) + size_t(layer) * layer_stride; }
   kv16* v16(int layer = 0) const { return static_cast<kv16*>(v) + size_t(layer) * layer_stride; }
-  // Class 2 (paged K/V): table ids and FP8 scale byte offsets for step-level pointer rebinding into the streaming
-  // arena during prefill and restoration to fixed VAs at pass exit.
+  // Class 2 (paged K/V & KV draft indexer): table ids, byte offsets, host-read flags, and lazy materialization
+  // watermark for step-level pointer rebinding into the streaming arena / shared pool / pinned host backing.
   int paged_visit = -1;
   int paged_k_id = -1;
   int paged_v_id = -1;
   size_t paged_k_scale_off = 0;
   size_t paged_v_scale_off = 0;
+  int paged_draft_id = -1;
+  size_t paged_draft_vq_off = 0;
+  size_t paged_draft_kqs_off = 0;
+  size_t paged_draft_vqs_off = 0;
+  int paged_draft_valid_pos = 0;
+  uint64_t paged_draft_epoch = 0;
+  int paged_kv_hd = 0;
+  bool paged_kv_host_read = false;
+  bool paged_draft_host_read = false;
 
   KvRef draft_ref(int layer) const {
     KvRef r;

@@ -40,6 +40,23 @@ struct PagedKvPlanes {
 PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
                               size_t scale_row, bool ring);
 
+struct PagedKvDraft {
+  int id = -1;
+  int words = 0;
+  size_t vq_off = 0;
+  size_t kqs_off = 0;
+  size_t vqs_off = 0;
+  bool bound = false;
+};
+
+// True when ObjectTable holds at least one ObjectClass::kv_draft object (e.g. Inkling-2 Strata 2-bit indexer).
+bool has_paged_kv_draft(const flyx_bmodel* m);
+
+// Look up a visit's packed ObjectClass::kv_draft object and validate its 256-byte-aligned sub-plane layout
+// [kq][vq][kqs][vqs] against op_sizing::kv_draft_layout(cap, nkv, hd, bits). Leaves device pointers unbound (0 bytes)
+// until sync_paged_kv_pointers activates them under an Indexed decode plan.
+PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nkv, int hd, int bits = 2);
+
 // The visit's ShortConv window VA (win_bytes the backend's win allocation takes), or nullptr when the
 // visit is not covered. Throws on a size disagreement, as above. When out_id is non-null, writes the table id.
 uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id = nullptr);
@@ -52,9 +69,11 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit);
 // (for decode, checkpoints, reset, and direct calibration).
 void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
 
-// Synchronize every paged K/V and ShortConv pointer on `s` to its live ObjectTable base address (shared phase pool
-// offset when decode-pool-resident, fixed VA when session-resident). Called before decode rounds.
-void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s);
+// Synchronize every paged K/V, KV draft, and ShortConv pointer on `s` to its live ObjectTable base address
+// (shared phase pool offset when decode-pool-resident, fixed VA when session-resident, or pinned host_ptr when
+// Keep::host_read). When `materialize_draft` is true and any paged kv_draft is active, lazily allocates standalone
+// s->strata scratch and materializes [paged_draft_valid_pos, s->position) from exact K/V on s->st.
+void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_draft = false, int want_rows = 0);
 
 // Whether [ptr, ptr+bytes) is currently mapped in its object (a direct hold or a resident pin), so a
 // reset may zero it in place; unmapped ranges are zeroed by the next pass's allocate binding instead.

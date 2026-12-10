@@ -28,7 +28,7 @@ double median_of(std::array<double, 5> v) {
 size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 bool is_kv_or_state_kind(ObjectClass k) {
-  return k == ObjectClass::kv_exact || k == ObjectClass::recurrent_state;
+  return k == ObjectClass::kv_exact || k == ObjectClass::kv_draft || k == ObjectClass::recurrent_state;
 }
 
 bool is_weight_class(ObjectClass k) {
@@ -347,6 +347,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   if (!plan) {
     retire_resident_holds();
     last_decode_resident_holds_.clear();
+    host_read_tids_.clear();
+    kv_draft_epoch_.clear();
     session_resident_tids_.clear();
     decode_resident_specs_.clear();
     decode_resident_tids_.clear();
@@ -727,6 +729,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   const bool keep_resident_holds = is_load_va_phase;
   const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
+  std::unordered_set<int> next_host_read_tids;
+  std::vector<int> next_host_read_kv_tids;
   if (plan->phase == 2u) {
     has_seen_phase2_ = true;
     shared_phase_pool_enabled_ = true;
@@ -743,11 +747,19 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   if (!keep_resident_holds) {
     for (uint32_t i = 0; i < plan->n_objects; ++i) {
       const flyx_res_object& fo = plan->objects[i];
-      if (fo.resident == 0 || fo.bytes == 0) continue;
+      if (fo.bytes == 0) continue;
       const int tid = (fo.id >= 0 && uint32_t(fo.id) < next_manifest_to_table.size())
                             ? next_manifest_to_table[size_t(fo.id)]
                             : next_manifest_to_table[i];
-      if (tid >= 0 && is_active(tid)) next_resident.push_back({tid, 0, size_t(fo.bytes), 0});
+      if (tid < 0 || !is_active(tid)) continue;
+      if (fo.resident != 0) {
+        next_resident.push_back({tid, 0, size_t(fo.bytes), 0});
+      } else if (fo.keep == FLYX_RES_KEEP_HOST_READ) {
+        next_host_read_tids.insert(tid);
+        if (is_kv_or_state_kind(table_.get(tid).kind)) {
+          next_host_read_kv_tids.push_back(tid);
+        }
+      }
     }
   }
 
@@ -927,6 +939,23 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     size_t host_peak = 0;
     size_t non_pers_live = 0;
     int host_exceed_step = -1;
+    for (int tid : next_host_read_kv_tids) {
+      const auto& rec = table_.get(tid);
+      if (!rec.external_host && rec.logical_bytes > 0) {
+        const size_t need = vmm::round_up(rec.logical_bytes, gran);
+        size_t& slot = host_live_by_obj[tid];
+        if (need > slot) {
+          host_total += need - slot;
+          slot = need;
+        }
+        size_t& pm = pers_max_wb[tid];
+        if (rec.logical_bytes > pm) {
+          pers_host_total += vmm::round_up(rec.logical_bytes, gran) - vmm::round_up(pm, gran);
+          pm = rec.logical_bytes;
+        }
+      }
+    }
+    if (host_total > host_peak) host_peak = host_total;
     size_t cur_ws_bytes = 0;
     for (size_t si = 0; si < next_lists.steps.size(); ++si) {
       const auto& st = next_lists.steps[si];
@@ -1113,8 +1142,11 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           const ObjectRecord& rec = table_.get(old.object);
           if (!rec.persistent) continue;
           const auto it = incoming_pulls.find(old.object);
+          const bool demoting_to_host_read =
+              (next_host_read_tids.count(old.object) != 0) &&
+              (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state);
           const bool save_whole =
-              preserve_resident_kv &&
+              (preserve_resident_kv || demoting_to_host_read) &&
               (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state);
           if (it == incoming_pulls.end() && !save_whole) continue;
           auto save_span = [&](size_t lo, size_t hi) {
@@ -1240,6 +1272,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
        needed_arena_bytes > 0);
   has_plan_ = true;
   if (!keep_resident_holds) {
+    std::unordered_map<int, size_t> prev_fixed_draft_bytes;
+    for (const auto& sp : fixed_resident_holds_) {
+      if (sp.object >= 0 && table_.get(sp.object).kind == ObjectClass::kv_draft) {
+        prev_fixed_draft_bytes[sp.object] = sp.bytes;
+      }
+    }
+    const auto prev_host_read_tids = std::move(host_read_tids_);
+    host_read_tids_ = std::move(next_host_read_tids);
+
     resident_holds_ = std::move(planned_resident_holds);
     fixed_resident_holds_ = std::move(planned_fixed_holds);
     shared_phase_pool_enabled_ = next_shared_pool_enabled;
@@ -1288,6 +1329,28 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         }
       }
     }
+
+    // Bump kv_draft_epoch_ for any ObjectClass::kv_draft whose backing changed, was clobbered, or went inactive
+    // so sync_paged_kv_pointers lazily rematerializes stale/clobbered Strata buffers on next activation.
+    std::unordered_map<int, size_t> cur_fixed_draft_bytes;
+    for (const auto& sp : fixed_resident_holds_) {
+      if (sp.object >= 0 && table_.get(sp.object).kind == ObjectClass::kv_draft) {
+        cur_fixed_draft_bytes[sp.object] = sp.bytes;
+      }
+    }
+    for (size_t i = 0; i < table_.size(); ++i) {
+      const int tid = int(i);
+      const auto& rec = table_.get(tid);
+      if (rec.kind != ObjectClass::kv_draft) continue;
+      const bool kept_fixed =
+          cur_fixed_draft_bytes.count(tid) != 0 && prev_fixed_draft_bytes.count(tid) != 0 &&
+          cur_fixed_draft_bytes[tid] == prev_fixed_draft_bytes[tid];
+      const bool kept_pool = rec.is_pool_resident() && pool_valid_contents_.count(tid) != 0;
+      const bool kept_host = host_read_tids_.count(tid) != 0 && prev_host_read_tids.count(tid) != 0;
+      if (!kept_fixed && !kept_pool && !kept_host) {
+        kv_draft_epoch_[tid] = next_kv_draft_epoch_++;
+      }
+    }
   }
   if (plan->phase == 1u) {
     decode_resident_specs_ = resident_holds_;
@@ -1329,6 +1392,18 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     const size_t desired_pool = std::max(host_prewarm_bytes, pers_host_total + non_pers_host_peak);
     const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
     if (prewarm_target > host_pool_.created_bytes()) host_pool_.prewarm(prewarm_target);
+    // Ensure full GPU+CPU accessible pinned host backing for every Keep::host_read KV/draft/state object so decode
+    // kernels can read and append tokens directly over PCIe without faults, and mark exact KV host-valid so
+    // continuation prefills pull newly decoded tokens seamlessly.
+    for (int tid : next_host_read_kv_tids) {
+      const auto& rec = table_.get(tid);
+      if (!rec.external_host && rec.logical_bytes > 0) {
+        table_.ensure_host_backing_range(tid, 0, rec.logical_bytes, &load_vmm_stats_);
+        if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+          table_.add_host_valid_range(tid, 0, rec.logical_bytes);
+        }
+      }
+    }
     if (plan->phase == 0u) {
       for (const auto& [tid, max_end] : non_pers_max_wb) table_.set_host_scratch_hint(tid, max_end);
       // Pre-map the pinned host scratch arena once for non-persistent write-back objects (row_result) so per-step

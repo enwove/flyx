@@ -25,6 +25,7 @@ using namespace flyx::optest;
 namespace {
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
+  test_inkling2_materialize_strata();
   test_inkling2_rel_attn();
 }
 

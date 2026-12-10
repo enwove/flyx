@@ -6192,4 +6192,236 @@ void test_inkling2_rel_prep_kv_sc() {
   }
 }
 
+void test_inkling2_materialize_strata() {
+  std::printf("inkling2 materialize_strata_from_kv\n");
+  const int nkv = 4, hd = 128, bits = 2, cap = 64;
+  const int words = StrataLayout(hd, bits).words();
+  const int qpos = strata_positions(cap);
+  const size_t q_words = size_t(qpos) * nkv * words;
+  const size_t g_elems = size_t(cap) * nkv;
+  const int pos_end = 43;
+  const int split_pos = 19;
+
+  for (bool fp8 : {false, true}) {
+    for (int grid_mode : {0, 1}) {
+      seed("inkling2_mat_strata", fp8 ? 1 : 0, grid_mode);
+      const size_t kv_elems = size_t(cap) * nkv * hd;
+      const Vec h_k_src_d = randv(kv_elems, 0.7);
+      const Vec h_v_src_d = randv(kv_elems, 0.7);
+      std::vector<float> h_k_src(kv_elems), h_v_src(kv_elems);
+      for (size_t i = 0; i < kv_elems; ++i) {
+        h_k_src[i] = float(h_k_src_d[i]);
+        h_v_src[i] = float(h_v_src_d[i]);
+      }
+      std::vector<double> h_k_exact(kv_elems, 0.0), h_v_exact(kv_elems, 0.0);
+
+      // Prepare exact stored KV (FP8+scales or binary16) on host + GPU + pinned host (host_read) and exact float64 copy.
+      void *d_k = nullptr, *d_v = nullptr, *h_k_pin = nullptr, *h_v_pin = nullptr;
+      float *d_ks = nullptr, *d_vs = nullptr, *h_ks_pin = nullptr, *h_vs_pin = nullptr;
+      if (fp8) {
+        std::vector<uint8_t> kq8(kv_elems), vq8(kv_elems);
+        std::vector<float> ksc(g_elems), vsc(g_elems);
+        for (int p = 0; p < pos_end; ++p) {
+          for (int kh = 0; kh < nkv; ++kh) {
+            float km = 0.f, vm = 0.f;
+            for (int d = 0; d < hd; ++d) {
+              const size_t at = (size_t(p) * nkv + kh) * hd + d;
+              km = std::max(km, std::fabs(h_k_src[at]));
+              vm = std::max(vm, std::fabs(h_v_src[at]));
+            }
+            const float ks = km / 448.f, vs = vm / 448.f;
+            ksc[size_t(p) * nkv + kh] = ks;
+            vsc[size_t(p) * nkv + kh] = vs;
+            for (int d = 0; d < hd; ++d) {
+              const size_t at = (size_t(p) * nkv + kh) * hd + d;
+              const uint8_t kc = ks > 0.f ? __nv_cvt_float_to_fp8(h_k_src[at] / ks, __NV_SATFINITE, __NV_E4M3) : 0;
+              const uint8_t vc = vs > 0.f ? __nv_cvt_float_to_fp8(h_v_src[at] / vs, __NV_SATFINITE, __NV_E4M3) : 0;
+              kq8[at] = kc;
+              vq8[at] = vc;
+              h_k_exact[at] = double(__half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3))) * double(ks);
+              h_v_exact[at] = double(__half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3))) * double(vs);
+            }
+          }
+        }
+        CK(cudaMalloc(&d_k, kv_elems));
+        CK(cudaMalloc(&d_v, kv_elems));
+        CK(cudaMalloc(&d_ks, g_elems * sizeof(float)));
+        CK(cudaMalloc(&d_vs, g_elems * sizeof(float)));
+        CK(cudaMemcpy(d_k, kq8.data(), kv_elems, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_v, vq8.data(), kv_elems, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_ks, ksc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_vs, vsc.data(), g_elems * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaHostAlloc(&h_k_pin, kv_elems, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_v_pin, kv_elems, cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_ks_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_vs_pin, g_elems * sizeof(float), cudaHostAllocMapped));
+        std::memcpy(h_k_pin, kq8.data(), kv_elems);
+        std::memcpy(h_v_pin, vq8.data(), kv_elems);
+        std::memcpy(h_ks_pin, ksc.data(), g_elems * sizeof(float));
+        std::memcpy(h_vs_pin, vsc.data(), g_elems * sizeof(float));
+      } else {
+        std::vector<kv16> kh16(kv_elems), vh16(kv_elems);
+        for (size_t i = 0; i < kv_elems; ++i) {
+          kh16[i] = __float2half_rn(h_k_src[i]);
+          vh16[i] = __float2half_rn(h_v_src[i]);
+          h_k_exact[i] = double(__half2float(kh16[i]));
+          h_v_exact[i] = double(__half2float(vh16[i]));
+        }
+        CK(cudaMalloc(&d_k, kv_elems * sizeof(kv16)));
+        CK(cudaMalloc(&d_v, kv_elems * sizeof(kv16)));
+        CK(cudaMemcpy(d_k, kh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d_v, vh16.data(), kv_elems * sizeof(kv16), cudaMemcpyHostToDevice));
+        CK(cudaHostAlloc(&h_k_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
+        CK(cudaHostAlloc(&h_v_pin, kv_elems * sizeof(kv16), cudaHostAllocMapped));
+        std::memcpy(h_k_pin, kh16.data(), kv_elems * sizeof(kv16));
+        std::memcpy(h_v_pin, vh16.data(), kv_elems * sizeof(kv16));
+      }
+
+      auto alloc_draft = [&]() {
+        struct DraftBuf {
+          uint32_t *kq = nullptr, *vq = nullptr;
+          __half2 *kqs = nullptr, *vqs = nullptr;
+        } b;
+        CK(cudaMalloc(&b.kq, q_words * sizeof(uint32_t)));
+        CK(cudaMalloc(&b.vq, q_words * sizeof(uint32_t)));
+        CK(cudaMalloc(&b.kqs, g_elems * sizeof(__half2)));
+        CK(cudaMalloc(&b.vqs, g_elems * sizeof(__half2)));
+        CK(cudaMemset(b.kq, 0, q_words * sizeof(uint32_t)));
+        CK(cudaMemset(b.vq, 0, q_words * sizeof(uint32_t)));
+        CK(cudaMemset(b.kqs, 0, g_elems * sizeof(__half2)));
+        CK(cudaMemset(b.vqs, 0, g_elems * sizeof(__half2)));
+        return b;
+      };
+      auto b_full = alloc_draft();
+      auto b_inc = alloc_draft();
+      auto b_host = alloc_draft();
+
+      KvRef kv_full{d_k, d_v, d_ks, d_vs, b_full.kq, b_full.vq, b_full.kqs, b_full.vqs, bits, words, grid_mode};
+      KvRef kv_inc{d_k, d_v, d_ks, d_vs, b_inc.kq, b_inc.vq, b_inc.kqs, b_inc.vqs, bits, words, grid_mode};
+      KvRef kv_host{h_k_pin, h_v_pin, h_ks_pin, h_vs_pin, b_host.kq, b_host.vq, b_host.kqs, b_host.vqs, bits, words,
+                    grid_mode};
+      kv_host.host_writes = true;
+
+      materialize_strata_from_kv(kv_full, nkv, hd, 0, pos_end, 0);
+      materialize_strata_from_kv(kv_inc, nkv, hd, 0, split_pos, 0);
+      materialize_strata_from_kv(kv_inc, nkv, hd, split_pos, pos_end, 0);
+      materialize_strata_from_kv(kv_host, nkv, hd, 0, pos_end, 0);
+      CK(cudaDeviceSynchronize());
+
+      std::vector<uint32_t> kq_full(q_words), vq_full(q_words), kq_inc(q_words), vq_inc(q_words), kq_host(q_words),
+          vq_host(q_words);
+      std::vector<__half2> kqs_full(g_elems), vqs_full(g_elems), kqs_inc(g_elems), vqs_inc(g_elems), kqs_host(g_elems),
+          vqs_host(g_elems);
+      CK(cudaMemcpy(kq_full.data(), b_full.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vq_full.data(), b_full.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(kqs_full.data(), b_full.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vqs_full.data(), b_full.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(kq_inc.data(), b_inc.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vq_inc.data(), b_inc.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(kqs_inc.data(), b_inc.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vqs_inc.data(), b_inc.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(kq_host.data(), b_host.kq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vq_host.data(), b_host.vq, q_words * sizeof(uint32_t), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(kqs_host.data(), b_host.kqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(vqs_host.data(), b_host.vqs, g_elems * sizeof(__half2), cudaMemcpyDeviceToHost));
+
+      const bool inc_ok = (kq_full == kq_inc) && (vq_full == vq_inc) &&
+                          std::memcmp(kqs_full.data(), kqs_inc.data(), g_elems * sizeof(__half2)) == 0 &&
+                          std::memcmp(vqs_full.data(), vqs_inc.data(), g_elems * sizeof(__half2)) == 0;
+      const bool host_ok = (kq_full == kq_host) && (vq_full == vq_host) &&
+                           std::memcmp(kqs_full.data(), kqs_host.data(), g_elems * sizeof(__half2)) == 0 &&
+                           std::memcmp(vqs_full.data(), vqs_host.data(), g_elems * sizeof(__half2)) == 0;
+
+      // Float64 FWHT + uniform quantization + StrataLayout reference check (Gate 1).
+      const StrataLayout L(hd, bits);
+      const int top = (1 << bits) - 1;
+      const double inv_s = 1.0 / std::sqrt(double(hd));
+      double max_grid_err = 0.0;
+      int code_mismatch = 0;
+      for (int p = 0; p < pos_end; ++p) {
+        for (int kh = 0; kh < nkv; ++kh) {
+          auto check_vec = [&](const std::vector<double>& exact, const std::vector<uint32_t>& qbuf,
+                               const std::vector<__half2>& gbuf, bool is_k) {
+            std::vector<double> x(hd);
+            for (int d = 0; d < hd; ++d) x[d] = exact[(size_t(p) * nkv + kh) * hd + d];
+            for (int len = 1; len < hd; len <<= 1) {
+              for (int i = 0; i < hd; i += 2 * len) {
+                for (int j = 0; j < len; ++j) {
+                  const double a = x[i + j], b = x[i + j + len];
+                  x[i + j] = a + b;
+                  x[i + j + len] = a - b;
+                }
+              }
+            }
+            for (double& v : x) v *= inv_s;
+            double lo = 0.0, step = 0.0;
+            if (grid_mode) {
+              double mean = 0.0;
+              for (double v : x) mean += v;
+              mean /= double(hd);
+              double var = 0.0;
+              for (double v : x) var += (v - mean) * (v - mean);
+              const double c = 0.9957;
+              step = c * std::sqrt(var / double(hd));
+              lo = mean - double((top + 1) / 2) * step;
+            } else {
+              double mn = x[0], mx = x[0];
+              for (double v : x) {
+                mn = std::min(mn, v);
+                mx = std::max(mx, v);
+              }
+              lo = mn;
+              step = (mx - mn) / double(top + 1);
+            }
+            const __half2 ref_g = __floats2half2_rn(float(lo), float(step));
+            const __half2 got_g = gbuf[size_t(p) * nkv + kh];
+            max_grid_err = std::max(max_grid_err, std::fabs(double(__low2float(got_g)) - double(__low2float(ref_g))));
+            max_grid_err =
+                std::max(max_grid_err, std::fabs(double(__high2float(got_g)) - double(__high2float(ref_g))));
+            const double glo = double(__low2float(got_g)), gstep = double(__high2float(got_g));
+            const size_t woff = strata_words_at(p, kh, nkv, words);
+            const int p16 = p & 15;
+            for (int d = 0; d < hd; ++d) {
+              int idx = 0, shift = 0;
+              if (is_k) L.k_code(p16, d, &idx, &shift);
+              else L.v_code(p16, d, &idx, &shift);
+              const int got_c = int((qbuf[woff + idx] >> shift) & uint32_t(top));
+              const double z = gstep > 0.0 ? (x[d] - glo) / gstep : 0.0;
+              const int ref_c = gstep > 0.0 ? std::clamp(int(std::floor(z)), 0, top) : 0;
+              const bool near_tie = std::fabs(z - std::round(z)) < 1e-4;
+              if (got_c != ref_c && !near_tie) ++code_mismatch;
+            }
+          };
+          check_vec(h_k_exact, kq_full, kqs_full, true);
+          check_vec(h_v_exact, vq_full, vqs_full, false);
+        }
+      }
+      const bool ref_ok = (max_grid_err <= 2e-3) && (code_mismatch == 0);
+      const bool all_ok = inc_ok && host_ok && ref_ok;
+      const std::string tag =
+          std::string("materialize_strata ") + (fp8 ? "fp8" : "f16") + " grid=" + std::to_string(grid_mode);
+      std::printf("  %-4s %-48s inc=%d host=%d grid_err=%.2e mismatch=%d\n", all_ok ? "ok" : "FAIL", tag.c_str(),
+                  int(inc_ok), int(host_ok), max_grid_err, code_mismatch);
+      g_fail += !all_ok;
+
+      for (auto b : {b_full, b_inc, b_host}) {
+        cudaFree(b.kq);
+        cudaFree(b.vq);
+        cudaFree(b.kqs);
+        cudaFree(b.vqs);
+      }
+      cudaFree(d_k);
+      cudaFree(d_v);
+      cudaFreeHost(h_k_pin);
+      cudaFreeHost(h_v_pin);
+      if (fp8) {
+        cudaFree(d_ks);
+        cudaFree(d_vs);
+        cudaFreeHost(h_ks_pin);
+        cudaFreeHost(h_vs_pin);
+      }
+    }
+  }
+}
+
 }  // namespace flyx::optest

@@ -3,6 +3,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "core/interfaces/op_sizing.h"
 
 #include <chrono>
 #include <cstdio>
@@ -84,6 +85,35 @@ PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions
   return out;
 }
 
+bool has_paged_kv_draft(const flyx_bmodel* m) {
+  if (!m || !m->paged) return false;
+  const ObjectTable& table = m->paged->objects();
+  for (size_t i = 0; i < table.size(); ++i) {
+    const ObjectRecord& rec = table.get(int(i));
+    if (rec.kind == ObjectClass::kv_draft && rec.owner_kind == kOwnerVisit && rec.va_bytes > 0) return true;
+  }
+  return false;
+}
+
+PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nkv, int hd, int bits) {
+  PagedKvDraft out;
+  if (!m || !m->paged || visit < 0 || cap <= 0 || nkv <= 0 || hd <= 0) return out;
+  const int id = find_plane(m, ObjectClass::kv_draft, visit, 0);
+  if (id < 0) return out;
+  const ObjectRecord& rec = m->paged->objects().get(id);
+  const auto lay = flyx::interfaces::op_sizing::kv_draft_layout(cap, nkv, hd, bits);
+  if (lay.total_bytes == 0 || rec.va_bytes < lay.total_bytes) {
+    throw mismatch(rec, std::to_string(lay.total_bytes) + " B of packed Strata kv_draft");
+  }
+  out.id = id;
+  out.words = lay.words;
+  out.vq_off = size_t(lay.vq_off);
+  out.kqs_off = size_t(lay.kqs_off);
+  out.vqs_off = size_t(lay.vqs_off);
+  out.bound = true;
+  return out;
+}
+
 uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id) {
   if (!m || !m->paged || visit < 0) return nullptr;
   const int id = find_plane(m, ObjectClass::recurrent_state, visit, 0);
@@ -97,15 +127,41 @@ uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, 
 
 void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
   if (!m || !m->paged || !s || visit < 0) return;
-  const ObjectTable& table = m->paged->objects();
+  const PagedRuntime& rt = *m->paged;
+  const ObjectTable& table = rt.objects();
+  auto resolve_live = [&](int id) -> uint8_t* {
+    if (rt.is_host_read_object(id)) return table.get(id).host_ptr();
+    return table.current_device_base_ptr(id);
+  };
   for (KvBuf& kb : s->kv) {
     if (kb.paged_visit != visit || kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
-    uint8_t* k_base = table.current_device_base_ptr(kb.paged_k_id);
-    uint8_t* v_base = table.current_device_base_ptr(kb.paged_v_id);
+    uint8_t* k_base = resolve_live(kb.paged_k_id);
+    uint8_t* v_base = resolve_live(kb.paged_v_id);
     kb.k = k_base;
     kb.v = v_base;
+    kb.paged_kv_host_read = rt.is_host_read_object(kb.paged_k_id) || rt.is_host_read_object(kb.paged_v_id);
     if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
     if (kb.paged_v_scale_off > 0) kb.vs = reinterpret_cast<float*>(v_base + kb.paged_v_scale_off);
+    if (kb.paged_draft_id >= 0) {
+      const ObjectRecord& drec = table.get(kb.paged_draft_id);
+      const bool d_host = rt.is_host_read_object(kb.paged_draft_id);
+      const bool d_dev =
+          drec.logical_bytes > 0 && table.device_range_resident_or_bound(kb.paged_draft_id, 0, drec.logical_bytes);
+      if (d_host || d_dev) {
+        uint8_t* dbase = d_host ? drec.host_ptr() : table.current_device_base_ptr(kb.paged_draft_id);
+        kb.kq = reinterpret_cast<uint32_t*>(dbase);
+        kb.vq = reinterpret_cast<uint32_t*>(dbase + kb.paged_draft_vq_off);
+        kb.kqs = reinterpret_cast<__half2*>(dbase + kb.paged_draft_kqs_off);
+        kb.vqs = reinterpret_cast<__half2*>(dbase + kb.paged_draft_vqs_off);
+        kb.paged_draft_host_read = d_host;
+      } else {
+        kb.kq = nullptr;
+        kb.vq = nullptr;
+        kb.kqs = nullptr;
+        kb.vqs = nullptr;
+        kb.paged_draft_host_read = false;
+      }
+    }
   }
   for (ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || sc.paged_visit != visit || sc.paged_obj_id < 0) continue;
@@ -118,6 +174,7 @@ void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
   const PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
   auto resolve = [&](int id) -> uint8_t* {
+    if (rt.is_host_read_object(id)) return table.get(id).host_ptr();
     if (uint8_t* dp = rt.decode_pool_ptr(id)) return dp;
     return table.current_device_base_ptr(id);
   };
@@ -127,8 +184,27 @@ void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
     uint8_t* v_base = resolve(kb.paged_v_id);
     kb.k = k_base;
     kb.v = v_base;
+    kb.paged_kv_host_read = rt.is_host_read_object(kb.paged_k_id) || rt.is_host_read_object(kb.paged_v_id);
     if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
     if (kb.paged_v_scale_off > 0) kb.vs = reinterpret_cast<float*>(v_base + kb.paged_v_scale_off);
+    if (kb.paged_draft_id >= 0) {
+      const bool d_host = rt.is_host_read_object(kb.paged_draft_id);
+      const bool d_res = rt.is_resident_object(kb.paged_draft_id);
+      if (d_host || d_res) {
+        uint8_t* dbase = resolve(kb.paged_draft_id);
+        kb.kq = reinterpret_cast<uint32_t*>(dbase);
+        kb.vq = reinterpret_cast<uint32_t*>(dbase + kb.paged_draft_vq_off);
+        kb.kqs = reinterpret_cast<__half2*>(dbase + kb.paged_draft_kqs_off);
+        kb.vqs = reinterpret_cast<__half2*>(dbase + kb.paged_draft_vqs_off);
+        kb.paged_draft_host_read = d_host;
+      } else {
+        kb.kq = nullptr;
+        kb.vq = nullptr;
+        kb.kqs = nullptr;
+        kb.vqs = nullptr;
+        kb.paged_draft_host_read = false;
+      }
+    }
   }
   for (ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || sc.paged_obj_id < 0) continue;
@@ -136,21 +212,74 @@ void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
   }
 }
 
-void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
+void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_draft, int want_rows) {
   if (!m || !m->paged || !s) return;
-  const ObjectTable& table = m->paged->objects();
+  PagedRuntime& rt = *m->paged;
+  const ObjectTable& table = rt.objects();
+  auto resolve_live = [&](int id) -> uint8_t* {
+    if (rt.is_host_read_object(id)) return table.get(id).host_ptr();
+    return table.current_device_base_ptr(id);
+  };
+  bool any_ptr_changed = false;
+  bool any_draft_active = false;
   for (KvBuf& kb : s->kv) {
     if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
-    uint8_t* k_base = table.current_device_base_ptr(kb.paged_k_id);
-    uint8_t* v_base = table.current_device_base_ptr(kb.paged_v_id);
+    uint8_t* k_base = resolve_live(kb.paged_k_id);
+    uint8_t* v_base = resolve_live(kb.paged_v_id);
+    const bool kv_hr = rt.is_host_read_object(kb.paged_k_id) || rt.is_host_read_object(kb.paged_v_id);
+    float* new_ks = kb.paged_k_scale_off > 0 ? reinterpret_cast<float*>(k_base + kb.paged_k_scale_off) : kb.ks;
+    float* new_vs = kb.paged_v_scale_off > 0 ? reinterpret_cast<float*>(v_base + kb.paged_v_scale_off) : kb.vs;
+    if (kb.k != k_base || kb.v != v_base || kb.ks != new_ks || kb.vs != new_vs || kb.paged_kv_host_read != kv_hr) {
+      any_ptr_changed = true;
+    }
     kb.k = k_base;
     kb.v = v_base;
-    if (kb.paged_k_scale_off > 0) kb.ks = reinterpret_cast<float*>(k_base + kb.paged_k_scale_off);
-    if (kb.paged_v_scale_off > 0) kb.vs = reinterpret_cast<float*>(v_base + kb.paged_v_scale_off);
+    kb.ks = new_ks;
+    kb.vs = new_vs;
+    kb.paged_kv_host_read = kv_hr;
+
+    if (kb.paged_draft_id >= 0) {
+      const bool d_host = rt.is_host_read_object(kb.paged_draft_id);
+      const bool d_res = rt.is_resident_object(kb.paged_draft_id);
+      uint32_t* new_kq = nullptr;
+      uint32_t* new_vq = nullptr;
+      __half2* new_kqs = nullptr;
+      __half2* new_vqs = nullptr;
+      bool new_d_hr = false;
+      if (d_host || d_res) {
+        uint8_t* dbase = resolve_live(kb.paged_draft_id);
+        if (dbase) {
+          new_kq = reinterpret_cast<uint32_t*>(dbase);
+          new_vq = reinterpret_cast<uint32_t*>(dbase + kb.paged_draft_vq_off);
+          new_kqs = reinterpret_cast<__half2*>(dbase + kb.paged_draft_kqs_off);
+          new_vqs = reinterpret_cast<__half2*>(dbase + kb.paged_draft_vqs_off);
+          new_d_hr = d_host;
+          any_draft_active = true;
+          const uint64_t ep = rt.kv_draft_epoch(kb.paged_draft_id);
+          if (kb.paged_draft_epoch != ep) {
+            kb.paged_draft_valid_pos = 0;
+            kb.paged_draft_epoch = ep;
+          }
+        }
+      } else {
+        kb.paged_draft_valid_pos = 0;
+      }
+      if (kb.kq != new_kq || kb.vq != new_vq || kb.kqs != new_kqs || kb.vqs != new_vqs ||
+          kb.paged_draft_host_read != new_d_hr) {
+        any_ptr_changed = true;
+      }
+      kb.kq = new_kq;
+      kb.vq = new_vq;
+      kb.kqs = new_kqs;
+      kb.vqs = new_vqs;
+      kb.paged_draft_host_read = new_d_hr;
+    }
   }
   for (ShortConvBuf& sc : s->sconv) {
     if (!sc.paged || sc.paged_obj_id < 0) continue;
-    sc.win = reinterpret_cast<float*>(table.current_device_base_ptr(sc.paged_obj_id));
+    float* new_win = reinterpret_cast<float*>(resolve_live(sc.paged_obj_id));
+    if (sc.win != new_win) any_ptr_changed = true;
+    sc.win = new_win;
   }
   if (s->sconv_layers && !s->sconv.empty()) {
     bool dirty = (s->sconv_layers_wins.size() != s->sconv.size());
@@ -174,6 +303,45 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
                          s->st));
       CK(cudaStreamSynchronize(s->st));
     }
+  }
+  if (materialize_draft && any_draft_active) {
+    if (ensure_paged_strata_scratch(m, s, want_rows)) {
+      any_ptr_changed = true;
+    }
+    int mat_layers = 0;
+    int mat_from = INT32_MAX;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (KvBuf& kb : s->kv) {
+      if (kb.paged_draft_id < 0 || !kb.kq || kb.paged_kv_hd <= 0) continue;
+      if (s->position > kb.paged_draft_valid_pos) {
+        if (kb.paged_draft_valid_pos == 0) {
+          const size_t q_bytes =
+              size_t(strata_span(s->position)) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
+          CK(cudaMemsetAsync(kb.kq, 0, q_bytes, s->st));
+          CK(cudaMemsetAsync(kb.vq, 0, q_bytes, s->st));
+        }
+        mat_from = std::min(mat_from, kb.paged_draft_valid_pos);
+        // Materialization only writes kv_draft (kq/vq/kqs/vqs); only fence system memory when kv_draft itself is host_read.
+        KvRef mat_ref = kb.ref();
+        mat_ref.host_writes = kb.paged_draft_host_read;
+        materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, kb.paged_draft_valid_pos, s->position, s->st);
+        kb.paged_draft_valid_pos = s->position;
+        ++mat_layers;
+      }
+      const ObjectRecord& drec = table.get(kb.paged_draft_id);
+      if (drec.is_pool_resident()) {
+        rt.mark_pool_contents_valid(kb.paged_draft_id, drec.resident_pool_offset, drec.resident_pool_bytes);
+      }
+    }
+    if (m->verbose && mat_layers > 0) {
+      CK(cudaStreamSynchronize(s->st));
+      const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      std::fprintf(stderr, "flyx-cuda: materialized Strata kv_draft for %d layers [%d..%d) in %.2f ms\n", mat_layers,
+                   mat_from, s->position, ms);
+    }
+  }
+  if (any_ptr_changed) {
+    const_cast<flyx_bmodel*>(m)->opened_epoch.fetch_add(1, std::memory_order_relaxed);
   }
 }
 

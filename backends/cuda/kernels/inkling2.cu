@@ -1533,6 +1533,253 @@ __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size
   }
 }
 
+// Shared FWHT + uniform quantization + StrataLayout packing helper used by both eager k_rel_attn_prep and lazy
+// k_materialize_strata_from_kv so both paths produce bit-identical Strata codes and grids.
+template <bool Compact>
+__device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, int pos, int kh, int d, int strata_base,
+                                                   float ko, float vo, float* sh) {
+  float* xk = sh;
+  float* xv = xk + hd;
+  float fk = d < hd ? ko : 0.f, fv = d < hd ? vo : 0.f;
+#pragma unroll
+  for (int len = 1; len < 32; len <<= 1) {
+    const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
+    const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
+    fk = (d & len) ? (ok - fk) : (fk + ok);
+    fv = (d & len) ? (ov - fv) : (fv + ov);
+  }
+  if (hd > 32) {
+    if (d < hd) {
+      xk[d] = fk;
+      xv[d] = fv;
+    }
+    __syncthreads();
+    const int half_hd = hd >> 1;
+    for (int len = 32; len < half_hd; len <<= 1) {
+      if (d < half_hd) {
+        const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
+        const float ak = xk[lo], bk = xk[lo + len];
+        xk[lo] = ak + bk;
+        xk[lo + len] = ak - bk;
+        const float av = xv[lo], bv = xv[lo + len];
+        xv[lo] = av + bv;
+        xv[lo + len] = av - bv;
+      }
+      __syncthreads();
+    }
+    if (d < hd) {
+      const float sk = xk[d], pk = xk[d ^ half_hd];
+      fk = (d & half_hd) ? (pk - sk) : (sk + pk);
+      const float sv = xv[d], pv = xv[d ^ half_hd];
+      fv = (d & half_hd) ? (pv - sv) : (sv + pv);
+    }
+  }
+  const float inv_s = rsqrtf(float(hd));
+  const float xrk = d < hd ? fk * inv_s : 0.f, xrv = d < hd ? fv * inv_s : 0.f;
+  const int top = (1 << kv.bits) - 1;
+  float lok, stepk, lov, stepv;
+  if (kv.grid) {
+    float ms[2] = {xrk, xrv};
+    block_sum_n(ms);
+    const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
+    float vs[2] = {d < hd ? (xrk - mk) * (xrk - mk) : 0.f, d < hd ? (xrv - mv) * (xrv - mv) : 0.f};
+    block_sum_n(vs);
+    const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
+    stepk = c * sqrtf(vs[0] / float(hd));
+    stepv = c * sqrtf(vs[1] / float(hd));
+    lok = mk - float((top + 1) / 2) * stepk;
+    lov = mv - float((top + 1) / 2) * stepv;
+  } else {
+    float mm[4] = {d < hd ? xrk : -INFINITY, d < hd ? -xrk : -INFINITY, d < hd ? xrv : -INFINITY,
+                   d < hd ? -xrv : -INFINITY};
+    block_max_n(mm);
+    lok = -mm[1];
+    stepk = (mm[0] - lok) / float(top + 1);
+    lov = -mm[3];
+    stepv = (mm[2] - lov) / float(top + 1);
+  }
+  const __half2 gridk = __floats2half2_rn(lok, stepk);
+  const __half2 gridv = __floats2half2_rn(lov, stepv);
+  lok = __low2float(gridk);
+  stepk = __high2float(gridk);
+  lov = __low2float(gridv);
+  stepv = __high2float(gridv);
+  uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
+  uint8_t* codes_v = codes_k + hd;
+  if (d < hd) {
+    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
+    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
+  }
+  __syncthreads();
+  if (d >= hd) return;
+  const StrataLayout L(hd, kv.bits);
+  const int sslot = pos - strata_base;
+  const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
+  const int p16 = sslot & 15;
+  const int kw = Compact ? 24 : L.kwords();
+  const int vw = Compact ? 24 : L.vwords();
+  const int vbase = hd >= 64 ? ((kv.words + 31) & ~31) : kv.words;
+  if (d < kw) {
+    uint32_t w = 0;
+    if (d < 4 * L.kown) {
+      const int t = d / L.kown, j0 = (d % L.kown) * L.cph;
+      for (int s = 0; s < L.cph; ++s) {
+        const int first = 8 * (j0 + s) + 2 * t;
+        w |= uint32_t(codes_k[first]) << (s * kv.bits);
+        w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
+      }
+    } else {
+      const int t0 = (d - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
+      for (int t = t0; t < t_end; ++t) {
+        for (int rr = 0; rr < L.kleft; ++rr) {
+          const int s = (t - t0) * L.kleft + rr;
+          const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
+          w |= uint32_t(codes_k[first]) << (s * kv.bits);
+          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
+        }
+      }
+    }
+    if constexpr (Compact) {
+      const int i = d % 6, bit = i % 3;
+      const int first = 2 * (4 * (30 + i / 3) + d / 6);
+      w |= uint32_t((codes_k[first] >> bit) & 1) << 15;
+      w |= uint32_t((codes_k[first + 1] >> bit) & 1) << 31;
+    }
+    kv.kq[woff + L.k_index(p16, d)] = w;
+  } else if (d < kv.words) {
+    kv.kq[woff + d * 16 + p16] = 0u;
+  } else if (d >= vbase && d < vbase + vw) {
+    const int vd = d - vbase;
+    uint32_t w = 0;
+    if (vd < 8 * L.vown) {
+      const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
+      for (int s = 0; s < L.cph; ++s) {
+        const int first = 16 * (m0 + s) + g;
+        w |= uint32_t(codes_v[first]) << (s * kv.bits);
+        w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
+      }
+    } else {
+      const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
+      for (int g = g0; g < g_end; ++g) {
+        for (int rr = 0; rr < L.vleft; ++rr) {
+          const int s = (g - g0) * L.vleft + rr;
+          const int first = 16 * (L.vown * L.cph + rr) + g;
+          w |= uint32_t(codes_v[first]) << (s * kv.bits);
+          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
+        }
+      }
+    }
+    if constexpr (Compact) {
+      const int i = vd % 3, bit = i;
+      const int first = 240 + vd / 3;
+      w |= uint32_t((codes_v[first] >> bit) & 1) << 15;
+      w |= uint32_t((codes_v[first + 8] >> bit) & 1) << 31;
+    }
+    kv.vq[woff + L.v_index(p16, vd)] = w;
+  } else if (d >= vbase + vw && d < vbase + kv.words) {
+    kv.vq[woff + (d - vbase) * 16 + p16] = 0u;
+  }
+  if (d == 0) {
+    kv.kqs[size_t(sslot) * nkv + kh] = gridk;
+    kv.vqs[size_t(sslot) * nkv + kh] = gridv;
+  }
+}
+
+// Lazy on-demand Strata materialization: reads exact K/V for [pos_begin, pos_end) from resident GPU or
+// GPU-accessible pinned host memory and packs Strata codes + grids via write_strata_codes.
+// grid: (pos_end - pos_begin, nkv) so arbitrarily long contexts (> 65535 tokens) launch in one call.
+template <bool Compact = false>
+__global__ void __launch_bounds__(256) k_materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin) {
+  extern __shared__ float sh[];
+  const int pos = pos_begin + int(blockIdx.x);
+  const int kh = int(blockIdx.y);
+  const int d = int(threadIdx.x);
+  const int cell = kv.slot_of(pos);
+  const size_t at = (size_t(cell) * nkv + kh) * hd + d;
+  float ko = 0.f, vo = 0.f;
+  if (d < hd) {
+    if (kv.fp8()) {
+      const float ksc = kv.kscales(cell)[size_t(cell) * nkv + kh];
+      const float vsc = kv.vscales(cell)[size_t(cell) * nkv + kh];
+      ko = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<const uint8_t*>(kv.k)[at], __NV_E4M3)) * ksc;
+      vo = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<const uint8_t*>(kv.v)[at], __NV_E4M3)) * vsc;
+    } else {
+      ko = __half2float(static_cast<const kv16*>(kv.k)[at]);
+      vo = __half2float(static_cast<const kv16*>(kv.v)[at]);
+    }
+  }
+  write_strata_codes<Compact>(kv, nkv, hd, pos, kh, d, 0, ko, vo, sh);
+  if (kv.host_writes) host_writes_done();
+}
+
+// Tile-vectorized lazy Strata materialization: one block owns a 16-position Strata tile across all nkv heads,
+// bulk-streaming exact K/V from pinned host RAM (or GPU VRAM) with coalesced 128-bit uint4 loads into shared
+// memory and loading tile scales once per tile (saturates PCIe Gen5 x16 and avoids cross-block tile writes).
+// Preconditions (enforced by caller): kv.ring == 0, blockDim.x == hd (hd % 32 == 0), row_bytes % 16 == 0,
+// kv.k & kv.v 16-byte aligned, and [pos_begin, pos_end) does not straddle kv.split.
+template <bool Compact = false>
+__global__ void __launch_bounds__(256)
+    k_materialize_strata_from_kv_tiled(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, int chunk_pos) {
+  extern __shared__ uint4 sh_raw[];
+  const int d = int(threadIdx.x);
+  const int tile_pos = pos_begin + int(blockIdx.x) * 16;
+  const int tile_len = min(16, pos_end - tile_pos);
+  if (tile_len <= 0) return;
+
+  const bool is_fp8 = kv.fp8();
+  const size_t row_bytes = size_t(nkv) * size_t(hd) * (is_fp8 ? 1u : 2u);
+  const size_t row_u4 = row_bytes >> 4;
+  uint4* sh_k = sh_raw;
+  uint4* sh_v = sh_k + size_t(chunk_pos) * row_u4;
+  float* sh_fwht = reinterpret_cast<float*>(sh_v + size_t(chunk_pos) * row_u4);
+  float* sh_ks = sh_fwht + 2 * hd;
+  float* sh_vs = sh_ks + 16 * nkv;
+
+  if (is_fp8) {
+    const int n_sc = tile_len * nkv;
+    const float* ks_src = kv.kscales(tile_pos) + size_t(tile_pos) * nkv;
+    const float* vs_src = kv.vscales(tile_pos) + size_t(tile_pos) * nkv;
+    for (int i = d; i < n_sc; i += blockDim.x) {
+      sh_ks[i] = ks_src[i];
+      sh_vs[i] = vs_src[i];
+    }
+  }
+
+  for (int t0 = 0; t0 < tile_len; t0 += chunk_pos) {
+    const int cur_p = min(chunk_pos, tile_len - t0);
+    const size_t total_u4 = size_t(cur_p) * row_u4;
+    const uint4* k_src = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) +
+                                                        size_t(tile_pos + t0) * row_bytes);
+    const uint4* v_src = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.v) +
+                                                        size_t(tile_pos + t0) * row_bytes);
+    for (size_t i = size_t(d); i < total_u4; i += size_t(blockDim.x)) {
+      sh_k[i] = k_src[i];
+      sh_v[i] = v_src[i];
+    }
+    __syncthreads();
+
+    for (int dt = 0; dt < cur_p; ++dt) {
+      const int pos = tile_pos + t0 + dt;
+      for (int kh = 0; kh < nkv; ++kh) {
+        const size_t idx = (size_t(dt) * nkv + kh) * hd + d;
+        float ko, vo;
+        if (is_fp8) {
+          const float ksc = sh_ks[(t0 + dt) * nkv + kh];
+          const float vsc = sh_vs[(t0 + dt) * nkv + kh];
+          ko = __half2float(__nv_cvt_fp8_to_halfraw(reinterpret_cast<const uint8_t*>(sh_k)[idx], __NV_E4M3)) * ksc;
+          vo = __half2float(__nv_cvt_fp8_to_halfraw(reinterpret_cast<const uint8_t*>(sh_v)[idx], __NV_E4M3)) * vsc;
+        } else {
+          ko = __half2float(reinterpret_cast<const kv16*>(sh_k)[idx]);
+          vo = __half2float(reinterpret_cast<const kv16*>(sh_v)[idx]);
+        }
+        write_strata_codes<Compact>(kv, nkv, hd, pos, kh, d, 0, ko, vo, sh_fwht);
+        __syncthreads();
+      }
+    }
+  }
+  if (kv.host_writes) host_writes_done();
+}
+
 // ---- rel_attn_prep ------------------------------------------------------------------------
 // grid (nh + nkv, rows); block size = round_up_32(max(hd, d_rel)).
 // When HasKvSc is true (rounds), KV blocks run exact K & V ShortConv (static + optional dynamic taps)
@@ -1700,170 +1947,36 @@ __global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const f
 
   const int cell = kv.slot_of(pos);
   const size_t at = (size_t(cell) * nkv + kh) * hd + d;
+  float ko_s = ko, vo_s = vo;
   if (kv.fp8()) {
     float amax[2] = {d < hd ? fabsf(ko) : 0.f, d < hd ? fabsf(vo) : 0.f};
     block_max_n(amax);
     const float ksc = amax[0] / 448.f, vsc = amax[1] / 448.f;
     if (d < hd) {
-      static_cast<uint8_t*>(kv.k)[at] = ksc > 0.f ? __nv_cvt_float_to_fp8(ko / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
-      static_cast<uint8_t*>(kv.v)[at] = vsc > 0.f ? __nv_cvt_float_to_fp8(vo / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+      const uint8_t kc = ksc > 0.f ? __nv_cvt_float_to_fp8(ko / ksc, __NV_SATFINITE, __NV_E4M3) : 0;
+      const uint8_t vc = vsc > 0.f ? __nv_cvt_float_to_fp8(vo / vsc, __NV_SATFINITE, __NV_E4M3) : 0;
+      static_cast<uint8_t*>(kv.k)[at] = kc;
+      static_cast<uint8_t*>(kv.v)[at] = vc;
+      ko_s = __half2float(__nv_cvt_fp8_to_halfraw(kc, __NV_E4M3)) * ksc;
+      vo_s = __half2float(__nv_cvt_fp8_to_halfraw(vc, __NV_E4M3)) * vsc;
     }
     if (d == 0) {
       kv.kscales(cell)[size_t(cell) * nkv + kh] = ksc;
       kv.vscales(cell)[size_t(cell) * nkv + kh] = vsc;
     }
   } else if (d < hd) {
-    static_cast<kv16*>(kv.k)[at] = __float2half_rn(ko);
-    static_cast<kv16*>(kv.v)[at] = __float2half_rn(vo);
+    const kv16 kh16 = __float2half_rn(ko);
+    const kv16 vh16 = __float2half_rn(vo);
+    static_cast<kv16*>(kv.k)[at] = kh16;
+    static_cast<kv16*>(kv.v)[at] = vh16;
+    ko_s = __half2float(kh16);
+    vo_s = __half2float(vh16);
   }
 
-  // Low-bit Strata copy (FWHT + uniform quantization + StrataLayout packing, matching attn_prep bit-for-bit).
+  // Low-bit Strata copy (FWHT + uniform quantization + StrataLayout packing on the exact stored K/V value so eager
+  // rel_attn_prep and lazy materialize_strata_from_kv produce bit-identical Strata codes and grids).
   if (kv.kq) {
-    float* xk = sh;
-    float* xv = xk + hd;
-    float fk = d < hd ? ko : 0.f, fv = d < hd ? vo : 0.f;
-#pragma unroll
-    for (int len = 1; len < 32; len <<= 1) {
-      const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
-      const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
-      fk = (d & len) ? (ok - fk) : (fk + ok);
-      fv = (d & len) ? (ov - fv) : (fv + ov);
-    }
-    if (hd > 32) {
-      if (d < hd) {
-        xk[d] = fk;
-        xv[d] = fv;
-      }
-      __syncthreads();
-      const int half_hd = hd >> 1;
-      for (int len = 32; len < half_hd; len <<= 1) {
-        if (d < half_hd) {
-          const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
-          const float ak = xk[lo], bk = xk[lo + len];
-          xk[lo] = ak + bk;
-          xk[lo + len] = ak - bk;
-          const float av = xv[lo], bv = xv[lo + len];
-          xv[lo] = av + bv;
-          xv[lo + len] = av - bv;
-        }
-        __syncthreads();
-      }
-      if (d < hd) {
-        const float sk = xk[d], pk = xk[d ^ half_hd];
-        fk = (d & half_hd) ? (pk - sk) : (sk + pk);
-        const float sv = xv[d], pv = xv[d ^ half_hd];
-        fv = (d & half_hd) ? (pv - sv) : (sv + pv);
-      }
-    }
-    const float inv_s = rsqrtf(float(hd));
-    const float xrk = d < hd ? fk * inv_s : 0.f, xrv = d < hd ? fv * inv_s : 0.f;
-    const int top = (1 << kv.bits) - 1;
-    float lok, stepk, lov, stepv;
-    if (kv.grid) {
-      float ms[2] = {xrk, xrv};
-      block_sum_n(ms);
-      const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
-      float vs[2] = {d < hd ? (xrk - mk) * (xrk - mk) : 0.f, d < hd ? (xrv - mv) * (xrv - mv) : 0.f};
-      block_sum_n(vs);
-      const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-      stepk = c * sqrtf(vs[0] / float(hd));
-      stepv = c * sqrtf(vs[1] / float(hd));
-      lok = mk - float((top + 1) / 2) * stepk;
-      lov = mv - float((top + 1) / 2) * stepv;
-    } else {
-      float mm[4] = {d < hd ? xrk : -INFINITY, d < hd ? -xrk : -INFINITY, d < hd ? xrv : -INFINITY,
-                     d < hd ? -xrv : -INFINITY};
-      block_max_n(mm);
-      lok = -mm[1];
-      stepk = (mm[0] - lok) / float(top + 1);
-      lov = -mm[3];
-      stepv = (mm[2] - lov) / float(top + 1);
-    }
-    const __half2 gridk = __floats2half2_rn(lok, stepk);
-    const __half2 gridv = __floats2half2_rn(lov, stepv);
-    lok = __low2float(gridk);
-    stepk = __high2float(gridk);
-    lov = __low2float(gridv);
-    stepv = __high2float(gridv);
-    uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
-    uint8_t* codes_v = codes_k + hd;
-    if (d < hd) {
-      codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-      codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
-    }
-    __syncthreads();
-    if (d >= hd) return;
-    const StrataLayout L(hd, kv.bits);
-    const int sslot = pos - strata_base;
-    const size_t woff = strata_words_at(sslot, kh, nkv, kv.words);
-    const int p16 = sslot & 15;
-    const int kw = Compact ? 24 : L.kwords();
-    const int vw = Compact ? 24 : L.vwords();
-    const int vbase = hd >= 64 ? ((kv.words + 31) & ~31) : kv.words;
-    if (d < kw) {
-      uint32_t w = 0;
-      if (d < 4 * L.kown) {
-        const int t = d / L.kown, j0 = (d % L.kown) * L.cph;
-        for (int s = 0; s < L.cph; ++s) {
-          const int first = 8 * (j0 + s) + 2 * t;
-          w |= uint32_t(codes_k[first]) << (s * kv.bits);
-          w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-        }
-      } else {
-        const int t0 = (d - 4 * L.kown) * L.kgpw, t_end = min(4, t0 + L.kgpw);
-        for (int t = t0; t < t_end; ++t) {
-          for (int rr = 0; rr < L.kleft; ++rr) {
-            const int s = (t - t0) * L.kleft + rr;
-            const int first = 8 * (L.kown * L.cph + rr) + 2 * t;
-            w |= uint32_t(codes_k[first]) << (s * kv.bits);
-            w |= uint32_t(codes_k[first + 1]) << (16 + s * kv.bits);
-          }
-        }
-      }
-      if constexpr (Compact) {
-        const int i = d % 6, bit = i % 3;
-        const int first = 2 * (4 * (30 + i / 3) + d / 6);
-        w |= uint32_t((codes_k[first] >> bit) & 1) << 15;
-        w |= uint32_t((codes_k[first + 1] >> bit) & 1) << 31;
-      }
-      kv.kq[woff + L.k_index(p16, d)] = w;
-    } else if (d < kv.words) {
-      kv.kq[woff + d * 16 + p16] = 0u;
-    } else if (d >= vbase && d < vbase + vw) {
-      const int vd = d - vbase;
-      uint32_t w = 0;
-      if (vd < 8 * L.vown) {
-        const int g = vd / L.vown, m0 = (vd % L.vown) * L.cph;
-        for (int s = 0; s < L.cph; ++s) {
-          const int first = 16 * (m0 + s) + g;
-          w |= uint32_t(codes_v[first]) << (s * kv.bits);
-          w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-        }
-      } else {
-        const int g0 = (vd - 8 * L.vown) * L.vgpw, g_end = min(8, g0 + L.vgpw);
-        for (int g = g0; g < g_end; ++g) {
-          for (int rr = 0; rr < L.vleft; ++rr) {
-            const int s = (g - g0) * L.vleft + rr;
-            const int first = 16 * (L.vown * L.cph + rr) + g;
-            w |= uint32_t(codes_v[first]) << (s * kv.bits);
-            w |= uint32_t(codes_v[first + 8]) << (16 + s * kv.bits);
-          }
-        }
-      }
-      if constexpr (Compact) {
-        const int i = vd % 3, bit = i;
-        const int first = 240 + vd / 3;
-        w |= uint32_t((codes_v[first] >> bit) & 1) << 15;
-        w |= uint32_t((codes_v[first + 8] >> bit) & 1) << 31;
-      }
-      kv.vq[woff + L.v_index(p16, vd)] = w;
-    } else if (d >= vbase + vw && d < vbase + kv.words) {
-      kv.vq[woff + (d - vbase) * 16 + p16] = 0u;
-    }
-    if (d == 0) {
-      kv.kqs[size_t(sslot) * nkv + kh] = gridk;
-      kv.vqs[size_t(sslot) * nkv + kh] = gridv;
-    }
+    write_strata_codes<Compact>(kv, nkv, hd, pos, kh, d, strata_base, ko_s, vo_s, sh);
   }
   if (kv.host_writes) host_writes_done();  // as k_attn_prep
 }
@@ -4054,6 +4167,42 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
           q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
           log_alpha, nh, nkv, hd, d_rel, P, pos_sel, int(is_swa), q_out, r_out, kv, pos_add, strata_base, sc);
   }
+}
+
+void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st) {
+  if (!kv.kq || !kv.k || !kv.v || nkv <= 0 || hd <= 0 || pos_end <= pos_begin) return;
+  const int count = pos_end - pos_begin;
+  const int threads = std::max(32, ((hd + 31) / 32) * 32);
+  const bool compact = (hd == 256 && kv.bits == 3 && kv.words == 24);
+  const size_t row_bytes = size_t(nkv) * size_t(hd) * (kv.fp8() ? 1u : 2u);
+  const bool aligned16 = (row_bytes % 16u) == 0u &&
+                         (reinterpret_cast<uintptr_t>(kv.k) & 15u) == 0u &&
+                         (reinterpret_cast<uintptr_t>(kv.v) & 15u) == 0u;
+  const bool no_split_cross = (!kv.fp8()) || (kv.scale_split <= 0) || (pos_end <= kv.scale_split) ||
+                              (pos_begin >= kv.scale_split);
+  const bool can_tile = (kv.ring == 0) && (hd == threads) && (hd <= 256) && (nkv <= 32) && aligned16 && no_split_cross;
+  if (can_tile) {
+    int chunk_pos = 8;
+    while (chunk_pos > 1 && size_t(2) * size_t(chunk_pos) * row_bytes > 16384u) chunk_pos >>= 1;
+    const size_t kv_stage = size_t(2) * size_t(chunk_pos) * row_bytes;
+    const size_t fwht_b = size_t(2) * size_t(hd) * sizeof(float);
+    const size_t sc_b = kv.fp8() ? size_t(2) * 16u * size_t(nkv) * sizeof(float) : 0u;
+    const size_t smem = kv_stage + fwht_b + sc_b;
+    if (smem <= 32768u) {
+      const dim3 grid(ceil_div(count, 16));
+      if (compact)
+        k_materialize_strata_from_kv_tiled<true><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, pos_end, chunk_pos);
+      else
+        k_materialize_strata_from_kv_tiled<false><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, pos_end, chunk_pos);
+      return;
+    }
+  }
+  const size_t smem = size_t(2) * size_t(hd) * sizeof(float);
+  const dim3 grid(count, nkv);
+  if (compact)
+    k_materialize_strata_from_kv<true><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin);
+  else
+    k_materialize_strata_from_kv<false><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin);
 }
 
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,

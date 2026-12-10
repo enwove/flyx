@@ -18,16 +18,16 @@ struct flyx_bmodel;
 
 namespace flyx::cuda::paged {
 
-// Classes 1-7 (workspace, K/V planes + ShortConv window, dense weights, expert groups, embed, head, row results,
-// drafter weights, and feature taps) are live on the paged ObjectTable, streaming arena, and StepExecutor.
-// Left inactive until their consumers switch to per-object layouts:
-//   - kv_draft: Strata tile layout differs from the exact cache's per-position planes.
+// Classes 1-7 + kv_draft (workspace, K/V planes + ShortConv window, 2-bit KV draft indexer, dense weights,
+// expert groups, embed, head, row results, drafter weights, and feature taps) are live on the paged ObjectTable,
+// streaming arena, and StepExecutor.
 constexpr uint32_t kActivePagedClasses =
     object_class_bit(ObjectClass::workspace) | object_class_bit(ObjectClass::kv_exact) |
-    object_class_bit(ObjectClass::recurrent_state) | object_class_bit(ObjectClass::dense_weights) |
-    object_class_bit(ObjectClass::expert_group) | object_class_bit(ObjectClass::embed_weights) |
-    object_class_bit(ObjectClass::head_weights) | object_class_bit(ObjectClass::row_result) |
-    object_class_bit(ObjectClass::drafter_weights) | object_class_bit(ObjectClass::feature_tap);
+    object_class_bit(ObjectClass::kv_draft) | object_class_bit(ObjectClass::recurrent_state) |
+    object_class_bit(ObjectClass::dense_weights) | object_class_bit(ObjectClass::expert_group) |
+    object_class_bit(ObjectClass::embed_weights) | object_class_bit(ObjectClass::head_weights) |
+    object_class_bit(ObjectClass::row_result) | object_class_bit(ObjectClass::drafter_weights) |
+    object_class_bit(ObjectClass::feature_tap);
 
 // Called by set_resource_plan right after PagedRuntime::load_plan(plan). Sequence allocations bind
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook

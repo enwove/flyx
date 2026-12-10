@@ -43,6 +43,11 @@ class PagedRuntime {
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.
   bool is_resident_object(int tid) const;
+  bool is_host_read_object(int tid) const { return host_read_tids_.count(tid) != 0; }
+  uint64_t kv_draft_epoch(int tid) const {
+    const auto it = kv_draft_epoch_.find(tid);
+    return it != kv_draft_epoch_.end() ? it->second : 0;
+  }
   size_t resident_bytes_for_object(int tid) const;  // pinned bytes for tid (0 when not resident)
   const uint8_t* resident_device_ptr(int tid) const;  // fixed VA or shared-pool ptr (nullptr when not resident)
   void load_resident_contents(int tid, const uint8_t* host_src, size_t bytes, cudaStream_t stream);
@@ -156,6 +161,9 @@ class PagedRuntime {
   std::vector<StepPiece> resident_holds_;
   std::vector<StepPiece> fixed_resident_holds_;             // subset of resident_holds_ backed by per-object fixed VAs
   std::vector<StepPiece> last_decode_resident_holds_;
+  std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
+  std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered
+  uint64_t next_kv_draft_epoch_ = 1;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
   bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
