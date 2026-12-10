@@ -28,6 +28,9 @@ struct ProbeLiteInputs {
   int measured_prefill_rows = 0;
   double measured_prefill_ms = 0.0;
   int max_ctx = 8192;
+  // Optional directory for caching static machine-level hardware ceilings (PCIe H2D/D2H, CPU staging BW).
+  // Dynamic / per-model rates (host_read, cpu_cold, GPU compute/HBM efficiency) remain live and online-refined.
+  std::string cache_dir;
 };
 
 // Populate HardwareSpeeds from fast hardware probes (< 300 ms) + already-measured backend rates.

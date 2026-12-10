@@ -58,22 +58,23 @@ double HardwareSpeeds::price_step_compute_ms(const StepWorkEstimate& work, int r
   const double gemm_flops = std::max(0.0, work.compute_flops - work.attn_flops);
   const double gemm_compute_ms = gemm_flops / gemm_rate;
   const double attn_compute_ms = std::max(0.0, work.attn_flops) / std::max(attn_rate, kMinRate);
-  const double mem_bytes = std::max(0.0, work.weight_read_bytes) + std::max(0.0, work.kv_read_bytes) +
-                           std::max(0.0, work.act_bytes);
-  const double mem_ms = mem_bytes / hbm_rate;
+  const double kv_mem_ms = std::max(0.0, work.kv_read_bytes) / hbm_rate;
+  const double ffn_mem_ms = (std::max(0.0, work.weight_read_bytes) + std::max(0.0, work.act_bytes)) / hbm_rate;
 
-  // Smooth roofline combination: memory-bound at small rows, compute-bound at wide rows, plus fixed launch floor.
-  const double gpu_body_ms = std::max(gemm_compute_ms + attn_compute_ms, mem_ms);
+  // Attention (KV read + SDPA) runs sequentially before the MoE router; only GPU hot FFN/MoE overlaps CPU cold MoE.
+  const double attn_ms = std::max(attn_compute_ms, kv_mem_ms);
+  const double ffn_gpu_ms = std::max(gemm_compute_ms, ffn_mem_ms);
   const double floor_ms = std::max(0.0, gpu_launch_overhead_ms) * double(std::max(work.launch_count, 1));
-  double step_ms = gpu_body_ms + floor_ms;
+  double ffn_ms = ffn_gpu_ms;
 
   if (work.cold_weight_bytes > 0.0) {
     const double cpu_ms =
         price_host_compute_ms(uint64_t(std::ceil(work.cold_weight_bytes)),
                               uint64_t(std::ceil(std::max(0.0, work.row_handoff_bytes))));
-    // CPU cold experts overlap with GPU hot experts; wall time is the slower of the two plus row handoff.
-    step_ms = std::max(step_ms, cpu_ms);
+    // CPU cold experts overlap only with GPU hot FFN/MoE (never with Attention's preceding KV read).
+    ffn_ms = std::max(ffn_gpu_ms, cpu_ms);
   }
+  const double step_ms = attn_ms + ffn_ms + floor_ms;
   return std::max(step_ms, 1e-4);
 }
 
@@ -128,9 +129,15 @@ bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
       const double obs_flops = safe_rate(m.total_flops, m.compute_ms);
       if (obs_flops > 0.0) {
         if (m.rows >= 512) {
-          // Gentle EWMA refinement on pure compute passes, rescaling the monotonic gemm_anchors curve consistently.
+          // Converge briskly on the first real wide compute pass (replacing the heuristic seed), then apply gentle
+          // EWMA refinement so transient load jitter never whipsaws the model's compute efficiency curve.
+          // Normalize the observation by the curve's utilization at m.rows so wide-row peaks stay consistent.
           const double old_compute = gpu_compute_flops_per_ms;
-          const double new_compute = std::max(blend_rate(old_compute, obs_flops, kOnlineEwmaAlpha), kMinRate);
+          const double cur_util =
+              (old_compute > kMinRate) ? std::clamp(effective_flops_per_ms(m.rows) / old_compute, 0.20, 1.0) : 1.0;
+          const double implied_peak = obs_flops / cur_util;
+          const double alpha = (online_wide_samples == 0) ? 0.55 : kOnlineEwmaAlpha;
+          const double new_compute = std::max(blend_rate(old_compute, implied_peak, alpha), kMinRate);
           gpu_compute_flops_per_ms = new_compute;
           if (old_compute > kMinRate) {
             const double ratio = new_compute / old_compute;

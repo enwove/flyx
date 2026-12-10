@@ -2130,14 +2130,30 @@ bool Generation::unified_prepare_prefill_pass(int align, const flyx_seq_limits& 
 
 void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
   if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  const auto& shape = unified_prefill_plan_.shape;
+  const auto& wr = unified_prefill_plan_.walk_result;
+  // Record the active kernel sub-batch width (not the full lbl pass width) so gemm_anchors reflect kernel occupancy.
+  const int eff_rows = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0)
+                           ? std::min(rows, shape.sub_rows)
+                           : rows;
   plan::ExecutionMetrics m;
-  m.rows = rows;
+  m.rows = eff_rows;
   m.ctx_pos = pos_begin;
   m.is_decode_round = false;
   m.compute_ms = elapsed_ms;
-  // Only feed total_flops into pure GPU compute FLOP/s when the pass did not stream weights from pageable host slabs
-  // (otherwise wall_ms mixes CPU staging + PCIe transfer with GPU compute and underestimates gpu_compute_flops_per_ms).
-  if (unified_prefill_plan_.walk_result.pageable_bytes == 0) {
+
+  // Feed total_flops whenever the pass is genuinely compute-bound (either zero pageable streaming OR wall time clearly
+  // exceeds the pipelined H2D / CPU-staging I/O floor), so models with pageable weights still calibrate live TFLOP/s.
+  const auto& hw = e_->hardware_speeds();
+  const double h2d_floor_ms =
+      (hw.pcie_h2d_bytes_per_ms > 0.0) ? (double(wr.h2d_total) / hw.pcie_h2d_bytes_per_ms) : 0.0;
+  const double stage_floor_ms =
+      (wr.stage_ms_total > 0.0)
+          ? wr.stage_ms_total
+          : ((hw.stage_bytes_per_ms > 0.0) ? (double(wr.pageable_bytes) / hw.stage_bytes_per_ms) : 0.0);
+  const double io_floor_ms = std::max(h2d_floor_ms, stage_floor_ms);
+  const bool compute_bound = (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
+  if (compute_bound) {
     // Count visits per physical block from prefill_program() so looped architectures (e.g. Inkling-2) account for
     // every visit, plus causal/windowed SDPA FLOPs.
     const flyx_model_desc& d = e_->model().desc();

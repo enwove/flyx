@@ -3,15 +3,96 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <sstream>
 #include <thread>
 #include <vector>
 
+#include "core/interfaces/atomic_file.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
+#include "core/os/path.h"
 
 namespace flyx::exec {
 namespace {
+
+struct StaticHardwareProfile {
+  double pcie_h2d_bytes_per_ms = 0.0;
+  double pcie_d2h_bytes_per_ms = 0.0;
+  double stage_bytes_per_ms = 0.0;
+  double decode_copy_bytes_per_ms = 0.0;
+};
+
+uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t h = 14695981039346656037ull) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    h ^= uint64_t(p[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+std::filesystem::path static_hw_profile_path(const std::string& cache_dir, const flyx_backend_api* api,
+                                             const flyx_device_info& dev, bool have_dev, unsigned hw_threads) {
+  if (cache_dir.empty()) return {};
+  std::ostringstream key;
+  key << "v1|" << (api && api->name ? api->name : "unknown") << "|";
+  if (have_dev) {
+    key << dev.name << "|" << dev.sm_major << "." << dev.sm_minor << "|" << dev.sm_count << "|" << dev.mem_total;
+  } else {
+    key << "nodev";
+  }
+  key << "|thr=" << hw_threads;
+  const std::string ks = key.str();
+  const uint64_t h = fnv1a_bytes(ks.data(), ks.size());
+  char fname[64];
+  std::snprintf(fname, sizeof(fname), "probe_lite_hw_v1_%016llx.txt", static_cast<unsigned long long>(h));
+  return os::to_path(cache_dir) / fname;
+}
+
+bool load_static_hw_profile(const std::filesystem::path& path, StaticHardwareProfile* out) {
+  if (path.empty() || !out) return false;
+  const auto text = interfaces::read_small_file(path, 4096);
+  if (!text) return false;
+  StaticHardwareProfile p{};
+  int schema = 0;
+  std::istringstream iss(*text);
+  std::string line;
+  while (std::getline(iss, line)) {
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = line.substr(0, eq);
+    const std::string v = line.substr(eq + 1);
+    double dv = 0.0;
+    if (k == "schema") {
+      schema = std::atoi(v.c_str());
+    } else if (std::sscanf(v.c_str(), "%lf", &dv) == 1 && std::isfinite(dv) && dv > 0.0) {
+      if (k == "pcie_h2d_bpms") p.pcie_h2d_bytes_per_ms = dv;
+      else if (k == "pcie_d2h_bpms") p.pcie_d2h_bytes_per_ms = dv;
+      else if (k == "stage_bpms") p.stage_bytes_per_ms = dv;
+      else if (k == "decode_copy_bpms") p.decode_copy_bytes_per_ms = dv;
+    }
+  }
+  if (schema != 1 || !(p.pcie_h2d_bytes_per_ms > 0.0) || !(p.pcie_d2h_bytes_per_ms > 0.0) ||
+      !(p.stage_bytes_per_ms > 0.0) || !(p.decode_copy_bytes_per_ms > 0.0)) {
+    return false;
+  }
+  *out = p;
+  return true;
+}
+
+void save_static_hw_profile(const std::filesystem::path& path, const StaticHardwareProfile& p) {
+  if (path.empty()) return;
+  char buf[512];
+  const int n = std::snprintf(
+      buf, sizeof(buf),
+      "schema=1\npcie_h2d_bpms=%.6f\npcie_d2h_bpms=%.6f\nstage_bpms=%.6f\ndecode_copy_bpms=%.6f\n",
+      p.pcie_h2d_bytes_per_ms, p.pcie_d2h_bytes_per_ms, p.stage_bytes_per_ms, p.decode_copy_bytes_per_ms);
+  if (n > 0 && size_t(n) < sizeof(buf)) {
+    (void)interfaces::write_file_atomic(path, std::string_view(buf, size_t(n)));
+  }
+}
 
 // Fast striped CPU pageable -> pinned copy probe (128 MiB x 2 median, ~15-20 ms on DDR5; large enough to exceed L3).
 double measure_cpu_stage_rate(const flyx_backend_api* api, size_t n_threads) {
@@ -186,46 +267,75 @@ bool run_probe_lite(const ProbeLiteInputs& in, plan::HardwareSpeeds* out, std::s
     return true;
   }
 
-  // 1. Measure real PCIe pinned H2D & D2H rates (fast: single 32 MiB median probe).
-  if (in.api->startup_measure_pcie) {
-    constexpr uint64_t kPcieBytes = 32ull << 20;
-    flyx_startup_point_result pm{};
-    if (in.api->startup_measure_pcie(/*direction=h2d*/ 0, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
-        pm.min_ms > 0.0) {
-      out->pcie_h2d_bytes_per_ms = double(kPcieBytes) / (0.5 * (pm.min_ms + pm.max_ms));
-    }
-    pm = {};
-    if (in.api->startup_measure_pcie(/*direction=d2h*/ 1, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
-        pm.min_ms > 0.0) {
-      out->pcie_d2h_bytes_per_ms = double(kPcieBytes) / (0.5 * (pm.min_ms + pm.max_ms));
-    }
-  }
-  if (!(out->pcie_h2d_bytes_per_ms > 0.0) && in.api->link_rate) {
-    double lr = 0.0;
-    if (in.api->link_rate(&lr) == 0 && lr > 0.0) out->pcie_h2d_bytes_per_ms = lr;
-  }
-  if (!(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = 24.0e6;  // conservative Gen4 x16 floor
-  if (!(out->pcie_d2h_bytes_per_ms > 0.0)) out->pcie_d2h_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.9;
-
-  // 2. Measure real CPU pageable->pinned staging (1 thread) and multi-thread copy-back rates (~25 ms).
-  //    During 3-timeline pipelined execution, 1-thread staging (read pageable + write pinned = 2 DRAM streams)
-  //    runs concurrently with PCIe H2D DMA (read pinned = 1 DRAM stream), scaling sustainable staging rate by 2/3.
+  flyx_device_info dev{};
+  const bool have_dev = (in.api->probe && in.api->probe(&dev) == 0 && dev.mem_total > 0);
   const unsigned hw = std::thread::hardware_concurrency();
-  const size_t mt_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
-  const double solo_stage = measure_cpu_stage_rate(in.api, 1);
-  out->stage_bytes_per_ms = solo_stage * (2.0 / 3.0);
-  out->decode_copy_bytes_per_ms = measure_cpu_stage_rate(in.api, mt_threads);
-  if (!(out->stage_bytes_per_ms > 0.0)) out->stage_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.5;
-  if (!(out->decode_copy_bytes_per_ms > 0.0)) out->decode_copy_bytes_per_ms = out->stage_bytes_per_ms;
+  const std::filesystem::path cache_path = static_hw_profile_path(in.cache_dir, in.api, dev, have_dev, hw);
+
+  StaticHardwareProfile static_hw{};
+  const bool cache_hit = load_static_hw_profile(cache_path, &static_hw);
+  if (cache_hit) {
+    out->pcie_h2d_bytes_per_ms = static_hw.pcie_h2d_bytes_per_ms;
+    out->pcie_d2h_bytes_per_ms = static_hw.pcie_d2h_bytes_per_ms;
+    out->stage_bytes_per_ms = static_hw.stage_bytes_per_ms;
+    out->decode_copy_bytes_per_ms = static_hw.decode_copy_bytes_per_ms;
+  } else {
+    // 1. Measure real PCIe pinned H2D & D2H ceiling rates (32 MiB x 3 reps; use min_ms so OS scheduling jitter
+    //    never poisons the static bus ceiling stored on disk — runtime load drift is handled online by EWMA).
+    if (in.api->startup_measure_pcie) {
+      constexpr uint64_t kPcieBytes = 32ull << 20;
+      flyx_startup_point_result pm{};
+      if (in.api->startup_measure_pcie(/*direction=h2d*/ 0, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        out->pcie_h2d_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+      }
+      pm = {};
+      if (in.api->startup_measure_pcie(/*direction=d2h*/ 1, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        out->pcie_d2h_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+      }
+    }
+    if (!(out->pcie_h2d_bytes_per_ms > 0.0) && in.api->link_rate) {
+      double lr = 0.0;
+      if (in.api->link_rate(&lr) == 0 && lr > 0.0) out->pcie_h2d_bytes_per_ms = lr;
+    }
+    if (!(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = 24.0e6;  // conservative Gen4 x16 floor
+    if (!(out->pcie_d2h_bytes_per_ms > 0.0)) out->pcie_d2h_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.9;
+
+    // 2. Measure real CPU pageable->pinned staging (1 thread) and multi-thread copy-back rates (~25 ms).
+    //    During 3-timeline pipelined execution, 1-thread staging (read pageable + write pinned = 2 DRAM streams)
+    //    runs concurrently with PCIe H2D DMA (read pinned = 1 DRAM stream), scaling sustainable staging rate by 2/3.
+    const size_t mt_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
+    const double solo_stage = measure_cpu_stage_rate(in.api, 1);
+    out->stage_bytes_per_ms = solo_stage * (2.0 / 3.0);
+    out->decode_copy_bytes_per_ms = measure_cpu_stage_rate(in.api, mt_threads);
+    if (!(out->stage_bytes_per_ms > 0.0)) out->stage_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.5;
+    if (!(out->decode_copy_bytes_per_ms > 0.0)) out->decode_copy_bytes_per_ms = out->stage_bytes_per_ms;
+
+    if (!cache_path.empty() && solo_stage > 0.0) {
+      save_static_hw_profile(cache_path, {out->pcie_h2d_bytes_per_ms, out->pcie_d2h_bytes_per_ms,
+                                          out->stage_bytes_per_ms, out->decode_copy_bytes_per_ms});
+    }
+  }
 
   // 3. Read backend's already-measured host_read & CPU cold-expert rates from plan_facts (0 extra ms).
-  //    Note: flyx_plan_facts::{link, cpu_dot} are reported in bytes/second (convert to bytes/ms).
+  //    Note: flyx_plan_facts::{link, cpu_dot, hybrid_dot} are reported in bytes/second (convert to bytes/ms).
+  //    Prefer hybrid_dot (actual HybridPool worker count) over standalone all-core cpu_dot.
   if (in.api->plan_facts && in.bmodel) {
     flyx_plan_facts pf{};
     if (in.api->plan_facts(in.bmodel, &pf) == 0) {
       if (pf.link > 0.0) out->host_read_bytes_per_ms = pf.link / 1000.0;
-      const double cpu_dot = std::max({pf.cpu_dot[0], pf.cpu_dot[1], pf.hybrid_dot[0], pf.hybrid_dot[1]});
-      if (cpu_dot > 0.0) out->cpu_cold_bytes_per_ms = cpu_dot / 1000.0;
+      const double hyb_dot = std::max(pf.hybrid_dot[0], pf.hybrid_dot[1]);
+      const double all_cpu_dot = std::max(pf.cpu_dot[0], pf.cpu_dot[1]);
+      if (hyb_dot > 0.0) {
+        out->cpu_cold_bytes_per_ms = hyb_dot / 1000.0;
+      } else if (all_cpu_dot > 0.0) {
+        const double thread_scale =
+            (pf.hybrid_threads > 0 && pf.cpu_threads > pf.hybrid_threads)
+                ? std::clamp(std::sqrt(double(pf.hybrid_threads) / double(pf.cpu_threads)), 0.5, 1.0)
+                : 1.0;
+        out->cpu_cold_bytes_per_ms = (all_cpu_dot / 1000.0) * thread_scale;
+      }
       if (pf.link > 0.0 && !(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = pf.link / 1000.0;
     }
   }
@@ -236,9 +346,6 @@ bool run_probe_lite(const ProbeLiteInputs& in, plan::HardwareSpeeds* out, std::s
   double active_dec_bytes = 0.0, flops_per_row = 0.0;
   uint64_t total_weight_bytes = 0;
   model_weight_and_flop_summary(in.model, &active_dec_bytes, &flops_per_row, &total_weight_bytes);
-
-  flyx_device_info dev{};
-  const bool have_dev = (in.api->probe && in.api->probe(&dev) == 0 && dev.mem_total > 0);
   // Only derive GPU HBM bandwidth from plain_round_ms when the model comfortably fits in VRAM (so plain_round_ms is
   // not dominated by PCIe host_read latency for cold off-GPU experts).
   const bool likely_all_resident =
@@ -261,14 +368,36 @@ bool run_probe_lite(const ProbeLiteInputs& in, plan::HardwareSpeeds* out, std::s
     out->gemm_anchors.push_back({in.measured_prefill_rows, out->gpu_compute_flops_per_ms});
   } else {
     // Anchor compute FLOP/ms from measured HBM bandwidth using typical modern GPU arithmetic intensity (~180-220 FLOP/B)
-    // and refine online on the very first real prefill pass via ExecutionMetrics!
+    // and refine online on the very first real prefill pass via ExecutionMetrics.
+    // Scale GEMM row-saturation anchors by the model's MoE expert dilution (n_experts / top_k; 1.0 for dense models):
+    // a 128-expert top-8 MoE delivers only rows/16 rows per expert GEMM, so wide sub-batches (8K..16K) keep scaling
+    // long after dense projections saturate at ~512..1024 rows.
+    double moe_dilution = 1.0;
+    if (in.model) {
+      const flyx_model_desc& md = in.model->desc();
+      for (int32_t i = 0; i < md.n_blocks; ++i) {
+        if (md.blocks[i].kind == FLYX_BLOCK_MOE && md.blocks[i].moe.n_experts > 1) {
+          const double d = double(md.blocks[i].moe.n_experts) / double(std::max(md.blocks[i].moe.top_k, 1));
+          moe_dilution = std::max(moe_dilution, d);
+        }
+      }
+    }
     out->gpu_compute_flops_per_ms = out->gpu_hbm_bytes_per_ms * 200.0;
-    out->gemm_anchors = {
-        {1, out->gpu_compute_flops_per_ms * 0.08},
-        {16, out->gpu_compute_flops_per_ms * 0.30},
-        {512, out->gpu_compute_flops_per_ms * 0.85},
-        {4096, out->gpu_compute_flops_per_ms},
+    const double peak = out->gpu_compute_flops_per_ms;
+    auto push_anchor = [&](int r, double frac) {
+      const int clamped_r = std::clamp(r, 1, 32768);
+      if (!out->gemm_anchors.empty() && out->gemm_anchors.back().rows >= clamped_r) {
+        out->gemm_anchors.back().flops_per_ms = peak * frac;
+      } else {
+        out->gemm_anchors.push_back({clamped_r, peak * frac});
+      }
     };
+    push_anchor(1, 0.08);
+    push_anchor(int(std::llround(16.0 * moe_dilution)), 0.35);
+    push_anchor(int(std::llround(64.0 * moe_dilution)), 0.65);
+    push_anchor(int(std::llround(256.0 * moe_dilution)), 0.86);
+    push_anchor(int(std::llround(512.0 * moe_dilution)), 0.96);
+    push_anchor(int(std::llround(1024.0 * moe_dilution)), 1.00);
   }
   out->gpu_attn_flops_per_ms = out->gpu_compute_flops_per_ms * 0.75;
   out->version = 1;
@@ -279,10 +408,10 @@ bool run_probe_lite(const ProbeLiteInputs& in, plan::HardwareSpeeds* out, std::s
   out->version_anchor_compute = out->gpu_compute_flops_per_ms;
 
   const double elapsed_ms = os::now_ms() - t_start;
-  log::info("flyx: probe-lite %.1f ms (PCIe H2D %.1f / D2H %.1f GB/s, stage %.1f / mt %.1f GB/s, "
+  log::info("flyx: probe-lite %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f GB/s, stage %.1f / mt %.1f GB/s, "
             "host_read %.1f / cpu_cold %.1f GB/s, HBM %.0f GB/s, compute %.1f TFLOP/s)",
-            elapsed_ms, out->pcie_h2d_bytes_per_ms / 1e6, out->pcie_d2h_bytes_per_ms / 1e6,
-            out->stage_bytes_per_ms / 1e6, out->decode_copy_bytes_per_ms / 1e6,
+            elapsed_ms, cache_hit ? "cached" : "probed", out->pcie_h2d_bytes_per_ms / 1e6,
+            out->pcie_d2h_bytes_per_ms / 1e6, out->stage_bytes_per_ms / 1e6, out->decode_copy_bytes_per_ms / 1e6,
             out->host_read_bytes_per_ms / 1e6, out->cpu_cold_bytes_per_ms / 1e6,
             out->gpu_hbm_bytes_per_ms / 1e6, out->gpu_compute_flops_per_ms / 1e9);
   return true;

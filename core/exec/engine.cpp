@@ -14440,6 +14440,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     pli.plain_round_ms =
         (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
     pli.max_ctx = opt_.max_ctx;
+    pli.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
     std::string probe_err;
     if (!exec::run_probe_lite(pli, &hardware_speeds_, &probe_err)) {
       log::warn("flyx: probe-lite failed (%s); unified solver will rely on fallback rates", probe_err.c_str());
@@ -15130,6 +15131,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     pli.plain_round_ms =
         (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
     pli.max_ctx = opt_.max_ctx;
+    pli.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
     std::string probe_err;
     if (!exec::run_probe_lite(pli, &local_hw_speeds, &probe_err)) {
       if (err) *err = "solve_prefill_plan: probe-lite failed: " + probe_err;

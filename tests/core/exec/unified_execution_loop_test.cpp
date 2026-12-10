@@ -624,6 +624,54 @@ void test_object_level_compute_target_propagation() {
   CHECK(n_cpu > 0);
 }
 
+void test_physics_ranker_and_online_compute_convergence() {
+  // 1) First-principles analytical shape ranker cuts manifest builds dramatically vs 16-shape brute force
+  //    while still finding a valid fast wide plan.
+  HardwareSpeeds speeds = make_test_speeds();
+  UnifiedPlanner planner;
+  int manifest_calls = 0;
+  PlanRequest req;
+  req.speeds = &speeds;
+  req.build_manifest = [&](const ManifestRequest& mr) {
+    ++manifest_calls;
+    return build_synthetic_moe_manifest(mr);
+  };
+  req.state.budgets.device_bytes = 2400ull << 20;
+  req.state.budgets.pinned_bytes = 4096ull << 20;
+  req.state.budgets.ram_bytes = 8192ull << 20;
+  req.state.max_prefill_rows = 16384;
+  req.state.min_shape_rows = 512;
+  req.work.rows = 32768;
+  req.work.pos_begin = 0;
+  req.work.max_ctx = 32768;
+  req.work.is_decode_round = false;
+
+  const UnifiedPlan p = planner.plan(req);
+  CHECK(p.ok);
+  CHECK(p.phase == 0);
+  // 1 R_home + 1 stay_home + 2 probes (r_lo/r_hi) + Top-2..3 exact verify + 1 winner rebuild <= 10 (vs 20+ brute force).
+  CHECK(manifest_calls <= 12);
+
+  // 2) First wide compute pass converges briskly (alpha=0.55) from an overstated heuristic seed toward real TFLOP/s,
+  //    rescaling gemm_anchors & gpu_attn_flops_per_ms proportionally and bumping version on >= 15% drift.
+  HardwareSpeeds cal = make_test_speeds();
+  cal.gpu_compute_flops_per_ms = 200.0e9;
+  cal.gpu_attn_flops_per_ms = 150.0e9;
+  cal.version_anchor_compute = 200.0e9;
+  const uint64_t v0 = cal.version;
+  ExecutionMetrics m;
+  m.rows = 8192;
+  m.is_decode_round = false;
+  m.compute_ms = 100.0;
+  m.total_flops = 80.0e9 * 100.0;  // 80 TFLOP/s real vs 200 TFLOP/s heuristic seed
+  CHECK(cal.ingest(m));
+  CHECK(cal.online_wide_samples == 1);
+  // 200 * 0.45 + 80 * 0.55 = 134 TFLOP/s (< 150 TFLOP/s, bumped version!)
+  CHECK(cal.gpu_compute_flops_per_ms > 130.0e9 && cal.gpu_compute_flops_per_ms < 138.0e9);
+  CHECK(cal.gpu_attn_flops_per_ms < 105.0e9);
+  CHECK(cal.version == v0 + 1);
+}
+
 }  // namespace
 
 int main() {
@@ -633,6 +681,7 @@ int main() {
   test_feedback_queue_bounded_and_ewma();
   test_kv_indexer_auto_switch_and_hysteresis();
   test_object_level_compute_target_propagation();
+  test_physics_ranker_and_online_compute_convergence();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;
