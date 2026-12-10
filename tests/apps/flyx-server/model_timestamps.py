@@ -355,10 +355,10 @@ def check_flyx_tiers(url, root, packed, drafter):
 if __name__ == "__main__":
     exe, asset, drafter, with_drafter = (Path(arg).resolve() for arg in sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="flyx-model-times-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()  # Windows: the long name the server reports, not TEMP's 8.3 one (RUNNER~1)
         model = root / "test model.flyx"
         shutil.copyfile(asset, model)
-        env = server_env(tmp, exe, HF_HOME=tmp, HF_HUB_CACHE=root / "hub", HF_HUB_OFFLINE="1", FLYX_MODELS_DIR=tmp)
+        env = server_env(root, exe, HF_HOME=root, HF_HUB_CACHE=root / "hub", HF_HUB_OFFLINE="1", FLYX_MODELS_DIR=root)
 
         def checks(url):
             check_listing(url, root / "weights.gguf")
