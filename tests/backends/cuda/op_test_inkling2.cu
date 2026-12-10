@@ -9026,8 +9026,8 @@ void test_inkling2_rel_round() {
 // the rows that take no far tile, and every row of a launch without the far kernel (a sliding window; partials
 // without room for the far ones), the bytes of the float32 kernel alone; the 8-bit rows with the float32 ones; the
 // counters left at zero; the rows with far tiles against the float64 attention within the prompt passes' tolerance
-// (binary16 queries and weights).  Fewer far tiles than far splits and thousands; the two tables' count (128); a head
-// whose every logit is -inf; binary16 and FP8 caches; and a wide round's 17 to 64 rows, a row alone == the row in it.
+// (binary16 queries and weights).  Fewer far tiles than far splits and thousands; a count of 128; a head whose every
+// logit is -inf; binary16 and FP8 caches; and a wide round's 17 to 64 rows, a row alone == the row in it.
 void test_inkling2_rel_round_far() {
   std::printf("inkling2 k_rel_round_far: a round's far key tiles on tensor cores\n");
   const RelRoundCase global{"global", 2, 64, 0, 0, 0, 64}, global8{"global, 8 KV heads", 8, 1024, 0, 0, 0, 64};
@@ -9038,8 +9038,7 @@ void test_inkling2_rel_round_far() {
       for (int rows : {1, 2, 16}) rel_round_case(global, fp8, position, rows, false, 1);
     rel_round_case(global, fp8, 9000, 5, false, 1);
     rel_round_case(global, fp8, 3000, 7, false, 40);
-    // the two tables' count (128): rows across the first position that takes far tiles (64 + 128 * 32 - 1), and past
-    // it
+    // a count of 128: rows across the first position that takes far tiles (64 + 128 * 32 - 1), and past it
     for (int position : {4150, 4159, 5003}) rel_round_case(global, fp8, position, 16, false, 128);
     for (int rows : {1, 3, 16}) rel_round_case(global8, fp8, 6200, rows, false, 128);
     rel_round_case(global8, fp8, 6200, 9, false, 1);

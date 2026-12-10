@@ -944,18 +944,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
-      {"attn_round_far",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->kernels.attn_round_far, err)) return false;
-         o->attn_round_far_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         // (given: a 0 that turns a GPU table's tiles off is said too)
-         return o.attn_round_far_given || o.kernels.attn_round_far != def.kernels.attn_round_far
-                    ? "attn_round_far=" + std::to_string(o.kernels.attn_round_far)
-                    : "";
-       }},
+      kernel_whole_opt("attn_round_far", &KernelOptions::attn_round_far),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
@@ -1462,10 +1451,7 @@ bool resolve_tuning(BackendOptions* r, std::string* why) {
 
 void take_table_counts(BackendOptions* r) {
   const int own = own_table(r->kernels);
-  int round_far = 0, far_pairs = 0;
-  gemm_tuning_attn_far(own, &round_far, &far_pairs);
-  if (!r->attn_round_far_given) r->kernels.attn_round_far = round_far;
-  if (!r->attn_far_pairs_given) r->kernels.attn_far_pairs = far_pairs;
+  if (!r->attn_far_pairs_given) r->kernels.attn_far_pairs = gemm_tuning_attn_far_pairs(own);
   if (const int n = gemm_tuning_guess_experts(own); n > 0 && !r->guess_k_given) r->kernels.guess_k = n;
   if (const int n = gemm_tuning_prefetch_experts(own); n > 0 && !r->prefetch_k_given) r->kernels.prefetch_k = n;
   if (!r->round_wide_given) r->kernels.round_wide = gemm_tuning_round_wide(own);
@@ -1484,15 +1470,6 @@ static bool head_scores_wide(const flyx_bmodel* m) {
     if (const auto* h = std::get_if<HeadBlock>(&b))
       if (!h->wb.data || !h->wb.q8 || h->w8 || h->cert || h->w12.hi) return false;
   return true;
-}
-
-// Whether a description has a relative attention with an adapter on one of its linears (flyx_rel_attn_block::lora).
-static bool rel_adapters(const flyx_model_desc& d) {
-  for (int i = 0; i < d.n_blocks; ++i)
-    if (d.blocks[i].kind == FLYX_BLOCK_REL_ATTN)
-      for (const flyx_lora& l : d.blocks[i].rel_attn.lora)
-        if (l.rank > 0) return true;
-  return false;
 }
 
 // The rows of a wide round a model's head scores at once: the round's widest where its head scores a wide round's
@@ -1703,12 +1680,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       resolved.expert_prefill_min = gemm_tuning_expert_prefill(resolved.kernels.tuning);
     if (!resolved.pdl_given) resolved.kernels.pdl = gemm_tuning_pdl(resolved.kernels.tuning);
     take_table_counts(&resolved);
-    // The far key tiles of a round's row (attn_round_far) change the bits of the rows that take them, and a table
-    // names its count with the accuracy held on the model as its file has it.  A stack with an adapter on a relative
-    // attention's linears, which the tiles' queries and keys come from, takes the table's count by the option alone:
-    // without it every key of its rounds' rows stays in the float32 kernel.
-    const int far_table = resolved.kernels.attn_round_far;
-    if (!resolved.attn_round_far_given && far_table > 0 && rel_adapters(*desc)) resolved.kernels.attn_round_far = 0;
     m = std::make_unique<flyx_bmodel>(std::move(resolved));
     m->draft_experts = std::move(held_draft_experts);
     m->auto_from = auto_from;
@@ -1728,12 +1699,6 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       std::fprintf(stderr, "flyx-cuda: options %s; tuning table %s\n", describe(m->opt).c_str(), table.c_str());
       if (!nvfp4_decode.empty()) std::fprintf(stderr, "flyx-cuda: NVFP4 decode %s\n", nvfp4_decode.c_str());
       if (!expert_path.empty()) std::fprintf(stderr, "flyx-cuda: expert path %s\n", expert_path.c_str());
-      // (tests/e2e/inkling2_test.cpp reads this line)
-      if (far_table != m->opt.kernels.attn_round_far)
-        std::fprintf(stderr,
-                     "flyx-cuda: attn_round_far=0: a relative attention with adapters takes the table's far key tiles "
-                     "(attn_round_far=%d) by the option alone\n",
-                     far_table);
       std::fprintf(stderr, "flyx-cuda: kernel modules loaded with %s\n", configure_module_loading());
     }
   }

@@ -4109,7 +4109,7 @@ int main(int argc, char** argv) {
     if (const char* e = std::getenv("FLYX_BENCH_SKINNY_L1")) g_bench_opts.skinny_l1 = std::string(e) == "1" ? 1 : 0;
     const int own = own_table(g_bench_opts);
     gemm_tuning_loop_gate(own, &g_bench_opts.loop_gate_two, &g_bench_opts.loop_gate_four);
-    gemm_tuning_attn_far(own, &g_bench_opts.attn_round_far, &g_bench_opts.attn_far_pairs);
+    g_bench_opts.attn_far_pairs = gemm_tuning_attn_far_pairs(own);
     // A wide round's relative attention deals its blocks as the engine does here: by the GPU's own table's waves,
     // or the named table's (a GPU that runs a table as its architecture's: the rule of a round of 16 rows).
     g_bench_opts.rel_wide_waves = gemm_tuning_rel_round_wide_waves(own);

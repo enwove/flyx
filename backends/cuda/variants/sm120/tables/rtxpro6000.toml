@@ -87,32 +87,12 @@ rel_round_wide_least = 4
 # / 7.41, 32 rows 13.15 / 9.78 / 9.15.
 loop_gate_two = 6
 loop_gate_four = 18
-# A round's relative-position attention on a layer without a sliding window (Inkling-2-Mini's head shape, a cache of a
-# slot a position): a row takes its key tiles of 32 keys that lie wholly beyond the bias extent on binary16 tensor
-# cores where they number 128 or more (kernels/inkling2.cu: k_rel_round_far; option attn_round_far).  The one key of a
-# table that changes output bits: such a row has other bits than the float32 kernel gives it.  So a table names it only
-# for a GPU the kernel was timed on, with the count its accuracy was held with (docs/design/numerics.md), no table
-# inherits it (the Workstation Edition's says none) and no GPU that runs a table as its architecture's takes it: every
-# other GPU keeps the float32 kernel alone.  With 128 on this GPU, Inkling-2-Mini-NVFP4 against the BF16 release over
-# the last 512 positions of twelve documents of 28K to 250K tokens: KL 0.00390 against 0.00406 with the float32 kernel
-# alone over binary16 caches, 0.00464 against 0.00491 over FP8 caches (numerics.md has the rest).
-# The kernels are timed with `cuda_bench relround CTX 0 200 L1C0F0,L1C0F1 global all` (a round of 1, 2, 4, 8 and 16
-# rows whose first row has (CTX - 1023) / 32 far tiles: the float32 kernel alone against every far tile on tensor
-# cores, us a global visit over binary16 and over FP8 caches).  A row's count cannot go by its round's rows (the row
-# would have other bits drafted than plain): 128 tiles is where one row over binary16 caches, this GPU's, gains as well
-# as every round of more rows.
-# End to end on Inkling-2-Mini-NVFP4 (ggml-org's GGUF) with its DSpark drafter through the server (`flyx serve MODEL
-# --ctx max --no-vision --top-k 0 --kv-method exact --sessions 1 --host-cache 0 --prefill-chunk 6016` with and without
-# `--backend-opt attn_round_far=0`, a server process each and two with the count; four documents a size, one at a time,
-# twice, 128 new tokens after each, greedy), driver 620.70.06, 600 W, tok/s of the decode without the count -> with it:
-# after documents of 113K to 167K tokens 235.6 -> 303.5 and 300.6, of 250K tokens 195.1 -> 259.7 and 256.7; after
-# documents of 28K to 47K tokens 351.4 -> 384.0 and 375.0, where a process's two passes are as far apart (326.5 and
-# 376.4 without the count).
-attn_round_far = 128
-# Its prompt passes (more than 16 rows) take those tiles on a kernel of their own, which carries no bias and hands its
-# softmax state to the pass's other kernel (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows
-# times the keys its last row has beyond the bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).
-# The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
+# A prompt pass (more than 16 rows) of relative-position attention on a layer without a sliding window (Inkling-2-Mini's
+# head shape, a cache of a slot a position) takes its key tiles of 32 keys that lie wholly beyond the bias extent on a
+# kernel of their own, which carries no bias and hands its softmax state to the pass's other kernel
+# (k_rel_flash_prefill_far; option attn_far_tiles), where the pass's rows times the keys its last row has beyond the
+# bias extent number 2^20 or more (rel_far_pass; option attn_far_pairs).  The same bits whatever the count.  A table's
+# own count: a GPU without one keeps every pass on one kernel.
 # The count is the smallest without a loss in `cuda_bench relflash ROWS POSITION` (a pass of ROWS rows whose last row
 # has POSITION + ROWS - 1024 far keys; passes of 32 to 4,096 rows, 64 to 131,072 far keys; ms a global visit on one
 # kernel and with the far kernel beside it, behind this table's block, the wide kernel, over binary16 and over FP8

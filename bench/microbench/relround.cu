@@ -13,10 +13,9 @@
 // FORMS: other forms of the attention's kernels, a column each, as L<lean>C<blocks>, or L<lean>C<blocks>F<tiles>,
 // separated by commas: option attn_round_lean (0, 1), option attn_round_ctas (the blocks a row's splits of a KV head
 // are dealt over; 0: the GPU's) and option attn_round_far (the far key tiles from which a row takes them on tensor
-// cores; 0: never; without F: as the option is), e.g. L0C48F0,L1C0F0,L1C0F128.  A form's float32 outputs are held to
-// those of the options as they are ('=' after its time: the same bytes; '!': not; a form with other far tiles than
-// the options' is other bits where rows have far tiles).  KIND: swa, global or all (the default); KV: f16, fp8 or
-// all.
+// cores; 0, and a form without F: never), e.g. L0C48F0,L1C0F0,L1C0F128.  A form's float32 outputs are held to those
+// of the options as they are ('=' after its time: the same bytes; '!': not; a form with far tiles is other bits
+// where rows have them).  KIND: swa, global or all (the default); KV: f16, fp8 or all.
 // SEQS (1): with 2 to 16, a round of that many sequences instead (rel_attn_prep_seqs, then rel_attention_seqs: one
 // launch of each a visit for the rows of every sequence, each sequence its own cache and K/V ShortConv state at
 // position CTX), for rounds of SEQS, 2 SEQS, ... rows up to 48 (a sequence 16 at most), the rows dealt evenly: us a
