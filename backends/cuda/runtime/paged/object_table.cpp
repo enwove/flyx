@@ -887,11 +887,11 @@ void ObjectTable::end_host_arena_reuse(VmmStats* stats) noexcept {
   }
   if (!lazy_pageable_arena_decommit_) {
     reclaim_idle_pageable_arena(std::numeric_limits<size_t>::max());
-  } else if (pageable_arena_idle_bytes_ > (size_t(4) << 30)) {
-    // Keep idle committed pageable cache bounded at 4 GiB (or 1 GiB when active pageable > 8 GiB on 1M-ctx)
-    // so OS physical RAM stays comfortable across long contexts while keeping normal transitions zero-syscall.
+  } else if (pageable_arena_idle_bytes_ > 0) {
+    // Keep idle committed pageable cache bounded at 6 GiB (or 1 GiB when active pageable > 8 GiB on 1M-ctx)
+    // so OS physical RAM stays bounded across long contexts while keeping phase 0 <-> 1 transitions zero-syscall.
     const size_t active_pg = weight_pageable_host_bytes();
-    const size_t keep_lim = (active_pg > (size_t(8) << 30)) ? (size_t(1) << 30) : (size_t(4) << 30);
+    const size_t keep_lim = (active_pg > (size_t(8) << 30)) ? (size_t(1) << 30) : (size_t(6) << 30);
     if (pageable_arena_idle_bytes_ > keep_lim) {
       reclaim_idle_pageable_arena(pageable_arena_idle_bytes_ - keep_lim);
     }

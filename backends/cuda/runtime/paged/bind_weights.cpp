@@ -714,42 +714,62 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st) {
 
   const int max_R = std::max(1, R_multi);
   const int max_M = max_R * K;
-  std::vector<void*> bufs;
+  uint8_t* slab = nullptr;
   cudaStream_t pst = nullptr;
   SideStream gs{};
   cudaEvent_t gather_gate = nullptr, ev0 = nullptr, ev1 = nullptr;
-  auto dev_alloc = [&](size_t bytes) -> void* {
-    void* p = nullptr;
-    CK(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
-    bufs.push_back(p);
-    return p;
-  };
 
   try {
     MoeScratch sc{};
     sc.chunk_rows = max_R;
     sc.max_experts = E;
     sc.max_top_k = K;
-    sc.pairs = static_cast<int*>(dev_alloc(size_t(max_M) * sizeof(int)));
-    sc.tasks = static_cast<MoeTask*>(dev_alloc(size_t(std::max(max_M, 256)) * sizeof(MoeTask)));
     const size_t gu_or_down = std::max(size_t(2) * size_t(I), size_t(H));
-    sc.down_buf = static_cast<float*>(dev_alloc(size_t(max_M) * gu_or_down * sizeof(float)));
-    sc.n_tasks = static_cast<int*>(dev_alloc(sizeof(int)));
     sc.stage_elems = size_t(max_M) * size_t(std::max(H, I));
-    auto* staged = static_cast<uint8_t*>(dev_alloc(sc.stage_elems * sizeof(bf16)));
+    // Pack all 15 probe buffers into one single 256B-aligned cudaMalloc to avoid ~25 ms WDDM alloc/free churn.
+    auto a256 = [](size_t n) { return (std::max<size_t>(n, 16) + 255u) & ~size_t(255u); };
+    const size_t sz_pairs = a256(size_t(max_M) * sizeof(int));
+    const size_t sz_tasks = a256(size_t(std::max(max_M, 256)) * sizeof(MoeTask));
+    const size_t sz_down = a256(size_t(max_M) * gu_or_down * sizeof(float));
+    const size_t sz_ntasks = a256(sizeof(int));
+    const size_t sz_staged = a256(sc.stage_elems * sizeof(bf16));
+    const size_t sz_q8d = a256(((sc.stage_elems + 31) / 32) * sizeof(float));
+    const size_t sz_q8s = a256(((sc.stage_elems + 15) / 16) * sizeof(float));
+    const size_t sz_x = a256(size_t(max_R) * size_t(H) * sizeof(float));
+    const size_t sz_act = a256(size_t(max_M) * size_t(I) * sizeof(float));
+    const size_t sz_y = a256(size_t(max_R) * size_t(H) * sizeof(float));
+    const size_t sz_ids = a256(size_t(max_M) * sizeof(int));
+    const size_t sz_weights = a256(size_t(max_M) * sizeof(float));
+    const size_t sz_gids = a256(size_t(max_M) * sizeof(int));
+    const size_t sz_gslot = a256(size_t(max_M) * sizeof(int));
+    const size_t sz_gath = a256(gathered_bytes_for(max_M));
+    const size_t total_slab = sz_pairs + sz_tasks + sz_down + sz_ntasks + sz_staged + sz_q8d + sz_q8s + sz_x +
+                              sz_act + sz_y + sz_ids + sz_weights + sz_gids + sz_gslot + sz_gath;
+    CK(cudaMalloc(&slab, total_slab));
+    size_t off = 0;
+    auto take = [&](size_t sz) -> void* {
+      uint8_t* p = slab + off;
+      off += sz;
+      return p;
+    };
+    sc.pairs = static_cast<int*>(take(sz_pairs));
+    sc.tasks = static_cast<MoeTask*>(take(sz_tasks));
+    sc.down_buf = static_cast<float*>(take(sz_down));
+    sc.n_tasks = static_cast<int*>(take(sz_ntasks));
+    auto* staged = static_cast<uint8_t*>(take(sz_staged));
     sc.q8_a = reinterpret_cast<int8_t*>(staged);
     sc.bf16_a = reinterpret_cast<bf16*>(staged);
-    sc.q8_d = static_cast<float*>(dev_alloc(((sc.stage_elems + 31) / 32) * sizeof(float)));
-    sc.q8_s = static_cast<float*>(dev_alloc(((sc.stage_elems + 15) / 16) * sizeof(float)));
+    sc.q8_d = static_cast<float*>(take(sz_q8d));
+    sc.q8_s = static_cast<float*>(take(sz_q8s));
 
-    auto* x = static_cast<float*>(dev_alloc(size_t(max_R) * size_t(H) * sizeof(float)));
-    auto* act = static_cast<float*>(dev_alloc(size_t(max_M) * size_t(I) * sizeof(float)));
-    auto* y = static_cast<float*>(dev_alloc(size_t(max_R) * size_t(H) * sizeof(float)));
-    auto* ids = static_cast<int*>(dev_alloc(size_t(max_M) * sizeof(int)));
-    auto* weights = static_cast<float*>(dev_alloc(size_t(max_M) * sizeof(float)));
-    auto* gather_ids = static_cast<int*>(dev_alloc(size_t(max_M) * sizeof(int)));
-    auto* gather_slot = static_cast<int*>(dev_alloc(size_t(max_M) * sizeof(int)));
-    auto* gathered = static_cast<uint8_t*>(dev_alloc(gathered_bytes_for(max_M)));
+    auto* x = static_cast<float*>(take(sz_x));
+    auto* act = static_cast<float*>(take(sz_act));
+    auto* y = static_cast<float*>(take(sz_y));
+    auto* ids = static_cast<int*>(take(sz_ids));
+    auto* weights = static_cast<float*>(take(sz_weights));
+    auto* gather_ids = static_cast<int*>(take(sz_gids));
+    auto* gather_slot = static_cast<int*>(take(sz_gslot));
+    auto* gathered = static_cast<uint8_t*>(take(sz_gath));
 
     CK(cudaStreamCreateWithFlags(&pst, cudaStreamNonBlocking));
     create_side(&gs);
@@ -857,8 +877,8 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st) {
         CK(cudaEventElapsedTime(&ms, ev0, ev1));
         return double(ms);
       };
-      constexpr int kWarmup = 2;
-      constexpr int kReps = 7;
+      constexpr int kWarmup = 1;
+      constexpr int kReps = 3;
       std::vector<double> d_samples, g_samples, diff_samples;
       d_samples.reserve(kReps);
       g_samples.reserve(kReps);
@@ -955,7 +975,7 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st) {
   if (gather_gate) cudaEventDestroy(gather_gate);
   destroy_side(gs);
   if (pst) cudaStreamDestroy(pst);
-  for (void* p : bufs) cudaFree(p);
+  if (slab) cudaFree(slab);
   cudaGetLastError();
 }
 
