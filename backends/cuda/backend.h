@@ -1075,8 +1075,9 @@ struct flyx_bmodel : ModelAllocations {
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
-  std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
+  // Declared before paged_weights so ~PagedWeightsState joins tail_thread before ~PagedRuntime destroys transfer_engine_.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
+  std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;

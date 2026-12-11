@@ -190,14 +190,19 @@ size_t compute_stage_ring_bytes(const StepLists& lists) {
   return res;
 }
 
-StepExecutor::StepExecutor(ObjectTable& table) : table_(table) {}
+StepExecutor::StepExecutor(ObjectTable& table, HostTransferEngine* transfer_engine) : table_(table) {
+  if (transfer_engine) {
+    transfer_engine_ = transfer_engine;
+  } else {
+    owned_transfer_engine_ = std::make_unique<HostTransferEngine>();
+    transfer_engine_ = owned_transfer_engine_.get();
+  }
+}
 
 StepExecutor::~StepExecutor() {
   drain();
   try {
-    stop_stage_pool();
     release_stage_ring();
-    release_wb_bounce();
   } catch (...) {
   }
 }
@@ -211,111 +216,34 @@ void StepExecutor::preallocate_stage_ring(const StepLists& lists) {
     for (const auto& p : st.stage) max_piece = std::max(max_piece, p.bytes);
   stage_align_ = max_piece >= 256 ? 256 : 1;
 
-  if (stage_buf_ && stage_buf_bytes_ == want) {
+  if (transfer_engine_->pass_stage_buf() && transfer_engine_->pass_stage_bytes() == want) {
     stage_head_ = 0;
     stage_tail_ = 0;
     stage_live_.clear();
     return;
   }
-  if (stage_buf_) {
+  if (transfer_engine_->pass_stage_buf()) {
     drain_stage_workers();
     release_stage_ring();
   }
-  const auto t0 = std::chrono::steady_clock::now();
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&stage_buf_), want, cudaHostAllocDefault));
+  double alloc_ms = 0.0;
+  (void)transfer_engine_->allocate_pass_stage_ring(want, &alloc_ms);
   if (trace_enabled_) {
-    trace_stage_pool_alloc_ms_ +=
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    trace_stage_pool_alloc_ms_ += alloc_ms;
   }
-  stage_buf_bytes_ = want;
   stage_head_ = 0;
   stage_tail_ = 0;
   stage_live_.clear();
-  if (on_stage_bytes_) {
-    on_stage_bytes_(int64_t(want));
-    stage_bytes_accounted_ = want;
-  }
 }
 
 void StepExecutor::ensure_stage_pool() {
   if (!lists_) return;
   const size_t want = compute_stage_ring_bytes(*lists_);
   if (want == 0) return;
-  if (!stage_buf_ || stage_buf_bytes_ != want) {
+  if (!transfer_engine_->pass_stage_buf() || transfer_engine_->pass_stage_bytes() != want) {
     preallocate_stage_ring(*lists_);
   }
-  if (!stage_running_) {
-    stage_stop_ = false;
-    // Striped parallel staging workers: saturate dual-channel DDR bandwidth (~27-39 GB/s) without starving the
-    // main submission thread or CUDA driver (clamped to [2, 4] threads, 4 MiB minimum stripe threshold).
-    const unsigned hw = std::thread::hardware_concurrency();
-    const size_t n_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
-    stage_threads_count_ = n_threads;
-    stage_threads_.clear();
-    stage_threads_.reserve(n_threads);
-    for (size_t ti = 0; ti < n_threads; ++ti) {
-      stage_threads_.emplace_back([this] {
-        for (;;) {
-          StageWorkItem item;
-          {
-            std::unique_lock<std::mutex> lock(stage_mu_);
-            stage_cv_.wait(lock, [this] { return stage_stop_ || !stage_queue_.empty(); });
-            if (stage_queue_.empty()) return;
-            item = std::move(stage_queue_.front());
-            stage_queue_.pop();
-          }
-          const auto& task = item.task;
-          if (task && task->bytes > 0) {
-            const auto t_now = std::chrono::steady_clock::now();
-            const int64_t start_ns =
-                std::chrono::duration_cast<std::chrono::nanoseconds>(t_now - trace_pass_t0_).count();
-            int64_t expected = 0;
-            task->first_start_ns.compare_exchange_strong(expected, start_ns, std::memory_order_relaxed);
-            const size_t n = std::max<size_t>(1, task->n_stripes);
-            const size_t kAlign = 4096;
-            const size_t raw_chunk = (task->bytes + n - 1) / n;
-            const size_t chunk = ((raw_chunk + kAlign - 1) / kAlign) * kAlign;
-            const size_t lo = std::min(item.stripe * chunk, task->bytes);
-            const size_t hi = (item.stripe + 1 == n) ? task->bytes : std::min(lo + chunk, task->bytes);
-            if (hi > lo) {
-              std::memcpy(task->dst + lo, task->src + lo, hi - lo);
-            }
-            if (task->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-              const auto t1 = std::chrono::steady_clock::now();
-              const int64_t end_ns =
-                  std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - trace_pass_t0_).count();
-              const int64_t t0_ns = task->first_start_ns.load(std::memory_order_relaxed);
-              const uint64_t dur_ns = end_ns > t0_ns ? uint64_t(end_ns - t0_ns) : 0;
-              stage_copy_ns_.fetch_add(dur_ns, std::memory_order_relaxed);
-              if (trace_enabled_) {
-                std::lock_guard<std::mutex> tlock(trace_stage_mu_);
-                trace_stage_recs_.push_back({task->issuer_step, task->bytes, double(t0_ns) * 1e-6,
-                                             double(end_ns) * 1e-6, double(dur_ns) * 1e-6});
-              }
-              {
-                std::lock_guard<std::mutex> lock(stage_mu_);
-                stage_done_.insert(task->seq);
-                if (stage_inflight_tasks_ > 0) --stage_inflight_tasks_;
-                stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
-              }
-              stage_done_cv_.notify_all();
-            }
-          } else if (task) {
-            if (task->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-              {
-                std::lock_guard<std::mutex> lock(stage_mu_);
-                stage_done_.insert(task->seq);
-                if (stage_inflight_tasks_ > 0) --stage_inflight_tasks_;
-                stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
-              }
-              stage_done_cv_.notify_all();
-            }
-          }
-        }
-      });
-    }
-    stage_running_ = true;
-  }
+  transfer_engine_->ensure_workers();
 }
 
 void StepExecutor::pop_released_stage_front() {
@@ -342,7 +270,8 @@ void StepExecutor::reclaim_stage_slot(int slot) {
 }
 
 bool StepExecutor::try_alloc_stage_space(size_t aligned_len, size_t batch_rem_bytes, size_t* out_off) {
-  if (!stage_buf_ || aligned_len > stage_buf_bytes_) return false;
+  const size_t cap = transfer_engine_->pass_stage_bytes();
+  if (!transfer_engine_->pass_stage_buf() || aligned_len > cap) return false;
   if (stage_live_.empty()) {
     stage_head_ = 0;
     stage_tail_ = 0;
@@ -356,14 +285,13 @@ bool StepExecutor::try_alloc_stage_space(size_t aligned_len, size_t batch_rem_by
   size_t next_tail = 0;
   bool ok = false;
   if (stage_tail_ > stage_head_) {
-    // Keep consecutive pieces of the same batch back-to-back in stage_buf_ when pre-wrapping the whole batch
+    // Keep consecutive pieces of the same batch back-to-back in pass_stage_buf when pre-wrapping the whole batch
     // fits at [0, stage_head_), preserving H2D CoalescedCopy across staged expert groups.
-    if (batch_rem_bytes > aligned_len && stage_buf_bytes_ - stage_tail_ < batch_rem_bytes &&
-        stage_head_ >= batch_rem_bytes) {
+    if (batch_rem_bytes > aligned_len && cap - stage_tail_ < batch_rem_bytes && stage_head_ >= batch_rem_bytes) {
       cand = 0;
       next_tail = aligned_len;
       ok = true;
-    } else if (stage_buf_bytes_ - stage_tail_ >= aligned_len) {
+    } else if (cap - stage_tail_ >= aligned_len) {
       cand = stage_tail_;
       next_tail = stage_tail_ + aligned_len;
       ok = true;
@@ -389,7 +317,7 @@ bool StepExecutor::try_alloc_stage_space(size_t aligned_len, size_t batch_rem_by
 }
 
 size_t StepExecutor::alloc_stage_space(size_t aligned_len, size_t batch_rem_bytes) {
-  if (!stage_buf_ || aligned_len > stage_buf_bytes_) {
+  if (!transfer_engine_->pass_stage_buf() || aligned_len > transfer_engine_->pass_stage_bytes()) {
     throw std::runtime_error("paged StepExecutor::issue_stage: piece exceeds staging ring buffer");
   }
   size_t off = 0;
@@ -503,7 +431,7 @@ size_t StepExecutor::coalesce_stage_run(size_t start_pos, size_t max_end, size_t
   const auto& rec0 = table_.get(first.piece.object);
   const uint8_t* const base_src = rec0.host_ptr() ? (rec0.host_ptr() + first.piece.offset) : nullptr;
   if (!base_src) return 1;
-  const size_t max_run_bytes = std::max(aligned0, std::min(stage_buf_bytes_ / 3, size_t(128) << 20));
+  const size_t max_run_bytes = std::max(aligned0, std::min(transfer_engine_->pass_stage_bytes() / 3, size_t(128) << 20));
   size_t total = aligned0;
   size_t count = 1;
   for (size_t idx = start_pos + 1; idx < max_end; ++idx) {
@@ -521,6 +449,45 @@ size_t StepExecutor::coalesce_stage_run(size_t start_pos, size_t max_end, size_t
   return count;
 }
 
+void StepExecutor::submit_stage_copy(uint64_t seq, uint32_t ref_count, const uint8_t* src, uint8_t* dst,
+                                     size_t bytes) {
+  auto task = std::make_shared<HostTransferEngine::AsyncCopyTask>();
+  task->src = src;
+  task->dst = dst;
+  task->bytes = bytes;
+  task->dst_write_combined = true;
+  task->time_origin = trace_pass_t0_;
+  const size_t n_workers = transfer_engine_->worker_count();
+  task->n_stripes = (bytes >= HostTransferEngine::kParallelThreshold && n_workers > 1) ? n_workers : 1;
+  const int issuer_step = tracking_step_;
+  const bool trace_on = trace_enabled_;
+  task->on_complete = [this, seq, issuer_step, bytes, trace_on](int64_t t0_ns, int64_t end_ns, uint64_t dur_ns) {
+    if (bytes > 0) {
+      stage_copy_ns_.fetch_add(dur_ns, std::memory_order_relaxed);
+      if (trace_on) {
+        std::lock_guard<std::mutex> tlock(trace_stage_mu_);
+        trace_stage_recs_.push_back(
+            {issuer_step, bytes, double(t0_ns) * 1e-6, double(end_ns) * 1e-6, double(dur_ns) * 1e-6});
+      }
+    }
+    std::lock_guard<std::mutex> lock(stage_mu_);
+    stage_done_.insert(seq);
+    if (stage_inflight_tasks_ > 0) --stage_inflight_tasks_;
+    stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
+    // Notify while holding stage_mu_ so drain_stage_workers() + ~StepExecutor() cannot destroy stage_done_cv_.
+    stage_done_cv_.notify_all();
+  };
+  {
+    std::lock_guard<std::mutex> lock(stage_mu_);
+    stage_done_refs_[seq] = ref_count;
+    ++stage_inflight_tasks_;
+    stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
+  }
+  transfer_engine_->submit_async_copy(std::move(task));
+  ++stats_.stage_ops;
+  stats_.stage_bytes += bytes;
+}
+
 void StepExecutor::enqueue_stage_run(size_t start_pos, size_t count, size_t ring_off, size_t total_aligned_len) {
   if (count <= 1) {
     enqueue_stage_piece(stage_schedule_[start_pos].piece, ring_off, total_aligned_len);
@@ -533,35 +500,14 @@ void StepExecutor::enqueue_stage_run(size_t start_pos, size_t count, size_t ring
   for (size_t i = 0; i < count; ++i) {
     const auto& p = stage_schedule_[start_pos + i].piece;
     // Track each piece individually in stage_live_ so pieces pulled in different ring slots (e.g. from
-    // stage_before_first) retire at their exact pull completion slot while still sharing one 4-thread StageTask.
+    // stage_before_first) retire at their exact pull completion slot while still sharing one striped copy task.
     stage_live_.push_back({ring_off + rel, p.bytes, seq, -1, false});
     stage_pending_.push_back({p, ring_off + rel, p.bytes, seq});
     ++stage_pending_by_obj_[p.object];
     rel += p.bytes;
   }
-
-  auto task = std::make_shared<StageTask>();
-  task->seq = seq;
-  task->issuer_step = tracking_step_;
-  task->src = rec0.host_ptr() + first.offset;
-  task->dst = stage_buf_ + ring_off;
-  task->bytes = rel;
-  const size_t kMinParallelBytes = size_t(4) << 20;
-  task->n_stripes = (rel >= kMinParallelBytes && stage_threads_count_ > 1) ? stage_threads_count_ : 1;
-  task->remaining.store(task->n_stripes, std::memory_order_relaxed);
-  {
-    std::lock_guard<std::mutex> lock(stage_mu_);
-    stage_done_refs_[seq] = uint32_t(count);
-    ++stage_inflight_tasks_;
-    stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
-    for (size_t si = 0; si < task->n_stripes; ++si) {
-      stage_queue_.push({task, si});
-    }
-  }
-  if (task->n_stripes > 1) stage_cv_.notify_all();
-  else stage_cv_.notify_one();
-  ++stats_.stage_ops;
-  stats_.stage_bytes += rel;
+  submit_stage_copy(seq, uint32_t(count), rec0.host_ptr() + first.offset, transfer_engine_->pass_stage_buf() + ring_off,
+                    rel);
 }
 
 void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len) {
@@ -573,35 +519,13 @@ void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size
   stage_live_.push_back({ring_off, aligned_len, seq, -1, false});
   stage_pending_.push_back({p, ring_off, aligned_len, seq});
   ++stage_pending_by_obj_[p.object];
-
-  auto task = std::make_shared<StageTask>();
-  task->seq = seq;
-  task->issuer_step = tracking_step_;
-  task->src = rec.host_ptr() + p.offset;
-  task->dst = stage_buf_ + ring_off;
-  task->bytes = p.bytes;
-  const size_t kMinParallelBytes = size_t(4) << 20;
-  task->n_stripes = (p.bytes >= kMinParallelBytes && stage_threads_count_ > 1) ? stage_threads_count_ : 1;
-  task->remaining.store(task->n_stripes, std::memory_order_relaxed);
-  {
-    std::lock_guard<std::mutex> lock(stage_mu_);
-    stage_done_refs_[seq] = 1u;
-    ++stage_inflight_tasks_;
-    stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
-    for (size_t si = 0; si < task->n_stripes; ++si) {
-      stage_queue_.push({task, si});
-    }
-  }
-  if (task->n_stripes > 1) stage_cv_.notify_all();
-  else stage_cv_.notify_one();
-  ++stats_.stage_ops;
-  stats_.stage_bytes += p.bytes;
+  submit_stage_copy(seq, 1u, rec.host_ptr() + p.offset, transfer_engine_->pass_stage_buf() + ring_off, p.bytes);
 }
 
 void StepExecutor::pump_stage_queue(int cur_step) {
   if (stage_schedule_pos_ >= stage_schedule_.size()) return;
   ensure_stage_pool();
-  if (!stage_buf_) return;
+  if (!transfer_engine_->pass_stage_buf()) return;
   reclaim_completed_pulls();
   while (stage_schedule_pos_ < stage_schedule_.size()) {
     const auto& item = stage_schedule_[stage_schedule_pos_];
@@ -637,7 +561,7 @@ void StepExecutor::pump_stage_queue(int cur_step) {
 void StepExecutor::issue_stage(const std::vector<StepPiece>& pieces) {
   if (pieces.empty()) return;
   ensure_stage_pool();
-  if (!stage_buf_) {
+  if (!transfer_engine_->pass_stage_buf()) {
     throw std::logic_error("paged StepExecutor::issue_stage: stage pieces but no staging ring (no lists?)");
   }
   sync_and_commit_wb_for(pieces);
@@ -673,10 +597,9 @@ void StepExecutor::wait_stage(uint64_t seq) {
 }
 
 void StepExecutor::drain_stage_workers() {
-  if (!stage_running_) return;
   {
     std::unique_lock<std::mutex> lock(stage_mu_);
-    stage_done_cv_.wait(lock, [this] { return stage_inflight_tasks_ == 0 && stage_queue_.empty(); });
+    stage_done_cv_.wait(lock, [this] { return stage_inflight_tasks_ == 0; });
     stage_done_.clear();
     stage_done_refs_.clear();
   }
@@ -684,84 +607,10 @@ void StepExecutor::drain_stage_workers() {
   stats_.stage_ms += double(ns) * 1e-6;
 }
 
-void StepExecutor::stop_stage_pool() {
-  if (!stage_running_) return;
-  {
-    std::lock_guard<std::mutex> lock(stage_mu_);
-    stage_stop_ = true;
-  }
-  stage_cv_.notify_all();
-  for (auto& t : stage_threads_) {
-    if (t.joinable()) t.join();
-  }
-  stage_threads_.clear();
-  stage_running_ = false;
-  stage_stop_ = false;
-  stage_inflight_tasks_ = 0;
-  stage_inflight_atomic_.store(0, std::memory_order_release);
-  const uint64_t ns = stage_copy_ns_.exchange(0, std::memory_order_relaxed);
-  stats_.stage_ms += double(ns) * 1e-6;
-}
-
-void StepExecutor::ensure_wb_bounce_slot(size_t slot, size_t need_bytes) {
-  if (need_bytes == 0) return;
-  if (slot >= wb_bounce_slots_.size()) {
-    wb_bounce_slots_.resize(slot + 1, nullptr);
-    wb_bounce_slot_cap_.resize(slot + 1, 0);
-  }
-  const size_t aligned = (need_bytes + 4095u) & ~size_t(4095u);
-  if (wb_bounce_slots_[slot] && wb_bounce_slot_cap_[slot] >= aligned) return;
-  if (wb_bounce_slots_[slot]) {
-    const size_t old_cap = wb_bounce_slot_cap_[slot];
-    (void)cudaFreeHost(wb_bounce_slots_[slot]);
-    wb_bounce_slots_[slot] = nullptr;
-    wb_bounce_slot_cap_[slot] = 0;
-    if (on_stage_bytes_ && old_cap > 0) {
-      on_stage_bytes_(-int64_t(old_cap));
-      wb_bounce_bytes_accounted_ = wb_bounce_bytes_accounted_ >= old_cap ? (wb_bounce_bytes_accounted_ - old_cap) : 0;
-    }
-  }
-  uint8_t* ptr = nullptr;
-  CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), aligned, cudaHostAllocDefault));
-  wb_bounce_slots_[slot] = ptr;
-  wb_bounce_slot_cap_[slot] = aligned;
-  if (on_stage_bytes_) {
-    on_stage_bytes_(int64_t(aligned));
-    wb_bounce_bytes_accounted_ += aligned;
-  }
-}
-
-void StepExecutor::release_wb_bounce() noexcept {
-  for (size_t i = 0; i < wb_bounce_slots_.size(); ++i) {
-    if (wb_bounce_slots_[i]) {
-      (void)cudaFreeHost(wb_bounce_slots_[i]);
-      wb_bounce_slots_[i] = nullptr;
-    }
-    wb_bounce_slot_cap_[i] = 0;
-  }
-  wb_bounce_slots_.clear();
-  wb_bounce_slot_cap_.clear();
-  if (wb_bounce_bytes_accounted_ > 0 && on_stage_bytes_) {
-    try {
-      on_stage_bytes_(-int64_t(wb_bounce_bytes_accounted_));
-    } catch (...) {
-    }
-    wb_bounce_bytes_accounted_ = 0;
-  }
-}
-
 void StepExecutor::release_stage_ring() {
-  stop_stage_pool();
-  release_wb_bounce();
-  if (stage_buf_) {
-    (void)cudaFreeHost(stage_buf_);
-    stage_buf_ = nullptr;
-  }
-  if (stage_bytes_accounted_ > 0 && on_stage_bytes_) {
-    on_stage_bytes_(-int64_t(stage_bytes_accounted_));
-    stage_bytes_accounted_ = 0;
-  }
-  stage_buf_bytes_ = 0;
+  drain_stage_workers();
+  transfer_engine_->release_wb_bounce();
+  transfer_engine_->release_pass_stage_ring();
   stage_head_ = 0;
   stage_tail_ = 0;
   stage_live_.clear();
@@ -772,15 +621,6 @@ void StepExecutor::release_stage_ring() {
   stage_batch_rem_.clear();
   stage_schedule_pos_ = 0;
   stage_prefetched_pos_ = 0;
-  {
-    std::lock_guard<std::mutex> lock(stage_mu_);
-    std::queue<StageWorkItem> empty;
-    stage_queue_.swap(empty);
-    stage_done_.clear();
-    stage_done_refs_.clear();
-    stage_inflight_tasks_ = 0;
-    stage_inflight_atomic_.store(0, std::memory_order_release);
-  }
 }
 
 void StepExecutor::drain() noexcept {
@@ -1320,7 +1160,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
               trace_wait_ms +=
                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
             }
-            src_ptr = stage_buf_ + it->ring_off;
+            src_ptr = transfer_engine_->pass_stage_buf() + it->ring_off;
             from_stage = true;
             consumed_stages.push_back(*it);
             stage_pending_.erase(it);
@@ -1674,7 +1514,6 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
       commit_all_pull_clears();
     } catch (...) {
     }
-    stop_stage_pool();
     release_stage_ring();
     release_pass_acquisitions();
     tracking_step_ = -1;
@@ -1967,7 +1806,7 @@ void StepExecutor::end_step(size_t step_index) {
         }
       }
       const bool use_slot_bounce = (pageable_slot_need > 0 && pageable_slot_need <= kMaxAsyncWbSlotBytes);
-      if (use_slot_bounce) ensure_wb_bounce_slot(cur, pageable_slot_need);
+      uint8_t* wb_slot_buf = use_slot_bounce ? transfer_engine_->ensure_wb_bounce_slot(cur, pageable_slot_need) : nullptr;
       size_t wb_bounce_off = 0;
       for (const auto& p : step.write_back) {
         if (p.bytes == 0) continue;
@@ -1978,8 +1817,8 @@ void StepExecutor::end_step(size_t step_index) {
           wb_arena_off = size_t(dev_src - table_.stream_arena_ptr());
         }
         if (rec.host_tier == HostTier::pageable) {
-          if (use_slot_bounce && p.bytes <= kMaxAsyncWbSlotBytes) {
-            uint8_t* const bptr = wb_bounce_slots_[cur] + wb_bounce_off;
+          if (wb_slot_buf && p.bytes <= kMaxAsyncWbSlotBytes) {
+            uint8_t* const bptr = wb_slot_buf + wb_bounce_off;
             wb_bounce_off += (p.bytes + 255u) & ~size_t(255u);
             CK(cudaMemcpyAsync(bptr, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
             pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off, bptr});
@@ -2258,7 +2097,8 @@ void StepExecutor::write_step_trace() {
                   "  \"ws_after_bytes\": %llu,\n"
                   "  \"private_after_bytes\": %llu,\n"
                   "  \"page_faults_delta\": %llu,\n",
-                  trace_pass_index_, lists_->pull_ahead, lists_->stage_ahead, stage_threads_count_, stage_buf_bytes_,
+                  trace_pass_index_, lists_->pull_ahead, lists_->stage_ahead, transfer_engine_->worker_count(),
+                  transfer_engine_->pass_stage_bytes(),
                   trace_steps_.size(), pass_wall_ms, double(pass_gpu_ms), trace_start_pass_ms_,
                   trace_stage_pool_alloc_ms_, trace_finish_drain_ms_,
                   static_cast<unsigned long long>(trace_ws_before_bytes_),
@@ -2490,7 +2330,6 @@ void StepExecutor::abort_pass() noexcept {
   } catch (...) {
   }
   try {
-    stop_stage_pool();
     release_stage_ring();
   } catch (...) {
   }

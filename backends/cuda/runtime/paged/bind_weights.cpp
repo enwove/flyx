@@ -184,167 +184,6 @@ bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }
 
-// Persistent 4 x 16 MiB (64 MiB total) pipelined pinned staging ring + 4-thread striped memcpy pool for populating
-// resident weight objects from pageable host slabs without 2-slot tail-chunk bubbles (e.g. 64.55 MiB Q8_0 groups),
-// per-chunk cudaStreamSynchronize stalls, or per-publish cudaHostAlloc/cudaFreeHost churn.
-struct ResidentCopyRing {
-  static constexpr int kSlots = 4;
-  static constexpr size_t kChunkBytes = size_t(16) << 20;
-  static constexpr size_t kParallelThreshold = size_t(4) << 20;
-
-  uint8_t* buf[kSlots] = {nullptr, nullptr, nullptr, nullptr};
-  cudaEvent_t done[kSlots] = {nullptr, nullptr, nullptr, nullptr};
-  bool pending[kSlots] = {false, false, false, false};
-  int next_slot = 0;
-
-  // Persistent striped memcpy helper threads (caller runs stripe 0; helpers run stripes 1..n_threads-1).
-  std::mutex copy_mu;
-  std::condition_variable copy_cv;
-  std::condition_variable copy_done_cv;
-  std::vector<std::thread> helpers;
-  size_t n_threads = 1;
-  uint64_t copy_gen = 0;
-  size_t copy_remaining = 0;
-  bool copy_stop = false;
-  uint8_t* copy_dst = nullptr;
-  const uint8_t* copy_src = nullptr;
-  size_t copy_bytes = 0;
-  size_t copy_n_stripes = 1;
-
-  void ensure_allocated() {
-    for (int s = 0; s < kSlots; ++s) {
-      if (!buf[s]) CK(cudaHostAlloc(reinterpret_cast<void**>(&buf[s]), kChunkBytes, cudaHostAllocDefault));
-      if (!done[s]) CK(cudaEventCreateWithFlags(&done[s], cudaEventDisableTiming));
-    }
-  }
-
-  void ensure_helpers() {
-    if (!helpers.empty()) return;
-    const unsigned hw = std::thread::hardware_concurrency();
-    n_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
-    helpers.reserve(n_threads - 1);
-    for (size_t tid = 1; tid < n_threads; ++tid) {
-      helpers.emplace_back([this, tid] {
-        uint64_t seen = 0;
-        for (;;) {
-          uint8_t* dst = nullptr;
-          const uint8_t* src = nullptr;
-          size_t bytes = 0;
-          size_t n = 1;
-          {
-            std::unique_lock<std::mutex> lk(copy_mu);
-            copy_cv.wait(lk, [&] { return copy_stop || copy_gen != seen; });
-            if (copy_stop) return;
-            seen = copy_gen;
-            dst = copy_dst;
-            src = copy_src;
-            bytes = copy_bytes;
-            n = copy_n_stripes;
-          }
-          if (tid < n && bytes > 0) {
-            constexpr size_t kAlign = 4096;
-            const size_t raw_chunk = (bytes + n - 1) / n;
-            const size_t stripe_bytes = ((raw_chunk + kAlign - 1) / kAlign) * kAlign;
-            const size_t lo = std::min(tid * stripe_bytes, bytes);
-            const size_t hi = (tid + 1 == n) ? bytes : std::min(lo + stripe_bytes, bytes);
-            if (hi > lo) std::memcpy(dst + lo, src + lo, hi - lo);
-          }
-          {
-            std::lock_guard<std::mutex> lk(copy_mu);
-            if (copy_remaining > 0 && --copy_remaining == 0) copy_done_cv.notify_one();
-          }
-        }
-      });
-    }
-  }
-
-  void parallel_memcpy(uint8_t* dst, const uint8_t* src, size_t bytes) {
-    if (bytes < kParallelThreshold) {
-      std::memcpy(dst, src, bytes);
-      return;
-    }
-    ensure_helpers();
-    if (n_threads <= 1) {
-      std::memcpy(dst, src, bytes);
-      return;
-    }
-    const size_t n = n_threads;
-    {
-      std::lock_guard<std::mutex> lk(copy_mu);
-      copy_dst = dst;
-      copy_src = src;
-      copy_bytes = bytes;
-      copy_n_stripes = n;
-      copy_remaining = n - 1;
-      ++copy_gen;
-    }
-    copy_cv.notify_all();
-    constexpr size_t kAlign = 4096;
-    const size_t raw_chunk = (bytes + n - 1) / n;
-    const size_t stripe_bytes = ((raw_chunk + kAlign - 1) / kAlign) * kAlign;
-    const size_t hi0 = std::min(stripe_bytes, bytes);
-    if (hi0 > 0) std::memcpy(dst, src, hi0);
-    {
-      std::unique_lock<std::mutex> lk(copy_mu);
-      copy_done_cv.wait(lk, [&] { return copy_remaining == 0; });
-    }
-  }
-
-  void copy_pageable(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, cudaStream_t stream, bool parallel,
-                     const std::function<bool()>& before_chunk = {}) {
-    if (bytes == 0) return;
-    ensure_allocated();
-    size_t off = 0;
-    while (off < bytes) {
-      if (before_chunk && !before_chunk()) return;
-      const int slot = next_slot;
-      if (pending[slot]) {
-        CK(cudaEventSynchronize(done[slot]));
-        pending[slot] = false;
-      }
-      const size_t chunk = std::min(bytes - off, kChunkBytes);
-      if (parallel) {
-        parallel_memcpy(buf[slot], host_src + off, chunk);
-      } else {
-        std::memcpy(buf[slot], host_src + off, chunk);
-      }
-      CK(cudaMemcpyAsync(dev_dst + off, buf[slot], chunk, cudaMemcpyHostToDevice, stream));
-      CK(cudaEventRecord(done[slot], stream));
-      pending[slot] = true;
-      next_slot = (slot + 1) % kSlots;
-      off += chunk;
-    }
-  }
-
-  void clear_pending() noexcept {
-    for (int s = 0; s < kSlots; ++s) pending[s] = false;
-  }
-
-  ~ResidentCopyRing() {
-    if (!helpers.empty()) {
-      {
-        std::lock_guard<std::mutex> lk(copy_mu);
-        copy_stop = true;
-      }
-      copy_cv.notify_all();
-      for (auto& t : helpers) {
-        if (t.joinable()) t.join();
-      }
-      helpers.clear();
-    }
-    for (int s = 0; s < kSlots; ++s) {
-      if (done[s]) {
-        (void)cudaEventDestroy(done[s]);
-        done[s] = nullptr;
-      }
-      if (buf[s]) {
-        (void)cudaFreeHost(buf[s]);
-        buf[s] = nullptr;
-      }
-    }
-  }
-};
-
 struct TailPreloadItem {
   int tid = -1;
   int ready_after_step = -1;
@@ -371,7 +210,7 @@ struct TailCompleted {
 };
 
 void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
-                         ResidentCopyRing& copy_ring, cudaStream_t stream) {
+                         HostTransferEngine& xfer, cudaStream_t stream) {
   if (bytes == 0) return;
   if (!dev_dst || !host_src) {
     throw std::logic_error("paged copy_resident_bytes: null device or host pointer");
@@ -380,11 +219,11 @@ void copy_resident_bytes(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes
     CK(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream));
     return;
   }
-  copy_ring.copy_pageable(dev_dst, host_src, bytes, stream, /*parallel=*/true);
+  xfer.copy_pageable_h2d(dev_dst, host_src, bytes, stream, /*parallel=*/true);
 }
 
 void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, size_t bytes, bool host_gpu_accessible,
-                          ResidentCopyRing& copy_ring, cudaStream_t stream) {
+                          cudaStream_t stream) {
   if (bytes == 0) return;
   if (host_gpu_accessible) {
     rt.load_resident_contents(tid, host_src, bytes, stream);
@@ -394,7 +233,7 @@ void copy_resident_object(PagedRuntime& rt, int tid, const uint8_t* host_src, si
   if (!dev_dst) {
     throw std::logic_error("paged copy_resident_object: null resident device pointer for tid " + std::to_string(tid));
   }
-  copy_ring.copy_pageable(dev_dst, host_src, bytes, stream, /*parallel=*/true);
+  rt.transfer_engine().copy_pageable_h2d(dev_dst, host_src, bytes, stream, /*parallel=*/true);
 }
 
 struct DrafterPlaneCopy {
@@ -580,7 +419,6 @@ struct PagedWeightsState {
   size_t host_granule = 0;
   size_t n_weight_layers = 0;
   cudaStream_t copy_stream = nullptr;
-  ResidentCopyRing copy_ring;
   std::vector<DenseObject> dense_objs;
   std::vector<ExpertLayer> expert_layers;
   std::unordered_map<int, size_t> block_to_dense;     // block index -> dense_objs index
@@ -1916,10 +1754,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
   }
   if (pageable_total > 0) {
-    // Pre-allocate the 4 x 16 MiB resident-copy ring and spawn its striped memcpy helpers at load so the first
-    // post-pass decode populate pays zero cudaHostAlloc or thread-creation latency.
-    st.copy_ring.ensure_allocated();
-    st.copy_ring.ensure_helpers();
+    // Pre-allocate the shared 4 x 16 MiB Write-Combined H2D ring and spawn the unified striped memcpy workers at
+    // load so the first post-pass decode populate pays zero cudaHostAlloc or thread-creation latency.
+    rt.transfer_engine().ensure_wc_ring();
+    rt.transfer_engine().ensure_workers();
   }
   if (m->verbose) {
     sample_peak_host();
@@ -2395,7 +2233,7 @@ void bind_paged_weights(flyx_bmodel* m) {
         throw std::logic_error("paged bind_weights: resident object " + rec.name +
                                " has no host copy (cannot repopulate after eviction)");
       }
-      copy_resident_object(rt, tid, host_ptr, n, host_gpu_accessible, st.copy_ring, st.copy_stream);
+      copy_resident_object(rt, tid, host_ptr, n, host_gpu_accessible, st.copy_stream);
       if (rec.is_pool_resident()) rt.mark_pool_contents_valid(tid, rec.resident_pool_offset, n);
       else rt.mark_runtime_populated(tid, n);
       st.resident_populated[tid] = n;
@@ -2617,7 +2455,7 @@ void bind_paged_weights(flyx_bmodel* m) {
         const auto hit = host_by_tid.find(slot.tid);
         if (hit == host_by_tid.end() || !hit->second.ptr) continue;
         copy_resident_bytes(tbl.stream_arena_ptr() + slot.offset, hit->second.ptr, slot.bytes,
-                            hit->second.gpu_accessible, st.copy_ring, st.copy_stream);
+                            hit->second.gpu_accessible, rt.transfer_engine(), st.copy_stream);
         rt.mark_pool_contents_valid(slot.tid, slot.offset, slot.bytes);
         any_copy = true;
         high_zone_copied_bytes += slot.bytes;
@@ -2627,7 +2465,7 @@ void bind_paged_weights(flyx_bmodel* m) {
 
   if (any_copy) {
     CK(cudaStreamSynchronize(st.copy_stream));
-    st.copy_ring.clear_pending();
+    rt.transfer_engine().clear_wc_ring_pending();
   }
   if (!release_host_after_copy.empty()) {
     std::unordered_set<int> released_set(release_host_after_copy.begin(), release_host_after_copy.end());
@@ -2926,10 +2764,12 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
             if (job.gpu_accessible) {
               CK(cudaMemcpyAsync(job.dev_dst, job.host_src, job.bytes, cudaMemcpyHostToDevice, st.copy_stream));
             } else {
-              // Staging is idle right now (or pass has finished and tail_flush is set); 4-thread striped copy on
-              // 16 MiB chunks finishes each chunk in ~0.4 ms and yields to wait_until_stage_idle between chunks.
-              st.copy_ring.copy_pageable(job.dev_dst, job.host_src, job.bytes, st.copy_stream, /*parallel=*/true,
-                                         wait_until_stage_idle);
+              // Staging is idle right now (or pass has finished and tail_flush is set); 4-thread striped WC copy on
+              // 16 MiB chunks finishes each chunk in ~0.3-0.4 ms and yields to wait_until_stage_idle between chunks.
+              if (st.tail_owner && st.tail_owner->paged) {
+                st.tail_owner->paged->transfer_engine().copy_pageable_h2d(
+                    job.dev_dst, job.host_src, job.bytes, st.copy_stream, /*parallel=*/true, wait_until_stage_idle);
+              }
             }
             if (!st.tail_cancel.load(std::memory_order_acquire)) {
               std::lock_guard<std::mutex> lk(st.tail_mu);
@@ -2984,7 +2824,7 @@ void drain_paged_weight_streams(flyx_bmodel* m) {
   drain_tail_preload_locked(m);
   if (m->paged_weights->copy_stream) {
     CK(cudaStreamSynchronize(m->paged_weights->copy_stream));
-    m->paged_weights->copy_ring.clear_pending();
+    if (m->paged) m->paged->transfer_engine().clear_wc_ring_pending();
   }
   for (auto& el : m->paged_weights->expert_layers) {
     for (int s = 0; s < ExpertLayer::kDevBasesSlots; ++s) {
@@ -3010,7 +2850,7 @@ void cancel_tail_decode_preload(flyx_bmodel* m) noexcept {
   }
   if (st.copy_stream) {
     (void)cudaStreamSynchronize(st.copy_stream);
-    st.copy_ring.clear_pending();
+    if (m->paged) m->paged->transfer_engine().clear_wc_ring_pending();
   }
   st.tail_schedule.clear();
   st.tail_cursor = 0;
@@ -3443,7 +3283,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
     const auto& rec = tbl.get(ge.tid);
     off = (off + 255u) & ~size_t(255u);
     uint8_t* dst = wst.pageable_decode_buf + off;
-    wst.copy_ring.copy_pageable(dst, rec.host_ptr(), ge.slab_bytes, st, /*parallel=*/true);
+    m->paged->transfer_engine().copy_pageable_h2d(dst, rec.host_ptr(), ge.slab_bytes, st, /*parallel=*/true);
     patched_bases[size_t(gi)] = dst;
     off += ge.slab_bytes;
   }

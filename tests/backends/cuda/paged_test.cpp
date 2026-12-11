@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
@@ -5458,6 +5459,93 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
 
 }  // namespace
 
+void test_m4_1_host_transfer_engine_wc_and_cached() {
+  std::atomic<int64_t> accounted{0};
+  {
+    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); });
+    EXPECT(eng.write_combined_enabled());
+
+    // 1. Directional separation: pass_stage_buf_ is WC -> H2D may borrow it, D2H MUST NEVER borrow it.
+    const size_t gran = size_t(2) << 20;
+    uint8_t* stage_buf = eng.allocate_pass_stage_ring(size_t(8) << 20);
+    EXPECT(stage_buf != nullptr);
+    EXPECT(eng.pass_stage_bytes() == (size_t(8) << 20));
+    EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+
+    size_t h2d_cap = 0;
+    uint8_t* h2d_borrowed = eng.acquire_h2d_wc_bounce(size_t(4) << 20, &h2d_cap, gran, /*can_borrow_stage_buf=*/true);
+    EXPECT(h2d_borrowed == stage_buf);
+    EXPECT(h2d_cap == (size_t(4) << 20));
+
+    size_t d2h_cap = 0;
+    uint8_t* d2h_cached = eng.acquire_d2h_cached_bounce(size_t(4) << 20, &d2h_cap, gran);
+    EXPECT(d2h_cached != nullptr && d2h_cached != stage_buf);
+    EXPECT(d2h_cap >= (size_t(4) << 20));
+
+    // 2. Multi-chunk Write-Combining H2D (37 MiB > 2 x 16 MiB ring slots) -> GPU -> cached D2H bit-exact CRC32.
+    const size_t kBytes = (size_t(37) << 20) + 12345u;
+    std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+    for (size_t i = 0; i < kBytes; ++i) src[i] = uint8_t((i * 131u + 17u) & 0xFFu);
+
+    uint8_t* dev_buf = nullptr;
+    CK(cudaMalloc(reinterpret_cast<void**>(&dev_buf), kBytes));
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    try {
+      eng.copy_pageable_h2d(dev_buf, src.data(), kBytes, stream, /*parallel=*/true);
+      CK(cudaStreamSynchronize(stream));
+      eng.clear_wc_ring_pending();
+
+      const bool synced = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kBytes, stream, d2h_cached,
+                                              d2h_cap);
+      if (!synced) CK(cudaStreamSynchronize(stream));
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+
+      // 3. Async striped copy into WC pass_stage_buf_ -> H2D -> D2H bit-exact.
+      const size_t kAsyncBytes = (size_t(6) << 20) + 777u;
+      std::fill(dst.begin(), dst.begin() + ptrdiff_t(kAsyncBytes), 0);
+      auto task = std::make_shared<HostTransferEngine::AsyncCopyTask>();
+      task->src = src.data();
+      task->dst = stage_buf;
+      task->bytes = kAsyncBytes;
+      task->n_stripes = eng.worker_count();
+      task->dst_write_combined = true;
+      task->time_origin = std::chrono::steady_clock::now();
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      task->on_complete = [&](int64_t, int64_t, uint64_t) {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+        cv.notify_one();
+      };
+      eng.submit_async_copy(task);
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return done; });
+      }
+      CK(cudaMemcpyAsync(dev_buf, stage_buf, kAsyncBytes, cudaMemcpyHostToDevice, stream));
+      const bool synced2 = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kAsyncBytes, stream, d2h_cached,
+                                               d2h_cap);
+      if (!synced2) CK(cudaStreamSynchronize(stream));
+      EXPECT(std::memcmp(src.data(), dst.data(), kAsyncBytes) == 0);
+
+      // 4. Write-back cached bounce slot accounting.
+      uint8_t* wb = eng.ensure_wb_bounce_slot(0, size_t(2) << 20);
+      EXPECT(wb != nullptr && wb != stage_buf);
+      EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+    } catch (...) {
+      (void)cudaStreamDestroy(stream);
+      (void)cudaFree(dev_buf);
+      throw;
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(dev_buf));
+  }
+  // All pinned allocations released cleanly back to zero on ~HostTransferEngine().
+  EXPECT(accounted.load() == 0);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -5533,6 +5621,7 @@ int main() {
   run("test_m2_dual_full_seesaw_10_rounds_crc32", test_m2_dual_full_seesaw_10_rounds_crc32);
   run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
   run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
+  run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

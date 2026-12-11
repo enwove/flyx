@@ -3,6 +3,7 @@
 // StepExecutor. Receives flat ABI 100 resource plans from core and makes zero placement decisions of its own.
 #pragma once
 
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
@@ -190,6 +191,8 @@ class PagedRuntime {
   const PageablePool& pageable_pool() const { return pageable_pool_; }
   ObjectTable& objects() { return table_; }
   const ObjectTable& objects() const { return table_; }
+  HostTransferEngine& transfer_engine() { return transfer_engine_; }
+  const HostTransferEngine& transfer_engine() const { return transfer_engine_; }
   StepExecutor& executor() { return executor_; }
   const StepLists& lists() const { return lists_; }
 
@@ -207,7 +210,6 @@ class PagedRuntime {
  private:
   void probe_vmm_cost();
   void ensure_transition_streams();
-  uint8_t* acquire_transition_bounce(size_t want_bytes, size_t* out_bytes);
   void release_transition_resources() noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
@@ -223,12 +225,12 @@ class PagedRuntime {
   PagePool host_pool_;
   PageablePool pageable_pool_;
   ObjectTable table_;
+  // Declared before executor_ so ~StepExecutor drains and releases stage/wb buffers before ~HostTransferEngine.
+  HostTransferEngine transfer_engine_;
   StepExecutor executor_;
   StepLists lists_;
   cudaStream_t d2h_stream_ = nullptr;
   cudaStream_t h2d_stream_ = nullptr;
-  uint8_t* transition_bounce_ = nullptr;
-  size_t transition_bounce_bytes_ = 0;
 
   uint32_t active_classes_mask_ = kAllObjectClasses;
   flyx_res_vmm_cost vmm_cost_{};

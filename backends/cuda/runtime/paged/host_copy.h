@@ -6,6 +6,7 @@
 #pragma once
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 
 #include <cuda_runtime.h>
@@ -124,7 +125,8 @@ inline bool copy_h2d_host_aware(uint8_t* dev_dst, const uint8_t* host_src, HostT
     bounce_bytes = std::min(bytes, kDefaultBounce);
     if (bounce_bytes < size_t(64) << 10) bounce_bytes = size_t(64) << 10;
     bounce_bytes = (bounce_bytes + 4095u) & ~size_t(4095u);
-    CK(cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), bounce_bytes, cudaHostAllocDefault));
+    // H2D-only bounce: CPU writes sequentially, GPU reads via DMA -> Write-Combining avoids RFO cache traffic.
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&owned_bounce), bounce_bytes, cudaHostAllocWriteCombined));
     bounce_pinned = owned_bounce;
   }
 
@@ -136,8 +138,12 @@ inline bool copy_h2d_host_aware(uint8_t* dev_dst, const uint8_t* host_src, HostT
   bool pending[2] = {false, false};
 
   auto do_copy = [&](uint8_t* d, const uint8_t* s, size_t n) {
-    if (memcpy_fn) memcpy_fn(d, s, n);
-    else std::memcpy(d, s, n);
+    if (memcpy_fn) {
+      memcpy_fn(d, s, n);
+    } else {
+      std::memcpy(d, s, n);
+      HostTransferEngine::wc_store_fence();
+    }
   };
 
   try {

@@ -58,9 +58,9 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
       host_pool_(/*host=*/true, dev_pool_.device(), std::numeric_limits<size_t>::max(), on_host_bytes),
       pageable_pool_(dev_pool_.granule(), std::numeric_limits<size_t>::max(), std::move(on_pageable_bytes)),
       table_(dev_pool_, host_pool_, register_audit, &pageable_pool_),
-      executor_(table_),
+      transfer_engine_(std::move(on_host_bytes)),
+      executor_(table_, &transfer_engine_),
       active_classes_mask_(active_classes_mask) {
-  if (on_host_bytes) executor_.set_stage_bytes_callback(std::move(on_host_bytes));
   probe_vmm_cost();
 }
 
@@ -78,42 +78,6 @@ void PagedRuntime::ensure_transition_streams() {
   if (!h2d_stream_) CK(cudaStreamCreateWithFlags(&h2d_stream_, cudaStreamNonBlocking));
 }
 
-uint8_t* PagedRuntime::acquire_transition_bounce(size_t want_bytes, size_t* out_bytes) {
-  if (out_bytes) *out_bytes = 0;
-  const size_t gran = dev_pool_.granule();
-  const size_t target = std::max(gran, vmm::round_up(want_bytes, gran));
-  // Reuse StepExecutor's pinned staging ring when idle and large enough (zero extra pinned RAM).
-  size_t idle_bytes = 0;
-  if (uint8_t* idle = executor_.borrow_stage_buf_if_idle(&idle_bytes); idle && idle_bytes >= gran) {
-    if (out_bytes) *out_bytes = std::min(idle_bytes, target);
-    return idle;
-  }
-  if (!transition_bounce_ || transition_bounce_bytes_ < target) {
-    if (transition_bounce_) {
-      (void)cudaFreeHost(transition_bounce_);
-      transition_bounce_ = nullptr;
-      transition_bounce_bytes_ = 0;
-    }
-    host_pool_.trim(0);
-    // Step down gracefully if pinned memory is nearly full (e.g. 768K-1M FP8 KV) so bounce alloc never OOMs.
-    size_t try_bytes = target;
-    cudaError_t err = cudaErrorMemoryAllocation;
-    while (try_bytes >= gran) {
-      err = cudaHostAlloc(reinterpret_cast<void**>(&transition_bounce_), try_bytes, cudaHostAllocDefault);
-      if (err == cudaSuccess) {
-        transition_bounce_bytes_ = try_bytes;
-        break;
-      }
-      transition_bounce_ = nullptr;
-      if (try_bytes == gran) break;
-      try_bytes = std::max(gran, vmm::round_up(try_bytes / 2u, gran));
-    }
-    CK(err);
-  }
-  if (out_bytes) *out_bytes = transition_bounce_bytes_;
-  return transition_bounce_;
-}
-
 void PagedRuntime::release_transition_resources() noexcept {
   if (d2h_stream_) {
     (void)cudaStreamSynchronize(d2h_stream_);
@@ -125,11 +89,7 @@ void PagedRuntime::release_transition_resources() noexcept {
     (void)cudaStreamDestroy(h2d_stream_);
     h2d_stream_ = nullptr;
   }
-  if (transition_bounce_) {
-    (void)cudaFreeHost(transition_bounce_);
-    transition_bounce_ = nullptr;
-    transition_bounce_bytes_ = 0;
-  }
+  transfer_engine_.release_transient_bounces();
 }
 
 void PagedRuntime::retire_resident_holds() noexcept {
@@ -819,13 +779,16 @@ void PagedRuntime::move_host_to_device(int tid, bool release_host, cudaStream_t 
     h2d_stream = h2d_stream_;
   }
   bool any_async = false;
+  auto h2d_copy = [this](uint8_t* dst, const uint8_t* src, size_t n) {
+    transfer_engine_.parallel_memcpy(dst, src, n, /*dst_write_combined=*/true);
+  };
   for (const auto& [begin, end] : rec.host_valid) {
     const size_t lo = begin;
     const size_t hi = std::min(end, len);
     if (hi <= lo) continue;
     uint8_t* dst = table_.current_device_ptr(tid, lo, hi - lo);
     const bool synced = copy_h2d_host_aware(dst, rec.host_ptr() + lo, rec.host_tier, hi - lo, h2d_stream,
-                                            bounce_pinned, bounce_bytes);
+                                            bounce_pinned, bounce_bytes, h2d_copy);
     if (!synced) any_async = true;
   }
   if (any_async) CK(cudaStreamSynchronize(h2d_stream));
@@ -898,7 +861,9 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
     return vmm::round_up(len, gran) + (r.kind == ObjectClass::expert_group ? gran : 0);
   };
 
-  // Obtain pinned bounce buffer (outside host_pool_/pageable_pool_ caps) for pageable copies & deadlock breaking.
+  // Obtain direction-separated pinned bounce buffers (outside host_pool_/pageable_pool_ caps):
+  //   - bounce_ptr (D2H + Case D deadlock breaker): ALWAYS cached (cudaHostAllocDefault) because CPU reads from it.
+  //   - h2d_bounce_ptr (H2D-only): Write-Combining (cudaHostAllocWriteCombined) unless bounce_bytes_override > 0.
   const size_t want_bounce =
       spec.bounce_bytes_override > 0 ? std::max(gran, vmm::round_up(spec.bounce_bytes_override, gran))
                                      : (size_t(64) << 20);
@@ -908,19 +873,25 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
     if (bounce_ptr) return;
     if (spec.bounce_bytes_override > 0) {
       // Honor explicit override strictly (used by tests verifying chunked bounce on small bounce buffers).
-      if (transition_bounce_ && transition_bounce_bytes_ != want_bounce) {
-        (void)cudaFreeHost(transition_bounce_);
-        transition_bounce_ = nullptr;
-        transition_bounce_bytes_ = 0;
-      }
-      if (!transition_bounce_) {
-        CK(cudaHostAlloc(reinterpret_cast<void**>(&transition_bounce_), want_bounce, cudaHostAllocDefault));
-        transition_bounce_bytes_ = want_bounce;
-      }
-      bounce_ptr = transition_bounce_;
-      bounce_cap = transition_bounce_bytes_;
+      bounce_ptr = transfer_engine_.acquire_exact_cached_bounce(want_bounce);
+      bounce_cap = want_bounce;
     } else {
-      bounce_ptr = acquire_transition_bounce(want_bounce, &bounce_cap);
+      bounce_ptr = transfer_engine_.acquire_d2h_cached_bounce(want_bounce, &bounce_cap, gran,
+                                                              [this] { host_pool_.trim(0); });
+    }
+  };
+  uint8_t* h2d_bounce_ptr = nullptr;
+  size_t h2d_bounce_cap = 0;
+  auto ensure_h2d_bounce = [&]() {
+    if (h2d_bounce_ptr) return;
+    if (spec.bounce_bytes_override > 0) {
+      ensure_bounce();
+      h2d_bounce_ptr = bounce_ptr;
+      h2d_bounce_cap = bounce_cap;
+    } else {
+      h2d_bounce_ptr = transfer_engine_.acquire_h2d_wc_bounce(
+          want_bounce, &h2d_bounce_cap, gran, /*can_borrow_stage_buf=*/executor_.stage_idle(),
+          [this] { host_pool_.trim(0); });
     }
   };
 
@@ -997,10 +968,11 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
         rem_h2d.erase(rem_h2d.begin() + hi);
         continue;
       }
-      // Mixed pageable/pinned pair: execute both moves via bounce-aware helpers.
-      ensure_bounce();
+      // Mixed pageable/pinned pair: execute both moves via direction-separated bounce helpers.
+      if (dm.dst_tier == HostTier::pageable) ensure_bounce();
+      if (hrec.host_tier == HostTier::pageable) ensure_h2d_bounce();
       move_device_to_host(dm.tid, dm.dst_tier, d2h_stream_, bounce_ptr, bounce_cap);
-      move_host_to_device(hm.tid, hm.release_host, h2d_stream_, bounce_ptr, bounce_cap, hm.pool_offset);
+      move_host_to_device(hm.tid, hm.release_host, h2d_stream_, h2d_bounce_ptr, h2d_bounce_cap, hm.pool_offset);
       ++stats.d2h_moves;
       ++stats.h2d_moves;
       stats.d2h_bytes += d_len;
@@ -1026,8 +998,8 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
     if (hi >= 0) {
       const SeesawH2dMove hm = rem_h2d[size_t(hi)];
       const size_t h_len = obj_len(hm.tid);
-      if (table_.get(hm.tid).host_tier == HostTier::pageable) ensure_bounce();
-      move_host_to_device(hm.tid, hm.release_host, h2d_stream_, bounce_ptr, bounce_cap, hm.pool_offset);
+      if (table_.get(hm.tid).host_tier == HostTier::pageable) ensure_h2d_bounce();
+      move_host_to_device(hm.tid, hm.release_host, h2d_stream_, h2d_bounce_ptr, h2d_bounce_cap, hm.pool_offset);
       ++stats.h2d_moves;
       stats.h2d_bytes += h_len;
       rem_h2d.erase(rem_h2d.begin() + hi);
@@ -2460,7 +2432,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           ensure_transition_streams();
           const auto& drec = table_.get(old.object);
           if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
-            d2h_bounce = acquire_transition_bounce(size_t(16) << 20, &d2h_bounce_cap);
+            d2h_bounce = transfer_engine_.acquire_d2h_cached_bounce(size_t(16) << 20, &d2h_bounce_cap,
+                                                                    dev_pool_.granule(), [this] { host_pool_.trim(0); });
           }
           const bool synced =
               copy_d2h_host_aware(drec.host_ptr() + clamped_lo, drec.host_tier,
@@ -2532,7 +2505,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           if (!reloc_st) CK(cudaStreamCreateWithFlags(&reloc_st, cudaStreamNonBlocking));
           const auto& rrec = table_.get(rp.object);
           if (rrec.host_tier == HostTier::pageable && !reloc_bounce) {
-            reloc_bounce = acquire_transition_bounce(size_t(16) << 20, &reloc_bounce_cap);
+            reloc_bounce = transfer_engine_.acquire_d2h_cached_bounce(
+                size_t(16) << 20, &reloc_bounce_cap, dev_pool_.granule(), [this] { host_pool_.trim(0); });
           }
           copy_d2h_host_aware(rrec.host_ptr(), rrec.host_tier, table_.current_device_ptr(rp.object, 0, rp.bytes),
                               rp.bytes, reloc_st, reloc_bounce, reloc_bounce_cap);
@@ -2798,16 +2772,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         const auto t_sc0 = vmm::Clock::now();
         std::vector<int> to_release_host;
         bool any_h2d_async = false;
-        size_t bounce_cap = 0;
-        uint8_t* bounce_ptr = nullptr;
-        size_t bounce_used = 0;
-        auto flush_bounce = [&]() {
-          if (bounce_used > 0 && h2d_stream_) {
-            CK(cudaStreamSynchronize(h2d_stream_));
-            bounce_used = 0;
-            any_h2d_async = false;
-          }
-        };
+        bool used_wc_ring = false;
         for (const auto& sp : resident_holds_) {
           const int tid = sp.object;
           if (tid < 0 || sp.bytes == 0) continue;
@@ -2822,27 +2787,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           if (!already_valid) {
             if (!table_.device_range_resident_or_bound(tid, 0, len)) continue;
             ensure_transition_streams();
+            uint8_t* dev_dst = table_.current_device_ptr(tid, 0, len);
             if (rec.host_tier == HostTier::pageable) {
-              if (!bounce_ptr) {
-                bounce_ptr = acquire_transition_bounce(size_t(64) << 20, &bounce_cap);
-              }
-              if (len <= bounce_cap) {
-                if (bounce_used + len > bounce_cap) flush_bounce();
-                std::memcpy(bounce_ptr + bounce_used, rec.host_ptr(), len);
-                CK(cudaMemcpyAsync(table_.current_device_ptr(tid, 0, len), bounce_ptr + bounce_used, len,
-                                   cudaMemcpyHostToDevice, h2d_stream_));
-                bounce_used += len;
-                any_h2d_async = true;
-              } else {
-                flush_bounce();
-                const bool synced = copy_h2d_host_aware(table_.current_device_ptr(tid, 0, len), rec.host_ptr(),
-                                                        rec.host_tier, len, h2d_stream_, bounce_ptr, bounce_cap);
-                if (!synced) any_h2d_async = true;
-              }
+              // 4 x 16 MiB Write-Combined pipelined ring + striped parallel memcpy (zero sync bubbles).
+              transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, h2d_stream_, /*parallel=*/true);
+              used_wc_ring = true;
+              any_h2d_async = true;
             } else {
-              const bool synced = copy_h2d_host_aware(table_.current_device_ptr(tid, 0, len), rec.host_ptr(),
-                                                      rec.host_tier, len, h2d_stream_, bounce_ptr, bounce_cap);
-              if (!synced) any_h2d_async = true;
+              CK(cudaMemcpyAsync(dev_dst, rec.host_ptr(), len, cudaMemcpyHostToDevice, h2d_stream_));
+              any_h2d_async = true;
             }
             if (rec.is_pool_resident()) {
               mark_pool_contents_valid(tid, rec.resident_pool_offset, len);
@@ -2854,8 +2807,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           }
           to_release_host.push_back(tid);
         }
-        if ((any_h2d_async || bounce_used > 0) && h2d_stream_) {
+        if (any_h2d_async && h2d_stream_) {
           CK(cudaStreamSynchronize(h2d_stream_));
+          if (used_wc_ring) transfer_engine_.clear_wc_ring_pending();
         }
         last_load_diag_.stepc_h2d_ms = vmm::elapsed_ms(t_sc0);
         for (int tid : to_release_host) {
@@ -2895,11 +2849,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       // cuMemCreate(HOST) churn), falling back to full trim(0) only if WDDM refuses contiguous cudaHostAlloc.
       if (plan->phase == 0u && sim_stage_ring_bytes > 0) {
         if (executor_.stage_ring_bytes() != sim_stage_ring_bytes) {
-          if (transition_bounce_) {
-            (void)cudaFreeHost(transition_bounce_);
-            transition_bounce_ = nullptr;
-            transition_bounce_bytes_ = 0;
-          }
+          transfer_engine_.release_transient_bounces();
           executor_.release_stage_ring();
           const size_t created = host_pool_.created_bytes();
           const size_t lent = host_pool_.lent_bytes();
@@ -2932,11 +2882,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                    desired_pool + executor_.stage_ring_bytes() > host_cap))) {
         executor_.release_stage_ring();
       }
-      if (transition_bounce_ && host_cap < std::numeric_limits<size_t>::max() &&
-          desired_pool + executor_.stage_ring_bytes() + transition_bounce_bytes_ > host_cap) {
-        (void)cudaFreeHost(transition_bounce_);
-        transition_bounce_ = nullptr;
-        transition_bounce_bytes_ = 0;
+      if (transfer_engine_.transient_bounce_bytes() > 0 && host_cap < std::numeric_limits<size_t>::max() &&
+          desired_pool + executor_.stage_ring_bytes() + transfer_engine_.transient_bounce_bytes() > host_cap) {
+        transfer_engine_.release_transient_bounces();
       }
       const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
       if (prewarm_target > host_pool_.created_bytes()) {
