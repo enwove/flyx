@@ -2506,6 +2506,7 @@ static void drain_model_weight_streams(flyx_bmodel* m) {
     if (seq->st) CK(cudaStreamSynchronize(seq->st));
     if (seq->side.st) CK(cudaStreamSynchronize(seq->side.st));
     if (seq->expert_side.st) CK(cudaStreamSynchronize(seq->expert_side.st));
+    if (seq->ahead_side.st) CK(cudaStreamSynchronize(seq->ahead_side.st));
     if (seq->gather_side.st) CK(cudaStreamSynchronize(seq->gather_side.st));
   }
 }
