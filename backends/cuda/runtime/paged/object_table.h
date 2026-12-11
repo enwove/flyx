@@ -67,6 +67,7 @@ struct ObjectDesc {
   int slices = 1;
   bool persistent = false;
   bool host_pageable = false;        // actual backing tier: true = pageable host copy (staged before pull); false = pinned
+  bool release_host_on_move = false; // single_copy policy: release host backing after moving object into VRAM
   int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
   int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
   uint8_t* external_host = nullptr;
@@ -102,6 +103,7 @@ struct ObjectRecord {
   bool persistent = false;
   bool host_pageable = false;        // actual host backing tier (or preferred default before allocation)
   HostTier host_tier = HostTier::none;  // active host backing tier: none, pinned (host_pool_), or pageable (pageable_pool_)
+  bool release_host_on_move = false; // single_copy policy: release host backing once object is moved resident on GPU
   int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
   int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
 
@@ -214,6 +216,7 @@ class ObjectTable {
   // Update logical byte size (must fit within reserved va_bytes).
   void set_logical_bytes(int id, size_t bytes);
   void set_host_pageable(int id, bool host_pageable);
+  void set_release_host_on_move(int id, bool release_host_on_move);
   void set_planned_host_pageable(int id, int8_t planned_host_pageable);
   void set_compute_target(int id, int8_t compute_target);
 
@@ -240,6 +243,11 @@ class ObjectTable {
   // Release pool-backed host pages (pinned or pageable) for `id` back to their pool.
   // Clears host_valid unless external_host is bound.
   void release_host_backing(int id, VmmStats* stats = nullptr);
+
+  // Release a granule-aligned sub-range [offset, offset + bytes) of a per-object host backing (pinned or pageable),
+  // subtracting it from host_valid. Used by chunked bounce deadlock-breaking on giant objects larger than the bounce
+  // buffer when both VRAM and RAM pools are 100% full.
+  void release_host_granule_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
 
   // Lock committed pageable backing ranges into the OS working set up to `lock_budget` bytes (Windows balance-set
   // protection; unlocked automatically when ranges decommit or on teardown). Returns locked bytes.

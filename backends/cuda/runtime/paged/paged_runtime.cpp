@@ -67,9 +67,56 @@ PagedRuntime::PagedRuntime(int device, uint32_t active_classes_mask, PagePool::B
 PagedRuntime::~PagedRuntime() {
   // Drain every stream owned by the executor BEFORE unmapping any VMM VA ranges (F-04).
   executor_.drain();
+  release_transition_resources();
   retire_resident_holds();
   release_direct_kv_holds();
   table_.release_all_device();
+}
+
+void PagedRuntime::ensure_transition_streams() {
+  if (!d2h_stream_) CK(cudaStreamCreateWithFlags(&d2h_stream_, cudaStreamNonBlocking));
+  if (!h2d_stream_) CK(cudaStreamCreateWithFlags(&h2d_stream_, cudaStreamNonBlocking));
+}
+
+uint8_t* PagedRuntime::acquire_transition_bounce(size_t want_bytes, size_t* out_bytes) {
+  if (out_bytes) *out_bytes = 0;
+  const size_t gran = dev_pool_.granule();
+  const size_t target = std::max(gran, vmm::round_up(want_bytes, gran));
+  // Reuse StepExecutor's pinned staging ring when idle and large enough (zero extra pinned RAM).
+  size_t idle_bytes = 0;
+  if (uint8_t* idle = executor_.borrow_stage_buf_if_idle(&idle_bytes); idle && idle_bytes >= gran) {
+    if (out_bytes) *out_bytes = std::min(idle_bytes, target);
+    return idle;
+  }
+  if (!transition_bounce_ || transition_bounce_bytes_ < target) {
+    if (transition_bounce_) {
+      (void)cudaFreeHost(transition_bounce_);
+      transition_bounce_ = nullptr;
+      transition_bounce_bytes_ = 0;
+    }
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&transition_bounce_), target, cudaHostAllocDefault));
+    transition_bounce_bytes_ = target;
+  }
+  if (out_bytes) *out_bytes = transition_bounce_bytes_;
+  return transition_bounce_;
+}
+
+void PagedRuntime::release_transition_resources() noexcept {
+  if (d2h_stream_) {
+    (void)cudaStreamSynchronize(d2h_stream_);
+    (void)cudaStreamDestroy(d2h_stream_);
+    d2h_stream_ = nullptr;
+  }
+  if (h2d_stream_) {
+    (void)cudaStreamSynchronize(h2d_stream_);
+    (void)cudaStreamDestroy(h2d_stream_);
+    h2d_stream_ = nullptr;
+  }
+  if (transition_bounce_) {
+    (void)cudaFreeHost(transition_bounce_);
+    transition_bounce_ = nullptr;
+    transition_bounce_bytes_ = 0;
+  }
 }
 
 void PagedRuntime::retire_resident_holds() noexcept {
@@ -256,6 +303,545 @@ void PagedRuntime::unpin_resident_object(int tid) {
       return;
     }
   }
+}
+
+void PagedRuntime::move_device_to_host(int tid, HostTier dst_tier, cudaStream_t d2h_stream, uint8_t* bounce_pinned,
+                                       size_t bounce_bytes) {
+  if (executor_.in_pass()) {
+    throw std::logic_error("paged PagedRuntime::move_device_to_host: cannot move object while a pass is active");
+  }
+  if (dst_tier == HostTier::none) {
+    throw std::invalid_argument("paged PagedRuntime::move_device_to_host: dst_tier cannot be HostTier::none");
+  }
+  const auto& rec0 = table_.get(tid);
+  const size_t len = rec0.logical_bytes > 0
+                         ? rec0.logical_bytes
+                         : (rec0.is_pool_resident() ? rec0.resident_pool_bytes : rec0.mapped_bytes);
+  if (len == 0) return;
+  if (!table_.device_range_resident_or_bound(tid, 0, len)) {
+    throw std::logic_error("paged PagedRuntime::move_device_to_host: device range is not resident/mapped for " +
+                           rec0.name);
+  }
+
+  // If the object already had stale host backing in another tier, release it first because device holds the live copy.
+  if (rec0.has_host_backing() && !rec0.external_host && rec0.host_tier != dst_tier) {
+    table_.release_host_backing(tid, &load_vmm_stats_);
+  }
+  table_.ensure_host_backing(tid, len, dst_tier, &load_vmm_stats_);
+
+  if (!d2h_stream) {
+    ensure_transition_streams();
+    d2h_stream = d2h_stream_;
+  }
+  const auto& rec = table_.get(tid);
+  const uint8_t* dev_src = table_.current_device_ptr(tid, 0, len);
+  const bool synced =
+      copy_d2h_host_aware(rec.host_ptr(), dst_tier, dev_src, len, d2h_stream, bounce_pinned, bounce_bytes);
+  if (!synced) CK(cudaStreamSynchronize(d2h_stream));
+
+  table_.add_host_valid_range(tid, 0, len);
+  table_.clear_dirty_range(tid, 0, len);
+
+  // Release device backing only AFTER D2H synchronization has completed.
+  const bool was_res = is_resident_object(tid);
+  unpin_resident_object(tid);
+  if (!was_res && table_.get(tid).mapped_bytes > 0) {
+    table_.unmap_device(tid, &load_vmm_stats_);
+  }
+}
+
+void PagedRuntime::move_host_to_device(int tid, bool release_host, cudaStream_t h2d_stream, uint8_t* bounce_pinned,
+                                       size_t bounce_bytes, size_t target_pool_offset) {
+  if (executor_.in_pass()) {
+    throw std::logic_error("paged PagedRuntime::move_host_to_device: cannot move object while a pass is active");
+  }
+  const auto& rec = table_.get(tid);
+  const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
+  if (len == 0) return;
+  if (!rec.host_ptr() || rec.host_valid.empty()) {
+    throw std::logic_error("paged PagedRuntime::move_host_to_device: no valid host copy for " + rec.name);
+  }
+
+  // Allocate target device backing if not already resident at the requested placement.
+  if (target_pool_offset != ObjectRecord::kNoPoolOffset) {
+    if (!rec.is_pool_resident() || rec.resident_pool_offset != target_pool_offset || rec.resident_pool_bytes < len) {
+      if (rec.is_pool_resident()) table_.unbind_resident_pool_range(tid);
+      table_.bind_resident_pool_range(tid, target_pool_offset, len);
+    }
+    if (!is_resident_object(tid)) resident_holds_.push_back({tid, 0, len, 0});
+  } else if (!table_.device_range_resident_or_bound(tid, 0, len)) {
+    pin_resident_object(tid, len);
+  }
+
+  if (!h2d_stream) {
+    ensure_transition_streams();
+    h2d_stream = h2d_stream_;
+  }
+  bool any_async = false;
+  for (const auto& [begin, end] : rec.host_valid) {
+    const size_t lo = begin;
+    const size_t hi = std::min(end, len);
+    if (hi <= lo) continue;
+    uint8_t* dst = table_.current_device_ptr(tid, lo, hi - lo);
+    const bool synced = copy_h2d_host_aware(dst, rec.host_ptr() + lo, rec.host_tier, hi - lo, h2d_stream,
+                                            bounce_pinned, bounce_bytes);
+    if (!synced) any_async = true;
+  }
+  if (any_async) CK(cudaStreamSynchronize(h2d_stream));
+
+  if (target_pool_offset != ObjectRecord::kNoPoolOffset) {
+    mark_pool_contents_valid(tid, target_pool_offset, len);
+  }
+  table_.clear_dirty_range(tid, 0, len);
+
+  // Single-copy ownership: return host granules immediately after H2D event completes.
+  if (release_host && !rec.external_host) {
+    table_.release_host_backing(tid, &load_vmm_stats_);
+  }
+}
+
+PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(const SeesawTransitionSpec& spec) {
+  if (executor_.in_pass()) {
+    throw std::logic_error("paged PagedRuntime::execute_seesaw_transition: cannot transition while a pass is active");
+  }
+  const auto t0 = vmm::Clock::now();
+  ensure_transition_streams();
+
+  SeesawTransitionStats stats{};
+  const size_t gran = dev_pool_.granule();
+
+  // Step 1: Q_shrink — discard device-only / non-single-copy objects first to maximize headroom.
+  for (int tid : spec.q_shrink) {
+    if (tid < 0) continue;
+    const bool was_res = is_resident_object(tid);
+    unpin_resident_object(tid);
+    if (!was_res && table_.get(tid).mapped_bytes > 0) {
+      table_.unmap_device(tid, &load_vmm_stats_);
+    }
+  }
+
+  auto obj_len = [&](int tid) -> size_t {
+    const auto& r = table_.get(tid);
+    return r.logical_bytes > 0 ? r.logical_bytes
+                               : (r.is_pool_resident() ? r.resident_pool_bytes : r.va_bytes);
+  };
+  auto dev_avail = [&]() -> size_t {
+    const size_t cap = dev_pool_.cap_bytes();
+    if (cap == std::numeric_limits<size_t>::max()) return cap;
+    const size_t lent = dev_pool_.lent_bytes();
+    return cap > lent ? (cap - lent) : 0;
+  };
+  auto host_avail = [&](HostTier tier) -> size_t {
+    if (tier == HostTier::pageable) {
+      const size_t cap = pageable_pool_.cap_bytes();
+      if (cap == std::numeric_limits<size_t>::max()) return cap;
+      const size_t lent = pageable_pool_.lent_bytes();
+      return cap > lent ? (cap - lent) : 0;
+    }
+    const size_t cap = host_pool_.cap_bytes();
+    if (cap == std::numeric_limits<size_t>::max()) return cap;
+    const size_t lent = host_pool_.lent_bytes();
+    return cap > lent ? (cap - lent) : 0;
+  };
+  auto dev_need = [&](const SeesawH2dMove& m) -> size_t {
+    if (m.pool_offset != ObjectRecord::kNoPoolOffset) return 0;
+    const size_t len = obj_len(m.tid);
+    if (table_.device_range_resident_or_bound(m.tid, 0, len)) return 0;
+    return vmm::round_up(len, gran);
+  };
+  auto host_need = [&](const SeesawD2hMove& m) -> size_t {
+    const auto& r = table_.get(m.tid);
+    const size_t len = obj_len(m.tid);
+    if (r.has_host_backing() && r.host_tier == m.dst_tier) return 0;
+    // Conservative granule upper bound for packed arena boundary overlap.
+    return vmm::round_up(len, gran) + (r.kind == ObjectClass::expert_group ? gran : 0);
+  };
+
+  // Obtain pinned bounce buffer (outside host_pool_/pageable_pool_ caps) for pageable copies & deadlock breaking.
+  const size_t want_bounce =
+      spec.bounce_bytes_override > 0 ? std::max(gran, vmm::round_up(spec.bounce_bytes_override, gran))
+                                     : (size_t(64) << 20);
+  uint8_t* bounce_ptr = nullptr;
+  size_t bounce_cap = 0;
+  auto ensure_bounce = [&]() {
+    if (bounce_ptr) return;
+    if (spec.bounce_bytes_override > 0) {
+      // Honor explicit override strictly (used by tests verifying chunked bounce on small bounce buffers).
+      if (transition_bounce_ && transition_bounce_bytes_ != want_bounce) {
+        (void)cudaFreeHost(transition_bounce_);
+        transition_bounce_ = nullptr;
+        transition_bounce_bytes_ = 0;
+      }
+      if (!transition_bounce_) {
+        CK(cudaHostAlloc(reinterpret_cast<void**>(&transition_bounce_), want_bounce, cudaHostAllocDefault));
+        transition_bounce_bytes_ = want_bounce;
+      }
+      bounce_ptr = transition_bounce_;
+      bounce_cap = transition_bounce_bytes_;
+    } else {
+      bounce_ptr = acquire_transition_bounce(want_bounce, &bounce_cap);
+    }
+  };
+
+  std::vector<SeesawD2hMove> rem_d2h = spec.q_d2h;
+  std::vector<SeesawH2dMove> rem_h2d = spec.q_h2d;
+
+  // Step 2: Full-duplex paired seesaw loop (H2D on h2d_stream_ + D2H on d2h_stream_, releasing source pages right
+  // after each side's event completes, with O(1) bounce deadlock breaker when both pools are 100% full).
+  while (!rem_d2h.empty() || !rem_h2d.empty()) {
+    int di = -1;
+    for (size_t i = 0; i < rem_d2h.size(); ++i) {
+      if (host_need(rem_d2h[i]) <= host_avail(rem_d2h[i].dst_tier)) {
+        di = int(i);
+        break;
+      }
+    }
+    int hi = -1;
+    for (size_t i = 0; i < rem_h2d.size(); ++i) {
+      if (dev_need(rem_h2d[i]) <= dev_avail()) {
+        hi = int(i);
+        break;
+      }
+    }
+
+    // Case A: Both directions fit — issue true full-duplex concurrent H2D + D2H when both sides are pinned!
+    if (di >= 0 && hi >= 0) {
+      const SeesawD2hMove dm = rem_d2h[size_t(di)];
+      const SeesawH2dMove hm = rem_h2d[size_t(hi)];
+      const auto& hrec = table_.get(hm.tid);
+      const size_t d_len = obj_len(dm.tid);
+      const size_t h_len = obj_len(hm.tid);
+      if (dm.dst_tier == HostTier::pinned && hrec.host_tier == HostTier::pinned && hrec.host_range_valid(0, h_len)) {
+        if (table_.get(dm.tid).has_host_backing() && !table_.get(dm.tid).external_host &&
+            table_.get(dm.tid).host_tier != HostTier::pinned) {
+          table_.release_host_backing(dm.tid, &load_vmm_stats_);
+        }
+        table_.ensure_host_backing(dm.tid, d_len, HostTier::pinned, &load_vmm_stats_);
+        if (hm.pool_offset != ObjectRecord::kNoPoolOffset) {
+          if (!hrec.is_pool_resident() || hrec.resident_pool_offset != hm.pool_offset) {
+            if (hrec.is_pool_resident()) table_.unbind_resident_pool_range(hm.tid);
+            table_.bind_resident_pool_range(hm.tid, hm.pool_offset, h_len);
+          }
+          if (!is_resident_object(hm.tid)) resident_holds_.push_back({hm.tid, 0, h_len, 0});
+        } else if (!table_.device_range_resident_or_bound(hm.tid, 0, h_len)) {
+          pin_resident_object(hm.tid, h_len);
+        }
+
+        // Launch full-duplex PCIe 5.0 transfers simultaneously on d2h_stream_ and h2d_stream_.
+        CK(cudaMemcpyAsync(table_.get(dm.tid).host_ptr(), table_.current_device_ptr(dm.tid, 0, d_len), d_len,
+                           cudaMemcpyDeviceToHost, d2h_stream_));
+        CK(cudaMemcpyAsync(table_.current_device_ptr(hm.tid, 0, h_len), table_.get(hm.tid).host_ptr(), h_len,
+                           cudaMemcpyHostToDevice, h2d_stream_));
+        CK(cudaStreamSynchronize(d2h_stream_));
+        CK(cudaStreamSynchronize(h2d_stream_));
+
+        table_.add_host_valid_range(dm.tid, 0, d_len);
+        table_.clear_dirty_range(dm.tid, 0, d_len);
+        const bool was_res = is_resident_object(dm.tid);
+        unpin_resident_object(dm.tid);
+        if (!was_res && table_.get(dm.tid).mapped_bytes > 0) table_.unmap_device(dm.tid, &load_vmm_stats_);
+
+        if (hm.pool_offset != ObjectRecord::kNoPoolOffset) {
+          mark_pool_contents_valid(hm.tid, hm.pool_offset, h_len);
+        }
+        table_.clear_dirty_range(hm.tid, 0, h_len);
+        if (hm.release_host && !table_.get(hm.tid).external_host) {
+          table_.release_host_backing(hm.tid, &load_vmm_stats_);
+        }
+        ++stats.d2h_moves;
+        ++stats.h2d_moves;
+        stats.d2h_bytes += d_len;
+        stats.h2d_bytes += h_len;
+        rem_d2h.erase(rem_d2h.begin() + di);
+        rem_h2d.erase(rem_h2d.begin() + hi);
+        continue;
+      }
+      // Mixed pageable/pinned pair: execute both moves via bounce-aware helpers.
+      ensure_bounce();
+      move_device_to_host(dm.tid, dm.dst_tier, d2h_stream_, bounce_ptr, bounce_cap);
+      move_host_to_device(hm.tid, hm.release_host, h2d_stream_, bounce_ptr, bounce_cap, hm.pool_offset);
+      ++stats.d2h_moves;
+      ++stats.h2d_moves;
+      stats.d2h_bytes += d_len;
+      stats.h2d_bytes += h_len;
+      rem_d2h.erase(rem_d2h.begin() + di);
+      rem_h2d.erase(rem_h2d.begin() + hi);
+      continue;
+    }
+
+    // Case B: Only D2H fits right now -> drain it to free VRAM for H2D!
+    if (di >= 0) {
+      const SeesawD2hMove dm = rem_d2h[size_t(di)];
+      const size_t d_len = obj_len(dm.tid);
+      if (dm.dst_tier == HostTier::pageable) ensure_bounce();
+      move_device_to_host(dm.tid, dm.dst_tier, d2h_stream_, bounce_ptr, bounce_cap);
+      ++stats.d2h_moves;
+      stats.d2h_bytes += d_len;
+      rem_d2h.erase(rem_d2h.begin() + di);
+      continue;
+    }
+
+    // Case C: Only H2D fits right now -> drain it to free Host RAM for D2H!
+    if (hi >= 0) {
+      const SeesawH2dMove hm = rem_h2d[size_t(hi)];
+      const size_t h_len = obj_len(hm.tid);
+      if (table_.get(hm.tid).host_tier == HostTier::pageable) ensure_bounce();
+      move_host_to_device(hm.tid, hm.release_host, h2d_stream_, bounce_ptr, bounce_cap, hm.pool_offset);
+      ++stats.h2d_moves;
+      stats.h2d_bytes += h_len;
+      rem_h2d.erase(rem_h2d.begin() + hi);
+      continue;
+    }
+
+    // Case D: DEADLOCK BREAKER — neither pool can accept a whole object!
+    if (rem_d2h.empty()) {
+      const size_t need = dev_need(rem_h2d.front());
+      throw OutOfDeviceMemory("paged PhaseTransitionExecutor: VRAM cap exceeded (" + std::to_string(need) +
+                              " B needed, " + std::to_string(dev_avail()) + " B available, no D2H left)");
+    }
+    if (rem_h2d.empty()) {
+      const size_t need = host_need(rem_d2h.front());
+      throw OutOfHostMemory("paged PhaseTransitionExecutor: host pool cap exceeded (" + std::to_string(need) +
+                            " B needed, " + std::to_string(host_avail(rem_d2h.front().dst_tier)) +
+                            " B available, no H2D left)");
+    }
+
+    ensure_bounce();
+    // Pick smallest remaining D2H object and smallest remaining H2D object (preferring same host tier so freeing H2D
+    // host granules directly feeds the bounced D2H object's destination tier).
+    size_t min_di = 0;
+    size_t min_hi = 0;
+    bool found_same_tier = false;
+    for (size_t di0 = 0; di0 < rem_d2h.size(); ++di0) {
+      for (size_t hi0 = 0; hi0 < rem_h2d.size(); ++hi0) {
+        if (rem_d2h[di0].dst_tier != table_.get(rem_h2d[hi0].tid).host_tier) continue;
+        const size_t score = obj_len(rem_d2h[di0].tid) + dev_need(rem_h2d[hi0]);
+        const size_t best_score = obj_len(rem_d2h[min_di].tid) + dev_need(rem_h2d[min_hi]);
+        if (!found_same_tier || score < best_score) {
+          min_di = di0;
+          min_hi = hi0;
+          found_same_tier = true;
+        }
+      }
+    }
+    if (!found_same_tier) {
+      for (size_t i = 1; i < rem_d2h.size(); ++i) {
+        if (obj_len(rem_d2h[i].tid) < obj_len(rem_d2h[min_di].tid)) min_di = i;
+      }
+      for (size_t i = 1; i < rem_h2d.size(); ++i) {
+        if (dev_need(rem_h2d[i]) < dev_need(rem_h2d[min_hi])) min_hi = i;
+      }
+    }
+
+    const size_t d_min_len = obj_len(rem_d2h[min_di].tid);
+    const size_t h_min_dev = dev_need(rem_h2d[min_hi]);
+
+    // Subcase D1: Single-shot bounce (stage 1+ small D2H objects into bounce_ptr, move fitting H2D objects into
+    // freed VRAM to release their host granules, then flush bounced objects into the freed host pool).
+    if (d_min_len <= bounce_cap && h_min_dev <= bounce_cap) {
+      struct BouncedItem {
+        SeesawD2hMove move;
+        size_t bounce_off = 0;
+        size_t len = 0;
+      };
+      std::vector<BouncedItem> bounced;
+      size_t bounce_used = 0;
+      auto bounce_one = [&](HostTier prefer_tier) -> bool {
+        size_t pick = rem_d2h.size();
+        for (size_t i = 0; i < rem_d2h.size(); ++i) {
+          const size_t l = obj_len(rem_d2h[i].tid);
+          if (l > bounce_cap - bounce_used) continue;
+          const bool match = (rem_d2h[i].dst_tier == prefer_tier);
+          const bool pick_match = (pick < rem_d2h.size() && rem_d2h[pick].dst_tier == prefer_tier);
+          if (pick == rem_d2h.size() || (match && !pick_match) ||
+              (match == pick_match && l < obj_len(rem_d2h[pick].tid))) {
+            pick = i;
+          }
+        }
+        if (pick == rem_d2h.size()) return false;
+        const SeesawD2hMove dm = rem_d2h[pick];
+        const size_t l = obj_len(dm.tid);
+        CK(cudaMemcpyAsync(bounce_ptr + bounce_used, table_.current_device_ptr(dm.tid, 0, l), l,
+                           cudaMemcpyDeviceToHost, d2h_stream_));
+        CK(cudaStreamSynchronize(d2h_stream_));
+        const bool was_res = is_resident_object(dm.tid);
+        unpin_resident_object(dm.tid);
+        if (!was_res && table_.get(dm.tid).mapped_bytes > 0) table_.unmap_device(dm.tid, &load_vmm_stats_);
+        bounced.push_back({dm, bounce_used, l});
+        bounce_used += (l + 255u) & ~size_t(255u);
+        rem_d2h.erase(rem_d2h.begin() + ptrdiff_t(pick));
+        return true;
+      };
+      const HostTier h_tier = table_.get(rem_h2d[min_hi].tid).host_tier;
+      while (!rem_d2h.empty() && dev_avail() < h_min_dev) {
+        if (!bounce_one(h_tier)) break;
+      }
+      if (!bounced.empty() && dev_avail() >= h_min_dev) {
+        bool moved_any_h2d = false;
+        auto drain_fitting_h2d = [&]() {
+          // Prefer moving H2D objects from tiers needed by `bounced` first so their host granules free immediately.
+          for (int pass = 0; pass < 2; ++pass) {
+            for (size_t i = 0; i < rem_h2d.size();) {
+              const bool tier_wanted = std::any_of(bounced.begin(), bounced.end(), [&](const BouncedItem& b) {
+                return b.move.dst_tier == table_.get(rem_h2d[i].tid).host_tier;
+              });
+              if ((pass == 0 && !tier_wanted) || dev_need(rem_h2d[i]) > dev_avail()) {
+                ++i;
+                continue;
+              }
+              const SeesawH2dMove hm = rem_h2d[i];
+              const size_t hl = obj_len(hm.tid);
+              // Pass nullptr bounce for pageable H2D so we do not overwrite live `bounced` contents in bounce_ptr.
+              move_host_to_device(hm.tid, hm.release_host, h2d_stream_, nullptr, 0, hm.pool_offset);
+              ++stats.h2d_moves;
+              stats.h2d_bytes += hl;
+              rem_h2d.erase(rem_h2d.begin() + ptrdiff_t(i));
+              moved_any_h2d = true;
+            }
+          }
+        };
+        drain_fitting_h2d();
+        // Flush bounced items as host granules become available; if packed-arena boundary sharing still holds
+        // granules back, bounce another D2H + drain another H2D while bounce headroom lasts.
+        while (!bounced.empty()) {
+          bool flushed_any = false;
+          for (size_t bi = 0; bi < bounced.size();) {
+            const auto& b = bounced[bi];
+            if (host_need(b.move) <= host_avail(b.move.dst_tier)) {
+              if (table_.get(b.move.tid).has_host_backing() && !table_.get(b.move.tid).external_host &&
+                  table_.get(b.move.tid).host_tier != b.move.dst_tier) {
+                table_.release_host_backing(b.move.tid, &load_vmm_stats_);
+              }
+              table_.ensure_host_backing(b.move.tid, b.len, b.move.dst_tier, &load_vmm_stats_);
+              std::memcpy(table_.get(b.move.tid).host_ptr(), bounce_ptr + b.bounce_off, b.len);
+              table_.add_host_valid_range(b.move.tid, 0, b.len);
+              table_.clear_dirty_range(b.move.tid, 0, b.len);
+              ++stats.d2h_moves;
+              stats.d2h_bytes += b.len;
+              bounced.erase(bounced.begin() + ptrdiff_t(bi));
+              flushed_any = true;
+            } else {
+              ++bi;
+            }
+          }
+          if (bounced.empty()) break;
+          if (!flushed_any) {
+            if (!rem_h2d.empty() && bounce_one(bounced.front().move.dst_tier)) {
+              drain_fitting_h2d();
+              continue;
+            }
+            // Final attempt: let ObjectTable try exact packed-arena fit (conservative host_need overestimates by 1g).
+            for (const auto& b : bounced) {
+              if (table_.get(b.move.tid).has_host_backing() && !table_.get(b.move.tid).external_host &&
+                  table_.get(b.move.tid).host_tier != b.move.dst_tier) {
+                table_.release_host_backing(b.move.tid, &load_vmm_stats_);
+              }
+              table_.ensure_host_backing(b.move.tid, b.len, b.move.dst_tier, &load_vmm_stats_);
+              std::memcpy(table_.get(b.move.tid).host_ptr(), bounce_ptr + b.bounce_off, b.len);
+              table_.add_host_valid_range(b.move.tid, 0, b.len);
+              table_.clear_dirty_range(b.move.tid, 0, b.len);
+              ++stats.d2h_moves;
+              stats.d2h_bytes += b.len;
+            }
+            bounced.clear();
+          }
+        }
+        ++stats.bounce_breaks;
+        if (!moved_any_h2d) {
+          throw OutOfDeviceMemory("paged PhaseTransitionExecutor: bounce break could not free enough VRAM for H2D");
+        }
+        continue;
+      }
+      // Restore bounced objects if we couldn't free enough VRAM for h_min_dev (falls through to chunked break below).
+      for (const auto& b : bounced) {
+        pin_resident_object(b.move.tid, b.len);
+        CK(cudaMemcpyAsync(table_.current_device_ptr(b.move.tid, 0, b.len), bounce_ptr + b.bounce_off, b.len,
+                           cudaMemcpyHostToDevice, h2d_stream_));
+        CK(cudaStreamSynchronize(h2d_stream_));
+        rem_d2h.push_back(b.move);
+      }
+    }
+
+    // Subcase D2: Granule-chunked bounce swap for giant objects exceeding bounce_cap (e.g. 256 MiB KV <-> 256 MiB KV
+    // under 100%-full VRAM + RAM caps using a fixed 4-64 MiB bounce buffer!).
+    const SeesawD2hMove dm = rem_d2h[min_di];
+    const SeesawH2dMove hm = rem_h2d[min_hi];
+    const size_t d_len = obj_len(dm.tid);
+    const size_t h_len = obj_len(hm.tid);
+    const auto& drec = table_.get(dm.tid);
+    const auto& hrec = table_.get(hm.tid);
+    if (drec.is_pool_resident() || hm.pool_offset != ObjectRecord::kNoPoolOffset ||
+        drec.kind == ObjectClass::expert_group || hrec.kind == ObjectClass::expert_group || !hm.release_host) {
+      throw OutOfDeviceMemory("paged PhaseTransitionExecutor: deadlock breaker cannot chunk non-fixed-VA objects");
+    }
+    if (drec.has_host_backing() && !drec.external_host && drec.host_tier != dm.dst_tier) {
+      table_.release_host_backing(dm.tid, &load_vmm_stats_);
+    }
+    const size_t chunk_gran = std::max(gran, (bounce_cap / gran) * gran);
+    const size_t max_len = std::max(d_len, h_len);
+    for (size_t off = 0; off < max_len; off += chunk_gran) {
+      const size_t d_chunk = off < d_len ? std::min(chunk_gran, d_len - off) : 0;
+      const size_t h_chunk = off < h_len ? std::min(chunk_gran, h_len - off) : 0;
+      if (d_chunk > 0) {
+        CK(cudaMemcpyAsync(bounce_ptr, table_.current_device_ptr(dm.tid, off, d_chunk), d_chunk, cudaMemcpyDeviceToHost,
+                           d2h_stream_));
+        CK(cudaStreamSynchronize(d2h_stream_));
+        table_.release_device_range(dm.tid, off, d_chunk, &load_vmm_stats_);
+      }
+      if (h_chunk > 0) {
+        table_.acquire_device_range(hm.tid, off, h_chunk, &load_vmm_stats_);
+        const auto& hr = table_.get(hm.tid);
+        const bool synced = copy_h2d_host_aware(table_.current_device_ptr(hm.tid, off, h_chunk), hr.host_ptr() + off,
+                                                hr.host_tier, h_chunk, h2d_stream_);
+        if (!synced) CK(cudaStreamSynchronize(h2d_stream_));
+        table_.release_host_granule_range(hm.tid, off, h_chunk, &load_vmm_stats_);
+      }
+      if (d_chunk > 0) {
+        table_.ensure_host_backing_range(dm.tid, off, d_chunk, dm.dst_tier, &load_vmm_stats_);
+        std::memcpy(table_.get(dm.tid).host_ptr() + off, bounce_ptr, d_chunk);
+        table_.add_host_valid_range(dm.tid, off, d_chunk);
+      }
+    }
+    // Synchronize resident_holds_ / fixed_resident_holds_ metadata for swapped giant objects.
+    for (auto it = resident_holds_.begin(); it != resident_holds_.end(); ++it) {
+      if (it->object == dm.tid) {
+        resident_holds_.erase(it);
+        break;
+      }
+    }
+    for (auto it = fixed_resident_holds_.begin(); it != fixed_resident_holds_.end(); ++it) {
+      if (it->object == dm.tid) {
+        fixed_resident_holds_.erase(it);
+        break;
+      }
+    }
+    table_.clear_dirty_range(dm.tid, 0, d_len);
+    const StepPiece h_sp{hm.tid, 0, h_len, 0};
+    resident_holds_.push_back(h_sp);
+    fixed_resident_holds_.push_back(h_sp);
+    table_.clear_dirty_range(hm.tid, 0, h_len);
+    ++stats.d2h_moves;
+    ++stats.h2d_moves;
+    ++stats.bounce_breaks;
+    stats.d2h_bytes += d_len;
+    stats.h2d_bytes += h_len;
+    rem_d2h.erase(rem_d2h.begin() + ptrdiff_t(min_di));
+    rem_h2d.erase(rem_h2d.begin() + ptrdiff_t(min_hi));
+  }
+
+  // Step 3: Q_retier — execute pinned->pageable demotions BEFORE pageable->pinned promotions to free pinned RAM first.
+  for (int pass = 0; pass < 2; ++pass) {
+    const HostTier want_dst = (pass == 0) ? HostTier::pageable : HostTier::pinned;
+    for (const auto& rm : spec.q_retier) {
+      if (rm.tid < 0 || rm.dst_tier != want_dst) continue;
+      if (table_.get(rm.tid).host_tier == rm.dst_tier && table_.get(rm.tid).has_host_backing()) continue;
+      table_.retier_host_backing(rm.tid, rm.dst_tier, &load_vmm_stats_);
+      ++stats.retier_moves;
+    }
+  }
+
+  stats.wall_ms = vmm::elapsed_ms(t0);
+  return stats;
 }
 
 size_t PagedRuntime::resident_bytes_for_object(int tid) const {
@@ -1245,52 +1831,52 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         host_pool_.trim(0);
       }
 
-      cudaStream_t save_st = nullptr;
-      try {
-        for (const auto& old : retired_from_residency) {
-          const ObjectRecord& rec = table_.get(old.object);
-          if (!rec.persistent) continue;
-          const auto it = incoming_pulls.find(old.object);
-          const bool demoting_to_host_read =
-              (next_host_read_tids.count(old.object) != 0) &&
-              (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state);
-          const bool save_whole =
-              (preserve_resident_kv || demoting_to_host_read) &&
-              (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state);
-          if (it == incoming_pulls.end() && !save_whole) continue;
-          auto save_span = [&](size_t lo, size_t hi) {
-            const size_t clamped_lo = std::max(lo, old.offset);
-            const size_t clamped_hi = std::min(hi, old.offset + old.bytes);
-            if (clamped_hi <= clamped_lo) return;
-            const size_t len = clamped_hi - clamped_lo;
-            if (!table_.device_range_resident_or_bound(old.object, clamped_lo, len)) return;
-            if (demoting_to_host_read) {
-              if (table_.get(old.object).host_tier == HostTier::pageable) {
-                table_.retier_host_backing(old.object, HostTier::pinned, &load_vmm_stats_);
-              }
-              table_.ensure_host_backing_range(old.object, clamped_lo, len, HostTier::pinned, &load_vmm_stats_);
-            } else {
-              table_.ensure_host_backing_range(old.object, clamped_lo, len, &load_vmm_stats_);
+      // Reuse persistent d2h_stream_ (avoid per-publish cudaStreamCreate/Destroy overhead) and preserve BOTH
+      // persistent KV/ShortConv objects AND any single-copy resident weights whose host backing was released!
+      bool any_d2h_async = false;
+      for (const auto& old : retired_from_residency) {
+        const ObjectRecord& rec = table_.get(old.object);
+        const bool single_copy_weight = is_weight_class(rec.kind) && !rec.has_host_copy() && !rec.external_host;
+        if (!rec.persistent && !single_copy_weight) continue;
+        const auto it = incoming_pulls.find(old.object);
+        const bool demoting_to_host_read =
+            (next_host_read_tids.count(old.object) != 0) &&
+            (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state || single_copy_weight);
+        const bool save_whole =
+            single_copy_weight ||
+            ((preserve_resident_kv || demoting_to_host_read) &&
+             (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state));
+        if (it == incoming_pulls.end() && !save_whole) continue;
+        auto save_span = [&](size_t lo, size_t hi) {
+          const size_t clamped_lo = std::max(lo, old.offset);
+          const size_t clamped_hi = std::min(hi, old.offset + old.bytes);
+          if (clamped_hi <= clamped_lo) return;
+          const size_t len = clamped_hi - clamped_lo;
+          if (!table_.device_range_resident_or_bound(old.object, clamped_lo, len)) return;
+          if (demoting_to_host_read) {
+            if (table_.get(old.object).host_tier == HostTier::pageable) {
+              table_.retier_host_backing(old.object, HostTier::pinned, &load_vmm_stats_);
             }
-            if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
-            const auto& drec = table_.get(old.object);
-            copy_d2h_host_aware(drec.host_ptr() + clamped_lo, drec.host_tier,
-                                table_.current_device_ptr(old.object, clamped_lo, len), len, save_st);
-            table_.add_host_valid_range(old.object, clamped_lo, len);
-          };
-          if (save_whole) {
-            save_span(old.offset, old.offset + old.bytes);
+            table_.ensure_host_backing_range(old.object, clamped_lo, len, HostTier::pinned, &load_vmm_stats_);
           } else {
-            for (const auto& [lo, hi] : it->second) save_span(lo, hi);
+            table_.ensure_host_backing_range(old.object, clamped_lo, len, &load_vmm_stats_);
           }
+          ensure_transition_streams();
+          const auto& drec = table_.get(old.object);
+          const bool synced =
+              copy_d2h_host_aware(drec.host_ptr() + clamped_lo, drec.host_tier,
+                                  table_.current_device_ptr(old.object, clamped_lo, len), len, d2h_stream_);
+          if (!synced) any_d2h_async = true;
+          table_.add_host_valid_range(old.object, clamped_lo, len);
+        };
+        if (save_whole) {
+          save_span(old.offset, old.offset + old.bytes);
+        } else {
+          for (const auto& [lo, hi] : it->second) save_span(lo, hi);
         }
-        if (save_st) {
-          CK(cudaStreamSynchronize(save_st));
-          CK(cudaStreamDestroy(save_st));
-        }
-      } catch (...) {
-        if (save_st) (void)cudaStreamDestroy(save_st);
-        throw;
+      }
+      if (any_d2h_async && d2h_stream_) {
+        CK(cudaStreamSynchronize(d2h_stream_));
       }
     }
 

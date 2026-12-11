@@ -57,6 +57,56 @@ class PagedRuntime {
   void pin_resident_object(int tid, size_t bytes);
   void unpin_resident_object(int tid);
 
+  // --- M2: Symmetric single-copy move primitives & deadlock-free full-duplex PhaseTransitionExecutor ---
+  // Move a resident/mapped device object back to host (`dst_tier` = pinned or pageable), syncing D2H before
+  // releasing device backing and marking the object host-valid. Refuses if StepExecutor::in_pass().
+  void move_device_to_host(int tid, HostTier dst_tier, cudaStream_t d2h_stream = nullptr,
+                           uint8_t* bounce_pinned = nullptr, size_t bounce_bytes = 0);
+
+  // Move a host-backed object into device residency (fixed VA when target_pool_offset == kNoPoolOffset, else shared
+  // phase pool). When `release_host` is true (single_copy policy), synchronizes H2D and immediately returns host
+  // granules back to host_pool_ / pageable_pool_. Refuses if StepExecutor::in_pass().
+  void move_host_to_device(int tid, bool release_host, cudaStream_t h2d_stream = nullptr,
+                           uint8_t* bounce_pinned = nullptr, size_t bounce_bytes = 0,
+                           size_t target_pool_offset = ObjectRecord::kNoPoolOffset);
+
+  struct SeesawD2hMove {
+    int tid = -1;
+    HostTier dst_tier = HostTier::pinned;
+  };
+  struct SeesawH2dMove {
+    int tid = -1;
+    bool release_host = true;
+    size_t pool_offset = ObjectRecord::kNoPoolOffset;
+  };
+  struct SeesawRetierMove {
+    int tid = -1;
+    HostTier dst_tier = HostTier::pinned;
+  };
+  struct SeesawTransitionSpec {
+    std::vector<int> q_shrink;
+    std::vector<SeesawD2hMove> q_d2h;
+    std::vector<SeesawH2dMove> q_h2d;
+    std::vector<SeesawRetierMove> q_retier;
+    size_t bounce_bytes_override = 0;  // 0 = reuse idle stage_buf_ or 64 MiB pinned bounce
+  };
+  struct SeesawTransitionStats {
+    size_t h2d_moves = 0;
+    size_t d2h_moves = 0;
+    size_t retier_moves = 0;
+    size_t bounce_breaks = 0;
+    uint64_t h2d_bytes = 0;
+    uint64_t d2h_bytes = 0;
+    double wall_ms = 0.0;
+  };
+  // Three-step deadlock-free phase transition executor:
+  //   1) Q_shrink (zero-copy discards),
+  //   2) full-duplex paired Q_d2h (d2h_stream_) + Q_h2d (h2d_stream_) with O(1) bounce deadlock breaker,
+  //   3) Q_retier (pinned->pageable first, then pageable->pinned).
+  SeesawTransitionStats execute_seesaw_transition(const SeesawTransitionSpec& spec);
+
+  cudaStream_t d2h_stream() const { return d2h_stream_; }
+
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
   // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
@@ -140,6 +190,9 @@ class PagedRuntime {
 
  private:
   void probe_vmm_cost();
+  void ensure_transition_streams();
+  uint8_t* acquire_transition_bounce(size_t want_bytes, size_t* out_bytes);
+  void release_transition_resources() noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
@@ -153,6 +206,10 @@ class PagedRuntime {
   ObjectTable table_;
   StepExecutor executor_;
   StepLists lists_;
+  cudaStream_t d2h_stream_ = nullptr;
+  cudaStream_t h2d_stream_ = nullptr;
+  uint8_t* transition_bounce_ = nullptr;
+  size_t transition_bounce_bytes_ = 0;
 
   uint32_t active_classes_mask_ = kAllObjectClasses;
   flyx_res_vmm_cost vmm_cost_{};

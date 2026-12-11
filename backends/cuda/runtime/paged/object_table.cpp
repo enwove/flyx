@@ -322,6 +322,7 @@ int ObjectTable::add_object(const ObjectDesc& desc) {
     rec.persistent = desc.persistent;
     rec.host_pageable = desc.host_pageable;
     rec.host_tier = desc.external_host ? (desc.host_pageable ? HostTier::pageable : HostTier::pinned) : HostTier::none;
+    rec.release_host_on_move = desc.release_host_on_move;
     rec.planned_host_pageable = desc.planned_host_pageable;
     rec.compute_target = desc.compute_target;
     rec.va_bytes = va_bytes;
@@ -436,6 +437,10 @@ void ObjectTable::set_host_pageable(int id, bool host_pageable) {
   auto& rec = get(id);
   rec.host_pageable = host_pageable;
   if (rec.external_host) rec.host_tier = host_pageable ? HostTier::pageable : HostTier::pinned;
+}
+
+void ObjectTable::set_release_host_on_move(int id, bool release_host_on_move) {
+  get(id).release_host_on_move = release_host_on_move;
 }
 
 void ObjectTable::set_planned_host_pageable(int id, int8_t planned_host_pageable) {
@@ -1199,6 +1204,77 @@ void ObjectTable::release_host_backing(int id, VmmStats* stats) {
   }
   rec.host_tier = HostTier::none;
   rec.host_valid.clear();
+}
+
+void ObjectTable::release_host_granule_range(int id, size_t offset, size_t bytes, VmmStats* stats) {
+  auto& rec = get(id);
+  if (bytes == 0 || rec.external_host) return;
+  check_range(rec, offset, bytes, "release_host_granule_range");
+  if (rec.tier_arena_ptr || rec.host_arena_ptr) {
+    // Arena-backed objects free as one slice when the entire logical object is released.
+    if (offset == 0 && bytes >= rec.logical_bytes) release_host_backing(id, stats);
+    return;
+  }
+  const size_t gran = device_pool_.granule();
+  if ((offset % gran) != 0) {
+    throw std::invalid_argument("paged ObjectTable::release_host_granule_range: offset must be granule-aligned");
+  }
+  const size_t first_g = offset / gran;
+  const size_t end_g = std::min((offset + bytes + gran - 1) / gran, rec.va_bytes / gran);
+  if (rec.host_tier == HostTier::pageable && rec.pageable_va && rec.pageable_committed_bytes > 0) {
+    size_t g = first_g;
+    while (g < end_g && g < rec.pageable_granules.size()) {
+      if (!rec.pageable_granules[g]) {
+        ++g;
+        continue;
+      }
+      const size_t run_start = g;
+      while (g < end_g && g < rec.pageable_granules.size() && rec.pageable_granules[g]) {
+        if (g < rec.pageable_ws_locked.size() && rec.pageable_ws_locked[g]) {
+          unlock_working_set_range(rec.pageable_va + g * gran, gran);
+          rec.pageable_ws_locked[g] = 0;
+        }
+        rec.pageable_granules[g] = 0;
+        ++g;
+      }
+      const size_t run_g = g - run_start;
+      pageable_pool_->decommit_range(rec.pageable_va, run_start * gran, run_g * gran);
+      rec.pageable_committed_bytes =
+          rec.pageable_committed_bytes >= run_g * gran ? (rec.pageable_committed_bytes - run_g * gran) : 0;
+    }
+    subtract_interval(rec.host_valid, offset, offset + bytes);
+    if (rec.pageable_committed_bytes == 0) rec.host_tier = HostTier::none;
+    return;
+  }
+  if (rec.host_va && rec.host_mapped_bytes > 0) {
+    const auto& api = vmm::driver();
+    size_t g = first_g;
+    while (g < end_g && g < rec.host_granules.size()) {
+      if (!rec.host_granules[g]) {
+        ++g;
+        continue;
+      }
+      const size_t run_start = g;
+      std::vector<uint64_t> ret;
+      while (g < end_g && g < rec.host_granules.size() && rec.host_granules[g]) {
+        ret.push_back(rec.host_granules[g]);
+        rec.host_granules[g] = 0;
+        ++g;
+      }
+      const size_t run_g = g - run_start;
+      const auto t0 = vmm::Clock::now();
+      vmm::check(api.unmap(rec.host_va + run_start * gran, run_g * gran), "unmapping pinned host granule range");
+      if (stats) {
+        stats->unmap_calls += 1;
+        stats->unmap_granules += run_g;
+        stats->unmap_ms += vmm::elapsed_ms(t0);
+      }
+      rec.host_mapped_bytes -= run_g * gran;
+      host_pool_.give_back(ret);
+    }
+    subtract_interval(rec.host_valid, offset, offset + bytes);
+    if (rec.host_mapped_bytes == 0) rec.host_tier = HostTier::none;
+  }
 }
 
 size_t ObjectTable::lock_pageable_working_set(size_t lock_budget, WorkingSetFloorResult* out_floor) {

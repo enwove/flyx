@@ -1771,6 +1771,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   bool any_copy = false;
   bool any_ptr_changed = false;
   size_t resident_copied_bytes = 0;
+  std::vector<int> release_host_after_copy;
   const auto pop_t0 = std::chrono::steady_clock::now();
 
   if (!st.from_test && !lists.steps.empty()) {
@@ -1866,6 +1867,11 @@ void bind_paged_weights(flyx_bmodel* m) {
       st.resident_populated[tid] = n;
       any_copy = true;
       resident_copied_bytes += n;
+    }
+    // Single-copy ownership (M2/M3): once this resident object is populated on GPU, release its host backing
+    // right after st.copy_stream synchronizes (returning host granules to host_pool_ / pageable_pool_).
+    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host) {
+      release_host_after_copy.push_back(tid);
     }
     return true;
   };
@@ -2061,6 +2067,42 @@ void bind_paged_weights(flyx_bmodel* m) {
   if (any_copy) {
     CK(cudaStreamSynchronize(st.copy_stream));
     st.copy_ring.clear_pending();
+  }
+  if (!release_host_after_copy.empty()) {
+    std::unordered_set<int> released_set(release_host_after_copy.begin(), release_host_after_copy.end());
+    for (int tid : released_set) {
+      tbl.release_host_backing(tid);
+    }
+    // Refresh cached host_ptr / dev_hosts on any expert layer whose resident experts released host backing.
+    bool any_dev_hosts_updated = false;
+    for (auto& el : st.expert_layers) {
+      bool layer_touched = false;
+      for (auto& ge : el.groups) {
+        if (released_set.count(ge.tid) != 0) {
+          ge.host_ptr = tbl.get(ge.tid).host_ptr();
+          ge.gpu_accessible = tbl.get(ge.tid).is_host_gpu_accessible();
+          layer_touched = true;
+        }
+      }
+      if (layer_touched && el.dev_hosts) {
+        std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
+        for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
+        CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
+                           cudaMemcpyHostToDevice, st.copy_stream));
+        any_dev_hosts_updated = true;
+      }
+    }
+    if (any_dev_hosts_updated) CK(cudaStreamSynchronize(st.copy_stream));
+    if (st.hybrid_pool) {
+      st.hybrid_pool->quiesce();
+      sync_hybrid_planes_quiesced(st, tbl);
+      st.hybrid_pool->resume();
+    }
+    m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
+  }
+  // Always keep m->pinned_weight_bytes in sync with ObjectTable (e.g. after single-copy D2H retirements in load_plan).
+  if (!st.from_test) {
+    m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   }
   if (rt.plan_phase() == 1u) {
     std::vector<uint8_t*> cur_dense_sig;

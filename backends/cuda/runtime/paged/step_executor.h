@@ -161,6 +161,12 @@ class StepExecutor {
   void reset_stats() { stats_.reset(); }
   size_t stage_ring_bytes() const { return stage_buf_bytes_; }
   bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
+  uint8_t* borrow_stage_buf_if_idle(size_t* out_bytes) const {
+    if (out_bytes) *out_bytes = 0;
+    if (in_pass() || stage_busy() || !stage_buf_ || stage_buf_bytes_ == 0) return nullptr;
+    if (out_bytes) *out_bytes = stage_buf_bytes_;
+    return stage_buf_;
+  }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
   using StageBytesCallback = std::function<void(int64_t)>;
