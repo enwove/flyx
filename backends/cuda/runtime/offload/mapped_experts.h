@@ -195,6 +195,8 @@ public:
   void measure_reads(flyx_bmodel* model);
   double measured_read_ms_per_byte() const { return read_ms_per_byte_; }
   double measured_host_bytes() const { return measured_host_bytes_; }
+  double r1_gather_overhead() const { return r1_gather_overhead_; }
+  double r1_gather_save_per_cold() const { return r1_gather_save_per_cold_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
   void wait_for_adapt(bool report_move = false);
@@ -212,6 +214,7 @@ public:
     size_t dn_data_off = 0, dn_scales_off = 0, dn_rs_off = 0;
     size_t group_bytes = 0;
     bool has_rs = false;
+    bool biased = false;
     bool gather_r1 = false;
     bool gather_multi = false;
   };
@@ -238,6 +241,7 @@ public:
   int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
   int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
                         uint64_t* per_expert, int32_t n_per_expert) const;
+  std::vector<double> layer_prior_scores(const MappedExpertPair& layer) const;
 
 private:
   struct Plane {

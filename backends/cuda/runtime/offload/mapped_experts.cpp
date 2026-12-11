@@ -3614,6 +3614,32 @@ void ExpertAddressSpace::report(FILE* out) const {
                  static_cast<unsigned long long>(slots_));
 }
 
+std::vector<double> ExpertAddressSpace::layer_prior_scores(const MappedExpertPair& layer) const {
+  std::lock_guard lock(mutex_);
+  const auto it = histograms_.find(layer.weights);
+  if (it == histograms_.end()) return {};
+  const Histogram& h = it->second;
+  const size_t E = h.order.scores.size();
+  if (E == 0) return {};
+  std::vector<double> out(E, 0.0);
+  double sum = 0.0;
+  for (size_t i = 0; i < E; ++i) {
+    const double v = double(h.order.scores[i]);
+    out[i] = v;
+    sum += v;
+  }
+  if (!(sum > 0.0) && h.prior.size() == E) {
+    for (size_t i = 0; i < E; ++i) {
+      const double v = double(h.prior[i]);
+      out[i] = v;
+      sum += v;
+    }
+  }
+  if (!(sum > 0.0)) return {};
+  for (double& v : out) v /= sum;
+  return out;
+}
+
 ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(const MappedExpertPair& pair,
                                                                               int group_experts) const {
   if (pair.separate) throw std::logic_error("paged expert_group: separate gate and up matrices are not supported yet");
@@ -3632,6 +3658,7 @@ ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(co
   lo.dn_data_stride = pair.down.payload / n_exp;
   lo.dn_scales_stride = pair.down.scales / n_exp;
   lo.has_rs = (pair.gate.mat.rs != nullptr || pair.down.mat.rs != nullptr);
+  lo.biased = pair.biased;
   lo.gather_r1 = pair.gather_for(1);
   lo.gather_multi = pair.gather_for(2);
 

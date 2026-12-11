@@ -934,14 +934,17 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     CHECK(contains(l0.host_expert_ids, 1));
     CHECK(!contains(l0.resident_expert_ids, 0));
 
-    // Fixed host-tier lock: if L0 expert 0 is pageable in RAM, solver MUST keep it resident on GPU (never host_read).
-    PlanRequest req_locked = req;
-    req_locked.state.host_tiers_fixed = true;
-    req_locked.state.fixed_host_pageable_keys.insert(
+    // M1-M3 symmetric 3-tier pools (P0): an expert previously backed by pageable RAM is NOT welded into VRAM;
+    // dead-cold L0 expert 0 still yields VRAM to super-hot coda expert 5 and re-tiers cleanly to host_read.
+    PlanRequest req_rebalance = req;
+    req_rebalance.state.host_tiers_fixed = true;
+    req_rebalance.state.fixed_host_pageable_keys.insert(
         default_object_key(ObjectKind::expert_group, {OwnerKind::layer, 0}, 0));
-    const UnifiedPlan p_locked = planner.solve_steady_layout(req_locked, 128);
-    CHECK(p_locked.ok);
-    CHECK(contains(p_locked.layers[1].resident_expert_ids, 0));
+    const UnifiedPlan p_rebalance = planner.solve_steady_layout(req_rebalance, 128);
+    CHECK(p_rebalance.ok);
+    CHECK(!contains(p_rebalance.layers[1].resident_expert_ids, 0));
+    CHECK(contains(p_rebalance.layers[1].host_expert_ids, 0));
+    CHECK(contains(p_rebalance.layers[5].resident_expert_ids, 5));
 
     // Online prompt shift: prompt routes heavily to L2 expert 3 -> bumps heat version and promotes expert 3 to VRAM.
     const std::vector<uint64_t> l2_prompt = {10, 10, 10, 20000, 10, 10, 10, 10};

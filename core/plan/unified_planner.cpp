@@ -623,20 +623,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         all_experts.insert(all_experts.end(), vec.begin(), vec.end());
       if (!try_promote_batch(all_experts) && !all_experts.empty()) {
         all_weights_resident = false;
-        // When live HostSlabs are already fixed (post-load), experts backed by pageable host slabs cannot become
-        // GPU host_read without B2 re-tiering; keep them resident first so post-prompt hotness swaps operate freely
-        // across all pinned-backed experts with 0 VMM and 0 host re-tier allocations.
-        std::vector<int> locked_pageable_experts;
-        std::vector<int> swappable_experts;
-        swappable_experts.reserve(all_experts.size());
-        for (int id : all_experts) {
-          const ResourceObject& o = m.objects[size_t(id)];
-          if (req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0) {
-            locked_pageable_experts.push_back(id);
-          } else {
-            swappable_experts.push_back(id);
-          }
-        }
+        // M1-M3 symmetric 3-tier pools (VRAM <-> Pinned <-> Pageable) allow every expert to compete freely on
+        // visits * heat_share / bytes; no legacy host-tier lock welds stale experts into VRAM.
         struct RankedExpertGroup {
           int obj_id = -1;
           int phys_layer = -1;
@@ -739,12 +727,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           }
         };
 
-        if (!locked_pageable_experts.empty()) {
-          if (!try_promote_batch(locked_pageable_experts)) {
-            promote_ranked(rank_ids(locked_pageable_experts));
-          }
-        }
-        promote_ranked(rank_ids(swappable_experts));
+        promote_ranked(rank_ids(all_experts));
       }
 
       for (int id : embed_ids) {
