@@ -96,19 +96,26 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
   }
   const uint64_t proj_b = a256(r * proj * sizeof(float));
   const uint64_t act_b = a256(r * q_dim * sizeof(float));
-  const uint64_t shared_proj_b = std::max(proj_b + act_b, ctrl_total_b);
+  const uint64_t sk_b = a256(r * nh * sizeof(float));
+  const uint64_t kc_b = a256(r * 2 * kv_dim * sizeof(float));
+  const uint64_t kd_b = global ? a256(r * 2 * u(l.n_kv) * u(l.conv) * sizeof(float)) : 0;
+  const uint64_t lm_dead_b = 3 * r * H * sizeof(float);
+  const bool reuse_lm_dead = looped && (act_b + sk_b + kc_b + kd_b <= lm_dead_b);
+  const uint64_t shared_proj_b = std::max(reuse_lm_dead ? proj_b : (proj_b + act_b), ctrl_total_b);
+  const uint64_t ai_b = a256(r * nq * H * sizeof(float));
+  const uint64_t post_qkv_b =
+      a256(op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill)) +
+      a256(op_sizing::flash_state_bytes(rows, l.n_heads, l.head_dim)) + a256(r * nh * u(l.d_rel) * sizeof(float));
   std::vector<WorkspaceItem> attn_items = {
       {"projections and output rows (or loop control)", shared_proj_b},
       {"queries", a256(r * q_buf_dim * sizeof(float))},
-      {"split-K partials",
-       a256(op_sizing::rel_attention_partial_bytes(rows, l.n_heads, l.head_dim, l.d_rel, prefill))},
-      {"softmax state", a256(op_sizing::flash_state_bytes(rows, l.n_heads, l.head_dim))},
-      {"mixed inputs", a256(r * nq * H * sizeof(float))},
-      {"relative inputs", a256(r * nh * u(l.d_rel) * sizeof(float))},
-      {"sinks", a256(r * nh * sizeof(float))},
-      {"K/V shortconv inputs", a256(r * 2 * kv_dim * sizeof(float))},
+      {"mixed inputs (or post-QKV attention scratch)", std::max(ai_b, post_qkv_b)},
   };
-  if (global) attn_items.push_back({"dynamic shortconv taps", a256(r * 2 * u(l.n_kv) * u(l.conv) * sizeof(float))});
+  if (!reuse_lm_dead) {
+    attn_items.push_back({"sinks", sk_b});
+    attn_items.push_back({"K/V shortconv inputs", kc_b});
+    if (global) attn_items.push_back({"dynamic shortconv taps", kd_b});
+  }
   if (looped && include_compact_loop_msg_scratch) {
     // Attention mixes 4 loop messages (layers.cpp:1948), consumes [0..2] inside Attention, and outputs [3] to MoE.
     attn_items.push_back({"attention loop messages (q,k,v)", a256(3 * r * H * sizeof(float))});
@@ -136,15 +143,18 @@ std::vector<WorkspaceOp> attention_workspace_ops(const PhysicalLayerSpec& l, int
 WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_rank, int rows, bool prefill,
                              bool per_layer_dtype, bool model_has_q8_experts, bool model_has_q8_gemm,
                              int model_k_max = 0, int model_lora_floats = 0, int model_lora_part_floats = 0,
-                             bool model_has_moe_lora = false) {
+                             bool model_has_moe_lora = false, bool leaf_mode = false) {
   const uint64_t r = u(rows), H = u(hidden);
+  const bool is_mxfp4 = (l.expert_dtype == FLYX_DT_GGML_MXFP4);
+  const int mr = (prefill && !is_mxfp4 && rows > op_sizing::kMoePrefillSliceRows) ? op_sizing::kMoePrefillSliceRows : rows;
+  const uint64_t mru = u(mr);
   const uint64_t top_k = u(l.top_k), inter = u(l.inter);
   const bool looped = loop_rank > 0;
   const uint64_t moe_k_max = looped ? std::max<uint64_t>(2 * H, u(model_k_max)) : H;
   const uint64_t moe_scratch =
       op_sizing::gemm_scratch_bytes(rows, int(moe_k_max), l.has_q8_dense || model_has_q8_gemm);
   const uint64_t moe_stage =
-      op_sizing::moe_stage_bytes(rows, hidden, l.top_k, l.inter, prefill, l.expert_dtype,
+      op_sizing::moe_stage_bytes(mr, hidden, l.top_k, l.inter, prefill, l.expert_dtype,
                                  !per_layer_dtype && model_has_q8_experts);
   const auto a256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
   uint64_t ctrl_total_b = 0;
@@ -153,19 +163,26 @@ WorkspaceOp moe_workspace_op(const PhysicalLayerSpec& l, int hidden, int loop_ra
     ctrl_total_b = ctrl_half + ctrl_half + a256(r * u(loop_rank) * sizeof(float)) +
                    a256(op_sizing::loop_control_gate_scratch_bytes(rows, loop_rank));
   }
-  const uint64_t gu_b = a256(r * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float));
+  const uint64_t gu_b = a256(mru * top_k * std::max<uint64_t>(2 * inter, H) * sizeof(float));
+  const uint64_t act_b = a256(mru * top_k * inter * sizeof(float));
+  const uint64_t pt_b = op_sizing::moe_pairs_and_tasks_bytes(mr, l.top_k);
+  const uint64_t stage_b = a256(moe_stage);
+  const uint64_t moe_exec_b = gu_b + act_b + pt_b + stage_b;
+  const uint64_t ai_b = a256(r * H * sizeof(float));
+  const uint64_t hp_b = a256(r * H * sizeof(float));
+  const uint64_t rproj_b = a256(r * u(l.n_experts) * sizeof(float));
+  const bool reuse_lm_dead = !leaf_mode && looped && (ai_b + hp_b + rproj_b <= 3 * r * H * sizeof(float));
   std::vector<WorkspaceItem> moe_items = {
-      {"router logits", a256(r * u(l.n_experts) * sizeof(float))},
       {"expert ids", a256(r * top_k * sizeof(int32_t))},
       {"expert weights", a256(r * top_k * sizeof(float))},
-      {"gate|up rows per pair (down or loop control aliases them)", std::max(gu_b, ctrl_total_b)},
-      {"activated rows per pair", a256(r * top_k * inter * sizeof(float))},
-      {"pairs and tasks", op_sizing::moe_pairs_and_tasks_bytes(rows, l.top_k)},
-      {"staged expert inputs", a256(moe_stage)},
-      {"mixed input", a256(r * H * sizeof(float))},
-      {"normed input", a256(r * H * sizeof(float))},
+      {"MoE execution buffers (or loop control)", std::max(moe_exec_b, ctrl_total_b)},
       {"GEMM staging", moe_scratch},
   };
+  if (!reuse_lm_dead) {
+    moe_items.push_back({"router logits", rproj_b});
+    moe_items.push_back({"mixed input", ai_b});
+    moe_items.push_back({"normed input", hp_b});
+  }
   if (model_has_moe_lora) moe_items.push_back({"expert adapter ids", a256(r * top_k * sizeof(int32_t))});
   if (model_lora_floats > 0) {
     moe_items.push_back({"adapter projections", a256(r * u(model_lora_floats) * sizeof(float))});
@@ -647,12 +664,12 @@ GeneratedManifest generate_manifest(const ModuleNode& tree, const ManifestReques
                                    model_lora_floats, model_lora_part_floats);
   };
 
-  hooks.ffn_workspace_ops = [&](const common::UnfoldedVisit& uv, int rows, bool prefill, bool,
+  hooks.ffn_workspace_ops = [&](const common::UnfoldedVisit& uv, int rows, bool prefill, bool leaf_mode,
                                 const ManifestGenOptions& go) -> std::vector<WorkspaceOp> {
     const PhysicalLayerSpec& ps = phys_specs.at(uv.physical_layer);
     return {moe_workspace_op(ps, H, uv.active_loop_rank, rows, prefill, go.per_layer_moe_stage_dtype,
                              model_has_q8_experts, model_has_q8_gemm, model_k_max, model_lora_floats,
-                             model_lora_part_floats, model_has_moe_lora)};
+                             model_lora_part_floats, model_has_moe_lora, leaf_mode)};
   };
 
   hooks.mode_a_carry_bytes = [H](const common::UnfoldedVisit& uv, int rows, bool) -> uint64_t {

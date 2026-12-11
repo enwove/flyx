@@ -3582,63 +3582,78 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     } else if (use_grouped_nvfp4) {
       // Single-launch grouped NVFP4 prefill across all E experts (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA;
       // bit-identical to unified moe_gate_up/down, eliminating the 32-launch / 32-group_tasks per-group loop).
-      const int grouped = moe_bank_gate_up_grouped_nvfp4(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act,
-                                                         fused, fused ? rv.b.moe_act : rv.b.moe_gu,
-                                                         fused ? I : 2 * I, msc, L);
-      if (!fused)
-        moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
-                     moe_situ_exact(L, R, f.gate_up));
-      moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
-                                  moe_sum_adds(f), msc, L, grouped);
+      const int slice_cap = (!ps.round && msc && msc->group_rows > 0 && R > msc->group_rows) ? msc->group_rows : R;
+      for (int r0 = 0; r0 < R; r0 += slice_cap) {
+        const int rc = std::min(slice_cap, R - r0);
+        const float* in_s = moe_in + size_t(r0) * H;
+        const int* idx_s = rv.b.moe_idx + size_t(r0) * K;
+        const float* w_s = rv.b.moe_w + size_t(r0) * K;
+        float* out_s = down_out + size_t(r0) * H;
+        const int grouped = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
+                                                           fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc,
+                                                           L);
+        if (!fused)
+          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
+                       moe_situ_exact(L, R, f.gate_up));
+        moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
+                                    msc, L, grouped);
+      }
     } else {
       // Mixed-dtype layers (e.g. GGML IQ2/IQ3 gate_up + NVFP4 MMA down in UD-IQ3_XXS) or non-NVFP4 prefill:
       // dispatch each projection via its single-launch grouped kernel whenever eligible (preserving compact CUDA
       // round graphs), falling back to the per-group loop only for projections without a grouped kernel.
-      int grouped_blocks = 0;
-      if (gu_dp4a) {
-        const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
-                            (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
-        moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
-                                 fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, round_q8 || pre_q8,
-                                 nullptr, BankRange{});
-      } else if (gu_nvfp4) {
-        moe_bank_gate_up_grouped_nvfp4(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
-                                       fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
-      } else if (gu_blocks) {
-        grouped_blocks =
-            moe_bank_gate_up(moe_in, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.act, fused,
-                             fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr,
-                             BankRange{}, nullptr, nullptr, &gt_gu);
-      } else {
-        MoeStaged gu_staged = MoeStaged::none;
-        for (const auto& g : f.paged_groups) {
-          const BankRange bank{g.first_expert, g.count, &gu_staged};
-          moe_bank_gate_up(moe_in, H, g.gate_up, rv.b.moe_idx, R, K, I, H, f.act, fused,
-                           fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr,
-                           bank);
+      const int slice_cap = (!ps.round && msc && msc->group_rows > 0 && R > msc->group_rows) ? msc->group_rows : R;
+      for (int r0 = 0; r0 < R; r0 += slice_cap) {
+        const int rc = std::min(slice_cap, R - r0);
+        const float* in_s = moe_in + size_t(r0) * H;
+        const int* idx_s = rv.b.moe_idx + size_t(r0) * K;
+        const float* w_s = rv.b.moe_w + size_t(r0) * K;
+        float* out_s = down_out + size_t(r0) * H;
+        int grouped_blocks = 0;
+        if (gu_dp4a) {
+          const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
+                              (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, rc, K, H, msc, L);
+          moe_bank_gate_up_grouped(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
+                                   fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, round_q8 || pre_q8,
+                                   nullptr, BankRange{});
+        } else if (gu_nvfp4) {
+          moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
+                                         fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
+        } else if (gu_blocks) {
+          grouped_blocks =
+              moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
+                               fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr, BankRange{}, nullptr, nullptr,
+                               &gt_gu);
+        } else {
+          MoeStaged gu_staged = MoeStaged::none;
+          for (const auto& g : f.paged_groups) {
+            const BankRange bank{g.first_expert, g.count, &gu_staged};
+            moe_bank_gate_up(in_s, H, g.gate_up, idx_s, rc, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
+                             fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr, bank);
+          }
         }
-      }
-      if (!fused)
-        moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
-                     moe_situ_exact(L, R, f.gate_up));
-      if (dn_dp4a) {
-        moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
-                              moe_sum_adds(f), msc, L, nullptr, /*grouped=*/0, {BankRange{}, false}, false);
-      } else if (dn_nvfp4) {
-        moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
-                                    moe_sum_adds(f), msc, L, /*grouped=*/0);
-      } else if (dn_blocks) {
-        moe_bank_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, moe_sum_adds(f), msc,
-                      L, nullptr, gu_blocks ? grouped_blocks : 0, {BankRange{}, /*defer_reduce=*/false}, nullptr,
-                      /*q8_ready=*/false, &gt_dn);
-      } else {
-        MoeStaged dn_staged = MoeStaged::none;
-        for (const auto& g : f.paged_groups) {
-          const BankRange bank{g.first_expert, g.count, &dn_staged};
-          moe_bank_down(rv.b.moe_act, I, g.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, /*accumulate=*/false,
-                        msc, L, nullptr, 0, {bank, /*defer_reduce=*/true});
+        if (!fused)
+          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
+                       moe_situ_exact(L, R, f.gate_up));
+        if (dn_dp4a) {
+          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc,
+                                L, nullptr, /*grouped=*/0, {BankRange{}, false}, false);
+        } else if (dn_nvfp4) {
+          moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
+                                      msc, L, /*grouped=*/0);
+        } else if (dn_blocks) {
+          moe_bank_down(rv.b.moe_act, I, f.down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, nullptr,
+                        gu_blocks ? grouped_blocks : 0, {BankRange{}, /*defer_reduce=*/false}, nullptr,
+                        /*q8_ready=*/false, &gt_dn);
+        } else {
+          MoeStaged dn_staged = MoeStaged::none;
+          for (const auto& g : f.paged_groups) {
+            const BankRange bank{g.first_expert, g.count, &dn_staged};
+            moe_bank_down(rv.b.moe_act, I, g.down, idx_s, w_s, rc, K, H, I, out_s, H, /*accumulate=*/false, msc, L,
+                          nullptr, 0, {bank, /*defer_reduce=*/true});
+          }
+          moe_sum_slots(msc->down_buf, w_s, rc, K, H, out_s, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
         }
-        moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
       }
     }
   } else {
@@ -3767,6 +3782,28 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         adapt_gate_up();
         moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, R * K, st, exact_situ);
       }
+    } else if (!ps.round && !f.lora && !f.separate_gate_up && !hybrid && !gather && msc && msc->group_rows > 0 &&
+               R > msc->group_rows) {
+      const auto& down = projection(f.down, 2);
+      for (int r0 = 0; r0 < R; r0 += msc->group_rows) {
+        const int rc = std::min(msc->group_rows, R - r0);
+        const float* in_s = moe_in + size_t(r0) * H;
+        const int* idx_s = ids + size_t(r0) * K;
+        const float* w_s = rv.b.moe_w + size_t(r0) * K;
+        float* out_s = down_out + size_t(r0) * H;
+        int sl_grouped = 0;
+        if (fused) {
+          sl_grouped = moe_gate_up(in_s, H, gate, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in,
+                                   act_bf16, act8);
+        } else {
+          sl_grouped = moe_gate_up(in_s, H, gate, idx_s, rc, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
+          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
+                       moe_situ_exact(L, R, f.gate_up));
+        }
+        moe_down(rv.b.moe_act, I, down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, act_bf16,
+                 sl_grouped, f.down_b, act8, NextNorm{}, down_q8_ready);
+      }
+      return;
     } else if (fused) {
       grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in, act_bf16,
                             act8);

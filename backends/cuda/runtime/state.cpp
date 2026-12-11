@@ -14,6 +14,7 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
 #include "ops/sampling/sampling.h"
@@ -832,8 +833,12 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
 
   if (kind == WorkspaceOpKind::rel_attn) {
     // 1. Fixed carry prefix shared between RelAttn and Moe inside the same layer visit.
+    //    Only loop_msg[3] ([3*R*H .. 4*R*H)) survives into Moe; loop_msg[0..2] ([0 .. 3*R*H)) is dead once
+    //    loop_control finishes (before Q/K/V projections and attention run), so post-loop-control buffers
+    //    (act, sink, kv_conv, kv_dyn) alias safely into [0 .. 3*R*H) whenever they fit.
+    float* lm_ptr = nullptr;
     if (has_loop && n.max_loop_rank > 0) {
-      float* lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
+      lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
       if (b) b->loop_msg = lm_ptr;
     }
     // 2. GEMM scratch at a fixed offset right after carry (keeps tile counters at one address across rel_attn and moe).
@@ -842,6 +847,10 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
     // 3. Projections + attention output overlaid with loop-control scratch (loop control runs strictly before proj/act).
     const size_t proj_f = align_f(size_t(R) * size_t(n.proj));
     const size_t act_f = align_f(size_t(R) * size_t(n.act));
+    const size_t sk_f = align_f(size_t(R) * size_t(n.sink));
+    const size_t kc_f = align_f(size_t(R) * 2 * size_t(n.kv_dim));
+    const size_t kd_f = (is_global && n.kv_dyn > 0) ? align_f(size_t(R) * 2 * size_t(n.kv_dyn)) : 0;
+    const bool reuse_lm_dead = (lm_ptr != nullptr) && (act_f + sk_f + kc_f + kd_f <= size_t(3) * size_t(R) * size_t(H));
     const size_t ctrl_cat_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * 2 * size_t(H)) : 0;
     const size_t ctrl_gf_f = ctrl_cat_f;
     const size_t ctrl_gate_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * size_t(n.max_loop_rank)) : 0;
@@ -850,11 +859,11 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
             ? align_f(size_t(kLoopGates) * size_t(std::min(R, FLYX_MAX_ROWS)) * loop_row_floats(n.max_loop_rank))
             : 0;
     const size_t ctrl_total_f = ctrl_cat_f + ctrl_gf_f + ctrl_gate_f + ctrl_sc_f;
-    float* r1 = f(std::max(proj_f + act_f, ctrl_total_f));
+    float* r1 = f(std::max(reuse_lm_dead ? proj_f : (proj_f + act_f), ctrl_total_f));
     if (b) {
       b->proj = r1;
       b->post_raw = r1;  // post_raw is written by w_o strictly after rel_attention finishes with proj
-      b->act = r1 + proj_f;
+      b->act = reuse_lm_dead ? lm_ptr : (r1 + proj_f);
       if (ctrl_total_f > 0) {
         b->ctrl_cat = r1;
         b->ctrl_gf = r1 + ctrl_cat_f;
@@ -862,31 +871,37 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
         b->ctrl_scratch = b->ctrl_gate + ctrl_gate_f;
       }
     }
-    // 4. Queries (aliased with h, as Slot B), split-K partials (flash <= 16 rows), softmax state.
-    const size_t part = prefill_part_floats(m, R, enclosing_rows);
+    // 4. Queries (aliased with h, as Slot B).
     const size_t q_off = align_f(std::max(size_t(R) * size_t(n.q), size_t(R) * size_t(H)));
-    const size_t part_span = align_f(part);
-    const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
-    const size_t state_f = size_t(R) * size_t(n.attn_state);
-    float* qb = f(q_off + part_span + std::max(split_st, state_f));
+    float* qb = f(q_off);
     if (b) {
       b->h = qb;
       b->qbuf = qb;
-      b->part = qb + q_off;
-      b->part_cap_floats = part;
-      if (n.attn_state > 0) b->attn_state = b->part + part_span;
-      if (n.split_state > 0) b->split_state = b->part + part_span;
     }
-    // 5. Mixed inputs (3 slices for global or looped layers; 1 slice for unlooped sliding layers).
+    // 5. Mixed inputs (3 slices for global or looped; 1 for unlooped sliding) overlaid with post-QKV attention
+    //    scratch (part, attn_state/split_state, rel_q): attn_in is dead once Q/K/V projections finish, strictly
+    //    before rel_attn_prep writes rel_q or rel_attention touches part / attn_state / split_state.
     const size_t nq = (is_global || has_loop) ? 3 : 1;
-    float* ai = f(nq * size_t(R) * size_t(H));
-    float* rq = f(size_t(R) * size_t(n.rel_q));
-    float* sk = f(size_t(R) * size_t(n.sink));
-    float* kc = f(size_t(R) * 2 * size_t(n.kv_dim));
-    float* kd = (is_global && n.kv_dyn > 0) ? f(size_t(R) * 2 * size_t(n.kv_dyn)) : nullptr;
+    const size_t ai_f = align_f(nq * size_t(R) * size_t(H));
+    const size_t part = prefill_part_floats(m, R, enclosing_rows);
+    const size_t part_span = align_f(part);
+    const size_t split_st = 2 * size_t(std::min(R, FLYX_MAX_ROWS)) * size_t(n.split_state);
+    const size_t state_f = size_t(R) * size_t(n.attn_state);
+    const size_t state_span = align_f(std::max(split_st, state_f));
+    const size_t rq_f = align_f(size_t(R) * size_t(n.rel_q));
+    float* ai_union = f(std::max(ai_f, part_span + state_span + rq_f));
+    float* sk = reuse_lm_dead ? (lm_ptr + act_f) : f(size_t(R) * size_t(n.sink));
+    float* kc = reuse_lm_dead ? (lm_ptr + act_f + sk_f) : f(size_t(R) * 2 * size_t(n.kv_dim));
+    float* kd = (is_global && n.kv_dyn > 0)
+                    ? (reuse_lm_dead ? (lm_ptr + act_f + sk_f + kc_f) : f(size_t(R) * 2 * size_t(n.kv_dyn)))
+                    : nullptr;
     if (b) {
-      b->attn_in = ai;
-      b->rel_q = rq;
+      b->attn_in = ai_union;
+      b->part = ai_union;
+      b->part_cap_floats = part;
+      if (n.attn_state > 0) b->attn_state = ai_union + part_span;
+      if (n.split_state > 0) b->split_state = ai_union + part_span;
+      b->rel_q = ai_union + part_span + state_span;
       b->sink = sk;
       b->kv_conv = kc;
       b->kv_dyn = kd;
@@ -903,17 +918,24 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
   }
 
   if (kind == WorkspaceOpKind::moe) {
-    // 1. Same carry prefix as rel_attn so loop_msg stays at identical address across the layer visit.
+    // 1. Same carry prefix as rel_attn so loop_msg[3] stays at identical address across the layer visit.
+    //    MoE reads only loop_msg[3] ([3*R*H .. 4*R*H)), so [0 .. 3*R*H) is free for ai, hp, and router logits.
+    float* lm_ptr = nullptr;
     if (has_loop && n.max_loop_rank > 0) {
-      float* lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
+      lm_ptr = f(size_t(4) * size_t(R) * size_t(H));
       if (b) b->loop_msg = lm_ptr;
     }
     // 2. GEMM scratch at the exact same offset after carry.
     const int op_k = has_loop ? std::max(2 * H, n.k_max) : H;
     carve_scratch_k(R, op_k);
-    // 3. MoE gate|up (aliased with down_buf and loop-control scratch).
+    // 3. MoE execution buffers (gu, act, pairs/tasks, staged inputs) overlaid with loop-control scratch:
+    //    loop_control finishes strictly before routing & MoE dispatch. Very wide prefills (> kMoePrefillSliceRows)
+    //    slice MoE into kMoePrefillSliceRows chunks to bound workspace while keeping 16K single-slice (1x HBM reads).
+    const int mr = (!m->need.moe_mxfp4 && R > flyx::interfaces::op_sizing::kMoePrefillSliceRows)
+                       ? flyx::interfaces::op_sizing::kMoePrefillSliceRows
+                       : R;
     const size_t gu_or_down = std::max(size_t(2) * size_t(n.moe_inter), size_t(H));
-    const size_t gu_floats = size_t(R) * size_t(n.moe_topk) * gu_or_down;
+    const size_t gu_floats = size_t(mr) * size_t(n.moe_topk) * gu_or_down;
     const size_t ctrl_cat_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * 2 * size_t(H)) : 0;
     const size_t ctrl_gf_f = ctrl_cat_f;
     const size_t ctrl_gate_f = has_loop && n.max_loop_rank > 0 ? align_f(size_t(R) * size_t(n.max_loop_rank)) : 0;
@@ -922,21 +944,34 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
             ? align_f(size_t(kLoopGates) * size_t(std::min(R, FLYX_MAX_ROWS)) * loop_row_floats(n.max_loop_rank))
             : 0;
     const size_t ctrl_total_f = ctrl_cat_f + ctrl_gf_f + ctrl_gate_f + ctrl_sc_f;
-    float* gu = f(std::max(gu_floats, ctrl_total_f));
-    float* act = f(size_t(R) * size_t(n.moe_topk) * size_t(n.moe_inter));
+    const size_t gu_bytes = align256(gu_floats * sizeof(float));
+    const size_t act_bytes = align256(size_t(mr) * size_t(n.moe_topk) * size_t(n.moe_inter) * sizeof(float));
+    const size_t pairs_bytes = align256(size_t(mr) * size_t(n.moe_topk) * sizeof(int));
+    const size_t tasks_bytes = align256(
+        size_t(moe_task_room(m->opt.kernels.tuning, mr * n.moe_topk, n.moe_experts, mr)) * sizeof(MoeTask));
+    const size_t ntasks_bytes = align256(kMoeTaskClasses * sizeof(int));
+    const MoeStage stage = moe_stage_size(m, mr, true);
+    const size_t stage_bytes = align256(stage.bytes);
+    const size_t moe_exec_bytes = gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes + stage_bytes;
+    const size_t ctrl_total_bytes = align256(ctrl_total_f * sizeof(float));
+    auto* moe_union = static_cast<uint8_t*>(take(std::max(moe_exec_bytes, ctrl_total_bytes)));
+    float* gu = reinterpret_cast<float*>(moe_union);
+    float* act = reinterpret_cast<float*>(moe_union + gu_bytes);
+    int* mpairs = reinterpret_cast<int*>(moe_union + gu_bytes + act_bytes);
+    MoeTask* mtasks = reinterpret_cast<MoeTask*>(moe_union + gu_bytes + act_bytes + pairs_bytes);
+    int* mntasks = reinterpret_cast<int*>(moe_union + gu_bytes + act_bytes + pairs_bytes + tasks_bytes);
+    uint8_t* stage_base = moe_union + gu_bytes + act_bytes + pairs_bytes + tasks_bytes + ntasks_bytes;
     const int E = moe_experts > 0 ? moe_experts : n.moe_experts;
-    float* rproj = f(size_t(R) * size_t(E));
+    const size_t ai_f = align_f(size_t(R) * size_t(H));
+    const size_t hp_f = align_f(size_t(R) * size_t(H));
+    const size_t rproj_f = align_f(size_t(R) * size_t(E));
+    const bool reuse_lm_dead = (lm_ptr != nullptr) && (ai_f + hp_f + rproj_f <= size_t(3) * size_t(R) * size_t(H));
+    float* rproj = reuse_lm_dead ? (lm_ptr + ai_f + hp_f) : f(size_t(R) * size_t(E));
     int* midx = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
     int* lids = n.lora_moe ? static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int))) : nullptr;
     float* mw = f(size_t(R) * size_t(n.moe_topk));
-    int* mpairs = static_cast<int*>(take(size_t(R) * size_t(n.moe_topk) * sizeof(int)));
-    MoeTask* mtasks = static_cast<MoeTask*>(
-        take(size_t(moe_task_room(m->opt.kernels.tuning, R * n.moe_topk, n.moe_experts, R)) * sizeof(MoeTask)));
-    int* mntasks = static_cast<int*>(take(kMoeTaskClasses * sizeof(int)));
-    const MoeStage stage = moe_stage_size(m, R, true);
-    auto* stage_base = static_cast<uint8_t*>(take(stage.bytes));
-    float* ai = f(size_t(R) * size_t(H));
-    float* hp = f(size_t(R) * size_t(H));
+    float* ai = reuse_lm_dead ? lm_ptr : f(size_t(R) * size_t(H));
+    float* hp = reuse_lm_dead ? (lm_ptr + ai_f) : f(size_t(R) * size_t(H));
     if (b) {
       b->moe_gu = gu;
       b->moe_sc.down_buf = gu;
@@ -960,9 +995,9 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
       b->moe_sc.bf16_a = stage.bf16 ? reinterpret_cast<bf16*>(stage_base) : nullptr;
       b->moe_sc.stage_elems = stage.elems;
       b->moe_sc.prompt_q8_elems = stage.q8_elems;
-      b->moe_sc.chunk_rows = moe_chunk_rows(m, R);
+      b->moe_sc.chunk_rows = moe_chunk_rows(m, mr);
       b->moe_sc.mxfp4_passes = m->need.moe_mxfp4;
-      b->moe_sc.group_rows = R;
+      b->moe_sc.group_rows = mr;
       if (stage.a4) {
         b->moe_sc.a4 = stage_base;
         b->moe_sc.a4_bytes = stage.bytes;
