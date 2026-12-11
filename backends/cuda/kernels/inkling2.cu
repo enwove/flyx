@@ -2070,7 +2070,10 @@ __global__ void k_shortconv_fold_seqs(const __grid_constant__ FoldSeqs t, size_t
 // Shared FWHT + uniform quantization + StrataLayout packing helper used by both eager k_rel_attn_prep and lazy
 // k_materialize_strata_from_kv so both paths produce bit-identical Strata codes and grids.  Every sum, difference,
 // product and quotient rounds on its own (none fuses into a multiply-add, a caller's dequantizing product included):
-// write_strata_codes_warp128 gives the same bits from the same values whatever its callers' code fuses.
+// write_strata_codes_warp128 gives the same bits from the same values whatever its callers' code fuses.  The
+// transform's scale is 1 / sqrt(hd) by two correctly rounded operations, not rsqrtf: the GPU's rsqrtf of a run-time
+// 128 is an ulp below the value a compiler folds rsqrtf(128.f) to (nvcc 13.5, sm_120), which moved a few codes of
+// one path against the other.
 template <bool Compact>
 __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, int pos, int kh, int d, int strata_base,
                                                    float ko, float vo, float* sh) {
@@ -2110,7 +2113,7 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
       fv = (d & half_hd) ? __fsub_rn(pv, sv) : __fadd_rn(sv, pv);
     }
   }
-  const float inv_s = rsqrtf(float(hd));
+  const float inv_s = __fdiv_rn(1.f, __fsqrt_rn(float(hd)));
   const float xrk = d < hd ? __fmul_rn(fk, inv_s) : 0.f, xrv = d < hd ? __fmul_rn(fv, inv_s) : 0.f;
   const int top = (1 << kv.bits) - 1;
   float lok, stepk, lov, stepv;
@@ -6989,7 +6992,7 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
   fv[0] = __fadd_rn(v01p, v23p), fv[2] = __fsub_rn(v01p, v23p);
   fv[1] = __fadd_rn(v01m, v23m), fv[3] = __fsub_rn(v01m, v23m);
 
-  const float inv_s = rsqrtf(128.f);
+  const float inv_s = __fdiv_rn(1.f, __fsqrt_rn(128.f));  // write_strata_codes' scale, folded or not: the same bits
   float xrk[4], xrv[4];
 #pragma unroll
   for (int j = 0; j < 4; ++j) xrk[j] = __fmul_rn(fk[j], inv_s), xrv[j] = __fmul_rn(fv[j], inv_s);
