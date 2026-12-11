@@ -2161,7 +2161,7 @@ void launch_dp4a_q8(int cfg, bool expert, const Tables& T, const ExpertMat& W, i
       constexpr int default_c = FUSE_ACT ? 1 : (kNoLocalTable<F> && DIRECT_R1 ? 1 : 2);
       constexpr int C = requested_c ? requested_c : default_c;
       constexpr int default_u =
-          kNoLocalTable<F> ? ((!FUSE_ACT && !DIRECT_R1) ? 2 : 1) : (DIRECT_R1 && sizeof(typename F::Unit) <= 32 ? 2 : 1);
+          kNoLocalTable<F> ? (!FUSE_ACT ? 2 : 1) : (DIRECT_R1 && sizeof(typename F::Unit) <= 32 ? 2 : 1);
       constexpr int U = requested_u ? requested_u : default_u;
       constexpr bool EXPLICIT_CONFIG = requested_c != 0 || requested_u != 0;
       constexpr int WARPS = kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoeDp4aWarps;

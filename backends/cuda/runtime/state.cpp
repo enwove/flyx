@@ -4049,15 +4049,20 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   if (H > 0) s->head_h = s->alloc<float>(size_t(H));
   alloc_state(m, s);
 
-  if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
-    // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes) and records.
-    HybridMailbox layout{};
-    const size_t bytes = hybrid_mailbox_layout(m->offload->hybrid_K(), m->offload->hybrid_N(), &layout);
-    auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
+  // Reserve the tiny (< 2 KiB) device-side hybrid records in seq_bytes whenever MoE offload is active so a later
+  // prefill -> decode phase switch that lazily activates the hybrid worker pool never allocates VRAM outside seq_bytes.
+  if (m->offload && m->need.moe_topk > 0) {
     s->own.hybrid_visit = s->alloc<HybridVisit>(1);
     const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
     s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
     s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
+    if (!s->dry) CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
+  }
+  if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
+    // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes).
+    HybridMailbox layout{};
+    const size_t bytes = hybrid_mailbox_layout(m->offload->hybrid_K(), m->offload->hybrid_N(), &layout);
+    auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
     if (!s->dry) {
       void* device = nullptr;
       CK(cudaHostGetDevicePointer(&device, box, 0));
@@ -4066,7 +4071,6 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       box->ld_out = layout.ld_out;
       box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
       box->doorbell = box->ticket = 0;
-      CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
       s->own.hybrid_box = box;
     }
   }
@@ -4381,10 +4385,10 @@ void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
   HybridMailbox layout{};
   const size_t bytes = hybrid_mailbox_layout(hk, hn, &layout);
   auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
-  s->own.hybrid_visit = s->alloc<HybridVisit>(1);
+  if (!s->own.hybrid_visit) s->own.hybrid_visit = s->alloc<HybridVisit>(1);
   const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
-  s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
-  s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
+  if (!s->own.hybrid_ids) s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
+  if (!s->own.hybrid_copy) s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
   void* device = nullptr;
   CK(cudaHostGetDevicePointer(&device, box, 0));
   if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
