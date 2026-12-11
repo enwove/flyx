@@ -2875,6 +2875,7 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
   }
   if (!f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
       f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev && !f.separate_gate_up) {
+    if (!cold_plan.hand_to_hybrid) return false;
     const int cls = ps.rows >= kHybridTakeWideRows;
     const bool pays = !f.paged_hybrid_pays || f.paged_hybrid_pays[cls].load(std::memory_order_relaxed);
     return pays && hybrid_takes_any(f.paged_hybrid_take[cls], std::min(ps.rows * f.top_k, f.n_experts));
@@ -2886,9 +2887,9 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
 static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratch* msc,
                               const ColdWorkPlan& cold_plan) {
   const bool mapped_down = cold_plan.hand_to_hybrid && f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down;
-  const bool paged_down = !f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready &&
-                          f.paged_hybrid_down && f.paged_group_experts > 0 && f.paged_group_hosts_dev &&
-                          f.paged_cpu_ok_dev && !f.separate_gate_up;
+  const bool paged_down = cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute &&
+                          f.paged_hybrid_ready && f.paged_hybrid_down && f.paged_group_experts > 0 &&
+                          f.paged_group_hosts_dev && f.paged_cpu_ok_dev && !f.separate_gate_up;
   return (mapped_down || paged_down) && !f.down_b &&
          ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
          hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
