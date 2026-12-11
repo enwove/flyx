@@ -35,6 +35,7 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/startup_clock.h"
 #include "core/interfaces/options.h"
 
 namespace flyx::cuda {
@@ -66,6 +67,8 @@ struct Nvml {
   int (*power)(NvmlDevice*, unsigned int*);        // milliwatts
   int (*power_limit)(NvmlDevice*, unsigned int*);  // milliwatts
   int (*clock)(NvmlDevice*, int, unsigned int*);   // MHz
+  int (*max_clock)(NvmlDevice*, int, unsigned int*) = nullptr;
+  int (*applications_clock)(NvmlDevice*, int, unsigned int*) = nullptr;
   int (*pcie_gen)(NvmlDevice*, unsigned int*);
   int (*pcie_width)(NvmlDevice*, unsigned int*);
   int (*fan)(NvmlDevice*, unsigned int*);          // percent
@@ -151,6 +154,8 @@ void open_nvml() {
   bind(lib, "nvmlDeviceGetDisplayActive", &n.display_active);
   bind(lib, "nvmlDeviceGetDisplayMode", &n.display_mode);
   bind(lib, "nvmlDeviceGetMigMode", &n.mig_mode);
+  bind(lib, "nvmlDeviceGetMaxClockInfo", &n.max_clock);
+  bind(lib, "nvmlDeviceGetApplicationsClock", &n.applications_clock);
   g_ready = all && n.init() == 0 && n.by_bus_id(g_bus_id.c_str(), &n.dev) == 0;
 }
 
@@ -244,11 +249,21 @@ int host_pinned(uint64_t* usage, uint64_t* cap) {
   return 0;
 }
 
+// Two independent physical limits bound any new local-VRAM allocation `x`:
+//   1. keep at least `allocator_floor` physical NVML VRAM free so VMM/driver pieces stay off shared host memory
+//      (measured below: 61..73 MiB for 2 MiB pieces, 121..137 MiB for 8 MiB; kPiecesFloor = 256 MiB);
+//   2. stay inside WDDM's DXGI local segment budget (`budget - used`, signed when overcommitted so a release covers
+//      the overcommit before creating usable room).
+// DXGI `budget` already excludes WDDM's OS/desktop reserve (~768 MiB below NVML total); stacking `allocator_floor`
+// below DXGI `available` double-counts WDDM's reserve. Combining both bounds gives:
+//   usable = min(free - allocator_floor, budget - used)
+//   reserve = free - usable = max(allocator_floor, unbudgeted + overcommit)
+// where unbudgeted = free - min(free, budget - min(budget, used)) and overcommit = used - min(budget, used).
 uint64_t wddm_budget_reserve(uint64_t free, uint64_t budget, uint64_t used, uint64_t allocator_floor) {
-  if (!budget) return allocator_floor;
   const uint64_t available = budget - std::min(budget, used);
   const uint64_t unbudgeted = free - std::min(free, available);
-  return std::max(allocator_floor, unbudgeted + std::min(allocator_floor, free - unbudgeted));
+  const uint64_t overcommit = used - std::min(budget, used);
+  return std::max(allocator_floor, unbudgeted + overcommit);
 }
 
 uint64_t wddm_budget_reserve([[maybe_unused]] uint64_t free, uint64_t allocator_floor) {
@@ -398,6 +413,36 @@ void card_of(uint64_t* mem_card, int32_t* display) {
   if ((n.display_active && n.display_active(n.dev, &state) == 0) ||
       (n.display_mode && n.display_mode(n.dev, &state) == 0))
     *display = state != 0 ? 1 : 0;
+}
+
+flyx_startup_gpu_clocks device_clocks() {
+  flyx_startup_gpu_clocks out{-1, -1};
+  {
+    std::lock_guard<std::mutex> lock(g_nvml_mu);
+    if (!g_tried && !g_bus_id.empty()) {
+      g_tried = true;
+      open_nvml();
+    }
+    if (!g_ready) return out;
+  }
+  const Nvml& n = g_nvml;
+  unsigned int value = 0;
+  if (n.clock(n.dev, kClockSm, &value) == 0) out.sm_clock_mhz = int(value);
+  if (n.clock(n.dev, kClockMem, &value) == 0) out.mem_clock_mhz = int(value);
+  return out;
+}
+
+flyx_startup_gpu_clocks device_working_clock_limits() {
+  std::lock_guard<std::mutex> lock(g_nvml_mu);
+  const Nvml& n = g_nvml;
+  if (!g_ready) return {-1, -1};
+  const auto read_limit = [&](int kind) {
+    unsigned int mhz = 0;
+    if (n.applications_clock && n.applications_clock(n.dev, kind, &mhz) == 0 && mhz > 0) return int(mhz);
+    if (n.max_clock && n.max_clock(n.dev, kind, &mhz) == 0 && mhz > 0) return int(mhz);
+    return -1;
+  };
+  return {read_limit(kClockSm), read_limit(kClockMem)};
 }
 
 int device_stats(flyx_device_stats* out) {

@@ -4,7 +4,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include "core/os/env.h"
 #include "core/speculation/round_costs.h"
+#include "nlohmann/json.hpp"
 
 namespace flyx {
 
@@ -20,6 +22,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   lookup_cost_ = lookup_cost_ms;
   lookup_costs_ = lookup_costs;
   shared_ = shared;
+  if (os::env_bool(env::kSpecTrace).value_or(false)) trace_ = stderr;
   int n_drafters = 0;
   for (size_t i = 0; i < widths->size(); ++i) n_drafters = std::max(n_drafters, (*drafters)[i] + 1);
   priced_.engine = costs;
@@ -240,7 +243,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                   size_t(pref_drafter) < stoppers_.size() && run_width_ > stoppers_[size_t(pref_drafter)].max_width());
   const bool past_adaptive = in_wide_run && pref_drafter >= 0 && size_t(pref_drafter) < stoppers_.size() &&
                              (*widths_)[pref] > stoppers_[size_t(pref_drafter)].max_width();
-  const bool use_adaptive = adaptive_on_ && preferred && pref_drafter >= 0 && !spec_.is_tree(pref) &&
+  const bool use_adaptive = !forced && adaptive_on_ && preferred && pref_drafter >= 0 && !spec_.is_tree(pref) &&
                             !spec_.keeps_state(pref) && stop_policy(pref_drafter) != nullptr && !past_adaptive;
   if (use_adaptive) {
     // Scored as the widest plan it reaches where the controller prefers a wider one: it verifies no more drafts.
@@ -288,6 +291,7 @@ void RoundChooser::alternates(size_t pref, int pref_drafter, bool untried, bool 
 
 void RoundChooser::commit(const RoundChoice& choice, int in_flight, int room) {
   room_ = room;
+  if (trace_) trace_choice(choice, context_, in_flight);
   if (choice.lookup) {
     lookup_mode_ = true;
     probed_ = true;
@@ -331,13 +335,19 @@ RoundChoice RoundChooser::next(const std::vector<int32_t>& tokens, int in_flight
 }
 
 RoundChoice RoundChooser::next_drafted(int context) {
-  const size_t i = cycle_.empty() ? static_cast<size_t>(spec_.choose(context)) : cycle_[cycled_++ % cycle_.size()];
-  return {false, i, (*widths_)[i], (*drafters_)[i]};
+  const size_t i = cycle_.empty() ? static_cast<size_t>(spec_.preview(context)) : cycle_[cycled_++ % cycle_.size()];
+  const RoundChoice choice{false, i, (*widths_)[i], (*drafters_)[i]};
+  if (trace_) trace_choice(choice, context, 0);
+  if (cycle_.empty()) spec_.commit(i, context);
+  return choice;
 }
 
 void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, const std::vector<int32_t>& tokens,
                           int in_flight, bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
                           const float* draft_margin, double ms) {
+  if (trace_)
+    trace_result(round, emitted, accepted, tokens.size(), in_flight, learn, trunk_accepted, actual_width,
+                 draft_prob, draft_margin, ms);
   if (emitted) {
     if (round.lookup) {
       if (round.width > 0) {  // the drafts put to the test: the accepted ones and the first rejected
@@ -439,6 +449,48 @@ void RoundChooser::result(const RoundChoice& round, bool emitted, int accepted, 
         if ((*lookup_widths_)[k] <= static_cast<int>(proposal_.size())) max_lookup = static_cast<int>(k);
     lookup_mode_ = max_lookup >= 0 && lookup_due(size_t(lookup_pick(max_lookup)), static_cast<int>(tokens.size()));
   }
+}
+
+void RoundChooser::trace_choice(const RoundChoice& choice, int context, int in_flight) const {
+  using nlohmann::json;
+  json plans = json::array();
+  for (size_t i = 0; i < widths_->size(); ++i)
+    plans.push_back({{"width", (*widths_)[i]}, {"drafter", (*drafters_)[i]}, {"tree", spec_.is_tree(i)},
+                     {"cost_ms", spec_.cost(i, context)}, {"load_ms", spec_.load_cost(i, context)},
+                     {"tokens", spec_.round_tokens(i)}, {"ucb_tokens", spec_.round_tokens(i, true)}});
+  bool forced = false, untried = false;
+  const int controller = spec_.preview(context, FLYX_MAX_ROWS - 1, true, &forced, &untried);
+  json event = {{"event", "spec_choice"}, {"session", reinterpret_cast<uintptr_t>(this)}, {"context", context},
+                {"in_flight", in_flight}, {"round", choice.index}, {"width", choice.width},
+                {"drafter", choice.drafter}, {"lookup", choice.lookup}, {"adaptive", choice.adaptive},
+                {"cycle", !cycle_.empty()}, {"controller", controller}, {"forced", forced}, {"untried", untried},
+                {"retry_credit_ms", spec_.retry_credit_ms()}, {"plain_results", spec_.plain_results()},
+                {"plans", std::move(plans)}};
+  if (choice.adaptive) {
+    const flyx_stop_policy& p = *stop_policy(choice.drafter);
+    event["stop"] = {{"widths", std::vector<int>(p.widths, p.widths + p.n_buckets)},
+                     {"cost_ms", std::vector<float>(p.costs, p.costs + p.n_buckets)},
+                     {"p_pos", std::vector<float>(p.p_pos, p.p_pos + choice.width)},
+                     {"lambda", p.lambda}, {"bias", p.w_bias}, {"margin", p.w_margin}, {"logit_p", p.w_logit_p}};
+  }
+  std::fputs((event.dump() + '\n').c_str(), trace_);
+}
+
+void RoundChooser::trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
+                               bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
+                               const float* draft_margin, double ms) const {
+  const int width = std::clamp(actual_width > 0 ? actual_width : choice.width, 0, FLYX_MAX_ROWS);
+  nlohmann::json event = {{"event", "spec_result"}, {"session", reinterpret_cast<uintptr_t>(this)},
+                          {"context", context}, {"in_flight", in_flight}, {"round", choice.index},
+                          {"width", choice.width}, {"drafter", choice.drafter}, {"lookup", choice.lookup},
+                          {"adaptive", choice.adaptive}, {"emitted", emitted}, {"learn", learn},
+                          {"accepted", accepted}, {"trunk_accepted", trunk_accepted},
+                          {"actual_width", actual_width}, {"ms", ms}};
+  if (emitted && learn && !choice.lookup && choice.drafter >= 0 && draft_prob && draft_margin) {
+    event["draft_prob"] = std::vector<float>(draft_prob, draft_prob + width);
+    event["draft_margin"] = std::vector<float>(draft_margin, draft_margin + width);
+  }
+  std::fputs((event.dump() + '\n').c_str(), trace_);
 }
 
 }  // namespace flyx

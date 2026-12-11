@@ -96,13 +96,10 @@ class RoundCostModel {
 //     kUcb standard errors, m + kUcb sqrt(m (1 - m) / n), so a drafter seen
 //     little, or not for a while, drafts again before the others' estimates
 //     settle it.  Every drafter drafts once first.
-// Only the drafter that drafted a round learns from it, so after kProbe rounds
-// of plain decoding in a row a drafter drafts the next one: plain decoding
-// notices a text that has become predictable.  Replayed on recorded rounds of
-// Qwen3.8-27B's two drafters, whichever is tried first, this keeps 0.95 of the
-// better drafter's speed for the whole text (0.89 before: the drafter tried
-// first kept the rounds; bench/replay/drafter_choice.py,
-//).
+// Plain rounds teach no draft acceptance. They save a fraction of their measured
+// cost toward the extra cost of a probe. The probe verifies a fixed width so it
+// observes the chosen drafts even when the adaptive stopper is pessimistic.
+// After a gap, new acceptance evidence carries more weight than stale history.
 //
 // A drafter's tree (FLYX_DRAFT_TREE) is its chain of `trunk` drafts and
 // branches.  Where its trunk stops (k of its drafts accepted, at the chain's
@@ -182,6 +179,10 @@ class SpecController {
   static constexpr double kCreditCap = 1.25;
   // The moving average of a drafter's acceptance by position: over roughly the last ten rounds.
   static constexpr double kAcceptKeep = 0.9;
+  // Retries during a fallback to plain decoding are capped at 5% of the plain decode time (kRetryShare = 0.05:
+  // each plain round contributes that share of its measured cost).  Initial drafting before the first fallback to
+  // plain sits outside this retry budget: about 2.5% of a 256-token request at 0% acceptance.
+  static constexpr double kRetryShare = 0.05;
 
   // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
   // tokens, cost_per_token[i] ms more for every token of context past it (null: none); trunks (null: no trees):
@@ -197,7 +198,7 @@ class SpecController {
   int choose(int context = 0);
   // What choose() would return now at a context of `context` tokens, without counting it (nor advancing the idle and
   // probe counters).  max_width: the most drafts a round the drafters that do not restart may verify; allow_trees:
-  // false leaves their tree rounds out.  forced (optional): set true when a mandatory probe (kProbe, kTreeProbe)
+  // false leaves their tree rounds out.  forced (optional): set true when a mandatory probe
   // forced the round; untried (optional): set true when the first untried drafter is being tried; other_ms
   // (optional): ms a token of the best round of the drafters that do not restart and plain decoding (what a
   // restarting drafter's rounds are held to).
@@ -240,6 +241,9 @@ class SpecController {
   double load_cost(size_t round, int context) const;
   // Round i is a tree round, with a trunk or without one (such a round runs alone: launch_batch).
   bool is_tree(size_t round) const { return tree(round) || bare(round); }
+  double retry_credit_ms() const { return retry_ms_; }  // diagnostic trace
+  static constexpr double retry_budget_fraction() { return kRetryShare; }
+  int plain_results() const { return plain_seen_; }
 
  private:
   // A round's drafts by position: a tree round's rows at most (FLYX_MAX_WIDE_ROWS tokens, its drafts one fewer).
@@ -253,6 +257,7 @@ class SpecController {
   // not restart; with_plain: and plain decoding's), of max_width drafts at most, a tree only when allow_trees.
   int best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width = kAnyWidth,
                  bool allow_trees = true) const;
+  int retry_round(size_t plain, int context, int max_width, bool allow_trees) const;
   // A restarting drafter's round at this context: its best tree (or the one whose turn it is), and the warm-up that
   // enters it when it is behind; -1 where it neither stays nor enters against `other` (tokens per ms).  *probe: the
   // warm-up is a probe's (the drafter's estimate does not say it pays).
@@ -292,6 +297,8 @@ class SpecController {
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
   std::vector<int> idle_;                  // per drafter: rounds chosen since it last drafted
+  double retry_ms_ = 0.0;                  // kRetryShare of the plain rounds' cost since the last drafted round
+  int plain_seen_ = 0;                     // plain results since the last informative draft result
   std::vector<int> untried_;               // drafters that have not drafted yet, in order
   // Per drafter whose state follows its own rounds only: its warm-up round (-1: none, the drafter does not restart),
   // its rounds since the state started over (0: behind); a probe's rounds chosen since its warm-up (-1: no probe), and

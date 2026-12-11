@@ -115,7 +115,7 @@ attn_round_far = 128
 # The same bits whatever the count.  A table's own count as well: a GPU without one keeps every pass on one kernel.
 # The count is the smallest without a loss in `cuda_bench relflash ROWS POSITION` (a pass of ROWS rows whose last row
 # has POSITION + ROWS - 1024 far keys; passes of 32 to 4,096 rows, 64 to 131,072 far keys; ms a global visit on one
-# kernel and with the far kernel beside it, behind this table's block, the wide kernel, over binary16 and over FP8
+# kernel and with the far kernel beside it, behind this table's block, 64 rows of each head, over binary16 and over FP8
 # caches, a case's two sides in one process).  On this GPU the gain goes by the far keys more than by the product, so a
 # pass of fewer than 1,024 rows between 1,024 far keys and 2^20 pairs stays on one kernel where the far kernel would
 # gain.  End to end the far kernel is held against one kernel by the prefill of prompts (`flyx bench MODEL --no-spec
@@ -155,11 +155,12 @@ skinny_l1 = true
 moe_bf16_k64 = true
 
 # Inkling-2-Mini's relative-position attention in prompt passes (24 query heads over 8 KV heads, head dim 128): a KV
-# head's three query heads with 64 rows of each a block (the wide kernel, 12 warps).  The entries are `cuda_bench tune
-# rel_flash`'s: of that block, a head a block and 32 rows of the three heads, the one with the least median of six
-# samples of 20 launches of a sliding-window pass of 4096 rows, over binary16 caches and over FP8 ones.  End to end
-# they are held against a head a block by the prefill of prompts (`flyx bench --no-spec --ctx max -n 16` with and
-# without `--backend-opt attn_gqa_block=0`, runs in turns, the same answers; `--kv fp8`: over FP8 caches).
+# head's three query heads with 64 rows of each a block (12 warps; k_rel_flash_prefill_gqa3 with four row warps a
+# head now runs it, the same bits as the kernel of that block these entries were measured on).  The entries are
+# `cuda_bench tune rel_flash`'s: of that block, a head a block and 32 rows of the three heads, the one with the least
+# median of six samples of 20 launches of a sliding-window pass of 4096 rows, over binary16 caches and over FP8 ones.
+# End to end they are held against a head a block by the prefill of prompts (`flyx bench --no-spec --ctx max -n 16`
+# with and without `--backend-opt attn_gqa_block=0`, runs in turns, the same answers; `--kv fp8`: over FP8 caches).
 [[rel_flash_block]]
 nh = 24
 nkv = 8

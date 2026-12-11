@@ -22,7 +22,7 @@ class OffloadRuntime {
  public:
   OffloadRuntime();
   ~OffloadRuntime();
-  bool allows_graphs() const { return !layers_ && !cold_; }
+  bool allows_graphs() const;
   bool allows_batched_rounds() const { return allows_graphs(); }
   void on_session_open(flyx_bmodel* m, cudaStream_t stream = nullptr);
   void on_session_close(flyx_bmodel* m, const flyx_seq* sequence = nullptr);
@@ -32,6 +32,7 @@ class OffloadRuntime {
   void finish_prompt(cudaStream_t stream, int decode_limit, int context_room = -1);
   // A round is about to be submitted on `stream` (ExpertAddressSpace::start_rounds).
   void start_rounds(cudaStream_t stream);
+  void report_first_decode_routes(int rounds);
   // A request's begin (1) or end (0), or the sole open request's prefill quiescence barrier (2): false where the
   // barrier was not set (another request open, or no mapped residency to move), true otherwise.
   bool request_boundary(int begin, cudaStream_t stream);
@@ -46,9 +47,12 @@ class OffloadRuntime {
   void reset_cold_driver(const flyx_seq* sequence);
   // expert_cold_routes (ABI 66): entries written, 0 without mapped experts or the CPU path's placement.
   int expert_cold_routes(int rows, double* out, int n_out);
-  // The hybrid cold experts' workers (mapped experts with option expert_hybrid): null without them.
+  // The hybrid cold experts' workers (mapped experts or paged ComputeTarget::cpu): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;
+  int hybrid_K() const;
+  int hybrid_N() const;
+  void set_paged_hybrid(HybridPool* pool, bool has_down, int hybrid_K, int hybrid_N);
   void hybrid_wake(bool hands_off = true) const;  // HybridPool::wake
   // Shared while a pass or round is enqueued (ExpertAddressSpace::reading); empty without mapped experts.
   std::shared_lock<std::shared_mutex> expert_reads();
@@ -90,6 +94,10 @@ class OffloadRuntime {
   std::unique_ptr<ExpertAddressSpace> mapped_;
   std::unique_ptr<LayerRing> layers_;
   std::unique_ptr<ColdWorkspace> cold_;
+  HybridPool* paged_hybrid_ = nullptr;
+  bool paged_hybrid_down_ = false;
+  int paged_hybrid_K_ = 0;
+  int paged_hybrid_N_ = 0;
 };
 
 }  // namespace flyx::cuda

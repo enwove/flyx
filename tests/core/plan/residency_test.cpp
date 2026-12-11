@@ -1,9 +1,11 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// choose_residency / resplit seam unit tests (offload-plan.md Sections 9 & 13): greedy ranking by measured time
-// saved per byte per committed token, first-load declared scenario, measured distribution ordering, resplit no-op.
+// Per-layer decode_layout & resplit tests (2D offload Sections 7, 9, 13).
 #include "core/plan/residency.h"
 
-#include "core/plan/memory_table.h"
+#include <string>
+#include <vector>
+
+#include "core/plan/layout_generator.h"
 #include "core/plan/speed_table.h"
 #include "tests/common/check.h"
 
@@ -12,11 +14,12 @@ using flyx::test::check;
 
 namespace {
 
-// SpeedTable with a single measured pinned H2D rate (bytes/ms) for every size: time = bytes / rate.
 plan::SpeedTable speed_with_rate(double bytes_per_ms) {
   plan::SpeedTable s;
+  s.version = 1;
   plan::MeasurementSeries ms;
   ms.varies = plan::MeasurementSeries::Varies::bytes;
+  ms.batch = plan::BatchKind::single;
   ms.device = interfaces::WorkStage::Device::pcie_h2d;
   ms.host_memory_class = plan::HostMemoryClass::pinned;
   ms.cpu_threads = 1;
@@ -30,325 +33,250 @@ plan::SpeedTable speed_with_rate(double bytes_per_ms) {
   return s;
 }
 
-plan::MemoryTable empty_table() {
-  return plan::MemoryTable(plan::MemoryTable::ObservedSizing{}, {});
+plan::PlanLayerMemory make_tx_layer(int idx, uint64_t dense_b, int experts = 0, int top_k = 0,
+                                    uint64_t exp_b = 0, uint64_t kv_per_pos = 0,
+                                    int qsa_sparse = 0) {
+  plan::PlanLayerMemory lm;
+  lm.kind = interfaces::LayerKind::transformer;
+  lm.layer_index = idx;
+  lm.dense_bytes = dense_b;
+  lm.experts = experts;
+  lm.top_k = top_k;
+  lm.one_expert_bytes = exp_b;
+  lm.has_kv = (kv_per_pos > 0);
+  lm.kv_bytes_per_pos = kv_per_pos;
+  lm.qsa_sparse_positions = qsa_sparse;
+  return lm;
 }
 
-void greedy_kv_beats_cold_experts() {
-  // High-read KV chunks beat cold experts; sparse/window layers rank per their own read cost (hit_rate).
-  plan::ResidencyInput in;
-  in.n_layers = 1;
-  in.vram_budget_bytes = 10ull << 20;
-  in.workspace_bytes = 1ull << 20;
-  in.committed_state_bytes = 1ull << 20;
-  // 1 MiB cold expert, rarely touched (hit 0.05); 1 MiB KV chunk read every round (hit 1.0).
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kExpert, 3, 1ull << 20, 0.05, 0});
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 1.0, 512});
-  // Sparse layer chunk with half the read cost ranks below the full-read chunk.
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 0.5, 512});
-  const auto out =
-      plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
-  check(out.seam == plan::kResidencySeamName, "seam name recorded");
-  check(out.layers.size() == 1, "one layer out");
-  // Budget fits all three (8 MiB free after reserves); the KV chunks must rank above the cold expert.
-  // With room for all, all are taken; ranking is proven by a tight budget below.
-  check(out.layers[0].kv_device_positions == 1024, "both KV chunks taken with room");
-  check(out.layers[0].resident_experts == 1, "expert taken with room");
+void test_per_layer_kv_beats_sparse_and_cold() {
+  plan::PlanFacts facts;
+  facts.speed_table = speed_with_rate(2e7);
+  facts.memory.max_ctx = 1024;
+  facts.memory.kv_chunk_positions = 256;
+  facts.memory.decode_draft_cap_rows = 1;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 64ull << 20}};
+  facts.memory.committed_state_bytes = 16ull << 20;
+  // 80 MB reserved + 1100 MB free -> layer 0 full KV (1024 MB) fits first, partial others.
+  facts.memory.vram_budget_bytes = (80ull << 20) + (1100ull << 20);
+  facts.abilities.graph_widths = {1};
+  facts.abilities.per_layer_expert_counts_at_load = true;
+
+  facts.memory.layers = {
+      make_tx_layer(0, 0, 8, 1, 100ull << 20, 1ull << 20, 0),   // full attn
+      make_tx_layer(1, 0, 8, 1, 100ull << 20, 1ull << 20, 64),  // sparse QSA
+      make_tx_layer(2, 0, 0, 0, 0, 0, 0),                       // GDN (no KV)
+  };
+  facts.router_profile.layers = {
+      {0, 0.125},
+      {1, 0.125},
+  };
+
+  plan::DecodeLayoutReport report;
+  const auto res = plan::decode_layout(facts, &report);
+  check(report.ok, "decode_layout succeeds: " + report.refusal_reason);
+  check(report.used_plain_decode_prior, "missing round mix declares plain decode prior");
+  check(res.size() == 3, "returns one LayerResidency per layer");
+  check(res[0].kv_device_positions == 1024, "full-attention layer 0 wins all KV positions on GPU");
+  check(res[1].kv_device_positions < res[0].kv_device_positions,
+        "sparse QSA layer 1 gets fewer KV positions than full-attention layer 0");
+  check(res[2].kv_device_positions == 0, "GDN layer without KV keeps 0 KV positions");
 }
 
-void greedy_tight_budget_ranks_ratio() {
-  // Tight budget: only the highest ratio (KV full-read) fits; cold expert loses.
-  plan::ResidencyInput in;
-  in.n_layers = 1;
-  in.vram_budget_bytes = 3ull << 20;  // workspace 1 + committed 1 leaves 1 MiB for one block
-  in.workspace_bytes = 1ull << 20;
-  in.committed_state_bytes = 1ull << 20;
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kExpert, 0, 1ull << 20, 0.05, 0});
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 1.0, 256});
-  const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
-  check(out.layers[0].kv_device_positions == 256, "tight budget takes the KV chunk (high read/byte)");
-  check(out.layers[0].resident_experts == 0, "tight budget leaves the cold expert (low read/byte)");
+void greedy_kv_and_tight_budget() {
+  plan::PlanFacts facts;
+  facts.speed_table = speed_with_rate(1e9);
+  facts.memory.max_ctx = 256;
+  facts.memory.kv_chunk_positions = 256;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1ull << 20}};
+  facts.memory.committed_state_bytes = 1ull << 20;
+  facts.memory.vram_budget_bytes = 3ull << 20;  // 2 MiB reserved -> 1 MiB left for 1 block
+  facts.abilities.graph_widths = {1};
+  facts.abilities.per_layer_expert_counts_at_load = true;
+  facts.memory.layers = {make_tx_layer(0, 0, 2, 1, 1ull << 20, (1ull << 20) / 256, 0)};
+  facts.router_profile.layers = {{0, 0.05}};
+
+  plan::DecodeLayoutReport report;
+  const auto res = plan::decode_layout(facts, &report);
+  check(report.ok, "tight budget decode_layout succeeds");
+  check(res[0].kv_device_positions == 256, "tight budget takes full-read KV chunk over rare expert");
+  check(res[0].resident_experts == 0, "tight budget leaves rare cold expert off GPU");
 }
 
-void first_load_declared_scenario() {
-  // Empty distribution => declared "plain decode: 1 row, 1 token per round", logged in note; draft cap only
-  // checks workspace fit, never the average width.
-  plan::ResidencyInput in;
-  in.n_layers = 1;
-  in.vram_budget_bytes = 8ull << 20;
-  in.workspace_bytes = 1ull << 20;
-  in.committed_state_bytes = 1ull << 20;
-  in.dist = {};
-  in.draft_cap_rows = 16;  // cap must not enter the average width
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 1.0, 128});
-  const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
-  check(out.note.find("plain decode: 1 row, 1 token per round") != std::string::npos,
-        "first load logs the declared plain-decode scenario (" + out.note + ")");
-  check(out.layers[0].kv_device_positions == 128, "declared scenario still fills KV");
+void measured_round_mix_and_refusals() {
+  plan::PlanFacts facts;
+  facts.speed_table = speed_with_rate(1e9);
+  facts.memory.max_ctx = 64;
+  facts.memory.kv_chunk_positions = 64;
+  facts.memory.workspaces = {{1, interfaces::PrefillOrder::pass_by_pass, 1ull << 20}};
+  facts.memory.committed_state_bytes = 1ull << 20;
+  facts.memory.vram_budget_bytes = 3ull << 20;
+  facts.abilities.graph_widths = {1};
+  facts.abilities.per_layer_expert_counts_at_load = true;
+  facts.decode_round_mix = {{4, 100, 2}};  // wide rounds committing 2 tokens
+  facts.memory.layers = {make_tx_layer(0, 0, 1, 1, 1ull << 20, (1ull << 20) / 64, 0)};
+  facts.router_profile.layers = {{0, 0.1}};
+
+  plan::DecodeLayoutReport rep;
+  const auto res = plan::decode_layout(facts, &rep);
+  check(rep.ok && !rep.used_plain_decode_prior, "uses measured decode_round_mix when present");
+  check(res[0].kv_device_positions == 64 && res[0].resident_experts == 0,
+        "measured round mix keeps full KV over rare expert");
+
+  // Missing PCIe measurement refuses naming missing scope.
+  facts.speed_table = plan::SpeedTable{};
+  plan::DecodeLayoutReport bad;
+  (void)plan::decode_layout(facts, &bad);
+  check(!bad.ok && !bad.missing_scope.empty(), "missing PCIe measurements refuse naming scope");
 }
 
-void measured_dist_drives_ordering() {
-  // With a measured drafter distribution (wide rounds committing few tokens), time per committed token drives
-  // ordering: a block read every wide round outranks one read rarely, even at the same bytes.
-  plan::ResidencyInput in;
-  in.n_layers = 1;
-  in.vram_budget_bytes = 3ull << 20;
-  in.workspace_bytes = 1ull << 20;
-  in.committed_state_bytes = 1ull << 20;
-  in.dist = {{4, 2, 100}};  // width-4 rounds committing 2 tokens (drafter), 100 rounds
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kExpert, 0, 1ull << 20, 0.1, 0});
-  in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 1.0, 64});
-  const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
-  check(out.note.find("measured") != std::string::npos, "measured distribution noted (" + out.note + ")");
-  check(out.layers[0].kv_device_positions == 64, "measured dist: KV wins per committed token");
-  check(out.layers[0].resident_experts == 0, "measured dist: rare expert loses per committed token");
+void dense_prefix_and_uniform_experts_at_load() {
+  // Dense layer 0 = 512 MiB, dense layer 1 = 64 MiB, budget = 128 MiB -> only layer 1 fits standalone!
+  {
+    plan::PlanFacts facts;
+    facts.memory.vram_budget_bytes = 128ull << 20;
+    facts.abilities.place_whole_layer_at_load = true;
+    facts.abilities.dense_prefix_only_at_load = false;
+    facts.memory.layers = {
+        make_tx_layer(0, 512ull << 20),
+        make_tx_layer(1, 64ull << 20),
+    };
+    plan::MeasurementSeries ms;
+    ms.varies = plan::MeasurementSeries::Varies::bytes;
+    ms.device = interfaces::WorkStage::Device::pcie_h2d;
+    ms.host_memory_class = plan::HostMemoryClass::pinned;
+    ms.points = {
+        {0, 0, 0, double(64ull << 20), 8.0, 8.0, 4, 0.0},
+        {0, 0, 0, double(512ull << 20), 32.0, 32.0, 4, 0.0},
+    };
+    facts.speed_table.measurement_series.push_back(std::move(ms));
+
+    plan::DecodeLayoutReport rep;
+    const auto arbitrary = plan::decode_layout(facts, &rep);
+    check(rep.ok && !arbitrary[0].dense_on_device && arbitrary[1].dense_on_device,
+          "arbitrary placement selects smaller/higher-ratio second dense layer alone");
+
+    facts.abilities.dense_prefix_only_at_load = true;
+    const auto prefix = plan::decode_layout(facts, &rep);
+    check(rep.ok && !prefix[0].dense_on_device && !prefix[1].dense_on_device,
+          "dense_prefix_only_at_load cannot place layer 1 when layer 0 does not fit");
+  }
+
+  // Uniform MoE expert cap bundles across MoE layers when !per_layer_expert_counts_at_load.
+  {
+    plan::PlanFacts facts;
+    facts.speed_table = speed_with_rate(1e9);
+    facts.memory.vram_budget_bytes = 4ull << 20;
+    facts.abilities.place_whole_layer_at_load = true;
+    facts.abilities.dense_prefix_only_at_load = true;
+    facts.abilities.per_layer_expert_counts_at_load = false;
+    facts.abilities.per_layer_expert_counts = false;
+    facts.memory.layers = {
+        make_tx_layer(0, 1ull << 20),
+        make_tx_layer(1, 0, 2, 1, 1ull << 20),
+        make_tx_layer(2, 0, 2, 1, 1ull << 20),
+    };
+    plan::DecodeLayoutReport rep;
+    const auto out = plan::decode_layout(facts, &rep);
+    check(rep.ok && out[0].dense_on_device && out[0].resident_experts == 0 &&
+              out[1].resident_experts == 1 && out[2].resident_experts == 1,
+          "uniform load expert cap applies evenly to MoE layers only");
+  }
 }
 
 void resplit_v1_noop() {
-  // resplit v1 leaves per-layer boundaries unchanged (never claims re-split is impossible: relayout is next).
   const std::vector<plan::LayerResidency> cur = {{true, 4, 1024}, {false, 0, 256}};
-  plan::ResidencyInput in;
-  in.n_layers = 2;
-  const auto next = plan::resplit(cur, in);
-  check(next == cur, "resplit v1 is a clean no-op");
+  plan::ResplitRequest rr{cur, 2048ull << 20, 2048ull << 20, 512};
+  const auto rres = plan::resplit(rr, speed_with_rate(1e9));
+  check(!rres.moved && rres.next == cur && rres.reason == "v1_noop_admission_only",
+        "v1 resplit is a clean no-op keeping admission boundaries");
 }
 
-void two_rule_interpolation_and_stop_on_unfit() {
-  // Blocking 7 probes:
-  // 1) Interpolated size (2 MiB between 1 MiB and 4 MiB measured points) uses two-rule bound cleanly.
-  // 2) Greedy fill stops at the first highest-ratio block that does not fit (never skips to smaller blocks).
-  // 3) Block byte sizes and host storage class are read from MemoryTable when blocks omit bytes.
-  plan::SpeedTable speed;
+void deterministic_decode_layout_under_jitter() {
+  constexpr uint64_t kMB = 1000000ull;  // decimal MB matching mixed GGUF chunk ratios
+  auto make_inkling_like_facts = [&](double budget_gib) {
+    plan::PlanFacts facts;
+    facts.memory.max_ctx = 33280;
+    facts.memory.kv_chunk_positions = 4160;
+    facts.memory.committed_sessions = 1;
+    facts.memory.vram_budget_bytes = uint64_t(budget_gib * double(1ull << 30));
+    facts.abilities.per_layer_expert_counts_at_load = true;
+    facts.forced_resident_layers = 4;
+    // 2 NVFP4-size SWA layers (1280 window) and 2 Q8_0-size full-attention layers (like Inkling-2-Mini mix).
+    facts.memory.layers.resize(4);
+    for (int l = 0; l < 4; ++l) {
+      auto& lm = facts.memory.layers[size_t(l)];
+      const bool q8 = (l >= 2);
+      lm.kind = interfaces::LayerKind::transformer;
+      lm.layer_index = l;
+      lm.dense_bytes = 30 * kMB;
+      lm.experts = 128;
+      lm.top_k = 8;
+      lm.one_expert_bytes = q8 ? 8460288ull : 4478984ull;
+      lm.expert_move_granularity = 1;
+      lm.has_kv = true;
+      lm.kv_bytes_per_pos = 2048;
+      lm.sliding_window = q8 ? 0 : 1280;
+    }
+    return facts;
+  };
+
+  // Case A: Jittered startup PCIe probe where 33.55 MB min_ms/B slightly exceeds 8.46 MB max_ms/B (dropping rule (b)).
+  // Previously an 8.52 MB SWA KV chunk jumped 4x onto the 33.55 MB Rule-(a) ceiling and evicted experts down to 0.
+  plan::PlanFacts f_fast_8m = make_inkling_like_facts(2.65);
   {
     plan::MeasurementSeries ms;
     ms.varies = plan::MeasurementSeries::Varies::bytes;
     ms.device = interfaces::WorkStage::Device::pcie_h2d;
     ms.host_memory_class = plan::HostMemoryClass::pinned;
-    ms.cpu_threads = 1;
-    const double b1 = double(1ull << 20);
-    const double b2 = double(4ull << 20);
     ms.points = {
-        {0, 0, 0, b1, b1 / 1e7, b1 / 1e7, 4, 0.0},
-        {0, 0, 0, b2, b2 / 2e7, b2 / 2e7, 4, 0.0},
+        {0, 0, 0, 16384.0, 0.042, 0.048, 3, 0.0},
+        {0, 0, 0, 8460288.0, 0.190, 0.193, 3, 0.0},     // 0.0228 ms/MB
+        {0, 0, 0, 33554432.0, 0.770, 0.850, 3, 0.0},    // 0.0229 ms/MB -> drops rule (b) on [8.46M, 33.55M]
     };
-    speed.measurement_series.push_back(std::move(ms));
+    f_fast_8m.speed_table.measurement_series.push_back(std::move(ms));
   }
-
-  plan::MemoryEntry e0;
-  e0.layer = 0;
-  e0.kind = plan::MemoryEntry::Kind::whole_layer;
-  e0.location = plan::MemoryLocation::pinned_ram;
-  e0.bytes = 2ull << 20;  // 2 MiB strictly between 1 MiB and 4 MiB points
-  plan::MemoryEntry e1;
-  e1.layer = 1;
-  e1.kind = plan::MemoryEntry::Kind::whole_layer;
-  e1.location = plan::MemoryLocation::pinned_ram;
-  e1.bytes = 1ull << 20;
-  plan::MemoryTable tbl(plan::MemoryTable::ObservedSizing{}, {e0, e1});
-
-  // Fits 2 MiB dense block priced via two-rule interpolation (0 bytes supplied in ResidencyBlock -> reads table).
+  plan::PlanFacts f_slow_8m = make_inkling_like_facts(2.65);
   {
-    plan::ResidencyInput in;
-    in.n_layers = 2;
-    in.vram_budget_bytes = 2ull << 20;
-    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 0, 1.0, 0});
-    const auto out = plan::choose_residency(tbl, speed, in);
-    check(out.layers.size() == 2 && out.layers[0].dense_on_device,
-          "Blocking 7: 2 MiB interpolated block between 1 MiB and 4 MiB points places cleanly from table");
+    plan::MeasurementSeries ms;
+    ms.varies = plan::MeasurementSeries::Varies::bytes;
+    ms.device = interfaces::WorkStage::Device::pcie_h2d;
+    ms.host_memory_class = plan::HostMemoryClass::pinned;
+    ms.points = {
+        {0, 0, 0, 16384.0, 0.042, 0.048, 3, 0.0},
+        {0, 0, 0, 8460288.0, 0.250, 0.289, 3, 0.0},     // 0.0342 ms/MB
+        {0, 0, 0, 33554432.0, 0.613, 0.630, 3, 0.0},    // 0.0183 ms/MB -> rule (b) intact
+    };
+    f_slow_8m.speed_table.measurement_series.push_back(std::move(ms));
   }
+  plan::DecodeLayoutReport r_fast, r_slow;
+  const auto res_fast = plan::decode_layout(f_fast_8m, &r_fast);
+  const auto res_slow = plan::decode_layout(f_slow_8m, &r_slow);
+  check(r_fast.ok && r_slow.ok && res_fast == res_slow,
+        "decode_layout produces identical residency despite PCIe interval_b_dropped jitter");
+  check(res_fast[0].kv_device_positions == 0 && res_fast[1].kv_device_positions == 0 &&
+            res_fast[2].kv_device_positions == 33280 && res_fast[3].kv_device_positions == 33280,
+        "full-attention KV kept resident while SWA KV never displaces routed experts");
+  check(res_fast[0].resident_experts == 128 && res_fast[1].resident_experts == 128,
+        "smaller NVFP4-size expert layers stay 100% resident before larger layers offload");
 
-  // Stop on first unfittable block: highest-ratio 2 MiB block fails 1.5 MiB budget -> lower-ratio 1 MiB
-  // block MUST NOT be placed afterwards.
-  {
-    plan::ResidencyInput in;
-    in.n_layers = 2;
-    in.vram_budget_bytes = (1ull << 20) + (512ull << 10);  // 1.5 MiB
-    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 2ull << 20, 1.0, 0});
-    in.blocks.push_back({1, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 20, 0.25, 0});
-    const auto out = plan::choose_residency(tbl, speed, in);
-    check(out.layers.size() == 2 && !out.layers[0].dense_on_device && !out.layers[1].dense_on_device,
-          "Blocking 7: stops on first unfittable block (does not skip to smaller lower-ratio block)");
-  }
-}
-
-void round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv() {
-  // PR4 Fix Round 2 Blocking 4 (Finding 7) reviewer probes:
-  // 1. Disk-only unmeasured probe: physics_estimate or 0-sample disk rate MUST refuse (!out.ok,
-  //    names disk scope, places ZERO blocks); real measured disk rate (sample_count >= 1) places cleanly.
-  {
-    plan::MemoryEntry disk_e;
-    disk_e.layer = 0;
-    disk_e.kind = plan::MemoryEntry::Kind::whole_layer;
-    disk_e.location = plan::MemoryLocation::disk;
-    disk_e.bytes = 2ull << 20;
-    plan::MemoryTable disk_tbl(plan::MemoryTable::ObservedSizing{}, {disk_e});
-
-    plan::ResidencyInput in;
-    in.n_layers = 1;
-    in.vram_budget_bytes = 4ull << 20;
-    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 2ull << 20, 1.0, 0});
-
-    // (a) physics_estimate disk rate -> MUST refuse, zero blocks placed!
-    {
-      plan::SpeedTable sp;
-      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::physics_estimate, 0, "disk", false};
-      const auto out = plan::choose_residency(disk_tbl, sp, in);
-      check(!out.ok && !out.missing_scopes.empty() && !out.layers[0].dense_on_device,
-            "Round 2 Blocking 4: physics_estimate disk rate refuses & places 0 blocks (" + out.note + ")");
-      check(out.note.find("disk") != std::string::npos,
-            "Round 2 Blocking 4: refusal names disk scope: " + out.note);
-    }
-
-    // (b) measurement with sample_count == 0 -> MUST refuse, zero blocks placed!
-    {
-      plan::SpeedTable sp;
-      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::measurement, 0, "disk", false};
-      const auto out = plan::choose_residency(disk_tbl, sp, in);
-      check(!out.ok && !out.layers[0].dense_on_device,
-            "Round 2 Blocking 4: 0-sample disk measurement refuses & places 0 blocks");
-    }
-
-    // (c) unmeasured / physics_estimate (sample_count == 0) PCIe rate -> MUST refuse, zero blocks placed!
-    {
-      plan::MemoryEntry pin_e = disk_e;
-      pin_e.location = plan::MemoryLocation::pinned_ram;
-      plan::MemoryTable pin_tbl(plan::MemoryTable::ObservedSizing{}, {pin_e});
-      plan::SpeedTable sp;
-      plan::MeasurementSeries ms;
-      ms.varies = plan::MeasurementSeries::Varies::bytes;
-      ms.device = interfaces::WorkStage::Device::pcie_h2d;
-      ms.host_memory_class = plan::HostMemoryClass::pinned;
-      ms.cpu_threads = 1;
-      const double b = double(2ull << 20);
-      ms.points = {{0, 0, 0, b, b / 1e7, b / 1e7, 0, 0.0}};
-      sp.measurement_series.push_back(std::move(ms));
-      const auto out = plan::choose_residency(pin_tbl, sp, in);
-      check(!out.ok && !out.missing_scopes.empty() && !out.layers[0].dense_on_device,
-            "Round 2 Blocking 4: unmeasured PCIe rate refuses & places 0 blocks (" + out.note + ")");
-    }
-
-    // (d) real measured disk rate (sample_count == 3) -> succeeds and places layer 0!
-    {
-      plan::SpeedTable sp;
-      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::measurement, 3, "disk", false};
-      const auto out = plan::choose_residency(disk_tbl, sp, in);
-      check(out.ok && out.missing_scopes.empty() && out.layers[0].dense_on_device,
-            "Round 2 Blocking 4: real measured disk rate (sample_count=3) places block cleanly");
-    }
-
-    // A contradicted series refuses even at an exact point with a good scalar rate.
-    {
-      plan::SpeedTable sp;
-      sp.disk_read_bytes_per_ms = {1e6, plan::TimeCountedBy::measurement, 3, "disk", false};
-      plan::MeasurementSeries series;
-      series.device = interfaces::WorkStage::Device::disk;
-      series.varies = plan::MeasurementSeries::Varies::bytes;
-      series.points = {{1, 0, 0, double(1 << 20), 10.0, 10.0, 4, 0.0},
-                       {1, 0, 0, double(2 << 20),  5.0,  5.0, 4, 0.0}};
-      sp.measurement_series = {series};
-      const auto out = plan::choose_residency(disk_tbl, sp, in);
-      check(!out.ok && !out.layers[0].dense_on_device && out.note.find("disk_read") != std::string::npos,
-            "B7: a contradicted disk series cannot fall back to the measured scalar rate");
-    }
-  }
-
-  // 2. Mixed dense + MoE + per-layer KV competition:
-  //    Layer 0: dense-only (n_experts=0) + full-attention KV (hit_rate=1.0)
-  //    Layer 1: MoE (n_experts=4, top_k=2, unmeasured physical upper bound hit_rate=1.0) +
-  //             sliding-window/sparse KV (hit_rate=0.25).
-  //    Under 4 MiB VRAM: dense layer 0 (1 MiB, ratio 1.0), layer 0 full KV (1 MiB, ratio 1.0),
-  //    and 2 MoE experts on layer 1 (1 MiB each, ratio 1.0) fit; sparse KV (hit_rate=0.25) is
-  //    outranked! Layer 0 has resident_experts==0 while MoE layer 1 has resident_experts==2 > 0!
-  {
-    plan::ResidencyInput in;
-    in.n_layers = 2;
-    in.vram_budget_bytes = 4ull << 20;
-    // Layer 0 dense + full-attention KV
-    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 20, 1.0, 0});
-    in.blocks.push_back({0, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 1.0, 512});
-    // Layer 1 MoE (4 experts, top_k=2, physical bound hit_rate=1.0, has_measured_hit=false) + sparse KV (0.25)
-    for (int e = 0; e < 4; ++e) {
-      plan::ResidencyBlock eb;
-      eb.layer = 1;
-      eb.kind = plan::ResidencyBlock::Kind::kExpert;
-      eb.expert = e;
-      eb.bytes = 1ull << 20;
-      eb.hit_rate = 1.0;
-      eb.top_k = 2;
-      eb.n_experts = 4;
-      eb.has_measured_hit = false;
-      in.blocks.push_back(eb);
-    }
-    in.blocks.push_back({1, plan::ResidencyBlock::Kind::kKvChunk, -1, 1ull << 20, 0.25, 512});
-
-    const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
-    check(out.ok && out.layers.size() == 2, "Round 2 Blocking 4: mixed dense+MoE+KV succeeds");
-    check(out.layers[0].dense_on_device && out.layers[0].kv_device_positions == 512 &&
-              out.layers[0].resident_experts == 0,
-          "Round 2 Blocking 4: layer 0 dense + full KV placed; resident_experts == 0");
-    check(out.layers[1].resident_experts == 2 && out.layers[1].kv_device_positions == 0,
-          "Round 2 Blocking 4: MoE layer 1 keeps 2 resident experts (not collapsed by dense layer 0) and beats sparse KV");
-  }
-
-  {
-    plan::ResidencyInput in;
-    in.n_layers = 2;
-    in.vram_budget_bytes = 128ull << 20;
-    in.blocks = {{0, plan::ResidencyBlock::Kind::kDense, -1, 512ull << 20},
-                 {1, plan::ResidencyBlock::Kind::kDense, -1, 64ull << 20}};
-    plan::SpeedTable speed;
-    {
-      plan::MeasurementSeries ms;
-      ms.varies = plan::MeasurementSeries::Varies::bytes;
-      ms.device = interfaces::WorkStage::Device::pcie_h2d;
-      ms.host_memory_class = plan::HostMemoryClass::pinned;
-      ms.cpu_threads = 1;
-      const double b1 = double(64ull << 20);
-      const double b2 = double(512ull << 20);
-      ms.points = {
-          {0, 0, 0, b1, b1 / double(8ull << 20), b1 / double(8ull << 20), 4, 0.0},
-          {0, 0, 0, b2, b2 / double(16ull << 20), b2 / double(16ull << 20), 4, 0.0},
-      };
-      speed.measurement_series.push_back(std::move(ms));
-    }
-    const auto arbitrary = plan::choose_residency(empty_table(), speed, in);
-    check(arbitrary.ok && !arbitrary.layers[0].dense_on_device && arbitrary.layers[1].dense_on_device,
-          "B7: arbitrary placement can select the faster per-byte second dense layer alone");
-    in.dense_prefix_only = true;
-    const auto prefix = plan::choose_residency(empty_table(), speed, in);
-    check(prefix.ok && !prefix.layers[0].dense_on_device && !prefix.layers[1].dense_on_device,
-          "B7: prefix placement cannot select the second dense layer alone");
-  }
-
-  {
-    plan::ResidencyInput in;
-    in.n_layers = 3;
-    in.dense_prefix_only = true;
-    in.uniform_moe_experts = true;
-    in.vram_budget_bytes = 4ull << 20;
-    in.blocks = {{0, plan::ResidencyBlock::Kind::kDense, -1, 1ull << 20},
-                 {1, plan::ResidencyBlock::Kind::kExpert, 0, 1ull << 20},
-                 {1, plan::ResidencyBlock::Kind::kExpert, 1, 1ull << 20},
-                 {2, plan::ResidencyBlock::Kind::kExpert, 0, 1ull << 20},
-                 {2, plan::ResidencyBlock::Kind::kExpert, 1, 1ull << 20}};
-    // The cap still occupies this slot in the layer where it saves no time.
-    in.blocks[3].hit_rate = 0;
-    const auto out = plan::choose_residency(empty_table(), speed_with_rate(1e9), in);
-    check(out.ok && out.layers[0].dense_on_device && out.layers[0].resident_experts == 0 &&
-              out.layers[1].resident_experts == 1 && out.layers[2].resident_experts == 1,
-          "B7: one common executable expert cap applies to MoE layers only");
-  }
+  // Case B: Deterministic unmeasured byte pricing (hand-plan open path) matches exact same layout.
+  plan::PlanFacts f_det = make_inkling_like_facts(2.65);
+  f_det.price_unmeasured_transfers_by_bytes = true;
+  plan::DecodeLayoutReport r_det;
+  const auto res_det = plan::decode_layout(f_det, &r_det);
+  check(r_det.ok && res_det == res_fast,
+        "unmeasured hand-plan decode_layout matches identical deterministic residency");
 }
 
 }  // namespace
 
 int main() {
-  greedy_kv_beats_cold_experts();
-  greedy_tight_budget_ranks_ratio();
-  first_load_declared_scenario();
-  measured_dist_drives_ordering();
+  test_per_layer_kv_beats_sparse_and_cold();
+  greedy_kv_and_tight_budget();
+  measured_round_mix_and_refusals();
+  dense_prefix_and_uniform_experts_at_load();
+  deterministic_decode_layout_under_jitter();
   resplit_v1_noop();
-  two_rule_interpolation_and_stop_on_unfit();
-  round2_blocking4_disk_unmeasured_and_mixed_dense_moe_kv();
   return flyx::test::finish("residency_test");
 }

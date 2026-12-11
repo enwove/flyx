@@ -27,8 +27,8 @@ std::vector<uint8_t> bytes_of(const T* p, size_t n) {
 // take no relative bias and read no uninitialized register, under compute-sanitizer too) also run against the
 // kernel without attn_full_tiles (both on the one-head kernel, which the option changes), whose bits they must give:
 // the one-head kernel with full tiles, and the pass's other blocks, a KV head's three query heads in one (the
-// grouped kernel, attn_gqa_block=1 without a table; the wide kernel, attn_gqa_block=2), whose last warp holds
-// such rows too.
+// grouped kernel, attn_gqa_block=1 without a table, with 32 rows of each head; attn_gqa_block=2, with 64), whose last
+// warp holds such rows too.
 void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
   constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
   for (const int window : {1024, 0}) {
@@ -88,7 +88,7 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
           check("rel_flash_heads, full tiles against none, " + tag, run(-1, false, true, 0) == none);
           check("rel_flash_heads, the grouped kernel against a head a block without full tiles, " + tag,
                 run(-1, false, true, 1) == none && run(-1, true, true, 1) == none8);
-          check("rel_flash_heads, the wide kernel against a head a block without full tiles, " + tag,
+          check("rel_flash_heads, 64 rows of each head against a head a block without full tiles, " + tag,
                 run(-1, false, true, 2) == none && run(-1, true, true, 2) == none8);
         }
         for (void* p : {static_cast<void*>(q), static_cast<void*>(r), static_cast<void*>(bias),

@@ -18,7 +18,7 @@
 
 namespace flyx::plan {
 
-struct QuotedCandidate;
+struct PlanTrafficOverlay;
 
 // Static move cost precomputed once per candidate at PlanTable::build (moves
 // depend only on baked state and candidate plan, never on (c, r)).
@@ -27,6 +27,10 @@ struct PrecomputedMove {
   bool proven = false;
   double move_out_ms = 0;
   double move_back_ms = 0;
+  double move_out_noise_ms = 0;
+  double move_back_noise_ms = 0;
+  std::string missing;
+  bool operator==(const PrecomputedMove&) const = default;
 };
 
 // Exact breakdown of one unit's price (used by both price() and PlanTable).
@@ -35,6 +39,9 @@ struct UnitPriceBreakdown {
   double move_out_ms = 0;
   double pass_ms = 0;
   double move_back_ms = 0;
+  double move_out_noise_ms = 0;
+  double pass_noise_ms = 0;
+  double move_back_noise_ms = 0;
   std::vector<StageTimeBound> bounds;
 };
 
@@ -44,8 +51,8 @@ struct UnitPriceBreakdown {
 // this exact function. Zero-alloc when `scratch`, `pass_buf`, `precomputed_move`,
 // `precomputed_inputs`, and `precomputed_pkey` are supplied with `collect_bounds == false`.
 UnitPriceBreakdown price_detailed(const BakedState& baked, const OffloadPlan& plan, const WorkKey& key,
-                                  const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
-                                  bool collect_bounds = false, const QuotedCandidate* quote = nullptr,
+                                  SessionKvState session_kv, const PassPricer& pricer, const MoveCost& moves, const PassRules& rules,
+                                  bool collect_bounds = false, const PlanTrafficOverlay* quote = nullptr,
                                   PassPricerScratch* scratch = nullptr, std::vector<PassShape>* pass_buf = nullptr,
                                   const PrecomputedMove* precomputed_move = nullptr,
                                   std::span<const interfaces::LayerPlacementInput> precomputed_inputs = {},
@@ -62,12 +69,12 @@ PricedTime price(const BakedState& baked, const OffloadPlan& plan, int context_p
 // context, rows, and session KV split). Moves are per-unit (one round trip for
 // the whole launch). Unpriceable anywhere refuses.
 PricedTime price_fused(const BakedState& baked, const OffloadPlan& plan,
-                       std::span<const RequestShape> requests, const PassPricer& pricer,
+                       std::span<const RequestShape> requests, SessionKvState session_kv, const PassPricer& pricer,
                        const MoveCost& moves, const PassRules& rules);
 
 // Price every applicable independent transfer term attached to `quote`
 // (PCIe H2D or disk reads across prefill passes and optionally decode rounds).
-bool price_independent_transfers(const QuotedCandidate* quote, std::span<const PassShape> passes, BatchKind kind,
+bool price_independent_transfers(const PlanTrafficOverlay* quote, std::span<const PassShape> passes, BatchKind kind,
                                  const TimeSource& time, bool include_decode, double* extra_ms,
                                  std::string* missing = nullptr, bool* contradicted = nullptr);
 

@@ -436,7 +436,8 @@ void bench_moe() {
 // blocks do not divide K is skipped.  3 warm-up and 10 timed calls, and the FNV-1a hash of the outputs (a kernel
 // change that keeps the bits keeps it).  Under fp4 a line after a result says which of moe_w4a4's kernels its 13
 // calls took and how many of the launches were fallbacks (the launcher's counts, path_taken): with `tma` the ring
-// with the experts' scales in TMA boxes, where the device and the driver run it.
+// with the experts' scales in TMA boxes, where the device and the driver run it and the tasks are of 64 rows (a
+// chunk of the pass of more pairs than 64 times the bank's experts takes tasks of 128 rows: the tiles).
 void bench_moe_prefill(int argc, char** argv) {
   const std::string type = argc > 2 ? argv[2] : "all";
   const int rows = argc > 3 ? std::atoi(argv[3]) : 1024;

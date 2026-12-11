@@ -280,4 +280,58 @@ std::vector<double> bound_rows_per_expert(int n_experts, int top_k, int rows, co
   return out;
 }
 
+interfaces::LayerWorkInput::ScalarExpertSummary scalar_expert_summary(int n_experts, int top_k, int rows,
+                                                                      int resident_count, const ExpertTouch& touch) {
+  interfaces::LayerWorkInput::ScalarExpertSummary s;
+  const int E = std::max(0, n_experts);
+  const int res = std::clamp(resident_count, 0, E);
+  const int non_res = E - res;
+  s.resident_count = res;
+  s.counted_by = (touch.kind == ExpertTouchKind::measured_mean) ? interfaces::BytesCountedBy::measurement
+                                                                : interfaces::BytesCountedBy::bound;
+  if (E <= 0 || top_k <= 0 || rows <= 0) return s;
+  if (touch.distinct > 0 && touch.touched_rows > 0.0 && non_res > 0) {
+    const int placed = std::min(touch.distinct, non_res);
+    s.cold_distinct = double(placed);
+    s.cold_rows = touch.touched_rows * (double(placed) / double(touch.distinct));
+  }
+  const double cold_rows_raw = touch.touched_rows >= 0.0 ? touch.touched_rows : 0.0;
+  const double hot_rows = std::max(0.0, double(rows) * double(top_k) - cold_rows_raw);
+  if (hot_rows > 0.0 && res > 0) {
+    const int hot_distinct =
+        std::min<int>(res, std::max(1, int(std::min<int64_t>(int64_t(res), int64_t(rows) * int64_t(top_k)))));
+    s.hot_distinct = double(hot_distinct);
+    s.hot_rows = hot_rows;
+  }
+  return s;
+}
+
+double decode_distinct_probability(int rows, double hit_per_row) {
+  if (rows <= 0 || hit_per_row <= 0) return 0;
+  if (hit_per_row >= 1) return 1;
+  if (rows == 1) return hit_per_row;
+  return -std::expm1(double(rows) * std::log1p(-hit_per_row));
+}
+
+interfaces::LayerWorkInput::ScalarExpertSummary decode_expert_summary(int n_experts, int top_k, int rows,
+                                                                      int resident_count, const ExpertTouch& touch) {
+  if (touch.kind == ExpertTouchKind::measured_mean || n_experts <= 0)
+    return scalar_expert_summary(n_experts, top_k, rows, resident_count, touch);
+
+  // Uniform routing is the unseen-placement prior. Assignments within a row
+  // are distinct, so one expert is hit with probability top_k / n_experts.
+  // Distinct weights are billed once per round even when several rows use them.
+  const double per_row = double(std::clamp(top_k, 0, n_experts)) / n_experts;
+  const double distinct = decode_distinct_probability(rows, per_row);
+  interfaces::LayerWorkInput::ScalarExpertSummary result;
+  result.counted_by = interfaces::BytesCountedBy::routing_expectation;
+  result.resident_count = std::clamp(resident_count, 0, n_experts);
+  const int cold = n_experts - result.resident_count;
+  result.cold_distinct = cold * distinct;
+  result.hot_distinct = result.resident_count * distinct;
+  result.cold_rows = cold * per_row * rows;
+  result.hot_rows = result.resident_count * per_row * rows;
+  return result;
+}
+
 }  // namespace flyx::plan

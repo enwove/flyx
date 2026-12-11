@@ -40,6 +40,7 @@
 #include "apps/common/version.h"
 #include "apps/flyx-cli/monitor.h"
 #include "apps/flyx-cli/pack.h"
+#include "apps/flyx-cli/shape_flags.h"
 #include "core/exec/engine.h"
 #include "core/exec/request.h"
 #include "core/exec/telemetry.h"
@@ -73,10 +74,19 @@ struct Args {
   bool n_given = false;     // -n was on the command line (a prompt set's default is its own)
   std::string json_file;    // --json FILE: the record goes there, not to stdout
   std::string prompts, suffix;  // bench --prompts FILE.jsonl, --suffix S
+  bool reuse_session = false;  // bench: preserve one session across the prompt set
   int limit = 0;                // bench --limit N: the first N prompts of the set (0: all)
   std::vector<std::string> images;   // run --image FILE (repeatable)
   std::vector<std::string> read_files;  // -f FILE, --chat-template FILE: read as the command line is parsed
   std::vector<std::string> command;  // the command line, for a prompt set's record
+  std::string out_file;       // solve-plan --out FILE
+  int solve_rows = 32768;     // solve-plan --rows N
+  int solve_max_sub_rows = 16384; // solve-plan --max-sub-rows N
+  int solve_pass_rows = 0;    // solve-plan --solve-pass-rows N (optional single-shape filter)
+  int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
+  std::string solve_order;    // solve-plan --solve-order lbl|pbp
+  std::string solve_plan_name; // solve-plan --plan-name NAME
+  apps::ShapeFlags shape;   // bench --shape-*: the 2D shape a request is forced to (apps/flyx-cli/shape_flags.h)
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -121,15 +131,24 @@ constexpr int kPromptSetMaxNew = 512;
                "                       {\"question\": \"...\"} one user message, the question then --suffix; chats\n"
                "                       without thinking. Every prompt is checked before the first runs. The record\n"
                "                       has each prompt's tokens, its answer's (the end token last) and every\n"
-               "                       round's [tokens, accepted drafts, 1 when its last token was a draft]\n"
+               "                       round's [tokens, accepted drafts, 1 when its last token was a draft].\n"
+               "                       Each object may also carry \"prefill_chunk\": N (1..INT_MAX, this request's\n"
+               "                       prefill pass width through the same forced-width path as --prefill-chunk,\n"
+               "                       restored after so nothing leaks to the next request) and \"prefix_reuse\":\n"
+               "                       bool (default true; false prefills from token 0, skipping prefix-cache\n"
+               "                       lookup/reuse for a repeated prompt).\n"
+               "                       With the new planner, \"uniform_decode_experts\": true requires the\n"
+               "                       largest uniform routed-expert placement that fits for decode.\n"
+               "  --reuse-session      bench --prompts: run every request in one session\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
                "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
-               "  -v                   verbose\n"
+               "%s"
+                "  -v                   verbose\n"
                "the engine:\n%s",
-               apps::engine_flags_help(EngineOptions{}.max_ctx).c_str());
+               apps::shape_flags_help().c_str(), apps::engine_flags_help(EngineOptions{}.max_ctx).c_str());
   std::exit(asked ? 0 : 2);
 }
 
@@ -146,7 +165,7 @@ Args parse(int argc, char** argv) {
   if (argc >= 2 && (asks_help(argv[1]) || std::strcmp(argv[1], "help") == 0)) usage(true);
   if (argc < 2) usage();
   a.cmd = argv[1];
-  static const char* const kCommands[] = {"run", "chat", "bench", "tokenize", "template"};
+  static const char* const kCommands[] = {"run", "chat", "bench", "tokenize", "template", "solve-plan"};
   if (std::none_of(std::begin(kCommands), std::end(kCommands), [&](const char* c) { return a.cmd == c; }))
     bad_usage("unknown command '" + a.cmd + "'");
   if (argc < 3) bad_usage(a.cmd + " needs a model: a .gguf or .flyx file, or a Hugging Face name");
@@ -187,12 +206,30 @@ Args parse(int argc, char** argv) {
       if (i + 1 < argc && argv[i + 1][0] != '-') a.json_file = next();
     } else if (s == "--prompts") a.prompts = next();
     else if (s == "--suffix") a.suffix = next();
+    else if (s == "--reuse-session") a.reuse_session = true;
     else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
     else if (s == "--strict") {
       if (a.cmd != "bench") bad_usage("--strict applies to bench");
       a.strict = true;
     } else if (s == "--rounds") a.rounds = next();
-    else if (apps::engine_flag(s, next, &a.engine)) {
+    else if (a.cmd == "solve-plan" && s == "--out") a.out_file = next();
+    else if (a.cmd == "solve-plan" && s == "--rows") a.solve_rows = apps::whole_flag("--rows", next(), 1, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--max-sub-rows")
+      a.solve_max_sub_rows = apps::whole_flag("--max-sub-rows", next(), 0, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--solve-pass-rows")
+      a.solve_pass_rows = apps::whole_flag("--solve-pass-rows", next(), 1, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--solve-sub-rows")
+      a.solve_sub_rows = apps::whole_flag("--solve-sub-rows", next(), 0, INT_MAX);
+    else if (a.cmd == "solve-plan" && s == "--solve-order") {
+      a.solve_order = next();
+      if (a.solve_order != "lbl" && a.solve_order != "layer_by_layer" && a.solve_order != "pbp" &&
+          a.solve_order != "pass_by_pass") {
+        bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
+      }
+    } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
+    else if (apps::shape_flag(s, next, &a.shape)) {
+      if (a.cmd != "bench") bad_usage(s + " applies to bench");
+    } else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
     } else if (a.extra.empty() && !s.empty() && s[0] != '-') a.extra = s;
@@ -334,6 +371,7 @@ std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
   o.elastic_load = !a.strict;
+  if (a.shape.given || a.shape.facts) o.movable_residency = true;  // dense weights move only where the open bound them so
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {
@@ -624,7 +662,11 @@ const char* kv_name(int kv) {
 bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, std::string* err) {
   rq->chat_options.enable_thinking = false;
   rq->split_output = false;
+  rq->prefill_chunk_override = 0;
+  rq->uniform_decode_experts = false;
+  rq->prefix_reuse = true;
   if (!j.is_object()) return *err = "not a JSON object", false;
+  bool have_prompt = false;
   if (j.contains("ids")) {
     const ojson& ids = j["ids"];
     if (!ids.is_array() || ids.empty()) return *err = "\"ids\" is not a list of token ids", false;
@@ -634,14 +676,34 @@ bool prompt_set_request(const ojson& j, const std::string& suffix, Request* rq, 
       rq->tokens.push_back(t.get<int32_t>());
     }
     rq->chat = false;
-    return true;
-  }
-  if (j.contains("messages")) return messages_from_openai(j["messages"], &rq->messages, err);
-  if (j.contains("question") && j["question"].is_string()) {
+    have_prompt = true;
+  } else if (j.contains("messages")) {
+    if (!messages_from_openai(j["messages"], &rq->messages, err)) return false;
+    have_prompt = true;
+  } else if (j.contains("question") && j["question"].is_string()) {
     rq->messages = {msg("user", j["question"].get<std::string>() + suffix)};
-    return true;
+    have_prompt = true;
   }
-  return *err = "a line needs \"ids\", \"messages\" or \"question\" (a string)", false;
+  if (!have_prompt) return *err = "a line needs \"ids\", \"messages\" or \"question\" (a string)", false;
+  // Optional per-request controls (documented in usage: --prompts): validated with line numbers like the prompt.
+  if (j.contains("prefill_chunk")) {
+    const ojson& pc = j["prefill_chunk"];
+    if (!pc.is_number_integer()) return *err = "\"prefill_chunk\" is not a positive integer", false;
+    const int64_t v = pc.get<int64_t>();
+    if (v < 1 || v > INT_MAX) return *err = "\"prefill_chunk\" is not in 1..INT_MAX", false;
+    rq->prefill_chunk_override = int(v);
+  }
+  if (j.contains("uniform_decode_experts")) {
+    const auto& uniform = j["uniform_decode_experts"];
+    if (!uniform.is_boolean()) return *err = "\"uniform_decode_experts\" is not a boolean", false;
+    rq->uniform_decode_experts = uniform.get<bool>();
+  }
+  if (j.contains("prefix_reuse")) {
+    const ojson& pr = j["prefix_reuse"];
+    if (!pr.is_boolean()) return *err = "\"prefix_reuse\" is not a boolean", false;
+    rq->prefix_reuse = pr.get<bool>();
+  }
+  return true;
 }
 
 // Whether a round's last token was one of its drafts.  A draft that is the target's choice and a stop token ends the
@@ -661,6 +723,31 @@ bool last_token_drafted(const flyx_round_result& r) {
     if (child == -2) return false;  // token k is the target's own (only the last can be)
     at = child;
   }
+  return true;
+}
+
+// bench --shape-*: forces the 2D shape every request of the run takes (Engine::set_forced_shape) and writes the
+// executor's facts (--shape-facts) into the record.  False, an error printed: the shape cannot be run exactly.
+bool setup_shape(Engine& e, const Args& a, nlohmann::json* record) {
+  if (a.shape.facts) {
+    const nlohmann::json facts = apps::shape_facts_json(e);
+    if (record) (*record)["shape_facts"] = facts;
+    const std::string text = facts.dump(1) + "\n";
+    if (!a.shape.facts_file.empty()) {
+      std::ofstream f(os::to_path(a.shape.facts_file), std::ios::binary);
+      f << text;
+      if (!f) return std::fprintf(stderr, "error: cannot write %s\n", a.shape.facts_file.c_str()), false;
+    } else if (!a.json) {
+      std::fwrite(text.data(), 1, text.size(), stdout);
+      std::fflush(stdout);
+    }
+  }
+  if (!a.shape.given) return true;
+  ForcedShape shape;
+  std::string err;
+  if (!apps::build_forced_shape(e, a.shape, &shape, &err) || !e.set_forced_shape(shape, &err))
+    return std::fprintf(stderr, "error: forced shape: %s\n", err.c_str()), false;
+  if (record) (*record)["shape"] = apps::forced_shape_json(shape);
   return true;
 }
 
@@ -702,6 +789,8 @@ int cmd_bench_prompts(const Args& a) {
 
   auto e = load(a);
   print_load_adjustments(*e);
+  nlohmann::json shape_record = nlohmann::json::object();
+  if (!setup_shape(*e, a, &shape_record)) return 1;
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -753,6 +842,14 @@ int cmd_bench_prompts(const Args& a) {
                            {"load_adjustments", load_adjustments(*e)},
                            {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")}};
+  for (auto& [key, value] : shape_record.items()) record[key] = value;
+  {
+    flyx_memory_info mem{};
+    const flyx_backend_api* api = e->api();
+    if (api->memory && api->memory(e->bmodel(), &mem) == 0)
+      record["memory"] = {{"weights", mem.weights}, {"workspace", mem.workspace}, {"free", mem.free},
+                          {"total", mem.total}, {"process", mem.process}};
+  }
   std::vector<std::string> lines;  // a prompt's record each
   long tok = 0, rounds = 0, ended = 0;
   double ms = 0;
@@ -784,11 +881,15 @@ int cmd_bench_prompts(const Args& a) {
     text += " ]\n}\n";
     return write_record(text, a, out) && error.empty() ? 0 : 1;
   };
+  std::optional<Session> shared;
+  if (a.reuse_session) shared.emplace(e.get());
   for (size_t i = 0; i < prepared.size(); ++i) {
     const PreparedRequest ran = std::move(prepared[i]);  // its grammar's state goes with it once the prompt has run
     const GenerateRequest& gen = ran.gen;
     std::string err;
-    Session s(e.get());
+    std::optional<Session> fresh;
+    if (!shared) fresh.emplace(e.get());
+    Session& s = shared ? *shared : *fresh;
     const uint64_t epoch = e->plan_epoch();
     // The reply's tokens as they are shown (no stop strings here: all of them), then the end token that ended it.
     std::vector<int32_t> ids;
@@ -803,11 +904,19 @@ int cmd_bench_prompts(const Args& a) {
     s.trace_rounds = &which;
     s.trace_ms = &when;
     GenerateResult res;
-    if (!s.init(&err) || generate(s, gen, sink, &res, &err) != 0) {
+    // Every round read: rows verified, drafts accepted, tokens, the round plan, its cost and the time since the last.
+    nlohmann::json round_detail = nlohmann::json::array();
+    GenerateRequest timed_gen = gen;
+    timed_gen.on_round_detail = [&round_detail](const GenerateRequest::RoundDetail& r) {
+      round_detail.push_back({r.rows, r.accepted, r.tokens, r.round, r.took_ms, r.interval_ms});
+    };
+    const double request_started_s = os::unix_seconds();
+    if ((!s.seq() && !s.init(&err)) || generate(s, timed_gen, sink, &res, &err) != 0) {
       const std::string error = a.prompts + " line " + std::to_string(line_of[i]) + ": " + err;
       std::fprintf(stderr, "error: %s\n", error.c_str());
       return finish(error);
     }
+    const double request_finished_s = os::unix_seconds();
     s.trace = nullptr;
     s.trace_rounds = nullptr;
     s.trace_ms = nullptr;
@@ -828,9 +937,10 @@ int cmd_bench_prompts(const Args& a) {
                                 : u.finish_reason == FLYX_FINISH_LENGTH ? "length"
                                                                         : "other";
     std::fprintf(stderr,
-                 "%4zu/%zu | prompt %3d tok | prefill %6.1f ms | %3d tok %7.1f ms = %6.1f tok/s | %.2f tok/round "
+                 "%4zu/%zu | prompt %3d tok | plan %6.1f ms | prefill %6.1f ms | %3d tok %7.1f ms = %6.1f tok/s | %.2f tok/round "
                  "| %s\n",
-                 i + 1, prepared.size(), u.prompt_tokens, u.prefill_ms, u.new_tokens, u.decode_ms,
+                 i + 1, prepared.size(), u.prompt_tokens, res.plan_ms, std::max(0.0, u.prefill_ms - res.plan_ms),
+                 u.new_tokens, u.decode_ms,
                  u.decode_ms > 0 ? (u.new_tokens - 1) * 1000.0 / u.decode_ms : 0,
                  u.rounds ? double(u.new_tokens - 1) / u.rounds : 0, finish_reason);
     tok += u.new_tokens - 1;
@@ -852,8 +962,15 @@ int cmd_bench_prompts(const Args& a) {
         plan = nlohmann::json::parse(plan_record_json(r), nullptr, false);
     }
     lines.push_back(nlohmann::json{{"i", i},
+                                   {"request_started_unix_s", request_started_s},
+                                   {"request_finished_unix_s", request_finished_s},
                                    {"prompt_tokens", u.prompt_tokens},
-                                   {"prefill_ms", u.prefill_ms},
+                                   {"plan_ms", res.plan_ms},
+                                   {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
+                                   {"prefill_chunk", gen.prefill_chunk_override > 0 ? gen.prefill_chunk_override
+                                                                                    : e->prefill_chunk()},
+                                   {"prefix_reuse", gen.prefix_reuse},
+                                   {"uniform_decode_experts", gen.uniform_decode_experts},
                                    {"new_tokens", u.new_tokens},
                                    {"decode_ms", u.decode_ms},
                                    {"rounds", u.rounds},
@@ -866,6 +983,9 @@ int cmd_bench_prompts(const Args& a) {
                                    {"round_ms_learned", learned},
                                    {"plan", plan},
                                    {"plan_changes", plan_changes_since(*e, epoch)},
+                                   {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
+                                   {"forced_shape", a.shape.given ? apps::forced_report_json(e->forced_shape_report())
+                                                                  : nlohmann::json(nullptr)},
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -882,6 +1002,9 @@ int cmd_bench(const Args& a) {
   if (!open_record(a, &out)) return 1;
   auto e = load(a);
   print_load_adjustments(*e);
+  nlohmann::json shape_record = nlohmann::json::object();
+  if (!setup_shape(*e, a, &shape_record)) return 1;
+  if (a.shape.facts && !a.shape.given && !a.json) return 0;  // facts alone
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
   nlohmann::json record = {{"model", a.model},
@@ -898,6 +1021,7 @@ int cmd_bench(const Args& a) {
                            {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
+  for (auto& [key, value] : shape_record.items()) record[key] = value;
   const char* prompts[] = {
       "Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",
       "Explain how a CPU cache works to a new engineer, with a concrete example of a cache miss.",
@@ -936,7 +1060,8 @@ int cmd_bench(const Args& a) {
     ms += u.decode_ms;
     rounds += u.rounds;
     record["prompts"].push_back({{"prompt_tokens", u.prompt_tokens},
-                                 {"prefill_ms", u.prefill_ms},
+                                 {"plan_ms", res.plan_ms},
+                                 {"prefill_ms", std::max(0.0, u.prefill_ms - res.plan_ms)},
                                  {"new_tokens", u.new_tokens},
                                  {"decode_ms", u.decode_ms},
                                  {"rounds", u.rounds},
@@ -1017,6 +1142,103 @@ int cmd_template(const Args& a) {
   return 0;
 }
 
+int cmd_solve_plan(const Args& a) {
+  Args load_args = a;
+  if (load_args.engine.max_ctx < load_args.solve_rows) {
+    load_args.engine.max_ctx = load_args.solve_rows + 512;
+  }
+  auto e = load(load_args);
+  plan::PrefillBudgets b;
+  std::string err;
+  plan::HandPlanShape shape;
+  shape.rows = a.solve_rows;
+  shape.order = interfaces::ManifestOrder::layer_by_layer;
+  shape.sub_rows = std::min(a.solve_max_sub_rows > 0 ? a.solve_max_sub_rows : a.solve_rows, a.solve_rows);
+  if (!e->prefill_budgets(shape, &b, &err)) {
+    std::fprintf(stderr, "error: prefill_budgets: %s\n", err.c_str());
+    return 1;
+  }
+  std::fprintf(stderr, "runtime prefill budgets: device %.1f MiB, pinned %.1f MiB, ram %.1f MiB\n",
+               double(b.device_bytes) / double(1ull << 20), double(b.pinned_bytes) / double(1ull << 20),
+               double(b.ram_bytes) / double(1ull << 20));
+  std::vector<plan::HandPlanShape> forced_cands;
+  if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
+    plan::HandPlanShape sh;
+    sh.rows = a.solve_rows;
+    const int pr = a.solve_pass_rows > 0 ? a.solve_pass_rows : a.solve_rows;
+    sh.pass_rows = (pr < a.solve_rows) ? pr : 0;
+    const bool is_lbl = a.solve_order == "lbl" || a.solve_order == "layer_by_layer" ||
+                        (a.solve_order.empty() && a.solve_sub_rows > 0 && a.solve_sub_rows < pr);
+    sh.order = is_lbl ? interfaces::ManifestOrder::layer_by_layer : interfaces::ManifestOrder::pass_by_pass;
+    sh.sub_rows = is_lbl ? (a.solve_sub_rows > 0 ? a.solve_sub_rows : pr) : 0;
+    forced_cands.push_back(sh);
+  }
+  plan::ResidencySolverResult solved;
+  if (!e->solve_prefill_plan(a.solve_rows, load_args.engine.max_ctx, a.solve_max_sub_rows, a.solve_plan_name,
+                              &solved, &err, 0.0, forced_cands)) {
+    std::fprintf(stderr, "error: solve_prefill_plan: %s\n", err.c_str());
+    return 1;
+  }
+  if (!solved.evaluated_shapes.empty()) {
+    std::fprintf(stderr, "solve candidate shapes (%zu):\n", solved.evaluated_shapes.size());
+    for (const auto& cs : solved.evaluated_shapes) {
+      const int c_pr = cs.shape.pass_rows > 0 ? cs.shape.pass_rows : cs.shape.rows;
+      const char* c_ord = cs.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp";
+      if (cs.feasible) {
+        const uint64_t total_weights = 0;  // printed per-category below
+        (void)total_weights;
+        std::fprintf(
+            stderr,
+            "  cand pass_rows=%d order=%s sub_rows=%d pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f "
+            "vmm=%.1f dec_cb=%.1f kv_rel=%.1f tr_vmm=%.1f | held=%.1f res=%.1f pin=%.1f pg=%.1f priv=%.1f "
+            "h2d=%.1f d2h=%.1f stg=%.1f MiB | FEASIBLE\n",
+            c_pr, c_ord, cs.shape.sub_rows, cs.pull_ahead, cs.stage_ahead, cs.total_ms, cs.pass_ms, cs.compute_ms,
+            cs.exposed_transfer_ms, cs.vmm_pass_ms, cs.decode_copy_back_ms, cs.kv_reload_ms, cs.transition_vmm_ms,
+            double(cs.held_vram_bytes) / double(1ull << 20), double(cs.resident_weight_bytes) / double(1ull << 20),
+            double(cs.pinned_peak_bytes) / double(1ull << 20), double(cs.pageable_bytes) / double(1ull << 20),
+            double(cs.private_host_ram_bytes) / double(1ull << 20), double(cs.h2d_total_bytes) / double(1ull << 20),
+            double(cs.d2h_total_bytes) / double(1ull << 20), double(cs.stage_bytes_total) / double(1ull << 20));
+      } else {
+        std::fprintf(stderr, "  cand pass_rows=%d order=%s sub_rows=%d | INFEASIBLE: %s\n", c_pr, c_ord,
+                     cs.shape.sub_rows, cs.error.c_str());
+      }
+    }
+  }
+  std::fprintf(stderr,
+               "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "
+               "ttft=%.1f ms (pass=%.1f comp=%.1f exp=%.1f vmm=%.1f | dec_cb=%.1f kv_reload=%.1f trans_vmm=%.1f) | "
+               "dec_only=%.1f MiB tail_ovlp=%.1f MiB non_ovlp=(pin=%.1f, pg=%.1f) MiB kv_reload=%.1f MiB | "
+               "held=%.1f MiB res=%.1f MiB pinned=%.1f MiB pg=%.1f MiB privRAM=%.1f MiB\n",
+               solved.hand_plan.shape.pass_rows > 0 ? solved.hand_plan.shape.pass_rows : solved.hand_plan.shape.rows,
+               solved.hand_plan.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp",
+               solved.hand_plan.shape.sub_rows, solved.hand_plan.pull_ahead, solved.hand_plan.stage_ahead,
+               solved.timing.ttft_ms, solved.timing.pass_ms, solved.timing.compute_total_ms,
+               solved.timing.exposed_transfer_total_ms, solved.timing.vmm_pass_total_ms,
+               solved.timing.decode_copy_back_ms, solved.timing.kv_reload_ms, solved.timing.transition_vmm_ms,
+               double(solved.timing.decode_only_weight_bytes) / double(1ull << 20),
+               double(solved.timing.tail_overlapped_decode_bytes) / double(1ull << 20),
+               double(solved.timing.non_overlappable_pinned_bytes) / double(1ull << 20),
+               double(solved.timing.non_overlappable_pageable_bytes) / double(1ull << 20),
+               double(solved.timing.kv_reload_bytes) / double(1ull << 20),
+               double(solved.held_vram_bytes) / double(1ull << 20),
+               double(solved.resident_weight_bytes) / double(1ull << 20),
+               double(solved.pinned_peak_bytes) / double(1ull << 20),
+               double(solved.walk_result.private_pageable_bytes) / double(1ull << 20),
+               double(solved.private_host_ram_bytes) / double(1ull << 20));
+  if (!a.out_file.empty()) {
+    std::ofstream ofs(os::to_path(a.out_file), std::ios::binary);
+    ofs << solved.plan_json;
+    if (!ofs) {
+      std::fprintf(stderr, "error: cannot write %s\n", a.out_file.c_str());
+      return 1;
+    }
+    std::fprintf(stderr, "wrote solved plan JSON to %s\n", a.out_file.c_str());
+  } else {
+    print(solved.plan_json);
+  }
+  return 0;
+}
+
 // Whether the executable was called by this name (the last part of argv[0], without a ".exe").
 bool called_as(const char* argv0, std::string_view name) {
   std::string_view s = argv0 ? argv0 : "";
@@ -1069,7 +1291,7 @@ int run_command(int argc, char** argv) {
   if (!writes_no_input(a)) return 1;  // the files named here, before a Hub model is fetched; again for what it adds
   {  // a Hugging Face name: its files fetched; the drafters only for the commands that draft
     std::string err;
-    const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench";
+    const bool engine = a.cmd == "run" || a.cmd == "chat" || a.cmd == "bench" || a.cmd == "solve-plan";
     EngineOptions files_only;
     files_only.speculative = false;
     files_only.vision = false;
@@ -1086,5 +1308,6 @@ int run_command(int argc, char** argv) {
   if (a.cmd == "bench") return cmd_bench(a);
   if (a.cmd == "tokenize") return cmd_tokenize(a);
   if (a.cmd == "template") return cmd_template(a);
+  if (a.cmd == "solve-plan") return cmd_solve_plan(a);
   usage();
 }

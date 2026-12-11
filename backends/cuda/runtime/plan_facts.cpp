@@ -23,6 +23,8 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   if (!m || !out) return -1;
   if (device_lost()) return fail_device_lost();
   *out = {};
+  out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
+  out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
   const OffloadRuntime* o = m->offload.get();
   if (!o || (!o->maps_experts() && !o->experts())) return 0;  // nothing offloaded: no choice to report
   try {
@@ -72,8 +74,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->resident = resident;
     o->switch_counts(&out->pool_start_seconds, &out->exchange_seconds, &out->exchanges, &out->redistribute_seconds,
                      &out->redistributed_pages);
-    out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
-    out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
     return 0;
   } catch (const std::exception& e) {
     return fail_exception(e, "plan_facts: ");

@@ -891,7 +891,8 @@ void tune_flash_gqa() {
 // ---- relative-position attention's prompt passes: the query heads a block (rel_flash) ------------------------------
 // Inkling-2-Mini's head shape (24 query heads over 8 KV heads, head dim 128, d_rel 16, bias extent and window 1024): a
 // sliding-window pass of 4096 rows over a ring cache, with a KV head's query group a block (32 rows of each head, or
-// 64: the wide kernel) and with a head a block (the same bits), over binary16 caches and FP8 ones.
+// 64: k_rel_flash_prefill_gqa3's four row warps a head) and with a head a block (the same bits), over binary16 caches
+// and FP8 ones.
 void tune_rel_flash_cache(bool fp8) {
   constexpr int nh = 24, nkv = 8, hd = 128, d_rel = 16, extent = 1024, window = 1024, rows = 4096;
   constexpr int ring = window + rows, position = 65536;

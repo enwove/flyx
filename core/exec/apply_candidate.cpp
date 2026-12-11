@@ -94,6 +94,26 @@ bool prior_matches_snapshot(const MemoryNeeded::CandidateQuote& q, const ApplyBa
   return true;
 }
 
+bool check_host_headroom(const ApplyBackend::Snapshot& snap, uint64_t check_pinned, uint64_t pageable_bytes,
+                         const char* pinned_unknown_msg, const char* pinned_short_msg,
+                         const char* pageable_short_msg, std::string* refuse_reason) {
+  if (check_pinned > 0) {
+    if (!snap.host_pinned_free) {
+      if (refuse_reason) *refuse_reason = pinned_unknown_msg;
+      return false;
+    }
+    if (*snap.host_pinned_free != UINT64_MAX && check_pinned > *snap.host_pinned_free) {
+      if (refuse_reason) *refuse_reason = pinned_short_msg;
+      return false;
+    }
+  }
+  if (*snap.host_pageable_free != UINT64_MAX && pageable_bytes > *snap.host_pageable_free) {
+    if (refuse_reason) *refuse_reason = pageable_short_msg;
+    return false;
+  }
+  return true;
+}
+
 void publish_from_snapshot(const ApplyBackend::Snapshot& snap, const std::string& reason, ApplyResult* out) {
   out->status = ApplyStatus::applied;
   out->reason = reason;
@@ -385,12 +405,34 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
           if (sizing && available(*confirm).sizing_inputs() != sizing->inputs) {
             size_at(*confirm);
             auto after_sizing = backend.snapshot();
-            if (!backend.barrier_held() || !after_sizing || !same_source(*after_sizing) ||
-                !available(*after_sizing).sizing_inputs().same_device_room(sizing->inputs)) {
+            if (!backend.barrier_held() || !after_sizing || !same_source(*after_sizing)) {
               if (refuse_reason) *refuse_reason = "live headroom changed during final sizing: nothing moved";
               return false;
             }
-            if (available(*after_sizing).sizing_inputs() != sizing->inputs) {
+            const auto after_inputs = available(*after_sizing).sizing_inputs();
+            if (!after_inputs.same_device_room(sizing->inputs)) {
+              // Device room moved between confirm sizing and now. Derivation: the sized need was computed
+              // against room R0 (sizing->inputs). Growth (R1 >= R0 free bytes, same total) can never make
+              // that need unsafe — it fits a fortiori — so growth must not refuse. A shrink (or a total
+              // change) may invalidate it: re-admit the sized need against the new room and refuse only if
+              // it no longer fits there. (Desktop free VRAM fluctuates by tens of MiB at any time; exact
+              // equality refused growth and tiny shrinks alike, for no physical reason.) The sized bill is
+              // layout-derived, not room-derived, so it is kept; only the bound sizing inputs are
+              // re-pointed at the new room for the re-admission equality checks.
+              const std::optional<uint64_t> before_room = sizing->inputs.device_free;
+              const std::optional<uint64_t> after_room = after_inputs.device_free;
+              const bool grew = before_room && after_room && *after_room >= *before_room &&
+                                after_inputs.device_total == sizing->inputs.device_total;
+              sizing->inputs = after_inputs;
+              if (!grew && !admit(*after_sizing)) {
+                if (refuse_reason)
+                  *refuse_reason = "live headroom changed during final sizing (device room " +
+                                   std::to_string(before_room.value_or(0)) + " -> " +
+                                   std::to_string(after_room.value_or(0)) +
+                                   " B free) and the sized need no longer fits: " + apply_err;
+                return false;
+              }
+            } else if (after_inputs != sizing->inputs) {
               if (!admit(*confirm)) {
                 if (refuse_reason) *refuse_reason = apply_err;
                 return false;
@@ -474,7 +516,10 @@ ApplyResult run_apply_or_settle(const ApplyRequest& req, const ApplyBackend& bac
             const uint64_t fence =
                 is_settle ? 0 : std::max(req.reservation.return_bytes, confirm_need->return_fence);
             if (is_settle) pre_shrink_need = inc;
-            peak_device_need = sat_add(inc, fence);
+            // A borrow's wide plan is freed before its experts come back: its fence coexists with the upload and the
+            // session growth, not with the borrowed workspace (the memory table's own rule, fence_coexisting_peak).
+            const uint64_t fence_base = q.borrow_target.has_value() ? pre_shrink_need : inc;
+            peak_device_need = std::max(inc, sat_add(fence_base, fence));
             if (!is_settle && q.borrow_target.has_value() && *confirm->device_free != UINT64_MAX) {
               post_shrink_avail = sat_add(*confirm->device_free, q.download_bytes.value_or(0));
             }
@@ -689,7 +734,7 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
                 std::to_string(in.outward_result.published_quote_version) + ", got " +
                 std::to_string(snap->quote_version));
   }
-  if (!snap->device_free || !snap->host_pinned_free || !snap->host_pageable_free) {
+  if (!snap->device_free || !snap->host_pageable_free) {
     return fail("backend post-outward snapshot missing live memory headroom");
   }
 
@@ -742,11 +787,11 @@ PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, c
   }
   const auto need = q.memory_to_reserve(&fit_err);
   if (!need) return fail("post-outward return reservation invalid: " + fit_err);
-  if (*snap->host_pinned_free != UINT64_MAX && need->pinned > *snap->host_pinned_free) {
-    return fail("post-outward return pinned headroom short");
-  }
-  if (*snap->host_pageable_free != UINT64_MAX && need->pageable > *snap->host_pageable_free) {
-    return fail("post-outward return pageable headroom short");
+  std::string host_err;
+  if (!check_host_headroom(*snap, need->new_pinned, need->pageable, "post-outward return pinned headroom unknown",
+                           "post-outward return pinned headroom short",
+                           "post-outward return pageable headroom short", &host_err)) {
+    return fail(host_err);
   }
 
   out.quote = q;
@@ -778,14 +823,12 @@ bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_tar
     return false;
   };
   if (!borrow_target.has_value()) return true;
+  if (borrow_target->empty()) return refuse("borrow_target must not be empty");
   const std::string encoded = borrow_target_to_id_text(*borrow_target);
   const auto decoded = borrow_target_from_id_text(encoded);
   if (!decoded.has_value() || *decoded != *borrow_target)
     return refuse("borrow_target encoding not round-trip clean");
-  // Step A: any present borrow_target refuses; Step B enables it once Track D
-  // (borrow/return atomicity) lands, against this same encoding.
-  return refuse(
-      "borrowing is not supported in PR 4 Step A (deferred to Step B / Track D): candidate carries borrow_target");
+  return true;
 }
 
 }  // namespace flyx::plan

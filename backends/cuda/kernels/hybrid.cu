@@ -90,28 +90,53 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     box->job[job].out_rows[s_within[p]] = q;
     if (s_first[p] == p) {
       const int e = s_slot[p];
-      box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
-      box->job[job].scales = uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
-      box->job[job].gain = a.gains ? a.gains[e] : 1.f;
-      if (a.up_dtype) {
-        box->job[job].up_payload = uint64_t(uintptr_t(a.up_payload + size_t(e) * a.up_expert_payload));
-        box->job[job].up_scales =
-            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.up_scales) + size_t(e) * a.up_expert_scales));
-        box->job[job].up_gain = a.up_gains ? a.up_gains[e] : 1.f;
-      } else {
+      if (a.paged_group_hosts && a.paged_group_experts > 0) {
+        const int g = e / a.paged_group_experts;
+        const int in_g = e - g * a.paged_group_experts;
+        const uint8_t* base = a.paged_group_hosts[g];
+        box->job[job].payload = uint64_t(uintptr_t(base + a.paged_gu_data_off + size_t(in_g) * a.expert_payload));
+        box->job[job].scales = uint64_t(uintptr_t(base + a.paged_gu_scales_off + size_t(in_g) * a.expert_scales));
+        box->job[job].gain = a.paged_has_rs ? reinterpret_cast<const float*>(base + a.paged_gu_rs_off)[in_g] : 1.f;
         box->job[job].up_payload = 0;
         box->job[job].up_scales = 0;
         box->job[job].up_gain = 1.f;
-      }
-      if (a.down_dtype) {
-        box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
-        box->job[job].down_scales =
-            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.down_scales) + size_t(e) * a.down_expert_scales));
-        box->job[job].down_gain = a.down_gains ? a.down_gains[e] : 1.f;
+        if (a.down_dtype) {
+          box->job[job].down_payload =
+              uint64_t(uintptr_t(base + a.paged_dn_data_off + size_t(in_g) * a.down_expert_payload));
+          box->job[job].down_scales =
+              uint64_t(uintptr_t(base + a.paged_dn_scales_off + size_t(in_g) * a.down_expert_scales));
+          box->job[job].down_gain =
+              a.paged_has_rs ? reinterpret_cast<const float*>(base + a.paged_dn_rs_off)[in_g] : 1.f;
+        } else {
+          box->job[job].down_payload = 0;
+          box->job[job].down_scales = 0;
+          box->job[job].down_gain = 1.f;
+        }
       } else {
-        box->job[job].down_payload = 0;
-        box->job[job].down_scales = 0;
-        box->job[job].down_gain = 1.f;
+        box->job[job].payload = uint64_t(uintptr_t(a.payload + size_t(e) * a.expert_payload));
+        box->job[job].scales =
+            uint64_t(uintptr_t(static_cast<const uint8_t*>(a.scales) + size_t(e) * a.expert_scales));
+        box->job[job].gain = a.gains ? a.gains[e] : 1.f;
+        if (a.up_dtype) {
+          box->job[job].up_payload = uint64_t(uintptr_t(a.up_payload + size_t(e) * a.up_expert_payload));
+          box->job[job].up_scales =
+              uint64_t(uintptr_t(static_cast<const uint8_t*>(a.up_scales) + size_t(e) * a.up_expert_scales));
+          box->job[job].up_gain = a.up_gains ? a.up_gains[e] : 1.f;
+        } else {
+          box->job[job].up_payload = 0;
+          box->job[job].up_scales = 0;
+          box->job[job].up_gain = 1.f;
+        }
+        if (a.down_dtype) {
+          box->job[job].down_payload = uint64_t(uintptr_t(a.down_payload + size_t(e) * a.down_expert_payload));
+          box->job[job].down_scales =
+              uint64_t(uintptr_t(static_cast<const uint8_t*>(a.down_scales) + size_t(e) * a.down_expert_scales));
+          box->job[job].down_gain = a.down_gains ? a.down_gains[e] : 1.f;
+        } else {
+          box->job[job].down_payload = 0;
+          box->job[job].down_scales = 0;
+          box->job[job].down_gain = 1.f;
+        }
       }
       box->job[job].rows = s_rows[p];
     }

@@ -1,0 +1,11 @@
+{
+  "name": "inkling2-32k-sub8192-floor",
+  "model": "inkling2",
+  "description": "Today's floor placement at sub-batch 8192, for comparison with the ring-2 plan: one 32768-row pass, layer by layer in 8192-row sub-batches, every host-backed object streamed (pull before use, release after), workspace lent, pull_ahead 1.",
+  "shape": {"rows": 32768, "order": "layer_by_layer", "sub_rows": 8192},
+  "pull_ahead": 1,
+  "default_keep": "streamed",
+  "rules": [
+    {"kind": "workspace", "keep": "lent"}
+  ]
+}

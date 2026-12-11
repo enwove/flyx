@@ -51,6 +51,7 @@
 #include "core/os/os.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
+#include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
 #include "tests/common/check.h"
@@ -524,24 +525,38 @@ void gpt_oss(const std::string& dir, const std::string& backend) {
     check(wide && api->prefill(wide, s.seq(), toks.data(), over, nullptr) != 0,
           "tiny gpt_oss: seq_limits: a pass past the session's max_rows is refused");
     // The last row's logits, greedy, after 16 rows on the engine's own plan and then max_rows rows on `pass`.
-    auto last_logits = [&](Engine& e, flyx_plan* pass) {
+    auto last_logits = [&](Engine& e, flyx_plan* pass, int rows) {
       Session t(&e);
       flyx_gen_params g{};
       g.top_p = 1.f;
       flyx_round_result rr{};
       std::vector<float> z(size_t(e.model().desc().vocab));
       const bool ok = pass && t.init(&err) && api->prefill(e.prefill_plan(), t.seq(), toks.data(), 16, nullptr) == 0 &&
-                      api->prefill(pass, t.seq(), toks.data() + 16, lim.max_rows, &g) == 0 &&
+                      api->prefill(pass, t.seq(), toks.data() + 16, rows, &g) == 0 &&
                       api->read(t.seq(), &rr) == 0 && api->logits(t.seq(), 0, z.data()) == 0;
       if (!ok) z.clear();
       return z;
     };
     auto roomy = engine(path, backend, {.prefill_chunk = 128});
-    const auto got = last_logits(*plain, wide), want = last_logits(*roomy, roomy->prefill_plan());
+    const auto got = last_logits(*plain, wide, lim.max_rows);
+    const auto want = last_logits(*roomy, roomy->prefill_plan(), lim.max_rows);
     check(!got.empty() && got.size() == want.size() && std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
           "tiny gpt_oss: seq_limits: a pass of max_rows from position 16 gives its last row the logits of a ring "
           "that holds more, bit for bit");
     if (wide) api->plan_free(wide);
+
+    const auto nodes = plain->model().prefill_program();
+    flyx_program split{FLYX_PHASE_PREFILL, 0, over, int32_t(nodes.size()), nodes.data()};
+    split.temporary = 1;
+    split.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+    split.sub_rows = 64;
+    flyx_plan* layered = nullptr;
+    check(api->lower(plain->bmodel(), &split, &layered) == 0,
+          "tiny gpt_oss: layer-major temporary plan lowers over the window ring");
+    const auto split_logits = last_logits(*plain, layered, over);
+    check(!split_logits.empty() && split_logits == last_logits(*roomy, roomy->prefill_plan(), over),
+          "tiny gpt_oss: window and sinks over sub-passes match pass-by-pass logits beyond the narrow ring cap");
+    if (layered) api->plan_free(layered);
   }
 }
 
@@ -1841,6 +1856,35 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
   prompt.resize(384);
   while (filler.size() < 384) filler.insert(filler.end(), p.rbegin(), p.rend());
   filler.resize(384);
+  {
+    auto plain = engine(model, backend, {.speculative = false, .prefill_chunk = 192, .max_ctx = 800});
+    const auto* api = plain->api();
+    if (api->prefill_align(plain->bmodel()) > 1) {
+      const auto nodes = plain->model().prefill_program();
+      flyx_program split{FLYX_PHASE_PREFILL, 0, 192, int32_t(nodes.size()), nodes.data()};
+      split.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+      split.sub_rows = 64;
+      flyx_plan* layered = nullptr;
+      check(api->lower(plain->bmodel(), &split, &layered) == 0, "GDN layer-major prefill lowers");
+      if (layered) {
+        // The first checkpoint is the start state of a sub-pass. The second is an interior chunk boundary.
+        for (int at : {64, 96}) {
+          Session src(plain.get()), fresh(plain.get());
+          std::string err;
+          std::vector<int32_t> got, want, got_drafts, want_drafts;
+          const bool ok = src.init(&err) && fresh.init(&err) &&
+                          api->prefill_snapshot(src.seq(), at) == 0 &&
+                          api->prefill(layered, src.seq(), prompt.data(), 192, nullptr) == 0 &&
+                          api->checkpoint(src.seq(), 0) == at && api->restore(src.seq(), 0, prompt[at]) == at &&
+                          prefill_span(*plain, fresh, prompt, 0, at, 192) &&
+                          decode_from(*plain, src, prompt[at], 24, &got, &got_drafts) &&
+                          decode_from(*plain, fresh, prompt[at], 24, &want, &want_drafts);
+          check(ok && same_tokens(got, want), "GDN layer-major snapshot at " + std::to_string(at));
+        }
+        api->plan_free(layered);
+      }
+    }
+  }
   struct Case {
     const char* options;
     int kv;
@@ -2421,17 +2465,21 @@ void tier_mixes(const std::string& dir, const std::string& backend) {
   check(nan.find("not a positive finite number") != std::string::npos, "a NaN NAME.scale refused: " + nan);
 }
 
-// A prefill chunk of the backend's pass limit (flyx_device_info::max_prefill_rows) loads and one past it is refused at
-// load, the message naming the limit; a backend without a limit (0) has nothing to check.
+// A prefill chunk of the backend's pass limit -- the opened model's reported
+// flyx_backend_abilities::prefill_launch_rows, the widest pass-by-pass pass lower() takes -- loads and one past it is
+// refused at load, the message naming the limit; a backend reporting no finite limit (the cpu_ref fallback's
+// sentinel) has nothing to check.
 void prefill_chunk_range(const std::string& dir, const std::string& backend) {
-  EngineOptions probe;
-  probe.backend = backend;
-  std::string found, why;
-  flyx_device_info dev{};
-  if (!probe_device(probe, &found, &dev, &why)) return check(false, "probe the device: " + why);
-  const int cap = dev.max_prefill_rows;
-  if (cap <= 0) return;
   const std::string path = dir + "/tiny_gguf.gguf";
+  std::string why;
+  auto opened = engine(path, backend, {.prefill_chunk = 16, .max_ctx = 1024}, &why);
+  if (!opened) return check(false, "load tiny_gguf for its prefill launch limit: " + why);
+  flyx_backend_abilities abilities{};
+  if (flyx_backend_query_abilities(opened->api(), opened->bmodel(), &abilities) != 0)
+    return check(false, "query backend abilities for the prefill launch limit");
+  const int cap = abilities.prefill_launch_rows;
+  if (cap <= 0 || cap >= INT32_MAX - FLYX_MAX_ROWS) return;
+  opened.reset();
   const bool most = engine(path, backend, {.prefill_chunk = cap, .max_ctx = 1024}, &why) != nullptr;
   const std::string loaded = why;
   const bool past = !engine(path, backend, {.prefill_chunk = cap + 1, .max_ctx = 1024}, &why) &&

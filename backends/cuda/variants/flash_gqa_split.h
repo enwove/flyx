@@ -71,14 +71,16 @@ inline constexpr bool flash_gqa_split_has_reachable(int sku, int nh, int nkv, in
 
 // Peak float count required across all reachable split-KV bands for (max_rows, max_ctx).
 // Returns 0 when max_ctx < prefix_min (e.g. ctx = 4096 with prefix_min = 6144) or on GPUs without rules.
-inline constexpr size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv, int hd, int max_rows, int max_ctx) {
+inline constexpr size_t flash_gqa_split_partial_floats(int sku, int nh, int nkv, int hd, int max_rows, int max_ctx,
+                                                            int sub_rows = 0) {
   if (sku < 0) return 0;
   size_t need = 0;
   for (const auto& rule : tables::kFlashGqaSplit) {
     if (rule.sku == sku && rule.nh == nh && rule.nkv == nkv && rule.hd == hd) {
       const int rows = flash_gqa_split_reachable_rows(rule, max_rows, max_ctx);
       if (rows > 0) {
-        const size_t floats = flash_gqa_split_floats(rows, nh, hd, rule.splits);
+        const size_t floats = flash_gqa_split_floats(sub_rows > 0 ? std::min(rows, sub_rows) : rows,
+                                                    nh, hd, rule.splits);
         if (floats > need) need = floats;
       }
     }
@@ -116,26 +118,43 @@ inline void prefill_linear_upper_envelope(std::vector<int> widths, int w_max, ui
   widths.erase(std::remove_if(widths.begin(), widths.end(), [&](int w) { return w < 1 || w > w_max; }), widths.end());
 
   const uint64_t pad = vmm_gran > 1 ? vmm_gran - 1 : 0;
-  // Upper-bound continuous curve u(w) = unaligned(w) + (vmm_gran - 1) >= aligned(w) everywhere.
-  auto upper_at = [&](int w) -> uint64_t {
-    const uint64_t u = unaligned_bytes_at(w) + pad;
-    const uint64_t a = aligned_bytes_at(w);
-    return u > a ? u : a;
-  };
-
+  // Upper-bound continuous curve u(w) = unaligned(w) + pad >= aligned(w) everywhere (where `vmm_gran`
+  // is the total granule rounding budget across the independent VMM slabs summed into `aligned`).
+  // Compute both slope `per_row` and `fixed` on the smooth upper curve (capped up to `aligned` if ever
+  // tighter) so VMM granule staircases cannot distort per-row slope or break monotonicity across models.
+  std::vector<uint64_t> raw(widths.size());
   std::vector<uint64_t> vals(widths.size());
-  for (size_t i = 0; i < widths.size(); ++i) vals[i] = upper_at(widths[i]);
+  for (size_t i = 0; i < widths.size(); ++i) {
+    const uint64_t r = unaligned_bytes_at(widths[i]);
+    const uint64_t a = aligned_bytes_at(widths[i]);
+    raw[i] = r;
+    const uint64_t u = r + pad;
+    vals[i] = u > a ? u : a;
+  }
 
-  const uint64_t y_max = vals.back();
+  const uint64_t r_max = raw.back();
+  const int min_span = std::min(w_max, std::max(1, std::min(1024, w_max / 2)));
   uint64_t per_row = UINT64_MAX;
   for (size_t i = 0; i + 1 < widths.size(); ++i) {
     const uint64_t dw = uint64_t(w_max - widths[i]);
-    if (y_max <= vals[i]) {
+    if (dw < uint64_t(min_span)) continue;
+    if (r_max <= raw[i]) {
       per_row = 0;
       break;
     }
-    const uint64_t slope = (y_max - vals[i]) / dw;
+    const uint64_t slope = (r_max - raw[i] + dw - 1) / dw;
     if (slope < per_row) per_row = slope;
+  }
+  if (per_row == UINT64_MAX) {  // narrower than min_span: fall back to every pair
+    for (size_t i = 0; i + 1 < widths.size(); ++i) {
+      const uint64_t dw = uint64_t(w_max - widths[i]);
+      if (r_max <= raw[i]) {
+        per_row = 0;
+        break;
+      }
+      const uint64_t slope = (r_max - raw[i] + dw - 1) / dw;
+      if (slope < per_row) per_row = slope;
+    }
   }
   if (per_row == UINT64_MAX) per_row = 0;
 

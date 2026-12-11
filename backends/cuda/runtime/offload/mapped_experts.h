@@ -8,11 +8,13 @@
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/offload/weight_pages.h"
 
 #include <array>
 #include <deque>
 #include <map>
 #include <shared_mutex>
+#include <thread>
 
 namespace flyx::cuda {
 // Every round sees stable projection addresses. At quiescence, equally sized pages can exchange
@@ -24,6 +26,7 @@ struct MappedExpertPair {
     size_t first = 0, bytes = 0;
     const std::vector<uint8_t>* hot = nullptr;
     const uint8_t* source = nullptr;
+    const WeightPages* paged = nullptr;
     uint8_t* dest = nullptr;
     void upload(cudaStream_t stream) const;
   };
@@ -101,6 +104,9 @@ public:
                       const std::array<const flyx_tensor_view*, 4>& views, int up,
                       const flyx_tensor_view* up_view, const uint16_t* expert_prior);
   void prepare_load();
+  void set_movable(bool movable) { movable_ = movable; }
+  void describe_move_step(int weight, int step);
+  void cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom, std::optional<uint64_t> admitted_room);
   std::span<const int> load_order(int weight) const;
   // `experts` rows of `bytes` in all, one an expert of the layer `weight` names (one of its projections' weights), in
   // model memory: a placement or an exchange that moves an expert to another slot moves its row with it, so the row
@@ -128,6 +134,11 @@ public:
   // request is open; 2 where it never moves (residency changes off, or pages failed); experts -1 asks only (0: it would
   // move); FLYX_ERR_OOM, the device short part way (the pages moved so far stand); 0 moved, *out what it moved.
   int set_resident(flyx_bmodel* model, int experts, flyx_residency_cost* out);
+  bool allows_exact_moves() const;
+  int expert_move_room(flyx_expert_move_room* room) const;
+  void move_exact(flyx_bmodel* model, std::span<const std::pair<const MappedExpertPair*, int>> target,
+                  flyx_layer_residency_cost& cost, std::span<const WeightPages::Change> dense,
+                  std::span<WeightPages* const> dense_donors);
   // Reads only (ABI 66, expert_cold_routes): for n = 0 .. n_out - 1, the distinct experts off the device that `rows`
   // independent rows route to at set_resident(n)'s split (split_at), each layer's experts ranked by the scores the
   // placement ranks by (Histogram::order.scores), a row taking expert e as often as top_k times its share of the
@@ -161,7 +172,7 @@ public:
   // A layer-major pass's MoE node (plan.cpp, LayerMajor): each projection's cold pages staged to the prompt slots once
   // for all its sub-passes, whose prefill() calls read them there; each slot is released after the last sub-pass's
   // use (or here, at the latest).
-  void hold_prefill(const MoeBlock& block, cudaStream_t stream);
+  bool hold_prefill(const MoeBlock& block, cudaStream_t stream);
   void release_prefill();
   void open();
   // A sole request's prompt has run (its last pass): rank the experts by the mixture of its routes and the prior its
@@ -172,6 +183,7 @@ public:
   // A round is about to be submitted on `stream`: the moves a prompt's end left due go first (quiescent, the request
   // still the only one), after its first token has gone out.
   void start_rounds(cudaStream_t stream);
+  void read_in_place(const MappedExpertPair& pair);
   void close(const flyx_seq* seq) noexcept;
   void report(FILE* out) const;
   // After the load's placement: the CPU's workers, the host reads of the pages they take and the share of the
@@ -185,11 +197,41 @@ public:
   double measured_host_bytes() const { return measured_host_bytes_; }
   HybridPool* hybrid() { return hybrid_.get(); }
   bool has_hybrid_down() const { return hybrid_down_; }
+  void wait_for_adapt(bool report_move = false);
+  void report_first_decode_routes(int rounds) const;
   // The widest hybrid layer's inputs and gate|up columns (a sequence's mailbox takes them).
   int hybrid_K() const { return hybrid_K_; }
   int hybrid_N() const { return hybrid_N_; }
-  // Authoritative read-only per-layer observation helpers (ABI 90): read strictly from bound per-layer pages.
+  // Paged Class 4 migration hooks: copy expert_group slices out of ExpertAddressSpace planes and
+  // release the old WeightPages / DevicePieces and prefill staging ring.
+  struct PagedGroupLayout {
+    ExpertMat gu_template, dn_template;
+    size_t gu_data_stride = 0, gu_scales_stride = 0;
+    size_t dn_data_stride = 0, dn_scales_stride = 0;
+    size_t gu_data_off = 0, gu_scales_off = 0, gu_rs_off = 0;
+    size_t dn_data_off = 0, dn_scales_off = 0, dn_rs_off = 0;
+    size_t group_bytes = 0;
+    bool has_rs = false;
+    bool gather_r1 = false;
+    bool gather_multi = false;
+  };
+  PagedGroupLayout describe_paged_group(const MappedExpertPair& pair, int group_experts) const;
+  void copy_group_to_host(const MappedExpertPair& pair, const PagedGroupLayout& layout, int first_expert, int count,
+                          uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const;
+  // Release optional host caches on resident WeightPages chunks (reclaiming pinned RAM before paged migration).
+  void release_resident_host_caches(flyx_bmodel* model);
+  // Legacy weight bytes currently held across MappedExperts planes that migration will free.
+  size_t paged_migratable_host_bytes() const;
+  size_t paged_migratable_device_bytes(const flyx_bmodel* model = nullptr) const;
+  size_t paged_migratable_pinned_bytes() const;
+  // Release all WeightPages / DevicePieces backing the planes of `pair` (and clear its PromptPlane views).
+  void release_layer_planes(flyx_bmodel* model, const MappedExpertPair& pair);
+  // Release the fixed prefill staging ring (`prefill_backing_` + `prefill_ring_`).
+  void release_prefill_ring(flyx_bmodel* model);
+  bool paged_released() const { return paged_released_; }
   int layer_resident_experts(const MappedExpertPair& layer) const;
+  int layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out, uint64_t* unbacked) const;
+  int layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows, uint64_t bytes[3]) const;
   int layer_expert_host_copy(const MappedExpertPair& layer, int expert) const;
   int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
                         uint64_t* per_expert, int32_t n_per_expert) const;
@@ -197,6 +239,7 @@ public:
 private:
   struct Plane {
     DevicePieces memory;
+    std::unique_ptr<WeightPages> paged;
     int weight = 0;
     size_t stride = 0;
     size_t layer_max_stride = 0;  // widest expert plane stride of this plane's layer (aligned initial / set_resident sizing)
@@ -222,10 +265,14 @@ private:
   bool read_profile();
   bool preordered_load_ = false;
   bool exact_layer_counts_ = false;
+  bool movable_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
+  std::map<int, int> move_steps_;
+  CudaStream move_stream_;
+  CudaStream adapt_stream_;
   // Each paged weight's experts on the device at `experts` a layer, and its experts (set_resident's split).
   std::map<int, std::pair<int, int>> split_at(int experts) const;
   std::vector<ExpertGroup> split_;
@@ -265,7 +312,8 @@ private:
     std::vector<double> mix_prompt, mix_prior;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
-  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false) const;
+  size_t host_bytes(std::pair<int, int> pair, size_t slot) const;
+  bool cpu_readable(const MappedExpertPair& layer, size_t slot, bool whole_pair = false, int target = -1) const;
   // Every page of the slot's gate|up payload on the device.
   bool device_resident(const MappedExpertPair& layer, size_t slot) const;
   // The CPU's take on the layer for rounds of `rows` rows, measured (mapped_experts.cpp); note: what it measured.
@@ -295,9 +343,14 @@ private:
   void move_refused(const PageMoveRefused& e);
   unsigned refused_moves_ = 0, moves_wait_ = 0;
   void rank_experts(bool upload);
+  struct SlotSwap { std::pair<int, int> weights; int a, b; };
+  bool exchange_paged_plane(const Plane& plane, std::span<const SlotSwap> swaps, uint8_t* host_scratch,
+                            WeightSwapTiming& timing);
   // ColdPrompt's swaps: in each layer, the experts in slots whose pages are all on the device for higher scoring ones
-  // in slots that are not, the swaps `rows` rows repay; the bytes swapped.
-  size_t exchange_experts(double rows);
+  // in slots that are not, the swaps `rows` rows repay; the bytes swapped. A restore scores the destination
+  // layout but exchanges the current slots, leaving the table unpublished until the restore commits.
+  size_t exchange_experts(double rows, std::vector<SlotSwap>* restoring = nullptr);
+  void schedule_paged_adapt(double rows);
   // At a sole request's prompt end: the scores, the mixture of its prompt's routes and the prior (h.heat) by the
   // weight its prompt's length was fitted to (the session's on `stream` where it has fitted one, else this machine's);
   // the distributions kept for the fit.
@@ -333,9 +386,12 @@ private:
   size_t granule_ = 0, sessions_ = 0;
   uint64_t hits_ = 0, slots_ = 0, full_routes_ = 0;
   uint64_t decode_routes_ = 0, decode_cold_ = 0, decode_cpu_cold_ = 0;  // decode_counts
+  uint64_t request_host_bytes_ = 0, request_cpu_routes_ = 0, request_host_routes_ = 0;
   double redistribute_seconds_ = 0;               // switch_counts
   uint64_t redistributed_ = 0;
-  bool failed_ = false, pending_ = false, verbose_ = false;
+  bool paged_released_ = false;
+  std::atomic<bool> failed_{false};
+  bool pending_ = false, verbose_ = false;
   double observed_rows_ = 0;  // decaying decode rows observed (nonzero: the warm placement has served some)
   std::filesystem::path profile_;
   uint64_t fingerprint_ = kFingerprintSeed;
@@ -344,7 +400,11 @@ private:
   bool profiles_enabled_ = false, learned_cache_ = false, has_prior_ = false, warm_start_ = false,
        user_started_ = false;
   mutable std::shared_mutex pages_mu_;  // shared across submission, exclusive across sync, remap and map publication
+  double donor_remap_ms_ = 0;
+  uint64_t donor_remap_bytes_ = 0;
+  uint32_t donor_samples_ = 0;
   mutable std::mutex mutex_;
+  std::atomic<bool> deferred_host_maps_{false};
   std::mutex save_mu_;  // one profile merge at a time (save_profile); taken before mutex_, never while holding it
   std::atomic<int> max_rows_{0};
   std::unique_ptr<HybridPool> hybrid_;
@@ -353,10 +413,13 @@ private:
   struct ScaleCopy {
     const uint8_t* device = nullptr;
     size_t bytes = 0;
+    uint16_t* address = nullptr;
     std::vector<uint16_t> host;
   };
   std::deque<ScaleCopy> scale_copies_;
   void refresh_scale_copies() noexcept;
+  std::mutex adapt_mu_;
+  std::jthread adapt_thread_;
   int hybrid_K_ = 0, hybrid_N_ = 0;
   bool hybrid_down_ = false;
   int hybrid_kept_ = -1;   // the row classes with the hybrid's kernels at the last placement, for the verbose report

@@ -11,6 +11,7 @@
 #include <memory>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -116,6 +117,7 @@ struct EmbedBlock {
   bool has_norm = false;
   Norm norm{};            // optional post-embedding RMSNorm (Inkling-2)
   float scale = 1.f;      // each row times it (Gemma's sqrt(hidden), ABI 91)
+  bool host = false;      // the table was allocated as mapped host memory
 };
 
 // norm -> q (| output gate) | k | v -> q/k norms, rotary on the first `rot`
@@ -515,6 +517,15 @@ enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, k
 // gpt-oss's with biases and its own activation).
 struct ColdMatrix;
 struct MappedExpertPair;
+// One paged expert_group object (Class 4) bound to a MoeBlock: fixed-VA device views (or host_read pointers)
+// for a contiguous slice of physical expert slots [first_expert, first_expert + count).
+struct PagedExpertGroup {
+  ExpertMat gate_up, down;
+  int first_expert = 0;
+  int count = 0;
+  bool resident = false;
+  bool host_read = false;
+};
 struct MoeBlock {
   bool body_only = false, separate_gate_up = false;
   int shared_inter = 0;
@@ -561,6 +572,30 @@ struct MoeBlock {
   // unfused (its sublayer boundaries fused: moe_layer) and on the GPU (resident or read from their mapped pages), never
   // on the CPU (load_layout.cpp cpu_refusal).
   Adapters lora;
+  // Paged Class 4 (expert_group) state, populated by paged::bind_paged_weights:
+  // when non-empty, moe_layer executes exclusively through paged_groups (no MappedExpertPair / prefill_ring_).
+  std::vector<PagedExpertGroup> paged_groups;
+  const uint8_t* const* paged_group_bases_dev = nullptr;  // device [n_groups] base ptrs (dev or host_read)
+  const uint8_t* const* paged_group_hosts_dev = nullptr;  // device [n_groups] GPU-mapped host ptrs (for gather)
+  const uint8_t* paged_resident_dev = nullptr;            // device [n_experts] 0/1 resident flags (for gather)
+  size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
+  size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
+  size_t paged_gu_data_stride = 0, paged_gu_scales_stride = 0;
+  size_t paged_dn_data_stride = 0, paged_dn_scales_stride = 0;
+  int paged_group_experts = 0;
+  bool paged_has_rs = false;
+  bool paged_gather_r1 = false;
+  bool paged_gather_multi = false;
+  bool paged_all_resident = false;
+  // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
+  const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
+  HybridTake paged_hybrid_take[2]{};               // [0] narrow (< kHybridTakeWideRows), [1] wide
+  const std::atomic<bool>* paged_hybrid_pays = nullptr;
+  const volatile uint8_t* paged_hybrid_share = nullptr;
+  int paged_hybrid_index = 0;
+  bool paged_hybrid_down = false;
+  bool paged_hybrid_ready = false;
+  bool paged_any_cpu_compute = false;  // true iff >= 1 off-GPU expert_group declares FLYX_RES_COMPUTE_CPU
 };
 
 // DSpark companion drafter (Inkling-2): 3-layer DFlash with block-uniform SWA/Full + Markov RNN head.
@@ -687,7 +722,8 @@ struct KvBuf {
     r.hot_scale = hot_scale;
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
     if (qsa_host()) r.ring = qsa_cells(), r.sink = qsa.sink, r.ring_pad = qsa.slots * qsa.group;
-    r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host);
+    r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host) || paged_kv_host_read ||
+                    paged_draft_host_read;
     return r;
   }
   // What an attention reads: the caches, or after stage() their views.
@@ -720,6 +756,23 @@ struct KvBuf {
   }
   kv16* k16(int layer = 0) const { return static_cast<kv16*>(k) + size_t(layer) * layer_stride; }
   kv16* v16(int layer = 0) const { return static_cast<kv16*>(v) + size_t(layer) * layer_stride; }
+  // Class 2 (paged K/V & KV draft indexer): table ids, byte offsets, host-read flags, and lazy materialization
+  // watermark for step-level pointer rebinding into the streaming arena / shared pool / pinned host backing.
+  int paged_visit = -1;
+  int paged_k_id = -1;
+  int paged_v_id = -1;
+  size_t paged_k_scale_off = 0;
+  size_t paged_v_scale_off = 0;
+  int paged_draft_id = -1;
+  size_t paged_draft_vq_off = 0;
+  size_t paged_draft_kqs_off = 0;
+  size_t paged_draft_vqs_off = 0;
+  int paged_draft_valid_pos = 0;
+  uint64_t paged_draft_epoch = 0;
+  int paged_kv_hd = 0;
+  bool paged_kv_host_read = false;
+  bool paged_draft_host_read = false;
+
   KvRef draft_ref(int layer) const {
     KvRef r;
     r.saturate = true;  // a block drafter's binary16 cache, including a sliding-window ring
@@ -742,6 +795,9 @@ struct ShortConvBuf {
   float *win = nullptr, *replay = nullptr;  // FLYX_ROUND_SLOTS and kGdnReplaySlots slots each
   size_t w_stride = 0, r_stride = 0;        // floats per slot
   float* ckp_win[FLYX_CHECKPOINTS]{};       // host checkpoints
+  bool paged = false;  // win is the visit's paged recurrent_state object (class 2), not sequence arena memory
+  int paged_visit = -1;
+  int paged_obj_id = -1;
 };
 // Pre-cached materialized QSA group keys + bounded raw-key ring for incomplete tail groups and speculative trees.
 struct IndexBuf {

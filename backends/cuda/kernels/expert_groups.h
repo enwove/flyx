@@ -1,0 +1,62 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Grouped-expert decode and gather kernel declarations for paged expert_group objects.
+// Kept outside kernels.cuh so only the MoE kernel translation units and MoE layer runner include it.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+#include "backends/cuda/kernels/kernels.cuh"
+
+namespace flyx::cuda {
+
+struct GroupedGatherPlane {
+  const uint8_t* const* group_base = nullptr;  // device array of [n_groups] host pointers
+  size_t group_off = 0;                        // byte offset of this plane inside each group
+  uint8_t* target = nullptr;                   // device gather scratch for this plane
+  size_t stride = 0;                           // bytes per expert in this plane
+  int blocks = 0;
+};
+
+struct GroupedGatherPlanes {
+  GroupedGatherPlane plane[4]{};
+  int count = 0, blocks = 0, group_experts = 0;
+};
+
+// Copies cold experts (copy_slot[p] >= 0) from their per-group pinned host buffers into contiguous gather scratch.
+void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* copy_slot, int pairs, cudaStream_t st);
+
+// Whether moe_bank_gate_up_grouped / moe_bank_down_grouped handle this layer & row count in a single dp4a launch.
+bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
+
+// Single-launch grouped-expert dp4a GEMMs for decode rounds (bit-identical to unified ExpertMat dp4a).
+int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                             const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact, bool fuse_act,
+                             float* out, int ld_out, const MoeScratch* sc, const Launch& L, bool q8_ready = false,
+                             bf16* act_bf16 = nullptr, BankRange bank = {});
+
+void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                           const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
+                           bool accumulate, const MoeScratch* sc, const Launch& L, const bf16* act_bf16 = nullptr,
+                           int grouped = 0, BankDispatch dispatch = {}, bool q8_ready = false);
+
+// Single-launch grouped-expert W4A4 prefill GEMM (sm_120a, moe_nvfp4=2; bit-identical to unified moe_w4a4).
+void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
+                      const ExpertGroupTable& gt, int I_or_H, int K, int top_k, const MoeAct& mact, bool fuse,
+                      float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16 = false,
+                      int tile_rows = kMoeA4Rows);
+
+// Whether single-launch grouped NVFP4 prefill (W4A4 on sm_120a with moe_nvfp4=2, else BF16-MMA) handles this pass
+// (all E experts in one launch, bit-identical to unified moe_gate_up / moe_down).
+bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                             const Launch& L);
+
+int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                   const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
+                                   bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L);
+
+void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
+                                 const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
+                                 int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0);
+
+}  // namespace flyx::cuda

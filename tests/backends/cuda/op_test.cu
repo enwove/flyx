@@ -1,9 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
-//   cuda_op_test            run all checks, exit 1 on any failure (ctest's cuda_ops_whole)
+//   cuda_op_test            run all checks, exit 1 on any failure (ctest runs it in parts, cuda_ops_<shard>)
 //   cuda_op_test --smoke    every family but DV's without its long cases, and without the long families (ctest's
 //                           cuda_ops, a smoke test: the quick preset takes it)
+//   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid [--smoke]
+//                           a part of the run (or of the smoke run), for parallel GPU slots: the parts make the run
+//                           (ctest's cuda_ops_<shard>, without --smoke)
 //   cuda_op_test --filter inkling2_rounds          the long families
 //   cuda_op_test --filter attention                 the attention kernels, fp8 grouped and split-KV included
 //   cuda_op_test --filter ple                      hash, packed row decoding and PLE fusion
@@ -36,6 +39,7 @@ void test_shortconv() {
 
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
+  test_inkling2_materialize_strata();
   test_inkling2_rel_attn();
   test_inkling2_rel_seqs();
   test_inkling2_rel_round();
@@ -202,13 +206,130 @@ int report_result() {
   std::printf("%s (%d failures)\n", g_fail ? "FAILED" : "PASSED", g_fail);
   return g_fail ? 1 : 0;
 }
+
+void run_shard_gemm() {
+  test_gemm();
+  test_gemm_round();
+  test_gemm_draft_tables();
+  test_gemm_tables_compiled();
+  test_gemm_tuning_auto();
+  test_quantize_nvfp4();
+  test_gemm_w4a4(200, 384, 512);   // rows and columns not multiples of the 128 x 128 tile
+  if (g_long_cases) test_gemm_w4a4(256, 256, 2560);
+  test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
+  test_gemm_glu(40, 136, 96);      // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
+  test_gemm_glu(200, 384, 512);    // W4A4 too
+  test_gemm_glu(300, 1024, 2560);
+  test_gemm_fp8(1000, 2560);       // a partial column tile
+  test_head_cert(5003, 256);       // a partial column group
+  if (g_long_cases) test_head_cert(20000, 2560);
+  test_head_cert_input_rounding();
+  test_gemm_w12(1000, 2560);
+  test_gemm_w12(64, 256);
+  test_draft_pick(20000, 512, true);
+  test_draft_pick(200, 256, false);
+  test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
+  test_draft_pick_rough(20000, 512);          // EAGLE-4's candidate head
+  test_draft_pick_blocks();
+  test_quantize_q8_0();
+  test_fp4();
+  test_gemm_f32();
+}
+
+void run_shard_blocks() {
+  test_blocks();
+  test_q8_0_pass();
+  test_blocks_decode_once();
+  test_blocks_decode_once_pdl();
+  test_blocks_round_stacks();
+  test_blocks_round_glu();
+  test_blocks_round_side();
+  test_blocks_round_group();
+  test_blocks_round_wide();
+  test_rmsnorm();
+  test_rmsnorm_q8_inputs();
+  test_round_rows_bf16();
+  test_fused_producers();
+  test_lora();
+  test_lora_kernels();
+  test_moe_lora();
+  test_hc();
+  test_qsa_all();
+  test_ple();
+  test_grouped_conv();
+  test_select();
+  test_stop_decide();
+  // DV's kernels run with the long cases: DV is not in production, and the quick preset takes none of DV's tests
+  // (docs/testing.md).
+  if (g_long_cases) test_dv();
+  test_dspine();
+  test_sample();
+  test_penalize();
+  test_wide_rows_choice();
+  test_layernorm();
+  test_add_bias();
+  test_vact();
+  test_vision_pos_embed();
+  test_vision_rope_2d();
+  test_vision_attention();
+  test_vision_avg_pool();
+  test_embed_scatter();
+  test_mrope();
+}
+
+void run_shard_attention() {
+  test_attention_family();
+  test_gdn(GdnDims{2, 4, 16, 16, 4, 0, true}, 7, 1e-5);
+  test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);      // tiny model
+  test_gdn(GdnDims{2, 4, 64, 48, 4}, 37, 1e-5);     // several staged chunks, a partial block of state rows
+  test_gdn(GdnDims{1, 2, 128, 128, 4}, 300, 1e-5);  // Qwen3.5 head dims, more rows than a conv block
+  test_gdn(GdnDims{2, 2, 24, 16, 3}, 9, 1e-5);      // generic kernels (dk not a multiple of 16, ck 3)
+  test_gdn(GdnDims{2, 4, 64, 48, 4}, 4, 1e-5);      // one-kernel round path: a partial block of state rows
+  test_gdn(GdnDims{4, 8, 128, 128, 4}, 4, 1e-5);    // one-kernel round path, Qwen3.5 head dims
+  test_gdn(GdnDims{4, 8, 128, 128, 4}, 8, 1e-5);    // one-kernel round path at its most rows
+  test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
+  test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);             // one-kernel round path, 6 rows, a partial block
+  test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);             // one-kernel round path, ck 2
+  test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
+  test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
+  test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size
+}
+
+void run_shard_models() {
+  test_inkling2_softcap();
+  test_inkling2_attn_res();
+  test_inkling2_loop_ctrl();
+  test_inkling2_loop_control();
+  test_inkling2_router_f32();
+  test_inkling2_linear_f32();
+  test_linear_f32_pass();
+  test_shortconv();
+  test_inkling2_sublayer_fusion();
+  test_inkling2_rel_prep_kv_sc();
+  test_inkling2_materialize_strata();
+  test_inkling2_rel_attn();
+  if (g_long_cases) test_inkling2_rounds();  // the long families: a smoke run leaves them out
+  test_inkling2_rel_strata();
+  test_inkling2_moe();
+  test_moe_prompt_fast();
+  test_moe_separate_gate_up();
+  test_dspark();
+  test_gemma4();
+  test_prefill_shapes();
+}
+
+void run_shard_gpt_oss() { test_gpt_oss(); }
+void run_shard_hybrid() { test_hybrid_gate_up(); }
 }  // namespace
 
 int main(int argc, char** argv) {
   void (*filtered_test)() = nullptr;
-  const bool smoke = argc == 2 && std::strcmp(argv[1], "--smoke") == 0;
+  void (*shard_fn)() = nullptr;
+  // --smoke comes last: by itself the whole smoke run, after a shard's name that shard's part of it
+  const bool smoke = argc > 1 && std::strcmp(argv[argc - 1], "--smoke") == 0;
   g_long_cases = !smoke;
-  if (argc == 3 && std::strcmp(argv[1], "--filter") == 0) {
+  const int args = smoke ? argc - 1 : argc;
+  if (args == 3 && std::strcmp(argv[1], "--filter") == 0) {
     if (std::strcmp(argv[2], "attention") == 0) filtered_test = test_attention_family;
     if (std::strcmp(argv[2], "ple") == 0) filtered_test = test_ple;
     if (std::strcmp(argv[2], "attn_res_mix") == 0) filtered_test = test_inkling2_attn_res;
@@ -229,14 +350,21 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
     if (std::strcmp(argv[2], "prefill_shapes") == 0) filtered_test = test_prefill_shapes;
+  } else if (args == 3 && std::strcmp(argv[1], "--shard") == 0) {
+    if (std::strcmp(argv[2], "gemm") == 0) shard_fn = run_shard_gemm;
+    if (std::strcmp(argv[2], "blocks") == 0) shard_fn = run_shard_blocks;
+    if (std::strcmp(argv[2], "attention") == 0) shard_fn = run_shard_attention;
+    if (std::strcmp(argv[2], "models") == 0) shard_fn = run_shard_models;
+    if (std::strcmp(argv[2], "gpt_oss") == 0) shard_fn = run_shard_gpt_oss;
+    if (std::strcmp(argv[2], "hybrid") == 0) shard_fn = run_shard_hybrid;
   }
-  if (argc != 1 && !filtered_test && !smoke) {
+  if (args != 1 && !filtered_test && !shard_fn) {
     std::fprintf(stderr,
-                 "usage: cuda_op_test [--smoke|--filter inkling2_rounds|"
+                 "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] [--filter inkling2_rounds|"
                  "attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
                  "separate_gate_up|hybrid_gate_up|qsa|blocks|blocks_round_wide|hc|gpt_oss|gemma4|moe_lora|"
-                 "prefill_shapes]\n");
+                 "prefill_shapes] [--smoke]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.
@@ -296,106 +424,16 @@ int main(int argc, char** argv) {
     filtered_test();
     return report_result();
   }
-  test_gemm();
-  test_gemm_round();
-  test_gemm_draft_tables();
-  test_gemm_tables_compiled();
-  test_gemm_tuning_auto();
-  test_blocks();
-  test_q8_0_pass();
-  test_blocks_decode_once();
-  test_blocks_decode_once_pdl();
-  test_blocks_round_stacks();
-  test_blocks_round_glu();
-  test_blocks_round_side();
-  test_blocks_round_group();
-  test_blocks_round_wide();
-  test_rmsnorm();
-  test_rmsnorm_q8_inputs();
-  test_round_rows_bf16();
-  test_attention_family();
-  test_quantize_nvfp4();
-  test_fused_producers();
-  test_lora();
-  test_lora_kernels();
-  test_moe_lora();
-  test_hc();
-  test_qsa_all();
-  test_ple();
-  test_gdn(GdnDims{2,4,16,16,4,0,true}, 7, 1e-5);
-  test_gdn(GdnDims{2, 4, 16, 16, 4}, 7, 1e-5);     // tiny model
-  test_gdn(GdnDims{2, 4, 64, 48, 4}, 37, 1e-5);    // several staged chunks, a partial block of state rows
-  test_gdn(GdnDims{1, 2, 128, 128, 4}, 300, 1e-5); // Qwen3.5 head dims, more rows than a conv block
-  test_gdn(GdnDims{2, 2, 24, 16, 3}, 9, 1e-5);     // generic kernels (dk not a multiple of 16, ck 3)
-  test_gdn(GdnDims{2, 4, 64, 48, 4}, 4, 1e-5);     // one-kernel round path: a partial block of state rows
-  test_gdn(GdnDims{4, 8, 128, 128, 4}, 4, 1e-5);   // one-kernel round path, Qwen3.5 head dims
-  test_gdn(GdnDims{4, 8, 128, 128, 4}, 8, 1e-5);   // one-kernel round path at its most rows
-  test_gdn(GdnDims{4, 8, 128, 128, 4, 0, true}, 4, 1e-5);  // one-kernel round path, Qwen4 sigmoid output gate
-  test_gdn(GdnDims{2, 4, 64, 48, 4}, 6, 1e-5);     // one-kernel round path, 6 rows, a partial block
-  test_gdn(GdnDims{2, 4, 32, 32, 2}, 3, 1e-5);     // one-kernel round path, ck 2
-  test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 300, 0, 1e-2);   // bf16 products (8 bits) into float32, as FLA's
-  test_gdn_chunk(GdnDims{1, 2, 128, 128, 4}, 200, 37, 1e-2);  // a pass starting inside a chunk
-  test_gdn_chunk(GdnDims{2, 4, 128, 128, 4}, 1024, 0, 1e-2);  // a prefill chunk of the real size
-  test_gemm_w4a4(200, 384, 512);   // rows and columns not multiples of the 128 x 128 tile
-  if (g_long_cases) test_gemm_w4a4(256, 256, 2560);
-  test_gemm_w4a4(130, 256, 384);   // K no multiple of 256: the 128-value stages
-  test_gemm_glu(40, 136, 96);     // a partial tile; NVFP4 scales the slow way (K % 256 != 0)
-  test_gemm_glu(200, 384, 512);   // W4A4 too
-  test_gemm_glu(300, 1024, 2560);
-  test_gemm_fp8(1000, 2560);   // a partial column tile
-  test_head_cert(5003, 256);   // a partial column group
-  if (g_long_cases) test_head_cert(20000, 2560);
-  test_head_cert_input_rounding();
-  test_gemm_w12(1000, 2560);
-  test_gemm_w12(64, 256);
-  test_draft_pick(20000, 512, true);
-  test_draft_pick(200, 256, false);
-  test_draft_pick(3000, 5120, false, false);  // K 5120 (the 27B's): the one-row tables past 48 KB of shared memory
-  test_draft_pick_rough(20000, 512);  // EAGLE-4's candidate head
-  test_draft_pick_blocks();
-  test_quantize_q8_0();
-  test_grouped_conv();
-  test_select();
-  test_stop_decide();
-  // DV's kernels run with the long cases: DV is not in production, and the quick preset takes none of DV's tests
-  // (docs/testing.md).
-  if (g_long_cases) test_dv();
-  test_dspine();
-  test_sample();
-  test_penalize();
-  test_wide_rows_choice();
-  test_fp4();
-  test_layernorm();
-  test_add_bias();
-  test_vact();
-  test_gemm_f32();
-  test_vision_pos_embed();
-  test_vision_rope_2d();
-  test_vision_attention();
-  test_vision_avg_pool();
-  test_embed_scatter();
-  test_mrope();
-  test_inkling2_softcap();
-  test_inkling2_attn_res();
-  test_inkling2_loop_ctrl();
-  test_inkling2_loop_control();
-  test_inkling2_router_f32();
-  test_inkling2_linear_f32();
-  test_linear_f32_pass();
-  test_shortconv();
-  test_inkling2_sublayer_fusion();
-  test_inkling2_rel_prep_kv_sc();
-  test_inkling2_rel_attn();
-  if (!smoke) test_inkling2_rounds();
-  test_inkling2_rel_strata();
-  test_inkling2_moe();
-  test_moe_prompt_fast();
-  test_moe_separate_gate_up();
-  test_hybrid_gate_up();
-  test_dspark();
-  test_gpt_oss();
-  test_gemma4();
-  test_prefill_shapes();
+  if (shard_fn) {
+    shard_fn();
+  } else {
+    run_shard_gemm();
+    run_shard_blocks();
+    run_shard_attention();
+    run_shard_models();
+    run_shard_gpt_oss();
+    run_shard_hybrid();
+  }
   if (smoke)
     std::printf("cuda_op_test --smoke: the long families, DV's family and the families' long cases did not run (the "
                 "run without an argument has them)\n");

@@ -28,13 +28,18 @@
 #pragma once
 
 #include <cstddef>
+#include <memory>
+#include <optional>
+#include <span>
 #include <vector>
 
+#include "core/plan/plan_prices.h"
 #include "core/speculation/chooser.h"
 
 namespace flyx {
 
-// Calibrated cost of a shared batch: target_ms(total_rows) + extra_sessions + shared_draft_ms(items).
+// Calibrated cost of a shared batch: target_ms(total_rows) + extra_sessions + shared_draft_ms(items),
+// or under FLYX_USE_NEW_PLANNER the attached fused_decode PlanPrices keyed on real RequestShape geometry.
 class BatchCostModel {
  public:
   // Marginal fraction of a session's solo draft cost paid by additional sessions sharing the same drafter
@@ -45,7 +50,16 @@ class BatchCostModel {
   // Builds the cost model from the engine's calibrated round and lookup timings.
   void build(const std::vector<int>& widths, const std::vector<int>& drafters, const std::vector<double>& round_ms,
              const std::vector<int>& lookup_widths, const std::vector<double>& lookup_ms);
-  bool ready() const { return !knots_.empty(); }
+  bool ready() const { return !knots_.empty() || has_fused_plan_prices() || require_fused_plan_prices_; }
+
+  void attach_fused_plan_prices(std::shared_ptr<const plan::PlanPrices> prices) {
+    fused_prices_ = std::move(prices);
+  }
+  void clear_fused_plan_prices() { fused_prices_.reset(); }
+  void set_require_fused_plan_prices(bool require) { require_fused_plan_prices_ = require; }
+  bool require_fused_plan_prices() const noexcept { return require_fused_plan_prices_; }
+  bool has_fused_plan_prices() const noexcept { return fused_prices_ && fused_prices_->valid; }
+  const std::shared_ptr<const plan::PlanPrices>& fused_plan_prices() const noexcept { return fused_prices_; }
 
   // Target-only verification time (ms) for `rows` rows, piecewise-linearly interpolated from the calibrated plain
   // and lookup timings (rows past the widest one timed: on at the last two timings' slope).
@@ -53,6 +67,12 @@ class BatchCostModel {
   // Total shared-batch time (ms) for `n_sessions` sharing `rows` rows plus their `draft_ms`:
   // includes per-session mixer/state overhead beyond the single session already in target_ms().
   double batch_ms(int rows, int n_sessions, double draft_ms) const;
+  // When fused_prices_ is attached or required (FLYX_USE_NEW_PLANNER), queries pick_offload_plan using
+  // real per-request RequestShape geometry and outputs the picked OffloadPlan.
+  // Returns < 0 with *refusal_out set on explicit refusal (zero clamping, zero fallback).
+  double fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms, plan::PickScratch& scratch,
+                        plan::NoPlanReason* refusal_out = nullptr,
+                        std::optional<plan::OffloadPlan>* picked_plan_out = nullptr) const;
   // Marginal drafting time (ms) of candidate `c` beyond target verification.
   double draft_ms(const RoundCandidate& c) const;
   // Total drafting time (ms) of a batch whose members may share drafters:
@@ -70,6 +90,8 @@ class BatchCostModel {
     double ms = 1.0;
   };
   std::vector<Knot> knots_;
+  std::shared_ptr<const plan::PlanPrices> fused_prices_;
+  bool require_fused_plan_prices_ = false;
   double turn_ms_ = 0.0;
 };
 
@@ -80,6 +102,7 @@ struct ScheduledRound {
 
 struct ScheduledBatch {
   std::vector<ScheduledRound> items;
+  std::optional<plan::OffloadPlan> picked_plan;  // set when priced via fused PlanPrices
 };
 
 // The sessions a batch holds at most: the sequences one launch_batch call takes, whatever rows the backend's rounds
@@ -93,11 +116,13 @@ inline constexpr int kBatchSessions = FLYX_MAX_ROWS;
 // session at its preferred round.  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other
 // sessions from sharing a batch.  Preferred rounds that already share one batch are
-// never trimmed: the plan may only give a session more rows than its preferred round.
+// never trimmed: the plan may only give a session more rows than its preferred round
+// (where fused PlanPrices refuse that batch, the joint plan they price stands in for it).
 // A lookup round goes out in the rows the other sessions' rounds leave in the one batch,
 // or not at all (the session then takes another of its candidates).
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
                                          const std::vector<std::vector<RoundCandidate>>& sessions,
-                                         int max_rows = FLYX_MAX_ROWS);
+                                         int max_rows = FLYX_MAX_ROWS, plan::PickScratch* scratch = nullptr,
+                                         plan::NoPlanReason* refusal_out = nullptr);
 
 }  // namespace flyx

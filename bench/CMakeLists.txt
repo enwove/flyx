@@ -13,6 +13,8 @@ add_executable(wide_rounds tree/wide_rounds.cpp)  # lookup rounds of more rows r
 target_link_libraries(wide_rounds PRIVATE flyx_core)
 add_executable(kld quality/kld.cpp)  # next-token distributions against a saved reference
 target_link_libraries(kld PRIVATE flyx_core)
+add_executable(resource_report resource/resource_report.cpp)  # a model's resource manifest walked on the CPU (JSON)
+target_link_libraries(resource_report PRIVATE flyx_core)
 
 # DV's rounds chosen by SpecController, replayed on pinned runs' rounds: core's controller, built with
 # its public constants as variables the replay sets (replay/tunable_controller.cmake writes that copy).  Another

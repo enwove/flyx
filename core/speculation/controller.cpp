@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <tuple>
 
 namespace flyx {
 
@@ -65,6 +66,8 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
     if (!restarts(d)) untried_.push_back(d);  // a restarting drafter is entered where it pays, never just to try it
   context_ = 0;
   other_ms_ = 0;
+  retry_ms_ = 0;
+  plain_seen_ = 0;
 }
 
 void SpecController::restart() {
@@ -141,6 +144,29 @@ int SpecController::best_round(int drafter, bool with_plain, bool drafter_estima
   return best;
 }
 
+int SpecController::retry_round(size_t plain, int context, int max_width, bool allow_trees) const {
+  if (idle_.empty()) return -1;
+  const double plain_ms = cost(plain, context);
+  int probe = -1;
+  double probe_ms = 0;
+  std::tuple<bool, int, double, int> rank{};
+  for (size_t i = 0; i < widths_->size(); ++i) {
+    const int d = (*drafters_)[i], w = (*widths_)[i];
+    if (d < 0 || restarts(d) || w <= 0 || w > max_width || (!allow_trees && is_tree(i))) continue;
+    const double ms = cost(i, context);
+    const bool pays_if_full = ms < (w + 1) * plain_ms;
+    // Prefer plans that can make back the premium if accepted whole. Within
+    // the longest-idle eligible drafter, use its cheapest plan. If none can
+    // pay yet, timing a probe can still reveal a change in costs.
+    const auto candidate = std::tuple{pays_if_full, idle_[size_t(d)], -ms, w};
+    if (probe >= 0 && candidate <= rank) continue;
+    probe = static_cast<int>(i);
+    probe_ms = ms;
+    rank = candidate;
+  }
+  return probe >= 0 && retry_ms_ >= probe_ms - plain_ms ? probe : -1;
+}
+
 double SpecController::worst_probe(int d, size_t i, double ms_per_token, int context) const {
   return cost(size_t(warm_up_[size_t(d)]), context) + cost(i, context) - 2 * ms_per_token;
 }
@@ -196,6 +222,7 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
   if (forced) *forced = false;
   if (untried) *untried = false;
   int best = -1;
+  bool retrying = false;
   if (!untried_.empty()) {  // every drafter drafts once first: its best round
     best = best_round(untried_.front(), false, false, context, max_width, allow_trees);
     if (best >= 0 && untried) *untried = true;
@@ -220,25 +247,17 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
       }
       if (pick >= 0) best = best_round(pick, false, false, context, max_width, allow_trees);
     } else if (best >= 0) {
-      // Plain decoding, and this would be the kProbe-th round in a row without a drafter: it drafts it (the one
-      // idle longest).  (A drafter idle while another drafts comes back through its forgotten counts.)
-      int probe = -1;
-      for (int d = 0; d < static_cast<int>(idle_.size()); ++d)
-        if (!restarts(d) && idle_[size_t(d)] >= kProbe - 1 &&
-            (probe < 0 || idle_[size_t(d)] > idle_[size_t(probe)]))
-          probe = d;
+      const int probe = retry_round(size_t(best), context, max_width, allow_trees);
       if (probe >= 0) {
-        const int p = best_round(probe, false, false, context, max_width, allow_trees);
-        if (p >= 0) {
-          best = p;
-          if (forced) *forced = true;
-        }
+        best = probe;
+        retrying = true;
+        if (forced) *forced = true;
       }
     }
   }
   // A tree its drafter has not drafted for kTreeProbe of its rounds drafts this one (the one idle longest).
   const int drafter = best >= 0 ? (*drafters_)[size_t(best)] : -1;
-  if (allow_trees && drafter >= 0 && !tree(size_t(best))) {
+  if (!retrying && allow_trees && drafter >= 0 && !tree(size_t(best))) {
     int probe = -1;
     for (size_t i = 0; i < widths_->size(); ++i)
       if (tree(i) && (*drafters_)[i] == drafter && (*widths_)[i] <= max_width && tree_idle_[i] >= kTreeProbe &&
@@ -276,6 +295,12 @@ void SpecController::commit(size_t round, int context) {
   preview(context, kAnyWidth, true, nullptr, nullptr, &other_ms_);  // what a restarting drafter's rounds beat now
   const int best = static_cast<int>(round);
   const int drafter = (*drafters_)[round];
+  // Each plain round pays in kRetryShare of its measured cost; a drafted round
+  // ends the fallback and consumes the credit.  Retries during the fallback are
+  // thus capped at 5% of the plain decode time, while drafting before the first
+  // fallback to plain sits outside this budget.  Dropping any surplus cannot
+  // increase retry spending.
+  if (!idle_.empty()) retry_ms_ = drafter < 0 ? retry_ms_ + kRetryShare * cost(round, context) : 0.0;
   if (drafter >= 0) {
     auto it = std::find(untried_.begin(), untried_.end(), drafter);
     if (it != untried_.end()) untried_.erase(it);
@@ -319,7 +344,19 @@ void SpecController::commit(size_t round, int context) {
 
 void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
   const int drafter = (*drafters_)[round];
-  if (drafter < 0) return;
+  if (drafter < 0) {
+    if (!idle_.empty()) ++plain_seen_;
+    return;
+  }
+  double keep = kAcceptKeep;
+  if (plain_seen_ > 0) {
+    // The EWMA retains keep/(1-keep) observations before incorporating the
+    // next one. Age this weight over the gap, with kPrior observations of
+    // inertia to avoid treating a single probe as a new acceptance rate.
+    const double n = std::max(kPrior, std::pow(keep, plain_seen_) * keep / (1 - keep));
+    keep = n / (1 + n);
+    plain_seen_ = 0;
+  }
   const size_t d = size_t(drafter);
   // What a restarting drafter's round gave over the others' rate for as long: the engine's credit.
   if (restarts(drafter))
@@ -348,7 +385,7 @@ void SpecController::observe(size_t round, int accepted, int trunk_accepted) {
     if (i > accepted) break;  // drafts after the first rejection say nothing
     const double hit = i < accepted ? 1.0 : 0.0;
     const size_t k = size_t(i);
-    accept_[d][k] = kAcceptKeep * accept_[d][k] + (1 - kAcceptKeep) * hit;
+    accept_[d][k] = keep * accept_[d][k] + (1 - keep) * hit;
     hits_[d][k] = kKeepCounts * hits_[d][k] + hit;
     rounds_[d][k] = kKeepCounts * rounds_[d][k] + 1;
   }

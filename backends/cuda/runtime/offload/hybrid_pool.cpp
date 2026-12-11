@@ -166,6 +166,19 @@ void HybridPool::set_readable(const uint8_t* base, size_t page, bool readable) {
     if (p.base == base && page < p.pages) p.readable[page] = readable ? 1 : 0;
 }
 
+void HybridPool::clear_planes() {
+  std::lock_guard lock(planes_mu_);
+  planes_.clear();
+}
+
+void HybridPool::register_readable_slab(const uint8_t* base, size_t bytes) {
+  if (!base || bytes == 0) return;
+  constexpr size_t kPage = 4096;
+  const size_t pages = (bytes + kPage - 1) / kPage;
+  std::lock_guard lock(planes_mu_);
+  planes_.push_back({base, pages, kPage, std::vector<uint8_t>(pages, 1)});
+}
+
 bool HybridPool::readable(const void* at, size_t bytes) {
   if (!bytes) return true;
   std::lock_guard lock(planes_mu_);
@@ -720,6 +733,9 @@ bool HybridTuner::measured(int slot, uint32_t waited_ns, int64_t now, int* out, 
   } else if (waited_ns > kSlowNs) {  // the GPU waited for the CPU: a smaller part
     share = std::min(share, cap()) - kStep;
     t.early = 0;
+    // A slow answer can drop the share below the next whole-expert handoff. Back off the probe just as for a late
+    // answer, so an unprofitable handoff does not repeat at the minimum interval.
+    t.probe_ms = std::min<int64_t>(t.probe_ms * 2, kProbeMaxMs);
     ++stats_.slow;
   } else if (++t.early >= kEarlyVisits) {  // the CPU's part ended before the GPU's, again and again: a larger one
     share += kStep;

@@ -99,6 +99,52 @@ double BatchCostModel::batch_ms(int rows, int n_sessions, double draft_ms) const
   return std::max(kMinMs, target_ms(rows) + extra_sessions + draft_ms);
 }
 
+double BatchCostModel::fused_batch_ms(std::span<const RoundCandidate* const> items, double draft_ms,
+                                      plan::PickScratch& scratch, plan::NoPlanReason* refusal_out,
+                                      std::optional<plan::OffloadPlan>* picked_plan_out) const {
+  if (picked_plan_out) picked_plan_out->reset();
+  if (!has_fused_plan_prices()) {
+    if (require_fused_plan_prices_) {
+      if (refusal_out) *refusal_out = plan::NoPlanReason::no_table;
+      return -1.0;
+    }
+    int total_rows = 0;
+    for (const RoundCandidate* c : items) {
+      if (c) total_rows += c->choice.width + 1;
+    }
+    if (refusal_out) *refusal_out = plan::NoPlanReason::none;
+    return batch_ms(total_rows, static_cast<int>(items.size()), draft_ms);
+  }
+  std::array<plan::RequestShape, FLYX_MAX_ROWS> reqs{};
+  std::array<plan::SessionKv, FLYX_MAX_ROWS> kv{};
+  size_t n_reqs = 0;
+  int total_rows = 0;
+  for (const RoundCandidate* c : items) {
+    if (!c) continue;
+    const int r = c->choice.width + 1;
+    if (r <= 0) continue;
+    if (n_reqs >= FLYX_MAX_ROWS || total_rows + r > FLYX_MAX_ROWS) {
+      if (refusal_out) *refusal_out = plan::NoPlanReason::launch_too_wide;
+      return -1.0;
+    }
+    reqs[n_reqs] = {r, c->session};
+    kv[n_reqs++] = {c->session, std::max(0, c->context_length), c->session_kv_layout};
+    total_rows += r;
+  }
+  const plan::WorkKey key = plan::make_work_key(std::span<const plan::RequestShape>(reqs.data(), n_reqs));
+  const plan::PickedPlan picked = plan::pick_offload_plan(*fused_prices_, key, scratch, {std::span(kv).first(n_reqs)});
+  if (picked.no_plan != plan::NoPlanReason::none || !picked.plan) {
+    if (refusal_out) {
+      *refusal_out = picked.no_plan != plan::NoPlanReason::none ? picked.no_plan
+                                                                : plan::NoPlanReason::no_table;
+    }
+    return -1.0;
+  }
+  if (refusal_out) *refusal_out = plan::NoPlanReason::none;
+  if (picked_plan_out) *picked_plan_out = *picked.plan;
+  return std::max(kMinMs, scratch.picked_total_ms + draft_ms);
+}
+
 double BatchCostModel::draft_ms(const RoundCandidate& c) const {
   if (c.choice.lookup || c.choice.drafter < 0) return 0.0;
   return std::max(0.0, c.solo_ms - target_ms(c.choice.width + 1));
@@ -139,11 +185,39 @@ double BatchCostModel::shared_draft_ms(const std::vector<const RoundCandidate*>&
 }
 
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
-                                         const std::vector<std::vector<RoundCandidate>>& sessions, int max_rows) {
-  max_rows = std::clamp(max_rows, 1, FLYX_MAX_WIDE_ROWS);
+                                         const std::vector<std::vector<RoundCandidate>>& sessions, int max_rows,
+                                         plan::PickScratch* scratch,
+                                         plan::NoPlanReason* refusal_out) {
+  if (refusal_out) *refusal_out = plan::NoPlanReason::none;
+  const bool use_fused = cost.has_fused_plan_prices() || cost.require_fused_plan_prices();
+  if (cost.require_fused_plan_prices() && !cost.has_fused_plan_prices()) {
+    if (refusal_out) *refusal_out = plan::NoPlanReason::no_table;
+    return {};
+  }
+  plan::PickScratch local_scratch;
+  plan::PickScratch& scratch_ref = scratch ? *scratch : local_scratch;
+  if (cost.has_fused_plan_prices()) cost.fused_plan_prices()->init_scratch(scratch_ref);
+  // Fused PlanPrices (FLYX_USE_NEW_PLANNER) price launches of FLYX_MAX_ROWS rows at most (launch_too_wide past them).
+  max_rows = std::clamp(max_rows, 1, use_fused ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS);
   std::vector<ScheduledBatch> result;
   std::vector<size_t> batchable;
   batchable.reserve(sessions.size());
+
+  auto price_solo_batch = [&](size_t s, const RoundCandidate& c, ScheduledBatch* out_batch,
+                              plan::NoPlanReason* err) -> bool {
+    out_batch->items = {{s, c.choice}};
+    out_batch->picked_plan.reset();
+    if (!use_fused) return true;
+    const RoundCandidate* ptr = &c;
+    plan::NoPlanReason r_err = plan::NoPlanReason::none;
+    const double bm = cost.fused_batch_ms(std::span<const RoundCandidate* const>(&ptr, 1), cost.draft_ms(c),
+                                          scratch_ref, &r_err, &out_batch->picked_plan);
+    if (r_err != plan::NoPlanReason::none || bm < 0.0 || !out_batch->picked_plan) {
+      if (err) *err = r_err != plan::NoPlanReason::none ? r_err : plan::NoPlanReason::no_table;
+      return false;
+    }
+    return true;
+  };
 
   for (size_t s = 0; s < sessions.size(); ++s) {
     if (sessions[s].empty()) continue;
@@ -154,7 +228,13 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
         break;
       }
     if (!has_batchable) {
-      result.push_back({{{s, preferred_of(sessions[s]).choice}}});
+      ScheduledBatch solo;
+      plan::NoPlanReason solo_err = plan::NoPlanReason::none;
+      if (!price_solo_batch(s, preferred_of(sessions[s]), &solo, &solo_err)) {
+        if (refusal_out) *refusal_out = solo_err;
+        return {};
+      }
+      result.push_back(std::move(solo));
     } else {
       batchable.push_back(s);
     }
@@ -163,7 +243,13 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   if (batchable.empty()) return result;
   if (batchable.size() == 1) {
     const size_t s = batchable[0];
-    result.push_back({{{s, preferred_of(sessions[s]).choice}}});
+    ScheduledBatch solo;
+    plan::NoPlanReason solo_err = plan::NoPlanReason::none;
+    if (!price_solo_batch(s, preferred_of(sessions[s]), &solo, &solo_err)) {
+      if (refusal_out) *refusal_out = solo_err;
+      return {};
+    }
+    result.push_back(std::move(solo));
     return result;
   }
 
@@ -185,12 +271,31 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   };
   std::vector<FfdItem> ffd;
   ffd.reserve(m);
+  plan::NoPlanReason plan_a_refusal = plan::NoPlanReason::none;
   for (size_t s : batchable) {
     const RoundCandidate& p = preferred_of(sessions[s]);
     log_e_a += std::log(std::max(1.0, p.expected_tokens));
     if (!p.batchable) {
-      plan_a.push_back({{{s, p.choice}}});
-      ms_a += std::max(kMinMs, p.solo_ms) + (p.choice.lookup ? cost.turn_ms() : 0.0);
+      ScheduledBatch solo;
+      plan::NoPlanReason solo_err = plan::NoPlanReason::none;
+      if (use_fused) {
+        const RoundCandidate* ptr = &p;
+        const double bm = cost.fused_batch_ms(std::span<const RoundCandidate* const>(&ptr, 1), cost.draft_ms(p),
+                                              scratch_ref, &solo_err, &solo.picked_plan);
+        if (solo_err != plan::NoPlanReason::none || bm < 0.0 || !solo.picked_plan) {
+          if (plan_a_refusal == plan::NoPlanReason::none) {
+            plan_a_refusal = solo_err != plan::NoPlanReason::none ? solo_err : plan::NoPlanReason::no_table;
+          }
+          ms_a += kMinMs;
+        } else {
+          ms_a += bm;
+        }
+      } else {
+        ms_a += std::max(kMinMs, p.solo_ms);
+      }
+      if (p.choice.lookup) ms_a += cost.turn_ms();
+      solo.items = {{s, p.choice}};
+      plan_a.push_back(std::move(solo));
     } else {
       ffd.push_back({s, &p, p.choice.width + 1});
       lookup_a = lookup_a || p.choice.lookup;
@@ -219,17 +324,32 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
     bins[placed].lookup = bins[placed].lookup || item.cand->choice.lookup;
   }
   for (auto& bin : bins) {
-    ms_a += cost.batch_ms(bin.rows, static_cast<int>(bin.items.size()), cost.shared_draft_ms(bin.cands)) +
-            (bin.lookup ? cost.turn_ms() : 0.0);
-    plan_a.push_back({std::move(bin.items)});
+    const double draft = cost.shared_draft_ms(bin.cands);
+    double bm = 0.0;
+    std::optional<plan::OffloadPlan> bin_plan;
+    if (use_fused) {
+      plan::NoPlanReason r_err = plan::NoPlanReason::none;
+      bm = cost.fused_batch_ms(bin.cands, draft, scratch_ref, &r_err, &bin_plan);
+      if (r_err != plan::NoPlanReason::none || !bin_plan) {
+        if (plan_a_refusal == plan::NoPlanReason::none) {
+          plan_a_refusal = r_err != plan::NoPlanReason::none ? r_err : plan::NoPlanReason::no_table;
+        }
+        bm = kMinMs;
+      }
+    } else {
+      bm = cost.batch_ms(bin.rows, static_cast<int>(bin.items.size()), draft);
+    }
+    ms_a += bm + (bin.lookup ? cost.turn_ms() : 0.0);
+    plan_a.push_back({std::move(bin.items), std::move(bin_plan)});
   }
   const double score_a = inv_m * log_e_a - std::log(std::max(kMinMs, ms_a));
   // Where the preferred rounds already share one batch, the joint plan may give a session more rows than its
   // preferred round has (a session that prefers plain decoding at its own prices takes a drafter's narrowest
   // round), never fewer: trimming rounds that fit one weight read loses more tokens than it saves time.  (A session
-  // whose preferred round is a lookup round is planned by its other rounds first: no rows of theirs to keep.)
+  // whose preferred round is a lookup round is planned by its other rounds first: no rows of theirs to keep.)  A
+  // batch the fused prices refuse keeps no rows: the joint plan stands in for it at whatever widths they price.
   std::vector<int> least_rows(m, 0);
-  if (plan_a.size() == 1)
+  if (plan_a.size() == 1 && plan_a_refusal == plan::NoPlanReason::none)
     for (size_t i = 0; i < m; ++i) {
       const RoundCandidate& p = preferred_of(sessions[batchable[i]]);
       least_rows[i] = p.choice.lookup ? 0 : p.choice.width + 1;
@@ -247,6 +367,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   bool have_b = false;
   double score_b = -std::numeric_limits<double>::infinity();
   std::vector<size_t> best_pick_b(m, 0);
+  std::optional<plan::OffloadPlan> best_plan_b;
 
   if (m <= static_cast<size_t>(kBatchSessions)) {
     std::vector<char> only_lookup(m, 1), looks_up(m, 0);
@@ -349,12 +470,24 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
       }
       if (!feasible || min_rows_sum > max_rows) continue;
 
-      double t_ref = cost.batch_ms(min_rows_sum, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
+      plan::NoPlanReason t_ref_err = plan::NoPlanReason::none;
+      std::optional<plan::OffloadPlan> t_ref_plan;
+      double t_ref = use_fused
+                         ? cost.fused_batch_ms(picked_ptrs, cost.shared_draft_ms(picked_ptrs), scratch_ref, &t_ref_err,
+                                               &t_ref_plan)
+                         : cost.batch_ms(min_rows_sum, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
+      if (t_ref_err != plan::NoPlanReason::none || (use_fused && !t_ref_plan)) {
+        if (plan_a_refusal == plan::NoPlanReason::none) {
+          plan_a_refusal = t_ref_err != plan::NoPlanReason::none ? t_ref_err : plan::NoPlanReason::no_table;
+        }
+        continue;
+      }
       const double init_u = inv_m * init_log_e - std::log(t_ref);
       if (!have_b || init_u > score_b) {
         have_b = true;
         score_b = init_u;
         best_pick_b = min_pick;
+        best_plan_b = t_ref_plan;
       }
 
       for (int iter = 0; iter < 6; ++iter) {
@@ -398,7 +531,12 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
             sum_log_e += std::log(std::max(1.0, c.expected_tokens));
             r -= c.choice.width + 1;
           }
-          const double t = cost.batch_ms(R, static_cast<int>(m), cost.shared_draft_ms(picked_ptrs));
+          const double draft = cost.shared_draft_ms(picked_ptrs);
+          plan::NoPlanReason t_err = plan::NoPlanReason::none;
+          std::optional<plan::OffloadPlan> t_plan;
+          const double t = use_fused ? cost.fused_batch_ms(picked_ptrs, draft, scratch_ref, &t_err, &t_plan)
+                                     : cost.batch_ms(R, static_cast<int>(m), draft);
+          if (t_err != plan::NoPlanReason::none || (use_fused && !t_plan)) continue;
           const double u = inv_m * sum_log_e - std::log(t);
           if (u > iter_best) {
             iter_best = u;
@@ -407,6 +545,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
           if (u > score_b) {
             score_b = u;
             best_pick_b = cur_pick;
+            best_plan_b = t_plan;
           }
         }
         if (std::abs(iter_t - t_ref) <= 1e-6 * t_ref) break;
@@ -427,7 +566,8 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
       else others_rows += sessions[batchable[i]][best_pick_b[i]].choice.width + 1;
     }
     const int room = max_rows - others_rows;  // (the rows of such sessions' rounds, lookup rounds or not, in all)
-    if (!lookers.empty() && room > 0) {
+    // (Not under fused PlanPrices: this prices the batch from the calibrated timings and picks no plan for it.)
+    if (!use_fused && !lookers.empty() && room > 0) {
       // best[k][r][f]: the first k such sessions' picks in r rows, f: a lookup round among them; from: the pick
       // and the f before it.
       const size_t nl = lookers.size();
@@ -491,15 +631,21 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   // drafter context are batched in lockstep inside the CUDA backend, so trimming widths that already
   // fit in one weight read reduces tokens/round more than it saves in round time.  When Plan A would
   // spill into 2+ batches (multiple target weight reads), compare against 1-batch packing (Plan B).
+  if (use_fused && plan_a_refusal != plan::NoPlanReason::none && !have_b) {
+    if (refusal_out) *refusal_out = plan_a_refusal;
+    return {};
+  }
   // A lookup round goes out in the sessions' one batch or not at all: where one batch holds the sessions' rounds,
   // the preferred rounds are not launched with a lookup round in a batch of its own beside the others'.
-  if (have_b && (score_b > score_a + 1e-6 || (lookup_a && plan_a.size() > 1))) {
+  if (have_b && (plan_a_refusal != plan::NoPlanReason::none || score_b > score_a + 1e-6 ||
+                 (lookup_a && plan_a.size() > 1))) {
     ScheduledBatch one;
     one.items.reserve(m);
     for (size_t i = 0; i < m; ++i) {
       const size_t s = batchable[i];
       one.items.push_back({s, sessions[s][best_pick_b[i]].choice});
     }
+    one.picked_plan = best_plan_b;
     result.push_back(std::move(one));
   } else {
     for (auto& b : plan_a) result.push_back(std::move(b));

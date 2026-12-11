@@ -77,6 +77,7 @@ flyx_engine* flyx_load(const char* path, const flyx_load_options* opts, flyx_err
         return nullptr;
       }
       if (opts->vision_max_tokens > 0) o.vision_max_tokens = opts->vision_max_tokens;
+      if (opts->resource_plan_file && *opts->resource_plan_file) o.resource_plan_file = opts->resource_plan_file;
     }
     std::string msg;
     if (!e->e->load(path, o, &msg)) {

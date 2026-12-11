@@ -28,8 +28,8 @@ using Vec = std::vector<double>;
 inline int g_fail = 0;
 
 // The families' long cases (docs/testing.md says which they are).  cuda_op_test --smoke (ctest's cuda_ops, which
-// the quick preset takes) leaves them out; every other run has them (ctest's cuda_ops_whole: the run without an
-// argument).  A new case that takes long goes under this.
+// the quick preset takes) leaves them out, as does a part run with it (--shard X --smoke); every other run has them
+// (ctest's cuda_ops_<shard>: the run without an argument, in parts).  A new case that takes long goes under this.
 inline bool g_long_cases = true;
 
 // Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
@@ -472,6 +472,7 @@ void test_inkling2_context_seqs();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_sublayer_seqs();
 void test_inkling2_rel_prep_kv_sc();
+void test_inkling2_materialize_strata();
 void test_inkling2_rel_attn();
 void test_inkling2_rel_seqs();
 void test_inkling2_rel_round();

@@ -107,6 +107,9 @@ void test_split_kv_reachability_and_quote() {
   // 2. Partial reachability near prefix_min (max_ctx = 6200 -> at most 56 rows can start at >= 6144).
   check(flash_gqa_split_has_reachable(s_5070ti, nh, nkv, hd, 512, 6200),
         "max_ctx=6200 reaches band 1 for narrow passes");
+  check(flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, 1024, 32784, 256) ==
+            flash_gqa_split_floats(256, nh, hd, 7),
+        "a sub-pass can inherit either reachable reduction while its scratch holds only its own rows");
   check(flash_gqa_split_partial_floats(s_5070ti, nh, nkv, hd, 512, 6200) == flash_gqa_split_floats(56, nh, hd, 7),
         "max_ctx=6200 caps reserved partials at reachable 56 rows");
   check(flash_gqa_split_config(s_5070ti, nh, nkv, hd, 56, 6144, 6200).splits == 7,

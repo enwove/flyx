@@ -19,7 +19,8 @@
 // sequences' own launches; plain decoding and DSpark's drafts) and on one of hyper-connections (regions/batch_hc.cpp:
 // whole rounds; plain decoding and the MTP layer's drafts): two sequences and four, rounds launched kernel by kernel
 // and from their graph, with and without a round before the failing one still unread.
-//   shared_faults_test <the tiny Inkling-2 models' directory> <the tiny Qwen4Exp models' directory>
+//   shared_faults_test <the tiny Inkling-2 models' directory> <the tiny Qwen4Exp models' directory> [rel|hc]
+// (one stack alone when it is named, so that one stack's failure does not hide the other's)
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -293,10 +294,13 @@ void run(Engine* e, std::initializer_list<Case> cases) {
 }
 
 // A stack of relative-position attention and MoE blocks (the tiny Inkling-2): the rows' pass a graph of its own, each
-// sequence's drafting and its rows' tokens launched ahead of it, its accept and commit behind it.
+// sequence's drafting and its rows' tokens launched ahead of it, its accept and commit behind it.  Every expert on the
+// device (gpu_experts, the tiny file's four): the default load lays out movable weights, whose rounds of several
+// sequences run one after the other, and an expert option keeps the load on the loader whose rounds share their rows.
 void rel_stack(const std::string& model, const std::string& dspark) {
   const std::vector<int32_t> p1 = seeded_prompt(20, 10, 7), p2 = seeded_prompt(16, 30, 11),
                              p3 = seeded_prompt(9, 50, 13), p4 = seeded_prompt(14, 70, 17);
+  const std::string shared = "gpu_experts=4";
   {
     EngineOptions opt;
     opt.max_ctx = 512;
@@ -304,6 +308,7 @@ void rel_stack(const std::string& model, const std::string& dspark) {
     opt.speculative = true;
     opt.drafter = "dspark";
     opt.drafter_files = {dspark};
+    opt.backend_options = shared;
     auto e = load(model, opt, "relative attention, DSpark");
     const std::vector<Member> two = {{p1, 0}, {p2, 0}}, four = {{p1, 0}, {p2, 2}, {p3, 1}, {p4, 0}};
     const std::string t = "relative attention: ";
@@ -332,6 +337,7 @@ void rel_stack(const std::string& model, const std::string& dspark) {
     opt.speculative = false;
     opt.drafter = "none";
     opt.width = 0;
+    opt.backend_options = shared;
     auto e = load(model, opt, "relative attention, plain decoding");
     const std::vector<Member> two = {{p1, 0}, {p2, 0}}, four = {{p1, 0}, {p2, 0}, {p3, 0}, {p4, 0}};
     const std::string t = "relative attention, checkpoints: ";
@@ -348,7 +354,7 @@ void rel_stack(const std::string& model, const std::string& dspark) {
     opt.speculative = false;
     opt.drafter = "none";
     opt.width = 0;
-    opt.backend_options = "head_cert=0";
+    opt.backend_options = shared + ",head_cert=0";
     auto e = load(model, opt, "relative attention, every row scored");
     // The sequences' first round together, failed behind its last launch: until then each one's logits were its own
     // (its prompt's last pass scored them), and the lead's now hold the failed round's rows.
@@ -407,18 +413,20 @@ void hc_stack(const std::string& model) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc < 3) {
-    std::fprintf(stderr, "usage: shared_faults_test <inkling2 models' directory> <qwen4exp models' directory>\n");
+  const std::string stack = argc == 4 ? argv[3] : "";
+  if (argc < 3 || argc > 4 || (argc == 4 && stack != "rel" && stack != "hc")) {
+    std::fprintf(stderr,
+                 "usage: shared_faults_test <inkling2 models' directory> <qwen4exp models' directory> [rel|hc]\n");
     return 2;
   }
   flyx::test::print_passes = true;
   register_builtin_backend("cuda", flyx_backend_get_api);
   const std::string inkling2 = argv[1], qwen4exp = argv[2];
   try {
-    rel_stack(inkling2 + "/tiny_inkling2_bf16.gguf", inkling2 + "/dspark-tiny-q8.gguf");
-    hc_stack(qwen4exp + "/qwen4_35b.gguf");
+    if (stack != "hc") rel_stack(inkling2 + "/tiny_inkling2_bf16.gguf", inkling2 + "/dspark-tiny-q8.gguf");
+    if (stack != "rel") hc_stack(qwen4exp + "/qwen4_35b.gguf");
   } catch (const std::exception& ex) {
     check(false, std::string(ex.what()));
   }
-  return flyx::test::finish("shared_faults_test");
+  return flyx::test::finish(stack.empty() ? "shared_faults_test" : "shared_faults_test " + stack);
 }

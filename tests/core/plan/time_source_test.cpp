@@ -255,6 +255,90 @@ void jump_discontinuity_breaks_monotone_interval() {
         "individual contexts c=0 and c=1 remain individually covered");
 }
 
+void two_rule_non_extrapolation_regression() {
+  plan::SpeedTable sp;
+  sp.version = 1;
+  interfaces::LayerDims d;
+  d.hidden = 64;
+  std::string diag;
+
+  plan::MeasurementSeries ks_s;
+  ks_s.varies = plan::MeasurementSeries::Varies::rows;
+  ks_s.precision = FLYX_DT_BF16;
+  ks_s.device = interfaces::WorkStage::Device::gpu;
+  ks_s.kernel = "k_bounds";
+  ks_s.dims = d;
+  ks_s.cpu_threads = 1;
+  ks_s.fixed_context_pos = 0;
+  ks_s.points.push_back(plan::MeasurementSeries::Point{2, 0, 0, 200.0, 2.0, 2.0, 4, 0});
+  ks_s.points.push_back(plan::MeasurementSeries::Point{8, 0, 0, 800.0, 8.0, 8.0, 4, 0});
+  check(plan::insert_measurement_series(sp, ks_s, &diag), "non-extrapolation kernel series inserts");
+
+  plan::MeasurementSeries pcie;
+  pcie.varies = plan::MeasurementSeries::Varies::bytes;
+  pcie.device = interfaces::WorkStage::Device::pcie_h2d;
+  pcie.host_memory_class = plan::HostMemoryClass::pinned;
+  pcie.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 4096.0, 0.01, 0.01, 4, 4096.0});
+  pcie.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 65536.0, 0.16, 0.16, 4, 65536.0});
+  check(plan::insert_measurement_series(sp, pcie, &diag), "non-extrapolation pcie series inserts");
+
+  check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 1024.0, 1.0, 1.0, 4, &diag),
+        "non-extrapolation residency point 1 inserts");
+  check(plan::record_residency_point(sp, plan::ResidencySeries::Direction::grow, 8192.0, 8.0, 8.0, 4, &diag),
+        "non-extrapolation residency point 2 inserts");
+
+  plan::TimeSource ts(sp, plan::BatchKind::single);
+  const plan::KernelScope ks{"k_bounds", d, interfaces::WorkStage::Device::gpu, FLYX_DT_BF16, 1};
+  check(!ts.stage_ms(ks, 100.0, 1, 0).ok, "kernel stage_ms strictly refuses work < first_healthy");
+  check(ts.stage_ms(ks, 200.0, 2, 0).ok, "kernel stage_ms accepts exact first_healthy");
+  check(ts.stage_ms(ks, 400.0, 4, 0).ok, "kernel stage_ms accepts interior point");
+  check(ts.stage_ms(ks, 800.0, 8, 0).ok, "kernel stage_ms accepts exact last_healthy");
+  check(!ts.stage_ms(ks, 1200.0, 12, 0).ok, "kernel stage_ms strictly refuses work > last_healthy");
+
+  check(!ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 1024.0).ok,
+        "pcie_transfer_ms strictly refuses bytes < first_healthy");
+  check(ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 16384.0).ok,
+        "pcie_transfer_ms accepts interior bytes");
+  check(!ts.pcie_transfer_ms(interfaces::WorkStage::Device::pcie_h2d, plan::HostMemoryClass::pinned, 131072.0).ok,
+        "pcie_transfer_ms strictly refuses bytes > last_healthy");
+
+  check(!ts.residency_change_ms(plan::ResidencySeries::Direction::grow, 512.0).ok,
+        "residency_change_ms strictly refuses bytes < first_healthy");
+  check(ts.residency_change_ms(plan::ResidencySeries::Direction::grow, 4096.0).ok,
+        "residency_change_ms accepts interior bytes");
+  check(!ts.residency_change_ms(plan::ResidencySeries::Direction::grow, 16384.0).ok,
+        "residency_change_ms strictly refuses bytes > last_healthy");
+}
+
+void running_attention_needs_positive_measurement() {
+  using Varies = plan::MeasurementSeries::Varies;
+  interfaces::WorkStage attn;
+  attn.stage_id = "attn_gpu";
+  attn.kernel = "cuda_attn_gpu_decode";
+  attn.device = interfaces::WorkStage::Device::gpu;
+  attn.precision = FLYX_DT_F8E4M3;
+  plan::MeasurementSeries series;
+  series.varies = Varies::context_length;
+  series.kernel = attn.kernel;
+  series.device = attn.device;
+  series.precision = attn.precision;
+  series.fixed_rows = 4;
+  series.points = {{4, 0, 0, 100, 0.01, 0.02, 3, 0},
+                   {4, 64, 64, 1000, 0.06, 0.08, 3, 0}};
+  plan::SpeedTable measured;
+  check(plan::insert_measurement_series(measured, series, nullptr), "record context-dependent attention");
+  const plan::TimeSource time(measured, plan::BatchKind::single);
+  const auto running = time.stage_ms(attn, 500, 1, 4, 39, 43);
+  check(attn.measurement_rows == 0 && running.ok && running.ms > 0,
+        "attention without a row override uses the four-row round and prices above zero");
+  check(!time.stage_ms(attn, 500, 1, 0, 39, 43).ok, "a missing round width cannot price a running stage");
+  plan::SpeedTable invalid;
+  for (auto& point : series.points) point.min_ms = point.max_ms = 0;
+  check(plan::insert_measurement_series(invalid, series, nullptr), "retain timer samples for diagnostics");
+  const plan::TimeSource zero_timer(invalid, plan::BatchKind::single);
+  check(!zero_timer.stage_ms(attn, 500, 1, 4, 39, 43).ok, "a running stage with zero timer samples is unpriced");
+}
+
 }  // namespace
 
 int main() {
@@ -264,5 +348,7 @@ int main() {
   residency_lookups();
   filters();
   jump_discontinuity_breaks_monotone_interval();
+  two_rule_non_extrapolation_regression();
+  running_attention_needs_positive_measurement();
   return flyx::test::finish("time_source_test");
 }

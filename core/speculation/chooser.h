@@ -47,6 +47,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <utility>
 #include <vector>
 
@@ -79,6 +80,9 @@ struct RoundCandidate {
   double solo_ms = 1.0;          // measured solo cost in ms
   bool batchable = true;         // false for rounds that must run alone (trees, relaxed acceptance)
   bool preferred = false;        // the solo unconstrained choice
+  int context_length = 0;        // KV positions already present
+  uint64_t session = 0;
+  std::optional<uint64_t> session_kv_layout;
 };
 
 class RoundChooser {
@@ -114,6 +118,8 @@ class RoundChooser {
                  SharedTokens* shared = nullptr, const RoundCostModel* costs = nullptr,
                  const RoundCostModel* lookup_costs = nullptr);
   bool configured() const { return widths_ != nullptr; }
+  // Diagnostics: writes one JSON record per decision and result to this stream.
+  void trace_to(std::FILE* stream) { trace_ = stream; }
 
   // A reply begins (after its prompt's prefill).  lookup: it may take drafts
   // from the sequence; wide: its lookup rounds may verify more than
@@ -202,6 +208,11 @@ class RoundChooser {
   }
 
  private:
+  void trace_choice(const RoundChoice& choice, int context, int in_flight) const;
+  void trace_result(const RoundChoice& choice, bool emitted, int accepted, size_t context, int in_flight,
+                    bool learn, int trunk_accepted, int actual_width, const float* draft_prob,
+                    const float* draft_margin, double ms) const;
+
   // Whether a round may be looked up at this context: lookup is on and not
   // resting, and the controller would not run a drafter that keeps a state.
   bool looks_up(size_t context) const;
@@ -331,6 +342,7 @@ class RoundChooser {
   std::vector<size_t> cycle_;    // cycle()
   size_t cycled_ = 0;
   int context_ = 0;              // the context the last candidates() were for (commit()'s)
+  std::FILE* trace_ = nullptr;
 };
 
 }  // namespace flyx

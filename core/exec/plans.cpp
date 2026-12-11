@@ -2,7 +2,10 @@
 #include "core/exec/plans.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <optional>
+
+#include "core/interfaces/options.h"
 
 namespace flyx::plan {
 
@@ -18,6 +21,20 @@ void free_plans(const flyx_backend_api* api, Plans* plans) {
   plans->clear_handles();
 }
 
+int32_t to_abi_cold_path(interfaces::ColdExpertPath p) {
+  switch (p) {
+    case interfaces::ColdExpertPath::gpu_reads_ram: return FLYX_PROGRAM_COLD_GPU_READS_RAM;
+    case interfaces::ColdExpertPath::gpu_and_cpu: return FLYX_PROGRAM_COLD_GPU_AND_CPU;
+    case interfaces::ColdExpertPath::cpu: return FLYX_PROGRAM_COLD_CPU;
+  }
+  return FLYX_PROGRAM_COLD_AUTO;
+}
+
+int32_t to_abi_order(interfaces::PrefillOrder o) {
+  return o == interfaces::PrefillOrder::layer_by_layer ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER
+                                                       : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+}
+
 int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int rows,
                   flyx_plan** out, bool temporary) {
   auto pre = model.prefill_program();
@@ -26,6 +43,72 @@ int lower_prefill(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces
   pp.cold_path = FLYX_PROGRAM_COLD_AUTO;  // old planner: backend keeps its heuristic (new planner passes explicit)
   pp.order = FLYX_PROGRAM_ORDER_AUTO;
   return api->lower(bm, &pp, out);
+}
+
+bool user_prefill_width_refused(const flyx_backend_api* api, flyx_bmodel* bm, const std::string& backend_options,
+                                int rows, interfaces::PrefillOrder order, bool explicit_order, std::string* err) {
+  if (rows <= 0 || !api || !bm) return false;
+  flyx_backend_abilities raw{};
+  if (flyx_backend_query_abilities(api, bm, &raw) != 0) return false;
+  const int launch = raw.prefill_launch_rows;
+  const bool launch_finite = launch > 0 && launch < INT32_MAX - FLYX_MAX_ROWS;
+  const int layered_fit = raw.max_layer_by_layer_rows;
+  auto refuse = [&](int limit, const std::string& source) {
+    if (err)
+      *err = "--prefill-chunk " + std::to_string(rows) + " rows exceeds the limit of " + std::to_string(limit) +
+             " rows (" + source + ")";
+    return true;
+  };
+  if (explicit_order && order == interfaces::PrefillOrder::layer_by_layer) {
+    // The layered path's reported fit bound at the model's sub-pass width; without one, lower()
+    // enforces the hard limits (context and the sub-pass launch cap) itself.
+    return layered_fit > 0 && rows > layered_fit &&
+           refuse(layered_fit, "backend abilities' max_layer_by_layer_rows for this model");
+  }
+  if (!launch_finite || rows <= launch) return false;
+  if (!explicit_order) {
+    // Automatic order: the backend may still layer the pass. Defer to lower() when the layered
+    // path is reported available for this width, or layer-major passes were asked for.
+    const bool layered_reported = (raw.orders & (1u << FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)) != 0;
+    if (layered_reported && layered_fit > 0 && rows <= layered_fit) return false;
+    const std::string layer_major = interfaces::backend_opt_get(backend_options, "prefill_layer_major");
+    if (!layer_major.empty() && layer_major != "0") return false;
+  }
+  return refuse(launch, "backend abilities' prefill_launch_rows for this model");
+}
+
+int lower_prefill_with_plan(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model,
+                            const OffloadPlan& plan, int rows, flyx_plan** out) {
+  auto pre = model.prefill_program();
+  flyx_program pp{FLYX_PHASE_PREFILL, 0, std::max(1, rows), static_cast<int32_t>(pre.size()), pre.data()};
+  pp.temporary = plan.own_row_buffers ? 1 : 0;
+  pp.cold_path = to_abi_cold_path(plan::plan_cold_path(plan));
+  pp.order = to_abi_order(plan.order);
+  return api->lower(bm, &pp, out);
+}
+
+int lower_round_with_cold_path(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int k,
+                               int drafter, bool given_drafts, bool tree, interfaces::ColdExpertPath cold_path,
+                               flyx_plan** out, bool adaptive) {
+  if (adaptive && drafter >= 0) {
+    const std::vector<int> cps = model.adaptive_checkpoints(drafter);
+    if (cps.size() < 2 || cps.size() > FLYX_MAX_STOP_BUCKETS) return -1;
+    auto rnd = model.round_program(cps.back(), drafter, false);
+    flyx_program rp{FLYX_PHASE_ROUND, cps.back(), cps.back() + 1, static_cast<int32_t>(rnd.size()), rnd.data(),
+                    static_cast<int32_t>(cps.size()), cps.data(), model.draft_steps_cheap(drafter) ? 1 : 0};
+    rp.cold_path = to_abi_cold_path(cold_path);
+    rp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    return api->lower(bm, &rp, out);
+  }
+  auto rnd = model.round_program(k, drafter, given_drafts);
+  for (auto& n : rnd) {
+    if (tree && n.kind == FLYX_NODE_GIVEN) n.arg1 = FLYX_GIVEN_TREE;
+    if (tree && n.kind == FLYX_NODE_DRAFT) n.arg1 = FLYX_DRAFT_TREE;
+  }
+  flyx_program rp{FLYX_PHASE_ROUND, k, k + 1, static_cast<int32_t>(rnd.size()), rnd.data()};
+  rp.cold_path = to_abi_cold_path(cold_path);
+  rp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  return api->lower(bm, &rp, out);
 }
 
 bool build(const flyx_backend_api* api, flyx_bmodel* bm, const interfaces::Model& model, int prefill_chunk,

@@ -1,0 +1,16 @@
+{
+  "name": "inkling2-32k-ring2-pageable",
+  "model": "inkling2",
+  "description": "Owner ring-2 32K plan (tools/plans/inkling2-32k-ring2.json) with the far layers' weight copies in pageable RAM instead of pinned: every streamed weight kind is pageable, staged into the pinned staging ring 2 steps before its pull (one CPU copy thread; measured pageable->pinned 27.7 GB/s on home). Device ring of 2 visits as before (pull_ahead 1). Pinned peak counts only KV/row-result backing plus the staging ring; pageable copies count against available RAM.",
+  "shape": {"rows": 32768, "order": "layer_by_layer", "sub_rows": 32768},
+  "pull_ahead": 1,
+  "stage_ahead": 2,
+  "default_keep": "streamed",
+  "rules": [
+    {"kind": "workspace", "keep": "lent"},
+    {"kind": "dense_weights", "keep": "streamed", "host": "pageable"},
+    {"kind": "expert_group", "keep": "streamed", "host": "pageable"},
+    {"kind": "embed_weights", "keep": "streamed", "host": "pageable"},
+    {"kind": "head_weights", "keep": "streamed", "host": "pageable"}
+  ]
+}

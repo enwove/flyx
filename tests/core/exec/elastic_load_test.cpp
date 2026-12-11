@@ -7737,6 +7737,7 @@ int main(int argc, char** argv) {
   }
 
   flyx_backend_api delegated = *g_backend;
+  delegated.set_resource_plan = nullptr;
   delegated.name = "test_gpu";
   delegated.probe = hook_probe;
   delegated.device_stats = hook_device_stats;

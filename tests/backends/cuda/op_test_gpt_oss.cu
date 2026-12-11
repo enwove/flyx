@@ -8,8 +8,10 @@
 
 #include "tests/backends/cuda/op_test.cuh"
 
+#include <atomic>
 #include <cstdint>
 #include <stdexcept>
+#include <thread>
 
 #include "ops/activation/ref.h"
 #include "ops/attention/ref.h"
@@ -122,16 +124,11 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   if (counted) seed("gpt_oss_moe_counted", E, top_k, H, I, R, int(in));
   else seed("gpt_oss_moe", E, top_k, H, I, R, int(in));
   const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
-  auto experts = [&](int N, int K, ExpertMat* out, Vec* f64) {
-    const std::vector<uint8_t> raw = random_blocks(bt, size_t(E) * N * (K / 32));
-    f64->resize(size_t(E) * N * K);
-    for (size_t i = 0; i < f64->size(); ++i) (*f64)[i] = ops::ggml::value(FLYX_DT_GGML_MXFP4, raw.data(), i);
-    *out = expert_mat(E, N, K, raw, in);
-  };
-  ExpertMat w_gu{}, w_dn{};
-  Vec gu, dn;
-  experts(2 * I, H, &w_gu, &gu);  // an expert's gate rows, then its up rows (expert_mat's stack of the two)
-  experts(H, I, &w_dn, &dn);
+  const size_t blk_bytes = size_t(flyx_block_bytes(FLYX_DT_GGML_MXFP4));
+  const std::vector<uint8_t> raw_gu = random_blocks(bt, size_t(E) * 2 * I * (H / 32));
+  ExpertMat w_gu = expert_mat(E, 2 * I, H, raw_gu, in);  // an expert's gate rows, then its up rows
+  const std::vector<uint8_t> raw_dn = random_blocks(bt, size_t(E) * H * (I / 32));
+  ExpertMat w_dn = expert_mat(E, H, I, raw_dn, in);
   // MXFP4's random blocks hold values of up to 6 times a scale of up to 2^something: inputs small enough that the
   // activation's clamp both bites and does not.
   const Vec x = randv(size_t(R) * H, 0.02);
@@ -150,25 +147,73 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
       for (int k = 0; k < top_k; ++k) eidx[size_t(r) * top_k + k] = seq[size_t(k) * R + r];
   }
 
+  // Group routed (r, k) pairs by expert e so the float64 reference decodes only active experts on demand (avoiding
+  // multi-GiB full-bank double allocations for E=32, H=I=2880) and executes independent experts in parallel.
+  std::vector<std::vector<std::pair<int, int>>> by_e(static_cast<size_t>(E));
+  for (int r = 0; r < R; ++r)
+    for (int k = 0; k < top_k; ++k) by_e[size_t(eidx[size_t(r) * top_k + k])].push_back({r, k});
+  std::vector<int> active_experts;
+  active_experts.reserve(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e)
+    if (!by_e[size_t(e)].empty()) active_experts.push_back(e);
+
+  auto run_experts = [&](auto&& fn) {
+    const size_t work = size_t(R) * size_t(top_k) * size_t(H) * size_t(I);
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const unsigned n_threads =
+        (work >= 4000000ull && active_experts.size() > 1) ? std::min<unsigned>(hw, unsigned(active_experts.size())) : 1u;
+    if (n_threads <= 1u) {
+      fn(0u, 1u);
+      return;
+    }
+    std::atomic<size_t> next_idx{0};
+    std::vector<std::thread> pool;
+    pool.reserve(n_threads);
+    for (unsigned t = 0; t < n_threads; ++t) {
+      pool.emplace_back([&] {
+        for (;;) {
+          const size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= active_experts.size()) break;
+          fn(idx, 0u);
+        }
+      });
+    }
+    for (auto& th : pool) th.join();
+  };
+
   // The reference takes what the kernels take (the float32 rows and biases) and rounds it as they round it: the
   // activations from the rows; the output from the activations the gate|up GEMM gave (checked against these), so that
   // its tolerance covers the order of its sums alone, not a value at a rounding step's tie in float32 and off it in
   // float64.
   auto f32 = [](double v) { return double(float(v)); };
-  Vec want_act(size_t(R) * top_k * I);
+  Vec xr_all(size_t(R) * H);
   for (int r = 0; r < R; ++r) {
-    Vec xr(static_cast<size_t>(H));
-    for (int c = 0; c < H; ++c) xr[size_t(c)] = f32(x[size_t(r) * H + c]);
-    round_in(pass_in, xr.data(), H);
-    for (int k = 0; k < top_k; ++k) {
-      const int e = eidx[size_t(r) * top_k + k];
-      Vec g(size_t(2) * I);
-      ops::linear_expert_f64(xr.data(), H, gu.data(), e, 2 * I, g.data());
-      for (int i = 0; i < I; ++i)
-        want_act[size_t(r * top_k + k) * I + i] =
-            ops::swiglu_oai(g[size_t(i)] + f32(gu_b[size_t(e) * 2 * I + i]),
-                            g[size_t(I + i)] + f32(gu_b[size_t(e) * 2 * I + I + i]), alpha, limit);
-    }
+    double* xr = xr_all.data() + size_t(r) * H;
+    for (int c = 0; c < H; ++c) xr[c] = f32(x[size_t(r) * H + c]);
+    round_in(pass_in, xr, H);
+  }
+  Vec want_act(size_t(R) * top_k * I);
+  {
+    const size_t gu_elems = size_t(2) * I * H;
+    const size_t gu_raw_stride = size_t(2) * I * (H / 32) * blk_bytes;
+    auto do_gu = [&](size_t idx, unsigned single_mode) {
+      Vec w_e(gu_elems), g(size_t(2) * I);
+      const size_t begin = single_mode ? 0u : idx;
+      const size_t end = single_mode ? active_experts.size() : idx + 1u;
+      for (size_t ai = begin; ai < end; ++ai) {
+        const int e = active_experts[ai];
+        const uint8_t* raw_e = raw_gu.data() + size_t(e) * gu_raw_stride;
+        for (size_t i = 0; i < gu_elems; ++i) w_e[i] = ops::ggml::value(FLYX_DT_GGML_MXFP4, raw_e, i);
+        for (const auto& [r, k] : by_e[size_t(e)]) {
+          ops::linear_expert_f64(xr_all.data() + size_t(r) * H, H, w_e.data(), 0, 2 * I, g.data());
+          for (int i = 0; i < I; ++i)
+            want_act[size_t(r * top_k + k) * I + i] =
+                ops::swiglu_oai(g[size_t(i)] + f32(gu_b[size_t(e) * 2 * I + i]),
+                                g[size_t(I + i)] + f32(gu_b[size_t(e) * 2 * I + I + i]), alpha, limit);
+        }
+      }
+    };
+    run_experts(do_gu);
   }
 
   float* d_x = up(x);
@@ -194,16 +239,37 @@ void moe_case(int E, int top_k, int H, int I, int R, In in, bool counted = false
   expect("gpt-oss experts' activation " + tag, unfused, want_act, 5e-5);
   expect("gpt-oss experts' activation fused in the GEMM, as moe_act_rows' " + tag, fused, unfused, 0.0);
   Vec want_y(size_t(R) * H, 0.0);
-  for (int r = 0; r < R; ++r)
-    for (int k = 0; k < top_k; ++k) {
-      const int e = eidx[size_t(r) * top_k + k];
-      Vec a(fused.begin() + ptrdiff_t(r * top_k + k) * I, fused.begin() + ptrdiff_t(r * top_k + k + 1) * I);
-      round_in(pass_in, a.data(), I);
-      Vec y(static_cast<size_t>(H));
-      ops::linear_expert_f64(a.data(), I, dn.data(), e, H, y.data());
-      for (int c = 0; c < H; ++c)
-        want_y[size_t(r) * H + c] += f32(ew[size_t(r) * top_k + k]) * (y[size_t(c)] + f32(dn_b[size_t(e) * H + c]));
-    }
+  {
+    const size_t dn_elems = size_t(H) * I;
+    const size_t dn_raw_stride = size_t(H) * (I / 32) * blk_bytes;
+    Vec pair_y(size_t(R) * top_k * H);
+    auto do_dn = [&](size_t idx, unsigned single_mode) {
+      Vec w_e(dn_elems), a(static_cast<size_t>(I)), y(static_cast<size_t>(H));
+      const size_t begin = single_mode ? 0u : idx;
+      const size_t end = single_mode ? active_experts.size() : idx + 1u;
+      for (size_t ai = begin; ai < end; ++ai) {
+        const int e = active_experts[ai];
+        const uint8_t* raw_e = raw_dn.data() + size_t(e) * dn_raw_stride;
+        for (size_t i = 0; i < dn_elems; ++i) w_e[i] = ops::ggml::value(FLYX_DT_GGML_MXFP4, raw_e, i);
+        for (const auto& [r, k] : by_e[size_t(e)]) {
+          const size_t pk = size_t(r * top_k + k);
+          std::copy(fused.begin() + ptrdiff_t(pk * I), fused.begin() + ptrdiff_t((pk + 1) * I), a.begin());
+          round_in(pass_in, a.data(), I);
+          ops::linear_expert_f64(a.data(), I, w_e.data(), 0, H, y.data());
+          const double wgt = f32(ew[pk]);
+          double* dst = pair_y.data() + pk * H;
+          for (int c = 0; c < H; ++c) dst[c] = wgt * (y[size_t(c)] + f32(dn_b[size_t(e) * H + c]));
+        }
+      }
+    };
+    run_experts(do_dn);
+    // Accumulate across k in exact 0..top_k-1 order for bit-identical float64 sums.
+    for (int r = 0; r < R; ++r)
+      for (int k = 0; k < top_k; ++k) {
+        const double* src = pair_y.data() + size_t(r * top_k + k) * H;
+        for (int c = 0; c < H; ++c) want_y[size_t(r) * H + c] += src[c];
+      }
+  }
   expect("gpt-oss experts' output " + tag, down(d_y, want_y.size()), want_y, 5e-5);
   // The next block's norm in moe_down (a pass's in the weighted sum's launch: moe_weighted_sum_norm): the rows, and
   // the norm's 8-bit rows, of moe_down and rmsnorm_split after it.  The pass kernels' down rows that moe_down leaves

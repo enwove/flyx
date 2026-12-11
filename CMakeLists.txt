@@ -195,22 +195,29 @@ add_library(flyx_core STATIC
   core/plan/joint_fit.cpp
   core/plan/memory_size_calculator.cpp
   core/plan/pass_width.cpp
-  core/plan/plan_table.cpp
+  core/plan/plan_prices.cpp
   core/plan/plan_trace.cpp
-  core/plan/candidate_source.cpp
+  core/plan/layout_generator.cpp
+  core/plan/offload_planner.cpp
   core/plan/layer_inputs.cpp
   core/plan/expert_touch.cpp
   core/plan/move_cost.cpp
   core/plan/offload_plan.cpp
   core/plan/pass_pricer.cpp
   core/plan/price.cpp
+  core/plan/residency.cpp
+  core/plan/hand_plan.cpp
+  core/plan/hardware_speeds.cpp
+  core/plan/residency_solver.cpp
+  core/plan/resource_walk.cpp
+  core/plan/stream_arena.cpp
+  core/plan/unified_planner.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
   core/plan/stage_schedule.cpp
   core/plan/time_source.cpp
   core/plan/speed_table.cpp
   core/plan/memory_table.cpp
-  core/plan/residency.cpp
   core/plan/prefill_borrow.cpp
   core/plan/request_plan.cpp
   core/plan/load_fit.cpp
@@ -219,17 +226,28 @@ add_library(flyx_core STATIC
   core/session/prefix_cache.cpp
   core/session/store.cpp
   core/exec/engine.cpp
+  core/exec/execution_loop.cpp
   core/exec/budget.cpp
   core/exec/plans.cpp
+  core/exec/plan_allocator.cpp
+  core/exec/probe_lite.cpp
   core/exec/generation.cpp
   core/exec/request_plans.cpp
   core/exec/request.cpp
   core/exec/reply_text.cpp
   core/exec/thinking_budget.cpp
   core/exec/scheduler.cpp
+  core/exec/startup_measurement.cpp
   core/exec/telemetry.cpp
   core/exec/plan_shadow.cpp
   core/exec/apply_candidate.cpp
+  core/exec/shape_executor.cpp
+  core/exec/forced_shape.cpp
+  core/exec/backend_abilities_adapter.cpp
+  core/exec/measurement_sink.cpp
+  core/exec/plan_runtime.cpp
+  core/exec/post_open_quotes.cpp
+  core/exec/step4_plan_trace.cpp
   core/resources/ledger.cpp
   core/resources/cpu_budget.cpp
   core/resources/core_ledger.cpp
@@ -252,9 +270,10 @@ endif()
 # (interfaces::open_model, interfaces::open_chat); their objects go into the core library, so whatever links
 # core has them.
 add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.cpp
+            models/common/model_tree_builder.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
-            models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp
+            models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp models/inkling2/model_tree.cpp
             models/qwen4exp/qwen4exp.cpp
             models/gpt_oss/gpt_oss.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
@@ -303,7 +322,7 @@ add_custom_command(OUTPUT ${FLYX_DASHBOARD_CPP}
                            ${CMAKE_SOURCE_DIR}/cmake/embed_files.cmake
                    COMMENT "Building the dashboard in" VERBATIM)
 set(FLYX_CLI_SOURCES
-    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp
+    apps/flyx-cli/main.cpp apps/flyx-cli/monitor.cpp apps/flyx-cli/pack.cpp apps/flyx-cli/shape_flags.cpp
     apps/flyx-server/main.cpp apps/flyx-server/http_util.cpp apps/flyx-server/openai_chat.cpp
     apps/flyx-server/openai_responses.cpp apps/flyx-server/anthropic_messages.cpp
     apps/flyx-server/telemetry.cpp apps/flyx-server/model_host.cpp apps/flyx-server/manage.cpp

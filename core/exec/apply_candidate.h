@@ -7,7 +7,6 @@
 #include <optional>
 #include <string>
 
-#include "core/plan/candidate_source.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/offload_plan.h"
 
@@ -124,13 +123,12 @@ struct PreparedReturnApply {
 
 PreparedReturnApply prepare_return_apply_request(const ReturnHandoffInput& in, const ApplyBackend& backend);
 
-// Step A/B boundary (P4-Q4): validates a candidate's borrow_target against
-// the current borrow_target encoding (borrow_target_to_id_text /
-// borrow_target_from_id_text) without duplicating Track D's state machine.
-// Step A refuses any present borrow_target (returns false with the named
-// reason); Step B consumes Track D's borrow/return entry once it lands and
-// reuses this encoding check. L4's four states (applied / rejected /
-// return_later / isolated) are unchanged.
+// Step B borrow_target validation (P4-Q4 / Section 3): validates a candidate's
+// borrow_target against the current borrow_target encoding
+// (borrow_target_to_id_text / borrow_target_from_id_text) without duplicating
+// Track D's state machine. Absent borrow_target passes; present borrow_target
+// must be non-empty and round-trip cleanly. L4's four states
+// (applied / rejected / return_later / isolated) are unchanged.
 bool check_borrow_target_for_step_b(const std::optional<std::string>& borrow_target,
                                     std::string* refuse_reason);
 

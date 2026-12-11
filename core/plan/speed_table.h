@@ -32,6 +32,7 @@ struct SpeedTableValue {
   int sample_count = 0;
   std::string scope;
   bool interpolated = false;
+  double spread_ms = 0;  // measured max_ms - min_ms spread for fixed costs (0 when unknown)
 };
 
 // Host memory class for PCIe and host staging transfers: pinned vs pageable.
@@ -170,6 +171,8 @@ struct MeasurementSeries {
     double max_ms = 0;       // measured maximum over the repeats (conservative bound uses this)
     int sample_count = 0;    // < 2: unknown noise; cannot bound, convict, or authorize
     double bytes = 0;        // exact byte count observed (when varies == bytes)
+    int sm_clock_mhz = -1;    // device telemetry, where available
+    int mem_clock_mhz = -1;
   };
 
   Varies varies = Varies::rows;
@@ -185,6 +188,8 @@ struct MeasurementSeries {
   interfaces::LayerDims dims;  // compute series LayerDims (Fix 1): exact struct equality in KernelScope
   int fixed_rows = 0;         // required exact row count when varies == context_length
   int fixed_context_pos = 0;  // required exact context_pos when varies == rows
+  bool context_independent = false;  // true for startup Varies::rows proven independent of context_pos
+  bool rows_interpolable = false;    // true for startup Varies::context_length on a row grid
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;  // transfer series memory class
   std::vector<Point> points;
 };
@@ -224,6 +229,34 @@ struct ResidencySeries {
 bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direction, double bytes, double min_ms,
                             double max_ms, int sample_count, std::string* diagnostic);
 
+// Validated insert entry for temporary own_row_buffers alloc/free points
+// (plan_lower(temporary=1) and plan_free), keyed by workspace_bytes.
+bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, double min_ms, double max_ms,
+                             int sample_count, std::string* diagnostic, bool serving = false);
+
+// Section 5 item e: joint class-specific service evidence for concurrent host
+// RAM users (CPU cold experts + PCIe H2D/D2H DMA, and concurrent H2D + D2H)
+// measured at matched sizes, thread count, and host memory class.
+struct ConcurrentRamProfile {
+  HostMemoryClass memory_class = HostMemoryClass::pinned;
+  int cpu_threads = 1;
+  double probe_bytes = 0;
+  // Solo baseline rates (bytes/ms):
+  double cpu_solo_bytes_per_ms = 0;
+  double dma_h2d_solo_bytes_per_ms = 0;
+  double dma_d2h_solo_bytes_per_ms = 0;
+  // Measured concurrent class-specific service rates (bytes/ms) during CPU+DMA overlap:
+  double concurrent_cpu_bytes_per_ms = 0;
+  double concurrent_dma_h2d_bytes_per_ms = 0;
+  double concurrent_dma_d2h_bytes_per_ms = 0;
+  // Measured concurrent H2D+D2H bidirectional service rates (bytes/ms):
+  double concurrent_h2d_with_d2h_bytes_per_ms = 0;
+  double concurrent_d2h_with_h2d_bytes_per_ms = 0;
+  int sample_count = 0;
+  std::string scope;
+  bool operator==(const ConcurrentRamProfile&) const = default;
+};
+
 struct SpeedTable {
   uint64_t version = 0;
   // Multi-stage block measurements collected while running: whole-layer blocks
@@ -247,6 +280,16 @@ struct SpeedTable {
   // never rises). The move is kind-free: one series per direction for both
   // batch kinds. All points enter through record_residency_point.
   std::vector<ResidencySeries> residency_series;
+  // Measured temporary own_row_buffers lifecycle (alloc on plan_lower(temporary=1),
+  // free on plan_free), keyed by workspace_bytes. All points enter through
+  // record_row_buffer_point.
+  std::vector<int> layout_independent_prefill_widths;  // cached pre-open measurement anchors
+  std::vector<ResidencySeries::Point> row_buffer_alloc_points;
+  std::vector<ResidencySeries::Point> row_buffer_free_points;
+  std::vector<ResidencySeries::Point> serving_row_buffer_alloc_points;
+  std::vector<ResidencySeries::Point> serving_row_buffer_free_points;
+  // Section 5 item e: joint class-specific concurrent CPU+DMA & H2D+D2H profiles.
+  std::vector<ConcurrentRamProfile> concurrent_ram_profiles;
 };
 
 // Inserts one MeasurementSeries entry's points into the ONE canonical series
@@ -282,6 +325,8 @@ struct LogicalMeasurementSeries {
   interfaces::LayerDims dims;  // KernelScope LayerDims (compute series)
   int fixed_rows = 0;
   int fixed_context_pos = 0;
+  bool context_independent = false;
+  bool rows_interpolable = false;
   HostMemoryClass host_memory_class = HostMemoryClass::pinned;
   std::vector<MeasurementSeries::Point> raw;
   std::vector<MeasurementSeries::Point> points;  // sorted by work ascending, deduplicated
@@ -307,10 +352,20 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
 struct TwoRuleSeriesBound {
   bool ok = false;
   double bound_ms = 0;  // conservative bound: max_ms of the providing point(s)
+  double noise_ms = 0;  // min-max spread of the measured point(s) this bound is read from
   double linear_interp_ms = 0;
   int sample_count = 0;  // >= 2 always (single samples never bound)
   double min_ms = 0;     // providing point's measured interval (diagnosis)
   double max_ms = 0;
+  double seg_w_lo = 0;  // closed affine segment [seg_w_lo, seg_w_hi] on which bound_ms & noise_ms are affine
+  double seg_w_hi = 0;
+  int seg_tag = 0;      // 1 = exact point, 2 = rule(b) linear ray, 3 = rule(a) flat cap
+  bool rule_b_dropped = false;  // bracketing interval had its rule (b) ray dropped (rule (a) cap alone)
+  // Bracketing healthy points of an interior bound (both 0 for an exact point): where the rules read from.
+  double bracket_lo_work = 0;
+  double bracket_lo_ms = 0;
+  double bracket_hi_work = 0;
+  double bracket_hi_ms = 0;
   std::string basis;
 };
 

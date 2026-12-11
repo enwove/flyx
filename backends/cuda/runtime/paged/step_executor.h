@@ -1,0 +1,410 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Manifest-driven step executor: obeys the resource walk's pull, allocate, write-back, and release lists with zero
+// policy decisions of its own.
+#pragma once
+
+#include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/paged/object_table.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <queue>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace flyx::cuda::paged {
+
+inline constexpr size_t kNoArenaOffset = ~size_t(0);
+
+struct StepPiece {
+  int object = -1;
+  int slice = 0;
+  size_t bytes = 0;
+  size_t offset = 0;
+  size_t arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (lent/fixed-VA)
+  int copy_group = -1;                   // >= 0: consecutive pull pieces sharing copy_group form one CoalescedCopy
+};
+
+struct StepEntry {
+  int kind = 0;  // matches core/interfaces/resource_manifest.h StepKind
+  int visit = -1;
+  int physical_layer = -1;
+  int chunk = 0;
+  int slice = 0;
+  int rows = 0;
+  size_t workspace_bytes = 0;
+  size_t workspace_arena_offset = kNoArenaOffset;  // byte offset inside streaming arena, or kNoArenaOffset (fixed VA)
+  std::vector<StepPiece> pull_for_next;
+  std::vector<StepPiece> allocate;
+  std::vector<StepPiece> write_back;
+  std::vector<StepPiece> release;
+  std::vector<StepPiece> release_host;  // whole objects whose host backing is freed after this step (walk-driven)
+  std::vector<StepPiece> stage;         // pageable pieces to copy into the pinned staging ring at this step
+};
+
+struct StepLists {
+  int workspace_object = -1;  // ObjectTable id for the shared fixed-VA step workspace (-1 if none)
+  int pull_ahead = 1;         // steps ahead to issue pull_for_next pieces (>= 1); step i's pull targets step i+pull_ahead
+  int stage_ahead = 0;        // steps before the pull issue a stage is emitted (informational; lists carry timing)
+  std::vector<StepPiece> pull_before_first;
+  std::vector<StepPiece> stage_before_first;
+  std::vector<StepEntry> steps;
+};
+// Resident objects are not executor lists: PagedRuntime pins them at load_plan time (see paged_runtime.h) and the
+// executor never acquires or releases them.
+
+struct StepExecStats {
+  VmmStats vmm;       // device VMM operations (matches walk()'s VMM pricing 1-to-1)
+  VmmStats host_vmm;  // pinned host pool VMM operations (ensure_host_backing)
+  uint64_t h2d_bytes = 0;
+  uint64_t d2h_bytes = 0;
+  uint64_t pull_ops = 0;     // H2D cudaMemcpyAsync transfers issued (1 per contiguous CoalescedCopy run)
+  uint64_t pull_pieces = 0;  // raw pull pieces transferred across those copies
+  uint64_t alloc_ops = 0;
+  uint64_t write_back_ops = 0;
+  uint64_t release_ops = 0;
+  uint64_t unreleased_pass_acquisitions = 0;  // acquisitions finish_pass had to retire itself (a walk bug; see M-2)
+  uint64_t unreleased_pass_bytes = 0;
+  uint64_t stage_ops = 0;     // pageable->pinned staging copies issued
+  uint64_t stage_bytes = 0;
+  double stage_ms = 0.0;       // cumulative memcpy duration measured inside the CPU stage thread
+  double stage_wait_ms = 0.0;  // cumulative main-thread wait for stage completion before issue_pull
+  double h2d_ms = 0.0;
+  double d2h_ms = 0.0;
+  double compute_ms = 0.0;
+  size_t steps_executed = 0;
+
+  void reset() { *this = {}; }
+};
+
+enum class PassState : uint8_t { Idle = 0, BetweenSteps = 1, InStep = 2, Aborted = 3 };
+
+class StepExecutor {
+ public:
+  explicit StepExecutor(ObjectTable& table);
+  StepExecutor(const StepExecutor&) = delete;
+  StepExecutor& operator=(const StepExecutor&) = delete;
+  ~StepExecutor();
+
+  // Start executing `lists` on `compute_stream`. Issues pull_before_first on the copy stream.
+  // Throws std::logic_error if a pass is already active.
+  void start_pass(const StepLists& lists, cudaStream_t compute_stream, bool time_events = false);
+
+  // Prepare step `i`: delta-resize workspace, allocate write-only/lent pieces, make compute_stream wait for step `i`'s
+  // prefetch, and (unless `defer_pull_for_next` is true) launch pull_for_next(i) on copy_stream_. Passing
+  // `defer_pull_for_next=true` lets the caller enqueue step `i`'s compute kernels first before calling
+  // `issue_next_pull()`, so host-side wait_stage() never blocks kernel submission.
+  void begin_step(size_t step_index, bool defer_pull_for_next = false);
+
+  // Issue the deferred pull_for_next(current_step_) on copy_stream_ after step compute kernels have been enqueued.
+  // No-op if begin_step already issued it or if the step has no pull_for_next.
+  void issue_next_pull();
+
+  // Pre-allocate (or reuse if exact size matches) the pinned staging ring at plan publish so start_pass does not
+  // stall on cudaHostAlloc mid-pass or trigger Windows working-set trims right before step 0.
+  void preallocate_stage_ring(const StepLists& lists);
+  void release_stage_ring();
+
+  // Optional per-step GPU + host + staging-thread JSON trace path (empty = disabled, zero overhead).
+  // When multiple passes run in one process, writes both <stem>.pass<k>.json and <path> (latest pass).
+  void set_trace_path(std::string path) {
+    if (trace_path_ != path) {
+      trace_path_ = std::move(path);
+      trace_pass_index_ = 0;
+    }
+  }
+  bool trace_enabled() const { return trace_enabled_; }
+  void add_trace_rebind_ms(size_t step_index, double ms) {
+    if (trace_enabled_ && step_index < trace_steps_.size()) trace_steps_[step_index].rebind_ms += ms;
+  }
+  void add_trace_kernel_launch_ms(size_t step_index, double ms) {
+    if (trace_enabled_ && step_index < trace_steps_.size()) trace_steps_[step_index].kernel_launch_ms += ms;
+  }
+
+  // Finish step `i`: issue write_back(i) on the copy stream, drain streams before cuMemUnmap, verify persistent
+  // cleanliness, release per-piece intervals back to PagePool, then free host backing for release_host(i) objects
+  // (after their write-backs have committed).
+  void end_step(size_t step_index);
+
+  // Complete the pass, drain streams, finalize deferred timings and pending write-backs, and unmap workspace.
+  // Throws std::logic_error (after retiring them and resetting to Idle) if the pass acquired ranges its steps
+  // never released: on the success path that list is non-empty only when the walk forgot a release (M-2).
+  void finish_pass();
+
+  // Deterministically abort a pass from any state without throwing (drains streams and unmaps workspace).
+  void abort_pass() noexcept;
+
+  // Non-throwing stream drain for teardown ordering (~PagedRuntime calls this before release_all_device).
+  void drain() noexcept;
+
+  // Two-phase streamed pull helper: validates every piece (valid host range + arena offset inside the pre-mapped
+  // streaming arena), binds every piece in ObjectTable with zero VMM calls, coalesces adjacent members of each
+  // copy_group whose host sources and arena offsets are contiguous into one cudaMemcpyAsync on copy_stream_, and
+  // records done_event. Throws if any bytes > 0 piece lacks a valid host copy or streaming-arena offset.
+  void issue_pull(const std::vector<StepPiece>& pieces, cudaEvent_t done_event);
+
+  PassState state() const { return state_; }
+  bool in_pass() const { return state_ != PassState::Idle; }
+  int pull_ahead() const { return pull_ahead_; }
+
+  const StepExecStats& stats() const { return stats_; }
+  void reset_stats() { stats_.reset(); }
+  size_t stage_ring_bytes() const { return stage_buf_bytes_; }
+  bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
+  cudaStream_t copy_stream() const { return copy_stream_; }
+
+  using StageBytesCallback = std::function<void(int64_t)>;
+  void set_stage_bytes_callback(StageBytesCallback cb) { on_stage_bytes_ = std::move(cb); }
+
+ private:
+  struct PendingWriteBack {
+    int object = -1;
+    size_t offset = 0;
+    size_t bytes = 0;
+    size_t arena_offset = kNoArenaOffset;
+  };
+
+  struct TimedSpan {
+    CudaEvent start;
+    CudaEvent end;
+    bool recorded = false;
+  };
+
+  void ensure_streams();
+  // (Re)create the pull/compute/write-back event ring with pull_ahead + 1 slots. Slot index is the issuing step mod
+  // ring size; pull_before_first counts as issued by step -1. Called at start_pass while idle.
+  void ensure_ring(int pull_ahead);
+  // Pageable staging: one CPU thread copies pageable ranges into a fixed pinned ring ((pull_ahead + 1) slots of the
+  // largest staged piece, cudaHostRegister-in-place was measured and rejected: it counts against the same pinned
+  // budget and unregister stalls streams). A pull matching a staged piece waits for its copy, H2Ds from the slot,
+  // and the slot frees when that pull's event completes. No policy: the walk's lists alone drive both sides.
+  void ensure_stage_pool();
+  bool try_alloc_stage_space(size_t aligned_len, size_t batch_rem_bytes, size_t* out_off);
+  size_t alloc_stage_space(size_t aligned_len, size_t batch_rem_bytes = 0);
+  void reclaim_stage_slot(int slot);
+  void pop_released_stage_front();
+  void build_stage_schedule(const StepLists& lists);
+  void enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len);
+  void pump_stage_queue(int cur_step);
+  void issue_stage(const std::vector<StepPiece>& pieces);
+  void wait_stage(uint64_t seq);
+  void drain_stage_workers();
+  void stop_stage_pool();
+  size_t slot_for_issuer(int64_t issuer) const;
+  int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
+  void resize_workspace_for(size_t target_bytes);
+  void issue_allocate(const std::vector<StepPiece>& pieces);
+  void commit_pending_wb(size_t slot);
+  void sync_and_commit_wb_for(const std::vector<StepPiece>& pieces);
+  // True iff [offset, offset + bytes) is valid in host memory OR has an already-enqueued D2H on copy_stream_
+  // (which CUDA's FIFO stream orders strictly before any subsequent H2D on copy_stream_ without host sync).
+  bool host_range_valid_or_pending_wb(int object, size_t offset, size_t bytes) const;
+  // Sync any in-flight H2D pull slot reading an object in `pieces` before cuMemUnmap frees its pinned host pages.
+  void sync_and_commit_pulls_for(const std::vector<StepPiece>& pieces);
+  // True iff every dirty sub-range of `object` inside [offset, offset + bytes) is already covered by an in-flight
+  // D2H write-back or H2D pull clear on copy_stream_ (so releasing its arena binding needs no host stall).
+  bool dirty_covered_by_pending(int object, size_t offset, size_t bytes) const;
+  // Pull dirtiness clears queued per ring slot, applied once that slot's event has completed (M-5).
+  void queue_pull_clears(size_t slot, const std::vector<StepPiece>& pieces);
+  void commit_pending_pull_clears(size_t slot);
+  void reclaim_completed_pulls();
+  void commit_all_pull_clears();  // after the copy stream has drained
+  void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
+  void write_step_trace();
+  // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
+  // PagedRuntime-owned and deliberately not in this list. Used by abort_pass (silent) and start_pass cleanup.
+  void release_pass_acquisitions() noexcept;
+  // Subtract a released piece from the tracked acquisitions, newest contributions first, splitting entries so
+  // partially overlapping acquires/releases stay exact (M-2).
+  void forget_acquisition(const StepPiece& piece);
+  void check_no_release_pull_overlap(const std::vector<StepPiece>& release,
+                                     const std::vector<StepPiece>& pull_for_next) const;
+
+  ObjectTable& table_;
+  CudaStream copy_stream_;
+  // Event ring, pull_ahead + 1 slots each, indexed by issuing step (see slot_for_issuer).
+  std::vector<CudaEvent> pull_done_;
+  std::vector<CudaEvent> compute_done_;
+  std::vector<CudaEvent> wb_done_;
+  bool streams_ready_ = false;
+
+  PassState state_ = PassState::Idle;
+  size_t next_step_ = 0;
+  size_t current_step_ = 0;
+  const StepLists* lists_ = nullptr;
+  cudaStream_t compute_stream_ = nullptr;
+  bool time_events_ = false;
+  int pull_ahead_ = 1;
+  std::vector<uint8_t> pull_pending_;
+  std::vector<uint8_t> wb_pending_;
+  std::vector<std::vector<PendingWriteBack>> pending_wb_;
+  std::vector<std::vector<StepPiece>> pending_pull_clears_;
+  // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
+  // compute_done_step_[max_overlap_step] whenever an incoming H2D overlaps ANY still-in-flight step's released
+  // arena range, even when CPU submission runs many steps ahead of compute_stream_.
+  struct PendingArenaRelease {
+    size_t step_idx = 0;
+    size_t lo = 0;
+    size_t hi = 0;
+  };
+  std::vector<CudaEvent> compute_done_step_;
+  std::deque<PendingArenaRelease> arena_release_log_;
+  bool next_pull_pending_ = false;
+  // One tracked acquisition contribution (may be a fragment of a piece after partial-overlap releases, see
+  // forget_acquisition). `step` is the issuing step (-1 for pull_before_first), `target_step` the step it serves.
+  struct PassAcquisition {
+    StepPiece piece;
+    int step = -1;
+    int target_step = -1;
+  };
+  // Every device range this pass acquired via issue_pull/issue_allocate, in acquisition order. end_step's release
+  // pieces subtract from these entries; abort_pass() releases whatever remains (quietly), finish_pass() refuses
+  // loudly if anything remains (M-2).
+  std::vector<PassAcquisition> pass_acquisitions_;
+  int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
+
+  struct StageTask {
+    uint64_t seq = 0;
+    int issuer_step = -1;
+    const uint8_t* src = nullptr;
+    uint8_t* dst = nullptr;
+    size_t bytes = 0;
+    size_t n_stripes = 1;
+    std::atomic<size_t> remaining{1};
+    std::atomic<int64_t> first_start_ns{0};
+  };
+  struct StageWorkItem {
+    std::shared_ptr<StageTask> task;
+    size_t stripe = 0;
+  };
+  struct StageScheduleItem {
+    StepPiece piece;
+    int min_step = -1;     // earliest step when safe to stage (-1 for read-only weights)
+    size_t batch_id = 0;   // groups consecutive pieces from the same stage list for contiguous wrap
+    bool is_pageable = false;
+  };
+  struct StagePending {
+    StepPiece piece;
+    size_t ring_off = 0;
+    size_t ring_len = 0;
+    uint64_t seq = 0;
+  };
+  struct StageAlloc {
+    size_t off = 0;
+    size_t len = 0;
+    uint64_t seq = 0;
+    int pull_slot = -1;
+    bool released = false;
+  };
+  uint8_t* stage_buf_ = nullptr;   // single contiguous pinned ring buffer (cudaHostAlloc)
+  size_t stage_buf_bytes_ = 0;
+  size_t stage_align_ = 256;
+  size_t stage_head_ = 0;
+  size_t stage_tail_ = 0;
+  std::deque<StageAlloc> stage_live_;
+  std::deque<StagePending> stage_pending_;
+  std::vector<StageScheduleItem> stage_schedule_;
+  std::vector<size_t> stage_batch_rem_;  // remaining bytes from index i to end of its batch
+  size_t stage_schedule_pos_ = 0;
+  size_t stage_prefetched_pos_ = 0;
+  size_t stage_threads_count_ = 0;
+  StageBytesCallback on_stage_bytes_;
+  size_t stage_bytes_accounted_ = 0;
+  std::vector<std::thread> stage_threads_;
+  std::mutex stage_mu_;
+  std::condition_variable stage_cv_, stage_done_cv_;
+  std::queue<StageWorkItem> stage_queue_;
+  std::unordered_set<uint64_t> stage_done_;
+  size_t stage_inflight_tasks_ = 0;
+  std::atomic<size_t> stage_inflight_atomic_{0};
+  bool stage_stop_ = false;
+  bool stage_running_ = false;
+  uint64_t stage_next_seq_ = 0;
+  std::atomic<uint64_t> stage_copy_ns_{0};
+
+  // Per-pass deferred timing spans: recorded asynchronously during the pass and read once in finish_pass() so
+  // time_events=true never injects host synchronization observer effects between steps.
+  std::vector<TimedSpan> timed_h2d_;
+  std::vector<TimedSpan> timed_d2h_;
+  std::vector<TimedSpan> timed_comp_;
+
+  // Optional per-step GPU + host + staging-thread trace (--backend-opt paged_step_trace=<path>; zero overhead unset).
+  struct StepTraceRow {
+    int index = -1;
+    int kind = 0;
+    int visit = -1;
+    int physical_layer = -1;
+    int slice = 0;
+    int rows = 0;
+    size_t ws_bytes = 0;
+    double begin_wall_ms = 0.0;
+    double end_wall_ms = 0.0;
+    double wb_sync_ms = 0.0;
+    double ws_alloc_ms = 0.0;
+    double pull_clear_sync_ms = 0.0;
+    double stage_issue_ms = 0.0;
+    double stage_wait_ms = 0.0;
+    double pull_enqueue_ms = 0.0;
+    double rebind_ms = 0.0;
+    double kernel_launch_ms = 0.0;
+    double end_host_alloc_ms = 0.0;
+    double end_vmm_rel_ms = 0.0;
+    double end_hrel_ms = 0.0;
+    double end_other_ms = 0.0;
+    uint64_t h2d_bytes = 0;
+    uint64_t h2d_ops = 0;
+    uint64_t h2d_pieces = 0;
+    uint64_t d2h_bytes = 0;
+    uint64_t d2h_ops = 0;
+    uint64_t stage_bytes = 0;
+    uint64_t stage_jobs = 0;
+    double stage_cpu_ms = 0.0;
+    double stage_t0_ms = -1.0;
+    double stage_t1_ms = -1.0;
+  };
+  struct StageTimingRec {
+    int issuer_step = -1;
+    size_t bytes = 0;
+    double t0_ms = 0.0;
+    double t1_ms = 0.0;
+    double dur_ms = 0.0;
+  };
+  std::string trace_path_;
+  size_t trace_pass_index_ = 0;
+  bool trace_enabled_ = false;
+  std::chrono::steady_clock::time_point trace_pass_t0_{};
+  double trace_start_pass_ms_ = 0.0;
+  double trace_stage_pool_alloc_ms_ = 0.0;
+  double trace_finish_drain_ms_ = 0.0;
+  uint64_t trace_ws_before_bytes_ = 0;
+  uint64_t trace_ws_after_bytes_ = 0;
+  uint64_t trace_private_after_bytes_ = 0;
+  uint64_t trace_page_faults_before_ = 0;
+  uint64_t trace_page_faults_after_ = 0;
+  CudaEvent trace_pass_start_ev_;
+  CudaEvent trace_pass_end_ev_;
+  std::vector<CudaEvent> trace_wait_start_;
+  std::vector<CudaEvent> trace_wait_end_;
+  StepTraceRow trace_before_first_;
+  std::vector<StepTraceRow> trace_steps_;
+  std::mutex trace_stage_mu_;
+  std::vector<StageTimingRec> trace_stage_recs_;
+
+  StepExecStats stats_;
+};
+
+// Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring
+// buffer capacity in bytes (0 when no staged pieces exist). Matches core/plan/resource_walk.cpp's ring sizing.
+size_t compute_stage_ring_bytes(const StepLists& lists);
+
+}  // namespace flyx::cuda::paged

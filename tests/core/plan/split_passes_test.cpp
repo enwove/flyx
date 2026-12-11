@@ -148,7 +148,8 @@ void wrapper_keys() {
   plan::OffloadPlan p;
   p.rows_per_pass = 32;
   // Single: c recovers directly from WorkKey.
-  const plan::PassList l = plan::split_passes(plan::make_single_key(100, 50), p, plain());
+  const plan::SessionKv kv[] = {{7, 50}};
+  const plan::PassList l = plan::split_passes(plan::make_single_key(100, 7), p, plain(), {kv});
   check(l.passes.size() == 4, "100 rows in 32-wide passes: 4");
   if (l.passes.size() == 4) {
     check(l.passes[0] == plan::PassShape{50, 32} && l.passes[3] == plan::PassShape{146, 4},
@@ -156,8 +157,8 @@ void wrapper_keys() {
   }
   // Fused (Finding 4): runs all R rows in ONE launch carrying the exact RequestShape span,
   // NEVER splits a narrower candidate (width=2 vs R=4 refuses with empty PassList).
-  const std::array<plan::RequestShape, 2> r13 = {plan::RequestShape{0, 1, 0}, plan::RequestShape{0, 3, 1}};
-  const std::array<plan::RequestShape, 2> r22 = {plan::RequestShape{0, 2, 0}, plan::RequestShape{0, 2, 1}};
+  const std::array<plan::RequestShape, 2> r13 = {plan::RequestShape{1, 0}, plan::RequestShape{3, 1}};
+  const std::array<plan::RequestShape, 2> r22 = {plan::RequestShape{2, 0}, plan::RequestShape{2, 1}};
   const plan::WorkKey fused_a = plan::make_work_key(r13);
   const plan::WorkKey fused_b = plan::make_work_key(r22);
   const plan::PassList fa = plan::split_passes(fused_a, p, plain());
@@ -175,7 +176,7 @@ void wrapper_keys() {
   // Degenerate inputs refuse with an empty list.
   check(plan::split_passes(plan::WorkKey{}, p, plain()).passes.empty(), "empty key: no passes");
   plan::OffloadPlan zero;
-  check(plan::split_passes(plan::make_single_key(10, 0), zero, plain()).passes.empty(), "zero width: no passes");
+  check(plan::split_passes(plan::make_single_key(10), zero, plain()).passes.empty(), "zero width: no passes");
 }
 
 }  // namespace

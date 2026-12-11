@@ -8,6 +8,7 @@
 // it pays, left where it does not, probed again, at the costs of the context.
 // No model.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +20,7 @@
 
 #include "core/speculation/batch_schedule.h"
 #include "core/speculation/chooser.h"
+#include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -73,7 +75,7 @@ int main() {
   }
 
   // The drafter alone: it is tried first; drafts that are all rejected teach
-  // plain decoding; plain decoding probes a draft every 32 rounds; drafts
+  // plain decoding; plain decoding saves for a retry at the measured price; drafts
   // that are accepted bring the widest round back.
   {
     RoundChooser c;
@@ -94,27 +96,168 @@ int main() {
       probes += r.width > 0;
       c.result(r, true, 0, text, 0, true);
     }
-    check(probes == 2, "plain decoding tries a draft every 32 rounds (" + std::to_string(probes) + " in 64)");
+    const int period = 1 + static_cast<int>(std::ceil((kCost[1] - kCost[0]) /
+                                                      (SpecController::kRetryShare * kCost[0])));
+    check(probes >= 64 / period && probes <= 64 / period + 1,
+          "plain decoding retries at the measured price (" + std::to_string(probes) + " in 64)");
     for (int i = 0; i < 200; ++i) {
       r = c.next(text, 0);
       c.result(r, true, r.width, text, 0, true);
     }
     check(c.next(text, 0).width == kWidths.back(), "drafts accepted every round: the widest round");
   }
+  // Cold 32K request traces, 88 and 80 resident experts. The prices are the observed
+  // median timed milliseconds per verified width in request 0. Seed the state with
+  // its recorded results through the short run of one-draft rounds, then simulate
+  // recovery from that dip. The output past an untried width is synthetic.
+  {
+    struct Observed {
+      int width, accepted;
+    };
+    struct Replay {
+      std::vector<double> ms;
+      std::vector<Observed> observations;
+    };
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7}, drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<std::vector<int>> checkpoints = {{1, 2, 3, 5, 7}};
+    const Replay replays[] = {
+        {{10.208699993789196, 17.134549997746944, 23.070700004696846, 26.647549998015165,
+          36.9632999971509, 44.460299998521805},
+         {{2, 2}, {1, 1}, {3, 2}, {3, 3}, {2, 2}, {5, 4}, {1, 0}, {2, 1}, {1, 1}, {7, 7}, {7, 5},
+          {7, 5}, {1, 1}, {1, 0}, {3, 3}, {5, 4}, {3, 2}, {5, 5}, {2, 2}, {2, 0}, {2, 2}, {5, 5},
+          {3, 3}, {2, 2}, {3, 2}, {1, 1}, {5, 5}, {5, 5}, {3, 3}, {1, 1}, {1, 1}, {2, 1}, {1, 1},
+          {1, 1}, {1, 0}, {1, 0}, {1, 1}, {1, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 0}, {1, 0}}},
+        {{10.877599999308586, 18.32040000334382, 22.561599999666214, 29.559399999678135,
+          39.6199000030756, 48.700699999928474},
+         {{2, 2}, {1, 1}, {3, 2}, {5, 5}, {5, 5}, {1, 0}, {2, 1}, {1, 1}, {7, 7}, {7, 5}, {7, 5},
+          {1, 1}, {1, 0}, {3, 3}, {5, 5}, {5, 5}, {5, 5}, {3, 3}, {5, 5}, {1, 1}, {3, 3}, {5, 2},
+          {1, 1}, {5, 5}, {5, 5}, {5, 5}, {1, 1}, {2, 1}, {1, 0}, {1, 0}, {1, 1}, {1, 0}, {1, 0},
+          {1, 1}, {1, 0}, {1, 0}}},
+    };
+    for (const auto& replay : replays) {
+      RoundChooser c;
+      c.configure(&widths, &drafters, &replay.ms, nullptr, nullptr, nullptr, &checkpoints);
+      c.begin(false);
+      std::vector<int32_t> text = range(0, 32769);
+      std::vector<RoundCandidate> candidates;
+      for (const auto& o : replay.observations) {
+        const size_t i = static_cast<size_t>(std::find(widths.begin(), widths.end(), o.width) - widths.begin());
+        const RoundChoice r{false, i, o.width, drafters[i]};
+        c.candidates(text, 0, &candidates);
+        c.commit(r, 0);
+        text.insert(text.end(), o.accepted + 1, 0);
+        c.result(r, true, o.accepted, text, 0, true);
+      }
+      const int wait = static_cast<int>(std::ceil((replay.ms[1] - replay.ms[0]) /
+                                                 (SpecController::kRetryShare * replay.ms[0])));
+      // Two launches in flight, as in generation. A plain fallback can leave
+      // another plain launch queued when the first retry result comes back.
+      std::vector<RoundChoice> flight;
+      int first_retry = -1, first_wide = -1, wide = 0;
+      int launched = 0;
+      for (int step = 0; step < 3 * wait + 20; ++step) {
+        while (flight.size() < 2) {
+          const RoundChoice r = c.next(text, static_cast<int>(flight.size()));
+          if (r.width > 0 && first_retry < 0) {
+            first_retry = launched;
+            check(!r.adaptive && r.width == 1, "first retry verifies exactly the priced one-draft checkpoint");
+          }
+          if (widths[r.index] >= 5) {
+            if (first_wide < 0) first_wide = launched;
+            ++wide;
+          }
+          ++launched;
+          flight.push_back(r);
+        }
+        const RoundChoice r = flight.front();
+        flight.erase(flight.begin());
+        const int verified = widths[r.index];
+        text.insert(text.end(), verified + 1, 0);
+        c.result(r, true, verified, text, static_cast<int>(flight.size()), true, 0, r.adaptive ? verified : -1);
+      }
+      check(first_retry == wait && first_wide > first_retry && first_wide <= 3 * wait && wide >= 20,
+            "recorded dip: retry at its measured price and recover to wide rounds (" +
+                std::to_string(first_retry) + ", " + std::to_string(first_wide) + ", " + std::to_string(wide) + ")");
+
+      // With zero acceptance forever, the retries spend from past plain time,
+      // even when costs differ. During stationary high acceptance they never run.
+      for (const bool high : {false, true}) {
+        RoundChooser steady;
+        steady.configure(&widths, &drafters, &replay.ms, nullptr);
+        steady.begin(false);
+        for (int k = 0; k < 200; ++k) {
+          const RoundChoice r = steady.next(text, 0);
+          steady.result(r, true, high ? r.width : 0, text, 0, true);
+        }
+        double extra = 0, plain_ms = 0;
+        int probes = 0;
+        bool all_drafted = true;
+        for (int k = 0; k < 1000; ++k) {
+          const RoundChoice r = steady.next(text, 0);
+          if (r.width == 0) plain_ms += replay.ms[0];
+          else extra += replay.ms[r.index] - replay.ms[0], ++probes;
+          steady.result(r, true, high ? r.width : 0, text, 0, true);
+          all_drafted = all_drafted && r.width > 0;
+        }
+        if (high)
+          check(all_drafted, "stationary high acceptance keeps drafting");
+        else
+          check(probes > 0 && extra <= SpecController::kRetryShare * (plain_ms + wait * replay.ms[0]),
+                "continuing zero acceptance bounds probe premiums by measured plain time");
+      }
+    }
+  }
+  // Decision and observation diagnostics report the actual forced-cycle choice,
+  // exact model inputs and the measured result. Enabling tracing leaves the cycle intact.
+  {
+    RoundChooser c;
+    c.configure(&kWidths, &kDrafters, &kCost, nullptr);
+    c.cycle({0, 2});
+    c.begin(false);
+    std::FILE* trace = std::tmpfile();
+    check(trace != nullptr, "open chooser diagnostics stream");
+    if (trace) {
+      c.trace_to(trace);
+      const auto text = range(1, 25);
+      const RoundChoice plain = c.next(text, 0);
+      const RoundChoice drafted = c.next(text, 1);
+      c.result(plain, true, 0, text, 1, true, 0, -1, nullptr, nullptr, 5.25);
+      c.result(drafted, true, 2, text, 0, true, 0, -1, nullptr, nullptr, 6.75);
+      check(c.next(text, 0).index == 0, "traced cycle continues in order");
+      std::rewind(trace);
+      auto read_event = [&]() {
+        char line[4096];
+        return std::fgets(line, sizeof(line), trace) ? nlohmann::json::parse(line) : nlohmann::json{};
+      };
+      const auto first = read_event(), second = read_event(), read_plain = read_event(), read_draft = read_event();
+      check(first["event"] == "spec_choice" && first["context"] == 25 && first["round"] == 0 &&
+                first["plans"][2]["cost_ms"] == kCost[2] && first["plans"][2]["tokens"].get<double>() > 1.0 &&
+                second["round"] == 2 && second["width"] == 3 && second["in_flight"] == 1 &&
+                read_plain["event"] == "spec_result" && read_plain["ms"] == 5.25 && read_plain["accepted"] == 0 &&
+                read_draft["round"] == 2 && read_draft["accepted"] == 2 && read_draft["ms"] == 6.75,
+            "trace preserves exact pricing, decision, pipeline depth, acceptance and timing");
+      std::fclose(trace);
+    }
+  }
   // Plain decoding the better round at the session's own prices: candidates() still gives the scheduler the
   // drafter's narrowest round to choose (not preferred; rated by the drafter estimate, more than one token a round
   // while a draft may still be accepted); next() keeps plain decoding; that round taken and its draft accepted, the
-  // drafter's rounds are the preferred ones again.
+  // drafter's rounds are the preferred ones again.  Plain decoding retries the drafter where its rounds have paid a
+  // retry's premium (SpecController::kRetryShare), a round offered alone: the checks begin after a retry, where the
+  // next round is plain decoding's at any share.
   {
     RoundChooser c;
     c.configure(&kWidths, &kDrafters, &kCost, nullptr);
     c.begin(true);
     const std::vector<int32_t> text = range(1, 10);
-    RoundChoice r;
-    for (int i = 0; i < 25; ++i) {
+    RoundChoice r, before;
+    for (int i = 0; i < 25 || (i < 25 + 64 && !(before.width == 0 && r.width > 0)); ++i) {
+      before = r;
       r = c.next(text, 0);
       c.result(r, true, 0, text, 0, true);
     }
+    check(before.width == 0 && r.width == 1 && r.drafter == 0,
+          "every draft rejected: plain decoding, the drafter's narrowest round retried at its price");
     std::vector<RoundCandidate> cands;
     c.candidates(text, 0, &cands);
     check(cands.size() == 2 && cands[0].choice.width == 0 && cands[0].choice.drafter < 0 && cands[0].preferred &&
@@ -251,7 +394,7 @@ int main() {
   // Two drafters, the second's rounds dearer: each drafts once first; then the one whose drafts are
   // accepted; when the other's become the better ones it takes over, the first, cheaper, drafting now and then (its
   // estimate optimistic while it is seen little); when neither's drafts are accepted, plain decoding, each drafter
-  // drafting a round in 32.
+  // retrying at its measured price.
   {
     const std::vector<int> widths = {0, 1, 3, 7, 3, 7}, drafters = {-1, 0, 0, 0, 1, 1};
     const std::vector<double> cost = {5.0, 5.6, 6.3, 8.4, 7.0, 9.0};
@@ -282,9 +425,10 @@ int main() {
               " of the next 200 rounds, " + std::to_string(by[1]) + " of the 100 after)");
     run(-1, 200);  // neither drafter's drafts accepted
     run(-1, 64);
-    check(plain >= 59 && by[0] + by[1] >= 2 && by[0] + by[1] <= 5 && by[0] > 0 && by[1] > 0,
-          "neither's drafts accepted: plain decoding, each drafter a round in 32 (" + std::to_string(plain) + ", " +
-              std::to_string(by[0]) + ", " + std::to_string(by[1]) + " of 64)");
+    const double premium = by[0] * (cost[1] - cost[0]) + by[1] * (cost[4] - cost[0]);
+    check(by[0] > 0 && by[1] > 0 && std::abs(by[0] - by[1]) <= 1 &&
+              premium <= SpecController::kRetryShare * plain * cost[0] + (cost[4] - cost[0]),
+          "neither drafter pays: both retry in turn within the cost budget");
     // Pinned to 3 drafts: a round of each drafter's, no plain decoding; the better drafter drafts.
     const std::vector<int> three = {3, 3}, two = {0, 1};
     const std::vector<double> cost3 = {6.3, 7.0};
@@ -1801,7 +1945,7 @@ int main() {
   // load's 16.4 ms for one draft and 22.8 for three (timed at 64 tokens).  Adaptive rounds whose stopper verifies one
   // draft and keeps it 2 times in 3 take 29 ms by the clock: the controller, priced at the load's costs, drafted every
   // round (1.67 tokens in 29 ms against plain decoding's 1 in 12.7); priced at what they take it decodes plain, the
-  // adaptive round coming back with the controller's probes.  Rounds that take what they are priced at, or that the
+  // drafter still tried at fixed widths. Rounds that take what they are priced at, or that the
   // clock does not time, change nothing: the adaptive round every round where it pays (4 tokens in 28 ms).
   {
     const std::vector<int> widths = {0, 1, 2, 3, 5, 7};
@@ -1811,19 +1955,22 @@ int main() {
     const std::vector<std::vector<int>> cps = {{1, 2, 3, 5, 7}};
     // Rounds 0..n-1: how many adaptive, and how many of the last `late`; the adaptive rounds verify `verify` drafts,
     // keep them in `hits` rounds of 3 (none in the others) and take `ms` by the clock (0: it tells none).
-    auto run = [&](int verify, int hits, double ms, int n, int late, int* adaptive_late) {
+    auto run = [&](int verify, int hits, double ms, int n, int late, int* drafted_late, int* fixed_late) {
       RoundChooser rc;
       rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
       rc.begin(false, true, true);
       std::vector<int32_t> text = range(1, 30000);
       int adaptive = 0, k = 0;
-      *adaptive_late = 0;
+      *drafted_late = *fixed_late = 0;
       for (int i = 0; i < n; ++i) {
         const RoundChoice r = rc.next(text, 0);
+        if (i >= n - late && r.drafter >= 0) {
+          ++*drafted_late;
+          if (!r.adaptive) ++*fixed_late;
+        }
         int accepted = 0;
         if (r.adaptive) {
           ++adaptive;
-          if (i >= n - late) ++*adaptive_late;
           accepted = k++ % 3 < hits ? verify : 0;
         }
         for (int t = 0; t <= accepted; ++t) text.push_back(7);
@@ -1832,19 +1979,18 @@ int main() {
       }
       return adaptive;
     };
-    int late = 0;
-    const int dear = run(1, 2, 29.0, 400, 300, &late);
-    check(late <= 300 / SpecController::kProbe + 2, "adaptive rounds of 1.67 tokens that take 29 ms where priced at "
-                                                    "16.4, plain decoding 12.7: plain decoding runs (" +
-                                                        std::to_string(dear) + " adaptive rounds of 400, " +
-                                                        std::to_string(late) + " of the last 300)");
-    const int untimed = run(1, 2, 0.0, 400, 300, &late);
+    int late = 0, fixed = 0;
+    run(1, 2, 29.0, 400, 300, &late, &fixed);
+    check(fixed > 0 && fixed == late && late <= 300 * SpecController::kRetryShare + 1,
+          "adaptive rounds that lose after repricing fall back to plain with occasional fixed probes (" +
+              std::to_string(fixed) + " fixed probes of " + std::to_string(late) + " late draft rounds)");
+    const int untimed = run(1, 2, 0.0, 400, 300, &late, &fixed);
     check(untimed == 400, "  rounds the clock does not time: as the controller says, every round (" +
                               std::to_string(untimed) + " adaptive rounds of 400)");
-    const int priced = run(1, 2, 16.4, 400, 300, &late);
+    const int priced = run(1, 2, 16.4, 400, 300, &late, &fixed);
     check(priced == 400, "  rounds that take what they are priced at: every round (" + std::to_string(priced) +
                              " adaptive rounds of 400)");
-    const int pays = run(3, 3, 28.0, 400, 300, &late);
+    const int pays = run(3, 3, 28.0, 400, 300, &late, &fixed);
     check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
                            std::to_string(pays) + " of 400)");
     // Among other sessions' rounds (batched()) the clock times none of the session's rounds and every session's
@@ -1887,6 +2033,132 @@ int main() {
             "round (" + std::to_string(shared) + " of 96; alone before " + std::to_string(alone) + ", alone after " +
                 std::to_string(again) + ")");
     }
+  }
+
+  // BatchCostModel wired to tableless fused_decode PlanTable keyed directly on std::span<const RequestShape> + PickScratch + strict refusal:
+  {
+    plan::SpeedTable speed;
+    {
+      plan::MeasurementSeries qkv;
+      qkv.varies = plan::MeasurementSeries::Varies::rows;
+      qkv.batch = plan::BatchKind::fused_decode;
+      qkv.phase = plan::WorkPhase::prefill;
+      qkv.precision = FLYX_DT_BF16;
+      qkv.device = interfaces::WorkStage::Device::gpu;
+      qkv.kernel = "cuda_attn_qkv";
+      qkv.dims = {128, 2, 1, 8, 128, 0, 0, 0, 0, 0, 0};
+      for (int r : {1, 2, 3, 4, 5, 6, 7, 8, 16}) {
+        qkv.points.push_back({r, 0, 0, double(r) * 100.0, 0.2 * r, 0.2 * r, 3});
+      }
+      std::string d;
+      plan::insert_measurement_series(speed, qkv, &d);
+
+      plan::MeasurementSeries att;
+      att.varies = plan::MeasurementSeries::Varies::context_length;
+      att.batch = plan::BatchKind::fused_decode;
+      att.phase = plan::WorkPhase::prefill;
+      att.precision = FLYX_DT_BF16;
+      att.device = interfaces::WorkStage::Device::gpu;
+      att.kernel = "cuda_attn_gpu";
+      att.dims = qkv.dims;
+      for (int r = 1; r <= 8; ++r) {
+        plan::MeasurementSeries m = att;
+        m.fixed_rows = r;
+        for (int c : {0, 100, 1000, 4096}) {
+          const double w = double(r) * double(c) + double(r) * double(r + 1) / 2.0;
+          m.points.push_back({r, c, c, std::max(1.0, w), 0.001 * w + 0.5, 0.001 * w + 0.5, 3});
+        }
+        plan::insert_measurement_series(speed, m, &d);
+      }
+      speed.residency_series.push_back(
+          {plan::ResidencySeries::Direction::shrink, {{1024.0, 1.0, 1.0, 3}, {4096.0, 2.0, 2.0, 3}}});
+      speed.residency_series.push_back(
+          {plan::ResidencySeries::Direction::grow, {{1024.0, 1.0, 1.0, 3}, {4096.0, 2.0, 2.0, 3}}});
+      speed.graph_capture_ms = {1.0, plan::TimeCountedBy::measurement, 3};
+    }
+
+    plan::BakedState baked;
+    baked.shared_row_buffers = 8;
+    baked.split_rules.max_rows = 8;
+    baked.residency = {plan::LayerResidency{true, 0, 4096}};
+    baked.layer_static = {plan::LayerStatic{0, 0, 128.0, 0, false, false, false}};
+    baked.session_kv_layouts = {{4096}, {4096}};
+    std::vector<plan::OffloadPlan> cands;
+    for (int w = 1; w <= 8; ++w) {
+      cands.push_back(plan::make_uniform_plan(1, true, 0, w, interfaces::ColdExpertPath::gpu_reads_ram,
+                                              interfaces::PrefillOrder::pass_by_pass, false));
+    }
+    baked.cached_graph_plans = cands;
+
+    auto work_fn = [](int, const interfaces::LayerWorkInput& in) -> std::optional<interfaces::LayerWork> {
+      interfaces::LayerWork out;
+      out.valid = true;
+      interfaces::WorkStage s1;
+      s1.stage_id = "attn_qkv";
+      s1.kernel = "cuda_attn_qkv";
+      s1.device = interfaces::WorkStage::Device::gpu;
+      s1.precision = FLYX_DT_BF16;
+      s1.dims = {128, 2, 1, 8, 128, 0, 0, 0, 0, 0, 0};
+      s1.bytes = double(in.shape.rows) * 128.0;
+      s1.flops = double(in.shape.rows) * 100.0;
+      out.stages.push_back(std::move(s1));
+
+      interfaces::WorkStage s2;
+      s2.stage_id = "attn_gpu";
+      s2.kernel = "cuda_attn_gpu";
+      s2.device = interfaces::WorkStage::Device::gpu;
+      s2.precision = FLYX_DT_BF16;
+      s2.dims = {128, 2, 1, 8, 128, 0, 0, 0, 0, 0, 0};
+      s2.bytes = double(in.shape.rows) * 128.0;
+      double aw = 0.0;
+      if (in.shape.fused_request_count > 0) {
+        for (int i = 0; i < in.shape.fused_request_count; ++i) {
+          const auto& rq = in.shape.fused_requests[size_t(i)];
+          aw += double(rq.rows) * double(rq.context_pos) + double(rq.rows) * double(rq.rows + 1) / 2.0;
+        }
+      } else {
+        aw = double(in.shape.rows) * double(in.shape.context_pos) +
+             double(in.shape.rows) * double(in.shape.rows + 1) / 2.0;
+      }
+      s2.flops = aw;
+      s2.depends_on.push_back(0);
+      out.stages.push_back(std::move(s2));
+      return out;
+    };
+
+    plan::TimeSource time(speed, plan::BatchKind::fused_decode);
+    plan::PassPricer pricer(baked, speed, plan::BatchKind::fused_decode, plan::LayerWorkFn(work_fn), 1);
+    plan::MoveCost moves(time);
+    plan::PlanDomain domain{plan::BatchKind::fused_decode, 8, 4096};
+    std::string missing;
+    auto ftbl_opt = plan::PlanPrices::build(domain, cands, pricer, moves, plan::choose, &missing, "chooser-fused");
+    check(ftbl_opt.has_value() && ftbl_opt->valid, "fused PlanPrices builds (" + missing + ")");
+    auto ftbl = std::make_shared<plan::PlanPrices>(std::move(*ftbl_opt));
+
+    BatchCostModel fused_cost;
+    fused_cost.attach_fused_plan_prices(ftbl);
+    plan::PickScratch scratch;
+    plan::NoPlanReason refusal = plan::NoPlanReason::none;
+
+    std::vector<RoundCandidate> s1 = {
+        {{false, 0, 3, 0}, 3.0, 18.0, true, true, 100, 0},
+        {{false, 1, 1, 0}, 1.8, 12.0, true, false, 100, 0},
+    };
+    std::vector<RoundCandidate> s2 = {
+        {{false, 0, 3, 0}, 3.0, 18.0, true, true, 200, 1},
+    };
+    std::vector<std::vector<RoundCandidate>> sess = {s1, s2};
+    const auto planned = plan_batches(fused_cost, sess, FLYX_MAX_ROWS, &scratch, &refusal);
+    check(refusal == plan::NoPlanReason::none && planned.size() == 1 && planned[0].items.size() == 2,
+          "tableless fused PlanTable prices real RequestShape geometry via PickScratch cleanly");
+
+    // Context beyond ctx_max -> explicit context_out_of_range refusal (zero clamping / fallback)!
+    sess[0][0].context_length = 10000;
+    sess[0][1].context_length = 10000;
+    sess[1][0].context_length = 10000;
+    const auto refused = plan_batches(fused_cost, sess, FLYX_MAX_ROWS, &scratch, &refusal);
+    check(refusal == plan::NoPlanReason::context_out_of_range && refused.empty(),
+          "fused PlanTable refuses out-of-range context explicitly without clamping or fallback");
   }
 
   return flyx::test::finish("chooser_test");

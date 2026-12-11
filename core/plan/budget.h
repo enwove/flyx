@@ -81,6 +81,10 @@ uint64_t host_pageable_budget(const KvTiers& tiers);
 uint64_t device_reserve(uint64_t total_vram, bool gpu_paged);
 uint64_t effective_device_reserve(uint64_t total_vram, bool gpu_paged, int64_t override_bytes,
                                   uint64_t min_floor = 0, uint64_t paid = 0);
+// Device bytes a new allocation may take now: free memory less the live reserve. Negative where the reserve exceeds
+// free memory (an overcommitted system budget, or a reserve larger than what is free): a residency change must
+// release that many backed bytes before any of its releases is room, as each released byte adds one to free memory.
+int64_t signed_device_room(uint64_t free, uint64_t reserve);
 
 GpuHeld held_of(const flyx_memory_info& mi);
 std::string held_note(const GpuHeld& h);

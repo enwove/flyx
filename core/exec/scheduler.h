@@ -276,6 +276,8 @@ class Scheduler {
   std::vector<flyx_plan*> batch_plans_;
   std::vector<flyx_seq*> batch_seqs_;
   std::vector<const flyx_gen_params*> batch_gens_;
+  plan::PickScratch batch_pick_scratch_;
+  const plan::PlanPrices* last_fused_prices_ptr_ = nullptr;
   bool admit_due_ = false;   // the queue or the sessions in use changed since admit() last looked
   bool closed_ = false;      // close(): no new requests
   std::string device_failure_;  // device_failure(): refuses every request from then on

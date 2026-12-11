@@ -14,13 +14,16 @@ namespace {
 
 constexpr int kMixCache = 10;  // 512 * 10 = 5120 floats cached in registers per row
 
-__global__ void __launch_bounds__(512) k_dspark_ctx_mix_norm(const float* __restrict__ feats, int ld_feats,
-                                                             const float* __restrict__ mix,
-                                                             const float* __restrict__ norm_w, float eps, int n_taps,
-                                                             int H, float* __restrict__ out) {
+struct PagedTapPtrs {
+  const float* p[kMaxPagedTaps];
+};
+
+template <typename ReadTap>
+__device__ __forceinline__ void dspark_ctx_mix_norm_impl(ReadTap read_tap, const float* __restrict__ mix,
+                                                         const float* __restrict__ norm_w, float eps, int n_taps,
+                                                         int r, int H, float* __restrict__ out) {
   pdl_trigger();
-  const int r = blockIdx.x, tid = threadIdx.x;
-  const float* fr = feats + size_t(r) * ld_feats;
+  const int tid = threadIdx.x;
   float* dst = out + size_t(r) * H;
 
   float mv[kMixCache];
@@ -30,14 +33,14 @@ __global__ void __launch_bounds__(512) k_dspark_ctx_mix_norm(const float* __rest
     const int i = tid + u * 512;
     if (i < H) {
       float acc = 0.f;
-      for (int t = 0; t < n_taps; ++t) acc = __fmaf_rn(mix[t], fr[size_t(t) * H + i], acc);
+      for (int t = 0; t < n_taps; ++t) acc = __fmaf_rn(mix[t], read_tap(t, i), acc);
       mv[u] = acc;
       ss = __fmaf_rn(acc, acc, ss);
     }
   }
   for (int i = tid + kMixCache * 512; i < H; i += 512) {
     float acc = 0.f;
-    for (int t = 0; t < n_taps; ++t) acc = __fmaf_rn(mix[t], fr[size_t(t) * H + i], acc);
+    for (int t = 0; t < n_taps; ++t) acc = __fmaf_rn(mix[t], read_tap(t, i), acc);
     ss = __fmaf_rn(acc, acc, ss);
   }
   const float inv = rsqrtf(block_sum(ss) / float(H) + eps);
@@ -48,9 +51,26 @@ __global__ void __launch_bounds__(512) k_dspark_ctx_mix_norm(const float* __rest
   }
   for (int i = tid + kMixCache * 512; i < H; i += 512) {
     float acc = 0.f;
-    for (int t = 0; t < n_taps; ++t) acc = __fmaf_rn(mix[t], fr[size_t(t) * H + i], acc);
+    for (int t = 0; t < n_taps; ++t) acc = __fmaf_rn(mix[t], read_tap(t, i), acc);
     dst[i] = acc * inv * norm_w[i];
   }
+}
+
+__global__ void __launch_bounds__(512) k_dspark_ctx_mix_norm(const float* __restrict__ feats, int ld_feats,
+                                                             const float* __restrict__ mix,
+                                                             const float* __restrict__ norm_w, float eps, int n_taps,
+                                                             int H, float* __restrict__ out) {
+  const int r = blockIdx.x;
+  const float* fr = feats + size_t(r) * ld_feats;
+  dspark_ctx_mix_norm_impl([&](int t, int i) { return fr[size_t(t) * H + i]; }, mix, norm_w, eps, n_taps, r, H, out);
+}
+
+__global__ void __launch_bounds__(512) k_dspark_ctx_mix_norm_taps(PagedTapPtrs taps, const float* __restrict__ mix,
+                                                                  const float* __restrict__ norm_w, float eps,
+                                                                  int n_taps, int H, float* __restrict__ out) {
+  const int r = blockIdx.x;
+  dspark_ctx_mix_norm_impl([&](int t, int i) { return taps.p[t][size_t(r) * H + i]; }, mix, norm_w, eps, n_taps, r, H,
+                           out);
 }
 
 // A sequence's block row r (512 threads) into dst: row 0 the anchor's embedding through the token norm, with the
@@ -465,6 +485,16 @@ void dspark_ctx_mix_norm(const float* feats, int ld_feats, const float* mix, con
                          int rows, int H, float* out, cudaStream_t st) {
   if (rows <= 0 || H <= 0) return;
   k_dspark_ctx_mix_norm<<<rows, 512, 0, st>>>(feats, ld_feats, mix, norm_w, eps, n_taps, H, out);
+}
+
+void dspark_ctx_mix_norm_taps(const float* const* taps, const float* mix, const float* norm_w, float eps, int n_taps,
+                              int rows, int H, float* out, cudaStream_t st) {
+  if (rows <= 0 || H <= 0) return;
+  if (n_taps < 0 || n_taps > kMaxPagedTaps)
+    throw std::runtime_error("dspark_ctx_mix_norm_taps: tap count out of range");
+  PagedTapPtrs pt{};
+  for (int t = 0; t < n_taps; ++t) pt.p[t] = taps[t];
+  k_dspark_ctx_mix_norm_taps<<<rows, 512, 0, st>>>(pt, mix, norm_w, eps, n_taps, H, out);
 }
 
 void dspark_prep_block(const DevParams* P, const float* anchor_emb, const float* tok_norm_w, float eps,

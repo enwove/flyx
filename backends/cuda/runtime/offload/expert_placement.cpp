@@ -14,6 +14,9 @@ ExpertAddressSpace& OffloadRuntime::mapped_experts() {
 }
 OffloadRuntime::OffloadRuntime() = default;
 OffloadRuntime::~OffloadRuntime() = default;
+bool OffloadRuntime::allows_graphs() const {
+  return (!layers_ || (!layers_->active() && !layers_->has_movable_staging())) && !cold_;
+}
 LayerRing& OffloadRuntime::init_layers(size_t blocks, bool bounce) {
   layers_ = std::make_unique<LayerRing>(blocks, bounce, stats_);
   return *layers_;
@@ -247,11 +250,34 @@ void OffloadRuntime::start_rounds(cudaStream_t stream) {
   if (mapped_) mapped_->start_rounds(stream);
 }
 
+void OffloadRuntime::report_first_decode_routes(int rounds) {
+  if (mapped_) mapped_->report_first_decode_routes(rounds);
+}
+
 uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_gen() : 0; }
 
-HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
+HybridPool* OffloadRuntime::hybrid() const {
+  return paged_hybrid_ ? paged_hybrid_ : (mapped_ ? mapped_->hybrid() : nullptr);
+}
 
-bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
+bool OffloadRuntime::has_hybrid_down() const {
+  return paged_hybrid_ ? paged_hybrid_down_ : (mapped_ && mapped_->has_hybrid_down());
+}
+
+int OffloadRuntime::hybrid_K() const {
+  return paged_hybrid_ ? paged_hybrid_K_ : (mapped_ ? mapped_->hybrid_K() : 0);
+}
+
+int OffloadRuntime::hybrid_N() const {
+  return paged_hybrid_ ? paged_hybrid_N_ : (mapped_ ? mapped_->hybrid_N() : 0);
+}
+
+void OffloadRuntime::set_paged_hybrid(HybridPool* pool, bool has_down, int hybrid_K, int hybrid_N) {
+  paged_hybrid_ = pool;
+  paged_hybrid_down_ = pool && has_down;
+  paged_hybrid_K_ = pool ? hybrid_K : 0;
+  paged_hybrid_N_ = pool ? hybrid_N : 0;
+}
 
 void OffloadRuntime::hybrid_wake(bool hands_off) const {
   if (auto* pool = hybrid()) pool->wake(hands_off);
@@ -438,7 +464,7 @@ void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) 
     HybridVisit v{};
     const bool read =
         m && m->verbose && cudaMemcpy(&v, sequence->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess;
-    if (read && v.handed) {
+    if (read) {
       const auto t = pool->tune_stats();
       std::fprintf(stderr,
                    "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "

@@ -99,10 +99,7 @@ plan::BakedState dense_baked() {
 }
 
 plan::OffloadPlan plan(int experts, int width) {
-  plan::OffloadPlan p;
-  p.experts_per_layer = experts;
-  p.rows_per_pass = width;
-  return p;
+  return plan::make_uniform_plan(1, true, experts, width);
 }
 
 void decode_round_stays() {
