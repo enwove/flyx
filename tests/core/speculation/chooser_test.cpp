@@ -2027,8 +2027,8 @@ int main() {
       const int shared = drafted(96, false);
       rc.batched(false);
       const int again = drafted(96, true);
-      check(alone <= 96 / SpecController::kProbe + 2 && engine_priced && shared == 96 &&
-                again <= 96 / SpecController::kProbe + 2,
+      check(alone <= 96 * SpecController::kRetryShare + 1 && engine_priced && shared == 96 &&
+                again <= 96 * SpecController::kRetryShare + 1,
             "  the same session among other sessions' rounds: priced at the engine's costs, a drafter's round every "
             "round (" + std::to_string(shared) + " of 96; alone before " + std::to_string(alone) + ", alone after " +
                 std::to_string(again) + ")");
