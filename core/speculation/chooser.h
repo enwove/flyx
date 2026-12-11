@@ -55,9 +55,10 @@ struct RoundChoice {
   int drafter = -1;       // the drafter that drafts them (-1: none, or looked up)
   bool adaptive = false;  // run the drafter's intra-round adaptive stopping plan
 
-  // A parallel adaptive round pays for its full backbone even when it verifies a shorter chain.
-  bool measures_fixed_cost(const interfaces::Model& model) const {
-    return !adaptive || model.drafts_sequentially(drafter);
+  // A parallel adaptive round pays for its full backbone even when it verifies a shorter chain, so it measures a
+  // fixed plan's cost only when it verified its full width (no early stop).
+  bool measures_fixed_cost(const interfaces::Model& model, int actual_drafts = -1) const {
+    return !adaptive || model.drafts_sequentially(drafter) || (actual_drafts > 0 && actual_drafts == width);
   }
 };
 

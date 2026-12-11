@@ -1786,7 +1786,7 @@ bool Generation::round(bool wait, bool* busy) {
   // The clock's time for the round (0: it tells none): the fixed rounds' costs learn it, and the chooser holds a
   // drafter's adaptive rounds to plain decoding by it (RoundChooser::result).
   const double took = timed && unshared && r.n_tokens > 0 ? read_at - (behind ? read_ms_ : launched_at) : 0.0;
-  if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model()))
+  if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model(), r.n_drafts))
     if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
       costs->observe(size_t(ran), ran_at, took);
   const double previous_read_ms = read_ms_ > 0 ? read_ms_ : decoding_ms_;

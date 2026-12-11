@@ -55,7 +55,11 @@ double RoundCosts::fit(const Line& l, double x) {
   double b = (m11 * r2 - m12 * r1) / (m11 * m22 - m12 * m12);
   double a = (r1 - m12 * b) / m11;
   if (b < 0) b = 0, a = r1 / m11;
-  if (const double least = kFloor * l.a0; a < least) a = least, b = std::max(0.0, (r2 - m12 * least) / m22);
+  // Clamp `a` to kFloor * l.a0 only when a positive long-context slope tilts the short-context intercept down
+  // (a knee between GPU-resident and hosted K/V); flat short-context speedups (e.g. expert heat convergence) track.
+  if (b > 0.0) {
+    if (const double least = kFloor * l.a0; a < least) a = least, b = std::max(0.0, (r2 - m12 * least) / m22);
+  }
   return a + b * x;
 }
 
@@ -67,7 +71,10 @@ double RoundCosts::priced(size_t round, double x) const {
   double c = l.a0 > 0 ? fit(l, x) : untimed_;
   if (l.narrower >= 0) {
     const Line& n = lines_[size_t(l.narrower)];
-    c = std::max(c, priced(size_t(l.narrower), x) + std::max(0.0, l.a0 - n.a0));
+    const double pn = priced(size_t(l.narrower), x);
+    const double gap = std::max(0.0, l.a0 - n.a0);
+    const double floor_c = (l.s1 >= 1.0 && pn <= n.a0) ? pn : (pn + gap);
+    c = std::max(c, floor_c);
   }
   return c;
 }
