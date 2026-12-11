@@ -326,7 +326,33 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     } else if (wp.stage_ahead <= 0) {
       wp.stage_ahead = std::max(pull_ahead, 1);
     }
-    return eval_wp(wp);
+    EvaluatedPlan ev = eval_wp(wp);
+    // If host pinned/RAM budgets refused the plan (e.g., decode uses Strata host_read KV while prefill has ample
+    // idle VRAM), try keeping KV/recurrent state resident on GPU during prefill (phase 0 -> phase 1 saves KV once
+    // after releasing prefill's staging ring and host scratch arena).
+    if (!ev.feasible && ev.wr.valid &&
+        (input.budgets.device_bytes == 0 || held_vram_of(ev.wr) <= input.budgets.device_bytes)) {
+      uint64_t all_kv_bytes = 0;
+      bool any_non_res_kv = false;
+      for (const auto& o : m.objects) {
+        if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+          all_kv_bytes += o.bytes;
+          if (wp.keep[size_t(o.id)] != Keep::resident && o.bytes > 0) any_non_res_kv = true;
+        }
+      }
+      if (any_non_res_kv &&
+          (input.budgets.device_bytes == 0 || all_kv_bytes <= (input.budgets.device_bytes * 2u) / 3u)) {
+        WalkPlan wp_kv = wp;
+        for (const auto& o : m.objects) {
+          if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+            wp_kv.keep[size_t(o.id)] = Keep::resident;
+          }
+        }
+        EvaluatedPlan ev_kv = eval_wp(wp_kv);
+        if (ev_kv.feasible) return ev_kv;
+      }
+    }
+    return ev;
   }
 
   // 1. Try all streamed weights pinned first (0 staging time, 0 staging ring).

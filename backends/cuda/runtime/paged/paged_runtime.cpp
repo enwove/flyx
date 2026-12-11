@@ -795,8 +795,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       std::vector<StepPiece> prefill_only_res;
       std::unordered_set<int> perm_fixed = session_resident_tids_;
       for (const auto& sp : next_resident) {
-        const bool keep_fixed = (session_resident_tids_.count(sp.object) != 0) ||
-                                (table_.get(sp.object).mapped_bytes > 0) ||
+        const auto& rec = table_.get(sp.object);
+        // Persistent mutable KV/state objects written live by GPU kernels must never be placed in a shifting
+        // phase-0 pool slot (pass-width changes or phase 0->1 switches would move their address without copying
+        // their live state). Pin them on their dedicated fixed VA whenever phase 0 keeps them resident.
+        const bool keep_fixed = (session_resident_tids_.count(sp.object) != 0) || (rec.mapped_bytes > 0) ||
+                                (rec.persistent && is_kv_or_state_kind(rec.kind)) ||
                                 (decode_resident_tids_.count(sp.object) != 0 && decode_pool_layout_.empty()) ||
                                 (!has_seen_phase2_ && decode_resident_tids_.empty() && plan_phase_ != 1u);
         if (keep_fixed) {
@@ -808,6 +812,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       }
       // Preserve existing decode_pool_layout_ slots that lie strictly at/above needed_arena_bytes so phase=1 ->
       // phase=0 never double-allocates fixed VA on top of stream_arena_va_ and reuses resident weights zero-copy.
+      // Never allow pinned decode slots to fragment to_pack past max(decode_pool_end_bytes_, compact_end), which
+      // would silently inflate the shared pool beyond the device budget; fall back to compact packing if needed.
+      size_t compact_cursor = needed_arena_bytes;
+      for (const auto& sp : prefill_only_res) {
+        const auto& rec = table_.get(sp.object);
+        const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
+        compact_cursor = align256(compact_cursor) + slot_bytes;
+      }
+      const size_t pool_ceiling = std::max(decode_pool_end_bytes_, compact_cursor);
       std::vector<std::pair<size_t, size_t>> reserved_spans;
       std::vector<StepPiece> to_pack;
       size_t prefill_end = needed_arena_bytes;
@@ -841,6 +854,21 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         std::sort(reserved_spans.begin(), reserved_spans.end());
         cursor += slot_bytes;
         prefill_end = std::max(prefill_end, cursor);
+      }
+      if (prefill_end > pool_ceiling) {
+        next_pool_slots.clear();
+        std::vector<StepPiece> all_pack = prefill_only_res;
+        std::sort(all_pack.begin(), all_pack.end(),
+                  [](const StepPiece& a, const StepPiece& b) { return a.object < b.object; });
+        size_t c = needed_arena_bytes;
+        for (const auto& sp : all_pack) {
+          const auto& rec = table_.get(sp.object);
+          const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
+          c = align256(c);
+          next_pool_slots.push_back(PoolSlot{sp.object, c, slot_bytes});
+          c += slot_bytes;
+        }
+        prefill_end = c;
       }
       std::sort(next_pool_slots.begin(), next_pool_slots.end(),
                 [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
@@ -894,8 +922,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           vmm::round_up(plan->phase == 0u ? next_prefill_pool_end : next_decode_pool_end, gran);
       const size_t other_phase_need =
           vmm::round_up(plan->phase == 0u ? next_decode_pool_end : next_prefill_pool_end, gran);
-      min_pool_need = std::max(cur_mapped_pool, this_phase_need);
-      desired_pool_need = std::max(min_pool_need, other_phase_need);
+      min_pool_need = this_phase_need;
+      desired_pool_need = std::max({cur_mapped_pool, this_phase_need, other_phase_need});
     }
     size_t cur_dev_bytes = 0;
     int peak_step = 0;
@@ -1146,6 +1174,14 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       record_pulls(next_lists.pull_before_first);
       for (const auto& st : next_lists.steps) record_pulls(st.pull_for_next);
 
+      // Before allocating pinned host backing for KV/state demoted from GPU to host_read in decode (e.g. Strata),
+      // release prefill-only staging ring and host scratch arena so their pinned RAM does not overlap with host KV.
+      if (plan->phase == 1u && !next_host_read_kv_tids.empty()) {
+        table_.release_host_scratch_arena(nullptr);
+        executor_.release_stage_ring();
+        host_pool_.trim(0);
+      }
+
       cudaStream_t save_st = nullptr;
       try {
         for (const auto& old : retired_from_residency) {
@@ -1188,12 +1224,51 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       }
     }
 
-    // Snapshot previous pool bindings for M-7 atomic rollback.
+    // Snapshot previous pool bindings for M-7 atomic rollback, and preserve any persistent KV/state object whose
+    // live device backing relocates (e.g. pool_resident in phase 1 -> fixed VA in phase 0, or shifted pool slot).
     std::vector<PoolSlot> prev_pool_bindings;
+    std::unordered_map<int, PoolSlot> prev_pool_by_tid;
     for (size_t i = 0; i < table_.size(); ++i) {
       const auto& rec = table_.get(int(i));
       if (rec.is_pool_resident()) {
-        prev_pool_bindings.push_back(PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes});
+        const PoolSlot ps{int(i), rec.resident_pool_offset, rec.resident_pool_bytes};
+        prev_pool_bindings.push_back(ps);
+        prev_pool_by_tid[int(i)] = ps;
+      }
+    }
+    std::unordered_map<int, PoolSlot> next_pool_by_tid;
+    for (const auto& slot : next_pool_slots) next_pool_by_tid[slot.tid] = slot;
+    std::vector<StepPiece> relocated_persistent;
+    for (const auto& sp : next_resident) {
+      const auto& rec = table_.get(sp.object);
+      if (!rec.persistent || !is_kv_or_state_kind(rec.kind)) continue;
+      const auto pit = prev_pool_by_tid.find(sp.object);
+      if (pit == prev_pool_by_tid.end()) continue;  // was fixed-VA (stays fixed-VA) or newly acquired
+      const auto nit = next_pool_by_tid.find(sp.object);
+      const bool same_slot = (nit != next_pool_by_tid.end() && nit->second.offset == pit->second.offset &&
+                              nit->second.bytes >= pit->second.bytes);
+      if (!same_slot && pit->second.bytes > 0) {
+        relocated_persistent.push_back({sp.object, 0, std::min(sp.bytes, pit->second.bytes), 0});
+      }
+    }
+    if (!relocated_persistent.empty()) {
+      cudaStream_t reloc_st = nullptr;
+      try {
+        for (const auto& rp : relocated_persistent) {
+          if (!table_.device_range_resident_or_bound(rp.object, 0, rp.bytes)) continue;
+          table_.ensure_host_backing_range(rp.object, 0, rp.bytes, &load_vmm_stats_);
+          if (!reloc_st) CK(cudaStreamCreateWithFlags(&reloc_st, cudaStreamNonBlocking));
+          CK(cudaMemcpyAsync(table_.get(rp.object).host_ptr(), table_.current_device_ptr(rp.object, 0, rp.bytes),
+                             rp.bytes, cudaMemcpyDeviceToHost, reloc_st));
+          table_.add_host_valid_range(rp.object, 0, rp.bytes);
+        }
+        if (reloc_st) {
+          CK(cudaStreamSynchronize(reloc_st));
+          CK(cudaStreamDestroy(reloc_st));
+        }
+      } catch (...) {
+        if (reloc_st) (void)cudaStreamDestroy(reloc_st);
+        throw;
       }
     }
 
@@ -1215,6 +1290,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         table_.unmap_stream_arena_tail(0, &load_vmm_stats_);
       } else if (simulate_pools && arena_mapped_target > prev_arena_mapped) {
         table_.ensure_stream_arena(arena_mapped_target, &load_vmm_stats_);
+      } else if (simulate_pools && arena_mapped_target < prev_arena_mapped) {
+        table_.unmap_stream_arena_tail(arena_mapped_target, &load_vmm_stats_);
       }
       for (const auto& acq : to_acquire) {
         table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &load_vmm_stats_);
@@ -1222,6 +1299,25 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       }
       for (const auto& slot : next_pool_slots) {
         table_.bind_resident_pool_range(slot.tid, slot.offset, slot.bytes);
+      }
+      if (!relocated_persistent.empty()) {
+        cudaStream_t restore_st = nullptr;
+        try {
+          for (const auto& rp : relocated_persistent) {
+            if (!table_.device_range_resident_or_bound(rp.object, 0, rp.bytes)) continue;
+            if (!table_.get(rp.object).host_ptr()) continue;
+            if (!restore_st) CK(cudaStreamCreateWithFlags(&restore_st, cudaStreamNonBlocking));
+            CK(cudaMemcpyAsync(table_.current_device_ptr(rp.object, 0, rp.bytes), table_.get(rp.object).host_ptr(),
+                               rp.bytes, cudaMemcpyHostToDevice, restore_st));
+          }
+          if (restore_st) {
+            CK(cudaStreamSynchronize(restore_st));
+            CK(cudaStreamDestroy(restore_st));
+          }
+        } catch (...) {
+          if (restore_st) (void)cudaStreamDestroy(restore_st);
+          throw;
+        }
       }
     } catch (...) {
       table_.clear_all_resident_pool_bindings();
@@ -1395,43 +1491,67 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             : host_cap;
     // Keep the pinned host scratch arena mapped across phase 1 (decode) so warm prefill passes avoid ~900 WDDM
     // cuMemUnmap + cuMemMap + cuMemSetAccess calls per request; release only if phase 0 needs none or cap requires.
-    if ((plan->phase == 0u && non_pers_host_peak == 0) ||
+    if ((plan->phase == 0u &&
+         (non_pers_host_peak == 0 ||
+          (table_.host_scratch_arena_mapped_bytes() > 0 &&
+           pers_host_total + table_.host_scratch_arena_mapped_bytes() > host_pool_cap_after_stage))) ||
         (plan->phase == 1u && table_.host_scratch_arena_mapped_bytes() > 0 &&
          pers_host_total + table_.host_scratch_arena_mapped_bytes() > host_pool_cap_after_stage)) {
       table_.release_host_scratch_arena(nullptr);
     }
-    const size_t desired_pool = std::max(host_prewarm_bytes, pers_host_total + non_pers_host_peak);
-    const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
-    if (prewarm_target > host_pool_.created_bytes()) host_pool_.prewarm(prewarm_target);
-    // Ensure full GPU+CPU accessible pinned host backing for every Keep::host_read KV/draft/state object so decode
-    // kernels can read and append tokens directly over PCIe without faults, and mark exact KV host-valid so
-    // continuation prefills pull newly decoded tokens seamlessly.
-    for (int tid : next_host_read_kv_tids) {
-      const auto& rec = table_.get(tid);
-      if (!rec.external_host && rec.logical_bytes > 0) {
-        table_.ensure_host_backing_range(tid, 0, rec.logical_bytes, &load_vmm_stats_);
-        if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
-          table_.add_host_valid_range(tid, 0, rec.logical_bytes);
+    // Pre-allocate the contiguous pinned staging ring BEFORE growing host_pool_ (and trim any excess unlent host
+    // granules first) so large cudaHostAlloc calls never fail due to transient host_pool_ + old stage_buf_ overlap.
+    try {
+      if (plan->phase == 0u && sim_stage_ring_bytes > 0) {
+        if (host_pool_.created_bytes() > host_pool_cap_after_stage) {
+          const size_t lent = host_pool_.lent_bytes();
+          host_pool_.trim(host_pool_cap_after_stage > lent ? (host_pool_cap_after_stage - lent) : 0);
         }
-      }
-    }
-    if (plan->phase == 0u) {
-      for (const auto& [tid, max_end] : non_pers_max_wb) table_.set_host_scratch_hint(tid, max_end);
-      // Pre-map the pinned host scratch arena once for non-persistent write-back objects (row_result) so per-step
-      // write_back / release_host perform zero WDDM cuMemMap/cuMemSetAccess/cuMemUnmap calls during the pass.
-      if (non_pers_host_peak > 0 && pers_host_total < host_pool_cap_after_stage) {
-        const size_t scratch_target = std::min(non_pers_host_peak, host_pool_cap_after_stage - pers_host_total);
-        if (scratch_target > 0) table_.ensure_host_scratch_arena(scratch_target, nullptr);
-      }
-      // Pre-map persistent KV/ShortConv write-back ranges once at plan publish (zero host VMM in end_step).
-      for (const auto& [tid, max_end] : pers_max_wb) {
-        if (max_end > 0) table_.ensure_host_backing_range(tid, 0, max_end, nullptr);
-      }
-      // Pre-allocate the pinned staging ring at plan publish (and keep it across prefill passes of the same
-      // capacity) so start_pass does not stall on cudaHostAlloc(2.6 GiB) or trigger first-touch faults mid-pass.
-      if (sim_stage_ring_bytes > 0) {
         executor_.preallocate_stage_ring(lists_);
       }
+      const size_t desired_pool = std::max(host_prewarm_bytes, pers_host_total + non_pers_host_peak);
+      const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
+      if (prewarm_target > host_pool_.created_bytes()) host_pool_.prewarm(prewarm_target);
+      // Ensure full GPU+CPU accessible pinned host backing for every Keep::host_read KV/draft/state object so decode
+      // kernels can read and append tokens directly over PCIe without faults, and mark exact KV host-valid so
+      // continuation prefills pull newly decoded tokens seamlessly.
+      for (int tid : next_host_read_kv_tids) {
+        const auto& rec = table_.get(tid);
+        if (!rec.external_host && rec.logical_bytes > 0) {
+          table_.ensure_host_backing_range(tid, 0, rec.logical_bytes, &load_vmm_stats_);
+          if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+            table_.add_host_valid_range(tid, 0, rec.logical_bytes);
+          }
+        }
+      }
+      if (plan->phase == 0u) {
+        for (const auto& [tid, max_end] : non_pers_max_wb) table_.set_host_scratch_hint(tid, max_end);
+        // Pre-map the pinned host scratch arena once for non-persistent write-back objects (row_result) so per-step
+        // write_back / release_host perform zero WDDM cuMemMap/cuMemSetAccess/cuMemUnmap calls during the pass.
+        if (non_pers_host_peak > 0 && pers_host_total < host_pool_cap_after_stage) {
+          const size_t scratch_target = std::min(non_pers_host_peak, host_pool_cap_after_stage - pers_host_total);
+          if (scratch_target > 0) table_.ensure_host_scratch_arena(scratch_target, nullptr);
+        }
+        // Pre-map persistent KV/ShortConv write-back ranges once at plan publish (zero host VMM in end_step).
+        for (const auto& [tid, max_end] : pers_max_wb) {
+          if (max_end > 0) table_.ensure_host_backing_range(tid, 0, max_end, nullptr);
+        }
+      }
+    } catch (...) {
+      // Release transient pinned allocations on failure so callers falling back to decode R_home start clean.
+      try {
+        table_.release_host_scratch_arena(nullptr);
+      } catch (...) {
+      }
+      try {
+        executor_.release_stage_ring();
+      } catch (...) {
+      }
+      try {
+        host_pool_.trim(0);
+      } catch (...) {
+      }
+      throw;
     }
   }
 }

@@ -409,17 +409,30 @@ class Engine {
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
-  flyx_plan* round_plan(size_t i) const { return plans_.rounds[i]; }
+  flyx_plan* round_plan(size_t i) const {
+    if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    return plans_.rounds[i];
+  }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
-  flyx_plan* lookup_plan(size_t i) const { return plans_.given[i]; }
+  flyx_plan* lookup_plan(size_t i) const {
+    if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    return plans_.given[i];
+  }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
-  flyx_plan* tree_plan(size_t i) const { return plans_.trees[i]; }
+  flyx_plan* tree_plan(size_t i) const {
+    if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    return plans_.trees[i];
+  }
   // Optional intra-round adaptive stopping plan per drafter (null if unavailable).
   flyx_plan* adaptive_plan(int d) const {
-    return (d >= 0 && size_t(d) < plans_.adaptive.size()) ? plans_.adaptive[size_t(d)] : nullptr;
+    if (d >= 0 && size_t(d) < plans_.adaptive.size() && plans_.adaptive[size_t(d)]) {
+      if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+      return plans_.adaptive[size_t(d)];
+    }
+    return nullptr;
   }
   const std::vector<std::vector<int>>& adaptive_checkpoints() const { return plans_.adaptive_checkpoints; }
   flyx_bmodel* bmodel() const { return bm_; }

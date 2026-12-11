@@ -10237,7 +10237,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                     0, int64_t(est.session_bytes) + int64_t(q.rows_per_pass - 256) * int64_t(est.session_row_bytes)) +
                     gather
               : 0;
-      sz.device = new_planner_sat_add(uint64_t(std::max<int64_t>(0, sess)), bound_session_overhead);
+      uint64_t kv_dev = 0;
+      if (est.session_bytes && est.target_kv_bytes_per_position > 0) {
+        int c_ord = 0;
+        for (const auto& lm : last_layer_meta) {
+          if (!lm.has_kv || lm.kv_bytes_per_pos == 0) continue;
+          const int ord = c_ord++;
+          if (lm.kv_window > 0) continue;  // sliding-window rings stay on device in est.session_bytes
+          int32_t dp = (!q.device_positions_per_cache.empty() && ord < int(q.device_positions_per_cache.size()))
+                           ? q.device_positions_per_cache[size_t(ord)]
+                           : q_layout.device_positions;
+          if (dp == INT32_MAX || dp > q_layout.max_ctx) dp = q_layout.max_ctx;
+          if (dp > 0) kv_dev = new_planner_sat_add(kv_dev, new_planner_sat_mul(uint64_t(dp), lm.kv_bytes_per_pos));
+        }
+      }
+      sz.device = new_planner_sat_add(uint64_t(std::max<int64_t>(0, sess)), std::max(kv_dev, bound_session_overhead));
       const flyx_model_desc& md = model_->desc();
       std::vector<bool> kv_indexed(size_t(std::max(0, md.n_states)), false);
       for (int bi = 0; bi < md.n_blocks; ++bi) {
@@ -10577,6 +10591,18 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         dense_layers_placeable = e0->bill.weights_bytes != r0_est.weights_bytes;
     }
 
+    // On the unified manifest path, set_resource_plan(phase=2) immediately replaces open_layout's legacy weight
+    // placement with PagedWeights sized to live prefill_budgets(). For models spilling VRAM, keep a pre-open margin
+    // covering post-bind head copies (~144 MiB), drafter/round graphs (~187 MiB), and Windows WDDM reserve delta
+    // (~292 MiB) so open_layout succeeds on try 1 with zero double-reload (requoting admission) and zero runtime VRAM waste.
+    uint64_t open_fit_vram = (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
+    if (unified_manifest_load && have_r0_est && open_fit_vram > 0 && r0_est.weights_bytes > open_fit_vram &&
+        bound_weight_overhead == 0 && bound_session_overhead == 0) {
+      constexpr uint64_t kRawOpenMargin = 768ull << 20;
+      const uint64_t margin = std::min(kRawOpenMargin, open_fit_vram / 8u);
+      open_fit_vram -= margin;
+    }
+
     {
       plan::PlanFacts res_facts;
       res_facts.speed_table = new_planner_speed_;
@@ -10613,8 +10639,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               plan::DecodeRoundMixEntry{de.round_width, de.rounds, avg_acc * de.rounds});
         }
       }
-      res_facts.memory.vram_budget_bytes =
-          (has_device_budget && init_live && init_live->free_vram_known) ? init_live->free_vram : 0;
+      res_facts.memory.vram_budget_bytes = open_fit_vram;
       uint64_t total_kv_bytes = 0;
       for (const auto& lm : last_layer_meta) {
         if (lm.has_kv && lm.kv_bytes_per_pos > 0) {
@@ -10812,7 +10837,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           check_q.gpu_experts_per_layer = cap;
           check_q.layer_residency = lr;
           const auto& est_opt = estimate_at(check_q, init_inputs, estimates);
-          return est_opt.has_value() && estimate_fits_vram(est_opt->bill, init_live->free_vram);
+          return est_opt.has_value() && estimate_fits_vram(est_opt->bill, open_fit_vram);
         };
         std::vector<plan::LayerResidency> cand_lr;
         cand_lr.resize(size_t(n_layers));
@@ -10838,8 +10863,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             const auto& re = estimate_at(rq, init_inputs, estimates);
             if (!re) break;
             const uint64_t need = estimate_vram_need(re->bill);
-            if (need <= init_live->free_vram) break;  // short of host room, not of device room: nothing to lower
-            const uint64_t cut = need - init_live->free_vram + (uint64_t{16} << 20);
+            if (need <= open_fit_vram) break;  // short of host room, not of device room: nothing to lower
+            const uint64_t cut = need - open_fit_vram + (uint64_t{16} << 20);
             if (retry_facts.memory.vram_budget_bytes <= cut) break;
             retry_facts.memory.vram_budget_bytes -= cut;
             plan::DecodeLayoutReport retry_report;
@@ -13748,7 +13773,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // device-resident loads, where warming it requires no weight transfers.
     const size_t plain = plain_round();
     const int warm_rows = std::min(prefill_chunk_, prompt_limit(opt_.max_ctx));
-    if (opt_.warm_prefill && has_device_budget && new_planner_.gpu_layers >= n_layers &&
+    if (opt_.warm_prefill && active_resource_phase_ != 0 && has_device_budget && new_planner_.gpu_layers >= n_layers &&
         plan::plan_min_resident_experts(active_prefill) >= max_experts && plain < plans_.rounds.size() &&
         warm_rows > 0) {
       auto prompt = calibration_prompt();
@@ -14419,16 +14444,24 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // (spilling the tail to host_pageable=1) so phase=2 VA reservation & host slabs succeed cleanly on the first try.
     plan::PrefillBudgets load_budgets;
     std::string fit_why;
-    if (prefill_budgets(plan::HandPlanShape{max_prefill, interfaces::ManifestOrder::pass_by_pass, 0, 0},
-                        &load_budgets, &fit_why) &&
-        !plan::check_hand_plan_fit(wr, manifest, load_budgets, &fit_why)) {
+    const bool have_load_budgets = prefill_budgets(
+        plan::HandPlanShape{max_prefill, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load_budgets, &fit_why);
+    // Reserve pinned headroom for phase=0 host_scratch_arena_ and pageable stage_ring (cudaHostAlloc(&stage_buf_)):
+    // 2.5 GiB at <=32K context, 3.5 GiB at >=64K context (where wide 32K-128K row_result scratch + stage ring need
+    // ~3.5-4 GiB). When keeping all session_pinned_keys_ (decode host_read cold experts) already exceeds
+    // load_pin_target, spill all non-session weights without binary-searching back up so we preserve maximum pinned
+    // headroom while keeping 100% of session_pinned_keys_ pinned (zero B2 re-tiering at 256K-384K).
+    const uint64_t load_pinned_headroom = (opt_.max_ctx >= 65536) ? (3584ull << 20) : (2560ull << 20);
+    const uint64_t load_pin_target =
+        (have_load_budgets && load_budgets.pinned_bytes > 0)
+            ? (load_budgets.pinned_bytes > load_pinned_headroom ? (load_budgets.pinned_bytes - load_pinned_headroom)
+                                                                : (load_budgets.pinned_bytes * 3u / 4u))
+            : 0;
+    const bool exceeds_pinned_target =
+        have_load_budgets && load_budgets.pinned_bytes > 0 && wr.host_peak_bytes > load_pin_target;
+    if (have_load_budgets &&
+        (!plan::check_hand_plan_fit(wr, manifest, load_budgets, &fit_why) || exceeds_pinned_target)) {
       if (load_budgets.pinned_bytes > 0) {
-        // Reserve ~2.5 GiB of pinned headroom below pinned_bytes so phase=0 host_scratch_arena_ and pageable
-        // stage_ring never hit Windows WDDM pinned commit limits after load migration.
-        constexpr uint64_t kLoadPinnedHeadroom = 2560ull << 20;
-        const uint64_t load_pin_target = load_budgets.pinned_bytes > kLoadPinnedHeadroom
-                                             ? (load_budgets.pinned_bytes - kLoadPinnedHeadroom)
-                                             : (load_budgets.pinned_bytes * 3u / 4u);
         std::unordered_map<int, int> phys_visits;
         for (const auto& st : manifest.steps) {
           for (const auto& u : st.uses) {
@@ -14485,15 +14518,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         };
         plan::WalkPlan best_wp;
         plan::WalkResult best_wr;
-        const uint64_t eff_cap =
-            eval_spill(0, load_pin_target, &best_wp, &best_wr) ? load_pin_target : load_budgets.pinned_bytes;
-        if (eval_spill(0, eff_cap, &best_wp, &best_wr)) {
+        if (eval_spill(0, load_pin_target, &best_wp, &best_wr)) {
           size_t lo = 0, hi = spillable.size();
           while (lo < hi) {
             const size_t mid = lo + (hi - lo + 1) / 2;
             plan::WalkPlan twp;
             plan::WalkResult twr;
-            if (eval_spill(mid, eff_cap, &twp, &twr)) {
+            if (eval_spill(mid, load_pin_target, &twp, &twr)) {
               lo = mid;
               best_wp = std::move(twp);
               best_wr = std::move(twr);
@@ -14509,10 +14540,22 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                       double(wr.host_peak_bytes) / double(1ull << 20),
                       double(load_budgets.pinned_bytes) / double(1ull << 20));
           }
+        } else if (eval_spill(0, load_budgets.pinned_bytes, &best_wp, &best_wr)) {
+          // Keeping all session_pinned_keys_ pinned exceeds load_pin_target but still fits inside pinned_bytes:
+          // spill 100% of non-session weights (do not binary-search back up) to maximize phase=0 stage/scratch
+          // headroom without forcing B2 pageable->pinned re-tiering on decode host_read weights.
+          load_wp = std::move(best_wp);
+          wr = std::move(best_wr);
+          if (opt_.verbose) {
+            log::info("flyx: load phase=2 spilled %zu/%zu weight objects to pageable host slabs (pinned %.1f / %.1f MiB)",
+                      spillable.size(), spillable.size(),
+                      double(wr.host_peak_bytes) / double(1ull << 20),
+                      double(load_budgets.pinned_bytes) / double(1ull << 20));
+          }
         } else {
-          // Even all non-session-pinned weights pageable exceeds pinned budget (e.g. >10 GiB of cold experts at
-          // 384K-512K contexts): allow spilling excess session_pinned weights too (prioritizing session_pinned first)
-          // so load phase=2 still establishes pageable HostSlabs instead of deferring to all-pinned migration.
+          // Even spilling 100% of non-session weights exceeds pinned_bytes: spill excess session_pinned weights too
+          // (keeping them prioritized first) and drop any spilled keys from session_pinned_keys_ so R_home stays
+          // consistent with the actual host slab tier.
           std::vector<int> all_weights;
           for (const auto& o : manifest.objects) {
             if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
@@ -14532,21 +14575,24 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
             *wr_out = std::move(twr);
             return true;
           };
-          const uint64_t all_cap =
-              eval_all(0, load_pin_target, &best_wp, &best_wr) ? load_pin_target : load_budgets.pinned_bytes;
-          if (eval_all(0, all_cap, &best_wp, &best_wr)) {
+          if (eval_all(0, load_budgets.pinned_bytes, &best_wp, &best_wr)) {
             size_t lo = 0, hi = all_weights.size();
             while (lo < hi) {
               const size_t mid = lo + (hi - lo + 1) / 2;
               plan::WalkPlan twp;
               plan::WalkResult twr;
-              if (eval_all(mid, all_cap, &twp, &twr)) {
+              if (eval_all(mid, load_budgets.pinned_bytes, &twp, &twr)) {
                 lo = mid;
                 best_wp = std::move(twp);
                 best_wr = std::move(twr);
               } else {
                 hi = mid - 1;
               }
+            }
+            for (size_t i = lo; i < all_weights.size(); ++i) {
+              const auto& o = manifest.objects[size_t(all_weights[i])];
+              const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+              session_pinned_keys_.erase(k);
             }
             load_wp = std::move(best_wp);
             wr = std::move(best_wr);
@@ -14713,28 +14759,110 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       return false;
     }
   } else if (publish_initial_decode && load_r_home.ok) {
-    exec::AllocateRequest areq;
-    areq.api = api_;
-    areq.bmodel = bm_;
-    areq.plan = &load_r_home;
-    areq.work = load_dec_work;
-    areq.active_classes_mask = resource_active_classes_mask_;
-    areq.vmm_cost = resource_vmm_cost_;
-    if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
-      areq.held_granule_bytes = resource_vmm_cost_->granule_bytes;
-    }
-    areq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
-    const exec::PreparedExecution prep = plan_allocator_.prepare(areq);
-    if (!prep.ok) {
-      resource_plan_error_ = std::string("initial unified decode R_home failed: ") + prep.error;
-      if (err) *err = resource_plan_error_;
-      return false;
-    }
-    active_resource_phase_ = 1;
+    // Load directly into the default 16K prefill layout (phase=0) instead of populating decode (phase=1) first:
+    // 1. Seed decode R_home via phase=4 (seed_only=true: 0 GPU mapping, 0 weight copies) so the shared pool knows
+    //    decode's resident hold set and peak VRAM before prefill runs.
+    // 2. Solve and publish the default 16K prefill layout (min(16384, max_ctx), or --prefill-chunk if explicit) so
+    //    stream_arena, host_scratch_arena_, and stage_buf_ are warm at load and request 0 pays zero decode->prefill
+    //    teardown. Fall back to publishing decode (phase=1) only if prefill layout cannot be built.
     default_resource_layers_.clear();
     default_resource_layers_.reserve(load_r_home.layers.size());
     for (const auto& lr : load_r_home.layers) {
       default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
+    }
+
+    auto make_base_areq = [&](const plan::UnifiedPlan& up, const plan::WorkBatch& wb, bool seed_only,
+                              bool include_lent) {
+      exec::AllocateRequest areq;
+      areq.api = api_;
+      areq.bmodel = bm_;
+      areq.plan = &up;
+      areq.work = wb;
+      areq.seed_only = seed_only;
+      areq.include_lent_in_arena = include_lent;
+      areq.active_classes_mask = resource_active_classes_mask_;
+      areq.vmm_cost = resource_vmm_cost_;
+      if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
+        areq.held_granule_bytes = resource_vmm_cost_->granule_bytes;
+      }
+      areq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
+      return areq;
+    };
+
+    bool loaded_into_prefill = false;
+    const bool legacy_override =
+        opt_.gpu_experts >= 0 || !interfaces::backend_opt_get(opt_.backend_options, "gpu_experts").empty() ||
+        interfaces::backend_opt_get(opt_.backend_options, "expert_path") == "cpu";
+    bool enough_pinned_for_load_prefill = true;
+    if (api_->host_pinned) {
+      uint64_t pin_use = 0, pin_cap = 0;
+      if (api_->host_pinned(&pin_use, &pin_cap) == 0 && pin_cap > 0) {
+        const uint64_t pin_left = pin_cap > pin_use ? (pin_cap - pin_use) : 0;
+        if (pin_left < (1024ull << 20)) enough_pinned_for_load_prefill = false;
+      }
+    }
+    if (unified_loop_available() && !legacy_override && !plan::use_new_planner() && enough_pinned_for_load_prefill) {
+      // Solve the default 16K prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
+      // (which decrease cudaMemGetInfo free ahead of Windows WDDM DXGI commit and would skew wddm_budget_reserve).
+      constexpr int kDefaultLoadPrefillRows = 16384;
+      const int target_rows = opt_.prefill_chunk > 0
+                                  ? std::min(opt_.prefill_chunk, std::max(1, opt_.max_ctx))
+                                  : std::min(kDefaultLoadPrefillRows, std::max(1, opt_.max_ctx));
+      const plan::WorkBatch pf_work =
+          make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
+      const exec::LoopContext lctx = make_unified_loop_context();
+      plan::PlanRequest pf_req;
+      pf_req.state = lctx.snapshot_state(pf_work);
+      pf_req.budget_for_shape = lctx.budget_for_shape;
+      pf_req.speeds = &hardware_speeds_;
+      pf_req.work = pf_work;
+      pf_req.build_manifest = lctx.build_manifest;
+      pf_req.model_name = model_file().arch();
+      const plan::UnifiedPlan load_pf_plan = unified_planner_.plan(pf_req);
+      if (load_pf_plan.ok && load_pf_plan.phase == 0) {
+        const exec::PreparedExecution seed_prep =
+            plan_allocator_.prepare(make_base_areq(load_r_home, load_dec_work, /*seed_only=*/true,
+                                                   /*include_lent=*/false));
+        if (seed_prep.ok) {
+          const exec::PreparedExecution pf_prep = plan_allocator_.prepare(
+              make_base_areq(load_pf_plan, pf_work, /*seed_only=*/false, /*include_lent=*/true));
+          if (pf_prep.ok) {
+            const int pf_pass_rows =
+                (load_pf_plan.shape.pass_rows > 0 && load_pf_plan.shape.pass_rows < load_pf_plan.shape.rows)
+                    ? load_pf_plan.shape.pass_rows
+                    : load_pf_plan.shape.rows;
+            active_resource_phase_ = 0;
+            active_prefill_res_rows_ = pf_pass_rows;
+            active_prefill_res_pos_ = 0;
+            active_prefill_res_order_ =
+                (load_pf_plan.shape.order == interfaces::ManifestOrder::layer_by_layer)
+                    ? interfaces::PrefillOrder::layer_by_layer
+                    : interfaces::PrefillOrder::pass_by_pass;
+            active_prefill_res_sub_ = load_pf_plan.shape.sub_rows;
+            loaded_into_prefill = true;
+            if (opt_.verbose) {
+              log::info("flyx: loaded directly into default %d-row prefill layout (pass_rows=%d, order=%s, "
+                        "sub_rows=%d, held %.1f MiB)",
+                        target_rows, pf_pass_rows,
+                        load_pf_plan.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp",
+                        load_pf_plan.shape.sub_rows, double(load_pf_plan.held_peak_bytes) / double(1ull << 20));
+            }
+          } else if (opt_.verbose) {
+            log::warn("flyx: default %d-row prefill load publish failed (%s); falling back to decode R_home",
+                      target_rows, pf_prep.error.c_str());
+          }
+        }
+      }
+    }
+    if (!loaded_into_prefill) {
+      const exec::PreparedExecution prep = plan_allocator_.prepare(
+          make_base_areq(load_r_home, load_dec_work, /*seed_only=*/false, /*include_lent=*/false));
+      if (!prep.ok) {
+        resource_plan_error_ = std::string("initial unified decode R_home failed: ") + prep.error;
+        if (err) *err = resource_plan_error_;
+        return false;
+      }
+      active_resource_phase_ = 1;
     }
   } else if (publish_initial_decode && !default_resource_layers_.empty()) {
     std::string dec_err;
