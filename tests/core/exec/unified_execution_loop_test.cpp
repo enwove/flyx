@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Unit tests for UnifiedExecutionLoop, UnifiedPlanner (2D offload without horizon), PlanAllocator,
 // HardwareSpeeds + SpeedFeedbackQueue, and ObjectScope + BoundModelTree session binding.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -952,6 +953,150 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
   }
 }
 
+void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
+  // Simulates a 384K-like tight-pinned regime where fixed pinned weights + session KV leave less pinned
+  // headroom than a streaming weight stage ring requires: UnifiedPlanner must prune analytically / fast-fail
+  // on pinned and fall back directly to stay_home in < 20 ms without cascading narrow fallback walks.
+  auto build_tight_manifest = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    const int n_layers = 4;
+    const int n_exp = 16;
+    const uint64_t exp_bytes = 32ull << 20;  // 512 MiB/layer * 4 = 2048 MiB total experts
+    m.visits = n_layers;
+    auto add_obj = [&](const std::string& name, ObjectKind kind, ObjectOwner owner, int part, uint64_t bytes,
+                       bool persistent, int e_first = 0, int e_cnt = 0) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = owner;
+      o.part = part;
+      o.scope = default_object_scope(kind);
+      o.bytes = bytes;
+      o.persistent = persistent;
+      o.key = default_object_key(kind, owner, part);
+      o.expert_first = e_first;
+      o.expert_count = e_cnt;
+      return m.add_object(std::move(o));
+    };
+    const int head_id = add_obj("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 0, 64ull << 20, true);
+    std::vector<int> dense_ids(static_cast<size_t>(n_layers));
+    std::vector<int> kv_ids(static_cast<size_t>(n_layers));
+    std::vector<std::vector<int>> exp_ids(static_cast<size_t>(n_layers));
+    for (int l = 0; l < n_layers; ++l) {
+      dense_ids[size_t(l)] = add_obj("d" + std::to_string(l), ObjectKind::dense_weights, {OwnerKind::layer, l}, 0,
+                                     32ull << 20, true);
+      kv_ids[size_t(l)] = add_obj("kv" + std::to_string(l), ObjectKind::kv_exact, {OwnerKind::visit, l}, 0,
+                                  32ull << 20, true);
+      for (int e = 0; e < n_exp; ++e) {
+        exp_ids[size_t(l)].push_back(add_obj("e" + std::to_string(l) + "_" + std::to_string(e),
+                                             ObjectKind::expert_group, {OwnerKind::layer, l}, e, exp_bytes, true, e,
+                                             1));
+      }
+    }
+    const int pass_r = mr.pass_rows > 0 ? mr.pass_rows : std::max(mr.rows, 1);
+    const int sub_r =
+        (mr.order == ManifestOrder::layer_by_layer && mr.sub_rows > 0 && mr.sub_rows < pass_r) ? mr.sub_rows : pass_r;
+    const int n_sub = (pass_r + sub_r - 1) / sub_r;
+    const uint64_t ws = (16ull << 20) + uint64_t(sub_r) * 16384ull;
+    if (mr.order == ManifestOrder::layer_by_layer && n_sub > 1) {
+      for (int l = 0; l < n_layers; ++l) {
+        for (int sb = 0; sb < n_sub; ++sb) {
+          ResourceStep st;
+          st.kind = StepKind::layer;
+          st.visit = l;
+          st.physical_layer = l;
+          st.rows = std::min(sub_r, pass_r - sb * sub_r);
+          st.workspace_carry_bytes = ws;
+          st.uses.push_back(StepUse{dense_ids[size_t(l)], 0, m.objects[size_t(dense_ids[size_t(l)])].bytes, Access::read, 0, 0});
+          st.uses.push_back(StepUse{kv_ids[size_t(l)], 0, m.objects[size_t(kv_ids[size_t(l)])].bytes, Access::read_write, 4096ull, 0});
+          for (int eid : exp_ids[size_t(l)]) {
+            st.uses.push_back(StepUse{eid, 0, exp_bytes, Access::read, 0, exp_bytes});
+          }
+          m.steps.push_back(std::move(st));
+        }
+      }
+    } else {
+      for (int l = 0; l < n_layers; ++l) {
+        ResourceStep st;
+        st.kind = StepKind::layer;
+        st.visit = l;
+        st.physical_layer = l;
+        st.rows = pass_r;
+        st.workspace_carry_bytes = ws;
+        st.uses.push_back(StepUse{dense_ids[size_t(l)], 0, m.objects[size_t(dense_ids[size_t(l)])].bytes, Access::read, 0, 0});
+        st.uses.push_back(StepUse{kv_ids[size_t(l)], 0, m.objects[size_t(kv_ids[size_t(l)])].bytes, Access::read_write, 4096ull, 0});
+        for (int eid : exp_ids[size_t(l)]) {
+          st.uses.push_back(StepUse{eid, 0, exp_bytes, Access::read, 0, exp_bytes});
+        }
+        m.steps.push_back(std::move(st));
+      }
+    }
+    ResourceStep hst;
+    hst.kind = StepKind::head;
+    hst.rows = 1;
+    hst.uses.push_back(StepUse{head_id, 0, m.objects[size_t(head_id)].bytes, Access::read, 0, 0});
+    m.steps.push_back(std::move(hst));
+    return m;
+  };
+
+  HardwareSpeeds speeds = make_test_speeds();
+  UnifiedPlanner planner;
+  PlanRequest req;
+  req.speeds = &speeds;
+  req.build_manifest = build_tight_manifest;
+  req.work.rows = 16384;
+  req.work.pos_begin = 0;
+  req.work.max_ctx = 393216;
+  req.work.is_decode_round = false;
+  req.work.expert_group_size = 1;
+  req.state.active_classes_mask = ~0u;
+  req.state.host_tiers_fixed = true;
+  req.state.min_shape_rows = 512;
+  req.state.max_prefill_rows = 16384;
+  // Mark head + all 4 dense layers as session_resident_no_host (192 MiB total, 0 host backing).
+  req.state.session_resident_keys.insert(default_object_key(ObjectKind::head_weights, {OwnerKind::model, 0}, 0));
+  for (int l = 0; l < 4; ++l) {
+    req.state.session_resident_keys.insert(default_object_key(ObjectKind::dense_weights, {OwnerKind::layer, l}, 0));
+  }
+  // Half of experts (1024 MiB) fixed pinned, half (1024 MiB) fixed pageable (256 MiB/layer pageable).
+  for (int l = 0; l < 4; ++l) {
+    for (int e = 8; e < 16; ++e) {
+      req.state.fixed_host_pageable_keys.insert(
+          default_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, e));
+    }
+  }
+  // Device VRAM fits ~1700 MiB (so 1024 MiB pageable + 192 MiB session_resident + KV fit in decode, leaving ~512 MiB
+  // of pinned experts on host_read); pinned budget is 1100 MiB (only 76 MiB above the 1024 MiB fixed pinned experts,
+  // far below the >= 256 MiB staging ring needed to stream pageable experts!).
+  req.state.budgets.device_bytes = 1800ull << 20;
+  req.state.budgets.pinned_bytes = 1100ull << 20;
+  req.state.budgets.ram_bytes = 4096ull << 20;
+  req.state.home_budgets = req.state.budgets;
+
+  // 1. Verify session_resident_keys stay Keep::resident in R_home with 0 host backing.
+  const UnifiedPlan home = planner.solve_steady_layout(req, 16384);
+  CHECK(home.ok);
+  for (uint64_t k : req.state.session_resident_keys) {
+    CHECK(home.resident_keys.count(k) == 1);
+    CHECK(home.off_gpu_keys.count(k) == 0);
+  }
+
+  // 2. Verify tight-pinned 16K prefill @ 384K ctx falls back rapidly (< 50 ms even in debug/slow CI) to stay_home
+  //    keeping all session_resident_keys resident with zero host backing for them.
+  const auto t0 = std::chrono::steady_clock::now();
+  const UnifiedPlan pf = planner.plan(req);
+  const double plan_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  CHECK(pf.ok);
+  CHECK(pf.shape.order == ManifestOrder::pass_by_pass);
+  CHECK(pf.shape.pass_rows <= 4096);
+  CHECK(plan_ms < 50.0);
+  for (uint64_t k : req.state.session_resident_keys) {
+    CHECK(pf.resident_keys.count(k) == 1);
+  }
+  // Host pinned peak must stay within pinned_bytes (session_resident weights add 0 host pinned bytes!).
+  CHECK(pf.walk_result.host_peak_bytes <= req.state.budgets.pinned_bytes);
+}
+
 }  // namespace
 
 int main() {
@@ -964,6 +1109,7 @@ int main() {
   test_physics_ranker_and_online_compute_convergence();
   test_stay_home_minimal_trim_and_post_router_overlap();
   test_per_expert_obj_heat_ranking_and_online_adaptation();
+  test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

@@ -14450,6 +14450,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
   plan::WalkPlan load_wp = plan::floor_plan(manifest);
+  session_resident_keys_.clear();
   if (!hand_plan_) {
     // Session KV caches and recurrent states that reside on GPU (not offloaded to host RAM) never occupy host pinned
     // memory; marking them resident here keeps load phase=2's pinned-budget check accurate at 256K-512K contexts.
@@ -14460,6 +14461,43 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       if (o.kind == interfaces::ObjectKind::recurrent_state ||
           (kv_on_device && o.kind == interfaces::ObjectKind::kv_exact)) {
         load_wp.keep[size_t(o.id)] = plan::Keep::resident;
+      }
+    }
+    // M0: On the automatic unified GPU path, keep always-resident non-expert weights (head_weights, drafter_weights,
+    // dense_weights) directly in fixed-VA VRAM with ZERO host copy (session_resident_no_host) whenever their total
+    // granule-rounded footprint fits comfortably inside <= 25% of VRAM (saving ~0.8-1.3 GiB of host & pinned RAM
+    // with minimal 2 MiB granule rounding and 0 dense-weight H2D streaming on every prefill pass).
+    const bool legacy_override_load =
+        opt_.gpu_experts >= 0 || !interfaces::backend_opt_get(opt_.backend_options, "gpu_experts").empty() ||
+        interfaces::backend_opt_get(opt_.backend_options, "expert_path") == "cpu";
+    plan::PrefillBudgets pre_load_budgets;
+    const bool have_pre_budgets =
+        (api_->prefill_workspace != nullptr) && !legacy_override_load && !plan::use_new_planner() &&
+        prefill_budgets(plan::HandPlanShape{max_prefill, interfaces::ManifestOrder::pass_by_pass, 0, 0},
+                        &pre_load_budgets, nullptr) &&
+        pre_load_budgets.device_bytes > 0;
+    if (have_pre_budgets) {
+      const uint64_t gran = 2ull << 20;
+      uint64_t cand_vram = 0;
+      std::vector<int> cand_ids;
+      for (const auto& o : manifest.objects) {
+        if (o.bytes == 0) continue;
+        if (o.kind != interfaces::ObjectKind::head_weights && o.kind != interfaces::ObjectKind::drafter_weights &&
+            o.kind != interfaces::ObjectKind::dense_weights) {
+          continue;
+        }
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (decode_off_gpu_keys_.count(k) != 0) continue;
+        cand_vram += ((o.bytes + gran - 1) / gran) * gran;
+        cand_ids.push_back(o.id);
+      }
+      if (!cand_ids.empty() && cand_vram <= pre_load_budgets.device_bytes / 4u) {
+        for (int id : cand_ids) {
+          const auto& o = manifest.objects[size_t(id)];
+          const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+          load_wp.keep[size_t(id)] = plan::Keep::resident;
+          session_resident_keys_.insert(k);
+        }
       }
     }
   }
@@ -14538,7 +14576,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         for (const auto& o : manifest.objects) {
           if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
           const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-          if (session_pinned_keys_.count(k) != 0) continue;
+          if (session_resident_keys_.count(k) != 0 || session_pinned_keys_.count(k) != 0) continue;
           spillable.push_back(o.id);
         }
         // Keep-pinned priority at load phase=2:
@@ -14624,6 +14662,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           for (const auto& o : manifest.objects) {
             if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
             const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+            if (session_resident_keys_.count(k) != 0) continue;
             if (session_pinned_keys_.count(k) != 0) all_weights.push_back(o.id);
           }
           all_weights.insert(all_weights.end(), spillable.begin(), spillable.end());
@@ -16016,6 +16055,7 @@ exec::LoopContext Engine::make_unified_loop_context() {
     if (st.host_tiers_fixed) {
       st.fixed_host_pageable_keys = plan_allocator_.host_pageable_keys();
     }
+    st.session_resident_keys = session_resident_keys_;
     if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }

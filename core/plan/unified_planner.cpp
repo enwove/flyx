@@ -438,8 +438,13 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         wp.keep[id] = Keep::lent;
         locs[id] = ObjectLocation::lent;
       } else if (is_weight_kind(o.kind)) {
-        wp.keep[id] = Keep::host_read;
-        locs[id] = ObjectLocation::host_read;
+        if (req.state.session_resident_keys.count(object_key_of(o)) != 0) {
+          wp.keep[id] = Keep::resident;
+          locs[id] = ObjectLocation::resident;
+        } else {
+          wp.keep[id] = Keep::host_read;
+          locs[id] = ObjectLocation::host_read;
+        }
       }
     }
 
@@ -1074,13 +1079,14 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const size_t id = size_t(o.id);
       const uint64_t k = object_key_of(o);
       if (is_weight_kind(o.kind)) {
-        const bool is_pg = req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(k) != 0;
-        if (req.state.host_tiers_fixed || r_home.off_gpu_keys.count(k) != 0) {
+        const bool is_sess_res = req.state.session_resident_keys.count(k) != 0;
+        const bool is_pg = !is_sess_res && req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(k) != 0;
+        if (!is_sess_res && (req.state.host_tiers_fixed || r_home.off_gpu_keys.count(k) != 0)) {
           // Once phase=2 has migrated weights into permanent pinned/pageable host slabs, resident weights still
           // occupy their allocated host slab so walk() must count their pinned/pageable footprint accurately.
           base_swp.moves_off_device_in_other_phase[id] = 1;
         }
-        if (r_home.resident_keys.count(k) != 0) {
+        if (is_sess_res || r_home.resident_keys.count(k) != 0) {
           base_swp.keep[id] = Keep::resident;
           base_res_weight_bytes += o.bytes;
         } else if (r_home.host_read_keys.count(k) != 0 && !is_pg) {
@@ -1157,6 +1163,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       for (const ResourceObject& o : sm.objects) {
         const size_t id = size_t(o.id);
         if (base_swp.keep[id] != Keep::resident || o.bytes == 0) continue;
+        if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
         if (o.kind == ObjectKind::expert_group || o.kind == ObjectKind::dense_weights) trim_ids.push_back(o.id);
       }
       std::map<int, int> phys_total_exp;
@@ -1342,7 +1349,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                 if (sh.order != ManifestOrder::layer_by_layer) return false;
                                 if (!req.state.allow_layer_by_layer) return true;
                                 const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
-                                return sh.sub_rows <= 0 || sh.sub_rows >= pr;
+                                return sh.sub_rows <= 0 || sh.sub_rows >= pr || pr > sh.sub_rows * 8;
                               }),
                cs.end());
     }
@@ -1357,7 +1364,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // score any candidate shape set in < 0.1 ms, and verify only the Top-2..3 diverse candidates via exact walk().
   bool have_geom = false;
   double g_ws_base = 0.0, g_ws_slope = 0.0, g_act_base = 0.0, g_act_slope = 0.0;
-  uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pair_max = 0, g_kv_step_max = 0;
+  uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pinned_fixed = 0, g_w_pair_max = 0, g_kv_step_max = 0;
+  uint64_t g_max_layer_pg = 0, g_kv_non_res_bytes = 0, g_kv_all_bytes = 0;
   double g_visit_mult = 1.0, g_gemm_flops_per_row = 0.0, g_attn_flops_per_row = 0.0;
   double g_total_hbm_bytes = 0.0, g_base_launch_ms = 0.0;
   int g_r_hi = 1;
@@ -1401,10 +1409,18 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       g_act_base = std::max(0.0, act_lo - g_act_slope * double(r_lo));
 
       for (const auto& o : m_hi.objects) {
+        const uint64_t k = object_key_of(o);
+        if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+          g_kv_all_bytes += o.bytes;
+          if (r_home.resident_keys.count(k) == 0) g_kv_non_res_bytes += o.bytes;
+          continue;
+        }
         if (!is_weight_kind(o.kind)) continue;
         g_w_total += o.bytes;
-        if (req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0) {
-          g_w_pageable += o.bytes;
+        if (req.state.session_resident_keys.count(k) != 0) continue;
+        if (req.state.host_tiers_fixed) {
+          if (req.state.fixed_host_pageable_keys.count(k) != 0) g_w_pageable += o.bytes;
+          else g_w_pinned_fixed += o.bytes;
         }
       }
       if (!req.state.host_tiers_fixed && req.state.budgets.pinned_bytes > 0 &&
@@ -1415,16 +1431,25 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       uint64_t prev_sw = 0, w_step_sum = 0;
       double total_gemm_flops = 0.0, total_attn_flops = 0.0;
       for (size_t s = 0; s < m_hi.steps.size(); ++s) {
-        uint64_t sw = 0, skv = 0;
+        uint64_t sw = 0, skv = 0, spg = 0;
         for (const auto& u : m_hi.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= m_hi.objects.size()) continue;
           const auto& o = m_hi.objects[size_t(u.object)];
-          if (is_weight_kind(o.kind)) sw += u.bytes;
-          else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) skv += u.bytes;
+          if (is_weight_kind(o.kind)) {
+            sw += u.bytes;
+            const uint64_t k = object_key_of(o);
+            if (req.state.host_tiers_fixed && req.state.session_resident_keys.count(k) == 0 &&
+                req.state.fixed_host_pageable_keys.count(k) != 0) {
+              spg += u.bytes;
+            }
+          } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
+            skv += u.bytes;
+          }
         }
         g_w_pair_max = std::max(g_w_pair_max, prev_sw + sw);
         prev_sw = sw;
         g_kv_step_max = std::max(g_kv_step_max, skv);
+        g_max_layer_pg = std::max(g_max_layer_pg, spg);
         w_step_sum += sw;
 
         const StepWorkEstimate w = req.estimate_step_work
@@ -1444,10 +1469,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   }
 
   auto rank_candidates = [&](const std::vector<HandPlanShape>& in_cands, std::vector<HandPlanShape>* ranked_out,
-                             std::vector<HandPlanShape>* top_out) {
+                             std::vector<HandPlanShape>* top_out, bool* all_pinned_infeasible_out) {
     *ranked_out = in_cands;
     top_out->clear();
-    if (!have_geom || in_cands.size() <= 2) return;
+    if (all_pinned_infeasible_out) *all_pinned_infeasible_out = false;
+    if (!have_geom || in_cands.empty()) return;
     const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
     const double stage_rate = req.speeds->stage_bytes_per_ms;
     const double dec_copy_rate =
@@ -1457,10 +1483,13 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     struct ScoredShape {
       HandPlanShape shape;
       bool vram_ok = true;
+      bool pinned_ok = true;
+      bool ram_ok = true;
       double score_ms = 0.0;
     };
     std::vector<ScoredShape> scored;
     scored.reserve(in_cands.size());
+    bool any_pinned_ok = false;
     for (const auto& sh : in_cands) {
       const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < rows) ? sh.pass_rows : rows;
       const int sub_r =
@@ -1480,12 +1509,29 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const double v_low = double(g_w_pair_max) + ws_need + act_need + double(g_kv_step_max);
       const bool vram_ok = (sb.device_bytes == 0) || (v_low <= v_budget * 1.08);
 
+      // Eq 1b: Pinned & private host RAM lower bounds when live host slabs are already fixed (e.g. 384K contexts
+      // where fixed pinned weights + staging ring exceed Windows WDDM pinned cap regardless of sub_rows).
+      const double v_keep = (sb.device_bytes == 0) ? double(g_w_total) : std::max(0.0, v_budget - v_low);
+      bool pinned_ok = true;
+      bool ram_ok = true;
+      if (req.state.host_tiers_fixed) {
+        const bool must_stream_pageable = (g_w_pageable > 0 && v_keep < double(g_w_pageable) * 0.95);
+        // Even with stage_ahead=1 tight-RAM fallback, streaming pageable layers requires >= 1 layer in stage_buf_.
+        const double stage_ring_lb = must_stream_pageable ? (double(g_max_layer_pg) * 0.90) : 0.0;
+        const bool kv_can_fit_gpu = (sb.device_bytes == 0) || (g_kv_all_bytes <= (sb.device_bytes * 2u) / 3u);
+        const double kv_pin_lb = kv_can_fit_gpu ? 0.0 : double(g_kv_non_res_bytes);
+        const double pinned_lb = double(g_w_pinned_fixed) + kv_pin_lb + stage_ring_lb;
+        const double ram_lb = pinned_lb + double(g_w_pageable);
+        if (sb.pinned_bytes > 0 && pinned_lb > double(sb.pinned_bytes) * 1.01) pinned_ok = false;
+        if (sb.ram_bytes > 0 && ram_lb > double(sb.ram_bytes) * 1.02) ram_ok = false;
+      }
+      if (pinned_ok) any_pinned_ok = true;
+
       // Eq 2: 3-timeline pipelined pass time with exact resident/streamed separation:
       //   T_pass = f_res * T_comp + max(f_str * T_comp, T_io)
       const double eff_flops = std::max(req.speeds->effective_flops_per_ms(w_kern), 1.0);
       const double attn_rate =
           (req.speeds->gpu_attn_flops_per_ms > 0.0) ? req.speeds->gpu_attn_flops_per_ms : eff_flops;
-      const double v_keep = (sb.device_bytes == 0) ? double(g_w_total) : std::max(0.0, v_budget - v_low);
       const double f_res = (g_w_total > 0) ? std::clamp(v_keep / double(g_w_total), 0.0, 1.0) : 1.0;
       const double f_str = 1.0 - f_res;
       const double w_stream_unique = double(g_w_total) * f_str;
@@ -1511,23 +1557,36 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
           (sb.device_bytes == 0) ? 0.0 : std::min(v_home, std::max(0.0, v_low + v_home - v_budget));
       const double t_home = b_evict / h2d_rate + std::min(b_evict, double(g_w_pageable)) / dec_copy_rate;
 
-      scored.push_back({sh, vram_ok, t_exec + t_home});
+      scored.push_back({sh, vram_ok, pinned_ok, ram_ok, t_exec + t_home});
+    }
+    if (!any_pinned_ok) {
+      if (all_pinned_infeasible_out) *all_pinned_infeasible_out = true;
+      ranked_out->clear();
+      top_out->clear();
+      return;
     }
     std::stable_sort(scored.begin(), scored.end(), [](const ScoredShape& a, const ScoredShape& b) {
+      const bool a_all = a.vram_ok && a.pinned_ok && a.ram_ok;
+      const bool b_all = b.vram_ok && b.pinned_ok && b.ram_ok;
+      if (a_all != b_all) return a_all;
+      if (a.pinned_ok != b.pinned_ok) return a.pinned_ok;
       if (a.vram_ok != b.vram_ok) return a.vram_ok;
       return a.score_ms < b.score_ms;
     });
     ranked_out->clear();
     ranked_out->reserve(scored.size());
     for (const auto& sc : scored) ranked_out->push_back(sc.shape);
+    if (scored.size() <= 2) return;
 
     // Verify Top-2..3 diverse candidates: #1 overall, #2 overall (if competitive), plus best complementary order.
     top_out->push_back(scored[0].shape);
-    if (scored.size() > 1 && scored[1].vram_ok && scored[1].score_ms <= scored[0].score_ms * 1.15) {
+    if (scored.size() > 1 && scored[1].vram_ok && scored[1].pinned_ok && scored[1].ram_ok &&
+        scored[1].score_ms <= scored[0].score_ms * 1.15) {
       top_out->push_back(scored[1].shape);
     }
     for (size_t i = 1; i < scored.size(); ++i) {
-      if (scored[i].vram_ok && scored[i].shape.order != scored[0].shape.order &&
+      if (scored[i].vram_ok && scored[i].pinned_ok && scored[i].ram_ok &&
+          scored[i].shape.order != scored[0].shape.order &&
           scored[i].score_ms <= scored[0].score_ms * 1.35) {
         bool dup = false;
         for (const auto& tc : *top_out) {
@@ -1546,7 +1605,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
 
   std::vector<HandPlanShape> ranked_cands;
   std::vector<HandPlanShape> top_verify_cands;
-  rank_candidates(cands, &ranked_cands, &top_verify_cands);
+  bool all_pinned_infeasible = false;
+  rank_candidates(cands, &ranked_cands, &top_verify_cands, &all_pinned_infeasible);
 
   ResidencySolverInput sin;
   sin.shape.rows = rows;
@@ -1592,7 +1652,9 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     std::vector<uint8_t> mask(tm.objects.size(), 0);
     for (const auto& o : tm.objects) {
       if (!is_weight_kind(o.kind)) continue;
-      if (req.state.host_tiers_fixed || r_home.off_gpu_keys.count(object_key_of(o)) != 0) {
+      const uint64_t k = object_key_of(o);
+      if (req.state.session_resident_keys.count(k) != 0) continue;
+      if (req.state.host_tiers_fixed || r_home.off_gpu_keys.count(k) != 0) {
         mask[size_t(o.id)] = 1;
       }
     }
@@ -1623,6 +1685,15 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       return mask;
     };
   }
+  if (!req.state.session_resident_keys.empty()) {
+    sin.build_must_be_resident_mask = [&](const ResourceManifest& tm) {
+      std::vector<uint8_t> mask(tm.objects.size(), 0);
+      for (const auto& o : tm.objects) {
+        if (req.state.session_resident_keys.count(object_key_of(o)) != 0) mask[size_t(o.id)] = 1;
+      }
+      return mask;
+    };
+  }
 
   std::vector<HandPlanShape> tried_shapes = sin.candidate_shapes;
   auto was_tried = [&](const HandPlanShape& s) {
@@ -1631,7 +1702,14 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     }
     return false;
   };
-  ResidencySolverResult solved = solve_prefill_residency(sin);
+  ResidencySolverResult solved;
+  if (all_pinned_infeasible && req.candidate_shapes.empty()) {
+    solved.ok = false;
+    solved.fail_kind = ResidencyFailKind::pinned;
+    solved.error = "analytical pinned budget exceeded for all streaming shapes";
+  } else {
+    solved = solve_prefill_residency(sin);
+  }
   auto run_batch = [&](const std::vector<HandPlanShape>& batch) {
     std::vector<HandPlanShape> fresh;
     for (const auto& s : batch) {
@@ -1644,15 +1722,18 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     return solved.ok;
   };
   // If exact walk/StreamArena refused the Top-2..3 analytical picks (e.g. tight granule boundary), retry the remaining
-  // analytically ranked candidates before stepping min_shape_rows down.
-  if (!solved.ok && !top_verify_cands.empty() && ranked_cands.size() > top_verify_cands.size()) {
+  // analytically ranked candidates before stepping min_shape_rows down — unless every shape failed on pinned budget
+  // (shrinking sub_rows cannot shrink fixed pinned weights or the weight staging ring).
+  if (!solved.ok && solved.fail_kind != ResidencyFailKind::pinned && !top_verify_cands.empty() &&
+      ranked_cands.size() > top_verify_cands.size()) {
     run_batch(ranked_cands);
   }
   // Step min_shape_rows down cleanly by 2x at a time (e.g. 8192 -> 4096 -> 2048) using the same analytical ranker
   // and deduplicating against already-tried shapes instead of brute-forcing 20+ huge multi-thousand-step manifests.
   const int hard_min = std::max(1, req.state.min_shape_rows);
   int cur_min = min_sh;
-  while (!solved.ok && req.candidate_shapes.empty() && cur_min > hard_min) {
+  while (!solved.ok && solved.fail_kind != ResidencyFailKind::pinned && req.candidate_shapes.empty() &&
+         cur_min > hard_min) {
     cur_min = std::max(hard_min, cur_min / 2);
     sin.min_shape_rows = cur_min;
     std::vector<HandPlanShape> fb_raw = build_cands(cur_min);
@@ -1666,8 +1747,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                  fb_raw.end());
     if (fb_raw.empty()) continue;
     std::vector<HandPlanShape> fb_ranked, fb_top;
-    rank_candidates(fb_raw, &fb_ranked, &fb_top);
+    bool fb_all_pinned = false;
+    rank_candidates(fb_raw, &fb_ranked, &fb_top, &fb_all_pinned);
+    if (fb_all_pinned) break;
     if (!fb_top.empty() && run_batch(fb_top)) break;
+    if (solved.fail_kind == ResidencyFailKind::pinned) break;
     run_batch(fb_ranked);
   }
   if (!solved.ok) {

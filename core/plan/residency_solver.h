@@ -140,10 +140,14 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
 // True for weight object kinds whose residency/host-tier the solver decides.
 bool is_weight_object_kind(interfaces::ObjectKind kind);
 
+// Primary budget bottleneck when solve_prefill_residency fails to find a feasible plan.
+enum class ResidencyFailKind : uint8_t { none = 0, vram = 1, pinned = 2, ram = 3, other = 4 };
+
 // Summary of one candidate pass shape evaluated during joint shape + residency search.
 struct ShapeCandidateSummary {
   HandPlanShape shape;
   bool feasible = false;
+  ResidencyFailKind fail_kind = ResidencyFailKind::none;
   std::string error;
   double total_ms = 0.0;
   double pass_ms = 0.0;
@@ -199,6 +203,9 @@ struct ResidencySolverInput {
   // 1 if the object's host slab is pageable, 0 if pinned. When set, the solver respects the exact live host slab
   // tiers (never emitting tier mismatches) and evaluates one exact walk instead of searching host-tier splits.
   std::vector<uint8_t> fixed_host_pageable;
+  // Optional per-object flag: 1 if the object is session-permanent resident on GPU with no host copy
+  // (session_resident_no_host); solver must always keep it Keep::resident with 0 host backing.
+  std::vector<uint8_t> must_be_resident;
   uint64_t decode_held_peak_bytes = 0;
   // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with
@@ -209,6 +216,7 @@ struct ResidencySolverInput {
   OtherPhaseMaskFn build_pinned_in_other_phase_mask;
   OtherPhaseMaskFn build_decode_resident_mask;
   OtherPhaseMaskFn build_fixed_host_pageable_mask;
+  OtherPhaseMaskFn build_must_be_resident_mask;
   BudgetForShapeFn budget_for_shape;
   std::vector<HandPlanShape> candidate_shapes;
   int min_shape_rows = 512;
@@ -237,6 +245,7 @@ struct ResidencySolverInput {
 
 struct ResidencySolverResult {
   bool ok = false;
+  ResidencyFailKind fail_kind = ResidencyFailKind::none;
   std::string error;
   std::string search_method;  // "exact_branch_and_bound" or "marginal_gain_knapsack"
   HandPlan hand_plan;

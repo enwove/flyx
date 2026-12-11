@@ -117,7 +117,8 @@ std::vector<ObjectMeta> analyze_weight_objects(const ResourceManifest& m,
 
 using UseSignature = std::vector<std::tuple<int, int, uint64_t, uint64_t, uint8_t>>;
 
-std::vector<EquivalenceClass> build_weight_classes(const ResourceManifest& m, const std::vector<ObjectMeta>& meta) {
+std::vector<EquivalenceClass> build_weight_classes(const ResourceManifest& m, const std::vector<ObjectMeta>& meta,
+                                                   const std::vector<uint8_t>& must_be_resident) {
   std::vector<UseSignature> sigs(m.objects.size());
   for (size_t s = 0; s < m.steps.size(); ++s) {
     for (const StepUse& u : m.steps[s].uses) {
@@ -130,6 +131,7 @@ std::vector<EquivalenceClass> build_weight_classes(const ResourceManifest& m, co
   std::vector<EquivalenceClass> classes;
   for (const ResourceObject& o : m.objects) {
     if (!is_weight_object_kind(o.kind) || o.bytes == 0) continue;
+    if (size_t(o.id) < must_be_resident.size() && must_be_resident[size_t(o.id)] != 0) continue;
     const ObjectMeta& om = meta[size_t(o.id)];
     if (om.pull_count == 0) continue;  // unused weight object in this pass
     const int owner_idx = (o.owner.kind == OwnerKind::layer) ? o.owner.index : -1;
@@ -257,6 +259,15 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   }
   if (!input.moves_off_device_in_other_phase.empty()) {
     wp.moves_off_device_in_other_phase = input.moves_off_device_in_other_phase;
+  }
+  // Session-permanent resident objects (no host copy) must always stay Keep::resident with 0 host backing.
+  if (input.must_be_resident.size() == m.objects.size()) {
+    for (size_t id = 0; id < m.objects.size(); ++id) {
+      if (input.must_be_resident[id] != 0) {
+        wp.keep[id] = Keep::resident;
+        if (id < wp.moves_off_device_in_other_phase.size()) wp.moves_off_device_in_other_phase[id] = 0;
+      }
+    }
   }
   // Keep session KV and recurrent states resident on GPU during prefill when decode also keeps them resident
   // and VRAM comfortably fits them (eliminates phantom 4-8 GiB host pinned/RAM charges at 256K-512K contexts
@@ -1402,7 +1413,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   out.speed_stats = input.speeds.stats;
 
   const std::vector<ObjectMeta> meta = analyze_weight_objects(m, input.moves_off_device_in_other_phase);
-  const std::vector<EquivalenceClass> classes = build_weight_classes(m, meta);
+  const std::vector<EquivalenceClass> classes = build_weight_classes(m, meta, input.must_be_resident);
   const std::vector<RowResultMeta> row_gap_objs =
       input.optimize_row_result_hold ? analyze_row_result_objects(m) : std::vector<RowResultMeta>{};
 
@@ -1454,6 +1465,15 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   EvaluatedPlan global_best;
   bool have_global_best = false;
   std::string last_infeasible_reason;
+  ResidencyFailKind last_fail_kind = ResidencyFailKind::other;
+  auto classify_fail = [&](const WalkResult& wr) -> ResidencyFailKind {
+    if (!wr.valid) return ResidencyFailKind::other;
+    if (input.budgets.device_bytes > 0 && held_vram_of(wr) > input.budgets.device_bytes) return ResidencyFailKind::vram;
+    if (input.budgets.pinned_bytes > 0 && wr.host_peak_bytes > input.budgets.pinned_bytes)
+      return ResidencyFailKind::pinned;
+    if (input.budgets.ram_bytes > 0 && private_ram_of(wr) > input.budgets.ram_bytes) return ResidencyFailKind::ram;
+    return ResidencyFailKind::other;
+  };
 
   for (int pull_ahead : pull_aheads) {
     // Evaluate distinct stage_ahead values; if the best plan for stage_ahead[0] has 0 pageable bytes, skip redundant
@@ -1569,7 +1589,63 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               cur = std::move(best_prefix);
             }
           }
-          if (!dev_fits(cur)) return cur;
+          if (!dev_fits(cur)) {
+            last_fail_kind = ResidencyFailKind::vram;
+            return cur;
+          }
+          // Fast-fail on irreducible host pinned or total RAM overflow (e.g., 384K contexts where fixed
+          // pinned weights + session KV + staging ring already exceed budgets.pinned_bytes): Phase 1/2/3 only
+          // accepts candidates satisfying pinned_fits(), so spinning through kMaxSeedWalks cannot repair it.
+          if (!pinned_fits(cur)) {
+            uint64_t non_other_pinned_w = 0;
+            uint64_t streamed_pg_w = 0;
+            uint64_t max_pg_piece = 0;
+            for (const auto& c : classes) {
+              for (int id : c.object_ids) {
+                const bool is_pg = size_t(id) < cur.wp.host_pageable.size() && cur.wp.host_pageable[size_t(id)] != 0;
+                if (is_pg) {
+                  streamed_pg_w += m.objects[size_t(id)].bytes;
+                  max_pg_piece = std::max(max_pg_piece, m.objects[size_t(id)].bytes);
+                } else if (!c.moves_off_other_phase) {
+                  non_other_pinned_w += m.objects[size_t(id)].bytes;
+                }
+              }
+            }
+            const uint64_t dev_spare =
+                (input.budgets.device_bytes > held_vram_of(cur.wr))
+                    ? (input.budgets.device_bytes - held_vram_of(cur.wr))
+                    : 0;
+            // Even if every byte of dev_spare were used to make weights resident, pinned peak can decrease by at
+            // most min(non_other_pinned_w, dev_spare) plus stage_ring_bytes (only if all pageable weights fit).
+            const uint64_t max_ring_save =
+                (streamed_pg_w <= dev_spare)
+                    ? cur.wr.stage_ring_bytes
+                    : (cur.wr.stage_ring_bytes > uint64_t(pull_ahead + 1) * max_pg_piece
+                           ? (cur.wr.stage_ring_bytes - uint64_t(pull_ahead + 1) * max_pg_piece)
+                           : 0);
+            const uint64_t max_weight_pinned_save = std::min(non_other_pinned_w, dev_spare) + max_ring_save;
+            if (cur.wr.host_peak_bytes > input.budgets.pinned_bytes + max_weight_pinned_save) {
+              last_fail_kind = ResidencyFailKind::pinned;
+              return cur;
+            }
+          }
+          if (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes) {
+            uint64_t non_other_w = 0;
+            for (const auto& c : classes) {
+              if (!c.moves_off_other_phase) {
+                non_other_w += c.bytes * uint64_t(c.object_ids.size());
+              }
+            }
+            const uint64_t dev_spare =
+                (input.budgets.device_bytes > held_vram_of(cur.wr))
+                    ? (input.budgets.device_bytes - held_vram_of(cur.wr))
+                    : 0;
+            const uint64_t max_ram_save = std::min(non_other_w, dev_spare) + cur.wr.stage_ring_bytes;
+            if (private_ram_of(cur.wr) > input.budgets.ram_bytes + max_ram_save) {
+              last_fail_kind = ResidencyFailKind::ram;
+              return cur;
+            }
+          }
 
           // Phase 1: Stall-Elimination Marginal-Gain Loop (weights and row_result holds compete on dt / dv).
           const size_t seed_walk_start = out.walks_evaluated;
@@ -1914,7 +1990,17 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
 
         std::vector<uint8_t> hold_none(m.objects.size(), 0);
         EvaluatedPlan cur = run_knapsack_seed(hold_none);
-        if (!row_gap_objs.empty() && (!cur.feasible || cur.timing.exposed_transfer_total_ms > kMsEps)) {
+        bool skip_seed_b = false;
+        if (!cur.feasible && cur.wr.valid) {
+          const uint64_t rr_pin = cur.wr.host_peak_by_kind[size_t(ObjectKind::row_result)];
+          if (input.budgets.pinned_bytes > 0 && cur.wr.host_peak_bytes > input.budgets.pinned_bytes + rr_pin) {
+            skip_seed_b = true;
+          }
+          if (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes + rr_pin) {
+            skip_seed_b = true;
+          }
+        }
+        if (!skip_seed_b && !row_gap_objs.empty() && (!cur.feasible || cur.timing.exposed_transfer_total_ms > kMsEps)) {
           // Seed B: start with all gap row_result objects held in shared stream_arena slots (capturing time-multiplexed
           // lifetime sharing across sequential hidden vectors), then pack remaining VRAM with weights.
           std::vector<uint8_t> hold_all(m.objects.size(), 0);
@@ -1929,6 +2015,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
           depth_best = std::move(cur);
           have_depth_best = true;
         } else {
+          last_fail_kind = classify_fail(cur.wr);
           std::ostringstream ss;
           ss << "pull_ahead=" << pull_ahead << " stage_ahead=" << stage_ahead << " infeasible: held_vram="
              << held_vram_of(cur.wr) << "/" << input.budgets.device_bytes
@@ -1949,7 +2036,10 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   }
 
   if (!have_global_best) {
-    return fail("solve_prefill_residency: no feasible plan fits the budgets (" + last_infeasible_reason + ")");
+    ResidencySolverResult failed =
+        fail("solve_prefill_residency: no feasible plan fits the budgets (" + last_infeasible_reason + ")");
+    failed.fail_kind = last_fail_kind;
+    return failed;
   }
 
   out.ok = true;
@@ -2073,6 +2163,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     sub.build_pinned_in_other_phase_mask = {};
     sub.build_decode_resident_mask = {};
     sub.build_fixed_host_pageable_mask = {};
+    sub.build_must_be_resident_mask = {};
     sub.budget_for_shape = {};
     sub.candidate_shapes.clear();
     sub.manifest = &m;
@@ -2100,6 +2191,11 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       sub.fixed_host_pageable = input.build_fixed_host_pageable_mask(m);
     } else {
       sub.fixed_host_pageable.clear();
+    }
+    if (input.build_must_be_resident_mask) {
+      sub.must_be_resident = input.build_must_be_resident_mask(m);
+    } else {
+      sub.must_be_resident.clear();
     }
 
     ResidencySolverResult r = solve_single_shape(sub);
@@ -2134,6 +2230,7 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       }
     } else {
       sum.feasible = false;
+      sum.fail_kind = r.fail_kind;
       sum.error = r.error;
       last_err = r.error;
     }
@@ -2141,10 +2238,22 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
   }
 
   best.walks_evaluated = total_walks;
-  best.evaluated_shapes = std::move(summaries);
   if (!best.ok) {
+    bool all_pinned = !summaries.empty();
+    bool all_ram = !summaries.empty();
+    bool all_vram = !summaries.empty();
+    for (const auto& s : summaries) {
+      if (s.fail_kind != ResidencyFailKind::pinned) all_pinned = false;
+      if (s.fail_kind != ResidencyFailKind::ram) all_ram = false;
+      if (s.fail_kind != ResidencyFailKind::vram) all_vram = false;
+    }
+    best.fail_kind = all_pinned ? ResidencyFailKind::pinned
+                     : all_ram  ? ResidencyFailKind::ram
+                     : all_vram ? ResidencyFailKind::vram
+                                : ResidencyFailKind::other;
     best.error = "solve_prefill_residency: no candidate shape fits budgets (" + last_err + ")";
   }
+  best.evaluated_shapes = std::move(summaries);
   return best;
 }
 

@@ -1610,6 +1610,7 @@ class Engine {
   std::optional<plan::HandPlan> hand_plan_;
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> decode_off_gpu_keys_;
+  std::unordered_set<uint64_t> session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported at load-time set_resource_plan (phase 2/3),
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;

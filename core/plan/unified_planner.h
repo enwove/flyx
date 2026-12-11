@@ -74,6 +74,8 @@ struct RuntimeStateSnapshot {
   uint64_t held_granule_bytes = 2ull << 20;
   bool host_tiers_fixed = false;
   std::unordered_set<uint64_t> fixed_host_pageable_keys;
+  // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
+  std::unordered_set<uint64_t> session_resident_keys;
   // Optional steady-state decode budgets for R_home so wide prefill solves R_home against the exact decode budget.
   std::optional<PrefillBudgets> home_budgets;
 };
