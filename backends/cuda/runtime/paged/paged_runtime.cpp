@@ -939,6 +939,25 @@ void PagedRuntime::mark_pool_contents_valid(int tid, size_t offset, size_t bytes
   pool_valid_contents_[tid] = PoolSlot{tid, offset, bytes};
 }
 
+void PagedRuntime::grow_stream_arena(size_t target_bytes, VmmStats* stats) {
+  const uintptr_t va_before = uintptr_t(table_.stream_arena_ptr());
+  const size_t mapped_before = table_.stream_arena_mapped_bytes();
+  table_.ensure_stream_arena(target_bytes, stats);
+  const uintptr_t va_after = uintptr_t(table_.stream_arena_ptr());
+  if (va_after == va_before || va_before == 0 || pool_valid_va_base_ != va_before) return;
+  // Growing past the VA reservation maps the same granules, in order, at a new VA: contents under the old mapped
+  // prefix are still there at their offsets. Rebase rather than drop them; a single-copy resident weight has no
+  // host copy left to reload from.
+  for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
+    if (it->second.offset + it->second.bytes > mapped_before) {
+      it = pool_valid_contents_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  pool_valid_va_base_ = va_after;
+}
+
 bool PagedRuntime::is_runtime_populated(int tid, size_t bytes) const {
   if (bytes == 0 || !is_resident_object(tid)) return false;
   const auto& rec = table_.get(tid);
@@ -2280,7 +2299,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       if (!next_shared_pool_enabled && plan->phase == 1u && needed_arena_bytes == 0 && prev_arena_mapped > 0) {
         table_.unmap_stream_arena_tail(0, &load_vmm_stats_);
       } else if (simulate_pools && arena_mapped_target > prev_arena_mapped) {
-        table_.ensure_stream_arena(arena_mapped_target, &load_vmm_stats_);
+        grow_stream_arena(arena_mapped_target, &load_vmm_stats_);
       } else if (simulate_pools && arena_mapped_target < prev_arena_mapped && !run_inplace_pool_ops) {
         table_.unmap_stream_arena_tail(arena_mapped_target, &load_vmm_stats_);
       }
@@ -2777,7 +2796,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         if (table_.stream_arena_mapped_bytes() > prev_arena_mapped) {
           table_.unmap_stream_arena_tail(prev_arena_mapped);
         } else if (table_.stream_arena_mapped_bytes() < prev_arena_mapped) {
-          table_.ensure_stream_arena(prev_arena_mapped, nullptr);
+          grow_stream_arena(prev_arena_mapped, nullptr);
         }
       } catch (...) {
       }

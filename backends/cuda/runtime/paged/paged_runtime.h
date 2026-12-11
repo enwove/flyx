@@ -213,6 +213,8 @@ class PagedRuntime {
   size_t active_host_lent_bytes() const noexcept;
   size_t active_pageable_lent_bytes() const noexcept;
   void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
+  // ObjectTable::ensure_stream_arena that keeps pool contents valid when growing moves the arena to a new VA.
+  void grow_stream_arena(size_t target_bytes, VmmStats* stats);
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
