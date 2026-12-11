@@ -2142,7 +2142,7 @@ void launch_dp4a_q8(int cfg, bool expert, const Tables& T, const ExpertMat& W, i
       // of another kind, this launcher's MACT instance, no whole-expert tasks)
       if constexpr (MACT) throw std::logic_error("moe dp4a: whole-expert tasks with an activation of its own");
       // (it finds an expert in W's planes: a call with a group table, paged expert groups', takes the dp4a tile, as
-      // moe.cu's grouped GEMMs ask)
+      // every GEMM of moe.cu with a table asks)
       if (gt) throw std::logic_error("moe dp4a: whole-expert tasks with an expert group table");
       launch_expert_q8<F, FUSE_ACT, IS_DOWN>(T, W, I_or_H, K, top_k, moe_situ_beta(mact), moe_situ_linear_beta(mact),
                                              out, ld_out, sc, max_tiles, L, act_bf16, exact_situ, W_up);
