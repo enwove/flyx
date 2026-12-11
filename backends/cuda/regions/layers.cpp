@@ -3367,6 +3367,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool dn_dp4a = can_grouped && moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
     const bool gu_nvfp4 = !gu_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L);
     const bool dn_nvfp4 = !dn_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
+    const bool gu_blocks = !gu_dp4a && !gu_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.gate_up, R, K, H, msc, L);
+    const bool dn_blocks = !dn_dp4a && !dn_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.down, R, K, I, msc, L);
     const bool use_grouped_dp4a = gu_dp4a && dn_dp4a;
     const bool use_grouped_nvfp4 = gu_nvfp4 && dn_nvfp4;
     if (use_grouped_dp4a) {
@@ -3492,6 +3494,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       // Mixed-dtype layers (e.g. GGML IQ2/IQ3 gate_up + NVFP4 MMA down in UD-IQ3_XXS) or non-NVFP4 prefill:
       // dispatch each projection via its single-launch grouped kernel whenever eligible (preserving compact CUDA
       // round graphs), falling back to the per-group loop only for projections without a grouped kernel.
+      int grouped_blocks = 0;
       if (gu_dp4a) {
         const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                             (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
@@ -3501,6 +3504,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       } else if (gu_nvfp4) {
         moe_bank_gate_up_grouped_nvfp4(moe_in, H, f.gate_up, gt_gu, rv.b.moe_idx, R, K, I, H, f.act, fused,
                                        fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
+      } else if (gu_blocks) {
+        grouped_blocks =
+            moe_bank_gate_up(moe_in, H, f.gate_up, rv.b.moe_idx, R, K, I, H, f.act, fused,
+                             fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr,
+                             BankRange{}, nullptr, nullptr, &gt_gu);
       } else {
         MoeStaged gu_staged = MoeStaged::none;
         for (const auto& g : f.paged_groups) {
@@ -3519,6 +3527,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       } else if (dn_nvfp4) {
         moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
                                     moe_sum_adds(f), msc, L, /*grouped=*/0);
+      } else if (dn_blocks) {
+        moe_bank_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, moe_sum_adds(f), msc,
+                      L, nullptr, gu_blocks ? grouped_blocks : 0, {BankRange{}, /*defer_reduce=*/false}, nullptr,
+                      /*q8_ready=*/false, &gt_dn);
       } else {
         MoeStaged dn_staged = MoeStaged::none;
         for (const auto& g : f.paged_groups) {
