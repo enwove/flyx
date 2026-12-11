@@ -431,6 +431,7 @@ struct PagedWeightsState {
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
   // identical decode CUDA graphs) when bouncing decode -> prefill -> identical decode across requests.
   bool has_decode_sig = false;
+  bool initial_high_zone_populated = false;
   std::vector<uint8_t*> last_decode_dense_bases;
   std::vector<std::vector<const uint8_t*>> last_decode_expert_bases;
   std::vector<std::vector<uint8_t>> last_decode_expert_resident;
@@ -2434,7 +2435,9 @@ void bind_paged_weights(flyx_bmodel* m) {
   //    phase=0 publish this populates the high zone ONCE outside request 0's timer; on warm phase=1 -> phase=0
   //    transitions every high-zone object is already valid so 0 bytes are copied and warm passes have 0 tail drain.
   size_t high_zone_copied_bytes = 0;
-  if (rt.plan_phase() == 0u && rt.has_shared_phase_pool() && tbl.stream_arena_ptr()) {
+  if (rt.plan_phase() == 0u && rt.has_shared_phase_pool() && tbl.stream_arena_ptr() &&
+      !st.initial_high_zone_populated) {
+    st.initial_high_zone_populated = true;
     const auto high_zone = rt.high_zone_decode_pool_weights();
     if (!high_zone.empty()) {
       struct HostRef {
@@ -3257,6 +3260,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   m->paged_any_pageable_decode = false;
   m->paged_weights->resident_populated.clear();
   m->paged_weights->has_decode_sig = false;
+  m->paged_weights->initial_high_zone_populated = false;
   m->paged_weights->last_decode_dense_bases.clear();
   m->paged_weights->last_decode_expert_bases.clear();
   m->paged_weights->last_decode_expert_resident.clear();

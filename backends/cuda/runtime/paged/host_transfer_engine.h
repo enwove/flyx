@@ -79,6 +79,14 @@ class HostTransferEngine {
   void parallel_memcpy(uint8_t* dst, const uint8_t* src, size_t bytes, bool dst_write_combined,
                        size_t max_stripes = 0);
 
+  struct CopySpan {
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    size_t bytes = 0;
+  };
+  // Synchronous work-stealing memcpy across a batch of independent (dst, src, bytes) spans with a single wakeup.
+  void parallel_memcpy_batch(const CopySpan* spans, size_t count, size_t max_stripes = 0);
+
   // --- Write-Combined H2D Buffers (CPU-write-only -> GPU DMA ONLY; NEVER pass to D2H!) ---
   // 1) Contiguous pass staging ring (owned here, driven by StepExecutor).
   uint8_t* allocate_pass_stage_ring(size_t bytes, double* out_alloc_ms = nullptr);
@@ -129,6 +137,9 @@ class HostTransferEngine {
     size_t bytes = 0;
     size_t n_stripes = 1;
     bool dst_write_combined = false;
+    const CopySpan* spans = nullptr;
+    size_t span_count = 0;
+    std::atomic<size_t> next_span{0};
     std::mutex mu;
     std::condition_variable done_cv;
     size_t remaining = 0;

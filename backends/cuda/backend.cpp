@@ -2627,13 +2627,15 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       std::fprintf(stderr,
                    "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
                    "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f | "
-                   "lay=%.1f ret=%zu/%.1f reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f] bind=%.2f trim=%.2f)\n",
+                   "lay=%.1f ret=%zu/%.1f reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f retier=%.1f swb=%.1f] "
+                   "bind=%.2f trim=%.2f)\n",
                    plan->phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
                    (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
                    (unsigned long long)acc_g, acc_ms, create_ms,
                    ld.layout_ms, ld.retire_count, ld.retire_d2h_ms,
                    ld.reloc_count, double(ld.reloc_bytes) / double(1ull << 20), ld.reloc_d2h_ms,
                    ld.stepc_count, double(ld.stepc_bytes) / double(1ull << 20), ld.stepc_h2d_ms,
+                   ld.retier_ms, ld.scratch_wb_ms,
                    ms(pub_t2, pub_t3), ms(pub_t3, pub_t4));
     }
     return 0;

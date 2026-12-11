@@ -157,6 +157,8 @@ class PagedRuntime {
     double retire_d2h_ms = 0.0;
     double reloc_d2h_ms = 0.0;
     double stepc_h2d_ms = 0.0;
+    double retier_ms = 0.0;
+    double scratch_wb_ms = 0.0;
     size_t retire_count = 0;
     size_t reloc_count = 0;
     size_t stepc_count = 0;
@@ -208,6 +210,9 @@ class PagedRuntime {
   void probe_vmm_cost();
   void ensure_transition_streams();
   void release_transition_resources() noexcept;
+  size_t active_host_lent_bytes() const noexcept;
+  size_t active_pageable_lent_bytes() const noexcept;
+  void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
