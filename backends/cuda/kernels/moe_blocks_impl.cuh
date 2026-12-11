@@ -251,8 +251,11 @@ __device__ __forceinline__ void moe_dp4a_tile(
   }
 }
 
-__device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt, int& e, const uint8_t*& W,
-                                                     const uint16_t*& D, const float*& RS) {
+// The pointers are the kernels' __restrict__ parameters, so the references carry the qualifier too.
+__device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt, int& e,
+                                                     const uint8_t* __restrict__& W,
+                                                     const uint16_t* __restrict__& D,
+                                                     const float* __restrict__& RS) {
   if (gt.group_base) {
     const int g = e / gt.group_experts;
     const uint8_t* gb = gt.group_base[g];

@@ -893,7 +893,7 @@ interfaces::ModuleNode Qwen35::build_model_tree(bool force_q8) const {
     uint64_t head_norm_bytes = 0;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].head.norm.w >= 0) {
       const auto* t = d.weights[d.blocks[head_].head.norm.w].t;
-      head_norm_bytes = align256(std::max(t ? t->nbytes : 0ull, view_numel(t) * sizeof(float)));
+      head_norm_bytes = align256(std::max<uint64_t>(t ? t->nbytes : 0, view_numel(t) * sizeof(float)));
     }
     const uint64_t embed_bytes = align256(pl.embed_bytes);
     const uint64_t head_bytes = align256(pl.head_bytes) + head_norm_bytes;
