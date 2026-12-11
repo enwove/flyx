@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <array>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace flyx::cuda::paged {
@@ -34,6 +36,16 @@ bool is_kv_or_state_kind(ObjectClass k) {
 bool is_weight_class(ObjectClass k) {
   return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
          k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
+}
+
+std::mutex& vmm_cost_cache_mu() {
+  static std::mutex mu;
+  return mu;
+}
+
+std::unordered_map<int, flyx_res_vmm_cost>& vmm_cost_cache() {
+  static std::unordered_map<int, flyx_res_vmm_cost> cache;
+  return cache;
 }
 
 }  // namespace
@@ -106,6 +118,15 @@ void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
 void PagedRuntime::probe_vmm_cost() {
   const size_t gran = dev_pool_.granule();
   const int dev = dev_pool_.device();
+  {
+    std::lock_guard<std::mutex> lock(vmm_cost_cache_mu());
+    const auto& cache = vmm_cost_cache();
+    auto it = cache.find(dev);
+    if (it != cache.end() && it->second.granule_bytes == gran) {
+      vmm_cost_ = it->second;
+      return;
+    }
+  }
   const auto& api = vmm::driver();
 
   uintptr_t va = 0;
@@ -140,6 +161,10 @@ void PagedRuntime::probe_vmm_cost() {
     vmm_cost_.map_ms_per_granule = std::max(median_of(map_samples), kMinPositiveMs);
     vmm_cost_.access_ms_per_granule = std::max(median_of(access_samples), kMinPositiveMs);
     vmm_cost_.unmap_ms_per_granule = std::max(median_of(unmap_samples), kMinPositiveMs);
+    {
+      std::lock_guard<std::mutex> lock(vmm_cost_cache_mu());
+      vmm_cost_cache()[dev] = vmm_cost_;
+    }
   } catch (...) {
     if (mapped && va) api.unmap(va, gran);
     if (handle) api.release(handle);
