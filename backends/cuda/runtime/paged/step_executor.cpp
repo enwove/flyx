@@ -458,7 +458,34 @@ void StepExecutor::submit_stage_copy(uint64_t seq, uint32_t ref_count, const uin
   task->dst_write_combined = true;
   task->time_origin = trace_pass_t0_;
   const size_t n_workers = transfer_engine_->worker_count();
-  task->n_stripes = (bytes >= HostTransferEngine::kParallelThreshold && n_workers > 1) ? n_workers : 1;
+  // DDR5 contention backoff (Design C):
+  //   - Startup / DMA-idle: full worker stripes for lowest latency.
+  //   - Active DMA + already buffered ahead (or active D2H write-back): throttle to 1 stripe so WC copy yields DDR5
+  //     headroom to PCIe H2D/D2H DMA instead of collapsing GPU DMA under 4-thread contention.
+  //   - Critical path during active H2D (nothing ready ahead): cap at 2 stripes (preserves full GPU PCIe bandwidth).
+  bool dma_active = (wb_inflight_bytes_ > 0);
+  if (!dma_active) {
+    for (uint8_t p : pull_pending_) {
+      if (p) {
+        dma_active = true;
+        break;
+      }
+    }
+  }
+  size_t ready_ahead = 0;
+  {
+    std::lock_guard<std::mutex> lock(stage_mu_);
+    ready_ahead = stage_done_.size();
+  }
+  size_t stripe_cap = n_workers;
+  if (dma_active) {
+    // Cap BOTH per-task stripes AND total active async DDR workers to 2 when PCIe DMA is active (or 1 when D2H
+    // write-back is simultaneously in flight and >= 2 staged tasks are already ready ahead), preventing 4-thread
+    // DDR5 contention from collapsing GPU PCIe bandwidth while preserving low per-task stage latency.
+    stripe_cap = (wb_inflight_bytes_ > 0 && ready_ahead >= 2) ? size_t(1) : std::min<size_t>(n_workers, size_t(2));
+  }
+  transfer_engine_->set_async_concurrency_limit(stripe_cap);
+  task->n_stripes = (bytes >= HostTransferEngine::kParallelThreshold && stripe_cap > 1) ? stripe_cap : 1;
   const int issuer_step = tracking_step_;
   const bool trace_on = trace_enabled_;
   task->on_complete = [this, seq, issuer_step, bytes, trace_on](int64_t t0_ns, int64_t end_ns, uint64_t dur_ns) {
@@ -660,6 +687,7 @@ void StepExecutor::ensure_ring(int pull_ahead) {
   }
   pull_pending_.assign(want, 0);
   wb_pending_.assign(want, 0);
+  wb_inflight_bytes_ = 0;
   pending_wb_.assign(want, {});
   pending_pull_clears_.assign(want, {});
   arena_release_log_.clear();
@@ -800,6 +828,7 @@ void StepExecutor::commit_pending_wb(size_t slot) {
     }
     table_.add_host_valid_range(wb.object, wb.offset, wb.bytes);
     table_.clear_dirty_range(wb.object, wb.offset, wb.bytes);
+    wb_inflight_bytes_ = wb_inflight_bytes_ >= wb.bytes ? (wb_inflight_bytes_ - wb.bytes) : 0;
   }
   pending_wb_[slot].clear();
   wb_pending_[slot] = false;
@@ -1475,6 +1504,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   commit_all_pull_clears();  // settle any between-pass direct pull clears before resetting slot state
   std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
+  wb_inflight_bytes_ = 0;
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
   if (compute_done_step_.size() < lists.steps.size()) {
@@ -1845,6 +1875,7 @@ void StepExecutor::end_step(size_t step_index) {
         trace_steps_[step_index].d2h_ops += step_d2h_ops;
       }
       if (!pending_wb_[cur].empty()) {
+        for (const auto& wb : pending_wb_[cur]) wb_inflight_bytes_ += wb.bytes;
         CK(cudaEventRecord(wb_done_[cur], copy_stream_));
         wb_pending_[cur] = 1;
       }
@@ -2185,6 +2216,7 @@ void StepExecutor::finish_pass() {
   if (trace_enabled_ && compute_stream_) CK(cudaEventRecord(trace_pass_end_ev_, compute_stream_));
   if (streams_ready_) CK(cudaStreamSynchronize(copy_stream_));
   if (compute_stream_) CK(cudaStreamSynchronize(compute_stream_));
+  transfer_engine_->set_async_concurrency_limit(0);
   if (trace_enabled_) {
     trace_finish_drain_ms_ =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td0).count();
@@ -2286,6 +2318,7 @@ void StepExecutor::finish_pass() {
 
   std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
+  wb_inflight_bytes_ = 0;
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
   arena_release_log_.clear();
@@ -2324,6 +2357,7 @@ void StepExecutor::finish_pass() {
 
 void StepExecutor::abort_pass() noexcept {
   if (state_ == PassState::Idle) return;
+  transfer_engine_->set_async_concurrency_limit(0);
   drain();
   try {
     commit_all_pull_clears();
@@ -2346,6 +2380,7 @@ void StepExecutor::abort_pass() noexcept {
   }
   std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
+  wb_inflight_bytes_ = 0;
   for (auto& pending : pending_wb_) pending.clear();
   for (auto& pending : pending_pull_clears_) pending.clear();
   arena_release_log_.clear();

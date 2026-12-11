@@ -70,15 +70,36 @@ void HostTransferEngine::run_stripe_copy(uint8_t* dst, const uint8_t* src, size_
   }
 }
 
+void HostTransferEngine::set_async_concurrency_limit(size_t limit) noexcept {
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    async_concurrency_limit_ = limit;
+  }
+  pool_cv_.notify_all();
+}
+
+size_t HostTransferEngine::async_concurrency_limit() const noexcept { return async_concurrency_limit_; }
+
 void HostTransferEngine::worker_loop() {
   for (;;) {
     WorkItem item;
+    bool counted_async = false;
     {
       std::unique_lock<std::mutex> lock(pool_mu_);
-      pool_cv_.wait(lock, [this] { return pool_stop_ || !work_queue_.empty(); });
+      pool_cv_.wait(lock, [this] {
+        if (pool_stop_) return true;
+        if (work_queue_.empty()) return false;
+        if (work_queue_.front().sync_task != nullptr) return true;
+        const size_t lim = async_concurrency_limit_ > 0 ? async_concurrency_limit_ : n_workers_;
+        return async_active_workers_ < lim;
+      });
       if (work_queue_.empty()) return;
       item = std::move(work_queue_.front());
       work_queue_.pop();
+      if (item.async_task) {
+        ++async_active_workers_;
+        counted_async = true;
+      }
     }
     if (item.async_task) {
       const auto& task = item.async_task;
@@ -111,6 +132,13 @@ void HostTransferEngine::worker_loop() {
         std::lock_guard<std::mutex> lk(st->mu);
         if (st->remaining > 0 && --st->remaining == 0) st->done_cv.notify_one();
       }
+    }
+    if (counted_async) {
+      {
+        std::lock_guard<std::mutex> lock(pool_mu_);
+        if (async_active_workers_ > 0) --async_active_workers_;
+      }
+      pool_cv_.notify_one();
     }
   }
 }
@@ -263,7 +291,17 @@ void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host
     }
     const size_t chunk = std::min(bytes - off, kWcRingChunkBytes);
     if (parallel) {
-      parallel_memcpy(wc_buf_[slot], host_src + off, chunk, /*dst_write_combined=*/true, max_stripes);
+      // DDR5 contention backoff (Design C): when other ring slots have active H2D DMA in flight, 1-thread WC copy
+      // saturates pipelined DDR5 without colliding with the PCIe root complex (4-thread contention drops GPU DMA).
+      bool dma_inflight = false;
+      for (int s = 0; s < kWcRingSlots; ++s) {
+        if (wc_pending_[s]) {
+          dma_inflight = true;
+          break;
+        }
+      }
+      const size_t eff_stripes = (max_stripes > 0) ? max_stripes : (dma_inflight ? size_t(1) : size_t(0));
+      parallel_memcpy(wc_buf_[slot], host_src + off, chunk, /*dst_write_combined=*/true, eff_stripes);
     } else {
       std::memcpy(wc_buf_[slot], host_src + off, chunk);
       if (use_write_combined_) wc_store_fence();

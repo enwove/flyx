@@ -67,6 +67,10 @@ class HostTransferEngine {
   void ensure_workers();
   void stop_workers() noexcept;
 
+  // Cap maximum concurrent async copy worker threads active on host DDR simultaneously (0 = uncapped = worker_count()).
+  // Prevents N separate 1-stripe tasks from waking all workers at once and collapsing concurrent PCIe DMA on DDR5.
+  void set_async_concurrency_limit(size_t limit) noexcept;
+  size_t async_concurrency_limit() const noexcept;
   // Submit an asynchronous striped copy to the worker pool (thread-safe).
   void submit_async_copy(std::shared_ptr<AsyncCopyTask> task);
 
@@ -154,6 +158,8 @@ class HostTransferEngine {
   std::condition_variable pool_cv_;
   std::vector<std::thread> workers_;
   std::queue<WorkItem> work_queue_;
+  size_t async_active_workers_ = 0;
+  size_t async_concurrency_limit_ = 0;  // 0 = uncapped (n_workers_)
   bool pool_running_ = false;
   bool pool_stop_ = false;
 

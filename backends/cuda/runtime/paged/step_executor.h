@@ -258,6 +258,7 @@ class StepExecutor {
   int pull_ahead_ = 1;
   std::vector<uint8_t> pull_pending_;
   std::vector<uint8_t> wb_pending_;
+  uint64_t wb_inflight_bytes_ = 0;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
   // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
