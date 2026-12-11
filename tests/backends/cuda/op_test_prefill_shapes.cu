@@ -25,10 +25,10 @@ std::vector<uint8_t> bytes_of(const T* p, size_t n) {
 // into float32 rows and into the output projection's 8-bit rows.  Passes of 17..33 rows after 1007..1009 tokens
 // (the bias table's extent 1024 reached by the pass's own rows: a pass's last warp holds rows past its end, which
 // take no relative bias and read no uninitialized register, under compute-sanitizer too) also run against the
-// kernel without attn_full_tiles (both on the one-head kernel, which the option changes), whose bits they must give:
-// the one-head kernel with full tiles, and the pass's other blocks, a KV head's three query heads in one (the
-// grouped kernel, attn_gqa_block=1, with 32 rows of each head; attn_gqa_block=2, with 64), whose last
-// warp holds such rows too.
+// kernel without attn_full_tiles (a head a block, attn_gqa_block=0: k_rel_flash_prefill), whose bits they must give:
+// a head a block with full tiles (k_rel_flash_prefill_hd128_fast), and the pass's other blocks, a KV head's three
+// query heads in one (the grouped kernel, attn_gqa_block=1, with 32 rows of each head; attn_gqa_block=2, with 64),
+// whose last warp holds such rows too.
 void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
   constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
   for (const int window : {1024, 0}) {
@@ -81,8 +81,9 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
                                 (rel_flash_heads(tuned, nh, nkv, hd, true, dr, extent, window, rows) ? " (a block a head)" : "");
         check("rel_flash_heads, float32 rows, " + tag, run(tuned, false) == run(-1, false));
         check("rel_flash_heads, 8-bit rows, " + tag, run(tuned, true) == run(-1, true));
-        // attn_full_tiles only changes k_rel_flash_prefill: without attn_gqa_block both arms run that kernel (with it, and
-        // no table rule, 24:8 x 128 takes the grouped one whatever the toggle says)
+        // attn_full_tiles only changes a head a block, here by attn_gqa_block=0: k_rel_flash_prefill_hd128_fast with
+        // full tiles, k_rel_flash_prefill without them, the same bits (at attn_gqa_block's default, and no table rule,
+        // 24:8 x 128 takes the grouped one whatever the toggle says)
         if (rows <= 33 && ctx >= 1007 && ctx <= 1009) {
           const auto none = run(-1, false, false, 0), none8 = run(-1, true, false, 0);
           check("rel_flash_heads, full tiles against none, " + tag, run(-1, false, true, 0) == none);
