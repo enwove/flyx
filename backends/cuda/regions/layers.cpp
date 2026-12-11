@@ -240,7 +240,8 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 // several sequences' together) whose fused layers' kernels take them: the boundaries, the norms, the attention's
 // kernels and the producers in 8 bits run a row a block for any number of rows, and the GEMMs on rows in 8 bits
 // take them a part a launch (round_parts).  What a round of 16 rows or fewer has beside that stays at 16 rows: the
-// skinny GEMMs' three bf16 parts, the side stream's own rows, the expert guess.
+// skinny GEMMs' three bf16 parts, the rows staged once for a projection and its companion outside a group, the side
+// stream's projections, the expert guess.
 static bool wide_round_rows(const Pass& ps, int R) {
   return ps.round && R > FLYX_MAX_ROWS && R <= FLYX_MAX_WIDE_ROWS && ps.v.L.round_rows && ps.v.L.scratch;
 }
