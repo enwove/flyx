@@ -2272,6 +2272,15 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
         paged::ensure_direct_kv_mapped(s->m, s, s->st);
       } else if (s->m->paged->plan_phase() == 1u) {
         paged::sync_paged_kv_pointers(s->m, s, /*materialize_draft=*/true, p->width + 1);
+        if (s->position == 0 && s->pending.empty()) {
+          for (const ShortConvBuf& sc : s->sconv) {
+            if (!sc.paged || sc.paged_obj_id < 0 || !sc.win) continue;
+            const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+            if (win_bytes > 0 && s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, 0, win_bytes)) {
+              CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
+            }
+          }
+        }
       }
     }
     if (s->m->offload) {

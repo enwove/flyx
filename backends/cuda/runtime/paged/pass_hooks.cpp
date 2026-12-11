@@ -252,14 +252,33 @@ uint8_t* PagedPassScope::begin_step(int kind, int visit, int slice, size_t min_w
       // A recurrent_state range the walk allocated (no host copy precedes it) starts as the zero state
       // the old arena allocation was memset to: the first ShortConv rows read that history. Zeroing is
       // this step's binding, on the compute stream ahead of the step's kernels.
-      if (st_)
+      // Resident recurrent_state objects (kept in dev_pool_ across phases, so omitted from steps[].allocate)
+      // carry the prior session's tail across sequential sessions on the same engine; zero them at position 0
+      // on the first slice so every fresh session starts from a clean zero history.
+      if (st_) {
+        std::vector<int> zeroed_recurrent;
         for (const StepPiece& piece : steps[step_idx].allocate) {
           const ObjectRecord& rec = m_->paged->objects().get(piece.object);
           if (rec.kind == ObjectClass::recurrent_state && piece.bytes > 0) {
             uint8_t* dst = m_->paged->objects().current_device_ptr(piece.object, piece.offset, piece.bytes);
             CK(cudaMemsetAsync(dst, 0, piece.bytes, st_));
+            zeroed_recurrent.push_back(piece.object);
           }
         }
+        if (seq_ && seq_->position == 0 && kind == FLYX_RES_STEP_LAYER && visit >= 0 && slice == 0) {
+          for (const ShortConvBuf& sc : seq_->sconv) {
+            if (!sc.paged || sc.paged_visit != visit || sc.paged_obj_id < 0 || !sc.win) continue;
+            if (std::find(zeroed_recurrent.begin(), zeroed_recurrent.end(), sc.paged_obj_id) !=
+                zeroed_recurrent.end())
+              continue;
+            const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+            if (win_bytes > 0 &&
+                m_->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, 0, win_bytes)) {
+              CK(cudaMemsetAsync(sc.win, 0, win_bytes, st_));
+            }
+          }
+        }
+      }
       if (m_->paged->executor().trace_enabled()) {
         m_->paged->executor().add_trace_rebind_ms(
             step_idx, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count());

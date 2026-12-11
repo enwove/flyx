@@ -88,7 +88,10 @@ inline std::array<CUmemAccessDesc, 2> permissions(int device) {
 
 inline void access(uintptr_t at, size_t bytes, int device, bool cpu = false) {
   const auto mode = permissions(device);
-  check(driver().access(at, bytes, mode.data(), cpu ? mode.size() : 1), "setting access for a contiguous range");
+  const std::string what =
+      std::string(cpu ? "setting host+device access for " : "setting device access for ") +
+      std::to_string(bytes) + " B";
+  check(driver().access(at, bytes, mode.data(), cpu ? mode.size() : 1), what.c_str());
 }
 
 inline uintptr_t reserve(size_t bytes) {
