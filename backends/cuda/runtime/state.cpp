@@ -3547,6 +3547,18 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     s->paged_strata_nkv = paged_nkv_most;
     s->paged_strata_hd = paged_hd_most;
     s->paged_strata_g_hd = paged_g_hd_most;
+    if (s->dry && s->cap >= 65536) {
+      // Account for lazy paged strata scratch in dry-run seq_size so R_home and prefill_budgets leave exact VRAM
+      // headroom for ensure_paged_strata_scratch (151 MiB @ 384K up to 402 MiB @ 1M).
+      StrataScratch dry_st{};
+      dry_st.how.denom = m->opt.kernels.strata_denom >= 0 ? m->opt.kernels.strata_denom
+                                                          : kv_storage::strata_default_denom(2);
+      dry_st.how.least = m->opt.kernels.strata_least;
+      dry_st.how.recent = m->opt.kernels.strata_recent;
+      dry_st.how.most = m->opt.kernels.strata_most;
+      const int dry_rows = std::clamp(std::max(m->round_rows, 1), 1, FLYX_MAX_ROWS);
+      strata_scratch(m, s, dry_st, dry_rows, paged_nh_most, paged_nkv_most, paged_hd_most, paged_g_hd_most);
+    }
   }
   if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows
     StrataScratch& st = s->strata;

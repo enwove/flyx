@@ -72,6 +72,13 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
 // on stream `st` when a prefill pass finishes.
 void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
 
+// On-demand pageable cold-expert staging for decode rounds (768K-1M+ contexts where cold experts overflow pinned
+// RAM into PageablePool): reads routed expert IDs from `moe_idx_dev`, stages any hit pageable expert groups into
+// a small VRAM scratch buffer via the parallel copy ring, and patches `dev_bases` so the exact same grouped GPU
+// MoE kernels execute bit-identically (Gate 4). No-op when no hit expert is pageable.
+void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const int* moe_idx_dev, int n_pairs,
+                                   cudaStream_t st);
+
 // Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
 // whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);

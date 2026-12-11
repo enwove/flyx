@@ -1077,6 +1077,7 @@ struct flyx_bmodel : ModelAllocations {
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
   std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
+  bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)

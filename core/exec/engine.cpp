@@ -7068,14 +7068,16 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
   const uint64_t p7_fence =
       new_planner_.initialized ? deferred_return_fence_bytes_.load(std::memory_order_acquire) : 0;
   const uint64_t fence = std::max(borrow_fence, p7_fence);
+  const uint64_t session_dev_bill =
+      (unified_manifest_ready_ && plan.size.unpaged_device > 0) ? plan.size.unpaged_device : plan.size.device;
   if (fence > 0) {
     const uint64_t avail = ledger_.available();
-    if (plan.size.device > avail - std::min(fence, avail)) {
+    if (session_dev_bill > avail - std::min(fence, avail)) {
       if (err) *err = "not enough GPU memory for another session: return space fenced for a due borrow return";
       return false;
     }
   }
-  Lease device = ledger_.reserve("session", owner, plan.size.device, err);
+  Lease device = ledger_.reserve("session", owner, session_dev_bill, err);
   if (!device) {
     *err = "not enough GPU memory for another session: " + *err;
     return false;
@@ -9902,6 +9904,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   const bool unified_manifest_load =
       !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) && flyx_backend_has_exact_load(api_) &&
       model_ && model_->model_tree() != nullptr;
+  bool unified_kv_offloads_global = false;
   ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
   if (unified_manifest_load && cold_opt_res.forced_path == interfaces::ColdExpertPath::gpu_and_cpu) {
     // On the unified paged manifest path, PagedRuntime lazily owns HybridPool per object according to
@@ -10533,6 +10536,23 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                    : std::min(256, std::max(1, cap_rows_pre)));
     constexpr uint64_t kPreOpenReturnFence = uint64_t{1} << 20;
 
+    // On the unified manifest path (M3 3-tier single-copy pools), global KV caches are managed by PagedRuntime across
+    // VRAM / Pinned / Pageable (and Strata 2-bit indexing) right after phase=2 takes over. When raw global KV at
+    // target_ctx exceeds 1/3 of free VRAM (256K-1M), keep legacy pre-open's temporary weight placement from reserving
+    // 8-16 GiB of unused legacy device KV so open_layout packs weights onto GPU (avoiding 14+ GiB legacy pinned RAM)
+    // and succeeds on try 1.
+    uint64_t raw_global_kv_bytes = 0;
+    for (const auto& lm : last_layer_meta) {
+      if (lm.has_kv && lm.kv_window == 0 && lm.kv_bytes_per_pos > 0) {
+        raw_global_kv_bytes = new_planner_sat_add(
+            raw_global_kv_bytes,
+            new_planner_sat_mul(uint64_t(target_ctx), new_planner_sat_mul(lm.kv_bytes_per_pos, eff_sessions)));
+      }
+    }
+    unified_kv_offloads_global =
+        unified_manifest_load && opt_.kv_gpu < 0 && has_device_budget && init_live && init_live->free_vram_known &&
+        raw_global_kv_bytes > (init_live->free_vram / 3u);
+
     // The device bytes a load of this estimate takes before its first request: weights, sessions, the pass width's
     // workspace and the return fence.
     auto estimate_vram_need = [&](const flyx_load_estimate& est) -> uint64_t {
@@ -10555,6 +10575,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (est.session_bytes) {
         for (const auto& lm : last_layer_meta) {
           if (!lm.has_kv || lm.kv_bytes_per_pos == 0) continue;
+          if (unified_kv_offloads_global && lm.kv_window == 0) continue;
           const uint64_t positions =
               lm.kv_window > 0 ? std::min<uint64_t>(uint64_t(target_ctx), uint64_t(lm.kv_window) + uint64_t(pre_base_rows))
                                : uint64_t(target_ctx);
@@ -10847,7 +10868,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
               use_chooser_per_layer_experts && l < int(last_decode_residency.size())
                   ? last_decode_residency[size_t(l)].resident_experts
                   : std::min(last_layer_meta[size_t(l)].n_experts, r0_gpu_experts);
-          cand_lr[size_t(l)].kv_device_positions = target_ctx;
+          cand_lr[size_t(l)].kv_device_positions =
+              (unified_kv_offloads_global && last_layer_meta[size_t(l)].kv_window == 0) ? 0 : target_ctx;
         }
         bool split_fits = verify_split_fits(r0_gpu_layers, r0_gpu_experts, cand_lr);
         if (!split_fits && use_chooser_per_layer_experts && last_decode_report.ok) {
@@ -11004,11 +11026,13 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                 ? 0
                 : (last_layer_meta[size_t(l)].kv_window > 0
                        ? target_ctx
-                       : (opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu)
-                                           : (have_r0_l
-                                                  ? std::clamp(last_decode_residency[size_t(l)].kv_device_positions, 0,
-                                                               target_ctx)
-                                                  : target_ctx)));
+                       : (unified_kv_offloads_global
+                              ? 0
+                              : (opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu)
+                                                  : (have_r0_l
+                                                         ? std::clamp(last_decode_residency[size_t(l)].kv_device_positions, 0,
+                                                                      target_ctx)
+                                                         : target_ctx))));
         r0_layers[size_t(l)].kv_device_positions = kv_pos;
         if (last_layer_meta[size_t(l)].has_kv && have_r0_l && opt_.kv_gpu < 0) {
           r0_kv_dev_pos.push_back(kv_pos);
@@ -11569,10 +11593,30 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       opened_layout.n_copy_host = int32_t(winner.copy_host_per_cache.size());
       opened_layout.copy_host_per_cache = winner.copy_host_per_cache.data();
     }
+    if (unified_kv_offloads_global) {
+      // Reserve paged resource VAs (phase=3, zero physical bytes) BEFORE seq_size so seq_size observes
+      // s.allow_paged_kv == true and reports exact unpaged session device/pinned bytes instead of 8-16 GiB
+      // legacy double-counted KV at 384K-1M contexts.
+      (void)reserve_load_resource_vas(nullptr, winner.max_ctx);
+      // Keep opened_layout un-tiered so build_seq binds 100% of KV & Strata drafts through PagedRuntime
+      // (zero legacy host-tiered KV allocations or pinned_short).
+      opened_layout.device_positions = INT32_MAX;
+      opened_layout.n_device_positions = 0;
+      opened_layout.device_positions_per_cache = nullptr;
+      opened_layout.copy_host = 0;
+      opened_layout.n_copy_host = 0;
+      opened_layout.copy_host_per_cache = nullptr;
+    }
     flyx_seq_size real_seq{};
     if (!api_->seq_size || api_->seq_size(bm_, &opened_layout, &real_seq) != 0) {
       const char* le = api_->last_error ? api_->last_error() : nullptr;
       return fail_obs((le && *le) ? std::string(le) : "seq_size failed after open");
+    }
+    if (unified_kv_offloads_global) {
+      if (real_seq.unpaged_device > 0) real_seq.device = real_seq.unpaged_device;
+      real_seq.device_positions = winner.device_positions;
+      real_seq.copies = winner.hosted_copies;
+      real_seq.strata_from = winner.kv_full_precision_rows;
     }
     if (real_seq.device_positions == INT32_MAX && winner.max_ctx > 0) {
       real_seq.device_positions = winner.max_ctx;
@@ -11905,6 +11949,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     loaded_layout.n_copy_host = int32_t(pending_kv_copy_host.size());
     loaded_layout.copy_host_per_cache = pending_kv_copy_host.data();
   }
+  if (unified_kv_offloads_global) {
+    pending_kv_dev_pos.clear();
+    pending_kv_copy_host.clear();
+    loaded_layout.device_positions = INT32_MAX;
+    loaded_layout.n_device_positions = 0;
+    loaded_layout.device_positions_per_cache = nullptr;
+    loaded_layout.copy_host = 0;
+    loaded_layout.n_copy_host = 0;
+    loaded_layout.copy_host_per_cache = nullptr;
+  }
   flyx_seq_size real_loaded_size{};
   int size_rc = api_->seq_size(bm_, &loaded_layout, &real_loaded_size);
   // The post-open quote used an unbounded device boundary for each fully
@@ -11924,6 +11978,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     emit_trace_refusal(r);
     if (err) *err = r;
     return false;
+  }
+  if (unified_kv_offloads_global) {
+    if (real_loaded_size.unpaged_device > 0) real_loaded_size.device = real_loaded_size.unpaged_device;
+    real_loaded_size.device_positions = out.winner.device_positions;
+    real_loaded_size.copies = out.winner.hosted_copies;
+    real_loaded_size.strata_from = out.winner.kv_full_precision_rows;
   }
   flyx_memory_info post_lower_mi{};
   bool have_post_lower_mi = false;
@@ -14064,11 +14124,12 @@ bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
                                    flyx_bmodel* bm, plan::WalkPlan* wp, std::string* err);
 }  // namespace
 
-bool Engine::reserve_load_resource_vas(std::string* err) {
+bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override) {
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   if (bm_ == resource_plan_bm_ && active_resource_phase_ >= 0) return true;
 
-  const int max_prefill = std::min(std::max(opt_.max_ctx, 1), backend_max_prefill_rows());
+  const int eff_ctx = ctx_override > 0 ? ctx_override : opt_.max_ctx;
+  const int max_prefill = std::min(std::max(eff_ctx, 1), backend_max_prefill_rows());
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
   const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   const bool kv_draft = (opt_.kv_method != "exact" && !opt_.draft_trees);
@@ -14079,7 +14140,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
   primary_req.rows = max_prefill;
   primary_req.pass_rows = max_prefill;
   primary_req.sub_rows = 0;
-  primary_req.context = std::max<int64_t>(opt_.max_ctx, max_prefill);
+  primary_req.context = std::max<int64_t>(eff_ctx, max_prefill);
   primary_req.speculation = spec;
   primary_req.kv_fp8 = kv_fp8;
   primary_req.kv_draft = kv_draft;
@@ -14453,14 +14514,25 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   session_resident_keys_.clear();
   if (!hand_plan_) {
     // Session KV caches and recurrent states that reside on GPU (not offloaded to host RAM) never occupy host pinned
-    // memory; marking them resident here keeps load phase=2's pinned-budget check accurate at 256K-512K contexts.
+    // memory; when total kv_exact exceeds 25% of VRAM (384K-1M), keep kv_exact non-resident + host_pageable=1 at
+    // load phase=2 (0 VRAM and 0 pinned bytes during weight migration) and let UnifiedPlanner place KV per visit.
+    uint64_t total_kv_exact_bytes = 0;
+    for (const auto& o : manifest.objects) {
+      if (o.kind == interfaces::ObjectKind::kv_exact) total_kv_exact_bytes += o.bytes;
+    }
+    const bool kv_fits_vram_comfortably =
+        (device_.mem_total == 0) || (total_kv_exact_bytes <= device_.mem_total / 4u);
     const bool kv_on_device =
-        (budget_.layout.max_ctx > 0) ? (budget_.layout.device_positions >= budget_.layout.max_ctx)
-                                     : (opt_.kv_gpu < 0);
+        kv_fits_vram_comfortably &&
+        ((budget_.layout.max_ctx > 0) ? (budget_.layout.device_positions >= budget_.layout.max_ctx)
+                                      : (opt_.kv_gpu < 0));
+    load_wp.host_pageable.assign(manifest.objects.size(), 0);
     for (const auto& o : manifest.objects) {
       if (o.kind == interfaces::ObjectKind::recurrent_state ||
           (kv_on_device && o.kind == interfaces::ObjectKind::kv_exact)) {
         load_wp.keep[size_t(o.id)] = plan::Keep::resident;
+      } else if (!kv_on_device && o.kind == interfaces::ObjectKind::kv_exact) {
+        load_wp.host_pageable[size_t(o.id)] = 1;
       }
     }
     // M0: On the automatic unified GPU path, keep always-resident non-expert weights (head_weights, drafter_weights,
@@ -14608,7 +14680,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         auto eval_spill = [&](size_t keep_pinned_count, uint64_t cap, plan::WalkPlan* wp_out,
                               plan::WalkResult* wr_out) -> bool {
           plan::WalkPlan trial = load_wp;
-          trial.host_pageable.assign(manifest.objects.size(), 0);
+          if (trial.host_pageable.size() != manifest.objects.size()) trial.host_pageable.assign(manifest.objects.size(), 0);
+          for (size_t i = 0; i < keep_pinned_count && i < spillable.size(); ++i) {
+            trial.host_pageable[size_t(spillable[i])] = 0;
+          }
           for (size_t i = keep_pinned_count; i < spillable.size(); ++i) {
             trial.host_pageable[size_t(spillable[i])] = 1;
           }
@@ -14668,7 +14743,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           all_weights.insert(all_weights.end(), spillable.begin(), spillable.end());
           auto eval_all = [&](size_t keep_cnt, uint64_t cap, plan::WalkPlan* wp_out, plan::WalkResult* wr_out) -> bool {
             plan::WalkPlan trial = load_wp;
-            trial.host_pageable.assign(manifest.objects.size(), 0);
+            if (trial.host_pageable.size() != manifest.objects.size()) trial.host_pageable.assign(manifest.objects.size(), 0);
+            for (size_t i = 0; i < keep_cnt && i < all_weights.size(); ++i) {
+              trial.host_pageable[size_t(all_weights[i])] = 0;
+            }
             for (size_t i = keep_cnt; i < all_weights.size(); ++i) {
               trial.host_pageable[size_t(all_weights[i])] = 1;
             }
@@ -14761,7 +14839,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   {
     std::unordered_set<uint64_t> load_pageable_keys;
     for (const auto& o : manifest.objects) {
-      if (size_t(o.id) < load_wp.host_pageable.size() && load_wp.host_pageable[size_t(o.id)] != 0) {
+      if (is_weight_kind(o.kind) && size_t(o.id) < load_wp.host_pageable.size() &&
+          load_wp.host_pageable[size_t(o.id)] != 0) {
         load_pageable_keys.insert(o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part));
       }
     }
@@ -14802,9 +14881,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.work = load_dec_work;
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.model_name = model_file().arch();
-    // At load time (before any prompt arrives), active_ctx = 1 while max_ctx = opt_.max_ctx:
-    // stays Exact with 0-byte kv_draft unless --kv-method strata or global KV overflows VRAM.
-    load_r_home = unified_planner_.solve_steady_layout(hreq, /*post_ctx=*/1);
+    // Solve load-time R_home for the expected post-prefill steady context (aligned with default 16K prefill load,
+    // or 1 on tiny contexts) so 384K-1M loads immediately seed Strata/3-tier decode without mapping 6-16 GiB of
+    // temporary Exact KV in VRAM or re-tiering weights on the first request.
+    const int64_t load_home_ctx =
+        (opt_.max_ctx >= 65536) ? std::min<int64_t>(opt_.max_ctx, 16384) : 1;
+    load_r_home = unified_planner_.solve_steady_layout(hreq, /*post_ctx=*/load_home_ctx);
     if (load_r_home.ok) {
       if (default_resource_layers_.empty() && !load_r_home.layers.empty()) {
         default_resource_layers_.reserve(load_r_home.layers.size());
@@ -15522,10 +15604,13 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     flyx_seq_size sz{};
     if (api_->seq_size(bm_, &sl, &sz) == 0) {
       in.pending_unpaged_session_device_bytes = sz.unpaged_device;
-      // On Windows WDDM, exact 256B-packed resident pools map right up to kPiecesFloor + sz.unpaged_device,
-      // leaving little buffer for WDDM DWM fluctuations and VMM page-table metadata before seq_new() allocates.
-      if (in.gpu_memory_paged && opt_.vram_reserve < 0 && sz.unpaged_device > 0) {
-        in.pending_unpaged_session_device_bytes += (192ull << 20);
+      // On WDDM / paged GPU memory (where the backend enforces a live reserve_floor or gpu_memory_paged),
+      // exact 256B-packed resident pools map right up to reserve_floor + sz.unpaged_device; before the first
+      // session and prefill pass run, keep 256 MiB headroom for WDDM VMM page-table metadata, DWM fluctuations,
+      // lazy CUDA/cuBLASLt allocations, prefill carried workspace, and on-demand pageable decode staging.
+      if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0 &&
+          sz.unpaged_device > 0) {
+        in.pending_unpaged_session_device_bytes += (512ull << 20);
       }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }
@@ -15554,6 +15639,12 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     const auto quote_fn = api_->prefill_carried_workspace ? api_->prefill_carried_workspace : api_->prefill_workspace;
     if (quote_fn(bm_, &prog, &ws_bytes, &carried_per_row) == 0) {
       in.pending_prefill_carried_device_bytes = ws_bytes;
+    }
+    // Under WDDM / paged GPU memory, phase=0 VMM remapping and desktop compositor fluctuations can consume
+    // 16-64 MiB of physical VRAM between prefill_budgets() and prefill_workspace allocation; reserve 128 MiB
+    // headroom so exact-packed prefill plans never trip the reserve_floor on a 2 MiB workspace grow.
+    if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0) {
+      in.pending_prefill_carried_device_bytes += (128ull << 20);
     }
   }
 

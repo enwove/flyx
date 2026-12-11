@@ -119,6 +119,9 @@ class PagedRuntime {
   bool is_pool_resident_object(int tid) const;
   bool is_pool_contents_valid(int tid, size_t bytes) const;
   void mark_pool_contents_valid(int tid, size_t offset, size_t bytes);
+  bool is_runtime_populated(int tid, size_t bytes) const;
+  void mark_runtime_populated(int tid, size_t bytes);
+  void clear_runtime_populated(int tid);
   std::vector<PoolSlot> high_zone_decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
   size_t shared_pool_prefill_end_bytes() const { return prefill_pool_end_bytes_; }
@@ -183,6 +186,7 @@ class PagedRuntime {
   // other plan mutation. ensure grows an object's held range to `bytes` (zeroing it on first acquire
   // when `zero`); returns the held end.
   size_t ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero);
+  size_t ensure_direct_span(int tid, size_t offset, size_t bytes, cudaStream_t stream, bool zero);
   void release_direct_kv_holds();
   bool has_direct_kv_holds() const { return !direct_holds_.empty(); }
   const flyx_seq* direct_seq() const { return direct_seq_; }
@@ -238,8 +242,10 @@ class PagedRuntime {
   size_t prefill_pool_end_bytes_ = 0;                       // high-water end of [0, prefill_pool_end) touched by prefill
   uintptr_t pool_valid_va_base_ = 0;
   std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
+  std::unordered_map<int, size_t> runtime_populated_;       // fixed-VA objects populated in VRAM by load_plan / single-copy move
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
-  std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly
+  std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly at offset 0
+  std::map<std::pair<int, size_t>, size_t> direct_span_held_end_;  // (object id, base offset) -> mapped end held directly
   const flyx_seq* direct_seq_ = nullptr;                // sequence the direct holds were mapped for
   uint64_t peak_bytes_ = 0;
   size_t simulated_peak_dev_bytes_ = 0;

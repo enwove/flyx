@@ -115,7 +115,10 @@ extern "C" {
 /* ABI 109: flyx_resource_plan::out_object_bytes lets the backend report exact backend-packed weight sizes (e.g. GGML
  * K-quant / IQ block repacking or blocks=bf16) during load-time phase 2/3 set_resource_plan without violating
  * model/backend layering. */
-#define FLYX_BACKEND_ABI_VERSION 109u
+/* ABI 110: unified 3-tier single-copy host tier & ownership policy: replaces flyx_res_object::host_pageable with
+ * explicit flyx_res_host_tier (unspecified=-1, none=0, pinned=1, pageable=2) and release_source_on_move (1=single_copy,
+ * 0=keep_host), and adds flyx_resource_plan::host_pageable_peak_bytes. */
+#define FLYX_BACKEND_ABI_VERSION 110u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2146,6 +2149,13 @@ typedef enum {
   FLYX_RES_COMPUTE_CPU = 2
 } flyx_res_compute_target;
 
+typedef enum {
+  FLYX_RES_HOST_UNSPECIFIED = -1, /* plan states no host tier change (keep existing tier) */
+  FLYX_RES_HOST_NONE = 0,         /* single-copy VRAM-only resident (0 bytes in host RAM) */
+  FLYX_RES_HOST_PINNED = 1,       /* PagePool(host=true): direct PCIe H2D/D2H & GPU host_read */
+  FLYX_RES_HOST_PAGEABLE = 2      /* PageablePool: OS-backed RAM staged via pinned ring / pageable decode gather */
+} flyx_res_host_tier;
+
 /* Sentinel for flyx_res_piece::arena_offset when a piece does not live in the streaming arena (e.g. Keep::lent,
  * stage, or release_host). */
 #define FLYX_RES_NO_ARENA_OFFSET (~(uint64_t)0)
@@ -2163,12 +2173,13 @@ typedef struct {
   uint64_t bytes;        /* logical bytes for this request */
   uint64_t max_bytes;    /* max VA span reserved once across planner shapes */
   const char* name;
-  int32_t host_pageable; /* ABI 102: -1 = unspecified by plan (keep existing tier; host_read implies pinned),
-                          * 0 = pinned host copy, 1 = pageable host copy staged into the pinned ring before pulls */
+  int32_t host_tier;     /* ABI 110: flyx_res_host_tier (-1 = unspecified, 0 = none, 1 = pinned, 2 = pageable) */
   uint32_t expert_first; /* ABI 103: expert_group first routed expert id in this object (0 otherwise) */
   uint32_t expert_count; /* ABI 103: expert_group routed expert count in this object (0 otherwise) */
   int32_t keep;          /* ABI 104: flyx_res_keep (resident, streamed, lent, host_read) */
   int32_t compute_target; /* ABI 108: flyx_res_compute_target (gpu, gpu_host_read, cpu) */
+  uint8_t release_source_on_move; /* ABI 110: 1 = single_copy (release host on GPU move; D2H-save on evict), 0 = keep_host */
+  uint8_t pad_abi110[3];
 } flyx_res_object;
 
 typedef struct {
@@ -2238,6 +2249,7 @@ typedef struct {
   uint32_t* out_active_classes_mask;  /* ABI 103: optional; if non-NULL, backend writes its active ObjectClass bitmask */
   uint64_t host_peak_bytes;           /* ABI 105: walk's pinned host pool peak (KV/row write-backs + pageable stage ring) */
   uint64_t* out_object_bytes;         /* ABI 109: optional; if non-NULL on phase 2/3, backend writes actual packed bytes per object (length n_objects) */
+  uint64_t host_pageable_peak_bytes;  /* ABI 110: walk's simultaneous pageable host pool peak (weights + pageable KV) */
 } flyx_resource_plan;
 
 typedef struct flyx_backend_api {

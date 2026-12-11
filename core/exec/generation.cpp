@@ -1610,7 +1610,9 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
       // Bucket-crossing replans are drained cleanly in Generation::round() when in_flight_ == 0.
       const int64_t dec_pos =
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
-      const plan::WorkBatch dec_work = e_->make_unified_work_batch(1 + std::max(0, round.width), dec_pos, true);
+      // Always query R_home with canonical decode rows=1 so speculative width changes (DSpark 1..7, lookup 3..15)
+      // hit home_cache_ + PlanAllocator already_active in microseconds with zero weight moves or Gate 4 drift.
+      const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, dec_pos, true);
       const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
       if (!prep.ok) {
         if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);

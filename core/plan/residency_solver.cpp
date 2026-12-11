@@ -254,6 +254,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   wp.pull_ahead = pull_ahead;
   wp.stage_ahead = stage_ahead;
   wp.host_pageable.assign(m.objects.size(), 0);
+  wp.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
   if (hold_flags.size() == m.objects.size()) {
     wp.hold_between_uses = hold_flags;
   }
@@ -265,6 +266,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     for (size_t id = 0; id < m.objects.size(); ++id) {
       if (input.must_be_resident[id] != 0) {
         wp.keep[id] = Keep::resident;
+        wp.ownership[id] = OwnershipPolicy::single_copy;
         if (id < wp.moves_off_device_in_other_phase.size()) wp.moves_off_device_in_other_phase[id] = 0;
       }
     }
@@ -286,6 +288,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
         if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
             input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
           wp.keep[size_t(o.id)] = Keep::resident;
+          wp.ownership[size_t(o.id)] = OwnershipPolicy::single_copy;
         }
       }
     }
@@ -299,8 +302,14 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       const int id = c.object_ids[size_t(k)];
       if (k < r) {
         wp.keep[size_t(id)] = Keep::resident;
+        // Single-copy when not explicitly pinned to legacy double-copy moves_off_device_in_other_phase, OR when
+        // running under unified 3-tier pools (caller leaves moves_off_device_in_other_phase empty for single-copy).
+        if (input.moves_off_device_in_other_phase.empty()) {
+          wp.ownership[size_t(id)] = OwnershipPolicy::single_copy;
+        }
       } else {
         wp.keep[size_t(id)] = Keep::streamed;
+        wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
         streamed_weights.push_back(id);
       }
     }
@@ -356,18 +365,48 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       }
       uint64_t all_kv_bytes = 0;
       bool any_non_res_kv = false;
+      bool all_kv_decode_resident = !input.decode_resident_in_other_phase.empty();
       for (const auto& o : m.objects) {
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
           all_kv_bytes += o.bytes;
           if (wp.keep[size_t(o.id)] != Keep::resident && o.bytes > 0) any_non_res_kv = true;
+          if (o.kind == ObjectKind::kv_exact && o.bytes > 0 && !input.decode_resident_in_other_phase.empty() &&
+              (size_t(o.id) >= input.decode_resident_in_other_phase.size() ||
+               input.decode_resident_in_other_phase[size_t(o.id)] == 0)) {
+            all_kv_decode_resident = false;
+          }
         }
       }
-      if (any_non_res_kv &&
+      // M1+M3: Try spilling streamed kv_exact write-backs to PageablePool FIRST (0 pinned KV bytes, 0 fixed-VA
+      // VRAM conflict with R_home's shared phase pool!).
+      if (any_non_res_kv) {
+        WalkPlan wp_pg_kv = wp;
+        bool flipped = false;
+        for (const auto& o : m.objects) {
+          if (o.kind == ObjectKind::kv_exact && wp_pg_kv.keep[size_t(o.id)] == Keep::streamed &&
+              wp_pg_kv.host_pageable[size_t(o.id)] == 0) {
+            wp_pg_kv.host_pageable[size_t(o.id)] = 1;
+            flipped = true;
+          }
+        }
+        if (flipped) {
+          if (wp_pg_kv.stage_ahead <= 0) wp_pg_kv.stage_ahead = 1;
+          EvaluatedPlan ev_pg_kv = eval_wp(wp_pg_kv);
+          if (ev_pg_kv.feasible) return ev_pg_kv;
+          if (ev_pg_kv.wr.valid && ev_pg_kv.wr.host_peak_bytes < ev.wr.host_peak_bytes) {
+            ev = std::move(ev_pg_kv);
+          }
+        }
+      }
+      // Only promote kv_exact to VRAM-resident in prefill if decode also keeps it resident (or no decode layout
+      // was provided), avoiding fixed-VA KV pins colliding with a Strata decode shared pool at 384K-1M.
+      if (any_non_res_kv && (input.decode_resident_in_other_phase.empty() || all_kv_decode_resident) &&
           (input.budgets.device_bytes == 0 || all_kv_bytes <= (input.budgets.device_bytes * 2u) / 3u)) {
         WalkPlan wp_kv = wp;
         for (const auto& o : m.objects) {
           if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
             wp_kv.keep[size_t(o.id)] = Keep::resident;
+            wp_kv.ownership[size_t(o.id)] = OwnershipPolicy::single_copy;
           }
         }
         EvaluatedPlan ev_kv = eval_wp(wp_kv);
@@ -380,6 +419,27 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   // 1. Try all streamed weights pinned first (0 staging time, 0 staging ring).
   EvaluatedPlan all_pinned = eval_wp(wp);
   if (!all_pinned.wr.valid) return all_pinned;
+  // M1+M3: When streamed kv_exact overflows pinned_bytes (384K-1M), move streamed kv_exact to PageablePool first
+  // so weights can stay pinned and prefill keeps wide 16K shapes without pinned OOM.
+  if (input.budgets.pinned_bytes > 0 && all_pinned.wr.host_peak_bytes > input.budgets.pinned_bytes) {
+    bool flipped_kv = false;
+    WalkPlan wp_pg_kv = wp;
+    for (const auto& o : m.objects) {
+      if (o.kind == ObjectKind::kv_exact && wp_pg_kv.keep[size_t(o.id)] == Keep::streamed &&
+          wp_pg_kv.host_pageable[size_t(o.id)] == 0) {
+        wp_pg_kv.host_pageable[size_t(o.id)] = 1;
+        flipped_kv = true;
+      }
+    }
+    if (flipped_kv) {
+      if (wp_pg_kv.stage_ahead <= 0) wp_pg_kv.stage_ahead = std::max(pull_ahead, 1);
+      EvaluatedPlan ev_pg_kv = eval_wp(wp_pg_kv);
+      if (ev_pg_kv.wr.valid && ev_pg_kv.wr.host_peak_bytes < all_pinned.wr.host_peak_bytes) {
+        wp = std::move(wp_pg_kv);
+        all_pinned = std::move(ev_pg_kv);
+      }
+    }
+  }
   if (input.budgets.pinned_bytes == 0 || all_pinned.wr.host_peak_bytes <= input.budgets.pinned_bytes ||
       streamed_weights.empty()) {
     // No pageable weights needed: canonicalize stage_ahead to 0 when nothing is pageable.
@@ -1644,6 +1704,79 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
             if (private_ram_of(cur.wr) > input.budgets.ram_bytes + max_ram_save) {
               last_fail_kind = ResidencyFailKind::ram;
               return cur;
+            }
+          }
+
+          // M3 O(1) bulk single-copy RAM / pinned repair: when floor residency (r=0) fits VRAM with spare room
+          // but overflows host RAM or pinned budget (e.g. 384K-1M contexts where all-streamed weights + KV exceed
+          // RAM), promote a bulk batch of highest-density single-copy weights into spare VRAM in ONE walk instead
+          // of spending kMaxSeedWalks promoting one class at a time.
+          if (cur.wr.valid && dev_fits(cur) &&
+              (!pinned_fits(cur) || (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes))) {
+            const uint64_t ram_def =
+                (input.budgets.ram_bytes > 0 && private_ram_of(cur.wr) > input.budgets.ram_bytes)
+                    ? (private_ram_of(cur.wr) - input.budgets.ram_bytes)
+                    : 0;
+            const uint64_t pin_def =
+                (input.budgets.pinned_bytes > 0 && cur.wr.host_peak_bytes > input.budgets.pinned_bytes)
+                    ? (cur.wr.host_peak_bytes - input.budgets.pinned_bytes)
+                    : 0;
+            const uint64_t need_save = std::max(ram_def, pin_def);
+            const uint64_t dev_spare =
+                (input.budgets.device_bytes > held_vram_of(cur.wr))
+                    ? (input.budgets.device_bytes - held_vram_of(cur.wr))
+                    : 0;
+            if (need_save > 0 && dev_spare > 0) {
+              std::vector<size_t> order;
+              order.reserve(classes.size());
+              for (size_t g = 0; g < classes.size(); ++g) {
+                if (!classes[g].moves_off_other_phase && res_counts[g] < int(classes[g].object_ids.size())) {
+                  order.push_back(g);
+                }
+              }
+              std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const bool apg = size_t(classes[a].object_ids[0]) < cur.wp.host_pageable.size() &&
+                                 cur.wp.host_pageable[size_t(classes[a].object_ids[0])] != 0;
+                const bool bpg = size_t(classes[b].object_ids[0]) < cur.wp.host_pageable.size() &&
+                                 cur.wp.host_pageable[size_t(classes[b].object_ids[0])] != 0;
+                // If repairing pinned (not RAM), prefer pinned weights first; otherwise prefer highest pull_count.
+                if (pin_def > 0 && ram_def == 0 && apg != bpg) return !apg;
+                if (classes[a].pull_count != classes[b].pull_count) return classes[a].pull_count > classes[b].pull_count;
+                if (apg != bpg) return apg > bpg;
+                return a < b;
+              });
+              // Aim slightly past need_save (capped at 92% of dev_spare to stay under granule rounding) so a single
+              // bulk walk immediately crosses into the feasible region.
+              const uint64_t vram_cap = (dev_spare * 92u) / 100u;
+              const uint64_t target_bytes = std::min(vram_cap, need_save + (need_save / 10u) + (64ull << 20));
+              auto build_bulk = [&](uint64_t byte_lim) {
+                std::vector<int> trial_res = res_counts;
+                uint64_t acc = 0;
+                for (size_t g : order) {
+                  if (acc >= byte_lim) break;
+                  const uint64_t cb = std::max<uint64_t>(classes[g].bytes, 1);
+                  const int rem = int(classes[g].object_ids.size()) - trial_res[g];
+                  const int take = std::min(rem, int((byte_lim - acc + cb - 1) / cb));
+                  if (take > 0) {
+                    trial_res[g] += take;
+                    acc += uint64_t(take) * cb;
+                  }
+                }
+                return trial_res;
+              };
+              for (uint64_t lim = target_bytes; lim >= (64ull << 20); lim = (lim * 3u) / 4u) {
+                std::vector<int> trial_res = build_bulk(lim);
+                EvaluatedPlan cand = evaluate_residency(m, classes, meta, trial_res, hold_flags, pull_ahead,
+                                                        stage_ahead, input, wopt, &out.walks_evaluated);
+                if (cand.wr.valid && dev_fits(cand) &&
+                    (cand.feasible || private_ram_of(cand.wr) < private_ram_of(cur.wr) ||
+                     cand.wr.host_peak_bytes < cur.wr.host_peak_bytes)) {
+                  res_counts = std::move(trial_res);
+                  cur = std::move(cand);
+                  break;
+                }
+                if (lim < need_save) break;
+              }
             }
           }
 

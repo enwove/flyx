@@ -760,13 +760,68 @@ int main() {
         return true;
       };
       check(sim_fits(r.stage_ring_bytes), "S5: variable-size walk ring size fits FIFO ring");
-      // Also check that flatten_resource_plan emits host_pageable == -1 when walk_plan is omitted (B2).
+      // Also check that flatten_resource_plan emits host_tier == FLYX_RES_HOST_UNSPECIFIED when walk_plan is omitted.
       interfaces::ManifestRequest req;
       req.rows = 8;
       req.pass_rows = 8;
       const auto flat_unstated = plan::flatten_resource_plan(m, r, req);
-      check(!flat_unstated.objects.empty() && flat_unstated.objects[0].host_pageable == -1,
-            "B2: flatten_resource_plan emits host_pageable=-1 when plan states no tier");
+      check(!flat_unstated.objects.empty() && flat_unstated.objects[0].host_tier == FLYX_RES_HOST_UNSPECIFIED,
+            "ABI 110: flatten_resource_plan emits FLYX_RES_HOST_UNSPECIFIED when plan states no tier");
+    }
+    {
+      // M3: Single-copy 3-tier accounting: Keep::resident + OwnershipPolicy::single_copy consumes 0 bytes in
+      // Pinned and Pageable RAM even if moves_off_device_in_other_phase is set; streamed/host_read objects split
+      // cleanly between host_peak_bytes (Pinned) and host_pageable_peak_bytes (Pageable).
+      ResourceManifest m;
+      ResourceObject w_res, w_pin, w_pg;
+      w_res.name = "w_res";
+      w_res.kind = ObjectKind::expert_group;
+      w_res.owner = {OwnerKind::layer, 0};
+      w_res.part = 0;
+      w_res.bytes = 1000;
+      w_pin.name = "w_pin";
+      w_pin.kind = ObjectKind::expert_group;
+      w_pin.owner = {OwnerKind::layer, 0};
+      w_pin.part = 1;
+      w_pin.bytes = 600;
+      w_pg.name = "w_pg";
+      w_pg.kind = ObjectKind::expert_group;
+      w_pg.owner = {OwnerKind::layer, 0};
+      w_pg.part = 2;
+      w_pg.bytes = 800;
+      const int id_res = m.add_object(w_res);
+      const int id_pin = m.add_object(w_pin);
+      const int id_pg = m.add_object(w_pg);
+      ResourceStep s0;
+      s0.name = "L0";
+      s0.uses.push_back({id_res, 0, 1000, Access::read, 0, 0, 0, 0});
+      s0.uses.push_back({id_pin, 0, 600, Access::read, 0, 0, 0, 0});
+      s0.uses.push_back({id_pg, 0, 800, Access::read, 0, 0, 0, 0});
+      m.steps.push_back(s0);
+
+      plan::WalkPlan wp;
+      wp.keep = {plan::Keep::resident, plan::Keep::host_read, plan::Keep::host_read};
+      wp.ownership = {plan::OwnershipPolicy::single_copy, plan::OwnershipPolicy::single_copy,
+                      plan::OwnershipPolicy::single_copy};
+      wp.host_tier = {int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_PINNED), int8_t(FLYX_RES_HOST_PAGEABLE)};
+      wp.moves_off_device_in_other_phase = {1, 1, 1};
+      const plan::WalkResult wr = plan::walk(m, wp);
+      check(wr.valid, "M3 single-copy 3-tier walk is valid");
+      check(wr.resident_bytes == 1000, "M3 single-copy resident VRAM = 1000 B");
+      check(wr.host_peak_bytes == 600, "M3 single-copy pinned peak = 600 B (0 for resident, 0 for pageable)");
+      check(wr.host_pageable_peak_bytes == 800, "M3 single-copy pageable peak = 800 B");
+      check(wr.other_phase_host_bytes == 0, "M3 single-copy eliminates forced other_phase double-copy charge");
+
+      interfaces::ManifestRequest req;
+      req.phase = interfaces::ManifestPhase::decode;
+      req.rows = 1;
+      req.pass_rows = 1;
+      const auto flat = plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+      check(flat.objects[0].host_tier == FLYX_RES_HOST_NONE && flat.objects[0].release_source_on_move == 1,
+            "M3 ABI 110: single-copy resident emits FLYX_RES_HOST_NONE + release_source_on_move=1");
+      check(flat.objects[1].host_tier == FLYX_RES_HOST_PINNED && flat.objects[2].host_tier == FLYX_RES_HOST_PAGEABLE,
+            "M3 ABI 110: host_tier round-trips pinned and pageable");
+      check(flat.header.host_pageable_peak_bytes == 800, "M3 ABI 110: header carries host_pageable_peak_bytes");
     }
   }
   {
@@ -985,6 +1040,47 @@ int main() {
 
     wp.moves_off_device_in_other_phase = {0};
     check(!plan::walk(m, wp).valid, "mismatched moves_off_device_in_other_phase length is refused");
+  }
+  {
+    // Multi-plane FP8 KV sparse write-back + non-visit drafter K/V decode exclusion:
+    // 1) A 1M-capacity FP8 KV plane writing 16 MiB data + 0.5 MiB scales emits two sparse write_back pieces
+    //    and bills only the touched sparse host granules (20 MiB), not full 1,058 MiB capacity.
+    // 2) In decode (exclude_decode_lent_rows=true), non-visit Keep::lent drafter K/V (OwnerKind::model) is
+    //    excluded from held_peak_bytes (already allocated unpaged in flyx_seq).
+    ResourceManifest m;
+    const uint64_t g = 2ull << 20;
+    const uint64_t scale_base = 512ull * g;  // 1024 MiB
+    const uint64_t kv_cap = scale_base + 17ull * g;
+    const int kv = add(m, "kv_fp8", ObjectKind::kv_exact, OwnerKind::visit, 0, kv_cap, 1, true);
+    const int dkv = add(m, "drafter K/V 0", ObjectKind::kv_exact, OwnerKind::model, 0, 256ull * g, 1, true);
+    const uint64_t data_wb = 16ull << 20;
+    const uint64_t scale_wb = 512ull << 10;
+    m.steps.push_back(step("prefill_v0", 0,
+                           {StepUse{kv, 0, data_wb, Access::read_write, data_wb, 0, 0, 0},
+                            StepUse{kv, 0, scale_wb, Access::read_write, scale_wb, 0, scale_base, scale_base}}));
+    plan::WalkPlan wp = plan::floor_plan(m);
+    wp.keep[size_t(dkv)] = plan::Keep::lent;
+    wp.host_pageable.assign(m.objects.size(), 0);
+    wp.host_pageable[size_t(kv)] = 1;
+    plan::WalkOptions opt;
+    opt.held_granule_bytes = g;
+    const auto wr = plan::walk(m, wp, opt);
+    check(wr.valid && wr.steps[0].write_back.size() == 2 && wr.d2h_total == data_wb + scale_wb,
+          "multi-plane FP8 KV emits two disjoint sparse write_back pieces without bridging the empty gap");
+    check(wr.private_pageable_bytes == 18ull << 20 && wr.host_pageable_peak_bytes == 18ull << 20,
+          "multi-plane FP8 KV bills only sparse touched host granules (16 MiB data + 2 MiB scale granule)");
+
+    ResourceManifest dm;
+    const int dec_dkv = add(dm, "drafter K/V 0", ObjectKind::kv_exact, OwnerKind::model, 0, 64ull * g, 1, true);
+    dm.steps.push_back(step("drafter_round", 0,
+                            {StepUse{dec_dkv, 0, 64ull * g, Access::read_write, g, 0, 0, 63ull * g}}));
+    plan::WalkPlan dwp = plan::keep_everything(dm, plan::Keep::lent);
+    plan::WalkOptions dopt;
+    dopt.held_granule_bytes = g;
+    dopt.exclude_decode_lent_rows = true;
+    const auto dwr = plan::walk(dm, dwp, dopt);
+    check(dwr.valid && dwr.held_peak_bytes == 0,
+          "decode walk excludes non-visit Keep::lent drafter K/V from held_peak_bytes");
   }
   return test::finish("resource_walk_test");
 }

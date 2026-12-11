@@ -317,12 +317,18 @@ int main() {
             "second pass: the written-back ring is pulled whole (320 slots x 40 B fp8 plane+scales)");
       const auto alloc = pieces_named(m, r.steps[size_t(v0c1)].allocate, "K/V visit 0 (L0) K");
       check(alloc.empty(), "second pass: no ring range is allocated (the pull covers it)");
-      // global layer (visit 1): chunk 1 pulls chunk 0's written-back union (the K gap between chunk 0's
-      // rows and the scales plane included) and allocates only the new scales tail after it.
+      // global layer (visit 1): chunk 1 pulls only chunk 0's two sparse planes (data [0, 500*32) + scales
+      // [scale_base, scale_base + 500*8)) and allocates the unwritten data+gap [500*32, scale_base) plus the
+      // new scales tail [scale_base + 500*8, scale_base + 1000*8) without pulling the empty gap.
       const int v1c1 = find_step(m, "visit 1 L1 chunk 1");
+      const auto g_pull = pieces_named(m, r.steps[size_t(v1c1 - 1)].pull_for_next, "K/V visit 1 (L1) K");
       const auto g_alloc = pieces_named(m, r.steps[size_t(v1c1)].allocate, "K/V visit 1 (L1) K");
-      check(g_alloc.size() == 1 && g_alloc[0].offset == 1232ull * 32 + 500ull * 8 && g_alloc[0].bytes == 500ull * 8,
-            "second pass global: only the new scales tail is allocated");
+      check(g_pull.size() == 2 && g_pull[0].offset == 0 && g_pull[0].bytes == 500ull * 32 &&
+                g_pull[1].offset == 1232ull * 32 && g_pull[1].bytes == 500ull * 8,
+            "second pass global: pulls only chunk 0 data + scales planes (no empty gap)");
+      check(g_alloc.size() == 2 && g_alloc[0].offset == 500ull * 32 && g_alloc[0].bytes == (1232ull - 500ull) * 32 &&
+                g_alloc[1].offset == 1232ull * 32 + 500ull * 8 && g_alloc[1].bytes == 500ull * 8,
+            "second pass global: allocates unwritten data+gap and new scales tail");
     }
     {  // a window layer whose position passes its window (fresh, 100 rows, window 8): reads only [0,100)
        // under kv_fp8=true (union of data [0, 3200) and scales [320*32, 320*32 + 800)) and kv_fp8=false (bf16 [0, 6400)).
@@ -368,10 +374,13 @@ int main() {
       const auto g_pull = pieces_named(m, r.steps[size_t(v1 - 1)].pull_for_next, "K/V visit 1 (L1) K");
       const auto g_alloc = pieces_named(m, r.steps[size_t(v1)].allocate, "K/V visit 1 (L1) K");
       const uint64_t g_slots = 1000ull + 32ull;
-      check(g_pull.size() == 1 && g_pull[0].offset == 0 && g_pull[0].bytes == g_slots * 32ull + 8ull * 8ull,
-            "continuation pass global FP8 KV pulls prior [0, scale_base + 8*srow)");
-      check(g_alloc.size() == 1 && g_alloc[0].offset == g_slots * 32ull + 8ull * 8ull && g_alloc[0].bytes == 8ull * 8ull,
-            "continuation pass global FP8 KV allocates only the new 8-row scales tail");
+      check(g_pull.size() == 2 && g_pull[0].offset == 0 && g_pull[0].bytes == 8ull * 32ull &&
+                g_pull[1].offset == g_slots * 32ull && g_pull[1].bytes == 8ull * 8ull,
+            "continuation pass global FP8 KV pulls only prior data [0, 8*prow) + scales [scale_base, scale_base + 8*srow)");
+      check(g_alloc.size() == 2 && g_alloc[0].offset == 8ull * 32ull &&
+                g_alloc[0].bytes == (g_slots - 8ull) * 32ull &&
+                g_alloc[1].offset == g_slots * 32ull + 8ull * 8ull && g_alloc[1].bytes == 8ull * 8ull,
+            "continuation pass global FP8 KV allocates unwritten data+gap and new 8-row scales tail");
     }
     {  // Wrapped SWA ring (pos_begin near ring boundary so valid_spans splits into two segments):
        // K/V plane objects must share slice 0 so walk() and plan_stream_arena() keep one linear

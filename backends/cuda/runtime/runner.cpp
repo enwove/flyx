@@ -1946,7 +1946,7 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
 bool stops_on_device(const flyx_seq* s, const flyx_plan* p) {
 #if CUDART_VERSION >= 12040
   return p->adaptive() && s->m->allows_graphs() && s->graphs && !s->stop_graph_failed && s->page_layers.empty() &&
-         s->ple_stages.empty();
+         s->ple_stages.empty() && !s->m->paged_any_pageable_decode;
 #else
   (void)s;
   (void)p;
@@ -2325,7 +2325,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     // Resident graphs keep their fixed weight addresses. During a temporary
     // staged layout the pass takes leases, so it cannot use those graphs.
     const auto* layers = s->m->offload ? s->m->offload->layers() : nullptr;
-    const bool page_exact = audit || (layers && layers->has_movable_staging()) || s->has_page_exact(ps.strata, ps.rows);
+    const bool page_exact = audit || (layers && layers->has_movable_staging()) ||
+                            s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode;
     const uint64_t ggen = (s->m->offload ? s->m->offload->gather_gen() : 0) ^
                           (paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0);
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
@@ -2987,7 +2988,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       for (int i = 0; i < n; ++i) copy_ring(seqs[ord[i]], B.st);
     };
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
-    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs()) {
+    if (it == B.graphs.end() && !any_page_exact && B.graphs_ok && m->allows_graphs() && !m->paged_any_pageable_decode) {
       // Only capture once a batch key repeats enough to amortize graph instantiation cost.
       if (B.hits.size() >= BatchRounds::kMaxHitEntries && B.hits.find(key) == B.hits.end()) B.hits.clear();
       const uint32_t seen = ++B.hits[key];
