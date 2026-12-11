@@ -293,10 +293,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     return out;
   }
 
-  for (uint64_t k : entry->host_read_keys) {
-    session_pinned_keys_.insert(k);
-    if (has_fixed_host_tiers_ && host_pageable_keys_.erase(k) > 0) {
-      ++host_tiers_version_;
+  if (!req.seed_only) {
+    for (uint64_t k : entry->host_read_keys) {
+      session_pinned_keys_.insert(k);
+      if (has_fixed_host_tiers_ && host_pageable_keys_.erase(k) > 0) {
+        ++host_tiers_version_;
+      }
     }
   }
   out.host_read_keys = entry->host_read_keys;

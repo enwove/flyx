@@ -9,8 +9,10 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
+#include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
@@ -4587,6 +4589,216 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   EXPECT(read_device_u32(rt.resident_device_ptr(tid_d2)) == 0xB4B4B4B4u);
 }
 
+// M1: Unified PageablePool + 256B-packed Pinned/Pageable host arenas (zero 2 MiB rounding waste on G=1 experts,
+// coalesced multi-granule VMM H2D pull, immediate granule return on release, and atomic pinned <-> pageable retier).
+void test_m1_pageable_pool_and_packed_tier_arenas() {
+  const size_t gran = vmm::granularity(/*host=*/true, 0);
+  int64_t pageable_cb_bytes = 0;
+  PageablePool pageable_pool(gran, /*cap_bytes=*/64 * gran,
+                             [&](int64_t d) { pageable_cb_bytes += d; });
+
+  // 1. Standalone block acquire / cap enforcement / give_back / trim.
+  {
+    std::vector<uint8_t*> blks;
+    pageable_pool.acquire_blocks(3, &blks);
+    EXPECT(blks.size() == 3);
+    EXPECT(pageable_pool.lent_bytes() == 3 * gran);
+    EXPECT(pageable_pool.created_bytes() == 3 * gran);
+    EXPECT(pageable_cb_bytes == int64_t(3 * gran));
+    for (size_t i = 0; i < blks.size(); ++i) std::memset(blks[i], int(0x30 + i), 4096);
+    pageable_pool.give_back(blks);
+    EXPECT(blks.empty());
+    EXPECT(pageable_pool.lent_bytes() == 0);
+    EXPECT(pageable_pool.free_bytes() == 3 * gran);
+    pageable_pool.trim(0);
+    EXPECT(pageable_pool.created_bytes() == 0 && pageable_pool.free_bytes() == 0 && pageable_cb_bytes == 0);
+  }
+
+  // 2. Eight 4.27 MiB expert_group objects packed in PinnedHostArena: 8 * 4.27 MiB = 34.16 MiB -> 18 granules (36 MiB)
+  //    instead of 8 * 6 MiB = 48 MiB, strictly contiguous, and pulled in ONE coalesced cudaMemcpyAsync across granules.
+  {
+    PagePool dev_pool(/*host=*/false);
+    PagePool host_pool(/*host=*/true);
+    ObjectTable table(dev_pool, host_pool, /*register_audit=*/false, &pageable_pool);
+
+    const size_t exp_bytes = (size_t(4) << 20) + (size_t(280) << 10);  // 4.27 MiB, 256B-aligned
+    EXPECT((exp_bytes % 256u) == 0);
+    std::vector<int> exp_ids;
+    for (int e = 0; e < 8; ++e) {
+      ObjectDesc d;
+      d.name = "m1_exp_" + std::to_string(e);
+      d.kind = ObjectClass::expert_group;
+      d.owner_kind = FLYX_RES_OWNER_LAYER;
+      d.owner_index = 0;
+      d.part = e;
+      d.expert_first = uint32_t(e);
+      d.expert_count = 1;
+      d.bytes = exp_bytes;
+      d.va_bytes = exp_bytes;
+      exp_ids.push_back(table.add_object(d));
+    }
+
+    for (int e = 0; e < 8; ++e) {
+      table.ensure_host_backing(exp_ids[size_t(e)], exp_bytes, HostTier::pinned);
+      auto& rec = table.get(exp_ids[size_t(e)]);
+      EXPECT(rec.host_tier == HostTier::pinned && rec.is_tier_arena_backed());
+      std::memset(rec.host_ptr(), int(0xA0 + e), exp_bytes);
+      table.add_host_valid_range(exp_ids[size_t(e)], 0, exp_bytes);
+    }
+
+    const size_t total_packed = 8 * exp_bytes;
+    const size_t expected_granules = (total_packed + gran - 1) / gran;
+    EXPECT(host_pool.lent_bytes() == expected_granules * gran);  // 36 MiB, NOT 48 MiB
+    for (int e = 1; e < 8; ++e) {
+      const auto& prev = table.get(exp_ids[size_t(e - 1)]);
+      const auto& cur = table.get(exp_ids[size_t(e)]);
+      EXPECT(cur.host_ptr() == prev.host_ptr() + exp_bytes);
+      EXPECT(cur.host_alloc_base() == prev.host_alloc_base());
+    }
+
+    // Pull all 8 packed experts into streaming arena in ONE coalesced cudaMemcpyAsync across 18 VMM handles!
+    table.ensure_stream_arena(total_packed);
+    StepExecutor exec(table);
+    std::vector<StepPiece> pull_pieces;
+    for (int e = 0; e < 8; ++e) {
+      pull_pieces.push_back({exp_ids[size_t(e)], 0, exp_bytes, 0, size_t(e) * exp_bytes, /*copy_group=*/7});
+    }
+    exec.issue_pull(pull_pieces, nullptr);
+    EXPECT(exec.stats().pull_ops == 1);
+    EXPECT(exec.stats().pull_pieces == 8);
+    EXPECT(exec.stats().h2d_bytes == total_packed);
+
+    std::vector<uint8_t> verify(4096);
+    for (int e = 0; e < 8; ++e) {
+      uint8_t* dev_p = table.current_device_ptr(exp_ids[size_t(e)], 0, exp_bytes);
+      CK(cudaMemcpy(verify.data(), dev_p, verify.size(), cudaMemcpyDeviceToHost));
+      EXPECT(verify[0] == uint8_t(0xA0 + e) && verify.back() == uint8_t(0xA0 + e));
+      CK(cudaMemcpy(verify.data(), dev_p + exp_bytes - verify.size(), verify.size(), cudaMemcpyDeviceToHost));
+      EXPECT(verify[0] == uint8_t(0xA0 + e) && verify.back() == uint8_t(0xA0 + e));
+    }
+    table.clear_all_arena_bindings();
+
+    // Retier experts 0..3 pinned -> pageable and verify byte-exact copy + pinned granules reclaimed!
+    const size_t pinned_before = host_pool.lent_bytes();
+    for (int e = 0; e < 4; ++e) {
+      table.retier_host_backing(exp_ids[size_t(e)], HostTier::pageable);
+      const auto& rec = table.get(exp_ids[size_t(e)]);
+      EXPECT(rec.host_tier == HostTier::pageable && rec.host_pageable == true);
+      EXPECT(rec.host_range_valid(0, exp_bytes));
+      EXPECT(rec.host_ptr()[0] == uint8_t(0xA0 + e) && rec.host_ptr()[exp_bytes - 1] == uint8_t(0xA0 + e));
+    }
+    EXPECT(host_pool.lent_bytes() < pinned_before);
+    EXPECT(pageable_pool.lent_bytes() == ((4 * exp_bytes + gran - 1) / gran) * gran);
+
+    // Retier expert 0 back pageable -> pinned and verify bytes survive round-trip.
+    table.retier_host_backing(exp_ids[0], HostTier::pinned);
+    EXPECT(table.get(exp_ids[0]).host_tier == HostTier::pinned);
+    EXPECT(table.get(exp_ids[0]).host_ptr()[0] == 0xA0 && table.get(exp_ids[0]).host_ptr()[exp_bytes - 1] == 0xA0);
+
+    // Release all host backing and verify both pools return to 0 lent bytes.
+    for (int id : exp_ids) table.release_host_backing(id);
+    EXPECT(host_pool.lent_bytes() == 0);
+    EXPECT(pageable_pool.lent_bytes() == 0);
+    EXPECT(pageable_pool.created_bytes() == 0);
+    EXPECT(pageable_cb_bytes == 0);
+    table.release_all_device();
+  }
+}
+
+// M1: Pageable kv_exact write-back (GPU -> async pinned bounce -> PageablePool) followed by stage -> H2D pull
+// round-trip verifying zero pinned KV pool usage and 100% bit-exact persistence.
+void test_m1_pageable_kv_writeback_stage_pull_and_reload() {
+  const size_t gran = vmm::granularity(/*host=*/true, 0);
+  PagePool dev_pool(/*host=*/false);
+  PagePool host_pool(/*host=*/true);
+  PageablePool pageable_pool(gran);
+  ObjectTable table(dev_pool, host_pool, /*register_audit=*/false, &pageable_pool);
+
+  const size_t kv_bytes = size_t(3) << 20;  // 3 MiB (1.5 granules)
+  ObjectDesc d;
+  d.name = "m1_pageable_kv";
+  d.kind = ObjectClass::kv_exact;
+  d.owner_kind = FLYX_RES_OWNER_VISIT;
+  d.owner_index = 0;
+  d.part = 0;
+  d.bytes = kv_bytes;
+  d.va_bytes = kv_bytes;
+  d.persistent = true;
+  d.host_pageable = true;
+  const int kv_id = table.add_object(d);
+
+  table.ensure_stream_arena(kv_bytes);
+
+  StepLists lists;
+  lists.pull_ahead = 1;
+  lists.stage_ahead = 1;
+  StepEntry s0;
+  s0.kind = FLYX_RES_STEP_LAYER;
+  s0.visit = 0;
+  s0.allocate.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
+  s0.write_back.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
+  s0.release.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
+
+  StepEntry s1;
+  s1.kind = FLYX_RES_STEP_LAYER;
+  s1.visit = 1;
+  s1.stage.push_back({kv_id, 0, kv_bytes, 0, kNoArenaOffset, -1});
+  s1.pull_for_next.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
+
+  StepEntry s2;
+  s2.kind = FLYX_RES_STEP_LAYER;
+  s2.visit = 2;
+  s2.release.push_back({kv_id, 0, kv_bytes, 0, 0, -1});
+
+  lists.steps = {s0, s1, s2};
+
+  cudaStream_t comp_st = nullptr;
+  CK(cudaStreamCreateWithFlags(&comp_st, cudaStreamNonBlocking));
+  std::vector<uint8_t> pattern(kv_bytes);
+  for (size_t i = 0; i < kv_bytes; ++i) pattern[i] = uint8_t((i * 131u + 17u) & 0xFFu);
+
+  StepExecutor exec(table);
+  exec.start_pass(lists, comp_st);
+
+  // Step 0: write pattern into GPU arena, write_back to PageablePool (async bounce), release.
+  exec.begin_step(0);
+  uint8_t* dev_w = table.current_device_ptr(kv_id, 0, kv_bytes);
+  CK(cudaMemcpyAsync(dev_w, pattern.data(), kv_bytes, cudaMemcpyHostToDevice, comp_st));
+  exec.end_step(0);
+
+  // Step 1: stage from PageablePool (syncs & flushes Step 0's bounce WB) and pull into GPU arena for Step 2.
+  exec.begin_step(1);
+  exec.end_step(1);
+
+  // Step 2: wait for staged H2D pull from PageablePool and verify every byte on GPU!
+  exec.begin_step(2);
+  uint8_t* dev_r = table.current_device_ptr(kv_id, 0, kv_bytes);
+  std::vector<uint8_t> got(kv_bytes, 0);
+  CK(cudaMemcpyAsync(got.data(), dev_r, kv_bytes, cudaMemcpyDeviceToHost, comp_st));
+  CK(cudaStreamSynchronize(comp_st));
+  EXPECT(got == pattern);
+  exec.end_step(2);
+  exec.finish_pass();
+
+  // KV object lives in PageablePool (4 MiB committed), using 0 bytes of host_pool_.
+  EXPECT(table.get(kv_id).host_tier == HostTier::pageable);
+  EXPECT(table.get(kv_id).host_range_valid(0, kv_bytes));
+  EXPECT(pageable_pool.lent_bytes() == 2 * gran);
+  EXPECT(host_pool.lent_bytes() == 0);
+
+  // Also verify retier_host_backing pageable -> pinned on per-object kv_exact preserves all bytes.
+  table.retier_host_backing(kv_id, HostTier::pinned);
+  EXPECT(table.get(kv_id).host_tier == HostTier::pinned);
+  EXPECT(pageable_pool.lent_bytes() == 0);
+  EXPECT(host_pool.lent_bytes() == 2 * gran);
+  EXPECT(std::memcmp(table.get(kv_id).host_ptr(), pattern.data(), kv_bytes) == 0);
+
+  table.release_host_backing(kv_id);
+  EXPECT(host_pool.lent_bytes() == 0 && pageable_pool.lent_bytes() == 0);
+  table.release_all_device();
+  CK(cudaStreamDestroy(comp_st));
+}
+
 }  // namespace
 
 int main() {
@@ -4659,6 +4871,8 @@ int main() {
   run("test_phase4_decode_seed_prewarms_without_mapping", test_phase4_decode_seed_prewarms_without_mapping);
   run("test_shared_phase_pool_zero_vmm_and_high_zone_preserve",
       test_shared_phase_pool_zero_vmm_and_high_zone_preserve);
+  run("test_m1_pageable_pool_and_packed_tier_arenas", test_m1_pageable_pool_and_packed_tier_arenas);
+  run("test_m1_pageable_kv_writeback_stage_pull_and_reload", test_m1_pageable_kv_writeback_stage_pull_and_reload);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

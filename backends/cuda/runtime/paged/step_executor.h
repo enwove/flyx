@@ -172,6 +172,7 @@ class StepExecutor {
     size_t offset = 0;
     size_t bytes = 0;
     size_t arena_offset = kNoArenaOffset;
+    uint8_t* bounce_src = nullptr;  // non-null when staged via pinned bounce for a HostTier::pageable destination
   };
 
   struct TimedSpan {
@@ -222,6 +223,8 @@ class StepExecutor {
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
   void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
+  void ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
+  void release_wb_bounce() noexcept;
   void write_step_trace();
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
   // PagedRuntime-owned and deliberately not in this list. Used by abort_pass (silent) and start_pass cleanup.
@@ -250,6 +253,9 @@ class StepExecutor {
   std::vector<uint8_t> pull_pending_;
   std::vector<uint8_t> wb_pending_;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
+  std::vector<uint8_t*> wb_bounce_slots_;
+  std::vector<size_t> wb_bounce_slot_cap_;
+  size_t wb_bounce_bytes_accounted_ = 0;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
   // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
   // compute_done_step_[max_overlap_step] whenever an incoming H2D overlaps ANY still-in-flight step's released

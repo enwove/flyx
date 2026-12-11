@@ -5,6 +5,7 @@
 
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
+#include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
@@ -27,7 +28,7 @@ class PagedRuntime {
  public:
   explicit PagedRuntime(int device = -1, uint32_t active_classes_mask = kAllObjectClasses,
                         PagePool::BytesCallback on_dev_bytes = {}, PagePool::BytesCallback on_host_bytes = {},
-                        bool register_audit = true);
+                        bool register_audit = true, PageablePool::BytesCallback on_pageable_bytes = {});
   PagedRuntime(const PagedRuntime&) = delete;
   PagedRuntime& operator=(const PagedRuntime&) = delete;
   ~PagedRuntime();
@@ -76,9 +77,10 @@ class PagedRuntime {
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
   int ensure_workspace_va(size_t va_bytes);
 
-  // Prewarm and optionally cap device and host pools for the currently active classes' peak / host footprint.
+  // Prewarm and optionally cap device, pinned-host, and pageable-host pools for active classes.
   void prewarm_pools(size_t dev_bytes, size_t host_bytes, size_t dev_cap = std::numeric_limits<size_t>::max(),
-                     size_t host_cap = std::numeric_limits<size_t>::max(), VmmStats* stats = nullptr);
+                     size_t host_cap = std::numeric_limits<size_t>::max(), VmmStats* stats = nullptr,
+                     size_t pageable_cap = std::numeric_limits<size_t>::max());
 
   // Lookup an object's table id by its stable model key (-1 if absent).
   int find_object_by_key(uint64_t key) const;
@@ -116,7 +118,11 @@ class PagedRuntime {
   }
 
   PagePool& device_pool() { return dev_pool_; }
+  const PagePool& device_pool() const { return dev_pool_; }
   PagePool& host_pool() { return host_pool_; }
+  const PagePool& host_pool() const { return host_pool_; }
+  PageablePool& pageable_pool() { return pageable_pool_; }
+  const PageablePool& pageable_pool() const { return pageable_pool_; }
   ObjectTable& objects() { return table_; }
   const ObjectTable& objects() const { return table_; }
   StepExecutor& executor() { return executor_; }
@@ -143,6 +149,7 @@ class PagedRuntime {
 
   PagePool dev_pool_;
   PagePool host_pool_;
+  PageablePool pageable_pool_;
   ObjectTable table_;
   StepExecutor executor_;
   StepLists lists_;

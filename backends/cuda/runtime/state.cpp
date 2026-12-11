@@ -1228,8 +1228,12 @@ uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_s
       if (delta >= 0) m->pinned_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
       else m->pinned_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
     };
+    auto on_pageable = [m](int64_t delta) {
+      if (delta >= 0) m->pageable_weight_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
+      else m->pageable_weight_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
+    };
     m->paged.reset(new paged::PagedRuntime(/*device=*/-1, paged::kActivePagedClasses, std::move(on_dev),
-                                           std::move(on_host), /*register_audit=*/true));
+                                           std::move(on_host), /*register_audit=*/true, std::move(on_pageable)));
   }
   int ws_id = m->paged->workspace_object();
   if (ws_id < 0) {
@@ -2623,8 +2627,8 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
   out->paged_device = m->paged_dev_bytes.load(std::memory_order_relaxed);
-  out->paged_pinned = m->pinned_weight_bytes.load(std::memory_order_relaxed) +
-                      (m->paged ? uint64_t(m->paged->host_pool().created_bytes()) : 0);
+  out->paged_pinned = m->paged ? uint64_t(m->paged->host_pool().created_bytes())
+                               : m->pinned_weight_bytes.load(std::memory_order_relaxed);
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
   out->reclaimable_device = paged::legacy_migratable_device_bytes(m);
   out->reclaimable_pinned = paged::legacy_migratable_pinned_bytes(m);

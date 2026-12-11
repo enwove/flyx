@@ -13,15 +13,24 @@
 #pragma once
 
 #include "backends/cuda/runtime/paged/page_pool.h"
+#include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/working_set.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 namespace flyx::cuda::paged {
+
+enum class HostTier : uint8_t {
+  none = 0,
+  pinned = 1,
+  pageable = 2,
+};
 
 enum class ObjectClass : uint8_t {
   dense_weights = 0,
@@ -91,7 +100,8 @@ struct ObjectRecord {
   uint64_t key = 0;
   int slices = 1;
   bool persistent = false;
-  bool host_pageable = false;        // actual host slab/backing tier: always describes reality (B2)
+  bool host_pageable = false;        // actual host backing tier (or preferred default before allocation)
+  HostTier host_tier = HostTier::none;  // active host backing tier: none, pinned (host_pool_), or pageable (pageable_pool_)
   int8_t planned_host_pageable = -1; // tier stated by latest plan: -1 = unspecified, 0 = pinned, 1 = pageable
   int8_t compute_target = 0;         // flyx_res_compute_target (0=gpu, 1=gpu_host_read, 2=cpu)
 
@@ -115,6 +125,12 @@ struct ObjectRecord {
   uintptr_t host_va = 0;
   size_t host_mapped_bytes = 0;
   std::vector<uint64_t> host_granules;
+  // Dedicated per-object reserved pageable VA (backed by PageablePool in 2 MiB granules, zero fragmentation on free).
+  uint8_t* pageable_va = nullptr;
+  size_t pageable_va_bytes = 0;
+  size_t pageable_committed_bytes = 0;
+  std::vector<uint8_t> pageable_granules;
+  std::vector<uint8_t> pageable_ws_locked;
   uint8_t* external_host = nullptr;
   size_t external_host_bytes = 0;  // length of the bound external buffer (0 when none bound); ranges past it are refused
   // Identity of the underlying host allocation backing external_host (defaults to external_host itself; callers that
@@ -128,6 +144,14 @@ struct ObjectRecord {
   size_t host_arena_off = 0;
   size_t host_arena_bytes = 0;
   size_t host_scratch_hint_bytes = 0;
+  // Packed 256B-aligned persistent host arena slice (for non-granule-aligned weight objects such as G=1 expert_group)
+  // backed by host_pool_ (pinned) or pageable_pool_ (pageable) in refcounted 2 MiB granules: eliminates 2 MiB rounding
+  // waste while preserving strict contiguity for StepExecutor coalescing and returning granules when refcount hits 0.
+  int tier_arena_seg = -1;
+  uint8_t* tier_arena_ptr = nullptr;
+  const uint8_t* tier_arena_base = nullptr;
+  size_t tier_arena_off = 0;
+  size_t tier_arena_bytes = 0;
 
   // Sorted, disjoint, merged [begin, end) byte intervals valid in host memory / dirty on device.
   std::vector<std::pair<size_t, size_t>> host_valid;
@@ -136,13 +160,28 @@ struct ObjectRecord {
   uint8_t* fixed_device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* device_ptr() const { return reinterpret_cast<uint8_t*>(device_va); }
   uint8_t* host_ptr() const {
-    return external_host ? external_host : (host_arena_ptr ? host_arena_ptr : reinterpret_cast<uint8_t*>(host_va));
+    if (external_host) return external_host;
+    if (host_arena_ptr) return host_arena_ptr;
+    if (tier_arena_ptr) return tier_arena_ptr;
+    if (host_tier == HostTier::pageable) return pageable_va;
+    return reinterpret_cast<uint8_t*>(host_va);
   }
   const uint8_t* host_alloc_base() const {
-    return external_host ? (external_host_alloc_base ? external_host_alloc_base : external_host)
-                         : (host_arena_ptr ? host_arena_ptr : reinterpret_cast<const uint8_t*>(host_va));
+    if (external_host) return external_host_alloc_base ? external_host_alloc_base : external_host;
+    if (host_arena_ptr) return host_arena_ptr;
+    if (tier_arena_ptr) return tier_arena_base ? tier_arena_base : tier_arena_ptr;
+    if (host_tier == HostTier::pageable) return pageable_va;
+    return reinterpret_cast<const uint8_t*>(host_va);
   }
   bool is_host_arena_backed() const { return host_arena_ptr != nullptr; }
+  bool is_tier_arena_backed() const { return tier_arena_ptr != nullptr; }
+  bool has_host_backing() const {
+    return external_host != nullptr || host_arena_ptr != nullptr || tier_arena_ptr != nullptr ||
+           host_mapped_bytes > 0 || pageable_committed_bytes > 0;
+  }
+  bool is_host_gpu_accessible() const {
+    return has_host_backing() && host_tier == HostTier::pinned && !host_pageable;
+  }
   bool is_mapped() const { return mapped_bytes > 0; }
   bool is_arena_bound() const { return !arena_bindings.empty(); }
   bool is_pool_resident() const { return resident_pool_offset != kNoPoolOffset && resident_pool_bytes > 0; }
@@ -156,7 +195,8 @@ struct ObjectRecord {
 
 class ObjectTable {
  public:
-  ObjectTable(PagePool& device_pool, PagePool& host_pool, bool register_audit = true);
+  ObjectTable(PagePool& device_pool, PagePool& host_pool, bool register_audit = true,
+              PageablePool* pageable_pool = nullptr);
   ObjectTable(const ObjectTable&) = delete;
   ObjectTable& operator=(const ObjectTable&) = delete;
   ~ObjectTable();
@@ -181,15 +221,37 @@ class ObjectTable {
   // (between passes): load-time reservation publishes may arrive smallest-first, so the span grows to the grid max.
   void grow_device_va(int id, size_t new_va_bytes);
 
-  // Ensure pinned host backing covers [offset, offset + bytes) (uses external_host if bound, else host_pool_).
+  // Ensure host backing covers [offset, offset + bytes) in the requested tier (uses external_host if bound, else
+  // host_pool_ for pinned or pageable_pool_ for pageable). The 4-arg overload selects rec.host_tier if already backed
+  // or rec.host_pageable otherwise.
+  void ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats = nullptr);
   void ensure_host_backing_range(int id, size_t offset, size_t bytes, VmmStats* stats = nullptr);
+  void ensure_host_backing(int id, size_t bytes, HostTier tier, VmmStats* stats = nullptr) {
+    ensure_host_backing_range(id, 0, bytes, tier, stats);
+  }
   void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr) {
     ensure_host_backing_range(id, 0, bytes, stats);
   }
 
-  // Release pool-backed pinned host pages for `id` back to host_pool_ (for objects whose valid copy is on device).
+  // Atomically migrate an object's existing host backing (preserving all host_valid intervals) between pinned and
+  // pageable tiers. Allocates destination backing before releasing the old backing so OOM leaves state untouched.
+  void retier_host_backing(int id, HostTier dst_tier, VmmStats* stats = nullptr);
+
+  // Release pool-backed host pages (pinned or pageable) for `id` back to their pool.
   // Clears host_valid unless external_host is bound.
   void release_host_backing(int id, VmmStats* stats = nullptr);
+
+  // Lock committed pageable backing ranges into the OS working set up to `lock_budget` bytes (Windows balance-set
+  // protection; unlocked automatically when ranges decommit or on teardown). Returns locked bytes.
+  size_t lock_pageable_working_set(size_t lock_budget, WorkingSetFloorResult* out_floor = nullptr);
+
+  // Enumerate contiguous readable host memory runs backing active expert_group objects (for HybridPool registration).
+  void for_each_readable_expert_host_run(const std::function<void(const uint8_t* base, size_t bytes)>& fn) const;
+
+  // Accounting helpers for unified 3-tier pools (weight objects vs total).
+  size_t weight_pinned_host_bytes() const;
+  size_t weight_pageable_host_bytes() const;
+  size_t total_pageable_host_bytes() const;
 
   // Pre-mapped pinned host scratch arena for non-persistent write-back objects (e.g. row_result banks): mapped
   // once at plan publish and reused across steps via first-fit slicing so per-step write_back / release_host
@@ -271,8 +333,28 @@ class ObjectTable {
 
   PagePool& device_pool() { return device_pool_; }
   PagePool& host_pool() { return host_pool_; }
+  PageablePool& pageable_pool() { return *pageable_pool_; }
 
  private:
+  struct HostArenaSegment {
+    HostTier tier = HostTier::none;
+    uintptr_t va_base = 0;
+    size_t va_bytes = 0;
+    size_t granule = 0;
+    size_t backed_bytes = 0;  // mapped pinned or committed pageable granule bytes in this segment
+    std::vector<uint32_t> granule_refs;
+    std::vector<uint64_t> pinned_handles;
+    std::vector<uint8_t> pageable_committed;
+    std::vector<uint8_t> pageable_ws_locked;
+    std::vector<std::pair<size_t, size_t>> free_spans;  // sorted disjoint 256B-aligned [lo, hi)
+  };
+
+  void alloc_tier_arena_slice(ObjectRecord& rec, size_t want_bytes, HostTier tier, VmmStats* stats);
+  void free_tier_arena_slice(ObjectRecord& rec, VmmStats* stats) noexcept;
+  void release_all_tier_arenas() noexcept;
+  void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
+  void release_pageable_backing(ObjectRecord& rec) noexcept;
+
   void register_audit_for(int id);
   void ensure_stream_arena_audit();
   // Unmap mapped runs within granule range [first_g, end_g), returning each run's pool handles right after its unmap
@@ -281,6 +363,8 @@ class ObjectTable {
 
   PagePool& device_pool_;
   PagePool& host_pool_;
+  std::unique_ptr<PageablePool> owned_pageable_pool_;
+  PageablePool* pageable_pool_ = nullptr;
   bool register_audit_ = true;
   std::vector<ObjectRecord> objects_;
   // Stable audit identity tokens (pointer addresses remain valid across vector growth).
@@ -298,6 +382,9 @@ class ObjectTable {
   size_t host_scratch_mapped_bytes_ = 0;
   std::vector<uint64_t> host_scratch_granules_;
   std::vector<std::pair<size_t, size_t>> host_scratch_used_;  // sorted disjoint [off, end) slices in use
+
+  std::vector<HostArenaSegment> pinned_arena_;
+  std::vector<HostArenaSegment> pageable_arena_;
 };
 
 }  // namespace flyx::cuda::paged

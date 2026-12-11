@@ -2310,6 +2310,10 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         if (delta >= 0) m->pinned_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
         else m->pinned_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
       };
+      auto on_pageable = [m](int64_t delta) {
+        if (delta >= 0) m->pageable_weight_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
+        else m->pageable_weight_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
+      };
       uint32_t classes = paged::kActivePagedClasses;
       if (m->need.max_bank == 0) {
         // Linear-residual models update one carried hidden buffer in place (no AttnRes/loop residual banks),
@@ -2318,7 +2322,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
                      paged::object_class_bit(paged::ObjectClass::feature_tap));
       }
       m->paged.reset(new paged::PagedRuntime(/*device=*/-1, classes, std::move(on_dev),
-                                             std::move(on_host), /*register_audit=*/true));
+                                             std::move(on_host), /*register_audit=*/true, std::move(on_pageable)));
     }
     if (plan->phase == 4u) {
       m->paged->load_plan(plan, false);

@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/paged/step_executor.h"
 
+#include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
 
@@ -194,6 +195,7 @@ StepExecutor::~StepExecutor() {
   try {
     stop_stage_pool();
     release_stage_ring();
+    release_wb_bounce();
   } catch (...) {
   }
 }
@@ -429,9 +431,9 @@ void StepExecutor::build_stage_schedule(const StepLists& lists) {
       const auto& rec = table_.get(p.object);
       if (p.offset > rec.va_bytes || p.bytes > rec.va_bytes - p.offset)
         throw std::out_of_range("paged StepExecutor::issue_stage: range exceeds VA for " + rec.name);
-      if (!rec.host_ptr())
-        throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
       const int min_s = (written_objs.count(p.object) != 0) ? step_idx : -1;
+      if (min_s < 0 && !rec.host_ptr())
+        throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
       stage_schedule_.push_back({p, min_s, bid, rec.host_pageable});
       stage_schedule_objs_.insert(p.object);
     }
@@ -526,6 +528,9 @@ void StepExecutor::enqueue_stage_run(size_t start_pos, size_t count, size_t ring
 
 void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len) {
   const auto& rec = table_.get(p.object);
+  if (!rec.host_ptr()) {
+    throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
+  }
   const uint64_t seq = stage_next_seq_++;
   stage_live_.push_back({ring_off, aligned_len, seq, -1, false});
   stage_pending_.push_back({p, ring_off, aligned_len, seq});
@@ -660,8 +665,56 @@ void StepExecutor::stop_stage_pool() {
   stats_.stage_ms += double(ns) * 1e-6;
 }
 
+void StepExecutor::ensure_wb_bounce_slot(size_t slot, size_t need_bytes) {
+  if (need_bytes == 0) return;
+  if (slot >= wb_bounce_slots_.size()) {
+    wb_bounce_slots_.resize(slot + 1, nullptr);
+    wb_bounce_slot_cap_.resize(slot + 1, 0);
+  }
+  const size_t aligned = (need_bytes + 4095u) & ~size_t(4095u);
+  if (wb_bounce_slots_[slot] && wb_bounce_slot_cap_[slot] >= aligned) return;
+  if (wb_bounce_slots_[slot]) {
+    const size_t old_cap = wb_bounce_slot_cap_[slot];
+    (void)cudaFreeHost(wb_bounce_slots_[slot]);
+    wb_bounce_slots_[slot] = nullptr;
+    wb_bounce_slot_cap_[slot] = 0;
+    if (on_stage_bytes_ && old_cap > 0) {
+      on_stage_bytes_(-int64_t(old_cap));
+      wb_bounce_bytes_accounted_ = wb_bounce_bytes_accounted_ >= old_cap ? (wb_bounce_bytes_accounted_ - old_cap) : 0;
+    }
+  }
+  uint8_t* ptr = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), aligned, cudaHostAllocDefault));
+  wb_bounce_slots_[slot] = ptr;
+  wb_bounce_slot_cap_[slot] = aligned;
+  if (on_stage_bytes_) {
+    on_stage_bytes_(int64_t(aligned));
+    wb_bounce_bytes_accounted_ += aligned;
+  }
+}
+
+void StepExecutor::release_wb_bounce() noexcept {
+  for (size_t i = 0; i < wb_bounce_slots_.size(); ++i) {
+    if (wb_bounce_slots_[i]) {
+      (void)cudaFreeHost(wb_bounce_slots_[i]);
+      wb_bounce_slots_[i] = nullptr;
+    }
+    wb_bounce_slot_cap_[i] = 0;
+  }
+  wb_bounce_slots_.clear();
+  wb_bounce_slot_cap_.clear();
+  if (wb_bounce_bytes_accounted_ > 0 && on_stage_bytes_) {
+    try {
+      on_stage_bytes_(-int64_t(wb_bounce_bytes_accounted_));
+    } catch (...) {
+    }
+    wb_bounce_bytes_accounted_ = 0;
+  }
+}
+
 void StepExecutor::release_stage_ring() {
   stop_stage_pool();
+  release_wb_bounce();
   if (stage_buf_) {
     (void)cudaFreeHost(stage_buf_);
     stage_buf_ = nullptr;
@@ -863,6 +916,10 @@ void StepExecutor::commit_pending_wb(size_t slot) {
   if (!wb_pending_[slot]) return;
   CK(cudaEventSynchronize(wb_done_[slot]));
   for (const auto& wb : pending_wb_[slot]) {
+    if (wb.bounce_src) {
+      const auto& rec = table_.get(wb.object);
+      if (rec.host_ptr()) std::memcpy(rec.host_ptr() + wb.offset, wb.bounce_src, wb.bytes);
+    }
     table_.add_host_valid_range(wb.object, wb.offset, wb.bytes);
     table_.clear_dirty_range(wb.object, wb.offset, wb.bytes);
   }
@@ -1202,9 +1259,18 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       CK(cudaStreamWaitEvent(copy_stream_, compute_done_step_[max_overlap_step], 0));
     }
 
-    auto same_host_alloc = [](const ResolvedPull& a, const ResolvedPull& b) -> bool {
+    auto same_host_alloc = [&](const ResolvedPull& a, const ResolvedPull& b) -> bool {
       if (a.staged && b.staged) return true;  // both inside single contiguous stage_buf_
       if (a.staged != b.staged) return false;
+      const auto& rec_a = table_.get(a.piece->object);
+      const auto& rec_b = table_.get(b.piece->object);
+      // Objects packed inside the same ObjectTable VMM pinned arena segment share one cuMemAddressReserve VA:
+      // cudaMemcpyAsync spans contiguous 2 MiB VMM handles mapped in one reservation cleanly.
+      if (!rec_a.external_host && !rec_b.external_host &&
+          rec_a.host_tier == HostTier::pinned && rec_b.host_tier == HostTier::pinned &&
+          rec_a.host_alloc_base() != nullptr && rec_a.host_alloc_base() == rec_b.host_alloc_base()) {
+        return true;
+      }
       unsigned long long id_a = 0, id_b = 0;
       const auto& drv = vmm::driver();
       if (drv.pointer_get_attr(&id_a, CU_POINTER_ATTRIBUTE_BUFFER_ID, reinterpret_cast<CUdeviceptr>(a.src)) !=
@@ -1822,6 +1888,18 @@ void StepExecutor::end_step(size_t step_index) {
       pending_wb_[cur].clear();
       uint64_t step_d2h_bytes = 0;
       uint64_t step_d2h_ops = 0;
+      constexpr size_t kMaxAsyncWbSlotBytes = size_t(64) << 20;
+      size_t pageable_slot_need = 0;
+      for (const auto& p : step.write_back) {
+        if (p.bytes == 0) continue;
+        const auto& rec = table_.get(p.object);
+        if (rec.host_tier == HostTier::pageable && p.bytes <= kMaxAsyncWbSlotBytes) {
+          pageable_slot_need += (p.bytes + 255u) & ~size_t(255u);
+        }
+      }
+      const bool use_slot_bounce = (pageable_slot_need > 0 && pageable_slot_need <= kMaxAsyncWbSlotBytes);
+      if (use_slot_bounce) ensure_wb_bounce_slot(cur, pageable_slot_need);
+      size_t wb_bounce_off = 0;
       for (const auto& p : step.write_back) {
         if (p.bytes == 0) continue;
         const auto& rec = table_.get(p.object);
@@ -1830,8 +1908,21 @@ void StepExecutor::end_step(size_t step_index) {
         if (wb_arena_off == kNoArenaOffset && rec.is_arena_bound() && table_.stream_arena_ptr()) {
           wb_arena_off = size_t(dev_src - table_.stream_arena_ptr());
         }
-        CK(cudaMemcpyAsync(rec.host_ptr() + p.offset, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
-        pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off});
+        if (rec.host_tier == HostTier::pageable) {
+          if (use_slot_bounce && p.bytes <= kMaxAsyncWbSlotBytes) {
+            uint8_t* const bptr = wb_bounce_slots_[cur] + wb_bounce_off;
+            wb_bounce_off += (p.bytes + 255u) & ~size_t(255u);
+            CK(cudaMemcpyAsync(bptr, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
+            pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off, bptr});
+          } else {
+            copy_d2h_host_aware(rec.host_ptr() + p.offset, HostTier::pageable, dev_src, p.bytes, copy_stream_);
+            table_.add_host_valid_range(p.object, p.offset, p.bytes);
+            table_.clear_dirty_range(p.object, p.offset, p.bytes);
+          }
+        } else {
+          CK(cudaMemcpyAsync(rec.host_ptr() + p.offset, dev_src, p.bytes, cudaMemcpyDeviceToHost, copy_stream_));
+          pending_wb_[cur].push_back({p.object, p.offset, p.bytes, wb_arena_off, nullptr});
+        }
         stats_.d2h_bytes += p.bytes;
         ++stats_.write_back_ops;
         step_d2h_bytes += p.bytes;
@@ -1845,8 +1936,10 @@ void StepExecutor::end_step(size_t step_index) {
         trace_steps_[step_index].d2h_bytes += step_d2h_bytes;
         trace_steps_[step_index].d2h_ops += step_d2h_ops;
       }
-      CK(cudaEventRecord(wb_done_[cur], copy_stream_));
-      wb_pending_[cur] = 1;
+      if (!pending_wb_[cur].empty()) {
+        CK(cudaEventRecord(wb_done_[cur], copy_stream_));
+        wb_pending_[cur] = 1;
+      }
     }
 
     // Track arena intervals released by this step for overlap-aware GPU WAR fencing in subsequent issue_pull calls.
