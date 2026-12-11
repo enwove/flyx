@@ -146,7 +146,7 @@ void PagedRuntime::retire_resident_holds() noexcept {
   }
   fixed_resident_holds_.clear();
   resident_holds_.clear();
-  pool_valid_contents_.clear();
+  clear_pool_valid_contents();
 }
 
 void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
@@ -334,7 +334,7 @@ void PagedRuntime::unpin_resident_object(int tid) {
   }
   if (table_.get(tid).is_pool_resident()) {
     table_.unbind_resident_pool_range(tid);
-    pool_valid_contents_.erase(tid);
+    erase_pool_valid_tid(tid);
     return;
   }
   for (auto it = fixed_resident_holds_.begin(); it != fixed_resident_holds_.end(); ++it) {
@@ -935,14 +935,44 @@ bool PagedRuntime::is_pool_contents_valid(int tid, size_t bytes) const {
   return dit != decode_pool_layout_.end() && dit->second.offset == it->second.offset;
 }
 
+void PagedRuntime::clear_pool_valid_contents() noexcept {
+  pool_valid_contents_.clear();
+  pool_valid_spans_.clear();
+}
+
+void PagedRuntime::erase_pool_valid_tid(int tid) noexcept {
+  const auto it = pool_valid_contents_.find(tid);
+  if (it == pool_valid_contents_.end()) return;
+  const auto sit = pool_valid_spans_.find(it->second.offset);
+  if (sit != pool_valid_spans_.end() && sit->second.tid == tid) {
+    pool_valid_spans_.erase(sit);
+  }
+  pool_valid_contents_.erase(it);
+}
+
 void PagedRuntime::mark_pool_contents_valid(int tid, size_t offset, size_t bytes) {
   const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
   if (!cur_va || bytes == 0) return;
   if (cur_va != pool_valid_va_base_) {
-    pool_valid_contents_.clear();
+    clear_pool_valid_contents();
     pool_valid_va_base_ = cur_va;
   }
-  pool_valid_contents_[tid] = PoolSlot{tid, offset, bytes};
+  // Physical pool invariant: writing `tid` into [offset, offset + bytes) invalidates `tid`'s prior slot (if any)
+  // AND any other previously valid object whose pool span overlaps [offset, offset + bytes).
+  erase_pool_valid_tid(tid);
+  const size_t hi = offset + bytes;
+  auto sit = pool_valid_spans_.lower_bound(offset);
+  if (sit != pool_valid_spans_.begin()) {
+    auto prev = std::prev(sit);
+    if (prev->second.offset + prev->second.bytes > offset) sit = prev;
+  }
+  while (sit != pool_valid_spans_.end() && sit->second.offset < hi) {
+    pool_valid_contents_.erase(sit->second.tid);
+    sit = pool_valid_spans_.erase(sit);
+  }
+  const PoolSlot slot{tid, offset, bytes};
+  pool_valid_contents_[tid] = slot;
+  pool_valid_spans_[offset] = slot;
 }
 
 void PagedRuntime::grow_stream_arena(size_t target_bytes, VmmStats* stats) {
@@ -956,6 +986,8 @@ void PagedRuntime::grow_stream_arena(size_t target_bytes, VmmStats* stats) {
   // host copy left to reload from.
   for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
     if (it->second.offset + it->second.bytes > mapped_before) {
+      const auto sit = pool_valid_spans_.find(it->second.offset);
+      if (sit != pool_valid_spans_.end() && sit->second.tid == it->first) pool_valid_spans_.erase(sit);
       it = pool_valid_contents_.erase(it);
     } else {
       ++it;
@@ -984,7 +1016,7 @@ void PagedRuntime::mark_runtime_populated(int tid, size_t bytes) {
 
 void PagedRuntime::clear_runtime_populated(int tid) {
   runtime_populated_.erase(tid);
-  pool_valid_contents_.erase(tid);
+  erase_pool_valid_tid(tid);
 }
 
 std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights() const {
@@ -1109,7 +1141,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     prefill_pool_end_bytes_ = 0;
     prefill_arena_end_bytes_ = 0;
     pool_valid_va_base_ = 0;
-    pool_valid_contents_.clear();
+    clear_pool_valid_contents();
     runtime_populated_.clear();
     shared_phase_pool_enabled_ = false;
     has_seen_phase2_ = false;
@@ -2905,7 +2937,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
 
     const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
     if (cur_va != pool_valid_va_base_) {
-      pool_valid_contents_.clear();
+      clear_pool_valid_contents();
       pool_valid_va_base_ = cur_va;
     }
     if (plan->phase == 0u) {
@@ -2927,10 +2959,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             }
           }
         }
-        if (clobbered)
+        if (clobbered) {
+          const auto sit = pool_valid_spans_.find(lo);
+          if (sit != pool_valid_spans_.end() && sit->second.tid == it->first) pool_valid_spans_.erase(sit);
           it = pool_valid_contents_.erase(it);
-        else
+        } else {
           ++it;
+        }
       }
     } else if (plan->phase == 1u) {
       // Keep only decode pool entries whose (offset, bytes) still match decode_pool_layout_.
@@ -2938,6 +2973,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         const auto dit = decode_pool_layout_.find(it->first);
         if (dit == decode_pool_layout_.end() || dit->second.offset != it->second.offset ||
             dit->second.bytes != it->second.bytes) {
+          const auto sit = pool_valid_spans_.find(it->second.offset);
+          if (sit != pool_valid_spans_.end() && sit->second.tid == it->first) pool_valid_spans_.erase(sit);
           it = pool_valid_contents_.erase(it);
         } else {
           ++it;
@@ -2955,8 +2992,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             break;
           }
         }
-        if (clobbered) it = pool_valid_contents_.erase(it);
-        else ++it;
+        if (clobbered) {
+          const auto sit = pool_valid_spans_.find(lo);
+          if (sit != pool_valid_spans_.end() && sit->second.tid == it->first) pool_valid_spans_.erase(sit);
+          it = pool_valid_contents_.erase(it);
+        } else {
+          ++it;
+        }
       }
     }
     for (const auto& slot : inplace_valid_pool_slots) {
