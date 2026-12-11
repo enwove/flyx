@@ -3516,12 +3516,14 @@ void swiglu_moe_q8(const float* gu, int ld_gu, int I, int rows, const MoeScratch
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc,
                      const Launch& L, bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8,
-                     const ExpertMat* W_up) {
+                     const ExpertMat* W_up, const ExpertGroupTable* gt) {
+  if (gt && (!gt->group_base || gt->group_experts <= 0))
+    throw std::logic_error("moe_bank_gate_up: invalid ExpertGroupTable");
   if (!W.packed() && W.q && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8) {
     ExpertMat up_view;
     if (W_up) up_view = nvfp4_q8_view(*W_up);
     return moe_bank_gate_up(x, ldx, nvfp4_q8_view(W), eidx, rows, top_k, I, K, mact, fuse_act, out, ld_out, sc, L,
-                            q8_ready, act_bf16, bank, act8, W_up ? &up_view : nullptr);
+                            q8_ready, act_bf16, bank, act8, W_up ? &up_view : nullptr, gt);
   }
   check_bank(bank, W, rows, top_k, sc, L);
   const int first = bank.first;
@@ -3660,8 +3662,9 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       const int M = rc * top_k;
       // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
       // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
+      // (whole experts: SiTU's GEMMs on W's own planes; a group table's experts take the tile or the tensor cores)
       const MoeTaskRows task = moe_task_rows(
-          L, W, can_q8 && has_sc && (!fuse_act || moe_act_base(mact)) ? rc : 0, K,  // (whole experts: SiTU's GEMMs)
+          L, W, can_q8 && has_sc && !gt && (!fuse_act || moe_act_base(mact)) ? rc : 0, K,
           (!W_up && can_q8 && has_sc && !ops->rounds_only)
               ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
               : 0);
@@ -3674,7 +3677,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       // moe_situ=exact's sequence applies to SwiGLU and SiTU alone (moe_act_base): the others have no exact form.
       ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, task.mma,
               moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), task.expert, L, act_bf16,
-              moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up, nullptr);
+              moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up, gt);
     }
     return grouped;
   }
@@ -3759,11 +3762,13 @@ namespace {
 bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, const float* bias,
-                   const uint8_t* act8, const NextNorm& then, bool q8_ready) {
+                   const uint8_t* act8, const NextNorm& then, bool q8_ready, const ExpertGroupTable* gt = nullptr) {
+  if (gt && (!gt->group_base || gt->group_experts <= 0))
+    throw std::logic_error("moe_down_rows: invalid ExpertGroupTable");
   // An NVFP4 expert file's q8 rounds (q8exact) on the planes' 8-bit view: moe_down's calls as a bank's
   if (!W.packed() && W.q && !act_bf16 && moe_nvfp4_rounds_kind(L, rows) == kNvfp4RoundsQ8)
     return moe_down_rows(act, ld_act, nvfp4_q8_view(W), eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L,
-                         nullptr, grouped, dispatch, bias, act8, then, q8_ready);
+                         nullptr, grouped, dispatch, bias, act8, then, q8_ready, gt);
   check_bank(dispatch.range, W, rows, top_k, sc, L);
   const int first = dispatch.range.first;
   if ((dispatch.defer_reduce || first >= 0) && (!sc || !sc->down_buf))
@@ -3908,7 +3913,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
           stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
         stage_q8_dependent(ac, ld_act, K, M, *sc, ops->mins, L);
       const MoeTaskRows task = moe_task_rows(
-          L, W, can_q8 && has_sc ? rc : 0, K,
+          L, W, can_q8 && has_sc && !gt ? rc : 0, K,  // (whole experts on W's own planes, as the gate|up GEMM's)
           can_q8 && has_sc && !ops->rounds_only ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
                                                 : 0);
       int mt = 0;
@@ -3930,7 +3935,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       }
       const bool wrote_buf =
           ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, task.mma,
-                    moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), task.expert, L, dispatch.range, bias, nullptr);
+                    moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), task.expert, L, dispatch.range, bias, gt);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);
@@ -4111,12 +4116,26 @@ void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& 
     throw std::runtime_error("moe_bank_down_grouped_nvfp4: K must be multiple of 64");
 }
 
+bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                              const Launch& L) {
+  if (rows <= 0 || !W_meta.packed() || !W_meta.blk.q8) return false;
+  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8 || W_meta.blk.bf16 || W_meta.blk.dtype == FLYX_DT_GGML_MXFP4)
+    return false;
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(W_meta.blk.dtype);
+  if (!ops || !sc || !sc->tasks || !sc->pairs || !sc->q8_a || !sc->down_buf) return false;
+  if (W_meta.n_experts > sc->max_experts || top_k > sc->max_top_k) return false;
+  (void)K;
+  (void)L;
+  return true;
+}
+
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, const float* bias,
-                   bool q8_ready) {
+                   bool q8_ready, const ExpertGroupTable* gt) {
   moe_down_rows(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, dispatch,
-                bias, nullptr, {}, q8_ready);
+                bias, nullptr, {}, q8_ready, gt);
 }
 
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,

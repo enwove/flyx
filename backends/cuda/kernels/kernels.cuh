@@ -3513,14 +3513,16 @@ struct BankDispatch {
   bool defer_reduce = false;
 };
 // A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.
+bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                              const Launch& L);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,
-                     const ExpertMat* W_up = nullptr);
+                     const ExpertMat* W_up = nullptr, const ExpertGroupTable* gt = nullptr);
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch,
-                   const float* bias = nullptr, bool q8_ready = false);
+                   const float* bias = nullptr, bool q8_ready = false, const ExpertGroupTable* gt = nullptr);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
 // Maximum feature_tap planes passed by value to dspark_ctx_mix_norm_taps.
