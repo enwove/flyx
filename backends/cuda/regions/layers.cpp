@@ -3470,9 +3470,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   probe_stage(ps, "moe_router", st);
   const int ldu = s->m->need.lora;
   // A wide round's rows (wide_round_rows) take the fused layer of a block that keeps it for them
-  // (MoeBlock::wide_fused: not an adapted block): its boundary, its norm in 8 bits and, on the rows the norm staged,
-  // the fused gate|up where its tasks are whole experts, else the pair as the generic layer runs it.  Any other layer
-  // of a round of more than FLYX_MAX_ROWS rows is the generic one, its boundary too.
+  // (MoeBlock::wide_fused: no paged expert groups, no adapter): its boundary, its norm in 8 bits and, on the rows
+  // the norm staged, the fused gate|up where its tasks are whole experts, else the pair as the generic layer runs it.
+  // Any other layer of a round of more than FLYX_MAX_ROWS rows is the generic one, its boundary too.
   const bool wide = ps.round && R > FLYX_MAX_ROWS;
   if (wide && fused_boundary && !(wide_round_rows(ps, R) && f.wide_fused())) return moe_layer(ps, f, false);
 

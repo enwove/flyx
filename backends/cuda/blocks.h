@@ -551,10 +551,12 @@ struct MoeBlock {
   LoopWeights loop_ctrl;
   int sconv = -1, sconv_offset = 0;
   // Whether a wide round's rows (more than FLYX_MAX_ROWS) take this block's fused layer (regions/layers.cpp:
-  // moe_layer): every expert the GPU's own, gate|up one matrix, no shared expert or MLP beside the experts, the block
-  // a layer of its own, no adapter.  Any other block runs the generic layer on such rows.
+  // moe_layer): every expert the GPU's own and none in paged groups, gate|up one matrix, no shared expert or MLP
+  // beside the experts, the block a layer of its own, no adapter.  Any other block runs the generic layer on such
+  // rows.
   bool wide_fused() const {
-    return !mapped && !cold_gu && !body_only && !separate_gate_up && !shared_inter && mlp < 0 && !lora;
+    return !mapped && paged_groups.empty() && !cold_gu && !body_only && !separate_gate_up && !shared_inter &&
+           mlp < 0 && !lora;
   }
   // Gemma 4's (ABI 91): the router's own input rmsnorm(x) * router_in (router_in: its scale times router_mul times
   // the norm's weight, null: the router reads the experts' normed rows); the routed weights times expert_scale [E];
