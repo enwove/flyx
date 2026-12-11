@@ -4446,8 +4446,7 @@ void test_inkling2_moe() {
             const double ref = double(gu_rs[size_t(e)]) * dot;
             const double abs_sum = std::fabs(double(gu_rs[size_t(e)])) * raw_abs;
             const double tol = 4.0 * gu_bound * abs_sum + 1e-6;
-            same_gu = same_gu && std::fabs(double(fast) - ref) <= tol && std::fabs(double(g) - ref) <= tol &&
-                      std::fabs(double(fast) - double(g)) <= tol;
+            same_gu = same_gu && fast == g && std::fabs(double(g) - ref) <= tol;
           }
           for (int i = 0; i < I; ++i) {
             lo[size_t(i)] = float(g_raw[p * 2 * I + i]);
@@ -4467,16 +4466,15 @@ void test_inkling2_moe() {
             const double ref = double(dn_rs[size_t(e)]) * dot;
             const double abs_sum = std::fabs(double(dn_rs[size_t(e)])) * raw_abs;
             const double tol = 4.0 * dn_bound * abs_sum + 1e-6;
-            same_dn = same_dn && std::fabs(double(fast) - ref) <= tol && std::fabs(double(g) - ref) <= tol &&
-                      std::fabs(double(fast) - double(g)) <= tol;
+            same_dn = same_dn && fast == g && std::fabs(double(g) - ref) <= tol;
           }
         }
         expect_bits("nvfp4 q8 rounds, exact SiTU: fused == situ_rows", g_act, g_act_u);
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's fast dots approximate the raw gate|up (tolerance)\n",
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU split-plane dot matches raw gate|up bit for bit (0 ULP)\n",
                     same_gu ? "ok" : "FAIL");
         std::printf("  %-4s nvfp4 q8 rounds: the CPU path's exact SiTU gives the kernel's activation bit for bit\n",
                     same_act ? "ok" : "FAIL");
-        std::printf("  %-4s nvfp4 q8 rounds: the CPU path's fast dots approximate each pair's down rows (tolerance)\n",
+        std::printf("  %-4s nvfp4 q8 rounds: the CPU split-plane dot matches each pair's down rows bit for bit (0 ULP)\n",
                     same_dn ? "ok" : "FAIL");
         g_fail += !same_gu + !same_act + !same_dn;
         for (void* q : {(void*)raw, (void*)act, (void*)act_u, (void*)y}) cudaFree(q);

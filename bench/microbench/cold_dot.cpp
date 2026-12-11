@@ -103,15 +103,18 @@ int cold_dot_bench(int argc, char** argv) {
         std::copy_n(payload.data(), p_expert, payload.data() + n * p_expert);
         std::copy_n(scales.data(), s_expert, scales.data() + n * s_expert);
       }
-      std::vector<uint8_t> tmp(cold_split_scratch_bytes(cols));
+      std::vector<const ColdQ8*> qptrs(static_cast<size_t>(count));
+      std::vector<int> out_rows(static_cast<size_t>(count));
+      for (int r = 0; r < count; ++r) {
+        qptrs[size_t(r)] = q.data() + size_t(r) * size_t(cols / 32);
+        out_rows[size_t(r)] = r;
+      }
       auto pass = [&](size_t bank) {
         const auto* p = payload.data() + bank * p_expert;
         const auto* s = scales.data() + bank * s_expert;
         pool.run(rows, [&](size_t first, size_t last) {
-          for (size_t j = first; j < last; ++j)
-            for (int r = 0; r < count; ++r)
-              output[size_t(r) * rows + j] = cold_split_f32_dot(type.dtype, p + j * p_stride, s + j * s_stride,
-                                                           fin.data() + size_t(r) * cols, cols, tmp.data(), type.isa);
+          cold_split_q8_project(type.dtype, p, p_stride, s, s_stride, int(first), int(last), cols, qptrs.data(),
+                                out_rows.data(), count, 1.f, output.data(), size_t(rows), type.isa);
         });
       };
       pass(0);

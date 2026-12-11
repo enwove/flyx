@@ -880,7 +880,9 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         const ColdMoeCost c1 = req.speeds->price_cold_moe_ms(
             1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/true);
         const double best_gpu_1 = std::min(c1.gpu_mapped_ms, c1.gpu_gather_ms);
-        const double best_cpu_1 = std::min(c1.cpu_overlap_ms, c1.hybrid_split_ms);
+        // Paged ComputeTarget::cpu hands 100% of the layer's cold experts to HybridPool (Strategy A: cpu_overlap_ms),
+        // not a concurrent 50/50 DDR split (Strategy C). Price the strategy actually executed.
+        const double best_cpu_1 = c1.cpu_overlap_ms;
         layer_gpu_r1_ms[exp_layer] += best_gpu_1;
         layer_cpu_r1_ms[exp_layer] += best_cpu_1;
 
@@ -899,7 +901,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
               dec_rows, hot_gpu_n, double(cold_exp_bytes), cold_flops_n, exp_cold_n, handoff_n,
               /*allow_cpu_compute=*/true);
           layer_gpu_rn_ms[exp_layer] += std::min(cn.gpu_mapped_ms, cn.gpu_gather_ms);
-          layer_cpu_rn_ms[exp_layer] += std::min(cn.cpu_overlap_ms, cn.hybrid_split_ms);
+          layer_cpu_rn_ms[exp_layer] += cn.cpu_overlap_ms;
         }
       }
       for (const auto& [p, gpu1] : layer_gpu_r1_ms) {

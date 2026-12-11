@@ -15611,17 +15611,23 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     flyx_seq_size sz{};
     if (api_->seq_size(bm_, &sl, &sz) == 0) {
       in.pending_unpaged_session_device_bytes = sz.unpaged_device;
-      // On WDDM / paged GPU memory, mi.reserve_floor already enforces DXGI local-segment budget (~768-850 MiB below
-      // total) and allocator pieces_floor (256 MiB), and sz.unpaged_device already includes arena_pad and round-graph
-      // room. Keep 160 MiB extra for steady decode (shape.rows == 0) to absorb lazy cuBLASLt/driver metadata +
-      // carried prefill workspace + WDDM desktop jitter without tripping lower_prefill's reserve check, and 256 MiB
-      // for prefill.
-      if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0 &&
-          sz.unpaged_device > 0) {
-        in.pending_unpaged_session_device_bytes += (shape.rows == 0) ? (288ull << 20) : (256ull << 20);
-      }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }
+  }
+  // On WDDM / paged GPU memory, always keep steady headroom OUTSIDE the session==0 guard: once a session opens,
+  // its unpaged device allocation is already subtracted from mi.free, so dropping the WDDM pad lets post-prefill
+  // decode R_home expand into the DXGI local-segment cliff (causing silent WDDM page-out thrashing and OOM on the
+  // next prompt's seq_new / cuMemSetAccess).
+  if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0) {
+    // Windows WDDM cudaMalloc enforces kPagedFloor (768 MiB) on every allocation (hybrid_visit, CUDA graphs, seq_new),
+    // whereas device_reserve_floor_bytes reports the 2 MiB VMM pieces_floor (256 MiB) when DXGI has headroom.
+    // Ensure total reserve covers at least kPagedFloor (768 MiB) plus steady/prefill headroom (256 / 128 MiB).
+    constexpr uint64_t kWddmMallocFloor = 768ull << 20;
+    const uint64_t floor_gap = (in.gpu_memory_paged && in.device_reserve_floor_bytes < kWddmMallocFloor)
+                                   ? (kWddmMallocFloor - in.device_reserve_floor_bytes)
+                                   : 0ull;
+    const uint64_t dynamic_headroom = (shape.rows == 0) ? (512ull << 20) : (256ull << 20);
+    in.pending_unpaged_session_device_bytes += floor_gap + dynamic_headroom;
   }
 
   if (shape.rows > 0 && (api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {

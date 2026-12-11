@@ -70,13 +70,20 @@ void HybridPool::work(int index) {
       --sleeping_;
       continue;
     }
-    // The helpers block between visits: the lead wakes them as it starts one (a visit's chunks outlast their
-    // wake-up), so a decoding round keeps one core spinning, not the pool's.
+    // Keep helpers spinning on cursor_ while a decode round is active (within awake_until_) so the 48 sub-100us
+    // layer visits do not pay 96 OS scheduler condition_variable wakes per round (~3-5 ms on Windows). Once idle past
+    // awake_until_ (50 ms), helpers block on visit_cv_ with zero CPU burn.
+    if (now_ns() < awake_until_.load(std::memory_order_relaxed)) {
+      relax();
+      continue;
+    }
     std::unique_lock lock(visit_mu_);
-    ++helpers_waiting_;
-    visit_cv_.wait_for(lock, std::chrono::milliseconds(200),
-                       [&] { return stop_.load() || visits_started_ != seen; });
-    --helpers_waiting_;
+    helpers_waiting_.fetch_add(1, std::memory_order_seq_cst);
+    visit_cv_.wait_for(lock, std::chrono::milliseconds(200), [&] {
+      return stop_.load(std::memory_order_relaxed) || visits_started_ != seen ||
+             now_ns() < awake_until_.load(std::memory_order_acquire);
+    });
+    helpers_waiting_.fetch_sub(1, std::memory_order_relaxed);
     seen = visits_started_;
   }
 }
@@ -232,9 +239,13 @@ void HybridPool::wake(bool hands_off) {
   round_sample_ns_.store(last && now - last < int64_t(kRoundMaxMs) * 1000000 ? now - last : 0,
                          std::memory_order_relaxed);
   launches_.fetch_add(1, std::memory_order_release);
-  if (hands_off && sleeping_.load()) {
+  if (hands_off && sleeping_.load(std::memory_order_seq_cst)) {
     std::lock_guard lock(sleep_mu_);
     sleep_cv_.notify_all();
+  }
+  if (hands_off && helpers_waiting_.load(std::memory_order_seq_cst) > 0) {
+    std::lock_guard lock(visit_mu_);
+    visit_cv_.notify_all();
   }
 }
 
@@ -298,10 +309,7 @@ bool HybridPool::take_chunk(int worker_index) {
             const size_t q = size_t(hj.out_rows[r]);
             const float* gu = v.gu_scratch.data() + q * v.N;
             float* act = v.act_float.data() + q * size_t(v.I);
-            if (v.situ_beta > 0)
-              cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
-            else
-              for (int i = 0; i < v.I; ++i) act[i] = ops::silu(gu[i]) * gu[v.I + i];
+            cold_situ_exact(gu, gu + v.I, v.I, v.situ_beta, v.situ_linear_beta, act);
             if (v.down_dtype != FLYX_DT_GGML_Q4_K)
               prepare_cold_q8(act, v.act_q8.data() + q * size_t(v.I / 32), v.I, isa_);
           }
@@ -313,13 +321,11 @@ bool HybridPool::take_chunk(int worker_index) {
             v.answered.store(true, std::memory_order_release);
           } else {
             v.chunks.store(gu_chunks + v.down_chunks, std::memory_order_release);
-            bool wake = false;
-            {
+            if (helpers_waiting_.load(std::memory_order_seq_cst) > 0) {
               std::lock_guard lock(visit_mu_);
               ++visits_started_;
-              wake = helpers_waiting_.load(std::memory_order_relaxed) > 0;
+              visit_cv_.notify_all();
             }
-            if (wake) visit_cv_.notify_all();
           }
         }
       }
@@ -1166,11 +1172,11 @@ bool HybridPool::start(Box& b, uint32_t bell) {
   v.chunks.store(v.gu_chunks, std::memory_order_release);
   ++visit_id_;
   cursor_.store(visit_id_ << 32, std::memory_order_release);
-  {
+  if (helpers_waiting_.load(std::memory_order_seq_cst) > 0) {
     std::lock_guard lock(visit_mu_);
     ++visits_started_;
+    visit_cv_.notify_all();
   }
-  if (helpers_waiting_.load(std::memory_order_relaxed)) visit_cv_.notify_all();
   return true;
 }
 

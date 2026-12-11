@@ -47,10 +47,31 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       out->choice = 1;
     }
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
-    // The GPU-order CPU arithmetic was removed in Gate 4 (expert_cpu_order is a deprecated no-op): the load never
-    // uses it. exact_situ stays live (the GPU's exact SiTU): set honestly. The ABI struct layout is unchanged.
-    out->cpu_gpu_order = false;
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
+    // Split-plane CPU cold kernels (cold_q8.cpp) reproduce GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream
+    // warp xor-tree) for NVFP4 (under kNvfp4RoundsQ8) and Q8_0 (q8) experts. Report cpu_gpu_order=true only when
+    // every MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases.
+    bool all_moe_bit_exact = false;
+    bool any_moe = false;
+    auto mat_bit_exact = [&](const ExpertMat& mat) -> bool {
+      if (mat.packed()) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
+      return mat.q && mat.s && out->rounds == kNvfp4RoundsQ8;
+    };
+    if (out->exact_situ) {
+      all_moe_bit_exact = true;
+      for (const auto& b : m->blocks) {
+        if (!std::holds_alternative<MoeBlock>(b)) continue;
+        any_moe = true;
+        const auto& moe = std::get<MoeBlock>(b);
+        const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
+        if (!base_act || moe.act.bias || moe.separate_gate_up || moe.down_b || !mat_bit_exact(moe.gate_up) ||
+            !mat_bit_exact(moe.down)) {
+          all_moe_bit_exact = false;
+          break;
+        }
+      }
+    }
+    out->cpu_gpu_order = any_moe && all_moe_bit_exact;
     PathRates r{};
     uint64_t machine = 0;
     {

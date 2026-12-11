@@ -620,6 +620,10 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
   st.owned_hybrid_K = max_K;
   st.owned_hybrid_N = max_N;
   st.hybrid_pool = st.owned_hybrid_pool.get();
+  if (any_down) {
+    st.owned_hybrid_pool->set_mode(1, true);
+    st.owned_hybrid_pool->set_mode(kHybridTakeWideRows, true);
+  }
   if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
   m->offload->set_paged_hybrid(st.owned_hybrid_pool.get(), any_down, max_K, max_N);
 

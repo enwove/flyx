@@ -269,7 +269,10 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
         out->host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
         if (!(out->pcie_mapped_bytes_per_ms > 0.0)) out->pcie_mapped_bytes_per_ms = out->host_read_bytes_per_ms;
       } else if (pf.link_mapped > 0.0) {
-        out->host_read_bytes_per_ms = pf.link_mapped / 1000.0;
+        // When paged weights skipped legacy mapped_experts measurement, guard against conservative bulk link_mapped
+        // undercounting zero-copy MoE kernel reads (which reach ~0.95 * PCIe H2D on Gen4/Gen5 links).
+        const double link_floor = (pf.link > 0.0) ? (pf.link * 0.95 / 1000.0) : 0.0;
+        out->host_read_bytes_per_ms = std::max(pf.link_mapped / 1000.0, link_floor);
       } else if (pf.link > 0.0) {
         out->host_read_bytes_per_ms = pf.link / 1000.0;
       }
@@ -277,9 +280,9 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
       // P2 fix: select hybrid_dot and cpu_cold_flops strictly for the model's active rounds mode (pf.rounds),
       // never std::max across unrelated vec/q8 kernels!
       const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
-      // Gate 4 (docs/design/numerics.md): only rounds==0 (vec) shares bit-identical CPU/GPU cold-expert arithmetic;
-      // q8 (rounds==1) uses ggml AVX sum order on CPU vs warp dp4a on GPU, and mma (rounds==2) has no CPU kernel.
-      out->cpu_cold_bit_exact_with_gpu = (rounds_idx == 0);
+      // Gate 4 (docs/design/numerics.md): backend sets pf.cpu_gpu_order=true only when every MoE layer's CPU
+      // split-plane kernel matches GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP), paired with exact SiTU/SwiGLU.
+      out->cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order && pf.exact_situ);
       const double active_hyb_dot = (rounds_idx >= 0) ? pf.hybrid_dot[rounds_idx] : 0.0;
       const double active_cpu_flops = (rounds_idx >= 0) ? pf.cpu_cold_flops[rounds_idx] : 0.0;
       const double all_cpu_dot = std::max(pf.cpu_dot[0], pf.cpu_dot[1]);

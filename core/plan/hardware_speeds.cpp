@@ -154,7 +154,7 @@ double HardwareSpeeds::price_host_compute_ms(uint64_t cold_weight_bytes, uint64_
   const double flop_ms =
       (cold_flops > 0.0 && cpu_cold_flops_per_ms > kMinRate) ? (cold_flops / cpu_cold_flops_per_ms) : 0.0;
   const double handoff_xfer_ms = (row_handoff_bytes > 0) ? (double(row_handoff_bytes) / xfer_rate) : 0.0;
-  // Mailbox wake + activation handoff floor (WDDM/host doorbell + quantize sync; 0 on pure CPU backend).
+  // Host doorbell poll + activation handoff floor (0 on pure CPU backend).
   const double wake_floor_ms = is_cpu_backend ? 0.0 : std::max(0.045, gpu_launch_overhead_ms * 3.0);
   return std::max(bw_ms, flop_ms) + handoff_xfer_ms + wake_floor_ms;
 }
@@ -190,11 +190,15 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
     out.gpu_gather_ms = std::numeric_limits<double>::infinity();
   }
 
+  // Serial GPU-stream kernels required around every hybrid visit (hybrid_publish before hot; hybrid_wait,
+  // hybrid_finish_gu, hybrid_stage_q8_late, hybrid_finish_dn, moe_sum_slots after hot) cannot hide behind hot_gpu_ms.
+  const double serial_hybrid_gpu_ms = is_cpu_backend ? 0.0 : std::max(0.035, gpu_launch_overhead_ms * 5.0);
+
   // Strategy A: Post-router CPU cold overlap (Gate 4: auto requires cpu_cold_bit_exact_with_gpu).
   const bool cpu_eligible = force_cpu_compute || (allow_cpu_compute && cpu_cold_bit_exact_with_gpu);
   if (cpu_eligible && (cpu_cold_bytes_per_ms > kMinRate || force_cpu_compute)) {
     const double t_cpu = price_host_compute_ms(uint64_t(std::ceil(B)), row_handoff_bytes, F);
-    out.cpu_overlap_ms = std::max(hot, t_cpu);
+    out.cpu_overlap_ms = std::max(hot, t_cpu) + serial_hybrid_gpu_ms;
   } else {
     out.cpu_overlap_ms = std::numeric_limits<double>::infinity();
   }
@@ -222,7 +226,7 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
       const double alpha = std::clamp((hot + t_gpu_full - handoff_base) / denom, 0.05, 0.95);
       const double t_g = hot + (1.0 - alpha) * t_gpu_full;
       const double t_c = alpha * t_cpu_work_full + handoff_base;
-      const double t_split = std::max(t_g, t_c);
+      const double t_split = std::max(t_g, t_c) + serial_hybrid_gpu_ms;
       if (t_split < out.hybrid_split_ms) {
         out.hybrid_split_ms = t_split;
         out.hybrid_cpu_share = alpha;
