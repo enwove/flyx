@@ -25,14 +25,14 @@ inline constexpr bool rel_flash_heads(int sku, int nh, int nkv, int hd, bool fp8
   return false;
 }
 
-// The block relative attention's prompt pass takes where option attn_gqa_block leaves it to the GPU's table (1), as
+// The block relative attention's prompt pass takes where option attn_gqa_block leaves it to the GPU's table (-1), as
 // the option's values count the blocks: 0 one query head a block (k_rel_flash_prefill, k_rel_flash_prefill_hd128_fast
 // with full tiles), 1 a K/V head's three query heads with 32 rows of each (k_rel_flash_prefill_gqa3), 2 the three with
 // 64 rows of each (its four row warps a head; where d_rel > 32 or the pass has 32 rows or fewer, 32 of each).
 // A pass [[rel_flash_heads]] names: 0.  Else [[rel_flash_block]]'s for the head shape and the cache's dtype, whatever
 // d_rel, rel_extent and window: an entry is the measurement of the GPUs its table names, so it is asked of `own`, the
 // launch's own table (kernels.cuh's own_table: -1, none, where the GPU runs `sku` as its architecture's table).  No
-// rule: 1.
+// rule: 2, the group's 64 rows of each head wherever they fit (else its 32).
 inline constexpr int rel_flash_block(int sku, int own, int nh, int nkv, int hd, bool fp8, int d_rel, int rel_extent,
                                      int window, int rows) {
   if (rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows)) return 0;
@@ -41,7 +41,7 @@ inline constexpr int rel_flash_block(int sku, int own, int nh, int nkv, int hd, 
     if (r.sku == own && r.nh == nh && r.nkv == nkv && r.hd == hd && r.fp8 == int(fp8) && r.lo <= rows && rows <= r.hi)
       return r.attn_gqa_block;
   }
-  return 1;
+  return 2;
 }
 
 // The rows a block of the one-launch router pass (k_moe_route_pass128): 8, 16 or 24; 0: the kernel's own cuts.  For

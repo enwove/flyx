@@ -162,10 +162,9 @@ void bench_relflash(int argc, char** argv) {
   CK(cudaMemcpy(P, &host, sizeof(host), cudaMemcpyHostToDevice));
   CK(cudaDeviceSynchronize());
 
-  // The block shapes: the group as a GPU without a rule takes it, a head a block, the group with 64 rows of each head
-  // (k_rel_flash_prefill_gqa3's four row warps a head), and this GPU's table's.
+  // The block shapes, each forced by option attn_gqa_block: the group with 32 rows of each head, a head a block, the
+  // group with 64 rows of each head (k_rel_flash_prefill_gqa3's four row warps a head); and this GPU's table's.
   KernelOptions group = g_bench_opts, head = g_bench_opts, wide = g_bench_opts;
-  group.tuning = -1;
   group.attn_gqa_block = 1;
   head.attn_gqa_block = 0;
   wide.attn_gqa_block = 2;

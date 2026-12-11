@@ -928,7 +928,7 @@ void tune_rel_flash_cache(bool fp8) {
     k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(K), kv_n, 91u, -1.f, 2.f);
     k_fill_kv<<<1024, 256>>>(static_cast<kv16*>(V), kv_n, 93u, -1.f, 2.f);
   }
-  // The blocks, each forced by option attn_gqa_block (the group's 32 rows as a GPU without a rule takes them).
+  // The blocks, each forced by option attn_gqa_block (0, 1, 2: whatever a table says).
   constexpr int kBlocks = 3;
   constexpr int heads[kBlocks] = {3, 1, 3}, block_rows[kBlocks] = {32, 64, 64}, option[kBlocks] = {1, 0, 2};
   KernelOptions opt[kBlocks];

@@ -2085,16 +2085,16 @@ void test_inkling2_rel_attn() {
                     c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
       expect_bits(std::string("rel_attn attn_full_tiles == generic ") + c.name, down(d_os, size_t(c.rows) * q_dim),
                   got_o);
-      // The pass's block is a tuning table's to choose (rel_flash_block, asked as launch_rel_flash asks it: a head, or
-      // the KV head's group with 64 rows of each head): under every table that gives this pass another block than
-      // the option's own, with every option on, the same bits.
+      // The pass's block is a tuning table's to choose by default (rel_flash_block, asked as launch_rel_flash asks
+      // it: a head, or the KV head's group with 32 or 64 rows of each head): under every table that gives this pass
+      // another block than a GPU without a rule takes, with every option on, the same bits.
       staged.attn_rb_stage = staged.attn_kv_prefetch = staged.attn_full_tiles = true;
-      staged.attn_gqa_block = 1;
+      staged.attn_gqa_block = -1;
       for (int tuning = 0; tuning < tables::kSkuCount; ++tuning) {
         staged.tuning = tuning;
         const int block = rel_flash_block(staged.tuning, own_table(staged), c.nh, c.nkv, c.hd, c.fp8, c.d_rel,
                                           c.rel_extent, c.window, c.rows);
-        if (block == 1) continue;
+        if (block == 2) continue;
         rel_attention(d_qout, d_rout, kv, d_rb, d_sink, c.nh, d_gate, q_dim, c.nh, c.nkv, c.hd, c.d_rel, c.rel_extent,
                       c.window, c.rows, P, d_os, q_dim, d_part, splits, Ls);
         expect_bits(std::string("rel_attn table ") + tables::kSkus[tuning].name + " (attn_gqa_block " +

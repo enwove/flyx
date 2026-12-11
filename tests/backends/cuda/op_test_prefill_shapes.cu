@@ -27,7 +27,7 @@ std::vector<uint8_t> bytes_of(const T* p, size_t n) {
 // take no relative bias and read no uninitialized register, under compute-sanitizer too) also run against the
 // kernel without attn_full_tiles (both on the one-head kernel, which the option changes), whose bits they must give:
 // the one-head kernel with full tiles, and the pass's other blocks, a KV head's three query heads in one (the
-// grouped kernel, attn_gqa_block=1 without a table, with 32 rows of each head; attn_gqa_block=2, with 64), whose last
+// grouped kernel, attn_gqa_block=1, with 32 rows of each head; attn_gqa_block=2, with 64), whose last
 // warp holds such rows too.
 void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
   constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
@@ -60,7 +60,7 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         DevParams* P = params(ctx);
         float* out = dev<float>(size_t(rows) * q_dim);
         float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 8));
-        auto run = [&](int tuning, bool q8, bool full_tiles = true, int gqa_block = 1) {
+        auto run = [&](int tuning, bool q8, bool full_tiles = true, int gqa_block = -1) {
           KernelOptions o = base;
           o.tuning = tuning;
           o.attn_full_tiles = full_tiles;

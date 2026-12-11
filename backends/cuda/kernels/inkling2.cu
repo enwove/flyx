@@ -6017,12 +6017,12 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     // The pass's block, as option attn_gqa_block counts them: 0 a head (the kernels below), 1 a KV head's query group
-    // with 32 rows of each head, 2 the group with 64 rows of each.  The option's 1 takes the block this GPU's table
-    // gives the pass (rel_flash_block: the group's 32 rows without a rule).  The group's 64 rows run where their
-    // shared memory holds the bias rows (d_rel <= 32) and the pass has more than 32 rows; elsewhere the group's 32.
+    // with 32 rows of each head, 2 the group with 64 rows of each.  The option's default (-1) takes the block this
+    // GPU's table gives the pass (rel_flash_block: the group's 64 rows without a rule).  The group's 64 rows run where
+    // their shared memory holds the bias rows (d_rel <= 32) and the pass has more than 32 rows; elsewhere the group's 32.
     const KernelOptions& o = opts(L);
     const int block = !(nkv > 0 && nh == 3 * nkv) ? 0
-                      : o.attn_gqa_block != 1     ? o.attn_gqa_block
+                      : o.attn_gqa_block >= 0     ? o.attn_gqa_block
                       : rel_flash_block(o.tuning, own_table(o), nh, nkv, HD, FP8, d_rel, rel_extent, window, rows);
     if (block == 2) {
       static const bool ready_gqa3_w4 =

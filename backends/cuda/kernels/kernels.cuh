@@ -315,10 +315,10 @@ struct KernelOptions {
                                    // in bf16 by their producers, float4 ShortConv and LoopCtrl apply
   bool attn_rb_stage = true;      // relative attention's prefill: a key tile's bias rows staged in shared memory
   bool attn_kv_prefetch = true;   // ... FP8 caches: the next key tile's rows read during this tile's compute
-  int attn_gqa_block = 1;          // ... a block takes a key/value head's whole query group (each key tile read once):
-                                   // 1 with 32 rows of each head, or the block the GPU's table gives the pass
-                                   // (rel_flash_block); 2 with 64 rows of each head where the bias rows fit (d_rel
-                                   // <= 32) and the pass has more than 32 rows, else 32; 0 a head a block
+  int attn_gqa_block = -1;         // ... a block takes a key/value head's whole query group (each key tile read once):
+                                   // 1 with 32 rows of each head; 2 with 64 rows of each head where the bias rows fit
+                                   // (d_rel <= 32) and the pass has more than 32 rows, else 32; 0 a head a block; -1
+                                   // the block the GPU's table gives the pass (rel_flash_block: 2 without a rule)
   bool attn_full_tiles = true;     // ... a warp's key tiles whose pairs are all in range and all or none biased: the
                                    // logits without a branch a pair
   bool attn_far_tiles = true;      // ... a global layer's key tiles beyond the bias extent on a kernel without the bias
