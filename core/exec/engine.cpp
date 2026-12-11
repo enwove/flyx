@@ -16257,6 +16257,7 @@ void Engine::clear_active_decode_heat() {
 bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
+  const double ingest_t0 = os::now_ms();
   std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
   if (is_decode && opt_.verbose) {
     for (const auto& lr : plan_allocator_.active_layers()) {
@@ -16306,10 +16307,10 @@ bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
                 static_cast<unsigned long long>(prev_ver),
                 static_cast<unsigned long long>(expert_heat_.version()));
     } else {
-      log::info("flyx: expert heat (%s): observed=%llu routes, shifted=%d layers, version=%llu->%llu",
+      log::info("flyx: expert heat (%s): observed=%llu routes, shifted=%d layers, version=%llu->%llu (%.1f ms)",
                 "prompt", static_cast<unsigned long long>(total_delta_routes), updated_layers,
                 static_cast<unsigned long long>(prev_ver),
-                static_cast<unsigned long long>(expert_heat_.version()));
+                static_cast<unsigned long long>(expert_heat_.version()), os::now_ms() - ingest_t0);
     }
   }
   return expert_heat_.version() != prev_ver;

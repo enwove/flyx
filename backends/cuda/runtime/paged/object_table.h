@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -416,6 +417,16 @@ class ObjectTable {
   size_t stream_arena_live_bytes_ = 0;
   std::vector<uint64_t> stream_arena_granules_;
   std::unique_ptr<int> stream_arena_audit_token_;
+  struct PoolSpanEntry {
+    size_t end = 0;
+    int id = -1;
+    bool is_resident = false;
+  };
+  // Disjoint active [lo, end) spans in stream_arena_va_ (both streaming arena bindings and resident pool bindings)
+  // for O(log N) overlap guards instead of O(N) scans over every ObjectRecord.
+  std::map<size_t, PoolSpanEntry> pool_spans_;
+  size_t pool_arena_span_count_ = 0;
+  size_t pool_resident_span_count_ = 0;
 
   uintptr_t host_scratch_va_ = 0;
   size_t host_scratch_va_bytes_ = 0;

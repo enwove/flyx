@@ -316,6 +316,7 @@ void PagedPassScope::end_step() {
   active_step_ = -1;
   m_->paged->executor().end_step(idx);
   if (has_paged_weights(m_)) {
+    record_tail_step_event(m_, idx, st_);
     if (idx + 1 == active_lists_.steps.size()) {
       pending_tail_step_ = -1;
       advance_tail_decode_preload(m_, idx, active_lists_.steps.size(), /*is_last_step=*/true);

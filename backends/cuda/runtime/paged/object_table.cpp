@@ -2322,32 +2322,29 @@ void ObjectTable::bind_arena_range(int id, size_t piece_offset, size_t bytes, si
                             std::to_string(stream_arena_mapped_bytes_) + " B) for " + rec.name);
   }
   // Runtime interval-overlap guard: no two simultaneously live streaming-arena bindings or active resident pool
-  // bindings may share pool bytes.
+  // bindings may share pool bytes. Checked in O(log N) via pool_spans_.
   const size_t new_end = arena_offset + bytes;
-  for (const auto& other : objects_) {
-    if (!other.active) continue;
-    if (other.is_pool_resident()) {
-      const size_t r_lo = other.resident_pool_offset;
-      const size_t r_hi = r_lo + other.resident_pool_bytes;
-      if (arena_offset < r_hi && r_lo < new_end) {
+  auto check_conflict = [&](const std::map<size_t, PoolSpanEntry>::const_iterator& it) {
+    if (arena_offset < it->second.end && it->first < new_end) {
+      const auto& other = objects_[size_t(it->second.id)];
+      if (it->second.is_resident) {
         throw std::logic_error("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) +
                                ", " + std::to_string(new_end) + ") for '" + rec.name +
-                               "' overlaps resident pool range [" + std::to_string(r_lo) + ", " +
-                               std::to_string(r_hi) + ") of '" + other.name + "'");
+                               "' overlaps resident pool range [" + std::to_string(it->first) + ", " +
+                               std::to_string(it->second.end) + ") of '" + other.name + "'");
       }
+      throw std::logic_error("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) +
+                             ", " + std::to_string(new_end) + ") for '" + rec.name + "' overlaps live arena binding [" +
+                             std::to_string(it->first) + ", " + std::to_string(it->second.end) + ") of '" + other.name +
+                             "'");
     }
-    if (other.arena_bindings.empty()) continue;
-    for (const auto& b : other.arena_bindings) {
-      const size_t b_end = b.arena_offset + b.bytes;
-      if (arena_offset < b_end && b.arena_offset < new_end) {
-        throw std::logic_error("paged ObjectTable::bind_arena_range: arena range [" + std::to_string(arena_offset) +
-                               ", " + std::to_string(new_end) + ") for '" + rec.name +
-                               "' overlaps live arena binding [" + std::to_string(b.arena_offset) + ", " +
-                               std::to_string(b_end) + ") of '" + other.name + "'");
-      }
-    }
-  }
+  };
+  auto it = pool_spans_.lower_bound(arena_offset);
+  if (it != pool_spans_.begin()) check_conflict(std::prev(it));
+  if (it != pool_spans_.end()) check_conflict(it);
   rec.arena_bindings.push_back({piece_offset, bytes, arena_offset});
+  pool_spans_.emplace_hint(it, arena_offset, PoolSpanEntry{new_end, id, false});
+  ++pool_arena_span_count_;
   stream_arena_live_bytes_ += bytes;
 }
 
@@ -2361,6 +2358,7 @@ void ObjectTable::unbind_arena_range(int id, size_t piece_offset, size_t bytes, 
   for (auto it = rec.arena_bindings.rbegin(); it != rec.arena_bindings.rend(); ++it) {
     if (it->piece_offset == piece_offset && it->bytes == bytes &&
         (!match_arena || it->arena_offset == arena_offset)) {
+      if (pool_spans_.erase(it->arena_offset) > 0 && pool_arena_span_count_ > 0) --pool_arena_span_count_;
       rec.arena_bindings.erase(std::next(it).base());
       stream_arena_live_bytes_ = stream_arena_live_bytes_ >= bytes ? (stream_arena_live_bytes_ - bytes) : 0;
       return;
@@ -2396,12 +2394,30 @@ void ObjectTable::unbind_arena_range(int id, size_t piece_offset, size_t bytes, 
     throw std::logic_error("paged ObjectTable::unbind_arena_range: range [" + std::to_string(piece_offset) + ", " +
                            std::to_string(piece_offset + bytes) + ") is not bound in streaming arena for " + rec.name);
   }
+  for (const auto& b : rec.arena_bindings) {
+    if (pool_spans_.erase(b.arena_offset) > 0 && pool_arena_span_count_ > 0) --pool_arena_span_count_;
+  }
   rec.arena_bindings.assign(next.rbegin(), next.rend());
+  for (const auto& b : rec.arena_bindings) {
+    pool_spans_.emplace(b.arena_offset, PoolSpanEntry{b.arena_offset + b.bytes, id, false});
+    ++pool_arena_span_count_;
+  }
   stream_arena_live_bytes_ = stream_arena_live_bytes_ >= bytes ? (stream_arena_live_bytes_ - bytes) : 0;
 }
 
 void ObjectTable::clear_all_arena_bindings() noexcept {
   for (auto& rec : objects_) rec.arena_bindings.clear();
+  if (pool_arena_span_count_ > 0) {
+    if (pool_resident_span_count_ == 0) {
+      pool_spans_.clear();
+    } else {
+      for (auto it = pool_spans_.begin(); it != pool_spans_.end();) {
+        if (!it->second.is_resident) it = pool_spans_.erase(it);
+        else ++it;
+      }
+    }
+    pool_arena_span_count_ = 0;
+  }
   stream_arena_live_bytes_ = 0;
 }
 
@@ -2423,35 +2439,43 @@ void ObjectTable::bind_resident_pool_range(int id, size_t pool_offset, size_t by
                             std::to_string(stream_arena_mapped_bytes_) + " B) for " + rec.name);
   }
   const size_t new_end = pool_offset + bytes;
-  for (const auto& other : objects_) {
-    if (!other.active || other.id == id) continue;
-    if (other.is_pool_resident()) {
-      const size_t o_lo = other.resident_pool_offset;
-      const size_t o_hi = o_lo + other.resident_pool_bytes;
-      if (pool_offset < o_hi && o_lo < new_end) {
+  auto check_conflict = [&](const std::map<size_t, PoolSpanEntry>::const_iterator& it) {
+    if (it->second.id == id) return;
+    if (pool_offset < it->second.end && it->first < new_end) {
+      const auto& other = objects_[size_t(it->second.id)];
+      if (it->second.is_resident) {
         throw std::logic_error("paged ObjectTable::bind_resident_pool_range: pool range [" +
                                std::to_string(pool_offset) + ", " + std::to_string(new_end) + ") for '" + rec.name +
-                               "' overlaps resident pool range [" + std::to_string(o_lo) + ", " +
-                               std::to_string(o_hi) + ") of '" + other.name + "'");
+                               "' overlaps resident pool range [" + std::to_string(it->first) + ", " +
+                               std::to_string(it->second.end) + ") of '" + other.name + "'");
       }
+      throw std::logic_error("paged ObjectTable::bind_resident_pool_range: pool range [" + std::to_string(pool_offset) +
+                             ", " + std::to_string(new_end) + ") for '" + rec.name + "' overlaps live arena binding [" +
+                             std::to_string(it->first) + ", " + std::to_string(it->second.end) + ") of '" + other.name +
+                             "'");
     }
-    for (const auto& b : other.arena_bindings) {
-      const size_t b_end = b.arena_offset + b.bytes;
-      if (pool_offset < b_end && b.arena_offset < new_end) {
-        throw std::logic_error("paged ObjectTable::bind_resident_pool_range: pool range [" +
-                               std::to_string(pool_offset) + ", " + std::to_string(new_end) + ") for '" + rec.name +
-                               "' overlaps live arena binding [" + std::to_string(b.arena_offset) + ", " +
-                               std::to_string(b_end) + ") of '" + other.name + "'");
-      }
-    }
+  };
+  auto it = pool_spans_.lower_bound(pool_offset);
+  if (it != pool_spans_.begin()) check_conflict(std::prev(it));
+  for (auto fit = it; fit != pool_spans_.end() && fit->first < new_end; ++fit) {
+    check_conflict(fit);
+  }
+  if (rec.is_pool_resident()) {
+    if (pool_spans_.erase(rec.resident_pool_offset) > 0 && pool_resident_span_count_ > 0) --pool_resident_span_count_;
+    it = pool_spans_.lower_bound(pool_offset);
   }
   rec.resident_pool_offset = pool_offset;
   rec.resident_pool_bytes = bytes;
+  pool_spans_.emplace_hint(it, pool_offset, PoolSpanEntry{new_end, id, true});
+  ++pool_resident_span_count_;
 }
 
 void ObjectTable::unbind_resident_pool_range(int id) noexcept {
   if (id < 0 || size_t(id) >= objects_.size()) return;
   auto& rec = objects_[size_t(id)];
+  if (rec.is_pool_resident()) {
+    if (pool_spans_.erase(rec.resident_pool_offset) > 0 && pool_resident_span_count_ > 0) --pool_resident_span_count_;
+  }
   rec.resident_pool_offset = ObjectRecord::kNoPoolOffset;
   rec.resident_pool_bytes = 0;
 }
@@ -2460,6 +2484,17 @@ void ObjectTable::clear_all_resident_pool_bindings() noexcept {
   for (auto& rec : objects_) {
     rec.resident_pool_offset = ObjectRecord::kNoPoolOffset;
     rec.resident_pool_bytes = 0;
+  }
+  if (pool_resident_span_count_ > 0) {
+    if (pool_arena_span_count_ == 0) {
+      pool_spans_.clear();
+    } else {
+      for (auto it = pool_spans_.begin(); it != pool_spans_.end();) {
+        if (it->second.is_resident) it = pool_spans_.erase(it);
+        else ++it;
+      }
+    }
+    pool_resident_span_count_ = 0;
   }
 }
 

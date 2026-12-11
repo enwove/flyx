@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -78,6 +79,9 @@ struct RuntimeStateSnapshot {
   std::unordered_set<uint64_t> fixed_host_pageable_keys;
   // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
   std::unordered_set<uint64_t> session_resident_keys;
+  // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
+  // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
+  std::unordered_set<uint64_t> prev_decode_resident_keys;
   // Optional steady-state decode budgets for R_home so wide prefill solves R_home against the exact decode budget.
   std::optional<PrefillBudgets> home_budgets;
 };
@@ -95,6 +99,13 @@ struct UnifiedPlan {
   std::vector<LayerResidency2D> layers;  // per physical/logical layer 2D summary
   WalkPlan walk_plan;
   WalkResult walk_result;
+  // Optional shared manifest and request metadata produced during planning so PlanAllocator can reuse them without
+  // rebuilding an identical 3,000-object manifest or re-walking an unchanged WalkPlan.
+  std::shared_ptr<const interfaces::ResourceManifest> manifest;
+  interfaces::ManifestRequest manifest_req;
+  uint32_t walk_arena_mask = 0;
+  bool walk_include_lent = false;
+  uint64_t walk_granule_bytes = 0;
   std::vector<interfaces::ObjectLocation> object_locations;
   std::unordered_set<uint64_t> resident_keys;
   std::unordered_set<uint64_t> host_read_keys;
@@ -198,6 +209,7 @@ class UnifiedPlanner {
     int round_width = 0;
     int expert_group_size = 8;
     uint64_t expert_heat_version = 0;
+    uint64_t prev_decode_resident_hash = 0;
     bool operator==(const HomeCacheKey&) const = default;
   };
   struct HomeCacheKeyHash {

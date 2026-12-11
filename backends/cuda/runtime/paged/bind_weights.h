@@ -86,6 +86,7 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
 // Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
 // whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
 void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);
+void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream);
 void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step);
 void cancel_tail_decode_preload(flyx_bmodel* m) noexcept;
 

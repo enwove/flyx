@@ -353,6 +353,7 @@ constexpr int kMoeA4Terms = 2;                                // kernels.cuh:253
 constexpr uint64_t kMoeTaskBytes = 3 * sizeof(int32_t);       // struct MoeTask { int expert, p0, nb; } (kernels.cuh:2470)
 constexpr int kMoeTaskClasses = 3;                            // kernels.cuh:2479
 constexpr int kMoeDefaultChunkRows = 256;                     // state.cpp:346
+constexpr int kMoePrefillSliceRows = 16384;                   // state.cpp:935 & layers.cpp wide MoE prefill slice
 
 // NVFP4 W4A4 two-term input plane staging (mirrors moe_a4_bytes in backends/cuda/kernels/moe_w4a4.cu:466-469).
 inline uint64_t moe_a4_stage_bytes(int rows, int k) {

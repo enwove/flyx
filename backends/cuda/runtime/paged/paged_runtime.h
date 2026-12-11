@@ -121,8 +121,10 @@ class PagedRuntime {
   void mark_runtime_populated(int tid, size_t bytes);
   void clear_runtime_populated(int tid);
   std::vector<PoolSlot> high_zone_decode_pool_weights() const;
+  std::vector<PoolSlot> decode_pool_weights() const;
   uint8_t* decode_pool_ptr(int tid) const;
   size_t shared_pool_prefill_end_bytes() const { return prefill_pool_end_bytes_; }
+  size_t shared_pool_prefill_arena_end_bytes() const { return prefill_arena_end_bytes_; }
   size_t shared_pool_decode_end_bytes() const { return decode_pool_end_bytes_; }
 
   // Reserve (or verify) the single fixed-VA step workspace object of at least `va_bytes`.
@@ -261,6 +263,7 @@ class PagedRuntime {
   std::unordered_map<int, PoolSlot> decode_pool_layout_;    // deterministic offsets inside stream_arena_va_ for decode
   size_t decode_pool_end_bytes_ = 0;
   size_t prefill_pool_end_bytes_ = 0;                       // high-water end of [0, prefill_pool_end) touched by prefill
+  size_t prefill_arena_end_bytes_ = 0;                      // streaming arena end [0, needed_arena_bytes) clobbered by prefill
   uintptr_t pool_valid_va_base_ = 0;
   std::unordered_map<int, PoolSlot> pool_valid_contents_;   // pool-resident objects whose GPU bytes are currently valid
   std::unordered_map<int, size_t> runtime_populated_;       // fixed-VA objects populated in VRAM by load_plan / single-copy move

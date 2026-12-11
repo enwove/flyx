@@ -51,6 +51,7 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work) {
   state.current_layers = ctx_.allocator->active_layers();
   state.host_tiers_fixed = ctx_.allocator->host_tiers_fixed();
   state.fixed_host_pageable_keys = ctx_.allocator->host_pageable_keys();
+  state.prev_decode_resident_keys = ctx_.allocator->last_decode_resident_keys();
 
   auto build_manifest = [fn = ctx_.build_manifest, model = ctx_.model](const interfaces::ManifestRequest& mr) {
     if (fn) return fn(mr);
@@ -179,6 +180,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   state.current_layers = ctx_.allocator->active_layers();
   state.host_tiers_fixed = ctx_.allocator->host_tiers_fixed();
   state.fixed_host_pageable_keys = ctx_.allocator->host_pageable_keys();
+  state.prev_decode_resident_keys = ctx_.allocator->last_decode_resident_keys();
   if (state.current_layers.empty()) return ev;
 
   auto build_manifest = [fn = ctx_.build_manifest, model = ctx_.model](const interfaces::ManifestRequest& mr) {

@@ -304,15 +304,41 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       const int id = c.object_ids[size_t(k)];
       if (k < r) {
         wp.keep[size_t(id)] = Keep::resident;
-        // Single-copy when not explicitly pinned to legacy double-copy moves_off_device_in_other_phase, OR when
-        // running under unified 3-tier pools (caller leaves moves_off_device_in_other_phase empty for single-copy).
-        if (input.moves_off_device_in_other_phase.empty()) {
+        // Single-copy when not explicitly pinned to legacy double-copy moves_off_device_in_other_phase. Under the
+        // shared phase pool (decode_held_peak_bytes > 0), keep host copies on phase=0 resident weights first so
+        // width/phase changes never pay D2H eviction + VMM churn, falling back to single_copy below only if host
+        // RAM or pinned budgets actually require freeing their host backing (e.g. 384K-1M contexts).
+        if (input.moves_off_device_in_other_phase.empty() && input.decode_held_peak_bytes == 0) {
           wp.ownership[size_t(id)] = OwnershipPolicy::single_copy;
         }
       } else {
-        wp.keep[size_t(id)] = Keep::streamed;
-        wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
-        streamed_weights.push_back(id);
+        // Pinned embed_weights reads only the prompt's looked-up rows in-place (read_in_place_bytes << full vocab
+        // table), eliminating a ~490 MiB pull_before_first cold-start stall on step 0 without consuming stream_arena.
+        bool use_host_read_embed = false;
+        if (c.kind == ObjectKind::embed_weights && input.fixed_host_pageable.size() == m.objects.size() &&
+            input.fixed_host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes > 0) {
+          uint64_t ip_bytes = 0;
+          bool has_ip = false;
+          for (const auto& st : m.steps) {
+            for (const auto& u : st.uses) {
+              if (u.object == id && u.read_in_place_bytes > 0) {
+                ip_bytes += u.read_in_place_bytes;
+                has_ip = true;
+              }
+            }
+          }
+          if (has_ip && ip_bytes < m.objects[size_t(id)].bytes / 2u) {
+            use_host_read_embed = true;
+          }
+        }
+        if (use_host_read_embed) {
+          wp.keep[size_t(id)] = Keep::host_read;
+          wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
+        } else {
+          wp.keep[size_t(id)] = Keep::streamed;
+          wp.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
+          streamed_weights.push_back(id);
+        }
       }
     }
   }
@@ -349,6 +375,34 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       wp.stage_ahead = std::max(pull_ahead, 1);
     }
     EvaluatedPlan ev = eval_wp(wp);
+    // If keeping host copies on phase=0 resident weights overflowed pinned or RAM budget, reclaim their host
+    // backing via OwnershipPolicy::single_copy (exact M3 tight-RAM behavior on 384K-1M contexts).
+    if (!ev.feasible && ev.wr.valid && input.moves_off_device_in_other_phase.empty() &&
+        input.decode_held_peak_bytes > 0 &&
+        (input.budgets.device_bytes == 0 || held_vram_of(ev.wr) <= input.budgets.device_bytes)) {
+      WalkPlan wp_sc = wp;
+      bool any_flipped = false;
+      for (size_t g = 0; g < classes.size(); ++g) {
+        const auto& c = classes[g];
+        const int r = res_counts[g];
+        for (int k = 0; k < r && k < int(c.object_ids.size()); ++k) {
+          const int id = c.object_ids[size_t(k)];
+          if (wp_sc.ownership[size_t(id)] != OwnershipPolicy::single_copy) {
+            wp_sc.ownership[size_t(id)] = OwnershipPolicy::single_copy;
+            any_flipped = true;
+          }
+        }
+      }
+      if (any_flipped) {
+        EvaluatedPlan ev_sc = eval_wp(wp_sc);
+        if (ev_sc.feasible) return ev_sc;
+        if (ev_sc.wr.valid &&
+            (private_ram_of(ev_sc.wr) < private_ram_of(ev.wr) || ev_sc.wr.host_peak_bytes < ev.wr.host_peak_bytes)) {
+          wp = std::move(wp_sc);
+          ev = std::move(ev_sc);
+        }
+      }
+    }
     // If host pinned/RAM budgets refused the plan (e.g., tight host RAM with stage_ahead=2 staging ring or
     // decode using Strata host_read KV while prefill has ample idle VRAM), first try halving stage_ahead to 1
     // (cuts stage_ring_bytes ~2x while keeping full overlap on wide prefill steps), then try keeping KV/recurrent
@@ -1269,6 +1323,7 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       uint64_t bytes = 0;
       uint64_t gran_bytes = 0;
       bool is_pageable = false;
+      bool is_non_expert = false;
     };
     std::vector<TailCand> decode_cands;
     for (const auto& o : manifest.objects) {
@@ -1281,11 +1336,16 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       } else if (is_weight_object_kind(o.kind)) {
         out.decode_only_weight_bytes += o.bytes;
         const bool is_pg = size_t(o.id) < plan.host_pageable.size() && plan.host_pageable[size_t(o.id)] != 0;
+        const bool non_exp = (o.kind != ObjectKind::expert_group && o.kind != ObjectKind::drafter_weights);
         const uint64_t gbytes = gran > 0 ? (ceil_granules(o.bytes, gran) * gran) : o.bytes;
-        decode_cands.push_back({last_use_step[size_t(o.id)], o.id, o.bytes, gbytes, is_pg});
+        decode_cands.push_back({last_use_step[size_t(o.id)], o.id, o.bytes, gbytes, is_pg, non_exp});
       }
     }
     std::sort(decode_cands.begin(), decode_cands.end(), [](const TailCand& a, const TailCand& b) {
+      // Match shared-pool layout (zones 5/6/7): pageable decode weights and always-resident dense/head weights get
+      // first claim on high_zone headroom so they survive prefill untouched with 0% eviction churn.
+      if (a.is_pageable != b.is_pageable) return a.is_pageable;
+      if (a.is_non_expert != b.is_non_expert) return a.is_non_expert;
       if (a.last_step != b.last_step) return a.last_step < b.last_step;
       return a.id < b.id;
     });
@@ -1963,7 +2023,17 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 if (!cand.timing.valid || !dev_fits(cand) || !pinned_fits(cand)) return false;
                 if (!ram_ok_or_improved(cand, cur)) return false;
                 const bool repairs_ram = need_ram_repair && private_ram_of(cand.wr) < private_ram_of(cur.wr);
-                if (!repairs_ram && cand.timing.total_ms > cur.timing.total_ms + kMsEps) return false;
+                if (!repairs_ram) {
+                  // Under the shared phase pool (decode_held_peak_bytes > 0), decode-resident weights above
+                  // stream_arena_bytes already survive prefill untouched in high_zone at 0 ms cost; promoting
+                  // zero-gain single-copy weights into phase=0 resident_holds_ adds D2H retirement churn when pass
+                  // width changes without improving prefill or decode copy-back time.
+                  if (input.decode_held_peak_bytes > 0 && cur.feasible) {
+                    if (cand.timing.total_ms >= cur.timing.total_ms - kMsEps) return false;
+                  } else if (cand.timing.total_ms > cur.timing.total_ms + kMsEps) {
+                    return false;
+                  }
+                }
                 *ev_out = std::move(cand);
                 return true;
               };

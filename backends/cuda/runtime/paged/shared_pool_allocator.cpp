@@ -226,6 +226,11 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
     }
     if (max_stage <= 0) return false;
 
+    auto is_movable_expert = [&](const SharedPoolSlot& s) noexcept -> bool {
+      const uint8_t z = zone_of(s.tid);
+      return (z == 2 || z == 4 || z == 6 || z == 7) && s.bytes <= (size_t(32) << 20);
+    };
+
     // Stage 1: per-size-class interior hole-closing + Stage 1b lockstep boundary/tail transfer.
     std::vector<SharedPoolSlot> stage1_keep = kept;
     std::vector<SharedPoolItem> stage1_in = incoming;
@@ -238,20 +243,65 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
       size_t stage1_popped = 0;
       {
         bool popped_any = false;
+        // Find the largest gap so interior holes can be plugged with matching-size slots adjacent to it
+        // (merging the freed space directly into the giant gap at 1 relocated object per hole).
+        size_t big_lo = 0, big_hi = 0, big_len = 0;
+        for (const auto& [lo, hi] : cur_gaps) {
+          if (hi > lo && hi - lo > big_len) {
+            big_len = hi - lo;
+            big_lo = lo;
+            big_hi = hi;
+          }
+        }
         for (const auto& [g_lo, g_hi] : cur_gaps) {
           if (stage1_popped >= max_stage1_pops) break;
           if (g_hi >= ceiling) continue;
+          if (g_lo == big_lo && g_hi == big_hi) continue;
           const size_t len = g_hi - g_lo;
           if (len < kAlign) continue;
           auto pop_matching_for_hole = [&](size_t h_len, size_t h_hi) -> bool {
+            // Priority 1: matching-size movable slot adjacent to big_gap (prefer pinned zones z < 5).
             size_t pick = work_keep.size();
-            for (size_t idx = work_keep.size(); idx-- > 0;) {
+            int best_rank = 100;
+            for (size_t idx = 0; idx < work_keep.size(); ++idx) {
               const SharedPoolSlot& s = work_keep[idx];
-              if (s.offset < h_hi) break;
+              if (!is_movable_expert(s)) continue;
               const size_t stride = align256(s.bytes);
-              if (s.bytes <= h_len && stride > 0 && ((h_len - s.bytes) % stride) < kAlign) {
+              if (s.bytes > h_len || stride == 0 || ((h_len - s.bytes) % stride) >= kAlign) continue;
+              const bool adj_left = (s.offset + s.bytes <= big_lo && big_lo - (s.offset + s.bytes) < kAlign);
+              const bool adj_right = (s.offset >= big_hi && s.offset - big_hi < kAlign);
+              if (!adj_left && !adj_right) continue;
+              const int rank = (zone_of(s.tid) < 6) ? 0 : 1;
+              if (rank < best_rank) {
+                best_rank = rank;
                 pick = idx;
-                break;
+                if (rank == 0) break;
+              }
+            }
+            if (pick != work_keep.size()) {
+              const SharedPoolSlot s = work_keep[pick];
+              if (s.offset + s.bytes <= big_lo && big_lo - (s.offset + s.bytes) < kAlign) big_lo = s.offset;
+              else if (s.offset >= big_hi && s.offset - big_hi < kAlign) big_hi = s.offset + s.bytes;
+              work_keep.erase(work_keep.begin() + ptrdiff_t(pick));
+              work_in.push_back({s.tid, s.bytes, zone_of(s.tid)});
+              ++stage1_popped;
+              popped_any = true;
+              return true;
+            }
+            // Priority 2: highest-offset matching slot in pinned zones (z < 5) or after h_hi, avoiding
+            // unnecessary churn on pageable high zones (z >= 5) when a pinned match exists.
+            for (int pass = 0; pass < 2 && pick == work_keep.size(); ++pass) {
+              for (size_t idx = work_keep.size(); idx-- > 0;) {
+                const SharedPoolSlot& s = work_keep[idx];
+                const uint8_t z = zone_of(s.tid);
+                if (pass == 0 && (z >= 6 || !is_movable_expert(s))) continue;
+                if (pass == 1 && s.offset < h_hi) break;
+                if (s.offset >= g_lo && s.offset + s.bytes <= g_hi) continue;
+                const size_t stride = align256(s.bytes);
+                if (s.bytes <= h_len && stride > 0 && ((h_len - s.bytes) % stride) < kAlign) {
+                  pick = idx;
+                  break;
+                }
               }
             }
             if (pick == work_keep.size()) return false;
@@ -278,9 +328,126 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
         }
       }
 
+      // Stage 1b-local: iterative cross-size hole coalescing across ALL fragmented interior gaps.
+      // Expanding each fragmented interior hole (e.g. 2.36 MiB splinter or 8.46 MiB coda hole vs 4.48 MiB core
+      // experts, ratio 17/9) by a few adjacent movable expert slots merges nearby splinters and eliminates residue
+      // with < 1% pool churn instead of 50% boundary pop or whole-zone defrag.
       if (!cur_gaps.empty() && !work_keep.empty()) {
+        std::vector<SharedPoolSlot> exp_keep = work_keep;
+        std::vector<SharedPoolItem> exp_in = work_in;
+        std::vector<std::pair<size_t, size_t>> exp_gaps = cur_gaps;
+        size_t total_exp_pops = 0;
+        constexpr size_t kMaxExpPops = 64u;
+        for (int round = 0; round < 8 && total_exp_pops < kMaxExpPops && !exp_keep.empty(); ++round) {
+          size_t min_in_stride = std::numeric_limits<size_t>::max();
+          for (const auto& it : exp_in) min_in_stride = std::min(min_in_stride, align256(it.bytes));
+          if (min_in_stride == std::numeric_limits<size_t>::max() || min_in_stride == 0) break;
+          // Pick the interior gap with the largest fragmentation residue (prefer splinters < min_in_stride first
+          // so bridging a nearby gap recovers 100% of the splinter cleanly).
+          size_t best_gap_idx = exp_gaps.size();
+          size_t best_res = 0;
+          bool best_splinter = false;
+          for (size_t gi = 0; gi < exp_gaps.size(); ++gi) {
+            const auto [lo, hi] = exp_gaps[gi];
+            if (hi >= ceiling || hi <= lo) continue;
+            const size_t len = hi - lo;
+            const size_t res = len % min_in_stride;
+            if (res < kAlign) continue;
+            const bool splinter = (len < min_in_stride);
+            if (best_gap_idx == exp_gaps.size() || (splinter && !best_splinter) ||
+                (splinter == best_splinter && res > best_res)) {
+              best_gap_idx = gi;
+              best_res = res;
+              best_splinter = splinter;
+            }
+          }
+          if (best_gap_idx == exp_gaps.size()) break;
+          size_t exp_lo = exp_gaps[best_gap_idx].first;
+          size_t exp_hi = exp_gaps[best_gap_idx].second;
+          bool round_progressed = false;
+          for (int k = 0; k < 16 && total_exp_pops < kMaxExpPops && !exp_keep.empty(); ++k) {
+            size_t lpick = exp_keep.size();
+            size_t rpick = exp_keep.size();
+            for (size_t idx = exp_keep.size(); idx-- > 0;) {
+              if (exp_keep[idx].offset + exp_keep[idx].bytes <= exp_lo) {
+                if (is_movable_expert(exp_keep[idx])) lpick = idx;
+                break;
+              }
+            }
+            for (size_t idx = 0; idx < exp_keep.size(); ++idx) {
+              if (exp_keep[idx].offset >= exp_hi) {
+                if (is_movable_expert(exp_keep[idx])) rpick = idx;
+                break;
+              }
+            }
+            size_t pick = exp_keep.size();
+            if (lpick != exp_keep.size() && rpick != exp_keep.size()) {
+              // If another fragmented gap sits close on one side (e.g. a 50 MiB bridge to another splinter), expand
+              // toward that gap first so the two gaps coalesce cleanly.
+              size_t ldist = std::numeric_limits<size_t>::max();
+              size_t rdist = std::numeric_limits<size_t>::max();
+              for (size_t gi = 0; gi < exp_gaps.size(); ++gi) {
+                if (gi == best_gap_idx || exp_gaps[gi].second >= ceiling) continue;
+                if (exp_gaps[gi].second <= exp_lo) ldist = std::min(ldist, exp_lo - exp_gaps[gi].second);
+                else if (exp_gaps[gi].first >= exp_hi) rdist = std::min(rdist, exp_gaps[gi].first - exp_hi);
+              }
+              const size_t kBridgeThresh = size_t(128) << 20;
+              if (ldist < kBridgeThresh || rdist < kBridgeThresh) {
+                pick = (ldist <= rdist) ? lpick : rpick;
+              } else {
+                const bool l_pin = zone_of(exp_keep[lpick].tid) < 6;
+                const bool r_pin = zone_of(exp_keep[rpick].tid) < 6;
+                if (l_pin != r_pin) pick = l_pin ? lpick : rpick;
+                else pick = (exp_keep[lpick].bytes >= exp_keep[rpick].bytes) ? lpick : rpick;
+              }
+            } else {
+              pick = (lpick != exp_keep.size()) ? lpick : rpick;
+            }
+            if (pick == exp_keep.size()) break;
+            const SharedPoolSlot s = exp_keep[pick];
+            if (pick == lpick) exp_lo = s.offset;
+            else exp_hi = s.offset + s.bytes;
+            exp_keep.erase(exp_keep.begin() + ptrdiff_t(pick));
+            exp_in.push_back({s.tid, s.bytes, zone_of(s.tid)});
+            ++total_exp_pops;
+            round_progressed = true;
+            std::vector<std::pair<size_t, size_t>> next_gaps;
+            if (try_place_in_gaps(exp_keep, exp_in, &placed, &end_b, &next_gaps)) {
+              for (const auto& ps : placed) (*out_layout)[ps.tid] = ps;
+              *out_end_bytes = end_b;
+              return true;
+            }
+            // If Pass 1 immediately re-filled the popped slot back into the same gap (no change to interior
+            // fragmentation), expanding this gap further is a no-op; move on cleanly.
+            if (next_gaps == exp_gaps) {
+              exp_keep.insert(exp_keep.begin() + ptrdiff_t(pick), s);
+              exp_in.pop_back();
+              --total_exp_pops;
+              round_progressed = false;
+              break;
+            }
+            // Stop expanding this gap once its residue drops below 1 MiB (e.g. 7x8.07M vs 4.27M -> 0.95M) so
+            // multiple gaps don't sum past an already-mapped hint_ceiling's slack.
+            const size_t cur_res = (exp_hi - exp_lo) % min_in_stride;
+            if (cur_res < (size_t(1) << 20)) {
+              exp_gaps = std::move(next_gaps);
+              break;
+            }
+            if (k == 15) exp_gaps = std::move(next_gaps);
+          }
+          if (!round_progressed) break;
+        }
+      }
+
+      return false;
+    }
+
+    // Stage 2 (max_stage == 2): Lockstep boundary slide + minimal boundary compaction fallback (prefer pinned front
+    // before pageable tail) — tried only AFTER Stage 1 local hole coalescing fails across hint/strict/soft ceilings.
+    if (max_stage == 2) {
+      if (!left_gaps.empty() && !kept.empty()) {
         size_t big_lo = 0, big_hi = 0, big_len = 0;
-        for (const auto& [lo, hi] : cur_gaps) {
+        for (const auto& [lo, hi] : left_gaps) {
           if (hi >= ceiling) continue;
           if (hi > lo && hi - lo > big_len) {
             big_len = hi - lo;
@@ -289,7 +456,7 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           }
         }
         if (big_len == 0) {
-          for (const auto& [lo, hi] : cur_gaps) {
+          for (const auto& [lo, hi] : left_gaps) {
             if (hi > lo && hi - lo > big_len) {
               big_len = hi - lo;
               big_lo = lo;
@@ -298,14 +465,14 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           }
         }
         {
-          std::vector<SharedPoolSlot> slide_keep = work_keep;
-          std::vector<SharedPoolItem> slide_in = work_in;
+          std::vector<SharedPoolSlot> slide_keep = kept;
+          std::vector<SharedPoolItem> slide_in = incoming;
           size_t cur_lo = big_lo;
           for (int k = 0; k < 20 && slide_keep.size() > 3; ++k) {
             size_t lpick = slide_keep.size();
             for (size_t idx = slide_keep.size(); idx-- > 0;) {
               if (slide_keep[idx].offset + slide_keep[idx].bytes <= cur_lo) {
-                if (slide_keep[idx].bytes <= (size_t(32) << 20)) lpick = idx;
+                if (is_movable_expert(slide_keep[idx])) lpick = idx;
                 break;
               }
             }
@@ -316,7 +483,7 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
               slide_in.push_back({s.tid, s.bytes, zone_of(s.tid)});
             }
             for (int t = 0; t < 2 && !slide_keep.empty(); ++t) {
-              if (slide_keep.back().bytes > (size_t(32) << 20)) break;
+              if (!is_movable_expert(slide_keep.back())) break;
               const SharedPoolSlot s = slide_keep.back();
               slide_keep.pop_back();
               slide_in.push_back({s.tid, s.bytes, zone_of(s.tid)});
@@ -329,14 +496,14 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           }
         }
         {
-          std::vector<SharedPoolSlot> slide_keep = work_keep;
-          std::vector<SharedPoolItem> slide_in = work_in;
+          std::vector<SharedPoolSlot> slide_keep = kept;
+          std::vector<SharedPoolItem> slide_in = incoming;
           size_t cur_hi = big_hi;
           for (int k = 0; k < 24 && !slide_keep.empty(); ++k) {
             size_t pick = slide_keep.size();
             for (size_t idx = 0; idx < slide_keep.size(); ++idx) {
               if (slide_keep[idx].offset >= cur_hi) {
-                if (slide_keep[idx].bytes <= (size_t(32) << 20)) pick = idx;
+                if (is_movable_expert(slide_keep[idx])) pick = idx;
                 break;
               }
             }
@@ -353,24 +520,25 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           }
         }
       }
-    }
-
-    // Stage 2: Minimal boundary compaction fallback (tail first, then front) — tried BEFORE whole-zone defrag.
-    if (max_stage == 1) {
       const size_t max_pop = kept.size() / 2u;
-      {
+      auto try_tail_pop = [&]() -> bool {
+        if (max_pop == 0) return false;
         std::vector<SharedPoolSlot> pop_order = kept;
         std::vector<SharedPoolItem> trial_in = incoming;
         size_t popped = 0;
         size_t step = 2;
-        while (popped < max_pop) {
+        while (popped < max_pop && !pop_order.empty()) {
           const size_t take = std::min(step, max_pop - popped);
-          for (size_t k = 0; k < take; ++k) {
+          size_t took = 0;
+          while (took < take && !pop_order.empty()) {
+            if (!is_movable_expert(pop_order.back())) break;
             const SharedPoolSlot s = pop_order.back();
             pop_order.pop_back();
             trial_in.push_back({s.tid, s.bytes, zone_of(s.tid)});
+            ++took;
           }
-          popped += take;
+          if (took == 0) break;
+          popped += took;
           if (try_place_in_gaps(pop_order, trial_in, &placed, &end_b)) {
             for (const auto& s : placed) (*out_layout)[s.tid] = s;
             *out_end_bytes = end_b;
@@ -378,19 +546,30 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           }
           step = std::min<size_t>(step * 2u, 64u);
         }
-      }
-      if (kept.front().offset > min_base && max_pop > 0) {
+        return false;
+      };
+      auto try_front_pop = [&]() -> bool {
+        if (max_pop == 0) return false;
+        std::vector<SharedPoolSlot> rem = kept;
         std::vector<SharedPoolItem> trial_in = incoming;
         size_t front_popped = 0;
         size_t step = 2;
-        while (front_popped < max_pop) {
+        size_t scan = 0;
+        while (front_popped < max_pop && scan < rem.size()) {
           const size_t take = std::min(step, max_pop - front_popped);
-          for (size_t k = 0; k < take; ++k) {
-            const SharedPoolSlot& s = kept[front_popped + k];
+          size_t took = 0;
+          while (took < take && scan < rem.size()) {
+            if (!is_movable_expert(rem[scan])) {
+              ++scan;
+              continue;
+            }
+            const SharedPoolSlot s = rem[scan];
+            rem.erase(rem.begin() + ptrdiff_t(scan));
             trial_in.push_back({s.tid, s.bytes, zone_of(s.tid)});
+            ++took;
           }
-          front_popped += take;
-          std::vector<SharedPoolSlot> rem(kept.begin() + ptrdiff_t(front_popped), kept.end());
+          if (took == 0) break;
+          front_popped += took;
           if (try_place_in_gaps(rem, trial_in, &placed, &end_b)) {
             for (const auto& s : placed) (*out_layout)[s.tid] = s;
             *out_end_bytes = end_b;
@@ -398,19 +577,29 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           }
           step = std::min<size_t>(step * 2u, 64u);
         }
+        return false;
+      };
+      const bool prefer_front = (!kept.empty() && zone_of(kept.back().tid) >= 6 && zone_of(kept.front().tid) < 6);
+      if (prefer_front) {
+        if (try_front_pop()) return true;
+        if (try_tail_pop()) return true;
+      } else {
+        if (try_tail_pop()) return true;
+        if (try_front_pop()) return true;
       }
       return false;
     }
 
-    // Stage 3 (max_stage >= 2): Fragmented-zone slab defragmentation (only after zero-pop + Stage 1/1b/2 fail).
-    // Compacts movable expert zones (Zones 2 and 4) while keeping drafter/KV/dense Zones 0, 1, and 3 stationary.
+    // Stage 3 (max_stage >= 3): Fragmented-zone slab defragmentation (only after zero-pop + Stage 1/2 fail).
+    // Compacts pinned movable expert zones (Zones 2 and 4) before touching pageable expert zones (Zones 6 and 7),
+    // keeping drafter/KV/dense Zones 0, 1, 3, and 5 stationary.
     if (!left_gaps.empty() && !kept.empty()) {
       struct ZoneSpan {
         size_t lo = std::numeric_limits<size_t>::max();
         size_t hi = 0;
         size_t movable_count = 0;
       };
-      ZoneSpan spans[5];
+      ZoneSpan spans[8];
       size_t z3_lo = std::numeric_limits<size_t>::max();
       size_t z3_hi = 0;
       for (const auto& s : kept) {
@@ -420,7 +609,7 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           z3_hi = std::max(z3_hi, s.offset + s.bytes);
           continue;
         }
-        if ((z != 2 && z != 4) || s.bytes > (size_t(32) << 20)) continue;
+        if ((z != 2 && z != 4 && z != 6 && z != 7) || s.bytes > (size_t(32) << 20)) continue;
         spans[z].lo = std::min(spans[z].lo, s.offset);
         spans[z].hi = std::max(spans[z].hi, s.offset + s.bytes);
         ++spans[z].movable_count;
@@ -438,14 +627,15 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           pre_z3_gaps += glen;
         }
       }
-      auto try_defrag_filter = [&](auto&& should_pop) -> bool {
+      auto try_defrag_filter = [&](bool include_pageable, auto&& should_pop) -> bool {
         std::vector<SharedPoolSlot> defrag_keep;
         std::vector<SharedPoolItem> defrag_in = incoming;
         defrag_keep.reserve(kept.size());
         bool any_pop = false;
         for (const auto& s : kept) {
           const uint8_t z = zone_of(s.tid);
-          if ((z == 2 || z == 4) && s.bytes <= (size_t(32) << 20) && should_pop(s, z)) {
+          const bool movable_z = (z == 2 || z == 4) || (include_pageable && (z == 6 || z == 7));
+          if (movable_z && s.bytes <= (size_t(32) << 20) && should_pop(s, z)) {
             defrag_in.push_back({s.tid, s.bytes, z});
             any_pop = true;
           } else {
@@ -464,15 +654,19 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
         const bool try_pre_first = (pre_z3_gaps >= post_z3_gaps);
         auto try_side = [&](bool pre_side) -> bool {
           if (pre_side) {
-            return try_defrag_filter([&](const SharedPoolSlot& s, uint8_t) { return s.offset + s.bytes <= z3_lo; });
+            return try_defrag_filter(false, [&](const SharedPoolSlot& s, uint8_t) { return s.offset + s.bytes <= z3_lo; });
           }
-          return try_defrag_filter([&](const SharedPoolSlot& s, uint8_t) { return s.offset >= z3_hi; });
+          return try_defrag_filter(false, [&](const SharedPoolSlot& s, uint8_t) { return s.offset >= z3_hi; });
         };
         if (try_side(try_pre_first)) return true;
         if (try_side(!try_pre_first)) return true;
       }
       if ((spans[2].movable_count + spans[4].movable_count) > 0) {
-        if (try_defrag_filter([](const SharedPoolSlot&, uint8_t) { return true; })) return true;
+        if (try_defrag_filter(false, [](const SharedPoolSlot&, uint8_t) { return true; })) return true;
+      }
+      if ((spans[6].movable_count + spans[7].movable_count) > 0) {
+        if (try_defrag_filter(true, [](const SharedPoolSlot&, uint8_t z) { return z == 6 || z == 7; })) return true;
+        if (try_defrag_filter(true, [](const SharedPoolSlot&, uint8_t) { return true; })) return true;
       }
     }
     return false;
@@ -484,12 +678,18 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
             ? std::min(strict_ceiling + 4u * gran, (params.max_soft_ceiling / gran) * gran)
             : size_t(0);
     // Ordered strictly by relocation cost:
-    //   Pass A (0 relocations): strict -> already-mapped hint -> bounded soft slack (<= 4 granules within VRAM cap).
-    //   Pass B (minimal hole-closing / tail compaction): strict -> hint -> soft.
-    //   Pass C (zone-local expert slab defrag, Zone 0/1/3 stationary): strict -> hint -> soft.
-    for (int stage = 0; stage <= 2; ++stage) {
-      if (try_inplace_with_ceiling(strict_ceiling, stage)) return true;
-      if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling, stage)) return true;
+    //   Stage 0 (0 relocations): strict -> already-mapped hint -> bounded soft slack (<= 4 granules within VRAM cap).
+    //   Stage 1 (O(holes) local coalescing): already-mapped hint first (0 VMM, avoids churn) -> strict -> soft.
+    //   Stage 2 (boundary compaction): hint -> strict -> soft.
+    //   Stage 3 (zone-local expert slab defrag, Zone 0/1/3 stationary): hint -> strict -> soft.
+    for (int stage = 0; stage <= 3; ++stage) {
+      if (stage == 0) {
+        if (try_inplace_with_ceiling(strict_ceiling, stage)) return true;
+        if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling, stage)) return true;
+      } else {
+        if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling, stage)) return true;
+        if (try_inplace_with_ceiling(strict_ceiling, stage)) return true;
+      }
       if (soft_ceiling > std::max(strict_ceiling, hint_ceiling) && try_inplace_with_ceiling(soft_ceiling, stage)) {
         return true;
       }
