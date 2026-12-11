@@ -1989,7 +1989,7 @@ SublayerVariant sublayer_variant(int requested) {
   return v;
 }
 
-using SublayerVariants = std::array<SublayerVariant, 14>;
+using SublayerVariants = std::array<SublayerVariant, 16>;
 
 SublayerVariants make_sublayer_variants(int cl) {
   using N = SublayerNorm;
@@ -1997,9 +1997,10 @@ SublayerVariants make_sublayer_variants(int cl) {
           sublayer_variant<N::None, 3, 1>(cl), sublayer_variant<N::None, 4, 1>(cl),
           sublayer_variant<N::F32, 1, 5>(cl), sublayer_variant<N::F32, 1, 10>(cl),
           sublayer_variant<N::MoeQ8, 1, 5>(cl), sublayer_variant<N::MoeQ8, 1, 10>(cl),
+          sublayer_variant<N::AttnQ8, 1, 5>(cl), sublayer_variant<N::AttnQ8, 1, 10>(cl),
+          sublayer_variant<N::AttnQ8, 3, 5>(cl), sublayer_variant<N::AttnQ8, 3, 10>(cl),
           sublayer_variant<N::AttnQ8Split, 1, 5>(cl), sublayer_variant<N::AttnQ8Split, 1, 10>(cl),
-          sublayer_variant<N::AttnQ8Split, 3, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl),
-          sublayer_variant<N::AttnQ8, 1, 5>(cl), sublayer_variant<N::AttnQ8, 1, 10>(cl)};
+          sublayer_variant<N::AttnQ8Split, 3, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl)};
 }
 
 // The variants for a requested cluster size (KernelOptions::sc_cluster: 4 or 8, else one block), each size's
@@ -6874,6 +6875,9 @@ void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float
   } else if (norm_mode == SublayerNorm::MoeQ8) {
     if (!msc || H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: MoeQ8 needs scratch and H % 32 == 0");
     o = Out{norm_y, nullptr, nullptr, nullptr, msc->q8_a, msc->q8_d, moe_mins ? msc->q8_s : nullptr, H};
+  } else if (norm_mode == SublayerNorm::AttnQ8) {
+    if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8 needs H % 32 == 0");
+    o = split_out(L, rows, H, true);
   } else if (norm_mode == SublayerNorm::AttnQ8Split) {
     if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8Split needs H % 32 == 0");
     o = split_out(L, rows, H, true);
@@ -6881,9 +6885,6 @@ void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float
     o.hi = parts.hi;
     o.mid = parts.mid;
     o.lo = parts.lo;
-  } else if (norm_mode == SublayerNorm::AttnQ8) {
-    if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8 needs H % 32 == 0");
-    o = split_out(L, rows, H, true);
   }
   // A row over a cluster of 8 SMs (float4 rows only: the one-block row's sums); option sc_cluster=1 keeps the
   // one-block row (4: 4 blocks).  RTX PRO 6000 Blackwell Server Edition, cuda_bench sublayer 1 with
