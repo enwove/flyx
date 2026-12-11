@@ -187,6 +187,8 @@ bool is_object_resident(const PagedRuntime& rt, int tid) {
 struct TailPreloadItem {
   int tid = -1;
   int ready_after_step = -1;
+  int wait_compute_step = -1;
+  int wait_wb_step = -1;
   size_t bytes = 0;
   size_t gran_bytes = 0;
   size_t pool_offset = ObjectRecord::kNoPoolOffset;  // != kNoPoolOffset: already mapped in shared phase pool
@@ -205,6 +207,7 @@ struct TailCopyJob {
   bool gpu_accessible = false;
   bool low_zone = false;
   cudaEvent_t wait_event = nullptr;
+  cudaEvent_t wait_wb_event = nullptr;
 };
 
 struct TailCompleted {
@@ -482,6 +485,8 @@ struct PagedWeightsState {
   std::atomic<bool> tail_stop_low_zone{false};
   std::vector<cudaEvent_t> tail_step_events;
   std::vector<uint8_t> tail_step_needs_event;
+  std::vector<cudaEvent_t> tail_wb_events;
+  std::vector<uint8_t> tail_wb_needs_event;
   cudaEvent_t tail_pace_ev[2] = {};
   cudaStream_t hist_stream = nullptr;
   uint32_t* host_hist_pinned = nullptr;
@@ -545,6 +550,9 @@ struct PagedWeightsState {
       host_hist_pinned = nullptr;
     }
     for (cudaEvent_t ev : tail_step_events) {
+      if (ev) (void)cudaEventDestroy(ev);
+    }
+    for (cudaEvent_t ev : tail_wb_events) {
       if (ev) (void)cudaEventDestroy(ev);
     }
     for (int i = 0; i < 2; ++i) {
@@ -3013,6 +3021,9 @@ void ensure_tail_worker(flyx_bmodel* m, PagedWeightsState& st) {
               if (job.wait_event) {
                 CK(cudaStreamWaitEvent(st.copy_stream, job.wait_event, 0));
               }
+              if (job.wait_wb_event) {
+                CK(cudaStreamWaitEvent(st.copy_stream, job.wait_wb_event, 0));
+              }
               if (job.gpu_accessible) {
                 CK(cudaMemcpyAsync(job.dev_dst, job.host_src, job.bytes, cudaMemcpyHostToDevice, st.copy_stream));
               } else {
@@ -3071,6 +3082,7 @@ void drain_tail_preload_locked(flyx_bmodel* m) {
   st.tail_schedule.clear();
   st.tail_cursor = 0;
   st.tail_step_needs_event.clear();
+  st.tail_wb_needs_event.clear();
   if (err) std::rethrow_exception(err);
   size_t actual_bytes = 0;
   for (const auto& done : completed) {
@@ -3118,6 +3130,7 @@ void cancel_tail_decode_preload(flyx_bmodel* m) noexcept {
     st.tail_err = nullptr;
   }
   st.tail_step_needs_event.clear();
+  st.tail_wb_needs_event.clear();
   if (st.copy_stream) {
     (void)cudaStreamSynchronize(st.copy_stream);
     if (m->paged) m->paged->transfer_engine().clear_wc_ring_pending();
@@ -3188,7 +3201,9 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       int last_step = -1;
     };
     std::vector<ArenaTouch> touches;
+    std::vector<ArenaTouch> wb_touches;
     touches.reserve(active_lists.steps.size() * 8);
+    wb_touches.reserve(active_lists.steps.size() * 2);
     // Track live arena pieces by (object, offset, bytes, arena_offset) -> release step (default n_steps - 1).
     struct LiveKey {
       int obj;
@@ -3212,6 +3227,29 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) return;
       live_arena[LiveKey{p.object, p.offset, p.bytes, p.arena_offset}] = n_steps - 1;
     };
+    auto note_wb = [&](const StepPiece& p, int step_idx) {
+      if (p.bytes == 0) return;
+      if (p.arena_offset != kNoArenaOffset) {
+        wb_touches.push_back({p.arena_offset, p.arena_offset + p.bytes, step_idx});
+        touches.push_back({p.arena_offset, p.arena_offset + p.bytes, step_idx});
+        return;
+      }
+      const size_t plo = p.offset;
+      const size_t phi = p.offset + p.bytes;
+      for (const auto& [lk, last_s] : live_arena) {
+        (void)last_s;
+        if (lk.obj != p.object) continue;
+        const size_t llo = lk.off;
+        const size_t lhi = lk.off + lk.bytes;
+        const size_t ov_lo = std::max(plo, llo);
+        const size_t ov_hi = std::min(phi, lhi);
+        if (ov_hi <= ov_lo) continue;
+        const size_t alo = lk.arena_off + (ov_lo - llo);
+        const size_t ahi = lk.arena_off + (ov_hi - llo);
+        wb_touches.push_back({alo, ahi, step_idx});
+        touches.push_back({alo, ahi, step_idx});
+      }
+    };
     auto note_release = [&](const StepPiece& p, int step_idx) {
       if (p.bytes == 0 || p.arena_offset == kNoArenaOffset) return;
       const LiveKey lk{p.object, p.offset, p.bytes, p.arena_offset};
@@ -3226,6 +3264,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       }
       for (const auto& p : step.allocate) note_acquire(p);
       for (const auto& p : step.pull_for_next) note_acquire(p);
+      for (const auto& p : step.write_back) note_wb(p, si);
       for (const auto& p : step.release) note_release(p, si);
     }
     for (const auto& [lk, last_s] : live_arena) {
@@ -3244,6 +3283,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     size_t sched_bytes = 0;
     st.tail_schedule.clear();
     st.tail_step_needs_event.assign(size_t(n_steps), 0);
+    st.tail_wb_needs_event.assign(size_t(n_steps), 0);
     for (const auto& slot : all_decode) {
       if (rt.is_pool_contents_valid(slot.tid, slot.bytes)) continue;
       auto hit = host_by_tid.find(slot.tid);
@@ -3251,7 +3291,7 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
       bool collides_other_res = false;
       for (const auto& pr : phase0_res) {
-        if (pr.tid == slot.tid) continue;
+        if (pr.tid == slot.tid && pr.offset == slot.offset) continue;
         if (slo < pr.offset + pr.bytes && pr.offset < shi) {
           collides_other_res = true;
           break;
@@ -3263,13 +3303,19 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       for (const auto& t : touches) {
         if (slo < t.hi && t.lo < shi && t.last_step > last_touch) last_touch = t.last_step;
       }
-      const bool is_low = (last_touch >= 0);
+      int last_wb = -1;
+      for (const auto& w : wb_touches) {
+        if (slo < w.hi && w.lo < shi && w.last_step > last_wb) last_wb = w.last_step;
+      }
+      const bool is_low = (last_touch >= 0 || last_wb >= 0);
       // Only overlap pinned low-zone slots (full PCIe DMA, zero CPU memcpy contention with prefill staging).
       if (is_low && !hit->second.gpu_accessible) continue;
 
       TailPreloadItem item;
       item.tid = slot.tid;
-      item.ready_after_step = is_low ? last_touch : 0;
+      item.ready_after_step = is_low ? std::max(last_touch, last_wb) : 0;
+      item.wait_compute_step = last_touch;
+      item.wait_wb_step = last_wb;
       item.bytes = slot.bytes;
       item.gran_bytes = 0;
       item.pool_offset = slot.offset;
@@ -3277,7 +3323,8 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
       item.gpu_accessible = hit->second.gpu_accessible;
       item.low_zone = is_low;
       item.is_expert = (tbl.get(slot.tid).kind == ObjectClass::expert_group);
-      if (is_low && last_touch < n_steps) st.tail_step_needs_event[size_t(last_touch)] = 1;
+      if (last_touch >= 0 && last_touch < n_steps) st.tail_step_needs_event[size_t(last_touch)] = 1;
+      if (last_wb >= 0 && last_wb < n_steps) st.tail_wb_needs_event[size_t(last_wb)] = 1;
       st.tail_schedule.push_back(item);
       sched_bytes += slot.bytes;
     }
@@ -3434,15 +3481,27 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   ensure_tail_worker(m, st);
 }
 
-void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream) {
-  if (!has_paged_weights(m) || !compute_stream) return;
+void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream,
+                            cudaStream_t exec_copy_stream) {
+  if (!has_paged_weights(m)) return;
   PagedWeightsState& st = *m->paged_weights;
-  if (step_idx >= st.tail_step_needs_event.size() || !st.tail_step_needs_event[step_idx]) return;
-  if (st.tail_step_events.size() <= step_idx) st.tail_step_events.resize(step_idx + 1, nullptr);
-  if (!st.tail_step_events[step_idx]) {
-    CK(cudaEventCreateWithFlags(&st.tail_step_events[step_idx], cudaEventDisableTiming));
+  if (compute_stream && step_idx < st.tail_step_needs_event.size() && st.tail_step_needs_event[step_idx]) {
+    if (st.tail_step_events.size() <= step_idx) st.tail_step_events.resize(step_idx + 1, nullptr);
+    if (!st.tail_step_events[step_idx]) {
+      CK(cudaEventCreateWithFlags(&st.tail_step_events[step_idx], cudaEventDisableTiming));
+    }
+    CK(cudaEventRecord(st.tail_step_events[step_idx], compute_stream));
   }
-  CK(cudaEventRecord(st.tail_step_events[step_idx], compute_stream));
+  if (step_idx < st.tail_wb_needs_event.size() && st.tail_wb_needs_event[step_idx]) {
+    cudaStream_t wb_st = exec_copy_stream ? exec_copy_stream : compute_stream;
+    if (wb_st) {
+      if (st.tail_wb_events.size() <= step_idx) st.tail_wb_events.resize(step_idx + 1, nullptr);
+      if (!st.tail_wb_events[step_idx]) {
+        CK(cudaEventCreateWithFlags(&st.tail_wb_events[step_idx], cudaEventDisableTiming));
+      }
+      CK(cudaEventRecord(st.tail_wb_events[step_idx], wb_st));
+    }
+  }
 }
 
 void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step) {
@@ -3481,13 +3540,18 @@ void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t t
       uint8_t* arena_base = tbl.stream_arena_ptr();
       if (!arena_base || item.pool_offset + item.bytes > tbl.stream_arena_mapped_bytes()) continue;
       cudaEvent_t wait_ev = nullptr;
-      if (item.low_zone && item.ready_after_step >= 0 && size_t(item.ready_after_step) < st.tail_step_events.size()) {
-        wait_ev = st.tail_step_events[size_t(item.ready_after_step)];
+      if (item.wait_compute_step >= 0 && size_t(item.wait_compute_step) < st.tail_step_events.size()) {
+        wait_ev = st.tail_step_events[size_t(item.wait_compute_step)];
       }
-      if (item.low_zone && !wait_ev) continue;  // never write low-zone without its compute-step fence
+      cudaEvent_t wait_wb_ev = nullptr;
+      if (item.wait_wb_step >= 0 && size_t(item.wait_wb_step) < st.tail_wb_events.size()) {
+        wait_wb_ev = st.tail_wb_events[size_t(item.wait_wb_step)];
+      }
+      if (item.wait_compute_step >= 0 && !wait_ev) continue;  // never write low-zone without its compute-step fence
+      if (item.wait_wb_step >= 0 && !wait_wb_ev) continue;    // never overwrite an in-flight write-back D2H span
       st.tail_preloaded_bytes += item.bytes;
       batch.push_back({item.tid, arena_base + item.pool_offset, item.host_src, item.bytes, item.pool_offset,
-                       item.gpu_accessible, item.low_zone, wait_ev});
+                       item.gpu_accessible, item.low_zone, wait_ev, wait_wb_ev});
       continue;
     }
     const auto& rec = tbl.get(item.tid);

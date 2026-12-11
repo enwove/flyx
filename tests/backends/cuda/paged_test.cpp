@@ -5854,6 +5854,74 @@ void test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring() {
   seq.m = nullptr;
 }
 
+// Regression test: writing a decode weight into a shared-pool range (e.g. via tail_preload) must invalidate any
+// previously valid pool_valid_contents_ entry whose span overlaps that range, so a subsequent phase=1 publish never
+// mistakes overwritten bytes for valid resident contents of the earlier object.
+void test_mark_pool_contents_valid_invalidates_overlaps() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  ObjectTable& tbl = rt.objects();
+  const size_t gran = tbl.granule();
+  tbl.reserve_stream_arena_va(4 * gran);
+  tbl.ensure_stream_arena(4 * gran);
+
+  auto add_exp = [&](const char* name, int part, size_t bytes) {
+    ObjectDesc d;
+    d.name = name;
+    d.kind = ObjectClass::expert_group;
+    d.owner_kind = FLYX_RES_OWNER_LAYER;
+    d.owner_index = 0;
+    d.part = part;
+    d.va_bytes = bytes;
+    d.bytes = bytes;
+    return tbl.add_object(d);
+  };
+  const int tA = add_exp("A", 0, gran);
+  const int tB = add_exp("B", 1, gran);
+  const int tC = add_exp("C", 2, 2 * gran);
+  const int tD = add_exp("D", 3, gran);
+
+  // Bind A at [0, gran), B at [gran, 2*gran), D at [2*gran, 3*gran) and mark them valid.
+  tbl.bind_resident_pool_range(tA, 0, gran);
+  tbl.bind_resident_pool_range(tB, gran, gran);
+  tbl.bind_resident_pool_range(tD, 2 * gran, gran);
+  rt.mark_pool_contents_valid(tA, 0, gran);
+  rt.mark_pool_contents_valid(tB, gran, gran);
+  rt.mark_pool_contents_valid(tD, 2 * gran, gran);
+  EXPECT(rt.is_pool_contents_valid(tA, gran));
+  EXPECT(rt.is_pool_contents_valid(tB, gran));
+  EXPECT(rt.is_pool_contents_valid(tD, gran));
+
+  // Unbind A and B (simulating phase-0 retirement while leaving pool_valid_contents_ warm), then mark C valid at
+  // [gran/2, 5*gran/2) overlapping A, B, and D. All three overlapped entries must be invalidated while C becomes valid.
+  tbl.unbind_resident_pool_range(tA);
+  tbl.unbind_resident_pool_range(tB);
+  tbl.unbind_resident_pool_range(tD);
+  tbl.bind_resident_pool_range(tC, gran / 2, 2 * gran);
+  rt.mark_pool_contents_valid(tC, gran / 2, 2 * gran);
+  EXPECT(rt.is_pool_contents_valid(tC, 2 * gran));
+
+  // Re-binding A, B, or D at their prior offsets must report NOT valid because C overwrote those physical pool bytes.
+  tbl.unbind_resident_pool_range(tC);
+  tbl.bind_resident_pool_range(tA, 0, gran);
+  tbl.bind_resident_pool_range(tB, gran, gran);
+  tbl.bind_resident_pool_range(tD, 2 * gran, gran);
+  EXPECT(!rt.is_pool_contents_valid(tA, gran));
+  EXPECT(!rt.is_pool_contents_valid(tB, gran));
+  EXPECT(!rt.is_pool_contents_valid(tD, gran));
+
+  // Writing a disjoint slot for A at [0, gran/2) leaves C (at [gran/2, 5*gran/2)) intact.
+  tbl.unbind_resident_pool_range(tA);
+  tbl.unbind_resident_pool_range(tB);
+  tbl.unbind_resident_pool_range(tD);
+  tbl.bind_resident_pool_range(tA, 0, gran / 2);
+  tbl.bind_resident_pool_range(tC, gran / 2, 2 * gran);
+  rt.mark_pool_contents_valid(tA, 0, gran / 2);
+  EXPECT(rt.is_pool_contents_valid(tA, gran / 2));
+  EXPECT(rt.is_pool_contents_valid(tC, 2 * gran));
+
+  tbl.clear_all_resident_pool_bindings();
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -5933,6 +6001,8 @@ int main() {
   run("test_m4_4_sparse_kv_fetcher_bit_exact", test_m4_4_sparse_kv_fetcher_bit_exact);
   run("test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring",
       test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring);
+  run("test_mark_pool_contents_valid_invalidates_overlaps",
+      test_mark_pool_contents_valid_invalidates_overlaps);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;
