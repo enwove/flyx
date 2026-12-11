@@ -126,8 +126,17 @@ void HostTransferEngine::worker_loop() {
       }
     } else if (item.sync_task) {
       SyncCopyState* st = item.sync_task;
-      run_stripe_copy(st->dst, st->src, st->bytes, item.stripe, st->n_stripes,
-                      st->dst_write_combined && use_write_combined_);
+      if (st->spans) {
+        for (;;) {
+          const size_t idx = st->next_span.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= st->span_count) break;
+          const CopySpan& sp = st->spans[idx];
+          if (sp.bytes > 0 && sp.dst && sp.src) std::memcpy(sp.dst, sp.src, sp.bytes);
+        }
+      } else {
+        run_stripe_copy(st->dst, st->src, st->bytes, item.stripe, st->n_stripes,
+                        st->dst_write_combined && use_write_combined_);
+      }
       {
         std::lock_guard<std::mutex> lk(st->mu);
         if (st->remaining > 0 && --st->remaining == 0) st->done_cv.notify_one();
@@ -217,6 +226,50 @@ void HostTransferEngine::parallel_memcpy(uint8_t* dst, const uint8_t* src, size_
   pool_cv_.notify_all();
   // Caller executes stripe 0 concurrently with helper workers executing stripes 1..cap_stripes-1.
   run_stripe_copy(dst, src, bytes, 0, cap_stripes, dst_write_combined && use_write_combined_);
+  {
+    std::unique_lock<std::mutex> lk(st.mu);
+    st.done_cv.wait(lk, [&] { return st.remaining == 0; });
+  }
+}
+
+void HostTransferEngine::parallel_memcpy_batch(const CopySpan* spans, size_t count, size_t max_stripes) {
+  if (!spans || count == 0) return;
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < count; ++i) total_bytes += spans[i].bytes;
+  if (total_bytes == 0) return;
+  const size_t cap_stripes = max_stripes > 0 ? std::min(n_workers_, max_stripes) : n_workers_;
+  if (count == 1) {
+    parallel_memcpy(spans[0].dst, spans[0].src, spans[0].bytes, /*dst_write_combined=*/false, cap_stripes);
+    return;
+  }
+  if (total_bytes < kParallelThreshold || cap_stripes <= 1) {
+    for (size_t i = 0; i < count; ++i) {
+      if (spans[i].bytes > 0 && spans[i].dst && spans[i].src) {
+        std::memcpy(spans[i].dst, spans[i].src, spans[i].bytes);
+      }
+    }
+    return;
+  }
+  const size_t n_threads = std::min(cap_stripes, count);
+  ensure_workers();
+  SyncCopyState st;
+  st.spans = spans;
+  st.span_count = count;
+  st.next_span.store(0, std::memory_order_relaxed);
+  st.remaining = n_threads - 1;
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    for (size_t si = 1; si < n_threads; ++si) {
+      work_queue_.push(WorkItem{nullptr, &st, si});
+    }
+  }
+  pool_cv_.notify_all();
+  for (;;) {
+    const size_t idx = st.next_span.fetch_add(1, std::memory_order_relaxed);
+    if (idx >= count) break;
+    const CopySpan& sp = spans[idx];
+    if (sp.bytes > 0 && sp.dst && sp.src) std::memcpy(sp.dst, sp.src, sp.bytes);
+  }
   {
     std::unique_lock<std::mutex> lk(st.mu);
     st.done_cv.wait(lk, [&] { return st.remaining == 0; });

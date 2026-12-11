@@ -189,6 +189,14 @@ void PagePool::prewarm(size_t bytes, VmmStats* stats) {
 }
 
 void PagePool::trim(size_t target_free_bytes, VmmStats* stats) {
+  if (target_free_bytes == 0) {
+    ReclaimCallback cb;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      cb = on_reclaim_;
+    }
+    if (cb) cb(std::numeric_limits<size_t>::max(), stats);
+  }
   std::lock_guard<std::mutex> lock(mu_);
   if (free_bytes_ <= target_free_bytes) return;
   release_idle_locked(free_bytes_ - target_free_bytes, stats);
@@ -197,6 +205,11 @@ void PagePool::trim(size_t target_free_bytes, VmmStats* stats) {
 void PagePool::set_cap_bytes(size_t cap_bytes) {
   std::lock_guard<std::mutex> lock(mu_);
   cap_bytes_ = cap_bytes;
+}
+
+void PagePool::set_reclaim_callback(ReclaimCallback cb) {
+  std::lock_guard<std::mutex> lock(mu_);
+  on_reclaim_ = std::move(cb);
 }
 
 size_t PagePool::created_bytes() const {

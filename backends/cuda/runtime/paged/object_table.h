@@ -236,9 +236,22 @@ class ObjectTable {
     ensure_host_backing_range(id, 0, bytes, stats);
   }
 
-  // Atomically migrate an object's existing host backing (preserving all host_valid intervals) between pinned and
-  // pageable tiers. Allocates destination backing before releasing the old backing so OOM leaves state untouched.
-  void retier_host_backing(int id, HostTier dst_tier, VmmStats* stats = nullptr);
+  // Re-tier an object's host backing (with its currently valid ranges) cleanly between HostTier::pinned and
+  // HostTier::pageable. Allocates destination backing before releasing the old backing so OOM leaves state untouched.
+  // Optional `copy_fn` overrides the host memcpy (e.g. HostTransferEngine::parallel_memcpy for multi-GB transitions).
+  void retier_host_backing(int id, HostTier dst_tier, VmmStats* stats = nullptr,
+                           const std::function<void(uint8_t*, const uint8_t*, size_t)>& copy_fn = {});
+
+  struct HostCopySpan {
+    uint8_t* dst = nullptr;
+    const uint8_t* src = nullptr;
+    size_t bytes = 0;
+  };
+  // Batch re-tier multiple objects in bounded-RAM waves (default 256 MiB) using a single work-stealing parallel
+  // copy callback per wave, saturating host DDR bandwidth even for small expert_group objects.
+  void retier_host_backing_batch(const std::vector<int>& ids, HostTier dst_tier, VmmStats* stats = nullptr,
+                                 const std::function<void(const HostCopySpan*, size_t)>& batch_copy = {},
+                                 size_t max_batch_bytes = size_t(256) << 20);
 
   // Release pool-backed host pages (pinned or pageable) for `id` back to their pool.
   // Clears host_valid unless external_host is bound.
@@ -248,6 +261,18 @@ class ObjectTable {
   // objects immediately reuse already-mapped host spans with zero WDDM map/access/unmap churn.
   void begin_host_arena_reuse() noexcept { host_arena_defer_unmap_ = true; }
   void end_host_arena_reuse(VmmStats* stats = nullptr) noexcept;
+
+  // Lazy-unmap / lazy-decommit caches for pinned_arena_ and pageable_arena_ granules: when enabled, freed
+  // expert_group granules remain mapped/committed as warm free spans and are reclaimed on demand whenever the
+  // pool approaches its cap or trims, eliminating ~500 ms WDDM cuMemUnmap + Windows VirtualUnlock/MEM_DECOMMIT
+  // churn across prefill <-> decode transitions.
+  void set_lazy_pinned_arena_unmap(bool on) noexcept { lazy_pinned_arena_unmap_ = on; }
+  size_t pinned_arena_idle_bytes() const noexcept { return pinned_arena_idle_bytes_; }
+  size_t reclaim_idle_pinned_arena(size_t need_bytes, VmmStats* stats = nullptr) noexcept;
+
+  void set_lazy_pageable_arena_decommit(bool on) noexcept { lazy_pageable_arena_decommit_ = on; }
+  size_t pageable_arena_idle_bytes() const noexcept { return pageable_arena_idle_bytes_; }
+  size_t reclaim_idle_pageable_arena(size_t need_bytes) noexcept;
 
   // Release a granule-aligned sub-range [offset, offset + bytes) of a per-object host backing (pinned or pageable),
   // subtracting it from host_valid. Used by chunked bounce deadlock-breaking on giant objects larger than the bounce
@@ -365,6 +390,8 @@ class ObjectTable {
   void alloc_tier_arena_slice(ObjectRecord& rec, size_t want_bytes, HostTier tier, VmmStats* stats);
   void free_tier_arena_slice(ObjectRecord& rec, VmmStats* stats) noexcept;
   void release_all_tier_arenas() noexcept;
+  void acquire_host_granules_reclaiming(size_t need_g, std::vector<uint64_t>* out, VmmStats* stats);
+  void commit_pageable_range_reclaiming(uint8_t* base, size_t offset, size_t bytes);
   void ensure_pageable_backing_range(ObjectRecord& rec, size_t offset, size_t bytes);
   void release_pageable_backing(ObjectRecord& rec) noexcept;
 
@@ -399,6 +426,10 @@ class ObjectTable {
   std::vector<HostArenaSegment> pinned_arena_;
   std::vector<HostArenaSegment> pageable_arena_;
   bool host_arena_defer_unmap_ = false;
+  bool lazy_pinned_arena_unmap_ = false;
+  size_t pinned_arena_idle_bytes_ = 0;
+  bool lazy_pageable_arena_decommit_ = false;
+  size_t pageable_arena_idle_bytes_ = 0;
 };
 
 }  // namespace flyx::cuda::paged

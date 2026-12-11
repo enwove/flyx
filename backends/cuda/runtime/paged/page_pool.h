@@ -58,6 +58,8 @@ class PagePool {
  public:
   // Optional callback invoked with signed byte delta whenever created_bytes_ changes (for backend VRAM/pinned ledger).
   using BytesCallback = std::function<void(int64_t delta_bytes)>;
+  // Optional callback invoked by trim(0) before releasing idle handles so lazy-unmap caches return handles first.
+  using ReclaimCallback = std::function<void(size_t need_bytes, VmmStats* stats)>;
 
   explicit PagePool(bool host, int device = -1, size_t cap_bytes = std::numeric_limits<size_t>::max(),
                     BytesCallback on_bytes_changed = {});
@@ -81,6 +83,7 @@ class PagePool {
   void trim(size_t target_free_bytes = 0, VmmStats* stats = nullptr);
 
   void set_cap_bytes(size_t cap_bytes);
+  void set_reclaim_callback(ReclaimCallback cb);
 
   bool is_host() const { return host_; }
   int device() const { return device_; }
@@ -99,6 +102,7 @@ class PagePool {
   int device_ = 0;
   size_t granule_ = 0;
   BytesCallback on_bytes_changed_;
+  ReclaimCallback on_reclaim_;
   mutable std::mutex mu_;
   std::vector<uint64_t> free_;
   std::unordered_set<uint64_t> lent_handles_;

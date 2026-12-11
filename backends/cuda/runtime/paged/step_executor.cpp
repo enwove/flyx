@@ -207,7 +207,7 @@ StepExecutor::~StepExecutor() {
   }
 }
 
-void StepExecutor::preallocate_stage_ring(const StepLists& lists) {
+void StepExecutor::preallocate_stage_ring(const StepLists& lists, size_t max_bytes) {
   const size_t want = compute_stage_ring_bytes(lists);
   if (want == 0) return;
   size_t max_piece = 0;
@@ -216,7 +216,7 @@ void StepExecutor::preallocate_stage_ring(const StepLists& lists) {
     for (const auto& p : st.stage) max_piece = std::max(max_piece, p.bytes);
   stage_align_ = max_piece >= 256 ? 256 : 1;
 
-  if (transfer_engine_->pass_stage_buf() && transfer_engine_->pass_stage_bytes() == want) {
+  if (transfer_engine_->pass_stage_buf() && transfer_engine_->pass_stage_bytes() >= want) {
     stage_head_ = 0;
     stage_tail_ = 0;
     stage_live_.clear();
@@ -226,8 +226,18 @@ void StepExecutor::preallocate_stage_ring(const StepLists& lists) {
     drain_stage_workers();
     release_stage_ring();
   }
+  size_t alloc_bytes = want;
+  // For multi-hundred-MiB streaming rings, round up to a 64 MiB boundary with >= 32 MiB slack (clamped to
+  // max_bytes) so slight prompt-length variations (e.g. 16384 -> 15810 rows) reuse the contiguous WC ring
+  // without ~170 ms WDDM cudaFreeHost + cudaHostAlloc churn.
+  if (want >= (size_t(64) << 20)) {
+    constexpr size_t kSlack = size_t(32) << 20;
+    constexpr size_t kRound = size_t(64) << 20;
+    const size_t padded = ((want + kSlack + kRound - 1) / kRound) * kRound;
+    alloc_bytes = (max_bytes >= want) ? std::min(padded, max_bytes) : want;
+  }
   double alloc_ms = 0.0;
-  (void)transfer_engine_->allocate_pass_stage_ring(want, &alloc_ms);
+  (void)transfer_engine_->allocate_pass_stage_ring(alloc_bytes, &alloc_ms);
   if (trace_enabled_) {
     trace_stage_pool_alloc_ms_ += alloc_ms;
   }
@@ -240,7 +250,7 @@ void StepExecutor::ensure_stage_pool() {
   if (!lists_) return;
   const size_t want = compute_stage_ring_bytes(*lists_);
   if (want == 0) return;
-  if (!transfer_engine_->pass_stage_buf() || transfer_engine_->pass_stage_bytes() != want) {
+  if (!transfer_engine_->pass_stage_buf() || transfer_engine_->pass_stage_bytes() < want) {
     preallocate_stage_ring(*lists_);
   }
   transfer_engine_->ensure_workers();

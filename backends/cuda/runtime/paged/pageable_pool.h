@@ -25,6 +25,8 @@ class PageablePool {
  public:
   // Optional callback invoked with signed byte delta whenever created_bytes_ changes (for backend pageable RAM ledger).
   using BytesCallback = std::function<void(int64_t delta_bytes)>;
+  // Optional callback invoked by trim(0) so lazy-decommit caches release idle committed slabs before trimming.
+  using ReclaimCallback = std::function<void(size_t need_bytes)>;
 
   explicit PageablePool(size_t granule_bytes = (size_t(2) << 20),
                         size_t cap_bytes = std::numeric_limits<size_t>::max(), BytesCallback on_bytes_changed = {});
@@ -53,6 +55,7 @@ class PageablePool {
   void trim(size_t target_free_bytes = 0);
 
   void set_cap_bytes(size_t cap_bytes);
+  void set_reclaim_callback(ReclaimCallback cb);
 
   size_t granule() const { return granule_; }
   size_t created_bytes() const;
@@ -67,6 +70,7 @@ class PageablePool {
 
   size_t granule_ = size_t(2) << 20;
   BytesCallback on_bytes_changed_;
+  ReclaimCallback on_reclaim_;
   mutable std::mutex mu_;
   std::vector<uint8_t*> free_;
   std::unordered_set<uint8_t*> lent_blocks_;

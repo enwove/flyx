@@ -1749,7 +1749,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         }
       }
     }
-    if (!picked_wide_stay) {
+    if (!picked_wide_stay && (rows <= 1024 || !req.candidate_shapes.empty())) {
       eval_stay_home(base_stay, /*allow_trim=*/true);
     }
   }
@@ -1794,6 +1794,32 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // Probe 2 lightweight pass_by_pass manifests (r_lo = 1, r_hi = min(rows, max(min_sh, 4096))) to extract exact
   // model geometry (weights, loop visit multiplier, linear workspace & row-activation scaling, step FLOPs/HBM),
   // score any candidate shape set in < 0.1 ms, and verify only the Top-2..3 diverse candidates via exact walk().
+  // Per-call manifest cache avoids rebuilding identical 3,000-object manifests across geom probe, residency solver,
+  // and winning-plan summary.
+  struct ShapeKey {
+    int rows = 0;
+    int order = 0;
+    int sub_rows = 0;
+    int pass_rows = 0;
+    bool operator<(const ShapeKey& o) const noexcept {
+      if (rows != o.rows) return rows < o.rows;
+      if (order != o.order) return order < o.order;
+      if (sub_rows != o.sub_rows) return sub_rows < o.sub_rows;
+      return pass_rows < o.pass_rows;
+    }
+  };
+  std::map<ShapeKey, ResourceManifest> manifest_cache;
+  auto cached_build_manifest = [&](int m_rows, ManifestOrder m_order, int m_sub, int m_pass) -> const ResourceManifest& {
+    const ShapeKey sk{m_rows, int(m_order), m_sub, m_pass};
+    auto it = manifest_cache.find(sk);
+    if (it != manifest_cache.end()) return it->second;
+    const ManifestRequest mr =
+        make_manifest_request(req, m_rows, /*is_decode=*/false, m_order, m_sub, m_pass,
+                              std::max<int64_t>(req.work.max_ctx, post_ctx));
+    auto [ins, _] = manifest_cache.emplace(sk, req.build_manifest(mr));
+    return ins->second;
+  };
+
   bool have_geom = false;
   double g_ws_base = 0.0, g_ws_slope = 0.0, g_act_base = 0.0, g_act_slope = 0.0;
   uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pinned_fixed = 0, g_w_pair_max = 0, g_kv_step_max = 0;
@@ -1802,15 +1828,10 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   double g_hbm_fixed_weight_bytes = 0.0, g_hbm_kv_bytes = 0.0, g_hbm_act_per_row = 0.0, g_base_launch_ms = 0.0;
   int g_r_hi = 1;
   if (req.candidate_shapes.empty() && rows > 1 && req.speeds && req.speeds->valid()) {
-    const int64_t alloc_ctx = std::max<int64_t>(req.work.max_ctx, post_ctx);
     const int r_lo = 1;
     g_r_hi = std::min(rows, std::max({min_sh, 4096, r_lo + 1}));
-    const ResourceManifest m_lo =
-        req.build_manifest(make_manifest_request(req, r_lo, /*is_decode=*/false, ManifestOrder::pass_by_pass, 0,
-                                                 r_lo, alloc_ctx));
-    const ResourceManifest m_hi =
-        req.build_manifest(make_manifest_request(req, g_r_hi, /*is_decode=*/false, ManifestOrder::pass_by_pass, 0,
-                                                 g_r_hi, alloc_ctx));
+    const ResourceManifest& m_lo = cached_build_manifest(r_lo, ManifestOrder::pass_by_pass, 0, r_lo);
+    const ResourceManifest& m_hi = cached_build_manifest(g_r_hi, ManifestOrder::pass_by_pass, 0, g_r_hi);
     if (!m_lo.objects.empty() && !m_hi.objects.empty() && g_r_hi > r_lo) {
       auto manifest_ws_peak = [](const ResourceManifest& m) {
         uint64_t peak = 0;
@@ -2029,16 +2050,20 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     for (const auto& sc : scored) ranked_out->push_back(sc.shape);
     if (scored.size() <= 2) return;
 
-    // Verify Top-2..3 diverse candidates: #1 overall, #2 overall (if competitive), plus best complementary order.
+    // Verify Top-1..3 diverse candidates: #1 overall, plus #2 / complementary order only when analytically close
+    // (within 5% when #1 fits all budgets; wider margin + forced #2 fallback when #1 is tight/infeasible).
     top_out->push_back(scored[0].shape);
+    const bool top0_ok = scored[0].vram_ok && scored[0].pinned_ok && scored[0].ram_ok;
+    const double close_margin = top0_ok ? 1.05 : 1.15;
+    const double div_margin = top0_ok ? 1.05 : 1.35;
     if (scored.size() > 1 && scored[1].vram_ok && scored[1].pinned_ok && scored[1].ram_ok &&
-        scored[1].score_ms <= scored[0].score_ms * 1.15) {
+        scored[1].score_ms <= scored[0].score_ms * close_margin) {
       top_out->push_back(scored[1].shape);
     }
     for (size_t i = 1; i < scored.size(); ++i) {
       if (scored[i].vram_ok && scored[i].pinned_ok && scored[i].ram_ok &&
           scored[i].shape.order != scored[0].shape.order &&
-          scored[i].score_ms <= scored[0].score_ms * 1.35) {
+          scored[i].score_ms <= scored[0].score_ms * div_margin) {
         bool dup = false;
         for (const auto& tc : *top_out) {
           if (tc.order == scored[i].shape.order && tc.pass_rows == scored[i].shape.pass_rows &&
@@ -2051,7 +2076,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         break;
       }
     }
-    if (top_out->size() < 2 && scored.size() > 1) top_out->push_back(scored[1].shape);
+    if (!top0_ok && top_out->size() < 2 && scored.size() > 1) top_out->push_back(scored[1].shape);
   };
 
   std::vector<HandPlanShape> ranked_cands;
@@ -2084,9 +2109,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     const int sub_r = (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r)
                           ? sh.sub_rows
                           : 0;
-    const ManifestRequest mr = make_manifest_request(req, sh.rows, /*is_decode=*/false, sh.order, sub_r, pass_r,
-                                                     std::max<int64_t>(req.work.max_ctx, post_ctx));
-    return req.build_manifest(mr);
+    return cached_build_manifest(sh.rows, sh.order, sub_r, pass_r);
   };
   sin.budget_for_shape = req.budget_for_shape;
   sin.build_speeds = [&](const ResourceManifest& tm, const HandPlanShape&, PrefillStepSpeeds* out_sp,
@@ -2205,6 +2228,10 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         if (w_try <= 256) break;
         if (eval_stay_home(w_try, /*allow_trim=*/true)) break;
       }
+      if (!stay_home_cand.ok) {
+        const int base_stay = std::min(rows, std::max(1, std::min(256, req.state.max_prefill_rows)));
+        eval_stay_home(base_stay, /*allow_trim=*/true);
+      }
     }
     if (stay_home_cand.ok) {
       store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes);
@@ -2214,7 +2241,16 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     return out;
   }
 
-  const ResourceManifest win_m = sin.build_manifest(solved.hand_plan.shape);
+  const int win_pass_r =
+      (solved.hand_plan.shape.pass_rows > 0 && solved.hand_plan.shape.pass_rows < solved.hand_plan.shape.rows)
+          ? solved.hand_plan.shape.pass_rows
+          : solved.hand_plan.shape.rows;
+  const int win_sub_r = (solved.hand_plan.shape.order == ManifestOrder::layer_by_layer &&
+                         solved.hand_plan.shape.sub_rows > 0 && solved.hand_plan.shape.sub_rows < win_pass_r)
+                            ? solved.hand_plan.shape.sub_rows
+                            : 0;
+  const ResourceManifest& win_m =
+      cached_build_manifest(solved.hand_plan.shape.rows, solved.hand_plan.shape.order, win_sub_r, win_pass_r);
   out.ok = true;
   out.phase = 0;
   out.shape = solved.hand_plan.shape;
