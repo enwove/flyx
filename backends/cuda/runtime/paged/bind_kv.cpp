@@ -4,6 +4,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "core/interfaces/op_sizing.h"
 
 #include <chrono>
@@ -134,8 +135,10 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
     if (rt.is_host_read_object(id)) return table.get(id).host_ptr();
     return table.current_device_base_ptr(id);
   };
-  for (KvBuf& kb : s->kv) {
+  for (size_t ki = 0; ki < s->kv.size(); ++ki) {
+    KvBuf& kb = s->kv[ki];
     if (kb.paged_visit != visit || kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    if (s->sparse_kv_fetcher) s->sparse_kv_fetcher->unbind_layer(s, int(ki));
     uint8_t* k_base = resolve_live(kb.paged_k_id);
     uint8_t* v_base = resolve_live(kb.paged_v_id);
     kb.k = k_base;
@@ -179,6 +182,7 @@ void restore_fixed_kv_pointers(const flyx_bmodel* m, flyx_seq* s) {
     if (uint8_t* dp = rt.decode_pool_ptr(id)) return dp;
     return table.current_device_base_ptr(id);
   };
+  if (s->sparse_kv_fetcher) s->sparse_kv_fetcher->unbind_all(s);
   for (KvBuf& kb : s->kv) {
     if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
     uint8_t* k_base = resolve(kb.paged_k_id);
@@ -223,21 +227,10 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
   };
   bool any_ptr_changed = false;
   bool any_draft_active = false;
-  for (KvBuf& kb : s->kv) {
+  bool any_pageable_staged = false;
+  for (size_t ki = 0; ki < s->kv.size(); ++ki) {
+    KvBuf& kb = s->kv[ki];
     if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
-    uint8_t* k_base = resolve_live(kb.paged_k_id);
-    uint8_t* v_base = resolve_live(kb.paged_v_id);
-    const bool kv_hr = rt.is_host_read_object(kb.paged_k_id) || rt.is_host_read_object(kb.paged_v_id);
-    float* new_ks = kb.paged_k_scale_off > 0 ? reinterpret_cast<float*>(k_base + kb.paged_k_scale_off) : kb.ks;
-    float* new_vs = kb.paged_v_scale_off > 0 ? reinterpret_cast<float*>(v_base + kb.paged_v_scale_off) : kb.vs;
-    if (kb.k != k_base || kb.v != v_base || kb.ks != new_ks || kb.vs != new_vs || kb.paged_kv_host_read != kv_hr) {
-      any_ptr_changed = true;
-    }
-    kb.k = k_base;
-    kb.v = v_base;
-    kb.ks = new_ks;
-    kb.vs = new_vs;
-    kb.paged_kv_host_read = kv_hr;
 
     if (kb.paged_draft_id >= 0) {
       const bool d_host = rt.is_host_read_object(kb.paged_draft_id);
@@ -274,6 +267,43 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
       kb.kqs = new_kqs;
       kb.vqs = new_vqs;
       kb.paged_draft_host_read = new_d_hr;
+    }
+
+    const bool use_pageable_staged =
+        (kb.paged_draft_id >= 0 && kb.kq != nullptr &&
+         SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged);
+    if (use_pageable_staged) {
+      any_pageable_staged = true;
+      continue;  // SparseKvFetcher::sync_bindings owns k/v/ks/vs tail ring + k_page/v_page + page_ctx
+    }
+    if (s->sparse_kv_fetcher && s->sparse_kv_fetcher->unbind_layer(s, int(ki))) {
+      any_ptr_changed = true;
+    }
+
+    uint8_t* k_base = resolve_live(kb.paged_k_id);
+    uint8_t* v_base = resolve_live(kb.paged_v_id);
+    const bool kv_hr = rt.is_host_read_object(kb.paged_k_id) || rt.is_host_read_object(kb.paged_v_id);
+    float* new_ks = kb.paged_k_scale_off > 0 ? reinterpret_cast<float*>(k_base + kb.paged_k_scale_off) : kb.ks;
+    float* new_vs = kb.paged_v_scale_off > 0 ? reinterpret_cast<float*>(v_base + kb.paged_v_scale_off) : kb.vs;
+    if (kb.k != k_base || kb.v != v_base || kb.ks != new_ks || kb.vs != new_vs || kb.paged_kv_host_read != kv_hr) {
+      any_ptr_changed = true;
+    }
+    kb.k = k_base;
+    kb.v = v_base;
+    kb.ks = new_ks;
+    kb.vs = new_vs;
+    kb.paged_kv_host_read = kv_hr;
+  }
+  if (any_pageable_staged) {
+    if (!s->sparse_kv_fetcher) {
+      s->sparse_kv_fetcher.reset(new SparseKvFetcher());
+    }
+    if (s->sparse_kv_fetcher->sync_bindings(m, s, want_rows)) {
+      any_ptr_changed = true;
+    }
+  } else if (s->sparse_kv_fetcher) {
+    if (s->sparse_kv_fetcher->unbind_all(s)) {
+      any_ptr_changed = true;
     }
   }
   for (ShortConvBuf& sc : s->sconv) {
@@ -328,9 +358,13 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
         }
         mat_from = std::min(mat_from, start_pos);
         // Materialization only writes kv_draft (kq/vq/kqs/vqs); only fence system memory when kv_draft itself is host_read.
-        KvRef mat_ref = kb.ref();
-        mat_ref.host_writes = kb.paged_draft_host_read;
-        materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, start_pos, s->position, s->st);
+        if (kb.pageable && kb.k_page && kb.v_page && s->sparse_kv_fetcher) {
+          s->sparse_kv_fetcher->materialize_from_pageable(m, s, kb, start_pos, s->position);
+        } else {
+          KvRef mat_ref = kb.ref();
+          mat_ref.host_writes = kb.paged_draft_host_read;
+          materialize_strata_from_kv(mat_ref, kb.nkv, kb.paged_kv_hd, start_pos, s->position, s->st);
+        }
         kb.paged_draft_valid_pos = s->position;
         ++mat_layers;
       }

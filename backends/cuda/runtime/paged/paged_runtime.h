@@ -3,9 +3,11 @@
 // StepExecutor. Receives flat ABI 100 resource plans from core and makes zero placement decisions of its own.
 #pragma once
 
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/paged/shared_pool_allocator.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
@@ -110,11 +112,7 @@ class PagedRuntime {
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
   // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
-  struct PoolSlot {
-    int tid = -1;
-    size_t offset = 0;
-    size_t bytes = 0;
-  };
+  using PoolSlot = SharedPoolSlot;
   bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
   bool is_pool_resident_object(int tid) const;
   bool is_pool_contents_valid(int tid, size_t bytes) const;
@@ -154,6 +152,18 @@ class PagedRuntime {
   size_t workspace_va_bytes() const { return workspace_va_bytes_; }
   size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
   size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
+  struct LoadDiag {
+    double layout_ms = 0.0;
+    double retire_d2h_ms = 0.0;
+    double reloc_d2h_ms = 0.0;
+    double stepc_h2d_ms = 0.0;
+    size_t retire_count = 0;
+    size_t reloc_count = 0;
+    size_t stepc_count = 0;
+    uint64_t reloc_bytes = 0;
+    uint64_t stepc_bytes = 0;
+  };
+  const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
   uint64_t plan_peak_bytes() const { return peak_bytes_; }
@@ -178,6 +188,8 @@ class PagedRuntime {
   const PageablePool& pageable_pool() const { return pageable_pool_; }
   ObjectTable& objects() { return table_; }
   const ObjectTable& objects() const { return table_; }
+  HostTransferEngine& transfer_engine() { return transfer_engine_; }
+  const HostTransferEngine& transfer_engine() const { return transfer_engine_; }
   StepExecutor& executor() { return executor_; }
   const StepLists& lists() const { return lists_; }
 
@@ -195,25 +207,27 @@ class PagedRuntime {
  private:
   void probe_vmm_cost();
   void ensure_transition_streams();
-  uint8_t* acquire_transition_bounce(size_t want_bytes, size_t* out_bytes);
   void release_transition_resources() noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
                                 const std::unordered_set<int>& permanent_fixed_tids,
                                 std::unordered_map<int, PoolSlot>* out_layout,
-                                size_t* out_end_bytes) const;
+                                size_t* out_end_bytes,
+                                const std::unordered_map<int, PoolSlot>* prev_layout = nullptr,
+                                size_t base_offset = 0,
+                                size_t ceiling_hint = 0) const;
 
   PagePool dev_pool_;
   PagePool host_pool_;
   PageablePool pageable_pool_;
   ObjectTable table_;
+  // Declared before executor_ so ~StepExecutor drains and releases stage/wb buffers before ~HostTransferEngine.
+  HostTransferEngine transfer_engine_;
   StepExecutor executor_;
   StepLists lists_;
   cudaStream_t d2h_stream_ = nullptr;
   cudaStream_t h2d_stream_ = nullptr;
-  uint8_t* transition_bounce_ = nullptr;
-  size_t transition_bounce_bytes_ = 0;
 
   uint32_t active_classes_mask_ = kAllObjectClasses;
   flyx_res_vmm_cost vmm_cost_{};
@@ -254,6 +268,7 @@ class PagedRuntime {
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;
   VmmStats load_vmm_stats_{};
+  LoadDiag last_load_diag_{};
 };
 
 }  // namespace flyx::cuda::paged

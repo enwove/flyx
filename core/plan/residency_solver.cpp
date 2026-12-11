@@ -14,6 +14,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/host_tier_allocator.h"
 #include "core/plan/series_bound.h"
 #include "core/plan/time_source.h"
 
@@ -450,138 +452,70 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   }
 
   // 2. Some streamed weights must live in pageable RAM.
-  //    Compute the fixed pinned baseline (non-weight pinned peak + other-phase-evicted resident weights).
-  //    For every distinct object byte size M among streamed_weights, evaluate placing all objects with bytes > M
-  //    in pinned RAM (capping stage_ring_bytes at (pull_ahead + 1) * M) and packing remaining pinned room with
-  //    highest-value streamed objects (startup-critical first, then highest pull_count / byte).
+  //    Delegate tier splitting to HostTierAllocator::solve_prefill (Class 1) using staging + DDR5 relief benefit
+  //    density so startup-critical and highest-traffic weights stay in Pinned RAM.
   const bool has_pin_mask = input.pinned_in_other_phase.size() == m.objects.size();
   auto is_session_pinned = [&](int id) {
     return has_pin_mask && id >= 0 && size_t(id) < input.pinned_in_other_phase.size() &&
            input.pinned_in_other_phase[size_t(id)] != 0;
   };
-  std::vector<int> pageable_eligible;
-  uint64_t must_pin_bytes = 0;
-  uint64_t streamed_total_bytes = 0;
-  std::vector<uint64_t> distinct_sizes;
-  for (int id : streamed_weights) {
-    streamed_total_bytes += m.objects[size_t(id)].bytes;
-    if (is_session_pinned(id)) {
-      must_pin_bytes += m.objects[size_t(id)].bytes;
-    } else {
-      pageable_eligible.push_back(id);
-      distinct_sizes.push_back(m.objects[size_t(id)].bytes);
-    }
-  }
-  if (pageable_eligible.empty()) return all_pinned;
-  std::sort(distinct_sizes.begin(), distinct_sizes.end());
-  distinct_sizes.erase(std::unique(distinct_sizes.begin(), distinct_sizes.end()), distinct_sizes.end());
-
-  const uint64_t base_pinned =
-      (all_pinned.wr.host_peak_bytes >= streamed_total_bytes ? (all_pinned.wr.host_peak_bytes - streamed_total_bytes)
-                                                             : 0) +
-      must_pin_bytes;
-
-  // Priority order for keeping streamed weights pinned when pinned memory is scarce:
-  //   (a) objects pulled before the pass or staged before step 0 (directly impact startup latency);
-  //   (b) highest pull_count (reused weights save pull_count * bytes of CPU staging per pinned byte);
-  //   (c) larger byte size (reduces staging count and ring pressure);
-  //   (d) earlier first use, then object id.
   const int stage_eff = stage_ahead > 0 ? stage_ahead : pull_ahead;
   const int startup_cutoff = pull_ahead + stage_eff;
-  std::vector<int> pin_order = pageable_eligible;
-  std::sort(pin_order.begin(), pin_order.end(), [&](int a, int b) {
-    const bool a_start = meta[size_t(a)].first_use_step >= 0 && meta[size_t(a)].first_use_step < startup_cutoff;
-    const bool b_start = meta[size_t(b)].first_use_step >= 0 && meta[size_t(b)].first_use_step < startup_cutoff;
-    if (a_start != b_start) return a_start > b_start;
-    if (meta[size_t(a)].pull_count != meta[size_t(b)].pull_count)
-      return meta[size_t(a)].pull_count > meta[size_t(b)].pull_count;
-    if (meta[size_t(a)].bytes != meta[size_t(b)].bytes) return meta[size_t(a)].bytes > meta[size_t(b)].bytes;
-    if (meta[size_t(a)].first_use_step != meta[size_t(b)].first_use_step)
-      return meta[size_t(a)].first_use_step < meta[size_t(b)].first_use_step;
-    return a < b;
-  });
+  const double r_stage_est = (input.speeds.stage_bytes_per_ms > 0.0) ? input.speeds.stage_bytes_per_ms
+                                                                     : std::max(input.speeds.pcie_h2d_bytes_per_ms, 1.0);
+  const double r_h2d_est = std::max(input.speeds.pcie_h2d_bytes_per_ms, 1.0);
+  const double b_ddr_est = input.speeds.host_ddr_bytes_per_ms;
+  const double ddr_penalty_per_byte =
+      (b_ddr_est > 0.0 && b_ddr_est / 3.0 < r_h2d_est) ? (3.0 / b_ddr_est - 1.0 / r_h2d_est) : 0.0;
+  const double per_byte_stage_benefit = (1.0 / r_stage_est) + ddr_penalty_per_byte;
 
-  // Analytically choose the optimal max_pageable_piece threshold M across all distinct streamed sizes in O(N):
-  // minimizing startup pageable traffic first, then total pageable staging traffic (sum of bytes * pull_count),
-  // then staging-ring bytes. Then run ONE exact walk on that winning tier assignment (instead of walking every M).
-  bool have_cand = false;
-  uint64_t best_startup_pg = UINT64_MAX;
-  uint64_t best_stage_traffic = UINT64_MAX;
-  uint64_t best_ring_bytes = UINT64_MAX;
-  uint64_t best_M = 0;
-  std::vector<uint8_t> best_pageable;
+  PrefillTierRequest tier_req;
+  tier_req.num_objects = m.objects.size();
+  tier_req.pinned_budget_bytes = input.budgets.pinned_bytes;
+  tier_req.pull_ahead = pull_ahead;
+  tier_req.granule_bytes = input.held_granule_bytes;
+  tier_req.candidates.reserve(streamed_weights.size());
 
-  for (uint64_t max_pageable_piece : distinct_sizes) {
-    const uint64_t ring_bytes = uint64_t(pull_ahead + 1) * max_pageable_piece;
-    uint64_t forced_pinned = 0;
-    for (int id : pageable_eligible) {
-      if (m.objects[size_t(id)].bytes > max_pageable_piece) forced_pinned += m.objects[size_t(id)].bytes;
-    }
-    if (base_pinned + ring_bytes + forced_pinned > input.budgets.pinned_bytes) continue;
-
-    uint64_t room = input.budgets.pinned_bytes - base_pinned - ring_bytes - forced_pinned;
-    std::vector<uint8_t> cand_pg(m.objects.size(), 0);
-    for (int id : pageable_eligible) {
-      if (m.objects[size_t(id)].bytes <= max_pageable_piece) cand_pg[size_t(id)] = 1;
-    }
-    for (int id : pin_order) {
-      const uint64_t b = m.objects[size_t(id)].bytes;
-      if (b > max_pageable_piece) continue;
-      if (b <= room) {
-        cand_pg[size_t(id)] = 0;
-        room -= b;
-      }
-    }
-    uint64_t startup_pg = 0;
-    uint64_t stage_traffic = 0;
-    for (int id : pageable_eligible) {
-      if (!cand_pg[size_t(id)]) continue;
-      const auto& om = meta[size_t(id)];
-      if (om.first_use_step >= 0 && om.first_use_step < startup_cutoff) startup_pg += om.bytes;
-      stage_traffic += om.bytes * uint64_t(std::max(om.pull_count, 1));
-    }
-    const bool better_m =
-        !have_cand || startup_pg < best_startup_pg ||
-        (startup_pg == best_startup_pg &&
-         (stage_traffic < best_stage_traffic ||
-          (stage_traffic == best_stage_traffic && ring_bytes < best_ring_bytes)));
-    if (better_m) {
-      have_cand = true;
-      best_startup_pg = startup_pg;
-      best_stage_traffic = stage_traffic;
-      best_ring_bytes = ring_bytes;
-      best_M = max_pageable_piece;
-      best_pageable = std::move(cand_pg);
-    }
+  uint64_t streamed_total_bytes = 0;
+  bool any_pageable_eligible = false;
+  for (int id : streamed_weights) {
+    const uint64_t b = m.objects[size_t(id)].bytes;
+    streamed_total_bytes += b;
+    const auto& om = meta[size_t(id)];
+    const bool must_pin = is_session_pinned(id);
+    if (!must_pin) any_pageable_eligible = true;
+    HostTierCandidate c;
+    c.id = id;
+    c.logical_bytes = b;
+    c.aligned_granule_bytes = HostTierAllocator::round_up_granule(b, tier_req.granule_bytes);
+    c.access_bytes_per_pass = b * uint64_t(std::max(om.pull_count, 1));
+    c.pinned_benefit_ms = double(c.access_bytes_per_pass) * per_byte_stage_benefit;
+    c.must_be_pinned = must_pin;
+    c.startup_critical = om.first_use_step >= 0 && om.first_use_step < startup_cutoff;
+    c.first_use_step = om.first_use_step;
+    c.tie_key = id;
+    tier_req.candidates.push_back(c);
   }
+  if (!any_pageable_eligible) return all_pinned;
+  tier_req.base_pinned_bytes =
+      all_pinned.wr.host_peak_bytes >= streamed_total_bytes ? (all_pinned.wr.host_peak_bytes - streamed_total_bytes) : 0;
 
-  if (have_cand) {
+  PrefillTierResult tier_res = HostTierAllocator::solve_prefill(tier_req);
+
+  if (tier_res.feasible) {
     WalkPlan cand_wp = wp;
-    cand_wp.host_pageable = std::move(best_pageable);
+    cand_wp.host_pageable = std::move(tier_res.is_pageable);
     EvaluatedPlan ev = eval_wp(cand_wp);
     if (ev.wr.valid && ev.wr.host_peak_bytes > input.budgets.pinned_bytes && input.budgets.pinned_bytes > 0) {
       // Exact walk ring (`compute_stage_ring_bytes`, pull-completion FIFO across batches) can exceed the
       // per-piece lower bound (pull_ahead + 1) * M when steps carry multiple pieces; re-pack using the
       // measured `ev.wr.stage_ring_bytes` before falling back to demotion.
-      uint64_t forced_pinned = 0;
-      for (int id : pageable_eligible) {
-        if (m.objects[size_t(id)].bytes > best_M) forced_pinned += m.objects[size_t(id)].bytes;
-      }
-      const uint64_t non_weight_and_ring =
-          base_pinned + ev.wr.stage_ring_bytes + forced_pinned;
-      if (non_weight_and_ring <= input.budgets.pinned_bytes) {
-        uint64_t room2 = input.budgets.pinned_bytes - non_weight_and_ring;
-        cand_wp.host_pageable.assign(m.objects.size(), 0);
-        for (int id : pageable_eligible) {
-          if (m.objects[size_t(id)].bytes <= best_M) cand_wp.host_pageable[size_t(id)] = 1;
-        }
-        for (int id : pin_order) {
-          const uint64_t b = m.objects[size_t(id)].bytes;
-          if (b <= best_M && b <= room2) {
-            cand_wp.host_pageable[size_t(id)] = 0;
-            room2 -= b;
-          }
-        }
+      PrefillTierRequest repack_req = tier_req;
+      repack_req.exact_ring_bytes_override = ev.wr.stage_ring_bytes;
+      repack_req.locked_max_pageable_piece = tier_res.chosen_max_pageable_piece;
+      PrefillTierResult repack = HostTierAllocator::solve_prefill(repack_req);
+      if (repack.feasible) {
+        cand_wp.host_pageable = std::move(repack.is_pageable);
         ev = eval_wp(cand_wp);
       }
     }
@@ -591,9 +525,10 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       // pinned streamed weights to demote to pageable (O(log N) walks instead of O(N)).
       if (ev.wr.host_peak_bytes > input.budgets.pinned_bytes) {
         std::vector<int> demote_ids;
-        for (auto it = pin_order.rbegin(); it != pin_order.rend(); ++it) {
+        for (auto it = tier_res.priority_order.rbegin(); it != tier_res.priority_order.rend(); ++it) {
           const int id = *it;
-          if (cand_wp.host_pageable[size_t(id)] == 0 && m.objects[size_t(id)].bytes <= best_M) {
+          if (cand_wp.host_pageable[size_t(id)] == 0 &&
+              m.objects[size_t(id)].bytes <= tier_res.chosen_max_pageable_piece) {
             demote_ids.push_back(id);
           }
         }
@@ -629,7 +564,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   // Even making all eligible streamed weights pageable didn't fit pinned_bytes: return the walk so callers see
   // the exact shortfall.
   WalkPlan all_pg = wp;
-  for (int id : pageable_eligible) all_pg.host_pageable[size_t(id)] = 1;
+  for (int id : tier_res.priority_order) all_pg.host_pageable[size_t(id)] = 1;
   return eval_wp(all_pg);
 }
 
@@ -1140,6 +1075,32 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     return fail("stage_bytes_per_ms must be positive when the walk stages pageable pieces");
   }
   const double r_stage = speeds.stage_bytes_per_ms;
+  // Shared Host DDR Bandwidth Conservation Roofline (Design B):
+  // When CPU pageable->WC staging overlaps PCIe H2D/D2H DMA on the shared host memory controller, every staged byte
+  // crosses DDR twice (1x read pageable + 1x Write-Combined store, kWcCopyFactor = 2.0) while PCIe DMA crosses DDR
+  // once (1x), bounding concurrent throughput by B_DDR5 / (1 + kWcCopyFactor).
+  const double b_ddr = (speeds.host_ddr_bytes_per_ms > 0.0 && std::isfinite(speeds.host_ddr_bytes_per_ms))
+                           ? speeds.host_ddr_bytes_per_ms
+                           : 0.0;
+  constexpr double kWcCopyFactor = 2.0;
+  auto price_with_overlap = [&](uint64_t bytes, double t_start, double rate_uncontended, double other_end_t,
+                                double rate_contended) -> double {
+    if (bytes == 0) return 0.0;
+    const double r_free = std::max(rate_uncontended, 1e-6);
+    if (!(b_ddr > 0.0) || !(other_end_t > t_start) || !(rate_contended < r_free)) {
+      return double(bytes) / r_free;
+    }
+    const double r_ov = std::max(rate_contended, 1e-6);
+    const double avail_ov = other_end_t - t_start;
+    const double full_ov_ms = double(bytes) / r_ov;
+    if (full_ov_ms <= avail_ov) return full_ov_ms;
+    const double bytes_in_ov = avail_ov * r_ov;
+    const double rem_bytes = std::max(0.0, double(bytes) - bytes_in_ov);
+    return avail_ov + rem_bytes / r_free;
+  };
+  const double r_stage_contended = (b_ddr > 0.0) ? std::min(r_stage, b_ddr / (kWcCopyFactor + 1.0)) : r_stage;
+  const double r_h2d_contended = (b_ddr > 0.0) ? std::min(r_h2d, b_ddr / (1.0 + kWcCopyFactor)) : r_h2d;
+  const double r_d2h_contended = (b_ddr > 0.0) ? std::min(r_d2h, b_ddr / (1.0 + kWcCopyFactor)) : r_d2h;
 
   // Separate one-time publish VMM (resident objects + streaming arena mapped at load_plan) from per-step pass VMM
   // (workspace delta resizes + Keep::lent map/unmap).
@@ -1173,7 +1134,7 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     t_stage = s0;
     for (const Piece& p : pieces) {
       if (p.bytes == 0) continue;
-      const double d = double(p.bytes) / r_stage;
+      const double d = price_with_overlap(p.bytes, t_stage, r_stage, t_copy, r_stage_contended);
       t_stage += d;
       ms += d;
       out.stage_bytes_total += p.bytes;
@@ -1203,7 +1164,7 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       }
     }
     const double p0 = std::max(t_copy, ready);
-    const double ms = double(total_b) / r_h2d;
+    const double ms = price_with_overlap(total_b, p0, r_h2d, t_stage, r_h2d_contended);
     t_copy = p0 + ms;
     out.h2d_total_ms += ms;
     if (start_out) *start_out = p0;
@@ -1257,8 +1218,9 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
     // end_step(s): copy_stream_ waits on compute_done[s] for write_back (D2H) or streaming-arena releases
     // (StepExecutor::end_step, backends/cuda/runtime/paged/step_executor.cpp:844, 912).
     if (!sw.write_back.empty()) {
-      const double wb_ms = double(sw.d2h_after) / r_d2h;
-      t_copy = std::max(t_copy, st.comp_end_ms) + wb_ms;
+      const double wb0 = std::max(t_copy, st.comp_end_ms);
+      const double wb_ms = price_with_overlap(sw.d2h_after, wb0, r_d2h, t_stage, r_d2h_contended);
+      t_copy = wb0 + wb_ms;
       st.d2h_ms = wb_ms;
       st.wb_end_ms = t_copy;
       out.d2h_total_ms += wb_ms;
@@ -1349,20 +1311,30 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       if (!(r_copy > 0.0) || !std::isfinite(r_copy)) {
         return fail("stage_bytes_per_ms or decode_pageable_copy_bytes_per_ms must be positive for pageable decode copy-back");
       }
-      out.decode_copy_back_ms += double(out.non_overlappable_pageable_bytes) / std::min(r_copy, r_h2d);
     }
-    if (out.non_overlappable_pinned_bytes > 0) {
-      out.decode_copy_back_ms += double(out.non_overlappable_pinned_bytes) / r_h2d;
-    }
-    out.kv_reload_ms = double(out.kv_reload_bytes) / r_h2d;
+    // Delegate to the single authoritative HardwareSpeeds::price_transition_components pricer (P9).
+    HardwareSpeeds hs;
+    hs.pcie_h2d_bytes_per_ms = r_h2d;
+    hs.pcie_d2h_bytes_per_ms = r_d2h;
+    hs.stage_bytes_per_ms = r_stage;
+    hs.decode_copy_bytes_per_ms =
+        (speeds.decode_pageable_copy_bytes_per_ms > 0.0 && std::isfinite(speeds.decode_pageable_copy_bytes_per_ms))
+            ? speeds.decode_pageable_copy_bytes_per_ms
+            : r_stage;
+    hs.vmm = speeds.vmm;
+    TransitionBytes tr{};
+    tr.h2d_pinned_bytes = out.non_overlappable_pinned_bytes;
+    tr.h2d_pageable_bytes = out.non_overlappable_pageable_bytes;
+    tr.kv_reload_bytes = out.kv_reload_bytes;
     if (speeds.vmm.has_value() && speeds.vmm->valid()) {
       const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
-      const uint64_t trans_granules =
+      tr.vmm_granules =
           ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes, speeds.vmm->granule_bytes);
-      out.transition_vmm_ms =
-          double(trans_granules) *
-          (speeds.vmm->map_ms_per_granule + speeds.vmm->unmap_ms_per_granule + speeds.vmm->access_ms_per_granule);
     }
+    const TransitionTiming tt = hs.price_transition_components(tr);
+    out.decode_copy_back_ms = tt.decode_copy_back_ms;
+    out.kv_reload_ms = tt.kv_reload_ms;
+    out.transition_vmm_ms = tt.vmm_ms;
   }
   out.ttft_ms = out.pass_ms + out.decode_copy_back_ms + out.kv_reload_ms + out.transition_vmm_ms;
   out.total_ms = out.ttft_ms;
@@ -1745,9 +1717,9 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
                 if (apg != bpg) return apg > bpg;
                 return a < b;
               });
-              // Aim slightly past need_save (capped at 92% of dev_spare to stay under granule rounding) so a single
-              // bulk walk immediately crosses into the feasible region.
-              const uint64_t vram_cap = (dev_spare * 92u) / 100u;
+              // Reserve 2 VMM granules of slack so bulk promotion clears granule rounding cleanly without a 92% magic ratio.
+              const uint64_t bulk_gran = std::max<uint64_t>(input.held_granule_bytes, 2ull << 20);
+              const uint64_t vram_cap = dev_spare > 2 * bulk_gran ? (dev_spare - 2 * bulk_gran) : dev_spare;
               const uint64_t target_bytes =
                   std::min<uint64_t>(vram_cap, need_save + (need_save / 10u) + (64ull << 20));
               auto build_bulk = [&](uint64_t byte_lim) {

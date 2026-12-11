@@ -244,6 +244,11 @@ class ObjectTable {
   // Clears host_valid unless external_host is bound.
   void release_host_backing(int id, VmmStats* stats = nullptr);
 
+  // Defer cuMemUnmap of freed pinned tier_arena granules across a batched swap transition so newly retiring
+  // objects immediately reuse already-mapped host spans with zero WDDM map/access/unmap churn.
+  void begin_host_arena_reuse() noexcept { host_arena_defer_unmap_ = true; }
+  void end_host_arena_reuse(VmmStats* stats = nullptr) noexcept;
+
   // Release a granule-aligned sub-range [offset, offset + bytes) of a per-object host backing (pinned or pageable),
   // subtracting it from host_valid. Used by chunked bounce deadlock-breaking on giant objects larger than the bounce
   // buffer when both VRAM and RAM pools are 100% full.
@@ -393,6 +398,7 @@ class ObjectTable {
 
   std::vector<HostArenaSegment> pinned_arena_;
   std::vector<HostArenaSegment> pageable_arena_;
+  bool host_arena_defer_unmap_ = false;
 };
 
 }  // namespace flyx::cuda::paged

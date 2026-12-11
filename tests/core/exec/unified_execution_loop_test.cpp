@@ -5,16 +5,23 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "core/exec/execution_loop.h"
+#include "core/exec/hardware_probe_registry.h"
 #include "core/exec/plan_allocator.h"
+#include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/steady_knapsack_dp.h"
+#include "core/plan/step_work.h"
 #include "core/plan/unified_planner.h"
 
 namespace {
@@ -1198,10 +1205,11 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   CHECK(home.walk_result.host_peak_bytes <= req.state.budgets.pinned_bytes);
   CHECK(home.walk_result.host_peak_bytes + home.walk_result.host_pageable_peak_bytes <= req.state.budgets.ram_bytes);
   CHECK(home.walk_result.other_phase_host_bytes == 0);
-  CHECK(home.walk_result.host_pageable_peak_bytes > 0);  // cold experts overflowed cleanly into PageablePool!
+  CHECK(home.walk_result.host_pageable_peak_bytes > 0);  // indexed kv_exact overflowed cleanly into PageablePool!
 
-  // Verify at least 2 global KV visits were promoted to VRAM (since 4*512=2048 > 92% of 1600 = 1472 MiB;
-  // 2*512=1024 <= 1472 MiB) and every Keep::resident object carries OwnershipPolicy::single_copy + FLYX_RES_HOST_NONE!
+  // M4-4 convergence: 0 VRAM wasted on indexed kv_exact (all 4 visits stay Keep::host_read -> PageablePool via
+  // SparseKvFetcher before spilling cold experts), and every Keep::resident object carries OwnershipPolicy::single_copy
+  // + FLYX_RES_HOST_NONE!
   ManifestRequest dm_req{};
   dm_req.phase = ManifestPhase::decode;
   dm_req.rows = 1;
@@ -1209,6 +1217,8 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   dm_req.kv_indexed = true;
   const ResourceManifest dm = build_1m_manifest(dm_req);
   int res_kv_visits = 0;
+  int pg_kv_visits = 0;
+  int pinned_cold_experts = 0;
   int pg_cold_experts = 0;
   for (const auto& o : dm.objects) {
     const size_t id = size_t(o.id);
@@ -1217,13 +1227,731 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
       CHECK(home.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_NONE));
       if (o.kind == ObjectKind::kv_exact) ++res_kv_visits;
     }
-    if (o.kind == ObjectKind::expert_group && home.walk_plan.keep[id] == Keep::host_read &&
+    if (o.kind == ObjectKind::kv_exact && home.walk_plan.keep[id] == Keep::host_read &&
         home.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) {
-      ++pg_cold_experts;
+      ++pg_kv_visits;
+    }
+    if (o.kind == ObjectKind::expert_group && home.walk_plan.keep[id] == Keep::host_read) {
+      if (home.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ++pg_cold_experts;
+      else ++pinned_cold_experts;
     }
   }
-  CHECK(res_kv_visits >= 2);
-  CHECK(pg_cold_experts > 0);
+  CHECK(res_kv_visits == 0);
+  CHECK(pg_kv_visits == 4);
+  CHECK(pinned_cold_experts > pg_cold_experts);
+}
+
+struct MockProbeBackendState {
+  int pcie_calls[3] = {};
+  int host_alloc_calls = 0;
+  int host_free_calls = 0;
+  int plan_facts_calls = 0;
+  int event_ovh_calls = 0;
+};
+
+MockProbeBackendState* g_mock_probe = nullptr;
+
+int mock_probe_dev(flyx_device_info* out) {
+  std::memset(out, 0, sizeof(*out));
+  std::snprintf(out->name, sizeof(out->name), "MockGPU-RTX5070Ti");
+  out->sm_major = 12;
+  out->sm_minor = 0;
+  out->sm_count = 70;
+  out->mem_total = 16ull << 30;
+  out->mem_free = 15ull << 30;
+  return 0;
+}
+
+int mock_startup_pcie(int direction, int /*pinned*/, uint64_t /*bytes*/, int /*reps*/,
+                      flyx_startup_point_result* out) {
+  if (!g_mock_probe || direction < 0 || direction > 2 || !out) return -1;
+  g_mock_probe->pcie_calls[direction]++;
+  *out = {};
+  out->ok = 1;
+  if (direction == 0) out->min_ms = 0.64;       // 32 MiB / 0.64 ms = 52.4288 GB/s
+  else if (direction == 1) out->min_ms = 0.70;  // 32 MiB / 0.70 ms = 47.9349 GB/s
+  else out->min_ms = 0.16;                      // 2 * 64 MiB / 0.16 ms = 838.8608 GB/s
+  out->max_ms = out->min_ms;
+  out->sample_count = 3;
+  return 0;
+}
+
+void* mock_host_alloc(size_t bytes) {
+  if (g_mock_probe) g_mock_probe->host_alloc_calls++;
+  return std::malloc(bytes);
+}
+
+void mock_host_free(void* p) {
+  if (g_mock_probe) g_mock_probe->host_free_calls++;
+  std::free(p);
+}
+
+int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
+  if (!g_mock_probe || !out) return -1;
+  g_mock_probe->plan_facts_calls++;
+  *out = {};
+  out->link = 52.0e9;
+  out->link_mapped = 53.0e9;
+  out->host_read_measured = 51.0e9;
+  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
+  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel — MUST NOT be picked via std::max!
+  out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel — MUST be picked!
+  out->cpu_cold_flops[0] = 500.0e9;
+  out->cpu_cold_flops[1] = 140.0e9;
+  out->gather_overhead_ms = 0.057;
+  out->gather_save_per_cold_ms = 0.012;
+  out->n_ddr = 2;
+  out->ddr[0] = {0, 0, 53.0e9, 0.0};
+  out->ddr[1] = {8, 0, 42.0e9, 30.0e9};
+  return 0;
+}
+
+int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
+  if (!g_mock_probe || !out) return -1;
+  g_mock_probe->event_ovh_calls++;
+  *out = {};
+  out->ok = 1;
+  out->min_ms = 0.008;
+  out->max_ms = 0.008;
+  out->sample_count = 5;
+  return 0;
+}
+
+void test_p1_hardware_metric_registry_and_single_probe_audit() {
+  // 1. Registry completeness & zero-orphan audit: every MetricId appears at its enum index with non-empty metadata.
+  CHECK(kHardwareMetricCount == size_t(MetricId::kCount));
+  for (size_t i = 0; i < kHardwareMetricCount; ++i) {
+    const MetricSpec& s = kHardwareMetricSpecs[i];
+    CHECK(size_t(s.id) == i);
+    CHECK(s.name != nullptr && s.name[0] != '\0');
+    CHECK(s.unit != nullptr && s.unit[0] != '\0');
+    CHECK(s.probe_group != nullptr && s.probe_group[0] != '\0');
+    CHECK(s.consumers != kConsumerNone);
+  }
+
+  // 2. Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + v2 disk cache.
+  MockProbeBackendState st{};
+  g_mock_probe = &st;
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.name = "mock_cuda";
+  api.probe = mock_probe_dev;
+  api.host_alloc = mock_host_alloc;
+  api.host_free = mock_host_free;
+  api.plan_facts = mock_plan_facts;
+  api.startup_measure_pcie = mock_startup_pcie;
+  api.startup_measure_event_overhead = mock_event_overhead;
+
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx_p1_hw_registry_test_cache";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  HardwareProbeRegistry reg;
+  HardwareProbeRequest req{};
+  req.api = &api;
+  req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));  // non-null sentinel for mock_plan_facts
+  req.cache_dir = tmp_dir.string();
+
+  HardwareSpeeds sp1{};
+  HardwareProbeAudit audit1{};
+  CHECK(reg.populate(req, &sp1, &audit1));
+  CHECK(!audit1.cache_hit);
+  CHECK(st.pcie_calls[0] == 1);
+  CHECK(st.pcie_calls[1] == 1);
+  CHECK(st.pcie_calls[2] == 1);
+  CHECK(st.host_alloc_calls == 2);  // 1T stage + MT copy-back, each once
+  CHECK(st.host_free_calls == 2);
+  CHECK(st.plan_facts_calls == 1);
+  CHECK(st.event_ovh_calls == 1);
+
+  // P3: real D2D HBM rate = 2 * 64 MiB / 0.16 ms = 838.8608e6 B/ms (NOT hardcoded 600e6!).
+  const double expected_hbm = 2.0 * double(64ull << 20) / 0.16;
+  CHECK(std::fabs(sp1.gpu_hbm_bytes_per_ms - expected_hbm) < 1.0);
+  // P2: active rounds=1 selected (28 GB/s, 140 GFLOP/s), NOT std::max across rounds=0 (90 GB/s, 500 GFLOP/s)!
+  CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
+  CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
+  CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
+  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 51.0e6) < 1.0);
+  CHECK(std::fabs(sp1.gather_overhead_ms - 0.057) < 1e-6);
+  CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
+  CHECK(sp1.ddr_contention_curve.size() == 2);
+  CHECK(std::fabs(sp1.gpu_launch_overhead_ms - 0.008) < 1e-6);
+  CHECK(sp1.kv_index_scan_overhead_ms >= 0.05);
+
+  // Verify query_metric(MetricId) covers every scalar metric consistently.
+  CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdBwBpms) - 28.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdFlopsPms) - 140.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
+  CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
+
+  // 3. Second populate must hit hw_profile_v2 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
+  HardwareSpeeds sp2{};
+  HardwareProbeAudit audit2{};
+  CHECK(reg.populate(req, &sp2, &audit2));
+  CHECK(audit2.cache_hit);
+  CHECK(st.pcie_calls[0] == 1);
+  CHECK(st.pcie_calls[1] == 1);
+  CHECK(st.pcie_calls[2] == 1);
+  CHECK(st.host_alloc_calls == 2);
+  CHECK(std::fabs(sp2.gpu_hbm_bytes_per_ms - sp1.gpu_hbm_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.stage_bytes_per_ms - sp1.stage_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.decode_copy_bytes_per_ms - sp1.decode_copy_bytes_per_ms) < 1.0);
+
+  g_mock_probe = nullptr;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
+  // Construct two identical-shape 2-layer GQA 8:1 + MoE descriptors: BF16 vs NVFP4.
+  // Layer 0: sliding_window = 2048; Layer 1: full attention (window = 0).
+  auto build_work_model = [](double elem_bytes, int n_experts, int top_k, bool kv_fp8) {
+    constexpr int H = 4096;
+    constexpr int n_heads = 32;
+    constexpr int n_kv = 4;  // GQA 8:1
+    constexpr int head_dim = 128;
+    constexpr int moe_inter = 1536;
+    constexpr int vocab = 65536;
+
+    std::vector<flyx_tensor_view> tensors(12);
+    std::vector<flyx_weight> weights(12);
+    auto set_w = [&](int idx, uint64_t elems) {
+      tensors[size_t(idx)] = {};
+      tensors[size_t(idx)].nbytes = uint64_t(std::llround(double(elems) * elem_bytes));
+      weights[size_t(idx)] = {};
+      weights[size_t(idx)].t = &tensors[size_t(idx)];
+    };
+    set_w(0, uint64_t(vocab) * H);                                       // embed
+    set_w(1, uint64_t(H) * (n_heads * head_dim));                        // q
+    set_w(2, uint64_t(H) * (n_kv * head_dim));                           // k
+    set_w(3, uint64_t(H) * (n_kv * head_dim));                           // v
+    set_w(4, uint64_t(n_heads * head_dim) * H);                          // o
+    set_w(5, uint64_t(n_experts) * 2 * moe_inter * H);                   // moe gate_up
+    set_w(6, uint64_t(n_experts) * H * moe_inter);                       // moe down
+    set_w(7, uint64_t(H) * n_experts);                                   // router
+    set_w(8, uint64_t(vocab) * H);                                       // head
+
+    std::vector<flyx_block> blocks(6);
+    // 0: embed
+    blocks[0] = {};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed.table = 0;
+    blocks[0].embed.hidden = H;
+    blocks[0].embed.vocab = vocab;
+    blocks[0].embed.norm.w = -1;
+    // 1: layer 0 attn (window = 2048)
+    blocks[1] = {};
+    blocks[1].kind = FLYX_BLOCK_ATTN;
+    blocks[1].attn.hidden = H;
+    blocks[1].attn.n_heads = n_heads;
+    blocks[1].attn.n_kv = n_kv;
+    blocks[1].attn.head_dim = head_dim;
+    blocks[1].attn.window = 2048;
+    blocks[1].attn.q = 1;
+    blocks[1].attn.k = 2;
+    blocks[1].attn.v = 3;
+    blocks[1].attn.o = 4;
+    blocks[1].attn.norm.w = blocks[1].attn.q_norm.w = blocks[1].attn.k_norm.w = blocks[1].attn.post_norm.w = -1;
+    // 2: layer 0 moe
+    blocks[2] = {};
+    blocks[2].kind = FLYX_BLOCK_MOE;
+    blocks[2].moe.hidden = H;
+    blocks[2].moe.inter = moe_inter;
+    blocks[2].moe.n_experts = n_experts;
+    blocks[2].moe.top_k = top_k;
+    blocks[2].moe.gate_up = 5;
+    blocks[2].moe.gate = blocks[2].moe.up = -1;
+    blocks[2].moe.down = 6;
+    blocks[2].moe.router = 7;
+    blocks[2].moe.norm.w = -1;
+    // 3: layer 1 attn (full window = 0)
+    blocks[3] = blocks[1];
+    blocks[3].attn.window = 0;
+    // 4: layer 1 moe
+    blocks[4] = blocks[2];
+    // 5: head
+    blocks[5] = {};
+    blocks[5].kind = FLYX_BLOCK_HEAD;
+    blocks[5].head.w = 8;
+    blocks[5].head.hidden = H;
+    blocks[5].head.vocab = vocab;
+    blocks[5].head.vocab_out = vocab;
+    blocks[5].head.norm.w = -1;
+
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = vocab;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks.data();
+    d.n_blocks = int32_t(blocks.size());
+
+    std::vector<flyx_node> prog;
+    for (int i = 0; i < 6; ++i) {
+      flyx_node n{};
+      n.kind = FLYX_NODE_RUN;
+      n.block = i;
+      prog.push_back(n);
+    }
+    return ExactStepWorkModel::from_desc(d, prog, kv_fp8);
+  };
+
+  auto m_bf16 = build_work_model(2.0, 128, 8, /*kv_fp8=*/false);
+  auto m_nvfp4 = build_work_model(0.5625, 128, 8, /*kv_fp8=*/false);
+  auto m_nvfp4_fp8kv = build_work_model(0.5625, 128, 8, /*kv_fp8=*/true);
+  auto m_e8_k2 = build_work_model(0.5625, 8, 2, /*kv_fp8=*/true);
+  auto m_e256_k8 = build_work_model(0.5625, 256, 8, /*kv_fp8=*/true);
+
+  // Minimal 4-step manifest (embed, visit 0, visit 1, head) with zero object bytes so ExactStepWorkModel's
+  // exact descriptor geometry drives all weight/KV/FLOP numbers directly.
+  ResourceManifest man;
+  {
+    ResourceStep s0;
+    s0.kind = StepKind::embed;
+    s0.rows = 1;
+    man.steps.push_back(s0);
+    ResourceStep s1;
+    s1.kind = StepKind::layer;
+    s1.visit = 0;
+    s1.physical_layer = 0;
+    s1.rows = 1;
+    man.steps.push_back(s1);
+    ResourceStep s2;
+    s2.kind = StepKind::layer;
+    s2.visit = 1;
+    s2.physical_layer = 1;
+    s2.rows = 1;
+    man.steps.push_back(s2);
+    ResourceStep s3;
+    s3.kind = StepKind::head;
+    s3.rows = 1;
+    man.steps.push_back(s3);
+  }
+
+  // 1. BF16 vs NVFP4: identical FLOPs, exact quantization weight ratio (~3.5556x).
+  const StepWorkEstimate w_bf16 = m_bf16->estimate_step(man, 1, /*rows=*/8, /*ctx_pos=*/16384);
+  const StepWorkEstimate w_nvfp4 = m_nvfp4->estimate_step(man, 1, /*rows=*/8, /*ctx_pos=*/16384);
+  CHECK(std::fabs(w_bf16.compute_flops - w_nvfp4.compute_flops) < 1e-3);
+  CHECK(std::fabs(w_bf16.attn_flops - w_nvfp4.attn_flops) < 1e-3);
+  const double w_ratio = w_bf16.weight_read_bytes / w_nvfp4.weight_read_bytes;
+  CHECK(std::fabs(w_ratio - (2.0 / 0.5625)) < 1e-3);
+
+  // 2. Sliding window (layer 0 = 2048) vs full context (layer 1 = 16384) + GQA 8:1 exact SDPA & KV bytes.
+  const StepWorkEstimate w_win = m_nvfp4->estimate_step(man, 1, /*rows=*/1, /*ctx_pos=*/16384);
+  const StepWorkEstimate w_full = m_nvfp4->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/16384);
+  const double expected_win_attn = 4.0 * 1.0 * 32.0 * 128.0 * 2048.0;
+  const double expected_full_attn = 4.0 * 1.0 * 32.0 * 128.0 * 16384.0;
+  CHECK(std::fabs(w_win.attn_flops - expected_win_attn) < 1.0);
+  CHECK(std::fabs(w_full.attn_flops - expected_full_attn) < 1.0);
+  CHECK(std::fabs(w_full.kv_read_bytes - 8.0 * w_win.kv_read_bytes) < 1.0);
+
+  // 3. FP8 KV halves KV read bytes while keeping SDPA FLOPs identical.
+  const StepWorkEstimate w_full_fp8 = m_nvfp4_fp8kv->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/16384);
+  CHECK(std::fabs(w_full_fp8.attn_flops - w_full.attn_flops) < 1.0);
+  CHECK(std::fabs(w_full_fp8.kv_read_bytes * 2.0 - w_full.kv_read_bytes) < 1.0);
+
+  // 4. MoE E=8,K=2 vs E=128,K=8 vs E=256,K=8: exact active expert FLOPs & expected_expert_touch_share scaling.
+  const StepWorkEstimate e8 = m_e8_k2->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
+  const StepWorkEstimate e128 = m_nvfp4_fp8kv->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
+  const StepWorkEstimate e256 = m_e256_k8->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
+  CHECK(e128.moe_n_experts == 128 && e128.moe_top_k == 8);
+  CHECK(e256.moe_n_experts == 256 && e256.moe_top_k == 8);
+  // E=256,K=8 vs E=128,K=8 have identical active expert FLOPs (except tiny 2*H*(256-128) router delta)
+  // while E=256 touches slightly more distinct experts at R=8 than E=128 (less collision)!
+  const double expected_moe_flops_k8 = 8.0 * 8.0 * 6.0 * 4096.0 * 1536.0;
+  const double expected_moe_flops_k2 = 8.0 * 2.0 * 6.0 * 4096.0 * 1536.0;
+  CHECK(std::fabs((e128.compute_flops - e8.compute_flops) -
+                  ((expected_moe_flops_k8 - expected_moe_flops_k2) + 8.0 * 2.0 * 4096.0 * (128.0 - 8.0))) < 1.0);
+  CHECK(e256.weight_read_bytes > e128.weight_read_bytes);
+
+  // 5. prefill_pass_flops matches exact per-step sum (visit 0 + visit 1 + head).
+  const double pf_flops = m_nvfp4_fp8kv->prefill_pass_flops(/*rows=*/4096, /*pos_begin=*/0);
+  const StepWorkEstimate pf0 = m_nvfp4_fp8kv->estimate_step(man, 1, 4096, 0);
+  const StepWorkEstimate pf1 = m_nvfp4_fp8kv->estimate_step(man, 2, 4096, 0);
+  const StepWorkEstimate pfh = m_nvfp4_fp8kv->estimate_step(man, 3, 4096, 0);
+  CHECK(std::fabs(pf_flops - (pf0.compute_flops + pf1.compute_flops + pfh.compute_flops)) < 1.0);
+
+  // 6. active_decode_weight_bytes grows monotonically with speculative batch width R on MoE models.
+  const double b_r1 = m_nvfp4_fp8kv->active_decode_weight_bytes(1);
+  const double b_r8 = m_nvfp4_fp8kv->active_decode_weight_bytes(8);
+  CHECK(b_r1 > 0.0 && b_r8 > b_r1 * 2.0);
+}
+
+void test_p2_cold_roofline_multistrategy_and_gate4() {
+  // 1. PCIe 5.0 machine (RTX 5070 Ti): mapped 55 GB/s, CPU BW 67 GB/s, CPU compute 224 GFLOP/s.
+  //    Even with bit-exact CPU enabled, CPU compute ceiling + handoff floor loses to GPU mapped at both R=1 and R=8!
+  HardwareSpeeds pcie5{};
+  pcie5.pcie_h2d_bytes_per_ms = 54.0e6;
+  pcie5.pcie_mapped_bytes_per_ms = 55.0e6;
+  pcie5.host_read_bytes_per_ms = 55.0e6;
+  pcie5.cpu_cold_bytes_per_ms = 67.0e6;
+  pcie5.cpu_cold_flops_per_ms = 224.0e6;
+  pcie5.gpu_hbm_bytes_per_ms = 773.0e6;
+  pcie5.gpu_compute_flops_per_ms = 150.0e9;
+  pcie5.gpu_launch_overhead_ms = 0.015;
+  pcie5.gather_overhead_ms = 0.060;
+  pcie5.gather_save_per_cold_ms = 0.0;
+  pcie5.cpu_cold_bit_exact_with_gpu = true;
+
+  const ColdMoeCost r1_p5 =
+      pcie5.price_cold_moe_ms(/*rows=*/1, /*hot_gpu_ms=*/0.03, /*B=*/2.7e6, /*F=*/9.44e6, /*exp_cold=*/1.0,
+                              /*handoff=*/8192, /*allow_cpu=*/true);
+  CHECK(r1_p5.best == ColdStrategy::gpu_mapped);
+  CHECK(r1_p5.gpu_mapped_ms < r1_p5.cpu_overlap_ms);
+  CHECK(r1_p5.gpu_mapped_ms < r1_p5.gpu_gather_ms);
+
+  const ColdMoeCost r8_p5 =
+      pcie5.price_cold_moe_ms(/*rows=*/8, /*hot_gpu_ms=*/0.12, /*B=*/16.2e6, /*F=*/94.4e6, /*exp_cold=*/6.0,
+                              /*handoff=*/65536, /*allow_cpu=*/true);
+  CHECK(r8_p5.best == ColdStrategy::gpu_mapped);
+  CHECK(r8_p5.cpu_overlap_ms > 0.44);  // 94.4 MFLOP / 224 GFLOP/s = 0.421 ms + wake floor > 0.44 ms!
+  CHECK(r8_p5.gpu_mapped_ms < r8_p5.cpu_overlap_ms);
+
+  // 2. PCIe 3.0 slow link (11 GB/s mapped) + DDR5 CPU (50 GB/s, 224 GFLOP/s): CPU beats GPU at BOTH R=1 and R=8!
+  HardwareSpeeds pcie3 = pcie5;
+  pcie3.pcie_h2d_bytes_per_ms = 12.0e6;
+  pcie3.pcie_mapped_bytes_per_ms = 11.0e6;
+  pcie3.host_read_bytes_per_ms = 11.0e6;
+  pcie3.cpu_cold_bytes_per_ms = 50.0e6;
+  pcie3.gather_overhead_ms = 0.0;
+  pcie3.ddr_contention_curve = {{0, 11.0e6, 0.0}, {8, 9.0e6, 44.0e6}};
+
+  const ColdMoeCost r1_p3 =
+      pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
+  CHECK(r1_p3.best == ColdStrategy::cpu_overlap || r1_p3.best == ColdStrategy::hybrid_split);
+  CHECK(r1_p3.cpu_overlap_ms < r1_p3.gpu_mapped_ms * 0.5);
+  CHECK(std::isfinite(r1_p3.hybrid_split_ms) && r1_p3.hybrid_cpu_share > 0.0 && r1_p3.hybrid_cpu_share < 1.0);
+
+  const ColdMoeCost r8_p3 =
+      pcie3.price_cold_moe_ms(8, 0.12, 16.2e6, 94.4e6, 6.0, 65536, /*allow_cpu=*/true);
+  CHECK(r8_p3.best == ColdStrategy::cpu_overlap || r8_p3.best == ColdStrategy::hybrid_split);
+  CHECK(r8_p3.best_ms < r8_p3.gpu_mapped_ms);
+
+  // 3. Gate 4 guard: when cpu_cold_bit_exact_with_gpu == false (e.g., NVFP4 q8), auto mode NEVER picks CPU even on
+  //    PCIe 3.0, while explicit force_cpu_compute == true still honors user opt-in.
+  pcie3.cpu_cold_bit_exact_with_gpu = false;
+  const ColdMoeCost g4_auto = pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
+  CHECK(g4_auto.best == ColdStrategy::gpu_mapped);
+  CHECK(!std::isfinite(g4_auto.cpu_overlap_ms));
+  const ColdMoeCost g4_force =
+      pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true, /*force_cpu=*/true);
+  CHECK(g4_force.best == ColdStrategy::cpu_overlap);
+  CHECK(std::isfinite(g4_force.cpu_overlap_ms));
+
+  // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
+  HardwareSpeeds gather_sp = pcie5;
+  gather_sp.pcie_mapped_bytes_per_ms = 32.0e6;
+  gather_sp.host_read_bytes_per_ms = 32.0e6;
+  gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
+  gather_sp.gather_overhead_ms = 0.090;
+  gather_sp.gather_save_per_cold_ms = 0.015;
+  const ColdMoeCost g_c1 = gather_sp.price_cold_moe_ms(1, 0.02, 2.7e6, 9.44e6, 1.0, 0, /*allow_cpu=*/false);
+  const ColdMoeCost g_c8 = gather_sp.price_cold_moe_ms(8, 0.10, 21.6e6, 75.5e6, 8.0, 0, /*allow_cpu=*/false);
+  CHECK(g_c1.best == ColdStrategy::gpu_mapped);
+  CHECK(g_c8.best == ColdStrategy::gpu_gather);
+}
+
+void test_p2_unified_transition_and_huber_telemetry() {
+  // 1. Unified full-duplex TransitionBytes pricer: pinned + pageable + KV reload || D2H + VMM.
+  HardwareSpeeds sp{};
+  sp.pcie_h2d_bytes_per_ms = 50.0e6;
+  sp.pcie_d2h_bytes_per_ms = 40.0e6;
+  sp.decode_copy_bytes_per_ms = 20.0e6;
+  sp.gpu_hbm_bytes_per_ms = 750.0e6;
+  sp.gpu_compute_flops_per_ms = 120.0e9;
+  VmmCostModel vmm{};
+  vmm.granule_bytes = 2ull << 20;
+  vmm.map_ms_per_granule = 0.2;
+  vmm.unmap_ms_per_granule = 0.3;
+  vmm.access_ms_per_granule = 0.5;
+  sp.vmm = vmm;
+
+  TransitionBytes tr{};
+  tr.h2d_pinned_bytes = 50ull * 1000000ull;    // 1.0 ms @ 50 MB/ms
+  tr.h2d_pageable_bytes = 40ull * 1000000ull;  // 2.0 ms @ min(20, 50) MB/ms
+  tr.kv_reload_bytes = 25ull * 1000000ull;     // 0.5 ms @ 50 MB/ms -> total H2D side = 3.5 ms
+  tr.d2h_bytes = 200ull * 1000000ull;          // 5.0 ms @ 40 MB/ms -> dominates full-duplex seesaw!
+  tr.vmm_granules = 4;                         // 4.0 ms VMM
+  const TransitionTiming tt = sp.price_transition_components(tr);
+  CHECK(std::fabs(tt.decode_copy_back_ms - 3.0) < 1e-6);
+  CHECK(std::fabs(tt.kv_reload_ms - 0.5) < 1e-6);
+  CHECK(std::fabs(tt.d2h_ms - 5.0) < 1e-6);
+  CHECK(std::fabs(tt.vmm_ms - 4.0) < 1e-6);
+  CHECK(std::fabs(tt.total_ms - 9.0) < 1e-6);  // max(3.5, 5.0) + 4.0 = 9.0 ms!
+
+  // 2. Huber-bounded ingest: resists a single 10x OS stall outlier while tracking real steady shifts.
+  const double h2d_before = sp.pcie_h2d_bytes_per_ms;
+  ExecutionMetrics spike{};
+  spike.h2d_bytes = 100ull << 20;
+  spike.h2d_ms = 20.0;  // ~5.24 MB/ms = 10x drop outlier!
+  CHECK(sp.ingest(spike));
+  // With kHuberDelta = 0.65 and alpha = 0.20, max single-sample log shift = 0.13 -> ratio >= exp(-0.13) = 0.878!
+  CHECK(sp.pcie_h2d_bytes_per_ms > h2d_before * 0.85);
+  CHECK(sp.pcie_h2d_bytes_per_ms < h2d_before);
+}
+
+void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
+  // 1. Non-convex Gather cliff polarization:
+  //    2 identical MoE layers (16 experts x 16 MiB = 256 MiB each, uniform routing) under 256 MiB budget.
+  //    With Gather fixed overhead (0.25 ms) beating slow mapped read (18 GB/s) when cold experts are present,
+  //    splitting 8+8 pays the Gather cliff on BOTH layers, whereas polarizing 16+0 eliminates one cliff completely!
+  HardwareSpeeds sp{};
+  sp.pcie_h2d_bytes_per_ms = 54.0e6;
+  sp.pcie_mapped_bytes_per_ms = 18.0e6;
+  sp.host_read_bytes_per_ms = 18.0e6;
+  sp.gpu_hbm_bytes_per_ms = 750.0e6;
+  sp.gpu_compute_flops_per_ms = 120.0e9;
+  sp.gather_overhead_ms = 0.250;
+  sp.gather_save_per_cold_ms = 0.040;
+  sp.cpu_cold_bit_exact_with_gpu = false;
+
+  auto make_layer = [](int phys, int base_id) {
+    MoeLayerCurveInput lc;
+    lc.physical_layer = phys;
+    lc.visits = 1;
+    lc.top_k = 4;
+    lc.hidden = 2048;
+    lc.flops_per_route = 6.0 * 2048.0 * 768.0;
+    for (int e = 0; e < 16; ++e) {
+      lc.object_ids.push_back(base_id + e);
+      lc.object_bytes.push_back(16ull << 20);
+      lc.object_prob.push_back(1.0 / 16.0);
+      lc.object_expert_count.push_back(1);
+    }
+    return lc;
+  };
+  const MoeLayerCurveInput l0 = make_layer(0, 0);
+  const MoeLayerCurveInput l1 = make_layer(1, 16);
+  const std::vector<double> f0 = compute_moe_expected_latency_curve(l0, /*decode_rows=*/4, sp);
+  // Verify non-convex cliff: 16+0 total latency < 8+8 total latency!
+  CHECK(f0[16] + f0[0] < f0[8] + f0[8]);
+
+  std::vector<KnapsackGroup> groups;
+  groups.push_back(build_moe_knapsack_group(l0, /*decode_rows=*/4, sp));
+  groups.push_back(build_moe_knapsack_group(l1, /*decode_rows=*/4, sp));
+
+  const SteadyKnapsackResult tight = solve_steady_knapsack_dp(groups, 256ull << 20);
+  CHECK(tight.ok);
+  CHECK(tight.chosen_prefix.size() == 2);
+  // DP must polarize to (16, 0) or (0, 16) instead of naive linear greedy (8, 8)!
+  CHECK((tight.chosen_prefix[0] == 16 && tight.chosen_prefix[1] == 0) ||
+        (tight.chosen_prefix[0] == 0 && tight.chosen_prefix[1] == 16));
+  // Tight VRAM has strictly positive dual shadow price lambda(V) > 0.
+  CHECK(tight.shadow_price_ms_per_byte(64ull << 20) > 0.0);
+
+  // Abundant VRAM (1024 MiB > 512 MiB total): both layers 100% resident and marginal shadow price == 0!
+  const SteadyKnapsackResult ample = solve_steady_knapsack_dp(groups, 1024ull << 20);
+  CHECK(ample.ok);
+  CHECK(ample.chosen_prefix[0] == 16 && ample.chosen_prefix[1] == 16);
+  CHECK(ample.shadow_price_ms_per_byte(64ull << 20) == 0.0);
+}
+
+void test_p3_drafter_weights_dynamic_2d_offload() {
+  auto build_drafter_manifest = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    auto add_obj = [&](const char* name, ObjectKind k, ObjectOwner o, uint64_t bytes, uint32_t ef = 0, uint32_t ec = 0) {
+      ResourceObject obj;
+      obj.id = int(m.objects.size());
+      obj.name = name;
+      obj.kind = k;
+      obj.owner = o;
+      obj.part = int(ef);
+      obj.bytes = bytes;
+      obj.expert_first = ef;
+      obj.expert_count = ec;
+      obj.key = interfaces::default_object_key(k, o, int(ef));
+      m.objects.push_back(obj);
+      return obj.id;
+    };
+    const int dense0 = add_obj("L0 dense", ObjectKind::dense_weights, {OwnerKind::layer, 0}, 128ull << 20);
+    const int drafter = add_obj("drafter", ObjectKind::drafter_weights, {OwnerKind::model, 0}, 256ull << 20);
+    std::vector<int> exps;
+    for (int e = 0; e < 8; ++e) {
+      exps.push_back(add_obj("L0 exp", ObjectKind::expert_group, {OwnerKind::layer, 0}, 32ull << 20, uint32_t(e), 1));
+    }
+    // Looped layer 0 visited twice -> dense0 has 2x value/byte vs drafter's 1x!
+    for (int v = 0; v < 2; ++v) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.visit = v;
+      st.physical_layer = 0;
+      st.rows = std::max(mr.rows, 1);
+      st.uses.push_back({dense0, 0, 128ull << 20, Access::read, 0, 128ull << 20, 0, 0});
+      for (int eid : exps) {
+        st.uses.push_back({eid, 0, 32ull << 20, Access::read, 0, 4ull << 20, 0, 0});
+      }
+      m.steps.push_back(std::move(st));
+    }
+    ResourceStep sd;
+    sd.kind = StepKind::drafter_round;
+    sd.rows = std::max(mr.rows, 1);
+    sd.uses.push_back({drafter, 0, 256ull << 20, Access::read, 0, 256ull << 20, 0, 0});
+    m.steps.push_back(std::move(sd));
+    return m;
+  };
+
+  HardwareSpeeds sp = make_test_speeds();
+  UnifiedPlanner planner;
+
+  // 1. Comfortable decode VRAM (500 MiB): DP promotes looped dense (128 MiB) + drafter (256 MiB) + experts!
+  PlanRequest req_fit;
+  req_fit.speeds = &sp;
+  req_fit.build_manifest = build_drafter_manifest;
+  req_fit.work.rows = 4;
+  req_fit.work.pos_begin = 512;
+  req_fit.work.max_ctx = 4096;
+  req_fit.work.is_decode_round = true;
+  req_fit.work.speculation = true;
+  req_fit.state.budgets = {500ull << 20, 4096ull << 20, 8192ull << 20};
+  req_fit.state.home_budgets = req_fit.state.budgets;
+  const UnifiedPlan p_fit = planner.solve_steady_layout(req_fit, 512);
+  CHECK(p_fit.ok);
+  CHECK(p_fit.walk_plan.keep[0] == Keep::resident);  // dense0 resident
+  CHECK(p_fit.walk_plan.keep[1] == Keep::resident);  // drafter_weights promoted by DP!
+
+  // 2. Ultra-tight VRAM (200 MiB < 128 + 256): old hardcoded drafter_weights->resident failed or starved dense;
+  //    dynamic DP keeps higher-density looped dense0 resident and demotes drafter_weights to Keep::host_read!
+  PlanRequest req_tight = req_fit;
+  req_tight.state.budgets = {200ull << 20, 4096ull << 20, 8192ull << 20};
+  req_tight.state.home_budgets = req_tight.state.budgets;
+  const UnifiedPlan p_tight = planner.solve_steady_layout(req_tight, 512);
+  CHECK(p_tight.ok);
+  CHECK(p_tight.walk_plan.keep[0] == Keep::resident);   // dense0 (2x visits) kept resident
+  CHECK(p_tight.walk_plan.keep[1] == Keep::host_read);  // drafter_weights dynamically demoted to host_read!
+}
+
+void test_p4c_active_decode_heat_and_ski_rental() {
+  // 1. Three-timescale ExpertHeatTable: active_decode adapts mid-reply without double-counting at finish_up().
+  ExpertHeatTable heat;
+  std::vector<double> prior(16, 1.0);
+  for (int e = 0; e < 8; ++e) prior[size_t(e)] = 8.0;  // prior favors experts 0..7
+  heat.set_layer_prior(0, prior);
+  std::vector<uint64_t> prompt_counts(16, 1);
+  for (int e = 0; e < 8; ++e) prompt_counts[size_t(e)] = 100;
+  (void)heat.observe_prompt(0, prompt_counts);
+  const double p_e12_before = heat.expert_share(0, 12, 16);
+  CHECK(p_e12_before < 0.03);
+
+  // Mid-decode shifts sharply to experts 8..15 (e.g. English prompt -> structured JSON/code output).
+  std::vector<uint64_t> active_delta(16, 0);
+  for (int e = 8; e < 16; ++e) active_delta[size_t(e)] = 200;  // 1600 route visits
+  const uint64_t ver_before = heat.version();
+  CHECK(heat.observe_active_decode(0, active_delta));
+  CHECK(heat.version() > ver_before);
+  CHECK(heat.has_active_decode(0));
+  CHECK(heat.layer_stats(0).decode_hits == 0);  // cross-request EMA untouched mid-reply!
+  const double p_e12_active = heat.expert_share(0, 12, 16);
+  CHECK(p_e12_active > 0.08);
+
+  // clear_active_decode() reverts cleanly without losing prompt/prior.
+  ExpertHeatTable copy_abort = heat;
+  copy_abort.clear_active_decode();
+  CHECK(!copy_abort.has_active_decode(0));
+  CHECK(copy_abort.expert_share(0, 12, 16) < 0.03);
+
+  // observe_decode() folds active_decode_counts + tail once (zero double-counting!) and clears active state.
+  std::vector<uint64_t> tail_delta(16, 0);
+  for (int e = 8; e < 16; ++e) tail_delta[size_t(e)] = 50;  // 400 tail visits -> 2000 total
+  (void)heat.observe_decode(0, tail_delta);
+  CHECK(!heat.has_active_decode(0));
+  CHECK(heat.layer_stats(0).decode_hits == 2000);  // exact 1600 + 400!
+
+  // 2. Competitive 2-Ski-Rental evaluator + zero home_cache_ pollution on read-only preview solves.
+  auto build_moe = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    auto add_obj = [&](const char* name, ObjectKind k, ObjectOwner o, uint64_t bytes, uint32_t ef = 0, uint32_t ec = 0) {
+      ResourceObject obj;
+      obj.id = int(m.objects.size());
+      obj.name = name;
+      obj.kind = k;
+      obj.owner = o;
+      obj.part = int(ef);
+      obj.bytes = bytes;
+      obj.expert_first = ef;
+      obj.expert_count = ec;
+      obj.key = interfaces::default_object_key(k, o, int(ef));
+      m.objects.push_back(obj);
+      return obj.id;
+    };
+    std::vector<int> exps;
+    for (int e = 0; e < 16; ++e) {
+      exps.push_back(add_obj("L0 exp", ObjectKind::expert_group, {OwnerKind::layer, 0}, 8ull << 20, uint32_t(e), 1));
+    }
+    for (int v = 0; v < 2; ++v) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.visit = v;
+      st.physical_layer = 0;
+      st.rows = std::max(mr.rows, 1);
+      for (int eid : exps) st.uses.push_back({eid, 0, 8ull << 20, Access::read, 0, 2ull << 20, 0, 0});
+      m.steps.push_back(std::move(st));
+    }
+    return m;
+  };
+
+  HardwareSpeeds sp = make_test_speeds();
+  sp.host_read_bytes_per_ms = 30.0e6;  // 30 GB/s PCIe host read
+  sp.gpu_hbm_bytes_per_ms = 800.0e6;   // 800 GB/s HBM
+  UnifiedPlanner planner;
+
+  // Initial R_home under prompt heat (experts 0..7 resident).
+  ExpertHeatTable heat_prompt;
+  heat_prompt.set_layer_prior(0, prior);
+  PlanRequest req_cur;
+  req_cur.speeds = &sp;
+  req_cur.expert_heat = &heat_prompt;
+  req_cur.build_manifest = build_moe;
+  req_cur.work.rows = 1;
+  req_cur.work.round_width = 3;  // 4-row speculative round
+  req_cur.work.pos_begin = 256;
+  req_cur.work.max_ctx = 4096;
+  req_cur.work.is_decode_round = true;
+  req_cur.state.budgets = {64ull << 20, 1024ull << 20, 4096ull << 20};  // fits exact 8 of 16 experts (64 MiB)
+  req_cur.state.home_budgets = req_cur.state.budgets;
+  const UnifiedPlan cur_plan = planner.solve_steady_layout(req_cur, 256, /*use_cache=*/true);
+  CHECK(cur_plan.ok);
+  const uint64_t misses_before = planner.home_cache_misses();
+
+  // Preview heat shifts strongly to experts 8..15; read-only solve (use_cache=false) must NOT pollute home_cache_!
+  ExpertHeatTable preview = heat_prompt;
+  CHECK(preview.observe_active_decode(0, active_delta));
+  PlanRequest req_prev = req_cur;
+  req_prev.expert_heat = &preview;
+  const UnifiedPlan cand_plan = planner.solve_steady_layout(req_prev, 256, /*use_cache=*/false);
+  CHECK(cand_plan.ok);
+  CHECK(planner.home_cache_misses() == misses_before);  // zero cache mutation!
+
+  ManifestRequest mr;
+  mr.phase = ManifestPhase::decode;
+  mr.rows = 4;
+  mr.pass_rows = 4;
+  mr.round_rows = 4;
+  mr.context = 4096;
+  const ResourceManifest manifest = build_moe(mr);
+  const std::unordered_set<uint64_t> no_pg;
+
+  // Too early (elapsed=1 round): Ski-Rental declines until rent paid >= swap_cost_ms.
+  const RebalanceEval ev_early = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/1.0, /*rem=*/200.0);
+  CHECK(ev_early.added_experts == 8 && ev_early.evicted_experts == 8);
+  CHECK(ev_early.new_hit_rate > ev_early.cur_hit_rate + 0.30);
+  CHECK(ev_early.saving_per_round_ms > 0.5);
+  CHECK(!ev_early.worth_swapping);
+
+  // Near max_tokens (rem=2 rounds): Ski-Rental declines (cannot amortize 1.5x swap cost).
+  const RebalanceEval ev_late = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/200.0, /*rem=*/2.0);
+  CHECK(!ev_late.worth_swapping);
+
+  // Rent paid + plenty of remaining rounds: Ski-Rental approves!
+  const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
+  CHECK(ev_go.worth_swapping);
 }
 
 }  // namespace
@@ -1240,6 +1968,13 @@ int main() {
   test_per_expert_obj_heat_ranking_and_online_adaptation();
   test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
+  test_p1_hardware_metric_registry_and_single_probe_audit();
+  test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
+  test_p2_cold_roofline_multistrategy_and_gate4();
+  test_p2_unified_transition_and_huber_telemetry();
+  test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
+  test_p3_drafter_weights_dynamic_2d_offload();
+  test_p4c_active_decode_heat_and_ski_rental();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

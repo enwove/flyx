@@ -3969,6 +3969,7 @@ const flyx_backend_api kApi = {
     set_resource_plan,
     nullptr,  // legacy_migratable_host_bytes
     nullptr,  // prefill_carried_workspace
+    nullptr,  // last_pass_telemetry
     nullptr,  // batch_rows: a round takes FLYX_MAX_ROWS rows in all
 };
 

@@ -60,6 +60,10 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
 // Observed per-layer residency (dense_on_device, resident_experts) in LayerRing::weight_layers() order.
 std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m);
 
+// Read-only getter for the one-time paged gather micro-probe results (returns false until measured).
+bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
+                             double* multi_save_ms);
+
 // Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
 void on_paged_plan_cleared(flyx_bmodel* m);
 

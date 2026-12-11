@@ -14575,8 +14575,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       std::vector<int> cand_ids;
       for (const auto& o : manifest.objects) {
         if (o.bytes == 0) continue;
-        if (o.kind != interfaces::ObjectKind::head_weights && o.kind != interfaces::ObjectKind::drafter_weights &&
-            o.kind != interfaces::ObjectKind::dense_weights) {
+        // P11: drafter_weights is NOT locked into session_resident_no_host; it keeps host backing so Prefill can
+        // stream it only at StepKind::drafter_context (freeing VRAM across all 48 target layers) while Decode's
+        // unified DP dynamically promotes or offloads it against experts and KV!
+        if (o.kind != interfaces::ObjectKind::head_weights && o.kind != interfaces::ObjectKind::dense_weights) {
           continue;
         }
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
@@ -14869,21 +14871,24 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
   unified_manifest_ready_ = true;
 
-  // Probe-lite: seed HardwareSpeeds from fast anchor measurements (< 150 ms) so UnifiedPlanner works out of the box
-  // for every manifest model without Track-A startup_measurement or FLYX_USE_NEW_PLANNER.
+  // Build the unified ExactStepWorkModel once from flyx_model_desc + prefill_program and seed HardwareSpeeds
+  // through the single-source HardwareProbeRegistry (zero duplicate probes; unified hw_profile_v2 cache).
+  step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
   {
-    exec::ProbeLiteInputs pli;
-    pli.api = api_;
-    pli.bmodel = bm_;
-    pli.model = model_.get();
-    pli.vmm_cost = resource_vmm_cost_;
-    pli.plain_round_ms =
+    exec::HardwareProbeRequest hpr;
+    hpr.api = api_;
+    hpr.bmodel = bm_;
+    hpr.model = model_.get();
+    hpr.step_work = step_work_model_.get();
+    hpr.vmm_cost = resource_vmm_cost_;
+    hpr.plain_round_ms =
         (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
-    pli.max_ctx = opt_.max_ctx;
-    pli.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
+    hpr.max_ctx = opt_.max_ctx;
+    hpr.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
     std::string probe_err;
-    if (!exec::run_probe_lite(pli, &hardware_speeds_, &probe_err)) {
-      log::warn("flyx: probe-lite failed (%s); unified solver will rely on fallback rates", probe_err.c_str());
+    if (!hw_probe_registry_.populate(hpr, &hardware_speeds_, nullptr, &probe_err)) {
+      log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
+                probe_err.c_str());
     }
   }
 
@@ -14901,6 +14906,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.expert_heat = &expert_heat_;
     hreq.work = load_dec_work;
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
+    hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
     // Solve load-time R_home for the expected post-prefill steady context (aligned with default 16K prefill load,
     // or 1 on tiny contexts) so 384K-1M loads immediately seed Strata/3-tier decode without mapping 6-16 GiB of
@@ -15025,6 +15031,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       pf_req.expert_heat = &expert_heat_;
       pf_req.work = pf_work;
       pf_req.build_manifest = lctx.build_manifest;
+      pf_req.estimate_step_work = lctx.estimate_step_work;
       pf_req.model_name = model_file().arch();
       const plan::UnifiedPlan load_pf_plan = unified_planner_.plan(pf_req);
       if (load_pf_plan.ok && load_pf_plan.phase == 0 &&
@@ -15625,16 +15632,23 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     flyx_seq_size sz{};
     if (api_->seq_size(bm_, &sl, &sz) == 0) {
       in.pending_unpaged_session_device_bytes = sz.unpaged_device;
-      // On WDDM / paged GPU memory (where the backend enforces a live reserve_floor or gpu_memory_paged),
-      // exact 256B-packed resident pools map right up to reserve_floor + sz.unpaged_device; before the first
-      // session and prefill pass run, keep 256 MiB headroom for WDDM VMM page-table metadata, DWM fluctuations,
-      // lazy CUDA/cuBLASLt allocations, prefill carried workspace, and on-demand pageable decode staging.
-      if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0 &&
-          sz.unpaged_device > 0) {
-        in.pending_unpaged_session_device_bytes += (512ull << 20);
-      }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }
+  }
+  // On WDDM / paged GPU memory, always keep steady headroom OUTSIDE the session==0 guard: once a session opens,
+  // its unpaged device allocation is already subtracted from mi.free, so dropping the WDDM pad lets post-prefill
+  // decode R_home expand into the DXGI local-segment cliff (causing silent WDDM page-out thrashing and OOM on the
+  // next prompt's seq_new / cuMemSetAccess).
+  if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0) {
+    // Windows WDDM cudaMalloc enforces kPagedFloor (768 MiB) on every allocation (hybrid_visit, CUDA graphs, seq_new),
+    // whereas device_reserve_floor_bytes reports the 2 MiB VMM pieces_floor (256 MiB) when DXGI has headroom.
+    // Ensure total reserve covers at least kPagedFloor (768 MiB) plus steady/prefill headroom (256 / 128 MiB).
+    constexpr uint64_t kWddmMallocFloor = 768ull << 20;
+    const uint64_t floor_gap = (in.gpu_memory_paged && in.device_reserve_floor_bytes < kWddmMallocFloor)
+                                   ? (kWddmMallocFloor - in.device_reserve_floor_bytes)
+                                   : 0ull;
+    const uint64_t dynamic_headroom = (shape.rows == 0) ? (512ull << 20) : (256ull << 20);
+    in.pending_unpaged_session_device_bytes += floor_gap + dynamic_headroom;
   }
 
   if (shape.rows > 0 && (api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {
@@ -15700,19 +15714,20 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
   }
   const bool use_hardware_speeds = new_planner_speed_.measurement_series.empty();
   plan::HardwareSpeeds local_hw_speeds = hardware_speeds_;
-  if (use_hardware_speeds && !local_hw_speeds.valid()) {
+  if (!local_hw_speeds.valid()) {
     exec::ProbeLiteInputs pli;
     pli.api = api_;
     pli.bmodel = bm_;
     pli.model = model_.get();
+    pli.step_work = step_work_model_.get();
     pli.vmm_cost = resource_vmm_cost_;
     pli.plain_round_ms =
         (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
     pli.max_ctx = opt_.max_ctx;
     pli.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
     std::string probe_err;
-    if (!exec::run_probe_lite(pli, &local_hw_speeds, &probe_err)) {
-      if (err) *err = "solve_prefill_plan: probe-lite failed: " + probe_err;
+    if (!exec::run_probe_lite(pli, &local_hw_speeds, &probe_err) && use_hardware_speeds) {
+      if (err) *err = "solve_prefill_plan: hardware probe failed: " + probe_err;
       return false;
     }
   }
@@ -15727,50 +15742,9 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     return false;
   }
 
-  // Measure real multi-thread CPU pageable->pinned copy bandwidth BEFORE snapshotting live budgets so host_alloc/free
-  // does not perturb subsequent CUDA/WDDM budget queries (matches StepExecutor / ResidentCopyRing striped workers).
-  double measured_decode_copy_rate = 0.0;
-  if (api_->host_alloc && api_->host_free) {
-    constexpr size_t kProbeBytes = size_t(128) << 20;
-    constexpr size_t kAlign = 4096;
-    std::vector<uint8_t> src(kProbeBytes, uint8_t{0x5A});
-    void* dst_raw = api_->host_alloc(kProbeBytes);
-    if (dst_raw) {
-      auto* dst = static_cast<uint8_t*>(dst_raw);
-      std::memset(dst, 0, kProbeBytes);
-      const unsigned hw = std::thread::hardware_concurrency();
-      const size_t n_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
-      auto striped_copy = [&]() {
-        if (n_threads <= 1) {
-          std::memcpy(dst, src.data(), kProbeBytes);
-          return;
-        }
-        const size_t raw_chunk = (kProbeBytes + n_threads - 1) / n_threads;
-        const size_t stripe = ((raw_chunk + kAlign - 1) / kAlign) * kAlign;
-        std::vector<std::thread> workers;
-        workers.reserve(n_threads - 1);
-        for (size_t tid = 1; tid < n_threads; ++tid) {
-          workers.emplace_back([&, tid] {
-            const size_t lo = std::min(tid * stripe, kProbeBytes);
-            const size_t hi = (tid + 1 == n_threads) ? kProbeBytes : std::min(lo + stripe, kProbeBytes);
-            if (hi > lo) std::memcpy(dst + lo, src.data() + lo, hi - lo);
-          });
-        }
-        const size_t hi0 = std::min(stripe, kProbeBytes);
-        if (hi0 > 0) std::memcpy(dst, src.data(), hi0);
-        for (auto& w : workers) w.join();
-      };
-      double samples[3] = {};
-      for (int i = 0; i < 3; ++i) {
-        const double t0 = os::now_ms();
-        striped_copy();
-        samples[i] = std::max(1e-6, os::now_ms() - t0);
-      }
-      api_->host_free(dst_raw);
-      std::sort(std::begin(samples), std::end(samples));
-      measured_decode_copy_rate = double(kProbeBytes) / samples[1];
-    }
-  }
+  // Single source of truth (P1): reuse CPU pageable->pinned rates already measured by HardwareProbeRegistry
+  // instead of launching a duplicate 128 MiB copy probe inside solve_prefill_plan.
+  double measured_decode_copy_rate = local_hw_speeds.decode_copy_bytes_per_ms;
   if (!(measured_decode_copy_rate > 0.0) && !new_planner_speed_.concurrent_ram_profiles.empty()) {
     for (const auto& cp : new_planner_speed_.concurrent_ram_profiles) {
       if (cp.memory_class == plan::HostMemoryClass::pageable && cp.cpu_solo_bytes_per_ms > 0.0) {
@@ -15779,9 +15753,12 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
       }
     }
   }
-  double measured_stage_rate = (stage_bytes_per_ms > 0.0) ? stage_bytes_per_ms : measured_decode_copy_rate;
+  double measured_stage_rate =
+      (stage_bytes_per_ms > 0.0)
+          ? stage_bytes_per_ms
+          : (local_hw_speeds.stage_bytes_per_ms > 0.0 ? local_hw_speeds.stage_bytes_per_ms : measured_decode_copy_rate);
   if (!(measured_stage_rate > 0.0)) {
-    if (err) *err = "solve_prefill_plan: unable to measure CPU pageable->pinned copy rate";
+    if (err) *err = "solve_prefill_plan: unable to obtain CPU pageable->pinned copy rate from hardware registry";
     return false;
   }
   if (!(measured_decode_copy_rate > 0.0)) {
@@ -16152,6 +16129,7 @@ exec::LoopContext Engine::make_unified_loop_context() {
   ctx.expert_heat = &expert_heat_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
+  if (step_work_model_) ctx.estimate_step_work = step_work_model_->make_planner_callback();
   ctx.snapshot_state = [this](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
     plan::RuntimeStateSnapshot st;
     st.active_phase = plan_allocator_.active_phase() >= 0 ? plan_allocator_.active_phase() : active_resource_phase_;
@@ -16241,9 +16219,44 @@ void Engine::snapshot_router_hits_baseline() {
   }
 }
 
-void Engine::ingest_router_hits(bool is_decode) {
+bool Engine::sample_router_hits_preview(plan::ExpertHeatTable* out_preview) {
+  if (!out_preview) return false;
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return;
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
+  *out_preview = expert_heat_;
+  const uint64_t prev_ver = out_preview->version();
+  for (const auto& [phys, visit] : phys_to_first_visit_) {
+    const auto eit = phys_expert_count_.find(phys);
+    if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
+    const int E = eit->second;
+    std::vector<uint64_t> cur(size_t(E), 0);
+    uint64_t distinct = 0, cold_rows = 0;
+    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) != 0) continue;
+    const auto pit = last_router_hits_by_phys_.find(phys);
+    std::vector<uint64_t> delta(size_t(E), 0);
+    uint64_t layer_sum = 0;
+    for (int e = 0; e < E; ++e) {
+      const uint64_t base = (pit != last_router_hits_by_phys_.end() && size_t(e) < pit->second.size())
+                                ? pit->second[size_t(e)]
+                                : 0;
+      const uint64_t d = (cur[size_t(e)] >= base) ? (cur[size_t(e)] - base) : cur[size_t(e)];
+      delta[size_t(e)] = d;
+      layer_sum += d;
+    }
+    if (layer_sum == 0) continue;
+    (void)out_preview->observe_active_decode(phys, delta);
+  }
+  return out_preview->version() != prev_ver;
+}
+
+void Engine::clear_active_decode_heat() {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  expert_heat_.clear_active_decode();
+}
+
+bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
   std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
   if (is_decode && opt_.verbose) {
     for (const auto& lr : plan_allocator_.active_layers()) {
@@ -16277,16 +16290,18 @@ void Engine::ingest_router_hits(bool is_decode) {
       }
     }
     prev = std::move(cur);
-    if (layer_sum == 0) continue;
+    if (layer_sum == 0 && !(is_decode && !mid_decode && expert_heat_.has_active_decode(phys))) continue;
     total_delta_routes += layer_sum;
-    const bool moved = is_decode ? expert_heat_.observe_decode(phys, delta) : expert_heat_.observe_prompt(phys, delta);
+    const bool moved = !is_decode ? expert_heat_.observe_prompt(phys, delta)
+                                  : (mid_decode ? expert_heat_.observe_active_decode(phys, delta)
+                                                : expert_heat_.observe_decode(phys, delta));
     if (moved) ++updated_layers;
   }
   if (opt_.verbose && total_delta_routes > 0) {
     if (is_decode) {
       const double hit_pct = 100.0 * double(hot_delta_routes) / double(total_delta_routes);
       log::info("flyx: expert heat (%s): hit_rate=%.2f%% (%llu/%llu routes), shifted=%d layers, version=%llu->%llu",
-                "decode", hit_pct, static_cast<unsigned long long>(hot_delta_routes),
+                mid_decode ? "decode-mid" : "decode", hit_pct, static_cast<unsigned long long>(hot_delta_routes),
                 static_cast<unsigned long long>(total_delta_routes), updated_layers,
                 static_cast<unsigned long long>(prev_ver),
                 static_cast<unsigned long long>(expert_heat_.version()));
@@ -16297,6 +16312,7 @@ void Engine::ingest_router_hits(bool is_decode) {
                 static_cast<unsigned long long>(expert_heat_.version()));
     }
   }
+  return expert_heat_.version() != prev_ver;
 }
 
 plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
@@ -16310,6 +16326,24 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);
+  if (wb.kv_draft) {
+    auto opt_int = [&](const char* key, int fallback) -> int {
+      const std::string v = interfaces::backend_opt_get(opt_.backend_options, key);
+      if (v.empty()) return fallback;
+      try {
+        return std::stoi(v);
+      } catch (...) {
+        return fallback;
+      }
+    };
+    const int bits = opt_int("strata_bits", 2);
+    const int denom = opt_int("strata_denom", kv_storage::strata_default_denom(bits));
+    const int least = opt_int("strata_least", kv_storage::kStrataLeast);
+    const int most = opt_int("strata_most", kv_storage::kStrataMost);
+    const int recent = opt_int("strata_recent", 256);
+    wb.kv_indexer = interfaces::KvIndexerSpec::pair_indexer("strata-" + std::to_string(bits) + "bit", bits, denom,
+                                                            least, most, recent, /*min_ctx=*/4096);
+  }
   wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
   wb.expert_group_size = default_expert_group_size();
   const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");

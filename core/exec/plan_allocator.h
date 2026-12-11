@@ -76,6 +76,7 @@ class PlanAllocator {
   bool active_kv_indexed() const { return active_kv_indexed_; }
   uint64_t active_layout_hash() const { return active_layout_hash_; }
   const std::vector<plan::LayerResidency2D>& active_layers() const { return active_layers_; }
+  const std::unordered_set<uint64_t>& active_resident_keys() const { return active_resident_keys_; }
   const std::unordered_set<uint64_t>& session_pinned_keys() const { return session_pinned_keys_; }
   bool host_tiers_fixed() const { return has_fixed_host_tiers_; }
   const std::unordered_set<uint64_t>& host_pageable_keys() const { return host_pageable_keys_; }
@@ -122,6 +123,7 @@ class PlanAllocator {
   bool active_pos_invariant_ = false;
   uint64_t active_session_id_ = 0;
   std::vector<plan::LayerResidency2D> active_layers_;
+  std::unordered_set<uint64_t> active_resident_keys_;
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> other_phase_off_gpu_keys_;
   bool has_fixed_host_tiers_ = false;

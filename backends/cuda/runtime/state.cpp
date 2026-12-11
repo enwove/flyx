@@ -12,6 +12,7 @@
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
@@ -3595,6 +3596,26 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       dry_st.how.most = m->opt.kernels.strata_most;
       const int dry_rows = std::clamp(std::max(m->round_rows, 1), 1, FLYX_MAX_ROWS);
       strata_scratch(m, s, dry_st, dry_rows, paged_nh_most, paged_nkv_most, paged_hd_most, paged_g_hd_most);
+      int n_paged_draft_layers = 0;
+      int paged_elem_most = 1;
+      bool paged_any_fp8 = false;
+      for (const KvBuf& kb : s->kv) {
+        if (kb.paged_draft_id >= 0) {
+          ++n_paged_draft_layers;
+          if (kb.paged_k_scale_off > 0) paged_any_fp8 = true;
+          else paged_elem_most = std::max(paged_elem_most, int(sizeof(kv16)));
+        }
+      }
+      if (n_paged_draft_layers > 0) {
+        const size_t fetcher_vram = paged::SparseKvFetcher::estimate_vram_bytes(
+            n_paged_draft_layers, paged_nkv_most, paged_hd_most, paged_elem_most, paged_any_fp8, dry_rows,
+            std::max(1, dry_st.how.groups(s->cap)));
+        const size_t fetcher_pin = paged::SparseKvFetcher::estimate_pinned_bytes(
+            n_paged_draft_layers, paged_nkv_most, paged_hd_most, paged_elem_most, paged_any_fp8, dry_rows,
+            std::max(m->wide_rows, 1), std::max(1, dry_st.how.groups(s->cap)));
+        if (fetcher_vram > 0) (void)s->alloc<uint8_t>(fetcher_vram);
+        s->dry_host_bytes += fetcher_pin;
+      }
     }
   }
   if (strata && nh_most > 0) {  // the scratch of a round's strata attention: the widest round plan's rows

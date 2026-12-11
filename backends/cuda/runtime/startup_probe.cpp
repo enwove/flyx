@@ -675,7 +675,7 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
                          flyx_startup_point_result* out) {
   if (!out) return fail("startup_measure_pcie: null output");
   *out = {};
-  if (bytes == 0 || (direction != 0 && direction != 1) || (pinned != 0 && pinned != 1)) {
+  if (bytes == 0 || (direction != 0 && direction != 1 && direction != 2) || (pinned != 0 && pinned != 1)) {
     copy_err(out->error, "startup_measure_pcie: invalid argument");
     return fail(out->error);
   }
@@ -683,11 +683,13 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
   const int n = std::max<int>(3, repeats);
 
   void* dev = nullptr;
+  void* dev2 = nullptr;
   void* pin_host = nullptr;
   cudaStream_t st = nullptr;
   cudaEvent_t t0 = nullptr, t1 = nullptr;
   struct Guard {
     void*& dev;
+    void*& dev2;
     void*& pin_host;
     cudaStream_t& st;
     cudaEvent_t& t0;
@@ -697,23 +699,31 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
       if (t0) cudaEventDestroy(t0);
       if (t1) cudaEventDestroy(t1);
       if (st) cudaStreamDestroy(st);
+      if (dev2) cudaFree(dev2);
       if (dev) cudaFree(dev);
       if (pin_host) cudaFreeHost(pin_host);
     }
-  } guard{dev, pin_host, st, t0, t1};
+  } guard{dev, dev2, pin_host, st, t0, t1};
 
   try {
-    device_room(size_t(bytes), device_reserve_floor());
+    const bool is_d2d = (direction == 2);
+    device_room(size_t(bytes) * (is_d2d ? 2u : 1u), device_reserve_floor());
     dev = device_malloc(size_t(bytes));
+    if (is_d2d) dev2 = device_malloc(size_t(bytes));
     CK(create_stream_flags(&st, cudaStreamNonBlocking));
     CK(create_event_flags(&t0, cudaEventDefault));
     CK(create_event_flags(&t1, cudaEventDefault));
     CK(cudaMemsetAsync(dev, 0x3c, size_t(bytes), st));
+    if (is_d2d) CK(cudaMemsetAsync(dev2, 0x5a, size_t(bytes), st));
 
     std::vector<uint8_t> page_host;
     void* host_ptr = nullptr;
     std::unique_ptr<GateHandle> gate;
-    if (pinned) {
+    const bool use_gate = is_d2d || (pinned != 0);
+    if (is_d2d) {
+      gate = std::make_unique<GateHandle>();
+      gate->alloc();
+    } else if (pinned) {
       CK(cudaHostAlloc(&pin_host, size_t(bytes), cudaHostAllocDefault));
       std::memset(pin_host, 0x5a, size_t(bytes));
       host_ptr = pin_host;
@@ -724,13 +734,14 @@ int startup_measure_pcie(int32_t direction, int32_t pinned, uint64_t bytes, int3
       host_ptr = page_host.data();
     }
 
-    const cudaMemcpyKind kind = (direction == 0) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost;
-    void* dst = (direction == 0) ? dev : host_ptr;
-    const void* src = (direction == 0) ? host_ptr : dev;
+    const cudaMemcpyKind kind =
+        is_d2d ? cudaMemcpyDeviceToDevice : ((direction == 0) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost);
+    void* dst = is_d2d ? dev2 : ((direction == 0) ? dev : host_ptr);
+    const void* src = is_d2d ? dev : ((direction == 0) ? host_ptr : dev);
     CK(cudaStreamSynchronize(st));
 
     auto run_once = [&]() -> double {
-      if (pinned) {
+      if (use_gate) {
         // Host-gated timing isolates DMA duration from host launch latency. Pageable transfers cannot use a
         // stream-spinning gate because CUDA's driver synchronizes on the CPU inside cudaMemcpyAsync.
         GateOpen opener{gate->host};

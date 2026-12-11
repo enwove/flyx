@@ -2622,12 +2622,18 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       const double unmap_ms = vmm_after.unmap_ms - vmm_before.unmap_ms;
       const double acc_ms = vmm_after.access_ms - vmm_before.access_ms;
       const double create_ms = vmm_after.create_ms - vmm_before.create_ms;
+      const auto& ld = m->paged->last_load_diag();
       std::fprintf(stderr,
                    "flyx-cuda: paged publish (phase=%u): total=%.2f ms (drain=%.2f load=%.2f "
-                   "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f] bind=%.2f trim=%.2f)\n",
+                   "[map=%llu g/%.2f unmap=%llu g/%.2f acc=%llu g/%.2f create=%.2f | "
+                   "lay=%.1f ret=%zu/%.1f reloc=%zu(%.0fM)/%.1f stepC=%zu(%.0fM)/%.1f] bind=%.2f trim=%.2f)\n",
                    plan->phase, ms(pub_t0, pub_t4), ms(pub_t0, pub_t1), ms(pub_t1, pub_t2),
                    (unsigned long long)map_g, map_ms, (unsigned long long)unmap_g, unmap_ms,
-                   (unsigned long long)acc_g, acc_ms, create_ms, ms(pub_t2, pub_t3), ms(pub_t3, pub_t4));
+                   (unsigned long long)acc_g, acc_ms, create_ms,
+                   ld.layout_ms, ld.retire_count, ld.retire_d2h_ms,
+                   ld.reloc_count, double(ld.reloc_bytes) / double(1ull << 20), ld.reloc_d2h_ms,
+                   ld.stepc_count, double(ld.stepc_bytes) / double(1ull << 20), ld.stepc_h2d_ms,
+                   ms(pub_t2, pub_t3), ms(pub_t3, pub_t4));
     }
     return 0;
   } catch (const std::exception& e) {
@@ -2730,6 +2736,23 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   return -1;
 }
 
+int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
+  if (!m || !out) return -1;
+  *out = {};
+  if (!m->paged) return 0;
+  const auto& st = m->paged->executor().last_pass_stats();
+  out->valid = (st.steps_executed > 0) ? 1 : 0;
+  out->steps_executed = int32_t(st.steps_executed);
+  out->h2d_bytes = st.h2d_bytes;
+  out->d2h_bytes = st.d2h_bytes;
+  out->stage_bytes = st.stage_bytes;
+  out->h2d_ms = st.h2d_ms;
+  out->d2h_ms = st.d2h_ms;
+  out->stage_ms = st.stage_ms;
+  out->compute_ms = st.compute_ms;
+  return 0;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -2766,6 +2789,7 @@ const flyx_backend_api kApi = {
     set_resource_plan,
     legacy_migratable_host_bytes,
     prefill_carried_workspace,
+    last_pass_telemetry,
     batch_rows,
 };
 

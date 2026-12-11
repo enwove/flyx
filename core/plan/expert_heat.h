@@ -42,9 +42,20 @@ class ExpertHeatTable {
   // Returns true if the layer's blended ranking distribution moved enough to bump version().
   bool observe_prompt(int phys_layer, std::span<const uint64_t> counts);
 
-  // Ingest per-logical-expert routing counts observed during decode generation (call at request completion, never
-  // mid-reply so steady decode CUDA graphs remain pinned). Updates prompt_mix via MLE and refreshes base decode EMA.
+  // Ingest per-logical-expert routing counts observed during an in-flight decode reply (mid-decode checkpoint).
+  // Accumulates into the current reply's local active_decode distribution without polluting cross-request decode_ema
+  // or prompt_mix MLE (those are updated once at request completion in observe_decode).
+  bool observe_active_decode(int phys_layer, std::span<const uint64_t> delta_counts);
+
+  // Ingest per-logical-expert routing counts observed during decode generation at request completion.
+  // Automatically folds any active_decode counts accumulated mid-reply into total reply counts, updates prompt_mix
+  // via MLE, refreshes base decode EMA, and clears active_decode state.
   bool observe_decode(int phys_layer, std::span<const uint64_t> counts);
+
+  // Clear in-flight active decode counts without touching prompt or cross-request base state (e.g. on abort/cancel).
+  void clear_active_decode();
+
+  bool has_active_decode(int phys_layer) const;
 
   // Clear prompt-specific specialization (reverts to base prior + decode EMA).
   void clear_prompt();
@@ -77,10 +88,12 @@ class ExpertHeatTable {
     std::vector<double> decode_ema;         // exponentially-decayed decode routing counts
     std::vector<double> base_share;         // normalized prior + decode_ema (sums to 1.0)
     std::vector<double> last_prompt_share;  // normalized latest prompt share (sums to 1.0 when prompt_hits > 0)
+    std::vector<uint64_t> active_decode_counts;  // cumulative routing counts observed mid-reply (cleared at finish)
     std::vector<double> blended_share;      // active normalized distribution for planning (sums to 1.0)
     double prompt_mix = 0.0;                // learned MLE mixture weight in [0, 1]
     double prompt_mix_obs = 0.0;            // number of decode mixture observations accumulated
     uint64_t prompt_hits = 0;               // total routed visits in latest prompt
+    uint64_t active_decode_hits = 0;        // cumulative routed visits in current in-flight decode reply
     uint64_t decode_hits = 0;               // cumulative decode visits ingested
   };
 

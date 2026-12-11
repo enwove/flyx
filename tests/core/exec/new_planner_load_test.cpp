@@ -2664,7 +2664,7 @@ void blocking4_round2_alignment_mismatch_and_legal_width_e2e() {
 }
 
 void opened_batch_rows_answer_e2e() {
-  // The opened backend's batch_rows() (ABI 111: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS) on the load of Probe 4b above:
+  // The opened backend's batch_rows() (ABI 112: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS) on the load of Probe 4b above:
   // - an answer outside that range -> MUST refuse, naming the answer and the range, and tear the opened backend down;
   // - an answer inside it -> loads cleanly, and Engine::batch_rows() is the answer.
   const std::filesystem::path tmp_dir =

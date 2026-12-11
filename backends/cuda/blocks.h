@@ -718,12 +718,13 @@ struct KvBuf {
   int qsa_ckp_rows() const { return qsa_host() && qsa.packed_host() ? qsa.exact_window : 0; }
   KvRef ref() const {  // where a pass writes
     KvRef r{k, v, ks, vs, kq, vq, kqs, vqs, bits, words, grid, hot_tag, hot_claim, hot, hot_bits,
-            vk ? device_positions : INT32_MAX, pageable ? page_ring : ring, pageable ? device_positions : sink};
+            (vk || pageable) ? device_positions : INT32_MAX, pageable ? page_ring : ring,
+            pageable ? device_positions : sink};
     if (ks_host) r.ks_far = ks_host, r.vs_far = vs_host, r.scale_split = device_positions;
     r.hot_scale = hot_scale;
     if (pageable) r.page_ctx = page_ctx, r.ring_safe = page_safe, r.ring_pad = page_ring_base - device_positions;
     if (qsa_host()) r.ring = qsa_cells(), r.sink = qsa.sink, r.ring_pad = qsa.slots * qsa.group;
-    r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host) || paged_kv_host_read ||
+    r.host_writes = vk != nullptr || (kq_host != nullptr && kq == kq_host) || (paged_kv_host_read && !pageable) ||
                     paged_draft_host_read;
     return r;
   }

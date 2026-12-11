@@ -454,18 +454,36 @@ void ObjectTable::alloc_tier_arena_slice(ObjectRecord& rec, size_t want_bytes, H
   const size_t want_aligned = vmm::round_up(std::max<size_t>(want_bytes, size_t(256)), size_t(256));
   auto& segs = (tier == HostTier::pinned) ? pinned_arena_ : pageable_arena_;
 
-  // First-fit search in existing segments of `tier`.
+  // First-fit search in existing segments of `tier`. For pinned tier arenas, prefer spans whose granules are
+  // already mapped (minimum unmapped granule count, stopping immediately on 0) so batched transitions reuse
+  // recently freed host spans with zero WDDM cuMemMap / cuMemSetAccess / cuMemUnmap calls.
   int chosen_seg = -1;
   size_t chosen_off = 0;
+  size_t best_need_g = std::numeric_limits<size_t>::max();
   for (size_t si = 0; si < segs.size(); ++si) {
-    for (const auto& sp : segs[si].free_spans) {
-      if (sp.second >= sp.first && sp.second - sp.first >= want_aligned) {
+    const auto& seg = segs[si];
+    for (const auto& sp : seg.free_spans) {
+      if (sp.second < sp.first || sp.second - sp.first < want_aligned) continue;
+      if (tier != HostTier::pinned) {
         chosen_seg = int(si);
         chosen_off = sp.first;
+        best_need_g = 0;
         break;
       }
+      const size_t fg = sp.first / gran;
+      const size_t eg = (sp.first + want_aligned + gran - 1) / gran;
+      size_t unmapped = 0;
+      for (size_t g = fg; g < eg; ++g) {
+        if (!seg.pinned_handles[g]) ++unmapped;
+      }
+      if (unmapped < best_need_g) {
+        chosen_seg = int(si);
+        chosen_off = sp.first;
+        best_need_g = unmapped;
+        if (best_need_g == 0) break;
+      }
     }
-    if (chosen_seg >= 0) break;
+    if (chosen_seg >= 0 && best_need_g == 0) break;
   }
 
   if (chosen_seg < 0) {
@@ -624,32 +642,34 @@ void ObjectTable::free_tier_arena_slice(ObjectRecord& rec, VmmStats* stats) noex
       if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
     }
     if (seg.tier == HostTier::pinned) {
-      const auto& api = vmm::driver();
-      size_t g = first_g;
-      while (g < end_g && g < seg.granule_refs.size()) {
-        if (seg.granule_refs[g] != 0 || !seg.pinned_handles[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        std::vector<uint64_t> ret;
-        while (g < end_g && g < seg.granule_refs.size() && seg.granule_refs[g] == 0 && seg.pinned_handles[g]) {
-          ret.push_back(seg.pinned_handles[g]);
-          seg.pinned_handles[g] = 0;
-          ++g;
-        }
-        const size_t run_g = g - run_start;
-        const auto t0 = vmm::Clock::now();
-        if (api.unmap(seg.va_base + run_start * gran, run_g * gran) == CUDA_SUCCESS) {
-          if (stats) {
-            stats->unmap_calls += 1;
-            stats->unmap_granules += run_g;
-            stats->unmap_ms += vmm::elapsed_ms(t0);
+      if (!host_arena_defer_unmap_) {
+        const auto& api = vmm::driver();
+        size_t g = first_g;
+        while (g < end_g && g < seg.granule_refs.size()) {
+          if (seg.granule_refs[g] != 0 || !seg.pinned_handles[g]) {
+            ++g;
+            continue;
           }
-          seg.backed_bytes = seg.backed_bytes >= run_g * gran ? (seg.backed_bytes - run_g * gran) : 0;
-          try {
-            host_pool_.give_back(ret);
-          } catch (...) {
+          const size_t run_start = g;
+          std::vector<uint64_t> ret;
+          while (g < end_g && g < seg.granule_refs.size() && seg.granule_refs[g] == 0 && seg.pinned_handles[g]) {
+            ret.push_back(seg.pinned_handles[g]);
+            seg.pinned_handles[g] = 0;
+            ++g;
+          }
+          const size_t run_g = g - run_start;
+          const auto t0 = vmm::Clock::now();
+          if (api.unmap(seg.va_base + run_start * gran, run_g * gran) == CUDA_SUCCESS) {
+            if (stats) {
+              stats->unmap_calls += 1;
+              stats->unmap_granules += run_g;
+              stats->unmap_ms += vmm::elapsed_ms(t0);
+            }
+            seg.backed_bytes = seg.backed_bytes >= run_g * gran ? (seg.backed_bytes - run_g * gran) : 0;
+            try {
+              host_pool_.give_back(ret);
+            } catch (...) {
+            }
           }
         }
       }
@@ -681,6 +701,42 @@ void ObjectTable::free_tier_arena_slice(ObjectRecord& rec, VmmStats* stats) noex
   rec.tier_arena_off = 0;
   rec.tier_arena_bytes = 0;
   rec.host_tier = HostTier::none;
+}
+
+void ObjectTable::end_host_arena_reuse(VmmStats* stats) noexcept {
+  host_arena_defer_unmap_ = false;
+  const auto& api = vmm::driver();
+  for (auto& seg : pinned_arena_) {
+    const size_t gran = seg.granule;
+    size_t g = 0;
+    while (g < seg.granule_refs.size()) {
+      if (seg.granule_refs[g] != 0 || !seg.pinned_handles[g]) {
+        ++g;
+        continue;
+      }
+      const size_t run_start = g;
+      std::vector<uint64_t> ret;
+      while (g < seg.granule_refs.size() && seg.granule_refs[g] == 0 && seg.pinned_handles[g]) {
+        ret.push_back(seg.pinned_handles[g]);
+        seg.pinned_handles[g] = 0;
+        ++g;
+      }
+      const size_t run_g = g - run_start;
+      const auto t0 = vmm::Clock::now();
+      if (api.unmap(seg.va_base + run_start * gran, run_g * gran) == CUDA_SUCCESS) {
+        if (stats) {
+          stats->unmap_calls += 1;
+          stats->unmap_granules += run_g;
+          stats->unmap_ms += vmm::elapsed_ms(t0);
+        }
+        seg.backed_bytes = seg.backed_bytes >= run_g * gran ? (seg.backed_bytes - run_g * gran) : 0;
+        try {
+          host_pool_.give_back(ret);
+        } catch (...) {
+        }
+      }
+    }
+  }
 }
 
 void ObjectTable::release_all_tier_arenas() noexcept {
@@ -1854,17 +1910,24 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
     return;
   }
 
-  // Grow VA reservation between passes (requires zero active streamed bindings).
+  // Grow VA reservation between passes (requires zero active streamed bindings). Reserve generous VA headroom
+  // (virtual address space costs zero physical VRAM) so small pool growth (+12 MiB) maps only the new tail
+  // granules in place instead of tearing down and remapping the entire multi-GiB pool.
   if (stream_arena_live_bytes_ > 0) {
     throw std::logic_error(
         "paged ObjectTable::ensure_stream_arena: cannot grow arena VA while streamed lifetimes are bound");
   }
-  uintptr_t new_va = vmm::reserve(target);
+  const size_t cap = device_pool_.cap_bytes();
+  const size_t cap_hint = (cap < std::numeric_limits<size_t>::max() && cap > 0) ? cap : size_t(0);
+  const size_t pad = std::min<size_t>(std::max<size_t>(target / 4u, size_t(64) << 20), size_t(4) << 30);
+  const size_t padded = (target <= std::numeric_limits<size_t>::max() - pad) ? (target + pad) : target;
+  const size_t reserve_target = vmm::round_up(std::max<size_t>({target, cap_hint, padded}), gran);
+  uintptr_t new_va = vmm::reserve(reserve_target);
   std::vector<uint64_t> fresh;
   try {
     device_pool_.acquire_granules(need, &fresh, stats);
   } catch (...) {
-    api.free_va(new_va, target);
+    api.free_va(new_va, reserve_target);
     throw;
   }
 
@@ -1913,14 +1976,15 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
     }
   } catch (...) {
     for (size_t slot : mapped_slots) api.unmap(new_va + slot * gran, gran);
-    api.free_va(new_va, target);
+    api.free_va(new_va, reserve_target);
     device_pool_.give_back(all_handles);
     throw;
   }
 
   stream_arena_va_ = new_va;
-  stream_arena_va_bytes_ = target;
+  stream_arena_va_bytes_ = reserve_target;
   stream_arena_mapped_bytes_ = target;
+  all_handles.resize(reserve_target / gran, 0);
   stream_arena_granules_ = std::move(all_handles);
 }
 

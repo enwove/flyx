@@ -10,11 +10,13 @@
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/host_copy.h"
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
+#include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/plan/resource_walk.h"
@@ -5237,7 +5239,620 @@ void test_m3_single_copy_release_on_move_and_kv_reuse() {
   EXPECT(crc32_buf(rt.objects().get(tid_cold).host_ptr(), 1 * g) == crc_cold);
 }
 
+// P4-B: O(delta) in-place decode pool slot reuse across mixed-size expert swaps and VA-headroom growth.
+// Verifies:
+//   1. Unchanged objects (head + kept coda/core experts) preserve their exact resident_pool_offset across a
+//      phase=1 -> phase=1 expert swap (zero unnecessary relocation of unchanged weights).
+//   2. Same-size swaps reuse exact-fit vacated slots without expanding shared_pool past ceil_granule(tight_end).
+//   3. Cross-size swap (2 core experts swapped for 1 coda expert) does not shift unrelated kept experts or leak slivers.
+void test_p4b_inplace_decode_pool_slot_reuse() {
+  using namespace flyx::interfaces;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+  const size_t core_b = 2 * g;  // e.g. 4 MiB core expert
+  const size_t coda_b = 4 * g;  // e.g. 8 MiB coda expert
+  const size_t head_b = 6 * g;  // e.g. 12 MiB shared head
+
+  ResourceManifest m;
+  auto add_obj = [&](const char* name, ObjectKind kind, int layer, int exp, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {kind == ObjectKind::head_weights ? OwnerKind::model : OwnerKind::layer, layer};
+    o.part = exp;
+    o.expert_first = uint32_t(std::max(exp, 0));
+    o.expert_count = (kind == ObjectKind::expert_group) ? 1u : 0u;
+    o.bytes = bytes;
+    o.key = default_object_key(kind, o.owner, exp);
+    return m.add_object(o);
+  };
+  const int o_head = add_obj("head", ObjectKind::head_weights, 0, 0, head_b);
+  std::vector<int> o_coda, o_core;
+  for (int i = 0; i < 4; ++i) {
+    o_coda.push_back(add_obj(("coda_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 23, i, coda_b));
+  }
+  for (int i = 0; i < 6; ++i) {
+    o_core.push_back(add_obj(("core_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 0, i, core_b));
+  }
+  {
+    m.visits = 1;
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "decode";
+    st.visit = 0;
+    st.physical_layer = 0;
+    st.rows = 1;
+    for (const auto& o : m.objects) st.uses.push_back({o.id, 0, o.bytes, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(std::move(st));
+  }
+
+  ManifestRequest req_load;
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = 1;
+  req_load.pass_rows = 1;
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+
+  // Seed deterministic host data for every object.
+  std::vector<int> tids(m.objects.size(), -1);
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    tids[i] = rt.find_object_by_key(m.objects[i].key);
+    EXPECT(tids[i] >= 0);
+    rt.objects().ensure_host_backing_range(tids[i], 0, size_t(m.objects[i].bytes), HostTier::pinned);
+    auto* hp = rt.objects().get(tids[i]).host_ptr();
+    std::memset(hp, int(0x30 + i), size_t(m.objects[i].bytes));
+    rt.objects().add_host_valid_range(tids[i], 0, size_t(m.objects[i].bytes));
+  }
+
+  auto publish_decode = [&](const std::vector<int>& res_ids) {
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+    wp.keep.assign(m.objects.size(), flyx::plan::Keep::host_read);
+    wp.ownership.assign(m.objects.size(), flyx::plan::OwnershipPolicy::single_copy);
+    wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    for (int id : res_ids) {
+      wp.keep[size_t(id)] = flyx::plan::Keep::resident;
+      wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
+    }
+    const auto wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = 1;
+    req.pass_rows = 1;
+    const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    rt.load_plan(flat.c_plan());
+  };
+
+  // Decode 1: head + coda[0,1] + core[0,1,2,3].
+  publish_decode({o_head, o_coda[0], o_coda[1], o_core[0], o_core[1], o_core[2], o_core[3]});
+  const size_t pool_after_1 = rt.stream_arena_mapped_bytes();
+  const size_t off_head_1 = rt.objects().get(tids[size_t(o_head)]).resident_pool_offset;
+  const size_t off_coda0_1 = rt.objects().get(tids[size_t(o_coda[0])]).resident_pool_offset;
+  const size_t off_core0_1 = rt.objects().get(tids[size_t(o_core[0])]).resident_pool_offset;
+  const size_t off_core2_1 = rt.objects().get(tids[size_t(o_core[2])]).resident_pool_offset;
+  const size_t off_core3_1 = rt.objects().get(tids[size_t(o_core[3])]).resident_pool_offset;
+  EXPECT(off_head_1 >= 2 * coda_b);  // protected interior Zone 3 between coda (Zone 2) and core (Zone 4)
+
+  // Decode 2 (same-size swap: coda[1]->coda[2], core[1]->core[4]): EVERY unchanged object keeps exact offset!
+  publish_decode({o_head, o_coda[0], o_coda[2], o_core[0], o_core[4], o_core[2], o_core[3]});
+  EXPECT(rt.stream_arena_mapped_bytes() == pool_after_1);
+  EXPECT(rt.objects().get(tids[size_t(o_head)]).resident_pool_offset == off_head_1);
+  EXPECT(rt.objects().get(tids[size_t(o_coda[0])]).resident_pool_offset == off_coda0_1);
+  EXPECT(rt.objects().get(tids[size_t(o_core[0])]).resident_pool_offset == off_core0_1);
+  EXPECT(rt.objects().get(tids[size_t(o_core[2])]).resident_pool_offset == off_core2_1);
+  EXPECT(rt.objects().get(tids[size_t(o_core[3])]).resident_pool_offset == off_core3_1);
+
+  // Decode 3 (cross-size swap: evict core[0] & core[4], bring in coda[3] of equal total bytes 4g):
+  // Head and coda[0]/coda[2] must remain completely untouched in place with zero pool growth!
+  publish_decode({o_head, o_coda[0], o_coda[2], o_coda[3], o_core[2], o_core[3]});
+  EXPECT(rt.stream_arena_mapped_bytes() == pool_after_1);
+  EXPECT(rt.objects().get(tids[size_t(o_head)]).resident_pool_offset == off_head_1);
+  EXPECT(rt.objects().get(tids[size_t(o_coda[0])]).resident_pool_offset == off_coda0_1);
+
+  // Sub-case B: non-multiple cross-size imbalance (mirrors Inkling-2-Mini 8.46 MiB coda vs 4.48 MiB core with <2 MiB
+  // slack): evict 4 scattered non-adjacent coda slots, add 7 core slots of nearly equal total bytes. Stage 1
+  // per-size-class hole-closing + lockstep boundary/tail swap must keep >= 75% of unchanged experts untouched!
+  {
+    PagedRuntime rt2(/*device=*/-1, kAllObjectClasses);
+    const size_t coda_nb = 8460288;  // exact Inkling-2-Mini coda expert bytes (~8.07 MiB)
+    const size_t core_nb = 4478976;  // exact Inkling-2-Mini core expert bytes (~4.27 MiB)
+    ResourceManifest m2;
+    auto add2 = [&](const char* name, ObjectKind kind, int layer, int exp, size_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {kind == ObjectKind::head_weights ? OwnerKind::model : OwnerKind::layer, layer};
+      o.part = exp;
+      o.expert_first = uint32_t(exp);
+      o.expert_count = (kind == ObjectKind::expert_group) ? 1u : 0u;
+      o.bytes = bytes;
+      o.key = default_object_key(kind, o.owner, exp);
+      return m2.add_object(o);
+    };
+    std::vector<int> c2, k2;
+    for (int i = 0; i < 24; ++i) c2.push_back(add2(("c_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 23, i, coda_nb));
+    for (int i = 0; i < 90; ++i) k2.push_back(add2(("k_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 0, i, core_nb));
+    m2.visits = 1;
+    ResourceStep st2;
+    st2.kind = StepKind::layer;
+    st2.name = "dec2";
+    st2.visit = 0;
+    st2.physical_layer = 0;
+    st2.rows = 1;
+    for (const auto& o : m2.objects) st2.uses.push_back({o.id, 0, o.bytes, Access::read, 0, 0, 0, 0});
+    m2.steps.push_back(std::move(st2));
+
+    auto wp2_load = flyx::plan::floor_plan(m2);
+    auto wr2_load = flyx::plan::walk(m2, wp2_load);
+    EXPECT(wr2_load.valid);
+    ManifestRequest rq2;
+    rq2.phase = ManifestPhase::prefill;
+    rq2.rows = 1;
+    rq2.pass_rows = 1;
+    auto fl2 = flyx::plan::flatten_resource_plan(m2, wr2_load, rq2, 0, nullptr, &wp2_load);
+    fl2.mutable_c_plan()->phase = 2u;
+    rt2.load_plan(fl2.c_plan());
+    std::vector<int> tids2(m2.objects.size(), -1);
+    for (size_t i = 0; i < m2.objects.size(); ++i) {
+      tids2[i] = rt2.find_object_by_key(m2.objects[i].key);
+      rt2.objects().ensure_host_backing_range(tids2[i], 0, size_t(m2.objects[i].bytes), HostTier::pinned);
+      std::memset(rt2.objects().get(tids2[i]).host_ptr(), int(i & 0x7f), size_t(m2.objects[i].bytes));
+      rt2.objects().add_host_valid_range(tids2[i], 0, size_t(m2.objects[i].bytes));
+    }
+    auto pub2 = [&](const std::vector<int>& res) {
+      auto wp = flyx::plan::floor_plan(m2);
+      wp.keep.assign(m2.objects.size(), flyx::plan::Keep::host_read);
+      wp.ownership.assign(m2.objects.size(), flyx::plan::OwnershipPolicy::single_copy);
+      wp.host_tier.assign(m2.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+      for (int id : res) {
+        wp.keep[size_t(id)] = flyx::plan::Keep::resident;
+        wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
+      }
+      auto wr = flyx::plan::walk(m2, wp);
+      EXPECT(wr.valid);
+      ManifestRequest rq;
+      rq.phase = ManifestPhase::decode;
+      rq.rows = 1;
+      rq.pass_rows = 1;
+      auto fl = flyx::plan::flatten_resource_plan(m2, wr, rq, 0, nullptr, &wp);
+      rt2.load_plan(fl.c_plan());
+    };
+    // Initial: 24 coda + 80 core.
+    std::vector<int> set1;
+    for (int i = 0; i < 24; ++i) set1.push_back(c2[size_t(i)]);
+    for (int i = 0; i < 80; ++i) set1.push_back(k2[size_t(i)]);
+    pub2(set1);
+    std::unordered_map<int, size_t> off1;
+    for (int id : set1) off1[id] = rt2.objects().get(tids2[size_t(id)]).resident_pool_offset;
+    const size_t pool2_1 = rt2.stream_arena_mapped_bytes();
+
+    // Swap: evict 4 non-adjacent coda (1, 5, 9, 13) = 33.84 MB, add 7 core (80..86) = 31.35 MB + swap 2 core.
+    std::vector<int> set2;
+    for (int i = 0; i < 24; ++i) {
+      if (i == 1 || i == 5 || i == 9 || i == 13) continue;
+      set2.push_back(c2[size_t(i)]);
+    }
+    for (int i = 0; i < 87; ++i) {
+      if (i == 3 || i == 25) continue;
+      set2.push_back(k2[size_t(i)]);
+    }
+    set2.push_back(k2[87]);
+    pub2(set2);
+    int unchanged_total = 0, stayed_exact = 0;
+    for (int id : set2) {
+      auto it = off1.find(id);
+      if (it == off1.end()) continue;
+      ++unchanged_total;
+      if (rt2.objects().get(tids2[size_t(id)]).resident_pool_offset == it->second) ++stayed_exact;
+    }
+    EXPECT(rt2.stream_arena_mapped_bytes() <= pool2_1);
+    if (unchanged_total - stayed_exact > 24) {
+      std::fprintf(stderr, "p4b subcase B: stayed=%d / %d (relocated=%d)\n", stayed_exact, unchanged_total,
+                   unchanged_total - stayed_exact);
+    }
+    EXPECT(unchanged_total >= 90 && (unchanged_total - stayed_exact) <= 24);  // O(delta) relocations, >= 75% untouched!
+  }
+}
+
 }  // namespace
+
+void test_m4_1_host_transfer_engine_wc_and_cached() {
+  std::atomic<int64_t> accounted{0};
+  {
+    HostTransferEngine eng([&](int64_t d) { accounted.fetch_add(d, std::memory_order_relaxed); });
+    EXPECT(eng.write_combined_enabled());
+
+    // 1. Directional separation: pass_stage_buf_ is WC -> H2D may borrow it, D2H MUST NEVER borrow it.
+    const size_t gran = size_t(2) << 20;
+    uint8_t* stage_buf = eng.allocate_pass_stage_ring(size_t(8) << 20);
+    EXPECT(stage_buf != nullptr);
+    EXPECT(eng.pass_stage_bytes() == (size_t(8) << 20));
+    EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+
+    size_t h2d_cap = 0;
+    uint8_t* h2d_borrowed = eng.acquire_h2d_wc_bounce(size_t(4) << 20, &h2d_cap, gran, /*can_borrow_stage_buf=*/true);
+    EXPECT(h2d_borrowed == stage_buf);
+    EXPECT(h2d_cap == (size_t(4) << 20));
+
+    size_t d2h_cap = 0;
+    uint8_t* d2h_cached = eng.acquire_d2h_cached_bounce(size_t(4) << 20, &d2h_cap, gran);
+    EXPECT(d2h_cached != nullptr && d2h_cached != stage_buf);
+    EXPECT(d2h_cap >= (size_t(4) << 20));
+
+    // 2. Multi-chunk Write-Combining H2D (37 MiB > 2 x 16 MiB ring slots) -> GPU -> cached D2H bit-exact CRC32.
+    const size_t kBytes = (size_t(37) << 20) + 12345u;
+    std::vector<uint8_t> src(kBytes), dst(kBytes, 0);
+    for (size_t i = 0; i < kBytes; ++i) src[i] = uint8_t((i * 131u + 17u) & 0xFFu);
+
+    uint8_t* dev_buf = nullptr;
+    CK(cudaMalloc(reinterpret_cast<void**>(&dev_buf), kBytes));
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    try {
+      eng.copy_pageable_h2d(dev_buf, src.data(), kBytes, stream, /*parallel=*/true);
+      CK(cudaStreamSynchronize(stream));
+      eng.clear_wc_ring_pending();
+
+      const bool synced = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kBytes, stream, d2h_cached,
+                                              d2h_cap);
+      if (!synced) CK(cudaStreamSynchronize(stream));
+      EXPECT(std::memcmp(src.data(), dst.data(), kBytes) == 0);
+
+      // 3. Async striped copy into WC pass_stage_buf_ -> H2D -> D2H bit-exact.
+      const size_t kAsyncBytes = (size_t(6) << 20) + 777u;
+      std::fill(dst.begin(), dst.begin() + ptrdiff_t(kAsyncBytes), 0);
+      auto task = std::make_shared<HostTransferEngine::AsyncCopyTask>();
+      task->src = src.data();
+      task->dst = stage_buf;
+      task->bytes = kAsyncBytes;
+      task->n_stripes = eng.worker_count();
+      task->dst_write_combined = true;
+      task->time_origin = std::chrono::steady_clock::now();
+      std::mutex mu;
+      std::condition_variable cv;
+      bool done = false;
+      task->on_complete = [&](int64_t, int64_t, uint64_t) {
+        std::lock_guard<std::mutex> lk(mu);
+        done = true;
+        cv.notify_one();
+      };
+      eng.submit_async_copy(task);
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return done; });
+      }
+      CK(cudaMemcpyAsync(dev_buf, stage_buf, kAsyncBytes, cudaMemcpyHostToDevice, stream));
+      const bool synced2 = copy_d2h_host_aware(dst.data(), HostTier::pageable, dev_buf, kAsyncBytes, stream, d2h_cached,
+                                               d2h_cap);
+      if (!synced2) CK(cudaStreamSynchronize(stream));
+      EXPECT(std::memcmp(src.data(), dst.data(), kAsyncBytes) == 0);
+
+      // 4. Write-back cached bounce slot accounting.
+      uint8_t* wb = eng.ensure_wb_bounce_slot(0, size_t(2) << 20);
+      EXPECT(wb != nullptr && wb != stage_buf);
+      EXPECT(accounted.load() == int64_t(eng.total_accounted_pinned_bytes()));
+    } catch (...) {
+      (void)cudaStreamDestroy(stream);
+      (void)cudaFree(dev_buf);
+      throw;
+    }
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(dev_buf));
+  }
+  // All pinned allocations released cleanly back to zero on ~HostTransferEngine().
+  EXPECT(accounted.load() == 0);
+}
+
+void test_m4_4_sparse_kv_fetcher_bit_exact() {
+  // Verify SparseKvFetcher's chunked pageable->GPU Strata materialization (materialize_strata_from_kv with src_base)
+  // produces 100% bit-identical kq/vq/kqs/vqs codes vs direct GPU VRAM materialization across >4096 positions,
+  // and verify dry-run memory sizing bounds.
+  constexpr int kCap = 5008;  // spans multiple 1024-pos chunks and partial trailing tile
+  constexpr int kPosEnd = 4997;
+  constexpr int kNkv = 4;
+  constexpr int kHd = 256;
+  constexpr int kBits = 2;
+  constexpr int kWords = 16;  // 256 dims * 2 bits / 32 = 16 words
+  const size_t row_bytes = size_t(kNkv) * size_t(kHd);  // FP8: 1 B/elem
+  const size_t kv_bytes = size_t(kCap) * row_bytes;
+  const size_t sc_bytes = size_t(kCap) * size_t(kNkv) * sizeof(float);
+  const size_t tile_bytes = size_t(16) * size_t(kNkv) * size_t(kWords) * sizeof(uint32_t);
+  const size_t q_bytes = size_t((kCap + 15) / 16) * tile_bytes;
+  const size_t qs_bytes = size_t(kCap) * size_t(kNkv) * sizeof(__half2);
+
+  std::vector<uint8_t> h_k(kv_bytes), h_v(kv_bytes);
+  std::vector<float> h_ks(size_t(kCap) * size_t(kNkv)), h_vs(size_t(kCap) * size_t(kNkv));
+  uint32_t rng = 0x12345678u;
+  auto next_u32 = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  };
+  for (size_t i = 0; i < kv_bytes; ++i) {
+    h_k[i] = uint8_t(next_u32() & 0x7eu);
+    h_v[i] = uint8_t(next_u32() & 0x7eu);
+  }
+  for (size_t i = 0; i < h_ks.size(); ++i) {
+    h_ks[i] = 0.05f + float(next_u32() & 0xffu) * (1.0f / 255.0f);
+    h_vs[i] = 0.05f + float(next_u32() & 0xffu) * (1.0f / 255.0f);
+  }
+
+  uint8_t *d_k = nullptr, *d_v = nullptr;
+  float *d_ks = nullptr, *d_vs = nullptr;
+  uint32_t *d_kq_ref = nullptr, *d_vq_ref = nullptr, *d_kq_pg = nullptr, *d_vq_pg = nullptr;
+  __half2 *d_kqs_ref = nullptr, *d_vqs_ref = nullptr, *d_kqs_pg = nullptr, *d_vqs_pg = nullptr;
+  CK(cudaMalloc(&d_k, kv_bytes));
+  CK(cudaMalloc(&d_v, kv_bytes));
+  CK(cudaMalloc(&d_ks, sc_bytes));
+  CK(cudaMalloc(&d_vs, sc_bytes));
+  CK(cudaMalloc(&d_kq_ref, q_bytes));
+  CK(cudaMalloc(&d_vq_ref, q_bytes));
+  CK(cudaMalloc(&d_kqs_ref, qs_bytes));
+  CK(cudaMalloc(&d_vqs_ref, qs_bytes));
+  CK(cudaMalloc(&d_kq_pg, q_bytes));
+  CK(cudaMalloc(&d_vq_pg, q_bytes));
+  CK(cudaMalloc(&d_kqs_pg, qs_bytes));
+  CK(cudaMalloc(&d_vqs_pg, qs_bytes));
+
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  CK(cudaMemcpyAsync(d_k, h_k.data(), kv_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(d_v, h_v.data(), kv_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(d_ks, h_ks.data(), sc_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(d_vs, h_vs.data(), sc_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemsetAsync(d_kq_ref, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_vq_ref, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_kqs_ref, 0, qs_bytes, st));
+  CK(cudaMemsetAsync(d_vqs_ref, 0, qs_bytes, st));
+  CK(cudaMemsetAsync(d_kq_pg, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_vq_pg, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_kqs_pg, 0, qs_bytes, st));
+  CK(cudaMemsetAsync(d_vqs_pg, 0, qs_bytes, st));
+
+  flyx::cuda::KvRef ref_kv{};
+  ref_kv.k = d_k;
+  ref_kv.v = d_v;
+  ref_kv.ks = d_ks;
+  ref_kv.vs = d_vs;
+  ref_kv.kq = d_kq_ref;
+  ref_kv.vq = d_vq_ref;
+  ref_kv.kqs = d_kqs_ref;
+  ref_kv.vqs = d_vqs_ref;
+  ref_kv.bits = kBits;
+  ref_kv.words = kWords;
+  ref_kv.grid = 1;
+  flyx::cuda::materialize_strata_from_kv(ref_kv, kNkv, kHd, 0, kPosEnd, st, /*src_base=*/0);
+
+  HostTransferEngine xfer;
+  constexpr int kChunk = 1024;
+  uint8_t *d_ck = nullptr, *d_cv = nullptr;
+  float *d_cks = nullptr, *d_cvs = nullptr;
+  CK(cudaMalloc(&d_ck, size_t(kChunk) * row_bytes));
+  CK(cudaMalloc(&d_cv, size_t(kChunk) * row_bytes));
+  CK(cudaMalloc(&d_cks, size_t(kChunk) * size_t(kNkv) * sizeof(float)));
+  CK(cudaMalloc(&d_cvs, size_t(kChunk) * size_t(kNkv) * sizeof(float)));
+
+  flyx::cuda::KvRef pg_kv = ref_kv;
+  pg_kv.k = d_ck;
+  pg_kv.v = d_cv;
+  pg_kv.ks = d_cks;
+  pg_kv.vs = d_cvs;
+  pg_kv.kq = d_kq_pg;
+  pg_kv.vq = d_vq_pg;
+  pg_kv.kqs = d_kqs_pg;
+  pg_kv.vqs = d_vqs_pg;
+
+  for (int p0 = 0; p0 < kPosEnd; p0 += kChunk) {
+    const int p1 = std::min(kPosEnd, p0 + kChunk);
+    const size_t n = size_t(p1 - p0);
+    xfer.copy_pageable_h2d(d_ck, h_k.data() + size_t(p0) * row_bytes, n * row_bytes, st, /*parallel=*/true);
+    xfer.copy_pageable_h2d(d_cv, h_v.data() + size_t(p0) * row_bytes, n * row_bytes, st, /*parallel=*/true);
+    xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(d_cks),
+                           reinterpret_cast<const uint8_t*>(h_ks.data() + size_t(p0) * kNkv),
+                           n * size_t(kNkv) * sizeof(float), st, /*parallel=*/false);
+    xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(d_cvs),
+                           reinterpret_cast<const uint8_t*>(h_vs.data() + size_t(p0) * kNkv),
+                           n * size_t(kNkv) * sizeof(float), st, /*parallel=*/false);
+    flyx::cuda::materialize_strata_from_kv(pg_kv, kNkv, kHd, p0, p1, st, /*src_base=*/p0);
+  }
+  CK(cudaStreamSynchronize(st));
+
+  std::vector<uint8_t> kq_a(q_bytes), kq_b(q_bytes), vq_a(q_bytes), vq_b(q_bytes);
+  std::vector<uint8_t> kqs_a(qs_bytes), kqs_b(qs_bytes), vqs_a(qs_bytes), vqs_b(qs_bytes);
+  CK(cudaMemcpy(kq_a.data(), d_kq_ref, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(kq_b.data(), d_kq_pg, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vq_a.data(), d_vq_ref, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vq_b.data(), d_vq_pg, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(kqs_a.data(), d_kqs_ref, qs_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(kqs_b.data(), d_kqs_pg, qs_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vqs_a.data(), d_vqs_ref, qs_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vqs_b.data(), d_vqs_pg, qs_bytes, cudaMemcpyDeviceToHost));
+  EXPECT(std::memcmp(kq_a.data(), kq_b.data(), q_bytes) == 0);
+  EXPECT(std::memcmp(vq_a.data(), vq_b.data(), q_bytes) == 0);
+  EXPECT(std::memcmp(kqs_a.data(), kqs_b.data(), qs_bytes) == 0);
+  EXPECT(std::memcmp(vqs_a.data(), vqs_b.data(), qs_bytes) == 0);
+
+  const size_t est_vram = SparseKvFetcher::estimate_vram_bytes(8, 4, 256, 1, true, 8, 512);
+  const size_t est_pin = SparseKvFetcher::estimate_pinned_bytes(8, 4, 256, 1, true, 8, 16, 512);
+  EXPECT(est_vram > (8u << 20) && est_vram < (16u << 20));
+  EXPECT(est_pin > (16u << 20) && est_pin < (32u << 20));
+
+  (void)cudaFree(d_ck);
+  (void)cudaFree(d_cv);
+  (void)cudaFree(d_cks);
+  (void)cudaFree(d_cvs);
+  (void)cudaFree(d_k);
+  (void)cudaFree(d_v);
+  (void)cudaFree(d_ks);
+  (void)cudaFree(d_vs);
+  (void)cudaFree(d_kq_ref);
+  (void)cudaFree(d_vq_ref);
+  (void)cudaFree(d_kqs_ref);
+  (void)cudaFree(d_vqs_ref);
+  (void)cudaFree(d_kq_pg);
+  (void)cudaFree(d_vq_pg);
+  (void)cudaFree(d_kqs_pg);
+  (void)cudaFree(d_vqs_pg);
+  (void)cudaStreamDestroy(st);
+}
+
+void test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring() {
+  // Regression test for M4-4 Gate 4 bug:
+  // Once SparseKvFetcher binds a pageable_staged KV layer, steady decode rounds write newly generated
+  // tokens directly into the 512-slot VRAM tail ring (slot = pos % 512) while pipelining 2 rounds in
+  // flight. Subsequent sync_bindings() calls as s->position advances (or even when gather buffers grow
+  // for wider speculative rows) MUST NOT call reload_page_ring(s->position), because copying [pos-512, pos)
+  // overwrites ring slot (pos % 512) written by an in-flight round with stale position (pos - 512).
+  // Re-binding after unbind_all() (e.g. post-prefill) MUST reload the ring cleanly from k_page.
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.round_rows = 2;
+  bm.wide_rows = 8;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+
+  constexpr int kCap = 1024;
+  constexpr int kNkv = 4;
+  constexpr int kHd = 256;
+  const size_t row_bytes = size_t(kNkv) * size_t(kHd);  // 1024 B (FP8)
+  const size_t kv_plane_bytes = size_t(kCap) * row_bytes;
+  const size_t sc_plane_bytes = size_t(kCap) * size_t(kNkv) * sizeof(float);
+  const size_t kv_obj_bytes = kv_plane_bytes + sc_plane_bytes;
+  const size_t draft_bytes = 512 * 1024;  // generous 2-bit Strata draft buffer for 1024 pos
+
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, int part, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {OwnerKind::visit, 0};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = true;
+    return m.add_object(o);
+  };
+  const int k_id = add("kv_k_v0", ObjectKind::kv_exact, 0, kv_obj_bytes);
+  const int v_id = add("kv_v_v0", ObjectKind::kv_exact, 1, kv_obj_bytes);
+  const int d_id = add("kv_d_v0", ObjectKind::kv_draft, 0, draft_bytes);
+  m.visits = 1;
+  ResourceStep step;
+  step.kind = StepKind::layer;
+  step.visit = 0;
+  step.physical_layer = 0;
+  step.rows = 1;
+  step.uses.push_back({k_id, 0, kv_obj_bytes, Access::read_write, 0, 0, 0, 0});
+  step.uses.push_back({v_id, 0, kv_obj_bytes, Access::read_write, 0, 0, 0, 0});
+  step.uses.push_back({d_id, 0, draft_bytes, Access::read_write, 0, 0, 0, 0});
+  m.steps.push_back(step);
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.keep[size_t(k_id)] = flyx::plan::Keep::host_read;
+  wp.keep[size_t(v_id)] = flyx::plan::Keep::host_read;
+  wp.keep[size_t(d_id)] = flyx::plan::Keep::resident;
+  wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
+  wp.host_tier[size_t(k_id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  wp.host_tier[size_t(v_id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  wp.host_pageable.assign(m.objects.size(), 0);
+  wp.host_pageable[size_t(k_id)] = 1;
+  wp.host_pageable[size_t(v_id)] = 1;
+  const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr, req_dec, 0, nullptr, &wp);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr, req_dec, 0, nullptr, &wp);
+  flat_dec.mutable_c_plan()->phase = 1u;
+  rt.load_plan(flat_dec.c_plan());
+
+  int tk = -1, tv = -1, td = -1;
+  for (size_t i = 0; i < rt.objects().size(); ++i) {
+    const auto& rec = rt.objects().get(int(i));
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 0) tk = int(i);
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 1) tv = int(i);
+    if (rec.kind == ObjectClass::kv_draft) td = int(i);
+  }
+  EXPECT(tk >= 0 && tv >= 0 && td >= 0);
+
+  uint8_t* hk = rt.objects().get(tk).host_ptr();
+  uint8_t* hv = rt.objects().get(tv).host_ptr();
+  EXPECT(hk != nullptr && hv != nullptr);
+  std::memset(hk, 0x11, kv_plane_bytes);
+  std::memset(hv, 0x11, kv_plane_bytes);
+  // pos 88 (600 - 512) -> sentinel 0x22; pos 599 -> sentinel 0x55.
+  std::memset(hk + size_t(88) * row_bytes, 0x22, row_bytes);
+  std::memset(hk + size_t(599) * row_bytes, 0x55, row_bytes);
+
+  flyx_seq seq;
+  seq.m = &bm;
+  seq.cap = kCap;
+  seq.position = 600;
+  seq.strata.sel_stride = 64;
+  CK(cudaStreamCreateWithFlags(&seq.st, cudaStreamNonBlocking));
+
+  KvBuf kb;
+  kb.paged_visit = 0;
+  kb.paged_k_id = tk;
+  kb.paged_v_id = tv;
+  kb.paged_draft_id = td;
+  kb.paged_k_scale_off = kv_plane_bytes;
+  kb.paged_v_scale_off = kv_plane_bytes;
+  kb.paged_kv_hd = kHd;
+  kb.nkv = kNkv;
+  kb.row = row_bytes;
+  kb.kq = reinterpret_cast<uint32_t*>(rt.objects().current_device_base_ptr(td));
+  seq.kv.push_back(kb);
+
+  SparseKvFetcher fetcher;
+  EXPECT(SparseKvFetcher::classify(rt, seq.kv[0]) == SparseKvTier::pageable_staged);
+  EXPECT(fetcher.sync_bindings(&bm, &seq, /*want_rows=*/2));
+  EXPECT(seq.kv[0].pageable);
+  EXPECT(seq.page_layers.size() == 1 && seq.page_layers[0] == 0);
+
+  // Initial bind reloaded [88..600): slot 88 (pos 88) = 0x22, slot 87 (pos 599) = 0x55.
+  uint8_t b88 = 0, b87 = 0;
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&b87, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(87) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0x22 && b87 == 0x55);
+
+  // Simulate an in-flight decode round writing pos=600 (slot 600 % 512 == 88) with 0xEE while k_page[88] is still 0x22.
+  std::vector<uint8_t> live_row(row_bytes, 0xEE);
+  CK(cudaMemcpyAsync(static_cast<uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, live_row.data(), row_bytes,
+                     cudaMemcpyHostToDevice, seq.st));
+  CK(cudaStreamSynchronize(seq.st));
+
+  // Steady decode sync_bindings with advancing s->position AND with growing want_rows MUST preserve 0xEE in slot 88!
+  seq.position = 601;
+  (void)fetcher.sync_bindings(&bm, &seq, /*want_rows=*/2);
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0xEE);
+
+  seq.position = 602;
+  (void)fetcher.sync_bindings(&bm, &seq, /*want_rows=*/6);  // grows gather buffers while same_binding == true
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0xEE);
+
+  // After unbind_all() (prefill transition), re-binding at pos=601 MUST reload slot 88 (pos 600) from k_page[600].
+  EXPECT(fetcher.unbind_all(&seq));
+  std::memset(hk + size_t(600) * row_bytes, 0x77, row_bytes);
+  seq.position = 601;
+  EXPECT(fetcher.sync_bindings(&bm, &seq, /*want_rows=*/2));
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0x77);
+
+  fetcher.release();
+  CK(cudaStreamDestroy(seq.st));
+  seq.st = nullptr;
+  seq.m = nullptr;
+}
 
 int main() {
   int count = 0;
@@ -5313,6 +5928,11 @@ int main() {
   run("test_m1_pageable_kv_writeback_stage_pull_and_reload", test_m1_pageable_kv_writeback_stage_pull_and_reload);
   run("test_m2_dual_full_seesaw_10_rounds_crc32", test_m2_dual_full_seesaw_10_rounds_crc32);
   run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
+  run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
+  run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
+  run("test_m4_4_sparse_kv_fetcher_bit_exact", test_m4_4_sparse_kv_fetcher_bit_exact);
+  run("test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring",
+      test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 
 #include <atomic>
@@ -15,9 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <queue>
 #include <string>
-#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -91,7 +90,7 @@ enum class PassState : uint8_t { Idle = 0, BetweenSteps = 1, InStep = 2, Aborted
 
 class StepExecutor {
  public:
-  explicit StepExecutor(ObjectTable& table);
+  explicit StepExecutor(ObjectTable& table, HostTransferEngine* transfer_engine = nullptr);
   StepExecutor(const StepExecutor&) = delete;
   StepExecutor& operator=(const StepExecutor&) = delete;
   ~StepExecutor();
@@ -158,19 +157,20 @@ class StepExecutor {
   int pull_ahead() const { return pull_ahead_; }
 
   const StepExecStats& stats() const { return stats_; }
-  void reset_stats() { stats_.reset(); }
-  size_t stage_ring_bytes() const { return stage_buf_bytes_; }
-  bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
-  uint8_t* borrow_stage_buf_if_idle(size_t* out_bytes) const {
-    if (out_bytes) *out_bytes = 0;
-    if (in_pass() || stage_busy() || !stage_buf_ || stage_buf_bytes_ == 0) return nullptr;
-    if (out_bytes) *out_bytes = stage_buf_bytes_;
-    return stage_buf_;
+  const StepExecStats& last_pass_stats() const { return last_pass_stats_; }
+  void reset_stats() {
+    stats_.reset();
+    last_pass_stats_.reset();
   }
+  size_t stage_ring_bytes() const { return transfer_engine_->pass_stage_bytes(); }
+  bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
+  bool stage_idle() const { return !in_pass() && !stage_busy(); }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
   using StageBytesCallback = std::function<void(int64_t)>;
-  void set_stage_bytes_callback(StageBytesCallback cb) { on_stage_bytes_ = std::move(cb); }
+  void set_stage_bytes_callback(StageBytesCallback cb) {
+    if (owned_transfer_engine_) owned_transfer_engine_->set_pinned_bytes_callback(std::move(cb));
+  }
 
  private:
   struct PendingWriteBack {
@@ -204,11 +204,11 @@ class StepExecutor {
   size_t coalesce_stage_run(size_t start_pos, size_t max_end, size_t* out_total_bytes) const;
   void enqueue_stage_run(size_t start_pos, size_t count, size_t ring_off, size_t total_aligned_len);
   void enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len);
+  void submit_stage_copy(uint64_t seq, uint32_t ref_count, const uint8_t* src, uint8_t* dst, size_t bytes);
   void pump_stage_queue(int cur_step);
   void issue_stage(const std::vector<StepPiece>& pieces);
   void wait_stage(uint64_t seq);
   void drain_stage_workers();
-  void stop_stage_pool();
   size_t slot_for_issuer(int64_t issuer) const;
   int find_pull_slot(cudaEvent_t done_event) const;  // ring slot owning done_event, or -1
   void resize_workspace_for(size_t target_bytes);
@@ -229,8 +229,6 @@ class StepExecutor {
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
   void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
-  void ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
-  void release_wb_bounce() noexcept;
   void write_step_trace();
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
   // PagedRuntime-owned and deliberately not in this list. Used by abort_pass (silent) and start_pass cleanup.
@@ -242,6 +240,8 @@ class StepExecutor {
                                      const std::vector<StepPiece>& pull_for_next) const;
 
   ObjectTable& table_;
+  std::unique_ptr<HostTransferEngine> owned_transfer_engine_;
+  HostTransferEngine* transfer_engine_ = nullptr;
   CudaStream copy_stream_;
   // Event ring, pull_ahead + 1 slots each, indexed by issuing step (see slot_for_issuer).
   std::vector<CudaEvent> pull_done_;
@@ -258,10 +258,8 @@ class StepExecutor {
   int pull_ahead_ = 1;
   std::vector<uint8_t> pull_pending_;
   std::vector<uint8_t> wb_pending_;
+  uint64_t wb_inflight_bytes_ = 0;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
-  std::vector<uint8_t*> wb_bounce_slots_;
-  std::vector<size_t> wb_bounce_slot_cap_;
-  size_t wb_bounce_bytes_accounted_ = 0;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
   // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
   // compute_done_step_[max_overlap_step] whenever an incoming H2D overlaps ANY still-in-flight step's released
@@ -287,20 +285,6 @@ class StepExecutor {
   std::vector<PassAcquisition> pass_acquisitions_;
   int tracking_step_ = -1;  // issuing step stamped onto acquisitions made right now (begin_step/start_pass set it)
 
-  struct StageTask {
-    uint64_t seq = 0;
-    int issuer_step = -1;
-    const uint8_t* src = nullptr;
-    uint8_t* dst = nullptr;
-    size_t bytes = 0;
-    size_t n_stripes = 1;
-    std::atomic<size_t> remaining{1};
-    std::atomic<int64_t> first_start_ns{0};
-  };
-  struct StageWorkItem {
-    std::shared_ptr<StageTask> task;
-    size_t stripe = 0;
-  };
   struct StageScheduleItem {
     StepPiece piece;
     int min_step = -1;     // earliest step when safe to stage (-1 for read-only weights)
@@ -320,8 +304,6 @@ class StepExecutor {
     int pull_slot = -1;
     bool released = false;
   };
-  uint8_t* stage_buf_ = nullptr;   // single contiguous pinned ring buffer (cudaHostAlloc)
-  size_t stage_buf_bytes_ = 0;
   size_t stage_align_ = 256;
   size_t stage_head_ = 0;
   size_t stage_tail_ = 0;
@@ -333,19 +315,12 @@ class StepExecutor {
   std::vector<size_t> stage_batch_rem_;  // remaining bytes from index i to end of its batch
   size_t stage_schedule_pos_ = 0;
   size_t stage_prefetched_pos_ = 0;
-  size_t stage_threads_count_ = 0;
-  StageBytesCallback on_stage_bytes_;
-  size_t stage_bytes_accounted_ = 0;
-  std::vector<std::thread> stage_threads_;
   std::mutex stage_mu_;
-  std::condition_variable stage_cv_, stage_done_cv_;
-  std::queue<StageWorkItem> stage_queue_;
+  std::condition_variable stage_done_cv_;
   std::unordered_set<uint64_t> stage_done_;
   std::unordered_map<uint64_t, uint32_t> stage_done_refs_;
   size_t stage_inflight_tasks_ = 0;
   std::atomic<size_t> stage_inflight_atomic_{0};
-  bool stage_stop_ = false;
-  bool stage_running_ = false;
   uint64_t stage_next_seq_ = 0;
   std::atomic<uint64_t> stage_copy_ns_{0};
 
@@ -418,6 +393,8 @@ class StepExecutor {
   std::vector<StageTimingRec> trace_stage_recs_;
 
   StepExecStats stats_;
+  StepExecStats pass_start_stats_;
+  StepExecStats last_pass_stats_;
 };
 
 // Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring

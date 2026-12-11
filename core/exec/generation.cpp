@@ -164,6 +164,7 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 }
 
 bool Generation::fail(std::string msg, bool reset) {
+  if (unified_active_) e_->clear_active_decode_heat();
   clear_pending_shadow_pass();
   const bool clean_loan = step4_finish_prefill_return();
   restore_forced_width();
@@ -1733,6 +1734,11 @@ bool Generation::round(bool wait, bool* busy) {
     stage_due_ = false;
   }
   if (unified_active_ && unified_replan_due_ && !in_flight_) {
+    if (unified_heat_rebalance_pending_) {
+      (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
+      unified_heat_rebalance_pending_ = false;
+      unified_last_rebalance_round_ = result_.usage.rounds;
+    }
     std::string dec_err;
     if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
@@ -1894,6 +1900,9 @@ bool Generation::round(bool wait, bool* busy) {
     const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
     if (unified_decode_ctx_bucket_ > 0 && unified_ctx_bucket(live_pos) != unified_decode_ctx_bucket_) {
       unified_replan_due_ = true;
+    } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
+      unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
+      unified_check_mid_decode_heat_rebalance();
     }
   }
   return true;
@@ -1999,6 +2008,43 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
               double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.allocate_ms);
   }
   return true;
+}
+
+void Generation::unified_check_mid_decode_heat_rebalance() {
+  if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
+  const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;
+  if (max_new_ > 0 && remaining_tok < 64) return;
+  plan::ExpertHeatTable preview;
+  if (!e_->sample_router_hits_preview(&preview)) return;
+
+  const int total_rounds = std::max(1, result_.usage.rounds);
+  const double elapsed_rounds = double(std::max(1, total_rounds - unified_last_rebalance_round_));
+  const double tok_per_round = std::max(1.0, double(emitted_) / double(total_rounds));
+  const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
+  const int64_t live_pos =
+      std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
+  const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, live_pos, true);
+  const plan::RebalanceEval ev =
+      unified_loop_.evaluate_mid_decode_rebalance(dec_work, preview, elapsed_rounds, rem_rounds_cap);
+  if (!ev.worth_swapping) {
+    if (e_->options().verbose && ev.added_experts >= 8) {
+      log::info("flyx: ski-rental mid-decode check skipped at tok=%d (round=%d, +%d/-%d experts, "
+                "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
+                emitted_, total_rounds, ev.added_experts, ev.evicted_experts, 100.0 * ev.cur_hit_rate,
+                100.0 * ev.new_hit_rate, ev.saving_per_round_ms, ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap);
+    }
+    return;
+  }
+
+  unified_replan_due_ = true;
+  unified_heat_rebalance_pending_ = true;
+  if (e_->options().verbose) {
+    log::info("flyx: ski-rental mid-decode rebalance triggered at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
+              "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
+              emitted_, total_rounds, ev.added_experts, ev.evicted_experts,
+              double(ev.added_bytes) / double(1ull << 20), 100.0 * ev.cur_hit_rate, 100.0 * ev.new_hit_rate,
+              ev.saving_per_round_ms, ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap);
+  }
 }
 
 bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
@@ -2202,10 +2248,25 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.rows = eff_rows;
   m.ctx_pos = pos_begin;
   m.is_decode_round = false;
-  m.compute_ms = elapsed_ms;
 
-  // Feed total_flops whenever the pass is genuinely compute-bound (either zero pageable streaming OR wall time clearly
-  // exceeds the pipelined H2D / CPU-staging I/O floor), so models with pageable weights still calibrate live TFLOP/s.
+  // Query separated CUDA event telemetry from the completed paged pass (ABI 111, P4) so H2D, D2H, CPU staging,
+  // and pure GPU compute_ms feed HardwareSpeeds::ingest() without cross-contaminating compute with PCIe/stage stalls.
+  flyx_pass_telemetry pt{};
+  const bool have_pt = e_->api() && e_->api()->last_pass_telemetry && e_->bmodel() &&
+                       e_->api()->last_pass_telemetry(e_->bmodel(), &pt) == 0 && pt.valid != 0;
+  if (have_pt) {
+    m.step_count = pt.steps_executed;
+    m.h2d_bytes = pt.h2d_bytes;
+    m.h2d_ms = pt.h2d_ms;
+    m.d2h_bytes = pt.d2h_bytes;
+    m.d2h_ms = pt.d2h_ms;
+    m.stage_bytes = pt.stage_bytes;
+    m.stage_ms = pt.stage_ms;
+  }
+
+  const bool pure_gpu_timed = have_pt && pt.compute_ms > 0.1;
+  m.compute_ms = pure_gpu_timed ? pt.compute_ms : elapsed_ms;
+
   const auto& hw = e_->hardware_speeds();
   const double h2d_floor_ms =
       (hw.pcie_h2d_bytes_per_ms > 0.0) ? (double(wr.h2d_total) / hw.pcie_h2d_bytes_per_ms) : 0.0;
@@ -2214,56 +2275,16 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
           ? wr.stage_ms_total
           : ((hw.stage_bytes_per_ms > 0.0) ? (double(wr.pageable_bytes) / hw.stage_bytes_per_ms) : 0.0);
   const double io_floor_ms = std::max(h2d_floor_ms, stage_floor_ms);
-  const bool compute_bound = (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
+  // With separated GPU stream events, pt.compute_ms is already free of PCIe/stage waits; fallback to wall-time
+  // compute-bound guard when backend did not supply event telemetry.
+  const bool compute_bound = pure_gpu_timed || (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
   if (compute_bound) {
-    // Count visits per physical block from prefill_program() so looped architectures (e.g. Inkling-2) account for
-    // every visit, plus causal/windowed SDPA FLOPs.
-    const flyx_model_desc& d = e_->model().desc();
-    std::vector<int> block_visits(size_t(std::max(d.n_blocks, 0)), 0);
-    const auto prog = e_->model().prefill_program();
-    if (!prog.empty()) {
-      for (const flyx_node& n : prog) {
-        if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
-          ++block_visits[size_t(n.block)];
-        }
-      }
+    if (const auto* sw = e_->step_work_model()) {
+      m.total_flops = sw->prefill_pass_flops(rows, pos_begin);
     } else {
-      std::fill(block_visits.begin(), block_visits.end(), 1);
+      const auto tmp = plan::ExactStepWorkModel::from_model(e_->model(), e_->options().kv == FLYX_KV_FP8);
+      m.total_flops = tmp ? tmp->prefill_pass_flops(rows, pos_begin) : 0.0;
     }
-    const double avg_ctx = double(std::max<int64_t>(pos_begin, 0)) + 0.5 * double(rows);
-    double flops_per_row = 0.0;
-    double fixed_flops = 0.0;
-    for (int32_t i = 0; i < d.n_blocks; ++i) {
-      const int visits = block_visits[size_t(i)];
-      if (visits <= 0) continue;
-      const flyx_block& blk = d.blocks[i];
-      double blk_flops = 0.0;
-      if (blk.kind == FLYX_BLOCK_ATTN) {
-        const auto& a = blk.attn;
-        const double eff_ctx = a.window > 0 ? std::min(avg_ctx, double(a.window)) : avg_ctx;
-        blk_flops = 2.0 * double(a.hidden) * (2.0 * double(a.n_heads + a.n_kv) * double(a.head_dim)) +
-                    4.0 * double(a.n_heads) * double(a.head_dim) * eff_ctx;
-      } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
-        const auto& a = blk.rel_attn;
-        const double eff_ctx = a.window > 0 ? std::min(avg_ctx, double(a.window)) : avg_ctx;
-        blk_flops = 2.0 * double(a.hidden) *
-                        (2.0 * double(a.n_heads + a.n_kv) * double(a.head_dim) + double(a.n_heads) * double(a.d_rel)) +
-                    4.0 * double(a.n_heads) * double(a.head_dim) * eff_ctx;
-      } else if (blk.kind == FLYX_BLOCK_GDN) {
-        const auto& g = blk.gdn;
-        const double c = double(2 * g.nk * g.dk + g.nv * g.dv);
-        blk_flops = 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
-      } else if (blk.kind == FLYX_BLOCK_MLP) {
-        blk_flops = 6.0 * double(blk.mlp.hidden) * double(blk.mlp.inter);
-      } else if (blk.kind == FLYX_BLOCK_MOE) {
-        blk_flops = 6.0 * double(blk.moe.hidden) * double(blk.moe.inter) * double(std::max(blk.moe.top_k, 1)) +
-                    (blk.moe.shared_inter > 0 ? 6.0 * double(blk.moe.hidden) * double(blk.moe.shared_inter) : 0.0);
-      } else if (blk.kind == FLYX_BLOCK_HEAD) {
-        fixed_flops += 2.0 * double(blk.head.hidden) * double(blk.head.vocab_out) * double(visits);
-      }
-      flops_per_row += blk_flops * double(visits);
-    }
-    m.total_flops = flops_per_row * double(rows) + fixed_flops;
   }
   unified_loop_.observe_step(m);
 }
@@ -2291,50 +2312,12 @@ void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, doub
     all_gpu_resident = false;
   }
   if (all_gpu_resident) {
-    const flyx_model_desc& d = e_->model().desc();
-    std::vector<int> block_visits(size_t(std::max(d.n_blocks, 0)), 0);
-    const auto prog = e_->model().prefill_program();
-    if (!prog.empty()) {
-      for (const flyx_node& n : prog) {
-        if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
-          ++block_visits[size_t(n.block)];
-        }
-      }
+    if (const auto* sw = e_->step_work_model()) {
+      m.total_weight_bytes = sw->active_decode_weight_bytes(rows);
     } else {
-      std::fill(block_visits.begin(), block_visits.end(), 1);
+      const auto tmp = plan::ExactStepWorkModel::from_model(e_->model(), e_->options().kv == FLYX_KV_FP8);
+      m.total_weight_bytes = tmp ? tmp->active_decode_weight_bytes(rows) : 0.0;
     }
-    double dec_bytes = 0.0;
-    auto wb = [&](int w) -> double {
-      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0.0;
-      double b = double(d.weights[w].t->nbytes);
-      if (d.weights[w].scale) b += double(d.weights[w].scale->nbytes);
-      if (d.weights[w].scale2) b += double(d.weights[w].scale2->nbytes);
-      return b;
-    };
-    for (int32_t i = 0; i < d.n_blocks; ++i) {
-      const int visits = block_visits[size_t(i)];
-      if (visits <= 0) continue;
-      const flyx_block& blk = d.blocks[i];
-      double blk_b = 0.0;
-      if (blk.kind == FLYX_BLOCK_ATTN) {
-        blk_b = wb(blk.attn.q) + wb(blk.attn.k) + wb(blk.attn.v) + wb(blk.attn.o);
-      } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
-        blk_b = wb(blk.rel_attn.q) + wb(blk.rel_attn.k) + wb(blk.rel_attn.v) + wb(blk.rel_attn.o) + wb(blk.rel_attn.rel);
-      } else if (blk.kind == FLYX_BLOCK_GDN) {
-        blk_b = wb(blk.gdn.qkv) + wb(blk.gdn.z) + wb(blk.gdn.out);
-      } else if (blk.kind == FLYX_BLOCK_MLP) {
-        blk_b = wb(blk.mlp.gate) + wb(blk.mlp.up) + wb(blk.mlp.down);
-      } else if (blk.kind == FLYX_BLOCK_MOE && blk.moe.n_experts > 0) {
-        const double share =
-            double(std::min(blk.moe.n_experts, rows * std::max(blk.moe.top_k, 1))) / double(blk.moe.n_experts);
-        blk_b = (wb(blk.moe.gate_up) + wb(blk.moe.gate) + wb(blk.moe.up) + wb(blk.moe.down)) * share +
-                wb(blk.moe.router);
-      } else if (blk.kind == FLYX_BLOCK_HEAD) {
-        blk_b = wb(blk.head.w);
-      }
-      dec_bytes += blk_b * double(visits);
-    }
-    m.total_weight_bytes = dec_bytes;
   }
   unified_loop_.observe_step(m);
 }

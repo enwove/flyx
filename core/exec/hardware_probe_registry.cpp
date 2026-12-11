@@ -1,0 +1,409 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/exec/hardware_probe_registry.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <sstream>
+#include <thread>
+#include <vector>
+
+#include "core/interfaces/atomic_file.h"
+#include "core/os/log.h"
+#include "core/os/os.h"
+#include "core/os/path.h"
+
+namespace flyx::exec {
+namespace {
+
+struct StaticHardwareProfileV2 {
+  double pcie_h2d_bytes_per_ms = 0.0;
+  double pcie_d2h_bytes_per_ms = 0.0;
+  double gpu_hbm_bytes_per_ms = 0.0;
+  double stage_bytes_per_ms = 0.0;
+  double decode_copy_bytes_per_ms = 0.0;
+};
+
+uint64_t fnv1a_bytes(const void* data, size_t len, uint64_t h = 14695981039346656037ull) {
+  const auto* p = static_cast<const uint8_t*>(data);
+  for (size_t i = 0; i < len; ++i) {
+    h ^= uint64_t(p[i]);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+std::filesystem::path static_hw_profile_v2_path(const std::string& cache_dir, const flyx_backend_api* api,
+                                                const flyx_device_info& dev, bool have_dev, unsigned hw_threads) {
+  if (cache_dir.empty()) return {};
+  std::ostringstream key;
+  key << "v2|" << (api && api->name ? api->name : "unknown") << "|";
+  if (have_dev) {
+    key << dev.name << "|" << dev.sm_major << "." << dev.sm_minor << "|" << dev.sm_count << "|" << dev.mem_total;
+  } else {
+    key << "nodev";
+  }
+  key << "|thr=" << hw_threads;
+  const std::string ks = key.str();
+  const uint64_t h = fnv1a_bytes(ks.data(), ks.size());
+  char fname[64];
+  std::snprintf(fname, sizeof(fname), "hw_profile_v2_%016llx.txt", static_cast<unsigned long long>(h));
+  return os::to_path(cache_dir) / fname;
+}
+
+bool load_static_hw_profile_v2(const std::filesystem::path& path, StaticHardwareProfileV2* out) {
+  if (path.empty() || !out) return false;
+  const auto text = interfaces::read_small_file(path, 4096);
+  if (!text) return false;
+  StaticHardwareProfileV2 p{};
+  int schema = 0;
+  std::istringstream iss(*text);
+  std::string line;
+  while (std::getline(iss, line)) {
+    const size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    const std::string k = line.substr(0, eq);
+    const std::string v = line.substr(eq + 1);
+    double dv = 0.0;
+    if (k == "schema") {
+      schema = std::atoi(v.c_str());
+    } else if (std::sscanf(v.c_str(), "%lf", &dv) == 1 && std::isfinite(dv) && dv > 0.0) {
+      if (k == "pcie_h2d_bpms") p.pcie_h2d_bytes_per_ms = dv;
+      else if (k == "pcie_d2h_bpms") p.pcie_d2h_bytes_per_ms = dv;
+      else if (k == "gpu_hbm_bpms") p.gpu_hbm_bytes_per_ms = dv;
+      else if (k == "stage_bpms") p.stage_bytes_per_ms = dv;
+      else if (k == "decode_copy_bpms") p.decode_copy_bytes_per_ms = dv;
+    }
+  }
+  if (schema != 2 || !(p.pcie_h2d_bytes_per_ms > 0.0) || !(p.pcie_d2h_bytes_per_ms > 0.0) ||
+      !(p.gpu_hbm_bytes_per_ms > 0.0) || !(p.stage_bytes_per_ms > 0.0) || !(p.decode_copy_bytes_per_ms > 0.0)) {
+    return false;
+  }
+  *out = p;
+  return true;
+}
+
+void save_static_hw_profile_v2(const std::filesystem::path& path, const StaticHardwareProfileV2& p) {
+  if (path.empty()) return;
+  char buf[512];
+  const int n = std::snprintf(
+      buf, sizeof(buf),
+      "schema=2\npcie_h2d_bpms=%.6f\npcie_d2h_bpms=%.6f\ngpu_hbm_bpms=%.6f\n"
+      "stage_bpms=%.6f\ndecode_copy_bpms=%.6f\n",
+      p.pcie_h2d_bytes_per_ms, p.pcie_d2h_bytes_per_ms, p.gpu_hbm_bytes_per_ms, p.stage_bytes_per_ms,
+      p.decode_copy_bytes_per_ms);
+  if (n > 0 && size_t(n) < sizeof(buf)) {
+    (void)interfaces::write_file_atomic(path, std::string_view(buf, size_t(n)));
+  }
+}
+
+// Striped CPU pageable -> pinned copy micro-bench (128 MiB x 2 avg, ~15-20 ms on DDR5; exceeds L3).
+double measure_cpu_stage_rate(const flyx_backend_api* api, size_t n_threads) {
+  if (!api || !api->host_alloc || !api->host_free) return 0.0;
+  constexpr size_t kProbeBytes = size_t(128) << 20;
+  constexpr size_t kAlign = 4096;
+  std::vector<uint8_t> src(kProbeBytes, uint8_t{0x5A});
+  void* dst_raw = api->host_alloc(kProbeBytes);
+  if (!dst_raw) return 0.0;
+  auto* dst = static_cast<uint8_t*>(dst_raw);
+  std::memset(dst, 0, kProbeBytes);
+
+  auto run_copy = [&]() {
+    if (n_threads <= 1) {
+      std::memcpy(dst, src.data(), kProbeBytes);
+      return;
+    }
+    const size_t raw_chunk = (kProbeBytes + n_threads - 1) / n_threads;
+    const size_t stripe = ((raw_chunk + kAlign - 1) / kAlign) * kAlign;
+    std::vector<std::thread> workers;
+    workers.reserve(n_threads - 1);
+    for (size_t tid = 1; tid < n_threads; ++tid) {
+      workers.emplace_back([&, tid] {
+        const size_t lo = std::min(tid * stripe, kProbeBytes);
+        const size_t hi = (tid + 1 == n_threads) ? kProbeBytes : std::min(lo + stripe, kProbeBytes);
+        if (hi > lo) std::memcpy(dst + lo, src.data() + lo, hi - lo);
+      });
+    }
+    const size_t hi0 = std::min(stripe, kProbeBytes);
+    if (hi0 > 0) std::memcpy(dst, src.data(), hi0);
+    for (auto& w : workers) w.join();
+  };
+
+  run_copy();  // 1 warm-up pass
+  double samples[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    const double t0 = os::now_ms();
+    run_copy();
+    samples[i] = std::max(1e-6, os::now_ms() - t0);
+  }
+  api->host_free(dst_raw);
+  return double(kProbeBytes) / (0.5 * (samples[0] + samples[1]));
+}
+
+}  // namespace
+
+size_t HardwareProbeRegistry::probe_runs_for_group(const std::string& group) const {
+  return executed_groups_.count(group);
+}
+
+void HardwareProbeRegistry::reset_session_memo() {
+  executed_groups_.clear();
+  total_group_runs_ = 0;
+}
+
+bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::HardwareSpeeds* out,
+                                     HardwareProbeAudit* audit, std::string* err) {
+  if (!out) {
+    if (err) *err = "HardwareProbeRegistry::populate: null output";
+    return false;
+  }
+  *out = {};
+  if (audit) *audit = {};
+  const double t_start = os::now_ms();
+  out->vmm = req.vmm_cost;
+
+  const bool is_cpu = !req.api || (req.api->name && std::string(req.api->name) == "cpu_ref");
+  out->is_cpu_backend = is_cpu;
+
+  auto note_group = [&](const char* group) {
+    if (executed_groups_.insert(group).second) ++total_group_runs_;
+    if (audit) {
+      audit->executed_groups.insert(group);
+      audit->probe_groups_executed = audit->executed_groups.size();
+    }
+  };
+
+  if (is_cpu) {
+    note_group("cpu_ref_baseline");
+    out->pcie_h2d_bytes_per_ms = 50.0e6;
+    out->pcie_d2h_bytes_per_ms = 50.0e6;
+    out->stage_bytes_per_ms = 50.0e6;
+    out->decode_copy_bytes_per_ms = 50.0e6;
+    out->host_read_bytes_per_ms = 50.0e6;
+    out->pcie_mapped_bytes_per_ms = 50.0e6;
+    out->cpu_cold_bytes_per_ms = 25.0e6;
+    out->cpu_cold_flops_per_ms = 5.0e7;
+    out->gpu_hbm_bytes_per_ms = 50.0e6;
+    out->gpu_compute_flops_per_ms = 1.0e8;
+    out->gpu_attn_flops_per_ms = 1.0e8;
+    out->gpu_launch_overhead_ms = 0.001;
+    out->kv_index_scan_overhead_ms = 0.005;
+    out->version = 1;
+    return true;
+  }
+
+  flyx_device_info dev{};
+  const bool have_dev = (req.api->probe && req.api->probe(&dev) == 0 && dev.mem_total > 0);
+  const unsigned hw = std::thread::hardware_concurrency();
+  const std::filesystem::path cache_path = static_hw_profile_v2_path(req.cache_dir, req.api, dev, have_dev, hw);
+
+  StaticHardwareProfileV2 static_hw{};
+  const bool cache_hit = load_static_hw_profile_v2(cache_path, &static_hw);
+  if (audit) audit->cache_hit = cache_hit;
+  if (cache_hit) {
+    out->pcie_h2d_bytes_per_ms = static_hw.pcie_h2d_bytes_per_ms;
+    out->pcie_d2h_bytes_per_ms = static_hw.pcie_d2h_bytes_per_ms;
+    out->gpu_hbm_bytes_per_ms = static_hw.gpu_hbm_bytes_per_ms;
+    out->stage_bytes_per_ms = static_hw.stage_bytes_per_ms;
+    out->decode_copy_bytes_per_ms = static_hw.decode_copy_bytes_per_ms;
+  } else {
+    // probe_group = "pcie_dma": measure pinned H2D & D2H ceiling once (32 MiB x 3 reps).
+    if (req.api->startup_measure_pcie) {
+      note_group("pcie_dma");
+      constexpr uint64_t kPcieBytes = 32ull << 20;
+      flyx_startup_point_result pm{};
+      if (req.api->startup_measure_pcie(/*direction=h2d*/ 0, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        out->pcie_h2d_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+      }
+      pm = {};
+      if (req.api->startup_measure_pcie(/*direction=d2h*/ 1, /*pinned=*/1, kPcieBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        out->pcie_d2h_bytes_per_ms = double(kPcieBytes) / pm.min_ms;
+      }
+
+      // probe_group = "gpu_hbm": measure real GPU HBM bandwidth via 64 MiB D2D copy (~2 ms, 2 * bytes read+write).
+      note_group("gpu_hbm");
+      constexpr uint64_t kHbmBytes = 64ull << 20;
+      pm = {};
+      if (req.api->startup_measure_pcie(/*direction=d2d*/ 2, /*pinned=*/1, kHbmBytes, 3, &pm) == 0 && pm.ok &&
+          pm.min_ms > 0.0) {
+        // Read + write = 2 * kHbmBytes traversed over HBM.
+        out->gpu_hbm_bytes_per_ms = std::clamp(2.0 * double(kHbmBytes) / pm.min_ms, 50.0e6, 8.0e9);
+      }
+    }
+    if (!(out->pcie_h2d_bytes_per_ms > 0.0) && req.api->link_rate) {
+      note_group("pcie_dma");
+      double lr = 0.0;
+      if (req.api->link_rate(&lr) == 0 && lr > 0.0) out->pcie_h2d_bytes_per_ms = lr;
+    }
+    if (!(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = 24.0e6;
+    if (!(out->pcie_d2h_bytes_per_ms > 0.0)) out->pcie_d2h_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.9;
+
+    // probe_group = "cpu_stage": measure 1-thread staging (scaled by 2/3 under concurrent DMA) and MT copy-back once.
+    note_group("cpu_stage");
+    const size_t mt_threads = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
+    const double solo_stage = measure_cpu_stage_rate(req.api, 1);
+    out->stage_bytes_per_ms = solo_stage * (2.0 / 3.0);
+    out->decode_copy_bytes_per_ms = measure_cpu_stage_rate(req.api, mt_threads);
+    if (!(out->stage_bytes_per_ms > 0.0)) out->stage_bytes_per_ms = out->pcie_h2d_bytes_per_ms * 0.5;
+    if (!(out->decode_copy_bytes_per_ms > 0.0)) out->decode_copy_bytes_per_ms = out->stage_bytes_per_ms;
+
+    if (!cache_path.empty() && solo_stage > 0.0 && out->gpu_hbm_bytes_per_ms > 0.0) {
+      save_static_hw_profile_v2(cache_path, {out->pcie_h2d_bytes_per_ms, out->pcie_d2h_bytes_per_ms,
+                                             out->gpu_hbm_bytes_per_ms, out->stage_bytes_per_ms,
+                                             out->decode_copy_bytes_per_ms});
+    }
+  }
+
+  // probe_group = "backend_plan_facts": pull mapped host_read, active-rounds CPU cold BW + FLOP/s, gather break-even,
+  // and shared DDR contention envelope from the backend in one single ABI query (0 duplicate micro-benches).
+  if (req.api->plan_facts && req.bmodel) {
+    note_group("backend_plan_facts");
+    flyx_plan_facts pf{};
+    if (req.api->plan_facts(req.bmodel, &pf) == 0) {
+      // Mapped zero-copy read rate: prefer actual measured in-place kernel rate, then link_mapped, then raw DMA link.
+      if (pf.link_mapped > 0.0) out->pcie_mapped_bytes_per_ms = pf.link_mapped / 1000.0;
+      if (pf.host_read_measured > 0.0) {
+        out->host_read_bytes_per_ms = pf.host_read_measured / 1000.0;
+        if (!(out->pcie_mapped_bytes_per_ms > 0.0)) out->pcie_mapped_bytes_per_ms = out->host_read_bytes_per_ms;
+      } else if (pf.link_mapped > 0.0) {
+        // When paged weights skipped legacy mapped_experts measurement, guard against conservative bulk link_mapped
+        // undercounting zero-copy MoE kernel reads (which reach ~0.95 * PCIe H2D on Gen4/Gen5 links).
+        const double link_floor = (pf.link > 0.0) ? (pf.link * 0.95 / 1000.0) : 0.0;
+        out->host_read_bytes_per_ms = std::max(pf.link_mapped / 1000.0, link_floor);
+      } else if (pf.link > 0.0) {
+        out->host_read_bytes_per_ms = pf.link / 1000.0;
+      }
+
+      // P2 fix: select hybrid_dot and cpu_cold_flops strictly for the model's active rounds mode (pf.rounds),
+      // never std::max across unrelated vec/q8 kernels!
+      const int rounds_idx = (pf.rounds >= 0 && pf.rounds < 3) ? pf.rounds : -1;
+      // Gate 4 (docs/design/numerics.md): backend sets pf.cpu_gpu_order=true only when every MoE layer's CPU
+      // split-plane kernel matches GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP), paired with exact SiTU/SwiGLU.
+      out->cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order && pf.exact_situ);
+      const double active_hyb_dot = (rounds_idx >= 0) ? pf.hybrid_dot[rounds_idx] : 0.0;
+      const double active_cpu_flops = (rounds_idx >= 0) ? pf.cpu_cold_flops[rounds_idx] : 0.0;
+      const double all_cpu_dot = std::max(pf.cpu_dot[0], pf.cpu_dot[1]);
+      if (active_hyb_dot > 0.0) {
+        out->cpu_cold_bytes_per_ms = active_hyb_dot / 1000.0;
+      } else if (all_cpu_dot > 0.0) {
+        const double thread_scale =
+            (pf.hybrid_threads > 0 && pf.cpu_threads > pf.hybrid_threads)
+                ? std::clamp(std::sqrt(double(pf.hybrid_threads) / double(pf.cpu_threads)), 0.5, 1.0)
+                : 1.0;
+        out->cpu_cold_bytes_per_ms = (all_cpu_dot / 1000.0) * thread_scale;
+      }
+      if (active_cpu_flops > 0.0) {
+        out->cpu_cold_flops_per_ms = active_cpu_flops / 1000.0;
+      }
+      if (pf.gather_overhead_ms > 0.0) out->gather_overhead_ms = pf.gather_overhead_ms;
+      if (pf.gather_save_per_cold_ms > 0.0) out->gather_save_per_cold_ms = pf.gather_save_per_cold_ms;
+      if (pf.n_ddr > 0) {
+        const int n = std::min<int>(pf.n_ddr, FLYX_MAX_DDR_POINTS);
+        out->ddr_contention_curve.reserve(size_t(n));
+        for (int i = 0; i < n; ++i) {
+          if (pf.ddr[i].gpu_read > 0.0 || pf.ddr[i].cpu_read > 0.0) {
+            out->ddr_contention_curve.push_back(
+                {pf.ddr[i].cpu_threads, pf.ddr[i].gpu_read / 1000.0, pf.ddr[i].cpu_read / 1000.0});
+          }
+        }
+      }
+      if (pf.link > 0.0 && !(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = pf.link / 1000.0;
+    }
+  }
+  if (!(out->host_read_bytes_per_ms > 0.0)) out->host_read_bytes_per_ms = out->pcie_h2d_bytes_per_ms;
+  if (!(out->pcie_mapped_bytes_per_ms > 0.0)) out->pcie_mapped_bytes_per_ms = out->host_read_bytes_per_ms;
+  if (!(out->cpu_cold_bytes_per_ms > 0.0)) out->cpu_cold_bytes_per_ms = out->decode_copy_bytes_per_ms * 0.65;
+  // Conservative arithmetic-intensity fallback for CPU FLOP/ms when backend did not supply multi-row FLOP probe.
+  if (!(out->cpu_cold_flops_per_ms > 0.0)) out->cpu_cold_flops_per_ms = out->cpu_cold_bytes_per_ms * 4.0;
+
+  // Derive exact model summary once via ExactStepWorkModel (zero duplicated geometry loops).
+  std::shared_ptr<plan::ExactStepWorkModel> owned_work;
+  const plan::ExactStepWorkModel* sw = req.step_work;
+  if (!sw && req.model) {
+    owned_work = plan::ExactStepWorkModel::from_model(*req.model);
+    sw = owned_work.get();
+  }
+  double active_dec_bytes = 0.0, flops_per_row = 0.0;
+  uint64_t total_weight_bytes = 0;
+  if (sw) sw->model_summary(&active_dec_bytes, &flops_per_row, &total_weight_bytes);
+
+  // If D2D HBM micro-bench was unavailable (e.g., synthetic mock backend), refine from all-resident decode timing
+  // before falling back to a safe floor.
+  const bool likely_all_resident =
+      have_dev && total_weight_bytes > 0 && double(total_weight_bytes) <= double(dev.mem_total) * 0.80;
+  if (!(out->gpu_hbm_bytes_per_ms > 0.0) && likely_all_resident && req.plain_round_ms > 0.5 && active_dec_bytes > 0.0) {
+    out->gpu_hbm_bytes_per_ms = std::clamp(active_dec_bytes / req.plain_round_ms, 50.0e6, 8.0e9);
+  }
+  if (!(out->gpu_hbm_bytes_per_ms > 0.0)) {
+    out->gpu_hbm_bytes_per_ms = have_dev ? 600.0e6 : 400.0e6;
+  }
+
+  // probe_group = "gpu_compute": anchor GPU FLOP/ms from measured prefill timing or measured HBM bandwidth.
+  note_group("gpu_compute");
+  if (req.measured_prefill_rows > 0 && req.measured_prefill_ms > 0.5 && flops_per_row > 0.0) {
+    const double total_flops = flops_per_row * double(req.measured_prefill_rows);
+    out->gpu_compute_flops_per_ms = std::clamp(total_flops / req.measured_prefill_ms, 1.0e9, 4.0e12);
+    out->gemm_anchors.push_back({req.measured_prefill_rows, out->gpu_compute_flops_per_ms});
+  } else {
+    double moe_dilution = 1.0;
+    if (req.model) {
+      const flyx_model_desc& md = req.model->desc();
+      for (int32_t i = 0; i < md.n_blocks; ++i) {
+        if (md.blocks[i].kind == FLYX_BLOCK_MOE && md.blocks[i].moe.n_experts > 1) {
+          const double d = double(md.blocks[i].moe.n_experts) / double(std::max(md.blocks[i].moe.top_k, 1));
+          moe_dilution = std::max(moe_dilution, d);
+        }
+      }
+    }
+    out->gpu_compute_flops_per_ms = out->gpu_hbm_bytes_per_ms * 200.0;
+    const double peak = out->gpu_compute_flops_per_ms;
+    auto push_anchor = [&](int r, double frac) {
+      const int clamped_r = std::clamp(r, 1, 32768);
+      if (!out->gemm_anchors.empty() && out->gemm_anchors.back().rows >= clamped_r) {
+        out->gemm_anchors.back().flops_per_ms = peak * frac;
+      } else {
+        out->gemm_anchors.push_back({clamped_r, peak * frac});
+      }
+    };
+    push_anchor(1, 0.08);
+    push_anchor(int(std::llround(16.0 * moe_dilution)), 0.35);
+    push_anchor(int(std::llround(64.0 * moe_dilution)), 0.65);
+    push_anchor(int(std::llround(256.0 * moe_dilution)), 0.86);
+    push_anchor(int(std::llround(512.0 * moe_dilution)), 0.96);
+    push_anchor(int(std::llround(1024.0 * moe_dilution)), 1.00);
+  }
+  out->gpu_attn_flops_per_ms = out->gpu_compute_flops_per_ms * 0.75;
+
+  // probe_group = "gpu_overhead": measure or anchor per-kernel launch floor & KV index scan floor.
+  note_group("gpu_overhead");
+  if (req.api->startup_measure_event_overhead) {
+    flyx_startup_point_result eo{};
+    if (req.api->startup_measure_event_overhead(5, &eo) == 0 && eo.ok && eo.min_ms > 0.0) {
+      out->gpu_launch_overhead_ms = std::clamp(eo.min_ms, 0.002, 0.05);
+    }
+  }
+  out->kv_index_scan_overhead_ms = std::max(0.05, out->gpu_launch_overhead_ms * 4.0);
+
+  out->version = 1;
+  out->version_anchor_h2d = out->pcie_h2d_bytes_per_ms;
+  out->version_anchor_d2h = out->pcie_d2h_bytes_per_ms;
+  out->version_anchor_stage = out->stage_bytes_per_ms;
+  out->version_anchor_hbm = out->gpu_hbm_bytes_per_ms;
+  out->version_anchor_compute = out->gpu_compute_flops_per_ms;
+
+  const double elapsed_ms = os::now_ms() - t_start;
+  log::info("flyx: hardware registry %.1f ms [%s] (PCIe H2D %.1f / D2H %.1f / mapped %.1f GB/s, "
+            "stage %.1f / mt %.1f GB/s, host_read %.1f / cpu_cold %.1f GB/s %.0f GFLOP/s, "
+            "HBM %.0f GB/s, compute %.1f TFLOP/s, ddr_pts=%zu)",
+            elapsed_ms, cache_hit ? "cached" : "probed", out->pcie_h2d_bytes_per_ms / 1e6,
+            out->pcie_d2h_bytes_per_ms / 1e6, out->pcie_mapped_bytes_per_ms / 1e6, out->stage_bytes_per_ms / 1e6,
+            out->decode_copy_bytes_per_ms / 1e6, out->host_read_bytes_per_ms / 1e6,
+            out->cpu_cold_bytes_per_ms / 1e6, out->cpu_cold_flops_per_ms / 1e6, out->gpu_hbm_bytes_per_ms / 1e6,
+            out->gpu_compute_flops_per_ms / 1e9, out->ddr_contention_curve.size());
+  return true;
+}
+
+}  // namespace flyx::exec

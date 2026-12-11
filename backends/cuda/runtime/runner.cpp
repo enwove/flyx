@@ -1903,7 +1903,7 @@ int flyx_seq::strata_phase(int rows) const {
   }
   if (has_paged_draft) {
     if (!any_active_paged_draft) return kStrataNone;
-    if (m->opt.kernels.strata_from > 0) {
+    if (m->opt.kernels.strata_from > 0 && page_layers.empty()) {
       if (position >= m->opt.kernels.strata_from) return kStrataAll;
       const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
       return last < m->opt.kernels.strata_from ? kStrataNone : kStrataBoth;
@@ -2016,6 +2016,7 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
   if (r->flat >= 0) r->key.second |= (r->flat + 1) << 10;
   if (s->m->offload && s->m->offload->hybrid()) {
     ensure_seq_hybrid_box(s->m, s);
+    r->ps.v.b.hybrid_box = s->own.hybrid_box;
   }
   if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
     // One revision read per row class so a round's graph key, wake and timing arm always agree:
@@ -2050,9 +2051,9 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
   RoundPass r{Pass{p, s, p->width + 1, true, false, certified(s, g), penalized(g)}, {}, 0};
   r.policy = policy;
   r.ps.relaxed = p->width > 0 && relaxed(g);
-  r.ps.v = rows_of(s);
   if (flat && p->adaptive()) at_checkpoint(&r, p);
   shape_round(&r, s, prefill_locked);
+  r.ps.v = rows_of(s);
   return r;
 }
 

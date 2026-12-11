@@ -417,7 +417,11 @@ class Generation {
   int64_t unified_decode_ctx_bucket_ = -1;
   int64_t unified_decode_bucket_pos_ = 0;
   bool unified_replan_due_ = false;
+  bool unified_heat_rebalance_pending_ = false;
+  int unified_next_heat_check_tok_ = 96;
+  int unified_last_rebalance_round_ = 0;
   bool unified_ensure_decode_home(std::string* err);
+  void unified_check_mid_decode_heat_rebalance();
   bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);

@@ -249,6 +249,55 @@ double measure_cpu_path(const uint8_t* plane, int threads, CpuIsa isa, bool fast
   return s > 0 ? double(rows * row) / s / 1e9 : 0;
 }
 
+// Fast (< 5 ms) multi-row L2-resident CPU compute ceiling probe in GFLOP/s for NVFP4 cold-expert kernels.
+// Keeps a small 64-row weight slice hot in L2 cache while sweeping 8 activation rows per weight row so the
+// measurement isolates pure SIMD dot compute throughput (not DDR5 bandwidth) for multi-row roofline pricing.
+double measure_exact_gflops(const uint8_t* plane, int threads, CpuIsa isa, int dtype) {
+  if (dtype != FLYX_DT_NVFP4 && dtype != FLYX_DT_GGML_NVFP4) return 0;
+  constexpr size_t kSliceRows = 64;
+  constexpr int kBatch = 8;
+  constexpr size_t kWorkItems = 4096;
+  const size_t p_row = kHidden / 2, s_row = kHidden / 16;
+  const uint8_t* payload = plane;
+  const uint8_t* scales = plane + kSliceRows * p_row;
+  std::vector<float> xs(size_t(kBatch) * kHidden, 1.f);
+  for (int b = 0; b < kBatch; ++b) {
+    for (size_t k = 0; k < kHidden; ++k) xs[size_t(b) * kHidden + k] = 0.5f + 0.05f * float((b + k) & 7u);
+  }
+  const size_t q8_stride = kHidden / 32;
+  std::vector<ColdQ8> xqs;
+  if (dtype == FLYX_DT_GGML_NVFP4) {
+    xqs.resize(size_t(kBatch) * q8_stride);
+    for (int b = 0; b < kBatch; ++b) {
+      prepare_cold_q8(xs.data() + size_t(b) * kHidden, xqs.data() + size_t(b) * q8_stride, kHidden, isa);
+    }
+  }
+  std::atomic<float> sink{0};
+  const double s = best_pass(threads, kWorkItems, [&](size_t first, size_t last) {
+    thread_local std::vector<uint8_t> tmp;
+    if (dtype == FLYX_DT_NVFP4 && tmp.size() < cold_split_scratch_bytes(kHidden))
+      tmp.resize(cold_split_scratch_bytes(kHidden));
+    float sum = 0.f;
+    for (size_t it = first; it < last; ++it) {
+      const size_t r = it & (kSliceRows - 1);
+      const uint8_t* pw = payload + r * p_row;
+      const uint8_t* sw = scales + r * s_row;
+      if (dtype == FLYX_DT_GGML_NVFP4) {
+        for (int b = 0; b < kBatch; ++b) {
+          sum += cold_split_q8_dot(FLYX_DT_GGML_NVFP4, pw, sw, xqs.data() + size_t(b) * q8_stride, kHidden, isa);
+        }
+      } else {
+        for (int b = 0; b < kBatch; ++b) {
+          sum += cold_split_f32_dot(dtype, pw, sw, xs.data() + size_t(b) * kHidden, kHidden, tmp.data(), isa);
+        }
+      }
+    }
+    sink.store(sum, std::memory_order_relaxed);
+  });
+  const double total_flops = 2.0 * double(kWorkItems) * double(kBatch) * double(kHidden);
+  return s > 0 ? total_flops / s / 1e9 : 0;
+}
+
 // Visit-level CPU path throughput (GB/s) at `round_rows` (1 or 4): measures either the GPU<->Host ticketed handoff
 // (including WDDM stream query flush) or the synchronous host-wait visit loop, activation quantization, and pool
 // dispatch (ColdPool or RowPool) for gate|up and down over fresh DRAM rows of `plane`.  `*cursor` advances
@@ -824,8 +873,8 @@ bool rates_complete_for(const PathRates& r, std::optional<bool> can_map, bool us
   const bool hybrid_expected = *can_map;
   // The removed GPU-order CPU rates (cpu_gpu*) stay 0 and are not required; both q8 and vec hybrid rates are measured
   // and required so auto prices either round mode consistently.
-  return r.link > 0 && r.cpu_ggml > 0 && r.exact_vec > 0 && r.exact_q8 > 0 &&
-         (!visit_expected || (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0)) &&
+  return r.link > 0 && r.cpu_ggml > 0 && r.exact_vec > 0 && r.exact_q8 > 0 && r.exact_vec_gflops > 0 &&
+         r.exact_q8_gflops > 0 && (!visit_expected || (r.cpu_ggml_r1 > 0 && r.cpu_ggml_r4 > 0)) &&
          (!hybrid_expected || (r.link_mapped > 0 && r.hybrid_link_vec > 0 && r.hybrid_exact_vec > 0 &&
                                r.hybrid_link_q8 > 0 && r.hybrid_exact_q8 > 0));
 }
@@ -870,6 +919,8 @@ PathRates measure_rates(const BackendOptions& o, bool* complete, std::optional<b
   safe_probe([&] {
     r.exact_vec = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
     r.exact_q8 = measure_exact(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
+    r.exact_vec_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_NVFP4);
+    r.exact_q8_gflops = measure_exact_gflops(plane.data(), r.hybrid_threads, hybrid_isa(o), FLYX_DT_GGML_NVFP4);
   });
   safe_probe([&] {
     size_t cursor = 0;
