@@ -2378,13 +2378,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
 
         struct StagedD2d {
           PoolD2dReloc item;
+          bool in_wave_bounce = false;
           std::vector<uint8_t> buf;
         };
         std::vector<StagedD2d> staged_d2d;
+        bool bounce_in_use = false;
         size_t wave_bounce_cap = 0;
         uint8_t* wave_bounce = nullptr;
         constexpr size_t kWaveBytes = size_t(32) << 20;
-        constexpr size_t kMinSelfOverlapChunk = size_t(256) << 10;
+        constexpr size_t kMinSelfOverlapChunk = size_t(64) << 10;
         bool h2d_d2d_pending = false;
 
         if (!d2d_reloc.empty()) {
@@ -2466,17 +2468,30 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             for (size_t i = 0; i < staged_d2d.size();) {
               if (!dst_blocked_fast(staged_d2d[i].item.new_off, staged_d2d[i].item.bytes)) {
                 const auto t_d0 = vmm::Clock::now();
-                if (!wave_bounce) {
-                  wave_bounce = transfer_engine_.acquire_d2h_cached_bounce(
-                      size_t(16) << 20, &wave_bounce_cap, dev_pool_.granule(),
-                      [this] { trim_host_pool_reclaiming(0); });
-                }
                 const auto& d = staged_d2d[i].item;
-                const bool synced = copy_h2d_host_aware(arena_base + d.new_off, staged_d2d[i].buf.data(),
-                                                        HostTier::pageable, d.bytes, h2d_stream_, wave_bounce,
-                                                        wave_bounce_cap);
-                if (!synced) CK(cudaStreamSynchronize(h2d_stream_));
-                h2d_d2d_pending = false;
+                if (staged_d2d[i].in_wave_bounce) {
+                  CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice,
+                                     h2d_stream_));
+                  h2d_d2d_pending = true;
+                  bounce_in_use = false;
+                } else {
+                  if (h2d_d2d_pending) {
+                    CK(cudaStreamSynchronize(h2d_stream_));
+                    h2d_d2d_pending = false;
+                  }
+                  if (!wave_bounce) {
+                    wave_bounce = transfer_engine_.acquire_d2h_cached_bounce(
+                        size_t(16) << 20, &wave_bounce_cap, dev_pool_.granule(),
+                        [this] { trim_host_pool_reclaiming(0); });
+                  }
+                  const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
+                  const size_t b_cap = wave_bounce_cap - b_off;
+                  const bool synced = copy_h2d_host_aware(arena_base + d.new_off, staged_d2d[i].buf.data(),
+                                                          HostTier::pageable, d.bytes, h2d_stream_,
+                                                          wave_bounce + b_off, b_cap);
+                  if (!synced) CK(cudaStreamSynchronize(h2d_stream_));
+                  h2d_d2d_pending = false;
+                }
                 last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
                 if (d.is_kv) table_.clear_host_valid(d.tid);
                 inplace_valid_pool_slots.push_back({d.tid, d.new_off, d.bytes});
@@ -2606,61 +2621,99 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             auto free_gaps = build_free_gaps();
             size_t batched_vram = 0;
             const auto t_d0 = vmm::Clock::now();
-            for (size_t i = 0; i < d2d_reloc.size() && batched_vram < 32u && !free_gaps.empty(); ++i) {
-              PoolD2dReloc& d = d2d_reloc[i];
-              if (d.scratch_used) continue;
-              // Prioritize items ready except for tiny self-overlap (no other item blocks d.new_off) so they drain
-              // immediately on the next Step 1 pass, freeing their scratch slots right away.
-              if (batched_vram > 0 && dst_blocked_fast(d.new_off, d.bytes, d.tid)) continue;
-              size_t pick_gap = free_gaps.size();
-              for (size_t gi = 0; gi < free_gaps.size(); ++gi) {
-                const size_t glo = free_gaps[gi].first;
-                const size_t ghi = free_gaps[gi].second;
-                if (ghi - glo < d.bytes) continue;
-                if (ranges_overlap(glo, d.bytes, d.old_off, d.bytes) ||
-                    ranges_overlap(glo, d.bytes, d.new_off, d.bytes)) {
-                  continue;
+            for (int pass = 0; pass < 2 && batched_vram < 32u && !free_gaps.empty(); ++pass) {
+              if (pass == 1 && batched_vram > 0) break;
+              for (size_t i = 0; i < d2d_reloc.size() && batched_vram < 32u && !free_gaps.empty(); ++i) {
+                PoolD2dReloc& d = d2d_reloc[i];
+                if (d.scratch_used) continue;
+                const bool blocked = dst_blocked_fast(d.new_off, d.bytes, d.tid);
+                if (pass == 0 && blocked) continue;
+                if (pass == 1 && batched_vram > 0) break;
+                size_t pick_gap = free_gaps.size();
+                for (size_t gi = 0; gi < free_gaps.size(); ++gi) {
+                  const size_t glo = free_gaps[gi].first;
+                  const size_t ghi = free_gaps[gi].second;
+                  if (ghi - glo < d.bytes) continue;
+                  if (ranges_overlap(glo, d.bytes, d.old_off, d.bytes) ||
+                      ranges_overlap(glo, d.bytes, d.new_off, d.bytes)) {
+                    continue;
+                  }
+                  pick_gap = gi;
+                  break;
                 }
-                pick_gap = gi;
-                break;
+                if (pick_gap == free_gaps.size()) continue;
+                const size_t scratch_off = free_gaps[pick_gap].first;
+                const size_t next_lo = (scratch_off + d.bytes + 255u) & ~size_t(255u);
+                if (next_lo < free_gaps[pick_gap].second) free_gaps[pick_gap].first = next_lo;
+                else free_gaps.erase(free_gaps.begin() + ptrdiff_t(pick_gap));
+                CK(cudaMemcpyAsync(arena_base + scratch_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
+                                   h2d_stream_));
+                h2d_d2d_pending = true;
+                inplace_scratch_ranges.push_back({scratch_off, scratch_off + d.bytes});
+                d.old_off = scratch_off;
+                d.scratch_used = true;
+                ++batched_vram;
               }
-              if (pick_gap == free_gaps.size()) continue;
-              const size_t scratch_off = free_gaps[pick_gap].first;
-              const size_t next_lo = (scratch_off + d.bytes + 255u) & ~size_t(255u);
-              if (next_lo < free_gaps[pick_gap].second) free_gaps[pick_gap].first = next_lo;
-              else free_gaps.erase(free_gaps.begin() + ptrdiff_t(pick_gap));
-              CK(cudaMemcpyAsync(arena_base + scratch_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
-                                 h2d_stream_));
-              h2d_d2d_pending = true;
-              inplace_scratch_ranges.push_back({scratch_off, scratch_off + d.bytes});
-              d.old_off = scratch_off;
-              d.scratch_used = true;
-              ++batched_vram;
             }
             if (batched_vram > 0) {
               last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
               continue;
             }
-            size_t pick = 0;
-            for (size_t i = 1; i < d2d_reloc.size(); ++i) {
-              if (d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
+            // Prefer an unblocked tiny-self-overlap item so it finishes in-place without stalling a chain; otherwise
+            // pick the smallest cycle-breaker.
+            size_t pick = d2d_reloc.size();
+            for (size_t i = 0; i < d2d_reloc.size(); ++i) {
+              if (!dst_blocked_fast(d2d_reloc[i].new_off, d2d_reloc[i].bytes, d2d_reloc[i].tid)) {
+                if (pick == d2d_reloc.size() || d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
+              }
+            }
+            const bool pick_unblocked = (pick < d2d_reloc.size());
+            if (!pick_unblocked) {
+              pick = 0;
+              for (size_t i = 1; i < d2d_reloc.size(); ++i) {
+                if (d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
+              }
             }
             PoolD2dReloc d = d2d_reloc[pick];
             d2d_reloc.erase(d2d_reloc.begin() + ptrdiff_t(pick));
             const auto t_h0 = vmm::Clock::now();
-            if (h2d_d2d_pending) {
-              CK(cudaStreamSynchronize(h2d_stream_));
-              h2d_d2d_pending = false;
-            }
             if (!wave_bounce) {
               wave_bounce = transfer_engine_.acquire_d2h_cached_bounce(
                   size_t(16) << 20, &wave_bounce_cap, dev_pool_.granule(), [this] { trim_host_pool_reclaiming(0); });
             }
+            if (pick_unblocked && !bounce_in_use && d.bytes <= wave_bounce_cap) {
+              // Fast async pinned self-overlap bounce on FIFO h2d_stream_: zero heap alloc, zero sync, immediately done.
+              CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, h2d_stream_));
+              CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice, h2d_stream_));
+              h2d_d2d_pending = true;
+              if (d.is_kv) table_.clear_host_valid(d.tid);
+              inplace_valid_pool_slots.push_back({d.tid, d.new_off, d.bytes});
+              last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
+              continue;
+            }
+            if (!bounce_in_use && d.bytes <= (wave_bounce_cap / 2u)) {
+              // Fast async pinned cycle-breaker in lower half of wave_bounce; upper half stays free for pageable bounce.
+              CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, h2d_stream_));
+              h2d_d2d_pending = true;
+              bounce_in_use = true;
+              StagedD2d stg;
+              stg.item = d;
+              stg.in_wave_bounce = true;
+              last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
+              staged_d2d.push_back(std::move(stg));
+              continue;
+            }
+            if (h2d_d2d_pending) {
+              CK(cudaStreamSynchronize(h2d_stream_));
+              h2d_d2d_pending = false;
+            }
+            const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
+            const size_t b_cap = wave_bounce_cap - b_off;
             StagedD2d stg;
             stg.item = d;
             stg.buf.resize(d.bytes);
             const bool synced = copy_d2h_host_aware(stg.buf.data(), HostTier::pageable, arena_base + d.old_off,
-                                                    d.bytes, d2h_stream_, wave_bounce, wave_bounce_cap);
+                                                    d.bytes, d2h_stream_, wave_bounce + b_off, b_cap);
             if (!synced) CK(cudaStreamSynchronize(d2h_stream_));
             last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
             staged_d2d.push_back(std::move(stg));
