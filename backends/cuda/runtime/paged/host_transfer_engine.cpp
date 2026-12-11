@@ -446,21 +446,27 @@ uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t
       d2h_cached_bounce_bytes_ = 0;
       account_pinned(-int64_t(old));
     }
-    if (on_oom_trim) on_oom_trim();
     size_t try_bytes = target;
-    cudaError_t err = cudaErrorMemoryAllocation;
-    while (try_bytes >= g) {
-      err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
-      if (err == cudaSuccess) {
-        d2h_cached_bounce_bytes_ = try_bytes;
-        account_pinned(int64_t(try_bytes));
-        break;
-      }
+    cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
+    if (err == cudaSuccess) {
+      d2h_cached_bounce_bytes_ = try_bytes;
+      account_pinned(int64_t(try_bytes));
+    } else {
       d2h_cached_bounce_ = nullptr;
-      if (try_bytes == g) break;
-      try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
+      if (on_oom_trim) on_oom_trim();
+      while (try_bytes >= g) {
+        err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
+        if (err == cudaSuccess) {
+          d2h_cached_bounce_bytes_ = try_bytes;
+          account_pinned(int64_t(try_bytes));
+          break;
+        }
+        d2h_cached_bounce_ = nullptr;
+        if (try_bytes == g) break;
+        try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
+      }
+      CK(err);
     }
-    CK(err);
   }
   if (out_bytes) *out_bytes = d2h_cached_bounce_bytes_;
   return d2h_cached_bounce_;
