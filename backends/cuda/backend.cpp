@@ -2508,6 +2508,23 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   return -1;
 }
 
+int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
+  if (!m || !out) return -1;
+  *out = {};
+  if (!m->paged) return 0;
+  const auto& st = m->paged->executor().stats();
+  out->valid = (st.steps_executed > 0) ? 1 : 0;
+  out->steps_executed = int32_t(st.steps_executed);
+  out->h2d_bytes = st.h2d_bytes;
+  out->d2h_bytes = st.d2h_bytes;
+  out->stage_bytes = st.stage_bytes;
+  out->h2d_ms = st.h2d_ms;
+  out->d2h_ms = st.d2h_ms;
+  out->stage_ms = st.stage_ms;
+  out->compute_ms = st.compute_ms;
+  return 0;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -2544,6 +2561,7 @@ const flyx_backend_api kApi = {
     set_resource_plan,
     legacy_migratable_host_bytes,
     prefill_carried_workspace,
+    last_pass_telemetry,
 };
 
 }  // namespace flyx::cuda

@@ -118,7 +118,10 @@ extern "C" {
 /* ABI 110: unified 3-tier single-copy host tier & ownership policy: replaces flyx_res_object::host_pageable with
  * explicit flyx_res_host_tier (unspecified=-1, none=0, pinned=1, pageable=2) and release_source_on_move (1=single_copy,
  * 0=keep_host), and adds flyx_resource_plan::host_pageable_peak_bytes. */
-#define FLYX_BACKEND_ABI_VERSION 110u
+/* ABI 111: single-source hardware metrics & separated pass telemetry: startup_measure_pcie direction=2 (device-to-device
+ * HBM bandwidth), flyx_plan_facts::{link_mapped, cpu_cold_flops, host_read_measured, gather_overhead_ms,
+ * gather_save_per_cold_ms}, and flyx_backend_api::last_pass_telemetry. */
+#define FLYX_BACKEND_ABI_VERSION 111u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1397,6 +1400,12 @@ typedef struct {
   /* ABI 68: the hybrid's mode now (flyx_cold_plan::hybrid_mode's numbering; 0 where the path is not the hybrid), for
    * rounds of fewer rows than a wide round and for wide ones (the online take may choose it per row class). */
   int32_t hybrid_mode, hybrid_mode_wide;
+  /* ABI 111: measured mapped-host read rate, multi-row CPU cold FLOP/s ceiling, and gather break-even telemetry. */
+  double link_mapped;             /* solo GPU kernel mapped-host read rate (bytes/s, 0 if unmeasured) */
+  double cpu_cold_flops[3];       /* CPU multi-row cold-expert compute ceiling (FLOP/s) per rounds kernel */
+  double host_read_measured;      /* measured in-place kernel host-read rate (bytes/s, 0 if unmeasured) */
+  double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
+  double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
 } flyx_plan_facts;
 
 /* ABI 68: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
@@ -2252,6 +2261,19 @@ typedef struct {
   uint64_t host_pageable_peak_bytes;  /* ABI 110: walk's simultaneous pageable host pool peak (weights + pageable KV) */
 } flyx_resource_plan;
 
+/* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
+typedef struct {
+  int32_t valid;
+  int32_t steps_executed;
+  uint64_t h2d_bytes;
+  uint64_t d2h_bytes;
+  uint64_t stage_bytes;
+  double h2d_ms;
+  double d2h_ms;
+  double stage_ms;
+  double compute_ms;
+} flyx_pass_telemetry;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2600,7 +2622,7 @@ typedef struct flyx_backend_api {
    * changes zero serving paths. */
   int (*startup_query_switches)(flyx_bmodel* m, flyx_startup_switch_info* out);
   int (*startup_measure_event_overhead)(int32_t repeats, flyx_startup_point_result* out);
-  int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h*/, int32_t pinned /*1=pinned, 0=pageable*/,
+  int (*startup_measure_pcie)(int32_t direction /*0=h2d, 1=d2h, 2=d2d HBM*/, int32_t pinned /*1=pinned, 0=pageable*/,
                               uint64_t bytes, int32_t repeats, flyx_startup_point_result* out);
   int (*startup_measure_stages)(flyx_bmodel* m, const flyx_startup_stage_req* req, flyx_startup_stages_result* out);
   int (*startup_measure_cpu_moe)(flyx_bmodel* m, int32_t block_index, int32_t rows, int32_t cpu_threads,
@@ -2647,6 +2669,8 @@ typedef struct flyx_backend_api {
   /* ABI 106: optional. Quote carried-only prefill workspace assuming per-step workspace lives in the streaming arena. */
   int (*prefill_carried_workspace)(flyx_bmodel* m, const flyx_program* program, uint64_t* device_bytes,
                                    uint64_t* carried_bytes_per_row);
+  /* ABI 111: optional. Return separated compute / H2D / D2H / stage telemetry from the last paged pass. */
+  int (*last_pass_telemetry)(flyx_bmodel* m, flyx_pass_telemetry* out);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

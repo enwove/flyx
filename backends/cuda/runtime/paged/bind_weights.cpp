@@ -726,20 +726,15 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
   }
-  void* share_raw = nullptr;
-  CK(cudaHostAlloc(&share_raw, size_t(kHybridSlots), cudaHostAllocMapped));
-  std::memset(share_raw, 128, size_t(kHybridSlots));
-  void* share_dev = nullptr;
-  CK(cudaHostGetDevicePointer(&share_dev, share_raw, 0));
-  st.owned_hybrid_share = static_cast<uint8_t*>(share_raw);
+  // Deterministic paged CPU cold-expert execution: never run timing-dependent HybridPool::tune() (which varies
+  // CPU/GPU split by wall-clock race and violates Gate 4 determinism across runs and batch widths). Pass share=nullptr
+  // so k_hybrid_publish takes 100% of cpu_ok experts deterministically up to kHybridMaxJobs.
+  st.owned_hybrid_share = nullptr;
   st.owned_hybrid_down = any_down;
   st.owned_hybrid_K = max_K;
   st.owned_hybrid_N = max_N;
   st.hybrid_pool = st.owned_hybrid_pool.get();
   if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
-  st.owned_hybrid_pool->tune(static_cast<volatile uint8_t*>(share_dev), /*start=*/128, /*ceiling=*/255,
-                             /*per_token=*/false, /*spin_first=*/false, /*whole_pair=*/false,
-                             /*both_modes=*/any_down);
   m->offload->set_paged_hybrid(st.owned_hybrid_pool.get(), any_down, max_K, max_N);
 
   const HybridTake full_take = hybrid_share_take(1000);
@@ -752,7 +747,7 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
       moe.paged_hybrid_take[0] = full_take;
       moe.paged_hybrid_take[1] = full_take;
       moe.paged_hybrid_pays = nullptr;
-      moe.paged_hybrid_share = static_cast<const volatile uint8_t*>(share_dev);
+      moe.paged_hybrid_share = nullptr;
       moe.paged_hybrid_index = int(li);
     }
   }
@@ -2660,6 +2655,17 @@ void bind_paged_weights(flyx_bmodel* m) {
 
 bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
+}
+
+bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
+                             double* multi_save_ms) {
+  if (!m || !m->paged_weights || !m->paged_weights->paged_gather_measured) return false;
+  const auto& st = *m->paged_weights;
+  if (r1_ovh_ms) *r1_ovh_ms = st.r1_gather_overhead;
+  if (r1_save_ms) *r1_save_ms = st.r1_gather_save_per_cold;
+  if (multi_ovh_ms) *multi_ovh_ms = st.multi_gather_overhead;
+  if (multi_save_ms) *multi_save_ms = st.multi_gather_save_per_cold;
+  return true;
 }
 
 template <class LayerRingFn, class ExpertsFn>

@@ -65,6 +65,7 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work) {
   preq.expert_heat = ctx_.expert_heat;
   preq.work = work;
   preq.build_manifest = build_manifest;
+  preq.estimate_step_work = ctx_.estimate_step_work;
   preq.budget_for_shape = ctx_.budget_for_shape;
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
   preq.model_name = ctx_.model_name;

@@ -13,6 +13,7 @@
 
 #include "core/interfaces/model.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/step_work.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::exec {
@@ -21,6 +22,7 @@ struct ProbeLiteInputs {
   const flyx_backend_api* api = nullptr;
   flyx_bmodel* bmodel = nullptr;
   const interfaces::Model* model = nullptr;
+  const plan::ExactStepWorkModel* step_work = nullptr;
   std::optional<plan::VmmCostModel> vmm_cost;
   // Already-measured plain decode round time (ms) from load round calibration (0 if unavailable).
   double plain_round_ms = 0.0;

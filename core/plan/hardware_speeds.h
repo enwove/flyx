@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/residency_solver.h"
@@ -39,6 +40,12 @@ struct StepWorkEstimate {
   double cold_weight_bytes = 0.0;   // host_compute CPU cold expert weight bytes read (optional)
   double row_handoff_bytes = 0.0;   // GPU<->CPU activation handoff bytes when cold_weight_bytes > 0
   int launch_count = 1;             // approximate kernel launches inside the step
+  // Exact MoE per-step geometry (0 when non-MoE) so cold-expert roofline splits hot/cold FLOPs & handoff cleanly.
+  double moe_flops_per_route = 0.0;   // 6 * hidden * moe_inter
+  double moe_expert_bytes_one = 0.0;  // single expert weight bytes (gate|up + down)
+  int moe_hidden = 0;
+  int moe_top_k = 0;
+  int moe_n_experts = 0;
 };
 
 // Plain-data execution telemetry emitted asynchronously by the executor after a pass or sampled decode round.
@@ -67,13 +74,19 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   double stage_bytes_per_ms = 0.0;          // CPU pageable -> pinned staging rate (single/pipeline copy thread)
   double decode_copy_bytes_per_ms = 0.0;    // CPU multi-thread pageable -> pinned copy-back rate
   double host_read_bytes_per_ms = 0.0;      // GPU direct in-place read of pinned host memory (host_read)
-  double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert dot throughput in weight bytes/ms (host_compute)
+  double pcie_mapped_bytes_per_ms = 0.0;    // GPU zero-copy kernel mapped-host read rate (link_mapped / host_read_measured)
+  double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert R=1 effective bandwidth for active rounds mode (bytes/ms)
+  double cpu_cold_flops_per_ms = 0.0;       // CPU cold-expert multi-row compute ceiling for active rounds mode (FLOP/ms)
+  double gather_overhead_ms = 0.0;          // Measured side-stream cold-expert gather fixed overhead (ms)
+  double gather_save_per_cold_ms = 0.0;     // Measured side-stream gather saving per cold expert (ms)
+  std::vector<interfaces::DdrContentionPoint> ddr_contention_curve;  // Shared host DDR contention envelope
 
   // Measured device compute & HBM rates.
   double gpu_hbm_bytes_per_ms = 0.0;        // effective device memory bandwidth (bytes/ms)
   double gpu_compute_flops_per_ms = 0.0;    // peak/large-row effective GEMM FLOPs/ms
   double gpu_attn_flops_per_ms = 0.0;       // effective attention FLOPs/ms (0 = reuse gpu_compute_flops_per_ms)
   double gpu_launch_overhead_ms = 0.015;    // fixed per-step kernel launch floor (ms)
+  double strata_scan_overhead_ms = 0.05;    // Strata 2-bit indexer fixed scan+select overhead per global visit (ms)
   std::vector<ComputeAnchor> gemm_anchors;  // sorted ascending by rows; piecewise log-linear effective FLOP/s
 
   // Optional measured per-granule VMM costs (cuMemMap / cuMemUnmap / cuMemSetAccess).
@@ -81,6 +94,10 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
 
   // True when the device is a CPU-only reference backend (cpu_ref).
   bool is_cpu_backend = false;
+  // Gate 4 contract: true iff the active CPU cold-expert kernel produces bit-identical results to the GPU kernel
+  // (e.g., NVFP4 vec rounds or cpu_ref; false on NVFP4 q8 rounds where CPU uses ggml AVX sum order vs GPU dp4a warp
+  // order, per docs/design/numerics.md). Auto host_compute selection requires this to hold so Plain == Speculative.
+  bool cpu_cold_bit_exact_with_gpu = true;
 
   // Monotonic revision bumped when probe_lite seeds rates or online feedback drifts a rate by >= 15%.
   uint64_t version = 1;
@@ -97,6 +114,9 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   bool valid() const {
     return pcie_h2d_bytes_per_ms > 0.0 && gpu_hbm_bytes_per_ms > 0.0 && gpu_compute_flops_per_ms > 0.0;
   }
+
+  // Single-source lookup by declarative MetricId (returns 0.0 for non-scalar or unmeasured metrics).
+  double query_metric(interfaces::MetricId id) const;
 
   // Effective GPU FLOP/ms at `rows` interpolated across measured gemm_anchors (monotonic in rows).
   double effective_flops_per_ms(int rows) const;

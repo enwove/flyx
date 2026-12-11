@@ -50,6 +50,8 @@ struct PathRates {
   double hybrid_link = 0, hybrid_exact = 0;
   double hybrid_link_vec = 0, hybrid_exact_vec = 0;
   double hybrid_link_q8 = 0, hybrid_exact_q8 = 0;
+  // Multi-row (L2-resident weight slice) CPU cold-expert compute ceiling in GFLOP/s for vec and q8 rounds.
+  double exact_vec_gflops = 0, exact_q8_gflops = 0;
   int cpu_threads = 0, hybrid_threads = 0;
 };
 

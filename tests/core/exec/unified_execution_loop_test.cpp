@@ -5,16 +5,22 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 #include "core/exec/execution_loop.h"
+#include "core/exec/hardware_probe_registry.h"
 #include "core/exec/plan_allocator.h"
+#include "core/interfaces/hardware_metrics.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/step_work.h"
 #include "core/plan/unified_planner.h"
 
 namespace {
@@ -1226,6 +1232,342 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   CHECK(pg_cold_experts > 0);
 }
 
+struct MockProbeBackendState {
+  int pcie_calls[3] = {};
+  int host_alloc_calls = 0;
+  int host_free_calls = 0;
+  int plan_facts_calls = 0;
+  int event_ovh_calls = 0;
+};
+
+MockProbeBackendState* g_mock_probe = nullptr;
+
+int mock_probe_dev(flyx_device_info* out) {
+  std::memset(out, 0, sizeof(*out));
+  std::snprintf(out->name, sizeof(out->name), "MockGPU-RTX5070Ti");
+  out->sm_major = 12;
+  out->sm_minor = 0;
+  out->sm_count = 70;
+  out->mem_total = 16ull << 30;
+  out->mem_free = 15ull << 30;
+  return 0;
+}
+
+int mock_startup_pcie(int direction, int /*pinned*/, uint64_t /*bytes*/, int /*reps*/,
+                      flyx_startup_point_result* out) {
+  if (!g_mock_probe || direction < 0 || direction > 2 || !out) return -1;
+  g_mock_probe->pcie_calls[direction]++;
+  *out = {};
+  out->ok = 1;
+  if (direction == 0) out->min_ms = 0.64;       // 32 MiB / 0.64 ms = 52.4288 GB/s
+  else if (direction == 1) out->min_ms = 0.70;  // 32 MiB / 0.70 ms = 47.9349 GB/s
+  else out->min_ms = 0.16;                      // 2 * 64 MiB / 0.16 ms = 838.8608 GB/s
+  out->max_ms = out->min_ms;
+  out->sample_count = 3;
+  return 0;
+}
+
+void* mock_host_alloc(size_t bytes) {
+  if (g_mock_probe) g_mock_probe->host_alloc_calls++;
+  return std::malloc(bytes);
+}
+
+void mock_host_free(void* p) {
+  if (g_mock_probe) g_mock_probe->host_free_calls++;
+  std::free(p);
+}
+
+int mock_plan_facts(flyx_bmodel* /*m*/, flyx_plan_facts* out) {
+  if (!g_mock_probe || !out) return -1;
+  g_mock_probe->plan_facts_calls++;
+  *out = {};
+  out->link = 52.0e9;
+  out->link_mapped = 53.0e9;
+  out->host_read_measured = 51.0e9;
+  out->rounds = 1;                // Active rounds mode = 1 (q8), NOT 0 (vec)!
+  out->hybrid_dot[0] = 90.0e9;    // Unrelated vec kernel — MUST NOT be picked via std::max!
+  out->hybrid_dot[1] = 28.0e9;    // Active q8 kernel — MUST be picked!
+  out->cpu_cold_flops[0] = 500.0e9;
+  out->cpu_cold_flops[1] = 140.0e9;
+  out->gather_overhead_ms = 0.057;
+  out->gather_save_per_cold_ms = 0.012;
+  out->n_ddr = 2;
+  out->ddr[0] = {0, 0, 53.0e9, 0.0};
+  out->ddr[1] = {8, 0, 42.0e9, 30.0e9};
+  return 0;
+}
+
+int mock_event_overhead(int /*reps*/, flyx_startup_point_result* out) {
+  if (!g_mock_probe || !out) return -1;
+  g_mock_probe->event_ovh_calls++;
+  *out = {};
+  out->ok = 1;
+  out->min_ms = 0.008;
+  out->max_ms = 0.008;
+  out->sample_count = 5;
+  return 0;
+}
+
+void test_p1_hardware_metric_registry_and_single_probe_audit() {
+  // 1. Registry completeness & zero-orphan audit: every MetricId appears at its enum index with non-empty metadata.
+  CHECK(kHardwareMetricCount == size_t(MetricId::kCount));
+  for (size_t i = 0; i < kHardwareMetricCount; ++i) {
+    const MetricSpec& s = kHardwareMetricSpecs[i];
+    CHECK(size_t(s.id) == i);
+    CHECK(s.name != nullptr && s.name[0] != '\0');
+    CHECK(s.unit != nullptr && s.unit[0] != '\0');
+    CHECK(s.probe_group != nullptr && s.probe_group[0] != '\0');
+    CHECK(s.consumers != kConsumerNone);
+  }
+
+  // 2. Single-probe execution + active-rounds selection (P2) + real D2D HBM measurement (P3) + v2 disk cache.
+  MockProbeBackendState st{};
+  g_mock_probe = &st;
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = sizeof(api);
+  api.name = "mock_cuda";
+  api.probe = mock_probe_dev;
+  api.host_alloc = mock_host_alloc;
+  api.host_free = mock_host_free;
+  api.plan_facts = mock_plan_facts;
+  api.startup_measure_pcie = mock_startup_pcie;
+  api.startup_measure_event_overhead = mock_event_overhead;
+
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() / "flyx_p1_hw_registry_test_cache";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+
+  HardwareProbeRegistry reg;
+  HardwareProbeRequest req{};
+  req.api = &api;
+  req.bmodel = reinterpret_cast<flyx_bmodel*>(uintptr_t(0x1));  // non-null sentinel for mock_plan_facts
+  req.cache_dir = tmp_dir.string();
+
+  HardwareSpeeds sp1{};
+  HardwareProbeAudit audit1{};
+  CHECK(reg.populate(req, &sp1, &audit1));
+  CHECK(!audit1.cache_hit);
+  CHECK(st.pcie_calls[0] == 1);
+  CHECK(st.pcie_calls[1] == 1);
+  CHECK(st.pcie_calls[2] == 1);
+  CHECK(st.host_alloc_calls == 2);  // 1T stage + MT copy-back, each once
+  CHECK(st.host_free_calls == 2);
+  CHECK(st.plan_facts_calls == 1);
+  CHECK(st.event_ovh_calls == 1);
+
+  // P3: real D2D HBM rate = 2 * 64 MiB / 0.16 ms = 838.8608e6 B/ms (NOT hardcoded 600e6!).
+  const double expected_hbm = 2.0 * double(64ull << 20) / 0.16;
+  CHECK(std::fabs(sp1.gpu_hbm_bytes_per_ms - expected_hbm) < 1.0);
+  // P2: active rounds=1 selected (28 GB/s, 140 GFLOP/s), NOT std::max across rounds=0 (90 GB/s, 500 GFLOP/s)!
+  CHECK(std::fabs(sp1.cpu_cold_bytes_per_ms - 28.0e6) < 1.0);
+  CHECK(std::fabs(sp1.cpu_cold_flops_per_ms - 140.0e6) < 1.0);
+  CHECK(!sp1.cpu_cold_bit_exact_with_gpu);  // rounds=1 (q8): ggml AVX CPU != GPU dp4a warp order (Gate 4)
+  CHECK(std::fabs(sp1.pcie_mapped_bytes_per_ms - 53.0e6) < 1.0);
+  CHECK(std::fabs(sp1.host_read_bytes_per_ms - 51.0e6) < 1.0);
+  CHECK(std::fabs(sp1.gather_overhead_ms - 0.057) < 1e-6);
+  CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
+  CHECK(sp1.ddr_contention_curve.size() == 2);
+  CHECK(std::fabs(sp1.gpu_launch_overhead_ms - 0.008) < 1e-6);
+  CHECK(sp1.strata_scan_overhead_ms >= 0.05);
+
+  // Verify query_metric(MetricId) covers every scalar metric consistently.
+  CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdBwBpms) - 28.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kCpuColdFlopsPms) - 140.0e6) < 1.0);
+  CHECK(std::fabs(sp1.query_metric(MetricId::kPcieMappedReadBpms) - 53.0e6) < 1.0);
+  CHECK(sp1.query_metric(MetricId::kDdrContentionCurve) == 2.0);
+
+  // 3. Second populate must hit hw_profile_v2 disk cache with ZERO extra PCIe/HBM/CPU staging micro-benches!
+  HardwareSpeeds sp2{};
+  HardwareProbeAudit audit2{};
+  CHECK(reg.populate(req, &sp2, &audit2));
+  CHECK(audit2.cache_hit);
+  CHECK(st.pcie_calls[0] == 1);
+  CHECK(st.pcie_calls[1] == 1);
+  CHECK(st.pcie_calls[2] == 1);
+  CHECK(st.host_alloc_calls == 2);
+  CHECK(std::fabs(sp2.gpu_hbm_bytes_per_ms - sp1.gpu_hbm_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.pcie_h2d_bytes_per_ms - sp1.pcie_h2d_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.stage_bytes_per_ms - sp1.stage_bytes_per_ms) < 1.0);
+  CHECK(std::fabs(sp2.decode_copy_bytes_per_ms - sp1.decode_copy_bytes_per_ms) < 1.0);
+
+  g_mock_probe = nullptr;
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
+  // Construct two identical-shape 2-layer GQA 8:1 + MoE descriptors: BF16 vs NVFP4.
+  // Layer 0: sliding_window = 2048; Layer 1: full attention (window = 0).
+  auto build_work_model = [](double elem_bytes, int n_experts, int top_k, bool kv_fp8) {
+    constexpr int H = 4096;
+    constexpr int n_heads = 32;
+    constexpr int n_kv = 4;  // GQA 8:1
+    constexpr int head_dim = 128;
+    constexpr int moe_inter = 1536;
+    constexpr int vocab = 65536;
+
+    std::vector<flyx_tensor_view> tensors(12);
+    std::vector<flyx_weight> weights(12);
+    auto set_w = [&](int idx, uint64_t elems) {
+      tensors[size_t(idx)] = {};
+      tensors[size_t(idx)].nbytes = uint64_t(std::llround(double(elems) * elem_bytes));
+      weights[size_t(idx)] = {};
+      weights[size_t(idx)].t = &tensors[size_t(idx)];
+    };
+    set_w(0, uint64_t(vocab) * H);                                       // embed
+    set_w(1, uint64_t(H) * (n_heads * head_dim));                        // q
+    set_w(2, uint64_t(H) * (n_kv * head_dim));                           // k
+    set_w(3, uint64_t(H) * (n_kv * head_dim));                           // v
+    set_w(4, uint64_t(n_heads * head_dim) * H);                          // o
+    set_w(5, uint64_t(n_experts) * 2 * moe_inter * H);                   // moe gate_up
+    set_w(6, uint64_t(n_experts) * H * moe_inter);                       // moe down
+    set_w(7, uint64_t(H) * n_experts);                                   // router
+    set_w(8, uint64_t(vocab) * H);                                       // head
+
+    std::vector<flyx_block> blocks(6);
+    // 0: embed
+    blocks[0] = {};
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed.table = 0;
+    blocks[0].embed.hidden = H;
+    blocks[0].embed.vocab = vocab;
+    blocks[0].embed.norm.w = -1;
+    // 1: layer 0 attn (window = 2048)
+    blocks[1] = {};
+    blocks[1].kind = FLYX_BLOCK_ATTN;
+    blocks[1].attn.hidden = H;
+    blocks[1].attn.n_heads = n_heads;
+    blocks[1].attn.n_kv = n_kv;
+    blocks[1].attn.head_dim = head_dim;
+    blocks[1].attn.window = 2048;
+    blocks[1].attn.q = 1;
+    blocks[1].attn.k = 2;
+    blocks[1].attn.v = 3;
+    blocks[1].attn.o = 4;
+    blocks[1].attn.norm.w = blocks[1].attn.q_norm.w = blocks[1].attn.k_norm.w = blocks[1].attn.post_norm.w = -1;
+    // 2: layer 0 moe
+    blocks[2] = {};
+    blocks[2].kind = FLYX_BLOCK_MOE;
+    blocks[2].moe.hidden = H;
+    blocks[2].moe.inter = moe_inter;
+    blocks[2].moe.n_experts = n_experts;
+    blocks[2].moe.top_k = top_k;
+    blocks[2].moe.gate_up = 5;
+    blocks[2].moe.gate = blocks[2].moe.up = -1;
+    blocks[2].moe.down = 6;
+    blocks[2].moe.router = 7;
+    blocks[2].moe.norm.w = -1;
+    // 3: layer 1 attn (full window = 0)
+    blocks[3] = blocks[1];
+    blocks[3].attn.window = 0;
+    // 4: layer 1 moe
+    blocks[4] = blocks[2];
+    // 5: head
+    blocks[5] = {};
+    blocks[5].kind = FLYX_BLOCK_HEAD;
+    blocks[5].head.w = 8;
+    blocks[5].head.hidden = H;
+    blocks[5].head.vocab = vocab;
+    blocks[5].head.vocab_out = vocab;
+    blocks[5].head.norm.w = -1;
+
+    flyx_model_desc d{};
+    d.hidden = H;
+    d.vocab = vocab;
+    d.weights = weights.data();
+    d.n_weights = int32_t(weights.size());
+    d.blocks = blocks.data();
+    d.n_blocks = int32_t(blocks.size());
+
+    std::vector<flyx_node> prog;
+    for (int i = 0; i < 6; ++i) {
+      flyx_node n{};
+      n.kind = FLYX_NODE_RUN;
+      n.block = i;
+      prog.push_back(n);
+    }
+    return ExactStepWorkModel::from_desc(d, prog, kv_fp8);
+  };
+
+  auto m_bf16 = build_work_model(2.0, 128, 8, /*kv_fp8=*/false);
+  auto m_nvfp4 = build_work_model(0.5625, 128, 8, /*kv_fp8=*/false);
+  auto m_nvfp4_fp8kv = build_work_model(0.5625, 128, 8, /*kv_fp8=*/true);
+  auto m_e8_k2 = build_work_model(0.5625, 8, 2, /*kv_fp8=*/true);
+  auto m_e256_k8 = build_work_model(0.5625, 256, 8, /*kv_fp8=*/true);
+
+  // Minimal 4-step manifest (embed, visit 0, visit 1, head) with zero object bytes so ExactStepWorkModel's
+  // exact descriptor geometry drives all weight/KV/FLOP numbers directly.
+  ResourceManifest man;
+  {
+    ResourceStep s0;
+    s0.kind = StepKind::embed;
+    s0.rows = 1;
+    man.steps.push_back(s0);
+    ResourceStep s1;
+    s1.kind = StepKind::layer;
+    s1.visit = 0;
+    s1.physical_layer = 0;
+    s1.rows = 1;
+    man.steps.push_back(s1);
+    ResourceStep s2;
+    s2.kind = StepKind::layer;
+    s2.visit = 1;
+    s2.physical_layer = 1;
+    s2.rows = 1;
+    man.steps.push_back(s2);
+    ResourceStep s3;
+    s3.kind = StepKind::head;
+    s3.rows = 1;
+    man.steps.push_back(s3);
+  }
+
+  // 1. BF16 vs NVFP4: identical FLOPs, exact quantization weight ratio (~3.5556x).
+  const StepWorkEstimate w_bf16 = m_bf16->estimate_step(man, 1, /*rows=*/8, /*ctx_pos=*/16384);
+  const StepWorkEstimate w_nvfp4 = m_nvfp4->estimate_step(man, 1, /*rows=*/8, /*ctx_pos=*/16384);
+  CHECK(std::fabs(w_bf16.compute_flops - w_nvfp4.compute_flops) < 1e-3);
+  CHECK(std::fabs(w_bf16.attn_flops - w_nvfp4.attn_flops) < 1e-3);
+  const double w_ratio = w_bf16.weight_read_bytes / w_nvfp4.weight_read_bytes;
+  CHECK(std::fabs(w_ratio - (2.0 / 0.5625)) < 1e-3);
+
+  // 2. Sliding window (layer 0 = 2048) vs full context (layer 1 = 16384) + GQA 8:1 exact SDPA & KV bytes.
+  const StepWorkEstimate w_win = m_nvfp4->estimate_step(man, 1, /*rows=*/1, /*ctx_pos=*/16384);
+  const StepWorkEstimate w_full = m_nvfp4->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/16384);
+  const double expected_win_attn = 4.0 * 1.0 * 32.0 * 128.0 * 2048.0;
+  const double expected_full_attn = 4.0 * 1.0 * 32.0 * 128.0 * 16384.0;
+  CHECK(std::fabs(w_win.attn_flops - expected_win_attn) < 1.0);
+  CHECK(std::fabs(w_full.attn_flops - expected_full_attn) < 1.0);
+  CHECK(std::fabs(w_full.kv_read_bytes - 8.0 * w_win.kv_read_bytes) < 1.0);
+
+  // 3. FP8 KV halves KV read bytes while keeping SDPA FLOPs identical.
+  const StepWorkEstimate w_full_fp8 = m_nvfp4_fp8kv->estimate_step(man, 2, /*rows=*/1, /*ctx_pos=*/16384);
+  CHECK(std::fabs(w_full_fp8.attn_flops - w_full.attn_flops) < 1.0);
+  CHECK(std::fabs(w_full_fp8.kv_read_bytes * 2.0 - w_full.kv_read_bytes) < 1.0);
+
+  // 4. MoE E=8,K=2 vs E=128,K=8 vs E=256,K=8: exact active expert FLOPs & expected_expert_touch_share scaling.
+  const StepWorkEstimate e8 = m_e8_k2->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
+  const StepWorkEstimate e128 = m_nvfp4_fp8kv->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
+  const StepWorkEstimate e256 = m_e256_k8->estimate_step(man, 2, /*rows=*/8, /*ctx_pos=*/1024);
+  CHECK(e128.moe_n_experts == 128 && e128.moe_top_k == 8);
+  CHECK(e256.moe_n_experts == 256 && e256.moe_top_k == 8);
+  // E=256,K=8 vs E=128,K=8 have identical active expert FLOPs (except tiny 2*H*(256-128) router delta)
+  // while E=256 touches slightly more distinct experts at R=8 than E=128 (less collision)!
+  const double expected_moe_flops_k8 = 8.0 * 8.0 * 6.0 * 4096.0 * 1536.0;
+  const double expected_moe_flops_k2 = 8.0 * 2.0 * 6.0 * 4096.0 * 1536.0;
+  CHECK(std::fabs((e128.compute_flops - e8.compute_flops) -
+                  ((expected_moe_flops_k8 - expected_moe_flops_k2) + 8.0 * 2.0 * 4096.0 * (128.0 - 8.0))) < 1.0);
+  CHECK(e256.weight_read_bytes > e128.weight_read_bytes);
+
+  // 5. prefill_pass_flops matches exact per-step sum (visit 0 + visit 1 + head).
+  const double pf_flops = m_nvfp4_fp8kv->prefill_pass_flops(/*rows=*/4096, /*pos_begin=*/0);
+  const StepWorkEstimate pf0 = m_nvfp4_fp8kv->estimate_step(man, 1, 4096, 0);
+  const StepWorkEstimate pf1 = m_nvfp4_fp8kv->estimate_step(man, 2, 4096, 0);
+  const StepWorkEstimate pfh = m_nvfp4_fp8kv->estimate_step(man, 3, 4096, 0);
+  CHECK(std::fabs(pf_flops - (pf0.compute_flops + pf1.compute_flops + pfh.compute_flops)) < 1.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1240,6 +1582,8 @@ int main() {
   test_per_expert_obj_heat_ranking_and_online_adaptation();
   test_m0_tight_pinned_fast_fallback_and_session_resident_no_host();
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
+  test_p1_hardware_metric_registry_and_single_probe_audit();
+  test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

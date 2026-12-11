@@ -26,6 +26,30 @@ double blend_rate(double cur, double obs, double alpha) {
 
 }  // namespace
 
+double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
+  using interfaces::MetricId;
+  switch (id) {
+    case MetricId::kPcieH2dBpms: return pcie_h2d_bytes_per_ms;
+    case MetricId::kPcieD2hBpms: return pcie_d2h_bytes_per_ms;
+    case MetricId::kHostStage1tBpms: return stage_bytes_per_ms;
+    case MetricId::kHostCopyMtBpms: return decode_copy_bytes_per_ms;
+    case MetricId::kGpuHbmBpms: return gpu_hbm_bytes_per_ms;
+    case MetricId::kGpuGemmFlopsPms: return gpu_compute_flops_per_ms;
+    case MetricId::kGpuAttnFlopsPms: return gpu_attn_flops_per_ms;
+    case MetricId::kGpuLaunchOvhMs: return gpu_launch_overhead_ms;
+    case MetricId::kPcieMappedReadBpms: return pcie_mapped_bytes_per_ms > 0.0 ? pcie_mapped_bytes_per_ms : host_read_bytes_per_ms;
+    case MetricId::kGpuGatherOvhMs: return gather_overhead_ms;
+    case MetricId::kGpuGatherSavePerColdMs: return gather_save_per_cold_ms;
+    case MetricId::kCpuColdBwBpms: return cpu_cold_bytes_per_ms;
+    case MetricId::kCpuColdFlopsPms: return cpu_cold_flops_per_ms;
+    case MetricId::kDdrContentionCurve: return double(ddr_contention_curve.size());
+    case MetricId::kVmmGranuleCost: return vmm ? vmm->map_ms_per_granule : 0.0;
+    case MetricId::kStrataScanOvhMs: return strata_scan_overhead_ms;
+    case MetricId::kCount: return 0.0;
+  }
+  return 0.0;
+}
+
 double HardwareSpeeds::effective_flops_per_ms(int rows) const {
   if (!(gpu_compute_flops_per_ms > 0.0)) return 0.0;
   const int r = std::max(rows, 1);
@@ -349,12 +373,16 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
     out.compute_flops = 2.0 * head_rows * (double(dense_bytes) * 1.25);
     out.launch_count = 2;
   } else {
-    // Transformer layer: dense + active MoE GEMM FLOPs plus O(rows * ctx) attention FLOPs.
+    // Synthetic-manifest fallback (real models inject ExactStepWorkModel via PlanRequest::estimate_step_work):
+    // scale KV attention FLOPs with effective context length when ctx_pos is provided.
     const double dense_params = double(dense_bytes) * 1.25;
     const double moe_eff_params = double(expert_bytes) * 1.6 * (rows > FLYX_MAX_ROWS ? 0.08 : 0.0625);
     const double gemm_flops = 2.0 * double(rows) * (dense_params + moe_eff_params);
-    const double attn_flops = (kv_bytes > 0) ? (2.0 * double(rows) * double(kv_bytes) * 0.5) : 0.0;
-    (void)ctx_pos;
+    const double eff_ctx =
+        (rows > FLYX_MAX_ROWS) ? (double(std::max<int64_t>(ctx_pos, 0)) + 0.5 * double(rows))
+                               : double(std::max<int64_t>(ctx_pos, 1));
+    const double kv_scale = (kv_bytes > 0) ? double(kv_bytes) : (eff_ctx * 512.0);
+    const double attn_flops = (kv_bytes > 0 || ctx_pos > 0) ? (2.0 * double(rows) * kv_scale * 0.5) : 0.0;
     out.compute_flops = gemm_flops + attn_flops;
     out.attn_flops = attn_flops;
     out.launch_count = (expert_bytes > 0) ? 8 : 5;

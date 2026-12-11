@@ -756,7 +756,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           layer_use_cpu_cold[o.owner.index] = true;
         }
       }
-    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
+    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bit_exact_with_gpu &&
+               req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
                req.speeds->cpu_cold_bytes_per_ms > std::max(req.speeds->host_read_bytes_per_ms, 1.0)) {
       std::unordered_map<int, double> layer_pcie_ms;
       std::unordered_map<int, double> layer_cpu_ms;

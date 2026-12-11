@@ -48,6 +48,8 @@ struct LoopContext {
   std::function<std::optional<plan::PrefillBudgets>(const plan::HandPlanShape&)> budget_for_shape;
   // Optional manifest builder override (e.g. applies backend-probed packed weight sizes from ABI 109).
   std::function<interfaces::ResourceManifest(const interfaces::ManifestRequest&)> build_manifest;
+  // Exact per-step work model callback (derived from ExactStepWorkModel) injected into UnifiedPlanner.
+  plan::EstimateWorkForStepFn estimate_step_work;
   const plan::HandPlan* hand_plan_override = nullptr;
   std::string model_name;
 };

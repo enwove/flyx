@@ -208,6 +208,7 @@ add_library(flyx_core STATIC
   core/plan/residency.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
+  core/plan/step_work.cpp
   core/plan/residency_solver.cpp
   core/plan/resource_walk.cpp
   core/plan/stream_arena.cpp
@@ -231,6 +232,7 @@ add_library(flyx_core STATIC
   core/exec/budget.cpp
   core/exec/plans.cpp
   core/exec/plan_allocator.cpp
+  core/exec/hardware_probe_registry.cpp
   core/exec/probe_lite.cpp
   core/exec/generation.cpp
   core/exec/request_plans.cpp

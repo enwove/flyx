@@ -2199,54 +2199,12 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   const double io_floor_ms = std::max(h2d_floor_ms, stage_floor_ms);
   const bool compute_bound = (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
   if (compute_bound) {
-    // Count visits per physical block from prefill_program() so looped architectures (e.g. Inkling-2) account for
-    // every visit, plus causal/windowed SDPA FLOPs.
-    const flyx_model_desc& d = e_->model().desc();
-    std::vector<int> block_visits(size_t(std::max(d.n_blocks, 0)), 0);
-    const auto prog = e_->model().prefill_program();
-    if (!prog.empty()) {
-      for (const flyx_node& n : prog) {
-        if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
-          ++block_visits[size_t(n.block)];
-        }
-      }
+    if (const auto* sw = e_->step_work_model()) {
+      m.total_flops = sw->prefill_pass_flops(rows, pos_begin);
     } else {
-      std::fill(block_visits.begin(), block_visits.end(), 1);
+      const auto tmp = plan::ExactStepWorkModel::from_model(e_->model(), e_->options().kv == FLYX_KV_FP8);
+      m.total_flops = tmp ? tmp->prefill_pass_flops(rows, pos_begin) : 0.0;
     }
-    const double avg_ctx = double(std::max<int64_t>(pos_begin, 0)) + 0.5 * double(rows);
-    double flops_per_row = 0.0;
-    double fixed_flops = 0.0;
-    for (int32_t i = 0; i < d.n_blocks; ++i) {
-      const int visits = block_visits[size_t(i)];
-      if (visits <= 0) continue;
-      const flyx_block& blk = d.blocks[i];
-      double blk_flops = 0.0;
-      if (blk.kind == FLYX_BLOCK_ATTN) {
-        const auto& a = blk.attn;
-        const double eff_ctx = a.window > 0 ? std::min(avg_ctx, double(a.window)) : avg_ctx;
-        blk_flops = 2.0 * double(a.hidden) * (2.0 * double(a.n_heads + a.n_kv) * double(a.head_dim)) +
-                    4.0 * double(a.n_heads) * double(a.head_dim) * eff_ctx;
-      } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
-        const auto& a = blk.rel_attn;
-        const double eff_ctx = a.window > 0 ? std::min(avg_ctx, double(a.window)) : avg_ctx;
-        blk_flops = 2.0 * double(a.hidden) *
-                        (2.0 * double(a.n_heads + a.n_kv) * double(a.head_dim) + double(a.n_heads) * double(a.d_rel)) +
-                    4.0 * double(a.n_heads) * double(a.head_dim) * eff_ctx;
-      } else if (blk.kind == FLYX_BLOCK_GDN) {
-        const auto& g = blk.gdn;
-        const double c = double(2 * g.nk * g.dk + g.nv * g.dv);
-        blk_flops = 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
-      } else if (blk.kind == FLYX_BLOCK_MLP) {
-        blk_flops = 6.0 * double(blk.mlp.hidden) * double(blk.mlp.inter);
-      } else if (blk.kind == FLYX_BLOCK_MOE) {
-        blk_flops = 6.0 * double(blk.moe.hidden) * double(blk.moe.inter) * double(std::max(blk.moe.top_k, 1)) +
-                    (blk.moe.shared_inter > 0 ? 6.0 * double(blk.moe.hidden) * double(blk.moe.shared_inter) : 0.0);
-      } else if (blk.kind == FLYX_BLOCK_HEAD) {
-        fixed_flops += 2.0 * double(blk.head.hidden) * double(blk.head.vocab_out) * double(visits);
-      }
-      flops_per_row += blk_flops * double(visits);
-    }
-    m.total_flops = flops_per_row * double(rows) + fixed_flops;
   }
   unified_loop_.observe_step(m);
 }

@@ -18,6 +18,7 @@
 
 #include "core/exec/apply_candidate.h"
 #include "core/exec/execution_loop.h"
+#include "core/exec/hardware_probe_registry.h"
 #include "core/exec/measurement_sink.h"
 #include "core/exec/plan_allocator.h"
 #include "core/exec/plan_runtime.h"
@@ -42,6 +43,7 @@
 #include "core/plan/residency.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/step_work.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/speed_table.h"
@@ -532,6 +534,7 @@ class Engine {
                                           uint64_t session_id = 0) const;
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
   const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
+  const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }
   void snapshot_router_hits_baseline();
   void ingest_router_hits(bool is_decode);
@@ -1660,8 +1663,10 @@ class Engine {
   CachedDecodeResourcePlan cached_decode_plan_;
   CachedPrefillResourcePlan cached_prefill_plan_;
 
-  // Unified 2D offload planner + probe-lite hardware speeds + compiled PlanAllocator + lowered wide prefill cache.
+  // Unified 2D offload planner + single-source hardware probe registry + exact step work + compiled PlanAllocator.
+  exec::HardwareProbeRegistry hw_probe_registry_;
   plan::HardwareSpeeds hardware_speeds_;
+  std::shared_ptr<const plan::ExactStepWorkModel> step_work_model_;
   plan::SpeedFeedbackQueue speed_feedback_;
   plan::ExpertHeatTable expert_heat_;
   std::map<int, int> phys_to_first_visit_;

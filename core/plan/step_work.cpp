@@ -1,0 +1,360 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/plan/step_work.h"
+
+#include <algorithm>
+#include <cmath>
+#include <unordered_map>
+
+#include "core/interfaces/op_sizing.h"
+
+namespace flyx::plan {
+namespace {
+
+double weight_entry_bytes(const flyx_model_desc& d, int w) {
+  if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0.0;
+  double b = double(d.weights[w].t->nbytes);
+  if (d.weights[w].scale) b += double(d.weights[w].scale->nbytes);
+  if (d.weights[w].scale2) b += double(d.weights[w].scale2->nbytes);
+  return b;
+}
+
+bool is_layer_opener(int32_t k) {
+  return k == FLYX_BLOCK_ATTN || k == FLYX_BLOCK_REL_ATTN || k == FLYX_BLOCK_GDN;
+}
+
+bool is_ffn_block(int32_t k) {
+  return k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_MOE;
+}
+
+}  // namespace
+
+std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_model_desc& d,
+                                                                  std::span<const flyx_node> prefill_program,
+                                                                  bool kv_fp8) {
+  auto m = std::make_shared<ExactStepWorkModel>();
+  m->hidden_ = std::max(d.hidden, 0);
+  for (int32_t w = 0; w < d.n_weights; ++w) {
+    m->total_unique_weight_bytes_ += uint64_t(weight_entry_bytes(d, w));
+  }
+
+  // Build ordered run list from prefill_program() (preserving looped architectures like Inkling-2-Mini cleanly),
+  // falling back to sequential block order when prefill_program is empty (synthetic tests).
+  std::vector<int32_t> run_blocks;
+  if (!prefill_program.empty()) {
+    run_blocks.reserve(prefill_program.size());
+    for (const flyx_node& n : prefill_program) {
+      if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
+        run_blocks.push_back(n.block);
+      }
+    }
+  } else {
+    run_blocks.reserve(size_t(std::max(d.n_blocks, 0)));
+    for (int32_t i = 0; i < d.n_blocks; ++i) run_blocks.push_back(i);
+  }
+
+  const double kv_elem_bytes = kv_fp8 ? 1.0 : 2.0;
+
+  // Map distinct opener/FFN blocks to canonical physical layer indices (first-seen order of distinct layer blocks).
+  std::unordered_map<int32_t, int> opener_to_phys;
+  int next_phys = 0;
+  LayerStepGeometry* cur = nullptr;
+  auto start_visit = [&](int32_t block_idx) -> LayerStepGeometry& {
+    auto [it, inserted] = opener_to_phys.emplace(block_idx, next_phys);
+    if (inserted) ++next_phys;
+    LayerStepGeometry g;
+    g.physical_layer = it->second;
+    m->visits_.push_back(g);
+    if (g.physical_layer >= int(m->phys_to_visit_.size())) {
+      m->phys_to_visit_.resize(size_t(g.physical_layer + 1), -1);
+    }
+    if (m->phys_to_visit_[size_t(g.physical_layer)] < 0) {
+      m->phys_to_visit_[size_t(g.physical_layer)] = int(m->visits_.size()) - 1;
+    }
+    return m->visits_.back();
+  };
+
+  for (int32_t bi : run_blocks) {
+    const flyx_block& blk = d.blocks[bi];
+    switch (blk.kind) {
+      case FLYX_BLOCK_EMBED:
+        m->embed_bytes_ += weight_entry_bytes(d, blk.embed.table);
+        if (blk.embed.has_norm) m->embed_bytes_ += weight_entry_bytes(d, blk.embed.norm.w);
+        if (blk.embed.hidden > 0) m->hidden_ = blk.embed.hidden;
+        break;
+      case FLYX_BLOCK_HEAD:
+        m->head_hidden_ = blk.head.hidden > 0 ? blk.head.hidden : m->hidden_;
+        m->head_vocab_out_ = blk.head.vocab_out > 0 ? blk.head.vocab_out : blk.head.vocab;
+        m->head_bytes_ += weight_entry_bytes(d, blk.head.w) + weight_entry_bytes(d, blk.head.norm.w);
+        break;
+      case FLYX_BLOCK_ATTN: {
+        cur = &start_visit(bi);
+        const auto& a = blk.attn;
+        const double w = weight_entry_bytes(d, a.q) + weight_entry_bytes(d, a.k) + weight_entry_bytes(d, a.v) +
+                         weight_entry_bytes(d, a.o) + weight_entry_bytes(d, a.norm.w) +
+                         weight_entry_bytes(d, a.q_norm.w) + weight_entry_bytes(d, a.k_norm.w) +
+                         (a.has_post_norm ? weight_entry_bytes(d, a.post_norm.w) : 0.0);
+        const double qd = double(a.n_heads) * double(a.head_dim);
+        const double kvd = double(a.n_kv) * double(a.head_dim);
+        cur->dense_weight_bytes += w;
+        cur->dense_flops_per_row += 2.0 * double(a.hidden) * (2.0 * qd + 2.0 * kvd);
+        cur->dense_launches += 4;
+        cur->has_attn = true;
+        cur->n_heads = a.n_heads;
+        cur->n_kv = a.n_kv;
+        cur->head_dim = a.head_dim;
+        cur->sliding_window = a.window;
+        cur->kv_bytes_per_token = 2.0 * kvd * kv_elem_bytes;
+        break;
+      }
+      case FLYX_BLOCK_REL_ATTN: {
+        cur = &start_visit(bi);
+        const auto& a = blk.rel_attn;
+        const double w = weight_entry_bytes(d, a.q) + weight_entry_bytes(d, a.k) + weight_entry_bytes(d, a.v) +
+                         weight_entry_bytes(d, a.o) + weight_entry_bytes(d, a.gate) + weight_entry_bytes(d, a.rel) +
+                         weight_entry_bytes(d, a.q_norm_in.w) + weight_entry_bytes(d, a.k_norm_in.w) +
+                         weight_entry_bytes(d, a.v_norm_in.w) + weight_entry_bytes(d, a.k_conv) +
+                         weight_entry_bytes(d, a.v_conv) + weight_entry_bytes(d, a.post_conv) +
+                         weight_entry_bytes(d, a.k_conv_proj) + weight_entry_bytes(d, a.v_conv_proj);
+        const double qd = double(a.n_heads) * double(a.head_dim);
+        const double kvd = double(a.n_kv) * double(a.head_dim);
+        cur->dense_weight_bytes += w;
+        cur->dense_flops_per_row +=
+            2.0 * double(a.hidden) * (2.0 * qd + 2.0 * kvd + double(a.n_heads) * double(a.d_rel)) +
+            (a.gate >= 0 ? 2.0 * double(a.hidden) * qd : 0.0);
+        cur->dense_launches += 5;
+        cur->has_attn = true;
+        cur->n_heads = a.n_heads;
+        cur->n_kv = a.n_kv;
+        cur->head_dim = a.head_dim;
+        cur->sliding_window = a.window;
+        cur->kv_bytes_per_token = 2.0 * kvd * kv_elem_bytes;
+        break;
+      }
+      case FLYX_BLOCK_GDN: {
+        cur = &start_visit(bi);
+        const auto& g = blk.gdn;
+        const double w = weight_entry_bytes(d, g.qkv) + weight_entry_bytes(d, g.z) + weight_entry_bytes(d, g.out) +
+                         weight_entry_bytes(d, g.a) + weight_entry_bytes(d, g.b) + weight_entry_bytes(d, g.conv_w) +
+                         weight_entry_bytes(d, g.norm.w) + weight_entry_bytes(d, g.out_norm.w);
+        const double c = double(2 * g.nk * g.dk + g.nv * g.dv);
+        cur->dense_weight_bytes += w;
+        cur->dense_flops_per_row += 2.0 * double(g.hidden) * (c + 2.0 * double(g.nv * g.dv));
+        cur->dense_launches += 4;
+        break;
+      }
+      case FLYX_BLOCK_MLP: {
+        if (!cur) cur = &start_visit(bi);
+        const auto& f = blk.mlp;
+        const double w = weight_entry_bytes(d, f.gate) + weight_entry_bytes(d, f.up) + weight_entry_bytes(d, f.down) +
+                         weight_entry_bytes(d, f.norm.w) +
+                         (f.has_post_norm ? weight_entry_bytes(d, f.post_norm.w) : 0.0);
+        cur->dense_weight_bytes += w;
+        cur->dense_flops_per_row += 6.0 * double(f.hidden) * double(f.inter);
+        cur->dense_launches += 3;
+        break;
+      }
+      case FLYX_BLOCK_MOE: {
+        if (!cur) cur = &start_visit(bi);
+        const auto& f = blk.moe;
+        const double all_exp =
+            (f.gate_up >= 0 ? weight_entry_bytes(d, f.gate_up)
+                            : (weight_entry_bytes(d, f.gate) + weight_entry_bytes(d, f.up))) +
+            weight_entry_bytes(d, f.down);
+        const double shared_w = (f.has_shared && f.shared_inter > 0)
+                                    ? (weight_entry_bytes(d, f.shared_gate) + weight_entry_bytes(d, f.shared_up) +
+                                       weight_entry_bytes(d, f.shared_down))
+                                    : 0.0;
+        const double router_w = weight_entry_bytes(d, f.router) + weight_entry_bytes(d, f.norm.w);
+        const int ne = std::max(f.n_experts, 1);
+        const int tk = std::max(f.top_k, 1);
+        cur->has_moe = true;
+        cur->moe_hidden = f.hidden;
+        cur->moe_inter = f.inter;
+        cur->moe_n_experts = ne;
+        cur->moe_top_k = tk;
+        cur->moe_total_weight_bytes = all_exp;
+        cur->moe_one_expert_bytes = all_exp / double(ne);
+        cur->moe_flops_per_route = 6.0 * double(f.hidden) * double(f.inter);
+        cur->moe_router_and_shared_bytes += router_w + shared_w;
+        cur->moe_router_and_shared_flops_per_row +=
+            2.0 * double(f.hidden) * double(ne) +
+            ((f.has_shared && f.shared_inter > 0) ? 6.0 * double(f.hidden) * double(f.shared_inter) : 0.0);
+        cur->dense_launches += 4;
+        break;
+      }
+      default:
+        // Auxiliary blocks (HC, PLE, drafter, etc.) fold into active visit launch count if present.
+        if (cur && !is_layer_opener(blk.kind) && !is_ffn_block(blk.kind)) {
+          cur->dense_launches += 1;
+        }
+        break;
+    }
+  }
+  return m;
+}
+
+std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_model(const interfaces::Model& model, bool kv_fp8) {
+  return from_desc(model.desc(), model.prefill_program(), kv_fp8);
+}
+
+StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceManifest& manifest, int step_index,
+                                                   int rows, int64_t ctx_pos) const {
+  if (step_index < 0 || size_t(step_index) >= manifest.steps.size()) return {};
+  const auto& st = manifest.steps[size_t(step_index)];
+  const int r = std::max(rows > 0 ? rows : st.rows, 1);
+  StepWorkEstimate out;
+
+  // Inspect manifest step uses for exact activation bytes, KV mode (exact vs Strata indexed), and packed weight sizes.
+  uint64_t row_bytes = 0;
+  uint64_t kv_exact_in_place = 0;
+  uint64_t kv_draft_bytes = 0;
+  bool has_kv_draft = false;
+  uint64_t step_dense_obj_bytes = 0;
+  uint64_t step_expert_obj_bytes = 0;
+  for (const auto& u : st.uses) {
+    if (u.object < 0 || size_t(u.object) >= manifest.objects.size()) continue;
+    const auto& obj = manifest.objects[size_t(u.object)];
+    switch (obj.kind) {
+      case interfaces::ObjectKind::dense_weights:
+      case interfaces::ObjectKind::embed_weights:
+      case interfaces::ObjectKind::head_weights:
+      case interfaces::ObjectKind::drafter_weights:
+        step_dense_obj_bytes += u.bytes;
+        break;
+      case interfaces::ObjectKind::expert_group:
+        step_expert_obj_bytes += u.bytes;
+        break;
+      case interfaces::ObjectKind::kv_exact:
+        kv_exact_in_place += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+        break;
+      case interfaces::ObjectKind::kv_draft:
+        kv_draft_bytes += u.bytes;
+        has_kv_draft = true;
+        break;
+      case interfaces::ObjectKind::row_result:
+      case interfaces::ObjectKind::feature_tap:
+        row_bytes += u.bytes;
+        break;
+      default:
+        break;
+    }
+  }
+  out.act_bytes = row_bytes > 0 ? double(row_bytes) : (4.0 * double(r) * double(std::max(hidden_, 1)) * 2.0);
+
+  if (st.kind == interfaces::StepKind::embed) {
+    out.weight_read_bytes = double(r) * double(std::max(hidden_, 1)) * 2.0;  // row gather only
+    out.compute_flops = double(r) * double(std::max(hidden_, 1));
+    out.launch_count = 1;
+    return out;
+  }
+  if (st.kind == interfaces::StepKind::head) {
+    const double head_rows = (r > FLYX_MAX_ROWS) ? 1.0 : double(r);
+    const double wb = step_dense_obj_bytes > 0 ? double(step_dense_obj_bytes) : head_bytes_;
+    out.weight_read_bytes = wb;
+    out.compute_flops = 2.0 * head_rows * double(std::max(head_hidden_, 1)) * double(std::max(head_vocab_out_, 1));
+    out.launch_count = 2;
+    return out;
+  }
+
+  // Locate exact visit geometry by visit index first, then physical_layer fallback.
+  const LayerStepGeometry* g = nullptr;
+  if (st.visit >= 0 && size_t(st.visit) < visits_.size()) {
+    g = &visits_[size_t(st.visit)];
+  } else if (st.physical_layer >= 0 && size_t(st.physical_layer) < phys_to_visit_.size() &&
+             phys_to_visit_[size_t(st.physical_layer)] >= 0) {
+    g = &visits_[size_t(phys_to_visit_[size_t(st.physical_layer)])];
+  }
+  if (!g) {
+    return estimate_manifest_step_work(manifest, step_index, ctx_pos, nullptr);
+  }
+
+  const bool is_decode = (r <= FLYX_MAX_ROWS);
+  const double raw_ctx =
+      is_decode ? double(std::max<int64_t>(ctx_pos, 1)) : (double(std::max<int64_t>(ctx_pos, 0)) + 0.5 * double(r));
+  const double ctx_eff =
+      (g->sliding_window > 0) ? std::min(raw_ctx, double(g->sliding_window)) : std::max(1.0, raw_ctx);
+
+  const double dense_wb =
+      step_dense_obj_bytes > 0 ? double(step_dense_obj_bytes) : (g->dense_weight_bytes + g->moe_router_and_shared_bytes);
+  double gemm_flops = double(r) * (g->dense_flops_per_row + g->moe_router_and_shared_flops_per_row);
+  double attn_flops = 0.0;
+  double kv_read = 0.0;
+  if (g->has_attn) {
+    attn_flops = 4.0 * double(r) * double(g->n_heads) * double(g->head_dim) * ctx_eff;
+    const double full_kv = g->kv_bytes_per_token * ctx_eff;
+    if (has_kv_draft && kv_exact_in_place > 0) {
+      // Strata indexed attention reads 2-bit draft + sparse refine slice (capped by full exact KV).
+      kv_read = std::min(full_kv, double(kv_exact_in_place)) + double(kv_draft_bytes);
+    } else {
+      kv_read = full_kv;
+    }
+  } else if (kv_exact_in_place > 0) {
+    kv_read = double(kv_exact_in_place);
+  }
+
+  double moe_wb = 0.0;
+  if (g->has_moe) {
+    const double total_moe_wb = step_expert_obj_bytes > 0 ? double(step_expert_obj_bytes) : g->moe_total_weight_bytes;
+    const double touch_share = interfaces::op_sizing::expected_expert_touch_share(r, g->moe_top_k, g->moe_n_experts);
+    moe_wb = total_moe_wb * touch_share;
+    gemm_flops += double(r) * double(g->moe_top_k) * g->moe_flops_per_route;
+    out.moe_flops_per_route = g->moe_flops_per_route;
+    out.moe_hidden = g->moe_hidden;
+    out.moe_top_k = g->moe_top_k;
+    out.moe_n_experts = g->moe_n_experts;
+    out.moe_expert_bytes_one = total_moe_wb / double(std::max(g->moe_n_experts, 1));
+  }
+
+  out.weight_read_bytes = dense_wb + moe_wb;
+  out.kv_read_bytes = kv_read;
+  out.attn_flops = attn_flops;
+  out.compute_flops = gemm_flops + attn_flops;
+  out.launch_count = std::max(g->dense_launches, 1);
+  return out;
+}
+
+void ExactStepWorkModel::model_summary(double* out_active_decode_bytes, double* out_flops_per_row,
+                                       uint64_t* out_total_weight_bytes) const {
+  double dec_bytes = head_bytes_;
+  double flops_per_row = 2.0 * double(head_hidden_) * double(head_vocab_out_);
+  for (const auto& g : visits_) {
+    dec_bytes += g.dense_weight_bytes + g.moe_router_and_shared_bytes;
+    flops_per_row += g.dense_flops_per_row + g.moe_router_and_shared_flops_per_row;
+    if (g.has_moe) {
+      const double share = double(g.moe_top_k) / double(std::max(g.moe_n_experts, 1));
+      dec_bytes += g.moe_total_weight_bytes * share;
+      flops_per_row += double(g.moe_top_k) * g.moe_flops_per_route;
+    }
+  }
+  if (out_active_decode_bytes) *out_active_decode_bytes = dec_bytes;
+  if (out_flops_per_row) *out_flops_per_row = flops_per_row;
+  if (out_total_weight_bytes) *out_total_weight_bytes = total_unique_weight_bytes_;
+}
+
+double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const {
+  if (rows <= 0) return 0.0;
+  const double r = double(rows);
+  const double avg_ctx = double(std::max<int64_t>(pos_begin, 0)) + 0.5 * r;
+  double flops_per_row = 0.0;
+  for (const auto& g : visits_) {
+    flops_per_row += g.dense_flops_per_row + g.moe_router_and_shared_flops_per_row;
+    if (g.has_attn) {
+      const double eff_ctx = g.sliding_window > 0 ? std::min(avg_ctx, double(g.sliding_window)) : avg_ctx;
+      flops_per_row += 4.0 * double(g.n_heads) * double(g.head_dim) * eff_ctx;
+    }
+    if (g.has_moe) {
+      flops_per_row += double(g.moe_top_k) * g.moe_flops_per_route;
+    }
+  }
+  const double head_flops = 2.0 * double(head_hidden_) * double(head_vocab_out_);
+  return flops_per_row * r + head_flops;
+}
+
+EstimateWorkForStepFn ExactStepWorkModel::make_planner_callback() const {
+  auto self = shared_from_this();
+  return [self](const interfaces::ResourceManifest& manifest, int step_idx, int rows, int64_t ctx_pos) {
+    return self->estimate_step(manifest, step_idx, rows, ctx_pos);
+  };
+}
+
+}  // namespace flyx::plan
