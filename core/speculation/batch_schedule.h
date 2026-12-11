@@ -25,6 +25,11 @@
 // own beside the batch.  (Where one batch holds the sessions' narrowest rounds, so for up
 // to kBatchSessions sessions: else there is no one batch, and each session runs its
 // preferred round, a lookup round among them.)
+// (Not under fused PlanPrices, FLYX_USE_NEW_PLANNER: this placement prices the batch from
+// the calibrated timings and picks no plan for it.  There a session with other rounds
+// sends a lookup round only as its preferred round, where the preferred rounds share one
+// batch and no joint plan scores better, or where there is no one batch; a session whose
+// only batchable rounds are lookup rounds is planned by them.)
 #pragma once
 
 #include <cstddef>
@@ -112,14 +117,16 @@ inline constexpr int kBatchSessions = FLYX_MAX_ROWS;
 // Assigns each session in `sessions` one of its candidates and groups them into
 // batches of at most `max_rows` total rows (FLYX_MAX_ROWS; a backend whose rounds of several
 // sessions take more rows: up to FLYX_MAX_WIDE_ROWS, a session's own round FLYX_MAX_ROWS
-// at most) and kBatchSessions sessions: more sessions than that go out in several batches, each
+// at most; under fused PlanPrices FLYX_MAX_ROWS at most, they price no wider launch)
+// and kBatchSessions sessions: more sessions than that go out in several batches, each
 // session at its preferred round.  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other
 // sessions from sharing a batch.  Preferred rounds that already share one batch are
 // never trimmed: the plan may only give a session more rows than its preferred round
 // (where fused PlanPrices refuse that batch, the joint plan they price stands in for it).
 // A lookup round goes out in the rows the other sessions' rounds leave in the one batch,
-// or not at all (the session then takes another of its candidates).
+// or not at all (the session then takes another of its candidates).  (The rows the others
+// leave: only without fused PlanPrices, see above.)
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
                                          const std::vector<std::vector<RoundCandidate>>& sessions,
                                          int max_rows = FLYX_MAX_ROWS, plan::PickScratch* scratch = nullptr,
