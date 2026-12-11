@@ -15611,13 +15611,13 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     flyx_seq_size sz{};
     if (api_->seq_size(bm_, &sl, &sz) == 0) {
       in.pending_unpaged_session_device_bytes = sz.unpaged_device;
-      // On WDDM / paged GPU memory (where the backend enforces a live reserve_floor or gpu_memory_paged),
-      // exact 256B-packed resident pools map right up to reserve_floor + sz.unpaged_device; before the first
-      // session and prefill pass run, keep 256 MiB headroom for WDDM VMM page-table metadata, DWM fluctuations,
-      // lazy CUDA/cuBLASLt allocations, prefill carried workspace, and on-demand pageable decode staging.
+      // On WDDM / paged GPU memory, mi.reserve_floor already enforces DXGI local-segment budget (~768-850 MiB below
+      // total) and allocator pieces_floor (256 MiB), and sz.unpaged_device already includes arena_pad and round-graph
+      // room. Keep 64 MiB extra for steady decode (shape.rows == 0) for lazy cuBLASLt/driver metadata, and 256 MiB
+      // for prefill (which also reserves +128 MiB carried workspace headroom below).
       if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0 &&
           sz.unpaged_device > 0) {
-        in.pending_unpaged_session_device_bytes += (512ull << 20);
+        in.pending_unpaged_session_device_bytes += (shape.rows == 0) ? (64ull << 20) : (256ull << 20);
       }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }
@@ -16191,9 +16191,44 @@ void Engine::snapshot_router_hits_baseline() {
   }
 }
 
-void Engine::ingest_router_hits(bool is_decode) {
+bool Engine::sample_router_hits_preview(plan::ExpertHeatTable* out_preview) {
+  if (!out_preview) return false;
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
-  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return;
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
+  *out_preview = expert_heat_;
+  const uint64_t prev_ver = out_preview->version();
+  for (const auto& [phys, visit] : phys_to_first_visit_) {
+    const auto eit = phys_expert_count_.find(phys);
+    if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
+    const int E = eit->second;
+    std::vector<uint64_t> cur(size_t(E), 0);
+    uint64_t distinct = 0, cold_rows = 0;
+    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) != 0) continue;
+    const auto pit = last_router_hits_by_phys_.find(phys);
+    std::vector<uint64_t> delta(size_t(E), 0);
+    uint64_t layer_sum = 0;
+    for (int e = 0; e < E; ++e) {
+      const uint64_t base = (pit != last_router_hits_by_phys_.end() && size_t(e) < pit->second.size())
+                                ? pit->second[size_t(e)]
+                                : 0;
+      const uint64_t d = (cur[size_t(e)] >= base) ? (cur[size_t(e)] - base) : cur[size_t(e)];
+      delta[size_t(e)] = d;
+      layer_sum += d;
+    }
+    if (layer_sum == 0) continue;
+    (void)out_preview->observe_active_decode(phys, delta);
+  }
+  return out_preview->version() != prev_ver;
+}
+
+void Engine::clear_active_decode_heat() {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  expert_heat_.clear_active_decode();
+}
+
+bool Engine::ingest_router_hits(bool is_decode, bool mid_decode) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return false;
   std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
   if (is_decode && opt_.verbose) {
     for (const auto& lr : plan_allocator_.active_layers()) {
@@ -16227,16 +16262,18 @@ void Engine::ingest_router_hits(bool is_decode) {
       }
     }
     prev = std::move(cur);
-    if (layer_sum == 0) continue;
+    if (layer_sum == 0 && !(is_decode && !mid_decode && expert_heat_.has_active_decode(phys))) continue;
     total_delta_routes += layer_sum;
-    const bool moved = is_decode ? expert_heat_.observe_decode(phys, delta) : expert_heat_.observe_prompt(phys, delta);
+    const bool moved = !is_decode ? expert_heat_.observe_prompt(phys, delta)
+                                  : (mid_decode ? expert_heat_.observe_active_decode(phys, delta)
+                                                : expert_heat_.observe_decode(phys, delta));
     if (moved) ++updated_layers;
   }
   if (opt_.verbose && total_delta_routes > 0) {
     if (is_decode) {
       const double hit_pct = 100.0 * double(hot_delta_routes) / double(total_delta_routes);
       log::info("flyx: expert heat (%s): hit_rate=%.2f%% (%llu/%llu routes), shifted=%d layers, version=%llu->%llu",
-                "decode", hit_pct, static_cast<unsigned long long>(hot_delta_routes),
+                mid_decode ? "decode-mid" : "decode", hit_pct, static_cast<unsigned long long>(hot_delta_routes),
                 static_cast<unsigned long long>(total_delta_routes), updated_layers,
                 static_cast<unsigned long long>(prev_ver),
                 static_cast<unsigned long long>(expert_heat_.version()));
@@ -16247,6 +16284,7 @@ void Engine::ingest_router_hits(bool is_decode) {
                 static_cast<unsigned long long>(expert_heat_.version()));
     }
   }
+  return expert_heat_.version() != prev_ver;
 }
 
 plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,

@@ -537,7 +537,9 @@ class Engine {
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }
   void snapshot_router_hits_baseline();
-  void ingest_router_hits(bool is_decode);
+  bool sample_router_hits_preview(plan::ExpertHeatTable* out_preview);
+  bool ingest_router_hits(bool is_decode, bool mid_decode = false);
+  void clear_active_decode_heat();
   const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
   void clear_unified_runtime();

@@ -5237,6 +5237,225 @@ void test_m3_single_copy_release_on_move_and_kv_reuse() {
   EXPECT(crc32_buf(rt.objects().get(tid_cold).host_ptr(), 1 * g) == crc_cold);
 }
 
+// P4-B: O(delta) in-place decode pool slot reuse across mixed-size expert swaps and VA-headroom growth.
+// Verifies:
+//   1. Unchanged objects (head + kept coda/core experts) preserve their exact resident_pool_offset across a
+//      phase=1 -> phase=1 expert swap (zero unnecessary relocation of unchanged weights).
+//   2. Same-size swaps reuse exact-fit vacated slots without expanding shared_pool past ceil_granule(tight_end).
+//   3. Cross-size swap (2 core experts swapped for 1 coda expert) does not shift unrelated kept experts or leak slivers.
+void test_p4b_inplace_decode_pool_slot_reuse() {
+  using namespace flyx::interfaces;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+  const size_t core_b = 2 * g;  // e.g. 4 MiB core expert
+  const size_t coda_b = 4 * g;  // e.g. 8 MiB coda expert
+  const size_t head_b = 6 * g;  // e.g. 12 MiB shared head
+
+  ResourceManifest m;
+  auto add_obj = [&](const char* name, ObjectKind kind, int layer, int exp, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {kind == ObjectKind::head_weights ? OwnerKind::model : OwnerKind::layer, layer};
+    o.part = exp;
+    o.expert_first = uint32_t(std::max(exp, 0));
+    o.expert_count = (kind == ObjectKind::expert_group) ? 1u : 0u;
+    o.bytes = bytes;
+    o.key = default_object_key(kind, o.owner, exp);
+    return m.add_object(o);
+  };
+  const int o_head = add_obj("head", ObjectKind::head_weights, 0, 0, head_b);
+  std::vector<int> o_coda, o_core;
+  for (int i = 0; i < 4; ++i) {
+    o_coda.push_back(add_obj(("coda_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 23, i, coda_b));
+  }
+  for (int i = 0; i < 6; ++i) {
+    o_core.push_back(add_obj(("core_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 0, i, core_b));
+  }
+  {
+    m.visits = 1;
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "decode";
+    st.visit = 0;
+    st.physical_layer = 0;
+    st.rows = 1;
+    for (const auto& o : m.objects) st.uses.push_back({o.id, 0, o.bytes, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(std::move(st));
+  }
+
+  ManifestRequest req_load;
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = 1;
+  req_load.pass_rows = 1;
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+
+  // Seed deterministic host data for every object.
+  std::vector<int> tids(m.objects.size(), -1);
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    tids[i] = rt.find_object_by_key(m.objects[i].key);
+    EXPECT(tids[i] >= 0);
+    rt.objects().ensure_host_backing_range(tids[i], 0, size_t(m.objects[i].bytes), HostTier::pinned);
+    auto* hp = rt.objects().get(tids[i]).host_ptr();
+    std::memset(hp, int(0x30 + i), size_t(m.objects[i].bytes));
+    rt.objects().add_host_valid_range(tids[i], 0, size_t(m.objects[i].bytes));
+  }
+
+  auto publish_decode = [&](const std::vector<int>& res_ids) {
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+    wp.keep.assign(m.objects.size(), flyx::plan::Keep::host_read);
+    wp.ownership.assign(m.objects.size(), flyx::plan::OwnershipPolicy::single_copy);
+    wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    for (int id : res_ids) {
+      wp.keep[size_t(id)] = flyx::plan::Keep::resident;
+      wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
+    }
+    const auto wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = 1;
+    req.pass_rows = 1;
+    const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    rt.load_plan(flat.c_plan());
+  };
+
+  // Decode 1: head + coda[0,1] + core[0,1,2,3].
+  publish_decode({o_head, o_coda[0], o_coda[1], o_core[0], o_core[1], o_core[2], o_core[3]});
+  const size_t pool_after_1 = rt.stream_arena_mapped_bytes();
+  const size_t off_head_1 = rt.objects().get(tids[size_t(o_head)]).resident_pool_offset;
+  const size_t off_coda0_1 = rt.objects().get(tids[size_t(o_coda[0])]).resident_pool_offset;
+  const size_t off_core0_1 = rt.objects().get(tids[size_t(o_core[0])]).resident_pool_offset;
+  const size_t off_core2_1 = rt.objects().get(tids[size_t(o_core[2])]).resident_pool_offset;
+  const size_t off_core3_1 = rt.objects().get(tids[size_t(o_core[3])]).resident_pool_offset;
+  EXPECT(off_head_1 >= 2 * coda_b);  // protected interior Zone 3 between coda (Zone 2) and core (Zone 4)
+
+  // Decode 2 (same-size swap: coda[1]->coda[2], core[1]->core[4]): EVERY unchanged object keeps exact offset!
+  publish_decode({o_head, o_coda[0], o_coda[2], o_core[0], o_core[4], o_core[2], o_core[3]});
+  EXPECT(rt.stream_arena_mapped_bytes() == pool_after_1);
+  EXPECT(rt.objects().get(tids[size_t(o_head)]).resident_pool_offset == off_head_1);
+  EXPECT(rt.objects().get(tids[size_t(o_coda[0])]).resident_pool_offset == off_coda0_1);
+  EXPECT(rt.objects().get(tids[size_t(o_core[0])]).resident_pool_offset == off_core0_1);
+  EXPECT(rt.objects().get(tids[size_t(o_core[2])]).resident_pool_offset == off_core2_1);
+  EXPECT(rt.objects().get(tids[size_t(o_core[3])]).resident_pool_offset == off_core3_1);
+
+  // Decode 3 (cross-size swap: evict core[0] & core[4], bring in coda[3] of equal total bytes 4g):
+  // Head and coda[0]/coda[2] must remain completely untouched in place with zero pool growth!
+  publish_decode({o_head, o_coda[0], o_coda[2], o_coda[3], o_core[2], o_core[3]});
+  EXPECT(rt.stream_arena_mapped_bytes() == pool_after_1);
+  EXPECT(rt.objects().get(tids[size_t(o_head)]).resident_pool_offset == off_head_1);
+  EXPECT(rt.objects().get(tids[size_t(o_coda[0])]).resident_pool_offset == off_coda0_1);
+
+  // Sub-case B: non-multiple cross-size imbalance (mirrors Inkling-2-Mini 8.46 MiB coda vs 4.48 MiB core with <2 MiB
+  // slack): evict 4 scattered non-adjacent coda slots, add 7 core slots of nearly equal total bytes. Stage 1
+  // per-size-class hole-closing + lockstep boundary/tail swap must keep >= 75% of unchanged experts untouched!
+  {
+    PagedRuntime rt2(/*device=*/-1, kAllObjectClasses);
+    const size_t coda_nb = 8460288;  // exact Inkling-2-Mini coda expert bytes (~8.07 MiB)
+    const size_t core_nb = 4478976;  // exact Inkling-2-Mini core expert bytes (~4.27 MiB)
+    ResourceManifest m2;
+    auto add2 = [&](const char* name, ObjectKind kind, int layer, int exp, size_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {kind == ObjectKind::head_weights ? OwnerKind::model : OwnerKind::layer, layer};
+      o.part = exp;
+      o.expert_first = uint32_t(exp);
+      o.expert_count = (kind == ObjectKind::expert_group) ? 1u : 0u;
+      o.bytes = bytes;
+      o.key = default_object_key(kind, o.owner, exp);
+      return m2.add_object(o);
+    };
+    std::vector<int> c2, k2;
+    for (int i = 0; i < 24; ++i) c2.push_back(add2(("c_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 23, i, coda_nb));
+    for (int i = 0; i < 90; ++i) k2.push_back(add2(("k_" + std::to_string(i)).c_str(), ObjectKind::expert_group, 0, i, core_nb));
+    m2.visits = 1;
+    ResourceStep st2;
+    st2.kind = StepKind::layer;
+    st2.name = "dec2";
+    st2.visit = 0;
+    st2.physical_layer = 0;
+    st2.rows = 1;
+    for (const auto& o : m2.objects) st2.uses.push_back({o.id, 0, o.bytes, Access::read, 0, 0, 0, 0});
+    m2.steps.push_back(std::move(st2));
+
+    auto wp2_load = flyx::plan::floor_plan(m2);
+    auto wr2_load = flyx::plan::walk(m2, wp2_load);
+    EXPECT(wr2_load.valid);
+    ManifestRequest rq2;
+    rq2.phase = ManifestPhase::prefill;
+    rq2.rows = 1;
+    rq2.pass_rows = 1;
+    auto fl2 = flyx::plan::flatten_resource_plan(m2, wr2_load, rq2, 0, nullptr, &wp2_load);
+    fl2.mutable_c_plan()->phase = 2u;
+    rt2.load_plan(fl2.c_plan());
+    std::vector<int> tids2(m2.objects.size(), -1);
+    for (size_t i = 0; i < m2.objects.size(); ++i) {
+      tids2[i] = rt2.find_object_by_key(m2.objects[i].key);
+      rt2.objects().ensure_host_backing_range(tids2[i], 0, size_t(m2.objects[i].bytes), HostTier::pinned);
+      std::memset(rt2.objects().get(tids2[i]).host_ptr(), int(i & 0x7f), size_t(m2.objects[i].bytes));
+      rt2.objects().add_host_valid_range(tids2[i], 0, size_t(m2.objects[i].bytes));
+    }
+    auto pub2 = [&](const std::vector<int>& res) {
+      auto wp = flyx::plan::floor_plan(m2);
+      wp.keep.assign(m2.objects.size(), flyx::plan::Keep::host_read);
+      wp.ownership.assign(m2.objects.size(), flyx::plan::OwnershipPolicy::single_copy);
+      wp.host_tier.assign(m2.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+      for (int id : res) {
+        wp.keep[size_t(id)] = flyx::plan::Keep::resident;
+        wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
+      }
+      auto wr = flyx::plan::walk(m2, wp);
+      EXPECT(wr.valid);
+      ManifestRequest rq;
+      rq.phase = ManifestPhase::decode;
+      rq.rows = 1;
+      rq.pass_rows = 1;
+      auto fl = flyx::plan::flatten_resource_plan(m2, wr, rq, 0, nullptr, &wp);
+      rt2.load_plan(fl.c_plan());
+    };
+    // Initial: 24 coda + 80 core.
+    std::vector<int> set1;
+    for (int i = 0; i < 24; ++i) set1.push_back(c2[size_t(i)]);
+    for (int i = 0; i < 80; ++i) set1.push_back(k2[size_t(i)]);
+    pub2(set1);
+    std::unordered_map<int, size_t> off1;
+    for (int id : set1) off1[id] = rt2.objects().get(tids2[size_t(id)]).resident_pool_offset;
+    const size_t pool2_1 = rt2.stream_arena_mapped_bytes();
+
+    // Swap: evict 4 non-adjacent coda (1, 5, 9, 13) = 33.84 MB, add 7 core (80..86) = 31.35 MB + swap 2 core.
+    std::vector<int> set2;
+    for (int i = 0; i < 24; ++i) {
+      if (i == 1 || i == 5 || i == 9 || i == 13) continue;
+      set2.push_back(c2[size_t(i)]);
+    }
+    for (int i = 0; i < 87; ++i) {
+      if (i == 3 || i == 25) continue;
+      set2.push_back(k2[size_t(i)]);
+    }
+    set2.push_back(k2[87]);
+    pub2(set2);
+    int unchanged_total = 0, stayed_exact = 0;
+    for (int id : set2) {
+      auto it = off1.find(id);
+      if (it == off1.end()) continue;
+      ++unchanged_total;
+      if (rt2.objects().get(tids2[size_t(id)]).resident_pool_offset == it->second) ++stayed_exact;
+    }
+    EXPECT(rt2.stream_arena_mapped_bytes() <= pool2_1);
+    if (unchanged_total - stayed_exact > 24) {
+      std::fprintf(stderr, "p4b subcase B: stayed=%d / %d (relocated=%d)\n", stayed_exact, unchanged_total,
+                   unchanged_total - stayed_exact);
+    }
+    EXPECT(unchanged_total >= 90 && (unchanged_total - stayed_exact) <= 24);  // O(delta) relocations, >= 75% untouched!
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -5313,6 +5532,7 @@ int main() {
   run("test_m1_pageable_kv_writeback_stage_pull_and_reload", test_m1_pageable_kv_writeback_stage_pull_and_reload);
   run("test_m2_dual_full_seesaw_10_rounds_crc32", test_m2_dual_full_seesaw_10_rounds_crc32);
   run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
+  run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

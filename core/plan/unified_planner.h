@@ -131,13 +131,36 @@ uint64_t compute_plan_layout_hash(const interfaces::ResourceManifest& manifest, 
                                   const HandPlanShape& shape, int phase, uint32_t active_classes_mask,
                                   bool kv_indexed = false);
 
+// Result of competitive Ski-Rental evaluation for mid-decode expert residency rebalancing.
+struct RebalanceEval {
+  int added_experts = 0;
+  int evicted_experts = 0;
+  uint64_t added_bytes = 0;
+  uint64_t evicted_bytes = 0;
+  double swap_cost_ms = 0.0;        // H2D + D2H + VMM + CUDA graph recapture cost
+  double saving_per_round_ms = 0.0; // expected cold-expert ms saved per decode round under updated heat
+  double cur_hit_rate = 0.0;        // expected routing hit rate of current active layout under updated heat
+  double new_hit_rate = 0.0;        // expected routing hit rate of candidate layout under updated heat
+  bool worth_swapping = false;      // 2-competitive Ski-Rental decision (pure physics, zero output oracle)
+};
+
+// Pure-math 2-competitive Ski-Rental check comparing current active resident experts against a freshly solved
+// candidate steady layout under updated per-expert heat.
+RebalanceEval evaluate_mid_decode_rebalance(
+    const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
+    const interfaces::ResourceManifest& manifest, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
+    const std::unordered_set<uint64_t>& pageable_keys, int dec_rows, int64_t active_ctx,
+    const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
+    double graph_recapture_ms = 20.0);
+
 class UnifiedPlanner {
  public:
   // Solve (or hit cache for) the canonical steady-state 2D decode layout R_home at `post_ctx`.
   // Pure walk-based 2D optimization: keeps height (dense + KV + recurrent + drafter) resident first,
   // then fills remaining VRAM width-wise across expert_group leaves, assigning cold groups to
   // ObjectLocation::host_compute (CPU) or ObjectLocation::host_read (GPU direct PCIe).
-  UnifiedPlan solve_steady_layout(const PlanRequest& req, int64_t post_ctx);
+  // Set `use_cache = false` for read-only speculative/preview solves so home_cache_ is never polluted.
+  UnifiedPlan solve_steady_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
 
   // Main unified entry point:
   //   min [ move(state.current -> P) + exec(P, work) + move(P -> R_home(post_ctx)) ]

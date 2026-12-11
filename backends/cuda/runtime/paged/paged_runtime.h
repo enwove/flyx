@@ -154,6 +154,18 @@ class PagedRuntime {
   size_t workspace_va_bytes() const { return workspace_va_bytes_; }
   size_t stream_arena_mapped_bytes() const { return table_.stream_arena_mapped_bytes(); }
   size_t stream_arena_live_bytes() const { return table_.stream_arena_live_bytes(); }
+  struct LoadDiag {
+    double layout_ms = 0.0;
+    double retire_d2h_ms = 0.0;
+    double reloc_d2h_ms = 0.0;
+    double stepc_h2d_ms = 0.0;
+    size_t retire_count = 0;
+    size_t reloc_count = 0;
+    size_t stepc_count = 0;
+    uint64_t reloc_bytes = 0;
+    uint64_t stepc_bytes = 0;
+  };
+  const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
   void reset_load_vmm_stats() { load_vmm_stats_ = {}; }
   uint64_t plan_peak_bytes() const { return peak_bytes_; }
@@ -202,7 +214,10 @@ class PagedRuntime {
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
                                 const std::unordered_set<int>& permanent_fixed_tids,
                                 std::unordered_map<int, PoolSlot>* out_layout,
-                                size_t* out_end_bytes) const;
+                                size_t* out_end_bytes,
+                                const std::unordered_map<int, PoolSlot>* prev_layout = nullptr,
+                                size_t base_offset = 0,
+                                size_t ceiling_hint = 0) const;
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -254,6 +269,7 @@ class PagedRuntime {
   int plan_sub_rows_ = 0;
   int plan_order_ = 0;
   VmmStats load_vmm_stats_{};
+  LoadDiag last_load_diag_{};
 };
 
 }  // namespace flyx::cuda::paged

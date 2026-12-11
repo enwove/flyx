@@ -47,6 +47,7 @@ void PlanAllocator::clear() {
   active_pos_invariant_ = false;
   active_session_id_ = 0;
   active_layers_.clear();
+  active_resident_keys_.clear();
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -355,6 +356,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     active_pos_invariant_ = entry->pos_invariant;
     active_session_id_ = req.work.session_id;
     active_layers_ = p.layers;
+    active_resident_keys_ = p.resident_keys;
   }
 
   out.ok = true;

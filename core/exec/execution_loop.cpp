@@ -162,6 +162,72 @@ PreparedStep UnifiedExecutionLoop::prepare_with_plan(const plan::WorkBatch& work
   return out;
 }
 
+plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const plan::WorkBatch& work,
+                                                                        const plan::ExpertHeatTable& preview_heat,
+                                                                        double elapsed_rounds,
+                                                                        double remaining_rounds_cap) const {
+  plan::RebalanceEval ev;
+  if (!bound() || !ctx_.speeds || ctx_.allocator->active_phase() != 1) return ev;
+
+  plan::RuntimeStateSnapshot state;
+  if (ctx_.snapshot_state) {
+    state = ctx_.snapshot_state(work);
+  }
+  state.active_phase = ctx_.allocator->active_phase();
+  state.active_kv_indexed = ctx_.allocator->active_kv_indexed();
+  state.active_layout_hash = ctx_.allocator->active_layout_hash();
+  state.current_layers = ctx_.allocator->active_layers();
+  state.host_tiers_fixed = ctx_.allocator->host_tiers_fixed();
+  state.fixed_host_pageable_keys = ctx_.allocator->host_pageable_keys();
+  if (state.current_layers.empty()) return ev;
+
+  auto build_manifest = [fn = ctx_.build_manifest, model = ctx_.model](const interfaces::ManifestRequest& mr) {
+    if (fn) return fn(mr);
+    return model ? model->resource_manifest(mr) : interfaces::ResourceManifest{};
+  };
+
+  plan::PlanRequest preq;
+  preq.bound_model = &bound_model_;
+  preq.state = state;
+  preq.speeds = ctx_.speeds;
+  preq.expert_heat = &preview_heat;
+  preq.work = work;
+  preq.build_manifest = build_manifest;
+  preq.estimate_step_work = ctx_.estimate_step_work;
+  preq.budget_for_shape = ctx_.budget_for_shape;
+  preq.model_name = ctx_.model_name;
+
+  const int64_t post_ctx = work.post_ctx();
+  const plan::UnifiedPlan cand = ctx_.planner->solve_steady_layout(preq, post_ctx, /*use_cache=*/false);
+  if (!cand.ok || cand.layout_hash == state.active_layout_hash) return ev;
+
+  const int dec_rows = std::max(1, 1 + work.round_width);
+  const int64_t alloc_ctx = std::max<int64_t>({post_ctx, work.max_ctx, 1});
+  const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
+  interfaces::ManifestRequest mr;
+  mr.phase = interfaces::ManifestPhase::decode;
+  mr.order = interfaces::ManifestOrder::pass_by_pass;
+  mr.rows = dec_rows;
+  mr.pass_rows = dec_rows;
+  mr.round_rows = dec_rows;
+  mr.sub_rows = 0;
+  mr.context = alloc_ctx;
+  mr.pos_begin = (active_ctx < alloc_ctx) ? std::max<int64_t>(active_ctx - dec_rows, 1)
+                                          : std::max<int64_t>(alloc_ctx - dec_rows, 0);
+  mr.session_id = work.session_id;
+  mr.kv_fp8 = work.kv_fp8;
+  mr.kv_draft = work.kv_draft;
+  mr.kv_indexed = cand.kv_indexed;
+  mr.speculation = work.speculation;
+  mr.expert_group = work.expert_group_size > 0 ? work.expert_group_size : 8;
+  const interfaces::ResourceManifest manifest = build_manifest(mr);
+  if (manifest.objects.empty()) return ev;
+
+  return plan::evaluate_mid_decode_rebalance(state.current_layers, cand, manifest, preview_heat, *ctx_.speeds,
+                                             state.fixed_host_pageable_keys, dec_rows, active_ctx,
+                                             ctx_.estimate_step_work, elapsed_rounds, remaining_rounds_cap);
+}
+
 void UnifiedExecutionLoop::observe_step(const plan::ExecutionMetrics& metrics) {
   if (!ctx_.feedback_queue) return;
   if (metrics.is_decode_round) {

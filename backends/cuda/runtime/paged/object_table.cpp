@@ -1854,17 +1854,24 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
     return;
   }
 
-  // Grow VA reservation between passes (requires zero active streamed bindings).
+  // Grow VA reservation between passes (requires zero active streamed bindings). Reserve generous VA headroom
+  // (virtual address space costs zero physical VRAM) so small pool growth (+12 MiB) maps only the new tail
+  // granules in place instead of tearing down and remapping the entire multi-GiB pool.
   if (stream_arena_live_bytes_ > 0) {
     throw std::logic_error(
         "paged ObjectTable::ensure_stream_arena: cannot grow arena VA while streamed lifetimes are bound");
   }
-  uintptr_t new_va = vmm::reserve(target);
+  const size_t cap = device_pool_.cap_bytes();
+  const size_t cap_hint = (cap < std::numeric_limits<size_t>::max() && cap > 0) ? cap : size_t(0);
+  const size_t pad = std::min<size_t>(std::max<size_t>(target / 4u, size_t(64) << 20), size_t(4) << 30);
+  const size_t padded = (target <= std::numeric_limits<size_t>::max() - pad) ? (target + pad) : target;
+  const size_t reserve_target = vmm::round_up(std::max<size_t>({target, cap_hint, padded}), gran);
+  uintptr_t new_va = vmm::reserve(reserve_target);
   std::vector<uint64_t> fresh;
   try {
     device_pool_.acquire_granules(need, &fresh, stats);
   } catch (...) {
-    api.free_va(new_va, target);
+    api.free_va(new_va, reserve_target);
     throw;
   }
 
@@ -1913,14 +1920,15 @@ void ObjectTable::ensure_stream_arena(size_t target_bytes, VmmStats* stats) {
     }
   } catch (...) {
     for (size_t slot : mapped_slots) api.unmap(new_va + slot * gran, gran);
-    api.free_va(new_va, target);
+    api.free_va(new_va, reserve_target);
     device_pool_.give_back(all_handles);
     throw;
   }
 
   stream_arena_va_ = new_va;
-  stream_arena_va_bytes_ = target;
+  stream_arena_va_bytes_ = reserve_target;
   stream_arena_mapped_bytes_ = target;
+  all_handles.resize(reserve_target / gran, 0);
   stream_arena_granules_ = std::move(all_handles);
 }
 

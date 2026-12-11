@@ -313,7 +313,7 @@ void UnifiedPlanner::clear_cache() {
   wide_cache_.clear();
 }
 
-UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t post_ctx) {
+UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache) {
   UnifiedPlan out;
   if (!req.build_manifest) {
     out.error = "UnifiedPlanner::solve_steady_layout: missing build_manifest callback";
@@ -356,11 +356,13 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
   ckey.expert_heat_version = req.expert_heat ? req.expert_heat->version() : 0;
 
-  if (auto it = home_cache_.find(ckey); it != home_cache_.end()) {
-    ++home_cache_hits_;
-    return it->second;
+  if (use_cache) {
+    if (auto it = home_cache_.find(ckey); it != home_cache_.end()) {
+      ++home_cache_hits_;
+      return it->second;
+    }
+    ++home_cache_misses_;
   }
-  ++home_cache_misses_;
 
   const int dec_rows = std::max(1, 1 + req.work.round_width);
   WalkOptions wopt;
@@ -1188,11 +1190,13 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   }
 
   if (!winner.plan.ok) return winner.plan;
-  home_cache_[ckey] = winner.plan;
-  if (ckey.prev_kv_indexed != winner.plan.kv_indexed) {
-    HomeCacheKey settled = ckey;
-    settled.prev_kv_indexed = winner.plan.kv_indexed;
-    home_cache_[settled] = winner.plan;
+  if (use_cache) {
+    home_cache_[ckey] = winner.plan;
+    if (ckey.prev_kv_indexed != winner.plan.kv_indexed) {
+      HomeCacheKey settled = ckey;
+      settled.prev_kv_indexed = winner.plan.kv_indexed;
+      home_cache_[settled] = winner.plan;
+    }
   }
   return winner.plan;
 }
@@ -2126,6 +2130,158 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
 
   store_wide_cache(out, solved.private_host_ram_bytes);
   return out;
+}
+
+RebalanceEval evaluate_mid_decode_rebalance(
+    const std::vector<LayerResidency2D>& cur_layers, const UnifiedPlan& cand_plan,
+    const interfaces::ResourceManifest& manifest, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
+    const std::unordered_set<uint64_t>& pageable_keys, int dec_rows, int64_t active_ctx,
+    const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
+    double graph_recapture_ms) {
+  RebalanceEval ev;
+  if (!cand_plan.ok || cur_layers.empty() || cand_plan.layers.empty() || manifest.objects.empty()) return ev;
+
+  const int R = std::max(dec_rows, 1);
+  // Count physical layer visits and per-layer top_k + per-expert bytes directly from the manifest.
+  std::unordered_map<int, int> visits_by_phys;
+  std::unordered_map<int, int> topk_by_phys;
+  for (size_t s = 0; s < manifest.steps.size(); ++s) {
+    const auto& st = manifest.steps[s];
+    if (st.kind != interfaces::StepKind::layer || st.physical_layer < 0) continue;
+    ++visits_by_phys[st.physical_layer];
+    if (topk_by_phys.find(st.physical_layer) == topk_by_phys.end()) {
+      int tk = 0;
+      if (estimate_step_work) {
+        tk = estimate_step_work(manifest, int(s), 1, active_ctx).moe_top_k;
+      }
+      if (tk <= 0) {
+        double full_b = 0.0, read_b = 0.0;
+        int total_e = 0;
+        for (const auto& u : st.uses) {
+          if (u.object < 0 || size_t(u.object) >= manifest.objects.size()) continue;
+          const auto& o = manifest.objects[size_t(u.object)];
+          if (o.kind != ObjectKind::expert_group) continue;
+          full_b += double(u.bytes);
+          read_b += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+          total_e += int(std::max<uint32_t>(o.expert_count, 1));
+        }
+        if (full_b > 0.0 && read_b > 0.0 && total_e > 0) {
+          tk = std::clamp(int(std::llround((read_b / full_b) * double(total_e) / double(R))), 1, total_e);
+        }
+      }
+      topk_by_phys[st.physical_layer] = std::max(tk, 1);
+    }
+  }
+
+  struct ExpertMeta {
+    uint64_t bytes = 0;
+    uint64_t key = 0;
+  };
+  std::unordered_map<int, std::unordered_map<int, ExpertMeta>> meta_by_layer;
+  for (const auto& o : manifest.objects) {
+    if (o.kind != ObjectKind::expert_group || o.owner.kind != OwnerKind::layer || o.bytes == 0) continue;
+    const uint32_t ec = std::max<uint32_t>(o.expert_count, 1);
+    const uint64_t per_e = o.bytes / ec;
+    const uint64_t key = o.key != 0 ? o.key : default_object_key(o.kind, o.owner, o.part);
+    auto& lm = meta_by_layer[o.owner.index];
+    for (uint32_t k = 0; k < ec; ++k) {
+      lm[int(o.expert_first + k)] = ExpertMeta{per_e, key};
+    }
+  }
+
+  std::unordered_map<int, std::unordered_set<int>> cur_by_phys;
+  for (const auto& lr : cur_layers) {
+    if (lr.physical_layer < 0 || lr.total_experts <= 0) continue;
+    auto& s = cur_by_phys[lr.physical_layer];
+    if (s.empty()) s.insert(lr.resident_expert_ids.begin(), lr.resident_expert_ids.end());
+  }
+
+  const double hbm_rate = std::max(speeds.gpu_hbm_bytes_per_ms, 1.0);
+  const double host_rate =
+      speeds.host_read_bytes_per_ms > 0.0
+          ? speeds.host_read_bytes_per_ms
+          : (speeds.pcie_mapped_bytes_per_ms > 0.0 ? speeds.pcie_mapped_bytes_per_ms
+                                                   : std::max(speeds.pcie_h2d_bytes_per_ms, 1.0));
+  const double base_per_byte_save = std::max(0.0, 1.0 / host_rate - 1.0 / hbm_rate);
+
+  uint64_t h2d_pinned_b = 0;
+  uint64_t h2d_pageable_b = 0;
+  double cur_hit_weighted = 0.0;
+  double new_hit_weighted = 0.0;
+  double total_weight = 0.0;
+  std::unordered_set<int> seen_phys;
+  for (const auto& lr : cand_plan.layers) {
+    const int p = lr.physical_layer;
+    if (p < 0 || lr.total_experts <= 0 || !seen_phys.insert(p).second) continue;
+    const auto cit = cur_by_phys.find(p);
+    if (cit == cur_by_phys.end()) continue;
+    const auto mit = meta_by_layer.find(p);
+    if (mit == meta_by_layer.end()) continue;
+
+    std::unordered_set<int> cand_set(lr.resident_expert_ids.begin(), lr.resident_expert_ids.end());
+    const auto& cur_set = cit->second;
+    const int visits = std::max(1, visits_by_phys[p]);
+    const int top_k = std::max(1, topk_by_phys[p]);
+    const double draws = double(R) * double(top_k);
+    double per_byte_save = base_per_byte_save;
+    if (lr.cold_on_cpu && speeds.cpu_cold_bytes_per_ms > host_rate) {
+      per_byte_save = std::max(0.0, 1.0 / speeds.cpu_cold_bytes_per_ms - 1.0 / hbm_rate);
+    }
+
+    total_weight += double(visits);
+    for (int e = 0; e < lr.total_experts; ++e) {
+      const double p_e = std::clamp(heat.expert_share(p, e, lr.total_experts), 0.0, 1.0);
+      const bool in_cur = cur_set.count(e) != 0;
+      const bool in_cand = cand_set.count(e) != 0;
+      if (in_cur) cur_hit_weighted += double(visits) * p_e;
+      if (in_cand) new_hit_weighted += double(visits) * p_e;
+      if (in_cur == in_cand) continue;
+
+      const auto em_it = mit->second.find(e);
+      const uint64_t e_bytes = (em_it != mit->second.end()) ? em_it->second.bytes : 0;
+      const uint64_t e_key = (em_it != mit->second.end()) ? em_it->second.key : 0;
+      // Exact coupon-collector probability that expert e is routed at least once in an R-row round.
+      const double q_e = 1.0 - std::pow(1.0 - p_e, draws);
+      const double delta_ms = double(visits) * q_e * double(e_bytes) * per_byte_save;
+      if (in_cand) {
+        ++ev.added_experts;
+        ev.added_bytes += e_bytes;
+        if (e_key != 0 && pageable_keys.count(e_key) != 0) h2d_pageable_b += e_bytes;
+        else h2d_pinned_b += e_bytes;
+        ev.saving_per_round_ms += delta_ms;
+      } else {
+        ++ev.evicted_experts;
+        ev.evicted_bytes += e_bytes;
+        ev.saving_per_round_ms -= delta_ms;
+      }
+    }
+  }
+  if (total_weight > 0.0) {
+    ev.cur_hit_rate = cur_hit_weighted / total_weight;
+    ev.new_hit_rate = new_hit_weighted / total_weight;
+  }
+
+  const uint64_t gran =
+      (speeds.vmm && speeds.vmm->granule_bytes > 0) ? speeds.vmm->granule_bytes : (2ull << 20);
+  TransitionBytes tr{};
+  tr.h2d_pinned_bytes = h2d_pinned_b;
+  tr.h2d_pageable_bytes = h2d_pageable_b;
+  tr.d2h_bytes = ev.evicted_bytes;
+  // Single-copy host backing churn on added (release) + evicted (acquire) granules; shared pool stays mapped in place.
+  const uint64_t host_vmm_bytes = ev.added_bytes + ev.evicted_bytes;
+  tr.vmm_granules = (host_vmm_bytes > 0 && gran > 0) ? ((host_vmm_bytes + gran - 1) / gran) : 0;
+  ev.swap_cost_ms = speeds.price_transition_ms(tr) + std::max(0.0, graph_recapture_ms);
+
+  // 2-competitive online Ski-Rental decision (no output-length oracle):
+  // Trigger a swap once cumulative rent already paid (`elapsed_rounds * saving_per_round_ms`) covers `swap_cost_ms`,
+  // provided remaining budget (when bounded by max_tokens) can still amortize at least 1.5x the swap cost.
+  const bool enough_swaps = (ev.added_experts >= 8);
+  const bool enough_saving = (ev.saving_per_round_ms > 0.05);
+  const bool rent_paid = (std::max(0.0, elapsed_rounds) * ev.saving_per_round_ms >= ev.swap_cost_ms);
+  const bool remaining_ok =
+      (remaining_rounds_cap <= 0.0) || (remaining_rounds_cap * ev.saving_per_round_ms >= 1.5 * ev.swap_cost_ms);
+  ev.worth_swapping = enough_swaps && enough_saving && rent_paid && remaining_ok;
+  return ev;
 }
 
 }  // namespace flyx::plan

@@ -14,6 +14,10 @@ constexpr double kEps = 1e-12;
 constexpr double kPriorPseudoHits = 16384.0;
 // Conservative initial prompt-mixture weight before decode observations fit prompt_mix via MLE.
 constexpr double kInitialPromptMixCap = 0.30;
+// Empirical-Bayes Dirichlet shrinkage scale (in expert route visits) for the current in-flight reply's live decode
+// distribution: reaches 50% weight after 512 route visits (~64 tokens at top-8) and ~67% at 1024 visits (~128 tokens),
+// letting long structured/code replies quickly specialize beyond a short English prompt without overfitting tiny bursts.
+constexpr double kActiveDecodeShrinkHits = 512.0;
 // Minimum L1 probability-mass shift across a layer before bumping version() to trigger a decode layout update.
 constexpr double kMinReplanL1Shift = 0.015;
 
@@ -158,6 +162,23 @@ double ExpertHeatTable::recompute_blended(LayerState& ls) {
       for (double& x : ls.blended_share) x /= sum;
     }
   }
+  if (ls.active_decode_hits > 0 && ls.active_decode_counts.size() == n) {
+    std::vector<double> raw_active(n, 0.0);
+    for (size_t i = 0; i < n; ++i) raw_active[i] = double(ls.active_decode_counts[i]);
+    std::vector<double> active_p;
+    normalize_probs(active_p, raw_active);
+    const double w_act =
+        std::clamp(double(ls.active_decode_hits) / (double(ls.active_decode_hits) + kActiveDecodeShrinkHits), 0.0, 0.90);
+    const double w_prior = 1.0 - w_act;
+    double sum = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+      ls.blended_share[i] = w_act * active_p[i] + w_prior * ls.blended_share[i];
+      sum += ls.blended_share[i];
+    }
+    if (sum > 0.0) {
+      for (double& x : ls.blended_share) x /= sum;
+    }
+  }
   return l1_distance(prev, ls.blended_share);
 }
 
@@ -254,6 +275,35 @@ bool ExpertHeatTable::observe_prompt(int phys_layer, std::span<const uint64_t> c
   for (size_t i = 0; i < counts.size(); ++i) raw[i] = double(counts[i]);
   normalize_probs(ls.last_prompt_share, raw);
   ls.prompt_hits = total;
+  ls.active_decode_counts.clear();
+  ls.active_decode_hits = 0;
+  if (is_non_uniform(raw)) any_signal_ = true;
+
+  const double shift = recompute_blended(ls);
+  if (shift >= kMinReplanL1Shift) {
+    ++version_;
+    return true;
+  }
+  return false;
+}
+
+bool ExpertHeatTable::observe_active_decode(int phys_layer, std::span<const uint64_t> delta_counts) {
+  if (delta_counts.empty()) return false;
+  uint64_t delta_total = 0;
+  for (uint64_t c : delta_counts) delta_total += c;
+  if (delta_total == 0) return false;
+
+  auto& ls = ensure_layer(phys_layer, int(delta_counts.size()));
+  if (ls.active_decode_counts.size() != delta_counts.size()) {
+    ls.active_decode_counts.assign(delta_counts.size(), 0);
+    ls.active_decode_hits = 0;
+  }
+  for (size_t i = 0; i < delta_counts.size(); ++i) {
+    ls.active_decode_counts[i] += delta_counts[i];
+  }
+  ls.active_decode_hits += delta_total;
+  std::vector<double> raw(delta_counts.size());
+  for (size_t i = 0; i < delta_counts.size(); ++i) raw[i] = double(ls.active_decode_counts[i]);
   if (is_non_uniform(raw)) any_signal_ = true;
 
   const double shift = recompute_blended(ls);
@@ -266,14 +316,30 @@ bool ExpertHeatTable::observe_prompt(int phys_layer, std::span<const uint64_t> c
 
 bool ExpertHeatTable::observe_decode(int phys_layer, std::span<const uint64_t> counts) {
   if (counts.empty()) return false;
-  uint64_t total = 0;
-  for (uint64_t c : counts) total += c;
-  if (total == 0) return false;
-
   auto& ls = ensure_layer(phys_layer, int(counts.size()));
+  std::vector<uint64_t> total_counts(counts.begin(), counts.end());
+  if (ls.active_decode_hits > 0 && ls.active_decode_counts.size() == total_counts.size()) {
+    for (size_t i = 0; i < total_counts.size(); ++i) {
+      total_counts[i] += ls.active_decode_counts[i];
+    }
+  }
+  ls.active_decode_counts.clear();
+  ls.active_decode_hits = 0;
+
+  uint64_t total = 0;
+  for (uint64_t c : total_counts) total += c;
+  if (total == 0) {
+    const double shift = recompute_blended(ls);
+    if (shift >= kMinReplanL1Shift) {
+      ++version_;
+      return true;
+    }
+    return false;
+  }
+
   // 1. Update MLE prompt_mix using the prompt distribution that preceded this decode reply.
-  if (ls.prompt_hits > 0 && ls.last_prompt_share.size() == counts.size() && total >= 32) {
-    const double alpha_hat = fit_mixture(counts, ls.last_prompt_share, ls.base_share);
+  if (ls.prompt_hits > 0 && ls.last_prompt_share.size() == total_counts.size() && total >= 32) {
+    const double alpha_hat = fit_mixture(total_counts, ls.last_prompt_share, ls.base_share);
     const double w_new = std::min(0.25, double(total) / (double(total) + 256.0));
     if (ls.prompt_mix_obs <= 0.0) {
       ls.prompt_mix = alpha_hat;
@@ -283,10 +349,10 @@ bool ExpertHeatTable::observe_decode(int phys_layer, std::span<const uint64_t> c
     ls.prompt_mix_obs += 1.0;
   }
 
-  // 2. Exponentially decay historical decode EMA and accumulate the new decode counts.
+  // 2. Exponentially decay historical decode EMA and accumulate the full reply's decode counts once.
   constexpr double kDecay = 0.96;
-  for (size_t i = 0; i < counts.size(); ++i) {
-    ls.decode_ema[i] = ls.decode_ema[i] * kDecay + double(counts[i]);
+  for (size_t i = 0; i < total_counts.size(); ++i) {
+    ls.decode_ema[i] = ls.decode_ema[i] * kDecay + double(total_counts[i]);
   }
   ls.decode_hits += total;
   if (is_non_uniform(ls.decode_ema)) any_signal_ = true;
@@ -300,12 +366,30 @@ bool ExpertHeatTable::observe_decode(int phys_layer, std::span<const uint64_t> c
   return false;
 }
 
+void ExpertHeatTable::clear_active_decode() {
+  bool changed = false;
+  for (auto& [p, ls] : layers_) {
+    if (ls.active_decode_hits == 0 && ls.active_decode_counts.empty()) continue;
+    ls.active_decode_counts.clear();
+    ls.active_decode_hits = 0;
+    if (recompute_blended(ls) >= kMinReplanL1Shift) changed = true;
+  }
+  if (changed) ++version_;
+}
+
+bool ExpertHeatTable::has_active_decode(int phys_layer) const {
+  auto it = layers_.find(phys_layer);
+  return it != layers_.end() && it->second.active_decode_hits > 0;
+}
+
 void ExpertHeatTable::clear_prompt() {
   bool changed = false;
   for (auto& [p, ls] : layers_) {
-    if (ls.prompt_hits == 0) continue;
+    if (ls.prompt_hits == 0 && ls.active_decode_hits == 0) continue;
     ls.prompt_hits = 0;
     ls.last_prompt_share.clear();
+    ls.active_decode_counts.clear();
+    ls.active_decode_hits = 0;
     if (recompute_blended(ls) >= kMinReplanL1Shift) changed = true;
   }
   if (changed) ++version_;

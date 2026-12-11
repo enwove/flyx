@@ -148,32 +148,460 @@ void PagedRuntime::retire_resident_holds() noexcept {
 void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
                                             const std::unordered_set<int>& permanent_fixed_tids,
                                             std::unordered_map<int, PoolSlot>* out_layout,
-                                            size_t* out_end_bytes) const {
+                                            size_t* out_end_bytes,
+                                            const std::unordered_map<int, PoolSlot>* prev_layout,
+                                            size_t base_offset,
+                                            size_t ceiling_hint) const {
   out_layout->clear();
-  *out_end_bytes = 0;
-  std::vector<StepPiece> ordered;
+  const size_t min_base = align256(base_offset);
+  *out_end_bytes = min_base;
+  struct LayoutItem {
+    int tid = -1;
+    size_t bytes = 0;
+    uint8_t zone = 4;  // 0=drafter, 1=kv/state, 2=large experts (coda), 3=shared head/dense, 4=small experts (core)
+  };
+  // Identify largest vs smaller expert size classes so large experts (Zone 2) absorb any front prefill gap on
+  // non-drafter loads, shared head/dense (Zone 3) sits safely in the protected interior (never hit by short prefill
+  // AND never hit by tail compaction), and small experts (Zone 4) form the tail slab.
+  size_t min_expert_bytes = std::numeric_limits<size_t>::max();
+  size_t max_expert_bytes = 0;
+  for (const auto& sp : specs) {
+    if (sp.object < 0 || sp.bytes == 0 || permanent_fixed_tids.count(sp.object) != 0) continue;
+    const auto& rec = table_.get(sp.object);
+    if (rec.kind == ObjectClass::expert_group) {
+      min_expert_bytes = std::min(min_expert_bytes, sp.bytes);
+      max_expert_bytes = std::max(max_expert_bytes, sp.bytes);
+    }
+  }
+  const bool multi_expert_sizes = (max_expert_bytes > min_expert_bytes && min_expert_bytes < std::numeric_limits<size_t>::max());
+  auto zone_of = [&](ObjectClass kind, size_t bytes) -> uint8_t {
+    if (kind == ObjectClass::drafter_weights) return 0;
+    if (is_kv_or_state_kind(kind)) return 1;
+    if (kind == ObjectClass::expert_group) {
+      return (multi_expert_sizes && bytes > min_expert_bytes) ? 2 : 4;
+    }
+    return 3;
+  };
+  std::vector<LayoutItem> ordered;
   ordered.reserve(specs.size());
   for (const auto& sp : specs) {
     if (sp.object < 0 || sp.bytes == 0) continue;
     if (permanent_fixed_tids.count(sp.object) != 0) continue;
-    ordered.push_back(sp);
-  }
-  // Place KV/ShortConv first starting at offset 0 (overlap zone: prefill always writes and decode reloads them),
-  // followed by decode-only weights sorted deterministically by table id so weights at offset >= prefill_pool_end
-  // live in the high zone disjoint from prefill and survive across requests without re-copy.
-  std::sort(ordered.begin(), ordered.end(), [&](const StepPiece& a, const StepPiece& b) {
-    const bool a_kv = is_kv_or_state_kind(table_.get(a.object).kind);
-    const bool b_kv = is_kv_or_state_kind(table_.get(b.object).kind);
-    if (a_kv != b_kv) return a_kv > b_kv;
-    return a.object < b.object;
-  });
-  size_t cursor = 0;
-  for (const auto& sp : ordered) {
-    cursor = align256(cursor);
     const auto& rec = table_.get(sp.object);
-    const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-    (*out_layout)[sp.object] = PoolSlot{sp.object, cursor, slot_bytes};
-    cursor += slot_bytes;
+    const bool kv = is_kv_or_state_kind(rec.kind);
+    const size_t slot_bytes = kv ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
+    ordered.push_back({sp.object, slot_bytes, zone_of(rec.kind, slot_bytes)});
+  }
+  if (ordered.empty()) return;
+
+  // Deterministic 5-zone baseline:
+  //   Zone 0 (low, offset 0): decode-only drafter weights (overlapped by prefill's [0..needed_arena_bytes) arena).
+  //   Zone 1: KV/ShortConv (overlap zone when pool-resident).
+  //   Zone 2: large expert_group slab (e.g. coda 8.46 MiB) — on non-drafter loads only ~6 experts overlap a short
+  //           prefill arena so shared head/dense stays untouched.
+  //   Zone 3 (protected interior): shared head/dense/embed weights — never touched by short prefill OR tail compaction.
+  //   Zone 4 (tail): small expert_group slab (e.g. core 4.48 MiB) — exact-fit swaps + cheap tail compaction.
+  std::sort(ordered.begin(), ordered.end(), [](const LayoutItem& a, const LayoutItem& b) {
+    if (a.zone != b.zone) return a.zone < b.zone;
+    if (a.bytes != b.bytes) return a.bytes > b.bytes;
+    return a.tid < b.tid;
+  });
+
+  size_t tight_end = min_base;
+  for (const auto& it : ordered) {
+    tight_end = align256(tight_end) + it.bytes;
+  }
+  const size_t gran = std::max<size_t>(dev_pool_.granule(), 256);
+  const size_t strict_ceiling = vmm::round_up(tight_end, gran);
+  const size_t hint_ceiling = ceiling_hint > 0 ? vmm::round_up(ceiling_hint, gran) : size_t(0);
+
+  // O(delta) in-place slot reuse: when a live pool already exists (`prev_layout`), keep every unchanged object at its
+  // exact previous (offset, bytes) so expert heat swaps only copy the ~delta changed experts instead of shifting and
+  // D2H/H2D-relocating ~2,000 unchanged experts (~10 GiB, ~3 seconds).
+  // Try `strict_ceiling` first (zero pool growth); if tight granule slack (< 1 MiB) blocks cross-size packing, retry
+  // with `hint_ceiling` (already-mapped shared pool tail, 0 VRAM / 0 VMM) so we never fall back to a 3s full repack
+  // to save 28 KiB inside an already-mapped pool.
+  auto try_inplace_with_ceiling = [&](size_t ceiling) -> bool {
+    if (!prev_layout || prev_layout->empty()) return false;
+    std::vector<PoolSlot> kept;
+    std::vector<LayoutItem> incoming;
+    kept.reserve(ordered.size());
+    incoming.reserve(ordered.size());
+    for (const auto& it : ordered) {
+      const auto pit = prev_layout->find(it.tid);
+      if (pit != prev_layout->end() && pit->second.bytes == it.bytes && (pit->second.offset & 255u) == 0 &&
+          pit->second.offset >= min_base && pit->second.offset + pit->second.bytes <= ceiling) {
+        kept.push_back(PoolSlot{it.tid, pit->second.offset, pit->second.bytes});
+      } else {
+        incoming.push_back(it);
+      }
+    }
+    if (kept.empty()) return false;
+    // Guard against any overlap inside `kept` (defensive: drop later overlapping slot into `incoming`).
+    std::sort(kept.begin(), kept.end(), [](const PoolSlot& a, const PoolSlot& b) {
+      if (a.offset != b.offset) return a.offset < b.offset;
+      return a.tid < b.tid;
+    });
+    {
+      std::vector<PoolSlot> clean_kept;
+      clean_kept.reserve(kept.size());
+      size_t prev_end = min_base;
+      for (const auto& s : kept) {
+        if (s.offset >= prev_end) {
+          clean_kept.push_back(s);
+          prev_end = s.offset + s.bytes;
+        } else {
+          incoming.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+        }
+      }
+      kept.swap(clean_kept);
+    }
+    if (kept.empty()) return false;
+
+    auto compute_gaps = [&](const std::vector<PoolSlot>& sorted_keep) {
+      std::vector<std::pair<size_t, size_t>> gaps;
+      gaps.reserve(sorted_keep.size() + 1);
+      size_t cur = min_base;
+      for (const auto& s : sorted_keep) {
+        const size_t lo = align256(cur);
+        if (s.offset > lo) gaps.push_back({lo, s.offset});
+        cur = s.offset + s.bytes;
+      }
+      const size_t tail_lo = align256(cur);
+      if (ceiling > tail_lo) gaps.push_back({tail_lo, ceiling});
+      return gaps;
+    };
+
+    auto try_place_in_gaps = [&](const std::vector<PoolSlot>& keep_slots, const std::vector<LayoutItem>& to_place,
+                                 std::vector<PoolSlot>* placed_out, size_t* end_out,
+                                 std::vector<std::pair<size_t, size_t>>* leftover_gaps_out = nullptr,
+                                 size_t skip_kmult_gap_hi = 0) -> bool {
+      std::vector<PoolSlot> sorted_keep = keep_slots;
+      std::sort(sorted_keep.begin(), sorted_keep.end(),
+                [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
+      std::vector<std::pair<size_t, size_t>> gaps = compute_gaps(sorted_keep);
+
+      std::vector<LayoutItem> sorted_in = to_place;
+      std::sort(sorted_in.begin(), sorted_in.end(), [](const LayoutItem& a, const LayoutItem& b) {
+        if (a.bytes != b.bytes) return a.bytes > b.bytes;
+        return a.tid < b.tid;
+      });
+
+      std::vector<PoolSlot> result = std::move(sorted_keep);
+      result.reserve(result.size() + sorted_in.size());
+      size_t max_end = result.empty() ? min_base : (result.back().offset + result.back().bytes);
+      auto commit_into_gap = [&](size_t gi, const LayoutItem& item) {
+        const size_t off = gaps[gi].first;
+        const size_t end = off + item.bytes;
+        result.push_back(PoolSlot{item.tid, off, item.bytes});
+        if (end > max_end) max_end = end;
+        const size_t next_lo = align256(end);
+        if (next_lo < gaps[gi].second) {
+          gaps[gi].first = next_lo;
+        } else {
+          gaps.erase(gaps.begin() + ptrdiff_t(gi));
+        }
+      };
+
+      // Pass 1: exact-fit AND exact k-multiple fit (matches 1x/2x/3x adjacent vacated core->core and coda->coda
+      // holes with 0 bytes of sliver before any cross-size item can split an adjacent 2x-core hole with a coda item!).
+      auto is_exact_multiple = [](size_t gap_len, size_t item_bytes) -> bool {
+        if (gap_len < item_bytes) return false;
+        const size_t stride = align256(item_bytes);
+        return stride > 0 && ((gap_len - item_bytes) % stride) < 256u;
+      };
+      std::vector<LayoutItem> leftover;
+      leftover.reserve(sorted_in.size());
+      for (const auto& item : sorted_in) {
+        size_t exact_idx = gaps.size();
+        // Prefer exact 1-slot match first, then exact k-multiple (k>=2) interior match.
+        for (size_t gi = 0; gi < gaps.size(); ++gi) {
+          const size_t len = gaps[gi].second - gaps[gi].first;
+          if (len >= item.bytes && len - item.bytes < 256u) {
+            exact_idx = gi;
+            break;
+          }
+        }
+        if (exact_idx == gaps.size()) {
+          for (size_t gi = 0; gi < gaps.size(); ++gi) {
+            if (gaps[gi].second >= ceiling) continue;  // reserve tail for cross-size leftovers
+            if (skip_kmult_gap_hi != 0 && gaps[gi].second == skip_kmult_gap_hi) continue;
+            const size_t len = gaps[gi].second - gaps[gi].first;
+            if (is_exact_multiple(len, item.bytes)) {
+              exact_idx = gi;
+              break;
+            }
+          }
+        }
+        if (exact_idx != gaps.size()) {
+          commit_into_gap(exact_idx, item);
+        } else {
+          leftover.push_back(item);
+        }
+      }
+      if (leftover_gaps_out) *leftover_gaps_out = gaps;
+
+      // Pass 2: place remaining cross-size items. Try LARGEST-gap first (keeps middle gaps unsplit); if tight
+      // cross-size packing needs large items to land in a smaller boundary/tail gap while small items fill the
+      // coalesced interior slab, retry with BEST-FIT (smallest fitting gap).
+      auto run_pass2 = [&](bool best_fit) -> bool {
+        auto g = gaps;
+        auto res = result;
+        size_t me = max_end;
+        for (const auto& item : leftover) {
+          size_t pick = g.size();
+          size_t pick_len = best_fit ? std::numeric_limits<size_t>::max() : 0;
+          for (size_t gi = 0; gi < g.size(); ++gi) {
+            const size_t len = g[gi].second - g[gi].first;
+            if (len < item.bytes) continue;
+            if ((!best_fit && len > pick_len) || (best_fit && len < pick_len)) {
+              pick_len = len;
+              pick = gi;
+            }
+          }
+          if (pick == g.size()) return false;
+          const size_t off = g[pick].first;
+          const size_t end = off + item.bytes;
+          res.push_back(PoolSlot{item.tid, off, item.bytes});
+          if (end > me) me = end;
+          const size_t next_lo = align256(end);
+          if (next_lo < g[pick].second) g[pick].first = next_lo;
+          else g.erase(g.begin() + ptrdiff_t(pick));
+        }
+        *placed_out = std::move(res);
+        *end_out = me;
+        return true;
+      };
+      if (run_pass2(/*best_fit=*/false)) return true;
+      return run_pass2(/*best_fit=*/true);
+    };
+
+      std::vector<PoolSlot> placed;
+      size_t end_b = 0;
+      std::vector<std::pair<size_t, size_t>> left_gaps;
+      if (try_place_in_gaps(kept, incoming, &placed, &end_b, &left_gaps)) {
+        for (const auto& s : placed) (*out_layout)[s.tid] = s;
+        *out_end_bytes = end_b;
+        return true;
+      }
+
+      // Stage 1: Per-size-class interior hole-closing + slab-boundary sliding (O(delta_imbalance) moves!).
+      // When DP shifts capacity across expert size classes (e.g. evicting k coda experts of 8.46 MiB and adding ~2k
+      // core experts of 4.48 MiB), closing the k scattered coda holes by moving ONLY the k highest-offset kept coda
+      // slots coalesces a single contiguous k*8.46 MiB gap at the slab boundary; sliding up to 24 adjacent small
+      // boundary slots drives modular remainder below <0.5 MiB with zero pool growth and zero unrelated relocations.
+      {
+        std::vector<PoolSlot> work_keep = kept;
+        std::vector<LayoutItem> work_in = incoming;
+        std::vector<std::pair<size_t, size_t>> cur_gaps = left_gaps;
+        const size_t max_stage1_pops = std::min<size_t>(work_keep.size() / 2u, 256u);
+        size_t stage1_popped = 0;
+        {
+          bool popped_any = false;
+          for (const auto& [g_lo, g_hi] : cur_gaps) {
+            if (stage1_popped >= max_stage1_pops) break;
+            if (g_hi >= ceiling) continue;  // skip tail gap
+            const size_t len = g_hi - g_lo;
+            if (len < 256u) continue;
+            // Pick highest-offset kept slot strictly to the right of this interior hole matching its exact size or
+            // exact k-multiple ONLY (so a 2x-core hole pops core slots, never coda slots, and we never churn
+            // non-matching slots).
+            auto pop_matching_for_hole = [&](size_t h_len, size_t h_hi) -> bool {
+              size_t pick = work_keep.size();
+              for (size_t idx = work_keep.size(); idx-- > 0;) {
+                const PoolSlot& s = work_keep[idx];
+                if (s.offset < h_hi) break;
+                const size_t stride = align256(s.bytes);
+                if (s.bytes <= h_len && stride > 0 && ((h_len - s.bytes) % stride) < 256u) {
+                  pick = idx;
+                  break;
+                }
+              }
+              if (pick == work_keep.size()) return false;
+              const PoolSlot s = work_keep[pick];
+              work_keep.erase(work_keep.begin() + ptrdiff_t(pick));
+              work_in.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+              ++stage1_popped;
+              popped_any = true;
+              return true;
+            };
+            // For a k-slot exact-multiple interior hole (e.g. 2x coda = 16.92 MiB), pop up to k matching slots so the
+            // entire interior hole closes cleanly in one pass.
+            size_t rem_len = len;
+            while (rem_len >= 256u && stage1_popped < max_stage1_pops) {
+              const size_t before = work_in.size();
+              if (!pop_matching_for_hole(rem_len, g_hi)) break;
+              const size_t popped_stride = align256(work_in[before].bytes);
+              if (popped_stride == 0 || popped_stride >= rem_len) break;
+              rem_len -= popped_stride;
+            }
+          }
+          if (popped_any && try_place_in_gaps(work_keep, work_in, &placed, &end_b, &cur_gaps)) {
+            for (const auto& s : placed) (*out_layout)[s.tid] = s;
+            *out_end_bytes = end_b;
+            return true;
+          }
+        }
+
+        // Stage 1b: pick the largest INTERIOR gap (`hi < ceiling`, including sub-expert slivers left by prior swaps!)
+        // and run lockstep boundary + tail transfer so popped large slots move to the tail while small slots absorb
+        // the interior gap/sliver cleanly (drives modular remainder < 0.5 MiB within <= 16 steps).
+        if (!cur_gaps.empty() && !work_keep.empty()) {
+          size_t big_lo = 0, big_hi = 0, big_len = 0;
+          for (const auto& [lo, hi] : cur_gaps) {
+            if (hi >= ceiling) continue;  // never pick tail gap over an interior sliver!
+            if (hi > lo && hi - lo > big_len) {
+              big_len = hi - lo;
+              big_lo = lo;
+              big_hi = hi;
+            }
+          }
+          if (big_len == 0) {
+            for (const auto& [lo, hi] : cur_gaps) {
+              if (hi > lo && hi - lo > big_len) {
+                big_len = hi - lo;
+                big_lo = lo;
+                big_hi = hi;
+              }
+            }
+          }
+          // Lockstep slab-boundary + tail transfer: pop 1 slot left of `big_lo` (e.g. coda) and 2 slots from the
+          // pool tail (e.g. core) per step so best-fit swaps the popped coda into the tail gap while core experts
+          // pack into the coalesced interior gap (`skip_kmult_gap_hi = big_hi` keeps Pass 1 from placing popped coda
+          // right back into the coalesced `big` gap!).
+          {
+            std::vector<PoolSlot> slide_keep = work_keep;
+            std::vector<LayoutItem> slide_in = work_in;
+            size_t cur_lo = big_lo;
+            for (int k = 0; k < 20 && slide_keep.size() > 3; ++k) {
+              size_t lpick = slide_keep.size();
+              for (size_t idx = slide_keep.size(); idx-- > 0;) {
+                if (slide_keep[idx].offset + slide_keep[idx].bytes <= cur_lo) {
+                  if (slide_keep[idx].bytes <= (size_t(32) << 20)) lpick = idx;
+                  break;
+                }
+              }
+              if (lpick != slide_keep.size()) {
+                const PoolSlot s = slide_keep[lpick];
+                cur_lo = s.offset;
+                slide_keep.erase(slide_keep.begin() + ptrdiff_t(lpick));
+                slide_in.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+              }
+              for (int t = 0; t < 2 && !slide_keep.empty(); ++t) {
+                if (slide_keep.back().bytes > (size_t(32) << 20)) break;
+                const PoolSlot s = slide_keep.back();
+                slide_keep.pop_back();
+                slide_in.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+              }
+              if (try_place_in_gaps(slide_keep, slide_in, &placed, &end_b, nullptr, big_hi)) {
+                for (const auto& ps : placed) (*out_layout)[ps.tid] = ps;
+                *out_end_bytes = end_b;
+                return true;
+              }
+            }
+          }
+          {
+            std::vector<PoolSlot> slide_keep = work_keep;
+            std::vector<LayoutItem> slide_in = work_in;
+            size_t cur_hi = big_hi;
+            for (int k = 0; k < 24 && !slide_keep.empty(); ++k) {
+              size_t pick = slide_keep.size();
+              for (size_t idx = 0; idx < slide_keep.size(); ++idx) {
+                if (slide_keep[idx].offset >= cur_hi) {
+                  if (slide_keep[idx].bytes <= (size_t(32) << 20)) pick = idx;
+                  break;
+                }
+              }
+              if (pick == slide_keep.size()) break;
+              const PoolSlot s = slide_keep[pick];
+              cur_hi = s.offset + s.bytes;
+              slide_keep.erase(slide_keep.begin() + ptrdiff_t(pick));
+              slide_in.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+              if (try_place_in_gaps(slide_keep, slide_in, &placed, &end_b, nullptr, cur_hi)) {
+                for (const auto& ps : placed) (*out_layout)[ps.tid] = ps;
+                *out_end_bytes = end_b;
+                return true;
+              }
+            }
+          }
+        }
+      }
+
+      // Stage 2: Minimal boundary compaction fallback when Stage 1 wasn't enough (e.g. a brand-new 265 MiB drafter
+      // object arriving into a pool packed tightly above a front prefill gap):
+      // 1) Try tail compaction FIRST (Zone 3 experts live at the tail, so popping highest-offset small experts never
+      //    relocates large Zone 2 head/dense slabs while Pass 1 refills exact-fit middle gaps).
+      // 2) If a front arena gap exists (`kept[0].offset > min_base`) and tail compaction wasn't enough, pop
+      //    lowest-offset slots to coalesce [min_base..front_end) cleanly.
+      const size_t max_pop = kept.size() / 2u;
+      {
+        std::vector<PoolSlot> pop_order = kept;
+        std::vector<LayoutItem> trial_in = incoming;
+        size_t popped = 0;
+        size_t step = 2;
+        while (popped < max_pop) {
+          const size_t take = std::min(step, max_pop - popped);
+          for (size_t k = 0; k < take; ++k) {
+            const PoolSlot s = pop_order.back();
+            pop_order.pop_back();
+            trial_in.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+          }
+          popped += take;
+          if (try_place_in_gaps(pop_order, trial_in, &placed, &end_b)) {
+            for (const auto& s : placed) (*out_layout)[s.tid] = s;
+            *out_end_bytes = end_b;
+            return true;
+          }
+          step = std::min<size_t>(step * 2u, 64u);
+        }
+      }
+      if (kept.front().offset > min_base && max_pop > 0) {
+        std::vector<LayoutItem> trial_in = incoming;
+        size_t front_popped = 0;
+        size_t step = 2;
+        while (front_popped < max_pop) {
+          const size_t take = std::min(step, max_pop - front_popped);
+          for (size_t k = 0; k < take; ++k) {
+            const PoolSlot& s = kept[front_popped + k];
+            trial_in.push_back({s.tid, s.bytes, zone_of(table_.get(s.tid).kind, s.bytes)});
+          }
+          front_popped += take;
+          std::vector<PoolSlot> rem(kept.begin() + ptrdiff_t(front_popped), kept.end());
+          if (try_place_in_gaps(rem, trial_in, &placed, &end_b)) {
+            for (const auto& s : placed) (*out_layout)[s.tid] = s;
+            *out_end_bytes = end_b;
+            return true;
+          }
+          step = std::min<size_t>(step * 2u, 64u);
+        }
+      }
+      return false;
+  };
+
+  if (prev_layout && !prev_layout->empty()) {
+    if (try_inplace_with_ceiling(strict_ceiling)) return;
+    if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling)) return;
+    // Last-resort slack guard: when strict_ceiling had < 1 MiB of granule slack (smaller than cross-size modular step)
+    // and no larger already-mapped pool hint was available, allow up to +2 granules (4 MiB) ONLY if dev_pool_ cap
+    // allows it, avoiding a ~3s 10 GiB full-pool relocation.
+    if (strict_ceiling - tight_end < (size_t(1) << 20)) {
+      const size_t soft_ceiling = strict_ceiling + 2u * gran;
+      const size_t total_mapped = table_.total_mapped_device_bytes();
+      const size_t arena_mapped = table_.stream_arena_mapped_bytes();
+      const size_t non_arena_dev = total_mapped > arena_mapped ? (total_mapped - arena_mapped) : 0;
+      if (soft_ceiling > hint_ceiling &&
+          (dev_pool_.cap_bytes() == std::numeric_limits<size_t>::max() ||
+           (dev_pool_.cap_bytes() >= non_arena_dev && soft_ceiling <= dev_pool_.cap_bytes() - non_arena_dev))) {
+        if (try_inplace_with_ceiling(soft_ceiling)) return;
+      }
+    }
+  }
+
+  size_t cursor = min_base;
+  for (const auto& it : ordered) {
+    cursor = align256(cursor);
+    (*out_layout)[it.tid] = PoolSlot{it.tid, cursor, it.bytes};
+    cursor += it.bytes;
   }
   *out_end_bytes = cursor;
 }
@@ -1405,6 +1833,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   // its own class bit only (M-8), so flipping the mask cannot conflate the two switches.
   const bool simulate_pools = active_classes_mask_ != 0 && !is_load_va_phase;
   const bool keep_resident_holds = is_load_va_phase;
+  last_load_diag_ = {};
   const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
   std::unordered_set<int> next_host_read_tids;
@@ -1492,68 +1921,27 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       if (rebuild_decode_pool) {
         build_decode_pool_layout(decode_resident_specs_, perm_fixed, &next_decode_layout, &next_decode_pool_end);
       }
-      // Preserve existing decode_pool_layout_ slots that lie strictly at/above needed_arena_bytes so phase=1 ->
-      // phase=0 never double-allocates fixed VA on top of stream_arena_va_ and reuses resident weights zero-copy.
-      // Never allow pinned decode slots to fragment to_pack past max(next_decode_pool_end, compact_end), which
-      // would silently inflate the shared pool beyond the device budget; fall back to compact packing if needed.
-      size_t compact_cursor = needed_arena_bytes;
-      for (const auto& sp : prefill_only_res) {
-        const auto& rec = table_.get(sp.object);
-        const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-        compact_cursor = align256(compact_cursor) + slot_bytes;
-      }
-      const size_t pool_ceiling = std::max(next_decode_pool_end, compact_cursor);
-      std::vector<std::pair<size_t, size_t>> reserved_spans;
-      std::vector<StepPiece> to_pack;
+      // Preserve existing live/decode pool slots strictly at/above `needed_arena_bytes` using the exact same O(delta)
+      // in-place slot reuser & per-size-class slab compactor as phase=1 so both load->prefill and inter-prompt
+      // decode->prefill (`phase=1 -> phase=0`) avoid relocating ~2,000 unchanged experts (~10 GiB, ~4 s).
       size_t prefill_end = needed_arena_bytes;
-      for (const auto& sp : prefill_only_res) {
-        const auto& rec = table_.get(sp.object);
-        const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-        const auto dit = next_decode_layout.find(sp.object);
-        if (dit != next_decode_layout.end() && dit->second.offset >= needed_arena_bytes &&
-            dit->second.bytes >= slot_bytes) {
-          next_pool_slots.push_back(PoolSlot{sp.object, dit->second.offset, dit->second.bytes});
-          reserved_spans.push_back({dit->second.offset, dit->second.offset + dit->second.bytes});
-          prefill_end = std::max(prefill_end, dit->second.offset + dit->second.bytes);
-        } else {
-          to_pack.push_back(sp);
+      if (!prefill_only_res.empty()) {
+        std::unordered_map<int, PoolSlot> prev_phase0_hint = next_decode_layout;
+        for (const auto& [tid, slot] : pool_valid_contents_) prev_phase0_hint[tid] = slot;
+        for (size_t i = 0; i < table_.size(); ++i) {
+          const auto& rec = table_.get(int(i));
+          if (rec.is_pool_resident()) {
+            prev_phase0_hint[int(i)] = PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes};
+          }
         }
+        std::unordered_map<int, PoolSlot> phase0_layout;
+        build_decode_pool_layout(prefill_only_res, perm_fixed, &phase0_layout, &prefill_end, &prev_phase0_hint,
+                                 needed_arena_bytes, next_decode_pool_end);
+        next_pool_slots.reserve(phase0_layout.size());
+        for (const auto& [tid, slot] : phase0_layout) next_pool_slots.push_back(slot);
+        std::sort(next_pool_slots.begin(), next_pool_slots.end(),
+                  [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
       }
-      std::sort(reserved_spans.begin(), reserved_spans.end());
-      std::sort(to_pack.begin(), to_pack.end(),
-                [](const StepPiece& a, const StepPiece& b) { return a.object < b.object; });
-      size_t cursor = needed_arena_bytes;
-      for (const auto& sp : to_pack) {
-        const auto& rec = table_.get(sp.object);
-        const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-        cursor = align256(cursor);
-        for (const auto& [lo, hi] : reserved_spans) {
-          if (cursor + slot_bytes <= lo) break;
-          if (cursor < hi) cursor = align256(hi);
-        }
-        next_pool_slots.push_back(PoolSlot{sp.object, cursor, slot_bytes});
-        reserved_spans.push_back({cursor, cursor + slot_bytes});
-        std::sort(reserved_spans.begin(), reserved_spans.end());
-        cursor += slot_bytes;
-        prefill_end = std::max(prefill_end, cursor);
-      }
-      if (prefill_end > pool_ceiling) {
-        next_pool_slots.clear();
-        std::vector<StepPiece> all_pack = prefill_only_res;
-        std::sort(all_pack.begin(), all_pack.end(),
-                  [](const StepPiece& a, const StepPiece& b) { return a.object < b.object; });
-        size_t c = needed_arena_bytes;
-        for (const auto& sp : all_pack) {
-          const auto& rec = table_.get(sp.object);
-          const size_t slot_bytes = is_kv_or_state_kind(rec.kind) ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-          c = align256(c);
-          next_pool_slots.push_back(PoolSlot{sp.object, c, slot_bytes});
-          c += slot_bytes;
-        }
-        prefill_end = c;
-      }
-      std::sort(next_pool_slots.begin(), next_pool_slots.end(),
-                [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
       next_prefill_pool_end = prefill_end;
     } else if (plan->phase == 1u) {
       std::unordered_set<int> perm_fixed = session_resident_tids_;
@@ -1565,7 +1953,19 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           perm_fixed.insert(sp.object);
         }
       }
-      build_decode_pool_layout(next_resident, perm_fixed, &next_decode_layout, &next_decode_pool_end);
+      // Build live pool occupancy hint (currently bound pool slots + valid high-zone contents from prior decode)
+      // so build_decode_pool_layout preserves unchanged objects in-place with O(delta) transfers.
+      const auto t_lay0 = vmm::Clock::now();
+      std::unordered_map<int, PoolSlot> prev_pool_hint = pool_valid_contents_;
+      for (size_t i = 0; i < table_.size(); ++i) {
+        const auto& rec = table_.get(int(i));
+        if (rec.is_pool_resident()) {
+          prev_pool_hint[int(i)] = PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes};
+        }
+      }
+      build_decode_pool_layout(next_resident, perm_fixed, &next_decode_layout, &next_decode_pool_end, &prev_pool_hint,
+                               /*base_offset=*/0, /*ceiling_hint=*/table_.stream_arena_mapped_bytes());
+      last_load_diag_.layout_ms = vmm::elapsed_ms(t_lay0);
       next_pool_slots.reserve(next_decode_layout.size());
       for (const auto& [tid, slot] : next_decode_layout) next_pool_slots.push_back(slot);
       std::sort(next_pool_slots.begin(), next_pool_slots.end(),
@@ -2013,6 +2413,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
 
       // Reuse persistent d2h_stream_ (avoid per-publish cudaStreamCreate/Destroy overhead) and preserve BOTH
       // persistent KV/ShortConv objects AND any single-copy resident weights whose host backing was released!
+      const auto t_ret0 = vmm::Clock::now();
       bool any_d2h_async = false;
       size_t d2h_bounce_cap = 0;
       uint8_t* d2h_bounce = nullptr;
@@ -2078,6 +2479,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       if (any_d2h_async && d2h_stream_) {
         CK(cudaStreamSynchronize(d2h_stream_));
       }
+      last_load_diag_.retire_count = retired_from_residency.size();
+      last_load_diag_.retire_d2h_ms = vmm::elapsed_ms(t_ret0);
     }
 
     // Snapshot previous pool bindings for M-7 atomic rollback, and preserve any persistent KV/state object whose
@@ -2109,6 +2512,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       }
     }
     if (!relocated_persistent.empty()) {
+      const auto t_rel0 = vmm::Clock::now();
+      last_load_diag_.reloc_count = relocated_persistent.size();
+      for (const auto& rp : relocated_persistent) last_load_diag_.reloc_bytes += rp.bytes;
       cudaStream_t reloc_st = nullptr;
       size_t reloc_bounce_cap = 0;
       uint8_t* reloc_bounce = nullptr;
@@ -2136,6 +2542,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           CK(cudaStreamSynchronize(reloc_st));
           CK(cudaStreamDestroy(reloc_st));
         }
+        last_load_diag_.reloc_d2h_ms = vmm::elapsed_ms(t_rel0);
       } catch (...) {
         if (reloc_st) (void)cudaStreamDestroy(reloc_st);
         throw;
@@ -2388,6 +2795,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       // BEFORE allocating the stage ring, pinned host_read KV caches (next_host_read_kv_tids), or host_scratch_arena_!
       // This reuses the exact same 2 MiB host_pool_ handles with zero old_union_new pinned spike.
       if (!keep_resident_holds) {
+        const auto t_sc0 = vmm::Clock::now();
         std::vector<int> to_release_host;
         bool any_h2d_async = false;
         size_t bounce_cap = 0;
@@ -2441,12 +2849,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             } else {
               mark_runtime_populated(tid, len);
             }
+            ++last_load_diag_.stepc_count;
+            last_load_diag_.stepc_bytes += len;
           }
           to_release_host.push_back(tid);
         }
         if ((any_h2d_async || bounce_used > 0) && h2d_stream_) {
           CK(cudaStreamSynchronize(h2d_stream_));
         }
+        last_load_diag_.stepc_h2d_ms = vmm::elapsed_ms(t_sc0);
         for (int tid : to_release_host) {
           table_.release_host_backing(tid, &load_vmm_stats_);
         }

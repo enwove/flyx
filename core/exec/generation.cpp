@@ -164,6 +164,7 @@ std::string prompt_too_long(size_t tokens, int max_ctx) {
 }
 
 bool Generation::fail(std::string msg, bool reset) {
+  if (unified_active_) e_->clear_active_decode_heat();
   clear_pending_shadow_pass();
   const bool clean_loan = step4_finish_prefill_return();
   restore_forced_width();
@@ -1716,6 +1717,11 @@ bool Generation::round(bool wait, bool* busy) {
     stage_due_ = false;
   }
   if (unified_active_ && unified_replan_due_ && !in_flight_) {
+    if (unified_heat_rebalance_pending_) {
+      (void)e_->ingest_router_hits(/*is_decode=*/true, /*mid_decode=*/true);
+      unified_heat_rebalance_pending_ = false;
+      unified_last_rebalance_round_ = result_.usage.rounds;
+    }
     std::string dec_err;
     if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
   }
@@ -1877,6 +1883,9 @@ bool Generation::round(bool wait, bool* busy) {
     const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
     if (unified_decode_ctx_bucket_ > 0 && unified_ctx_bucket(live_pos) != unified_decode_ctx_bucket_) {
       unified_replan_due_ = true;
+    } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
+      unified_next_heat_check_tok_ = emitted_ + std::max(64, (emitted_ * 3) / 5);
+      unified_check_mid_decode_heat_rebalance();
     }
   }
   return true;
@@ -1982,6 +1991,43 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
               double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.allocate_ms);
   }
   return true;
+}
+
+void Generation::unified_check_mid_decode_heat_rebalance() {
+  if (!unified_active_ || !launching_ || batched_ || unified_replan_due_) return;
+  const int64_t remaining_tok = (max_new_ > 0) ? std::max<int64_t>(0, max_new_ - int64_t(emitted_)) : 0;
+  if (max_new_ > 0 && remaining_tok < 64) return;
+  plan::ExpertHeatTable preview;
+  if (!e_->sample_router_hits_preview(&preview)) return;
+
+  const int total_rounds = std::max(1, result_.usage.rounds);
+  const double elapsed_rounds = double(std::max(1, total_rounds - unified_last_rebalance_round_));
+  const double tok_per_round = std::max(1.0, double(emitted_) / double(total_rounds));
+  const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
+  const int64_t live_pos =
+      std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
+  const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, live_pos, true);
+  const plan::RebalanceEval ev =
+      unified_loop_.evaluate_mid_decode_rebalance(dec_work, preview, elapsed_rounds, rem_rounds_cap);
+  if (!ev.worth_swapping) {
+    if (e_->options().verbose && ev.added_experts >= 8) {
+      log::info("flyx: ski-rental mid-decode check skipped at tok=%d (round=%d, +%d/-%d experts, "
+                "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
+                emitted_, total_rounds, ev.added_experts, ev.evicted_experts, 100.0 * ev.cur_hit_rate,
+                100.0 * ev.new_hit_rate, ev.saving_per_round_ms, ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap);
+    }
+    return;
+  }
+
+  unified_replan_due_ = true;
+  unified_heat_rebalance_pending_ = true;
+  if (e_->options().verbose) {
+    log::info("flyx: ski-rental mid-decode rebalance triggered at tok=%d (round=%d, +%d/-%d experts, %.1f MiB, "
+              "hit %.2f%%->%.2f%%, save=%.2f ms/round vs swap=%.1f ms, elapsed=%.0f r, rem<=%.0f r)",
+              emitted_, total_rounds, ev.added_experts, ev.evicted_experts,
+              double(ev.added_bytes) / double(1ull << 20), 100.0 * ev.cur_hit_rate, 100.0 * ev.new_hit_rate,
+              ev.saving_per_round_ms, ev.swap_cost_ms, elapsed_rounds, rem_rounds_cap);
+  }
 }
 
 bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {

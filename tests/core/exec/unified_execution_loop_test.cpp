@@ -1817,6 +1817,135 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   CHECK(p_tight.walk_plan.keep[1] == Keep::host_read);  // drafter_weights dynamically demoted to host_read!
 }
 
+void test_p4c_active_decode_heat_and_ski_rental() {
+  // 1. Three-timescale ExpertHeatTable: active_decode adapts mid-reply without double-counting at finish_up().
+  ExpertHeatTable heat;
+  std::vector<double> prior(16, 1.0);
+  for (int e = 0; e < 8; ++e) prior[size_t(e)] = 8.0;  // prior favors experts 0..7
+  heat.set_layer_prior(0, prior);
+  std::vector<uint64_t> prompt_counts(16, 1);
+  for (int e = 0; e < 8; ++e) prompt_counts[size_t(e)] = 100;
+  (void)heat.observe_prompt(0, prompt_counts);
+  const double p_e12_before = heat.expert_share(0, 12, 16);
+  CHECK(p_e12_before < 0.03);
+
+  // Mid-decode shifts sharply to experts 8..15 (e.g. English prompt -> structured JSON/code output).
+  std::vector<uint64_t> active_delta(16, 0);
+  for (int e = 8; e < 16; ++e) active_delta[size_t(e)] = 200;  // 1600 route visits
+  const uint64_t ver_before = heat.version();
+  CHECK(heat.observe_active_decode(0, active_delta));
+  CHECK(heat.version() > ver_before);
+  CHECK(heat.has_active_decode(0));
+  CHECK(heat.layer_stats(0).decode_hits == 0);  // cross-request EMA untouched mid-reply!
+  const double p_e12_active = heat.expert_share(0, 12, 16);
+  CHECK(p_e12_active > 0.08);
+
+  // clear_active_decode() reverts cleanly without losing prompt/prior.
+  ExpertHeatTable copy_abort = heat;
+  copy_abort.clear_active_decode();
+  CHECK(!copy_abort.has_active_decode(0));
+  CHECK(copy_abort.expert_share(0, 12, 16) < 0.03);
+
+  // observe_decode() folds active_decode_counts + tail once (zero double-counting!) and clears active state.
+  std::vector<uint64_t> tail_delta(16, 0);
+  for (int e = 8; e < 16; ++e) tail_delta[size_t(e)] = 50;  // 400 tail visits -> 2000 total
+  (void)heat.observe_decode(0, tail_delta);
+  CHECK(!heat.has_active_decode(0));
+  CHECK(heat.layer_stats(0).decode_hits == 2000);  // exact 1600 + 400!
+
+  // 2. Competitive 2-Ski-Rental evaluator + zero home_cache_ pollution on read-only preview solves.
+  auto build_moe = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    auto add_obj = [&](const char* name, ObjectKind k, ObjectOwner o, uint64_t bytes, uint32_t ef = 0, uint32_t ec = 0) {
+      ResourceObject obj;
+      obj.id = int(m.objects.size());
+      obj.name = name;
+      obj.kind = k;
+      obj.owner = o;
+      obj.part = int(ef);
+      obj.bytes = bytes;
+      obj.expert_first = ef;
+      obj.expert_count = ec;
+      obj.key = interfaces::default_object_key(k, o, int(ef));
+      m.objects.push_back(obj);
+      return obj.id;
+    };
+    std::vector<int> exps;
+    for (int e = 0; e < 16; ++e) {
+      exps.push_back(add_obj("L0 exp", ObjectKind::expert_group, {OwnerKind::layer, 0}, 8ull << 20, uint32_t(e), 1));
+    }
+    for (int v = 0; v < 2; ++v) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.visit = v;
+      st.physical_layer = 0;
+      st.rows = std::max(mr.rows, 1);
+      for (int eid : exps) st.uses.push_back({eid, 0, 8ull << 20, Access::read, 0, 2ull << 20, 0, 0});
+      m.steps.push_back(std::move(st));
+    }
+    return m;
+  };
+
+  HardwareSpeeds sp = make_test_speeds();
+  sp.host_read_bytes_per_ms = 30.0e6;  // 30 GB/s PCIe host read
+  sp.gpu_hbm_bytes_per_ms = 800.0e6;   // 800 GB/s HBM
+  UnifiedPlanner planner;
+
+  // Initial R_home under prompt heat (experts 0..7 resident).
+  ExpertHeatTable heat_prompt;
+  heat_prompt.set_layer_prior(0, prior);
+  PlanRequest req_cur;
+  req_cur.speeds = &sp;
+  req_cur.expert_heat = &heat_prompt;
+  req_cur.build_manifest = build_moe;
+  req_cur.work.rows = 1;
+  req_cur.work.round_width = 3;  // 4-row speculative round
+  req_cur.work.pos_begin = 256;
+  req_cur.work.max_ctx = 4096;
+  req_cur.work.is_decode_round = true;
+  req_cur.state.budgets = {64ull << 20, 1024ull << 20, 4096ull << 20};  // fits exact 8 of 16 experts (64 MiB)
+  req_cur.state.home_budgets = req_cur.state.budgets;
+  const UnifiedPlan cur_plan = planner.solve_steady_layout(req_cur, 256, /*use_cache=*/true);
+  CHECK(cur_plan.ok);
+  const uint64_t misses_before = planner.home_cache_misses();
+
+  // Preview heat shifts strongly to experts 8..15; read-only solve (use_cache=false) must NOT pollute home_cache_!
+  ExpertHeatTable preview = heat_prompt;
+  CHECK(preview.observe_active_decode(0, active_delta));
+  PlanRequest req_prev = req_cur;
+  req_prev.expert_heat = &preview;
+  const UnifiedPlan cand_plan = planner.solve_steady_layout(req_prev, 256, /*use_cache=*/false);
+  CHECK(cand_plan.ok);
+  CHECK(planner.home_cache_misses() == misses_before);  // zero cache mutation!
+
+  ManifestRequest mr;
+  mr.phase = ManifestPhase::decode;
+  mr.rows = 4;
+  mr.pass_rows = 4;
+  mr.round_rows = 4;
+  mr.context = 4096;
+  const ResourceManifest manifest = build_moe(mr);
+  const std::unordered_set<uint64_t> no_pg;
+
+  // Too early (elapsed=1 round): Ski-Rental declines until rent paid >= swap_cost_ms.
+  const RebalanceEval ev_early = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/1.0, /*rem=*/200.0);
+  CHECK(ev_early.added_experts == 8 && ev_early.evicted_experts == 8);
+  CHECK(ev_early.new_hit_rate > ev_early.cur_hit_rate + 0.30);
+  CHECK(ev_early.saving_per_round_ms > 0.5);
+  CHECK(!ev_early.worth_swapping);
+
+  // Near max_tokens (rem=2 rounds): Ski-Rental declines (cannot amortize 1.5x swap cost).
+  const RebalanceEval ev_late = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/200.0, /*rem=*/2.0);
+  CHECK(!ev_late.worth_swapping);
+
+  // Rent paid + plenty of remaining rounds: Ski-Rental approves!
+  const RebalanceEval ev_go = evaluate_mid_decode_rebalance(
+      cur_plan.layers, cand_plan, manifest, preview, sp, no_pg, 4, 256, nullptr, /*elapsed=*/100.0, /*rem=*/200.0);
+  CHECK(ev_go.worth_swapping);
+}
+
 }  // namespace
 
 int main() {
@@ -1837,6 +1966,7 @@ int main() {
   test_p2_unified_transition_and_huber_telemetry();
   test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
   test_p3_drafter_weights_dynamic_2d_offload();
+  test_p4c_active_decode_heat_and_ski_rental();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;
