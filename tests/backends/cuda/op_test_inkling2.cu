@@ -5848,10 +5848,11 @@ void test_inkling2_moe() {
         check_grouped_prefill("nvfp4 w4a4 down16", 2, true);
       }
 
-      // The CPU path's fast dots (Gate 4) on the same rows: its quantizer gives the staged rows; its dots over
-      // the planes times the gains approximate the raw gate|up and each pair's down rows within accumulation-order
-      // tolerance (not bits); with moe_situ=exact its activation is still the fused kernel's and situ_rows' bit for
-      // bit: on the dp4a tile's tasks, and on whole experts with two task slots from 3 pairs.
+      // The hybrid workers' split-plane dots (cold_q8.cpp) on the same rows: their quantizer gives the staged rows;
+      // their dots over the planes times the gains are the raw gate|up and each pair's down rows bit for bit (the dp4a
+      // kernels' order: 32 streams, a lane's units ascending, the xor tree) and within accumulation-order tolerance of
+      // the float64 dot; with moe_situ=exact their activation is the fused kernel's and situ_rows' bit for bit: on the
+      // dp4a tile's tasks, and on whole experts with two task slots from 3 pairs.
       for (int whole : {0, 2}) {
         const std::string by = whole ? ", whole-expert tasks" : "";
         KernelOptions exact_opts = q8_opts;
