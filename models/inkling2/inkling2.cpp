@@ -742,14 +742,17 @@ bool is_q8_block_weight(int32_t dt) {
   return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
 }
 
-// Fill per-physical-layer weight byte counts and dtypes from "blk.<n>." weights in the model description.
-void populate_layer_weights(const flyx_model_desc& d, std::vector<PhysicalLayerSpec>* layers) {
+// Fill per-physical-layer weight byte counts and dtypes from target "blk.<n>." weights only (excluding companion
+// drafter/vision blocks whose tensors also use "blk.<n>." names, e.g. DSpark blk.0..2).
+void populate_layer_weights(const flyx_model_desc& d, const std::vector<uint8_t>& is_target_layer_w,
+                            std::vector<PhysicalLayerSpec>* layers) {
   const int n_phys = int(layers->size());
   bool model_has_q8 = false;
   for (int w = 0; w < d.n_weights; ++w) {
     const flyx_weight& weight = d.weights[w];
     if (!weight.t || !weight.t->name) continue;
     if (is_q8_block_weight(weight.t->dtype)) model_has_q8 = true;
+    if (size_t(w) >= is_target_layer_w.size() || !is_target_layer_w[size_t(w)]) continue;
     if (std::strncmp(weight.t->name, "blk.", 4) != 0) continue;
     char* dot = nullptr;
     const long p = std::strtol(weight.t->name + 4, &dot, 10);
@@ -792,9 +795,33 @@ void Inkling2::ensure_model_tree() const {
     spec.layers.resize(size_t(n_phys_));
     std::vector<bool> seen(size_t(n_phys_), false);
     const int core_len = core_end_ - core_start_;
+    std::vector<uint8_t> is_target_layer_w(size_t(std::max(d.n_weights, 0)), 0);
+    auto mark_tw = [&](int w) {
+      if (w >= 0 && size_t(w) < is_target_layer_w.size()) is_target_layer_w[size_t(w)] = 1;
+    };
     for (size_t v = 0; v < visits_.size(); ++v) {
       const auto& a = d.blocks[visits_[v].attn].rel_attn;
       const auto& m = d.blocks[visits_[v].moe].moe;
+      for (int w : {a.q_norm_in.w, a.k_norm_in.w, a.v_norm_in.w, a.k_conv_proj, a.v_conv_proj, a.q, a.k, a.v, a.o,
+                    a.gate, a.rel, a.rel_bias, a.q_clip_w, a.rel_clip_w, a.sink_proj, a.k_conv, a.v_conv, a.post_conv,
+                    a.res_query, a.loop_msg_query})
+        mark_tw(w);
+      for (int j = 0; j < 3; ++j) {
+        mark_tw(a.loop_ctrl_down[j]);
+        mark_tw(a.loop_ctrl_gain[j]);
+        mark_tw(a.loop_ctrl_forget[j]);
+      }
+      for (const auto& lr : a.lora) {
+        mark_tw(lr.a);
+        mark_tw(lr.b);
+      }
+      for (int w : {m.norm.w, m.router, m.router_bias, m.gate_up, m.down, m.post_conv, m.res_query, m.loop_ctrl_down,
+                    m.loop_ctrl_gain, m.loop_ctrl_forget})
+        mark_tw(w);
+      for (const auto& lr : m.lora) {
+        mark_tw(lr.a);
+        mark_tw(lr.b);
+      }
       if (a.loop_rank > spec.gate_rank) spec.gate_rank = a.loop_rank;
       const int iv = int(v);
       const int p = iv < core_start_ ? iv : iv < core_start_ + n_passes_ * core_len
@@ -826,7 +853,7 @@ void Inkling2::ensure_model_tree() const {
         ls.expert_prior.assign(m.expert_prior, m.expert_prior + m.n_experts);
       }
     }
-    populate_layer_weights(d, &spec.layers);
+    populate_layer_weights(d, is_target_layer_w, &spec.layers);
     const auto layers = pass_layers();
     auto align256 = [](uint64_t b) { return (b + 255ull) & ~255ull; };
     uint64_t embed_norm = 0, head_norm = 0;

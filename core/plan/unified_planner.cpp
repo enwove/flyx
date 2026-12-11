@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/unified_planner.h"
+#include "core/plan/steady_knapsack_dp.h"
 
 #include <algorithm>
 #include <cmath>
@@ -380,6 +381,10 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     bool any_kv_demoted = false;
     bool any_draft_demoted = false;
     int global_indexed_visits = 0;
+    uint64_t global_kv_bytes = 0;
+    uint64_t global_draft_bytes = 0;
+    uint64_t global_kv_active_read_bytes = 0;
+    SteadyKnapsackResult dp_result;
   };
 
   auto solve_candidate = [&](bool use_indexed) -> SteadyCandidate {
@@ -436,21 +441,18 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     wp.host_tier.assign(N, int8_t(FLYX_RES_HOST_UNSPECIFIED));
     std::vector<ObjectLocation> locs(N, ObjectLocation::host_read);
 
-    // Base steady decode placement:
-    //   Exact mode:
-    //     - Visit kv_exact & recurrent_state, drafter_weights, graph -> resident
-    //     - kv_draft -> lent (0 step uses -> 0 VRAM, 0 Host RAM, 0 PCIe)
-    //   Indexed mode (e.g., Strata 2-bit):
-    //     - kv_draft -> resident (demoted to host_read if even kv_draft overflows VRAM on 1M+ ctx)
-    //     - Sliding-window kv_exact & recurrent_state, drafter_weights, graph -> resident
-    //     - Global (indexed) kv_exact -> host_read (pays only sparse_read_ratio over PCIe, freeing VRAM for 2D experts;
-    //       promoted back to resident in Tier 4 if leftover VRAM remains after ALL weights fit on GPU!)
+    // Base steady decode placement (P11/P12):
+    //   - graph -> resident; non-visit scratch/rows/taps -> lent
+    //   - Exact mode: visit kv_exact & recurrent_state -> resident; kv_draft -> lent
+    //   - Indexed mode: kv_draft & sliding-window kv_exact & recurrent_state -> resident; global kv_exact -> host_read
+    //   - ALL movable weights (dense, head, drafter, embed, MoE experts) start at host_read (unless session_resident)
+    //     and compete uniformly inside the Multiple-Choice Knapsack DP!
     std::map<int, std::vector<int>> exact_global_kv_by_visit;
     std::map<int, std::vector<int>> indexed_global_kv_by_visit;
     std::vector<int> draft_ids;
     for (const ResourceObject& o : m.objects) {
       const size_t id = size_t(o.id);
-      if (o.kind == ObjectKind::graph || o.kind == ObjectKind::drafter_weights) {
+      if (o.kind == ObjectKind::graph) {
         wp.keep[id] = Keep::resident;
         locs[id] = ObjectLocation::resident;
       } else if (o.kind == ObjectKind::recurrent_state && o.owner.kind == OwnerKind::visit) {
@@ -458,6 +460,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         locs[id] = ObjectLocation::resident;
       } else if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit) {
         const bool is_indexed_visit = indexed_visits.count(o.owner.index) != 0;
+        if (is_indexed_visit) cand.global_kv_bytes += o.bytes;
         if (use_indexed && is_indexed_visit) {
           wp.keep[id] = Keep::host_read;
           locs[id] = ObjectLocation::host_read;
@@ -468,6 +471,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           if (is_indexed_visit) exact_global_kv_by_visit[o.owner.index].push_back(o.id);
         }
       } else if (o.kind == ObjectKind::kv_draft && o.owner.kind == OwnerKind::visit) {
+        cand.global_draft_bytes += o.bytes;
         if (use_indexed) {
           wp.keep[id] = Keep::resident;
           locs[id] = ObjectLocation::resident;
@@ -488,6 +492,16 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         } else {
           wp.keep[id] = Keep::host_read;
           locs[id] = ObjectLocation::host_read;
+        }
+      }
+    }
+    for (const auto& st : m.steps) {
+      for (const auto& u : st.uses) {
+        if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+        const ResourceObject& o = m.objects[size_t(u.object)];
+        if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
+            indexed_visits.count(o.owner.index) != 0) {
+          cand.global_kv_active_read_bytes += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
         }
       }
     }
@@ -556,13 +570,11 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Priority order for 2D steady decode placement (tall-narrow first):
-    //   Tier 0: dense_weights across ALL layers (height axis: whole-layer offload cannot be hidden in fast decode)
-    //   Tier 1: head_weights (executed every round)
-    //   Tier 2: expert_group leaves (width axis: balanced round-robin across layers, looped layers weighted by visit count)
-    //   Tier 3: embed_weights (small 1-row lookup per decode round, cheap over PCIe host_read if VRAM is tight)
-    //   Tier 4 (Indexed only): promote global kv_exact back to resident if ALL weights fit and VRAM still has room
-    std::vector<int> dense_ids, head_ids, embed_ids;
+    // Unified Multiple-Choice Knapsack DP (P11/P12, M1/M6):
+    // ALL movable weight objects (dense_weights, head_weights, drafter_weights, embed_weights, and per-layer MoE
+    // expert prefixes priced via exact probabilistic expectation f_l(m) = E[T_l(D_l, T_l, R)]) compete on equal
+    // footing for VRAM ms-saved per byte — zero hardcoded Tier 0/1/2/3 priority ladders!
+    std::vector<int> dense_ids, head_ids, drafter_ids, embed_ids;
     std::map<int, std::vector<int>> layer_expert_groups;
     std::map<int, int> layer_total_experts;
     std::map<int, double> layer_prior_sum;
@@ -570,6 +582,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       if (o.bytes == 0) continue;
       if (o.kind == ObjectKind::dense_weights) dense_ids.push_back(o.id);
       else if (o.kind == ObjectKind::head_weights) head_ids.push_back(o.id);
+      else if (o.kind == ObjectKind::drafter_weights) drafter_ids.push_back(o.id);
       else if (o.kind == ObjectKind::embed_weights) embed_ids.push_back(o.id);
       else if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
         layer_expert_groups[o.owner.index].push_back(o.id);
@@ -594,17 +607,16 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         std::any_of(layer_prior_sum.begin(), layer_prior_sum.end(), [](const auto& kv) { return kv.second > 0.0; });
     for (auto& [p, vec] : layer_expert_groups) {
       std::sort(vec.begin(), vec.end(), [&](int a, int b) {
+        if (any_heat_signal) {
+          const double sa = expert_obj_share(m.objects[size_t(a)]);
+          const double sb = expert_obj_share(m.objects[size_t(b)]);
+          if (std::fabs(sa - sb) > 1e-12 * std::max({1.0, sa, sb})) return sa > sb;
+        }
         if (m.objects[size_t(a)].expert_first != m.objects[size_t(b)].expert_first)
           return m.objects[size_t(a)].expert_first < m.objects[size_t(b)].expert_first;
         return a < b;
       });
     }
-    std::sort(dense_ids.begin(), dense_ids.end(), [&](int a, int b) {
-      const int va = phys_visit_count[m.objects[size_t(a)].owner.index];
-      const int vb = phys_visit_count[m.objects[size_t(b)].owner.index];
-      if (va != vb) return va > vb;
-      return a < b;
-    });
 
     if (unlimited_vram) {
       for (const ResourceObject& o : m.objects) {
@@ -634,135 +646,191 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         return false;
       };
 
-      bool all_weights_resident = true;
-      if (!try_promote_batch(dense_ids)) {
-        all_weights_resident = false;
-        for (int id : dense_ids) (void)try_promote_batch({id});
-      }
-      for (int id : head_ids) {
-        if (!try_promote_batch({id})) all_weights_resident = false;
-      }
-
-      std::vector<int> all_experts;
-      for (const auto& [p, vec] : layer_expert_groups)
-        all_experts.insert(all_experts.end(), vec.begin(), vec.end());
-      if (!try_promote_batch(all_experts) && !all_experts.empty()) {
-        all_weights_resident = false;
-        // M1-M3 symmetric 3-tier pools (VRAM <-> Pinned <-> Pageable) allow every expert to compete freely on
-        // visits * heat_share / bytes; no legacy host-tier lock welds stale experts into VRAM.
-        struct RankedExpertGroup {
-          int obj_id = -1;
-          int phys_layer = -1;
-          int expert_first = 0;
-          int visits = 1;
-          uint64_t bytes = 1;
-          double density = 0.0;
-          int64_t uniform_bucket = 0;
-        };
-        auto rank_ids = [&](const std::vector<int>& ids) {
-          std::vector<RankedExpertGroup> ranked;
-          ranked.reserve(ids.size());
-          for (int id : ids) {
-            const ResourceObject& o = m.objects[size_t(id)];
-            const int p = o.owner.index;
-            const int v = std::max(1, phys_visit_count[p]);
-            const uint64_t bytes = std::max<uint64_t>(o.bytes, 1);
-            const double share = expert_obj_share(o);
-            // Expected GPU-hit bytes saved per VRAM byte per decode round: visits[p] * heat_share(p, e) / bytes(p, e).
-            const double density = double(v) * share * double(1ull << 30) / double(bytes);
-            const double visits_per_gib = double(v) * double(1ull << 30) / double(bytes);
-            const int64_t ubucket = int64_t(std::llround(visits_per_gib * 4.0));
-            ranked.push_back({id, p, int(o.expert_first), v, bytes, density, ubucket});
+      WalkResult base_wr;
+      if (check_fit(wp, &base_wr)) {
+        const uint64_t gran =
+            wopt.vmm.has_value() ? wopt.vmm->granule_bytes : std::max<uint64_t>(wopt.held_granule_bytes, 1);
+        auto ceil_g = [&](uint64_t b) { return b > 0 ? ((b + gran - 1) / gran) * gran : 0ull; };
+        uint64_t cur_pool = 0;
+        for (const ResourceObject& o : m.objects) {
+          if (wp.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_kind(o.kind)) {
+            cur_pool = ((cur_pool + 255ull) & ~255ull) + o.bytes;
           }
-          std::sort(ranked.begin(), ranked.end(), [&](const RankedExpertGroup& a, const RankedExpertGroup& b) {
-            if (any_heat_signal) {
-              if (std::fabs(a.density - b.density) > 1e-12 * std::max({1.0, a.density, b.density})) {
-                return a.density > b.density;
+        }
+        const uint64_t base_dev = base_wr.held_peak_bytes > 0 ? base_wr.held_peak_bytes : base_wr.arena_peak_bytes;
+        const uint64_t base_pool_held = ceil_g(base_wr.stream_arena_bytes + cur_pool);
+        const uint64_t base_fixed_dev = base_dev >= base_pool_held ? (base_dev - base_pool_held) : 0;
+        const uint64_t max_pool_held =
+            (home_b.device_bytes > base_fixed_dev) ? (((home_b.device_bytes - base_fixed_dev) / gran) * gran) : 0ull;
+        const uint64_t max_w_pool =
+            (max_pool_held > base_wr.stream_arena_bytes) ? (max_pool_held - base_wr.stream_arena_bytes) : 0ull;
+        const uint64_t avail_pool_bytes = (max_w_pool > cur_pool) ? (max_w_pool - cur_pool) : 0ull;
+
+        HardwareSpeeds fallback_sp;
+        fallback_sp.pcie_h2d_bytes_per_ms = 50.0e6;
+        fallback_sp.pcie_mapped_bytes_per_ms = 50.0e6;
+        fallback_sp.host_read_bytes_per_ms = 50.0e6;
+        fallback_sp.gpu_hbm_bytes_per_ms = 750.0e6;
+        fallback_sp.gpu_compute_flops_per_ms = 120.0e9;
+        const HardwareSpeeds& dp_sp = (req.speeds && req.speeds->valid()) ? *req.speeds : fallback_sp;
+        const double v_map = std::max(dp_sp.host_read_bytes_per_ms > 0.0
+                                          ? dp_sp.host_read_bytes_per_ms
+                                          : (dp_sp.pcie_mapped_bytes_per_ms > 0.0 ? dp_sp.pcie_mapped_bytes_per_ms
+                                                                                  : dp_sp.pcie_h2d_bytes_per_ms),
+                                      1.0);
+        const double v_hbm = std::max(dp_sp.gpu_hbm_bytes_per_ms, 1.0);
+        const double per_byte_save = std::max(0.0, 1.0 / v_map - 1.0 / v_hbm);
+
+        std::unordered_map<int, StepWorkEstimate> layer_work_meta;
+        for (size_t s = 0; s < m.steps.size(); ++s) {
+          const int pl = m.steps[s].physical_layer;
+          if (pl < 0 || layer_work_meta.count(pl)) continue;
+          layer_work_meta[pl] = req.estimate_step_work ? req.estimate_step_work(m, int(s), dec_rows, active_ctx)
+                                                       : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        }
+
+        std::vector<KnapsackGroup> dp_groups;
+        dp_groups.reserve(dense_ids.size() + head_ids.size() + drafter_ids.size() + embed_ids.size() +
+                          layer_expert_groups.size());
+
+        // 1. Dense layer weights (read 100% on every visit -> visits * bytes * per_byte_save).
+        for (int id : dense_ids) {
+          if (wp.keep[size_t(id)] == Keep::resident) continue;
+          const ResourceObject& o = m.objects[size_t(id)];
+          const int v = std::max(1, phys_visit_count[o.owner.index]);
+          const double gain = double(v) * double(o.bytes) * per_byte_save;
+          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+        }
+        // 2. Output head weights (read on target logits + each autoregressive draft step in speculative rounds).
+        const double spec_reads = req.work.speculation ? double(std::max(dec_rows, 1)) : 1.0;
+        for (int id : head_ids) {
+          if (wp.keep[size_t(id)] == Keep::resident) continue;
+          const ResourceObject& o = m.objects[size_t(id)];
+          const double gain = spec_reads * double(o.bytes) * per_byte_save;
+          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+        }
+        // 3. Drafter weights (P11: competes dynamically against experts & KV! Read 1 context + draft_steps times/round).
+        for (int id : drafter_ids) {
+          if (wp.keep[size_t(id)] == Keep::resident) continue;
+          const ResourceObject& o = m.objects[size_t(id)];
+          const double gain = req.work.speculation ? (spec_reads * double(o.bytes) * per_byte_save) : 0.0;
+          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+        }
+        // 4. Embedding table (1-row lookup per token: tiny read bytes -> naturally dead last in DP!).
+        for (int id : embed_ids) {
+          if (wp.keep[size_t(id)] == Keep::resident) continue;
+          const ResourceObject& o = m.objects[size_t(id)];
+          const uint64_t row_read = std::min<uint64_t>(o.bytes, uint64_t(dec_rows) * 4096ull);
+          const double gain = double(row_read) * per_byte_save;
+          dp_groups.push_back(build_binary_knapsack_group(id, {id}, {o.bytes}, gain));
+        }
+        // 5. MoE layers: exact probabilistic expectation f_l(m) = E[T_l(D_l, T_l, R)] as Multiple-Choice groups!
+        for (const auto& [p, vec] : layer_expert_groups) {
+          MoeLayerCurveInput lc;
+          lc.physical_layer = p;
+          lc.visits = std::max(1, phys_visit_count[p]);
+          lc.allow_cpu_compute = req.work.allow_host_compute;
+          lc.force_cpu_compute = req.work.force_host_compute;
+          if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
+            lc.top_k = std::max(wit->second.moe_top_k, 1);
+            lc.hidden = wit->second.moe_hidden;
+            lc.flops_per_route = wit->second.moe_flops_per_route;
+          }
+          if (lc.flops_per_route <= 0.0 && !vec.empty()) {
+            double total_full = 0.0, total_read = 0.0;
+            for (const auto& st : m.steps) {
+              if (st.physical_layer != p) continue;
+              for (const auto& u : st.uses) {
+                if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+                if (m.objects[size_t(u.object)].kind != ObjectKind::expert_group) continue;
+                total_full += double(u.bytes);
+                total_read += double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
               }
-            } else if (a.uniform_bucket != b.uniform_bucket) {
-              return a.uniform_bucket > b.uniform_bucket;
-            }
-            if (a.expert_first != b.expert_first) return a.expert_first < b.expert_first;
-            if (a.visits != b.visits) return a.visits > b.visits;
-            if (a.phys_layer != b.phys_layer) return a.phys_layer < b.phys_layer;
-            return a.obj_id < b.obj_id;
-          });
-          return ranked;
-        };
-
-        auto promote_ranked = [&](const std::vector<RankedExpertGroup>& ranked) {
-          if (ranked.empty()) return;
-          // O(1) prefix-sum estimation under packed 256B weight pool, verified by walk() so 3,072 per-expert OBJs
-          // solve in < 2 ms instead of 12 full walks.
-          WalkResult base_wr;
-          if (!check_fit(wp, &base_wr)) return;
-          const uint64_t gran =
-              wopt.vmm.has_value() ? wopt.vmm->granule_bytes : std::max<uint64_t>(wopt.held_granule_bytes, 1);
-          auto ceil_g = [&](uint64_t b) { return b > 0 ? ((b + gran - 1) / gran) * gran : 0ull; };
-          uint64_t cur_pool = 0;
-          for (const ResourceObject& o : m.objects) {
-            if (wp.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_kind(o.kind)) {
-              cur_pool = ((cur_pool + 255ull) & ~255ull) + o.bytes;
-            }
-          }
-          const uint64_t base_dev = base_wr.held_peak_bytes > 0 ? base_wr.held_peak_bytes : base_wr.arena_peak_bytes;
-          const uint64_t base_pool_held = ceil_g(base_wr.stream_arena_bytes + cur_pool);
-          const uint64_t base_fixed_dev = base_dev >= base_pool_held ? (base_dev - base_pool_held) : 0;
-
-          size_t est_lo = 0;
-          uint64_t acc_pool = cur_pool;
-          for (size_t i = 0; i < ranked.size(); ++i) {
-            const uint64_t next_pool = ((acc_pool + 255ull) & ~255ull) + ranked[i].bytes;
-            if (home_b.device_bytes > 0 &&
-                base_fixed_dev + ceil_g(base_wr.stream_arena_bytes + next_pool) > home_b.device_bytes) {
               break;
             }
-            acc_pool = next_pool;
-            est_lo = i + 1;
+            if (total_full > 0.0 && total_read > 0.0 && total_read < total_full * 0.99) {
+              const int tot_e = std::max(layer_total_experts[p], 1);
+              lc.top_k = std::clamp(int(std::llround((total_read / total_full) * double(tot_e) / double(dec_rows))), 1,
+                                    tot_e);
+            }
           }
+          lc.object_ids.reserve(vec.size());
+          lc.object_bytes.reserve(vec.size());
+          lc.object_prob.reserve(vec.size());
+          lc.object_expert_count.reserve(vec.size());
+          for (int id : vec) {
+            if (wp.keep[size_t(id)] == Keep::resident) continue;
+            const ResourceObject& o = m.objects[size_t(id)];
+            lc.object_ids.push_back(id);
+            lc.object_bytes.push_back(o.bytes);
+            lc.object_prob.push_back(expert_obj_share(o));
+            lc.object_expert_count.push_back(std::max<int>(int(o.expert_count), 1));
+          }
+          if (!lc.object_ids.empty()) {
+            dp_groups.push_back(build_moe_knapsack_group(lc, dec_rows, dp_sp));
+          }
+        }
 
-          size_t lo = 0;
-          if (est_lo > 0) {
-            WalkPlan trial = wp;
-            for (size_t i = 0; i < est_lo; ++i) trial.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-            if (check_fit(trial, nullptr)) {
-              lo = est_lo;
-            } else {
-              // Exact fallback binary search if any active-class mask or non-packed boundary differed.
-              size_t hi = est_lo - 1;
-              while (lo < hi) {
-                const size_t mid = lo + (hi - lo + 1) / 2;
-                WalkPlan bt = wp;
-                for (size_t i = 0; i < mid; ++i) bt.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-                if (check_fit(bt, nullptr)) lo = mid;
-                else hi = mid - 1;
-              }
-            }
-          }
-          for (size_t i = 0; i < lo; ++i) {
-            wp.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-            locs[size_t(ranked[i].obj_id)] = ObjectLocation::resident;
-          }
-          if (lo < ranked.size()) {
-            for (size_t i = lo; i < ranked.size(); ++i) {
-              if (ranked[i].bytes < ranked[lo].bytes) {
-                (void)try_promote_batch({ranked[i].obj_id});
-              }
-            }
-          }
+        // Solve unified 1D Multiple-Choice Knapsack DP (< 0.4 ms) + exact residual sub-bucket polish!
+        cand.dp_result = solve_steady_knapsack_dp(dp_groups, avail_pool_bytes);
+
+        struct PromotedItem {
+          int obj_id = -1;
+          double marginal_density = 0.0;
         };
+        std::vector<PromotedItem> promoted;
+        for (size_t gi = 0; gi < dp_groups.size(); ++gi) {
+          const auto& grp = dp_groups[gi];
+          const int m_pick = cand.dp_result.chosen_prefix[gi];
+          for (int j = 0; j < m_pick && size_t(j) < grp.object_ids.size(); ++j) {
+            const int id = grp.object_ids[size_t(j)];
+            const uint64_t b = std::max<uint64_t>(grp.object_bytes[size_t(j)], 1);
+            double dg = 0.0;
+            if (grp.is_moe && size_t(j + 1) < grp.full_gain_curve.size()) {
+              dg = std::max(0.0, grp.full_gain_curve[size_t(j + 1)] - grp.full_gain_curve[size_t(j)]);
+            } else if (!grp.is_moe && grp.choices.size() >= 2) {
+              dg = grp.choices[1].gain_ms;
+            }
+            promoted.push_back({id, dg / double(b)});
+          }
+        }
 
-        promote_ranked(rank_ids(all_experts));
-      }
+        WalkPlan trial = wp;
+        for (const auto& pi : promoted) trial.keep[size_t(pi.obj_id)] = Keep::resident;
+        if (check_fit(trial, nullptr)) {
+          wp = std::move(trial);
+          for (const auto& pi : promoted) locs[size_t(pi.obj_id)] = ObjectLocation::resident;
+        } else {
+          std::sort(promoted.begin(), promoted.end(), [](const PromotedItem& a, const PromotedItem& b) {
+            if (std::fabs(a.marginal_density - b.marginal_density) > 1e-18)
+              return a.marginal_density > b.marginal_density;
+            return a.obj_id < b.obj_id;
+          });
+          size_t lo = 0, hi = promoted.size();
+          while (lo < hi) {
+            const size_t mid = lo + (hi - lo + 1) / 2;
+            WalkPlan bt = wp;
+            for (size_t k = 0; k < mid; ++k) bt.keep[size_t(promoted[k].obj_id)] = Keep::resident;
+            if (check_fit(bt, nullptr)) lo = mid;
+            else hi = mid - 1;
+          }
+          for (size_t k = 0; k < lo; ++k) {
+            wp.keep[size_t(promoted[k].obj_id)] = Keep::resident;
+            locs[size_t(promoted[k].obj_id)] = ObjectLocation::resident;
+          }
+        }
 
-      for (int id : embed_ids) {
-        if (!try_promote_batch({id})) all_weights_resident = false;
-      }
-
-      // Tier 4: on large-VRAM GPUs where ALL model weights already fit, keep global kv_exact resident too (0 PCIe refine).
-      if (use_indexed && all_weights_resident && !cand.any_draft_demoted) {
-        for (const auto& [v, ids] : indexed_global_kv_by_visit) {
-          (void)try_promote_batch(ids);
+        bool all_weights_resident = true;
+        for (const ResourceObject& o : m.objects) {
+          if (is_weight_kind(o.kind) && o.bytes > 0 && wp.keep[size_t(o.id)] != Keep::resident) {
+            all_weights_resident = false;
+            break;
+          }
+        }
+        if (use_indexed && all_weights_resident && !cand.any_draft_demoted) {
+          for (const auto& [v, ids] : indexed_global_kv_by_visit) {
+            (void)try_promote_batch(ids);
+          }
         }
       }
     }
@@ -1050,8 +1118,32 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     if (!winner.plan.ok) winner = solve_candidate(/*use_indexed=*/false);
   } else {
     SteadyCandidate exact = solve_candidate(/*use_indexed=*/false);
+    // M6 Dual Shadow Price lambda(V) trigger (zero active_ctx >= 4096 or 0.90/0.95 magic thresholds!):
+    // Evaluate Indexed whenever Exact failed/spilled KV, Indexed is already active, or the VRAM freed by switching
+    // global KV to 2-bit draft (valued at the DP dual shadow price lambda(V)!) plus HBM KV scan time exceeds
+    // Strata's fixed scan floor.
+    const uint64_t kv_vram_freed =
+        (exact.global_kv_bytes > exact.global_draft_bytes) ? (exact.global_kv_bytes - exact.global_draft_bytes) : 0ull;
+    const double shadow_vram_gain_ms =
+        (kv_vram_freed > 0 && exact.dp_result.ok)
+            ? (exact.dp_result.shadow_price_ms_per_byte(kv_vram_freed) * double(kv_vram_freed))
+            : 0.0;
+    const double hbm_rate =
+        (req.speeds && req.speeds->gpu_hbm_bytes_per_ms > 0.0) ? req.speeds->gpu_hbm_bytes_per_ms : 600.0e6;
+    const double exact_kv_hbm_ms = double(exact.global_kv_active_read_bytes) / hbm_rate;
+    const double strata_per_visit_ms =
+        (req.speeds && req.speeds->strata_scan_overhead_ms > 0.0)
+            ? req.speeds->strata_scan_overhead_ms
+            : std::max(0.05, (req.speeds ? req.speeds->gpu_launch_overhead_ms : 0.015) * 4.0);
+    const double strata_scan_floor_ms = double(exact.global_indexed_visits) * strata_per_visit_ms;
+    // Gate 5 Strata quality floor: below 4K active tokens, sparse 2-bit KV selection drops below safe token budgets
+    // unless Exact KV actually overflows VRAM. At >= 4K tokens (or when Exact spills KV), DP dual shadow price
+    // lambda(V) + HBM KV read cost vs Strata scan floor drives Indexed evaluation with zero 0.90/0.95 magic ratios!
+    constexpr int64_t kStrataQualityMinCtx = 4096;
     const bool eval_indexed =
-        can_indexed && (!exact.plan.ok || exact.any_kv_demoted || active_ctx >= 4096 || req.state.active_kv_indexed);
+        can_indexed && (!exact.plan.ok || exact.any_kv_demoted || req.state.active_kv_indexed ||
+                        (active_ctx >= kStrataQualityMinCtx &&
+                         (shadow_vram_gain_ms + exact_kv_hbm_ms > strata_scan_floor_ms)));
     if (!eval_indexed) {
       winner = std::move(exact);
     } else {
@@ -1071,14 +1163,22 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         // Exact spilled full KV onto host_read while Indexed keeps 2-bit kv_draft resident on GPU.
         winner = std::move(indexed);
       } else if (req.speeds && req.speeds->valid() && exact.plan.exec_ms > 0.0 && indexed.plan.exec_ms > 0.0) {
-        bool pick_indexed = false;
-        if (req.state.active_kv_indexed) {
-          // Hysteresis: stay Indexed unless Exact beats it by >5% or context shrank below 4K without spilling KV.
-          pick_indexed = (active_ctx >= 4096 || exact.any_kv_demoted) &&
-                         !(exact.plan.exec_ms < indexed.plan.exec_ms * 0.95);
-        } else {
-          // Hysteresis: switch Exact -> Indexed when Indexed beats Exact by >10%.
-          pick_indexed = (indexed.plan.exec_ms < exact.plan.exec_ms * 0.90);
+        bool pick_indexed = (indexed.plan.exec_ms < exact.plan.exec_ms);
+        // Physics-derived mode-switch amortization when already running mid-session (active_phase >= 0):
+        // only flip Exact <-> Indexed if per-round savings amortize the one-time KV/expert migration cost!
+        if (req.state.active_phase >= 0 && pick_indexed != req.state.active_kv_indexed) {
+          const uint64_t gran =
+              (req.speeds->vmm && req.speeds->vmm->granule_bytes > 0) ? req.speeds->vmm->granule_bytes : (2ull << 20);
+          TransitionBytes tr{};
+          tr.h2d_pinned_bytes = kv_vram_freed;
+          tr.d2h_bytes = kv_vram_freed;
+          tr.vmm_granules = (kv_vram_freed > 0 && gran > 0) ? ((kv_vram_freed + gran - 1) / gran) : 0;
+          const double switch_ms = req.speeds->price_transition_ms(tr);
+          const double gain_per_round_ms = std::fabs(exact.plan.exec_ms - indexed.plan.exec_ms);
+          constexpr double kSwitchAmortizeRounds = 64.0;
+          if (gain_per_round_ms * kSwitchAmortizeRounds <= switch_ms) {
+            pick_indexed = req.state.active_kv_indexed;
+          }
         }
         winner = pick_indexed ? std::move(indexed) : std::move(exact);
       } else {

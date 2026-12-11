@@ -20,6 +20,7 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
+#include "core/plan/steady_knapsack_dp.h"
 #include "core/plan/step_work.h"
 #include "core/plan/unified_planner.h"
 
@@ -1637,6 +1638,7 @@ void test_p2_cold_roofline_multistrategy_and_gate4() {
   // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
   HardwareSpeeds gather_sp = pcie5;
   gather_sp.pcie_mapped_bytes_per_ms = 32.0e6;
+  gather_sp.host_read_bytes_per_ms = 32.0e6;
   gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
   gather_sp.gather_overhead_ms = 0.090;
   gather_sp.gather_save_per_cold_ms = 0.015;
@@ -1685,6 +1687,136 @@ void test_p2_unified_transition_and_huber_telemetry() {
   CHECK(sp.pcie_h2d_bytes_per_ms < h2d_before);
 }
 
+void test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price() {
+  // 1. Non-convex Gather cliff polarization:
+  //    2 identical MoE layers (16 experts x 16 MiB = 256 MiB each, uniform routing) under 256 MiB budget.
+  //    With Gather fixed overhead (0.25 ms) beating slow mapped read (18 GB/s) when cold experts are present,
+  //    splitting 8+8 pays the Gather cliff on BOTH layers, whereas polarizing 16+0 eliminates one cliff completely!
+  HardwareSpeeds sp{};
+  sp.pcie_h2d_bytes_per_ms = 54.0e6;
+  sp.pcie_mapped_bytes_per_ms = 18.0e6;
+  sp.host_read_bytes_per_ms = 18.0e6;
+  sp.gpu_hbm_bytes_per_ms = 750.0e6;
+  sp.gpu_compute_flops_per_ms = 120.0e9;
+  sp.gather_overhead_ms = 0.250;
+  sp.gather_save_per_cold_ms = 0.040;
+  sp.cpu_cold_bit_exact_with_gpu = false;
+
+  auto make_layer = [](int phys, int base_id) {
+    MoeLayerCurveInput lc;
+    lc.physical_layer = phys;
+    lc.visits = 1;
+    lc.top_k = 4;
+    lc.hidden = 2048;
+    lc.flops_per_route = 6.0 * 2048.0 * 768.0;
+    for (int e = 0; e < 16; ++e) {
+      lc.object_ids.push_back(base_id + e);
+      lc.object_bytes.push_back(16ull << 20);
+      lc.object_prob.push_back(1.0 / 16.0);
+      lc.object_expert_count.push_back(1);
+    }
+    return lc;
+  };
+  const MoeLayerCurveInput l0 = make_layer(0, 0);
+  const MoeLayerCurveInput l1 = make_layer(1, 16);
+  const std::vector<double> f0 = compute_moe_expected_latency_curve(l0, /*decode_rows=*/4, sp);
+  // Verify non-convex cliff: 16+0 total latency < 8+8 total latency!
+  CHECK(f0[16] + f0[0] < f0[8] + f0[8]);
+
+  std::vector<KnapsackGroup> groups;
+  groups.push_back(build_moe_knapsack_group(l0, /*decode_rows=*/4, sp));
+  groups.push_back(build_moe_knapsack_group(l1, /*decode_rows=*/4, sp));
+
+  const SteadyKnapsackResult tight = solve_steady_knapsack_dp(groups, 256ull << 20);
+  CHECK(tight.ok);
+  CHECK(tight.chosen_prefix.size() == 2);
+  // DP must polarize to (16, 0) or (0, 16) instead of naive linear greedy (8, 8)!
+  CHECK((tight.chosen_prefix[0] == 16 && tight.chosen_prefix[1] == 0) ||
+        (tight.chosen_prefix[0] == 0 && tight.chosen_prefix[1] == 16));
+  // Tight VRAM has strictly positive dual shadow price lambda(V) > 0.
+  CHECK(tight.shadow_price_ms_per_byte(64ull << 20) > 0.0);
+
+  // Abundant VRAM (1024 MiB > 512 MiB total): both layers 100% resident and marginal shadow price == 0!
+  const SteadyKnapsackResult ample = solve_steady_knapsack_dp(groups, 1024ull << 20);
+  CHECK(ample.ok);
+  CHECK(ample.chosen_prefix[0] == 16 && ample.chosen_prefix[1] == 16);
+  CHECK(ample.shadow_price_ms_per_byte(64ull << 20) == 0.0);
+}
+
+void test_p3_drafter_weights_dynamic_2d_offload() {
+  auto build_drafter_manifest = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    auto add_obj = [&](const char* name, ObjectKind k, ObjectOwner o, uint64_t bytes, uint32_t ef = 0, uint32_t ec = 0) {
+      ResourceObject obj;
+      obj.id = int(m.objects.size());
+      obj.name = name;
+      obj.kind = k;
+      obj.owner = o;
+      obj.part = int(ef);
+      obj.bytes = bytes;
+      obj.expert_first = ef;
+      obj.expert_count = ec;
+      obj.key = interfaces::default_object_key(k, o, int(ef));
+      m.objects.push_back(obj);
+      return obj.id;
+    };
+    const int dense0 = add_obj("L0 dense", ObjectKind::dense_weights, {OwnerKind::layer, 0}, 128ull << 20);
+    const int drafter = add_obj("drafter", ObjectKind::drafter_weights, {OwnerKind::model, 0}, 256ull << 20);
+    std::vector<int> exps;
+    for (int e = 0; e < 8; ++e) {
+      exps.push_back(add_obj("L0 exp", ObjectKind::expert_group, {OwnerKind::layer, 0}, 32ull << 20, uint32_t(e), 1));
+    }
+    // Looped layer 0 visited twice -> dense0 has 2x value/byte vs drafter's 1x!
+    for (int v = 0; v < 2; ++v) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.visit = v;
+      st.physical_layer = 0;
+      st.rows = std::max(mr.rows, 1);
+      st.uses.push_back({dense0, 0, 128ull << 20, Access::read, 0, 128ull << 20, 0, 0});
+      for (int eid : exps) {
+        st.uses.push_back({eid, 0, 32ull << 20, Access::read, 0, 4ull << 20, 0, 0});
+      }
+      m.steps.push_back(std::move(st));
+    }
+    ResourceStep sd;
+    sd.kind = StepKind::drafter_round;
+    sd.rows = std::max(mr.rows, 1);
+    sd.uses.push_back({drafter, 0, 256ull << 20, Access::read, 0, 256ull << 20, 0, 0});
+    m.steps.push_back(std::move(sd));
+    return m;
+  };
+
+  HardwareSpeeds sp = make_test_speeds();
+  UnifiedPlanner planner;
+
+  // 1. Comfortable decode VRAM (500 MiB): DP promotes looped dense (128 MiB) + drafter (256 MiB) + experts!
+  PlanRequest req_fit;
+  req_fit.speeds = &sp;
+  req_fit.build_manifest = build_drafter_manifest;
+  req_fit.work.rows = 4;
+  req_fit.work.pos_begin = 512;
+  req_fit.work.max_ctx = 4096;
+  req_fit.work.is_decode_round = true;
+  req_fit.work.speculation = true;
+  req_fit.state.budgets = {500ull << 20, 4096ull << 20, 8192ull << 20};
+  req_fit.state.home_budgets = req_fit.state.budgets;
+  const UnifiedPlan p_fit = planner.solve_steady_layout(req_fit, 512);
+  CHECK(p_fit.ok);
+  CHECK(p_fit.walk_plan.keep[0] == Keep::resident);  // dense0 resident
+  CHECK(p_fit.walk_plan.keep[1] == Keep::resident);  // drafter_weights promoted by DP!
+
+  // 2. Ultra-tight VRAM (200 MiB < 128 + 256): old hardcoded drafter_weights->resident failed or starved dense;
+  //    dynamic DP keeps higher-density looped dense0 resident and demotes drafter_weights to Keep::host_read!
+  PlanRequest req_tight = req_fit;
+  req_tight.state.budgets = {200ull << 20, 4096ull << 20, 8192ull << 20};
+  req_tight.state.home_budgets = req_tight.state.budgets;
+  const UnifiedPlan p_tight = planner.solve_steady_layout(req_tight, 512);
+  CHECK(p_tight.ok);
+  CHECK(p_tight.walk_plan.keep[0] == Keep::resident);   // dense0 (2x visits) kept resident
+  CHECK(p_tight.walk_plan.keep[1] == Keep::host_read);  // drafter_weights dynamically demoted to host_read!
+}
+
 }  // namespace
 
 int main() {
@@ -1703,6 +1835,8 @@ int main() {
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
   test_p2_cold_roofline_multistrategy_and_gate4();
   test_p2_unified_transition_and_huber_telemetry();
+  test_p3_dp_knapsack_gather_cliff_polarization_and_shadow_price();
+  test_p3_drafter_weights_dynamic_2d_offload();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

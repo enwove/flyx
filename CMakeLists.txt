@@ -209,6 +209,7 @@ add_library(flyx_core STATIC
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
   core/plan/step_work.cpp
+  core/plan/steady_knapsack_dp.cpp
   core/plan/residency_solver.cpp
   core/plan/resource_walk.cpp
   core/plan/stream_arena.cpp

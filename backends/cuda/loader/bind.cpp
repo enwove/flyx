@@ -2710,7 +2710,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     const bool host_embed = b.kind == FLYX_BLOCK_EMBED && !resident;
     WeightLoader& layers = archive || movable >= 0 ? *streaming : L;
     if (archive || movable >= 0) layers.select_resident_cache(!archive && resident);
-    m->packing = !archive && movable < 0;
+    // On the paged path, keep standalone HeadBlock allocations in m->allocs even when a drafter keeps head out of
+    // LayerRing (`movable < 0`), so bind_paged_weights migrates head_weights cleanly without duplicating VRAM.
+    const bool unpack_head = movable_weights && movable < 0 && b.kind == FLYX_BLOCK_HEAD;
+    m->packing = !archive && movable < 0 && !unpack_head;
     switch (b.kind) {
       case FLYX_BLOCK_EMBED: {
         EmbedBlock e;

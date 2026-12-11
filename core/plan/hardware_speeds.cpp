@@ -146,19 +146,19 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
     return out;
   }
 
-  // Strategy B1: GPU zero-copy mapped read over PCIe (in-place kernel rate).
-  const double v_map = (pcie_mapped_bytes_per_ms > kMinRate)
-                           ? pcie_mapped_bytes_per_ms
-                           : ((host_read_bytes_per_ms > kMinRate) ? host_read_bytes_per_ms
-                                                                  : std::max(pcie_h2d_bytes_per_ms, kMinRate));
+  // Strategy B1: GPU zero-copy mapped read over PCIe (prefer live MoE kernel host_read rate over generic bulk probe).
+  const double v_map = (host_read_bytes_per_ms > kMinRate)
+                           ? host_read_bytes_per_ms
+                           : ((pcie_mapped_bytes_per_ms > kMinRate) ? pcie_mapped_bytes_per_ms
+                                                                    : std::max(pcie_h2d_bytes_per_ms, kMinRate));
   const double v_h2d = std::max(pcie_h2d_bytes_per_ms > kMinRate ? pcie_h2d_bytes_per_ms : v_map, kMinRate);
   out.gpu_mapped_ms = hot + B / v_map;
 
-  // Strategy B2: Side-stream H2D gather into scratch + resident GEMM (only when probe measured gather break-even).
-  if (gather_overhead_ms > 0.0) {
+  // Strategy B2: Side-stream H2D gather into scratch + resident GEMM (only when live probe measured net savings).
+  if (gather_overhead_ms > 0.0 && gather_save_per_cold_ms > 0.0) {
     const double raw_gather =
-        gather_overhead_ms + B / v_h2d - std::max(0.0, gather_save_per_cold_ms) * std::max(0.0, expected_cold_experts);
-    out.gpu_gather_ms = hot + std::max(B / v_h2d, raw_gather);
+        out.gpu_mapped_ms + gather_overhead_ms - gather_save_per_cold_ms * std::max(0.0, expected_cold_experts);
+    out.gpu_gather_ms = std::max(hot + B / v_h2d, raw_gather);
   } else {
     out.gpu_gather_ms = std::numeric_limits<double>::infinity();
   }

@@ -14554,8 +14554,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       std::vector<int> cand_ids;
       for (const auto& o : manifest.objects) {
         if (o.bytes == 0) continue;
-        if (o.kind != interfaces::ObjectKind::head_weights && o.kind != interfaces::ObjectKind::drafter_weights &&
-            o.kind != interfaces::ObjectKind::dense_weights) {
+        // P11: drafter_weights is NOT locked into session_resident_no_host; it keeps host backing so Prefill can
+        // stream it only at StepKind::drafter_context (freeing VRAM across all 48 target layers) while Decode's
+        // unified DP dynamically promotes or offloads it against experts and KV!
+        if (o.kind != interfaces::ObjectKind::head_weights && o.kind != interfaces::ObjectKind::dense_weights) {
           continue;
         }
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);

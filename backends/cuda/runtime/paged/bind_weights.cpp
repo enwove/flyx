@@ -523,6 +523,54 @@ DrafterImageProbe probe_drafter_image(flyx_bmodel* m) {
   return out;
 }
 
+// Collect standalone HeadBlock allocations from m->allocs when a drafter kept the head out of LayerRing
+// (`keep(b.*.head)` in bind.cpp), excluding separately trimmable draft copies (coarse/draft/w8/w12) and any tied
+// EmbedBlock pointers.
+DrafterImageProbe probe_head_image(flyx_bmodel* m, std::span<const int> blocks) {
+  DrafterImageProbe out;
+  std::unordered_set<const void*> tied_embed_ptrs;
+  for (const Block& blk : m->blocks) {
+    if (const auto* e = std::get_if<EmbedBlock>(&blk)) {
+      if (e->table) tied_embed_ptrs.insert(e->table);
+      if (e->blk.data) tied_embed_ptrs.insert(e->blk.data);
+      if (e->blk.scales) tied_embed_ptrs.insert(e->blk.scales);
+      if (e->blk.e8) tied_embed_ptrs.insert(e->blk.e8);
+    }
+  }
+  std::unordered_map<const void*, size_t> off_of;
+  auto track_ptr = [&](const void* p, std::function<void(uint8_t*)> set) {
+    if (!p || tied_embed_ptrs.count(p) != 0) return;
+    auto oit = off_of.find(p);
+    if (oit == off_of.end()) {
+      auto ait = m->allocs.find(const_cast<void*>(p));
+      if (ait == m->allocs.end()) return;
+      const size_t off = (out.total_bytes + 255) & ~size_t(255);
+      out.total_bytes = off + ait->second;
+      off_of[p] = off;
+      out.planes.push_back({ait->first, off, ait->second});
+      oit = off_of.find(p);
+    }
+    out.fixups.push_back({oit->second, std::move(set)});
+  };
+  for (int bi : blocks) {
+    if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
+    auto* h = std::get_if<HeadBlock>(&m->blocks[size_t(bi)]);
+    if (!h) continue;
+    out.blocks.push_back(bi);
+    track_ptr(h->norm.w, [h](uint8_t* p) { h->norm.w = reinterpret_cast<float*>(p); });
+    track_ptr(h->w, [h](uint8_t* p) { h->w = reinterpret_cast<bf16*>(p); });
+    track_ptr(h->wb.data, [h](uint8_t* p) { h->wb.data = p; });
+    track_ptr(h->wb.scales, [h](uint8_t* p) { h->wb.scales = reinterpret_cast<const uint16_t*>(p); });
+    track_ptr(h->wb.e8, [h](uint8_t* p) { h->wb.e8 = p; });
+    track_ptr(h->lora.a_in, [h](uint8_t* p) { h->lora.a_in = reinterpret_cast<bf16*>(p); });
+    track_ptr(h->lora.a_out, [h](uint8_t* p) { h->lora.a_out = reinterpret_cast<bf16*>(p); });
+    for (bf16*& bp : h->lora.b) {
+      track_ptr(bp, [&bp](uint8_t* p) { bp = reinterpret_cast<bf16*>(p); });
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 struct PagedWeightsState {
@@ -919,7 +967,7 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st) {
       CK(cudaEventRecord(copied, gs.st));
     };
 
-    auto time_case = [&](int R, int n_cold, bool use_gather) -> double {
+    auto time_pair = [&](int R, int n_cold, double* d_med, double* g_med, double* diff_med) {
       const int M = R * K;
       GroupedGatherPlanes gate_planes, down_planes;
       const ExpertMat gate_copies = make_copies(moe.gate_up, el.layout.gu_data_off, el.layout.gu_scales_off,
@@ -928,34 +976,7 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st) {
       const ExpertMat down_copies = make_copies(moe.down, el.layout.dn_data_off, el.layout.dn_scales_off,
                                                 el.layout.dn_rs_off, el.layout.dn_data_stride,
                                                 el.layout.dn_scales_stride, M, &down_planes);
-      constexpr int kWarmup = 2;
-      constexpr int kReps = 7;
-      std::vector<double> samples;
-      samples.reserve(kReps);
-      std::vector<int> h_ids(size_t(M), 0);
-      for (int rep = 0; rep < kWarmup + kReps; ++rep) {
-        // Rotate cold & resident expert IDs per rep so L2 cache does not mask true PCIe read latency.
-        for (int r = 0; r < R; ++r) {
-          for (int k = 0; k < K; ++k) {
-            const size_t idx = (size_t(rep) * size_t(K) + size_t(r) * 3u + size_t(k)) % dev_ids.size();
-            h_ids[size_t(r * K + k)] = dev_ids[idx];
-          }
-        }
-        if (n_cold > 0) {
-          for (int c = 0; c < n_cold; ++c) {
-            const int cid = host_ids[(size_t(rep) * size_t(n_cold) + size_t(c)) % host_ids.size()];
-            const int row = c % R;
-            const int slot = (c / R) % K;
-            h_ids[size_t(row * K + slot)] = cid;
-            if (R > 1 && c < R) {
-              // Give each cold expert a second row reuse when R > 1 to mirror realistic speculative verify overlap.
-              const int row2 = (row + 1) % R;
-              const int slot2 = (slot + 1) % K;
-              h_ids[size_t(row2 * K + slot2)] = cid;
-            }
-          }
-        }
-        CK(cudaMemcpyAsync(ids, h_ids.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice, pst));
+      auto run_once = [&](bool use_gather) -> double {
         CK(cudaEventRecord(ev0, pst));
         if (use_gather) {
           gather_plan(ids, M, el.dev_resident, E, M, gather_ids, gather_slot, pst);
@@ -989,38 +1010,83 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st) {
         }
         CK(cudaEventRecord(ev1, pst));
         CK(cudaEventSynchronize(ev1));
+        float ms = 0.f;
+        CK(cudaEventElapsedTime(&ms, ev0, ev1));
+        return double(ms);
+      };
+      constexpr int kWarmup = 2;
+      constexpr int kReps = 7;
+      std::vector<double> d_samples, g_samples, diff_samples;
+      d_samples.reserve(kReps);
+      g_samples.reserve(kReps);
+      diff_samples.reserve(kReps);
+      std::vector<int> h_ids(size_t(M), 0);
+      for (int rep = 0; rep < kWarmup + kReps; ++rep) {
+        // Rotate cold & resident expert IDs per rep and alternate direct/gather order on identical routing vectors
+        // so transient PCIe/WDDM jitter and L2 cache warmth cancel out symmetrically.
+        for (int r = 0; r < R; ++r) {
+          for (int k = 0; k < K; ++k) {
+            const size_t idx = (size_t(rep) * size_t(K) + size_t(r) * 3u + size_t(k)) % dev_ids.size();
+            h_ids[size_t(r * K + k)] = dev_ids[idx];
+          }
+        }
+        if (n_cold > 0) {
+          for (int c = 0; c < n_cold; ++c) {
+            const int cid = host_ids[(size_t(rep) * size_t(n_cold) + size_t(c)) % host_ids.size()];
+            const int row = c % R;
+            const int slot = (c / R) % K;
+            h_ids[size_t(row * K + slot)] = cid;
+            if (R > 1 && c < R) {
+              const int row2 = (row + 1) % R;
+              const int slot2 = (slot + 1) % K;
+              h_ids[size_t(row2 * K + slot2)] = cid;
+            }
+          }
+        }
+        CK(cudaMemcpyAsync(ids, h_ids.data(), size_t(M) * sizeof(int), cudaMemcpyHostToDevice, pst));
+        double d_ms = 0.0, g_ms = 0.0;
+        if ((rep & 1) == 0) {
+          d_ms = run_once(false);
+          g_ms = run_once(true);
+        } else {
+          g_ms = run_once(true);
+          d_ms = run_once(false);
+        }
         if (rep >= kWarmup) {
-          float ms = 0.f;
-          CK(cudaEventElapsedTime(&ms, ev0, ev1));
-          samples.push_back(double(ms));
+          d_samples.push_back(d_ms);
+          g_samples.push_back(g_ms);
+          diff_samples.push_back(d_ms - g_ms);
         }
       }
-      std::sort(samples.begin(), samples.end());
-      return samples[samples.size() / 2];
+      auto median = [](std::vector<double>& v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+      };
+      *d_med = median(d_samples);
+      *g_med = median(g_samples);
+      *diff_med = median(diff_samples);
     };
 
     const int n1 = std::min<int>(2, std::min<int>(K, int(host_ids.size())));
-    const double d1_0 = time_case(1, 0, false);
-    const double d1_c = time_case(1, n1, false);
-    const double g1_0 = time_case(1, 0, true);
-    const double g1_c = time_case(1, n1, true);
+    double d1_0 = 0.0, g1_0 = 0.0, diff1_0 = 0.0;
+    double d1_c = 0.0, g1_c = 0.0, diff1_c = 0.0;
+    time_pair(1, 0, &d1_0, &g1_0, &diff1_0);
+    time_pair(1, n1, &d1_c, &g1_c, &diff1_c);
     const double floor1 = std::max(0.002, 0.015 * d1_0);
-    st.r1_gather_overhead = std::max(floor1, g1_0 - d1_0);
-    const double slope1 = ((d1_c - d1_0) - (g1_c - g1_0)) / double(n1);
+    st.r1_gather_overhead = std::max(floor1, -diff1_0);
+    const double slope1 = (diff1_c - diff1_0) / double(n1);
     st.r1_gather_save_per_cold = (slope1 > floor1) ? slope1 : 0.0;
 
-    double dM_0 = 0.0, dM_c = 0.0, gM_0 = 0.0, gM_c = 0.0;
+    double dM_0 = 0.0, dM_c = 0.0, gM_0 = 0.0, gM_c = 0.0, diffM_0 = 0.0, diffM_c = 0.0;
     int cM = 0;
     if (R_multi > 1 && moe_grouped_dp4a_takes(moe.gate_up, R_multi, K, H, &sc, L) &&
         moe_grouped_dp4a_takes(moe.down, R_multi, K, I, &sc, L)) {
       cM = std::min<int>(int(host_ids.size()), std::max(2, std::min(K, 8)));
-      dM_0 = time_case(R_multi, 0, false);
-      dM_c = time_case(R_multi, cM, false);
-      gM_0 = time_case(R_multi, 0, true);
-      gM_c = time_case(R_multi, cM, true);
+      time_pair(R_multi, 0, &dM_0, &gM_0, &diffM_0);
+      time_pair(R_multi, cM, &dM_c, &gM_c, &diffM_c);
       const double floorM = std::max(0.003, 0.015 * dM_0);
-      st.multi_gather_overhead = std::max(floorM, gM_0 - dM_0);
-      const double slopeM = ((dM_c - dM_0) - (gM_c - gM_0)) / double(cM);
+      st.multi_gather_overhead = std::max(floorM, -diffM_0);
+      const double slopeM = (diffM_c - diffM_0) / double(cM);
       st.multi_gather_save_per_cold = (slopeM > floorM) ? slopeM : 0.0;
       st.multi_gather_probe_rows = R_multi;
     }
@@ -1247,9 +1313,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (blocks.empty()) return;
     const auto& rec = tbl.get(tid);
     auto probe = ring->extract_blocks_for_paged(m, blocks, nullptr, 0, st.copy_stream);
-    if (probe.total_bytes > rec.logical_bytes) {
+    size_t probed_bytes = probe.total_bytes;
+    if (probed_bytes == 0 && tid == head_tid) {
+      probed_bytes = probe_head_image(m, blocks).total_bytes;
+    }
+    if (probed_bytes > rec.logical_bytes) {
       throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
-                              std::to_string(probe.total_bytes) + ") exceed manifest logical_bytes (" +
+                              std::to_string(probed_bytes) + ") exceed manifest logical_bytes (" +
                               std::to_string(rec.logical_bytes) + ")");
     }
     if (probe.host_read && rec.host_pageable) {
@@ -1342,16 +1412,27 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     const auto& rec = tbl.get(tid);
 
     auto probe = ring->extract_blocks_for_paged(m, blocks, nullptr, 0, st.copy_stream);
-    if (probe.total_bytes > rec.logical_bytes) {
+    DrafterImageProbe head_probe;
+    const bool from_head_allocs = (probe.total_bytes == 0 && kind == ObjectClass::head_weights);
+    if (from_head_allocs) {
+      head_probe = probe_head_image(m, blocks);
+    }
+    const size_t actual_total = from_head_allocs ? head_probe.total_bytes : probe.total_bytes;
+    if (actual_total == 0) {
+      // Nothing was extracted from LayerRing or standalone m->allocs (e.g., object remains in m->arena): never
+      // allocate duplicate zero-filled VRAM or host slabs for it.
+      return;
+    }
+    if (actual_total > rec.logical_bytes) {
       throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
-                              std::to_string(probe.total_bytes) + ") exceed manifest logical_bytes (" +
+                              std::to_string(actual_total) + ") exceed manifest logical_bytes (" +
                               std::to_string(rec.logical_bytes) + ")");
     }
     if (probe.host_read && rec.host_pageable) {
       throw std::logic_error("paged bind_weights: object '" + rec.name +
                              "' is read in place by the GPU (host_read) and cannot be placed in pageable memory");
     }
-    const size_t slab_bytes = std::max(probe.total_bytes, rec.logical_bytes);
+    const size_t slab_bytes = std::max(actual_total, rec.logical_bytes);
 
     DenseObject obj;
     obj.tid = tid;
@@ -1359,17 +1440,27 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     obj.layer_index = phys_layer;
     obj.weight_layers.assign(wl_list.begin(), wl_list.end());
     obj.blocks = std::move(blocks);
-    obj.packed_bytes = probe.total_bytes;
+    obj.packed_bytes = actual_total;
     if (rt.is_session_resident_object(tid)) {
       // Stays resident in every session plan: migrate directly into fixed-VA VRAM with no HostSlab allocation.
       rt.pin_resident_object(tid, slab_bytes);
       uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(tid));
-      if (slab_bytes > probe.total_bytes) {
-        CK(cudaMemsetAsync(dev_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
+      if (slab_bytes > actual_total) {
+        CK(cudaMemsetAsync(dev_dst + actual_total, 0, slab_bytes - actual_total, st.copy_stream));
       }
-      auto copied = ring->extract_blocks_for_paged(m, obj.blocks, dev_dst, slab_bytes, st.copy_stream);
-      CK(cudaStreamSynchronize(st.copy_stream));
-      obj.fixups = std::move(copied.fixups);
+      if (from_head_allocs) {
+        for (const auto& pl : head_probe.planes) {
+          CK(cudaMemcpyAsync(dev_dst + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToDevice, st.copy_stream));
+        }
+        CK(cudaStreamSynchronize(st.copy_stream));
+        for (const auto& pl : head_probe.planes) m->release(pl.src, pl.bytes);
+        obj.fixups = std::move(head_probe.fixups);
+      } else {
+        auto copied = ring->extract_blocks_for_paged(m, obj.blocks, dev_dst, slab_bytes, st.copy_stream);
+        CK(cudaStreamSynchronize(st.copy_stream));
+        obj.fixups = std::move(copied.fixups);
+      }
+      for (const auto& fix : obj.fixups) fix.set(dev_dst + fix.offset);
       st.resident_populated[tid] = slab_bytes;
     } else {
       const HostTier tier = rec.host_pageable ? HostTier::pageable : HostTier::pinned;
@@ -1378,20 +1469,29 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       }
       tbl.ensure_host_backing(tid, slab_bytes, tier);
       uint8_t* const host_dst = tbl.get(tid).host_ptr();
-      if (slab_bytes > probe.total_bytes) {
+      if (slab_bytes > actual_total) {
         // Zero-pad slack between packed weights and manifest logical_bytes so whole-object copies are deterministic.
         if (tier == HostTier::pinned)
-          CK(cudaMemsetAsync(host_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
+          CK(cudaMemsetAsync(host_dst + actual_total, 0, slab_bytes - actual_total, st.copy_stream));
         else
-          std::memset(host_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
+          std::memset(host_dst + actual_total, 0, slab_bytes - actual_total);
       }
-      auto copied = ring->extract_blocks_for_paged(m, obj.blocks, host_dst, slab_bytes, st.copy_stream);
-      CK(cudaStreamSynchronize(st.copy_stream));
+      if (from_head_allocs) {
+        for (const auto& pl : head_probe.planes) {
+          CK(cudaMemcpyAsync(host_dst + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToHost, st.copy_stream));
+        }
+        CK(cudaStreamSynchronize(st.copy_stream));
+        for (const auto& pl : head_probe.planes) m->release(pl.src, pl.bytes);
+        obj.fixups = std::move(head_probe.fixups);
+      } else {
+        auto copied = ring->extract_blocks_for_paged(m, obj.blocks, host_dst, slab_bytes, st.copy_stream);
+        CK(cudaStreamSynchronize(st.copy_stream));
+        obj.fixups = std::move(copied.fixups);
+      }
       sample_peak_host();
-      obj.fixups = std::move(copied.fixups);
       tbl.add_host_valid_range(tid, 0, slab_bytes);
     }
-    ring->release_paged_blocks(m, obj.blocks);
+    if (!from_head_allocs) ring->release_paged_blocks(m, obj.blocks);
     sample_peak_host();
 
     const size_t idx = st.dense_objs.size();
@@ -1952,7 +2052,12 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
       raise_bytes(fo, probe_dense(ew));
     } else if (kind == ObjectClass::head_weights && head_wl >= 0) {
       const int hw[1] = {head_wl};
-      raise_bytes(fo, probe_dense(hw));
+      uint64_t hb = probe_dense(hw);
+      if (hb == 0) {
+        std::vector<int> blocks(wlayers[size_t(head_wl)].blocks.begin(), wlayers[size_t(head_wl)].blocks.end());
+        hb = probe_head_image(m, blocks).total_bytes;
+      }
+      raise_bytes(fo, hb);
     } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1 && fo.owner_index >= 0 &&
                size_t(fo.owner_index) < phys_wls.size()) {
       raise_bytes(fo, probe_dense(phys_wls[size_t(fo.owner_index)]));
