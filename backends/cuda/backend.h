@@ -1020,6 +1020,10 @@ struct PagedWeightsState;
 struct PagedWeightsDeleter {
   void operator()(PagedWeightsState* p) const noexcept;
 };
+class SparseKvFetcher;
+struct SparseKvFetcherDeleter {
+  void operator()(SparseKvFetcher* p) const noexcept;
+};
 }  // namespace paged
 }  // namespace flyx::cuda
 
@@ -1730,6 +1734,7 @@ struct flyx_seq {
     release_host_pages();
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
     if (paged_strata_buf) cudaFree(paged_strata_buf);
+    sparse_kv_fetcher.reset();
     release_mapped();
     for (auto e : stage_ready)
       if (e) cudaEventDestroy(e);
@@ -1805,6 +1810,7 @@ struct flyx_seq {
   uint8_t* paged_strata_buf = nullptr;
   size_t paged_strata_buf_bytes = 0;
   int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
+  std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
   struct Mapped {
     unsigned long long va = 0, view = 0;
     size_t dev = 0, bytes = 0, va_bytes = 0, stage = 0;  // stage: the view's bytes past dev, its staging's

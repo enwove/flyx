@@ -15618,7 +15618,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       // for prefill.
       if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0 &&
           sz.unpaged_device > 0) {
-        in.pending_unpaged_session_device_bytes += (shape.rows == 0) ? (160ull << 20) : (256ull << 20);
+        in.pending_unpaged_session_device_bytes += (shape.rows == 0) ? (288ull << 20) : (256ull << 20);
       }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }
@@ -16299,6 +16299,24 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);
+  if (wb.kv_draft) {
+    auto opt_int = [&](const char* key, int fallback) -> int {
+      const std::string v = interfaces::backend_opt_get(opt_.backend_options, key);
+      if (v.empty()) return fallback;
+      try {
+        return std::stoi(v);
+      } catch (...) {
+        return fallback;
+      }
+    };
+    const int bits = opt_int("strata_bits", 2);
+    const int denom = opt_int("strata_denom", kv_storage::strata_default_denom(bits));
+    const int least = opt_int("strata_least", kv_storage::kStrataLeast);
+    const int most = opt_int("strata_most", kv_storage::kStrataMost);
+    const int recent = opt_int("strata_recent", 256);
+    wb.kv_indexer = interfaces::KvIndexerSpec::pair_indexer("strata-" + std::to_string(bits) + "bit", bits, denom,
+                                                            least, most, recent, /*min_ctx=*/4096);
+  }
   wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
   wb.expert_group_size = default_expert_group_size();
   const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");

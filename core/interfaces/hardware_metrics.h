@@ -24,7 +24,7 @@ enum class MetricId : uint16_t {
   kCpuColdFlopsPms,         // CPU cold-expert multi-row compute ceiling for active rounds kernel (FLOP/ms)
   kDdrContentionCurve,      // Shared host DDR contention envelope (cpu_threads -> gpu_read, cpu_read)
   kVmmGranuleCost,          // Per-granule VMM map / unmap / access latency (ms)
-  kStrataScanOvhMs,         // Strata 2-bit indexer fixed scan+select overhead per global visit (ms)
+  kKvIndexScanOvhMs,        // KV indexer fixed scan+select overhead per global visit (ms)
   kCount,
 };
 
@@ -41,7 +41,7 @@ enum CostConsumer : uint32_t {
   kConsumerTransition = 1u << 1,
   kConsumerRoofline = 1u << 2,
   kConsumerColdRoofline = 1u << 3,
-  kConsumerStrata = 1u << 4,
+  kConsumerKvIndex = 1u << 4,
 };
 
 struct MetricSpec {
@@ -91,8 +91,8 @@ inline constexpr MetricSpec kHardwareMetricSpecs[] = {
      kConsumerPrefill | kConsumerTransition | kConsumerColdRoofline, "backend_plan_facts"},
     {MetricId::kVmmGranuleCost, "vmm_granule_cost", "ms/granule", MetricScope::kStaticDevice, false,
      kConsumerPrefill | kConsumerTransition, "vmm_cost"},
-    {MetricId::kStrataScanOvhMs, "strata_scan_ovh_ms", "ms", MetricScope::kStaticDevice, false,
-     kConsumerStrata, "gpu_overhead"},
+    {MetricId::kKvIndexScanOvhMs, "kv_index_scan_ovh_ms", "ms", MetricScope::kStaticDevice, false,
+     kConsumerKvIndex, "gpu_overhead"},
 };
 
 inline constexpr size_t kHardwareMetricCount = sizeof(kHardwareMetricSpecs) / sizeof(kHardwareMetricSpecs[0]);

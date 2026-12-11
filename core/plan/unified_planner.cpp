@@ -518,38 +518,9 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       return true;
     };
 
-    // M3 hybrid per-visit KV placement (1M+ contexts where all global kv_exact alone exceeds pinned_bytes):
-    // promote the minimum number of global kv_exact visits to VRAM (and drop their 2-bit kv_draft to lent) so the
-    // remaining host_read global KV fits cleanly under home_b.pinned_bytes!
-    if (!unlimited_vram && use_indexed && home_b.pinned_bytes > 0 && !indexed_global_kv_by_visit.empty()) {
-      std::unordered_map<int, int> draft_by_visit;
-      for (int did : draft_ids) draft_by_visit[m.objects[size_t(did)].owner.index] = did;
-      uint64_t host_kv_bytes = 0;
-      for (const auto& [v, ids] : indexed_global_kv_by_visit) {
-        for (int id : ids) host_kv_bytes += m.objects[size_t(id)].bytes;
-      }
-      const uint64_t kv_pin_cap = (home_b.pinned_bytes * 92u) / 100u;
-      for (auto it = indexed_global_kv_by_visit.begin();
-           it != indexed_global_kv_by_visit.end() && host_kv_bytes > kv_pin_cap;) {
-        WalkPlan trial = wp;
-        uint64_t visit_bytes = 0;
-        for (int id : it->second) {
-          trial.keep[size_t(id)] = Keep::resident;
-          visit_bytes += m.objects[size_t(id)].bytes;
-        }
-        const auto dit = draft_by_visit.find(it->first);
-        if (dit != draft_by_visit.end()) trial.keep[size_t(dit->second)] = Keep::lent;
-        if (check_fit(trial, nullptr)) {
-          wp = std::move(trial);
-          for (int id : it->second) locs[size_t(id)] = ObjectLocation::resident;
-          if (dit != draft_by_visit.end()) locs[size_t(dit->second)] = ObjectLocation::lent;
-          host_kv_bytes = host_kv_bytes > visit_bytes ? (host_kv_bytes - visit_bytes) : 0;
-          it = indexed_global_kv_by_visit.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    }
+    // M4-4: Indexed global kv_exact stays off VRAM (Keep::host_read -> Pinned or Pageable via SparseKvFetcher)
+    // so 100% of reclaimed VRAM goes to hot MoE experts (8/8 Indexed, 0 VRAM kv_exact).
+    (void)indexed_global_kv_by_visit;
 
     // If base state alone overflows VRAM (ultra-long context), demote global KV (in Exact mode) or kv_draft
     // (in Indexed mode at 1M+ ctx) to GPU-accessible pinned host_read rather than OOMing.
@@ -958,37 +929,132 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // M4-2 Unified Granule-Accurate Decode Host Split (HostTierAllocator::solve_decode):
-    // Because Keep::resident + OwnershipPolicy::single_copy consumes 0 bytes in Host RAM, only Keep::host_read
-    // objects (cold weights + host KV) consume host RAM. Delegate spilling to HostTierAllocator with exact 2 MiB
-    // granule + per-layer packed arena boundary accounting (replacing ad-hoc 82%/88% magic fractions).
+    // M4-4 Unified First-Principles Decode Host Split (HostTierAllocator::solve_decode):
+    // Both cold expert_group objects and indexed Keep::host_read kv_exact objects compete on the same physical
+    // pinned_benefit_ms / logical_bytes scale:
+    //   - Indexed kv_exact reads only sparse selected tokens (~256 KiB-1 MiB/layer) while holding up to 1 GiB/plane;
+    //     when amortized VMM/pinning lifecycle cost exceeds per-round pageable-staging overhead, or whenever pinned
+    //     RAM is scarce, indexed kv_exact moves to HostTier::pageable (SparseKvTier::pageable_staged) FIRST, keeping
+    //     100% of cold MoE experts in direct-PCIe Pinned RAM.
+    const interfaces::KvIndexerSpec idx_spec = req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{});
+    const HardwareSpeeds def_sp_host = HardwareSpeeds::conservative_defaults();
+    const double r_stage_host =
+        (req.speeds && req.speeds->stage_bytes_per_ms > 0.0)
+            ? req.speeds->stage_bytes_per_ms
+            : ((req.speeds && req.speeds->decode_copy_bytes_per_ms > 0.0) ? req.speeds->decode_copy_bytes_per_ms
+                                                                          : def_sp_host.stage_bytes_per_ms);
+    const uint64_t gran_host = std::max<uint64_t>(wopt.held_granule_bytes, 2ull << 20);
+    double vmm_cycle_ms_per_g = 0.0;
+    if (req.speeds && req.speeds->vmm && req.speeds->vmm->valid()) {
+      vmm_cycle_ms_per_g = req.speeds->vmm->map_ms_per_granule + req.speeds->vmm->unmap_ms_per_granule +
+                           req.speeds->vmm->access_ms_per_granule;
+    } else if (wopt.vmm && wopt.vmm->valid()) {
+      vmm_cycle_ms_per_g =
+          wopt.vmm->map_ms_per_granule + wopt.vmm->unmap_ms_per_granule + wopt.vmm->access_ms_per_granule;
+    }
+    const int64_t kv_cap_tokens = std::max<int64_t>(req.work.max_ctx, active_ctx);
+    const int64_t sel_tokens_one = idx_spec.expected_selected_tokens(active_ctx);
+    constexpr double kKvPinAmortizeRounds = 256.0;
+    constexpr double kKvHostGatherCallbackMs = 0.005;
+    constexpr double kExpertPageableLaunchMs = 0.015;
+
+    // First-principles profitability filter: if pinning a full max_ctx indexed kv_exact plane has net-negative
+    // wall-clock value over kKvPinAmortizeRounds due to OS/WDDM VMM granule churn (e.g. 512K-1M on WDDM),
+    // place it directly in HostTier::pageable (SparseKvTier::pageable_staged) before pinned-budget competition.
+    if (use_indexed && vmm_cycle_ms_per_g > 0.0) {
+      std::unordered_set<int> pageable_kv_visits;
+      for (const ResourceObject& o : m.objects) {
+        const size_t id = size_t(o.id);
+        if (o.kind != ObjectKind::kv_exact || o.owner.kind != OwnerKind::visit || o.bytes == 0) continue;
+        if (wp.keep[id] != Keep::host_read || indexed_visits.count(o.owner.index) == 0) continue;
+        const double plane_b_per_tok = double(o.bytes) / double(std::max<int64_t>(kv_cap_tokens, 1));
+        const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
+        const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
+        const double granules = double(HostTierAllocator::round_up_granule(o.bytes, gran_host) / gran_host);
+        const double pin_amort_ms = (granules * vmm_cycle_ms_per_g) / kKvPinAmortizeRounds;
+        if (raw_benefit_ms <= pin_amort_ms) {
+          pageable_kv_visits.insert(o.owner.index);
+        }
+      }
+      if (!pageable_kv_visits.empty()) {
+        for (const ResourceObject& o : m.objects) {
+          const size_t id = size_t(o.id);
+          if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
+              wp.keep[id] == Keep::host_read && pageable_kv_visits.count(o.owner.index) != 0) {
+            wp.host_tier[id] = int8_t(FLYX_RES_HOST_PAGEABLE);
+            wp.host_pageable[id] = 1;
+          }
+        }
+      }
+    }
+
     if (home_b.pinned_bytes > 0) {
       WalkResult pin_check = walk(m, wp, wopt);
       if (pin_check.valid && pin_check.host_peak_bytes > home_b.pinned_bytes) {
         DecodeTierRequest dreq;
         dreq.num_objects = m.objects.size();
         dreq.pinned_budget_bytes = home_b.pinned_bytes;
-        dreq.granule_bytes = std::max<uint64_t>(wopt.held_granule_bytes, 2ull << 20);
+        dreq.granule_bytes = gran_host;
         dreq.packed_boundary_granules_per_obj = 1;
 
-        uint64_t expert_host_logical = 0;
+        // Precompute expected read_in_place bytes per expert_group from manifest steps (falls back to share * bytes).
+        std::vector<double> obj_expected_read(m.objects.size(), 0.0);
+        for (const auto& st : m.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
+            const ResourceObject& obj = m.objects[size_t(u.object)];
+            if (obj.kind != ObjectKind::expert_group || obj.owner.kind != OwnerKind::layer) continue;
+            double b = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+            if (any_heat_signal && layer_total_experts[obj.owner.index] > 0) {
+              const double unif = double(std::max<uint32_t>(obj.expert_count, 1)) /
+                                  double(layer_total_experts[obj.owner.index]);
+              if (unif > 0.0) b = std::min(double(u.bytes), b * (expert_obj_share(obj) / unif));
+            }
+            obj_expected_read[size_t(u.object)] += b;
+          }
+        }
+
+        uint64_t candidate_host_logical = 0;
         std::unordered_map<int, uint64_t> layer_total_expert_bytes;
         for (const ResourceObject& o : m.objects) {
           if (o.kind == ObjectKind::expert_group && o.bytes > 0) {
             layer_total_expert_bytes[o.owner.index] += o.bytes;
           }
           const size_t id = size_t(o.id);
-          if (o.kind == ObjectKind::expert_group && o.bytes > 0 && wp.keep[id] == Keep::host_read) {
-            expert_host_logical += o.bytes;
+          if (o.bytes == 0 || wp.keep[id] != Keep::host_read || wp.host_pageable[id] != 0) continue;
+
+          if (o.kind == ObjectKind::expert_group) {
+            candidate_host_logical += o.bytes;
             const int visits = std::max(1, phys_visit_count[o.owner.index]);
+            const double share = expert_obj_share(o);
+            const double exp_read =
+                obj_expected_read[id] > 0.0 ? obj_expected_read[id] : (double(visits) * share * double(o.bytes));
             HostTierCandidate c;
             c.id = o.id;
             c.logical_bytes = o.bytes;
             c.aligned_granule_bytes = HostTierAllocator::round_up_granule(o.bytes, dreq.granule_bytes);
-            c.access_bytes_per_pass = o.bytes;
-            c.pinned_benefit_ms = double(visits) * expert_obj_share(o) * double(1ull << 30);
+            c.access_bytes_per_pass = uint64_t(std::llround(exp_read));
+            c.pinned_benefit_ms = exp_read / r_stage_host + double(visits) * share * double(dec_rows) * kExpertPageableLaunchMs;
             c.arena_group = o.owner.index;
             c.tie_key = o.expert_first;
+            dreq.candidates.push_back(c);
+          } else if (use_indexed && o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
+                     indexed_visits.count(o.owner.index) != 0) {
+            candidate_host_logical += o.bytes;
+            const double plane_b_per_tok = double(o.bytes) / double(std::max<int64_t>(kv_cap_tokens, 1));
+            const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
+            const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
+            const double granules = double(HostTierAllocator::round_up_granule(o.bytes, gran_host) / gran_host);
+            const double pin_amort_ms =
+                (vmm_cycle_ms_per_g > 0.0) ? ((granules * vmm_cycle_ms_per_g) / kKvPinAmortizeRounds) : 0.0;
+            HostTierCandidate c;
+            c.id = o.id;
+            c.logical_bytes = o.bytes;
+            c.aligned_granule_bytes = HostTierAllocator::round_up_granule(o.bytes, dreq.granule_bytes);
+            c.access_bytes_per_pass = uint64_t(std::llround(sel_bytes));
+            c.pinned_benefit_ms = std::max(1e-9, raw_benefit_ms - pin_amort_ms);
+            c.arena_group = -1;  // contiguous KV plane (outside per-layer packed expert arenas)
+            c.tie_key = o.owner.index;
             dreq.candidates.push_back(c);
           }
         }
@@ -996,17 +1062,33 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           dreq.arena_group_max_bytes.push_back({pl, total_b});
         }
         dreq.non_candidate_pinned_bytes =
-            pin_check.host_peak_bytes > expert_host_logical
-                ? (pin_check.host_peak_bytes - expert_host_logical)
+            pin_check.host_peak_bytes > candidate_host_logical
+                ? (pin_check.host_peak_bytes - candidate_host_logical)
                 : 0;
 
         const DecodeTierResult dres = HostTierAllocator::solve_decode(dreq);
+        std::unordered_set<int> spilled_kv_visits;
         for (const auto& c : dreq.candidates) {
           if (dres.is_pageable[size_t(c.id)]) {
             wp.host_tier[size_t(c.id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
             wp.host_pageable[size_t(c.id)] = 1;
             locs[size_t(c.id)] = ObjectLocation::host_read;
             wp.compute_target[size_t(c.id)] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+            const ResourceObject& obj = m.objects[size_t(c.id)];
+            if (obj.kind == ObjectKind::kv_exact && obj.owner.kind == OwnerKind::visit) {
+              spilled_kv_visits.insert(obj.owner.index);
+            }
+          }
+        }
+        // Keep K and V planes of the same visit on the same host tier for SparseKvFetcher symmetry.
+        if (!spilled_kv_visits.empty()) {
+          for (const ResourceObject& o : m.objects) {
+            const size_t id = size_t(o.id);
+            if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
+                wp.keep[id] == Keep::host_read && spilled_kv_visits.count(o.owner.index) != 0) {
+              wp.host_tier[id] = int8_t(FLYX_RES_HOST_PAGEABLE);
+              wp.host_pageable[id] = 1;
+            }
           }
         }
       }
@@ -1032,8 +1114,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     cand.plan.layout_hash =
         compute_plan_layout_hash(m, wp, cand.plan.shape, cand.plan.phase, req.state.active_classes_mask, use_indexed);
 
-    // Price steady decode round latency accurately (separating GPU HBM, PCIe mapped/gather, and CPU host_compute
-    // with exact cold FLOP deduction, activation handoff bytes, and measured Strata scan floor).
+    // Price steady decode round latency accurately (separating GPU HBM, PCIe pinned/pageable gather, and CPU
+    // host_compute with exact cold FLOP deduction, activation handoff bytes, and measured KV index scan floor).
     if (req.speeds && req.speeds->valid()) {
       double step_sum = 0.0;
       for (size_t s = 0; s < m.steps.size(); ++s) {
@@ -1041,7 +1123,9 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
                                                     : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
         uint64_t cpu_cold_bytes = 0;
         uint64_t pcie_weight_bytes = 0;
-        uint64_t pcie_kv_bytes = 0;
+        uint64_t pcie_kv_pinned_bytes = 0;
+        uint64_t pcie_kv_pageable_bytes = 0;
+        bool step_has_pageable_kv = false;
         double cpu_cold_share = 0.0;
         double pcie_cold_share = 0.0;
         double total_moe_share = 0.0;
@@ -1066,19 +1150,30 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
             if (unif > 0.0) {
               b = std::min<uint64_t>(u.bytes, uint64_t(std::llround(double(b) * (obj_sh / unif))));
             }
+          } else if (use_indexed && kind == ObjectKind::kv_exact && obj.owner.kind == OwnerKind::visit &&
+                     indexed_visits.count(obj.owner.index) != 0 && req.work.kv_indexer.has_value() &&
+                     kv_cap_tokens > 0) {
+            const double plane_b_per_tok = double(obj.bytes) / double(kv_cap_tokens);
+            b = std::min<uint64_t>(
+                obj.bytes, uint64_t(std::llround(double(sel_tokens_one) * plane_b_per_tok * double(dec_rows))));
           }
           if (locs[size_t(u.object)] == ObjectLocation::host_compute) {
             cpu_cold_bytes += b;
             cpu_cold_share += obj_sh;
           } else if (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft) {
-            pcie_kv_bytes += b;
+            if (wp.host_tier[size_t(u.object)] == int8_t(FLYX_RES_HOST_PAGEABLE)) {
+              pcie_kv_pageable_bytes += b;
+              step_has_pageable_kv = true;
+            } else {
+              pcie_kv_pinned_bytes += b;
+            }
           } else {
             pcie_weight_bytes += b;
             pcie_cold_share += obj_sh;
           }
         }
         w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
-        w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_bytes));
+        w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes));
         if (cpu_cold_bytes > 0) {
           w.cold_weight_bytes += double(cpu_cold_bytes);
           const double cold_frac = (total_moe_share > 0.0) ? std::clamp(cpu_cold_share / total_moe_share, 0.0, 1.0) : 0.0;
@@ -1098,13 +1193,22 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
               /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
           step_sum += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
         }
-        step_sum += req.speeds->price_host_read_ms(pcie_kv_bytes);
+        step_sum += req.speeds->price_host_read_ms(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes);
+        if (pcie_kv_pageable_bytes > 0) {
+          step_sum += double(pcie_kv_pageable_bytes) / r_stage_host;
+        }
+        if (step_has_pageable_kv) {
+          step_sum += kKvHostGatherCallbackMs;
+        }
       }
       if (use_indexed && cand.global_indexed_visits > 0) {
-        // Two-stage Strata scan + pair selection + refine launch/sync overhead per global attention visit (P10).
-        const double per_visit_ms = (req.speeds->strata_scan_overhead_ms > 0.0)
-                                        ? req.speeds->strata_scan_overhead_ms
-                                        : std::max(0.05, req.speeds->gpu_launch_overhead_ms * 4.0);
+        // Two-stage KV index scan + block selection + refine launch/sync overhead per global attention visit (P10).
+        const double per_visit_ms =
+            (idx_spec.fixed_scan_overhead_ms > 0.0)
+                ? idx_spec.fixed_scan_overhead_ms
+                : ((req.speeds->kv_index_scan_overhead_ms > 0.0)
+                       ? req.speeds->kv_index_scan_overhead_ms
+                       : std::max(0.05, req.speeds->gpu_launch_overhead_ms * 4.0));
         step_sum += double(cand.global_indexed_visits) * per_visit_ms;
       }
       cand.plan.exec_ms = step_sum;
@@ -1113,6 +1217,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     return cand;
   };
 
+  const interfaces::KvIndexerSpec top_idx_spec = req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{});
   const bool force_exact = req.work.force_kv_indexed.has_value() && !*req.work.force_kv_indexed;
   const bool force_indexed = req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
   const bool can_indexed = req.work.kv_draft && !force_exact;
@@ -1123,10 +1228,10 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     if (!winner.plan.ok) winner = solve_candidate(/*use_indexed=*/false);
   } else {
     SteadyCandidate exact = solve_candidate(/*use_indexed=*/false);
-    // M6 Dual Shadow Price lambda(V) trigger (zero active_ctx >= 4096 or 0.90/0.95 magic thresholds!):
+    // Dual Shadow Price lambda(V) trigger (zero magic thresholds, fully indexer-agnostic via KvIndexerSpec):
     // Evaluate Indexed whenever Exact failed/spilled KV, Indexed is already active, or the VRAM freed by switching
-    // global KV to 2-bit draft (valued at the DP dual shadow price lambda(V)!) plus HBM KV scan time exceeds
-    // Strata's fixed scan floor.
+    // global KV to compressed draft (valued at the DP dual shadow price lambda(V)!) plus HBM KV scan time exceeds
+    // the KV indexer's fixed scan floor.
     const uint64_t kv_vram_freed =
         (exact.global_kv_bytes > exact.global_draft_bytes) ? (exact.global_kv_bytes - exact.global_draft_bytes) : 0ull;
     const double shadow_vram_gain_ms =
@@ -1138,20 +1243,22 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         (req.speeds && req.speeds->gpu_hbm_bytes_per_ms > 0.0) ? req.speeds->gpu_hbm_bytes_per_ms
                                                                : def_sp.gpu_hbm_bytes_per_ms;
     const double exact_kv_hbm_ms = double(exact.global_kv_active_read_bytes) / hbm_rate;
-    const double strata_per_visit_ms =
-        (req.speeds && req.speeds->strata_scan_overhead_ms > 0.0)
-            ? req.speeds->strata_scan_overhead_ms
-            : std::max(def_sp.strata_scan_overhead_ms,
-                       (req.speeds ? req.speeds->gpu_launch_overhead_ms : def_sp.gpu_launch_overhead_ms) * 4.0);
-    const double strata_scan_floor_ms = double(exact.global_indexed_visits) * strata_per_visit_ms;
-    // Gate 5 Strata quality floor: below 4K active tokens, sparse 2-bit KV selection drops below safe token budgets
-    // unless Exact KV actually overflows VRAM. At >= 4K tokens (or when Exact spills KV), DP dual shadow price
-    // lambda(V) + HBM KV read cost vs Strata scan floor drives Indexed evaluation with zero 0.90/0.95 magic ratios!
-    constexpr int64_t kStrataQualityMinCtx = 4096;
+    const double index_per_visit_ms =
+        (top_idx_spec.fixed_scan_overhead_ms > 0.0)
+            ? top_idx_spec.fixed_scan_overhead_ms
+            : ((req.speeds && req.speeds->kv_index_scan_overhead_ms > 0.0)
+                   ? req.speeds->kv_index_scan_overhead_ms
+                   : std::max(def_sp.kv_index_scan_overhead_ms,
+                              (req.speeds ? req.speeds->gpu_launch_overhead_ms : def_sp.gpu_launch_overhead_ms) * 4.0));
+    const double index_scan_floor_ms = double(exact.global_indexed_visits) * index_per_visit_ms;
+    // Gate 5 quality floor from KvIndexerSpec (min_quality_ctx): below min_quality_ctx, prefer Exact unless Exact
+    // overflows VRAM. At >= min_quality_ctx (or when Exact spills KV), DP dual shadow price lambda(V) + HBM KV
+    // read cost vs indexer scan floor drives Indexed evaluation cleanly for any KV indexing scheme!
+    const int64_t min_quality_ctx = std::max<int64_t>(top_idx_spec.min_quality_ctx, 0);
     const bool eval_indexed =
         can_indexed && (!exact.plan.ok || exact.any_kv_demoted || req.state.active_kv_indexed ||
-                        (active_ctx >= kStrataQualityMinCtx &&
-                         (shadow_vram_gain_ms + exact_kv_hbm_ms > strata_scan_floor_ms)));
+                        (active_ctx >= min_quality_ctx &&
+                         (shadow_vram_gain_ms + exact_kv_hbm_ms > index_scan_floor_ms)));
     if (!eval_indexed) {
       winner = std::move(exact);
     } else {
@@ -1172,15 +1279,17 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         winner = std::move(indexed);
       } else if (req.speeds && req.speeds->valid() && exact.plan.exec_ms > 0.0 && indexed.plan.exec_ms > 0.0) {
         bool pick_indexed = (indexed.plan.exec_ms < exact.plan.exec_ms);
-        // Physics-derived mode-switch amortization when already running mid-session (active_phase >= 0):
-        // only flip Exact <-> Indexed if per-round savings amortize the one-time KV/expert migration cost!
-        if (req.state.active_phase >= 0 && pick_indexed != req.state.active_kv_indexed) {
+        // Physics-derived mode-switch amortization when already running steady decode (active_phase == 1):
+        // only flip Exact <-> Indexed mid-decode if per-round savings amortize migrating the LIVE active_ctx
+        // KV bytes (never at load or prefill->decode boundaries where a fresh decode layout is published anyway).
+        if (req.state.active_phase == 1 && pick_indexed != req.state.active_kv_indexed) {
+          const uint64_t live_kv_bytes = std::min(kv_vram_freed, exact.global_kv_active_read_bytes);
           const uint64_t gran =
               (req.speeds->vmm && req.speeds->vmm->granule_bytes > 0) ? req.speeds->vmm->granule_bytes : (2ull << 20);
           TransitionBytes tr{};
-          tr.h2d_pinned_bytes = kv_vram_freed;
-          tr.d2h_bytes = kv_vram_freed;
-          tr.vmm_granules = (kv_vram_freed > 0 && gran > 0) ? ((kv_vram_freed + gran - 1) / gran) : 0;
+          tr.h2d_pinned_bytes = live_kv_bytes;
+          tr.d2h_bytes = live_kv_bytes;
+          tr.vmm_granules = (live_kv_bytes > 0 && gran > 0) ? ((live_kv_bytes + gran - 1) / gran) : 0;
           const double switch_ms = req.speeds->price_transition_ms(tr);
           const double gain_per_round_ms = std::fabs(exact.plan.exec_ms - indexed.plan.exec_ms);
           constexpr double kSwitchAmortizeRounds = 64.0;

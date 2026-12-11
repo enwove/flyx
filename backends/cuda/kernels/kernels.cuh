@@ -2444,7 +2444,8 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    bool warp_heads = false);
 // Materialize Strata low-bit codes and quantization grids for positions [pos_begin, pos_end) directly from exact
 // K/V planes (FP8+scales or binary16, resident GPU or GPU-accessible pinned host memory).
-void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st);
+void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st,
+                                int src_base = 0);
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);

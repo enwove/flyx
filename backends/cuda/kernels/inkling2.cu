@@ -1716,12 +1716,13 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
 // GPU-accessible pinned host memory and packs Strata codes + grids via write_strata_codes.
 // grid: (pos_end - pos_begin, nkv) so arbitrarily long contexts (> 65535 tokens) launch in one call.
 template <bool Compact = false>
-__global__ void __launch_bounds__(256) k_materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin) {
+__global__ void __launch_bounds__(256)
+    k_materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int src_base) {
   extern __shared__ float sh[];
   const int pos = pos_begin + int(blockIdx.x);
   const int kh = int(blockIdx.y);
   const int d = int(threadIdx.x);
-  const int cell = kv.slot_of(pos);
+  const int cell = kv.slot_of(pos - src_base);
   const size_t at = (size_t(cell) * nkv + kh) * hd + d;
   float ko = 0.f, vo = 0.f;
   if (d < hd) {
@@ -1746,13 +1747,15 @@ __global__ void __launch_bounds__(256) k_materialize_strata_from_kv(KvRef kv, in
 // kv.k & kv.v 16-byte aligned, and [pos_begin, pos_end) does not straddle kv.split.
 template <bool Compact = false>
 __global__ void __launch_bounds__(256)
-    k_materialize_strata_from_kv_tiled(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, int chunk_pos) {
+    k_materialize_strata_from_kv_tiled(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, int chunk_pos,
+                                       int src_base) {
   extern __shared__ uint4 sh_raw[];
   const int d = int(threadIdx.x);
   const int tile_pos = pos_begin + int(blockIdx.x) * 16;
   const int tile_len = min(16, pos_end - tile_pos);
   if (tile_len <= 0) return;
 
+  const int src_tile = tile_pos - src_base;
   const bool is_fp8 = kv.fp8();
   const size_t row_bytes = size_t(nkv) * size_t(hd) * (is_fp8 ? 1u : 2u);
   const size_t row_u4 = row_bytes >> 4;
@@ -1764,8 +1767,8 @@ __global__ void __launch_bounds__(256)
 
   if (is_fp8) {
     const int n_sc = tile_len * nkv;
-    const float* ks_src = kv.kscales(tile_pos) + size_t(tile_pos) * nkv;
-    const float* vs_src = kv.vscales(tile_pos) + size_t(tile_pos) * nkv;
+    const float* ks_src = kv.kscales(src_tile) + size_t(src_tile) * nkv;
+    const float* vs_src = kv.vscales(src_tile) + size_t(src_tile) * nkv;
     for (int i = d; i < n_sc; i += blockDim.x) {
       sh_ks[i] = ks_src[i];
       sh_vs[i] = vs_src[i];
@@ -1776,9 +1779,9 @@ __global__ void __launch_bounds__(256)
     const int cur_p = min(chunk_pos, tile_len - t0);
     const size_t total_u4 = size_t(cur_p) * row_u4;
     const uint4* k_src = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) +
-                                                        size_t(tile_pos + t0) * row_bytes);
+                                                        size_t(src_tile + t0) * row_bytes);
     const uint4* v_src = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.v) +
-                                                        size_t(tile_pos + t0) * row_bytes);
+                                                        size_t(src_tile + t0) * row_bytes);
     for (size_t i = size_t(d); i < total_u4; i += size_t(blockDim.x)) {
       sh_k[i] = k_src[i];
       sh_v[i] = v_src[i];
@@ -5483,7 +5486,7 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
   }
 }
 
-void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st) {
+void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st, int src_base) {
   if (!kv.kq || !kv.k || !kv.v || nkv <= 0 || hd <= 0 || pos_end <= pos_begin) return;
   const int count = pos_end - pos_begin;
   const int threads = std::max(32, ((hd + 31) / 32) * 32);
@@ -5492,8 +5495,10 @@ void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int po
   const bool aligned16 = (row_bytes % 16u) == 0u &&
                          (reinterpret_cast<uintptr_t>(kv.k) & 15u) == 0u &&
                          (reinterpret_cast<uintptr_t>(kv.v) & 15u) == 0u;
-  const bool no_split_cross = (!kv.fp8()) || (kv.scale_split <= 0) || (pos_end <= kv.scale_split) ||
-                              (pos_begin >= kv.scale_split);
+  const int src_begin = pos_begin - src_base;
+  const int src_end = pos_end - src_base;
+  const bool no_split_cross = (!kv.fp8()) || (kv.scale_split <= 0) || (src_end <= kv.scale_split) ||
+                              (src_begin >= kv.scale_split);
   const bool can_tile = (kv.ring == 0) && (hd == threads) && (hd <= 256) && (nkv <= 32) && aligned16 && no_split_cross;
   if (can_tile) {
     int chunk_pos = 8;
@@ -5505,18 +5510,20 @@ void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int po
     if (smem <= 32768u) {
       const dim3 grid(ceil_div(count, 16));
       if (compact)
-        k_materialize_strata_from_kv_tiled<true><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, pos_end, chunk_pos);
+        k_materialize_strata_from_kv_tiled<true><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, pos_end, chunk_pos,
+                                                                              src_base);
       else
-        k_materialize_strata_from_kv_tiled<false><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, pos_end, chunk_pos);
+        k_materialize_strata_from_kv_tiled<false><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, pos_end, chunk_pos,
+                                                                               src_base);
       return;
     }
   }
   const size_t smem = size_t(2) * size_t(hd) * sizeof(float);
   const dim3 grid(count, nkv);
   if (compact)
-    k_materialize_strata_from_kv<true><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin);
+    k_materialize_strata_from_kv<true><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, src_base);
   else
-    k_materialize_strata_from_kv<false><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin);
+    k_materialize_strata_from_kv<false><<<grid, threads, smem, st>>>(kv, nkv, hd, pos_begin, src_base);
 }
 
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,

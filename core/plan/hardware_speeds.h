@@ -122,7 +122,7 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   double gpu_compute_flops_per_ms = 0.0;    // peak/large-row effective GEMM FLOPs/ms
   double gpu_attn_flops_per_ms = 0.0;       // effective attention FLOPs/ms (0 = reuse gpu_compute_flops_per_ms)
   double gpu_launch_overhead_ms = 0.015;    // fixed per-step kernel launch floor (ms)
-  double strata_scan_overhead_ms = 0.05;    // Strata 2-bit indexer fixed scan+select overhead per global visit (ms)
+  double kv_index_scan_overhead_ms = 0.05;  // KV indexer fixed scan+select overhead per global visit (ms)
   std::vector<ComputeAnchor> gemm_anchors;  // sorted ascending by rows; piecewise log-linear effective FLOP/s
 
   // Optional measured per-granule VMM costs (cuMemMap / cuMemUnmap / cuMemSetAccess).

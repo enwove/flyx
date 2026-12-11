@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "core/interfaces/kv_indexer.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/expert_heat.h"
@@ -48,7 +49,8 @@ struct WorkBatch {
   int round_width = 0;             // drafts verified in this round (0 for plain 1-token decode or wide pass)
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
   bool kv_fp8 = true;
-  bool kv_draft = false;           // model/session supports KV indexer (e.g. 2-bit Strata draft KV)
+  bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
+  std::optional<interfaces::KvIndexerSpec> kv_indexer;  // indexer-agnostic parameters (nullopt -> generic defaults)
   std::optional<bool> force_kv_indexed;  // nullopt = auto planner choice; false = force exact; true = force indexed
   bool speculation = false;
   bool allow_host_compute = false; // true when backend supports CPU cold experts on paged host slabs

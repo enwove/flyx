@@ -16,6 +16,7 @@
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
+#include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "core/plan/resource_walk.h"
@@ -5546,6 +5547,313 @@ void test_m4_1_host_transfer_engine_wc_and_cached() {
   EXPECT(accounted.load() == 0);
 }
 
+void test_m4_4_sparse_kv_fetcher_bit_exact() {
+  // Verify SparseKvFetcher's chunked pageable->GPU Strata materialization (materialize_strata_from_kv with src_base)
+  // produces 100% bit-identical kq/vq/kqs/vqs codes vs direct GPU VRAM materialization across >4096 positions,
+  // and verify dry-run memory sizing bounds.
+  constexpr int kCap = 5008;  // spans multiple 1024-pos chunks and partial trailing tile
+  constexpr int kPosEnd = 4997;
+  constexpr int kNkv = 4;
+  constexpr int kHd = 256;
+  constexpr int kBits = 2;
+  constexpr int kWords = 16;  // 256 dims * 2 bits / 32 = 16 words
+  const size_t row_bytes = size_t(kNkv) * size_t(kHd);  // FP8: 1 B/elem
+  const size_t kv_bytes = size_t(kCap) * row_bytes;
+  const size_t sc_bytes = size_t(kCap) * size_t(kNkv) * sizeof(float);
+  const size_t tile_bytes = size_t(16) * size_t(kNkv) * size_t(kWords) * sizeof(uint32_t);
+  const size_t q_bytes = size_t((kCap + 15) / 16) * tile_bytes;
+  const size_t qs_bytes = size_t(kCap) * size_t(kNkv) * sizeof(__half2);
+
+  std::vector<uint8_t> h_k(kv_bytes), h_v(kv_bytes);
+  std::vector<float> h_ks(size_t(kCap) * size_t(kNkv)), h_vs(size_t(kCap) * size_t(kNkv));
+  uint32_t rng = 0x12345678u;
+  auto next_u32 = [&] {
+    rng ^= rng << 13;
+    rng ^= rng >> 17;
+    rng ^= rng << 5;
+    return rng;
+  };
+  for (size_t i = 0; i < kv_bytes; ++i) {
+    h_k[i] = uint8_t(next_u32() & 0x7eu);
+    h_v[i] = uint8_t(next_u32() & 0x7eu);
+  }
+  for (size_t i = 0; i < h_ks.size(); ++i) {
+    h_ks[i] = 0.05f + float(next_u32() & 0xffu) * (1.0f / 255.0f);
+    h_vs[i] = 0.05f + float(next_u32() & 0xffu) * (1.0f / 255.0f);
+  }
+
+  uint8_t *d_k = nullptr, *d_v = nullptr;
+  float *d_ks = nullptr, *d_vs = nullptr;
+  uint32_t *d_kq_ref = nullptr, *d_vq_ref = nullptr, *d_kq_pg = nullptr, *d_vq_pg = nullptr;
+  __half2 *d_kqs_ref = nullptr, *d_vqs_ref = nullptr, *d_kqs_pg = nullptr, *d_vqs_pg = nullptr;
+  CK(cudaMalloc(&d_k, kv_bytes));
+  CK(cudaMalloc(&d_v, kv_bytes));
+  CK(cudaMalloc(&d_ks, sc_bytes));
+  CK(cudaMalloc(&d_vs, sc_bytes));
+  CK(cudaMalloc(&d_kq_ref, q_bytes));
+  CK(cudaMalloc(&d_vq_ref, q_bytes));
+  CK(cudaMalloc(&d_kqs_ref, qs_bytes));
+  CK(cudaMalloc(&d_vqs_ref, qs_bytes));
+  CK(cudaMalloc(&d_kq_pg, q_bytes));
+  CK(cudaMalloc(&d_vq_pg, q_bytes));
+  CK(cudaMalloc(&d_kqs_pg, qs_bytes));
+  CK(cudaMalloc(&d_vqs_pg, qs_bytes));
+
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  CK(cudaMemcpyAsync(d_k, h_k.data(), kv_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(d_v, h_v.data(), kv_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(d_ks, h_ks.data(), sc_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemcpyAsync(d_vs, h_vs.data(), sc_bytes, cudaMemcpyHostToDevice, st));
+  CK(cudaMemsetAsync(d_kq_ref, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_vq_ref, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_kqs_ref, 0, qs_bytes, st));
+  CK(cudaMemsetAsync(d_vqs_ref, 0, qs_bytes, st));
+  CK(cudaMemsetAsync(d_kq_pg, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_vq_pg, 0, q_bytes, st));
+  CK(cudaMemsetAsync(d_kqs_pg, 0, qs_bytes, st));
+  CK(cudaMemsetAsync(d_vqs_pg, 0, qs_bytes, st));
+
+  flyx::cuda::KvRef ref_kv{};
+  ref_kv.k = d_k;
+  ref_kv.v = d_v;
+  ref_kv.ks = d_ks;
+  ref_kv.vs = d_vs;
+  ref_kv.kq = d_kq_ref;
+  ref_kv.vq = d_vq_ref;
+  ref_kv.kqs = d_kqs_ref;
+  ref_kv.vqs = d_vqs_ref;
+  ref_kv.bits = kBits;
+  ref_kv.words = kWords;
+  ref_kv.grid = 1;
+  flyx::cuda::materialize_strata_from_kv(ref_kv, kNkv, kHd, 0, kPosEnd, st, /*src_base=*/0);
+
+  HostTransferEngine xfer;
+  constexpr int kChunk = 1024;
+  uint8_t *d_ck = nullptr, *d_cv = nullptr;
+  float *d_cks = nullptr, *d_cvs = nullptr;
+  CK(cudaMalloc(&d_ck, size_t(kChunk) * row_bytes));
+  CK(cudaMalloc(&d_cv, size_t(kChunk) * row_bytes));
+  CK(cudaMalloc(&d_cks, size_t(kChunk) * size_t(kNkv) * sizeof(float)));
+  CK(cudaMalloc(&d_cvs, size_t(kChunk) * size_t(kNkv) * sizeof(float)));
+
+  flyx::cuda::KvRef pg_kv = ref_kv;
+  pg_kv.k = d_ck;
+  pg_kv.v = d_cv;
+  pg_kv.ks = d_cks;
+  pg_kv.vs = d_cvs;
+  pg_kv.kq = d_kq_pg;
+  pg_kv.vq = d_vq_pg;
+  pg_kv.kqs = d_kqs_pg;
+  pg_kv.vqs = d_vqs_pg;
+
+  for (int p0 = 0; p0 < kPosEnd; p0 += kChunk) {
+    const int p1 = std::min(kPosEnd, p0 + kChunk);
+    const size_t n = size_t(p1 - p0);
+    xfer.copy_pageable_h2d(d_ck, h_k.data() + size_t(p0) * row_bytes, n * row_bytes, st, /*parallel=*/true);
+    xfer.copy_pageable_h2d(d_cv, h_v.data() + size_t(p0) * row_bytes, n * row_bytes, st, /*parallel=*/true);
+    xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(d_cks),
+                           reinterpret_cast<const uint8_t*>(h_ks.data() + size_t(p0) * kNkv),
+                           n * size_t(kNkv) * sizeof(float), st, /*parallel=*/false);
+    xfer.copy_pageable_h2d(reinterpret_cast<uint8_t*>(d_cvs),
+                           reinterpret_cast<const uint8_t*>(h_vs.data() + size_t(p0) * kNkv),
+                           n * size_t(kNkv) * sizeof(float), st, /*parallel=*/false);
+    flyx::cuda::materialize_strata_from_kv(pg_kv, kNkv, kHd, p0, p1, st, /*src_base=*/p0);
+  }
+  CK(cudaStreamSynchronize(st));
+
+  std::vector<uint8_t> kq_a(q_bytes), kq_b(q_bytes), vq_a(q_bytes), vq_b(q_bytes);
+  std::vector<uint8_t> kqs_a(qs_bytes), kqs_b(qs_bytes), vqs_a(qs_bytes), vqs_b(qs_bytes);
+  CK(cudaMemcpy(kq_a.data(), d_kq_ref, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(kq_b.data(), d_kq_pg, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vq_a.data(), d_vq_ref, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vq_b.data(), d_vq_pg, q_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(kqs_a.data(), d_kqs_ref, qs_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(kqs_b.data(), d_kqs_pg, qs_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vqs_a.data(), d_vqs_ref, qs_bytes, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(vqs_b.data(), d_vqs_pg, qs_bytes, cudaMemcpyDeviceToHost));
+  EXPECT(std::memcmp(kq_a.data(), kq_b.data(), q_bytes) == 0);
+  EXPECT(std::memcmp(vq_a.data(), vq_b.data(), q_bytes) == 0);
+  EXPECT(std::memcmp(kqs_a.data(), kqs_b.data(), qs_bytes) == 0);
+  EXPECT(std::memcmp(vqs_a.data(), vqs_b.data(), qs_bytes) == 0);
+
+  const size_t est_vram = SparseKvFetcher::estimate_vram_bytes(8, 4, 256, 1, true, 8, 512);
+  const size_t est_pin = SparseKvFetcher::estimate_pinned_bytes(8, 4, 256, 1, true, 8, 16, 512);
+  EXPECT(est_vram > (8u << 20) && est_vram < (16u << 20));
+  EXPECT(est_pin > (16u << 20) && est_pin < (32u << 20));
+
+  (void)cudaFree(d_ck);
+  (void)cudaFree(d_cv);
+  (void)cudaFree(d_cks);
+  (void)cudaFree(d_cvs);
+  (void)cudaFree(d_k);
+  (void)cudaFree(d_v);
+  (void)cudaFree(d_ks);
+  (void)cudaFree(d_vs);
+  (void)cudaFree(d_kq_ref);
+  (void)cudaFree(d_vq_ref);
+  (void)cudaFree(d_kqs_ref);
+  (void)cudaFree(d_vqs_ref);
+  (void)cudaFree(d_kq_pg);
+  (void)cudaFree(d_vq_pg);
+  (void)cudaFree(d_kqs_pg);
+  (void)cudaFree(d_vqs_pg);
+  (void)cudaStreamDestroy(st);
+}
+
+void test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring() {
+  // Regression test for M4-4 Gate 4 bug:
+  // Once SparseKvFetcher binds a pageable_staged KV layer, steady decode rounds write newly generated
+  // tokens directly into the 512-slot VRAM tail ring (slot = pos % 512) while pipelining 2 rounds in
+  // flight. Subsequent sync_bindings() calls as s->position advances (or even when gather buffers grow
+  // for wider speculative rows) MUST NOT call reload_page_ring(s->position), because copying [pos-512, pos)
+  // overwrites ring slot (pos % 512) written by an in-flight round with stale position (pos - 512).
+  // Re-binding after unbind_all() (e.g. post-prefill) MUST reload the ring cleanly from k_page.
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.round_rows = 2;
+  bm.wide_rows = 8;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+
+  constexpr int kCap = 1024;
+  constexpr int kNkv = 4;
+  constexpr int kHd = 256;
+  const size_t row_bytes = size_t(kNkv) * size_t(kHd);  // 1024 B (FP8)
+  const size_t kv_plane_bytes = size_t(kCap) * row_bytes;
+  const size_t sc_plane_bytes = size_t(kCap) * size_t(kNkv) * sizeof(float);
+  const size_t kv_obj_bytes = kv_plane_bytes + sc_plane_bytes;
+  const size_t draft_bytes = 512 * 1024;  // generous 2-bit Strata draft buffer for 1024 pos
+
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, int part, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {OwnerKind::visit, 0};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = true;
+    return m.add_object(o);
+  };
+  const int k_id = add("kv_k_v0", ObjectKind::kv_exact, 0, kv_obj_bytes);
+  const int v_id = add("kv_v_v0", ObjectKind::kv_exact, 1, kv_obj_bytes);
+  const int d_id = add("kv_d_v0", ObjectKind::kv_draft, 0, draft_bytes);
+  m.visits = 1;
+  ResourceStep step;
+  step.kind = StepKind::layer;
+  step.visit = 0;
+  step.physical_layer = 0;
+  step.rows = 1;
+  step.uses.push_back({k_id, 0, kv_obj_bytes, Access::read_write, 0, 0, 0, 0});
+  step.uses.push_back({v_id, 0, kv_obj_bytes, Access::read_write, 0, 0, 0, 0});
+  step.uses.push_back({d_id, 0, draft_bytes, Access::read_write, 0, 0, 0, 0});
+  m.steps.push_back(step);
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.keep[size_t(k_id)] = flyx::plan::Keep::host_read;
+  wp.keep[size_t(v_id)] = flyx::plan::Keep::host_read;
+  wp.keep[size_t(d_id)] = flyx::plan::Keep::resident;
+  wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_UNSPECIFIED));
+  wp.host_tier[size_t(k_id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  wp.host_tier[size_t(v_id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  wp.host_pageable.assign(m.objects.size(), 0);
+  wp.host_pageable[size_t(k_id)] = 1;
+  wp.host_pageable[size_t(v_id)] = 1;
+  const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr, req_dec, 0, nullptr, &wp);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr, req_dec, 0, nullptr, &wp);
+  flat_dec.mutable_c_plan()->phase = 1u;
+  rt.load_plan(flat_dec.c_plan());
+
+  int tk = -1, tv = -1, td = -1;
+  for (size_t i = 0; i < rt.objects().size(); ++i) {
+    const auto& rec = rt.objects().get(int(i));
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 0) tk = int(i);
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 1) tv = int(i);
+    if (rec.kind == ObjectClass::kv_draft) td = int(i);
+  }
+  EXPECT(tk >= 0 && tv >= 0 && td >= 0);
+
+  uint8_t* hk = rt.objects().get(tk).host_ptr();
+  uint8_t* hv = rt.objects().get(tv).host_ptr();
+  EXPECT(hk != nullptr && hv != nullptr);
+  std::memset(hk, 0x11, kv_plane_bytes);
+  std::memset(hv, 0x11, kv_plane_bytes);
+  // pos 88 (600 - 512) -> sentinel 0x22; pos 599 -> sentinel 0x55.
+  std::memset(hk + size_t(88) * row_bytes, 0x22, row_bytes);
+  std::memset(hk + size_t(599) * row_bytes, 0x55, row_bytes);
+
+  flyx_seq seq;
+  seq.m = &bm;
+  seq.cap = kCap;
+  seq.position = 600;
+  seq.strata.sel_stride = 64;
+  CK(cudaStreamCreateWithFlags(&seq.st, cudaStreamNonBlocking));
+
+  KvBuf kb;
+  kb.paged_visit = 0;
+  kb.paged_k_id = tk;
+  kb.paged_v_id = tv;
+  kb.paged_draft_id = td;
+  kb.paged_k_scale_off = kv_plane_bytes;
+  kb.paged_v_scale_off = kv_plane_bytes;
+  kb.paged_kv_hd = kHd;
+  kb.nkv = kNkv;
+  kb.row = row_bytes;
+  kb.kq = reinterpret_cast<uint32_t*>(rt.objects().current_device_base_ptr(td));
+  seq.kv.push_back(kb);
+
+  SparseKvFetcher fetcher;
+  EXPECT(SparseKvFetcher::classify(rt, seq.kv[0]) == SparseKvTier::pageable_staged);
+  EXPECT(fetcher.sync_bindings(&bm, &seq, /*want_rows=*/2));
+  EXPECT(seq.kv[0].pageable);
+  EXPECT(seq.page_layers.size() == 1 && seq.page_layers[0] == 0);
+
+  // Initial bind reloaded [88..600): slot 88 (pos 88) = 0x22, slot 87 (pos 599) = 0x55.
+  uint8_t b88 = 0, b87 = 0;
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(&b87, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(87) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0x22 && b87 == 0x55);
+
+  // Simulate an in-flight decode round writing pos=600 (slot 600 % 512 == 88) with 0xEE while k_page[88] is still 0x22.
+  std::vector<uint8_t> live_row(row_bytes, 0xEE);
+  CK(cudaMemcpyAsync(static_cast<uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, live_row.data(), row_bytes,
+                     cudaMemcpyHostToDevice, seq.st));
+  CK(cudaStreamSynchronize(seq.st));
+
+  // Steady decode sync_bindings with advancing s->position AND with growing want_rows MUST preserve 0xEE in slot 88!
+  seq.position = 601;
+  (void)fetcher.sync_bindings(&bm, &seq, /*want_rows=*/2);
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0xEE);
+
+  seq.position = 602;
+  (void)fetcher.sync_bindings(&bm, &seq, /*want_rows=*/6);  // grows gather buffers while same_binding == true
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0xEE);
+
+  // After unbind_all() (prefill transition), re-binding at pos=601 MUST reload slot 88 (pos 600) from k_page[600].
+  EXPECT(fetcher.unbind_all(&seq));
+  std::memset(hk + size_t(600) * row_bytes, 0x77, row_bytes);
+  seq.position = 601;
+  EXPECT(fetcher.sync_bindings(&bm, &seq, /*want_rows=*/2));
+  CK(cudaMemcpy(&b88, static_cast<const uint8_t*>(seq.kv[0].k) + size_t(88) * row_bytes, 1, cudaMemcpyDeviceToHost));
+  EXPECT(b88 == 0x77);
+
+  fetcher.release();
+  CK(cudaStreamDestroy(seq.st));
+  seq.st = nullptr;
+  seq.m = nullptr;
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -5622,6 +5930,9 @@ int main() {
   run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
   run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
   run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
+  run("test_m4_4_sparse_kv_fetcher_bit_exact", test_m4_4_sparse_kv_fetcher_bit_exact);
+  run("test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring",
+      test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

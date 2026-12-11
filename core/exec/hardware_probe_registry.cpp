@@ -188,7 +188,7 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
     out->gpu_compute_flops_per_ms = 1.0e8;
     out->gpu_attn_flops_per_ms = 1.0e8;
     out->gpu_launch_overhead_ms = 0.001;
-    out->strata_scan_overhead_ms = 0.005;
+    out->kv_index_scan_overhead_ms = 0.005;
     out->version = 1;
     return true;
   }
@@ -374,7 +374,7 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
   }
   out->gpu_attn_flops_per_ms = out->gpu_compute_flops_per_ms * 0.75;
 
-  // probe_group = "gpu_overhead": measure or anchor per-kernel launch floor & Strata scan floor.
+  // probe_group = "gpu_overhead": measure or anchor per-kernel launch floor & KV index scan floor.
   note_group("gpu_overhead");
   if (req.api->startup_measure_event_overhead) {
     flyx_startup_point_result eo{};
@@ -382,7 +382,7 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
       out->gpu_launch_overhead_ms = std::clamp(eo.min_ms, 0.002, 0.05);
     }
   }
-  out->strata_scan_overhead_ms = std::max(0.05, out->gpu_launch_overhead_ms * 4.0);
+  out->kv_index_scan_overhead_ms = std::max(0.05, out->gpu_launch_overhead_ms * 4.0);
 
   out->version = 1;
   out->version_anchor_h2d = out->pcie_h2d_bytes_per_ms;

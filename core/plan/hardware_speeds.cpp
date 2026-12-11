@@ -43,7 +43,7 @@ HardwareSpeeds HardwareSpeeds::conservative_defaults() {
   sp.gpu_hbm_bytes_per_ms = 600.0e6;
   sp.gpu_compute_flops_per_ms = 120.0e9;
   sp.gpu_launch_overhead_ms = 0.015;
-  sp.strata_scan_overhead_ms = 0.05;
+  sp.kv_index_scan_overhead_ms = 0.05;
   return sp;
 }
 
@@ -77,7 +77,7 @@ double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
     case MetricId::kCpuColdFlopsPms: return cpu_cold_flops_per_ms;
     case MetricId::kDdrContentionCurve: return double(ddr_contention_curve.size());
     case MetricId::kVmmGranuleCost: return vmm ? vmm->map_ms_per_granule : 0.0;
-    case MetricId::kStrataScanOvhMs: return strata_scan_overhead_ms;
+    case MetricId::kKvIndexScanOvhMs: return kv_index_scan_overhead_ms;
     case MetricId::kCount: return 0.0;
   }
   return 0.0;

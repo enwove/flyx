@@ -1,8 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Pure-CPU unit tests for HostTierAllocator (Class 1) and DDR5 Bandwidth Conservation Roofline (Design B).
+#include "core/interfaces/kv_indexer.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/residency_solver.h"
+#include "core/plan/unified_planner.h"
 
 #include <cmath>
 #include <cstdio>
@@ -185,12 +187,134 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   CHECK(pt_pg_1.pass_ms >= pt_pg_0.pass_ms);
 }
 
+void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
+  // Non-Strata mock indexer (Quest-like 16-token blocks, min_quality_ctx = 8192) proving core/plan/ has zero
+  // Strata-specific assumptions and automatically spills indexed kv_exact to Pageable BEFORE any cold expert_group.
+  KvIndexerSpec quest;
+  quest.name = "quest-block16";
+  quest.bits_per_elem = 2;
+  quest.block_tokens = 16;
+  quest.min_quality_ctx = 8192;
+  quest.select_denom = 16;
+  quest.select_least = 16;
+  quest.select_most = 64;
+  quest.recent_tokens = 256;
+  quest.fixed_scan_overhead_ms = 0.08;
+
+  // Verify generic expected_selected_tokens math on non-Strata block size.
+  CHECK(quest.expected_selected_tokens(4096) == 16 * 16);   // 256 blocks / 16 = 16 -> 256 tokens
+  CHECK(quest.expected_selected_tokens(65536) == 64 * 16);  // 4096 / 16 = 256 capped to 64 -> 1024 tokens
+
+  // Build a synthetic 2-layer decode manifest with 2 global indexed visits (1024 MiB/plane = 4096 MiB KV total,
+  // 256 MiB kv_draft each) and 16 expert_groups (64 MiB each = 1024 MiB total).
+  auto build_mock_manifest = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    auto add_obj = [&](const char* name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int part = 0,
+                       uint32_t ef = 0, uint32_t ec = 0) {
+      ResourceObject o;
+      o.id = int(m.objects.size());
+      o.name = name;
+      o.kind = kind;
+      o.owner = owner;
+      o.part = part;
+      o.bytes = bytes;
+      o.persistent = (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft);
+      o.expert_first = ef;
+      o.expert_count = ec;
+      o.prior_heat = (kind == ObjectKind::expert_group) ? (1.0 / double(ef + 1)) : 0.0;
+      m.objects.push_back(o);
+      return o.id;
+    };
+    const uint64_t kv_plane = 1024ull << 20;
+    const uint64_t draft_b = 256ull << 20;
+    const uint64_t exp_b = 64ull << 20;
+    for (int v = 0; v < 2; ++v) {
+      const int kid = add_obj("kv_k", ObjectKind::kv_exact, {OwnerKind::visit, v}, kv_plane, 0);
+      const int vid = add_obj("kv_v", ObjectKind::kv_exact, {OwnerKind::visit, v}, kv_plane, 1);
+      const int did = mr.kv_draft ? add_obj("kv_idx", ObjectKind::kv_draft, {OwnerKind::visit, v}, draft_b, 0) : -1;
+      ResourceStep st;
+      st.name = "layer";
+      st.rows = mr.rows;
+      st.uses.push_back({kid, 0, kv_plane, Access::read_write, 1024, mr.kv_indexed ? (1ull << 20) : kv_plane, 0, 0});
+      st.uses.push_back({vid, 0, kv_plane, Access::read_write, 1024, mr.kv_indexed ? (1ull << 20) : kv_plane, 0, 0});
+      if (did >= 0 && mr.kv_indexed) st.uses.push_back({did, 0, draft_b, Access::read_write, 256, draft_b, 0, 0});
+      for (uint32_t e = 0; e < 8; ++e) {
+        const int eid = add_obj("exp", ObjectKind::expert_group, {OwnerKind::layer, v}, exp_b, int(e), e, 1);
+        st.uses.push_back({eid, 0, exp_b, Access::read, 0, exp_b / 4, 0, 0});
+      }
+      m.steps.push_back(std::move(st));
+    }
+    return m;
+  };
+
+  HardwareSpeeds speeds = HardwareSpeeds::conservative_defaults();
+  speeds.pcie_h2d_bytes_per_ms = 50.0e6;
+  speeds.pcie_d2h_bytes_per_ms = 50.0e6;
+  speeds.host_read_bytes_per_ms = 25.0e6;
+  speeds.pcie_mapped_bytes_per_ms = 25.0e6;
+  speeds.stage_bytes_per_ms = 18.0e6;
+  speeds.decode_copy_bytes_per_ms = 22.0e6;
+  speeds.gpu_hbm_bytes_per_ms = 800.0e6;
+  speeds.gpu_compute_flops_per_ms = 200.0e9;
+
+  UnifiedPlanner planner;
+  PlanRequest preq;
+  preq.speeds = &speeds;
+  preq.build_manifest = build_mock_manifest;
+  preq.work.rows = 1;
+  preq.work.max_ctx = 1048576;
+  preq.work.is_decode_round = true;
+  preq.work.kv_fp8 = true;
+  preq.work.kv_draft = true;
+  preq.work.kv_indexer = quest;
+  preq.work.expert_group_size = 1;
+
+  // Case A: Tight VRAM (1024 MiB) + Tight Pinned (1536 MiB) + Plenty RAM (8192 MiB) at active_ctx = 16384 >= 8192:
+  // Exact (4096 MiB KV) cannot fit in 1024 MiB VRAM; Indexed (512 MiB draft + 512 MiB hot experts) fits VRAM cleanly,
+  // and HostTierAllocator MUST spill 4096 MiB indexed kv_exact to HostTier::pageable FIRST while keeping 100% of
+  // cold expert_groups (512 MiB) in Pinned RAM!
+  preq.work.pos_begin = 16384;
+  preq.state.budgets.device_bytes = 1024ull << 20;
+  preq.state.budgets.pinned_bytes = 1536ull << 20;
+  preq.state.budgets.ram_bytes = 8192ull << 20;
+  const UnifiedPlan p_indexed = planner.plan(preq);
+  CHECK(p_indexed.ok);
+  CHECK(p_indexed.kv_indexed);
+
+  const ResourceManifest m_idx = build_mock_manifest({ManifestPhase::decode, ManifestOrder::pass_by_pass, 1, 16384,
+                                                      1048576, 1, true, true, true, false, 1, 0, 0});
+  int kv_vram = 0, kv_pageable = 0, cold_exp_pinned = 0, cold_exp_pageable = 0;
+  for (const auto& o : m_idx.objects) {
+    const size_t id = size_t(o.id);
+    if (o.kind == ObjectKind::kv_exact) {
+      if (p_indexed.walk_plan.keep[id] == Keep::resident) ++kv_vram;
+      if (p_indexed.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ++kv_pageable;
+    } else if (o.kind == ObjectKind::expert_group && p_indexed.walk_plan.keep[id] == Keep::host_read) {
+      if (p_indexed.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ++cold_exp_pageable;
+      else ++cold_exp_pinned;
+    }
+  }
+  CHECK(kv_vram == 0);            // 0 VRAM wasted on kv_exact!
+  CHECK(kv_pageable == 4);        // All 4 indexed K/V planes spilled to HostTier::pageable!
+  CHECK(cold_exp_pinned > 0);     // Cold experts preserved in direct-PCIe Pinned RAM!
+  CHECK(cold_exp_pageable == 0);  // ZERO cold experts spilled to Pageable!
+
+  // Case B: Below quest.min_quality_ctx (pos=4096 < 8192) when Exact easily fits in VRAM (8192 MiB): Exact MUST win!
+  preq.work.pos_begin = 4096;
+  preq.state.budgets.device_bytes = 8192ull << 20;
+  preq.state.budgets.pinned_bytes = 4096ull << 20;
+  const UnifiedPlan p_exact = planner.plan(preq);
+  CHECK(p_exact.ok);
+  CHECK(!p_exact.kv_indexed);
+}
+
 }  // namespace
 
 int main() {
   test_prefill_tier_priority_and_ring_selection();
   test_decode_granule_ledger_no_magic_ratios();
   test_ddr5_conservation_roofline_in_price_walk_pass();
+  test_m4_4_kv_indexer_spec_and_decode_host_spill_priority();
   if (g_failed) {
     std::fprintf(stderr, "host_tier_allocator_test: %d checks failed\n", g_failed);
     return 1;

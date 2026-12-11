@@ -1784,7 +1784,7 @@ int flyx_seq::strata_phase(int rows) const {
   }
   if (has_paged_draft) {
     if (!any_active_paged_draft) return kStrataNone;
-    if (m->opt.kernels.strata_from > 0) {
+    if (m->opt.kernels.strata_from > 0 && page_layers.empty()) {
       if (position >= m->opt.kernels.strata_from) return kStrataAll;
       const long long last = (long long)position + (long long)in_flight_rows() + rows - 1;
       return last < m->opt.kernels.strata_from ? kStrataNone : kStrataBoth;

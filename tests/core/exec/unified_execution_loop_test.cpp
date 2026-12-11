@@ -1205,10 +1205,11 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   CHECK(home.walk_result.host_peak_bytes <= req.state.budgets.pinned_bytes);
   CHECK(home.walk_result.host_peak_bytes + home.walk_result.host_pageable_peak_bytes <= req.state.budgets.ram_bytes);
   CHECK(home.walk_result.other_phase_host_bytes == 0);
-  CHECK(home.walk_result.host_pageable_peak_bytes > 0);  // cold experts overflowed cleanly into PageablePool!
+  CHECK(home.walk_result.host_pageable_peak_bytes > 0);  // indexed kv_exact overflowed cleanly into PageablePool!
 
-  // Verify at least 2 global KV visits were promoted to VRAM (since 4*512=2048 > 92% of 1600 = 1472 MiB;
-  // 2*512=1024 <= 1472 MiB) and every Keep::resident object carries OwnershipPolicy::single_copy + FLYX_RES_HOST_NONE!
+  // M4-4 convergence: 0 VRAM wasted on indexed kv_exact (all 4 visits stay Keep::host_read -> PageablePool via
+  // SparseKvFetcher before spilling cold experts), and every Keep::resident object carries OwnershipPolicy::single_copy
+  // + FLYX_RES_HOST_NONE!
   ManifestRequest dm_req{};
   dm_req.phase = ManifestPhase::decode;
   dm_req.rows = 1;
@@ -1216,6 +1217,8 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   dm_req.kv_indexed = true;
   const ResourceManifest dm = build_1m_manifest(dm_req);
   int res_kv_visits = 0;
+  int pg_kv_visits = 0;
+  int pinned_cold_experts = 0;
   int pg_cold_experts = 0;
   for (const auto& o : dm.objects) {
     const size_t id = size_t(o.id);
@@ -1224,13 +1227,18 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
       CHECK(home.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_NONE));
       if (o.kind == ObjectKind::kv_exact) ++res_kv_visits;
     }
-    if (o.kind == ObjectKind::expert_group && home.walk_plan.keep[id] == Keep::host_read &&
+    if (o.kind == ObjectKind::kv_exact && home.walk_plan.keep[id] == Keep::host_read &&
         home.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) {
-      ++pg_cold_experts;
+      ++pg_kv_visits;
+    }
+    if (o.kind == ObjectKind::expert_group && home.walk_plan.keep[id] == Keep::host_read) {
+      if (home.walk_plan.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ++pg_cold_experts;
+      else ++pinned_cold_experts;
     }
   }
-  CHECK(res_kv_visits >= 2);
-  CHECK(pg_cold_experts > 0);
+  CHECK(res_kv_visits == 0);
+  CHECK(pg_kv_visits == 4);
+  CHECK(pinned_cold_experts > pg_cold_experts);
 }
 
 struct MockProbeBackendState {
@@ -1372,7 +1380,7 @@ void test_p1_hardware_metric_registry_and_single_probe_audit() {
   CHECK(std::fabs(sp1.gather_save_per_cold_ms - 0.012) < 1e-6);
   CHECK(sp1.ddr_contention_curve.size() == 2);
   CHECK(std::fabs(sp1.gpu_launch_overhead_ms - 0.008) < 1e-6);
-  CHECK(sp1.strata_scan_overhead_ms >= 0.05);
+  CHECK(sp1.kv_index_scan_overhead_ms >= 0.05);
 
   // Verify query_metric(MetricId) covers every scalar metric consistently.
   CHECK(std::fabs(sp1.query_metric(MetricId::kGpuHbmBpms) - expected_hbm) < 1.0);
