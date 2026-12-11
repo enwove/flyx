@@ -2384,8 +2384,12 @@ RebalanceEval evaluate_mid_decode_rebalance(
   tr.h2d_pinned_bytes = h2d_pinned_b;
   tr.h2d_pageable_bytes = h2d_pageable_b;
   tr.d2h_bytes = ev.evicted_bytes;
-  // Single-copy host backing churn on added (release) + evicted (acquire) granules; shared pool stays mapped in place.
-  const uint64_t host_vmm_bytes = ev.added_bytes + ev.evicted_bytes;
+  // Batched full-duplex wave swap reuses freed pinned_arena_ granules across waves (zero-VMM steady state),
+  // paying VMM map/access/unmap only for the bounded wave-slack buffer (<= 64 MiB) plus any unmatched net delta.
+  const uint64_t paired_bytes = std::min(ev.added_bytes, ev.evicted_bytes);
+  const uint64_t net_delta = (ev.added_bytes > ev.evicted_bytes) ? (ev.added_bytes - ev.evicted_bytes)
+                                                                 : (ev.evicted_bytes - ev.added_bytes);
+  const uint64_t host_vmm_bytes = std::min<uint64_t>(paired_bytes, 64ull << 20) + net_delta;
   tr.vmm_granules = (host_vmm_bytes > 0 && gran > 0) ? ((host_vmm_bytes + gran - 1) / gran) : 0;
   ev.swap_cost_ms = speeds.price_transition_ms(tr) + std::max(0.0, graph_recapture_ms);
 

@@ -2301,6 +2301,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   }
 
   bool any_pageable_decode_model = false;
+  bool any_host_changed = false;
   for (auto& el : st.expert_layers) {
     const int n_groups = int(el.groups.size());
     std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
@@ -2410,6 +2411,7 @@ void bind_paged_weights(flyx_bmodel* m) {
       el.last_hosts = std::move(cur_hosts);
       any_copy = true;
       any_ptr_changed = true;
+      any_host_changed = true;
     }
     if (cur_resident != el.last_resident) {
       CK(cudaMemcpyAsync(el.dev_resident, cur_resident.data(), size_t(el.n_experts) * sizeof(uint8_t),
@@ -2498,12 +2500,13 @@ void bind_paged_weights(flyx_bmodel* m) {
       }
     }
     if (any_dev_hosts_updated) CK(cudaStreamSynchronize(st.copy_stream));
-    if (st.hybrid_pool) {
-      st.hybrid_pool->quiesce();
-      sync_hybrid_planes_quiesced(st, tbl);
-      st.hybrid_pool->resume();
-    }
+    any_host_changed = true;
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
+  }
+  if (any_host_changed && st.hybrid_pool) {
+    st.hybrid_pool->quiesce();
+    sync_hybrid_planes_quiesced(st, tbl);
+    st.hybrid_pool->resume();
   }
   // Always keep m->pinned_weight_bytes and paged_any_pageable_decode in sync with active ObjectTable state.
   if (!st.from_test) {
@@ -2528,10 +2531,37 @@ void bind_paged_weights(flyx_bmodel* m) {
     cur_exp_gather.reserve(st.expert_layers.size());
     int n_r1 = 0, n_multi = 0, n_all_res = 0;
     for (const auto& el : st.expert_layers) {
-      cur_exp_bases.push_back(el.last_bases);
-      cur_exp_res.push_back(el.last_resident);
-      cur_exp_cpu.push_back(el.last_cpu_ok);
-      uint8_t gbits = 0;
+      // Indirected grouped MoE layers dereference expert bases/residency/cpu_ok exclusively through fixed device
+      // tables (el.dev_bases, el.dev_hosts, el.dev_resident, el.dev_cpu_ok); swapping which experts are resident
+      // mutates only table contents and NEVER invalidates captured decode CUDA graphs unless topology flags change.
+      bool layer_indirected = (!st.from_test && !el.biased && el.group_experts > 0 && el.dev_bases && el.dev_hosts &&
+                               !el.moe_blocks.empty());
+      if (layer_indirected) {
+        for (int blk : el.moe_blocks) {
+          const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+          const bool mat_grouped = (!moe.separate_gate_up && !moe.act.bias && !moe.down_b && !moe.lora &&
+                                    moe.paged_group_bases_dev && moe.paged_group_experts > 0);
+          const bool gu_ok =
+              (!moe.gate_up.packed() && moe.gate_up.q) ||
+              (moe.gate_up.packed() && moe.gate_up.blk.q8 && !moe.gate_up.blk.mxfp8 && !moe.gate_up.blk.bf16);
+          const bool dn_ok = (!moe.down.packed() && moe.down.q) ||
+                             (moe.down.packed() && moe.down.blk.q8 && !moe.down.blk.mxfp8 && !moe.down.blk.bf16);
+          if (!mat_grouped || !gu_ok || !dn_ok) {
+            layer_indirected = false;
+            break;
+          }
+        }
+      }
+      if (layer_indirected) {
+        cur_exp_bases.emplace_back();
+        cur_exp_res.emplace_back();
+        cur_exp_cpu.emplace_back();
+      } else {
+        cur_exp_bases.push_back(el.last_bases);
+        cur_exp_res.push_back(el.last_resident);
+        cur_exp_cpu.push_back(el.last_cpu_ok);
+      }
+      uint8_t gbits = layer_indirected ? 32u : 0u;
       if (!el.moe_blocks.empty()) {
         const auto& moe0 = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
         if (moe0.paged_gather_r1) {
@@ -2545,6 +2575,12 @@ void bind_paged_weights(flyx_bmodel* m) {
         if (moe0.paged_all_resident) {
           gbits |= 4u;
           ++n_all_res;
+        }
+        if (moe0.paged_any_cpu_compute) {
+          gbits |= 8u;
+        }
+        if (moe0.paged_any_pageable_cold) {
+          gbits |= 16u;
         }
       }
       cur_exp_gather.push_back(gbits);

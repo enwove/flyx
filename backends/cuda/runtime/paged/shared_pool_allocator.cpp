@@ -64,7 +64,7 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
   const size_t strict_ceiling = round_up_gran(tight_end, gran);
   const size_t hint_ceiling = params.ceiling_hint > 0 ? round_up_gran(params.ceiling_hint, gran) : size_t(0);
 
-  auto try_inplace_with_ceiling = [&](size_t ceiling) -> bool {
+  auto try_inplace_with_ceiling = [&](size_t ceiling, bool zero_pop_only) -> bool {
     if (!prev_layout || prev_layout->empty()) return false;
     std::vector<SharedPoolSlot> kept;
     std::vector<SharedPoolItem> incoming;
@@ -224,6 +224,7 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
       *out_end_bytes = end_b;
       return true;
     }
+    if (zero_pop_only) return false;
 
     // Stage 1: per-size-class interior hole-closing + Stage 1b lockstep boundary/tail transfer.
     {
@@ -398,12 +399,17 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
   };
 
   if (prev_layout && !prev_layout->empty()) {
-    if (try_inplace_with_ceiling(strict_ceiling)) return true;
-    if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling)) return true;
+    // Pass A: prefer 0-relocation placement (strict ceiling first, then already-mapped hint_ceiling) before
+    // running destructive compaction that relocates hundreds of unchanged objects just to trim a few MiB of tail.
+    if (try_inplace_with_ceiling(strict_ceiling, /*zero_pop_only=*/true)) return true;
+    if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling, /*zero_pop_only=*/true)) return true;
+    // Pass B: fall back to minimal hole-closing / tail compaction.
+    if (try_inplace_with_ceiling(strict_ceiling, /*zero_pop_only=*/false)) return true;
+    if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling, /*zero_pop_only=*/false)) return true;
     if (strict_ceiling - tight_end < (size_t(1) << 20)) {
       const size_t soft_ceiling = strict_ceiling + 2u * gran;
       if (soft_ceiling > hint_ceiling && soft_ceiling <= params.max_soft_ceiling) {
-        if (try_inplace_with_ceiling(soft_ceiling)) return true;
+        if (try_inplace_with_ceiling(soft_ceiling, /*zero_pop_only=*/false)) return true;
       }
     }
   }

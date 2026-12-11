@@ -153,7 +153,7 @@ RebalanceEval evaluate_mid_decode_rebalance(
     const interfaces::ResourceManifest& manifest, const ExpertHeatTable& heat, const HardwareSpeeds& speeds,
     const std::unordered_set<uint64_t>& pageable_keys, int dec_rows, int64_t active_ctx,
     const EstimateWorkForStepFn& estimate_step_work, double elapsed_rounds, double remaining_rounds_cap,
-    double graph_recapture_ms = 20.0);
+    double graph_recapture_ms = 5.0);
 
 class UnifiedPlanner {
  public:
