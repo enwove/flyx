@@ -43,7 +43,8 @@ bool is_weight_kind(ObjectKind k) {
 }
 
 std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const WalkPlan& wp,
-                                               const std::vector<ObjectLocation>& locs) {
+                                               const std::vector<ObjectLocation>& locs,
+                                               const ExpertHeatTable* heat = nullptr) {
   // Determine layer indices: 0 = embed, 1..V = logical visits (or physical layers if no visits), V+1 = head.
   int max_visit = -1;
   std::map<int, int> visit_to_phys;
@@ -56,8 +57,9 @@ std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const 
   const int V = max_visit >= 0 ? (max_visit + 1) : std::max(m.visits, 0);
   std::vector<LayerResidency2D> out(size_t(V) + 2);
 
-  // Index weight objects by physical layer.
+  // Index weight objects by physical layer, capturing exact logical expert IDs.
   std::map<int, LayerResidency2D> phys_summary;
+  std::map<int, std::map<int, double>> phys_prior_by_exp;
   for (const ResourceObject& o : m.objects) {
     const size_t idx = size_t(o.id);
     if (idx >= wp.keep.size()) continue;
@@ -73,13 +75,43 @@ std::vector<LayerResidency2D> summarize_layers(const ResourceManifest& m, const 
     } else if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
       auto& ls = phys_summary[o.owner.index];
       const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+      const int first = int(o.expert_first);
       ls.total_experts += cnt;
+      const double per_prior = o.prior_heat > 0.0 ? (o.prior_heat / double(cnt)) : 0.0;
+      auto& pmap = phys_prior_by_exp[o.owner.index];
       if (k == Keep::resident) {
         ls.resident_experts += cnt;
-      } else if (loc == ObjectLocation::host_compute) {
-        ls.cold_on_cpu = true;
+        for (int e = first; e < first + cnt; ++e) {
+          ls.resident_expert_ids.push_back(e);
+          pmap[e] = per_prior;
+        }
+      } else {
+        if (loc == ObjectLocation::host_compute) ls.cold_on_cpu = true;
+        for (int e = first; e < first + cnt; ++e) {
+          ls.host_expert_ids.push_back(e);
+          pmap[e] = per_prior;
+        }
       }
     }
+  }
+  // Sort resident_expert_ids and host_expert_ids hot -> cold (tie-broken by ascending logical expert ID).
+  for (auto& [p, ls] : phys_summary) {
+    ls.physical_layer = p;
+    const auto& pmap = phys_prior_by_exp[p];
+    const int tot = std::max(ls.total_experts, 1);
+    auto score_of = [&](int e) -> double {
+      if (heat && heat->has_signal(p)) return heat->expert_share(p, e, tot);
+      auto it = pmap.find(e);
+      return (it != pmap.end()) ? it->second : 0.0;
+    };
+    auto cmp_hot = [&](int a, int b) {
+      const double sa = score_of(a);
+      const double sb = score_of(b);
+      if (std::fabs(sa - sb) > 1e-12) return sa > sb;
+      return a < b;
+    };
+    std::sort(ls.resident_expert_ids.begin(), ls.resident_expert_ids.end(), cmp_hot);
+    std::sort(ls.host_expert_ids.begin(), ls.host_expert_ids.end(), cmp_hot);
   }
   for (int v = 0; v < V; ++v) {
     const int p = visit_to_phys.count(v) ? visit_to_phys[v] : v;
@@ -212,9 +244,11 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, k.session_id);
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
                        (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
-                       (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7));
+                       (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
+                       (uint64_t(k.host_tiers_fixed) << 8));
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
+  h = fnv1a_mix(h, k.expert_heat_version);
   return size_t(h);
 }
 
@@ -274,8 +308,10 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.speculation = req.work.speculation;
   ckey.allow_host_compute = req.work.allow_host_compute;
   ckey.force_host_compute = req.work.force_host_compute;
+  ckey.host_tiers_fixed = req.state.host_tiers_fixed;
   ckey.round_width = std::max(req.work.round_width, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
+  ckey.expert_heat_version = req.expert_heat ? req.expert_heat->version() : 0;
 
   if (auto it = home_cache_.find(ckey); it != home_cache_.end()) {
     ++home_cache_hits_;
@@ -292,6 +328,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   wopt.stream_arena_kind_mask = req.state.active_classes_mask;
   wopt.include_workspace_in_arena = false;
   wopt.exclude_decode_lent_rows = true;
+  wopt.pack_resident_weights_in_pool = true;
 
   const bool cpu_backend = req.speeds && req.speeds->is_cpu_backend;
   const bool unlimited_vram = (home_b.device_bytes == 0) || cpu_backend;
@@ -445,6 +482,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     //   Tier 4 (Indexed only): promote global kv_exact back to resident if ALL weights fit and VRAM still has room
     std::vector<int> dense_ids, head_ids, embed_ids;
     std::map<int, std::vector<int>> layer_expert_groups;
+    std::map<int, int> layer_total_experts;
+    std::map<int, double> layer_prior_sum;
     for (const ResourceObject& o : m.objects) {
       if (o.bytes == 0) continue;
       if (o.kind == ObjectKind::dense_weights) dense_ids.push_back(o.id);
@@ -452,8 +491,25 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       else if (o.kind == ObjectKind::embed_weights) embed_ids.push_back(o.id);
       else if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
         layer_expert_groups[o.owner.index].push_back(o.id);
+        layer_total_experts[o.owner.index] += (o.expert_count > 0 ? int(o.expert_count) : 1);
+        if (o.prior_heat > 0.0) layer_prior_sum[o.owner.index] += o.prior_heat;
       }
     }
+    auto expert_obj_share = [&](const ResourceObject& o) -> double {
+      const int p = o.owner.index;
+      const int tot = std::max(layer_total_experts[p], 1);
+      const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+      if (req.expert_heat && req.expert_heat->has_signal(p)) {
+        return req.expert_heat->heat_share(p, int(o.expert_first), cnt, tot);
+      }
+      if (const auto pit = layer_prior_sum.find(p); pit != layer_prior_sum.end() && pit->second > 0.0) {
+        return std::max(0.0, o.prior_heat) / pit->second;
+      }
+      return double(cnt) / double(tot);
+    };
+    const bool any_heat_signal =
+        (req.expert_heat && req.expert_heat->has_any_signal()) ||
+        std::any_of(layer_prior_sum.begin(), layer_prior_sum.end(), [](const auto& kv) { return kv.second > 0.0; });
     for (auto& [p, vec] : layer_expert_groups) {
       std::sort(vec.begin(), vec.end(), [&](int a, int b) {
         if (m.objects[size_t(a)].expert_first != m.objects[size_t(b)].expert_first)
@@ -510,49 +566,128 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         all_experts.insert(all_experts.end(), vec.begin(), vec.end());
       if (!try_promote_batch(all_experts) && !all_experts.empty()) {
         all_weights_resident = false;
+        // When live HostSlabs are already fixed (post-load), experts backed by pageable host slabs cannot become
+        // GPU host_read without B2 re-tiering; keep them resident first so post-prompt hotness swaps operate freely
+        // across all pinned-backed experts with 0 VMM and 0 host re-tier allocations.
+        std::vector<int> locked_pageable_experts;
+        std::vector<int> swappable_experts;
+        swappable_experts.reserve(all_experts.size());
+        for (int id : all_experts) {
+          const ResourceObject& o = m.objects[size_t(id)];
+          if (req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0) {
+            locked_pageable_experts.push_back(id);
+          } else {
+            swappable_experts.push_back(id);
+          }
+        }
         struct RankedExpertGroup {
           int obj_id = -1;
           int phys_layer = -1;
           int expert_first = 0;
           int visits = 1;
           uint64_t bytes = 1;
-          int64_t density_bucket = 0;
+          double density = 0.0;
+          int64_t uniform_bucket = 0;
         };
-        std::vector<RankedExpertGroup> ranked;
-        ranked.reserve(all_experts.size());
-        for (int id : all_experts) {
-          const ResourceObject& o = m.objects[size_t(id)];
-          const int p = o.owner.index;
-          const int v = std::max(1, phys_visit_count[p]);
-          const uint64_t bytes = std::max<uint64_t>(o.bytes, 1);
-          const double visits_per_gib = double(v) * double(1ull << 30) / double(bytes);
-          const int64_t bucket = int64_t(std::llround(visits_per_gib * 4.0));
-          ranked.push_back({id, p, int(o.expert_first), v, bytes, bucket});
-        }
-        std::sort(ranked.begin(), ranked.end(), [](const RankedExpertGroup& a, const RankedExpertGroup& b) {
-          if (a.density_bucket != b.density_bucket) return a.density_bucket > b.density_bucket;
-          if (a.expert_first != b.expert_first) return a.expert_first < b.expert_first;
-          if (a.visits != b.visits) return a.visits > b.visits;
-          if (a.phys_layer != b.phys_layer) return a.phys_layer < b.phys_layer;
-          return a.obj_id < b.obj_id;
-        });
-        size_t lo = 0, hi = ranked.size();
-        while (lo < hi) {
-          const size_t mid = lo + (hi - lo + 1) / 2;
-          WalkPlan trial = wp;
-          for (size_t i = 0; i < mid; ++i) trial.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-          if (check_fit(trial, nullptr)) lo = mid;
-          else hi = mid - 1;
-        }
-        for (size_t i = 0; i < lo; ++i) {
-          wp.keep[size_t(ranked[i].obj_id)] = Keep::resident;
-          locs[size_t(ranked[i].obj_id)] = ObjectLocation::resident;
-        }
-        for (size_t i = lo; i < ranked.size(); ++i) {
-          if (ranked[i].bytes < ranked[lo].bytes) {
-            (void)try_promote_batch({ranked[i].obj_id});
+        auto rank_ids = [&](const std::vector<int>& ids) {
+          std::vector<RankedExpertGroup> ranked;
+          ranked.reserve(ids.size());
+          for (int id : ids) {
+            const ResourceObject& o = m.objects[size_t(id)];
+            const int p = o.owner.index;
+            const int v = std::max(1, phys_visit_count[p]);
+            const uint64_t bytes = std::max<uint64_t>(o.bytes, 1);
+            const double share = expert_obj_share(o);
+            // Expected GPU-hit bytes saved per VRAM byte per decode round: visits[p] * heat_share(p, e) / bytes(p, e).
+            const double density = double(v) * share * double(1ull << 30) / double(bytes);
+            const double visits_per_gib = double(v) * double(1ull << 30) / double(bytes);
+            const int64_t ubucket = int64_t(std::llround(visits_per_gib * 4.0));
+            ranked.push_back({id, p, int(o.expert_first), v, bytes, density, ubucket});
+          }
+          std::sort(ranked.begin(), ranked.end(), [&](const RankedExpertGroup& a, const RankedExpertGroup& b) {
+            if (any_heat_signal) {
+              if (std::fabs(a.density - b.density) > 1e-12 * std::max({1.0, a.density, b.density})) {
+                return a.density > b.density;
+              }
+            } else if (a.uniform_bucket != b.uniform_bucket) {
+              return a.uniform_bucket > b.uniform_bucket;
+            }
+            if (a.expert_first != b.expert_first) return a.expert_first < b.expert_first;
+            if (a.visits != b.visits) return a.visits > b.visits;
+            if (a.phys_layer != b.phys_layer) return a.phys_layer < b.phys_layer;
+            return a.obj_id < b.obj_id;
+          });
+          return ranked;
+        };
+
+        auto promote_ranked = [&](const std::vector<RankedExpertGroup>& ranked) {
+          if (ranked.empty()) return;
+          // O(1) prefix-sum estimation under packed 256B weight pool, verified by walk() so 3,072 per-expert OBJs
+          // solve in < 2 ms instead of 12 full walks.
+          WalkResult base_wr;
+          if (!check_fit(wp, &base_wr)) return;
+          const uint64_t gran =
+              wopt.vmm.has_value() ? wopt.vmm->granule_bytes : std::max<uint64_t>(wopt.held_granule_bytes, 1);
+          auto ceil_g = [&](uint64_t b) { return b > 0 ? ((b + gran - 1) / gran) * gran : 0ull; };
+          uint64_t cur_pool = 0;
+          for (const ResourceObject& o : m.objects) {
+            if (wp.keep[size_t(o.id)] == Keep::resident && o.bytes > 0 && is_weight_kind(o.kind)) {
+              cur_pool = ((cur_pool + 255ull) & ~255ull) + o.bytes;
+            }
+          }
+          const uint64_t base_dev = base_wr.held_peak_bytes > 0 ? base_wr.held_peak_bytes : base_wr.arena_peak_bytes;
+          const uint64_t base_pool_held = ceil_g(base_wr.stream_arena_bytes + cur_pool);
+          const uint64_t base_fixed_dev = base_dev >= base_pool_held ? (base_dev - base_pool_held) : 0;
+
+          size_t est_lo = 0;
+          uint64_t acc_pool = cur_pool;
+          for (size_t i = 0; i < ranked.size(); ++i) {
+            const uint64_t next_pool = ((acc_pool + 255ull) & ~255ull) + ranked[i].bytes;
+            if (home_b.device_bytes > 0 &&
+                base_fixed_dev + ceil_g(base_wr.stream_arena_bytes + next_pool) > home_b.device_bytes) {
+              break;
+            }
+            acc_pool = next_pool;
+            est_lo = i + 1;
+          }
+
+          size_t lo = 0;
+          if (est_lo > 0) {
+            WalkPlan trial = wp;
+            for (size_t i = 0; i < est_lo; ++i) trial.keep[size_t(ranked[i].obj_id)] = Keep::resident;
+            if (check_fit(trial, nullptr)) {
+              lo = est_lo;
+            } else {
+              // Exact fallback binary search if any active-class mask or non-packed boundary differed.
+              size_t hi = est_lo - 1;
+              while (lo < hi) {
+                const size_t mid = lo + (hi - lo + 1) / 2;
+                WalkPlan bt = wp;
+                for (size_t i = 0; i < mid; ++i) bt.keep[size_t(ranked[i].obj_id)] = Keep::resident;
+                if (check_fit(bt, nullptr)) lo = mid;
+                else hi = mid - 1;
+              }
+            }
+          }
+          for (size_t i = 0; i < lo; ++i) {
+            wp.keep[size_t(ranked[i].obj_id)] = Keep::resident;
+            locs[size_t(ranked[i].obj_id)] = ObjectLocation::resident;
+          }
+          if (lo < ranked.size()) {
+            for (size_t i = lo; i < ranked.size(); ++i) {
+              if (ranked[i].bytes < ranked[lo].bytes) {
+                (void)try_promote_batch({ranked[i].obj_id});
+              }
+            }
+          }
+        };
+
+        if (!locked_pageable_experts.empty()) {
+          if (!try_promote_batch(locked_pageable_experts)) {
+            promote_ranked(rank_ids(locked_pageable_experts));
           }
         }
+        promote_ranked(rank_ids(swappable_experts));
       }
 
       for (int id : embed_ids) {
@@ -660,7 +795,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     cand.plan.walk_plan = wp;
     cand.plan.walk_result = wr;
     cand.plan.object_locations = locs;
-    cand.plan.layers = summarize_layers(m, wp, locs);
+    cand.plan.layers = summarize_layers(m, wp, locs, req.expert_heat);
     populate_key_sets(m, wp, &cand.plan);
     cand.plan.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
     cand.plan.layout_hash =
@@ -678,8 +813,18 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
           if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
-          const uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
-          const ObjectKind kind = m.objects[size_t(u.object)].kind;
+          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          const ResourceObject& obj = m.objects[size_t(u.object)];
+          const ObjectKind kind = obj.kind;
+          if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer && any_heat_signal &&
+              layer_total_experts[obj.owner.index] > 0) {
+            const double unif = double(std::max<uint32_t>(obj.expert_count, 1)) /
+                                double(layer_total_experts[obj.owner.index]);
+            const double share = expert_obj_share(obj);
+            if (unif > 0.0) {
+              b = std::min<uint64_t>(u.bytes, uint64_t(std::llround(double(b) * (share / unif))));
+            }
+          }
           if (locs[size_t(u.object)] == ObjectLocation::host_compute) {
             cpu_cold_bytes += b;
           } else if (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft) {
@@ -973,9 +1118,15 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     swopt.stream_arena_kind_mask = req.state.active_classes_mask;
     swopt.include_workspace_in_arena = true;
     swopt.include_lent_in_arena = req.state.include_lent_in_arena;
+    swopt.pack_resident_weights_in_pool = true;
     PrefillBudgets sb = req.state.budgets;
     if (req.budget_for_shape) {
       if (auto bq = req.budget_for_shape({rows, ManifestOrder::pass_by_pass, 0, stay_pass})) sb = *bq;
+    }
+    if (req.state.home_budgets && req.state.home_budgets->device_bytes > 0) {
+      sb.device_bytes = (sb.device_bytes == 0)
+                            ? req.state.home_budgets->device_bytes
+                            : std::min(sb.device_bytes, req.state.home_budgets->device_bytes);
     }
 
     auto fits_stay = [&](const WalkResult& r) {
@@ -1008,6 +1159,26 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         if (base_swp.keep[id] != Keep::resident || o.bytes == 0) continue;
         if (o.kind == ObjectKind::expert_group || o.kind == ObjectKind::dense_weights) trim_ids.push_back(o.id);
       }
+      std::map<int, int> phys_total_exp;
+      std::map<int, double> phys_prior_sum;
+      for (const ResourceObject& o : sm.objects) {
+        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
+          phys_total_exp[o.owner.index] += (o.expert_count > 0 ? int(o.expert_count) : 1);
+          if (o.prior_heat > 0.0) phys_prior_sum[o.owner.index] += o.prior_heat;
+        }
+      }
+      auto stay_share = [&](const ResourceObject& o) -> double {
+        const int p = o.owner.index;
+        const int tot = std::max(phys_total_exp[p], 1);
+        const int cnt = o.expert_count > 0 ? int(o.expert_count) : 1;
+        if (req.expert_heat && req.expert_heat->has_signal(p)) {
+          return req.expert_heat->heat_share(p, int(o.expert_first), cnt, tot);
+        }
+        if (auto it = phys_prior_sum.find(p); it != phys_prior_sum.end() && it->second > 0.0) {
+          return std::max(0.0, o.prior_heat) / it->second;
+        }
+        return double(cnt) / double(tot);
+      };
       std::sort(trim_ids.begin(), trim_ids.end(), [&](int a, int b) {
         const auto& oa = sm.objects[size_t(a)];
         const auto& ob = sm.objects[size_t(b)];
@@ -1016,11 +1187,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         if (a_exp != b_exp) return a_exp;  // trim cold expert groups before dense layer weights
         const int va = std::max(1, phys_visits[oa.owner.index]);
         const int vb = std::max(1, phys_visits[ob.owner.index]);
-        const double da = double(va) * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
-        const double db = double(vb) * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
-        const int64_t ba = int64_t(std::llround(da * 4.0));
-        const int64_t bb = int64_t(std::llround(db * 4.0));
-        if (ba != bb) return ba < bb;  // lowest visit density first
+        const double sa = a_exp ? stay_share(oa) : 1.0;
+        const double sb = b_exp ? stay_share(ob) : 1.0;
+        const double da = double(va) * sa * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
+        const double db = double(vb) * sb * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
+        if (std::fabs(da - db) > 1e-12 * std::max({1.0, da, db})) return da < db;  // lowest heat density trimmed first
         if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
         if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
         return a > b;
@@ -1114,7 +1285,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         case Keep::host_read: stay_home_cand.object_locations[i] = ObjectLocation::host_read; break;
       }
     }
-    stay_home_cand.layers = summarize_layers(sm, stay_home_cand.walk_plan, stay_home_cand.object_locations);
+    stay_home_cand.layers = summarize_layers(sm, stay_home_cand.walk_plan, stay_home_cand.object_locations, req.expert_heat);
     populate_key_sets(sm, stay_home_cand.walk_plan, &stay_home_cand);
     stay_home_cand.held_peak_bytes = dev_need;
     stay_home_cand.layout_hash = compute_plan_layout_hash(sm, stay_home_cand.walk_plan, stay_home_cand.shape,
@@ -1393,6 +1564,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   sin.held_granule_bytes =
       (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0) ? req.state.vmm_cost->granule_bytes
                                                                     : req.state.held_granule_bytes;
+  sin.pack_resident_weights_in_pool = true;
+  sin.emit_hand_plan_json = false;
   sin.decode_held_peak_bytes = r_home.held_peak_bytes;
 
   sin.build_manifest = [&](const HandPlanShape& sh) {
@@ -1532,7 +1705,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       case Keep::host_read: out.object_locations[i] = ObjectLocation::host_read; break;
     }
   }
-  out.layers = summarize_layers(win_m, out.walk_plan, out.object_locations);
+  out.layers = summarize_layers(win_m, out.walk_plan, out.object_locations, req.expert_heat);
   populate_key_sets(win_m, out.walk_plan, &out);
   out.held_peak_bytes =
       out.walk_result.held_peak_bytes > 0 ? out.walk_result.held_peak_bytes : out.walk_result.arena_peak_bytes;

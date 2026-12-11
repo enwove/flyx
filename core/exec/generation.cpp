@@ -397,7 +397,7 @@ bool Generation::admit(bool wait) {
     std::optional<bool> unused_force_idx;
     e_->fill_kv_indexer_policy(&sb.kv_draft, &unused_force_idx);
     sb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
-    sb.expert_group_size = 8;
+    sb.expert_group_size = e_->default_expert_group_size();
     unified_loop_.bind(e_->make_unified_loop_context(), sb);
     unified_active_ = true;
     unified_prefill_planned_ = false;
@@ -974,6 +974,9 @@ bool Generation::finish_prefill() {
     // them again. Transition to the canonical steady decode layout R_home(n_) via the unified loop
     // (or legacy ensure_decode_resource_plan when unified loop is inactive) so its cost rides in prefill_ms.
     if (unified_active_) {
+      if (result_.usage.reused_tokens < n_) {
+        e_->ingest_router_hits(/*is_decode=*/false);
+      }
       if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
     } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
       return fail(dec_err, false);
@@ -1931,6 +1934,9 @@ bool Generation::finish_up() {
   }
   if (step4_planned_decode_ && !step4_finish_prefill_return()) return fail("post-decode placement restore failed", false);
   step4_flush_decode_cache();
+  if (unified_active_ && result_.usage.rounds > 0) {
+    e_->ingest_router_hits(/*is_decode=*/true);
+  }
   e_->plan_observe(result_.plan, u.reused_tokens, n_, result_.output_tokens(), u);
   e_->observe_first_request(s_->snapshot_store_reserved());
   s_->publish(req_.prompt, reply_.tokens(), reply_.published(), result_.stop_token,

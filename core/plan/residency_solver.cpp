@@ -327,11 +327,22 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       wp.stage_ahead = std::max(pull_ahead, 1);
     }
     EvaluatedPlan ev = eval_wp(wp);
-    // If host pinned/RAM budgets refused the plan (e.g., decode uses Strata host_read KV while prefill has ample
-    // idle VRAM), try keeping KV/recurrent state resident on GPU during prefill (phase 0 -> phase 1 saves KV once
-    // after releasing prefill's staging ring and host scratch arena).
+    // If host pinned/RAM budgets refused the plan (e.g., tight host RAM with stage_ahead=2 staging ring or
+    // decode using Strata host_read KV while prefill has ample idle VRAM), first try halving stage_ahead to 1
+    // (cuts stage_ring_bytes ~2x while keeping full overlap on wide prefill steps), then try keeping KV/recurrent
+    // state resident on GPU during prefill.
     if (!ev.feasible && ev.wr.valid &&
         (input.budgets.device_bytes == 0 || held_vram_of(ev.wr) <= input.budgets.device_bytes)) {
+      if (wp.stage_ahead > 1) {
+        WalkPlan wp_sa1 = wp;
+        wp_sa1.stage_ahead = 1;
+        EvaluatedPlan ev_sa1 = eval_wp(wp_sa1);
+        if (ev_sa1.feasible) return ev_sa1;
+        if (ev_sa1.wr.valid && private_ram_of(ev_sa1.wr) < private_ram_of(ev.wr)) {
+          wp = std::move(wp_sa1);
+          ev = std::move(ev_sa1);
+        }
+      }
       uint64_t all_kv_bytes = 0;
       bool any_non_res_kv = false;
       for (const auto& o : m.objects) {
@@ -1436,6 +1447,7 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
   wopt.vmm = input.speeds.vmm;
   wopt.stream_arena_kind_mask = input.stream_arena_kind_mask;
   wopt.include_lent_in_arena = input.include_lent_in_arena;
+  wopt.pack_resident_weights_in_pool = input.pack_resident_weights_in_pool;
   wopt.held_granule_bytes = input.held_granule_bytes;
   wopt.stage_bw_bytes_per_ms = input.speeds.stage_bytes_per_ms;
 
@@ -1976,16 +1988,24 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
     }
   }
 
-  out.hand_plan = build_hand_plan_from_walk(m, out.walk_plan, out.walk_result, input);
-  std::ostringstream desc;
-  desc << "Solved by " << out.search_method << ": held VRAM "
-       << (double(out.held_vram_bytes) / double(1ull << 20)) << " MiB, pinned peak "
-       << (double(out.pinned_peak_bytes) / double(1ull << 20)) << " MiB, private host RAM "
-       << (double(out.private_host_ram_bytes) / double(1ull << 20)) << " MiB, priced pass "
-       << out.timing.pass_ms << " ms, decode_copy " << out.timing.decode_copy_back_ms << " ms, kv_reload "
-       << out.timing.kv_reload_ms << " ms, trans_vmm " << out.timing.transition_vmm_ms << " ms, TTFT "
-       << out.timing.ttft_ms << " ms";
-  out.plan_json = format_hand_plan_json(out.hand_plan, desc.str());
+  if (input.emit_hand_plan_json) {
+    out.hand_plan = build_hand_plan_from_walk(m, out.walk_plan, out.walk_result, input);
+    std::ostringstream desc;
+    desc << "Solved by " << out.search_method << ": held VRAM "
+         << (double(out.held_vram_bytes) / double(1ull << 20)) << " MiB, pinned peak "
+         << (double(out.pinned_peak_bytes) / double(1ull << 20)) << " MiB, private host RAM "
+         << (double(out.private_host_ram_bytes) / double(1ull << 20)) << " MiB, priced pass "
+         << out.timing.pass_ms << " ms, decode_copy " << out.timing.decode_copy_back_ms << " ms, kv_reload "
+         << out.timing.kv_reload_ms << " ms, trans_vmm " << out.timing.transition_vmm_ms << " ms, TTFT "
+         << out.timing.ttft_ms << " ms";
+    out.plan_json = format_hand_plan_json(out.hand_plan, desc.str());
+  } else {
+    out.hand_plan.name = input.plan_name;
+    out.hand_plan.model = input.model_name;
+    out.hand_plan.shape = input.shape;
+    out.hand_plan.pull_ahead = out.walk_plan.pull_ahead;
+    out.hand_plan.stage_ahead = out.walk_result.pageable_bytes > 0 ? out.walk_plan.stage_ahead : 0;
+  }
   return out;
 }
 

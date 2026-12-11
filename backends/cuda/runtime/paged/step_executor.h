@@ -194,6 +194,8 @@ class StepExecutor {
   void reclaim_stage_slot(int slot);
   void pop_released_stage_front();
   void build_stage_schedule(const StepLists& lists);
+  size_t coalesce_stage_run(size_t start_pos, size_t max_end, size_t* out_total_bytes) const;
+  void enqueue_stage_run(size_t start_pos, size_t count, size_t ring_off, size_t total_aligned_len);
   void enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len);
   void pump_stage_queue(int cur_step);
   void issue_stage(const std::vector<StepPiece>& pieces);
@@ -313,6 +315,8 @@ class StepExecutor {
   size_t stage_tail_ = 0;
   std::deque<StageAlloc> stage_live_;
   std::deque<StagePending> stage_pending_;
+  std::unordered_map<int, uint32_t> stage_pending_by_obj_;
+  std::unordered_set<int> stage_schedule_objs_;
   std::vector<StageScheduleItem> stage_schedule_;
   std::vector<size_t> stage_batch_rem_;  // remaining bytes from index i to end of its batch
   size_t stage_schedule_pos_ = 0;
@@ -325,6 +329,7 @@ class StepExecutor {
   std::condition_variable stage_cv_, stage_done_cv_;
   std::queue<StageWorkItem> stage_queue_;
   std::unordered_set<uint64_t> stage_done_;
+  std::unordered_map<uint64_t, uint32_t> stage_done_refs_;
   size_t stage_inflight_tasks_ = 0;
   std::atomic<size_t> stage_inflight_atomic_{0};
   bool stage_stop_ = false;

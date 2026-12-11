@@ -3636,22 +3636,30 @@ ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(co
   lo.gather_multi = pair.gather_for(2);
 
   // Pack in exact manifest byte layout: gu.data, gu.scales, dn.data, dn.scales, [gu.rs, dn.rs].
+  // Align internal plane starts to 16 B (vectorized uint4/int4 loads) and round total group_bytes to 256 B so
+  // G=1 per-expert objects packed back-to-back in layer_host_pinned/pageable, stage_buf_, and coalesced
+  // stream_arena runs always land on 256-byte boundaries (matching stage_align_ and GPU cache lines).
+  auto align_up = [](size_t v, size_t a) -> size_t { return (v + (a - 1)) & ~(a - 1); };
   size_t off = 0;
   lo.gu_data_off = off;
   off = size_add(off, size_mul(size_t(group_experts), lo.gu_data_stride));
+  if (lo.gu_scales_stride) off = align_up(off, 16);
   lo.gu_scales_off = off;
   off = size_add(off, size_mul(size_t(group_experts), lo.gu_scales_stride));
+  if (lo.dn_data_stride) off = align_up(off, 16);
   lo.dn_data_off = off;
   off = size_add(off, size_mul(size_t(group_experts), lo.dn_data_stride));
+  if (lo.dn_scales_stride) off = align_up(off, 16);
   lo.dn_scales_off = off;
   off = size_add(off, size_mul(size_t(group_experts), lo.dn_scales_stride));
   if (lo.has_rs) {
+    off = align_up(off, 16);
     lo.gu_rs_off = off;
     if (pair.gate.mat.rs) off = size_add(off, size_t(group_experts) * sizeof(float));
     lo.dn_rs_off = off;
     if (pair.down.mat.rs) off = size_add(off, size_t(group_experts) * sizeof(float));
   }
-  lo.group_bytes = off;
+  lo.group_bytes = align_up(off, 256);
   return lo;
 }
 
@@ -3659,21 +3667,54 @@ void ExpertAddressSpace::copy_group_to_host(const MappedExpertPair& pair, const 
                                             int count, uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const {
   if (lo.group_bytes > dst_bytes)
     throw std::out_of_range("ExpertAddressSpace::copy_group_to_host: destination buffer too small");
-  auto copy_ptr = [&](int weight, const void* base_ptr, size_t stride, size_t dst_off) {
-    if (!base_ptr || !stride) return;
-    const size_t src_off = size_mul(size_t(first_expert), stride);
-    const size_t len = size_mul(size_t(count), stride);
-    for (const auto& pl : planes_) {
-      if (pl.weight == weight && pl.data == base_ptr) {
-        if (pl.paged) {
-          pl.paged->copy_range_to(src_off, dst + dst_off, len, stream);
-          return;
-        }
-        CK(cudaMemcpyAsync(dst + dst_off, pl.data + src_off, len, cudaMemcpyDefault, stream));
-        return;
+  std::vector<int> slot_map;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto hit = histograms_.find(pair.weights);
+    if (hit != histograms_.end() && hit->second.order.slot.size() == size_t(pair.gate.mat.n_experts)) {
+      slot_map = hit->second.order.slot;
+    }
+  }
+  bool is_identity = true;
+  if (!slot_map.empty()) {
+    for (int i = 0; i < count; ++i) {
+      const int le = first_expert + i;
+      if (le >= 0 && size_t(le) < slot_map.size() && slot_map[size_t(le)] != le) {
+        is_identity = false;
+        break;
       }
     }
+  }
+  auto copy_slice = [&](const Plane* found_pl, const void* base_ptr, size_t src_off, size_t dst_off, size_t len) {
+    if (found_pl) {
+      if (found_pl->paged) {
+        found_pl->paged->copy_range_to(src_off, dst + dst_off, len, stream);
+        return;
+      }
+      CK(cudaMemcpyAsync(dst + dst_off, found_pl->data + src_off, len, cudaMemcpyDefault, stream));
+      return;
+    }
     CK(cudaMemcpyAsync(dst + dst_off, static_cast<const uint8_t*>(base_ptr) + src_off, len, cudaMemcpyDefault, stream));
+  };
+  auto copy_ptr = [&](int weight, const void* base_ptr, size_t stride, size_t dst_off) {
+    if (!base_ptr || !stride) return;
+    const Plane* found_pl = nullptr;
+    for (const auto& pl : planes_) {
+      if (pl.weight == weight && pl.data == base_ptr) {
+        found_pl = &pl;
+        break;
+      }
+    }
+    if (is_identity || slot_map.empty()) {
+      copy_slice(found_pl, base_ptr, size_mul(size_t(first_expert), stride), dst_off, size_mul(size_t(count), stride));
+      return;
+    }
+    // Un-permute from MappedExperts physical slot order back to logical expert ID order [first_expert .. +count).
+    for (int i = 0; i < count; ++i) {
+      const int le = first_expert + i;
+      const int phys = (le >= 0 && size_t(le) < slot_map.size()) ? slot_map[size_t(le)] : le;
+      copy_slice(found_pl, base_ptr, size_mul(size_t(phys), stride), dst_off + size_mul(size_t(i), stride), stride);
+    }
   };
   const ExpertMat& gu = pair.gate.mat;
   const ExpertMat& dn = pair.down.mat;
@@ -3688,6 +3729,21 @@ void ExpertAddressSpace::copy_group_to_host(const MappedExpertPair& pair, const 
   if (lo.has_rs) {
     if (gu.rs) copy_ptr(pair.weights.first, gu.rs, sizeof(float), lo.gu_rs_off);
     if (dn.rs) copy_ptr(pair.weights.second, dn.rs, sizeof(float), lo.dn_rs_off);
+  }
+}
+
+void ExpertAddressSpace::reset_order_identity(const MappedExpertPair& pair) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  auto it = histograms_.find(pair.weights);
+  if (it == histograms_.end()) return;
+  auto& h = it->second;
+  const size_t n = h.order.slot.size();
+  for (size_t e = 0; e < n; ++e) {
+    h.order.slot[e] = int(e);
+    h.order.id[e] = int(e);
+  }
+  if (h.slots && n > 0) {
+    CK(cudaMemcpy(h.slots, h.order.slot.data(), n * sizeof(int), cudaMemcpyHostToDevice));
   }
 }
 

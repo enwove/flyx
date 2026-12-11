@@ -247,6 +247,7 @@ struct ExpertLayer {
   std::vector<const uint8_t*> last_bases;
   std::vector<uint8_t> last_resident;
   std::vector<uint8_t> last_cpu_ok;
+  uint32_t* route_histogram = nullptr;  // device [2 * n_experts]: [0..E-1] prefill, [E..2*E-1] decode
   int resident_experts = 0;
 
   ExpertLayer() = default;
@@ -1343,7 +1344,24 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       for (int blk : pe.el.moe_blocks) {
         std::get<MoeBlock>(m->blocks[size_t(blk)]).mapped = nullptr;
       }
+      mapped_exp.reset_order_identity(*pe.old_pair);
       mapped_exp.release_layer_planes(m, *pe.old_pair);
+
+      // Paged experts are stored in pure logical ID order [0..E-1]: clear route_slots (zero indirection) and ensure
+      // every MoeBlock sharing this physical layer carries a shared device route_histogram[2 * E] for UnifiedPlanner.
+      uint32_t* shared_hist = nullptr;
+      for (int blk : pe.el.moe_blocks) {
+        auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+        if (moe.route_histogram) {
+          shared_hist = moe.route_histogram;
+          break;
+        }
+      }
+      if (!shared_hist && pe.el.n_experts > 0) {
+        shared_hist = m->alloc<uint32_t>(2 * size_t(pe.el.n_experts));
+        CK(cudaMemset(shared_hist, 0, 2 * size_t(pe.el.n_experts) * sizeof(uint32_t)));
+      }
+      pe.el.route_histogram = shared_hist;
 
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
@@ -1365,6 +1383,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
       for (int blk : pe.el.moe_blocks) {
         auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+        moe.route_histogram = shared_hist;
+        moe.route_slots = nullptr;
         moe.paged_group_bases_dev = pe.el.dev_bases;
         moe.paged_group_hosts_dev = pe.el.dev_hosts;
         moe.paged_resident_dev = pe.el.dev_resident;
@@ -2774,6 +2794,15 @@ int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* mo
       }
     }
     if (!match) continue;
+    if (el.group_experts > 0) {
+      const int gi = expert / el.group_experts;
+      if (gi >= 0 && size_t(gi) < el.groups.size()) {
+        const auto& ge = el.groups[size_t(gi)];
+        if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
+          return ge.gpu_accessible ? 1 : 0;
+        }
+      }
+    }
     for (const auto& ge : el.groups) {
       if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
         return ge.gpu_accessible ? 1 : 0;
@@ -2782,6 +2811,44 @@ int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* mo
     return -1;
   }
   return -1;
+}
+
+int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
+                           uint64_t* per_expert, int32_t n_per_expert) {
+  if (!has_paged_weights(m) || !moe || !moe->route_histogram || moe->n_experts <= 0) return -1;
+  if (n_per_expert < 0 || (n_per_expert > 0 && !per_expert)) return -1;
+  const auto& st = *m->paged_weights;
+  const ExpertLayer* found = nullptr;
+  for (const auto& el : st.expert_layers) {
+    for (int blk : el.moe_blocks) {
+      if (&std::get<MoeBlock>(m->blocks[size_t(blk)]) == moe) {
+        found = &el;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  if (!found) return -1;
+  const int E = moe->n_experts;
+  std::vector<uint32_t> live(size_t(E) * 2, 0);
+  if (cudaMemcpy(live.data(), moe->route_histogram, live.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) !=
+      cudaSuccess) {
+    return -1;
+  }
+  uint64_t cold_distinct = 0;
+  uint64_t cold_rows = 0;
+  for (int e = 0; e < E; ++e) {
+    const uint64_t hits = uint64_t(live[size_t(e)]) + uint64_t(live[size_t(E + e)]);
+    if (per_expert && e < n_per_expert) per_expert[size_t(e)] = hits;
+    const bool is_res = (size_t(e) < found->last_resident.size() && found->last_resident[size_t(e)] != 0);
+    if (!is_res && hits > 0) {
+      ++cold_distinct;
+      cold_rows += hits;
+    }
+  }
+  if (out_distinct) *out_distinct = cold_distinct;
+  if (out_rows) *out_rows = cold_rows;
+  return 0;
 }
 
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index) {

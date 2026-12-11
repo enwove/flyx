@@ -138,6 +138,10 @@ struct WalkOptions {
   // Decode plans keep row_result buffers in the sequence round arena (never mapped through ObjectTable); exclude
   // decode Keep::lent row_result pieces from held_peak_bytes so walk matches the backend publish sim.
   bool exclude_decode_lent_rows = false;
+  // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
+  // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
+  // granule per small per-expert object.
+  bool pack_resident_weights_in_pool = false;
   // Measured pageable->pinned staging bandwidth in bytes/ms (one CPU copy thread saturates DRAM bandwidth:
   // 27,700,000 B/ms = 27.7 GB/s measured on the home DDR5-6000 box). 0 = stage time unpriced; < 0 refused.
   // Callers pass a load-time measurement or per-machine table entry, never a hard-coded constant in core.

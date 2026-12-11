@@ -37,16 +37,26 @@ size_t compute_stage_ring_bytes(const StepLists& lists) {
     size_t len = 0;
     int slot = -1;
   };
-  struct PendingStage {
-    int object;
-    int slice;
-    size_t offset;
-    size_t bytes;
-    int alloc_id;
+  struct StageKey {
+    int object = -1;
+    int slice = 0;
+    size_t offset = 0;
+    size_t bytes = 0;
+    bool operator==(const StageKey& o) const = default;
+  };
+  struct StageKeyHash {
+    size_t operator()(const StageKey& k) const noexcept {
+      uint64_t h = uint64_t(uint32_t(k.object)) * 11400714819323198485ull;
+      h ^= uint64_t(uint32_t(k.slice)) * 14029467366897019727ull;
+      h ^= uint64_t(k.offset) * 1609587929392839161ull;
+      h ^= uint64_t(k.bytes) * 9650029242287828579ull;
+      return size_t(h ^ (h >> 33));
+    }
   };
 
   std::vector<Op> ops;
-  std::deque<PendingStage> pending;
+  std::unordered_map<StageKey, std::deque<int>, StageKeyHash> pending;
+  std::unordered_set<int> staged_objs;
   std::vector<size_t> alloc_len;
   std::vector<int> alloc_slot;
   std::vector<uint8_t> alloc_released;
@@ -62,22 +72,24 @@ size_t compute_stage_ring_bytes(const StepLists& lists) {
       alloc_len.push_back(len);
       alloc_slot.push_back(-1);
       alloc_released.push_back(0);
-      pending.push_back({p.object, p.slice, p.offset, p.bytes, id});
+      staged_objs.insert(p.object);
+      pending[{p.object, p.slice, p.offset, p.bytes}].push_back(id);
       ops.push_back({OpKind::alloc, id, len, -1});
       live_now += len;
       peak_live = std::max(peak_live, live_now);
     }
   };
   auto emit_pull = [&](const std::vector<StepPiece>& pieces, int slot) {
+    if (pending.empty()) return;
     for (const auto& p : pieces) {
-      if (p.bytes == 0) continue;
-      for (auto it = pending.begin(); it != pending.end(); ++it) {
-        if (it->object == p.object && it->slice == p.slice && it->offset == p.offset && it->bytes == p.bytes) {
-          alloc_slot[size_t(it->alloc_id)] = slot;
-          ops.push_back({OpKind::tag, it->alloc_id, 0, slot});
-          pending.erase(it);
-          break;
-        }
+      if (p.bytes == 0 || staged_objs.count(p.object) == 0) continue;
+      auto it = pending.find({p.object, p.slice, p.offset, p.bytes});
+      if (it != pending.end() && !it->second.empty()) {
+        const int aid = it->second.front();
+        it->second.pop_front();
+        if (it->second.empty()) pending.erase(it);
+        alloc_slot[size_t(aid)] = slot;
+        ops.push_back({OpKind::tag, aid, 0, slot});
       }
     }
   };
@@ -394,6 +406,7 @@ size_t StepExecutor::alloc_stage_space(size_t aligned_len, size_t batch_rem_byte
 
 void StepExecutor::build_stage_schedule(const StepLists& lists) {
   stage_schedule_.clear();
+  stage_schedule_objs_.clear();
   stage_batch_rem_.clear();
   stage_schedule_pos_ = 0;
   stage_prefetched_pos_ = 0;
@@ -420,6 +433,7 @@ void StepExecutor::build_stage_schedule(const StepLists& lists) {
         throw std::logic_error("paged StepExecutor::issue_stage: no host copy to stage for " + rec.name);
       const int min_s = (written_objs.count(p.object) != 0) ? step_idx : -1;
       stage_schedule_.push_back({p, min_s, bid, rec.host_pageable});
+      stage_schedule_objs_.insert(p.object);
     }
   };
   append_batch(lists.stage_before_first, -1);
@@ -438,11 +452,84 @@ void StepExecutor::build_stage_schedule(const StepLists& lists) {
   }
 }
 
+size_t StepExecutor::coalesce_stage_run(size_t start_pos, size_t max_end, size_t* out_total_bytes) const {
+  const auto& first = stage_schedule_[start_pos];
+  const size_t aligned0 =
+      stage_align_ == 1 ? first.piece.bytes : ((first.piece.bytes + stage_align_ - 1) & ~(stage_align_ - 1));
+  *out_total_bytes = aligned0;
+  // Coalesce read-only weight pieces (min_step < 0) whose host pointers are strictly contiguous inside the same
+  // pageable HostSlab and whose byte sizes are exact multiples of stage_align_.
+  if (first.min_step >= 0 || first.piece.bytes != aligned0 || start_pos + 1 >= max_end) return 1;
+  const auto& rec0 = table_.get(first.piece.object);
+  const uint8_t* const base_src = rec0.host_ptr() ? (rec0.host_ptr() + first.piece.offset) : nullptr;
+  if (!base_src) return 1;
+  const size_t max_run_bytes = std::max(aligned0, std::min(stage_buf_bytes_ / 3, size_t(128) << 20));
+  size_t total = aligned0;
+  size_t count = 1;
+  for (size_t idx = start_pos + 1; idx < max_end; ++idx) {
+    const auto& next = stage_schedule_[idx];
+    if (next.batch_id != first.batch_id || next.min_step >= 0) break;
+    const size_t al =
+        stage_align_ == 1 ? next.piece.bytes : ((next.piece.bytes + stage_align_ - 1) & ~(stage_align_ - 1));
+    if (next.piece.bytes != al || total + al > max_run_bytes) break;
+    const auto& nrec = table_.get(next.piece.object);
+    if (!nrec.host_ptr() || (nrec.host_ptr() + next.piece.offset) != base_src + total) break;
+    total += al;
+    ++count;
+  }
+  *out_total_bytes = total;
+  return count;
+}
+
+void StepExecutor::enqueue_stage_run(size_t start_pos, size_t count, size_t ring_off, size_t total_aligned_len) {
+  if (count <= 1) {
+    enqueue_stage_piece(stage_schedule_[start_pos].piece, ring_off, total_aligned_len);
+    return;
+  }
+  const auto& first = stage_schedule_[start_pos].piece;
+  const auto& rec0 = table_.get(first.object);
+  const uint64_t seq = stage_next_seq_++;
+  size_t rel = 0;
+  for (size_t i = 0; i < count; ++i) {
+    const auto& p = stage_schedule_[start_pos + i].piece;
+    // Track each piece individually in stage_live_ so pieces pulled in different ring slots (e.g. from
+    // stage_before_first) retire at their exact pull completion slot while still sharing one 4-thread StageTask.
+    stage_live_.push_back({ring_off + rel, p.bytes, seq, -1, false});
+    stage_pending_.push_back({p, ring_off + rel, p.bytes, seq});
+    ++stage_pending_by_obj_[p.object];
+    rel += p.bytes;
+  }
+
+  auto task = std::make_shared<StageTask>();
+  task->seq = seq;
+  task->issuer_step = tracking_step_;
+  task->src = rec0.host_ptr() + first.offset;
+  task->dst = stage_buf_ + ring_off;
+  task->bytes = rel;
+  const size_t kMinParallelBytes = size_t(4) << 20;
+  task->n_stripes = (rel >= kMinParallelBytes && stage_threads_count_ > 1) ? stage_threads_count_ : 1;
+  task->remaining.store(task->n_stripes, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(stage_mu_);
+    stage_done_refs_[seq] = uint32_t(count);
+    ++stage_inflight_tasks_;
+    stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
+    for (size_t si = 0; si < task->n_stripes; ++si) {
+      stage_queue_.push({task, si});
+    }
+  }
+  if (task->n_stripes > 1) stage_cv_.notify_all();
+  else stage_cv_.notify_one();
+  ++stats_.stage_ops;
+  stats_.stage_bytes += rel;
+}
+
 void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len) {
   const auto& rec = table_.get(p.object);
   const uint64_t seq = stage_next_seq_++;
   stage_live_.push_back({ring_off, aligned_len, seq, -1, false});
   stage_pending_.push_back({p, ring_off, aligned_len, seq});
+  ++stage_pending_by_obj_[p.object];
 
   auto task = std::make_shared<StageTask>();
   task->seq = seq;
@@ -455,6 +542,7 @@ void StepExecutor::enqueue_stage_piece(const StepPiece& p, size_t ring_off, size
   task->remaining.store(task->n_stripes, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(stage_mu_);
+    stage_done_refs_[seq] = 1u;
     ++stage_inflight_tasks_;
     stage_inflight_atomic_.store(stage_inflight_tasks_, std::memory_order_release);
     for (size_t si = 0; si < task->n_stripes; ++si) {
@@ -475,15 +563,22 @@ void StepExecutor::pump_stage_queue(int cur_step) {
   while (stage_schedule_pos_ < stage_schedule_.size()) {
     const auto& item = stage_schedule_[stage_schedule_pos_];
     if (item.min_step > cur_step) break;
-    const size_t aligned_len =
-        stage_align_ == 1 ? item.piece.bytes : ((item.piece.bytes + stage_align_ - 1) & ~(stage_align_ - 1));
+    size_t run_bytes = 0;
+    size_t count = coalesce_stage_run(stage_schedule_pos_, stage_schedule_.size(), &run_bytes);
     size_t ring_off = 0;
-    if (!try_alloc_stage_space(aligned_len, stage_batch_rem_[stage_schedule_pos_], &ring_off)) {
+    bool allocated = try_alloc_stage_space(run_bytes, stage_batch_rem_[stage_schedule_pos_], &ring_off);
+    while (!allocated && count > 1) {
+      count /= 2;
+      run_bytes = 0;
+      for (size_t i = 0; i < count; ++i) run_bytes += stage_schedule_[stage_schedule_pos_ + i].piece.bytes;
+      allocated = try_alloc_stage_space(run_bytes, stage_batch_rem_[stage_schedule_pos_], &ring_off);
+    }
+    if (!allocated) {
       // Ring is saturated ahead of the GPU: advise the OS to prefetch the next waiting pageable piece.
       if (stage_prefetched_pos_ <= stage_schedule_pos_ && item.is_pageable) {
         const auto& rec = table_.get(item.piece.object);
-        if (rec.host_ptr()) prefetch_host_range(rec.host_ptr() + item.piece.offset, item.piece.bytes);
-        stage_prefetched_pos_ = stage_schedule_pos_ + 1;
+        if (rec.host_ptr()) prefetch_host_range(rec.host_ptr() + item.piece.offset, run_bytes);
+        stage_prefetched_pos_ = stage_schedule_pos_ + count;
       }
       break;
     }
@@ -491,8 +586,8 @@ void StepExecutor::pump_stage_queue(int cur_step) {
       std::vector<StepPiece> one{item.piece};
       sync_and_commit_wb_for(one);
     }
-    enqueue_stage_piece(item.piece, ring_off, aligned_len);
-    ++stage_schedule_pos_;
+    enqueue_stage_run(stage_schedule_pos_, count, ring_off, run_bytes);
+    stage_schedule_pos_ += count;
   }
 }
 
@@ -522,7 +617,13 @@ void StepExecutor::wait_stage(uint64_t seq) {
   {
     std::unique_lock<std::mutex> lock(stage_mu_);
     stage_done_cv_.wait(lock, [this, seq] { return stage_done_.count(seq) > 0; });
-    stage_done_.erase(seq);
+    auto rit = stage_done_refs_.find(seq);
+    if (rit == stage_done_refs_.end() || rit->second <= 1u) {
+      stage_done_.erase(seq);
+      if (rit != stage_done_refs_.end()) stage_done_refs_.erase(rit);
+    } else {
+      --(rit->second);
+    }
   }
   const auto t1 = std::chrono::steady_clock::now();
   stats_.stage_wait_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -534,6 +635,7 @@ void StepExecutor::drain_stage_workers() {
     std::unique_lock<std::mutex> lock(stage_mu_);
     stage_done_cv_.wait(lock, [this] { return stage_inflight_tasks_ == 0 && stage_queue_.empty(); });
     stage_done_.clear();
+    stage_done_refs_.clear();
   }
   const uint64_t ns = stage_copy_ns_.exchange(0, std::memory_order_relaxed);
   stats_.stage_ms += double(ns) * 1e-6;
@@ -573,7 +675,9 @@ void StepExecutor::release_stage_ring() {
   stage_tail_ = 0;
   stage_live_.clear();
   stage_pending_.clear();
+  stage_pending_by_obj_.clear();
   stage_schedule_.clear();
+  stage_schedule_objs_.clear();
   stage_batch_rem_.clear();
   stage_schedule_pos_ = 0;
   stage_prefetched_pos_ = 0;
@@ -582,6 +686,7 @@ void StepExecutor::release_stage_ring() {
     std::queue<StageWorkItem> empty;
     stage_queue_.swap(empty);
     stage_done_.clear();
+    stage_done_refs_.clear();
     stage_inflight_tasks_ = 0;
     stage_inflight_atomic_.store(0, std::memory_order_release);
   }
@@ -987,6 +1092,8 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       const uint8_t* src_ptr = rec.host_ptr() + p.offset;
       bool from_stage = false;
       auto find_in_pending = [&]() -> bool {
+        const auto cit = stage_pending_by_obj_.find(p.object);
+        if (cit == stage_pending_by_obj_.end() || cit->second == 0) return false;
         for (auto it = stage_pending_.begin(); it != stage_pending_.end(); ++it) {
           if (it->piece.object == p.object && it->piece.slice == p.slice && it->piece.offset == p.offset &&
               it->piece.bytes == p.bytes) {
@@ -1000,12 +1107,13 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
             from_stage = true;
             consumed_stages.push_back(*it);
             stage_pending_.erase(it);
+            --(cit->second);
             return true;
           }
         }
         return false;
       };
-      if (!find_in_pending()) {
+      if (!find_in_pending() && stage_schedule_objs_.count(p.object) != 0) {
         // If greedy lookahead paused earlier because the ring was full, advance the schedule through this piece
         // (retiring completed/in-flight pull slots via alloc_stage_space) before waiting on it.
         size_t match_idx = stage_schedule_.size();
@@ -1018,18 +1126,32 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
         }
         if (match_idx < stage_schedule_.size()) {
           ensure_stage_pool();
+          reclaim_completed_pulls();
           while (stage_schedule_pos_ <= match_idx) {
             const auto& item = stage_schedule_[stage_schedule_pos_];
-            const size_t aligned_len = stage_align_ == 1
-                                           ? item.piece.bytes
-                                           : ((item.piece.bytes + stage_align_ - 1) & ~(stage_align_ - 1));
-            const size_t ring_off = alloc_stage_space(aligned_len, stage_batch_rem_[stage_schedule_pos_]);
+            size_t run_bytes = 0;
+            size_t count = coalesce_stage_run(stage_schedule_pos_, stage_schedule_.size(), &run_bytes);
+            size_t ring_off = 0;
+            bool allocated = try_alloc_stage_space(run_bytes, stage_batch_rem_[stage_schedule_pos_], &ring_off);
+            if (!allocated) {
+              reclaim_completed_pulls();
+              allocated = try_alloc_stage_space(run_bytes, stage_batch_rem_[stage_schedule_pos_], &ring_off);
+            }
+            while (!allocated && count > 1) {
+              count /= 2;
+              run_bytes = 0;
+              for (size_t i = 0; i < count; ++i) run_bytes += stage_schedule_[stage_schedule_pos_ + i].piece.bytes;
+              allocated = try_alloc_stage_space(run_bytes, stage_batch_rem_[stage_schedule_pos_], &ring_off);
+            }
+            if (!allocated) {
+              ring_off = alloc_stage_space(run_bytes, stage_batch_rem_[stage_schedule_pos_]);
+            }
             if (item.min_step >= 0) {
               std::vector<StepPiece> one{item.piece};
               sync_and_commit_wb_for(one);
             }
-            enqueue_stage_piece(item.piece, ring_off, aligned_len);
-            ++stage_schedule_pos_;
+            enqueue_stage_run(stage_schedule_pos_, count, ring_off, run_bytes);
+            stage_schedule_pos_ += count;
           }
           (void)find_in_pending();
         }
@@ -1159,7 +1281,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     }
     for (const auto& c : consumed_stages) {
       for (auto& sl : stage_live_) {
-        if (sl.seq == c.seq) {
+        if (sl.seq == c.seq && sl.off == c.ring_off) {
           sl.released = true;
           break;
         }
@@ -1179,7 +1301,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
   if (slot >= 0) {
     for (const auto& c : consumed_stages) {
       for (auto& sl : stage_live_) {
-        if (sl.seq == c.seq) {
+        if (sl.seq == c.seq && sl.off == c.ring_off) {
           sl.pull_slot = slot;
           break;
         }
@@ -1191,7 +1313,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     for (const auto& p : bound) table_.clear_dirty_range(p.object, p.offset, p.bytes);
     for (const auto& c : consumed_stages) {
       for (auto& sl : stage_live_) {
-        if (sl.seq == c.seq) {
+        if (sl.seq == c.seq && sl.off == c.ring_off) {
           sl.released = true;
           break;
         }
@@ -2074,7 +2196,9 @@ void StepExecutor::finish_pass() {
   stage_tail_ = 0;
   stage_live_.clear();
   stage_pending_.clear();
+  stage_pending_by_obj_.clear();
   stage_schedule_.clear();
+  stage_schedule_objs_.clear();
   stage_batch_rem_.clear();
   stage_schedule_pos_ = 0;
   stage_prefetched_pos_ = 0;

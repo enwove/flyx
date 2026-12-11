@@ -19,6 +19,7 @@
 
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/expert_heat.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/residency_solver.h"
@@ -26,12 +27,16 @@
 
 namespace flyx::plan {
 
-// One layer's 2D residency summary: dense_on_device (height axis) x resident_experts (width axis).
+// One layer's 2D residency summary: dense_on_device (height axis) x resident_experts (width axis),
+// including exact logical expert IDs when per-expert residency/hotness ranking is active.
 struct LayerResidency2D {
+  int physical_layer = -1;
   bool dense_on_device = true;
   int resident_experts = 0;
   int total_experts = 0;
   bool cold_on_cpu = false;  // true when cold experts use ObjectLocation::host_compute instead of host_read
+  std::vector<int> resident_expert_ids;  // logical expert IDs resident on GPU (ordered hot -> cold)
+  std::vector<int> host_expert_ids;      // logical expert IDs on host (ordered hot -> cold)
 };
 
 // Describes one step's work submitted to the unified execution loop.
@@ -109,6 +114,7 @@ struct PlanRequest {
   const interfaces::BoundModelTree* bound_model = nullptr;
   RuntimeStateSnapshot state;
   const HardwareSpeeds* speeds = nullptr;
+  const ExpertHeatTable* expert_heat = nullptr;  // optional per-expert hotness table (prior + online prompt/decode)
   WorkBatch work;
   BuildManifestForRequestFn build_manifest;
   EstimateWorkForStepFn estimate_step_work;
@@ -161,8 +167,10 @@ class UnifiedPlanner {
     bool speculation = false;
     bool allow_host_compute = false;
     bool force_host_compute = false;
+    bool host_tiers_fixed = false;
     int round_width = 0;
     int expert_group_size = 8;
+    uint64_t expert_heat_version = 0;
     bool operator==(const HomeCacheKey&) const = default;
   };
   struct HomeCacheKeyHash {

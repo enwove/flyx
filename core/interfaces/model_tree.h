@@ -378,6 +378,7 @@ class WeightBlock {
   int n_experts = 0;      // > 0 on expert weight blocks: total experts in the owning MoE layer
   int top_k = 0;          // > 0 on expert weight blocks: routed experts per row
   int expert_index = -1;  // >= 0 on an individual expert leaf
+  double prior_heat = 0.0;  // model-declared routing prior weight for this expert (0 = uniform/unknown)
   int vocab_rows = 0;     // > 0 on embed_weights: total padded rows in token_embd.weight
 
   uint64_t capacity_bytes(const ManifestRequest&) const { return bytes; }

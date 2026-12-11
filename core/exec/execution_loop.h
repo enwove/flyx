@@ -26,6 +26,7 @@
 #include "core/exec/measurement_sink.h"
 #include "core/exec/plan_allocator.h"
 #include "core/interfaces/model.h"
+#include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
@@ -40,6 +41,7 @@ struct LoopContext {
   PlanAllocator* allocator = nullptr;
   plan::HardwareSpeeds* speeds = nullptr;
   plan::SpeedFeedbackQueue* feedback_queue = nullptr;
+  const plan::ExpertHeatTable* expert_heat = nullptr;
 
   // Callbacks supplied by Engine so UnifiedExecutionLoop stays decoupled from Engine internals.
   std::function<plan::RuntimeStateSnapshot(const plan::WorkBatch&)> snapshot_state;

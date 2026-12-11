@@ -2488,6 +2488,10 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
     }
   }
   if (!moe || moe->n_experts <= 0) return -1;
+  if (!moe->paged_groups.empty() && moe->route_histogram != nullptr) {
+    const int rc = paged::read_paged_router_hits(m, moe, out_distinct, out_rows, per_expert, n_per_expert);
+    if (rc == 0) return 0;
+  }
   OffloadRuntime* o = m->offload.get();
   if (moe->mapped != nullptr && o && o->maps_experts()) {
     return o->mapped_experts().layer_router_hits(*moe->mapped, out_distinct, out_rows, per_expert, n_per_expert);

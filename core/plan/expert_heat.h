@@ -1,0 +1,97 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Pure-C++ per-expert hotness table for UnifiedPlanner (core/plan/).
+//
+// Models each physical layer's routing distribution over individual logical experts [0..E-1] by combining:
+//   1. Model-declared routing priors carried on ModelTree ModuleKind::expert leaves (ResourceObject::prior_heat);
+//   2. Online exponentially-decayed decode routing counts accumulated across completed requests;
+//   3. Prompt-specific routing histograms blended via an online maximum-likelihood mixture weight (prompt_mix in [0, 1]).
+//
+// Pure math in core/plan: knows no model family, no backend internals, and no CUDA headers.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <span>
+#include <vector>
+
+#include "core/interfaces/model_tree.h"
+#include "core/interfaces/resource_manifest.h"
+
+namespace flyx::plan {
+
+class ExpertHeatTable {
+ public:
+  struct LayerStats {
+    int n_experts = 0;
+    bool has_prior = false;
+    double prompt_mix = 0.0;
+    uint64_t prompt_hits = 0;
+    uint64_t decode_hits = 0;
+  };
+
+  // Seed prior weights from a ModelTree's ModuleKind::expert leaves (idempotent; preserves any online stats).
+  void seed_from_model_tree(const interfaces::ModuleNode& root);
+
+  // Seed prior weights from a ResourceManifest's ObjectKind::expert_group objects (idempotent).
+  void seed_from_manifest(const interfaces::ResourceManifest& manifest);
+
+  // Explicit per-layer prior setter (primarily for unit tests and external profiles).
+  void set_layer_prior(int phys_layer, std::span<const double> prior_weights);
+
+  // Ingest per-logical-expert routing counts observed during a prompt prefill pass.
+  // Returns true if the layer's blended ranking distribution moved enough to bump version().
+  bool observe_prompt(int phys_layer, std::span<const uint64_t> counts);
+
+  // Ingest per-logical-expert routing counts observed during decode generation (call at request completion, never
+  // mid-reply so steady decode CUDA graphs remain pinned). Updates prompt_mix via MLE and refreshes base decode EMA.
+  bool observe_decode(int phys_layer, std::span<const uint64_t> counts);
+
+  // Clear prompt-specific specialization (reverts to base prior + decode EMA).
+  void clear_prompt();
+
+  // Clear all state and reset version to 0.
+  void clear();
+
+  // Normalized probability mass summed across logical experts [expert_first, expert_first + expert_count).
+  // Falls back to exact uniform share (expert_count / n_experts) when no non-uniform signal exists.
+  double heat_share(int phys_layer, int expert_first, int expert_count, int fallback_total_experts = 0) const;
+
+  // Individual logical expert share p(phys_layer, expert_id) in [0, 1].
+  double expert_share(int phys_layer, int expert_id, int fallback_total_experts = 0) const;
+
+  bool has_signal(int phys_layer) const;
+  bool has_any_signal() const { return any_signal_; }
+  uint64_t version() const { return version_; }
+  LayerStats layer_stats(int phys_layer) const;
+
+  // Pure-math MLE helper exposed for unit testing:
+  //   argmax_{alpha in [0, 1]} sum_e counts[e] * log(alpha * prompt_p[e] + (1 - alpha) * base_p[e]).
+  static double fit_mixture(std::span<const uint64_t> counts, std::span<const double> prompt_p,
+                            std::span<const double> base_p);
+
+ private:
+  struct LayerState {
+    int n_experts = 0;
+    bool has_prior = false;
+    std::vector<double> prior;              // normalized base prior (sums to 1.0 when has_prior)
+    std::vector<double> decode_ema;         // exponentially-decayed decode routing counts
+    std::vector<double> base_share;         // normalized prior + decode_ema (sums to 1.0)
+    std::vector<double> last_prompt_share;  // normalized latest prompt share (sums to 1.0 when prompt_hits > 0)
+    std::vector<double> blended_share;      // active normalized distribution for planning (sums to 1.0)
+    double prompt_mix = 0.0;                // learned MLE mixture weight in [0, 1]
+    double prompt_mix_obs = 0.0;            // number of decode mixture observations accumulated
+    uint64_t prompt_hits = 0;               // total routed visits in latest prompt
+    uint64_t decode_hits = 0;               // cumulative decode visits ingested
+  };
+
+  LayerState& ensure_layer(int phys_layer, int n_experts);
+  void recompute_base(LayerState& ls);
+  double recompute_blended(LayerState& ls);
+  void walk_tree(const interfaces::ModuleNode& node, std::map<int, std::vector<double>>* priors_by_layer);
+
+  std::map<int, LayerState> layers_;
+  bool any_signal_ = false;
+  uint64_t version_ = 0;
+};
+
+}  // namespace flyx::plan

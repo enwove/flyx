@@ -14083,6 +14083,7 @@ bool Engine::reserve_load_resource_vas(std::string* err) {
   primary_req.speculation = spec;
   primary_req.kv_fp8 = kv_fp8;
   primary_req.kv_draft = kv_draft;
+  primary_req.expert_group = default_expert_group_size();
 
   interfaces::ResourceManifest manifest = build_adjusted_manifest(primary_req);
   if (manifest.objects.empty()) return true;
@@ -14205,6 +14206,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   primary_req.speculation = spec;
   primary_req.kv_fp8 = kv_fp8;
   primary_req.kv_draft = kv_draft;
+  primary_req.expert_group = default_expert_group_size();
 
   interfaces::ResourceManifest manifest = build_adjusted_manifest(primary_req);
   if (manifest.objects.empty()) {
@@ -14215,6 +14217,29 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       return false;
     }
     return true;
+  }
+
+  expert_heat_.clear();
+  phys_to_first_visit_.clear();
+  phys_expert_count_.clear();
+  last_router_hits_by_phys_.clear();
+  if (const auto* tree = model_->model_tree()) {
+    expert_heat_.seed_from_model_tree(*tree);
+  }
+  if (!expert_heat_.has_any_signal()) {
+    expert_heat_.seed_from_manifest(manifest);
+  }
+  for (const auto& st : manifest.steps) {
+    if (st.kind == interfaces::StepKind::layer && st.physical_layer >= 0 && st.visit >= 0) {
+      phys_to_first_visit_.try_emplace(st.physical_layer, st.visit);
+    }
+  }
+  for (const auto& o : manifest.objects) {
+    if (o.kind == interfaces::ObjectKind::expert_group && o.owner.kind == interfaces::OwnerKind::layer &&
+        o.owner.index >= 0 && o.expert_count > 0) {
+      int& cnt = phys_expert_count_[o.owner.index];
+      cnt = std::max(cnt, int(o.expert_first + o.expert_count));
+    }
   }
 
   std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
@@ -14277,6 +14302,43 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     plan::WalkPlan dec_wp = plan::floor_plan(dec_manifest);
     if (apply_layer_residency_to_walk(dec_manifest, default_resource_layers_, /*decode_phase=*/true,
                                       /*check_host_accessibility=*/false, nullptr, nullptr, &dec_wp, nullptr)) {
+      if (!hand_plan_ && expert_heat_.has_any_signal()) {
+        // Rank each physical layer's expert objects by prior heat (hot -> cold) rather than logical prefix order so
+        // session_pinned_keys_ / decode_off_gpu_keys_ cover the genuinely cold experts instead of hot high-ID experts.
+        std::map<int, std::vector<int>> exp_objs_by_phys;
+        std::map<int, int> res_budget_by_phys;
+        for (const auto& o : dec_manifest.objects) {
+          if (o.kind != interfaces::ObjectKind::expert_group || o.owner.kind != interfaces::OwnerKind::layer) continue;
+          exp_objs_by_phys[o.owner.index].push_back(o.id);
+          if (o.id >= 0 && size_t(o.id) < dec_wp.keep.size() && dec_wp.keep[size_t(o.id)] == plan::Keep::resident) {
+            res_budget_by_phys[o.owner.index] += int(o.expert_count);
+          }
+        }
+        for (auto& [p, ids] : exp_objs_by_phys) {
+          if (!expert_heat_.has_signal(p)) continue;
+          const int cap = res_budget_by_phys[p];
+          std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+            const auto& oa = dec_manifest.objects[size_t(a)];
+            const auto& ob = dec_manifest.objects[size_t(b)];
+            const double ha = expert_heat_.heat_share(p, int(oa.expert_first), int(oa.expert_count)) /
+                              double(std::max<uint64_t>(oa.bytes, 1));
+            const double hb = expert_heat_.heat_share(p, int(ob.expert_first), int(ob.expert_count)) /
+                              double(std::max<uint64_t>(ob.bytes, 1));
+            if (ha != hb) return ha > hb;
+            return oa.expert_first < ob.expert_first;
+          });
+          int kept = 0;
+          for (int oid : ids) {
+            const auto& o = dec_manifest.objects[size_t(oid)];
+            if (kept + int(o.expert_count) <= cap) {
+              dec_wp.keep[size_t(oid)] = plan::Keep::resident;
+              kept += int(o.expert_count);
+            } else {
+              dec_wp.keep[size_t(oid)] = plan::Keep::host_read;
+            }
+          }
+        }
+      }
       for (const auto& o : dec_manifest.objects) {
         const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
         if (dec_wp.keep[size_t(o.id)] == plan::Keep::host_read) {
@@ -14481,10 +14543,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         }
         // Keep-pinned priority at load phase=2:
         //   0) dense/head/embed/drafter weights (small, streamed across layers at full PCIe rate)
-        //   1) low-visit-density / higher-index expert groups (the exact cold experts that R_home leaves as host_read,
-        //      avoiding B2 pageable->pinned re-tiering and preserving full 2.5 GiB pinned headroom for wide prefill)
-        //   2) high-visit-density GPU-resident core expert groups (never touched on host during decode; hidden behind
-        //      compute when staged during 32K prefill).
+        //   1) lowest (visits * heat_share / bytes) cold expert objects (the cold/mid-tier experts that decode reads
+        //      in place or swaps dynamically after observe_prompt, keeping them in pinned RAM with zero B2 re-tiering)
+        //   2) highest (visits * heat_share / bytes) core GPU-resident experts (always resident in decode VRAM; only
+        //      staged during wide prefill behind compute).
         std::sort(spillable.begin(), spillable.end(), [&](int a, int b) {
           const auto& oa = manifest.objects[size_t(a)];
           const auto& ob = manifest.objects[size_t(b)];
@@ -14494,11 +14556,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           if (!a_exp) return a < b;
           const int va = std::max(1, phys_visits[oa.owner.index]);
           const int vb = std::max(1, phys_visits[ob.owner.index]);
-          const double da = double(va) * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
-          const double db = double(vb) * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
-          const int64_t ba = int64_t(std::llround(da * 4.0));
-          const int64_t bb = int64_t(std::llround(db * 4.0));
-          if (ba != bb) return ba < bb;  // lowest GPU decode priority pinned FIRST!
+          const int ea_tot = phys_expert_count_[oa.owner.index];
+          const int eb_tot = phys_expert_count_[ob.owner.index];
+          const double ha = expert_heat_.heat_share(oa.owner.index, int(oa.expert_first), int(oa.expert_count), ea_tot);
+          const double hb = expert_heat_.heat_share(ob.owner.index, int(ob.expert_first), int(ob.expert_count), eb_tot);
+          const double da = double(va) * ha * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
+          const double db = double(vb) * hb * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
+          if (std::fabs(da - db) > 1e-9 * std::max({1.0, da, db})) return da < db;  // coldest experts pinned FIRST!
           if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
           if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
           return a > b;
@@ -14695,6 +14759,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.state = lctx.snapshot_state(load_dec_work);
     steady_decode_budgets_ = hreq.state.budgets;
     hreq.speeds = &hardware_speeds_;
+    hreq.expert_heat = &expert_heat_;
     hreq.work = load_dec_work;
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.model_name = model_file().arch();
@@ -14815,11 +14880,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       pf_req.state = lctx.snapshot_state(pf_work);
       pf_req.budget_for_shape = lctx.budget_for_shape;
       pf_req.speeds = &hardware_speeds_;
+      pf_req.expert_heat = &expert_heat_;
       pf_req.work = pf_work;
       pf_req.build_manifest = lctx.build_manifest;
       pf_req.model_name = model_file().arch();
       const plan::UnifiedPlan load_pf_plan = unified_planner_.plan(pf_req);
-      if (load_pf_plan.ok && load_pf_plan.phase == 0) {
+      if (load_pf_plan.ok && load_pf_plan.phase == 0 &&
+          load_pf_plan.held_peak_bytes <= load_r_home.held_peak_bytes) {
         const exec::PreparedExecution seed_prep =
             plan_allocator_.prepare(make_base_areq(load_r_home, load_dec_work, /*seed_only=*/true,
                                                    /*include_lent=*/false));
@@ -14872,6 +14939,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       return false;
     }
   }
+  snapshot_router_hits_baseline();
   return true;
 }
 
@@ -15000,6 +15068,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = (opt_.kv_method != "exact");
+  req.expert_group = default_expert_group_size();
 
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
   const uint64_t vmm_gran = (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0)
@@ -15165,6 +15234,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = (opt_.kv_method != "exact");
+  req.expert_group = default_expert_group_size();
 
   if (order == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && width > sub_rows) {
     req.order = interfaces::ManifestOrder::layer_by_layer;
@@ -15413,6 +15483,11 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     flyx_seq_size sz{};
     if (api_->seq_size(bm_, &sl, &sz) == 0) {
       in.pending_unpaged_session_device_bytes = sz.unpaged_device;
+      // On Windows WDDM, exact 256B-packed resident pools map right up to kPiecesFloor + sz.unpaged_device,
+      // leaving little buffer for WDDM DWM fluctuations and VMM page-table metadata before seq_new() allocates.
+      if (in.gpu_memory_paged && opt_.vram_reserve < 0 && sz.unpaged_device > 0) {
+        in.pending_unpaged_session_device_bytes += (192ull << 20);
+      }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }
   }
@@ -15619,6 +15694,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
   if (resource_vmm_cost_ && resource_vmm_cost_->granule_bytes > 0) {
     sin.held_granule_bytes = resource_vmm_cost_->granule_bytes;
   }
+  sin.pack_resident_weights_in_pool = true;
 
   sin.build_manifest = [&](const plan::HandPlanShape& sh) {
     interfaces::ManifestRequest base;
@@ -15626,6 +15702,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     base.speculation = spec;
     base.kv_fp8 = kv_fp8;
     base.kv_draft = kv_draft;
+    base.expert_group = default_expert_group_size();
     plan::HandPlan hp;
     hp.shape = sh;
     return build_adjusted_manifest(plan::hand_plan_request(hp, base));
@@ -15756,6 +15833,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
     dec_req.speculation = spec;
     dec_req.kv_fp8 = kv_fp8;
     dec_req.kv_draft = kv_draft;
+    dec_req.expert_group = default_expert_group_size();
     const interfaces::ResourceManifest dec_m = build_adjusted_manifest(dec_req);
     if (!dec_m.objects.empty()) {
       plan::WalkPlan dec_wp = plan::floor_plan(dec_m);
@@ -15782,6 +15860,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
         dec_wopt.stream_arena_kind_mask = resource_active_classes_mask_;
         dec_wopt.include_workspace_in_arena = false;
         dec_wopt.exclude_decode_lent_rows = true;
+        dec_wopt.pack_resident_weights_in_pool = true;
         const plan::WalkResult dec_wr = plan::walk(dec_m, dec_wp, dec_wopt);
         if (dec_wr.valid) {
           sin.decode_held_peak_bytes = dec_wr.held_peak_bytes;
@@ -15836,6 +15915,10 @@ void Engine::clear_unified_runtime() {
   }
   unified_prefill_plans_.clear();
   steady_decode_budgets_.reset();
+  expert_heat_.clear();
+  phys_to_first_visit_.clear();
+  phys_expert_count_.clear();
+  last_router_hits_by_phys_.clear();
   unified_planner_.clear_cache();
   plan_allocator_.clear();
   backend_weight_bytes_by_key_.clear();
@@ -15915,6 +15998,7 @@ exec::LoopContext Engine::make_unified_loop_context() {
   ctx.allocator = &plan_allocator_;
   ctx.speeds = &hardware_speeds_;
   ctx.feedback_queue = &speed_feedback_;
+  ctx.expert_heat = &expert_heat_;
   ctx.hand_plan_override = hand_plan_ ? &*hand_plan_ : nullptr;
   ctx.model_name = model_file().arch();
   ctx.snapshot_state = [this](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
@@ -15986,6 +16070,83 @@ int Engine::unified_decode_round_width() const {
   return std::min(max_w, 4);
 }
 
+int Engine::default_expert_group_size() const {
+  if (!opt_.resource_plan_file.empty() || hand_plan_) return 8;
+  return (model_ && model_->model_tree()) ? 1 : 8;
+}
+
+void Engine::snapshot_router_hits_baseline() {
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return;
+  for (const auto& [phys, visit] : phys_to_first_visit_) {
+    const auto eit = phys_expert_count_.find(phys);
+    if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
+    const int E = eit->second;
+    std::vector<uint64_t> cur(size_t(E), 0);
+    uint64_t distinct = 0, cold_rows = 0;
+    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) == 0) {
+      last_router_hits_by_phys_[phys] = std::move(cur);
+    }
+  }
+}
+
+void Engine::ingest_router_hits(bool is_decode) {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (!api_ || !bm_ || !flyx_backend_has_router_hits(api_) || phys_to_first_visit_.empty()) return;
+  std::unordered_map<int, std::unordered_set<int>> active_res_by_phys;
+  if (is_decode && opt_.verbose) {
+    for (const auto& lr : plan_allocator_.active_layers()) {
+      if (lr.physical_layer < 0 || lr.resident_expert_ids.empty()) continue;
+      auto& s = active_res_by_phys[lr.physical_layer];
+      if (s.empty()) s.insert(lr.resident_expert_ids.begin(), lr.resident_expert_ids.end());
+    }
+  }
+  uint64_t total_delta_routes = 0;
+  uint64_t hot_delta_routes = 0;
+  int updated_layers = 0;
+  const uint64_t prev_ver = expert_heat_.version();
+  for (const auto& [phys, visit] : phys_to_first_visit_) {
+    const auto eit = phys_expert_count_.find(phys);
+    if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
+    const int E = eit->second;
+    std::vector<uint64_t> cur(size_t(E), 0);
+    uint64_t distinct = 0, cold_rows = 0;
+    if (api_->router_hits(bm_, visit, &distinct, &cold_rows, cur.data(), E) != 0) continue;
+    auto& prev = last_router_hits_by_phys_[phys];
+    if (prev.size() != size_t(E)) prev.assign(size_t(E), 0);
+    std::vector<uint64_t> delta(size_t(E), 0);
+    uint64_t layer_sum = 0;
+    const auto res_it = active_res_by_phys.find(phys);
+    for (int e = 0; e < E; ++e) {
+      const uint64_t d = (cur[size_t(e)] >= prev[size_t(e)]) ? (cur[size_t(e)] - prev[size_t(e)]) : cur[size_t(e)];
+      delta[size_t(e)] = d;
+      layer_sum += d;
+      if (is_decode && opt_.verbose && d > 0 && res_it != active_res_by_phys.end() && res_it->second.count(e) != 0) {
+        hot_delta_routes += d;
+      }
+    }
+    prev = std::move(cur);
+    if (layer_sum == 0) continue;
+    total_delta_routes += layer_sum;
+    const bool moved = is_decode ? expert_heat_.observe_decode(phys, delta) : expert_heat_.observe_prompt(phys, delta);
+    if (moved) ++updated_layers;
+  }
+  if (opt_.verbose && total_delta_routes > 0) {
+    if (is_decode) {
+      const double hit_pct = 100.0 * double(hot_delta_routes) / double(total_delta_routes);
+      log::info("flyx: expert heat (%s): hit_rate=%.2f%% (%llu/%llu routes), shifted=%d layers, version=%llu->%llu",
+                "decode", hit_pct, static_cast<unsigned long long>(hot_delta_routes),
+                static_cast<unsigned long long>(total_delta_routes), updated_layers,
+                static_cast<unsigned long long>(prev_ver),
+                static_cast<unsigned long long>(expert_heat_.version()));
+    } else {
+      log::info("flyx: expert heat (%s): observed=%llu routes, shifted=%d layers, version=%llu->%llu",
+                "prompt", static_cast<unsigned long long>(total_delta_routes), updated_layers,
+                static_cast<unsigned long long>(prev_ver),
+                static_cast<unsigned long long>(expert_heat_.version()));
+    }
+  }
+}
+
 plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                                 uint64_t session_id) const {
   plan::WorkBatch wb;
@@ -15998,6 +16159,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);
   wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
+  wb.expert_group_size = default_expert_group_size();
   const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");
   const std::string ep = interfaces::backend_opt_get(opt_.backend_options, "expert_path");
   wb.allow_host_compute = (eh != "0" && ep != "mapped");

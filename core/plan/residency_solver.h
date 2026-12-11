@@ -227,6 +227,10 @@ struct ResidencySolverInput {
   uint32_t stream_arena_kind_mask = ~0u;
   // Passed to WalkOptions::include_lent_in_arena (true when backend packs prefill Keep::lent slices into arena).
   bool include_lent_in_arena = false;
+  // Passed to WalkOptions::pack_resident_weights_in_pool (true when backend packs resident weights 256B-aligned).
+  bool pack_resident_weights_in_pool = false;
+  // When false, skips building HandPlan rules / JSON text (UnifiedPlanner consumes walk_plan/walk_result directly).
+  bool emit_hand_plan_json = true;
   // Granule size passed to WalkOptions::held_granule_bytes (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
 };

@@ -756,6 +756,50 @@ void test_write_back_zero_growth_anti_overlap() {
         "step 1 workspace placed disjoint from step 0 write-back kv0 inside unchanged arena_bytes");
 }
 
+// Verify G=1 per-expert objects split non-contiguously across pinned (host_pageable=0) and pageable (host_pageable=1)
+// slabs coalesce into at most 2 CoalescedCopy runs per layer (one per host slab tier), preserving full PCIe DMA burst
+// lengths even with arbitrary hot/cold expert rankings.
+void test_g1_noncontiguous_tier_coalescing() {
+  constexpr uint64_t MiB = 1ull << 20;
+  ResourceManifest m;
+  ResourceStep s0;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.physical_layer = 0;
+  for (int e = 0; e < 16; ++e) {
+    ResourceObject o;
+    o.name = "L0_exp_" + std::to_string(e);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 0};
+    o.part = e;
+    o.expert_first = e;
+    o.expert_count = 1;
+    o.bytes = 4 * MiB;
+    const int oid = m.add_object(std::move(o));
+    s0.uses.push_back({oid, 0, 4 * MiB, Access::read, 0, 0, 0, 0});
+  }
+  m.steps.push_back(std::move(s0));
+
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.host_pageable.assign(m.objects.size(), 0);
+  // Alternating even=pinned(0), odd=pageable(1): 16 interleaved experts across 2 host slabs.
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    wp.host_pageable[i] = (i % 2 == 1) ? 1 : 0;
+  }
+  const auto wr = plan::walk(m, wp);
+  check(wr.valid, "G=1 interleaved pinned/pageable walk valid");
+  const auto ap = plan::plan_stream_arena(m, wp, wr);
+  std::string verr;
+  check(ap.valid && plan::validate_stream_arena(m, wp, wr, ap, &verr),
+        "G=1 interleaved pinned/pageable arena valid: " + verr);
+  check(ap.pull_before_first_copies.size() == 2 && ap.coalesced_pull_copies == 2,
+        "16 interleaved G=1 experts coalesce into exactly 2 DMA runs (1 pinned + 1 pageable)");
+  if (ap.pull_before_first_copies.size() == 2) {
+    check(ap.pull_before_first_copies[0].object_count == 8 && ap.pull_before_first_copies[1].object_count == 8,
+          "each tier run coalesces all 8 back-to-back experts in its slab");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -768,6 +812,7 @@ int main(int argc, char** argv) {
   test_workspace_in_arena_reclaims_temporal_slack();
   test_lent_rows_packed_in_prefill_arena();
   test_write_back_zero_growth_anti_overlap();
+  test_g1_noncontiguous_tier_coalescing();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

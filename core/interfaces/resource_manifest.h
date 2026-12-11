@@ -88,6 +88,8 @@ struct ResourceObject {
   // manifest/model tree so residency walks and backend binders never assume a fixed group size (0 for other kinds).
   uint32_t expert_first = 0;
   uint32_t expert_count = 0;
+  // Model-declared routing prior weight summed over [expert_first, expert_first + expert_count) (0 = uniform/unknown).
+  double prior_heat = 0.0;
   // Prefix [0, prior_host_valid_bytes) already valid in host memory before step 0 of this manifest (e.g.
   // persistent KV/ShortConv written back by earlier chunks or decode turns before a continuation prefill pass).
   uint64_t prior_host_valid_bytes = 0;

@@ -240,6 +240,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     wopt.include_workspace_in_arena = (p.phase == 0);
     wopt.include_lent_in_arena = (p.phase == 0) && req.include_lent_in_arena;
     wopt.exclude_decode_lent_rows = (p.phase == 1);
+    wopt.pack_resident_weights_in_pool = true;
 
     const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
     if (!wr.valid) {

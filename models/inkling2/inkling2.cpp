@@ -822,6 +822,9 @@ void Inkling2::ensure_model_tree() const {
       for (const auto& lr : m.lora) m_rank = std::max(m_rank, lr.rank);
       ls.lora_rank = a_rank;
       ls.moe_lora_rank = m_rank;
+      if (m.expert_prior && m.n_experts > 0) {
+        ls.expert_prior.assign(m.expert_prior, m.expert_prior + m.n_experts);
+      }
     }
     populate_layer_weights(d, &spec.layers);
     const auto layers = pass_layers();

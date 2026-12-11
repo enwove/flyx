@@ -12,6 +12,7 @@
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/expert_heat.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/unified_planner.h"
 
@@ -755,6 +756,202 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
   }
 }
 
+void test_per_expert_obj_heat_ranking_and_online_adaptation() {
+  // 1) Pure-math ExpertHeatTable MLE mixture fit, ModelTree seeding, hysteresis, and prompt/decode updates.
+  {
+    const std::vector<double> prompt_p = {0.70, 0.20, 0.05, 0.05};
+    const std::vector<double> base_p = {0.05, 0.05, 0.20, 0.70};
+    const std::vector<uint64_t> all_prompt = {700, 200, 50, 50};
+    const std::vector<uint64_t> all_base = {50, 50, 200, 700};
+    const std::vector<uint64_t> half_mix = {375, 125, 125, 375};
+    CHECK(ExpertHeatTable::fit_mixture(all_prompt, prompt_p, base_p) > 0.95);
+    CHECK(ExpertHeatTable::fit_mixture(all_base, prompt_p, base_p) < 0.05);
+    const double mid = ExpertHeatTable::fit_mixture(half_mix, prompt_p, base_p);
+    CHECK(mid > 0.40 && mid < 0.60);
+
+    // Seed from ModelTree ModuleKind::expert leaves carrying prior_heat.
+    ModuleNode root;
+    root.name = "test_model";
+    root.kind = ModuleKind::model;
+    ModuleNode moe;
+    moe.name = "L0.moe";
+    moe.kind = ModuleKind::moe;
+    moe.physical_layer = 0;
+    const double priors[4] = {1.0, 2.0, 5.0, 92.0};
+    for (int e = 0; e < 4; ++e) {
+      ModuleNode en;
+      en.name = "L0.expert." + std::to_string(e);
+      en.kind = ModuleKind::expert;
+      en.physical_layer = 0;
+      en.expert_index = e;
+      WeightBlock wb;
+      wb.kind = ObjectKind::expert_group;
+      wb.bytes = 4ull << 20;
+      wb.n_experts = 4;
+      wb.prior_heat = priors[e];
+      en.weights.push_back(wb);
+      moe.children.push_back(std::move(en));
+    }
+    root.children.push_back(std::move(moe));
+
+    ExpertHeatTable heat;
+    heat.seed_from_model_tree(root);
+    CHECK(heat.has_any_signal());
+    CHECK(heat.has_signal(0));
+    CHECK(heat.version() == 1);
+    CHECK(heat.expert_share(0, 3) > 0.90);
+    CHECK(heat.expert_share(0, 0) < 0.02);
+
+    // Hysteresis: a prompt identical to the prior must NOT bump version().
+    const uint64_t v_before = heat.version();
+    const std::vector<uint64_t> same_prompt = {100, 200, 500, 9200};
+    CHECK(!heat.observe_prompt(0, same_prompt));
+    CHECK(heat.version() == v_before);
+
+    // A strongly shifted prompt (favoring expert 0) DOES bump version() and lifts expert 0's share.
+    const std::vector<uint64_t> shifted_prompt = {9000, 500, 300, 200};
+    CHECK(heat.observe_prompt(0, shifted_prompt));
+    CHECK(heat.version() == v_before + 1);
+    CHECK(heat.expert_share(0, 0) > 0.15);
+
+    // Decode observations matching the prompt raise prompt_mix via MLE.
+    const std::vector<uint64_t> dec_matches_prompt = {900, 50, 30, 20};
+    heat.observe_decode(0, dec_matches_prompt);
+    CHECK(heat.layer_stats(0).prompt_mix > 0.50);
+  }
+
+  // 2) UnifiedPlanner::solve_steady_layout with G=1 per-expert OBJs:
+  //    cross-layer visits * heat_share / bytes selects a super-hot 1x coda expert over a dead-cold 2x core expert,
+  //    populates exact non-contiguous resident_expert_ids, honors fixed_host_pageable_keys, and adapts to prompts.
+  {
+    auto build_g1_manifest = [](const ManifestRequest& req) {
+      ResourceManifest m;
+      m.visits = 5;
+      const int rows = std::max(req.rows, 1);
+      const int64_t ctx = std::max<int64_t>(req.context, rows);
+      auto add_obj = [&](std::string name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int part = 0,
+                         int exp_first = 0, int exp_cnt = 0) -> int {
+        ResourceObject o;
+        o.kind = kind;
+        o.owner = owner;
+        o.part = part;
+        o.scope = default_object_scope(kind);
+        o.name = std::move(name);
+        o.bytes = bytes;
+        o.expert_first = exp_first;
+        o.expert_count = exp_cnt;
+        o.persistent = (kind == ObjectKind::kv_exact);
+        return m.add_object(std::move(o));
+      };
+      const int emb_id = add_obj("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 16ull << 20);
+      const int head_id = add_obj("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 16ull << 20);
+      const int row_id = add_obj("rows", ObjectKind::row_result, {OwnerKind::region, 0}, uint64_t(rows) * 4096ull);
+      int dense_id[3] = {};
+      std::vector<int> exp_ids[3];
+      for (int p = 0; p < 3; ++p) {
+        dense_id[p] = add_obj("L" + std::to_string(p) + ".dense", ObjectKind::dense_weights, {OwnerKind::layer, p},
+                              16ull << 20);
+        for (int e = 0; e < 8; ++e) {
+          exp_ids[p].push_back(add_obj("L" + std::to_string(p) + ".exp." + std::to_string(e),
+                                       ObjectKind::expert_group, {OwnerKind::layer, p}, 32ull << 20, e, e, 1));
+        }
+      }
+      int kv_id[5] = {};
+      for (int v = 0; v < 5; ++v) {
+        kv_id[v] = add_obj("V" + std::to_string(v) + ".kv", ObjectKind::kv_exact, {OwnerKind::visit, v}, 4ull << 20);
+      }
+      ResourceStep es;
+      es.kind = StepKind::embed;
+      es.rows = rows;
+      es.uses = {StepUse{emb_id, 0, 16ull << 20, Access::read, 0, 4096ull},
+                 StepUse{row_id, 0, uint64_t(rows) * 4096ull, Access::write, uint64_t(rows) * 4096ull, 0}};
+      m.steps.push_back(std::move(es));
+      const int visit_phys[5] = {0, 1, 0, 1, 2};
+      for (int v = 0; v < 5; ++v) {
+        const int p = visit_phys[v];
+        ResourceStep s;
+        s.kind = StepKind::layer;
+        s.visit = v;
+        s.physical_layer = p;
+        s.rows = rows;
+        s.uses.push_back(StepUse{row_id, 0, uint64_t(rows) * 4096ull, Access::read_write, uint64_t(rows) * 4096ull, 0});
+        s.uses.push_back(StepUse{dense_id[p], 0, 16ull << 20, Access::read, 0, 0});
+        s.uses.push_back(StepUse{kv_id[v], 0, 4ull << 20, Access::read_write, 4096ull, 0});
+        for (int eid : exp_ids[p]) {
+          s.uses.push_back(StepUse{eid, 0, 32ull << 20, Access::read, 0, 32ull << 20});
+        }
+        m.steps.push_back(std::move(s));
+      }
+      ResourceStep hs;
+      hs.kind = StepKind::head;
+      hs.rows = 1;
+      hs.uses = {StepUse{row_id, 0, uint64_t(rows) * 4096ull, Access::read, 0, 0},
+                 StepUse{head_id, 0, 16ull << 20, Access::read, 0, 0}};
+      m.steps.push_back(std::move(hs));
+      return m;
+    };
+
+    ExpertHeatTable heat;
+    // Layer 0 (2x visits): experts 0,1 dead cold (0.001), experts 2..7 warm.
+    heat.set_layer_prior(0, std::vector<double>{0.001, 0.001, 0.166, 0.166, 0.166, 0.166, 0.167, 0.167});
+    // Layer 1 (2x visits): uniform 0.125.
+    heat.set_layer_prior(1, std::vector<double>{0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125});
+    // Layer 2 (1x visit): expert 5 super-hot (0.70), rest cold!
+    heat.set_layer_prior(2, std::vector<double>{0.04, 0.04, 0.04, 0.04, 0.04, 0.70, 0.05, 0.05});
+
+    HardwareSpeeds speeds = make_test_speeds();
+    UnifiedPlanner planner;
+    PlanRequest req;
+    req.speeds = &speeds;
+    req.expert_heat = &heat;
+    req.build_manifest = build_g1_manifest;
+    req.work.rows = 1;
+    req.work.pos_begin = 128;
+    req.work.max_ctx = 4096;
+    req.work.is_decode_round = true;
+    req.work.expert_group_size = 1;
+    // Fixed VRAM: embed(16) + head(16) + 3*dense(48) + 5*KV(20) = 100 MiB; budget 496 MiB -> fits ~12 of 24 experts.
+    req.state.budgets.device_bytes = 496ull << 20;
+    req.state.budgets.pinned_bytes = 4096ull << 20;
+    req.state.budgets.ram_bytes = 8192ull << 20;
+    req.state.active_classes_mask = ~0u;
+
+    const UnifiedPlan p1 = planner.solve_steady_layout(req, 128);
+    CHECK(p1.ok);
+    CHECK(p1.layers.size() == 7);  // embed + 5 visits + head
+    const auto& l0 = p1.layers[1];  // physical layer 0
+    const auto& l2 = p1.layers[5];  // physical layer 2
+    CHECK(l0.physical_layer == 0);
+    CHECK(l2.physical_layer == 2);
+    auto contains = [](const std::vector<int>& v, int x) {
+      return std::find(v.begin(), v.end(), x) != v.end();
+    };
+    // Cross-layer ranking: super-hot coda expert 5 (1 * 0.70 = 0.70) beats dead-cold core expert 0 (2 * 0.001 = 0.002)!
+    CHECK(contains(l2.resident_expert_ids, 5));
+    CHECK(!l2.resident_expert_ids.empty() && l2.resident_expert_ids.front() == 5);
+    CHECK(contains(l0.host_expert_ids, 0));
+    CHECK(contains(l0.host_expert_ids, 1));
+    CHECK(!contains(l0.resident_expert_ids, 0));
+
+    // Fixed host-tier lock: if L0 expert 0 is pageable in RAM, solver MUST keep it resident on GPU (never host_read).
+    PlanRequest req_locked = req;
+    req_locked.state.host_tiers_fixed = true;
+    req_locked.state.fixed_host_pageable_keys.insert(
+        default_object_key(ObjectKind::expert_group, {OwnerKind::layer, 0}, 0));
+    const UnifiedPlan p_locked = planner.solve_steady_layout(req_locked, 128);
+    CHECK(p_locked.ok);
+    CHECK(contains(p_locked.layers[1].resident_expert_ids, 0));
+
+    // Online prompt shift: prompt routes heavily to L2 expert 3 -> bumps heat version and promotes expert 3 to VRAM.
+    const std::vector<uint64_t> l2_prompt = {10, 10, 10, 20000, 10, 10, 10, 10};
+    CHECK(heat.observe_prompt(2, l2_prompt));
+    const UnifiedPlan p2 = planner.solve_steady_layout(req, 128);
+    CHECK(p2.ok);
+    CHECK(!p2.cache_hit);
+    CHECK(contains(p2.layers[5].resident_expert_ids, 3));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -766,6 +963,7 @@ int main() {
   test_object_level_compute_target_propagation();
   test_physics_ranker_and_online_compute_convergence();
   test_stay_home_minimal_trim_and_post_router_overlap();
+  test_per_expert_obj_heat_ranking_and_online_adaptation();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;
