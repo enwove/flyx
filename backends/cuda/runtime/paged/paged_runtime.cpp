@@ -1872,6 +1872,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   std::vector<StepPiece> planned_fixed_holds;
   std::vector<StepPiece> planned_resident_holds;
   std::vector<PoolSlot> inplace_valid_pool_slots;
+  std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges;
   if (!keep_resident_holds) {
     auto granule_end = [&](size_t bytes) { return vmm::round_up(bytes, gran); };
     std::vector<StepPiece> to_acquire;
@@ -1972,6 +1973,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       size_t new_off = 0;
       size_t bytes = 0;
       bool is_kv = false;
+      bool scratch_used = false;
     };
     std::vector<PoolWavePromote> wave_promote;
     if (can_use_arena_inplace) {
@@ -2243,19 +2245,79 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         const auto t_wave0 = vmm::Clock::now();
         ensure_transition_streams();
         uint8_t* const arena_base = table_.stream_arena_ptr();
+        const size_t arena_mapped = table_.stream_arena_mapped_bytes();
         HostReuseGuard reuse_guard(table_, &load_vmm_stats_);
 
         auto ranges_overlap = [](size_t a0, size_t alen, size_t b0, size_t blen) noexcept {
           return a0 < b0 + blen && b0 < a0 + alen;
         };
-        auto dst_blocked = [&](size_t off, size_t len) noexcept {
-          for (const auto& ev : wave_evict) {
-            if (ranges_overlap(off, len, ev.old_off, ev.bytes)) return true;
+        struct SrcSpan {
+          size_t lo = 0;
+          size_t hi = 0;
+          int tid = -1;
+          bool removed = false;
+        };
+        std::vector<SrcSpan> active_src;
+        std::unordered_map<int, size_t> src_idx_by_tid;
+        auto rebuild_active_src = [&]() {
+          active_src.clear();
+          active_src.reserve(wave_evict.size() + d2d_reloc.size());
+          for (const auto& ev : wave_evict) active_src.push_back({ev.old_off, ev.old_off + ev.bytes, -1, false});
+          for (const auto& d : d2d_reloc) active_src.push_back({d.old_off, d.old_off + d.bytes, d.tid, false});
+          std::sort(active_src.begin(), active_src.end(),
+                    [](const SrcSpan& a, const SrcSpan& b) { return a.lo < b.lo; });
+          src_idx_by_tid.clear();
+          src_idx_by_tid.reserve(d2d_reloc.size());
+          for (size_t i = 0; i < active_src.size(); ++i) {
+            if (active_src[i].tid >= 0) src_idx_by_tid[active_src[i].tid] = i;
           }
-          for (const auto& d : d2d_reloc) {
-            if (ranges_overlap(off, len, d.old_off, d.bytes)) return true;
+        };
+        auto dst_blocked_fast = [&](size_t off, size_t len, int ignore_tid = -1) noexcept -> bool {
+          const size_t end = off + len;
+          auto it = std::upper_bound(active_src.begin(), active_src.end(), off,
+                                     [](size_t val, const SrcSpan& s) { return val < s.hi; });
+          for (; it != active_src.end() && it->lo < end; ++it) {
+            if (!it->removed && !(ignore_tid >= 0 && it->tid == ignore_tid)) return true;
           }
           return false;
+        };
+        // Stationary live arena slots that in-VRAM scratch staging must never overwrite.
+        std::vector<std::pair<size_t, size_t>> stationary_live;
+        stationary_live.reserve(next_pool_slots.size());
+        {
+          const uintptr_t cur_va = uintptr_t(arena_base);
+          for (const auto& slot : next_pool_slots) {
+            const auto pit = prev_pool_by_tid.find(slot.tid);
+            const bool same_prev =
+                (pit != prev_pool_by_tid.end() && pit->second.offset == slot.offset && pit->second.bytes == slot.bytes);
+            bool valid_prev = false;
+            if (!same_prev && cur_va == pool_valid_va_base_) {
+              const auto vit = pool_valid_contents_.find(slot.tid);
+              valid_prev =
+                  (vit != pool_valid_contents_.end() && vit->second.offset == slot.offset && vit->second.bytes == slot.bytes);
+            }
+            if (same_prev || valid_prev) {
+              stationary_live.push_back({slot.offset, slot.offset + slot.bytes});
+            }
+          }
+        }
+        auto build_free_gaps = [&]() -> std::vector<std::pair<size_t, size_t>> {
+          std::vector<std::pair<size_t, size_t>> busy = stationary_live;
+          busy.reserve(stationary_live.size() + inplace_valid_pool_slots.size() + wave_evict.size() + d2d_reloc.size());
+          for (const auto& s : inplace_valid_pool_slots) busy.push_back({s.offset, s.offset + s.bytes});
+          for (const auto& ev : wave_evict) busy.push_back({ev.old_off, ev.old_off + ev.bytes});
+          for (const auto& d : d2d_reloc) busy.push_back({d.old_off, d.old_off + d.bytes});
+          std::sort(busy.begin(), busy.end());
+          std::vector<std::pair<size_t, size_t>> free_gaps;
+          size_t cur = 0;
+          for (const auto& [lo, hi] : busy) {
+            const size_t alo = (cur + 255u) & ~size_t(255u);
+            if (lo > alo) free_gaps.push_back({alo, lo});
+            if (hi > cur) cur = hi;
+          }
+          const size_t tail_lo = (cur + 255u) & ~size_t(255u);
+          if (arena_mapped > tail_lo) free_gaps.push_back({tail_lo, arena_mapped});
+          return free_gaps;
         };
 
         struct StagedD2d {
@@ -2266,6 +2328,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         size_t wave_bounce_cap = 0;
         uint8_t* wave_bounce = nullptr;
         constexpr size_t kWaveBytes = size_t(32) << 20;
+        constexpr size_t kMinSelfOverlapChunk = size_t(256) << 10;
+        bool h2d_d2d_pending = false;
 
         if (!d2d_reloc.empty()) {
           last_load_diag_.reloc_count += d2d_reloc.size();
@@ -2273,26 +2337,69 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         }
 
         while (!d2d_reloc.empty() || !wave_evict.empty() || !wave_promote.empty() || !staged_d2d.empty()) {
-          // 1. Drain all currently unblocked in-VRAM D2D relocations & staged cycle-breakers in waves on h2d_stream_.
+          // 1. Drain all currently unblocked in-VRAM D2D relocations & staged cycle-breakers on FIFO h2d_stream_.
+          //    Alternating forward/backward scans + O(log N) disjoint interval checks drain cascading shift chains
+          //    in 1-2 passes without O(N^2) scans or per-wave cudaStreamSynchronize stalls.
+          rebuild_active_src();
           bool d2d_progressed = true;
+          int scan_dir = 0;
           while (d2d_progressed) {
             d2d_progressed = false;
             std::vector<PoolD2dReloc> ready_d2d;
-            for (size_t i = 0; i < d2d_reloc.size();) {
-              if (!dst_blocked(d2d_reloc[i].new_off, d2d_reloc[i].bytes)) {
-                ready_d2d.push_back(d2d_reloc[i]);
-                d2d_reloc.erase(d2d_reloc.begin() + ptrdiff_t(i));
-              } else {
-                ++i;
+            if (!d2d_reloc.empty()) {
+              std::vector<uint8_t> taken(d2d_reloc.size(), 0);
+              const size_t n_rel = d2d_reloc.size();
+              for (size_t step = 0; step < n_rel; ++step) {
+                const size_t i = (scan_dir & 1) ? (n_rel - 1u - step) : step;
+                const PoolD2dReloc& cand = d2d_reloc[i];
+                if (!dst_blocked_fast(cand.new_off, cand.bytes, cand.tid)) {
+                  const bool self_ov = ranges_overlap(cand.new_off, cand.bytes, cand.old_off, cand.bytes);
+                  const size_t delta =
+                      cand.new_off < cand.old_off ? (cand.old_off - cand.new_off) : (cand.new_off - cand.old_off);
+                  if (!self_ov || delta >= kMinSelfOverlapChunk) {
+                    ready_d2d.push_back(cand);
+                    taken[i] = 1;
+                    const auto sit = src_idx_by_tid.find(cand.tid);
+                    if (sit != src_idx_by_tid.end()) active_src[sit->second].removed = true;
+                  }
+                }
               }
+              if (!ready_d2d.empty()) {
+                size_t w = 0;
+                for (size_t i = 0; i < n_rel; ++i) {
+                  if (!taken[i]) {
+                    if (w != i) d2d_reloc[w] = d2d_reloc[i];
+                    ++w;
+                  }
+                }
+                d2d_reloc.resize(w);
+              }
+              ++scan_dir;
             }
             if (!ready_d2d.empty()) {
               const auto t_d0 = vmm::Clock::now();
               for (const auto& d : ready_d2d) {
-                CK(cudaMemcpyAsync(arena_base + d.new_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
-                                   h2d_stream_));
+                if (!ranges_overlap(d.new_off, d.bytes, d.old_off, d.bytes)) {
+                  CK(cudaMemcpyAsync(arena_base + d.new_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
+                                     h2d_stream_));
+                } else if (d.new_off < d.old_off) {
+                  const size_t delta = d.old_off - d.new_off;
+                  for (size_t off = 0; off < d.bytes; off += delta) {
+                    const size_t chunk = std::min(delta, d.bytes - off);
+                    CK(cudaMemcpyAsync(arena_base + d.new_off + off, arena_base + d.old_off + off, chunk,
+                                       cudaMemcpyDeviceToDevice, h2d_stream_));
+                  }
+                } else {
+                  const size_t delta = d.new_off - d.old_off;
+                  for (size_t rem = d.bytes; rem > 0;) {
+                    const size_t chunk = std::min(delta, rem);
+                    rem -= chunk;
+                    CK(cudaMemcpyAsync(arena_base + d.new_off + rem, arena_base + d.old_off + rem, chunk,
+                                       cudaMemcpyDeviceToDevice, h2d_stream_));
+                  }
+                }
               }
-              CK(cudaStreamSynchronize(h2d_stream_));
+              h2d_d2d_pending = true;
               last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
               for (const auto& d : ready_d2d) {
                 if (d.is_kv) table_.clear_host_valid(d.tid);
@@ -2301,7 +2408,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
               d2d_progressed = true;
             }
             for (size_t i = 0; i < staged_d2d.size();) {
-              if (!dst_blocked(staged_d2d[i].item.new_off, staged_d2d[i].item.bytes)) {
+              if (!dst_blocked_fast(staged_d2d[i].item.new_off, staged_d2d[i].item.bytes)) {
                 const auto t_d0 = vmm::Clock::now();
                 if (!wave_bounce) {
                   wave_bounce = transfer_engine_.acquire_d2h_cached_bounce(
@@ -2312,6 +2419,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                                                         HostTier::pageable, d.bytes, h2d_stream_, wave_bounce,
                                                         wave_bounce_cap);
                 if (!synced) CK(cudaStreamSynchronize(h2d_stream_));
+                h2d_d2d_pending = false;
                 last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
                 if (d.is_kv) table_.clear_host_valid(d.tid);
                 inplace_valid_pool_slots.push_back({d.tid, d.new_off, d.bytes});
@@ -2326,13 +2434,24 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           // 2. Select up to kWaveBytes of VRAM-ready pinned promotes (disjoint from all remaining evict/reloc sources).
           std::vector<PoolWavePromote> cur_promotes;
           size_t promote_bytes = 0;
-          for (size_t i = 0; i < wave_promote.size() && promote_bytes < kWaveBytes;) {
-            if (!dst_blocked(wave_promote[i].new_off, wave_promote[i].bytes)) {
-              promote_bytes += wave_promote[i].bytes;
-              cur_promotes.push_back(wave_promote[i]);
-              wave_promote.erase(wave_promote.begin() + ptrdiff_t(i));
-            } else {
-              ++i;
+          if (!wave_promote.empty()) {
+            std::vector<uint8_t> taken(wave_promote.size(), 0);
+            for (size_t i = 0; i < wave_promote.size() && promote_bytes < kWaveBytes; ++i) {
+              if (!dst_blocked_fast(wave_promote[i].new_off, wave_promote[i].bytes)) {
+                promote_bytes += wave_promote[i].bytes;
+                cur_promotes.push_back(wave_promote[i]);
+                taken[i] = 1;
+              }
+            }
+            if (!cur_promotes.empty()) {
+              size_t w = 0;
+              for (size_t i = 0; i < wave_promote.size(); ++i) {
+                if (!taken[i]) {
+                  if (w != i) wave_promote[w] = wave_promote[i];
+                  ++w;
+                }
+              }
+              wave_promote.resize(w);
             }
           }
 
@@ -2340,30 +2459,37 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           std::vector<PoolWaveEvict> cur_evicts;
           size_t evict_bytes = 0;
           if (!wave_evict.empty()) {
-            auto overlaps_pending_dst = [&](const PoolWaveEvict& ev) noexcept {
-              for (const auto& pr : wave_promote) {
-                if (ranges_overlap(ev.old_off, ev.bytes, pr.new_off, pr.bytes)) return true;
-              }
-              for (const auto& d : d2d_reloc) {
-                if (ranges_overlap(ev.old_off, ev.bytes, d.new_off, d.bytes)) return true;
-              }
-              return false;
+            std::vector<std::pair<size_t, size_t>> pending_dsts;
+            pending_dsts.reserve(wave_promote.size() + d2d_reloc.size());
+            for (const auto& pr : wave_promote) pending_dsts.push_back({pr.new_off, pr.new_off + pr.bytes});
+            for (const auto& d : d2d_reloc) pending_dsts.push_back({d.new_off, d.new_off + d.bytes});
+            std::sort(pending_dsts.begin(), pending_dsts.end());
+            auto overlaps_pending_dst = [&](const PoolWaveEvict& ev) noexcept -> bool {
+              const size_t end = ev.old_off + ev.bytes;
+              auto it = std::upper_bound(pending_dsts.begin(), pending_dsts.end(), ev.old_off,
+                                         [](size_t val, const std::pair<size_t, size_t>& r) { return val < r.second; });
+              return it != pending_dsts.end() && it->first < end;
             };
+            std::vector<uint8_t> taken(wave_evict.size(), 0);
             for (int pass = 0; pass < 2 && evict_bytes < kWaveBytes; ++pass) {
-              for (size_t i = 0; i < wave_evict.size() && evict_bytes < kWaveBytes;) {
-                const bool prio = (pass == 0) ? overlaps_pending_dst(wave_evict[i]) : true;
-                if (!prio) {
-                  ++i;
-                  continue;
-                }
-                if (!cur_evicts.empty() && evict_bytes + wave_evict[i].bytes > kWaveBytes) {
-                  ++i;
-                  continue;
-                }
+              for (size_t i = 0; i < wave_evict.size() && evict_bytes < kWaveBytes; ++i) {
+                if (taken[i]) continue;
+                if (pass == 0 && !overlaps_pending_dst(wave_evict[i])) continue;
+                if (!cur_evicts.empty() && evict_bytes + wave_evict[i].bytes > kWaveBytes) continue;
                 evict_bytes += wave_evict[i].bytes;
                 cur_evicts.push_back(wave_evict[i]);
-                wave_evict.erase(wave_evict.begin() + ptrdiff_t(i));
+                taken[i] = 1;
               }
+            }
+            if (!cur_evicts.empty()) {
+              size_t w = 0;
+              for (size_t i = 0; i < wave_evict.size(); ++i) {
+                if (!taken[i]) {
+                  if (w != i) wave_evict[w] = wave_evict[i];
+                  ++w;
+                }
+              }
+              wave_evict.resize(w);
             }
           }
 
@@ -2398,7 +2524,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                                  h2d_stream_));
             }
             if (any_d2h) CK(cudaStreamSynchronize(d2h_stream_));
-            if (!cur_promotes.empty()) CK(cudaStreamSynchronize(h2d_stream_));
+            if (!cur_promotes.empty()) {
+              CK(cudaStreamSynchronize(h2d_stream_));
+              h2d_d2d_pending = false;
+            }
             for (const auto& ev : cur_evicts) {
               table_.add_host_valid_range(ev.tid, 0, ev.bytes);
               runtime_populated_.erase(ev.tid);
@@ -2412,15 +2541,59 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             continue;
           }
 
-          // 5. Pure cycle / self-overlap breaker for remaining d2d_reloc once all evicts have drained.
+          // 5. Batch cycle / tiny self-overlap breaker once all evicts have drained: pack up to 32 unblocked
+          //    tiny-self-overlap or cycle-breaking items into free arena gaps in one pass at 800 GB/s D2D before
+          //    ever falling back to host staging.
           if (!d2d_reloc.empty()) {
+            auto free_gaps = build_free_gaps();
+            size_t batched_vram = 0;
+            const auto t_d0 = vmm::Clock::now();
+            for (size_t i = 0; i < d2d_reloc.size() && batched_vram < 32u && !free_gaps.empty(); ++i) {
+              PoolD2dReloc& d = d2d_reloc[i];
+              if (d.scratch_used) continue;
+              // Prioritize items ready except for tiny self-overlap (no other item blocks d.new_off) so they drain
+              // immediately on the next Step 1 pass, freeing their scratch slots right away.
+              if (batched_vram > 0 && dst_blocked_fast(d.new_off, d.bytes, d.tid)) continue;
+              size_t pick_gap = free_gaps.size();
+              for (size_t gi = 0; gi < free_gaps.size(); ++gi) {
+                const size_t glo = free_gaps[gi].first;
+                const size_t ghi = free_gaps[gi].second;
+                if (ghi - glo < d.bytes) continue;
+                if (ranges_overlap(glo, d.bytes, d.old_off, d.bytes) ||
+                    ranges_overlap(glo, d.bytes, d.new_off, d.bytes)) {
+                  continue;
+                }
+                pick_gap = gi;
+                break;
+              }
+              if (pick_gap == free_gaps.size()) continue;
+              const size_t scratch_off = free_gaps[pick_gap].first;
+              const size_t next_lo = (scratch_off + d.bytes + 255u) & ~size_t(255u);
+              if (next_lo < free_gaps[pick_gap].second) free_gaps[pick_gap].first = next_lo;
+              else free_gaps.erase(free_gaps.begin() + ptrdiff_t(pick_gap));
+              CK(cudaMemcpyAsync(arena_base + scratch_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
+                                 h2d_stream_));
+              h2d_d2d_pending = true;
+              inplace_scratch_ranges.push_back({scratch_off, scratch_off + d.bytes});
+              d.old_off = scratch_off;
+              d.scratch_used = true;
+              ++batched_vram;
+            }
+            if (batched_vram > 0) {
+              last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
+              continue;
+            }
             size_t pick = 0;
             for (size_t i = 1; i < d2d_reloc.size(); ++i) {
               if (d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
             }
-            const PoolD2dReloc d = d2d_reloc[pick];
+            PoolD2dReloc d = d2d_reloc[pick];
             d2d_reloc.erase(d2d_reloc.begin() + ptrdiff_t(pick));
-            const auto t_d0 = vmm::Clock::now();
+            const auto t_h0 = vmm::Clock::now();
+            if (h2d_d2d_pending) {
+              CK(cudaStreamSynchronize(h2d_stream_));
+              h2d_d2d_pending = false;
+            }
             if (!wave_bounce) {
               wave_bounce = transfer_engine_.acquire_d2h_cached_bounce(
                   size_t(16) << 20, &wave_bounce_cap, dev_pool_.granule(), [this] { host_pool_.trim(0); });
@@ -2431,11 +2604,16 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             const bool synced = copy_d2h_host_aware(stg.buf.data(), HostTier::pageable, arena_base + d.old_off,
                                                     d.bytes, d2h_stream_, wave_bounce, wave_bounce_cap);
             if (!synced) CK(cudaStreamSynchronize(d2h_stream_));
-            last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
+            last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
             staged_d2d.push_back(std::move(stg));
             continue;
           }
           break;
+        }
+        if (h2d_d2d_pending) {
+          const auto t_d0 = vmm::Clock::now();
+          CK(cudaStreamSynchronize(h2d_stream_));
+          last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
         }
         last_load_diag_.retire_d2h_ms += vmm::elapsed_ms(t_wave0);
         if (simulate_pools && arena_mapped_target < prev_arena_mapped) {
@@ -2590,6 +2768,21 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         } else {
           ++it;
         }
+      }
+    }
+    if (!inplace_scratch_ranges.empty()) {
+      for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
+        const size_t lo = it->second.offset;
+        const size_t hi = lo + it->second.bytes;
+        bool clobbered = false;
+        for (const auto& [slo, shi] : inplace_scratch_ranges) {
+          if (lo < shi && slo < hi) {
+            clobbered = true;
+            break;
+          }
+        }
+        if (clobbered) it = pool_valid_contents_.erase(it);
+        else ++it;
       }
     }
     for (const auto& slot : inplace_valid_pool_slots) {

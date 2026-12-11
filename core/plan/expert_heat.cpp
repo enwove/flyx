@@ -298,6 +298,19 @@ bool ExpertHeatTable::observe_active_decode(int phys_layer, std::span<const uint
     ls.active_decode_counts.assign(delta_counts.size(), 0);
     ls.active_decode_hits = 0;
   }
+  // Recency-weighted active decode counts: once the in-flight reply exceeds a half-life window (~256 tokens),
+  // gently decay older counts so regime transitions (e.g. <think> prose -> structured JSON/code) converge rapidly
+  // onto the new active working set instead of keeping stale early-reply experts pinned.
+  constexpr uint64_t kActiveDecayFloor = 2048;
+  if (ls.active_decode_hits >= kActiveDecayFloor) {
+    const double keep = std::exp(-double(delta_total) / 4096.0);
+    uint64_t decayed_sum = 0;
+    for (size_t i = 0; i < ls.active_decode_counts.size(); ++i) {
+      ls.active_decode_counts[i] = uint64_t(std::llround(double(ls.active_decode_counts[i]) * keep));
+      decayed_sum += ls.active_decode_counts[i];
+    }
+    ls.active_decode_hits = decayed_sum;
+  }
   for (size_t i = 0; i < delta_counts.size(); ++i) {
     ls.active_decode_counts[i] += delta_counts[i];
   }

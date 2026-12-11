@@ -1884,7 +1884,7 @@ bool Generation::round(bool wait, bool* busy) {
     if (unified_decode_ctx_bucket_ > 0 && unified_ctx_bucket(live_pos) != unified_decode_ctx_bucket_) {
       unified_replan_due_ = true;
     } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
-      unified_next_heat_check_tok_ = emitted_ + std::max(64, (emitted_ * 3) / 5);
+      unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
       unified_check_mid_decode_heat_rebalance();
     }
   }
