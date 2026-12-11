@@ -1985,10 +1985,10 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
     }
     if (min_exp == INT32_MAX) min_exp = 0;
     log::info("flyx: unified decode R_home (pos=%lld, kv=%s, cold=%s): %d/%d dense, experts/layer %d..%d, "
-              "held=%.1f MiB, alloc=%.1f ms",
+              "held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
               (long long)live_pos, prep.plan.kv_indexed ? "strata" : "exact",
               cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers, min_exp, max_exp,
-              double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.allocate_ms);
+              double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
   }
   return true;
 }

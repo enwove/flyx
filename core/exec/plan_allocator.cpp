@@ -48,6 +48,7 @@ void PlanAllocator::clear() {
   active_session_id_ = 0;
   active_layers_.clear();
   active_resident_keys_.clear();
+  last_decode_resident_keys_.clear();
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
@@ -168,7 +169,17 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
     }
 
-    const interfaces::ResourceManifest manifest = req.build_manifest(mr);
+    auto manifest_req_matches = [](const interfaces::ManifestRequest& a, const interfaces::ManifestRequest& b) {
+      return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
+             a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
+             a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
+             a.kv_fp8 == b.kv_fp8 && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
+             a.expert_group == b.expert_group;
+    };
+    const bool reuse_manifest = p.manifest && manifest_req_matches(mr, p.manifest_req);
+    interfaces::ResourceManifest built_manifest;
+    const interfaces::ResourceManifest& manifest =
+        reuse_manifest ? *p.manifest : (built_manifest = req.build_manifest(mr));
     if (manifest.objects.empty()) {
       out.ok = true;
       out.already_active = true;
@@ -255,7 +266,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         }
       }
     }
-    if (p.phase == 0 && !other_phase_off_gpu_keys_.empty()) {
+    if (p.phase == 0 && wp.ownership.size() != manifest.objects.size() && !other_phase_off_gpu_keys_.empty()) {
       wp.moves_off_device_in_other_phase.assign(manifest.objects.size(), 0);
       for (const auto& o : manifest.objects) {
         if (other_phase_off_gpu_keys_.count(key_of(o)) != 0) {
@@ -274,7 +285,16 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     wopt.exclude_decode_lent_rows = (p.phase == 1);
     wopt.pack_resident_weights_in_pool = true;
 
-    const plan::WalkResult wr = plan::walk(manifest, wp, wopt);
+    const bool reuse_walk =
+        reuse_manifest && p.walk_result.valid && p.walk_arena_mask == wopt.stream_arena_kind_mask &&
+        p.walk_include_lent == wopt.include_lent_in_arena && p.walk_granule_bytes == wopt.held_granule_bytes &&
+        wp.pull_ahead == p.walk_plan.pull_ahead && wp.stage_ahead == p.walk_plan.stage_ahead &&
+        wp.keep == p.walk_plan.keep && wp.hold_between_uses == p.walk_plan.hold_between_uses &&
+        wp.host_pageable == p.walk_plan.host_pageable && wp.host_tier == p.walk_plan.host_tier &&
+        wp.ownership == p.walk_plan.ownership && wp.compute_target == p.walk_plan.compute_target &&
+        wp.moves_off_device_in_other_phase == p.walk_plan.moves_off_device_in_other_phase;
+    plan::WalkResult computed_wr;
+    const plan::WalkResult& wr = reuse_walk ? p.walk_result : (computed_wr = plan::walk(manifest, wp, wopt));
     if (!wr.valid) {
       out.error = std::string("PlanAllocator::prepare walk failed: ") + (wr.error ? wr.error : "invalid walk");
       return out;
@@ -284,6 +304,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     arena_opt.object_kind_mask = req.active_classes_mask;
     arena_opt.include_workspace = (p.phase == 0);
     arena_opt.include_lent = (p.phase == 0) && req.include_lent_in_arena;
+    arena_opt.compute_legacy_vmm = false;
     const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
     std::string arena_why;
     if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
@@ -346,6 +367,9 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
   out.host_read_keys = entry->host_read_keys;
   out.out_active_classes_mask = out_mask;
 
+  if (req.seed_only || p.phase == 1) {
+    last_decode_resident_keys_ = p.resident_keys;
+  }
   if (!req.seed_only) {
     active_bm_ = req.bmodel;
     active_phase_ = p.phase;

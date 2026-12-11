@@ -168,13 +168,19 @@ void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
   }
   const bool multi_expert_sizes =
       (max_expert_bytes > min_expert_bytes && min_expert_bytes < std::numeric_limits<size_t>::max());
-  auto zone_of = [&](ObjectClass kind, size_t bytes) -> uint8_t {
-    if (kind == ObjectClass::drafter_weights) return 0;
-    if (is_kv_or_state_kind(kind)) return 1;
-    if (kind == ObjectClass::expert_group) {
+  auto zone_of = [&](const ObjectRecord& rec, size_t bytes) -> uint8_t {
+    if (rec.kind == ObjectClass::drafter_weights) return 0;
+    if (is_kv_or_state_kind(rec.kind)) return 1;
+    // Place always-resident dense/head/embed weights (zone 5) and pageable expert weights (zones 6..7) in the
+    // protected high-zone slabs above prefill's [0..needed_arena_bytes) arena so dense/head (0% eviction churn) and
+    // slow pageable weights survive prefill untouched with zero reload copy.
+    const bool is_pg = (rec.host_tier == HostTier::pageable) || (rec.planned_host_pageable == 1) ||
+                       (rec.planned_host_pageable != 0 && rec.host_pageable);
+    if (rec.kind == ObjectClass::expert_group) {
+      if (is_pg) return (multi_expert_sizes && bytes > min_expert_bytes) ? 6 : 7;
       return (multi_expert_sizes && bytes > min_expert_bytes) ? 2 : 4;
     }
-    return 3;
+    return 5;
   };
 
   std::vector<SharedPoolItem> items;
@@ -184,7 +190,7 @@ void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
     const auto& rec = table_.get(sp.object);
     const bool kv = is_kv_or_state_kind(rec.kind);
     const size_t slot_bytes = kv ? std::max(sp.bytes, rec.logical_bytes) : sp.bytes;
-    items.push_back(SharedPoolItem{sp.object, slot_bytes, zone_of(rec.kind, slot_bytes)});
+    items.push_back(SharedPoolItem{sp.object, slot_bytes, zone_of(rec, slot_bytes)});
   }
 
   SharedPoolParams params;
@@ -966,11 +972,42 @@ std::vector<PagedRuntime::PoolSlot> PagedRuntime::high_zone_decode_pool_weights(
   std::vector<PoolSlot> out;
   if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;
   const size_t mapped = table_.stream_arena_mapped_bytes();
+  // Collect currently bound phase-0 pool-resident slots so we include every decode weight above
+  // prefill_arena_end_bytes_ that does not collide with any *other* active pool-resident object.
+  std::vector<PoolSlot> active_other;
+  for (size_t i = 0; i < table_.size(); ++i) {
+    const auto& rec = table_.get(int(i));
+    if (rec.is_pool_resident() && rec.resident_pool_bytes > 0) {
+      active_other.push_back(PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes});
+    }
+  }
+  const size_t arena_floor = prefill_arena_end_bytes_;
   for (const auto& [tid, slot] : decode_pool_layout_) {
     if (!is_weight_class(table_.get(tid).kind)) continue;
-    if (slot.offset >= prefill_pool_end_bytes_ && slot.offset + slot.bytes <= mapped) {
-      out.push_back(slot);
+    if (slot.offset < arena_floor || slot.offset + slot.bytes > mapped) continue;
+    bool collides = false;
+    const size_t slo = slot.offset, shi = slot.offset + slot.bytes;
+    for (const auto& a : active_other) {
+      if (a.tid == tid) continue;
+      if (slo < a.offset + a.bytes && a.offset < shi) {
+        collides = true;
+        break;
+      }
     }
+    if (!collides) out.push_back(slot);
+  }
+  std::sort(out.begin(), out.end(), [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
+  return out;
+}
+
+std::vector<PagedRuntime::PoolSlot> PagedRuntime::decode_pool_weights() const {
+  std::vector<PoolSlot> out;
+  if (!shared_phase_pool_enabled_ || !table_.stream_arena_ptr()) return out;
+  const size_t mapped = table_.stream_arena_mapped_bytes();
+  out.reserve(decode_pool_layout_.size());
+  for (const auto& [tid, slot] : decode_pool_layout_) {
+    if (!is_weight_class(table_.get(tid).kind)) continue;
+    if (slot.bytes > 0 && slot.offset + slot.bytes <= mapped) out.push_back(slot);
   }
   std::sort(out.begin(), out.end(), [](const PoolSlot& a, const PoolSlot& b) { return a.offset < b.offset; });
   return out;
@@ -1051,6 +1088,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     decode_pool_layout_.clear();
     decode_pool_end_bytes_ = 0;
     prefill_pool_end_bytes_ = 0;
+    prefill_arena_end_bytes_ = 0;
     pool_valid_va_base_ = 0;
     pool_valid_contents_.clear();
     runtime_populated_.clear();
@@ -2503,12 +2541,17 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             }
           }
 
-          // 2. Select up to kWaveBytes of VRAM-ready pinned promotes (disjoint from all remaining evict/reloc sources).
+          // 2. Select pinned promotes disjoint from all remaining evict/reloc sources. Cap to kWaveBytes only while
+          //    evicts or D2D relocations are still pending (so freed host handles recycle in small waves); once only
+          //    promotes remain, stream the entire remaining batch in one async DMA pass without per-32 MiB sync stalls.
           std::vector<PoolWavePromote> cur_promotes;
           size_t promote_bytes = 0;
           if (!wave_promote.empty()) {
+            const size_t promote_limit =
+                (wave_evict.empty() && d2d_reloc.empty() && staged_d2d.empty()) ? std::numeric_limits<size_t>::max()
+                                                                                : kWaveBytes;
             std::vector<uint8_t> taken(wave_promote.size(), 0);
-            for (size_t i = 0; i < wave_promote.size() && promote_bytes < kWaveBytes; ++i) {
+            for (size_t i = 0; i < wave_promote.size() && promote_bytes < promote_limit; ++i) {
               if (!dst_blocked_fast(wave_promote[i].new_off, wave_promote[i].bytes)) {
                 promote_bytes += wave_promote[i].bytes;
                 cur_promotes.push_back(wave_promote[i]);
@@ -2839,6 +2882,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     decode_pool_layout_ = std::move(next_decode_layout);
     decode_pool_end_bytes_ = next_decode_pool_end;
     prefill_pool_end_bytes_ = next_prefill_pool_end;
+    if (plan->phase == 0u) prefill_arena_end_bytes_ = needed_arena_bytes;
 
     const uintptr_t cur_va = uintptr_t(table_.stream_arena_ptr());
     if (cur_va != pool_valid_va_base_) {

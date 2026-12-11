@@ -293,6 +293,7 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   h = fnv1a_mix(h, k.expert_heat_version);
+  h = fnv1a_mix(h, k.prev_decode_resident_hash);
   return size_t(h);
 }
 
@@ -356,6 +357,18 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.round_width = std::max(req.work.round_width, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
   ckey.expert_heat_version = req.expert_heat ? req.expert_heat->version() : 0;
+  auto hash_key_set = [](const std::unordered_set<uint64_t>& ks) -> uint64_t {
+    uint64_t acc = ks.size() * 0x9e3779b97f4a7c15ull;
+    for (uint64_t k : ks) {
+      uint64_t z = k + 0x9e3779b97f4a7c15ull;
+      z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+      z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+      acc ^= (z ^ (z >> 31));
+    }
+    return acc;
+  };
+  ckey.prev_decode_resident_hash =
+      req.state.prev_decode_resident_keys.empty() ? 0ull : hash_key_set(req.state.prev_decode_resident_keys);
 
   if (use_cache) {
     if (auto it = home_cache_.find(ckey); it != home_cache_.end()) {
@@ -396,7 +409,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
                                                     dec_rows, alloc_ctx, use_indexed);
     dec_req.pos_begin = (active_ctx < alloc_ctx) ? std::max<int64_t>(active_ctx - dec_rows, 1)
                                                  : std::max<int64_t>(alloc_ctx - dec_rows, 0);
-    const ResourceManifest m = req.build_manifest(dec_req);
+    const auto m_ptr = std::make_shared<ResourceManifest>(req.build_manifest(dec_req));
+    const ResourceManifest& m = *m_ptr;
     if (m.objects.empty()) {
       cand.plan.error = "UnifiedPlanner::solve_steady_layout: model emitted empty resource manifest";
       return cand;
@@ -579,11 +593,50 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     const bool any_heat_signal =
         (req.expert_heat && req.expert_heat->has_any_signal()) ||
         std::any_of(layer_prior_sum.begin(), layer_prior_sum.end(), [](const auto& kv) { return kv.second > 0.0; });
+    // Physics-derived swap hysteresis: when a previous steady decode layout already holds experts in VRAM
+    // (high_zone or tail_preload), swapping an already-resident expert A for a host expert B pays PCIe H2D
+    // transfer time (o.bytes / r_swap) and only pays off when the expected decode hit-rate gain over
+    // kExpertSwapAmortizeRounds exceeds that transfer cost. Unbiased `expert_obj_share` is still used by the
+    // DP curve pricer below so predicted decode latency remains exact.
+    const HardwareSpeeds hysteresis_fallback = HardwareSpeeds::conservative_defaults();
+    const HardwareSpeeds& hsp = (req.speeds && req.speeds->valid()) ? *req.speeds : hysteresis_fallback;
+    const double h_r_h2d = std::max(hsp.pcie_h2d_bytes_per_ms, 1.0);
+    const double h_r_pg =
+        std::max(hsp.decode_copy_bytes_per_ms > 0.0 ? hsp.decode_copy_bytes_per_ms : hsp.stage_bytes_per_ms, 1.0);
+    const double h_r_cold =
+        std::max({hsp.cpu_cold_bytes_per_ms, hsp.host_read_bytes_per_ms, hsp.pcie_mapped_bytes_per_ms, h_r_h2d, 1.0});
+    constexpr double kExpertSwapAmortizeRounds = 64.0;
+    std::unordered_map<int, int> layer_topk_est;
+    for (size_t s = 0; s < m.steps.size(); ++s) {
+      const int pl = m.steps[s].physical_layer;
+      if (pl < 0 || layer_topk_est.count(pl)) continue;
+      const StepWorkEstimate w = req.estimate_step_work ? req.estimate_step_work(m, int(s), dec_rows, active_ctx)
+                                                        : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+      layer_topk_est[pl] = std::max(w.moe_top_k, 1);
+    }
+    auto expert_sort_score = [&](const ResourceObject& o) -> double {
+      double s = expert_obj_share(o);
+      if (!req.state.prev_decode_resident_keys.empty()) {
+        const uint64_t k = object_key_of(o);
+        if (req.state.prev_decode_resident_keys.count(k) != 0) {
+          const bool is_pg = req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(k) != 0;
+          const double swap_ms = double(o.bytes) / (is_pg ? h_r_pg : h_r_h2d);
+          const int visits = std::max(1, phys_visit_count[o.owner.index]);
+          const int topk = layer_topk_est.count(o.owner.index) ? layer_topk_est[o.owner.index] : 8;
+          const double cold_round_ms =
+              double(visits) * double(topk) * double(dec_rows) * (double(o.bytes) / h_r_cold);
+          if (cold_round_ms > 1e-9) {
+            s += swap_ms / (kExpertSwapAmortizeRounds * cold_round_ms);
+          }
+        }
+      }
+      return s;
+    };
     for (auto& [p, vec] : layer_expert_groups) {
       std::sort(vec.begin(), vec.end(), [&](int a, int b) {
         if (any_heat_signal) {
-          const double sa = expert_obj_share(m.objects[size_t(a)]);
-          const double sb = expert_obj_share(m.objects[size_t(b)]);
+          const double sa = expert_sort_score(m.objects[size_t(a)]);
+          const double sb = expert_sort_score(m.objects[size_t(b)]);
           if (std::fabs(sa - sb) > 1e-12 * std::max({1.0, sa, sb})) return sa > sb;
         }
         if (m.objects[size_t(a)].expert_first != m.objects[size_t(b)].expert_first)
@@ -1096,7 +1149,40 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    WalkResult wr = walk(m, wp, wopt);
+    // When host RAM and pinned budgets comfortably hold all model weights alongside decode's non-weight host state
+    // (32K-256K contexts), keep host copies for decode-resident movable weights (`keep_host_for_streaming`) instead of
+    // tearing down 10+ GiB of host backing in phase=1 only to D2H-evict them back on the next prefill. Under tight
+    // host RAM/pinned budgets (384K-1M), stay `single_copy` so resident weights release host backing for host KV.
+    WalkResult wr;
+    bool have_wr = false;
+    if (req.state.host_tiers_fixed && home_b.pinned_bytes > 0) {
+      WalkPlan wp_keep = wp;
+      wp_keep.moves_off_device_in_other_phase.assign(N, 0);
+      bool any_flipped = false;
+      for (const ResourceObject& o : m.objects) {
+        const size_t id = size_t(o.id);
+        if (!is_weight_kind(o.kind) || wp_keep.keep[id] != Keep::resident) continue;
+        if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
+        const bool is_pg = (req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0);
+        wp_keep.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+        wp_keep.moves_off_device_in_other_phase[id] = 1;
+        wp_keep.host_pageable[id] = is_pg ? 1 : 0;
+        wp_keep.host_tier[id] = is_pg ? int8_t(FLYX_RES_HOST_PAGEABLE) : int8_t(FLYX_RES_HOST_PINNED);
+        any_flipped = true;
+      }
+      if (any_flipped) {
+        WalkResult wr_keep = walk(m, wp_keep, wopt);
+        const uint64_t keep_ram = wr_keep.host_peak_bytes + wr_keep.pageable_bytes;
+        const bool pinned_ok = wr_keep.host_peak_bytes <= home_b.pinned_bytes;
+        const bool ram_ok = (home_b.ram_bytes == 0) || (keep_ram <= home_b.ram_bytes);
+        if (wr_keep.valid && pinned_ok && ram_ok) {
+          wp = std::move(wp_keep);
+          wr = std::move(wr_keep);
+          have_wr = true;
+        }
+      }
+    }
+    if (!have_wr) wr = walk(m, wp, wopt);
     if (!wr.valid) {
       cand.plan.error = wr.error ? wr.error : "UnifiedPlanner::solve_steady_layout: decode walk invalid";
       return cand;
@@ -1109,6 +1195,11 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     cand.plan.shape = {dec_rows, ManifestOrder::pass_by_pass, 0, dec_rows};
     cand.plan.walk_plan = wp;
     cand.plan.walk_result = wr;
+    cand.plan.manifest = m_ptr;
+    cand.plan.manifest_req = dec_req;
+    cand.plan.walk_arena_mask = wopt.stream_arena_kind_mask;
+    cand.plan.walk_include_lent = wopt.include_lent_in_arena;
+    cand.plan.walk_granule_bytes = wopt.held_granule_bytes;
     cand.plan.object_locations = locs;
     cand.plan.layers = summarize_layers(m, wp, locs, req.expert_heat);
     populate_key_sets(m, wp, &cand.plan);
@@ -1309,9 +1400,12 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   if (!winner.plan.ok) return winner.plan;
   if (use_cache) {
     home_cache_[ckey] = winner.plan;
-    if (ckey.prev_kv_indexed != winner.plan.kv_indexed) {
+    const uint64_t settled_res_hash =
+        winner.plan.resident_keys.empty() ? 0ull : hash_key_set(winner.plan.resident_keys);
+    if (ckey.prev_kv_indexed != winner.plan.kv_indexed || ckey.prev_decode_resident_hash != settled_res_hash) {
       HomeCacheKey settled = ckey;
       settled.prev_kv_indexed = winner.plan.kv_indexed;
+      settled.prev_decode_resident_hash = settled_res_hash;
       home_cache_[settled] = winner.plan;
     }
   }
@@ -1764,7 +1858,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // realistic wide shapes (4K..32K sub-batches) instead of 1500+ step narrow manifests; fall back to a narrower
   // floor automatically if no wide shape fits VRAM/RAM budgets.
   const int scaled_min = (rows >= 65536 && max_sub >= 8192) ? 8192
-                         : rows >= 16384                    ? 4096
+                         : rows >= 12288                    ? 4096
                          : rows >= 4096                     ? 2048
                                                             : std::max(1, req.state.min_shape_rows);
   const int min_sh = std::min(rows, std::max(scaled_min, req.state.min_shape_rows));
@@ -1808,16 +1902,22 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       return pass_rows < o.pass_rows;
     }
   };
-  std::map<ShapeKey, ResourceManifest> manifest_cache;
-  auto cached_build_manifest = [&](int m_rows, ManifestOrder m_order, int m_sub, int m_pass) -> const ResourceManifest& {
+  std::map<ShapeKey, std::pair<std::shared_ptr<ResourceManifest>, ManifestRequest>> manifest_cache;
+  auto cached_build_manifest_entry =
+      [&](int m_rows, ManifestOrder m_order, int m_sub,
+          int m_pass) -> const std::pair<std::shared_ptr<ResourceManifest>, ManifestRequest>& {
     const ShapeKey sk{m_rows, int(m_order), m_sub, m_pass};
     auto it = manifest_cache.find(sk);
     if (it != manifest_cache.end()) return it->second;
     const ManifestRequest mr =
         make_manifest_request(req, m_rows, /*is_decode=*/false, m_order, m_sub, m_pass,
                               std::max<int64_t>(req.work.max_ctx, post_ctx));
-    auto [ins, _] = manifest_cache.emplace(sk, req.build_manifest(mr));
+    auto ptr = std::make_shared<ResourceManifest>(req.build_manifest(mr));
+    auto [ins, _] = manifest_cache.emplace(sk, std::make_pair(std::move(ptr), mr));
     return ins->second;
+  };
+  auto cached_build_manifest = [&](int m_rows, ManifestOrder m_order, int m_sub, int m_pass) -> const ResourceManifest& {
+    return *cached_build_manifest_entry(m_rows, m_order, m_sub, m_pass).first;
   };
 
   bool have_geom = false;
@@ -2249,13 +2349,21 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                          solved.hand_plan.shape.sub_rows > 0 && solved.hand_plan.shape.sub_rows < win_pass_r)
                             ? solved.hand_plan.shape.sub_rows
                             : 0;
-  const ResourceManifest& win_m =
-      cached_build_manifest(solved.hand_plan.shape.rows, solved.hand_plan.shape.order, win_sub_r, win_pass_r);
+  const auto& win_entry =
+      cached_build_manifest_entry(solved.hand_plan.shape.rows, solved.hand_plan.shape.order, win_sub_r, win_pass_r);
+  const ResourceManifest& win_m = *win_entry.first;
   out.ok = true;
   out.phase = 0;
   out.shape = solved.hand_plan.shape;
   out.walk_plan = std::move(solved.walk_plan);
   out.walk_result = std::move(solved.walk_result);
+  out.manifest = win_entry.first;
+  out.manifest_req = win_entry.second;
+  out.walk_arena_mask = req.state.active_classes_mask;
+  out.walk_include_lent = req.state.include_lent_in_arena;
+  out.walk_granule_bytes = (req.state.vmm_cost && req.state.vmm_cost->granule_bytes > 0)
+                               ? req.state.vmm_cost->granule_bytes
+                               : req.state.held_granule_bytes;
   out.hand_plan = std::move(solved.hand_plan);
   out.object_locations.resize(win_m.objects.size(), ObjectLocation::streamed);
   for (size_t i = 0; i < win_m.objects.size() && i < out.walk_plan.keep.size(); ++i) {
