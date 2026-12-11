@@ -1566,6 +1566,123 @@ void test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe() {
   const StepWorkEstimate pf1 = m_nvfp4_fp8kv->estimate_step(man, 2, 4096, 0);
   const StepWorkEstimate pfh = m_nvfp4_fp8kv->estimate_step(man, 3, 4096, 0);
   CHECK(std::fabs(pf_flops - (pf0.compute_flops + pf1.compute_flops + pfh.compute_flops)) < 1.0);
+
+  // 6. active_decode_weight_bytes grows monotonically with speculative batch width R on MoE models.
+  const double b_r1 = m_nvfp4_fp8kv->active_decode_weight_bytes(1);
+  const double b_r8 = m_nvfp4_fp8kv->active_decode_weight_bytes(8);
+  CHECK(b_r1 > 0.0 && b_r8 > b_r1 * 2.0);
+}
+
+void test_p2_cold_roofline_multistrategy_and_gate4() {
+  // 1. PCIe 5.0 machine (RTX 5070 Ti): mapped 55 GB/s, CPU BW 67 GB/s, CPU compute 224 GFLOP/s.
+  //    Even with bit-exact CPU enabled, CPU compute ceiling + handoff floor loses to GPU mapped at both R=1 and R=8!
+  HardwareSpeeds pcie5{};
+  pcie5.pcie_h2d_bytes_per_ms = 54.0e6;
+  pcie5.pcie_mapped_bytes_per_ms = 55.0e6;
+  pcie5.host_read_bytes_per_ms = 55.0e6;
+  pcie5.cpu_cold_bytes_per_ms = 67.0e6;
+  pcie5.cpu_cold_flops_per_ms = 224.0e6;
+  pcie5.gpu_hbm_bytes_per_ms = 773.0e6;
+  pcie5.gpu_compute_flops_per_ms = 150.0e9;
+  pcie5.gpu_launch_overhead_ms = 0.015;
+  pcie5.gather_overhead_ms = 0.060;
+  pcie5.gather_save_per_cold_ms = 0.0;
+  pcie5.cpu_cold_bit_exact_with_gpu = true;
+
+  const ColdMoeCost r1_p5 =
+      pcie5.price_cold_moe_ms(/*rows=*/1, /*hot_gpu_ms=*/0.03, /*B=*/2.7e6, /*F=*/9.44e6, /*exp_cold=*/1.0,
+                              /*handoff=*/8192, /*allow_cpu=*/true);
+  CHECK(r1_p5.best == ColdStrategy::gpu_mapped);
+  CHECK(r1_p5.gpu_mapped_ms < r1_p5.cpu_overlap_ms);
+  CHECK(r1_p5.gpu_mapped_ms < r1_p5.gpu_gather_ms);
+
+  const ColdMoeCost r8_p5 =
+      pcie5.price_cold_moe_ms(/*rows=*/8, /*hot_gpu_ms=*/0.12, /*B=*/16.2e6, /*F=*/94.4e6, /*exp_cold=*/6.0,
+                              /*handoff=*/65536, /*allow_cpu=*/true);
+  CHECK(r8_p5.best == ColdStrategy::gpu_mapped);
+  CHECK(r8_p5.cpu_overlap_ms > 0.44);  // 94.4 MFLOP / 224 GFLOP/s = 0.421 ms + wake floor > 0.44 ms!
+  CHECK(r8_p5.gpu_mapped_ms < r8_p5.cpu_overlap_ms);
+
+  // 2. PCIe 3.0 slow link (11 GB/s mapped) + DDR5 CPU (50 GB/s, 224 GFLOP/s): CPU beats GPU at BOTH R=1 and R=8!
+  HardwareSpeeds pcie3 = pcie5;
+  pcie3.pcie_h2d_bytes_per_ms = 12.0e6;
+  pcie3.pcie_mapped_bytes_per_ms = 11.0e6;
+  pcie3.host_read_bytes_per_ms = 11.0e6;
+  pcie3.cpu_cold_bytes_per_ms = 50.0e6;
+  pcie3.gather_overhead_ms = 0.0;
+  pcie3.ddr_contention_curve = {{0, 11.0e6, 0.0}, {8, 9.0e6, 44.0e6}};
+
+  const ColdMoeCost r1_p3 =
+      pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
+  CHECK(r1_p3.best == ColdStrategy::cpu_overlap || r1_p3.best == ColdStrategy::hybrid_split);
+  CHECK(r1_p3.cpu_overlap_ms < r1_p3.gpu_mapped_ms * 0.5);
+  CHECK(std::isfinite(r1_p3.hybrid_split_ms) && r1_p3.hybrid_cpu_share > 0.0 && r1_p3.hybrid_cpu_share < 1.0);
+
+  const ColdMoeCost r8_p3 =
+      pcie3.price_cold_moe_ms(8, 0.12, 16.2e6, 94.4e6, 6.0, 65536, /*allow_cpu=*/true);
+  CHECK(r8_p3.best == ColdStrategy::cpu_overlap || r8_p3.best == ColdStrategy::hybrid_split);
+  CHECK(r8_p3.best_ms < r8_p3.gpu_mapped_ms);
+
+  // 3. Gate 4 guard: when cpu_cold_bit_exact_with_gpu == false (e.g., NVFP4 q8), auto mode NEVER picks CPU even on
+  //    PCIe 3.0, while explicit force_cpu_compute == true still honors user opt-in.
+  pcie3.cpu_cold_bit_exact_with_gpu = false;
+  const ColdMoeCost g4_auto = pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true);
+  CHECK(g4_auto.best == ColdStrategy::gpu_mapped);
+  CHECK(!std::isfinite(g4_auto.cpu_overlap_ms));
+  const ColdMoeCost g4_force =
+      pcie3.price_cold_moe_ms(1, 0.03, 5.4e6, 18.88e6, 2.0, 8192, /*allow_cpu=*/true, /*force_cpu=*/true);
+  CHECK(g4_force.best == ColdStrategy::cpu_overlap);
+  CHECK(std::isfinite(g4_force.cpu_overlap_ms));
+
+  // 4. Side-stream Gather break-even crossover: small c=1 prefers mapped; large c=8 prefers gather!
+  HardwareSpeeds gather_sp = pcie5;
+  gather_sp.pcie_mapped_bytes_per_ms = 32.0e6;
+  gather_sp.pcie_h2d_bytes_per_ms = 54.0e6;
+  gather_sp.gather_overhead_ms = 0.090;
+  gather_sp.gather_save_per_cold_ms = 0.015;
+  const ColdMoeCost g_c1 = gather_sp.price_cold_moe_ms(1, 0.02, 2.7e6, 9.44e6, 1.0, 0, /*allow_cpu=*/false);
+  const ColdMoeCost g_c8 = gather_sp.price_cold_moe_ms(8, 0.10, 21.6e6, 75.5e6, 8.0, 0, /*allow_cpu=*/false);
+  CHECK(g_c1.best == ColdStrategy::gpu_mapped);
+  CHECK(g_c8.best == ColdStrategy::gpu_gather);
+}
+
+void test_p2_unified_transition_and_huber_telemetry() {
+  // 1. Unified full-duplex TransitionBytes pricer: pinned + pageable + KV reload || D2H + VMM.
+  HardwareSpeeds sp{};
+  sp.pcie_h2d_bytes_per_ms = 50.0e6;
+  sp.pcie_d2h_bytes_per_ms = 40.0e6;
+  sp.decode_copy_bytes_per_ms = 20.0e6;
+  sp.gpu_hbm_bytes_per_ms = 750.0e6;
+  sp.gpu_compute_flops_per_ms = 120.0e9;
+  VmmCostModel vmm{};
+  vmm.granule_bytes = 2ull << 20;
+  vmm.map_ms_per_granule = 0.2;
+  vmm.unmap_ms_per_granule = 0.3;
+  vmm.access_ms_per_granule = 0.5;
+  sp.vmm = vmm;
+
+  TransitionBytes tr{};
+  tr.h2d_pinned_bytes = 50ull * 1000000ull;    // 1.0 ms @ 50 MB/ms
+  tr.h2d_pageable_bytes = 40ull * 1000000ull;  // 2.0 ms @ min(20, 50) MB/ms
+  tr.kv_reload_bytes = 25ull * 1000000ull;     // 0.5 ms @ 50 MB/ms -> total H2D side = 3.5 ms
+  tr.d2h_bytes = 200ull * 1000000ull;          // 5.0 ms @ 40 MB/ms -> dominates full-duplex seesaw!
+  tr.vmm_granules = 4;                         // 4.0 ms VMM
+  const TransitionTiming tt = sp.price_transition_components(tr);
+  CHECK(std::fabs(tt.decode_copy_back_ms - 3.0) < 1e-6);
+  CHECK(std::fabs(tt.kv_reload_ms - 0.5) < 1e-6);
+  CHECK(std::fabs(tt.d2h_ms - 5.0) < 1e-6);
+  CHECK(std::fabs(tt.vmm_ms - 4.0) < 1e-6);
+  CHECK(std::fabs(tt.total_ms - 9.0) < 1e-6);  // max(3.5, 5.0) + 4.0 = 9.0 ms!
+
+  // 2. Huber-bounded ingest: resists a single 10x OS stall outlier while tracking real steady shifts.
+  const double h2d_before = sp.pcie_h2d_bytes_per_ms;
+  ExecutionMetrics spike{};
+  spike.h2d_bytes = 100ull << 20;
+  spike.h2d_ms = 20.0;  // ~5.24 MB/ms = 10x drop outlier!
+  CHECK(sp.ingest(spike));
+  // With kHuberDelta = 0.65 and alpha = 0.20, max single-sample log shift = 0.13 -> ratio >= exp(-0.13) = 0.878!
+  CHECK(sp.pcie_h2d_bytes_per_ms > h2d_before * 0.85);
+  CHECK(sp.pcie_h2d_bytes_per_ms < h2d_before);
 }
 
 }  // namespace
@@ -1584,6 +1701,8 @@ int main() {
   test_m3_single_copy_3tier_decode_and_1m_hybrid_kv();
   test_p1_hardware_metric_registry_and_single_probe_audit();
   test_p1_exact_step_work_model_bf16_nvfp4_gqa_and_moe();
+  test_p2_cold_roofline_multistrategy_and_gate4();
+  test_p2_unified_transition_and_huber_telemetry();
   if (g_fails > 0) {
     std::fprintf(stderr, "unified_execution_loop_test: FAILED (%d/%d checks)\n", g_fails, g_checks);
     return 1;

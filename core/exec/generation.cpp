@@ -2185,10 +2185,25 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
   m.rows = eff_rows;
   m.ctx_pos = pos_begin;
   m.is_decode_round = false;
-  m.compute_ms = elapsed_ms;
 
-  // Feed total_flops whenever the pass is genuinely compute-bound (either zero pageable streaming OR wall time clearly
-  // exceeds the pipelined H2D / CPU-staging I/O floor), so models with pageable weights still calibrate live TFLOP/s.
+  // Query separated CUDA event telemetry from the completed paged pass (ABI 111, P4) so H2D, D2H, CPU staging,
+  // and pure GPU compute_ms feed HardwareSpeeds::ingest() without cross-contaminating compute with PCIe/stage stalls.
+  flyx_pass_telemetry pt{};
+  const bool have_pt = e_->api() && e_->api()->last_pass_telemetry && e_->bmodel() &&
+                       e_->api()->last_pass_telemetry(e_->bmodel(), &pt) == 0 && pt.valid != 0;
+  if (have_pt) {
+    m.step_count = pt.steps_executed;
+    m.h2d_bytes = pt.h2d_bytes;
+    m.h2d_ms = pt.h2d_ms;
+    m.d2h_bytes = pt.d2h_bytes;
+    m.d2h_ms = pt.d2h_ms;
+    m.stage_bytes = pt.stage_bytes;
+    m.stage_ms = pt.stage_ms;
+  }
+
+  const bool pure_gpu_timed = have_pt && pt.compute_ms > 0.1;
+  m.compute_ms = pure_gpu_timed ? pt.compute_ms : elapsed_ms;
+
   const auto& hw = e_->hardware_speeds();
   const double h2d_floor_ms =
       (hw.pcie_h2d_bytes_per_ms > 0.0) ? (double(wr.h2d_total) / hw.pcie_h2d_bytes_per_ms) : 0.0;
@@ -2197,7 +2212,9 @@ void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, dou
           ? wr.stage_ms_total
           : ((hw.stage_bytes_per_ms > 0.0) ? (double(wr.pageable_bytes) / hw.stage_bytes_per_ms) : 0.0);
   const double io_floor_ms = std::max(h2d_floor_ms, stage_floor_ms);
-  const bool compute_bound = (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
+  // With separated GPU stream events, pt.compute_ms is already free of PCIe/stage waits; fallback to wall-time
+  // compute-bound guard when backend did not supply event telemetry.
+  const bool compute_bound = pure_gpu_timed || (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
   if (compute_bound) {
     if (const auto* sw = e_->step_work_model()) {
       m.total_flops = sw->prefill_pass_flops(rows, pos_begin);
@@ -2232,50 +2249,12 @@ void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, doub
     all_gpu_resident = false;
   }
   if (all_gpu_resident) {
-    const flyx_model_desc& d = e_->model().desc();
-    std::vector<int> block_visits(size_t(std::max(d.n_blocks, 0)), 0);
-    const auto prog = e_->model().prefill_program();
-    if (!prog.empty()) {
-      for (const flyx_node& n : prog) {
-        if (n.kind == FLYX_NODE_RUN && n.block >= 0 && n.block < d.n_blocks) {
-          ++block_visits[size_t(n.block)];
-        }
-      }
+    if (const auto* sw = e_->step_work_model()) {
+      m.total_weight_bytes = sw->active_decode_weight_bytes(rows);
     } else {
-      std::fill(block_visits.begin(), block_visits.end(), 1);
+      const auto tmp = plan::ExactStepWorkModel::from_model(e_->model(), e_->options().kv == FLYX_KV_FP8);
+      m.total_weight_bytes = tmp ? tmp->active_decode_weight_bytes(rows) : 0.0;
     }
-    double dec_bytes = 0.0;
-    auto wb = [&](int w) -> double {
-      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0.0;
-      double b = double(d.weights[w].t->nbytes);
-      if (d.weights[w].scale) b += double(d.weights[w].scale->nbytes);
-      if (d.weights[w].scale2) b += double(d.weights[w].scale2->nbytes);
-      return b;
-    };
-    for (int32_t i = 0; i < d.n_blocks; ++i) {
-      const int visits = block_visits[size_t(i)];
-      if (visits <= 0) continue;
-      const flyx_block& blk = d.blocks[i];
-      double blk_b = 0.0;
-      if (blk.kind == FLYX_BLOCK_ATTN) {
-        blk_b = wb(blk.attn.q) + wb(blk.attn.k) + wb(blk.attn.v) + wb(blk.attn.o);
-      } else if (blk.kind == FLYX_BLOCK_REL_ATTN) {
-        blk_b = wb(blk.rel_attn.q) + wb(blk.rel_attn.k) + wb(blk.rel_attn.v) + wb(blk.rel_attn.o) + wb(blk.rel_attn.rel);
-      } else if (blk.kind == FLYX_BLOCK_GDN) {
-        blk_b = wb(blk.gdn.qkv) + wb(blk.gdn.z) + wb(blk.gdn.out);
-      } else if (blk.kind == FLYX_BLOCK_MLP) {
-        blk_b = wb(blk.mlp.gate) + wb(blk.mlp.up) + wb(blk.mlp.down);
-      } else if (blk.kind == FLYX_BLOCK_MOE && blk.moe.n_experts > 0) {
-        const double share =
-            double(std::min(blk.moe.n_experts, rows * std::max(blk.moe.top_k, 1))) / double(blk.moe.n_experts);
-        blk_b = (wb(blk.moe.gate_up) + wb(blk.moe.gate) + wb(blk.moe.up) + wb(blk.moe.down)) * share +
-                wb(blk.moe.router);
-      } else if (blk.kind == FLYX_BLOCK_HEAD) {
-        blk_b = wb(blk.head.w);
-      }
-      dec_bytes += blk_b * double(visits);
-    }
-    m.total_weight_bytes = dec_bytes;
   }
   unified_loop_.observe_step(m);
 }

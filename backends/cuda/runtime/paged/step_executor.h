@@ -158,7 +158,11 @@ class StepExecutor {
   int pull_ahead() const { return pull_ahead_; }
 
   const StepExecStats& stats() const { return stats_; }
-  void reset_stats() { stats_.reset(); }
+  const StepExecStats& last_pass_stats() const { return last_pass_stats_; }
+  void reset_stats() {
+    stats_.reset();
+    last_pass_stats_.reset();
+  }
   size_t stage_ring_bytes() const { return stage_buf_bytes_; }
   bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
   uint8_t* borrow_stage_buf_if_idle(size_t* out_bytes) const {
@@ -418,6 +422,8 @@ class StepExecutor {
   std::vector<StageTimingRec> trace_stage_recs_;
 
   StepExecStats stats_;
+  StepExecStats pass_start_stats_;
+  StepExecStats last_pass_stats_;
 };
 
 // Simulates the contiguous pinned staging ring FIFO and cursor wrap across `lists` to compute the minimum ring

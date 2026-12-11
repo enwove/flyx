@@ -1631,6 +1631,7 @@ void StepExecutor::start_pass(const StepLists& lists, cudaStream_t compute_strea
   lists_ = &lists;
   compute_stream_ = compute_stream;
   time_events_ = time_events;
+  pass_start_stats_ = stats_;
   commit_all_pull_clears();  // settle any between-pass direct pull clears before resetting slot state
   std::fill(pull_pending_.begin(), pull_pending_.end(), uint8_t(0));
   std::fill(wb_pending_.begin(), wb_pending_.end(), uint8_t(0));
@@ -2399,6 +2400,18 @@ void StepExecutor::finish_pass() {
     stats_.h2d_ms += sum_spans(timed_h2d_);
     stats_.d2h_ms += sum_spans(timed_d2h_);
     stats_.compute_ms += sum_spans(timed_comp_);
+  }
+  {
+    StepExecStats delta{};
+    delta.h2d_bytes = stats_.h2d_bytes - pass_start_stats_.h2d_bytes;
+    delta.d2h_bytes = stats_.d2h_bytes - pass_start_stats_.d2h_bytes;
+    delta.stage_bytes = stats_.stage_bytes - pass_start_stats_.stage_bytes;
+    delta.h2d_ms = std::max(0.0, stats_.h2d_ms - pass_start_stats_.h2d_ms);
+    delta.d2h_ms = std::max(0.0, stats_.d2h_ms - pass_start_stats_.d2h_ms);
+    delta.stage_ms = std::max(0.0, stats_.stage_ms - pass_start_stats_.stage_ms);
+    delta.compute_ms = std::max(0.0, stats_.compute_ms - pass_start_stats_.compute_ms);
+    delta.steps_executed = stats_.steps_executed - pass_start_stats_.steps_executed;
+    last_pass_stats_ = delta;
   }
   if (trace_enabled_) {
     write_step_trace();

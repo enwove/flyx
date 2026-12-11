@@ -38,6 +38,7 @@ struct StepWorkEstimate {
   double act_bytes = 0.0;           // activation / norm / residual bandwidth bytes
   double attn_flops = 0.0;          // attention-specific FLOPs (subset of compute_flops, optional)
   double cold_weight_bytes = 0.0;   // host_compute CPU cold expert weight bytes read (optional)
+  double cold_flops = 0.0;          // host_compute CPU cold expert FLOPs (rows * cold_routes * 6*H*I)
   double row_handoff_bytes = 0.0;   // GPU<->CPU activation handoff bytes when cold_weight_bytes > 0
   int launch_count = 1;             // approximate kernel launches inside the step
   // Exact MoE per-step geometry (0 when non-MoE) so cold-expert roofline splits hot/cold FLOPs & handoff cleanly.
@@ -46,6 +47,41 @@ struct StepWorkEstimate {
   int moe_hidden = 0;
   int moe_top_k = 0;
   int moe_n_experts = 0;
+};
+
+// Cold-expert execution strategies compared by the multi-row cold roofline (P5/P6).
+enum class ColdStrategy : uint8_t {
+  gpu_mapped = 0,   // B1: GPU zero-copy kernel reads cold weights directly over PCIe mapped host pages
+  gpu_gather = 1,   // B2: Side-stream H2D gather into scratch buffer + resident-speed GPU GEMM
+  cpu_overlap = 2,  // A: CPU runs cold experts post-router overlapped with GPU hot MoE
+  hybrid_split = 3, // C: M4 concurrent CPU+GPU split priced against measured DDR contention curve
+};
+
+struct ColdMoeCost {
+  ColdStrategy best = ColdStrategy::gpu_mapped;
+  double best_ms = 0.0;
+  double gpu_mapped_ms = 0.0;
+  double gpu_gather_ms = 0.0;
+  double cpu_overlap_ms = 0.0;
+  double hybrid_split_ms = 0.0;
+  double hybrid_cpu_share = 0.0;
+};
+
+// Single authoritative phase-transition byte summary (P9): shared by UnifiedPlanner, Eq 3 ranker & ResidencySolver.
+struct TransitionBytes {
+  uint64_t h2d_pinned_bytes = 0;    // weights (incl. drafter_weights) promoted from pinned RAM
+  uint64_t h2d_pageable_bytes = 0;  // weights promoted from pageable RAM (CPU MT copy + H2D)
+  uint64_t kv_reload_bytes = 0;     // KV / recurrent state reloaded to GPU
+  uint64_t d2h_bytes = 0;           // single-copy weights/KV evicted back to host RAM
+  uint64_t vmm_granules = 0;        // VMM map + unmap + access granules touched by transition
+};
+
+struct TransitionTiming {
+  double decode_copy_back_ms = 0.0;  // h2d_pinned + h2d_pageable reload time
+  double kv_reload_ms = 0.0;         // kv_reload_bytes / r_h2d
+  double d2h_ms = 0.0;               // d2h_bytes / r_d2h
+  double vmm_ms = 0.0;               // vmm_granules * (map + unmap + access)
+  double total_ms = 0.0;             // max(decode_copy_back_ms + kv_reload_ms, d2h_ms) + vmm_ms
 };
 
 // Plain-data execution telemetry emitted asynchronously by the executor after a pass or sampled decode round.
@@ -127,8 +163,18 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   // Price in-place PCIe host_read latency for `read_in_place_bytes`.
   double price_host_read_ms(uint64_t read_in_place_bytes) const;
 
-  // Price parallel GPU + CPU host_compute split for a step with cold experts on CPU.
-  double price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes) const;
+  // Price parallel GPU + CPU host_compute split for a step with cold experts on CPU (BW + FLOP ceiling + handoff).
+  double price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes, double cold_flops = 0.0) const;
+
+  // Multi-strategy cold-expert roofline comparing B1 (GPU mapped), B2 (GPU gather), A (CPU overlap), and
+  // C (M4 DDR-contention hybrid split) for a layer visit at batch width `rows`.
+  ColdMoeCost price_cold_moe_ms(int rows, double hot_gpu_ms, double cold_distinct_bytes, double cold_flops,
+                                double expected_cold_experts, uint64_t row_handoff_bytes, bool allow_cpu_compute,
+                                bool force_cpu_compute = false) const;
+
+  // Single authoritative full-duplex transition pricer (H2D pinned/pageable + KV reload || D2H + VMM granules).
+  TransitionTiming price_transition_components(const TransitionBytes& tr) const;
+  double price_transition_ms(const TransitionBytes& tr) const;
 
   // Online EWMA refinement from observed execution metrics (safe bounds, monotonic version bump).
   bool ingest(const ExecutionMetrics& m);

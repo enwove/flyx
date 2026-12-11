@@ -2512,7 +2512,7 @@ int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
   if (!m || !out) return -1;
   *out = {};
   if (!m->paged) return 0;
-  const auto& st = m->paged->executor().stats();
+  const auto& st = m->paged->executor().last_pass_stats();
   out->valid = (st.steps_executed > 0) ? 1 : 0;
   out->steps_executed = int32_t(st.steps_executed);
   out->h2d_bytes = st.h2d_bytes;

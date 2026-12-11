@@ -172,12 +172,41 @@ ManifestRequest make_manifest_request(const PlanRequest& req, int rows, bool is_
 }
 
 double estimate_transition_ms(const std::vector<LayerResidency2D>& from, const std::vector<LayerResidency2D>& to,
-                              const ResourceManifest& m, const HardwareSpeeds& speeds) {
+                              const ResourceManifest& m, const HardwareSpeeds& speeds,
+                              const std::unordered_set<uint64_t>* from_resident_keys = nullptr,
+                              const std::unordered_set<uint64_t>* to_resident_keys = nullptr,
+                              const std::unordered_set<uint64_t>* pageable_keys = nullptr) {
+  TransitionBytes tr{};
+  const uint64_t gran = (speeds.vmm && speeds.vmm->granule_bytes > 0) ? speeds.vmm->granule_bytes : (2ull << 20);
+  auto ceil_g = [&](uint64_t b) -> uint64_t { return (b > 0 && gran > 0) ? ((b + gran - 1) / gran) : 0; };
+
+  // Prefer exact object-key residency diff when both key sets are available (covers drafter_weights, kv_exact,
+  // recurrent_state, dense, experts, embed, and head uniformly through the single authoritative TransitionBytes pricer).
+  if (from_resident_keys && to_resident_keys && !from_resident_keys->empty()) {
+    for (const auto& o : m.objects) {
+      if (o.bytes == 0) continue;
+      if (!is_weight_kind(o.kind) && o.kind != ObjectKind::kv_exact && o.kind != ObjectKind::recurrent_state) continue;
+      const uint64_t k = object_key_of(o);
+      const bool was_res = from_resident_keys->count(k) != 0;
+      const bool now_res = to_resident_keys->count(k) != 0;
+      if (!was_res && now_res) {
+        if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
+          tr.kv_reload_bytes += o.bytes;
+        } else if (pageable_keys && pageable_keys->count(k) != 0) {
+          tr.h2d_pageable_bytes += o.bytes;
+        } else {
+          tr.h2d_pinned_bytes += o.bytes;
+        }
+        tr.vmm_granules += ceil_g(o.bytes);
+      } else if (was_res && !now_res) {
+        tr.d2h_bytes += o.bytes;
+        tr.vmm_granules += ceil_g(o.bytes);
+      }
+    }
+    return speeds.price_transition_ms(tr);
+  }
+
   if (from.empty() || from.size() != to.size()) return 0.0;
-  uint64_t h2d_bytes = 0;
-  uint64_t d2h_bytes = 0;
-  // Count weight bytes promoted off->on GPU (H2D) and single-copy weights demoted on->off GPU (D2H) for full-duplex
-  // Eq 3 seesaw transition pricing: t_move = max(h2d_bytes / r_h2d, d2h_bytes / r_d2h).
   std::map<int, uint64_t> layer_dense_bytes;
   std::map<int, uint64_t> layer_expert_bytes;
   std::map<int, int> layer_total_experts;
@@ -192,35 +221,31 @@ double estimate_transition_ms(const std::vector<LayerResidency2D>& from, const s
       layer_total_experts[o.owner.index] += (o.expert_count > 0 ? int(o.expert_count) : 1);
     }
   }
-  if (!from.front().dense_on_device && to.front().dense_on_device) h2d_bytes += embed_bytes;
-  else if (from.front().dense_on_device && !to.front().dense_on_device) d2h_bytes += embed_bytes;
-  if (!from.back().dense_on_device && to.back().dense_on_device) h2d_bytes += head_bytes;
-  else if (from.back().dense_on_device && !to.back().dense_on_device) d2h_bytes += head_bytes;
+  if (!from.front().dense_on_device && to.front().dense_on_device) tr.h2d_pinned_bytes += embed_bytes;
+  else if (from.front().dense_on_device && !to.front().dense_on_device) tr.d2h_bytes += embed_bytes;
+  if (!from.back().dense_on_device && to.back().dense_on_device) tr.h2d_pinned_bytes += head_bytes;
+  else if (from.back().dense_on_device && !to.back().dense_on_device) tr.d2h_bytes += head_bytes;
   std::set<int> counted_phys;
   for (const auto& st : m.steps) {
     if (st.kind != interfaces::StepKind::layer || st.visit < 0 || st.physical_layer < 0) continue;
     const size_t vi = size_t(st.visit) + 1;
     if (vi >= from.size() || !counted_phys.insert(st.physical_layer).second) continue;
-    if (!from[vi].dense_on_device && to[vi].dense_on_device) h2d_bytes += layer_dense_bytes[st.physical_layer];
-    else if (from[vi].dense_on_device && !to[vi].dense_on_device) d2h_bytes += layer_dense_bytes[st.physical_layer];
+    if (!from[vi].dense_on_device && to[vi].dense_on_device) tr.h2d_pinned_bytes += layer_dense_bytes[st.physical_layer];
+    else if (from[vi].dense_on_device && !to[vi].dense_on_device) tr.d2h_bytes += layer_dense_bytes[st.physical_layer];
     if (layer_total_experts[st.physical_layer] > 0) {
       if (to[vi].resident_experts > from[vi].resident_experts) {
         const int delta_e = to[vi].resident_experts - from[vi].resident_experts;
-        h2d_bytes += (layer_expert_bytes[st.physical_layer] * uint64_t(delta_e)) /
-                     uint64_t(layer_total_experts[st.physical_layer]);
+        tr.h2d_pinned_bytes += (layer_expert_bytes[st.physical_layer] * uint64_t(delta_e)) /
+                               uint64_t(layer_total_experts[st.physical_layer]);
       } else if (from[vi].resident_experts > to[vi].resident_experts) {
         const int delta_e = from[vi].resident_experts - to[vi].resident_experts;
-        d2h_bytes += (layer_expert_bytes[st.physical_layer] * uint64_t(delta_e)) /
-                     uint64_t(layer_total_experts[st.physical_layer]);
+        tr.d2h_bytes += (layer_expert_bytes[st.physical_layer] * uint64_t(delta_e)) /
+                        uint64_t(layer_total_experts[st.physical_layer]);
       }
     }
   }
-  const double r_h2d = speeds.pcie_h2d_bytes_per_ms > 0.0 ? speeds.pcie_h2d_bytes_per_ms : 0.0;
-  const double r_d2h = speeds.pcie_d2h_bytes_per_ms > 0.0 ? speeds.pcie_d2h_bytes_per_ms : r_h2d;
-  if (!(r_h2d > 0.0)) return 0.0;
-  const double t_h2d = double(h2d_bytes) / r_h2d;
-  const double t_d2h = r_d2h > 0.0 ? (double(d2h_bytes) / r_d2h) : 0.0;
-  return std::max(t_h2d, t_d2h);
+  tr.vmm_granules = ceil_g(tr.h2d_pinned_bytes + tr.d2h_bytes);
+  return speeds.price_transition_ms(tr);
 }
 
 }  // namespace
@@ -742,13 +767,11 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Decide cold expert execution target per physical layer from hardware bandwidth & post-router MoE overlap physics.
-    // CPU cold experts cannot launch until after Attention + Router select top-k experts, so they overlap only with
-    // hot GPU MoE experts (never with pre-router Attention/KV). To preserve Gate 4 determinism across plain and
-    // speculative decode (and across context lengths), auto-select host_compute only when CPU cold-expert bandwidth
-    // strictly beats PCIe host_read (e.g., PCIe 3.0/4.0 where DDR5 outpaces PCIe) AND wins at single-row cost
-    // (independent of speculation width dec_rows). When GPU host_read is already faster (PCIe 5.0+), keep cold
-    // experts on gpu_host_read unless force_host_compute is explicitly requested.
+    // Decide cold expert execution target per physical layer using the multi-strategy cold-expert roofline (P5/P6):
+    // compares GPU zero-copy mapped read (B1), GPU side-stream Gather (B2), post-router CPU overlap (A, bounded by
+    // BOTH CPU DRAM bandwidth and CPU SIMD FLOP ceiling + mailbox handoff/wake floor), and M4 hybrid DDR-contention
+    // split (C). Gate 4 invariance: auto selection requires speeds->cpu_cold_bit_exact_with_gpu AND winning at R=1
+    // without regressing at dec_rows, never comparing raw DMA against solo R=1 CPU throughput.
     std::unordered_map<int, bool> layer_use_cpu_cold;
     if (req.work.force_host_compute) {
       for (const ResourceObject& o : m.objects) {
@@ -757,41 +780,97 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         }
       }
     } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bit_exact_with_gpu &&
-               req.speeds->cpu_cold_bytes_per_ms > 0.0 &&
-               req.speeds->cpu_cold_bytes_per_ms > std::max(req.speeds->host_read_bytes_per_ms, 1.0)) {
-      std::unordered_map<int, double> layer_pcie_ms;
-      std::unordered_map<int, double> layer_cpu_ms;
+               req.speeds->cpu_cold_bytes_per_ms > 0.0) {
+      std::unordered_map<int, double> layer_gpu_r1_ms;
+      std::unordered_map<int, double> layer_cpu_r1_ms;
+      std::unordered_map<int, double> layer_gpu_rn_ms;
+      std::unordered_map<int, double> layer_cpu_rn_ms;
       const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
+      const double gemm_r1 = std::max(req.speeds->effective_flops_per_ms(1), 1.0);
+      const double gemm_rn = std::max(req.speeds->effective_flops_per_ms(dec_rows), 1.0);
       for (size_t s = 0; s < m.steps.size(); ++s) {
         int exp_layer = -1;
         uint64_t cold_exp_bytes = 0;
         uint64_t hot_exp_bytes = 0;
+        double cold_share_sum = 0.0;
+        double hot_share_sum = 0.0;
+        int cold_exp_count = 0;
+        int hot_exp_count = 0;
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
           const ResourceObject& o = m.objects[size_t(u.object)];
           if (o.kind != ObjectKind::expert_group) continue;
-          const uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          const int ec = std::max<int>(int(o.expert_count), 1);
+          const double sh = (o.owner.kind == OwnerKind::layer && layer_total_experts[o.owner.index] > 0)
+                                ? (any_heat_signal ? expert_obj_share(o)
+                                                   : (double(ec) / double(layer_total_experts[o.owner.index])))
+                                : 0.0;
           if (wp.keep[size_t(u.object)] == Keep::host_read) {
             exp_layer = o.owner.index;
             cold_exp_bytes += b;
+            cold_share_sum += sh;
+            cold_exp_count += ec;
           } else if (wp.keep[size_t(u.object)] == Keep::resident) {
             hot_exp_bytes += b;
+            hot_share_sum += sh;
+            hot_exp_count += ec;
           }
         }
         if (exp_layer < 0 || cold_exp_bytes == 0) continue;
-        // Price single-row overlap so speculation width (dec_rows > 1) never flips cold-expert compute targets.
+        const StepWorkEstimate w1 = req.estimate_step_work ? req.estimate_step_work(m, int(s), 1, active_ctx)
+                                                           : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        const double tot_share = std::max(cold_share_sum + hot_share_sum, 1e-9);
+        const double cold_frac = std::clamp(cold_share_sum / tot_share, 0.0, 1.0);
+        const double hot_frac = 1.0 - cold_frac;
         const double scale_1row = 1.0 / double(std::max(dec_rows, 1));
-        const uint64_t cold_1 = uint64_t(std::max(1.0, double(cold_exp_bytes) * scale_1row));
-        const uint64_t hot_1 = uint64_t(double(hot_exp_bytes) * scale_1row);
-        const double t_hot_moe_ms = double(hot_1) / hbm_rate;
-        const double cost_pcie = t_hot_moe_ms + req.speeds->price_host_read_ms(cold_1);
-        const double cost_cpu =
-            std::max(t_hot_moe_ms, req.speeds->price_host_compute_ms(cold_1, 4096ull));
-        layer_pcie_ms[exp_layer] += cost_pcie;
-        layer_cpu_ms[exp_layer] += cost_cpu;
+        const double cold_b_1 = std::max(1.0, double(cold_exp_bytes) * scale_1row);
+        const double hot_b_1 = double(hot_exp_bytes) * scale_1row;
+        const double one_exp_b =
+            w1.moe_expert_bytes_one > 0.0
+                ? w1.moe_expert_bytes_one
+                : (cold_exp_count > 0 ? double(cold_exp_bytes) / double(cold_exp_count) : cold_b_1);
+        const double top_k = double(std::max(w1.moe_top_k, 1));
+        const double cold_routes_1 = cold_frac * top_k;
+        const double hot_routes_1 = hot_frac * top_k;
+        const double cold_flops_1 = cold_routes_1 * w1.moe_flops_per_route;
+        const double hot_flops_1 = hot_routes_1 * w1.moe_flops_per_route;
+        const double hot_gpu_1 = std::max(hot_b_1 / hbm_rate, hot_flops_1 / gemm_r1);
+        const uint64_t handoff_1 =
+            (w1.moe_hidden > 0) ? uint64_t(std::llround(2.0 * std::min(1.0, cold_routes_1) * double(w1.moe_hidden) * 2.0))
+                                : 4096ull;
+        const double exp_cold_1 = (one_exp_b > 0.0) ? (cold_b_1 / one_exp_b) : cold_routes_1;
+        const ColdMoeCost c1 = req.speeds->price_cold_moe_ms(
+            1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/true);
+        const double best_gpu_1 = std::min(c1.gpu_mapped_ms, c1.gpu_gather_ms);
+        const double best_cpu_1 = std::min(c1.cpu_overlap_ms, c1.hybrid_split_ms);
+        layer_gpu_r1_ms[exp_layer] += best_gpu_1;
+        layer_cpu_r1_ms[exp_layer] += best_cpu_1;
+
+        if (dec_rows > 1) {
+          const double cold_routes_n = double(dec_rows) * cold_frac * top_k;
+          const double hot_routes_n = double(dec_rows) * hot_frac * top_k;
+          const double cold_flops_n = cold_routes_n * w1.moe_flops_per_route;
+          const double hot_flops_n = hot_routes_n * w1.moe_flops_per_route;
+          const double hot_gpu_n = std::max(double(hot_exp_bytes) / hbm_rate, hot_flops_n / gemm_rn);
+          const uint64_t handoff_n =
+              (w1.moe_hidden > 0)
+                  ? uint64_t(std::llround(2.0 * std::min(double(dec_rows), cold_routes_n) * double(w1.moe_hidden) * 2.0))
+                  : uint64_t(dec_rows) * 4096ull;
+          const double exp_cold_n = (one_exp_b > 0.0) ? (double(cold_exp_bytes) / one_exp_b) : cold_routes_n;
+          const ColdMoeCost cn = req.speeds->price_cold_moe_ms(
+              dec_rows, hot_gpu_n, double(cold_exp_bytes), cold_flops_n, exp_cold_n, handoff_n,
+              /*allow_cpu_compute=*/true);
+          layer_gpu_rn_ms[exp_layer] += std::min(cn.gpu_mapped_ms, cn.gpu_gather_ms);
+          layer_cpu_rn_ms[exp_layer] += std::min(cn.cpu_overlap_ms, cn.hybrid_split_ms);
+        }
       }
-      for (const auto& [p, pcie_ms] : layer_pcie_ms) {
-        layer_use_cpu_cold[p] = (layer_cpu_ms[p] < pcie_ms);
+      for (const auto& [p, gpu1] : layer_gpu_r1_ms) {
+        bool wins = (layer_cpu_r1_ms[p] < gpu1);
+        if (wins && dec_rows > 1 && layer_gpu_rn_ms.count(p)) {
+          wins = (layer_cpu_rn_ms[p] <= layer_gpu_rn_ms[p] * 1.02);
+        }
+        layer_use_cpu_cold[p] = wins;
       }
     }
 
@@ -880,7 +959,8 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     cand.plan.layout_hash =
         compute_plan_layout_hash(m, wp, cand.plan.shape, cand.plan.phase, req.state.active_classes_mask, use_indexed);
 
-    // Price steady decode round latency accurately (separating GPU HBM, PCIe host_read, and CPU host_compute).
+    // Price steady decode round latency accurately (separating GPU HBM, PCIe mapped/gather, and CPU host_compute
+    // with exact cold FLOP deduction, activation handoff bytes, and measured Strata scan floor).
     if (req.speeds && req.speeds->valid()) {
       double step_sum = 0.0;
       for (size_t s = 0; s < m.steps.size(); ++s) {
@@ -889,38 +969,69 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         uint64_t cpu_cold_bytes = 0;
         uint64_t pcie_weight_bytes = 0;
         uint64_t pcie_kv_bytes = 0;
+        double cpu_cold_share = 0.0;
+        double pcie_cold_share = 0.0;
+        double total_moe_share = 0.0;
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
-          if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
-          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
           const ResourceObject& obj = m.objects[size_t(u.object)];
           const ObjectKind kind = obj.kind;
+          double obj_sh = 0.0;
+          if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer &&
+              layer_total_experts[obj.owner.index] > 0) {
+            obj_sh = any_heat_signal
+                         ? expert_obj_share(obj)
+                         : (double(std::max<uint32_t>(obj.expert_count, 1)) / double(layer_total_experts[obj.owner.index]));
+            total_moe_share += obj_sh;
+          }
+          if (wp.keep[size_t(u.object)] != Keep::host_read) continue;
+          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
           if (kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer && any_heat_signal &&
               layer_total_experts[obj.owner.index] > 0) {
             const double unif = double(std::max<uint32_t>(obj.expert_count, 1)) /
                                 double(layer_total_experts[obj.owner.index]);
-            const double share = expert_obj_share(obj);
             if (unif > 0.0) {
-              b = std::min<uint64_t>(u.bytes, uint64_t(std::llround(double(b) * (share / unif))));
+              b = std::min<uint64_t>(u.bytes, uint64_t(std::llround(double(b) * (obj_sh / unif))));
             }
           }
           if (locs[size_t(u.object)] == ObjectLocation::host_compute) {
             cpu_cold_bytes += b;
+            cpu_cold_share += obj_sh;
           } else if (kind == ObjectKind::kv_exact || kind == ObjectKind::kv_draft) {
             pcie_kv_bytes += b;
           } else {
             pcie_weight_bytes += b;
+            pcie_cold_share += obj_sh;
           }
         }
         w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
         w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_bytes));
-        if (cpu_cold_bytes > 0) w.cold_weight_bytes += double(cpu_cold_bytes);
+        if (cpu_cold_bytes > 0) {
+          w.cold_weight_bytes += double(cpu_cold_bytes);
+          const double cold_frac = (total_moe_share > 0.0) ? std::clamp(cpu_cold_share / total_moe_share, 0.0, 1.0) : 0.0;
+          const double cold_routes = double(dec_rows) * double(std::max(w.moe_top_k, 1)) * cold_frac;
+          const double cold_flops = cold_routes * w.moe_flops_per_route;
+          w.cold_flops += cold_flops;
+          w.compute_flops = std::max(w.attn_flops, w.compute_flops - cold_flops);
+          w.row_handoff_bytes +=
+              (w.moe_hidden > 0) ? (2.0 * std::min(double(dec_rows), cold_routes) * double(w.moe_hidden) * 2.0) : 4096.0;
+        }
         step_sum += req.speeds->price_step_compute_ms(w, dec_rows);
-        step_sum += req.speeds->price_host_read_ms(pcie_weight_bytes + pcie_kv_bytes);
+        if (pcie_weight_bytes > 0) {
+          const double exp_cold =
+              (w.moe_expert_bytes_one > 0.0) ? (double(pcie_weight_bytes) / w.moe_expert_bytes_one) : 1.0;
+          const ColdMoeCost gc = req.speeds->price_cold_moe_ms(
+              dec_rows, /*hot_gpu_ms=*/0.0, double(pcie_weight_bytes), /*cold_flops=*/0.0, exp_cold,
+              /*row_handoff_bytes=*/0, /*allow_cpu_compute=*/false);
+          step_sum += std::min(gc.gpu_mapped_ms, gc.gpu_gather_ms);
+        }
+        step_sum += req.speeds->price_host_read_ms(pcie_kv_bytes);
       }
       if (use_indexed && cand.global_indexed_visits > 0) {
-        // Two-stage Strata scan + pair selection + refine launch/sync overhead per global attention visit.
-        const double per_visit_ms = std::max(0.05, req.speeds->gpu_launch_overhead_ms * 4.0);
+        // Two-stage Strata scan + pair selection + refine launch/sync overhead per global attention visit (P10).
+        const double per_visit_ms = (req.speeds->strata_scan_overhead_ms > 0.0)
+                                        ? req.speeds->strata_scan_overhead_ms
+                                        : std::max(0.05, req.speeds->gpu_launch_overhead_ms * 4.0);
         step_sum += double(cand.global_indexed_visits) * per_visit_ms;
       }
       cand.plan.exec_ms = step_sum;
@@ -1397,7 +1508,9 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                                           stay_home_cand.phase, req.state.active_classes_mask);
     stay_home_cand.exec_ms = one_pass_ms * double(n_passes);
     stay_home_cand.move_in_ms = estimate_transition_ms(req.state.current_layers, stay_home_cand.layers, sm, *req.speeds);
-    stay_home_cand.move_home_ms = estimate_transition_ms(stay_home_cand.layers, r_home.layers, sm, *req.speeds);
+    stay_home_cand.move_home_ms = estimate_transition_ms(
+        stay_home_cand.layers, r_home.layers, sm, *req.speeds, &stay_home_cand.resident_keys, &r_home.resident_keys,
+        &req.state.fixed_host_pageable_keys);
     stay_home_cand.total_cost_ms = stay_home_cand.move_in_ms + stay_home_cand.exec_ms + stay_home_cand.move_home_ms;
     return true;
   };
@@ -1465,7 +1578,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   uint64_t g_w_total = 0, g_w_pageable = 0, g_w_pinned_fixed = 0, g_w_pair_max = 0, g_kv_step_max = 0;
   uint64_t g_max_layer_pg = 0, g_kv_non_res_bytes = 0, g_kv_all_bytes = 0;
   double g_visit_mult = 1.0, g_gemm_flops_per_row = 0.0, g_attn_flops_per_row = 0.0;
-  double g_total_hbm_bytes = 0.0, g_base_launch_ms = 0.0;
+  double g_hbm_fixed_weight_bytes = 0.0, g_hbm_kv_bytes = 0.0, g_hbm_act_per_row = 0.0, g_base_launch_ms = 0.0;
   int g_r_hi = 1;
   if (req.candidate_shapes.empty() && rows > 1 && req.speeds && req.speeds->valid()) {
     const int64_t alloc_ctx = std::max<int64_t>(req.work.max_ctx, post_ctx);
@@ -1555,8 +1668,10 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                        : estimate_manifest_step_work(m_hi, int(s), post_ctx, nullptr);
         total_gemm_flops += std::max(0.0, w.compute_flops - w.attn_flops);
         total_attn_flops += std::max(0.0, w.attn_flops);
-        g_total_hbm_bytes += std::max(0.0, w.weight_read_bytes) + std::max(0.0, w.kv_read_bytes) +
-                             std::max(0.0, w.act_bytes);
+        // P8: Separate fixed per-pass weight HBM reads from KV (ctx_eff-scaled) and activations (row-scaled).
+        g_hbm_fixed_weight_bytes += std::max(0.0, w.weight_read_bytes);
+        g_hbm_kv_bytes += std::max(0.0, w.kv_read_bytes);
+        g_hbm_act_per_row += std::max(0.0, w.act_bytes) / double(g_r_hi);
         g_base_launch_ms += std::max(0.0, req.speeds->gpu_launch_overhead_ms) * double(std::max(w.launch_count, 1));
       }
       g_visit_mult = (g_w_total > 0) ? std::max(1.0, double(w_step_sum) / double(g_w_total)) : 1.0;
@@ -1638,25 +1753,39 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const double t_stage = (stage_rate > 0.0) ? (w_stream_pg_pass / stage_rate) : 0.0;
       const double t_io = std::max(t_h2d, t_stage);
       double t_exec = 0.0;
+      const double ctx_eff_hi = double(std::max<int64_t>(req.work.pos_begin, 0)) + 0.5 * double(g_r_hi);
       for (int p = 0; p < n_passes; ++p) {
         const int pr = std::min(pass_r, rows - p * pass_r);
         const int pc = sub_r > 0 ? ((pr + sub_r - 1) / sub_r) : 1;
         const double t_comp_flops =
             (g_gemm_flops_per_row * double(pr)) / eff_flops + (g_attn_flops_per_row * double(pr)) / attn_rate;
-        const double t_comp_hbm = (g_total_hbm_bytes * (double(pr) / double(g_r_hi))) / hbm_rate;
+        // P8 fix: weights are read once per sub-pass (NOT inflated linearly by pr / g_r_hi!), KV scales with
+        // effective causal context, and activations scale linearly with pr.
+        const double ctx_eff_pr =
+            double(std::max<int64_t>(req.work.pos_begin, 0)) + double(p * pass_r) + 0.5 * double(pr);
+        const double kv_scale = (ctx_eff_hi > 1.0) ? (ctx_eff_pr / ctx_eff_hi) : 1.0;
+        const double pass_hbm_bytes =
+            g_hbm_fixed_weight_bytes * double(pc) + g_hbm_kv_bytes * kv_scale + g_hbm_act_per_row * double(pr);
+        const double t_comp_hbm = pass_hbm_bytes / hbm_rate;
         const double t_comp = std::max(t_comp_flops, t_comp_hbm) + g_base_launch_ms * double(pc);
         t_exec += f_res * t_comp + std::max(f_str * t_comp, t_io);
       }
 
-      // Eq 3: Full-duplex seesaw reload cost P -> R_home (concurrent H2D + D2H + pageable stage).
-      const double d2h_rate =
-          std::max(req.speeds->pcie_d2h_bytes_per_ms > 0.0 ? req.speeds->pcie_d2h_bytes_per_ms : h2d_rate, 1.0);
+      // Eq 3 (P9 unified): Full-duplex seesaw reload cost P -> R_home via the single authoritative TransitionBytes pricer.
       const double v_home = double(r_home.held_peak_bytes);
-      const double b_evict =
-          (sb.device_bytes == 0) ? 0.0 : std::min(v_home, std::max(0.0, v_low + v_home - v_budget));
-      const double b_pg_evict = std::min(b_evict, double(g_w_pageable));
-      const double t_home = std::max({b_evict / h2d_rate, b_evict / d2h_rate,
-                                      (dec_copy_rate > 0.0 ? b_pg_evict / dec_copy_rate : 0.0)});
+      const uint64_t b_evict =
+          (sb.device_bytes == 0) ? 0ull
+                                 : uint64_t(std::llround(std::min(v_home, std::max(0.0, v_low + v_home - v_budget))));
+      const uint64_t b_pg_evict = std::min(b_evict, g_w_pageable);
+      const uint64_t b_pin_evict = b_evict - b_pg_evict;
+      const uint64_t gran =
+          (req.speeds->vmm && req.speeds->vmm->granule_bytes > 0) ? req.speeds->vmm->granule_bytes : (2ull << 20);
+      TransitionBytes tr{};
+      tr.h2d_pinned_bytes = b_pin_evict;
+      tr.h2d_pageable_bytes = b_pg_evict;
+      tr.d2h_bytes = b_evict;
+      tr.vmm_granules = (b_evict > 0 && gran > 0) ? ((b_evict + gran - 1) / gran) : 0;
+      const double t_home = req.speeds->price_transition_ms(tr);
 
       scored.push_back({sh, vram_ok, pinned_ok, ram_ok, t_exec + t_home});
     }

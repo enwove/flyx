@@ -350,6 +350,19 @@ double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const
   return flops_per_row * r + head_flops;
 }
 
+double ExactStepWorkModel::active_decode_weight_bytes(int rows) const {
+  const int r = std::max(rows, 1);
+  double bytes = head_bytes_;
+  for (const auto& g : visits_) {
+    bytes += g.dense_weight_bytes + g.moe_router_and_shared_bytes;
+    if (g.has_moe) {
+      const double share = interfaces::op_sizing::expected_expert_touch_share(r, g.moe_top_k, g.moe_n_experts);
+      bytes += g.moe_total_weight_bytes * share;
+    }
+  }
+  return bytes;
+}
+
 EstimateWorkForStepFn ExactStepWorkModel::make_planner_callback() const {
   auto self = shared_from_this();
   return [self](const interfaces::ResourceManifest& manifest, int step_idx, int rows, int64_t ctx_pos) {

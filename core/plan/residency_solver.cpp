@@ -14,6 +14,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "core/plan/hardware_speeds.h"
 #include "core/plan/series_bound.h"
 #include "core/plan/time_source.h"
 
@@ -1349,20 +1350,30 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       if (!(r_copy > 0.0) || !std::isfinite(r_copy)) {
         return fail("stage_bytes_per_ms or decode_pageable_copy_bytes_per_ms must be positive for pageable decode copy-back");
       }
-      out.decode_copy_back_ms += double(out.non_overlappable_pageable_bytes) / std::min(r_copy, r_h2d);
     }
-    if (out.non_overlappable_pinned_bytes > 0) {
-      out.decode_copy_back_ms += double(out.non_overlappable_pinned_bytes) / r_h2d;
-    }
-    out.kv_reload_ms = double(out.kv_reload_bytes) / r_h2d;
+    // Delegate to the single authoritative HardwareSpeeds::price_transition_components pricer (P9).
+    HardwareSpeeds hs;
+    hs.pcie_h2d_bytes_per_ms = r_h2d;
+    hs.pcie_d2h_bytes_per_ms = r_d2h;
+    hs.stage_bytes_per_ms = r_stage;
+    hs.decode_copy_bytes_per_ms =
+        (speeds.decode_pageable_copy_bytes_per_ms > 0.0 && std::isfinite(speeds.decode_pageable_copy_bytes_per_ms))
+            ? speeds.decode_pageable_copy_bytes_per_ms
+            : r_stage;
+    hs.vmm = speeds.vmm;
+    TransitionBytes tr{};
+    tr.h2d_pinned_bytes = out.non_overlappable_pinned_bytes;
+    tr.h2d_pageable_bytes = out.non_overlappable_pageable_bytes;
+    tr.kv_reload_bytes = out.kv_reload_bytes;
     if (speeds.vmm.has_value() && speeds.vmm->valid()) {
       const uint64_t non_overlapped = out.non_overlappable_pinned_bytes + out.non_overlappable_pageable_bytes;
-      const uint64_t trans_granules =
+      tr.vmm_granules =
           ceil_granules(non_overlapped + out.kv_reload_bytes + walk_result.stream_arena_bytes, speeds.vmm->granule_bytes);
-      out.transition_vmm_ms =
-          double(trans_granules) *
-          (speeds.vmm->map_ms_per_granule + speeds.vmm->unmap_ms_per_granule + speeds.vmm->access_ms_per_granule);
     }
+    const TransitionTiming tt = hs.price_transition_components(tr);
+    out.decode_copy_back_ms = tt.decode_copy_back_ms;
+    out.kv_reload_ms = tt.kv_reload_ms;
+    out.transition_vmm_ms = tt.vmm_ms;
   }
   out.ttft_ms = out.pass_ms + out.decode_copy_back_ms + out.kv_reload_ms + out.transition_vmm_ms;
   out.total_ms = out.ttft_ms;

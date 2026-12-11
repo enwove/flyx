@@ -91,7 +91,9 @@ PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, i
       if (!m_->opt.paged_step_trace.empty() && !m_->paged->executor().trace_enabled()) {
         m_->paged->executor().set_trace_path(m_->opt.paged_step_trace);
       }
-      m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/m_->verbose != 0);
+      // Always record lightweight CUDA stream events on paged prefill passes (~0.1 ms total) so ABI 111
+      // last_pass_telemetry returns separated pure H2D/D2H/stage/compute_ms without I/O stall contamination (P4).
+      m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/true);
       plan_active_ = true;
     } else if (seq) {
       // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): sync live

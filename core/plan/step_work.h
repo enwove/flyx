@@ -66,6 +66,9 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   // Exact total FLOPs for a prefill pass of `rows` tokens starting at `pos_begin` (including causal/windowed SDPA).
   double prefill_pass_flops(int rows, int64_t pos_begin) const;
 
+  // Exact active weight bytes read across one full decode round of `rows` tokens (using expected_expert_touch_share).
+  double active_decode_weight_bytes(int rows) const;
+
   // Adapter callback matching PlanRequest::estimate_step_work.
   EstimateWorkForStepFn make_planner_callback() const;
 
