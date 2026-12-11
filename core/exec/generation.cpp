@@ -794,14 +794,9 @@ bool Generation::prefill(bool wait) {
   if (tail_start_ >= 0) s_->round_tail(tail_start_, n_);
   // The prompt's n-grams go into the lookup drafter's index while the device runs this pass, so that the reply's
   // first round does not wait for the index.  Not behind a pass of a round's rows, which is over sooner than a long
-  // prompt is indexed, nor behind a pass that is over already (a backend whose prompt passes end with the host
-  // waiting for them): there it would hold the first token back, and the first round indexes the prompt instead.
-  if (!req_.prefill_only && pass_rows > FLYX_MAX_ROWS && api_->ready) {
-    const int pass_over = api_->ready(s_->seq());
-    // (ready() hands over the pass's failure, a cold expert's too, only once: the first read would not see it again.)
-    if (pass_over < 0) return fail(std::string("prefill: ") + api_->last_error(), true);
-    if (pass_over == 0) rounds_configured().index(s_->tokens(), lookup_rounds());
-  }
+  // prompt is indexed.  (No poll of the pass here: a submission does not ask whether its pass is over.  Where prompt
+  // passes end with the host waiting for them, the index comes after the pass, before the first token.)
+  if (!req_.prefill_only && pass_rows > FLYX_MAX_ROWS) rounds_configured().index(s_->tokens(), lookup_rounds());
   g_.mask = nullptr;  // rounds run unmasked unless a token has to be chosen again
   phase_ = Phase::kFinishPrefill;
   return true;
