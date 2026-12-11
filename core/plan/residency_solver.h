@@ -53,6 +53,7 @@ struct PrefillStepSpeeds {
   double pcie_d2h_bytes_per_ms = 0.0;    // measured pinned PCIe D2H rate (B/ms)
   double stage_bytes_per_ms = 0.0;       // measured CPU pageable->pinned staging rate (B/ms)
   double decode_pageable_copy_bytes_per_ms = 0.0;  // multi-thread CPU pageable->pinned copy-back rate (0 = stage rate)
+  double host_ddr_bytes_per_ms = 0.0;    // aggregate host DDR ceiling for concurrent stage + PCIe DMA conservation (0 = off)
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
   SpeedExtractionStats stats;
 };

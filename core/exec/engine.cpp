@@ -15613,11 +15613,12 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       in.pending_unpaged_session_device_bytes = sz.unpaged_device;
       // On WDDM / paged GPU memory, mi.reserve_floor already enforces DXGI local-segment budget (~768-850 MiB below
       // total) and allocator pieces_floor (256 MiB), and sz.unpaged_device already includes arena_pad and round-graph
-      // room. Keep 64 MiB extra for steady decode (shape.rows == 0) for lazy cuBLASLt/driver metadata, and 256 MiB
-      // for prefill (which also reserves +128 MiB carried workspace headroom below).
+      // room. Keep 160 MiB extra for steady decode (shape.rows == 0) to absorb lazy cuBLASLt/driver metadata +
+      // carried prefill workspace + WDDM desktop jitter without tripping lower_prefill's reserve check, and 256 MiB
+      // for prefill.
       if ((in.gpu_memory_paged || in.device_reserve_floor_bytes > 0) && opt_.vram_reserve < 0 &&
           sz.unpaged_device > 0) {
-        in.pending_unpaged_session_device_bytes += (shape.rows == 0) ? (64ull << 20) : (256ull << 20);
+        in.pending_unpaged_session_device_bytes += (shape.rows == 0) ? (160ull << 20) : (256ull << 20);
       }
       in.pending_session_pinned_host_bytes = sz.pinned;
     }

@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/unified_planner.h"
+#include "core/plan/host_tier_allocator.h"
 #include "core/plan/steady_knapsack_dp.h"
 
 #include <algorithm>
@@ -668,12 +669,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
             (max_pool_held > base_wr.stream_arena_bytes) ? (max_pool_held - base_wr.stream_arena_bytes) : 0ull;
         const uint64_t avail_pool_bytes = (max_w_pool > cur_pool) ? (max_w_pool - cur_pool) : 0ull;
 
-        HardwareSpeeds fallback_sp;
-        fallback_sp.pcie_h2d_bytes_per_ms = 50.0e6;
-        fallback_sp.pcie_mapped_bytes_per_ms = 50.0e6;
-        fallback_sp.host_read_bytes_per_ms = 50.0e6;
-        fallback_sp.gpu_hbm_bytes_per_ms = 750.0e6;
-        fallback_sp.gpu_compute_flops_per_ms = 120.0e9;
+        const HardwareSpeeds fallback_sp = HardwareSpeeds::conservative_defaults();
         const HardwareSpeeds& dp_sp = (req.speeds && req.speeds->valid()) ? *req.speeds : fallback_sp;
         const double v_map = std::max(dp_sp.host_read_bytes_per_ms > 0.0
                                           ? dp_sp.host_read_bytes_per_ms
@@ -962,49 +958,56 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // M3 True 3-Tier Single-Copy Decode Host Split:
+    // M4-2 Unified Granule-Accurate Decode Host Split (HostTierAllocator::solve_decode):
     // Because Keep::resident + OwnershipPolicy::single_copy consumes 0 bytes in Host RAM, only Keep::host_read
-    // objects (cold weights + host KV) consume host RAM. If cold weights + host KV still exceed home_b.pinned_bytes
-    // (e.g. 768K-1M FP8), spill the coldest non-resident expert_group objects to PageablePool (FLYX_RES_HOST_PAGEABLE),
-    // which execute via bit-exact on-demand pageable gather!
+    // objects (cold weights + host KV) consume host RAM. Delegate spilling to HostTierAllocator with exact 2 MiB
+    // granule + per-layer packed arena boundary accounting (replacing ad-hoc 82%/88% magic fractions).
     if (home_b.pinned_bytes > 0) {
       WalkResult pin_check = walk(m, wp, wopt);
       if (pin_check.valid && pin_check.host_peak_bytes > home_b.pinned_bytes) {
-        std::vector<int> cold_experts;
+        DecodeTierRequest dreq;
+        dreq.num_objects = m.objects.size();
+        dreq.pinned_budget_bytes = home_b.pinned_bytes;
+        dreq.granule_bytes = std::max<uint64_t>(wopt.held_granule_bytes, 2ull << 20);
+        dreq.packed_boundary_granules_per_obj = 1;
+
+        uint64_t expert_host_logical = 0;
+        std::unordered_map<int, uint64_t> layer_total_expert_bytes;
         for (const ResourceObject& o : m.objects) {
+          if (o.kind == ObjectKind::expert_group && o.bytes > 0) {
+            layer_total_expert_bytes[o.owner.index] += o.bytes;
+          }
           const size_t id = size_t(o.id);
           if (o.kind == ObjectKind::expert_group && o.bytes > 0 && wp.keep[id] == Keep::host_read) {
-            cold_experts.push_back(o.id);
+            expert_host_logical += o.bytes;
+            const int visits = std::max(1, phys_visit_count[o.owner.index]);
+            HostTierCandidate c;
+            c.id = o.id;
+            c.logical_bytes = o.bytes;
+            c.aligned_granule_bytes = HostTierAllocator::round_up_granule(o.bytes, dreq.granule_bytes);
+            c.access_bytes_per_pass = o.bytes;
+            c.pinned_benefit_ms = double(visits) * expert_obj_share(o) * double(1ull << 30);
+            c.arena_group = o.owner.index;
+            c.tie_key = o.expert_first;
+            dreq.candidates.push_back(c);
           }
         }
-        // Sort coldest first so hottest cold experts stay in direct-PCIe Pinned RAM.
-        std::sort(cold_experts.begin(), cold_experts.end(), [&](int a, int b) {
-          const auto& oa = m.objects[size_t(a)];
-          const auto& ob = m.objects[size_t(b)];
-          const int va = std::max(1, phys_visit_count[oa.owner.index]);
-          const int vb = std::max(1, phys_visit_count[ob.owner.index]);
-          const double da = double(va) * expert_obj_share(oa) * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
-          const double db = double(vb) * expert_obj_share(ob) * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
-          if (std::fabs(da - db) > 1e-12 * std::max({1.0, da, db})) return da < db;
-          if (oa.expert_first != ob.expert_first) return oa.expert_first > ob.expert_first;
-          if (oa.owner.index != ob.owner.index) return oa.owner.index > ob.owner.index;
-          return a > b;
-        });
-        // When spilling cold experts to PageablePool alongside multi-GiB pinned KV, scattered 4.4 MiB experts kept in
-        // packed 2 MiB pinned weight arenas can pin 2-3x their logical size in boundary granules; leave 18% headroom
-        // (12% when host KV is small) so WDDM cuMemSetAccess on 1 GiB KV planes never OOMs from arena fragmentation.
-        const uint64_t host_kv_est = pin_check.host_peak_by_kind[size_t(ObjectKind::kv_exact)];
-        const uint64_t pin_pct = (host_kv_est * 2u > home_b.pinned_bytes) ? 82u : 88u;
-        const uint64_t pin_target = (home_b.pinned_bytes * pin_pct) / 100u;
-        uint64_t cur_pin = pin_check.host_peak_bytes;
-        for (int id : cold_experts) {
-          if (cur_pin <= pin_target) break;
-          wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
-          wp.host_pageable[size_t(id)] = 1;
-          locs[size_t(id)] = ObjectLocation::host_read;
-          wp.compute_target[size_t(id)] = FLYX_RES_COMPUTE_GPU_HOST_READ;
-          const uint64_t b = m.objects[size_t(id)].bytes;
-          cur_pin = cur_pin > b ? (cur_pin - b) : 0;
+        for (const auto& [pl, total_b] : layer_total_expert_bytes) {
+          dreq.arena_group_max_bytes.push_back({pl, total_b});
+        }
+        dreq.non_candidate_pinned_bytes =
+            pin_check.host_peak_bytes > expert_host_logical
+                ? (pin_check.host_peak_bytes - expert_host_logical)
+                : 0;
+
+        const DecodeTierResult dres = HostTierAllocator::solve_decode(dreq);
+        for (const auto& c : dreq.candidates) {
+          if (dres.is_pageable[size_t(c.id)]) {
+            wp.host_tier[size_t(c.id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+            wp.host_pageable[size_t(c.id)] = 1;
+            locs[size_t(c.id)] = ObjectLocation::host_read;
+            wp.compute_target[size_t(c.id)] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+          }
         }
       }
     }
@@ -1130,13 +1133,16 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         (kv_vram_freed > 0 && exact.dp_result.ok)
             ? (exact.dp_result.shadow_price_ms_per_byte(kv_vram_freed) * double(kv_vram_freed))
             : 0.0;
+    const HardwareSpeeds def_sp = HardwareSpeeds::conservative_defaults();
     const double hbm_rate =
-        (req.speeds && req.speeds->gpu_hbm_bytes_per_ms > 0.0) ? req.speeds->gpu_hbm_bytes_per_ms : 600.0e6;
+        (req.speeds && req.speeds->gpu_hbm_bytes_per_ms > 0.0) ? req.speeds->gpu_hbm_bytes_per_ms
+                                                               : def_sp.gpu_hbm_bytes_per_ms;
     const double exact_kv_hbm_ms = double(exact.global_kv_active_read_bytes) / hbm_rate;
     const double strata_per_visit_ms =
         (req.speeds && req.speeds->strata_scan_overhead_ms > 0.0)
             ? req.speeds->strata_scan_overhead_ms
-            : std::max(0.05, (req.speeds ? req.speeds->gpu_launch_overhead_ms : 0.015) * 4.0);
+            : std::max(def_sp.strata_scan_overhead_ms,
+                       (req.speeds ? req.speeds->gpu_launch_overhead_ms : def_sp.gpu_launch_overhead_ms) * 4.0);
     const double strata_scan_floor_ms = double(exact.global_indexed_visits) * strata_per_visit_ms;
     // Gate 5 Strata quality floor: below 4K active tokens, sparse 2-bit KV selection drops below safe token budgets
     // unless Exact KV actually overflows VRAM. At >= 4K tokens (or when Exact spills KV), DP dual shadow price

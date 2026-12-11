@@ -32,6 +32,33 @@ double blend_rate(double cur, double obs, double alpha) {
 
 }  // namespace
 
+HardwareSpeeds HardwareSpeeds::conservative_defaults() {
+  HardwareSpeeds sp;
+  sp.pcie_h2d_bytes_per_ms = 50.0e6;
+  sp.pcie_d2h_bytes_per_ms = 50.0e6;
+  sp.stage_bytes_per_ms = 20.0e6;
+  sp.decode_copy_bytes_per_ms = 25.0e6;
+  sp.host_read_bytes_per_ms = 50.0e6;
+  sp.pcie_mapped_bytes_per_ms = 50.0e6;
+  sp.gpu_hbm_bytes_per_ms = 600.0e6;
+  sp.gpu_compute_flops_per_ms = 120.0e9;
+  sp.gpu_launch_overhead_ms = 0.015;
+  sp.strata_scan_overhead_ms = 0.05;
+  return sp;
+}
+
+double HardwareSpeeds::effective_host_ddr_bytes_per_ms() const {
+  double peak_ddr = 0.0;
+  for (const auto& pt : ddr_contention_curve) {
+    const double sum = std::max(0.0, pt.gpu_read_bytes_per_ms) + std::max(0.0, pt.cpu_read_bytes_per_ms);
+    if (std::isfinite(sum) && sum > peak_ddr) peak_ddr = sum;
+  }
+  if (peak_ddr > kMinRate) return peak_ddr;
+  // Write-Combined pageable->pinned copy crosses DDR twice (1x read + 1x write).
+  const double copy_rate = std::max(decode_copy_bytes_per_ms, stage_bytes_per_ms);
+  return (copy_rate > kMinRate && std::isfinite(copy_rate)) ? (2.0 * copy_rate) : 0.0;
+}
+
 double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
   using interfaces::MetricId;
   switch (id) {
@@ -558,6 +585,7 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
       (speeds.stage_bytes_per_ms > 0.0) ? speeds.stage_bytes_per_ms : speeds.pcie_h2d_bytes_per_ms;
   out->decode_pageable_copy_bytes_per_ms =
       (speeds.decode_copy_bytes_per_ms > 0.0) ? speeds.decode_copy_bytes_per_ms : out->stage_bytes_per_ms;
+  out->host_ddr_bytes_per_ms = speeds.effective_host_ddr_bytes_per_ms();
   out->vmm = speeds.vmm;
   out->step_compute_ms.resize(manifest.steps.size(), 0.0);
 

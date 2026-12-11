@@ -151,6 +151,13 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
     return pcie_h2d_bytes_per_ms > 0.0 && gpu_hbm_bytes_per_ms > 0.0 && gpu_compute_flops_per_ms > 0.0;
   }
 
+  // Single-source conservative fallback rates when no backend probe exists (e.g. pure-CPU synthetic tests).
+  static HardwareSpeeds conservative_defaults();
+
+  // Aggregate host DDR bandwidth ceiling (bytes/ms) derived from `ddr_contention_curve` (or 2x WC copy rate when
+  // no contention curve was probed; 0 when host copy rates are unmeasured).
+  double effective_host_ddr_bytes_per_ms() const;
+
   // Single-source lookup by declarative MetricId (returns 0.0 for non-scalar or unmeasured metrics).
   double query_metric(interfaces::MetricId id) const;
 

@@ -7,6 +7,7 @@
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
+#include "backends/cuda/runtime/paged/shared_pool_allocator.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
@@ -111,11 +112,7 @@ class PagedRuntime {
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
   // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
-  struct PoolSlot {
-    int tid = -1;
-    size_t offset = 0;
-    size_t bytes = 0;
-  };
+  using PoolSlot = SharedPoolSlot;
   bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
   bool is_pool_resident_object(int tid) const;
   bool is_pool_contents_valid(int tid, size_t bytes) const;

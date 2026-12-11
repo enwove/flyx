@@ -208,6 +208,7 @@ add_library(flyx_core STATIC
   core/plan/residency.cpp
   core/plan/hand_plan.cpp
   core/plan/hardware_speeds.cpp
+  core/plan/host_tier_allocator.cpp
   core/plan/step_work.cpp
   core/plan/steady_knapsack_dp.cpp
   core/plan/residency_solver.cpp
