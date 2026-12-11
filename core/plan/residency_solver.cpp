@@ -1748,7 +1748,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input) {
               // Aim slightly past need_save (capped at 92% of dev_spare to stay under granule rounding) so a single
               // bulk walk immediately crosses into the feasible region.
               const uint64_t vram_cap = (dev_spare * 92u) / 100u;
-              const uint64_t target_bytes = std::min(vram_cap, need_save + (need_save / 10u) + (64ull << 20));
+              const uint64_t target_bytes =
+                  std::min<uint64_t>(vram_cap, need_save + (need_save / 10u) + (64ull << 20));
               auto build_bulk = [&](uint64_t byte_lim) {
                 std::vector<int> trial_res = res_counts;
                 uint64_t acc = 0;
