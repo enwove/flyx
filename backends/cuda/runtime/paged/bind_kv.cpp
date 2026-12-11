@@ -377,9 +377,43 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
   return held;
 }
 
+size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cudaStream_t stream, bool zero) {
+  if (offset == 0) return ensure_direct_range(tid, bytes, stream, zero);
+  if (bytes == 0) return offset;
+  const size_t want_end = offset + bytes;
+  const ObjectRecord& rec = table_.get(tid);
+  if (rec.is_pool_resident()) {
+    if (want_end > rec.resident_pool_bytes) {
+      throw std::out_of_range("paged K/V binding: direct span for '" + rec.name + "' exceeds its shared pool slot");
+    }
+    size_t& held = direct_span_held_end_[{tid, offset}];
+    if (held == 0) held = offset;
+    if (want_end <= held) return held;
+    const size_t was = held;
+    held = want_end;
+    if (zero && was == offset && stream)
+      CK(cudaMemsetAsync(table_.current_device_base_ptr(tid) + offset, 0, bytes, stream));
+    return held;
+  }
+  if (want_end > rec.va_bytes)
+    throw std::out_of_range("paged K/V binding: direct span for '" + rec.name + "' exceeds its VA");
+  size_t& held = direct_span_held_end_[{tid, offset}];
+  if (held == 0) held = offset;
+  if (want_end <= held) return held;
+  const StepPiece piece{tid, 0, want_end - held, held};
+  table_.acquire_device_range(tid, piece.offset, piece.bytes);
+  direct_holds_.push_back(piece);
+  const size_t was = held;
+  held = want_end;
+  if (zero && was == offset && stream)
+    CK(cudaMemsetAsync(rec.device_ptr() + offset, 0, bytes, stream));
+  return held;
+}
+
 void PagedRuntime::release_direct_kv_holds() {
   if (direct_holds_.empty()) {
     direct_held_end_.clear();
+    direct_span_held_end_.clear();
     direct_seq_ = nullptr;
     return;
   }
@@ -392,6 +426,7 @@ void PagedRuntime::release_direct_kv_holds() {
   }
   direct_holds_.clear();
   direct_held_end_.clear();
+  direct_span_held_end_.clear();
   direct_seq_ = nullptr;
 }
 
@@ -469,7 +504,7 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
       size_t off = 0;
       const int tid = find_containing(table, plane.ptr, &off);
       if (tid < 0 || plane.need == 0) continue;
-      rt.ensure_direct_range(tid, off + plane.need, stream, /*zero=*/false);
+      rt.ensure_direct_span(tid, off, plane.need, stream, /*zero=*/false);
       any = true;
     }
   }
@@ -508,9 +543,11 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
   bool any_async = false;
   const auto t0 = std::chrono::steady_clock::now();
   try {
+    std::vector<int> reloaded_tids;
     for (const StepPiece& piece : rt.resident_pieces()) {
       const ObjectRecord& rec = rt.objects().get(piece.object);
       if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;
+      if (!rec.has_host_backing() || rec.host_valid.empty()) continue;
       const uint8_t* host = rec.host_ptr();
       if (!host) continue;
       // Only the ranges a prefill write-back committed: positions the decode rounds since wrote (and
@@ -519,6 +556,7 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
       // plan's logical bytes can be smaller than the prefill layout's extent (its slots come from
       // the decode context), and truncating to them would cut the scale planes' tail.
       const size_t cap = rec.is_pool_resident() ? rec.resident_pool_bytes : rec.va_bytes;
+      bool copied_any = false;
       for (const auto& [begin, end] : rec.host_valid) {
         const size_t lo = begin, hi = end < cap ? end : cap;
         if (hi <= lo) continue;
@@ -526,7 +564,14 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
         const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
         if (!synced) any_async = true;
         copied += hi - lo;
+        copied_any = true;
       }
+      if (copied_any) reloaded_tids.push_back(piece.object);
+    }
+    // Once scheduled onto `stream` (drained before any future load_plan or kernel), VRAM holds the authoritative
+    // state for these resident KV/ShortConv objects; clear host_valid so later publishes never replay stale bytes.
+    for (int tid : reloaded_tids) {
+      rt.objects().clear_host_valid(tid);
     }
     if (async_stream && !owns_stream) {
       *async_stream = any_async ? stream : nullptr;

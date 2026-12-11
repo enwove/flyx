@@ -15,6 +15,7 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/moe_pairs16.h"
 #include "backends/cuda/regions/paged_row_banks.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 namespace flyx::cuda {
@@ -3676,6 +3677,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           "paged expert_group: pure expert_path=cpu cold-expert split requested on a paged MoE layer "
           "(use expert_path=mapped or expert_hybrid=1)");
     }
+    if (f.paged_any_pageable_cold && !f.paged_all_resident && ps.round) {
+      paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
+    }
     const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
                                  f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
     const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
@@ -3694,9 +3698,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       const bool q8_in = round_q8 || pre_q8;
       const int M = R * K;
       const bool gather_ok = ps.round && !ps.probe_routes && R >= 1 && R <= rv.b.gather_rows && !f.paged_all_resident &&
-                             !f.paged_any_cpu_compute && f.paged_resident_dev && f.paged_group_hosts_dev &&
-                             rv.b.gather_slot && rv.b.gathered && s->m->opt.expert_overlap && s->gather_side.st &&
-                             st == s->st && M <= E && M <= kGatherPlanPairs &&
+                             !f.paged_any_cpu_compute && !f.paged_any_pageable_cold && f.paged_resident_dev &&
+                             f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gathered && s->m->opt.expert_overlap &&
+                             s->gather_side.st && st == s->st && M <= E && M <= kGatherPlanPairs &&
                              (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
       if (gather_ok) {
         gather_plan(rv.b.moe_idx, M, f.paged_resident_dev, E, M, rv.b.gather_ids, rv.b.gather_slot, st);
@@ -3759,7 +3763,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                       {BankRange{E, M, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
         moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
       } else {
-        const bool hybrid = !f.lora && hybrid_round(ps, f, msc, cold_plan);
+        const bool hybrid = !f.lora && !f.paged_any_pageable_cold && hybrid_round(ps, f, msc, cold_plan);
         const bool hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
         const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc, cold_plan);
         if (hybrid) {

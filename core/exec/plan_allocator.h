@@ -108,6 +108,7 @@ class PlanAllocator {
   struct CompiledEntry {
     plan::FlatResourcePlan flat;
     std::vector<uint64_t> host_read_keys;
+    std::vector<uint64_t> pageable_host_keys;
     bool pos_invariant = false;
   };
 

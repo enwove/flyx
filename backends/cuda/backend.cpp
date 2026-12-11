@@ -2556,7 +2556,9 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     const auto pub_t0 = std::chrono::steady_clock::now();
     // Drain only the streams on this model that can access migrating weight objects, and only when the resident
     // pin set or bound weight base pointers actually change (B3: never cudaDeviceSynchronize).
-    if (paged::has_paged_weights(m) && paged::plan_changes_paged_weights(m, plan)) {
+    if (paged::has_paged_weights(m) &&
+        (paged::plan_changes_paged_weights(m, plan) ||
+         (m->paged->has_plan() && m->paged->plan_phase() != plan->phase))) {
       drain_model_weight_streams(m);
     }
     if (m->prefill_ev && (plan->phase == 0u || plan->phase == 1u) && m->paged->has_plan() &&

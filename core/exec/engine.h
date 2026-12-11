@@ -505,7 +505,7 @@ class Engine {
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 3, zero
   // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
-  bool reserve_load_resource_vas(std::string* err = nullptr);
+  bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0);
   bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true);
   // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with

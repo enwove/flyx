@@ -174,7 +174,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       return out;
     }
 
-    // Build WalkPlan aligned to this manifest's object ids using the UnifiedPlan's keep/host_pageable decisions.
+    // Build WalkPlan aligned to this manifest's object ids using the UnifiedPlan's keep/host_tier/ownership decisions.
     plan::WalkPlan wp = plan::floor_plan(manifest);
     if (p.walk_plan.keep.size() == manifest.objects.size()) {
       wp = p.walk_plan;
@@ -184,13 +184,16 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       wp.stage_ahead = p.walk_plan.stage_ahead;
       wp.host_pageable.assign(manifest.objects.size(), 0);
       wp.compute_target.assign(manifest.objects.size(), FLYX_RES_COMPUTE_GPU);
+      wp.ownership.assign(manifest.objects.size(), plan::OwnershipPolicy::keep_host_for_streaming);
       for (const auto& o : manifest.objects) {
         const uint64_t k = key_of(o);
         const size_t id = size_t(o.id);
         if (p.resident_keys.count(k)) {
           wp.keep[id] = plan::Keep::resident;
+          wp.ownership[id] = plan::OwnershipPolicy::single_copy;
         } else if (p.host_read_keys.count(k)) {
           wp.keep[id] = plan::Keep::host_read;
+          wp.ownership[id] = plan::OwnershipPolicy::single_copy;
           wp.compute_target[id] =
               p.host_compute_keys.count(k) ? FLYX_RES_COMPUTE_CPU : FLYX_RES_COMPUTE_GPU_HOST_READ;
         } else if (o.kind == interfaces::ObjectKind::kv_draft && !ckey.kv_indexed) {
@@ -205,22 +208,50 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         }
       }
     }
-    plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &wp);
-    if (has_fixed_host_tiers_) {
-      wp.host_pageable.assign(manifest.objects.size(), 0);
-      bool any_streamed_pageable = false;
-      for (const auto& o : manifest.objects) {
-        const size_t id = size_t(o.id);
-        const uint64_t k = key_of(o);
-        if (id < wp.keep.size() && wp.keep[id] != plan::Keep::host_read && host_pageable_keys_.count(k) != 0) {
-          wp.host_pageable[id] = 1;
-          if (wp.keep[id] == plan::Keep::streamed) any_streamed_pageable = true;
+    const bool has_explicit_3tier = (wp.host_tier.size() == manifest.objects.size());
+    if (!has_explicit_3tier) {
+      // Preserve explicit pageable kv_exact decisions chosen by residency_solver (384K-1M prefill streams KV
+      // write-backs through PageablePool at 0 pinned cost even though decode keeps kv_exact in session_pinned_keys_).
+      std::vector<uint8_t> solver_pg_kv;
+      if (p.phase == 0 && wp.host_pageable.size() == manifest.objects.size()) {
+        solver_pg_kv.assign(manifest.objects.size(), 0);
+        for (const auto& o : manifest.objects) {
+          if (o.kind == interfaces::ObjectKind::kv_exact && wp.host_pageable[size_t(o.id)] != 0) {
+            solver_pg_kv[size_t(o.id)] = 1;
+          }
         }
       }
-      if (any_streamed_pageable) {
-        wp.stage_ahead = std::max(wp.stage_ahead, 2);
-      } else {
-        wp.stage_ahead = 0;
+      plan::apply_pinned_object_keys(manifest, session_pinned_keys_, &wp);
+      if (!solver_pg_kv.empty()) {
+        for (size_t id = 0; id < manifest.objects.size(); ++id) {
+          if (solver_pg_kv[id]) wp.host_pageable[id] = 1;
+        }
+      }
+      if (has_fixed_host_tiers_) {
+        // Preserve any pageable kv_exact decisions already chosen by the prefill solver while applying live weight
+        // host tiers for streamed weights so prefill never emits weight tier mismatches.
+        if (wp.host_pageable.size() != manifest.objects.size()) wp.host_pageable.assign(manifest.objects.size(), 0);
+        bool any_streamed_pageable = false;
+        for (const auto& o : manifest.objects) {
+          const size_t id = size_t(o.id);
+          const uint64_t k = key_of(o);
+          if (o.kind == interfaces::ObjectKind::kv_exact) {
+            if (id < wp.keep.size() && wp.keep[id] == plan::Keep::streamed && wp.host_pageable[id] != 0) {
+              any_streamed_pageable = true;
+            }
+            continue;
+          }
+          wp.host_pageable[id] = 0;
+          if (id < wp.keep.size() && wp.keep[id] != plan::Keep::host_read && host_pageable_keys_.count(k) != 0) {
+            wp.host_pageable[id] = 1;
+            if (wp.keep[id] == plan::Keep::streamed) any_streamed_pageable = true;
+          }
+        }
+        if (any_streamed_pageable) {
+          wp.stage_ahead = std::max(wp.stage_ahead, 2);
+        } else {
+          wp.stage_ahead = 0;
+        }
       }
     }
     if (p.phase == 0 && !other_phase_off_gpu_keys_.empty()) {
@@ -266,7 +297,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     for (const auto& o : manifest.objects) {
       const size_t id = size_t(o.id);
       if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
-        compiled.host_read_keys.push_back(key_of(o));
+        const bool is_explicit_pg =
+            (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ||
+            (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
+        if (is_explicit_pg) compiled.pageable_host_keys.push_back(key_of(o));
+        else compiled.host_read_keys.push_back(key_of(o));
       }
       if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
            o.kind == interfaces::ObjectKind::recurrent_state) &&
@@ -297,6 +332,12 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     for (uint64_t k : entry->host_read_keys) {
       session_pinned_keys_.insert(k);
       if (has_fixed_host_tiers_ && host_pageable_keys_.erase(k) > 0) {
+        ++host_tiers_version_;
+      }
+    }
+    for (uint64_t k : entry->pageable_host_keys) {
+      session_pinned_keys_.erase(k);
+      if (has_fixed_host_tiers_ && host_pageable_keys_.insert(k).second) {
         ++host_tiers_version_;
       }
     }

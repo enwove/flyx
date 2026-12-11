@@ -34,6 +34,14 @@ struct StreamArenaPlan;
 
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
 
+// Single-copy vs streaming ownership policy per object (M3 unified 3-tier pools):
+//   single_copy             object lives in exactly ONE physical tier (VRAM xor Pinned xor Pageable); a Keep::resident
+//                           object releases its host backing after H2D (0 bytes in Pinned/Pageable) and D2H-saves on
+//                           phase-boundary eviction via execute_seesaw_transition.
+//   keep_host_for_streaming object retains its host copy while GPU holds transient streaming copies (prefill's 2-layer
+//                           streaming window: read-only H2D, 0 weight D2H inside the inner pass loop).
+enum class OwnershipPolicy : uint8_t { single_copy = 0, keep_host_for_streaming = 1 };
+
 struct WalkPlan {
   std::vector<Keep> keep;                      // per object id
   std::vector<uint8_t> hold_between_uses;      // per object id (empty: release between runs)
@@ -46,6 +54,8 @@ struct WalkPlan {
   std::vector<uint8_t> moves_off_device_in_other_phase;  // per object id (empty: single-phase): 1 if another plan in
                                                          // the session (e.g. decode layout) moves this object off GPU
   std::vector<uint8_t> compute_target;         // per object id (empty: derive from keep): flyx_res_compute_target
+  std::vector<OwnershipPolicy> ownership;      // per object id (empty: legacy keep_host behavior)
+  std::vector<int8_t> host_tier;               // per object id (empty: derive from keep/ownership/host_pageable): flyx_res_host_tier
 };
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
@@ -135,8 +145,9 @@ struct WalkOptions {
   bool include_lent_in_arena = false;
   // Granule size for computing granule-rounded held_peak_bytes when `vmm` is nullopt (default 2 MiB CUDA VMM granule).
   uint64_t held_granule_bytes = 2ull << 20;
-  // Decode plans keep row_result buffers in the sequence round arena (never mapped through ObjectTable); exclude
-  // decode Keep::lent row_result pieces from held_peak_bytes so walk matches the backend publish sim.
+  // Decode plans keep row_result, feature_tap, and non-visit drafter K/V buffers in the unpaged sequence allocation
+  // (already deducted via seq_size.unpaged_device; never mapped through ObjectTable); exclude those Keep::lent pieces
+  // from held_peak_bytes so walk matches the backend publish sim.
   bool exclude_decode_lent_rows = false;
   // Pack Keep::resident weight objects 256B-aligned inside the shared phase pool alongside stream_arena_bytes (rounded
   // once to held_granule_bytes, matching PagedRuntime::build_decode_pool_layout) instead of charging one 2 MiB VMM
@@ -156,6 +167,7 @@ struct WalkResult {
   uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
   uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
   uint64_t private_pageable_bytes = 0;  // pageable host bytes backed by private allocations (not file mapping; checked vs RAM)
+  uint64_t host_pageable_peak_bytes = 0; // simultaneous peak live pageable-host bytes across all steps (3-tier accounting)
   std::vector<ReuseGap> gaps;
   int peak_step = -1;
   uint64_t peak_bytes = 0;

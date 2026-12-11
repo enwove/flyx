@@ -1936,11 +1936,11 @@ void test_pageable_multi_piece_stage_ahead2_and_tier_validation() {
   EXPECT(rt.executor().stats().stage_bytes == 20 * piece_bytes);
   for (uint8_t* buf : pageable_bufs) std::free(buf);
 
-  // Verify load_plan rejects FLYX_RES_KEEP_HOST_READ with host_pageable=1.
+  // Verify load_plan rejects FLYX_RES_KEEP_HOST_READ with host_tier=FLYX_RES_HOST_PAGEABLE on non-expert objects.
   bool threw_host_read_pageable = false;
   try {
     flat.objects[0].keep = FLYX_RES_KEEP_HOST_READ;
-    flat.objects[0].host_pageable = 1;
+    flat.objects[0].host_tier = FLYX_RES_HOST_PAGEABLE;
     flat.mutable_c_plan()->phase = 1u;
     rt.load_plan(flat.c_plan());
   } catch (const std::invalid_argument&) {
@@ -2400,7 +2400,7 @@ void test_real_model_weight_tier_enforcement_and_retier() {
     EXPECT(m->paged->objects().get(exp_tid).host_pageable == true);
   }
 
-  // (2) B2: Floor decode plan (empty host_pageable -> fo.host_pageable == -1) keeps exp_oid resident:
+  // (2) B2: Floor decode plan (empty host_pageable -> fo.host_tier == FLYX_RES_HOST_UNSPECIFIED) keeps exp_oid resident:
   // ObjectRecord::host_pageable MUST stay true (describing the actual pageable slab, not overwritten).
   ManifestRequest dreq{};
   dreq.phase = ManifestPhase::decode;
@@ -2413,7 +2413,7 @@ void test_real_model_weight_tier_enforcement_and_retier() {
     const auto wr_dec = flyx::plan::walk(man, wp_dec_res);
     const auto arena_dec = flyx::plan::plan_stream_arena(man, wp_dec_res, wr_dec);
     const auto flat_dec = flyx::plan::flatten_resource_plan(man, wr_dec, dreq, 0, nullptr, &wp_dec_res, &arena_dec);
-    EXPECT(flat_dec.objects[size_t(exp_oid)].host_pageable == -1);
+    EXPECT(flat_dec.objects[size_t(exp_oid)].host_tier == FLYX_RES_HOST_UNSPECIFIED);
     EXPECT(api->set_resource_plan(m, flat_dec.c_plan()) == 0);
     EXPECT(m->paged->objects().get(exp_tid).host_pageable == true);
   }
@@ -5110,6 +5110,133 @@ void test_m2_dual_full_seesaw_10_rounds_crc32() {
   }
 }
 
+// M3: End-to-end ABI 110 single-copy seesaw lifecycle in load_plan():
+//   - Tight host_pool_ cap (3 granules = 6 MiB): cannot simultaneously hold 2g pinned weights + 1g pinned cold + 2g KV!
+//   - Phase 1 (decode): w_hot is Keep::resident + release_source_on_move=1 (H2D populated in Step C & pinned host
+//     released immediately!), w_cold is Keep::host_read + FLYX_RES_HOST_PAGEABLE (demoted pinned->pageable in Step C),
+//     and kv is Keep::host_read + FLYX_RES_HOST_PINNED (2g, reuses freed pinned granules with 0 Host OOM!).
+//   - Phase 0 (prefill): Step A releases pinned kv -> Step B D2H-saves w_hot back to PinnedPool -> 100% bit-exact CRC32!
+void test_m3_single_copy_release_on_move_and_kv_reuse() {
+  using namespace flyx::interfaces;
+  const size_t g = vmm::granularity(/*host=*/false, 0);
+  const uint32_t mask = object_class_bit(ObjectClass::dense_weights) |
+                        object_class_bit(ObjectClass::expert_group) |
+                        object_class_bit(ObjectClass::kv_exact);
+  PagedRuntime rt(/*device=*/-1, mask, {}, {}, /*register_audit=*/false);
+  rt.device_pool().set_cap_bytes(8 * g);
+  // Tight pinned cap: 4 granules = 8 MiB. Cannot hold w_hot (2g) + w_cold (1g) + kv (2g) = 5g simultaneously!
+  rt.host_pool().set_cap_bytes(4 * g);
+  rt.pageable_pool().set_cap_bytes(8 * g);
+
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int idx, int part, size_t bytes,
+                 bool persistent = false) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {owner, idx};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = persistent;
+    o.key = default_object_key(kind, o.owner, part);
+    return m.add_object(o);
+  };
+  const int w_hot  = add("w_hot",  ObjectKind::expert_group, OwnerKind::layer, 0, 0, 2 * g);
+  const int w_cold = add("w_cold", ObjectKind::expert_group, OwnerKind::layer, 0, 1, 1 * g);
+  const int kv     = add("kv",     ObjectKind::kv_exact,     OwnerKind::visit, 0, 0, 2 * g, true);
+  m.visits = 1;
+  ResourceStep s0;
+  s0.kind = StepKind::layer;
+  s0.visit = 0;
+  s0.physical_layer = 0;
+  s0.rows = 1;
+  s0.uses.push_back({w_hot,  0, 2 * g, Access::read, 0, 0, 0, 0});
+  s0.uses.push_back({w_cold, 0, 1 * g, Access::read, 0, 0, 0, 0});
+  s0.uses.push_back({kv,     0, 2 * g, Access::read_write, 0, 0, 0, 0});
+  m.steps.push_back(s0);
+
+  // 1. Seed objects at phase=2 and place w_hot (2g) + w_cold (1g) in PinnedPool (= 3g, 100% full!).
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  wp_load.host_pageable = {0, 0, 1};
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  ManifestRequest req_pre;
+  req_pre.phase = ManifestPhase::prefill;
+  req_pre.rows = 1;
+  req_pre.pass_rows = 1;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_pre, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+
+  const int tid_hot  = rt.find_object_by_key(m.objects[size_t(w_hot)].key);
+  const int tid_cold = rt.find_object_by_key(m.objects[size_t(w_cold)].key);
+  const int tid_kv   = rt.find_object_by_key(m.objects[size_t(kv)].key);
+  EXPECT(tid_hot >= 0 && tid_cold >= 0 && tid_kv >= 0);
+
+  auto crc32_buf = [](const uint8_t* p, size_t n) -> uint32_t {
+    uint32_t c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) {
+      c ^= p[i];
+      for (int b = 0; b < 8; ++b) c = (c >> 1) ^ (0xEDB88320u & (0u - (c & 1u)));
+    }
+    return ~c;
+  };
+  std::vector<uint8_t> pat_hot(2 * g), pat_cold(1 * g);
+  for (size_t i = 0; i < pat_hot.size(); ++i) pat_hot[i] = uint8_t((i * 17u + 3u) & 0xFFu);
+  for (size_t i = 0; i < pat_cold.size(); ++i) pat_cold[i] = uint8_t((i * 29u + 7u) & 0xFFu);
+  const uint32_t crc_hot = crc32_buf(pat_hot.data(), pat_hot.size());
+  const uint32_t crc_cold = crc32_buf(pat_cold.data(), pat_cold.size());
+
+  rt.objects().ensure_host_backing_range(tid_hot, 0, 2 * g, HostTier::pinned);
+  std::memcpy(rt.objects().get(tid_hot).host_ptr(), pat_hot.data(), 2 * g);
+  rt.objects().add_host_valid_range(tid_hot, 0, 2 * g);
+  rt.objects().ensure_host_backing_range(tid_cold, 0, 1 * g, HostTier::pinned);
+  std::memcpy(rt.objects().get(tid_cold).host_ptr(), pat_cold.data(), 1 * g);
+  rt.objects().add_host_valid_range(tid_cold, 0, 1 * g);
+  EXPECT(rt.host_pool().lent_bytes() == 3 * g);
+
+  // 2. Phase 1 (decode): w_hot single-copy resident (releases 2g pinned!), w_cold demotes pinned->pageable (frees 1g!),
+  //    kv takes 2g pinned host_read under the 3g cap (impossible without Step C release + demotion!).
+  flyx::plan::WalkPlan wp_dec = flyx::plan::floor_plan(m);
+  wp_dec.keep = {flyx::plan::Keep::resident, flyx::plan::Keep::host_read, flyx::plan::Keep::host_read};
+  wp_dec.ownership = {flyx::plan::OwnershipPolicy::single_copy, flyx::plan::OwnershipPolicy::single_copy,
+                      flyx::plan::OwnershipPolicy::single_copy};
+  wp_dec.host_tier = {int8_t(FLYX_RES_HOST_NONE), int8_t(FLYX_RES_HOST_PAGEABLE), int8_t(FLYX_RES_HOST_PINNED)};
+  const auto wr_dec = flyx::plan::walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  rt.load_plan(flat_dec.c_plan());
+
+  EXPECT(!rt.objects().get(tid_hot).has_host_backing());
+  EXPECT(rt.objects().get(tid_cold).host_tier == HostTier::pageable);
+  EXPECT(rt.objects().get(tid_kv).host_tier == HostTier::pinned);
+  EXPECT(rt.host_pool().lent_bytes() <= 3 * g);
+  EXPECT(crc32_buf(rt.objects().get(tid_cold).host_ptr(), 1 * g) == crc_cold);
+  std::vector<uint8_t> dev_readback(2 * g, 0);
+  CK(cudaMemcpy(dev_readback.data(), rt.resident_device_ptr(tid_hot), 2 * g, cudaMemcpyDeviceToHost));
+  EXPECT(crc32_buf(dev_readback.data(), dev_readback.size()) == crc_hot);
+
+  // 3. Phase 0 (prefill, fresh prompt): Step A releases 2g pinned kv -> Step B D2H-saves single-copy w_hot back to
+  //    PinnedPool (2g <= 3g cap!) with 100% bit-exact CRC32!
+  flyx::plan::WalkPlan wp_pre = flyx::plan::floor_plan(m);
+  wp_pre.keep = {flyx::plan::Keep::streamed, flyx::plan::Keep::streamed, flyx::plan::Keep::streamed};
+  wp_pre.host_pageable = {0, 1, 1};
+  wp_pre.stage_ahead = 1;
+  const auto wr_pre = flyx::plan::walk(m, wp_pre);
+  EXPECT(wr_pre.valid);
+  const auto flat_pre = flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre);
+  rt.load_plan(flat_pre.c_plan(), /*preserve_resident_kv=*/false);
+
+  EXPECT(rt.objects().get(tid_hot).host_tier == HostTier::pinned);
+  EXPECT(crc32_buf(rt.objects().get(tid_hot).host_ptr(), 2 * g) == crc_hot);
+  EXPECT(rt.objects().get(tid_cold).host_tier == HostTier::pageable);
+  EXPECT(crc32_buf(rt.objects().get(tid_cold).host_ptr(), 1 * g) == crc_cold);
+}
+
 }  // namespace
 
 int main() {
@@ -5185,6 +5312,7 @@ int main() {
   run("test_m1_pageable_pool_and_packed_tier_arenas", test_m1_pageable_pool_and_packed_tier_arenas);
   run("test_m1_pageable_kv_writeback_stage_pull_and_reload", test_m1_pageable_kv_writeback_stage_pull_and_reload);
   run("test_m2_dual_full_seesaw_10_rounds_crc32", test_m2_dual_full_seesaw_10_rounds_crc32);
+  run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;
