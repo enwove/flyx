@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -110,8 +111,10 @@ class ModelTreeBuilder {
                                    interfaces::ScratchSizingFn scratch_fn = {});
 
   // Append E packed ModuleKind::expert leaf children to `moe`, sharing packed_group_id = physical_layer.
+  // Optional `expert_prior` (length E) seeds each expert leaf's `prior_heat` from the model's trained routing prior.
   void add_packed_experts(interfaces::ModuleNode& moe, int physical_layer, const std::string& layer_prefix,
-                          int n_experts, int top_k, uint64_t total_expert_bytes, flyx_dtype dtype);
+                          int n_experts, int top_k, uint64_t total_expert_bytes, flyx_dtype dtype,
+                          std::span<const uint16_t> expert_prior = {});
 
   // Attach kv_exact (and optional rebuildable 2-bit kv_draft on global layers) to an attention leaf.
   static void add_kv_states(interfaces::ModuleNode& attn, const interfaces::KvCache& exact_kv,

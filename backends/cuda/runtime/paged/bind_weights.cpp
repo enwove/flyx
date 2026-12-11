@@ -49,151 +49,26 @@ bool is_weight_class(ObjectClass c) {
   return (kWeightClassesMask & object_class_bit(c)) != 0;
 }
 
-struct HostSlab {
-  uintptr_t vmm_va = 0;
-  uint64_t vmm_handle = 0;
-  size_t vmm_bytes = 0;
-  uint8_t* pageable_ptr = nullptr;
-  size_t logical_bytes = 0;
-  bool gpu_accessible = false;
-  bool ws_locked = false;
-  flyx_bmodel* owner = nullptr;
-
-  HostSlab() = default;
-  HostSlab(const HostSlab&) = delete;
-  HostSlab& operator=(const HostSlab&) = delete;
-  HostSlab(HostSlab&& o) noexcept
-      : vmm_va(std::exchange(o.vmm_va, 0)),
-        vmm_handle(std::exchange(o.vmm_handle, 0)),
-        vmm_bytes(std::exchange(o.vmm_bytes, 0)),
-        pageable_ptr(std::exchange(o.pageable_ptr, nullptr)),
-        logical_bytes(std::exchange(o.logical_bytes, 0)),
-        gpu_accessible(std::exchange(o.gpu_accessible, false)),
-        ws_locked(std::exchange(o.ws_locked, false)),
-        owner(std::exchange(o.owner, nullptr)) {}
-  HostSlab& operator=(HostSlab&& o) noexcept {
-    if (this != &o) {
-      release();
-      vmm_va = std::exchange(o.vmm_va, 0);
-      vmm_handle = std::exchange(o.vmm_handle, 0);
-      vmm_bytes = std::exchange(o.vmm_bytes, 0);
-      pageable_ptr = std::exchange(o.pageable_ptr, nullptr);
-      logical_bytes = std::exchange(o.logical_bytes, 0);
-      gpu_accessible = std::exchange(o.gpu_accessible, false);
-      ws_locked = std::exchange(o.ws_locked, false);
-      owner = std::exchange(o.owner, nullptr);
-    }
-    return *this;
+void check_pinned_room(flyx_bmodel* m, const PagedRuntime& rt, size_t need_bytes) {
+  if (!m || need_bytes == 0) return;
+  const size_t pool_free = rt.host_pool().free_bytes();
+  const size_t extra = need_bytes > pool_free ? (need_bytes - pool_free) : 0;
+  if (extra == 0) return;
+  uint64_t room = query_pinned_budget(m->opt);
+  if (m->opt.pinned_host_mb >= 0) {
+    const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
+    room = room > used ? (room - used) : 0;
   }
-  ~HostSlab() { release(); }
-
-  uint8_t* ptr() const { return vmm_va ? reinterpret_cast<uint8_t*>(vmm_va) : pageable_ptr; }
-
-  void allocate(flyx_bmodel* m, size_t bytes, bool host_pageable, int device, size_t gran) {
-    release();
-    if (!bytes) return;
-    owner = m;
-    logical_bytes = bytes;
-
-    if (!host_pageable) {
-      const size_t rounded = vmm::round_up(bytes, gran);
-      uint64_t room = query_pinned_budget(m->opt);
-      if (m->opt.pinned_host_mb >= 0) {
-        const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
-        room = room > used ? (room - used) : 0;
-      }
-      if (rounded > room) {
-        throw OutOfHostMemory("paged weight pinned allocation refused: needed " + std::to_string(rounded) +
-                              " B, pinned budget room " + std::to_string(room) + " B, shortfall " +
-                              std::to_string(rounded - room) + " B");
-      }
-      if (!ensure_commit_headroom(rounded)) {
-        throw OutOfHostMemory("paged weight pinned allocation refused: insufficient commit headroom for " +
-                              std::to_string(rounded) + " B");
-      }
-      try {
-        const auto& api = vmm::driver();
-        vmm_va = vmm::reserve(rounded);
-        vmm_handle = vmm::create(rounded, /*host=*/true, device);
-        vmm::check(api.map(vmm_va, rounded, 0, vmm_handle, 0), "mapping paged weight host slab");
-        vmm::access(vmm_va, rounded, device, /*cpu=*/true);
-        vmm_bytes = rounded;
-        gpu_accessible = true;
-        m->pinned_bytes.fetch_add(rounded, std::memory_order_relaxed);
-        m->pinned_weight_bytes.fetch_add(rounded, std::memory_order_relaxed);
-        m->host_bytes = size_add(m->host_bytes, rounded);
-        return;
-      } catch (const OutOfHostMemory&) {
-        if (vmm_handle) {
-          vmm::driver().unmap(vmm_va, rounded);
-          vmm::driver().release(vmm_handle);
-          vmm_handle = 0;
-        }
-        if (vmm_va) {
-          vmm::driver().free_va(vmm_va, rounded);
-          vmm_va = 0;
-        }
-        throw;
-      }
-    }
-
-    // Private pageable aligned host slab (allocated strictly when plan specifies host_pageable=1).
-    const size_t aligned_bytes = (bytes + 255) & ~size_t(255);
-#ifdef _WIN32
-    pageable_ptr = static_cast<uint8_t*>(_aligned_malloc(aligned_bytes, 256));
-#else
-    pageable_ptr = static_cast<uint8_t*>(std::aligned_alloc(256, aligned_bytes));
-#endif
-    if (!pageable_ptr) throw OutOfHostMemory("pageable host slab for paged weights");
-    gpu_accessible = false;
-    m->pageable_weight_bytes.fetch_add(aligned_bytes, std::memory_order_relaxed);
-    m->host_bytes = size_add(m->host_bytes, aligned_bytes);
+  if (extra > room) {
+    throw OutOfHostMemory("paged weight pinned allocation refused: needed " + std::to_string(extra) +
+                          " B, pinned budget room " + std::to_string(room) + " B, shortfall " +
+                          std::to_string(extra - room) + " B");
   }
-
-  void release() noexcept {
-    if (vmm_va) {
-      const auto& api = vmm::driver();
-      if (vmm_handle) {
-        (void)api.unmap(vmm_va, vmm_bytes);
-        (void)api.release(vmm_handle);
-        vmm_handle = 0;
-      }
-      (void)api.free_va(vmm_va, vmm_bytes);
-      vmm_va = 0;
-      if (owner) {
-        const size_t prev = owner->pinned_bytes.load(std::memory_order_relaxed);
-        owner->pinned_bytes.store(prev >= vmm_bytes ? prev - vmm_bytes : 0, std::memory_order_relaxed);
-        const size_t prev_pw = owner->pinned_weight_bytes.load(std::memory_order_relaxed);
-        owner->pinned_weight_bytes.store(prev_pw >= vmm_bytes ? prev_pw - vmm_bytes : 0, std::memory_order_relaxed);
-        owner->host_bytes = owner->host_bytes >= vmm_bytes ? owner->host_bytes - vmm_bytes : 0;
-      }
-      vmm_bytes = 0;
-    }
-    if (pageable_ptr) {
-      const size_t aligned_bytes = (logical_bytes + 255) & ~size_t(255);
-      if (ws_locked) {
-        unlock_working_set_range(pageable_ptr, aligned_bytes);
-        ws_locked = false;
-      }
-#ifdef _WIN32
-      _aligned_free(pageable_ptr);
-#else
-      std::free(pageable_ptr);
-#endif
-      pageable_ptr = nullptr;
-      if (owner) {
-        const size_t prev_pg = owner->pageable_weight_bytes.load(std::memory_order_relaxed);
-        owner->pageable_weight_bytes.store(prev_pg >= aligned_bytes ? prev_pg - aligned_bytes : 0,
-                                           std::memory_order_relaxed);
-        owner->host_bytes = owner->host_bytes >= aligned_bytes ? owner->host_bytes - aligned_bytes : 0;
-      }
-    }
-    logical_bytes = 0;
-    gpu_accessible = false;
-    ws_locked = false;
-    owner = nullptr;
+  if (!ensure_commit_headroom(extra)) {
+    throw OutOfHostMemory("paged weight pinned allocation refused: insufficient commit headroom for " +
+                          std::to_string(extra) + " B");
   }
-};
+}
 
 struct DenseObject {
   int tid = -1;
@@ -202,11 +77,11 @@ struct DenseObject {
   std::vector<int> weight_layers;    // all indices in LayerRing::weight_layers() sharing this physical layer
   std::vector<int> blocks;
   std::vector<LayerRing::PagedFixup> fixups;
-  HostSlab host;
   size_t packed_bytes = 0;
   uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
   bool currently_resident = false;
+  bool test_gpu_accessible = false;  // used only by synthetic from_test fixtures
 };
 
 struct ExpertGroupEntry {
@@ -215,8 +90,7 @@ struct ExpertGroupEntry {
   int first_expert = 0;
   int count = 0;
   ExpertAddressSpace::PagedGroupLayout layout;
-  uint8_t* host_ptr = nullptr;  // slice inside layer_host_pinned/layer_host_pageable or owned_host after B2 re-tier
-  HostSlab owned_host;        // allocated only when a group re-tiers post-migration (avoids copying existing pinned slab)
+  uint8_t* host_ptr = nullptr;  // cached mirror of ObjectTable::get(tid).host_ptr() (unified host_pool_/pageable_pool_)
   size_t packed_bytes = 0;
   size_t slab_bytes = 0;
   bool gpu_accessible = false;
@@ -229,10 +103,6 @@ struct ExpertLayer {
   int n_experts = 0;
   int group_experts = 0;
   ExpertAddressSpace::PagedGroupLayout layout;
-  // Two packed host slabs per physical layer (pinned VMM for pinned groups, private pageable for pageable groups),
-  // sliced back-to-back per tier so adjacent pulls within a tier coalesce into a single cudaMemcpyAsync.
-  HostSlab layer_host_pinned;
-  HostSlab layer_host_pageable;
   std::vector<ExpertGroupEntry> groups;
   static constexpr int kDevBasesSlots = 8;  // pinned host ring for zero-stall async dev_bases updates on compute stream
   const uint8_t** dev_bases = nullptr;   // device [n_groups]
@@ -247,6 +117,7 @@ struct ExpertLayer {
   std::vector<const uint8_t*> last_bases;
   std::vector<uint8_t> last_resident;
   std::vector<uint8_t> last_cpu_ok;
+  uint32_t* route_histogram = nullptr;  // device [2 * n_experts]: [0..E-1] prefill, [E..2*E-1] decode
   int resident_experts = 0;
 
   ExpertLayer() = default;
@@ -259,8 +130,6 @@ struct ExpertLayer {
         n_experts(o.n_experts),
         group_experts(o.group_experts),
         layout(std::move(o.layout)),
-        layer_host_pinned(std::move(o.layer_host_pinned)),
-        layer_host_pageable(std::move(o.layer_host_pageable)),
         groups(std::move(o.groups)),
         dev_bases(std::exchange(o.dev_bases, nullptr)),
         dev_hosts(std::exchange(o.dev_hosts, nullptr)),
@@ -272,6 +141,7 @@ struct ExpertLayer {
         last_bases(std::move(o.last_bases)),
         last_resident(std::move(o.last_resident)),
         last_cpu_ok(std::move(o.last_cpu_ok)),
+        route_histogram(std::exchange(o.route_histogram, nullptr)),
         resident_experts(o.resident_experts) {
     for (int s = 0; s < kDevBasesSlots; ++s) {
       base_slot_done[s] = std::exchange(o.base_slot_done[s], nullptr);
@@ -744,17 +614,12 @@ struct PagedWeightsState {
 };
 
 namespace {
-void sync_hybrid_planes_quiesced(PagedWeightsState& st) {
+void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) {
   if (!st.hybrid_pool) return;
   st.hybrid_pool->clear_planes();
-  auto reg = [&](const HostSlab& s) {
-    if (s.ptr() && s.logical_bytes > 0) st.hybrid_pool->register_readable_slab(s.ptr(), s.logical_bytes);
-  };
-  for (const auto& el : st.expert_layers) {
-    reg(el.layer_host_pinned);
-    reg(el.layer_host_pageable);
-    for (const auto& ge : el.groups) reg(ge.owned_host);
-  }
+  tbl.for_each_readable_expert_host_run([&](const uint8_t* base, size_t bytes) {
+    if (base && bytes > 0) st.hybrid_pool->register_readable_slab(base, bytes);
+  });
 }
 
 void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
@@ -846,7 +711,7 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
   st.owned_hybrid_K = max_K;
   st.owned_hybrid_N = max_N;
   st.hybrid_pool = st.owned_hybrid_pool.get();
-  sync_hybrid_planes_quiesced(st);
+  if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
   st.owned_hybrid_pool->tune(static_cast<volatile uint8_t*>(share_dev), /*start=*/128, /*ceiling=*/255,
                              /*per_token=*/false, /*spin_first=*/false, /*whole_pair=*/false,
                              /*both_modes=*/any_down);
@@ -904,8 +769,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                                  (migrate_experts ? m->offload->mapped_experts().paged_migratable_host_bytes() : 0);
   uint64_t peak_host_bytes = legacy_before;
   auto sample_peak_host = [&]() {
-    const uint64_t cur = m->pinned_weight_bytes.load(std::memory_order_relaxed) +
-                         m->pageable_weight_bytes.load(std::memory_order_relaxed) +
+    const uint64_t cur = tbl.weight_pinned_host_bytes() + tbl.weight_pageable_host_bytes() +
                          ring->paged_migratable_host_bytes() +
                          (migrate_experts ? m->offload->mapped_experts().paged_migratable_host_bytes() : 0);
     if (cur > peak_host_bytes) peak_host_bytes = cur;
@@ -1129,19 +993,24 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       obj.fixups = std::move(copied.fixups);
       st.resident_populated[tid] = slab_bytes;
     } else {
-      obj.host.allocate(m, slab_bytes, rec.host_pageable, st.device, st.host_granule);
+      const HostTier tier = rec.host_pageable ? HostTier::pageable : HostTier::pinned;
+      if (tier == HostTier::pinned) {
+        check_pinned_room(m, rt, vmm::round_up(slab_bytes, st.host_granule));
+      }
+      tbl.ensure_host_backing(tid, slab_bytes, tier);
+      uint8_t* const host_dst = tbl.get(tid).host_ptr();
       if (slab_bytes > probe.total_bytes) {
         // Zero-pad slack between packed weights and manifest logical_bytes so whole-object copies are deterministic.
-        if (obj.host.gpu_accessible)
-          CK(cudaMemsetAsync(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
+        if (tier == HostTier::pinned)
+          CK(cudaMemsetAsync(host_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes, st.copy_stream));
         else
-          std::memset(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
+          std::memset(host_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
       }
-      auto copied = ring->extract_blocks_for_paged(m, obj.blocks, obj.host.ptr(), slab_bytes, st.copy_stream);
+      auto copied = ring->extract_blocks_for_paged(m, obj.blocks, host_dst, slab_bytes, st.copy_stream);
       CK(cudaStreamSynchronize(st.copy_stream));
       sample_peak_host();
       obj.fixups = std::move(copied.fixups);
-      tbl.bind_external_host(tid, obj.host.ptr(), /*has_copy=*/true, slab_bytes);
+      tbl.add_host_valid_range(tid, 0, slab_bytes);
     }
     ring->release_paged_blocks(m, obj.blocks);
     sample_peak_host();
@@ -1247,17 +1116,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       else phase_b.push_back(std::move(pe));
     }
 
-    // Allocate up to two packed host slabs per physical layer (pinned VMM for rec.host_pageable==false,
-    // private pageable for rec.host_pageable==true), covering ONLY groups that move off GPU in at least one
-    // session plan; session-permanent resident groups migrate directly to fixed-VA VRAM with no host copy.
-    // Remaining groups per tier are sliced back-to-back so StepExecutor coalesces adjacent pulls cleanly.
+    // Allocate expert groups inside ObjectTable's unified 256B-packed Pinned/Pageable host arenas, allocating
+    // pinned groups in ascending index order first and pageable groups in ascending index order second so adjacent
+    // groups within each tier land strictly back-to-back for StepExecutor coalescing. Session-permanent resident
+    // groups migrate directly into fixed-VA VRAM with zero host allocation.
     auto copy_packed_layer = [&](PendingExpert& pe) {
       const int n_groups = int(pe.el.groups.size());
-      std::vector<size_t> group_off(size_t(n_groups), 0);
-      std::vector<uint8_t> group_pageable(size_t(n_groups), 0);
-      std::vector<uint8_t> group_no_host(size_t(n_groups), 0);
+      std::vector<int> pinned_gis, pageable_gis, no_host_gis;
       size_t total_pinned_bytes = 0;
-      size_t total_pageable_bytes = 0;
       for (int gi = 0; gi < n_groups; ++gi) {
         const int tid = (*pe.tids)[size_t(gi)];
         const auto& rec = tbl.get(tid);
@@ -1282,52 +1148,63 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         entry.packed_bytes = need;
         entry.slab_bytes = slab_bytes;
         if (rt.is_session_resident_object(tid)) {
-          group_no_host[size_t(gi)] = 1;
           entry.gpu_accessible = false;
+          no_host_gis.push_back(gi);
+        } else if (rec.host_pageable) {
+          entry.gpu_accessible = false;
+          pageable_gis.push_back(gi);
         } else {
-          entry.gpu_accessible = !rec.host_pageable;
-          group_pageable[size_t(gi)] = rec.host_pageable ? 1 : 0;
-          if (rec.host_pageable) {
-            group_off[size_t(gi)] = total_pageable_bytes;
-            total_pageable_bytes += slab_bytes;
-          } else {
-            group_off[size_t(gi)] = total_pinned_bytes;
-            total_pinned_bytes += slab_bytes;
-          }
+          entry.gpu_accessible = true;
+          pinned_gis.push_back(gi);
+          total_pinned_bytes += vmm::round_up(slab_bytes, size_t(256));
         }
       }
 
-      pe.el.layer_host_pinned.allocate(m, total_pinned_bytes, /*host_pageable=*/false, st.device, st.host_granule);
-      pe.el.layer_host_pageable.allocate(m, total_pageable_bytes, /*host_pageable=*/true, st.device, st.host_granule);
-      uint8_t* const pinned_base = pe.el.layer_host_pinned.ptr();
-      uint8_t* const pageable_base = pe.el.layer_host_pageable.ptr();
-      for (int gi = 0; gi < n_groups; ++gi) {
-        auto& entry = pe.el.groups[size_t(gi)];
-        if (group_no_host[size_t(gi)]) {
-          rt.pin_resident_object(entry.tid, entry.slab_bytes);
-          uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(entry.tid));
-          if (entry.slab_bytes > entry.packed_bytes) {
-            CK(cudaMemsetAsync(dev_dst + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes, st.copy_stream));
-          }
-          mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, dev_dst,
-                                        entry.slab_bytes, st.copy_stream);
-          st.resident_populated[entry.tid] = entry.slab_bytes;
-          entry.host_ptr = nullptr;
-          continue;
-        }
-        entry.host_ptr = (group_pageable[size_t(gi)] ? pageable_base : pinned_base) + group_off[size_t(gi)];
-        if (entry.slab_bytes > entry.packed_bytes) {
-          if (entry.gpu_accessible) {
-            CK(cudaMemsetAsync(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes,
-                               st.copy_stream));
-          } else {
-            std::memset(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes);
-          }
-        }
-        mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, entry.host_ptr,
-                                      entry.slab_bytes, st.copy_stream);
-        tbl.bind_external_host(entry.tid, entry.host_ptr, /*has_copy=*/true, entry.slab_bytes);
+      if (total_pinned_bytes > 0) {
+        check_pinned_room(m, rt, vmm::round_up(total_pinned_bytes, st.host_granule));
       }
+      for (int gi : pinned_gis) {
+        auto& entry = pe.el.groups[size_t(gi)];
+        tbl.ensure_host_backing(entry.tid, entry.slab_bytes, HostTier::pinned);
+        entry.host_ptr = tbl.get(entry.tid).host_ptr();
+        entry.gpu_accessible = tbl.get(entry.tid).is_host_gpu_accessible();
+      }
+      for (int gi : pageable_gis) {
+        auto& entry = pe.el.groups[size_t(gi)];
+        tbl.ensure_host_backing(entry.tid, entry.slab_bytes, HostTier::pageable);
+        entry.host_ptr = tbl.get(entry.tid).host_ptr();
+        entry.gpu_accessible = false;
+      }
+      for (int gi : no_host_gis) {
+        auto& entry = pe.el.groups[size_t(gi)];
+        rt.pin_resident_object(entry.tid, entry.slab_bytes);
+        uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(entry.tid));
+        if (entry.slab_bytes > entry.packed_bytes) {
+          CK(cudaMemsetAsync(dev_dst + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes, st.copy_stream));
+        }
+        mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, dev_dst,
+                                      entry.slab_bytes, st.copy_stream);
+        st.resident_populated[entry.tid] = entry.slab_bytes;
+        entry.host_ptr = nullptr;
+      }
+      auto copy_host_groups = [&](const std::vector<int>& gis, bool pinned) {
+        for (int gi : gis) {
+          auto& entry = pe.el.groups[size_t(gi)];
+          if (entry.slab_bytes > entry.packed_bytes) {
+            if (pinned) {
+              CK(cudaMemsetAsync(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes,
+                                 st.copy_stream));
+            } else {
+              std::memset(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes);
+            }
+          }
+          mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, entry.host_ptr,
+                                        entry.slab_bytes, st.copy_stream);
+          tbl.add_host_valid_range(entry.tid, 0, entry.slab_bytes);
+        }
+      };
+      copy_host_groups(pinned_gis, /*pinned=*/true);
+      copy_host_groups(pageable_gis, /*pinned=*/false);
     };
 
     auto finalize_expert_layer = [&](PendingExpert& pe) {
@@ -1343,7 +1220,24 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       for (int blk : pe.el.moe_blocks) {
         std::get<MoeBlock>(m->blocks[size_t(blk)]).mapped = nullptr;
       }
+      mapped_exp.reset_order_identity(*pe.old_pair);
       mapped_exp.release_layer_planes(m, *pe.old_pair);
+
+      // Paged experts are stored in pure logical ID order [0..E-1]: clear route_slots (zero indirection) and ensure
+      // every MoeBlock sharing this physical layer carries a shared device route_histogram[2 * E] for UnifiedPlanner.
+      uint32_t* shared_hist = nullptr;
+      for (int blk : pe.el.moe_blocks) {
+        auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+        if (moe.route_histogram) {
+          shared_hist = moe.route_histogram;
+          break;
+        }
+      }
+      if (!shared_hist && pe.el.n_experts > 0) {
+        shared_hist = m->alloc<uint32_t>(2 * size_t(pe.el.n_experts));
+        CK(cudaMemset(shared_hist, 0, 2 * size_t(pe.el.n_experts) * sizeof(uint32_t)));
+      }
+      pe.el.route_histogram = shared_hist;
 
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_bases), size_t(n_groups) * sizeof(const uint8_t*)));
       CK(cudaMalloc(reinterpret_cast<void**>(&pe.el.dev_hosts), size_t(n_groups) * sizeof(const uint8_t*)));
@@ -1365,6 +1259,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
 
       for (int blk : pe.el.moe_blocks) {
         auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+        moe.route_histogram = shared_hist;
+        moe.route_slots = nullptr;
         moe.paged_group_bases_dev = pe.el.dev_bases;
         moe.paged_group_hosts_dev = pe.el.dev_hosts;
         moe.paged_resident_dev = pe.el.dev_resident;
@@ -1425,7 +1321,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       }
     }
     if (st.hybrid_pool) {
-      sync_hybrid_planes_quiesced(st);
+      sync_hybrid_planes_quiesced(st, tbl);
       st.hybrid_pool->resume();
     }
   }
@@ -1471,18 +1367,23 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
           obj.fixups = std::move(probe.fixups);
           st.resident_populated[drafter_tid] = slab_bytes;
         } else {
-          obj.host.allocate(m, slab_bytes, rec.host_pageable, st.device, st.host_granule);
+          const HostTier tier = rec.host_pageable ? HostTier::pageable : HostTier::pinned;
+          if (tier == HostTier::pinned) {
+            check_pinned_room(m, rt, vmm::round_up(slab_bytes, st.host_granule));
+          }
+          tbl.ensure_host_backing(drafter_tid, slab_bytes, tier);
+          uint8_t* const host_dst = tbl.get(drafter_tid).host_ptr();
           for (const auto& pl : probe.planes) {
-            CK(cudaMemcpyAsync(obj.host.ptr() + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToHost, st.copy_stream));
+            CK(cudaMemcpyAsync(host_dst + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToHost, st.copy_stream));
           }
           CK(cudaStreamSynchronize(st.copy_stream));
           if (slab_bytes > probe.total_bytes) {
-            std::memset(obj.host.ptr() + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
+            std::memset(host_dst + probe.total_bytes, 0, slab_bytes - probe.total_bytes);
           }
           for (const auto& pl : probe.planes) m->release(pl.src, pl.bytes);
           sample_peak_host();
           obj.fixups = std::move(probe.fixups);
-          tbl.bind_external_host(drafter_tid, obj.host.ptr(), /*has_copy=*/true, slab_bytes);
+          tbl.add_host_valid_range(drafter_tid, 0, slab_bytes);
         }
         sample_peak_host();
         const size_t idx = st.dense_objs.size();
@@ -1494,25 +1395,22 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   st.migrated = true;
+  m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 
-  // Raise Windows' working-set minimum and VirtualLock private pageable weight slabs (not WDDM GPU pinned memory)
-  // so Windows' balance-set trimmer cannot compress (6-7 GB/s) or page out (1.2-4.4 GB/s) late-pass slabs like
-  // L18-L23 while they fit in RAM. Leave at least the plan's pinned host_pool + stage_ring + 1 GiB OS reserve
-  // unlocked so cudaHostAlloc / cuMemCreate(HOST) never contend against VirtualLock.
-  size_t pinned_total = 0, pageable_total = 0, no_host_resident_total = 0;
-  auto tally = [&](const HostSlab& s) {
-    if (s.vmm_va) pinned_total += s.vmm_bytes;
-    else if (s.pageable_ptr) pageable_total += (s.logical_bytes + 255) & ~size_t(255);
-  };
+  // Raise Windows' working-set minimum and VirtualLock committed pageable weight ranges (not WDDM GPU pinned memory)
+  // so Windows' balance-set trimmer cannot compress (6-7 GB/s) or page out (1.2-4.4 GB/s) late-pass weights while
+  // they fit in RAM. Leave at least the plan's pinned host_pool + stage_ring + 1 GiB OS reserve unlocked so
+  // cudaHostAlloc / cuMemCreate(HOST) never contend against VirtualLock.
+  const size_t pinned_total = tbl.weight_pinned_host_bytes();
+  const size_t pageable_total = tbl.weight_pageable_host_bytes();
+  size_t no_host_resident_total = 0;
   for (const auto& d : st.dense_objs) {
-    tally(d.host);
-    if (!d.host.ptr() && rt.is_session_resident_object(d.tid)) no_host_resident_total += tbl.get(d.tid).logical_bytes;
+    if (!tbl.get(d.tid).has_host_backing() && rt.is_session_resident_object(d.tid)) {
+      no_host_resident_total += tbl.get(d.tid).logical_bytes;
+    }
   }
   for (const auto& el : st.expert_layers) {
-    tally(el.layer_host_pinned);
-    tally(el.layer_host_pageable);
     for (const auto& ge : el.groups) {
-      tally(ge.owned_host);
       if (!ge.host_ptr && rt.is_session_resident_object(ge.tid)) no_host_resident_total += ge.slab_bytes;
     }
   }
@@ -1522,34 +1420,15 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     const ProcessMemorySample pm = sample_process_memory();
     const size_t cur_ws = size_t(pm.working_set_bytes);
     const size_t avail_phys = size_t(pm.avail_phys_bytes);
-    // pinned_total (migrated pinned weight slabs) is already allocated and deducted from avail_phys; only the
-    // remaining unallocated pinned peak (host_pool KV/row scratch + staging ring) plus 1 GiB OS reserve needs room.
     const size_t rem_pinned_need =
         rt.reserved_host_pool_bytes() > pinned_total ? (rt.reserved_host_pool_bytes() - pinned_total) : 0;
     const size_t pinned_headroom_needed = rem_pinned_need + (size_t(1) << 30);
-    // Physical RAM already backing this process's working set plus free/standby physical RAM minus the
-    // remaining pinned/OS reserve bounds how much private pageable weight RAM may be locked in the working set.
     const size_t lock_budget =
         (cur_ws + avail_phys > pinned_headroom_needed)
             ? std::min(pageable_total, cur_ws + avail_phys - pinned_headroom_needed)
             : 0;
     if (lock_budget > 0) {
-      const size_t floor_target = std::max(cur_ws, lock_budget) + (size_t(256) << 20);
-      ws_floor = set_working_set_floor(floor_target);
-      auto try_lock = [&](HostSlab& s) {
-        if (!s.pageable_ptr || s.ws_locked || s.logical_bytes == 0) return;
-        const size_t ab = (s.logical_bytes + 255) & ~size_t(255);
-        if (ws_locked_total + ab > lock_budget) return;
-        if (lock_working_set_range(s.pageable_ptr, ab)) {
-          s.ws_locked = true;
-          ws_locked_total += ab;
-        }
-      };
-      for (auto& d : st.dense_objs) try_lock(d.host);
-      for (auto& el : st.expert_layers) {
-        try_lock(el.layer_host_pageable);
-        for (auto& ge : el.groups) try_lock(ge.owned_host);
-      }
+      ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     }
   }
   if (pageable_total > 0) {
@@ -1851,11 +1730,15 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
   };
 
+  auto dense_gpu_accessible = [&](const DenseObject& obj, const ObjectRecord& rec) -> bool {
+    return st.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+  };
+
   for (const auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
     const bool resident = is_object_resident(rt, obj.tid);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
-    const uint8_t* hptr = obj.host.ptr() ? obj.host.ptr() : (st.from_test ? rec.host_ptr() : nullptr);
+    const uint8_t* hptr = rec.host_ptr();
     if (!hptr) {
       if (!resident && !lists.steps.empty()) {
         throw std::logic_error("paged bind_weights: object " + rec.name +
@@ -1863,11 +1746,15 @@ void bind_paged_weights(flyx_bmodel* m) {
       }
       continue;
     }
-    check_tier_invariant(rec, resident, streamed, !obj.host.gpu_accessible, "object");
+    check_tier_invariant(rec, resident, streamed, !dense_gpu_accessible(obj, rec), "object");
   }
-  for (const auto& el : st.expert_layers) {
-    for (const auto& ge : el.groups) {
+  for (auto& el : st.expert_layers) {
+    for (auto& ge : el.groups) {
       const auto& rec = tbl.get(ge.tid);
+      if (!st.from_test) {
+        ge.host_ptr = rec.host_ptr();
+        ge.gpu_accessible = rec.is_host_gpu_accessible();
+      }
       const bool resident = is_object_resident(rt, ge.tid);
       const bool streamed = !resident && streamed_tids.count(ge.tid) != 0;
       if (!ge.host_ptr) {
@@ -1884,6 +1771,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   bool any_copy = false;
   bool any_ptr_changed = false;
   size_t resident_copied_bytes = 0;
+  std::vector<int> release_host_after_copy;
   const auto pop_t0 = std::chrono::steady_clock::now();
 
   if (!st.from_test && !lists.steps.empty()) {
@@ -1892,18 +1780,14 @@ void bind_paged_weights(flyx_bmodel* m) {
       const auto& rec = tbl.get(obj.tid);
       const bool resident = is_object_resident(rt, obj.tid);
       const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
-      if (!resident && !streamed && !obj.host.gpu_accessible) {
-        if (!obj.host.ptr()) {
+      if (!resident && !streamed && !rec.is_host_gpu_accessible()) {
+        if (!rec.has_host_backing()) {
           throw std::logic_error("paged bind_weights: object " + rec.name +
                                  " has no host copy and cannot re-tier to pinned host");
         }
-        const size_t copy_bytes = obj.host.logical_bytes > 0 ? obj.host.logical_bytes : rec.logical_bytes;
-        HostSlab next_host;
-        next_host.allocate(m, copy_bytes, /*host_pageable=*/false, st.device, st.host_granule);
-        if (copy_bytes > 0 && obj.host.ptr()) std::memcpy(next_host.ptr(), obj.host.ptr(), copy_bytes);
-        obj.host = std::move(next_host);
-        tbl.bind_external_host(obj.tid, obj.host.ptr(), /*has_copy=*/true, copy_bytes);
-        tbl.set_host_pageable(obj.tid, false);
+        const size_t copy_bytes = rec.logical_bytes;
+        check_pinned_room(m, rt, vmm::round_up(copy_bytes, st.host_granule));
+        tbl.retier_host_backing(obj.tid, HostTier::pinned);
         st.last_retier_bytes += copy_bytes;
         ++st.last_retier_moves;
       }
@@ -1911,64 +1795,32 @@ void bind_paged_weights(flyx_bmodel* m) {
 
     for (auto& el : st.expert_layers) {
       std::vector<int> retier_idxs;
-      std::vector<uint8_t> moving(el.groups.size(), 0);
+      size_t layer_need_bytes = 0;
       for (int gi = 0; gi < int(el.groups.size()); ++gi) {
         const auto& ge = el.groups[size_t(gi)];
+        const auto& rec = tbl.get(ge.tid);
         const bool resident = is_object_resident(rt, ge.tid);
         const bool streamed = !resident && streamed_tids.count(ge.tid) != 0;
-        if (!resident && !streamed && !ge.gpu_accessible) {
-          if (!ge.host_ptr) {
-            throw std::logic_error("paged bind_weights: expert_group " + tbl.get(ge.tid).name +
+        if (!resident && !streamed && !rec.is_host_gpu_accessible()) {
+          if (!rec.has_host_backing()) {
+            throw std::logic_error("paged bind_weights: expert_group " + rec.name +
                                    " has no host copy and cannot re-tier to pinned host");
           }
           retier_idxs.push_back(gi);
-          moving[size_t(gi)] = 1;
+          layer_need_bytes += vmm::round_up(ge.slab_bytes, size_t(256));
         }
       }
       if (retier_idxs.empty()) continue;
 
-      std::vector<HostSlab> new_slabs(retier_idxs.size());
-      for (size_t k = 0; k < retier_idxs.size(); ++k) {
-        const auto& ge = el.groups[size_t(retier_idxs[k])];
-        new_slabs[k].allocate(m, ge.slab_bytes, /*host_pageable=*/false, st.device, st.host_granule);
-        if (ge.slab_bytes > 0 && ge.host_ptr) std::memcpy(new_slabs[k].ptr(), ge.host_ptr, ge.slab_bytes);
-      }
-
-      size_t rem_pageable_bytes = 0;
-      for (int gi = 0; gi < int(el.groups.size()); ++gi) {
-        if (!el.groups[size_t(gi)].gpu_accessible && !moving[size_t(gi)]) {
-          rem_pageable_bytes += el.groups[size_t(gi)].slab_bytes;
-        }
-      }
-      HostSlab next_pageable;
-      if (rem_pageable_bytes > 0) {
-        next_pageable.allocate(m, rem_pageable_bytes, /*host_pageable=*/true, st.device, st.host_granule);
-        size_t off = 0;
-        for (int gi = 0; gi < int(el.groups.size()); ++gi) {
-          auto& ge = el.groups[size_t(gi)];
-          if (!ge.gpu_accessible && !moving[size_t(gi)]) {
-            if (ge.slab_bytes > 0 && ge.host_ptr) std::memcpy(next_pageable.ptr() + off, ge.host_ptr, ge.slab_bytes);
-            ge.host_ptr = next_pageable.ptr() + off;
-            tbl.bind_external_host(ge.tid, ge.host_ptr, /*has_copy=*/true, ge.slab_bytes);
-            off += ge.slab_bytes;
-          }
-        }
-      }
-
-      for (size_t k = 0; k < retier_idxs.size(); ++k) {
-        auto& ge = el.groups[size_t(retier_idxs[k])];
-        ge.owned_host = std::move(new_slabs[k]);
-        ge.host_ptr = ge.owned_host.ptr();
-        ge.gpu_accessible = true;
-        tbl.bind_external_host(ge.tid, ge.host_ptr, /*has_copy=*/true, ge.slab_bytes);
-        tbl.set_host_pageable(ge.tid, false);
+      check_pinned_room(m, rt, vmm::round_up(layer_need_bytes, st.host_granule));
+      for (int gi : retier_idxs) {
+        auto& ge = el.groups[size_t(gi)];
+        tbl.retier_host_backing(ge.tid, HostTier::pinned);
+        const auto& rec = tbl.get(ge.tid);
+        ge.host_ptr = rec.host_ptr();
+        ge.gpu_accessible = rec.is_host_gpu_accessible();
         st.last_retier_bytes += ge.slab_bytes;
         ++st.last_retier_moves;
-      }
-      if (rem_pageable_bytes > 0) {
-        el.layer_host_pageable = std::move(next_pageable);
-      } else {
-        el.layer_host_pageable.release();
       }
 
       std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
@@ -1979,9 +1831,10 @@ void bind_paged_weights(flyx_bmodel* m) {
       any_ptr_changed = true;
     }
     if (st.last_retier_moves > 0) {
+      m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
       if (st.hybrid_pool) {
         st.hybrid_pool->quiesce();
-        sync_hybrid_planes_quiesced(st);
+        sync_hybrid_planes_quiesced(st, tbl);
         st.hybrid_pool->resume();
       }
       const auto retier_t1 = std::chrono::steady_clock::now();
@@ -2015,6 +1868,11 @@ void bind_paged_weights(flyx_bmodel* m) {
       any_copy = true;
       resident_copied_bytes += n;
     }
+    // Single-copy ownership (M2/M3): once this resident object is populated on GPU, release its host backing
+    // right after st.copy_stream synchronizes (returning host granules to host_pool_ / pageable_pool_).
+    if (!st.from_test && rec.release_host_on_move && rec.has_host_backing() && !rec.external_host) {
+      release_host_after_copy.push_back(tid);
+    }
     return true;
   };
 
@@ -2023,8 +1881,9 @@ void bind_paged_weights(flyx_bmodel* m) {
   //    arena addresses at each prefill step by rebind_step_weight_pointers().
   for (auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
-    const uint8_t* hptr = obj.host.ptr() ? obj.host.ptr() : rec.host_ptr();
-    const bool resident = populate_if_resident(obj.tid, hptr, obj.host.gpu_accessible);
+    const uint8_t* hptr = rec.host_ptr();
+    const bool gpu_acc = dense_gpu_accessible(obj, rec);
+    const bool resident = populate_if_resident(obj.tid, hptr, gpu_acc);
     const bool streamed = !resident && streamed_tids.count(obj.tid) != 0;
     uint8_t* target_base = nullptr;
     if (resident) {
@@ -2032,12 +1891,12 @@ void bind_paged_weights(flyx_bmodel* m) {
     } else if (streamed) {
       target_base = rec.fixed_device_ptr();
     } else {
-      if (!st.from_test && !obj.host.gpu_accessible && !lists.steps.empty()) {
+      if (!st.from_test && !gpu_acc && !lists.steps.empty()) {
         throw std::logic_error("paged bind_weights: host_read " + rec.name +
                                " is not in GPU-accessible pinned memory");
       }
-      // host_read (or phase-2 reservation before decode plan): point at GPU-accessible host slab if available.
-      target_base = obj.host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
+      // host_read (or phase-2 reservation before decode plan): point at GPU-accessible host backing if available.
+      target_base = gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr();
     }
     obj.currently_resident = resident;
     obj.baseline_base = target_base;
@@ -2181,12 +2040,14 @@ void bind_paged_weights(flyx_bmodel* m) {
       std::unordered_map<int, HostRef> host_by_tid;
       host_by_tid.reserve(st.dense_objs.size() + st.expert_layers.size() * 16);
       for (const auto& d : st.dense_objs) {
-        const uint8_t* ptr = d.host.ptr() ? d.host.ptr() : tbl.get(d.tid).host_ptr();
-        if (ptr) host_by_tid[d.tid] = {ptr, d.host.gpu_accessible};
+        const auto& rec = tbl.get(d.tid);
+        const uint8_t* ptr = rec.host_ptr();
+        if (ptr) host_by_tid[d.tid] = {ptr, dense_gpu_accessible(d, rec)};
       }
       for (const auto& el : st.expert_layers) {
         for (const auto& ge : el.groups) {
-          const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : tbl.get(ge.tid).host_ptr();
+          const auto& rec = tbl.get(ge.tid);
+          const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : rec.host_ptr();
           if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
         }
       }
@@ -2206,6 +2067,42 @@ void bind_paged_weights(flyx_bmodel* m) {
   if (any_copy) {
     CK(cudaStreamSynchronize(st.copy_stream));
     st.copy_ring.clear_pending();
+  }
+  if (!release_host_after_copy.empty()) {
+    std::unordered_set<int> released_set(release_host_after_copy.begin(), release_host_after_copy.end());
+    for (int tid : released_set) {
+      tbl.release_host_backing(tid);
+    }
+    // Refresh cached host_ptr / dev_hosts on any expert layer whose resident experts released host backing.
+    bool any_dev_hosts_updated = false;
+    for (auto& el : st.expert_layers) {
+      bool layer_touched = false;
+      for (auto& ge : el.groups) {
+        if (released_set.count(ge.tid) != 0) {
+          ge.host_ptr = tbl.get(ge.tid).host_ptr();
+          ge.gpu_accessible = tbl.get(ge.tid).is_host_gpu_accessible();
+          layer_touched = true;
+        }
+      }
+      if (layer_touched && el.dev_hosts) {
+        std::vector<const uint8_t*> host_ptrs(el.groups.size(), nullptr);
+        for (size_t gi = 0; gi < el.groups.size(); ++gi) host_ptrs[gi] = el.groups[gi].host_ptr;
+        CK(cudaMemcpyAsync(el.dev_hosts, host_ptrs.data(), el.groups.size() * sizeof(const uint8_t*),
+                           cudaMemcpyHostToDevice, st.copy_stream));
+        any_dev_hosts_updated = true;
+      }
+    }
+    if (any_dev_hosts_updated) CK(cudaStreamSynchronize(st.copy_stream));
+    if (st.hybrid_pool) {
+      st.hybrid_pool->quiesce();
+      sync_hybrid_planes_quiesced(st, tbl);
+      st.hybrid_pool->resume();
+    }
+    m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
+  }
+  // Always keep m->pinned_weight_bytes in sync with ObjectTable (e.g. after single-copy D2H retirements in load_plan).
+  if (!st.from_test) {
+    m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   }
   if (rt.plan_phase() == 1u) {
     std::vector<uint8_t*> cur_dense_sig;
@@ -2350,14 +2247,15 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
   if (rt.has_shared_phase_pool() && plan->phase != rt.plan_phase()) return true;
   for (const auto& obj : st.dense_objs) {
     const auto& rec = tbl.get(obj.tid);
+    const bool gpu_acc = st.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
     const auto it = next_resident_bytes.find(obj.tid);
     const bool will_res = (it != next_resident_bytes.end());
     if (will_res != obj.currently_resident) return true;
     if (will_res && it->second != rec.logical_bytes) return true;
     const bool will_stream = !will_res && next_streamed.count(obj.tid) != 0;
-    if (!will_res && !will_stream && !obj.host.gpu_accessible) return true;  // B2 re-tier needed
+    if (!will_res && !will_stream && !gpu_acc) return true;  // B2 re-tier needed
     uint8_t* will_base = (will_res || will_stream) ? rec.fixed_device_ptr()
-                                                   : (obj.host.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr());
+                                                   : (gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr());
     if (will_base != obj.last_bound_base) return true;
   }
   for (const auto& el : st.expert_layers) {
@@ -2550,12 +2448,14 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
     };
     std::unordered_map<int, HostInfo> host_by_tid;
     for (const auto& d : st.dense_objs) {
-      const uint8_t* ptr = d.host.ptr() ? d.host.ptr() : tbl.get(d.tid).host_ptr();
-      if (ptr) host_by_tid[d.tid] = {ptr, d.host.gpu_accessible};
+      const auto& rec = tbl.get(d.tid);
+      const uint8_t* ptr = rec.host_ptr();
+      if (ptr) host_by_tid[d.tid] = {ptr, st.from_test ? d.test_gpu_accessible : rec.is_host_gpu_accessible()};
     }
     for (const auto& el : st.expert_layers) {
       for (const auto& ge : el.groups) {
-        const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : tbl.get(ge.tid).host_ptr();
+        const auto& rec = tbl.get(ge.tid);
+        const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : rec.host_ptr();
         if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
       }
     }
@@ -2628,12 +2528,14 @@ void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists) 
   };
   std::unordered_map<int, HostInfo> host_by_tid;
   for (const auto& d : st.dense_objs) {
-    const uint8_t* ptr = d.host.ptr() ? d.host.ptr() : tbl.get(d.tid).host_ptr();
-    if (ptr) host_by_tid[d.tid] = {ptr, d.host.gpu_accessible};
+    const auto& rec = tbl.get(d.tid);
+    const uint8_t* ptr = rec.host_ptr();
+    if (ptr) host_by_tid[d.tid] = {ptr, st.from_test ? d.test_gpu_accessible : rec.is_host_gpu_accessible()};
   }
   for (const auto& el : st.expert_layers) {
     for (const auto& ge : el.groups) {
-      const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : tbl.get(ge.tid).host_ptr();
+      const auto& rec = tbl.get(ge.tid);
+      const uint8_t* ptr = ge.host_ptr ? ge.host_ptr : rec.host_ptr();
       if (ptr) host_by_tid[ge.tid] = {ptr, ge.gpu_accessible};
     }
   }
@@ -2774,6 +2676,15 @@ int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* mo
       }
     }
     if (!match) continue;
+    if (el.group_experts > 0) {
+      const int gi = expert / el.group_experts;
+      if (gi >= 0 && size_t(gi) < el.groups.size()) {
+        const auto& ge = el.groups[size_t(gi)];
+        if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
+          return ge.gpu_accessible ? 1 : 0;
+        }
+      }
+    }
     for (const auto& ge : el.groups) {
       if (expert >= ge.first_expert && expert < ge.first_expert + ge.count) {
         return ge.gpu_accessible ? 1 : 0;
@@ -2782,6 +2693,44 @@ int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* mo
     return -1;
   }
   return -1;
+}
+
+int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
+                           uint64_t* per_expert, int32_t n_per_expert) {
+  if (!has_paged_weights(m) || !moe || !moe->route_histogram || moe->n_experts <= 0) return -1;
+  if (n_per_expert < 0 || (n_per_expert > 0 && !per_expert)) return -1;
+  const auto& st = *m->paged_weights;
+  const ExpertLayer* found = nullptr;
+  for (const auto& el : st.expert_layers) {
+    for (int blk : el.moe_blocks) {
+      if (&std::get<MoeBlock>(m->blocks[size_t(blk)]) == moe) {
+        found = &el;
+        break;
+      }
+    }
+    if (found) break;
+  }
+  if (!found) return -1;
+  const int E = moe->n_experts;
+  std::vector<uint32_t> live(size_t(E) * 2, 0);
+  if (cudaMemcpy(live.data(), moe->route_histogram, live.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost) !=
+      cudaSuccess) {
+    return -1;
+  }
+  uint64_t cold_distinct = 0;
+  uint64_t cold_rows = 0;
+  for (int e = 0; e < E; ++e) {
+    const uint64_t hits = uint64_t(live[size_t(e)]) + uint64_t(live[size_t(E + e)]);
+    if (per_expert && e < n_per_expert) per_expert[size_t(e)] = hits;
+    const bool is_res = (size_t(e) < found->last_resident.size() && found->last_resident[size_t(e)] != 0);
+    if (!is_res && hits > 0) {
+      ++cold_distinct;
+      cold_rows += hits;
+    }
+  }
+  if (out_distinct) *out_distinct = cold_distinct;
+  if (out_rows) *out_rows = cold_rows;
+  return 0;
 }
 
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index) {
@@ -2881,8 +2830,10 @@ uint8_t* resolve_step_weight_base(const PagedRuntime& rt, const ObjectTable& tbl
   return host_gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
 }
 
-void rebind_dense_obj(DenseObject& obj, const PagedRuntime& rt, const ObjectTable& tbl) {
-  uint8_t* target = resolve_step_weight_base(rt, tbl, obj.tid, obj.packed_bytes, obj.host.gpu_accessible);
+void rebind_dense_obj(DenseObject& obj, const PagedRuntime& rt, const ObjectTable& tbl, bool from_test) {
+  const auto& rec = tbl.get(obj.tid);
+  const bool gpu_acc = from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+  uint8_t* target = resolve_step_weight_base(rt, tbl, obj.tid, obj.packed_bytes, gpu_acc);
   if (target != obj.last_bound_base) {
     for (const auto& fix : obj.fixups) fix.set(target + fix.offset);
     obj.last_bound_base = target;
@@ -2898,21 +2849,22 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
   PagedWeightsState& wst = *m->paged_weights;
 
   if (step_kind == FLYX_RES_STEP_EMBED) {
-    if (wst.embed_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.embed_obj_idx)], rt, tbl);
+    if (wst.embed_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.embed_obj_idx)], rt, tbl, wst.from_test);
     return;
   }
   if (step_kind == FLYX_RES_STEP_HEAD) {
-    if (wst.head_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl);
+    if (wst.head_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl, wst.from_test);
     return;
   }
   if (step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step_kind == FLYX_RES_STEP_DRAFTER_ROUND) {
-    if (wst.drafter_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.drafter_obj_idx)], rt, tbl);
+    if (wst.drafter_obj_idx >= 0)
+      rebind_dense_obj(wst.dense_objs[size_t(wst.drafter_obj_idx)], rt, tbl, wst.from_test);
     return;
   }
   if (step_kind != FLYX_RES_STEP_LAYER || physical_layer < 0) return;
 
   if (auto dit = wst.phys_to_dense.find(physical_layer); dit != wst.phys_to_dense.end()) {
-    rebind_dense_obj(wst.dense_objs[dit->second], rt, tbl);
+    rebind_dense_obj(wst.dense_objs[dit->second], rt, tbl, wst.from_test);
   }
   if (auto eit = wst.phys_to_expert.find(physical_layer); eit != wst.phys_to_expert.end()) {
     ExpertLayer& el = wst.expert_layers[eit->second];
@@ -2967,7 +2919,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     obj.kind = static_cast<ObjectClass>(d.kind);
     obj.layer_index = d.layer_index;
     obj.packed_bytes = d.packed_bytes;
-    obj.host.gpu_accessible = d.gpu_accessible;
+    obj.test_gpu_accessible = d.gpu_accessible;
     if (d.target_ptr) {
       uint8_t** slot = d.target_ptr;
       obj.fixups.push_back({d.fixup_offset, [slot](uint8_t* p) { *slot = p; }});
@@ -3038,6 +2990,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     st.expert_layers.push_back(std::move(el));
   }
   st.migrated = true;
+  m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 }
 
 }  // namespace flyx::cuda::paged

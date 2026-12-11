@@ -62,6 +62,7 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work) {
   preq.bound_model = &bound_model_;
   preq.state = state;
   preq.speeds = ctx_.speeds;
+  preq.expert_heat = ctx_.expert_heat;
   preq.work = work;
   preq.build_manifest = build_manifest;
   preq.budget_for_shape = ctx_.budget_for_shape;

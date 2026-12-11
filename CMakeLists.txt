@@ -211,6 +211,7 @@ add_library(flyx_core STATIC
   core/plan/residency_solver.cpp
   core/plan/resource_walk.cpp
   core/plan/stream_arena.cpp
+  core/plan/expert_heat.cpp
   core/plan/unified_planner.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp

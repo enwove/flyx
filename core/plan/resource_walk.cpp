@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -69,16 +70,26 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     uint64_t len = 0;
     int slot = -1;
   };
-  struct PendingStage {
-    int object;
-    int slice;
-    uint64_t offset;
-    uint64_t bytes;
-    int alloc_id;
+  struct StageKey {
+    int object = -1;
+    int slice = 0;
+    uint64_t offset = 0;
+    uint64_t bytes = 0;
+    bool operator==(const StageKey& o) const = default;
+  };
+  struct StageKeyHash {
+    size_t operator()(const StageKey& k) const noexcept {
+      uint64_t h = uint64_t(uint32_t(k.object)) * 11400714819323198485ull;
+      h ^= uint64_t(uint32_t(k.slice)) * 14029467366897019727ull;
+      h ^= k.offset * 1609587929392839161ull;
+      h ^= k.bytes * 9650029242287828579ull;
+      return size_t(h ^ (h >> 33));
+    }
   };
 
   std::vector<Op> ops;
-  std::deque<PendingStage> pending;
+  std::unordered_map<StageKey, std::deque<int>, StageKeyHash> pending;
+  std::unordered_set<int> staged_objs;
   std::vector<uint64_t> alloc_len;
   std::vector<int> alloc_slot;
   std::vector<uint8_t> alloc_released;
@@ -95,22 +106,24 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
       alloc_len.push_back(len);
       alloc_slot.push_back(-1);
       alloc_released.push_back(0);
-      pending.push_back({p.object, p.slice, p.offset, p.bytes, id});
+      staged_objs.insert(p.object);
+      pending[{p.object, p.slice, p.offset, p.bytes}].push_back(id);
       ops.push_back({OpKind::alloc, id, len, -1});
       live_now += len;
       peak_live = std::max(peak_live, live_now);
     }
   };
   auto emit_pull = [&](const std::vector<Piece>& pieces, int slot) {
+    if (pending.empty()) return;
     for (const Piece& p : pieces) {
-      if (p.bytes == 0) continue;
-      for (auto it = pending.begin(); it != pending.end(); ++it) {
-        if (it->object == p.object && it->slice == p.slice && it->offset == p.offset && it->bytes == p.bytes) {
-          alloc_slot[size_t(it->alloc_id)] = slot;
-          ops.push_back({OpKind::tag, it->alloc_id, 0, slot});
-          pending.erase(it);
-          break;
-        }
+      if (p.bytes == 0 || staged_objs.count(p.object) == 0) continue;
+      auto it = pending.find({p.object, p.slice, p.offset, p.bytes});
+      if (it != pending.end() && !it->second.empty()) {
+        const int aid = it->second.front();
+        it->second.pop_front();
+        if (it->second.empty()) pending.erase(it);
+        alloc_slot[size_t(aid)] = slot;
+        ops.push_back({OpKind::tag, aid, 0, slot});
       }
     }
   };
@@ -271,7 +284,9 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   }
 
   // The pieces and their uses, in step order (uses of one piece inside one step merge).
-  std::map<std::pair<int, int>, std::vector<PieceUse>> pieces;
+  // Fast flat vector for slice==0 (~99.9% of objects) with std::map fallback for slice>0 to avoid RB-tree overhead.
+  std::vector<std::vector<PieceUse>> slice0_pieces(m.objects.size());
+  std::map<std::pair<int, int>, std::vector<PieceUse>> extra_pieces;
   for (size_t s = 0; s < n; ++s) {
     for (const auto& u : m.steps[s].uses) {
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) return invalid("a use names no object");
@@ -292,7 +307,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         w_end = w_begin + wb;
       }
 
-      auto& list = pieces[{u.object, u.slice}];
+      auto& list = (u.slice == 0) ? slice0_pieces[size_t(u.object)] : extra_pieces[{u.object, u.slice}];
       if (!list.empty() && list.back().step == int(s)) {
         PieceUse& p = list.back();
         if (r_end > r_begin) {
@@ -383,19 +398,19 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
 
-  for (const auto& [key, uses] : pieces) {
+  auto process_piece = [&](std::pair<int, int> key, const std::vector<PieceUse>& uses) {
     const ResourceObject& o = m.objects[size_t(key.first)];
     const Keep how = plan.keep[size_t(key.first)];
     host_first_use[size_t(key.first)] = std::min(host_first_use[size_t(key.first)], uses.front().step);
     host_last_use[size_t(key.first)] = std::max(host_last_use[size_t(key.first)], uses.back().step);
-    if (how == Keep::resident) continue;
+    if (how == Keep::resident) return;
     if (how == Keep::host_read) {
       for (const PieceUse& u : uses) {
         const uint64_t b = u.in_place ? u.in_place : u.bytes();
         r.steps[size_t(u.step)].host_read_bytes += b;
         r.host_read_total += b;
       }
-      continue;
+      return;
     }
     if (how == Keep::lent) {
       uint64_t r_begin = uses.front().read_begin, r_end = uses.front().read_end;
@@ -416,7 +431,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       for (int s = first; s <= last; ++s) item(s, key.first, key.second, Keep::lent, false, bytes);
       r.steps[size_t(first)].allocate.push_back({key.first, key.second, bytes, r_begin});
       r.steps[size_t(last)].release.push_back({key.first, key.second, bytes, r_begin});
-      continue;
+      return;
     }
     // streamed: runs of steps, split where the piece is not used (or one run where the plan holds it)
     const bool hold = !plan.hold_between_uses.empty() && plan.hold_between_uses[size_t(key.first)];
@@ -603,6 +618,16 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       g.repull_d2h = uses[i].has_write ? uses[i].write_bytes() : 0;
       r.gaps.push_back(g);
     }
+  };
+  for (int oid = 0; oid < int(m.objects.size()); ++oid) {
+    if (!slice0_pieces[size_t(oid)].empty()) {
+      process_piece({oid, 0}, slice0_pieces[size_t(oid)]);
+    }
+    if (!extra_pieces.empty()) {
+      for (auto it = extra_pieces.lower_bound({oid, 1}); it != extra_pieces.end() && it->first.first == oid; ++it) {
+        process_piece(it->first, it->second);
+      }
+    }
   }
 
   // Live host-backed peak: a persistent object and a weight object's host copy live for the whole pass (their
@@ -611,8 +636,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   // final), and the walk frees it there via release_host. host_bytes_ever_needed stays the plain sum for callers
   // that need the ever-touched total; the peak is the number pinned-pool sizing and fit checks must use.
   {
-    std::vector<std::array<uint64_t, 12>> host_by_step(n);
-    for (auto& a : host_by_step) a.fill(0);
+    std::vector<std::array<int64_t, 12>> host_diff(n + 1);
+    for (auto& a : host_diff) a.fill(0);
     for (const ResourceObject& o : m.objects) {
       if (!needs_host[size_t(o.id)] || o.bytes == 0 || n == 0) continue;
       r.host_bytes_ever_needed += o.bytes;
@@ -637,21 +662,28 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         if (e < b) continue;
         r.steps[size_t(e)].release_host.push_back({o.id, 0, o.bytes, 0});
       }
-      for (int s = b; s <= e; ++s) host_by_step[size_t(s)][size_t(o.kind)] += o.bytes;
+      host_diff[size_t(b)][size_t(o.kind)] += int64_t(o.bytes);
+      host_diff[size_t(e) + 1][size_t(o.kind)] -= int64_t(o.bytes);
     }
     // The pinned staging ring lives for the whole pass: sized from peak live staged pieces plus ring wrap margin,
     // floored at (pull_ahead + 1) slots of the largest staged piece, counted in the pinned peak under staging.
     r.stage_ring_bytes = compute_stage_ring_bytes(r, plan.pull_ahead, max_stage_piece_bytes);
-    if (r.stage_ring_bytes > 0) {
-      for (size_t s = 0; s < n; ++s) host_by_step[s][size_t(ObjectKind::staging)] += r.stage_ring_bytes;
+    if (r.stage_ring_bytes > 0 && n > 0) {
+      host_diff[0][size_t(ObjectKind::staging)] += int64_t(r.stage_ring_bytes);
+      host_diff[n][size_t(ObjectKind::staging)] -= int64_t(r.stage_ring_bytes);
     }
+    std::array<uint64_t, 12> cur_host{};
+    cur_host.fill(0);
     for (size_t s = 0; s < n; ++s) {
       uint64_t total = 0;
-      for (uint64_t v : host_by_step[s]) total += v;
+      for (size_t k = 0; k < 12; ++k) {
+        cur_host[k] = uint64_t(int64_t(cur_host[k]) + host_diff[s][k]);
+        total += cur_host[k];
+      }
       if (total > r.host_peak_bytes) {
         r.host_peak_bytes = total;
         r.host_peak_step = int(s);
-        r.host_peak_by_kind = host_by_step[s];
+        r.host_peak_by_kind = cur_host;
       }
     }
   }
@@ -746,13 +778,27 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       return false;
     return kind_active(kind);
   };
+  auto is_packed_pool_weight = [&](const ResourceObject& o) -> bool {
+    if (!options.pack_resident_weights_in_pool || !kind_active(o.kind)) return false;
+    return o.kind == interfaces::ObjectKind::dense_weights || o.kind == interfaces::ObjectKind::expert_group ||
+           o.kind == interfaces::ObjectKind::embed_weights || o.kind == interfaces::ObjectKind::head_weights ||
+           o.kind == interfaces::ObjectKind::drafter_weights;
+  };
+  uint64_t packed_res_weights_bytes = 0;
   for (const auto& o : m.objects) {
-    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) held_add(o.id, 0, o.bytes);
+    if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+      if (is_packed_pool_weight(o)) {
+        packed_res_weights_bytes = ((packed_res_weights_bytes + 255ull) & ~255ull) + o.bytes;
+      } else {
+        held_add(o.id, 0, o.bytes);
+      }
+    }
   }
   for (const auto& p : r.pull_before_first) {
     if (is_active_lent_piece(p)) held_add(p.object, p.offset, p.bytes);
   }
-  const uint64_t held_arena_bytes = ceil_granules(r.stream_arena_bytes, round_gran) * round_gran;
+  const uint64_t held_arena_bytes =
+      ceil_granules(r.stream_arena_bytes + packed_res_weights_bytes, round_gran) * round_gran;
   if (n == 0) {
     r.held_peak_bytes = held_cur_dev + held_arena_bytes;
     r.held_peak_step = 0;

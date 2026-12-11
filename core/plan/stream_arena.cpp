@@ -6,6 +6,7 @@
 #include <map>
 #include <numeric>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -71,6 +72,30 @@ bool are_experts_adjacent(const ResourceObject& prev, const ResourceObject& next
 uint64_t expert_sort_key(const ResourceObject& obj) {
   if (obj.expert_count > 0) return (uint64_t(obj.expert_first) << 32) | uint64_t(uint32_t(obj.part));
   return uint64_t(uint32_t(obj.part));
+}
+
+uint8_t expert_host_tier(const WalkPlan& wp, int obj_id) {
+  return (obj_id >= 0 && size_t(obj_id) < wp.host_pageable.size() && wp.host_pageable[size_t(obj_id)] != 0) ? 1u : 0u;
+}
+
+// Compute each expert_group object's ordinal position inside its physical host slab (layer_host_pinned or
+// layer_host_pageable). Two experts of the same (physical_layer, host_pageable) tier are back-to-back in their host
+// slab iff slab_rank[next] == slab_rank[prev] + 1.
+std::vector<int> compute_expert_slab_ranks(const ResourceManifest& m, const WalkPlan& wp) {
+  std::map<std::pair<int, uint8_t>, std::vector<int>> tier_order;
+  std::vector<int> slab_rank(m.objects.size(), -1);
+  for (const ResourceObject& obj : m.objects) {
+    if (obj.kind == ObjectKind::expert_group && obj.owner.kind == OwnerKind::layer && obj.bytes > 0) {
+      tier_order[{obj.owner.index, expert_host_tier(wp, obj.id)}].push_back(obj.id);
+    }
+  }
+  for (auto& [tkey, oids] : tier_order) {
+    std::sort(oids.begin(), oids.end(), [&](int a, int b) {
+      return expert_sort_key(m.objects[size_t(a)]) < expert_sort_key(m.objects[size_t(b)]);
+    });
+    for (size_t idx = 0; idx < oids.size(); ++idx) slab_rank[size_t(oids[idx])] = int(idx);
+  }
+  return slab_rank;
 }
 
 // Find the lowest aligned offset >= 0 that does not overlap any occupied [begin, end) interval in `occupied`.
@@ -162,7 +187,13 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
   }
 
   // ---- 2. Extract exact [acquire_step, release_step] lifetimes for every arena-packed piece in object_kind_mask
+  // Fast flat slot per object for single whole-object open lifetimes (covers ~99.9% of streamed weights/experts),
+  // falling back to open_by_key only for sliced/partial or overlapping same-object opens.
+  std::vector<int> open_whole(m.objects.size(), -1);
   std::map<PieceKey, std::deque<int>> open_by_key;
+  auto is_whole_piece = [&](const Piece& p) {
+    return p.slice == 0 && p.offset == 0 && p.bytes == m.objects[size_t(p.object)].bytes;
+  };
   auto open_piece = [&](const Piece& p, int acquire_step, bool from_pull) -> bool {
     if (p.object < 0 || size_t(p.object) >= m.objects.size()) return false;
     if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent)) return true;  // resident / host_read / unarena'd lent skip arena
@@ -180,7 +211,18 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     lt.from_pull = from_pull;
     plan.lifetimes.push_back(lt);
     if (from_pull) ++plan.raw_pull_pieces;
-    open_by_key[{p.object, p.slice, p.offset, p.bytes}].push_back(lt.id);
+    if (is_whole_piece(p) && open_whole[size_t(p.object)] < 0 && open_by_key.empty()) {
+      open_whole[size_t(p.object)] = lt.id;
+    } else if (is_whole_piece(p) && open_whole[size_t(p.object)] < 0 &&
+               open_by_key.find({p.object, 0, 0, p.bytes}) == open_by_key.end()) {
+      open_whole[size_t(p.object)] = lt.id;
+    } else {
+      if (is_whole_piece(p) && open_whole[size_t(p.object)] >= 0) {
+        open_by_key[{p.object, 0, 0, p.bytes}].push_back(open_whole[size_t(p.object)]);
+        open_whole[size_t(p.object)] = -1;
+      }
+      open_by_key[{p.object, p.slice, p.offset, p.bytes}].push_back(lt.id);
+    }
     return true;
   };
 
@@ -202,14 +244,20 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       if (!keep_in_arena(wp.keep[size_t(p.object)], options.include_lent) ||
           !kind_in_mask(m.objects[size_t(p.object)].kind, options.object_kind_mask) || p.bytes == 0)
         continue;
-      const PieceKey key{p.object, p.slice, p.offset, p.bytes};
-      const auto it = open_by_key.find(key);
-      if (it == open_by_key.end() || it->second.empty()) {
-        return fail_plan("release without matching open streamed lifetime on object " +
-                         m.objects[size_t(p.object)].name);
+      int lid = -1;
+      if (is_whole_piece(p) && open_whole[size_t(p.object)] >= 0) {
+        lid = open_whole[size_t(p.object)];
+        open_whole[size_t(p.object)] = -1;
+      } else {
+        const PieceKey key{p.object, p.slice, p.offset, p.bytes};
+        const auto it = open_by_key.find(key);
+        if (it == open_by_key.end() || it->second.empty()) {
+          return fail_plan("release without matching open streamed lifetime on object " +
+                           m.objects[size_t(p.object)].name);
+        }
+        lid = it->second.front();
+        it->second.pop_front();
       }
-      const int lid = it->second.front();
-      it->second.pop_front();
       auto& lt = plan.lifetimes[size_t(lid)];
       lt.release_step = s;
       for (const Piece& wb : sw.write_back) {
@@ -222,6 +270,11 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
   if (lifetime_has_wb.size() < plan.lifetimes.size()) lifetime_has_wb.resize(plan.lifetimes.size(), 0);
+  for (size_t oid = 0; oid < open_whole.size(); ++oid) {
+    if (open_whole[oid] >= 0) {
+      return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[oid].name);
+    }
+  }
   for (const auto& [key, q] : open_by_key) {
     if (!q.empty()) {
       return fail_plan("unreleased streamed lifetime at end of walk on object " + m.objects[size_t(key.object)].name);
@@ -256,18 +309,25 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
 
-  // ---- 3. Group adjacent same-layer expert pulls (same acquire_step & release_step) into coalesced blocks
+  // ---- 3. Group adjacent same-layer, same-host-tier expert pulls (same acquire_step & release_step) into coalesced
+  // blocks matching PagedWeights' packed layer_host_pinned and layer_host_pageable slabs.
+  // Two streamed experts of the same (layer, host_pageable) tier are slab-adjacent when no other expert of the same
+  // layer and same host_pageable tier sits strictly between them (so arbitrary non-contiguous hot/cold pinned vs
+  // pageable splits still coalesce into at most 2 contiguous DMA runs per layer, while Keep::resident gaps inside the
+  // same tier still break runs accurately).
   std::vector<AllocationBlock> blocks;
-  // Bucket key: (acquire_step, release_step, physical_layer)
-  using CoalesceBucketKey = std::tuple<int, int, int>;
+  using CoalesceBucketKey = std::tuple<int, int, int, uint8_t>;  // (acquire_step, release_step, phys_layer, host_pageable)
   std::map<CoalesceBucketKey, std::vector<int>> expert_buckets;
   std::vector<uint8_t> grouped(plan.lifetimes.size(), 0);
 
   if (options.coalesce_adjacent_experts) {
+    const std::vector<int> slab_rank = compute_expert_slab_ranks(m, wp);
+
     for (const StreamLifetime& lt : plan.lifetimes) {
       const ResourceObject& obj = m.objects[size_t(lt.object)];
       if (is_coalescable_expert(obj, lt)) {
-        expert_buckets[{lt.acquire_step, lt.release_step, obj.owner.index}].push_back(lt.id);
+        expert_buckets[{lt.acquire_step, lt.release_step, obj.owner.index, expert_host_tier(wp, lt.object)}].push_back(
+            lt.id);
         grouped[size_t(lt.id)] = 1;
       }
     }
@@ -290,9 +350,11 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
         blk.total_bytes = first_lt.bytes;
         size_t j = i + 1;
         while (j < ids.size()) {
-          const ResourceObject& prev_obj = m.objects[size_t(plan.lifetimes[size_t(ids[j - 1])].object)];
-          const ResourceObject& next_obj = m.objects[size_t(plan.lifetimes[size_t(ids[j])].object)];
-          if (!are_experts_adjacent(prev_obj, next_obj)) break;
+          const int prev_oid = plan.lifetimes[size_t(ids[j - 1])].object;
+          const int next_oid = plan.lifetimes[size_t(ids[j])].object;
+          const bool slab_adjacent =
+              (slab_rank[size_t(prev_oid)] >= 0 && slab_rank[size_t(next_oid)] == slab_rank[size_t(prev_oid)] + 1);
+          if (!slab_adjacent && !are_experts_adjacent(m.objects[size_t(prev_oid)], m.objects[size_t(next_oid)])) break;
           blk.lifetime_ids.push_back(ids[j]);
           blk.total_bytes += plan.lifetimes[size_t(ids[j])].bytes;
           ++j;
@@ -725,7 +787,8 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
   }
 
   // Check coalesced copies: base alignment (for multi-object or block-start copies), exact back-to-back layout,
-  // ascending model order, and full pull coverage.
+  // ascending slab/model order within the same host tier, and full pull coverage.
+  const std::vector<int> slab_rank = compute_expert_slab_ranks(m, wp);
   std::vector<uint8_t> covered_pull(plan.lifetimes.size(), 0);
   auto check_copy_list = [&](const std::vector<CoalescedCopy>& copies, int expected_acquire) -> bool {
     for (const CoalescedCopy& c : copies) {
@@ -752,10 +815,19 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
           return fail("coalesced copy members are not strictly back-to-back in arena");
         }
         if (i > 0) {
-          const ResourceObject& prev_obj = m.objects[size_t(plan.lifetimes[size_t(c.lifetime_ids[i - 1])].object)];
-          const ResourceObject& cur_obj = m.objects[size_t(lt.object)];
-          if (!are_experts_adjacent(prev_obj, cur_obj)) {
-            return fail("coalesced copy members are not adjacent in model order");
+          const int prev_oid = plan.lifetimes[size_t(c.lifetime_ids[i - 1])].object;
+          const int cur_oid = lt.object;
+          const ResourceObject& prev_obj = m.objects[size_t(prev_oid)];
+          const ResourceObject& cur_obj = m.objects[size_t(cur_oid)];
+          const bool same_tier_layer =
+              (prev_obj.kind == ObjectKind::expert_group && cur_obj.kind == ObjectKind::expert_group &&
+               prev_obj.owner.kind == OwnerKind::layer && cur_obj.owner.kind == OwnerKind::layer &&
+               prev_obj.owner.index == cur_obj.owner.index &&
+               expert_host_tier(wp, prev_oid) == expert_host_tier(wp, cur_oid));
+          const bool slab_adjacent = same_tier_layer && slab_rank[size_t(prev_oid)] >= 0 &&
+                                     slab_rank[size_t(cur_oid)] == slab_rank[size_t(prev_oid)] + 1;
+          if (!slab_adjacent && !are_experts_adjacent(prev_obj, cur_obj)) {
+            return fail("coalesced copy members are not adjacent in slab or model order");
           }
         }
         cursor += lt.bytes;
@@ -781,15 +853,17 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     }
   }
 
-  // Pairwise non-overlap check at every step (sweep sorted by arena_offset per step: O(N * K log K)).
-  std::vector<std::pair<uint64_t, uint64_t>> live_ranges;
+  // Pairwise non-overlap check at every step: bucket lifetimes into steps once (O(sum(dur)) instead of O(S * N)).
+  std::vector<std::vector<std::pair<uint64_t, uint64_t>>> step_ranges(size_t(std::max(n_steps, 0)));
+  for (const StreamLifetime& lt : plan.lifetimes) {
+    if (lt.bytes == 0) continue;
+    const std::pair<uint64_t, uint64_t> iv{lt.arena_offset, lt.arena_offset + lt.bytes};
+    const int s0 = std::max(0, lt.first_live_step);
+    const int s1 = std::min(n_steps - 1, lt.release_step);
+    for (int s = s0; s <= s1; ++s) step_ranges[size_t(s)].push_back(iv);
+  }
   for (int s = 0; s < n_steps; ++s) {
-    live_ranges.clear();
-    for (const StreamLifetime& lt : plan.lifetimes) {
-      if (lt.first_live_step <= s && s <= lt.release_step && lt.bytes > 0) {
-        live_ranges.push_back({lt.arena_offset, lt.arena_offset + lt.bytes});
-      }
-    }
+    auto& live_ranges = step_ranges[size_t(s)];
     if (plan.include_workspace && walk.steps[size_t(s)].workspace_bytes > 0) {
       const uint64_t ws_off = plan.step_workspace_offsets[size_t(s)];
       live_ranges.push_back({ws_off, ws_off + walk.steps[size_t(s)].workspace_bytes});

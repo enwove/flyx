@@ -449,7 +449,7 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     moe.scratch_fn = [ls, H, model_has_q8_experts, model_has_q8_gemm](int rows, bool prefill) -> std::vector<WorkspaceOp> {
       return {moe_workspace_op(ls, H, 0, rows, prefill, false, model_has_q8_experts, model_has_q8_gemm)};
     };
-    tb.add_packed_experts(moe, p, lp, ls.n_experts, ls.top_k, ls.expert_bytes, ls.expert_dtype);
+    tb.add_packed_experts(moe, p, lp, ls.n_experts, ls.top_k, ls.expert_bytes, ls.expert_dtype, ls.expert_prior);
 
     layer.children.push_back(std::move(moe));
     return layer;

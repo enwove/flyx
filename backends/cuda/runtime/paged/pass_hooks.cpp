@@ -169,8 +169,8 @@ PagedPassScope::~PagedPassScope() {
                      (unsigned long long)es.stage_ops, double(es.stage_bytes) / double(1 << 20), es.stage_ms,
                      es.stage_ms > 0.0 ? (double(es.stage_bytes) / (es.stage_ms * 1e6)) : 0.0, es.stage_wait_ms,
                      double(m_->pinned_bytes.load(std::memory_order_relaxed)) / double(1 << 20),
-                     double(m_->pinned_weight_bytes.load(std::memory_order_relaxed)) / double(1 << 20),
-                     double(m_->pageable_weight_bytes.load(std::memory_order_relaxed)) / double(1 << 20));
+                     double(m_->paged->objects().weight_pinned_host_bytes()) / double(1 << 20),
+                     double(m_->paged->objects().weight_pageable_host_bytes()) / double(1 << 20));
       }
     }
   } catch (...) {

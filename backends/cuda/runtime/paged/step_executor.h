@@ -161,6 +161,12 @@ class StepExecutor {
   void reset_stats() { stats_.reset(); }
   size_t stage_ring_bytes() const { return stage_buf_bytes_; }
   bool stage_busy() const { return stage_inflight_atomic_.load(std::memory_order_acquire) > 0; }
+  uint8_t* borrow_stage_buf_if_idle(size_t* out_bytes) const {
+    if (out_bytes) *out_bytes = 0;
+    if (in_pass() || stage_busy() || !stage_buf_ || stage_buf_bytes_ == 0) return nullptr;
+    if (out_bytes) *out_bytes = stage_buf_bytes_;
+    return stage_buf_;
+  }
   cudaStream_t copy_stream() const { return copy_stream_; }
 
   using StageBytesCallback = std::function<void(int64_t)>;
@@ -172,6 +178,7 @@ class StepExecutor {
     size_t offset = 0;
     size_t bytes = 0;
     size_t arena_offset = kNoArenaOffset;
+    uint8_t* bounce_src = nullptr;  // non-null when staged via pinned bounce for a HostTier::pageable destination
   };
 
   struct TimedSpan {
@@ -194,6 +201,8 @@ class StepExecutor {
   void reclaim_stage_slot(int slot);
   void pop_released_stage_front();
   void build_stage_schedule(const StepLists& lists);
+  size_t coalesce_stage_run(size_t start_pos, size_t max_end, size_t* out_total_bytes) const;
+  void enqueue_stage_run(size_t start_pos, size_t count, size_t ring_off, size_t total_aligned_len);
   void enqueue_stage_piece(const StepPiece& p, size_t ring_off, size_t aligned_len);
   void pump_stage_queue(int cur_step);
   void issue_stage(const std::vector<StepPiece>& pieces);
@@ -220,6 +229,8 @@ class StepExecutor {
   void reclaim_completed_pulls();
   void commit_all_pull_clears();  // after the copy stream has drained
   void issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEvent_t done_event, TimedSpan* h2d_span);
+  void ensure_wb_bounce_slot(size_t slot, size_t need_bytes);
+  void release_wb_bounce() noexcept;
   void write_step_trace();
   // Release every range acquired during this pass, newest first (best effort, never throws). Resident holds are
   // PagedRuntime-owned and deliberately not in this list. Used by abort_pass (silent) and start_pass cleanup.
@@ -248,6 +259,9 @@ class StepExecutor {
   std::vector<uint8_t> pull_pending_;
   std::vector<uint8_t> wb_pending_;
   std::vector<std::vector<PendingWriteBack>> pending_wb_;
+  std::vector<uint8_t*> wb_bounce_slots_;
+  std::vector<size_t> wb_bounce_slot_cap_;
+  size_t wb_bounce_bytes_accounted_ = 0;
   std::vector<std::vector<StepPiece>> pending_pull_clears_;
   // Per-step GPU compute-done events and uncompleted arena release intervals: issue_pull waits on
   // compute_done_step_[max_overlap_step] whenever an incoming H2D overlaps ANY still-in-flight step's released
@@ -313,6 +327,8 @@ class StepExecutor {
   size_t stage_tail_ = 0;
   std::deque<StageAlloc> stage_live_;
   std::deque<StagePending> stage_pending_;
+  std::unordered_map<int, uint32_t> stage_pending_by_obj_;
+  std::unordered_set<int> stage_schedule_objs_;
   std::vector<StageScheduleItem> stage_schedule_;
   std::vector<size_t> stage_batch_rem_;  // remaining bytes from index i to end of its batch
   size_t stage_schedule_pos_ = 0;
@@ -325,6 +341,7 @@ class StepExecutor {
   std::condition_variable stage_cv_, stage_done_cv_;
   std::queue<StageWorkItem> stage_queue_;
   std::unordered_set<uint64_t> stage_done_;
+  std::unordered_map<uint64_t, uint32_t> stage_done_refs_;
   size_t stage_inflight_tasks_ = 0;
   std::atomic<size_t> stage_inflight_atomic_{0};
   bool stage_stop_ = false;

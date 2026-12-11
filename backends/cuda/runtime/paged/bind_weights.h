@@ -52,6 +52,11 @@ bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
 // -1 if `moe` is not a paged expert layer (B5).
 int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert);
 
+// Read per-logical-expert routing hits from a migrated paged MoE layer's route_histogram (prefill + decode counters).
+// Returns 0 on success, -1 if `moe` is not a migrated paged expert layer with a histogram.
+int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
+                           uint64_t* per_expert, int32_t n_per_expert);
+
 // Observed per-layer residency (dense_on_device, resident_experts) in LayerRing::weight_layers() order.
 std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m);
 

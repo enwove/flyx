@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/host_copy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "core/interfaces/op_sizing.h"
 
@@ -504,6 +505,7 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
     owns_stream = true;
   }
   uint64_t copied = 0;
+  bool any_async = false;
   const auto t0 = std::chrono::steady_clock::now();
   try {
     for (const StepPiece& piece : rt.resident_pieces()) {
@@ -521,13 +523,14 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
         const size_t lo = begin, hi = end < cap ? end : cap;
         if (hi <= lo) continue;
         uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
-        CK(cudaMemcpyAsync(dst, host + lo, hi - lo, cudaMemcpyHostToDevice, stream));
+        const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
+        if (!synced) any_async = true;
         copied += hi - lo;
       }
     }
     if (async_stream && !owns_stream) {
-      *async_stream = copied > 0 ? stream : nullptr;
-    } else {
+      *async_stream = any_async ? stream : nullptr;
+    } else if (any_async) {
       CK(cudaStreamSynchronize(stream));
     }
   } catch (...) {

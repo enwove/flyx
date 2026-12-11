@@ -32,6 +32,7 @@
 #include "core/modelfile/load_reads.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
+#include "core/plan/expert_heat.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/plan_prices.h"
@@ -530,10 +531,14 @@ class Engine {
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   void fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const;
   int unified_decode_round_width() const;
+  int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
   const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
+  const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }
+  void snapshot_router_hits_baseline();
+  void ingest_router_hits(bool is_decode);
   const plan::UnifiedPlanner& unified_planner() const { return unified_planner_; }
   const exec::PlanAllocator& plan_allocator() const { return plan_allocator_; }
   void clear_unified_runtime();
@@ -1610,6 +1615,7 @@ class Engine {
   std::optional<plan::HandPlan> hand_plan_;
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> decode_off_gpu_keys_;
+  std::unordered_set<uint64_t> session_resident_keys_;
   // ABI 109: exact backend-packed weight object sizes reported at load-time set_resource_plan (phase 2/3),
   // keyed by ResourceObject::key so UnifiedPlanner / Walk / StreamArena match CUDA K-quant/IQ/bf16 packing.
   std::unordered_map<uint64_t, uint64_t> backend_weight_bytes_by_key_;
@@ -1662,6 +1668,10 @@ class Engine {
   // Unified 2D offload planner + probe-lite hardware speeds + compiled PlanAllocator + lowered wide prefill cache.
   plan::HardwareSpeeds hardware_speeds_;
   plan::SpeedFeedbackQueue speed_feedback_;
+  plan::ExpertHeatTable expert_heat_;
+  std::map<int, int> phys_to_first_visit_;
+  std::map<int, int> phys_expert_count_;
+  std::map<int, std::vector<uint64_t>> last_router_hits_by_phys_;
   plan::UnifiedPlanner unified_planner_;
   exec::PlanAllocator plan_allocator_;
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;

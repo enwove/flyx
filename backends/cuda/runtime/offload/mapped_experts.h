@@ -216,8 +216,11 @@ public:
     bool gather_multi = false;
   };
   PagedGroupLayout describe_paged_group(const MappedExpertPair& pair, int group_experts) const;
+  // Copy logical experts [first_expert, first_expert + count) into `dst` (un-permuting physical slots to logical IDs).
   void copy_group_to_host(const MappedExpertPair& pair, const PagedGroupLayout& layout, int first_expert, int count,
                           uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const;
+  // Reset `pair`'s logical->physical slot table to identity [0..E-1] once paged weights hold experts in logical order.
+  void reset_order_identity(const MappedExpertPair& pair);
   // Release optional host caches on resident WeightPages chunks (reclaiming pinned RAM before paged migration).
   void release_resident_host_caches(flyx_bmodel* model);
   // Legacy weight bytes currently held across MappedExperts planes that migration will free.

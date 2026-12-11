@@ -127,10 +127,12 @@ ModuleNode ModelTreeBuilder::make_head(int hidden, int vocab_unpadded, uint64_t 
 }
 
 void ModelTreeBuilder::add_packed_experts(ModuleNode& moe, int physical_layer, const std::string& layer_prefix,
-                                          int n_experts, int top_k, uint64_t total_expert_bytes, flyx_dtype dtype) {
+                                          int n_experts, int top_k, uint64_t total_expert_bytes, flyx_dtype dtype,
+                                          std::span<const uint16_t> expert_prior) {
   const int E = std::max(n_experts, 0);
   const uint64_t one_bytes = E > 0 ? total_expert_bytes / u(E) : 0;
   const uint64_t rem = E > 0 ? total_expert_bytes % u(E) : 0;
+  const bool has_prior = (int(expert_prior.size()) == E);
   uint64_t packed_off = 0;
   for (int e = 0; e < E; ++e) {
     ModuleNode exp = make_node(layer_prefix + ".moe.expert." + std::to_string(e), ModuleKind::expert, physical_layer, e);
@@ -147,6 +149,7 @@ void ModelTreeBuilder::add_packed_experts(ModuleNode& moe, int physical_layer, c
     ew.n_experts = E;
     ew.top_k = top_k;
     ew.expert_index = e;
+    if (has_prior) ew.prior_heat = double(expert_prior[size_t(e)]);
     packed_off += eb;
     exp.weights.push_back(std::move(ew));
     moe.children.push_back(std::move(exp));
@@ -478,7 +481,11 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       const int first_expert =
           exp_leaves[size_t(first)]->expert_index >= 0 ? exp_leaves[size_t(first)]->expert_index : first;
       uint64_t gbytes = 0;
-      for (int i = 0; i < n; ++i) gbytes += exp_leaves[size_t(first + i)]->weights[0].bytes;
+      double gprior = 0.0;
+      for (int i = 0; i < n; ++i) {
+        gbytes += exp_leaves[size_t(first + i)]->weights[0].bytes;
+        gprior += exp_leaves[size_t(first + i)]->weights[0].prior_heat;
+      }
       const uint64_t packed_off = exp_leaves[size_t(first)]->weights[0].packed_offset;
       const int packed_gid = exp_leaves[size_t(first)]->weights[0].packed_group_id;
 
@@ -514,6 +521,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
 
       const int eid = add_obj(ename, ObjectKind::expert_group, {OwnerKind::layer, p}, gbytes, 1, false, part,
                               std::move(eprov));
+      m.objects[size_t(eid)].prior_heat = gprior;
       expert_objs[p].push_back(eid);
       expert_meta[p].push_back(meta);
     }
