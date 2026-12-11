@@ -180,13 +180,6 @@ class RoundChooser {
               bool learn, int trunk_accepted = 0, int actual_width = -1, const float* draft_prob = nullptr,
               const float* draft_margin = nullptr, double ms = 0);
 
-  // The sequence's n-grams go into the lookup drafter's index ahead of the reply's first round, where its rounds will
-  // look drafts up (`lookup`: what begin() will be given): candidates() then indexes only the tokens since.  Called
-  // while the device runs a prompt's last pass, so that the reply's first round does not wait for the index (a
-  // 37K-token prompt's takes 4.4 ms, a 47K-token one's 8.8 ms).
-  void index(const std::vector<int32_t>& tokens, bool lookup) {
-    if (lookup && lookup_widths_ && !lookup_widths_->empty()) lookup_.sync(tokens);
-  }
   // The sequence was cut back to n tokens (a rollback, a new prompt): no
   // drafter's state follows a round any more.
   void cut(size_t n) {

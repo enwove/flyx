@@ -615,48 +615,6 @@ int main() {
     const RoundChoice r = c.next(again, 0);
     check(r.lookup && c.drafts()[0] == passage[8], "the repeat written again after a cut is found again");
   }
-  // The prompt indexed ahead of its reply (index(): while the device runs the prompt's last pass): the reply's rounds
-  // draft what they draft without it, from the first round on and past a cut; a reply that may not look up, an engine
-  // without lookup rounds and a chooser that has no rounds yet index nothing.
-  {
-    const std::vector<int32_t> prompt(text.begin(), text.end() - 1);  // then the reply's first token: text's last
-    RoundChooser ahead, late, off, none, bare;
-    for (RoundChooser* c : {&ahead, &late, &off}) c->configure(&kWidths, &kDrafters, &kCost, &kLookupWidths);
-    none.configure(&kWidths, &kDrafters, &kCost, nullptr);
-    ahead.index(prompt, true);
-    off.index(prompt, false);
-    none.index(prompt, true);
-    bare.index(prompt, true);
-    ahead.begin(true);
-    late.begin(true);
-    off.begin(false);
-    none.begin(true);
-    RoundChoice a = ahead.next(text, 0), b = late.next(text, 0);
-    bool same = a.lookup && b.lookup && a.width == b.width && a.index == b.index && ahead.drafts() == late.drafts();
-    std::vector<int32_t> more = text;
-    append(&more, ahead.drafts());
-    more.push_back(filler[3]);
-    ahead.result(a, true, 15, more, 0, true);
-    late.result(b, true, 15, more, 0, true);
-    a = ahead.next(more, 0);
-    b = late.next(more, 0);
-    same = same && a.lookup && b.lookup && ahead.drafts() == late.drafts();
-    std::vector<int32_t> again(text.begin(), text.begin() + 30);  // a new prompt: cut back to before the repeat
-    ahead.cut(again.size());
-    late.cut(again.size());
-    append(&again, passage, 0, 7);
-    ahead.index(again, true);  // the new prompt indexed ahead again, then its first token and its reply's rounds
-    again.push_back(passage[7]);
-    ahead.begin(true);
-    late.begin(true);
-    a = ahead.next(again, 0);
-    b = late.next(again, 0);
-    same = same && a.lookup && b.lookup && a.width == b.width && ahead.drafts() == late.drafts() &&
-           ahead.drafts()[0] == passage[8];
-    check(same, "a prompt indexed ahead of its reply: the rounds and drafts of one indexed at the first round");
-    check(!off.next(text, 0).lookup && !none.next(text, 0).lookup,
-          "  not for a reply that may not look up, nor in an engine without lookup rounds");
-  }
   // No lookup rounds in the engine at all.
   {
     RoundChooser c;
