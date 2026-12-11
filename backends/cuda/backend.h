@@ -1531,9 +1531,9 @@ inline bool hc_round_model(const flyx_bmodel* m) {
 // row-by-row blocks have no QSA indexer (nor its cache of a K/V in host memory) or PLE outside a stack of
 // hyper-connections, which shares a round where hc_round_model says so.  A stack of relative-position attention
 // with its AttnRes bank, its MoE blocks and a DSpark drafter's taps and context share a round
-// (regions/batch_rel.cpp) where every layer and expert is resident on the device (no offload runtime: nothing
-// streamed, mapped or left to the CPU), no block has an adapter (ABI 92: its rows' kernels take none) and DSpark is
-// the only drafter; MoE blocks or DSpark beside any other stack do not.
+// (regions/batch_rel.cpp) where every layer and expert is resident on the device (no offload runtime: no exact
+// layout's movable weights, nothing streamed, mapped or left to the CPU), no block has an adapter (ABI 92: its
+// rows' kernels take none) and DSpark is the only drafter; MoE blocks or DSpark beside any other stack do not.
 inline bool serial_batch_model(const flyx_bmodel* m) {
   if (m->need.hc_streams > 0) return !hc_round_model(m);
   if (m->need.index_proj > 0 || m->need.index_group > 0 || m->need.ple_embed > 0) return true;
