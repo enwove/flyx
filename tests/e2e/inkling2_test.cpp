@@ -6524,8 +6524,10 @@ int late_checkpoints(Engine* e, const std::vector<int32_t>& prompt, const std::v
   const std::vector<int32_t> few = rounds(q, plan, 2);
   back(q, 2);
   const bool restored = saved(q, 2) == q.at_once && agree(few, want, 0) && agree(rounds(q, plan, reply), want, 0);
-  // The request's end, then the reply.
+  // The request's end, then the reply.  The end of a request that began, as the engine pairs them: a load that keeps
+  // its layers' residency by request (layer_residency) refuses an end without its begin.
   back(q, 0);
+  must(api->request_boundary(q.s->seq(), 1) == 0, "the request's begin");
   keep(q, 3);
   must(api->request_boundary(q.s->seq(), 0) == 0, "the request's end");
   const bool ended = agree(rounds(q, plan, reply), want, 0) && saved(q, 3) == q.at_once;
