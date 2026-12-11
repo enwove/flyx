@@ -2425,7 +2425,7 @@ struct SublayerPostConv {
   int ch_off = 0, ch_total = 0, conv = 0;
   bool res_push = false;
 };
-enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split };
+enum class SublayerNorm { None, F32, MoeQ8, AttnQ8, AttnQ8Split };
 struct MoeScratch;
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,

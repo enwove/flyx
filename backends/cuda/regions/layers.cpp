@@ -1977,14 +1977,18 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     const int nq = a.res_queries();
     // (not an adapted layer's: its q path reads float32 normed rows, which the generic norm writes)
-    const bool q_dual = round_q8 && a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() && (H % 32 == 0) &&
-                        gemm_reads_split(rv.b.h, H, a.w_sink, H, L);
+    const bool q_q8_only = round_q8 && a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() && (H % 32 == 0) &&
+                           a.w_sink.q8_inputs();
+    const bool q_dual = !q_q8_only && round_q8 && a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() &&
+                        (H % 32 == 0) && gemm_reads_split(rv.b.h, H, a.w_sink, H, L);
     const bool swa_reuse = is_swa && same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
                            a.w_k.q8_inputs() && a.w_v.q8_inputs();
-    const bool fuse_q_norm = q_dual && (!is_swa || swa_reuse);
+    const bool fuse_q_norm = (q_q8_only || q_dual) && (!is_swa || swa_reuse);
+    const SublayerNorm q_nmode = !fuse_q_norm ? SublayerNorm::None
+                                 : q_q8_only  ? SublayerNorm::AttnQ8
+                                              : SublayerNorm::AttnQ8Split;
     shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq,
-                           (fuse_q_norm && is_swa) ? nullptr : rv.b.attn_in,
-                           fuse_q_norm ? SublayerNorm::AttnQ8Split : SublayerNorm::None,
+                           (fuse_q_norm && is_swa) ? nullptr : rv.b.attn_in, q_nmode,
                            fuse_q_norm ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
                            nullptr, false, s->P, R, H, L);
     if (pend.res_push) ++ps.res->res_n;
@@ -2081,30 +2085,38 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
-  // The norm of x for two projections that read it in different forms, w in 8 bits and its companion (a sink or
-  // dynamic-tap projection) as three bf16 parts: one launch writes both, which lie apart in the scratch.
+  // Launch a wide presplit projection beside its small companion (sink or dynamic taps) on the side stream when
+  // available: both read the already-staged input rows and write disjoint outputs (same bits as sequential).
+  auto launch_pair_presplit = [&](const Lin& w, int cols, float* out, int ld_out,
+                                  const Lin& companion, int companion_cols, float* companion_out) {
+    if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream && L.scratch) {
+      Scratch side_scr = side_scratch(*L.scratch);
+      Launch on = L;
+      on.st = L.side->st;
+      on.scratch = &side_scr;
+      on.side = nullptr;
+      CK(cudaEventRecord(L.side->fork, L.st));
+      CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
+      gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
+      CK(cudaEventRecord(L.side->join, on.st));
+      gemm_presplit(w, cols, H, out, ld_out, R, false, L);
+      CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+    } else {
+      gemm_presplit(w, cols, H, out, ld_out, R, false, L);
+      gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
+    }
+  };
+
+  // The norm of x for two projections: either both in 8 bits (e.g. Q8_0 w_qgr + Q8_0 w_sink / conv_proj), or w in 8
+  // bits and its companion as three bf16 parts.  One launch writes the staged input rows for both GEMMs.
   auto project_pair = [&](const float* x, const Norm& n, const Lin& w, int cols, float* out, int ld_out,
                           const Lin& companion, int companion_cols, float* companion_out) {
-    const bool dual = round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
-    if (dual) {
-      rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
-      // The companion (the sink's 24 columns: a 3-block launch, ~3.5 us) beside the wide GEMM on the side stream: it
-      // reads only the split rows, which nothing writes until the join after the wide GEMM, and writes only its
-      // own output.  Option side_companion=0: in turn.  Same launches, same bits.
-      if (ko.side_companion && ps.round && L.side && L.side->st && ko.side_stream) {
-        Launch on = L;
-        on.st = L.side->st;
-        on.side = nullptr;
-        CK(cudaEventRecord(L.side->fork, L.st));
-        CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
-        gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, on);
-        CK(cudaEventRecord(L.side->join, on.st));
-        gemm_presplit(w, cols, H, out, ld_out, R, false, L);
-        CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
-      } else {
-        gemm_presplit(w, cols, H, out, ld_out, R, false, L);
-        gemm_presplit(companion, companion_cols, H, companion_out, companion_cols, R, false, L);
-      }
+    const bool both_q8 = round_q8 && H % 32 == 0 && w.q8_inputs() && companion.q8_inputs();
+    const bool dual = !both_q8 && round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
+    if (both_q8 || dual) {
+      if (both_q8) rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true);
+      else rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
+      launch_pair_presplit(w, cols, out, ld_out, companion, companion_cols, companion_out);
     } else if (ko.proj_norm_q8 && fused && !ps.round && R > 16 && H % 32 == 0 && w.q8_inputs() &&
                companion.q8_inputs()) {
       // Option proj_norm_q8 (prompt passes, both weights packed with 8-bit inputs): the norm writes the 8-bit rows
@@ -2118,7 +2130,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       gemm(rv.b.h, H, w, cols, H, out, ld_out, R, false, L);
       gemm(rv.b.h, H, companion, companion_cols, H, companion_out, companion_cols, R, false, L);
     }
-    return dual;
+    return both_q8 || dual;
   };
 
   // A sliding-window round's K and V projections (their own norms of their own inputs) beside the q path on the side
@@ -2151,8 +2163,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   if (q_staged) {
-    gemm_presplit(a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
-    gemm_presplit(a.w_sink, nh, H, rv.b.sink, nh, R, false, L);
+    launch_pair_presplit(a.w_qgr, 2 * q_dim + nh * dr, rv.b.proj, rv.ld_proj, a.w_sink, nh, rv.b.sink);
   } else if (q_normed) {
     if (a.stacked_qgr) {
       gemm(rv.b.h, H, a.w_qgr, 2 * q_dim + nh * dr, H, rv.b.proj, rv.ld_proj, R, false, L);
@@ -2213,6 +2224,21 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   float* k_dyn = is_swa ? nullptr : rv.b.kv_dyn;
   float* v_dyn = is_swa ? nullptr : (fuse_kv_sc ? rv.b.kv_dyn + size_t(R) * nkv * a.conv : rv.b.kv_dyn);
   if (kv_beside) {
+    CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
+  } else if (reuse_q && fuse_kv_sc && !a.lora && ko.side_kv && ps.round && L.side && L.side->st && ko.side_stream &&
+             L.scratch) {
+    // Both K and V (each narrow, e.g. 1024 cols) read the same staged q8 rows and write disjoint kv_conv slices:
+    // running V on the side stream beside K (with side_scratch's own split counters) saturates the GPU in one wave.
+    Scratch side_scr = side_scratch(*L.scratch);
+    Launch on = L;
+    on.st = L.side->st;
+    on.scratch = &side_scr;
+    on.side = nullptr;
+    CK(cudaEventRecord(L.side->fork, L.st));
+    CK(cudaStreamWaitEvent(on.st, L.side->fork, 0));
+    gemm_presplit(a.w_v, kv_dim, H, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim, R, false, on);
+    CK(cudaEventRecord(L.side->join, on.st));
+    gemm_presplit(a.w_k, kv_dim, H, rv.b.kv_conv, kv_dim, R, false, L);
     CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
   } else {
     project_kv(in_raw[1], a.k_norm_in, a.w_k, a.w_k_conv_proj, a.k_conv, 0, k_dyn, kRelLoraK);

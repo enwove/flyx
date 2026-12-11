@@ -1455,6 +1455,9 @@ __device__ __forceinline__ void
           const float v = unit * gain;
           norm_o.y[size_t(r) * ldy + c] = v;
           put_q8<true>(norm_o, r, u * 16 + warp, v);
+        } else if constexpr (NORM == SublayerNorm::AttnQ8) {
+          const float v = __fmul_rn(unit, gain);
+          put_q8<false>(norm_o, r, u * 16 + warp, v);
         } else if constexpr (NORM == SublayerNorm::AttnQ8Split) {
           const float v = __fmul_rn(unit, gain);
           put_q8<false>(norm_o, r, u * 16 + warp, v);
@@ -1511,7 +1514,7 @@ SublayerVariant sublayer_variant(int requested) {
   return v;
 }
 
-using SublayerVariants = std::array<SublayerVariant, 12>;
+using SublayerVariants = std::array<SublayerVariant, 16>;
 
 SublayerVariants make_sublayer_variants(int cl) {
   using N = SublayerNorm;
@@ -1519,6 +1522,8 @@ SublayerVariants make_sublayer_variants(int cl) {
           sublayer_variant<N::None, 3, 1>(cl), sublayer_variant<N::None, 4, 1>(cl),
           sublayer_variant<N::F32, 1, 5>(cl), sublayer_variant<N::F32, 1, 10>(cl),
           sublayer_variant<N::MoeQ8, 1, 5>(cl), sublayer_variant<N::MoeQ8, 1, 10>(cl),
+          sublayer_variant<N::AttnQ8, 1, 5>(cl), sublayer_variant<N::AttnQ8, 1, 10>(cl),
+          sublayer_variant<N::AttnQ8, 3, 5>(cl), sublayer_variant<N::AttnQ8, 3, 10>(cl),
           sublayer_variant<N::AttnQ8Split, 1, 5>(cl), sublayer_variant<N::AttnQ8Split, 1, 10>(cl),
           sublayer_variant<N::AttnQ8Split, 3, 5>(cl), sublayer_variant<N::AttnQ8Split, 3, 10>(cl)};
 }
@@ -4966,6 +4971,9 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
   } else if (norm_mode == SublayerNorm::MoeQ8) {
     if (!msc || H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: MoeQ8 needs scratch and H % 32 == 0");
     o = Out{norm_y, nullptr, nullptr, nullptr, msc->q8_a, msc->q8_d, moe_mins ? msc->q8_s : nullptr, H};
+  } else if (norm_mode == SublayerNorm::AttnQ8) {
+    if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8 needs H % 32 == 0");
+    o = split_out(L, rows, H, true);
   } else if (norm_mode == SublayerNorm::AttnQ8Split) {
     if (H % 32 != 0) throw std::invalid_argument("shortconv_res_mix_norm: AttnQ8Split needs H % 32 == 0");
     o = split_out(L, rows, H, true);
