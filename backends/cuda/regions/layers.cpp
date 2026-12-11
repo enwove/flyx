@@ -2058,9 +2058,20 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     for (int j = 2; j >= 0; --j) {
       const float* msg = rv.b.loop_msg + size_t(j) * R * H;
       if (j == 0 && fused) {
-        apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
-                             rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
-        q_normed = true;
+        if (ko.proj_norm_q8 && !ps.round && R > 16 && H % 32 == 0 && a.stacked_qgr && !a.lora &&
+            a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() &&
+            loop_up_fused(a.loop_ctrl[0], rv.b.ctrl_gate, in_raw[0], msg, rv.b.ctrl_gf, R, H, a.loop_rank, true, L)) {
+          apply_loop_ctrl_down(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], rv.b.ctrl_cat, rv.b.ctrl_gate,
+                               true, L);
+          loop_ctrl_up_apply(rv.b.ctrl_gate, a.loop_ctrl[0].gain_forget.w, a.loop_rank, in_raw[0], msg, R, H,
+                             rv.b.ctrl_gf, L.st);
+          rmsnorm_split(rv.b.ctrl_gf, H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps, R, H, L, true);
+          q_staged = true;
+        } else {
+          apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
+                               rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
+          q_normed = true;
+        }
       } else {
         float* dst = rv.b.attn_in + size_t(j) * R * H;
         apply_loop_ctrl(in_raw[j], msg, R, H, a.loop_rank, a.loop_ctrl[j], rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf,
@@ -2251,7 +2262,69 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
   // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits).
   bool q8_flash = false;
-  if (chunk_swa) {
+  // When an SWA ring is smaller than a wide prefill pass, linearize the temporary FP8 K/V inside dead rv.b.act
+  // (which rel_attention leaves untouched when q8_flash writes directly to L.scratch->q8), eliminating dozens of
+  // chunk_swa sub-launches + float32 act traffic and writing only the final `min(R, kb.ring)` rows back to kb.
+  const size_t lin_k_row = size_t(nkv) * size_t(hd);
+  const size_t lin_s_row = size_t(nkv) * sizeof(float);
+  const auto align256 = [](size_t n) { return (n + 255u) & ~size_t(255u); };
+  const int lin_rows = s->position + R;
+  const size_t lin_k_plane = align256(size_t(std::max(lin_rows, 0)) * lin_k_row);
+  const size_t lin_s_plane = align256(size_t(std::max(lin_rows, 0)) * lin_s_row);
+  const size_t lin_need = 2 * lin_k_plane + 2 * lin_s_plane;
+  const bool use_lin_swa = chunk_swa && fused && !L.round_rows && R > FLYX_MAX_ROWS && !a.lora && ko.attn_out_q8 &&
+                           a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && ko.attention != kAttnSplit && kv.fp8() &&
+                           !kv.kq && !kv.host_writes && kv.scale_split == INT32_MAX && kb.ring > a.window &&
+                           kb.sink == 0 && kv.ring_pad == 0 && !kb.copy_hosted && rv.b.act &&
+                           lin_need <= size_t(R) * size_t(rv.ld_act) * sizeof(float);
+  if (use_lin_swa) {
+    KvRef lin_kv = kv;
+    lin_kv.ring = 0;
+    lin_kv.sink = 0;
+    lin_kv.ring_pad = 0;
+    lin_kv.scale_split = INT32_MAX;
+    uint8_t* base_p = reinterpret_cast<uint8_t*>(rv.b.act);
+    lin_kv.k = base_p;
+    lin_kv.v = base_p + lin_k_plane;
+    lin_kv.ks = reinterpret_cast<float*>(base_p + 2 * lin_k_plane);
+    lin_kv.vs = reinterpret_cast<float*>(base_p + 2 * lin_k_plane + lin_s_plane);
+    lin_kv.ks_far = nullptr;
+    lin_kv.vs_far = nullptr;
+    auto copy_ring_span = [&](bool ring_to_lin, int p0, int cnt) {
+      int done = 0;
+      while (done < cnt) {
+        const int pos = p0 + done;
+        const int slot = pos % kb.ring;
+        const int take = std::min(cnt - done, kb.ring - slot);
+        auto xfer = [&](void* lb, void* rb, size_t rbytes) {
+          uint8_t* lp = static_cast<uint8_t*>(lb) + size_t(pos) * rbytes;
+          uint8_t* rp = static_cast<uint8_t*>(rb) + size_t(slot) * rbytes;
+          CK(cudaMemcpyAsync(ring_to_lin ? lp : rp, ring_to_lin ? rp : lp, size_t(take) * rbytes,
+                             cudaMemcpyDeviceToDevice, st));
+        };
+        xfer(lin_kv.k, kv.k, lin_k_row);
+        xfer(lin_kv.v, kv.v, lin_k_row);
+        xfer(lin_kv.ks, kv.ks, lin_s_row);
+        xfer(lin_kv.vs, kv.vs, lin_s_row);
+        done += take;
+      }
+    };
+    if (s->position > 0 && a.window > 1) {
+      const int prior = std::min(s->position, a.window - 1);
+      copy_ring_span(true, s->position - prior, prior);
+    }
+    probe_stage(ps, "attn_qkv", st);
+    rel_attn_prep(rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim,
+                  rv.b.proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
+                  a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, R, s->P, kPosPosition, is_swa, rv.b.qbuf,
+                  rv.b.rel_q, lin_kv, st, 0, 0, nullptr, ko.attn_prep_warp && !ps.round);
+    probe_stage(ps, "attn_gpu", st);
+    q8_flash = true;
+    rel_attention(rv.b.qbuf, rv.b.rel_q, lin_kv, a.rel_bias, rv.b.sink, nh, rv.b.proj + q_dim, rv.ld_proj, nh, nkv,
+                  hd, dr, a.rel_extent, a.window, R, s->P, nullptr, q_dim, rv.b.part, kPrefillSplits, L, 0, {}, true);
+    const int keep = std::min(R, kb.ring);
+    copy_ring_span(false, s->position + R - keep, keep);
+  } else if (chunk_swa) {
     // Sub-chunk prep + attention within the SWA ring's headroom so parallel writes never overwrite live window keys;
     // keep every sub-chunk > FLYX_MAX_ROWS when R > FLYX_MAX_ROWS so launch_rel_flash stays bit-identical (Class K).
     for (int r0 = 0; r0 < R;) {
