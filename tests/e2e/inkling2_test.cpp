@@ -54,6 +54,7 @@
 #include "flyx/backend_abi.h"
 #include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
+#include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
 #include "tests/common/borrow_test_helpers.h"
 
@@ -5993,40 +5994,7 @@ int main(int argc, char** argv) {
           out_b.insert(out_b.end(), ids, ids + cnt);
           return true;
         });
-        ga.set_batched(true);
-        gb.set_batched(true);
-        int batch_calls = 0;
-        while (!ga.done() || !gb.done()) {
-          if (!ga.done()) ga.advance(false);
-          if (!gb.done()) gb.advance(false);
-          // When either generation wants a round, dispatch via api()->launch_batch!
-          std::vector<Generation*> ready;
-          std::vector<Generation::NextRound> nr;
-          for (Generation* g : {&ga, &gb}) {
-            Generation::NextRound r;
-            if (!g->done() && g->next_round(&r)) {
-              ready.push_back(g);
-              nr.push_back(r);
-            }
-          }
-          if (!ready.empty()) {
-            std::vector<flyx_plan*> plans(ready.size());
-            std::vector<flyx_seq*> seqs(ready.size());
-            std::vector<const flyx_gen_params*> gens(ready.size());
-            for (size_t i = 0; i < ready.size(); ++i) {
-              plans[i] = nr[i].plan;
-              seqs[i] = ready[i]->session()->seq();
-              gens[i] = &nr[i].g;
-            }
-            const int rc = cu_dspark->api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size()));
-            if (rc != 0) throw std::runtime_error("launch_batch failed");
-            for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
-            if (ready.size() == 2) ++batch_calls;
-          } else {
-            if (!ga.done()) ga.advance(true);
-            if (!gb.done()) gb.advance(true);
-          }
-        }
+        const int batch_calls = flyx::test::run_batched_pair(*cu_dspark, ga, gb);
         check(!ga.failed() && !gb.failed() && batch_calls > 0 && same_tokens(out_a, want_a) &&
                   same_tokens(out_b, want_b),
               "dual batched Inkling-2 + DSpark sessions via launch_batch (" + std::to_string(batch_calls) +

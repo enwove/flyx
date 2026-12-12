@@ -54,6 +54,7 @@
 #include "flyx/backend_abi.h"
 #include "nlohmann/json.hpp"
 #include "ops/dtype/ref.h"
+#include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
 #include "tests/common/gpu.h"
 
@@ -181,34 +182,7 @@ std::pair<std::vector<int32_t>, std::vector<int32_t>> dual_batched(Engine& e, co
     out_b.insert(out_b.end(), ids, ids + cnt);
     return true;
   });
-  ga.set_batched(true);
-  gb.set_batched(true);
-  *paired = 0;
-  while (!ga.done() || !gb.done()) {
-    if (!ga.done()) ga.advance(false);
-    if (!gb.done()) gb.advance(false);
-    std::vector<Generation*> ready;
-    std::vector<Generation::NextRound> nr;
-    for (Generation* g : {&ga, &gb}) {
-      Generation::NextRound r;
-      if (!g->done() && g->next_round(&r)) ready.push_back(g), nr.push_back(r);
-    }
-    if (ready.empty()) {
-      if (!ga.done()) ga.advance(true);
-      if (!gb.done()) gb.advance(true);
-      continue;
-    }
-    std::vector<flyx_plan*> plans(ready.size());
-    std::vector<flyx_seq*> seqs(ready.size());
-    std::vector<const flyx_gen_params*> gens(ready.size());
-    for (size_t i = 0; i < ready.size(); ++i)
-      plans[i] = nr[i].plan, seqs[i] = ready[i]->session()->seq(), gens[i] = &nr[i].g;
-    if (e.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) != 0)
-      throw std::runtime_error(std::string("launch_batch: ") + e.api()->last_error());
-    for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
-    *paired += ready.size() == 2;
-  }
-  if (ga.failed() || gb.failed()) throw std::runtime_error("dual batched generation failed");
+  *paired = flyx::test::run_batched_pair(e, ga, gb);
   return {out_a, out_b};
 }
 
@@ -1610,6 +1584,17 @@ bool same_rounds(const std::vector<flyx_round_result>& a, const std::vector<flyx
 // Size both rings at a context where even the tiny FP8 MTP cache saves more than a 2 MiB VMM allocation granule.
 constexpr int ring_sizing_ctx = 32768;
 
+// The fixture reserves slots for 512 tokens. Compare the same independent allocation at each hypothetical
+// context length, including lengths beyond that reservation, and report a refused quote directly.
+uint64_t ring_session_bytes(Engine& e, int ctx) {
+  flyx_seq_layout layout{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+  layout.paged_kv = FLYX_PAGED_KV_OFF;
+  flyx_seq_size size{};
+  if (e.api()->seq_size(e.bmodel(), &layout, &size) != 0)
+    throw std::runtime_error(std::string("ring seq_size: ") + e.api()->last_error());
+  return size.device;
+}
+
 // A sliding-window DFlash2 drafter's context cache as a ring of slots (backend option dflash_ring, on by default)
 // beside the same cache a slot a position (dflash_ring=0): at max_ctx 512, prefill passes of 64 rows and rounds of 16,
 // the window of 8 in a ring of 128 slots (256 with wide rounds) that a 300-token prompt and its reply wrap around.
@@ -1642,18 +1627,17 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
     flat_load.options = "dflash_ring=0";
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
-    auto bytes = [&](Engine& e, int ctx) {
-      uint64_t b = 0;
-      return e.api()->seq_bytes(e.bmodel(), ctx, &b) == 0 ? b : uint64_t(0);
-    };
-    const uint64_t ring_bytes = bytes(*ring_eng, ring_sizing_ctx), flat_bytes = bytes(*flat_eng, ring_sizing_ctx);
+    const uint64_t ring_bytes = ring_session_bytes(*ring_eng, ring_sizing_ctx);
+    const uint64_t flat_bytes = ring_session_bytes(*flat_eng, ring_sizing_ctx);
     check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": the ring shrinks a session (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) +
               " bytes)");
     // The cache's max_ctx + 32 positions: at 96 no more than the ring's 128 slots, at 64 fewer.
-    for (int ctx : {64, 96})
-      check(bytes(*ring_eng, ctx) > 0 && bytes(*ring_eng, ctx) == bytes(*flat_eng, ctx),
+    for (int ctx : {64, 96}) {
+      const uint64_t short_bytes = ring_session_bytes(*ring_eng, ctx);
+      check(short_bytes > 0 && short_bytes == ring_session_bytes(*flat_eng, ctx),
             "  at max_ctx " + std::to_string(ctx) + ", a cache no longer than the ring: no ring, the flat bytes");
+    }
     std::vector<int32_t> tr_toks, fl_toks;
     const auto tr = traced(*ring_eng, wrap_p, 48, &tr_toks);
     const auto fl = traced(*flat_eng, wrap_p, 48, &fl_toks);
@@ -1858,10 +1842,9 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
     const auto* api = ring_eng->api();
-    uint64_t ring_bytes = 0, flat_bytes = 0;
-    const bool sized = api->seq_bytes(ring_eng->bmodel(), ring_sizing_ctx, &ring_bytes) == 0 &&
-                       flat_eng->api()->seq_bytes(flat_eng->bmodel(), ring_sizing_ctx, &flat_bytes) == 0;
-    check(sized && ring_bytes < flat_bytes,
+    const uint64_t ring_bytes = ring_session_bytes(*ring_eng, ring_sizing_ctx);
+    const uint64_t flat_bytes = ring_session_bytes(*flat_eng, ring_sizing_ctx);
+    check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": a ring of slots (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) + " bytes)");
     // The flat cache's continuation of a fresh prefill of the prompt to `at`, in the same passes.
     auto fresh_from = [&](size_t at, std::vector<int32_t>* tokens, std::vector<int32_t>* drafts) {

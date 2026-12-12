@@ -34,6 +34,7 @@
 #include "core/session/session.h"
 #include "models/qwen4exp/qwen4exp.h"
 #include "nlohmann/json.hpp"
+#include "tests/common/batched_pair.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -1149,10 +1150,12 @@ void test_mapped_separate(const std::string& dir, bool fused) {
     l4.device_positions = INT32_MAX;
     l1m.max_ctx = 1048576;
     l1m.device_positions = INT32_MAX;
+    // These hypothetical sessions exceed the loaded model's slot reservation. Price their private arenas.
+    l4.paged_kv = l1m.paged_kv = FLYX_PAGED_KV_OFF;
     flyx_seq_size sz4{}, sz1m{};
-    require(full.api()->seq_size(full.bmodel(), &l4, &sz4) == 0 &&
-                full.api()->seq_size(full.bmodel(), &l1m, &sz1m) == 0,
-            "seq_size (qwen4exp_wide, 4K vs 1M)");
+    if (full.api()->seq_size(full.bmodel(), &l4, &sz4) != 0 ||
+        full.api()->seq_size(full.bmodel(), &l1m, &sz1m) != 0)
+      throw std::runtime_error(std::string("seq_size (qwen4exp_wide, 4K vs 1M): ") + full.api()->last_error());
     const uint64_t oracle_delta = (1048576ull - 4096ull) * sizeof(int32_t);
     const uint64_t kv_1m_aligned = 128ull << 20;
     check(sz1m.device >= sz4.device && (sz1m.device - sz4.device) <= kv_1m_aligned &&
@@ -1161,7 +1164,6 @@ void test_mapped_separate(const std::string& dir, bool fused) {
               std::to_string(sz1m.device - sz4.device) + " B <= " + std::to_string(kv_1m_aligned) +
               " B, host delta " + std::to_string(sz1m.host - sz4.host) + " B >= " +
               std::to_string(oracle_delta) + " B");
-    full_weights = weights(full);
     const auto est = estimate(full, "");
     check(est.experts_per_layer == 32 && !est.cpu_experts,
           "the estimate counts the separately stored experts (" + std::to_string(est.experts_per_layer) + " a layer)");
@@ -1190,6 +1192,15 @@ void test_mapped_separate(const std::string& dir, bool fused) {
           "qwen4exp_wide (Q8_0-down MoE): default moe_pairs_f16=auto == moe_pairs_f16=0 bit for bit");
     check(!same_bits(full_logits, f16_logits) && f16_logits.size() == full_logits.size(),
           "qwen4exp_wide (Q8_0-down MoE): explicit moe_pairs_f16=1 exercises binary16 down pairs");
+  }
+  // memory().weights excludes the paged pool. Compare explicit splits with an explicit all-resident
+  // load on the same allocation path. Keep the automatic load above as the independent token reference.
+  {
+    Engine resident;
+    load(resident, ",gpu_experts=32");
+    full_weights = weights(resident);
+    check(fresh_generate(resident, greedy) == want && fresh_generate(resident, sampled) == want_sampled,
+          "qwen4exp_wide: all 32 resident experts match automatic placement");
   }
   // At up to 8 of 32 resident the cold experts' pages outweigh the prompt staging slots the split adds (two of 6 and
   // 4 MiB); at 16 and 24 they come to about as much.
@@ -1298,9 +1309,15 @@ void test_mapped_separate(const std::string& dir, bool fused) {
       load_nv(full, "");
       nv_want = fresh_generate(full, greedy);
       nv_want_sampled = fresh_generate(full, sampled);
-      nv_full_weights = weights(full);
       const auto est = est_nv(full, "");
       check(est.experts_per_layer == 64 && !est.cpu_experts, "qwen4exp_nvfp4: 64 separate experts per layer");
+    }
+    {
+      Engine resident;
+      load_nv(resident, ",gpu_experts=64");
+      nv_full_weights = weights(resident);
+      check(fresh_generate(resident, greedy) == nv_want && fresh_generate(resident, sampled) == nv_want_sampled,
+            "qwen4exp_nvfp4: all 64 resident experts match automatic placement");
     }
     // Bit-exact family: mapped splits, and hybrid loads the GPU computes itself (no wait).
     for (const auto& [opt, smaller] : std::vector<std::pair<std::string, bool>>{
@@ -2030,7 +2047,7 @@ void test_qwen4_batch(const std::string& dir, const std::string& backend, bool f
 
       Session sa(&engine), sb(&engine);
       std::string err;
-      require(sa.init(&err) && sb.init(&err), err);
+      if (!sa.init(&err) || !sb.init(&err)) throw std::runtime_error(std::string(name) + " batch init: " + err);
       std::vector<int32_t> out_a, out_b;
       Generation ga(&sa, ra, [&](std::string_view, const int32_t* ids, int cnt) {
         out_a.insert(out_a.end(), ids, ids + cnt);
@@ -2040,39 +2057,7 @@ void test_qwen4_batch(const std::string& dir, const std::string& backend, bool f
         out_b.insert(out_b.end(), ids, ids + cnt);
         return true;
       });
-      ga.set_batched(true);
-      gb.set_batched(true);
-      int paired = 0;
-      while (!ga.done() || !gb.done()) {
-        if (!ga.done()) ga.advance(false);
-        if (!gb.done()) gb.advance(false);
-        std::vector<Generation*> ready;
-        std::vector<Generation::NextRound> nr;
-        for (Generation* g : {&ga, &gb}) {
-          Generation::NextRound r;
-          if (!g->done() && g->next_round(&r)) {
-            ready.push_back(g);
-            nr.push_back(r);
-          }
-        }
-        if (!ready.empty()) {
-          std::vector<flyx_plan*> plans(ready.size());
-          std::vector<flyx_seq*> seqs(ready.size());
-          std::vector<const flyx_gen_params*> gens(ready.size());
-          for (size_t i = 0; i < ready.size(); ++i) {
-            plans[i] = nr[i].plan;
-            seqs[i] = ready[i]->session()->seq();
-            gens[i] = &nr[i].g;
-          }
-          require(engine.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) == 0,
-                  engine.api()->last_error());
-          for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
-          if (ready.size() == 2) ++paired;
-        } else {
-          if (!ga.done()) ga.advance(true);
-          if (!gb.done()) gb.advance(true);
-        }
-      }
+      const int paired = flyx::test::run_batched_pair(engine, ga, gb);
       check(!ga.failed() && !gb.failed() && paired > 0 && out_a == want_a && out_b == want_b,
             std::string(name) + " dual launch_batch (" + (sampled ? "sampled" : "greedy") + ", " + backend + ", " +
                 std::to_string(paired) + " paired rounds) == single-session (Gate 4)");
