@@ -960,7 +960,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_whole_opt("mtp_sink", &KernelOptions::mtp_sink),
       kernel_flag_opt("mtp_ring", &KernelOptions::mtp_ring),
       kernel_flag_opt("dflash_ring", &KernelOptions::dflash_ring),
-      // Inkling-2's rounds (kEnvAliases: the environment spellings they had before they were options).
+      // Inkling-2's rounds (some with the environment spelling they had before they were options: kEnvAliases).
       kernel_int_choice_opt("sc_cluster", &KernelOptions::sc_cluster, {"1", "4", "8"}),
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
