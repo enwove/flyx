@@ -117,6 +117,13 @@ void say_graph(const flyx_bmodel* m, const char* what, int rows, int key, const 
                g.bytes / 1024.0);
 }
 
+// The addresses of the weights and the K/V a graph is captured with (RoundGraph::gather_gen, a batch graph's): the
+// offload runtime's gather generation and the paged weights' epoch.  A graph stamped otherwise is captured again.
+uint64_t graph_gen(const flyx_bmodel* m) {
+  return (m->offload ? m->offload->gather_gen() : 0) ^
+         (paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0);
+}
+
 // The window the rows of a ring of slots read (KvBuf::swa_ring): the state table's, or the one the load's options
 // gave the cache (the MTP layer's, DSpark's Full layer's).
 int64_t ring_window(const KvBuf& b, const KvSpec& k) { return b.window > 0 ? b.window : k.window; }
@@ -2470,8 +2477,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     const auto* layers = s->m->offload ? s->m->offload->layers() : nullptr;
     const bool page_exact = audit || (layers && layers->has_movable_staging()) ||
                             s->has_page_exact(ps.strata, ps.rows) || s->m->paged_any_pageable_decode;
-    const uint64_t ggen = (s->m->offload ? s->m->offload->gather_gen() : 0) ^
-                          (paged::has_paged_weights(s->m) ? s->m->opened_epoch.load(std::memory_order_relaxed) : 0);
+    const uint64_t ggen = graph_gen(s->m);
     auto it = page_exact ? s->graph.end() : s->graph.find(key);
     // A rewind may shorten the safe prefix. As it grows, recapture at most once per kCopyPrefixSpan positions per
     // graph so a long generation also benefits (and its copy chunks hold what its rounds read: CopyPlan).  The old
@@ -3252,11 +3258,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       out = true;  // (each sequence's drafting and its rows' tokens, ahead of the rows)
       run_batch(bp, kBatchBefore);
     }
-    // The addresses of the weights and the K/V a graph was captured with, stamped as a sequence's own round stamps its
-    // graphs (submit_round): a graph made with others is dropped, as is a graph of rows made of other kernels than
-    // these rows', and captured again as the graph of a key not seen before is (its warm hits).
-    const uint64_t ggen = (m->offload ? m->offload->gather_gen() : 0) ^
-                          (paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0);
+    // A graph made with other addresses of the weights and the K/V (graph_gen) is dropped, as is a graph of rows made
+    // of other kernels than these rows', and captured again as the graph of a key not seen before is (its warm hits).
+    const uint64_t ggen = graph_gen(m);
     auto it = any_page_exact ? B.graphs.end() : B.graphs.find(key);
     if (it != B.graphs.end() &&
         (it->second.gather_gen != ggen || (rows_only && it->second.kernels != B.seq_kernels))) {

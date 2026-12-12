@@ -821,7 +821,7 @@ struct BatchRounds {
     bool by_sequence = false;  // BatchPass::by_sequence of the round it holds
     DraftGroups drafted{};     // BatchPass::drafted of the round it holds (a graph of a whole round: its drafting too)
     std::vector<signed char> kernels{};  // a graph of rows alone: BatchRounds::seq_kernels of the round it was made of
-    uint64_t gather_gen = 0;  // the weights' and K/V's addresses it was captured with, stamped as RoundGraph's are
+    uint64_t gather_gen = 0;  // the weights' and K/V's addresses it was captured with (graph_gen), as RoundGraph's
   };
   cudaStream_t st = nullptr;
   // The round's narrow GEMMs of a stack beside its wide ones (Launch::side); ahead of the rows' pass, every other
@@ -1879,7 +1879,7 @@ struct flyx_seq {
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
     std::shared_ptr<flyx::cuda::SplitRound> split;
-    uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
+    uint64_t gather_gen = 0;      // the weights' and K/V's addresses it was captured with (graph_gen)
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
