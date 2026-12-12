@@ -7,21 +7,21 @@
 // 64-value step), over a task's routed rows of one expert (moe.cu's group_tasks).  The inputs' two FP4 terms, and a
 // weight fragment taking both into one float32 chain, are Basalt's (src/prefill/moe_fp4.cu, MIT, Copyright (c) 2026
 // Jesús Gulfo): a row rounded to NVFP4, then what that leaves rounded again under the same row scale.  With option
-// moe_w4a4_tma the tiles come from a ring that producer warps fill, built as gemm_w4a4.cu's TMA configuration (a
-// three-stage mbarrier ring, TMA boxes of swizzled 64-byte rows) and gemm_q8_tma.cu's producer (cp.async copies whose
-// lanes arrive on the stage's barrier) build theirs.
+// moe_w4a4_tma the tiles come from a ring that producer warps fill, after gemm_w4a4.cu's TMA configuration (a
+// three-stage mbarrier ring, TMA boxes of swizzled 64-byte rows); a producer lane arrives on a stage's barrier once
+// its own cp.async copies of the stage have landed, as gemm_q8_tma.cu's first producer did (docs/prior-art.md).
 #include <cuda.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
-#include <cstring>
 #include <stdexcept>
 #include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 
@@ -510,14 +510,9 @@ constexpr int kRingThreads = 32 * (kRingConsumers + kRingProducers);
 constexpr int kScaleStages = 16 / (kKB / 8);  // the stages a 16-byte box of a weight row's scales holds
 static_assert(kRingStages <= kScaleStages + 1, "a box of scales is read out before the box two after it is issued");
 
-struct alignas(64) TmaDesc {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the driver's map");
-
 struct Params {
-  TmaDesc b_codes;   // the experts' codes [n_experts * N][K / 2]: boxes of 64 bytes by 256 rows (PAIRED: 128)
-  TmaDesc b_scales;  // sb_boxes: their scales [n_experts * N][K / 16]: boxes of 16 bytes by as many rows
+  tma4::TmaDesc b_codes;   // the experts' codes [n_experts * N][K / 2]: boxes of 64 bytes by 256 rows (PAIRED: 128)
+  tma4::TmaDesc b_scales;  // sb_boxes: their scales [n_experts * N][K / 16]: boxes of 16 bytes by as many rows
   const uint8_t* Aq;
   const uint8_t* As;
   const float* Ar;
@@ -540,7 +535,7 @@ struct RingSmem {
   uint8_t sa[kRingStages][TERMS][kRows][kKB / 8];
   // A weight row's scales: a stage's 8 bytes in the stage's slot, or (sb_boxes) a box's 16 in the slots 0 and 1.
   uint8_t sb[kRingStages][kBN][16];
-  unsigned long long full[kRingStages], empty[kRingStages];
+  uint64_t full[kRingStages], empty[kRingStages];
   int pid[kRows];
   int row[kRows];
 };
@@ -549,28 +544,22 @@ constexpr size_t kRingSmem = sizeof(RingSmem<TERMS>) + 512;
 static_assert(offsetof(RingSmem<kMoeA4Terms>, sb) % 128 == 0 && sizeof(RingSmem<kMoeA4Terms>::sb[0]) % 128 == 0,
               "the scales' boxes land on 128-byte boundaries");
 
-__device__ __forceinline__ unsigned saddr(const void* p) { return unsigned(__cvta_generic_to_shared(p)); }
-__device__ __forceinline__ void mb_init(unsigned long long* b, unsigned n) {
-  asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(saddr(b)), "r"(n) : "memory");
-}
-__device__ __forceinline__ void mb_wait(unsigned long long* b, unsigned phase) {
+// mbar_wait without its suspend-time hint: the ring's waits as they were measured.
+__device__ __forceinline__ void mbar_wait_unhinted(uint64_t* b, uint32_t phase) {
   asm volatile(
       "{\n .reg .pred done;\n wait_%=:\n mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
-      " @!done bra wait_%=;\n}\n" ::"r"(saddr(b)),
+      " @!done bra wait_%=;\n}\n" ::"r"(saddr_u32(b)),
       "r"(phase)
       : "memory");
 }
-__device__ __forceinline__ void mb_arrive(unsigned long long* b) {
-  asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(saddr(b)) : "memory");
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(saddr_u32(b)), "r"(bytes) : "memory");
 }
-__device__ __forceinline__ void mb_expect_tx(unsigned long long* b, unsigned bytes) {
-  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(saddr(b)), "r"(bytes) : "memory");
-}
-__device__ __forceinline__ void tma_2d(void* dst, const TmaDesc* map, int x, int y, unsigned long long* bar) {
+__device__ __forceinline__ void tma_2d(void* dst, const tma4::TmaDesc* map, int x, int y, uint64_t* bar) {
   asm volatile(
       "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
-          saddr(dst)),
-      "l"(map), "r"(x), "r"(y), "r"(saddr(bar))
+          saddr_u32(dst)),
+      "l"(map), "r"(x), "r"(y), "r"(saddr_u32(bar))
       : "memory");
 }
 
@@ -606,8 +595,8 @@ __global__ void __launch_bounds__(kRingThreads, 1) k_moe_w4a4_ring(const __grid_
     for (int w = 0; w < CW; ++w) consumers += int(warp_live(w));
 #pragma unroll
     for (int s = 0; s < kRingStages; ++s) {
-      mb_init(&sm.full[s], 1 + PL);  // the TMA's expect_tx arrival and the producer lanes' arrivals
-      mb_init(&sm.empty[s], unsigned(consumers));
+      mbar_init(&sm.full[s], 1 + PL);  // the TMA's expect_tx arrival and the producer lanes' arrivals
+      mbar_init(&sm.empty[s], uint32_t(consumers));
     }
     asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
@@ -631,12 +620,12 @@ __global__ void __launch_bounds__(kRingThreads, 1) k_moe_w4a4_ring(const __grid_
     const bool sb_boxes = p.sb_boxes != 0;
     for (int kt = 0; kt < ktiles; ++kt) {
       const int s = kt % kRingStages;
-      if (kt >= kRingStages) mb_wait(&sm.empty[s], ((kt / kRingStages) - 1) & 1);
+      if (kt >= kRingStages) mbar_wait_unhinted(&sm.empty[s], ((kt / kRingStages) - 1) & 1);
       // A box of the weights' scales with every kScaleStages-th stage: its slot's last readers were the stages of
       // the box two before, the later of which held the ring slot this stage waited for.
       const bool sb_now = sb_boxes && kt % kScaleStages == 0;
       if (pl == 0) {
-        mb_expect_tx(&sm.full[s], kBN * kKB + (sb_now ? kBN * 16 : 0));
+        mbar_expect_tx(&sm.full[s], kBN * kKB + (sb_now ? kBN * 16 : 0));
         if constexpr (PAIRED) {
           tma_2d(sm.b[s], &p.b_codes, kt * kKB, w_row, &sm.full[s]);
           tma_2d(sm.b[s][kBN / 2], &p.b_codes, kt * kKB, w_row + p.I_or_H, &sm.full[s]);
@@ -679,11 +668,11 @@ __global__ void __launch_bounds__(kRingThreads, 1) k_moe_w4a4_ring(const __grid_
       cp_async_commit();
       if (kt > 0) {
         cp_async_wait<1>();
-        mb_arrive(&sm.full[(kt - 1) % kRingStages]);
+        mbar_arrive(&sm.full[(kt - 1) % kRingStages]);
       }
     }
     cp_async_wait<0>();
-    mb_arrive(&sm.full[(ktiles - 1) % kRingStages]);
+    mbar_arrive(&sm.full[(ktiles - 1) % kRingStages]);
     return;
   }
 
@@ -705,7 +694,7 @@ __global__ void __launch_bounds__(kRingThreads, 1) k_moe_w4a4_ring(const __grid_
       // the weight rows' scales of the stage: its slot's 8 bytes, or its part of a 16-byte box
       const int sb_slot = sb_boxes ? (kt / kScaleStages) & 1 : st;
       const int sb_at = sb_boxes ? (kt % kScaleStages) * (kKB / 8) : 0;
-      mb_wait(&sm.full[st], (kt / kRingStages) & 1);
+      mbar_wait_unhinted(&sm.full[st], (kt / kRingStages) & 1);
 #pragma unroll
       for (int ks = 0; ks < kKB / 32; ++ks) {  // the stage's 64-value steps, in order
         uint32_t bf[4][2], sfb[4];
@@ -734,10 +723,11 @@ __global__ void __launch_bounds__(kRingThreads, 1) k_moe_w4a4_ring(const __grid_
             for (int i = 0; i < 4; ++i) mma_fp4(acc[m][i], af[m], bf[i], sfa[m], sfb[i]);
         }
       }
-      // this warp's reads of the stage (generic proxy) before the producer's TMA refill of it (async proxy)
+      // this warp's ldmatrix reads of the stage (generic proxy) before the TMA boxes that refill its weight tiles
+      // (async proxy)
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
       __syncwarp();
-      if (lane == 0) mb_arrive(&sm.empty[st]);
+      if (lane == 0) mbar_arrive(&sm.empty[st]);
     }
   };
   switch (slices) {
@@ -1055,39 +1045,6 @@ bool prepare_all_rows() {
          prepare_one<TERMS, true, false, true, true, M_ROWS>();
 }
 
-using RingEncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                                  const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                                  CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
-RingEncodeFn ring_encode_fn() {
-  static const RingEncodeFn f = [] {
-    void* q = nullptr;
-    cudaDriverEntryPointQueryResult r{};
-    if (cudaGetDriverEntryPointByVersion("cuTensorMapEncodeTiled", &q, 12000, cudaEnableDefault, &r) != cudaSuccess ||
-        r != cudaDriverEntryPointSuccess) {
-      cudaGetLastError();
-      return RingEncodeFn(nullptr);
-    }
-    return reinterpret_cast<RingEncodeFn>(q);
-  }();
-  return f;
-}
-// A tensor map of the bytes [rows][row_bytes] in boxes of box_bytes by box_rows rows, with the 64-byte swizzle (the
-// codes' tiles) or none (the scales); what a box holds past the matrix reads as zeros.
-bool ring_map(ring::TmaDesc* d, const void* base, size_t row_bytes, size_t rows, int box_bytes, int box_rows,
-              bool swizzled) {
-  const RingEncodeFn f = ring_encode_fn();
-  if (!f) return false;
-  CUtensorMap m;
-  const cuuint64_t dim[2] = {cuuint64_t(row_bytes), cuuint64_t(rows)}, str[1] = {cuuint64_t(row_bytes)};
-  const cuuint32_t box[2] = {cuuint32_t(box_bytes), cuuint32_t(box_rows)}, es[2] = {1, 1};
-  if (f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, swizzled ? CU_TENSOR_MAP_SWIZZLE_64B : CU_TENSOR_MAP_SWIZZLE_NONE,
-        CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) != CUDA_SUCCESS)
-    return false;
-  std::memcpy(d, &m, sizeof(*d));
-  return true;
-}
-
 template <int TERMS, bool PAIRED, bool OUT16>
 bool ring_prepare_one() {
   cudaFuncAttributes a{};
@@ -1099,7 +1056,7 @@ bool ring_prepare_one() {
 }
 template <int TERMS>
 bool ring_prepare() {
-  return ring_encode_fn() != nullptr && ring_prepare_one<TERMS, true, false>() &&
+  return tma4::encode_fn() != nullptr && ring_prepare_one<TERMS, true, false>() &&
          ring_prepare_one<TERMS, false, false>() && ring_prepare_one<TERMS, false, true>();
 }
 
@@ -1112,21 +1069,23 @@ const char* ring_launch(bool paired, const uint8_t* q, const uint8_t* s, const f
                         float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
   static const bool ready = ring_prepare<TERMS>();
   if (!ready)
-    return ring_encode_fn() ? "the device does not take the ring's kernels"
-                            : "the driver has no cuTensorMapEncodeTiled for the ring's boxes";
+    return tma4::encode_fn() ? "the device does not take the ring's kernels"
+                             : "the driver has no cuTensorMapEncodeTiled for the ring's boxes";
   if (reinterpret_cast<uintptr_t>(W.q) & 15) return "the experts' codes are not 16-byte aligned, as TMA boxes are";
   if (K % (2 * kKB)) return "K is not a multiple of the ring's stage of 128 values";
   ring::Params p{};
   const size_t w_rows = size_t(W.n_experts) * W.N;
   const int box_rows = paired ? kBN / 2 : kBN;
-  if (!ring_map(&p.b_codes, W.q, size_t(K / 2), w_rows, kKB, box_rows, true))
+  if (!tma4::map_2d(&p.b_codes, W.q, K / 2, w_rows, kKB, box_rows, CU_TENSOR_MAP_SWIZZLE_64B,
+                    CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
     return "the driver refuses the tensor map of the experts' codes";
   // The weights' scales in boxes where a row of them is a multiple of 16 bytes (a tensor map's stride) in an aligned
   // plane; else by cp.async, a fallback where their rows are such a multiple (no_boxes: why).
   const char* no_boxes = nullptr;
   if ((K / 16) % 16 == 0) {
     if (reinterpret_cast<uintptr_t>(W.s) & 15) no_boxes = "the scales' plane is not 16-byte aligned, as TMA boxes are";
-    else if (!ring_map(&p.b_scales, W.s, size_t(K / 16), w_rows, 16, box_rows, false))
+    else if (!tma4::map_2d(&p.b_scales, W.s, K / 16, w_rows, 16, box_rows, CU_TENSOR_MAP_SWIZZLE_NONE,
+                           CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
       no_boxes = "the driver refuses the tensor map of the scales";
     else p.sb_boxes = 1;
   }
