@@ -340,9 +340,26 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   }
   std::lock_guard<std::mutex> lock(m->graph_mu);
   if (count) count_round_graphs(m);
+  // When a drafter has an on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans for the
+  // same drafter within that width are subsumed (if a session falls back to flat, make_room evicts the adaptive graph).
+  const bool can_stop_on_device =
+      s.graphs && !s.stop_graph_failed && s.page_layers.empty() && !s.page_spill_auto && s.ple_stages.empty() &&
+      !m->paged_any_pageable_decode;
+  auto subsumed_by_adaptive = [&](const flyx_plan* plan) -> bool {
+    if (!can_stop_on_device || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty())
+      return false;
+    const int dblk = plan->nodes[0].block;
+    for (const auto& [other, og] : m->round_graphs) {
+      if (og.bytes && other && other->adaptive() && other->has_draft && !other->tree && !other->nodes.empty() &&
+          other->nodes[0].block == dblk && plan->width <= other->width) {
+        return true;
+      }
+    }
+    return false;
+  };
   size_t room = 0, most = 0;
   for (const auto& [plan, g] : m->round_graphs) {
-    if (!g.bytes) continue;  // not counted yet, or no graph of it can be made
+    if (!g.bytes || subsumed_by_adaptive(plan)) continue;  // not counted yet, or subsumed by adaptive graph
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
     size_t round = 0;
     if (s.page_spill_auto) {
@@ -363,8 +380,8 @@ size_t graph_keep(const flyx_seq& s, bool count) {
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
     // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs
-    // (when the model supports hybrid_down) beside each other without evicting during mode switches.
-    const bool hybrid_down = m->offload && m->offload->has_hybrid_down();
+    // (when dynamic hybrid tuning can switch modes) beside each other without evicting during mode switches.
+    const bool hybrid_down = m->offload && m->offload->has_dynamic_hybrid_down();
     const bool hybrid_timed =
         m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() && !m->ddr.points.empty();
     room += (1 + size_t(hybrid_timed) + size_t(hybrid_down)) * round;

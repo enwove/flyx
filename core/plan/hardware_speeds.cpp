@@ -195,17 +195,50 @@ ColdMoeCost HardwareSpeeds::price_cold_moe_ms(int /*rows*/, double hot_gpu_ms, d
   const double serial_hybrid_gpu_ms = is_cpu_backend ? 0.0 : std::max(0.035, gpu_launch_overhead_ms * 5.0);
 
   // Strategy A: Post-router CPU cold overlap (Gate 4: auto requires cpu_cold_bit_exact_with_gpu).
+  // Evaluate exact discrete Poisson expectation over routed cold experts c = 0..16 whenever E[c] < 12,
+  // because max(hot, t_cpu(c)) is convex (Jensen's inequality otherwise underestimates c>=1 CPU stalls
+  // and misses the serial_hybrid_gpu_ms tax paid on c=0 visits).
   const bool cpu_eligible = force_cpu_compute || (allow_cpu_compute && cpu_cold_bit_exact_with_gpu);
   if (cpu_eligible && (cpu_cold_bytes_per_ms > kMinRate || force_cpu_compute)) {
-    const double t_cpu = price_host_compute_ms(uint64_t(std::ceil(B)), row_handoff_bytes, F);
-    out.cpu_overlap_ms = std::max(hot, t_cpu) + serial_hybrid_gpu_ms;
+    constexpr int kMaxHybridCpuJobs = 8;  // kHybridMaxJobs in hybrid_mailbox.h
+    const double lambda = expected_cold_experts;
+    if (lambda > 0.0 && lambda < 12.0) {
+      const double b1 = B / lambda;
+      const double f1 = F / lambda;
+      double exp_ms = 0.0;
+      double p_c = std::exp(-lambda);
+      double p_sum = 0.0;
+      constexpr int kPoissonMax = 16;
+      for (int c = 0; c <= kPoissonMax; ++c) {
+        const double prob = (c < kPoissonMax) ? p_c : std::max(0.0, 1.0 - p_sum);
+        p_sum += prob;
+        if (prob > 0.0) {
+          if (c == 0) {
+            exp_ms += prob * (hot + serial_hybrid_gpu_ms);
+          } else {
+            const int k_cpu = std::min(c, kMaxHybridCpuJobs);
+            const int k_gpu = c - k_cpu;
+            const double t_cpu_c =
+                price_host_compute_ms(uint64_t(std::ceil(double(k_cpu) * b1)), row_handoff_bytes, double(k_cpu) * f1);
+            const double t_gpu_c = hot + (double(k_gpu) * b1) / v_map;
+            exp_ms += prob * (std::max(t_gpu_c, t_cpu_c) + serial_hybrid_gpu_ms);
+          }
+        }
+        p_c *= lambda / double(c + 1);
+      }
+      out.cpu_overlap_ms = exp_ms;
+    } else {
+      const double t_cpu = price_host_compute_ms(uint64_t(std::ceil(B)), row_handoff_bytes, F);
+      out.cpu_overlap_ms = std::max(hot, t_cpu) + serial_hybrid_gpu_ms;
+    }
   } else {
     out.cpu_overlap_ms = std::numeric_limits<double>::infinity();
   }
 
   // Strategy C (M4): Concurrent CPU + GPU split over shared host DDR contention curve.
+  // Only physically realizable when >= 2 discrete cold experts are expected (1 expert cannot split across GPU & CPU).
   out.hybrid_split_ms = std::numeric_limits<double>::infinity();
-  if (cpu_eligible && !ddr_contention_curve.empty()) {
+  if (cpu_eligible && !ddr_contention_curve.empty() && expected_cold_experts >= 1.5) {
     const double xfer_rate = std::max(pcie_h2d_bytes_per_ms, kMinRate);
     const double wake_floor = is_cpu_backend ? 0.0 : std::max(0.045, gpu_launch_overhead_ms * 3.0);
     const double handoff_base = (row_handoff_bytes > 0 ? double(row_handoff_bytes) / xfer_rate : 0.0) + wake_floor;

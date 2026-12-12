@@ -4065,12 +4065,28 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   s->ld_act = n.act;
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
   // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them; none
-  // where no mapped layer gathers (gather_bytes: biased layers read their experts in place).
-  if (s->own.gather_rows < 0)
-    s->own.gather_rows = m->offload && m->offload->maps_experts() && m->opt.expert_gather &&
-                                 m->offload->mapped_experts().gather_bytes(1)
-                             ? m->offload->mapped_experts().planned_rows()
-                             : 0;
+  // where no layer gathers (avoiding hundreds of MiB of unused multi-row gather scratch that displaces resident
+  // experts).
+  if (s->own.gather_rows < 0) {
+    int g_rows = 0;
+    if (m->offload && m->offload->maps_experts() && m->opt.expert_gather &&
+        m->offload->mapped_experts().gather_bytes(1)) {
+      const int planned = m->offload->mapped_experts().planned_rows();
+      if (paged::has_paged_weights(m)) {
+        g_rows = paged::max_paged_gather_rows(m, planned);
+      } else {
+        bool any_r1 = false, any_multi = false;
+        for (const auto& blk : m->blocks) {
+          const auto* moe = std::get_if<MoeBlock>(&blk);
+          if (!moe || !moe->mapped) continue;
+          if (moe->mapped->gather_for(2)) any_multi = true;
+          if (moe->mapped->gather_for(1)) any_r1 = true;
+        }
+        g_rows = any_multi ? planned : (any_r1 ? 1 : 0);
+      }
+    }
+    s->own.gather_rows = g_rows;
+  }
   alloc_rows(m, R, false, &s->own, seq_bytes_alloc);
   s->P = s->alloc<DevParams>(1);
   if (m->offload && m->offload->experts()) s->route_error = s->alloc<int>(1);

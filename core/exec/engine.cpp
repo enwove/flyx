@@ -15088,6 +15088,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       return false;
     }
   }
+  // After load-time paged weight migration & gather probing, session scratch/graph reservations can shrink
+  // (e.g. paged decode gather 0/24 drops unused multi-row gather buffers). Refresh steady_decode_budgets_
+  // whenever more VRAM became available so request 0's R_home claims those extra resident experts.
+  if (steady_decode_budgets_) {
+    plan::HandPlanShape dec_sh;
+    dec_sh.rows = 0;
+    dec_sh.pass_rows = 0;
+    plan::PrefillBudgets post_b;
+    if (prefill_budgets(dec_sh, &post_b, nullptr) && post_b.device_bytes > steady_decode_budgets_->device_bytes) {
+      steady_decode_budgets_->device_bytes = post_b.device_bytes;
+    }
+  }
   snapshot_router_hits_baseline();
   return true;
 }

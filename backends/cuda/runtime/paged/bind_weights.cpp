@@ -1101,10 +1101,18 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     }
   }
   st.hist_cached_for_gather = false;
+  std::vector<uint8_t> want_r1_vec(st.expert_layers.size(), 0);
+  std::vector<uint8_t> want_multi_vec(st.expert_layers.size(), 0);
+  double total_multi_net_ms = 0.0;
+  int max_K = 0, max_E = 0;
+  size_t total_visits = 0;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
-    auto& el = st.expert_layers[li];
+    const auto& el = st.expert_layers[li];
     const int E = el.n_experts;
     const int K = std::max(el.top_k, 1);
+    max_K = std::max(max_K, K);
+    max_E = std::max(max_E, E);
+    total_visits += el.moe_blocks.size();
     const bool want_all_res = (el.resident_experts >= E);
     bool want_r1 = false;
     bool want_multi = false;
@@ -1146,9 +1154,34 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
       const double exp_cold_r1 = double(K) * p_cold;
       want_r1 = st.r1_gather_save_per_cold > 0.0 &&
                 exp_cold_r1 * st.r1_gather_save_per_cold >= st.r1_gather_overhead;
-      want_multi = st.multi_gather_save_per_cold > 0.0 &&
-                   exp_distinct_multi * st.multi_gather_save_per_cold >= st.multi_gather_overhead;
+      const double multi_net_ms =
+          exp_distinct_multi * st.multi_gather_save_per_cold - st.multi_gather_overhead;
+      want_multi = st.multi_gather_save_per_cold > 0.0 && multi_net_ms >= 0.0;
+      if (want_multi) total_multi_net_ms += multi_net_ms * double(std::max<size_t>(1, el.moe_blocks.size()));
     }
+    want_r1_vec[li] = uint8_t(want_r1);
+    want_multi_vec[li] = uint8_t(want_multi);
+  }
+  // Multi-row gather reserves a permanent per-session bounce buffer (r_multi * K experts), displacing resident
+  // experts from VRAM. Disable multi-row gather unless its aggregate per-round saving exceeds the conservative
+  // PCIe opportunity cost of the experts that bounce buffer displaces.
+  if (total_multi_net_ms > 0.0 && m->offload && m->offload->maps_experts() && max_K > 0 && max_E > 0 &&
+      !st.expert_layers.empty()) {
+    const size_t gather_b = m->offload->mapped_experts().gather_bytes(r_multi * max_K);
+    const double read_ms_b = m->offload->mapped_experts().measured_read_ms_per_byte();
+    const double eff_read_ms_b = (read_ms_b > 0.0) ? read_ms_b : (1.0 / (60.0 * 1e6));
+    const double avg_visits = double(std::max<size_t>(total_visits, st.expert_layers.size())) /
+                              double(st.expert_layers.size());
+    const double vram_opp_ms =
+        0.25 * (double(gather_b) * eff_read_ms_b) * (double(r_multi * max_K) / double(max_E)) * avg_visits;
+    if (total_multi_net_ms < vram_opp_ms) {
+      std::fill(want_multi_vec.begin(), want_multi_vec.end(), uint8_t(0));
+    }
+  }
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const auto& el = st.expert_layers[li];
+    const bool want_r1 = want_r1_vec[li] != 0;
+    const bool want_multi = want_multi_vec[li] != 0;
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       if (moe.paged_gather_r1 != want_r1) {
@@ -1739,8 +1772,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_dn_scales_stride = pe.el.layout.dn_scales_stride;
         moe.paged_group_experts = pe.el.group_experts;
         moe.paged_has_rs = pe.el.layout.has_rs;
-        moe.paged_gather_r1 = pe.el.layout.gather_r1;
-        moe.paged_gather_multi = pe.el.layout.gather_multi;
+        // Do not inherit legacy mapped_experts' unmeasured gather[1]=true before measure_paged_gather() runs;
+        // otherwise load-time seq_size reserves up to 326 MiB of unused multi-row gather scratch from R_home.
+        moe.paged_gather_r1 = false;
+        moe.paged_gather_multi = false;
         moe.paged_cpu_ok_dev = pe.el.dev_cpu_ok;
         moe.paged_hybrid_take[0] = htake0;
         moe.paged_hybrid_take[1] = htake1;
@@ -2535,17 +2570,36 @@ void bind_paged_weights(flyx_bmodel* m) {
         moe.down.n_experts = el.n_experts;
         if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
       }
+      const bool effective_cpu = any_cpu_in_layer && moe.paged_hybrid_ready && !want_all_res;
       if (moe.paged_all_resident != want_all_res) {
         moe.paged_all_resident = want_all_res;
         any_ptr_changed = true;
       }
-      if (moe.paged_any_cpu_compute != any_cpu_in_layer) {
-        moe.paged_any_cpu_compute = any_cpu_in_layer;
+      if (moe.paged_any_cpu_compute != effective_cpu) {
+        moe.paged_any_cpu_compute = effective_cpu;
         any_ptr_changed = true;
       }
       if (moe.paged_any_pageable_cold != any_pageable_cold_in_layer) {
         moe.paged_any_pageable_cold = any_pageable_cold_in_layer;
         any_ptr_changed = true;
+      }
+      if (m->offload && !moe.mapped && !moe.cold_gu) {
+        ColdWorkExecutor& cexec = m->offload->cold_executor();
+        ColdLayerMechanics mech = cexec.layer_mechanics(&moe);
+        mech.has_mapped_pages = true;
+        mech.has_hybrid_pool = moe.paged_hybrid_ready && m->offload->hybrid() != nullptr;
+        cexec.bind_layer_mechanics(&moe, mech);
+        if (moe.paged_hybrid_ready && moe.paged_hybrid_index >= 0) {
+          cexec.bind_layer_hybrid_index(&moe, moe.paged_hybrid_index);
+        }
+        const ColdLayerSplit want_policy =
+            effective_cpu ? ColdLayerSplit{ColdExpertPath::gpu_and_cpu, uint8_t(255)}
+                          : ColdLayerSplit{ColdExpertPath::gpu_reads_ram, uint8_t(0)};
+        const ColdLayerSplit cur_policy = cexec.layer_policy(&moe);
+        if (cur_policy.path != want_policy.path || cur_policy.cpu_share_of_255 != want_policy.cpu_share_of_255) {
+          cexec.set_layer_policy(&moe, want_policy);
+          any_ptr_changed = true;
+        }
       }
     }
 
@@ -2639,17 +2693,19 @@ void bind_paged_weights(flyx_bmodel* m) {
     if (!st.hybrid_pool) {
       std::unordered_set<int> decode_res_tids;
       for (const auto& dp : rt.last_decode_resident_holds()) decode_res_tids.insert(dp.object);
-      bool any_decode_cold_pinned = false;
+      bool any_decode_cold_cpu = false;
       for (const auto& el : st.expert_layers) {
         for (const auto& ge : el.groups) {
-          if (ge.host_ptr && ge.gpu_accessible && decode_res_tids.count(ge.tid) == 0) {
-            any_decode_cold_pinned = true;
+          const auto& rec = tbl.get(ge.tid);
+          if (ge.host_ptr && ge.gpu_accessible && decode_res_tids.count(ge.tid) == 0 &&
+              rec.compute_target == FLYX_RES_COMPUTE_CPU) {
+            any_decode_cold_cpu = true;
             break;
           }
         }
-        if (any_decode_cold_pinned) break;
+        if (any_decode_cold_cpu) break;
       }
-      if (any_decode_cold_pinned) ensure_paged_hybrid_pool(m, st);
+      if (any_decode_cold_cpu) ensure_paged_hybrid_pool(m, st);
     }
     if (!st.paged_gather_measured) {
       measure_paged_gather(m, st, &initial_high_zone_ptrs);
@@ -2821,6 +2877,18 @@ void bind_paged_weights(flyx_bmodel* m) {
 
 bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
+}
+
+int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
+  if (!has_paged_weights(m) || planned_rows <= 0) return 0;
+  bool any_r1 = false;
+  for (const auto& blk : m->blocks) {
+    const auto* moe = std::get_if<MoeBlock>(&blk);
+    if (!moe || moe->paged_groups.empty() || moe->paged_all_resident) continue;
+    if (moe->paged_gather_multi) return planned_rows;
+    if (moe->paged_gather_r1) any_r1 = true;
+  }
+  return any_r1 ? 1 : 0;
 }
 
 bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
