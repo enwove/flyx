@@ -444,6 +444,9 @@ class WeightBlock {
   int expert_index = -1;  // >= 0 on an individual expert leaf
   double prior_heat = 0.0;  // model-declared routing prior weight for this expert (0 = uniform/unknown)
   int vocab_rows = 0;     // > 0 on embed_weights: total padded rows in token_embd.weight
+  // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
+  // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
+  bool read_by_context = true;
 
   uint64_t capacity_bytes(const ManifestRequest&) const { return bytes; }
   uint64_t valid_bytes(const ManifestRequest&, const StepContext&) const { return bytes; }

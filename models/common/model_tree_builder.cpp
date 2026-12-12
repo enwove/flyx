@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "core/interfaces/op_sizing.h"
@@ -383,7 +385,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
                      std::move(prov));
   }
 
-  int drafter_w = -1;
+  // One drafter_weights object per weight block of the drafter node (part = its index there): a drafter's shared
+  // weights and each of its layers are placed, streamed and budgeted on their own, like a target layer's.
+  std::vector<int> drafter_w;
+  std::vector<uint8_t> drafter_w_context;  // [drafter_w]: the prefill context step reads it
   std::vector<int> drafter_kv;
   std::vector<KvCache> drafter_kv_specs;
   std::vector<EncodedTap> taps_spec;
@@ -399,8 +404,15 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     dprov.node_id = unfolded.drafter_node->id;
     dprov.node_kind = ModuleKind::drafter;
     dprov.ancestor_node_ids = unfolded.drafter_anc;
-    drafter_w = add_obj("drafter weights", ObjectKind::drafter_weights, {OwnerKind::model, 0},
-                        unfolded.drafter_node->weights[0].bytes, 1, false, 0, dprov);
+    for (size_t k = 0; k < unfolded.drafter_node->weights.size(); ++k) {
+      const WeightBlock& w = unfolded.drafter_node->weights[k];
+      if (w.kind != ObjectKind::drafter_weights || w.part != int(k))
+        throw std::invalid_argument("manifest: the drafter's weight block " + std::to_string(k) + " ('" + w.name +
+                                    "') is not drafter_weights part " + std::to_string(k));
+      drafter_w.push_back(add_obj(w.name.empty() ? "drafter weights" : w.name, ObjectKind::drafter_weights,
+                                  {OwnerKind::model, 0}, w.bytes, 1, false, int(k), dprov));
+      drafter_w_context.push_back(w.read_by_context ? 1 : 0);
+    }
     for (const auto& st : unfolded.drafter_node->states) {
       if (!std::holds_alternative<KvCache>(st.data)) continue;
       const KvCache& dkv = std::get<KvCache>(st.data);
@@ -882,7 +894,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     };
 
     // (a) Drafter round step (decode + speculation)
-    if (!prefill && req.speculation && unfolded.drafter_node && drafter_w >= 0) {
+    if (!prefill && req.speculation && unfolded.drafter_node && !drafter_w.empty()) {
       const auto& dd = unfolded.drafter_node->dims;
       const int B = dd.top_k;
       const int dh = dd.hidden;
@@ -896,7 +908,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.kind = StepKind::drafter_round;
       st.name = "drafter round";
       st.rows = B;
-      add_use_or_cpu(st, split, {drafter_w, 0, m.objects[size_t(drafter_w)].bytes, Access::read, 0, 0, 0, 0}, true);
+      for (int w : drafter_w)  // the round runs every drafter layer: it reads every part
+        add_use_or_cpu(st, split, {w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0}, true);
       for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
         const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
         const uint64_t d_bytes = m.objects[size_t(drafter_kv[ki])].bytes;
@@ -1153,7 +1166,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     };
 
     auto emit_drafter_context_steps = [&]() {
-      if (!(prefill && req.speculation && unfolded.drafter_node && drafter_w >= 0)) return;
+      if (!(prefill && req.speculation && unfolded.drafter_node && !drafter_w.empty())) return;
       const auto& dd = unfolded.drafter_node->dims;
       const int dh = dd.hidden;
       const int dnkv = dd.n_kv;
@@ -1168,7 +1181,11 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.slice = s;
         st.rows = ctx.rows;
         stamp_position(st, ctx);
-        add_use_or_cpu(st, split, {drafter_w, 0, m.objects[size_t(drafter_w)].bytes, Access::read, 0, 0, 0, 0}, true);
+        for (size_t k = 0; k < drafter_w.size(); ++k) {  // only the parts the context step reads
+          if (!drafter_w_context[k]) continue;
+          const int w = drafter_w[k];
+          add_use_or_cpu(st, split, {w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0}, true);
+        }
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
           const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
           const uint64_t d_seen = std::min<uint64_t>(m.objects[size_t(drafter_kv[ki])].bytes, u(ctx.pos_end) * d_row);

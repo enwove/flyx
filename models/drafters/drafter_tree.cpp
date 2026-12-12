@@ -2,6 +2,7 @@
 #include "models/drafters/drafter_tree.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <string>
 
 #include "models/common/decoder_tree.h"
@@ -63,16 +64,83 @@ void widen_workspace(const flyx_model_desc& d, GenericWorkspaceDims* out) {
   }
 }
 
+std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
+                                                    const std::function<uint64_t(int)>& bytes) {
+  auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+  auto sum = [&](std::initializer_list<int> ws) {
+    uint64_t b = 0;
+    for (int w : ws) b += bytes(w);
+    return b;
+  };
+  std::vector<DrafterWeightPart> out;
+  for (int b = 0; b < d.n_blocks; ++b) {
+    const flyx_block& blk = d.blocks[b];
+    if (blk.kind == FLYX_BLOCK_DFLASH2) {
+      const auto& df = blk.dflash2;
+      const std::string at = "drafter " + std::to_string(b);
+      DrafterWeightPart h;
+      h.name = at + " DFlash2 shared weights";
+      h.header_block = h.block = b;
+      h.bytes = sum({df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ});
+      if (df.layers > 0 && df.head_dim > 0)  // every layer's K norm, stacked for the context step
+        h.bytes += align256(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float)) +
+                   2 * op_sizing::kBufferAlignBytes;
+      if (df.sel_rank > 0 && df.sel_hid < 0)
+        h.bytes += align256(uint64_t(FLYX_MAX_ROWS) * uint64_t(df.sel_rank) * sizeof(float)) +
+                   2 * op_sizing::kBufferAlignBytes;
+      // The context step's projection stacks a second copy of every layer's K and V weights (DFlashBlock::ctx).
+      for (int i = 0; i < df.layers; ++i) {
+        const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
+        h.bytes += bytes(l.k) + bytes(l.v);
+      }
+      h.read_by_context = true;
+      out.push_back(std::move(h));
+      for (int i = 0; i < df.layers; ++i) {
+        const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
+        DrafterWeightPart p;
+        p.name = at + " DFlash2 layer " + std::to_string(i) + " weights";
+        p.header_block = b;
+        p.block = df.first_layer + i;
+        p.layer = i;
+        p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base, l.q, l.k,
+                       l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj});
+        p.read_by_context = false;  // draft_context reads the header's stacked projection, never a layer's
+        out.push_back(std::move(p));
+      }
+    } else if (blk.kind == FLYX_BLOCK_DSPARK) {
+      const auto& sp = blk.dspark;
+      const std::string at = "drafter " + std::to_string(b);
+      DrafterWeightPart h;
+      h.name = at + " DSpark shared weights";
+      h.header_block = h.block = b;
+      h.bytes = sum({sp.tok_norm.w, sp.norm.w, sp.markov_ctx_norm.w, sp.mask_embd, sp.markov_ctx_mix, sp.markov_w1,
+                     sp.markov_w2, sp.markov_w2_b, sp.joint_proj, sp.joint_proj_b});
+      h.read_by_context = true;  // dspark_context mixes the taps through markov_ctx_mix / markov_ctx_norm
+      out.push_back(std::move(h));
+      for (int i = 0; i < sp.layers; ++i) {
+        const auto& l = d.blocks[sp.first_layer + i].dspark_layer;
+        DrafterWeightPart p;
+        p.name = at + " DSpark layer " + std::to_string(i) + " weights";
+        p.header_block = b;
+        p.block = sp.first_layer + i;
+        p.layer = i;
+        p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix, l.q,
+                       l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down});
+        p.read_by_context = true;  // each layer projects its own context K/V (ctx_mix, ctx_norm, k_ctx / v_ctx)
+        out.push_back(std::move(p));
+      }
+    }
+  }
+  return out;
+}
+
 // The node's dims as the manifest generator reads a drafter's (models/common/model_tree_builder.cpp): the widest
 // layer's shape, n_experts its layers, top_k the rows of its block, shared_inter the vocabulary it scores, loop_rank
 // DSpark's Markov rank and lora_rank the target rows it taps.
 bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws, int vocab_out,
                         flyx_dtype embed_dtype, common::ModelTreeBuilder& tb, ModuleNode* node) {
-  auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
-  auto bytes = [&](int wi) { return common::packed_weight_bytes(d, wi); };
   ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
   bool any = false;
-  uint64_t dr_bytes = 0;
   int stage_taps = 0;
   auto add_kv = [&](int n_kv, int head_dim, int window) {
     KvCache kv{};
@@ -97,25 +165,7 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       dr.dims.top_k = std::max(dr.dims.top_k, df.block);
       dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
       stage_taps = std::max(stage_taps, df.n_taps);
-      for (int w : {df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ}) dr_bytes += bytes(w);
-      if (df.layers > 0 && df.head_dim > 0) {
-        dr_bytes += align256(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float)) +
-                    2 * op_sizing::kBufferAlignBytes;
-      }
-      if (df.sel_rank > 0 && df.sel_hid < 0) {
-        dr_bytes += align256(uint64_t(FLYX_MAX_ROWS) * uint64_t(df.sel_rank) * sizeof(float)) +
-                    2 * op_sizing::kBufferAlignBytes;
-      }
-      for (int i = 0; i < df.layers; ++i) {
-        const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
-        for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base, l.q, l.k,
-                      l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj}) {
-          dr_bytes += bytes(w);
-        }
-        // df.ctx packs a second stacked copy of each layer's K and V weights.
-        dr_bytes += bytes(l.k) + bytes(l.v);
-        add_kv(df.n_kv, df.head_dim, df.window);
-      }
+      for (int i = 0; i < df.layers; ++i) add_kv(df.n_kv, df.head_dim, df.window);
     } else if (blk.kind == FLYX_BLOCK_DSPARK) {
       const auto& sp = blk.dspark;
       any = true;
@@ -128,28 +178,24 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       dr.dims.top_k = std::max(dr.dims.top_k, sp.block);
       dr.dims.shared_inter = std::max(dr.dims.shared_inter, sp.vocab_out > 0 ? sp.vocab_out : vocab_out);
       dr.dims.loop_rank = std::max(dr.dims.loop_rank, sp.markov_rank);
-      for (int w : {sp.tok_norm.w, sp.norm.w, sp.markov_ctx_norm.w, sp.mask_embd, sp.markov_ctx_mix, sp.markov_w1,
-                    sp.markov_w2, sp.markov_w2_b, sp.joint_proj, sp.joint_proj_b}) {
-        dr_bytes += bytes(w);
-      }
-      for (int i = 0; i < sp.layers; ++i) {
-        const auto& l = d.blocks[sp.first_layer + i].dspark_layer;
-        for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix, l.q,
-                      l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down}) {
-          dr_bytes += bytes(w);
-        }
-        add_kv(sp.n_kv, sp.head_dim, l.window);
-      }
+      for (int i = 0; i < sp.layers; ++i) add_kv(sp.n_kv, sp.head_dim, d.blocks[sp.first_layer + i].dspark_layer.window);
     }
   }
   if (!any) return false;
   dr.dims.lora_rank = stage_taps;
-  WeightBlock dw;
-  dw.name = "drafter weights";
-  dw.kind = ObjectKind::drafter_weights;
-  dw.bytes = dr_bytes;
-  dw.dtype = ws.q8_parts ? FLYX_DT_GGML_Q8_0 : embed_dtype;
-  dr.weights.push_back(std::move(dw));
+  const flyx_dtype dtype = ws.q8_parts ? FLYX_DT_GGML_Q8_0 : embed_dtype;
+  const std::vector<DrafterWeightPart> parts =
+      drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); });
+  for (size_t k = 0; k < parts.size(); ++k) {
+    WeightBlock w;
+    w.name = parts[k].name;
+    w.kind = ObjectKind::drafter_weights;
+    w.bytes = parts[k].bytes;
+    w.dtype = dtype;
+    w.part = int(k);
+    w.read_by_context = parts[k].read_by_context;
+    dr.weights.push_back(std::move(w));
+  }
   dr.scratch_fn = [ws, stage_taps](int rows, bool) -> std::vector<WorkspaceOp> {
     const uint64_t b = op_sizing::drafter_context_workspace_bytes(rows, ws, stage_taps);
     return {{"context", b, {{"context", b}}}};

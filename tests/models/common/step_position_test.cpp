@@ -772,7 +772,8 @@ models::inkling2::Layout inkling_layout() {
   L.drafter.n_taps = 2;
   L.drafter.vocab_out = 100;
   L.drafter.window = {0, 16};
-  L.drafter.weight_bytes = 7000;
+  // DSpark: its shared weights and two layers, every part read by the context step.
+  L.drafter.parts = {{"drafter shared", 3000, true}, {"drafter layer 0", 2000, true}, {"drafter layer 1", 2000, true}};
   return L;
 }
 

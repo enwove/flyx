@@ -310,117 +310,142 @@ struct DrafterImageProbe {
   size_t total_bytes = 0;
 };
 
-// Collect every device allocation owned by DSpark or DFlash2 drafter blocks (excluding post-bind optional
-// draft-head copies such as markov_coarse, which stay separately trimmable via trim_draft_heads).
-DrafterImageProbe probe_drafter_image(flyx_bmodel* m) {
-  DrafterImageProbe out;
-  std::unordered_map<const void*, size_t> off_of;
-
-  auto track_ptr = [&](const void* p, std::function<void(uint8_t*)> set) {
-    if (!p) return;
-    auto oit = off_of.find(p);
-    if (oit == off_of.end()) {
-      auto ait = m->allocs.find(const_cast<void*>(p));
-      if (ait == m->allocs.end()) return;
-      const size_t off = (out.total_bytes + 255) & ~size_t(255);
-      out.total_bytes = off + ait->second;
-      off_of[p] = off;
-      out.planes.push_back({ait->first, off, ait->second});
-      oit = off_of.find(p);
-    }
-    out.fixups.push_back({oit->second, std::move(set)});
-  };
-
-  auto track_norm = [&](Norm& n) {
-    track_ptr(n.w, [&n](uint8_t* p) { n.w = reinterpret_cast<float*>(p); });
-  };
-  auto track_bmat = [&](BlockMat& bm) {
-    track_ptr(bm.data, [&bm](uint8_t* p) { bm.data = p; });
-    track_ptr(bm.scales, [&bm](uint8_t* p) { bm.scales = reinterpret_cast<const uint16_t*>(p); });
-    track_ptr(bm.e8, [&bm](uint8_t* p) { bm.e8 = p; });
-  };
-  auto track_lin = [&](Lin& lin) {
-    track_ptr(lin.w, [&lin](uint8_t* p) { lin.w = reinterpret_cast<bf16*>(p); });
-    track_ptr(lin.q, [&lin](uint8_t* p) { lin.q = p; });
-    track_ptr(lin.s, [&lin](uint8_t* p) { lin.s = p; });
-    track_ptr(lin.rs, [&lin](uint8_t* p) { lin.rs = reinterpret_cast<float*>(p); });
-    track_ptr(lin.round.f32, [&lin](uint8_t* p) { lin.round.f32 = reinterpret_cast<const float*>(p); });
-    track_ptr(lin.round.b16, [&lin](uint8_t* p) { lin.round.b16 = reinterpret_cast<const bf16*>(p); });
-    for (BlockMat& bm : lin.blk) track_bmat(bm);
-  };
-
-  if (m->dspark_block >= 0) {
-    auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
-    out.blocks.push_back(m->dspark_block);
-    track_norm(ds.tok_norm);
-    track_norm(ds.norm);
-    track_norm(ds.markov_ctx_norm);
-    track_ptr(ds.mask_embd, [&ds](uint8_t* p) { ds.mask_embd = reinterpret_cast<float*>(p); });
-    track_ptr(ds.markov_ctx_mix, [&ds](uint8_t* p) { ds.markov_ctx_mix = reinterpret_cast<float*>(p); });
-    track_ptr(ds.markov_w1, [&ds](uint8_t* p) { ds.markov_w1 = reinterpret_cast<bf16*>(p); });
-    track_bmat(ds.markov_w1_blk);
-    track_lin(ds.markov_w2);
-    track_ptr(ds.markov_w2_b, [&ds](uint8_t* p) { ds.markov_w2_b = reinterpret_cast<float*>(p); });
-    track_lin(ds.joint_proj);
-    track_ptr(ds.joint_proj_b, [&ds](uint8_t* p) { ds.joint_proj_b = reinterpret_cast<float*>(p); });
-    for (int j = 0; j < ds.layers(); ++j) {
-      const int bi = ds.first_layer + j;
-      out.blocks.push_back(bi);
-      auto& l = std::get<DSparkLayer>(m->blocks[size_t(bi)]);
-      track_norm(l.norm);
-      track_norm(l.post_norm);
-      track_norm(l.q_norm);
-      track_norm(l.k_norm);
-      track_norm(l.k_ctx_norm);
-      track_norm(l.ctx_norm);
-      track_lin(l.w_qkv);
-      track_lin(l.w_q);
-      track_lin(l.w_k);
-      track_lin(l.w_v);
-      track_lin(l.w_o);
-      track_lin(l.w_ctx_kv);
-      track_lin(l.w_k_ctx);
-      track_lin(l.w_v_ctx);
-      track_lin(l.w_gu);
-      track_lin(l.w_gate);
-      track_lin(l.w_up);
-      track_lin(l.w_down);
-      track_ptr(l.ctx_mix, [&l](uint8_t* p) { l.ctx_mix = reinterpret_cast<float*>(p); });
-    }
-  }
-  if (m->dflash_block >= 0) {
-    auto& df = std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]);
-    if (!df.dspine) {
-      out.blocks.push_back(m->dflash_block);
-      track_lin(df.fc);
-      track_lin(df.ctx);
-      track_lin(df.sel_hid);
-      track_ptr(df.sel_pred, [&df](uint8_t* p) { df.sel_pred = reinterpret_cast<bf16*>(p); });
-      track_ptr(df.sel_succ, [&df](uint8_t* p) { df.sel_succ = reinterpret_cast<bf16*>(p); });
-      track_norm(df.hidden_norm);
-      track_norm(df.norm);
-      track_norm(df.k_norms);
-      track_ptr(df.unit_hid, [&df](uint8_t* p) { df.unit_hid = reinterpret_cast<float*>(p); });
-      for (int j = 0; j < df.layers(); ++j) {
-        const int bi = df.first_layer + j;
-        out.blocks.push_back(bi);
-        auto& l = std::get<DFlashLayer>(m->blocks[size_t(bi)]);
-        track_norm(l.norm);
-        track_norm(l.post_norm);
-        track_norm(l.q_norm);
-        track_norm(l.k_norm);
-        track_lin(l.w_qkv);
-        track_lin(l.w_o);
-        track_lin(l.w_gu);
-        track_lin(l.w_down);
-        track_lin(l.attn_proj);
-        track_lin(l.mlp_proj);
-        track_ptr(l.attn_base, [&l](uint8_t* p) { l.attn_base = reinterpret_cast<float*>(p); });
-        track_ptr(l.mlp_base, [&l](uint8_t* p) { l.mlp_base = reinterpret_cast<float*>(p); });
-      }
+// The blocks of each drafter_weights part, in the models' binding order (models/drafters/drafter_tree.h,
+// drafter_weight_parts): the block drafters (DSpark, DFlash2; not DSpine) in block order, each one's own block (its
+// shared weights) first and then each of its layer blocks.  Part k of the manifest is entry k.
+std::vector<int> drafter_part_blocks(const flyx_bmodel* m) {
+  std::vector<int> heads;
+  if (m->dspark_block >= 0) heads.push_back(m->dspark_block);
+  if (m->dflash_block >= 0 && !std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]).dspine)
+    heads.push_back(m->dflash_block);
+  std::sort(heads.begin(), heads.end());
+  std::vector<int> out;
+  for (int h : heads) {
+    out.push_back(h);
+    if (const auto* ds = std::get_if<DSparkBlock>(&m->blocks[size_t(h)])) {
+      for (int j = 0; j < ds->layers(); ++j) out.push_back(ds->first_layer + j);
+    } else {
+      const auto& df = std::get<DFlashBlock>(m->blocks[size_t(h)]);
+      for (int j = 0; j < df.layers(); ++j) out.push_back(df.first_layer + j);
     }
   }
   return out;
+}
+
+// Every device allocation of each drafter part (drafter_part_blocks' order), excluding post-bind optional draft-head
+// copies such as markov_coarse, which stay separately trimmable via trim_draft_heads.  A part's planes are packed
+// back to back at 256-byte offsets in its own object.  An allocation two parts would both point at cannot move with
+// either alone: refused.
+std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
+  const std::vector<int> part_blocks = drafter_part_blocks(m);
+  std::vector<DrafterImageProbe> parts(part_blocks.size());
+  std::unordered_map<const void*, int> part_of;  // allocation -> the part that holds it
+  for (size_t k = 0; k < part_blocks.size(); ++k) {
+    DrafterImageProbe& out = parts[k];
+    std::unordered_map<const void*, size_t> off_of;
+    const int bi = part_blocks[k];
+    out.blocks.push_back(bi);
+
+    auto track_ptr = [&](const void* p, std::function<void(uint8_t*)> set) {
+      if (!p) return;
+      auto oit = off_of.find(p);
+      if (oit == off_of.end()) {
+        auto ait = m->allocs.find(const_cast<void*>(p));
+        if (ait == m->allocs.end()) return;
+        if (auto pit = part_of.find(p); pit != part_of.end() && pit->second != int(k)) {
+          throw std::logic_error("paged bind_weights: drafter blocks " + std::to_string(part_blocks[size_t(pit->second)]) +
+                                 " and " + std::to_string(bi) +
+                                 " share one device allocation, so their drafter_weights parts cannot move apart");
+        }
+        part_of[p] = int(k);
+        const size_t off = (out.total_bytes + 255) & ~size_t(255);
+        out.total_bytes = off + ait->second;
+        off_of[p] = off;
+        out.planes.push_back({ait->first, off, ait->second});
+        oit = off_of.find(p);
+      }
+      out.fixups.push_back({oit->second, std::move(set)});
+    };
+    auto track_norm = [&](Norm& n) {
+      track_ptr(n.w, [&n](uint8_t* p) { n.w = reinterpret_cast<float*>(p); });
+    };
+    auto track_bmat = [&](BlockMat& bm) {
+      track_ptr(bm.data, [&bm](uint8_t* p) { bm.data = p; });
+      track_ptr(bm.scales, [&bm](uint8_t* p) { bm.scales = reinterpret_cast<const uint16_t*>(p); });
+      track_ptr(bm.e8, [&bm](uint8_t* p) { bm.e8 = p; });
+    };
+    auto track_lin = [&](Lin& lin) {
+      track_ptr(lin.w, [&lin](uint8_t* p) { lin.w = reinterpret_cast<bf16*>(p); });
+      track_ptr(lin.q, [&lin](uint8_t* p) { lin.q = p; });
+      track_ptr(lin.s, [&lin](uint8_t* p) { lin.s = p; });
+      track_ptr(lin.rs, [&lin](uint8_t* p) { lin.rs = reinterpret_cast<float*>(p); });
+      track_ptr(lin.round.f32, [&lin](uint8_t* p) { lin.round.f32 = reinterpret_cast<const float*>(p); });
+      track_ptr(lin.round.b16, [&lin](uint8_t* p) { lin.round.b16 = reinterpret_cast<const bf16*>(p); });
+      for (BlockMat& bm : lin.blk) track_bmat(bm);
+    };
+
+    Block& blk = m->blocks[size_t(bi)];
+    if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
+      track_norm(ds->tok_norm);
+      track_norm(ds->norm);
+      track_norm(ds->markov_ctx_norm);
+      track_ptr(ds->mask_embd, [ds](uint8_t* p) { ds->mask_embd = reinterpret_cast<float*>(p); });
+      track_ptr(ds->markov_ctx_mix, [ds](uint8_t* p) { ds->markov_ctx_mix = reinterpret_cast<float*>(p); });
+      track_ptr(ds->markov_w1, [ds](uint8_t* p) { ds->markov_w1 = reinterpret_cast<bf16*>(p); });
+      track_bmat(ds->markov_w1_blk);
+      track_lin(ds->markov_w2);
+      track_ptr(ds->markov_w2_b, [ds](uint8_t* p) { ds->markov_w2_b = reinterpret_cast<float*>(p); });
+      track_lin(ds->joint_proj);
+      track_ptr(ds->joint_proj_b, [ds](uint8_t* p) { ds->joint_proj_b = reinterpret_cast<float*>(p); });
+    } else if (auto* l = std::get_if<DSparkLayer>(&blk)) {
+      track_norm(l->norm);
+      track_norm(l->post_norm);
+      track_norm(l->q_norm);
+      track_norm(l->k_norm);
+      track_norm(l->k_ctx_norm);
+      track_norm(l->ctx_norm);
+      track_lin(l->w_qkv);
+      track_lin(l->w_q);
+      track_lin(l->w_k);
+      track_lin(l->w_v);
+      track_lin(l->w_o);
+      track_lin(l->w_ctx_kv);
+      track_lin(l->w_k_ctx);
+      track_lin(l->w_v_ctx);
+      track_lin(l->w_gu);
+      track_lin(l->w_gate);
+      track_lin(l->w_up);
+      track_lin(l->w_down);
+      track_ptr(l->ctx_mix, [l](uint8_t* p) { l->ctx_mix = reinterpret_cast<float*>(p); });
+    } else if (auto* df = std::get_if<DFlashBlock>(&blk)) {
+      track_lin(df->fc);
+      track_lin(df->ctx);
+      track_lin(df->sel_hid);
+      track_ptr(df->sel_pred, [df](uint8_t* p) { df->sel_pred = reinterpret_cast<bf16*>(p); });
+      track_ptr(df->sel_succ, [df](uint8_t* p) { df->sel_succ = reinterpret_cast<bf16*>(p); });
+      track_norm(df->hidden_norm);
+      track_norm(df->norm);
+      track_norm(df->k_norms);
+      track_ptr(df->unit_hid, [df](uint8_t* p) { df->unit_hid = reinterpret_cast<float*>(p); });
+    } else if (auto* fl = std::get_if<DFlashLayer>(&blk)) {
+      track_norm(fl->norm);
+      track_norm(fl->post_norm);
+      track_norm(fl->q_norm);
+      track_norm(fl->k_norm);
+      track_lin(fl->w_qkv);
+      track_lin(fl->w_o);
+      track_lin(fl->w_gu);
+      track_lin(fl->w_down);
+      track_lin(fl->attn_proj);
+      track_lin(fl->mlp_proj);
+      track_ptr(fl->attn_base, [fl](uint8_t* p) { fl->attn_base = reinterpret_cast<float*>(p); });
+      track_ptr(fl->mlp_base, [fl](uint8_t* p) { fl->mlp_base = reinterpret_cast<float*>(p); });
+    } else {
+      throw std::logic_error("paged bind_weights: drafter part block " + std::to_string(bi) +
+                             " is not a DSpark or DFlash2 block or layer");
+    }
+  }
+  return parts;
 }
 
 // Collect standalone HeadBlock allocations from m->allocs when a drafter kept the head out of LayerRing
@@ -515,7 +540,7 @@ struct PagedWeightsState {
   std::unordered_map<int, size_t> phys_to_expert;     // physical layer -> expert_layers index
   int embed_obj_idx = -1;
   int head_obj_idx = -1;
-  int drafter_obj_idx = -1;
+  std::vector<int> drafter_obj_idx;  // dense_objs index of each migrated drafter_weights part
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
   // identical decode CUDA graphs) when bouncing decode -> prefill -> identical decode across requests.
@@ -1613,7 +1638,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
 
   // Collect manifest weight objects from ObjectTable.
-  int embed_tid = -1, head_tid = -1, drafter_tid = -1;
+  int embed_tid = -1, head_tid = -1;
+  std::map<int, int> drafter_tids;             // drafter_weights part -> tid
   std::map<int, int> dense_tids;               // physical layer -> tid
   std::map<int, std::vector<int>> expert_tids; // physical layer -> [tid] sorted by manifest expert_first
   for (int tid = 0; tid < int(tbl.size()); ++tid) {
@@ -1621,8 +1647,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (!rec.active) continue;
     if (rec.kind == ObjectClass::embed_weights) embed_tid = tid;
     else if (rec.kind == ObjectClass::head_weights) head_tid = tid;
-    else if (rec.kind == ObjectClass::drafter_weights) drafter_tid = tid;
-    else if (rec.kind == ObjectClass::dense_weights && rec.owner_kind == 1) dense_tids[rec.owner_index] = tid;
+    else if (rec.kind == ObjectClass::drafter_weights) {
+      if (!drafter_tids.emplace(rec.part, tid).second)
+        throw std::logic_error("paged bind_weights: two drafter_weights objects are part " + std::to_string(rec.part));
+    } else if (rec.kind == ObjectClass::dense_weights && rec.owner_kind == 1) dense_tids[rec.owner_index] = tid;
     else if (rec.kind == ObjectClass::expert_group && rec.owner_kind == 1)
       expert_tids[rec.owner_index].push_back(tid);
   }
@@ -1675,13 +1703,30 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     const int hw[1] = {head_wl};
     preflight_dense(head_tid, hw);
   }
-  if (drafter_tid >= 0) {
-    DrafterImageProbe probe = probe_drafter_image(m);
-    if (probe.total_bytes > 0) {
-      const auto& rec = tbl.get(drafter_tid);
-      if (probe.total_bytes > rec.logical_bytes) {
-        throw std::logic_error("paged bind_weights: packed drafter weights (" + std::to_string(probe.total_bytes) +
-                               ") exceed manifest logical_bytes (" + std::to_string(rec.logical_bytes) + ")");
+  // The drafter's parts (models/drafters/drafter_tree.h, drafter_weight_parts): part k holds drafter_part_blocks(m)[k].
+  // Without movable drafter allocations (a packed arena) nothing is probed and the parts stay where bind put them.
+  std::vector<DrafterImageProbe> drafter_probes;
+  if (!drafter_tids.empty()) {
+    drafter_probes = probe_drafter_parts(m);
+    size_t probed = 0;
+    for (const DrafterImageProbe& pr : drafter_probes) probed += pr.total_bytes;
+    if (probed == 0) {
+      drafter_probes.clear();
+    } else {
+      if (drafter_tids.size() != drafter_probes.size() || drafter_tids.begin()->first != 0 ||
+          drafter_tids.rbegin()->first != int(drafter_probes.size()) - 1) {
+        throw std::logic_error("paged bind_weights: the manifest declares " + std::to_string(drafter_tids.size()) +
+                               " drafter_weights parts (0.." + std::to_string(drafter_tids.rbegin()->first) +
+                               ") where the drafter's blocks make " + std::to_string(drafter_probes.size()));
+      }
+      for (const auto& [part, tid] : drafter_tids) {
+        const auto& rec = tbl.get(tid);
+        const size_t packed = drafter_probes[size_t(part)].total_bytes;
+        if (packed > rec.logical_bytes) {
+          throw std::logic_error("paged bind_weights: packed drafter weights of '" + rec.name + "' (" +
+                                 std::to_string(packed) + ") exceed manifest logical_bytes (" +
+                                 std::to_string(rec.logical_bytes) + ")");
+        }
       }
     }
   }
@@ -2167,14 +2212,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       const int hw[1] = {head_wl};
       migrate_dense_obj(head_tid, ObjectClass::head_weights, -1, hw);
     }
-    if (drafter_tid >= 0 && rt.is_session_resident_object(drafter_tid) == (pass == 1)) {
-      DrafterImageProbe probe = probe_drafter_image(m);
+    for (const auto& [part, drafter_tid] : drafter_tids) {
+      if (drafter_probes.empty() || rt.is_session_resident_object(drafter_tid) != (pass == 1)) continue;
+      DrafterImageProbe& probe = drafter_probes[size_t(part)];
       if (probe.total_bytes > 0) {
         const auto& rec = tbl.get(drafter_tid);
-        if (probe.total_bytes > rec.logical_bytes) {
-          throw std::logic_error("paged bind_weights: packed drafter weights (" + std::to_string(probe.total_bytes) +
-                                 ") exceed manifest logical_bytes (" + std::to_string(rec.logical_bytes) + ")");
-        }
         const size_t slab_bytes = std::max(probe.total_bytes, rec.logical_bytes);
         DenseObject obj;
         obj.tid = drafter_tid;
@@ -2217,7 +2259,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         sample_peak_host();
         const size_t idx = st.dense_objs.size();
         for (int blk : obj.blocks) st.block_to_dense[blk] = idx;
-        st.drafter_obj_idx = int(idx);
+        st.drafter_obj_idx.push_back(int(idx));
         st.dense_objs.push_back(std::move(obj));
       }
     }
@@ -2311,8 +2353,9 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
           raise_bytes(fo, st.dense_objs[it->second].packed_bytes);
         }
       } else if (kind == ObjectClass::drafter_weights) {
-        for (const auto& obj : st.dense_objs) {
-          if (obj.kind == ObjectClass::drafter_weights) {
+        for (int idx : st.drafter_obj_idx) {
+          const DenseObject& obj = st.dense_objs[size_t(idx)];
+          if (m->paged->objects().get(obj.tid).part == fo.part) {
             raise_bytes(fo, obj.packed_bytes);
             break;
           }
@@ -2338,6 +2381,7 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
 
   int embed_wl = -1, head_wl = -1;
   std::vector<int> dense_wl;
+  std::vector<DrafterImageProbe> drafter_parts;  // probed on the first drafter_weights object
   for (int i = 0; i < int(wlayers.size()); ++i) {
     if (wlayers[size_t(i)].kind == FLYX_WEIGHT_EMBED) embed_wl = i;
     else if (wlayers[size_t(i)].kind == FLYX_WEIGHT_HEAD) head_wl = i;
@@ -2409,8 +2453,8 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
                size_t(fo.owner_index) < phys_wls.size()) {
       raise_bytes(fo, probe_dense(phys_wls[size_t(fo.owner_index)]));
     } else if (kind == ObjectClass::drafter_weights) {
-      const DrafterImageProbe dp = probe_drafter_image(m);
-      raise_bytes(fo, dp.total_bytes);
+      if (drafter_parts.empty()) drafter_parts = probe_drafter_parts(m);
+      if (fo.part >= 0 && size_t(fo.part) < drafter_parts.size()) raise_bytes(fo, drafter_parts[size_t(fo.part)].total_bytes);
     } else if (kind == ObjectClass::expert_group && migrate_experts && fo.owner_kind == 1 && fo.owner_index >= 0 &&
                size_t(fo.owner_index) < phys_wls.size() && fo.expert_count > 0) {
       for (int wl : phys_wls[size_t(fo.owner_index)]) {
@@ -4438,8 +4482,7 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
     return;
   }
   if (step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step_kind == FLYX_RES_STEP_DRAFTER_ROUND) {
-    if (wst.drafter_obj_idx >= 0)
-      rebind_dense_obj(wst.dense_objs[size_t(wst.drafter_obj_idx)], rt, tbl, wst.from_test);
+    for (int idx : wst.drafter_obj_idx) rebind_dense_obj(wst.dense_objs[size_t(idx)], rt, tbl, wst.from_test);
     return;
   }
   if (step_kind != FLYX_RES_STEP_LAYER || physical_layer < 0) return;
@@ -4514,7 +4557,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
     const size_t idx = st.dense_objs.size();
     if (obj.kind == ObjectClass::embed_weights) st.embed_obj_idx = int(idx);
     else if (obj.kind == ObjectClass::head_weights) st.head_obj_idx = int(idx);
-    else if (obj.kind == ObjectClass::drafter_weights) st.drafter_obj_idx = int(idx);
+    else if (obj.kind == ObjectClass::drafter_weights) st.drafter_obj_idx.push_back(int(idx));
     else if (obj.kind == ObjectClass::dense_weights && obj.layer_index >= 0) st.phys_to_dense[obj.layer_index] = idx;
     st.dense_objs.push_back(std::move(obj));
   }

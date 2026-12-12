@@ -28,6 +28,7 @@
 #include <mutex>
 #include <new>
 #include <random>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -1938,6 +1939,82 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
 // experts' down projection there runs a row a routed pair (top_k 1), so it names the pass's rows (Launch::pass_rows):
 // without them a pass of 12 rows (24 pairs) took the prompt kernel (moe_mmq) on the MXFP4 and Q2_0 layers.  With
 // moe_mmq=0 no pass takes it, so the prompt's last row has the same logits either way.
+// A block drafter's weights as one manifest object per part (its shared weights, then each layer's) on the CUDA paged
+// weights path (cold experts mapped: the load's weights are movable objects): DSpark (3 layers), DFlash2 (2 layers)
+// and both together (--drafter all) each publish 1 + layers parts with distinct keys and backend-packed bytes, the
+// shared target embedding and head no more than without a drafter, and the drafted tokens are plain decoding's,
+// greedy and seeded sampling (Gate 4).
+void test_drafter_parts(const std::filesystem::path& dir, const TinySpec& base) {
+  TinySpec wide = base;
+  wide.H = 256;
+  wide.inter = 512;
+  wide.n_experts = 8;
+  const auto path = dir / "tiny_inkling2_drafter_parts.gguf";
+  write_tiny_inkling2(path, wide, false, 2104);
+  const auto dspark = dir / "tiny_inkling2_drafter_parts_dspark.gguf";
+  write_tiny_dspark(dspark, wide, false, 3104);
+  const auto dflash = dir / "tiny_inkling2_drafter_parts_dflash2.gguf";
+  write_tiny_dflash2_gguf(dflash, wide, false, /*padded_codebook=*/true, 5105);
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 200; ++i) prompt.push_back(10 + (i * 13) % 240);
+  const std::string opts = "head_cert=0,expert_profile=0,gpu_experts=4";
+  auto plain = load_engine(path.string(), "cuda", {.prefill_chunk = 64, .backend_opts = opts});
+  const auto greedy = fresh_gen(*plain, prompt, 16, false);
+  const auto sampled = fresh_gen(*plain, prompt, 16, true);
+  auto manifest_of = [](Engine& e, bool spec) {
+    interfaces::ManifestRequest r;
+    r.phase = interfaces::ManifestPhase::decode;
+    r.round_rows = 8;
+    r.context = 256;
+    r.speculation = spec;
+    return e.build_adjusted_manifest(r);
+  };
+  auto shared_bytes = [](const interfaces::ResourceManifest& m) {
+    uint64_t b = 0;
+    for (const auto& o : m.objects)
+      if (o.kind == interfaces::ObjectKind::embed_weights || o.kind == interfaces::ObjectKind::head_weights) b += o.bytes;
+    return b;
+  };
+  const uint64_t plain_shared = shared_bytes(manifest_of(*plain, false));
+  struct Case {
+    const char* what;
+    std::string drafter;
+    std::vector<std::string> files;
+    int parts;
+  };
+  const Case cases[] = {{"DSpark", "dspark", {dspark.string()}, 1 + 3},
+                        {"DFlash2", "dflash2", {dflash.string()}, 1 + 2},
+                        {"DSpark + DFlash2", "all", {dspark.string(), dflash.string()}, (1 + 3) + (1 + 2)}};
+  for (const Case& c : cases) {
+    auto e = load_engine(path.string(), "cuda",
+                         {.speculative = true, .prefill_chunk = 64, .drafter = c.drafter, .drafter_files = c.files,
+                          .backend_opts = opts});
+    const std::string what = std::string(" (") + c.what + ")";
+    check(e->has_paged_resource_plan(), "the paged weights path is taken (cold experts mapped)" + what);
+    const auto m = manifest_of(*e, true);
+    std::vector<const interfaces::ResourceObject*> parts;
+    for (const auto& o : m.objects)
+      if (o.kind == interfaces::ObjectKind::drafter_weights) parts.push_back(&o);
+    std::set<uint64_t> keys;
+    bool numbered = int(parts.size()) == c.parts;
+    for (size_t k = 0; numbered && k < parts.size(); ++k) {
+      numbered = parts[k]->part == int(k) && parts[k]->bytes > 0;
+      keys.insert(parts[k]->key);
+    }
+    check(numbered && int(keys.size()) == c.parts,
+          "one drafter_weights object per part, numbered, each with bytes and its own key (" +
+              std::to_string(parts.size()) + " of " + std::to_string(c.parts) + ")" + what);
+    int round_parts = 0;
+    for (const auto& st : m.steps)
+      if (st.kind == interfaces::StepKind::drafter_round)
+        for (const auto& u : st.uses) round_parts += m.objects[size_t(u.object)].kind == interfaces::ObjectKind::drafter_weights;
+    check(round_parts == c.parts, "the round reads every part" + what);
+    check(shared_bytes(m) == plain_shared, "the embedding and head the drafter reads: counted once, as plain" + what);
+    check(same_tokens(fresh_gen(*e, prompt, 16, false), greedy), "Gate 4: drafter parts, greedy == plain" + what);
+    check(same_tokens(fresh_gen(*e, prompt, 16, true), sampled), "Gate 4: drafter parts, sampled == plain" + what);
+  }
+}
+
 void test_cpu_experts_short_pass(const std::filesystem::path& path, const std::string& model) {
   std::vector<int32_t> prompt;
   for (int i = 0; i < 12; ++i) prompt.push_back(10 + (i * 11) % 240);
@@ -5566,6 +5643,7 @@ int main(int argc, char** argv) {
       if (run_section("layer_major")) {
         test_unresolved_layer_major_limit(dir);
         test_layer_major_prefill(dir, spec);
+        test_drafter_parts(dir, spec);
       }
       if (run_section("core")) {
       {

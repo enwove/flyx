@@ -18,6 +18,8 @@
 #include <vector>
 
 #include "core/interfaces/op_sizing.h"
+#include "models/common/decoder_tree.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/formats/inkling2.h"
@@ -887,23 +889,6 @@ void Inkling2::ensure_model_tree() const {
       const int32_t dt = int32_t(d.weights[w].t->dtype);
       return dt >= FLYX_DT_GGML_Q4_0 && dt <= FLYX_DT_GGML_Q2_0 && dt != FLYX_DT_GGML_NVFP4 && dt != FLYX_DT_GGML_MXFP4;
     };
-    auto view_numel = [](const flyx_tensor_view* t) -> uint64_t {
-      if (!t) return 0;
-      uint64_t n = 1;
-      for (int di = 0; di < t->ndim; ++di) n *= uint64_t(t->shape[di]);
-      return n;
-    };
-    auto vec_bytes = [&](int w) -> uint64_t {
-      if (w < 0 || w >= d.n_weights || !d.weights[w].t) return 0;
-      return std::max<uint64_t>(view_bytes(d.weights[w].t), view_numel(d.weights[w].t) * sizeof(float)) + 256;
-    };
-    auto weight_bytes = [&](int w) -> uint64_t {
-      if (w < 0 || w >= d.n_weights) return 0;
-      const uint64_t raw =
-          view_bytes(d.weights[w].t) + view_bytes(d.weights[w].scale) + view_bytes(d.weights[w].scale2);
-      // Account for 256-byte plane alignment across up to 3 packed planes (q/s/rs or GGML data/scales/e8).
-      return raw > 0 ? raw + 3 * 256 : 0;
-    };
     auto merge_drafter_dims = [&](int hidden, int n_heads, int n_kv, int head_dim, int inter, int block_w, int n_taps) {
       DrafterShape& dr = spec.drafter;
       if (!dr.present) {
@@ -940,19 +925,7 @@ void Inkling2::ensure_model_tree() const {
         dr.markov_rank = std::max(dr.markov_rank, ds.markov_rank);
         dr.vocab_out = std::max(dr.vocab_out, ds.vocab_out);
         dr.layers += ds.layers;
-        uint64_t total = 0;
-        for (int w : {ds.tok_norm.w, ds.norm.w, ds.markov_ctx_norm.w, ds.mask_embd, ds.markov_ctx_mix, ds.markov_w2_b,
-                      ds.joint_proj_b})
-          total += vec_bytes(w);
-        for (int w : {ds.markov_w1, ds.markov_w2, ds.joint_proj}) total += weight_bytes(w);
-        for (int i = 0; i < ds.layers; ++i) {
-          const auto& l = d.blocks[ds.first_layer + i].dspark_layer;
-          dr.window.push_back(l.window);
-          for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix})
-            total += vec_bytes(w);
-          for (int w : {l.q, l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down}) total += weight_bytes(w);
-        }
-        dr.weight_bytes += total;
+        for (int i = 0; i < ds.layers; ++i) dr.window.push_back(d.blocks[ds.first_layer + i].dspark_layer.window);
       } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
         const auto& df = blk.dflash2;
         spec.extra_k_max = std::max({spec.extra_k_max, df.hidden, df.inter, df.n_heads * df.head_dim,
@@ -970,21 +943,7 @@ void Inkling2::ensure_model_tree() const {
         dr.stage_taps = std::max(dr.stage_taps, df.n_taps);
         dr.ckv_layers = std::max(dr.ckv_layers, df.layers);
         dr.layers += df.layers;
-        uint64_t total = 0;
-        for (int w : {df.hidden_norm.w, df.norm.w}) total += vec_bytes(w);
-        for (int w : {df.fc, df.sel_hid, df.sel_pred, df.sel_succ}) total += weight_bytes(w);
-        if (df.layers > 0 && df.head_dim > 0) total += uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float) + 256;
-        if (df.sel_rank > 0 && df.sel_hid < 0)
-          total += uint64_t(FLYX_MAX_ROWS) * uint64_t(df.sel_rank) * sizeof(float) + 256;
-        for (int i = 0; i < df.layers; ++i) {
-          const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
-          dr.window.push_back(df.window);
-          for (int w : {l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base})
-            total += vec_bytes(w);
-          for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj})
-            total += weight_bytes(w);
-        }
-        dr.weight_bytes += total;
+        for (int i = 0; i < df.layers; ++i) dr.window.push_back(df.window);
       } else if (blk.kind == FLYX_BLOCK_DSPINE) {
         const auto& sp = blk.dspine;
         spec.extra_k_max = std::max({spec.extra_k_max, sp.hidden, sp.inter, sp.n_heads * sp.head_dim,
@@ -998,6 +957,13 @@ void Inkling2::ensure_model_tree() const {
             if (is_q8_weight(w)) spec.extra_q8_gemm = true;
         }
       }
+    }
+    // The block drafters' weights, one object per drafter_weights part in the binding's order (the shared header of
+    // each drafter block, then each of its layers): sized as the shared generator sizes a decoder's drafter.
+    if (spec.drafter.present) {
+      for (const drafters::DrafterWeightPart& p :
+           drafters::drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); }))
+        spec.drafter.parts.push_back({p.name, p.bytes, p.read_by_context});
     }
     cached_tree_ = build_inkling_model_tree(spec);
   });

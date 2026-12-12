@@ -516,12 +516,16 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
     dr.dims.loop_rank = d.markov_rank;
     dr.dims.lora_rank = d.stage_taps;
 
-    WeightBlock dw;
-    dw.name = "drafter weights";
-    dw.kind = ObjectKind::drafter_weights;
-    dw.bytes = d.weight_bytes;
-    dw.dtype = FLYX_DT_GGML_Q8_0;
-    dr.weights.push_back(std::move(dw));
+    for (size_t k = 0; k < d.parts.size(); ++k) {
+      WeightBlock dw;
+      dw.name = d.parts[k].name;
+      dw.kind = ObjectKind::drafter_weights;
+      dw.bytes = d.parts[k].bytes;
+      dw.dtype = FLYX_DT_GGML_Q8_0;
+      dw.part = int(k);
+      dw.read_by_context = d.parts[k].read_by_context;
+      dr.weights.push_back(std::move(dw));
+    }
 
     for (int i = 0; i < d.layers; ++i) {
       KvCache dkv;

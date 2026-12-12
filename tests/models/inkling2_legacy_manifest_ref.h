@@ -140,11 +140,13 @@ inline ResourceManifest build_manifest(const Layout& L, const ManifestRequest& r
 
   const int embed_w = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, L.embed_bytes);
   const int head_w = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, L.head_bytes);
-  int drafter_w = -1;
+  std::vector<int> drafter_w;  // one drafter_weights object per drafter part (part = index)
   std::vector<int> drafter_kv;
   const int64_t kv_cap = std::max<int64_t>(req.context, 1) + std::max(2 * kMaxRows, req.round_rows);
   if (req.speculation && L.drafter.present) {
-    drafter_w = add("drafter weights", ObjectKind::drafter_weights, {OwnerKind::model, 0}, L.drafter.weight_bytes);
+    for (size_t k = 0; k < L.drafter.parts.size(); ++k)
+      drafter_w.push_back(add(L.drafter.parts[k].name, ObjectKind::drafter_weights, {OwnerKind::model, 0},
+                              L.drafter.parts[k].bytes, 1, false, int(k)));
     for (int i = 0; i < L.drafter.layers; ++i) {
       const int w = i < int(L.drafter.window.size()) ? L.drafter.window[size_t(i)] : 0;
       const int64_t positions = w > 0 ? std::min<int64_t>(kv_cap, w + std::max(kRoundSlots * kMaxRows + req.round_rows,
@@ -391,7 +393,8 @@ inline ResourceManifest build_manifest(const Layout& L, const ManifestRequest& r
       st.kind = StepKind::drafter_round;
       st.name = "drafter round";
       st.rows = d.block;
-      st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0, 0, 0});
+      for (size_t k = 0; k < d.parts.size(); ++k)
+        st.uses.push_back({drafter_w[k], 0, d.parts[k].bytes, Access::read, 0, 0, 0, 0});
       const uint64_t d_row = 2ull * u(d.n_kv) * u(d.head_dim) * 2;
       for (int k : drafter_kv) {
         const uint64_t d_bytes = m.objects[size_t(k)].bytes;
@@ -443,7 +446,9 @@ inline ResourceManifest build_manifest(const Layout& L, const ManifestRequest& r
         st.chunk = c;
         st.slice = s;
         st.rows = rows[size_t(s)];
-        st.uses.push_back({drafter_w, 0, d.weight_bytes, Access::read, 0, 0, 0, 0});
+        for (size_t k = 0; k < d.parts.size(); ++k)
+          if (d.parts[k].read_by_context)
+            st.uses.push_back({drafter_w[k], 0, d.parts[k].bytes, Access::read, 0, 0, 0, 0});
         const uint64_t r = u(rows[size_t(s)]);
         for (int k : drafter_kv) {
           const uint64_t d_seen = std::min<uint64_t>(

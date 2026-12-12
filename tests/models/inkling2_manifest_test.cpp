@@ -64,7 +64,8 @@ Layout small_layout(bool drafter) {
     L.drafter.hidden = 64, L.drafter.n_heads = 4, L.drafter.n_kv = 2, L.drafter.head_dim = 16, L.drafter.inter = 64;
     L.drafter.layers = 2, L.drafter.block = 8, L.drafter.n_taps = 2, L.drafter.vocab_out = 100;
     L.drafter.window = {0, 16};
-    L.drafter.weight_bytes = 7000;
+    // DFlash2-like: the shared part (its context step's) and two layers only the round reads.
+    L.drafter.parts = {{"drafter shared", 3000, true}, {"drafter layer 0", 2000, false}, {"drafter layer 1", 2000, false}};
   }
   return L;
 }
@@ -240,6 +241,29 @@ int main() {
     taps = 0;
     for (const auto& o : p.objects) taps += o.kind == ObjectKind::feature_tap;
     check(taps == 0 && p.steps.front().kind != StepKind::drafter_round, "without speculation: no taps, no drafter step");
+    // The drafter's weights: one object per part, the round reading each whole; a prompt's context step its shared
+    // part alone (the layers' parts never come to a prompt); none without speculation.
+    std::map<int, uint64_t> round_reads;
+    for (const auto& u : m.steps.front().uses)
+      if (m.objects[size_t(u.object)].kind == ObjectKind::drafter_weights)
+        round_reads[m.objects[size_t(u.object)].part] += u.bytes;
+    check(round_reads == std::map<int, uint64_t>{{0, 3000}, {1, 2000}, {2, 2000}},
+          "the round reads its three drafter parts, each whole");
+    int unspec_parts = 0;
+    for (const auto& o : p.objects) unspec_parts += o.kind == ObjectKind::drafter_weights;
+    check(unspec_parts == 0, "without speculation: no drafter part");
+    ManifestRequest pre = req;
+    pre.phase = ManifestPhase::prefill;
+    pre.speculation = true;
+    const ResourceManifest pm = build_manifest(L, pre);
+    int ctx_steps = 0;
+    bool header_only = true;
+    for (const auto& st2 : pm.steps)
+      for (const auto& u : st2.uses)
+        if (pm.objects[size_t(u.object)].kind == ObjectKind::drafter_weights)
+          header_only = header_only && st2.kind == StepKind::drafter_context && pm.objects[size_t(u.object)].part == 0;
+    for (const auto& st2 : pm.steps) ctx_steps += st2.kind == StepKind::drafter_context;
+    check(ctx_steps > 0 && header_only, "a prompt: only its context steps read a drafter part, the shared one");
     // a round reads in place only the experts its rows route to
     const auto& st = m.steps[2];
     uint64_t in_place = 0, full = 0;

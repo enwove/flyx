@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
@@ -41,13 +42,21 @@ struct TapShape {
 };
 
 // A DSpark block drafter (hidden, heads and tap count as its block declares them).
+// One drafter_weights object: a drafter block's shared weights or one of its layers'
+// (models/drafters/drafter_tree.h, DrafterWeightPart), in the binding's order.
+struct DrafterPartShape {
+  std::string name;
+  uint64_t bytes = 0;
+  bool read_by_context = true;  // the prefill context step reads it (the draft round reads every part)
+};
+
 struct DrafterShape {
   bool present = false;
   int hidden = 0, n_heads = 0, n_kv = 0, head_dim = 0, inter = 0, layers = 0, block = 0, n_taps = 0;
   int markov_rank = 0, vocab_out = 0;
   int stage_taps = 0, ckv_layers = 1;
   std::vector<int> window;       // per layer, 0: full
-  uint64_t weight_bytes = 0;
+  std::vector<DrafterPartShape> parts;  // its weights, one object each (part = index)
 };
 
 struct Layout {

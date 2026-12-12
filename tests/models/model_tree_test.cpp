@@ -137,7 +137,7 @@ inkling2::Layout small_layout(bool drafter) {
     L.drafter.n_taps = 2;
     L.drafter.vocab_out = 100;
     L.drafter.window = {0, 16};
-    L.drafter.weight_bytes = 7000;
+    L.drafter.parts = {{"drafter shared", 3000, true}, {"drafter layer 0", 2000, false}, {"drafter layer 1", 2000, false}};
   }
   return L;
 }

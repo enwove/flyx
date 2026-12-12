@@ -8,9 +8,14 @@
 //  * one workspace every layer shares, widened by an adapter, a drafter and force_q8; the head's on a prompt's last
 //    row, a round's every row;
 //  * through the manifest generator: a prompt's tail chunk after 64K positions and a drafted round keep the tree's
-//    bytes and order (drafter context before the head).
+//    bytes and order (drafter context before the head);
+//  * a drafter's weights one object per part (a DFlash2 / DSpark block's shared weights, then each layer's), each
+//    priced, read and placed on its own: DFlash2's context reads its shared part alone, DSpark's every part, a round
+//    every part; a part kept resident is never pulled; the target embedding and head it reads are counted once.
+#include <algorithm>
 #include <deque>
 #include <initializer_list>
+#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -18,6 +23,8 @@
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
+#include "core/plan/resource_walk.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/common/decoder_tree.h"
 #include "models/common/model_tree_builder.h"
 #include "tests/common/check.h"
@@ -148,6 +155,35 @@ void make(Model* m, int lora_rank, bool drafter) {
   }
 }
 
+// A two-layer DSpark drafter (a full and a 128-window layer) beside the model's blocks, tapping three layers.
+void add_dspark(Model* m) {
+  Desc& d = m->d;
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_DSPARK;
+  flyx_dspark_block& x = b.dspark;
+  x.hidden = H, x.n_heads = kHeads, x.n_kv = kKv, x.head_dim = kHd, x.inter = I;
+  x.block = 8, x.n_taps = 3, x.markov_rank = 16, x.vocab_out = V;
+  x.embed = m->pass.embed_block, x.head = m->pass.head_block;
+  x.tok_norm = d.norm(H), x.norm = d.norm(H), x.markov_ctx_norm = d.norm(H);
+  x.mask_embd = d.w({x.block - 1, H}), x.markov_ctx_mix = d.w({x.n_taps});
+  x.markov_w1 = d.w({V, x.markov_rank}), x.markov_w2 = d.w({V, x.markov_rank}), x.markov_w2_b = -1;
+  x.joint_proj = d.w({3 * x.markov_rank, 2 * H + 2 * x.markov_rank}), x.joint_proj_b = d.w({3 * x.markov_rank});
+  x.first_layer = int(d.blocks.size()) + 1, x.layers = 2, x.ring = -1;
+  d.add(b);
+  for (int i = 0; i < x.layers; ++i) {
+    flyx_block l{};
+    l.kind = FLYX_BLOCK_DSPARK_LAYER;
+    flyx_dspark_layer_block& y = l.dspark_layer;
+    y.window = i == 0 ? 0 : 128, y.kv = -1;
+    y.norm = d.norm(H), y.post_norm = d.norm(H), y.q_norm = kNoNorm, y.k_norm = kNoNorm;
+    y.k_ctx_norm = d.norm(kHd), y.ctx_norm = d.norm(H);
+    y.q = d.w({kHeads * kHd, H}), y.k = d.w({kKv * kHd, H}), y.v = d.w({kKv * kHd, H}), y.o = d.w({H, kHeads * kHd});
+    y.k_ctx = d.w({kKv * kHd, H}), y.v_ctx = d.w({kKv * kHd, H}), y.ctx_mix = d.w({x.n_taps});
+    y.gate = d.w({I, H}), y.up = d.w({I, H}), y.down = d.w({H, I});
+    d.add(l);
+  }
+}
+
 ModuleNode tree(const Model& m, bool force_q8 = false) {
   return models::common::build_decoder_tree(
       m.d.view(), {.name = "decoder", .mixers = m.mixers, .ffns = m.ffns, .pass = m.pass, .force_q8 = force_q8});
@@ -270,6 +306,205 @@ int main() {
   for (const auto& st : models::common::generate_tree_manifest(td, round, opts).manifest.steps)
     drafter_round = drafter_round || (st.kind == StepKind::drafter_round && st.rows == 8);
   check(drafter_round, "a drafted round: the drafter's block of 8 rows");
+
+  // The drafter's weights, one object per part (a drafter block's shared weights, then each of its layers): bound,
+  // placed, moved and budgeted on their own, like a target layer's dense weights, never one drafter_weights bundle.
+  {
+    const flyx_model_desc dd = drafted.d.view();
+    const auto pb = [&](int w) { return models::common::packed_weight_bytes(dd, w); };
+    int dfb = -1;
+    for (int b = 0; b < dd.n_blocks; ++b)
+      if (dd.blocks[b].kind == FLYX_BLOCK_DFLASH2) dfb = b;
+    const flyx_dflash2_block& x = dd.blocks[size_t(dfb)].dflash2;
+    // Sized here from the description, apart from drafter_weight_parts: the header holds the feature projection,
+    // both norms, every layer's K norm (2 x 64 floats), the selector's unit rows (FLYX_MAX_ROWS x rank 4 floats) and
+    // the context step's stacked second copy of every layer's K and V; a layer its own attention and MLP only.
+    auto a256 = [](uint64_t b) { return (b + 255) / 256 * 256; };
+    uint64_t header = pb(x.hidden_norm.w) + pb(x.norm.w) + pb(x.fc) + a256(2ull * kHd * 4) + 512 +
+                      a256(uint64_t(FLYX_MAX_ROWS) * 4 * 4) + 512;
+    std::vector<uint64_t> layer(2, 0);
+    for (int i = 0; i < 2; ++i) {
+      const auto& y = dd.blocks[size_t(x.first_layer + i)].dflash2_layer;
+      header += pb(y.k) + pb(y.v);
+      for (int w : {y.norm.w, y.post_norm.w, y.q, y.k, y.v, y.o, y.gate, y.up, y.down}) layer[size_t(i)] += pb(w);
+    }
+    const auto& dw = td.children[2].weights;
+    check(dw.size() == 3, "DFlash2 of two layers: three drafter weight blocks (its shared weights, each layer's)");
+    check(dw.size() == 3 && dw[0].kind == ObjectKind::drafter_weights && dw[0].part == 0 && dw[1].part == 1 &&
+              dw[2].part == 2 && dw[0].bytes == header && dw[1].bytes == layer[0] && dw[2].bytes == layer[1],
+          "each part its own bytes: the shared header (stacked context K/V included) and each layer's weights");
+    check(dw.size() == 3 && dw[0].read_by_context && !dw[1].read_by_context && !dw[2].read_by_context,
+          "DFlash2's context step reads its shared weights alone");
+    uint64_t emb_head_own = 0;
+    for (const auto& p : models::drafters::drafter_weight_parts(dd, pb))
+      emb_head_own += (p.block == x.embed || p.block == x.head) ? p.bytes : 0;
+    check(emb_head_own == 0, "the target's embedding and head the drafter reads are no drafter part");
+
+    // Prefill: every part an object of its own (distinct keys), the context steps reading the shared part alone; the
+    // layers' weights never come to a prompt.
+    const ResourceManifest& m = pm;
+    std::vector<int> ids;
+    for (const auto& o : m.objects)
+      if (o.kind == ObjectKind::drafter_weights) ids.push_back(o.id);
+    check(ids.size() == 3, "the prompt's manifest: three drafter_weights objects");
+    bool parts_ok = ids.size() == 3;
+    for (size_t k = 0; parts_ok && k < ids.size(); ++k) {
+      const ResourceObject& o = m.objects[size_t(ids[k])];
+      parts_ok = o.part == int(k) && o.bytes == dw[k].bytes && o.name == dw[k].name &&
+                 o.scope == ObjectScope::shared && o.owner.kind == OwnerKind::model;
+    }
+    check(parts_ok, "object k: part k, the tree's name and bytes, model-owned and shared");
+    check(ids.size() == 3 && m.objects[size_t(ids[0])].key != m.objects[size_t(ids[1])].key &&
+              m.objects[size_t(ids[1])].key != m.objects[size_t(ids[2])].key &&
+              m.objects[size_t(ids[0])].key != m.objects[size_t(ids[2])].key,
+          "three distinct keys");
+    int context_steps = 0;
+    bool context_reads_header_only = true;
+    for (const auto& st : m.steps) {
+      std::set<int> read;
+      for (const auto& u : st.uses)
+        if (m.objects[size_t(u.object)].kind == ObjectKind::drafter_weights) read.insert(m.objects[size_t(u.object)].part);
+      if (st.kind == StepKind::drafter_context) {
+        ++context_steps;
+        context_reads_header_only = context_reads_header_only && read == std::set<int>{0};
+      } else if (!read.empty()) {
+        context_reads_header_only = false;  // no other prompt step reads a drafter part
+      }
+    }
+    check(context_steps > 0 && context_reads_header_only, "a prompt's context steps read part 0 alone");
+    {
+      const plan::WalkResult r = plan::walk(m, plan::floor_plan(m));
+      uint64_t pulled[3] = {0, 0, 0};
+      auto count = [&](const std::vector<plan::Piece>& ps) {
+        for (const auto& p : ps)
+          if (m.objects[size_t(p.object)].kind == ObjectKind::drafter_weights)
+            pulled[m.objects[size_t(p.object)].part] += p.bytes;
+      };
+      count(r.pull_before_first);
+      for (const auto& sw : r.steps) count(sw.pull_for_next);
+      check(pulled[0] == header * uint64_t(context_steps) && pulled[1] == 0 && pulled[2] == 0,
+            "streamed: each context step pulls the shared part, a prompt never pulls a layer's");
+    }
+
+    // A round reads every part, each with its own bytes; each part placed on its own: layer 0 kept on the card, the
+    // others streamed, so the round pulls exactly the shared part and layer 1 and the card holds layer 0 alone.
+    ManifestRequest rr = round;
+    const ResourceManifest dm = models::common::generate_tree_manifest(td, rr, opts).manifest;
+    std::map<int, uint64_t> round_reads;
+    int round_steps = 0;
+    for (const auto& st : dm.steps) {
+      if (st.kind != StepKind::drafter_round) continue;
+      ++round_steps;
+      for (const auto& u : st.uses)
+        if (dm.objects[size_t(u.object)].kind == ObjectKind::drafter_weights)
+          round_reads[dm.objects[size_t(u.object)].part] += u.bytes;
+    }
+    check(round_steps == 1 && round_reads.size() == 3 && round_reads[0] == header && round_reads[1] == layer[0] &&
+              round_reads[2] == layer[1],
+          "the round reads every part, each whole");
+    plan::WalkPlan wp = plan::floor_plan(dm);
+    int l0 = -1;
+    for (const auto& o : dm.objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == 1) l0 = o.id;
+    wp.keep[size_t(l0)] = plan::Keep::resident;
+    plan::WalkOptions wo;
+    wo.detail = true;
+    const plan::WalkResult r = plan::walk(dm, wp, wo);
+    uint64_t pulled[3] = {0, 0, 0};
+    auto count = [&](const std::vector<plan::Piece>& ps) {
+      for (const auto& p : ps)
+        if (dm.objects[size_t(p.object)].kind == ObjectKind::drafter_weights)
+          pulled[dm.objects[size_t(p.object)].part] += p.bytes;
+    };
+    count(r.pull_before_first);
+    for (const auto& sw : r.steps) count(sw.pull_for_next);
+    check(pulled[0] == header && pulled[1] == 0 && pulled[2] == layer[1],
+          "layer 0 resident, the rest streamed: the round pulls the shared part and layer 1, never layer 0");
+    uint64_t resident_drafter = 0, streamed_drafter = 0;
+    for (const auto& sw : r.steps)
+      for (const auto& li : sw.live)
+        if (li.object >= 0 && li.kind == ObjectKind::drafter_weights && !li.prefetch) {
+          if (li.how == plan::Keep::resident) resident_drafter = std::max(resident_drafter, li.bytes);
+          if (li.how == plan::Keep::streamed) streamed_drafter += li.bytes;
+        }
+    check(resident_drafter == layer[0] && streamed_drafter == header + layer[1],
+          "on the card at the round: layer 0 as resident bytes, the shared part and layer 1 as streamed bytes");
+
+    // Without speculation: no drafter object at all; without a drafter: none either.
+    ManifestRequest plain_prompt = prompt;
+    plain_prompt.speculation = false;
+    int unspec = 0, undrafted = 0;
+    for (const auto& o : models::common::generate_tree_manifest(td, plain_prompt, opts).manifest.objects)
+      unspec += o.kind == ObjectKind::drafter_weights;
+    for (const auto& o : models::common::generate_tree_manifest(t, prompt, opts).manifest.objects)
+      undrafted += o.kind == ObjectKind::drafter_weights;
+    check(unspec == 0 && undrafted == 0, "no speculation or no drafter: no drafter_weights object");
+    uint64_t emb_head_with = 0, emb_head_without = 0;
+    for (const auto& o : pm.objects)
+      emb_head_with += (o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights) ? o.bytes : 0;
+    for (const auto& o : models::common::generate_tree_manifest(t, prompt, opts).manifest.objects)
+      emb_head_without += (o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights) ? o.bytes : 0;
+    check(emb_head_with == emb_head_without, "the embedding and head the drafter shares are counted once");
+  }
+
+  // DSpark, alone and beside DFlash2: each layer projects its own context K/V, so the context step reads every part;
+  // two drafters' parts in block order, each header before its layers.
+  {
+    Model ds;
+    make(&ds, 0, false);
+    add_dspark(&ds);
+    const flyx_model_desc dd = ds.d.view();
+    const auto pb = [&](int w) { return models::common::packed_weight_bytes(dd, w); };
+    const auto parts = models::drafters::drafter_weight_parts(dd, pb);
+    check(parts.size() == 3 && parts[0].layer == -1 && parts[1].layer == 0 && parts[2].layer == 1 &&
+              parts[0].read_by_context && parts[1].read_by_context && parts[2].read_by_context,
+          "DSpark: its shared weights and two layers, every part read by the context step");
+    int dsb = -1;
+    for (int b = 0; b < dd.n_blocks; ++b)
+      if (dd.blocks[b].kind == FLYX_BLOCK_DSPARK) dsb = b;
+    const flyx_dspark_block& x = dd.blocks[size_t(dsb)].dspark;
+    uint64_t header = 0;
+    for (int w : {x.tok_norm.w, x.norm.w, x.markov_ctx_norm.w, x.mask_embd, x.markov_ctx_mix, x.markov_w1,
+                  x.markov_w2, x.joint_proj, x.joint_proj_b})
+      header += pb(w);
+    uint64_t l1 = 0;
+    const auto& y = dd.blocks[size_t(x.first_layer + 1)].dspark_layer;
+    for (int w : {y.norm.w, y.post_norm.w, y.k_ctx_norm.w, y.ctx_norm.w, y.ctx_mix, y.q, y.k, y.v, y.o, y.k_ctx,
+                  y.v_ctx, y.gate, y.up, y.down})
+      l1 += pb(w);
+    check(parts.size() == 3 && parts[0].bytes == header && parts[2].bytes == l1 && parts[0].block == dsb &&
+              parts[2].block == x.first_layer + 1,
+          "DSpark's parts: the Markov head and projections, then each layer's own weights and context projection");
+    const ModuleNode tds = tree(ds);
+    ManifestRequest pr = prompt;
+    const ResourceManifest m = models::common::generate_tree_manifest(tds, pr, opts).manifest;
+    bool all_three = false;
+    for (const auto& st : m.steps) {
+      if (st.kind != StepKind::drafter_context) continue;
+      std::set<int> read;
+      for (const auto& u : st.uses)
+        if (m.objects[size_t(u.object)].kind == ObjectKind::drafter_weights) read.insert(m.objects[size_t(u.object)].part);
+      all_three = read == std::set<int>{0, 1, 2};
+      if (!all_three) break;
+    }
+    check(all_three, "DSpark's context steps read all three parts");
+
+    Model both;
+    make(&both, 0, true);
+    add_dspark(&both);
+    const flyx_model_desc bd = both.d.view();
+    const auto bp = models::drafters::drafter_weight_parts(bd, [&](int w) { return models::common::packed_weight_bytes(bd, w); });
+    bool ordered = bp.size() == 6;
+    for (size_t k = 1; ordered && k < bp.size(); ++k)
+      ordered = bp[k].header_block > bp[k - 1].header_block ||
+                (bp[k].header_block == bp[k - 1].header_block && bp[k].layer == bp[k - 1].layer + 1);
+    check(ordered && bd.blocks[size_t(bp[0].header_block)].kind == FLYX_BLOCK_DFLASH2 &&
+              bd.blocks[size_t(bp[3].header_block)].kind == FLYX_BLOCK_DSPARK && bp[3].layer == -1,
+          "DFlash2 then DSpark in block order: six parts, each drafter's shared weights before its layers");
+    const ModuleNode tb2 = tree(both);
+    check(tb2.children[2].weights.size() == 6 && tb2.children[2].states.size() == 4,
+          "one node: six weight parts and a K/V for each of the four drafter layers");
+  }
 
   // An explicit FLYX_PAGED_KV_OFF session through the real builder (the drafted tree above is the one Qwen35's
   // generate_tree_manifest builds and walks): the visit K/V, its draft and recurrent objects are stated under no

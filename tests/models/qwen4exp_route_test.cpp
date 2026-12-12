@@ -39,6 +39,8 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/modelfile/modelfile.h"
+#include "models/common/decoder_tree.h"
+#include "models/drafters/drafter_tree.h"
 #include "models/model.h"
 #include "models/qwen4exp/model_tree.h"
 #include "tests/common/check.h"
@@ -715,9 +717,22 @@ void run_block_drafter(const std::string& dir) {
     req.speculation = true;
     if (decode) req.rows = req.pass_rows = req.round_rows = 5;
     const auto m = model.resource_manifest(req);
-    check(m.refusal.empty() && count_kind(m, ObjectKind::drafter_weights) == 1 &&
+    // One drafter_weights object per part: DFlash2's shared weights and each of its layers'.
+    const size_t parts =
+        models::drafters::drafter_weight_parts(model.desc(), [&](int w) { return models::common::packed_weight_bytes(model.desc(), w); })
+            .size();
+    check(m.refusal.empty() && parts >= 2 && count_kind(m, ObjectKind::drafter_weights) == int(parts) &&
               sum_kind(m, ObjectKind::drafter_weights) > 0 && count_kind(m, ObjectKind::head_weights) == 1,
-          "target and block drafter weights in one manifest: " + m.refusal);
+          "target and block drafter weights in one manifest, a drafter_weights object per part: " + m.refusal);
+    int round_parts = 0, context_parts = 0;
+    for (const auto& st : m.steps)
+      for (const auto& u : st.uses)
+        if (m.objects[size_t(u.object)].kind == ObjectKind::drafter_weights) {
+          round_parts += st.kind == StepKind::drafter_round;
+          context_parts += st.kind == StepKind::drafter_context;
+        }
+    check(decode ? round_parts == int(parts) : context_parts == 1,
+          decode ? "the round reads every DFlash2 part" : "the prompt's context reads DFlash2's shared part alone");
     check(std::any_of(m.objects.begin(), m.objects.end(), [](const auto& o) {
             return o.kind == ObjectKind::kv_exact && o.owner.kind == interfaces::OwnerKind::model && o.bytes > 0;
           }), "DFlash2 has its own KV in the joint plan");
