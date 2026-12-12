@@ -13,8 +13,6 @@
 // measured apart before and after the row's columns, is taken off (the last column: how far the two are apart, us a
 // visit).  REPS (300): the replays timed.  The kernels are programmatic dependents as the GPU's table says
 // (FLYX_BENCH_PDL).
-#include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -29,16 +27,6 @@ namespace {
 
 constexpr int kH = 2304, kRank = 64, kExperts = 128, kMaxRows = 64, kVisits = 24;
 
-// Reads n 16-byte words (the bytes other kernels of a round read between two visits).
-__global__ void k_loopctl_flush(const uint4* p, size_t n, uint32_t* out) {
-  uint32_t acc = 0;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const uint4 v = ldg_stream(p + i);
-    acc ^= v.x ^ v.y ^ v.z ^ v.w;
-  }
-  if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
-}
-
 // Writes the first n values of each controller's rows again (the kernel before a round's controllers or router: its
 // dependents may start while it runs).  A plane of blocks a controller, their rows `stride` values apart.
 __global__ void k_loopctl_rows(float* rows, size_t stride, size_t n) {
@@ -48,21 +36,8 @@ __global__ void k_loopctl_rows(float* rows, size_t stride, size_t n) {
     mine[i] = static_cast<volatile float*>(mine)[i];
 }
 
-template <class T>
-T* take(std::vector<void*>& owned, size_t n) {
-  T* p;
-  CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  owned.push_back(p);
-  return p;
-}
-float* rand_f(std::vector<void*>& owned, size_t n, uint32_t seed, float lo, float span) {
-  float* p = take<float>(owned, n);
-  k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
-  return p;
-}
-bf16* rand_b16(std::vector<void*>& owned, size_t n, uint32_t seed, float lo, float span) {
-  bf16* p = take<bf16>(owned, n);
+bf16* rand_b16(MoeBenchBuffers& mem, size_t n, uint32_t seed, float lo, float span) {
+  bf16* p = mem.zeroed<bf16>(n);
   k_fill_bf16<<<256, 256>>>(p, n, seed, lo, span);
   return p;
 }
@@ -73,7 +48,7 @@ struct Visit {
 };
 
 struct Bench {
-  std::vector<void*> owned;
+  MoeBenchBuffers mem;
   cudaStream_t st = nullptr;
   float *cur, *msg, *out, *scratch, *logits;
   std::vector<Visit> visits;
@@ -90,14 +65,14 @@ struct Bench {
     CK(cudaGetDeviceProperties(&prop, 0));
     flush_blocks = 2 * unsigned(prop.multiProcessorCount);
     auto weight = [&](size_t n, uint32_t seed, float lo, float span) {
-      return f32 ? RoundWeight{rand_f(owned, n, seed, lo, span), nullptr}
-                 : RoundWeight{nullptr, rand_b16(owned, n, seed, lo, span)};
+      return f32 ? RoundWeight{rand_f(mem, n, seed, lo, span), nullptr}
+                 : RoundWeight{nullptr, rand_b16(mem, n, seed, lo, span)};
     };
-    cur = rand_f(owned, size_t(kLoopGates) * kMaxRows * kH, 11, -1.f, 2.f);
-    msg = rand_f(owned, size_t(kLoopGates) * kMaxRows * kH, 12, -0.5f, 1.f);
-    out = take<float>(owned, size_t(kLoopGates) * kMaxRows * kH);
-    scratch = take<float>(owned, size_t(kLoopGates) * kMaxRows * loop_row_floats(kRank));
-    logits = take<float>(owned, size_t(kMaxRows) * kExperts);
+    cur = rand_f(mem, size_t(kLoopGates) * kMaxRows * kH, 11, -1.f, 2.f);
+    msg = rand_f(mem, size_t(kLoopGates) * kMaxRows * kH, 12, -0.5f, 1.f);
+    out = mem.zeroed<float>(size_t(kLoopGates) * kMaxRows * kH);
+    scratch = mem.zeroed<float>(size_t(kLoopGates) * kMaxRows * loop_row_floats(kRank));
+    logits = mem.zeroed<float>(size_t(kMaxRows) * kExperts);
     for (int v = 0; v < kVisits; ++v) {
       Visit q{};
       const uint32_t seed = 100u + 16u * uint32_t(v);
@@ -110,24 +85,21 @@ struct Bench {
       visits.push_back(q);
     }
     if (flush_mb > 0) {
-      flush = take<uint4>(owned, kFlushPool / sizeof(uint4));
-      flush_out = take<uint32_t>(owned, 1);
+      flush = mem.zeroed<uint4>(kFlushPool / sizeof(uint4));
+      flush_out = mem.zeroed<uint32_t>(1);
       flush_words = (size_t(flush_mb) << 20) / sizeof(uint4);
     }
     control(visits[0], 1, 1);  // once outside a graph: what the launches set up on their first call
     route(visits[0], 1);
     CK(cudaDeviceSynchronize());
   }
-  ~Bench() {
-    for (void* p : owned) cudaFree(p);
-    cudaStreamDestroy(st);
-  }
+  ~Bench() { cudaStreamDestroy(st); }
   // Between two visits: the bytes other kernels read, then the kernel that writes the rows of n controllers.
   void between(int n, int rows) {
     if (flush_words) {
       const size_t pool = kFlushPool / sizeof(uint4);
       if (flush_at + flush_words > pool) flush_at = 0;
-      k_loopctl_flush<<<flush_blocks, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
+      k_flush_l2<<<flush_blocks, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
       flush_at += flush_words;
     }
     k_loopctl_rows<<<dim3(16, n), 256, 0, st>>>(cur, size_t(kMaxRows) * kH, size_t(rows) * kH);
@@ -144,25 +116,6 @@ struct Bench {
   void route(const Visit& v, int rows) {
     // (the router as a round launches it: its kExperts = 128 outputs are linear_f32's, gemm_router's are more)
     linear_f32(cur, kH, v.router, kExperts, kH, logits, kExperts, rows, false, st);
-  }
-  // us a replay of the graph `body` captures: three replays first, then the mean of `reps` in a row.
-  template <class F>
-  double graph_us(F&& body, int reps) {
-    cudaGraph_t graph;
-    cudaGraphExec_t exec;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    body();
-    CK(cudaStreamEndCapture(st, &graph));
-    CK(cudaGraphInstantiate(&exec, graph, 0));
-    for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(exec, st));
-    CK(cudaStreamSynchronize(st));
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(exec, st));
-    CK(cudaStreamSynchronize(st));
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    CK(cudaGraphExecDestroy(exec));
-    CK(cudaGraphDestroy(graph));
-    return us;
   }
 };
 
@@ -200,7 +153,7 @@ void bench_loopctl(int argc, char** argv) {
     // us a replay of a graph of the visits: what is between two of them for n controllers, then `launch`
     auto visits_us = [&](int n, auto&& launch) {
       b.flush_at = 0;  // every graph of the row: the same bytes between its visits
-      return b.graph_us([&] {
+      return graph_us(b.st, [&] {
         for (int v = 0; v < kVisits; ++v) {
           b.between(n, rows);
           launch(b.visits[size_t(v)]);

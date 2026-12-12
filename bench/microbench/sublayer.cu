@@ -16,15 +16,12 @@
 // weights of a visit are asked into L2 beside that read (l2_warm, as a round asks for them); FLYX_BENCH_WARM (0) asks
 // for more of what the visit reads: 1 the convolution's weights, 2 its sequences' windows (their sum: both).
 // REPS (300): the replays timed.  Option sc_cluster: FLYX_BENCH_SC_CLUSTER (8).
-#include <algorithm>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
 
-#include "backends/cuda/kernels/common/device.cuh"
 #include "bench/microbench/bench.cuh"
 
 namespace flyx::bench {
@@ -33,30 +30,6 @@ namespace {
 constexpr int kH = 2304, kConv = 4, kHist = kConv - 1, kKvDim = 1024, kChannels = 2 * kKvDim + 2 * kH;
 constexpr int kBank = 5, kQueries = 3, kMaxRows = 16, kVisits = 46;
 constexpr size_t kWinStride = size_t(kHist) * kChannels, kReplayStride = size_t(kMaxRows) * kChannels;
-
-// Reads n 16-byte words (the bytes other kernels of a round read between two boundaries).
-__global__ void k_sublayer_flush(const uint4* p, size_t n, uint32_t* out) {
-  uint32_t acc = 0;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const uint4 v = ldg_stream(p + i);
-    acc ^= v.x ^ v.y ^ v.z ^ v.w;
-  }
-  if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
-}
-
-template <class T>
-T* take(std::vector<void*>& owned, size_t n) {
-  T* p;
-  CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  owned.push_back(p);
-  return p;
-}
-float* rand_f(std::vector<void*>& owned, size_t n, uint32_t seed, float lo, float span) {
-  float* p = take<float>(owned, n);
-  k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
-  return p;
-}
 
 struct Mode {
   const char* name;
@@ -80,7 +53,7 @@ struct Visit {
 };
 
 struct Bench {
-  std::vector<void*> owned;
+  MoeBenchBuffers mem;
   cudaStream_t st = nullptr, side = nullptr;  // side: the L2 requests beside the round's stream, as a round forks them
   cudaEvent_t fork = nullptr, join = nullptr;
   DevParams* P[kMaxRows];
@@ -101,29 +74,29 @@ struct Bench {
     CK(cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&fork, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&join, cudaEventDisableTiming));
-    for (int i = 0; i < kMaxRows; ++i) P[i] = take<DevParams>(owned, 1);
-    post_raw = rand_f(owned, size_t(kMaxRows) * kH, 11, -1.f, 2.f);
-    x[0] = rand_f(owned, size_t(kMaxRows) * kH, 12, -1.f, 2.f);
-    x[1] = rand_f(owned, size_t(kMaxRows) * kH, 13, -1.f, 2.f);
-    bank = rand_f(owned, size_t(kBank + 1) * kMaxRows * kH, 14, -1.f, 2.f);
-    mix = take<float>(owned, size_t(kQueries) * kMaxRows * kH);
-    norm_y = take<float>(owned, size_t(kMaxRows) * kH);
-    msc.q8_a = take<int8_t>(owned, size_t(kMaxRows) * kH);
-    msc.q8_d = take<float>(owned, size_t(kMaxRows) * kH / 32);
-    msc.q8_s = take<float>(owned, size_t(kMaxRows) * kH / 16);
+    for (int i = 0; i < kMaxRows; ++i) P[i] = mem.zeroed<DevParams>(1);
+    post_raw = rand_f(mem, size_t(kMaxRows) * kH, 11, -1.f, 2.f);
+    x[0] = rand_f(mem, size_t(kMaxRows) * kH, 12, -1.f, 2.f);
+    x[1] = rand_f(mem, size_t(kMaxRows) * kH, 13, -1.f, 2.f);
+    bank = rand_f(mem, size_t(kBank + 1) * kMaxRows * kH, 14, -1.f, 2.f);
+    mix = mem.zeroed<float>(size_t(kQueries) * kMaxRows * kH);
+    norm_y = mem.zeroed<float>(size_t(kMaxRows) * kH);
+    msc.q8_a = mem.zeroed<int8_t>(size_t(kMaxRows) * kH);
+    msc.q8_d = mem.zeroed<float>(size_t(kMaxRows) * kH / 32);
+    msc.q8_s = mem.zeroed<float>(size_t(kMaxRows) * kH / 16);
     int columns = 0;
     for (int n : kWidths) columns += n;
-    proj = take<float>(owned, size_t(kMaxRows) * columns);
+    proj = mem.zeroed<float>(size_t(kMaxRows) * columns);
     for (int v = 0; v < kVisits; ++v) {
       Visit q{};
       const uint32_t seed = 100u + 16u * uint32_t(v);
-      q.conv_w = rand_f(owned, size_t(kH) * kConv, seed, -0.3f, 0.6f);
-      q.queries = rand_f(owned, size_t(kQueries) * kH, seed + 1, -0.5f, 1.f);
-      q.norm_w = rand_f(owned, kH, seed + 2, 0.5f, 1.f);
+      q.conv_w = rand_f(mem, size_t(kH) * kConv, seed, -0.3f, 0.6f);
+      q.queries = rand_f(mem, size_t(kQueries) * kH, seed + 1, -0.5f, 1.f);
+      q.norm_w = rand_f(mem, kH, seed + 2, 0.5f, 1.f);
       q.host.resize(kMaxRows);
       for (int i = 0; i < kMaxRows; ++i) {
-        q.win[i] = rand_f(owned, FLYX_ROUND_SLOTS * kWinStride, seed + 3 + uint32_t(i), -0.5f, 1.f);
-        q.replay[i] = take<float>(owned, kGdnReplaySlots * (i ? size_t(kChannels) : kReplayStride));
+        q.win[i] = rand_f(mem, FLYX_ROUND_SLOTS * kWinStride, seed + 3 + uint32_t(i), -0.5f, 1.f);
+        q.replay[i] = mem.zeroed<float>(kGdnReplaySlots * (i ? size_t(kChannels) : kReplayStride));
         RelSeq& e = q.host[size_t(i)];
         e.P = P[i];
         e.win = q.win[i];
@@ -133,7 +106,7 @@ struct Bench {
         e.next_sel = kSlotNext;
         e.skip = kSkipIfStopped;
       }
-      q.table = take<RelSeq>(owned, kMaxRows);
+      q.table = mem.zeroed<RelSeq>(kMaxRows);
       CK(cudaMemcpy(q.table, q.host.data(), kMaxRows * sizeof(RelSeq), cudaMemcpyHostToDevice));
       visits.push_back(q);
     }
@@ -144,8 +117,8 @@ struct Bench {
       std::vector<BlockMat> w;
       for (int i = 0; i < kRuns; ++i) {
         const size_t blocks = size_t(kWidths[i]) * kH / l.values;
-        uint8_t* data = take<uint8_t>(owned, blocks * l.stride);
-        uint16_t* scales = take<uint16_t>(owned, blocks * l.scales);
+        uint8_t* data = mem.zeroed<uint8_t>(blocks * l.stride);
+        uint16_t* scales = mem.zeroed<uint16_t>(blocks * l.scales);
         k_fill<<<1024, 256>>>(data, blocks * l.stride, 101u + uint32_t(c) + 977u * uint32_t(i), 0, 0);
         k_fill_block_scales<<<1024, 256>>>(scales, blocks * l.scales, 7u + uint32_t(c) + 977u * uint32_t(i));
         w.push_back({data, scales, FLYX_DT_GGML_Q8_0, kWidths[i], true});
@@ -153,8 +126,8 @@ struct Bench {
       weights.push_back(w);
     }
     if (flush_mb > 0) {
-      flush = take<uint4>(owned, kFlushPool / sizeof(uint4));
-      flush_out = take<uint32_t>(owned, 1);
+      flush = mem.zeroed<uint4>(kFlushPool / sizeof(uint4));
+      flush_out = mem.zeroed<uint32_t>(1);
       flush_words = (size_t(flush_mb) << 20) / sizeof(uint4);
     }
     if (const char* e = std::getenv("FLYX_BENCH_WARM")) warm = std::atoi(e);
@@ -164,7 +137,6 @@ struct Bench {
     CK(cudaDeviceSynchronize());
   }
   ~Bench() {
-    for (void* p : owned) cudaFree(p);
     cudaEventDestroy(fork);
     cudaEventDestroy(join);
     cudaStreamDestroy(st);
@@ -188,7 +160,7 @@ struct Bench {
     if (!flush_words) return;
     const size_t pool = kFlushPool / sizeof(uint4);
     if (flush_at + flush_words > pool) flush_at = 0;
-    k_sublayer_flush<<<376, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
+    k_flush_l2<<<376, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
     flush_at += flush_words;
   }
   SublayerPostConv post_conv(const Visit& v, int seq, bool direct) const {
@@ -236,29 +208,6 @@ struct Bench {
     }
     gemm_blocks_round_group(runs, kRuns, 1, kH, rows, BL(st));
   }
-
-  // us a replay of the graph `body` captures (the side stream joined at its end): three replays first, then the mean
-  // of `reps` in a row.
-  template <class F>
-  double graph_us(F&& body, int reps) {
-    cudaGraph_t graph;
-    cudaGraphExec_t exec;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    body();
-    CK(cudaEventRecord(join, side));
-    CK(cudaStreamWaitEvent(st, join, 0));
-    CK(cudaStreamEndCapture(st, &graph));
-    CK(cudaGraphInstantiate(&exec, graph, 0));
-    for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(exec, st));
-    CK(cudaStreamSynchronize(st));
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(exec, st));
-    CK(cudaStreamSynchronize(st));
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    CK(cudaGraphExecDestroy(exec));
-    CK(cudaGraphDestroy(graph));
-    return us;
-  }
 };
 
 }  // namespace
@@ -286,13 +235,16 @@ void bench_sublayer(int argc, char** argv) {
               "visits (FLYX_BENCH_WARM %d); sc_cluster %d, pdl %d; us a visit (the mean of %d replays)\n", kH, kBank,
               kVisits, flush_mb, b.warm, g_bench_opts.sc_cluster, int(g_bench_opts.pdl), reps);
   for (int rows : row_counts) {
-    // every graph through the visits in order, the residual from one buffer to the other and back
+    // every graph through the visits in order, the residual from one buffer to the other and back, and at its end the
+    // side stream joined (a capture ends with every stream it forked joined back)
     auto visits_us = [&](auto&& launch) {
-      return b.graph_us([&] {
+      return graph_us(b.st, [&] {
         for (int v = 0; v < kVisits; ++v) {
           b.between(b.visits[size_t(v)], rows);
           launch(b.visits[size_t(v)], v & 1);
         }
+        CK(cudaEventRecord(b.join, b.side));
+        CK(cudaStreamWaitEvent(b.st, b.join, 0));
       }, reps);
     };
     const double base = visits_us([](const Visit&, int) {});

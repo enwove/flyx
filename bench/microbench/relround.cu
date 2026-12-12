@@ -25,14 +25,12 @@
 // A round of more than 16 rows writes float32 rows too (the benchmark's scratch holds a round's 16 rows in 8 bits;
 // a session laid out for wide rounds holds a wide round's, and its attention writes those).
 #include <algorithm>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
 
-#include "backends/cuda/kernels/common/device.cuh"
 #include "bench/microbench/bench.cuh"
 
 namespace flyx::bench {
@@ -43,40 +41,12 @@ constexpr int kConv = 4, kHist = kConv - 1, kQDim = kNh * kHd, kKvDim = kNkv * k
 constexpr int kSplits = 64;  // the splits a round's partials hold (backend.h: kRoundSplits)
 constexpr int kMaxRows = kWideBenchRows;  // a wide round's rows
 
-// binary16 values in [lo, lo + span).
-__global__ void k_relround_f16(kv16* p, size_t n, uint32_t seed, float lo, float span) {
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x)
-    p[i] = __float2half_rn(lo + span * float(weight_hash(i, seed) >> 8) * (1.f / 16777216.f));
-}
 // e4m3 codes, none a NaN.
 __global__ void k_relround_e4m3(uint8_t* p, size_t n, uint32_t seed) {
   for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
     const uint8_t c = uint8_t(weight_hash(i, seed));
     p[i] = (c & 0x7f) == 0x7f ? uint8_t(c ^ 1) : c;
   }
-}
-// Reads n 16-byte words (the bytes other kernels of a round read between two attention blocks).
-__global__ void k_relround_flush(const uint4* p, size_t n, uint32_t* out) {
-  uint32_t acc = 0;
-  for (size_t i = blockIdx.x * size_t(blockDim.x) + threadIdx.x; i < n; i += size_t(gridDim.x) * blockDim.x) {
-    const uint4 v = ldg_stream(p + i);
-    acc ^= v.x ^ v.y ^ v.z ^ v.w;
-  }
-  if (acc == 0x9e3779b9u) out[0] = acc;  // keeps the reads (practically never stored)
-}
-
-template <class T>
-T* take(std::vector<void*>& owned, size_t n) {
-  T* p;
-  CK(cudaMalloc(&p, std::max<size_t>(n, 1) * sizeof(T)));
-  CK(cudaMemset(p, 0, std::max<size_t>(n, 1) * sizeof(T)));
-  owned.push_back(p);
-  return p;
-}
-float* rand_f(std::vector<void*>& owned, size_t n, uint32_t seed, float lo, float span) {
-  float* p = take<float>(owned, n);
-  k_fill_f<<<256, 256>>>(p, n, seed, lo, span);
-  return p;
 }
 
 // A visit's state: its cache, K/V ShortConv window and replay rows, and the session's parameters.
@@ -86,7 +56,7 @@ struct Visit {
 };
 
 struct Bench {
-  std::vector<void*> owned;
+  MoeBenchBuffers mem;
   cudaStream_t st = nullptr;
   DevParams* P = nullptr;
   float *q_in, *kv_in, *r_in, *qcw, *rcw, *k_w, *v_w, *k_dyn, *v_dyn, *rel_bias, *sink, *gate, *qbuf, *rel_q, *part;
@@ -98,57 +68,54 @@ struct Bench {
 
   Bench(int ctx, int flush_mb) {
     CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
-    P = take<DevParams>(owned, 1);
+    P = mem.zeroed<DevParams>(1);
     DevParams p{};
     p.position = ctx;
     CK(cudaMemcpy(P, &p, sizeof p, cudaMemcpyHostToDevice));
-    q_in = rand_f(owned, size_t(kMaxRows) * kQDim, 11, -1.f, 2.f);
-    kv_in = rand_f(owned, size_t(2) * kMaxRows * kKvDim, 12, -1.f, 2.f);
-    r_in = rand_f(owned, size_t(kMaxRows) * kNh * kDr, 13, -1.f, 2.f);
-    qcw = rand_f(owned, kQDim, 14, 0.5f, 1.f);
-    rcw = rand_f(owned, size_t(kNh) * kDr, 15, 0.5f, 1.f);
-    k_w = rand_f(owned, size_t(kKvDim) * kConv, 16, -0.3f, 0.6f);
-    v_w = rand_f(owned, size_t(kKvDim) * kConv, 17, -0.3f, 0.6f);
-    k_dyn = rand_f(owned, size_t(kMaxRows) * kNkv * kConv, 18, -0.2f, 0.4f);
-    v_dyn = rand_f(owned, size_t(kMaxRows) * kNkv * kConv, 19, -0.2f, 0.4f);
-    rel_bias = rand_f(owned, size_t(kExtent) * kDr, 20, -0.3f, 0.6f);
-    sink = rand_f(owned, size_t(kMaxRows) * kNh, 21, -0.5f, 1.f);
-    gate = rand_f(owned, size_t(kMaxRows) * kQDim, 22, -1.f, 2.f);
-    qbuf = take<float>(owned, size_t(kMaxRows) * kQDim);
-    rel_q = take<float>(owned, size_t(kMaxRows) * kNh * kDr);
-    part = take<float>(owned, 2 * attention_partial_floats(kMaxRows, kNh, kHd, kSplits));  // (and the far tiles')
-    out_f = take<float>(owned, size_t(kMaxRows) * kQDim);
+    q_in = rand_f(mem, size_t(kMaxRows) * kQDim, 11, -1.f, 2.f);
+    kv_in = rand_f(mem, size_t(2) * kMaxRows * kKvDim, 12, -1.f, 2.f);
+    r_in = rand_f(mem, size_t(kMaxRows) * kNh * kDr, 13, -1.f, 2.f);
+    qcw = rand_f(mem, kQDim, 14, 0.5f, 1.f);
+    rcw = rand_f(mem, size_t(kNh) * kDr, 15, 0.5f, 1.f);
+    k_w = rand_f(mem, size_t(kKvDim) * kConv, 16, -0.3f, 0.6f);
+    v_w = rand_f(mem, size_t(kKvDim) * kConv, 17, -0.3f, 0.6f);
+    k_dyn = rand_f(mem, size_t(kMaxRows) * kNkv * kConv, 18, -0.2f, 0.4f);
+    v_dyn = rand_f(mem, size_t(kMaxRows) * kNkv * kConv, 19, -0.2f, 0.4f);
+    rel_bias = rand_f(mem, size_t(kExtent) * kDr, 20, -0.3f, 0.6f);
+    sink = rand_f(mem, size_t(kMaxRows) * kNh, 21, -0.5f, 1.f);
+    gate = rand_f(mem, size_t(kMaxRows) * kQDim, 22, -1.f, 2.f);
+    qbuf = mem.zeroed<float>(size_t(kMaxRows) * kQDim);
+    rel_q = mem.zeroed<float>(size_t(kMaxRows) * kNh * kDr);
+    part = mem.zeroed<float>(2 * attention_partial_floats(kMaxRows, kNh, kHd, kSplits));  // (and the far tiles')
+    out_f = mem.zeroed<float>(size_t(kMaxRows) * kQDim);
     if (flush_mb > 0) {
-      flush = take<uint4>(owned, kFlushPool / sizeof(uint4));
-      flush_out = take<uint32_t>(owned, 1);
+      flush = mem.zeroed<uint4>(kFlushPool / sizeof(uint4));
+      flush_out = mem.zeroed<uint32_t>(1);
       flush_words = (size_t(flush_mb) << 20) / sizeof(uint4);
     }
     CK(cudaDeviceSynchronize());
   }
-  ~Bench() {
-    for (void* p : owned) cudaFree(p);
-    cudaStreamDestroy(st);
-  }
+  ~Bench() { cudaStreamDestroy(st); }
 
   Visit visit(int slots, int ring, bool fp8, uint32_t seed) {
     Visit v{};
     v.kv.ring = ring;
     const size_t e = size_t(slots) * kKvDim;
     if (fp8) {
-      uint8_t *k = take<uint8_t>(owned, e), *vv = take<uint8_t>(owned, e);
+      uint8_t *k = mem.zeroed<uint8_t>(e), *vv = mem.zeroed<uint8_t>(e);
       k_relround_e4m3<<<1024, 256>>>(k, e, seed);
       k_relround_e4m3<<<1024, 256>>>(vv, e, seed + 1);
       v.kv.k = k, v.kv.v = vv;
-      v.kv.ks = rand_f(owned, size_t(slots) * kNkv, seed + 2, 0.001f, 0.002f);
-      v.kv.vs = rand_f(owned, size_t(slots) * kNkv, seed + 3, 0.001f, 0.002f);
+      v.kv.ks = rand_f(mem, size_t(slots) * kNkv, seed + 2, 0.001f, 0.002f);
+      v.kv.vs = rand_f(mem, size_t(slots) * kNkv, seed + 3, 0.001f, 0.002f);
     } else {
-      kv16 *k = take<kv16>(owned, e), *vv = take<kv16>(owned, e);
-      k_relround_f16<<<1024, 256>>>(k, e, seed, -0.5f, 1.f);
-      k_relround_f16<<<1024, 256>>>(vv, e, seed + 1, -0.5f, 1.f);
+      kv16 *k = mem.zeroed<kv16>(e), *vv = mem.zeroed<kv16>(e);
+      k_fill_kv<<<1024, 256>>>(k, e, seed, -0.5f, 1.f);
+      k_fill_kv<<<1024, 256>>>(vv, e, seed + 1, -0.5f, 1.f);
       v.kv.k = k, v.kv.v = vv;
     }
-    v.win = rand_f(owned, size_t(FLYX_ROUND_SLOTS) * kHist * kChannels, seed + 4, -0.5f, 1.f);
-    v.replay = take<float>(owned, size_t(kGdnReplaySlots) * kMaxRows * kChannels);
+    v.win = rand_f(mem, size_t(FLYX_ROUND_SLOTS) * kHist * kChannels, seed + 4, -0.5f, 1.f);
+    v.replay = mem.zeroed<float>(size_t(kGdnReplaySlots) * kMaxRows * kChannels);
     return v;
   }
 
@@ -156,7 +123,7 @@ struct Bench {
     if (!flush_words) return;
     const size_t pool = kFlushPool / sizeof(uint4);
     if (flush_at + flush_words > pool) flush_at = 0;
-    k_relround_flush<<<376, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
+    k_flush_l2<<<376, 256, 0, st>>>(flush + flush_at, flush_words, flush_out);
     flush_at += flush_words;
   }
   void prep(const Visit& v, int window, int rows) {
@@ -219,26 +186,6 @@ struct Bench {
     CK(cudaMemcpy(h.data(), out_f, h.size() * sizeof(float), cudaMemcpyDeviceToHost));
     return h;
   }
-
-  // us a replay of the graph `body` captures: three replays first, then the mean of `reps` in a row.
-  template <class F>
-  double graph_us(F&& body, int reps) {
-    cudaGraph_t graph;
-    cudaGraphExec_t exec;
-    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
-    body();
-    CK(cudaStreamEndCapture(st, &graph));
-    CK(cudaGraphInstantiate(&exec, graph, 0));
-    for (int i = 0; i < 3; ++i) CK(cudaGraphLaunch(exec, st));
-    CK(cudaStreamSynchronize(st));
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < reps; ++i) CK(cudaGraphLaunch(exec, st));
-    CK(cudaStreamSynchronize(st));
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
-    CK(cudaGraphExecDestroy(exec));
-    CK(cudaGraphDestroy(graph));
-    return us;
-  }
 };
 
 struct Form {
@@ -271,7 +218,7 @@ void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& for
         for (int q = 0; q < seqs; ++q)
           visits[size_t(i)].push_back(
               b.visit(slots, kind.window > 0 ? kRing : 0, fp8, 1000u + 10u * uint32_t(i * seqs + q)));
-        dev.push_back(take<RelSeq>(b.owned, kMaxRows));
+        dev.push_back(b.mem.zeroed<RelSeq>(kMaxRows));
       }
       CK(cudaDeviceSynchronize());
       const int keys = kind.window > 0 ? std::min(ctx + 1, kind.window) : ctx + 1;
@@ -293,26 +240,26 @@ void relround_seqs(int ctx, int flush_mb, int reps, const std::vector<Form>& for
           CK(cudaMemcpy(dev[i], tables[i].data(), tables[i].size() * sizeof(RelSeq), cudaMemcpyHostToDevice));
         }
         const int n = kind.window > 0 || ctx < 8192 ? reps : std::max(8, reps / 16);
-        const double base = flush_mb ? b.graph_us([&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n)
-                                     : 0.0;
+        const double base =
+            flush_mb ? graph_us(b.st, [&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n) : 0.0;
         auto per_visit = [&](double us) { return (us - base) / double(visits.size()); };
         auto prep_all = [&] {
           for (size_t i = 0; i < visits.size(); ++i) b.prep_seqs(tables[i], dev[i], kind.window);
         };
         auto attn_us = [&] {
-          return per_visit(b.graph_us([&] {
+          return per_visit(graph_us(b.st, [&] {
             for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(), b.attend_seqs(tables[i], dev[i], kind.window);
           }, n));
         };
         prep_all();  // once first, so that the attention alone reads the rows' keys
         const double attn = attn_us();
-        const double each_us = per_visit(b.graph_us([&] {
+        const double each_us = per_visit(graph_us(b.st, [&] {
           for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(), b.attend_each(tables[i], kind.window);
         }, n));
-        const double prep = per_visit(b.graph_us([&] {
+        const double prep = per_visit(graph_us(b.st, [&] {
           for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(), b.prep_seqs(tables[i], dev[i], kind.window);
         }, n));
-        const double pair = per_visit(b.graph_us([&] {
+        const double pair = per_visit(graph_us(b.st, [&] {
           for (size_t i = 0; i < visits.size(); ++i)
             b.flush_bytes(), b.prep_seqs(tables[i], dev[i], kind.window), b.attend_seqs(tables[i], dev[i], kind.window);
         }, n));
@@ -393,18 +340,18 @@ void bench_relround(int argc, char** argv) {
       std::printf("\n");
       for (int rows : {1, 2, 4, 8, 16}) {
         const int n = kind.window > 0 || ctx < 8192 ? reps : std::max(8, reps / 16);
-        const double base = flush_mb ? b.graph_us([&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n)
-                                     : 0.0;
+        const double base =
+            flush_mb ? graph_us(b.st, [&] { for (size_t i = 0; i < visits.size(); ++i) b.flush_bytes(); }, n) : 0.0;
         auto per_visit = [&](double us) { return (us - base) / double(visits.size()); };
         // the prep first, once, so that the attention alone reads the rows' keys
         for (const Visit& v : visits) b.prep(v, kind.window, rows);
-        const double attn = per_visit(b.graph_us([&] {
+        const double attn = per_visit(graph_us(b.st, [&] {
           for (const Visit& v : visits) b.flush_bytes(), b.attend(v, kind.window, rows);
         }, n));
-        const double prep = per_visit(b.graph_us([&] {
+        const double prep = per_visit(graph_us(b.st, [&] {
           for (const Visit& v : visits) b.flush_bytes(), b.prep(v, kind.window, rows);
         }, n));
-        const double pair = per_visit(b.graph_us([&] {
+        const double pair = per_visit(graph_us(b.st, [&] {
           for (const Visit& v : visits) b.flush_bytes(), b.prep(v, kind.window, rows), b.attend(v, kind.window, rows);
         }, n));
         // the bytes one row's attention reads of its keys' K and V
@@ -417,7 +364,7 @@ void bench_relround(int argc, char** argv) {
             g_bench_opts.attn_round_lean = f.lean != 0;
             g_bench_opts.attn_round_ctas = f.ctas;
             if (f.far_least >= 0) g_bench_opts.attn_round_far = f.far_least;
-            const double us = per_visit(b.graph_us([&] {
+            const double us = per_visit(graph_us(b.st, [&] {
               for (const Visit& v : visits) b.flush_bytes(), b.attend(v, kind.window, rows);
             }, n));
             std::printf(" %9.2f%c", us, b.outputs(visits[0], kind.window, rows) == want ? '=' : '!');
