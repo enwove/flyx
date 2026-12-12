@@ -980,9 +980,10 @@ void PagedRuntime::grow_stream_arena(size_t target_bytes, VmmStats* stats) {
   const size_t mapped_before = table_.stream_arena_mapped_bytes();
   table_.ensure_stream_arena(target_bytes, stats);
   const uintptr_t va_after = uintptr_t(table_.stream_arena_ptr());
-  if (va_after == va_before || va_before == 0 || pool_valid_va_base_ != va_before) return;
-  // Growing past the VA reservation maps the same granules, in order, at a new VA: contents under the old mapped
-  // prefix are still there at their offsets. Rebase rather than drop them; a single-copy resident weight has no
+  if (pool_valid_va_base_ != va_before) clear_pool_valid_contents();  // recorded for another arena, or for none
+  // Growing maps other granules past the old mapped prefix, in place or at a new VA: nothing recorded there is still
+  // true (unmapping a tail leaves its entries behind). Under the prefix the same granules stay in order, at a new VA
+  // where the growth passes the VA reservation: rebase rather than drop those; a single-copy resident weight has no
   // host copy left to reload from.
   for (auto it = pool_valid_contents_.begin(); it != pool_valid_contents_.end();) {
     if (it->second.offset + it->second.bytes > mapped_before) {

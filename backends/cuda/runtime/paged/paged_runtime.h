@@ -215,7 +215,9 @@ class PagedRuntime {
   size_t active_host_lent_bytes() const noexcept;
   size_t active_pageable_lent_bytes() const noexcept;
   void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
-  // ObjectTable::ensure_stream_arena that keeps pool contents valid when growing moves the arena to a new VA.
+  // ObjectTable::ensure_stream_arena that keeps the record of valid pool contents true: what it names past the old
+  // mapped prefix, or for another arena, is forgotten; the rest stays valid, also where growing moves the arena to a
+  // new VA.
   void grow_stream_arena(size_t target_bytes, VmmStats* stats);
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
