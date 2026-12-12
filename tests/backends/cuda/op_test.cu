@@ -37,18 +37,22 @@ void test_shortconv() {
   test_inkling2_context_seqs();
 }
 
+// --filter inkling2_rel_attn, --filter shortconv_res_mix_norm: their kernels' tests, the long families among them
+// (test_inkling2_rounds') with the long cases alone, as in the whole run.
 void test_rel_attention() {
   test_inkling2_rel_prep_kv_sc();
   test_inkling2_materialize_strata();
   test_inkling2_rel_attn();
-  test_inkling2_rel_seqs();
-  test_inkling2_rel_round();
-  test_inkling2_rel_round_far();
+  if (g_long_cases) {
+    test_inkling2_rel_seqs();
+    test_inkling2_rel_round();
+    test_inkling2_rel_round_far();
+  }
 }
 
 void test_sublayer_boundary() {
   test_inkling2_sublayer_fusion();
-  test_inkling2_sublayer_seqs();
+  if (g_long_cases) test_inkling2_sublayer_seqs();
 }
 
 // The run's long families (docs/testing.md).  --smoke runs every family but these and DV's, and the others without
