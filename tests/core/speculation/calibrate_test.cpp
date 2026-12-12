@@ -9,7 +9,11 @@
 // seq_new_in with FLYX_PAGED_KV_OFF (a given layout's placement and method kept, max_ctx the prompt's and the room's;
 // no layout: seq_new's with OFF), never the model's paged slots -- against a 544-slot manifest (512 + 32 backend
 // rows) a 64-token prompt's LIVE build needs 608 positions and is refused, its dry OOM quote taken from that same
-// OFF layout, and a table without seq_new_in built through seq_new as before.
+// OFF layout, and a table without seq_new_in built through seq_new as before.  And the calibration bindings
+// (spec::CalibrationBindings): a prefill plan published before each prompt pass on the very layout the scratch
+// sequence was built with, the pass run with that plan, the rounds' published after the prompt's read and before any
+// round, nothing published again on a restore, either refusal failing the timing with the backend not called, and
+// the timed prefill's milliseconds leaving the publishing out.
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -17,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "core/os/os.h"
 #include "core/speculation/calibrate.h"
 #include "tests/common/check.h"
 
@@ -41,7 +46,15 @@ struct Fake {
   int new_rc = 0;             // seq_new_in's refusal, where set
   uint64_t dry_device = 0;    // seq_size's device bytes
   bool slot_limited = false;  // a 544-slot manifest (512 + 32 backend rows): a LIVE build past it is refused
+  int prefill_fail_at = 0;    // the prefill call (1-based) that returns -1, where set
+  std::vector<flyx_plan*> prefill_plans;  // the plan each prefill call ran
+  std::string events;         // P prefill, R read, L launch (and the bindings' H, D), in call order
+  int launches = 0;
 } g;
+
+// A clock the fake calls move (os::ScopedNowMsForTest): a prefill pass takes 5 ms, a read 1 ms.
+double g_clock = 0;
+double fake_now() { return g_clock; }
 
 flyx_seq* const kSeq = reinterpret_cast<flyx_seq*>(uintptr_t(0x10));
 
@@ -76,13 +89,19 @@ int memory(flyx_bmodel*, flyx_memory_info* out) {
   return 0;
 }
 int rewind(flyx_seq*, int32_t, int32_t) { return 1; }
-int prefill(flyx_plan*, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) {
+int prefill(flyx_plan* p, flyx_seq*, const int32_t*, int32_t, const flyx_gen_params*) {
   ++g.prefills;
+  g.prefill_plans.push_back(p);
+  g.events += 'P';
+  g_clock += 5;
+  if (g.prefills == g.prefill_fail_at) return -1;
   return g.prefill_rc;
 }
 int checkpoint(flyx_seq*, int32_t) { return 3; }  // the prompt's 3 tokens
 int restore(flyx_seq*, int32_t, int32_t) { return 3; }
 int launch(flyx_plan* p, flyx_seq*, const flyx_gen_params*) {
+  ++g.launches;
+  g.events += 'L';
   if (p == g.refused_launch) return g.launch_rc;
   g.flight.push_back(p);
   return 0;
@@ -90,6 +109,8 @@ int launch(flyx_plan* p, flyx_seq*, const flyx_gen_params*) {
 int read(flyx_seq*, flyx_round_result* r) {
   flyx_plan* p = g.flight.empty() ? nullptr : g.flight.front();
   if (!g.flight.empty()) g.flight.pop_front();
+  g.events += 'R';
+  g_clock += 1;
   if (++g.reads == g.fail_at) {
     if (p) g.failed.insert(p);
     return -1;
@@ -369,6 +390,214 @@ void scratch_never_takes_paged_slots() {
         "no seq_new_in: warm-up prefill falls back (512 + 64), run and freed");
 }
 
+// The bindings around the scratch sequence (spec::CalibrationBindings).  What each binding saw and was asked, and
+// what it answers: the plan a pass runs (`plan`, nullptr from call `refuse_prefill_at` on), the rounds' (false from
+// decode call `refuse_decode_at` on).  A published prefill takes 1000 ms of the fake clock.
+struct Hooks {
+  struct Pass {
+    flyx_seq_layout layout;
+    const flyx_seq_layout* where;
+    int at, rows;
+  };
+  std::vector<Pass> passes;
+  int decodes = 0;
+  int refuse_prefill_at = 0, refuse_decode_at = 0;  // 1-based, 0: never
+  flyx_plan* plan = reinterpret_cast<flyx_plan*>(uintptr_t(0x900));
+  flyx::spec::CalibrationBindings bindings() {
+    flyx::spec::CalibrationBindings b;
+    b.prefill = [this](const flyx_seq_layout& l, int at, int rows) -> flyx_plan* {
+      passes.push_back({l, &l, at, rows});
+      g.events += 'H';
+      g_clock += 1000;
+      return static_cast<int>(passes.size()) >= refuse_prefill_at && refuse_prefill_at ? nullptr : plan;
+    };
+    b.decode = [this] {
+      ++decodes;
+      g.events += 'D';
+      return !(refuse_decode_at && decodes >= refuse_decode_at);
+    };
+    return b;
+  }
+};
+
+void bindings_publish_around_the_scratch_sequence() {
+  flyx_backend_api api{};
+  api.seq_new = seq_new;
+  api.seq_new_in = seq_new_in_capture;
+  api.seq_free = seq_free;
+  api.rewind = rewind;
+  api.prefill = prefill;
+  api.checkpoint = checkpoint;
+  api.restore = restore;
+  api.launch = launch;
+  api.read = read;
+  api.last_error = last_error;
+  flyx_plan* const given_prefill = reinterpret_cast<flyx_plan*>(uintptr_t(0x800));
+  std::vector<flyx_plan*> rounds = {reinterpret_cast<flyx_plan*>(uintptr_t(0x100))};
+  const std::vector<std::string> labels = {"plain"};
+  const std::vector<int32_t> prompt64(64, 1), tiny{1, 2, 3};
+  std::vector<double> ms;
+  std::vector<bool> timed;
+  const int32_t dev_per[2] = {111, 222};
+  const flyx_seq_layout given{0, 1234, FLYX_KV_AUTO, 7, 3, FLYX_STRATA_AT_ZERO, 2, dev_per, 0, nullptr,
+                              FLYX_PAGED_KV_OWNER};
+  flyx::os::ScopedNowMsForTest clock(fake_now);
+  const auto all_run = [](flyx_plan* p) {
+    for (flyx_plan* q : g.prefill_plans)
+      if (q != p) return false;
+    return !g.prefill_plans.empty();
+  };
+  // No launch after a prefill pass before the rounds' binding: every L has a D since the last P.
+  const auto rounds_published_first = [] {
+    bool published = false;
+    for (char c : g.events) {
+      if (c == 'P') published = false;
+      if (c == 'D') published = true;
+      if (c == 'L' && !published) return false;
+    }
+    return true;
+  };
+
+  // 64 tokens in passes of 16 (the checkpoint at 3 tokens never the prompt's end: every start prefills again).
+  {
+    g = Fake{};
+    Hooks h;
+    const auto b = h.bindings();
+    double prefill_ms = -1;
+    const int rc = flyx::spec::time_rounds(&api, nullptr, given_prefill, 16, prompt64,
+                                           {{&rounds, &labels, "round", &ms, 1, &timed}}, 0, 0, 0, nullptr,
+                                           &prefill_ms, &given, nullptr, &b);
+    check(rc == 0 && timed == std::vector<bool>({true}), "bindings: the round timed");
+    check(g.events.rfind("HPHPHPHPRD", 0) == 0,
+          "bindings: a plan published before each of the 4 passes, the rounds' after the read (" + g.events + ")");
+    check(all_run(h.plan), "bindings: every pass ran the bound plan, never the prefill argument");
+    bool layout_ok = h.passes.size() == 3 * 4;  // two starts (the clocks' warm-up, the timed rep) and the timed prefill
+    for (size_t i = 0; layout_ok && i < h.passes.size(); ++i) {
+      const auto& p = h.passes[i];
+      layout_ok = p.layout.max_ctx == 64 + 512 && p.layout.paged_kv == FLYX_PAGED_KV_OFF &&
+                  p.layout.device_positions == 1234 && p.layout.method == FLYX_KV_AUTO && p.layout.method_arg == 7 &&
+                  p.layout.copy_host == 3 && p.layout.strata_from == FLYX_STRATA_AT_ZERO &&
+                  p.layout.device_positions_per_cache == dev_per && p.layout.max_ctx == g.seen.max_ctx &&
+                  p.at == static_cast<int>(i % 4) * 16 && p.rows == 16 && p.where == h.passes[0].where;
+    }
+    check(layout_ok, "bindings: each pass bound on seq_new_in's own OFF layout (max_ctx 576), at 0/16/32/48 x 16");
+    check(h.decodes == 2 && rounds_published_first(), "bindings: the rounds' published before every round, twice");
+    check(g.events.size() >= 9 && g.events.substr(g.events.size() - 9) == "HPHPHPHPR",
+          "bindings: the timed prefill last, no round and no switch back after it (" + g.events + ")");
+    check(prefill_ms == 4 * 5 + 1, "bindings: the timed prefill's 21 ms, the 3 later passes' publishing left out (" +
+                                       std::to_string(prefill_ms) + ")");
+  }
+  // Restored from the checkpoint (3 tokens, passes of 1): nothing published again; 2 groups' worth of starts.
+  {
+    g = Fake{};
+    Hooks h;
+    const auto b = h.bindings();
+    std::vector<flyx_plan*> two = {rounds[0], reinterpret_cast<flyx_plan*>(uintptr_t(0x200))};
+    const std::vector<std::string> two_labels = {"plain", "mtp 1"};
+    double prefill_ms = -1;
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 1, tiny,
+                                   {{&two, &two_labels, "round", &ms, 2, &timed}}, 0, 0, 0, nullptr, &prefill_ms,
+                                   nullptr, nullptr, &b) == 0 &&
+              timed == std::vector<bool>({true, true}),
+          "restore: both rounds timed");
+    check(h.passes.size() == 3 + 3 && h.decodes == 1 && rounds_published_first(),
+          "restore: the prompt's 3 passes once and the timed prefill's 3, the rounds' published once (" +
+              std::to_string(h.passes.size()) + ", " + std::to_string(h.decodes) + ")");
+    check(prefill_ms == 3 * 5 + 1, "restore: the timed prefill 16 ms with 2 publishings inside it");
+    g = Fake{};
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 1, tiny, {{&two, &two_labels, "round", &ms, 2, &timed}},
+                                   0, 0, 0, nullptr, &prefill_ms) == 0 &&
+              prefill_ms == 3 * 5 + 1 && all_run(given_prefill),
+          "no bindings: the same 16 ms, the prefill argument run, as before");
+    g = Fake{};
+    const flyx::spec::CalibrationBindings none;
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 1, tiny, {{&two, &two_labels, "round", &ms, 2, &timed}},
+                                   0, 0, 0, nullptr, &prefill_ms, nullptr, nullptr, &none) == 0 &&
+              prefill_ms == 3 * 5 + 1 && all_run(given_prefill),
+          "empty bindings: as none");
+    g = Fake{};
+    Hooks w;
+    const auto wb = w.bindings();
+    check(flyx::spec::warm_rounds(&api, nullptr, given_prefill, 1, two, tiny, 0, 0, nullptr, &prefill_ms, nullptr,
+                                   nullptr, &wb) == 0 &&
+              w.passes.size() == 3 + 3 && w.decodes == 1 && all_run(w.plan) && rounds_published_first() &&
+              prefill_ms == 3 * 5 + 1,
+          "warm-up rounds: bound the same, published once, publishing untimed");
+  }
+  // A prefill binding refusing the first pass: the timing fails, the backend never prefills nor launches.
+  {
+    g = Fake{};
+    Hooks h;
+    h.refuse_prefill_at = 1;
+    const auto b = h.bindings();
+    double prefill_ms = -1;
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 16, prompt64,
+                                   {{&rounds, &labels, "round", &ms, 1, &timed}}, 0, 0, 0, nullptr, &prefill_ms,
+                                   nullptr, nullptr, &b) == -1 &&
+              g.prefills == 0 && g.launches == 0 && timed == std::vector<bool>({false}) && prefill_ms == 0 &&
+              h.decodes == 0 && g.freed == 1,
+          "prefill refused: -1, no backend prefill, no round, the sequence freed");
+    g = Fake{};
+    Hooks w;
+    w.refuse_prefill_at = 2;  // the second pass
+    const auto wb = w.bindings();
+    check(flyx::spec::warm_rounds(&api, nullptr, given_prefill, 16, rounds, prompt64, 0, 0, nullptr, nullptr, nullptr,
+                                   nullptr, &wb) == -1 &&
+              g.prefills == 1 && g.launches == 0,
+          "warm-up rounds, the second pass refused: -1, that pass not run, no round");
+  }
+  // The rounds' binding refusing: no round launched, the timing fails.
+  {
+    g = Fake{};
+    Hooks h;
+    h.refuse_decode_at = 1;
+    const auto b = h.bindings();
+    double prefill_ms = -1;
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 16, prompt64,
+                                   {{&rounds, &labels, "round", &ms, 1, &timed}}, 0, 0, 0, nullptr, &prefill_ms,
+                                   nullptr, nullptr, &b) == -1 &&
+              g.prefills == 4 && g.launches == 0 && timed == std::vector<bool>({false}) && prefill_ms == 0,
+          "decode refused: -1, the prompt prefilled, no round launched, no timed prefill");
+    g = Fake{};
+    Hooks w;
+    w.refuse_decode_at = 1;
+    const auto wb = w.bindings();
+    check(flyx::spec::warm_rounds(&api, nullptr, given_prefill, 16, rounds, prompt64, 0, 0, nullptr, nullptr, nullptr,
+                                   nullptr, &wb) == -1 &&
+              g.launches == 0,
+          "warm-up rounds, decode refused: -1, no round");
+  }
+  // The timed prefill's binding refusing (after the rounds): the timing fails, that pass not run; the backend's own
+  // failure there leaves the timing best-effort (0, prefill_ms 0), as before.
+  {
+    g = Fake{};
+    Hooks h;
+    h.refuse_prefill_at = 3 + 1;  // the timed prefill's first pass (the prompt's 3 once, then restored)
+    const auto b = h.bindings();
+    double prefill_ms = -1;
+    flyx::spec::ScratchTimes times;
+    times.state_ms = 7;
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 1, tiny, {{&rounds, &labels, "round", &ms, 1, &timed}},
+                                   0, 0, 0, nullptr, &prefill_ms, nullptr, &times, &b) == -1 &&
+              timed == std::vector<bool>({true}) && prefill_ms == 0 && g.prefills == 3 && times.state_ms == 0,
+          "timed prefill refused: -1, the round's timing kept, the pass not run, no state timing");
+    g = Fake{};
+    Hooks w;
+    w.refuse_prefill_at = 3 + 2;  // its second pass
+    const auto wb = w.bindings();
+    check(flyx::spec::warm_rounds(&api, nullptr, given_prefill, 1, rounds, tiny, 0, 0, nullptr, &prefill_ms, nullptr,
+                                   nullptr, &wb) == -1 &&
+              prefill_ms == 0 && g.prefills == 3 + 1,
+          "warm-up rounds, the timed prefill's second pass refused: -1");
+    g = Fake{};
+    g.prefill_fail_at = 3 + 1;  // the backend's own, no bindings
+    check(flyx::spec::time_rounds(&api, nullptr, given_prefill, 1, tiny, {{&rounds, &labels, "round", &ms, 1, &timed}},
+                                   0, 0, 0, nullptr, &prefill_ms) == 0 &&
+              prefill_ms == 0 && timed == std::vector<bool>({true}),
+          "no bindings, the backend failing the timed prefill: 0 and prefill_ms 0, as before");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -389,5 +618,6 @@ int main() {
   flyx::test::print_passes = false;
   timed_rounds_had_no_failed_read();
   scratch_never_takes_paged_slots();
+  bindings_publish_around_the_scratch_sequence();
   return flyx::test::finish("calibrate_test");
 }

@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,20 @@ struct TimedGroup {
   std::vector<bool>* timed = nullptr;
 };
 
+// What a caller publishes on the scratch sequence's device before it runs (every entry may be empty: none, as with no
+// bindings at all).  prefill: before each prompt pass (start()'s and the timed prefill's), called with the very layout
+// the scratch sequence was built with (seq_new_in's: FLYX_PAGED_KV_OFF, max_ctx the prompt's and the room's), the
+// pass's first position and its rows; returns the plan that pass runs (in place of the `prefill` argument), nullptr
+// where it could not publish one: the pass and the backend call are skipped and the timing fails (-1; the binding
+// keeps its own account of why).  decode: after the prompt's prefill and its read, before any round runs on it; false
+// refuses the rounds the same way.  A start restored from the prompt's checkpoint publishes nothing again (what the
+// last start published stays), and the timed prefill at the end runs no round after it (nothing switched back to
+// decode).  Publishing is never timed: the timed prefill's milliseconds leave the bindings' calls out.
+struct CalibrationBindings {
+  std::function<flyx_plan*(const flyx_seq_layout&, int at, int rows)> prefill;
+  std::function<bool()> decode;
+};
+
 // Milliseconds per round for each group of rounds (named by `labels`, e.g. "mtp 3") on one shared scratch sequence
 // at the end of `prompt` (prefilled once in passes of `chunk` tokens, checkpointed, and restored between rounds):
 // three rounds of each timed after an untimed one (graphs captured, modules loaded), the group's `repeats` times, with
@@ -43,12 +58,15 @@ struct TimedGroup {
 // slots (FLYX_PAGED_KV_OFF, whatever layout asks), and where a build is refused for memory the reserve it lacks is
 // quoted from that same layout.  No layout: seq_new's layout with OFF; no seq_new_in: seq_new, as before.
 // times (where given): what the scratch sequence times at the end for the request plans (ScratchTimes).
+// bindings (where given): CalibrationBindings.  A binding's failure is the timing's failure (-1, as a failed call
+// with no status), in the timed prefill at the end too (where the backend's own failure there leaves only prefill_ms
+// 0); without bindings everything is as before.
 struct ScratchTimes;
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<int32_t>& prompt, const std::vector<TimedGroup>& groups, int verbose,
                 size_t plain = SIZE_MAX, uint64_t keep_free = 0, uint64_t* short_by = nullptr,
                 double* prefill_ms = nullptr, const flyx_seq_layout* layout = nullptr,
-                ScratchTimes* times = nullptr);
+                ScratchTimes* times = nullptr, const CalibrationBindings* bindings = nullptr);
 
 // Whether costs of the same rounds timed at two contexts (`at_short`, `at_long`: ms a round, one each) are what a
 // device takes, not what another program's work on the machine made them: plain decoding's round (`plain`: one row,
@@ -72,11 +90,12 @@ std::string warm_prefill(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan
 // otherwise wait in a request's first rounds.  Returns 0, or the backend's status where the scratch sequence, the
 // prompt's prefill or round `plain` (plain decoding's) failed (-1 where the failing call gave no status); another
 // round's failure, 0.  keep_free and short_by as time_rounds'.  Its sequence is a temporary as time_rounds'
-// (layout, where given, as there).
+// (layout, where given, as there).  bindings (where given): as time_rounds' (a binding's failure: -1).
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain = SIZE_MAX,
                 uint64_t keep_free = 0, uint64_t* short_by = nullptr, double* prefill_ms = nullptr,
-                ScratchTimes* times = nullptr, const flyx_seq_layout* layout = nullptr);
+                ScratchTimes* times = nullptr, const flyx_seq_layout* layout = nullptr,
+                const CalibrationBindings* bindings = nullptr);
 
 // What the scratch sequence times at the end for the request plans (Engine::setup_request_plans); 0: not timed.
 struct ScratchTimes {
