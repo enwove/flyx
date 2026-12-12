@@ -59,8 +59,9 @@ constexpr bool moe_dp4a_kernel_active(int cc) {
       constexpr int di = tables::ggml_type_index(F::kDtype);
       if constexpr (di < 0) return false;
       else {
-        const auto& reach = FUSE_ACT ? tables::kReachMoeDp4a : tables::kReachMoeDownDp4a;
-        return (reach[tables::arch_bucket(cc)][DIRECT_R1 ? 0 : 1][di] & (1u << CFG)) != 0;
+        const int b = tables::arch_bucket(cc), band = DIRECT_R1 ? 0 : 1;
+        const unsigned mask = FUSE_ACT ? tables::kReachMoeDp4a[b][band][di] : tables::kReachMoeDownDp4a[b][band][di];
+        return (mask & (1u << CFG)) != 0;
       }
     }
 #endif
