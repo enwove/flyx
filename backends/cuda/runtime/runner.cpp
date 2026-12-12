@@ -4035,18 +4035,23 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
           copy(b.ckp_vs[c], size_t(keep.rows()) * scales);
         }
       } else {
+        // Planes that are the visit's objects (kv_routed) are written where they live now, by object and offset: a
+        // slot's data from the object's start, its scales from paged_*_scale_off, as a restore's (copy_ring_window).
         const RingRuns runs = window_ring_runs(keep.lo, keep.n, b.ring, b.sink);
-        auto load = [&](void* dev, size_t unit) {
+        auto load = [&](void* dev, size_t unit, int tid, size_t plane) {
           auto* at = static_cast<uint8_t*>(dev);
-          if (keep.sink_n > 0) copy(at, size_t(keep.sink_n) * unit);
-          for (int j = 0; j < 2; ++j)
-            if (runs.n[j] > 0) copy(at + size_t(runs.slot[j]) * unit, size_t(runs.n[j]) * unit);
+          auto slots_at = [&](int slot, int n) {
+            const size_t off = size_t(slot) * unit;
+            if (n > 0) copy(at + off, size_t(n) * unit, routed ? PagedSpan{tid, plane + off} : PagedSpan{});
+          };
+          slots_at(0, keep.sink_n);
+          for (int j = 0; j < 2; ++j) slots_at(runs.slot[j], runs.n[j]);
         };
-        load(b.k, row);
-        load(b.v, row);
+        load(b.k, row, b.paged_k_id, 0);
+        load(b.v, row, b.paged_v_id, 0);
         if (k.fp8) {
-          load(b.ks, scales);
-          load(b.vs, scales);
+          load(b.ks, scales, b.paged_k_id, b.paged_k_scale_off);
+          load(b.vs, scales, b.paged_v_id, b.paged_v_scale_off);
         }
       }
     } else {
