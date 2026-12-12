@@ -2389,8 +2389,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       !plan::use_new_planner() && !legacy_expert_override &&
       flyx_backend_has_resource_plan(api_) && flyx_backend_has_exact_load(api_) &&
       model_ && model_->model_tree() != nullptr;
-  // Only this route sizes its manifests from the primary session's K/V geometry and requires a tree's manifests
-  // (refresh_load_kv_geometry): the legacy loader and FLYX_USE_NEW_PLANNER keep what they published before.
+  // Only this route requires the primary session's K/V geometry and a tree's manifests (refresh_load_kv_geometry):
+  // the legacy loader and FLYX_USE_NEW_PLANNER size theirs from it only where the backend binds the paged K/V slots
+  // in a session's own layout, and keep what they published before elsewhere.
   unified_manifest_load_ = use_unified_manifest_load;
   load_kv_geometry_.clear();
   if (plan::use_new_planner() || use_unified_manifest_load) {
@@ -14488,8 +14489,13 @@ bool apply_layer_residency_to_walk(const interfaces::ResourceManifest& manifest,
 }  // namespace
 
 bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err) {
-  if (!unified_manifest_load_) {
-    load_kv_geometry_.clear();  // another route's manifests keep the static sizing
+  // The unified manifest load requires the geometry.  Another route takes it where the backend binds the paged K/V
+  // slots in a session's own layout (a paged home: the slots' owner never reads the static sizing's ring or
+  // capacity), and keeps the static sizing where it gives none or every cache is in a session's own memory (the CPU
+  // reference backend's, whose geometry has no round's headroom).
+  const bool required = unified_manifest_load_;
+  if (!required && !seq_kv_geometry_available(api_)) {
+    load_kv_geometry_.clear();
     return true;
   }
   // The layout the load opens its sessions with: the caller's, else the one last asked (a later call of the same
@@ -14500,6 +14506,12 @@ bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string
   if (!opened && load_kv_geometry_.layout(&last)) opened = &last.view();
   if (!opened) opened = &budget_.layout;
   flyx_seq_layout owner = *opened;
+  // Ahead of the layout (the legacy loader reserves its VAs before its fit settles one): seq_new's at the asked
+  // context.  Its kv_cap, rows_cap and wide_rows are any layout's at that context, so the load's quotes meanwhile
+  // (LIVE, bound to the reserved slots) need no more than it reserved: a round of several sequences (batch_rows) widens
+  // the cache past the static sizing's round.  The settled layout is asked again where the load publishes.
+  if (!required && owner.max_ctx <= 0 && opt_.max_ctx > 0)
+    owner = flyx_seq_layout{opt_.max_ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
   owner.paged_kv = FLYX_PAGED_KV_OWNER;
   std::string why;
   if (owner.max_ctx <= 0) {
@@ -14507,14 +14519,23 @@ bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string
   } else {
     bool asked = false;
     if (load_kv_geometry_.refresh(api_, bm_, owner, &why, &asked)) {
+      const auto g = load_kv_geometry_.get();
+      if (!required && std::find(g->cache_home.begin(), g->cache_home.end(), interfaces::KvHome::paged) ==
+                           g->cache_home.end()) {
+        load_kv_geometry_.clear();
+        return true;
+      }
       if (asked && opt_.verbose) {
-        const auto g = load_kv_geometry_.get();
         log::info("flyx: session K/V geometry (owner of the paged slots) at %d tokens: kv_cap %lld, rows_cap %d, "
                   "wide_rows %d, %zu caches",
                   owner.max_ctx, (long long)g->kv_cap, g->rows_cap, g->wide_rows, g->cache_home.size());
       }
       return true;
     }
+  }
+  if (!required) {  // as where the backend gives none: the static sizing
+    load_kv_geometry_.clear();
+    return true;
   }
   if (err) *err = "session K/V geometry: " + why;
   return false;
@@ -14704,7 +14725,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
 
   // The primary session's K/V geometry on the layout the load settled (budget_.layout, the sessions' own), asked
   // again where it changed since phase 3: every manifest published below, and every request the planners later build
-  // without a geometry of their own (build_adjusted_manifest), is sized from it.  Unified manifest load only.
+  // without a geometry of their own (build_adjusted_manifest), is sized from it where the load takes one
+  // (kv_geometry_bound).
   if (std::string why; !refresh_load_kv_geometry(&budget_.layout, &why)) {
     resource_plan_error_ = why;
     log::warn("flyx: load resource manifest refused: %s", resource_plan_error_.c_str());
@@ -15377,12 +15399,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // their caches on an empty geometry the first real owner request could never hit. This tree-less binding (valid()
   // false: every other request field still comes from the work batch, as with a null bound model) keys them on that
   // snapshot, so the owner session hits them (equal content under a new pointer interns to the same key; OFF and
-  // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
+  // short sessions key apart by content). Only a load that took its geometry (kv_geometry_bound) passes it, and the
   // snapshot is reused as-is: no further backend ask.
   interfaces::BoundModelTree load_bound_model;
   load_bound_model.session.kv_geometry = kv_geometry;
-  const interfaces::BoundModelTree* const load_bound_model_ptr =
-      (unified_manifest_load_ && kv_geometry) ? &load_bound_model : nullptr;
+  const interfaces::BoundModelTree* const load_bound_model_ptr = kv_geometry ? &load_bound_model : nullptr;
   if (hardware_speeds_.valid()) {
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext lctx = make_unified_loop_context();

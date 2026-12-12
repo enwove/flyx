@@ -473,8 +473,9 @@ class Generation {
 // line, tests).  0, or -1 with *err.
 int generate(Session& s, const GenerateRequest& req, const TextSink& sink, GenerateResult* result, std::string* err);
 
-// The unified loop's SessionBinding for `s` from pos_begin: the K/V geometry its sequence was made with (on the unified
-// manifest load alone, else none: the static sizing) and the capacity that geometry was sized for.  What a Generation
+// The unified loop's SessionBinding for `s` from pos_begin: the K/V geometry its sequence was made with (where the
+// load's manifests are sized from one, Engine::kv_geometry_bound; else none: the static sizing) and the capacity that
+// geometry was sized for.  What a Generation
 // binds its loop to, so a session's manifests are sized in this one place whoever asks.
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin);
 

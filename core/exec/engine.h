@@ -588,10 +588,10 @@ class Engine {
                                  const flyx_seq_layout* layout = nullptr);
   bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true);
   // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
-  // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
-  // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and
-  // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
-  // published from a manifest without it.
+  // asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as load_kv_geometry_, asked again only
+  // when the layout or the backend model changed.  The unified manifest load requires it: false, *err says why, and
+  // nothing may be reserved or published from a manifest without it.  Any other load keeps it where it pages a cache
+  // (kv_geometry_bound) and otherwise keeps no snapshot (its manifests keep the static sizing).
   bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
   // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
@@ -613,9 +613,13 @@ class Engine {
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
   // The load took the unified manifest route (unified_manifest_load_): its manifests are sized from the primary
-  // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
-  // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
+  // session's K/V geometry, which it requires.
   bool unified_manifest_load() const { return unified_manifest_load_; }
+  // The load's manifests are sized from the primary session's K/V geometry (refresh_load_kv_geometry): the unified
+  // manifest load's, and another route's where the backend binds the paged K/V slots in a session's own layout.  Its
+  // sessions are quoted for their own geometry and their requests carry it (unified_session_binding).  Any other
+  // load keeps the static sizing, even where the unified loop runs on it (the CPU reference backend's among them).
+  bool kv_geometry_bound() const { return unified_manifest_load_ || load_kv_geometry_.get() != nullptr; }
   exec::LoopContext make_unified_loop_context();
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
@@ -1803,8 +1807,8 @@ class Engine {
   bool unified_manifest_ready_ = false;
   // The load takes the unified manifest route (load_impl's use_unified_manifest_load): its manifests are sized from
   // the primary session's K/V geometry, and a tree's prefill and decode manifests are required.  Every other load
-  // (legacy flags, a backend without the exact load, FLYX_USE_NEW_PLANNER) keeps the static sizing and publishes
-  // nothing where the model states nothing, as before.
+  // (legacy flags, a backend without the exact load, FLYX_USE_NEW_PLANNER) takes the geometry only where the backend
+  // pages a cache (kv_geometry_bound), and publishes nothing where the model states nothing, as before.
   bool unified_manifest_load_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (invalidate_new_planner_wall_quotes).
