@@ -291,6 +291,12 @@ void bench_moe_projection(int dtype, bool down) {
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   KernelOptions options = g_bench_opts;
   const Launch launch{st, nullptr, &options};
+  // A case's dp4a configuration: -1, the tuning table's rules, whole-expert tasks where it names them; a named one
+  // is the dp4a tile's, which a whole-expert task does not read, so its case runs the tile.
+  auto set_dp4a = [&](int cfg) {
+    options.moe_dp4a = cfg;
+    options.moe_expert_tasks = cfg >= 0 ? 0 : g_bench_opts.moe_expert_tasks;
+  };
   for (int rows : {1, 2, 4, 6, 8, 16, 24, 32, 40, 48}) {
     const int distinct = make_moe_routes(indices, rows, E, top);
     const size_t bytes = distinct * expert_bytes;
@@ -299,7 +305,7 @@ void bench_moe_projection(int dtype, bool down) {
     // fused layer's).
     auto run_wide = [&](int rounds_kind, int dp4a_cfg, bool fused, const char* label) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
-      options.moe_dp4a = dp4a_cfg;
+      set_dp4a(dp4a_cfg);
       Launch on = launch;
       on.round_rows = true;
       const float* in = nvfp4 ? act_f32 : x;
@@ -348,7 +354,7 @@ void bench_moe_projection(int dtype, bool down) {
     }
     auto run_case = [&](int rounds_kind, int dp4a_cfg, const char* label) {
       if (nvfp4) options.moe_nvfp4_rounds = rounds_kind;
-      options.moe_dp4a = dp4a_cfg;
+      set_dp4a(dp4a_cfg);
       const bool q8 = nvfp4 && rounds_kind == kNvfp4RoundsQ8;
       // q8 gate|up reads rows the norm staged (as rounds do); its down stages the activation itself.
       if (q8 && !down) moe_stage_q8(act_f32, K, K, rows, sc, false, st);
@@ -410,6 +416,8 @@ void bench_moe() {
               "Rows past 16 are a wide round's (the rounds' kernels), every call staging its rows: `wide` gate|up "
               "and its SiTU apart as the generic layer runs them, `fused` the fused gate|up in float32 as the fused "
               "layer does, `mma` NVFP4 on bf16 inputs.\n"
+              "A variant that names a dp4a configuration (`original`, `CxU`) runs the dp4a tile; the others run what "
+              "the GPU's tuning table gives, whole-expert tasks where it names them.\n"
               "Q4_K down uses K=1280, the next whole 256-value block above 1152. NVFP4 down uses K=1152.\n"
               "op      format      N    K rows experts  distinct_MB variant        us/call  eff_GB/s\n", driver);
   blocks_init();

@@ -1018,6 +1018,7 @@ Costs time_moe(const std::vector<MoeMat>& mats) {
   cudaStream_t st;
   CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
   KernelOptions options = g_bench_opts;
+  options.moe_expert_tasks = 0;  // the candidates are the dp4a tile's configurations: a whole-expert task reads none
   const Launch L{st, nullptr, &options};
   for (size_t m = 0; m < mats.size(); ++m) {
     const MoeMat& a = mats[m];
