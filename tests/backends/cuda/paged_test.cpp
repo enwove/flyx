@@ -2,6 +2,7 @@
 // Unit and GPU tests for the paged VMM infrastructure (PagePool, ObjectTable, StepExecutor, PagedRuntime)
 // including all review regression cases (F-01..F-15) and walk-vs-executor stats parity.
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
@@ -2228,6 +2229,53 @@ void test_pageable_guards_and_variable_size_ring() {
 // (3) Step-down of resident experts from VRAM to host_read performs a re-tier move (pageable -> pinned),
 //     timed & counted against pinned_weight_bytes, and binds GPU-accessible pointers for decode.
 // (4) Re-tier beyond m->opt.pinned_host_mb refuses with needed/room/shortfall and leaves old slab untouched.
+// Every mapped MoE layer of an opened model against its description alone (paged_expert_layer, what a packer reads
+// before any open): the planes expert_mat mapped, and describe_paged_group's groups of every size up to the layer's (a
+// layer's partial last group among them), field by field.  The templates' pointers are the opened layer's own.
+void expect_described_groups(const flyx_model_desc& d, flyx_bmodel* m) {
+  EXPECT(m->offload && m->offload->maps_experts());
+  if (!m->offload) return;
+  const ExpertAddressSpace& space = m->offload->mapped_experts();
+  int layers = 0;
+  for (int b = 0; b < d.n_blocks; ++b) {
+    if (d.blocks[b].kind != FLYX_BLOCK_MOE) continue;
+    const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(b)]);
+    if (!moe || !moe->mapped) continue;
+    ++layers;
+    const MappedExpertPair& pair = *moe->mapped;
+    const PagedExpertLayer layer = paged_expert_layer(d.weights, d.n_weights, d.blocks[b].moe, m->opt.packed_blocks);
+    auto planes = [](const MappedExpertPair::Projection& p, const PagedExpertProjection& want) {
+      return p.payload == want.shape.payload && p.scales == want.shape.scales &&
+             (p.e8 != 0 || p.mat.blk.e8 != nullptr) == want.shape.e8 && (p.mat.rs != nullptr) == want.shape.rs &&
+             bool(p.mat.w || p.mat.q || p.mat.blk.data) == want.shape.data &&
+             bool(p.mat.s || p.mat.blk.scales) == want.shape.scale_plane && p.mat.n_experts == want.experts &&
+             p.mat.N == want.rows && (!p.mat.blk.data || p.mat.blk.dtype == want.dtype);
+    };
+    EXPECT(layer.separate == pair.separate && layer.biased == pair.biased);
+    EXPECT(planes(pair.gate, layer.gate_up) && planes(pair.down, layer.down));
+    if (pair.separate) EXPECT(planes(pair.up, layer.up));
+    auto group_of = [](const ExpertMat& t, const PagedExpertProjection& want, int G) {
+      return t.n_experts == G && t.N == want.rows && (!t.blk.data || t.blk.rows == G * want.rows);
+    };
+    for (int G = 1; G <= layer.gate_up.experts; ++G) {
+      const ExpertAddressSpace::PagedGroupLayout lo = space.describe_paged_group(pair, G);
+      const PagedGroupGeometry g = layer.group(G);
+      const PagedGroupOffsets& o = g.offsets;
+      EXPECT(lo.separate == g.separate && lo.biased == layer.biased);
+      EXPECT(lo.gu_data_stride == g.gu.data && lo.gu_scales_stride == g.gu.scales && lo.up_data_stride == g.up.data &&
+             lo.up_scales_stride == g.up.scales && lo.dn_data_stride == g.dn.data &&
+             lo.dn_scales_stride == g.dn.scales);
+      EXPECT(lo.gu_data_off == o.gu_data && lo.gu_scales_off == o.gu_scales && lo.gu_rs_off == o.gu_rs &&
+             lo.up_data_off == o.up_data && lo.up_scales_off == o.up_scales && lo.up_rs_off == o.up_rs &&
+             lo.dn_data_off == o.dn_data && lo.dn_scales_off == o.dn_scales && lo.dn_rs_off == o.dn_rs &&
+             lo.has_rs == o.has_rs && lo.group_bytes == o.bytes);
+      EXPECT(group_of(lo.gu_template, layer.gate_up, G) && group_of(lo.dn_template, layer.down, G) &&
+             (!g.separate || group_of(lo.up_template, layer.up, G)));
+    }
+  }
+  EXPECT(layers > 0);
+}
+
 void test_real_model_weight_tier_enforcement_and_retier() {
   constexpr int H = 2048, I = 2048, E = 4, V = 16;
   const size_t gu_row = size_t(H) / 64 * 36;
@@ -2330,6 +2378,7 @@ void test_real_model_weight_tier_enforcement_and_retier() {
     return man.add_object(o);
   }();
   EXPECT(moe.mapped != nullptr && m->offload && m->offload->maps_experts());
+  expect_described_groups(d, m);  // NVFP4 gate|up and down, a float32 scale an expert
   const size_t exp_slab = m->offload->mapped_experts().describe_paged_group(*moe.mapped, E).group_bytes;
   const int exp_oid = [&]() {
     ResourceObject o;
@@ -2557,6 +2606,7 @@ void test_real_model_separate_gate_up_expert_groups() {
   auto& space = m->offload->mapped_experts();
   using Layout = ExpertAddressSpace::PagedGroupLayout;
   const Layout lo = space.describe_paged_group(*moe.mapped, G);
+  expect_described_groups(d, m);  // IQ4_XS gate and up run apart, Q4_K down
 
   // The group's planes: gate's, up's, down's in that order, each 16-byte aligned, disjoint, inside a 256-byte object,
   // at paged_group_offsets' offsets of the mapped strides (a gate|up layout of the same strides moves nothing).

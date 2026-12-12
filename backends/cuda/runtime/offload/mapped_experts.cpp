@@ -3753,36 +3753,27 @@ std::vector<double> ExpertAddressSpace::layer_prior_scores(const MappedExpertPai
 
 ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(const MappedExpertPair& pair,
                                                                               int group_experts) const {
-  if (group_experts <= 0) throw std::invalid_argument("paged expert_group: invalid group_experts");
-  const int E = pair.gate.mat.n_experts;
-  if (E <= 0) throw std::logic_error("paged expert_group: a mapped layer without experts");
-  const size_t n_exp = size_t(E);
-  if (pair.separate) {
-    // A separately stored up takes planes of its own in every group (paged_group_offsets), read by GEMMs of its own:
-    // refuse what those planes cannot carry rather than pack a group that reads wrong.
-    const ExpertMat& gate = pair.gate.mat;
-    const ExpertMat& up = pair.up.mat;
-    const ExpertMat& down = pair.down.mat;
-    auto whole = [n_exp](const MappedExpertPair::Projection& p) {
-      const ExpertMat& m = p.mat;
-      const bool data = m.w || m.q || m.blk.data, scales = m.s || m.blk.scales;
-      return data && p.payload && p.payload % n_exp == 0 && (!scales || (p.scales && p.scales % n_exp == 0));
-    };
-    const char* why = nullptr;
-    if (up_weight(pair.weights) < 0) why = "an up whose weight the layer does not map";
-    else if (up.n_experts != E || down.n_experts != E) why = "projections of different expert counts";
-    else if (up.N != gate.N) why = "a gate and an up of different widths";
-    else if (!whole(pair.gate) || !whole(pair.up) || !whole(pair.down))
-      why = "a projection whose planes are not all mapped";
-    else if (pair.gate.e8 || pair.up.e8 || pair.down.e8 || gate.blk.e8 || up.blk.e8 || down.blk.e8)
-      why = "E8M0 exponent planes (MXFP8 inputs)";
-    else if ((gate.rs != nullptr) != (up.rs != nullptr) || (gate.rs != nullptr) != (down.rs != nullptr))
-      why = "per-expert scales on some of its projections alone";
-    else if (pair.biased) why = "expert biases";
-    if (why)
-      throw std::runtime_error(std::string("paged expert_group: a separately stored gate and up with ") + why +
-                               " is not supported");
-  }
+  // The strides, offsets and refusals are paged_group_geometry's, which the load computes from the model description
+  // before any open (paged_expert_layout.h): here from the opened matrices and their mapped planes.
+  auto shape = [](const MappedExpertPair::Projection& p) {
+    const ExpertMat& m = p.mat;
+    PagedProjectionShape s;
+    s.experts = m.n_experts;
+    s.rows = m.N;
+    s.payload = p.payload;
+    s.scales = p.scales;
+    s.data = m.w || m.q || m.blk.data;
+    s.scale_plane = m.s || m.blk.scales;
+    s.e8 = p.e8 || m.blk.e8;
+    s.rs = m.rs != nullptr;
+    return s;
+  };
+  const PagedProjectionShape gu = shape(pair.gate), dn = shape(pair.down);
+  PagedProjectionShape up;
+  const bool up_mapped = pair.separate && up_weight(pair.weights) >= 0;
+  if (up_mapped) up = shape(pair.up);
+  const PagedGroupGeometry g =
+      paged_group_geometry(group_experts, gu, pair.separate, up_mapped ? &up : nullptr, dn, pair.biased);
   auto group_template = [group_experts](const ExpertMat& mat) {
     ExpertMat t = mat;
     t.n_experts = group_experts;
@@ -3792,24 +3783,20 @@ ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(co
   PagedGroupLayout lo;
   lo.gu_template = group_template(pair.gate.mat);
   lo.dn_template = group_template(pair.down.mat);
-  lo.gu_data_stride = pair.gate.payload / n_exp;
-  lo.gu_scales_stride = pair.gate.scales / n_exp;
-  lo.dn_data_stride = pair.down.payload / n_exp;
-  lo.dn_scales_stride = pair.down.scales / n_exp;
+  lo.gu_data_stride = g.gu.data;
+  lo.gu_scales_stride = g.gu.scales;
+  lo.dn_data_stride = g.dn.data;
+  lo.dn_scales_stride = g.dn.scales;
   lo.biased = pair.biased;
   lo.gather_r1 = pair.gather_for(1);
   lo.gather_multi = pair.gather_for(2);
-  PagedProjectionBytes up_bytes;
-  if (pair.separate) {
+  if (g.separate) {
     lo.separate = true;
     lo.up_template = group_template(pair.up.mat);
-    lo.up_data_stride = pair.up.payload / n_exp;
-    lo.up_scales_stride = pair.up.scales / n_exp;
-    up_bytes = {lo.up_data_stride, lo.up_scales_stride, pair.up.mat.rs != nullptr};
+    lo.up_data_stride = g.up.data;
+    lo.up_scales_stride = g.up.scales;
   }
-  const PagedGroupOffsets o = paged_group_offsets(
-      group_experts, {lo.gu_data_stride, lo.gu_scales_stride, pair.gate.mat.rs != nullptr},
-      pair.separate ? &up_bytes : nullptr, {lo.dn_data_stride, lo.dn_scales_stride, pair.down.mat.rs != nullptr});
+  const PagedGroupOffsets& o = g.offsets;
   lo.gu_data_off = o.gu_data;
   lo.gu_scales_off = o.gu_scales;
   lo.gu_rs_off = o.gu_rs;
