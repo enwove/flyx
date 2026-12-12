@@ -5643,11 +5643,14 @@ int main(int argc, char** argv) {
                                       {.speculative = true, .drafter = "dspark", .drafter_files = {mix_draft.string()},
                                        .backend_opts = opts, .activations = ac.activations});
                 if (!ac.extra.empty() || !ac.activations.empty()) {
+                  // Both facts read before the message names them (a call's arguments are evaluated in no set order).
                   flyx_plan_facts fp{}, fd{};
-                  check(mp->api()->plan_facts && mp->api()->plan_facts(mp->bmodel(), &fp) == 0 &&
-                            md->api()->plan_facts(md->bmodel(), &fd) == 0 && fp.path == fd.path,
+                  const bool facts = mp->api()->plan_facts && mp->api()->plan_facts(mp->bmodel(), &fp) == 0 &&
+                                     md->api()->plan_facts(md->bmodel(), &fd) == 0;
+                  check(facts && fp.path == fd.path,
                         "R2-B1 mappable NVFP4+Q8_0: auto keeps plain and DSpark on same path (" + ac.label +
-                            ", plain=" + std::to_string(fp.path) + " draft=" + std::to_string(fd.path) + ")");
+                            ", plain=" + std::to_string(fp.path) + " draft=" + std::to_string(fd.path) +
+                            (facts ? "" : ", plan_facts failed") + ")");
                 }
                 check(first_logits(*mp) == first_logits(*md),
                       "R2-B1 mappable NVFP4+Q8_0: DSpark logits match plain (" + ac.label + ")");

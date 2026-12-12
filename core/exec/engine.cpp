@@ -2618,6 +2618,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
            interfaces::backend_opt_get(clean_backend_opts, "expert_hybrid").empty();
   }();
   bool cold_path_mapped = false;  // the load gave auto's CPU path up for the GPU's bits, beside the named drafter
+  // Plain decoding's cold-expert path ("mapped", "hybrid" or "cpu"), pinned beside a drafter at a split the caller
+  // fixed where auto at the drafter's verify rows resolves another (the attempt loop's Gate 4 check); empty: none.
+  std::string plain_cold_path_pin;
   tiers.pageable_host = backend_name_ == "cpu_ref" || device_.mem_total == 0;
   const os::HostMemory init_host = os::host_memory();
   pre_load_ram_available_ = init_host.available;
@@ -5055,6 +5058,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     std::string o = base_backend_opts;
     if (target_switch >= 0) o += std::string(o.empty() ? "" : ",") + "strata_from=" + std::to_string(target_switch);
     if (cold_path_mapped) o += std::string(o.empty() ? "" : ",") + "expert_path=exact";
+    else if (!plain_cold_path_pin.empty())
+      o += std::string(o.empty() ? "" : ",") + "expert_path=" + plain_cold_path_pin;
     return o;
   };
   // Another drafter of the file's list: the fit's state back at its start (the caller's caps, no probe, no retry, the
@@ -5080,6 +5085,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     context_trades = 0;
     if (drafter_changed) {
       cold_path_mapped = mapped_by_estimate = false;
+      plain_cold_path_pin.clear();  // another drafter's verify rows resolve auto anew
       cost_key_own = own_cost_key();
       cost_placed = false;
       cost_check.reset();
@@ -5172,6 +5178,42 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       uint64_t free = 0, total = 0;
       query_vram(&free, &total);
       if (query_estimate(free, total, &est)) {
+        // Gate 4 beside a drafter at a split the caller fixed (--gpu-experts: no fit compares this load's arithmetic
+        // with plain decoding's).  expert_path=auto prices the cold-expert path at the round shape the load runs (ABI
+        // 76 round_rows: 1 for plain decoding, the drafter's verify rows here) and from rates measured at that shape,
+        // so at the same split the drafted load can resolve another path than plain decoding's (mapped at 1-row
+        // rounds, the CPU path or the hybrid at wider ones), whose arithmetic gives other tokens.  The drafted load
+        // takes plain decoding's path, as plain decoding's own estimate resolves it at this split; another drafter
+        // resolves anew.
+        if (const std::string asked_path = interfaces::backend_opt_get(clean_backend_opts, "expert_path");
+            cold_path_auto && !cold_path_mapped && (asked_path.empty() || asked_path == "auto") && !fit_experts &&
+            !plain_probe_experts && probe == Probe::none && model_->drafters() > 0 && est.cold_path > 0) {
+          static constexpr const char* kPathNames[] = {"", "mapped", "hybrid", "cpu"};
+          std::string open_why;
+          int plain_path = 0;
+          if (auto plain = open_plain_model(&open_why)) {
+            const flyx_open_options plain_oo = estimate_options(*plain);
+            flyx_load_estimate plain_est{};
+            if (api_->estimate_load(&plain->desc(), &plain_oo, free, total, &plain_est) == 0)
+              plain_path = plain_est.cold_path;
+          }
+          if (plain_path >= 1 && plain_path <= 3 && plain_path != est.cold_path) {
+            const char* drafted_name = est.cold_path >= 1 && est.cold_path <= 3 ? kPathNames[est.cold_path] : "?";
+            plain_cold_path_pin = kPathNames[plain_path];
+            clean_backend_opts +=
+                std::string(clean_backend_opts.empty() ? "" : ",") + "expert_path=" + plain_cold_path_pin;
+            upsert_adj("expert_path", "auto", plain_cold_path_pin,
+                       "Cold experts on plain decoding's path at this split (expert_path=" + plain_cold_path_pin +
+                           ") beside --drafter " + opt_.drafter + ": auto at the drafter's " +
+                           std::to_string(oo.round_rows) + "-row rounds resolved " + drafted_name +
+                           ", whose tokens differ from plain decoding's");
+            log::info("flyx: expert_path=%s beside --drafter %s, plain decoding's path at %d resident experts per "
+                      "layer (auto at the drafter's %d-row rounds resolved %s)",
+                      plain_cold_path_pin.c_str(), opt_.drafter.c_str(), resident_experts, oo.round_rows, drafted_name);
+            fit_before_open();
+            continue;
+          }
+        }
         // Check the final options after width pricing, joint fitting and any cached cost-fit decision.
         const int experts = resident_experts < 0 ? est.experts_per_layer : resident_experts;
         if (est.experts_per_layer > 0) opened_expert_fit = ExpertArithmetic{experts, est.cpu_experts != 0};
