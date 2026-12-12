@@ -142,6 +142,12 @@ void LoadReads::end(int64_t ticket) {
   cv_.notify_all();
 }
 
+void LoadReads::release_idle_buffers() {
+  std::lock_guard<std::mutex> lk(mu_);
+  for (Buffer& b : free_) os::DirectFile::free_aligned(b.p);
+  free_.clear();
+}
+
 LoadReads::Report LoadReads::report() const {
   std::lock_guard<std::mutex> lk(mu_);
   return report_;

@@ -2086,8 +2086,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
 
     // The deferred layers' packer: one WeightLoader over the model's weight descriptions (bind kept a copy,
-    // flyx_bmodel::deferred_expert_weights), reading the file's mapping.  Never the core's reads of the file
-    // (flyx_bmodel::file_reads): they are valid only while open runs, and a plan is published after it.
+    // flyx_bmodel::deferred_expert_weights), reading the file as bind's loader does: through the core's reads where
+    // this phase-2 publish was given them (flyx_bmodel::file_reads, ABI 114: valid only while set_resource_plan runs,
+    // which this loader, a local of the migration, never outlives; its FileReads ends every ticket begun, thrown or
+    // not), else the mapping.
     std::unique_ptr<WeightLoader> deferred_loader;
     size_t deferred_packed_bytes = 0;
     const auto deferred_t0 = std::chrono::steady_clock::now();
@@ -2096,10 +2098,22 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         flyx_model_desc desc{};
         desc.weights = m->deferred_expert_weights.data();
         desc.n_weights = int(m->deferred_expert_weights.size());
-        if (m->file_reads) throw std::logic_error("deferred expert packing during open");
         deferred_loader = std::make_unique<WeightLoader>(m, desc);
       }
       return *deferred_loader;
+    };
+    // Every deferred layer's file chunks queued for the core's reads in the order packed, as bind queues each block's
+    // experts ahead: expert_ahead(ws, E, false) is expert_into's own chunk plan, so each range queued is one it takes.
+    auto queue_deferred_reads = [&]() {
+      if (deferred_layers.empty() || !m->file_reads) return;
+      WeightLoader& L = deferred_packer();
+      for (const PendingExpert& pe : deferred_layers) {
+        const PagedExpertLayer& layer = *pe.deferred;
+        for (const PagedExpertProjection* p : {&layer.gate_up, layer.separate ? &layer.up : nullptr, &layer.down})
+          if (p)
+            L.expert_ahead(p->weights, int(m->deferred_expert_weights[size_t(p->weights.front())].t->shape[0]),
+                           /*mapped=*/false);
+      }
     };
 
     // A deferred layer's experts packed from the file into its groups' objects (host slabs, or resident objects'
@@ -2337,6 +2351,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       st.expert_layers.push_back(std::move(pe.el));
     };
 
+    queue_deferred_reads();
     for (auto& pe : deferred_layers) {
       copy_packed_layer(pe);
       sample_peak_host();
@@ -2344,14 +2359,17 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       sample_peak_host();
     }
     if (deferred_loader) {
+      const bool core_reads = deferred_loader->reads_file();
       deferred_loader->finish();  // staging and workers released, the last file pages out of the working set
-      deferred_loader.reset();
+      const double read_s = deferred_loader->times().read_s;
+      deferred_loader.reset();  // every ticket of the core's reads ended
       if (m->verbose) {
         std::fprintf(stderr,
                      "flyx-cuda: paged weights: %zu deferred expert layers packed from the file into their groups, "
-                     "%.1f MiB in %.2f s\n",
+                     "%.1f MiB in %.2f s (from %s, %.2f s of it waiting for reads)\n",
                      deferred_layers.size(), double(deferred_packed_bytes) / double(1 << 20),
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - deferred_t0).count());
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - deferred_t0).count(),
+                     core_reads ? "the core's reads" : "the mapping", read_s);
       }
     }
 

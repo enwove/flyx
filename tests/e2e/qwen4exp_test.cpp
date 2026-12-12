@@ -1131,6 +1131,64 @@ void test_expert_publish(const std::string& dir) {
         check(s == sampled, stem + ": sampled across expert packing at open and publish");
       }
     }
+    // ABI 114: the core's reads of the file (EngineOptions::load_reads = 1, every range from the disk) kept from the
+    // open that deferred the experts to the publish that packs them, the open's and the packing's reads one record:
+    // every expert byte from them, none read twice, every range begun taken, and the mapping's tokens.  The legacy
+    // load's reads (the experts copied at open) and a publish without them (load_reads = -1: the mapping) stay as
+    // they were.  Where the file does not open unbuffered: skipped.
+    {
+      os::MappedFile f;
+      std::string err;
+      require(f.open(dir + "/" + stem + ".gguf", &err), stem + " maps: " + err);
+      if (!f.open_unbuffered()) {
+        std::printf("  --   expert publish reads: %s does not open unbuffered here\n", stem.c_str());
+        continue;
+      }
+    }
+    for (const auto& [publish, reads] : {std::pair{true, 1}, std::pair{false, 1}, std::pair{true, -1}}) {
+      const std::string what =
+          stem + (publish ? " publish" : " legacy") + (reads > 0 ? ", the core's reads" : ", the mapping");
+      Engine e;
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = std::string("head_cert=0,expert_profile=0,expert_pack=") + (publish ? "publish" : "legacy");
+      opt.max_ctx = 128;
+      opt.prefill_chunk = 32;
+      opt.load_reads = reads;
+      load_or_throw(e, dir + "/" + stem + ".gguf", opt, what);
+      require(e.packed_experts_at_publish() == publish, what + ": exercised the requested expert loading path");
+      const LoadReads::Record& rec = e.load_reads();
+      if (reads < 0) {
+        check(!rec.offered, what + ": load_reads=-1 offers no reads to the open or the publish");
+      } else {
+        const flyx_model_desc& d = e.model().desc();
+        std::set<int> experts;
+        for (int i = 0; i < d.n_blocks; ++i) {
+          if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+          const flyx_moe_block& m = d.blocks[i].moe;
+          for (const int w : {m.gate, m.up, m.down, m.gate_up})
+            if (w >= 0 && w < d.n_weights && d.weights[w].t) experts.insert(w);
+        }
+        uint64_t bytes = 0, read = 0;
+        for (const int w : experts) {
+          const flyx_tensor_view* v = d.weights[w].t;
+          bytes += uint64_t(v->nbytes);
+          read += rec.served_within(v->data, uint64_t(v->nbytes));
+        }
+        const LoadReads::Report& r = rec.report;
+        check(rec.offered && r.reads > 0 && r.failed == 0,
+              what + ": the core read " + std::to_string(r.reads) + " ranges (" + std::to_string(r.failed) +
+                  " failed)");
+        check(!experts.empty() && read == bytes, what + ": every byte of its " + std::to_string(experts.size()) +
+                                                     " expert tensors from the core's reads (" + std::to_string(read) +
+                                                     " of " + std::to_string(bytes) + ")");
+        check(r.repeated == 0 && r.untaken == 0,
+              what + ": no byte read twice (" + std::to_string(r.repeated_bytes) +
+                  " bytes) and every range begun taken (" + std::to_string(r.untaken) + " never taken)");
+      }
+      check(fresh_generate(e, make_text_req(prompt, 24, false)) == greedy, what + ": the mapping's greedy tokens");
+      check(fresh_generate(e, make_text_req(prompt, 24, true)) == sampled, what + ": the mapping's sampled tokens");
+    }
   }
 }
 

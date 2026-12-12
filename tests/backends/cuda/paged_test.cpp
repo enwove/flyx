@@ -27,13 +27,17 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
@@ -2349,6 +2353,12 @@ void expect_described_groups(const flyx_model_desc& d, flyx_bmodel* m) {
 // (no planes, the descriptions kept) and the migration must have packed (the descriptions dropped, the layer in its
 // groups); the packed objects' bytes outside the planes are zero.  A plan without expert_group objects is refused and
 // leaves the layer deferred, never running on planes it never loaded.
+// ABI 114: the same objects, byte for byte, where the publish is given the core's reads of the file
+// (flyx_resource_plan::file_reads, a mock here: MockReads): every expert byte through them with the views' own bytes
+// zeroed (a packer that read the mapping instead would pack zeros), each byte once, no range past
+// FLYX_FILE_READS_MAX_BYTES; where they decline every range, or fail every wait, the mapping's.  Every ticket begun is
+// ended before set_resource_plan returns, none is begun after, and flyx_bmodel::file_reads is null again; a legacy
+// open's publish and a refused one begin none.
 void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t tok_bytes, uint64_t dense_bytes) {
   int moe_b = -1;
   for (int b = 0; b < base.n_blocks; ++b)
@@ -2374,6 +2384,74 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
   flyx_model_desc d = base;
   d.weights = weights.data();
   const PagedExpertLayer layer = paged_expert_layer(d.weights, d.n_weights, f, /*packed_blocks=*/true);
+
+  // The core's reads (ABI 114) as a mock over the expert weights' bytes: `serve` answers a range from a copy of the
+  // pattern (shadow) at its address, `decline` begins none, `fail` begins every range and fails every wait.
+  struct MockReads {
+    enum Mode { serve, decline, fail };
+    Mode mode = serve;
+    flyx_file_reads abi{};
+    std::vector<std::pair<const uint8_t*, std::vector<uint8_t>>> shadow;  // a view's first byte, its pattern
+    std::map<int64_t, std::pair<const uint8_t*, uint64_t>> live;           // begun, not ended
+    std::vector<std::pair<uintptr_t, uintptr_t>> served;                   // waited for and answered: first, end
+    int64_t next = 1;
+    int begun = 0, waits = 0, ended = 0, bad = 0, late = 0;
+    bool in_call = false;  // inside the set_resource_plan it was given to
+    const uint8_t* copy_of(const uint8_t* p, uint64_t n) const {
+      for (const auto& [first, bytes] : shadow)
+        if (p >= first && n <= bytes.size() && size_t(p - first) <= bytes.size() - n) return bytes.data() + (p - first);
+      return nullptr;
+    }
+    // The bytes served, each once: the sum of the ranges, which must not overlap.
+    uint64_t served_once() const {
+      auto spans = served;
+      std::sort(spans.begin(), spans.end());
+      uint64_t sum = 0;
+      for (size_t i = 0; i < spans.size(); ++i) {
+        if (i && spans[i].first < spans[i - 1].second) return 0;
+        sum += spans[i].second - spans[i].first;
+      }
+      return sum;
+    }
+    explicit MockReads(Mode m) : mode(m) {
+      abi.ctx = this;
+      abi.begin = [](void* c, const void* src, uint64_t bytes) -> int64_t {
+        auto& r = *static_cast<MockReads*>(c);
+        r.late += !r.in_call;
+        if (r.mode == decline) return 0;
+        const auto* p = static_cast<const uint8_t*>(src);
+        if (!bytes || bytes > FLYX_FILE_READS_MAX_BYTES || !r.copy_of(p, bytes)) {
+          ++r.bad;
+          return 0;
+        }
+        ++r.begun;
+        r.live[r.next] = {p, bytes};
+        return r.next++;
+      };
+      abi.wait = [](void* c, int64_t t) -> const void* {
+        auto& r = *static_cast<MockReads*>(c);
+        r.late += !r.in_call;
+        ++r.waits;
+        const auto it = r.live.find(t);
+        if (it == r.live.end()) {
+          ++r.bad;
+          return nullptr;
+        }
+        if (r.mode == fail) return nullptr;
+        const auto first = reinterpret_cast<uintptr_t>(it->second.first);
+        r.served.push_back({first, first + it->second.second});
+        return r.copy_of(it->second.first, it->second.second);
+      };
+      abi.end = [](void* c, int64_t t) {
+        auto& r = *static_cast<MockReads*>(c);
+        r.late += !r.in_call;
+        ++r.ended;
+        if (!r.live.erase(t)) ++r.bad;
+      };
+    }
+  };
+  uint64_t expert_bytes = 0;  // every expert tensor's, which a served publish takes through the reads once
+  for (const auto& bytes : filled) expert_bytes += bytes.size();
   std::vector<flyx_layer_residency> residency(size_t(d.n_blocks), flyx_layer_residency{1, 0});
   residency[size_t(moe_b)].resident_experts = E;
 
@@ -2498,12 +2576,36 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
   };
 
   // Each group object's bytes after the phase-2 publish, read from its host slab or (resident) its device memory.
-  auto migrate = [&](bool publish, const std::vector<Group>& groups, std::vector<std::vector<uint8_t>>& out) {
+  // reads: the core's reads given to that publish (ABI 114), a serving one with the views' own bytes zeroed for it.
+  auto migrate = [&](bool publish, const std::vector<Group>& groups, std::vector<std::vector<uint8_t>>& out,
+                     MockReads* reads = nullptr) {
     Opened o;
     if (!open(publish, o)) return false;
     Plan pl;
     make_plan(groups, pl);
+    // A deferred open's views zeroed under a serving mock (a legacy open's planes may be the mapping itself)
+    const bool zeroed = publish && reads && reads->mode == MockReads::serve;
+    struct Restore {  // the views' pattern back for the next open, however this one ends
+      std::vector<std::vector<uint8_t>>& filled;
+      const MockReads* reads;
+      ~Restore() {
+        if (reads)
+          for (size_t i = 0; i < filled.size(); ++i)
+            std::memcpy(filled[i].data(), reads->shadow[i].second.data(), filled[i].size());
+      }
+    } restore{filled, zeroed ? reads : nullptr};
+    if (reads) {
+      if (zeroed)
+        for (auto& bytes : filled) std::memset(bytes.data(), 0, bytes.size());
+      pl.flat.mutable_c_plan()->file_reads = &reads->abi;
+      reads->in_call = true;
+    }
     const int rc = api->set_resource_plan(o.m, pl.flat.c_plan());
+    if (reads) {
+      reads->in_call = false;
+      EXPECT(o.m->file_reads == nullptr);  // the backend keeps no pointer past the call
+      EXPECT(reads->live.empty() && reads->begun == reads->ended && reads->bad == 0);
+    }
     if (rc != 0)
       std::fprintf(stderr, "deferred pack: %s phase-2 publish failed rc=%d err=%s\n", publish ? "publish" : "legacy",
                    rc, api->last_error ? api->last_error() : "");
@@ -2693,11 +2795,30 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
       {{E - 1, pinned}, {1, pageable}},                        // uniform with a short last group
       {{1, resident}, {E - 2, pageable}, {1, pinned}},         // uneven, one of each tier
   };
-  for (const auto& groups : splits) {
-    std::vector<std::vector<uint8_t>> legacy, packed;
-    const bool ran = migrate(false, groups, legacy) && migrate(true, groups, packed);
+  auto mock = [&](MockReads::Mode mode) {
+    auto r = std::make_unique<MockReads>(mode);
+    for (const auto& bytes : filled) r->shadow.push_back({bytes.data(), bytes});
+    return r;
+  };
+  std::vector<std::unique_ptr<MockReads>> mocks;  // every one checked for a late call once the models are closed
+  for (size_t si = 0; si < splits.size(); ++si) {
+    const auto& groups = splits[si];
+    std::vector<std::vector<uint8_t>> legacy, packed, served, mapped;
+    MockReads* legacy_reads = mocks.emplace_back(mock(MockReads::serve)).get();
+    MockReads* serving = mocks.emplace_back(mock(MockReads::serve)).get();
+    // the mapping's after the reads: declined on one split, failed on the other
+    MockReads* mapping = mocks.emplace_back(mock(si == 0 ? MockReads::decline : MockReads::fail)).get();
+    const bool ran = migrate(false, groups, legacy, legacy_reads) && migrate(true, groups, packed) &&
+                     migrate(true, groups, served, serving) && migrate(true, groups, mapped, mapping);
     EXPECT(ran && legacy.size() == groups.size() && packed.size() == groups.size());
     if (!ran || legacy.size() != groups.size() || packed.size() != groups.size()) continue;
+    // The legacy open laid its experts itself: its publish reads nothing.
+    EXPECT(legacy_reads->begun == 0 && legacy_reads->waits == 0);
+    // Every expert byte through the reads, each once (the views were zeros), and the same objects as the mapping's.
+    EXPECT(serving->begun > 0 && serving->waits == serving->begun && serving->served_once() == expert_bytes);
+    EXPECT(served == packed);
+    EXPECT(mapped == packed);
+    EXPECT(mapping->mode == MockReads::decline ? mapping->begun == 0 : mapping->begun > 0 && mapping->served.empty());
     for (size_t gi = 0; gi < groups.size(); ++gi) {
       const auto planes = planes_of(groups[gi].count);
       std::vector<uint8_t> in_plane(packed[gi].size(), 0);
@@ -2733,19 +2854,25 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
   }
 
   // A plan that would leave the deferred layer where it is (no expert_group objects) is refused before it changes
-  // anything: the layer stays deferred, its descriptions kept.
+  // anything: the layer stays deferred, its descriptions kept, the reads it was given untouched.
   {
     Opened o;
+    MockReads* refused = mocks.emplace_back(mock(MockReads::serve)).get();
     if (open(true, o)) {
       Plan pl;
       make_plan({}, pl);
+      pl.flat.mutable_c_plan()->file_reads = &refused->abi;
+      refused->in_call = true;
       EXPECT(api->set_resource_plan(o.m, pl.flat.c_plan()) != 0);
+      refused->in_call = false;
+      EXPECT(o.m->file_reads == nullptr && refused->begun == 0 && refused->live.empty() && refused->bad == 0);
       const char* err = api->last_error ? api->last_error() : "";
       EXPECT(err && std::string(err).find("deferred") != std::string::npos);
       const auto& moe = std::get<MoeBlock>(o.m->blocks[size_t(moe_b)]);
       EXPECT(moe.mapped != nullptr && moe.mapped->deferred != nullptr && !o.m->deferred_expert_weights.empty());
     }
   }
+  for (const auto& r : mocks) EXPECT(r->late == 0 && r->live.empty());  // none called once its publish returned
 }
 
 void test_real_model_weight_tier_enforcement_and_retier() {

@@ -10170,6 +10170,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       model_ && model_->model_tree() != nullptr;
   const bool publish_requested = interfaces::backend_opt_get(clean_backend_opts, "expert_pack") == "publish";
   bool calibrate_after_pack = false;
+  // The core's reads of the file the real open was given (LoadReads, offered as the legacy open's are), kept past an
+  // open that deferred its experts (expert_pack=publish) for the phase-2 publish that packs them (ABI 114
+  // flyx_resource_plan::file_reads), and released after it: by the attempt's teardown, the next attempt's open, an
+  // open that deferred nothing, or this function's return, refused, failed or thrown.
+  std::unique_ptr<LoadReads> pack_reads;
   if (publish_requested &&
       (!unified_manifest_load || !unified_manifest_load_ || !opt_.resource_plan_file.empty() || forced_.active ||
        !flyx_backend_has_startup_probe(api_) || new_planner_speed_injected_)) {
@@ -11735,6 +11740,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // guard may refuse before it), this attempt offered no reads. The measurement probe and the estimates in
     // between are never credited either: their options carry no reads.
     load_reads_ = LoadReads::Record{};
+    pack_reads.reset();  // an earlier attempt's, never this one's publish
     flyx_open_options open_oo =
         build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
                         &active_open_opts);
@@ -11820,11 +11826,19 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       const LoadReads::Report& r = load_reads_.report;
       if (opt_.verbose && (r.reads || r.resident || r.failed))
         log::info("flyx: load reads: %s", file_reads->what().c_str());
-      file_reads.reset();  // its buffers die with the open, before any retry or teardown can see them
+      // An open that may have deferred its experts keeps these reads for the publish that packs them (the open's
+      // tickets all ended: ABI 84), their buffers given back meanwhile; any other open's die with it, before any
+      // retry or teardown can see them.
+      if (rc == 0 && publish_requested) {
+        file_reads->release_idle_buffers();
+        pack_reads = std::move(file_reads);
+      }
+      file_reads.reset();
     }
     return rc;
   };
   req.teardown_open = [&]() {
+    pack_reads.reset();
     step4_clear_plan_cache();
     plan::free_plans(api_, &plans_);
     if (bm_) {
@@ -12445,6 +12459,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   // Discard the previous load's timings before the hardware registry asks for its plain-round sample.
   has_full_width_sample_ = false;
   packed_experts_at_publish_ = calibrate_after_pack;
+  if (!calibrate_after_pack) pack_reads.reset();  // the open laid its experts itself: nothing left to read
   if (calibrate_after_pack) {
     round_ms_.clear();
     round_timed_.clear();
@@ -14183,10 +14198,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     step4_prices_mgr_->publish_initial(runtime_baked, std::move(single_ptr), std::move(fused_ptr), "load", build_ms);
     }  // else (built_single valid)
     }  // else (measurement + PlanPrices::build)
-    if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
-        !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active,
-                                        calibrate_after_pack))
-      return false;
+    if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) {
+      const bool published = publish_load_resource_manifest(
+          err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active, calibrate_after_pack,
+          pack_reads ? pack_reads->abi() : nullptr);
+      if (pack_reads) {  // the load's reads: the open's and the packing's, one reader's record
+        load_reads_ = pack_reads->record();
+        const LoadReads::Report& r = load_reads_.report;
+        if (opt_.verbose && (r.reads || r.resident || r.failed))
+          log::info("flyx: load reads (open and expert packing): %s", pack_reads->what().c_str());
+        pack_reads.reset();
+      }
+      if (!published) return false;
+    }
+    pack_reads.reset();  // a load published before (no phase 2 here) reads nothing more
     if (calibrate_after_pack && !has_full_width_sample_) {
       if (err) *err = resource_plan_error_.empty() ? "expert objects need a feasible load plan before calibration"
                                                   : resource_plan_error_;
@@ -14813,7 +14838,7 @@ bool project_hand_plan_walk(const plan::HandPlan& hand, const interfaces::Resour
 }  // namespace
 
 bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode,
-                                            bool calibrate_after_pack) {
+                                            bool calibrate_after_pack, const flyx_file_reads* pack_reads) {
   resource_plan_error_.clear();
   hand_plan_.reset();
   session_pinned_keys_.clear();
@@ -15507,8 +15532,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   flat.mutable_c_plan()->out_vmm_cost = &measured_vmm;
   flat.mutable_c_plan()->out_active_classes_mask = &active_mask;
   flat.mutable_c_plan()->out_object_bytes = actual_obj_bytes.empty() ? nullptr : actual_obj_bytes.data();
+  // ABI 114: the reads the open was given, for this call's packing of the experts it deferred alone.
+  flat.mutable_c_plan()->file_reads = calibrate_after_pack ? pack_reads : nullptr;
   plan_allocator_.invalidate();
-  if (api_->set_resource_plan(bm_, flat.c_plan()) != 0) {
+  const int published = api_->set_resource_plan(bm_, flat.c_plan());
+  flat.mutable_c_plan()->file_reads = nullptr;
+  if (published != 0) {
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     log::warn("flyx: set_resource_plan (load): %s", resource_plan_error_.c_str());

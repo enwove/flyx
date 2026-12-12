@@ -40,8 +40,12 @@ class LoadReads {
   LoadReads(const LoadReads&) = delete;
   LoadReads& operator=(const LoadReads&) = delete;
 
-  // For flyx_open_options::file_reads (its semantics: include/flyx/backend_abi.h); valid while this lives.
+  // For flyx_open_options::file_reads and a phase-2 flyx_resource_plan::file_reads (ABI 114; their semantics:
+  // include/flyx/backend_abi.h); valid while this lives.
   const flyx_file_reads* abi() const { return &abi_; }
+  // The buffers no ticket holds given back to the system: a reader kept from one call to the next (an open whose
+  // experts a publish packs) holds no memory between them.  The next reads allocate again.
+  void release_idle_buffers();
   int64_t begin(const void* src, uint64_t bytes);
   const void* wait(int64_t ticket);
   void end(int64_t ticket);

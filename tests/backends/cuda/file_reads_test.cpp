@@ -1,14 +1,17 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The CUDA loader's FileReads over flyx_file_reads (ABI 84): every ticket begun is ended once, a range queued ahead is
 // the one a get takes, ranges passed over are given back, a declined range reads the mapping; and over the core's
-// LoadReads, the bytes of a model file's mapping whatever the order.
+// LoadReads, the bytes of a model file's mapping whatever the order, and one LoadReads kept from an open to the
+// phase-2 publish that packs the experts the open deferred (ABI 114).
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -182,6 +185,97 @@ void test_over_load_reads(const std::filesystem::path& path) {
   check(rep.repeated == 1 && rep.repeated_bytes == 4096, "and counted the bytes it read twice");
 }
 
+// expert_pack=publish (ABI 114): one LoadReads given to the open (its loader's FileReads, gone when the open returns),
+// kept with its idle buffers released, and given again, the same object, to the phase-2 publish whose packer (a
+// FileReads of its own) reads the experts the open deferred.  Each phase's bytes are the file's, a buffer a ticket
+// holds outlives a release, the one record has both phases' bytes with none read twice, and a packer unwound by an
+// exception mid-layer ends every ticket it began (the queued ones untaken, the one in hand served).
+void test_kept_from_open_to_publish(const std::filesystem::path& path) {
+  const size_t region = size_t(2) << 20, size = 3 * region + 4097;  // open's, the publish's, the throwing packer's
+  std::vector<uint8_t> data(size);
+  uint32_t x = 0x2545f491u;
+  for (auto& b : data) {
+    x ^= x << 13, x ^= x >> 17, x ^= x << 5;
+    b = uint8_t(x >> 3);
+  }
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(data.data()), std::streamsize(size));
+  }
+  std::string err;
+  flyx::os::MappedFile mf;
+  check(mf.open(path.string(), &err), "the kept reader's file maps: " + err);
+  const bool unbuffered = mf.open_unbuffered() != nullptr;
+  const size_t chunk = 700001;
+  const uint8_t* const file = mf.data();
+  // A loader's chunk loop over [first, first + bytes): every chunk queued, then taken in order.
+  auto take_all = [&](FileReads& reads, size_t first, size_t bytes) {
+    for (size_t off = 0; off < bytes; off += chunk)
+      reads.ahead(file + first, file + first + off, std::min(chunk, bytes - off));
+    bool same = true;
+    for (size_t off = 0; off < bytes; off += chunk) {
+      const size_t n = std::min(chunk, bytes - off);
+      auto r = reads.get(file + first + off, n);
+      same = same && std::memcmp(r.data(), data.data() + first + off, n) == 0 &&
+             (!unbuffered || r.data() != file + first + off);  // from the reader's buffer, not the mapping
+    }
+    return same;
+  };
+  const int per_region = int((region + chunk - 1) / chunk);
+  flyx::LoadReads core({&mf}, flyx::LoadReads::Probe::none, 11);
+  const flyx_file_reads* const given = core.abi();
+  {  // the open's loader
+    FileReads open;
+    open.reset(given);
+    check(take_all(open, 0, region), "the open's ranges are the file's bytes");
+  }
+  core.release_idle_buffers();  // kept between the open and the publish
+  const auto after_open = core.record();
+  check(core.abi() == given, "the publish is given the open's reader itself");
+  {  // the publish's packer
+    FileReads pack;
+    pack.reset(core.abi());
+    check(take_all(pack, region, region), "the publish's ranges, after the release, are the file's bytes");
+    auto held = pack.get(file + 13, 4096);
+    const uint8_t* const p = held.data();
+    core.release_idle_buffers();  // a buffer a ticket holds is not idle
+    check(p == held.data() && std::memcmp(p, data.data() + 13, 4096) == 0, "a held range survives a release");
+  }
+  int queued = 0;
+  bool thrown = false;
+  try {  // a packer that throws mid-layer, with ranges queued and one in hand
+    FileReads pack;
+    pack.reset(core.abi());
+    for (size_t off = 0; off < region; off += chunk, ++queued)
+      pack.ahead(file + 2 * region, file + 2 * region + off, std::min(chunk, region - off));
+    auto r = pack.get(file + 2 * region, std::min(chunk, region));
+    check(std::memcmp(r.data(), data.data() + 2 * region, std::min(chunk, region)) == 0,
+          "the thrown layer's first chunk");
+    throw std::runtime_error("a packing error");
+  } catch (const std::runtime_error&) {
+    thrown = true;
+  }
+  check(thrown, "the packer threw");
+  const auto rec = core.record();
+  check(rec.offered && rec.report.untaken == queued - 1,
+        "an unwound packer ended its queued tickets untaken (" + std::to_string(rec.report.untaken) + " of " +
+            std::to_string(queued - 1) + ")");
+  if (!unbuffered) {
+    std::printf("  --   the kept reader: %s does not open unbuffered here (the mapping served every range)\n",
+                path.string().c_str());
+    return;
+  }
+  check(after_open.report.reads == per_region && after_open.served_within(file, 2 * region) == region,
+        "the open's record: its own ranges");
+  check(rec.served_within(file, 2 * region) == 2 * region,
+        "the load's record: the open's bytes and the publish's, one reader's");
+  check(rec.served_within(file + 2 * region, region) == std::min(chunk, region),
+        "of the thrown layer, the chunk in hand alone was served");
+  // 4096 bytes taken again by the held range (inside the open's first chunk): the only repeat.
+  check(rec.report.repeated == 1 && rec.report.repeated_bytes == 4096 && rec.report.failed == 0,
+        "no byte of the open's read again by the publish (" + std::to_string(rec.report.repeated_bytes) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -189,6 +283,7 @@ int main() {
   const auto path = std::filesystem::temp_directory_path() /
                     ("flyx-file-reads-" + std::to_string(flyx::os::process_id()) + ".bin");
   test_over_load_reads(path);
+  test_kept_from_open_to_publish(path);
   std::error_code ec;
   std::filesystem::remove(path, ec);
   return flyx::test::finish("file_reads");

@@ -98,7 +98,8 @@ int main() {
   flyx_device_info info{};
   std::string err;
   if (!flyx::open_backend(eo, &lib, &api, &info, &err)) return std::fprintf(stderr, "cpu_ref: %s\n", err.c_str()), 1;
-  check(api->abi_version == 113u && FLYX_BACKEND_ABI_VERSION == 113u, "the reference is built at ABI 113");
+  check(api->abi_version == FLYX_BACKEND_ABI_VERSION && FLYX_BACKEND_ABI_VERSION >= 113u,
+        "the reference is built at its core's ABI, 113 or later");
   check(api->seq_kv_geometry != nullptr, "the reference offers seq_kv_geometry");
   // The table's tail (expert_prior_scores, appended before publication) is in the reference's table and the core's
   // alike, and the reference, keeping no decode expert profile, offers none.

@@ -2333,6 +2333,13 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       paged::on_paged_plan_cleared(m);
       return 0;
     }
+    // ABI 114: the core's reads of the file for this call's packing of deferred experts (phase 2's alone), gone
+    // with it, refused or thrown: bind_weights' packer, the only reader, is a local of the migration inside it.
+    struct PackReads {
+      flyx_bmodel* m;
+      ~PackReads() { m->file_reads = nullptr; }
+    } pack_reads{m};
+    m->file_reads = plan->phase == 2u ? plan->file_reads : nullptr;
     paged::ensure_runtime(m);
     if (plan->phase == 4u) {
       m->paged->load_plan(plan, false);

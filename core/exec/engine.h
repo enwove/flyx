@@ -588,8 +588,11 @@ class Engine {
   // budget_.layout.
   bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0,
                                  const flyx_seq_layout* layout = nullptr);
+  // pack_reads (ABI 114): the reads of the file the open was given, for the phase-2 publish's packing of the experts
+  // that open deferred (calibrate_after_pack alone); valid for the call.
   bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true,
-                                      bool calibrate_after_pack = false);
+                                      bool calibrate_after_pack = false,
+                                      const flyx_file_reads* pack_reads = nullptr);
   // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
   // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
   // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and

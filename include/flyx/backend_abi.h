@@ -135,7 +135,10 @@ extern "C" {
  * model's generic sizing of them; 0 bytes: the manifest stands as written), and the optional
  * flyx_backend_api::expert_prior_scores (appended at the table's tail before publication: a target layer's routing
  * distribution from this machine's decode expert profile, blended with the model prior, for the planner's seed). */
-#define FLYX_BACKEND_ABI_VERSION 113u
+/* ABI 114: flyx_resource_plan::file_reads (appended): on a phase-2 publish alone, and for that call alone, the core's
+ * reads of the model file (flyx_file_reads, ABI 84) the open was given, for the experts an expert_pack=publish open
+ * deferred and this publish packs into their expert_group objects. */
+#define FLYX_BACKEND_ABI_VERSION 114u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2334,6 +2337,12 @@ typedef struct {
   uint64_t host_peak_bytes;           /* ABI 105: walk's pinned host pool peak (KV/row write-backs + pageable stage ring) */
   uint64_t* out_object_bytes;         /* ABI 109: optional; if non-NULL on phase 2/3, backend writes actual packed bytes per object (length n_objects) */
   uint64_t host_pageable_peak_bytes;  /* ABI 110: walk's simultaneous pageable host pool peak (weights + pageable KV) */
+  /* ABI 114: phase 2 only (NULL on every other phase, which ignores it): the reads of the model file the core gave the
+   * open (flyx_open_options::file_reads, the same object, kept by the core from that open to this call), for the
+   * experts that open deferred (expert_pack=publish) and this publish packs; NULL: the backend reads the mapping.
+   * Valid only while set_resource_plan runs: every ticket begun is ended before it returns, refused or not, and the
+   * backend keeps neither the pointer nor a ticket past it.  The ABI 84 rules otherwise. */
+  const flyx_file_reads* file_reads;
 } flyx_resource_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */

@@ -1067,8 +1067,9 @@ struct ModelAllocations {
 
 struct flyx_bmodel : ModelAllocations {
   bool cpu_expert_arithmetic = false;
-  // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights; null
-  // outside open_model, and where the core gives none (the loader reads the mapping).
+  // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights, and
+  // (ABI 114, flyx_resource_plan::file_reads) while a phase-2 set_resource_plan packs the experts open deferred; null
+  // outside those two calls, and where the core gives none (the loader reads the mapping).
   const flyx_file_reads* file_reads = nullptr;
   // expert_pack=publish (BackendOptions::expert_pack_publish): the description's weights, index for index, for the
   // packer of the experts open deferred (MappedExpertPair::deferred); empty where open deferred none, and emptied
