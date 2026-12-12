@@ -51,9 +51,19 @@ struct Mapped {
   bool any() const { return k || v || draft || state; }
 };
 
+// A window binding establishes ownership, but the pass only maps the K/V planes
+// explicitly bound by this sequence. Mirror the visit ids recorded by bind_kv.
+void bind_visit_slots(flyx_seq& seq, int k, int v, int draft) {
+  KvBuf& cache = seq.kv.emplace_back();
+  cache.paged_visit = 0;
+  cache.paged_k_id = k;
+  cache.paged_v_id = v;
+  cache.paged_draft_id = draft;
+}
+
 // One pass of `runner` over one layer step that writes visit 0's per-sequence objects, with the slots held by
 // `holder`: which of them the step bound in the streaming arena.
-Mapped run_case(Holder holder, Runner runner) {
+Mapped run_case(Holder holder, Runner runner, bool bind_kv = true) {
   flyx_bmodel bm;
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
@@ -109,6 +119,7 @@ Mapped run_case(Holder holder, Runner runner) {
   a.sconv.push_back(sb);
   b.sconv.push_back(ShortConvBuf{});
   expect(a.binds_paged_slots() && !b.binds_paged_slots(), "flyx_seq::binds_paged_slots reads the bound window");
+  if (bind_kv) bind_visit_slots(a, tid_of(kv_k), tid_of(kv_v), tid_of(kv_d));
 
   {
     std::lock_guard<std::mutex> lock(bm.active_seqs_mu);
@@ -533,6 +544,7 @@ void run_streamed_prefill_to_decode_roundtrip() {
     sb.win = reinterpret_cast<float*>(rt.objects().get(tid_sc).fixed_device_ptr());
     a.sconv.push_back(sb);
   }
+  bind_visit_slots(a, tid_k, tid_v, tid_d);
   expect(a.binds_paged_slots(), "prefill->decode: the owner binds the slots");
 
   a.kept_state = true;  // as the prefill runner sets it before the pass writes the slots
@@ -600,6 +612,9 @@ int main() {
     return 0;
   }
   // The baseline: nobody holds the slots and the pass is a test's own; the plan streams them through the arena.
+  const Mapped window = run_case(Holder::owner_a, Runner::a_bound, /*bind_kv=*/false);
+  expect(window.state && !window.k && !window.v && !window.draft,
+         "a window-only owner maps its window and none of the unbound K/V planes");
   const Mapped base = run_case(Holder::nobody, Runner::none);
   expect(base.k && base.v && base.state, "a synthetic pass with no owner maps the K/V planes and window, as before");
   struct Case {
