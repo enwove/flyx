@@ -4339,32 +4339,23 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
 }
 
-void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
-  const RowView& rv = ps.v;
-  auto* s = ps.s;
-  const auto* m = s->m;
-  const int H = b.hidden, R = ps.rows, nkv = b.nkv, hd = b.hd;
-  const int sel = ps.round ? kPosStart : kPosPosition;
+void dspark_context_layers(const flyx_bmodel* m, const DSparkBlock& b, const RowView& rv, int R, const float* feats,
+                           const float* const* taps, const std::function<void()>& ring,
+                           const std::function<void(const DSparkLayer&)>& cache) {
+  const int H = b.hidden, nkv = b.nkv, hd = b.hd;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
-
-  const bool paged_taps = !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty();
-  const std::vector<const float*> taps =
-      paged_taps ? ps.res->paged_rows->taps_for_block(m->dspark_block) : std::vector<const float*>{};
-  const float* const* tap_ptrs = paged_taps ? taps.data() : nullptr;
-  const float* feats = paged_taps ? nullptr : (rv.b.feats + b.feats_offset);
   auto mix_norm = [&](const float* mix, const Norm& nm) {
-    if (tap_ptrs)
-      dspark_ctx_mix_norm_taps(tap_ptrs, mix, nm.w, nm.eps, b.n_taps, R, H, rv.b.cx, st);
+    if (taps)
+      dspark_ctx_mix_norm_taps(taps, mix, nm.w, nm.eps, b.n_taps, R, H, rv.b.cx, st);
     else
       dspark_ctx_mix_norm(feats, rv.ld_feats, mix, nm.w, nm.eps, b.n_taps, R, H, rv.b.cx, st);
   };
   mix_norm(b.markov_ctx_mix, b.markov_ctx_norm);
-  put_context_ring(ps, rv.b.cx, H);
+  ring();
 
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DSparkLayer>(m, b.first_layer + j);
-    const KvBuf& kv = s->kv[size_t(l.kv)];
     mix_norm(l.ctx_mix, l.ctx_norm);
     if (l.stacked_ctx_kv) {
       gemm(rv.b.cx, H, l.w_ctx_kv, 2 * nkv * hd, H, rv.b.ckv, rv.ld_ckv, R, false, L);
@@ -4372,6 +4363,26 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
       gemm(rv.b.cx, H, l.w_k_ctx, nkv * hd, H, rv.b.ckv, rv.ld_ckv, R, false, L);
       gemm(rv.b.cx, H, l.w_v_ctx, nkv * hd, H, rv.b.ckv + nkv * hd, rv.ld_ckv, R, false, L);
     }
+    cache(l);
+  }
+}
+
+void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
+  const RowView& rv = ps.v;
+  auto* s = ps.s;
+  const auto* m = s->m;
+  const int H = b.hidden, R = ps.rows, nkv = b.nkv, hd = b.hd;
+  const int sel = ps.round ? kPosStart : kPosPosition;
+  cudaStream_t st = rv.L.st;
+
+  const bool paged_taps = !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty();
+  const std::vector<const float*> taps =
+      paged_taps ? ps.res->paged_rows->taps_for_block(m->dspark_block) : std::vector<const float*>{};
+  const float* const* tap_ptrs = paged_taps ? taps.data() : nullptr;
+  const float* feats = paged_taps ? nullptr : (rv.b.feats + b.feats_offset);
+  auto put_ring = [&] { put_context_ring(ps, rv.b.cx, H); };
+  auto put_cache = [&](const DSparkLayer& l) {
+    const KvBuf& kv = s->kv[size_t(l.kv)];
     if (!ps.round && kv.ring > 0 && R > kv.ring) {
       for (int r0 = 0; r0 < R; r0 += kv.ring) {
         const int cnt = std::min(kv.ring, R - r0);
@@ -4383,6 +4394,41 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
       draft_ctx_kv(rv.b.ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd, R, s->P, sel, ps.round,
                    kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
     }
+  };
+  dspark_context_layers(m, b, rv, R, feats, tap_ptrs, put_ring, put_cache);
+}
+
+void dspark_layers(const flyx_bmodel* m, const DSparkBlock& b, const DSparkRows& r, const Launch& L, bool fused,
+                   const std::function<void(const DSparkLayer&)>& attend) {
+  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter, R = r.rows;
+  const int q_dim = nh * hd, nqkv = (nh + 2 * nkv) * hd;
+  cudaStream_t st = L.st;
+  for (int j = 0; j < b.layers(); ++j) {
+    const auto& l = block<DSparkLayer>(m, b.first_layer + j);
+    if (l.stacked_qkv) {
+      norm_project(r.x, r.h, r.proj, r.ld_proj, R, l.norm, l.w_qkv, nqkv, H, L, fused);
+    } else {
+      rmsnorm(r.x, H, l.norm.w, l.norm.offset, l.norm.eps, r.h, H, R, H, st);
+      gemm(r.h, H, l.w_q, q_dim, H, r.proj, r.ld_proj, R, false, L);
+      gemm(r.h, H, l.w_k, nkv * hd, H, r.proj + q_dim, r.ld_proj, R, false, L);
+      gemm(r.h, H, l.w_v, nkv * hd, H, r.proj + (nh + nkv) * hd, r.ld_proj, R, false, L);
+    }
+    attend(l);
+    gemm(r.act, q_dim, l.w_o, H, q_dim, r.x, H, R, true, L);
+    if (l.stacked_gu) {
+      norm_project(r.x, r.h, r.proj, r.ld_proj, R, l.post_norm, l.w_gu, 2 * I, H, L, fused);
+    } else {
+      rmsnorm(r.x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, r.h, H, R, H, st);
+      gemm(r.h, H, l.w_gate, I, H, r.proj, r.ld_proj, R, false, L);
+      gemm(r.h, H, l.w_up, I, H, r.proj + I, r.ld_proj, R, false, L);
+    }
+    if (fused) {
+      swiglu_split(r.proj, r.ld_proj, I, R, L, l.w_down.q8_inputs());
+      gemm_presplit(l.w_down, H, I, r.x, H, R, true, L);
+    } else {
+      swiglu(r.proj, r.ld_proj, I, r.act, r.ld_act, R, st);
+      gemm(r.act, r.ld_act, l.w_down, H, I, r.x, H, R, true, L);
+    }
   }
 }
 
@@ -4393,8 +4439,8 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
   const auto& head = block<HeadBlock>(m, b.head);
   const int total = total_width > 0 ? total_width : width;
   const int B = std::min(b.block, total + 1);
-  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
-  const int V = head.vocab, Rk = b.markov_rank, nqkv = (nh + 2 * nkv) * hd;
+  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd;
+  const int V = head.vocab, Rk = b.markov_rank;
   const int nr_total = std::min(total, B - 1);
   const int nr_end = std::min(width, nr_total);
   const bool two_stage = draft_head_additive_ready(head, b.markov_w2, b.markov_coarse, Rk);
@@ -4409,38 +4455,15 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
                       Rk, st);
 
     const float scale = 1.f / std::sqrt(float(hd));
-    for (int j = 0; j < b.layers(); ++j) {
-      const auto& l = block<DSparkLayer>(m, b.first_layer + j);
+    const DSparkRows rows{s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, s->ds_act, s->ld_ds_act, B};
+    dspark_layers(m, b, rows, L, fused, [&](const DSparkLayer& l) {
       const KvBuf& kv = s->kv[size_t(l.kv)];
       const int eff_win = l.window > 0 ? l.window : kv.window;
-      if (l.stacked_qkv) {
-        norm_project(s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, B, l.norm, l.w_qkv, nqkv, H, L, fused);
-      } else {
-        rmsnorm(s->ds_x, H, l.norm.w, l.norm.offset, l.norm.eps, s->ds_h, H, B, H, st);
-        gemm(s->ds_h, H, l.w_q, nh * hd, H, s->ds_proj, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_k, nkv * hd, H, s->ds_proj + nh * hd, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_v, nkv * hd, H, s->ds_proj + (nh + nkv) * hd, s->ld_ds_proj, B, false, L);
-      }
       attn_prep(s->ds_proj, s->ld_ds_proj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
                 l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, s->ds_q, kv.draft_ref(0), st);
       dspark_block_attention(s->ds_q, kv.k16(0), kv.v16(0), nh, nkv, hd, B, eff_win, scale, s->P, s->ds_act, nh * hd,
                              s->own.part, kRoundSplits, L, kv.ring);
-      gemm(s->ds_act, nh * hd, l.w_o, H, nh * hd, s->ds_x, H, B, true, L);
-      if (l.stacked_gu) {
-        norm_project(s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, B, l.post_norm, l.w_gu, 2 * I, H, L, fused);
-      } else {
-        rmsnorm(s->ds_x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->ds_h, H, B, H, st);
-        gemm(s->ds_h, H, l.w_gate, I, H, s->ds_proj, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_up, I, H, s->ds_proj + I, s->ld_ds_proj, B, false, L);
-      }
-      if (fused) {
-        swiglu_split(s->ds_proj, s->ld_ds_proj, I, B, L, l.w_down.q8_inputs());
-        gemm_presplit(l.w_down, H, I, s->ds_x, H, B, true, L);
-      } else {
-        swiglu(s->ds_proj, s->ld_ds_proj, I, s->ds_act, s->ld_ds_act, B, st);
-        gemm(s->ds_act, s->ld_ds_act, l.w_down, H, I, s->ds_x, H, B, true, L);
-      }
-    }
+    });
 
     // The drafts' logits are softcap(head(hn) + markov_w2(markov) + bias), a step's Markov vector made from the draft
     // before it.  With 1-bit copies of both heads (loader/weights.cpp) the rows' rough head scores are made at once and

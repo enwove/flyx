@@ -220,10 +220,10 @@ static_assert(kDraftGroupRows <= FLYX_MAX_ROWS, "a group's rows: those a sequenc
 // the sequences that have the step; the steps' state in the batch's rows from `seq_row`, a row a sequence).  The
 // projections and the 1-bit head give a row the same bits whatever rows run with it (gemm_sign_rough_rows:
 // dspark_draft scores a sequence's one draft as a row among several), and the kernels of several sequences give a
-// sequence's rows what its own launches give them, so every sequence drafts what dspark_draft drafts for it.  Every
-// launch of the group is on `st`, and writes only the group's rows of the batch's buffers, the first sequence's
-// logits and scratch, and each one's drafter cache and drafts: two groups, of other sequences each, run side by
-// side on two streams (rel_draft).
+// sequence's rows what its own launches give them, so every sequence drafts what dspark_draft drafts for it (the
+// layers dspark_draft's, dspark_layers, but for the attention).  Every launch of the group is on `st`, and writes
+// only the group's rows of the batch's buffers, the first sequence's logits and scratch, and each one's drafter
+// cache and drafts: two groups, of other sequences each, run side by side on two streams (rel_draft).
 void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t* members, int n, bool fused,
                         cudaStream_t st, int seq_row, int row0) {
   // The group's order (dspark_draft_steps'): the most drafts first; the sequences' block rows one after the other in
@@ -248,8 +248,8 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   const flyx_bmodel* m = g->m;
   const auto& E = block<EmbedBlock>(m, b.embed);
   const auto& head = block<HeadBlock>(m, b.head);
-  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter, V = head.vocab, Rk = b.markov_rank;
-  const int nqkv = (nh + 2 * nkv) * hd, q_dim = nh * hd, ld = std::max(V, kDraftPickFloats);
+  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, V = head.vocab, Rk = b.markov_rank;
+  const int q_dim = nh * hd, ld = std::max(V, kDraftPickFloats);
   Launch L = rows_of(g).L;  // the group's projections and steps: the first sequence's scratch, on the group's stream
   L.st = st;
   // The group's rows of the batch's buffers.
@@ -293,16 +293,7 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
   dspark_prep_block_seqs(blocks, emb, E.hidden, b.tok_norm.w, b.tok_norm.eps, b.mask_embd, H, x, steps.prev,
                          steps.state, Rk, st);
   const float scale = 1.f / std::sqrt(float(hd));
-  for (int layer = 0; layer < b.layers(); ++layer) {
-    const auto& l = block<DSparkLayer>(m, b.first_layer + layer);
-    if (l.stacked_qkv) {
-      norm_project(x, h, proj, ldp, R, l.norm, l.w_qkv, nqkv, H, L, fused);
-    } else {
-      rmsnorm(x, H, l.norm.w, l.norm.offset, l.norm.eps, h, H, R, H, st);
-      gemm(h, H, l.w_q, q_dim, H, proj, ldp, R, false, L);
-      gemm(h, H, l.w_k, nkv * hd, H, proj + q_dim, ldp, R, false, L);
-      gemm(h, H, l.w_v, nkv * hd, H, proj + (nh + nkv) * hd, ldp, R, false, L);
-    }
+  dspark_layers(m, b, DSparkRows{x, h, proj, ldp, act, d.ld_act, R}, L, fused, [&](const DSparkLayer& l) {
     for (int u = 0; u < n; ++u) {  // each sequence's drafter cache of this layer
       const KvBuf& kv = seq[u]->kv[size_t(l.kv)];
       blocks.e[u].K = kv.k16(0);
@@ -314,22 +305,7 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
     dspark_attn_prep_seqs(proj, ldp, 0, q_dim, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset, l.q_norm.eps,
                           b.theta, nh, nkv, hd, blocks, q, st);
     dspark_block_attention_seqs(q, nh, nkv, hd, blocks, scale, act, q_dim, part, kRoundSplits, L);
-    gemm(act, q_dim, l.w_o, H, q_dim, x, H, R, true, L);
-    if (l.stacked_gu) {
-      norm_project(x, h, proj, ldp, R, l.post_norm, l.w_gu, 2 * I, H, L, fused);
-    } else {
-      rmsnorm(x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, h, H, R, H, st);
-      gemm(h, H, l.w_gate, I, H, proj, ldp, R, false, L);
-      gemm(h, H, l.w_up, I, H, proj + I, ldp, R, false, L);
-    }
-    if (fused) {
-      swiglu_split(proj, ldp, I, R, L, l.w_down.q8_inputs());
-      gemm_presplit(l.w_down, H, I, x, H, R, true, L);
-    } else {
-      swiglu(proj, ldp, I, act, d.ld_act, R, st);
-      gemm(act, d.ld_act, l.w_down, H, I, x, H, R, true, L);
-    }
-  }
+  });
   rmsnorm_rows(x, H, drafted, b.norm.w, b.norm.offset, b.norm.eps, hn, H, drafts, H, st);
   gemm_sign_rough_rows(hn, H, head.coarse, V, H, g->logits, ld, drafts, L);
   dspark_draft_steps(b, steps, 0, hn, g->logits, L);
@@ -340,38 +316,30 @@ void dspark_draft_group(const BatchPass& bp, const DSparkBlock& b, const size_t*
 // them into its own hidden ring and drafter caches at its positions: a launch for all the sequences where the
 // model's layers run fused (hring_put_seqs, draft_ctx_kv_seqs; the option: the copies have no fused override), a
 // launch a sequence with the generic ones (hring_put, draft_ctx_kv on the same entries).  A row's mix, norm and
-// projection are its own whatever rows run with it: what dspark_context writes for the sequence.
+// projection are its own whatever rows run with it: what dspark_context writes for the sequence (its layers too,
+// dspark_context_layers, but for the ring and the caches).
 void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
   const RowView& v = bp.v;
   const flyx_bmodel* m = bp.seq[0].s->m;
-  const int H = b.hidden, R = bp.rows, nkv = b.nkv, hd = b.hd;
+  const int H = b.hidden, nkv = b.nkv, hd = b.hd;
   const cudaStream_t st = v.L.st;
-  const float* feats = v.b.feats + b.feats_offset;
   const int n = int(bp.seq.size());
   const bool one_launch = m->opt.fusion;
-  dspark_ctx_mix_norm(feats, v.ld_feats, b.markov_ctx_mix, b.markov_ctx_norm.w, b.markov_ctx_norm.eps, b.n_taps, R, H,
-                      v.b.cx, st);
-  std::vector<HringSeq> rings(bp.seq.size());
-  for (size_t i = 0; i < bp.seq.size(); ++i) {
-    const Pass& q = bp.seq[i];
-    rings[i] = {q.s->P, q.s->ring, bp.first[i], q.rows};
-  }
-  if (one_launch) {
-    hring_put_seqs(rings.data(), n, kPosStart, true, v.b.cx, H, H, st);
-  } else {
-    for (const HringSeq& q : rings)
-      hring_put(q.P, kPosStart, true, v.b.cx + size_t(q.first) * H, H, q.rows, q.hring, H, st);
-  }
-  std::vector<CtxKvSeq> caches(bp.seq.size());
-  for (int j = 0; j < b.layers(); ++j) {
-    const auto& l = block<DSparkLayer>(m, b.first_layer + j);
-    dspark_ctx_mix_norm(feats, v.ld_feats, l.ctx_mix, l.ctx_norm.w, l.ctx_norm.eps, b.n_taps, R, H, v.b.cx, st);
-    if (l.stacked_ctx_kv) {
-      gemm(v.b.cx, H, l.w_ctx_kv, 2 * nkv * hd, H, v.b.ckv, v.ld_ckv, R, false, v.L);
-    } else {
-      gemm(v.b.cx, H, l.w_k_ctx, nkv * hd, H, v.b.ckv, v.ld_ckv, R, false, v.L);
-      gemm(v.b.cx, H, l.w_v_ctx, nkv * hd, H, v.b.ckv + nkv * hd, v.ld_ckv, R, false, v.L);
+  auto put_rings = [&] {
+    std::vector<HringSeq> rings(bp.seq.size());
+    for (size_t i = 0; i < bp.seq.size(); ++i) {
+      const Pass& q = bp.seq[i];
+      rings[i] = {q.s->P, q.s->ring, bp.first[i], q.rows};
     }
+    if (one_launch) {
+      hring_put_seqs(rings.data(), n, kPosStart, true, v.b.cx, H, H, st);
+    } else {
+      for (const HringSeq& q : rings)
+        hring_put(q.P, kPosStart, true, v.b.cx + size_t(q.first) * H, H, q.rows, q.hring, H, st);
+    }
+  };
+  std::vector<CtxKvSeq> caches(bp.seq.size());
+  auto put_caches = [&](const DSparkLayer& l) {
     for (size_t i = 0; i < bp.seq.size(); ++i) {
       const Pass& q = bp.seq[i];
       const KvBuf& kv = q.s->kv[size_t(l.kv)];
@@ -385,7 +353,8 @@ void dspark_context_rows(const BatchPass& bp, const DSparkBlock& b) {
         draft_ctx_kv(v.b.ckv + size_t(q.first) * v.ld_ckv, v.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1,
                      nkv, hd, q.rows, q.P, kPosStart, true, q.dK, q.dV, q.layer_stride, st, q.ring);
     }
-  }
+  };
+  dspark_context_layers(m, b, v, bp.rows, v.b.feats + b.feats_offset, nullptr, put_rings, put_caches);
 }
 
 // DSpark's context node on every row at once (its mixes, norms and K/V projections; each sequence's rows into its

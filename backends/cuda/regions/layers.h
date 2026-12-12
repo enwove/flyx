@@ -317,7 +317,31 @@ struct DSparkSteps {
 // its confidence and margin, what its steps alone give it.
 void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, const float* hn, float* scores,
                         const Launch& L);
+// The rows DSpark's layers run on (dspark_layers): a block's or a group's, `rows` of them.  x: the residual (hidden
+// apart), h: a norm's rows (hidden apart), proj: the projections (ld_proj apart), act: the attention's output (nh hd
+// apart) and SwiGLU's (ld_act apart).
+struct DSparkRows {
+  float* x;
+  float* h;
+  float* proj;
+  int ld_proj;
+  float* act;
+  int ld_act;
+  int rows;
+};
+// DSpark's layers on rows r: each layer's projections, its attention by `attend` (rotary, the K/V of the rows and the
+// attention over the drafter's cache, from r.proj into r.act), the out projection and the MLP.  One sequence's block
+// (dspark_draft) and a group's of a round of several (regions/batch_rel.cpp) differ in the attention alone.
+void dspark_layers(const flyx_bmodel* m, const DSparkBlock& b, const DSparkRows& r, const Launch& L, bool fused,
+                   const std::function<void(const DSparkLayer&)>& attend);
 void dspark_context(const Pass& ps, const DSparkBlock& b, bool fused = false);
+// DSpark's context of R rows of the target's taps (feats, rv.ld_feats apart; or a prompt pass's paged rows: taps):
+// the Markov context's mix and norm into rv.b.cx, which `ring` puts in the hidden ring, then each layer's mix and norm
+// into rv.b.cx and its K and V projections into rv.b.ckv, which `cache` writes to the layer's drafter cache.  One
+// sequence's pass (dspark_context) and a round of several (regions/batch_rel.cpp) differ in ring and cache alone.
+void dspark_context_layers(const flyx_bmodel* m, const DSparkBlock& b, const RowView& rv, int R, const float* feats,
+                           const float* const* taps, const std::function<void()>& ring,
+                           const std::function<void(const DSparkLayer&)>& cache);
 // A block's own adapters (ABI 43) on its last linear (x its float32 input rows, ldx apart), added to rv.b.x; ldu:
 // RowNeeds::lora.  lora_begin then lora_in_end does the same for the linears that read one input,
 // added to rv.b.proj's columns in turn (out[i] each).
