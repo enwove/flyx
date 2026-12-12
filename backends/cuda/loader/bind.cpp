@@ -2740,6 +2740,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   const auto& streamed = offload.stream.blocks;
   if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
     m->offload = std::make_unique<OffloadRuntime>();
+  // A wholly deferred load never allocates legacy planes. Set the slot policy before attaching any layers
+  // so the planner owns the profile blend and the load does not rank or reorder its experts independently.
+  if (offload.direct) m->offload->mapped_experts().set_movable(movable_weights);
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
   bool preordered = movable_weights && m->opt.expert_hybrid;
 #ifdef _WIN32
@@ -2748,7 +2751,6 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   if (preordered && offload.direct && m->opt.expert_adapt &&
       m->opt.expert_profile != "0") {
     experts_reordered = true;
-    m->offload->mapped_experts().set_movable(movable_weights);
     // Match the binder's target-then-drafter order for the profile fingerprint and page-score ties.
     for (bool draft : {false, true})
       for (int i = 0; i < d.n_blocks; ++i)

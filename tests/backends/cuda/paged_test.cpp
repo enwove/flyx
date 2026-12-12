@@ -2481,6 +2481,8 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
     EXPECT(moe && moe->mapped);
     if (!moe || !moe->mapped) return false;
     const MappedExpertPair& pair = *moe->mapped;
+    // The planner must be able to seed the first placement before the deferred weights acquire any storage.
+    EXPECT(o.m->offload->mapped_experts().allows_exact_moves());
     flyx_opened_placement opened{};
     EXPECT(api->opened_placement(o.m, &opened) == 0);
     EXPECT(opened.gpu_experts_per_layer == (publish ? 0 : E));
