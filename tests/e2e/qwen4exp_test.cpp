@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -1994,13 +1995,21 @@ void test_qwen4_batch(const std::string& dir, const std::string& backend, bool f
           std::vector<flyx_plan*> plans(ready.size());
           std::vector<flyx_seq*> seqs(ready.size());
           std::vector<const flyx_gen_params*> gens(ready.size());
+          std::vector<Session*> members(ready.size());
           for (size_t i = 0; i < ready.size(); ++i) {
             plans[i] = nr[i].plan;
             seqs[i] = ready[i]->session()->seq();
             gens[i] = &nr[i].g;
+            members[i] = ready[i]->session();
           }
-          require(engine.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size())) == 0,
-                  engine.api()->last_error());
+          // As the Scheduler launches them: under the batch's decode home (publish_batch_decode_home, the paged K/V
+          // owner's where the batch carries it), published and launched under one hold of the resource plan lock.
+          std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
+          std::string why;
+          const bool home = publish_batch_decode_home(members.data(), members.size(), &why);
+          require(home, "launch_batch's decode home: " + why);
+          const int rc = engine.api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size()));
+          require(rc == 0, std::string("launch_batch: ") + engine.api()->last_error());
           for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
           if (ready.size() == 2) ++paired;
         } else {
