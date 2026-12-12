@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Weights onto the device, and the NVFP4 and Q8_0 copies drafting reads.
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -1180,10 +1181,8 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
                          CK(cudaMemcpyAsync(q_dev + r0 * q_row, hq, nr * q_row, cudaMemcpyHostToDevice, st));
                          CK(cudaMemcpyAsync(s_dev + r0 * s_row, hs, nr * s_row, cudaMemcpyHostToDevice, st));
                        });
-    em.q = q_dev;
-    em.s = s_dev;
     auto* gains = upload_expert_scales();
-    em.rs = gains;
+    em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {q_dev, s_dev, nullptr, gains});
     if (cold) cold->resident = {q_dev, s_dev, gains};
     return experts_[ws] = em;
   }
@@ -1205,10 +1204,9 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
                                               st));
                          if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, st));
                        });
-    em.blk = block_mat(data, scales, v->dtype, int(total_rows), weights_[w].activations);
-    em.blk.e8 = e8;
     auto* gains = upload_expert_scales();
-    em.rs = gains;
+    em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
+                       {data, reinterpret_cast<const uint8_t*>(scales), e8, gains});
     if (cold) cold->resident = {data, scales, gains};
     return experts_[ws] = em;
   }
@@ -1254,9 +1252,9 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
       }
     }
   }
-  em.w = dst;
   auto* gains = upload_expert_scales();
-  em.rs = gains;
+  em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
+                     {reinterpret_cast<const uint8_t*>(dst), nullptr, nullptr, gains});
   if (cold) cold->resident = {dst, nullptr, gains};
   return experts_[ws] = em;
 }

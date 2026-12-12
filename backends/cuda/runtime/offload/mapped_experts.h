@@ -17,6 +17,25 @@
 #include <thread>
 
 namespace flyx::cuda {
+// The planes an ExpertMat holds, which its pointers say once bound: NVFP4's q and s, packed blocks' data, scales and
+// E8M0 exponents, bf16 rows' w, and the per-expert float32 scales rs.  A paged group's binding sets these and no other.
+struct ExpertMatPlanes {
+  bool w = false, q = false, s = false, blk_data = false, blk_scales = false, blk_e8 = false, rs = false;
+  static ExpertMatPlanes of(const ExpertMat& m) {
+    ExpertMatPlanes p;
+    p.w = m.w != nullptr;
+    p.q = m.q != nullptr;
+    p.s = m.s != nullptr;
+    p.blk_data = m.blk.data != nullptr;
+    p.blk_scales = m.blk.scales != nullptr;
+    p.blk_e8 = m.blk.e8 != nullptr;
+    p.rs = m.rs != nullptr;
+    return p;
+  }
+  bool data() const { return w || q || blk_data; }
+  bool scales() const { return s || blk_scales; }
+  bool operator==(const ExpertMatPlanes&) const = default;
+};
 // Every round sees stable projection addresses. At quiescence, equally sized pages can exchange
 // physical backing across weights without increasing the device budget or changing any value.
 struct MappedExpertPair {
@@ -231,6 +250,16 @@ public:
     ExpertMat up_template;
     size_t up_data_stride = 0, up_scales_stride = 0;
     size_t up_data_off = 0, up_scales_off = 0, up_rs_off = 0;
+    // How bind() places the templates' planes in a group's object.  Not described (describe_paged_group's templates,
+    // the opened layer's matrices): every plane a template points at.  described (paged_group_layout, from the model
+    // description before any open): the templates carry every field but no address; their planes are *_planes, the
+    // ones expert_mat would have set (expert_mat_planes).  Readers that test a template's pointers for its kind
+    // (bind_weights' cold_cpu_mat_dtype) read the bound group's matrices or *_planes on a described layout.
+    bool described = false;
+    ExpertMatPlanes gu_planes, up_planes, dn_planes;
+    // A group's matrices of `count` experts bound to its object at `base`: gate|up (or a separately stored gate),
+    // down, and a separately stored up on planes of its own (else none).  bind_weights' bind_paged_group_mats.
+    void bind(PagedExpertGroup& pg, uint8_t* base, int count) const;
   };
   PagedGroupLayout describe_paged_group(const MappedExpertPair& pair, int group_experts) const;
   // Copy logical experts [first_expert, first_expert + count) into `dst` (un-permuting physical slots to logical IDs).

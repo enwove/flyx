@@ -175,30 +175,13 @@ struct ExpertLayer {
   }
 };
 
-void bind_expert_mat(ExpertMat& mat, uint8_t* base, size_t data_off, size_t scales_off, size_t rs_off, bool has_rs) {
-  if (mat.w) mat.w = reinterpret_cast<bf16*>(base + data_off);
-  if (mat.q) mat.q = base + data_off;
-  if (mat.blk.data) mat.blk.data = base + data_off;
-  if (mat.s) mat.s = base + scales_off;
-  if (mat.blk.scales) mat.blk.scales = reinterpret_cast<const uint16_t*>(base + scales_off);
-  if (has_rs && mat.rs) mat.rs = reinterpret_cast<float*>(base + rs_off);
-}
-
-// A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's): gate|up (or
-// a separately stored gate), down, and a separately stored up on planes of its own (else none).  Every binding of a
-// group (publish, a step's rebind, restore) goes through here, so the up moves with its object like gate and down.
+// A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's, or
+// paged_group_layout's from the model description): gate|up (or a separately stored gate), down, and a separately
+// stored up on planes of its own (else none).  Every binding of a group (publish, a step's rebind, restore) goes
+// through here, so the up moves with its object like gate and down.
 void bind_paged_group_mats(PagedExpertGroup& pg, const ExpertAddressSpace::PagedGroupLayout& lo, uint8_t* base,
                            int count) {
-  auto bind = [&](ExpertMat& mat, const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off) {
-    mat = tmpl;
-    mat.n_experts = count;
-    if (mat.blk.data) mat.blk.rows = count * mat.N;
-    bind_expert_mat(mat, base, data_off, scales_off, rs_off, lo.has_rs);
-  };
-  bind(pg.gate_up, lo.gu_template, lo.gu_data_off, lo.gu_scales_off, lo.gu_rs_off);
-  bind(pg.down, lo.dn_template, lo.dn_data_off, lo.dn_scales_off, lo.dn_rs_off);
-  if (lo.separate) bind(pg.up, lo.up_template, lo.up_data_off, lo.up_scales_off, lo.up_rs_off);
-  else pg.up = ExpertMat{};
+  lo.bind(pg, base, count);
 }
 
 // The layer's whole-layer matrices (every expert, group 0's pointers): the shape and dtype the predicates and the

@@ -3,6 +3,7 @@
 // including all review regression cases (F-01..F-15) and walk-vs-executor stats parity.
 #include "backends/cuda/backend.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
@@ -2223,6 +2224,59 @@ void test_pageable_guards_and_variable_size_ring() {
   }
 }
 
+// Every field of two expert matrices, addresses and blocks included.
+bool same_expert_mat(const ExpertMat& a, const ExpertMat& b) {
+  return a.n_experts == b.n_experts && a.N == b.N && a.w == b.w && a.q == b.q && a.s == b.s && a.rs == b.rs &&
+         a.blk.data == b.blk.data && a.blk.scales == b.blk.scales && a.blk.dtype == b.blk.dtype &&
+         a.blk.rows == b.blk.rows && a.blk.q8 == b.blk.q8 && a.blk.bf16 == b.blk.bf16 && a.blk.mxfp8 == b.blk.mxfp8 &&
+         a.blk.mxfp8_q8 == b.blk.mxfp8_q8 && a.blk.e8 == b.blk.e8;
+}
+
+// A described template (paged_group_layout): the opened layer's template's fields without its addresses.
+bool described_like(const ExpertMat& d, const ExpertMatPlanes& planes, const ExpertMat& opened) {
+  ExpertMat stripped = opened;
+  stripped.w = nullptr, stripped.q = nullptr, stripped.s = nullptr, stripped.rs = nullptr;
+  stripped.blk.data = nullptr, stripped.blk.scales = nullptr, stripped.blk.e8 = nullptr;
+  return same_expert_mat(d, stripped) && planes == ExpertMatPlanes::of(opened);
+}
+
+// The group layout made from the description alone (paged_group_layout: no MappedExpertPair, no address) against
+// describe_paged_group's on the opened layer: every stride, offset and flag, the templates' fields, and the matrices
+// bind_paged_group_mats makes of both at one real object base (a host buffer of the group's bytes), field by field,
+// each plane at base + its offset.  The gather flags are the opened layer's priced choice, not layout.
+void expect_described_template(const ExpertAddressSpace::PagedGroupLayout& lo, const PagedExpertLayer& layer, int G) {
+  const ExpertAddressSpace::PagedGroupLayout d = paged_group_layout(layer, G);
+  EXPECT(d.described && !lo.described);
+  EXPECT(d.separate == lo.separate && d.biased == lo.biased && d.has_rs == lo.has_rs && d.group_bytes == lo.group_bytes);
+  EXPECT(d.gu_data_stride == lo.gu_data_stride && d.gu_scales_stride == lo.gu_scales_stride &&
+         d.up_data_stride == lo.up_data_stride && d.up_scales_stride == lo.up_scales_stride &&
+         d.dn_data_stride == lo.dn_data_stride && d.dn_scales_stride == lo.dn_scales_stride);
+  EXPECT(d.gu_data_off == lo.gu_data_off && d.gu_scales_off == lo.gu_scales_off && d.gu_rs_off == lo.gu_rs_off &&
+         d.up_data_off == lo.up_data_off && d.up_scales_off == lo.up_scales_off && d.up_rs_off == lo.up_rs_off &&
+         d.dn_data_off == lo.dn_data_off && d.dn_scales_off == lo.dn_scales_off && d.dn_rs_off == lo.dn_rs_off);
+  EXPECT(described_like(d.gu_template, d.gu_planes, lo.gu_template) &&
+         described_like(d.dn_template, d.dn_planes, lo.dn_template));
+  if (lo.separate) EXPECT(described_like(d.up_template, d.up_planes, lo.up_template));
+  // the opened templates point at the layer's mapped planes; bound, both point into the object alone
+  std::vector<uint8_t> object(lo.group_bytes);
+  uint8_t* base = object.data();
+  PagedExpertGroup a, b;
+  lo.bind(a, base, G);
+  d.bind(b, base, G);
+  EXPECT(same_expert_mat(a.gate_up, b.gate_up) && same_expert_mat(a.down, b.down) && same_expert_mat(a.up, b.up));
+  auto at = [&](const ExpertMat& m, const ExpertMatPlanes& p, size_t data_off, size_t scales_off, size_t rs_off) {
+    const void* data = m.w ? static_cast<const void*>(m.w) : m.q ? static_cast<const void*>(m.q) : m.blk.data;
+    const void* scales = m.s ? static_cast<const void*>(m.s) : static_cast<const void*>(m.blk.scales);
+    return ExpertMatPlanes::of(m) == p && data == base + data_off && (!p.scales() || scales == base + scales_off) &&
+           (!p.rs || m.rs == reinterpret_cast<const float*>(base + rs_off)) && m.n_experts == G &&
+           (!p.blk_data || m.blk.rows == G * m.N) && data_off < lo.group_bytes;
+  };
+  EXPECT(at(b.gate_up, d.gu_planes, d.gu_data_off, d.gu_scales_off, d.gu_rs_off));
+  EXPECT(at(b.down, d.dn_planes, d.dn_data_off, d.dn_scales_off, d.dn_rs_off));
+  if (d.separate) EXPECT(at(b.up, d.up_planes, d.up_data_off, d.up_scales_off, d.up_rs_off));
+  else EXPECT(same_expert_mat(b.up, ExpertMat{}));
+}
+
 // B1 + B2 on a real migrated model opened with open_layout + set_resource_plan (production bind_weights, no from_test):
 // (1) Second prefill publish that flips a streamed weight object's tier is caught (throws tier mismatch).
 // (2) Floor/decode publish with empty host_pageable (-1) does not overwrite ObjectRecord::host_pageable.
@@ -2271,7 +2325,19 @@ void expect_described_groups(const flyx_model_desc& d, flyx_bmodel* m) {
              lo.has_rs == o.has_rs && lo.group_bytes == o.bytes);
       EXPECT(group_of(lo.gu_template, layer.gate_up, G) && group_of(lo.dn_template, layer.down, G) &&
              (!g.separate || group_of(lo.up_template, layer.up, G)));
+      expect_described_template(lo, layer, G);
     }
+    // paged_group_layout's refusals, before anything is laid: groups of no experts or of more than the layer's, and
+    // the planes the packer (expert_into) refuses, bf16 rows and E8M0 exponents
+    const int E = layer.gate_up.experts;
+    EXPECT(throws_type<std::invalid_argument>([&] { (void)paged_group_layout(layer, 0); }));
+    EXPECT(throws_type<std::invalid_argument>([&] { (void)paged_group_layout(layer, E + 1); }));
+    PagedExpertLayer bf16_rows = layer;
+    bf16_rows.down.layout.format = ExpertLayout::bf16_rows;
+    EXPECT(throws_type<std::runtime_error>([&] { (void)paged_group_layout(bf16_rows, E); }));
+    PagedExpertLayer e8 = layer;
+    e8.gate_up.layout.e8_row = 32;
+    EXPECT(throws_type<std::runtime_error>([&] { (void)paged_group_layout(e8, E); }));
   }
   EXPECT(layers > 0);
 }
