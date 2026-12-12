@@ -159,14 +159,29 @@ struct UnifiedPlan {
   // solve_prefill_residency walks of the automatic wide candidates in plan() -- never the analytical shape ranker,
   // stay-at-home walks/quotes, the steady R_home solve, or a hand plan (all three keep their defaults on the steady,
   // manual and short-prompt early exits, which never consult the policy). prefill_solver_walks_evaluated counts
-  // walks spent by this plan() call, so a wide cache hit reports 0 here (cache_hit distinguishes it).
-  // *_budget_exhausted / *_exact describe the solver search that produced this result (on a hit, the stored search
-  // that produced the cached result): exact is true only when every shape this planner offered completed in an
-  // exact, untruncated solver batch, so a trimmed top-shape pick never claims exactness over the full shape
-  // domain and a truncated search (or a stay-at-home winner) is never exact.
+  // every solver walk spent by this call (the main search and, when it runs, the depth probe below). A wide cache
+  // hit spent none, so it reports 0 here and 0 probe walks (cache_hit distinguishes it); every other statistic
+  // below is retained from the stored plan on a hit and still describes the search that produced that result.
+  // prefill_solver_budget_exhausted reports only the main search's shared walk budget (PrefillSearchPolicy::
+  // max_walks, over every main batch): the probe's own internal cap is reported separately as
+  // prefill_depth_probe_truncated and never sets this flag. prefill_solver_exact aggregates both searches and is
+  // stricter: exact is true only when every shape this planner offered completed in an exact, untruncated solver
+  // batch and, when a probe ran, the probe was exact and untruncated too (a truncated probe, won or not, is
+  // never exact), so a trimmed top-shape pick never claims exactness over the full shape domain and a
+  // truncated search (or a stay-at-home winner) is never exact.
   size_t prefill_solver_walks_evaluated = 0;
   bool prefill_solver_budget_exhausted = false;
   bool prefill_solver_exact = false;
+  // The production-default ring-depth probe (PrefillSearchPolicy below): the (pull, stage) it re-solved the first
+  // search's winning shape at (pull 0: no probe ran), its walks (also inside prefill_solver_walks_evaluated; 0 on a
+  // cache hit), whether its own cap of the first search's walks cut it, and whether its winner replaced the first.
+  // A truncated probe may still replace it when it produced a complete feasible quote strictly better by
+  // better_keys; a partial (infeasible) quote from a truncated, refused or failed probe never does.
+  int prefill_depth_probe_pull = 0;
+  int prefill_depth_probe_stage = 0;
+  size_t prefill_depth_probe_walks = 0;
+  bool prefill_depth_probe_truncated = false;
+  bool prefill_depth_probe_won = false;
 };
 
 // Callbacks connecting UnifiedPlanner to a model's manifest & per-step work without leaking models/ into core/plan/.
@@ -200,6 +215,18 @@ struct HomeAmortization {
 // is the solver's per-seed knapsack cap (production 14; 0 reads as the solver default). max_walks is one budget
 // shared by every solver batch of the call (first batch, ranked retry, min_shape_rows rounds): 0 = unlimited.
 // The steady R_home solve, hand plans and the short-prompt stay-at-home exit never read this policy.
+// Only the default policy (== PrefillSearchPolicy{}) with no PlanRequest::candidate_shapes adds one heuristic probe
+// after that search, which runs whole and unchanged first: when its winner's quote exposes transfer time and
+// propose_deeper_prefill_depth (residency_solver.h) replays a deeper (pull, stage) faster on that winner's walk, one
+// more solver batch searches residency at exactly that depth on the winner's shape only, capped at the walks the first
+// search spent (never 0 = unlimited) and counted with them. The pull it searches is bounded by the first winner's
+// quote pull_ahead_limit -- the minimum over its source manifest and every actual pass -- never by the source
+// manifest alone, so a short tail caps the depth even when the source admits more. Its winner replaces the first
+// one only when it holds a complete feasible quote strictly better by better_keys: a truncated probe may
+// therefore still win on such a quote, while a partial quote (truncated, refused or failed) never does, and
+// without a complete strictly-better quote the first winner stands untouched.
+// Not a proof over deeper depths (other shapes and depths stay unsearched); exact also needs the probe exact and
+// untruncated. An explicit {1} x {2} policy is the same first search without the probe (the A/B control).
 struct PrefillSearchPolicy {
   std::vector<int> candidate_pull_ahead;   // empty = production {1}
   std::vector<int> candidate_stage_ahead;  // empty = production {2}

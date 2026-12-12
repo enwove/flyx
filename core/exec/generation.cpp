@@ -2203,6 +2203,14 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     const int remaining = std::max(1, n_ - pos_);
     plan::WorkBatch work = unified_work_batch(remaining, pos_, false);
     work.prefill_passes = unified_prefill_inputs(align);
+    // Verbose only, and only this generation's first prefill solve (unified_prefill_plan_ still unset): the planner's
+    // home-cache counters around the call, so the log below can say whether the R_home seeded at load was hit. This
+    // runs in the caller's resource_plan_mu_ critical section, as every solve does, so the plain counters cannot
+    // move under the reads and no other solve interleaves the delta; nothing is read on any other step.
+    const plan::UnifiedPlanner* const home_planner =
+        (e_->options().verbose && !unified_prefill_plan_.ok) ? unified_loop_.context().planner : nullptr;
+    const uint64_t home_hits_before = home_planner ? home_planner->home_cache_hits() : 0;
+    const uint64_t home_misses_before = home_planner ? home_planner->home_cache_misses() : 0;
     const exec::PreparedStep prep = unified_loop_.prepare_step(work, read_limits);
     result_.plan_ms += prep.plan_ms;
     if (!prep.ok) {
@@ -2217,14 +2225,26 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     unified_prefill_plan_ = prep.plan;
     if (e_->options().verbose) {
       const auto& sh = prep.plan.shape;
+      const std::string home_tail =
+          home_planner ? (" | home_cache_dhit=" + std::to_string(home_planner->home_cache_hits() - home_hits_before) +
+                          " home_cache_dmiss=" +
+                          std::to_string(home_planner->home_cache_misses() - home_misses_before) + " wide_hit=" +
+                          std::to_string(prep.plan.cache_hit ? 1 : 0))
+                       : std::string{};
       log::info("flyx: unified plan (rows=%d, pos=%lld): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
                 "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_home=%.1f ms | held=%.1f MiB | "
-                "passes=%d width=%d first=%d",
+                "passes=%d width=%d first=%d | walk_pull=%d walk_stage=%d solver_walks=%zu "
+                "probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d probe_won_in_solver=%d%s",
                 remaining, (long long)pos_, prep.passes->planned_pass(),
                 sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
                 prep.plan.cache_hit ? 1 : 0, prep.plan_ms, prep.allocate_ms, prep.plan.move_in_ms, prep.plan.exec_ms,
                 prep.plan.move_home_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20),
-                prep.passes->passes(), prep.passes->width(), prep.passes->first().rows);
+                prep.passes->passes(), prep.passes->width(), prep.passes->first().rows,
+                prep.plan.walk_plan.pull_ahead, prep.plan.walk_plan.stage_ahead,
+                prep.plan.prefill_solver_walks_evaluated, prep.plan.prefill_depth_probe_pull,
+                prep.plan.prefill_depth_probe_stage, prep.plan.prefill_depth_probe_walks,
+                prep.plan.prefill_depth_probe_truncated ? 1 : 0, prep.plan.prefill_depth_probe_won ? 1 : 0,
+                home_tail.c_str());
     }
     sched.begin(*prep.passes);
     if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);

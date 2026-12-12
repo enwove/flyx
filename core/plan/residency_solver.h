@@ -229,6 +229,40 @@ PassTiming price_walk_pass(const interfaces::ResourceManifest& manifest, const W
                            const WalkResult& walk_result, const PrefillStepSpeeds& speeds,
                            const DecodeTransitionContext* transition = nullptr);
 
+// A deeper ring than a solved candidate's own (pull_ahead, stage_ahead) worth one more joint solve: a heuristic, never
+// a proof, and never a price (the caller re-solves residency at the proposed depth and prices every pass as usual).
+// `manifest` is the manifest `walk` was made over (only its objects' sizes are read, for the publish map below).
+// Read from `walk`, the candidate's walk under `plan`, and `speeds` of the same manifest: per use step u, its pull
+// (h2d bytes / pcie_h2d_bytes_per_ms; a pull issued at step s is used at s + plan.pull_ahead, the before-first ones
+// kept whole in the startup pull), its stage (pageable bytes / stage_bytes_per_ms) and each step's write-back
+// (d2h bytes / pcie_d2h_bytes_per_ms, on the same copy FIFO as the pulls). Step 0's VMM is reduced by exactly the
+// publish map price_walk_pass subtracts (each resident object rounded to granules on its own, plus the streaming
+// arena), so a startup pull is never hidden behind publish time the pricer does not count.
+//
+// Depths are not swept exhaustively. For a sweep from lo to hi the candidates are lo+1, lo+2, lo+4, ... (geometric
+// spacing, the neighbour first), the coverage estimate below when it lies inside, and hi itself, deduplicated:
+// O(log n) depths, each replayed in O(n), O(n log n) overall, with no monotonicity assumed and the strict minimum
+// kept (the smallest depth within the tie band). The coverage estimate for a pull is the fewest steps of compute
+// right before its use that cover its pull time, max over uses (for a stage: right before its pull's issue step, at
+// the pull depth just chosen); it ignores work ahead of it on its lane (write-backs on the FIFO), so it is a
+// candidate only -- neither a strict upper bound (lane waits can need more) nor ever the search limit. The pull
+// sweep runs deeper than the source pull at the source stage, bounded by pull_limit and the step count; the stage
+// sweep then runs deeper than the source stage at that pull, to at most the step count, and only when something is
+// staged at a measurable stage rate. The replay is price_walk_pass's three lanes at their nominal issue points
+// (GPU, copy FIFO, CPU stage; the startup is one merged pull every step below the pull depth waits for in full),
+// with no prev write-back stage clamp, no host DDR cap, and in-place reads priced additively off the link.
+// nullopt: nothing deeper replays faster, no transfer to hide, or inputs it cannot read (no steps, speeds of
+// another length, a non-finite or negative step time, no H2D rate, a pull past the last step).
+struct DeeperDepthProposal {
+  int pull_ahead = 1;
+  int stage_ahead = 0;          // the source's raw stage_ahead when nothing is pageable (0 = pull_ahead)
+  double replay_ms = 0.0;       // the replay at the proposal (heuristic, never compared with a quote)
+  double source_replay_ms = 0.0;  // the replay at the source depths
+};
+std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const interfaces::ResourceManifest& manifest,
+                                                                 const WalkPlan& plan, const WalkResult& walk,
+                                                                const PrefillStepSpeeds& speeds, int pull_limit);
+
 // Serializes a HandPlan into the canonical JSON schema accepted by parse_hand_plan_json (tools/plans/*.json).
 std::string format_hand_plan_json(const HandPlan& plan, const std::string& description = {});
 

@@ -91,6 +91,23 @@ uint64_t ceil_granules(uint64_t bytes, uint64_t gran) {
   return (bytes + gran - 1) / gran;
 }
 
+// The one-time publish map priced out of step 0: the streaming arena plus each resident object rounded to granules
+// on its own (never the resident total rounded once). price_walk_pass publishes exactly this and the depth replay
+// subtracts exactly this, so the two never disagree about how much of step 0's VMM is publish rather than pass
+// time. 0 without a VMM model.
+double publish_vmm_ms(const ResourceManifest& manifest, const WalkPlan& plan, const WalkResult& walk,
+                      const PrefillStepSpeeds& speeds) {
+  if (!speeds.vmm.has_value() || !speeds.vmm->valid()) return 0.0;
+  const uint64_t gran = speeds.vmm->granule_bytes;
+  uint64_t pub_granules = ceil_granules(walk.stream_arena_bytes, gran);
+  for (const auto& o : manifest.objects) {
+    if (size_t(o.id) < plan.keep.size() && plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
+      pub_granules += ceil_granules(o.bytes, gran);
+    }
+  }
+  return double(pub_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule);
+}
+
 uint64_t held_vram_of(const WalkResult& wr) {
   return wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
 }
@@ -1653,18 +1670,8 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   const double link_cap = std::max(h2d_rate, mapped_rate);
 
   // Separate one-time publish VMM (resident objects + streaming arena mapped at load_plan) from per-step pass VMM
-  // (workspace delta resizes + Keep::lent map/unmap).
-  if (speeds.vmm.has_value() && speeds.vmm->valid()) {
-    const uint64_t gran = speeds.vmm->granule_bytes;
-    uint64_t pub_granules = ceil_granules(walk_result.stream_arena_bytes, gran);
-    for (const auto& o : manifest.objects) {
-      if (size_t(o.id) < plan.keep.size() && plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
-        pub_granules += ceil_granules(o.bytes, gran);
-      }
-    }
-    out.vmm_publish_ms =
-        double(pub_granules) * (speeds.vmm->map_ms_per_granule + speeds.vmm->access_ms_per_granule);
-  }
+  // (workspace delta resizes + Keep::lent map/unmap): publish_vmm_ms, shared with the depth replay.
+  out.vmm_publish_ms = publish_vmm_ms(manifest, plan, walk_result, speeds);
 
   size_t stage_pieces = walk_result.stage_before_first.size();
   for (const StepWalk& sw : walk_result.steps) stage_pieces += sw.stage.size();
@@ -3453,6 +3460,199 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
     emit_hand_plan(input.build_manifest(win), input, win, &best);
   }
   best.evaluated_shapes = std::move(summaries);
+  return best;
+}
+
+std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceManifest& manifest,
+                                                                 const WalkPlan& plan, const WalkResult& walk,
+                                                                const PrefillStepSpeeds& speeds, int pull_limit) {
+  const size_t n = walk.steps.size();
+  if (n < 2 || !walk.valid || speeds.step_compute_ms.size() != n) return std::nullopt;
+  const auto rate_or_zero = [](double r) { return (std::isfinite(r) && r > 0.0) ? r : 0.0; };
+  const double h2d_rate = rate_or_zero(speeds.pcie_h2d_bytes_per_ms);
+  if (h2d_rate <= 0.0) return std::nullopt;
+  // price_walk_pass prices write-backs at the H2D rate when no D2H rate was measured.
+  const double d2h_rate = rate_or_zero(speeds.pcie_d2h_bytes_per_ms) > 0.0 ? speeds.pcie_d2h_bytes_per_ms : h2d_rate;
+  const double stage_rate = rate_or_zero(speeds.stage_bytes_per_ms);  // 0: stages unpriced here
+  const double mapped_rate = rate_or_zero(speeds.pcie_mapped_bytes_per_ms) > 0.0 ? speeds.pcie_mapped_bytes_per_ms
+                                                                                  : h2d_rate;
+  // Depths in int64 throughout: a source depth of INT_MAX plus one never overflows, and every depth at or past the step
+  // count replays the same (all pulls, resp. all stages, before the pass), so the replay clamps to n.
+  const int64_t n64 = int64_t(std::min<size_t>(n, size_t(std::numeric_limits<int>::max())));
+  const int64_t p0 = std::max<int64_t>(1, plan.pull_ahead);
+  const int64_t s0 = plan.stage_ahead > 0 ? int64_t(plan.stage_ahead) : p0;
+  const int64_t p_limit = std::max<int64_t>(1, std::min<int64_t>(pull_limit, n64));
+  const auto pageable = [&](int id) -> bool {
+    if (id < 0) return false;
+    const size_t i = size_t(id);
+    if (i < plan.host_tier.size() && plan.host_tier[i] != int8_t(FLYX_RES_HOST_UNSPECIFIED)) {
+      return plan.host_tier[i] == int8_t(FLYX_RES_HOST_PAGEABLE);
+    }
+    return i < plan.host_pageable.size() && plan.host_pageable[i] != 0;
+  };
+
+  // Per step: compute (in-place reads added uncontended), VMM, write-back (a copy-FIFO job only when the step writes
+  // something back, as end_step issues it). Per use step u >= p0: its pull and stage, and whether a pull exists at all
+  // (an empty pull_for_next issues no copy job: it neither waits behind an earlier write-back nor moves the FIFO).
+  // pull_before_first serves the uses below p0 and is kept whole: at every replayed depth P >= p0 those uses stay
+  // before the pass, in the one merged startup pull, whatever their split.
+  std::vector<double> comp(n), vmm(n), wb(n, 0.0), pull(n, 0.0), stage(n, 0.0);
+  std::vector<uint8_t> has_pull(n, 0), has_wb(n, 0);
+  double first_pull_ms = 0.0;
+  double first_stage_ms = 0.0;
+  const bool first_has_pull = !walk.pull_before_first.empty();
+  bool any_pull = first_has_pull;
+  bool any_stage = false;
+  const auto add_pieces = [&](const std::vector<Piece>& pieces, double* pull_ms, double* stage_ms) {
+    for (const Piece& p : pieces) {
+      *pull_ms += double(p.bytes) / h2d_rate;
+      if (pageable(p.object)) {
+        any_stage = true;
+        if (stage_rate > 0.0) *stage_ms += double(p.bytes) / stage_rate;
+      }
+    }
+  };
+  add_pieces(walk.pull_before_first, &first_pull_ms, &first_stage_ms);
+  for (size_t s = 0; s < n; ++s) {
+    const StepWalk& sw = walk.steps[s];
+    const double c = speeds.step_compute_ms[s];
+    if (!std::isfinite(c) || c < 0.0) return std::nullopt;
+    comp[s] = c + (sw.host_read_bytes > 0 ? double(sw.host_read_bytes) / mapped_rate : 0.0);
+    vmm[s] = std::isfinite(sw.vmm_overhead_ms) ? std::max(0.0, sw.vmm_overhead_ms) : 0.0;
+    if (!sw.write_back.empty()) {
+      has_wb[s] = 1;
+      wb[s] = double(sw.d2h_after) / d2h_rate;
+    }
+    if (sw.pull_for_next.empty()) continue;
+    if (p0 >= n64 || s + size_t(p0) >= n) return std::nullopt;  // a pull past the last step
+    const size_t use = s + size_t(p0);  // issue step s, use step s + pull_ahead (resource_walk's pull_step)
+    has_pull[use] = 1;
+    any_pull = true;
+    add_pieces(sw.pull_for_next, &pull[use], &stage[use]);
+  }
+  if (!any_pull) return std::nullopt;  // nothing pulled: nothing a deeper ring could hide
+  // price_walk_pass takes the one-time publish map out of step 0's VMM; subtract the same publish_vmm_ms here
+  // (each resident object of `manifest` rounded on its own, never the walk's resident total rounded once, which
+  // would leave publish time on step 0 to hide a startup pull the pricer exposes).
+  vmm[0] = std::max(0.0, vmm[0] - publish_vmm_ms(manifest, plan, walk, speeds));
+
+  // Fewest steps of compute right before `end` covering `need` ms; `end` when even all of them do not (0 at step 0).
+  std::vector<double> prefix(n + 1, 0.0);
+  for (size_t s = 0; s < n; ++s) prefix[s + 1] = prefix[s] + comp[s];
+  const auto cover = [&](size_t end, double need) -> size_t {
+    if (end == 0 || need <= 0.0) return 0;
+    const double target = prefix[end] - need;
+    const auto it = std::upper_bound(prefix.begin(), prefix.begin() + std::ptrdiff_t(end), target);
+    if (it == prefix.begin()) return end;
+    return end - size_t(it - prefix.begin() - 1);
+  };
+
+  // Three lanes at price_walk_pass's nominal issue points. start_pass(): the stages of every use below P + S on the CPU
+  // lane at 0 (in use order), then ONE startup pull job holding every use below P (copy FIFO at 0, after all its
+  // stages); every step below P waits for that whole job, as the pricer's reads_first_pull does. begin_step(s) at
+  // the step's compute start: the stage for use s + P + S, then the pull for use s + P (after its stage; none issued
+  // when that use pulls nothing: its step then waits for nothing, like the pricer's empty pull ending at issue).
+  // end_step(s): the write-back on the same FIFO. Not modelled: the stage's wait on an earlier write-back of the same
+  // object (and resource_walk's prev_wb stage clamp), the host DDR cap, in-place reads sharing the link.
+  std::vector<double> pull_end(n, 0.0), stage_end(n, 0.0);
+  const auto replay = [&](int64_t pull_ahead, int64_t stage_ahead) -> double {
+    const size_t P = size_t(std::min(std::max<int64_t>(pull_ahead, 1), n64));
+    const size_t S = size_t(std::min(std::max<int64_t>(stage_ahead, 1), n64));
+    const size_t first_uses = std::min(n, P);
+    const size_t first_staged = std::min(n, P + S);
+    const size_t p0u = size_t(std::min(p0, n64));
+    double cpu = 0.0;
+    double link = 0.0;
+    double first_ready = 0.0;  // the startup pull's stages done
+    if (first_stage_ms > 0.0) first_ready = cpu += first_stage_ms;
+    for (size_t u = 0; u < n; ++u) stage_end[u] = pull_end[u] = 0.0;
+    for (size_t u = p0u; u < first_staged; ++u) {
+      if (stage[u] > 0.0) {
+        stage_end[u] = cpu += stage[u];
+        if (u < first_uses) first_ready = stage_end[u];
+      }
+    }
+    bool first_job = first_has_pull;
+    double first_ms = first_pull_ms;
+    for (size_t u = p0u; u < first_uses; ++u) {
+      if (!has_pull[u]) continue;
+      first_job = true;
+      first_ms += pull[u];
+    }
+    const double first_end = first_job ? (link = first_ready + first_ms) : 0.0;
+    for (size_t u = 0; u < first_uses; ++u) pull_end[u] = first_end;
+    double gpu = 0.0;
+    for (size_t s = 0; s < n; ++s) {
+      const double start = std::max(gpu + vmm[s], pull_end[s]);
+      const size_t su = s + P + S;
+      if (su < n && stage[su] > 0.0) stage_end[su] = cpu = std::max(cpu, start) + stage[su];
+      const size_t pu = s + P;
+      if (pu < n) {
+        if (has_pull[pu]) {
+          pull_end[pu] = link = std::max({link, start, stage_end[pu]}) + pull[pu];
+        } else {
+          pull_end[pu] = start;  // no job: ends at issue, the FIFO untouched
+        }
+      }
+      gpu = start + comp[s];
+      if (has_wb[s]) link = std::max(link, gpu) + wb[s];
+    }
+    return std::max({gpu, link, cpu});
+  };
+
+  // Candidate depths in (lo, hi]: the neighbour lo + 1, geometric steps lo + 2^k, the bound read off the walk (when
+  // inside), and hi itself; ascending, deduplicated. O(log n) replays of O(n) each, whatever the shape of the replay
+  // curve over depth (no monotonicity assumed: each candidate is replayed, the strict minimum kept).
+  const auto candidates = [](int64_t lo, int64_t hi, int64_t bound) {
+    std::vector<int64_t> out;
+    if (hi <= lo) return out;
+    for (int64_t step = 1; step > 0 && step <= hi - lo; step *= 2) out.push_back(lo + step);
+    if (bound > lo && bound <= hi) out.push_back(bound);
+    out.push_back(hi);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+  };
+
+  // The pull bound: per use u >= p0, the fewest steps of compute right before u that cover its pull (ignores the
+  // write-backs sharing the FIFO, hence one candidate, never the search limit).
+  size_t p_need = size_t(std::min(p0, n64));
+  for (size_t u = size_t(std::min(p0, n64)); u < n; ++u) {
+    if (has_pull[u]) p_need = std::max(p_need, cover(u, pull[u]));
+  }
+
+  DeeperDepthProposal best;
+  int64_t best_p = p0;
+  int64_t best_s = s0;
+  best.source_replay_ms = best.replay_ms = replay(p0, s0);
+  const double tie = 1e-9 * std::max(1.0, best.source_replay_ms);
+  for (const int64_t p : candidates(p0, p_limit, int64_t(p_need))) {
+    const double ms = replay(p, s0);
+    if (ms < best.replay_ms - tie) {
+      best.replay_ms = ms;
+      best_p = p;
+    }
+  }
+  if (any_stage && stage_rate > 0.0) {
+    // A stage for use u is issued stage_ahead steps before its pull's issue step u - pull_ahead.
+    const size_t at = size_t(std::min(best_p, n64));
+    size_t s_need = size_t(std::min(s0, n64));
+    for (size_t u = at; u < n; ++u) {
+      if (stage[u] > 0.0) s_need = std::max(s_need, cover(u - at, stage[u]));
+    }
+    for (const int64_t st : candidates(s0, n64, int64_t(s_need))) {
+      const double ms = replay(best_p, st);
+      if (ms < best.replay_ms - tie) {
+        best.replay_ms = ms;
+        best_s = st;
+      }
+    }
+  }
+  if (best_p == p0 && best_s == s0) return std::nullopt;
+  // A changed depth is at most p_limit (pull) or the step count (stage), both within int.
+  best.pull_ahead = int(best_p);
+  best.stage_ahead = int(std::min<int64_t>(best_s, std::numeric_limits<int>::max()));
+  if (!any_stage) best.stage_ahead = plan.stage_ahead;  // nothing staged: the source's raw depth (0 = pull_ahead)
   return best;
 }
 

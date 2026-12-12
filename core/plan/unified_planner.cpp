@@ -470,7 +470,12 @@ bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
 // The one pricing of every prefill entry of a plan() call (prefill_pricing.h): a manual plan, a stay-at-home plan and
 // each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
 // host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and R_home
-// as the decode layout resumed after the last pass.  Holds references into the call: never outlives it.
+// as the decode layout resumed after the last pass.  Holds references into the call: never outlives it.  Actual pass
+// manifests this pricer builds itself are reused within this one call only (cached_pass_manifest): a shape priced
+// again (the solver's search, then the depth probe on its winner) asks for the very same pass requests, and building
+// them again was the duplicate.  The cache is small and bounded, keyed by the complete request, and holds only
+// independently owned, usable builds -- never a caller's borrowed manifest, never a refused or empty one, and nothing
+// across calls.  Budgets, projections, walks and prices are still read and made per pricing and per quote.
 class PrefillPricer {
  public:
   PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& r_home, const MoveInSource& move_src)
@@ -516,8 +521,10 @@ class PrefillPricer {
 
   // The pricing of the work under `shape`, or nullptr when its passes are refused (*err says why).  `own` (nullable):
   // a manifest the caller built for the shape from `own_req`; the pass whose bind asks for that very request prices on
-  // that object (on a one-pass split a candidate walked on it is then not walked again).  Every other pass manifest is
-  // built here, once.  A pricing that is not ok() refuses every quote with its error.
+  // that object (on a one-pass split a candidate walked on it is then not walked again), and that object is returned
+  // for this pricing only -- a caller's borrowed manifest (the solver's `&m`) is never put in the reuse cache below,
+  // where it could dangle.  Every other pass manifest is built here, once per distinct request in this call (see
+  // cached_pass_manifest).  A pricing that is not ok() refuses every quote with its error.
   std::shared_ptr<const PrefillPricing> make(const HandPlanShape& shape, std::shared_ptr<const ResourceManifest> own,
                                              const ManifestRequest* own_req, std::string* err) const {
     PrefillPassSplit sp;
@@ -527,7 +534,7 @@ class PrefillPricer {
     in.pass_manifest = [&](const PrefillPass& p) -> std::shared_ptr<const ResourceManifest> {
       const ManifestRequest mr = pass_request(p, shape);
       if (own && own_req && same_manifest_request(mr, *own_req)) return own;
-      return std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
+      return cached_pass_manifest(mr);
     };
     in.speeds = req_.speeds;
     in.estimate_step_work = req_.estimate_step_work;
@@ -585,6 +592,46 @@ class PrefillPricer {
     mr.context = ctx;
     return mr;
   }
+
+  // An actual pass manifest for `mr`, built here and reused within this plan() call only: the same shape priced
+  // again (the depth probe re-solves the winner's shape through a fresh PrefillPricing) asks for the same pass
+  // requests, and rebuilding them re-emitted identical thousand-object manifests.  Equality is the complete
+  // same_manifest_request (phase, order, rows, pass/sub rows, absolute position, context, session, round width,
+  // speculation, KV mode and geometry, expert group, graph/gather/ring), so a pass at another position or context
+  // never takes another segment's manifest -- its tail keeps its own build and its own price.  Only manifests built
+  // by this pricer and independently owned (the shared_ptr just made) enter, and only usable ones: a refused or
+  // empty manifest is returned uncached, so every pricing re-reads its refusal.  The cache is a small LRU bounded
+  // to kPassManifestCacheCap entries whatever the prompt's segment count: lookup scans at most that many complete
+  // requests (never O(segments^2)), eviction drops the least recently used, and a pricing that holds a manifest
+  // keeps it alive through its own shared_ptr after eviction.  Nothing here reuses a budget, a projection, a walk
+  // or a price: PrefillPricing still reads each pass shape's live budget and quotes still walk and price every pass.
+  std::shared_ptr<const ResourceManifest> cached_pass_manifest(const ManifestRequest& mr) const {
+    for (PassEntry& e : pass_cache_) {
+      if (same_manifest_request(e.request, mr)) {
+        e.last_use = ++pass_cache_tick_;
+        return e.manifest;
+      }
+    }
+    std::shared_ptr<const ResourceManifest> built =
+        std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
+    if (!built->refusal.empty() || built->objects.empty() || built->steps.empty()) return built;
+    if (pass_cache_.size() >= kPassManifestCacheCap) {
+      const auto lru = std::min_element(pass_cache_.begin(), pass_cache_.end(),
+                                        [](const PassEntry& a, const PassEntry& b) { return a.last_use < b.last_use; });
+      pass_cache_.erase(lru);
+    }
+    pass_cache_.push_back(PassEntry{mr, built, ++pass_cache_tick_});
+    return built;
+  }
+
+  struct PassEntry {
+    ManifestRequest request;
+    std::shared_ptr<const ResourceManifest> manifest;
+    uint64_t last_use = 0;
+  };
+  static constexpr size_t kPassManifestCacheCap = 8;
+  mutable std::vector<PassEntry> pass_cache_;
+  mutable uint64_t pass_cache_tick_ = 0;
 
   const PlanRequest& req_;
   const UnifiedPlan& r_home_;
@@ -2039,7 +2086,10 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       ++wide_cache_hits_;
       UnifiedPlan cached = entry.plan;
       cached.cache_hit = true;
+      // Only the walk counts are spent-by-this-call statistics: zero both. The budget/exact flags and every probe
+      // field stay as stored, describing the search that produced the cached plan (see UnifiedPlan).
       cached.prefill_solver_walks_evaluated = 0;  // no solver walk was spent by this call (see UnifiedPlan)
+      cached.prefill_depth_probe_walks = 0;
       return cached;
     }
   }
@@ -2840,10 +2890,22 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     }
     return false;
   };
+  // The production-default depth probe (after the batches below): what it searched, spent and decided.
+  int depth_probe_pull = 0;  // 0: no probe ran
+  int depth_probe_stage = 0;
+  size_t depth_probe_walks = 0;
+  bool depth_probe_truncated = false;
+  bool depth_probe_won = false;
+  bool depth_probe_exact = true;  // no probe, or an exact untruncated one
   auto stamp_solver_stats = [&](UnifiedPlan& target, bool target_exact) {
     target.prefill_solver_walks_evaluated = solver_walks_spent;
     target.prefill_solver_budget_exhausted = solver_search_truncated;
     target.prefill_solver_exact = target_exact;
+    target.prefill_depth_probe_pull = depth_probe_pull;
+    target.prefill_depth_probe_stage = depth_probe_stage;
+    target.prefill_depth_probe_walks = depth_probe_walks;
+    target.prefill_depth_probe_truncated = depth_probe_truncated;
+    target.prefill_depth_probe_won = depth_probe_won;
   };
   auto run_solver_batch = [&](std::vector<HandPlanShape> batch_shapes) -> bool {
     if (batch_shapes.empty()) return false;
@@ -2935,10 +2997,62 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     solved.error = "UnifiedPlanner::plan: the solved plan has no feasible quote over its passes";
     solver_every_batch_exact = false;  // a winner this planner refuses proves nothing over its domain
   }
+  // The production-default depth probe (PrefillSearchPolicy): only the default policy with no explicit shapes, only
+  // after the search above ran whole and named a feasible winner whose quote exposes transfer time. One batch on that
+  // winner's shape at the one depth propose_deeper_prefill_depth replays faster, residency searched jointly at it and
+  // every candidate quoted over every pass (move-in, return home, budgets) as above. Its pull is bounded by the
+  // winner quote's pull_ahead_limit (its source manifest and every actual pass), so a short tail caps the depth
+  // below the source manifest's own bound. Its cap is the walks spent above (> 0, so never unlimited); its walks
+  // count with them, and its truncation is reported only as depth_probe_truncated (never as the main search's
+  // shared-budget flag, though exactness below still needs it exact). Only a complete feasible quote strictly
+  // better by better_keys replaces the winner -- a truncated probe holding one may therefore win, a partial
+  // quote never does, and a refusal or failure without one leaves the winner untouched.
+  if (req.prefill_policy == PrefillSearchPolicy{} && req.candidate_shapes.empty() && solved.ok &&
+      solved.prefill_quote && solved.prefill_quote->feasible && solved.prefill_quote->exposed_transfer_ms > 0.0 &&
+      solver_walks_spent > 0) {
+    const HandPlanShape win_shape = solved.hand_plan.shape;
+    const int pr = (win_shape.pass_rows > 0 && win_shape.pass_rows < win_shape.rows) ? win_shape.pass_rows
+                                                                                    : win_shape.rows;
+    const int sr =
+        (win_shape.order == ManifestOrder::layer_by_layer && win_shape.sub_rows > 0 && win_shape.sub_rows < pr)
+            ? win_shape.sub_rows
+            : 0;
+    std::optional<DeeperDepthProposal> deeper;
+    {
+      const ResourceManifest& wm = *cached_build_manifest_entry(win_shape.rows, win_shape.order, sr, pr).first;
+      PrefillStepSpeeds wsp;
+      std::string werr;
+      if (sin.build_speeds(wm, win_shape, &wsp, &werr)) {
+        deeper = propose_deeper_prefill_depth(wm, solved.walk_plan, solved.walk_result, wsp,
+                                              solved.prefill_quote->pull_ahead_limit);
+      }
+    }
+    if (deeper) {
+      ResidencySolverInput probe = sin;
+      probe.candidate_shapes = {win_shape};
+      probe.candidate_pull_ahead = {deeper->pull_ahead};
+      probe.candidate_stage_ahead = {deeper->stage_ahead};
+      probe.max_walks = solver_walks_spent;
+      ResidencySolverResult deep = solve_prefill_residency(probe);
+      depth_probe_pull = deeper->pull_ahead;
+      depth_probe_stage = deeper->stage_ahead;
+      depth_probe_walks = deep.walks_evaluated;
+      depth_probe_truncated = deep.budget_exhausted;
+      depth_probe_exact = deep.exact && !deep.budget_exhausted;
+      solver_walks_spent += deep.walks_evaluated;
+      if (deep.ok && deep.prefill_quote && deep.prefill_quote->feasible &&
+          better_keys(deep.prefill_quote->keys, solved.prefill_quote->keys)) {
+        solved = std::move(deep);
+        depth_probe_won = true;
+      }
+    }
+  }
   // The searches' exactness, at planner scope: every batch exact and untruncated, and every shape this planner
   // offered completed in one of those batches. A trimmed pick (top shapes searched, the rest of the ranked domain
   // never handed over) therefore never claims exactness over the full shape domain; a truncated search never does.
-  bool solver_search_exact = solver_any_batch_ran && solver_every_batch_exact && !solver_search_truncated;
+  // A probe adds its one depth on one shape: exact also needs it exact and untruncated (the union of both domains).
+  bool solver_search_exact =
+      solver_any_batch_ran && solver_every_batch_exact && !solver_search_truncated && depth_probe_exact;
   if (solver_search_exact) {
     for (const HandPlanShape& s : offered_shapes) {
       if (!contains_shape(completed_exact_shapes, s)) {

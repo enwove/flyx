@@ -19,7 +19,13 @@
 //     production default preserved), one walk budget shared across every solver batch (exactly spent is not
 //     truncated, a batch attempted past it spends none and is never unlimited), the wide cache keys the whole
 //     policy, and UnifiedPlan carries the solver's real walks/truncation (ranking and stay walks excluded, a
-//     cache hit spending none).
+//     cache hit spending none); the default depth probe obeys the winning quote's common pull bound (source and
+//     every actual pass, so a short tail caps it below the source manifest), wins only on a complete
+//     strictly-better quote (truncated probe or not), and a cache hit zeroes only the walk counts;
+//   * within one plan(), an actual pass manifest built by the pricer for a complete request (position and
+//     context included) is not rebuilt when the shape is priced again (search, then probe): the probe still
+//     really searches and prices every pass, a pass at another position never takes its manifest, and the
+//     short-tail winner/loser prices are preserved exactly.
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -1213,6 +1219,407 @@ void test_prefill_policy_depth_domains() {
               near(pd.total_cost_ms, px.total_cost_ms),
           "the default policy is exactly the explicit production {1} x {2} on the pageable fixture");
   }
+
+  // The production-default depth probe: the flip fixture with no explicit shapes (the planner's own candidates). The
+  // first search is the explicit {1} x {2} one (depth 1, 5.5 ms pass, 1.5 ms exposed); the probe re-solves its shape
+  // at depth 2 jointly with residency and wins at the oracle's 4 ms. Explicit {1} x {2}, a finite walk budget and a
+  // changed seed cap never probe.
+  auto auto_req = [&](uint64_t device_bytes, const PrefillSearchPolicy& pol) {
+    PlanRequest rq = make_custom_req(flip_manifest, flip_work, device_bytes, pol);
+    rq.candidate_shapes.clear();
+    return rq;
+  };
+  UnifiedPlanner ad_planner;
+  const UnifiedPlan ad = ad_planner.plan(auto_req(4 * kMiB, PrefillSearchPolicy{}));
+  const UnifiedPlan ax = UnifiedPlanner().plan(auto_req(4 * kMiB, production));
+  check(ad.ok && ax.ok, "the flip fixture plans automatically (errors: " + ad.error + " / " + ax.error + ")");
+  if (ad.ok && ax.ok) {
+    check(ax.prefill_depth_probe_pull == 0 && ax.prefill_depth_probe_walks == 0 && !ax.prefill_depth_probe_won,
+          "explicit {1} x {2}: the original contract, no probe");
+    check(ad.prefill_depth_probe_pull == 2 && ad.prefill_depth_probe_walks > 0 && !ad.prefill_depth_probe_truncated,
+          "default: the hidden B pull probes pull 2, untruncated");
+    check(ad.prefill_solver_walks_evaluated == ax.prefill_solver_walks_evaluated + ad.prefill_depth_probe_walks &&
+              ad.prefill_depth_probe_walks <= ax.prefill_solver_walks_evaluated,
+          "the first search is walk for walk the explicit one; the probe is counted and capped by it");
+    check(ad.prefill_depth_probe_won, "the depth-2 joint solve beats the depth-1 winner (4 ms against 5.5 ms)");
+    check(!ad.prefill_solver_budget_exhausted,
+          "the probe's internal cap never sets the main search's shared-budget flag (probe_truncated reports it)");
+    check(!ad.prefill_depth_probe_truncated || !ad.prefill_solver_exact,
+          "a truncated probe never claims solver exactness");
+    check(ad.total_cost_ms <= ax.total_cost_ms + 1e-9 * std::max(1.0, ax.total_cost_ms),
+          "the probe never makes the plan worse");
+    check(ad.walk_plan.pull_ahead == 2, "the probed plan really runs at pull 2 (not the depth-1 winner relabelled)");
+    check(best2 && near(ad.exec_ms, best2->pass_ms) && near(ad.exec_ms, 4.0) &&
+              ad.walk_plan.keep == f2.walk_plan.keep && near(ad.total_cost_ms, f2.total_cost_ms),
+          "the probe winner is the oracle's depth-2 plan at the oracle's price (A resident, B streamed, 4 ms)");
+    const UnifiedPlan again = ad_planner.plan(auto_req(4 * kMiB, PrefillSearchPolicy{}));
+    // Served from the wide cache when this fixture is stored there (then no walk is spent), else solved again alike.
+    const bool again_counts = again.cache_hit
+                                  ? (again.prefill_depth_probe_walks == 0 && again.prefill_solver_walks_evaluated == 0)
+                                  : (again.prefill_depth_probe_walks == ad.prefill_depth_probe_walks &&
+                                     again.prefill_solver_walks_evaluated == ad.prefill_solver_walks_evaluated);
+    check(again.ok && again_counts && again.walk_plan.pull_ahead == ad.walk_plan.pull_ahead &&
+              near(again.total_cost_ms, ad.total_cost_ms),
+          "the same planner serves the probed plan again (a hit spends no walk)");
+    const UnifiedPlan fresh = UnifiedPlanner().plan(auto_req(4 * kMiB, PrefillSearchPolicy{}));
+    check(fresh.ok && fresh.prefill_solver_walks_evaluated == ad.prefill_solver_walks_evaluated &&
+              fresh.prefill_depth_probe_pull == ad.prefill_depth_probe_pull &&
+              fresh.prefill_depth_probe_won == ad.prefill_depth_probe_won &&
+              fresh.walk_plan.keep == ad.walk_plan.keep && fresh.total_cost_ms == ad.total_cost_ms,
+          "the probe is deterministic");
+  }
+  PrefillSearchPolicy funded;  // default lists, a finite budget: the original contract
+  funded.max_walks = 100000;
+  const UnifiedPlan af = UnifiedPlanner().plan(auto_req(4 * kMiB, funded));
+  check(af.ok && ax.ok && af.prefill_depth_probe_pull == 0 &&
+            af.prefill_solver_walks_evaluated == ax.prefill_solver_walks_evaluated &&
+            near(af.total_cost_ms, ax.total_cost_ms),
+        "a finite walk budget never probes: the explicit production search, walk for walk");
+  PrefillSearchPolicy seeded;
+  seeded.max_seed_walks = 120;
+  const UnifiedPlan as = UnifiedPlanner().plan(auto_req(4 * kMiB, seeded));
+  check(as.ok && as.prefill_depth_probe_pull == 0, "a changed seed cap never probes");
+  // Ample device memory: both weights resident (or the stay-at-home exit), nothing to hide: no probe, no extra walk.
+  const UnifiedPlan bd = UnifiedPlanner().plan(auto_req(64 * kMiB, PrefillSearchPolicy{}));
+  const UnifiedPlan bx = UnifiedPlanner().plan(auto_req(64 * kMiB, production));
+  check(bd.ok && bx.ok && bd.prefill_depth_probe_pull == 0 && bd.prefill_depth_probe_walks == 0 &&
+            bd.prefill_solver_walks_evaluated == bx.prefill_solver_walks_evaluated &&
+            near(bd.total_cost_ms, bx.total_cost_ms),
+        "no transfer to hide: no probe and not one extra walk");
+
+  // Short-tail bound: the source manifest runs 5 steps and its replay wants pull 3 for B at step 3 (compute
+  // 1.5/0.5/1/1/1 ms, a 2 MiB pull: depth 1 exposes 1 ms, depth 2 exposes 0.5 ms, depth 3 none), but the work's
+  // passes under the only offered shape (pass_rows 16 with max_prefill_rows 16) end in a shortened tail whose
+  // manifest has fewer steps. The probe must obey the winning quote's common bound (source and every actual
+  // pass), not the source manifest's 5 steps: with a 2-step tail it searches pull 2; with a 1-step tail no
+  // deeper pull is legal, so no probe runs and the first winner stands walk for walk (the old source-only
+  // bound proposed pull 3, wasted its one search on quotes the tail refuses, and kept the winner -- probe_pull
+  // 3 exposes that here).
+  //
+  // Only this fixture turns layer-by-layer shapes off. The default (allow_layer_by_layer true) would also
+  // offer the wide 40- and 32-row layer-by-layer shapes, whose passes never narrow to the 8-row tail, so a
+  // winner among them would bypass the short tail entirely (and the probe would bound at the source's pull
+  // 3). With them off the only candidate is pass_by_pass at pass_rows 16: the 40-row work runs 16/16/8 and
+  // the 36-row work 16/16/4, so the tail manifest really is bound and priced -- the shape assertions below
+  // pin that winner instead of trusting the probe depth alone.
+  //
+  // The 2-step neutral tail reads A at step 0 and does only workspace at step 1: A resident and B unused
+  // there pull nothing at either depth, it costs its 2 ms of compute either way and holds exactly 2 MiB
+  // resident + 2 MiB arena, so depth 2 wins on the two long passes alone (0.5 ms each). The 2-step losing
+  // tail instead reads B (streamed) at step 1 with no workspace: depth 1 issues its pull at step 0 behind
+  // A's 1.5 ms of compute (pass 2.5 ms), while depth 2 merges it into the startup pull step 0 waits for in
+  // full (pass 4 ms). The source replay's gain (0.5 ms per long pass, 1 ms over two) does not cover the
+  // 1.5 ms tail loss, so the depth-2 quote is complete and feasible but 0.5 ms worse and the first winner
+  // must stand. (The old tail read B and held workspace together at step 1: resident A plus that step's B
+  // and workspace exceed the 4 MiB budget at the intended residency, and its startup merge made it lose
+  // 1.5 ms even where it fit -- neither neutral nor a clean bound test.)
+  const double shorttail_compute[5] = {1.5, 0.5, 1.0, 1.0, 1.0};
+  auto shorttail_work = [&shorttail_compute](const ResourceManifest&, int s, int, int64_t) {
+    StepWorkEstimate w;
+    w.launch_count = 1;
+    if (s >= 0 && s < 5) w.compute_flops = shorttail_compute[size_t(s)] * 1e6;
+    return w;
+  };
+  auto shorttail_build = [](int tail_rows, int tail_steps, bool b_in_tail) {
+    return std::function<ResourceManifest(const ManifestRequest&)>(
+        [tail_rows, tail_steps, b_in_tail](const ManifestRequest& mr) {
+          ResourceManifest m;
+          auto add_obj = [&m](const char* name, int layer, uint64_t bytes) {
+            ResourceObject o;
+            o.name = name;
+            o.kind = ObjectKind::dense_weights;
+            o.owner = {OwnerKind::layer, layer};
+            o.bytes = bytes;
+            return m.add_object(o);
+          };
+          const int a = add_obj("A", 0, 2 * kMiB);
+          const int b = add_obj("B", 2, 2 * kMiB);
+          auto add_step = [&m](int i, uint64_t ws, std::vector<StepUse> uses) {
+            ResourceStep s;
+            s.kind = StepKind::layer;
+            s.name = "step";
+            s.visit = s.physical_layer = i;
+            s.rows = 16;
+            s.uses = std::move(uses);
+            if (ws > 0) s.workspace_ops = {{"ws", ws}};
+            m.steps.push_back(std::move(s));
+          };
+          if (mr.phase == ManifestPhase::prefill && mr.pass_rows == tail_rows) {
+            // Step 0 reads A beside the 1-step tail's workspace (nothing pulled, fits exactly). A 2-step
+            // tail's step 1 is workspace only (neutral) or B only with no workspace (losing; see above).
+            add_step(0, tail_steps > 1 ? 0 : 2 * kMiB, {{a, 0, 2 * kMiB, Access::read}});
+            if (tail_steps > 1) {
+              if (b_in_tail) add_step(1, 0, {{b, 0, 2 * kMiB, Access::read}});
+              else add_step(1, 2 * kMiB, {});
+            }
+          } else {
+            add_step(0, 0, {{a, 0, 2 * kMiB, Access::read}});
+            add_step(1, 0, {});
+            add_step(2, 0, {});
+            add_step(3, 0, {{b, 0, 2 * kMiB, Access::read}});
+            add_step(4, 2 * kMiB, {});
+          }
+          return m;
+        });
+  };
+  auto shorttail_req = [&](int tail_rows, int tail_steps, bool b_in_tail, int work_rows,
+                           const PrefillSearchPolicy& pol) {
+    PlanRequest rq =
+        make_custom_req(shorttail_build(tail_rows, tail_steps, b_in_tail), shorttail_work, 4 * kMiB, pol);
+    rq.candidate_shapes.clear();
+    rq.work.rows = work_rows;
+    rq.work.max_ctx = work_rows;
+    rq.state.max_prefill_rows = 16;
+    rq.state.allow_layer_by_layer = false;  // this fixture only: see the short-tail comment above
+    return rq;
+  };
+
+  const UnifiedPlan sd = UnifiedPlanner().plan(shorttail_req(8, 2, false, 40, PrefillSearchPolicy{}));
+  const UnifiedPlan sx = UnifiedPlanner().plan(shorttail_req(8, 2, false, 40, production));
+  check(sd.ok && sx.ok, "the short-tail fixture plans under the default and the explicit policy (errors: " +
+                            sd.error + " / " + sx.error + ")");
+  check(same_shape(sd.shape, {40, ManifestOrder::pass_by_pass, 0, 16}) &&
+            same_shape(sx.shape, {40, ManifestOrder::pass_by_pass, 0, 16}),
+        "layer-by-layer off leaves only the 16-row pass-by-pass shape: the 40-row work really runs 16/16/8, "
+        "so the 8-row tail is bound (a wide layer-by-layer winner would bypass it)");
+  check(sd.prefill_depth_probe_pull == 2 && sd.walk_plan.pull_ahead == 2 && sd.prefill_depth_probe_won,
+        "a 2-step tail caps the probe at pull 2 (the source replay alone wants 3): searched legally and won");
+  check(sx.prefill_depth_probe_pull == 0 && sx.walk_plan.pull_ahead == 1,
+        "explicit {1} x {2} on the short-tail fixture is unchanged (no probe)");
+  check(sd.walk_plan.keep == sx.walk_plan.keep && sd.walk_plan.host_pageable == sx.walk_plan.host_pageable &&
+            near(sd.total_cost_ms, sx.total_cost_ms - 1.0) && near(sd.exec_ms, 13.0) && near(sx.exec_ms, 14.0),
+        "same residency (move-in/home symmetric): pull 2 hides 0.5 ms on each long pass and the neutral "
+        "2-step tail costs its 2 ms either way (13 ms against 14 ms)");
+  check(sd.prefill_depth_probe_walks > 0 &&
+            sd.prefill_solver_walks_evaluated == sx.prefill_solver_walks_evaluated + sd.prefill_depth_probe_walks,
+        "the bounded probe's walks are counted on top of the explicit first search");
+  check(!sd.prefill_solver_budget_exhausted, "the probe cap never sets the main search's shared-budget flag");
+  check(!sd.prefill_depth_probe_truncated || !sd.prefill_solver_exact,
+        "a truncated probe never claims solver exactness");
+
+  // The losing tail: the source replay still proposes pull 2, and the probe really searches it, but its
+  // complete quote is worse (see the tail timings above), so the first-round depth-1 winner stands. The
+  // explicit single-depth controls prove the depth-2 quote exists, fits and loses on price -- the preserved
+  // winner is not a probe that exited early or failed.
+  PrefillSearchPolicy depth2_only;
+  depth2_only.candidate_pull_ahead = {2};
+  depth2_only.candidate_stage_ahead = {2};
+  const UnifiedPlan ld = UnifiedPlanner().plan(shorttail_req(8, 2, true, 40, PrefillSearchPolicy{}));
+  const UnifiedPlan lx = UnifiedPlanner().plan(shorttail_req(8, 2, true, 40, production));
+  const UnifiedPlan l2 = UnifiedPlanner().plan(shorttail_req(8, 2, true, 40, depth2_only));
+  check(ld.ok && lx.ok && l2.ok, "the losing-tail fixture plans under the default and both explicit depths "
+                                  "(errors: " +
+                                    ld.error + " / " + lx.error + " / " + l2.error + ")");
+  check(same_shape(ld.shape, {40, ManifestOrder::pass_by_pass, 0, 16}) &&
+            same_shape(lx.shape, {40, ManifestOrder::pass_by_pass, 0, 16}) &&
+            same_shape(l2.shape, {40, ManifestOrder::pass_by_pass, 0, 16}),
+        "the losing-tail plans all run the 16/16/8 split, so the 2-step B tail is really in every quote");
+  check(ld.prefill_depth_probe_pull == 2 && ld.prefill_depth_probe_walks > 0 &&
+            !ld.prefill_depth_probe_won && !ld.prefill_solver_budget_exhausted,
+        "losing tail: pull 2 is proposed and searched (walks counted, main search untruncated), but does not win");
+  check(lx.prefill_depth_probe_pull == 0 && lx.walk_plan.pull_ahead == 1 && l2.prefill_depth_probe_pull == 0 &&
+            l2.walk_plan.pull_ahead == 2,
+        "explicit {1} and {2} run at their own depths with no probe");
+  check(l2.walk_plan.keep == lx.walk_plan.keep && l2.walk_plan.host_pageable == lx.walk_plan.host_pageable &&
+            near(lx.exec_ms, 14.5) && near(l2.exec_ms, 15.0) &&
+            near(l2.total_cost_ms, lx.total_cost_ms + 0.5),
+        "explicit depth 2 at the same residency is complete and feasible but 0.5 ms worse: the long passes "
+        "gain 0.5 ms each and the B tail loses 1.5 ms to the startup merge");
+  check(ld.walk_plan.pull_ahead == 1 && ld.walk_plan.keep == lx.walk_plan.keep &&
+            ld.walk_plan.host_pageable == lx.walk_plan.host_pageable && near(ld.exec_ms, lx.exec_ms) &&
+            near(ld.total_cost_ms, lx.total_cost_ms),
+        "the default keeps the first-round depth-1 winner untouched when the probe loses on price");
+  check(ld.prefill_solver_walks_evaluated == lx.prefill_solver_walks_evaluated + ld.prefill_depth_probe_walks,
+        "the losing probe's walks are counted on top of the explicit first search (it ran, it was not skipped)");
+  check(!ld.prefill_depth_probe_truncated || !ld.prefill_solver_exact,
+        "a truncated probe never claims solver exactness");
+
+  const UnifiedPlan sd1 = UnifiedPlanner().plan(shorttail_req(4, 1, false, 36, PrefillSearchPolicy{}));
+  const UnifiedPlan sx1 = UnifiedPlanner().plan(shorttail_req(4, 1, false, 36, production));
+  check(sd1.ok && sx1.ok, "the 1-step-tail fixture plans under the default and the explicit policy (errors: " +
+                              sd1.error + " / " + sx1.error + ")");
+  check(same_shape(sd1.shape, {36, ManifestOrder::pass_by_pass, 0, 16}) &&
+            same_shape(sx1.shape, {36, ManifestOrder::pass_by_pass, 0, 16}),
+        "the 1-step-tail plans run the 16/16/4 split under the only offered shape (no layer-by-layer bypass)");
+  check(sd1.prefill_depth_probe_pull == 0 && sd1.prefill_depth_probe_walks == 0 && !sd1.prefill_depth_probe_won,
+        "a 1-step tail admits no deeper pull: no probe ran and no search was wasted on an illegal depth");
+  check(sd1.walk_plan.pull_ahead == 1 &&
+            sd1.prefill_solver_walks_evaluated == sx1.prefill_solver_walks_evaluated &&
+            near(sd1.total_cost_ms, sx1.total_cost_ms),
+        "with no legal deeper depth the first winner stands untouched, walk for walk");
+}
+
+// Within one plan(), a shape is priced more than once (the stay entry, the solver's search, then the default depth
+// probe re-solving the winner's shape through a fresh PrefillPricing).  An actual pass manifest the pricer built for
+// a complete request -- absolute position and context included -- must not be built again for the same request, a
+// pass at another position must never take it, and the probe must still really search and price every pass (its
+// walks counted, its winner/loser prices the oracle's).  This is the short-tail fixture made position-priced: steps
+// state the request's absolute position and step work adds 0.01 ms per position unit to every step, so reusing the
+// position-0 manifest for the position-16 pass (or the tail for a long pass) would move the exec prices below by
+// tenths of a millisecond, far outside near()'s tolerance.  The position term also lengthens the step a pull hides
+// behind, so it is priced through, not added on: at position 16 the long pass's steps cost
+// 1.66/0.66/1.16/1.16/1.16 ms, hence depth 1 (pull hidden behind step 2) 6.64 ms and depth 2 (behind steps 1-2)
+// 5.98 ms.  Neutral tail at position 32 (steps 1.82/0.82 ms, no pull there): depth 1 costs
+// 6 + 6.64 + 2.64 = 15.28 ms, depth 2 costs 5.5 + 5.98 + 2.64 = 14.12 ms, and the probe wins by 1.16 ms.
+// Losing B tail at position 32: depth 1 (pull hidden behind step 0's 1.82 ms) costs 2.82 ms there, depth 2
+// (startup merge waits the full 2 ms pull) 4.64 ms, so depth 1 totals 6 + 6.64 + 2.82 = 15.46 ms against depth 2's
+// 5.5 + 5.98 + 4.64 = 16.12 ms, and the probe searches pull 2, loses, and keeps the depth-1 winner.
+// (The position-0 pass tuple is
+// also built once as the stay entry's own manifest, outside the pricer; the discriminating count for it is
+// default == explicit: the probe adds no build of it, while the later passes -- built by the pricer in the stay
+// quote -- are built exactly once in total.)
+void test_pass_manifest_reuse_across_probe() {
+  HardwareSpeeds chws;
+  chws.pcie_h2d_bytes_per_ms = double(kMiB);
+  chws.pcie_d2h_bytes_per_ms = double(kMiB);
+  chws.stage_bytes_per_ms = double(kMiB);
+  chws.decode_copy_bytes_per_ms = double(kMiB);
+  chws.host_read_bytes_per_ms = double(kMiB);
+  chws.gpu_hbm_bytes_per_ms = 1e15;
+  chws.gpu_compute_flops_per_ms = 1e6;
+  chws.gemm_anchors = {ComputeAnchor{16, 1e6}};
+  chws.gpu_launch_overhead_ms = 0.0;
+
+  auto positional_build = [](int tail_rows, int tail_steps, bool b_in_tail) {
+    return std::function<ResourceManifest(const ManifestRequest&)>(
+        [tail_rows, tail_steps, b_in_tail](const ManifestRequest& mr) {
+          ResourceManifest m;
+          auto add_obj = [&m](const char* name, int layer, uint64_t bytes) {
+            ResourceObject o;
+            o.name = name;
+            o.kind = ObjectKind::dense_weights;
+            o.owner = {OwnerKind::layer, layer};
+            o.bytes = bytes;
+            return m.add_object(o);
+          };
+          const int a = add_obj("A", 0, 2 * kMiB);
+          const int b = add_obj("B", 2, 2 * kMiB);
+          auto add_step = [&m, &mr](int i, uint64_t ws, std::vector<StepUse> uses) {
+            ResourceStep s;
+            s.kind = StepKind::layer;
+            s.name = "step";
+            s.visit = s.physical_layer = i;
+            s.rows = 16;
+            s.phase = mr.phase;
+            s.pos_begin = mr.pos_begin;
+            s.uses = std::move(uses);
+            if (ws > 0) s.workspace_ops = {{"ws", ws}};
+            m.steps.push_back(std::move(s));
+          };
+          if (mr.phase == ManifestPhase::prefill && mr.pass_rows == tail_rows) {
+            add_step(0, tail_steps > 1 ? 0 : 2 * kMiB, {{a, 0, 2 * kMiB, Access::read}});
+            if (tail_steps > 1) {
+              if (b_in_tail) add_step(1, 0, {{b, 0, 2 * kMiB, Access::read}});
+              else add_step(1, 2 * kMiB, {});
+            }
+          } else {
+            add_step(0, 0, {{a, 0, 2 * kMiB, Access::read}});
+            add_step(1, 0, {});
+            add_step(2, 0, {});
+            add_step(3, 0, {{b, 0, 2 * kMiB, Access::read}});
+            add_step(4, 2 * kMiB, {});
+          }
+          return m;
+        });
+  };
+  const double positional_compute[5] = {1.5, 0.5, 1.0, 1.0, 1.0};
+  auto positional_work = [&positional_compute](const ResourceManifest&, int s, int, int64_t ctx) {
+    StepWorkEstimate w;
+    w.launch_count = 1;
+    const double base_ms = (s >= 0 && s < 5) ? positional_compute[size_t(s)] : 1.0;
+    w.compute_flops = (base_ms + 0.01 * double(ctx)) * 1e6;
+    return w;
+  };
+
+  std::vector<Built> built;
+  auto make_req = [&](const std::function<ResourceManifest(const ManifestRequest&)>& base,
+                      const PrefillSearchPolicy& pol) {
+    PlanRequest rq;
+    rq.speeds = &chws;
+    rq.build_manifest = [&built, base](const ManifestRequest& mr) {
+      built.push_back(Built{mr.phase, mr.rows, mr.pass_rows, mr.pos_begin, mr.context, mr.order, mr.sub_rows});
+      return base(mr);
+    };
+    rq.estimate_step_work = positional_work;
+    rq.state.budgets.device_bytes = 4 * kMiB;
+    rq.state.budgets.pinned_bytes = 64 * kMiB;
+    rq.state.budgets.ram_bytes = 64 * kMiB;
+    PrefillBudgets home;
+    home.device_bytes = 64 * kMiB;
+    home.pinned_bytes = 64 * kMiB;
+    home.ram_bytes = 64 * kMiB;
+    rq.state.home_budgets = home;
+    rq.state.max_prefill_rows = 16;
+    rq.state.min_shape_rows = 16;
+    rq.state.allow_layer_by_layer = false;
+    rq.work.rows = 40;
+    rq.work.pos_begin = 0;
+    rq.work.max_ctx = 40;
+    rq.work.session_id = kSession;
+    rq.candidate_shapes.clear();
+    rq.prefill_policy = pol;
+    return rq;
+  };
+  auto builds_of = [&](int rows, int pass_rows, int64_t pos) {
+    return int(std::count_if(built.begin(), built.end(), [&](const Built& b) {
+      return b.phase == ManifestPhase::prefill && b.rows == rows && b.pass_rows == pass_rows && b.pos == pos;
+    }));
+  };
+  PrefillSearchPolicy production;
+  production.candidate_pull_ahead = {1};
+  production.candidate_stage_ahead = {2};
+
+  built.clear();
+  const UnifiedPlan sd = UnifiedPlanner().plan(make_req(positional_build(8, 2, false), PrefillSearchPolicy{}));
+  const int sd0 = builds_of(16, 16, 0), sd1 = builds_of(16, 16, 16), sd2 = builds_of(8, 8, 32);
+  built.clear();
+  const UnifiedPlan sx = UnifiedPlanner().plan(make_req(positional_build(8, 2, false), production));
+  const int sx0 = builds_of(16, 16, 0), sx1 = builds_of(16, 16, 16), sx2 = builds_of(8, 8, 32);
+  check(sd.ok && sx.ok, "the position-priced short-tail fixture plans under the default and explicit policies");
+  check(same_shape(sd.shape, {40, ManifestOrder::pass_by_pass, 0, 16}) &&
+            same_shape(sx.shape, {40, ManifestOrder::pass_by_pass, 0, 16}),
+        "both run the 16/16/8 split, so the 8-row tail at position 32 is really priced");
+  check(sd.prefill_depth_probe_pull == 2 && sd.prefill_depth_probe_walks > 0 && sd.prefill_depth_probe_won &&
+            !sd.prefill_depth_probe_truncated && !sd.prefill_solver_budget_exhausted,
+        "the probe really searched pull 2 (walks counted on top of the first search) and won");
+  check(sx.prefill_depth_probe_pull == 0 && sx.walk_plan.pull_ahead == 1, "explicit {1} x {2} runs no probe");
+  check(sd.prefill_solver_walks_evaluated == sx.prefill_solver_walks_evaluated + sd.prefill_depth_probe_walks,
+        "the default's walks are the explicit first search's plus the probe's");
+  check(sd1 == 1 && sd2 == 1, "the actual passes at positions 16 and 32 are built exactly once across the stay "
+                              "quote, the search and the probe (no rebuild for the same complete request)");
+  check(sd0 == sx0 && sd1 == sx1 && sd2 == sx2,
+        "the probe adds no manifest build at any position: default counts equal the explicit single search's");
+  check(near(sd.exec_ms, 14.12) && near(sx.exec_ms, 15.28),
+        "position-priced oracle: depth 2 (5.5 + 5.98 + 2.64) beats depth 1 (6 + 6.64 + 2.64) by 1.16 ms -- "
+        "a manifest reused across positions would misprice the later passes");
+  check(sd.walk_plan.pull_ahead == 2 && sd.walk_plan.keep == sx.walk_plan.keep &&
+            near(sd.total_cost_ms, sx.total_cost_ms - 1.16),
+        "same residency, move-in/home symmetric: the probe winner is depth 2 at the depth-1 price minus 1.16 ms");
+
+  PrefillSearchPolicy depth2_only;
+  depth2_only.candidate_pull_ahead = {2};
+  depth2_only.candidate_stage_ahead = {2};
+  built.clear();
+  const UnifiedPlan ld = UnifiedPlanner().plan(make_req(positional_build(8, 2, true), PrefillSearchPolicy{}));
+  const int ld0 = builds_of(16, 16, 0), ld1 = builds_of(16, 16, 16), ld2 = builds_of(8, 8, 32);
+  built.clear();
+  const UnifiedPlan lx = UnifiedPlanner().plan(make_req(positional_build(8, 2, true), production));
+  const int lx0 = builds_of(16, 16, 0), lx1 = builds_of(16, 16, 16), lx2 = builds_of(8, 8, 32);
+  built.clear();
+  const UnifiedPlan l2 = UnifiedPlanner().plan(make_req(positional_build(8, 2, true), depth2_only));
+  check(ld.ok && lx.ok && l2.ok, "the losing-tail position-priced fixture plans at the default and both depths");
+  check(ld.prefill_depth_probe_pull == 2 && ld.prefill_depth_probe_walks > 0 && !ld.prefill_depth_probe_won &&
+            !ld.prefill_solver_budget_exhausted,
+        "losing tail: pull 2 is proposed and really searched (walks counted), but does not win");
+  check(ld1 == 1 && ld2 == 1 && ld0 == lx0 && ld1 == lx1 && ld2 == lx2,
+        "the losing probe adds no build either: later passes built once, every position's count equals the "
+        "explicit single search's");
+  check(near(lx.exec_ms, 15.46) && near(l2.exec_ms, 16.12) && near(ld.exec_ms, 15.46),
+        "losing-tail oracle preserved under reuse: explicit depth 2 is complete but 0.66 ms worse, and the "
+        "default keeps the depth-1 winner at its exact price");
+  check(ld.walk_plan.pull_ahead == 1 && ld.walk_plan.keep == lx.walk_plan.keep &&
+            near(ld.total_cost_ms, lx.total_cost_ms),
+        "the depth-1 winner stands untouched when the probe loses on price");
 }
 
 // One shared walk budget across the call: exactly the unlimited traversal's walks completes untruncated with the
@@ -1312,17 +1719,44 @@ void test_prefill_policy_wide_cache_keys() {
   check(p1.ok && !p1.cache_hit && p1.prefill_solver_walks_evaluated > 0 && !p1.prefill_solver_budget_exhausted,
         "the first automatic plan solves under the default policy");
   check(p1.ok && !p1.prefill_solver_exact, "a trimmed top-shape pick claims no exactness over all shapes");
-  const size_t walks_default = p1.prefill_solver_walks_evaluated;
+  // The default policy may add the depth probe after its first search (counted in its walks, capped by them); a
+  // finite budget never probes, so "the same traversal" below is the first search alone.
+  check(p1.prefill_depth_probe_walks <= p1.prefill_solver_walks_evaluated - p1.prefill_depth_probe_walks &&
+            (p1.prefill_depth_probe_pull != 0 || p1.prefill_depth_probe_walks == 0),
+        "a probe spends at most the first search's walks, and none when it does not run");
+  const size_t walks_default = p1.prefill_solver_walks_evaluated - p1.prefill_depth_probe_walks;
 
   const UnifiedPlan p2 = planner.plan(rig.req);
   check(p2.ok && p2.cache_hit && p2.prefill_solver_walks_evaluated == 0 && planner.wide_cache_hits() == 1,
         "the same policy hits and spends no solver walks this call");
+  check(p2.prefill_depth_probe_walks == 0 && p2.prefill_solver_budget_exhausted == p1.prefill_solver_budget_exhausted &&
+            p2.prefill_solver_exact == p1.prefill_solver_exact &&
+            p2.prefill_depth_probe_pull == p1.prefill_depth_probe_pull &&
+            p2.prefill_depth_probe_stage == p1.prefill_depth_probe_stage &&
+            p2.prefill_depth_probe_truncated == p1.prefill_depth_probe_truncated &&
+            p2.prefill_depth_probe_won == p1.prefill_depth_probe_won,
+        "a cache hit zeroes only the walk counts: budget, exactness and every probe field still describe the "
+        "search that produced the stored plan");
 
   rig.req.prefill_policy.max_walks = walks_default;
   const UnifiedPlan p3 = planner.plan(rig.req);
   check(p3.ok && !p3.cache_hit && p3.prefill_solver_walks_evaluated == walks_default &&
             !p3.prefill_solver_budget_exhausted && planner.wide_cache_hits() == 1,
         "a changed walk budget misses, then funds exactly the same traversal");
+  check(p3.ok && p3.prefill_depth_probe_pull == 0, "a finite walk budget runs no probe");
+  // The default winner is kept unless the probe beat it: without a win, the finitely funded first search (no probe)
+  // returns the same plan; with one, the default is strictly better by the planner's keys.
+  if (p1.ok && p3.ok) {
+    if (p1.prefill_depth_probe_won) {
+      check(p1.total_cost_ms <= p3.total_cost_ms + 1e-9 * std::max(1.0, p3.total_cost_ms),
+            "a probe win is never slower than the first search's winner");
+    } else {
+      check(p1.walk_plan.keep == p3.walk_plan.keep && p1.walk_plan.pull_ahead == p3.walk_plan.pull_ahead &&
+                p1.walk_plan.stage_ahead == p3.walk_plan.stage_ahead && same_shape(p1.shape, p3.shape) &&
+                near(p1.total_cost_ms, p3.total_cost_ms),
+            "without a probe win the default plan is the first search's winner, layout for layout");
+    }
+  }
 
   rig.req.prefill_policy.candidate_pull_ahead = {1, 2};
   const UnifiedPlan p4 = planner.plan(rig.req);
@@ -1354,6 +1788,7 @@ int main(int argc, char**) {
   test_stay_carries_manifest();
   test_manual_moves_off_with_manifest();
   test_prefill_policy_depth_domains();
+  test_pass_manifest_reuse_across_probe();
   test_prefill_policy_walk_budget_exact_and_cut();
   test_prefill_policy_shared_budget_across_batches();
   test_prefill_policy_truncated_failure_not_proven();

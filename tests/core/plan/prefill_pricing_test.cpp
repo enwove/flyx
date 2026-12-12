@@ -15,7 +15,8 @@
 //     budget callback the static budgets serve;
 //   * pull_ahead depth is bounded per segment ([1, max(1, steps)] of the source and of each actual pass): a
 //     2-step source and a 2-step tail against 4-step long passes refuse depths over their bound naming the
-//     segment, a depth at the bound prices, and max_pull_ahead() is that minimum;
+//     segment, a depth at the bound prices, max_pull_ahead() is the passes' minimum, and every quote carries
+//     the common bound (source and passes) as pull_ahead_limit;
 //   * a refused manifest prices nothing, data or none (a pass manifest carrying objects/steps under a refusal,
 //     an only-refusal empty pass, a refused narrowed tail, and a refused source manifest): the pricing/quote
 //     refuses naming the pass/segment and the reason verbatim, walks nothing, and publishes no feasible quote.
@@ -500,6 +501,8 @@ void test_three_sources_same_decision_same_price() {
   const PrefillQuote b = pricing.quote(manual);
   const PrefillQuote c = pricing.quote(stay);
   check(a.feasible && b.feasible && c.feasible, "all three are priced");
+  check(a.pull_ahead_limit == 4 && b.pull_ahead_limit == 4 && c.pull_ahead_limit == 4,
+        "every source's quote carries the common bound (4-step source and passes)");
   check(a.first.projection.source == ProjectionSource::by_key && b.first.projection.source == ProjectionSource::hand_rules &&
             c.first.projection.source == ProjectionSource::key_sets,
         "three sources");
@@ -691,6 +694,7 @@ void test_pull_ahead_limits() {
     wp.pull_ahead = 2;
     const PrefillQuote at = pricing.quote(source_of(src_m, wp));
     check(at.valid && at.feasible, "depth at the source manifest's bound (2 of 2 steps) prices");
+    check(at.pull_ahead_limit == 2, "the feasible quote carries the common bound: source 2 under 4-step passes");
     wp.pull_ahead = 3;
     const PrefillQuote over = pricing.quote(source_of(src_m, wp));
     check(!over.valid && !over.feasible && over.fail_kind == ResidencyFailKind::other && over.fail_pass == -1,
@@ -698,6 +702,7 @@ void test_pull_ahead_limits() {
     check(over.error.find("source:") != std::string::npos && over.error.find("pull_ahead 3") != std::string::npos &&
               over.error.find("[1, 2]") != std::string::npos && over.error.find("2 steps") != std::string::npos,
           "the refusal names the source segment, the depth and its bound");
+    check(over.pull_ahead_limit == 2, "the source-refused quote carries the source bound");
     wp.pull_ahead = 0;
     const PrefillQuote under = pricing.quote(source_of(src_m, wp));
     check(!under.valid && under.fail_pass == -1 && under.error.find("source:") != std::string::npos &&
@@ -723,6 +728,7 @@ void test_pull_ahead_limits() {
     wp.pull_ahead = 2;
     const PrefillQuote at = pricing.quote(source_of(src_m, wp));
     check(at.valid && at.feasible, "depth at the tail's bound (2 of 2 steps) prices over every pass");
+    check(at.pull_ahead_limit == 2, "the feasible quote carries the tail's bound: 4-step source/passes over the tail");
     wp.pull_ahead = 3;
     const PrefillQuote over = pricing.quote(source_of(src_m, wp));
     check(!over.valid && !over.feasible && over.fail_kind == ResidencyFailKind::other && over.fail_pass == 2,
@@ -731,6 +737,7 @@ void test_pull_ahead_limits() {
               over.error.find("pull_ahead 3") != std::string::npos && over.error.find("[1, 2]") != std::string::npos &&
               over.error.find("2 steps") != std::string::npos,
           "the refusal names the tail pass, the depth and its bound");
+    check(over.pull_ahead_limit == 2, "the tail-refused quote carries the tail bound");
     wp.pull_ahead = 4;  // at the source's and long passes' bound, still over the tail
     const PrefillQuote over4 = pricing.quote(source_of(src_m, wp));
     check(!over4.valid && over4.fail_pass == 2, "depth 4 is legal for the source and long passes, not the tail");

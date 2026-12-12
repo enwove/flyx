@@ -1033,6 +1033,155 @@ void test_short_session_off_label_and_static() {
         statik.bound_model().session.kv_geometry == nullptr);
 }
 
+// The load-time solves/publishes (engine's hreq, pf_req and make_base_areq) run before any session exists, so they
+// carry a tree-less binding on the load's geometry snapshot: the real owner session -- equal content under a new
+// pointer -- hits the R_home it seeded, the wide plan it solved and the phase=4 seed it compiled, while OFF and
+// short sessions key apart by content. Budgets are part of the home key and bound the wide/compiled plans, so a
+// shrunken live budget re-solves/refuses rather than reusing what no longer fits.
+void test_treeless_load_seeds_owner_caches() {
+  Harness h;
+  const LoopContext c = h.ctx();
+  // The load owner is the engine-wide geometry: its kv_cap exceeds the short session's (kShortKvCap), while every
+  // binding and work batch below carries the same kCtx max_ctx -- the caches key apart by kv_cap alone here, not
+  // by a shorter context (the short sessions above cover the shorter-context case with their own bindings).
+  constexpr int64_t kLoadOwnerCap = kEngineCtx + 2 * FLYX_MAX_ROWS;
+  CHECK(kLoadOwnerCap > kShortKvCap);
+  const Geometry load_geo = make_geometry(kLoadOwnerCap, KvHome::paged);
+  const Geometry owner_copy = std::make_shared<SessionKvGeometry>(*load_geo);
+  const Geometry off_geo = [&] {
+    auto g = std::make_shared<SessionKvGeometry>(*make_geometry(kLoadOwnerCap, KvHome::arena));
+    g->paged_kv_mode = PagedKvMode::off;
+    return Geometry(g);
+  }();
+  const Geometry short_geo = make_geometry(kShortKvCap, KvHome::paged);
+  BoundModelTree load_bound{nullptr, binding(load_geo)};  // the load's stack tree-less binding
+  CHECK(!load_bound.valid());
+  const BoundModelTree owner_bound = h.model.bind_session(binding(owner_copy));
+  const BoundModelTree off_bound = h.model.bind_session(binding(off_geo));
+  const BoundModelTree short_bound = h.model.bind_session(binding(short_geo));
+  CHECK(owner_bound.valid() && off_bound.valid() && short_bound.valid());
+
+  const auto build = [&](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
+  const auto home_req = [&](const BoundModelTree* bm, const WorkBatch& w) {
+    PlanRequest r;
+    r.bound_model = bm;
+    r.work = w;
+    r.state = snapshot_runtime_state(c, w);
+    r.speeds = &h.speeds;
+    r.build_manifest = build;
+    return r;
+  };
+  const WorkBatch dec_work = round_at(kPrompt);
+
+  // Load R_home (hreq, tree-less) -> the owner session's first steady solve (equal content, new pointer) hits it.
+  uint64_t hits0 = h.planner.home_cache_hits(), misses0 = h.planner.home_cache_misses();
+  const UnifiedPlan home_load = h.planner.solve_steady_layout(home_req(&load_bound, dec_work), kPrompt + 1);
+  CHECK(home_load.ok && h.planner.home_cache_misses() == misses0 + 1 && h.planner.home_cache_hits() == hits0);
+  if (!home_load.ok) return;
+  const size_t builds = h.model.log.count();
+  hits0 = h.planner.home_cache_hits();
+  misses0 = h.planner.home_cache_misses();
+  const UnifiedPlan home_owner = h.planner.solve_steady_layout(home_req(&owner_bound, dec_work), kPrompt + 1);
+  CHECK(home_owner.ok && h.planner.home_cache_hits() == hits0 + 1 && h.planner.home_cache_misses() == misses0);
+  CHECK(home_owner.layout_hash == home_load.layout_hash && h.model.log.count() == builds);
+  CHECK(same_kv_geometry_content(home_owner.manifest_req.kv_geometry.get(), owner_copy.get()));
+
+  // A shrunken device budget is another home key: re-solved, never the stored plan served.
+  {
+    PlanRequest r = home_req(&owner_bound, dec_work);
+    r.state.budgets.device_bytes -= 1;
+    hits0 = h.planner.home_cache_hits();
+    misses0 = h.planner.home_cache_misses();
+    const UnifiedPlan shrunk = h.planner.solve_steady_layout(r, kPrompt + 1);
+    CHECK(shrunk.ok && h.planner.home_cache_misses() == misses0 + 1 && h.planner.home_cache_hits() == hits0);
+  }
+  // OFF and short sessions, same everything else: their own geometries, their own misses.
+  misses0 = h.planner.home_cache_misses();
+  const UnifiedPlan home_off = h.planner.solve_steady_layout(home_req(&off_bound, dec_work), kPrompt + 1);
+  CHECK(home_off.ok && home_off.manifest_req.kv_geometry == off_geo &&
+        h.planner.home_cache_misses() == misses0 + 1);
+  const UnifiedPlan home_short = h.planner.solve_steady_layout(home_req(&short_bound, dec_work), kPrompt + 1);
+  CHECK(home_short.ok && home_short.manifest_req.kv_geometry == short_geo &&
+        h.planner.home_cache_misses() == misses0 + 2);
+
+  // Load wide plan (pf_req, tree-less) -> the owner session's identical first prefill hits it; OFF keys apart.
+  const WorkBatch pf_work = prompt(kPrompt, 0);
+  const auto pf_req = [&](const BoundModelTree* bm) {
+    PlanRequest r = home_req(bm, pf_work);
+    r.budget_for_shape = c.budget_for_shape;
+    return r;
+  };
+  const UnifiedPlan pf_load = h.planner.plan(pf_req(&load_bound));
+  if (!pf_load.ok) std::fprintf(stderr, "treeless load prefill: %s\n", pf_load.error.c_str());
+  CHECK(pf_load.ok && pf_load.phase == 0 && !pf_load.cache_hit);
+  if (!pf_load.ok) return;
+  const uint64_t wide_hits0 = h.planner.wide_cache_hits(), wide_misses0 = h.planner.wide_cache_misses();
+  const UnifiedPlan pf_owner = h.planner.plan(pf_req(&owner_bound));
+  CHECK(pf_owner.ok && pf_owner.cache_hit && h.planner.wide_cache_hits() == wide_hits0 + 1 &&
+        h.planner.wide_cache_misses() == wide_misses0);
+  const UnifiedPlan pf_off = h.planner.plan(pf_req(&off_bound));
+  CHECK(pf_off.ok && !pf_off.cache_hit && pf_off.manifest_req.kv_geometry == off_geo);
+
+  // A live budget under the stored plan's peaks: the wide entry is not served (a miss, re-solved), never reused.
+  {
+    PlanRequest r = pf_req(&owner_bound);
+    r.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+      PrefillBudgets b;
+      b.device_bytes = 1;
+      b.pinned_bytes = 1;
+      b.ram_bytes = 1;
+      return b;
+    };
+    const uint64_t wm0 = h.planner.wide_cache_misses();
+    const UnifiedPlan tiny = h.planner.plan(r);
+    CHECK(!tiny.cache_hit && h.planner.wide_cache_misses() == wm0 + 1);
+  }
+
+  // Load publishes (make_base_areq, tree-less): the phase=4 seed compiles under the load geometry, the owner
+  // session binds that entry from the compile cache; OFF and short sessions compile their own.
+  const auto areq = [&](const BoundModelTree* bm, const plan::UnifiedPlan* p, const WorkBatch& w, bool seed) {
+    AllocateRequest r;
+    r.api = &h.api;
+    r.bmodel = reinterpret_cast<flyx_bmodel*>(&h.mock);
+    r.bound_model = bm;
+    r.plan = p;
+    r.work = w;
+    r.seed_only = seed;
+    r.build_manifest = build;
+    return r;
+  };
+  const uint64_t owner_kv = 2 * uint64_t(kLoadOwnerCap) * kKvRowBytes;
+  const uint64_t cmiss0 = h.alloc.compile_cache_misses(), chit0 = h.alloc.compile_cache_hits();
+  const PreparedExecution seed = h.alloc.prepare(areq(&load_bound, &home_load, dec_work, true));
+  CHECK(seed.ok && h.mock.last_phase == 4 && h.mock.kv_objects == 2 && h.mock.kv_bytes == owner_kv &&
+        h.alloc.compile_cache_misses() == cmiss0 + 1);
+  const PreparedExecution own = h.alloc.prepare(areq(&owner_bound, &home_load, dec_work, false));
+  CHECK(own.ok && own.cache_hit && !own.already_active && h.mock.kv_objects == 2 && h.mock.kv_bytes == owner_kv &&
+        h.alloc.compile_cache_hits() == chit0 + 1);
+  const PreparedExecution off = h.alloc.prepare(areq(&off_bound, &home_load, dec_work, false));
+  CHECK(off.ok && !off.cache_hit && h.mock.kv_objects == 0);
+  const PreparedExecution shrt = h.alloc.prepare(areq(&short_bound, &home_load, dec_work, false));
+  CHECK(shrt.ok && !shrt.cache_hit && h.mock.kv_bytes == 2 * uint64_t(kShortKvCap) * kKvRowBytes);
+
+  // The same bound-plan budget rule at the bind: a phase=0 prefill whose live budgets are under its peaks is
+  // refused before the backend is touched, never bound unchecked.
+  {
+    AllocateRequest r = areq(&owner_bound, &pf_load, pf_work, false);
+    r.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> {
+      PrefillBudgets b;
+      b.device_bytes = 1;
+      b.pinned_bytes = 1;
+      b.ram_bytes = 1;
+      return b;
+    };
+    const int calls0 = h.mock.calls;
+    const PreparedExecution refused = h.alloc.prepare(r);
+    CHECK(!refused.ok && refused.failure == PrepareFailure::rejected && refused.budget_checked &&
+          h.mock.calls == calls0);
+  }
+  CHECK(h.model.log.refused == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -1052,6 +1201,7 @@ int main() {
   test_short_session_loop_prefill_decode_rebalance();
   test_short_session_reused_longer_capacity();
   test_short_session_off_label_and_static();
+  test_treeless_load_seeds_owner_caches();
   std::printf("kv_geometry_identity_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

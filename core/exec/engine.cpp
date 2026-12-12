@@ -15273,10 +15273,22 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // did not lock a fixed open layout (or to seed UnifiedPlanner's steady cache at load).
   plan::UnifiedPlan load_r_home;
   plan::WorkBatch load_dec_work;
+  // The load-time solves and publishes below are for the primary (owner) session, whose geometry is the snapshot
+  // this load took -- but no session exists yet, so they carried no bound model and the planner/allocator keyed
+  // their caches on an empty geometry the first real owner request could never hit. This tree-less binding (valid()
+  // false: every other request field still comes from the work batch, as with a null bound model) keys them on that
+  // snapshot, so the owner session hits them (equal content under a new pointer interns to the same key; OFF and
+  // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
+  // snapshot is reused as-is: no further backend ask.
+  interfaces::BoundModelTree load_bound_model;
+  load_bound_model.session.kv_geometry = kv_geometry;
+  const interfaces::BoundModelTree* const load_bound_model_ptr =
+      (unified_manifest_load_ && kv_geometry) ? &load_bound_model : nullptr;
   if (hardware_speeds_.valid()) {
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext lctx = make_unified_loop_context();
     plan::PlanRequest hreq;
+    hreq.bound_model = load_bound_model_ptr;
     hreq.state = exec::snapshot_runtime_state(lctx, load_dec_work);
     steady_decode_budgets_ = hreq.state.budgets;
     hreq.speeds = &hardware_speeds_;
@@ -15370,6 +15382,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       exec::AllocateRequest areq;
       areq.api = api_;
       areq.bmodel = bm_;
+      areq.bound_model = load_bound_model_ptr;
       areq.plan = &up;
       areq.work = wb;
       areq.seed_only = seed_only;
@@ -15411,6 +15424,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
       const exec::LoopContext lctx = make_unified_loop_context();
       plan::PlanRequest pf_req;
+      pf_req.bound_model = load_bound_model_ptr;
       pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
       pf_req.budget_for_shape = lctx.budget_for_shape;
       pf_req.speeds = &hardware_speeds_;
@@ -15420,6 +15434,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       pf_req.estimate_step_work = lctx.estimate_step_work;
       pf_req.model_name = model_file().arch();
       const plan::UnifiedPlan load_pf_plan = unified_planner_.plan(pf_req);
+      if (opt_.verbose) {
+        // Pre-solve only: solved says plan() returned ok, bound_yet is still 0 -- the publish below (and its
+        // "loaded directly" log) is what actually binds it. Probe fields are the solver's own (see UnifiedPlan).
+        log::info("flyx: load default prefill plan (rows=%d): solved=%d bound_yet=%d walk_pull=%d walk_stage=%d "
+                  "solver_walks=%zu probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d "
+                  "probe_won_in_solver=%d",
+                  target_rows, load_pf_plan.ok ? 1 : 0, loaded_into_prefill ? 1 : 0,
+                  load_pf_plan.walk_plan.pull_ahead, load_pf_plan.walk_plan.stage_ahead,
+                  load_pf_plan.prefill_solver_walks_evaluated, load_pf_plan.prefill_depth_probe_pull,
+                  load_pf_plan.prefill_depth_probe_stage, load_pf_plan.prefill_depth_probe_walks,
+                  load_pf_plan.prefill_depth_probe_truncated ? 1 : 0,
+                  load_pf_plan.prefill_depth_probe_won ? 1 : 0);
+      }
       if (load_pf_plan.ok && load_pf_plan.phase == 0 &&
           load_pf_plan.held_peak_bytes <= load_r_home.held_peak_bytes) {
         const exec::PreparedExecution seed_prep =

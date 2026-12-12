@@ -238,7 +238,9 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   // every pass's, so the searched bound is the minimum over the source and each actual pass.
   if (src.manifest && src.walk_plan) {
     const int pa = src.walk_plan->pull_ahead;
-    if (pa < 1 || pa > pull_ahead_limit(*src.manifest)) {
+    const int src_limit = pull_ahead_limit(*src.manifest);
+    q.pull_ahead_limit = src_limit;
+    if (pa < 1 || pa > src_limit) {
       return refused(std::move(q), -1, "source: " + pull_ahead_refusal(pa, *src.manifest));
     }
   }
@@ -253,11 +255,14 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
     if (!m.refusal.empty()) {
       return refused(std::move(q), int(k), pass_name(pf.pass) + ": manifest refused: " + m.refusal);
     }
+    // This pass's own bound joins the quote's common bound here, before any refusal below can stop the quote.
+    const int pass_limit = pull_ahead_limit(m);
+    q.pull_ahead_limit = q.pull_ahead_limit == 0 ? pass_limit : std::min(q.pull_ahead_limit, pass_limit);
     PassProjection proj = project_pass_walk_plan(src, m, /*target_kv_indexed=*/false, facts_);
     if (!proj.ok) return refused(std::move(q), int(k), pass_name(pf.pass) + ": " + proj.error);
     // This pass's own depth against this pass's own steps (a narrowed tail may be pass-major with fewer steps
     // than a long pass): the first pass that cannot run this depth refuses the quote, naming that pass.
-    if (proj.wp.pull_ahead < 1 || proj.wp.pull_ahead > pull_ahead_limit(m)) {
+    if (proj.wp.pull_ahead < 1 || proj.wp.pull_ahead > pass_limit) {
       return refused(std::move(q), int(k),
                      pass_name(pf.pass) + ": " + pull_ahead_refusal(proj.wp.pull_ahead, m));
     }

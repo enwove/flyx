@@ -177,6 +177,13 @@ struct PrefillQuote {
   PrefillQuoteKeys keys;  // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms
   std::vector<PrefillPassPrice> passes;
   PrefillFirstPass first;  // set once the first pass is walked
+  // The deepest pull_ahead legal for every segment this quote priced: the source segment's bound when the source
+  // carries a walk plan over a known manifest, and every actual pass's own bound, the minimum over all of them.
+  // Complete (>= 1) on a valid quote, which walked every pass; on a refused quote it covers the source and the
+  // passes reached before the refusal (0 when none was reached) and must not drive a search. A depth search on a
+  // feasible winner reads it instead of re-deriving a bound from the source manifest alone (a short tail may
+  // admit less than the source).
+  int pull_ahead_limit = 0;
 };
 
 // What a solver calls for a candidate before comparing it: `walked` / `walked_with` optionally name a walk of
