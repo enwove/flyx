@@ -50,6 +50,7 @@ class OffloadRuntime {
   // The hybrid cold experts' workers (mapped experts or paged ComputeTarget::cpu): null without them.
   HybridPool* hybrid() const;
   bool has_hybrid_down() const;
+  bool has_dynamic_hybrid_down() const;
   int hybrid_K() const;
   int hybrid_N() const;
   void set_paged_hybrid(HybridPool* pool, bool has_down, int hybrid_K, int hybrid_N);

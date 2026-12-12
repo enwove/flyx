@@ -880,47 +880,51 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       const double gemm_rn = std::max(req.speeds->effective_flops_per_ms(dec_rows), 1.0);
       for (size_t s = 0; s < m.steps.size(); ++s) {
         int exp_layer = -1;
-        uint64_t cold_exp_bytes = 0;
-        uint64_t hot_exp_bytes = 0;
-        double cold_share_sum = 0.0;
-        double hot_share_sum = 0.0;
-        int cold_exp_count = 0;
-        int hot_exp_count = 0;
+        bool has_cold_exp = false;
+        for (const auto& u : m.steps[s].uses) {
+          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
+          const ResourceObject& o = m.objects[size_t(u.object)];
+          if (o.kind == ObjectKind::expert_group && wp.keep[size_t(u.object)] == Keep::host_read) {
+            exp_layer = o.owner.index;
+            has_cold_exp = true;
+            break;
+          }
+        }
+        if (exp_layer < 0 || !has_cold_exp) continue;
+        const StepWorkEstimate w1 = req.estimate_step_work ? req.estimate_step_work(m, int(s), 1, active_ctx)
+                                                           : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        const double top_k = double(std::max(w1.moe_top_k, 1));
+        double cold_b_1 = 0.0, hot_b_1 = 0.0;
+        double cold_b_n = 0.0, hot_b_n = 0.0;
+        double exp_cold_1 = 0.0, exp_cold_n = 0.0;
+        double cold_share_sum = 0.0, hot_share_sum = 0.0;
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
           const ResourceObject& o = m.objects[size_t(u.object)];
           if (o.kind != ObjectKind::expert_group) continue;
-          uint64_t b = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+          const double full_b = double(u.bytes > 0 ? u.bytes : o.bytes);
           const int ec = std::max<int>(int(o.expert_count), 1);
-          const double sh = (o.owner.kind == OwnerKind::layer && layer_total_experts[o.owner.index] > 0)
-                                ? (any_heat_signal ? expert_obj_share(o)
-                                                   : (double(ec) / double(layer_total_experts[o.owner.index])))
-                                : 0.0;
+          const int tot_e = (o.owner.kind == OwnerKind::layer) ? layer_total_experts[o.owner.index] : 0;
+          const double sh = (tot_e > 0) ? (any_heat_signal ? expert_obj_share(o) : (double(ec) / double(tot_e))) : 0.0;
+          const double p_row = std::clamp((top_k * sh) / double(ec), 0.0, 1.0);
+          const double q1 = p_row;
+          const double qn = (dec_rows > 1) ? (1.0 - std::pow(1.0 - p_row, double(dec_rows))) : q1;
           if (wp.keep[size_t(u.object)] == Keep::host_read) {
-            exp_layer = o.owner.index;
-            cold_exp_bytes += b;
+            cold_b_1 += full_b * q1;
+            cold_b_n += full_b * qn;
+            exp_cold_1 += double(ec) * q1;
+            exp_cold_n += double(ec) * qn;
             cold_share_sum += sh;
-            cold_exp_count += ec;
           } else if (wp.keep[size_t(u.object)] == Keep::resident) {
-            hot_exp_bytes += b;
+            hot_b_1 += full_b * q1;
+            hot_b_n += full_b * qn;
             hot_share_sum += sh;
-            hot_exp_count += ec;
           }
         }
-        if (exp_layer < 0 || cold_exp_bytes == 0) continue;
-        const StepWorkEstimate w1 = req.estimate_step_work ? req.estimate_step_work(m, int(s), 1, active_ctx)
-                                                           : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        if (!(cold_b_1 > 0.0)) continue;
         const double tot_share = std::max(cold_share_sum + hot_share_sum, 1e-9);
         const double cold_frac = std::clamp(cold_share_sum / tot_share, 0.0, 1.0);
         const double hot_frac = 1.0 - cold_frac;
-        const double scale_1row = 1.0 / double(std::max(dec_rows, 1));
-        const double cold_b_1 = std::max(1.0, double(cold_exp_bytes) * scale_1row);
-        const double hot_b_1 = double(hot_exp_bytes) * scale_1row;
-        const double one_exp_b =
-            w1.moe_expert_bytes_one > 0.0
-                ? w1.moe_expert_bytes_one
-                : (cold_exp_count > 0 ? double(cold_exp_bytes) / double(cold_exp_count) : cold_b_1);
-        const double top_k = double(std::max(w1.moe_top_k, 1));
         const double cold_routes_1 = cold_frac * top_k;
         const double hot_routes_1 = hot_frac * top_k;
         const double cold_flops_1 = cold_routes_1 * w1.moe_flops_per_route;
@@ -929,7 +933,6 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         const uint64_t handoff_1 =
             (w1.moe_hidden > 0) ? uint64_t(std::llround(2.0 * std::min(1.0, cold_routes_1) * double(w1.moe_hidden) * 2.0))
                                 : 4096ull;
-        const double exp_cold_1 = (one_exp_b > 0.0) ? (cold_b_1 / one_exp_b) : cold_routes_1;
         const ColdMoeCost c1 = req.speeds->price_cold_moe_ms(
             1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/true);
         const double best_gpu_1 = std::min(c1.gpu_mapped_ms, c1.gpu_gather_ms);
@@ -944,14 +947,13 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           const double hot_routes_n = double(dec_rows) * hot_frac * top_k;
           const double cold_flops_n = cold_routes_n * w1.moe_flops_per_route;
           const double hot_flops_n = hot_routes_n * w1.moe_flops_per_route;
-          const double hot_gpu_n = std::max(double(hot_exp_bytes) / hbm_rate, hot_flops_n / gemm_rn);
+          const double hot_gpu_n = std::max(hot_b_n / hbm_rate, hot_flops_n / gemm_rn);
           const uint64_t handoff_n =
               (w1.moe_hidden > 0)
                   ? uint64_t(std::llround(2.0 * std::min(double(dec_rows), cold_routes_n) * double(w1.moe_hidden) * 2.0))
                   : uint64_t(dec_rows) * 4096ull;
-          const double exp_cold_n = (one_exp_b > 0.0) ? (double(cold_exp_bytes) / one_exp_b) : cold_routes_n;
           const ColdMoeCost cn = req.speeds->price_cold_moe_ms(
-              dec_rows, hot_gpu_n, double(cold_exp_bytes), cold_flops_n, exp_cold_n, handoff_n,
+              dec_rows, hot_gpu_n, cold_b_n, cold_flops_n, exp_cold_n, handoff_n,
               /*allow_cpu_compute=*/true);
           layer_gpu_rn_ms[exp_layer] += std::min(cn.gpu_mapped_ms, cn.gpu_gather_ms);
           layer_cpu_rn_ms[exp_layer] += cn.cpu_overlap_ms;

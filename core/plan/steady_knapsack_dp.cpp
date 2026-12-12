@@ -113,22 +113,21 @@ std::vector<double> compute_moe_expected_latency_curve(const MoeLayerCurveInput&
       continue;
     }
 
-    // Conditional expectations given at least 1 cold miss occurred in this visit.
-    const double cond_cold_bytes = suff_bytes[m] / p_miss;
-    const double cond_cold_experts = suff_exp[m] / p_miss;
-    const double cond_cold_routes = (total_routes * p_cold) / p_miss;
-    const double cond_cold_flops = cond_cold_routes * layer.flops_per_route;
+    // Pass unconditional expectations directly to price_cold_moe_ms():
+    //   - gpu_mapped is linear in E[B_cold];
+    //   - gpu_gather pays gather_overhead_ms on every visit (m < n) and saves per expected cold expert;
+    //   - cpu_overlap integrates exact discrete Poisson P(c) over c = 0..16, including serial_hybrid_gpu_ms on c = 0.
+    // The all-resident cliff (m == n) is handled above with zero cold-path overhead.
+    const double cold_routes = total_routes * p_cold;
+    const double cold_flops = cold_routes * layer.flops_per_route;
     const uint64_t handoff_bytes =
-        (layer.hidden > 0) ? uint64_t(std::llround(2.0 * std::min(double(R), cond_cold_routes) * double(layer.hidden) * 2.0))
+        (layer.hidden > 0) ? uint64_t(std::llround(2.0 * std::min(double(R), cold_routes) * double(layer.hidden) * 2.0))
                            : 4096ull;
 
     const ColdMoeCost cold_cost = speeds.price_cold_moe_ms(
-        R, hot_gpu_ms, cond_cold_bytes, cond_cold_flops, cond_cold_experts, handoff_bytes, layer.allow_cpu_compute,
+        R, hot_gpu_ms, suff_bytes[m], cold_flops, suff_exp[m], handoff_bytes, layer.allow_cpu_compute,
         layer.force_cpu_compute);
-    // When m == n (all-resident), no cold-path kernel launches at all; when a cold miss occurs (prob p_miss),
-    // the cold-expert path pays its real per-visit kernel/routing overhead on top of hot MoE.
-    const double visit_ms = p0 * hot_gpu_ms + p_miss * cold_cost.best_ms;
-    f[m] = visits * visit_ms;
+    f[m] = visits * cold_cost.best_ms;
   }
   return f;
 }

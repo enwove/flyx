@@ -303,11 +303,21 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
       if (pf.n_ddr > 0) {
         const int n = std::min<int>(pf.n_ddr, FLYX_MAX_DDR_POINTS);
         out->ddr_contention_curve.reserve(size_t(n));
+        double max_ddr_cpu_read = 0.0;
         for (int i = 0; i < n; ++i) {
           if (pf.ddr[i].gpu_read > 0.0 || pf.ddr[i].cpu_read > 0.0) {
-            out->ddr_contention_curve.push_back(
-                {pf.ddr[i].cpu_threads, pf.ddr[i].gpu_read / 1000.0, pf.ddr[i].cpu_read / 1000.0});
+            const double gpu_bpms = pf.ddr[i].gpu_read / 1000.0;
+            const double cpu_bpms = pf.ddr[i].cpu_read / 1000.0;
+            out->ddr_contention_curve.push_back({pf.ddr[i].cpu_threads, gpu_bpms, cpu_bpms});
+            if (pf.ddr[i].cpu_threads > 0 && cpu_bpms > max_ddr_cpu_read) {
+              max_ddr_cpu_read = cpu_bpms;
+            }
           }
+        }
+        // Cap solo hybrid_dot by the measured concurrent DDR streaming ceiling so large L3 caches (e.g. 96 MiB
+        // 3D V-Cache) or solo-CPU runs cannot overstate real DRAM streaming bandwidth during concurrent GPU execution.
+        if (max_ddr_cpu_read > 0.0 && out->cpu_cold_bytes_per_ms > max_ddr_cpu_read) {
+          out->cpu_cold_bytes_per_ms = max_ddr_cpu_read;
         }
       }
       if (pf.link > 0.0 && !(out->pcie_h2d_bytes_per_ms > 0.0)) out->pcie_h2d_bytes_per_ms = pf.link / 1000.0;

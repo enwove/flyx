@@ -264,6 +264,12 @@ bool OffloadRuntime::has_hybrid_down() const {
   return paged_hybrid_ ? paged_hybrid_down_ : (mapped_ && mapped_->has_hybrid_down());
 }
 
+bool OffloadRuntime::has_dynamic_hybrid_down() const {
+  // Deterministic paged hybrid locks whole-pair mode permanently and never toggles between gate|up-only and whole-pair
+  // CUDA graphs at runtime; only legacy mapped HybridTuner needs room for both graphs simultaneously.
+  return !paged_hybrid_ && mapped_ && mapped_->has_hybrid_down();
+}
+
 int OffloadRuntime::hybrid_K() const {
   return paged_hybrid_ ? paged_hybrid_K_ : (mapped_ ? mapped_->hybrid_K() : 0);
 }
@@ -277,6 +283,7 @@ void OffloadRuntime::set_paged_hybrid(HybridPool* pool, bool has_down, int hybri
   paged_hybrid_down_ = pool && has_down;
   paged_hybrid_K_ = pool ? hybrid_K : 0;
   paged_hybrid_N_ = pool ? hybrid_N : 0;
+  cold_executor_.bind_hybrid_pool(pool);
 }
 
 void OffloadRuntime::hybrid_wake(bool hands_off) const {

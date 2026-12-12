@@ -39,6 +39,10 @@ uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m);
 // True if `m` has migrated its weights onto PagedRuntime.
 bool has_paged_weights(const flyx_bmodel* m);
 
+// Maximum round row count that any migrated paged MoE layer wants to gather on a side stream (0: none, 1: single-row
+// only, planned_rows: multi-row). Avoids reserving hundreds of MiB of unused gather scratch when no layer gathers.
+int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows);
+
 // True if applying `plan` will change any active weight object's resident pin set, size, or bound base pointer (B3).
 bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan);
 
