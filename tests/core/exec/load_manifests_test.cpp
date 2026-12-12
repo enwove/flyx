@@ -594,6 +594,12 @@ void test_workspace_minimum_layer_by_layer_enclosing() {
 }
 
 void test_initial_expert_placement() {
+  check(exec::load_prefill_rows(0, 8192, 38) == 38 && exec::load_prefill_rows(0, 16, 38) == 16,
+        "keep the calibration width within the pass limit before a prompt is known");
+  check(exec::load_prefill_rows(512, 8192, 38) == 512 && exec::load_prefill_rows(512, 256, 38) == 256,
+        "a requested prefill chunk still takes precedence within the pass limit");
+  check(exec::load_prefill_rows(0, 32768, 0) == 16384 && exec::load_prefill_rows(0, 128, 0) == 128,
+        "loads without a calibration pass keep the default prefill width");
   ResourceManifest m;
   auto group = [](int part) {
     interfaces::ResourceObject o;

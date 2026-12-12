@@ -10,6 +10,13 @@
 
 namespace flyx::exec {
 
+// After packing, retain the width just exercised by calibration until the first real prompt
+// supplies its own size. Reserving a maximum-width arena here can evict the new device groups.
+inline int load_prefill_rows(int explicit_rows, int max_prefill, int calibration_rows) {
+  const int automatic = calibration_rows > 0 ? calibration_rows : 16384;
+  return std::min(max_prefill, explicit_rows > 0 ? explicit_rows : automatic);
+}
+
 // The first prefill and the load manifest can have different orders and different object IDs.
 // Only a complete, identically packed group can be delivered to the device in advance. Never
 // add it to the session's required residents: a subsequent plan may demote it to either host tier.

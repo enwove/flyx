@@ -15145,9 +15145,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   load_bound_model.session.kv_geometry = kv_geometry;
   const interfaces::BoundModelTree* const load_bound_model_ptr =
       (unified_manifest_load_ && kv_geometry) ? &load_bound_model : nullptr;
-  constexpr int kDefaultLoadPrefillRows = 16384;
-  const int requested_rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : kDefaultLoadPrefillRows;
-  const int target_rows = std::min(requested_rows, max_prefill);
+  const auto first = spec::calibration_start(calibrate_after_pack ? int(calibration_prompt().size()) : 0,
+                                             prefill_chunk_);
+  const int target_rows = exec::load_prefill_rows(opt_.prefill_chunk, max_prefill, first.rows);
   auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work,
                                 const interfaces::BoundModelTree* binding) {
     plan::PlanRequest pf_req;
@@ -15257,7 +15257,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       if (calibrate_after_pack && hardware_speeds_.valid()) {
         // The first consumer is time_bound_load_rounds, with a short private prompt. Reserving a serving
         // pass of max_prefill rows here would displace the very experts the timing pass immediately needs.
-        const auto first = spec::calibration_start(int(calibration_prompt().size()), prefill_chunk_);
         interfaces::BoundModelTree timing;
         flyx_seq_size timing_size{};
         std::string why;
@@ -15274,9 +15273,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         const auto& room = have_first_budget ? first_budgets : pre_load_budgets;
         const size_t groups = exec::place_initial_experts(manifest, initial, max_obj_bytes, wopt,
                                                          room.device_bytes, load_wp);
-        if (opt_.verbose)
-          log::info("flyx: load prefill placement at %d rows, solved=%d, %zu expert groups direct to device",
-                    int(work.rows), initial.ok ? 1 : 0, groups);
+        if (opt_.verbose) {
+          size_t selected = 0;
+          if (initial.ok && initial.manifest)
+            for (const auto& o : initial.manifest->objects)
+              if (o.kind == interfaces::ObjectKind::expert_group &&
+                  initial.walk_plan.keep.at(size_t(o.id)) == plan::Keep::resident)
+                ++selected;
+          log::info("flyx: load prefill placement at %d rows, solved=%d, %zu expert groups direct to device "
+                    "(%zu selected, %.1f MiB held, %.1f MiB arena, %.1f MiB available)",
+                    int(work.rows), initial.ok ? 1 : 0, groups, selected,
+                    double(initial.held_peak_bytes) / (1ull << 20), double(initial.walk_result.arena_peak_bytes) / (1ull << 20),
+                    double(room.device_bytes) / (1ull << 20));
+        }
       }
     }
   }
@@ -15594,7 +15603,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
-    // Solve load-time R_home for the expected post-prefill steady context (aligned with default 16K prefill load,
+    // Solve load-time R_home for the expected post-prefill steady context (16K on long contexts,
     // or 1 on tiny contexts) so 384K-1M loads immediately seed Strata/3-tier decode without mapping 6-16 GiB of
     // temporary Exact KV in VRAM or re-tiering weights on the first request.
     const int64_t load_home_ctx =
@@ -15708,7 +15717,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
     }
     if (unified_loop_available() && !legacy_override && !plan::use_new_planner() && enough_pinned_for_load_prefill) {
-      // Solve the default 16K prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
+      // Solve the initial prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
       // (which decrease cudaMemGetInfo free ahead of Windows WDDM DXGI commit and would skew wddm_budget_reserve).
       const plan::WorkBatch pf_work =
           make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
