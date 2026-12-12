@@ -1962,27 +1962,6 @@ void StepExecutor::end_step(size_t step_index) {
         }
       }
 
-      // For multi-plane persistent objects (e.g. FP8 KV data + scale planes inside one contiguous stream_arena_ slice),
-      // clear only the interior unwritten gap strictly between disjoint write_back planes before checking dirty tails.
-      if (has_wb) {
-        std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> wb_by_obj;
-        for (const auto& w : step.write_back) {
-          if (w.bytes > 0) wb_by_obj[w.object].push_back({w.offset, w.offset + w.bytes});
-        }
-        for (auto& [oid, ivs] : wb_by_obj) {
-          if (ivs.size() < 2) continue;
-          if (!table_.get(oid).persistent) continue;
-          std::sort(ivs.begin(), ivs.end());
-          size_t cur_hi = ivs[0].second;
-          for (size_t k = 1; k < ivs.size(); ++k) {
-            if (ivs[k].first > cur_hi) {
-              table_.clear_dirty_range(oid, cur_hi, ivs[k].first - cur_hi);
-            }
-            cur_hi = std::max(cur_hi, ivs[k].second);
-          }
-        }
-      }
-
       // Two-phase persistent-dirty verification across ALL release pieces BEFORE unbinding or unmapping piece 0.
       for (const auto& p : step.release) {
         if (p.bytes == 0) continue;

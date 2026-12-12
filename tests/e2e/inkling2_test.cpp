@@ -1890,8 +1890,18 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
         check(last_logits(*layered, {200, 300}) == want,
               "layer-major: passes of 200 and 100 rows, the last logits those of passes of 64" + what);
         const auto tokens = fresh_gen(*passes, prompt, 8);
-        check(tokens.size() == 8 && fresh_gen(*layered, prompt, 8) == tokens,
-              "layer-major: the greedy tokens of passes of 64" + what);
+        const auto layered_tokens = fresh_gen(*layered, prompt, 8);
+        check(tokens.size() == 8 && layered_tokens == tokens, "layer-major: the greedy tokens of passes of 64" + what);
+        if (place.host_kv) {
+          // A cut after the first sub-passes forces both the FP8 rows and their scales to
+          // survive a new plan. The final prefill logits alone cannot detect missing scales.
+          Session cut(layered.get());
+          std::string err;
+          if (!cut.init(&err)) throw std::runtime_error("session init: " + err);
+          const std::vector<int32_t> cuts = {64, 128, 192, 256, 300};
+          check(run_gen(cut, prompt, 8, false, cuts) == tokens,
+                "layer-major: checkpoint cuts preserve the greedy tokens of passes of 64" + what);
+        }
         if (fusion == ",fusion=1" && !drafted) {
           flyx_memory_info one{}, lm{};
           auto whole = engine(320, "");

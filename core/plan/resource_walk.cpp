@@ -828,13 +828,20 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
                                           : re;
           merge_into(candidate, off, prefix_end);
         }
-        uint64_t at = off;
-        for (const Interval& p : candidate) {
-          if (p.first > at) allocate_intervals.push_back({at, p.first});
-          pull_intervals.push_back(p);
-          at = std::max(at, p.second);
+        // The arena reserves one linear span, but only touched bytes are acquired. An allocate
+        // piece declares a possible write. Bridging gaps between ring segments would make untouched
+        // bytes dirty, including the tail between newly written scales and the previous ring slots.
+        pull_intervals = std::move(candidate);
+        if (run_multi_plane[k]) {
+          uint64_t padding = bytes;
+          for (const Interval& rd : run_read_ivs[k]) {
+            add_minus_written(allocate_intervals, rd.first, rd.second, pull_intervals);
+            padding -= rd.second - rd.first;
+          }
+          for (int s = run.a; s <= run.b; ++s) r.steps[size_t(s)].streamed_padding_bytes += padding;
+        } else {
+          add_minus_written(allocate_intervals, off, re, pull_intervals);
         }
-        if (at < re) allocate_intervals.push_back({at, re});
       }
 
       uint64_t pull_bytes = 0;

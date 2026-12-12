@@ -7646,6 +7646,48 @@ void test_direct_pass_refuses_streamed_weights() {
   rt.objects().unmap_device(l1);
 }
 
+// A pass with no matching plan holds an FP8 K/V object's planes directly (ensure_direct_kv_mapped): the data plane from
+// offset 0 (ensure_direct_range) and the scale plane from its scale offset (ensure_direct_span).  A publish that keeps the
+// session's state (preserve_resident_kv) saves both to host memory before unmapping them, byte for byte, and marks both
+// valid, so the next plan's pull of the prior positions' scales finds them.  Saving the data plane alone left the scale
+// plane with no host copy: the Inkling-2 layer-major pageable case's "no valid host copy for K/V visit 0 (L0) K
+// [8648, 8704)" (scales of the 128-slot ring's slots 57..63), and a decode plan reading the scales a page held before.
+void test_direct_kv_preserve_saves_scale_plane() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  const size_t data = g, scales = g / 8;  // [data plane][scale plane], the scale plane from offset `data`
+  flyx::plan::FlatResourcePlan flat;
+  hand_add_object(flat, "K/V visit 0 (L0) K", FLYX_RES_OBJ_KV_EXACT, /*key=*/961, 2 * g, /*resident=*/0,
+                  /*persistent=*/1);
+  hand_step(flat, {}, {}, {}, {});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/g);
+  rt.load_plan(flat.c_plan());
+  const int k = rt.find_object_by_key(961);
+  EXPECT(k >= 0);
+  if (k < 0) return;
+
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  rt.ensure_direct_range(k, data, st, /*zero=*/false);
+  rt.ensure_direct_span(k, data, scales, st, /*zero=*/false);
+  EXPECT(rt.has_direct_kv_holds());
+  std::vector<uint8_t> want(data + scales);
+  for (size_t i = 0; i < want.size(); ++i) want[i] = uint8_t((i * 29u + 7u) & 0xFFu);
+  CK(cudaMemcpyAsync(rt.objects().get(k).device_ptr(), want.data(), want.size(), cudaMemcpyHostToDevice, st));
+  CK(cudaStreamSynchronize(st));
+
+  rt.load_plan(flat.c_plan(), /*preserve_resident_kv=*/true);
+  const ObjectRecord& rec = rt.objects().get(k);
+  EXPECT(!rt.has_direct_kv_holds());
+  EXPECT(rec.host_range_valid(0, data));
+  EXPECT(rec.host_range_valid(data, scales));  // v14 saved [0, data) alone
+  EXPECT(rec.host_ptr() != nullptr && std::memcmp(rec.host_ptr(), want.data(), want.size()) == 0);
+  // Past the planes held: never mapped, never written, not claimed valid.
+  EXPECT(!rec.host_range_valid(data + scales, 1));
+  CK(cudaStreamDestroy(st));
+  rt.load_plan(nullptr);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -7733,6 +7775,7 @@ int main() {
       test_mark_pool_contents_valid_invalidates_overlaps);
   run("test_batch_member_rows_size_paged_strata_scratch", test_batch_member_rows_size_paged_strata_scratch);
   run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
+  run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

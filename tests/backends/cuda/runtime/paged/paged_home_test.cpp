@@ -9,6 +9,8 @@
 //   - a mapped plane is read from the device even beside an older host copy, and a restore leaves no older copy to be
 //     replayed over the restored device bytes;
 //   - a range with neither home is refused before any byte moves (the save's and a delta load's prefix);
+//   - what a pass with no matching plan held directly -- an FP8 plane's scales from their offset too -- is what a
+//     publish that keeps the state saves, whole (paged_direct_ranges);
 //   - an unmapped window restored into one round slot is whole afterwards (the other slots the zero state), and a reset
 //     turns a committed window copy into the zero state without dropping it.
 // And the sparse KV homes SparseKvFetcher shares between Strata's pageable layers and a QSA layer's page-locked home
@@ -32,8 +34,10 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -699,6 +703,97 @@ void sparse_stage_schedule() {
   check(two.size() == 3 && two.capacity() == had, "stage: a later pass's uses reuse the vector (no allocation)");
 }
 
+// A pass with no matching plan (a layer-major pass the published plan's order or sub-rows do not match) holds its K/V
+// planes directly, as ensure_direct_kv_mapped asks them: an FP8 object's data plane from offset 0 and its scale plane
+// from the scale offset, a ShortConv window from 0.  What load_plan's preserve step saves (paged_direct_ranges) is every
+// one of them: the Inkling-2 tiny model's L0 ring (window 8, two K/V heads of 32, FP8: 128 slots of 64 data bytes and 8
+// scale bytes) saved whole, so the next pass's pulls -- the walk's, positions 185..191 of a pass from 192: data
+// [3648, 4096) and scales [8648, 8704) -- find host copies, where the prefixes alone ([0, 8192)) leave the scales none.
+void direct_ranges_saved_whole() {
+  const size_t slots = 128, prow = 64, srow = 8, data = slots * prow, scale = slots * srow;
+  const int k = 14, v = 15, window = 40;
+  std::unordered_map<int, size_t> prefix_end;                // PagedRuntime::direct_held_end_
+  std::map<std::pair<int, size_t>, size_t> span_end;         // PagedRuntime::direct_span_held_end_
+  for (const int object : {k, v}) {
+    prefix_end[object] = data;                               // ensure_direct_range(object, data)
+    span_end[{object, data}] = data + scale;                 // ensure_direct_span(object, data, scale)
+  }
+  prefix_end[window] = 3 * 256;                              // a ShortConv window: a prefix alone
+  span_end[{window, 4096}] = 4096;                           // a span never grown past its base: nothing held
+  const auto got = paged_direct_ranges(prefix_end, span_end);
+  const std::vector<PagedObjectRange> want = {{k, 0, data + scale}, {v, 0, data + scale}, {window, 0, 3 * 256}};
+  check(got == want, "direct holds: each object's prefix and its scale span saved, merged into one range, by object");
+
+  // The saved ranges become host_valid (add_host_valid_range): the next pass's pulls are covered.
+  Ranges valid, prefixes_only;
+  for (const PagedObjectRange& r : got)
+    if (r.object == k) add_range(valid, r.lo, r.hi);
+  add_range(prefixes_only, 0, prefix_end[k]);
+  check(covered(valid, 3648, 4096) && covered(valid, 8648, 8704),
+        "direct holds: the pass from 192's pulls of positions 185..191 (data and scales) have host copies");
+  check(!covered(prefixes_only, 8648, 8704) && covered(prefixes_only, 3648, 4096),
+        "direct holds: (the data prefix alone covers the data pull, never the scales: the v14 failure)");
+
+  // A span held apart from its prefix (an object whose data plane was not mapped directly) is saved apart; one that
+  // overlaps the prefix merges; ranges come sorted by object and offset whatever the maps' order.
+  std::unordered_map<int, size_t> p2{{7, 100}, {3, 50}};
+  std::map<std::pair<int, size_t>, size_t> s2{{{7, 80}, 120}, {{3, 200}, 260}, {{9, 16}, 32}};
+  const std::vector<PagedObjectRange> want2 = {{3, 0, 50}, {3, 200, 260}, {7, 0, 120}, {9, 16, 32}};
+  check(paged_direct_ranges(p2, s2) == want2, "direct holds: disjoint spans kept apart, overlapping ones merged, sorted");
+  check(paged_direct_ranges(std::unordered_map<int, size_t>{}, std::map<std::pair<int, size_t>, size_t>{}).empty(),
+        "direct holds: none held, nothing saved");
+}
+
+// The cut run of inkling2_test's "K/V in host memory, staging windows" (third27/lm28): the tiny Inkling-2's 10 visits,
+// sliding-window ones (0, 2, 4, 6, 8) bound to the slots, the global ones (1, 3, 5, 7, 9) in tiers (no slot binding).
+// A direct pass of [0, 192) saves what it held (the bound planes); the plan of [192, 256) states every visit's planes
+// and pulls each one's prior range.  The pass keeps only the bound visit planes (and every object of another kind):
+// each pull it keeps finds its host copy.  Kept whole (the v27 lists), visit 1's K [0, 12288) has none.
+void tiered_visit_kv_left_out() {
+  constexpr int kVisits = 10;
+  constexpr size_t kGlobalPrior = 192 * 64;  // 192 rows of 2 kv heads x 32 dims, FP8
+  const auto k_of = [](int v) { return 2 * v; };
+  const auto v_of = [](int v) { return 2 * v + 1; };
+  const int shortconv = 2 * kVisits, weights = 2 * kVisits + 1;
+  std::vector<int> bound;
+  for (int v = 0; v < kVisits; v += 2) bound.insert(bound.end(), {k_of(v), v_of(v)});
+  struct Piece {
+    int object;
+    bool visit_kv;
+    size_t lo, hi;
+  };
+  std::vector<Piece> pulls;
+  for (int v = 0; v < kVisits; ++v)
+    for (const int o : {k_of(v), v_of(v)}) pulls.push_back({o, true, 0, v % 2 ? kGlobalPrior : size_t(9216)});
+  pulls.push_back({shortconv, false, 0, 4096});  // a ShortConv window: recurrent_state, never filtered here
+  pulls.push_back({weights, false, 0, 1 << 20});  // a streamed weight
+  // What host memory holds after the direct pass: its holds (the bound planes and the windows), saved by load_plan's
+  // preserve step; the weights' host copy, as at load.
+  std::map<int, Ranges> host_valid;
+  for (const int o : bound) add_range(host_valid[o], 0, 9216);
+  add_range(host_valid[shortconv], 0, 4096);
+  add_range(host_valid[weights], 0, 1 << 20);
+  const auto missing = [&](bool filtered) {
+    std::vector<int> out;
+    for (const Piece& p : pulls) {
+      if (filtered && !paged_pass_keeps_visit_kv(p.visit_kv, p.object, bound)) continue;
+      if (!covered(host_valid[p.object], p.lo, p.hi)) out.push_back(p.object);
+    }
+    return out;
+  };
+  check(missing(true).empty(), "tiered visits: every pull the pass keeps finds its host copy");
+  check(missing(false) == std::vector<int>({k_of(1), v_of(1), k_of(3), v_of(3), k_of(5), v_of(5), k_of(7), v_of(7),
+                                            k_of(9), v_of(9)}),
+        "tiered visits: the lists kept whole pull the global planes no pass wrote (visit 1's K first)");
+  for (int v = 0; v < kVisits; ++v)
+    check(paged_pass_keeps_visit_kv(true, k_of(v), bound) == (v % 2 == 0) &&
+              paged_pass_keeps_visit_kv(true, v_of(v), bound) == (v % 2 == 0),
+          "tiered visits: visit " + std::to_string(v) + "'s planes kept exactly when bound");
+  check(paged_pass_keeps_visit_kv(false, shortconv, bound) && paged_pass_keeps_visit_kv(false, weights, {}),
+        "tiered visits: objects of other kinds, or no sequence's pass, keep every piece");
+  check(!paged_pass_keeps_visit_kv(true, k_of(0), {}), "tiered visits: a sequence binding nothing keeps no visit plane");
+}
+
 }  // namespace
 
 int main() {
@@ -716,5 +811,7 @@ int main() {
   sparse_qsa_shape_is_the_spec();
   sparse_page_bounce_quote();
   sparse_stage_schedule();
+  direct_ranges_saved_whole();
+  tiered_visit_kv_left_out();
   return flyx::test::finish("paged_home_test");
 }

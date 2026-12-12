@@ -87,6 +87,7 @@ struct StepWalk {
   uint64_t arena_live_bytes = 0;  // physical VRAM need with the transient arena mapped once (resident + lent + arena [+ ws if outside])
   uint64_t held_bytes = 0;        // exact granule-rounded VRAM held by PagePool at this step (matches PagedRuntime::load_plan sim)
   uint64_t resident_bytes = 0, lent_bytes = 0, streamed_bytes = 0, prefetch_bytes = 0, workspace_bytes = 0;
+  uint64_t streamed_padding_bytes = 0;  // part of streamed_bytes kept for linear addressing, never transferred
   uint64_t h2d_before = 0;       // pulled before the step (copied during the step before)
   uint64_t d2h_after = 0;        // written back after it
   uint64_t host_read_bytes = 0;  // read in place over PCIe during it

@@ -42,6 +42,7 @@ struct AllocationBlock {
   bool from_pull = true;
   bool has_write_back = false;  // true if any member lifetime is written back (D2H) at end of release_step
   int workspace_step = -1;  // >= 0: per-step transient workspace [s, s] packed into the same arena
+  bool sparse = false;  // keep object-relative offsets, never coalesce copies across gaps
   uint64_t total_bytes = 0;
   uint64_t arena_offset = 0;
   std::vector<int> lifetime_ids;  // ordered in ascending model order (empty for workspace blocks)
@@ -296,7 +297,10 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     int64_t cur_st = 0;
     for (int s = 0; s < n_steps; ++s) {
       cur_st += step_diff[size_t(s)];
-      const uint64_t st_b = uint64_t(std::max<int64_t>(cur_st, 0));
+      // The unfiltered walk also prices untouched gaps reserved for linear addressing.
+      // A filtered walk can omit the object containing a gap, so use its lifetimes alone.
+      const uint64_t padding = options.object_kind_mask == ~0u ? walk.steps[size_t(s)].streamed_padding_bytes : 0;
+      const uint64_t st_b = uint64_t(std::max<int64_t>(cur_st, 0)) + padding;
       if (st_b > plan.peak_streamed_bytes || plan.peak_streamed_step < 0) {
         plan.peak_streamed_bytes = st_b;
         plan.peak_streamed_step = s;
@@ -365,9 +369,8 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     }
   }
 
-  // ---- 3b. Group contiguous same-(object, slice, release_step) intervals (e.g. a read-after-write KV run split into
-  // a pulled prefix [0, P) and an allocated tail [P, E)) into ONE contiguous AllocationBlock so kernels addressing the
-  // object via one base pointer see [0, E) laid out back-to-back in the streaming arena.
+  // ---- 3b. All intervals of one (object, slice, release_step) share one linear base. Preserve
+  // gaps between sparse KV planes in the address layout without acquiring or copying those gaps.
   using SameRunKey = std::tuple<int, int, int>;  // (object, slice, release_step)
   std::map<SameRunKey, std::vector<int>> same_run_buckets;
   for (const StreamLifetime& lt : plan.lifetimes) {
@@ -397,9 +400,10 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       size_t j = i + 1;
       while (j < ids.size()) {
         const StreamLifetime& next_lt = plan.lifetimes[size_t(ids[j])];
-        if (next_lt.piece_offset != cur_end) break;
+        if (next_lt.piece_offset < cur_end) break;
+        if (next_lt.piece_offset > cur_end) blk.sparse = true;
         blk.lifetime_ids.push_back(ids[j]);
-        blk.total_bytes += next_lt.bytes;
+        blk.total_bytes = next_lt.piece_offset - first_lt.piece_offset + next_lt.bytes;
         blk.acquire_step = std::min(blk.acquire_step, next_lt.acquire_step);
         blk.first_live_step = std::min(blk.first_live_step, next_lt.first_live_step);
         blk.from_pull = blk.from_pull && next_lt.from_pull;
@@ -647,13 +651,17 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
     bool same_acq = true;
     for (int lid : blk.lifetime_ids) {
       StreamLifetime& lt = plan.lifetimes[size_t(lid)];
+      if (blk.sparse) {
+        const auto& first = plan.lifetimes[size_t(blk.lifetime_ids.front())];
+        cursor = blk.arena_offset + (lt.piece_offset - first.piece_offset);
+      }
       lt.arena_offset = cursor;
       lt.coalesced_block_id = blk.block_id;
       cursor += lt.bytes;
       all_pull = all_pull && lt.from_pull;
       same_acq = same_acq && (lt.acquire_step == common_acq);
     }
-    if (all_pull && same_acq) {
+    if (all_pull && same_acq && !blk.sparse) {
       CoalescedCopy copy;
       copy.acquire_step = common_acq;
       copy.release_step = blk.release_step;
@@ -669,8 +677,7 @@ StreamArenaPlan plan_stream_arena(const ResourceManifest& m, const WalkPlan& wp,
       }
       ++plan.coalesced_pull_copies;
     } else {
-      // Mixed pull+allocate contiguous same-object run: emit a copy strictly for each pulled sub-interval (zero H2D
-      // for the allocated tail), while keeping the full object range contiguous in the streaming arena.
+      // Mixed or sparse run. Never copy the allocated tail or gaps between the pulled intervals.
       for (int lid : blk.lifetime_ids) {
         const StreamLifetime& lt = plan.lifetimes[size_t(lid)];
         if (!lt.from_pull) continue;
@@ -732,6 +739,7 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
 
   // Check bounds and accumulate per-step live sum.
   std::map<int, uint64_t> block_min_offset;
+  std::map<std::tuple<int, int, int>, const StreamLifetime*> first_piece;
   for (const StreamLifetime& lt : plan.lifetimes) {
     if (lt.object < 0 || size_t(lt.object) >= m.objects.size()) return fail("lifetime has invalid object id");
     if (!keep_in_arena(wp.keep[size_t(lt.object)], plan.include_lent))
@@ -743,6 +751,12 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
     }
     if (lt.arena_offset > plan.arena_bytes || lt.bytes > plan.arena_bytes - lt.arena_offset) {
       return fail("lifetime range exceeds arena_bytes on object " + m.objects[size_t(lt.object)].name);
+    }
+    const auto [pos, inserted] = first_piece.emplace(std::make_tuple(lt.object, lt.slice, lt.release_step), &lt);
+    if (!inserted) {
+      const StreamLifetime& first = *pos->second;
+      if (lt.arena_offset - first.arena_offset != lt.piece_offset - first.piece_offset)
+        return fail("nonlinear address layout on object " + m.objects[size_t(lt.object)].name);
     }
     auto it = block_min_offset.find(lt.coalesced_block_id);
     if (it == block_min_offset.end() || lt.arena_offset < it->second) {
@@ -779,6 +793,8 @@ bool validate_stream_arena(const ResourceManifest& m, const WalkPlan& wp, const 
       const uint64_t want = walk.steps[size_t(s)].streamed_bytes + walk.steps[size_t(s)].prefetch_bytes +
                             (plan.include_lent ? walk.steps[size_t(s)].lent_bytes : 0) +
                             (plan.include_workspace ? walk.steps[size_t(s)].workspace_bytes : 0);
+      // Gaps between planes reserve address space but have no pull or allocate lifetime.
+      step_sum[size_t(s)] += walk.steps[size_t(s)].streamed_padding_bytes;
       if (step_sum[size_t(s)] != want) {
         return fail("step " + std::to_string(s) + " transient live sum (" + std::to_string(step_sum[size_t(s)]) +
                     ") != walk streamed+prefetch+lent+workspace (" + std::to_string(want) + ")");

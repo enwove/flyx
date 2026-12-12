@@ -4,6 +4,7 @@
 // (tests/backends/cuda/runtime/paged/paged_home_test.cpp).  bind_kv.h applies them to the ObjectTable.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <utility>
@@ -45,6 +46,53 @@ inline std::vector<std::pair<size_t, size_t>> paged_uncovered(const std::vector<
   }
   if (at < hi) out.push_back({at, hi});
   return out;
+}
+
+// A byte range [lo, hi) of one object.
+struct PagedObjectRange {
+  int object = -1;
+  size_t lo = 0, hi = 0;
+  bool operator==(const PagedObjectRange&) const = default;
+};
+
+// What a pass with no matching plan mapped directly (PagedRuntime's direct K/V holds, bind_kv.cpp): `prefix_end`, an
+// object's range from offset 0 (ensure_direct_range: a K/V data plane, a ShortConv window), and `span_end`, each range
+// from a base inside an object ((object, base) -> end; ensure_direct_span: an FP8 K/V scale plane at its scale offset).
+// The value of every one of them is on those pages alone, so load_plan's preserve step saves all of them to host memory
+// before it unmaps them: a data plane saved without its scale plane leaves the scales a later plan pulls (the walk's
+// prior range covers both planes) with no host copy -- and a decode plan reading them, the bytes a page held before.
+// Sorted by object, then offset; an object's overlapping or touching ranges merged into one; empty ranges dropped.
+template <class PrefixEnds, class SpanEnds>
+std::vector<PagedObjectRange> paged_direct_ranges(const PrefixEnds& prefix_end, const SpanEnds& span_end) {
+  std::vector<PagedObjectRange> all;
+  for (const auto& [object, end] : prefix_end)
+    if (end > 0) all.push_back({object, 0, end});
+  for (const auto& [key, end] : span_end)
+    if (end > key.second) all.push_back({key.first, key.second, end});
+  std::sort(all.begin(), all.end(), [](const PagedObjectRange& a, const PagedObjectRange& b) {
+    return a.object != b.object ? a.object < b.object : a.lo < b.lo;
+  });
+  std::vector<PagedObjectRange> out;
+  for (const PagedObjectRange& r : all) {
+    if (!out.empty() && out.back().object == r.object && r.lo <= out.back().hi)
+      out.back().hi = std::max(out.back().hi, r.hi);
+    else
+      out.push_back(r);
+  }
+  return out;
+}
+
+// Whether a prefill pass of one sequence keeps a plan's piece of `object` in its executor lists
+// (PagedPassScope::active_lists).  `visit_kv`: the object is a visit's K/V plane or 2-bit draft (kv_exact / kv_draft,
+// FLYX_RES_OWNER_VISIT) and the pass is a sequence's; `bound`: the objects that sequence's caches bind (KvBuf
+// paged_k_id / paged_v_id / paged_draft_id).  The manifest states every visit's planes whatever its cache's home
+// (model_tree_builder: homes change nothing), but a cache in tiers (positions in host memory read through staging
+// windows; alloc_state's slot_eligible) never takes the slots: no kernel of the sequence reads or writes those planes,
+// and a pass with no matching plan maps only the bound ones (ensure_direct_kv_mapped).  A plan's pull of such a plane's
+// prior range would rest on bytes no kernel wrote -- after a planned pass, its write-back of unwritten pages; after a
+// direct one, on no host copy at all ("no valid host copy for K/V visit 1 (L1) K").  Every other object stays.
+inline bool paged_pass_keeps_visit_kv(bool visit_kv, int object, const std::vector<int>& bound) {
+  return !visit_kv || std::find(bound.begin(), bound.end(), object) != bound.end();
 }
 
 }  // namespace flyx::cuda::paged

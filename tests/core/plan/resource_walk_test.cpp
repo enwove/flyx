@@ -635,7 +635,7 @@ void reload_pull_never_crosses_previous_run() {
       auto [r, o] = build(2);
       check(r.valid && total_pulls(r, o) == 0 && count_in(r.steps[0].write_back, o, -1) == 0 &&
                 count_in(r.steps[2].write_back, o, -1) == 2 && r.steps[1].live_bytes == 768 &&
-                count_in(r.steps[2].release, o, -1) == 1,
+                count_in(r.steps[2].release, o, -1) == 2 && r.steps[1].streamed_padding_bytes == 256,
           "multi-plane pull_ahead=2: both planes held together, sparse write-backs only at the merged end");
     }
     {
@@ -762,7 +762,8 @@ void reload_pull_never_crosses_previous_run() {
               count_in(r.steps[2].write_back, o, -1) == 0 && count_in(r.steps[4].write_back, o, -1) == 2 &&
               r.d2h_total == 512,
           "multi-plane cascade: one run 0..4, no pull, both planes written back once after step 4");
-    check(r.steps[1].live_bytes == 768 && r.steps[3].live_bytes == 768 && total_releases(r, o) == 1,
+    check(r.steps[1].live_bytes == 768 && r.steps[3].live_bytes == 768 && total_releases(r, o) == 2 &&
+              r.steps[1].streamed_padding_bytes == 256 && r.steps[3].streamed_padding_bytes == 256,
           "multi-plane cascade: the planes' span stays bound across both gaps");
   }
   {  // Prior cascade (pull_ahead 2): [0,256) host-valid before the pass; s0 writes [256,512), s2 writes [512,768), s4
@@ -1629,6 +1630,38 @@ int main() {
     const auto dwr = plan::walk(dm, dwp, dopt);
     check(dwr.valid && dwr.held_peak_bytes == 0,
           "decode walk excludes non-visit Keep::lent drafter K/V from held_peak_bytes");
+  }
+  {
+    // A continuation at position 256 on a 128-slot FP8 ring needs the preceding seven
+    // slots and writes slots 0..43. Neither plane's untouched middle is a write.
+    ResourceManifest m;
+    const int kv = add(m, "ring", ObjectKind::kv_exact, OwnerKind::visit, 0, 9216, 1, true);
+    m.objects[size_t(kv)].prior_host_valid_bytes = 9216;
+    m.steps.push_back(step("wrap", 0,
+                           {{kv, 0, 448, Access::read, 0, 0, 7744, 0},
+                            {kv, 0, 2816, Access::read_write, 2816, 0, 0, 0},
+                            {kv, 0, 56, Access::read, 0, 0, 9160, 0},
+                            {kv, 0, 352, Access::read_write, 352, 0, 8192, 8192}}));
+    const auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    const auto wr = plan::walk(m, wp);
+    check(wr.valid && wr.h2d_total == 504 && wr.d2h_total == 3168, "wrap transfers only prior and new slots");
+    if (wr.valid) {
+      const auto& a = wr.steps[0].allocate;
+      check(a.size() == 2 && a[0].offset == 0 && a[0].bytes == 2816 && a[1].offset == 8192 && a[1].bytes == 352 &&
+                wr.steps[0].release.size() == 4,
+            "wrap acquires no dirty gap in either plane and releases just the four acquired pieces");
+      const auto arena = plan::plan_stream_arena(m, wp, wr);
+      bool linear = arena.valid && arena.lifetimes.size() == 4;
+      for (const auto& lt : arena.lifetimes)
+        linear = linear && lt.arena_offset == lt.piece_offset;
+      check(linear && wr.steps[0].streamed_padding_bytes == 5544 && arena.peak_streamed_bytes == 9216 &&
+                plan::validate_stream_arena(m, wp, wr, arena),
+            "wrap keeps a single linear base across both gaps and accounts for all padding");
+      auto shifted = arena;
+      for (auto& lt : shifted.lifetimes)
+        if (lt.piece_offset == 8192) lt.arena_offset += 256;
+      check(!plan::validate_stream_arena(m, wp, wr, shifted), "a misaligned scale plane inside a gap is rejected");
+    }
   }
   return test::finish("resource_walk_test");
 }

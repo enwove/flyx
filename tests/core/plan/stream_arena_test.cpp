@@ -120,7 +120,8 @@ void test_looped_lifetimes_and_alignment() {
       aopt.strategy = strat;
       const plan::StreamArenaPlan ap = plan::plan_stream_arena(gen.manifest, wp, wr, aopt);
       std::string err;
-      check(ap.valid && plan::validate_stream_arena(gen.manifest, wp, wr, ap, &err),
+      const bool valid = ap.valid && plan::validate_stream_arena(gen.manifest, wp, wr, ap, &err);
+      check(valid,
             "validate_stream_arena passes for g=" + std::to_string(g) + " (" + err + ")");
       check(ap.arena_bytes >= ap.peak_streamed_bytes, "arena_bytes >= walk lower bound");
 

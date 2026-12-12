@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 #include "backends/cuda/runtime/paged/host_copy.h"
+#include "backends/cuda/runtime/paged/paged_home.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -1201,22 +1202,25 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   // any plan mutation (their streams are drained by the caller contract of a publish, as reads are
   // complete when plans publish between requests). When a live session has written state onto those
   // fixed VAs (e.g. an unaligned layer-major pass transitioning to decode or a continuation chunk),
-  // preserve its persistent KV/ShortConv ranges in pinned host backing before unmapping them.
+  // preserve its persistent KV/ShortConv ranges in pinned host backing before unmapping them: every range held, the
+  // prefixes from offset 0 (data planes, windows) and the spans from a base inside the object (FP8 scale planes,
+  // paged_direct_ranges), so a later plan's pull of the prior scales finds them.
   if (preserve_resident_kv && !direct_holds_.empty()) {
     cudaStream_t save_st = nullptr;
     try {
-      for (const auto& [tid, end_bytes] : direct_held_end_) {
-        if (end_bytes == 0) continue;
+      for (const PagedObjectRange& held : paged_direct_ranges(direct_held_end_, direct_span_held_end_)) {
+        const int tid = held.object;
         const ObjectRecord& rec = table_.get(tid);
         if (!rec.persistent || !rec.device_ptr()) continue;
         if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;
-        const size_t len = std::min(end_bytes, rec.va_bytes);
-        if (len == 0 || !rec.device_range_mapped(0, len)) continue;
-        table_.ensure_host_backing_range(tid, 0, len, &load_vmm_stats_);
+        const size_t lo = held.lo, hi = std::min(held.hi, rec.va_bytes);
+        if (hi <= lo || !rec.device_range_mapped(lo, hi - lo)) continue;
+        const size_t len = hi - lo;
+        table_.ensure_host_backing_range(tid, lo, len, &load_vmm_stats_);
         if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
         const auto& saved_rec = table_.get(tid);
-        copy_d2h_host_aware(saved_rec.host_ptr(), saved_rec.host_tier, rec.device_ptr(), len, save_st);
-        table_.add_host_valid_range(tid, 0, len);
+        copy_d2h_host_aware(saved_rec.host_ptr() + lo, saved_rec.host_tier, rec.device_ptr() + lo, len, save_st);
+        table_.add_host_valid_range(tid, lo, len);
       }
       if (save_st) {
         CK(cudaStreamSynchronize(save_st));

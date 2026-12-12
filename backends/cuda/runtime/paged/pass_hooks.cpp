@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/paged_home.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
 #include <algorithm>
@@ -121,6 +122,13 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
                 object_class_bit(ObjectClass::recurrent_state));
     }
   }
+  // The visit planes this sequence's caches bind: a cache in tiers binds none, and its visit's planes, which the plan
+  // still states, hold nothing of the sequence (paged_pass_keeps_visit_kv).
+  std::vector<int> bound_kv;
+  if (seq)
+    for (const KvBuf& kb : seq->kv)
+      for (const int id : {kb.paged_k_id, kb.paged_v_id, kb.paged_draft_id})
+        if (id >= 0) bound_kv.push_back(id);
   auto filter = [&](const std::vector<StepPiece>& in, std::vector<StepPiece>* out) {
     out->clear();
     for (const auto& p : in) {
@@ -129,6 +137,9 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
       // bind_kv.cpp binds only target visit K/V planes (FLYX_RES_OWNER_VISIT); drafter K/V stays in the
       // session's own arena and has no host backing in ObjectTable.
       if (rec.kind == ObjectClass::kv_exact && rec.owner_kind != FLYX_RES_OWNER_VISIT) continue;
+      const bool visit_kv = seq != nullptr && rec.owner_kind == FLYX_RES_OWNER_VISIT &&
+                            (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::kv_draft);
+      if (!paged_pass_keeps_visit_kv(visit_kv, p.object, bound_kv)) continue;
       if ((mask & object_class_bit(rec.kind)) != 0) {
         out->push_back(p);
       }
