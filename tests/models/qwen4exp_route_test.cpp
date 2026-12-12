@@ -816,6 +816,40 @@ void run_tiny(const std::string& dir, const std::string& stem) {
         check(round_reads == 2, stem + " +mtp: the round reads both MTP parts");
         check(context_steps > 0 && context_reads == context_steps && context_part0,
               stem + " +mtp: each prompt context step reads the context part alone");
+        // The target's one embedding table: the MTP round names it once (its tokens' gather, or its pick through a
+        // tied head), each prompt context step once (its rows' gather), the head step when tied, no other step but
+        // the embedding's; never a second embed object.
+        bool tied = false;
+        for (int b = 0; b < sd.n_blocks; ++b)
+          if (sd.blocks[b].kind == FLYX_BLOCK_MTP)
+            tied = sd.blocks[sd.blocks[b].mtp.head].head.w == sd.blocks[sd.blocks[b].mtp.embed].embed.table;
+        check(parts.size() == 2 && parts[0].context_embed_read == interfaces::EmbedRead::token_rows &&
+                  parts[0].draft_embed_read ==
+                      (tied ? interfaces::EmbedRead::whole_table : interfaces::EmbedRead::token_rows) &&
+                  parts[1].draft_embed_read == interfaces::EmbedRead::none &&
+                  parts[1].context_embed_read == interfaces::EmbedRead::none,
+              stem + " +mtp: its context part states both gathers (the draft's pick whole when tied)");
+        const auto embed_named = [](const ResourceManifest& man, int* round, int* context, int* head, int* other) {
+          int e = -1, embeds = 0;
+          for (const auto& o : man.objects)
+            if (o.kind == ObjectKind::embed_weights) e = o.id, ++embeds;
+          for (const auto& st : man.steps)
+            for (const auto& u : st.uses) {
+              if (u.object != e || st.kind == StepKind::embed) continue;
+              ++*(st.kind == StepKind::drafter_round     ? round
+                  : st.kind == StepKind::drafter_context ? context
+                  : st.kind == StepKind::head            ? head
+                                                         : other);
+            }
+          return embeds;
+        };
+        int rn = 0, rc = 0, rh = 0, ro = 0, pn = 0, pc = 0, ph = 0, po = 0;
+        const int re = embed_named(m, &rn, &rc, &rh, &ro), pe = embed_named(g.manifest, &pn, &pc, &ph, &po);
+        check(re == 1 && pe == 1 && rn == 1 && rc == 0 && ro == 0 && pn == 0 && pc == context_steps && po == 0 &&
+                  rh == (tied ? 1 : 0),
+              stem + " +mtp: the one embed object named by the round once, by each context step once (round " +
+                  std::to_string(rn) + ", contexts " + std::to_string(pc) + "/" + std::to_string(context_steps) +
+                  ", others " + std::to_string(ro + po) + ")");
       }
     }
   }
@@ -858,6 +892,22 @@ void run_block_drafter(const std::string& dir) {
         }
     check(decode ? round_parts == int(parts) : context_parts == 1,
           decode ? "the round reads every DFlash2 part" : "the prompt's context reads DFlash2's shared part alone");
+    // The target's one embedding table: DFlash2's round names it once (its block's gather, or its pick through a tied
+    // head), its context never (it projects the taps alone); no second embed object.
+    {
+      int e = -1, embeds = 0, round_named = 0, context_named = 0;
+      for (const auto& o : m.objects)
+        if (o.kind == ObjectKind::embed_weights) e = o.id, ++embeds;
+      for (const auto& st : m.steps)
+        for (const auto& u : st.uses)
+          if (u.object == e) {
+            round_named += st.kind == StepKind::drafter_round;
+            context_named += st.kind == StepKind::drafter_context;
+          }
+      check(embeds == 1 && round_named == (decode ? 1 : 0) && context_named == 0,
+            decode ? "DFlash2's round names the one embed object once"
+                   : "DFlash2's prompt context names no embedding table");
+    }
     check(std::any_of(m.objects.begin(), m.objects.end(), [](const auto& o) {
             return o.kind == ObjectKind::kv_exact && o.owner.kind == interfaces::OwnerKind::model && o.bytes > 0;
           }), "DFlash2 has its own KV in the joint plan");

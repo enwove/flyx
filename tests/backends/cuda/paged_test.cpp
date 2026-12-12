@@ -3418,6 +3418,322 @@ void test_real_model_weight_tier_enforcement_and_retier() {
   }
 }
 
+// The tiny MoE model of test_real_model_weight_tier_enforcement_and_retier (embedding, one MoE layer, a head tied to the
+// embedding's table), opened with every weight layer movable, and a manifest over its four weight objects: the
+// embedding, layer 0's dense weights and experts, the head; steps embed, layer 0, head.
+struct TinyTiedModel {
+  static constexpr int H = 2048, I = 2048, E = 4, V = 16;
+  std::vector<uint8_t> gu_data, dn_data;
+  std::vector<uint16_t> router_data, tok_data;
+  std::vector<float> norm_data;
+  std::vector<flyx_tensor_view> views;
+  std::vector<flyx_weight> weights;
+  flyx_block blocks[3]{};
+  flyx_model_desc d{};
+  const flyx_backend_api* api = nullptr;
+  flyx_bmodel* m = nullptr;
+  flyx::interfaces::ResourceManifest man;
+  int emb_oid = -1, head_oid = -1, dense_oid = -1, exp_oid = -1;
+  uint64_t tok_bytes = 0;
+
+  TinyTiedModel() {
+    const size_t gu_row = size_t(H) / 64 * 36;
+    gu_data.assign(size_t(E) * 2 * I * gu_row, 0);
+    dn_data.assign(size_t(E) * H * (size_t(I) / 64 * 36), 0);
+    router_data.assign(size_t(E) * H, 0);
+    tok_data.resize(size_t(V) * H);
+    for (size_t i = 0; i < tok_data.size(); ++i) tok_data[i] = uint16_t(0x3c00u + (i * 37u) % 977u);  // distinct bytes
+    norm_data.assign(H, 1.f);
+    views = {
+        {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+        {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+        {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+        {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+        {"router", FLYX_DT_BF16, 2, {E, H}, router_data.data(), router_data.size() * 2},
+    };
+    for (auto& v : views) weights.push_back({&v});
+    blocks[0].kind = FLYX_BLOCK_EMBED;
+    blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+    blocks[1].kind = FLYX_BLOCK_MOE;
+    blocks[1].moe.hidden = H;
+    blocks[1].moe.inter = I;
+    blocks[1].moe.n_experts = E;
+    blocks[1].moe.top_k = 1;
+    blocks[1].moe.gating = 1;
+    blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+    blocks[1].moe.gate_up = 2;
+    blocks[1].moe.down = 3;
+    blocks[1].moe.router = 4;
+    blocks[1].moe.router_bias = -1;
+    blocks[1].moe.gate = blocks[1].moe.up = -1;
+    blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+    blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+    blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+    blocks[2].kind = FLYX_BLOCK_HEAD;
+    blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};  // w = weight 0: tied to the embedding's table
+    d.vocab = V;
+    d.hidden = H;
+    d.weights = weights.data();
+    d.n_weights = int(weights.size());
+    d.blocks = blocks;
+    d.n_blocks = 3;
+
+    api = flyx_backend_get_api();
+    const flyx_layer_residency init_layout[3] = {{1, 0}, {1, E}, {1, 0}};
+    flyx_open_options opts{};
+    opts.options = "head_cert=0";
+    flyx_open_layout_options lopts{};
+    lopts.open = opts;
+    lopts.layer_residency = init_layout;
+    lopts.n_layer_residency = 3;
+    const int rc = api->open_layout ? api->open_layout(&d, &lopts, &m) : -1;
+    if (rc != 0 || !m)
+      std::fprintf(stderr, "open_layout failed rc=%d err=%s\n", rc, api->last_error ? api->last_error() : "(null)");
+    if (rc != 0) m = nullptr;
+    if (!m) return;
+
+    using namespace flyx::interfaces;
+    tok_bytes = std::max<uint64_t>(256ull << 10, tok_data.size() * 2);
+    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {owner, index};
+      o.bytes = bytes;
+      return man.add_object(o);
+    };
+    emb_oid = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+    head_oid = add("head", ObjectKind::head_weights, OwnerKind::model, 1, tok_bytes);
+    dense_oid = add("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0,
+                    std::max<uint64_t>(256ull << 10, router_data.size() * 2 + norm_data.size() * 4));
+    const auto& moe = std::get<MoeBlock>(m->blocks[1]);
+    if (!m->offload || !m->offload->layers() || !moe.mapped) {
+      std::fprintf(stderr, "TinyTiedModel: the layer ring or the mapped experts are missing\n");
+      api->close(m);
+      m = nullptr;
+      return;
+    }
+    const size_t exp_slab = m->offload->mapped_experts().describe_paged_group(*moe.mapped, E).group_bytes;
+    {
+      ResourceObject o;
+      o.name = "L0.exp0";
+      o.kind = ObjectKind::expert_group;
+      o.owner = {OwnerKind::layer, 0};
+      o.part = 0;
+      o.expert_first = 0;
+      o.expert_count = uint32_t(E);
+      o.bytes = exp_slab;
+      exp_oid = man.add_object(o);
+    }
+    ResourceStep s0, s1, s2;
+    s0.kind = StepKind::embed;
+    s0.name = "embed";
+    s0.uses.push_back({emb_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+    s1.kind = StepKind::layer;
+    s1.name = "L0";
+    s1.visit = 0;
+    s1.physical_layer = 0;
+    s1.uses.push_back({dense_oid, 0, man.objects[size_t(dense_oid)].bytes, Access::read, 0, 0, 0, 0});
+    s1.uses.push_back({exp_oid, 0, exp_slab, Access::read, 0, 0, 0, 0});
+    s2.kind = StepKind::head;
+    s2.name = "head";
+    s2.uses.push_back({head_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+    man.steps = {s0, s1, s2};
+  }
+  ~TinyTiedModel() {
+    if (m) api->close(m);
+  }
+  TinyTiedModel(const TinyTiedModel&) = delete;
+  TinyTiedModel& operator=(const TinyTiedModel&) = delete;
+
+  // A phase-2 prefill plan: `keep` for every object, the embedding's own keep apart; every host copy pinned.
+  int publish(flyx::plan::Keep keep, flyx::plan::Keep embed_keep) {
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+    wp.keep.assign(man.objects.size(), keep);
+    wp.keep[size_t(emb_oid)] = embed_keep;
+    wp.host_pageable.assign(man.objects.size(), 0);
+    const auto wr = flyx::plan::walk(man, wp);
+    EXPECT(wr.valid);
+    const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+    EXPECT(arena.valid);
+    flyx::interfaces::ManifestRequest req{};
+    req.phase = flyx::interfaces::ManifestPhase::prefill;
+    req.rows = 4;
+    req.pass_rows = 4;
+    auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+    flat.mutable_c_plan()->phase = 2u;
+    return api->set_resource_plan(m, flat.c_plan());
+  }
+  std::string last_error() const { return api->last_error && api->last_error() ? api->last_error() : ""; }
+  int tid_of(int oid) const { return m->paged->find_object_by_key(man.objects[size_t(oid)].key); }
+};
+
+// The load leaves an embedding a drafter keeps (bind.cpp keep(embed): MTP, DFlash2, ...) out of the layer ring.  Where
+// it is in allocations of its own (m->allocs) the embed_weights object takes it as the head object takes a kept head:
+// quoted by probe_packed_weight_bytes, copied into the object's host slab, the allocations given back (one copy, not
+// two), and every pointer bound to the object -- the EmbedBlock's and a tied head's pointer to the very same matrix
+// (WeightLoader's memo hands a kept head the embedding's table), which the head object leaves out.  A step other than
+// the embedding's that reads it (the tied head's) finds it readable there or is refused.
+void test_kept_embed_object_moves_with_tied_head() {
+  TinyTiedModel t;
+  EXPECT(t.m != nullptr);
+  if (!t.m) return;
+  flyx_bmodel* m = t.m;
+  auto* ring = m->offload ? m->offload->layers() : nullptr;
+  EXPECT(ring != nullptr);
+  if (!ring) return;
+  auto& e = std::get<EmbedBlock>(m->blocks[0]);
+  auto& h = std::get<HeadBlock>(m->blocks[2]);
+  EXPECT(e.blk.data == nullptr && h.wb.data == nullptr && !e.has_norm);  // bf16 tables
+
+  // The layout a drafter's keep(embed) and keep(head) leave on the paged path: both out of the ring, the embedding's
+  // table in an allocation of its own, the tied head reading it, the head's norm in one of its own.
+  constexpr int H = TinyTiedModel::H, V = TinyTiedModel::V;
+  const size_t table_bytes = size_t(V) * H * sizeof(uint16_t), norm_bytes = size_t(H) * sizeof(float);
+  const bool packing = m->packing;
+  m->packing = false;
+  bf16* table = m->alloc<bf16>(size_t(V) * H);
+  float* head_norm = m->alloc<float>(size_t(H));
+  m->packing = packing;
+  CK(cudaMemcpy(table, t.tok_data.data(), table_bytes, cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(head_norm, t.norm_data.data(), norm_bytes, cudaMemcpyHostToDevice));
+  const int kept_blocks[2] = {0, 2};
+  ring->release_paged_blocks(m, kept_blocks);
+  e.table = table;
+  h.w = table;
+  h.norm.w = head_norm;
+  EXPECT(m->allocs.count(table) == 1 && m->allocs.count(head_norm) == 1);
+
+  // Quoted: the embedding's table in the embed object (one 256-aligned plane at 0), the head object its norm alone.
+  {
+    std::vector<flyx_res_object> q(2);
+    std::memset(q.data(), 0, q.size() * sizeof(flyx_res_object));
+    q[0].kind = FLYX_RES_OBJ_EMBED_WEIGHTS;
+    q[1].kind = FLYX_RES_OBJ_HEAD_WEIGHTS;
+    probe_packed_weight_bytes(m, &q);
+    EXPECT(q[0].bytes == table_bytes);
+    EXPECT(q[1].bytes == norm_bytes);
+  }
+
+  EXPECT(t.publish(flyx::plan::Keep::streamed, flyx::plan::Keep::streamed) == 0);
+  if (!m->paged || !has_paged_weights(m)) {
+    EXPECT(false);
+    return;
+  }
+  // Moved: the allocations given back, the tied head bound with the embedding, both at the object's address.
+  EXPECT(m->allocs.count(table) == 0 && m->allocs.count(head_norm) == 0);
+  EXPECT(reinterpret_cast<void*>(e.table) != table && e.table == h.w);
+  EXPECT(reinterpret_cast<void*>(h.norm.w) != head_norm);
+  const int emb_tid = t.tid_of(t.emb_oid);
+  EXPECT(emb_tid >= 0);
+  if (emb_tid < 0) return;
+  ObjectTable& tbl = m->paged->objects();
+  {
+    const ObjectRecord& rec = tbl.get(emb_tid);
+    EXPECT(rec.has_host_backing() && rec.host_ptr() != nullptr);
+    if (rec.host_ptr()) EXPECT(std::memcmp(rec.host_ptr(), t.tok_data.data(), table_bytes) == 0);
+    const auto* p = reinterpret_cast<const uint8_t*>(e.table);
+    EXPECT(p == rec.host_ptr() || p == rec.fixed_device_ptr() ||
+           (rec.mapped_bytes > 0 && p == tbl.current_device_base_ptr(emb_tid)));
+  }
+  // Quoted after the move from the object itself.
+  {
+    std::vector<flyx_res_object> q(1);
+    std::memset(q.data(), 0, sizeof(flyx_res_object));
+    q[0].kind = FLYX_RES_OBJ_EMBED_WEIGHTS;
+    probe_packed_weight_bytes(m, &q);
+    EXPECT(q[0].bytes == table_bytes);
+  }
+
+  // The head step reads the embedding through the tied head: readable in GPU-readable pinned host memory ...
+  const bool on_device = is_paged_block_dense_resident(m, 0) || tbl.get(emb_tid).mapped_bytes > 0;
+  EXPECT(!on_device);  // the plan streams it
+  if (!on_device && tbl.get(emb_tid).is_host_gpu_accessible()) {
+    EXPECT(!throws_type<std::logic_error>([&] { rebind_step_weight_pointers(m, FLYX_RES_STEP_HEAD, -1, nullptr); }));
+    EXPECT(e.table == h.w && reinterpret_cast<const uint8_t*>(e.table) == tbl.get(emb_tid).host_ptr());
+    // ... refused in pageable memory, where the head would read its unmapped fixed VA.
+    tbl.retier_host_backing(emb_tid, HostTier::pageable);
+    std::string what;
+    try {
+      rebind_step_weight_pointers(m, FLYX_RES_STEP_HEAD, -1, nullptr);
+    } catch (const std::logic_error& err) {
+      what = err.what();
+    }
+    EXPECT(what.find("a head tied to it reads the kept embedding 'embed'") != std::string::npos);
+    // A step that does not read it checks nothing: no drafter reads this embedding.
+    EXPECT(!throws_type<std::logic_error>(
+        [&] { rebind_step_weight_pointers(m, FLYX_RES_STEP_DRAFTER_ROUND, -1, nullptr); }));
+    tbl.retier_host_backing(emb_tid, HostTier::pinned);
+    EXPECT(!throws_type<std::logic_error>([&] { rebind_step_weight_pointers(m, FLYX_RES_STEP_HEAD, -1, nullptr); }));
+    if (tbl.get(emb_tid).host_ptr())
+      EXPECT(std::memcmp(tbl.get(emb_tid).host_ptr(), t.tok_data.data(), table_bytes) == 0);
+    restore_fixed_weight_pointers(m, nullptr);
+    EXPECT(e.table == h.w);
+  }
+}
+
+// A kept embedding carved from the load's arena (m->carved: freed only when the model closes) cannot move: a copy
+// would leave the arena's beside the object's.  It stays where the load put it -- nothing quoted, released or rebound --
+// and a plan that pulls it from host memory (it has none) is refused when published, on the first publish before
+// anything migrates and on every later one, never at its pass's first stage.  A plan that leaves it alone publishes.
+void test_carved_kept_embed_stays_and_refuses_streaming() {
+  TinyTiedModel t;
+  EXPECT(t.m != nullptr);
+  if (!t.m) return;
+  flyx_bmodel* m = t.m;
+  auto* ring = m->offload ? m->offload->layers() : nullptr;
+  EXPECT(ring != nullptr);
+  if (!ring) return;
+  constexpr int H = TinyTiedModel::H, V = TinyTiedModel::V;
+  const size_t table_bytes = size_t(V) * H * sizeof(uint16_t);
+  const bool packing = m->packing;
+  m->packing = true;
+  bf16* table = m->alloc<bf16>(size_t(V) * H);
+  m->packing = packing;
+  if (!m->carved.count(table)) {
+    std::printf("paged_test: no weight arena here (no VMM pieces): carved kept embedding skipped\n");
+    return;
+  }
+  CK(cudaMemcpy(table, t.tok_data.data(), table_bytes, cudaMemcpyHostToDevice));
+  auto& e = std::get<EmbedBlock>(m->blocks[0]);
+  const int kept_blocks[1] = {0};
+  ring->release_paged_blocks(m, kept_blocks);
+  e.table = table;
+
+  {
+    std::vector<flyx_res_object> q(1);
+    std::memset(q.data(), 0, sizeof(flyx_res_object));
+    q[0].kind = FLYX_RES_OBJ_EMBED_WEIGHTS;
+    probe_packed_weight_bytes(m, &q);
+    EXPECT(q[0].bytes == 0);  // the object would hold none of it
+  }
+  uint64_t legacy0 = 0;
+  EXPECT(t.api->legacy_migratable_host_bytes && t.api->legacy_migratable_host_bytes(m, &legacy0) == 0);
+
+  // First publish streams it: refused in the migration's pre-flight, nothing moved.
+  EXPECT(t.publish(flyx::plan::Keep::streamed, flyx::plan::Keep::streamed) != 0);
+  std::string err = t.last_error();
+  EXPECT(err.find("pulls embed_weights 'embed' from host memory") != std::string::npos);
+  EXPECT(err.find("keep(embed)") != std::string::npos && err.find("carved") != std::string::npos);
+  uint64_t legacy1 = 1;
+  EXPECT(t.api->legacy_migratable_host_bytes(m, &legacy1) == 0 && legacy1 == legacy0);
+  EXPECT(e.table == table && m->carved.count(table) == 1);
+
+  // Left alone (every object resident): published; the embedding stays, its pointer untouched.
+  EXPECT(t.publish(flyx::plan::Keep::resident, flyx::plan::Keep::resident) == 0);
+  EXPECT(has_paged_weights(m));
+  EXPECT(e.table == table && m->carved.count(table) == 1);
+  std::vector<uint16_t> back(size_t(V) * H, 0);
+  CK(cudaMemcpy(back.data(), table, table_bytes, cudaMemcpyDeviceToHost));
+  EXPECT(std::memcmp(back.data(), t.tok_data.data(), table_bytes) == 0);
+
+  // A later plan that streams it: refused at its bind, the embedding where it was.
+  EXPECT(t.publish(flyx::plan::Keep::resident, flyx::plan::Keep::streamed) != 0);
+  err = t.last_error();
+  EXPECT(err.find("pulls embed_weights 'embed' from host memory") != std::string::npos);
+  EXPECT(e.table == table && m->carved.count(table) == 1);
+}
+
 // A layer that stores its gate and up apart (Qwen4-35B-A3B's: IQ4_XS gate and up, Q4_K down) migrates into
 // expert_group objects of two experts each: every group's object holds gate's, up's and down's planes at the offsets
 // paged_group_offsets gives (16-byte aligned planes, 256-byte objects), each the experts' bytes the mapped pages held
@@ -7738,6 +8054,8 @@ int main() {
   run("test_pageable_guards_and_variable_size_ring", test_pageable_guards_and_variable_size_ring);
   run("test_real_model_weight_tier_enforcement_and_retier", test_real_model_weight_tier_enforcement_and_retier);
   run("test_real_model_separate_gate_up_expert_groups", test_real_model_separate_gate_up_expert_groups);
+  run("test_kept_embed_object_moves_with_tied_head", test_kept_embed_object_moves_with_tied_head);
+  run("test_carved_kept_embed_stays_and_refuses_streaming", test_carved_kept_embed_stays_and_refuses_streaming);
   run("test_stream_arena_multipiece_pageable_stage_ring", test_stream_arena_multipiece_pageable_stage_ring);
   run("test_stream_arena_zero_vmm_and_grow_at_publish", test_stream_arena_zero_vmm_and_grow_at_publish);
   run("test_stream_arena_coalesced_expert_copies", test_stream_arena_coalesced_expert_copies);

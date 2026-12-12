@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -563,14 +564,179 @@ DrafterImageProbe probe_head_image(flyx_bmodel* m, std::span<const int> blocks) 
   return out;
 }
 
+// Where the load left an embedding a drafter keeps out of the layer ring (bind.cpp `keep(embed)`: MTP, DFlash2,
+// DSpine, EAGLE4, kv-shared MTP, DV), as the embed_weights object finds its planes.
+//   allocs:    every plane in an allocation of its own (m->allocs): the object takes them, as a kept head's.
+//   carved:    a plane carved from the load's arena (m->carved).  Carved memory is given back only when the model
+//              closes (ModelAllocations::release refuses it), so a copy would leave the arena's beside the object's:
+//              the embedding stays where the load put it and the object holds nothing.
+//   elsewhere: a plane in neither (host memory, another owner's): it stays too.
+enum class KeptEmbedPlace { none, allocs, carved, elsewhere };
+
+const char* kept_embed_place_name(KeptEmbedPlace p) {
+  switch (p) {
+    case KeptEmbedPlace::allocs: return "its own device allocations";
+    case KeptEmbedPlace::carved: return "the load's weight arena (carved, freed only when the model closes)";
+    case KeptEmbedPlace::elsewhere: return "memory the model's device allocations do not hold";
+    default: return "nowhere";
+  }
+}
+
+struct KeptEmbedProbe {
+  DrafterImageProbe image;  // allocs only: the planes, the EmbedBlocks' fixups and every tied head's
+  KeptEmbedPlace place = KeptEmbedPlace::none;
+  size_t stays_bytes = 0;   // carved or elsewhere: what the embedding's planes take where they stay (as far as known)
+  int tied_heads = 0;       // HeadBlocks that read the moved planes through pointers of their own (a tied head)
+};
+
+// The device allocation (m->allocs or m->carved) holding p, as {base, bytes, carved}; {nullptr, 0, false}: none.
+struct OwningAllocation {
+  void* base = nullptr;
+  size_t bytes = 0;
+  bool carved = false;
+};
+OwningAllocation owning_allocation(const flyx_bmodel* m, const void* p) {
+  const auto* q = static_cast<const uint8_t*>(p);
+  auto within = [q](const void* base, size_t n) {
+    const auto* b = static_cast<const uint8_t*>(base);
+    return q >= b && q < b + n;
+  };
+  if (auto it = m->allocs.find(const_cast<void*>(p)); it != m->allocs.end()) return {it->first, it->second, false};
+  if (auto it = m->carved.find(const_cast<void*>(p)); it != m->carved.end()) return {it->first, it->second, true};
+  for (const auto& [base, n] : m->allocs)
+    if (within(base, n)) return {base, n, false};
+  for (const auto& [base, n] : m->carved)
+    if (within(base, n)) return {base, n, true};
+  return {};
+}
+
+// The planes of the EmbedBlocks among `blocks` that the layer ring does not hold, and where they are (KeptEmbedPlace).
+// Only an embedding whose every plane is in m->allocs moves: one carved or elsewhere plane keeps all of them where they
+// are, never half an embedding in the object.  A tied head's pointers into the moved planes (WeightLoader's memo hands
+// a head kept beside the embedding the embedding's own matrix: loader.h DenseCache) move with them, so the head reads
+// the embedding wherever the object binds it; probe_head_image leaves those pointers out of the head's object.
+KeptEmbedProbe probe_kept_embed(flyx_bmodel* m, std::span<const int> blocks) {
+  KeptEmbedProbe out;
+  struct Ref {
+    const void* p;
+    std::function<void(uint8_t*)> set;
+  };
+  std::vector<Ref> refs;
+  for (int bi : blocks) {
+    if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
+    auto* e = std::get_if<EmbedBlock>(&m->blocks[size_t(bi)]);
+    if (!e) continue;
+    out.image.blocks.push_back(bi);
+    if (e->table) refs.push_back({e->table, [e](uint8_t* p) { e->table = reinterpret_cast<bf16*>(p); }});
+    if (e->blk.data) refs.push_back({e->blk.data, [e](uint8_t* p) { e->blk.data = p; }});
+    if (e->blk.scales)
+      refs.push_back({e->blk.scales, [e](uint8_t* p) { e->blk.scales = reinterpret_cast<const uint16_t*>(p); }});
+    if (e->blk.e8) refs.push_back({e->blk.e8, [e](uint8_t* p) { e->blk.e8 = p; }});
+    if (e->norm.w) refs.push_back({e->norm.w, [e](uint8_t* p) { e->norm.w = reinterpret_cast<float*>(p); }});
+  }
+  if (refs.empty()) return out;
+
+  std::vector<OwningAllocation> owners;
+  owners.reserve(refs.size());
+  bool any_carved = false, any_elsewhere = false;
+  std::unordered_set<const void*> counted;
+  for (const Ref& r : refs) {
+    const OwningAllocation a = owning_allocation(m, r.p);
+    owners.push_back(a);
+    if (!a.base) {
+      any_elsewhere = true;
+      continue;
+    }
+    any_carved = any_carved || a.carved;
+    if (counted.insert(a.base).second) out.stays_bytes += a.bytes;
+  }
+  if (any_carved || any_elsewhere) {
+    out.place = any_carved ? KeptEmbedPlace::carved : KeptEmbedPlace::elsewhere;
+    out.image = DrafterImageProbe{};
+    return out;
+  }
+  out.place = KeptEmbedPlace::allocs;
+  out.stays_bytes = 0;
+
+  std::unordered_map<const void*, size_t> off_of;  // allocation base -> its plane's offset in the image
+  auto plane_of = [&](const OwningAllocation& a) {
+    auto it = off_of.find(a.base);
+    if (it != off_of.end()) return it->second;
+    const size_t off = (out.image.total_bytes + 255) & ~size_t(255);
+    out.image.total_bytes = off + a.bytes;
+    out.image.planes.push_back({a.base, off, a.bytes});
+    off_of.emplace(a.base, off);
+    return off;
+  };
+  for (size_t i = 0; i < refs.size(); ++i) {
+    const size_t off = plane_of(owners[i]);
+    const size_t within = size_t(static_cast<const uint8_t*>(refs[i].p) - static_cast<const uint8_t*>(owners[i].base));
+    out.image.fixups.push_back({off + within, std::move(refs[i].set)});
+  }
+
+  // A tied head's pointers into those planes (its own norm, adapters and draft copies are its own allocations).
+  auto in_planes = [&](const void* p, size_t* image_off) {
+    if (!p) return false;
+    const auto* q = static_cast<const uint8_t*>(p);
+    for (const DrafterPlaneCopy& pl : out.image.planes) {
+      const auto* b = static_cast<const uint8_t*>(pl.src);
+      if (q >= b && q < b + pl.bytes) {
+        *image_off = pl.offset + size_t(q - b);
+        return true;
+      }
+    }
+    return false;
+  };
+  for (Block& blk : m->blocks) {
+    auto* h = std::get_if<HeadBlock>(&blk);
+    if (!h) continue;
+    bool tied = false;
+    size_t off = 0;
+    if (in_planes(h->w, &off)) {
+      out.image.fixups.push_back({off, [h](uint8_t* p) { h->w = reinterpret_cast<bf16*>(p); }});
+      tied = true;
+    }
+    if (in_planes(h->wb.data, &off)) {
+      out.image.fixups.push_back({off, [h](uint8_t* p) { h->wb.data = p; }});
+      tied = true;
+    }
+    if (in_planes(h->wb.scales, &off)) {
+      out.image.fixups.push_back({off, [h](uint8_t* p) { h->wb.scales = reinterpret_cast<const uint16_t*>(p); }});
+      tied = true;
+    }
+    if (in_planes(h->wb.e8, &off)) {
+      out.image.fixups.push_back({off, [h](uint8_t* p) { h->wb.e8 = p; }});
+      tied = true;
+    }
+    out.tied_heads += tied ? 1 : 0;
+  }
+  // EAGLE-4 scores its candidates with a head matrix of its own pointer (Eagle4Block::head): a tied model's is the
+  // embedding's table.
+  for (Block& blk : m->blocks) {
+    auto* g = std::get_if<Eagle4Block>(&blk);
+    size_t off = 0;
+    if (g && in_planes(g->head, &off)) {
+      out.image.fixups.push_back({off, [g](uint8_t* p) { g->head = reinterpret_cast<const bf16*>(p); }});
+      ++out.tied_heads;
+    }
+  }
+  return out;
+}
+
 // A dense, embedding or head object's packed image over its weight layers' blocks: what the layer ring holds of them
-// at [0, ring.total_bytes), then -- the head object's alone -- the standalone HeadBlock allocations a head kept out of
-// the ring (a drafter's `keep(head)`, head_fp8) left in m->allocs, at [kept_base, total).  output_hc's COLLAPSE is the
-// head layer's (weight_layers()) and stays in the ring whoever keeps the head, so a head object may hold both.
+// at [0, ring.total_bytes), then the planes a drafter kept out of the ring, at [kept_base, total):
+//   - the head object's: the standalone HeadBlock allocations a head kept out of the ring (a drafter's `keep(head)`,
+//     head_fp8) left in m->allocs.  output_hc's COLLAPSE is the head layer's (weight_layers()) and stays in the ring
+//     whoever keeps the head, so a head object may hold both.
+//   - the embed object's: a kept embedding's planes (probe_kept_embed), only where the ring holds none of it.  Where
+//     they are carved or elsewhere (embed_place) the object holds nothing and the embedding stays.
 struct ObjectImage {
   LayerRing::PagedImageCopy ring;
   DrafterImageProbe kept;
   size_t kept_base = 0, total = 0;
+  KeptEmbedPlace embed_place = KeptEmbedPlace::none;
+  size_t embed_stays_bytes = 0;
+  int tied_heads = 0;
 };
 
 ObjectImage probe_object_image(flyx_bmodel* m, const LayerRing& ring, ObjectClass kind, std::span<const int> blocks,
@@ -578,8 +744,42 @@ ObjectImage probe_object_image(flyx_bmodel* m, const LayerRing& ring, ObjectClas
   ObjectImage out;
   out.ring = ring.extract_blocks_for_paged(m, blocks, nullptr, 0, stream);
   if (kind == ObjectClass::head_weights) out.kept = probe_head_image(m, blocks);
+  if (kind == ObjectClass::embed_weights && out.ring.total_bytes == 0) {
+    KeptEmbedProbe e = probe_kept_embed(m, blocks);
+    out.embed_place = e.place;
+    out.embed_stays_bytes = e.stays_bytes;
+    out.tied_heads = e.tied_heads;
+    out.kept = std::move(e.image);
+  }
   out.kept_base = out.kept.total_bytes ? checkpoint_align(out.ring.total_bytes) : out.ring.total_bytes;
   out.total = out.kept_base + out.kept.total_bytes;
+  return out;
+}
+
+// Whether a drafter block reads embedding block `embed` (its `embed` names it), and whether in its prefill context too
+// (mtp_context, eagle4_context and dv_context gather its rows; the others read it in draft rounds only).
+struct EmbedDrafterReaders {
+  bool rounds = false, context = false;
+};
+EmbedDrafterReaders embed_drafter_readers(const flyx_bmodel* m, int embed) {
+  EmbedDrafterReaders out;
+  if (embed < 0) return out;
+  for (const Block& blk : m->blocks) {
+    std::visit(
+        [&](const auto& b) {
+          using B = std::decay_t<decltype(b)>;
+          if constexpr (requires { b.embed; }) {
+            if constexpr (std::is_same_v<std::decay_t<decltype(b.embed)>, int>) {
+              if (b.embed != embed) return;
+              out.rounds = true;
+              if constexpr (std::is_same_v<B, MtpBlock> || std::is_same_v<B, Eagle4Block> ||
+                            std::is_same_v<B, DvBlock>)
+                out.context = true;
+            }
+          }
+        },
+        blk);
+  }
   return out;
 }
 
@@ -629,6 +829,18 @@ struct PagedWeightsState {
   std::unordered_map<int, size_t> phys_to_expert;     // physical layer -> expert_layers index
   int embed_obj_idx = -1;
   int head_obj_idx = -1;
+  // The embedding a drafter kept out of the layer ring (probe_kept_embed).  Moved (embed_kept): its object holds it,
+  // and tied heads (embed_tied_heads) and drafters (embed_drafters) read it outside the embed step through the
+  // pointers its fixups set, so a reader step checks the object is readable there (bind_embed_for_reader).  Stayed
+  // (embed_in_place_tid >= 0): its planes are where the load put them (embed_in_place_place, embed_in_place_bytes),
+  // the object holds none of them, and no plan may stream it (refuse_streamed_in_place_embed).
+  bool embed_kept = false;
+  int embed_block = -1;
+  int embed_tied_heads = 0;
+  EmbedDrafterReaders embed_drafters;
+  int embed_in_place_tid = -1;
+  KeptEmbedPlace embed_in_place_place = KeptEmbedPlace::none;
+  size_t embed_in_place_bytes = 0;
   std::vector<int> drafter_obj_idx;  // dense_objs index of each migrated drafter_weights part
   std::unordered_map<int, size_t> resident_populated; // table id -> logical_bytes already populated in VRAM (M4)
   // Last committed decode (phase 1) baseline pointer signature: avoids bumping m->opened_epoch (and re-capturing
@@ -1688,6 +1900,38 @@ PagedGroupOffsets group_offsets(const ExpertAddressSpace::PagedGroupLayout& lo) 
   return o;
 }
 
+// The objects the live plan pulls or stages (pull_before_first, pull_for_next, stage_before_first, stage): what it
+// needs a host copy of.
+std::unordered_set<int> plan_host_copy_tids(const PagedRuntime& rt) {
+  std::unordered_set<int> out;
+  const auto& lists = rt.lists();
+  auto add = [&](const std::vector<StepPiece>& pieces) {
+    for (const auto& p : pieces)
+      if (p.bytes > 0) out.insert(p.object);
+  };
+  add(lists.pull_before_first);
+  add(lists.stage_before_first);
+  for (const auto& step : lists.steps) {
+    add(step.pull_for_next);
+    add(step.stage);
+  }
+  return out;
+}
+
+// A kept embedding that stayed where the load put it (probe_kept_embed: carved or elsewhere) has no host copy: a plan
+// that pulls or stages it is refused here, before anything moves or binds, not at its pass's first stage (StepExecutor's
+// "no host copy to stage").  The pieces stay checked: nothing is filtered out of the plan's lists.
+void refuse_streamed_in_place_embed(const PagedRuntime& rt, const std::unordered_set<int>& host_copy_tids, int tid,
+                                    KeptEmbedPlace place, size_t bytes) {
+  if (tid < 0 || rt.lists().steps.empty() || !host_copy_tids.count(tid)) return;
+  throw std::logic_error(
+      "paged bind_weights: the plan pulls embed_weights '" + rt.objects().get(tid).name +
+      "' from host memory, but the embedding a drafter keeps out of the layer ring (bind.cpp keep(embed)) stays in " +
+      kept_embed_place_name(place) + " (" + std::to_string(bytes) +
+      " bytes) and has no host copy: a plan must keep it where it is, or the load must bind a kept embedding into "
+      "allocations of its own on the paged path, as it does a kept head");
+}
+
 void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   const auto migrate_t0 = std::chrono::steady_clock::now();
   PagedRuntime& rt = *m->paged;
@@ -1823,6 +2067,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       throw std::logic_error("paged bind_weights: object '" + rec.name +
                              "' is read in place by the GPU (host_read) and cannot be placed in pageable memory");
     }
+    if (probe.embed_place == KeptEmbedPlace::carved || probe.embed_place == KeptEmbedPlace::elsewhere)
+      refuse_streamed_in_place_embed(rt, plan_host_copy_tids(rt), tid, probe.embed_place, probe.embed_stays_bytes);
   };
   if (embed_wl >= 0) {
     const int ew[1] = {embed_wl};
@@ -1866,6 +2112,22 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
           throw std::logic_error("paged bind_weights: packed drafter weights of '" + rec.name + "' (" +
                                  std::to_string(packed) + ") exceed manifest logical_bytes (" +
                                  std::to_string(rec.logical_bytes) + ")");
+        }
+      }
+    }
+  }
+  // A kept embedding moving into its object gives its allocations back (migrate_dense_obj): a drafter part holding one
+  // of them too would copy and release it after it was gone.  Refused here, before anything moves.
+  if (embed_wl >= 0 && embed_tid >= 0 && !drafter_probes.empty()) {
+    const ObjectImage embed_image = probe_object_image(m, *ring, ObjectClass::embed_weights,
+                                                       wlayers[size_t(embed_wl)].blocks, nullptr);
+    std::unordered_set<const void*> embed_planes;
+    for (const DrafterPlaneCopy& pl : embed_image.kept.planes) embed_planes.insert(pl.src);
+    for (const auto& [part, tid] : drafter_tids) {
+      for (const DrafterPlaneCopy& pl : drafter_probes[size_t(part)].planes) {
+        if (embed_planes.count(pl.src)) {
+          throw std::logic_error("paged bind_weights: drafter_weights part '" + tbl.get(tid).name +
+                                 "' and the kept embedding share one device allocation, so neither can move alone");
         }
       }
     }
@@ -1994,6 +2256,21 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     const size_t kept_base = image.kept_base;
     DrafterImageProbe& head_probe = image.kept;
     const size_t actual_total = image.total;
+    if (kind == ObjectClass::embed_weights &&
+        (image.embed_place == KeptEmbedPlace::carved || image.embed_place == KeptEmbedPlace::elsewhere)) {
+      // A kept embedding that cannot move (probe_kept_embed): it stays, the object holds none of it, and every plan
+      // that would pull or stage it is refused (refuse_streamed_in_place_embed).
+      st.embed_in_place_tid = tid;
+      st.embed_in_place_place = image.embed_place;
+      st.embed_in_place_bytes = image.embed_stays_bytes;
+      if (m->verbose)
+        std::fprintf(stderr,
+                     "flyx-cuda: paged weights: '%s' (a kept embedding, %.1f MiB) stays in %s; no plan may pull or "
+                     "stage it\n",
+                     rec.name.c_str(), double(image.embed_stays_bytes) / double(1 << 20),
+                     kept_embed_place_name(image.embed_place));
+      return;
+    }
     if (actual_total == 0) {
       // Nothing was extracted from LayerRing or standalone m->allocs (e.g., object remains in m->arena): never
       // allocate duplicate zero-filled VRAM or host slabs for it.
@@ -2059,6 +2336,18 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (from_ring) ring->release_paged_blocks(m, obj.blocks);
     sample_peak_host();
 
+    if (kind == ObjectClass::embed_weights && image.embed_place == KeptEmbedPlace::allocs) {
+      st.embed_kept = true;
+      st.embed_tied_heads = image.tied_heads;
+      for (int blk : obj.blocks)
+        if (std::holds_alternative<EmbedBlock>(m->blocks[size_t(blk)])) st.embed_block = blk;
+      st.embed_drafters = embed_drafter_readers(m, st.embed_block);
+      if (m->verbose)
+        std::fprintf(stderr,
+                     "flyx-cuda: paged weights: '%s' (a kept embedding, %.1f MiB, %d tied head pointer(s)) moved into "
+                     "its object\n",
+                     rec.name.c_str(), double(head_probe.total_bytes) / double(1 << 20), image.tied_heads);
+    }
     const size_t idx = st.dense_objs.size();
     for (int blk : obj.blocks) st.block_to_dense[blk] = idx;
     if (kind == ObjectClass::embed_weights) st.embed_obj_idx = int(idx);
@@ -2785,8 +3074,10 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
   for (flyx_res_object& fo : *objects) {
     const auto kind = static_cast<ObjectClass>(fo.kind);
     if (kind == ObjectClass::embed_weights && embed_wl >= 0) {
-      const int ew[1] = {embed_wl};
-      raise_bytes(fo, probe_dense(ew));
+      // The ring's part of the embedding's layer, else a kept embedding's own allocations (probe_kept_embed); one
+      // that stays carved or elsewhere raises nothing: the object holds none of it.
+      const auto& blocks = wlayers[size_t(embed_wl)].blocks;
+      raise_bytes(fo, probe_object_image(m, *ring, ObjectClass::embed_weights, blocks, nullptr).total);
     } else if (kind == ObjectClass::head_weights && head_wl >= 0) {
       // The ring's part of the head's layer (output_hc's COLLAPSE, the head unless kept) and a kept head's planes.
       const auto& blocks = wlayers[size_t(head_wl)].blocks;
@@ -2916,6 +3207,11 @@ void bind_paged_weights(flyx_bmodel* m) {
       if (p.bytes > 0) streamed_tids.insert(p.object);
     }
   }
+  // A kept embedding that stayed where the load put it: no plan pulls or stages it (checked on every publish; the
+  // first one's check ran in migrate_weights' pre-flight, before anything moved).
+  if (st.embed_in_place_tid >= 0)
+    refuse_streamed_in_place_embed(rt, plan_host_copy_tids(rt), st.embed_in_place_tid, st.embed_in_place_place,
+                                   st.embed_in_place_bytes);
 
   // Drop resident_populated entries for any object that is no longer resident, was overwritten in the shared pool,
   // or whose logical size changed (M4).
@@ -4851,6 +5147,27 @@ void rebind_dense_obj(DenseObject& obj, const PagedRuntime& rt, const ObjectTabl
   }
 }
 
+// A moved kept embedding (PagedWeightsState::embed_kept) read outside the embed step -- by a tied head at the head step,
+// by a drafter at its context or round -- through the pointers its object's fixups set: rebound for the step as the
+// embed step binds it, and refused unless the GPU can read it there (resident or mapped on the device, bound in the
+// step's streaming arena, or in GPU-readable pinned host memory).  Anything else would leave those pointers on the
+// object's unmapped fixed VA (or pageable host memory) while the step's kernels read them.
+void bind_embed_for_reader(PagedWeightsState& wst, const PagedRuntime& rt, const ObjectTable& tbl,
+                           const char* reader) {
+  if (wst.embed_obj_idx < 0) return;
+  DenseObject& obj = wst.dense_objs[size_t(wst.embed_obj_idx)];
+  rebind_dense_obj(obj, rt, tbl, wst.from_test);
+  const auto& rec = tbl.get(obj.tid);
+  const bool gpu_acc = wst.from_test ? obj.test_gpu_accessible : rec.is_host_gpu_accessible();
+  const bool readable = rec.is_arena_bound() || is_object_resident(rt, obj.tid) ||
+                        rec.mapped_bytes >= obj.packed_bytes || (gpu_acc && rec.host_ptr() != nullptr);
+  if (!readable) {
+    throw std::logic_error("paged weights: " + std::string(reader) + " reads the kept embedding '" + rec.name +
+                           "' at a step where the plan neither holds it on the device nor in GPU-readable pinned "
+                           "host memory");
+  }
+}
+
 }  // namespace
 
 void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st) {
@@ -4865,10 +5182,14 @@ void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_lay
   }
   if (step_kind == FLYX_RES_STEP_HEAD) {
     if (wst.head_obj_idx >= 0) rebind_dense_obj(wst.dense_objs[size_t(wst.head_obj_idx)], rt, tbl, wst.from_test);
+    if (wst.embed_kept && wst.embed_tied_heads > 0) bind_embed_for_reader(wst, rt, tbl, "a head tied to it");
     return;
   }
   if (step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT || step_kind == FLYX_RES_STEP_DRAFTER_ROUND) {
     for (int idx : wst.drafter_obj_idx) rebind_dense_obj(wst.dense_objs[size_t(idx)], rt, tbl, wst.from_test);
+    const bool context = step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT;
+    if (wst.embed_kept && (context ? wst.embed_drafters.context : wst.embed_drafters.rounds))
+      bind_embed_for_reader(wst, rt, tbl, context ? "a drafter's context" : "a drafter's round");
     return;
   }
   if (step_kind != FLYX_RES_STEP_LAYER || physical_layer < 0) return;

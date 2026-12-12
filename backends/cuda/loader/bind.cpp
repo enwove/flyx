@@ -2851,10 +2851,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     const bool host_embed = b.kind == FLYX_BLOCK_EMBED && !resident;
     WeightLoader& layers = archive || movable >= 0 ? *streaming : L;
     if (archive || movable >= 0) layers.select_resident_cache(!archive && resident);
-    // On the paged path, keep standalone HeadBlock allocations in m->allocs even when a drafter keeps head out of
-    // LayerRing (`movable < 0`), so bind_paged_weights migrates head_weights cleanly without duplicating VRAM.
-    const bool unpack_head = movable_weights && movable < 0 && b.kind == FLYX_BLOCK_HEAD;
-    m->packing = !archive && movable < 0 && !unpack_head;
+    // A drafter can share either end of the target. Keep these planes independently
+    // releasable so the paged binder can transfer ownership without keeping an arena copy.
+    const bool separate = movable_weights && (b.kind == FLYX_BLOCK_HEAD || b.kind == FLYX_BLOCK_EMBED);
+    m->packing = !archive && movable < 0 && !separate;
     switch (b.kind) {
       case FLYX_BLOCK_EMBED: {
         EmbedBlock e;
@@ -2906,7 +2906,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         } else {
           host_ple.push_back(i);  // its storage once the target's expert pages hold their pinned memory (below)
         }
-        m->packing = !archive && movable < 0 && !unpack_head;
+        m->packing = !archive && movable < 0;
         p.key = layers.lin(b.ple.key);
         p.value = layers.lin(b.ple.value);
         p.nk = norm(layers, b.ple.norm_key);

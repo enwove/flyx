@@ -2291,6 +2291,56 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
         at + ": open()'s Decoder names the same fixed objects: " + got.manifest.refusal);
 }
 
+// A tied head (Qwen4Trunk::head_tied: the head's matrix is the embedding's table, which head_bytes leaves out to the
+// embed object): its step names the one embed object, the whole table read in place, on a prompt pass's last row and
+// every round; the objects stay the untied tree's (names, keys, bytes: no copy, no bytes added) and every other use
+// too; an untied head names none.
+void check_tied_head(const std::string& m, const Qwen4Trunk& t) {
+  Qwen4Trunk tu = t, tt = t;
+  tu.head_tied = false;
+  tt.head_tied = true;
+  const ModuleNode untied = models::qwen4exp::build_qwen4_model_tree(tu), tied = models::qwen4exp::build_qwen4_model_tree(tt);
+  const auto embed_of = [](const ResourceManifest& man) {
+    int e = -1, n = 0;
+    for (const auto& o : man.objects)
+      if (o.kind == ObjectKind::embed_weights) e = o.id, ++n;
+    return n == 1 ? e : -1;
+  };
+  for (const ManifestRequest& r : {continuation(37, 16, 11), round_at(48, kTinyCtx)}) {
+    const std::string at = m + ": a tied head, " + (r.phase == ManifestPhase::decode ? "a round" : "a prompt") + ": ";
+    const ManifestRequest rb = bound(r, session(t, kTinyCtx));
+    const Qwen4Manifest qu = generate_qwen4_manifest(untied, tu, rb, ManifestGenOptions{});
+    const Qwen4Manifest qt = generate_qwen4_manifest(tied, tt, rb, ManifestGenOptions{});
+    if (qu.refused() || qt.refused()) {
+      check(false, at + "refused: " + qu.reason() + qt.reason());
+      continue;
+    }
+    const ResourceManifest &mu = qu.gen.manifest, &mt = qt.gen.manifest;
+    const int e = embed_of(mt);
+    bool objects = e >= 0 && embed_of(mu) == e && mu.objects.size() == mt.objects.size();
+    for (size_t i = 0; objects && i < mu.objects.size(); ++i)
+      objects = mu.objects[i].kind == mt.objects[i].kind && mu.objects[i].name == mt.objects[i].name &&
+                mu.objects[i].key == mt.objects[i].key && mu.objects[i].bytes == mt.objects[i].bytes;
+    check(objects && mt.objects[size_t(e)].bytes == t.embed_bytes, at + "the untied tree's objects, one embed object");
+    bool uses = mu.steps.size() == mt.steps.size();
+    int heads = 0;
+    for (size_t s = 0; uses && s < mt.steps.size(); ++s) {
+      const auto &su = mu.steps[s], &st = mt.steps[s];
+      int named_u = 0, named_t = 0;
+      for (const auto& u : su.uses) named_u += u.object == e;
+      for (const auto& u : st.uses)
+        if (u.object == e)
+          named_t += st.kind == StepKind::embed || (u.bytes == t.embed_bytes && u.read_in_place_bytes == t.embed_bytes &&
+                                                    u.access == Access::read);
+      const bool head = st.kind == StepKind::head;
+      heads += head;
+      uses = uses && su.kind == st.kind && named_u == (st.kind == StepKind::embed ? 1 : 0) &&
+             named_t == named_u + (head ? 1 : 0) && st.uses.size() == su.uses.size() + (head ? 1 : 0);
+    }
+    check(uses && heads > 0, at + "each head step names the whole table once beside its own; nothing else changes");
+  }
+}
+
 void run_model(const std::string& path, const std::string& name, bool real) {
   ModelFile file;
   std::string error;
@@ -2365,6 +2415,7 @@ void run_model(const std::string& path, const std::string& name, bool real) {
   check_decode(name, t, tree, kTinyCtx, true, false);
   check_decode(name, t, tree, kTinyCtx, false, true);
   check_decode(name, t, tree, kTinyCtx, true, true, FLYX_MAX_WIDE_ROWS);  // no-spec with wide rounds: +64
+  check_tied_head(name, t);
   if (const Qwen4Trunk t3 = three_caches(t); attention_layers(t3) >= 3) {  // the 2-layer parent has one GDN layer to turn
     const ModuleNode tree3 = models::qwen4exp::build_qwen4_model_tree(t3);
     check_mixed(name + " (three caches)", t3, tree3, kTinyCtx, true);

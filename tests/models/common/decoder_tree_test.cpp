@@ -943,6 +943,117 @@ int main() {
           "round graph paid once: the mover's gather buffer and streaming ring still stand beside it");
   }
 
+  // The target's one embedding table read outside the embedding step (DrafterWeightPart::draft_embed_read and
+  // context_embed_read, on one part a drafter): DFlash2's draft gathers its block's rows, or reads the whole table
+  // through the target head tied to it, and its context none; an MTP layer's context and draft gather their tokens'
+  // rows, its draft's pick the whole table through a tied head; no read stated when the description holds another
+  // embedding.  Through the generator: one use of the one embed object a step that reads it, nothing else changed.
+  {
+    using models::drafters::DrafterWeightPart;
+    const auto untie = [](Model* m) {
+      m->d.blocks[size_t(m->pass.head_block)].head.w = m->d.w({V, H});
+      m->pass.tied = false;
+    };
+    const auto parts_of = [](const Model& m) {
+      const flyx_model_desc dm = m.d.view();
+      return models::drafters::drafter_weight_parts(
+          dm, [&](int w) { return models::common::packed_weight_bytes(dm, w); });
+    };
+    const auto reads = [](const DrafterWeightPart& p, EmbedRead draft, EmbedRead context) {
+      return p.draft_embed_read == draft && p.context_embed_read == context;
+    };
+    Model df_tied, df_untied, mtp_tied, mtp_untied, both_untied, two_tables;
+    make(&df_tied, 0, true);
+    make(&df_untied, 0, true);
+    untie(&df_untied);
+    make(&mtp_tied, 0, false);
+    add_mtp(&mtp_tied, true, false, false);
+    make(&mtp_untied, 0, false);
+    untie(&mtp_untied);
+    add_mtp(&mtp_untied, true, false, false);
+    make(&both_untied, 0, true);
+    untie(&both_untied);
+    add_mtp(&both_untied, true, false, false);
+    make(&two_tables, 0, true);
+    {
+      flyx_block e2{};
+      e2.kind = FLYX_BLOCK_EMBED;
+      e2.embed.hidden = H, e2.embed.vocab = V, e2.embed.table = two_tables.d.w({V, H}), e2.embed.norm = kNoNorm;
+      two_tables.d.add(e2);
+    }
+    const auto pdt = parts_of(df_tied), pdu = parts_of(df_untied), pmt = parts_of(mtp_tied),
+               pmu = parts_of(mtp_untied), p2 = parts_of(two_tables);
+    check(pdt.size() == 3 && reads(pdt[0], EmbedRead::whole_table, EmbedRead::none) &&
+              reads(pdt[1], EmbedRead::none, EmbedRead::none) && reads(pdt[2], EmbedRead::none, EmbedRead::none),
+          "DFlash2 under a tied head: its header's draft reads the whole table, its context none, its layers none");
+    check(pdu.size() == 3 && reads(pdu[0], EmbedRead::token_rows, EmbedRead::none) &&
+              reads(pdu[1], EmbedRead::none, EmbedRead::none),
+          "DFlash2 under its own head: its draft gathers its block's rows");
+    check(pmt.size() == 2 && reads(pmt[0], EmbedRead::whole_table, EmbedRead::token_rows) &&
+              reads(pmt[1], EmbedRead::none, EmbedRead::none),
+          "an MTP layer under a tied head: its context gathers its rows, its draft reads the whole table");
+    check(pmu.size() == 2 && reads(pmu[0], EmbedRead::token_rows, EmbedRead::token_rows) &&
+              reads(pmu[1], EmbedRead::none, EmbedRead::none),
+          "an MTP layer under its own head: context and draft gather their rows");
+    check(p2.size() == 3 && reads(p2[0], EmbedRead::none, EmbedRead::none),
+          "beside a second embedding, no read is stated (the manifest's embed object is no longer the only table)");
+    const ModuleNode tmt = tree(mtp_tied);
+    check(tmt.children.size() == 4 && tmt.children[2].weights.size() == 2 &&
+              tmt.children[2].weights[0].embed_read == EmbedRead::whole_table &&
+              tmt.children[2].weights[0].context_embed_read == EmbedRead::token_rows &&
+              tmt.children[2].weights[1].embed_read == EmbedRead::none &&
+              tmt.children[3].weights[0].embed_read == EmbedRead::none,
+          "the drafter node's weight blocks carry the parts' reads; the decoder's head states none (unchanged)");
+
+    // Through the generator: DFlash2 and an MTP layer under an untied head, then tied.
+    for (const Model* mm : {&both_untied, &mtp_tied}) {
+      const bool tied = mm == &mtp_tied;
+      const std::string at = tied ? "an MTP layer, tied head: " : "DFlash2 and an MTP layer, own head: ";
+      const ModuleNode tt = tree(*mm);
+      const ResourceManifest rm = models::common::generate_tree_manifest(tt, round, opts).manifest;
+      const ResourceManifest prm = models::common::generate_tree_manifest(tt, prompt, opts).manifest;
+      int e = -1, embeds = 0;
+      for (const auto& o : rm.objects)
+        if (o.kind == ObjectKind::embed_weights) e = o.id, ++embeds;
+      const uint64_t eb = e >= 0 ? rm.objects[size_t(e)].bytes : 0, row = eb / uint64_t(V);
+      check(rm.refusal.empty() && prm.refusal.empty() && embeds == 1 && row > 0, at + "one embed object");
+      const auto named = [&](const ResourceStep& st) {
+        std::vector<StepUse> us;
+        for (const auto& u : st.uses)
+          if (u.object == e) us.push_back(u);
+        return us;
+      };
+      int round_steps = 0;
+      bool round_ok = true;
+      for (const auto& st : rm.steps) {
+        const auto us = named(st);
+        if (st.kind == StepKind::drafter_round) {
+          ++round_steps;
+          const uint64_t want = tied ? eb : std::min(eb, row * uint64_t(std::max(st.rows, round.round_rows)));
+          round_ok = round_ok && us.size() == 1 && us[0].bytes == eb && us[0].read_in_place_bytes == want;
+        } else if (st.kind != StepKind::embed) {
+          round_ok = round_ok && us.empty();
+        }
+      }
+      check(round_steps == 1 && round_ok, at + "the round names the table once (" +
+                                              std::string(tied ? "whole" : "its rows") + "), no other step but the "
+                                              "embedding's");
+      int context_steps = 0;
+      bool context_ok = true;
+      for (const auto& st : prm.steps) {
+        const auto us = named(st);
+        if (st.kind == StepKind::drafter_context) {
+          ++context_steps;
+          // rows past the table's own count read it no more than whole
+          context_ok = context_ok && us.size() == 1 && us[0].read_in_place_bytes == std::min(eb, row * uint64_t(st.rows));
+        } else if (st.kind != StepKind::embed) {
+          context_ok = context_ok && us.empty();
+        }
+      }
+      check(context_steps > 0 && context_ok, at + "each prompt context step gathers its rows' tokens, once");
+    }
+  }
+
   // What the builder refuses.
   bool threw = false;
   try {

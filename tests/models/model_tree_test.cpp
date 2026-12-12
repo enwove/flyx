@@ -1403,6 +1403,194 @@ void test_generic_hybrid_gdn_attn_tree_and_op_sizing() {
   check(plan::walk(gm_dec.manifest, plan::floor_plan(gm_dec.manifest)).valid, "hybrid GDN+Attn decode walk valid");
 }
 
+// The embedding table read outside the embedding step (WeightBlock::embed_read / context_embed_read: a tied head, a
+// drafter's token gather or tied pick): every step that reads it names the one embed object, once, with the rows it
+// gathers or the whole table; the objects and every other use are the unflagged tree's (no copy, no bytes added); a
+// drafter context that reads no table (DFlash2's) names none; and under a floor plan the table is on the card at every
+// step that names it.
+void test_shared_embed_reads() {
+  using interfaces::EmbedRead;
+  constexpr int kH = 64, kVocab = 1000, kBlock = 4;
+  constexpr uint64_t kRow = 128, kEmbed = kRow * kVocab;  // the table's vocab_rows rows
+  const auto no_ws = [](int, bool) -> std::vector<interfaces::WorkspaceOp> { return {}; };
+  struct Reads {
+    EmbedRead head = EmbedRead::none, round = EmbedRead::none, context = EmbedRead::none;
+  };
+  const auto build = [&](Reads r) {
+    flyx::models::common::ModelTreeBuilder tb;
+    ModuleNode root = tb.make_node("embed_reads", ModuleKind::model);
+    root.dims.hidden = kH;
+    root.children.push_back(tb.make_embed(kH, kVocab, kEmbed, FLYX_DT_BF16, no_ws));
+    ModuleNode body = tb.make_node("layers", ModuleKind::sequence);
+    for (int p = 0; p < 2; ++p) {
+      ModuleNode layer = tb.make_node("L" + std::to_string(p), ModuleKind::layer, p);
+      ModuleNode mlp = tb.make_node("L" + std::to_string(p) + ".mlp", ModuleKind::mlp, p);
+      mlp.dims.hidden = kH;
+      mlp.dims.inter = 128;
+      WeightBlock w;
+      w.name = "L" + std::to_string(p) + " mlp dense";
+      w.kind = ObjectKind::dense_weights;
+      w.bytes = 4096;
+      mlp.weights.push_back(std::move(w));
+      mlp.scratch_fn = no_ws;
+      layer.children.push_back(std::move(mlp));
+      body.children.push_back(std::move(layer));
+    }
+    root.children.push_back(std::move(body));
+    ModuleNode dr = tb.make_node("drafter", ModuleKind::drafter);
+    dr.dims.hidden = kH, dr.dims.n_heads = 2, dr.dims.n_kv = 1, dr.dims.head_dim = 32, dr.dims.inter = 128;
+    dr.dims.top_k = kBlock, dr.dims.shared_inter = kVocab;
+    for (int k = 0; k < 2; ++k) {
+      WeightBlock w;
+      w.name = "drafter part " + std::to_string(k);
+      w.kind = ObjectKind::drafter_weights;
+      w.bytes = k == 0 ? 8192 : 4096;
+      w.part = k;
+      w.read_by_context = k == 0;
+      w.embed_read = r.round;  // both parts say so: still one use a step
+      w.context_embed_read = k == 0 ? r.context : EmbedRead::whole_table;  // part 1 no context part: never counts
+      dr.weights.push_back(std::move(w));
+    }
+    dr.scratch_fn = no_ws;
+    root.children.push_back(std::move(dr));
+    root.children.push_back(tb.make_head(kH, kVocab, 256, /*tied=*/false, 0, false, FLYX_DT_BF16, no_ws));
+    root.children.back().weights[0].embed_read = r.head;
+    return root;
+  };
+  ManifestRequest dec;
+  dec.phase = ManifestPhase::decode, dec.round_rows = 5, dec.context = 256, dec.speculation = true;
+  ManifestRequest pre;
+  pre.phase = ManifestPhase::prefill, pre.order = ManifestOrder::pass_by_pass;
+  pre.rows = 48, pre.pass_rows = 16, pre.context = 256, pre.speculation = true;
+  const auto gen = [](const ModuleNode& t, const ManifestRequest& r) {
+    return flyx::models::common::generate_tree_manifest(t, r, {}, nullptr, nullptr).manifest;
+  };
+  const auto embed_id = [](const ResourceManifest& m) {
+    int id = -1, n = 0;
+    for (const auto& o : m.objects)
+      if (o.kind == ObjectKind::embed_weights) id = o.id, ++n;
+    return n == 1 ? id : -1;
+  };
+  const auto embed_uses = [](const ResourceManifest&, const ResourceStep& st, int e) {
+    std::vector<StepUse> out;
+    for (const auto& u : st.uses)
+      if (u.object == e) out.push_back(u);
+    return out;
+  };
+  const auto same_use = [](const StepUse& a, const StepUse& b) {
+    return a.object == b.object && a.slice == b.slice && a.bytes == b.bytes && a.access == b.access &&
+           a.write_bytes == b.write_bytes && a.read_in_place_bytes == b.read_in_place_bytes && a.offset == b.offset &&
+           a.write_offset == b.write_offset;
+  };
+  // The flagged manifest's objects are the plain one's, and each step's uses are the plain step's plus embed uses alone.
+  const auto only_embed_added = [&](const ResourceManifest& plain, const ResourceManifest& got) {
+    if (plain.objects.size() != got.objects.size() || plain.steps.size() != got.steps.size()) return false;
+    for (size_t i = 0; i < plain.objects.size(); ++i) {
+      const auto &a = plain.objects[i], &b = got.objects[i];
+      if (a.kind != b.kind || a.name != b.name || a.bytes != b.bytes || a.part != b.part || a.key != b.key)
+        return false;
+    }
+    const int e = embed_id(got);
+    for (size_t s = 0; s < plain.steps.size(); ++s) {
+      const auto &a = plain.steps[s], &b = got.steps[s];
+      if (a.kind != b.kind || a.rows != b.rows) return false;
+      std::vector<StepUse> rest;
+      for (const auto& u : b.uses)
+        if (u.object != e || b.kind == StepKind::embed) rest.push_back(u);
+      if (rest.size() != a.uses.size()) return false;
+      for (size_t k = 0; k < rest.size(); ++k)
+        if (!same_use(rest[k], a.uses[k])) return false;
+    }
+    return true;
+  };
+  const auto on_card_where_named = [&](const ResourceManifest& m) {
+    plan::WalkOptions wo;
+    wo.detail = true;
+    const plan::WalkResult wr = plan::walk(m, plan::floor_plan(m), wo);
+    const int e = embed_id(m);
+    if (!wr.valid || wr.steps.size() != m.steps.size() || e < 0) return false;
+    for (size_t s = 0; s < m.steps.size(); ++s) {
+      if (embed_uses(m, m.steps[s], e).empty()) continue;
+      bool live = false;
+      for (const auto& li : wr.steps[s].live) live = live || (li.object == e && !li.prefetch);
+      if (!live) return false;
+    }
+    return true;
+  };
+
+  const ModuleNode plain = build({});
+  const ResourceManifest pd = gen(plain, dec), pp = gen(plain, pre);
+  const int pe = embed_id(pd);
+  bool plain_ok = pe >= 0 && embed_id(pp) >= 0;
+  for (const auto* m : {&pd, &pp})
+    for (const auto& st : m->steps)
+      plain_ok = plain_ok && embed_uses(*m, st, pe).size() == (st.kind == StepKind::embed ? 1u : 0u);
+  check(plain_ok, "shared embed: unflagged, the embedding step alone reads the table (as before)");
+
+  // A tied head, an MTP-like drafter (gather in its round and its context).
+  const ModuleNode mtp = build({EmbedRead::whole_table, EmbedRead::token_rows, EmbedRead::token_rows});
+  const ResourceManifest md = gen(mtp, dec), mp = gen(mtp, pre);
+  check(only_embed_added(pd, md) && only_embed_added(pp, mp),
+        "shared embed: the same objects, keys and bytes; every other use unchanged");
+  const int e = embed_id(md);
+  int heads = 0, rounds = 0, contexts = 0;
+  bool reads_ok = e >= 0;
+  for (const auto& st : md.steps) {
+    const auto us = embed_uses(md, st, e);
+    if (st.kind == StepKind::head) {
+      ++heads;
+      reads_ok = reads_ok && us.size() == 1 && us[0].bytes == kEmbed && us[0].read_in_place_bytes == kEmbed &&
+                 us[0].access == Access::read;
+    } else if (st.kind == StepKind::drafter_round) {
+      ++rounds;
+      reads_ok = reads_ok && us.size() == 1 && us[0].bytes == kEmbed &&
+                 us[0].read_in_place_bytes == kRow * uint64_t(std::max(kBlock, dec.round_rows));
+    } else if (st.kind == StepKind::embed) {
+      reads_ok = reads_ok && us.size() == 1 && us[0].read_in_place_bytes == kRow * uint64_t(dec.round_rows);
+    } else {
+      reads_ok = reads_ok && us.empty();
+    }
+  }
+  check(reads_ok && heads == 1 && rounds == 1,
+        "shared embed, a round: the tied head reads the whole table, the drafter's round its rows, each once");
+  bool ctx_ok = embed_id(mp) == e;
+  for (const auto& st : mp.steps) {
+    const auto us = embed_uses(mp, st, e);
+    if (st.kind == StepKind::drafter_context) {
+      ++contexts;
+      ctx_ok = ctx_ok && us.size() == 1 && us[0].bytes == kEmbed && us[0].read_in_place_bytes == kRow * uint64_t(st.rows);
+    } else if (st.kind == StepKind::head) {
+      ctx_ok = ctx_ok && us.size() == 1 && us[0].read_in_place_bytes == kEmbed;
+    } else if (st.kind != StepKind::embed) {
+      ctx_ok = ctx_ok && us.empty();
+    }
+  }
+  check(ctx_ok && contexts == 3, "shared embed, a prompt: each context step gathers its rows, the tied head per pass");
+  check(on_card_where_named(md) && on_card_where_named(mp),
+        "shared embed: streamed, the table is on the card at every step that names it");
+
+  // A DFlash2-like drafter: its round gathers (or, through a tied head, reads whole), its context reads no table.
+  const ModuleNode df = build({EmbedRead::none, EmbedRead::whole_table, EmbedRead::none});
+  const ResourceManifest dd = gen(df, dec), dp = gen(df, pre);
+  bool df_ok = only_embed_added(pd, dd) && only_embed_added(pp, dp);
+  for (const auto& st : dd.steps) {
+    const auto us = embed_uses(dd, st, embed_id(dd));
+    if (st.kind == StepKind::drafter_round) df_ok = df_ok && us.size() == 1 && us[0].read_in_place_bytes == kEmbed;
+    else if (st.kind != StepKind::embed) df_ok = df_ok && us.empty();
+  }
+  for (const auto& st : dp.steps)
+    if (st.kind != StepKind::embed) df_ok = df_ok && embed_uses(dp, st, embed_id(dp)).empty();
+  check(df_ok, "shared embed: a context that reads no table names none; an untied head none; a tied pick whole");
+
+  // No speculation: no drafter step, the tied head still reads the table.
+  ManifestRequest plain_dec = dec;
+  plain_dec.speculation = false;
+  const ResourceManifest nd = gen(mtp, plain_dec);
+  int named = 0;
+  for (const auto& st : nd.steps) named += int(embed_uses(nd, st, embed_id(nd)).size());
+  check(named == 2, "shared embed, no speculation: the embedding and the tied head alone");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1415,6 +1603,7 @@ int main(int argc, char** argv) {
   test_mode_a_regression_synthetic();
   test_mode_b_and_group1_synthetic(plans_dir);
   test_generic_hybrid_gdn_attn_tree_and_op_sizing();
+  test_shared_embed_reads();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

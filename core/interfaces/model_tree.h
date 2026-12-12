@@ -425,6 +425,11 @@ class Probabilities {
   }
 };
 
+// How a step other than the embedding's reads the model's one embedding table (its embed_weights object), beside the
+// weights of its own block: never; the rows of the step's tokens (a drafter's token gather); or any row, the whole
+// table mapped (a tied head's GEMM or draft pick, whose candidate rows depend on the data).
+enum class EmbedRead : uint8_t { none = 0, token_rows = 1, whole_table = 2 };
+
 // A weight object owned by a leaf module (dense projection bundle, individual MoE expert or packed group, embed, head,
 // or drafter weights).  Expert leaves carry their packed VA range id and byte offset inside the layer's expert range
 // so group_size = 1 never wastes 2 MiB VMM granule padding per expert.
@@ -447,6 +452,12 @@ class WeightBlock {
   // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
   // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
   bool read_by_context = true;
+  // The embedding table this block's steps read as well (EmbedRead), never a copy: the generator names the embed
+  // object in that step, once a step, with no bytes of its own.  head_weights: the head step (a tied head);
+  // drafter_weights: the draft round (embed_read) and, for a part read_by_context, the prefill context step
+  // (context_embed_read).  none (the default): the step reads its own weights alone, as before.
+  EmbedRead embed_read = EmbedRead::none;
+  EmbedRead context_embed_read = EmbedRead::none;
 
   uint64_t capacity_bytes(const ManifestRequest&) const { return bytes; }
   uint64_t valid_bytes(const ManifestRequest&, const StepContext&) const { return bytes; }

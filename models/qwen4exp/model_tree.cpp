@@ -722,6 +722,9 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
         return {std::move(collapse),
                 {"head (estimate)", gemm + mixed, {{"GEMM staging", gemm}, {"mixed rows", mixed}}}};
       }));
+  // A tied head's GEMM reads the embedding's table, every row: its step names the one embed object (whose bytes hold
+  // the table) rather than a copy in the head object.
+  if (t.head_tied) root.children.back().weights[0].embed_read = interfaces::EmbedRead::whole_table;
   if (desc && t.has_drafter) {
     ModuleNode dr;
     if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr))

@@ -99,6 +99,20 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
     const flyx_hc_block& h = d.blocks[j].hc;
     return sum({h.down, h.up, h.inject}) + norm(h.norm);
   };
+  // How a drafter reads the target's embedding table `embed` through its token gather, and through the head `head`
+  // its draft picks with: the whole table when that head is tied to it.  None unless `embed` is the description's only
+  // embedding (the table the manifest's one embed object holds).
+  int embeds = 0;
+  for (int j = 0; j < d.n_blocks; ++j) embeds += d.blocks[j].kind == FLYX_BLOCK_EMBED;
+  auto reads_target_embed = [&](int embed) {
+    return embeds == 1 && embed >= 0 && embed < d.n_blocks && d.blocks[embed].kind == FLYX_BLOCK_EMBED;
+  };
+  auto draft_read = [&](int embed, int head) {
+    if (!reads_target_embed(embed)) return EmbedRead::none;
+    const bool tied = head >= 0 && head < d.n_blocks && d.blocks[head].kind == FLYX_BLOCK_HEAD &&
+                      d.blocks[head].head.w == d.blocks[embed].embed.table;
+    return tied ? EmbedRead::whole_table : EmbedRead::token_rows;
+  };
   std::vector<DrafterWeightPart> out;
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
@@ -118,6 +132,10 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       if (a.has_indexer)
         c.bytes += sum({a.index_q, a.index_k}) + norm(a.index_q_norm) + norm(a.index_k_norm);
       c.read_by_context = true;  // mtp_context: gather (norm_emb, norm_hidden), fc, hc_attn's mix, attention's w_in
+      // Both gather their rows' tokens from the target's table (mtp_context, mtp_draft); the draft also picks
+      // through the target head.  The layer part states nothing more: one part a drafter carries the reads.
+      c.context_embed_read = reads_target_embed(m.embed) ? EmbedRead::token_rows : EmbedRead::none;
+      c.draft_embed_read = draft_read(m.embed, m.head);
       std::sort(c.blocks.begin(), c.blocks.end());
       out.push_back(std::move(c));
       DrafterWeightPart l;
@@ -158,6 +176,9 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         h.bytes += bytes(l.k) + bytes(l.v);
       }
       h.read_by_context = true;
+      // The draft embeds its block (embed_block_rows) and picks through the target head (draft_head_pick); the
+      // context projects the taps alone (draft_context): no read of the table there.
+      h.draft_embed_read = draft_read(df.embed, df.head);
       out.push_back(std::move(h));
       for (int i = 0; i < df.layers; ++i) {
         const auto& l = d.blocks[df.first_layer + i].dflash2_layer;
@@ -274,6 +295,8 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
     w.dtype = dtype;
     w.part = int(k);
     w.read_by_context = parts[k].read_by_context;
+    w.embed_read = parts[k].draft_embed_read;
+    w.context_embed_read = parts[k].context_embed_read;
     dr.weights.push_back(std::move(w));
   }
   dr.scratch_fn = [ws, stage_taps](int rows, bool) -> std::vector<WorkspaceOp> {

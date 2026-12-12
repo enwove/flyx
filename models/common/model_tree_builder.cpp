@@ -15,6 +15,7 @@ namespace {
 
 using interfaces::Access;
 using interfaces::ComputeDevice;
+using interfaces::EmbedRead;
 using interfaces::GeneratedManifest;
 using interfaces::HiddenVector;
 using interfaces::KvCache;
@@ -47,6 +48,8 @@ using interfaces::WorkspaceOp;
 namespace op_sizing = interfaces::op_sizing;
 
 uint64_t u(int64_t v) { return v > 0 ? uint64_t(v) : 0; }
+
+EmbedRead wider_embed_read(EmbedRead a, EmbedRead b) { return uint8_t(a) >= uint8_t(b) ? a : b; }
 
 std::vector<int> slice_rows(int rows, int sub) {
   std::vector<int> out;
@@ -377,8 +380,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
 
   int head_w = -1;
   uint64_t head_weight_bytes = 0;
+  EmbedRead head_embed_read = EmbedRead::none;  // a tied head's step reads the embed object too
   if (unfolded.head_node && !unfolded.head_node->weights.empty()) {
     head_weight_bytes = unfolded.head_node->weights[0].bytes;
+    head_embed_read = unfolded.head_node->weights[0].embed_read;
     ObjectProvenance prov;
     prov.node_id = unfolded.head_node->id;
     prov.node_kind = ModuleKind::head;
@@ -391,6 +396,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // weights and each of its layers are placed, streamed and budgeted on their own, like a target layer's.
   std::vector<int> drafter_w;
   std::vector<uint8_t> drafter_w_context;  // [drafter_w]: the prefill context step reads it
+  // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
+  // parts', one use a step of the one embed object.  The context step's only from parts it reads.
+  EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
   std::vector<int> drafter_kv;
   std::vector<KvCache> drafter_kv_specs;
   std::vector<EncodedTap> taps_spec;
@@ -414,6 +422,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       drafter_w.push_back(add_obj(w.name.empty() ? "drafter weights" : w.name, ObjectKind::drafter_weights,
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k), dprov));
       drafter_w_context.push_back(w.read_by_context ? 1 : 0);
+      drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);
+      if (w.read_by_context)
+        drafter_context_embed_read = wider_embed_read(drafter_context_embed_read, w.context_embed_read);
     }
     for (const auto& st : unfolded.drafter_node->states) {
       if (!std::holds_alternative<KvCache>(st.data)) continue;
@@ -797,6 +808,23 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     if (is_weight_obj) split.gpu_objects.push_back(use.object);
   };
 
+  // A step that reads the embedding table beside its own weights (a tied head, a drafter's gather or pick) names the
+  // same embed object as the embedding step: the table is the model's one copy, so no object and no bytes are added.
+  // token_rows reads in place the rows of `rows` tokens, as the embedding step; whole_table states every byte read in
+  // place (not 0), so a host-read choice for the table counts the whole-table reader.
+  auto add_embed_read = [&](ResourceStep& st, StepComputeSplit& split, EmbedRead how, int rows) {
+    if (embed_w < 0 || how == EmbedRead::none) return;
+    const uint64_t bytes = embed_weight_meta.bytes;
+    uint64_t in_place = bytes;
+    if (how == EmbedRead::token_rows) {
+      StepContext gather;
+      gather.rows = std::max(rows, 1);
+      const uint64_t r = embed_weight_meta.read_in_place_bytes(gather);
+      if (r > 0) in_place = std::min(r, bytes);
+    }
+    add_use_or_cpu(st, split, {embed_w, 0, bytes, Access::read, 0, in_place, 0, 0}, true);
+  };
+
   auto finalize_split = [&](StepComputeSplit& split, int rows) {
     if (split.cpu_objects.empty()) {
       split.device = ComputeDevice::gpu;
@@ -937,6 +965,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         const uint64_t d_wb = std::min<uint64_t>(u(B) * d_row, d_bytes);
         st.uses.push_back({drafter_kv[ki], 0, d_bytes, Access::read_write, d_wb, 0, 0, d_bytes - d_wb});
       }
+      // The round gathers its tokens' rows (a block of B, or an MTP chain as wide as the round) from the target's
+      // table, or reads it whole through a tied target head.
+      add_embed_read(st, split, drafter_round_embed_read, std::max(B, req.round_rows));
       const StepContext ctx0 = make_step_ctx(0, -1, 0);
       stamp_position(st, ctx0);
       for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx0, Access::read);
@@ -1171,6 +1202,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         if (ctx.is_last_slice && head_w >= 0) {
           add_use_or_cpu(st, split, {head_w, 0, head_weight_bytes, Access::read, 0, 0, 0, 0}, true);
         }
+        if (ctx.is_last_slice) add_embed_read(st, split, head_embed_read, ctx.rows);
         std::vector<WorkspaceOp> ops;
         if (unfolded.head_node->scratch_fn) ops = unfolded.head_node->scratch_fn(ctx.rows, prefill);
         if (!ctx.is_last_slice && ops.size() > 1) {
@@ -1207,6 +1239,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           const int w = drafter_w[k];
           add_use_or_cpu(st, split, {w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0}, true);
         }
+        add_embed_read(st, split, drafter_context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
           const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);
           const uint64_t d_seen = std::min<uint64_t>(m.objects[size_t(drafter_kv[ki])].bytes, u(ctx.pos_end) * d_row);

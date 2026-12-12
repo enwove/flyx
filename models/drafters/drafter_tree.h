@@ -47,6 +47,18 @@ struct DrafterWeightPart {
   // projection; DSpark: every part, each layer projecting its own context K/V; MTP: its context part).  The draft
   // round reads every part.
   bool read_by_context = true;
+  // How its draft round (draft_embed_read) and prefill context step (context_embed_read) read the target's one
+  // embedding table, which stays the target's embed_weights object (no part holds it):
+  //   - MTP (its context part): both gather their tokens' rows (mtp_context, mtp_draft's embedding and mtp_gather),
+  //     and the draft's pick reads the whole table when the target head is tied to it;
+  //   - DFlash2 (its header): the draft gathers its block's rows (embed_block_rows), or reads the whole table
+  //     through a tied head (draft_head_pick); its context reads the taps alone (draft_context), none;
+  //   - DSpark: not stated (none): its draft's anchor gather (dspark_draft) is left as before, pending the backend's
+  //     answer on which copy it reads once the embedding moves.
+  // Set on one part a drafter (the generator takes the widest a step), and only where the block's embedding is the
+  // description's only one, the table the manifest's embed object holds.
+  interfaces::EmbedRead draft_embed_read = interfaces::EmbedRead::none;
+  interfaces::EmbedRead context_embed_read = interfaces::EmbedRead::none;
 };
 
 // Why the MTP block `b` of `d` gets no weight parts ("" when it does).  Its parts need: hyper-connections (has_hc,
