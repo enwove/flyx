@@ -6756,7 +6756,7 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
 // the CPU path's placement keeping the adapted layers' experts on the GPU, fused or generic (Gate 2), drafted (Gate 4).
 // The float64 backend's run alone holds it against the merged model and its drafted rounds (the CUDA runs do not
 // repeat them).  long_cases (the CUDA run's long cases): CUDA's placements, generic layers, prompt passes of 8 rows,
-// the generic layers' drafted rounds and the rounds of several sequences; without them (the CUDA run's smoke test)
+// the generic layers' drafted rounds and the rounds of several sequences; without them (the CUDA run with --smoke)
 // the CUDA backend against the float64 one, plain and drafted.
 void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std::string& backend,
                const std::vector<int32_t>& prompt, const std::filesystem::path& bf16_gguf,
@@ -7411,9 +7411,9 @@ int main(int argc, char** argv) {
       test_lora_wide_rounds(dir, TinySpec{}, prompt);
       return flyx::test::finish("inkling2_wide_rounds");
     }
-    // The CUDA run's cases are two sets: the ones ctest's inkling2_cuda runs, a smoke test (the quick preset takes it),
-    // and the long ones, which quick leaves out (docs/testing.md lists them).  The run without an argument has both
-    // (ctest's inkling2_cuda_no_pdl, and its sections, inkling2_cuda_<section>); --smoke leaves the long ones out and
+    // The CUDA run's cases are two sets: the short ones, which a run with --smoke (by hand: no ctest test) has alone,
+    // and the long ones (docs/testing.md lists them).  The run without an argument has both (ctest's
+    // inkling2_cuda_no_pdl, and its sections, inkling2_cuda_<section>); --smoke leaves the long ones out and
     // says so: a run that names no set is never the short one.  A new case of the CUDA run goes under `long_cases`.
     // Arguments that name none of the runs above, nor a section, are refused: they are not this run by another name.
     if (args > 3 && section.empty()) {

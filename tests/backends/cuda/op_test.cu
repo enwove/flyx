@@ -2,8 +2,8 @@
 // Every CUDA kernel against the float64 reference ops (ops/ops.h).
 //
 //   cuda_op_test            run all checks, exit 1 on any failure (ctest runs it in parts, cuda_ops_<shard>)
-//   cuda_op_test --smoke    every family but DV's without its long cases, and without the long families (ctest's
-//                           cuda_ops, a smoke test: the quick preset takes it)
+//   cuda_op_test --smoke    every family but DV's without its long cases, and without the long families (a run by
+//                           hand: no ctest test runs it)
 //   cuda_op_test --shard gemm|blocks|attention|models|gpt_oss|hybrid [--smoke]
 //                           a part of the run (or of the smoke run), for parallel GPU slots: the parts make the run
 //                           (ctest's cuda_ops_<shard>, without --smoke)
@@ -259,8 +259,7 @@ void run_shard_blocks() {
   test_grouped_conv();
   test_select();
   test_stop_decide();
-  // DV's kernels run with the long cases: DV is not in production, and the quick preset takes none of DV's tests
-  // (docs/testing.md).
+  // DV's kernels run with the long cases: DV is not in production (docs/testing.md).
   if (g_long_cases) test_dv();
   test_dspine();
   test_sample();

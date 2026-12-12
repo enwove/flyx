@@ -1186,22 +1186,16 @@ if(TARGET flyx-cuda)
   target_include_directories(cuda_op_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})  # cold_driver.cpp's runtime calls
   add_dependencies(cuda_op_test flyx_gemm_tables)  # op_test_gemm.cu reads the generated tables
   set_target_properties(cuda_op_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
-  # cuda_ops, a smoke test (quick takes it): every family of the op tests but DV's without its long cases, and
-  # without the long families (--smoke; docs/testing.md lists what it leaves out).  The whole run, which has them all,
-  # runs in parts for parallel GPU slots (cuda_ops_<shard>, --shard: the parts make the run).
-  add_test(NAME cuda_ops COMMAND cuda_op_test --smoke)
   foreach(shard IN ITEMS gemm blocks attention models gpt_oss hybrid)
     add_test(NAME cuda_ops_${shard} COMMAND cuda_op_test --shard ${shard})
   endforeach()
   add_dependencies(inkling2_test flyx-cuda)
-  # A smoke test (quick takes it): the CUDA run without its long cases (--smoke; `long_cases` in the test, listed in
-  # docs/testing.md).  The runs below have them: the whole run in parts for parallel GPU slots (inkling2_cuda_<section>,
-  # --section) with programmatic dependent launch on in every CUDA load, and inkling2_cuda_no_pdl the whole run with it
-  # off (golden_cuda_pdl's and golden_cuda_no_pdl's pair for this stack's kernels): a kernel that reads what the one
-  # before it wrote ahead of its wait fails the run's own checks (fused against generic logits, DSpark against plain
-  # decoding, cpu_ref).  Whatever the GPU's table makes the default is one of the two: no third registration.  The
-  # runs' own variable, not FLYX_BACKEND_OPTIONS: their float64 loads take none of CUDA's options.
-  flyx_register_test(inkling2_cuda inkling2_test ${CMAKE_BINARY_DIR}/inkling2_assets/cuda cuda --smoke)
+  # The CUDA run in parts for parallel GPU slots (inkling2_cuda_<section>, --section) with programmatic dependent
+  # launch on in every CUDA load, and inkling2_cuda_no_pdl the whole run with it off (golden_cuda_pdl's and
+  # golden_cuda_no_pdl's pair for this stack's kernels): a kernel that reads what the one before it wrote ahead of its
+  # wait fails the run's own checks (fused against generic logits, DSpark against plain decoding, cpu_ref).  Whatever
+  # the GPU's table makes the default is one of the two: no third registration.  The runs' own variable, not
+  # FLYX_BACKEND_OPTIONS: their float64 loads take none of CUDA's options.
   foreach(section IN ITEMS core strata extended layer_major experts_fused experts_mapped wide)
     flyx_register_test(inkling2_cuda_${section} inkling2_test
                        ${CMAKE_BINARY_DIR}/inkling2_assets/cuda/${section} cuda --section ${section})
@@ -1382,15 +1376,14 @@ endif()
 
 # Labels flyx_finish_test_labels cannot infer (the registering functions give golden, gpu_serial, server and tools;
 # the CUDA block gpu).  smoke: the golden and GPU tests quick runs too.  quick takes as long as its longest tests,
-# and the longest smoke tests are cuda_ops and inkling2_cuda (about 42 s and 30 s on an RTX PRO 6000 beside the
-# preset's other tests) and golden_cuda_pdl (about 35 to 40 s): the others 13 s or less each, so that they run
-# beside those three (the gguf_cuda runs, longer than them, would set the smoke tests' time instead).  The
-# second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU every kernel
-# against float64 (gate 1), the tiny Qwen3.5 (MTP, DFlash2, sampling: gates 3 and 4), Qwen3 against transformers
-# fused and generic (gates 2 and 3), Llama against transformers and its NVFP4 copy (NVFP4 on CUDA: gate 3), packed
-# GGML blocks in tree rounds, Inkling-2 (fused == generic, DSpark == plain: gates 2 and 4) and the loader.
-# cuda_ops and inkling2_cuda run without their long families and cases (--smoke); the whole runs, in parts for
-# parallel GPU slots (cuda_ops_<shard>, inkling2_cuda_<section>), and the other Inkling-2 runs are outside quick.
+# golden_cuda_pdl (24 to 30 s) and the sharded cuda_ops_* / inkling2_cuda_{core,strata} suites: the others a few
+# seconds each, so that they run beside those (the gguf_cuda runs, as long as them or longer, would set quick's time
+# instead).  The second architecture against transformers (gate 3, from its .flyx and its GGUF file), and on the GPU
+# every kernel against float64 (gate 1, sharded into cuda_ops_{gemm,blocks,attention,models}), the tiny Qwen3.5 (MTP,
+# DFlash2, sampling: gates 3 and 4), Qwen3 against transformers fused and generic (gates 2 and 3), Llama against
+# transformers and its NVFP4 copy (NVFP4 on CUDA: gate 3), packed GGML blocks in tree rounds, Inkling-2 (core gates
+# 2/3/4 and FP8/StrataFlux, sharded in inkling2_cuda_core and inkling2_cuda_strata; the wider Inkling-2 suites run in
+# dev/gpu) and the loader.
 set_property(TEST make_assets APPEND PROPERTY LABELS tiny)          # makes the tiny models (no fixture before it)
 set_property(TEST gguf_cpu_ref APPEND PROPERTY LABELS golden)       # gguf_e2e_test: the golden outputs from GGUF
 set_property(TEST golden_cpu_ref_qwen3 golden_cpu_ref_qwen3_gguf APPEND PROPERTY LABELS smoke)
@@ -1400,9 +1393,11 @@ endif()
 if(TARGET flyx-cuda)
   set_property(TEST gguf_cuda_unfused gguf_cuda_pdl gguf_cuda_no_pdl APPEND PROPERTY LABELS golden)
   set_property(TEST tree_bench_context APPEND PROPERTY LABELS tools)
-  set_property(TEST cuda_ops golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
-                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda cuda_loader elastic_load_cuda vision
-                    residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
+  set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
+                    golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
+                    golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda_core inkling2_cuda_strata
+                    cuda_loader elastic_load_cuda vision residual_decision cuda_cpu_profile_identity
+                    APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()
 
