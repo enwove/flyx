@@ -58,7 +58,9 @@ int main(int argc, char** argv) {
     eo.prefill_chunk = 32;
     std::string err;
     Engine engine;
-    check(engine.load(qwen3_path, eo, &err), "load tiny qwen3 cuda ok: " + err);
+    const bool loaded = engine.load(qwen3_path, eo, &err);
+    check(loaded, "load tiny qwen3 cuda ok: " + err);
+    if (!loaded) return flyx::test::finish("step4_startup_cuda_test");
     const auto* api = engine.api();
     flyx_bmodel* bm = engine.bmodel();
     check(flyx_backend_has_startup_probe(api), "cuda backend exposes ABI 90 startup probe");
@@ -202,7 +204,9 @@ int main(int argc, char** argv) {
     eo.max_ctx = 256;
     std::string err;
     Engine engine;
-    check(engine.load(moe_path, eo, &err), "load tiny moe cuda ok: " + err);
+    const bool loaded = engine.load(moe_path, eo, &err);
+    check(loaded, "load tiny moe cuda ok: " + err);
+    if (!loaded) return flyx::test::finish("step4_startup_cuda_test");
     const auto* api = engine.api();
     flyx_bmodel* bm = engine.bmodel();
     const int moe_bi = find_first_block_of_kind(engine.model(), FLYX_BLOCK_MOE);
