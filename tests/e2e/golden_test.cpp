@@ -4480,7 +4480,11 @@ void graph_memory(const std::string& model, const std::string& backend, const st
   {
     const Case& c = cases[std::clamp(which, 0, 1)];
     struct Taken {
-      int64_t each = 0, device = 0, leased = 0, held = 0, room = 0, from_graph = 0, without_graph = 0;
+      // billed: what the sessions' own bills lease (Engine::reserve_session), the paged K/V slots' owner at the
+      // engine's B1 and every other session at its Bn (exec::CommittedSessionBills, ABI 113): not kSessions times
+      // session_bytes(), which is B1's (the cached full_session_ bill) while seven of the eight build OFF.
+      int64_t each = 0, device = 0, leased = 0, billed = -1, held = 0, room = 0, from_graph = 0, without_graph = 0;
+      int owners = 0;
       uint64_t params = 0, unknown = 0;
       size_t rounds = 0, lookup = 0;
     };
@@ -4529,6 +4533,14 @@ void graph_memory(const std::string& model, const std::string& backend, const st
       t.each = int64_t(e->session_bytes());
       t.device = device_held(e.get()) - held0;
       t.leased = int64_t(e->ledger().used()) - used0;
+      if (const exec::CommittedSessionBills bills = e->committed_session_bills(); bills.known) {
+        t.billed = 0;
+        for (const auto& s : kept) {
+          if (!s->seq()) continue;  // refused: no lease kept (init_checked failed above)
+          t.owners += s->paged_owner() ? 1 : 0;
+          t.billed += int64_t(s->paged_owner() ? bills.first_device : bills.additional_device);
+        }
+      }
       t.rounds = e->widths().size();
       t.lookup = e->lookup_widths().size();
       return t;
@@ -4541,10 +4553,14 @@ void graph_memory(const std::string& model, const std::string& backend, const st
               std::to_string(room >> 10) + " KiB: " + std::to_string(on.rounds) + " rounds, " +
               std::to_string(on.lookup) + " lookup rounds), the backend's own figure; none with graphs off");
     check(on.from_graph > 0 && on.without_graph * kWithoutPart <= on.from_graph + on.without_graph &&
-              on.leased == kSessions * on.each && off.leased == kSessions * off.each,
+              on.billed >= 0 && on.leased == on.billed && off.billed >= 0 && off.leased == off.billed,
           at + std::to_string(kSessions) + " sessions' rounds: " + std::to_string(on.from_graph) + " from a graph, " +
               std::to_string(on.without_graph) + " without (one in " + std::to_string(kWithoutPart) +
-              " at most); their graphs " + std::to_string(on.held >> 10) + " KiB of " + std::to_string(on.room >> 10));
+              " at most); their graphs " + std::to_string(on.held >> 10) + " KiB of " + std::to_string(on.room >> 10) +
+              "; leased " + std::to_string(on.leased >> 10) + " KiB, their bills " + std::to_string(on.billed >> 10) +
+              " KiB (" + std::to_string(on.owners) + " owner of the paged K/V slots; graphs off " +
+              std::to_string(off.leased >> 10) + " and " + std::to_string(off.billed >> 10) + " KiB, " +
+              std::to_string(off.owners) + ")");
     check(graphs <= on.room + kPiece + kOthers && graphs > 0,
           at + "they took " + std::to_string(graphs >> 10) + " KiB of the device's memory past their arenas (" +
               std::to_string(off.device >> 10) + " KiB with graphs off), within the " + std::to_string(on.room >> 10) +
@@ -4769,26 +4785,50 @@ void graph_count_capture(const std::string& model, const std::string& backend, c
     }
   const auto* api = b->api();
   const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
-  flyx_seq* s = nullptr;
-  bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size() &&
-             api->seq_new_in(b->bmodel(), &layout, &s) == 0;
-  flyx_gen_params g{};
-  g.limit = 0;
-  flyx_round_result r{};
-  const int n = std::min<int>(8, int(prompt.size()));
-  ran = ran && api->prefill(b->prefill_plan(), s, prompt.data(), n, &g) == 0 && api->read(s, &r) == 0;
-  for (flyx_plan* p : on_b.plans) ran = ran && api->launch(p, s, &g) == 0 && api->read(s, &r) == 0;
+  // The session that runs them is a Session of b (its admission, its lease, the paged K/V slots' owner count), its
+  // rounds launched under its own decode home (launch_on), as every round past generate() in this file: a bare
+  // sequence of seq_new_in is no session the engine admitted, and its rounds ran under whichever plan was published
+  // last.  Freed before the two seq_size below, as the bare sequence was.
+  std::string why;
   flyx_graph_stats st{};
-  ran = ran && api->graph_stats(s, &st) == 0;
-  if (s) api->seq_free(s);
+  bool ran = on_a.plans.size() == rounds.size() && on_b.plans.size() == rounds.size();
+  if (!ran) why = "a plan not lowered";
+  {
+    plan::SessionPlan bill;
+    bill.layout = layout;
+    bill.sizing_epoch = b->full_session().sizing_epoch;
+    if (ran && api->seq_size(b->bmodel(), &layout, &bill.size) != 0) {
+      ran = false;
+      why = std::string("seq_size: ") + api->last_error();
+    }
+    Session s(b.get());
+    if (ran && !s.init(bill, &why)) ran = false;
+    flyx_gen_params g{};
+    g.limit = 0;
+    flyx_round_result r{};
+    const int n = std::min<int>(8, int(prompt.size()));
+    if (ran && (api->prefill(b->prefill_plan(), s.seq(), prompt.data(), n, &g) != 0 || api->read(s.seq(), &r) != 0)) {
+      ran = false;
+      why = std::string("prefill: ") + api->last_error();
+    }
+    for (flyx_plan* p : on_b.plans)
+      if (ran && (!launch_on(b.get(), p, s, &g, &why) || api->read(s.seq(), &r) != 0)) {
+        ran = false;
+        if (why.empty()) why = std::string("read: ") + api->last_error();
+      }
+    if (ran && api->graph_stats(s.seq(), &st) != 0) {
+      ran = false;
+      why = std::string("graph_stats: ") + api->last_error();
+    }
+  }
   flyx_seq_size counted{}, run{};
   const bool sized = a->api()->seq_size(a->bmodel(), &layout, &counted) == 0 &&
                      api->seq_size(b->bmodel(), &layout, &run) == 0;
   check(ran && st.captured == rounds.size() && sized && counted.device == run.device,
         "round graphs counted on the counting sequence as on a session that runs them (" +
             std::to_string(rounds.size()) + " plans lowered past the load's, " + std::to_string(st.captured) +
-            " graphs captured on the session): " + std::to_string(counted.device) + " and " +
-            std::to_string(run.device) + " bytes a session of 64 tokens");
+            " graphs captured on the session" + (ran ? std::string() : ", not run: " + why) + "): " +
+            std::to_string(counted.device) + " and " + std::to_string(run.device) + " bytes a session of 64 tokens");
 }
 
 }  // namespace
@@ -4845,17 +4885,49 @@ int device_memory(const std::string& model, const std::string& backend, const st
                           api->estimate_load(&spec->model().desc(), &opts, di.mem_free, di.mem_total, &estimate) == 0 &&
                           api->estimate_load(&plain->model().desc(), &opts, di.mem_free, di.mem_total, &plain_est) == 0 &&
                           api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
-    const uint64_t with_resident = with.weights + with.paged_device;
-    const uint64_t plain_resident = without.weights + without.paged_device;
-    const bool plain_ok = without.paged_device > 0
-                              ? (without.weights == 0 && plain_resident > 0 && plain_resident <= plain_est.weights_bytes)
-                              : (without.weights == plain_est.weights_bytes);
-    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes && plain_ok &&
-              with_resident >= plain_resident,
-          "DSpine weights: " + std::to_string(with_resident) + " bytes resident (estimated " +
-              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(plain_resident) +
-              " [legacy " + std::to_string(without.weights) + ", paged " + std::to_string(without.paged_device) +
-              "], draft " + std::to_string(estimate.draft_weights_bytes) + ")");
+    // Where the weights live in the paged runtime (flyx_memory_info::paged_device > 0), paged_device is not a weights
+    // figure: it is the whole pool (ABI 106), which holds the sessions' paged K/V slots (ABI 113), recurrent windows
+    // and the decode plan's other objects beside the weights, each in its own pages.  The pool's weights are the
+    // weight objects of the load's manifest at the backend's packed sizes (build_adjusted_manifest): the target's,
+    // the same with and without DSpine, whose own weights the backend keeps in its legacy arena (memory().weights:
+    // drafter_weight_parts gives DSpine no manifest object, bind_weights migrates none).  That arena is carved in
+    // pieces, as estimate_load rounds the whole model's: the drafter's arena then holds at least its weights and at
+    // most the estimate of the whole. Require exactly the drafter's bytes rounded to the reported piece size.
+    const auto pool_weights = [](Engine& e, bool spec) {
+      interfaces::ManifestRequest r;
+      r.phase = interfaces::ManifestPhase::decode;
+      r.round_rows = 1;
+      r.context = 64;
+      r.speculation = spec;
+      uint64_t target = 0, drafter = 0;
+      for (const auto& o : e.build_adjusted_manifest(r).objects)
+        if (o.kind == interfaces::ObjectKind::dense_weights || o.kind == interfaces::ObjectKind::expert_group ||
+            o.kind == interfaces::ObjectKind::embed_weights || o.kind == interfaces::ObjectKind::head_weights)
+          target += o.bytes;
+        else if (o.kind == interfaces::ObjectKind::drafter_weights)
+          drafter += o.bytes;
+      return std::pair<uint64_t, uint64_t>{target, drafter};
+    };
+    const bool paged = with.paged_device > 0 || without.paged_device > 0;
+    const auto [spec_pool, spec_pool_draft] = paged ? pool_weights(*spec, true) : std::pair<uint64_t, uint64_t>{};
+    const auto [plain_pool, plain_pool_draft] = paged ? pool_weights(*plain, false) : std::pair<uint64_t, uint64_t>{};
+    const uint64_t with_held = with.weights + spec_pool + spec_pool_draft;
+    const uint64_t plain_held = without.weights + plain_pool + plain_pool_draft;
+    const bool weights_ok =
+        paged ? (with.paged_device > 0 && without.paged_device > 0 && without.weights == 0 && plain_pool > 0 &&
+                 plain_pool_draft == 0 && spec_pool_draft == 0 && spec_pool == plain_pool &&
+                 plain_pool <= without.paged_device && spec_pool <= with.paged_device &&
+                 plain_held <= plain_est.weights_bytes && with.weights >= estimate.draft_weights_bytes &&
+                 with.weights <= estimate.weights_bytes && with.granularity > 0 &&
+                 with.weights % with.granularity == 0 && with.weights - estimate.draft_weights_bytes < with.granularity)
+              : (with.weights == estimate.weights_bytes && without.weights == plain_est.weights_bytes);
+    check(measured && estimate.draft_weights_bytes > 0 && weights_ok && with_held >= plain_held,
+          "DSpine weights: " + std::to_string(with_held) + " bytes held (estimated " +
+              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(plain_held) + " estimated " +
+              std::to_string(plain_est.weights_bytes) + "; legacy " + std::to_string(with.weights) + " and " +
+              std::to_string(without.weights) + ", paged weights " + std::to_string(spec_pool) + " and " +
+              std::to_string(plain_pool) + " of pools " + std::to_string(with.paged_device) + " and " +
+              std::to_string(without.paged_device) + "), draft " + std::to_string(estimate.draft_weights_bytes));
   }
   return flyx::test::finish("golden_test");
 }
