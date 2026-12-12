@@ -2403,15 +2403,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
       interfaces::backend_opt_get(clean_backend_opts, "expert_direct") == "0" ||
       interfaces::backend_opt_get(clean_backend_opts, "expert_path") == "cpu" ||
       (!opt_expert_profile.empty() && opt_expert_profile != "0");
-  const bool use_unified_manifest_load =
-      !plan::use_new_planner() && !legacy_expert_override &&
-      flyx_backend_has_resource_plan(api_) && flyx_backend_has_exact_load(api_) &&
-      model_ && model_->model_tree() != nullptr;
-  // Only this route sizes its manifests from the primary session's K/V geometry and requires a tree's manifests
-  // (refresh_load_kv_geometry): the legacy loader and FLYX_USE_NEW_PLANNER keep what they published before.
-  unified_manifest_load_ = use_unified_manifest_load;
+  const bool bind_manifest_geometry = !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) &&
+                                      flyx_backend_has_exact_load(api_) && model_ && model_->model_tree() != nullptr;
+  unified_manifest_load_ = bind_manifest_geometry && !legacy_expert_override;
   load_kv_geometry_.clear();
-  if (plan::use_new_planner() || use_unified_manifest_load) {
+  if (plan::use_new_planner() || unified_manifest_load_) {
     return load_with_new_planner(tiers, mo, later_drafters, clean_backend_opts,
                                  to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
                                  to_abi_draft_weights(cur_dw), session_limit, requested_trees, ahead.started(),
@@ -6516,6 +6512,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   // succeeded, untimed: a prompt's first pass of a length then waits for no kernel's module.  It is given the longest
   // pass a prompt in the context runs (the passes' rows, or the context's longest prompt where that is shorter:
   // prompt_limit), the passes' alignment and the rows the load's rounds already prefilled (the calibration prompt's).
+  // Explicit expert placement calibrates before a session layout exists. Its reservation uses static sizes,
+  // but the published plan and later requests must agree with the OWNER's actual cache and ring dimensions.
+  unified_manifest_load_ = bind_manifest_geometry;
   const double warm_t0 = os::now_ms();
   if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
       !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active))

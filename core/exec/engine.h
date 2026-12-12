@@ -1805,10 +1805,8 @@ class Engine {
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
   bool unified_manifest_ready_ = false;
-  // The load takes the unified manifest route (load_impl's use_unified_manifest_load): its manifests are sized from
-  // the primary session's K/V geometry, and a tree's prefill and decode manifests are required.  Every other load
-  // (legacy flags, a backend without the exact load, FLYX_USE_NEW_PLANNER) keeps the static sizing and publishes
-  // nothing where the model states nothing, as before.
+  // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an
+  // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.
   bool unified_manifest_load_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (invalidate_new_planner_wall_quotes).
