@@ -334,6 +334,8 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
 //     rewind, a snapshot's save or load).
 // The bytes are those of a copy made at once.  A checkpoint kept inside a pass (snap) is copied whole at once: the
 // pass has gone on past its position.
+// Whoever makes these copies holds residency_mu, as checkpoint() does for the ones it makes: a ring that is paged K/V
+// objects is read where it lives now (paged::paged_move), so no resource publish runs beside the copies.
 // Every launch that writes a ring's rows asks late_before first.  One that did not shows here: the rows launched
 // since the checkpoint (the host's position and the rounds in flight; nothing rewinds or restores before these
 // copies) reach past what the rings keep, so the copy would hold later rows.  It is not made: the checkpoint is
@@ -929,6 +931,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
   // a ring that is paged K/V objects are waited for: the next resource plan's publish takes the session's reads as
   // done and may unmap the ring's pages (PagedRuntime::load_plan).
   if (!begin) guarded([&] {
+    std::shared_lock reads(s->m->residency_mu, std::defer_lock);  // (exact holds it for the whole call)
+    if (!exact) reads.lock();
     bool paged = std::any_of(std::begin(s->ckp_late), std::end(s->ckp_late), [](const auto& l) { return l.on; });
     paged = paged && std::any_of(s->kv.begin(), s->kv.end(),
                                  [](const KvBuf& b) { return b.swa_ring && !b.lags && b.paged_k_id >= 0; });
@@ -3517,6 +3521,7 @@ int ready(flyx_seq* s) {
 // The reply so far as the penalties count it: the table and the list of distinct tokens.
 int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n) {
   if (!s) return no_sequence("set_reply");
+  std::shared_lock residency(s->m->residency_mu);  // as rewind: check_idle's late copies read the paged bindings
   return guarded([&] {
     check_idle(s);
     const int V = s->m->vocab;
@@ -4392,6 +4397,7 @@ int replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* sample) {
 
 int set_oracle(flyx_seq* s, const int32_t* tokens, int32_t n) {
   if (!s) return no_sequence("set_oracle");
+  std::shared_lock residency(s->m->residency_mu);  // as set_reply
   return guarded([&] {
     check_idle(s);
     // The buffer is allocated once in seq_new: captured graphs hold its address.
