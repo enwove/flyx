@@ -1384,7 +1384,7 @@ void check_refusals(const std::string& m, const Qwen4Trunk& t, const ModuleNode&
       break;
     }
   // The same homes under a frozen OFF mode: the shared builder states no visit K/V itself, so Qwen4's own
-  // drop_objects has nothing of theirs to drop (its graph drop stands); a hosted QSA cache stays legal, a paged
+  // drop_objects has nothing of theirs to drop; a hosted QSA cache stays legal, a paged
   // home under OFF is refused by the builder, and tiered stays refused by Qwen4 before the builder runs.
   {
     auto off_geo = std::make_shared<SessionKvGeometry>(*session(t, kTinyCtx, KvHome::arena));

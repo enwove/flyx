@@ -304,7 +304,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // core/exec/seq_geometry.h) states no visit K/V, draft or recurrent objects below: the quote already priced them
   // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Unknown (the
   // default), owner and live publish exactly as before, whatever the homes say; a caller that wraps this builder and
-  // filters by home itself afterwards (Qwen4) is unaffected, and keeps its own filtering (and its graph drop).
+  // filters by home itself afterwards (Qwen4) is unaffected, and keeps its own filtering.
   const bool paged_off = req.kv_geometry && req.kv_geometry->paged_kv_off();
   {
     size_t target_caches = 0;
@@ -424,7 +424,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
   }
 
-  int gather = -1, ring = -1, graph = -1;
+  int gather = -1, ring = -1;
   if (!opts.target_weights_only && req.gather_rows > 0) {
     uint64_t largest = 0;
     int top_k = 0;
@@ -458,15 +458,10 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     ring = add_obj("layer streaming ring", ObjectKind::staging, {OwnerKind::mover, 0},
                    u(req.ring_slots) * req.ring_slot_bytes, 1, false, 1, std::move(prov));
   }
-  if (!opts.target_weights_only && !prefill) {
-    ObjectProvenance prov;
-    prov.node_id = tree.id;
-    prov.node_kind = ModuleKind::model;
-    prov.ancestor_node_ids = root_anc;
-    graph = add_obj("round graph", ObjectKind::graph, {OwnerKind::region, 0},
-                    op_sizing::round_graph_bytes(req.graph_kernel_nodes), 1, false, 0, std::move(prov));
-  }
-  (void)graph;
+  // No "round graph" object: a decode round's CUDA graph is the driver's memory, outside every planned pool, and the
+  // session already pays for it once (flyx_seq_size.unpaged_device's graph room, which the device budget takes off
+  // before the walk).  An object here was priced a second time in the walk (a whole granule of held peak) and mapped
+  // a pool slot nothing reads.  ObjectKind::graph stays for hand-written manifests (resource_walk, hand plans).
 
   // ---- 3. Per physical layer weights (shared across loop iterations)
   const bool split_dense = leaf_mode && opts.split_layer_dense_in_leaf_mode;

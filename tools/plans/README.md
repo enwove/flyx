@@ -89,8 +89,9 @@ refused by name, because a graph exists only on the device.
 Parsing refuses unknown top-level, shape and rule keys, unknown kinds, keeps and orders, and values out of
 range — each error names what it refused. Building the walk plan against a manifest refuses a rule naming a
 layer, visit or part the manifest has no object of that kind for, naming the kind and the index. A kind-only
-rule over a kind the manifest does not carry (today's prefill manifests carry no `staging` or `graph`
-objects) matches nothing and is allowed.
+rule over a kind the manifest does not carry (today's prefill manifests carry no `staging` objects, and no
+generated manifest carries a `graph` object: the session's `seq_size` room pays the round graphs) matches
+nothing and is allowed.
 
 At load (`Engine::publish_load_resource_manifest`), the engine walks the plan's own shape with detail on
 and refuses the load if it does not fit: peak live bytes against the device budget (device total less the

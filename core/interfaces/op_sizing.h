@@ -558,13 +558,4 @@ inline int64_t kv_ring_slot_of(int64_t pos, int64_t ring_slots, int64_t sink = 0
   return base + (pos - sink) % period;
 }
 
-// ---- CUDA round graph sizing (mirrors backends/cuda/backend.h:631 & runtime/graphs.cpp) -----
-
-constexpr uint64_t kRoundGraphBaseBytes = uint64_t(128) << 10;  // kGraphBytes (backend.h:631)
-constexpr uint64_t kRoundGraphKernelNodeBytes = 3584;           // GraphPrices::kernel default
-
-inline uint64_t round_graph_bytes(int kernel_nodes) {
-  return kRoundGraphBaseBytes + uint64_t(std::max(kernel_nodes, 0)) * kRoundGraphKernelNodeBytes;
-}
-
 }  // namespace flyx::interfaces::op_sizing

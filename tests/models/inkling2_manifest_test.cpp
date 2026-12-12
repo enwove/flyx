@@ -605,8 +605,10 @@ int main() {
     const ResourceManifest round_off = build(round_req, off_geo);
     int graphs = 0;
     for (const auto& o : round_off.objects) graphs += o.kind == ObjectKind::graph;
-    check(round_off.refusal.empty() && graphs == 1 && count_state(round_off, ObjectKind::kv_exact) == 0,
-          "OFF Inkling decode: the round graph stands, the visit K/V does not");
+    check(round_off.refusal.empty() && !round_off.objects.empty() && graphs == 0 &&
+              count_state(round_off, ObjectKind::kv_exact) == 0,
+          "OFF Inkling decode: neither the round graph (the session's graph room pays it) nor the visit K/V is an "
+          "object");
   }
 
   return flyx::test::finish("inkling2_manifest_test");

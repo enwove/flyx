@@ -459,9 +459,16 @@ struct RegressionSummary {
   int kv_split_diffs = 0;
   int kv_ring_overlap_fixes = 0;
   int workspace_diffs = 0;
+  // The bd14a5244 round's "round graph" object (graph, region 0, 128 KiB at graph_kernel_nodes 0, read by no step),
+  // which the tree no longer states: the session's graph room (seq_size's unpaged_device) pays the round graphs once.
+  int round_graph_paid_by_session = 0;
   int unexpected_diffs = 0;
   std::vector<std::string> notes;
 };
+
+// The legacy round graph's raw bytes at graph_kernel_nodes 0 (inkling2_legacy_manifest_ref.h's kGraphBase), stated
+// here rather than read from either builder, so the class below admits that object alone.
+constexpr uint64_t kLegacyRoundGraphBytes = 131072;
 
 RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const ResourceManifest& ref,
                                                  const ResourceManifest& got, bool prefill, bool verbose) {
@@ -482,6 +489,13 @@ RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const
         ++s.kv_split_diffs;  // class-2 split planes: one legacy combined K/V object becomes K and V objects
       } else if (prefill && name.find("pending rows of visit") == 0) {
         ++s.pending_objs_removed;
+      } else if (!prefill && name == "round graph" && ro->kind == ObjectKind::graph &&
+                 ro->owner.kind == OwnerKind::region && ro->owner.index == 0 && ro->bytes == kLegacyRoundGraphBytes &&
+                 std::none_of(ref.steps.begin(), ref.steps.end(), [&](const ResourceStep& st) {
+                   return std::any_of(st.uses.begin(), st.uses.end(),
+                                      [&](const StepUse& u) { return ref.objects[size_t(u.object)].name == name; });
+                 })) {
+        ++s.round_graph_paid_by_session;
       } else {
         ++s.unexpected_diffs;
         s.notes.push_back(label + " MISSING object in tree: " + name);
@@ -603,9 +617,29 @@ RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const
                 "steps ref=%d got=%d, kv_ring_fixes=%d, ws_diffs=%d, unexpected=%d\n",
                 label.c_str(), s.ref_objects, s.got_objects, s.pending_objs_removed, s.shortconv_diffs, s.ref_steps,
                 s.got_steps, s.kv_ring_overlap_fixes, s.workspace_diffs, s.unexpected_diffs);
+    if (s.round_graph_paid_by_session)
+      std::printf("  [%s] round_graph_paid_by_session=%d (legacy 128 KiB object, not in the tree)\n", label.c_str(),
+                  s.round_graph_paid_by_session);
     for (const auto& note : s.notes) std::printf("    NOTE: %s\n", note.c_str());
   }
   return s;
+}
+
+// The one deliberate object difference from bd14a5244 on a round: the legacy builder's raw 128 KiB round graph stands
+// in the reference (its bytes untouched), and the tree states none, so a round's floor walk keeps exactly that object
+// less resident; a prompt pass had none on either side.
+bool round_graph_once(const ResourceManifest& legacy, const ResourceManifest& tree, bool prefill,
+                      const RegressionSummary& s) {
+  int legacy_graphs = 0, tree_graphs = 0;
+  uint64_t legacy_graph_bytes = 0;
+  for (const auto& o : legacy.objects)
+    if (o.kind == ObjectKind::graph) ++legacy_graphs, legacy_graph_bytes += o.bytes;
+  for (const auto& o : tree.objects) tree_graphs += o.kind == ObjectKind::graph;
+  if (prefill) return legacy_graphs == 0 && tree_graphs == 0 && s.round_graph_paid_by_session == 0;
+  const uint64_t legacy_resident = plan::walk(legacy, plan::floor_plan(legacy)).resident_bytes;
+  const uint64_t tree_resident = plan::walk(tree, plan::floor_plan(tree)).resident_bytes;
+  return legacy_graphs == 1 && legacy_graph_bytes == kLegacyRoundGraphBytes && tree_graphs == 0 &&
+         s.round_graph_paid_by_session == 1 && legacy_resident == tree_resident + kLegacyRoundGraphBytes;
 }
 
 void test_mode_a_regression_synthetic() {
@@ -670,6 +704,9 @@ void test_mode_a_regression_synthetic() {
     const auto summary = compare_mode_a_vs_manifest_cpp(c.name, legacy_ref, from_entry,
                                                         c.req.phase == ManifestPhase::prefill, false);
     check(summary.unexpected_diffs == 0, std::string("Mode A synthetic regression clean on ") + c.name);
+    check(round_graph_once(legacy_ref, from_entry, c.req.phase == ManifestPhase::prefill, summary),
+          std::string("Mode A synthetic: the legacy round graph (128 KiB) alone is gone, paid by the session, on ") +
+              c.name);
     const auto wr = plan::walk(from_entry, plan::floor_plan(from_entry));
     check(wr.valid, std::string("walk() valid on Mode A synthetic ") + c.name);
   }
@@ -938,6 +975,9 @@ void run_real_model_suite(const std::string& plans_dir, const std::string& gguf_
     const auto sum = compare_mode_a_vs_manifest_cpp(sc.name, legacy_ref, prod_m,
                                                     sc.req.phase == ManifestPhase::prefill, true);
     check(sum.unexpected_diffs == 0, std::string("Real Mode A regression clean on ") + sc.name);
+    check(round_graph_once(legacy_ref, prod_m, sc.req.phase == ManifestPhase::prefill, sum),
+          std::string("Real Mode A: the legacy round graph (128 KiB) alone is gone, paid by the session, on ") +
+              sc.name);
 
     // Print detailed workspace item diffs for representative steps (visit 0 SWA, visit 5 Global, visit 18 Looped SWA,
     // visit 29 Looped Global, visit 44 Q8 MoE, head)

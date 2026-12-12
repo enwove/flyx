@@ -408,7 +408,7 @@ struct ManifestRequest {
   bool kv_indexed = false;  // this pass/round actively runs indexed sparse attention (reads kv_draft + sparse kv_exact)
   bool kv_fp8 = true;       // global layers' exact K/V in FP8
   int expert_group = 8;     // experts a residency group holds
-  int graph_kernel_nodes = 0;  // kernel nodes of one round graph (0: unknown, the graph's own bytes only)
+  int graph_kernel_nodes = 0;  // plan key only, graph storage is in flyx_seq_size.unpaged_device
   // The mover's staging, as the plan sizes it (objects of the mover, priced like any other).
   int gather_rows = 0;         // rows of the expert gather buffer (decode): rows x top_k experts of the largest layer
   int ring_slots = 0;          // layer streaming ring: slots ...

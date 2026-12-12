@@ -921,13 +921,11 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
     return out;
   }
 
-  // Not objects: the K/V of a visit the session holds itself (visit = layer), and the round graph, whose room the
-  // session's unpaged_device already prices.
+  // Only visits with paged K/V need the builder's K/V objects (visit = layer).
   const interfaces::ResourceManifest& man = out.gen.manifest;
   std::vector<uint8_t> drop(man.objects.size(), 0);
   for (size_t i = 0; i < man.objects.size(); ++i) {
     const interfaces::ResourceObject& o = man.objects[i];
-    if (o.kind == ObjectKind::graph) drop[i] = 1;
     if (o.kind == ObjectKind::kv_exact && o.owner.kind == interfaces::OwnerKind::visit &&
         (o.owner.index < 0 || size_t(o.owner.index) >= out.kv_home.size() ||
          out.kv_home[size_t(o.owner.index)] != Qwen4KvHome::paged_object))

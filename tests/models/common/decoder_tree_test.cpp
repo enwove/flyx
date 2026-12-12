@@ -591,9 +591,8 @@ int main() {
               count_kind_owner(off_m, ObjectKind::kv_exact, OwnerKind::model) ==
                   count_kind_owner(owner_m, ObjectKind::kv_exact, OwnerKind::model) &&
               count_kind_owner(owner_m, ObjectKind::kv_exact, OwnerKind::model) == 2 &&
-              count_kind_owner(off_m, ObjectKind::graph, OwnerKind::region) == 1 &&
               off_m.steps.size() == owner_m.steps.size(),
-          "OFF builder: weights, the drafter's own K/V, the round graph and the steps stand");
+          "OFF builder: weights, the drafter's own K/V and the steps stand");
     bool same_workspace = off_m.steps.size() == owner_m.steps.size();
     for (size_t i = 0; same_workspace && i < off_m.steps.size(); ++i)
       same_workspace = off_m.steps[i].workspace_bytes() == owner_m.steps[i].workspace_bytes();
@@ -637,6 +636,32 @@ int main() {
         if (indexed_owner.objects[size_t(u.object)].kind == ObjectKind::kv_draft) ++draft_uses;
     check(indexed_owner.refusal.empty() && draft_uses > 0 && count_kind_owner(indexed_owner, ObjectKind::kv_draft, OwnerKind::visit) == 1,
           "OFF builder, owner indexed: the draft plane is published and read as before");
+
+    // The round graph is paid once: CUDA's seq_size counts the session's round graphs in unpaged_device (graph_room),
+    // which the device budget takes off before the walk, so a round states no graph object for the walk to hold
+    // again (it held a whole 2 MiB granule for the 128 KiB object, and the backend mapped a pool slot for it).  The
+    // floor keeps a graph resident and everything else streamed or lent, so its resident bytes are the graph's alone.
+    ManifestRequest moved_req = round_req;
+    moved_req.gather_rows = 8, moved_req.ring_slots = 2, moved_req.ring_slot_bytes = 4096;
+    ManifestRequest prompt_req;
+    prompt_req.phase = ManifestPhase::prefill, prompt_req.rows = 16, prompt_req.pass_rows = 16;
+    prompt_req.context = 64;
+    for (const auto& [what, m] : std::initializer_list<std::pair<const char*, ResourceManifest>>{
+             {"owner round", owner_m},
+             {"OFF round", off_m},
+             {"unknown round", unknown_m},
+             {"round with the mover's staging", gen(moved_req, owner_geo)},
+             {"prompt pass", gen(prompt_req, owner_geo)}}) {
+      const plan::WalkResult floor = plan::walk(m, plan::floor_plan(m));
+      check(m.refusal.empty() && !m.objects.empty() && count_kind_owner(m, ObjectKind::graph, OwnerKind::region) == 0 &&
+                floor.valid && floor.resident_bytes == 0,
+            std::string("round graph paid once (") + what + "): no graph object, nothing resident on the floor (" +
+                std::to_string(floor.resident_bytes) + " B)");
+    }
+    const ResourceManifest moved_m = gen(moved_req, owner_geo);
+    check(count_kind_owner(moved_m, ObjectKind::staging, OwnerKind::mover) == 2 &&
+              moved_m.objects.size() == owner_m.objects.size() + 2,
+          "round graph paid once: the mover's gather buffer and streaming ring still stand beside it");
   }
 
   // What the builder refuses.
