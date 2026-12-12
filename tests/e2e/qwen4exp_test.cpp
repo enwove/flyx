@@ -21,6 +21,7 @@
 #include "core/exec/request.h"
 #include "core/exec/scheduler.h"
 #include "core/grammar/grammar.h"
+#include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/joint_fit.h"
@@ -1630,6 +1631,29 @@ void test_qwen4(const std::string& dir, const std::string& backend, bool fused) 
     hopt.backend_options += "hc_quant=1";
     Engine hplain;
     load_or_throw(hplain, moe + ".gguf", hopt, "qwen4 hc_quant=1 plain");
+    // The load made the file's floating-point HC projections Q8_0, so every op's carve stages 8-bit rows the
+    // model's generic sizing (q8 from the file's activations) leaves out: past 16 rows the prefill GEMMs' 24 MiB of
+    // partial sums.  The backend's prefill workspace floor names them for the steps the generate below opens at the
+    // prompt's width (the embedding's HC EXPAND, every layer's, the head's output_hc COLLAPSE); the same file without
+    // hc_quant names none.  Without it the strict prefill preflight refused the embedding's step (29094144 B carved,
+    // 4226304 B packed).
+    {
+      require(hplain.api()->prefill_workspace_minimum && plain.api()->prefill_workspace_minimum,
+              "the CUDA backend offers prefill_workspace_minimum");
+      const auto rows = int32_t(prompt.size());
+      require(rows > FLYX_MAX_ROWS, "the Qwen4 prompt is a prefill pass past a round's rows");
+      for (const int32_t kind : {int32_t(FLYX_RES_STEP_EMBED), int32_t(FLYX_RES_STEP_LAYER),
+                                 int32_t(FLYX_RES_STEP_HEAD)}) {
+        uint64_t with_q8 = 0, without = 12345;
+        check(hplain.api()->prefill_workspace_minimum(hplain.bmodel(), rows, 0, kind, &with_q8) == 0 &&
+                  with_q8 >= flyx::interfaces::op_sizing::kQ8PrefillPartsFloats * sizeof(float) &&
+                  plain.api()->prefill_workspace_minimum(plain.bmodel(), rows, 0, kind, &without) == 0 &&
+                  without == 0,
+              "qwen4 hc_quant=1: step kind " + std::to_string(kind) + "'s floor at " + std::to_string(rows) +
+                  " rows covers the 8-bit prefill parts (" + std::to_string(with_q8) + " B), none without (" +
+                  std::to_string(without) + " B)");
+      }
+    }
     const auto h_greedy = fresh_generate(hplain, make_text_req(prompt, 12, false));
     const auto h_sampled = fresh_generate(hplain, make_text_req(prompt, 12, true));
     hopt.drafter = "mtp";

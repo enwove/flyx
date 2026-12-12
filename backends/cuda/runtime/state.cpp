@@ -1258,6 +1258,49 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
   return peak;
 }
 
+namespace {
+
+// Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
+// loader/bind.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's carve
+// stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
+// generic sizing takes q8 from its file's weight activations (FLYX_ACT_Q8), which say nothing of a conversion the
+// backend chose. The test is the effective quantization, not the option: auto keeping a float file's projections,
+// or a model without hyper-connections, made none. O(1) where hc_quant is off (the default); else one look over
+// the blocks, per quote, never per step.
+bool hc_made_q8(const flyx_bmodel* m) {
+  if (m->opt.hc_quant == 0 || !m->need.q8 || m->need.hc_streams == 0) return false;
+  for (const Block& blk : m->blocks)
+    if (const auto* h = std::get_if<HcBlock>(&blk);
+        h && (h->down.q8_inputs() || h->up.q8_inputs() || h->inject.q8_inputs() || h->down_inject.q8_inputs()))
+      return true;
+  return false;
+}
+
+// Whether the target's HC block of `phase` runs in a prefill step of its own (regions/step_spans.h): the embedding's
+// step runs the HC EXPAND, the head's output_hc's COLLAPSE (an MTP drafter's COLLAPSE runs in its draft, not in a
+// step).
+bool hc_phase_in_step(const flyx_bmodel* m, int phase) {
+  std::vector<char> drafter(m->blocks.size(), 0);
+  for (const Block& blk : m->blocks)
+    if (const auto* t = std::get_if<MtpBlock>(&blk);
+        t && t->has_hc && t->hc_head >= 0 && size_t(t->hc_head) < drafter.size())
+      drafter[size_t(t->hc_head)] = 1;
+  for (size_t i = 0; i < m->blocks.size(); ++i)
+    if (const auto* h = std::get_if<HcBlock>(&m->blocks[i]); h && h->phase == phase && !drafter[i]) return true;
+  return false;
+}
+
+// A drafter whose context runs as a paged prefill step (regions/plan.cpp is_paged_drafter_context).
+bool has_paged_drafter_context(const flyx_bmodel* m) {
+  for (const Block& blk : m->blocks) {
+    if (std::holds_alternative<DSparkBlock>(blk)) return true;
+    if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !d->dspine) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes) try {
   if (!m || !out_bytes) return fail("prefill_workspace_minimum: null argument");
@@ -1265,35 +1308,43 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Only the forced split attention outgrows the models' flash sizing (its partials span every row, where
-  // flash caps them at a round's rows plus its split-KV bound; prefill_part_floats). Under it, only a layer
-  // step runs such an op: embed, head and drafter steps carve the same under either attention and name no
-  // floor. The floor is the widest carve at these rows over every op kind (prefill_max_workspace_bytes): a
-  // manifest step does not say which of its ops is the attention's, so the maximum is the one floor that
-  // covers the step holding it, at the price of also raising a layer step whose widest op is another's.
-  // The exception: a generic op in the embedding's or the head's step (regions/step_spans.h), which grows with
-  // the split like a layer's. The embedding's step runs the HC EXPAND, the head's output_hc's COLLAPSE (a
-  // drafter's COLLAPSE runs in its draft, not in a step): each names the generic carve classify_node_workspace
-  // gives it, and a model without them (no hyper-connections) names none there, as before.
+  // Two of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // other mode and model names 0 (the manifest stands).
+  // * The forced split attention: its partials span every row, where flash caps them at a round's rows plus its
+  //   split-KV bound (prefill_part_floats). A layer step names the widest carve at these rows over every op kind
+  //   (prefill_max_workspace_bytes): a manifest step does not say which of its ops is the attention's, so the
+  //   maximum is the one floor that covers the step holding it, at the price of also raising a layer step whose
+  //   widest op is another's. The embedding's and the head's steps name the generic carve of the HC EXPAND /
+  //   COLLAPSE they run (none without hyper-connections); a drafter's context carves the same under either
+  //   attention and names none.
+  // * Hyper-connection projections made Q8_0 at load (hc_made_q8): the 8-bit staging lands in every op's carve,
+  //   so each step kind names the real carve of the ops it runs: a layer step's widest as above, the embedding's
+  //   and the head's their HC generic carve, the head's also its own GEMM on the pass's last row
+  //   (classify_node_workspace: a prefill head is arg0's one row), a drafter's paged context its context carve.
+  // -1 (any step) names the largest of its kinds' floors.
+  const bool split = m->opt.kernels.attention == kAttnSplit;
+  const bool hc_q8 = hc_made_q8(m);
   uint64_t floor_bytes = 0;
-  if (m->opt.kernels.attention == kAttnSplit) {
-    if (step_kind == -1 || step_kind == FLYX_RES_STEP_LAYER) {
-      floor_bytes = prefill_max_workspace_bytes(m, rows, enclosing_rows);
-    } else if (step_kind == FLYX_RES_STEP_EMBED || step_kind == FLYX_RES_STEP_HEAD) {
-      const int phase = step_kind == FLYX_RES_STEP_EMBED ? FLYX_HC_EXPAND : FLYX_HC_COLLAPSE;
-      std::vector<char> drafter(m->blocks.size(), 0);
-      for (const Block& blk : m->blocks)
-        if (const auto* t = std::get_if<MtpBlock>(&blk); t && t->has_hc && t->hc_head >= 0 &&
-                                                          size_t(t->hc_head) < drafter.size())
-          drafter[size_t(t->hc_head)] = 1;
-      bool generic = false;
-      for (size_t i = 0; i < m->blocks.size() && !generic; ++i)
-        if (const auto* h = std::get_if<HcBlock>(&m->blocks[i]); h && h->phase == phase && !drafter[i])
-          generic = true;
-      if (generic)
-        floor_bytes = carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
-                                              m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr);
+  if (split || hc_q8) {
+    const bool any = step_kind == -1;
+    const auto generic = [&]() -> uint64_t {
+      return carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
+                                     m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr);
+    };
+    if (any || step_kind == FLYX_RES_STEP_LAYER) floor_bytes = prefill_max_workspace_bytes(m, rows, enclosing_rows);
+    if ((any || step_kind == FLYX_RES_STEP_EMBED) && hc_phase_in_step(m, FLYX_HC_EXPAND))
+      floor_bytes = std::max(floor_bytes, generic());
+    if (any || step_kind == FLYX_RES_STEP_HEAD) {
+      if (hc_phase_in_step(m, FLYX_HC_COLLAPSE)) floor_bytes = std::max(floor_bytes, generic());
+      if (hc_q8)
+        floor_bytes = std::max<uint64_t>(
+            floor_bytes, carve_prefill_workspace(m, 1, enclosing_rows, WorkspaceOpKind::head, true,
+                                                 m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
     }
+    if (hc_q8 && (any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && has_paged_drafter_context(m))
+      floor_bytes = std::max<uint64_t>(
+          floor_bytes, carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
+                                               false, 0, nullptr, nullptr));
   }
   *out_bytes = floor_bytes;
   return 0;
