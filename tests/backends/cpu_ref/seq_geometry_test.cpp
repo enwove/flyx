@@ -100,7 +100,7 @@ int main() {
   if (!flyx::open_backend(eo, &lib, &api, &info, &err)) return std::fprintf(stderr, "cpu_ref: %s\n", err.c_str()), 1;
   check(api->abi_version == 114u && FLYX_BACKEND_ABI_VERSION == 114u, "the reference is built at ABI 114");
   check(api->seq_kv_geometry != nullptr, "the reference offers seq_kv_geometry");
-  // The table's tail (expert_prior_scores, appended before publication) is in the reference's table and the core's
+  // ABI 113's last entry (expert_prior_scores, appended before publication) is in the reference's table and the core's
   // alike, and the reference, keeping no decode expert profile, offers none.
   check(flyx_backend_abi_compatible(api) && api->struct_size == sizeof(flyx_backend_api) &&
             api->expert_prior_scores == nullptr && !flyx_backend_has_expert_prior_scores(api),
