@@ -5,6 +5,7 @@
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/regions/paged_separate_gather.h"
+#include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
@@ -494,6 +495,26 @@ DrafterImageProbe probe_head_image(flyx_bmodel* m, std::span<const int> blocks) 
       track_ptr(bp, [&bp](uint8_t* p) { bp = reinterpret_cast<bf16*>(p); });
     }
   }
+  return out;
+}
+
+// A dense, embedding or head object's packed image over its weight layers' blocks: what the layer ring holds of them
+// at [0, ring.total_bytes), then -- the head object's alone -- the standalone HeadBlock allocations a head kept out of
+// the ring (a drafter's `keep(head)`, head_fp8) left in m->allocs, at [kept_base, total).  output_hc's COLLAPSE is the
+// head layer's (weight_layers()) and stays in the ring whoever keeps the head, so a head object may hold both.
+struct ObjectImage {
+  LayerRing::PagedImageCopy ring;
+  DrafterImageProbe kept;
+  size_t kept_base = 0, total = 0;
+};
+
+ObjectImage probe_object_image(flyx_bmodel* m, const LayerRing& ring, ObjectClass kind, std::span<const int> blocks,
+                               cudaStream_t stream) {
+  ObjectImage out;
+  out.ring = ring.extract_blocks_for_paged(m, blocks, nullptr, 0, stream);
+  if (kind == ObjectClass::head_weights) out.kept = probe_head_image(m, blocks);
+  out.kept_base = out.kept.total_bytes ? checkpoint_align(out.ring.total_bytes) : out.ring.total_bytes;
+  out.total = out.kept_base + out.kept.total_bytes;
   return out;
 }
 
@@ -1682,17 +1703,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
     if (blocks.empty()) return;
     const auto& rec = tbl.get(tid);
-    auto probe = ring->extract_blocks_for_paged(m, blocks, nullptr, 0, st.copy_stream);
-    size_t probed_bytes = probe.total_bytes;
-    if (probed_bytes == 0 && tid == head_tid) {
-      probed_bytes = probe_head_image(m, blocks).total_bytes;
-    }
+    const ObjectImage probe = probe_object_image(m, *ring, rec.kind, blocks, st.copy_stream);
+    const size_t probed_bytes = probe.total;
     if (probed_bytes > rec.logical_bytes) {
       throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
                               std::to_string(probed_bytes) + ") exceed manifest logical_bytes (" +
                               std::to_string(rec.logical_bytes) + ")");
     }
-    if (probe.host_read && rec.host_pageable) {
+    if (probe.ring.host_read && rec.host_pageable) {
       throw std::logic_error("paged bind_weights: object '" + rec.name +
                              "' is read in place by the GPU (host_read) and cannot be placed in pageable memory");
     }
@@ -1805,13 +1823,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (blocks.empty()) return;
     const auto& rec = tbl.get(tid);
 
-    auto probe = ring->extract_blocks_for_paged(m, blocks, nullptr, 0, st.copy_stream);
-    DrafterImageProbe head_probe;
-    const bool from_head_allocs = (probe.total_bytes == 0 && kind == ObjectClass::head_weights);
-    if (from_head_allocs) {
-      head_probe = probe_head_image(m, blocks);
-    }
-    const size_t actual_total = from_head_allocs ? head_probe.total_bytes : probe.total_bytes;
+    ObjectImage image = probe_object_image(m, *ring, kind, blocks, st.copy_stream);
+    const bool from_ring = image.ring.total_bytes > 0;
+    const size_t kept_base = image.kept_base;
+    DrafterImageProbe& head_probe = image.kept;
+    const size_t actual_total = image.total;
     if (actual_total == 0) {
       // Nothing was extracted from LayerRing or standalone m->allocs (e.g., object remains in m->arena): never
       // allocate duplicate zero-filled VRAM or host slabs for it.
@@ -1822,7 +1838,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                               std::to_string(actual_total) + ") exceed manifest logical_bytes (" +
                               std::to_string(rec.logical_bytes) + ")");
     }
-    if (probe.host_read && rec.host_pageable) {
+    if (image.ring.host_read && rec.host_pageable) {
       throw std::logic_error("paged bind_weights: object '" + rec.name +
                              "' is read in place by the GPU (host_read) and cannot be placed in pageable memory");
     }
@@ -1835,6 +1851,19 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     obj.weight_layers.assign(wl_list.begin(), wl_list.end());
     obj.blocks = std::move(blocks);
     obj.packed_bytes = actual_total;
+    // Each part's planes at its place in the slab, and the fixups that rebind its pointers there: the ring's first,
+    // a kept head's past them (probe_object_image).
+    auto copy_parts = [&](uint8_t* dst, cudaMemcpyKind kept_kind) {
+      if (from_ring) {
+        auto copied = ring->extract_blocks_for_paged(m, obj.blocks, dst, slab_bytes, st.copy_stream);
+        obj.fixups = std::move(copied.fixups);
+      }
+      for (const auto& pl : head_probe.planes)
+        CK(cudaMemcpyAsync(dst + kept_base + pl.offset, pl.src, pl.bytes, kept_kind, st.copy_stream));
+      CK(cudaStreamSynchronize(st.copy_stream));
+      for (const auto& pl : head_probe.planes) m->release(pl.src, pl.bytes);
+      for (auto& fix : head_probe.fixups) obj.fixups.push_back({kept_base + fix.offset, std::move(fix.set)});
+    };
     if (rt.is_session_resident_object(tid)) {
       // Stays resident in every session plan: migrate directly into fixed-VA VRAM with no HostSlab allocation.
       rt.pin_resident_object(tid, slab_bytes);
@@ -1842,18 +1871,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       if (slab_bytes > actual_total) {
         CK(cudaMemsetAsync(dev_dst + actual_total, 0, slab_bytes - actual_total, st.copy_stream));
       }
-      if (from_head_allocs) {
-        for (const auto& pl : head_probe.planes) {
-          CK(cudaMemcpyAsync(dev_dst + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToDevice, st.copy_stream));
-        }
-        CK(cudaStreamSynchronize(st.copy_stream));
-        for (const auto& pl : head_probe.planes) m->release(pl.src, pl.bytes);
-        obj.fixups = std::move(head_probe.fixups);
-      } else {
-        auto copied = ring->extract_blocks_for_paged(m, obj.blocks, dev_dst, slab_bytes, st.copy_stream);
-        CK(cudaStreamSynchronize(st.copy_stream));
-        obj.fixups = std::move(copied.fixups);
-      }
+      copy_parts(dev_dst, cudaMemcpyDeviceToDevice);
       for (const auto& fix : obj.fixups) fix.set(dev_dst + fix.offset);
       st.resident_populated[tid] = slab_bytes;
     } else {
@@ -1868,22 +1886,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         // Both host tiers are CPU-writable. A pinned host address need not accept a device memset.
         std::memset(host_dst + actual_total, 0, slab_bytes - actual_total);
       }
-      if (from_head_allocs) {
-        for (const auto& pl : head_probe.planes) {
-          CK(cudaMemcpyAsync(host_dst + pl.offset, pl.src, pl.bytes, cudaMemcpyDeviceToHost, st.copy_stream));
-        }
-        CK(cudaStreamSynchronize(st.copy_stream));
-        for (const auto& pl : head_probe.planes) m->release(pl.src, pl.bytes);
-        obj.fixups = std::move(head_probe.fixups);
-      } else {
-        auto copied = ring->extract_blocks_for_paged(m, obj.blocks, host_dst, slab_bytes, st.copy_stream);
-        CK(cudaStreamSynchronize(st.copy_stream));
-        obj.fixups = std::move(copied.fixups);
-      }
+      copy_parts(host_dst, cudaMemcpyDeviceToHost);
       sample_peak_host();
       tbl.add_host_valid_range(tid, 0, slab_bytes);
     }
-    if (!from_head_allocs) ring->release_paged_blocks(m, obj.blocks);
+    if (from_ring) ring->release_paged_blocks(m, obj.blocks);
     sample_peak_host();
 
     const size_t idx = st.dense_objs.size();
@@ -2449,13 +2456,9 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
       const int ew[1] = {embed_wl};
       raise_bytes(fo, probe_dense(ew));
     } else if (kind == ObjectClass::head_weights && head_wl >= 0) {
-      const int hw[1] = {head_wl};
-      uint64_t hb = probe_dense(hw);
-      if (hb == 0) {
-        std::vector<int> blocks(wlayers[size_t(head_wl)].blocks.begin(), wlayers[size_t(head_wl)].blocks.end());
-        hb = probe_head_image(m, blocks).total_bytes;
-      }
-      raise_bytes(fo, hb);
+      // The ring's part of the head's layer (output_hc's COLLAPSE, the head unless kept) and a kept head's planes.
+      const auto& blocks = wlayers[size_t(head_wl)].blocks;
+      raise_bytes(fo, probe_object_image(m, *ring, ObjectClass::head_weights, blocks, nullptr).total);
     } else if (kind == ObjectClass::dense_weights && fo.owner_kind == 1 && fo.owner_index >= 0 &&
                size_t(fo.owner_index) < phys_wls.size()) {
       raise_bytes(fo, probe_dense(phys_wls[size_t(fo.owner_index)]));

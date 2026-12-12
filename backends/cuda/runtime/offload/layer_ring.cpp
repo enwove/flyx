@@ -18,6 +18,9 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
     const auto& b = desc.blocks[i];
     if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) beside.at(size_t(b.moe.mlp)) = true;
   }
+  auto target_hc = [&](int j, int phase) {
+    return j >= 0 && !draft[size_t(j)] && desc.blocks[j].kind == FLYX_BLOCK_HC && desc.blocks[j].hc.phase == phase;
+  };
   bool awaiting_ffn = false;
   for (int i = 0; i < desc.n_blocks; ++i) {
     if (draft[size_t(i)] || beside[size_t(i)]) continue;
@@ -26,13 +29,21 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
       layers.front().blocks.push_back(i);
     } else if (b.kind == FLYX_BLOCK_HEAD) {
       heads.push_back(i);
+    } else if (target_hc(i, FLYX_HC_COLLAPSE)) {
+      // output_hc's COLLAPSE: the head's input, run in the head's step (regions/step_spans.h), so the head's layer.
+      // A drafter's own COLLAPSE (MTP's hc_head) runs in its draft and is the drafter's.
+      heads.push_back(i);
     } else {
       const bool mixer = b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN;
       if (!mixer && b.kind != FLYX_BLOCK_MLP && b.kind != FLYX_BLOCK_MOE) continue;
       if (mixer || !awaiting_ffn) layers.push_back({FLYX_WEIGHT_DENSE_LAYER, {}});
-      if (i > 0 && !draft[size_t(i - 1)] && desc.blocks[i - 1].kind == FLYX_BLOCK_HC &&
-          desc.blocks[i - 1].hc.phase == FLYX_HC_MIX)
-        layers.back().blocks.push_back(i - 1);
+      // A mixer's leads, in block order: the layer's PLE (its per-layer embedding's weights; the table is the
+      // model's) right before the HC MIX, or before the mixer itself without one.
+      const int mix = target_hc(i - 1, FLYX_HC_MIX) ? i - 1 : -1;
+      const int lead = mix >= 0 ? mix - 1 : i - 1;
+      if (mixer && lead >= 0 && !draft[size_t(lead)] && desc.blocks[lead].kind == FLYX_BLOCK_PLE)
+        layers.back().blocks.push_back(lead);
+      if (mix >= 0) layers.back().blocks.push_back(mix);
       layers.back().blocks.push_back(i);
       if (b.kind == FLYX_BLOCK_MOE && b.moe.has_mlp) layers.back().blocks.push_back(b.moe.mlp);
       awaiting_ffn = mixer;
@@ -332,6 +343,13 @@ void LayerRing::describe(flyx_bmodel* m, int index, bool whole) {
     plane(h->w);
     packed(h->wb);
     plane(h->norm.w);
+  } else if (auto* p = std::get_if<PleBlock>(&block); whole && p) {
+    // The layer's PLE weights only: the table (or its host store) and the hash constants (dims.multipliers, moduli,
+    // offsets) stay where the load put them, in the model's arena or off the card.
+    exact_linear(p->key);
+    exact_linear(p->value);
+    for (Norm* n : {&p->nk, &p->nq, &p->nc}) plane(n->w);
+    plane(p->conv);
   } else {
     throw std::logic_error("missing streamed block layout");
   }

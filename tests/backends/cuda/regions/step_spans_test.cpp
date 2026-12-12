@@ -1,9 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The prefill steps of a program's nodes (backends/cuda/regions/step_spans.h): every node of a weight layer runs while
 // a step bound for that layer is open, whatever the program puts between the layer's blocks (an HC SCATTER, a tap, an
-// HC MIX before the FFN; a lead -- PLE, a COLLAPSE -- right before a step's first node, an HC EXPAND after the
-// embedding), checked by walking the nodes the way PagedPassScope binds a step's weights; the layers are
-// LayerRing's weight_layers(); programs no step order takes are refused.  No GPU.
+// HC MIX before the FFN; a PLE its layer holds; a lead -- a PLE no layer holds, a COLLAPSE -- right before a step's
+// first node, an HC EXPAND after the embedding), checked by walking the nodes the way PagedPassScope binds a step's
+// weights; the layers are LayerRing's weight_layers() (a PLE in its mixer's layer); a COLLAPSE left outside the head's
+// step is named (leads_outside_steps); programs no step order takes are refused.  No GPU.
 #include "backends/cuda/regions/step_spans.h"
 
 #include <string>
@@ -114,8 +115,9 @@ std::vector<std::pair<int, int>> identities(const StepPlan& plan) {
 // Qwen4exp's trunk (models/qwen4exp): embed, HC EXPAND, the position-0 taps; per layer its DSpark and HC-mean taps,
 // PLE, HC MIX(attn), the block-input taps, the mixer, SCATTER, HC MIX(ffn), the MoE, SCATTER, its taps; COLLAPSE,
 // the taps through the head's norm, then the head and the drafter's contexts (`contexts_first`: the contexts before
-// the head, as Decoder::prefill_program emits them).  PLE and output_hc's weights are the fixed set's (resident: free
-// blocks here), EXPAND has none; each kind is the one plan.cpp's program_nodes() gives the node.
+// the head, as Decoder::prefill_program emits them).  PLE's weights are its layer's (a lead block of the mixer's
+// half, run as a layer node), output_hc's COLLAPSE the head layer's (a head lead), EXPAND has none; each kind is the
+// one plan.cpp's program_nodes() gives the node.
 struct Qwen4exp {
   Program p;
   int layers = 0;
@@ -130,7 +132,7 @@ Qwen4exp qwen4exp(int layers, bool contexts_first = false) {
   const int embed_b = p.free_block(), expand_b = p.free_block();
   std::vector<int> ple_b, hca_b, attn_b, sca_b, hcf_b, moe_b, scf_b;
   for (int l = 0; l < layers; ++l) {
-    ple_b.push_back(p.free_block());
+    ple_b.push_back(p.block(LayerPart::lead));
     hca_b.push_back(p.block(LayerPart::hc_mix));
     attn_b.push_back(p.block(LayerPart::mixer));
     sca_b.push_back(p.free_block());
@@ -145,7 +147,7 @@ Qwen4exp qwen4exp(int layers, bool contexts_first = false) {
   for (int l = 0; l < layers; ++l) {
     p.node(NodeKind::tap, dspark_b);  // pre-visit DSpark tap
     p.node(NodeKind::tap, dspark_b);  // HC mean tap
-    q.ple.push_back(p.node(NodeKind::layer_lead, ple_b[size_t(l)]));
+    q.ple.push_back(p.run(ple_b[size_t(l)]));
     q.hc_attn.push_back(p.run(hca_b[size_t(l)]));
     q.block_in_tap.push_back(p.node(NodeKind::tap, dspark_b));
     q.mixer.push_back(p.run(attn_b[size_t(l)]));
@@ -169,15 +171,18 @@ void qwen4exp_hc_layers() {
   const WeightLayers wl = block_weight_layers(q.p.blocks);
   check(wl.blocks.size() == 3, "qwen4exp: one weight layer a trunk layer");
   for (int l = 0; l < 3; ++l) {
-    // weight_layers(): HC MIX(attn), the mixer, HC MIX(ffn), the MoE
+    // weight_layers(): PLE, HC MIX(attn), the mixer, HC MIX(ffn), the MoE
     const auto& b = wl.blocks[size_t(l)];
-    check(b.size() == 4, "qwen4exp: a layer holds both HC mixes, the mixer and the MoE");
+    check(b.size() == 5, "qwen4exp: a layer holds its PLE, both HC mixes, the mixer and the MoE");
     check(wl.owner[size_t(q.p.nodes[q.hc_attn[size_t(l)]].block)].half == LayerPart::mixer,
           "qwen4exp: HC MIX(attn) runs in the mixer's half");
     check(wl.owner[size_t(q.p.nodes[q.hc_ffn[size_t(l)]].block)].half == LayerPart::ffn,
           "qwen4exp: HC MIX(ffn) runs in the FFN's half");
     check(wl.owner[size_t(q.p.nodes[q.scatter_a[size_t(l)]].block)].layer < 0, "qwen4exp: SCATTER is in no layer");
-    check(wl.owner[size_t(q.p.nodes[q.ple[size_t(l)]].block)].layer < 0, "qwen4exp: PLE is in no layer");
+    const LayerOwner ple = wl.owner[size_t(q.p.nodes[q.ple[size_t(l)]].block)];
+    check(ple.layer == l && ple.half == LayerPart::mixer && ple.member == LayerMember::lead,
+          "qwen4exp: PLE is its layer's, a lead of the mixer's half");
+    check(b.front() == q.p.nodes[q.ple[size_t(l)]].block, "qwen4exp: PLE first, in block order");
   }
   const StepPlan plan = plan_steps(q.p.nodes, wl);
   check(plan.error.empty(), "qwen4exp: the trunk takes a step order");
@@ -223,8 +228,9 @@ void qwen4exp_hc_layers() {
   bind_legacy_layers(q.p, wl, &legacy);
   check(legacy.spans.size() == 3, "legacy: the old rule counted the visits right");
   const Binding old = walk(q.p, wl, legacy);
-  check(old.unbound == 3 * 3, "legacy: HC MIX(attn), HC MIX(ffn) and the MoE of every layer ran outside its step");
-  check(old.first_unbound == int(q.hc_attn[0]), "legacy: the first unbound node is layer 0's HC MIX(attn)");
+  check(old.unbound == 4 * 3,
+        "legacy: PLE, HC MIX(attn), HC MIX(ffn) and the MoE of every layer ran outside its step");
+  check(old.first_unbound == int(q.ple[0]), "legacy: the first unbound node is layer 0's PLE");
 }
 
 // Decoder::prefill_program with a drafter: the contexts between the taps through the head's norm and the head.  COLLAPSE
@@ -258,7 +264,7 @@ void qwen4exp_tree_route() {
   const int embed_b = p.free_block(), expand_b = p.free_block();
   std::vector<int> ple_b(layers, -1), hca_b, attn_b, sca_b, hcf_b, ffn_b, scf_b;
   for (int l = 0; l < layers; ++l) {
-    if (l == ple_layer) ple_b[size_t(l)] = p.free_block();
+    if (l == ple_layer) ple_b[size_t(l)] = p.block(LayerPart::lead);
     hca_b.push_back(p.block(LayerPart::hc_mix));
     attn_b.push_back(p.block(LayerPart::mixer));
     sca_b.push_back(p.free_block());
@@ -271,7 +277,7 @@ void qwen4exp_tree_route() {
   std::vector<size_t> first(layers), last(layers);
   size_t ple = 0;
   for (int l = 0; l < layers; ++l) {
-    if (l == ple_layer) ple = p.node(NodeKind::layer_lead, ple_b[size_t(l)]);
+    if (l == ple_layer) ple = p.run(ple_b[size_t(l)]);
     first[size_t(l)] = p.run(hca_b[size_t(l)]);
     p.run(attn_b[size_t(l)]);
     p.node(NodeKind::scatter, sca_b[size_t(l)]);
@@ -300,6 +306,92 @@ void qwen4exp_tree_route() {
     check(plan.span_of[i] >= 0, "tree route: every node in a step (none maps its workspace apart)");
   const Binding bound = walk(p, wl, plan);
   check(bound.unbound == 0 && bound.nested == 0 && bound.steps == layers + 2, "tree route: all bound, none nested");
+  check(wl.owner[size_t(ple_b[size_t(ple_layer)])].layer == ple_layer && wl.blocks[size_t(ple_layer)].size() == 5,
+        "tree route: the PLE layer's weights hold its PLE");
+  check(leads_outside_steps(p.nodes, plan, NodeKind::head_lead).empty(),
+        "tree route: COLLAPSE runs in the head's step (its weights the head's)");
+}
+
+// The weights the load used to keep resident (each PLE layer's, output_hc's COLLAPSE) as their owners' members:
+// weight_layers()' rule for a PLE, a PLE layer node bound whatever runs between it and the HC MIX (where a lead fell
+// outside every step), and a COLLAPSE outside the head's step named for plan.cpp to refuse.
+void fixed_weight_members() {
+  {
+    Program p;  // PLE, HC MIX, mixer, FFN: the PLE leads the mixer's half
+    const int ple = p.block(LayerPart::lead), hc = p.block(LayerPart::hc_mix), a = p.block(LayerPart::mixer);
+    const int f = p.block(LayerPart::ffn);
+    const WeightLayers wl = block_weight_layers(p.blocks);
+    check(wl.blocks.size() == 1 && wl.blocks[0] == std::vector<int>({ple, hc, a, f}),
+          "members: PLE, HC MIX, mixer and FFN in one layer, in block order");
+  }
+  {
+    Program p;  // PLE right before a mixer with no HC MIX
+    const int ple = p.block(LayerPart::lead), a = p.block(LayerPart::mixer);
+    const WeightLayers wl = block_weight_layers(p.blocks);
+    check(wl.owner[size_t(ple)].layer == 0 && wl.owner[size_t(ple)].member == LayerMember::lead &&
+              wl.owner[size_t(a)].layer == 0,
+          "members: a PLE right before its mixer joins it");
+  }
+  {
+    Program p;  // a PLE before an FFN, one a free block away from the HC MIX, a drafter's: none joins
+    const int a0 = p.block(LayerPart::mixer);
+    const int before_ffn = p.block(LayerPart::lead);
+    const int f0 = p.block(LayerPart::ffn);
+    const int far = p.block(LayerPart::lead);
+    p.free_block();
+    p.block(LayerPart::hc_mix);
+    const int a1 = p.block(LayerPart::mixer);
+    const int drafts = p.block(LayerPart::lead, /*target=*/false);
+    const int a2 = p.block(LayerPart::mixer);
+    const WeightLayers wl = block_weight_layers(p.blocks);
+    check(wl.owner[size_t(before_ffn)].layer < 0 && wl.owner[size_t(f0)].layer == wl.owner[size_t(a0)].layer,
+          "members: a PLE before an FFN leads no layer");
+    check(wl.owner[size_t(far)].layer < 0 && wl.owner[size_t(a1)].layer >= 0,
+          "members: a PLE not right before the mixer's HC MIX leads no layer");
+    check(wl.owner[size_t(drafts)].layer < 0 && wl.owner[size_t(a2)].layer >= 0,
+          "members: a drafter's PLE leads no layer");
+  }
+  {
+    // A tap between the PLE and the HC MIX: the PLE as its layer's node opens the visit's step and stays bound; as a
+    // lead of resident weights (the old rule) it ran outside every step there, which only resident weights allow.
+    auto program = [](bool member) {
+      Program p;
+      const int ple = member ? p.block(LayerPart::lead) : p.free_block();
+      const int hc = p.block(LayerPart::hc_mix), a = p.block(LayerPart::mixer), f = p.block(LayerPart::ffn);
+      if (member) p.run(ple);
+      else p.node(NodeKind::layer_lead, ple);
+      p.node(NodeKind::tap, ple);
+      p.run(hc);
+      p.run(a);
+      p.run(f);
+      return p;
+    };
+    const Program now = program(true), old = program(false);
+    const WeightLayers wn = block_weight_layers(now.blocks);
+    const StepPlan pn = plan_steps(now.nodes, wn);
+    const StepPlan po = plan_steps(old.nodes, block_weight_layers(old.blocks));
+    check(pn.error.empty() && pn.spans.size() == 1 && pn.spans[0].begin == 0 && pn.span_of[0] == 0 &&
+              pn.span_of[1] == 0,
+          "members: the PLE's step opens at the PLE, the tap after it inside");
+    check(walk(now, wn, pn).unbound == 0, "members: the PLE bound in its layer's step");
+    check(po.error.empty() && po.span_of[0] == -1, "members: the old lead ran outside every step there");
+  }
+  // COLLAPSE: a plain tap between it and the head leaves it outside the head's step, where the head's weights are not
+  // bound (named: plan.cpp refuses it when the ring holds the COLLAPSE); a tap through the head's norm keeps it in.
+  for (bool normed : {false, true}) {
+    Program p;
+    const int c = p.free_block(), h = p.free_block(), t = p.free_block();
+    const size_t collapse = p.node(NodeKind::head_lead, c);
+    p.node(normed ? NodeKind::normed_tap : NodeKind::tap, t);
+    p.node(NodeKind::head, h);
+    const StepPlan plan = plan_steps(p.nodes, block_weight_layers(p.blocks));
+    const std::vector<size_t> out = leads_outside_steps(p.nodes, plan, NodeKind::head_lead);
+    if (normed)
+      check(out.empty() && plan.span_of[collapse] >= 0, "members: COLLAPSE before a normed tap runs in the head's step");
+    else
+      check(out == std::vector<size_t>{collapse} && plan.span_of[collapse] == -1,
+            "members: COLLAPSE before a plain tap is named outside every step");
+  }
 }
 
 // A lead joins a step only when the node right after it opens that step: otherwise it runs outside, as before.
@@ -627,6 +719,7 @@ int main() {
   qwen4exp_hc_layers();
   qwen4exp_spec_prefill_order();
   qwen4exp_tree_route();
+  fixed_weight_members();
   leads_fall_back();
   inkling_layers();
   qwen35_layers();

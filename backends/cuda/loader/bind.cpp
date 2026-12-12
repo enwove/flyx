@@ -2734,6 +2734,10 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         break;
       }
       case FLYX_BLOCK_PLE: {
+        // The table and its hash constants are the model's whatever the layer's placement: packed into the model's
+        // arena as before (or the store off the card).  Only the layer's own weights below (key, value, norms, conv)
+        // are its weight layer's (weight_layers(): the PLE leads its mixer), bound by that layer's loader.
+        m->packing = !archive;
         PleBlock p;
         p.dims = b.ple;
         p.state = state_of(sm.sconv, b.ple.state, "PLE");
@@ -2761,12 +2765,13 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
         } else {
           host_ple.push_back(i);  // its storage once the target's expert pages hold their pinned memory (below)
         }
-        p.key = L.lin(b.ple.key);
-        p.value = L.lin(b.ple.value);
-        p.nk = norm(L, b.ple.norm_key);
-        p.nq = norm(L, b.ple.norm_query);
-        p.nc = norm(L, b.ple.norm_conv);
-        p.conv = L.vec(b.ple.conv_w);
+        m->packing = !archive && movable < 0 && !unpack_head;
+        p.key = layers.lin(b.ple.key);
+        p.value = layers.lin(b.ple.value);
+        p.nk = norm(layers, b.ple.norm_key);
+        p.nq = norm(layers, b.ple.norm_query);
+        p.nc = norm(layers, b.ple.norm_conv);
+        p.conv = layers.vec(b.ple.conv_w);
         put_block(m, i, std::move(p));
         break;
       }

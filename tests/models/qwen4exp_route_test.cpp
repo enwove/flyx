@@ -17,7 +17,7 @@
 //     OFF: none), hosted QSA (none on a QSA visit);
 //   - expert groups of 1 (the engine's default on the route) and 8 over the same bytes;
 //   - nothing fixed counted twice: no graph, recurrent state, draft K/V or drafter object, the weights the trunk's
-//     (the fixed set and the PLE table apart: reconcile_qwen4_manifest's ledger).
+//     (the PLE table apart: reconcile_qwen4_manifest's ledger).
 //
 //   qwen4exp_route_test <qwen4exp assets dir> [a real Qwen4 GGUF's first shard: the session of --ctx 8192 --kv 16
 //   --no-spec --ple disk --ple-hot-mb 0 --no-vision]
@@ -358,15 +358,14 @@ void check_stated(const std::string& at, const ResourceManifest& m, const Opened
                        ObjectKind::feature_tap})
     check(count_kind(m, k) == 0, at + ": no object of kind " + std::to_string(int(k)) + " (counted elsewhere or none)");
 
-  // The weights: every trunk byte the manifest pages, the fixed set and the PLE table apart (counted once, by the plan
-  // and the PLE store).
-  uint64_t want = t.embed_bytes + t.head_bytes, declared = 0;
-  for (const TrunkLayer& l : t.layers) want += l.mixer_bytes + l.ffn_bytes + l.expert_bytes;
+  // The weights: every trunk byte the manifest pages (each PLE layer's weights in its layer's dense object,
+  // output_hc's in the head's), the PLE table apart (counted once, by the PLE store).
+  uint64_t want = t.embed_bytes + t.head_object_bytes(), declared = 0;
+  for (const TrunkLayer& l : t.layers) want += l.dense_bytes() + l.expert_bytes;
   for (const auto& obj : m.objects)
     if (is_weight(obj.kind)) declared += obj.bytes;
   check(declared == want, at + ": weight objects " + std::to_string(declared) + " = the trunk's " +
-                              std::to_string(want) + " (fixed " + std::to_string(t.fixed_bytes) + " and PLE table " +
-                              std::to_string(t.ple_table_bytes) + " apart)");
+                              std::to_string(want) + " (PLE table " + std::to_string(t.ple_table_bytes) + " apart)");
 
   // Routed experts: a layer's in groups of the request's size, over its bytes, each expert once.
   for (const TrunkLayer& l : t.layers) {
@@ -508,6 +507,15 @@ void check_open_view(const std::string& name, const Opened& o, int64_t ctx, bool
   if (!ok || layers.size() != o.trunk.layers.size()) return;
   const auto s = session(ctx, fp8, 8, o.caches, Homes::paged);
   const auto m = route(name, o, round_at(s, 1)).manifest;
+  for (const auto* view : {&weights.manifest, &m}) {
+    uint64_t embed = 0, head = 0;
+    for (const auto& obj : view->objects) {
+      if (obj.kind == ObjectKind::embed_weights) embed += obj.bytes;
+      if (obj.kind == ObjectKind::head_weights) head += obj.bytes;
+    }
+    check(embed == o.trunk.embed_bytes && head == o.trunk.head_bytes + o.trunk.output_hc_bytes,
+          name + ": both load and decode own all embedding and head projections");
+  }
   std::vector<uint64_t> dense(layers.size()), experts(layers.size()), routed(layers.size());
   for (const auto& obj : m.objects) {
     if (obj.owner.kind != OwnerKind::layer || size_t(obj.owner.index) >= layers.size()) continue;
@@ -522,8 +530,8 @@ void check_open_view(const std::string& name, const Opened& o, int64_t ctx, bool
     const auto& meta = layers[i];
     const auto& l = o.trunk.layers[i];
     const std::string at = name + ": open layer " + std::to_string(i);
-    check(meta.dense_bytes == l.mixer_bytes + l.ffn_bytes && meta.dense_bytes == dense[i],
-          at + " HC, mixer, index and feed-forward weights");
+    check(meta.dense_bytes == l.dense_bytes() && meta.dense_bytes == dense[i],
+          at + " HC, PLE, mixer, index and feed-forward weights");
     check(meta.n_experts == l.n_experts && meta.top_k == l.top_k && routed[i] == experts[i] &&
               routed[i] == l.expert_bytes, at + " expert cells match regrouped objects");
     const bool narrow = fp8 && !l.window;
@@ -611,7 +619,7 @@ void check_route(const std::string& name, Opened& o, int64_t ctx, bool kv_fp8, i
                 (unsigned long long)sum_kind(a, ObjectKind::kv_exact), count_kind(a, ObjectKind::kv_exact));
   }
 
-  // The ledger: what the manifest leaves out (fixed set, PLE table read from disk, states, the HC carry, the round
+  // The ledger: what the manifest leaves out (PLE table read from disk, states, the HC carry, the round
   // graph), each with its payer, nothing counted twice (--ple disk --ple-hot-mb 0).
   {
     const Session s = session(ctx, kv_fp8, 1, o.caches, Homes::paged);

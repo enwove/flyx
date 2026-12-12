@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Qwen4's model-private tree and no-spec manifests (models/qwen4exp/model_tree.h) on the tiny qwen4exp fixtures
 // (tests/e2e/make_qwen4exp.py), opened without speculation and vision:
-//   - every description weight claimed once (dense part, experts, embed, head, fixed set or PLE table), every file
+//   - every description weight claimed once (dense part, experts, embed, head and output_hc, or PLE table), every file
 //     tensor's bytes covered once, the MTP layer's left out, a GGUF NVFP4 or F8_E4M3 matrix's calibration input scale
 //     (NAME.input_scale, in GGUF's NAME.scale contract beside a claimed NAME.weight) the one tensor left unread, and
 //     the rule itself on made-up tensors (check_input_scale_rule: other types, shapes, sizes, suffixes, orphans and a
@@ -28,7 +28,10 @@
 //     Mode B, speculation, kv_indexed, wider rounds, positions past the capacity and an unread round program;
 //   - the ledger: paged objects as wide as the session's cache, every byte left out with its payer, refusals for a
 //     cache of another width and missing facts;
-//   - expert groups of 1, 8 and all, with their prior; the step order; the fixed set; the workspace (an estimate),
+//   - the fixed weights as objects: each PLE layer's key, value, conv and norms in its layer's dense object (the mixer
+//     node's "PLE dense" block), output_hc's COLLAPSE in the head object, no fixed device set but the PLE table on
+//     the card, and the ledger refusing a manifest that leaves either out of its owner's object (check_fixed_owners);
+//   - expert groups of 1, 8 and all, with their prior; the step order; the workspace (an estimate),
 //     its generic carve priced against the backend's (carve_prefill_workspace generic branch and
 //     prefill_part_floats, QSA splits included) at short, prompt-length and wide passes and one decode row;
 //   - Qwen4ManifestSource: its tree, its manifests as generate's, a trunk or a round program that does not read kept
@@ -530,6 +533,30 @@ void check_tree(const std::string& m, const flyx_model_desc& d, const Qwen4Trunk
   }
   check(bad_state == 0, m + ": K/V on attention visits only, no draft K/V, no recurrent state");
   check(kv_on_attention > 0, m + ": the fixture has attention layers");
+  // The fixed weights' owners: a PLE layer's mixer node holds its PLE weights (a dense block beside the mixer's), the
+  // head node's one block is the head object, output_hc's COLLAPSE with the head's own.
+  int ple_nodes = 0;
+  for (size_t v = 0; v < unfolded.visits.size(); ++v) {
+    const TrunkLayer& L = t.layers[v];
+    const ModuleNode* mixer = unfolded.visits[v].attn_node;
+    uint64_t ple = 0, dense = 0;
+    for (const auto& w : mixer ? mixer->weights : std::vector<interfaces::WeightBlock>{}) {
+      check(w.kind == ObjectKind::dense_weights, m + ": the mixer node holds dense weights only");
+      dense += w.bytes;
+      if (w.name.find("PLE") != std::string::npos) ple += w.bytes;
+    }
+    ple_nodes += ple > 0;
+    check(ple == L.ple_bytes && dense == L.mixer_bytes + L.ple_bytes,
+          m + ": layer " + std::to_string(v) + "'s mixer node holds its PLE weights (" + std::to_string(ple) + " of " +
+              std::to_string(L.ple_bytes) + ") beside the mixer's");
+  }
+  int ple_layers = 0;
+  for (const TrunkLayer& L : t.layers) ple_layers += L.ple >= 0 && L.ple_bytes > 0;
+  check(ple_nodes == ple_layers, m + ": every PLE layer's weights on its own mixer node");
+  check(unfolded.head_node && unfolded.head_node->weights.size() == 1 &&
+            unfolded.head_node->weights[0].bytes == t.head_bytes + t.output_hc_bytes &&
+            t.head_object_bytes() == t.head_bytes + t.output_hc_bytes,
+        m + ": the head node's block is the head object: the head's own and output_hc's");
 }
 
 // Each attention layer's target cache, counted from the description's states (not from the trunk's layers): the
@@ -647,6 +674,68 @@ void check_left_out(const std::string& m, const GeneratedManifest& got, const Ge
   check(placement, m + ": placement renumbered with the objects");
 }
 
+// The weights the CUDA backend used to keep resident outside every object (each PLE layer's key, value, conv and
+// norms; output_hc's COLLAPSE): the ledger names each in its owner's object, and refuses a manifest that leaves them
+// out of it -- the old accounting, the layer's dense object of its mixer and FFN alone with the rest a fixed set --
+// or that moves them to another owner, whatever the total.
+void check_fixed_owners(const std::string& m, const Qwen4Trunk& t, const Qwen4Manifest& q, const ManifestRequest& req,
+                        const Qwen4Ledger& led) {
+  int ple_lines = 0, hc_lines = 0;
+  for (const auto& e : led.entries) {
+    if (e.what.find("PLE weights") != std::string::npos)
+      ple_lines += e.known && e.payer.find("dense_weights object of layer") != std::string::npos;
+    if (e.what.find("output_hc") != std::string::npos)
+      hc_lines += e.known && e.bytes == t.output_hc_bytes && e.payer.find("head_weights object") != std::string::npos;
+    check(e.what.find("fixed set") == std::string::npos, m + ": no fixed-set line in the ledger: " + e.what);
+  }
+  int ple_layers = 0;
+  for (const TrunkLayer& L : t.layers) ple_layers += L.ple >= 0;
+  check(ple_lines == ple_layers, m + ": each PLE layer's weights on its layer's dense object in the ledger");
+  check(hc_lines == (t.output_hc >= 0 ? 1 : 0), m + ": output_hc's weights on the head object in the ledger");
+
+  auto tampered = [&](const std::function<void(ResourceManifest&)>& edit) {
+    Qwen4Manifest x = q;
+    edit(x.gen.manifest);
+    return reconcile_qwen4_manifest(x, t, req, ple_disk());
+  };
+  for (const TrunkLayer& L : t.layers) {
+    if (L.ple < 0 || L.ple_bytes == 0) continue;
+    const std::string at = m + " L" + std::to_string(L.layer);
+    // The old accounting: the PLE weights out of the layer's object (a fixed set the plan adds apart).
+    const Qwen4Ledger old = tampered([&](ResourceManifest& man) {
+      for (auto& o : man.objects)
+        if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer && o.owner.index == L.layer)
+          o.bytes -= L.ple_bytes;
+    });
+    check(!old.ok && has(old.reason, "dense_weights object"),
+          at + ": a dense object without the layer's PLE weights is refused: " + old.reason);
+    // The same total on another owner: the PLE weights on the head object.
+    const Qwen4Ledger moved = tampered([&](ResourceManifest& man) {
+      for (auto& o : man.objects) {
+        if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer && o.owner.index == L.layer)
+          o.bytes -= L.ple_bytes;
+        if (o.kind == ObjectKind::head_weights) o.bytes += L.ple_bytes;
+      }
+    });
+    check(!moved.ok, at + ": the PLE weights on another object (same total) are refused");
+  }
+  if (t.output_hc >= 0 && t.output_hc_bytes > 0) {
+    const Qwen4Ledger old = tampered([&](ResourceManifest& man) {
+      for (auto& o : man.objects)
+        if (o.kind == ObjectKind::head_weights) o.bytes -= t.output_hc_bytes;
+    });
+    check(!old.ok && has(old.reason, "output_hc"), m + ": a head object without output_hc is refused: " + old.reason);
+    const Qwen4Ledger moved = tampered([&](ResourceManifest& man) {
+      bool once = false;
+      for (auto& o : man.objects) {
+        if (o.kind == ObjectKind::head_weights) o.bytes -= t.output_hc_bytes;
+        if (!once && o.kind == ObjectKind::dense_weights) o.bytes += t.output_hc_bytes, once = true;
+      }
+    });
+    check(!moved.ok, m + ": output_hc's weights on a layer's object (same total) are refused");
+  }
+}
+
 void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4Trunk& t, const ModuleNode& tree) {
   const int rows = 37, pass = 16;
   const int64_t pos0 = 11;
@@ -677,10 +766,13 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
   for (int w = 0; w < d.n_weights; ++w) all_weights += weight_bytes(d, w);
   const uint64_t declared = sum_kind(man, ObjectKind::dense_weights) + sum_kind(man, ObjectKind::expert_group) +
                             sum_kind(man, ObjectKind::embed_weights) + sum_kind(man, ObjectKind::head_weights);
-  check(declared + t.fixed_bytes + t.ple_table_bytes == all_weights,
-        m + ": manifest weights + fixed set + PLE table = every description weight's bytes (" +
-            std::to_string(declared) + " + " + std::to_string(t.fixed_bytes) + " + " +
-            std::to_string(t.ple_table_bytes) + " vs " + std::to_string(all_weights) + ")");
+  check(declared + t.ple_table_bytes == all_weights,
+        m + ": manifest weights + PLE table = every description weight's bytes, no fixed set beside them (" +
+            std::to_string(declared) + " + " + std::to_string(t.ple_table_bytes) + " vs " +
+            std::to_string(all_weights) + ")");
+  check(count_kind(man, ObjectKind::head_weights) == 1 &&
+            sum_kind(man, ObjectKind::head_weights) == t.head_bytes + t.output_hc_bytes,
+        m + ": one head object of the head's own and output_hc's bytes");
   for (const TrunkLayer& L : t.layers) {
     const std::string at = m + " L" + std::to_string(L.layer);
     int dense = 0;
@@ -699,8 +791,8 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
         ranges.push_back({o.expert_first, o.expert_count});
       }
     }
-    check(dense == 1 && dense_bytes == L.mixer_bytes + L.ffn_bytes,
-          at + ": one dense object of the HC mixes, mixer and FFN dense (as weight_layers)");
+    check(dense == 1 && dense_bytes == L.ple_bytes + L.mixer_bytes + L.ffn_bytes && dense_bytes == L.dense_bytes(),
+          at + ": one dense object of the PLE, HC mixes, mixer and FFN dense (as weight_layers)");
     if (L.moe) {
       check(exp_bytes == L.expert_bytes, at + ": expert groups hold every routed byte");
       check(int(ranges.size()) == (L.n_experts + 7) / 8, at + ": experts in groups of 8");
@@ -793,13 +885,12 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
           m + ": a fresh prompt and a continuation of one session name the same K/V objects (keys, bytes)");
   }
 
-  // The ledger: the fixed set, the PLE table, the unpaged states and the HC carry, each with its payer.
+  // The ledger: the PLE layer weights and output_hc in their owners' objects, the PLE table, the unpaged states and
+  // the HC carry, each with its payer.
   const Qwen4Ledger led = reconcile_qwen4_manifest(q, t, req, ple_disk());
   check(led.ok && led.missing_facts.empty(), m + ": the prefill ledger checks: " + led.reason);
-  check(led.fixed_device_bytes == t.fixed_bytes && t.fixed_bytes == t.output_hc_bytes +
-            std::accumulate(t.layers.begin(), t.layers.end(), uint64_t(0),
-                            [](uint64_t a, const TrunkLayer& L) { return a + L.ple_bytes; }),
-        m + ": fixed set = PLE layer weights + output_hc");
+  check(led.fixed_device_bytes == 0, m + ": no fixed device set with the PLE table off the card");
+  check_fixed_owners(m, t, q, req, led);
   check(led.ple_table_host_bytes == 0, m + ": --ple disk --ple-hot-mb 0 keeps none of the table on the host");
   bool payers = !led.entries.empty();
   for (const auto& e : led.entries) payers = payers && !e.payer.empty() && (e.known || e.bytes == 0);
@@ -875,7 +966,7 @@ void check_manifest(const std::string& m, const flyx_model_desc& d, const Qwen4T
           m + ": hybrid PLE: its row cache");
     f.ple_placement = FLYX_PLE_GPU;
     const Qwen4Ledger g = reconcile_qwen4_manifest(q, t, req, f);
-    check(g.ok && g.fixed_device_bytes == t.fixed_bytes + t.ple_table_bytes, m + ": PLE on the GPU joins the fixed set");
+    check(g.ok && g.fixed_device_bytes == t.ple_table_bytes, m + ": PLE on the GPU: its table alone is fixed");
   }
 }
 
@@ -1999,21 +2090,22 @@ void run_model(const std::string& path, const std::string& name, bool real) {
     ple += L.ple >= 0;
   }
   std::printf("%s: %zu layers (%d attention, %d QSA, %d GDN; %zu target caches), %d MoE (E=%d top-%d, %s gate/up, "
-              "prior %s), %d PLE, hc %d x %d; dense %llu, experts %llu, fixed %llu, PLE table %llu, embed %llu, "
-              "head %llu%s\n",
+              "prior %s), %d PLE, hc %d x %d; dense %llu (PLE weights %llu), experts %llu, PLE table %llu, "
+              "embed %llu, head %llu (output_hc %llu)%s\n",
               name.c_str(), t.layers.size(), attn, qsa, int(t.layers.size()) - attn, t.kv_cache_layer.size(), moe,
               t.layers.empty() ? 0 : t.layers[0].n_experts, t.layers.empty() ? 0 : t.layers[0].top_k,
               !t.layers.empty() && t.layers[0].separate_gate_up ? "separate" : "merged",
               !t.layers.empty() && !t.layers[0].expert_prior.empty() ? "from the file" : "none", ple, t.streams,
               t.hidden,
               (unsigned long long)std::accumulate(t.layers.begin(), t.layers.end(), uint64_t(0),
-                                                  [](uint64_t a, const TrunkLayer& L) {
-                                                    return a + L.mixer_bytes + L.ffn_bytes;
-                                                  }),
+                                                  [](uint64_t a, const TrunkLayer& L) { return a + L.dense_bytes(); }),
+              (unsigned long long)std::accumulate(t.layers.begin(), t.layers.end(), uint64_t(0),
+                                                  [](uint64_t a, const TrunkLayer& L) { return a + L.ple_bytes; }),
               (unsigned long long)std::accumulate(t.layers.begin(), t.layers.end(), uint64_t(0),
                                                   [](uint64_t a, const TrunkLayer& L) { return a + L.expert_bytes; }),
-              (unsigned long long)t.fixed_bytes, (unsigned long long)t.ple_table_bytes,
-              (unsigned long long)t.embed_bytes, (unsigned long long)t.head_bytes, t.head_tied ? " (tied)" : "");
+              (unsigned long long)t.ple_table_bytes, (unsigned long long)t.embed_bytes,
+              (unsigned long long)t.head_object_bytes(), (unsigned long long)t.output_hc_bytes,
+              t.head_tied ? " (tied)" : "");
   for (int rows : {512, 2048, 4096}) {
     const auto ws = models::qwen4exp::qwen4_generic_workspace(t, rows, true);
     std::printf("  %s: generic workspace estimate at %d rows: %llu bytes (", name.c_str(), rows,

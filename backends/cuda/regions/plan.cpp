@@ -625,6 +625,8 @@ WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
       o.beside = f->mlp;
     } else if (const auto* h = std::get_if<HcBlock>(&b); h && h->phase == FLYX_HC_MIX) {
       o.part = LayerPart::hc_mix;
+    } else if (std::holds_alternative<PleBlock>(b)) {
+      o.part = LayerPart::lead;  // its layer's: weight_layers() moves the PLE's weights with the mixer after it
     }
   }
   WeightLayers wl = block_weight_layers(lb);
@@ -719,8 +721,23 @@ struct PrefillSteps {
 PrefillSteps plan_prefill_steps(const flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end) {
   PrefillSteps out;
   const WeightLayers wl = program_weight_layers(m, p);
-  out.plan = plan_steps(program_nodes(p, begin, end, wl), wl);
+  const std::vector<ProgramNode> nodes = program_nodes(p, begin, end, wl);
+  out.plan = plan_steps(nodes, wl);
   if (!out.plan.error.empty()) throw std::logic_error("cuda: prefill steps: " + out.plan.error);
+  // output_hc's COLLAPSE moves with the head (LayerRing::weight_layers() puts it in the head's layer, bind_weights in
+  // the head object): outside the head's step its weights are where no step bound them.
+  if (const LayerRing* ring = m->offload ? m->offload->layers() : nullptr; ring && !ring->weight_layers().empty()) {
+    std::vector<char> in_head(m->blocks.size(), 0);
+    for (const auto& layer : ring->weight_layers())
+      if (layer.kind == FLYX_WEIGHT_HEAD)
+        for (int b : layer.blocks)
+          if (b >= 0 && size_t(b) < in_head.size()) in_head[size_t(b)] = 1;
+    for (size_t i : leads_outside_steps(nodes, out.plan, NodeKind::head_lead))
+      if (nodes[i].block >= 0 && size_t(nodes[i].block) < in_head.size() && in_head[size_t(nodes[i].block)])
+        throw std::logic_error("cuda: prefill steps: output_hc's COLLAPSE (block " + std::to_string(nodes[i].block) +
+                               ", node " + std::to_string(begin + i) +
+                               ") runs outside the head's step, and its weights are the head's layer's");
+  }
   const size_t n = out.plan.spans.size();
   out.first_need.assign(n, 0);
   out.need_count.assign(n, 0);

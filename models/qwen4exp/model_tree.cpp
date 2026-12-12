@@ -443,7 +443,8 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
     if (t.hc && (!weightless_hc(L.hc_attn_scatter) || !weightless_hc(L.hc_ffn_scatter)))
       return done(rd.fail(at + ": HC scatter with weights (this reader claims none there)"));
 
-    // PLE: its weights join the fixed set; its table is the model's, apart.
+    // PLE: its weights are the layer's dense object's (they move with it: CUDA weight_layers); its table is the
+    // model's, apart.
     if (L.ple >= 0) {
       const flyx_ple_block& p = d.blocks[L.ple].ple;
       for (int w : {p.key, p.value, p.conv_w}) rd.claim(w, &L.ple_weights, &L.ple_bytes, at + " PLE");
@@ -460,8 +461,6 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
       L.ple_heads = (p.ngram - 1) * p.heads_per_order;
       L.ple_row_width = p.row_width;
       if (p.state >= 0) t.unpaged_states.push_back(p.state);
-      t.fixed_weights.insert(t.fixed_weights.end(), L.ple_weights.begin(), L.ple_weights.end());
-      t.fixed_bytes += L.ple_bytes;
     }
 
     if (L.hc_attn_mix >= 0) claim_hc_mix(L.hc_attn_mix, &L.mixer_weights, &L.mixer_bytes, at + " HC attention mix");
@@ -585,9 +584,8 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
   if (t.hc) {
     if (!is_hc(d, block(i), FLYX_HC_COLLAPSE)) return done(rd.fail("hyper-connections without output_hc's collapse"));
     t.output_hc = block(i++);
+    // The head object's: the COLLAPSE runs in the head's step and moves with the head (CUDA weight_layers).
     claim_hc_mix(t.output_hc, &t.output_hc_weights, &t.output_hc_bytes, "output_hc");
-    t.fixed_weights.insert(t.fixed_weights.end(), t.output_hc_weights.begin(), t.output_hc_weights.end());
-    t.fixed_bytes += t.output_hc_bytes;
   }
   if (kind(i) != FLYX_BLOCK_HEAD || runs[i].arg0 != 1)
     return done(rd.fail("the program does not close with the head on the pass's last row"));
@@ -651,6 +649,14 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
       w.bytes = L.mixer_bytes;
       mixer.weights.push_back(std::move(w));
     }
+    // The layer's PLE weights run in the mixer's half, before its HC mix (the table is the model's, no object).
+    if (L.ple >= 0) {
+      WeightBlock w;
+      w.name = at + " PLE dense";
+      w.kind = ObjectKind::dense_weights;
+      w.bytes = L.ple_bytes;
+      mixer.weights.push_back(std::move(w));
+    }
     if (L.attention) {
       KvCache kv;
       kv.n_kv = L.n_kv;
@@ -686,11 +692,12 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
 
   // The head: with hyper-connections output_hc's collapse first (generic workspace), then the head's GEMM on the
   // pass's last row (prefill's arg0 = 1).  head_bytes already leaves a tied table out (the embedding holds it) and
-  // keeps the head's own norm, so the node is built untied.
+  // keeps the head's own norm, so the node is built untied; its one weight block is the head object, so it holds
+  // output_hc's COLLAPSE weights too (head_object_bytes).
   const bool q8 = needs.q8;
   const int H = t.hidden;
   root.children.push_back(b.make_head(
-      t.hidden, t.vocab, t.head_bytes, /*tied=*/false, 0, q8, t.head_dtype,
+      t.hidden, t.vocab, t.head_object_bytes(), /*tied=*/false, 0, q8, t.head_dtype,
       [needs, q8, H](int rows, bool prefill) -> std::vector<WorkspaceOp> {
         const int head_rows = prefill ? 1 : rows;
         const uint64_t gemm = op_sizing::gemm_scratch_bytes(head_rows, H, q8);
@@ -933,13 +940,56 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     *scale = fp8 ? u(L.n_kv) * sizeof(float) : 0;
   };
 
-  // The weights: every trunk byte is a manifest object, the fixed set or the PLE table.
-  uint64_t declared = 0, want = t.embed_bytes + t.head_bytes;
-  for (const auto& o : man.objects)
-    if (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
-        o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights)
-      declared += o.bytes;
-  for (const TrunkLayer& L : t.layers) want += L.mixer_bytes + L.ffn_bytes + L.expert_bytes;
+  // The weights: every trunk byte is a manifest object of its owner (the PLE table apart).  A layer's dense object
+  // holds its PLE weights beside the mixer's and FFN's, the head object output_hc's beside the head's own: nothing of
+  // the trunk is a fixed device set the plan adds apart.
+  uint64_t declared = 0, want = t.embed_bytes + t.head_object_bytes();
+  uint64_t embed = 0, head = 0;
+  int embeds = 0, heads = 0;
+  std::vector<uint64_t> dense(t.layers.size(), 0), experts(t.layers.size(), 0);
+  std::vector<int> dense_objects(t.layers.size(), 0);
+  for (const auto& o : man.objects) {
+    const bool layer_owned = o.owner.kind == interfaces::OwnerKind::layer && o.owner.index >= 0 &&
+                             size_t(o.owner.index) < t.layers.size();
+    switch (o.kind) {
+      case ObjectKind::embed_weights: embed += o.bytes, ++embeds; break;
+      case ObjectKind::head_weights: head += o.bytes, ++heads; break;
+      case ObjectKind::dense_weights:
+        if (!layer_owned) refuse(o.name + ": a dense_weights object no trunk layer owns");
+        else dense[size_t(o.owner.index)] += o.bytes, ++dense_objects[size_t(o.owner.index)];
+        break;
+      case ObjectKind::expert_group:
+        if (!layer_owned) refuse(o.name + ": an expert_group object no trunk layer owns");
+        else experts[size_t(o.owner.index)] += o.bytes;
+        break;
+      default: continue;
+    }
+    declared += o.bytes;
+  }
+  for (const TrunkLayer& L : t.layers) {
+    want += L.dense_bytes() + L.expert_bytes;
+    const std::string at = "layer " + std::to_string(L.layer);
+    const size_t l = size_t(L.layer);  // read_qwen4_trunk numbers the layers 0..n-1
+    if (dense_objects[l] != 1 || dense[l] != L.dense_bytes())
+      refuse(at + ": " + std::to_string(dense_objects[l]) + " dense_weights object(s) of " + std::to_string(dense[l]) +
+             " bytes, not one of its PLE " + std::to_string(L.ple_bytes) + " + mixer " + std::to_string(L.mixer_bytes) +
+             " + FFN dense " + std::to_string(L.ffn_bytes));
+    if (experts[l] != L.expert_bytes)
+      refuse(at + ": expert_group objects of " + std::to_string(experts[l]) + " bytes, not its experts' " +
+             std::to_string(L.expert_bytes));
+    if (L.ple >= 0)
+      add(at + " PLE weights (key, value, conv, norms)", L.ple_bytes, true,
+          "the manifest's dense_weights object of layer " + std::to_string(L.layer) + " (moves with the layer)");
+  }
+  if (embeds != 1 || embed != t.embed_bytes)
+    refuse("the embedding: " + std::to_string(embeds) + " embed_weights object(s) of " + std::to_string(embed) +
+           " bytes, not one of " + std::to_string(t.embed_bytes));
+  if (heads != 1 || head != t.head_object_bytes())
+    refuse("the head: " + std::to_string(heads) + " head_weights object(s) of " + std::to_string(head) +
+           " bytes, not one of the head's " + std::to_string(t.head_bytes) + " + output_hc's " +
+           std::to_string(t.output_hc_bytes));
+  if (t.output_hc >= 0)
+    add("output_hc (COLLAPSE)", t.output_hc_bytes, true, "the manifest's head_weights object (moves with the head)");
   if (declared != want)
     refuse("the manifest's weights (" + std::to_string(declared) + ") are not the trunk's (" + std::to_string(want) +
            ")");
@@ -988,10 +1038,8 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     }
   }
 
-  // The fixed set and the PLE table.
-  out.fixed_device_bytes = t.fixed_bytes;
-  add("fixed set: PLE layer weights and output_hc", t.fixed_bytes, true,
-      "the device, outside the manifest (weight_layers skips them): the plan adds them as fixed bytes");
+  // The PLE table: the only trunk weight no manifest object holds.
+  out.fixed_device_bytes = 0;
   if (t.ple_table >= 0) {
     if (!f.ple_placement || *f.ple_placement == FLYX_PLE_AUTO) {
       need("ple_placement: the PLE table's resolved placement (gpu, host, disk or hybrid)");
@@ -1000,7 +1048,7 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
       if (p == FLYX_PLE_GPU) out.fixed_device_bytes += t.ple_table_bytes;
       out.ple_table_host_bytes = interfaces::ple_host_bytes(p, t.ple_table_bytes, f.ple_hot_bytes);
       add("PLE table", p == FLYX_PLE_GPU ? t.ple_table_bytes : out.ple_table_host_bytes, true,
-          p == FLYX_PLE_GPU    ? "the fixed device set"
+          p == FLYX_PLE_GPU    ? "the device, outside the manifest (the load's table): the plan adds it as fixed bytes"
           : p == FLYX_PLE_HOST ? "host memory (the whole table)"
           : p == FLYX_PLE_HYBRID
               ? "host memory (the hot row cache); the rest read from the file"
