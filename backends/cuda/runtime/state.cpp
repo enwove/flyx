@@ -3154,10 +3154,11 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // and caches are not split into tiered host K/V, paged runtime owns both exact KV and 2-bit draft copies.
   // For non-RelAttn models (whose eager k_attn_prep quantizes pre-rounding float32 K/V), keep explicit FLYX_KV_STRATA
   // on the eager Strata path so GPU-resident and host-tiered caches produce bit-identical codes and logits.
-  const bool use_paged_draft =
-      s->allow_paged_kv && paged::has_paged_kv_draft(m) && !any_host_tiered &&
+  const bool can_page_draft =
+      paged::has_paged_kv_draft(m) && !any_host_tiered &&
       !(s->kv_method == FLYX_KV_STRATA && (s->kv_bits != 2 || has_non_rel_global_attn)) &&
       m->opt.pageable_kv != PageableKvMode::on;
+  const bool use_paged_draft = s->allow_paged_kv && can_page_draft;
   const bool strata = (s->kv_method == FLYX_KV_STRATA) && !use_paged_draft;
   int nh_most = 0, nkv_most = 0, hd_most = 0, g_hd_most = 0;  // the most of each, and of query heads times head dim
   int paged_nh_most = 0, paged_nkv_most = 0, paged_hd_most = 0, paged_g_hd_most = 0;
@@ -3673,6 +3674,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         } else {  // on the device
           b.kq = s->alloc<uint32_t>(qn);
           b.vq = s->alloc<uint32_t>(qn);
+          // Only RelAttn derives its eager 2-bit codes from the already-rounded cache. Preserve the codes of
+          // other attention kinds, which can encode values before rounding.
+          b.rebuild_private_draft = can_page_draft && !s->allow_paged_kv && !k.draft && k.layers == 1 &&
+                                    !k.window && !b.ring && !b.pageable && b.bits == 2 && b.paged_k_id < 0;
         }
         if (b.copy_hosted) {  // a copy in host memory keeps its grids there, staged with its codes
           b.kqs = s->host_alloc<__half2>(size_t(s->cap) * k.nkv);

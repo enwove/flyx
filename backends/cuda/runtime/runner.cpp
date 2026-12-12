@@ -3152,8 +3152,12 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
     if (kind == 'R') {
       const int start = out->position - out->n_tokens;
       ring_wrote(s, start, start + std::max(rows, FLYX_MAX_ROWS));
+      // The copy's watermark moves on over the round's rows only where it already reached their start (the round's
+      // launch materialized up to it, submit_round): a round after rows nothing materialized (a launch that did not
+      // sync the copy) leaves them below the watermark, for the next sync to materialize, never claimed valid.
       for (auto& kb : s->kv) {
-        if (kb.paged_draft_id >= 0 && kb.kq != nullptr && out->position > kb.paged_draft_valid_pos) {
+        if (kb.paged_draft_id >= 0 && kb.kq != nullptr && kb.paged_draft_valid_pos >= start &&
+            out->position > kb.paged_draft_valid_pos) {
           kb.paged_draft_valid_pos = out->position;
         }
       }
@@ -3446,6 +3450,16 @@ using flyx::backends::kSnapshotVersion;
 using flyx::backends::pieces_hold;
 using flyx::backends::SnapshotHeader;
 
+// Whether a snapshot carries the layer's strata copy: a copy the session holds with its cache (allocated with it), never
+// a paged kv_draft (paged_draft_id >= 0).  A paged copy is bound (kq) only while the live plan keeps its object resident
+// or host-read, and holds only what sync_paged_kv_pointers materialized from the exact K/V up to paged_draft_valid_pos:
+// saving it would make a snapshot's size, layout hash and bytes depend on which plan is live and on the session's
+// history, not on its state.  Its codes are a function of the exact K/V (write_strata_codes, bit-identical eager and
+// lazy), so a snapshot holds the exact K/V alone and a load leaves the copy to be materialized again from its start.
+bool saved_copy(const KvBuf& b) {
+  return b.kq != nullptr && b.paged_draft_id < 0 && !b.rebuild_private_draft;
+}
+
 // The layout of a snapshot at `pos`: the caches' shapes and formats, and the rows exact attention computed
 // (snapshot_exact_rows): a checkpoint taken under one switch loads only where another switch computed the same rows.
 uint64_t layout_hash(const flyx_seq* s, int pos) {
@@ -3468,7 +3482,11 @@ uint64_t layout_hash(const flyx_seq* s, int pos) {
       mix(uint64_t(store));
       mix(uint64_t(store ? b.qsa.exact_window : 0));
     }
-    if (b.kq) {  // the strata copy, saved with the cache: its format too
+    if (s->kv_method == FLYX_KV_STRATA && (b.paged_draft_id >= 0 || b.rebuild_private_draft)) {
+      mix(0x53545232ull);  // derived 2-bit codes, identical for the slot owner and private sessions
+      mix(uint64_t(m->opt.kernels.strata_grid));
+    }
+    if (saved_copy(b)) {  // the strata copy, saved with the cache: its format too
       mix(uint64_t(b.bits));
       mix(uint64_t(strata_words(k.hd, b.bits)));
       mix(uint64_t(b.grid));
@@ -3526,7 +3544,7 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
     } else {
       n += 2 * uint64_t(k.layers) * uint64_t(b.ring ? std::min(pos, b.ring) : pos - begin) * per_pos;
     }
-    if (b.kq) {  // the strata copy's codes 16 positions at a time (StrataLayout), its grids position by position
+    if (saved_copy(b)) {  // the strata copy's codes 16 positions at a time (StrataLayout), its grids position by position
       n += 2 * uint64_t(strata_span(pos) - begin / 16 * 16) * k.nkv * strata_words(k.hd, b.bits) * sizeof(uint32_t);
       n += 2 * uint64_t(pos - begin) * k.nkv * sizeof(__half2);
     }
@@ -3767,7 +3785,7 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         }
       }
     }
-    if (b.kq) {  // one layer's (strata attention): its codes 16 positions at a time, its scales
+    if (saved_copy(b)) {  // one layer's (strata attention): its codes 16 positions at a time, its scales
       // A partially filled tile in the parent is overwritten with the completed tile from the child.
       const int tile_begin = begin / 16 * 16;
       const size_t offset = size_t(tile_begin) * k.nkv * b.words;
@@ -3854,21 +3872,9 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
   return guarded([&] {
     check_idle(s);
-    if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+    // A paged kv_draft is not saved (saved_copy): nothing to materialize for the snapshot, whichever plan is live.
+    if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass())
       paged::sync_paged_kv_pointers(s->m, s);
-      for (KvBuf& kb : s->kv) {
-        const int mat_end = std::max(pos, std::min(s->position, strata_span(pos)));
-        if (kb.paged_draft_id >= 0 && kb.kq && kb.paged_kv_hd > 0 && mat_end > kb.paged_draft_valid_pos) {
-          if (kb.paged_draft_valid_pos == 0) {
-            const size_t q_bytes = size_t(strata_span(mat_end)) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
-            CK(cudaMemsetAsync(kb.kq, 0, q_bytes, s->st));
-            CK(cudaMemsetAsync(kb.vq, 0, q_bytes, s->st));
-          }
-          materialize_strata_from_kv(kb.ref(), kb.nkv, kb.paged_kv_hd, kb.paged_draft_valid_pos, mat_end, s->st);
-          kb.paged_draft_valid_pos = mat_end;
-        }
-      }
-    }
     const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
     const SnapshotHeader h{kSnapshotMagic, begin ? kDeltaVersion : kSnapshotVersion, layout_hash(s, pos), pos, begin, need,
                            s->ckp[c].rope_delta, flags};
@@ -3991,10 +3997,15 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     s->head_pos = (h.flags & kSnapshotHasHead) && h.pos > 0 ? h.pos : -1;
     s->ring_hi = h.pos;  // as restore: the rings the snapshot's checkpoint saved
     set_params(s, h.pos, anchor, s->round);
-    for (auto& kb : s->kv) {
-      if (kb.paged_draft_id >= 0) {
-        if (kb.kq) kb.paged_draft_valid_pos = std::max(kb.paged_draft_valid_pos, h.pos);
-        else kb.paged_draft_valid_pos = std::min(kb.paged_draft_valid_pos, h.begin);
+    // A paged copy is never in a snapshot (saved_copy): what it held from the snapshot's start on no longer follows the
+    // K/V just loaded, so the next round materializes it again from there (sync_paged_kv_pointers).
+    for (size_t i = 0; i < s->kv.size(); ++i) {
+      auto& kb = s->kv[i];
+      if (kb.paged_draft_id >= 0) kb.paged_draft_valid_pos = std::min(kb.paged_draft_valid_pos, h.begin);
+      if (kb.rebuild_private_draft && h.begin < h.pos) {
+        // No paged binding will refresh this copy before the next round.
+        const auto& k = s->m->states.kv[i];
+        materialize_strata_from_kv(kb.ref(), k.nkv, k.hd, h.begin, h.pos, s->st);
       }
     }
     s->dring.loaded(h.pos);

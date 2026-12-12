@@ -768,6 +768,8 @@ struct KvBuf {
   size_t paged_k_scale_off = 0;
   size_t paged_v_scale_off = 0;
   int paged_draft_id = -1;
+  // OFF sessions have no slot for the paged draft, but share the same exact-only snapshot format.
+  bool rebuild_private_draft = false;
   size_t paged_draft_vq_off = 0;
   size_t paged_draft_kqs_off = 0;
   size_t paged_draft_vqs_off = 0;

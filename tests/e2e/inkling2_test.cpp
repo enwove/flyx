@@ -1408,14 +1408,43 @@ void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out)
     auto cold = session();
     const auto want = ask(*cold, p, out, ckps, keep, m);
     const auto* spans = m ? &m->spans : nullptr;
-    check(res.usage.reused_tokens == at && same_tokens(got, want) &&
-              checkpoint_bytes(warm, p, state_at, spans) == checkpoint_bytes(*cold, p, state_at, spans),
+    // The fresh session's bytes first, then the warm one's: the order MSVC gave the two operands of the comparison this
+    // replaced, now fixed, so a backend whose saved bytes depend on which session ran last fails the same way everywhere.
+    const auto cold_state = checkpoint_bytes(*cold, p, state_at, spans);
+    const auto warm_state = checkpoint_bytes(warm, p, state_at, spans);
+    const bool resumed = res.usage.reused_tokens == at, same = same_tokens(got, want), state = warm_state == cold_state;
+    check(resumed && same && state,
           what + ": " + std::to_string(n) + " tokens resume at " + std::to_string(at) + " and give a fresh prefill's "
               "tokens and state (" + res.reuse + ", " + std::to_string(res.usage.reused_tokens) + " reused, " + tag +
               ")");
+    if (!(resumed && same && state)) {
+      // Which part: the resume point, the tokens, or the snapshot (its size alone says whether a part is missing).
+      size_t first = 0;
+      while (first < std::min(warm_state.size(), cold_state.size()) && warm_state[first] == cold_state[first]) ++first;
+      std::fprintf(stderr,
+                   "     which: resume %s, tokens %s, state %s (snapshot %zu bytes warm, %zu fresh, first differing "
+                   "byte %zu)\n",
+                   resumed ? "same" : "differs", same ? "same" : "differ", state ? "same" : "differs",
+                   warm_state.size(), cold_state.size(), state ? size_t(0) : first);
+    }
     return res;
   };
 
+  {
+    // A session's snapshot is its state's alone: the bytes it saves right after its own request, again after another
+    // session's request on the same engine (whatever plan and residency that one left live: a paged strata copy is
+    // bound only while the live plan keeps it), and the other session's for the same request, are the same.
+    auto a = session(), b = session();
+    const auto p = first(300);
+    ask(*a, p, out, {299}, 299);
+    const auto right_after = checkpoint_bytes(*a, p, 299);
+    ask(*b, p, out, {299}, 299);
+    const auto after_other = checkpoint_bytes(*a, p, 299), other = checkpoint_bytes(*b, p, 299);
+    check(right_after == after_other && other == right_after,
+          "a snapshot's bytes are its session's state: saved after its request, after another session's, and that "
+          "session's (" + std::to_string(right_after.size()) + ", " + std::to_string(after_other.size()) + ", " +
+              std::to_string(other.size()) + " bytes, " + tag + ")");
+  }
   const char* const thens[] = {"270 and 86 more", "356 leaving them at 266", "270 continued at 266 and 86 more"};
   for (const int reply : {2, 230})
     for (int then = 0; then < 3; ++then) {
@@ -1456,10 +1485,17 @@ void test_round_tails(Engine& e, Engine* small, const std::string& tag, int out)
     const auto got = ask(*warm, p, out, {420}, -1, nullptr, &res, &passes);
     auto cold = session();
     const auto want = ask(*cold, p, out, {420}, -1);
-    check(res.usage.reused_tokens == 280 && passes == std::vector<int>{280, 403, 420} && same_tokens(got, want) &&
-              checkpoint_bytes(*warm, p, 420) == checkpoint_bytes(*cold, p, 420),
+    const auto cold_state = checkpoint_bytes(*cold, p, 420);  // as longer(): the fresh session's first
+    const auto warm_state = checkpoint_bytes(*warm, p, 420);
+    const bool resumed = res.usage.reused_tokens == 280, cut = passes == std::vector<int>{280, 403, 420},
+               same = same_tokens(got, want), state = warm_state == cold_state;
+    check(resumed && cut && same && state,
           "a restart at 280 for 420 tokens ends in a pass longer than a round's rows, as a fresh prefill does, and gives "
           "its tokens and state (" + res.reuse + ", " + tag + ")");
+    if (!(resumed && cut && same && state))
+      std::fprintf(stderr, "     which: resume %s, passes %s, tokens %s, state %s (snapshot %zu bytes warm, %zu fresh)\n",
+                   resumed ? "same" : "differs", cut ? "same" : "differ", same ? "same" : "differ",
+                   state ? "same" : "differs", warm_state.size(), cold_state.size());
   }
   {
     SnapshotStore stored(64ull << 20, 64ull << 10);
