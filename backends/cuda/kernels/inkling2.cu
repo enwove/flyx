@@ -4381,6 +4381,40 @@ constexpr size_t rel_flash_far_smem(bool fp8) {
   return queries > tiles ? queries : tiles;
 }
 
+// A piece of an FP8 key tile as the far kernels move it through registers: 16 dimensions of K and of V at one
+// position of a KV head (head dim 128), with the position's scales.
+struct RelFarPiece {
+  uint4 k, v;
+  float ks, vs;
+};
+// The piece's values times their scales, as the other kernels convert them (e4m3x4_to_float, a product rounded to
+// binary16), into row r of tile set buf's K and V tiles, dimensions col .. col + 15.
+template <class Tiles>
+__device__ __forceinline__ void rel_far_store(const RelFarPiece& c, Tiles Ks, Tiles Vs, int buf, int r, int col) {
+  const float ksc = c.ks, vsc = c.vs;
+  float kf[8], vf[8];
+  e4m3x4_to_float(c.k.x, kf);
+  e4m3x4_to_float(c.k.y, kf + 4);
+  e4m3x4_to_float(c.v.x, vf);
+  e4m3x4_to_float(c.v.y, vf + 4);
+  *reinterpret_cast<uint4*>(&Ks[buf][r][col]) =
+      make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                 pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+  *reinterpret_cast<uint4*>(&Vs[buf][r][col]) =
+      make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                 pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+  e4m3x4_to_float(c.k.z, kf);
+  e4m3x4_to_float(c.k.w, kf + 4);
+  e4m3x4_to_float(c.v.z, vf);
+  e4m3x4_to_float(c.v.w, vf + 4);
+  *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) =
+      make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                 pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+  *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) =
+      make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                 pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+}
+
 // The far key tiles of a prompt pass (option attn_far_tiles; head dim 128, three query heads a KV head, no sliding
 // window, a cache of a slot a position): for each group of 16 rows the key tiles rel_far_keys names, which take no
 // bias and no mask.  The tiles, their order and every operation on a row are k_rel_flash_prefill's on such a tile
@@ -4510,11 +4544,7 @@ __global__ void __launch_bounds__(kRelFarThreads)
 
   if constexpr (FP8) {
     // A tile's bytes: 256 pieces of 16 dims of K and of V, a piece a thread.
-    struct Fp8Piece {
-      uint4 k, v;
-      float ks, vs;
-    };
-    auto fetch = [&](int ti, Fp8Piece& c) {
+    auto fetch = [&](int ti, RelFarPiece& c) {
       if (tid >= KT * (HD / 16)) return;
       const int pos = ti * KT + (tid >> 3);
       const size_t at = (size_t(pos) * nkv + kvh) * HD + ((tid & 7) << 4);
@@ -4523,33 +4553,12 @@ __global__ void __launch_bounds__(kRelFarThreads)
       c.ks = kv.kscales(pos)[size_t(pos) * nkv + kvh];
       c.vs = kv.vscales(pos)[size_t(pos) * nkv + kvh];
     };
-    auto unpack = [&](int ti, const Fp8Piece& c) {
+    auto unpack = [&](int ti, const RelFarPiece& c) {
       if (tid >= KT * (HD / 16)) return;
       const int buf = tile_set(ti), r = tid >> 3, col = (tid & 7) << 4;
-      const float ksc = c.ks, vsc = c.vs;
-      float kf[8], vf[8];
-      e4m3x4_to_float(c.k.x, kf);
-      e4m3x4_to_float(c.k.y, kf + 4);
-      e4m3x4_to_float(c.v.x, vf);
-      e4m3x4_to_float(c.v.y, vf + 4);
-      *reinterpret_cast<uint4*>(&Ks[buf][r][col]) =
-          make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
-                     pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
-      *reinterpret_cast<uint4*>(&Vs[buf][r][col]) =
-          make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
-                     pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
-      e4m3x4_to_float(c.k.z, kf);
-      e4m3x4_to_float(c.k.w, kf + 4);
-      e4m3x4_to_float(c.v.z, vf);
-      e4m3x4_to_float(c.v.w, vf + 4);
-      *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) =
-          make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
-                     pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
-      *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) =
-          make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
-                     pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+      rel_far_store(c, Ks, Vs, buf, r, col);
     };
-    Fp8Piece next;
+    RelFarPiece next;
     fetch(0, next);
     unpack(0, next);
     for (int ti = 0; ti < n; ++ti) {
@@ -5743,11 +5752,7 @@ __device__ __forceinline__ void rel_round_far_block(unsigned char* sm_raw, const
   // without a head (PER pieces a thread at most).
   constexpr int PIECES = KT * (HD / 16), MOVERS = TH > 96 ? TH - 96 : 1;
   constexpr int PER = FP8 ? (PIECES + MOVERS - 1) / MOVERS : 1;
-  struct Piece {
-    uint4 k, v;
-    float ks, vs;
-  };
-  [[maybe_unused]] Piece next[PER];
+  [[maybe_unused]] RelFarPiece next[PER];
   [[maybe_unused]] auto fetch = [&](int i) {
     const int ti = split + i * F;
 #pragma unroll
@@ -5769,28 +5774,7 @@ __device__ __forceinline__ void rel_round_far_block(unsigned char* sm_raw, const
       const int x = tid - 96 + u * MOVERS;
       if (x >= PIECES) break;
       const int r = x >> 3, col = (x & 7) << 4;
-      const float ksc = next[u].ks, vsc = next[u].vs;
-      float kf[8], vf[8];
-      e4m3x4_to_float(next[u].k.x, kf);
-      e4m3x4_to_float(next[u].k.y, kf + 4);
-      e4m3x4_to_float(next[u].v.x, vf);
-      e4m3x4_to_float(next[u].v.y, vf + 4);
-      *reinterpret_cast<uint4*>(&Ks[buf][r][col]) =
-          make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
-                     pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
-      *reinterpret_cast<uint4*>(&Vs[buf][r][col]) =
-          make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
-                     pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
-      e4m3x4_to_float(next[u].k.z, kf);
-      e4m3x4_to_float(next[u].k.w, kf + 4);
-      e4m3x4_to_float(next[u].v.z, vf);
-      e4m3x4_to_float(next[u].v.w, vf + 4);
-      *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) =
-          make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
-                     pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
-      *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) =
-          make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
-                     pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+      rel_far_store(next[u], Ks, Vs, buf, r, col);
     }
   };
   // A binary16 tile: 512 pieces of 8 values of K and of V, straight into its set.
