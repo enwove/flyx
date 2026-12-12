@@ -128,6 +128,25 @@ int main(int argc, char** argv) {
             "split: rows 0, negative enclosing, a kind past the enum and NULL arguments refused");
       api->close(split_m);
     }
+    // hc_quant=1 floors the projections it made Q8_0, not the option: the tiny model has no hyper-connections, so
+    // the load converts nothing and no step kind names a floor at any width, the 8-bit prefill parts' (past 16
+    // rows) included (tests/e2e/qwen4exp_test.cpp asks the floor of a model that has them).
+    flyx_open_options hcq_opts{};
+    hcq_opts.max_ctx = 1024;
+    hcq_opts.options = "hc_quant=1";
+    flyx_bmodel* hcq_m = nullptr;
+    check(api->open(&d, &hcq_opts, &hcq_m) == 0 && hcq_m, "an hc_quant=1 model opens");
+    if (hcq_m) {
+      for (const int32_t rows : {16, 24, 8192})
+        for (const int32_t kind : {-1, int32_t(FLYX_RES_STEP_LAYER), int32_t(FLYX_RES_STEP_EMBED),
+                                   int32_t(FLYX_RES_STEP_HEAD), int32_t(FLYX_RES_STEP_DRAFTER_CONTEXT)}) {
+          uint64_t floor_bytes = 12345;
+          check(api->prefill_workspace_minimum(hcq_m, rows, 0, kind, &floor_bytes) == 0 && floor_bytes == 0,
+                "hc_quant=1 without hyper-connections: no floor for step kind " + std::to_string(kind) + " at " +
+                    std::to_string(rows) + " rows");
+        }
+      api->close(hcq_m);
+    }
   }
   check(m->paged == nullptr, "no resource plan yet: no paged runtime");
 
