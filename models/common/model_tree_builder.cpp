@@ -292,6 +292,47 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   const UnfoldedTree unfolded = unfold_model_tree(tree);
   const auto& visits = unfolded.visits;
   const int V = int(visits.size());
+  // A bound request's K/V geometry sizes every cache below (KvCache): one that cannot is refused before any object is
+  // stated.  Only the count of the target caches declared here is checked against cache_home: which home each one has
+  // is the backend's (and a model's own manifest's), never inferred here from a layer.
+  //
+  // An explicit FLYX_PAGED_KV_OFF geometry (PagedKvMode::off, frozen by its successful dry quote in
+  // core/exec/seq_geometry.h) states no visit K/V, draft or recurrent objects below: the quote already priced them
+  // in the session's own memory, so publishing them under the slots' keys would charge them twice.  Unknown (the
+  // default), owner and live publish exactly as before, whatever the homes say; a caller that wraps this builder and
+  // filters by home itself afterwards (Qwen4) is unaffected, and keeps its own filtering (and its graph drop).
+  const bool paged_off = req.kv_geometry && req.kv_geometry->paged_kv_off();
+  {
+    size_t target_caches = 0;
+    for (const UnfoldedVisit& uv : visits) target_caches += uv.has_kv ? 1 : 0;
+    std::string why = interfaces::kv_geometry_refusal(req, target_caches);
+    if (!why.empty()) {
+      m.refusal = std::move(why);
+      return gen;
+    }
+    if (paged_off) {
+      why = interfaces::paged_kv_off_refusal(*req.kv_geometry);
+      if (!why.empty()) {
+        m.refusal = std::move(why);
+        return gen;
+      }
+      // Indexed sparse attention reads a kv_draft plane, and under OFF there is none to publish: the backend builds
+      // no paged draft object for a session that never takes the slots, and an arena cache carries no independent
+      // copy (a tiered cache's copy lives in the session's own pools, which no manifest object here prices either).
+      // Refuse rather than let the planner proceed as if the indexed read ran; it must not select kv_indexed for an
+      // OFF session.  (Qwen4 refuses kv_indexed itself, before calling here, and never reaches this.)
+      bool indexed_visit = false;
+      for (const UnfoldedVisit& uv : visits)
+        indexed_visit = indexed_visit || (uv.has_kv && uv.kv_spec.is_global() && uv.has_kv_draft);
+      if (!prefill && req.kv_indexed && indexed_visit) {
+        m.refusal =
+            "bound K/V geometry: indexed attention under FLYX_PAGED_KV_OFF has no draft plane to read (no paged "
+            "kv_draft object is built for a session that never takes the slots); the planner must not select "
+            "kv_indexed for an OFF session";
+        return gen;
+      }
+    }
+  }
   m.visits = V;
   const std::vector<int> root_anc = {tree.id};
 
@@ -527,7 +568,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
   }
 
-  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state)
+  // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state).  Under an explicit
+  // OFF geometry none is stated (see above); the model-owned drafter K/V of section 2 and every other object stand.
   std::vector<int> kv_obj(size_t(V), -1), kv_obj_v(size_t(V), -1), kv_draft_obj(size_t(V), -1), sc_obj(size_t(V), -1);
   std::vector<KvCache> kv_draft_specs(static_cast<size_t>(V));
   for (int v = 0; v < V; ++v) {
@@ -541,7 +583,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     vprov.visit = v;
     vprov.pass = uv.pass;
 
-    if (uv.has_kv) {
+    if (uv.has_kv && !paged_off) {
       // K and V are separate objects (part 0/1), each [data plane slots][scale plane slots]: the backend's
       // KvRef holds one pointer per plane, so the walk's ranges and the kernels' slot indexing name the same bytes.
       const bool fp8 = uv.kv_spec.uses_fp8(req);
@@ -565,10 +607,12 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     }
     if (req.kv_draft && uv.has_kv_draft) {
       kv_draft_specs[size_t(v)] = uv.kv_draft_spec;
-      kv_draft_obj[size_t(v)] = add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
-                                        uv.kv_draft_spec.capacity_bytes(req), 1, true, 0, vprov);
+      if (!paged_off) {
+        kv_draft_obj[size_t(v)] = add_obj("2-bit draft" + at, ObjectKind::kv_draft, {OwnerKind::visit, v},
+                                          uv.kv_draft_spec.capacity_bytes(req), 1, true, 0, vprov);
+      }
     }
-    if (uv.has_recurrent) {
+    if (uv.has_recurrent && !paged_off) {
       const uint64_t sc_bytes = uv.recurrent_spec.capacity_bytes(req);
       sc_obj[size_t(v)] = add_obj(recurrent_label + at, ObjectKind::recurrent_state, {OwnerKind::visit, v}, sc_bytes, 1,
                                   true, 0, vprov);
@@ -770,6 +814,11 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       ctx.is_last_slice = (s + 1 == S);
       return ctx;
     };
+    // Every step states the position and phase of the context its spans were cut from (pricing reads them back).
+    auto stamp_position = [](ResourceStep& st, const StepContext& ctx) {
+      st.pos_begin = ctx.pos_begin;
+      st.phase = ctx.phase;
+    };
     auto add_hv_use = [&](ResourceStep& st, int obj, const HiddenVector& hv, const StepContext& ctx, Access acc) {
       const auto spans = hv.valid_spans(req, ctx, acc != Access::read);
       for (const ValidSpan& sp : spans) {
@@ -789,7 +838,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           !prefill && req.kv_indexed && uv.has_kv && uv.kv_spec.is_global() && kv_draft_obj[size_t(v)] >= 0;
       const double sparse_ratio =
           visit_indexed ? kv_draft_specs[size_t(v)].sparse_read_ratio(std::max<int64_t>(ctx.pos_end, 1)) : 1.0;
-      if (uv.has_kv) {
+      if (uv.has_kv && kv_obj[size_t(v)] >= 0) {
         const uint64_t rb = uv.kv_spec.row_bytes(req);
         const bool fp8 = uv.kv_spec.uses_fp8(req);
         const uint64_t prow =
@@ -855,6 +904,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.uses.push_back({drafter_kv[ki], 0, d_bytes, Access::read_write, d_wb, 0, 0, d_bytes - d_wb});
       }
       const StepContext ctx0 = make_step_ctx(0, -1, 0);
+      stamp_position(st, ctx0);
       for (int t : co.taps) add_hv_use(st, t, hv_hidden, ctx0, Access::read);
       const uint64_t proj = std::max<uint64_t>(u(dnh + 2 * dnkv) * u(dhd), 2 * u(dinter));
       const uint64_t ws_b = u(B) * (2 * u(dh) + proj + std::max<uint64_t>(u(dnh) * u(dhd), u(dinter)) +
@@ -877,6 +927,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.chunk = c;
         st.slice = s;
         st.rows = ctx.rows;
+        stamp_position(st, ctx);
         StepUse emb_use{embed_w, 0, embed_weight_meta.bytes, Access::read, 0,
                         embed_weight_meta.read_in_place_bytes(ctx), 0, 0};
         add_use_or_cpu(st, split, emb_use, true);
@@ -904,6 +955,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.chunk = c;
       st.slice = s;
       st.rows = ctx.rows;
+      stamp_position(st, ctx);
 
       const int d_obj = dense_combined_obj[p];
       add_use_or_cpu(st, split, {d_obj, 0, m.objects[size_t(d_obj)].bytes, Access::read, 0, 0, 0, 0}, true);
@@ -958,6 +1010,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.chunk = c;
       st.slice = s;
       st.rows = ctx.rows;
+      stamp_position(st, ctx);
 
       const int d_obj = split_dense ? attn_dense_obj[p] : dense_combined_obj[p];
       add_use_or_cpu(st, split, {d_obj, 0, m.objects[size_t(d_obj)].bytes, Access::read, 0, 0, 0, 0}, true);
@@ -999,6 +1052,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       st.chunk = c;
       st.slice = s;
       st.rows = ctx.rows;
+      stamp_position(st, ctx);
 
       if (split_dense) {
         if (ffn_dense_obj[p] >= 0) {
@@ -1073,6 +1127,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.chunk = c;
         st.slice = s;
         st.rows = ctx.rows;
+        stamp_position(st, ctx);
         for (int h : edges.head_extra_reads) add_hv_use(st, co.hidden[size_t(h)], hv_hidden, ctx, Access::read);
         add_hv_use(st, co.hidden[size_t(V)], hv_hidden, ctx, Access::read);
         if (edges.has_pending_post_conv && V > 0 && co.pending[size_t(V) - 1] >= 0) {
@@ -1112,6 +1167,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
         st.chunk = c;
         st.slice = s;
         st.rows = ctx.rows;
+        stamp_position(st, ctx);
         add_use_or_cpu(st, split, {drafter_w, 0, m.objects[size_t(drafter_w)].bytes, Access::read, 0, 0, 0, 0}, true);
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {
           const uint64_t d_row = drafter_kv_specs[ki].row_bytes(req);

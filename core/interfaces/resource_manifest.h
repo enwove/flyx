@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,6 +138,7 @@ struct StepUse {
 };
 
 enum class StepKind { layer, embed, head, drafter_context, drafter_round };
+enum class ManifestPhase { prefill, decode };
 
 // One op inside a step's workspace, for the per-op detail the audit shows; its items name the buffers the op needs.
 struct WorkspaceItem {
@@ -167,6 +169,14 @@ struct ResourceStep {
     for (const auto& op : workspace_ops) most = op.bytes > most ? op.bytes : most;
     return workspace_carry_bytes + most;
   }
+  // Absolute KV position of the step's first row: the session's tokens before the request plus the rows before this
+  // slice, from the same StepContext the step's KV spans come from, so every visit of one slice carries the same
+  // value.  -1: not stated (a hand-built or synthetic manifest), and pricing keeps its own estimate; 0 is a real start
+  // (a fresh prompt).  On a decode step it is the manifest's own (built at the request's context), and pricing uses
+  // the caller's live context instead.
+  int64_t pos_begin = -1;
+  ManifestPhase phase = ManifestPhase::prefill;  // meaningful only where pos_begin is stated
+  bool stated_prefill() const { return pos_begin >= 0 && phase == ManifestPhase::prefill; }
 };
 
 struct ResourceManifest {
@@ -181,11 +191,61 @@ struct ResourceManifest {
     objects.push_back(std::move(o));
     return objects.back().id;
   }
+  // Non-empty: the model refuses this request (its first reason) and states no objects or steps for it.  Empty with no
+  // objects: the model declares no manifest.  Nothing is priced, walked or published from a refused manifest.
+  std::string refusal;
 };
 
 // The plan's variables a manifest's sizes depend on.
 enum class ManifestOrder { pass_by_pass, layer_by_layer };
-enum class ManifestPhase { prefill, decode };
+
+// Where a bound session keeps one of the target's K/V caches: the values of FLYX_KV_HOME_* (ABI 113 seq_kv_geometry's
+// homes, checked in core/interfaces/model_tree.h).  unknown (0, never written there): not stated, which a bound
+// geometry refuses.
+enum class KvHome { unknown, paged, arena, hosted_qsa, tiered };
+
+// What a successful dry quote (ABI 113 seq_kv_geometry) settled about the paged K/V slots for this session
+// (flyx_seq_layout::paged_kv).  unknown (0, never written by a quote): not stated -- a handmade or static geometry,
+// compatible with the legacy publishing behaviour.  off: the quote was FLYX_PAGED_KV_OFF, so the session never
+// takes the slots: its K/V lives in its own memory, already priced by that quote.  Only the off fact is frozen;
+// a live/owner quote publishes exactly as unknown does (its homes already say paged where they bind).  The fact is
+// never inferred from the homes (all arena) or from flyx_seq_size::paged == 0, which other quotes also produce.
+enum class PagedKvMode : uint8_t { unknown, off };
+
+// The K/V geometry the backend gave one bound session (ABI 113 flyx_seq_size::{kv_cap, rows_cap, wide_rows} and
+// seq_kv_geometry's homes), read from the session's build rather than recomputed from a request, so that every
+// manifest of the session (any phase, pass, sub-batch or round width) sizes its caches alike.
+struct SessionKvGeometry {
+  // Positions a full (linear) K/V cache of the session holds: the context and the rows a round writes past it (CUDA
+  // flyx_seq::cap).  It also sizes the packed 2-bit Strata copy (op_sizing::kv_draft_layout(kv_cap)).
+  int64_t kv_cap = 0;
+  // The most rows a prompt pass writes into the session's rings (CUDA flyx_seq::rows_cap; layer by layer, a
+  // sub-pass's); INT32_MAX where nothing bounds a pass (no window cache is then a ring).
+  int rows_cap = 0;
+  // Rows of the session's widest round (CUDA flyx_bmodel::wide_rows).
+  int wide_rows = 0;
+  // One entry per K/V cache the target reads, in the ABI 90 per-cache order (flyx_seq_layout's per-cache arrays).  An
+  // index is a cache, never a physical layer or a visit.
+  std::vector<KvHome> cache_home;
+  // The slots mode the successful FLYX_PAGED_KV_OFF dry quote settled (see PagedKvMode); unknown keeps the legacy
+  // behaviour (visit objects published).  Part of the geometry's identity (core/plan/kv_geometry_key.h).
+  PagedKvMode paged_kv_mode = PagedKvMode::unknown;
+  bool paged_kv_off() const { return paged_kv_mode == PagedKvMode::off; }
+};
+
+// Why a geometry stating FLYX_PAGED_KV_OFF cannot be honoured: "" when it can.  An OFF session's caches live in its
+// own memory (arena, hosted QSA cells or tiers), never in the slots, so a paged home contradicts the quote.
+inline std::string paged_kv_off_refusal(const SessionKvGeometry& g) {
+  if (!g.paged_kv_off()) return "";
+  for (size_t i = 0; i < g.cache_home.size(); ++i) {
+    if (g.cache_home[i] == KvHome::paged) {
+      return "bound K/V geometry: cache " + std::to_string(i) +
+             " is paged, contradicting the FLYX_PAGED_KV_OFF quote that settled this session (it never takes the "
+             "slots)";
+    }
+  }
+  return "";
+}
 
 struct ManifestRequest {
   ManifestPhase phase = ManifestPhase::prefill;
@@ -207,6 +267,14 @@ struct ManifestRequest {
   int gather_rows = 0;         // rows of the expert gather buffer (decode): rows x top_k experts of the largest layer
   int ring_slots = 0;          // layer streaming ring: slots ...
   uint64_t ring_slot_bytes = 0;  // ... of this many bytes
+  // The bound session's K/V geometry (BoundModelTree::make_request passes its binding's).  Null: an unbound static
+  // tree or a synthetic request; caches are sized from `context` and `round_rows` as before (KvCache::context_cap).
+  // Set: every K/V cache, its 2-bit draft and its ring are sized from it alone, and a generator refuses a geometry
+  // with no kv_cap, rows_cap or wide_rows, a cache_home short of the caches it declares or naming one unknown, or one
+  // too small for the request (kv_geometry_refusal in core/interfaces/model_tree.h).  A geometry whose quote was
+  // FLYX_PAGED_KV_OFF (paged_kv_mode) states no visit K/V, draft or recurrent objects at all: the quote priced them
+  // in the session's own memory already.
+  std::shared_ptr<const SessionKvGeometry> kv_geometry;
 };
 
 }  // namespace flyx::interfaces

@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <thread>
 
+#include "core/exec/fused_batch_launch.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
 
@@ -1043,25 +1044,32 @@ bool Scheduler::launch_rounds() {
     // session's prefill cannot switch the active resource plan to phase 0 mid-submission.
     std::string dec_err;
     bool dec_ok = true;
-    bool ok = false;
+    // The decode home published for the batch (and kept for its one-round fallback) is the paged K/V owner's where the
+    // batch carries the owner's round: an OFF session's home states none of the slots' caches (fused_batch_launch.h).
     {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
-      Generation* g0 = n > 0 ? batch_ready_[b.items[0].session] : nullptr;
-      dec_ok = g0 ? g0->ensure_decode_resource_plan(&dec_err) : engine_->ensure_decode_resource_plan(&dec_err);
-      if (dec_ok) {
-        ok = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
-                               static_cast<int32_t>(n)) == 0;
-        if (ok && new_planner && b.picked_plan.has_value()) {
-          engine_->step4_record_captured_graph(*b.picked_plan);
-        }
-        for (size_t i = 0; i < n; ++i) {
-          Generation* g = batch_ready_[b.items[i].session];
-          if (ok || (n > 1 && api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0))
-            g->launched(batch_nr_[i]);
-          else
-            g->launch_failed(api->last_error());
-        }
-      }
+      const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
+      const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
+          n,
+          [&](size_t i) {
+            const Session* s = gen_at(i)->session();
+            return s && s->paged_owner();
+          },
+          [&](size_t i, std::string* err) {
+            Generation* g = i < n ? gen_at(i) : nullptr;
+            return g ? g->ensure_decode_resource_plan(err) : engine_->ensure_decode_resource_plan(err);
+          },
+          [&] {
+            const bool all = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
+                                               static_cast<int32_t>(n)) == 0;
+            if (all && new_planner && b.picked_plan.has_value()) engine_->step4_record_captured_graph(*b.picked_plan);
+            return all;
+          },
+          [&](size_t i) { return api->launch_batch(&batch_plans_[i], &batch_seqs_[i], &batch_gens_[i], 1) == 0; },
+          [&](size_t i) { gen_at(i)->launched(batch_nr_[i]); },
+          [&](size_t i) { gen_at(i)->launch_failed(api->last_error()); });
+      dec_ok = fl.published;
+      dec_err = fl.publish_error;
     }
     if (!dec_ok) {
       const std::string detail = dec_err.empty() ? "decode resource plan is not active before batch launch" : dec_err;

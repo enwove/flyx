@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <future>
@@ -24,10 +25,99 @@ int failures_left = 0;
 std::function<void()> observe_allocation;
 uint64_t host_per_position = 1;
 
+// The allocate mock below (first-call latch, counting, observe_allocation and failures_left) applies only inside
+// the formal-request period a scenario arms with AllocationMockScope. Engine load allocates through the same entry
+// point -- calibration and warm-up scratch sequences are seq_new_in with FLYX_PAGED_KV_OFF
+// (core/speculation/calibrate.cpp) -- and the mock is necessarily installed before load, so unarmed calls pass
+// straight through: never counted, latched, observed or failed. Arming is by period, never by paged_kv mode, or a
+// formal OFF request would slip the counting and failure injection it is meant to exercise.
+std::atomic<bool> allocation_mock_armed{false};
+std::atomic<bool> allocation_latch_timed_out{false};
+constexpr std::chrono::seconds kAllocationLatchTimeout{30};
+
+struct AllocationMockScope {
+  AllocationMockScope() : previous_(allocation_mock_armed.exchange(true)) {}
+  ~AllocationMockScope() { disarm(); }
+  AllocationMockScope(const AllocationMockScope&) = delete;
+  AllocationMockScope& operator=(const AllocationMockScope&) = delete;
+  void disarm() {
+    if (active_) {
+      allocation_mock_armed = previous_;
+      active_ = false;
+    }
+  }
+  bool previous_ = false;
+  bool active_ = true;
+};
+
+// The paged-owner scenario at the end of main: bills by build mode (OWNER small, OFF at a host bill no budget
+// leases), an OWNER build refused busy once an owner exists, and the owner's freeing remembered.
+bool paged_test_mode = false;    // mode bills apply (off: the plain bills above)
+bool paged_owner_huge = false;   // OWNER's bill huge too, OFF asking no less (a plain kBudget)
+bool paged_owner_made = false;
+constexpr uint64_t kHugeHost = uint64_t(1) << 60;
+
+int paged_bill(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out) {
+  if (cpu->seq_size(bm, layout, out) != 0) return -1;
+  const int32_t mode = layout ? layout->paged_kv : FLYX_PAGED_KV_LIVE;
+  out->device = 8;
+  out->unpaged_device = 8;
+  out->host = uint64_t(layout ? layout->max_ctx : 0) * host_per_position;
+  out->host_mapped = out->host;
+  out->paged = mode == FLYX_PAGED_KV_OWNER ? 1 : 0;
+  if (paged_test_mode && mode != FLYX_PAGED_KV_LIVE && (paged_owner_huge || mode == FLYX_PAGED_KV_OFF))
+    out->host = out->host_mapped = kHugeHost;
+  return 0;
+}
+
+int paged_geometry(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes, int32_t n) {
+  if (!bm || !layout || !out || n < 0 || (n > 0 && !homes)) return -1;
+  if (paged_bill(bm, layout, out) != 0) return -1;
+  for (int32_t i = 0; i < std::min(n, out->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_ARENA;
+  return 0;
+}
+
+int paged_allocate(flyx_bmodel* model, const flyx_seq_layout* layout, flyx_seq** seq) {
+  // Like allocate below: load-time scratch sequences (OFF, through this delegate while the paged engine loads) must
+  // not touch the formal owner's state; only an armed formal request is busy-refused, or becomes the owner.
+  const bool formal = allocation_mock_armed.load();
+  if (formal && paged_test_mode && layout && layout->paged_kv == FLYX_PAGED_KV_OWNER && paged_owner_made)
+    return FLYX_ERR_BUSY;
+  const int rc = cpu->seq_new_in(model, layout, seq);
+  if (formal && rc == 0 && layout && layout->paged_kv == FLYX_PAGED_KV_OWNER) paged_owner_made = true;
+  return rc;
+}
+
+void paged_free(flyx_seq* seq) {
+  cpu->seq_free(seq);
+  paged_owner_made = false;
+}
+
+// The geometry entry of the same adapter bill: a unified manifest load quotes a session through seq_kv_geometry,
+// not seq_size, so the adapter's host bill must ride on both or the geometry route (the CPU backend's own, host 0)
+// silently replaces it and no host budget is ever refused. Fill from the CPU backend's geometry, then re-bill.
+int host_geometry(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes, int32_t n) {
+  if (!bm || !layout || !out || n < 0 || (n > 0 && !homes)) return -1;
+  if (cpu->seq_kv_geometry(bm, layout, out, homes, n) != 0) return -1;
+  const int32_t dev = std::min(layout->device_positions, layout->max_ctx);
+  out->device = 8;
+  out->device_positions = dev;
+  out->host = uint64_t(layout->max_ctx - dev) * host_per_position;
+  out->host_mapped = out->host;
+  out->paged = 0;
+  return 0;
+}
+
 int allocate(flyx_bmodel* model, const flyx_seq_layout* layout, flyx_seq** seq) {
+  if (!allocation_mock_armed.load()) return cpu->seq_new_in(model, layout, seq);  // load/warm-up: pass through
   if (++allocations == 1) {
     entered.set_value();
-    resume.get_future().wait();
+    if (resume.get_future().wait_for(kAllocationLatchTimeout) != std::future_status::ready) {
+      allocation_latch_timed_out = true;
+      std::fprintf(stderr, "FAIL allocator latch: not released within %lld s; returning FLYX_ERR_OOM\n",
+                   static_cast<long long>(kAllocationLatchTimeout.count()));
+      return FLYX_ERR_OOM;
+    }
   }
   if (observe_allocation) observe_allocation();
   auto requested = *layout;
@@ -62,6 +152,7 @@ int main(int argc, char** argv) {
     *size = {8, host, dev, 0, 0, host};
     return 0;
   };
+  delegated.seq_kv_geometry = host_geometry;
   delegated.seq_new_in = allocate;
   flyx_test_delegate(&delegated);
   options.backend = "test-host-kv";
@@ -81,22 +172,25 @@ int main(int argc, char** argv) {
     Session first(&engine), second(&engine);
     std::string first_error, second_error;
     bool first_ok = false;
+    AllocationMockScope allocation_mock;  // armed before the worker starts: its first allocation is the formal one
     std::thread worker([&] { first_ok = first.init(&first_error); });
     const bool pending = entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-    check(pending, "first session reached the allocator");
+    check(pending, "first session reached the allocator within 5 s");
     if (pending) {
       check(engine.sessions_that_fit() == 0, "the pending allocation holds the only host slot");
       check(!second.init(&second_error) && second_error.find("--kv-ram") != std::string::npos && allocations == 1,
             "another caller is refused before entering the allocator");
     }
     resume.set_value();
-    worker.join();
+    worker.join();  // bounded even if never released: the latch wait above times out and fails the init
+    check(!allocation_latch_timed_out.load(), "the allocator latch was released by the test, not by its timeout");
     check(first_ok && engine.sessions_that_fit() == 0, "the session holds its slot through its lifetime");
   }
   check(engine.sessions_that_fit() == 1 && engine.ledger().used() == idle_device_bytes,
         "closing the session gives both budgets back");
   {
     Session retry(&engine);
+    AllocationMockScope allocation_mock;
     failures_left = 1;
     check(!retry.init(&err) && err.find("seq_new:") != std::string::npos && engine.host_in_use() == 0 &&
               engine.sessions_that_fit() == 1 && engine.ledger().used() == idle_device_bytes,
@@ -105,6 +199,7 @@ int main(int argc, char** argv) {
   }
   // The device is unmetered here. Only host byte pressure can cause these evictions.
   PrefixCache cache(&engine, 2);
+  AllocationMockScope cache_allocation_mock;  // formal cache acquisitions below count; no load runs in this span
   auto grant = [&](const plan::SessionPlan& p) {
     PrefixCache::Choice c;
     return cache.acquire(p, {}, {}, &c, &err);
@@ -140,9 +235,11 @@ int main(int argc, char** argv) {
     check(oldest && recent && oldest != recent && reused == oldest && allocations == before,
           "at the slot ceiling a larger compatible idle LRU is reused without reallocating");
   }
+  cache_allocation_mock.disarm();  // the loads and pools below arm their own formal periods
   cache.clear();
   {
     PrefixCache pool(&engine, 4);
+    AllocationMockScope allocation_mock;
     PrefixCache::Choice preferred, other, latest;
     const auto tiny = engine.plan_for_capacity(8);
     pool.acquire(tiny, {}, {}, &preferred, &err);
@@ -177,6 +274,7 @@ int main(int argc, char** argv) {
     options.kv_ram = 8192;
     Engine tiered;
     if (!tiered.load(argv[1], options, &err)) return 1;
+    AllocationMockScope allocation_mock;  // armed only after load: its calibration allocations were pass-through
     SnapshotStore store(8192, 4096);
     auto snapshot = *cpu;
     snapshot.snapshot_bytes = [](flyx_seq*, int, int, uint64_t* n) { *n = 16; return 0; };
@@ -220,6 +318,7 @@ int main(int argc, char** argv) {
     options.kv_ram = options.max_ctx * host_per_position;
     Engine tiered;
     if (!tiered.load(argv[1], options, &err)) return 1;
+    AllocationMockScope allocation_mock;  // armed only after load, as above
     SnapshotStore store(tiered.host_room(), 4096);
     PrefixCache pool(&tiered, 2, &store);
     PrefixCache::Choice choice;
@@ -242,6 +341,148 @@ int main(int argc, char** argv) {
     check(next && pool.size() == 1 && generate(*next, request, {}, &result, &err) == 0 &&
               result.usage.reused_tokens == 320 && result.reuse.find("host memory") != std::string::npos,
           "a compatible snapshot carries the original prompt into the larger sequence");
+  }
+  {
+    // On the unified path with a resident paged owner, a second session builds OFF at a bill the budget cannot
+    // lease (kOffBudget, at OFF's bill): a qualified idle session serves it by reuse where the old code waited
+    // on the requested bill; with none qualified the request waits at the OFF bill with the idle session intact;
+    // an OWNER bill refused with no smaller OFF bill stays a plain kBudget (wait at the requested bill).
+    host_per_position = 1;
+    auto paged = *cpu;
+    paged.seq_size = paged_bill;
+    paged.seq_kv_geometry = paged_geometry;
+    paged.seq_new_in = paged_allocate;
+    paged.seq_free = paged_free;
+    flyx_test_delegate(&paged);
+    EngineOptions opt;
+    opt.backend = "test-host-kv";
+    opt.max_ctx = 64;
+    opt.speculative = false;
+    opt.plan_shadow = false;
+    Engine paged_engine;
+    if (!paged_engine.load(argv[1], opt, &err)) return 1;
+    AllocationMockScope allocation_mock;  // armed only after load: load scratch (OFF) must not become the owner
+    check(paged_engine.unified_loop_available(), "the paged-owner scenario runs on the unified path");
+    PrefixCache pool(&paged_engine, 2);
+    const auto plan8 = paged_engine.plan_for_capacity(8);
+    PrefixCache::Choice owner_choice;
+    auto* owner = pool.acquire(plan8, {}, {}, &owner_choice, &err);
+    check(owner && paged_owner_made && pool.size() == 1, "the first session builds as the paged owner");
+    check(owner && !owner->kv_geometry(),
+          "the paged mock's load is no unified manifest load (no exact load): its session keeps the static sizing, "
+          "no bound K/V geometry");
+    paged_test_mode = true;
+    PrefixCache::Choice reuse_choice;
+    auto* reused = pool.acquire(plan8, {}, {}, &reuse_choice, &err);
+    check(reused == owner && !reuse_choice.pressure && pool.size() == 1,
+          "OFF over the budget reuses the qualified idle owner instead of waiting");
+    PrefixCache::Choice waiting;
+    const auto plan16 = paged_engine.plan_for_capacity(16);
+    auto* none = pool.acquire(plan16, {}, {}, &waiting, &err);
+    check(!none && waiting.pressure && waiting.need_host == kHugeHost && pool.size() == 1 &&
+              pool.slots().front().id == owner_choice.id,
+          "with no qualified idle session it waits at the OFF bill, the idle owner intact");
+    paged_owner_huge = true;
+    PrefixCache::Choice plain;
+    auto* refused = pool.acquire(plan8, {}, {}, &plain, &err);
+    check(!refused && plain.pressure && plain.need_host == plan8.size.host && pool.size() == 1 &&
+              pool.slots().front().id == owner_choice.id,
+          "an OWNER bill refused with no smaller OFF bill waits at the requested bill (plain kBudget)");
+    paged_owner_huge = false;
+    paged_test_mode = false;
+    pool.clear();
+    flyx_test_delegate(&delegated);
+  }
+  {
+    // A relayout to a placement the host budget cannot lease, on the adapter whose seq_size bills host bytes
+    // by device_positions: the session starts on the GPU (host bill 0) and the target is all host (8192 at
+    // 128/position, over this engine's 64, loaded when the bill was 1/position). A forged zero bill and a
+    // stale sizing epoch must not bypass the re-quote: the target is refused for host room, the old layout,
+    // its state at the old position and its leases are restored, and generation goes on with the tokens and
+    // logits of a session never moved. (cpu_ref's own bills are 0, so the golden test's refused relayout
+    // cannot carry the budget refusal.)
+    AllocationMockScope allocation_mock;  // formal init/generate/relayout below: the relayout attempt must count
+    host_per_position = 128;
+    flyx_seq_layout gpu_layout = engine.kv_layout();
+    gpu_layout.device_positions = gpu_layout.max_ctx;
+    gpu_layout.copy_host = 0;
+    plan::SessionPlan gpu_plan;
+    check(engine.session_plan(gpu_layout, &gpu_plan, &err) && gpu_plan.size.host == 0,
+          "relayout refused for host room: the starting GPU placement itself fits");
+    plan::SessionPlan host_plan = gpu_plan;
+    host_plan.layout.device_positions = 0;
+    host_plan.size = {};
+    host_plan.sizing_epoch += 1;
+    auto run = [&](bool refuse_it, std::vector<float>* logits, bool* refused_ok) {
+      Session s(&engine);
+      *refused_ok = true;
+      if (!s.init(gpu_plan, &err)) return *refused_ok = false, std::vector<int32_t>{-1};
+      std::vector<int32_t> out;
+      const std::vector<int32_t> prompt{1, 2, 3};
+      auto gen = [&](const std::vector<int32_t>& q, int want, GenerateResult* result) {
+        GenerateRequest request;
+        request.prompt = q;
+        request.max_new_tokens = want;
+        request.ignore_eos = true;
+        std::vector<int32_t> got;
+        const int rc = generate(s, request,
+                                [&](std::string_view, const int32_t* t, int nt) {
+                                  got.insert(got.end(), t, t + nt);
+                                  return true;
+                                },
+                                result, &err);
+        out.insert(out.end(), got.begin(), got.end());
+        return rc == 0;
+      };
+      GenerateResult first;
+      if (!gen(prompt, 4, &first)) return *refused_ok = false, std::vector<int32_t>{-1};
+      std::vector<int32_t> next = prompt;
+      next.insert(next.end(), out.begin(), out.end());
+      next.insert(next.end(), prompt.begin(), prompt.end());
+      int kept_at = 0;
+      if (refuse_it) {
+        const int from = s.state_pos();
+        const uint64_t leased_host = engine.host_in_use();
+        const uint64_t leased_device = engine.ledger().used();
+        const int allocations_before = allocations;
+        Session::Relayout r;
+        const bool ok = s.relayout(host_plan, next, &r, &err);
+        kept_at = r.at;
+        *refused_ok = !ok && !r.moved && s.seq() && from > 0 && !s.tokens().empty() && r.at == r.from &&
+                      r.from == from && err.rfind("relayout: ", 0) == 0 &&
+                      err.find("--kv-ram") != std::string::npos &&
+                      err.find("(kept the old layout)") != std::string::npos &&
+                      err.find("snapshot_load") == std::string::npos &&
+                      s.plan().layout.device_positions == gpu_plan.layout.device_positions &&
+                      s.plan().layout.copy_host == gpu_plan.layout.copy_host &&
+                      s.plan().size.host == gpu_plan.size.host && engine.host_in_use() == leased_host &&
+                      engine.ledger().used() == leased_device && allocations == allocations_before + 1;
+        if (!*refused_ok)
+          std::fprintf(stderr, "relayout host-room outcome: ok=%d moved=%d from=%d at=%d state=%d err=%s\n",
+                       int(ok), int(r.moved), r.from, r.at, from, err.c_str());
+      }
+      GenerateResult second;
+      if (!gen(next, 4, &second)) return *refused_ok = false, std::vector<int32_t>{-1};
+      if (refuse_it && second.usage.reused_tokens < kept_at) *refused_ok = false;
+      logits->assign(size_t(engine.model().desc().vocab), 0.f);
+      if (engine.api()->logits(s.seq(), 0, logits->data()) != 0) logits->clear();
+      return out;
+    };
+    std::vector<float> still, moved;
+    bool refused_ok = false;
+    const auto want = run(false, &still, &refused_ok);
+    const bool control_ok = refused_ok && want.size() == 8 && !still.empty();
+    refused_ok = false;
+    const auto got = run(true, &moved, &refused_ok);
+    check(control_ok, "relayout refused for host room: the unmoved control session generated");
+    check(refused_ok,
+          "relayout refused for host room (--kv-ram, the old layout kept): the forged bill did not bypass, "
+          "state, position and leases restored");
+    check(got == want && !moved.empty() && moved == still && engine.host_in_use() == 0 &&
+              engine.ledger().used() == idle_device_bytes,
+          "relayout refused for host room: continued generation reuses the state, gives the unmoved tokens "
+          "and logits, and gives both budgets back");
+    host_per_position = 1;
   }
   return failures != 0;
 }

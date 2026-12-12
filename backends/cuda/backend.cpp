@@ -2344,17 +2344,26 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       CK(cudaEventSynchronize(m->prefill_ev));
     }
     const auto pub_t1 = std::chrono::steady_clock::now();
-    bool preserve_resident_kv = false;
-    {
-      std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-      preserve_resident_kv = (m->paged_kv_owner != nullptr && m->paged_kv_owner->position > 0);
-    }
+    const bool preserve_resident_kv =
+        paged::owner_state_to_keep(m->paged_kv_owner, m->active_seqs_mu, [](const flyx_seq& owner) {
+          for (cudaStream_t st : {owner.st, owner.side.st, owner.expert_side.st, owner.gather_side.st})
+            if (st) CK(cudaStreamSynchronize(st));
+        });
     // Before an executable plan (phase 0/1) pins resident weights into ObjectTable, ensure legacy
     // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs so legacy + paged
     // VRAM are never simultaneously live. Phase 3 reserves VAs only before load probes; phase 2 is the post-probe
     // load publish that triggers migration.
     if (plan->phase != 2u && plan->phase != 3u && m->paged->has_plan()) {
       paged::migrate_paged_weights_if_needed(m);
+    }
+    // A plan handing cold experts to the CPU is checked, and the CPU workers started, before load_plan changes
+    // anything bound; refused here, the bound plan stays as it was (no clearing as in the catch below).
+    if (plan->phase != 3u) {
+      try {
+        paged::prepare_cpu_cold_experts(m, plan);
+      } catch (const std::exception& e) {
+        return fail_exception(e, "set_resource_plan: ");
+      }
     }
     const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
@@ -2533,6 +2542,17 @@ int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
   return 0;
 }
 
+// ABI 112: read-only; the residency lock keeps a publish from changing the bound layers mid-read.
+int cold_layer_caps(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
+  if (!m || !out_n_layers || (capacity > 0 && !out_caps)) return fail("cold_layer_caps: null argument");
+  try {
+    std::shared_lock<std::shared_mutex> residency(m->residency_mu);
+    return paged::read_cold_layer_caps(m, out_caps, capacity, out_n_layers);
+  } catch (const std::exception& e) {
+    return fail_exception(e, "cold_layer_caps: ");
+  }
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cuda",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -2570,6 +2590,9 @@ const flyx_backend_api kApi = {
     legacy_migratable_host_bytes,
     prefill_carried_workspace,
     last_pass_telemetry,
+    cold_layer_caps,
+    seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
+    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, the forced-split carve floor (0 otherwise)
 };
 
 }  // namespace flyx::cuda

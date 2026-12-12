@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <cstdint>
 #include <limits>
 #include <unordered_map>
@@ -144,6 +145,10 @@ class PagedRuntime {
 
   bool has_plan() const { return has_plan_; }
   uint32_t plan_phase() const { return plan_phase_; }
+  // Advances whenever a range kernels may address can lose its backing or change its home (a plan published or cleared,
+  // a resident pin dropped, a move between tiers, direct holds given back): a check of a sequence's planes made at one
+  // value holds while it stays (bind_kv.h paged_round_backed).  Never 0.
+  uint64_t backing_epoch() const { return backing_epoch_.load(std::memory_order_acquire); }
   int plan_pull_ahead() const { return pull_ahead_; }
   // Whole-object ranges (object, 0, logical bytes) pinned as resident at load_plan; the executor never releases them.
   const std::vector<StepPiece>& resident_pieces() const { return resident_holds_; }
@@ -210,6 +215,7 @@ class PagedRuntime {
 
  private:
   void probe_vmm_cost();
+  void note_backing_change() noexcept { backing_epoch_.fetch_add(1, std::memory_order_acq_rel); }
   void ensure_transition_streams();
   void release_transition_resources() noexcept;
   size_t active_host_lent_bytes() const noexcept;
@@ -244,6 +250,8 @@ class PagedRuntime {
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;
   bool has_plan_ = false;
+  // Read by launches under residency_mu shared while seq_free's drain gives direct holds back without it: atomic.
+  std::atomic<uint64_t> backing_epoch_{1};
   bool workspace_in_arena_ = false;
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;

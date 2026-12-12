@@ -180,6 +180,58 @@ void bind_expert_mat(ExpertMat& mat, uint8_t* base, size_t data_off, size_t scal
   if (has_rs && mat.rs) mat.rs = reinterpret_cast<float*>(base + rs_off);
 }
 
+// A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's): gate|up (or
+// a separately stored gate), down, and a separately stored up on planes of its own (else none).  Every binding of a
+// group (publish, a step's rebind, restore) goes through here, so the up moves with its object like gate and down.
+void bind_paged_group_mats(PagedExpertGroup& pg, const ExpertAddressSpace::PagedGroupLayout& lo, uint8_t* base,
+                           int count) {
+  auto bind = [&](ExpertMat& mat, const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off) {
+    mat = tmpl;
+    mat.n_experts = count;
+    if (mat.blk.data) mat.blk.rows = count * mat.N;
+    bind_expert_mat(mat, base, data_off, scales_off, rs_off, lo.has_rs);
+  };
+  bind(pg.gate_up, lo.gu_template, lo.gu_data_off, lo.gu_scales_off, lo.gu_rs_off);
+  bind(pg.down, lo.dn_template, lo.dn_data_off, lo.dn_scales_off, lo.dn_rs_off);
+  if (lo.separate) bind(pg.up, lo.up_template, lo.up_data_off, lo.up_scales_off, lo.up_rs_off);
+  else pg.up = ExpertMat{};
+}
+
+// The layer's whole-layer matrices (every expert, group 0's pointers): the shape and dtype the predicates and the
+// grouped kernels' tables read (ExpertGroupTable resolves each expert's group).  A separately stored up's too, so
+// moe.up never keeps the migrated MappedExpertPair's pages.
+void bind_paged_layer_mats(MoeBlock& moe, int n_experts) {
+  if (moe.paged_groups.empty()) return;
+  const auto& g0 = moe.paged_groups[0];
+  auto whole = [n_experts](ExpertMat& mat, const ExpertMat& group) {
+    mat = group;
+    mat.n_experts = n_experts;
+    if (mat.blk.data) mat.blk.rows = n_experts * mat.N;
+  };
+  whole(moe.gate_up, g0.gate_up);
+  whole(moe.down, g0.down);
+  if (moe.separate_gate_up) whole(moe.up, g0.up);
+}
+
+// A mapped layer stores its gate and up apart (MappedExpertPair::separate).
+bool maps_separate_experts(const flyx_bmodel* m) {
+  if (!m->offload || !m->offload->maps_experts()) return false;
+  for (const auto& blk : m->blocks)
+    if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
+  return false;
+}
+
+// The plan declares expert_group objects of the model's layers.  Separately stored gate/up layers migrate only with
+// them (their groups then carry gate, up and down planes); a plan without them leaves those layers' pages to
+// MappedExpertPair, as every such layer was before groups carried an up of their own.
+bool declares_expert_groups(const ObjectTable& tbl) {
+  for (int tid = 0; tid < int(tbl.size()); ++tid) {
+    const auto& rec = tbl.get(tid);
+    if (rec.active && rec.kind == ObjectClass::expert_group && rec.owner_kind == 1) return true;
+  }
+  return false;
+}
+
 bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }
@@ -472,6 +524,9 @@ struct PagedWeightsState {
   bool owned_hybrid_down = false;
   int owned_hybrid_K = 0;
   int owned_hybrid_N = 0;
+  // prepare_cpu_cold_experts started the workers before load_plan: the next bind registers the host slabs load_plan
+  // left them to read.
+  bool hybrid_planes_pending = false;
   std::mutex tail_mu;
   std::condition_variable tail_cv;
   std::condition_variable tail_done_cv;
@@ -570,62 +625,115 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   });
 }
 
-void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
-  if (st.hybrid_pool || !m || !m->offload || st.expert_layers.empty()) return;
-  st.owner_model = m;
+// What the CPU can run of expert layer `li`'s cold experts, by shape, dtype and activation alone (no worker, scratch
+// or measurement): the one rule the pool's layer slots, cold_layer_caps (ABI 112) and set_resource_plan's check all
+// read.  gate_up: the CPU computes their gate|up; whole: also the activation and down; why: the first condition that
+// failed.  Where the layer can, adds what its scratch needs to *scratch, *max_K and *max_N (each optional).
+struct ColdCpuLayerFit {
+  bool gate_up = false;
+  bool whole = false;
+  const char* why = "";
+};
+int cold_cpu_mat_dtype(const ExpertMat& mat, int rounds) {
+  if (mat.packed()) return mat.blk.q8 ? mat.blk.dtype : 0;
+  if (mat.q && mat.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
+  return 0;
+}
+ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState& st, size_t li,
+                                   HybridScratchShape* scratch = nullptr, int* max_K = nullptr, int* max_N = nullptr) {
+  ColdCpuLayerFit fit;
+  if (!m || !m->offload) {
+    fit.why = "the model offloads nothing";
+    return fit;
+  }
+  if (li >= st.expert_layers.size() || int(li) >= kHybridSlots / 2) {
+    fit.why = "past the CPU workers' layer slots";
+    return fit;
+  }
+  const auto& el = st.expert_layers[li];
+  if (el.moe_blocks.empty() || el.group_experts <= 0) {
+    fit.why = "no paged expert groups";
+    return fit;
+  }
   const int rounds = nvfp4_rounds_of(m->opt.kernels);
-  auto mat_dtype = [&](const ExpertMat& mat) -> int {
-    if (mat.packed()) return mat.blk.q8 ? mat.blk.dtype : 0;
-    if (mat.q && mat.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
-    return 0;
-  };
+  const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
+  const int gu_dt = cold_cpu_mat_dtype(el.layout.gu_template, rounds);
+  const int align = cold_split_block_align(gu_dt);
+  if (!base_act || moe.act.bias) {
+    fit.why = "its activation is neither SwiGLU nor SiTU without a bias";
+    return fit;
+  }
+  if (moe.separate_gate_up) {
+    fit.why = "its gate and up are stored apart";
+    return fit;
+  }
+  if (!cold_split_dot_type(gu_dt) || align <= 0 || (moe.hidden % align) != 0 || moe.hidden > kColdSplitMaxK) {
+    fit.why = "its gate|up dtype or hidden width has no CPU dot";
+    return fit;
+  }
+  fit.gate_up = true;
+  if (max_K) *max_K = std::max(*max_K, moe.hidden);
+  if (max_N) *max_N = std::max(*max_N, el.layout.gu_template.N);
+  if (scratch) {
+    scratch->max_K = std::max(scratch->max_K, moe.hidden);
+    if (cold_split_f32_input(gu_dt)) {
+      scratch->need_f32 = true;
+    } else {
+      scratch->need_q8 = true;
+      if (gu_dt == FLYX_DT_GGML_Q4_K) scratch->need_f32 = true;
+    }
+    if (gu_dt != FLYX_DT_GGML_Q8_0 && gu_dt != FLYX_DT_GGML_NVFP4) {
+      scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
+    }
+  }
+  const int dn_dt = cold_cpu_mat_dtype(el.layout.dn_template, rounds);
+  const int dn_align = cold_split_block_align(dn_dt);
+  const bool dn_nvfp4 = !el.layout.dn_template.packed() && el.layout.dn_template.q && el.layout.dn_template.s &&
+                        rounds == kNvfp4RoundsQ8;
+  if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
+      (dn_nvfp4 || (el.layout.dn_template.packed() && el.layout.dn_template.blk.q8)) && dn_align > 0 &&
+      (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
+    fit.whole = true;
+    if (max_N) *max_N = std::max(*max_N, el.layout.dn_template.N);
+    if (scratch) {
+      scratch->max_down_I = std::max(scratch->max_down_I, moe.inter);
+      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
+        scratch->worker_K = std::max(scratch->worker_K, moe.inter);
+      }
+    }
+  }
+  return fit;
+}
+
+// The paged CPU cold-expert workers and their scratch, built once for every layer cold_cpu_layer_fit admits.  True
+// once a pool is attached (this call's or an earlier one's).  False, with *why, where no layer is admitted or the
+// workers or their scratch cannot start: then nothing on `st` or the model changes.
+bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string* why = nullptr) {
+  if (st.hybrid_pool) return true;
+  if (!m || !m->offload || st.expert_layers.empty()) {
+    if (why) *why = "no paged expert layer is bound";
+    return false;
+  }
   HybridScratchShape scratch_shape{};
   int max_K = 0, max_N = 0, eligible = 0;
   bool any_down = false;
   std::vector<uint8_t> layer_ok(st.expert_layers.size(), 0);
   std::vector<uint8_t> layer_down(st.expert_layers.size(), 0);
-  for (size_t li = 0; li < st.expert_layers.size() && int(li) < kHybridSlots / 2; ++li) {
-    const auto& el = st.expert_layers[li];
-    if (el.moe_blocks.empty() || el.group_experts <= 0) continue;
-    const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
-    const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-    const int gu_dt = mat_dtype(el.layout.gu_template);
-    const int align = cold_split_block_align(gu_dt);
-    if (!base_act || moe.act.bias || moe.separate_gate_up || !cold_split_dot_type(gu_dt) || align <= 0 ||
-        (moe.hidden % align) != 0 || moe.hidden > kColdSplitMaxK) {
-      continue;
-    }
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, st, li, &scratch_shape, &max_K, &max_N);
+    if (!fit.gate_up) continue;
     layer_ok[li] = 1;
     ++eligible;
-    max_K = std::max(max_K, moe.hidden);
-    max_N = std::max(max_N, el.layout.gu_template.N);
-    scratch_shape.max_K = std::max(scratch_shape.max_K, moe.hidden);
-    if (cold_split_f32_input(gu_dt)) {
-      scratch_shape.need_f32 = true;
-    } else {
-      scratch_shape.need_q8 = true;
-      if (gu_dt == FLYX_DT_GGML_Q4_K) scratch_shape.need_f32 = true;
-    }
-    if (gu_dt != FLYX_DT_GGML_Q8_0 && gu_dt != FLYX_DT_GGML_NVFP4) {
-      scratch_shape.worker_K = std::max(scratch_shape.worker_K, moe.hidden);
-    }
-    const int dn_dt = mat_dtype(el.layout.dn_template);
-    const int dn_align = cold_split_block_align(dn_dt);
-    const bool dn_nvfp4 = !el.layout.dn_template.packed() && el.layout.dn_template.q && el.layout.dn_template.s &&
-                          rounds == kNvfp4RoundsQ8;
-    if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
-        (dn_nvfp4 || (el.layout.dn_template.packed() && el.layout.dn_template.blk.q8)) && dn_align > 0 &&
-        (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
+    if (fit.whole) {
       layer_down[li] = 1;
       any_down = true;
-      scratch_shape.max_down_I = std::max(scratch_shape.max_down_I, moe.inter);
-      max_N = std::max(max_N, el.layout.dn_template.N);
-      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
-        scratch_shape.worker_K = std::max(scratch_shape.worker_K, moe.inter);
-      }
     }
   }
-  if (eligible == 0) return;
+  if (eligible == 0) {
+    if (why) *why = "no layer's cold experts can run on the CPU";
+    return false;
+  }
 
   const CpuIsa widest = cold_fast_isa();
   const CpuIsa isa = m->opt.expert_simd >= 512 ? widest
@@ -639,12 +747,15 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
     if (m->verbose) {
       std::fprintf(stderr, "flyx-cuda: paged object-level CPU cold experts could not start (%s)\n", e.what());
     }
-    return;
+    if (why) *why = std::string("the CPU workers could not start (") + e.what() + ")";
+    return false;
   }
   if (!st.owned_hybrid_pool->reserve_scratch(scratch_shape)) {
     st.owned_hybrid_pool.reset();
-    return;
+    if (why) *why = "the CPU workers' scratch could not be reserved";
+    return false;
   }
+  st.owner_model = m;
   if (any_down && !st.owned_hybrid_pool->reserve_whole(scratch_shape.max_down_I)) {
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
@@ -684,6 +795,7 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
                  "(whole_pair=%d)\n",
                  st.owned_hybrid_pool->threads(), int(isa), eligible, st.expert_layers.size(), int(any_down));
   }
+  return true;
 }
 
 void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
@@ -1114,9 +1226,14 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     max_E = std::max(max_E, E);
     total_visits += el.moe_blocks.size();
     const bool want_all_res = (el.resident_experts >= E);
+    // Gathered copies serve the gate|up grouped dp4a rounds alone (layers.cpp): a separately stored up's layer
+    // reads its groups in place and reserves no gather scratch.
+    const bool separate = !el.moe_blocks.empty() &&
+                          std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]).separate_gate_up;
     bool want_r1 = false;
     bool want_multi = false;
-    if (!want_all_res && !el.biased && (st.r1_gather_save_per_cold > 0.0 || st.multi_gather_save_per_cold > 0.0)) {
+    if (!want_all_res && !el.biased && !separate &&
+        (st.r1_gather_save_per_cold > 0.0 || st.multi_gather_save_per_cold > 0.0)) {
       std::vector<double> p(size_t(E), 0.0);
       double p_sum = 0.0;
       if (hist_ready && st.host_hist_pinned && li < st.hist_offsets.size() && el.route_histogram &&
@@ -1213,15 +1330,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   CK(create_stream_flags(&st.copy_stream, cudaStreamNonBlocking));
 
   // Release legacy resident-chunk host caches (~8-9 GiB pinned RAM on legacy WeightPages) only after checking
-  // whether all expert layers can migrate (M3: separate gate/up layers stay unpaged on MappedExpertPair).
-  const auto has_separate_experts = [&]() -> bool {
-    if (!m->offload->maps_experts()) return false;
-    for (const auto& blk : m->blocks) {
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
-    }
-    return false;
-  }();
-  const bool migrate_experts = m->offload->maps_experts() && !has_separate_experts;
+  // whether all expert layers can migrate.  Separately stored gate/up layers migrate when the plan declares
+  // expert_group objects (each group then carries the up's planes beside gate's and down's: describe_paged_group,
+  // which refuses a layout it cannot carry); without any they stay on MappedExpertPair as before (M3).
+  const bool separate_stay_mapped = maps_separate_experts(m) && !declares_expert_groups(tbl);
+  const bool migrate_experts = m->offload->maps_experts() && !separate_stay_mapped;
   const uint64_t legacy_before = ring->paged_migratable_host_bytes() +
                                  (migrate_experts ? m->offload->mapped_experts().paged_migratable_host_bytes() : 0);
   uint64_t peak_host_bytes = legacy_before;
@@ -1232,13 +1345,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (cur > peak_host_bytes) peak_host_bytes = cur;
   };
   if (!migrate_experts) {
-    // Leave expert_group unpaged when experts are not mapped (e.g. planes < 2 MiB granule staying in DeviceArena)
-    // or when separate gate/up matrices are used (M3).
+    // Leave expert_group unpaged when experts are not mapped (e.g. planes < 2 MiB granule staying in DeviceArena,
+    // fixed there and counted by the budget) or when separate gate/up layers have no expert_group objects (M3).
     rt.set_active_classes_mask(rt.active_classes_mask() & ~object_class_bit(ObjectClass::expert_group));
     if (m->verbose) {
       std::fprintf(stderr,
                    "flyx-cuda: paged bind_weights: leaving expert_group unpaged (%s)\n",
-                   has_separate_experts ? "separate gate/up matrices" : "unmapped experts");
+                   separate_stay_mapped ? "separate gate/up matrices without expert_group objects"
+                                        : "unmapped experts");
     }
   }
 
@@ -1390,6 +1504,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
           throw std::logic_error("paged bind_weights: expert_group '" + rec.name + "' range invalid");
         }
         const auto lo = mapped_exp.describe_paged_group(*moe0.mapped, int(rec.expert_count));
+        // A separately stored up runs GEMMs of its own on I columns each (layers.cpp moe_layer): refuse a layer whose
+        // flags or widths disagree before anything is released.
+        if (lo.separate != moe0.separate_gate_up ||
+            (lo.separate && (lo.gu_template.N != moe0.inter || lo.up_template.N != moe0.inter))) {
+          throw std::logic_error("paged bind_weights: expert_group '" + rec.name +
+                                 "' separately stored gate/up disagree with the MoE block's layout");
+        }
         if (lo.group_bytes > rec.logical_bytes) {
           throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
                                   std::to_string(lo.group_bytes) + ") exceed manifest logical_bytes (" +
@@ -1770,6 +1891,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_gu_scales_stride = pe.el.layout.gu_scales_stride;
         moe.paged_dn_data_stride = pe.el.layout.dn_data_stride;
         moe.paged_dn_scales_stride = pe.el.layout.dn_scales_stride;
+        moe.paged_up_data_off = pe.el.layout.up_data_off;
+        moe.paged_up_scales_off = pe.el.layout.up_scales_off;
+        moe.paged_up_rs_off = pe.el.layout.up_rs_off;
+        moe.paged_up_data_stride = pe.el.layout.up_data_stride;
+        moe.paged_up_scales_stride = pe.el.layout.up_scales_stride;
         moe.paged_group_experts = pe.el.group_experts;
         moe.paged_has_rs = pe.el.layout.has_rs;
         // Do not inherit legacy mapped_experts' unmeasured gather[1]=true before measure_paged_gather() runs;
@@ -1783,7 +1909,9 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_hybrid_share = hshare;
         moe.paged_hybrid_index = hidx;
         moe.paged_hybrid_down = hdown;
-        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0;
+        // The paged hybrid computes a gate|up matrix's experts (ensure_paged_hybrid_pool): a separately stored up's
+        // layer keeps every expert on the GPU.
+        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0 && !moe.separate_gate_up;
         moe.paged_groups.resize(size_t(n_groups));
       }
       st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
@@ -2050,14 +2178,9 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     return ring->extract_blocks_for_paged(m, blocks, nullptr, 0, nullptr).total_bytes;
   };
 
-  const bool has_separate_experts = [&]() -> bool {
-    if (!m->offload->maps_experts()) return false;
-    for (const auto& blk : m->blocks) {
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
-    }
-    return false;
-  }();
-  const bool migrate_experts = m->offload->maps_experts() && !has_separate_experts;
+  // As migrate_weights decides: separately stored gate/up layers migrate with expert_group objects in the plan, and
+  // a plan of none raises no expert bytes; describe_paged_group refuses a separate layout its groups cannot carry.
+  const bool migrate_experts = m->offload->maps_experts();
 
   for (flyx_res_object& fo : *objects) {
     const auto kind = static_cast<ObjectClass>(fo.kind);
@@ -2469,23 +2592,14 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
   }
 
-  // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.
-  bool any_cpu_expert_requested = false;
-  for (const auto& el : st.expert_layers) {
-    for (const auto& ge : el.groups) {
-      const auto& rec = tbl.get(ge.tid);
-      if (!is_object_resident(rt, ge.tid) && streamed_tids.count(ge.tid) == 0 && ge.host_ptr && ge.gpu_accessible &&
-          rec.compute_target == FLYX_RES_COMPUTE_CPU) {
-        any_cpu_expert_requested = true;
-        break;
-      }
-    }
-    if (any_cpu_expert_requested) break;
+  // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for
+  //    CPU cold experts were prepared, or the plan refused, by prepare_cpu_cold_experts before load_plan.
+  if (st.hybrid_planes_pending && st.hybrid_pool) {
+    st.hybrid_pool->quiesce();
+    sync_hybrid_planes_quiesced(st, tbl);
+    st.hybrid_pool->resume();
   }
-  if (any_cpu_expert_requested && !st.hybrid_pool) {
-    ensure_paged_hybrid_pool(m, st);
-  }
-
+  st.hybrid_planes_pending = false;
   bool any_pageable_decode_model = false;
   bool any_host_changed = false;
   for (auto& el : st.expert_layers) {
@@ -2532,16 +2646,7 @@ void bind_paged_weights(flyx_bmodel* m) {
       pg.count = ge.count;
       pg.resident = resident;
       pg.host_read = host_read;
-      pg.gate_up = ge.layout.gu_template;
-      pg.down = ge.layout.dn_template;
-      pg.gate_up.n_experts = ge.count;
-      pg.down.n_experts = ge.count;
-      if (pg.gate_up.blk.data) pg.gate_up.blk.rows = ge.count * pg.gate_up.N;
-      if (pg.down.blk.data) pg.down.blk.rows = ge.count * pg.down.N;
-      bind_expert_mat(pg.gate_up, base, ge.layout.gu_data_off, ge.layout.gu_scales_off, ge.layout.gu_rs_off,
-                      ge.layout.has_rs);
-      bind_expert_mat(pg.down, base, ge.layout.dn_data_off, ge.layout.dn_scales_off, ge.layout.dn_rs_off,
-                      ge.layout.has_rs);
+      bind_paged_group_mats(pg, ge.layout, base, ge.count);
 
       if (resident) {
         res_experts += ge.count;
@@ -2560,17 +2665,16 @@ void bind_paged_weights(flyx_bmodel* m) {
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       moe.paged_groups = new_groups;
-      // Keep full-layer metadata on moe.gate_up / moe.down valid for shape/dtype predicates.
-      if (!moe.paged_groups.empty()) {
-        const auto& g0 = moe.paged_groups[0];
-        moe.gate_up = g0.gate_up;
-        moe.gate_up.n_experts = el.n_experts;
-        if (moe.gate_up.blk.data) moe.gate_up.blk.rows = el.n_experts * moe.gate_up.N;
-        moe.down = g0.down;
-        moe.down.n_experts = el.n_experts;
-        if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
+      // Keep full-layer metadata on moe.gate_up / moe.down (and a separately stored up) valid for shape/dtype
+      // predicates.
+      bind_paged_layer_mats(moe, el.n_experts);
+      // A plan handing this layer's cold experts to the CPU passed prepare_cpu_cold_experts, so the layer is ready;
+      // never fall back to mapped reads behind the plan's back.
+      if (any_cpu_in_layer && !want_all_res && !moe.paged_hybrid_ready) {
+        throw std::logic_error("paged bind_weights: layer " + std::to_string(el.physical_layer) +
+                               " has CPU cold experts but no CPU workers for them");
       }
-      const bool effective_cpu = any_cpu_in_layer && moe.paged_hybrid_ready && !want_all_res;
+      const bool effective_cpu = any_cpu_in_layer && !want_all_res;
       if (moe.paged_all_resident != want_all_res) {
         moe.paged_all_resident = want_all_res;
         any_ptr_changed = true;
@@ -2705,7 +2809,9 @@ void bind_paged_weights(flyx_bmodel* m) {
         }
         if (any_decode_cold_cpu) break;
       }
-      if (any_decode_cold_cpu) ensure_paged_hybrid_pool(m, st);
+      // The decode plan already chose CPU cold experts: start its workers outside request 0.  A failure here is
+      // that plan's to refuse when it is published (prepare_cpu_cold_experts), not this prefill publish's.
+      if (any_decode_cold_cpu) (void)ensure_paged_hybrid_pool(m, st);
     }
     if (!st.paged_gather_measured) {
       measure_paged_gather(m, st, &initial_high_zone_ptrs);
@@ -2777,11 +2883,14 @@ void bind_paged_weights(flyx_bmodel* m) {
       if (layer_indirected) {
         for (int blk : el.moe_blocks) {
           const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
-          const bool mat_grouped = (!moe.separate_gate_up && !moe.act.bias && !moe.down_b && !moe.lora &&
-                                    moe.paged_group_bases_dev && moe.paged_group_experts > 0);
+          const bool mat_grouped = (!moe.act.bias && !moe.down_b && !moe.lora && moe.paged_group_bases_dev &&
+                                    moe.paged_group_experts > 0);
+          // A separately stored gate and up: each its own table-read GEMM in rounds (paged_separate_table_type)
           const bool gu_ok =
-              (!moe.gate_up.packed() && moe.gate_up.q) ||
-              (moe.gate_up.packed() && moe.gate_up.blk.q8 && !moe.gate_up.blk.mxfp8 && !moe.gate_up.blk.bf16);
+              moe.separate_gate_up
+                  ? paged_separate_table_type(moe.gate_up) && paged_separate_table_type(moe.up)
+                  : (!moe.gate_up.packed() && moe.gate_up.q) ||
+                        (moe.gate_up.packed() && moe.gate_up.blk.q8 && !moe.gate_up.blk.mxfp8 && !moe.gate_up.blk.bf16);
           const bool dn_ok = (!moe.down.packed() && moe.down.q) ||
                              (moe.down.packed() && moe.down.blk.q8 && !moe.down.blk.mxfp8 && !moe.down.blk.bf16);
           if (!mat_grouped || !gu_ok || !dn_ok) {
@@ -2902,6 +3011,108 @@ bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1
   return true;
 }
 
+bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
+  auto mat_bit_exact = [rounds](const ExpertMat& mat) -> bool {
+    if (mat.packed()) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
+    return mat.q && mat.s && rounds == kNvfp4RoundsQ8;
+  };
+  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
+  return base_act && !moe.act.bias && !moe.separate_gate_up && !moe.down_b && mat_bit_exact(moe.gate_up) &&
+         mat_bit_exact(moe.down);
+}
+
+int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
+  if (!out_n_layers || (capacity > 0 && !out_caps)) return -1;
+  for (uint32_t i = 0; i < capacity; ++i) out_caps[i] = 0;
+  *out_n_layers = 0;
+  const PagedWeightsState* st = m ? m->paged_weights.get() : nullptr;
+  if (!st || !st->migrated) return 0;  // nothing bound yet: no layer is known to run anywhere
+  const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
+  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  uint32_t n = 0;
+  for (size_t li = 0; li < st->expert_layers.size(); ++li) {
+    const ExpertLayer& el = st->expert_layers[li];
+    if (el.physical_layer < 0 || el.moe_blocks.empty()) continue;
+    const uint32_t p = uint32_t(el.physical_layer);
+    n = std::max(n, p + 1u);
+    if (p >= capacity) continue;
+    bool ready = true, down = true, exact = exact_situ, r1 = true, multi = true, unmapped = true;
+    for (int blk : el.moe_blocks) {
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+      ready = ready && moe.paged_hybrid_ready;
+      down = down && moe.paged_hybrid_down;
+      exact = exact && moe_cold_cpu_bit_exact(moe, rounds);
+      r1 = r1 && moe.paged_gather_r1;
+      multi = multi && moe.paged_gather_multi;
+      unmapped = unmapped && !moe.mapped;
+    }
+    uint32_t bits = 0;
+    // The binder gives every paged expert layer in-place host reads (ColdLayerMechanics::has_mapped_pages).
+    if (m->offload && unmapped && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
+    // Workers already attached decide what they serve; before any, the rule they will be built by.
+    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, li);
+    const bool gate_up = fit.gate_up && (!st->hybrid_pool || ready);
+    const bool whole = gate_up && (st->hybrid_pool ? down : fit.whole);
+    if (gate_up) bits |= FLYX_COLD_CAP_CPU_GATE_UP;
+    if (whole) bits |= FLYX_COLD_CAP_CPU_WHOLE;
+    if (gate_up && exact) bits |= FLYX_COLD_CAP_CPU_EXACT;
+    // Gathers only where measured and enabled (update_paged_gather_flags), never assumed.
+    if (st->paged_gather_measured && r1) bits |= FLYX_COLD_CAP_GATHER_R1;
+    if (st->paged_gather_measured && multi) bits |= FLYX_COLD_CAP_GATHER_MULTI;
+    out_caps[p] = bits;
+  }
+  *out_n_layers = n;
+  return 0;
+}
+
+void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
+  if (!m || !plan || plan->n_objects == 0 || !plan->objects) return;
+  std::vector<int> layers;
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    const flyx_res_object& o = plan->objects[i];
+    if (o.compute_target != FLYX_RES_COMPUTE_CPU) continue;
+    if (o.kind != FLYX_RES_OBJ_EXPERT_GROUP || o.owner_kind != FLYX_RES_OWNER_LAYER || o.owner_index < 0) {
+      throw std::invalid_argument(std::string("object ") + (o.name ? o.name : "?") +
+                                  " asks for CPU compute, which only a layer's routed experts have");
+    }
+    layers.push_back(o.owner_index);
+  }
+  if (layers.empty()) return;
+  std::sort(layers.begin(), layers.end());
+  layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+  PagedWeightsState* st = m->paged_weights.get();
+  if (!st || !st->migrated || st->expert_layers.empty()) {
+    throw std::runtime_error("the plan hands cold experts to the CPU before any paged expert layer is bound");
+  }
+  auto layer_text = [](int p) { return "layer " + std::to_string(p); };
+  for (int p : layers) {
+    const auto it = st->phys_to_expert.find(p);
+    if (it == st->phys_to_expert.end()) {
+      throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, but no paged expert " +
+                               layer_text(p) + " is bound");
+    }
+    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, it->second);
+    if (!fit.gate_up) {
+      throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, which cannot run them: " +
+                               fit.why);
+    }
+  }
+  const bool started = !st->hybrid_pool;
+  std::string why;
+  if (!ensure_paged_hybrid_pool(m, *st, &why)) {
+    throw std::runtime_error("the plan hands cold experts to the CPU, but " + why);
+  }
+  if (started) st->hybrid_planes_pending = true;
+  for (int p : layers) {
+    for (int blk : st->expert_layers[st->phys_to_expert.at(p)].moe_blocks) {
+      if (!std::get<MoeBlock>(m->blocks[size_t(blk)]).paged_hybrid_ready) {
+        throw std::runtime_error("the plan hands " + layer_text(p) +
+                                 "'s cold experts to the CPU, but the CPU workers attached at load do not serve it");
+      }
+    }
+  }
+}
+
 template <class LayerRingFn, class ExpertsFn>
 uint64_t sum_legacy_migratable(const flyx_bmodel* m, LayerRingFn&& layer_fn, ExpertsFn&& expert_fn) {
   if (!m || has_paged_weights(m) || !m->offload || !m->offload->layers() ||
@@ -2909,15 +3120,12 @@ uint64_t sum_legacy_migratable(const flyx_bmodel* m, LayerRingFn&& layer_fn, Exp
     return 0;
   }
   uint64_t total = layer_fn(*m->offload->layers());
-  bool separate_experts = false;
   if (m->offload->maps_experts()) {
-    for (const auto& blk : m->blocks) {
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) {
-        separate_experts = true;
-        break;
-      }
-    }
-    if (!separate_experts) total += expert_fn(m->offload->mapped_experts());
+    // Separately stored gate/up layers free their pages only where migrate_weights migrates them: a published plan
+    // with expert_group objects.  Before one, they count as nothing freed (the RAM fit credits no bytes it may keep).
+    const bool separate_migrate = !maps_separate_experts(m) ||
+                                  (m->paged && m->paged->has_plan() && declares_expert_groups(m->paged->objects()));
+    if (separate_migrate) total += expert_fn(m->offload->mapped_experts());
   }
   return total;
 }
@@ -3882,26 +4090,9 @@ void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const
       const auto& ge = el.groups[size_t(gi)];
       auto& pg = moe.paged_groups[size_t(gi)];
       uint8_t* base = const_cast<uint8_t*>(bases[size_t(gi)]);
-      pg.gate_up = ge.layout.gu_template;
-      pg.down = ge.layout.dn_template;
-      pg.gate_up.n_experts = ge.count;
-      pg.down.n_experts = ge.count;
-      if (pg.gate_up.blk.data) pg.gate_up.blk.rows = ge.count * pg.gate_up.N;
-      if (pg.down.blk.data) pg.down.blk.rows = ge.count * pg.down.N;
-      bind_expert_mat(pg.gate_up, base, ge.layout.gu_data_off, ge.layout.gu_scales_off, ge.layout.gu_rs_off,
-                      ge.layout.has_rs);
-      bind_expert_mat(pg.down, base, ge.layout.dn_data_off, ge.layout.dn_scales_off, ge.layout.dn_rs_off,
-                      ge.layout.has_rs);
+      bind_paged_group_mats(pg, ge.layout, base, ge.count);
     }
-    if (!moe.paged_groups.empty()) {
-      const auto& g0 = moe.paged_groups[0];
-      moe.gate_up = g0.gate_up;
-      moe.gate_up.n_experts = el.n_experts;
-      if (moe.gate_up.blk.data) moe.gate_up.blk.rows = el.n_experts * moe.gate_up.N;
-      moe.down = g0.down;
-      moe.down.n_experts = el.n_experts;
-      if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
-    }
+    bind_paged_layer_mats(moe, el.n_experts);
   }
   upload_expert_bases_async(el, bases, stream);
   el.last_bases = bases;
@@ -4047,6 +4238,11 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
       ge.layout.dn_template.q = reinterpret_cast<uint8_t*>(1);
       ge.layout.gu_data_off = 0;
       ge.layout.dn_data_off = ge.packed_bytes / 2;
+      if (ed.separate_up) {
+        ge.layout.separate = true;
+        ge.layout.up_template.q = reinterpret_cast<uint8_t*>(1);
+        ge.layout.up_data_off = ge.packed_bytes / 4;
+      }
       total_e += ge.count;
     }
     el.n_experts = total_e;

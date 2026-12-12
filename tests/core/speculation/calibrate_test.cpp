@@ -5,7 +5,11 @@
 // tokens, on a quiet machine and while every core ran other work.  And spec::time_rounds against a backend whose read
 // fails at each call in turn (the warm-up's, a timed round's, the last drain of one): a round it says it timed had
 // every read of its launches succeed; the others keep the 1.0 ms stand-in and say so; a round of any kind that finds the
-// device's context failed fails the load.  No model.
+// device's context failed fails the load.  No model.  And the scratch sequence's layout: a temporary built through
+// seq_new_in with FLYX_PAGED_KV_OFF (a given layout's placement and method kept, max_ctx the prompt's and the room's;
+// no layout: seq_new's with OFF), never the model's paged slots -- against a 544-slot manifest (512 + 32 backend
+// rows) a 64-token prompt's LIVE build needs 608 positions and is refused, its dry OOM quote taken from that same
+// OFF layout, and a table without seq_new_in built through seq_new as before.
 #include <cstdint>
 #include <cstdio>
 #include <deque>
@@ -26,22 +30,49 @@ struct Fake {
   flyx_plan* refused_launch = nullptr;  // a round whose launch fails, FLYX_ERR_OOM or -1 (launch_rc)
   int launch_rc = -1;
   uint64_t free = 0;              // the device's free memory memory() reports once a sequence is made (0: no device)
+  uint64_t total_mem = 0;         // memory()'s total where given (0: 16 GiB when free is, else 0, as before)
   int prefills = 0, freed = 0;    // prefill calls, sequences freed
   std::deque<flyx_plan*> flight;  // launches not read yet, oldest first
   std::set<flyx_plan*> failed;    // the rounds a failed read belonged to
+  // The layouts a build and a dry sizing were asked for, and how often each entry point was used.
+  int seq_new_calls = 0, seq_new_in_calls = 0, seq_size_calls = 0;
+  int32_t seq_new_ctx = 0;
+  flyx_seq_layout seen{}, dry{};
+  int new_rc = 0;             // seq_new_in's refusal, where set
+  uint64_t dry_device = 0;    // seq_size's device bytes
+  bool slot_limited = false;  // a 544-slot manifest (512 + 32 backend rows): a LIVE build past it is refused
 } g;
 
 flyx_seq* const kSeq = reinterpret_cast<flyx_seq*>(uintptr_t(0x10));
 
-int seq_new(flyx_bmodel*, int32_t, flyx_seq** out) {
+int seq_new(flyx_bmodel*, int32_t n, flyx_seq** out) {
+  ++g.seq_new_calls;
+  g.seq_new_ctx = n;
   *out = kSeq;
+  return 0;
+}
+int seq_new_in_capture(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq** out) {
+  ++g.seq_new_in_calls;
+  g.seen = *layout;
+  // The tiny model's binding (the 608-of-544 load failure): past the manifest's slots, a build that takes them is
+  // refused; one in its own memory (OFF) is not sized by them at all.
+  if (g.slot_limited && layout->paged_kv != FLYX_PAGED_KV_OFF && layout->max_ctx + 32 > 544) return -1;
+  if (g.new_rc) return g.new_rc;
+  *out = kSeq;
+  return 0;
+}
+int seq_size_capture(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
+  ++g.seq_size_calls;
+  g.dry = *layout;
+  *out = {};
+  out->device = g.dry_device;
   return 0;
 }
 void seq_free(flyx_seq*) { ++g.freed; }
 int memory(flyx_bmodel*, flyx_memory_info* out) {
   *out = {};
   out->free = g.free;
-  out->total = g.free ? 16ull << 30 : 0;
+  out->total = g.total_mem ? g.total_mem : (g.free ? 16ull << 30 : 0);
   return 0;
 }
 int rewind(flyx_seq*, int32_t, int32_t) { return 1; }
@@ -212,6 +243,132 @@ void timed_rounds_had_no_failed_read() {
   check(kept(0, nullptr) == 0, "no reserve asked: unchecked");
 }
 
+// A temporary sequence (timed, warmed rounds, warmed prefill alike) never takes the model's paged slots: built
+// through seq_new_in with FLYX_PAGED_KV_OFF, a given layout's placement and method kept and only max_ctx its own
+// (the prompt's and the room's: 64 + 512, 512 + 512), no layout seq_new's with OFF; against the 544-slot manifest
+// a LIVE build of the 64-token prompt needs 608 positions (64 short of its slots once the room and backend rows
+// count) and is refused where the OFF build runs.  A build refused for memory is quoted from that same OFF layout,
+// and a table with no seq_new_in is built through seq_new, as before.
+void scratch_never_takes_paged_slots() {
+  flyx_backend_api api{};
+  api.seq_new = seq_new;
+  api.seq_new_in = seq_new_in_capture;
+  api.seq_size = seq_size_capture;
+  api.seq_free = seq_free;
+  api.memory = memory;
+  api.rewind = rewind;
+  api.prefill = prefill;
+  api.checkpoint = checkpoint;
+  api.restore = restore;
+  api.launch = launch;
+  api.read = read;
+  api.last_error = last_error;
+  std::vector<flyx_plan*> rounds = {reinterpret_cast<flyx_plan*>(uintptr_t(0x100))};
+  const std::vector<std::string> labels = {"plain"};
+  const std::vector<int32_t> prompt64(64, 1), prompt512(512, 1), tiny{1, 2, 3};
+  std::vector<double> ms;
+  std::vector<bool> timed;
+  // A given layout: its own placement and method (even an OWNER ask), max_ctx a placeholder the prompt replaces.
+  const int32_t dev_per[2] = {111, 222}, copy_per[1] = {7};
+  const flyx_seq_layout given{0, 1234, FLYX_KV_AUTO, 7, 3, FLYX_STRATA_AT_ZERO, 2, dev_per, 1, copy_per,
+                              FLYX_PAGED_KV_OWNER};
+  const auto preserved = [&](bool skip_off) {
+    return g.seen.device_positions == 1234 && g.seen.method == FLYX_KV_AUTO && g.seen.method_arg == 7 &&
+           g.seen.copy_host == 3 && g.seen.strata_from == FLYX_STRATA_AT_ZERO && g.seen.n_device_positions == 2 &&
+           g.seen.device_positions_per_cache == dev_per && g.seen.n_copy_host == 1 &&
+           g.seen.copy_host_per_cache == copy_per && (skip_off || g.seen.paged_kv == FLYX_PAGED_KV_OFF);
+  };
+
+  g = Fake{};
+  g.slot_limited = true;  // 544 slots: LIVE, the 64-token prompt's build (608 positions) would be refused
+  check(flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt64, {{&rounds, &labels, "round", &ms, 1, &timed}},
+                                 0, 0, 0, nullptr, nullptr, &given) == 0 &&
+            timed == std::vector<bool>({true}),
+        "timed against the 544-slot manifest: the OFF build runs and the round is timed");
+  check(g.seq_new_in_calls == 1 && g.seq_new_calls == 0 && g.seen.paged_kv == FLYX_PAGED_KV_OFF &&
+            g.seen.max_ctx == 64 + 512 && preserved(true),
+        "given layout kept (placement, method, per-cache), max_ctx 64 + 512 and paged_kv OFF (even over OWNER)");
+
+  g = Fake{};
+  g.slot_limited = true;
+  check(flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt512, {{&rounds, &labels, "round", &ms}}, 0, 0) ==
+                0 &&
+            g.seen.max_ctx == 512 + 512 && g.seen.paged_kv == FLYX_PAGED_KV_OFF,
+        "512-token prompt: max_ctx 512 + 512, OFF, timed against the same 544 slots");
+  check(g.seen.device_positions == INT32_MAX && g.seen.method == FLYX_KV_READ_ALL && g.seen.method_arg == 0 &&
+            g.seen.copy_host == 0 && g.seen.strata_from == FLYX_STRATA_INHERIT && g.seen.n_device_positions == 0 &&
+            g.seen.device_positions_per_cache == nullptr && g.seen.n_copy_host == 0 &&
+            g.seen.copy_host_per_cache == nullptr,
+        "no layout: seq_new's (all positions the device reads exactly), with OFF in place of LIVE");
+
+  g = Fake{};
+  g.slot_limited = true;
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt64, 0) == 0 &&
+            g.seq_new_in_calls == 1 && g.seq_new_calls == 0 && g.seen.paged_kv == FLYX_PAGED_KV_OFF &&
+            g.seen.max_ctx == 64 + 512 && g.seen.method == FLYX_KV_READ_ALL,
+        "warm-up rounds: no layout, the OFF default build, 64 + 512");
+  g = Fake{};
+  g.slot_limited = true;
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt64, 0, 0, nullptr, nullptr, nullptr,
+                                 &given) == 0 &&
+            g.seen.max_ctx == 64 + 512 && preserved(false),
+        "warm-up rounds: a given layout kept, OFF");
+
+  g = Fake{};
+  g.slot_limited = true;
+  check(flyx::spec::warm_prefill(&api, nullptr, nullptr, {512}, tiny) == "" && g.seq_new_in_calls == 1 &&
+            g.seq_new_calls == 0 && g.seen.paged_kv == FLYX_PAGED_KV_OFF && g.seen.max_ctx == 512 + 64 &&
+            g.prefills == 1 && g.freed == 1,
+        "warm-up prefill of 512 rows: the OFF default build (512 + 64), run and freed");
+  g = Fake{};
+  check(flyx::spec::warm_prefill(&api, nullptr, nullptr, {512}, tiny, &given) == "" && g.seen.max_ctx == 512 + 64 &&
+            preserved(false),
+        "warm-up prefill: a given layout kept, OFF");
+
+  // Refused for memory: the shortfall is the same OFF layout's quote plus the reserve past the device's free.
+  const auto oom = [&](uint64_t* short_by) {
+    return flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt64, {{&rounds, &labels, "round", &ms}}, 0, 0,
+                                   500, short_by, nullptr, &given);
+  };
+  uint64_t short_by = 0;
+  g = Fake{};
+  g.new_rc = FLYX_ERR_OOM;
+  g.dry_device = 1000;
+  g.free = 1200;
+  g.total_mem = 10000;
+  check(oom(&short_by) == FLYX_ERR_OOM && short_by == 1000 + 500 - 1200 && g.prefills == 0 && g.seq_size_calls == 1 &&
+            g.dry.paged_kv == FLYX_PAGED_KV_OFF && g.dry.max_ctx == 64 + 512 && g.dry.device_positions == 1234 &&
+            g.dry.method == FLYX_KV_AUTO && g.dry.method_arg == 7 && g.dry.copy_host == 3 &&
+            g.dry.strata_from == FLYX_STRATA_AT_ZERO && g.dry.device_positions_per_cache == dev_per,
+        "timed build refused: FLYX_ERR_OOM, 300 short quoted from the same OFF layout, no prefill");
+  g = Fake{};
+  g.new_rc = FLYX_ERR_OOM;
+  g.dry_device = 1000;
+  g.free = 1200;
+  g.total_mem = 10000;
+  short_by = 0;
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt64, 0, 500, &short_by, nullptr, nullptr,
+                                 &given) == FLYX_ERR_OOM &&
+            short_by == 300 && g.dry.paged_kv == FLYX_PAGED_KV_OFF && g.dry.max_ctx == 64 + 512,
+        "warm-up build refused: the same OFF quote, 300 short");
+
+  // No seq_new_in (an older table): seq_new with the context, as before, layout or none.
+  api.seq_new_in = nullptr;
+  g = Fake{};
+  check(flyx::spec::time_rounds(&api, nullptr, nullptr, 16, prompt64, {{&rounds, &labels, "round", &ms}}, 0, 0, 0,
+                                 nullptr, nullptr, &given) == 0 &&
+            g.seq_new_calls == 1 && g.seq_new_ctx == 64 + 512 && g.seq_new_in_calls == 0,
+        "no seq_new_in: seq_new(64 + 512), layout given");
+  g = Fake{};
+  check(flyx::spec::warm_rounds(&api, nullptr, nullptr, 16, rounds, prompt64, 0) == 0 && g.seq_new_calls == 1 &&
+            g.seq_new_ctx == 64 + 512,
+        "no seq_new_in: warm-up rounds fall back the same");
+  g = Fake{};
+  check(flyx::spec::warm_prefill(&api, nullptr, nullptr, {512}, tiny, &given) == "" && g.seq_new_calls == 1 &&
+            g.seq_new_ctx == 512 + 64 && g.freed == 1,
+        "no seq_new_in: warm-up prefill falls back (512 + 64), run and freed");
+}
+
 }  // namespace
 
 int main() {
@@ -231,5 +388,6 @@ int main() {
         "costs that do not pair up, or no plain decoding's round among them");
   flyx::test::print_passes = false;
   timed_rounds_had_no_failed_read();
+  scratch_never_takes_paged_slots();
   return flyx::test::finish("calibrate_test");
 }

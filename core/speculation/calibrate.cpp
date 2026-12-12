@@ -12,6 +12,20 @@ namespace flyx::spec {
 
 namespace {
 
+// A temporary sequence's layout: it never takes the model's single-sequence paged K/V slots (ABI 113
+// FLYX_PAGED_KV_OFF), so its prompt and rounds are sized from its own `ctx` and never against the manifest's
+// slots (a 512-slot tiny model refused the 64-token calibration prompt over 544 slots: 64 + 512 + 32 positions
+// needed).  A given layout keeps its placement and read method (per-cache arrays included); only max_ctx is this
+// sequence's and paged_kv is OFF.  No layout: seq_new's (every position the device reads, READ_ALL, behind it),
+// with OFF in place of its LIVE.
+flyx_seq_layout scratch_layout(int32_t ctx, const flyx_seq_layout* layout) {
+  flyx_seq_layout l =
+      layout ? *layout : flyx_seq_layout{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+  l.max_ctx = ctx;
+  l.paged_kv = FLYX_PAGED_KV_OFF;
+  return l;
+}
+
 // A scratch sequence brought to the end of `prompt` before each round: prefilled once and checkpointed there, then
 // restored (a copy of the state on the device, where a prefill of the 27B's 64 tokens takes 57 ms on a 5070 Ti), or
 // prefilled again where the backend's checkpoint lies before the prompt's end or it keeps none.
@@ -19,27 +33,22 @@ class Scratch {
  public:
   // Room past the prompt: the rounds a calibration runs (four, of up to FLYX_MAX_WIDE_ROWS tokens each) and a round's.
   static constexpr int kRoom = 512;
-  // layout (where given): the sequence's placement and read method (its max_ctx the prompt's and the room's), as
-  // seq_new_in makes it; else seq_new's.
+  // layout (where given): the sequence's placement and read method kept, its max_ctx the prompt's and the room's,
+  // and paged_kv OFF (scratch_layout): as seq_new_in makes it; no layout: seq_new's layout with OFF; no seq_new_in
+  // (an older backend API table): seq_new, as before (it cannot be asked for OFF).
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
           const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by,
           const flyx_seq_layout* layout = nullptr)
       : api_(api), prefill_(prefill), chunk_(std::max(1, chunk)), prompt_(prompt) {
     const int32_t ctx = static_cast<int32_t>(prompt.size()) + kRoom;
-    flyx_seq_layout l{};
-    if (layout) {
-      l = *layout;
-      l.max_ctx = ctx;
-    }
-    if ((rc_ = layout ? (api_->seq_new_in ? api_->seq_new_in(bm, &l, &seq_) : -1) : api_->seq_new(bm, ctx, &seq_)) !=
-        0) {
+    const flyx_seq_layout l = scratch_layout(ctx, layout);
+    if ((rc_ = api_->seq_new_in ? api_->seq_new_in(bm, &l, &seq_) : api_->seq_new(bm, ctx, &seq_)) != 0) {
       seq_ = nullptr;
-      // Refused for want of memory: what it asked (seq_new's layout: every position on the device, read exactly) and
-      // the reserve, past the device's free memory, is what it lacks.
-      const flyx_seq_layout all{ctx, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+      // Refused for want of memory: what it asked (the same layout the build was asked for, OFF included) and the
+      // reserve, past the device's free memory, is what it lacks.
       flyx_seq_size size{};
       flyx_memory_info mi{};
-      if (rc_ == FLYX_ERR_OOM && short_by && api_->seq_size && api_->memory && api_->seq_size(bm, &all, &size) == 0 &&
+      if (rc_ == FLYX_ERR_OOM && short_by && api_->seq_size && api_->memory && api_->seq_size(bm, &l, &size) == 0 &&
           api_->memory(bm, &mi) == 0 && mi.total && size.device + keep_free > mi.free)
         *short_by = size.device + keep_free - mi.free;
       return;
@@ -274,13 +283,16 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 }
 
 std::string warm_prefill(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill,
-                         const std::vector<int>& lengths, const std::vector<int32_t>& prompt) {
+                         const std::vector<int>& lengths, const std::vector<int32_t>& prompt,
+                         const flyx_seq_layout* layout) {
   int most = 0;
   for (int n : lengths) most = std::max(most, n);
   if (most <= 0 || prompt.empty()) return "";
   flyx_seq* seq = nullptr;
-  if (api->seq_new(bm, most + 64, &seq) != 0) return std::string("a sequence of ") + std::to_string(most) + " tokens: " +
-                                                   api->last_error();
+  const int32_t ctx = most + 64;
+  const flyx_seq_layout l = scratch_layout(ctx, layout);
+  if ((api->seq_new_in ? api->seq_new_in(bm, &l, &seq) : api->seq_new(bm, ctx, &seq)) != 0)
+    return std::string("a sequence of ") + std::to_string(most) + " tokens: " + api->last_error();
   std::vector<int32_t> tokens;
   tokens.reserve(static_cast<size_t>(most) + prompt.size());
   while (static_cast<int>(tokens.size()) < most) tokens.insert(tokens.end(), prompt.begin(), prompt.end());
@@ -296,11 +308,12 @@ std::string warm_prefill(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan
 
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain,
-                uint64_t keep_free, uint64_t* short_by, double* prefill_ms, ScratchTimes* times) {
+                uint64_t keep_free, uint64_t* short_by, double* prefill_ms, ScratchTimes* times,
+                const flyx_seq_layout* layout) {
   if (prefill_ms) *prefill_ms = 0;
   if (times) *times = {};
   if (rounds.empty()) return 0;
-  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by);
+  Scratch scratch(api, bm, prefill, chunk, prompt, keep_free, short_by, layout);
   if (!scratch.seq()) return scratch.rc() ? scratch.rc() : -1;
   flyx_gen_params g{};
   g.limit = 0;

@@ -1,0 +1,278 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// plan::session_room and plan::session_device_bill (core/plan/budget.h): the room the end of a unified load leaves its
+// committed sessions, from one live memory report.  Free memory already excludes what holds the device (weights,
+// workspace, runtime, warm-up graphs, the paged pool, other programs): nothing is taken from it twice, the reserve is
+// --vram-reserve and the live floor as one bound, and the device ledger set from the result has the room available.
+#include <cstdint>
+#include <string>
+
+#include "core/plan/budget.h"
+#include "core/plan/hand_plan.h"
+#include "core/resources/ledger.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+
+namespace {
+
+constexpr uint64_t kMiB = 1ull << 20, kGiB = 1ull << 30;
+constexpr uint64_t kGranule = 2 * kMiB;  // a VMM piece: the live floor alone is the reserve without --vram-reserve
+constexpr int64_t kNoReserveFlag = -1;   // no --vram-reserve
+
+// The unified load's reserve (the engine's paged_prefill_device_reserve call at the end of the load).
+uint64_t live_reserve(uint64_t total, int64_t vram_reserve, uint64_t floor, uint64_t granularity = kGranule) {
+  return plan::paged_prefill_device_reserve(total, /*gpu_paged=*/false, vram_reserve, floor, granularity);
+}
+
+plan::SessionRoomInputs inputs(uint64_t free, uint64_t reserve, uint64_t bill, uint64_t leased = 14 * kGiB,
+                               int sessions = 1) {
+  plan::SessionRoomInputs in;
+  in.total = 16 * kGiB;
+  in.free = free;
+  in.reserve = reserve;
+  in.leased = leased;
+  in.session_bill = bill;
+  in.sessions = sessions;
+  return in;
+}
+
+void check_bill() {
+  flyx_seq_size s{};
+  s.device = 900 * kMiB;
+  s.unpaged_device = 300 * kMiB;
+  check(plan::session_device_bill(s, true) == 300 * kMiB,
+        "after the manifest's publish a paged session leases its unpaged bytes, as reserve_session does");
+  check(plan::session_device_bill(s, false) == 900 * kMiB, "before the publish it leases its whole device bill");
+  s.unpaged_device = 0;
+  check(plan::session_device_bill(s, true) == 900 * kMiB, "no unpaged part reported: the whole device bill");
+}
+
+void check_snapshots() {
+  // Qwen4 IQ4_XS, ctx 8192 (D:/tmp/flyx263-coord/base/results/run3/qwen4_iq4xs_code_short): the first session's
+  // seq_new was refused, 492 MiB asked, 623 MiB free, 256 MiB kept.  At that report the load is refused instead,
+  // naming the 125 MiB it lacks; the floor is taken once, not added to a reserve of its own.
+  {
+    const uint64_t reserve = live_reserve(16 * kGiB, kNoReserveFlag, 256 * kMiB);
+    check(reserve == 256 * kMiB, "round 1: no --vram-reserve, the live floor alone is kept free");
+    const plan::SessionRoom r = plan::session_room(inputs(623 * kMiB, reserve, 492 * kMiB));
+    check(r.known && r.room == 367 * kMiB && r.need == 492 * kMiB, "round 1: 623 MiB free less 256 MiB leaves 367");
+    check(!r.fits() && r.shortfall == 125 * kMiB, "round 1: the load is refused 125 MiB short");
+  }
+  {
+    const plan::SessionRoom r =
+        plan::session_room(inputs(493 * kMiB, live_reserve(16 * kGiB, kNoReserveFlag, 256 * kMiB), 482 * kMiB));
+    check(!r.fits() && r.room == 237 * kMiB && r.shortfall == 245 * kMiB, "round 2: 482 asked, 493 free: 245 short");
+  }
+}
+
+void check_enough() {
+  const uint64_t leased = 13 * kGiB + 300 * kMiB;
+  const uint64_t reserve = live_reserve(16 * kGiB, kNoReserveFlag, 256 * kMiB);
+  const plan::SessionRoom r = plan::session_room(inputs(2 * kGiB, reserve, 492 * kMiB, leased));
+  check(r.fits() && r.room == 2 * kGiB - 256 * kMiB, "enough: the room is free less the floor");
+  check(r.ledger_budget == leased + r.room, "enough: the ledger's budget is what it leases and the room");
+
+  // The ledger the load sets: its leases (taken before, kept as they are), then the budget; the sessions have the room.
+  ResourceLedger ledger;
+  std::string why;
+  Lease weights = ledger.reserve("weights", "engine", 13 * kGiB, &why);
+  Lease workspace = ledger.reserve("workspace", "engine", 300 * kMiB, &why);
+  check(weights && workspace && ledger.used() == leased, "the model's leases are what the inputs count");
+  ledger.set_budget(r.ledger_budget);
+  check(ledger.available() == r.room, "the synced ledger has exactly the room available");
+  {
+    Lease first = ledger.reserve("session", "1", 492 * kMiB, &why);
+    check(bool(first), "the first session's lease fits the room it was checked against");
+    Lease second = ledger.reserve("session", "2", 492 * kMiB, &why);
+    check(bool(second), "a second one fits too (1.75 GiB of room)");
+    Lease third = ledger.reserve("session", "3", 1 * kGiB, &why);
+    check(!third, "a lease past the room is refused by the ledger, not by the allocator");
+  }
+  check(ledger.available() == r.room, "released session leases give the room back");
+}
+
+void check_explicit_reserve() {
+  // --vram-reserve and the floor are one bound: the larger, never their sum.
+  const uint64_t reserve = live_reserve(16 * kGiB, int64_t(1536 * kMiB), 256 * kMiB);
+  check(reserve == 1536 * kMiB, "--vram-reserve 1.5 GiB above a 256 MiB floor keeps 1.5 GiB, not 1.75");
+  check(live_reserve(16 * kGiB, int64_t(128 * kMiB), 256 * kMiB) == 256 * kMiB,
+        "--vram-reserve below the floor keeps the floor");
+  check(live_reserve(16 * kGiB, int64_t(1536 * kMiB), 256 * kMiB, /*granularity=*/0) == 1536 * kMiB &&
+            live_reserve(16 * kGiB, int64_t(128 * kMiB), 256 * kMiB, /*granularity=*/0) == 256 * kMiB,
+        "without a reported granularity the same bound: the larger of --vram-reserve and the floor");
+  const plan::SessionRoom fits = plan::session_room(inputs(1536 * kMiB + 492 * kMiB, reserve, 492 * kMiB));
+  check(fits.fits() && fits.room == 492 * kMiB, "a room of exactly the bill above 1.5 GiB fits");
+  const plan::SessionRoom short_by_one = plan::session_room(inputs(1536 * kMiB + 492 * kMiB - 1, reserve, 492 * kMiB));
+  check(!short_by_one.fits() && short_by_one.shortfall == 1, "one byte less is one byte short");
+}
+
+void check_steady_headroom_pad() {
+  // The pad is a gap over what the reserve already keeps, whatever the reserve's source: an automatic reserve
+  // kept at the 256 MiB live floor owes the 768 MiB WDDM allocation floor's gap (512 MiB) plus the dynamic part;
+  // an explicit 1.5 GiB reserve owes no floor gap, only the dynamic part -- never the whole default pad again.
+  check(plan::steady_headroom_pad(256 * kMiB, true, true, true) == 1024 * kMiB,
+        "auto floor kept: decode pad is the 768 MiB floor gap plus 512 MiB dynamic");
+  check(plan::steady_headroom_pad(256 * kMiB, true, true, false) == 768 * kMiB,
+        "auto floor kept: prefill pad is the floor gap plus 256 MiB dynamic");
+  check(plan::steady_headroom_pad(1536 * kMiB, true, true, true) == 512 * kMiB,
+        "explicit 1.5 GiB kept: decode pad is the dynamic part only, the floor gap already covered");
+  check(plan::steady_headroom_pad(1536 * kMiB, true, true, false) == 256 * kMiB,
+        "explicit 1.5 GiB kept: prefill pad is its dynamic part only");
+  check(plan::steady_headroom_pad(512 * kMiB, true, true, true) == 768 * kMiB,
+        "a kept reserve under the WDDM floor: only the missing floor bytes plus dynamic");
+  check(plan::steady_headroom_pad(768 * kMiB, true, true, true) == 512 * kMiB,
+        "a kept reserve at the WDDM floor: dynamic only");
+  check(plan::steady_headroom_pad(0, true, true, true) == 1280 * kMiB,
+        "nothing kept: the whole floor gap plus dynamic");
+  check(plan::steady_headroom_pad(1024 * kMiB, false, true, true) == 512 * kMiB,
+        "a live floor without paged memory: no floor gap, dynamic still kept");
+  check(plan::steady_headroom_pad(256 * kMiB, false, false, true) == 0 &&
+            plan::steady_headroom_pad(0, false, false, false) == 0,
+        "neither paged memory nor a live floor: no pad");
+  check(plan::steady_headroom_pad(UINT64_MAX, true, true, true) == 512 * kMiB,
+        "a kept reserve at the saturating top: dynamic only, never wraps");
+}
+
+void check_others_and_warmup() {
+  // The ledger the load set at post_lower_mi: the device's total less the reserve, its leases inside.  Another program
+  // (3 GiB), the runtime (500 MiB) and a warm-up (300 MiB) are in neither that budget nor the leases: the live report
+  // takes them out of free once, and the process's own growth is not taken again.
+  const uint64_t total = 16 * kGiB, weights = 11 * kGiB, workspace = 300 * kMiB;
+  const uint64_t others = 3 * kGiB, runtime = 500 * kMiB, warmup = 300 * kMiB;
+  flyx_memory_info mi{};
+  mi.total = total;
+  mi.weights = weights;
+  mi.workspace = workspace;
+  mi.free = total - weights - workspace - others - runtime - warmup;
+  mi.process = weights + workspace + runtime + warmup;  // the system's count: the warm-up is in it as in free
+  mi.reserve_floor = 256 * kMiB;
+  mi.granularity = kGranule;
+  const uint64_t reserve = live_reserve(mi.total, kNoReserveFlag, mi.reserve_floor, mi.granularity);
+  const uint64_t stale_room = (total - reserve) - weights - workspace;  // the post-lower ledger's available()
+  plan::SessionRoomInputs in = inputs(mi.free, reserve, 600 * kMiB, weights + workspace);
+  const plan::SessionRoom r = plan::session_room(in);
+  check(r.room == mi.free - reserve && r.room == 692 * kMiB,
+        "free is taken as reported (948 MiB less 256): no process growth or weights subtracted again");
+  check(stale_room - r.room == others + runtime + warmup,
+        "the synced room is the post-lower one less exactly the other program, the runtime and the warm-up");
+  check(r.fits() && r.ledger_budget == weights + workspace + r.room, "a 600 MiB session fits the 692 MiB left");
+  in.session_bill = r.room + 1;
+  check(!plan::session_room(in).fits() && stale_room > in.session_bill,
+        "a bill one byte past that room is refused at load, though the post-lower ledger would have granted it");
+}
+
+void check_no_gpu_and_zero() {
+  plan::SessionRoomInputs none = inputs(0, 0, 492 * kMiB);
+  none.total = 0;  // a CPU backend: memory() reports nothing
+  const plan::SessionRoom unknown = plan::session_room(none);
+  check(!unknown.known && unknown.fits() && unknown.ledger_budget == 0,
+        "no device reported: nothing binds and the ledger is left unknown");
+
+  const plan::SessionRoom at_reserve = plan::session_room(inputs(256 * kMiB, 256 * kMiB, 492 * kMiB));
+  check(at_reserve.room == 0 && at_reserve.shortfall == 492 * kMiB, "free at the reserve: no room, all of it short");
+  const plan::SessionRoom under = plan::session_room(inputs(100 * kMiB, 880 * kMiB, 492 * kMiB));
+  check(under.room == 0 && under.shortfall == 492 * kMiB, "free under the reserve does not wrap around");
+
+  const plan::SessionRoom zero = plan::session_room(inputs(100 * kMiB, 880 * kMiB, 0, /*leased=*/0));
+  check(zero.fits() && zero.ledger_budget == 1,
+        "a known room of nothing beside no lease is a 1-byte budget, never the ledger's unknown 0");
+  ResourceLedger ledger;
+  std::string why;
+  ledger.set_budget(zero.ledger_budget);
+  check(!ledger.reserve("session", "1", 492 * kMiB, &why), "that ledger refuses a session (a 0 budget grants all)");
+}
+
+void check_bounds() {
+  const uint64_t reserve = 256 * kMiB;
+  check(plan::session_room(inputs(256 * kMiB + 2 * 492 * kMiB, reserve, 492 * kMiB, 14 * kGiB, 2)).fits(),
+        "two committed sessions: twice the bill, fitting exactly");
+  const plan::SessionRoom two_short =
+      plan::session_room(inputs(256 * kMiB + 2 * 492 * kMiB - 1, reserve, 492 * kMiB, 14 * kGiB, 2));
+  check(!two_short.fits() && two_short.need == 2 * 492 * kMiB && two_short.shortfall == 1,
+        "two committed sessions one byte short");
+  check(plan::session_room(inputs(1 * kGiB, reserve, 492 * kMiB, 14 * kGiB, 0)).need == 492 * kMiB,
+        "no committed count (0) is one session");
+  check(plan::session_room(inputs(1 * kGiB, reserve, 492 * kMiB, 14 * kGiB, -3)).need == 492 * kMiB,
+        "a negative committed count is one session");
+  const plan::SessionRoom huge = plan::session_room(inputs(1 * kGiB, reserve, UINT64_MAX / 2 + 1, 14 * kGiB, 3));
+  check(huge.need == UINT64_MAX && !huge.fits(), "the sessions' bill saturates rather than wrapping");
+  const plan::SessionRoom wide = plan::session_room(inputs(UINT64_MAX, reserve, 1, UINT64_MAX - 5));
+  check(wide.ledger_budget == UINT64_MAX, "leases and room saturate rather than wrapping");
+}
+
+void check_multi_bill() {
+  // Only the first session can be paged: B1 = 300 for it, Bn = 900 for each later one.
+  check(plan::pending_session_bytes(2, 0, false, 300, 900) == 1200, "pending N=2, none allocated: 300 + 900");
+  check(plan::pending_session_bytes(2, 1, true, 300, 900) == 900,
+        "owner taken (the allocated one): the remaining pending session is a non-owner at 900");
+  check(plan::pending_session_bytes(2, 2, true, 300, 900) == 0 &&
+            plan::pending_session_bytes(2, 2, false, 300, 900) == 0,
+        "pending N=2, both allocated: nothing pending");
+  check(plan::pending_session_bytes(2, 1, false, 300, 900) == 300,
+        "owner released and the allocated session is a non-owner: the one pending slot takes the first bytes");
+  check(plan::pending_session_bytes(2, 0, true, 300, 900) == 1800,
+        "owner taken with none allocated: every pending session is an additional one");
+  // Allocated counts only sessions already in the caller's live free figure: a merely leased or in-flight session
+  // is excluded by the caller, so it stays pending (here allocated stays 0 for it).
+  check(plan::pending_session_bytes(1, 0, false, 300, 900) == 300,
+        "a session leased but not yet allocated stays pending at the first bytes");
+  check(plan::pending_session_bytes(2, -5, false, 300, 900) == 1200, "a negative allocated count is none");
+  check(plan::pending_session_bytes(0, 0, false, 300, 900) == 300, "no committed count (0) is one session");
+  check(plan::pending_session_bytes(-3, 0, false, 300, 900) == 300, "a negative committed count is one session");
+  check(plan::pending_session_bytes(0, 1, true, 300, 900) == 0, "one committed and it is allocated: none pending");
+  check(plan::pending_session_bytes(3, 0, false, 1, UINT64_MAX / 2 + 1) == UINT64_MAX,
+        "the additional sessions' product saturates rather than wrapping");
+  check(plan::pending_session_bytes(3, 1, true, 300, UINT64_MAX / 2 + 1) == UINT64_MAX,
+        "the owner-taken product saturates rather than wrapping");
+  check(plan::pending_session_bytes(2, 0, false, UINT64_MAX, 1) == UINT64_MAX,
+        "first plus additional saturates rather than wrapping");
+  check(plan::pending_session_bytes(2, 0, false, UINT64_MAX - 901, 900) == UINT64_MAX - 1,
+        "a sum one byte under the maximum is exact, not saturated");
+
+  const plan::SessionRoomInputs base = inputs(1200, 0, 300, 0, 2);
+  check(plan::session_room(base).need == 600 && plan::session_room(base).fits(),
+        "no additional bill provided: every session at session_bill, as before");
+  plan::SessionRoomInputs two = base;
+  two.additional_session_bill = 900;
+  check(plan::session_room(two).need == 1200 && plan::session_room(two).fits(),
+        "session_room N=2 at B1/Bn: need is 300 + 900 and fits exactly");
+  two.free = 1199;
+  check(!plan::session_room(two).fits() && plan::session_room(two).shortfall == 1,
+        "session_room N=2 at B1/Bn one byte short");
+  two.additional_session_bill = 0;
+  check(plan::session_room(two).need == 300, "an explicit additional bill of 0 is a real price: only B1 is needed");
+  plan::SessionRoomInputs one = inputs(1 * kGiB, 0, 300, 0, 1);
+  one.additional_session_bill = 900;
+  check(plan::session_room(one).need == 300, "session_room N=1 pays only the first session's bill");
+  one.sessions = 0;
+  check(plan::session_room(one).need == 300, "session_room with 0 sessions pays one first bill");
+  one.sessions = -3;
+  check(plan::session_room(one).need == 300, "session_room with a negative count pays one first bill");
+  plan::SessionRoomInputs none = two;
+  none.total = 0;
+  const plan::SessionRoom unknown = plan::session_room(none);
+  check(!unknown.known && unknown.fits() && unknown.need == 0 && unknown.ledger_budget == 0,
+        "no device reported: an additional bill still binds nothing");
+  plan::SessionRoomInputs huge = inputs(1 * kGiB, 0, UINT64_MAX, 0, 2);
+  huge.additional_session_bill = 1;
+  check(plan::session_room(huge).need == UINT64_MAX, "session_room's first-plus-additional sum saturates");
+  huge.session_bill = 1;
+  huge.sessions = 3;
+  huge.additional_session_bill = UINT64_MAX / 2 + 1;
+  check(plan::session_room(huge).need == UINT64_MAX, "session_room's additional product saturates");
+}
+
+}  // namespace
+
+int main() {
+  check_bill();
+  check_snapshots();
+  check_enough();
+  check_explicit_reserve();
+  check_steady_headroom_pad();
+  check_others_and_warmup();
+  check_no_gpu_and_zero();
+  check_bounds();
+  check_multi_bill();
+  return flyx::test::finish("session_room_test");
+}

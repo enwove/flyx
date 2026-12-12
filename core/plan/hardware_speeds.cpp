@@ -5,6 +5,8 @@
 #include <cmath>
 #include <limits>
 
+#include "flyx/backend_abi.h"
+
 namespace flyx::plan {
 namespace {
 
@@ -32,6 +34,19 @@ double blend_rate(double cur, double obs, double alpha) {
 
 }  // namespace
 
+bool HardwareSpeeds::cold_cpu_executable(int physical_layer) const {
+  if (physical_layer < 0 || size_t(physical_layer) >= cold_layer_caps.size()) return false;
+  return (cold_layer_caps[size_t(physical_layer)] & FLYX_COLD_CAP_CPU_GATE_UP) != 0;
+}
+
+bool HardwareSpeeds::cold_cpu_auto_eligible(int physical_layer) const {
+  constexpr uint32_t kNeed = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
+  if (!cpu_cold_bit_exact_with_gpu || physical_layer < 0 || size_t(physical_layer) >= cold_layer_caps.size()) {
+    return false;
+  }
+  return (cold_layer_caps[size_t(physical_layer)] & kNeed) == kNeed;
+}
+
 HardwareSpeeds HardwareSpeeds::conservative_defaults() {
   HardwareSpeeds sp;
   sp.pcie_h2d_bytes_per_ms = 50.0e6;
@@ -48,15 +63,29 @@ HardwareSpeeds HardwareSpeeds::conservative_defaults() {
 }
 
 double HardwareSpeeds::effective_host_ddr_bytes_per_ms() const {
-  double peak_ddr = 0.0;
+  // Derived capacity estimate, not an explicit cap: the maximum DDR bytes/ms any single finite-positive
+  // evidence window demonstrates. A contention-curve point sums its GPU+CPU reads (one joint window);
+  // write-combined stage/decode-copy payloads cross DDR twice (read + write), so each counts x2; exclusive
+  // H2D/D2H DMA counts x1. Evidence from different windows is never summed. Negative, non-finite, and
+  // overflowing candidates are ignored; no valid evidence yields 0. Host-read/mapped rates are not
+  // evidence here: they stay outside the priced ring model that consumes this estimate.
+  double peak = 0.0;
+  auto consider = [&peak](double rate, double multiplier) {
+    if (!std::isfinite(rate) || !(rate > 0.0)) return;
+    const double candidate = rate * multiplier;
+    if (std::isfinite(candidate) && candidate > peak) peak = candidate;
+  };
   for (const auto& pt : ddr_contention_curve) {
-    const double sum = std::max(0.0, pt.gpu_read_bytes_per_ms) + std::max(0.0, pt.cpu_read_bytes_per_ms);
-    if (std::isfinite(sum) && sum > peak_ddr) peak_ddr = sum;
+    if (!std::isfinite(pt.gpu_read_bytes_per_ms) || !std::isfinite(pt.cpu_read_bytes_per_ms) ||
+        pt.gpu_read_bytes_per_ms < 0.0 || pt.cpu_read_bytes_per_ms < 0.0)
+      continue;
+    consider(pt.gpu_read_bytes_per_ms + pt.cpu_read_bytes_per_ms, 1.0);
   }
-  if (peak_ddr > kMinRate) return peak_ddr;
-  // Write-Combined pageable->pinned copy crosses DDR twice (1x read + 1x write).
-  const double copy_rate = std::max(decode_copy_bytes_per_ms, stage_bytes_per_ms);
-  return (copy_rate > kMinRate && std::isfinite(copy_rate)) ? (2.0 * copy_rate) : 0.0;
+  consider(pcie_h2d_bytes_per_ms, 1.0);
+  consider(pcie_d2h_bytes_per_ms, 1.0);
+  consider(stage_bytes_per_ms, 2.0);
+  consider(decode_copy_bytes_per_ms, 2.0);
+  return peak;
 }
 
 double HardwareSpeeds::query_metric(interfaces::MetricId id) const {
@@ -108,38 +137,44 @@ double HardwareSpeeds::effective_flops_per_ms(int rows) const {
 }
 
 double HardwareSpeeds::price_step_compute_ms(const StepWorkEstimate& work, int rows) const {
-  const double hbm_rate = std::max(gpu_hbm_bytes_per_ms, kMinRate);
+  return step_compute_parts(work, rows).priced_ms;
+}
+
+PrefillStepSpeeds::StepParts HardwareSpeeds::step_compute_parts(const StepWorkEstimate& work, int rows) const {
+  PrefillStepSpeeds::StepParts p;
+  p.hbm_bytes_per_ms = std::max(gpu_hbm_bytes_per_ms, kMinRate);
   const double gemm_rate = std::max(effective_flops_per_ms(rows), kMinRate);
   const double attn_rate = (gpu_attn_flops_per_ms > 0.0) ? gpu_attn_flops_per_ms : gemm_rate;
 
   const double gemm_flops = std::max(0.0, work.compute_flops - work.attn_flops);
-  const double gemm_compute_ms = gemm_flops / gemm_rate;
-  const double attn_compute_ms = std::max(0.0, work.attn_flops) / std::max(attn_rate, kMinRate);
-  const double kv_mem_ms = std::max(0.0, work.kv_read_bytes) / hbm_rate;
-  const double ffn_mem_ms = (std::max(0.0, work.weight_read_bytes) + std::max(0.0, work.act_bytes)) / hbm_rate;
+  p.gemm_compute_ms = gemm_flops / gemm_rate;
+  p.attn_compute_ms = std::max(0.0, work.attn_flops) / std::max(attn_rate, kMinRate);
+  p.kv_bytes = std::max(0.0, work.kv_read_bytes);
+  p.weight_bytes = std::max(0.0, work.weight_read_bytes);
+  p.act_bytes = std::max(0.0, work.act_bytes);
 
   // Attention (KV read + SDPA) runs sequentially before the MoE router; only GPU hot FFN/MoE overlaps CPU cold MoE.
-  const double attn_ms = std::max(attn_compute_ms, kv_mem_ms);
-  const double ffn_gpu_ms = std::max(gemm_compute_ms, ffn_mem_ms);
-  const double floor_ms = std::max(0.0, gpu_launch_overhead_ms) * double(std::max(work.launch_count, 1));
-  double ffn_ms = ffn_gpu_ms;
-
+  p.floor_ms = std::max(0.0, gpu_launch_overhead_ms) * double(std::max(work.launch_count, 1));
   if (work.cold_weight_bytes > 0.0) {
-    const double cpu_ms = price_host_compute_ms(uint64_t(std::ceil(work.cold_weight_bytes)),
-                                                uint64_t(std::ceil(std::max(0.0, work.row_handoff_bytes))),
-                                                std::max(0.0, work.cold_flops));
     // CPU cold experts overlap only with GPU hot FFN/MoE (never with Attention's preceding KV read).
-    ffn_ms = std::max(ffn_gpu_ms, cpu_ms);
+    p.has_cpu_cold = true;
+    p.cpu_cold_ms = price_host_compute_ms(uint64_t(std::ceil(work.cold_weight_bytes)),
+                                          uint64_t(std::ceil(std::max(0.0, work.row_handoff_bytes))),
+                                          std::max(0.0, work.cold_flops));
   }
-  const double step_ms = attn_ms + ffn_ms + floor_ms;
-  return std::max(step_ms, 1e-4);
+  p.priced_ms = p.price_ms(0.0, 0.0);
+  return p;
+}
+
+double HardwareSpeeds::mapped_read_bytes_per_ms() const {
+  return (pcie_mapped_bytes_per_ms > 0.0)
+             ? pcie_mapped_bytes_per_ms
+             : ((host_read_bytes_per_ms > 0.0) ? host_read_bytes_per_ms : pcie_h2d_bytes_per_ms);
 }
 
 double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
   if (read_in_place_bytes == 0) return 0.0;
-  const double rate = (pcie_mapped_bytes_per_ms > 0.0)
-                          ? pcie_mapped_bytes_per_ms
-                          : ((host_read_bytes_per_ms > 0.0) ? host_read_bytes_per_ms : pcie_h2d_bytes_per_ms);
+  const double rate = mapped_read_bytes_per_ms();
   if (!(rate > 0.0)) return 0.0;
   return double(read_in_place_bytes) / rate;
 }
@@ -320,110 +355,168 @@ double HardwareSpeeds::price_transition_ms(const TransitionBytes& tr) const {
   return price_transition_components(tr).total_ms;
 }
 
+namespace {
+
+constexpr int kWideCalibrationRows = 512;  // a pass this wide rescales the GEMM curve; a narrower one refines an anchor
+// The most of a compute window held at current rates (attention at its rate, memory-bound bytes at HBM) when GEMM is
+// fitted from the rest.  Past it the held parts' own errors would dominate: GEMM and attention are not separable from
+// that window, and it fits neither.
+constexpr double kMaxHeldShare = 0.25;
+constexpr double kVersionDrift = 0.15;
+constexpr size_t kMaxGemmAnchors = 16;
+
+bool rate_drifted(double cur, double anchor) {
+  return cur > 0.0 && anchor > 0.0 && std::abs(cur - anchor) / anchor >= kVersionDrift;
+}
+
+// The price `rows` had when plans were last versioned: kept the first time each anchor width is seen.
+void note_version_price(std::vector<ComputeAnchor>* snap, int rows, double flops_per_ms) {
+  for (const auto& s : *snap) {
+    if (s.rows == rows) return;
+  }
+  snap->push_back({rows, flops_per_ms});
+}
+
+bool anchors_drifted(const std::vector<ComputeAnchor>& cur, const std::vector<ComputeAnchor>& snap) {
+  for (const auto& a : cur) {
+    for (const auto& s : snap) {
+      if (s.rows == a.rows && rate_drifted(a.flops_per_ms, s.flops_per_ms)) return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 bool HardwareSpeeds::ingest(const ExecutionMetrics& m) {
+  // Version anchors not yet set take the rates before this sample, so the sample's own change counts as drift.
+  auto seed = [](double cur, double* anchor) {
+    if (!(*anchor > 0.0)) *anchor = cur;
+  };
+  seed(pcie_h2d_bytes_per_ms, &version_anchor_h2d);
+  seed(pcie_d2h_bytes_per_ms, &version_anchor_d2h);
+  seed(stage_bytes_per_ms, &version_anchor_stage);
+  seed(gpu_hbm_bytes_per_ms, &version_anchor_hbm);
+  seed(gpu_compute_flops_per_ms, &version_anchor_compute);
+  for (const auto& a : gemm_anchors) note_version_price(&version_anchor_gemm, a.rows, a.flops_per_ms);
+
+  // A sample revises prices only where a fit moved what pricing reads (a blend landing where it started moved
+  // nothing), and once per window however many of its fits did.
   bool updated = false;
-  if (m.h2d_bytes >= (1ull << 20) && m.h2d_ms > 0.05) {
+  auto refit = [&updated](double* rate, double next) {
+    if (next != *rate) {
+      *rate = next;
+      updated = true;
+    }
+  };
+  // Copies: H2D/D2H only from a window where no staging shared host DDR with them and no kernel's mapped reads shared
+  // the link; staging only from its pipeline's exclusive wall window.
+  const bool link_alone = m.stage_bytes == 0 && !m.host_in_kernels;
+  if (link_alone && m.h2d_bytes >= (1ull << 20) && m.h2d_ms > 0.05) {
     const double obs = safe_rate(double(m.h2d_bytes), m.h2d_ms);
-    if (obs > 0.0) {
-      pcie_h2d_bytes_per_ms = blend_rate(pcie_h2d_bytes_per_ms, obs, kOnlineEwmaAlpha);
-      updated = true;
-    }
+    if (obs > 0.0) refit(&pcie_h2d_bytes_per_ms, blend_rate(pcie_h2d_bytes_per_ms, obs, kOnlineEwmaAlpha));
   }
-  if (m.d2h_bytes >= (1ull << 20) && m.d2h_ms > 0.05) {
+  if (link_alone && m.d2h_bytes >= (1ull << 20) && m.d2h_ms > 0.05) {
     const double obs = safe_rate(double(m.d2h_bytes), m.d2h_ms);
-    if (obs > 0.0) {
-      pcie_d2h_bytes_per_ms = blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha);
-      updated = true;
-    }
+    if (obs > 0.0) refit(&pcie_d2h_bytes_per_ms, blend_rate(pcie_d2h_bytes_per_ms, obs, kOnlineEwmaAlpha));
   }
-  if (m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
+  if (m.stage_exclusive && m.stage_bytes >= (1ull << 20) && m.stage_ms > 0.05) {
     const double obs = safe_rate(double(m.stage_bytes), m.stage_ms);
-    if (obs > 0.0) {
-      stage_bytes_per_ms = blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha);
-      updated = true;
-    }
+    if (obs > 0.0) refit(&stage_bytes_per_ms, blend_rate(stage_bytes_per_ms, obs, kOnlineEwmaAlpha));
   }
-  if (m.compute_ms > 0.1 && m.rows > 0) {
-    if (m.is_decode_round && m.total_weight_bytes > 0.0) {
+
+  if (m.is_decode_round) {
+    // The producer sets bytes only for a plain round with weights and K/V all on the device.
+    if (!m.host_in_kernels && m.total_weight_bytes > 0.0 && m.compute_ms > 0.1 && m.rows > 0) {
       const double obs_bw = safe_rate(m.total_weight_bytes, m.compute_ms);
-      if (obs_bw > 0.0) {
-        gpu_hbm_bytes_per_ms = blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha);
-        updated = true;
-      }
-    } else if (!m.is_decode_round && m.total_flops > 0.0) {
-      const double obs_flops = safe_rate(m.total_flops, m.compute_ms);
-      if (obs_flops > 0.0) {
-        if (m.rows >= 512) {
-          // Converge briskly on the first real wide compute pass (replacing the heuristic seed), then apply gentle
-          // EWMA refinement so transient load jitter never whipsaws the model's compute efficiency curve.
-          // Normalize the observation by the curve's utilization at m.rows so wide-row peaks stay consistent.
-          const double old_compute = gpu_compute_flops_per_ms;
-          const double cur_util =
-              (old_compute > kMinRate) ? std::clamp(effective_flops_per_ms(m.rows) / old_compute, 0.20, 1.0) : 1.0;
-          const double implied_peak = obs_flops / cur_util;
-          const double alpha = (online_wide_samples == 0) ? 0.55 : kOnlineEwmaAlpha;
-          // On the first wide sample replacing an unmeasured heuristic seed, converge linearly without Huber damping;
-          // subsequent steady-state samples use the Huber-bounded log-space filter to reject transient spikes.
-          double new_compute = old_compute;
-          if (online_wide_samples == 0 && old_compute > kMinRate) {
-            const double clamped = std::clamp(implied_peak, old_compute * 0.25, old_compute * 4.0);
-            new_compute = std::max(old_compute * (1.0 - alpha) + clamped * alpha, kMinRate);
-          } else {
-            new_compute = std::max(blend_rate(old_compute, implied_peak, alpha), kMinRate);
-          }
-          gpu_compute_flops_per_ms = new_compute;
-          if (old_compute > kMinRate) {
-            const double ratio = new_compute / old_compute;
-            for (auto& a : gemm_anchors) {
-              a.flops_per_ms = std::max(a.flops_per_ms * ratio, kMinRate);
-            }
-            if (gpu_attn_flops_per_ms > kMinRate) {
-              gpu_attn_flops_per_ms = std::max(gpu_attn_flops_per_ms * ratio, kMinRate);
-            }
-          }
-          ++online_wide_samples;
-        } else {
-          // Narrow prefill pass (< 512 rows): refine the matching low-row utilization anchor only.
-          bool matched = false;
-          for (auto& a : gemm_anchors) {
-            if (a.rows == m.rows) {
-              a.flops_per_ms = blend_rate(a.flops_per_ms, obs_flops, kOnlineEwmaAlpha);
-              matched = true;
-              break;
-            }
-          }
-          if (!matched && gemm_anchors.size() < 16) {
-            gemm_anchors.push_back({m.rows, obs_flops});
-            std::sort(gemm_anchors.begin(), gemm_anchors.end(),
-                      [](const ComputeAnchor& x, const ComputeAnchor& y) { return x.rows < y.rows; });
-          }
+      if (obs_bw > 0.0) refit(&gpu_hbm_bytes_per_ms, blend_rate(gpu_hbm_bytes_per_ms, obs_bw, kOnlineEwmaAlpha));
+    }
+  } else if (m.compute_events && !m.host_in_kernels && m.compute_ms > 0.1 && m.rows > 0 && m.total_flops > 0.0 &&
+             std::isfinite(m.total_flops) && std::isfinite(m.compute_ms)) {
+    // GEMM is fitted from what is left of the window once its other work is held at its current price: attention
+    // (never rescaled by a GEMM sample) and memory-bound reads.  A narrower last slice is priced at its own width.
+    const double attn = std::clamp(m.attn_flops, 0.0, m.total_flops);
+    const double gemm = m.total_flops - attn;
+    const bool has_tail = m.tail_rows > 0 && m.tail_rows < m.rows;
+    const double tail = has_tail ? std::clamp(m.tail_flops, 0.0, gemm) : 0.0;
+    const double gemm_rate = effective_flops_per_ms(m.rows);
+    const double attn_rate = (gpu_attn_flops_per_ms > kMinRate) ? gpu_attn_flops_per_ms : gemm_rate;  // as priced
+    const double held_ms = (attn > 0.0 ? attn / std::max(attn_rate, kMinRate) : 0.0) +
+                           std::max(0.0, m.held_hbm_bytes) / std::max(gpu_hbm_bytes_per_ms, kMinRate);
+    const double gemm_ms = m.compute_ms - held_ms;
+    const double priced_gemm_ms =
+        (gemm - tail) / std::max(gemm_rate, kMinRate) +
+        (tail > 0.0 ? tail / std::max(effective_flops_per_ms(m.tail_rows), kMinRate) : 0.0);
+    // > 1: the GEMM curve is faster than it is priced.
+    const double scale = (gemm > 0.0 && gemm_rate > kMinRate && held_ms <= kMaxHeldShare * m.compute_ms)
+                             ? priced_gemm_ms / gemm_ms
+                             : 0.0;
+    if (scale > 0.0 && std::isfinite(scale)) {
+      if (m.rows >= kWideCalibrationRows) {
+        // Converge briskly on the first real wide pass (replacing the heuristic seed), then gentle Huber-bounded EWMA
+        // so transient jitter never whipsaws the curve, which is rescaled as a whole (its shape is the probe's).
+        const double old_compute = gpu_compute_flops_per_ms;
+        const double implied_peak = old_compute * scale;
+        const double alpha = (online_wide_samples == 0) ? 0.55 : kOnlineEwmaAlpha;
+        const double new_compute =
+            (online_wide_samples == 0)
+                ? std::max(old_compute * (1.0 - alpha) +
+                               std::clamp(implied_peak, old_compute * 0.25, old_compute * 4.0) * alpha,
+                           kMinRate)
+                : std::max(blend_rate(old_compute, implied_peak, alpha), kMinRate);
+        refit(&gpu_compute_flops_per_ms, new_compute);
+        const double ratio = new_compute / old_compute;
+        for (auto& a : gemm_anchors) refit(&a.flops_per_ms, std::max(a.flops_per_ms * ratio, kMinRate));
+        ++online_wide_samples;  // a wide pass seen, whether or not it moved the curve
+      } else if (!has_tail) {
+        // Narrow pass: refine the anchor at its width.  A new anchor only inside the measured curve: past the widest
+        // anchor effective_flops_per_ms holds the last one flat, so a lone narrow point would price every wider pass.
+        const double obs = gemm / gemm_ms;
+        size_t i = 0;  // gemm_anchors is sorted by rows
+        while (i < gemm_anchors.size() && gemm_anchors[i].rows < m.rows) ++i;
+        bool touched = false, inserted = false;
+        double before = 0.0;  // an existing anchor's rate before the sample
+        if (i < gemm_anchors.size() && gemm_anchors[i].rows == m.rows) {
+          before = gemm_anchors[i].flops_per_ms;
+          gemm_anchors[i].flops_per_ms = blend_rate(before, obs, kOnlineEwmaAlpha);
+          touched = true;
+        } else if (i < gemm_anchors.size() && gemm_anchors.size() < kMaxGemmAnchors) {  // a wider anchor exists
+          // From the width's interpolated price, Huber-bounded like any update: one outlier cannot set a new point.
+          note_version_price(&version_anchor_gemm, m.rows, gemm_rate);
+          gemm_anchors.insert(gemm_anchors.begin() + std::ptrdiff_t(i),
+                              ComputeAnchor{m.rows, blend_rate(gemm_rate, obs, kOnlineEwmaAlpha)});
+          touched = inserted = true;
         }
-        updated = true;
+        if (touched) {
+          // Keep the curve monotone in rows (effective_flops_per_ms's contract): between its neighbours' rates.
+          const double lo = (i > 0) ? gemm_anchors[i - 1].flops_per_ms : kMinRate;
+          const double hi = (i + 1 < gemm_anchors.size()) ? gemm_anchors[i + 1].flops_per_ms
+                                                          : std::numeric_limits<double>::infinity();
+          gemm_anchors[i].flops_per_ms = std::max(std::min(std::max(gemm_anchors[i].flops_per_ms, lo), hi), kMinRate);
+          // A new anchor is a new knot, a revision at any rate: the curve beside it is now interpolated from it (equal
+          // to before only up to rounding).  An existing one revises only if it moved; held at a neighbour, it did not.
+          if (inserted || gemm_anchors[i].flops_per_ms != before) updated = true;
+        }
       }
     }
   }
+
   if (updated) {
     ++online_samples;
-    auto drifted = [](double cur, double& anchor) -> bool {
-      if (!(cur > 0.0)) return false;
-      if (!(anchor > 0.0)) {
-        anchor = cur;
-        return false;
-      }
-      const double rel = std::abs(cur - anchor) / anchor;
-      return rel >= 0.15;
-    };
-    const bool significant = drifted(pcie_h2d_bytes_per_ms, version_anchor_h2d) ||
-                             drifted(pcie_d2h_bytes_per_ms, version_anchor_d2h) ||
-                             drifted(stage_bytes_per_ms, version_anchor_stage) ||
-                             drifted(gpu_hbm_bytes_per_ms, version_anchor_hbm) ||
-                             drifted(gpu_compute_flops_per_ms, version_anchor_compute);
+    ++price_revision;
+    const bool significant = rate_drifted(pcie_h2d_bytes_per_ms, version_anchor_h2d) ||
+                             rate_drifted(pcie_d2h_bytes_per_ms, version_anchor_d2h) ||
+                             rate_drifted(stage_bytes_per_ms, version_anchor_stage) ||
+                             rate_drifted(gpu_hbm_bytes_per_ms, version_anchor_hbm) ||
+                             rate_drifted(gpu_compute_flops_per_ms, version_anchor_compute) ||
+                             anchors_drifted(gemm_anchors, version_anchor_gemm);
     if (significant) {
       version_anchor_h2d = pcie_h2d_bytes_per_ms;
       version_anchor_d2h = pcie_d2h_bytes_per_ms;
       version_anchor_stage = stage_bytes_per_ms;
       version_anchor_hbm = gpu_hbm_bytes_per_ms;
       version_anchor_compute = gpu_compute_flops_per_ms;
+      version_anchor_gemm = gemm_anchors;
       ++version;
     }
   }
@@ -530,31 +623,40 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
     return out;
   }
 
-  // Fallback derived strictly from the manifest's declared ResourceObjects (works for EVERY model family).
+  // Fallback derived strictly from the manifest's declared ResourceObjects (works for EVERY model family).  Every
+  // weight and K/V byte below comes from one use, so the per-use split is exact (use_read_bytes).
   uint64_t dense_bytes = 0;
   uint64_t expert_bytes = 0;
   uint64_t expert_in_place_bytes = 0;
   uint64_t kv_bytes = 0;
   uint64_t row_bytes = 0;
-  for (const auto& u : st.uses) {
+  const bool experts_in_place = rows <= FLYX_MAX_ROWS;  // which expert bytes weight_read_bytes counts, below
+  out.use_read_bytes.assign(st.uses.size(), 0.0);
+  for (size_t i = 0; i < st.uses.size(); ++i) {
+    const auto& u = st.uses[i];
     if (u.object < 0 || size_t(u.object) >= manifest.objects.size()) continue;
     const auto& obj = manifest.objects[size_t(u.object)];
+    const uint64_t in_place_or_bytes = u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
     switch (obj.kind) {
       case interfaces::ObjectKind::dense_weights:
       case interfaces::ObjectKind::embed_weights:
       case interfaces::ObjectKind::head_weights:
       case interfaces::ObjectKind::drafter_weights:
         dense_bytes += u.bytes;
+        out.use_read_bytes[i] = double(u.bytes);
         break;
       case interfaces::ObjectKind::expert_group:
         expert_bytes += u.bytes;
-        expert_in_place_bytes += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+        expert_in_place_bytes += in_place_or_bytes;
+        out.use_read_bytes[i] = double(experts_in_place ? in_place_or_bytes : u.bytes);
         break;
       case interfaces::ObjectKind::kv_exact:
-        kv_bytes += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+        kv_bytes += in_place_or_bytes;
+        out.use_read_bytes[i] = double(in_place_or_bytes);
         break;
       case interfaces::ObjectKind::kv_draft:
         kv_bytes += u.bytes;
+        out.use_read_bytes[i] = double(u.bytes);
         break;
       case interfaces::ObjectKind::row_result:
       case interfaces::ObjectKind::feature_tap:
@@ -568,7 +670,7 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
   // Convert weight bytes to approximate parameter count (assuming ~0.6–1.0 B/param quantized average when exact
   // LayerWork is absent) so roofline compute scales accurately with rows x weight size.
   const double active_weight_bytes =
-      double(dense_bytes) + (rows <= FLYX_MAX_ROWS ? double(expert_in_place_bytes) : double(expert_bytes));
+      double(dense_bytes) + (experts_in_place ? double(expert_in_place_bytes) : double(expert_bytes));
   out.weight_read_bytes = active_weight_bytes;
   out.kv_read_bytes = double(kv_bytes);
   out.act_bytes = double(row_bytes);
@@ -578,7 +680,7 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
     out.launch_count = 1;
   } else if (st.kind == interfaces::StepKind::head) {
     // Head runs on 1 row in prefill, `rows` in decode; ~2 FLOPs per weight element.
-    const double head_rows = (rows > FLYX_MAX_ROWS) ? 1.0 : double(rows);
+    const double head_rows = step_prices_as_prefill(st, rows) ? 1.0 : double(rows);
     out.compute_flops = 2.0 * head_rows * (double(dense_bytes) * 1.25);
     out.launch_count = 2;
   } else {
@@ -588,8 +690,8 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
     const double moe_eff_params = double(expert_bytes) * 1.6 * (rows > FLYX_MAX_ROWS ? 0.08 : 0.0625);
     const double gemm_flops = 2.0 * double(rows) * (dense_params + moe_eff_params);
     const double eff_ctx =
-        (rows > FLYX_MAX_ROWS) ? (double(std::max<int64_t>(ctx_pos, 0)) + 0.5 * double(rows))
-                               : double(std::max<int64_t>(ctx_pos, 1));
+        step_prices_as_prefill(st, rows) ? (double(std::max<int64_t>(ctx_pos, 0)) + 0.5 * double(rows))
+                                         : double(std::max<int64_t>(ctx_pos, 1));
     const double kv_scale = (kv_bytes > 0) ? double(kv_bytes) : (eff_ctx * 512.0);
     const double attn_flops = (kv_bytes > 0 || ctx_pos > 0) ? (2.0 * double(rows) * kv_scale * 0.5) : 0.0;
     out.compute_flops = gemm_flops + attn_flops;
@@ -598,6 +700,118 @@ StepWorkEstimate estimate_manifest_step_work(const interfaces::ResourceManifest&
   }
   return out;
 }
+
+namespace {
+
+bool is_weight_read_kind(interfaces::ObjectKind k) {
+  using interfaces::ObjectKind;
+  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+}
+
+bool is_kv_read_kind(interfaces::ObjectKind k) {
+  return k == interfaces::ObjectKind::kv_exact || k == interfaces::ObjectKind::kv_draft;
+}
+
+// Appends step s's in-place credits (PrefillStepSpeeds::hbm_credits) and closes its range.  The link bytes follow the
+// walk's Keep::host_read rule (resource_walk.cpp): a step's uses of one piece (object, slice) are one read of the sum
+// of their read_in_place_bytes, else of the hull of their non-empty read ranges.  A piece's credit is what the estimate
+// counted for those uses (use_read_bytes), at most its link bytes: the bytes both prices would read, once each.
+bool append_step_hbm_credits(const interfaces::ResourceManifest& m, const interfaces::ResourceStep& st,
+                             const StepWorkEstimate& w, size_t s, std::vector<size_t>* order, PrefillStepSpeeds* out,
+                             std::string* err) {
+  auto refuse = [&](const std::string& why) {
+    if (err) *err = "build_step_speeds_from_hardware: step " + std::to_string(s) + " (" + st.name + "): " + why;
+    return false;
+  };
+  auto kind_of = [&](const interfaces::StepUse& u, interfaces::ObjectKind* k) {
+    if (u.object < 0 || size_t(u.object) >= m.objects.size()) return false;
+    *k = m.objects[size_t(u.object)].kind;
+    return true;
+  };
+  auto close = [&] {
+    out->hbm_credit_begin.push_back(uint32_t(out->hbm_credits.size()));
+    return true;
+  };
+  if (w.use_read_bytes.empty()) {
+    for (const auto& u : st.uses) {
+      interfaces::ObjectKind k;
+      if (kind_of(u, &k) && (is_weight_read_kind(k) || is_kv_read_kind(k))) {
+        ++out->hbm_unattributed_steps;
+        break;
+      }
+    }
+    return close();
+  }
+  if (w.use_read_bytes.size() != st.uses.size()) {
+    return refuse("use_read_bytes has " + std::to_string(w.use_read_bytes.size()) + " entries for " +
+                  std::to_string(st.uses.size()) + " uses");
+  }
+  double weight_sum = 0.0;
+  double kv_sum = 0.0;
+  for (size_t i = 0; i < st.uses.size(); ++i) {
+    const double b = w.use_read_bytes[i];
+    if (!std::isfinite(b) || b < 0.0) return refuse("a use_read_bytes entry is negative or not finite");
+    if (b == 0.0) continue;
+    interfaces::ObjectKind k;
+    if (kind_of(st.uses[i], &k) && is_weight_read_kind(k)) {
+      weight_sum += b;
+    } else if (kind_of(st.uses[i], &k) && is_kv_read_kind(k)) {
+      kv_sum += b;
+    } else {
+      return refuse("use_read_bytes credits a use that reads neither weights nor K/V");
+    }
+  }
+  auto within = [](double part, double total) {
+    const double t = std::max(0.0, total);
+    return part <= t + 1e-9 * std::max(1.0, t);
+  };
+  if (!within(weight_sum, w.weight_read_bytes)) return refuse("use_read_bytes states more than weight_read_bytes");
+  if (!within(kv_sum, w.kv_read_bytes)) return refuse("use_read_bytes states more than kv_read_bytes");
+
+  order->clear();
+  for (size_t i = 0; i < st.uses.size(); ++i) {
+    interfaces::ObjectKind k;
+    if (kind_of(st.uses[i], &k)) order->push_back(i);
+  }
+  std::sort(order->begin(), order->end(), [&](size_t a, size_t b) {
+    const auto& x = st.uses[a];
+    const auto& y = st.uses[b];
+    if (x.object != y.object) return x.object < y.object;
+    if (x.slice != y.slice) return x.slice < y.slice;
+    return a < b;
+  });
+  for (size_t j = 0; j < order->size();) {
+    const int object = st.uses[(*order)[j]].object;
+    PrefillStepSpeeds::HbmCredit c;
+    c.object = object;
+    c.kv = is_kv_read_kind(m.objects[size_t(object)].kind);
+    while (j < order->size() && st.uses[(*order)[j]].object == object) {
+      const int slice = st.uses[(*order)[j]].slice;
+      uint64_t in_place = 0, lo = 0, hi = 0;
+      bool ranged = false;
+      double counted = 0.0;
+      for (; j < order->size() && st.uses[(*order)[j]].object == object && st.uses[(*order)[j]].slice == slice; ++j) {
+        const size_t i = (*order)[j];
+        const auto& u = st.uses[i];
+        in_place += u.read_in_place_bytes;
+        if (u.bytes > 0) {
+          lo = ranged ? std::min(lo, u.offset) : u.offset;
+          hi = ranged ? std::max(hi, u.offset + u.bytes) : u.offset + u.bytes;
+          ranged = true;
+        }
+        counted += w.use_read_bytes[i];
+      }
+      const uint64_t link = in_place ? in_place : hi - lo;
+      c.mapped_bytes += link;
+      c.credit_bytes += std::min(counted, double(link));
+    }
+    if (c.mapped_bytes > 0) out->hbm_credits.push_back(c);
+  }
+  return close();
+}
+
+}  // namespace
 
 bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifest, const HardwareSpeeds& speeds,
                                      const StepWorkEstimateFn& work_fn, PrefillStepSpeeds* out, std::string* err) {
@@ -623,10 +837,11 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
   out->decode_pageable_copy_bytes_per_ms =
       (speeds.decode_copy_bytes_per_ms > 0.0) ? speeds.decode_copy_bytes_per_ms : out->stage_bytes_per_ms;
   out->host_ddr_bytes_per_ms = speeds.effective_host_ddr_bytes_per_ms();
+  out->pcie_mapped_bytes_per_ms = speeds.mapped_read_bytes_per_ms();  // price_host_read_ms's rate (H2D when unmeasured)
   out->vmm = speeds.vmm;
   out->step_compute_ms.resize(manifest.steps.size(), 0.0);
 
-  // Track cumulative chunk rows per visit so attention sees realistic context length.
+  // A manifest that states no position: chunk starts from the visit-0 rows (relative to the request, one per chunk).
   std::vector<int> chunk_rows;
   for (const auto& st : manifest.steps) {
     if (st.chunk >= 0 && size_t(st.chunk) >= chunk_rows.size()) chunk_rows.resize(size_t(st.chunk) + 1, 0);
@@ -642,15 +857,21 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
   std::vector<int64_t> chunk_base(chunk_rows.size(), 0);
   for (size_t c = 1; c < chunk_rows.size(); ++c) chunk_base[c] = chunk_base[c - 1] + chunk_rows[c - 1];
 
+  out->step_parts.reserve(manifest.steps.size());
+  out->hbm_credit_begin.reserve(manifest.steps.size() + 1);
+  out->hbm_credit_begin.push_back(0);
+  std::vector<size_t> order;  // a step's uses by piece (object, slice), then position
   for (size_t s = 0; s < manifest.steps.size(); ++s) {
     const auto& st = manifest.steps[s];
     const int r = std::max(st.rows, 1);
-    const int64_t ctx_pos =
-        (st.chunk >= 0 && size_t(st.chunk) < chunk_base.size()) ? chunk_base[size_t(st.chunk)] : 0;
+    const int64_t ctx_pos = step_pricing_position(
+        st, (st.chunk >= 0 && size_t(st.chunk) < chunk_base.size()) ? chunk_base[size_t(st.chunk)] : 0);
     const StepWorkEstimate w = work_fn ? work_fn(int(s), r, ctx_pos)
                                        : estimate_manifest_step_work(manifest, int(s), ctx_pos, nullptr);
-    out->step_compute_ms[s] = speeds.price_step_compute_ms(w, r);
+    out->step_parts.push_back(speeds.step_compute_parts(w, r));
+    out->step_compute_ms[s] = out->step_parts.back().priced_ms;  // == price_step_compute_ms(w, r)
     ++out->stats.exact_stages;
+    if (!append_step_hbm_credits(manifest, st, w, s, &order, out, err)) return false;
   }
   return true;
 }

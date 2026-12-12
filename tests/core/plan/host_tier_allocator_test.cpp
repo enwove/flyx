@@ -6,9 +6,13 @@
 #include "core/plan/residency_solver.h"
 #include "core/plan/unified_planner.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <cstdlib>
+#include <random>
+#include <string>
 #include <vector>
 
 namespace {
@@ -161,7 +165,7 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   WalkOptions wopt;
   wopt.held_granule_bytes = 2ull << 20;
 
-  // Case 1: All pinned (p = 0) -> DDR5 contention model MUST leave pass_ms 100% identical!
+  // Case 1: All pinned (p = 0) -> H2D alone (54 GB/s of DDR) stays under the 76 GB/s cap: pass_ms is unchanged.
   WalkPlan wp_pin;
   wp_pin.keep.assign(6, Keep::streamed);
   wp_pin.host_pageable.assign(6, 0);
@@ -174,7 +178,8 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   CHECK(pt_pin_0.valid && pt_pin_1.valid);
   CHECK(std::fabs(pt_pin_0.pass_ms - pt_pin_1.pass_ms) < 1e-9);
 
-  // Case 2: All pageable (p = 1) -> concurrent staging + H2D DMA derates H2D toward B_DDR5 / 3 = 25.33 GB/s!
+  // Case 2: All pageable (p = 1) -> staging (2 x 24 = 48 GB/s of DDR) and H2D (54 GB/s) want 102 GB/s of the 76 GB/s
+  // cap; max-min gives each lane 38 GB/s, so every pull that overlaps a stage runs at 38 GB/s instead of 54.
   WalkPlan wp_pg = wp_pin;
   wp_pg.host_pageable.assign(6, 1);
   wp_pg.stage_ahead = 1;
@@ -185,6 +190,71 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
   CHECK(pt_pg_0.valid && pt_pg_1.valid);
   CHECK(pt_pg_1.h2d_total_ms > pt_pg_0.h2d_total_ms * 1.3);
   CHECK(pt_pg_1.pass_ms >= pt_pg_0.pass_ms);
+
+  // Derived estimate: maximum of one window's evidence, never a sum across windows.
+  {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    HardwareSpeeds probe;  // all rates zero: no evidence
+    CHECK(probe.effective_host_ddr_bytes_per_ms() == 0.0);
+
+    // No curve: fast exclusive H2D (x1) beats the WC copies (stage x2 = 48, decode_copy x2 = 50).
+    probe.pcie_h2d_bytes_per_ms = 90.0e6;
+    probe.pcie_d2h_bytes_per_ms = 40.0e6;
+    probe.stage_bytes_per_ms = 24.0e6;
+    probe.decode_copy_bytes_per_ms = 25.0e6;
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 90.0e6) < 1e3);
+    // Weak curve (sum 30) must not mask the faster DMA evidence.
+    probe.ddr_contention_curve = {{2, 10.0e6, 20.0e6}};
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 90.0e6) < 1e3);
+    // Reverse DMA direction: D2H alone at x1.
+    probe.pcie_h2d_bytes_per_ms = 0.0;
+    probe.pcie_d2h_bytes_per_ms = 95.0e6;
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 95.0e6) < 1e3);
+    // Reverse comparison: a stronger joint curve point (GPU+CPU within the point) beats both DMAs.
+    probe.pcie_d2h_bytes_per_ms = 40.0e6;
+    probe.ddr_contention_curve = {{2, 50.0e6, 50.0e6}, {4, 10.0e6, 10.0e6}};
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 100.0e6) < 1e3);
+    // WC payloads count x2 each, but stage and decode_copy windows are not summed (60, not 100+).
+    probe.ddr_contention_curve.clear();
+    probe.pcie_h2d_bytes_per_ms = 50.0e6;
+    probe.pcie_d2h_bytes_per_ms = 0.0;
+    probe.stage_bytes_per_ms = 30.0e6;
+    probe.decode_copy_bytes_per_ms = 20.0e6;
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 60.0e6) < 1e3);
+    probe.stage_bytes_per_ms = 0.0;
+    probe.decode_copy_bytes_per_ms = 45.0e6;
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 90.0e6) < 1e3);
+    // Invalid values (negative/NaN/inf, an overflowing curve point) are ignored; valid D2H wins.
+    probe.stage_bytes_per_ms = nan;
+    probe.decode_copy_bytes_per_ms = -5.0e6;
+    probe.pcie_h2d_bytes_per_ms = inf;
+    probe.pcie_d2h_bytes_per_ms = 33.0e6;
+    probe.ddr_contention_curve = {{2, nan, 100.0e6}, {2, 20.0e6, -1.0}, {2, 1e308, 1e308}, {2, 15.0e6, 15.0e6}};
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 33.0e6) < 1e3);
+    // An overflowing WC candidate (stage x2) is ignored, not clamped into the estimate.
+    probe.ddr_contention_curve.clear();
+    probe.pcie_h2d_bytes_per_ms = 0.0;
+    probe.stage_bytes_per_ms = 1e308;
+    probe.decode_copy_bytes_per_ms = 0.0;
+    CHECK(std::fabs(probe.effective_host_ddr_bytes_per_ms() - 33.0e6) < 1e3);
+    // No valid evidence at all yields 0.
+    probe.pcie_d2h_bytes_per_ms = -1.0;
+    probe.stage_bytes_per_ms = inf;
+    probe.decode_copy_bytes_per_ms = nan;
+    CHECK(probe.effective_host_ddr_bytes_per_ms() == 0.0);
+  }
+
+  // Explicit-cap distinction: unlike the derived 76e6 above (which leaves the pinned-only lane unchanged),
+  // a directly injected low cap strictly limits even that single lane and is never raised toward 54e6.
+  {
+    PrefillStepSpeeds sp_low = sp_noddr;
+    sp_low.host_ddr_bytes_per_ms = 20.0e6;
+    const PassTiming pt_low = price_walk_pass(m, wp_pin, wr_pin, sp_low);
+    CHECK(pt_low.valid);
+    CHECK(pt_low.h2d_total_ms > pt_pin_0.h2d_total_ms * 2.0);
+    CHECK(pt_low.pass_ms > pt_pin_1.pass_ms);
+  }
 }
 
 void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
@@ -308,6 +378,530 @@ void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
   CHECK(!p_exact.kv_indexed);
 }
 
+// ---- In-place reads (Keep::host_read) on the host-to-device link and under the host DDR cap ----
+
+constexpr double kMiB = double(1ull << 20);
+
+bool near_ms(double a, double b, double tol = 1e-9) { return std::fabs(a - b) <= tol; }
+
+bool same_timing(const PassTiming& a, const PassTiming& b) {
+  bool same = a.valid == b.valid && a.total_ms == b.total_ms && a.pass_ms == b.pass_ms &&
+              a.compute_total_ms == b.compute_total_ms && a.exposed_transfer_total_ms == b.exposed_transfer_total_ms &&
+              a.startup_stall_ms == b.startup_stall_ms && a.h2d_total_ms == b.h2d_total_ms &&
+              a.d2h_total_ms == b.d2h_total_ms && a.stage_total_ms == b.stage_total_ms &&
+              a.stage_bytes_total == b.stage_bytes_total && a.steps.size() == b.steps.size();
+  for (size_t s = 0; same && s < a.steps.size(); ++s) {
+    const StepTiming& x = a.steps[s];
+    const StepTiming& y = b.steps[s];
+    same = x.compute_ms == y.compute_ms && x.comp_start_ms == y.comp_start_ms && x.comp_end_ms == y.comp_end_ms &&
+           x.step_ms == y.step_ms && x.exposed_transfer_ms == y.exposed_transfer_ms && x.h2d_ms == y.h2d_ms &&
+           x.d2h_ms == y.d2h_ms && x.stage_ms == y.stage_ms && x.pull_start_ms == y.pull_start_ms &&
+           x.pull_end_ms == y.pull_end_ms && x.stage_start_ms == y.stage_start_ms && x.stage_end_ms == y.stage_end_ms &&
+           x.wb_end_ms == y.wb_end_ms;
+  }
+  return same;
+}
+
+// One step per entry: `read` MiB of a pinned weight read in place (Keep::host_read), `pull` MiB of a pinned weight
+// streamed in (pulled pull_ahead steps before), `kv` MiB of a persistent KV the step writes (D2H after it).
+struct LinkStep {
+  uint64_t read = 0;
+  uint64_t pull = 0;
+  uint64_t kv = 0;
+};
+
+struct LinkPass {
+  ResourceManifest m;
+  WalkPlan wp;
+  WalkResult wr;
+  PrefillStepSpeeds sp;
+};
+
+// H2D and D2H at `h2d` MiB/ms, in-place reads at `mapped` MiB/ms (0: the H2D rate), staging 3 MiB/ms, no DDR cap.
+LinkPass link_pass(const std::vector<LinkStep>& steps, double kernel_ms, int pull_ahead, double h2d, double mapped) {
+  LinkPass p;
+  std::vector<Keep> keep;
+  for (size_t s = 0; s < steps.size(); ++s) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(s);
+    st.visit = int(s);
+    st.physical_layer = int(s);
+    st.rows = 512;
+    auto add = [&](ObjectKind kind, uint64_t mib, int part, Keep how, bool written) {
+      ResourceObject o;
+      o.name = "o" + std::to_string(p.m.objects.size());
+      o.kind = kind;
+      o.owner = {OwnerKind::layer, int(s)};
+      o.part = part;
+      o.bytes = mib << 20;
+      o.persistent = written;
+      const int id = p.m.add_object(o);
+      keep.push_back(how);
+      StepUse u;
+      u.object = id;
+      u.bytes = o.bytes;
+      u.access = written ? Access::read_write : Access::read;
+      if (written) u.write_bytes = o.bytes;
+      st.uses.push_back(u);
+    };
+    if (steps[s].read) add(ObjectKind::dense_weights, steps[s].read, 0, Keep::host_read, false);
+    if (steps[s].pull) add(ObjectKind::dense_weights, steps[s].pull, 1, Keep::streamed, false);
+    if (steps[s].kv) add(ObjectKind::kv_exact, steps[s].kv, 0, Keep::streamed, true);
+    p.m.steps.push_back(st);
+  }
+  p.wp = floor_plan(p.m);
+  p.wp.keep = keep;
+  p.wp.host_pageable.assign(p.m.objects.size(), 0);
+  p.wp.pull_ahead = pull_ahead;
+  p.wp.stage_ahead = 0;
+  WalkOptions wo;
+  wo.held_granule_bytes = 2ull << 20;
+  p.wr = walk(p.m, p.wp, wo);
+  p.sp.step_compute_ms.assign(steps.size(), kernel_ms);
+  p.sp.pcie_h2d_bytes_per_ms = h2d * kMiB;
+  p.sp.pcie_d2h_bytes_per_ms = h2d * kMiB;
+  p.sp.stage_bytes_per_ms = 3.0 * kMiB;
+  p.sp.pcie_mapped_bytes_per_ms = mapped * kMiB;
+  return p;
+}
+
+PassTiming link_price(const LinkPass& p, double ddr_mib = 0.0, double mapped = -2.0) {
+  PrefillStepSpeeds sp = p.sp;
+  sp.host_ddr_bytes_per_ms = ddr_mib * kMiB;
+  if (mapped != -2.0) sp.pcie_mapped_bytes_per_ms = mapped;
+  return price_walk_pass(p.m, p.wp, p.wr, sp);
+}
+
+void test_host_read_shares_the_h2d_link_with_pulls() {
+  // The reachable counterexample: step 0 reads 6 MiB in place while pull_for_next(0) pulls step 1's 6 MiB, over a
+  // 6 MiB/ms link, 0.01 ms kernels. 12 MiB cross the link one way, so no pass beats 2 ms. The old price added the
+  // read to compute at the full H2D rate beside the full-rate pull: 1.02 ms. Shared: 3 + 3 MiB/ms, both end at 2.0;
+  // step 0's kernel follows its read (2.01), step 1 runs [2.01, 2.02].
+  const LinkPass p = link_pass({{6, 0, 0}, {0, 6, 0}}, 0.01, 1, 6.0, 0.0);
+  CHECK(p.wr.valid && p.wr.steps[0].host_read_bytes == (6ull << 20) && p.wr.steps[0].pull_for_next.size() == 1 &&
+        p.wr.steps[0].pull_for_next[0].bytes == (6ull << 20));
+  const PassTiming t = link_price(p);
+  CHECK(t.valid);
+  CHECK(t.pass_ms >= 12.0 / 6.0);
+  CHECK(near_ms(t.pass_ms, 2.02) && near_ms(t.steps[0].pull_end_ms, 2.0) && near_ms(t.steps[0].compute_ms, 2.01) &&
+        near_ms(t.steps[1].comp_start_ms, 2.01));
+  CHECK(near_ms(t.h2d_total_ms, 2.0));  // the pull itself took 2 ms (not solo)
+  const double old_price = 0.01 + 6.0 / 6.0 + 0.01;
+  CHECK(t.pass_ms > old_price + 0.9);
+
+  // A plan reading the object in place on the GPU prices the same; one handing it to the CPU is refused (the walk
+  // counts its bytes in host_read_bytes, but the CPU reads host DDR, not the link).
+  LinkPass gpu = p;
+  gpu.wp.compute_target.assign(p.m.objects.size(), uint8_t(FLYX_RES_COMPUTE_GPU));
+  gpu.wp.compute_target[0] = uint8_t(FLYX_RES_COMPUTE_GPU_HOST_READ);
+  CHECK(same_timing(link_price(gpu), t));
+  LinkPass cpu = gpu;
+  cpu.wp.compute_target[0] = uint8_t(FLYX_RES_COMPUTE_CPU);
+  const PassTiming refused = link_price(cpu);
+  CHECK(!refused.valid && refused.error.find("CPU") != std::string::npos);
+}
+
+void test_host_read_uncontended_keeps_the_additive_price() {
+  // Nothing else moves: compute + bytes / rate, bit-for-bit as before at the H2D rate, at the mapped rate when set.
+  const LinkPass p = link_pass({{6, 0, 0}}, 0.5, 1, 6.0, 0.0);
+  const PassTiming h2d = link_price(p);
+  CHECK(h2d.valid && h2d.steps[0].compute_ms == 0.5 + double(6ull << 20) / (6.0 * kMiB) && h2d.pass_ms == 1.5);
+  const PassTiming mapped = link_price(p, 0.0, 3.0 * kMiB);
+  CHECK(mapped.valid && mapped.steps[0].compute_ms == 2.5 && mapped.pass_ms == 2.5);
+  // A faster single-path mapped rate is used alone too (the link is the faster of the two rates).
+  const PassTiming fast = link_price(p, 0.0, 12.0 * kMiB);
+  CHECK(fast.valid && fast.pass_ms == 1.0);
+  // Unmeasured, negative or non-finite mapped rates fall back to the H2D rate.
+  for (const double bad : {0.0, -1.0, std::nan(""), HUGE_VAL}) CHECK(same_timing(link_price(p, 0.0, bad), h2d));
+  // A cap above the read's own rate never binds.
+  CHECK(same_timing(link_price(p, 7.0), h2d));
+  CHECK(near_ms(link_price(p, 4.0).pass_ms, 0.5 + 1.5));  // a lone read under B=4 runs at 4 MiB/ms
+}
+
+void test_host_read_joins_a_running_pull() {
+  // Crossing: step 0 (1 ms kernel) pulls step 2's 12 MiB at 6 MiB/ms (pull_ahead=2); step 1 reads 6 MiB in place at
+  // its 2 MiB/ms single-path rate from 1.0 ms. The read keeps its own 2 MiB/ms and the pull takes the link's other
+  // 4: it ends at 1 + 6/4 = 2.5; the read then has 3 MiB left at 2 MiB/ms and ends at 4.0, where step 1 ends and step 2
+  // runs. Pass 4.0 >= 1 + 6/2 (the read alone) and >= 18 MiB / 6 (the link); the old price was 2.0.
+  LinkPass p = link_pass({{0, 0, 0}, {6, 0, 0}, {0, 12, 0}}, 0.0, 2, 6.0, 2.0);
+  p.sp.step_compute_ms[0] = 1.0;
+  CHECK(p.wr.valid && p.wr.steps[0].pull_for_next.size() == 1 && p.wr.steps[1].host_read_bytes == (6ull << 20));
+  const PassTiming t = link_price(p);
+  CHECK(t.valid && near_ms(t.steps[0].pull_start_ms, 0.0) && near_ms(t.steps[0].pull_end_ms, 2.5) &&
+        near_ms(t.steps[0].h2d_ms, 2.5));
+  CHECK(near_ms(t.steps[1].comp_start_ms, 1.0) && near_ms(t.steps[1].compute_ms, 3.0) &&
+        near_ms(t.steps[2].comp_start_ms, 4.0) && near_ms(t.pass_ms, 4.0));
+  CHECK(t.pass_ms + 1e-9 >= 18.0 / 6.0);
+}
+
+void test_host_read_leaves_the_d2h_direction_alone() {
+  // Step 0 writes a 6 MiB KV back (D2H [0.01, 1.01]); step 1 reads 6 MiB in place from 0.01. Opposite directions:
+  // without a cap both keep 6 MiB/ms and the read is the additive price (step 1 ends 1.02). Under B=9 MiB/ms they
+  // share DDR alone, 4.5 + 4.5 (on one link it would be 3 + 3): both end at 0.01 + 6/4.5.
+  const LinkPass p = link_pass({{0, 0, 6}, {6, 0, 0}}, 0.01, 1, 6.0, 0.0);
+  CHECK(p.wr.valid && p.wr.steps[0].d2h_after == (6ull << 20) && p.wr.steps[1].host_read_bytes == (6ull << 20));
+  const PassTiming t = link_price(p);
+  CHECK(t.valid && near_ms(t.steps[0].wb_end_ms, 1.01) && near_ms(t.steps[1].comp_start_ms, 0.01) &&
+        t.steps[1].compute_ms == 0.01 + double(6ull << 20) / (6.0 * kMiB) && near_ms(t.pass_ms, 1.02));
+  const PassTiming b9 = link_price(p, 9.0);
+  const double end = 0.01 + 6.0 / 4.5;
+  CHECK(b9.valid && near_ms(b9.steps[0].wb_end_ms, end) && near_ms(b9.steps[1].comp_end_ms, end + 0.01));
+  CHECK(b9.pass_ms + 1e-9 >= (6.0 + 6.0) / 9.0);
+}
+
+void test_host_read_under_the_host_ddr_cap() {
+  // The counterexample under B=4.8 MiB/ms: DDR binds before the link (2.4 + 2.4 < 6): both end at 2.5 -> 2.52.
+  const LinkPass p = link_pass({{6, 0, 0}, {0, 6, 0}}, 0.01, 1, 6.0, 0.0);
+  const PassTiming b48 = link_price(p, 4.8);
+  CHECK(b48.valid && near_ms(b48.steps[0].pull_end_ms, 2.5) && near_ms(b48.pass_ms, 2.52));
+
+  // Three flows at once (a hand-built walk: step 0 reads 6 MiB in place, pulls 6 MiB and stages 3 MiB; 0 ms kernels):
+  //   B=10: the link fills first (read 3 + pull 3); the stage takes the 4 DDR MiB/ms left (2 MiB/ms payload) and ends
+  //         at 1.5; read and pull end at 2.0 = 12 MiB / 6 (link bound), pass 2.0 >= (2 x 3 + 6 + 6) / 10.
+  //   B=6:  DDR fills first, 2 each (stage 1 MiB/ms): everything ends at 3.0 = (2 x 3 + 6 + 6) / 6.
+  ResourceManifest m;
+  for (int i = 0; i < 3; ++i) {
+    ResourceObject o;
+    o.name = "w" + std::to_string(i);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = 6ull << 20;
+    m.add_object(o);
+  }
+  for (int s = 0; s < 2; ++s) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(s);
+    st.visit = s;
+    st.rows = 512;
+    m.steps.push_back(st);
+  }
+  WalkPlan wp = floor_plan(m);
+  wp.keep = {Keep::host_read, Keep::streamed, Keep::streamed};
+  WalkResult wr;
+  wr.valid = true;
+  wr.steps.resize(2);
+  wr.steps[0].host_read_bytes = 6ull << 20;
+  wr.host_read_total = 6ull << 20;
+  wr.steps[0].pull_for_next = {Piece{1, 0, 6ull << 20, 0}};
+  wr.steps[0].stage = {Piece{2, 0, 3ull << 20, 0}};
+  PrefillStepSpeeds sp;
+  sp.step_compute_ms.assign(2, 0.0);
+  sp.pcie_h2d_bytes_per_ms = 6.0 * kMiB;
+  sp.pcie_d2h_bytes_per_ms = 6.0 * kMiB;
+  sp.stage_bytes_per_ms = 3.0 * kMiB;
+  sp.host_ddr_bytes_per_ms = 10.0 * kMiB;
+  const PassTiming b10 = price_walk_pass(m, wp, wr, sp);
+  CHECK(b10.valid && near_ms(b10.steps[0].stage_end_ms, 1.5) && near_ms(b10.steps[0].stage_ms, 1.5) &&
+        near_ms(b10.steps[0].pull_end_ms, 2.0) && near_ms(b10.steps[0].compute_ms, 2.0) && near_ms(b10.pass_ms, 2.0));
+  sp.host_ddr_bytes_per_ms = 6.0 * kMiB;
+  const PassTiming b6 = price_walk_pass(m, wp, wr, sp);
+  CHECK(b6.valid && near_ms(b6.steps[0].stage_end_ms, 3.0) && near_ms(b6.steps[0].pull_end_ms, 3.0) &&
+        near_ms(b6.steps[0].compute_ms, 3.0) && near_ms(b6.pass_ms, 3.0));
+  // Without a cap: the stage runs alone at 3 MiB/ms (1.0); the link still splits 3 + 3 (2.0).
+  sp.host_ddr_bytes_per_ms = 0.0;
+  const PassTiming off = price_walk_pass(m, wp, wr, sp);
+  CHECK(off.valid && near_ms(off.steps[0].stage_end_ms, 1.0) && near_ms(off.pass_ms, 2.0));
+}
+
+void test_host_read_non_finite_and_causality() {
+  // A non-finite kernel time propagates without stalling the lanes: the read and the pull still end at 2.0.
+  LinkPass p = link_pass({{6, 0, 0}, {0, 6, 0}}, 0.01, 1, 6.0, 0.0);
+  p.sp.step_compute_ms[0] = HUGE_VAL;
+  const PassTiming inf0 = link_price(p);
+  CHECK(inf0.valid && std::isinf(inf0.pass_ms) && near_ms(inf0.steps[0].pull_end_ms, 2.0));
+  // ... and a read issued at an infinite compute start ends there.
+  LinkPass q = link_pass({{0, 0, 0}, {6, 0, 0}}, 0.01, 1, 6.0, 0.0);
+  q.sp.step_compute_ms[0] = HUGE_VAL;
+  const PassTiming inf1 = link_price(q, 9.0);
+  CHECK(inf1.valid && std::isinf(inf1.pass_ms) && std::isinf(inf1.steps[1].comp_end_ms));
+
+  // Seeded random walks mixing in-place reads, pinned and pageable pulls and written KV, with and without a cap:
+  // events stay causal, every read takes at least bytes / its own rate, and no pass beats the link or DDR bound.
+  std::mt19937_64 rng(0x6d61707065642dULL);
+  auto pick = [&](int a, int b) { return std::uniform_int_distribution<int>(a, b)(rng); };
+  auto uni = [&](double a, double b) { return std::uniform_real_distribution<double>(a, b)(rng); };
+  int priced = 0;
+  int bad_causal = 0;
+  int bad_read = 0;
+  int bad_link = 0;
+  int bad_ddr = 0;
+  int with_reads = 0;
+  for (int c = 0; c < 400; ++c) {
+    ResourceManifest m;
+    const int n_obj = pick(1, 16);
+    const int n_steps = pick(1, 24);
+    for (int i = 0; i < n_obj; ++i) {
+      ResourceObject o;
+      o.kind = pick(0, 4) == 0 ? ObjectKind::kv_exact : ObjectKind::dense_weights;
+      o.name = "o" + std::to_string(i);
+      o.owner = {OwnerKind::layer, i};
+      o.bytes = uint64_t(pick(1, 16)) << 20;
+      o.persistent = o.kind == ObjectKind::kv_exact;
+      m.add_object(o);
+    }
+    for (int s = 0; s < n_steps; ++s) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.name = "s" + std::to_string(s);
+      st.visit = s;
+      st.rows = 512;
+      std::vector<int> used;
+      for (int u = pick(0, 3); u > 0; --u) {
+        const int id = pick(0, n_obj - 1);
+        if (std::find(used.begin(), used.end(), id) != used.end()) continue;
+        used.push_back(id);
+        StepUse use;
+        use.object = id;
+        use.bytes = m.objects[size_t(id)].bytes;
+        const bool kv = m.objects[size_t(id)].kind == ObjectKind::kv_exact;
+        use.access = kv ? Access::read_write : Access::read;
+        if (kv) use.write_bytes = use.bytes;
+        st.uses.push_back(use);
+      }
+      m.steps.push_back(st);
+    }
+    WalkPlan wp = floor_plan(m);
+    wp.host_pageable.assign(m.objects.size(), 0);
+    for (size_t i = 0; i < m.objects.size(); ++i) {
+      const int r = pick(0, 9);
+      const bool kv = m.objects[i].kind == ObjectKind::kv_exact;
+      if (r == 0) {
+        wp.keep[i] = Keep::resident;
+      } else if (r <= 3 && !kv) {
+        wp.keep[i] = Keep::host_read;
+      } else {
+        wp.host_pageable[i] = pick(0, 2) == 0 ? 1 : 0;
+      }
+    }
+    wp.pull_ahead = pick(1, 3);
+    wp.stage_ahead = pick(0, 3);
+    const WalkResult wr = walk(m, wp, {});
+    if (!wr.valid) continue;
+    PrefillStepSpeeds sp;
+    sp.step_compute_ms.resize(size_t(n_steps));
+    for (double& ms : sp.step_compute_ms) ms = pick(0, 4) == 0 ? 0.0 : uni(0.0, 3.0);
+    sp.pcie_h2d_bytes_per_ms = uni(1.0, 30.0) * kMiB;
+    sp.pcie_d2h_bytes_per_ms = uni(1.0, 30.0) * kMiB;
+    sp.stage_bytes_per_ms = uni(0.5, 20.0) * kMiB;
+    sp.pcie_mapped_bytes_per_ms = pick(0, 2) == 0 ? 0.0 : uni(1.0, 30.0) * kMiB;
+    const double r_h2d = sp.pcie_h2d_bytes_per_ms;
+    const double r_map = sp.pcie_mapped_bytes_per_ms > 0.0 ? sp.pcie_mapped_bytes_per_ms : r_h2d;
+    const double link = std::max(r_h2d, r_map);
+    double stage_b = 0.0, h2d_b = 0.0, d2h_b = 0.0;
+    for (const Piece& x : wr.stage_before_first) stage_b += double(x.bytes);
+    for (const Piece& x : wr.pull_before_first) h2d_b += double(x.bytes);
+    for (const StepWalk& sw : wr.steps) {
+      for (const Piece& x : sw.stage) stage_b += double(x.bytes);
+      for (const Piece& x : sw.pull_for_next) h2d_b += double(x.bytes);
+      d2h_b += double(sw.d2h_after);
+    }
+    const double read_b = double(wr.host_read_total);
+    if (read_b > 0.0) ++with_reads;
+    for (const double f : {0.0, 0.3, 0.7, 1.5}) {
+      const double cap = f * (2.0 * sp.stage_bytes_per_ms + std::max(link, sp.pcie_d2h_bytes_per_ms));
+      sp.host_ddr_bytes_per_ms = cap;
+      const PassTiming t = price_walk_pass(m, wp, wr, sp);
+      if (!t.valid) continue;
+      ++priced;
+      const double eps = 1e-9 * std::max(1.0, t.pass_ms);
+      double prev_end = 0.0;
+      for (size_t s = 0; s < t.steps.size(); ++s) {
+        const StepTiming& st = t.steps[s];
+        if (st.comp_start_ms + eps < prev_end || st.comp_end_ms + eps < st.comp_start_ms ||
+            st.pull_start_ms + eps < st.comp_start_ms || st.pull_end_ms + eps < st.pull_start_ms ||
+            st.wb_end_ms + eps < st.comp_end_ms) {
+          ++bad_causal;
+        }
+        prev_end = st.comp_end_ms;
+        const double own = std::max(0.0, sp.step_compute_ms[s]) +
+                           double(wr.steps[s].host_read_bytes) / (cap > 0.0 ? std::min(r_map, cap) : r_map);
+        if (st.compute_ms + eps < own) ++bad_read;
+      }
+      if (t.pass_ms + eps < (h2d_b + read_b) / link) ++bad_link;
+      if (cap > 0.0 && t.pass_ms + eps < (2.0 * stage_b + h2d_b + d2h_b + read_b) / cap) ++bad_ddr;
+    }
+  }
+  CHECK(priced > 600 && with_reads > 100);
+  CHECK(bad_causal == 0 && bad_read == 0 && bad_link == 0 && bad_ddr == 0);
+  if (bad_causal || bad_read || bad_link || bad_ddr) {
+    std::fprintf(stderr, "host_read bounds: priced=%d causal=%d read=%d link=%d ddr=%d\n", priced, bad_causal,
+                 bad_read, bad_link, bad_ddr);
+  }
+}
+
+void test_no_host_read_ignores_the_mapped_rate() {
+  // R2 passes without in-place reads: the mapped rate (and the link it widens) changes nothing, capped or not.
+  const LinkPass p = link_pass({{0, 3, 0}, {0, 6, 6}, {0, 0, 0}, {0, 6, 0}}, 0.01, 1, 6.0, 0.0);
+  CHECK(p.wr.valid && p.wr.host_read_total == 0);
+  for (const double cap : {0.0, 4.0, 9.0}) {
+    const PassTiming base = link_price(p, cap);
+    CHECK(base.valid);
+    for (const double mapped : {1.0 * kMiB, 60.0 * kMiB, std::nan("")}) CHECK(same_timing(link_price(p, cap, mapped), base));
+  }
+}
+
+void test_mapped_rate_has_one_source() {
+  // price_host_read_ms and build_step_speeds_from_hardware read one rate: the mapped kernel, else the in-place MoE
+  // kernel, else the DMA link.
+  HardwareSpeeds hs = HardwareSpeeds::conservative_defaults();
+  hs.pcie_h2d_bytes_per_ms = 40.0e6;
+  hs.pcie_mapped_bytes_per_ms = 0.0;
+  hs.host_read_bytes_per_ms = 0.0;
+  CHECK(hs.mapped_read_bytes_per_ms() == 40.0e6);
+  hs.host_read_bytes_per_ms = 30.0e6;
+  CHECK(hs.mapped_read_bytes_per_ms() == 30.0e6);
+  hs.pcie_mapped_bytes_per_ms = 25.0e6;
+  CHECK(hs.mapped_read_bytes_per_ms() == 25.0e6);
+  CHECK(hs.price_host_read_ms(50'000'000) == 50'000'000.0 / 25.0e6);
+
+  ResourceManifest m;
+  ResourceObject o;
+  o.name = "w";
+  o.kind = ObjectKind::dense_weights;
+  o.owner = {OwnerKind::layer, 0};
+  o.bytes = 1ull << 20;
+  const int id = m.add_object(o);
+  ResourceStep st;
+  st.kind = StepKind::layer;
+  st.name = "L0";
+  st.rows = 16;
+  StepUse u;
+  u.object = id;
+  u.bytes = o.bytes;
+  st.uses.push_back(u);
+  m.steps.push_back(st);
+  PrefillStepSpeeds sp;
+  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp));
+  CHECK(sp.pcie_mapped_bytes_per_ms == 25.0e6 && sp.pcie_h2d_bytes_per_ms == 40.0e6);
+  hs.pcie_mapped_bytes_per_ms = 0.0;
+  hs.host_read_bytes_per_ms = 0.0;
+  CHECK(build_step_speeds_from_hardware(m, hs, {}, &sp) && sp.pcie_mapped_bytes_per_ms == 40.0e6);
+}
+
+void test_stage_waits_for_prior_write_back_of_same_object() {
+  // StepExecutor::issue_stage snapshots pageable host bytes only after sync_and_commit_wb_for has waited for
+  // every already-enqueued write-back of the same object (object equality, not range intersection; the host
+  // bounce commit after the D2H has no independent measured rate and stays unmodelled, so wb_end is a lower
+  // bound for the stage start). Hand-built walks price that edge directly: a 12 MiB pull issued at step 0
+  // ([0, 2] at 6 MiB/ms) queues step 0's 6 MiB write-back behind it ([2, 3]), while later stages issue at
+  // 2.01 ms, before the write-back lands. Rates are 6 MiB/ms on every lane, kernels 0.01 ms, pull_ahead 1.
+  struct HandPass {
+    ResourceManifest m;
+    WalkPlan wp;
+    WalkResult wr;
+    PrefillStepSpeeds sp;
+  };
+  auto hand_pass = [&](const std::vector<StepWalk>& steps_walk, double ddr_mib_per_ms) {
+    HandPass p;
+    for (int i = 0; i < 2; ++i) {
+      ResourceObject o;
+      o.name = "o" + std::to_string(i);
+      o.kind = ObjectKind::dense_weights;
+      o.owner = {OwnerKind::layer, i};
+      o.bytes = 12ull << 20;
+      p.m.add_object(o);
+    }
+    for (size_t s = 0; s < steps_walk.size(); ++s) {
+      ResourceStep st;
+      st.kind = StepKind::layer;
+      st.name = "L" + std::to_string(s);
+      st.visit = int(s);
+      st.rows = 512;
+      p.m.steps.push_back(st);
+    }
+    p.wp.keep.assign(2, Keep::streamed);
+    p.wp.host_pageable.assign(2, 1);
+    p.wp.pull_ahead = 1;
+    p.wp.stage_ahead = 1;
+    p.wr.valid = true;
+    p.wr.steps = steps_walk;
+    p.sp.step_compute_ms.assign(steps_walk.size(), 0.01);
+    p.sp.pcie_h2d_bytes_per_ms = 6.0 * kMiB;
+    p.sp.pcie_d2h_bytes_per_ms = 6.0 * kMiB;
+    p.sp.stage_bytes_per_ms = 6.0 * kMiB;
+    p.sp.host_ddr_bytes_per_ms = ddr_mib_per_ms * kMiB;
+    return p;
+  };
+  auto price = [&](const HandPass& p) { return price_walk_pass(p.m, p.wp, p.wr, p.sp); };
+  const uint64_t mib = 1ull << 20;
+  auto piece = [&](int object, uint64_t bytes_mib, uint64_t offset_mib) {
+    return Piece{object, 0, bytes_mib * mib, offset_mib * mib};
+  };
+
+  // Main case: stage(0) is issued at begin_step(0), before wb(0) exists, so it is not gated on wb(0) (no
+  // cycle); stage(1) stages the other object and starts at 2.0 < wb_end(0) = 3.0; stage(2) re-stages object
+  // 0 and must not start before wb(0) ends, although issued at 2.01 with the stage lane free from 2.5.
+  auto main_steps = [&]() {
+    std::vector<StepWalk> steps(3);
+    steps[0].stage = {piece(0, 3, 0)};
+    steps[0].pull_for_next = {piece(1, 12, 0)};
+    steps[0].write_back = {piece(0, 6, 0)};
+    steps[0].d2h_after = 6 * mib;
+    steps[1].stage = {piece(1, 3, 0)};
+    steps[2].stage = {piece(0, 6, 0)};
+    return steps;
+  };
+  const HandPass main_pass = hand_pass(main_steps(), 0.0);
+  const PassTiming t = price(main_pass);
+  CHECK(t.valid && near_ms(t.steps[0].stage_start_ms, 0.0) && near_ms(t.steps[0].pull_end_ms, 2.0) &&
+        near_ms(t.steps[0].wb_end_ms, 3.0));
+  CHECK(near_ms(t.steps[1].stage_start_ms, 2.0) && t.steps[1].stage_start_ms < t.steps[0].wb_end_ms);
+  CHECK(t.steps[2].stage_start_ms + 1e-9 >= t.steps[0].wb_end_ms && near_ms(t.steps[2].stage_start_ms, 3.0) &&
+        near_ms(t.steps[2].stage_end_ms, 4.0));
+  // Busy bytes/times are unchanged by the edge: only the snapshot start moves.
+  CHECK(t.stage_bytes_total == 12 * mib && near_ms(t.stage_total_ms, 2.0) && near_ms(t.h2d_total_ms, 2.0) &&
+        near_ms(t.d2h_total_ms, 1.0));
+
+  // Partial ranges of the same object still wait (the backend commits per object, not per range): a stage
+  // overlapping only part of the write-back, a stage disjoint from it, and a stage contained inside it.
+  auto reload_steps = [&](const Piece& wb, const Piece& stage_piece) {
+    std::vector<StepWalk> steps(3);
+    steps[0].pull_for_next = {piece(1, 12, 0)};
+    steps[0].write_back = {wb};
+    steps[0].d2h_after = wb.bytes;
+    steps[2].stage = {stage_piece};
+    return steps;
+  };
+  const PassTiming overlap = price(hand_pass(reload_steps(piece(0, 6, 3), piece(0, 6, 0)), 0.0));
+  CHECK(overlap.valid && near_ms(overlap.steps[0].wb_end_ms, 3.0) &&
+        overlap.steps[2].stage_start_ms + 1e-9 >= overlap.steps[0].wb_end_ms &&
+        near_ms(overlap.steps[2].stage_start_ms, 3.0) && near_ms(overlap.steps[2].stage_end_ms, 4.0));
+  const PassTiming disjoint = price(hand_pass(reload_steps(piece(0, 6, 0), piece(0, 6, 6)), 0.0));
+  CHECK(disjoint.valid && disjoint.steps[2].stage_start_ms + 1e-9 >= disjoint.steps[0].wb_end_ms &&
+        near_ms(disjoint.steps[2].stage_start_ms, 3.0));
+  const PassTiming contained = price(hand_pass(reload_steps(piece(0, 6, 0), piece(0, 2, 2)), 0.0));
+  CHECK(contained.valid && contained.steps[2].stage_start_ms + 1e-9 >= contained.steps[0].wb_end_ms &&
+        near_ms(contained.steps[2].stage_start_ms, 3.0) && near_ms(contained.steps[2].stage_end_ms, 3.0 + 2.0 / 6.0));
+
+  // Two stage pieces of the same object in one step both wait on the one write-back job.
+  std::vector<StepWalk> multi_steps(3);
+  multi_steps[0].pull_for_next = {piece(1, 12, 0)};
+  multi_steps[0].write_back = {piece(0, 6, 0)};
+  multi_steps[0].d2h_after = 6 * mib;
+  multi_steps[2].stage = {piece(0, 3, 0), piece(0, 3, 3)};
+  const PassTiming multi = price(hand_pass(multi_steps, 0.0));
+  CHECK(multi.valid && near_ms(multi.steps[2].stage_start_ms, 3.0) && near_ms(multi.steps[2].stage_end_ms, 4.0) &&
+        near_ms(multi.steps[2].stage_ms, 1.0));
+
+  // Zero controls: a zero-byte write-back records no dependency and a zero-byte stage snapshots nothing, so
+  // both start at their issue time (2.01) instead of waiting for a write-back.
+  const PassTiming zero_wb = price(hand_pass(reload_steps(piece(0, 0, 0), piece(0, 6, 0)), 0.0));
+  CHECK(zero_wb.valid && near_ms(zero_wb.steps[2].stage_start_ms, 2.01) && zero_wb.steps[2].stage_start_ms < 3.0);
+  const PassTiming zero_stage = price(hand_pass(reload_steps(piece(0, 6, 0), piece(0, 0, 0)), 0.0));
+  CHECK(zero_stage.valid && near_ms(zero_stage.steps[2].stage_start_ms, 2.01) && zero_stage.steps[2].stage_ms == 0.0 &&
+        zero_stage.stage_bytes_total == 0);
+
+  // Under a DDR cap (9 MiB/ms) the edge still holds and no byte is created or lost: the same 12 MiB stages,
+  // and the pass covers all 42 MiB of DDR traffic (2 x stage + H2D + D2H).
+  const PassTiming capped = price(hand_pass(main_steps(), 9.0));
+  CHECK(capped.valid && capped.stage_bytes_total == t.stage_bytes_total &&
+        capped.steps[2].stage_start_ms + 1e-9 >= capped.steps[0].wb_end_ms);
+  CHECK(capped.pass_ms + 1e-9 >= 42.0 / 9.0);
+  CHECK(capped.stage_total_ms + 1e-9 >= 24.0 / 9.0);
+}
+
 }  // namespace
 
 int main() {
@@ -315,6 +909,15 @@ int main() {
   test_decode_granule_ledger_no_magic_ratios();
   test_ddr5_conservation_roofline_in_price_walk_pass();
   test_m4_4_kv_indexer_spec_and_decode_host_spill_priority();
+  test_host_read_shares_the_h2d_link_with_pulls();
+  test_host_read_uncontended_keeps_the_additive_price();
+  test_host_read_joins_a_running_pull();
+  test_host_read_leaves_the_d2h_direction_alone();
+  test_host_read_under_the_host_ddr_cap();
+  test_host_read_non_finite_and_causality();
+  test_no_host_read_ignores_the_mapped_rate();
+  test_mapped_rate_has_one_source();
+  test_stage_waits_for_prior_write_back_of_same_object();
   if (g_failed) {
     std::fprintf(stderr, "host_tier_allocator_test: %d checks failed\n", g_failed);
     return 1;

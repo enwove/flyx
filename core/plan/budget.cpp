@@ -29,6 +29,46 @@ int64_t signed_device_room(uint64_t free, uint64_t reserve) {
   return free >= reserve ? int64_t(std::min(free - reserve, kMax)) : -int64_t(std::min(reserve - free, kMax));
 }
 
+uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool has_live_floor, bool decode_shape) {
+  if (!gpu_paged && !has_live_floor) return 0;
+  constexpr uint64_t kWddmMallocFloor = 768ull << 20;
+  const uint64_t floor_gap = (gpu_paged && kept_reserve < kWddmMallocFloor) ? (kWddmMallocFloor - kept_reserve) : 0;
+  const uint64_t dynamic_headroom = decode_shape ? (512ull << 20) : (256ull << 20);
+  return floor_gap > UINT64_MAX - dynamic_headroom ? UINT64_MAX : floor_gap + dynamic_headroom;
+}
+
+uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready) {
+  return manifest_ready && size.unpaged_device > 0 ? size.unpaged_device : size.device;
+}
+
+uint64_t pending_session_bytes(int committed, int allocated, bool owner_taken, uint64_t first_bytes,
+                               uint64_t additional_bytes) {
+  const uint64_t sessions = uint64_t(std::max(1, committed));
+  const uint64_t done = uint64_t(std::max(0, allocated));
+  const uint64_t pending = sessions > done ? sessions - done : 0;
+  if (!pending) return 0;
+  const auto saturating_mul = [](uint64_t a, uint64_t b) {
+    return b && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+  };
+  if (owner_taken) return saturating_mul(pending, additional_bytes);
+  const uint64_t rest = saturating_mul(pending - 1, additional_bytes);
+  return first_bytes > UINT64_MAX - rest ? UINT64_MAX : first_bytes + rest;
+}
+
+SessionRoom session_room(const SessionRoomInputs& in) {
+  SessionRoom r;
+  if (in.total == 0) return r;
+  r.known = true;
+  r.room = in.free > in.reserve ? in.free - in.reserve : 0;
+  // Nothing is allocated in `room` yet (live free already excludes allocated sessions): every committed session is
+  // pending, the first at session_bill and each later at additional_session_bill (session_bill when not provided).
+  r.need = pending_session_bytes(in.sessions, 0, false, in.session_bill,
+                                   in.additional_session_bill.value_or(in.session_bill));
+  r.shortfall = r.need > r.room ? r.need - r.room : 0;
+  r.ledger_budget = std::max<uint64_t>(1, in.leased > UINT64_MAX - r.room ? UINT64_MAX : in.leased + r.room);
+  return r;
+}
+
 GpuHeld held_of(const flyx_memory_info& mi) {
   GpuHeld h;
   h.total = mi.total;

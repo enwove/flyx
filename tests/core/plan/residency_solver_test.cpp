@@ -26,6 +26,7 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
+#include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
 #include "tests/common/check.h"
 
@@ -99,9 +100,17 @@ void verify_json_roundtrip_and_fit(const ResourceManifest& m, const ResidencySol
     }
   }
   check(tier_match, std::string(label) + ": host_pageable[] round-trips bit-for-bit on streamed objects");
+  std::string dec_err;
+  check(plan::same_hand_plan_decisions(m, res.walk_plan, rebuilt, &dec_err),
+        std::string(label) +
+            ": JSON-rebuilt plan states the same per-object keep/hold/host-tier/ownership (empty ownership reads "
+            "back as keep_host) (" +
+            dec_err + ")");
+  // Original solver walk, not the JSON-rebuilt one: this helper has no WalkOptions to re-walk with (callers use
+  // per-test granules), so the rebuilt plan's budget fit is checked in verify_independent_fit, where they are known.
   const bool fit_ok =
       plan::check_hand_plan_fit(res.walk_result, m, budgets, &err);
-  check(fit_ok, std::string(label) + ": passes check_hand_plan_fit(PrefillBudgets) (" + err + ")");
+  check(fit_ok, std::string(label) + ": original solver plan passes check_hand_plan_fit(PrefillBudgets) (" + err + ")");
   if (budgets.device_bytes > 0) {
     check(res.held_vram_bytes <= budgets.device_bytes, std::string(label) + ": held VRAM <= device budget");
   }
@@ -215,6 +224,180 @@ void test_exact_solver_and_json_roundtrip() {
   check(near(res.timing.total_ms, 81.0) && near(res.timing.exposed_transfer_total_ms, 0.0),
         "exact solver reaches pure compute bound 81.0 ms (0 exposed transfer)");
   verify_json_roundtrip_and_fit(m, res, in.budgets, "exact_toy");
+}
+
+void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
+  // R1: two identical 8 MiB experts used by step 0 must not collapse into one
+  // equivalence class when decode residency or the fixed host tier differs:
+  // keeping the decode-resident expert out of prefill VRAM adds an 8 MiB
+  // copy-back before decode, and a pageable expert adds staging traffic.
+  // Oracle: enumerate all four masks from floor_plan(m) (never solver output),
+  // price each with the input's WalkOptions + DecodeTransitionContext, and pick
+  // by (total_ms, H2D+D2H+stage traffic, private RAM).
+  constexpr uint64_t MiB = 1ull << 20;
+  ResourceManifest m;
+  for (int i = 0; i < 2; ++i) {
+    const int id = add_obj(m, "expert", ObjectKind::expert_group, OwnerKind::layer, 0, 8 * MiB, i);
+    m.objects[size_t(id)].expert_first = uint32_t(i);
+    m.objects[size_t(id)].expert_count = 1;
+  }
+  m.steps.push_back(
+      make_step("L0", StepKind::layer, 0, 0, 512, 0, {{0, 0, 8 * MiB, Access::read}, {1, 0, 8 * MiB, Access::read}}));
+  m.steps.push_back(make_step("L1", StepKind::layer, 1, 1, 512, 12 * MiB, {}));
+
+  struct OracleBest {
+    int mask = -1;
+    double ms = 0.0;
+    uint64_t traffic = 0;
+    uint64_t ram = 0;
+  };
+  auto run_case = [&](const std::vector<uint8_t>& decode, const std::vector<uint8_t>& fixed, const char* tag,
+                      int want_mask, double want_ms, bool check_base_table) -> OracleBest {
+    ResidencySolverInput in;
+    in.manifest = &m;
+    in.shape.rows = 512;
+    in.budgets.device_bytes = 20 * MiB;
+    in.budgets.pinned_bytes = 128 * MiB;
+    in.budgets.ram_bytes = 256 * MiB;
+    in.fixed_host_pageable = fixed;
+    in.decode_resident_in_other_phase = decode;
+    in.decode_held_peak_bytes = 8 * MiB;
+    in.speeds.step_compute_ms = {1.0, 1.0};
+    in.speeds.pcie_h2d_bytes_per_ms = double(MiB);
+    in.speeds.pcie_d2h_bytes_per_ms = double(MiB);
+    in.speeds.stage_bytes_per_ms = double(MiB);
+    in.candidate_pull_ahead = {1};
+    in.candidate_stage_ahead = {1};
+    in.emit_hand_plan_json = false;
+    in.held_granule_bytes = 2 * MiB;
+
+    OracleBest best;
+    bool table_ok = true;
+    const uint64_t want_peak_mib[4] = {16, 20, 20, 28};
+    const double want_cost_ms[4] = {26.0, 18.0, 10.0, 2.0};
+    for (int mask = 0; mask < 4; ++mask) {
+      auto wp = plan::floor_plan(m);
+      bool any_streamed_pageable = false;
+      for (int j = 0; j < 2; ++j) {
+        const bool resident = (mask & (1 << j)) != 0;
+        wp.keep[size_t(j)] = resident ? Keep::resident : Keep::streamed;
+        any_streamed_pageable = any_streamed_pageable || (!resident && fixed[size_t(j)] != 0);
+      }
+      wp.host_pageable = fixed;
+      wp.ownership.assign(m.objects.size(), plan::OwnershipPolicy::keep_host_for_streaming);
+      wp.pull_ahead = 1;
+      wp.stage_ahead = any_streamed_pageable ? 1 : 0;
+      plan::WalkOptions wo;
+      wo.vmm = in.speeds.vmm;
+      wo.held_granule_bytes = in.held_granule_bytes;
+      wo.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
+      const auto wr = plan::walk(m, wp, wo);
+      plan::DecodeTransitionContext ctx;
+      ctx.decode_resident_in_other_phase = in.decode_resident_in_other_phase;
+      ctx.decode_held_peak_bytes = in.decode_held_peak_bytes;
+      ctx.held_granule_bytes = in.held_granule_bytes;
+      const auto timing = plan::price_walk_pass(m, wp, wr, in.speeds, &ctx);
+      const bool fit = wr.valid && timing.valid && plan::check_hand_plan_fit(wr, m, in.budgets, nullptr);
+      if (check_base_table) {
+        table_ok = table_ok && wr.held_peak_bytes == want_peak_mib[mask] * MiB &&
+                   near(timing.total_ms, want_cost_ms[mask]) && fit == (mask != 3);
+      }
+      const uint64_t traffic = wr.h2d_total + wr.d2h_total + timing.stage_bytes_total;
+      const uint64_t ram = wr.host_peak_bytes + wr.private_pageable_bytes;
+      const bool better = fit && (best.mask < 0 || timing.total_ms < best.ms - 1e-6 ||
+                                  (near(timing.total_ms, best.ms) &&
+                                   (traffic < best.traffic || (traffic == best.traffic && ram < best.ram))));
+      if (better) best = {mask, timing.total_ms, traffic, ram};
+    }
+    if (check_base_table) {
+      check(table_ok, "R1 base masks peak 16/20/20/28 MiB at 26/18/10/2 ms, mask 3 over the 20 MiB budget");
+    }
+    check(best.mask == want_mask && near(best.ms, want_ms),
+          std::string(tag) + ": independent enumeration optimum is mask " + std::to_string(want_mask));
+    const auto res = plan::solve_prefill_residency(in);
+    check(res.ok, std::string(tag) + ": solver succeeds (" + res.error + ")");
+    check(!res.ok || res.walk_plan.keep.size() == m.objects.size(),
+          std::string(tag) + ": solver walk plan places every manifest object");
+    if (!res.ok || res.walk_plan.keep.size() != m.objects.size()) return best;
+    check(res.exact, std::string(tag) + ": exact claim holds (every class count searched at the one ring depth)");
+    const int solver_mask = (res.walk_plan.keep[0] == Keep::resident ? 1 : 0) |
+                            (res.walk_plan.keep[1] == Keep::resident ? 2 : 0);
+    const uint64_t solver_traffic =
+        res.walk_result.h2d_total + res.walk_result.d2h_total + res.timing.stage_bytes_total;
+    check(solver_mask == best.mask && near(res.timing.total_ms, best.ms) && solver_traffic == best.traffic,
+          std::string(tag) + ": solver optimum matches independent enumeration (incl. traffic tie-break)");
+    return best;
+  };
+
+  const auto base = run_case({0, 1}, {0, 0}, "R1 base", 2, 10.0, true);
+  const auto swapped = run_case({1, 0}, {0, 0}, "R1 swapped decode", 1, 10.0, false);
+  check(near(base.ms, swapped.ms), "R1 swapping decode identity leaves the optimum cost unchanged");
+  // Decode expert fixed pageable, the other pinned: only keeping the decode expert pays off.
+  run_case({0, 1}, {0, 1}, "R1 fixed-tier asymmetric", 2, 10.0, false);
+  // Decode expert fixed pinned, the other pageable: masks 1 and 2 tie at 18 ms;
+  // streaming the pageable expert costs 16 MiB traffic vs 8 MiB, so mask 2 wins.
+  run_case({1, 0}, {0, 1}, "R1 fixed-tier tie", 2, 18.0, false);
+  // Same decode flag on both, fixed tiers differ: only the tier tells them apart. Streaming the pinned expert costs
+  // 8 MiB H2D (8 + 2 ms compute = 10 ms); streaming the pageable one stages 8 MiB first (18 ms); both streamed pull
+  // 16 MiB (> 10 ms). Merged into one class, the search would keep expert 0 resident and miss the 10 ms plan.
+  const auto tier_only = run_case({0, 0}, {0, 1}, "R1 fixed-tier only", 2, 10.0, false);
+  const auto tier_only_swapped = run_case({0, 0}, {1, 0}, "R1 fixed-tier only swapped", 1, 10.0, false);
+  check(near(tier_only.ms, tier_only_swapped.ms), "R1 swapping fixed-tier identity leaves the optimum cost unchanged");
+
+  // Every per-object mask of the wrong length is refused by name instead of being dropped silently; a migration-source
+  // split alone changes nothing priced yet.
+  {
+    ResidencySolverInput in;
+    in.manifest = &m;
+    in.shape.rows = 512;
+    in.budgets.device_bytes = 20 * MiB;
+    in.budgets.pinned_bytes = 128 * MiB;
+    in.budgets.ram_bytes = 256 * MiB;
+    in.fixed_host_pageable = {0, 0};
+    in.decode_resident_in_other_phase = {0, 1};
+    in.decode_held_peak_bytes = 8 * MiB;
+    in.speeds.step_compute_ms = {1.0, 1.0};
+    in.speeds.pcie_h2d_bytes_per_ms = double(MiB);
+    in.speeds.pcie_d2h_bytes_per_ms = double(MiB);
+    in.speeds.stage_bytes_per_ms = double(MiB);
+    in.candidate_pull_ahead = {1};
+    in.candidate_stage_ahead = {1};
+    in.emit_hand_plan_json = false;
+    in.held_granule_bytes = 2 * MiB;
+    in.move_in_source = {1, 0};
+    const auto sourced = plan::solve_prefill_residency(in);
+    check(sourced.ok && sourced.exact && sourced.walk_plan.keep.size() == m.objects.size() &&
+              sourced.walk_plan.keep[0] == Keep::streamed && sourced.walk_plan.keep[1] == Keep::resident &&
+              near(sourced.timing.total_ms, base.ms),
+          "R1 a move_in_source split keeps the base optimum (sources are not priced yet)");
+    using Mask = std::vector<uint8_t> ResidencySolverInput::*;
+    const std::pair<const char*, Mask> masks[] = {
+        {"moves_off_device_in_other_phase", &ResidencySolverInput::moves_off_device_in_other_phase},
+        {"pinned_in_other_phase", &ResidencySolverInput::pinned_in_other_phase},
+        {"decode_resident_in_other_phase", &ResidencySolverInput::decode_resident_in_other_phase},
+        {"fixed_host_pageable", &ResidencySolverInput::fixed_host_pageable},
+        {"must_be_resident", &ResidencySolverInput::must_be_resident},
+        {"move_in_source", &ResidencySolverInput::move_in_source},
+    };
+    for (const auto& [name, mask] : masks) {
+      ResidencySolverInput bad = in;
+      bad.*mask = {0, 0, 0};
+      const auto r = plan::solve_prefill_residency(bad);
+      check(!r.ok && r.error.find(name) != std::string::npos,
+            std::string("R1 a 3-entry ") + name + " on a 2-object manifest is refused by name");
+    }
+    // The solver indexes every per-object vector by object id, so an id that is not its own index (negative, past
+    // the end, or a duplicate) is refused before any lookup.
+    for (const int bad_id : {-1, 2, 0}) {
+      ResourceManifest bad_m = m;
+      bad_m.objects[1].id = bad_id;
+      ResidencySolverInput bad = in;
+      bad.manifest = &bad_m;
+      const auto r = plan::solve_prefill_residency(bad);
+      check(!r.ok && r.error.find("object ids must equal their index") != std::string::npos,
+            "R1 object 1 with id " + std::to_string(bad_id) + " is refused, not indexed");
+    }
+  }
 }
 
 void test_pinned_tier_shrinks_stage_ring() {
@@ -786,7 +969,9 @@ void test_real_inkling_model(const std::string& plans_dir) {
   check(plan::build_hand_plan_walk(owner_plan, m, &owner_wp, &err), "owner plan builds walk");
   plan::WalkOptions wo;
   wo.stage_bw_bytes_per_ms = 27700000.0;  // 27.7 GB/s measured on home
-  std::printf("  N_res | Res(MiB) | HeldVRAM(MiB) | Single:HostEver(MiB) Pinned(MiB) Pageable(MiB) | "
+  // Arena = arena_peak_bytes (unrounded: residents + mapped stream arena); Held = held_peak_bytes (the
+  // granule-rounded VRAM the pool holds, what check_hand_plan_fit compares with the device budget).
+  std::printf("  N_res | Res(MiB) | Arena(MiB) | Held(MiB) | Single:HostEver(MiB) Pinned(MiB) Pageable(MiB) | "
               "WithDecode:OtherPhase(MiB) Pinned(MiB) Pageable(MiB) TotalHost(MiB)\n");
   for (int n_res : {0, 1, 2, 4, 8, 12, 16, 20, 24}) {
     plan::WalkPlan wp = owner_wp;
@@ -801,9 +986,10 @@ void test_real_inkling_model(const std::string& plans_dir) {
     wp.moves_off_device_in_other_phase = decode_off_gpu;
     const auto wr_dec = plan::walk(m, wp, wo);
     check(wr_single.valid && wr_dec.valid, "N_res=" + std::to_string(n_res) + " walks valid");
-    std::printf("  %5d | %8.1f | %13.1f | %20.1f %11.1f %13.1f | %26.1f %11.1f %13.1f %14.1f\n", n_res,
+    std::printf("  %5d | %8.1f | %10.1f | %9.1f | %20.1f %11.1f %13.1f | %26.1f %11.1f %13.1f %14.1f\n", n_res,
                 double(wr_single.resident_bytes) / double(1ull << 20),
                 double(wr_single.arena_peak_bytes) / double(1ull << 20),
+                double(wr_single.held_peak_bytes) / double(1ull << 20),
                 double(wr_single.host_bytes_ever_needed) / double(1ull << 20),
                 double(wr_single.host_peak_bytes) / double(1ull << 20),
                 double(wr_single.pageable_bytes) / double(1ull << 20),
@@ -951,17 +1137,19 @@ void test_real_inkling_model(const std::string& plans_dir) {
         "solved plan is at least as fast as owner ring-2-pageable");
 
   std::printf("\n=== Owner ring-2-pageable vs Solved Plan (15109 MiB VRAM, 14.93 GB pinned, 28 GiB RAM) ===\n");
+  // arena = arena_peak_bytes (unrounded), held = held_peak_bytes (granule-rounded, fitted against the device budget),
+  // privRAM = host_peak_bytes + private_pageable_bytes (the PrefillBudgets RAM check).
   auto print_summary = [](const char* name, const plan::WalkResult& wr, const plan::PassTiming& pt,
                           const plan::WalkPlan& wp) {
     std::printf("  %-22s | total=%7.1f ms (comp=%7.1f, exposed=%6.1f, startup=%5.1f, vmm=%5.1f, pub_vmm=%5.1f) | "
-                "pull_ahead=%d stage_ahead=%d | peak=%7.1f MiB held=%7.1f MiB | res=%7.1f MiB pinned=%7.1f MiB "
-                "pageable=%7.1f MiB privRAM=%7.1f MiB | H2D=%8.1f MiB stage=%8.1f MiB\n",
+                "pull_ahead=%d stage_ahead=%d | peak=%7.1f MiB arena=%7.1f MiB held=%7.1f MiB | res=%7.1f MiB "
+                "pinned=%7.1f MiB pageable=%7.1f MiB privRAM=%7.1f MiB | H2D=%8.1f MiB stage=%8.1f MiB\n",
                 name, pt.total_ms, pt.compute_total_ms, pt.exposed_transfer_total_ms, pt.startup_stall_ms,
                 pt.vmm_pass_total_ms, pt.vmm_publish_ms, wp.pull_ahead, wp.stage_ahead,
                 double(wr.peak_bytes) / double(1ull << 20), double(wr.arena_peak_bytes) / double(1ull << 20),
-                double(wr.resident_bytes) / double(1ull << 20), double(wr.host_peak_bytes) / double(1ull << 20),
-                double(wr.pageable_bytes) / double(1ull << 20),
-                double(wr.host_peak_bytes + wr.pageable_bytes) / double(1ull << 20),
+                double(wr.held_peak_bytes) / double(1ull << 20), double(wr.resident_bytes) / double(1ull << 20),
+                double(wr.host_peak_bytes) / double(1ull << 20), double(wr.pageable_bytes) / double(1ull << 20),
+                double(wr.host_peak_bytes + wr.private_pageable_bytes) / double(1ull << 20),
                 double(wr.h2d_total) / double(1ull << 20), double(pt.stage_bytes_total) / double(1ull << 20));
   };
   print_summary("owner ring2-pageable", owner_wr, owner_timing, owner_wp);
@@ -1007,9 +1195,10 @@ void test_real_inkling_model(const std::string& plans_dir) {
     verify_json_roundtrip_and_fit(m, r, sw.budgets, "real_sweep");
     check(r.resident_weight_bytes <= prev_res, "real sweep: resident bytes monotonically non-increasing");
     check(r.timing.total_ms + 1e-6 >= prev_total_ms, "real sweep: total_ms monotonically non-decreasing");
-    std::printf("  dev=%5llu MiB | held=%7.1f MiB | res=%7.1f MiB (%3d objs) | pinned=%7.1f MiB | pg=%7.1f MiB | "
-                "privRAM=%7.1f MiB | total=%7.1f ms | H2D=%8.1f MiB\n",
-                static_cast<unsigned long long>(gib_mib), double(r.held_vram_bytes) / double(1ull << 20),
+    std::printf("  dev=%5llu MiB | arena=%7.1f MiB held=%7.1f MiB | res=%7.1f MiB (%3d objs) | pinned=%7.1f MiB | "
+                "pg=%7.1f MiB | privRAM=%7.1f MiB | total=%7.1f ms | H2D=%8.1f MiB\n",
+                static_cast<unsigned long long>(gib_mib), double(r.walk_result.arena_peak_bytes) / double(1ull << 20),
+                double(r.held_vram_bytes) / double(1ull << 20),
                 double(r.resident_weight_bytes) / double(1ull << 20), r.resident_weight_objects,
                 double(r.pinned_peak_bytes) / double(1ull << 20),
                 double(r.walk_result.pageable_bytes) / double(1ull << 20),
@@ -1018,11 +1207,187 @@ void test_real_inkling_model(const std::string& plans_dir) {
     prev_res = r.resident_weight_bytes;
     prev_total_ms = r.timing.total_ms;
   }
+  // Checks one solved plan without trusting the solver's own walk_result: re-walks the chosen WalkPlan with the walk
+  // options the solver derives from `in`, checks the three budgets on that walk (held_peak_bytes: granule-rounded
+  // held VRAM; host_peak_bytes: pinned; host_peak_bytes + private_pageable_bytes: private RAM, as the PrefillBudgets
+  // overload counts it), mirrors the backend pool on the flattened plan, and rebuilds the plan from its JSON. The JSON
+  // carries keep, ownership, hold_between_uses, host tier and ring depths; moves_off_device_in_other_phase (and
+  // host_file_backed) are facts of the session (the decode layout / host mapping), not of the plan, so the rebuilt
+  // plan takes them from the session, as the engine does -- never a JSON-stated field from the original plan.
+  auto verify_independent_fit = [&](const ResidencySolverInput& in, const ResidencySolverResult& r,
+                                    const std::string& label) {
+    verify_json_roundtrip_and_fit(m, r, in.budgets, label.c_str());
+    plan::WalkOptions in_wo;
+    in_wo.vmm = in.speeds.vmm;
+    in_wo.stream_arena_kind_mask = in.stream_arena_kind_mask;
+    in_wo.include_lent_in_arena = in.include_lent_in_arena;
+    in_wo.pack_resident_weights_in_pool = in.pack_resident_weights_in_pool;
+    in_wo.held_granule_bytes = in.held_granule_bytes;
+    in_wo.stage_bw_bytes_per_ms = in.speeds.stage_bytes_per_ms;
+    auto check_three_budgets = [&](const plan::WalkResult& wr, const std::string& what) {
+      check(wr.valid && wr.held_peak_bytes > 0 && wr.held_peak_bytes <= in.budgets.device_bytes,
+            label + ": " + what + " granule-rounded held VRAM fits the device budget");
+      check(wr.host_peak_bytes <= in.budgets.pinned_bytes, label + ": " + what + " pinned peak fits the pinned budget");
+      check(wr.host_peak_bytes + wr.private_pageable_bytes <= in.budgets.ram_bytes,
+            label + ": " + what + " pinned peak + private pageable fits the RAM budget");
+      std::string fit_err;
+      check(plan::check_hand_plan_fit(wr, m, in.budgets, &fit_err),
+            label + ": " + what + " passes check_hand_plan_fit(PrefillBudgets) (" + fit_err + ")");
+    };
+    const plan::WalkResult wr = plan::walk(m, r.walk_plan, in_wo);
+    check_three_budgets(wr, "re-walked plan");
+    check(wr.held_peak_bytes == r.held_vram_bytes && wr.host_peak_bytes == r.pinned_peak_bytes &&
+              wr.host_peak_bytes + wr.private_pageable_bytes == r.private_host_ram_bytes,
+          label + ": the re-walk reproduces the solver's held VRAM, pinned peak and private RAM");
+    const uint64_t pool_granule = in.speeds.vmm ? in.speeds.vmm->granule_bytes : in.held_granule_bytes;
+    const plan::FlatResourcePlan flat = plan::flatten_resource_plan(m, wr, req, 0, nullptr, &r.walk_plan);
+    check(plan::simulate_flat_plan_held_peak(*flat.c_plan(), in.stream_arena_kind_mask, pool_granule) ==
+              wr.held_peak_bytes,
+          label + ": the flattened plan's pool simulation holds exactly the walk's held VRAM");
+    // Rebuild from the emitted JSON alone, then reconcile every decision a plan file states, per object, against
+    // the solver's WalkPlan: keep, ownership (an empty vector reads back as keep_host_for_streaming), hold (only
+    // streamed objects read it) and host tier (unstated for a resident single copy, which keeps no host copy).
+    // Only session facts the JSON never states are restored afterwards -- moves_off_device_in_other_phase from
+    // the solver input and host_file_backed (how the host copy is mapped) -- never a JSON-stated field above.
+    HandPlan parsed;
+    plan::WalkPlan rebuilt;
+    std::string json_err;
+    check(plan::parse_hand_plan_json(r.plan_json, &parsed, &json_err) &&
+              plan::build_hand_plan_walk(parsed, m, &rebuilt, &json_err),
+          label + ": the emitted JSON rebuilds a walk plan (" + json_err + ")");
+    std::string why;
+    check(plan::same_hand_plan_decisions(m, r.walk_plan, rebuilt, &why),
+          label + ": the JSON-rebuilt plan states the same keep/hold/host-tier/ownership per object (" + why + ")");
+    {
+      auto eff_ownership = [](const plan::WalkPlan& wp, size_t id) {
+        return id < wp.ownership.size() ? wp.ownership[id] : plan::OwnershipPolicy::keep_host_for_streaming;
+      };
+      auto flag_at = [](const std::vector<uint8_t>& v, size_t id) { return id < v.size() && v[id] != 0; };
+      bool per_object_ok = rebuilt.keep.size() == m.objects.size() && r.walk_plan.keep.size() == m.objects.size();
+      std::string mismatch;
+      for (size_t id = 0; per_object_ok && id < m.objects.size(); ++id) {
+        const auto& o = m.objects[id];
+        const Keep want_keep = r.walk_plan.keep[id];
+        const auto want_own = eff_ownership(r.walk_plan, id);
+        auto fail = [&](const char* field) {
+          per_object_ok = false;
+          mismatch = "object " + std::to_string(id) + " ('" + o.name + "') " + field + " differs";
+        };
+        if (rebuilt.keep[id] != want_keep) {
+          fail("keep");
+        } else if (eff_ownership(rebuilt, id) != want_own) {
+          fail("ownership");
+        } else if (want_keep == Keep::streamed &&
+                   flag_at(rebuilt.hold_between_uses, id) != flag_at(r.walk_plan.hold_between_uses, id)) {
+          fail("hold_between_uses");
+        } else if (!(want_keep == Keep::resident && want_own == plan::OwnershipPolicy::single_copy) &&
+                   flag_at(rebuilt.host_pageable, id) != flag_at(r.walk_plan.host_pageable, id)) {
+          fail("host tier");
+        }
+      }
+      check(per_object_ok,
+            label + ": per-object keep/ownership/hold/host-tier reconcile with the JSON reread (" + mismatch + ")");
+    }
+    rebuilt.moves_off_device_in_other_phase = in.moves_off_device_in_other_phase;
+    if (!r.walk_plan.host_file_backed.empty()) rebuilt.host_file_backed = r.walk_plan.host_file_backed;
+    const plan::WalkResult wr_rebuilt = plan::walk(m, rebuilt, in_wo);
+    check_three_budgets(wr_rebuilt, "JSON-rebuilt plan");
+    check(wr_rebuilt.held_peak_bytes == wr.held_peak_bytes && wr_rebuilt.host_peak_bytes == wr.host_peak_bytes &&
+              wr_rebuilt.private_pageable_bytes == wr.private_pageable_bytes &&
+              wr_rebuilt.other_phase_host_bytes == wr.other_phase_host_bytes && wr_rebuilt.h2d_total == wr.h2d_total,
+          label + ": the JSON-rebuilt plan walks to the same held VRAM, pinned peak, private RAM, other-phase host "
+                  "bytes and H2D");
+    // Flattened ABI: release_source_on_move is single_copy's flatten spelling, reconciled per object against the
+    // ORIGINAL plan's effective ownership on both flattenings, with the flattened host tier matching as well.
+    const plan::FlatResourcePlan flat_rebuilt =
+        plan::flatten_resource_plan(m, wr_rebuilt, req, 0, nullptr, &rebuilt);
+    bool flatten_ok = flat.objects.size() == m.objects.size() && flat_rebuilt.objects.size() == m.objects.size();
+    for (size_t id = 0; flatten_ok && id < m.objects.size(); ++id) {
+      const uint32_t want_release =
+          (id < r.walk_plan.ownership.size() && r.walk_plan.ownership[id] == plan::OwnershipPolicy::single_copy)
+              ? 1u
+              : 0u;
+      flatten_ok = flat.objects[id].release_source_on_move == want_release &&
+                   flat_rebuilt.objects[id].release_source_on_move == want_release &&
+                   flat.objects[id].host_tier == flat_rebuilt.objects[id].host_tier;
+    }
+    check(flatten_ok,
+          label + ": flattened release_source_on_move and host_tier reconcile per object with the original ownership");
+  };
+
+  // 8192 MiB holds a legal plan (the all-streamed owner plan peaks at about 7360 MiB unrounded), so the old "9805 MiB
+  // floor" no longer describes this manifest. The solver's plan is checked by verify_independent_fit, not by its report.
   {
-    ResidencySolverInput too_small = sin;
-    too_small.budgets.device_bytes = 8192ull << 20;  // below 9805 MiB floor
-    const auto r = plan::solve_prefill_residency(too_small);
-    check(!r.ok, "real Inkling 8192 MiB device budget is refused cleanly");
+    ResidencySolverInput at_8gib = sin;
+    at_8gib.budgets.device_bytes = 8192ull << 20;
+    const auto r = plan::solve_prefill_residency(at_8gib);
+    check(r.ok, "real Inkling 8192 MiB device budget is solved (" + r.error + ")");
+    if (r.ok) verify_independent_fit(at_8gib, r, "real_inkling_8192");
+  }
+  // Simulate the CLI/engine solve (core/exec/engine.cpp): decode_resident_in_other_phase is built from the decode
+  // plan's resident keys -- visit kv_exact/recurrent_state are forced resident in decode, alongside the resident
+  // weights of the decode layout above (decode_off_gpu == 0). Unlike the 8 GiB case, this case's precondition is
+  // constructed, not luck: the manifest must carry a visit KV/recurrent object, and the device budget is raised
+  // when needed to the solver's promotion bound (resident KV bytes <= 2/3 of it, residency_solver.cpp), which
+  // keeps every such object resident single_copy in every candidate. The result is checked for at least one such
+  // object and independently re-read (three budgets on the JSON-rebuilt walk, flattened release flags).
+  {
+    std::vector<uint8_t> decode_resident(m.objects.size(), 0);
+    uint64_t visit_kv_bytes = 0;
+    int visit_kv_objects = 0;
+    for (const auto& o : m.objects) {
+      const bool visit_kv = o.owner.kind == OwnerKind::visit &&
+                            (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state);
+      if (visit_kv && o.bytes > 0) {
+        decode_resident[size_t(o.id)] = 1;
+        visit_kv_bytes += o.bytes;
+        ++visit_kv_objects;
+      } else if (!decode_off_gpu.empty() && size_t(o.id) < decode_off_gpu.size() &&
+                 decode_off_gpu[size_t(o.id)] == 0 && plan::is_weight_object_kind(o.kind)) {
+        decode_resident[size_t(o.id)] = 1;
+      }
+    }
+    check(visit_kv_objects > 0 && visit_kv_bytes > 0,
+          "real Inkling decode-resident case: the manifest carries a visit KV/recurrent object to promote");
+    ResidencySolverInput decode_case = sin;
+    decode_case.decode_resident_in_other_phase = decode_resident;
+    decode_case.plan_name = "inkling2-32k-decode-resident";
+    const uint64_t kv_promotion_floor = visit_kv_bytes + visit_kv_bytes / 2 + 1;
+    if (decode_case.budgets.device_bytes < kv_promotion_floor)
+      decode_case.budgets.device_bytes = kv_promotion_floor;
+    const auto r = plan::solve_prefill_residency(decode_case);
+    check(r.ok, "real Inkling decode-resident case solved (" + r.error + ")");
+    if (r.ok) {
+      int visit_kv_single_copy = 0;
+      for (const auto& o : m.objects) {
+        if (o.owner.kind == OwnerKind::visit &&
+            (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) && o.bytes > 0 &&
+            size_t(o.id) < r.walk_plan.keep.size() && r.walk_plan.keep[size_t(o.id)] == Keep::resident &&
+            size_t(o.id) < r.walk_plan.ownership.size() &&
+            r.walk_plan.ownership[size_t(o.id)] == plan::OwnershipPolicy::single_copy) {
+          ++visit_kv_single_copy;
+        }
+      }
+      check(visit_kv_single_copy > 0,
+            "real Inkling decode-resident case: at least one visit KV/recurrent object is resident single_copy");
+      verify_independent_fit(decode_case, r, "real_inkling_decode_resident");
+    }
+  }
+  // A budget no placement can meet, derived without the solver: every step's workspace is on the card during that
+  // step whatever the placement (it has no Keep), and with the workspace class in the active mask the pool maps it,
+  // so held VRAM >= max_s workspace(s) for every plan. One byte under that bound must be refused cleanly.
+  {
+    uint64_t max_step_workspace = 0;
+    for (const auto& st : m.steps) {
+      if (st.workspace_bytes() > max_step_workspace) max_step_workspace = st.workspace_bytes();
+    }
+    check((sin.stream_arena_kind_mask & plan::kWorkspaceClassBit) != 0u && max_step_workspace > 1,
+          "real Inkling: the workspace class is active and the largest step workspace is a positive bound");
+    ResidencySolverInput below_bound = sin;
+    below_bound.budgets.device_bytes = max_step_workspace - 1;
+    const auto r = plan::solve_prefill_residency(below_bound);
+    check(!r.ok && r.fail_kind == plan::ResidencyFailKind::vram && !r.error.empty() && r.plan_json.empty(),
+          "real Inkling device budget one byte under the largest step workspace is refused cleanly (VRAM)");
   }
 
   // Joint Shape x Residency Comparison for 32K, 64K (main case), and 128K.
@@ -1171,13 +1536,14 @@ void test_real_inkling_model(const std::string& plans_dir) {
     const bool ok_sp =
         plan::extract_prefill_step_speeds(m64, speed, make_step_work(m64), 27700000.0, vmm_home, &sp64, &serr);
     const auto pt64 = ok_sp ? plan::price_walk_pass(m64, wp64, wr64, sp64) : plan::PassTiming{};
-    const uint64_t priv_ram = wr64.host_peak_bytes + wr64.pageable_bytes;
-    const bool fits = wr64.valid && pt64.valid && wr64.arena_peak_bytes <= home_budgets.device_bytes &&
-                      wr64.host_peak_bytes <= home_budgets.pinned_bytes && priv_ram <= home_budgets.ram_bytes;
-    std::printf("  %-34s | %-18s | %s | total=%7.1f ms (comp=%7.1f exp=%5.1f vmm=%5.1f) | res=%7.1f MiB held=%7.1f MiB | H2D=%8.1f D2H=%7.1f | pinned=%7.1f pg=%7.1f privRAM=%7.1f MiB\n",
+    // Fit as the runtime and the solver check it: granule-rounded held VRAM, pinned peak, pinned + private pageable.
+    const uint64_t priv_ram = wr64.host_peak_bytes + wr64.private_pageable_bytes;
+    const bool fits = wr64.valid && pt64.valid && plan::check_hand_plan_fit(wr64, m64, home_budgets, nullptr);
+    std::printf("  %-34s | %-18s | %s | total=%7.1f ms (comp=%7.1f exp=%5.1f vmm=%5.1f) | res=%7.1f MiB arena=%7.1f MiB held=%7.1f MiB | H2D=%8.1f D2H=%7.1f | pinned=%7.1f pg=%7.1f privRAM=%7.1f MiB\n",
                 label, format_shape_label(sh).c_str(), fits ? " FITS " : "OVERFL", pt64.total_ms,
                 pt64.compute_total_ms, pt64.exposed_transfer_total_ms, pt64.vmm_pass_total_ms,
                 double(wr64.resident_bytes) / double(1ull << 20), double(wr64.arena_peak_bytes) / double(1ull << 20),
+                double(wr64.held_peak_bytes) / double(1ull << 20),
                 double(wr64.h2d_total) / double(1ull << 20), double(wr64.d2h_total) / double(1ull << 20),
                 double(wr64.host_peak_bytes) / double(1ull << 20), double(wr64.pageable_bytes) / double(1ull << 20),
                 double(priv_ram) / double(1ull << 20));
@@ -1364,12 +1730,234 @@ void test_decode_transition_ttft_formula() {
   check(std::abs(with_trans.total_ms - with_trans.ttft_ms) < 1e-6, "total_ms tracks ttft_ms");
 }
 
+// ---- R2: host DDR shared by the staging thread and the PCIe copy stream (OFFLOAD_REFACTOR.md section 6) ----
+
+constexpr double kR2MiB = double(1ull << 20);
+
+struct R2Use {
+  uint64_t mib = 0;       // 0: the step reads no streamed weight
+  bool pageable = false;  // host home of the weight
+  bool written = false;   // a persistent KV the step reads and writes back (D2H)
+};
+
+struct R2Pass {
+  ResourceManifest m;
+  plan::WalkPlan wp;
+  plan::WalkResult wr;
+  PrefillStepSpeeds sp;
+};
+
+// One step per entry of `uses` (512 rows, `compute_ms` each), every weight streamed. H2D and D2H run at 6 MiB/ms,
+// staging at 3 MiB/ms, and the host DDR cap is `ddr_mib` MiB/ms (0 = off).
+R2Pass r2_pass(const std::vector<R2Use>& uses, double compute_ms, int pull_ahead, int stage_ahead, double ddr_mib) {
+  R2Pass p;
+  std::vector<uint8_t> pageable;
+  for (size_t s = 0; s < uses.size(); ++s) {
+    const std::string name = "L" + std::to_string(s);
+    std::vector<StepUse> step_uses;
+    if (uses[s].mib > 0) {
+      const uint64_t bytes = uses[s].mib << 20;
+      const int id = add_obj(p.m, "w", uses[s].written ? ObjectKind::kv_exact : ObjectKind::dense_weights,
+                             OwnerKind::layer, int(s), bytes, 0, uses[s].written);
+      StepUse u{id, 0, bytes, uses[s].written ? Access::read_write : Access::read};
+      if (uses[s].written) u.write_bytes = bytes;
+      step_uses.push_back(u);
+      pageable.push_back(uses[s].pageable ? 1 : 0);
+    }
+    p.m.steps.push_back(make_step(name.c_str(), StepKind::layer, int(s), int(s), 512, 0, std::move(step_uses)));
+  }
+  p.wp = plan::floor_plan(p.m);
+  p.wp.host_pageable = pageable;
+  p.wp.pull_ahead = pull_ahead;
+  p.wp.stage_ahead = stage_ahead;
+  plan::WalkOptions wo;
+  wo.stage_bw_bytes_per_ms = 3.0 * kR2MiB;
+  p.wr = plan::walk(p.m, p.wp, wo);
+  p.sp.step_compute_ms.assign(uses.size(), compute_ms);
+  p.sp.pcie_h2d_bytes_per_ms = 6.0 * kR2MiB;
+  p.sp.pcie_d2h_bytes_per_ms = 6.0 * kR2MiB;
+  p.sp.stage_bytes_per_ms = 3.0 * kR2MiB;
+  p.sp.host_ddr_bytes_per_ms = ddr_mib * kR2MiB;
+  return p;
+}
+
+plan::PassTiming r2_price(const R2Pass& p, double ddr_bytes_per_ms) {
+  PrefillStepSpeeds sp = p.sp;
+  sp.host_ddr_bytes_per_ms = ddr_bytes_per_ms;
+  return plan::price_walk_pass(p.m, p.wp, p.wr, sp);
+}
+
+bool r2_same_timing(const plan::PassTiming& a, const plan::PassTiming& b) {
+  bool same = a.valid == b.valid && a.total_ms == b.total_ms && a.pass_ms == b.pass_ms &&
+              a.compute_total_ms == b.compute_total_ms && a.exposed_transfer_total_ms == b.exposed_transfer_total_ms &&
+              a.startup_stall_ms == b.startup_stall_ms && a.h2d_total_ms == b.h2d_total_ms &&
+              a.d2h_total_ms == b.d2h_total_ms && a.stage_total_ms == b.stage_total_ms &&
+              a.stage_bytes_total == b.stage_bytes_total && a.steps.size() == b.steps.size();
+  for (size_t s = 0; same && s < a.steps.size(); ++s) {
+    const auto& x = a.steps[s];
+    const auto& y = b.steps[s];
+    same = x.comp_start_ms == y.comp_start_ms && x.comp_end_ms == y.comp_end_ms && x.step_ms == y.step_ms &&
+           x.exposed_transfer_ms == y.exposed_transfer_ms && x.h2d_ms == y.h2d_ms && x.d2h_ms == y.d2h_ms &&
+           x.stage_ms == y.stage_ms && x.pull_start_ms == y.pull_start_ms && x.pull_end_ms == y.pull_end_ms &&
+           x.stage_start_ms == y.stage_start_ms && x.stage_end_ms == y.stage_end_ms && x.wb_end_ms == y.wb_end_ms;
+  }
+  return same;
+}
+
+// Bounds any cap-B pricing must meet, without assuming the makespan is monotonic in B:
+//   - DDR conservation over the pass and over every window that holds whole step-issued transfers;
+//   - each lane alone at its capped rate (stage <= min(r_stage, B/2), copy <= min(r_copy, B));
+//   - no worse than every transfer serialized after the compute at its max-min floor (stage B/4, copy B/2).
+void r2_check_bounds(const R2Pass& p, const plan::PassTiming& t, double ddr, const std::string& tag) {
+  uint64_t h2d = 0, d2h = 0;
+  for (const auto& piece : p.wr.pull_before_first) h2d += piece.bytes;
+  struct Busy {
+    double start, end, ddr_bytes;
+  };
+  std::vector<Busy> jobs;
+  for (size_t s = 0; s < p.wr.steps.size(); ++s) {
+    const auto& sw = p.wr.steps[s];
+    const auto& st = t.steps[s];
+    uint64_t stage_b = 0, pull_b = 0;
+    for (const auto& piece : sw.stage) stage_b += piece.bytes;
+    for (const auto& piece : sw.pull_for_next) pull_b += piece.bytes;
+    h2d += pull_b;
+    d2h += sw.d2h_after;
+    if (stage_b > 0) jobs.push_back({st.stage_start_ms, st.stage_end_ms, 2.0 * double(stage_b)});
+    if (pull_b > 0) jobs.push_back({st.pull_start_ms, st.pull_end_ms, double(pull_b)});
+    if (sw.d2h_after > 0) jobs.push_back({st.wb_end_ms - st.d2h_ms, st.wb_end_ms, double(sw.d2h_after)});
+  }
+  auto lo = [](double a, double b) { return a < b ? a : b; };
+  const double stage = double(t.stage_bytes_total);
+  const double copy = double(h2d + d2h);
+  const double r_s = p.sp.stage_bytes_per_ms;
+  const double r_h2d = p.sp.pcie_h2d_bytes_per_ms;
+  const double r_d2h = p.sp.pcie_d2h_bytes_per_ms;
+  const double eps = 1e-9;
+  check(t.valid && t.pass_ms + eps >= (2.0 * stage + copy) / ddr,
+        tag + ": pass >= (2 x staged + H2D + D2H) / B over the whole pass");
+  const double r_copy_max = r_h2d > r_d2h ? r_h2d : r_d2h;
+  check(t.pass_ms + eps >= stage / lo(r_s, ddr / 2.0) && t.pass_ms + eps >= copy / lo(r_copy_max, ddr),
+        tag + ": pass >= each lane alone at its capped rate");
+  const double serial = t.compute_total_ms + t.vmm_pass_total_ms + stage / lo(r_s, ddr / 4.0) +
+                        copy / lo(lo(r_h2d, r_d2h), ddr / 2.0);
+  check(t.pass_ms <= serial + eps, tag + ": pass <= compute + every transfer at its max-min floor");
+  bool windows_ok = true;
+  for (const Busy& a : jobs) {
+    for (const Busy& b : jobs) {
+      if (b.end <= a.start) continue;
+      double moved = 0.0;
+      for (const Busy& j : jobs) {
+        if (j.start >= a.start - eps && j.end <= b.end + eps) moved += j.ddr_bytes;
+      }
+      windows_ok = windows_ok && moved <= ddr * (b.end - a.start) + ddr * 1e-6;
+    }
+  }
+  check(windows_ok, tag + ": every window of whole step-issued transfers moves <= B x its length");
+}
+
+void test_r2_ddr_cap_overlapped_stage_and_pull() {
+  // R2: 0.01 ms steps read a 3 MiB pinned then a 6 MiB pageable weight (pull_ahead=1, stage_ahead=2): the 6 MiB stage
+  // (2 DDR bytes a byte, 3 MiB/ms) runs beside the 3 MiB pull (6 MiB/ms), then the 6 MiB pull follows it.
+  // 21 MiB of DDR traffic in all.
+  //   B=6:  both lanes want 6 -> 3 each: pull [0, 1]; the stage gets all 6 after 1 ms: [0, 2.5]; pull [2.5, 3.5];
+  //         compute ends at 3.51 = 21/6 + 0.01 (no idle share).
+  //   B=9:  4.5 each: pull [0, 2/3]; stage [0, 13/6]; pull [13/6, 19/6]; 19/6 + 0.01.
+  //   B=12: 6 + 6 fits: 3.01, bit-identical to the cap turned off.
+  const auto p = r2_pass({{3, false}, {6, true}}, 0.01, 1, 2, 0.0);
+  check(p.wr.valid && p.wr.stage_before_first.size() == 1 && p.wr.pull_before_first.size() == 1,
+        "R2 fixture stages the pageable weight and pulls the pinned one before step 0");
+  const auto off = r2_price(p, 0.0);
+  const auto b6 = r2_price(p, 6.0 * kR2MiB);
+  const auto b9 = r2_price(p, 9.0 * kR2MiB);
+  const auto b12 = r2_price(p, 12.0 * kR2MiB);
+  check(off.valid && near(off.total_ms, 3.01), "R2 without a DDR cap prices 3.01 ms");
+  check(b6.valid && near(b6.total_ms, 3.51), "R2 B=6 prices 3.51 ms (21 MiB / 6 + 0.01)");
+  check(near(b6.startup_stall_ms, 1.0) && near(b6.steps[0].pull_start_ms, 2.5) && near(b6.steps[0].pull_end_ms, 3.5),
+        "R2 B=6: the first pull runs at half the cap and the second waits for the slowed stage (2.5 ms)");
+  check(b9.valid && near(b9.total_ms, 19.0 / 6.0 + 0.01), "R2 B=9 prices 19/6 + 0.01 ms");
+  check(near(b9.steps[0].pull_start_ms, 13.0 / 6.0), "R2 B=9: the second pull starts when the stage ends (13/6)");
+  check(b12.valid && near(b12.total_ms, 3.01) && r2_same_timing(b12, off),
+        "R2 B=12 never binds: bit-identical to no cap (3.01 ms)");
+  r2_check_bounds(p, b6, 6.0 * kR2MiB, "R2 B=6");
+  r2_check_bounds(p, b9, 9.0 * kR2MiB, "R2 B=9");
+  r2_check_bounds(p, b12, 12.0 * kR2MiB, "R2 B=12");
+  for (const double bad : {-6.0 * kR2MiB, std::nan(""), HUGE_VAL}) {
+    check(r2_same_timing(r2_price(p, bad), off), "R2: a negative or non-finite DDR cap turns contention off");
+  }
+  const auto tiny = r2_price(p, std::nextafter(0.0, 1.0));
+  check(!tiny.valid && !tiny.error.empty(), "R2: a cap too small for a representable finish time is refused");
+
+  // Swapped order: the 6 MiB pageable weight first. Stage [0, 2] and its pull [2, 3] never overlap a transfer, so
+  // B=6 is never exceeded and the pass is 3.51 ms with or without the cap.
+  const auto q = r2_pass({{6, true}, {3, false}}, 0.01, 1, 2, 0.0);
+  const auto q_off = r2_price(q, 0.0);
+  const auto q6 = r2_price(q, 6.0 * kR2MiB);
+  check(q6.valid && near(q6.total_ms, 3.51) && r2_same_timing(q6, q_off),
+        "R2 swapped order prices 3.51 ms, identical to no cap");
+  r2_check_bounds(q, q6, 6.0 * kR2MiB, "R2 swapped B=6");
+}
+
+void test_r2_ddr_cap_limits_one_lane_alone() {
+  // B is a hard cap even for one lane: pinned-only pulls at min(6, 4) MiB/ms take 0.75 then 1.5 ms -> 2.26 ms.
+  const auto p = r2_pass({{3, false}, {6, false}}, 0.01, 1, 2, 0.0);
+  const auto off = r2_price(p, 0.0);
+  const auto b4 = r2_price(p, 4.0 * kR2MiB);
+  check(off.valid && near(off.total_ms, 1.51) && b4.valid && near(b4.total_ms, 2.26),
+        "R2 lone copy lane: 1.51 ms uncontended, 2.26 ms under B=4 < H2D");
+  r2_check_bounds(p, b4, 4.0 * kR2MiB, "R2 lone copy B=4");
+  // A lone stage wants 2 x 3 = 6 DDR MiB/ms > 4: it stages at 2 MiB/ms [0, 3]; the pulls run at 4: [3, 4.5] and
+  // [4.5, 5.25] -> 5.26 ms (21 MiB / 4 = 5.25 + 0.01).
+  const auto q = r2_pass({{6, true}, {3, false}}, 0.01, 1, 2, 0.0);
+  const auto q4 = r2_price(q, 4.0 * kR2MiB);
+  check(q4.valid && near(q4.total_ms, 5.26) && near(q4.startup_stall_ms, 4.5),
+        "R2 lone stage lane under B=4 runs at B/2: 5.26 ms");
+  r2_check_bounds(q, q4, 4.0 * kR2MiB, "R2 lone stage B=4");
+}
+
+void test_r2_ddr_cap_shares_write_back_with_stage() {
+  // Step 0 writes a 3 MiB persistent pinned KV (D2H after it); the 6 MiB pageable weight of step 3 stages from step 0
+  // (stage_ahead=2). B=6, 0.01 ms steps: the stage runs alone at 3 MiB/ms until the D2H joins at 0.01; they share
+  // the cap 3/3 (D2H 3 MiB/ms, stage 1.5 MiB/ms) until the D2H ends at 1.01; the stage ends at 2.5; the weight's
+  // pull [2.5, 3.5]; step 3 ends at 3.51 (21 MiB / 6 + 0.01). Without the cap: stage [0, 2], pull [2, 3] -> 3.01.
+  const auto p = r2_pass({{3, false, true}, {}, {}, {6, true}}, 0.01, 1, 2, 0.0);
+  const auto off = r2_price(p, 0.0);
+  const auto b6 = r2_price(p, 6.0 * kR2MiB);
+  check(p.wr.valid && p.wr.steps[0].d2h_after == (3ull << 20) && p.wr.steps[0].stage.size() == 1,
+        "R2 write-back fixture: step 0 writes 3 MiB back and stages the 6 MiB weight");
+  check(off.valid && near(off.total_ms, 3.01) && b6.valid && near(b6.total_ms, 3.51),
+        "R2 D2H beside the stage: 3.01 ms uncontended, 3.51 ms under B=6");
+  check(near(b6.steps[0].wb_end_ms, 1.01) && near(b6.steps[0].d2h_ms, 1.0) && near(b6.steps[0].stage_end_ms, 2.5) &&
+            near(b6.steps[2].pull_start_ms, 2.5),
+        "R2 B=6: D2H [0.01, 1.01] at half the cap, the stage ends 2.5, the pull waits for it");
+  r2_check_bounds(p, b6, 6.0 * kR2MiB, "R2 D2H B=6");
+}
+
+void test_r2_ddr_cap_pull_ahead2_overlaps_later_stage() {
+  // pull_ahead=2, stage_ahead=1, 0.25 ms steps: step 0 pulls the 6 MiB pinned weight of step 2 at 0 ms; the 6 MiB
+  // pageable weight of step 4 stages from step 1 (0.25 ms). The stage, issued a step after the pull, slows it:
+  // B=6: pull alone [0, 0.25] (1.5 MiB), then 3/3 -> pull ends 1.75 ms; the stage moves 2.25 MiB by then and ends
+  // 3.0; step 2 runs [1.75, 2.0]; the weight's pull [3, 4]; step 4 ends at 4.25.
+  const auto p = r2_pass({{}, {}, {6, false}, {}, {6, true}}, 0.25, 2, 1, 0.0);
+  const auto off = r2_price(p, 0.0);
+  const auto b6 = r2_price(p, 6.0 * kR2MiB);
+  check(p.wr.valid && !p.wr.steps[0].pull_for_next.empty() && p.wr.steps[1].stage.size() == 1,
+        "R2 pull_ahead=2 fixture: step 0 pulls, step 1 stages");
+  check(off.valid && near(off.total_ms, 3.5) && b6.valid && near(b6.total_ms, 4.25),
+        "R2 pull_ahead=2: 3.5 ms uncontended, 4.25 ms under B=6");
+  check(near(b6.steps[0].pull_end_ms, 1.75) && near(b6.steps[2].comp_start_ms, 1.75) &&
+            near(b6.steps[1].stage_end_ms, 3.0) && near(b6.steps[2].pull_start_ms, 3.0),
+        "R2 pull_ahead=2: a stage issued after the pull still slows it (1.75 ms), and the later pull waits for it");
+  r2_check_bounds(p, b6, 6.0 * kR2MiB, "R2 pull_ahead=2 B=6");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
   test_ring_overlap_pricing_by_hand();
   test_exact_solver_and_json_roundtrip();
+  test_r1_decode_and_fixed_tier_are_not_exchangeable();
   test_pinned_tier_shrinks_stage_ring();
   test_tight_ram_solved_by_gpu_residency();
   test_monotonic_device_budget_sweep_synthetic();
@@ -1378,5 +1966,9 @@ int main(int argc, char** argv) {
   test_pinned_in_other_phase_constraint();
   test_decode_transition_ttft_formula();
   test_real_inkling_model(plans_dir);
+  test_r2_ddr_cap_overlapped_stage_and_pull();
+  test_r2_ddr_cap_limits_one_lane_alone();
+  test_r2_ddr_cap_shares_write_back_with_stage();
+  test_r2_ddr_cap_pull_ahead2_overlaps_later_stage();
   return test::finish("residency_solver_test");
 }

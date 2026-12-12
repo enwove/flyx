@@ -51,21 +51,15 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     // Split-plane CPU cold kernels (cold_q8.cpp) reproduce GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream
     // warp xor-tree) for NVFP4 (under kNvfp4RoundsQ8) and Q8_0 (q8) experts. Report cpu_gpu_order=true only when
     // every MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases.
+    // The per-block rule is cold_layer_caps' CPU_EXACT bit's (ABI 112), so the global and per-layer evidence agree.
     bool all_moe_bit_exact = false;
     bool any_moe = false;
-    auto mat_bit_exact = [&](const ExpertMat& mat) -> bool {
-      if (mat.packed()) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
-      return mat.q && mat.s && out->rounds == kNvfp4RoundsQ8;
-    };
     if (out->exact_situ) {
       all_moe_bit_exact = true;
       for (const auto& b : m->blocks) {
         if (!std::holds_alternative<MoeBlock>(b)) continue;
         any_moe = true;
-        const auto& moe = std::get<MoeBlock>(b);
-        const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-        if (!base_act || moe.act.bias || moe.separate_gate_up || moe.down_b || !mat_bit_exact(moe.gate_up) ||
-            !mat_bit_exact(moe.down)) {
+        if (!paged::moe_cold_cpu_bit_exact(std::get<MoeBlock>(b), out->rounds)) {
           all_moe_bit_exact = false;
           break;
         }

@@ -3461,14 +3461,30 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                  f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
     const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
                                  f.paged_dn_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
-    const bool can_grouped = !f.separate_gate_up && !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev &&
-                             f.paged_group_experts > 0;
+    // tables: the uniform groups' ExpertGroupTable reads every expert (no biases, no adapters).  A gate|up matrix's
+    // grouped kernels take it (can_grouped); a separately stored gate and up each run GEMMs of their own (sep_table),
+    // and down's grouped kernels take it either way.
+    const bool tables =
+        !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev && f.paged_group_experts > 0;
+    const bool can_grouped = tables && !f.separate_gate_up;
     const bool gu_dp4a = can_grouped && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L);
-    const bool dn_dp4a = can_grouped && moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
+    const bool dn_dp4a = tables && moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
     const bool gu_nvfp4 = !gu_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L);
-    const bool dn_nvfp4 = !dn_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
+    const bool dn_nvfp4 = !dn_dp4a && tables && moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
     const bool gu_blocks = !gu_dp4a && !gu_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.gate_up, R, K, H, msc, L);
-    const bool dn_blocks = !dn_dp4a && !dn_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.down, R, K, I, msc, L);
+    const bool dn_blocks = !dn_dp4a && !dn_nvfp4 && tables && moe_grouped_blocks_takes(f.down, R, K, I, msc, L);
+    const ExpertGroupTable gt_up{f.paged_group_bases_dev, f.paged_up_data_off, f.paged_up_scales_off,
+                                 f.paged_up_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+    // A separately stored gate or up reads its groups through a table on the packed 8-bit block kernels alone (an
+    // NVFP4 matrix as their view in rounds of 8-bit inputs), every chunk's rows staged in 8 bits (else the a16h
+    // kernels, which read no table); otherwise the per-group bank loop on each group's own pointers.
+    auto sep_table = [&](const ExpertMat& w, int rows) {
+      if (!tables || !msc || !msc->q8_a) return false;
+      const bool takes = (!w.packed() && w.q) ? moe_grouped_dp4a_takes(w, rows, K, H, msc, L)
+                                              : moe_grouped_blocks_takes(w, rows, K, H, msc, L);
+      const size_t chunk_rows = size_t(std::min(rows, std::max(1, msc->chunk_rows)));
+      return takes && msc->q8_capacity() >= chunk_rows * size_t(H);
+    };
     const bool use_grouped_dp4a = gu_dp4a && dn_dp4a;
     const bool use_grouped_nvfp4 = gu_nvfp4 && dn_nvfp4;
     if (use_grouped_dp4a) {
@@ -3610,7 +3626,36 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         const float* w_s = rv.b.moe_w + size_t(r0) * K;
         float* out_s = down_out + size_t(r0) * H;
         int grouped_blocks = 0;
-        if (gu_dp4a) {
+        if (f.separate_gate_up) {
+          // Separately stored gate and up (each group's object holds planes of both): a GEMM each into its half of
+          // [rows, top_k, 2 I], then the activation, as a mapped layer's unfused separate path (moe_gate_up twice,
+          // moe_act_rows).  Never the up as the second half of a gate|up matrix, never the gate|up grouped kernels.
+          auto project = [&](const ExpertMat& w, const ExpertGroupTable& gt, bool up) {
+            float* half = rv.b.moe_gu + (up ? I : 0);
+            if (sep_table(w, rc)) {
+              moe_bank_gate_up(in_s, H, w, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L, /*q8_ready=*/false,
+                               nullptr, BankRange{}, nullptr, nullptr, &gt);
+              return;
+            }
+            // The per-group loop reads the pointers of the last rebind, which a round may not see: a captured round of
+            // a table type keeps its graph across base swaps (bind_weights layer_indirected), and a round's pageable
+            // groups are staged into the table alone (stage_pageable_decode_experts).  Such rounds refuse.
+            if (ps.round && tables &&
+                ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
+                 (paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
+              throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
+                                     "read their group tables (MoE scratch or kernel without them)");
+            MoeStaged staged = MoeStaged::none;
+            for (const auto& g : f.paged_groups) {
+              moe_bank_gate_up(in_s, H, up ? g.up : g.gate_up, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L,
+                               /*q8_ready=*/false, nullptr, BankRange{g.first_expert, g.count, &staged});
+            }
+          };
+          project(f.gate_up, gt_gu, false);
+          project(f.up, gt_up, true);
+          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
+                       moe_situ_exact(L, R, f.gate_up));
+        } else if (gu_dp4a) {
           const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                               (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, rc, K, H, msc, L);
           moe_bank_gate_up_grouped(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
@@ -3632,7 +3677,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                              fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr, bank);
           }
         }
-        if (!fused)
+        if (!fused && !f.separate_gate_up)
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
         if (dn_dp4a) {

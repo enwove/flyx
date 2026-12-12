@@ -1,9 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/unified_planner.h"
 #include "core/plan/host_tier_allocator.h"
+#include "core/plan/prefill_pricing.h"
 #include "core/plan/steady_knapsack_dp.h"
+#include "core/plan/walk_projection.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <map>
 #include <numeric>
@@ -167,88 +170,430 @@ ManifestRequest make_manifest_request(const PlanRequest& req, int rows, bool is_
     mr.kv_fp8 = req.work.kv_fp8;
     mr.kv_draft = req.work.kv_draft;
     mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
+    // A binding without a model tree is still the session's: its caches are sized on its geometry.
+    if (req.bound_model) mr.kv_geometry = req.bound_model->session.kv_geometry;
   }
   mr.kv_indexed = is_decode ? kv_indexed : false;
   if (ctx_override > 0) mr.context = std::max<int64_t>(mr.context, ctx_override);
   return mr;
 }
 
-double estimate_transition_ms(const std::vector<LayerResidency2D>& from, const std::vector<LayerResidency2D>& to,
-                              const ResourceManifest& m, const HardwareSpeeds& speeds,
-                              const std::unordered_set<uint64_t>* from_resident_keys = nullptr,
-                              const std::unordered_set<uint64_t>* to_resident_keys = nullptr,
-                              const std::unordered_set<uint64_t>* pageable_keys = nullptr) {
-  TransitionBytes tr{};
-  const uint64_t gran = (speeds.vmm && speeds.vmm->granule_bytes > 0) ? speeds.vmm->granule_bytes : (2ull << 20);
-  auto ceil_g = [&](uint64_t b) -> uint64_t { return (b > 0 && gran > 0) ? ((b + gran - 1) / gran) : 0; };
-
-  // Prefer exact object-key residency diff when both key sets are available (covers drafter_weights, kv_exact,
-  // recurrent_state, dense, experts, embed, and head uniformly through the single authoritative TransitionBytes pricer).
-  if (from_resident_keys && to_resident_keys && !from_resident_keys->empty()) {
-    for (const auto& o : m.objects) {
-      if (o.bytes == 0) continue;
-      if (!is_weight_kind(o.kind) && o.kind != ObjectKind::kv_exact && o.kind != ObjectKind::recurrent_state) continue;
-      const uint64_t k = object_key_of(o);
-      const bool was_res = from_resident_keys->count(k) != 0;
-      const bool now_res = to_resident_keys->count(k) != 0;
-      if (!was_res && now_res) {
-        if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          tr.kv_reload_bytes += o.bytes;
-        } else if (pageable_keys && pageable_keys->count(k) != 0) {
-          tr.h2d_pageable_bytes += o.bytes;
-        } else {
-          tr.h2d_pinned_bytes += o.bytes;
-        }
-        tr.vmm_granules += ceil_g(o.bytes);
-      } else if (was_res && !now_res) {
-        tr.d2h_bytes += o.bytes;
-        tr.vmm_granules += ceil_g(o.bytes);
-      }
-    }
-    return speeds.price_transition_ms(tr);
-  }
-
-  if (from.empty() || from.size() != to.size()) return 0.0;
-  std::map<int, uint64_t> layer_dense_bytes;
-  std::map<int, uint64_t> layer_expert_bytes;
-  std::map<int, int> layer_total_experts;
-  uint64_t embed_bytes = 0, head_bytes = 0;
-  for (const auto& o : m.objects) {
-    if (o.kind == ObjectKind::embed_weights) embed_bytes += o.bytes;
-    else if (o.kind == ObjectKind::head_weights) head_bytes += o.bytes;
-    else if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer)
-      layer_dense_bytes[o.owner.index] += o.bytes;
-    else if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer) {
-      layer_expert_bytes[o.owner.index] += o.bytes;
-      layer_total_experts[o.owner.index] += (o.expert_count > 0 ? int(o.expert_count) : 1);
-    }
-  }
-  if (!from.front().dense_on_device && to.front().dense_on_device) tr.h2d_pinned_bytes += embed_bytes;
-  else if (from.front().dense_on_device && !to.front().dense_on_device) tr.d2h_bytes += embed_bytes;
-  if (!from.back().dense_on_device && to.back().dense_on_device) tr.h2d_pinned_bytes += head_bytes;
-  else if (from.back().dense_on_device && !to.back().dense_on_device) tr.d2h_bytes += head_bytes;
-  std::set<int> counted_phys;
-  for (const auto& st : m.steps) {
-    if (st.kind != interfaces::StepKind::layer || st.visit < 0 || st.physical_layer < 0) continue;
-    const size_t vi = size_t(st.visit) + 1;
-    if (vi >= from.size() || !counted_phys.insert(st.physical_layer).second) continue;
-    if (!from[vi].dense_on_device && to[vi].dense_on_device) tr.h2d_pinned_bytes += layer_dense_bytes[st.physical_layer];
-    else if (from[vi].dense_on_device && !to[vi].dense_on_device) tr.d2h_bytes += layer_dense_bytes[st.physical_layer];
-    if (layer_total_experts[st.physical_layer] > 0) {
-      if (to[vi].resident_experts > from[vi].resident_experts) {
-        const int delta_e = to[vi].resident_experts - from[vi].resident_experts;
-        tr.h2d_pinned_bytes += (layer_expert_bytes[st.physical_layer] * uint64_t(delta_e)) /
-                               uint64_t(layer_total_experts[st.physical_layer]);
-      } else if (from[vi].resident_experts > to[vi].resident_experts) {
-        const int delta_e = from[vi].resident_experts - to[vi].resident_experts;
-        tr.d2h_bytes += (layer_expert_bytes[st.physical_layer] * uint64_t(delta_e)) /
-                        uint64_t(layer_total_experts[st.physical_layer]);
-      }
-    }
-  }
-  tr.vmm_granules = ceil_g(tr.h2d_pinned_bytes + tr.d2h_bytes);
-  return speeds.price_transition_ms(tr);
+// The geometry every manifest of `req` is sized on (make_manifest_request's): the bound session's, else none.
+const std::shared_ptr<const interfaces::SessionKvGeometry>& request_kv_geometry(const PlanRequest& req) {
+  static const std::shared_ptr<const interfaces::SessionKvGeometry> kNone;
+  return req.bound_model ? req.bound_model->session.kv_geometry : kNone;
 }
+
+// The walk's held granule for this state (the solver's ResidencySolverInput::held_granule_bytes too).
+uint64_t held_granule_of(const RuntimeStateSnapshot& st) {
+  return (st.vmm_cost && st.vmm_cost->granule_bytes > 0) ? st.vmm_cost->granule_bytes : st.held_granule_bytes;
+}
+
+// A rate (or a time per unit) as a log-scale bucket in R_home's cache key: 8 to the octave (steps of ~9%), so the same
+// value written again with float noise keeps its bucket while a real change moves it.  Unset (<= 0, NaN, infinite)
+// has its own bucket, INT32_MIN.
+int32_t home_rate_bucket(double v) {
+  if (!(v > 0.0) || !std::isfinite(v)) return INT32_MIN;
+  return int32_t(std::lround(std::log2(v) * 8.0));
+}
+
+// A rate online calibration moves (HardwareSpeeds::ingest), at its value at the last version bump: between bumps only
+// its anchor holds still.  Before the first sample there is no anchor, and the rate itself has not moved.
+double versioned_rate(double live, double anchor) { return anchor > 0.0 ? anchor : live; }
+
+uint64_t hash_key_set_unordered(const std::unordered_set<uint64_t>& ks) {
+  uint64_t acc = uint64_t(ks.size()) * 0x9e3779b97f4a7c15ull;
+  for (uint64_t k : ks) {
+    uint64_t z = k + 0x9e3779b97f4a7c15ull;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    acc ^= (z ^ (z >> 31));
+  }
+  return acc;
+}
+
+// Every input of a wide solve that WideCacheKey does not already name (budgets are re-checked on the hit itself, and
+// the bound layout is held by the entry).
+uint64_t wide_constraints_hash(const PlanRequest& req) {
+  const RuntimeStateSnapshot& st = req.state;
+  uint64_t h = 14695981039346656037ull;
+  h = fnv1a_mix(h, uint64_t(st.host_tiers_fixed) | (uint64_t(st.include_lent_in_arena) << 1) |
+                       (uint64_t(st.allow_layer_by_layer) << 2) | (uint64_t(req.work.allow_host_compute) << 3) |
+                       (uint64_t(req.work.force_host_compute) << 4) | (uint64_t(st.home_budgets.has_value()) << 5) |
+                       (uint64_t(st.vmm_cost.has_value()) << 6));
+  h = fnv1a_mix(h, uint64_t(int64_t(st.max_prefill_rows)));
+  h = fnv1a_mix(h, uint64_t(int64_t(st.min_shape_rows)));
+  h = fnv1a_mix(h, st.held_granule_bytes);
+  if (st.vmm_cost) {
+    h = fnv1a_mix(h, st.vmm_cost->granule_bytes);
+    h = fnv1a_mix(h, std::bit_cast<uint64_t>(st.vmm_cost->map_ms_per_granule));
+    h = fnv1a_mix(h, std::bit_cast<uint64_t>(st.vmm_cost->unmap_ms_per_granule));
+    h = fnv1a_mix(h, std::bit_cast<uint64_t>(st.vmm_cost->access_ms_per_granule));
+  }
+  if (st.home_budgets) {
+    h = fnv1a_mix(h, st.home_budgets->device_bytes);
+    h = fnv1a_mix(h, st.home_budgets->pinned_bytes);
+    h = fnv1a_mix(h, st.home_budgets->ram_bytes);
+  }
+  h = fnv1a_mix(h, req.expert_heat ? req.expert_heat->version() : 0ull);
+  // R_home's payback horizons: a wide plan priced toward an R_home solved under one policy is not served under
+  // another, even where both R_home layouts hash alike.
+  h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.expert_swap_rounds)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.kv_pin_rounds)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(req.amortization.kv_switch_rounds)));
+  h = fnv1a_mix(h, hash_key_set_unordered(st.session_resident_keys));
+  h = fnv1a_mix(h, st.host_tiers_fixed ? hash_key_set_unordered(st.fixed_host_pageable_keys) : 0ull);
+  // The allocator's host-tier facts every pass is projected and priced with (HostTierFacts): a plan priced while other
+  // keys were read in place or moved off the device by another phase is never served under the new ones.
+  h = fnv1a_mix(h, hash_key_set_unordered(st.session_pinned_keys));
+  h = fnv1a_mix(h, hash_key_set_unordered(st.other_phase_off_gpu_keys));
+  h = fnv1a_mix(h, uint64_t(req.candidate_shapes.size()));
+  for (const HandPlanShape& sh : req.candidate_shapes) {
+    h = fnv1a_mix(h, uint64_t(int64_t(sh.rows)));
+    h = fnv1a_mix(h, uint64_t(int(sh.order)));
+    h = fnv1a_mix(h, uint64_t(int64_t(sh.sub_rows)));
+    h = fnv1a_mix(h, uint64_t(int64_t(sh.pass_rows)));
+  }
+  // The whole prefill search policy as supplied (raw: an empty list is production {1}/{2} at solve time, but a
+  // plan solved under a different supplied policy is never served under this one): depths, total walk budget and
+  // per-seed cap all change what the solver searches, so all of them key the wide cache.
+  h = fnv1a_mix(h, req.prefill_policy.max_walks);
+  h = fnv1a_mix(h, req.prefill_policy.max_seed_walks);
+  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_pull_ahead.size()));
+  for (const int pull : req.prefill_policy.candidate_pull_ahead) {
+    h = fnv1a_mix(h, uint64_t(int64_t(pull)));
+  }
+  h = fnv1a_mix(h, uint64_t(req.prefill_policy.candidate_stage_ahead.size()));
+  for (const int stage : req.prefill_policy.candidate_stage_ahead) {
+    h = fnv1a_mix(h, uint64_t(int64_t(stage)));
+  }
+  return h;
+}
+
+// Same bound layout: the same object, or equal facts (a republish of an identical layout keeps the cache warm).
+// Unknown (nullptr) equals only unknown.
+bool same_weight_layout(const std::shared_ptr<const ActiveWeightLayout>& a,
+                        const std::shared_ptr<const ActiveWeightLayout>& b) {
+  if (a == b) return true;
+  if (!a || !b) return false;
+  if (a->known_classes_mask != b->known_classes_mask || a->resident.size() != b->resident.size()) return false;
+  for (const auto& [k, e] : a->resident) {
+    const auto it = b->resident.find(k);
+    if (it == b->resident.end() || it->second.bytes != e.bytes || it->second.single_copy != e.single_copy) return false;
+  }
+  return true;
+}
+
+// A shape's budgets (PlanRequest::budget_for_shape): the callback's answer when there is one, nullopt meaning the
+// shape is unavailable and never replaced by the global budgets; the static state.budgets without one.
+std::optional<PrefillBudgets> shape_budgets(const PlanRequest& req, const HandPlanShape& shape) {
+  if (!req.budget_for_shape) return req.state.budgets;
+  return req.budget_for_shape(shape);
+}
+
+// Whether the split a plan of `shape` gets (prefill_passes.h) is decided by the work's own inputs alone.  A split that
+// needs seq_limits the inputs did not freeze reads them live (PrefillPassLimitsReader) at every bind, and an invalid
+// one is refused at the bind: a plan of either is never assumed to repeat.
+bool passes_fixed_by_inputs(const WorkBatch& work, const HandPlanShape& shape) {
+  if (!work.prefill_passes) return true;
+  PrefillPassSplit split;
+  std::string err;
+  return PrefillPassSplit::make(*work.prefill_passes, shape, PrefillPassLimitsReader{}, &split, &err) ==
+         PrefillSplitStatus::ok;
+}
+
+// Whether a cached wide plan still answers under `live` budgets: device, pinned and private RAM, the three the solve
+// optimizes against (0 = unlimited).  Safety: the plan's own peaks fit `live`.  Optimality: under budgets that only
+// shrank or stayed, the cached winner is still the best of a subset of the plans it beat; under one that grew a
+// better plan may fit, so growth past `band` (one held granule, the smallest step a held peak takes) re-solves.
+// Noise against hits: a live read moves by tens of MiB between calls on paged (WDDM) drivers and host RAM moves with
+// every other process, so a grown read misses and pays one solve (milliseconds), where a wider band would serve a
+// plan that leaves that room unused for a whole prompt; a shrunken read that still fits keeps the hit.  The entry is
+// keyed by exact position and session, so hits are re-prepares of the same rows (a recompute after a refused pass
+// or another session's publish), where the budgets moving is the reason to solve again.
+bool peaks_serve(uint64_t device_need_bytes, uint64_t pinned_peak_bytes, uint64_t private_ram_bytes,
+                 const PrefillBudgets& solved, const PrefillBudgets& live, uint64_t band) {
+  auto fits = [](uint64_t need, uint64_t cap) { return cap == 0 || need <= cap; };
+  auto grew = [band](uint64_t was, uint64_t now) {
+    if (was == 0) return false;  // solved without a limit: no larger budget exists
+    if (now == 0) return true;   // a limit lifted
+    return now > was && now - was > band;
+  };
+  return fits(device_need_bytes, live.device_bytes) && fits(pinned_peak_bytes, live.pinned_bytes) &&
+         fits(private_ram_bytes, live.ram_bytes) && !grew(solved.device_bytes, live.device_bytes) &&
+         !grew(solved.pinned_bytes, live.pinned_bytes) && !grew(solved.ram_bytes, live.ram_bytes);
+}
+
+bool wide_entry_serves(const UnifiedPlan& plan, uint64_t private_ram_bytes, const PrefillBudgets& solved,
+                       const PrefillBudgets& live, uint64_t band) {
+  return peaks_serve(plan.held_peak_bytes, plan.walk_result.host_peak_bytes, private_ram_bytes, solved, live, band);
+}
+
+// The bound layout (RuntimeStateSnapshot::active_weights) read against candidate manifests: a kMoveIn* code per object
+// (ResidencySolverInput::move_in_source) and what the layout holds outside a manifest. Shared weights only, compared by
+// object key, so the same count of different experts still moves; KV and state are never read as missing. Built once
+// per plan() call, never on the steady decode fast path; each manifest then costs one pass over its objects.
+class MoveInSource {
+ public:
+  MoveInSource(const RuntimeStateSnapshot& st, uint64_t granule_bytes)
+      : src_(st.active_weights.get()),
+        active_mask_(st.active_classes_mask),
+        session_resident_(&st.session_resident_keys),
+        gran_(granule_bytes) {
+    if (!src_) return;
+    for (const auto& [k, e] : src_->resident) {
+      if (!retires(k)) continue;
+      all_.leave_bytes += e.bytes;
+      all_.unmap_granules += granules(e.bytes);
+      if (e.single_copy) {
+        all_.d2h_bytes += e.bytes;
+        ++all_single_;
+      }
+      ++all_.left_objects;
+    }
+  }
+
+  std::vector<uint8_t> codes(const ResourceManifest& m) const {
+    std::vector<uint8_t> out(m.objects.size(), kMoveInNoDeviceCopy);
+    for (const ResourceObject& o : m.objects) {
+      if (o.id < 0 || size_t(o.id) >= out.size() || !is_weight_kind(o.kind)) continue;
+      const uint32_t bit = 1u << uint32_t(o.kind);
+      uint8_t& code = out[size_t(o.id)];
+      if ((active_mask_ & bit) == 0) {
+        code = kMoveInUnpriced;  // the runtime does not migrate this class
+      } else if (!src_ || (src_->known_classes_mask & bit) == 0) {
+        code = kMoveInUnknown;  // never assumed resident: no fact from seeds or a previous plan's intent
+      } else if (const auto it = src_->resident.find(object_key_of(o)); it != src_->resident.end()) {
+        code = it->second.single_copy ? kMoveInDeviceOnly : kMoveInDeviceCopy;
+      }
+    }
+    return out;
+  }
+
+  std::vector<uint8_t> must_be_resident(const ResourceManifest& m) const {
+    if (session_resident_->empty()) return {};
+    std::vector<uint8_t> out(m.objects.size(), 0);
+    for (const ResourceObject& o : m.objects) {
+      if (o.id >= 0 && size_t(o.id) < out.size() && session_resident_->count(object_key_of(o)) != 0) {
+        out[size_t(o.id)] = 1;
+      }
+    }
+    return out;
+  }
+
+  // Residents of the bound layout the manifest does not name: every candidate of it retires them (the runtime retires
+  // a resident outside the next plan when its class is migrated; session-permanent weights never leave).
+  MoveInCost outside(const ResourceManifest& m) const {
+    MoveInCost c;
+    if (!src_) return c;
+    MoveInCost named;
+    int named_single = 0;
+    for (const ResourceObject& o : m.objects) {
+      const uint64_t k = object_key_of(o);
+      if (!retires(k)) continue;
+      const auto it = src_->resident.find(k);
+      if (it == src_->resident.end()) continue;
+      named.leave_bytes += it->second.bytes;
+      named.unmap_granules += granules(it->second.bytes);
+      if (it->second.single_copy) {
+        named.d2h_bytes += it->second.bytes;
+        ++named_single;
+      }
+      ++named.left_objects;
+    }
+    auto rest = [](uint64_t all, uint64_t part) { return all > part ? all - part : 0ull; };
+    c.leave_bytes = rest(all_.leave_bytes, named.leave_bytes);
+    c.unmap_granules = rest(all_.unmap_granules, named.unmap_granules);
+    c.d2h_bytes = rest(all_.d2h_bytes, named.d2h_bytes);
+    c.left_objects = std::max(0, all_.left_objects - named.left_objects);
+    c.estimated = all_single_ > named_single;  // a single-copy resident leaves whole: an estimate
+    return c;
+  }
+
+  MoveInCost price(const ResourceManifest& m, const WalkPlan& wp, const HardwareSpeeds& speeds, bool packed) const {
+    MoveInCost c = count_move_in(m, wp, codes(m), must_be_resident(m), outside(m), gran_, packed);
+    c.ms = price_move_in_ms(c, speeds);
+    return c;
+  }
+
+ private:
+  // Whether a resident of the bound layout leaves when the next plan does not keep it. The class comes from the key's
+  // top byte (default_object_key); a byte that names no class is taken as migrated (the conservative side).
+  bool retires(uint64_t key) const {
+    if (session_resident_->count(key) != 0) return false;
+    const uint64_t kind = key >> 56;
+    return kind >= 32 || ((active_mask_ >> kind) & 1u) != 0;
+  }
+  uint64_t granules(uint64_t bytes) const { return (bytes > 0 && gran_ > 0) ? (bytes + gran_ - 1) / gran_ : 0; }
+
+  const ActiveWeightLayout* src_ = nullptr;  // nullptr: unknown
+  uint32_t active_mask_ = ~0u;
+  const std::unordered_set<uint64_t>* session_resident_ = nullptr;
+  uint64_t gran_ = 0;
+  MoveInCost all_;  // every retirable resident of the bound layout
+  int all_single_ = 0;
+};
+
+// A plan's decisions as PlanAllocator::prepare reads them for each pass it binds: its manifest's ids when it carries
+// one, else its layout hash, a manual plan's rules or its key sets; a manual plan's rules also with a manifest, where
+// they leave its residents' moves_off open to completion by key (walk_projection.h).  Manual is the plan's explicit
+// origin (manual_origin, set only by the hand-plan entry), never inferred from its hand_plan content: an automatic
+// winner's exported hand_plan is a serialization, and an all-default manual plan is still manual.  A quote of it
+// projects what a bind projects.
+WalkSource bind_source_of(const UnifiedPlan& p, uint32_t active_classes_mask) {
+  WalkSource s;
+  s.phase = p.phase;
+  s.walk_plan = &p.walk_plan;
+  s.manifest = p.manifest.get();
+  s.layout_hash = p.layout_hash;
+  s.shape = p.shape;
+  s.hashed_classes_mask = active_classes_mask;
+  s.kv_indexed = p.kv_indexed;
+  s.resident_keys = &p.resident_keys;
+  s.host_read_keys = &p.host_read_keys;
+  s.host_compute_keys = &p.host_compute_keys;
+  s.off_gpu_keys = &p.off_gpu_keys;
+  s.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
+  return s;
+}
+
+bool same_manifest_request(const ManifestRequest& a, const ManifestRequest& b) {
+  return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
+         a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
+         a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
+         a.kv_fp8 == b.kv_fp8 && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
+         a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
+         a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
+         same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
+}
+
+// The one pricing of every prefill entry of a plan() call (prefill_pricing.h): a manual plan, a stay-at-home plan and
+// each shape the solver searches are quoted over the passes the work really runs, with the bind's walk contract and
+// host-tier facts (the snapshot's copies of the allocator's), the move from the bound layout (MoveInSource) and R_home
+// as the decode layout resumed after the last pass.  Holds references into the call: never outlives it.
+class PrefillPricer {
+ public:
+  PrefillPricer(const PlanRequest& req, int rows, const UnifiedPlan& r_home, const MoveInSource& move_src)
+      : req_(req), r_home_(r_home), move_src_(move_src) {
+    begin_ = std::max<int64_t>(req.work.pos_begin, 0);
+    end_ = begin_ + rows;
+    const RuntimeStateSnapshot& st = req.state;
+    contract_.phase = 0;
+    contract_.active_classes_mask = st.active_classes_mask;
+    contract_.vmm = st.vmm_cost;
+    contract_.held_granule_bytes = st.held_granule_bytes;
+    contract_.include_lent_in_arena = st.include_lent_in_arena;
+    facts_.session_pinned_keys = &st.session_pinned_keys;
+    facts_.other_phase_off_gpu_keys = &st.other_phase_off_gpu_keys;
+    facts_.fixed = st.host_tiers_fixed;
+    facts_.fixed_pageable_keys = &st.fixed_host_pageable_keys;
+  }
+
+  // The work's passes under `shape` (its rows are not read: the work's own are split): the work's split inputs when it
+  // carries them (UnifiedExecutionLoop::prepare_step splits by the same), else its rows from pos_begin with no cut,
+  // chunk or alignment.  plan() has no seq_limits reader: the runtime (UnifiedExecutionLoop) freezes them into the
+  // inputs before every solve, so there the passes priced are the passes bound.  A caller that froze none gets, only
+  // where a pass needs them, PrefillPassLimits{} (no max_rows cap past the base pass, every cut ends its pass); its plan
+  // is never cached (passes_fixed_by_inputs), as the bind reads the live limits.  Invalid inputs are still refused.
+  bool split(const HandPlanShape& shape, PrefillPassSplit* out, std::string* err) const {
+    PrefillPassInputs in;
+    if (req_.work.prefill_passes) {
+      in = *req_.work.prefill_passes;
+      if (in.begin != begin_ || in.end != end_) {
+        *err = "prefill passes: inputs do not describe the work's rows";
+        return false;
+      }
+    } else {
+      in.begin = begin_;
+      in.end = end_;
+    }
+    std::string why;
+    const PrefillPassLimitsReader unfrozen = [] { return PrefillPassLimits{}; };
+    if (PrefillPassSplit::make(in, shape, unfrozen, out, &why) == PrefillSplitStatus::ok) return true;
+    *err = why.empty() ? "prefill passes refused" : why;
+    return false;
+  }
+
+  // The pricing of the work under `shape`, or nullptr when its passes are refused (*err says why).  `own` (nullable):
+  // a manifest the caller built for the shape from `own_req`; the pass whose bind asks for that very request prices on
+  // that object (on a one-pass split a candidate walked on it is then not walked again).  Every other pass manifest is
+  // built here, once.  A pricing that is not ok() refuses every quote with its error.
+  std::shared_ptr<const PrefillPricing> make(const HandPlanShape& shape, std::shared_ptr<const ResourceManifest> own,
+                                             const ManifestRequest* own_req, std::string* err) const {
+    PrefillPassSplit sp;
+    if (!split(shape, &sp, err)) return nullptr;
+    PrefillPricingInputs in;
+    in.split = &sp;
+    in.pass_manifest = [&](const PrefillPass& p) -> std::shared_ptr<const ResourceManifest> {
+      const ManifestRequest mr = pass_request(p, shape);
+      if (own && own_req && same_manifest_request(mr, *own_req)) return own;
+      return std::make_shared<const ResourceManifest>(req_.build_manifest(mr));
+    };
+    in.speeds = req_.speeds;
+    in.estimate_step_work = req_.estimate_step_work;
+    in.contract = contract_;
+    // A pass shape's budgets as every other shape's (shape_budgets): the callback's nullopt refuses, never replaced.
+    if (req_.budget_for_shape) {
+      in.budget_for_shape = req_.budget_for_shape;
+    } else {
+      in.budgets = req_.state.budgets;
+    }
+    in.facts = facts_;
+    if (!r_home_.resident_keys.empty()) in.decode_resident_keys = &r_home_.resident_keys;
+    in.decode_held_peak_bytes = r_home_.held_peak_bytes;
+    in.move_in_source = [this](const ResourceManifest& m) { return move_src_.codes(m); };
+    in.must_be_resident = [this](const ResourceManifest& m) { return move_src_.must_be_resident(m); };
+    in.move_in_outside = [this](const ResourceManifest& m) { return move_src_.outside(m); };
+    return std::make_shared<const PrefillPricing>(in);
+  }
+
+  // The quote of plan `p`: its shape's pricing, over the decisions a bind takes from it.  The quote's `first` is
+  // dropped (the caller binds `p`, never the first pass's projection).  `walked`, `walked_with`: p's walk over `own`
+  // and its options, reused by a one-pass quote under the same options only (PrefillPricing::quote).
+  PrefillQuote quote(const UnifiedPlan& p, std::shared_ptr<const ResourceManifest> own, const ManifestRequest* own_req,
+                     const WalkResult* walked = nullptr, const WalkOptions* walked_with = nullptr) const {
+    std::string err;
+    const std::shared_ptr<const PrefillPricing> pricing = make(p.shape, std::move(own), own_req, &err);
+    PrefillQuote q;
+    if (!pricing) {
+      q.fail_kind = ResidencyFailKind::other;
+      q.error = err;
+      return q;
+    }
+    q = pricing->quote(bind_source_of(p, req_.state.active_classes_mask), walked, walked_with);
+    q.first = {};
+    return q;
+  }
+
+ private:
+  // A pass's manifest request as its bind asks for it: the first pass bound with the whole work (not narrowed) in the
+  // plan's own order and sub-batch (UnifiedExecutionLoop::prepare_step binds the plan), any other on its own pass
+  // shape (project_prefill_pass); rows, position and context the pass's (PlanAllocator's manifest_request).
+  ManifestRequest pass_request(const PrefillPass& p, const HandPlanShape& shape) const {
+    const bool whole_first = p.index == 0 && !p.narrowed;
+    ManifestOrder order = p.order;
+    int sub = p.sub_rows;
+    if (whole_first) {
+      order = shape.order;
+      sub = (shape.order == ManifestOrder::layer_by_layer && shape.sub_rows > 0 && shape.sub_rows < p.rows)
+                ? shape.sub_rows
+                : 0;
+    }
+    const int64_t ctx = std::max<int64_t>(req_.work.max_ctx, whole_first ? end_ : p.end());
+    ManifestRequest mr = make_manifest_request(req_, p.rows, /*is_decode=*/false, order, sub, p.rows, ctx);
+    mr.pos_begin = p.pos;
+    mr.context = ctx;
+    return mr;
+  }
+
+  const PlanRequest& req_;
+  const UnifiedPlan& r_home_;
+  const MoveInSource& move_src_;
+  int64_t begin_ = 0;
+  int64_t end_ = 0;
+  PassWalkContract contract_;
+  HostTierFacts facts_;
+};
 
 }  // namespace
 
@@ -283,9 +628,18 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, k.device_budget);
   h = fnv1a_mix(h, k.pinned_budget);
   h = fnv1a_mix(h, k.ram_budget);
+  h = fnv1a_mix(h, uint64_t(k.has_speeds) | (uint64_t(k.speeds_valid) << 1) | (uint64_t(k.cpu_backend) << 2) |
+                       (uint64_t(k.cpu_cold_bit_exact) << 3));
   h = fnv1a_mix(h, k.speeds_version);
+  for (int32_t b : k.rates) h = fnv1a_mix(h, uint64_t(uint32_t(b)));
+  h = fnv1a_mix(h, k.speeds_vmm_granule);
+  h = fnv1a_mix(h, k.held_granule);
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.amortization.expert_swap_rounds)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.amortization.kv_pin_rounds)));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.amortization.kv_switch_rounds)));
   h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
   h = fnv1a_mix(h, k.session_id);
+  h = fnv1a_mix(h, k.kv_geometry.hash);
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
                        (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
                        (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
@@ -300,19 +654,39 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
 size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const noexcept {
   uint64_t h = 14695981039346656037ull;
   h = fnv1a_mix(h, uint64_t(k.rows));
-  h = fnv1a_mix(h, uint64_t(k.pos_bucket));
+  h = fnv1a_mix(h, uint64_t(k.pos_begin));
+  h = fnv1a_mix(h, k.session_id);
+  h = fnv1a_mix(h, k.kv_geometry.hash);
+  h = fnv1a_mix(h, k.constraints_hash);
   h = fnv1a_mix(h, uint64_t(k.max_ctx));
   h = fnv1a_mix(h, k.home_hash);
   h = fnv1a_mix(h, k.speeds_version);
+  h = fnv1a_mix(h, k.price_revision);
   h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
+  const PassSplitKey& ps = k.passes;
+  h = fnv1a_mix(h, uint64_t(ps.present) | (uint64_t(ps.prefill_snapshot) << 1) | (uint64_t(ps.limits_frozen) << 2));
+  if (ps.present) {
+    h = fnv1a_mix(h, uint64_t(ps.begin));
+    h = fnv1a_mix(h, uint64_t(ps.end));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.align)));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.explicit_chunk)));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.base_chunk)));
+    h = fnv1a_mix(h, uint64_t(ps.fresh_cut));
+    h = fnv1a_mix(h, uint64_t(ps.fresh_last));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.cut_count)));
+    for (int64_t c : ps.cuts) h = fnv1a_mix(h, uint64_t(c));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.max_rows)));
+    h = fnv1a_mix(h, uint64_t(int64_t(ps.max_snap_lag)));
+  }
   return size_t(h);
 }
 
 void UnifiedPlanner::clear_cache() {
   home_cache_.clear();
   wide_cache_.clear();
+  kv_geometries_.clear();
 }
 
 UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache) {
@@ -321,31 +695,67 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     out.error = "UnifiedPlanner::solve_steady_layout: missing build_manifest callback";
     return out;
   }
+  const HomeAmortization& amort = req.amortization;
+  if (!amort.valid()) {
+    out.error = "UnifiedPlanner::solve_steady_layout: invalid HomeAmortization (expert_swap_rounds " +
+                std::to_string(amort.expert_swap_rounds) + ", kv_pin_rounds " + std::to_string(amort.kv_pin_rounds) +
+                ", kv_switch_rounds " + std::to_string(amort.kv_switch_rounds) + "): each must be >= 1 decode round";
+    return out;
+  }
   const int64_t alloc_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});
   const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
   const PrefillBudgets home_b = req.state.home_budgets.value_or(req.state.budgets);
   const uint8_t force_mode = req.work.force_kv_indexed.has_value() ? (*req.work.force_kv_indexed ? 2u : 1u) : 0u;
-  uint64_t coarse_speeds_key = (req.speeds && req.speeds->is_cpu_backend) ? 1ull : 0ull;
-  if (req.speeds && req.speeds->valid()) {
-    // Coarse quantized hardware bandwidth buckets (100 GB/s HBM, 5 GB/s PCIe) so minor EWMA drift never flaps
-    // R_home mid-generation while distinct GPUs or host links price Exact vs Indexed accurately.
-    const uint64_t hbm_b = uint64_t(std::max<int64_t>(0, std::llround(req.speeds->gpu_hbm_bytes_per_ms / 1e8)));
-    const double hr = req.speeds->host_read_bytes_per_ms > 0.0 ? req.speeds->host_read_bytes_per_ms
-                                                               : req.speeds->pcie_h2d_bytes_per_ms;
-    const uint64_t pcie_b = uint64_t(std::max<int64_t>(0, std::llround(hr / 5e6)));
-    const uint64_t cpu_b =
-        uint64_t(std::max<int64_t>(0, std::llround(req.speeds->cpu_cold_bytes_per_ms / 5e6)));
-    coarse_speeds_key |= ((hbm_b & 0x7fffull) << 1) | ((pcie_b & 0xffffull) << 16) | ((cpu_b & 0xffffull) << 32);
-  }
   HomeCacheKey ckey;
   ckey.ctx_bucket = ctx_bucket_of(active_ctx);
   ckey.max_ctx = alloc_ctx;
   ckey.device_budget = home_b.device_bytes;
   ckey.pinned_budget = home_b.pinned_bytes;
   ckey.ram_budget = home_b.ram_bytes;
-  ckey.speeds_version = coarse_speeds_key;
+  {
+    // Every rate the solve below reads, a scalar each (no table is hashed per round).  The first five are the ones
+    // HardwareSpeeds::ingest moves, read at their versioned value; the rest change only when a probe writes them.
+    static const HardwareSpeeds kNoSpeeds{};
+    const HardwareSpeeds& sp = req.speeds ? *req.speeds : kNoSpeeds;
+    const VmmCostModel sp_vmm = sp.vmm.value_or(VmmCostModel{});
+    const VmmCostModel st_vmm = req.state.vmm_cost.value_or(VmmCostModel{});
+    const double rates[] = {
+        versioned_rate(sp.pcie_h2d_bytes_per_ms, sp.version_anchor_h2d),
+        versioned_rate(sp.pcie_d2h_bytes_per_ms, sp.version_anchor_d2h),
+        versioned_rate(sp.stage_bytes_per_ms, sp.version_anchor_stage),
+        versioned_rate(sp.gpu_hbm_bytes_per_ms, sp.version_anchor_hbm),
+        versioned_rate(sp.gpu_compute_flops_per_ms, sp.version_anchor_compute),
+        sp.decode_copy_bytes_per_ms,
+        sp.host_read_bytes_per_ms,
+        sp.pcie_mapped_bytes_per_ms,
+        sp.cpu_cold_bytes_per_ms,
+        sp.cpu_cold_flops_per_ms,
+        sp.gpu_attn_flops_per_ms,
+        sp.gpu_launch_overhead_ms,
+        sp.kv_index_scan_overhead_ms,
+        sp.gather_overhead_ms,
+        sp.gather_save_per_cold_ms,
+        sp_vmm.map_ms_per_granule,
+        sp_vmm.unmap_ms_per_granule,
+        sp_vmm.access_ms_per_granule,
+        st_vmm.map_ms_per_granule,
+        st_vmm.unmap_ms_per_granule,
+        st_vmm.access_ms_per_granule,
+    };
+    static_assert(std::size(rates) == HomeCacheKey::kRateCount);
+    for (size_t i = 0; i < HomeCacheKey::kRateCount; ++i) ckey.rates[i] = home_rate_bucket(rates[i]);
+    ckey.has_speeds = req.speeds != nullptr;
+    ckey.speeds_valid = sp.valid();
+    ckey.cpu_backend = sp.is_cpu_backend;
+    ckey.cpu_cold_bit_exact = sp.cpu_cold_bit_exact_with_gpu;
+    ckey.speeds_version = req.speeds ? sp.version : 0;
+    ckey.speeds_vmm_granule = sp_vmm.granule_bytes;
+    ckey.held_granule = held_granule_of(req.state);
+  }
+  ckey.amortization = amort;
   ckey.active_classes_mask = req.state.active_classes_mask;
   ckey.session_id = req.work.session_id;
+  ckey.kv_geometry = kv_geometries_.key_of(request_kv_geometry(req));
   ckey.kv_fp8 = req.work.kv_fp8;
   ckey.kv_draft = req.work.kv_draft;
   ckey.force_kv_indexed_mode = force_mode;
@@ -412,7 +822,9 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     const auto m_ptr = std::make_shared<ResourceManifest>(req.build_manifest(dec_req));
     const ResourceManifest& m = *m_ptr;
     if (m.objects.empty()) {
-      cand.plan.error = "UnifiedPlanner::solve_steady_layout: model emitted empty resource manifest";
+      cand.plan.error = m.refusal.empty()
+                            ? "UnifiedPlanner::solve_steady_layout: model emitted empty resource manifest"
+                            : "UnifiedPlanner::solve_steady_layout: model refused the manifest: " + m.refusal;
       return cand;
     }
 
@@ -596,7 +1008,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     // Physics-derived swap hysteresis: when a previous steady decode layout already holds experts in VRAM
     // (high_zone or tail_preload), swapping an already-resident expert A for a host expert B pays PCIe H2D
     // transfer time (o.bytes / r_swap) and only pays off when the expected decode hit-rate gain over
-    // kExpertSwapAmortizeRounds exceeds that transfer cost. Unbiased `expert_obj_share` is still used by the
+    // req.amortization.expert_swap_rounds exceeds that transfer cost. Unbiased `expert_obj_share` is still used by the
     // DP curve pricer below so predicted decode latency remains exact.
     const HardwareSpeeds hysteresis_fallback = HardwareSpeeds::conservative_defaults();
     const HardwareSpeeds& hsp = (req.speeds && req.speeds->valid()) ? *req.speeds : hysteresis_fallback;
@@ -605,7 +1017,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         std::max(hsp.decode_copy_bytes_per_ms > 0.0 ? hsp.decode_copy_bytes_per_ms : hsp.stage_bytes_per_ms, 1.0);
     const double h_r_cold =
         std::max({hsp.cpu_cold_bytes_per_ms, hsp.host_read_bytes_per_ms, hsp.pcie_mapped_bytes_per_ms, h_r_h2d, 1.0});
-    constexpr double kExpertSwapAmortizeRounds = 64.0;
+    const double expert_swap_rounds = double(amort.expert_swap_rounds);
     std::unordered_map<int, int> layer_topk_est;
     for (size_t s = 0; s < m.steps.size(); ++s) {
       const int pl = m.steps[s].physical_layer;
@@ -626,7 +1038,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           const double cold_round_ms =
               double(visits) * double(topk) * double(dec_rows) * (double(o.bytes) / h_r_cold);
           if (cold_round_ms > 1e-9) {
-            s += swap_ms / (kExpertSwapAmortizeRounds * cold_round_ms);
+            s += swap_ms / (expert_swap_rounds * cold_round_ms);
           }
         }
       }
@@ -751,8 +1163,10 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           MoeLayerCurveInput lc;
           lc.physical_layer = p;
           lc.visits = std::max(1, phys_visit_count[p]);
-          lc.allow_cpu_compute = req.work.allow_host_compute;
-          lc.force_cpu_compute = req.work.force_host_compute;
+          // ABI 112 per-layer caps: forced CPU only where the CPU can run the layer, automatic only where it also runs
+          // whole pairs bit-exact with the GPU (no caps: neither), the same rule the compute targets below follow.
+          lc.allow_cpu_compute = req.work.allow_host_compute && dp_sp.cold_cpu_auto_eligible(p);
+          lc.force_cpu_compute = req.work.force_host_compute && dp_sp.cold_cpu_executable(p);
           if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
             lc.top_k = std::max(wit->second.moe_top_k, 1);
             lc.hidden = wit->second.moe_hidden;
@@ -861,11 +1275,14 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     // compares GPU zero-copy mapped read (B1), GPU side-stream Gather (B2), post-router CPU overlap (A, bounded by
     // BOTH CPU DRAM bandwidth and CPU SIMD FLOP ceiling + mailbox handoff/wake floor), and M4 hybrid DDR-contention
     // split (C). Gate 4 invariance: auto selection requires speeds->cpu_cold_bit_exact_with_gpu AND winning at R=1
-    // without regressing at dec_rows, never comparing raw DMA against solo R=1 CPU throughput.
+    // without regressing at dec_rows, never comparing raw DMA against solo R=1 CPU throughput.  Each layer is also
+    // held to the backend's ABI 112 caps: a forced choice takes only layers the CPU can run (the rest stay on the GPU
+    // path, never a guess), an automatic one only layers whose whole pairs run there bit-exact with the GPU.
     std::unordered_map<int, bool> layer_use_cpu_cold;
     if (req.work.force_host_compute) {
       for (const ResourceObject& o : m.objects) {
-        if (o.kind == ObjectKind::expert_group && wp.keep[size_t(o.id)] != Keep::resident) {
+        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer &&
+            wp.keep[size_t(o.id)] != Keep::resident && req.speeds && req.speeds->cold_cpu_executable(o.owner.index)) {
           layer_use_cpu_cold[o.owner.index] = true;
         }
       }
@@ -890,7 +1307,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
             break;
           }
         }
-        if (exp_layer < 0 || !has_cold_exp) continue;
+        if (exp_layer < 0 || !has_cold_exp || !req.speeds->cold_cpu_auto_eligible(exp_layer)) continue;
         const StepWorkEstimate w1 = req.estimate_step_work ? req.estimate_step_work(m, int(s), 1, active_ctx)
                                                            : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
         const double top_k = double(std::max(w1.moe_top_k, 1));
@@ -1011,12 +1428,12 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     }
     const int64_t kv_cap_tokens = std::max<int64_t>(req.work.max_ctx, active_ctx);
     const int64_t sel_tokens_one = idx_spec.expected_selected_tokens(active_ctx);
-    constexpr double kKvPinAmortizeRounds = 256.0;
+    const double kv_pin_rounds = double(amort.kv_pin_rounds);
     constexpr double kKvHostGatherCallbackMs = 0.005;
     constexpr double kExpertPageableLaunchMs = 0.015;
 
     // First-principles profitability filter: if pinning a full max_ctx indexed kv_exact plane has net-negative
-    // wall-clock value over kKvPinAmortizeRounds due to OS/WDDM VMM granule churn (e.g. 512K-1M on WDDM),
+    // wall-clock value over req.amortization.kv_pin_rounds due to OS/WDDM VMM granule churn (e.g. 512K-1M on WDDM),
     // place it directly in HostTier::pageable (SparseKvTier::pageable_staged) before pinned-budget competition.
     if (use_indexed && vmm_cycle_ms_per_g > 0.0) {
       std::unordered_set<int> pageable_kv_visits;
@@ -1028,7 +1445,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
         const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
         const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
         const double granules = double(HostTierAllocator::round_up_granule(o.bytes, gran_host) / gran_host);
-        const double pin_amort_ms = (granules * vmm_cycle_ms_per_g) / kKvPinAmortizeRounds;
+        const double pin_amort_ms = (granules * vmm_cycle_ms_per_g) / kv_pin_rounds;
         if (raw_benefit_ms <= pin_amort_ms) {
           pageable_kv_visits.insert(o.owner.index);
         }
@@ -1103,7 +1520,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
             const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
             const double granules = double(HostTierAllocator::round_up_granule(o.bytes, gran_host) / gran_host);
             const double pin_amort_ms =
-                (vmm_cycle_ms_per_g > 0.0) ? ((granules * vmm_cycle_ms_per_g) / kKvPinAmortizeRounds) : 0.0;
+                (vmm_cycle_ms_per_g > 0.0) ? ((granules * vmm_cycle_ms_per_g) / kv_pin_rounds) : 0.0;
             HostTierCandidate c;
             c.id = o.id;
             c.logical_bytes = o.bytes;
@@ -1313,9 +1730,22 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   };
 
   const interfaces::KvIndexerSpec top_idx_spec = req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{});
+  // An OFF session (paged_kv_off(): only a successful FLYX_PAGED_KV_OFF quote freezes it) never takes the paged
+  // slots, so its builder states no visit kv_draft object for the paged indexed candidate to read and refuses an
+  // indexed request outright. That candidate is therefore not tried here at all under OFF -- forced, auto with an
+  // indexed layout still active, or shadow-priced alike -- and OFF itself is never inferred from homes or a zero
+  // paged size. Forcing strata is not refused by this: force_kv_indexed steers only this planner's choice among
+  // the paged objects, while the backend layout's FLYX_KV_STRATA stays the caller's; under OFF the backend runs
+  // it as the session's private eager strata copy, already priced by the quote (seq_size), never by a manifest
+  // object here. Unknown/owner geometries (paged_kv_off() false) keep exactly the behaviour below.
+  const bool paged_kv_off = [&] {
+    const auto& g = request_kv_geometry(req);
+    return g && g->paged_kv_off();
+  }();
   const bool force_exact = req.work.force_kv_indexed.has_value() && !*req.work.force_kv_indexed;
-  const bool force_indexed = req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
-  const bool can_indexed = req.work.kv_draft && !force_exact;
+  const bool force_indexed =
+      !paged_kv_off && req.work.kv_draft && req.work.force_kv_indexed.has_value() && *req.work.force_kv_indexed;
+  const bool can_indexed = !paged_kv_off && req.work.kv_draft && !force_exact;
 
   SteadyCandidate winner;
   if (force_indexed) {
@@ -1387,8 +1817,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           tr.vmm_granules = (live_kv_bytes > 0 && gran > 0) ? ((live_kv_bytes + gran - 1) / gran) : 0;
           const double switch_ms = req.speeds->price_transition_ms(tr);
           const double gain_per_round_ms = std::fabs(exact.plan.exec_ms - indexed.plan.exec_ms);
-          constexpr double kSwitchAmortizeRounds = 64.0;
-          if (gain_per_round_ms * kSwitchAmortizeRounds <= switch_ms) {
+          if (gain_per_round_ms * double(amort.kv_switch_rounds) <= switch_ms) {
             pick_indexed = req.state.active_kv_indexed;
           }
         }
@@ -1435,17 +1864,23 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       r_home.move_home_ms = 0.0;
       return r_home;
     }
-    // Round #1 right after a wide pass (e.g. 32K prefill -> decode): transition delta P_32k -> R_home.
+    // Round #1 right after a wide pass (e.g. 32K prefill -> decode): the move from the bound layout into R_home, by
+    // object key over R_home's own manifest and walk plan (packed into the resident pool, as solve_steady_layout walks).
     r_home.cache_hit = false;
-    if (req.speeds) {
-      const ManifestRequest dec_req = make_manifest_request(req, rows, /*is_decode=*/true, ManifestOrder::pass_by_pass,
-                                                            0, rows, post_ctx, r_home.kv_indexed);
-      const ResourceManifest dm = req.build_manifest(dec_req);
-      r_home.move_in_ms = estimate_transition_ms(req.state.current_layers, r_home.layers, dm, *req.speeds);
+    if (req.speeds && r_home.manifest) {
+      r_home.move_in = MoveInSource(req.state, move_in_granule_bytes(req.speeds->vmm, held_granule_of(req.state)))
+                           .price(*r_home.manifest, r_home.walk_plan, *req.speeds, /*packed=*/true);
+      r_home.move_in_ms = r_home.move_in.ms;
       r_home.total_cost_ms = r_home.move_in_ms + r_home.exec_ms;
     }
     return r_home;
   }
+  // Read once per wide or hand-planned request: never built on the steady decode fast path above.
+  const MoveInSource move_src(
+      req.state, move_in_granule_bytes(req.speeds ? req.speeds->vmm : std::optional<VmmCostModel>{},
+                                       held_granule_of(req.state)));
+  // Every prefill entry below (hand plan, stay-at-home, the solver's shapes) is priced by it alike.
+  const PrefillPricer pricer(req, rows, r_home, move_src);
 
   // Step 3: Explicit hand plan override (--resource-plan-file or --shape-* converted to HandPlan).
   if (req.hand_plan_override) {
@@ -1457,9 +1892,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                             : 0;
     const ManifestRequest mr = make_manifest_request(req, eff_pass, /*is_decode=*/false, eff_order, eff_sub, eff_pass,
                                                      std::max<int64_t>(req.work.max_ctx, post_ctx));
-    const ResourceManifest m = req.build_manifest(mr);
+    const auto m_ptr = std::make_shared<const ResourceManifest>(req.build_manifest(mr));
+    const ResourceManifest& m = *m_ptr;
     if (m.objects.empty()) {
-      out.error = "UnifiedPlanner::plan: empty manifest for hand plan";
+      out.error = m.refusal.empty() ? "UnifiedPlanner::plan: empty manifest for hand plan"
+                                    : "UnifiedPlanner::plan: hand plan manifest refused: " + m.refusal;
       return out;
     }
     WalkPlan wp = floor_plan(m);
@@ -1483,11 +1920,16 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       out.error = wr.error ? wr.error : "hand plan walk failed";
       return out;
     }
-    PrefillBudgets b = req.state.budgets;
-    if (req.budget_for_shape) {
-      if (auto sb = req.budget_for_shape(hp.shape)) b = *sb;
+    // A hand plan names its shape: one without a budget is refused, never fitted against the global budgets.
+    const std::optional<PrefillBudgets> b = shape_budgets(req, hp.shape);
+    if (!b) {
+      out.error = "UnifiedPlanner::plan: the hand plan's shape (rows=" + std::to_string(hp.shape.rows) +
+                  " pass_rows=" + std::to_string(hp.shape.pass_rows) + " sub_rows=" + std::to_string(hp.shape.sub_rows) +
+                  (hp.shape.order == ManifestOrder::layer_by_layer ? " layer_by_layer" : " pass_by_pass") +
+                  ") has no budget";
+      return out;
     }
-    if (!check_hand_plan_fit(wr, m, b, &why)) {
+    if (!check_hand_plan_fit(wr, m, *b, &why)) {
       out.error = why;
       return out;
     }
@@ -1497,7 +1939,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     out.shape = {rows, eff_order, eff_sub, eff_pass};
     out.walk_plan = wp;
     out.walk_result = wr;
+    // Its manifest and request, so the first pass binds on it (no rebuild).  walk_arena_mask stays 0: wr was not walked
+    // under the pass contract (pass_walk_options), so the bind walks the pass itself rather than reuse wr.
+    out.manifest = m_ptr;
+    out.manifest_req = mr;
     out.hand_plan = hp;
+    out.manual_origin = true;  // the one manual entry: set before its quote below, so pricing and bind agree
     out.object_locations.resize(m.objects.size(), ObjectLocation::streamed);
     for (size_t i = 0; i < m.objects.size() && i < wp.keep.size(); ++i) {
       switch (wp.keep[i]) {
@@ -1511,6 +1958,20 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     populate_key_sets(m, wp, &out);
     out.held_peak_bytes = wr.held_peak_bytes > 0 ? wr.held_peak_bytes : wr.arena_peak_bytes;
     out.layout_hash = compute_plan_layout_hash(m, wp, out.shape, out.phase, req.state.active_classes_mask);
+    // Its price and every pass's fit come from its quote over the passes the work runs, at the work's own rows (the
+    // plan file's rows only name its shape): the rules replayed on each pass manifest as the bind replays them, each
+    // pass against its own shape's budgets, the move from the bound layout and the return home once each.
+    const PrefillQuote q = pricer.quote(out, m_ptr, &mr);
+    if (!q.feasible) {
+      UnifiedPlan refused;
+      refused.error = "UnifiedPlanner::plan: the hand plan does not fit its passes: " + q.error;
+      return refused;
+    }
+    out.exec_ms = q.pass_ms;
+    out.move_in = q.move_in;
+    out.move_in_ms = q.move_in.ms;
+    out.move_home_ms = q.home_ms();
+    out.total_cost_ms = q.keys.total_ms;
     return out;
   }
 
@@ -1519,41 +1980,94 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   const uint64_t speeds_ver = req.speeds ? req.speeds->version : 0;
   WideCacheKey wkey;
   wkey.rows = rows;
-  wkey.pos_bucket = ctx_bucket_of(std::max<int64_t>(req.work.pos_begin, 0));
+  wkey.pos_begin = std::max<int64_t>(req.work.pos_begin, 0);
+  wkey.session_id = req.work.session_id;
+  wkey.kv_geometry = kv_geometries_.key_of(request_kv_geometry(req));
   wkey.max_ctx = std::max<int64_t>(req.work.max_ctx, post_ctx);
   wkey.home_hash = r_home.layout_hash;
   wkey.speeds_version = speeds_ver;
+  wkey.price_revision = req.speeds ? req.speeds->price_revision : 0;
   wkey.active_classes_mask = req.state.active_classes_mask;
   wkey.kv_fp8 = req.work.kv_fp8;
   wkey.kv_draft = req.work.kv_draft;
   wkey.speculation = req.work.speculation;
   wkey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
-
-  if (auto it = wide_cache_.find(wkey); it != wide_cache_.end() && req.candidate_shapes.empty()) {
-    const WideCacheEntry& entry = it->second;
-    PrefillBudgets live_b = req.state.budgets;
-    if (req.budget_for_shape) {
-      if (auto sb = req.budget_for_shape(entry.plan.shape)) live_b = *sb;
+  wkey.constraints_hash = wide_constraints_hash(req);
+  if (req.work.prefill_passes) {
+    const PrefillPassInputs& in = *req.work.prefill_passes;
+    PassSplitKey& ps = wkey.passes;
+    ps.present = true;
+    ps.begin = in.begin;
+    ps.end = in.end;
+    ps.align = in.align;
+    ps.explicit_chunk = in.explicit_chunk;
+    ps.base_chunk = in.base_chunk;
+    ps.prefill_snapshot = in.prefill_snapshot;
+    ps.fresh_cut = in.fresh_cut;
+    ps.fresh_last = in.fresh_last;
+    ps.cut_count = in.cut_count;  // past kMaxCuts: refused by the split, kept as it is so it keys apart
+    const int held_cuts = std::clamp(in.cut_count, 0, PrefillPassInputs::kMaxCuts);
+    for (int i = 0; i < held_cuts; ++i) ps.cuts[size_t(i)] = in.cuts[size_t(i)];
+    ps.limits_frozen = in.limits.has_value();
+    if (in.limits) {
+      ps.max_rows = in.limits->max_rows;
+      ps.max_snap_lag = in.limits->max_snap_lag;
     }
-    const bool dev_ok = (live_b.device_bytes == 0 || entry.plan.held_peak_bytes <= live_b.device_bytes);
-    const bool pin_ok = (live_b.pinned_bytes == 0 || entry.plan.walk_result.host_peak_bytes <= live_b.pinned_bytes);
-    const bool ram_ok = (live_b.ram_bytes == 0 || entry.private_ram_bytes <= live_b.ram_bytes);
-    const bool dev_grew_big =
-        (entry.solved_budgets.device_bytes > 0 && live_b.device_bytes > entry.solved_budgets.device_bytes + (512ull << 20));
-    if (dev_ok && pin_ok && ram_ok && !dev_grew_big) {
+  }
+
+  // A hit must come from the same bound layout: the winner and its move-in were chosen against it, so a changed
+  // layout re-solves (never re-uses the old winner or the old move-in price).  Its shape must still have a budget,
+  // and the plan must still serve under that budget (wide_entry_serves); so must every pass shape of its split, each
+  // pass's peaks under that pass shape's live budgets (never the first pass's alone).
+  if (auto it = wide_cache_.find(wkey); it != wide_cache_.end() && req.candidate_shapes.empty() &&
+                                        same_weight_layout(it->second.source, req.state.active_weights)) {
+    const WideCacheEntry& entry = it->second;
+    const uint64_t band = held_granule_of(req.state);
+    const std::optional<PrefillBudgets> live_b = shape_budgets(req, entry.plan.shape);
+    bool available = live_b.has_value();
+    bool serves = available && wide_entry_serves(entry.plan, entry.private_ram_bytes, entry.solved_budgets, *live_b, band);
+    for (size_t k = 0; serves && k < entry.passes.size(); ++k) {
+      const WidePassFit& f = entry.passes[k];
+      const std::optional<PrefillBudgets> pass_b = shape_budgets(req, f.shape);
+      available = pass_b.has_value();
+      serves = available &&
+               peaks_serve(f.device_need_bytes, f.pinned_peak_bytes, f.private_ram_bytes, f.solved, *pass_b, band);
+    }
+    if (!available) {
+      wide_cache_.erase(it);  // its shape, or a pass shape of it, is unavailable now: never served
+    } else if (serves) {
       ++wide_cache_hits_;
       UnifiedPlan cached = entry.plan;
       cached.cache_hit = true;
+      cached.prefill_solver_walks_evaluated = 0;  // no solver walk was spent by this call (see UnifiedPlan)
       return cached;
     }
   }
   ++wide_cache_misses_;
-  auto store_wide_cache = [&](const UnifiedPlan& p, uint64_t priv_ram) {
-    PrefillBudgets solved_b = req.state.budgets;
-    if (req.budget_for_shape) {
-      if (auto sb = req.budget_for_shape(p.shape)) solved_b = *sb;
+  // Stored only where a later hit can be checked like a solve: the winner's shape and every pass shape of its quote
+  // have a budget to compare against, and its passes follow from the key alone (passes_fixed_by_inputs).
+  auto store_wide_cache = [&](const UnifiedPlan& p, uint64_t priv_ram, const PrefillQuote& q) {
+    const std::optional<PrefillBudgets> solved_b = shape_budgets(req, p.shape);
+    if (!solved_b || q.passes.empty() || !passes_fixed_by_inputs(req.work, p.shape)) return;
+    std::vector<WidePassFit> fits;
+    for (const PrefillPassPrice& pp : q.passes) {
+      const HandPlanShape s = prefill_pass_shape(pp.pass);
+      auto f = std::find_if(fits.begin(), fits.end(), [&](const WidePassFit& e) {
+        return e.shape.rows == s.rows && e.shape.order == s.order && e.shape.sub_rows == s.sub_rows &&
+               e.shape.pass_rows == s.pass_rows;
+      });
+      if (f == fits.end()) {
+        const std::optional<PrefillBudgets> pass_b = shape_budgets(req, s);
+        if (!pass_b) return;
+        fits.push_back(WidePassFit{s, *pass_b});
+        f = fits.end() - 1;
+      }
+      f->device_need_bytes = std::max(f->device_need_bytes, pp.device_need_bytes);
+      f->pinned_peak_bytes = std::max(f->pinned_peak_bytes, pp.pinned_peak_bytes);
+      f->private_ram_bytes = std::max(f->private_ram_bytes, pp.private_ram_bytes);
     }
-    wide_cache_[wkey] = WideCacheEntry{p, solved_b, priv_ram};
+    if (wide_cache_.size() >= kWideCacheCap && wide_cache_.find(wkey) == wide_cache_.end()) wide_cache_.clear();
+    wide_cache_[wkey] = WideCacheEntry{p, *solved_b, priv_ram, std::move(fits), req.state.active_weights};
   };
 
   if (!req.speeds || !req.speeds->valid()) {
@@ -1568,12 +2082,17 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // When R_home leaves ample VRAM headroom on a long prompt (e.g. a small 100%-resident model), widen stay_pass up to
   // 4096 rows (zero-trim only) so prefill saturates tensor cores without dozens of narrow passes.
   UnifiedPlan stay_home_cand;
+  PrefillQuote stay_quote;  // stay_home_cand's quote (set with it)
   double stay_trimmed_frac = 0.0;
   auto eval_stay_home = [&](int stay_pass, bool allow_trim) -> bool {
+    // Its shape's budgets first: a stay pass without one is no candidate (never the global budgets).
+    const std::optional<PrefillBudgets> stay_b = shape_budgets(req, {rows, ManifestOrder::pass_by_pass, 0, stay_pass});
+    if (!stay_b) return false;
     const ManifestRequest smr = make_manifest_request(req, stay_pass, /*is_decode=*/false,
                                                       ManifestOrder::pass_by_pass, 0, stay_pass,
                                                       std::max<int64_t>(req.work.max_ctx, post_ctx));
-    const ResourceManifest sm = req.build_manifest(smr);
+    const auto sm_ptr = std::make_shared<const ResourceManifest>(req.build_manifest(smr));
+    const ResourceManifest& sm = *sm_ptr;
     if (sm.objects.empty()) return false;
     WalkPlan base_swp = floor_plan(sm);
     base_swp.pull_ahead = 1;
@@ -1651,10 +2170,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     swopt.include_workspace_in_arena = true;
     swopt.include_lent_in_arena = req.state.include_lent_in_arena;
     swopt.pack_resident_weights_in_pool = true;
-    PrefillBudgets sb = req.state.budgets;
-    if (req.budget_for_shape) {
-      if (auto bq = req.budget_for_shape({rows, ManifestOrder::pass_by_pass, 0, stay_pass})) sb = *bq;
-    }
+    PrefillBudgets sb = *stay_b;
     if (req.state.home_budgets && req.state.home_budgets->device_bytes > 0) {
       sb.device_bytes = (sb.device_bytes == 0)
                             ? req.state.home_budgets->device_bytes
@@ -1671,6 +2187,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     WalkPlan swp = base_swp;
     WalkResult swr = walk(sm, swp, swopt);
     bool stay_fits = fits_stay(swr);
+    double trimmed_frac = 0.0;
 
     // R_home typically packs resident weights right up to home_budgets.device_bytes; trim only the minimum
     // lowest-priority resident weight objects needed to make room for prefill workspace + row activations.
@@ -1780,55 +2297,52 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         }
         swp = std::move(best_wp);
         swr = std::move(best_wr);
-        stay_trimmed_frac = double(best_tb) / double(base_res_weight_bytes);
+        trimmed_frac = double(best_tb) / double(base_res_weight_bytes);
         stay_fits = true;
       }
     }
 
     if (!stay_fits) return false;
     const uint64_t dev_need = swr.held_peak_bytes > 0 ? swr.held_peak_bytes : swr.arena_peak_bytes;
-    const int n_passes = (rows + stay_pass - 1) / stay_pass;
-    const double h2d_rate = std::max(req.speeds->pcie_h2d_bytes_per_ms, 1.0);
-    const double stage_rate = req.speeds->stage_bytes_per_ms;
-    double one_pass_ms = 0.0;
-    for (size_t s = 0; s < sm.steps.size(); ++s) {
-      const StepWorkEstimate w = req.estimate_step_work ? req.estimate_step_work(sm, int(s), stay_pass, post_ctx)
-                                                        : estimate_manifest_step_work(sm, int(s), post_ctx, nullptr);
-      const double comp_ms = req.speeds->price_step_compute_ms(w, stay_pass) +
-                             req.speeds->price_host_read_ms(swr.steps[s].host_read_bytes);
-      double io_ms = double(swr.steps[s].h2d_before) / h2d_rate;
-      if (stage_rate > 0.0 && !swr.steps[s].stage.empty()) {
-        uint64_t stg_bytes = 0;
-        for (const auto& sp : swr.steps[s].stage) stg_bytes += sp.bytes;
-        io_ms = std::max(io_ms, double(stg_bytes) / stage_rate);
-      }
-      one_pass_ms += std::max(comp_ms, io_ms);
-    }
-    stay_home_cand.ok = true;
-    stay_home_cand.phase = 0;
-    stay_home_cand.shape = {rows, ManifestOrder::pass_by_pass, 0, stay_pass};
-    stay_home_cand.walk_plan = std::move(swp);
-    stay_home_cand.walk_result = std::move(swr);
-    stay_home_cand.object_locations.resize(sm.objects.size(), ObjectLocation::streamed);
-    for (size_t i = 0; i < sm.objects.size() && i < stay_home_cand.walk_plan.keep.size(); ++i) {
-      switch (stay_home_cand.walk_plan.keep[i]) {
-        case Keep::resident: stay_home_cand.object_locations[i] = ObjectLocation::resident; break;
-        case Keep::streamed: stay_home_cand.object_locations[i] = ObjectLocation::streamed; break;
-        case Keep::lent: stay_home_cand.object_locations[i] = ObjectLocation::lent; break;
-        case Keep::host_read: stay_home_cand.object_locations[i] = ObjectLocation::host_read; break;
+    UnifiedPlan cand;
+    cand.ok = true;
+    cand.phase = 0;
+    cand.shape = {rows, ManifestOrder::pass_by_pass, 0, stay_pass};
+    cand.walk_plan = std::move(swp);
+    cand.walk_result = std::move(swr);
+    cand.object_locations.resize(sm.objects.size(), ObjectLocation::streamed);
+    for (size_t i = 0; i < sm.objects.size() && i < cand.walk_plan.keep.size(); ++i) {
+      switch (cand.walk_plan.keep[i]) {
+        case Keep::resident: cand.object_locations[i] = ObjectLocation::resident; break;
+        case Keep::streamed: cand.object_locations[i] = ObjectLocation::streamed; break;
+        case Keep::lent: cand.object_locations[i] = ObjectLocation::lent; break;
+        case Keep::host_read: cand.object_locations[i] = ObjectLocation::host_read; break;
       }
     }
-    stay_home_cand.layers = summarize_layers(sm, stay_home_cand.walk_plan, stay_home_cand.object_locations, req.expert_heat);
-    populate_key_sets(sm, stay_home_cand.walk_plan, &stay_home_cand);
-    stay_home_cand.held_peak_bytes = dev_need;
-    stay_home_cand.layout_hash = compute_plan_layout_hash(sm, stay_home_cand.walk_plan, stay_home_cand.shape,
-                                                          stay_home_cand.phase, req.state.active_classes_mask);
-    stay_home_cand.exec_ms = one_pass_ms * double(n_passes);
-    stay_home_cand.move_in_ms = estimate_transition_ms(req.state.current_layers, stay_home_cand.layers, sm, *req.speeds);
-    stay_home_cand.move_home_ms = estimate_transition_ms(
-        stay_home_cand.layers, r_home.layers, sm, *req.speeds, &stay_home_cand.resident_keys, &r_home.resident_keys,
-        &req.state.fixed_host_pageable_keys);
-    stay_home_cand.total_cost_ms = stay_home_cand.move_in_ms + stay_home_cand.exec_ms + stay_home_cand.move_home_ms;
+    cand.layers = summarize_layers(sm, cand.walk_plan, cand.object_locations, req.expert_heat);
+    populate_key_sets(sm, cand.walk_plan, &cand);
+    cand.held_peak_bytes = dev_need;
+    cand.layout_hash = compute_plan_layout_hash(sm, cand.walk_plan, cand.shape, cand.phase, req.state.active_classes_mask);
+    // Its manifest, request and walk contract (swopt is pass_walk_options' for this request), so the first pass binds
+    // on sm and, projected as its own, reuses this walk.
+    cand.manifest = sm_ptr;
+    cand.manifest_req = smr;
+    cand.walk_arena_mask = swopt.stream_arena_kind_mask;
+    cand.walk_include_lent = swopt.include_lent_in_arena;
+    cand.walk_granule_bytes = swopt.held_granule_bytes;
+    // The one-pass walk above only picks the layout.  Its price is its quote over the passes the work runs (each pass
+    // at its own position, every one inside its own shape's budgets, the move-in and the return home once): a pass
+    // that does not fit makes this width no candidate.
+    PrefillQuote q = pricer.quote(cand, sm_ptr, &smr, &cand.walk_result, &swopt);
+    if (!q.feasible) return false;
+    cand.exec_ms = q.pass_ms;
+    cand.move_in = q.move_in;
+    cand.move_in_ms = q.move_in.ms;
+    cand.move_home_ms = q.home_ms();
+    cand.total_cost_ms = q.keys.total_ms;
+    stay_home_cand = std::move(cand);
+    stay_quote = std::move(q);
+    stay_trimmed_frac = trimmed_frac;
     return true;
   };
   {
@@ -1851,7 +2365,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   }
   // Short prompts (<= 256 rows) where stay-at-R_home keeps >= 75% of R_home weights skip the multi-shape wide solver.
   if (stay_home_cand.ok && rows <= 256 && stay_trimmed_frac <= 0.25 && req.candidate_shapes.empty()) {
-    store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes);
+    store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
+                     stay_quote);
     return stay_home_cand;
   }
 
@@ -2007,9 +2522,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         g_max_layer_pg = std::max(g_max_layer_pg, spg);
         w_step_sum += sw;
 
+        const auto& mst = m_hi.steps[s];
+        const int step_rows = mst.rows > 0 ? mst.rows : g_r_hi;
+        const int64_t step_ctx = step_pricing_position(mst, post_ctx);
         const StepWorkEstimate w = req.estimate_step_work
-                                       ? req.estimate_step_work(m_hi, int(s), g_r_hi, post_ctx)
-                                       : estimate_manifest_step_work(m_hi, int(s), post_ctx, nullptr);
+                                       ? req.estimate_step_work(m_hi, int(s), step_rows, step_ctx)
+                                       : estimate_manifest_step_work(m_hi, int(s), step_ctx, nullptr);
         total_gemm_flops += std::max(0.0, w.compute_flops - w.attn_flops);
         total_attn_flops += std::max(0.0, w.attn_flops);
         // P8: Separate fixed per-pass weight HBM reads from KV (ctx_eff-scaled) and activations (row-scaled).
@@ -2054,10 +2572,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const int w_kern = sub_r > 0 ? sub_r : pass_r;
       const int n_passes = (rows + pass_r - 1) / pass_r;
 
-      PrefillBudgets sb = req.state.budgets;
-      if (req.budget_for_shape) {
-        if (auto bq = req.budget_for_shape(sh)) sb = *bq;
-      }
+      // A shape without a budget is no candidate: it is left out of the ranking (one refused layer-major shape leaves
+      // the pass-major ones ranked), never priced against the global budgets.
+      const std::optional<PrefillBudgets> sbq = shape_budgets(req, sh);
+      if (!sbq) continue;
+      const PrefillBudgets sb = *sbq;
       const double v_budget = double(sb.device_bytes);
 
       // Eq 1: Low-zone streamed working footprint (exact consecutive-step pair + workspace + row_result + KV).
@@ -2133,6 +2652,10 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
 
       scored.push_back({sh, vram_ok, pinned_ok, ram_ok, t_exec + t_home});
     }
+    if (scored.empty()) {  // no shape has a budget: nothing to rank, and no evidence about the pinned budget
+      ranked_out->clear();
+      return;
+    }
     if (!any_pinned_ok) {
       if (all_pinned_infeasible_out) *all_pinned_infeasible_out = true;
       ranked_out->clear();
@@ -2192,9 +2715,17 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   sin.candidate_shapes = top_verify_cands.empty() ? ranked_cands : top_verify_cands;
   sin.min_shape_rows = min_sh;
   sin.max_shape_rows = max_sub;
-  sin.candidate_pull_ahead = {1};
-  sin.candidate_stage_ahead = {2};
-  sin.max_seed_walks = 14;
+  // The request's prefill search policy (PrefillSearchPolicy): empty lists keep the production {1} x {2} search,
+  // a supplied list is the solver's joint domain as given. max_walks is set per batch from the remaining shared
+  // budget below (0 = unlimited); max_seed_walks passes through (0 = the solver default).
+  sin.candidate_pull_ahead = req.prefill_policy.candidate_pull_ahead.empty()
+                                 ? std::vector<int>{1}
+                                 : req.prefill_policy.candidate_pull_ahead;
+  sin.candidate_stage_ahead = req.prefill_policy.candidate_stage_ahead.empty()
+                                  ? std::vector<int>{2}
+                                  : req.prefill_policy.candidate_stage_ahead;
+  sin.max_seed_walks = req.prefill_policy.max_seed_walks;
+  sin.max_walks = req.prefill_policy.max_walks;
   sin.plan_name = "unified-" + std::to_string(rows);
   sin.model_name = req.model_name;
   sin.stream_arena_kind_mask = req.state.active_classes_mask;
@@ -2205,6 +2736,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   sin.pack_resident_weights_in_pool = true;
   sin.emit_hand_plan_json = false;
   sin.decode_held_peak_bytes = r_home.held_peak_bytes;
+  // Every candidate of every shape pays its move from the bound layout before it is compared (exact, knapsack, ring
+  // depth and shape alike); the codes also keep differently sourced objects in separate classes.
+  sin.price_move_in = true;
+  sin.build_move_in_source_mask = [&](const ResourceManifest& tm) { return move_src.codes(tm); };
+  sin.build_move_in_outside = [&](const ResourceManifest& tm) { return move_src.outside(tm); };
 
   sin.build_manifest = [&](const HandPlanShape& sh) {
     const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
@@ -2212,6 +2748,20 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                           ? sh.sub_rows
                           : 0;
     return cached_build_manifest(sh.rows, sh.order, sub_r, pass_r);
+  };
+  // Every candidate of a shape is quoted over the passes the work runs under that shape, priced like the hand plan and
+  // the stay-at-home plan above.  `m` (the solver's copy of build_manifest(sh)) is lent for that shape's solve: the
+  // pass asking for its request prices on it through a non-owning pointer, which the pricing drops with the shape.  A
+  // shape whose passes are refused gets no pricing, which refuses the shape (never the one-walk rule).
+  sin.build_prefill_pricing = [&](const HandPlanShape& sh,
+                                  const ResourceManifest& m) -> std::shared_ptr<const PrefillPricing> {
+    const int pass_r = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
+    const int sub_r = (sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 && sh.sub_rows < pass_r)
+                          ? sh.sub_rows
+                          : 0;
+    const ManifestRequest& m_req = cached_build_manifest_entry(sh.rows, sh.order, sub_r, pass_r).second;
+    std::string err;
+    return pricer.make(sh, std::shared_ptr<const ResourceManifest>(std::shared_ptr<const void>(), &m), &m_req, &err);
   };
   sin.budget_for_shape = req.budget_for_shape;
   sin.build_speeds = [&](const ResourceManifest& tm, const HandPlanShape&, PrefillStepSpeeds* out_sp,
@@ -2269,12 +2819,68 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     return false;
   };
   ResidencySolverResult solved;
+  // One shared walk budget for every automatic solver batch of this call (first batch, ranked retry and each
+  // min_shape_rows round alike): each batch is handed only the walks still unspent, and a batch attempted with
+  // none left is not handed to the solver at all -- max_walks=0 there would mean unlimited, which a spent budget
+  // never is. A skipped batch preserves the previous result (a complete feasible winner stands; a partial quote
+  // never becomes one, inside the solver or here) and marks the search truncated only because a real batch was
+  // attempted past the budget: spending the budget exactly on a completed traversal truncates nothing.
+  const size_t walk_budget_total = req.prefill_policy.max_walks;  // 0 = unlimited
+  size_t solver_walks_spent = 0;
+  bool solver_search_truncated = false;
+  bool solver_any_batch_ran = false;
+  bool solver_every_batch_exact = true;
+  std::vector<HandPlanShape> offered_shapes = cands;  // every shape this planner offers the solver (exact's domain)
+  std::vector<HandPlanShape> completed_exact_shapes;
+  auto contains_shape = [](const std::vector<HandPlanShape>& shapes, const HandPlanShape& s) {
+    for (const HandPlanShape& t : shapes) {
+      if (t.rows == s.rows && t.order == s.order && t.sub_rows == s.sub_rows && t.pass_rows == s.pass_rows) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto stamp_solver_stats = [&](UnifiedPlan& target, bool target_exact) {
+    target.prefill_solver_walks_evaluated = solver_walks_spent;
+    target.prefill_solver_budget_exhausted = solver_search_truncated;
+    target.prefill_solver_exact = target_exact;
+  };
+  auto run_solver_batch = [&](std::vector<HandPlanShape> batch_shapes) -> bool {
+    if (batch_shapes.empty()) return false;
+    if (walk_budget_total > 0) {
+      if (solver_walks_spent >= walk_budget_total) {
+        solver_search_truncated = true;  // a fresh batch was attempted past the shared budget
+        return false;                    // never call the solver with max_walks=0 for a spent budget
+      }
+      sin.max_walks = walk_budget_total - solver_walks_spent;
+    } else {
+      sin.max_walks = 0;
+    }
+    sin.candidate_shapes = batch_shapes;
+    ResidencySolverResult result = solve_prefill_residency(sin);
+    solver_any_batch_ran = true;
+    solver_walks_spent += result.walks_evaluated;
+    if (result.budget_exhausted) solver_search_truncated = true;
+    solver_every_batch_exact = solver_every_batch_exact && result.exact;
+    if (result.exact && !result.budget_exhausted) {
+      for (const HandPlanShape& s : batch_shapes) {
+        if (!contains_shape(completed_exact_shapes, s)) completed_exact_shapes.push_back(s);
+      }
+    }
+    solved = std::move(result);
+    return true;
+  };
   if (all_pinned_infeasible && req.candidate_shapes.empty()) {
     solved.ok = false;
     solved.fail_kind = ResidencyFailKind::pinned;
     solved.error = "analytical pinned budget exceeded for all streaming shapes";
+  } else if (sin.candidate_shapes.empty()) {
+    // Every ranked shape lacked a budget: the solver is not handed an empty list (it would search its own defaults).
+    solved.ok = false;
+    solved.fail_kind = ResidencyFailKind::other;
+    solved.error = "UnifiedPlanner::plan: no candidate shape has a budget";
   } else {
-    solved = solve_prefill_residency(sin);
+    run_solver_batch(sin.candidate_shapes);
   }
   auto run_batch = [&](const std::vector<HandPlanShape>& batch) {
     std::vector<HandPlanShape> fresh;
@@ -2283,9 +2889,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     }
     if (fresh.empty()) return false;
     tried_shapes.insert(tried_shapes.end(), fresh.begin(), fresh.end());
-    sin.candidate_shapes = std::move(fresh);
-    solved = solve_prefill_residency(sin);
-    return solved.ok;
+    return run_solver_batch(std::move(fresh)) && solved.ok;
   };
   // If exact walk/StreamArena refused the Top-2..3 analytical picks (e.g. tight granule boundary), retry the remaining
   // analytically ranked candidates before stepping min_shape_rows down — unless every shape failed on pinned budget
@@ -2312,6 +2916,9 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                 }),
                  fb_raw.end());
     if (fb_raw.empty()) continue;
+    for (const HandPlanShape& s : fb_raw) {
+      if (!contains_shape(offered_shapes, s)) offered_shapes.push_back(s);
+    }
     std::vector<HandPlanShape> fb_ranked, fb_top;
     bool fb_all_pinned = false;
     rank_candidates(fb_raw, &fb_ranked, &fb_top, &fb_all_pinned);
@@ -2319,6 +2926,26 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     if (!fb_top.empty() && run_batch(fb_top)) break;
     if (solved.fail_kind == ResidencyFailKind::pinned) break;
     run_batch(fb_ranked);
+  }
+  // The winner's price is its quote over the work's passes (build_prefill_pricing): a solve that names a winner without
+  // a feasible quote is refused, never priced by its one walk.
+  if (solved.ok && (!solved.prefill_quote || !solved.prefill_quote->feasible)) {
+    solved.ok = false;
+    solved.fail_kind = ResidencyFailKind::other;
+    solved.error = "UnifiedPlanner::plan: the solved plan has no feasible quote over its passes";
+    solver_every_batch_exact = false;  // a winner this planner refuses proves nothing over its domain
+  }
+  // The searches' exactness, at planner scope: every batch exact and untruncated, and every shape this planner
+  // offered completed in one of those batches. A trimmed pick (top shapes searched, the rest of the ranked domain
+  // never handed over) therefore never claims exactness over the full shape domain; a truncated search never does.
+  bool solver_search_exact = solver_any_batch_ran && solver_every_batch_exact && !solver_search_truncated;
+  if (solver_search_exact) {
+    for (const HandPlanShape& s : offered_shapes) {
+      if (!contains_shape(completed_exact_shapes, s)) {
+        solver_search_exact = false;
+        break;
+      }
+    }
   }
   if (!solved.ok) {
     // When the streaming wide solver cannot fit (e.g. tight pinned RAM at 256K-384K contexts), widen the
@@ -2336,10 +2963,13 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       }
     }
     if (stay_home_cand.ok) {
-      store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes);
+      stamp_solver_stats(stay_home_cand, /*target_exact=*/false);  // a stay winner is never solver-exact
+      store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
+                       stay_quote);
       return stay_home_cand;
     }
     out.error = solved.error;
+    stamp_solver_stats(out, solver_search_exact);
     return out;
   }
 
@@ -2367,6 +2997,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                ? req.state.vmm_cost->granule_bytes
                                : req.state.held_granule_bytes;
   out.hand_plan = std::move(solved.hand_plan);
+  out.manual_origin = false;  // a solver winner: its exported hand_plan above is a serialization, not a manual plan
   out.object_locations.resize(win_m.objects.size(), ObjectLocation::streamed);
   for (size_t i = 0; i < win_m.objects.size() && i < out.walk_plan.keep.size(); ++i) {
     switch (out.walk_plan.keep[i]) {
@@ -2381,17 +3012,25 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   out.held_peak_bytes =
       out.walk_result.held_peak_bytes > 0 ? out.walk_result.held_peak_bytes : out.walk_result.arena_peak_bytes;
   out.layout_hash = compute_plan_layout_hash(win_m, out.walk_plan, out.shape, out.phase, req.state.active_classes_mask);
-  out.exec_ms = solved.timing.pass_ms > 0.0 ? solved.timing.pass_ms : solved.timing.total_ms;
-  out.move_home_ms = solved.timing.decode_copy_back_ms + solved.timing.kv_reload_ms + solved.timing.transition_vmm_ms;
-  out.move_in_ms = estimate_transition_ms(req.state.current_layers, out.layers, win_m, *req.speeds);
-  out.total_cost_ms = out.move_in_ms + out.exec_ms + out.move_home_ms;
+  // Priced inside the solve over every pass, before this winner was chosen: the passes one after another, the move
+  // from the bound layout and the return home once each.  walk_plan and walk_result above stay the solve's own.
+  const PrefillQuote& win_q = *solved.prefill_quote;
+  out.exec_ms = win_q.pass_ms;
+  out.move_home_ms = win_q.home_ms();
+  out.move_in = win_q.move_in;
+  out.move_in_ms = out.move_in.ms;
+  out.total_cost_ms = win_q.keys.total_ms;
 
-  if (stay_home_cand.ok && stay_home_cand.total_cost_ms <= out.total_cost_ms && req.candidate_shapes.empty()) {
-    store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes);
+  // Both quoted alike: the stay-at-home plan keeps the request unless the winner is better on better_keys' order.
+  if (stay_home_cand.ok && req.candidate_shapes.empty() && !better_keys(win_q.keys, stay_quote.keys)) {
+    stamp_solver_stats(stay_home_cand, /*target_exact=*/false);  // a stay winner is never solver-exact
+    store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
+                     stay_quote);
     return stay_home_cand;
   }
 
-  store_wide_cache(out, solved.private_host_ram_bytes);
+  stamp_solver_stats(out, solver_search_exact);
+  store_wide_cache(out, solved.private_host_ram_bytes, win_q);
   return out;
 }
 

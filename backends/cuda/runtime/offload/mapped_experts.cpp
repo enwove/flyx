@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/hybrid_cache.h"
 #include "backends/cuda/runtime/offload/exact_expert_split.h"
+#include "backends/cuda/runtime/offload/paged_group_offsets.h"
 #include "core/interfaces/atomic_file.h"
 
 #include <algorithm>
@@ -562,6 +563,11 @@ bool ExpertAddressSpace::cpu_readable(const MappedExpertPair& layer, size_t slot
 // before sizing its arena and uses ordinary mapped loads for a wider plan lowered later.
 void ExpertAddressSpace::note_rows(int rows) {
   if (rows >= 1 && rows <= FLYX_MAX_ROWS && rows > planned_rows()) max_rows_.store(rows, std::memory_order_relaxed);
+}
+
+int ExpertAddressSpace::up_weight(std::pair<int, int> layer) const {
+  const auto it = ups_.find(layer.first);
+  return it != ups_.end() ? it->second : -1;
 }
 
 bool ExpertAddressSpace::holds(std::pair<int, int> layer, int weight) const {
@@ -3642,51 +3648,74 @@ std::vector<double> ExpertAddressSpace::layer_prior_scores(const MappedExpertPai
 
 ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(const MappedExpertPair& pair,
                                                                               int group_experts) const {
-  if (pair.separate) throw std::logic_error("paged expert_group: separate gate and up matrices are not supported yet");
   if (group_experts <= 0) throw std::invalid_argument("paged expert_group: invalid group_experts");
+  const int E = pair.gate.mat.n_experts;
+  if (E <= 0) throw std::logic_error("paged expert_group: a mapped layer without experts");
+  const size_t n_exp = size_t(E);
+  if (pair.separate) {
+    // A separately stored up takes planes of its own in every group (paged_group_offsets), read by GEMMs of its own:
+    // refuse what those planes cannot carry rather than pack a group that reads wrong.
+    const ExpertMat& gate = pair.gate.mat;
+    const ExpertMat& up = pair.up.mat;
+    const ExpertMat& down = pair.down.mat;
+    auto whole = [n_exp](const MappedExpertPair::Projection& p) {
+      const ExpertMat& m = p.mat;
+      const bool data = m.w || m.q || m.blk.data, scales = m.s || m.blk.scales;
+      return data && p.payload && p.payload % n_exp == 0 && (!scales || (p.scales && p.scales % n_exp == 0));
+    };
+    const char* why = nullptr;
+    if (up_weight(pair.weights) < 0) why = "an up whose weight the layer does not map";
+    else if (up.n_experts != E || down.n_experts != E) why = "projections of different expert counts";
+    else if (up.N != gate.N) why = "a gate and an up of different widths";
+    else if (!whole(pair.gate) || !whole(pair.up) || !whole(pair.down))
+      why = "a projection whose planes are not all mapped";
+    else if (pair.gate.e8 || pair.up.e8 || pair.down.e8 || gate.blk.e8 || up.blk.e8 || down.blk.e8)
+      why = "E8M0 exponent planes (MXFP8 inputs)";
+    else if ((gate.rs != nullptr) != (up.rs != nullptr) || (gate.rs != nullptr) != (down.rs != nullptr))
+      why = "per-expert scales on some of its projections alone";
+    else if (pair.biased) why = "expert biases";
+    if (why)
+      throw std::runtime_error(std::string("paged expert_group: a separately stored gate and up with ") + why +
+                               " is not supported");
+  }
+  auto group_template = [group_experts](const ExpertMat& mat) {
+    ExpertMat t = mat;
+    t.n_experts = group_experts;
+    if (t.blk.data) t.blk.rows = group_experts * t.N;
+    return t;
+  };
   PagedGroupLayout lo;
-  lo.gu_template = pair.gate.mat;
-  lo.dn_template = pair.down.mat;
-  lo.gu_template.n_experts = group_experts;
-  lo.dn_template.n_experts = group_experts;
-  if (lo.gu_template.blk.data) lo.gu_template.blk.rows = group_experts * lo.gu_template.N;
-  if (lo.dn_template.blk.data) lo.dn_template.blk.rows = group_experts * lo.dn_template.N;
-
-  const size_t n_exp = size_t(pair.gate.mat.n_experts);
+  lo.gu_template = group_template(pair.gate.mat);
+  lo.dn_template = group_template(pair.down.mat);
   lo.gu_data_stride = pair.gate.payload / n_exp;
   lo.gu_scales_stride = pair.gate.scales / n_exp;
   lo.dn_data_stride = pair.down.payload / n_exp;
   lo.dn_scales_stride = pair.down.scales / n_exp;
-  lo.has_rs = (pair.gate.mat.rs != nullptr || pair.down.mat.rs != nullptr);
   lo.biased = pair.biased;
   lo.gather_r1 = pair.gather_for(1);
   lo.gather_multi = pair.gather_for(2);
-
-  // Pack in exact manifest byte layout: gu.data, gu.scales, dn.data, dn.scales, [gu.rs, dn.rs].
-  // Align internal plane starts to 16 B (vectorized uint4/int4 loads) and round total group_bytes to 256 B so
-  // G=1 per-expert objects packed back-to-back in layer_host_pinned/pageable, stage_buf_, and coalesced
-  // stream_arena runs always land on 256-byte boundaries (matching stage_align_ and GPU cache lines).
-  auto align_up = [](size_t v, size_t a) -> size_t { return (v + (a - 1)) & ~(a - 1); };
-  size_t off = 0;
-  lo.gu_data_off = off;
-  off = size_add(off, size_mul(size_t(group_experts), lo.gu_data_stride));
-  if (lo.gu_scales_stride) off = align_up(off, 16);
-  lo.gu_scales_off = off;
-  off = size_add(off, size_mul(size_t(group_experts), lo.gu_scales_stride));
-  if (lo.dn_data_stride) off = align_up(off, 16);
-  lo.dn_data_off = off;
-  off = size_add(off, size_mul(size_t(group_experts), lo.dn_data_stride));
-  if (lo.dn_scales_stride) off = align_up(off, 16);
-  lo.dn_scales_off = off;
-  off = size_add(off, size_mul(size_t(group_experts), lo.dn_scales_stride));
-  if (lo.has_rs) {
-    off = align_up(off, 16);
-    lo.gu_rs_off = off;
-    if (pair.gate.mat.rs) off = size_add(off, size_t(group_experts) * sizeof(float));
-    lo.dn_rs_off = off;
-    if (pair.down.mat.rs) off = size_add(off, size_t(group_experts) * sizeof(float));
+  PagedProjectionBytes up_bytes;
+  if (pair.separate) {
+    lo.separate = true;
+    lo.up_template = group_template(pair.up.mat);
+    lo.up_data_stride = pair.up.payload / n_exp;
+    lo.up_scales_stride = pair.up.scales / n_exp;
+    up_bytes = {lo.up_data_stride, lo.up_scales_stride, pair.up.mat.rs != nullptr};
   }
-  lo.group_bytes = align_up(off, 256);
+  const PagedGroupOffsets o = paged_group_offsets(
+      group_experts, {lo.gu_data_stride, lo.gu_scales_stride, pair.gate.mat.rs != nullptr},
+      pair.separate ? &up_bytes : nullptr, {lo.dn_data_stride, lo.dn_scales_stride, pair.down.mat.rs != nullptr});
+  lo.gu_data_off = o.gu_data;
+  lo.gu_scales_off = o.gu_scales;
+  lo.gu_rs_off = o.gu_rs;
+  lo.up_data_off = o.up_data;
+  lo.up_scales_off = o.up_scales;
+  lo.up_rs_off = o.up_rs;
+  lo.dn_data_off = o.dn_data;
+  lo.dn_scales_off = o.dn_scales;
+  lo.dn_rs_off = o.dn_rs;
+  lo.has_rs = o.has_rs;
+  lo.group_bytes = o.bytes;
   return lo;
 }
 
@@ -3694,6 +3723,9 @@ void ExpertAddressSpace::copy_group_to_host(const MappedExpertPair& pair, const 
                                             int count, uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const {
   if (lo.group_bytes > dst_bytes)
     throw std::out_of_range("ExpertAddressSpace::copy_group_to_host: destination buffer too small");
+  if (lo.separate != pair.separate || (lo.separate && up_weight(pair.weights) < 0))
+    throw std::logic_error(
+        "ExpertAddressSpace::copy_group_to_host: layout and layer disagree on a separately stored up");
   std::vector<int> slot_map;
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -3743,19 +3775,31 @@ void ExpertAddressSpace::copy_group_to_host(const MappedExpertPair& pair, const 
       copy_slice(found_pl, base_ptr, size_mul(size_t(phys), stride), dst_off + size_mul(size_t(i), stride), stride);
     }
   };
+  auto data_of = [](const ExpertMat& m) -> const void* {
+    if (m.w) return m.w;
+    return m.q ? static_cast<const void*>(m.q) : static_cast<const void*>(m.blk.data);
+  };
+  auto scales_of = [](const ExpertMat& m) -> const void* {
+    return m.s ? static_cast<const void*>(m.s) : static_cast<const void*>(m.blk.scales);
+  };
   const ExpertMat& gu = pair.gate.mat;
   const ExpertMat& dn = pair.down.mat;
-  const void* gu_data = gu.w ? static_cast<const void*>(gu.w) : (gu.q ? static_cast<const void*>(gu.q) : static_cast<const void*>(gu.blk.data));
-  const void* gu_scales = gu.s ? static_cast<const void*>(gu.s) : static_cast<const void*>(gu.blk.scales);
-  const void* dn_data = dn.w ? static_cast<const void*>(dn.w) : (dn.q ? static_cast<const void*>(dn.q) : static_cast<const void*>(dn.blk.data));
-  const void* dn_scales = dn.s ? static_cast<const void*>(dn.s) : static_cast<const void*>(dn.blk.scales);
-  copy_ptr(pair.weights.first, gu_data, lo.gu_data_stride, lo.gu_data_off);
-  copy_ptr(pair.weights.first, gu_scales, lo.gu_scales_stride, lo.gu_scales_off);
-  copy_ptr(pair.weights.second, dn_data, lo.dn_data_stride, lo.dn_data_off);
-  copy_ptr(pair.weights.second, dn_scales, lo.dn_scales_stride, lo.dn_scales_off);
+  copy_ptr(pair.weights.first, data_of(gu), lo.gu_data_stride, lo.gu_data_off);
+  copy_ptr(pair.weights.first, scales_of(gu), lo.gu_scales_stride, lo.gu_scales_off);
+  copy_ptr(pair.weights.second, data_of(dn), lo.dn_data_stride, lo.dn_data_off);
+  copy_ptr(pair.weights.second, scales_of(dn), lo.dn_scales_stride, lo.dn_scales_off);
   if (lo.has_rs) {
     if (gu.rs) copy_ptr(pair.weights.first, gu.rs, sizeof(float), lo.gu_rs_off);
     if (dn.rs) copy_ptr(pair.weights.second, dn.rs, sizeof(float), lo.dn_rs_off);
+  }
+  if (lo.separate) {
+    // The separately stored up's planes: its own weight's pages, in the layer's slot order (the routes map every
+    // plane of the layer, the up's included, to one slot).
+    const ExpertMat& up = pair.up.mat;
+    const int up_w = up_weight(pair.weights);
+    copy_ptr(up_w, data_of(up), lo.up_data_stride, lo.up_data_off);
+    copy_ptr(up_w, scales_of(up), lo.up_scales_stride, lo.up_scales_off);
+    if (lo.has_rs && up.rs) copy_ptr(up_w, up.rs, sizeof(float), lo.up_rs_off);
   }
 }
 

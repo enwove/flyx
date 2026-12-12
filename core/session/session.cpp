@@ -3,6 +3,7 @@
 
 #include <algorithm>
 
+#include "core/exec/seq_geometry.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/vision/media_span.h"
@@ -12,6 +13,7 @@ namespace flyx {
 Session::~Session() {
   if (seq_) {
     e_->api()->seq_free(seq_);
+    sequence_freed();
     release_leases(plan_.size);
   }
 }
@@ -24,7 +26,45 @@ void Session::release_leases(const flyx_seq_size& size) {
   lease_.release();
 }
 
-bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFailure* failure) {
+void Session::sequence_freed() {
+  kv_geometry_.reset();
+  // After seq_free, never before: counted while the slots may already be free again (another session's OWNER build
+  // can take them and count itself first, so the count may pass one for a moment), never uncounted while still held.
+  if (paged_owner_) {
+    paged_owner_ = false;
+    e_->note_paged_owner(false);
+  }
+}
+
+std::string Session::build_refusal(int rc, InitFailure* failure) const {
+  const char* detail = e_->api()->last_error();
+  std::string seq_err = detail && *detail ? detail : "backend allocation failed";
+  if (seq_err.rfind("seq_new: ", 0) == 0) seq_err.erase(0, 9);  // the backend's own: said once, below
+  if (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM) {
+    if (failure) *failure = rc == FLYX_ERR_OOM ? InitFailure::kBackendOom : InitFailure::kHostOom;
+    // Which memory the device was short of when it refused: the process's page-locked memory beside its cap (at the
+    // cap, the process's own pins fill it), and the device's free memory beside its floor (Windows' budget for the
+    // process among it).
+    uint64_t pinned = 0, cap = 0;
+    const std::string pins = e_->host_pinned(&pinned, &cap)
+                                 ? gb(pinned) + " held of " + (cap ? gb(cap) : std::string("no cap"))
+                                 : std::string("not known");
+    flyx_memory_info mi{};
+    const std::string device =
+        e_->api()->memory && e_->api()->memory(e_->bmodel(), &mi) == 0 && mi.total
+            ? gb(mi.free) + " free of " + gb(mi.total) + ", " + gb(mi.process) + " this process's, floor " +
+                  gb(mi.reserve_floor)
+            : std::string("not known");
+    log::warn("flyx: a session refused for memory (%s): page-locked host memory %s; GPU %s", seq_err.c_str(),
+              pins.c_str(), device.c_str());
+    return "seq_new: " + seq_err + ". " + kRefusedAdvice;
+  }
+  if (failure) *failure = InitFailure::kError;
+  return "seq_new: " + seq_err;
+}
+
+bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFailure* failure,
+                   plan::SessionPlan* refused_bill) {
   if (failure) *failure = InitFailure::kError;
   if (seq_) return *err = "session already initialized", false;
   auto refused = [&](std::string why) {
@@ -33,6 +73,8 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     return false;
   };
   std::unique_lock admission_lock(e_->session_mu_);
+  if (e_->unified_loop_available())
+    return init_unified(requested, e_->prefill_chunk(), admission_lock, err, failure, refused_bill);
   std::string why;
   // Returning to the old pass width can leave wider backend buffers. Reprice any bill saved before lowering.
   plan::SessionPlan plan = requested;
@@ -41,6 +83,7 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   const int rows = e_->prefill_chunk();
   if (!e_->reserve_session(plan, &lease_, &host_lease_, &pageable_lease_, &why)) {
     if (failure) *failure = InitFailure::kBudget;
+    if (refused_bill) *refused_bill = plan;
     return refused(std::move(why));
   }
   const auto hk_before = e_->begin_host_keep_measure(plan);
@@ -53,33 +96,214 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
   const double made_from = os::now_ms();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
-    const char* detail = e_->api()->last_error();
-    std::string seq_err = detail && *detail ? detail : "backend allocation failed";
-    if (seq_err.rfind("seq_new: ", 0) == 0) seq_err.erase(0, 9);  // the backend's own: said once, below
-    if (rc == FLYX_ERR_OOM || rc == FLYX_ERR_HOST_OOM) {
-      if (failure) *failure = rc == FLYX_ERR_OOM ? InitFailure::kBackendOom : InitFailure::kHostOom;
-      // Which memory the device was short of when it refused: the process's page-locked memory beside its cap (at the
-      // cap, the process's own pins fill it), and the device's free memory beside its floor (Windows' budget for the
-      // process among it).
-      uint64_t pinned = 0, cap = 0;
-      const std::string pins = e_->host_pinned(&pinned, &cap)
-                                   ? gb(pinned) + " held of " + (cap ? gb(cap) : std::string("no cap"))
-                                   : std::string("not known");
-      flyx_memory_info mi{};
-      const std::string device =
-          e_->api()->memory && e_->api()->memory(e_->bmodel(), &mi) == 0 && mi.total
-              ? gb(mi.free) + " free of " + gb(mi.total) + ", " + gb(mi.process) + " this process's, floor " +
-                    gb(mi.reserve_floor)
-              : std::string("not known");
-      log::warn("flyx: a session refused for memory (%s): page-locked host memory %s; GPU %s", seq_err.c_str(),
-                pins.c_str(), device.c_str());
-      return refused("seq_new: " + seq_err + ". " + kRefusedAdvice);
-    }
-    return refused("seq_new: " + seq_err);
+    if (refused_bill) *refused_bill = plan;
+    return refused(build_refusal(rc, failure));
   }
   e_->note_sequence_made(os::now_ms() - made_from);
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
+  seq_rows_ = rows;
+  init_error_.clear();
+  return true;
+}
+
+namespace {
+
+// Whether `off` asks less than `owner` of some memory a reservation counts (Engine::reserve_session: the device part,
+// its unpaged part, host memory, its part not mapped for the device only): where it asks no less of any, a budget that
+// refused `owner` refuses it too.
+bool asks_less_somewhere(const flyx_seq_size& off, const flyx_seq_size& owner) {
+  auto unmapped = [](const flyx_seq_size& s) { return s.host - std::min(s.host, s.host_mapped); };
+  return off.device < owner.device || off.unpaged_device < owner.unpaged_device || off.host < owner.host ||
+         unmapped(off) < unmapped(owner);
+}
+
+// A unified session's bill as the engine's loaded view has it (Engine::load's as_loaded_session) where the build binds
+// the paged K/V slots: the device part outside the paged pool, what such a session leases (plan::session_device_bill),
+// and the requested plan's K/V tiers (the resource plan's, which a dry build does not see).  Every other field is the
+// quote's own: its host bytes, which the leases take, and ABI 113's capacity and homes, which the transform never
+// touched.  A build in the session's own memory (OFF, or no slots) is the quote as it is: its tiers are the build's.
+flyx_seq_size loaded_view(flyx_seq_size quote, const flyx_seq_size& requested) {
+  if (!quote.paged) return quote;
+  if (quote.unpaged_device > 0) quote.device = quote.unpaged_device;
+  quote.device_positions = requested.device_positions;
+  quote.copies = requested.copies;
+  quote.strata_from = requested.strata_from;
+  return quote;
+}
+
+}  // namespace
+
+Session::Admitted Session::admit(AdmissionPorts& ports, std::unique_lock<std::recursive_mutex>& admission,
+                                 bool owner_first) {
+  struct Unlocked {
+    std::unique_lock<std::recursive_mutex>& lock;
+    ~Unlocked() {
+      if (lock.owns_lock()) lock.unlock();
+    }
+  } unlocked_on_return{admission};
+  if (!admission.owns_lock()) admission.lock();
+  Admitted a;
+  auto refuse = [&](InitFailure failure, std::string why) {
+    a.failure = failure;
+    a.err = std::move(why);
+    return a;
+  };
+  int32_t mode = owner_first ? FLYX_PAGED_KV_OWNER : FLYX_PAGED_KV_OFF;
+  plan::SessionPlan bill;
+  KvGeometry geometry;
+  std::string why;
+  if (!ports.quote(mode, &bill, &geometry, &why)) return refuse(InitFailure::kError, std::move(why));
+  a.plan = bill;
+  a.paged_kv = mode;
+  bool readmitted = false;
+  if (!ports.reserve(bill, &why)) {
+    // An OFF build's own bill refused: kOffBudget at OFF's bill (a.plan), not the requested bill's concurrent loss.
+    if (mode != FLYX_PAGED_KV_OWNER) return refuse(InitFailure::kOffBudget, std::move(why));
+    plan::SessionPlan off;
+    KvGeometry off_geometry;
+    std::string off_why;
+    if (!ports.quote(FLYX_PAGED_KV_OFF, &off, &off_geometry, &off_why) ||
+        !asks_less_somewhere(off.size, bill.size))
+      return refuse(InitFailure::kBudget, std::move(why));
+    a.plan = off;
+    a.paged_kv = FLYX_PAGED_KV_OFF;
+    if (!ports.reserve(off, &off_why)) return refuse(InitFailure::kOffBudget, std::move(off_why));
+    mode = FLYX_PAGED_KV_OFF;
+    bill = std::move(off);
+    geometry = std::move(off_geometry);
+    readmitted = true;
+  }
+  admission.unlock();
+  flyx_seq* seq = nullptr;
+  int rc = ports.make(bill, &seq);
+  if (rc == FLYX_ERR_BUSY && mode == FLYX_PAGED_KV_OWNER && !seq && !readmitted) {
+    // The slots are held (an owner, or another build in flight) and nothing was made: the owner's lease goes back, and
+    // the session is quoted and admitted once more as what it now builds, OFF (which no claim refuses).
+    admission.lock();
+    ports.release(bill);
+    plan::SessionPlan off;
+    KvGeometry off_geometry;
+    if (!ports.quote(FLYX_PAGED_KV_OFF, &off, &off_geometry, &why)) return refuse(InitFailure::kError, std::move(why));
+    a.plan = off;
+    a.paged_kv = FLYX_PAGED_KV_OFF;
+    if (!ports.reserve(off, &why)) return refuse(InitFailure::kOffBudget, std::move(why));
+    admission.unlock();
+    mode = FLYX_PAGED_KV_OFF;
+    bill = std::move(off);
+    geometry = std::move(off_geometry);
+    seq = nullptr;
+    rc = ports.make(bill, &seq);
+  }
+  a.rc = rc;
+  if (rc != 0) {
+    // Nothing made (a sequence a refusing build wrote is not the session's: no such call makes one), nothing kept.
+    ports.release(bill);
+    a.failure = rc == FLYX_ERR_OOM        ? InitFailure::kBackendOom
+                : rc == FLYX_ERR_HOST_OOM ? InitFailure::kHostOom
+                                          : InitFailure::kError;
+    return a;
+  }
+  a.seq = seq;
+  a.geometry = std::move(geometry);
+  return a;
+}
+
+// AdmissionPorts over the session's engine and backend: the quote ABI 113's (seq_kv_geometry, under the admission
+// lock as Engine::session_plan's seq_size), the leases the session's own (Engine::reserve_session), the build seq_new_in.
+// A lease is counted in flight (Engine::session_allocations_, exec::SessionCounts) from just after it is taken, under
+// the lock, until its build made the sequence, or until the lease went back where none was made (as the old path's:
+// never a lease counted made that no build made).
+struct Session::EngineAdmission final : AdmissionPorts {
+  Session& s;
+  Engine& e;
+  const plan::SessionPlan& requested;
+  std::optional<os::HostMemory> host_keep_before;
+  bool in_flight = false;
+  EngineAdmission(Session& session, const plan::SessionPlan& req) : s(session), e(*session.e_), requested(req) {}
+  ~EngineAdmission() override { landed(); }
+  EngineAdmission(const EngineAdmission&) = delete;
+  EngineAdmission& operator=(const EngineAdmission&) = delete;
+
+  void landed() {
+    if (in_flight) --e.session_allocations_;
+    in_flight = false;
+  }
+  bool quote(int32_t paged_kv, plan::SessionPlan* bill, KvGeometry* geometry, std::string* err) override {
+    *bill = {};
+    bill->layout = requested.layout;
+    bill->layout.paged_kv = paged_kv;
+    bill->sizing_epoch = e.session_bill_epoch_;
+    flyx_seq_size size{};
+    if (e.unified_manifest_load() && seq_kv_geometry_available(e.api())) {
+      std::string why;
+      if (!query_seq_geometry(e.api(), e.bmodel(), bill->layout, &size, geometry, &why))
+        return *err = std::move(why), false;
+    } else if (e.api()->seq_size(e.bmodel(), &bill->layout, &size) != 0) {
+      // The static sizing: a load that is not the unified manifest load (its manifests keep the static sizing, so
+      // the session carries no bound geometry), or a backend without the optional geometry.  Its bill alone.
+      const char* detail = e.api()->last_error();
+      return *err = std::string("seq_size: ") + (detail && *detail ? detail : "refused"), false;
+    } else {
+      geometry->reset();
+    }
+    bill->size = loaded_view(size, requested.size);
+    return true;
+  }
+  bool reserve(const plan::SessionPlan& bill, std::string* err) override {
+    if (!e.reserve_session(bill, &s.lease_, &s.host_lease_, &s.pageable_lease_, err)) return false;
+    // In flight under the admission lock, as the old path's: a replan meanwhile keeps the pass width the bill was
+    // quoted at, and a budget reading the counts sees the lease pending.
+    ++e.session_allocations_;
+    in_flight = true;
+    host_keep_before = e.begin_host_keep_measure(bill);
+    return true;
+  }
+  void release(const plan::SessionPlan& bill) override {
+    s.release_leases(bill.size);
+    landed();
+  }
+  int make(const plan::SessionPlan& bill, flyx_seq** out) override {
+    const double made_from = os::now_ms();
+    const int rc = e.api()->seq_new_in(e.bmodel(), &bill.layout, out);
+    if (rc == 0) {
+      // The slots' owner is counted once its build is made and before it stops counting in flight, so that no budget
+      // reading the counts finds it made but not the owner; only a build that bound the slots is one.
+      if (bill.layout.paged_kv == FLYX_PAGED_KV_OWNER && bill.size.paged) {
+        s.paged_owner_ = true;
+        e.note_paged_owner(true);
+      }
+      landed();
+      e.note_sequence_made(os::now_ms() - made_from);
+      if (host_keep_before) e.observe_session_alloc(bill, *host_keep_before);
+    }
+    host_keep_before.reset();
+    return rc;
+  }
+};
+
+bool Session::init_unified(const plan::SessionPlan& requested, int rows,
+                           std::unique_lock<std::recursive_mutex>& admission, std::string* err, InitFailure* failure,
+                           plan::SessionPlan* refused_bill) {
+  // A session once OFF never asks for the slots again (no promotion when an owner gives them back), nor does a layout
+  // that names OFF.
+  const bool owner_first = paged_kv_ != FLYX_PAGED_KV_OFF && requested.layout.paged_kv != FLYX_PAGED_KV_OFF;
+  EngineAdmission ports(*this, requested);
+  Admitted a = admit(ports, admission, owner_first);
+  if (!a.seq) {
+    if (failure) *failure = a.failure;
+    if (refused_bill) *refused_bill = a.plan;
+    std::string why = a.rc != 0 ? build_refusal(a.rc, failure) : std::move(a.err);
+    init_error_ = why;
+    *err = std::move(why);
+    return false;
+  }
+  // The owner count was taken where the build was made (EngineAdmission::make), and goes with the sequence
+  // (sequence_freed).
+  seq_ = a.seq;
+  plan_ = std::move(a.plan);
+  kv_geometry_ = std::move(a.geometry);
+  paged_kv_ = a.paged_kv;
   seq_rows_ = rows;
   init_error_.clear();
   return true;
@@ -151,6 +375,7 @@ void Session::release_sequence() {
   // The sequence and its leases go: the next layout may need their room.
   e_->api()->seq_free(seq_);
   seq_ = nullptr;
+  sequence_freed();
   release_leases(plan_.size);
   init_error_ = "the session is between layouts";
 }
@@ -186,6 +411,7 @@ bool Session::attach(const plan::SessionPlan& to, Parked& parked, const std::vec
                   : "relayout: the state came back at another position";
       api->seq_free(seq_);
       seq_ = nullptr;
+      sequence_freed();
       release_leases(plan_.size);
       init_error_ = "the session is between layouts";
       out->ms = os::now_ms() - parked.t0;

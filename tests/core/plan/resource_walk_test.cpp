@@ -2,8 +2,10 @@
 // plan::walk (core/plan/resource_walk.h) on small synthetic manifests: the live set of each step by placement, the
 // pull, release and write-back lists, the peak step, and the gaps between uses.
 #include <algorithm>
+#include <string>
 #include <vector>
 
+#include "core/plan/hand_plan.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "tests/common/check.h"
@@ -327,6 +329,345 @@ void invalid_manifests_are_refused() {
   check(!plan::walk(m, plan::keep_everything(m)).valid, "a use of a slice the object lacks is refused");
 }
 
+// walk() sizes the transient arena with plan_stream_arena and refuses the walk when that fails, instead of going on
+// with a 0-byte arena that every device budget would accept.  plan_stream_arena fails only when an opened piece is
+// never released or a release has no open; walk() emits both for every run of every streamed or lent piece, so no
+// manifest or plan reaches that refusal, and no production switch forces it.  Checked here instead: empty and
+// filtered arenas stay valid 0-byte plans, the hardest pairing walk() emits stays valid, the two pairing breaks are
+// real plan_stream_arena failures, and the fit checks refuse an invalid walk, whose byte totals are all 0.
+void arena_failures_refuse_the_walk() {
+  {
+    ResourceManifest empty;
+    const auto r = plan::walk(empty, plan::keep_everything(empty));
+    check(r.valid && r.stream_arena_bytes == 0 && r.held_peak_bytes == 0, "an empty manifest walks with a 0-byte arena");
+  }
+  {
+    const auto m = three_layers();
+    plan::WalkOptions o;
+    o.include_workspace_in_arena = false;
+    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::resident), o);
+    check(r.valid && r.stream_arena_bytes == 0 && r.resident_bytes == 300,
+          "an all-resident walk without workspace packing has a 0-byte arena");
+    o.stream_arena_kind_mask = 0;
+    const auto f = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed), o);
+    check(f.valid && f.stream_arena_bytes == 0 && f.peak_streamed_bytes == 0 && f.peak_bytes == 220,
+          "streamed kinds filtered out of the arena leave a 0-byte arena and the logical peak");
+  }
+  {
+    ResourceManifest m;
+    const int z = add(m, "z", ObjectKind::dense_weights, OwnerKind::layer, 0, 0);
+    m.steps.push_back(step("s0", 0, {{z, 0, 0, Access::read}}));
+    const auto r = plan::walk(m, plan::keep_everything(m, plan::Keep::streamed));
+    check(r.valid && r.stream_arena_bytes == 0, "a 0-byte streamed piece opens no arena lifetime");
+  }
+  {
+    ResourceManifest m;
+    const int rows = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 40);
+    m.steps.push_back(step("s0", 0, {{rows, 0, 40, Access::write}}));
+    m.steps.push_back(step("s1", 0, {{rows, 0, 40, Access::read}}));
+    plan::WalkOptions o;
+    o.include_workspace_in_arena = false;
+    const auto outside = plan::walk(m, plan::keep_everything(m, plan::Keep::lent), o);
+    check(outside.valid && outside.stream_arena_bytes == 0, "lent rows outside the arena leave it 0 bytes");
+    o.include_lent_in_arena = true;
+    const auto packed = plan::walk(m, plan::keep_everything(m, plan::Keep::lent), o);
+    check(packed.valid && packed.stream_arena_bytes >= 40,
+          "lent rows packed into the arena pair their allocate and release");
+  }
+  {
+    // One state used at steps 1, 3 and 5 with pull_ahead 3: each later run's pull would be issued at or before
+    // the previous run's last step (steps 0 and 2), double-binding the piece while its write-back/release are
+    // only enqueued at that step's end and reading host bytes not yet written back.  The runs therefore merge
+    // into one device-resident run (steps 1..5): one allocate, one release, no re-pull, live across both gaps.
+    // The arena pairing stays valid, and the peak is the single 512 B binding merged across the gaps (the
+    // unsafe schedule priced a second coexisting binding on top of it).
+    ResourceManifest m;
+    const int st = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512);
+    m.steps.push_back(step("s0", 0, {}));
+    m.steps.push_back(step("s1", 0, {{st, 0, 512, Access::write}}));
+    m.steps.push_back(step("s2", 0, {}));
+    m.steps.push_back(step("s3", 0, {{st, 0, 512, Access::read}}));
+    m.steps.push_back(step("s4", 0, {}));
+    m.steps.push_back(step("s5", 0, {{st, 0, 512, Access::read_write}}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 3;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && r.steps[0].pull_for_next.empty() && r.pull_before_first.empty(),
+          "no pull is issued at or before the merged run's first step");
+    check(r.steps[1].allocate.size() == 1 && r.steps[5].release.size() == 1 && r.stream_arena_bytes == 512,
+          "merged run allocates once at step 1 and releases once after step 5 in the arena");
+    check(r.steps[2].live_bytes == 512 && r.steps[4].live_bytes == 512 && r.h2d_total == 0,
+          "the state is held on the device across both gaps, never re-pulled");
+    check(r.peak_bytes == 512 && r.d2h_total == 0,
+          "one binding is priced in the peak, and a device-only last run writes nothing back");
+  }
+  {
+    const auto m = three_layers();
+    const auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    const auto r = plan::walk(m, wp);
+    check(r.valid && plan::plan_stream_arena(m, wp, r).valid, "the walk's own pieces pair into the arena");
+    plan::WalkResult unreleased = r;
+    unreleased.steps[2].release.clear();  // layer 2, pulled at step 1, never leaves
+    check(!plan::plan_stream_arena(m, wp, unreleased).valid, "a pulled piece with no release has no arena");
+    plan::WalkResult unopened = r;
+    unopened.steps[0].pull_for_next.clear();  // layer 1 released at step 1 with no pull
+    check(!plan::plan_stream_arena(m, wp, unopened).valid, "a release with no pull has no arena");
+
+    const uint64_t huge = 1ull << 40;
+    std::string err;
+    check(plan::check_hand_plan_fit(r, m, huge, huge, &err), "the valid walk fits generous budgets (" + err + ")");
+    const auto bad = plan::walk(m, plan::WalkPlan{});
+    check(!bad.valid && bad.error != nullptr && bad.held_peak_bytes == 0 && bad.arena_peak_bytes == 0 &&
+              bad.peak_bytes == 0 && bad.host_peak_bytes == 0,
+          "an invalid walk carries a reason and no bytes");
+    err.clear();
+    check(!plan::check_hand_plan_fit(bad, m, huge, huge, &err) && err.find(bad.error) != std::string::npos,
+          "the device and pinned fit refuses an invalid walk and names its reason");
+    plan::PrefillBudgets b;
+    b.device_bytes = huge;
+    b.pinned_bytes = huge;
+    b.ram_bytes = huge;
+    check(!plan::check_hand_plan_fit(bad, m, b, nullptr), "the prefill budget fit refuses an invalid walk");
+  }
+}
+
+// Reload order: a streamed piece's pull for a later run is issued pull_ahead steps before that run, but the
+// previous run's write-back and release happen at its last step's end.  Issuing the pull at or before that step
+// double-binds the piece (two arena spans for one (object, slice)) and can read stale host bytes, so walk()
+// merges the later run into the previous one whenever its pull would cross that boundary; delaying just the
+// pull is not possible because the executor waits positionally at the fixed pull_ahead.  A merged piece stays
+// on the device across the gap: gap steps hold its bytes (peak includes them, but only one binding exists, so
+// the peak drops the unsafe schedule's second coexisting binding), and no intermediate write-back or re-pull
+// is priced.  Runs whose pull candidate is empty (pure writes / in-run-produced ranges) are never merged.
+void reload_pull_never_crosses_previous_run() {
+  const auto count_in = [](const std::vector<plan::Piece>& ps, int obj, int slice) {
+    int n = 0;
+    for (const auto& p : ps) n += p.object == obj && (slice < 0 || p.slice == slice);
+    return n;
+  };
+  const auto total_pulls = [&](const plan::WalkResult& r, int obj, int slice = -1) {
+    int n = count_in(r.pull_before_first, obj, slice);
+    for (const auto& s : r.steps) n += count_in(s.pull_for_next, obj, slice);
+    return n;
+  };
+  const auto total_wb = [&](const plan::WalkResult& r, int obj, int slice = -1) {
+    int n = 0;
+    for (const auto& s : r.steps) n += count_in(s.write_back, obj, slice);
+    return n;
+  };
+  const auto total_allocs = [&](const plan::WalkResult& r, int obj, int slice = -1) {
+    int n = 0;
+    for (const auto& s : r.steps) n += count_in(s.allocate, obj, slice);
+    return n;
+  };
+  const auto total_releases = [&](const plan::WalkResult& r, int obj, int slice = -1) {
+    int n = 0;
+    for (const auto& s : r.steps) n += count_in(s.release, obj, slice);
+    return n;
+  };
+  const auto rw512 = [](int o) { return StepUse{o, 0, 512, Access::read_write, 512, 0, 0, 0}; };
+
+  // Recurrent state, host-valid from an earlier pass, rewritten whole at steps 0 and 2 (gap 2).
+  for (int pa : {2, 3}) {  // pull_ahead == gap and > gap both cross the previous run's last step (0)
+    ResourceManifest m;
+    const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.steps.push_back(step("s0", 0, {rw512(o)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {rw512(o)}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = pa;
+    const auto r = plan::walk(m, wp);
+    const std::string tag = "recurrent pull_ahead=" + std::to_string(pa) + " (gap 2): ";
+    check(r.valid && total_pulls(r, o) == 1 && r.pull_before_first.size() == 1,
+          tag + "one prior pull only, no re-pull issued at or before step 0");
+    check(count_in(r.steps[0].write_back, o, -1) == 0 && count_in(r.steps[2].write_back, o, -1) == 1 &&
+              total_releases(r, o) == 1,
+          tag + "no intermediate write-back; the persistent state writes back once after the merged run");
+    check(r.steps[1].live_bytes == 512 && r.peak_bytes == 512 && r.stream_arena_bytes == 512 &&
+              r.h2d_total == 512 && r.d2h_total == 512,
+          tag + "held across the gap with a single 512 B binding in peak and arena");
+  }
+  {  // pull_ahead 1 < gap 2: the re-pull at step 1 is after the write-back at step 0, so runs stay separate
+    ResourceManifest m;
+    const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.steps.push_back(step("s0", 0, {rw512(o)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {rw512(o)}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 1;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && total_pulls(r, o) == 2 && count_in(r.steps[1].pull_for_next, o, -1) == 1 &&
+              count_in(r.steps[0].write_back, o, -1) == 1 && r.h2d_total == 1024,
+          "recurrent pull_ahead=1: legal re-pull at step 1, write-back at step 0, two pulls priced");
+  }
+  // Pageable recurrent state, pull_ahead 1: the re-pull at step 1 is legal, but staging it stage_ahead steps
+  // earlier would snapshot pageable host bytes before the step-0 write-back lands.  The stage clamps to
+  // step 1 (the step after the write-back, coinciding with the pull), for explicit stage_ahead=2 and for the
+  // default stage_ahead=0 (= pull_ahead) alike; only the first pull stages before the pass.
+  for (int sa : {0, 2}) {
+    ResourceManifest m;
+    const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.steps.push_back(step("s0", 0, {rw512(o)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {rw512(o)}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 1;
+    wp.stage_ahead = sa;
+    wp.host_pageable.assign(m.objects.size(), 0);
+    wp.host_pageable[size_t(o)] = 1;
+    const auto r = plan::walk(m, wp);
+    const std::string tag = "pageable stage_ahead=" + std::to_string(sa) + ": ";
+    check(r.valid && total_pulls(r, o) == 2 && count_in(r.steps[1].pull_for_next, o, -1) == 1,
+          tag + "the re-pull still issues at step 1");
+    check(count_in(r.stage_before_first, o, -1) == 1 && count_in(r.steps[0].stage, o, -1) == 0 &&
+              count_in(r.steps[1].stage, o, -1) == 1,
+          tag + "re-pull stages at step 1 (after the step-0 write-back), never before it");
+    check(r.stage_ring_bytes == 1024, tag + "the clamped stage is priced in the staging ring");
+  }
+  {  // row_result written at step 0, read at step 2: pull_ahead 2 would pull at step 0, before the write-back
+    ResourceManifest m;
+    const int o = add(m, "rows", ObjectKind::row_result, OwnerKind::visit, 0, 256);
+    m.steps.push_back(step("s0", 0, {{o, 0, 256, Access::write}}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::read}}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 2;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && total_pulls(r, o) == 0 && total_wb(r, o) == 0 && total_allocs(r, o) == 1 &&
+              count_in(r.steps[2].release, o, -1) == 1 && r.steps[1].live_bytes == 256 && r.peak_bytes == 256,
+          "rows pull_ahead=2: written rows stay on the device to their reader, no pull or write-back");
+  }
+  {  // read-only weights looped at steps 0 and 2: no write-back is involved, but a re-pull at step 0 would
+     // still bind a second span while the first is bound, so pull_ahead >= gap merges the loop iterations
+    for (int pa : {2, 3}) {
+      ResourceManifest m;
+      const int o = add(m, "loopw", ObjectKind::dense_weights, OwnerKind::layer, 0, 512);
+      m.steps.push_back(step("s0", 0, {{o, 0, 512, Access::read}}));
+      m.steps.push_back(step("gap", 0, {}));
+      m.steps.push_back(step("s2", 0, {{o, 0, 512, Access::read}}));
+      m.steps.push_back(step("end", 0, {}));
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = pa;
+      const auto r = plan::walk(m, wp);
+      check(r.valid && total_pulls(r, o) == 1 && r.h2d_total == 512 && r.steps[1].live_bytes == 512 &&
+                count_in(r.steps[2].release, o, -1) == 1,
+          "looped weights pull_ahead=" + std::to_string(pa) + ": pulled once, held across the gap");
+    }
+  }
+  {  // Write-then-read: the later run first writes only the tail [256,512) at step 2 and reads the whole
+     // [0,512) at step 3, so it pulls even though its first use reads nothing.  Checking only the first use
+     // would miss it; pull_ahead 2 merges the whole run, pull_ahead 1 keeps the legal scheduled re-pull.
+    const auto build = [](int pa) {
+      ResourceManifest m;
+      const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+      m.steps.push_back(step("s0", 0, {{o, 0, 512, Access::read_write, 512, 0, 0, 0}}));
+      m.steps.push_back(step("gap", 0, {}));
+      m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::write, 256, 0, 256, 256}}));
+      m.steps.push_back(step("s3", 0, {{o, 0, 512, Access::read}}));
+      m.steps.push_back(step("end", 0, {}));
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = pa;
+      return std::pair<ResourceManifest, int>{std::move(m), o};
+    };
+    {
+      auto [m, o] = build(2);
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = 2;
+      const auto r = plan::walk(m, wp);
+      check(r.valid && total_pulls(r, o) == 0 && count_in(r.steps[0].write_back, o, -1) == 0 &&
+                count_in(r.steps[3].write_back, o, -1) == 1 && count_in(r.steps[3].release, o, -1) == 1 &&
+                r.steps[1].live_bytes == 512,
+          "write-then-read pull_ahead=2: tail write and whole read share the held device copy");
+    }
+    {
+      auto [m, o] = build(1);
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = 1;
+      const auto r = plan::walk(m, wp);
+      check(r.valid && total_pulls(r, o) == 1 && count_in(r.steps[1].pull_for_next, o, -1) == 1 &&
+                count_in(r.steps[0].write_back, o, -1) == 1,
+          "write-then-read pull_ahead=1: the scheduled re-pull at step 1 stays");
+    }
+  }
+  {  // Three recurrent runs at steps 0, 2, 4 with pull_ahead 3: both re-pulls cross, so all merge into one
+    ResourceManifest m;
+    const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    m.steps.push_back(step("s0", 0, {rw512(o)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {rw512(o)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s4", 0, {rw512(o)}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 3;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && total_pulls(r, o) == 1 && total_wb(r, o) == 1 &&
+              count_in(r.steps[4].write_back, o, -1) == 1 && total_releases(r, o) == 1 &&
+              r.steps[1].live_bytes == 512 && r.steps[3].live_bytes == 512 && r.peak_bytes == 512,
+          "three runs pull_ahead=3: one pull, one write-back, one release, held across both gaps");
+  }
+  {  // Multi-plane KV: data plane [0,256) and scale plane [512,768) in the same steps.  pull_ahead 2 merges
+     // both planes together (no plane pull crosses); pull_ahead 1 re-pulls both planes at step 1.
+    const auto build = [](int pa) {
+      ResourceManifest m;
+      const int o = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 768, 1, true);
+      const std::vector<StepUse> rw = {{o, 0, 256, Access::read_write, 256, 0, 0, 0},
+                                       {o, 0, 256, Access::read_write, 256, 0, 512, 512}};
+      m.steps.push_back(step("s0", 0, rw));
+      m.steps.push_back(step("gap", 0, {}));
+      m.steps.push_back(step("s2", 0, rw));
+      m.steps.push_back(step("end", 0, {}));
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = pa;
+      const auto r = plan::walk(m, wp);
+      return std::pair<plan::WalkResult, int>{r, o};
+    };
+    {
+      auto [r, o] = build(2);
+      check(r.valid && total_pulls(r, o) == 0 && count_in(r.steps[0].write_back, o, -1) == 0 &&
+                count_in(r.steps[2].write_back, o, -1) == 2 && r.steps[1].live_bytes == 768 &&
+                count_in(r.steps[2].release, o, -1) == 1,
+          "multi-plane pull_ahead=2: both planes held together, sparse write-backs only at the merged end");
+    }
+    {
+      auto [r, o] = build(1);
+      check(r.valid && total_pulls(r, o) == 2 && count_in(r.steps[1].pull_for_next, o, -1) == 2 &&
+                count_in(r.steps[0].write_back, o, -1) == 2,
+          "multi-plane pull_ahead=1: both planes legally re-pulled at step 1");
+    }
+  }
+  {  // Slices are independent pieces: slice 0 merges across its gap at pull_ahead 2 while slice 1's single
+     // pull and release keep their schedule; an unrelated object's pull is likewise untouched by the merge.
+    ResourceManifest m;
+    const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 1024, 2, true);
+    m.objects[size_t(o)].prior_host_valid_bytes = 512;
+    const int w = add(m, "other", ObjectKind::dense_weights, OwnerKind::layer, 7, 256);
+    m.steps.push_back(step("s0", 0, {{o, 0, 512, Access::read_write, 512, 0, 0, 0}}));
+    m.steps.push_back(step("s1", 0, {{o, 1, 512, Access::read, 0, 0, 512, 0}}));
+    m.steps.push_back(step("s2", 0, {{o, 0, 512, Access::read_write, 512, 0, 0, 0}, {w, 0, 256, Access::read}}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 2;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && total_pulls(r, o, 0) == 1 && total_wb(r, o, 0) == 1 &&
+              count_in(r.steps[2].write_back, o, 0) == 1 && count_in(r.steps[0].write_back, o, 0) == 0,
+          "slice 0: merged across the gap, single write-back at its last use");
+    check(total_pulls(r, o, 1) == 1 && count_in(r.pull_before_first, o, 1) == 1 &&
+              count_in(r.steps[1].release, o, 1) == 1,
+          "slice 1: its only pull still lands before step 0 and releases at step 1");
+    check(count_in(r.steps[0].pull_for_next, w, -1) == 1,
+          "unrelated weight: its step-2 pull still issues at step 0 under pull_ahead=2");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -345,6 +686,8 @@ int main() {
   read_after_write_kv_existing_context();
   read_after_write_shortconv_state();
   invalid_manifests_are_refused();
+  arena_failures_refuse_the_walk();
+  reload_pull_never_crosses_previous_run();
   {
     ResourceManifest m = three_layers();
     plan::WalkOptions o;

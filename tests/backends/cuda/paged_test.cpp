@@ -6,6 +6,7 @@
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/paged_group_offsets.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
@@ -2467,6 +2468,252 @@ void test_real_model_weight_tier_enforcement_and_retier() {
   }
 }
 
+// A layer that stores its gate and up apart (Qwen4-35B-A3B's: IQ4_XS gate and up, Q4_K down) migrates into
+// expert_group objects of two experts each: every group's object holds gate's, up's and down's planes at the offsets
+// paged_group_offsets gives (16-byte aligned planes, 256-byte objects), each the experts' bytes the mapped pages held
+// (the up never read as gate|up's second half), and every binding (publish, re-tier) moves the up with its object.
+void test_real_model_separate_gate_up_expert_groups() {
+  constexpr int H = 2048, I = 512, E = 4, V = 16, G = 2;
+  const size_t gate_bytes = size_t(E) * I * (H / 256) * 136;  // IQ4_XS [E, I, H]
+  const size_t down_bytes = size_t(E) * H * (I / 256) * 144;  // Q4_K [E, H, I]
+  // Finite binary16 scales whatever the bytes: every byte below 0x40 (no exponent of all ones)
+  auto pattern = [](size_t n, int seed) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = uint8_t(1 + (size_t(seed) * 31 + i * 7 + i / 977) % 63);
+    return v;
+  };
+  std::vector<uint8_t> gate_data = pattern(gate_bytes, 1), up_data = pattern(gate_bytes, 2),
+                       dn_data = pattern(down_bytes, 3);
+  std::vector<uint16_t> router_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate", FLYX_DT_GGML_IQ4_XS, 3, {E, I, H}, gate_data.data(), gate_data.size()},
+      {"down", FLYX_DT_GGML_Q4_K, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, router_data.data(), router_data.size() * 2},
+      {"up", FLYX_DT_GGML_IQ4_XS, 3, {E, I, H}, up_data.data(), up_data.size()},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}, {&views[5]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 1;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = -1;
+  blocks[1].moe.separate_gate_up = 1;
+  blocks[1].moe.gate = 2;
+  blocks[1].moe.up = 5;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.act = FLYX_MOE_SWIGLU;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  const flyx_layer_residency init_layout[3] = {{1, 0}, {1, E}, {1, 0}};
+  flyx_open_options opts{};
+  opts.options = "head_cert=0";
+  flyx_open_layout_options lopts{};
+  lopts.open = opts;
+  lopts.layer_residency = init_layout;
+  lopts.n_layer_residency = 3;
+  flyx_bmodel* m = nullptr;
+  const int open_rc = api->open_layout ? api->open_layout(&d, &lopts, &m) : -1;
+  if (open_rc != 0 || !m) {
+    std::fprintf(stderr, "open_layout failed rc=%d err=%s\n", open_rc, api->last_error ? api->last_error() : "(null)");
+  }
+  EXPECT(open_rc == 0 && m != nullptr);
+  if (open_rc != 0 || !m) return;
+  struct CloseGuard {
+    const flyx_backend_api* api;
+    flyx_bmodel* m;
+    ~CloseGuard() {
+      if (m) api->close(m);
+    }
+  } guard{api, m};
+
+  const auto& moe = std::get<MoeBlock>(m->blocks[1]);
+  EXPECT(moe.separate_gate_up && moe.mapped != nullptr && moe.mapped->separate && m->offload &&
+         m->offload->maps_experts());
+  if (!moe.mapped || !moe.mapped->separate) return;
+  auto& space = m->offload->mapped_experts();
+  using Layout = ExpertAddressSpace::PagedGroupLayout;
+  const Layout lo = space.describe_paged_group(*moe.mapped, G);
+
+  // The group's planes: gate's, up's, down's in that order, each 16-byte aligned, disjoint, inside a 256-byte object,
+  // at paged_group_offsets' offsets of the mapped strides (a gate|up layout of the same strides moves nothing).
+  EXPECT(lo.separate && !lo.has_rs && lo.gu_template.N == I && lo.up_template.N == I && lo.dn_template.N == H);
+  EXPECT(lo.gu_template.n_experts == G && lo.up_template.n_experts == G && lo.dn_template.n_experts == G);
+  EXPECT(lo.gu_data_stride == size_t(I) * (H / 256) * 128 && lo.gu_scales_stride == size_t(I) * (H / 256) * 8);
+  EXPECT(lo.up_data_stride == lo.gu_data_stride && lo.up_scales_stride == lo.gu_scales_stride);
+  EXPECT(lo.gu_data_stride + lo.gu_scales_stride + lo.up_data_stride + lo.up_scales_stride + lo.dn_data_stride +
+             lo.dn_scales_stride == moe.mapped->gate.payload / E + moe.mapped->gate.scales / E +
+                                        moe.mapped->up.payload / E + moe.mapped->up.scales / E +
+                                        moe.mapped->down.payload / E + moe.mapped->down.scales / E);
+  const PagedProjectionBytes gu_b{lo.gu_data_stride, lo.gu_scales_stride, false};
+  const PagedProjectionBytes up_b{lo.up_data_stride, lo.up_scales_stride, false};
+  const PagedProjectionBytes dn_b{lo.dn_data_stride, lo.dn_scales_stride, false};
+  const PagedGroupOffsets want = paged_group_offsets(G, gu_b, &up_b, dn_b);
+  EXPECT(lo.gu_data_off == want.gu_data && lo.gu_scales_off == want.gu_scales && lo.up_data_off == want.up_data &&
+         lo.up_scales_off == want.up_scales && lo.dn_data_off == want.dn_data &&
+         lo.dn_scales_off == want.dn_scales && lo.group_bytes == want.bytes);
+  const PagedGroupOffsets packed = paged_group_offsets(G, gu_b, nullptr, dn_b);
+  EXPECT(packed.gu_scales == lo.gu_scales_off && packed.up_data == 0 && packed.dn_data < lo.dn_data_off);
+  struct PlaneRange {
+    size_t off, stride;
+  };
+  const PlaneRange ranges[] = {{lo.gu_data_off, lo.gu_data_stride}, {lo.gu_scales_off, lo.gu_scales_stride},
+                               {lo.up_data_off, lo.up_data_stride}, {lo.up_scales_off, lo.up_scales_stride},
+                               {lo.dn_data_off, lo.dn_data_stride}, {lo.dn_scales_off, lo.dn_scales_stride}};
+  for (size_t i = 0; i < 6; ++i) {
+    EXPECT(ranges[i].off % 16 == 0 && ranges[i].stride > 0);
+    if (i) EXPECT(ranges[i].off >= ranges[i - 1].off + G * ranges[i - 1].stride);
+  }
+  EXPECT(lo.group_bytes % 256 == 0 && lo.group_bytes >= ranges[5].off + G * ranges[5].stride);
+  // Qwen4-35B-A3B's experts (H 2048, I 512; IQ4_XS gate and up, Q4_K down): 1,720,320 bytes an expert, no padding
+  EXPECT(lo.group_bytes == size_t(G) * 1720320);
+
+  // The mapped planes' bytes before migration (every expert resident, slots in logical order)
+  auto read_plane = [](const void* src, size_t bytes) {
+    std::vector<uint8_t> out(bytes);
+    CK(cudaMemcpy(out.data(), src, bytes, cudaMemcpyDefault));
+    return out;
+  };
+  const auto& pair = *moe.mapped;
+  const std::vector<uint8_t> want_planes[6] = {
+      read_plane(pair.gate.mat.blk.data, pair.gate.payload), read_plane(pair.gate.mat.blk.scales, pair.gate.scales),
+      read_plane(pair.up.mat.blk.data, pair.up.payload),     read_plane(pair.up.mat.blk.scales, pair.up.scales),
+      read_plane(pair.down.mat.blk.data, pair.down.payload), read_plane(pair.down.mat.blk.scales, pair.down.scales)};
+  EXPECT(want_planes[0] != want_planes[2]);  // gate and up hold different bytes: a swap would show
+
+  using namespace flyx::interfaces;
+  ResourceManifest man;
+  const uint64_t tok_bytes = std::max<uint64_t>(256ull << 10, tok_data.size() * 2);
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes, int part = 0,
+                 int first = 0, int count = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {owner, index};
+    o.bytes = bytes;
+    o.part = part;
+    o.expert_first = uint32_t(first);
+    o.expert_count = uint32_t(count);
+    return man.add_object(o);
+  };
+  const int emb_oid = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+  const int head_oid = add("head", ObjectKind::head_weights, OwnerKind::model, 1, tok_bytes);
+  const int dense_oid = add("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0,
+                            std::max<uint64_t>(256ull << 10, router_data.size() * 2 + norm_data.size() * 4));
+  const int exp_oid[2] = {add("L0.exp0", ObjectKind::expert_group, OwnerKind::layer, 0, lo.group_bytes, 0, 0, G),
+                          add("L0.exp1", ObjectKind::expert_group, OwnerKind::layer, 0, lo.group_bytes, 1, G, G)};
+  ResourceStep s0, s1, s2;
+  s0.kind = StepKind::embed;
+  s0.name = "embed";
+  s0.uses.push_back({emb_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+  s1.kind = StepKind::layer;
+  s1.name = "L0";
+  s1.visit = 0;
+  s1.physical_layer = 0;
+  s1.uses.push_back({dense_oid, 0, man.objects[size_t(dense_oid)].bytes, Access::read, 0, 0, 0, 0});
+  for (int oid : exp_oid) s1.uses.push_back({oid, 0, lo.group_bytes, Access::read, 0, 0, 0, 0});
+  s2.kind = StepKind::head;
+  s2.name = "head";
+  s2.uses.push_back({head_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+  man.steps = {s0, s1, s2};
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+  wp.host_pageable.assign(man.objects.size(), 1);
+  wp.host_pageable[size_t(emb_oid)] = 0;
+  const auto wr = flyx::plan::walk(man, wp);
+  EXPECT(wr.valid);
+  const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+  EXPECT(arena.valid);
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = 4;
+  req.pass_rows = 4;
+  auto flat = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  flat.mutable_c_plan()->phase = 2u;
+  const int rc = api->set_resource_plan(m, flat.c_plan());
+  if (rc != 0) std::fprintf(stderr, "separate flat failed rc=%d err=%s\n", rc, api->last_error ? api->last_error() : "");
+  EXPECT(rc == 0);
+  uint64_t legacy_after = 1;
+  EXPECT(api->legacy_migratable_host_bytes(m, &legacy_after) == 0 && legacy_after == 0);
+
+  // Migrated: the separate layer runs from its groups (no MappedExpertPair), each group's planes bound at its object's
+  // offsets, the whole-layer up of every expert from group 0's.
+  EXPECT(moe.mapped == nullptr && moe.paged_groups.size() == 2 && moe.paged_group_experts == G);
+  EXPECT(moe.paged_up_data_off == lo.up_data_off && moe.paged_up_scales_off == lo.up_scales_off &&
+         moe.paged_up_data_stride == lo.up_data_stride && moe.paged_gu_data_off == lo.gu_data_off &&
+         moe.paged_dn_data_off == lo.dn_data_off && !moe.paged_hybrid_ready && !moe.paged_gather_r1);
+  if (moe.paged_groups.size() != 2) return;
+  EXPECT(moe.up.n_experts == E && moe.up.blk.data == moe.paged_groups[0].up.blk.data);
+  int tids[2] = {};
+  for (int gi = 0; gi < 2; ++gi) {
+    const auto& pg = moe.paged_groups[size_t(gi)];
+    const uint8_t* base = pg.gate_up.blk.data - lo.gu_data_off;
+    EXPECT(pg.first_expert == gi * G && pg.count == G && pg.up.n_experts == G && pg.up.N == I);
+    EXPECT(pg.up.blk.data == base + lo.up_data_off);
+    EXPECT(reinterpret_cast<const uint8_t*>(pg.up.blk.scales) == base + lo.up_scales_off);
+    EXPECT(reinterpret_cast<const uint8_t*>(pg.gate_up.blk.scales) == base + lo.gu_scales_off);
+    EXPECT(pg.down.blk.data == base + lo.dn_data_off);
+    EXPECT(reinterpret_cast<const uint8_t*>(pg.down.blk.scales) == base + lo.dn_scales_off);
+    // The object's bytes: each plane the mapped plane's experts [first, first + G), the up's from the up's pages
+    tids[gi] = m->paged->find_object_by_key(man.objects[size_t(exp_oid[gi])].key);
+    EXPECT(tids[gi] >= 0);
+    if (tids[gi] < 0) continue;
+    const uint8_t* host = m->paged->objects().get(tids[gi]).host_ptr();
+    EXPECT(host != nullptr);
+    if (!host) continue;
+    for (size_t i = 0; i < 6; ++i) {
+      const size_t bytes = size_t(G) * ranges[i].stride;
+      EXPECT(std::memcmp(host + ranges[i].off, want_planes[i].data() + size_t(gi) * bytes, bytes) == 0);
+    }
+  }
+
+  // Re-tier group 1 down to host_read: its object moves pageable -> pinned, and its up follows it there.
+  ManifestRequest dreq{};
+  dreq.phase = ManifestPhase::decode;
+  dreq.rows = 1;
+  dreq.pass_rows = 1;
+  dreq.round_rows = 1;
+  flyx::plan::WalkPlan wp_sd = flyx::plan::floor_plan(man);
+  wp_sd.keep.assign(man.objects.size(), flyx::plan::Keep::resident);
+  wp_sd.keep[size_t(exp_oid[1])] = flyx::plan::Keep::host_read;
+  const auto wr_sd = flyx::plan::walk(man, wp_sd);
+  const auto arena_sd = flyx::plan::plan_stream_arena(man, wp_sd, wr_sd);
+  const auto flat_sd = flyx::plan::flatten_resource_plan(man, wr_sd, dreq, 0, nullptr, &wp_sd, &arena_sd);
+  EXPECT(api->set_resource_plan(m, flat_sd.c_plan()) == 0);
+  if (tids[1] < 0) return;
+  const auto& pg1 = std::get<MoeBlock>(m->blocks[1]).paged_groups[1];
+  const uint8_t* new_host = m->paged->objects().get(tids[1]).host_ptr();
+  EXPECT(pg1.host_read && new_host != nullptr);
+  EXPECT(pg1.gate_up.blk.data == new_host + lo.gu_data_off && pg1.up.blk.data == new_host + lo.up_data_off &&
+         pg1.down.blk.data == new_host + lo.dn_data_off);
+  if (new_host)
+    EXPECT(std::memcmp(new_host + lo.up_data_off, want_planes[2].data() + size_t(G) * lo.up_data_stride,
+                       size_t(G) * lo.up_data_stride) == 0);
+}
+
 // Multi-piece pageable staging ring: when one step stages many pageable pieces (e.g. dense + 16 expert
 // groups) with stage_ahead=2 and pull_ahead=1, every staged piece must survive in the circular pinned
 // staging buffer until its pull consumes it (never overwritten by sibling pieces in the same step),
@@ -3227,6 +3474,10 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   // Build synthetic MoeBlocks on bm.blocks and install PagedWeightsState via production bind_weights machinery.
   bm.blocks.emplace_back(MoeBlock{});  // block 0 -> phys 0
   bm.blocks.emplace_back(MoeBlock{});  // block 1 -> phys 1
+  // Block 0 stores its up apart (an up plane in each group's object), block 1 a gate|up matrix: every rebind moves the
+  // up with its group's object, and a gate|up layer binds none.
+  std::get<MoeBlock>(bm.blocks[0]).separate_gate_up = true;
+  const size_t up_off = w_bytes / 4;
   uint8_t *p_emb = nullptr, *p_d0 = nullptr, *p_d1 = nullptr, *p_head = nullptr;
   const size_t kFixOff = 256;
   install_paged_weight_bindings_for_test(
@@ -3238,7 +3489,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
           {tid_of(head), int(ObjectClass::head_weights), -1, w_bytes, &p_head, kFixOff, true},
       },
       {
-          {0, 0, {tid_of(eg0_0), tid_of(eg0_1)}, {0, 8}, {8, 8}, {w_bytes, w_bytes}, true},
+          {0, 0, {tid_of(eg0_0), tid_of(eg0_1)}, {0, 8}, {8, 8}, {w_bytes, w_bytes}, true, /*separate_up=*/true},
           {1, 1, {tid_of(eg1_0), tid_of(eg1_1)}, {0, 8}, {8, 8}, {w_bytes, w_bytes}, true},
       });
 
@@ -3330,6 +3581,12 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     EXPECT(moe0.paged_groups[1].gate_up.q == got_b0[1]);
     EXPECT(read_u32(got_b0[0]) == 0xC0200000u);
     EXPECT(read_u32(got_b0[1]) == 0xC0300000u);
+    // The separately stored up: its own plane in each group's object, moved with the streamed group
+    EXPECT(moe0.paged_groups[0].up.q == got_b0[0] + up_off);
+    EXPECT(moe0.paged_groups[1].up.q == got_b0[1] + up_off);
+    EXPECT(moe0.paged_groups[1].down.q == got_b0[1] + w_bytes / 2);
+    EXPECT(moe0.up.q == moe0.paged_groups[0].up.q && moe0.up.n_experts == 16);
+    EXPECT(read_u32(moe0.paged_groups[1].up.q) == 0xC0300000u + uint32_t(up_off / 4));
     eg0_1_ptr_v0 = got_b0[1];
     scope.end_step();
 
@@ -3348,6 +3605,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     read_bases(moe1, got_b1);
     EXPECT(got_b1[0] == rt.objects().current_device_ptr(tid_of(eg1_0)));
     EXPECT(got_b1[1] == rt.objects().current_device_ptr(tid_of(eg1_1)));
+    EXPECT(moe1.paged_groups[0].up.q == nullptr && moe1.paged_groups[1].up.q == nullptr && moe1.up.q == nullptr);
     EXPECT(read_u32(got_b1[0]) == 0xC0500000u);
     EXPECT(read_u32(got_b1[1]) == 0xC0600000u);
     scope.end_step();
@@ -3370,6 +3628,8 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
     EXPECT(p_d0 != d0_ptr_v0 || got_b0_loop[1] != eg0_1_ptr_v0);  // looped visit placed at a different arena offset!
     EXPECT(read_u32(got_b0_loop[0]) == 0xC0200000u);
     EXPECT(read_u32(got_b0_loop[1]) == 0xC0300000u);
+    EXPECT(moe0.paged_groups[1].up.q == got_b0_loop[1] + up_off);
+    EXPECT(read_u32(moe0.paged_groups[1].up.q) == 0xC0300000u + uint32_t(up_off / 4));
     scope.end_step();
 
     // Step 4: HEAD
@@ -3399,6 +3659,7 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   read_bases(std::get<MoeBlock>(bm.blocks[1]), rest_b1);
   EXPECT(rest_b0[0] == base_eg0[0] && rest_b0[1] == base_eg0[1]);
   EXPECT(rest_b1[0] == base_eg1[0] && rest_b1[1] == base_eg1[1]);
+  EXPECT(std::get<MoeBlock>(bm.blocks[0]).paged_groups[1].up.q == base_eg0[1] + up_off);
 
   CK(cudaFreeHost(host_slab));
 }
@@ -4214,8 +4475,15 @@ void test_workspace_in_arena_flag_and_shape_match() {
 }
 
 // Persistent stage ring reuse, warm dev_pool retention across decode->prefill, and tail-of-pass async
-// decode-resident weight preload strictly within idle VRAM headroom (zero extra cuMemCreate).
-void test_persistent_stage_ring_and_tail_decode_preload() {
+// decode-resident weight preload strictly within idle VRAM headroom (zero extra cuMemCreate), started only by the pass
+// the plan returns to decode after (PagedPassScope's return_to_decode, ABI 112).
+enum class TailCase {
+  passes,  // a prompt's passes: the earlier ones start no preload, the last one does
+  stale,   // a preload left by a pass that never reached its decode publish is dropped by the next pass
+  abort,   // a pass that throws mid-step leaves no preload behind, and the next passes run as before
+};
+
+void run_tail_decode_preload(TailCase tail_case) {
   flyx_bmodel bm;
   bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
   PagedRuntime& rt = *bm.paged;
@@ -4319,8 +4587,11 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
 
   CudaStream compute;
   compute.create();
-  {
-    PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true);
+  // One pass of the plan over the 3 layers (each read back as streamed); `return_to_decode`: the plan returns to the
+  // decode layout after it.  The default (no argument) is a probe's or calibration's pass: it never returns.
+  auto run_pass = [&](bool return_to_decode) {
+    PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true,
+                         /*seq=*/nullptr, /*aligned_slices=*/true, return_to_decode);
     EXPECT(scope.plan_active());
     for (int L = 0; L < 3; ++L) {
       scope.begin_step(FLYX_RES_STEP_LAYER, L, 0, 0);
@@ -4328,9 +4599,75 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
       EXPECT(read_device_u32(dummy_ptrs[size_t(L)]) == (uint32_t(0xA0 + L) * 0x01010101u));
       scope.end_step();
     }
+  };
+  // The same-shape publish takes its fast path unless a preload is held (plan_changes_paged_weights): what it says
+  // before any pass, which a pass that does not return to decode must leave as it was.
+  const bool same_shape_changes = plan_changes_paged_weights(&bm, pre_flat.c_plan());
+
+  if (tail_case == TailCase::stale) {
+    // A last pass's preload, and then (its request ended before the decode publish) another prompt's first pass:
+    // the preload is dropped before that pass binds the arena, its copy never committed as valid.
+    run_pass(true);
+    EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()));  // a held preload: no fast path
+    run_pass(false);
+    EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()) == same_shape_changes);
+    drain_paged_weight_streams(&bm);
+    EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+    run_pass(true);
+    drain_paged_weight_streams(&bm);
+    EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
+    EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
+    return;
   }
-  // Stage ring stayed persistent after finish_pass, and high-zone w2 ([4g, 6g)) was preloaded asynchronously into the
-  // shared phase pool with zero VMM and zero extra cuMemCreate.
+  if (tail_case == TailCase::abort) {
+    // A last pass that throws after its first step (a refusal or a cancel inside the pass): the scope's exit cancels
+    // the preload with the pass (the same sync and release as before), and nothing of it is committed.
+    bool threw = false;
+    try {
+      PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true,
+                           /*seq=*/nullptr, /*aligned_slices=*/true, /*return_to_decode=*/true);
+      EXPECT(scope.plan_active());
+      scope.begin_step(FLYX_RES_STEP_LAYER, 0, 0, 0);
+      scope.issue_next_pull();
+      throw std::runtime_error("pass stopped mid-step");
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    EXPECT(threw);
+    EXPECT(!rt.executor().in_pass());
+    EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()) == same_shape_changes);
+    drain_paged_weight_streams(&bm);
+    EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+    run_pass(false);
+    drain_paged_weight_streams(&bm);
+    EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+    run_pass(true);
+    drain_paged_weight_streams(&bm);
+    EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
+    EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
+    return;
+  }
+
+  // 2a. A 3-pass prompt's first two passes (another prefill pass follows each), and a probe's pass (the default):
+  // none starts a preload, so high-zone w2 stays unloaded, and nothing held denies the same-shape fast path.
+  run_pass(false);
+  run_pass(false);
+  {
+    PagedPassScope probe(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true);
+    EXPECT(probe.plan_active());
+    for (int L = 0; L < 3; ++L) {
+      probe.begin_step(FLYX_RES_STEP_LAYER, L, 0, 0);
+      probe.issue_next_pull();
+      probe.end_step();
+    }
+  }
+  EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()) == same_shape_changes);
+  drain_paged_weight_streams(&bm);
+  EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+
+  // 2b. Its last pass: high-zone w2 ([4g, 6g)) is preloaded asynchronously into the shared phase pool with zero VMM
+  // and zero extra cuMemCreate, and the stage ring stayed persistent after finish_pass.
+  run_pass(true);
   EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
   drain_paged_weight_streams(&bm);
@@ -4338,16 +4675,7 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
   EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
 
   // 3. Back-to-back prefill pass without decode publish keeps high-zone w2 valid (zero re-copy, zero VMM).
-  {
-    PagedPassScope scope(&bm, compute, 16, 0, /*layer_major=*/false, /*active=*/true, /*release_on_exit=*/true);
-    EXPECT(scope.plan_active());
-    for (int L = 0; L < 3; ++L) {
-      scope.begin_step(FLYX_RES_STEP_LAYER, L, 0, 0);
-      scope.issue_next_pull();
-      EXPECT(read_device_u32(dummy_ptrs[size_t(L)]) == (uint32_t(0xA0 + L) * 0x01010101u));
-      scope.end_step();
-    }
-  }
+  run_pass(true);
   EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
   drain_paged_weight_streams(&bm);
   EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
@@ -4364,6 +4692,10 @@ void test_persistent_stage_ring_and_tail_decode_preload() {
   EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
   EXPECT(read_device_u32(rt.resident_device_ptr(tids[2])) == 0xA2A2A2A2u);
 }
+
+void test_persistent_stage_ring_and_tail_decode_preload() { run_tail_decode_preload(TailCase::passes); }
+void test_tail_decode_preload_stale_dropped_before_pass() { run_tail_decode_preload(TailCase::stale); }
+void test_tail_decode_preload_aborted_pass() { run_tail_decode_preload(TailCase::abort); }
 
 // ABI 107 (phase 4): decode-layout prewarm & resident-hold seed prewarms dev_pool_ to decode's granule peak and
 // populates last_decode_resident_holds_ WITHOUT mapping any decode objects or disturbing an active plan.
@@ -5971,6 +6303,7 @@ int main() {
       test_pageable_multi_piece_stage_ahead2_and_tier_validation);
   run("test_pageable_guards_and_variable_size_ring", test_pageable_guards_and_variable_size_ring);
   run("test_real_model_weight_tier_enforcement_and_retier", test_real_model_weight_tier_enforcement_and_retier);
+  run("test_real_model_separate_gate_up_expert_groups", test_real_model_separate_gate_up_expert_groups);
   run("test_stream_arena_multipiece_pageable_stage_ring", test_stream_arena_multipiece_pageable_stage_ring);
   run("test_stream_arena_zero_vmm_and_grow_at_publish", test_stream_arena_zero_vmm_and_grow_at_publish);
   run("test_stream_arena_coalesced_expert_copies", test_stream_arena_coalesced_expert_copies);
@@ -5989,6 +6322,8 @@ int main() {
   run("test_decode_sim_skips_phantom_lent_row_granules", test_decode_sim_skips_phantom_lent_row_granules);
   run("test_workspace_in_arena_flag_and_shape_match", test_workspace_in_arena_flag_and_shape_match);
   run("test_persistent_stage_ring_and_tail_decode_preload", test_persistent_stage_ring_and_tail_decode_preload);
+  run("test_tail_decode_preload_stale_dropped_before_pass", test_tail_decode_preload_stale_dropped_before_pass);
+  run("test_tail_decode_preload_aborted_pass", test_tail_decode_preload_aborted_pass);
   run("test_phase4_decode_seed_prewarms_without_mapping", test_phase4_decode_seed_prewarms_without_mapping);
   run("test_shared_phase_pool_zero_vmm_and_high_zone_preserve",
       test_shared_phase_pool_zero_vmm_and_high_zone_preserve);

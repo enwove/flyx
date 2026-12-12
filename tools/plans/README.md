@@ -56,6 +56,20 @@ Fields:
   `layers` matches objects owned by that physical layer, `visits` objects owned by that logical visit,
   `parts` the `part` siblings of a kind. Later rules win, per field they set: a later rule that sets only
   `keep` leaves an earlier rule's `hold_between_uses` standing.
+- `ownership` (optional rule field): `single_copy` or `keep_host_for_streaming` (`WalkPlan::ownership`). A
+  single copy lives in one tier for the pass: resident on the device with no host copy, or read in place
+  (`host_read`) from pinned memory. A keep-host object keeps its host copy beside a device copy. When no rule
+  in a file sets `ownership`, the walk plan carries no ownership at all, which is the behavior every file had
+  before the field existed. `single_copy` is refused on a rule keeping `streamed` or `lent`, and beside
+  `host` on a `resident` rule (a single-copy resident keeps no host copy during the pass). A later rule that
+  changes the keep of a single-copy object to `streamed` or `lent` must also set `keep_host_for_streaming`;
+  otherwise the build refuses the object by name.
+
+What a file states and what it does not: `host` is the plan's own host tier, the open tier the walk uses unless
+the session has already fixed one. Facts about the session are never written into a file, and a file that
+contains them is not changed by them: whether another phase moves a resident object off the device (the runtime
+restores that before it walks: it decides whether a keep-host resident is charged a host copy), host copies
+backed by the model file, tiers fixed when the model loaded, and keys the session pins.
 
 Kinds are the manifest kinds' own names (`core/interfaces/resource_manifest.h`): `dense_weights`,
 `expert_group`, `embed_weights`, `head_weights`, `drafter_weights`, `kv_exact`, `kv_draft`,
@@ -93,6 +107,23 @@ the run started (ranges an earlier run pulled or wrote back, plus `[read_begin, 
 allocates the rest at its first step with no H2D, because those bytes are produced on the device during
 the run. Growing KV and ShortConv state therefore never ask the host for rows that do not exist there yet
 (F-01 residue).
+
+## Plans a solve writes
+
+`solve_prefill_residency` (with `emit_hand_plan_json`) writes its winner as a plan file and reads it back before
+it returns it. The file has to hold every decision the solve made: keep for each object; ownership; hold for
+streamed objects; host tier for every object except a single-copy resident; and `pull_ahead` and `stage_ahead`
+exactly. The rules are written per kind, from a base rule, then visit, layer and part rules, and only fields
+that change something are written. If the file built on the solved manifest does not reproduce those decisions,
+the solve fails and returns no file. The same happens for decisions no file can state, with an error that names
+the objects:
+- two objects with no layer or visit owner, the same part and different placements;
+- a single copy that is streamed;
+- explicit `WalkPlan::host_tier` values;
+- a compute target other than the one its keep implies;
+- `host_read` from pageable memory.
+
+This check runs once, for the winning plan only; candidate searches never write a file.
 
 ## The two plans here
 
@@ -148,6 +179,11 @@ not exist yet.)
 
 `tests/core/plan/hand_plan_test.cpp` (ctest `hand_plan`): parsing, rules and precedence, errors for unknown
 kinds, layers, visits, parts and bad JSON, shape mismatch, pull_ahead 1 against 2 priced by hand, fit
-refusals, and both files above on Inkling-2's manifest at 32768 rows. With `FLYX_HAND_PLAN_MODEL` naming a
+refusals, and both files above on Inkling-2's manifest at 32768 rows. It also covers `ownership` parsing and
+its refusals, and solve round trips: K/V and recurrent state kept resident with visit and part interleaved; a
+mix of single-copy and keep-host residents with the runtime's `moves_off`; and K/V streamed from pageable RAM.
+Each round trip checks that the read-back plan walks to the same held VRAM, pinned peak and private RAM, and
+flattens to the same keep, host tier and `release_source_on_move`. Solves whose plan no file can state are
+refused. With `FLYX_HAND_PLAN_MODEL` naming a
 real Inkling-2 model file, the ring-2 walk also runs on that model's own manifest and prints its peak
 breakdown.

@@ -217,6 +217,13 @@ public:
     bool biased = false;
     bool gather_r1 = false;
     bool gather_multi = false;
+    // separate: gate (gu_*) and up (up_*) are stored apart (MappedExpertPair::separate), each with planes of its own
+    // in the group (paged_group_offsets: gate's, then up's, then down's), up never read as the second half of a
+    // gate|up matrix.  A gate|up layer's offsets are those of a layout without up's planes.
+    bool separate = false;
+    ExpertMat up_template;
+    size_t up_data_stride = 0, up_scales_stride = 0;
+    size_t up_data_off = 0, up_scales_off = 0, up_rs_off = 0;
   };
   PagedGroupLayout describe_paged_group(const MappedExpertPair& pair, int group_experts) const;
   // Copy logical experts [first_expert, first_expert + count) into `dst` (un-permuting physical slots to logical IDs).
@@ -276,6 +283,8 @@ private:
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
+  // The layer's separately stored up weight (ups_), or -1.
+  int up_weight(std::pair<int, int> layer) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   std::map<int, int> move_steps_;
   CudaStream move_stream_;

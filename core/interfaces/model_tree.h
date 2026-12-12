@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -109,8 +110,28 @@ class HiddenVector {
   }
 };
 
+#ifdef FLYX_KV_HOME_PAGED
+static_assert(int(KvHome::paged) == FLYX_KV_HOME_PAGED && int(KvHome::arena) == FLYX_KV_HOME_ARENA &&
+                  int(KvHome::hosted_qsa) == FLYX_KV_HOME_HOSTED_QSA && int(KvHome::tiered) == FLYX_KV_HOME_TIERED,
+              "KvHome's values are FLYX_KV_HOME_*'s (0, unknown, is never written there)");
+#endif
+
+// The bound session's K/V geometry when the request carries one with a kv_cap; null: the static sizing (an unbound
+// tree or a synthetic request).  A geometry without a kv_cap is never used to size: generators refuse it first
+// (kv_geometry_refusal).
+inline const SessionKvGeometry* bound_kv_geometry(const ManifestRequest& req) {
+  return req.kv_geometry && req.kv_geometry->kv_cap > 0 ? req.kv_geometry.get() : nullptr;
+}
+
 // Per-visit K/V cache (exact K/V, linear for global layers or ring-buffered for sliding-window layers, with optional
 // sink prefix and ring_pad matching KvRef::slot_of in backends/cuda/kernels/kernels.cuh:955-959).
+//
+// Sizes.  Bound (the request carries a SessionKvGeometry with a kv_cap): a linear cache and the packed 2-bit draft hold
+// kv_cap positions, and a window cache's ring is the backend's swa_ring_slots, window_ring_slots(window, sink,
+// rows_cap, wide_rows, kv_cap), linear (kv_cap slots) where that ring would not be fewer slots: one size, one plane
+// split and one draft layout for every manifest of the session, whatever its phase, pass rows or round width.
+// Unbound: the request's context plus a round's headroom, and a ring from ring_session_rows_cap and the request's
+// round (the static sizing; it moves with round_rows).
 class KvCache {
  public:
   int n_kv = 0;
@@ -118,6 +139,8 @@ class KvCache {
   int window = 0;   // 0: global full-context attention; > 0: sliding window
   int sink = 0;     // leading positions pinned before the ring wrap (KvRef::sink)
   int ring_pad = 0; // optional VMM granule gap between sink and ring start (KvRef::ring_pad)
+  // The rows_cap the unbound sizing assumes for a ring (the backend session's default before plan lowering).  A bound
+  // request ignores it: the session's own rows_cap and wide_rows size the ring.
   int64_t ring_session_rows_cap = op_sizing::kDefaultRingSessionRowsCap;
   // True when this attention block honors ManifestRequest::kv_fp8 (e.g., all FLYX_BLOCK_REL_ATTN visits,
   // both global and sliding-window: backends/cuda/loader/bind.cpp:132,3727,3743). Set false for caches whose
@@ -140,8 +163,15 @@ class KvCache {
     return op_sizing::kv_draft_layout(total_slots(req), n_kv, head_dim, indexer_bits);
   }
 
-  int64_t context_cap(const ManifestRequest& req) const {
+  // The unbound sizing's positions: the request's context and a round's headroom.
+  static int64_t request_context_cap(const ManifestRequest& req) {
     return std::max<int64_t>(req.context, 1) + std::max(2 * FLYX_MAX_ROWS, req.round_rows);
+  }
+
+  // Positions of a linear cache and of the 2-bit draft: the bound session's kv_cap; unbound, request_context_cap.
+  int64_t context_cap(const ManifestRequest& req) const {
+    if (const SessionKvGeometry* g = bound_kv_geometry(req)) return g->kv_cap;
+    return request_context_cap(req);
   }
 
   bool uses_fp8(const ManifestRequest& req) const { return !is_draft_2bit && allow_fp8 && req.kv_fp8; }
@@ -153,6 +183,8 @@ class KvCache {
 
   int64_t ring_slots(const ManifestRequest& req) const {
     if (is_global() || is_draft_2bit) return 0;
+    if (const SessionKvGeometry* g = bound_kv_geometry(req))
+      return op_sizing::window_ring_slots(window, sink, g->rows_cap, g->wide_rows, g->kv_cap);
     const int64_t cap = context_cap(req);
     const int64_t wide = std::max<int64_t>(req.round_rows, FLYX_MAX_ROWS);
     return op_sizing::window_ring_slots(window, sink, ring_session_rows_cap, wide, cap);
@@ -315,6 +347,38 @@ class KvCache {
     return sum;
   }
 };
+
+// Why a request's bound K/V geometry cannot size its caches: "" when it can, and when the request carries none (an
+// unbound tree keeps the static sizing).  `target_caches`: the target K/V caches the manifest declares objects for;
+// cache_home may name more (a model may keep some of its session's caches out of its manifest), never fewer, and
+// names none unknown.  The geometry holds at least the positions the request's own sizing asks (its context, a
+// round's headroom and a prefill's last row), and no round wider than its wide_rows.
+inline std::string kv_geometry_refusal(const ManifestRequest& req, size_t target_caches) {
+  if (!req.kv_geometry) return "";
+  const SessionKvGeometry& g = *req.kv_geometry;
+  const std::string at = "bound K/V geometry: ";
+  if (g.kv_cap <= 0) return at + "no kv_cap (the positions the session's caches hold)";
+  if (g.rows_cap <= 0) return at + "no rows_cap (the rows a prefill pass writes at once)";
+  if (g.wide_rows <= 0) return at + "no wide_rows (the rows of the session's widest round)";
+  if (req.phase == ManifestPhase::decode && req.round_rows > g.wide_rows) {
+    return at + "a round of " + std::to_string(req.round_rows) + " rows is wider than its wide_rows " +
+           std::to_string(g.wide_rows);
+  }
+  int64_t need = KvCache::request_context_cap(req);
+  if (req.phase == ManifestPhase::prefill) need = std::max<int64_t>(need, req.pos_begin + int64_t(req.rows));
+  if (g.kv_cap < need) {
+    return at + "kv_cap " + std::to_string(g.kv_cap) + " holds fewer positions than the request needs (" +
+           std::to_string(need) + ": context " + std::to_string(req.context) + " and a round's headroom)";
+  }
+  if (g.cache_home.size() < target_caches) {
+    return at + "cache_home names " + std::to_string(g.cache_home.size()) + " caches; the manifest declares " +
+           std::to_string(target_caches);
+  }
+  for (size_t i = 0; i < g.cache_home.size(); ++i) {
+    if (g.cache_home[i] == KvHome::unknown) return at + "cache " + std::to_string(i) + " has no home";
+  }
+  return "";
+}
 
 // Per-visit recurrent state (causal ShortConv history window: (conv_taps - 1) frames x channels x dtype).
 class RecurrentState {
@@ -774,6 +838,8 @@ struct SessionBinding {
   bool kv_draft = false;    // 2-bit strata draft KV active
   bool speculation = false;
   int expert_group_size = 8;
+  // The K/V geometry the backend gave this session (null: unbound, the static sizing); make_request passes it on.
+  std::shared_ptr<const SessionKvGeometry> kv_geometry;
 };
 
 struct BoundModelTree {
@@ -803,6 +869,7 @@ struct BoundModelTree {
     req.kv_fp8 = session.kv_fp8;
     req.kv_draft = session.kv_draft;
     req.expert_group = session.expert_group_size > 0 ? session.expert_group_size : 8;
+    req.kv_geometry = session.kv_geometry;
     return req;
   }
 };

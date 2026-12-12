@@ -213,11 +213,14 @@ add_library(flyx_core STATIC
   core/plan/steady_knapsack_dp.cpp
   core/plan/residency_solver.cpp
   core/plan/resource_walk.cpp
+  core/plan/walk_projection.cpp
   core/plan/stream_arena.cpp
   core/plan/expert_heat.cpp
   core/plan/unified_planner.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
+  core/plan/prefill_passes.cpp
+  core/plan/prefill_pricing.cpp
   core/plan/stage_schedule.cpp
   core/plan/time_source.cpp
   core/plan/speed_table.cpp
@@ -276,10 +279,11 @@ endif()
 # core has them.
 add_library(flyx_models OBJECT models/model.cpp models/dv.cpp models/layer_work.cpp
             models/common/model_tree_builder.cpp
+            models/common/decoder_tree.cpp models/drafters/drafter_tree.cpp
             models/drafters/dflash2.cpp models/drafters/dspark.cpp models/drafters/dspine.cpp
             models/drafters/eagle4.cpp
             models/drafters/registry.cpp models/llama/llama.cpp models/qwen35/qwen35.cpp models/inkling2/inkling2.cpp models/inkling2/manifest.cpp models/inkling2/model_tree.cpp
-            models/qwen4exp/qwen4exp.cpp
+            models/qwen4exp/qwen4exp.cpp models/qwen4exp/model_tree.cpp
             models/gpt_oss/gpt_oss.cpp
             models/gemma4/gemma4.cpp models/gemma4/assistant.cpp
             models/vision/preprocess.cpp models/vision/qwen3vl.cpp

@@ -68,6 +68,20 @@ std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel*
 bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
                              double* multi_save_ms);
 
+// Gate 4 evidence for one MoE block (plan_facts' cpu_gpu_order and cold_layer_caps' CPU_EXACT read only this): the
+// CPU's cold-expert arithmetic is the GPU kernel's bit for bit (Q8_0, or NVFP4 under q8 rounds; SwiGLU or SiTU with
+// no bias and no separately stored up).  The caller adds exact SiTU.
+bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
+
+// ABI 112 cold_layer_caps, read-only (no worker, scratch or measurement starts): FLYX_COLD_CAP_* bits of each bound
+// paged expert layer at its physical layer; *out_n_layers 0 before weights migrate.
+int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
+
+// Before set_resource_plan changes anything bound: every object `plan` hands the CPU must be a cold expert group of a
+// bound layer the CPU can run, and the CPU workers and their scratch must start (only now, when a plan first hands
+// them a layer).  Throws with the reason otherwise; a refused plan leaves every binding as it was.
+void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan);
+
 // Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
 void on_paged_plan_cleared(flyx_bmodel* m);
 
@@ -115,6 +129,9 @@ struct PagedExpertLayerTestBinding {
   std::vector<int> group_counts;
   std::vector<size_t> group_packed_bytes;
   bool gpu_accessible = true;
+  // The MoE block stores its up apart (set MoeBlock::separate_gate_up too): each group binds an up plane at
+  // packed_bytes / 4, between gate's (0) and down's (packed_bytes / 2).
+  bool separate_up = false;
 };
 
 void install_paged_weight_bindings_for_test(flyx_bmodel* m,

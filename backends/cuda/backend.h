@@ -46,6 +46,7 @@
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/paged/slot_owner.h"
 #include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -1210,10 +1211,11 @@ struct flyx_bmodel : ModelAllocations {
   // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
   std::mutex active_seqs_mu;
   std::vector<flyx_seq*> active_seqs;
-  // Sole live session currently bound to ObjectTable's single-sequence kv_exact / recurrent_state objects
-  // (guarded by active_seqs_mu). A second concurrent session cannot share those mutable buffers without aliasing
-  // the first session's KV cache and ShortConv history, so it keeps private per-sequence allocations until released.
-  flyx_seq* paged_kv_owner = nullptr;
+  // The one sequence bound to ObjectTable's single-sequence kv_exact / kv_draft / recurrent_state objects, or the build
+  // claiming them (paged/slot_owner.h; guarded by active_seqs_mu). A second concurrent session cannot share those
+  // mutable buffers without aliasing the first session's KV cache and ShortConv history, so it keeps private
+  // per-sequence allocations; only the owner's passes map the objects. owner() is a built, registered sequence only.
+  flyx::cuda::paged::SlotOwner<flyx_seq> paged_kv_owner;
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
   bool plan_rates_ready = false;
@@ -1614,6 +1616,13 @@ struct flyx_seq {
 
   // host mirror (valid whenever nothing is in flight)
   int position = 0, round = 0;
+  // Whether this sequence's state on the paged slots (K/V, recurrent windows) is worth keeping across a resource
+  // publish (set_resource_plan's preserve_resident_kv): set before a pass, a round, a restore or a snapshot load writes
+  // any of it, cleared only when the position goes back to 0 (set_params).  Unlike `position` (which read_result moves
+  // on without residency_mu while a publish may run) it is written only under residency_mu shared by the sequence's
+  // own calls and read under it exclusive (paged::owner_state_to_keep), so a publish between a round's launch and its
+  // read, or after a restore, sees the state the slots really hold.
+  bool kept_state = false;
   int rope_delta = 0;                 // scalar MRoPE offset for decode / follow-up text turns
   int32_t prev_pos3d[3] = {0, 0, 0};  // last row's 3D position from previous multimodal prefill chunk (for MTP)
   int prev_pos3d_at = -1;             // sequence position that prev_pos3d corresponds to (-1: none)
@@ -1763,6 +1772,22 @@ struct flyx_seq {
   // True when this sequence may bind its K/V and ShortConv planes to ObjectTable's single-sequence paged objects
   // (decided once before dry-run + real allocation so both passes match).
   bool allow_paged_kv = true;
+  // ABI 113: its layout's paged_kv (FLYX_PAGED_KV_*, take_method), and where alloc_state put each cache of kv[]
+  // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports for the target's.
+  int paged_kv_mode = FLYX_PAGED_KV_LIVE;
+  // The PagedRuntime::backing_epoch at which every paged plane a round of this sequence addresses was last found backed
+  // (bind_kv.h paged_round_backed); 0: not since it was built.  Only a positive check is remembered.
+  uint64_t paged_backed_epoch = 0;
+  std::vector<int8_t> kv_home;
+  // Whether it bound any: its K/V planes, low-bit copy or ShortConv windows are ObjectTable's per-sequence objects,
+  // which only flyx_bmodel::paged_kv_owner's sequence binds.
+  bool binds_paged_slots() const {
+    for (const flyx::cuda::KvBuf& kb : kv)
+      if (kb.paged_k_id >= 0 || kb.paged_v_id >= 0 || kb.paged_draft_id >= 0) return true;
+    for (const flyx::cuda::ShortConvBuf& sc : sconv)
+      if (sc.paged) return true;
+    return false;
+  }
   size_t dry_bytes = 0, dry_host_bytes = 0;
   size_t dry_mapped_bytes = 0;  // of dry_host_bytes: the K/V's host parts, mapped for the device only (tiered_alloc)
   size_t dry_pageable_bytes = 0;  // of dry_host_bytes: the K/V's pageable layers (pageable_alloc_raw), never pinned
@@ -2239,6 +2264,9 @@ struct Pass {
   // every pair to the same few experts, and a cold one's pages are read over the host link, which is a transfer's time
   // and not the kernel's.
   const int* probe_routes = nullptr;
+  // A prefill pass the plan returns to the decode layout after (flyx_prefill_input::return_to_decode, ABI 112): only
+  // it starts the tail-of-pass decode preload.  False for every other pass, probes and calibration included.
+  bool return_to_decode = false;
   int width() const { return accept_width >= 0 ? accept_width : p->width; }
   bool reads_copy(const KvBuf& kb) const { return round && kb.kq && strata != kStrataNone; }
   bool reads_cache(const KvBuf& kb) const { return !reads_copy(kb) || strata == kStrataBoth; }
@@ -2367,6 +2395,12 @@ enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mi
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                                bool has_loop, int moe_experts, void* base, RowBufs* b);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
+// The ABI's prefill_workspace_minimum (113): pure host. The desktop flash sizing the models quote covers the
+// auto attention; only the forced split attention carves its partials over every row of the pass, past that
+// sizing, so only it (and only a layer step, the only step that runs an attention op) names a floor: the widest
+// carve any of the model's ops makes at these rows. Every other mode and step kind: 0, the manifest stands.
+int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
+                              uint64_t* out_bytes);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
 // Delta-maps the fixed-VA prefill workspace in m->paged to at least `bytes` (0 = unmap). Returns the fixed device VA.
 uint8_t* map_prefill_workspace(flyx_bmodel* m, size_t bytes, cudaStream_t wait_stream_on_shrink = nullptr);
@@ -2436,8 +2470,11 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 // (flyx_seq::capture_only): its device arena takes one piece of physical memory where the driver maps memory.
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
+// homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
-                        size_t* gather_lse);
+                        size_t* gather_lse, std::vector<int8_t>* homes = nullptr);
+// ABI 113: seq_size's dry build of `layout`, and the target's caches' FLYX_KV_HOME_* in homes[0, min(n, n_kv_home)).
+int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes, int32_t n);
 int memory(flyx_bmodel* m, flyx_memory_info* out);
 void alloc_batch(flyx_bmodel* m);  // the batch rounds' buffers, at open
 // Strata attention's scratch for `rows` rows of nh query heads over nkv KV heads (g_hd: query heads a KV head times

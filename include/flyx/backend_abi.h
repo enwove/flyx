@@ -121,7 +121,19 @@ extern "C" {
 /* ABI 111: single-source hardware metrics & separated pass telemetry: startup_measure_pcie direction=2 (device-to-device
  * HBM bandwidth), flyx_plan_facts::{link_mapped, cpu_cold_flops, host_read_measured, gather_overhead_ms,
  * gather_save_per_cold_ms}, and flyx_backend_api::last_pass_telemetry. */
-#define FLYX_BACKEND_ABI_VERSION 111u
+/* ABI 112: flyx_backend_api::cold_layer_caps, read-only: what the bound weights can execute for each physical layer's
+ * cold routed experts (FLYX_COLD_CAP_* bits), so the planner never hands a layer's experts to a path it cannot run;
+ * and flyx_prefill_input::return_to_decode (appended): an explicit end-of-pass signal that the plan returns to the
+ * decode layout, apart from whether the pass samples. */
+/* ABI 113: which sequence takes the model's single-sequence paged K/V slots, asked rather than found:
+ * flyx_seq_layout::paged_kv (appended; FLYX_PAGED_KV_LIVE 0 keeps the ABI 112 behavior), FLYX_ERR_BUSY (seq_new_in of
+ * FLYX_PAGED_KV_OWNER while the slots are held), flyx_seq_size::{kv_cap, rows_cap, wide_rows, paged, n_kv_home}
+ * (appended: the dry build's capacity, whether it bound the slots' objects, the target's K/V caches), the
+ * optional flyx_backend_api::seq_kv_geometry (seq_size's dry build plus each target cache's FLYX_KV_HOME_*), and
+ * the optional flyx_backend_api::prefill_workspace_minimum (appended at the table's tail before publication: a
+ * pure-host floor a prefill step's declared workspace stands at when the backend's own ops carve more than the
+ * model's generic sizing of them; 0 bytes: the manifest stands as written). */
+#define FLYX_BACKEND_ABI_VERSION 113u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1792,6 +1804,22 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_STRATA_INHERIT 0
 #define FLYX_STRATA_AT_ZERO (-1)
 #define FLYX_STRATA_ADVISE (-2)
+/* paged_kv (ABI 113): the model's single-sequence paged K/V slots (CUDA: the resource plan's per-visit kv_exact,
+ * kv_draft and recurrent_state objects, which at most one live sequence binds, its owner).  Values past OWNER are
+ * refused (seq_new_in, seq_size, seq_kv_geometry: -1).
+ *   FLYX_PAGED_KV_LIVE (0, as before ABI 113): the slots where nobody holds them now (no owner, no build in flight),
+ *     else the sequence's own memory; seq_size prices whichever of the two a seq_new_in now would take.
+ *   FLYX_PAGED_KV_OFF (1): never the slots: every cache in the sequence's own memory or tiers (the non-owner's cost).
+ *   FLYX_PAGED_KV_OWNER (2): the slots, required.  seq_size and seq_kv_geometry price a build that finds them free
+ *     (an owner or a build in flight changes nothing there: the owner's cost); seq_new_in claims them and returns
+ *     FLYX_ERR_BUSY while an owner or another build holds them, never building in its own memory instead.  It binds
+ *     the slots' objects that exist (flyx_seq_size::paged says whether any did); where the backend has no slots (no
+ *     resource plan made them, or a backend without paging) there is nothing to claim or be busy over, and it builds
+ *     as LIVE does there.
+ * A capture-only sequence (the round graphs' count) never takes the slots. */
+#define FLYX_PAGED_KV_LIVE 0
+#define FLYX_PAGED_KV_OFF 1
+#define FLYX_PAGED_KV_OWNER 2
 typedef struct {
   int32_t max_ctx;
   int32_t device_positions;
@@ -1807,7 +1835,16 @@ typedef struct {
   const int32_t* device_positions_per_cache;
   int32_t n_copy_host;
   const int32_t* copy_host_per_cache;
+  int32_t paged_kv; /* ABI 113: FLYX_PAGED_KV_* (0: LIVE, as a layout written before the field) */
 } flyx_seq_layout;
+
+/* Where one of the target's K/V caches lives (ABI 113, flyx_backend_api::seq_kv_geometry); 0 is never written. */
+#define FLYX_KV_HOME_PAGED 1      /* the paged slots' objects: bound by the dry build; under FLYX_PAGED_KV_OWNER also a
+                                   * cache the backend binds to them once they exist (before the resource plan made
+                                   * them), which flyx_seq_size::paged 0 tells apart */
+#define FLYX_KV_HOME_ARENA 2      /* the sequence's own memory, every position (CUDA: its device arena) */
+#define FLYX_KV_HOME_HOSTED_QSA 3 /* a QSA layer's: every position in host memory, its cache cells on the device */
+#define FLYX_KV_HOME_TIERED 4     /* positions past the device's part in host memory (pinned or pageable), staged */
 
 /* What a sequence of a layout takes: device and host bytes (device: its round graphs among them, as seq_bytes's, ABI
  * 35), and the device positions the backend would use (its placement has a granularity: device_positions rounds down
@@ -1842,6 +1879,17 @@ typedef struct {
   /* ABI 106: device bytes allocated by the sequence outside PagedRuntime ObjectTable/PagePool (arena round buffers +
    * VMM padding + page spill ring + decode round graph pool) when paged KV is active, else equal to `device`. */
   uint64_t unpaged_device;
+  /* ABI 113: the capacity the dry build gave the sequence, read from it, which the resource plan's slot objects are
+   * sized from before they exist: kv_cap the positions a full cache holds (the context and the rows a round writes past
+   * it: CUDA flyx_seq::cap), rows_cap the most rows a prompt pass writes into its rings (CUDA flyx_seq::rows_cap;
+   * INT32_MAX where nothing bounds a pass), wide_rows the widest round's rows (CUDA flyx_bmodel::wide_rows). */
+  int64_t kv_cap;
+  int32_t rows_cap, wide_rows;
+  /* ABI 113: 1 when the dry build bound the paged slots' objects (any K/V plane, low-bit copy or recurrent window):
+   * what a cache's FLYX_KV_HOME_PAGED cannot say under OWNER before the objects exist; 0 otherwise. */
+  int32_t paged;
+  /* ABI 113: the target's K/V caches (the ABI 90 per-cache order), the entries seq_kv_geometry's homes take. */
+  int32_t n_kv_home;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -1922,6 +1970,9 @@ typedef struct {
   int32_t rope_delta;          /* offset added to 1D decode positions: pos_1d = seq_pos + rope_delta */
   int32_t has_snap_rope_delta; /* 1: use snap_rope_delta for an intra-pass checkpoint captured in this pass */
   int32_t snap_rope_delta;     /* model-provided decode rope_delta at the intra-pass checkpoint position */
+  /* ABI 112: 1 = the plan returns to the decode layout after this pass (the backend may preload it); 0 = no preload
+   * (another pass follows, or a timing probe). Independent of whether the pass samples. */
+  int32_t return_to_decode;
 } flyx_prefill_input;
 
 /* All functions return 0 on success unless stated otherwise; on failure
@@ -1939,10 +1990,15 @@ typedef struct {
  * (an engine that does not know it treats it as any other error).  CUDA makes
  * seq_size's counting sequence (seq_new_capture, for the round graphs' size)
  * the same way, and seq_size returns that sequence's host refusal as any other
- * error (-1), not FLYX_ERR_HOST_OOM. */
+ * error (-1), not FLYX_ERR_HOST_OOM.  FLYX_ERR_BUSY (-5, ABI 113): seq_new_in
+ * of a FLYX_PAGED_KV_OWNER layout while another sequence owns the paged K/V
+ * slots or another build holds them: nothing was made, and the call may be
+ * repeated once they are given back (seq_free of the owner, or that build's
+ * end); no other call returns it. */
 #define FLYX_ERR_OOM (-2)
 #define FLYX_ERR_DEVICE (-3)
 #define FLYX_ERR_HOST_OOM (-4)
+#define FLYX_ERR_BUSY (-5)
 
 /* ABI 90: narrow startup measurement probe structs (offload-plan.md Section 11b). */
 typedef struct {
@@ -2157,6 +2213,19 @@ typedef enum {
   FLYX_RES_COMPUTE_GPU_HOST_READ = 1,
   FLYX_RES_COMPUTE_CPU = 2
 } flyx_res_compute_target;
+
+/* ABI 112: flyx_backend_api::cold_layer_caps bits for one physical layer's cold routed experts. A CPU bit is structure
+ * only (shapes, dtypes, activation, worker slot): it does not mean workers or scratch exist yet; the backend prepares
+ * those when a plan first hands it the layer and refuses that plan, changing nothing bound, if it cannot. The exact,
+ * mapped and gather bits are evidence, set only where the backend holds it. */
+enum {
+  FLYX_COLD_CAP_CPU_GATE_UP = 1u << 0,  /* the CPU can run the cold experts' gate|up (the GPU finishes each pair) */
+  FLYX_COLD_CAP_CPU_WHOLE = 1u << 1,    /* the CPU can run whole cold pairs (gate|up, activation and down) */
+  FLYX_COLD_CAP_CPU_EXACT = 1u << 2,    /* the layer's CPU arithmetic is the GPU kernel's, bit for bit */
+  FLYX_COLD_CAP_GPU_MAPPED = 1u << 3,   /* the GPU reads the cold experts in place from mapped host memory */
+  FLYX_COLD_CAP_GATHER_R1 = 1u << 4,    /* a measured side-stream gather serves one-row rounds */
+  FLYX_COLD_CAP_GATHER_MULTI = 1u << 5  /* a measured side-stream gather serves multi-row rounds */
+};
 
 typedef enum {
   FLYX_RES_HOST_UNSPECIFIED = -1, /* plan states no host tier change (keep existing tier) */
@@ -2386,7 +2455,8 @@ typedef struct flyx_backend_api {
    * Waits for the device; 0, or negative on error. */
   int (*logits)(flyx_seq* s, int32_t row, float* out);
   /* seq_new and seq_bytes for a layout of the K/V caches (ABI 27); seq_new(m, n) is the layout
-   * {n, n, FLYX_KV_READ_ALL}. */
+   * {n, n, FLYX_KV_READ_ALL}.  The layout's paged_kv (ABI 113) says whether it takes the paged K/V slots: seq_new_in
+   * of OWNER returns FLYX_ERR_BUSY while they are held; seq_size prices OWNER as if they were free. */
   int (*seq_new_in)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
   int (*seq_size)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
   /* Give back device memory taken only to run faster, never anything that
@@ -2671,6 +2741,28 @@ typedef struct flyx_backend_api {
                                    uint64_t* carried_bytes_per_row);
   /* ABI 111: optional. Return separated compute / H2D / D2H / stage telemetry from the last paged pass. */
   int (*last_pass_telemetry)(flyx_bmodel* m, flyx_pass_telemetry* out);
+  /* ABI 112: optional, read-only (no pool, worker, scratch or measurement starts). For each physical layer p <
+   * capacity, out_caps[p] = the FLYX_COLD_CAP_* bits the weights bound now can execute for that layer's cold routed
+   * experts; *out_n_layers = the physical layers it knows (0 before any binding: nothing is executable yet). A layer
+   * it does not know, or one without routed experts, gets 0. Returns 0 on success, negative on error. */
+  int (*cold_layer_caps)(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
+  /* ABI 113: optional, read-only (seq_size's dry build: no sequence, claim, mapping or device work).  *out as seq_size
+   * fills it for `layout` (paged_kv included), and for each of the target's K/V caches i < min(n, out->n_kv_home), in
+   * the ABI 90 per-cache order, homes[i] = its FLYX_KV_HOME_*.  n = 0 (homes may be NULL): the count alone.  Copied
+   * into the caller's array: nothing returned points into the backend.  Refused (-1): a NULL m, layout or out, n < 0,
+   * or homes NULL with n > 0; else seq_size's errors. */
+  int (*seq_kv_geometry)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes,
+                         int32_t n);
+  /* ABI 113 (appended at the tail before publication): optional, pure host only (no device work, allocation,
+   * stream or synchronization; safe at load and while planning). The fewest total workspace bytes (the step's
+   * carry plus its largest op, as a manifest step declares it) the backend's prefill ops carve for one step of
+   * `rows` rows inside a pass of `enclosing_rows` rows (`rows` itself for pass-by-pass, where a caller passes 0)
+   * and `step_kind` (a flyx_res_step_kind, or -1 for any step; the backend answers for the kind it is given, and
+   * for -1 the largest floor any prefill step can need). *out_bytes = 0: no step of this shape needs more than
+   * its manifest declares, and the manifest stands as written. Returns 0 with *out_bytes set; negative on error
+   * (a NULL m or out_bytes, rows <= 0, enclosing_rows < 0, or a step_kind past the enum: *out_bytes unchanged). */
+  int (*prefill_workspace_minimum)(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
+                                   uint64_t* out_bytes);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
@@ -2760,6 +2852,12 @@ static inline int flyx_backend_has_resource_plan(const flyx_backend_api* api) {
   return api && api->abi_version >= 100u &&
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, set_resource_plan) + sizeof(api->set_resource_plan)) &&
          api->set_resource_plan != 0;
+}
+static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_api* api) {
+  return api && api->abi_version >= 113u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, prefill_workspace_minimum) +
+                                        sizeof(api->prefill_workspace_minimum)) &&
+         api->prefill_workspace_minimum != 0;
 }
 
 /* Query the optional extension, including the fixed host-only contract of the built-in CPU reference backend.
