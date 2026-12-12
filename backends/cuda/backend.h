@@ -1100,6 +1100,10 @@ CopyRingTiming copy_ring_timing(int chunks);
 bool copy_ring_buys(size_t positions_bytes, size_t whole_more, size_t copy_bytes, int hosted = 0,
                    int copies = 0, int chunks = 1, bool stage_ahead = false, CopyRingTiming timing = {});
 
+// The window the rows of a ring of slots read (KvBuf::swa_ring): the state table's, or the one the load's options
+// gave the cache (the MTP layer's, DSpark's Full layer's).
+inline int ring_window(const KvBuf& b, const KvSpec& k) { return b.window > 0 ? b.window : k.window; }
+
 // A layer-major prompt pass (option prefill_layer_major; docs/design/numerics.md, class K): a pass of more rows than
 // sub_rows runs every node of its plan over sub-passes of at most sub_rows rows in turn, each one a pass of its own
 // rows at its own positions.  A layer's weights and an offloaded MoE visit's cold experts are then read once a pass,

@@ -3427,7 +3427,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
     }
     if (b.swa_ring) {
-      const int win = b.window > 0 ? b.window : k.window;
+      const int win = ring_window(b, k);
       // A checkpoint copies this ring's sink and window later (flyx_seq::ckp_late), while the launches after it
       // write its other slots: window_ring_room rows.  Not the MTP layer's, whose draft steps write inside that window.
       if (!b.lags) {

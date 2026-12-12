@@ -124,10 +124,6 @@ uint64_t graph_gen(const flyx_bmodel* m) {
          (paged::has_paged_weights(m) ? m->opened_epoch.load(std::memory_order_relaxed) : 0);
 }
 
-// The window the rows of a ring of slots read (KvBuf::swa_ring): the state table's, or the one the load's options
-// gave the cache (the MTP layer's, DSpark's Full layer's).
-int64_t ring_window(const KvBuf& b, const KvSpec& k) { return b.window > 0 ? b.window : k.window; }
-
 void ensure_checkpoint_slot(flyx_seq* s, int c) {
   if (s->ckp_arena[c] || s->ckp_slot_bytes == 0) return;
   void* p = nullptr;
@@ -1885,7 +1881,7 @@ int flyx_seq::rewind_floor() const {
   for (size_t i = 0; i < kv.size(); ++i) {
     const flyx::cuda::KvBuf& b = kv[i];
     if (b.swa_ring) {
-      const int64_t window = b.window > 0 ? b.window : m->states.kv[i].window;
+      const int64_t window = flyx::cuda::ring_window(b, m->states.kv[i]);
       first = std::max({first, flyx::cuda::window_ring_floor(ring_hi, b.ring, b.sink, window), int64_t(ring_from)});
     } else if (b.qsa_ckp_rows() > 0) {
       const flyx::cuda::QsaCache& qc = b.qsa;
