@@ -118,21 +118,29 @@ struct ResidentCache {
 };
 
 // A launch as a programmatic dependent of the kernel before it on the stream where `dependent` (and sm_90+), an
-// ordinary one otherwise: for a kernel that is a dependent in some of its launches only (a round's relative
-// attention after its far kernel: where KernelOptions::pdl is on and the launch has that kernel and the counters).
+// ordinary one otherwise; carveout as launch_dependent_carved's.  The launches below pass KernelOptions::pdl; a kernel
+// that is a dependent in some of its launches only passes its own (a round's relative attention after its far kernel:
+// where KernelOptions::pdl is on and the launch has that kernel and the counters).
 template <class... KArgs, class... Args>
-void launch_dependent_if(bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t st,
-                         Args... args) {
+void launch_dependent_if(bool dependent, void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, int carveout,
+                         cudaStream_t st, Args... args) {
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = grid;
   cfg.blockDim = block;
   cfg.dynamicSmemBytes = smem;
   cfg.stream = st;
-  cudaLaunchAttribute at{};
-  at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  at.val.programmaticStreamSerializationAllowed = 1;
-  cfg.attrs = &at;
-  cfg.numAttrs = dependent && sm90_or_newer() ? 1 : 0;
+  cudaLaunchAttribute at[2]{};
+  unsigned n = 0;
+  if (dependent && sm90_or_newer()) {
+    at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at[n++].val.programmaticStreamSerializationAllowed = 1;
+  }
+  if (carveout >= 0) {
+    at[n].id = cudaLaunchAttributePreferredSharedMemoryCarveout;
+    at[n++].val.sharedMemCarveout = unsigned(carveout);
+  }
+  cfg.attrs = at;
+  cfg.numAttrs = n;
   const auto err = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
   if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
 }
@@ -146,25 +154,7 @@ void launch_dependent_if(bool dependent, void (*kernel)(KArgs...), dim3 grid, di
 template <class... KArgs, class... Args>
 void launch_dependent_carved(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, int carveout,
                              const Launch& L, Args... args) {
-  cudaLaunchConfig_t cfg{};
-  cfg.gridDim = grid;
-  cfg.blockDim = block;
-  cfg.dynamicSmemBytes = smem;
-  cfg.stream = L.st;
-  cudaLaunchAttribute at[2]{};
-  unsigned n = 0;
-  if (opts(L).pdl && sm90_or_newer()) {
-    at[n].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at[n++].val.programmaticStreamSerializationAllowed = 1;
-  }
-  if (carveout >= 0) {
-    at[n].id = cudaLaunchAttributePreferredSharedMemoryCarveout;
-    at[n++].val.sharedMemCarveout = unsigned(carveout);
-  }
-  cfg.attrs = at;
-  cfg.numAttrs = n;
-  const auto err = cudaLaunchKernelEx(&cfg, kernel, static_cast<KArgs>(args)...);
-  if (err != cudaSuccess) throw std::runtime_error(std::string("cudaLaunchKernelEx: ") + cudaGetErrorString(err));
+  launch_dependent_if(opts(L).pdl, kernel, grid, block, smem, carveout, L.st, args...);
 }
 
 template <class... KArgs, class... Args>

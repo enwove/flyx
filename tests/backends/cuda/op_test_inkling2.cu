@@ -782,7 +782,7 @@ void expect_dependents_start_early() {
   bool early = false;
   for (int spins : {400000, 4000000, 40000000}) {
     rows_late(dst, src, 64, spins);
-    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, late_stream(), dst, saw);
+    launch_dependent_if(true, k_reads_unwaited, dim3(1), dim3(32), 0, -1, late_stream(), dst, saw);
     early = down_i(saw, 1)[0] != 0;
     if (early || !sm90_or_newer()) break;
   }

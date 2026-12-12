@@ -6300,9 +6300,9 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
                                                  partial, rl.slots, rl.least, L);
       const bool abreast = rl.abreast(round_far, L);
 #define FLYX_REL_ROUND(FP8_, LEAN_)                                                                                    \
-  launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, L.st, q, r, kv,    \
-                      rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add, partial, \
-                      rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
+  launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, -1, L.st, q, r,    \
+                      kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add,      \
+                      partial, rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
       if (kv.fp8()) {
         if (rl.lean) FLYX_REL_ROUND(true, true);
         else FLYX_REL_ROUND(true, false);
@@ -6395,8 +6395,8 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
                                                  rl.slots, rl.least, L);
       const bool abreast = rl.abreast(round_far, L);
 #define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
-  launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, L.st, seqs,  \
-                      q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial,       \
+  launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, -1, L.st,     \
+                      seqs, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, \
                       rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
       if (fp8) {
         if (rl.lean) FLYX_REL_ROUND_SEQS(true, true);
