@@ -116,13 +116,7 @@ void embed_rows(const BatchPass& bp, const EmbedBlock& e, bool tokens, bool embe
     const Pass& ps = bp.seq[i];
     build_rows(ps.s->P, ps.s->drafts, -1, v.b.tokens + bp.first[i], ps.rows, v.L.st);
   }
-  if (!embed) return;
-  if (e.has_norm) {  // the table's rows through the embedding's own norm
-    embed_tokens(e, v.b.tokens, v.b.h, bp.rows, v.L.st);
-    rmsnorm(v.b.h, e.hidden, e.norm.w, e.norm.offset, e.norm.eps, v.b.x, e.hidden, bp.rows, e.hidden, v.L.st);
-    return;
-  }
-  embed_tokens(e, v.b.tokens, v.b.x, bp.rows, v.L.st);
+  if (embed) embed_block_rows(e, v.b.tokens, v.b.h, v.b.x, e.hidden, bp.rows, v.L.st);
 }
 
 void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
