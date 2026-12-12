@@ -450,14 +450,20 @@ __device__ __forceinline__ void round_glu(const Tables& T, const typename F::Loc
 // P: neighbouring warps that take the same columns, each R / P of the rows (part p rows p R / P ..): more warps on
 // a layer of few columns, each with a shorter row loop between its loads; a row's sums are the same 32 chains.
 // GLU: the launch also writes a round's GLU (glu; round_glu takes the columns a block a group at a time).
+// GROUP: a group launch's runs (runs; W, D, N, y, ldy, accumulate and more unused): the grid's turns are the runs' in
+// order, ceil(N / C) of each, a turn the warp's C columns of its run, on the rows of the run's input, into the run's
+// own rows.  STAGED: every input's rows in shared memory, one input after the other as the scratch holds them.  A
+// column's sums are those of its run alone: the same bits.
 template <class F, int R, int C, int U, int NW, int STAGED, int P = 1, class Fn = void, class Fn2 = void,
-          bool GLU = false>
+          bool GLU = false, bool GROUP = false>
 __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int8_t* A, const float* dA, const float* sA,
                                                              const uint8_t* __restrict__ W,
                                                              const uint16_t* __restrict__ D, int N, int K,
                                                              float* __restrict__ y, int ldy, int rows, int accumulate,
-                                                             RoundMore more, RoundGluArgs glu) {
+                                                             RoundMore more, RoundGluArgs glu,
+                                                             std::conditional_t<GROUP, GroupRuns, NoRuns> runs) {
   static_assert(!GLU || (P == 1 && STAGED != 2 && std::is_void_v<Fn>), "a GLU: one part of the rows, one run");
+  static_assert(!GROUP || (!GLU && STAGED != 2 && std::is_void_v<Fn>), "a group: its own runs, not in windows");
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, !std::is_void_v<Fn>, GLU>(__CUDA_ARCH__ / 10)) {
     __trap();
@@ -468,36 +474,51 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
   __shared__ typename F::Local local;
   __shared__ typename LocalOf<Fn>::type local_next;
   __shared__ typename LocalOf<Fn2>::type local_next2;
-  extern __shared__ __align__(16) unsigned char staged_rows[];  // [R][K] values, [R][K / 32] scales, [..][2] sums
+  extern __shared__ __align__(16) unsigned char staged_rows[];  // [inputs R][K] values, their scales and sums
   F::tables(T, local);
   if constexpr (!std::is_void_v<Fn>) Fn::tables(T, local_next);
   if constexpr (!std::is_void_v<Fn2>) Fn2::tables(T, local_next2);
   __syncthreads();
   const int units = K / 32;
+  // The inputs whose rows the block stages: a group's runs' (read here, not by runs_inputs: a reference to the
+  // argument changes the code nvcc makes of the one-run instances).
+  int inputs = 1;
+  if constexpr (GROUP) inputs = runs.inputs;
   int8_t* const xa = reinterpret_cast<int8_t*>(staged_rows);
-  float* const xd = reinterpret_cast<float*>(staged_rows + size_t(R) * K);
-  float* const xs = xd + size_t(R) * units;
+  float* const xd = reinterpret_cast<float*>(staged_rows + size_t(inputs) * R * K);
+  float* const xs = xd + size_t(inputs) * R * units;
   constexpr int RP = R / P;  // the rows a warp holds
   const int wid = blockIdx.x * NW + int(threadIdx.x >> 5);
   const int warp = wid / P, warps = gridDim.x * (NW / P), row0 = (wid % P) * RP;
   const int my_rows = min(rows - row0, RP);  // this warp's rows (none: the round has fewer than its part's first)
-  int first = my_rows > 0 ? warp * C : N;
+  int first = my_rows > 0 ? warp * C : N;  // the warp's first column (GROUP: its first turn)
   if constexpr (GLU) first = int(blockIdx.x) < glu.I / 32 ? glu_column(glu, N, blockIdx.x, int(threadIdx.x >> 5) * C) : N;
+  if constexpr (GROUP) first = my_rows > 0 ? warp : runs.turns;
+  [[maybe_unused]] int s = 0;  // GROUP: the run of the warp's turn (its turns go up)
   RoundColumns<F, RP, C, U> cols;
   // The weights are not the kernel before's: in rounds of up to 4 rows the first ones go out before waiting for it,
   // and arrive while it finishes (programmatic dependent launch; rounds of 8 rows lost by it); the next columns' at
-  // the top of their pass, as their registers free.
+  // the top of their pass, as their registers free.  A group asked ahead: after it (GroupRuns::early).
   constexpr bool EARLY = R <= 4;
-  if (EARLY && first < N) cols.start(W, D, N, units, first);
+  bool early = EARLY;
+  if constexpr (GROUP) {
+    early = EARLY && runs.early;
+    if (early && first < runs.turns) {
+      while (s + 1 < runs.n && first >= runs.run[s + 1].turn0) ++s;
+      cols.start(runs.run[s].W, runs.run[s].D, runs.run[s].N, units, (first - runs.run[s].turn0) * C);
+    }
+  } else if (early && first < N) {
+    cols.start(W, D, N, units, first);
+  }
   pdl_wait();  // the rows come from the kernel before
   if constexpr (STAGED == 2) {  // the rows a window of K at a time (this function returns from in there)
     static_assert(std::is_void_v<Fn>, "windows: one run");
     round_windows<F, R, C, U, NW, P>(T, local, A, dA, sA, W, D, N, K, y, ldy, rows, accumulate, cols, warp, warps,
-                                     row0, my_rows, first, EARLY, staged_rows);
+                                     row0, my_rows, first, early, staged_rows);
     return;
   }
   if constexpr (STAGED == 1) {
-    const int nr = min(rows, R);
+    const int nr = inputs * min(rows, R);  // the rows of every input
     for (int i = threadIdx.x; i < nr * K / 16; i += blockDim.x) cp_async16(xa + 16 * size_t(i), A + 16 * size_t(i));
     for (int i = threadIdx.x; i < nr * units; i += blockDim.x) cp_async4(xd + i, dA + i);
     if constexpr (MINS) {
@@ -511,11 +532,21 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
   const float* const da = (STAGED == 1 ? xd : dA) + size_t(row0) * units;
   const float* const sa = (STAGED == 1 ? xs : sA) + size_t(row0) * units * 2;
   if constexpr (GLU) {
-    round_glu<F, RP, C, U, NW>(T, local, a, da, sa, K, units, my_rows, W, D, N, y, ldy, glu, cols, EARLY);
+    round_glu<F, RP, C, U, NW>(T, local, a, da, sa, K, units, my_rows, W, D, N, y, ldy, glu, cols, early);
+  } else if constexpr (GROUP) {
+    for (int t = first; t < runs.turns; t += warps) {
+      while (s + 1 < runs.n && t >= runs.run[s + 1].turn0) ++s;
+      const GroupRun run = runs.run[s];
+      const int n0 = (t - run.turn0) * C;
+      if (!early || t != first) cols.start(run.W, run.D, run.N, units, n0);
+      const size_t in = size_t(run.input) * rows;  // the run's input's first row among the staged ones
+      cols.finish(T, local, a + in * K, da + in * units, sa + in * units * 2, K, units, my_rows, n0, run.N,
+                  run.y + size_t(row0) * run.ldy, run.ldy, 0);
+    }
   } else {  // (not after a return: nvcc calls the loop below unreachable in every GLU instance)
     float* const yr = y + size_t(row0) * ldy;
     for (int n0 = first; n0 < N; n0 += warps * C) {
-      if (!EARLY || n0 != first) cols.start(W, D, N, units, n0);
+      if (!early || n0 != first) cols.start(W, D, N, units, n0);
       cols.finish(T, local, a, da, sa, K, units, my_rows, n0, N, yr, ldy, accumulate);
     }
     const int turns = (N + C - 1) / C;  // the first run's
@@ -527,72 +558,6 @@ __global__ void __launch_bounds__(32 * NW) k_round_blocks_q8(Tables T, const int
       round_more<Fn2, RP>(T, local_next2, a, da, sa, K, units, my_rows, warp, warps, turns + more.run[0].N,
                           more.run[1], yr + N + more.run[0].N, ldy, accumulate);
     }
-  }
-#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  }
-#endif
-}
-
-// The dp4a kernel over a group's runs (GroupRuns): the grid's turns are the runs' in order, ceil(N / C) of each, a
-// turn the warp's C columns of its run (RoundColumns, as k_round_blocks_q8 takes any columns), on the rows of the
-// run's input, into the run's own rows.  STAGED: every input's rows in shared memory, one input after the other as
-// the scratch holds them.  A column's sums are those of its run alone: the same bits.
-template <class F, int R, int C, int U, int NW, int STAGED, int P = 1>
-__global__ void __launch_bounds__(32 * NW) k_round_group_q8(Tables T, const int8_t* A, const float* dA, const float* sA,
-                                                            int K, int rows, GroupRuns runs) {
-  static_assert(STAGED != 2, "a group: not in windows");
-#if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!round_kernel_active<F, R, C, U, NW, STAGED, P, false, false>(__CUDA_ARCH__ / 10)) {
-    __trap();
-  } else {
-#endif
-  pdl_trigger();
-  constexpr bool MINS = kTypeMins<F>;
-  __shared__ typename F::Local local;
-  extern __shared__ __align__(16) unsigned char staged_rows[];  // [inputs R][K] values, their scales and sums
-  F::tables(T, local);
-  __syncthreads();
-  const int units = K / 32;
-  constexpr int RP = R / P;  // the rows a warp holds
-  const int wid = blockIdx.x * NW + int(threadIdx.x >> 5);
-  const int warp = wid / P, warps = gridDim.x * (NW / P), row0 = (wid % P) * RP;
-  const int my_rows = min(rows - row0, RP);  // this warp's rows (none: the round has fewer than its part's first)
-  const int first = my_rows > 0 ? warp : runs.turns;
-  int s = 0;  // the run of the warp's turn: its turns go up
-  RoundColumns<F, RP, C, U> cols;
-  constexpr bool EARLY = R <= 4;  // (as k_round_blocks_q8: the first weights on their way before the wait)
-  const bool early = EARLY && runs.early;
-  if (early && first < runs.turns) {
-    while (s + 1 < runs.n && first >= runs.run[s + 1].turn0) ++s;
-    cols.start(runs.run[s].W, runs.run[s].D, runs.run[s].N, units, (first - runs.run[s].turn0) * C);
-  }
-  pdl_wait();  // the rows come from the kernel before
-  const int staged = runs.inputs * min(rows, R);  // the rows of every input
-  int8_t* const xa = reinterpret_cast<int8_t*>(staged_rows);
-  float* const xd = reinterpret_cast<float*>(staged_rows + size_t(runs.inputs) * R * K);
-  float* const xs = xd + size_t(runs.inputs) * R * units;
-  if constexpr (STAGED == 1) {
-    for (int i = threadIdx.x; i < staged * (K / 16); i += blockDim.x)
-      cp_async16(xa + 16 * size_t(i), A + 16 * size_t(i));
-    for (int i = threadIdx.x; i < staged * units; i += blockDim.x) cp_async4(xd + i, dA + i);
-    if constexpr (MINS) {
-      for (int i = threadIdx.x; i < staged * units * 2; i += blockDim.x) cp_async4(xs + i, sA + i);
-    }
-    cp_async_commit();
-    cp_async_wait<0>();
-    __syncthreads();
-  }
-  const int8_t* const a = STAGED == 1 ? xa : A;
-  const float* const da = STAGED == 1 ? xd : dA;
-  const float* const sa = STAGED == 1 ? xs : sA;
-  for (int t = first; t < runs.turns; t += warps) {
-    while (s + 1 < runs.n && t >= runs.run[s + 1].turn0) ++s;
-    const GroupRun run = runs.run[s];
-    const int n0 = (t - run.turn0) * C;
-    if (!early || t != first) cols.start(run.W, run.D, run.N, units, n0);
-    const size_t at = size_t(run.input) * rows + row0;  // the warp's first row among the staged ones
-    cols.finish(T, local, a + at * K, da + at * units, sa + at * units * 2, K, units, my_rows, n0, run.N,
-                run.y + size_t(row0) * run.ldy, run.ldy, 0);
   }
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   }
@@ -1863,7 +1828,8 @@ void launch_round_glu(const BlockMat& W, int K, float* y, int ldy, int rows, con
       const int resident = cache.get(k_round_blocks_q8<F, R, C, U, NW, 1, 1, void, void, true>, 32 * NW, smem);
       launch_dependent_smem(k_round_blocks_q8<F, R, C, U, NW, 1, 1, void, void, true>,
                             dim3(balanced_grid(groups, 1, resident)), dim3(32 * NW), smem, L, block_tables(), sc.q8,
-                            sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows, 0, RoundMore{}, glu);
+                            sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows, 0, RoundMore{}, glu,
+                            NoRuns{});
       return;
     }
   }
@@ -1871,7 +1837,7 @@ void launch_round_glu(const BlockMat& W, int K, float* y, int ldy, int rows, con
   static const int resident = resident_blocks(k_round_blocks_q8<F, R, C, U, GW, 0, 1, void, void, true>, 32 * GW, 0);
   launch_dependent(k_round_blocks_q8<F, R, C, U, GW, 0, 1, void, void, true>, dim3(balanced_grid(groups, 1, resident)),
                    dim3(32 * GW), L, block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y,
-                   ldy, rows, 0, RoundMore{}, glu);
+                   ldy, rows, 0, RoundMore{}, glu, NoRuns{});
 }
 
 // A configuration of the dp4a kernel (variants: blocks_round): R rows held, columns and groups ahead as it names them,
@@ -1900,7 +1866,7 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
     const int grid = balanced_grid(turns, NW / P, resident);
     launch_dependent_smem(k_round_blocks_q8<F, R, C, U, NW, 2, P, Fn, Fn2>, dim3(grid), dim3(32 * NW), smem, L,
                           block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows,
-                          int(accumulate), more, RoundGluArgs{});
+                          int(accumulate), more, RoundGluArgs{}, NoRuns{});
     return;
   } else if constexpr (S != 0) {
     static const int limit = optin_dynamic_smem(k_round_blocks_q8<F, R, C, U, NW, 1, P, Fn, Fn2>);
@@ -1911,7 +1877,7 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
       const int grid = balanced_grid(turns, NW / P, resident);
       launch_dependent_smem(k_round_blocks_q8<F, R, C, U, NW, 1, P, Fn, Fn2>, dim3(grid), dim3(32 * NW), smem, L,
                             block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows,
-                            int(accumulate), more, RoundGluArgs{});
+                            int(accumulate), more, RoundGluArgs{}, NoRuns{});
       return;
     }
   }
@@ -1920,7 +1886,7 @@ void launch_round(const BlockMat& W, int K, float* y, int ldy, int rows, bool ac
   const int grid = balanced_grid(turns, GW / P, resident);
   launch_dependent(k_round_blocks_q8<F, R, C, U, GW, 0, P, Fn, Fn2>, dim3(grid), dim3(32 * GW), L, block_tables(),
                    sc.q8, sc.q8_scale, sc.q8_sums, W.data, W.scales, W.rows, K, y, ldy, rows, int(accumulate), more,
-                   RoundGluArgs{});
+                   RoundGluArgs{}, NoRuns{});
 }
 
 template <class F>
@@ -2225,22 +2191,24 @@ void launch_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows,
   const Scratch& sc = scratch(L);
   const GroupRuns g = group_runs(runs, n, inputs, C, asked);
   if constexpr (S != 0) {
-    static const int limit = optin_dynamic_smem(k_round_group_q8<F, R, C, U, NW, 1, P>);
+    auto* const kernel = k_round_blocks_q8<F, R, C, U, NW, 1, P, void, void, false, true>;
+    static const int limit = optin_dynamic_smem(kernel);
     const size_t smem = size_t(inputs) * round_rows_bytes<F, R>(K);
     if (smem <= size_t(limit)) {
       static ResidentCache cache;
-      const int resident = cache.get(k_round_group_q8<F, R, C, U, NW, 1, P>, 32 * NW, smem);
+      const int resident = cache.get(kernel, 32 * NW, smem);
       const int grid = balanced_grid(g.turns, NW / P, resident);
-      launch_dependent_smem(k_round_group_q8<F, R, C, U, NW, 1, P>, dim3(grid), dim3(32 * NW), smem, L, block_tables(),
-                            sc.q8, sc.q8_scale, sc.q8_sums, K, rows, g);
+      launch_dependent_smem(kernel, dim3(grid), dim3(32 * NW), smem, L, block_tables(), sc.q8, sc.q8_scale,
+                            sc.q8_sums, nullptr, nullptr, 0, K, nullptr, 0, rows, 0, RoundMore{}, RoundGluArgs{}, g);
       return;
     }
   }
   constexpr int GW = S ? kRoundWarps : NW;  // the rows from global memory (P divides 8 as it divides NW)
-  static const int resident = resident_blocks(k_round_group_q8<F, R, C, U, GW, 0, P>, 32 * GW, 0);
+  auto* const kernel = k_round_blocks_q8<F, R, C, U, GW, 0, P, void, void, false, true>;
+  static const int resident = resident_blocks(kernel, 32 * GW, 0);
   const int grid = balanced_grid(g.turns, GW / P, resident);
-  launch_dependent(k_round_group_q8<F, R, C, U, GW, 0, P>, dim3(grid), dim3(32 * GW), L, block_tables(), sc.q8,
-                   sc.q8_scale, sc.q8_sums, K, rows, g);
+  launch_dependent(kernel, dim3(grid), dim3(32 * GW), L, block_tables(), sc.q8, sc.q8_scale, sc.q8_sums, nullptr,
+                   nullptr, 0, K, nullptr, 0, rows, 0, RoundMore{}, RoundGluArgs{}, g);
 }
 
 // The runs in dp4a configuration cfg; false, nothing run: a configuration in windows, or one not compiled for F.
