@@ -374,7 +374,8 @@ struct Scratch {
   float* row_scale = nullptr;
   float* run_sums = nullptr;
   // ... or, with inputs in 8 bits (W.q8), the rows as int8 [rows][K] and a scale per 32 [rows][K / 32]; a
-  // round's (up to 16 rows, q8_round_cap values; a group launch's inputs one after the other, gemm_blocks_round_group)
+  // round's (q8_round_cap values: 16 rows of k_max, or what ScratchRoom::round_q8 asks for past that: a group launch's
+  // inputs one after the other, gemm_blocks_round_group; a wide round's 17..FLYX_MAX_WIDE_ROWS rows, round_rows_from)
   // laid out for its kernel, with the scale times the sum of each
   // 16 integers [rows][K / 16].  Between GEMMs on the same stream, draft_pick's partitioned selector may reuse
   // q8 (up to q8_round_cap bytes) as temporary per-row candidate pool keys/indices.

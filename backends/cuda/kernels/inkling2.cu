@@ -5398,9 +5398,10 @@ __device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const fl
   }
 }
 
-// A CTA shares one load/dequantization of K and V between three query heads for a single row (2 CTAs/SM, zero
-// spills, zero inner-loop SMEM reads). For multi-row rounds (DSpark R=2..8), grid.x = rows runs identical
-// independent per-row CTAs sharing KV through L2 while guaranteeing bit-identical math to R=1 (Gate 4).
+// A block shares one load and dequantization of K and V between a KV head's three query heads for one row (2 blocks
+// an SM, no spills, no shared memory read in the key loop).  A round's rows (up to FLYX_MAX_WIDE_ROWS, of one
+// sequence or of several) are blocks of their own that share K and V through L2, a row's math the same whatever rows
+// run beside it (Gate 4).
 // A row owns absolute 16-key tiles starting with the tile containing its first visible key. Tile i goes to
 // slot i % splits (i relative to that first tile), and key j goes to warp j % 8.
 // A block's work for row `row` and KV head kvh: k_rel_round_gqa's, and k_rel_round_gqa_seqs' for its sequence (the
