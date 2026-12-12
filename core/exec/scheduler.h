@@ -213,8 +213,7 @@ class Scheduler {
   Start start(const std::shared_ptr<Job>& job, std::unique_ptr<Running>* out);
   // One unit of work for every running request the device is ready for.
   void advance_all();
-  // Several running: their next rounds in rounds of several sessions; *alone: no round was in flight behind them.
-  bool launch_rounds(bool* alone);
+  bool launch_rounds();  // several running: their next rounds in rounds of several sessions
   // The last events, the log line and the record of a request that ended.
   void finish(Running& r);
   void failed(Running& r, JobEvent ev);

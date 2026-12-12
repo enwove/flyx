@@ -897,8 +897,7 @@ void Scheduler::advance_all() {
   // Several: the rounds they would launch now go out together, the weights read once for all of them;
   // then each does what the device is ready for, none waited for.
   for (auto& r : running_) r->gen->set_alone(false);  // the time between its reads is others' rounds' too
-  bool alone = false;
-  bool worked = opt_.batch_rounds && launch_rounds(&alone);
+  bool worked = opt_.batch_rounds && launch_rounds();
   for (auto& r : running_) {
     if (r->gen->done()) continue;
     const int in_flight = r->gen->in_flight();
@@ -925,9 +924,8 @@ double Scheduler::turn_ms() const { return turn_host_ms_ + 0.5 * sleep_ms_; }
 // round of several sessions of the model takes (Engine::batch_rows(); core/speculation/batch_schedule.h). In step:
 // they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
-// than each keeping its own two in flight at its own times.  *alone: they go out with no round in flight behind
-// them.
-bool Scheduler::launch_rounds(bool* alone) {
+// than each keeping its own two in flight at its own times.
+bool Scheduler::launch_rounds() {
   for (auto& r : running_) {
     r->gen->set_batched(true);
     if (!r->gen->done() && r->gen->in_rounds() && !r->gen->round_ready()) return false;
@@ -1004,11 +1002,11 @@ bool Scheduler::launch_rounds(bool* alone) {
   }
   // These go out with none in flight behind them (every session's rounds read): the device has waited for the host
   // since the last ones ended (turn_ms).
-  *alone = true;
+  bool alone = true;
   for (auto& r : running_)
-    if (!r->gen->done() && r->gen->in_flight() > 0) *alone = false;
+    if (!r->gen->done() && r->gen->in_flight() > 0) alone = false;
   if (const double waited = os::now_ms() - first_read_ms_;
-      *alone && first_read_ms_ > 0 && waited < batch_cost_.target_ms(1))  // (longer: no turn, the sessions paused)
+      alone && first_read_ms_ > 0 && waited < batch_cost_.target_ms(1))  // (longer: no turn, the sessions paused)
     turn_host_ms_ = turn_host_ms_ > 0 ? 0.9 * turn_host_ms_ + 0.1 * waited : waited;
   first_read_ms_ = 0;
   const auto* api = engine_->api();
@@ -1127,7 +1125,7 @@ bool Scheduler::launch_rounds(bool* alone) {
   }
   if (shared) {
     ++launches_;
-    alone_launches_ += *alone;
+    alone_launches_ += alone;
   }
   return true;
 }
