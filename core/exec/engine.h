@@ -1369,6 +1369,12 @@ class Engine {
   };
   // pinned_before: the page-locked memory the process held before the load opened (host_pinned's usage).
   MemoryBounds plain_probe_bounds(uint64_t ram_now, int session_limit, uint64_t pinned_before) const;
+  // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
+  // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
+  // keeps in host memory, else 0.  Both load paths ask it: the legacy load of its drafter-free target before plain
+  // decoding's probe, the unified load of the model it finally opened.
+  int qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
+                             const std::string& backend_options, int ctx) const;
   // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
@@ -1559,6 +1565,9 @@ class Engine {
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
   plan::SessionPlan full_session_;
   uint64_t session_bill_epoch_ = 0;
+  // The QSA sink past which the automatic store rounds wherever a session keeps positions in host memory
+  // (qsa_auto_rounding_sink; 0: it never rounds here, or the options fix the store or its hosting).  qsa_rounds reads
+  // it so a layout change (plan_for_capacity, a request plan's placement) never changes the store's arithmetic.
   int qsa_auto_rounded_sink_ = 0;
   // The open options the load's estimates took once it fitted (make_open_options; their backend options apart, the
   // pointer set where they are used): what is asked of its placement after the load (the plain-probe record's bounds).

@@ -2095,9 +2095,38 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
   for (int wide : {0, 1}) test_joint_cache_bills(plain.api(), plain.model().desc(), wide);
-  const auto small = plain.plan_for_capacity(5120);
+  // The fixture's split: --kv-gpu 6144 of --max-ctx 8192 positions on the device, the rest read from host memory.
+  // A layout may give the split as one count or per cache; the fewest device positions of any cache is the split.
+  const int kv_gpu = opt.kv_gpu, max_ctx = opt.max_ctx, within_split = 5120, past_split = 7168;
+  require(kv_gpu == 6144 && max_ctx == 8192 && within_split < kv_gpu && kv_gpu < past_split && past_split < max_ctx,
+          "the QSA layout fixture splits 8192 positions at 6144");
+  auto least_device = [](const flyx_seq_layout& l) {
+    if (l.n_device_positions > 0 && l.device_positions_per_cache)
+      return *std::min_element(l.device_positions_per_cache, l.device_positions_per_cache + l.n_device_positions);
+    return l.device_positions;
+  };
+  auto split_at_kv_gpu = [&](const flyx_seq_layout& l) {
+    const int least = least_device(l);
+    return least <= kv_gpu && least < l.max_ctx;
+  };
+  const auto full = plain.full_session();
+  check(full.layout.max_ctx == max_ctx && split_at_kv_gpu(full.layout) && full.size.qsa_prompt_bytes > 0,
+        "the full QSA session holds 8192 positions and reads those past --kv-gpu 6144 from host memory (capacity " +
+            std::to_string(full.layout.max_ctx) + ", device " + std::to_string(least_device(full.layout)) + ")");
+  // 5120 lies within the device split: a shorter layout would drop the host QSA rounding, so the full plan returns.
+  const auto small = plain.plan_for_capacity(within_split);
+  check(small.layout.max_ctx == max_ctx && split_at_kv_gpu(small.layout) && small.size.qsa_prompt_bytes > 0,
+        "asking for 5120 QSA positions under --kv-gpu 6144 gives back the full 8192-position plan (capacity " +
+            std::to_string(small.layout.max_ctx) + ", device " + std::to_string(least_device(small.layout)) + ")");
   check(plain.full_session().size.qsa_prompt_bytes > 0 && small.size.qsa_prompt_bytes > 0,
         "shortening below the device split keeps the full plan's rounded QSA reads");
+  // 7168 lies past the device split: the store's rounding stays, so the session shortens.
+  const auto shortened = plain.plan_for_capacity(past_split);
+  check(shortened.layout.max_ctx == past_split && split_at_kv_gpu(shortened.layout) &&
+            shortened.size.qsa_prompt_bytes > 0,
+        "asking for 7168 QSA positions under --kv-gpu 6144 shortens the session to 7168 (capacity " +
+            std::to_string(shortened.layout.max_ctx) + ", device " + std::to_string(least_device(shortened.layout)) +
+            ")");
   std::vector<int32_t> prompt(80);
   for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = (i * 37 + 11) % 250;
   auto drafted_opt = opt;
@@ -2107,13 +2136,40 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   load_or_throw(drafted, moe, drafted_opt, "QSA: the same device split beside MTP");
   for (const bool sampled : {false, true}) {
     const auto req = make_text_req(prompt, 16, sampled);
-    Session s(&plain);
-    std::string err;
-    require(s.init(small, &err), err);
-    const auto want = fresh_generate(plain, req);
-    check(run_generate(plain, s, req) == want && fresh_generate(drafted, req) == want,
+    const std::string tokens = std::string(sampled ? "sampled" : "greedy") + " tokens";
+    std::vector<int32_t> want, on_small, on_drafted;
+    int small_capacity = 0;
+    {
+      // The 5120 session is held while the full one runs beside it, so the two may take different K/V homes.
+      Session s(&plain);
+      std::string err;
+      require(s.init(small, &err), "QSA 5120-position session (" + tokens + "): " + err);
+      small_capacity = s.capacity();
+      want = fresh_generate(plain, req);
+      on_small = run_generate(plain, s, req);
+      on_drafted = fresh_generate(drafted, req);
+    }
+    // Every comparison is made, whichever fails first.
+    check(small_capacity == max_ctx, "the session asked for 5120 positions holds the full 8192 (capacity " +
+                                         std::to_string(small_capacity) + ", " + tokens + ")");
+    check(on_small == want, "the session asked for 5120 positions preserves the full session's QSA " + tokens);
+    check(on_drafted == want, "the MTP load's QSA preserves the full session's " + tokens);
+    check(on_small == want && on_drafted == want,
           std::string("short-capacity and drafted QSA preserve the full session's ") + (sampled ? "sampled" : "greedy") +
               " tokens");
+    // The 7168 session opens only after the 5120 one is gone, so no more sessions are live at once than before.
+    int shortened_capacity = 0;
+    std::vector<int32_t> on_shortened;
+    {
+      Session s(&plain);
+      std::string err;
+      require(s.init(shortened, &err), "QSA 7168-position session (" + tokens + "): " + err);
+      shortened_capacity = s.capacity();
+      on_shortened = run_generate(plain, s, req);
+    }
+    check(shortened_capacity == past_split, "the session asked for 7168 positions holds 7168 (capacity " +
+                                                std::to_string(shortened_capacity) + ", " + tokens + ")");
+    check(on_shortened == want, "the QSA session shortened to 7168 preserves the full session's " + tokens);
   }
   {
     auto rounded = opt, exact = opt;

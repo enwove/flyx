@@ -2115,6 +2115,38 @@ Engine::MemoryBounds Engine::plain_probe_bounds(uint64_t ram_now, int session_li
   return out;
 }
 
+// None where the options fix the hosting (qsa_host) or an exact store, the context stays within the sink, there is no
+// device, or --kv-ram 0 keeps every position on the GPU.  Else the store the backend sizes for the hosted positions:
+// none (no QSA cache it would host) never rounds, and an automatic store rounds where the backend sizes it otherwise
+// than an exact one (it resolves auto to exact over FP8 K/V or head sizes its packed stores do not take).  An estimate
+// the backend does not give cannot rule a rounded store out.
+int Engine::qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
+                                   const std::string& backend_options, int ctx) const {
+  const auto qsa_host = interfaces::backend_opt_get(backend_options, "qsa_host");
+  const auto qsa_store = interfaces::backend_opt_get(backend_options, "qsa_host_store");
+  const int sink = first_qsa_sink(target);
+  if (!(sink > 0 && ctx > sink && device_.mem_total > 0 && opt_.kv_ram != 0 &&
+        (qsa_host.empty() || qsa_host == "auto") && qsa_store != "exact" && qsa_store != "0"))
+    return 0;
+  bool rounds = true;
+  opened.max_ctx = ctx;
+  flyx_load_estimate est{};
+  if (api_->estimate_load &&
+      api_->estimate_load(&target, &opened, device_.mem_free, device_.mem_total, &est) == 0) {
+    rounds = est.qsa_host_bytes_per_position > 0;
+    if (rounds && (qsa_store.empty() || qsa_store == "auto")) {
+      // The backend resolves auto to either an exact or a packed store. Ask it to size both.
+      const std::string base = interfaces::backend_opt_strip(backend_options, "qsa_host_store");
+      const std::string exact = base.empty() ? "qsa_host_store=exact" : base + ",qsa_host_store=exact";
+      opened.options = exact.c_str();
+      flyx_load_estimate exact_est{};
+      if (api_->estimate_load(&target, &opened, device_.mem_free, device_.mem_total, &exact_est) == 0)
+        rounds = est.qsa_host_bytes_per_position != exact_est.qsa_host_bytes_per_position;
+    }
+  }
+  return rounds ? sink : 0;
+}
+
 bool Engine::host_pinned(uint64_t* usage, uint64_t* cap) const {
   *usage = *cap = 0;
   return !api_ || !api_->host_pinned || api_->host_pinned(usage, cap) == 0;
@@ -2729,30 +2761,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
           est.wide_prefill_rows > 0)
         wide_prefill_ = {int(est.wide_prefill_rows), est.wide_prefill_free};
     }
-    const auto qsa_host = interfaces::backend_opt_get(clean_backend_opts, "qsa_host");
-    const auto qsa_store = interfaces::backend_opt_get(clean_backend_opts, "qsa_host_store");
     const int sink = first_qsa_sink(target.desc());
-    bool rounds = false;
-    if (sink > 0 && joint_ctx > sink && device_.mem_total > 0 && opt_.kv_ram != 0 &&
-        (qsa_host.empty() || qsa_host == "auto") && qsa_store != "exact" && qsa_store != "0") {
-      // An unavailable estimate cannot rule out a rounded store.
-      rounds = true;
-      flyx_load_estimate est{};
-      auto oo = make_open_options(target);
-      oo.max_ctx = joint_ctx;
-      if (api_->estimate_load && api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &est) == 0) {
-        rounds = est.qsa_host_bytes_per_position > 0;
-        if (rounds && (qsa_store.empty() || qsa_store == "auto")) {
-          // The backend resolves auto to either an exact or a packed store. Ask it to size both.
-          const std::string base = interfaces::backend_opt_strip(clean_backend_opts, "qsa_host_store");
-          const std::string exact = base.empty() ? "qsa_host_store=exact" : base + ",qsa_host_store=exact";
-          oo.options = exact.c_str();
-          flyx_load_estimate exact_est{};
-          if (api_->estimate_load(&target.desc(), &oo, device_.mem_free, device_.mem_total, &exact_est) == 0)
-            rounds = est.qsa_host_bytes_per_position != exact_est.qsa_host_bytes_per_position;
-        }
-      }
-    }
+    const bool rounds =
+        qsa_auto_rounding_sink(target.desc(), make_open_options(target), clean_backend_opts, joint_ctx) > 0;
     if (rounds) qsa_auto_rounded_sink_ = sink;
     const auto& desc = target.desc();
     const bool qsa_experts = sink > 0 && device_.mem_total > 0 &&
@@ -12374,6 +12385,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   loaded_open_ = build_open_opts(out.winner.gpu_layers, out.winner.gpu_experts_per_layer, opt_.max_ctx);
   loaded_open_text_ = clean_backend_opts;
   loaded_open_.options = nullptr;
+  // The automatic QSA store's rounding, asked as the legacy load asks it (load_impl's reset left 0), of the model this
+  // load finally opened at its context, K/V precision and backend options.  Without it qsa_rounds is false for every
+  // layout: plan_for_capacity shortened a session whose positions past the split were read rounded into one reading
+  // them all exactly, and a drafted load's plain probe recorded plain decoding as exact (the drafter's store exact).
+  {
+    flyx_open_options opened = loaded_open_;
+    opened.options = loaded_open_text_.c_str();
+    qsa_auto_rounded_sink_ = qsa_auto_rounding_sink(model_->desc(), opened, loaded_open_text_, opt_.max_ctx);
+  }
 
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
