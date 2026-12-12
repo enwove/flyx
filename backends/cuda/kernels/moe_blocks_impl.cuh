@@ -86,6 +86,17 @@ template <class F>
 constexpr bool kNoLocalTable<F, std::void_t<decltype(F::kNoLocalTable)>> = F::kNoLocalTable;
 
 template <class F, class = void>
+struct UnitLocalType {
+  using type = typename F::Local;
+  static constexpr bool custom = false;
+};
+template <class F>
+struct UnitLocalType<F, std::void_t<typename F::UnitLocal>> {
+  using type = typename F::UnitLocal;
+  static constexpr bool custom = true;
+};
+
+template <class F, class = void>
 constexpr bool kNoExternalScale = false;
 template <class F>
 constexpr bool kNoExternalScale<F, std::void_t<decltype(F::kNoExternalScale)>> = F::kNoExternalScale;
@@ -332,13 +343,8 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
                                                             mact);
     return;
   } else {
-    // IQ3_XXS at one column (gate/up pair) a warp decodes its units from the global table of signed rows instead of
-    // the block's shared tables: no table fill a block, a lookup a word (cuda_bench moe, RTX 5070 Ti: 1x1 7% faster at
-    // one row, 2 to 3% at 2 to 6; at two columns a warp it was 3 to 5% slower, so those keep the shared tables).  The
-    // same int8 values, so the same bits.
-    constexpr bool kSignedRows = std::is_same_v<F, FIQ3_XXS> && C == 1 && EXPLICIT_CONFIG;
     int e, nb;
-    __shared__ std::conditional_t<kSignedRows, FIQ3_XXS::SignedRows, typename F::Local> local;
+    __shared__ typename UnitLocalType<F>::type local;
     __shared__ int s_pids[BT];
     __shared__ int s_rids[BT];
 
@@ -366,11 +372,9 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
         s_rids[threadIdx.x] = IS_DOWN ? pid : (pid / top_k);
       }
     }
-    if constexpr (!kSignedRows) {
-      if constexpr (EXPLICIT_CONFIG) F::unit_tables(T, local);
-      else F::tables(T, local);
-    }
-    __syncthreads();  // the block's rows (s_pids, s_rids), and its tables where it has any
+    if constexpr (UnitLocalType<F>::custom || EXPLICIT_CONFIG) F::unit_tables(T, local);
+    else F::tables(T, local);
+    __syncthreads();  // the block's rows (s_pids, s_rids), and its tables
     resolve_expert_group(gt, e, W, D, RS);
 
     if constexpr (EXPLICIT_CONFIG && !DIRECT_R1) {

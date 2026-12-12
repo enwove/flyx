@@ -1819,13 +1819,13 @@ moe_gate_up = [
   { columns = 0, units = 0 },
 ]
 # `cuda_bench moe` down projection on Inkling-2-Mini's experts (E 128, top 8, H 2304, I 1152), RTX 5070 Ti:
-# Q4_K 4x1 leads original from 2 rows (-9% at 4 rows, -13% at 6, -16% at 8, -18% at 16);
-# IQ3_XXS 1x1 leads original at 1..4 rows (-7% to -16%) and 4x1 leads from 5 rows (-14% to -22%);
-# NVFP4 and Q8_0 keep original (1x2 at 1 row, 2x2 from 2 rows; 641..728 GB/s).
+# Q4_K 4x1 leads original from 2 rows (558..622 GB/s, -10% to -15% at 6..16 rows with coalesced 20 B unit loads);
+# IQ3_XXS (1 KB shared UnitLocal) takes 1x2 at 1 row (441 GB/s, -16% vs original) and 4x1 from 2 rows (382..425 GB/s,
+# -10% vs original at 8..16 rows); NVFP4 and Q8_0 keep original (1x2 at 1 row, 2x2 from 2 rows; 641..728 GB/s).
 moe_down = [
   { types = ["Q4_K"], rows = [1, 1], columns = 0, units = 0 },
   { types = ["Q4_K"], columns = 4, units = 1 },
-  { types = ["IQ3_XXS"], rows = [1, 4], columns = 1, units = 1 },
+  { types = ["IQ3_XXS"], rows = [1, 1], columns = 1, units = 2 },
   { types = ["IQ3_XXS"], columns = 4, units = 1 },
   { columns = 0, units = 0 },
 ]

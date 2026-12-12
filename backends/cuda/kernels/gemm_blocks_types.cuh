@@ -169,6 +169,11 @@ __device__ __forceinline__ uint32_t negate_where(uint32_t v, uint32_t signs) {
 }
 // Four bits (bit i for byte i) as bit 4 of their bytes.
 __device__ __forceinline__ uint32_t fifth_bits(uint32_t h) { return ((h * 0x00204081u) & 0x01010101u) << 4; }
+// Negate bytes of v whose sign bit in s4 (bits 0..3) is set; magnitudes in v fit in int8 without overflow.
+__device__ __forceinline__ uint32_t negate_bits4(uint32_t v, uint32_t s4) {
+  const uint32_t m = ((s4 * 0x00204081u) & 0x01010101u) * 0xFFu;
+  return __vsub4(v ^ m, m);
+}
 // A word's four low nibbles (of its bytes) through a table of two values a byte of two nibbles.
 __device__ __forceinline__ uint32_t nibbles_through(const uint16_t* pairs8, uint32_t x) {
   return uint32_t(pairs8[nibble_pair(x)]) | uint32_t(pairs8[nibble_pair(x >> 16)]) << 16;
@@ -924,6 +929,7 @@ struct FQ4_K {
   static constexpr int kDtype = FLYX_DT_GGML_Q4_K, kValues = 256, kBytes = 144, kSkip = 0, kStride = 144;
   static constexpr int kScales = 2, kS0 = 0, kS1 = 2, kPlanes = 2;
   static constexpr int kFlatRun = 32;  // the second plane: one value per 32 weights
+  static constexpr bool kNoLocalTable = true;  // unit_codes extracts nibbles directly: no shared tables or barrier
   using Local = KTables;
   static __device__ __forceinline__ void unit_tables(const Tables&, Local&) {}  // unit_codes extracts nibbles directly
   static __device__ __forceinline__ void tables(const Tables& T, Local& L) {
@@ -972,24 +978,45 @@ struct FQ4_K {
     const uint32_t g = n.groups[G >> 1];
     *f = d0 * float(byte_of(g, G & 1)), *m = -d1 * float(byte_of(g, 2 + (G & 1)));
   }
+  // Coalesced 8-lane unit load across a 144 B block_q4_K (zero load amplification: 140 B vs 384 B, 20 B Unit vs 44 B):
+  // lane G loads 16 contiguous bytes p + 16 + 16 * G (8 lanes = 128 B qs) and lanes 0..2 load the 12 scale bytes;
+  // unit_codes exchanges the partner half with lane ^ 1 and unit_factors broadcasts scales across the 8-lane block.
   struct Unit {
-    uint4 q[2];     // the 32 bytes whose low or high nibbles the group's codes are
-    uint32_t s[3];  // the 12 scale bytes
+    uint32_t q[4];
+    uint32_t s;
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int G) {
-    const uint8_t* q = p + 16 + 32 * (G >> 1);
-    const uint4 head = ld128(p);
-    return {{ld128(q), ld128(q + 16)}, {head.y, head.z, head.w}};
+    const uint4 v = ld128(p + 16 + 16 * G);
+    const uint32_t sw = G < 3 ? ld32(p + 4 + 4 * G) : 0u;
+    return {{v.x, v.y, v.z, v.w}, sw};
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int G, uint32_t* w) {
-    nibble_half_codes(u.q, 4 * (G & 1), w);
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int G, uint32_t* w) {
+    const unsigned mask = __activemask();
+    const int shift = 4 * (G & 1);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t mine = u.q[i];
+      const uint32_t peer = __shfl_xor_sync(mask, mine, 1);
+      const uint32_t lo = (G & 1) ? peer : mine;
+      const uint32_t hi = (G & 1) ? mine : peer;
+      w[i] = (lo >> shift) & 0x0F0F0F0Fu;
+      w[4 + i] = (hi >> shift) & 0x0F0F0F0Fu;
+    }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int G, float d0, float d1, float* f, float* m) {
+    const unsigned mask = __activemask();
+    const int base = (threadIdx.x & 31) & ~7;
+    uint32_t s[3];
+    s[0] = __shfl_sync(mask, u.s, base);
+    s[1] = __shfl_sync(mask, u.s, base + 1);
+    s[2] = __shfl_sync(mask, u.s, base + 2);
     uint32_t scale, minimum;
-    k_scale_min(u.s, G, &scale, &minimum);
+    k_scale_min(s, G, &scale, &minimum);
     f[0] = d0 * float(scale), m[0] = -d1 * float(minimum);
   }
 };
+static_assert(sizeof(FQ4_K::Unit) == 20, "FQ4_K::Unit");
 static_assert(sizeof(block_q4_K) == 144 && offsetof(block_q4_K, scales) == 4 && offsetof(block_q4_K, qs) == 16,
               "block_q4_K");
 
@@ -1540,18 +1567,24 @@ struct FIQ3_XXS {
       w[2 * j + 1] = negate_where(pick(T.iq3_s8[0][0], T.iq3_s8[0][1], L.rows[(rows >> 8) & 0xFFu]), signs.y);
     }
   }
-  // The same words from the global table of signed rows (BlockTables::iq3xxs_signed_rows): a lookup a word, no
-  // per-block tables.  A code's eighth sign is its seven bits' parity, as in the MmaLocal codes() above.
-  struct SignedRows {};
-  static __device__ __forceinline__ void unit_codes(const Tables& T, const SignedRows&, const Unit& u, int,
+  // Compact 1 KB shared table for unit_codes (dp4a MoE kernels): unsigned 4-byte magnitude rows from
+  // T.iq3xxs_signed_rows[0..255] with inline 4-ALU sign negation (negate_bits4), replacing both the 16 KB
+  // global __ldg table (which thrashed L1 on multi-column/multi-row tiles) and Local's 1.8 KB signs+rows+pick path.
+  struct UnitLocal {
+    uint32_t u32_rows[256];
+  };
+  static __device__ __forceinline__ void unit_tables(const Tables& T, UnitLocal& L) {
+    fetch(L.u32_rows, T.iq3xxs_signed_rows, 256);
+  }
+  static __device__ __forceinline__ void unit_codes(const Tables&, const UnitLocal& L, const Unit& u, int,
                                                     uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t rows = u.rows[j >> 1] >> (16 * (j & 1));
       const uint32_t code = (u.aux >> (7 * j)) & 127u;
       const uint32_t signs = code | (__popc(code) & 1u) << 7;
-      w[2 * j] = __ldg(&T.iq3xxs_signed_rows[(rows & 0xFFu) | (signs & 15u) << 8]);
-      w[2 * j + 1] = __ldg(&T.iq3xxs_signed_rows[((rows >> 8) & 0xFFu) | (signs >> 4) << 8]);
+      w[2 * j] = negate_bits4(L.u32_rows[rows & 0xFFu], signs & 15u);
+      w[2 * j + 1] = negate_bits4(L.u32_rows[(rows >> 8) & 0xFFu], signs >> 4);
     }
   }
   static __device__ __forceinline__ void unit_factors(const Unit& u, int, float d0, float, float* f, float* m) {
