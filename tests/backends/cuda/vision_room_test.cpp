@@ -7,7 +7,10 @@
 //     page up to what holds the plan's every row (with the vision weights on the GPU, and on disk with a staging slot);
 //   - with one (a prefill plan lowered), it borrows the workspace: with no free memory at all, an image the workspace
 //     holds encodes and one of more is refused;
-//   - a strata session whose copy overlays the workspace gets it back after an image borrowed it, its tokens unchanged.
+//   - a strata session whose copy overlays the workspace gets it back after an image borrowed it, its tokens unchanged;
+//   - a pass's multimodal inputs (an image's embedding rows, their indices, 3-D positions) live in the row buffers the
+//     plan's quote prices: a temporary plan's own buffers carve them, and a pass of image rows on it allocates nothing
+//     (memory()'s workspace unchanged, the plan's within prefill_carried_workspace); the text model carves none.
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -351,6 +354,89 @@ void borrow_keeps_session() {
   api->close(v.bm);
 }
 
+// A temporary prefill plan (own row buffers: a loan's or a wider pass's, the unified planner's own_row_buffers) on the
+// tiny VLM and on its text model alone.  Before the inputs were carved with the rows, a temporary plan's buffers held
+// none and the pass grew the model's staging by kPass * (4 H + 28) bytes past the quote, on the device, unpriced.
+void inputs_in_row_buffers() {
+  constexpr int kPass = 128;
+  for (const bool vision : {true, false}) {
+    TinyVlm vlm(false, vision);
+    const flyx_backend_api* api = flyx_backend_get_api();
+    const std::string name = vision ? "pass inputs, the VLM" : "pass inputs, its text model";
+    flyx_open_options oo{};
+    oo.max_ctx = 256;
+    oo.kv_fp8 = 0;
+    if (vision) {
+      oo.vision_device = FLYX_VISION_DEV_GPU;
+      oo.vision_quant = FLYX_VISION_QUANT_EXACT;
+    }
+    flyx_bmodel* bm = nullptr;
+    if (api->open(&vlm.desc, &oo, &bm) != 0) {
+      check(false, name + ": open: " + api->last_error());
+      continue;
+    }
+    std::vector<flyx_node> nodes = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0}, {FLYX_NODE_RUN, 2, 0, 0},
+                                    {FLYX_NODE_CONTEXT, 6, 0, 0}, {FLYX_NODE_RUN, 3, 1, 0}};
+    flyx_program pp{FLYX_PHASE_PREFILL, 0, kPass, int32_t(nodes.size()), nodes.data()};
+    pp.temporary = 1;
+    pp.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    uint64_t quote = 0, per_row = 0;
+    check(api->prefill_carried_workspace(bm, &pp, &quote, &per_row) == 0,
+          name + ": prefill_carried_workspace: " + api->last_error());
+    flyx_memory_info before{}, lowered{}, after{};
+    check(api->memory(bm, &before) == 0, name + ": memory");
+    flyx_plan* plan = nullptr;
+    if (api->lower(bm, &pp, &plan) != 0) {
+      check(false, name + ": lower: " + api->last_error());
+      api->close(bm);
+      continue;
+    }
+    check(api->memory(bm, &lowered) == 0, name + ": memory");
+    const flyx::cuda::RowBufs& own = plan->owned_prefill_bufs;
+    check(plan->owned_prefill_alloc != nullptr, name + ": a temporary plan has row buffers of its own");
+    check(vision == (own.in_embeds && own.in_embed_rows && own.in_pos3d),
+          name + (vision ? ": its row buffers carve the pass inputs" : ": its row buffers carve no pass inputs"));
+    check(lowered.workspace - before.workspace <= quote,
+          name + ": the plan's buffers (" + std::to_string(lowered.workspace - before.workspace) +
+              " bytes) within prefill_carried_workspace's quote (" + std::to_string(quote) + ")");
+
+    // A pass of kPass rows, every one an embedding row (an image's), with its 3-D positions on the VLM.
+    flyx_seq* seq = nullptr;
+    if (api->seq_new(bm, oo.max_ctx, &seq) != 0) {
+      check(false, name + ": seq_new: " + api->last_error());
+      api->plan_free(plan);
+      api->close(bm);
+      continue;
+    }
+    std::vector<int32_t> tokens(kPass), rows(kPass), pos(size_t(kPass) * 3);
+    std::vector<float> embeds(size_t(kPass) * TinyVlm::kH);
+    for (int i = 0; i < kPass; ++i) {
+      tokens[size_t(i)] = int32_t((i * 11 + 5) % (TinyVlm::kV - 1));
+      rows[size_t(i)] = i;
+      pos[size_t(i) * 3 + 0] = 0;
+      pos[size_t(i) * 3 + 1] = i / 8;
+      pos[size_t(i) * 3 + 2] = i % 8;
+    }
+    for (size_t i = 0; i < embeds.size(); ++i) embeds[i] = 0.02f * std::sin(0.37f * float(i));
+    flyx_prefill_input in{};
+    in.tokens = tokens.data();
+    in.n = kPass;
+    in.n_embeds = kPass;
+    in.embeds = embeds.data();
+    in.embed_rows = rows.data();
+    in.pos_3d = vision ? pos.data() : nullptr;
+    check(api->prefill_ex(plan, seq, &in, nullptr) == 0, name + ": a pass of image rows: " + api->last_error());
+    check(api->memory(bm, &after) == 0, name + ": memory");
+    if (vision)
+      check(after.workspace == lowered.workspace,
+            name + ": the pass allocates nothing past the plan's buffers (workspace " +
+                std::to_string(lowered.workspace) + " -> " + std::to_string(after.workspace) + " bytes)");
+    api->seq_free(seq);
+    api->plan_free(plan);
+    api->close(bm);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -363,5 +449,6 @@ int main() {
   vision_room_holds(FLYX_VISION_DEV_GPU, "on the GPU");
   vision_room_holds(FLYX_VISION_DEV_DISK, "on disk (a staging slot)");
   borrow_keeps_session();
+  inputs_in_row_buffers();
   return flyx::test::finish("vision_room_test");
 }

@@ -106,7 +106,8 @@ inline void flash_gqa_split_append_critical_widths(int sku, int nh, int nkv, int
 //   fixed + w * per_row >= align_up(raw_set_bytes(w), vmm_gran) + extra_bytes(w)
 // for every integer width w in [1, w_max], including VMM granularity alignment, with exact fit at
 // w_max and at the tightest concave band boundary.
-// `unaligned_bytes_at(w)` returns prefill_set_bytes(w) + qsa_stage_cap + prefill_inputs_bytes(w),
+// `unaligned_bytes_at(w)` returns prefill_set_bytes(w) + qsa_stage_cap (a vision model's multimodal inputs are in
+// the set's carried buffers),
 // and `aligned_bytes_at(w)` returns prefill_rows_bytes(w) (which aligns prefill_set_bytes to vmm_gran).
 template <class UnalignedFn, class AlignedFn>
 inline void prefill_linear_upper_envelope(std::vector<int> widths, int w_max, uint64_t vmm_gran,

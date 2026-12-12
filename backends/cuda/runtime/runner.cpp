@@ -676,12 +676,19 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         rows = sub_rows_of.data();
       }
       const size_t need_e = size_t(in->n_embeds) * size_t(m->hidden);
-      reserve_prefill_inputs(m, in->n_embeds, 0);
-      CK(cudaMemcpyAsync(m->prefill_embeds, in->embeds, need_e * sizeof(float), cudaMemcpyHostToDevice, s->st));
-      CK(cudaMemcpyAsync(m->prefill_embed_rows, rows, size_t(in->n_embeds) * sizeof(int32_t),
-                         cudaMemcpyHostToDevice, s->st));
-      ps.embeds = m->prefill_embeds;
-      ps.embed_rows = m->prefill_embed_rows;
+      // A vision model's plan carved them for its every row (RowBufs::in_embeds, priced with the row buffers); a
+      // model without an encoder given embeds grows the model's own (reserve_prefill_inputs).
+      float* embeds = bufs->in_embeds;
+      int32_t* embed_rows = bufs->in_embed_rows;
+      if (!embeds) {
+        reserve_prefill_inputs(m, in->n_embeds, 0);
+        embeds = m->prefill_embeds;
+        embed_rows = m->prefill_embed_rows;
+      }
+      CK(cudaMemcpyAsync(embeds, in->embeds, need_e * sizeof(float), cudaMemcpyHostToDevice, s->st));
+      CK(cudaMemcpyAsync(embed_rows, rows, size_t(in->n_embeds) * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
+      ps.embeds = embeds;
+      ps.embed_rows = embed_rows;
       ps.n_embeds = in->n_embeds;
       if (split) ps.embed_lo = embed_lo.data();
     }
@@ -690,7 +697,11 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     std::vector<int32_t> pos3d_host;  // kept alive until sync_stream(s) below
     if (in->pos_3d) {
       const size_t need_p = size_t(n) * 6;  // [pos_3d (3*n) | mtp_pos_3d (3*n)]
-      reserve_prefill_inputs(m, 0, n);
+      int32_t* pos3d = bufs->in_pos3d;  // as the embeds above
+      if (!pos3d) {
+        reserve_prefill_inputs(m, 0, n);
+        pos3d = m->prefill_pos3d;
+      }
       pos3d_host.resize(need_p);
       std::memcpy(pos3d_host.data(), in->pos_3d, size_t(n) * 3 * sizeof(int32_t));
       int32_t* mtp_p = pos3d_host.data() + size_t(n) * 3;
@@ -703,9 +714,9 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
         mtp_p[0] = mtp_p[1] = mtp_p[2] = prev;
       }
       if (n > 1) std::memcpy(mtp_p + 3, in->pos_3d, size_t(n - 1) * 3 * sizeof(int32_t));
-      CK(cudaMemcpyAsync(m->prefill_pos3d, pos3d_host.data(), need_p * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
-      ps.pos_3d = m->prefill_pos3d;
-      ps.mtp_pos_3d = m->prefill_pos3d + size_t(n) * 3;
+      CK(cudaMemcpyAsync(pos3d, pos3d_host.data(), need_p * sizeof(int32_t), cudaMemcpyHostToDevice, s->st));
+      ps.pos_3d = pos3d;
+      ps.mtp_pos_3d = pos3d + size_t(n) * 3;
     }
     // A prefill reads the caches through the stagings: the copy at home in host memory.
     s->copy_home(false);

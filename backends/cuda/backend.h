@@ -529,6 +529,11 @@ struct RowBufs {
   float *x = nullptr, *h = nullptr, *proj = nullptr, *act = nullptr, *gdn_o = nullptr, *qbuf = nullptr,
         *part = nullptr, *attn_state = nullptr, *split_state = nullptr, *feats = nullptr, *tap_stage = nullptr,
         *cx = nullptr, *ckv = nullptr, *mcat = nullptr, *mx = nullptr, *mhn = nullptr;
+  // A multimodal pass's inputs where the model has a vision encoder (carve_prefill; null in a session's own rows and
+  // in a model without one): the embedding rows, their row indices and the rows' 3-D positions (the pass's and its
+  // MTP step's three each), for every row of the whole pass (never a sub-pass's), in the row buffers a pass borrows.
+  float* in_embeds = nullptr;
+  int32_t *in_embed_rows = nullptr, *in_pos3d = nullptr;
   float* lora = nullptr;  // the target's adapters' first products (RowNeeds::lora a row; none without adapters)
   float* lora_part = nullptr;  // their slices' sums (lora_down_rows; RowNeeds::lora_part a row, kLoraEarlyRows rows)
   float* pli = nullptr;  // the pass's per-layer inputs (RowNeeds::per_layer a row; Gemma 4's E2B / E4B)
@@ -1207,7 +1212,8 @@ struct flyx_bmodel : ModelAllocations {
   void *qsa_stage_enc_k[2]{}, *qsa_stage_enc_v[2]{};
   int* qsa_stage_map = nullptr;
   bool qsa_stage_ready() const { return qsa_stage_held.load(std::memory_order_acquire) > 0 && qsa_stage_map != nullptr; }
-  // Reusable device staging for multimodal prefill_ex (guarded by prefill_mu; allocated lazily on first VLM prefill).
+  // Device staging for multimodal prefill_ex where the plan's row buffers carve none (a model without a vision encoder
+  // given embeds: RowBufs::in_embeds), grown on such a pass (guarded by prefill_mu; memory() counts it).
   float* prefill_embeds = nullptr;
   size_t prefill_embeds_cap = 0;
   int32_t* prefill_embed_rows = nullptr;

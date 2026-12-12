@@ -666,18 +666,11 @@ bool has_vision_stem(const flyx_bmodel* m) {
   return false;
 }
 
-// The multimodal staging carve_prefill_rows reserves beside passes of `rows` rows where the model has a vision
-// encoder (reserve_prefill_inputs, as memory() counts it in the workspace); 0 without one.
-size_t prefill_inputs_bytes(const flyx_bmodel* m, int rows) {
-  if (rows <= 0 || !has_vision_stem(m)) return 0;
-  const size_t r = size_t(rows);
-  return r * size_t(m->hidden) * sizeof(float) + r * sizeof(int32_t) + r * kPosition3dInts * sizeof(int32_t);
-}
 }  // namespace
 
-// The model's buffers for a multimodal pass's inputs, grown to hold embed_rows embedding rows with their row
-// indices and position_rows rows of 3-D positions (two sets of three); 0 leaves a buffer as it is.  Under
-// prefill_mu.
+// The model's buffers for a multimodal pass's inputs where the plan's row buffers carve none (RowBufs::in_embeds: a
+// model without a vision encoder given embeds), grown to hold embed_rows embedding rows with their row indices and
+// position_rows rows of 3-D positions (two sets of three); 0 leaves a buffer as it is.  Under prefill_mu.
 void reserve_prefill_inputs(flyx_bmodel* m, size_t embed_rows, size_t position_rows) {
   const size_t need_e = embed_rows * size_t(m->hidden);
   if (need_e > m->prefill_embeds_cap) {
@@ -730,12 +723,26 @@ std::vector<int> layer_major_boundaries(int rows, const LayerMajor& lm, int posi
 }
 
 namespace {
+size_t pass_input_bytes(const flyx_bmodel* m, int rows) {
+  return size_t(rows) * (size_t(m->hidden) * sizeof(float) + (1 + kPosition3dInts) * sizeof(int32_t));
+}
+
 template<class Alloc>
 void carve_prefill(const flyx_bmodel* m, int rows, LayerMajor* lm, RowBufs* buffers, Alloc&& take,
                    uint64_t* carried_bytes = nullptr) {
   alloc_rows(m, lm->sub_rows ? lm->sub_rows : rows, true, buffers, take, lm->sub_rows ? lm : nullptr,
              carried_bytes, lm->sub_rows ? rows : 0);
   if (lm->sub_rows) lm->params = static_cast<DevParams*>(take(size_t(lm->slots) * sizeof(DevParams)));
+  // A vision encoder's pass inputs (RowBufs::in_embeds) for every row of the pass, sub-passes or not: in the set, so
+  // every quote of it (prefill_carried_bytes: the shared buffers' and a temporary plan's own, prefill_workspace, the
+  // load estimate's rows) holds them and a pass with an image's rows allocates nothing.  None without an encoder.
+  if (has_vision_stem(m)) {
+    // One trailing allocation. The two index arrays only require int32 alignment.
+    auto* inputs = static_cast<uint8_t*>(take(pass_input_bytes(m, rows)));
+    buffers->in_embeds = reinterpret_cast<float*>(inputs);
+    buffers->in_embed_rows = reinterpret_cast<int32_t*>(inputs + size_t(rows) * m->hidden * sizeof(float));
+    buffers->in_pos3d = buffers->in_embed_rows + rows;
+  }
 }
 }  // namespace
 
@@ -1483,8 +1490,8 @@ LayerMajor layer_major_for_rows(flyx_bmodel* m, int rows, std::optional<bool> fo
   return prefill_layout(m, rows, layer_major_sub_rows(m), m->layer_major);
 }
 
-// The buffers of `rows` rows carved from `base`, the scratch header a strata session's use dirties noted, and the
-// multimodal staging where the model has vision blocks (so memory() reports it before planning).
+// The buffers of `rows` rows carved from `base` (a vision model's multimodal inputs among them), the scratch header a
+// strata session's use dirties noted.
 void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
   size_t off = 0;
   auto carve = [&](size_t bytes) {
@@ -1511,7 +1518,6 @@ void carve_prefill_rows(flyx_bmodel* m, int rows, void* base, LayerMajor lm) {
       m->prefill_zero_bytes = size_t(hi - lo);
     }
   }
-  if (has_vision_stem(m)) reserve_prefill_inputs(m, rows, rows);
 }
 
 // The addresses a slab reserves: room for passes of 4,096 rows (the widest a request's plan takes on its own), or of
@@ -1594,8 +1600,8 @@ namespace {
 uint64_t workspace_bytes(const flyx_bmodel* m, int rows, int sub) {
   const size_t gran = vmm_granularity();
   const size_t buffers = (prefill_set_bytes(m, rows, sub) + gran - 1) / gran * gran;
-  // QSA staging has its own ledger. The row slab and the input staging grow with the plan's width.
-  return size_add(buffers, prefill_inputs_bytes(m, rows));
+  // QSA staging has its own ledger. The row slab (a vision model's pass inputs in it) grows with the plan's width.
+  return buffers;
 }
 
 uint64_t workspace_budget(const flyx_bmodel* m) {
@@ -1806,7 +1812,11 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
         const LayerMajor lm = prefill_layout(m, w, 0, m->layer_major);
         const size_t raw_set =
             size_add(prefill_carried_bytes(m, w, lm, nullptr), prefill_max_workspace_bytes(m, w, 0));
-        return uint64_t(raw_set + m->qsa_stage_cap_bytes + prefill_inputs_bytes(m, w));
+        // The inputs end the carried slab. Its granule rounding absorbs the last allocation's
+        // padding, so the smooth curve uses the exact input size, as it did for standalone inputs.
+        const size_t tail = has_vision_stem(m) ? pass_input_bytes(m, w) : 0;
+        const size_t pad = (256 - tail % 256) % 256;
+        return uint64_t(raw_set - pad + m->qsa_stage_cap_bytes);
       },
       [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
