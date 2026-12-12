@@ -23,6 +23,12 @@
 // record's) inside the key's VA, and a pass step refuses its planes until a manifest of its own geometry is published;
 // then they are used.  With that short layout published and the short owner freed, a longer OWNER still binds (the VA
 // holds it) at the price the load's layout gave, and its steps refuse the short record.
+// Then the paged 2-bit draft's lazy strata scratch at a short capacity (paged_draft_scratch_case): the tiny model
+// published with kv_draft objects quotes LIVE at least that scratch more than published without, while the live build
+// holds none of it until the draft activates (ensure_paged_strata_scratch).
+// Then, on a model with ShortConv layers (the second file, the tiny Inkling-2), an OWNER's rewind into its last round
+// after an OFF session's plan kept its state off the device: taken, its windows folded in their host copies exactly as
+// the kernel folds them on the device (owner_rewind_under_off_home_case).
 // Needs a GPU with CUDA VMM (skipped, 77, without).
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
@@ -94,10 +100,12 @@ struct PagedModel {
 
 // Publishes `model`'s manifest for a session of `geometry` (`context` positions; fp8 or binary16 target caches) as the
 // load's VA reservation (no weight migration, no pool prewarm: the objects' fixed VAs).  An object of a key already
-// reserved keeps its VA and takes the manifest's logical bytes.  false: *why says which step refused.
+// reserved keeps its VA and takes the manifest's logical bytes.  `kv_draft`: the manifest also declares the global
+// caches' 2-bit draft objects (ManifestRequest::kv_draft, the engine's unless --kv-method exact).  false: *why says
+// which step refused.
 bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
                          std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context, bool fp8,
-                         std::string* why) {
+                         std::string* why, bool kv_draft = false) {
   flyx::interfaces::ManifestRequest req;
   req.phase = flyx::interfaces::ManifestPhase::prefill;
   req.order = flyx::interfaces::ManifestOrder::pass_by_pass;
@@ -106,7 +114,7 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
   req.context = context;
   req.speculation = false;
   req.kv_fp8 = fp8;
-  req.kv_draft = false;
+  req.kv_draft = kv_draft;
   req.kv_geometry = std::move(geometry);
   const flyx::interfaces::ResourceManifest manifest =
       model.model_tree() ? model.generate_tree_manifest(req).manifest : model.resource_manifest(req);
@@ -137,9 +145,9 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
 }
 
 // Opens `model` on the backend and publishes its manifest, sized from the primary OWNER session's geometry, as the
-// load's VA reservation.  false: *why says which step refused.
+// load's VA reservation (with the 2-bit draft objects when `kv_draft`).  false: *why says which step refused.
 bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& model, PagedModel* p, std::string* why,
-                bool fp8 = false) {
+                bool fp8 = false, bool kv_draft = false) {
   p->api = api;
   flyx_open_options opts{};
   opts.max_ctx = kCtx;
@@ -151,7 +159,7 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
   flyx_seq_size size{};
   std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry;
   if (!flyx::query_seq_geometry(api, p->m, layout_of(FLYX_PAGED_KV_OWNER), &size, &geometry, why)) return false;
-  if (!publish_reservation(api, model, p->m, geometry, kCtx, fp8, why)) return false;
+  if (!publish_reservation(api, model, p->m, geometry, kCtx, fp8, why, kv_draft)) return false;
   if (!p->m->paged) {
     *why = "set_resource_plan made no paged runtime";
     return false;
@@ -940,6 +948,21 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
   }
   std::printf("%s: %d of %zu plane ranges without device pages, read from their host copies\n", at.c_str(), unmapped,
               ranges.size());
+  // The case's premise, asserted: under the load's reservation alone (its own plan unpublished) the owner's planes have
+  // no device pages, so the host routes below run (a range of a linear cache among them, for the refusals at the end).
+  check(unmapped > 0, at + ": planes without device pages under the load's reservation (the host routes are tested)");
+  check(std::any_of(ranges.begin(), ranges.end(), [](const Range& r) { return !r.device && !r.ring; }),
+        at + ": a linear cache's range among them");
+  // Each range's home as a save reads it (paged_range_home), and the pointer the kernels hold names unmapped VA exactly
+  // for the host-homed ones.
+  for (const Range& r : ranges) {
+    const paged::PagedHome home = paged::paged_range_home(p.m, r.id, r.off, r.bytes);
+    check(home == (r.device ? paged::PagedHome::device : paged::PagedHome::host),
+          at + ": '" + table.get(r.id).name + "' [" + std::to_string(r.off) + ", +" + std::to_string(r.bytes) +
+              ") is read from " + (r.device ? "its device pages" : "its committed host copy"));
+    check(paged::paged_range_unmapped(p.m, table.current_device_ptr(r.id, r.off, r.bytes), r.bytes) == !r.device,
+          at + ": paged_range_unmapped names the host-homed ranges' VA, and only theirs");
+  }
   set_params(s, kPos, 0, s->round);
   check(s->position == kPos, at + ": the sequence at 37");
 
@@ -968,6 +991,11 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
       table.clear_host_valid(r.id);
     }
   }
+  for (const Range& r : ranges)
+    if (!r.device)
+      check(paged::paged_range_home(p.m, r.id, r.off, r.bytes) == paged::PagedHome::none &&
+                !table.get(r.id).host_range_valid(r.off, r.bytes),
+            at + ": a wiped host-homed range has no home (no valid read) before the load");
   check(api->rewind(s, 0, 0) == 1 && s->position == 0, at + ": reset to 0");
   rc = no_throw([&] { return api->snapshot_load(s, &snap.view, need, 0); }, &threw);
   check(rc == kPos && !threw, at + ": snapshot_load to 37 (rc " + std::to_string(rc) + ": " +
@@ -979,7 +1007,9 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
                 cudaSuccess,
             at + ": read back");
     } else {
-      check(table.get(r.id).host_range_valid(r.off, r.bytes), at + ": the restored host range is committed again");
+      check(table.get(r.id).host_range_valid(r.off, r.bytes) &&
+                paged::paged_range_home(p.m, r.id, r.off, r.bytes) == paged::PagedHome::host,
+            at + ": the restored host range is committed again (its home the host copy)");
       std::memcpy(got.data(), table.get(r.id).host_ptr() + r.off, r.bytes);
     }
     check(got == r.want, at + ": '" + table.get(r.id).name + "' [" + std::to_string(r.off) + ", +" +
@@ -991,11 +1021,11 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
   // load writes its every slot).
   const auto host_range =
       std::find_if(ranges.begin(), ranges.end(), [](const Range& r) { return !r.device && !r.ring; });
-  if (host_range == ranges.end()) {
-    std::printf("%s: every plane mapped under this plan: the no-home refusals are not reached here\n", at.c_str());
-    return;
-  }
+  if (host_range == ranges.end())
+    return check(false, at + ": no host-homed range of a linear cache: the no-home refusals cannot be tested");
   table.clear_host_valid(host_range->id);
+  check(paged::paged_range_home(p.m, host_range->id, host_range->off, host_range->bytes) == paged::PagedHome::none,
+        at + ": the dropped range has no home (an invalid read)");
   rc = no_throw([&] { return api->snapshot_save(s, 0, 0, &again.view, need); }, &threw);
   std::string err = rc < 0 ? api->last_error() : "";
   check(!threw && rc < 0 && err.find("neither device pages nor a committed host copy") != std::string::npos,
@@ -1020,9 +1050,25 @@ void owner_snapshot_restore_case(const flyx_backend_api* api, const flyx::interf
 // their step uses are dropped with them: no pass executes this manifest's steps, so walk/flatten emit no
 // allocate/pull piece for a lent plane and nothing can map it. A geometry stating no visit planes (an OFF session's)
 // has no such object to lend, so this changes nothing there.
+// The general form: `lend(object)` says which of the visits' K/V planes, packed copies and ShortConv windows are lent
+// (none: every one resident).
+template <class Lend>
+bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
+                                 std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
+                                 Lend&& lend, std::string* why);
+
 bool publish_decode_plan(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
                          std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
                          bool planes_resident, std::string* why) {
+  return publish_decode_plan_lending(
+      api, model, m, std::move(geometry), context,
+      [&](const flyx::interfaces::ResourceObject&) { return !planes_resident; }, why);
+}
+
+template <class Lend>
+bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interfaces::Model& model, flyx_bmodel* m,
+                                 std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry, int32_t context,
+                                 Lend&& lend, std::string* why) {
   flyx::interfaces::ManifestRequest req;
   req.phase = flyx::interfaces::ManifestPhase::decode;
   req.order = flyx::interfaces::ManifestOrder::pass_by_pass;
@@ -1041,8 +1087,9 @@ bool publish_decode_plan(const flyx_backend_api* api, const flyx::interfaces::Mo
   std::vector<char> lent_planes(manifest.objects.size(), 0);
   for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i) {
     const Kind kind = manifest.objects[i].kind;
-    if (!planes_resident && manifest.objects[i].owner.kind == flyx::interfaces::OwnerKind::visit &&
-        (kind == Kind::kv_exact || kind == Kind::kv_draft || kind == Kind::recurrent_state)) {
+    if (manifest.objects[i].owner.kind == flyx::interfaces::OwnerKind::visit &&
+        (kind == Kind::kv_exact || kind == Kind::kv_draft || kind == Kind::recurrent_state) &&
+        lend(manifest.objects[i])) {
       wp.keep[i] = flyx::plan::Keep::lent;
       const int id = manifest.objects[i].id;
       if (id >= 0 && size_t(id) < lent_planes.size()) lent_planes[size_t(id)] = 1;
@@ -1207,10 +1254,387 @@ void owner_round_guard_case(const flyx_backend_api* api, const flyx::interfaces:
   }
 }
 
+// ---- An OWNER's rewind into its last round after another session's plan kept its state off the device (runner.cpp
+// rewind, bind_kv.cpp paged_window_host_foldable and paged_fold_host_window) ----
+
+// Every ShortConv window's round slot `slot`, read where it lives now: its device pages, else its committed host copy (a
+// window with neither: a failed check, zero bytes).  *homes (optional): per window, 'd' (device) or 'h' (host).
+std::vector<std::vector<uint8_t>> window_slots(const flyx_bmodel* m, const flyx_seq* s, int slot, std::string* homes,
+                                               const std::string& as) {
+  const paged::ObjectTable& table = m->paged->objects();
+  std::vector<std::vector<uint8_t>> out;
+  if (homes) homes->clear();
+  check(cudaDeviceSynchronize() == cudaSuccess, as + ": the device idle before the windows are read");
+  for (const ShortConvBuf& sc : s->sconv) {
+    const size_t bytes = sc.w_stride * sizeof(float), off = size_t(slot) * bytes;
+    std::vector<uint8_t> got(bytes, 0);
+    char home = '?';
+    if (!sc.paged || sc.paged_obj_id < 0) {
+      if (cudaMemcpy(got.data(), reinterpret_cast<const uint8_t*>(sc.win) + off, bytes, cudaMemcpyDeviceToHost) ==
+          cudaSuccess)
+        home = 'd';
+    } else if (table.device_range_resident_or_bound(sc.paged_obj_id, off, bytes)) {
+      if (cudaMemcpy(got.data(), table.current_device_ptr(sc.paged_obj_id, off, bytes), bytes,
+                     cudaMemcpyDeviceToHost) == cudaSuccess)
+        home = 'd';
+    } else if (table.get(sc.paged_obj_id).host_range_valid(off, bytes)) {
+      std::memcpy(got.data(), table.get(sc.paged_obj_id).host_ptr() + off, bytes);
+      home = 'h';
+    }
+    check(home != '?', as + ": every window's round slot has a home to read");
+    if (homes) homes->push_back(home);
+    out.push_back(std::move(got));
+  }
+  return out;
+}
+
+// An fp8 OWNER of a model with ShortConv layers (the tiny Inkling-2) beside an OFF sequence.  The OWNER takes kLead plain
+// rounds from its anchor, then one round of kWide given drafts (the oracle: the greedy tokens plain rounds gave) that
+// takes them all, so the round's replay holds kWide + 1 rows; a window keeps conv - 1 rows (3), fewer than kWide.  For
+// every rewind into that round (rows 0: the old window alone; fewer than conv - 1: old rows and new ones; conv - 1 and
+// more: replay rows alone):
+//   - the control, under its own decode plan (every window on the device: the kernel folds): the rewind is taken (1),
+//     each window's next round slot, and the next plain rounds' tokens (the greedy continuation);
+//   - the same state, then an OFF session's decode plan published (another session's request publishing its home
+//     between two of the owner's: the owner's state kept, every window without device pages and wholly in its host
+//     copy) and a round of the OFF sequence under it, then the rewind (as Session::prepare runs it, before the owner's
+//     request publishes its own home): taken (1, not the reset's 0); the windows still without device pages (folded in
+//     their host copies); every window's next round slot the control's byte for byte, read from the host copy, through
+//     a checkpoint of the unmapped windows, and on the device after its own plan is published again (bind_paged_kv's
+//     replay); the next rounds' tokens the control's.
+// Then a plan of its own geometry lending every other window (the kernel for those on the device, the host copy for the
+// rest, in one rewind): the same.  Last, one window's host copy dropped under the OFF session's plan: no state to fold
+// from, so the rewind is refused (0, the state reset, every host copy left the zero state) and the context is intact.
+void owner_rewind_under_off_home_case(const flyx_backend_api* api, const flyx::interfaces::Model& model) {
+  const std::string at = "owner rewind under another plan";
+  PagedModel p;
+  std::string why;
+  if (!open_paged(api, model, &p, &why, /*fp8=*/true))
+    return check(false, at + ": the ShortConv model with published slots: " + why);
+  flyx_seq_size own_size{}, off_size{};
+  std::shared_ptr<const flyx::interfaces::SessionKvGeometry> own_g, off_g;
+  if (!flyx::query_seq_geometry(api, p.m, owner_layout(kCtx), &own_size, &own_g, &why) ||
+      !flyx::query_seq_geometry(api, p.m, layout_of(FLYX_PAGED_KV_OFF), &off_size, &off_g, &why))
+    return check(false, at + ": geometry: " + why);
+  constexpr int kWide = 4, kLead = 2, kAfter = 3;
+  constexpr int32_t kAnchor = 1;
+  const std::vector<flyx_node> plain_nodes = model.round_program(0, -1, false);
+  const std::vector<flyx_node> wide_nodes = model.round_program(kWide, -1, /*given=*/true);
+  const flyx_program plain_program{FLYX_PHASE_ROUND, 0, 1, int32_t(plain_nodes.size()), plain_nodes.data()};
+  const flyx_program wide_program{FLYX_PHASE_ROUND, kWide, kWide + 1, int32_t(wide_nodes.size()), wide_nodes.data()};
+  flyx_plan *raw_plain = nullptr, *raw_wide = nullptr;
+  if (api->lower(p.m, &plain_program, &raw_plain) != 0 || !raw_plain)
+    return check(false, at + ": lower a plain round: " + std::string(api->last_error()));
+  std::unique_ptr<flyx_plan, decltype(api->plan_free)> plain(raw_plain, api->plan_free);
+  if (api->lower(p.m, &wide_program, &raw_wide) != 0 || !raw_wide)
+    return check(false, at + ": lower a round of given drafts: " + std::string(api->last_error()));
+  std::unique_ptr<flyx_plan, decltype(api->plan_free)> wide(raw_wide, api->plan_free);
+  Seqs seqs(api);
+  flyx_seq *s = nullptr, *o = nullptr;
+  const flyx_seq_layout sl = owner_layout(kCtx), ol = layout_of(FLYX_PAGED_KV_OFF);
+  check(api->seq_new_in(p.m, &sl, &s) == 0 && s, at + ": an OWNER is made");
+  seqs.keep(s);
+  check(api->seq_new_in(p.m, &ol, &o) == 0 && o, at + ": an OFF sequence is made");
+  seqs.keep(o);
+  if (!s || !o) return;
+  int windows = 0, hist = 0;
+  for (const ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || sc.paged_obj_id < 0) continue;
+    ++windows;
+    hist = std::max(hist, sc.conv - 1);
+  }
+  check(windows > 0, at + ": the OWNER binds paged ShortConv windows (the case needs a model with ShortConv layers)");
+  check(hist >= 1 && hist < kWide, at + ": a window keeps fewer rows (" + std::to_string(hist) +
+                                       ") than the wide round's drafts: its rewinds take old rows, new ones, new alone");
+  if (windows == 0 || hist < 1 || hist >= kWide) return;
+
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  bool threw = false;
+  // One round of `q` and its read, the result in *r.  0: it went out and was read.
+  const auto round_of = [&](flyx_plan* plan, flyx_seq* q, flyx_round_result* r) {
+    return no_throw(
+        [&] {
+          int rc = api->launch(plan, q, &g);
+          if (rc == 0) rc = api->read(q, r);
+          return rc;
+        },
+        &threw);
+  };
+  // Its own decode plan (every plane and window resident), or the OFF session's (none of the owner's stated).
+  const auto publish = [&](const std::string& as, bool own) {
+    const bool ok = publish_decode_plan(api, model, p.m, own ? own_g : off_g, kCtx, /*planes_resident=*/true, &why);
+    check(ok, at + ": " + as + ": " + why);
+    return ok;
+  };
+  // Each paged window: 'd' with device pages behind all of it, 'h' with none and its whole state in its host copy (what
+  // the fold in the host copy takes), '?' else.
+  const auto window_homes = [&] {
+    const paged::ObjectTable& table = p.m->paged->objects();
+    std::string h;
+    for (const ShortConvBuf& sc : s->sconv) {
+      if (!sc.paged || sc.paged_obj_id < 0) continue;
+      const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+      const uint8_t* base = table.current_device_base_ptr(sc.paged_obj_id);
+      if (table.device_range_resident_or_bound(sc.paged_obj_id, 0, win_bytes))
+        h += 'd';
+      else if (paged::paged_range_unmapped(p.m, base, win_bytes) &&
+               paged::paged_window_host_foldable(p.m, sc.paged_obj_id, base, win_bytes))
+        h += 'h';
+      else
+        h += '?';
+    }
+    return h;
+  };
+  const std::string on_device(size_t(windows), 'd'), in_host(size_t(windows), 'h');
+
+  // The greedy tokens from the anchor, plain rounds under its own plan: oracle[p], the token at position p.
+  if (!publish("its own plan", true)) return;
+  std::vector<int32_t> oracle{kAnchor};
+  check(api->rewind(s, 0, kAnchor) == 1, at + ": the owner at its anchor");
+  for (int i = 0; i < kLead + kWide + kAfter + 1; ++i) {
+    flyx_round_result r{};
+    if (round_of(plain.get(), s, &r) != 0 || r.n_tokens != 1)
+      return check(false, at + ": a plain round for the oracle (" + std::string(api->last_error()) + ")");
+    oracle.push_back(r.tokens[0]);
+  }
+  if (api->set_oracle(s, oracle.data(), int32_t(oracle.size())) != 0)
+    return check(false, at + ": set_oracle: " + std::string(api->last_error()));
+  const auto greedy_after = [&](int32_t pos) {
+    return std::vector<int32_t>(oracle.begin() + pos + 1, oracle.begin() + pos + 1 + kAfter);
+  };
+
+  // The owner at kLead + kWide + 1: kLead plain rounds from the anchor, then the wide round taking its kWide drafts.
+  const auto build = [&](const std::string& as) {
+    bool ok = api->rewind(s, 0, kAnchor) == 1;
+    for (int i = 0; ok && i < kLead; ++i) {
+      flyx_round_result r{};
+      ok = round_of(plain.get(), s, &r) == 0 && r.n_tokens == 1 && r.tokens[0] == oracle[size_t(i + 1)];
+    }
+    flyx_round_result r{};
+    ok = ok && round_of(wide.get(), s, &r) == 0 && r.n_tokens == kWide + 1 && r.n_accepted == kWide &&
+         s->position == kLead + kWide + 1;
+    for (int i = 0; ok && i <= kWide; ++i) ok = r.tokens[i] == oracle[size_t(kLead + 1 + i)];
+    check(ok, at + ": " + as + ": the owner's rounds to " + std::to_string(kLead + kWide + 1) +
+                  ", the wide round taking its drafts (the greedy tokens) (" + std::string(api->last_error()) + ")");
+    return ok;
+  };
+  // The tokens of kAfter plain rounds from where the owner is.
+  const auto after = [&](const std::string& as) {
+    std::vector<int32_t> t;
+    for (int i = 0; i < kAfter; ++i) {
+      flyx_round_result r{};
+      if (round_of(plain.get(), s, &r) != 0 || r.n_tokens != 1) {
+        check(false, at + ": " + as + ": a round after the rewind (" + std::string(api->last_error()) + ")");
+        break;
+      }
+      t.push_back(r.tokens[0]);
+    }
+    return t;
+  };
+  const auto rewind_to = [&](int32_t pos) {
+    return no_throw([&] { return api->rewind(s, pos, oracle[size_t(pos)]); }, &threw);
+  };
+
+  struct Seen {
+    std::vector<std::vector<uint8_t>> slots;
+    std::vector<int32_t> tokens;
+  };
+  std::vector<Seen> control(size_t(kWide + 1));
+  int matched = 0;
+  for (int k = 0; k <= kWide; ++k) {
+    const int32_t pos = kLead + k;
+    const std::string as = "rows " + std::to_string(k) + " of the wide round (a rewind to " + std::to_string(pos) + ")";
+    // The control: its own plan, every window on the device.
+    if (!publish(as + ": control: its own plan", true) || !build(as + ": control")) continue;
+    check(window_homes() == on_device, at + ": " + as + ": control: every window on the device");
+    int rc = rewind_to(pos);
+    check(rc == 1 && !threw && s->position == pos, at + ": " + as + ": control: the rewind is taken");
+    if (rc != 1) continue;
+    Seen& c = control[size_t(k)];
+    c.slots = window_slots(p.m, s, flyx_round_slot(s->round), nullptr, at + ": " + as + ": control");
+    c.tokens = after(as + ": control");
+    check(c.tokens == greedy_after(pos), at + ": " + as + ": control: the rounds after it give the greedy tokens");
+
+    // The same state, the OFF session's plan published and its round run, then the rewind.
+    if (!publish(as + ": its own plan", true) || !build(as) || !publish(as + ": the OFF session's plan", false))
+      continue;
+    const std::string kept = window_homes();
+    check(kept == in_host, at + ": " + as + ": under the OFF session's plan every window has no device page and its whole "
+                                "state in its host copy (" + kept + ")");
+    flyx_round_result r{};
+    check(round_of(plain.get(), o, &r) == 0, at + ": " + as + ": the OFF sequence's round under its plan");
+    rc = rewind_to(pos);
+    check(rc == 1 && !threw && s->position == pos,
+          at + ": " + as + ": under the OFF session's plan the rewind is taken (1), not reset (rc " + std::to_string(rc) +
+              ", position " + std::to_string(s->position) + ": " + (rc < 0 ? api->last_error() : "") + ")");
+    check(cudaDeviceSynchronize() == cudaSuccess, at + ": " + as + ": the device context intact");
+    if (rc != 1) continue;
+    check(window_homes() == in_host, at + ": " + as + ": the windows still off the device (folded in their host copies)");
+    std::string homes;
+    const auto got = window_slots(p.m, s, flyx_round_slot(s->round), &homes, at + ": " + as);
+    check(int(std::count(homes.begin(), homes.end(), 'h')) == windows, at + ": " + as + ": read from the host copies");
+    check(got == c.slots, at + ": " + as + ": every window's next round slot, in its host copy, is the control's");
+    matched += got == c.slots ? 1 : 0;
+    // A checkpoint of the unmapped windows reads that host copy (copy_checkpoint_state: paged_move from its home).
+    rc = no_throw([&] { return api->checkpoint(s, 0); }, &threw);
+    check(rc == pos && !threw, at + ": " + as + ": a checkpoint at the rewound position (rc " + std::to_string(rc) +
+                                   ": " + (rc < 0 ? api->last_error() : "") + ")");
+    if (rc == pos)
+      for (size_t i = 0; i < s->sconv.size() && i < c.slots.size(); ++i)
+        check(std::memcmp(s->sconv[i].ckp_win[0], c.slots[i].data(), c.slots[i].size()) == 0,
+              at + ": " + as + ": the checkpoint's window " + std::to_string(i) + " is the control's");
+    // Its own plan again: the publish puts the host copies back on the device (bind_paged_kv).
+    if (!publish(as + ": its own plan again", true)) continue;
+    check(window_homes() == on_device, at + ": " + as + ": its own plan again: every window on the device");
+    check(window_slots(p.m, s, flyx_round_slot(s->round), nullptr, at + ": " + as + ": its own plan again") == c.slots,
+          at + ": " + as + ": its own plan again: every window's slot on the device is the control's");
+    check(after(as) == c.tokens, at + ": " + as + ": the rounds after it give the control's tokens");
+  }
+  check(matched == kWide + 1, at + ": every rewind into the round folded in the host copies as the kernel does (" +
+                                  std::to_string(matched) + " of " + std::to_string(kWide + 1) + ")");
+  // The comparisons are not of empty windows, nor of one window copied for every row count: history is there, and the
+  // window after conv - 1 rows (replay rows alone) is not the one at the round's start (its old window alone).
+  bool history = false;
+  for (const Seen& c : control)
+    for (const auto& w : c.slots) history = history || std::any_of(w.begin(), w.end(), [](uint8_t b) { return b != 0; });
+  check(history, at + ": the windows hold history (not the zero state)");
+  check(!control[0].slots.empty() && control[0].slots != control[size_t(hist)].slots,
+        at + ": the window at the round's start differs from the one after conv - 1 rows (the replay's rows are in it)");
+
+  // Every other window lent by a plan of its own geometry: some windows on the device, the rest in their host copies;
+  // one rewind (fewer rows than conv - 1: old rows and new ones) folds each where it is.
+  {
+    const int k = std::max(1, hist - 1);
+    const int32_t pos = kLead + k;
+    const std::string as = "every other window lent (a rewind to " + std::to_string(pos) + ")";
+    const auto lend_even = [](const flyx::interfaces::ResourceObject& obj) {
+      return obj.kind == flyx::interfaces::ObjectKind::recurrent_state && obj.owner.index % 2 == 0;
+    };
+    bool ready = publish(as + ": its own plan", true) && build(as);
+    if (ready) {
+      ready = publish_decode_plan_lending(api, model, p.m, own_g, kCtx, lend_even, &why);
+      check(ready, at + ": " + as + ": the plan lending them: " + why);
+    }
+    if (ready) {
+      const std::string mixed = window_homes();
+      check(mixed.find('d') != std::string::npos && mixed.find('h') != std::string::npos &&
+                mixed.find('?') == std::string::npos,
+            at + ": " + as + ": some windows on the device, the rest off it in their host copies (" + mixed + ")");
+      const int rc = rewind_to(pos);
+      check(rc == 1 && !threw && s->position == pos, at + ": " + as + ": the rewind is taken (rc " + std::to_string(rc) +
+                                                         ": " + (rc < 0 ? api->last_error() : "") + ")");
+      check(cudaDeviceSynchronize() == cudaSuccess, at + ": " + as + ": the device context intact");
+      if (rc == 1) {
+        check(window_homes() == mixed, at + ": " + as + ": every window folded where it was");
+        check(window_slots(p.m, s, flyx_round_slot(s->round), nullptr, at + ": " + as) == control[size_t(k)].slots,
+              at + ": " + as + ": every window's next round slot (on the device or in its host copy) is the control's");
+        if (publish(as + ": its own plan again", true)) {
+          check(window_slots(p.m, s, flyx_round_slot(s->round), nullptr, at + ": " + as + ": its own plan again") ==
+                    control[size_t(k)].slots,
+                at + ": " + as + ": its own plan again: every window's slot on the device is the control's");
+          check(after(as) == control[size_t(k)].tokens, at + ": " + as + ": the rounds after it give the control's tokens");
+        }
+      }
+    }
+  }
+
+  // One window's host copy dropped under the OFF session's plan: the rewind has no state to fold it from.
+  {
+    const int32_t pos = kLead + 1;
+    const std::string as = "a window's host copy dropped (a rewind to " + std::to_string(pos) + ")";
+    if (publish(as + ": its own plan", true) && build(as) && publish(as + ": the OFF session's plan", false)) {
+      paged::ObjectTable& table = p.m->paged->objects();
+      const auto first = std::find_if(s->sconv.begin(), s->sconv.end(),
+                                      [](const ShortConvBuf& sc) { return sc.paged && sc.paged_obj_id >= 0; });
+      table.clear_host_valid(first->paged_obj_id);
+      const std::string homes = window_homes();
+      check(!homes.empty() && homes[0] == '?' && homes.substr(1) == std::string(homes.size() - 1, 'h'),
+            at + ": " + as + ": the window has no home, the others their host copies (" + homes + ")");
+      const int rc = rewind_to(pos);
+      check(rc == 0 && !threw && s->position == 0,
+            at + ": " + as + ": the rewind is refused (0) and the state reset (rc " + std::to_string(rc) + ", position " +
+                std::to_string(s->position) + ")");
+      check(cudaDeviceSynchronize() == cudaSuccess, at + ": " + as + ": the device context intact");
+      // The reset's zero state in every host copy left: no later pull, checkpoint or publish replays the history.
+      for (const ShortConvBuf& sc : s->sconv) {
+        if (!sc.paged || sc.paged_obj_id < 0) continue;
+        const paged::ObjectRecord& rec = table.get(sc.paged_obj_id);
+        for (const auto& [b, e] : rec.host_valid)
+          check(std::all_of(rec.host_ptr() + b, rec.host_ptr() + e, [](uint8_t x) { return x == 0; }),
+                at + ": " + as + ": '" + rec.name + "' host copy is the zero state after the reset");
+      }
+    }
+  }
+}
+
+// The paged 2-bit draft's strata scratch at a short capacity.  The planner turns the draft on below any context bound
+// of the backend's (a forced strata method, exact K/V spilling, a context past KvIndexerSpec::min_quality_ctx), and the
+// live sequence then allocates the scratch outside its arena (ensure_paged_strata_scratch), so the quote counts it at
+// every capacity: the same tiny model published with and without kv_draft objects, LIVE's quote with them is at least
+// that scratch more (a quote that counted it only from 64K positions gives the two the same price), while the live
+// build itself holds neither the scratch nor a sparse fetcher until the draft activates.
+void paged_draft_scratch_case(const flyx_backend_api* api, const flyx::interfaces::Model& model) {
+  const std::string at = "paged draft scratch";
+  PagedModel plain, drafted;
+  std::string why;
+  if (!open_paged(api, model, &plain, &why)) {
+    check(false, at + ": the tiny model published without kv_draft objects: " + why);
+    return;
+  }
+  if (!open_paged(api, model, &drafted, &why, /*fp8=*/false, /*kv_draft=*/true)) {
+    check(false, at + ": the tiny model published with kv_draft objects: " + why);
+    return;
+  }
+  check(!paged::has_paged_kv_draft(plain.m), at + ": no kv_draft object published without kv_draft");
+  if (!paged::has_paged_kv_draft(drafted.m)) {
+    check(false, at + ": kv_draft objects published (tiny.flyx's full-attention caches declare a 2-bit draft)");
+    return;
+  }
+  const Geometry without = geometry(api, plain.m, FLYX_PAGED_KV_LIVE);
+  const Geometry with = geometry(api, drafted.m, FLYX_PAGED_KV_LIVE);
+  check(without.rc == 0 && with.rc == 0, at + ": both LIVE quotes");
+  if (without.rc != 0 || with.rc != 0) return;
+  check(with.size.kv_cap == without.size.kv_cap && with.size.kv_cap < 65536,
+        at + ": both at the same short capacity (" + std::to_string(with.size.kv_cap) + " positions)");
+
+  Seqs seqs(api);
+  flyx_seq* s = nullptr;
+  const flyx_seq_layout live = layout_of(FLYX_PAGED_KV_LIVE);
+  check(api->seq_new_in(drafted.m, &live, &s) == 0 && s, at + ": a LIVE sequence is made on the drafted model");
+  seqs.keep(s);
+  if (!s) return;
+  const bool draft_bound =
+      std::any_of(s->kv.begin(), s->kv.end(), [](const KvBuf& kb) { return kb.paged_draft_id >= 0; });
+  check(draft_bound && s->paged_strata_nh > 0, at + ": the sequence binds a paged draft its strata attention reads");
+  check(s->paged_strata_buf == nullptr && s->paged_strata_buf_bytes == 0 && !s->sparse_kv_fetcher,
+        at + ": the live build allocates neither the scratch nor a sparse fetcher before the draft activates");
+  check(s->dev_arena_off == s->dev_arena_cap, at + ": the live arena reserves no space for the lazy buffers");
+  bool allocated = false;
+  try {
+    allocated = ensure_paged_strata_scratch(drafted.m, s, 0);
+  } catch (const std::exception& e) {
+    check(false, at + ": the draft's scratch: " + e.what());
+  }
+  const uint64_t scratch = s->paged_strata_buf_bytes;
+  check(allocated && scratch > 0, at + ": the draft's activation allocates its scratch");
+  check(with.size.device >= without.size.device + scratch,
+        at + ": LIVE's quote with the draft (" + std::to_string(with.size.device) + " B) holds the " +
+            std::to_string(scratch) + " B of scratch past the quote without it (" +
+            std::to_string(without.size.device) + " B)");
+  check(with.size.unpaged_device >= without.size.unpaged_device + scratch,
+        at + ": the separate scratch is counted outside the paged slots");
+  check(with.size.pinned > without.size.pinned, at + ": the sparse fetcher's pinned buffers are budgeted");
+  seqs.release(s);
+  check(!slots_of(drafted.m).claimed, at + ": the sequence freed gives the slots back");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
-  if (argc != 2) return std::fprintf(stderr, "usage: cuda_seq_claim_test tiny.flyx\n"), 2;
+  // The second model has ShortConv layers (the tiny Inkling-2), which tiny.flyx (Qwen3.5) does not: the OWNER's rewind
+  // under another session's plan is tested on it.
+  if (argc != 3) return std::fprintf(stderr, "usage: cuda_seq_claim_test tiny.flyx tiny_inkling2.gguf\n"), 2;
   int devices = 0;
   if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
     std::printf("cuda_seq_claim_test: SKIPPED (no CUDA device)\n");
@@ -1257,5 +1681,12 @@ int main(int argc, char** argv) {
   owner_snapshot_case(api, *model);
   owner_snapshot_restore_case(api, *model);
   owner_round_guard_case(api, *model);
+  paged_draft_scratch_case(api, *model);
+
+  flyx::ModelFile sconv_file;
+  if (!sconv_file.open(argv[2], &err)) return std::fprintf(stderr, "%s\n", err.c_str()), 2;
+  const auto sconv_model = flyx::models::open(sconv_file, flyx::interfaces::ModelOptions{}, &err);
+  if (!sconv_model) return std::fprintf(stderr, "%s\n", err.c_str()), 2;
+  owner_rewind_under_off_home_case(api, *sconv_model);
   return flyx::test::finish("cuda_seq_claim_test");
 }

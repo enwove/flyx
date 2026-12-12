@@ -2321,29 +2321,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       paged::on_paged_plan_cleared(m);
       return 0;
     }
-    if (!m->paged) {
-      auto on_dev = [m](int64_t delta) {
-        if (delta >= 0) m->paged_dev_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
-        else m->paged_dev_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
-      };
-      auto on_host = [m](int64_t delta) {
-        if (delta >= 0) m->pinned_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
-        else m->pinned_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
-      };
-      auto on_pageable = [m](int64_t delta) {
-        if (delta >= 0) m->pageable_weight_bytes.fetch_add(size_t(delta), std::memory_order_relaxed);
-        else m->pageable_weight_bytes.fetch_sub(size_t(-delta), std::memory_order_relaxed);
-      };
-      uint32_t classes = paged::kActivePagedClasses;
-      if (m->need.max_bank == 0) {
-        // Linear-residual models update one carried hidden buffer in place (no AttnRes/loop residual banks),
-        // so row_result / feature_tap objects do not need streaming-arena VRAM or host write-backs.
-        classes &= ~(paged::object_class_bit(paged::ObjectClass::row_result) |
-                     paged::object_class_bit(paged::ObjectClass::feature_tap));
-      }
-      m->paged.reset(new paged::PagedRuntime(/*device=*/-1, classes, std::move(on_dev),
-                                             std::move(on_host), /*register_audit=*/true, std::move(on_pageable)));
-    }
+    paged::ensure_runtime(m);
     if (plan->phase == 4u) {
       m->paged->load_plan(plan, false);
       if (plan->out_active_classes_mask) {
@@ -2642,7 +2620,7 @@ const flyx_backend_api kApi = {
     last_pass_telemetry,
     cold_layer_caps,
     seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
-    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, the forced-split carve floor (0 otherwise)
+    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split and hc_made_q8 carve floors (else 0)
     expert_prior_scores,        // ABI 113: the decode expert profile's blend for the planner's seed (above)
 };
 

@@ -45,6 +45,25 @@ void paged_fill_host_window(const flyx_bmodel* m, int tid, size_t lo, size_t hi)
 // synchronized the session's stream (nothing in flight reads or writes those host bytes).
 void paged_zero_host_valid(const flyx_bmodel* m, int tid, size_t lo, size_t hi);
 
+// Whether a rewind may fold the ShortConv window `win` (win_bytes, every round slot; its recurrent_state object `tid`)
+// in its committed host copy: no device page behind any byte of it (a pool slot, an arena binding or one mapped granule
+// would hold its value: paged_home.h, device first), not read from host by the kernels (host_read: the kernel folds it
+// there), `win` the object's fixed VA (the window's offsets the object's), and the whole window host-valid (a pass's or
+// a publish's later read of the window takes all of it, and the fold reads its input slot there).  What an OWNER's
+// window is after a plan published for another session kept its state (load_plan's write-back).  Reads table state
+// only.  The caller holds residency_mu shared, outside a pass.
+bool paged_window_host_foldable(const flyx_bmodel* m, int tid, const void* win, size_t win_bytes);
+
+// k_shortconv_fold's copy (kernels/inkling2.cu) on a window paged_window_host_foldable accepted, byte for byte in its
+// host copy: out_slot's hist = conv - 1 rows are in_slot's rows [min(rows, hist), hist) followed by the last
+// min(rows, hist) of the round's `rows` replay rows (`replay`: the round's replay slot, the sequence's own device
+// memory, `channels` floats a row).  slot_floats: floats a round slot (w_stride).  Enqueued on `stream` (a host-to-host
+// and a device-to-host copy, no other memory), after the stream's writes of the replay rows; the caller synchronizes
+// it before any other reader of the host copy.  host_valid is left as it is: the window was wholly valid and stays so.
+// Throws std::logic_error on arguments the window cannot hold (nothing enqueued).
+void paged_fold_host_window(const flyx_bmodel* m, int tid, size_t slot_floats, int in_slot, int out_slot, int channels,
+                            int conv, int rows, const float* replay, cudaStream_t stream);
+
 // The visit's K/V object slot count (logical bytes / bytes a slot), or -1 when the visit is not
 // covered. A window cache's ring is sized by this count, not by the backend's sequence-width
 // formula: the manifest's ring is the layout the walk maps, so the kernels' slot_of must walk it

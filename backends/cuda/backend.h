@@ -1966,6 +1966,10 @@ struct flyx_seq {
   flyx::cuda::SideStream qsa_stage_side{};
   cudaEvent_t qsa_stage_ready[2]{}, qsa_stage_free[2]{};
   std::vector<int> qsa_stage_order;
+  // The order's schedule (qsa_stage_begin): each layer's staging slot as the stage lane's calendar encodes it, and the
+  // item each copy waits for (calendar::waits; the uses keep their capacity across passes).
+  std::vector<flyx::cuda::calendar::Use> qsa_stage_uses;
+  std::vector<int> qsa_stage_waits;
   size_t qsa_stage_next = 0, qsa_stage_issued = 0;
   bool qsa_stage_on = false, qsa_round_dirty = false;
   unsigned long long qsa_staged_passes = 0, qsa_staged_bytes = 0;
@@ -2395,10 +2399,10 @@ enum class WorkspaceOpKind : uint8_t { generic = 0, embed, rel_attn, moe, res_mi
 size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, WorkspaceOpKind kind, bool is_global,
                                bool has_loop, int moe_experts, void* base, RowBufs* b);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
-// The ABI's prefill_workspace_minimum (113): pure host. The desktop flash sizing the models quote covers the
-// auto attention; only the forced split attention carves its partials over every row of the pass, past that
-// sizing, so only it (and only a layer step, the only step that runs an attention op) names a floor: the widest
-// carve any of the model's ops makes at these rows. Every other mode and step kind: 0, the manifest stands.
+// The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
+// the generic sizing the models quote: the forced split attention (partials over every row of the pass) and
+// hyper-connection projections made Q8_0 at load (hc_made_q8, under any attention: 8-bit staging in every op's
+// carve). Each step kind then names the carve of the ops it runs (runtime/state.cpp); otherwise 0, the manifest stands.
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);

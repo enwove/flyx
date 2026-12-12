@@ -11,13 +11,29 @@
 //   - a range with neither home is refused before any byte moves (the save's and a delta load's prefix);
 //   - an unmapped window restored into one round slot is whole afterwards (the other slots the zero state), and a reset
 //     turns a committed window copy into the zero state without dropping it.
+// And the sparse KV homes SparseKvFetcher shares between Strata's pageable layers and a QSA layer's page-locked home
+// (backends/cuda/runtime/paged/sparse_kv_plan.h):
+//   - a span of positions moves run by run through the device cells KvRef::slot_of gives (Strata's tail ring after its
+//     device part, QSA's sink, slots and ring), every position into its own cell, no run across the sink or the wrap,
+//     none before a home's origin; a home and its cells round-trip byte for byte; a packed QSA checkpoint's exact
+//     window moves as the copies its hand walk issued, from the window's first position;
+//   - the tier a home is in (pageable wins over in place);
+//   - each byte layout is one count for the dry sizing and the allocation (page gather head and drains, the fetcher's
+//     tail ring, a QSA home, the QSA staging), and a QSA checkpoint follows the cache's own device part, never the
+//     sequence's scalar, in both directions the scalar errs;
+//   - a QSA layer's group and keep are the planner's grouped_indexer_of_budget spec (sink, windows, an unwhole budget
+//     no selection), and the pinned split quotes the page gather's laid-out head while the packed count stays the gate;
+//   - a QSA wide pass's staging schedule is the stage lane's calendar: two layers in flight, each copy after the layer
+//     that last held its slot, the same items, slots and waits the two-slot ring issued.
 // No GPU.
 #include "backends/cuda/runtime/paged/paged_home.h"
+#include "backends/cuda/runtime/paged/sparse_kv_plan.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -280,6 +296,361 @@ void window() {
         "reset: a decode publish replays zeros, not the history");
 }
 
+// ---- sparse KV homes (sparse_kv_plan.h) --------------------------------------------------------------------------
+// KvRef's cells as the kernels address them (kernels.cuh KvRef::slot_of), for a host-only test.
+struct Cells {
+  int ring = 0, sink = 0, ring_pad = 0;
+  int slot_of(int pos) const {
+    if (ring <= 0 || pos < sink) return pos;
+    const int base = sink + ring_pad;
+    return base + (pos - sink) % (ring - base);
+  }
+};
+
+struct Run {
+  int pos, cell, count;
+};
+std::vector<Run> runs_of(const Cells& c, int lo, int hi) {
+  std::vector<Run> out;
+  for_each_cell_run(c, lo, hi, [&](int p, int cell, int n) { out.push_back({p, cell, n}); });
+  return out;
+}
+
+// Runs that cover [lo, hi) in order, every position in its own cell, none across the sink or the ring's end.
+bool runs_exact(const Cells& c, int lo, int hi, const std::vector<Run>& runs) {
+  int next = lo;
+  for (const Run& r : runs) {
+    if (r.pos != next || r.count <= 0) return false;
+    for (int i = 0; i < r.count; ++i)
+      if (c.slot_of(r.pos + i) != r.cell + i) return false;
+    if (c.ring > 0 && r.pos < c.sink && r.pos + r.count > c.sink) return false;
+    if (c.ring > 0 && r.cell + r.count > c.ring) return false;
+    next += r.count;
+  }
+  return next == hi || (lo >= hi && runs.empty());
+}
+
+// A move between a home and its cells as move_home_rows makes it (run by run, from home_move_lo), on host bytes.
+void move_rows(const SparseKvHome& h, const Cells& c, std::vector<uint8_t>& cells, int lo, int hi, bool to_host) {
+  lo = home_move_lo(h, lo);
+  if (lo >= hi) return;
+  for_each_cell_run(c, lo, hi, [&](int p, int cell, int n) {
+    uint8_t* dev = cells.data() + size_t(cell) * h.row;
+    uint8_t* host = h.k + h.at(p);
+    if (to_host) std::copy_n(dev, size_t(n) * h.row, host);
+    else std::copy_n(host, size_t(n) * h.row, dev);
+  });
+}
+
+void sparse_cell_runs() {
+  // Strata's pageable layer (KvBuf::ref()): 1000 positions on the device, the tail ring after a pad cell, 512 slots.
+  const int dp = 1000, base = dp + 1, tail = 512;
+  const Cells strata{base + tail, dp, base - dp};
+  for (const auto& [lo, hi] : {std::pair{dp, dp + 1}, std::pair{dp, dp + tail}, std::pair{dp + 7, dp + 3 * tail + 9},
+                               std::pair{dp + 500, dp + 530}, std::pair{2000, 2000}}) {
+    const std::vector<Run> r = runs_of(strata, lo, hi);
+    check(runs_exact(strata, lo, hi, r), "strata: runs of [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                                             ") cover it, each position in its slot_of cell, none across the wrap");
+  }
+  {
+    const std::vector<Run> r = runs_of(strata, dp + 500, dp + 530);
+    check(r.size() == 2 && r[0].count == 12 && r[1].cell == base,
+          "strata: a span across the tail ring's end splits at it and goes on from the ring's first cell");
+    check(strata.slot_of(dp + 500) + 30 > strata.ring,
+          "strata: (the case wraps: one copy of the whole span would write past the ring)");
+  }
+  // QSA's cells (KvBuf::ref() with qsa_host()): sink 72 in place, 64 slots of group 8, a ring of 200 after them.
+  const int sink = 72, pad = 64 * 8, ring_tail = 200;
+  const Cells qsa{sink + pad + ring_tail, sink, pad};
+  for (const auto& [lo, hi] : {std::pair{0, 72}, std::pair{0, 1000}, std::pair{60, 90}, std::pair{71, 73},
+                               std::pair{272, 873}}) {
+    const std::vector<Run> r = runs_of(qsa, lo, hi);
+    check(runs_exact(qsa, lo, hi, r), "qsa: runs of [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                                          ") cover it, each position in its slot_of cell, none across sink or wrap");
+  }
+  {
+    const std::vector<Run> r = runs_of(qsa, 60, 90);
+    check(r.size() == 2 && r[0].count == 12 && r[0].cell == 60 && r[1].cell == sink + pad,
+          "qsa: a span across the sink: the sink's cells in place, then the ring's first cell (the slots skipped)");
+  }
+  // A home and its cells round-trip byte for byte, for either home; a Strata home holds nothing below its origin.
+  constexpr size_t kRowB = 4;
+  for (const bool is_qsa : {false, true}) {
+    const Cells& c = is_qsa ? qsa : strata;
+    const int origin = is_qsa ? 0 : dp, cap = is_qsa ? 1200 : dp + 2048;
+    std::vector<uint8_t> home_bytes(size_t(cap - origin) * kRowB), cells(size_t(c.ring) * kRowB, 0);
+    for (size_t i = 0; i < home_bytes.size(); ++i) home_bytes[i] = uint8_t(1 + (i * 131 + (i >> 7)) % 251);
+    SparseKvHome h;
+    h.k = home_bytes.data();
+    h.row = kRowB;
+    h.origin = origin;
+    h.tier = is_qsa ? home_tier(false, true) : home_tier(true, false);
+    const int hi = cap - 3, lo = hi - (is_qsa ? ring_tail : tail);  // the window a reload (resync) puts back
+    move_rows(h, c, cells, lo, hi, /*to_host=*/false);
+    bool cells_ok = true;
+    for (int p = lo; p < hi; ++p)
+      cells_ok = cells_ok && std::equal(cells.begin() + size_t(c.slot_of(p)) * kRowB,
+                                        cells.begin() + size_t(c.slot_of(p) + 1) * kRowB, h.k + h.at(p));
+    check(cells_ok, std::string(is_qsa ? "qsa" : "strata") + ": a reload puts each position's row in its cell");
+    std::vector<uint8_t> back(home_bytes.size(), 0);
+    SparseKvHome h2 = h;
+    h2.k = back.data();
+    move_rows(h2, c, cells, lo, hi, /*to_host=*/true);
+    check(std::equal(back.begin() + std::ptrdiff_t(h.at(lo)), back.begin() + std::ptrdiff_t(h.at(hi)),
+                     home_bytes.begin() + std::ptrdiff_t(h.at(lo))),
+          std::string(is_qsa ? "qsa" : "strata") + ": a flush writes the same rows back, in their places");
+  }
+  SparseKvHome strata_home;
+  strata_home.origin = dp;
+  check(home_move_lo(strata_home, 0) == dp && home_move_lo(strata_home, dp + 5) == dp + 5,
+        "strata: a move never touches positions before the device part's end (the home starts there)");
+  SparseKvHome qsa_home;
+  check(home_move_lo(qsa_home, 0) == 0, "qsa: the home holds every position, the sink's included");
+}
+
+// A packed QSA layer's checkpoint (runner.cpp copy_checkpoint_state): its exact window [win_lo, pos) as a home of
+// origin win_lo moves through the same copies the hand walk it replaced issued (a ring slot sink + slots * group +
+// (p - sink) % tail, a chunk up to the ring's end), its rows and scales a position each from the checkpoint's first.
+void sparse_qsa_checkpoint_window() {
+  const int sink = 72, group = 8, slots = 64, tail = 200, exact = 8 * group, nkv = 2;
+  const int ring_base = sink + slots * group;
+  const Cells qsa{ring_base + tail, sink, slots * group};
+  constexpr size_t kRowB = 4;
+  for (const int pos : {sink + 1, sink + exact, sink + exact + 5, sink + tail - 10, sink + tail + 30,
+                        sink + 3 * tail + 7, 5000}) {
+    const int win_lo = std::max(sink, pos - exact), win_n = pos - win_lo;
+    std::vector<Run> want;  // the hand walk's copies
+    for (int done = 0; done < win_n;) {
+      const int p = win_lo + done, off = (p - sink) % tail, chunk = std::min(win_n - done, tail - off);
+      want.push_back({p, ring_base + off, chunk});
+      done += chunk;
+    }
+    SparseKvHome h;
+    h.row = kRowB;
+    h.nkv = nkv;
+    h.origin = win_lo;
+    const std::vector<Run> got = runs_of(qsa, home_move_lo(h, win_lo), pos);
+    bool same = got.size() == want.size();
+    for (size_t i = 0; same && i < got.size(); ++i)
+      same = got[i].pos == want[i].pos && got[i].cell == want[i].cell && got[i].count == want[i].count &&
+             h.at(got[i].pos) == size_t(got[i].pos - win_lo) * kRowB &&
+             h.scale_at(got[i].pos) == size_t(got[i].pos - win_lo) * size_t(nkv);
+    check(same, "qsa checkpoint at " + std::to_string(pos) +
+                    ": the shared runs are the hand walk's copies, rows and scales from the window's first position");
+    // A save then a restore into cleared cells gives every window position's row back in its slot_of cell.
+    std::vector<uint8_t> cells(size_t(qsa.ring) * kRowB, 0), ckp(size_t(exact) * kRowB, 0);
+    for (int p = win_lo; p < pos; ++p)
+      for (size_t b = 0; b < kRowB; ++b) cells[size_t(qsa.slot_of(p)) * kRowB + b] = uint8_t(1 + (p * 5 + b) % 251);
+    const std::vector<uint8_t> saved_cells = cells;
+    h.k = ckp.data();
+    move_rows(h, qsa, cells, win_lo, pos, /*to_host=*/true);
+    std::fill(cells.begin(), cells.end(), uint8_t(0));
+    move_rows(h, qsa, cells, win_lo, pos, /*to_host=*/false);
+    bool back = true;
+    for (int p = win_lo; p < pos; ++p)
+      back = back && std::equal(cells.begin() + std::ptrdiff_t(size_t(qsa.slot_of(p)) * kRowB),
+                                cells.begin() + std::ptrdiff_t(size_t(qsa.slot_of(p) + 1) * kRowB),
+                                saved_cells.begin() + std::ptrdiff_t(size_t(qsa.slot_of(p)) * kRowB));
+    check(back, "qsa checkpoint at " + std::to_string(pos) + ": a save and a restore round-trip the exact window");
+  }
+}
+
+void sparse_tiers() {
+  using flyx::interfaces::SparseKvTier;
+  check(home_tier(true, false) == SparseKvTier::pageable_staged &&
+            home_tier(true, true) == SparseKvTier::pageable_staged,
+        "tier: a pageable home is staged through the tail ring and bounce, never read in place");
+  check(home_tier(false, true) == SparseKvTier::pinned_zero_copy,
+        "tier: page-locked memory read in place (a QSA home, Strata's pinned part or a host_read object)");
+  check(home_tier(false, false) == SparseKvTier::vram, "tier: else the device");
+}
+
+void sparse_bytes_one_count() {
+  // The page gather's head, as the four counts had it each (alloc_state's buffers, its worst-case reservation, the
+  // fetcher's estimate and its allocation).
+  const size_t misses = 16 * 4 * 512;
+  const int hd = 256, elem = 1;
+  const PageGatherLayout g = page_gather_layout(misses, hd, elem);
+  const size_t req = sparse_align(misses * sizeof(flyx::kv_storage::PageGatherReq));
+  const size_t bkv = sparse_align(misses * 4 * size_t(hd) * size_t(elem));
+  const size_t bsc = sparse_align(misses * 4 * sizeof(float));
+  check(g.req == 0 && g.cnt == req && g.bounce_kv == req + 256 && g.bounce_scale == req + 256 + bkv &&
+            g.drains_at == req + 256 + bkv + bsc,
+        "gather: requests, the count's word, bounce rows, bounce scales, each 256-aligned, in that order");
+  check(g.req % 256 == 0 && g.cnt % 256 == 0 && g.bounce_kv % 256 == 0 && g.bounce_scale % 256 == 0,
+        "gather: every part starts 256-aligned");
+  // A drain: kRing (8) entries of wide_rows rows of K, of V, and an FP8 cache's scales.
+  const size_t row = 4 * 256;
+  const PageDrainBytes d8 = page_drain_bytes(8, 64, row, 4, true), d16 = page_drain_bytes(8, 64, 2 * row, 4, false);
+  check(d8.kv == sparse_align(8 * 64 * row) && d8.scale == sparse_align(8 * 64 * 4 * sizeof(float)) &&
+            d8.total() == 2 * d8.kv + 2 * d8.scale,
+        "drain: K and V planes and an FP8 cache's scales");
+  check(d16.scale == 0 && d16.total() == 2 * d16.kv, "drain: a binary16 cache has no scales");
+  // The fetcher's dry estimate (the widest layer's dims for each) covers what a bind of the same rows lays out.
+  const int layers = 3;
+  const size_t est = g.drains_at + layers * page_drain_bytes(8, 64, row, 4, true).total();
+  size_t live = g.drains_at;
+  for (const size_t r : {row, row / 2, row}) live += page_drain_bytes(8, 64, r, 4, true).total();
+  check(live <= est, "estimate: a bind of the round's rows lays out no more than the dry estimate counted");
+  const size_t wider = page_gather_layout(misses * 2, hd, elem).drains_at + layers * d8.total();
+  check(wider > est, "estimate: a bind of more rows than the dry count's needs more (the dry count is per rows)");
+  // The fetcher's tail ring.
+  const TailRingBytes t = tail_ring_bytes(512, row, 4, true);
+  check(t.kv == sparse_align(512 * row) && t.scale == sparse_align(512 * 4 * sizeof(float)) &&
+            t.total() == 2 * t.kv + 2 * t.scale,
+        "tail ring: K and V slots and their scales, one count for the estimate and the ring");
+  // A QSA home: what host_alloc takes for each part is what the pinned budget's split counts.
+  const int cap = 1 << 16, nkv = 4, qhd = 128;
+  const QsaHomeBytes exact16 = qsa_home_bytes(cap, nkv * qhd * 2, nkv * qhd * 2, nkv, false);
+  const QsaHomeBytes exact8 = qsa_home_bytes(cap, nkv * qhd, nkv * qhd, nkv, true);
+  const QsaHomeBytes q4 = qsa_home_bytes(cap, nkv * (qhd / 32) * 18, nkv * (qhd / 32) * 18, nkv, false);
+  check(exact16.k == size_t(cap) * nkv * qhd * 2 && exact16.scale_floats == 0 &&
+            exact16.pinned() == 2 * flyx::cuda::checkpoint_align(exact16.k),
+        "qsa home: an exact binary16 store, K and V rows of every position");
+  check(exact8.scale_floats == size_t(cap) * nkv &&
+            exact8.pinned() == 2 * flyx::cuda::checkpoint_align(exact8.k) +
+                                   2 * flyx::cuda::checkpoint_align(exact8.scale_floats * sizeof(float)),
+        "qsa home: an FP8 store adds K's and V's scales");
+  check(q4.pinned() < exact16.pinned(), "qsa home: a packed q4_0 store's rows are its own, fewer bytes");
+  // The QSA staging: the parts placed where the dry count counted them.
+  const size_t kv_b = 1000 * 512, sc_b = 1000 * 4 * sizeof(float), enc_b = 8192 * 72, map_b = 300 * sizeof(int);
+  const QsaStageLayout two = qsa_stage_layout(2, kv_b, sc_b, enc_b, enc_b, map_b);
+  const size_t per_slot = 2 * sparse_align(kv_b) + 2 * sparse_align(sc_b) + 2 * sparse_align(enc_b);
+  check(two.k[0] == 0 && two.v[0] == sparse_align(kv_b) && two.k[1] == per_slot && two.map == 2 * per_slot &&
+            two.bytes == 2 * per_slot + sparse_align(map_b),
+        "qsa stage: each slot's K, V, scales and encoded chunks, then the map; bytes what the dry count says");
+  const QsaStageLayout bare = qsa_stage_layout(1, kv_b, 0, 0, 0, map_b);
+  check(bare.ks[0] == QsaStageLayout::kNoPart && bare.enc_k[0] == QsaStageLayout::kNoPart &&
+            bare.k[1] == QsaStageLayout::kNoPart && bare.map == 2 * sparse_align(kv_b),
+        "qsa stage: a binary16 exact store on one slot: no scales, no encoded chunks, no second slot");
+}
+
+// checkpoint_slot_bytes counts a QSA cache's checkpoint window where alloc_state hosts it: by the cache's own device
+// part.  The sequence's scalar (the least of the tiered caches' parts) errs both ways.
+void sparse_checkpoint_follows_cache_part() {
+  const int cap = 32768, max_ctx = 32768;
+  auto hosted = [&](int dp) { return dp >= 0 && dp < max_ctx; };  // qsa_hosted, option qsa_host=auto
+  // A full-attention cache whole on the device (cache 0, in tiers) beside a QSA cache placed in host memory (cache 1).
+  const std::vector<int> qsa_out = {cap, 4096};
+  const int scalar_all_dev = cap;  // alloc_state: the least of the tiered caches' parts
+  check(cache_device_positions(qsa_out, 1, scalar_all_dev, cap) == 4096 &&
+            hosted(cache_device_positions(qsa_out, 1, scalar_all_dev, cap)),
+        "checkpoint: the hosted QSA cache's window is counted (its own part)");
+  check(!hosted(scalar_all_dev),
+        "checkpoint: (the scalar would leave it out: ensure_checkpoint_slot past checkpoint_slot_bytes)");
+  // The other way: a tiered cache with a host part beside a QSA cache kept on the device.
+  const std::vector<int> qsa_in = {2048, cap};
+  const int scalar_some_host = 2048;
+  check(!hosted(cache_device_positions(qsa_in, 1, scalar_some_host, cap)),
+        "checkpoint: a QSA cache on the device adds no window");
+  check(hosted(scalar_some_host), "checkpoint: (the scalar would count one: pinned bytes never used)");
+  check(cache_device_positions({}, 0, 1234, cap) == 1234, "checkpoint: no per-cache layout: the sequence's part");
+  check(cache_device_positions(qsa_out, -1, 1234, cap) == cap, "checkpoint: a drafter's cache is whole on the device");
+}
+
+// A QSA block's group and keep are the planner's spec's (KvIndexerSpec::grouped_indexer_of_budget): the backend's sink
+// is the spec's first sparse row, a checkpoint's and a packed store's window the spec's budget.  A budget that is not
+// whole groups is no selection on either side (the dry bind does not refuse it as a load does), never floor(b / g).
+void sparse_qsa_shape_is_the_spec() {
+  using flyx::interfaces::KvIndexerSpec;
+  const std::pair<int, int> whole[] = {{64, 2048}, {16, 16}, {128, 4096}, {64, 64}};  // budget == group: keep 1
+  for (const auto& [g, b] : whole) {
+    const QsaGroupKeep q = qsa_group_keep(g, b);
+    const KvIndexerSpec s = KvIndexerSpec::grouped_indexer_of_budget(g, b);
+    const std::string at = " (group " + std::to_string(g) + ", budget " + std::to_string(b) + ")";
+    check(s.valid() && q.group == g && q.keep == b / g, "qsa shape: whole groups keep budget / group" + at);
+    check(int64_t(q.keep) * q.group == s.budget_tokens() &&
+              s.expected_selected_tokens(int64_t(1) << 30) == int64_t(q.keep) * q.group,
+          "qsa shape: the checkpoint's and packed store's window (keep * group) is the planner's budget" + at);
+    check(flyx::kv_storage::qsa_sink(q.group, q.keep) == s.sparse_from_tokens(),
+          "qsa shape: the device sink is the first row the planner prices sparse" + at);
+  }
+  // Each side of the rule bind's load applies (group > 0, budget >= group, budget % group == 0).
+  const std::pair<int, int> not_whole[] = {{64, 63}, {64, 2047}, {64, 2049}, {0, 2048}, {-64, 2048}, {64, 0}};
+  for (const auto& [g, b] : not_whole) {
+    const QsaGroupKeep q = qsa_group_keep(g, b);
+    check(q.group == 0 && q.keep == 0 && !KvIndexerSpec::grouped_indexer_of_budget(g, b).valid(),
+          "qsa shape: group " + std::to_string(g) + ", budget " + std::to_string(b) +
+              " is no selection, as the planner's spec is invalid");
+  }
+  // Floor division kept 31 groups at 2047 (and 32 at 2049): a hosted window the planner never priced.
+  check(2047 / 64 == 31 && qsa_group_keep(64, 2047).keep == 0 && qsa_group_keep(64, 2048).keep == 32,
+        "qsa shape: one token off whole groups drops the selection, the whole budget keeps it");
+}
+
+// The pinned split's quote for the page gather's head is the head the page buffers lay out (page_gather_layout's
+// drains_at at the same misses), never kv_storage::pageable_gather_bytes, which packs the parts (no alignment, no count
+// word) and stays the eligibility gate (kPageableBounceLimit, as core/plan/joint_fit.cpp gates).
+void sparse_page_bounce_quote() {
+  namespace kvs = flyx::kv_storage;
+  for (const int nkv : {1, 4, 8})
+    for (const int hd : {64, 128, 256})
+      for (const int elem : {1, 2})
+        for (const int groups : {1, 3, 512}) {
+          const int rows = 16;
+          const uint64_t packed = kvs::pageable_gather_bytes(rows, nkv, hd, elem, groups);
+          const size_t laid = page_gather_layout(size_t(rows) * nkv * groups, hd, elem).drains_at;
+          check(laid > packed && laid - packed <= 3 * 255 + 256,
+                "bounce quote: the laid-out head is the packed count plus its alignment and count word (" +
+                    std::to_string(nkv) + "x" + std::to_string(hd) + "x" + std::to_string(elem) + ", " +
+                    std::to_string(groups) + " groups)");
+        }
+  // At the split's boundary: a budget the packed quote meets to the byte is short of the head the buffers take.
+  const size_t misses = 16 * 4 * 3;
+  const uint64_t packed = kvs::pageable_gather_bytes(16, 4, 128, 2, 3);
+  const size_t laid = page_gather_layout(misses, 128, 2).drains_at;
+  const uint64_t base = 32u << 20, drains = 2 * page_drain_bytes(8, 64, 4 * 128 * 2, 4, false).total();
+  const uint64_t budget = base + packed + drains;
+  check(base + packed + drains <= budget && base + laid + drains > budget,
+        "bounce quote: the packed count fits a budget the laid-out head overruns (the split now books the head)");
+  check(base + laid + drains <= budget + (laid - packed), "bounce quote: one alignment's bytes more fits it");
+  // The gate keeps the packed count: a shape at the limit stays eligible, although its laid-out head is past it.
+  const uint64_t per_pair = 4ull * 128 * 2 + 4 * sizeof(float) + sizeof(kvs::PageGatherReq);
+  const int at_limit = int(kvs::kPageableBounceLimit / per_pair);
+  const uint64_t gate = kvs::pageable_gather_bytes(1, 1, 128, 2, at_limit);
+  check(gate <= kvs::kPageableBounceLimit && kvs::pageable_gather_bytes(1, 1, 128, 2, at_limit + 1) >
+                                                 kvs::kPageableBounceLimit,
+        "bounce gate: eligibility is the packed count against the limit, unchanged");
+  check(page_gather_layout(size_t(at_limit), 128, 2).drains_at > kvs::kPageableBounceLimit,
+        "bounce gate: (that shape's laid-out head is past the limit: the quote books it, the gate does not move)");
+}
+
+// The QSA wide pass's staging by the stage lane's calendar, against the two-slot ring it replaced.
+void sparse_stage_schedule() {
+  namespace cal = flyx::cuda::calendar;
+  for (const int slots : {1, 2}) {
+    for (const size_t n : {size_t(1), size_t(2), size_t(5), size_t(9)}) {
+      std::vector<cal::Use> uses;
+      staged_slot_uses(n, slots, &uses);
+      const std::vector<int> waits = cal::waits(uses);
+      // The calendar's issue order: the startable prefix, then after each layer gives its slot back what may start.
+      std::vector<std::tuple<size_t, int, int>> got;  // item, slot, item waited for
+      size_t issued = size_t(cal::startable(waits, 0, 0));
+      for (size_t i = 0; i < issued; ++i) got.emplace_back(i, int(i % size_t(slots)), -1);
+      for (size_t next = 0; next < n; ++next) {
+        const size_t end = size_t(cal::startable(waits, int(issued), int(next) + 1));
+        for (; issued < end; ++issued) got.emplace_back(issued, int(issued % size_t(slots)), waits[issued]);
+      }
+      // The ring's: min(n, slots) at the start; then after layer `next`, layer issued++ into next's slot, after it.
+      std::vector<std::tuple<size_t, int, int>> want;
+      size_t ring_issued = std::min(n, size_t(slots));
+      for (size_t i = 0; i < ring_issued; ++i) want.emplace_back(i, int(i % size_t(slots)), -1);
+      for (size_t next = 0; next < n; ++next)
+        if (ring_issued < n) want.emplace_back(ring_issued++, int(next % size_t(slots)), int(next));
+      check(got == want && issued == n, "stage: " + std::to_string(n) + " layers on " + std::to_string(slots) +
+                                            " slot(s): the calendar issues the ring's items, slots and waits");
+    }
+  }
+  // An encoding that put every layer in one staging would serialize the copies: the first layer alone ahead.
+  std::vector<cal::Use> one(4, cal::Use{1, 0, 1, 0}), two;
+  staged_slot_uses(4, 2, &two);
+  check(cal::startable(cal::waits(two), 0, 0) == 2 && cal::startable(cal::waits(one), 0, 0) == 1,
+        "stage: two slots keep two layers' copies ahead of the attention (one staging would keep one)");
+  const size_t had = two.capacity();
+  staged_slot_uses(3, 2, &two);
+  check(two.size() == 3 && two.capacity() == had, "stage: a later pass's uses reuse the vector (no allocation)");
+}
+
 }  // namespace
 
 int main() {
@@ -288,5 +659,13 @@ int main() {
   mapped_beside_stale_host();
   refusals();
   window();
+  sparse_cell_runs();
+  sparse_qsa_checkpoint_window();
+  sparse_tiers();
+  sparse_bytes_one_count();
+  sparse_checkpoint_follows_cache_part();
+  sparse_qsa_shape_is_the_spec();
+  sparse_page_bounce_quote();
+  sparse_stage_schedule();
   return flyx::test::finish("paged_home_test");
 }

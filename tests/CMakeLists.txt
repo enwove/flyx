@@ -1042,10 +1042,14 @@ if(TARGET flyx-cuda)
   # published as the load's VA reservation (real kv_exact slots): two OWNERs one made one FLYX_ERR_BUSY, OFF private,
   # two LIVEs one owner, the owner freed and claimed again, each build's bindings and arena checked.  Runs alone so
   # its builds overlap on an idle device (the assertions hold in any interleaving); 77 without a device or CUDA VMM.
+  # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under an OFF
+  # session's plan (its windows folded in their host copies) is tested on it.
   add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
-  flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx)
-  set_tests_properties(cuda_seq_claim PROPERTIES FIXTURES_REQUIRED assets SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
+                     ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
+  set_tests_properties(cuda_seq_claim PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models" SKIP_RETURN_CODE 77
+                       RUN_SERIAL TRUE)
   set_property(TEST cuda_seq_claim APPEND PROPERTY LABELS gpu_serial)
   set_tests_properties(cuda_paged PROPERTIES SKIP_RETURN_CODE 77)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).

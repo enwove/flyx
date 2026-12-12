@@ -6186,6 +6186,234 @@ void test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring() {
   seq.m = nullptr;
 }
 
+// Strata's pageable layers and a QSA layer's page-locked home move rows between their home and their device cells
+// through one mover (SparseKvFetcher's move_home_rows): flush_page_layer, reload_page_ring and qsa_copy each count a call
+// of it under the home's tier (a path that stopped calling it fails here), and each moves every position's K and V row
+// and an FP8 cache's scales to or from its KvBuf::ref() cell (Strata's tail ring after its device part; QSA's sink in
+// place and its ring past the slots, which only qsa_prepare fills).  Nothing moves below a Strata home's origin.
+void test_sparse_kv_home_moves_share_one_path() {
+  using flyx::interfaces::SparseKvTier;
+  constexpr int kNkv = 2, kHd = 8;
+  constexpr size_t kRowB = size_t(kNkv) * kHd;  // FP8: a byte an element
+  auto value = [](int pos, int plane, size_t i) { return uint8_t(1 + (pos * 7 + plane * 61 + int(i)) % 251); };
+  auto scale = [](int pos, int plane, int h) { return 0.5f + float(pos) + 0.25f * float(plane) + 0.125f * float(h); };
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  struct Planes {  // device cells of K, V and their scales
+    uint8_t *k = nullptr, *v = nullptr;
+    float *ks = nullptr, *vs = nullptr;
+    int cells = 0;
+    explicit Planes(int n) : cells(n) {
+      CK(cudaMalloc(&k, size_t(n) * kRowB));
+      CK(cudaMalloc(&v, size_t(n) * kRowB));
+      CK(cudaMalloc(&ks, size_t(n) * kNkv * sizeof(float)));
+      CK(cudaMalloc(&vs, size_t(n) * kNkv * sizeof(float)));
+      clear();
+    }
+    void clear() {
+      CK(cudaMemset(k, 0, size_t(cells) * kRowB));
+      CK(cudaMemset(v, 0, size_t(cells) * kRowB));
+      CK(cudaMemset(ks, 0, size_t(cells) * kNkv * sizeof(float)));
+      CK(cudaMemset(vs, 0, size_t(cells) * kNkv * sizeof(float)));
+    }
+    std::vector<uint8_t> read(const uint8_t* p) const {
+      std::vector<uint8_t> out(size_t(cells) * kRowB);
+      CK(cudaMemcpy(out.data(), p, out.size(), cudaMemcpyDeviceToHost));
+      return out;
+    }
+    std::vector<float> read_scales(const float* p) const {
+      std::vector<float> out(size_t(cells) * kNkv);
+      CK(cudaMemcpy(out.data(), p, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      return out;
+    }
+    ~Planes() {
+      (void)cudaFree(k);
+      (void)cudaFree(v);
+      (void)cudaFree(ks);
+      (void)cudaFree(vs);
+    }
+  };
+
+  // ---- Strata: 16 positions on the device, a pad cell, a tail ring of 12; its pageable home from position 16 ----
+  {
+    constexpr int kDp = 16, kBase = kDp + 1, kTail = 12, kRingCells = kBase + kTail, kCap = 64;
+    Planes dev(kRingCells);
+    std::vector<uint8_t> hk(size_t(kCap - kDp) * kRowB, 0), hv(hk.size(), 0);
+    std::vector<float> hks(size_t(kCap - kDp) * kNkv, 0.f), hvs(hks.size(), 0.f);
+    flyx_seq seq;
+    seq.st = st;
+    KvBuf b;
+    b.pageable = true;
+    b.device_positions = kDp;
+    b.page_ring_base = kBase;
+    b.page_ring = kRingCells;
+    b.page_safe = 8;
+    b.row = kRowB;
+    b.nkv = kNkv;
+    b.cap = kCap;
+    b.k = dev.k;
+    b.v = dev.v;
+    b.ks = dev.ks;
+    b.vs = dev.vs;
+    b.k_page = hk.data();
+    b.v_page = hv.data();
+    b.ks_page = hks.data();
+    b.vs_page = hvs.data();
+    seq.kv.push_back(b);
+    seq.page_layers = {0};
+    const KvRef cells = seq.kv[0].ref();
+    EXPECT(cells.sink == kDp && cells.ring == kRingCells && cells.slot_of(kDp) == kBase);
+    EXPECT(SparseKvFetcher::tier_of(seq.kv[0]) == SparseKvTier::pageable_staged);
+    EXPECT(strata_page_home(seq.kv[0]).origin == kDp);
+
+    // A pass's rows [34, 44) in their ring cells (cells 23..28, then 17..20: the ring wraps), flushed to the home.
+    std::vector<uint8_t> rk(size_t(kRingCells) * kRowB, 0), rv(rk.size(), 0);
+    std::vector<float> rks(size_t(kRingCells) * kNkv, 0.f), rvs(rks.size(), 0.f);
+    for (int p = 34; p < 44; ++p) {
+      const size_t c = size_t(cells.slot_of(p));
+      for (size_t i = 0; i < kRowB; ++i) rk[c * kRowB + i] = value(p, 0, i), rv[c * kRowB + i] = value(p, 1, i);
+      for (int h = 0; h < kNkv; ++h) rks[c * kNkv + h] = scale(p, 0, h), rvs[c * kNkv + h] = scale(p, 1, h);
+    }
+    CK(cudaMemcpy(dev.k, rk.data(), rk.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dev.v, rv.data(), rv.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dev.ks, rks.data(), rks.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dev.vs, rvs.data(), rvs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const uint64_t paged0 = home_moves_for_test(SparseKvTier::pageable_staged);
+    const uint64_t pinned0 = home_moves_for_test(SparseKvTier::pinned_zero_copy);
+    seq.flush_page_layer(0, 34, 10);
+    CK(cudaStreamSynchronize(st));
+    bool flushed = true;
+    for (int p = 34; p < 44; ++p) {
+      const size_t at = size_t(p - kDp);
+      for (size_t i = 0; i < kRowB; ++i)
+        flushed = flushed && hk[at * kRowB + i] == value(p, 0, i) && hv[at * kRowB + i] == value(p, 1, i);
+      for (int h = 0; h < kNkv; ++h)
+        flushed = flushed && hks[at * kNkv + h] == scale(p, 0, h) && hvs[at * kNkv + h] == scale(p, 1, h);
+    }
+    EXPECT(flushed);
+    EXPECT(home_moves_for_test(SparseKvTier::pageable_staged) == paged0 + 1);
+    EXPECT(home_moves_for_test(SparseKvTier::pinned_zero_copy) == pinned0);
+    seq.flush_page_layer(0, 4, 8);  // positions [4, 12): on the device for good, none of them in the home
+    CK(cudaStreamSynchronize(st));
+    EXPECT(home_moves_for_test(SparseKvTier::pageable_staged) == paged0 + 1);
+
+    // A rollback's reload: the whole home by position, the ring cleared, then pos 50's window [38, 50) back.
+    for (int p = kDp; p < kCap; ++p) {
+      const size_t at = size_t(p - kDp);
+      for (size_t i = 0; i < kRowB; ++i) hk[at * kRowB + i] = value(p, 2, i), hv[at * kRowB + i] = value(p, 3, i);
+      for (int h = 0; h < kNkv; ++h) hks[at * kNkv + h] = scale(p, 2, h), hvs[at * kNkv + h] = scale(p, 3, h);
+    }
+    dev.clear();
+    seq.reload_page_ring(50);
+    CK(cudaStreamSynchronize(st));
+    const auto gk = dev.read(dev.k), gv = dev.read(dev.v);
+    const auto gks = dev.read_scales(dev.ks), gvs = dev.read_scales(dev.vs);
+    bool reloaded = true;
+    for (int p = 50 - kTail; p < 50; ++p) {
+      const size_t c = size_t(cells.slot_of(p));
+      for (size_t i = 0; i < kRowB; ++i)
+        reloaded = reloaded && gk[c * kRowB + i] == value(p, 2, i) && gv[c * kRowB + i] == value(p, 3, i);
+      for (int h = 0; h < kNkv; ++h)
+        reloaded = reloaded && gks[c * kNkv + h] == scale(p, 2, h) && gvs[c * kNkv + h] == scale(p, 3, h);
+    }
+    EXPECT(reloaded);
+    EXPECT(std::all_of(gk.begin(), gk.begin() + std::ptrdiff_t(size_t(kBase) * kRowB),
+                       [](uint8_t x) { return x == 0; }));  // the device part and the pad: never the mover's
+    EXPECT(home_moves_for_test(SparseKvTier::pageable_staged) == paged0 + 2);
+    seq.kv.clear();
+    seq.page_layers.clear();
+    seq.st = nullptr;
+  }
+
+  // ---- QSA: sink 8 in place, 2 slots of group 4, a ring of 12 (28 cells); every position in the pinned home ----
+  {
+    constexpr int kSink = 8, kGroup = 4, kSlotsQ = 2, kQTail = 12, kCells = kSink + kSlotsQ * kGroup + kQTail;
+    constexpr int kCap = 64;
+    Planes dev(kCells);
+    flyx_seq seq;
+    seq.st = st;
+    KvBuf b;
+    QsaCache& c = b.qsa;
+    c.sink = kSink;
+    c.group = kGroup;
+    c.slots = kSlotsQ;
+    c.tail = kQTail;
+    c.nkv = kNkv;
+    c.row = int(kRowB);
+    c.host_k_row = c.host_v_row = int(kRowB);
+    CK(cudaHostAlloc(&c.host_k, size_t(kCap) * kRowB, cudaHostAllocDefault));
+    CK(cudaHostAlloc(&c.host_v, size_t(kCap) * kRowB, cudaHostAllocDefault));
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&c.host_ks), size_t(kCap) * kNkv * sizeof(float), cudaHostAllocDefault));
+    CK(cudaHostAlloc(reinterpret_cast<void**>(&c.host_vs), size_t(kCap) * kNkv * sizeof(float), cudaHostAllocDefault));
+    auto* qk = static_cast<uint8_t*>(c.host_k);
+    auto* qv = static_cast<uint8_t*>(c.host_v);
+    for (int p = 0; p < kCap; ++p) {
+      for (size_t i = 0; i < kRowB; ++i)
+        qk[size_t(p) * kRowB + i] = value(p, 4, i), qv[size_t(p) * kRowB + i] = value(p, 5, i);
+      for (int h = 0; h < kNkv; ++h)
+        c.host_ks[size_t(p) * kNkv + h] = scale(p, 4, h), c.host_vs[size_t(p) * kNkv + h] = scale(p, 5, h);
+    }
+    b.k = dev.k;
+    b.v = dev.v;
+    b.ks = dev.ks;
+    b.vs = dev.vs;
+    b.nkv = kNkv;
+    b.row = kRowB;
+    const KvRef cells = b.ref();
+    EXPECT(b.qsa_host() && cells.ring == kCells && cells.sink == kSink && cells.ring_pad == kSlotsQ * kGroup);
+    EXPECT(SparseKvFetcher::tier_of(b) == SparseKvTier::pinned_zero_copy);
+    EXPECT(qsa_exact_home(c).origin == 0 && qsa_exact_home(c).row == kRowB);
+
+    // A resync's reload (qsa_resync): the sink's positions, then the window before pos 40 ([28, 40), wrapping).
+    const uint64_t paged0 = home_moves_for_test(SparseKvTier::pageable_staged);
+    const uint64_t pinned0 = home_moves_for_test(SparseKvTier::pinned_zero_copy);
+    seq.qsa_copy(c, cells, 0, kSink, /*to_host=*/false, st);
+    seq.qsa_copy(c, cells, 40 - kQTail, 40, /*to_host=*/false, st);
+    CK(cudaStreamSynchronize(st));
+    const auto gk = dev.read(dev.k), gv = dev.read(dev.v);
+    const auto gks = dev.read_scales(dev.ks), gvs = dev.read_scales(dev.vs);
+    bool reloaded = true;
+    for (int p = 0; p < 40; ++p) {
+      if (p >= kSink && p < 40 - kQTail) continue;
+      const size_t cell = size_t(cells.slot_of(p));
+      for (size_t i = 0; i < kRowB; ++i)
+        reloaded = reloaded && gk[cell * kRowB + i] == value(p, 4, i) && gv[cell * kRowB + i] == value(p, 5, i);
+      for (int h = 0; h < kNkv; ++h)
+        reloaded = reloaded && gks[cell * kNkv + h] == scale(p, 4, h) && gvs[cell * kNkv + h] == scale(p, 5, h);
+    }
+    EXPECT(reloaded);
+    EXPECT(std::all_of(gk.begin() + std::ptrdiff_t(size_t(kSink) * kRowB),
+                       gk.begin() + std::ptrdiff_t(size_t(kSink + kSlotsQ * kGroup) * kRowB),
+                       [](uint8_t x) { return x == 0; }));  // the slots: qsa_prepare's, never the mover's
+    EXPECT(home_moves_for_test(SparseKvTier::pinned_zero_copy) == pinned0 + 2);
+    EXPECT(home_moves_for_test(SparseKvTier::pageable_staged) == paged0);
+
+    // A prompt pass's rows [40, 46) from their ring cells to the home (layers.cpp's qsa_copy on the copy stream).
+    std::vector<uint8_t> rk = gk, rv = gv;
+    for (int p = 40; p < 46; ++p) {
+      const size_t cell = size_t(cells.slot_of(p));
+      for (size_t i = 0; i < kRowB; ++i) rk[cell * kRowB + i] = value(p, 6, i), rv[cell * kRowB + i] = value(p, 7, i);
+    }
+    CK(cudaMemcpy(dev.k, rk.data(), rk.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dev.v, rv.data(), rv.size(), cudaMemcpyHostToDevice));
+    seq.qsa_copy(c, cells, 40, 46, /*to_host=*/true, st);
+    CK(cudaStreamSynchronize(st));
+    bool copied = true;
+    for (int p = 40; p < 46; ++p)
+      for (size_t i = 0; i < kRowB; ++i)
+        copied = copied && qk[size_t(p) * kRowB + i] == value(p, 6, i) && qv[size_t(p) * kRowB + i] == value(p, 7, i);
+    EXPECT(copied);
+    EXPECT(qk[size_t(39) * kRowB] == value(39, 4, 0) && qk[size_t(46) * kRowB] == value(46, 4, 0));
+    EXPECT(home_moves_for_test(SparseKvTier::pinned_zero_copy) == pinned0 + 3);
+    (void)cudaFreeHost(c.host_k);
+    (void)cudaFreeHost(c.host_v);
+    (void)cudaFreeHost(c.host_ks);
+    (void)cudaFreeHost(c.host_vs);
+    seq.st = nullptr;
+  }
+  CK(cudaStreamDestroy(st));
+}
+
 // Regression test: writing a decode weight into a shared-pool range (e.g. via tail_preload) must invalidate any
 // previously valid pool_valid_contents_ entry whose span overlaps that range, so a subsequent phase=1 publish never
 // mistakes overwritten bytes for valid resident contents of the earlier object.
@@ -6252,6 +6480,216 @@ void test_mark_pool_contents_valid_invalidates_overlaps() {
   EXPECT(rt.is_pool_contents_valid(tC, 2 * gran));
 
   tbl.clear_all_resident_pool_bindings();
+}
+
+// A decode plan's resident kv_draft makes sync_paged_kv_pointers (materialize_draft) size the session's lazy Strata
+// scratch for max(want_rows, round_rows) rows; the dry seq_size holds round_rows rows.  launch_batch passes each member
+// its own width + 1 (as submit_round does alone): a member's rows never grow the scratch past round_rows, while the
+// batch's sum of rows (what it passed before) does.
+void test_batch_member_rows_size_paged_strata_scratch() {
+  using namespace flyx::interfaces;
+  flyx_bmodel bm;
+  bm.round_rows = 2;  // the widest round plan lowered: two rows
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+
+  constexpr int kCap = 1024, kNh = 8, kNkv = 2, kHd = 128;
+  const uint64_t kv_bytes = uint64_t(kCap) * kNkv * kHd * 2;
+  const uint64_t draft_bytes = 64 * 1024;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, int part, uint64_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {OwnerKind::visit, 0};
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = true;
+    return m.add_object(o);
+  };
+  const int k_id = add("kv_k_v0", ObjectKind::kv_exact, 0, kv_bytes);
+  const int v_id = add("kv_v_v0", ObjectKind::kv_exact, 1, kv_bytes);
+  const int d_id = add("kv_d_v0", ObjectKind::kv_draft, 0, draft_bytes);
+  m.visits = 1;
+  ResourceStep step;
+  step.kind = StepKind::layer;
+  step.visit = 0;
+  step.physical_layer = 0;
+  step.rows = 1;
+  step.uses.push_back({k_id, 0, kv_bytes, Access::read_write, 0, 0, 0, 0});
+  step.uses.push_back({v_id, 0, kv_bytes, Access::read_write, 0, 0, 0, 0});
+  step.uses.push_back({d_id, 0, draft_bytes, Access::read_write, 0, 0, 0, 0});
+  m.steps.push_back(step);
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+  wp.keep[size_t(k_id)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(v_id)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(d_id)] = flyx::plan::Keep::resident;  // an Indexed decode plan's draft
+  const flyx::plan::WalkResult wr = flyx::plan::walk(m, wp);
+  EXPECT(wr.valid);
+  ManifestRequest req_dec;
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = 1;
+  req_dec.pass_rows = 1;
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr, req_dec, 0, nullptr, &wp);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr, req_dec, 0, nullptr, &wp);
+  flat_dec.mutable_c_plan()->phase = 1u;
+  rt.load_plan(flat_dec.c_plan());
+
+  int tk = -1, tv = -1, td = -1;
+  for (size_t i = 0; i < rt.objects().size(); ++i) {
+    const auto& rec = rt.objects().get(int(i));
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 0) tk = int(i);
+    if (rec.kind == ObjectClass::kv_exact && rec.part == 1) tv = int(i);
+    if (rec.kind == ObjectClass::kv_draft) td = int(i);
+  }
+  EXPECT(tk >= 0 && tv >= 0 && td >= 0);
+  if (tk < 0 || tv < 0 || td < 0) return;
+  EXPECT(rt.is_resident_object(td));
+
+  // A batch member: a LIVE session whose draft the decode plan activates (no ring to materialize: paged_kv_hd 0).
+  auto member = [&](flyx_seq& s) {
+    s.m = &bm;
+    s.cap = kCap;
+    s.position = 0;
+    s.paged_strata_nh = kNh;
+    s.paged_strata_nkv = kNkv;
+    s.paged_strata_hd = kHd;
+    KvBuf kb;
+    kb.paged_visit = 0;
+    kb.paged_k_id = tk;
+    kb.paged_v_id = tv;
+    kb.paged_draft_id = td;
+    kb.nkv = kNkv;
+    s.kv.push_back(kb);
+  };
+  flyx_seq a, b, summed;
+  member(a);
+  member(b);
+  member(summed);
+
+  // Two members of 2 and 1 rows: each scratch holds round_rows rows, the size the dry session counts.
+  sync_paged_kv_pointers(&bm, &a, /*materialize_draft=*/true, /*want_rows=*/2);
+  sync_paged_kv_pointers(&bm, &b, /*materialize_draft=*/true, /*want_rows=*/1);
+  EXPECT(a.kv[0].kq != nullptr && a.paged_strata_buf != nullptr);
+  EXPECT(a.strata_rows == bm.round_rows && b.strata_rows == bm.round_rows);
+  EXPECT(a.paged_strata_buf_bytes > 0 && b.paged_strata_buf_bytes == a.paged_strata_buf_bytes);
+  // Again at the same rows (the next batch round): nothing reallocated.
+  const uint8_t* held = a.paged_strata_buf;
+  sync_paged_kv_pointers(&bm, &a, /*materialize_draft=*/true, /*want_rows=*/2);
+  EXPECT(a.paged_strata_buf == held && a.strata_rows == bm.round_rows);
+
+  // The batch's sum (2 + 1 rows) past round_rows: a scratch larger than the dry size holds.
+  sync_paged_kv_pointers(&bm, &summed, /*materialize_draft=*/true, /*want_rows=*/3);
+  EXPECT(summed.strata_rows == 3 && summed.paged_strata_buf_bytes > a.paged_strata_buf_bytes);
+
+  for (flyx_seq* s : {&a, &b, &summed}) s->m = nullptr;
+}
+
+// A prefill pass of other rows than the published plan's runs without it (PagedPassScope::decide) and reads every
+// weight where that plan's publish bound it, which ~PagedPassScope restores after each planned pass: a weight the plan
+// streams sits on its fixed VA there, with no device pages outside the plan's own steps (qwen4exp's PLE-long split: a
+// 320-row default plan, then a raw 200-row pass, cudaErrorIllegalAddress first seen at the pass's prefill event).  The
+// admission refuses such a pass, naming the weight, before any of its work; a pass of the plan's shape still runs
+// planned, and an unplanned one reading none of those weights (their spans idle, or their pages mapped) is admitted.
+void test_direct_pass_refuses_streamed_weights() {
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  PagedRuntime& rt = *bm.paged;
+  const size_t g = rt.device_pool().granule();
+
+  // Embedding and layer 0 resident; layer 1 and the head streamed: step 1 pulls layer 1 for step 2, step 2 the head.
+  flyx::plan::FlatResourcePlan flat;
+  hand_add_object(flat, "embed", FLYX_RES_OBJ_EMBED_WEIGHTS, /*key=*/901, g, /*resident=*/1);
+  hand_add_object(flat, "L0_dense", FLYX_RES_OBJ_DENSE_WEIGHTS, /*key=*/902, g, /*resident=*/1);
+  hand_add_object(flat, "L1_dense", FLYX_RES_OBJ_DENSE_WEIGHTS, /*key=*/903, g);
+  hand_add_object(flat, "head", FLYX_RES_OBJ_HEAD_WEIGHTS, /*key=*/904, g);
+  flat.objects[0].owner_kind = flat.objects[3].owner_kind = FLYX_RES_OWNER_MODEL;
+  flat.objects[0].owner_index = flat.objects[3].owner_index = 0;
+  flat.objects[1].owner_index = 0;  // physical layer 0
+  flat.objects[2].owner_index = 1;  // physical layer 1
+  hand_step(flat, {}, {}, {}, {});
+  hand_step(flat, {hand_piece(2, g, 0, /*arena_offset=*/0)}, {}, {}, {});
+  hand_step(flat, {hand_piece(3, g, 0, /*arena_offset=*/g)}, {}, {}, {hand_piece(2, g, 0, /*arena_offset=*/0)});
+  hand_step(flat, {}, {}, {}, {hand_piece(3, g, 0, /*arena_offset=*/g)});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/2 * g);
+  const int kinds[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_LAYER, FLYX_RES_STEP_LAYER, FLYX_RES_STEP_HEAD};
+  const int visits[] = {-1, 0, 1, -1};
+  for (size_t i = 0; i < 4; ++i) {
+    flat.steps[i].kind = kinds[i];
+    flat.steps[i].visit = visits[i];
+    flat.steps[i].physical_layer = visits[i];
+  }
+  flat.header.rows = 8;
+  flat.header.pass_rows = 8;
+  rt.load_plan(flat.c_plan());
+
+  const int emb = rt.find_object_by_key(901), l0 = rt.find_object_by_key(902);
+  const int l1 = rt.find_object_by_key(903), head = rt.find_object_by_key(904);
+  uint8_t *p_emb = nullptr, *p_l0 = nullptr, *p_l1 = nullptr, *p_head = nullptr;
+  install_paged_weight_bindings_for_test(&bm,
+                                         {
+                                             {emb, int(ObjectClass::embed_weights), -1, g, &p_emb, 0, true},
+                                             {l0, int(ObjectClass::dense_weights), 0, g, &p_l0, 0, true},
+                                             {l1, int(ObjectClass::dense_weights), 1, g, &p_l1, 0, true},
+                                             {head, int(ObjectClass::head_weights), -1, g, &p_head, 0, true},
+                                         },
+                                         {});
+  EXPECT(has_paged_weights(&bm) && rt.has_plan() && rt.plan_phase() == 0u && rt.plan_rows() == 8);
+  EXPECT(rt.is_resident_object(emb) && rt.is_resident_object(l0));
+  // The streamed weights' bound addresses: their fixed VAs, unmapped between the plan's steps.
+  EXPECT(p_l1 == rt.objects().get(l1).fixed_device_ptr() && p_head == rt.objects().get(head).fixed_device_ptr());
+  EXPECT(!rt.objects().get(l1).device_range_mapped(0, g) && !rt.objects().get(head).device_range_mapped(0, g));
+
+  const std::vector<StepNeed> needs{{FLYX_RES_STEP_EMBED, -1, 0, 0},
+                                    {FLYX_RES_STEP_LAYER, 0, 0, 0},
+                                    {FLYX_RES_STEP_LAYER, 1, 0, 0},
+                                    {FLYX_RES_STEP_HEAD, -1, 0, 0}};
+  // The plan's own shape: admitted under it (begin_step binds each streamed weight to its arena slice in its step).
+  {
+    PassAdmission a = PagedPassScope::admit(&bm, 8, 0, /*layer_major=*/false, /*active=*/true, nullptr,
+                                            /*aligned_slices=*/true, needs);
+    EXPECT(a.plan_active() && a.preflight().error.empty());
+  }
+  // Five rows, every step opened: layer 1 and the head would be read on their unmapped fixed VAs.  Refused by name.
+  std::string what;
+  try {
+    (void)PagedPassScope::admit(&bm, 5, 0, false, true, nullptr, true, needs);
+  } catch (const std::logic_error& e) {
+    what = e.what();
+  }
+  EXPECT(what.find("a prefill pass of 5 rows runs without the published plan") != std::string::npos);
+  EXPECT(what.find("its rows differ") != std::string::npos);
+  EXPECT(what.find("streams 2 weight object(s)") != std::string::npos);
+  EXPECT(what.find("first 'L1_dense' [0, ") != std::string::npos);
+  // A refusal started nothing: no pass, no direct hold, the weights where they were bound.
+  EXPECT(!rt.executor().in_pass() && rt.direct_seq() == nullptr);
+  EXPECT(p_l1 == rt.objects().get(l1).fixed_device_ptr() && !rt.objects().get(l1).device_range_mapped(0, g));
+  // Layer 1's span and the head's idle (a pass that skips them whole): it reads resident weights alone, admitted.
+  {
+    const std::vector<char> opens{1, 1, 0, 0};
+    PassAdmission a = PagedPassScope::admit(&bm, 5, 0, false, true, nullptr, true, needs, opens);
+    EXPECT(!a.plan_active());
+  }
+  // Only the head idle: layer 1 is still read, refused.
+  {
+    const std::vector<char> opens{1, 1, 1, 0};
+    EXPECT(throws_type<std::logic_error>(
+        [&] { (void)PagedPassScope::admit(&bm, 5, 0, false, true, nullptr, true, needs, opens); }));
+  }
+  // Inactive (a round's traversal): nothing checked.
+  EXPECT(!PagedPassScope::admit(&bm, 5, 0, false, /*active=*/false, nullptr, true, needs).plan_active());
+  // The pages the bound addresses have decide, not the plan's keep: with both fixed VAs mapped the pass is admitted.
+  rt.objects().map_device(l1, g);
+  rt.objects().map_device(head, g);
+  {
+    PassAdmission a = PagedPassScope::admit(&bm, 5, 0, false, true, nullptr, true, needs);
+    EXPECT(!a.plan_active());
+  }
+  rt.objects().unmap_device(head);
+  rt.objects().unmap_device(l1);
 }
 
 int main() {
@@ -6336,8 +6774,11 @@ int main() {
   run("test_m4_4_sparse_kv_fetcher_bit_exact", test_m4_4_sparse_kv_fetcher_bit_exact);
   run("test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring",
       test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring);
+  run("test_sparse_kv_home_moves_share_one_path", test_sparse_kv_home_moves_share_one_path);
   run("test_mark_pool_contents_valid_invalidates_overlaps",
       test_mark_pool_contents_valid_invalidates_overlaps);
+  run("test_batch_member_rows_size_paged_strata_scratch", test_batch_member_rows_size_paged_strata_scratch);
+  run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

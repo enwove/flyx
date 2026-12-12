@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -14,9 +15,63 @@ namespace flyx::cuda::paged {
 
 namespace {
 
-inline size_t align256(size_t n) noexcept { return (n + 255u) & ~size_t(255u); }
+inline size_t align256(size_t n) noexcept { return sparse_align(n); }
+
+// move_home_rows' calls by the home's tier (home_moves_for_test): relaxed counters, a call each, never per row.
+std::atomic<uint64_t> g_home_moves[3]{};
 
 }  // namespace
+
+SparseKvHome strata_page_home(const KvBuf& b) {
+  SparseKvHome h;
+  h.k = b.k_page;
+  h.v = b.v_page;
+  h.ks = b.ks_page;
+  h.vs = b.vs_page;
+  h.row = b.row;
+  h.nkv = b.nkv;
+  h.origin = b.device_positions;  // k_page's first row is the device part's end
+  h.tier = SparseKvFetcher::tier_of(b);
+  return h;
+}
+
+SparseKvHome qsa_exact_home(const QsaCache& c) {
+  SparseKvHome h;
+  h.k = static_cast<uint8_t*>(c.host_k);
+  h.v = static_cast<uint8_t*>(c.host_v);
+  h.ks = c.host_ks;
+  h.vs = c.host_vs;
+  h.row = size_t(c.row);  // the device row: the exact store's rows (a packed store moves through qsa_encode)
+  h.nkv = c.nkv;
+  h.origin = 0;  // every position, the sink's included
+  h.tier = home_tier(/*pageable=*/false, /*host_in_place=*/true);
+  return h;
+}
+
+void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st) {
+  lo = home_move_lo(home, lo);
+  if (lo >= hi || !home.k || !home.v) return;
+  g_home_moves[size_t(home.tier) % 3].fetch_add(1, std::memory_order_relaxed);
+  const cudaMemcpyKind kind = to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+  auto move = [&](void* dev, void* host, size_t bytes) {
+    CK(cudaMemcpyAsync(to_host ? host : dev, to_host ? dev : host, bytes, kind, st));
+  };
+  const bool scales = home.ks && home.vs && cells.ks && cells.vs;
+  const size_t scale_row = size_t(home.nkv) * sizeof(float);
+  for_each_cell_run(cells, lo, hi, [&](int p, int cell, int n) {
+    const size_t dev_at = size_t(cell) * home.row, bytes = size_t(n) * home.row;
+    move(static_cast<uint8_t*>(cells.k) + dev_at, home.k + home.at(p), bytes);
+    move(static_cast<uint8_t*>(cells.v) + dev_at, home.v + home.at(p), bytes);
+    if (scales) {
+      move(cells.ks + size_t(cell) * size_t(home.nkv), home.ks + home.scale_at(p), size_t(n) * scale_row);
+      move(cells.vs + size_t(cell) * size_t(home.nkv), home.vs + home.scale_at(p), size_t(n) * scale_row);
+    }
+  });
+}
+
+uint64_t home_moves_for_test(interfaces::SparseKvTier tier) {
+  return g_home_moves[size_t(tier) % 3].load(std::memory_order_relaxed);
+}
 
 void SparseKvFetcherDeleter::operator()(SparseKvFetcher* p) const noexcept { delete p; }
 
@@ -61,20 +116,25 @@ interfaces::SparseKvTier SparseKvFetcher::classify(const PagedRuntime& rt, const
   const ObjectTable& tbl = rt.objects();
   const auto& krec = tbl.get(kb.paged_k_id);
   const auto& vrec = tbl.get(kb.paged_v_id);
-  if (krec.host_tier == HostTier::pageable || vrec.host_tier == HostTier::pageable) {
-    return interfaces::SparseKvTier::pageable_staged;
-  }
-  return interfaces::SparseKvTier::pinned_zero_copy;
+  const bool pageable = krec.host_tier == HostTier::pageable || vrec.host_tier == HostTier::pageable;
+  return home_tier(pageable, /*host_in_place=*/true);
+}
+
+interfaces::SparseKvTier SparseKvFetcher::tier_of(const KvBuf& kb) {
+  return home_tier(kb.pageable,
+                   kb.qsa_host() || kb.vk != nullptr || kb.ks_host != nullptr || kb.paged_kv_host_read);
+}
+
+size_t SparseKvFetcher::gather_misses(int rows, int nkv_most, int sel_stride) {
+  return size_t(std::max(rows, 1)) * size_t(std::max(nkv_most, 1)) * size_t(std::max(sel_stride, 1));
 }
 
 size_t SparseKvFetcher::estimate_vram_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
                                             int max_rows, int sel_stride) {
   if (n_global_layers <= 0 || nkv_most <= 0 || hd_most <= 0 || elem_most <= 0) return 0;
   const size_t row = size_t(nkv_most) * size_t(hd_most) * size_t(elem_most);
-  const size_t kv_plane = align256(size_t(kDefaultRingSlots) * row);
-  const size_t sc_plane = fp8 ? align256(size_t(kDefaultRingSlots) * size_t(nkv_most) * sizeof(float)) : 0;
-  const size_t per_layer = 2 * kv_plane + 2 * sc_plane;
-  const size_t max_misses = size_t(std::max(max_rows, 1)) * size_t(nkv_most) * size_t(std::max(sel_stride, 1));
+  const size_t per_layer = tail_ring_bytes(kDefaultRingSlots, row, nkv_most, fp8).total();
+  const size_t max_misses = gather_misses(max_rows, nkv_most, sel_stride);
   const size_t miss_b = align256((max_misses + 1) * sizeof(int32_t));
   const size_t drain_b = align256(size_t(n_global_layers) * sizeof(PageDrainLayer));
   return size_t(n_global_layers) * per_layer + miss_b + drain_b;
@@ -84,17 +144,9 @@ size_t SparseKvFetcher::estimate_pinned_bytes(int n_global_layers, int nkv_most,
                                               int max_rows, int wide_rows, int sel_stride) {
   if (n_global_layers <= 0 || nkv_most <= 0 || hd_most <= 0 || elem_most <= 0) return 0;
   const size_t row = size_t(nkv_most) * size_t(hd_most) * size_t(elem_most);
-  const size_t max_misses = size_t(std::max(max_rows, 1)) * size_t(nkv_most) * size_t(std::max(sel_stride, 1));
-  size_t off = 0;
-  off += align256(max_misses * sizeof(PageGatherReq));
-  off += 256;
-  off += align256(max_misses * 4 * size_t(hd_most) * size_t(elem_most));
-  off += align256(max_misses * 4 * sizeof(float));
-  const size_t drain_kv = align256(size_t(kRing) * size_t(std::max(wide_rows, 1)) * row);
-  const size_t drain_sc =
-      fp8 ? align256(size_t(kRing) * size_t(std::max(wide_rows, 1)) * size_t(nkv_most) * sizeof(float)) : 0;
-  off += size_t(n_global_layers) * (2 * drain_kv + 2 * drain_sc);
-  return off;
+  const PageGatherLayout head = page_gather_layout(gather_misses(max_rows, nkv_most, sel_stride), hd_most, elem_most);
+  const PageDrainBytes drain = page_drain_bytes(kRing, std::max(wide_rows, 1), row, nkv_most, fp8);
+  return head.drains_at + size_t(n_global_layers) * drain.total();
 }
 
 SparseKvFetcher::TailRing& SparseKvFetcher::ensure_tail_ring(int kv_idx, size_t row, int nkv, bool fp8) {
@@ -108,9 +160,11 @@ SparseKvFetcher::TailRing& SparseKvFetcher::ensure_tail_ring(int kv_idx, size_t 
     (void)cudaFree(tr.buf);
     tr = {};
   }
-  const size_t kv_sz = align256(size_t(kDefaultRingSlots) * row);
-  const size_t sc_sz = fp8 ? align256(size_t(kDefaultRingSlots) * size_t(nkv) * sizeof(float)) : 0;
-  const size_t total = 2 * kv_sz + 2 * sc_sz;
+  // The estimate's count (estimate_vram_bytes) of this layer's ring, at its own dims.
+  const TailRingBytes ring = tail_ring_bytes(kDefaultRingSlots, row, nkv, fp8);
+  const size_t kv_sz = ring.kv;
+  const size_t sc_sz = ring.scale;
+  const size_t total = ring.total();
   CK(cudaMalloc(&tr.buf, total));
   CK(cudaMemset(tr.buf, 0, total));
   auto* base = static_cast<uint8_t*>(tr.buf);
@@ -131,9 +185,9 @@ SparseKvFetcher::TailRing& SparseKvFetcher::ensure_tail_ring(int kv_idx, size_t 
   return tr;
 }
 
-void SparseKvFetcher::ensure_gather_buffers(size_t max_misses, int hd_most, int elem_most, size_t n_layers,
-                                            const std::vector<size_t>& drain_kv_sizes,
-                                            const std::vector<size_t>& drain_sc_sizes) {
+void SparseKvFetcher::ensure_gather_buffers(size_t max_misses, int hd_most, int elem_most,
+                                            const std::vector<PageDrainBytes>& drains) {
+  const size_t n_layers = drains.size();
   if (max_misses + 1 > miss_map_cap_) {
     if (miss_map_dev_) {
       dev_bytes_ = dev_bytes_ >= miss_map_cap_ * sizeof(int32_t) ? (dev_bytes_ - miss_map_cap_ * sizeof(int32_t)) : 0;
@@ -160,27 +214,25 @@ void SparseKvFetcher::ensure_gather_buffers(size_t max_misses, int hd_most, int 
     dev_bytes_ += n_layers * sizeof(PageDrainLayer);
   }
 
-  size_t off = 0;
-  const size_t req_off = off;
-  off += align256(max_misses * sizeof(PageGatherReq));
-  const size_t cnt_off = off;
-  off += 256;
-  const size_t bkv_off = off;
-  off += align256(max_misses * 4 * size_t(hd_most) * size_t(elem_most));
-  const size_t bsc_off = off;
-  off += align256(max_misses * 4 * sizeof(float));
+  // The estimate's layout (estimate_pinned_bytes): the gather's head, then each layer's drain.
+  const PageGatherLayout head = page_gather_layout(max_misses, hd_most, elem_most);
+  const size_t req_off = head.req;
+  const size_t cnt_off = head.cnt;
+  const size_t bkv_off = head.bounce_kv;
+  const size_t bsc_off = head.bounce_scale;
+  size_t off = head.drains_at;
 
   std::vector<size_t> dk_offs(n_layers, 0), dv_offs(n_layers, 0), dks_offs(n_layers, 0), dvs_offs(n_layers, 0);
   for (size_t li = 0; li < n_layers; ++li) {
     dk_offs[li] = off;
-    off += align256(drain_kv_sizes[li]);
+    off += drains[li].kv;
     dv_offs[li] = off;
-    off += align256(drain_kv_sizes[li]);
-    if (drain_sc_sizes[li] > 0) {
+    off += drains[li].kv;
+    if (drains[li].scale > 0) {
       dks_offs[li] = off;
-      off += align256(drain_sc_sizes[li]);
+      off += drains[li].scale;
       dvs_offs[li] = off;
-      off += align256(drain_sc_sizes[li]);
+      off += drains[li].scale;
     }
   }
 
@@ -299,8 +351,7 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
   }
 
   const int rows = std::clamp(std::max({want_rows, m->round_rows, 1}), 1, FLYX_MAX_ROWS);
-  const size_t sel_stride = size_t(std::max(s->strata.sel_stride, 1));
-  const size_t need_misses = size_t(rows) * size_t(std::max(nkv_most, 1)) * sel_stride;
+  const size_t need_misses = gather_misses(rows, nkv_most, s->strata.sel_stride);
   if (same_binding && need_misses <= max_misses_) {
     // Tail rings already hold live decode writes (including any pipelined in-flight rounds on s->st).
     // Never reload from pageable RAM on steady decode rounds: reload_page_ring(s->position) copies
@@ -330,17 +381,13 @@ bool SparseKvFetcher::sync_bindings(const flyx_bmodel* m, flyx_seq* s, int want_
 
   const size_t n_layers = want_layers.size();
   const int wide_rows = std::max(m->wide_rows, 1);
-  std::vector<size_t> drain_kv_sizes(n_layers, 0), drain_sc_sizes(n_layers, 0);
+  std::vector<PageDrainBytes> drains(n_layers);
   for (size_t li = 0; li < n_layers; ++li) {
     const KvBuf& kb = s->kv[size_t(want_layers[li])];
-    drain_kv_sizes[li] = size_t(kRing) * size_t(wide_rows) * kb.row;
-    if (kb.paged_k_scale_off > 0) {
-      drain_sc_sizes[li] = size_t(kRing) * size_t(wide_rows) * size_t(kb.nkv) * sizeof(float);
-    }
+    drains[li] = page_drain_bytes(kRing, wide_rows, kb.row, kb.nkv, kb.paged_k_scale_off > 0);
   }
 
-  ensure_gather_buffers(std::max(need_misses, max_misses_), hd_most, elem_most, n_layers, drain_kv_sizes,
-                        drain_sc_sizes);
+  ensure_gather_buffers(std::max(need_misses, max_misses_), hd_most, elem_most, drains);
 
   auto* hbase = static_cast<uint8_t*>(pinned_host_);
   auto* dbase = static_cast<uint8_t*>(pinned_dev_);

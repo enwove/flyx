@@ -3,9 +3,18 @@
 // mapped pinned gather/drain buffers, and chunked pageable->GPU index materialization so any
 // indexed global KV layer can reside in VRAM, Pinned zero-copy, or Pageable host RAM with
 // bit-identical exact refine and full CUDA graph compatibility.
+//
+// Both sparse KV homes go through it where they share a mechanism (sparse_kv_plan.h): Strata's pageable layers (the
+// legacy tiers' and the paged runtime's) and a QSA layer's page-locked home (QsaCache) move rows between home and
+// device cells with move_home_rows, take their tier from home_tier, and count their bytes with sparse_kv_plan.h's
+// layouts in the dry sizing and the allocation alike.  Selection, the in-kernel fetch (Strata's pair gather, QSA's
+// qsa_prepare) and the packed QSA stores stay each indexer's own.
 #pragma once
 
+#include "backends/cuda/runtime/paged/sparse_kv_plan.h"
 #include "core/interfaces/kv_indexer.h"
+
+#include <cuda_runtime_api.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -16,12 +25,26 @@ struct flyx_seq;
 
 namespace flyx::cuda {
 struct KvBuf;
+struct KvRef;
 struct PageDrainLayer;
+struct QsaCache;
 }  // namespace flyx::cuda
 
 namespace flyx::cuda::paged {
 
 class PagedRuntime;
+
+// A Strata pageable layer's home (KvBuf::k_page ...: positions from its device part on, pageable_staged) and a QSA
+// layer's exact home (QsaCache::host_k ...: every position, its device row a position, pinned_zero_copy).
+SparseKvHome strata_page_home(const KvBuf& b);
+SparseKvHome qsa_exact_home(const QsaCache& c);
+
+// Positions [lo, hi) (none before the home's origin) between a home and the device cells `cells` (KvRef::slot_of's
+// ring: KvBuf::ref()), run by run (for_each_cell_run): K, V, then the scales of an FP8 home, on stream `st`.  Strata's
+// prefill flush and rollback reload, a QSA prompt pass's copies and its resync all move through here.
+void move_home_rows(const SparseKvHome& home, const KvRef& cells, int lo, int hi, bool to_host, cudaStream_t st);
+// Tests: move_home_rows' calls with a span to move so far, by the home's tier (it is wired where it should be).
+uint64_t home_moves_for_test(interfaces::SparseKvTier tier);
 
 class SparseKvFetcher {
  public:
@@ -36,12 +59,18 @@ class SparseKvFetcher {
 
   // Classify a paged KvBuf's exact-KV home tier from live PagedRuntime + ObjectTable state.
   static interfaces::SparseKvTier classify(const PagedRuntime& rt, const KvBuf& kb);
+  // The tier a KvBuf's exact K/V sits in as bound now (home_tier): a pageable layer's, a QSA layer's home, positions
+  // past the device part in page-locked memory or a host_read object, else the device.
+  static interfaces::SparseKvTier tier_of(const KvBuf& kb);
 
-  // Conservative dry-run memory estimates for seq_size() accounting (AGENTS.md).
+  // Conservative dry-run memory estimates for seq_size() accounting (AGENTS.md): the layouts sync_bindings allocates
+  // (tail_ring_bytes, page_gather_layout, page_drain_bytes) at the widest layer's dims.
   static size_t estimate_vram_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
                                     int max_rows, int sel_stride);
   static size_t estimate_pinned_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
                                       int max_rows, int wide_rows, int sel_stride);
+  // The missed pairs a gather of `rows` rows sizes for (dry: the round's rows; live: also the rows a bind asks for).
+  static size_t gather_misses(int rows, int nkv_most, int sel_stride);
 
   // Synchronize all paged global KvBuf bindings with the current PagedRuntime plan.
   // Allocates/reuses cached tail rings and mapped pinned gather/drain buffers for any
@@ -81,8 +110,8 @@ class SparseKvFetcher {
   };
 
   TailRing& ensure_tail_ring(int kv_idx, size_t row, int nkv, bool fp8);
-  void ensure_gather_buffers(size_t max_misses, int hd_most, int elem_most, size_t n_layers,
-                             const std::vector<size_t>& drain_kv_sizes, const std::vector<size_t>& drain_sc_sizes);
+  // The gather's head (page_gather_layout) and each bound layer's drain (page_drain_bytes), in one mapped block.
+  void ensure_gather_buffers(size_t max_misses, int hd_most, int elem_most, const std::vector<PageDrainBytes>& drains);
 
   std::vector<TailRing> rings_;  // indexed by s->kv index (lazily grown & cached across phase switches)
   int32_t* miss_map_dev_ = nullptr;

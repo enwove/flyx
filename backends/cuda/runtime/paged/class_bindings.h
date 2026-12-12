@@ -29,6 +29,9 @@ constexpr uint32_t kActivePagedClasses =
     object_class_bit(ObjectClass::row_result) | object_class_bit(ObjectClass::drafter_weights) |
     object_class_bit(ObjectClass::feature_tap);
 
+// The workspace can be mapped before the first plan. Both entry points must choose the same object classes.
+void ensure_runtime(flyx_bmodel* m);
+
 // Called by set_resource_plan right after PagedRuntime::load_plan(plan). Sequence allocations bind
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook
 // fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.

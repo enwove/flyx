@@ -842,14 +842,19 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   // any of the pass's work -- its stagings, a QSA flush, the scope's tail preload and first pulls, a kernel: a refusal
   // starts nothing (PagedPassScope::admit).
   PrefillSteps steps;
+  std::vector<char> opens;  // per need: whether the traversal opens its step (an idle span's weights are not read)
   if (!ps.round) {
     std::vector<char> skips(end - begin, 0);
     for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped(i);
     steps = pass_prefill_steps(ps, begin, end, skips);
+    opens.assign(steps.needs.size(), 1);
+    for (size_t k = 0; k < steps.idle.size(); ++k)
+      if (steps.idle[k])
+        for (size_t j = 0; j < steps.need_count[k]; ++j) opens[steps.first_need[k] + j] = 0;
   }
   auto* bm = const_cast<flyx_bmodel*>(s->m);
   paged::PassAdmission admission = paged::PagedPassScope::admit(bm, ps.rows, 0, /*layer_major=*/false, !ps.round, s,
-                                                                /*aligned_slices=*/true, steps.needs);
+                                                                /*aligned_slices=*/true, steps.needs, opens);
   if (prof)
     while (s->prof_ev.size() < nn + 1) {
       cudaEvent_t e;

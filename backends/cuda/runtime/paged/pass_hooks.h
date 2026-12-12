@@ -62,9 +62,13 @@ class PagedPassScope {
   // workspace does not fit the plan's arena bytes, its declaration or the workspace's reserved VA (std::out_of_range),
   // or, where begin_step binds by the plan's step (paged weights, or row results the row scope binds), a step the plan
   // lists elsewhere or a plan step the traversal never opens (std::logic_error).  A refusal changes nothing.  Without
-  // a matching plan (or inactive): admitted, nothing checked.
+  // a matching plan, an active pass reads its weights where the last publish bound them (no step rebinds them): it is
+  // refused (std::logic_error) where a step it opens reads a weight the live plan streams whose fixed VA has no device
+  // pages -- the plan's own steps alone map that weight -- and admitted otherwise; inactive: admitted, nothing checked.
+  // `opens[i]`: whether the traversal opens needs[i] (a span it skips whole reads nothing); empty: every need.
   static PassAdmission admit(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
-                             flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs);
+                             flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs,
+                             const std::vector<char>& opens = {});
   // Starts the pass `admission` admitted: with a plan, the tail preload and the first pulls (undone when either throws:
   // a constructor that throws runs no destructor); without one, the sequence's K/V on their direct mappings.
   // `return_to_decode` (Pass::return_to_decode): the plan returns to the decode layout after this pass, which alone

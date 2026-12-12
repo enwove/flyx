@@ -720,6 +720,49 @@ void paged_zero_host_valid(const flyx_bmodel* m, int tid, size_t lo, size_t hi) 
   }
 }
 
+bool paged_window_host_foldable(const flyx_bmodel* m, int tid, const void* win, size_t win_bytes) {
+  if (!m || !m->paged || tid < 0 || !win || win_bytes == 0) return false;
+  const PagedRuntime& rt = *m->paged;
+  const ObjectTable& objs = rt.objects();
+  if (size_t(tid) >= objs.size()) return false;
+  const ObjectRecord& rec = objs.get(tid);
+  if (rec.kind != ObjectClass::recurrent_state || rt.is_host_read_object(tid)) return false;
+  if (rec.is_pool_resident() || rec.is_arena_bound() || static_cast<const uint8_t*>(win) != rec.fixed_device_ptr() ||
+      win_bytes > rec.va_bytes || rec.granule == 0)
+    return false;
+  // Not one granule of it mapped (device_range_mapped asks the converse: all of them): a window partly on the device
+  // has no single home a fold could take, and goes to the caller's reset.
+  const size_t granules = (win_bytes + rec.granule - 1) / rec.granule;
+  for (size_t g = 0; g < granules && g < rec.device_granules.size(); ++g)
+    if (rec.device_granules[g] != 0) return false;
+  return rec.host_range_valid(0, win_bytes);
+}
+
+void paged_fold_host_window(const flyx_bmodel* m, int tid, size_t slot_floats, int in_slot, int out_slot, int channels,
+                            int conv, int rows, const float* replay, cudaStream_t stream) {
+  const int hist = conv - 1;
+  const ObjectRecord& rec = m->paged->objects().get(tid);
+  const size_t slot_bytes = slot_floats * sizeof(float);
+  if (hist < 1 || channels <= 0 || rows < 0 || in_slot < 0 || out_slot < 0 || in_slot == out_slot ||
+      size_t(hist) * size_t(channels) > slot_floats ||
+      (size_t(std::max(in_slot, out_slot)) + 1) * slot_bytes > rec.logical_bytes || !rec.host_ptr() ||
+      (rows > 0 && !replay))
+    throw std::logic_error("paged ShortConv fold: window '" + rec.name + "' cannot hold slot " +
+                           std::to_string(in_slot) + " -> " + std::to_string(out_slot) + " of " +
+                           std::to_string(hist) + " rows x " + std::to_string(channels) + " channels");
+  const size_t row = size_t(channels) * sizeof(float);
+  // As the kernel's src_r = rows - hist + k: k < hist - rows reads the input slot's row rows + k, the rest replay row
+  // src_r.  The two destinations are disjoint, and out_slot is not in_slot (FLYX_ROUND_SLOTS > 1: round r + 1's slot).
+  const int fresh = std::min(rows, hist), kept = hist - fresh;
+  uint8_t* out = rec.host_ptr() + size_t(out_slot) * slot_bytes;
+  const uint8_t* in = rec.host_ptr() + size_t(in_slot) * slot_bytes;
+  if (kept > 0)
+    CK(cudaMemcpyAsync(out, in + size_t(fresh) * row, size_t(kept) * row, cudaMemcpyHostToHost, stream));
+  if (fresh > 0)
+    CK(cudaMemcpyAsync(out + size_t(kept) * row, replay + size_t(rows - fresh) * size_t(channels), size_t(fresh) * row,
+                       cudaMemcpyDeviceToHost, stream));
+}
+
 bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream) {
   if (!m || !m->paged || !s) return false;
   PagedRuntime& rt = *m->paged;

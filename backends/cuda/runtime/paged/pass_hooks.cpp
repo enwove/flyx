@@ -12,9 +12,98 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace flyx::cuda::paged {
+
+namespace {
+
+// A pass no published plan matches reads every weight at the address the last publish bound (bind_paged_weights'
+// baseline, which ~PagedPassScope restores after each planned pass): only a planned step rebinds a weight
+// (rebind_step_weight_pointers).  A weight the live plan pulls -- bind_paged_weights' streamed set, its
+// pull_before_first and pull_for_next -- is bound to its fixed VA, which nothing maps outside that plan's steps.  The
+// pass is refused here, before any of its work, when a step it opens reads such a weight (its layer's dense and expert
+// objects, the embedding, the head, the drafter's) and the range the plan pulls has no device pages there.  A weight
+// the pass never reads, or one whose fixed VA is mapped, leaves it admitted.  `opens[i]`: whether the traversal opens
+// needs[i] (a pass by pass skips its idle spans); every need when the sizes differ.
+void refuse_unbacked_direct_weights(flyx_bmodel* m, int pass_rows, const std::vector<StepNeed>& needs,
+                                    const std::vector<char>& opens) {
+  if (!has_paged_weights(m) || !m->paged || !m->paged->has_plan()) return;
+  PagedRuntime& rt = *m->paged;
+  const StepLists& lists = rt.lists();
+  bool embed = false, head = false, drafter = false;
+  std::vector<int> layers;  // the physical layers of the layer steps the pass opens
+  for (size_t i = 0; i < needs.size(); ++i) {
+    if (opens.size() == needs.size() && !opens[i]) continue;
+    const StepNeed& n = needs[i];
+    switch (n.kind) {
+      case FLYX_RES_STEP_EMBED: embed = true; break;
+      case FLYX_RES_STEP_HEAD: head = true; break;
+      case FLYX_RES_STEP_DRAFTER_CONTEXT:
+      case FLYX_RES_STEP_DRAFTER_ROUND: drafter = true; break;
+      case FLYX_RES_STEP_LAYER: {
+        if (n.visit < 0) break;
+        int phys = n.visit;  // begin_step's reading: the plan's physical layer of the visit, else the visit
+        for (const StepEntry& e : lists.steps) {
+          if (e.kind == FLYX_RES_STEP_LAYER && e.visit == n.visit) {
+            if (e.physical_layer >= 0) phys = e.physical_layer;
+            break;
+          }
+        }
+        if (std::find(layers.begin(), layers.end(), phys) == layers.end()) layers.push_back(phys);
+        break;
+      }
+      default: break;
+    }
+  }
+  const ObjectTable& objs = rt.objects();
+  const auto reads = [&](const ObjectRecord& rec) {
+    switch (rec.kind) {
+      case ObjectClass::embed_weights: return embed;
+      case ObjectClass::head_weights: return head;
+      case ObjectClass::drafter_weights: return drafter;
+      case ObjectClass::dense_weights:
+      case ObjectClass::expert_group:
+        return rec.owner_kind == FLYX_RES_OWNER_LAYER &&
+               std::find(layers.begin(), layers.end(), rec.owner_index) != layers.end();
+      default: return false;  // K/V, recurrent state, rows: the direct mappings' (ensure_direct_kv_mapped, row scope)
+    }
+  };
+  std::vector<int> unbacked;
+  std::string first;
+  const auto check = [&](const StepPiece& p) {
+    if (p.object < 0 || p.bytes == 0) return;
+    const ObjectRecord& rec = objs.get(p.object);
+    if (!reads(rec)) return;
+    // bind_paged_weights binds a resident object at its device base, a streamed one at its fixed VA.
+    if (rt.is_resident_object(p.object) || rec.device_range_mapped(p.offset, p.bytes)) return;
+    if (std::find(unbacked.begin(), unbacked.end(), p.object) != unbacked.end()) return;
+    if (unbacked.empty())
+      first = "'" + rec.name + "' [" + std::to_string(p.offset) + ", " + std::to_string(p.offset + p.bytes) + ")";
+    unbacked.push_back(p.object);
+  };
+  for (const StepPiece& p : lists.pull_before_first) check(p);
+  for (const StepEntry& e : lists.steps)
+    for (const StepPiece& p : e.pull_for_next) check(p);
+  if (unbacked.empty()) return;
+  const std::string why = rt.plan_phase() != 0u          ? "it is not a prefill plan"
+                          : rt.plan_rows() != pass_rows  ? "its rows differ"
+                          : rt.executor().in_pass()      ? "another paged pass is in flight"
+                                                         : "its order or sub-rows differ";
+  throw std::logic_error(
+      "PagedPassScope: a prefill pass of " + std::to_string(pass_rows) +
+      " rows runs without the published plan (phase " + std::to_string(rt.plan_phase()) + ", " +
+      std::to_string(rt.plan_rows()) + " rows, order " +
+      std::to_string(rt.plan_order()) + ", sub-rows " + std::to_string(rt.plan_sub_rows()) + ": " + why +
+      "), so it reads its weights where that plan's publish bound them, and the plan streams " +
+      std::to_string(unbacked.size()) + " weight object(s) the pass reads, first " + first +
+      ", whose fixed VA has no device pages outside the plan's own steps: refused before any of its work.  Publish a "
+      "prefill plan of this pass's shape (" + std::to_string(pass_rows) +
+      " rows) before submitting it, or one keeping those weights resident or read from host memory");
+}
+
+}  // namespace
 
 StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   const auto& src = m->paged->lists();
@@ -96,9 +185,13 @@ PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows
 }
 
 PassAdmission PagedPassScope::admit(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
-                                    flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs) {
+                                    flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs,
+                                    const std::vector<char>& opens) {
   PassAdmission a = decide(m, pass_rows, sub_rows, layer_major, active, seq, aligned_slices);
-  if (!a.plan_) return a;
+  if (!a.plan_) {
+    if (a.active_ && m && m->paged) refuse_unbacked_direct_weights(m, pass_rows, needs, opens);
+    return a;
+  }
   const int ws_id = m->paged->workspace_object();
   std::vector<DeclaredStep> declared;
   declared.reserve(a.lists_.steps.size());

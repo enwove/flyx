@@ -5,6 +5,7 @@
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include <algorithm>
 #include <bit>
 #include <condition_variable>
@@ -245,28 +246,23 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
       const int win_n = std::max(0, pos - win_lo);
       if (win_n <= 0) continue;
       const KvSpec& ks = s->m->states.kv[i];
-      const size_t elem = ks.fp8 ? 1 : sizeof(kv16);
-      const size_t row_bytes = size_t(ks.nkv) * size_t(ks.hd) * elem;
-      const size_t sc_bytes = size_t(ks.nkv) * sizeof(float);
-      const int ring_base = qc.sink + qc.slots * qc.group;
-      auto move_ring = [&](void* host_ptr, void* dev_ptr, size_t unit) {
-        int done = 0;
-        while (done < win_n) {
-          const int p = win_lo + done;
-          const int off = (p - qc.sink) % qc.tail;
-          const int chunk = std::min(win_n - done, qc.tail - off);
-          const int slot = ring_base + off;
-          move(static_cast<uint8_t*>(host_ptr) + size_t(done) * unit,
-               static_cast<uint8_t*>(dev_ptr) + size_t(slot) * unit, size_t(chunk) * unit);
-          done += chunk;
-        }
-      };
-      move_ring(kb.ckp_k[c], kb.k, row_bytes);
-      move_ring(kb.ckp_v[c], kb.v, row_bytes);
-      if (ks.fp8) {
-        move_ring(kb.ckp_ks[c], kb.ks, sc_bytes);
-        move_ring(kb.ckp_vs[c], kb.vs, sc_bytes);
-      }
+      // The exact window [win_lo, pos) between the checkpoint's page-locked rows (a position a row from win_lo) and
+      // the device ring past the slots (kb.ref()'s cells: sink + slots * group on, `tail` of them), through the mover
+      // a QSA home's own copies take; the scales of an FP8 cache beside them.
+      paged::SparseKvHome ckp;
+      ckp.k = static_cast<uint8_t*>(kb.ckp_k[c]);
+      ckp.v = static_cast<uint8_t*>(kb.ckp_v[c]);
+      ckp.ks = ks.fp8 ? kb.ckp_ks[c] : nullptr;
+      ckp.vs = ks.fp8 ? kb.ckp_vs[c] : nullptr;
+      ckp.row = size_t(ks.nkv) * size_t(ks.hd) * (ks.fp8 ? 1 : sizeof(kv16));
+      ckp.nkv = ks.nkv;
+      ckp.origin = win_lo;
+      ckp.tier = paged::home_tier(/*pageable=*/false, /*host_in_place=*/true);
+      const KvRef cells = kb.ref();
+      // The mover skips a missing plane, where a copy of it failed before.
+      if (!ckp.k || !ckp.v || (ks.fp8 && (!ckp.ks || !ckp.vs || !cells.ks || !cells.vs)))
+        throw std::logic_error("a QSA checkpoint without its planes");
+      paged::move_home_rows(ckp, cells, win_lo, pos, /*to_host=*/save, s->st);
     }
   }
   const size_t w = size_t(s->m->states.ring_width);
@@ -2933,9 +2929,12 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
 
   if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
     // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes), as a CUDA failure
-    // does: the C ABI's error, before any member's round goes out.
+    // does: the C ABI's error, before any member's round goes out.  Each member's own rows, as submit_round passes
+    // alone: run_batch's strata attention reads a member's scratch with its rows only (attn_rows), and the batch's sum
+    // would grow that scratch past the round_rows rows the session's dry size holds.
     if (const int rc = guarded([&] {
-          for (int i = 0; i < n; ++i) paged::sync_paged_kv_pointers(m, seqs[ord[i]], /*materialize_draft=*/true, rows);
+          for (int i = 0; i < n; ++i)
+            paged::sync_paged_kv_pointers(m, seqs[ord[i]], /*materialize_draft=*/true, plans[ord[i]]->width + 1);
           return 0;
         }))
       return rc;
@@ -3259,12 +3258,14 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       // passes since have gone round it): outside the rollback window, a checkpoint or a new prefill instead.
       if (pos < s->rewind_floor()) break;
       const int rows = pos - mt.start;
-      for (auto& g : s->gdn) {
-        gdn_recur(g.S, g.s_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P, nullptr,
-                  rows, nullptr, false, s->st);
-        gdn_conv_fold(g.win, g.w_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P,
-                      rows, nullptr, false, s->st);
-      }
+      // Where each ShortConv window folds, decided before any state moves.  A paged window without device pages under
+      // the published plan (an OWNER's after another session's plan kept its state: Session::prepare rewinds before
+      // the request publishes its own) folds in its committed host copy, the replay rows read back from the device;
+      // the kernel cannot read it there.  Without a whole host copy (or with part of it on the device) no rollback, as
+      // a window a ring no longer holds.  Every other window (device pages, host reads, the sequence's own memory):
+      // the kernel.
+      std::vector<uint8_t> host_fold;
+      bool any_host_fold = false;
       if (!s->sconv.empty()) {
         // s->sconv_layers holds decode window pointers; rollback runs between passes, never during a streamed prefill.
         if (s->m->paged && s->m->paged->executor().in_pass()) {
@@ -3273,16 +3274,29 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
         if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
           paged::sync_paged_kv_pointers(s->m, s);
         }
-        // A paged window without device pages under the published plan (another session's, or one keeping it off the
-        // device): the fold's kernel cannot read it, so no rollback, as a window a ring no longer holds.
-        for (const ShortConvBuf& sc : s->sconv) {
+        host_fold.assign(s->sconv.size(), 0);
+        for (size_t i = 0; i < s->sconv.size(); ++i) {
+          const ShortConvBuf& sc = s->sconv[i];
           const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
-          if (sc.paged && paged::paged_range_unmapped(s->m, reinterpret_cast<const uint8_t*>(sc.win), win_bytes)) {
+          if (!sc.paged || !paged::paged_range_unmapped(s->m, reinterpret_cast<const uint8_t*>(sc.win), win_bytes))
+            continue;
+          if (sc.paged_obj_id < 0 || size_t(rows) * size_t(sc.channels) > sc.r_stride ||
+              !paged::paged_window_host_foldable(s->m, sc.paged_obj_id, sc.win, win_bytes)) {
             reset_state(s, anchor);
             return 0;
           }
+          host_fold[i] = 1;
+          any_host_fold = true;
         }
-        if (s->sconv_alike) {
+      }
+      for (auto& g : s->gdn) {
+        gdn_recur(g.S, g.s_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P, nullptr,
+                  rows, nullptr, false, s->st);
+        gdn_conv_fold(g.win, g.w_stride, kSlotExplicit + sl, kSlotExplicit + to, g.replay, kSlotExplicit + rsl, s->P,
+                      rows, nullptr, false, s->st);
+      }
+      if (!s->sconv.empty()) {
+        if (s->sconv_alike && !any_host_fold) {
           const ShortConvBuf& f = s->sconv[0];
           shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotExplicit + sl,
                          kSlotExplicit + to, kSlotExplicit + rsl, f.channels, f.conv, s->P, rows, nullptr, false,
@@ -3290,10 +3304,19 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
         } else {
           for (size_t i = 0; i < s->sconv.size(); ++i) {
             const ShortConvBuf& sc = s->sconv[i];
-            shortconv_fold(s->sconv_layers + i, 1, sc.w_stride, sc.r_stride, kSlotExplicit + sl, kSlotExplicit + to,
-                           kSlotExplicit + rsl, sc.channels, sc.conv, s->P, rows, nullptr, false, s->st);
+            if (host_fold[i]) {
+              // The same rows the kernel copies, after this stream's writes of the round's replay rows.
+              paged::paged_fold_host_window(s->m, sc.paged_obj_id, sc.w_stride, sl, to, sc.channels, sc.conv, rows,
+                                            sc.replay + size_t(rsl) * sc.r_stride, s->st);
+            } else {
+              shortconv_fold(s->sconv_layers + i, 1, sc.w_stride, sc.r_stride, kSlotExplicit + sl, kSlotExplicit + to,
+                             kSlotExplicit + rsl, sc.channels, sc.conv, s->P, rows, nullptr, false, s->st);
+            }
           }
         }
+        // The host copies final before rewind returns: a pass's pull, a publish's replay (bind_paged_kv) or a
+        // checkpoint reads them on streams of their own.
+        if (any_host_fold) sync_stream(s);
       }
       s->meta[sl].rows = rows;  // tokens past pos are discarded; later rewinds must not replay stale rows
       for (int k = 1; k <= back; ++k) s->meta[flyx_round_slot(r + k)].valid = false;
@@ -3651,17 +3674,12 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
               copy(b.ckp_vs[c], size_t(win_n) * sc_bytes);
             }
           } else {
-            const int ring_base = qc.sink + qc.slots * qc.group;
+            // The window's cells: the device ring past the slots (b.ref()'s cells, as the checkpoint's own move walks
+            // them), one plane's whole window at a time, run by run.
             auto load_ring = [&](void* dev_ptr, size_t unit) {
-              int done = 0;
-              while (done < win_n) {
-                const int p = win_lo + done;
-                const int off = (p - qc.sink) % qc.tail;
-                const int chunk = std::min(win_n - done, qc.tail - off);
-                const int slot = ring_base + off;
-                copy(static_cast<uint8_t*>(dev_ptr) + size_t(slot) * unit, size_t(chunk) * unit);
-                done += chunk;
-              }
+              paged::for_each_cell_run(b.ref(), win_lo, end, [&](int, int cell, int n) {
+                copy(static_cast<uint8_t*>(dev_ptr) + size_t(cell) * unit, size_t(n) * unit);
+              });
             };
             load_ring(b.k, row_bytes);
             load_ring(b.v, row_bytes);
