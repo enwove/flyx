@@ -265,13 +265,23 @@ struct GenericWorkspaceDims {
   // base; 0: no indexed attention.
   int qsa_n_heads = 0;
   int qsa_head_dim = 0;
+  // Hyper-connection residual streams (0: none).  Beside an MTP the backend stages GEMM inputs for at least this
+  // many rows (state.cpp's scratch_rows): its draft projects the streams together, even past a pass of fewer rows.
+  int hc_streams = 0;
 };
+
+// The rows a pass's GEMM staging holds (state.cpp's scratch_rows): its own, or the HC streams beside an MTP.
+inline int scratch_rows(int rows, const GenericWorkspaceDims& d) {
+  return d.has_mtp && d.hc_streams > 0 ? std::max(rows, d.hc_streams) : rows;
+}
 
 inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
   if (rows <= 0 || d.hidden <= 0) return 0;
   const uint64_t r = uint64_t(rows);
   const auto af = [](uint64_t n) { return align_up(n, kFloatAlignElems); };
-  uint64_t off = gemm_scratch_bytes(rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
+  // GEMM staging and the concatenated MTP input take the staged width; every other slot the pass's rows.
+  const int scratch_rows = op_sizing::scratch_rows(rows, d);
+  uint64_t off = gemm_scratch_bytes(scratch_rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
   if (prefill && rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
     off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
           align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
@@ -284,7 +294,7 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
   if (d.lora_part > 0) take_f(uint64_t(std::min(rows, 256)) * uint64_t(d.lora_part));
 
   uint64_t slot_p = r * uint64_t(d.proj);
-  if (d.has_mtp) slot_p = std::max(slot_p, af(r * 2ull * uint64_t(d.hidden)) + r * uint64_t(d.hidden));
+  if (d.has_mtp) slot_p = std::max(slot_p, af(uint64_t(scratch_rows) * 2 * d.hidden) + r * uint64_t(d.hidden));
   if (d.has_feats) slot_p = std::max(slot_p, r * uint64_t(d.ckv));
   take_f(slot_p);
 
@@ -322,7 +332,7 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
 inline uint64_t drafter_context_workspace_bytes(int rows, const GenericWorkspaceDims& d, int stage_taps) {
   if (rows <= 0 || d.hidden <= 0) return 0;
   const uint64_t r = uint64_t(rows);
-  uint64_t off = gemm_scratch_bytes(rows, d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
+  uint64_t off = gemm_scratch_bytes(scratch_rows(rows, d), d.k_max, d.q8_parts, d.f32_rows, d.need_glu, d.f32_rows);
   if (rows > FLYX_MAX_ROWS && d.decode_once_codes_bytes > 0 && d.decode_once_scales_bytes > 0) {
     off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
           align_up(d.decode_once_scales_bytes, kBufferAlignBytes);

@@ -278,6 +278,34 @@ void test_op_sizing_formulas() {
   check(nvfp4_stage == op_sizing::moe_a4_stage_bytes(32768 * 8, 1152), "NVFP4 MoE stage matches moe_a4_bytes (325 MiB)");
   check(q8_stage > nvfp4_stage && q8_stage == op_sizing::moe_q8_stage_bytes(32768ull * 8 * 1152),
         "Q8_0 MoE stage matches moe_q8_stage_bytes (396 MiB)");
+
+  // Beside an HC MTP the backend stages GEMM inputs for max(rows, streams) (state.cpp scratch_rows): a 3-row prefix
+  // extension of a 4-stream trunk carves 4 rows' GEMM staging in its layers and in a block drafter's context.
+  op_sizing::GenericWorkspaceDims hc{};
+  hc.hidden = 64;
+  hc.k_max = 256;
+  hc.proj = 512;
+  hc.has_mtp = true;
+  hc.hc_streams = 4;
+  op_sizing::GenericWorkspaceDims flat = hc;
+  flat.hc_streams = 0;
+  op_sizing::GenericWorkspaceDims no_mtp = hc;
+  no_mtp.has_mtp = false;
+  check(op_sizing::scratch_rows(3, hc) == 4 && op_sizing::scratch_rows(5, hc) == 5 &&
+            op_sizing::scratch_rows(3, flat) == 3 && op_sizing::scratch_rows(3, no_mtp) == 3,
+        "GEMM staging rows: max(rows, HC streams) only beside an MTP");
+  const auto staged = [&](int rows) {
+    return op_sizing::align_up(op_sizing::gemm_scratch_bytes(rows, hc.k_max, false), op_sizing::kBufferAlignBytes);
+  };
+  const uint64_t gemm_gap = staged(4) - staged(3);
+  check(gemm_gap > 0 && op_sizing::drafter_context_workspace_bytes(3, hc, 0) ==
+                            op_sizing::drafter_context_workspace_bytes(3, flat, 0) + gemm_gap,
+        "a drafter context beside an HC MTP stages 4 rows' GEMM inputs for a 3-row pass");
+  check(op_sizing::generic_workspace_bytes(3, hc, true) > op_sizing::generic_workspace_bytes(3, flat, true) &&
+            op_sizing::generic_workspace_bytes(4, hc, true) == op_sizing::generic_workspace_bytes(4, flat, true) &&
+            op_sizing::generic_workspace_bytes(3, no_mtp, true) ==
+                op_sizing::generic_workspace_bytes(3, [&] { auto d = no_mtp; d.hc_streams = 0; return d; }(), true),
+        "a layer's workspace widens only for a pass narrower than the HC streams beside an MTP");
 }
 
 void test_tree_structure_and_time_hook() {
