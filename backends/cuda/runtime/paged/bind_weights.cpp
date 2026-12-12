@@ -1813,10 +1813,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       uint8_t* const host_dst = tbl.get(tid).host_ptr();
       if (slab_bytes > actual_total) {
         // Zero-pad slack between packed weights and manifest logical_bytes so whole-object copies are deterministic.
-        if (tier == HostTier::pinned)
-          CK(cudaMemsetAsync(host_dst + actual_total, 0, slab_bytes - actual_total, st.copy_stream));
-        else
-          std::memset(host_dst + actual_total, 0, slab_bytes - actual_total);
+        // Both host tiers are CPU-writable. A pinned host address need not accept a device memset.
+        std::memset(host_dst + actual_total, 0, slab_bytes - actual_total);
       }
       if (from_head_allocs) {
         for (const auto& pl : head_probe.planes) {
@@ -2014,24 +2012,19 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         st.resident_populated[entry.tid] = entry.slab_bytes;
         entry.host_ptr = nullptr;
       }
-      auto copy_host_groups = [&](const std::vector<int>& gis, bool pinned) {
+      auto copy_host_groups = [&](const std::vector<int>& gis) {
         for (int gi : gis) {
           auto& entry = pe.el.groups[size_t(gi)];
           if (entry.slab_bytes > entry.packed_bytes) {
-            if (pinned) {
-              CK(cudaMemsetAsync(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes,
-                                 st.copy_stream));
-            } else {
-              std::memset(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes);
-            }
+            std::memset(entry.host_ptr + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes);
           }
           mapped_exp.copy_group_to_host(*pe.old_pair, entry.layout, entry.first_expert, entry.count, entry.host_ptr,
                                         entry.slab_bytes, st.copy_stream);
           tbl.add_host_valid_range(entry.tid, 0, entry.slab_bytes);
         }
       };
-      copy_host_groups(pinned_gis, /*pinned=*/true);
-      copy_host_groups(pageable_gis, /*pinned=*/false);
+      copy_host_groups(pinned_gis);
+      copy_host_groups(pageable_gis);
     };
 
     auto finalize_expert_layer = [&](PendingExpert& pe) {
