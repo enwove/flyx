@@ -266,6 +266,8 @@ __device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt,
   }
 }
 
+struct EmptyLocal {};
+
 // MACT: gpt-oss's fused activation (moe_dp4a_tile), mact at the end where the other instances read no MoeAct.
 template <class F, bool FUSE_ACT, bool IS_DOWN, bool DIRECT_R1, int CFG, int C, int U, bool EXPLICIT_CONFIG,
           bool MACT = false>
@@ -281,7 +283,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
                          int exact_situ, int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt) {
   static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
-  if constexpr (!moe_dp4a_kernel_active<F, CFG, FUSE_ACT, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
+  if constexpr (!moe_dp4a_kernel_active<F, CFG, FUSE_ACT, IS_DOWN, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
     __trap();
   } else {
 #endif
@@ -290,7 +292,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
   constexpr int BT = DIRECT_R1 ? 1 : 4;
   if constexpr (kNoLocalTable<F>) {
     constexpr int WARPS = DIRECT_R1 ? 4 : kMoeDp4aWarps;
-    typename F::Local local{};
+    EmptyLocal local{};
     int pids[BT], rids[BT];
     int e, nb;
     if constexpr (DIRECT_R1) {
@@ -2156,7 +2158,7 @@ void launch_dp4a_q8(int cfg, bool expert, const Tables& T, const ExpertMat& W, i
   auto run = [&](auto tile, auto direct) {
     constexpr bool DIRECT_R1 = decltype(direct)::value;
     constexpr int CFG = decltype(tile)::cfg;
-    if constexpr (moe_dp4a_cfg_compiled(F::kDtype, CFG, FUSE_ACT, DIRECT_R1 ? 1 : 2)) {
+    if constexpr (moe_dp4a_cfg_compiled(F::kDtype, CFG, FUSE_ACT, DIRECT_R1 ? 1 : 2, 0, IS_DOWN)) {
       constexpr int requested_c = decltype(tile)::columns, requested_u = decltype(tile)::units;
       constexpr int default_c = FUSE_ACT ? 1 : (kNoLocalTable<F> && DIRECT_R1 ? 1 : 2);
       constexpr int C = requested_c ? requested_c : default_c;

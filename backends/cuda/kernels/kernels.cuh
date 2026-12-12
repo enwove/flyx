@@ -93,7 +93,7 @@ enum AttnImpl : int { kAttnAuto = 0, kAttnSplit = 1, kAttnPerHead = 2 };
 // alone.  Also those cuda_bench and cuda_op_test exercise.
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XXS,
                                         FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K,
-                                        FLYX_DT_GGML_NVFP4};
+                                        FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -105,6 +105,7 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ4_NL:
     case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q8_0:
     case FLYX_DT_GGML_NVFP4: return true;
     default: return false;
   }
@@ -3158,8 +3159,9 @@ struct MoeDp4aConfig {
 extern const MoeDp4aConfig kMoeDp4aConfigs[];
 extern const int kMoeDp4aConfigCount;
 const char* moe_dp4a_name(int cfg);
-bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2);
+bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2, bool is_down = false);
 int moe_gate_up_dp4a(int tuning, int dtype, int rows);
+int moe_down_dp4a(int tuning, int dtype, int rows);
 // Whether a staged packed expert dp4a GEMM of `rows` rows over W (inputs of K values) takes every pair of an expert
 // in one task, its weights read and decoded once however many pairs it has, instead of the dp4a tile's tasks of four
 // pairs: from the rows KernelOptions::moe_expert_tasks names, else the GPU's tuning table's for W's block type

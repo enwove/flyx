@@ -737,6 +737,31 @@ if text and base:
                   ar[i][1][s] == (b[i][1][s] | (add_r2 if i >= 5 else 0)) for i in range(7)),
               "architecture-scoped MoE rules add reachability only on sm_120 (bucket 5) and any (bucket 6)",
               [(hex(row[0][s]), hex(row[1][s])) for row in ar])
+
+    MOE_DOWN = """
+sku = "a"
+architectures = ["12.0"]
+[rules]
+moe_down = [
+  { types = ["Q8_0"], rows = [1, 1], columns = 2, units = 2 },
+  { types = ["Q8_0"], columns = 4, units = 1 },
+  { columns = 0, units = 0 },
+]
+"""
+    dn_t, dn_err = generate({"a": MOE_DOWN})
+    check(dn_t is not None, "a table with MoE down rules generates (including Q8_0)", dn_err)
+    if dn_t:
+        own_dn = [r for r in entries(dn_t, "kMoeDown") if r.startswith("{0,")]
+        check(own_dn == [f"{{0, FLYX_DT_GGML_Q8_0, 1, 1, {moe[(2, 2)]}}}",
+                         f"{{0, FLYX_DT_GGML_Q8_0, 1, {INF}, {moe[(4, 1)]}}}", f"{{0, -1, 1, {INF}, {original}}}"],
+              "kMoeDown emits the GPU's down rules in order", own_dn)
+        dn_body = re.search(rf"kReachMoeDownDp4a\[7\]\[2\]\[{len(gen.GGML_TYPES)}\] = \{{(.*?)\n\}};", dn_t, re.S).group(1)
+        dn_rows = [[int(v.rstrip("u"), 16) for v in m.split(", ")] for m in re.findall(r"\{([0-9a-fxu, ]+)\}", dn_body)]
+        dn_reach = [[dn_rows[2 * i], dn_rows[2 * i + 1]] for i in range(7)]
+        q8_i = gen.GGML_TYPES.index("Q8_0")
+        check(all((dn_reach[i][0][q8_i] == ((1 << original) | ((1 << moe[(2, 2)]) if i >= 5 else 0))) and
+                  (dn_reach[i][1][q8_i] == ((1 << original) | ((1 << moe[(4, 1)]) if i >= 5 else 0))) for i in range(7)),
+              "kReachMoeDownDp4a records architecture-scoped down configs separately from gate|up")
 # Automatic prefill passes wider than the engine's own (wide_prefill): a GPU's rules by the rows an expert gets, in
 # bytes; a table that inherits takes them from its parent (rules_sku); the defaults have none.
 WIDE = """
@@ -980,7 +1005,7 @@ refusals = {
     "a MoE rule for every type in a configuration the other types do not compile": (
         "[rules]\nmoe_gate_up = [{ columns = 2, units = 1 }]\n", "beside the original tiles"),
     "a MoE configuration for a type that compiles the original tiles alone": (
-        f'[rules]\nmoe_gate_up = [{{ types = ["Q8_0"], columns = 2, units = 1 }}, {MOE_REST}]\n',
+        f'[rules]\nmoe_gate_up = [{{ types = ["Q4_0"], columns = 2, units = 1 }}, {MOE_REST}]\n',
         "beside the original tiles"),
     "a MoE configuration that is not compiled": (
         f'[rules]\nmoe_gate_up = [{{ types = ["IQ2_S"], columns = 8, units = 1 }}, {MOE_REST}]\n',

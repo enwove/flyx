@@ -680,6 +680,7 @@ struct FQ8_0 {
   static constexpr int kDtype = FLYX_DT_GGML_Q8_0, kValues = 32, kBytes = 34, kSkip = 2, kStride = 32;
   static constexpr int kScales = 1, kS0 = 0, kS1 = -1, kPlanes = 1;
   static constexpr int kFlatRun = 0;
+  static constexpr bool kNoLocalTable = true;  // unit_codes reads int8 codes directly: no shared tables or barrier
   struct Local {
     uint16_t value[256];
   };
@@ -713,7 +714,8 @@ struct FQ8_0 {
     uint4 q[2];
   };
   static __device__ __forceinline__ Unit unit(const uint8_t* p, int) { return {{ld128(p), ld128(p + 16)}}; }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int i = 0; i < 8; ++i) w[i] = word(u.q[i >> 2], i & 3);
   }

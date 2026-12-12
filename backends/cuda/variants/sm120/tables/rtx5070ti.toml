@@ -773,6 +773,12 @@ blocks_q8 = [
 # blocks_q8, passes of 32, 64 and 128 rows: 4112974 us with these rules, 4371706 with the defaults (-5.9%), 4097290 with the best for each
 # blocks_q8, passes of 512 rows: 5793894 us with these rules, 5918807 with the defaults (-2.1%), 5769499 with the best for each
 blocks_round = [
+  # Measured RTX 5070 Ti (SM120) crossovers across decode 1..16 (Inkling-2-Mini Q8_0 dense shapes: 24x2304 sink,
+  # 2304x3072 out, 201024x2304 head; warmed 3-median sweeps, bit-exact checksum):
+  { types = ["Q8_0"], rows = [5, 8], n_max = 32, columns = 0, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q8_0"], rows = [7, 8], n_min = 2048, n_max = 2560, columns = 0, ahead = 0, warps = 16, staged = 1, parts = 2 },
+  { types = ["Q8_0"], rows = [1, 1], n_min = 65536, kernel = 2, columns = 4, ahead = 0 },
+  { types = ["Q8_0"], rows = [3, 4], n_min = 65536, columns = 4, ahead = 0 },
   # Measured RTX 5070 Ti (SM120) crossovers across decode 1..16 (Qwen3.8-27B shapes, Item 384 Fix #2):
   { types = ["Q8_0"], rows = [2, 2], n_max = 96, columns = 4, ahead = 0 },
   { types = ["Q8_0"], rows = [3, 3], n_max = 96, columns = 2, ahead = 0 },
@@ -1810,5 +1816,16 @@ moe_gate_up = [
   { types = ["NVFP4"], rows = [1, 1], columns = 1, units = 1 },
   { types = ["NVFP4"], rows = [2, 8], columns = 0, units = 0 },
   { types = ["NVFP4"], columns = 2, units = 1 },
+  { columns = 0, units = 0 },
+]
+# `cuda_bench moe` down projection on Inkling-2-Mini's experts (E 128, top 8, H 2304, I 1152), RTX 5070 Ti:
+# Q4_K 4x1 leads original from 2 rows (-9% at 4 rows, -13% at 6, -16% at 8, -18% at 16);
+# IQ3_XXS 1x1 leads original at 1..4 rows (-7% to -16%) and 4x1 leads from 5 rows (-14% to -22%);
+# NVFP4 and Q8_0 keep original (1x2 at 1 row, 2x2 from 2 rows; 641..728 GB/s).
+moe_down = [
+  { types = ["Q4_K"], rows = [1, 1], columns = 0, units = 0 },
+  { types = ["Q4_K"], columns = 4, units = 1 },
+  { types = ["IQ3_XXS"], rows = [1, 4], columns = 1, units = 1 },
+  { types = ["IQ3_XXS"], columns = 4, units = 1 },
   { columns = 0, units = 0 },
 ]
