@@ -1245,7 +1245,7 @@ void test_blocks_round_group() {
         for (bool asked : {false, true}) {
           auto ask = [&] {
             if (!asked) return;
-            AheadRanges r;
+            L2Ranges r;
             for (int i = 0; i < n && i < 4; ++i) r.add(runs[i].W, K);
             r.add(runs[0].W.data + 4, 1000);
             r.add(runs[0].W.data, 16390);
@@ -1281,7 +1281,7 @@ void test_blocks_round_group() {
       std::printf("  %-4s %sas the rules run it (one launch at %d of 8 row counts), asked ahead or not: the bits of "
                   "a launch a run\n", same_rules ? "ok" : "FAIL", what.c_str(), one_launch);
       {  // with no blocks to ask from (the options' default) or no bytes, nothing is launched
-        AheadRanges some, none;
+        L2Ranges some, none;
         some.add(runs[0].W, K);
         KernelOptions no_opts = opts(TL);
         no_opts.ahead_blocks = 0;

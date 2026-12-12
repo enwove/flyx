@@ -1999,37 +1999,25 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
   }
 }
 
-// The expert stream rejoins the main stream at the end of this pass.
-static void warm_side(const Pass& ps, const L2Ranges& r) {
+// Byte ranges asked of L2 on a side stream, from the end of the kernels this pass has launched so far, beside the
+// ones it launches next; the side stream rejoins the main stream at the end of this pass (forward_nodes,
+// forward_layer_major, a split round's spans).  On the expert stream (l2_warm), or with ahead on the ahead stream:
+// weights asked of L2 ahead of the launch that reads them (blocks_ahead).  false: nothing asked (no such stream: for
+// the ahead stream a GPU with no blocks to ask from, KernelOptions::ahead_blocks, or one before sm_90; a pass that is
+// not on its sequence's own stream).  A sequence's own round asks whatever else the device runs: beside other
+// sequences' rounds the bus has less idle time for the requests.
+static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead = false) {
   auto* s = ps.s;
   const cudaStream_t st = ps.v.L.st;
-  if (!r.count || !ps.res || !s->expert_side.st || st != s->st) return;  // a sequence's own stream (batched passes: not)
-  const SideStream& es = s->expert_side;
-  CK(cudaEventRecord(es.fork, st));
-  CK(cudaStreamWaitEvent(es.st, es.fork, 0));
-  l2_warm(r, es.st);
-  CK(cudaEventRecord(es.join, es.st));
-  ps.res->expert_work = true;
-}
-
-// Weights asked of L2 ahead of the launch that reads them (blocks_ahead), on the ahead stream: from the end of
-// the kernels this pass has launched so far, beside the ones it launches next.  The ahead stream rejoins the main
-// stream at the end of this pass, where the expert stream does (forward_nodes, forward_layer_major, a split round's
-// spans).  false: nothing asked (no ahead stream: a GPU with no blocks to ask from, KernelOptions::ahead_blocks, or
-// one before sm_90; a pass that is not on its sequence's own stream).  A sequence's own round asks whatever else
-// the device runs: beside other sequences' rounds the bus has less idle time for the requests.
-static bool ask_ahead(const Pass& ps, const AheadRanges& r) {
-  auto* s = ps.s;
-  const cudaStream_t st = ps.v.L.st;
-  if (!r.count || !ps.res || !s->ahead_side.st || st != s->st) return false;
-  const SideStream& as = s->ahead_side;
-  CK(cudaEventRecord(as.fork, st));
-  CK(cudaStreamWaitEvent(as.st, as.fork, 0));
+  const SideStream& side = ahead ? s->ahead_side : s->expert_side;
+  if (!r.count || !ps.res || !side.st || st != s->st) return false;  // a sequence's own stream (batched passes: not)
+  CK(cudaEventRecord(side.fork, st));
+  CK(cudaStreamWaitEvent(side.st, side.fork, 0));
   Launch on = ps.v.L;
-  on.st = as.st;
-  const bool asked = blocks_ahead(r, on);
-  CK(cudaEventRecord(as.join, as.st));
-  ps.res->ahead_work = true;
+  on.st = side.st;
+  const bool asked = ahead ? blocks_ahead(r, on) : l2_warm(r, side.st);
+  CK(cudaEventRecord(side.join, side.st));
+  (ahead ? ps.res->ahead_work : ps.res->expert_work) = true;
   return asked;
 }
 
@@ -2196,14 +2184,14 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // variants/sm120/tables/rtxpro6000.toml says; option ahead_blocks).
   bool group_asked = false;
   if (grouped) {
-    AheadRanges r;
+    L2Ranges r;
     r.add(a.w_qgr.blk[0], H);
     r.add(a.w_sink.blk[0], H);
     r.add(a.w_k.blk[0], H);
     if (!is_swa) r.add(a.w_k_conv_proj.blk[0], H);
     r.add(a.w_v.blk[0], H);
     if (!is_swa) r.add(a.w_v_conv_proj.blk[0], H);
-    group_asked = ask_ahead(ps, r);
+    group_asked = warm_side(ps, r, true);
   }
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
@@ -3639,7 +3627,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   if (s->expert_side.st && (opts(L).warm & 16) && ps.next_attn && ps.round) {
     const RelAttnBlock& a = *ps.next_attn;
     const size_t HH = size_t(a.hidden), kvd = size_t(a.nkv) * a.hd;
-    L2Ranges ctrl, small;  // L2Ranges holds 8 ranges
+    L2Ranges ctrl, small;  // L2Ranges holds 12 ranges
     if (a.loop_rank > 0)
       for (int j = 0; j < 3; ++j) {
         const size_t rk = size_t(a.loop_rank);

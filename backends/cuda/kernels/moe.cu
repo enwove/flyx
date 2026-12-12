@@ -2662,21 +2662,31 @@ __device__ __forceinline__ void l2_prefetch_bulk(const void* p, uint32_t bytes) 
 #endif
 }
 
-// L2 warm-up of small weights a later latency-bound kernel reads (l2_warm): thread t of the grid asks for the
-// t-th 16 KB piece of the ranges laid end to end.
-__global__ void k_l2_warm(L2Ranges r) {
+// L2 warm-up of weights a later kernel reads (l2_warm): the ranges laid end to end in pieces of 16 KB, whole 16
+// bytes of a piece from a 16-byte boundary (what the instruction takes; the few bytes left come with the launch that
+// reads them).  A grid of a thread a piece: thread t of the grid asks for the t-th.  A grid of fewer blocks (spread,
+// l2_warm's blocks): block b's thread j asks for pieces b + blocks j, and on by the grid's threads.  A block's
+// requests reach L2 one after another, so there the blocks set the rate the bytes are asked at: at the bus's rate L2
+// brings them all, at several times it only part of them.
+__global__ void k_l2_warm(L2Ranges r, bool spread) {
   constexpr size_t kPiece = 16384;
-  size_t t = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  for (int i = 0; i < r.count; ++i) {
-    const size_t pieces = (r.n[i] + kPiece - 1) / kPiece;
-    if (t < pieces) {
-      const size_t off = t * kPiece;
-      const uint32_t n = uint32_t(min(kPiece, r.n[i] - off)) & ~15u;
-      const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
-      if (n && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) l2_prefetch_bulk(a, n);
-      return;
+  size_t total = 0;
+  for (int i = 0; i < r.count; ++i) total += (r.n[i] + kPiece - 1) / kPiece;
+  const size_t blocks = gridDim.x, threads = blocks * blockDim.x;
+  const size_t first = spread ? blockIdx.x + blocks * threadIdx.x : size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  for (size_t p = first; p < total; p += threads) {
+    size_t t = p;
+    for (int i = 0; i < r.count; ++i) {
+      const size_t pieces = (r.n[i] + kPiece - 1) / kPiece;
+      if (t < pieces) {
+        const size_t off = t * kPiece;
+        const uint32_t n = uint32_t(min(kPiece, r.n[i] - off)) & ~15u;
+        const uint8_t* a = static_cast<const uint8_t*>(r.p[i]) + off;
+        if (n && (reinterpret_cast<uintptr_t>(a) & 15u) == 0) l2_prefetch_bulk(a, n);
+        break;
+      }
+      t -= pieces;
     }
-    t -= pieces;
   }
 }
 
@@ -2814,12 +2824,29 @@ static void stage_q8_dependent(const float* x, int ldx, int K, int rows, const M
   else launch_dependent(k_moe_stage_q8<false>, dim3(rows), dim3(256), L, x, ldx, K, sc.q8_a, sc.q8_d, sc.q8_s);
 }
 
-void l2_warm(const L2Ranges& r, cudaStream_t st) {
-  if (!sm90_or_newer()) return;
+bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks) {
+  if (!sm90_or_newer()) return false;
   size_t pieces = 0;
   for (int i = 0; i < r.count; ++i) pieces += (r.n[i] + 16383) / 16384;
-  if (!pieces) return;
-  k_l2_warm<<<unsigned((pieces + 127) / 128), 128, 0, st>>>(r);
+  if (!pieces) return false;
+  if (blocks > 0) k_l2_warm<<<unsigned(std::min(pieces, size_t(blocks))), 128, 0, st>>>(r, true);
+  else k_l2_warm<<<unsigned((pieces + 127) / 128), 128, 0, st>>>(r, false);
+  return true;
+}
+
+void L2Ranges::add(const BlockMat& W, int K) {
+  const BlockLayout lo = blocks_layout(W.dtype);
+  if (!W.data || lo.values <= 0 || K % lo.values) return;
+  const size_t blocks = size_t(W.rows) * size_t(K / lo.values);
+  add(W.data, blocks * size_t(lo.stride));
+  add(W.scales, blocks * size_t(lo.scales) * sizeof(uint16_t));
+}
+
+// The blocks: the GPU's tuning table's count unless option ahead_blocks says (the head of
+// variants/sm120/tables/rtxpro6000.toml says how it was measured).
+bool blocks_ahead(const L2Ranges& r, const Launch& L) {
+  const int blocks = opts(L).ahead_blocks;
+  return blocks > 0 && l2_warm(r, L.st, blocks);
 }
 
 void moe_route(const float* logits, const float* bias, int rows, int n_experts, int top_k, bool gating_sigmoid,

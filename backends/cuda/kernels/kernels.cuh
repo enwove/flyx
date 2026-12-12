@@ -971,22 +971,6 @@ struct RoundGroupRun {
 void gemm_blocks_round_group(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L,
                              bool asked = false);
 bool gemm_blocks_round_group_takes(const RoundGroupRun* runs, int n, int inputs, int K, int rows, const Launch& L);
-// Bytes of weights a later launch reads, asked of L2 ahead of it on L's stream: where the bus is idle before that
-// launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
-// The ranges go in pieces of 16 KB from KernelOptions::ahead_blocks blocks, as many as the GPU's bus keeps up with;
-// the kernel ends once its pieces are in, so the stream is one no other work queues on.  False, nothing launched:
-// no blocks to ask from (ahead_blocks 0), a GPU before sm_90, no bytes.  Changes no result.
-struct AheadRanges {
-  static constexpr int kMax = 2 * kRoundGroupRuns;
-  const void* p[kMax] = {};
-  size_t n[kMax] = {};
-  int count = 0;
-  void add(const void* ptr, size_t bytes) {
-    if (ptr && bytes && count < kMax) p[count] = ptr, n[count++] = bytes;
-  }
-  void add(const BlockMat& W, int K);  // a packed [W.rows][K]: its payloads, then its scales
-};
-bool blocks_ahead(const AheadRanges& r, const Launch& L);
 // The block types whose runs one launch takes.
 bool gemm_blocks_round_group_compiled(int dtype);
 // Benchmarks and tests: the runs in one launch of the dp4a kernel in configuration cfg (rows: at most its own), or of
@@ -3089,16 +3073,26 @@ void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, co
 // planes the bits of `planes` name (gate|up codes 1, their scales 2, down codes 4, their scales 8).
 void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gu, const ExpertMat& down,
                   int planes, int n, cudaStream_t st);
-// Byte ranges for L2 (l2_warm): asks L2 for them on st and returns; changes no result.
+// Byte ranges for L2 (l2_warm): asks L2 for them on st and returns; changes no result.  As many ranges as a round
+// group's runs have payloads and scales.  blocks: that many blocks of threads ask at most (blocks_ahead), 0 a thread
+// a piece of 16 KB.  False, nothing launched: a GPU before sm_90, no bytes.
 struct L2Ranges {
-  const void* p[8] = {};
-  size_t n[8] = {};
+  static constexpr int kMax = 2 * kRoundGroupRuns;
+  const void* p[kMax] = {};
+  size_t n[kMax] = {};
   int count = 0;
   void add(const void* ptr, size_t bytes) {
-    if (ptr && bytes && count < 8) p[count] = ptr, n[count++] = bytes;
+    if (ptr && bytes && count < kMax) p[count] = ptr, n[count++] = bytes;
   }
+  void add(const BlockMat& W, int K);  // a packed [W.rows][K]: its payloads, then its scales
 };
-void l2_warm(const L2Ranges& r, cudaStream_t st);
+bool l2_warm(const L2Ranges& r, cudaStream_t st, int blocks = 0);
+// Bytes of weights a later launch reads, asked of L2 ahead of it on L's stream: where the bus is idle before that
+// launch (the kernels before it read little), the launch then finds its weights in L2 instead of waiting for them.
+// l2_warm's pieces from KernelOptions::ahead_blocks blocks at most, as many as the GPU's bus keeps up with; the
+// kernel ends once its pieces are in, so the stream is one no other work queues on.  False, nothing launched: no
+// blocks to ask from (ahead_blocks 0), a GPU before sm_90, no bytes.  Changes no result.
+bool blocks_ahead(const L2Ranges& r, const Launch& L);
 // logit_bias [E] (null: none): added to each row's logits before the gating (gpt-oss's router bias); bias shifts the
 // selection alone.  expert_scale [E] (null: none): each routed weight times its expert's scale, after the
 // normalization and route_scale (Gemma 4's per-expert scale).

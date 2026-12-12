@@ -86,7 +86,7 @@ And how many guessed experts a round asks L2 for before a sparse MoE
 (regions/layers.cpp: rel_attn_layer), a
 one-row round ``guess_experts = 5`` and a round of more rows ``prefetch_experts
 = 6``; and from how many blocks at once a launch's weights are asked of L2 ahead
-of it (blocks_ahead in kernels/gemm_blocks_round.cu: a block's requests reach L2
+of it (blocks_ahead in kernels/moe.cu: a block's requests reach L2
 one after another, so the blocks set the rate the bytes are asked at),
 ``ahead_blocks = 8``: each the table's own alone (a count is one GPU's
 measurement: a table that inherits takes none, and no GPU that runs the table
