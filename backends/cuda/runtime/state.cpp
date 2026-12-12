@@ -8,6 +8,7 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/attention_prefill.h"
 #include "backends/cuda/kernels/moe_blocks_ops.h"
+#include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
@@ -28,7 +29,16 @@ namespace flyx::cuda {
 namespace {
 // A bound MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one
 // matrix: stacked at load, or fused in the file) and down packed MXFP4 blocks.
+// Before the first group bind, a missing address is not a format. Use the same projection
+// descriptions the loader will pack. The usual path (including shape-only estimates) is unchanged.
+const PagedExpertLayer* described_layer(const MoeBlock& f) {
+  return f.mapped ? f.mapped->deferred.get() : f.described_experts.get();
+}
+
 bool mxfp4_pass_block(const MoeBlock& f) {
+  if (const auto* l = described_layer(f))
+    return f.act.kind == FLYX_MOE_SWIGLU_OAI && !l->separate &&
+           l->gate_up.dtype == FLYX_DT_GGML_MXFP4 && l->down.dtype == FLYX_DT_GGML_MXFP4;
   auto mxfp4 = [](const ExpertMat& w) { return w.packed() && w.blk.dtype == FLYX_DT_GGML_MXFP4; };
   return f.act.kind == FLYX_MOE_SWIGLU_OAI && !f.separate_gate_up && mxfp4(f.gate_up) && mxfp4(f.down);
 }
@@ -38,6 +48,7 @@ bool mxfp4_pass_block(const MoeBlock& f) {
 // the device or cold, not by where they are: the estimate's shapes (shape_experts: no bytes, every expert) and the
 // bound model then size one stage.
 bool stage_pass_block(const MoeBlock& f) {
+  if (described_layer(f)) return mxfp4_pass_block(f);  // group packing excludes bf16 rows
   auto bf16 = [](const ExpertMat& w, const std::shared_ptr<ColdMatrix>& cold) {
     return w.n_experts > 0 ? !w.packed() && !w.q : cold && !cold->nvfp4 && !cold->q8 && !cold->a16h;
   };
@@ -213,12 +224,19 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       // staging takes chunks of what the resident experts size, the same bits.
       const bool stage_cold = m->opt.kernels.moe_stage_once;
       auto cold_nvfp4 = [](const auto& c) { return c && c->nvfp4; };
-      n.moe_nvfp4 |= e->gate_up.q || e->down.q || e->up.q ||
+      const auto* described = described_layer(*e);
+      const bool has_nvfp4 = described ? described->gate_up.layout.format == ExpertLayout::nvfp4 ||
+                                             described->down.layout.format == ExpertLayout::nvfp4 ||
+                                             (described->separate && described->up.layout.format == ExpertLayout::nvfp4)
+                                       : e->gate_up.q || e->down.q || e->up.q;
+      n.moe_nvfp4 |= has_nvfp4 ||
                      (stage_cold && (cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) || cold_nvfp4(e->cold_down)));
       n.moe_bf16 |= e->gate_up.blk.bf16 || e->up.blk.bf16 || e->down.blk.bf16;
       // Directly mapped and resident projections group a whole pass when their GGML inputs use the prompt MMQ kernel.
       if (m->opt.kernels.moe_mmq && (!e->cold_gu || stage_cold)) {
-        auto mmq = [](const ExpertMat& w) { return w.packed() && w.blk.q8 && moe_mmq_type(w.blk.dtype); };
+        auto mmq = [described](const ExpertMat& w) {
+          return (described || w.packed()) && w.blk.q8 && moe_mmq_type(w.blk.dtype);
+        };
         auto cold_mmq = [&](const auto& c) { return stage_cold && c && c->q8 && moe_mmq_type(c->dtype); };
         if (mmq(e->gate_up) || mmq(e->up) || cold_mmq(e->cold_gu) || cold_mmq(e->cold_up))
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_t(e->hidden));
@@ -226,8 +244,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
           n.moe_mmq_inputs = std::max(n.moe_mmq_inputs, size_mul(size_t(e->top_k), size_t(e->inter)));
       }
       (mxfp4_pass_block(*e) ? mxfp4_moe : other_moe) = true;
-      if (e->gate_up.q || e->up.q || e->down.q || cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) ||
-          cold_nvfp4(e->cold_down))
+      if (has_nvfp4 || cold_nvfp4(e->cold_gu) || cold_nvfp4(e->cold_up) || cold_nvfp4(e->cold_down))
         nvfp4_moe = true;
       if (e->router_in) n.act = std::max(n.act, e->hidden);  // the router's own input rows (moe_layer)
       n.max_loop_rank = std::max(n.max_loop_rank, e->loop_rank);
@@ -2524,6 +2541,10 @@ namespace {
 int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, flyx_seq** out) {
   if (out) *out = nullptr;
   if (device_lost()) return fail_device_lost();
+  // Every sequence, a capture-only one (count_round_graphs) too: its rounds would visit MoE layers that hold no planes
+  // yet.  seq_size prices the plans no session counted at their ceiling until the pack (graphs.cpp), never asking.
+  if (!m->deferred_expert_weights.empty())
+    return fail("seq_new: publish the load resource plan to pack expert weights before opening a sequence");
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
   // Dry-run first to measure the exact arena sizes so the real build performs one device and one host allocation
@@ -2686,7 +2707,9 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
       build_seq(m, layout->max_ctx, &s);
       lazy_device = quote_paged_draft(m, &s);
     }
-    room = graph_room(s, true);  // plans no session captured yet sized first (graphs.cpp)
+    // Plans no session captured yet sized first (graphs.cpp); before the experts open deferred are packed, estimated
+    // from their programs (no round of them may be captured then), and counted on the packed layers at the next.
+    room = graph_room(s, true);
   } catch (const std::exception& e) {
     return fail_exception(e);
   }

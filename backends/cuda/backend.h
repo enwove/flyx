@@ -272,6 +272,11 @@ struct BackendOptions {
   // core's unified load passes 0: its first published resource plan migrates every mapped expert layer into the paged
   // runtime, and that migration frees these copies unread (bind_weights.cpp migrate_weights).
   bool expert_load_caches = true;
+  // expert_pack=publish: open registers the target's movable mapped MoE experts it can pack straight into their
+  // paged expert_group objects (deferred_moe_layer in bind.cpp says which) and copies none of them; the first resource
+  // plan that migrates weights (phase 2) packs them from the file (flyx_bmodel::deferred_expert_weights).  Every other
+  // layer loads as with legacy (false), the default.
+  bool expert_pack_publish = false;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
@@ -1065,6 +1070,20 @@ struct flyx_bmodel : ModelAllocations {
   // ABI 84: the core's reads of the model file (flyx_open_options::file_reads) while bind copies the weights; null
   // outside open_model, and where the core gives none (the loader reads the mapping).
   const flyx_file_reads* file_reads = nullptr;
+  // expert_pack=publish (BackendOptions::expert_pack_publish): the description's weights, index for index, for the
+  // packer of the experts open deferred (MappedExpertPair::deferred); empty where open deferred none, and emptied
+  // (clear_deferred_expert_weights) once they are packed.  Each view is a copy held in deferred_expert_views, its name
+  // in the copy's own string, so none of them depends on the description open was given.  Its bytes (data, file,
+  // read_at) are the core's mapping of the model file, as every weight view's are; only the weights a deferred layer
+  // names keep them, every other copy has none (data null: a draft-only expert's re-quantized blocks are released
+  // after bind, and no packer reads past its layers).
+  std::vector<flyx_weight> deferred_expert_weights;
+  std::deque<std::pair<flyx_tensor_view, std::string>> deferred_expert_views;
+  void clear_deferred_expert_weights() {
+    deferred_expert_weights.clear();
+    deferred_expert_weights.shrink_to_fit();
+    deferred_expert_views.clear();
+  }
   int ple_placement = FLYX_PLE_AUTO;
   bool ple_auto = false;  // ple_placement is auto's choice (the estimate's), not the options'
   uint64_t ple_hot_bytes = 0;

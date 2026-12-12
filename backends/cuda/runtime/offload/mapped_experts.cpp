@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
@@ -38,7 +39,8 @@ size_t MappedExpertPair::Projection::gather_bytes(int pairs) const {
 size_t ExpertAddressSpace::gather_bytes(int pairs) const {
   size_t max = 0;
   for (const auto& layer : pairs_) {
-    if (layer.biased) continue;  // never gathers
+    // never gathers: biases, or experts not loaded (their paged groups gather once packed: bind_weights)
+    if (layer.biased) continue;
     max = std::max({max, layer.gate.gather_bytes(pairs), layer.down.gather_bytes(pairs)});
     if (layer.separate) max = std::max(max, layer.up.gather_bytes(pairs));
   }
@@ -112,7 +114,7 @@ void ExpertAddressSpace::init_prefill(flyx_bmodel* model, const std::array<size_
   }
   prefill_ring_.allocate(model, slots, false, nullptr, backing);
   for (auto& pair : pairs_) {
-    if (pair.stage_min_rows == INT_MAX) continue;
+    if (pair.stage_min_rows == INT_MAX || pair.deferred) continue;  // deferred: no planes to stage from
     for (int k = 0; k < 3; ++k) {
       if (k == 1 && !pair.separate) continue;
       auto& projection = k == 0 ? pair.gate : k == 1 ? pair.up : pair.down;
@@ -419,7 +421,8 @@ void ExpertAddressSpace::describe_layer(flyx_bmodel* model, int gate, int down, 
 
 void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
                                 const std::array<const flyx_tensor_view*, 4>& views, int up,
-                                const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
+                                const flyx_tensor_view* up_view, const uint16_t* expert_prior,
+                                std::shared_ptr<const PagedExpertLayer> deferred) {
   const size_t n = block.n_experts;
   describe_layer(model, gate, down, resident, n, views, up, up_view, expert_prior);
   auto& h = histograms_.at({gate, down});
@@ -458,11 +461,24 @@ void ExpertAddressSpace::attach(flyx_bmodel* model, MoeBlock& block, int gate, i
       }
     };
     auto& mapped = pairs_.emplace_back();
+    // A deferred layer allocated no plane (expert_pack=publish): its templates match none, its sizes stay 0.
+    mapped.deferred = std::move(deferred);
+    if (mapped.deferred) mapped.deferred_resident = resident;
     projection(gate, block.gate_up, mapped.gate);
     projection(down, block.down, mapped.down);
     if (up >= 0) {
       projection(up, block.up, mapped.up);
       mapped.separate = true;
+    }
+    if (mapped.deferred) {
+      // Gather sizing outlives migration, including on a load with no separate projection planes.
+      auto size_projection = [](MappedExpertPair::Projection& dst, const PagedExpertProjection& p) {
+        dst.payload = p.shape.payload;
+        dst.scales = p.shape.scales;
+      };
+      size_projection(mapped.gate, mapped.deferred->gate_up);
+      size_projection(mapped.down, mapped.deferred->down);
+      if (mapped.separate) size_projection(mapped.up, mapped.deferred->up);
     }
     size_t max_stride = 0;
     for (const auto& plane : planes_)
@@ -602,6 +618,7 @@ size_t ExpertAddressSpace::host_bytes(std::pair<int, int> pair, size_t slot) con
 }
 
 int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) const {
+  if (layer.deferred) return 0;  // No physical expert pages before the load publish.
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const auto it = histograms_.find(layer.weights);
   const int n = layer.gate.mat.n_experts;
@@ -617,6 +634,7 @@ int ExpertAddressSpace::layer_resident_experts(const MappedExpertPair& layer) co
 
 int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, int count, uint64_t* out,
                                                uint64_t* unbacked) const {
+  if (layer.deferred) return 1;  // no pages until packed
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const int n = layer.gate.mat.n_experts;
   if ((!exact_layer_counts_ && !movable_) || count < 0 || count > n) return 1;
@@ -648,6 +666,7 @@ int ExpertAddressSpace::layer_device_page_bytes(const MappedExpertPair& layer, i
 
 int ExpertAddressSpace::layer_prefill_copy_bytes(const MappedExpertPair& layer, int count, int32_t* min_rows,
                                                  uint64_t bytes[3]) const {
+  if (layer.deferred) return 1;  // no planes to stage from
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const int experts = layer.gate.mat.n_experts;
   if ((!exact_layer_counts_ && !movable_) || count < 0 || count > experts || layer.stage_min_rows == INT_MAX) return 1;
@@ -672,6 +691,7 @@ int ExpertAddressSpace::layer_prefill_copy_bytes(const MappedExpertPair& layer, 
 }
 
 int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, int expert) const {
+  if (layer.deferred) return -1;  // no copy anywhere until packed
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   const int n = layer.gate.mat.n_experts;
   const auto it = histograms_.find(layer.weights);
@@ -702,6 +722,7 @@ int ExpertAddressSpace::layer_expert_host_copy(const MappedExpertPair& layer, in
 
 int ExpertAddressSpace::layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
                                           uint64_t* per_expert, int32_t n_per_expert) const {
+  if (layer.deferred) return -1;  // no residency to split its hits by until packed
   std::shared_lock<std::shared_mutex> pages(pages_mu_);
   std::lock_guard<std::mutex> lock(mutex_);
   const auto it = histograms_.find(layer.weights);
@@ -2666,6 +2687,8 @@ std::string hybrid_machine(int threads, CpuIsa isa, int wait_us, const std::stri
 void ExpertAddressSpace::start_hybrid(flyx_bmodel* model) {
   const auto& o = model->opt;
   if (!o.expert_hybrid || pairs_.empty() || hybrid_) return;
+  for (const auto& layer : pairs_)  // bind defers no layer under expert_hybrid (deferred_moe_layer)
+    if (layer.deferred) throw std::logic_error("expert_hybrid beside experts deferred to their paged groups");
   if (movable_)
     for (auto& plane : planes_)
       if (plane.paged) plane.paged->enable_cpu_access();
@@ -3141,6 +3164,7 @@ void ExpertAddressSpace::measure_reads(flyx_bmodel* model) {
   double host_share = 0;
   bool have_both = false;
   for (const auto& candidate : pairs_) {
+    if (candidate.deferred) continue;  // no experts to time until packed
     const ExpertMat& g = candidate.gate.mat;
     host.clear();
     full_host.clear();
@@ -3753,6 +3777,13 @@ std::vector<double> ExpertAddressSpace::layer_prior_scores(const MappedExpertPai
 
 ExpertAddressSpace::PagedGroupLayout ExpertAddressSpace::describe_paged_group(const MappedExpertPair& pair,
                                                                               int group_experts) const {
+  if (pair.deferred) {  // never opened: the description's geometry, the pair's choices
+    PagedGroupLayout lo = paged_group_layout(*pair.deferred, group_experts);
+    lo.biased = pair.biased;
+    lo.gather_r1 = pair.gather_for(1);
+    lo.gather_multi = pair.gather_for(2);
+    return lo;
+  }
   // The strides, offsets and refusals are paged_group_geometry's, which the load computes from the model description
   // before any open (paged_expert_layout.h): here from the opened matrices and their mapped planes.
   auto shape = [](const MappedExpertPair::Projection& p) {
@@ -3843,6 +3874,9 @@ void ExpertAddressSpace::PagedGroupLayout::bind(PagedExpertGroup& pg, uint8_t* b
 
 void ExpertAddressSpace::copy_group_to_host(const MappedExpertPair& pair, const PagedGroupLayout& lo, int first_expert,
                                             int count, uint8_t* dst, size_t dst_bytes, cudaStream_t stream) const {
+  if (pair.deferred)
+    throw std::logic_error("ExpertAddressSpace::copy_group_to_host: a deferred layer's experts were never loaded "
+                           "(expert_pack=publish packs them from the file)");
   if (lo.group_bytes > dst_bytes)
     throw std::out_of_range("ExpertAddressSpace::copy_group_to_host: destination buffer too small");
   if (lo.separate != pair.separate || (lo.separate && up_weight(pair.weights) < 0))

@@ -1023,6 +1023,12 @@ if(TARGET flyx-cuda)
   add_executable(draft_experts_test backends/cuda/draft_experts_test.cpp)
   target_link_libraries(draft_experts_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_draft_experts draft_experts_test)
+  # The round graphs' room before expert_pack=publish packs the experts (no device): a plan no session counted priced
+  # at its ceiling, no capture, the plan left to the first count after the pack; sequences, rounds and passes refused.
+  add_executable(cuda_graph_pending_test backends/cuda/graph_pending_test.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(cuda_graph_pending_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_graph_pending cuda_graph_pending_test)
   # Paged VMM pool, fixed-VA object table, and walk-driven step executor.
   add_executable(paged_test backends/cuda/paged_test.cpp backends/cuda/paged_test.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
@@ -1187,6 +1193,8 @@ if(TARGET flyx-cuda)
   # models make no read: every tensor of theirs is under upload_staged's 1 MiB cut, copied from the mapping.
   flyx_add_golden_test(golden_cuda_quant_q4_k_load_reads ARGS cuda quant ${ASSETS}/quant_Q4_K.gguf
                        FIXTURES gguf_assets ENV FLYX_LOAD_READS=on)
+  add_test(NAME qwen4exp_cuda_expert_publish COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda expert-publish)
+  set_tests_properties(qwen4exp_cuda_expert_publish PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   add_test(NAME qwen4exp_cuda_load_reads COMMAND qwen4exp_e2e_test ${qwen4exp_assets} cuda load-reads)
   set_tests_properties(qwen4exp_cuda_load_reads PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS "gpu;golden")
   add_test(NAME gguf_cuda_load_reads COMMAND gguf_e2e_test ${ASSETS} cuda load-reads)

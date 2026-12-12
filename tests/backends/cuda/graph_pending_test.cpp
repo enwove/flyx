@@ -1,0 +1,190 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// The round graphs' room seq_size leases while expert_pack=publish's experts wait to be packed
+// (flyx_bmodel::deferred_expert_weights), on the host alone (no device, no model):
+//   pending:  graph_room(count) prices a plan no session counted at its ceiling (graphs.cpp pending_round_graph_bytes),
+//             never at nothing, and asks no capture (a capture-only sequence is refused then, which the count would
+//             report as "sizing the round graphs"); the plan stays uncounted: the first count after the pack is real.
+//   reused:   a plan counted already is priced at its count, not the ceiling.
+//   prices:   before the device's prices are known (zero), the ceiling takes sm_8x's, the larger.
+//   shapes:   the ceiling grows with MTP steps, a drafter's own layers (the model's blocks no node runs), each drafting
+//             node's body and other node, and an adaptive plan's checkpoints.
+//   packed:   with the experts packed, the counted path alone (the first launch's count, plan_counted), as before.
+//   refusals: every sequence (capture-only too), a prompt pass and a round are refused while the experts wait.
+#include <cstdio>
+#include <stdexcept>
+#include <string>
+
+#include "backends/cuda/backend.h"
+
+using namespace flyx::cuda;
+
+namespace {
+
+void require(bool ok, const char* what) {
+  if (!ok) throw std::runtime_error(g_error.empty() ? std::string(what) : std::string(what) + ": " + g_error);
+}
+
+constexpr size_t kNodeKernels = 16, kNodeForks = 2, kNodeCopies = 1, kGraphOthers = 4;  // graphs.cpp's
+
+// The ceiling of a plan of `nodes` weighted nodes, `drafting` of them drafting, `flats` graphs, at `price`.
+size_t ceiling(const GraphPrices& price, size_t nodes, size_t drafting = 0, size_t flats = 1) {
+  return flats * (kGraphBytes + kGraphForkBytes +
+                  nodes * (kNodeKernels * price.kernel + kNodeForks * kGraphForkMoreBytes + kNodeCopies * price.copy) +
+                  (kGraphOthers + drafting) * kGraphOtherBytes + drafting * kGraphBytes);
+}
+
+void make_round(flyx_plan& p, flyx_bmodel* m, int run_nodes) {
+  p.m = m;
+  p.phase = FLYX_PHASE_ROUND;
+  for (int i = 0; i < run_nodes; ++i) {
+    p.nodes.push_back(flyx_node{FLYX_NODE_RUN, i, 0, 0});
+    p.block.push_back(nullptr);
+    p.impl.push_back(nullptr);
+  }
+}
+
+void make_dry(flyx_seq& s, flyx_bmodel* m) {
+  s.dry = true;
+  s.m = m;
+}
+
+bool counted(flyx_bmodel& m, const flyx_plan* p) {
+  std::lock_guard<std::mutex> lock(m.graph_mu);
+  const auto it = m.round_graphs.find(p);
+  return it != m.round_graphs.end() && it->second.counted;
+}
+
+void pending_and_packed() {
+  BackendOptions options;
+  options.graphs = true;
+  flyx_bmodel m(options);
+  m.graph_prices = graph_prices(120);
+  m.deferred_expert_weights.resize(1);  // open deferred a layer's experts
+  flyx_plan round{};
+  make_round(round, &m, 10);
+  plan_lowered(&m, &round);
+  flyx_seq s;
+  make_dry(s, &m);
+  const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+  g_error.clear();
+  const size_t keep = graph_keep(s, true);  // a capture would throw "sizing the round graphs: seq_new: publish ..."
+  require(keep == ceiling(m.graph_prices, 10) + heads, "pending: the plan at its ceiling and the other heads");
+  require(graph_room(s, true) == keep + keep / kGraphPoolPart, "pending: the pool's part beside it");
+  require(!counted(m, &round), "pending: the plan is not counted by its ceiling");
+  require(graph_keep(s, false) == 0, "pending: a live session's room holds counts alone");
+
+  // A plan counted already keeps its count.
+  flyx_plan other{};
+  make_round(other, &m, 3);
+  plan_lowered(&m, &other);
+  plan_counted(&m, &other, size_t(1) << 20);
+  require(graph_keep(s, true) == keep + (size_t(1) << 20) + heads, "pending: a counted plan at its count");
+
+  // The experts packed (migrate_weights), the plan counted by its first launch: the count alone.
+  m.clear_deferred_expert_weights();
+  plan_counted(&m, &round, size_t(3) << 20);
+  require(counted(m, &round), "packed: the first launch counts the plan");
+  require(graph_keep(s, true) == (size_t(3) << 20) + (size_t(1) << 20) + 2 * heads,
+          "packed: both plans at their counts, no ceiling");
+  forget_graphs(&m, &round);
+  forget_graphs(&m, &other);
+}
+
+void ceiling_shapes() {
+  BackendOptions options;
+  options.graphs = true;
+  // Before the device's prices are known: sm_8x's.
+  {
+    flyx_bmodel m(options);
+    m.deferred_expert_weights.resize(1);
+    flyx_plan round{};
+    make_round(round, &m, 4);
+    plan_lowered(&m, &round);
+    flyx_seq s;
+    make_dry(s, &m);
+    require(graph_keep(s, true) == ceiling(graph_prices(0), 4), "unknown prices: the ceiling at sm_8x's");
+    require(ceiling(graph_prices(0), 4) > ceiling(graph_prices(120), 4), "sm_8x's ceiling is the larger");
+    forget_graphs(&m, &round);
+  }
+  flyx_bmodel m(options);
+  m.graph_prices = graph_prices(120);
+  m.deferred_expert_weights.resize(1);
+  m.blocks.resize(8);  // blocks 0..3 run by the plans, 4 the drafter, 5..7 its layers (or another's)
+  flyx_seq s;
+  make_dry(s, &m);
+  const size_t heads = kGraphHeadNodes * m.graph_prices.kernel;
+  // MTP: each step once more (plan_lowered's mtp_steps); the MTP block is no drafter of its own layers.
+  {
+    m.blocks[4].emplace<MtpBlock>();
+    flyx_plan round{};
+    make_round(round, &m, 4);
+    round.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, 4, 3, 0});
+    round.block.push_back(&m.blocks[4]);
+    round.impl.push_back(nullptr);
+    plan_lowered(&m, &round);
+    require(graph_keep(s, true) == ceiling(m.graph_prices, 5 + 3, 1) + heads, "MTP: five nodes and three steps");
+    forget_graphs(&m, &round);
+  }
+  // A drafter of its own layers: the model's blocks no node runs (5, 6, 7) besides the plan's nodes.
+  {
+    m.blocks[4].emplace<DFlashBlock>();
+    flyx_plan round{};
+    make_round(round, &m, 4);
+    round.nodes.push_back(flyx_node{FLYX_NODE_DRAFT, 4, 7, 0});
+    round.block.push_back(&m.blocks[4]);
+    round.impl.push_back(nullptr);
+    plan_lowered(&m, &round);
+    require(graph_keep(s, true) == ceiling(m.graph_prices, 5 + 3, 1) + heads, "drafter: its layers' blocks");
+    // Adaptive: a flat graph at each checkpoint (the room's own adaptive branches add their heads).
+    round.checkpoints = {1, 3, 7};
+    const size_t adaptive = graph_keep(s, true);
+    require(adaptive == ceiling(m.graph_prices, 5 + 3, 1, 3) + 3 * heads, "adaptive: a graph a checkpoint");
+    forget_graphs(&m, &round);
+  }
+}
+
+void refusals() {
+  flyx_bmodel m;
+  m.hidden = m.vocab = m.need.k_max = 64;
+  m.deferred_expert_weights.resize(1);
+  const flyx_seq_layout layout{64, INT32_MAX, FLYX_KV_READ_ALL, 0, 0, FLYX_STRATA_INHERIT};
+  auto refused = [](int rc, const char* what) {
+    require(rc != 0 && g_error.find("publish the load resource plan") != std::string::npos, what);
+    g_error.clear();
+  };
+  flyx_seq* seq = nullptr;
+  refused(seq_new_in(&m, &layout, &seq), "a session is refused before the pack");
+  require(!seq, "no session made");
+  refused(seq_new_capture(&m, kGraphCountCtx, &seq), "a capture-only sequence is refused before the pack");
+  require(!seq, "no capture sequence made");
+  flyx_seq s;
+  make_dry(s, &m);
+  flyx_plan round{};
+  make_round(round, &m, 1);
+  const flyx_gen_params greedy{};
+  require(launch(&round, &s, &greedy) != 0 && g_error.find("have not been packed") != std::string::npos,
+          "a round is refused before the pack");
+  g_error.clear();
+  const int32_t token = 1;
+  flyx_plan prompt{};
+  make_round(prompt, &m, 1);
+  prompt.phase = FLYX_PHASE_PREFILL;
+  require(prefill(&prompt, &s, &token, 1, nullptr) != 0 && g_error.find("have not been packed") != std::string::npos,
+          "a prompt pass is refused before the pack");
+  g_error.clear();
+}
+
+}  // namespace
+
+int main() {
+  try {
+    pending_and_packed();
+    ceiling_shapes();
+    refusals();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "FAIL: %s\n", e.what());
+    return 1;
+  }
+  std::printf("PASSED\n");
+  return 0;
+}

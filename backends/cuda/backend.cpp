@@ -636,6 +636,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_cpu_driver", &BackendOptions::expert_cpu_driver),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
       flag_opt("expert_load_caches", &BackendOptions::expert_load_caches),
+      bool_choice_opt("expert_pack", &BackendOptions::expert_pack_publish, "publish", "legacy"),
       flag_opt("expert_load_order", &BackendOptions::expert_load_order),
       flag_opt("expert_relocate_batch", &BackendOptions::expert_relocate_batch),
       flag_opt("profile", &BackendOptions::profile),
@@ -2065,16 +2066,22 @@ int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
   std::shared_lock lock(m->residency_mu);
   const auto layers = collect_target_layers(m);
   if (layers.size() != count) return fail("opened_expert_split: wrong target layer count");
+  bool pending = false;
   for (size_t l = 0; l < layers.size(); ++l) {
     out[l] = 0;
     for (int b : layers[l]) {
       const auto* moe = std::get_if<MoeBlock>(&m->blocks[size_t(b)]);
       if (!moe) continue;
-      out[l] = observed_moe_experts(m, *moe);
+      if (moe->mapped && moe->mapped->deferred && moe->paged_groups.empty()) {
+        out[l] = moe->mapped->deferred_resident;
+        pending = true;
+      } else {
+        out[l] = observed_moe_experts(m, *moe);
+      }
       if (out[l] < 0) return fail("opened_expert_split: unknown layer residency");
     }
   }
-  return 0;
+  return pending ? FLYX_EXPERT_SPLIT_PENDING : 0;
 }
 
 int expert_device_page_bytes(flyx_bmodel* m, int32_t layer, int32_t count, uint64_t* out, uint64_t* unbacked) {

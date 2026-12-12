@@ -4,12 +4,15 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/loader/loader.h"
+#include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/regions/paged_separate_gather.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/paged/deferred_expert_pack.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -723,9 +726,10 @@ struct ColdCpuLayerFit {
   bool whole = false;
   const char* why = "";
 };
-int cold_cpu_mat_dtype(const ExpertMat& mat, int rounds) {
-  if (mat.packed()) return mat.blk.q8 ? mat.blk.dtype : 0;
-  if (mat.q && mat.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
+int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds) {
+  if (planes.blk_data) return mat.blk.q8 ? mat.blk.dtype : 0;
+  if (planes.q && planes.s)
+    return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
   return 0;
 }
 ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState& st, size_t li,
@@ -747,7 +751,10 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
   const int rounds = nvfp4_rounds_of(m->opt.kernels);
   const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-  const int gu_dt = cold_cpu_mat_dtype(el.layout.gu_template, rounds);
+  const auto& lo = el.layout;
+  const auto gu = lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template);
+  const auto dn = lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template);
+  const int gu_dt = cold_cpu_mat_dtype(lo.gu_template, gu, rounds);
   const int align = cold_split_block_align(gu_dt);
   if (!base_act || moe.act.bias) {
     fit.why = "its activation is neither SwiGLU nor SiTU without a bias";
@@ -776,12 +783,11 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
       scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
     }
   }
-  const int dn_dt = cold_cpu_mat_dtype(el.layout.dn_template, rounds);
+  const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn, rounds);
   const int dn_align = cold_split_block_align(dn_dt);
-  const bool dn_nvfp4 = !el.layout.dn_template.packed() && el.layout.dn_template.q && el.layout.dn_template.s &&
-                        rounds == kNvfp4RoundsQ8;
+  const bool dn_nvfp4 = !dn.blk_data && dn.q && dn.s && rounds == kNvfp4RoundsQ8;
   if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
-      (dn_nvfp4 || (el.layout.dn_template.packed() && el.layout.dn_template.blk.q8)) && dn_align > 0 &&
+      (dn_nvfp4 || (dn.blk_data && lo.dn_template.blk.q8)) && dn_align > 0 &&
       (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
     fit.whole = true;
     if (max_N) *max_N = std::max(*max_N, el.layout.dn_template.N);
@@ -1583,6 +1589,24 @@ void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { dele
 
 namespace {
 
+// A group layout's offsets as paged_group_offsets gives them (deferred_layer_destinations checks them against the
+// layer's description).
+PagedGroupOffsets group_offsets(const ExpertAddressSpace::PagedGroupLayout& lo) {
+  PagedGroupOffsets o;
+  o.gu_data = lo.gu_data_off;
+  o.gu_scales = lo.gu_scales_off;
+  o.gu_rs = lo.gu_rs_off;
+  o.up_data = lo.up_data_off;
+  o.up_scales = lo.up_scales_off;
+  o.up_rs = lo.up_rs_off;
+  o.dn_data = lo.dn_data_off;
+  o.dn_scales = lo.dn_scales_off;
+  o.dn_rs = lo.dn_rs_off;
+  o.bytes = lo.group_bytes;
+  o.has_rs = lo.has_rs;
+  return o;
+}
+
 void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   const auto migrate_t0 = std::chrono::steady_clock::now();
   PagedRuntime& rt = *m->paged;
@@ -1759,6 +1783,24 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       }
     }
   }
+  // Layers bind registered without loading their experts (expert_pack=publish: MappedExpertPair::deferred, no planes)
+  // hold them nowhere but the file until this migration packs them into their expert_group objects: a plan that
+  // leaves one of them where it is would leave it without experts, so it is refused here, before anything is released.
+  std::set<std::pair<int, int>> deferred_unplanned;  // MappedExpertPair::weights of every deferred layer
+  for (const auto& blk : m->blocks) {
+    if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->deferred)
+      deferred_unplanned.insert(moe->mapped->weights);
+  }
+  const bool any_deferred = !deferred_unplanned.empty();
+  if (any_deferred) {
+    if (m->deferred_expert_weights.empty())
+      throw std::logic_error("paged bind_weights: deferred expert layers without the model's weight descriptions");
+    if (!migrate_experts)
+      throw std::logic_error(std::string("paged bind_weights: deferred expert layers cannot stay unpaged (") +
+                             (separate_stay_mapped ? "separate gate/up matrices without expert_group objects"
+                                                   : "unmapped experts") +
+                             "): their experts were never loaded");
+  }
   if (migrate_experts && !expert_tids.empty()) {
     auto& mapped_exp = m->offload->mapped_experts();
     for (const auto& [p, tids] : expert_tids) {
@@ -1780,6 +1822,32 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       if (!moe0.mapped)
         throw std::logic_error("paged bind_weights: MoeBlock for layer " + std::to_string(p) + " is not mapped");
       const int E = moe0.n_experts;
+      const PagedExpertLayer* const deferred = moe0.mapped->deferred.get();
+      if (deferred) {
+        // What the packer reads and writes, refused now rather than half-way: weights the model's descriptions hold,
+        // experts in their own order (no profile's load order, no hybrid), projections expert_into packs.
+        const std::string layer_name = "layer " + std::to_string(p);
+        check_deferred_layer_packs(*deferred, layer_name);
+        if (deferred->gate_up.experts != E)
+          throw std::logic_error("paged bind_weights: deferred experts of " + layer_name + " differ from its " +
+                                 std::to_string(E) + " experts");
+        if (moe0.mapped->cpu_ok)
+          throw std::logic_error("paged bind_weights: deferred experts of " + layer_name + " under the hybrid");
+        for (const PagedExpertProjection* proj : {&deferred->gate_up, &deferred->up, &deferred->down}) {
+          if (proj == &deferred->up && !deferred->separate) continue;
+          for (const int w : proj->weights) {
+            if (w < 0 || size_t(w) >= m->deferred_expert_weights.size() || !m->deferred_expert_weights[size_t(w)].t)
+              throw std::logic_error("paged bind_weights: deferred experts of " + layer_name + " name weight " +
+                                     std::to_string(w) + ", which the model's descriptions lack");
+            const auto order = mapped_exp.load_order(w);
+            for (size_t i = 0; i < order.size(); ++i)
+              if (order[i] != int(i))
+                throw std::logic_error("paged bind_weights: deferred experts of " + layer_name +
+                                       " in a load order other than their own");
+          }
+        }
+        deferred_unplanned.erase(moe0.mapped->weights);
+      }
       int covered = 0;
       for (int tid : tids) {
         const auto& rec = tbl.get(tid);
@@ -1787,6 +1855,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
           throw std::logic_error("paged bind_weights: expert_group '" + rec.name + "' range invalid");
         }
         const auto lo = mapped_exp.describe_paged_group(*moe0.mapped, int(rec.expert_count));
+        if (deferred) check_deferred_group_offsets(*deferred, int(rec.expert_count), group_offsets(lo), rec.name);
         // A separately stored up runs GEMMs of its own on I columns each (layers.cpp moe_layer): refuse a layer whose
         // flags or widths disagree before anything is released.
         if (lo.separate != moe0.separate_gate_up ||
@@ -1806,6 +1875,12 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                                std::to_string(covered) + " of " + std::to_string(E) + " experts");
       }
     }
+  }
+  if (!deferred_unplanned.empty()) {
+    throw std::logic_error("paged bind_weights: " + std::to_string(deferred_unplanned.size()) +
+                           " deferred expert layers (the first of weights " +
+                           std::to_string(deferred_unplanned.begin()->first) +
+                           ") without expert_group objects in the plan: their experts were never loaded");
   }
 
   // Pre-flight passed: release legacy resident host caches before allocating paged slabs so they do not overlap.
@@ -1930,10 +2005,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       int p = -1;
       int init_res = 0;
       const MappedExpertPair* old_pair = nullptr;
+      // The layer's description where bind deferred its experts (old_pair has no planes): packed from the file.
+      std::shared_ptr<const PagedExpertLayer> deferred;
       const std::vector<int>* tids = nullptr;
       ExpertLayer el;
     };
-    std::vector<PendingExpert> phase_a, phase_b;
+    // deferred: layers packed from the file in ascending physical order (the file's), before phases A and B: no old
+    // memory of theirs to free first.
+    std::vector<PendingExpert> deferred_layers, phase_a, phase_b;
     for (const auto& [p, tids] : expert_tids) {
       if (p < 0 || size_t(p) >= phys_wls.size())
         throw std::out_of_range("paged bind_weights: expert_group layer " + std::to_string(p) + " out of range");
@@ -1955,6 +2034,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       if (!moe0.mapped)
         throw std::logic_error("paged bind_weights: MoeBlock for layer " + std::to_string(p) + " is not mapped");
       pe.old_pair = moe0.mapped;
+      pe.deferred = moe0.mapped->deferred;
       st.profile.weights_by_phys[p] = pe.old_pair->weights;  // the decode profile's key for the layer
       const int n_groups = int(tids.size());
       const int E = moe0.n_experts;
@@ -2000,9 +2080,70 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       }
       pe.el.group_experts = uniform ? uniform_g : 0;
       if (uniform) pe.el.layout = mapped_exp.describe_paged_group(*pe.old_pair, uniform_g);
-      if (pe.init_res < E) phase_a.push_back(std::move(pe));
+      if (pe.deferred) deferred_layers.push_back(std::move(pe));
+      else if (pe.init_res < E) phase_a.push_back(std::move(pe));
       else phase_b.push_back(std::move(pe));
     }
+
+    // The deferred layers' packer: one WeightLoader over the model's weight descriptions (bind kept a copy,
+    // flyx_bmodel::deferred_expert_weights), reading the file's mapping.  Never the core's reads of the file
+    // (flyx_bmodel::file_reads): they are valid only while open runs, and a plan is published after it.
+    std::unique_ptr<WeightLoader> deferred_loader;
+    size_t deferred_packed_bytes = 0;
+    const auto deferred_t0 = std::chrono::steady_clock::now();
+    auto deferred_packer = [&]() -> WeightLoader& {
+      if (!deferred_loader) {
+        flyx_model_desc desc{};
+        desc.weights = m->deferred_expert_weights.data();
+        desc.n_weights = int(m->deferred_expert_weights.size());
+        if (m->file_reads) throw std::logic_error("deferred expert packing during open");
+        deferred_loader = std::make_unique<WeightLoader>(m, desc);
+      }
+      return *deferred_loader;
+    };
+
+    // A deferred layer's experts packed from the file into its groups' objects (host slabs, or resident objects'
+    // device memory at resident_dst), every byte of each object written, valid only once every projection is in it.
+    auto pack_deferred_layer = [&](PendingExpert& pe, const std::vector<uint8_t*>& resident_dst) {
+      const PagedExpertLayer& layer = *pe.deferred;
+      const int n_groups = int(pe.el.groups.size());
+      std::vector<DeferredGroupTarget> targets(static_cast<size_t>(n_groups));
+      for (int gi = 0; gi < n_groups; ++gi) {
+        const auto& entry = pe.el.groups[size_t(gi)];
+        DeferredGroupTarget& t = targets[size_t(gi)];
+        t.device = entry.host_ptr == nullptr;
+        t.base = t.device ? resident_dst[size_t(gi)] : entry.host_ptr;
+        t.first_expert = entry.first_expert;
+        t.count = entry.count;
+        t.slab_bytes = entry.slab_bytes;
+        t.offsets = group_offsets(entry.layout);
+      }
+      const std::string name = n_groups > 0 ? tbl.get(pe.el.groups.front().tid).name : std::string("experts");
+      const DeferredLayerDestinations dest = deferred_layer_destinations(layer, targets, name);
+      // The objects' bytes outside their planes (alignment gaps, logical bytes past the packed ones) zeroed: the
+      // planes themselves expert_into writes whole.
+      for (const DeferredGroupTarget& t : targets) {
+        for (const ObjectRange& gap : object_gaps(deferred_group_planes(layer, t.count, t.offsets), t.slab_bytes)) {
+          if (t.device) CK(cudaMemsetAsync(t.base + gap.offset, 0, gap.bytes, st.copy_stream));
+          else std::memset(t.base + gap.offset, 0, gap.bytes);
+        }
+      }
+      // The loader copies to device objects on its own staging stream: the zeros land first.
+      CK(cudaStreamSynchronize(st.copy_stream));
+      WeightLoader& L = deferred_packer();
+      // A stack of gate and up stored apart takes the gate's per-expert scales (expert_mat's first_scales).
+      L.expert_into(layer.gate_up.weights, dest.gate_up, /*first_scales=*/layer.stacked);
+      if (dest.separate) L.expert_into(layer.up.weights, dest.up);
+      L.expert_into(layer.down.weights, dest.down);
+      L.trim_read();  // the layer's file pages leave the working set while the next layer reads
+      // expert_into returns with host objects written and device objects' copies done: only now are they valid.
+      for (int gi = 0; gi < n_groups; ++gi) {
+        const auto& entry = pe.el.groups[size_t(gi)];
+        if (targets[size_t(gi)].device) st.resident_populated[entry.tid] = entry.slab_bytes;
+        else tbl.add_host_valid_range(entry.tid, 0, entry.slab_bytes);
+        deferred_packed_bytes += entry.packed_bytes;
+      }
+    };
 
     // Allocate expert groups inside ObjectTable's unified 256B-packed Pinned/Pageable host arenas, allocating
     // pinned groups in ascending index order first and pageable groups in ascending index order second so adjacent
@@ -2063,10 +2204,16 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         entry.host_ptr = tbl.get(entry.tid).host_ptr();
         entry.gpu_accessible = false;
       }
+      std::vector<uint8_t*> resident_dst(size_t(n_groups), nullptr);
       for (int gi : no_host_gis) {
         auto& entry = pe.el.groups[size_t(gi)];
         rt.pin_resident_object(entry.tid, entry.slab_bytes);
         uint8_t* const dev_dst = const_cast<uint8_t*>(rt.resident_device_ptr(entry.tid));
+        if (pe.deferred) {  // packed from the file below: there are no planes to copy from
+          resident_dst[size_t(gi)] = dev_dst;
+          entry.host_ptr = nullptr;
+          continue;
+        }
         if (entry.slab_bytes > entry.packed_bytes) {
           CK(cudaMemsetAsync(dev_dst + entry.packed_bytes, 0, entry.slab_bytes - entry.packed_bytes, st.copy_stream));
         }
@@ -2074,6 +2221,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                                       entry.slab_bytes, st.copy_stream);
         st.resident_populated[entry.tid] = entry.slab_bytes;
         entry.host_ptr = nullptr;
+      }
+      if (pe.deferred) {
+        pack_deferred_layer(pe, resident_dst);
+        return;
       }
       auto copy_host_groups = [&](const std::vector<int>& gis) {
         for (int gi : gis) {
@@ -2101,7 +2252,9 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       const int hidx = pe.old_pair ? pe.old_pair->hybrid_index : 0;
       const bool hdown = pe.old_pair && pe.old_pair->hybrid_down && (pe.old_pair->cpu_ok_down != nullptr);
       for (int blk : pe.el.moe_blocks) {
-        std::get<MoeBlock>(m->blocks[size_t(blk)]).mapped = nullptr;
+        auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+        moe.described_experts = pe.old_pair->deferred;
+        moe.mapped = nullptr;
       }
       mapped_exp.reset_order_identity(*pe.old_pair);
       mapped_exp.release_layer_planes(m, *pe.old_pair);
@@ -2183,6 +2336,24 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
       st.expert_layers.push_back(std::move(pe.el));
     };
+
+    for (auto& pe : deferred_layers) {
+      copy_packed_layer(pe);
+      sample_peak_host();
+      finalize_expert_layer(pe);
+      sample_peak_host();
+    }
+    if (deferred_loader) {
+      deferred_loader->finish();  // staging and workers released, the last file pages out of the working set
+      deferred_loader.reset();
+      if (m->verbose) {
+        std::fprintf(stderr,
+                     "flyx-cuda: paged weights: %zu deferred expert layers packed from the file into their groups, "
+                     "%.1f MiB in %.2f s\n",
+                     deferred_layers.size(), double(deferred_packed_bytes) / double(1 << 20),
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - deferred_t0).count());
+      }
+    }
 
     // Phase A: layers with cold WeightPages first, freeing old cold pinned pages right after each layer so
     // pinned headroom stays high for subsequent layers (tiers strictly obey tbl.get(tid).host_pageable).
@@ -2283,6 +2454,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
   }
 
+  if (any_deferred) {
+    for (const auto& blk : m->blocks) {
+      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->deferred)
+        throw std::logic_error("paged bind_weights: a deferred expert layer was left unpacked");
+    }
+  }
+
   const auto migrated_t = std::chrono::steady_clock::now();
   st.migrated = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
@@ -2348,6 +2526,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                   std::chrono::duration<double>(ws_lock_t - migrated_t).count(),
                   std::chrono::duration<double>(migrate_t1 - ws_lock_t).count());
   }
+  // Every deferred layer is in its groups: the weight descriptions bind kept for them are done with.
+  if (any_deferred) m->clear_deferred_expert_weights();
 }
 
 }  // namespace
@@ -4636,7 +4816,7 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
       ge.count = ed.group_counts[size_t(gi)];
       ge.packed_bytes = ed.group_packed_bytes[size_t(gi)];
       ge.slab_bytes = ge.packed_bytes;
-      ge.layout.gu_template.q = reinterpret_cast<uint8_t*>(1);  // non-null sentinel so bind_expert_mat updates q
+      ge.layout.gu_template.q = reinterpret_cast<uint8_t*>(1);  // legacy template binds its q plane
       ge.layout.dn_template.q = reinterpret_cast<uint8_t*>(1);
       ge.layout.gu_data_off = 0;
       ge.layout.dn_data_off = ge.packed_bytes / 2;

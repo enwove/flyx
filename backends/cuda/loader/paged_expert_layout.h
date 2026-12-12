@@ -18,6 +18,8 @@
 
 namespace flyx::cuda {
 
+struct ExpertMat;  // kernels.cuh
+
 // One projection's matrix as expert_mat builds it on mapped pages: every expert, `rows` rows an expert.
 struct PagedExpertProjection {
   std::vector<int> weights;   // the stored weights it stacks in row order (gate then up stacked at load), else one

@@ -8,6 +8,7 @@
 #include "backends/common/target_stacks.h"
 #include "backends/cuda/loader/draft_experts.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
@@ -1055,7 +1056,8 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
-void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block) {
+void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block,
+                     std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
   // Gate and up apart (gate_up -1): run apart (separate_gate_up) or stacked at load (gpt-oss's), the gate naming the
   // layer's mapped planes either way.
   const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
@@ -1066,13 +1068,60 @@ void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout&
   const std::array views{L.t(b.router), b.router_bias >= 0 ? L.t(b.router_bias) : nullptr, L.t(gate), L.t(b.down)};
   const auto* up_view = b.gate_up < 0 ? L.t(b.up) : nullptr;
   if (block) {
-    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior);
+    mapped.attach(L.model(), *block, gate, b.down, hot, views, up, up_view, b.expert_prior, std::move(deferred));
     return;
   }
   for (int weight : {gate, up, b.down})
     if (weight >= 0)
       L.describe_mapped_expert(weight, plan.hot[weight], plan.layer_max_stride[size_t(weight)]);
   mapped.describe_layer(L.model(), gate, b.down, hot, size_t(b.n_experts), views, up, up_view, b.expert_prior);
+}
+
+// expert_pack=publish: the layer bind registers and leaves to the first phase-2 resource plan to pack from the file
+// into its expert_group objects (bind_weights), or null with *why where it loads as ever.  The one choice: moe_ahead
+// queues no read for such a layer, moe binds templates in place of its expert_mat calls, and the packer reads what
+// flyx_bmodel::deferred_expert_weights keeps of it.  Taken: a target layer (Pass 1) whose gate|up (or gate), up and
+// down are all on movable mapped pages (so the paged runtime migrates the layer), in the file's expert order (no
+// expert_hybrid, no profile-ordered load), every expert of them copied (no CPU cold experts: mapped), gate|up stored
+// as one matrix or gate and up run apart, without biases, of NVFP4 or GGML blocks with no MXFP8 exponents (the
+// planes an expert_group carries, paged_group_geometry), and a geometry the description alone gives.  `globally`: why
+// no layer of this load is taken (empty: some may be).
+std::shared_ptr<const PagedExpertLayer> deferred_moe_layer(const flyx_bmodel* m, const flyx_model_desc& d,
+                                                           const flyx_moe_block& b, const LoadLayout& plan,
+                                                           const std::string& globally, std::string* why) {
+  auto no = [&](const char* reason) {
+    *why = reason;
+    return std::shared_ptr<const PagedExpertLayer>{};
+  };
+  if (!globally.empty()) return no(globally.c_str());
+  if ((b.gate_up >= 0) == (b.gate >= 0) || (b.gate >= 0) != (b.up >= 0)) return no("gate and up named both ways");
+  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
+  if (b.gate_up < 0 && !b.separate_gate_up) return no("gate and up stacked at load");
+  if (b.gate_b >= 0 || b.up_b >= 0 || b.down_b >= 0) return no("expert biases");
+  for (const int w : {gate, b.separate_gate_up ? b.up : -1, b.down}) {
+    if (w < 0) continue;
+    if (w >= d.n_weights || size_t(w) >= plan.mapped_experts.size() || size_t(w) >= plan.movable_experts.size())
+      return no("a weight outside the load's plan");
+    if (!plan.mapped_experts[size_t(w)]) return no("experts not on mapped pages");
+    if (!plan.movable_experts[size_t(w)]) return no("experts not movable");
+    if (!m->offload->mapped_experts().load_order(w).empty()) return no("experts in a profile's order");
+  }
+  std::shared_ptr<PagedExpertLayer> layer;
+  try {
+    layer = std::make_shared<PagedExpertLayer>(paged_expert_layer(d.weights, d.n_weights, b, m->opt.packed_blocks));
+    layer->group(1);  // the geometry's refusals, which every group count shares
+    layer->group(b.n_experts);
+  } catch (const std::exception&) {
+    return no("a geometry the description alone does not give");
+  }
+  if (layer->biased || layer->stacked) return no("expert biases or gate and up stacked at load");
+  for (const PagedExpertProjection* p : {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
+    if (p->layout.format != ExpertLayout::nvfp4 && p->layout.format != ExpertLayout::ggml_blocks)
+      return no("experts neither NVFP4 nor GGML blocks");
+    if (p->shape.e8) return no("MXFP4 experts with MXFP8 exponents");
+  }
+  why->clear();
+  return layer;
 }
 
 // Queues the reads of a MoE block's expert tensors as moe() copies them (WeightLoader::expert_ahead).
@@ -1090,7 +1139,8 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan)
 }
 
 MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan,
-             AdapterCarve& carve, const flyx_model_desc& d) {
+             AdapterCarve& carve, const flyx_model_desc& d,
+             std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -1177,7 +1227,21 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     pages.describe_move_step(b.down, b.expert_residency_step);
     if (f.separate_gate_up) pages.describe_move_step(b.up, b.expert_residency_step);
   }
-  if (f.separate_gate_up) {
+  if (deferred) {
+    // expert_pack=publish (deferred_moe_layer): the matrices expert_mat would make, holding nothing; their weights
+    // noted as the block's (t(): asked, and trimmed from the working set as read ones are, though none is read here).
+    expect(mapped && plan.movable_experts[gate], "a deferred MoE layer off movable mapped pages");
+    if (f.separate_gate_up)
+      expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU),
+             "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
+    auto describe = [&](const PagedExpertProjection& p) {
+      for (const int w : p.weights) L.t(w);
+      return expert_mat_at(p.layout, p.dtype, p.activations, p.experts, p.rows);
+    };
+    f.gate_up = describe(deferred->gate_up);
+    if (f.separate_gate_up) f.up = describe(deferred->up);
+    f.down = describe(deferred->down);
+  } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
     const int hot = plan.hot[b.gate];
@@ -1209,7 +1273,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
                           plan.layer_max_stride[size_t(b.down)]);
     biases(b.gate);
   }
-  bind_mapped_moe(L, b, plan, &f);
+  bind_mapped_moe(L, b, plan, &f, deferred);
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
   // NVFP4 planes and bf16 rows alone; the other GGML blocks' kernels take neither (moe_blocks_impl.cuh moe_blocks_own),
   // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).  GELU with
@@ -1221,7 +1285,11 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     auto own = [&](const ExpertMat& m) {
       return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 || gelu : !(m.q && q8_rounds);
     };
-    expect(own(f.gate_up) && own(f.down),
+    // A deferred layer's templates hold no planes (packed() and q read them): the same choice from its formats.
+    auto own_deferred = [&](const PagedExpertProjection& p) {
+      return p.layout.format == ExpertLayout::ggml_blocks ? p.dtype == FLYX_DT_GGML_MXFP4 || gelu : !q8_rounds;
+    };
+    expect(deferred ? own_deferred(deferred->gate_up) && own_deferred(deferred->down) : own(f.gate_up) && own(f.down),
            "an MoE block's clamped SwiGLU or expert biases on GGML blocks other than MXFP4, or those or GELU on NVFP4 "
            "planes in q8 rounds (moe_nvfp4_rounds=q8)");
   }
@@ -2696,9 +2764,42 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   // the loader waits for goes first.  Not where experts are copied in another order: those come from the mapping,
   // whose page reads wait behind unbuffered reads of the same file in flight (NTFS: core/modelfile/load_reads.h), so
   // nothing is queued across tensors then.
+  // expert_pack=publish: the target's MoE layers open registers only (deferred_moe_layer), by block; a layer's visits
+  // share one description.  Their reads are not queued: the packer reads them after open.
+  std::vector<std::shared_ptr<const PagedExpertLayer>> deferred_moe(size_t(d.n_blocks));
+  if (m->opt.expert_pack_publish) {
+    std::string globally;
+    if (!movable_weights) globally = "no paged weight layers (layer_residency)";
+    else if (!m->offload || !offload.direct) globally = "experts not on mapped pages";
+    else if (m->opt.expert_hybrid) globally = "expert_hybrid";
+    else if (experts_reordered) globally = "experts in a profile's order";
+    std::map<std::pair<int, int>, std::shared_ptr<const PagedExpertLayer>> by_weights;
+    std::map<std::string, int> legacy;  // why the others load as ever, and how many
+    for (int i = 0; i < d.n_blocks; ++i) {
+      if (is_draft[size_t(i)] || d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+      const flyx_moe_block& b = d.blocks[i].moe;
+      const std::pair key{b.gate_up >= 0 ? b.gate_up : b.gate, b.down};
+      if (const auto it = by_weights.find(key); it != by_weights.end()) {
+        deferred_moe[size_t(i)] = it->second;
+        if (!it->second) ++legacy["a visit of a layer loaded as ever"];
+        continue;
+      }
+      std::string why;
+      deferred_moe[size_t(i)] = by_weights[key] = deferred_moe_layer(m, d, b, offload, globally, &why);
+      if (!deferred_moe[size_t(i)]) ++legacy[why];
+    }
+    if (m->verbose) {
+      size_t layers = 0;
+      for (const auto& [key, layer] : by_weights) layers += layer != nullptr;
+      std::string others;
+      for (const auto& [why, n] : legacy) others += (others.empty() ? "" : "; ") + why + " (" + std::to_string(n) + ")";
+      std::fprintf(stderr, "flyx-cuda: expert_pack=publish: %zu MoE layers' experts left to their paged groups%s%s\n",
+                   layers, others.empty() ? "" : ", the others loaded as legacy: ", others.c_str());
+    }
+  }
   if (L.reads_file() && !experts_reordered)
     for (int i = 0; i < d.n_blocks; ++i)
-      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE)
+      if (!is_draft[size_t(i)] && d.blocks[i].kind == FLYX_BLOCK_MOE && !deferred_moe[size_t(i)])
         moe_ahead(move_layer[size_t(i)] >= 0 ? *streaming : L, d.blocks[i].moe, offload);
   // Pass 1: target, DV, and vision blocks.
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -2833,7 +2934,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       }
       case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(layers, b.rel_attn, sm, carve)); break;
       case FLYX_BLOCK_MOE:
-        put_block(m, i, moe(layers, b.moe, sm, offload, carve, d));
+        put_block(m, i, moe(layers, b.moe, sm, offload, carve, d, deferred_moe[size_t(i)]));
         break;
       case FLYX_BLOCK_DV: {
         const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
@@ -3151,6 +3252,37 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     if (v && v->ndim == 1 && v->shape[0] == d.hidden && WeightLoader::numbers(v) && !L.asked(w) &&
         (!streaming || !streaming->asked(w)))
       m->vec_weights[w] = L.vec(w);
+  }
+  // What the packer of the deferred layers reads (flyx_bmodel::deferred_expert_weights): every weight's description,
+  // index for index, copied; the bytes of those the deferred layers name, none of the others'.
+  m->clear_deferred_expert_weights();
+  if (std::any_of(deferred_moe.begin(), deferred_moe.end(), [](const auto& l) { return l != nullptr; })) {
+    std::vector<char> named(size_t(std::max(d.n_weights, 0)), 0);
+    for (const auto& layer : deferred_moe)
+      if (layer)
+        for (const PagedExpertProjection* p : {&layer->gate_up, &layer->up, &layer->down})
+          for (const int w : p->weights) named.at(size_t(w)) = 1;
+    auto copy = [&](const flyx_tensor_view* v, bool bytes) -> const flyx_tensor_view* {
+      if (!v) return nullptr;
+      auto& [view, name] = m->deferred_expert_views.emplace_back(*v, v->name ? std::string(v->name) : std::string());
+      if (v->name) view.name = name.c_str();
+      if (!bytes) {
+        view.data = nullptr;
+        view.file = nullptr;
+        view.file_offset = 0;
+        view.read_at = nullptr;
+      }
+      return &view;
+    };
+    m->deferred_expert_weights.resize(named.size());
+    for (size_t w = 0; w < named.size(); ++w) {
+      const flyx_weight& from = d.weights[w];
+      flyx_weight& to = m->deferred_expert_weights[w];
+      to = from;
+      to.t = copy(from.t, named[w]);
+      to.scale = copy(from.scale, named[w]);
+      to.scale2 = copy(from.scale2, named[w]);
+    }
   }
   m->vision_disk.flush_clean();
   m->packing = false;

@@ -307,6 +307,35 @@ void count_round_graphs(flyx_bmodel* m) {
     }
 }
 
+// Before the first pack there are no expert planes to capture. Estimate uncounted graphs from program
+// size for the initial placement only. This is a heuristic (on Qwen4 NVFP4 + DFlash2, 1351-1810 kernels,
+// 241 forks and 42 copies for >=244 nodes). Never cache it as a count. The first post-pack seq_size
+// captures the real graphs, and load checks the committed session budget again with those counts.
+constexpr size_t kPendingNodeKernels = 16, kPendingNodeForks = 2, kPendingNodeCopies = 1, kPendingGraphOthers = 4;
+
+bool experts_pending(const flyx_bmodel* m) { return !m->deferred_expert_weights.empty(); }
+
+size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const PlanGraph& g) {
+  const GraphPrices price = m->graph_prices.kernel ? m->graph_prices : graph_prices(0);
+  size_t nodes = p->nodes.size() + size_t(std::max(0, g.mtp_steps)), drafting = 0;
+  bool drafter_layers = false;
+  std::vector<char> run(m->blocks.size(), 0);
+  for (size_t i = 0; i < p->nodes.size(); ++i) {
+    const flyx_node& n = p->nodes[i];
+    if (n.block >= 0 && size_t(n.block) < run.size()) run[size_t(n.block)] = 1;
+    if (n.kind != FLYX_NODE_DRAFT) continue;
+    ++drafting;
+    drafter_layers = drafter_layers || !(p->block[i] && std::holds_alternative<MtpBlock>(*p->block[i]));
+  }
+  if (drafter_layers) nodes += size_t(std::count(run.begin(), run.end(), char(0)));
+  nodes = std::max<size_t>(nodes, 1);
+  const size_t graph = kGraphBytes + kGraphForkBytes + nodes * (kPendingNodeKernels * price.kernel +
+                                                                kPendingNodeForks * kGraphForkMoreBytes +
+                                                                kPendingNodeCopies * price.copy) +
+                       (kPendingGraphOthers + drafting) * kGraphOtherBytes + drafting * kGraphBytes;
+  return graph * (p->adaptive() ? std::max<size_t>(1, p->checkpoints.size()) : 1);
+}
+
 }  // namespace
 
 size_t graph_keep(const flyx_seq& s, bool count) {
@@ -339,7 +368,13 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     others += page_n;       // cudaLaunchHostFunc node per pageable layer
   }
   std::lock_guard<std::mutex> lock(m->graph_mu);
-  if (count) count_round_graphs(m);
+  // Before the experts open deferred are packed, a plan no session counted is given a provisional estimate, not captured
+  // (pending_round_graph_bytes).  Only seq_size counts (count): no sequence of the model exists until the pack.
+  const bool pending = count && experts_pending(m);
+  if (count && !pending) count_round_graphs(m);
+  auto counted_bytes = [&](const flyx_plan* plan, const PlanGraph& g) -> size_t {
+    return g.counted ? g.bytes : pending ? pending_round_graph_bytes(m, plan, g) : 0;
+  };
   // When a drafter has an on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans for the
   // same drafter within that width are subsumed (if a session falls back to flat, make_room evicts the adaptive graph).
   const bool can_stop_on_device =
@@ -359,24 +394,27 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   };
   size_t room = 0, most = 0;
   for (const auto& [plan, g] : m->round_graphs) {
-    if (!g.bytes || subsumed_by_adaptive(plan)) continue;  // not counted yet, or subsumed by adaptive graph
+    // Not counted yet (nor pending its pack), a capture that failed, or subsumed by an adaptive graph.  A plan priced
+    // at its provisional estimate subsumes none: subsumed_by_adaptive reads counts alone.
+    const size_t bytes = counted_bytes(plan, g);
+    if (!bytes || subsumed_by_adaptive(plan)) continue;
     const size_t steps = window ? size_t(g.mtp_steps) : 0;
     size_t round = 0;
     if (s.page_spill_auto) {
       // Auto mode may instantiate either all-pinned adaptive graphs or flat pageable graphs (up to s.copies layers).
       const size_t ad_branches = plan->adaptive() ? std::max<size_t>(1, plan->checkpoints.size()) : 1;
-      const size_t round_pinned = g.bytes + (ad_branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
+      const size_t round_pinned = bytes + (ad_branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
                                   ad_branches * (others * kGraphOtherBytes + fork_bytes);
       const size_t page_k = s.copies > 0 ? 1 + size_t(s.copies) : 0;
       const size_t page_o = s.copies > 0 ? size_t(s.copies) : 0;
-      const size_t round_paged = g.bytes + (kernels + page_k + kMtpWindowNodes * steps) * m->graph_prices.kernel +
+      const size_t round_paged = bytes + (kernels + page_k + kMtpWindowNodes * steps) * m->graph_prices.kernel +
                                  (others + page_o) * kGraphOtherBytes + fork_bytes;
       round = std::max(round_pinned, round_paged);
     } else {
       const size_t branches = (plan->adaptive() && s.page_layers.empty())
                                   ? std::max<size_t>(1, plan->checkpoints.size())
                                   : 1;
-      round = g.bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
+      round = bytes + (branches * kernels + kMtpWindowNodes * steps) * m->graph_prices.kernel +
               branches * (others * kGraphOtherBytes + fork_bytes);
     }
     // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs

@@ -565,6 +565,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   if (!s) return no_sequence("prefill_ex");
   std::shared_lock residency(s->m->residency_mu);
   if (s->m->residency_failed) return fail("prefill: unusable weight residency");
+  if (!s->m->deferred_expert_weights.empty()) return fail("prefill: expert weights have not been packed");
   s->m->residency_barrier.store(nullptr);
   if (!in || !in->tokens) return fail("prefill_ex: missing tokens");
   const int32_t n = in->n;
@@ -2222,6 +2223,7 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   if (!s) return no_sequence("launch");
   if (!p || !g || p->m != s->m) return fail("launch: missing inputs or plan belongs to another model");
   if (p->phase != FLYX_PHASE_ROUND) return fail("not a round plan");
+  if (!s->m->deferred_expert_weights.empty()) return fail("launch: expert weights have not been packed");
   // Decode rounds (and captured CUDA graphs) require fixed-VA resident/host_read pointers: never enter a decode
   // round while a prefill plan (phase 0) is active, or with migrated paged weights under any non-decode plan.
   if (s->m->paged && s->m->paged->has_plan()) {

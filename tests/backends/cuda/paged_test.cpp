@@ -2342,6 +2342,273 @@ void expect_described_groups(const flyx_model_desc& d, flyx_bmodel* m) {
   EXPECT(layers > 0);
 }
 
+// expert_pack=publish against the legacy load on one MoE model description (its expert weights filled with a pattern
+// of their own: no expert's bytes equal another's, gate's not up's): open it both ways, publish the same phase-2 plan of
+// expert_group objects in pinned, pageable and session-resident (VRAM, no host copy) tiers, a uniform split with a short
+// last group and an uneven one, and compare every group object plane by plane.  The deferred open must have deferred
+// (no planes, the descriptions kept) and the migration must have packed (the descriptions dropped, the layer in its
+// groups); the packed objects' bytes outside the planes are zero.  A plan without expert_group objects is refused and
+// leaves the layer deferred, never running on planes it never loaded.
+void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t tok_bytes, uint64_t dense_bytes) {
+  int moe_b = -1;
+  for (int b = 0; b < base.n_blocks; ++b)
+    if (base.blocks[b].kind == FLYX_BLOCK_MOE) moe_b = b;
+  EXPECT(moe_b >= 0);
+  if (moe_b < 0) return;
+  const flyx_moe_block& f = base.blocks[moe_b].moe;
+  const int E = f.n_experts;
+  // The expert weights' own patterned bytes (binary16 scales finite: every byte below 0x40; NVFP4 never 0xFF)
+  std::vector<flyx_tensor_view> views(size_t(base.n_weights));
+  std::vector<flyx_weight> weights(base.weights, base.weights + base.n_weights);
+  std::vector<std::vector<uint8_t>> filled;
+  filled.reserve(4);
+  for (int w = 0; w < base.n_weights; ++w) {
+    views[size_t(w)] = *base.weights[w].t;
+    weights[size_t(w)].t = &views[size_t(w)];
+    if (w != f.gate_up && w != f.gate && w != f.up && w != f.down) continue;
+    std::vector<uint8_t> bytes(size_t(views[size_t(w)].nbytes));
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(1 + (size_t(w) * 31 + i * 7 + i / 977) % 63);
+    filled.push_back(std::move(bytes));
+    views[size_t(w)].data = filled.back().data();
+  }
+  flyx_model_desc d = base;
+  d.weights = weights.data();
+  const PagedExpertLayer layer = paged_expert_layer(d.weights, d.n_weights, f, /*packed_blocks=*/true);
+  std::vector<flyx_layer_residency> residency(size_t(d.n_blocks), flyx_layer_residency{1, 0});
+  residency[size_t(moe_b)].resident_experts = E;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct Opened {
+    const flyx_backend_api* api = nullptr;
+    flyx_bmodel* m = nullptr;
+    ~Opened() {
+      if (m) api->close(m);
+    }
+  };
+  auto open = [&](bool publish, Opened& o) {
+    flyx_open_options opts{};
+    opts.options = publish ? "head_cert=0,expert_pack=publish" : "head_cert=0";
+    flyx_open_layout_options lopts{};
+    lopts.open = opts;
+    lopts.layer_residency = residency.data();
+    lopts.n_layer_residency = uint32_t(residency.size());
+    o.api = api;
+    const int rc = api->open_layout ? api->open_layout(&d, &lopts, &o.m) : -1;
+    if (rc != 0 || !o.m)
+      std::fprintf(stderr, "deferred pack: open (%s) failed rc=%d err=%s\n", publish ? "publish" : "legacy", rc,
+                   api->last_error ? api->last_error() : "(null)");
+    EXPECT(rc == 0 && o.m != nullptr);
+    if (rc != 0 || !o.m) return false;
+    const auto* moe = std::get_if<MoeBlock>(&o.m->blocks[size_t(moe_b)]);
+    EXPECT(moe && moe->mapped);
+    if (!moe || !moe->mapped) return false;
+    const MappedExpertPair& pair = *moe->mapped;
+    flyx_opened_placement opened{};
+    EXPECT(api->opened_placement(o.m, &opened) == 0);
+    EXPECT(opened.gpu_experts_per_layer == (publish ? 0 : E));
+    int32_t committed = -1;
+    EXPECT(api->opened_expert_split(o.m, &committed, 1) == (publish ? FLYX_EXPERT_SPLIT_PENDING : 0));
+    EXPECT(committed == E);
+    const bool planes = pair.gate.mat.w || pair.gate.mat.q || pair.gate.mat.blk.data || pair.down.mat.w ||
+                        pair.down.mat.q || pair.down.mat.blk.data;
+    if (publish) {
+      // deferred for real: no planes, the descriptions kept; anything else would compare the legacy path with itself
+      EXPECT(pair.deferred != nullptr && !planes && !o.m->deferred_expert_weights.empty());
+      if (!pair.deferred || planes) return false;
+    } else {
+      EXPECT(pair.deferred == nullptr && planes && o.m->deferred_expert_weights.empty());
+    }
+    return true;
+  };
+
+  enum Tier { pinned, pageable, resident };
+  struct Group {
+    int count;
+    Tier tier;
+  };
+  using namespace flyx::interfaces;
+  struct Plan {
+    ResourceManifest man;
+    std::vector<int> exp_oids;
+    std::vector<uint64_t> exp_bytes;
+    flyx::plan::FlatResourcePlan flat;
+  };
+  // embed pinned, dense and head pageable, the groups at their tiers; a group's object 256 bytes past its planes
+  // where `slack` (logical_bytes above the packed bytes: zeros the packer writes too)
+  auto make_plan = [&](const std::vector<Group>& groups, Plan& pl) {
+    auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes, int part = 0,
+                   int first = 0, int count = 0) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = {owner, index};
+      o.bytes = bytes;
+      o.part = part;
+      o.expert_first = uint32_t(first);
+      o.expert_count = uint32_t(count);
+      return pl.man.add_object(o);
+    };
+    const int emb = add("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+    const int head = add("head", ObjectKind::head_weights, OwnerKind::model, 1, tok_bytes);
+    const int dense = add("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0, dense_bytes);
+    static const char* const names[] = {"L0.exp0", "L0.exp1", "L0.exp2", "L0.exp3"};
+    int first = 0;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const uint64_t bytes = layer.group(groups[gi].count).offsets.bytes + (gi + 1 == groups.size() ? 256 : 0);
+      pl.exp_oids.push_back(add(names[gi], ObjectKind::expert_group, OwnerKind::layer, 0, bytes, int(gi), first,
+                                groups[gi].count));
+      pl.exp_bytes.push_back(bytes);
+      first += groups[gi].count;
+    }
+    ResourceStep s0, s1, s2;
+    s0.kind = StepKind::embed;
+    s0.name = "embed";
+    s0.uses.push_back({emb, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+    s1.kind = StepKind::layer;
+    s1.name = "L0";
+    s1.visit = 0;
+    s1.physical_layer = 0;
+    s1.uses.push_back({dense, 0, dense_bytes, Access::read, 0, 0, 0, 0});
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+      s1.uses.push_back({pl.exp_oids[gi], 0, pl.exp_bytes[gi], Access::read, 0, 0, 0, 0});
+    s2.kind = StepKind::head;
+    s2.name = "head";
+    s2.uses.push_back({head, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+    pl.man.steps = {s0, s1, s2};
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(pl.man);
+    wp.host_pageable.assign(pl.man.objects.size(), 1);
+    wp.host_pageable[size_t(emb)] = 0;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const size_t oid = size_t(pl.exp_oids[gi]);
+      wp.host_pageable[oid] = groups[gi].tier == pageable ? 1 : 0;
+      if (groups[gi].tier == resident) wp.keep[oid] = flyx::plan::Keep::resident;
+    }
+    const auto wr = flyx::plan::walk(pl.man, wp);
+    EXPECT(wr.valid);
+    const auto arena = flyx::plan::plan_stream_arena(pl.man, wp, wr);
+    EXPECT(arena.valid);
+    ManifestRequest req{};
+    req.phase = ManifestPhase::prefill;
+    req.rows = 4;
+    req.pass_rows = 4;
+    pl.flat = flyx::plan::flatten_resource_plan(pl.man, wr, req, 0, nullptr, &wp, &arena);
+    pl.flat.mutable_c_plan()->phase = 2u;
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+      EXPECT((pl.flat.objects[size_t(pl.exp_oids[gi])].resident != 0) == (groups[gi].tier == resident));
+  };
+
+  // Each group object's bytes after the phase-2 publish, read from its host slab or (resident) its device memory.
+  auto migrate = [&](bool publish, const std::vector<Group>& groups, std::vector<std::vector<uint8_t>>& out) {
+    Opened o;
+    if (!open(publish, o)) return false;
+    Plan pl;
+    make_plan(groups, pl);
+    const int rc = api->set_resource_plan(o.m, pl.flat.c_plan());
+    if (rc != 0)
+      std::fprintf(stderr, "deferred pack: %s phase-2 publish failed rc=%d err=%s\n", publish ? "publish" : "legacy",
+                   rc, api->last_error ? api->last_error() : "");
+    EXPECT(rc == 0);
+    if (rc != 0) return false;
+    const auto& moe = std::get<MoeBlock>(o.m->blocks[size_t(moe_b)]);
+    EXPECT(moe.mapped == nullptr && moe.paged_groups.size() == groups.size());
+    EXPECT(o.m->deferred_expert_weights.empty());  // dropped once the migration packed every deferred layer
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const int tid = o.m->paged->find_object_by_key(pl.man.objects[size_t(pl.exp_oids[gi])].key);
+      EXPECT(tid >= 0);
+      if (tid < 0) return false;
+      const auto& rec = o.m->paged->objects().get(tid);
+      std::vector<uint8_t> bytes(size_t(pl.exp_bytes[gi]));
+      if (groups[gi].tier == resident) {
+        const uint8_t* dev = o.m->paged->resident_device_ptr(tid);
+        EXPECT(o.m->paged->is_session_resident_object(tid) && !rec.has_host_backing() && dev != nullptr);
+        if (!dev) return false;
+        CK(cudaMemcpy(bytes.data(), dev, bytes.size(), cudaMemcpyDeviceToHost));
+      } else {
+        EXPECT(!o.m->paged->is_session_resident_object(tid) && rec.host_ptr() != nullptr &&
+               rec.host_pageable == (groups[gi].tier == pageable));
+        if (!rec.host_ptr()) return false;
+        std::memcpy(bytes.data(), rec.host_ptr(), bytes.size());
+      }
+      out.push_back(std::move(bytes));
+    }
+    return true;
+  };
+
+  // Every plane of a group: [offset, bytes) of gate|up's, up's (separate) and down's payload, block scales and
+  // per-expert scales
+  auto planes_of = [&](int count) {
+    const PagedGroupGeometry g = layer.group(count);
+    const PagedGroupOffsets& o = g.offsets;
+    std::vector<std::pair<size_t, size_t>> p;
+    auto proj = [&](const PagedProjectionBytes& b, size_t data, size_t scales, size_t rs) {
+      p.push_back({data, size_t(count) * b.data});
+      if (b.scales) p.push_back({scales, size_t(count) * b.scales});
+      if (b.rs) p.push_back({rs, size_t(count) * sizeof(float)});
+    };
+    proj(g.gu, o.gu_data, o.gu_scales, o.gu_rs);
+    if (g.separate) proj(g.up, o.up_data, o.up_scales, o.up_rs);
+    proj(g.dn, o.dn_data, o.dn_scales, o.dn_rs);
+    return p;
+  };
+
+  const std::vector<std::vector<Group>> splits = {
+      {{E - 1, pinned}, {1, pageable}},                        // uniform with a short last group
+      {{1, resident}, {E - 2, pageable}, {1, pinned}},         // uneven, one of each tier
+  };
+  for (const auto& groups : splits) {
+    std::vector<std::vector<uint8_t>> legacy, packed;
+    const bool ran = migrate(false, groups, legacy) && migrate(true, groups, packed);
+    EXPECT(ran && legacy.size() == groups.size() && packed.size() == groups.size());
+    if (!ran || legacy.size() != groups.size() || packed.size() != groups.size()) continue;
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const auto planes = planes_of(groups[gi].count);
+      std::vector<uint8_t> in_plane(packed[gi].size(), 0);
+      bool holds = false;
+      for (const auto& [off, bytes] : planes) {
+        EXPECT(off + bytes <= packed[gi].size());
+        if (off + bytes > packed[gi].size()) continue;
+        // the same bytes the legacy load's planes gave the same group
+        const bool same = std::memcmp(packed[gi].data() + off, legacy[gi].data() + off, bytes) == 0;
+        if (!same) std::fprintf(stderr, "deferred pack: group %zu plane at %zu (%zu bytes) differs\n", gi, off, bytes);
+        EXPECT(same);
+        for (size_t i = off; i < off + bytes; ++i) {
+          in_plane[i] = 1;
+          holds = holds || packed[gi][i] != 0;
+        }
+      }
+      EXPECT(holds);  // a group of zeros on both sides would compare equal and prove nothing
+      bool zeros = true;
+      for (size_t i = 0; i < packed[gi].size(); ++i) zeros = zeros && (in_plane[i] || packed[gi][i] == 0);
+      EXPECT(zeros);  // the packed object is zeroed outside its planes (alignment gaps, logical_bytes slack)
+    }
+    // A comparison that tells groups apart: the next group's payload is not this one's
+    for (size_t gi = 0; gi + 1 < groups.size(); ++gi) {
+      const size_t n = std::min(planes_of(groups[gi].count)[0].second, planes_of(groups[gi + 1].count)[0].second);
+      EXPECT(std::memcmp(packed[gi].data(), packed[gi + 1].data(), n) != 0);
+    }
+    if (layer.separate) {  // gate's and up's planes hold different bytes: a swap would show
+      const PagedGroupOffsets o = layer.group(groups[0].count).offsets;
+      EXPECT(std::memcmp(packed[0].data() + o.gu_data, packed[0].data() + o.up_data,
+                         size_t(groups[0].count) * layer.group(1).up.data) != 0);
+    }
+  }
+
+  // A plan that would leave the deferred layer where it is (no expert_group objects) is refused before it changes
+  // anything: the layer stays deferred, its descriptions kept.
+  {
+    Opened o;
+    if (open(true, o)) {
+      Plan pl;
+      make_plan({}, pl);
+      EXPECT(api->set_resource_plan(o.m, pl.flat.c_plan()) != 0);
+      const char* err = api->last_error ? api->last_error() : "";
+      EXPECT(err && std::string(err).find("deferred") != std::string::npos);
+      const auto& moe = std::get<MoeBlock>(o.m->blocks[size_t(moe_b)]);
+      EXPECT(moe.mapped != nullptr && moe.mapped->deferred != nullptr && !o.m->deferred_expert_weights.empty());
+    }
+  }
+}
+
 void test_real_model_weight_tier_enforcement_and_retier() {
   constexpr int H = 2048, I = 2048, E = 4, V = 16;
   const size_t gu_row = size_t(H) / 64 * 36;
@@ -2385,6 +2652,9 @@ void test_real_model_weight_tier_enforcement_and_retier() {
   d.n_weights = 5;
   d.blocks = blocks;
   d.n_blocks = 3;
+  // NVFP4 gate|up and down, a float32 scale an expert: packed from the file at publish as the legacy load lays them
+  expect_deferred_pack_matches_legacy(d, std::max<uint64_t>(256ull << 10, tok_data.size() * 2),
+                                      std::max<uint64_t>(256ull << 10, router_data.size() * 2 + norm_data.size() * 4));
 
   const flyx_backend_api* api = flyx_backend_get_api();
   // Layout: embed (dense=1), MoE layer 0 (dense=1, 4 resident experts), head (dense=1).
@@ -2641,6 +2911,9 @@ void test_real_model_separate_gate_up_expert_groups() {
   d.n_weights = 6;
   d.blocks = blocks;
   d.n_blocks = 3;
+  // IQ4_XS gate and up apart, Q4_K down: packed from the file at publish as the legacy load lays them
+  expect_deferred_pack_matches_legacy(d, std::max<uint64_t>(256ull << 10, tok_data.size() * 2),
+                                      std::max<uint64_t>(256ull << 10, router_data.size() * 2 + norm_data.size() * 4));
 
   const flyx_backend_api* api = flyx_backend_get_api();
   const flyx_layer_residency init_layout[3] = {{1, 0}, {1, E}, {1, 0}};

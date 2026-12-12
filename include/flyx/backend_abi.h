@@ -1715,6 +1715,10 @@ typedef struct {
   int32_t max_snap_lag;
 } flyx_seq_limits;
 
+/* Only an opt-in deferred open can return this status from opened_expert_split. The split was
+ * accepted, but some target weights are still to be populated by set_resource_plan. */
+#define FLYX_EXPERT_SPLIT_PENDING 2
+
 /* ABI 90 (PR 4): authoritative post-open placement observed from an open model handle (opened_placement). */
 typedef enum {
   FLYX_OBSERVED_ORDER_PASS_BY_PASS = 0,
@@ -2661,7 +2665,8 @@ typedef struct flyx_backend_api {
                               uint64_t free_vram, uint64_t total_vram, flyx_load_estimate* out,
                               flyx_dense_stream_estimate* dense);
   int (*open_layout)(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out);
-  /* Read exact bound target-layer counts, one entry per layer. */
+  /* Read exact bound target-layer counts, one entry per layer. A return of FLYX_EXPERT_SPLIT_PENDING
+   * reports the committed counts before packing. opened_placement still counts only materialized experts. */
   int (*opened_expert_split)(flyx_bmodel* m, int32_t* out, uint32_t count);
   /* ABI 90: optional. Size and bind offload staging against the same
    * free pinned room observed before allocation, in bytes. Zero is a known

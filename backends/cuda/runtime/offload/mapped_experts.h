@@ -109,6 +109,12 @@ struct MappedExpertPair {
   // Whole-expert hybrid mode (expert_hybrid>=1 with moe_situ=exact on NVFP4 q8 / Q8_0): down scales and flag.
   const void* down_cpu_scales = nullptr;
   bool hybrid_down = false;
+  // expert_pack=publish: its experts are not loaded (open registered them; the first phase-2 resource plan packs them
+  // from the file straight into the layer's expert_group objects).  Until then its projections' mats are templates
+  // (shape, dtype and planes, no memory), it has no planes here, and nothing may read its
+  // experts: describe_paged_group takes its geometry from this, copy_group_to_host refuses it.  Null: loaded as ever.
+  std::shared_ptr<const PagedExpertLayer> deferred;
+  int deferred_resident = 0;  // accepted open split, distinct from the materialized device count
 };
 
 class ExpertAddressSpace {
@@ -143,7 +149,8 @@ public:
   // its view; expert_prior: optional model-supplied routing count prior [block.n_experts] (NULL = none).
   void attach(flyx_bmodel* model, MoeBlock& block, int gate, int down, int resident,
               const std::array<const flyx_tensor_view*, 4>& views, int up = -1,
-              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr);
+              const flyx_tensor_view* up_view = nullptr, const uint16_t* expert_prior = nullptr,
+              std::shared_ptr<const PagedExpertLayer> deferred = nullptr);
   void load_profile();
   // begin 1 or 0: a request's start or end (true).  begin 2: the sole open request's prefill quiescence barrier; false
   // where it is not set (another request open, or no residency changes: set_resident refuses either way).

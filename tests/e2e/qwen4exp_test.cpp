@@ -1102,6 +1102,38 @@ void test_vision(const std::string& dir, const std::string& backend, bool fused)
   }
 }
 
+// The same prompt on both sides of the load transition. The paged tests separately
+// require direct packing and compare each destination plane, including the short tail.
+void test_expert_publish(const std::string& dir) {
+  std::vector<int32_t> prompt;
+  for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
+  for (const std::string stem : {"qwen4exp_wide", "qwen4exp_nvfp4"}) {
+    std::vector<int32_t> greedy, sampled;
+    for (const bool publish : {false, true}) {
+      Engine e;
+      EngineOptions opt;
+      opt.backend = "cuda";
+      opt.backend_options = std::string("head_cert=0,expert_profile=0,expert_pack=") + (publish ? "publish" : "legacy");
+      opt.max_ctx = 128;
+      opt.prefill_chunk = 32;
+      opt.verbose = 1;
+      load_or_throw(e, dir + "/" + stem + ".gguf", opt, stem + " " + opt.backend_options);
+      require(e.unified_manifest_load() && e.unified_loop_available(), stem + ": automatic tree load");
+      require(e.packed_experts_at_publish() == publish, stem + ": exercised the requested expert loading path");
+      auto g = fresh_generate(e, make_text_req(prompt, 24, false));
+      auto s = fresh_generate(e, make_text_req(prompt, 24, true));
+      require(!g.empty() && !s.empty(), stem + ": both requests generated tokens");
+      if (!publish) {
+        greedy = std::move(g);
+        sampled = std::move(s);
+      } else {
+        check(g == greedy, stem + ": greedy across expert packing at open and publish");
+        check(s == sampled, stem + ": sampled across expert packing at open and publish");
+      }
+    }
+  }
+}
+
 // Gate and up stored apart on mapped expert pages (qwen4exp_wide: two layers of 32 experts, top 4, whose gate, up
 // and down planes each pass the driver's 2 MiB mapping granularity, layer 0's up in Q4_0 beside a Q8_0 gate): at every
 // split, with prompt passes staged or read in place, verification rounds gathered or not, and residency moved at
@@ -3639,6 +3671,16 @@ void test_load_reads(const std::string& dir) {
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
+  if (argc == 4 && std::string(argv[3]) == "expert-publish") {
+    if (backend != "cuda") return 2;
+    try {
+      test_expert_publish(argv[1]);
+      return flyx::test::finish("qwen4exp expert publish");
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "%s\n", ex.what());
+      return 1;
+    }
+  }
   const bool qsa_only = argc == 4 && std::string(argv[3]) == "qsa-layout";
   const bool reads_only = argc == 4 && std::string(argv[3]) == "load-reads";
   const bool ple_only = argc == 4 && std::string(argv[3]) == "ple-long";

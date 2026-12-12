@@ -513,6 +513,7 @@ enum RelLora { kRelLoraQ = 0, kRelLoraGate, kRelLoraRel, kRelLoraK, kRelLoraV, k
 // gpt-oss's with biases and its own activation).
 struct ColdMatrix;
 struct MappedExpertPair;
+struct PagedExpertLayer;
 // One paged expert_group object (Class 4) bound to a MoeBlock: fixed-VA device views (or host_read pointers)
 // for a contiguous slice of physical expert slots [first_expert, first_expert + count).
 struct PagedExpertGroup {
@@ -539,6 +540,8 @@ struct MoeBlock {
   Lin shared_gu, shared_down;
   float* shared_router = nullptr;
   const MappedExpertPair* mapped = nullptr;
+  // Between migration and the first binding, the matrices have metadata but no group addresses.
+  std::shared_ptr<const PagedExpertLayer> described_experts;
   std::shared_ptr<ColdMatrix> cold_gu, cold_up, cold_down;
   uint32_t* route_histogram = nullptr;
   const int* route_slots = nullptr;

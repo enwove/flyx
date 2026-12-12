@@ -588,7 +588,8 @@ class Engine {
   // budget_.layout.
   bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0,
                                  const flyx_seq_layout* layout = nullptr);
-  bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true);
+  bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true,
+                                      bool calibrate_after_pack = false);
   // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
   // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
   // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and
@@ -618,6 +619,7 @@ class Engine {
   // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
   // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
   bool unified_manifest_load() const { return unified_manifest_load_; }
+  bool packed_experts_at_publish() const { return packed_experts_at_publish_; }
   exec::LoopContext make_unified_loop_context();
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
@@ -1403,7 +1405,8 @@ class Engine {
   bool build_and_calibrate_plans(double* t_plans, double* t_rounds, std::string* err);
   // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
   // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, for both load paths.
-  bool time_load_rounds(std::string* err);
+  bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
+  bool time_bound_load_rounds(std::string* err);
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)
@@ -1802,6 +1805,7 @@ class Engine {
   // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an
   // explicit expert placement selects the legacy weight loader. Other routes keep static sizing.
   bool unified_manifest_load_ = false;
+  bool packed_experts_at_publish_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (invalidate_new_planner_wall_quotes).
   LoadKvGeometry load_kv_geometry_;

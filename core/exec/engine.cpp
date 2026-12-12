@@ -1320,7 +1320,75 @@ bool Engine::build_and_calibrate_plans(double* t_plans, double* t_rounds, std::s
 
 // The rounds' costs the speculation chooser starts from, timed on this load's lowered plans (both load paths):
 // never a placeholder, so a chooser never compares widths it has no cost for.
-bool Engine::time_load_rounds(std::string* err) {
+// The timing sequence owns its caches (paged_kv OFF). Bind that layout for every pass, including
+// the timed replay. Only the measured backend call belongs in the prefill time. The normal load
+// solve follows this scratch run and selects the initial layout for user requests.
+bool Engine::time_bound_load_rounds(std::string* err) {
+  std::lock_guard<std::recursive_mutex> lock(resource_plan_mu_);
+  if (!unified_loop_available()) {
+    if (err) *err = "timing packed experts requires the unified execution loop";
+    return false;
+  }
+
+  std::string why;
+  interfaces::SessionBinding scratch;
+  int64_t end = 0;
+  auto prepare = [&](int64_t at, int rows, bool decode, exec::PreparedStep& step) {
+    if (!why.empty()) return false;
+    auto work = make_unified_work_batch(rows, at, decode);
+    work.max_ctx = scratch.context_cap;
+    scratch.pos_begin = at;
+    scratch.kv_fp8 = work.kv_fp8;
+    scratch.kv_draft = work.kv_draft;
+    scratch.speculation = work.speculation;
+    scratch.expert_group_size = work.expert_group_size;
+    exec::UnifiedExecutionLoop loop;
+    loop.bind(make_unified_loop_context(), scratch);
+    step = loop.prepare_step(work);
+    if (!step.ok || step.allocated.phase != (decode ? 1 : 0)) {
+      why = step.error.empty() ? "could not bind a matching calibration plan" : step.error;
+      return false;
+    }
+    note_resource_phase(step.allocated.phase);
+    return true;
+  };
+
+  spec::CalibrationBindings bindings;
+  bindings.prefill = [&](const flyx_seq_layout& layout, int at, int rows) -> flyx_plan* {
+    if (!why.empty()) return nullptr;
+    if (at == 0) {
+      flyx_seq_size size{};
+      if (!query_seq_geometry(api_, bm_, layout, &size, &scratch.kv_geometry, &why)) return nullptr;
+      if (!scratch.kv_geometry || !scratch.kv_geometry->paged_kv_off()) {
+        why = "the timing sequence did not report its private K/V layout";
+        return nullptr;
+      }
+      scratch.context_cap = layout.max_ctx;
+    }
+    exec::PreparedStep step;
+    if (!prepare(at, rows, false, step)) return nullptr;
+    const auto& shape = step.bound_shape;
+    if (shape.rows != rows || (shape.pass_rows > 0 && shape.pass_rows < rows)) {
+      why = "the timing prompt was split after its pass size was fixed";
+      return nullptr;
+    }
+    end = int64_t(at) + rows;
+    return acquire_unified_prefill_plan(shape, &why);
+  };
+  bindings.decode = [&] {
+    exec::PreparedStep step;
+    return prepare(end, 1, true, step);
+  };
+  std::string timing_error;
+  if (!time_load_rounds(&timing_error, &bindings) || !why.empty()) {
+    if (err) *err = why.empty() ? timing_error : "binding calibration after expert packing: " + why;
+    return false;
+  }
+  if (opt_.verbose) log::info("flyx: timed rounds after publishing packed expert objects");
+  return true;
+}
+
+bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings) {
   // Reserve ObjectTable fixed VAs (phase 3: no weight migration, no KV pins) BEFORE calibration prefill/round
   // passes if reserve_load_resource_vas has not already done so for this bmodel.
   if (bm_ != resource_plan_bm_ || active_resource_phase_ < 0) {
@@ -1375,7 +1443,7 @@ bool Engine::time_load_rounds(std::string* err) {
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
                                          plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_, nullptr,
-                                         &calib_times_))
+                                         &calib_times_, bindings))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
@@ -1392,7 +1460,7 @@ bool Engine::time_load_rounds(std::string* err) {
         std::vector<double> ms;
         spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, tokens,
                           {{&plans_.rounds, &labels, label.c_str(), &ms, 2, &timed_again}}, opt_.verbose, SIZE_MAX,
-                          scratch_keep_);
+                          scratch_keep_, nullptr, nullptr, nullptr, nullptr, bindings);
         return ms;
       };
       std::vector<double> at = time_at(context, what);
@@ -1425,7 +1493,7 @@ bool Engine::time_load_rounds(std::string* err) {
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
                                               plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_,
-                                              &calib_times_)) {
+                                              &calib_times_, nullptr, bindings)) {
     return round_refused(rc, err);
   }
   // A round can find the device's context failed with no status saying so here: the timings at a longer context
@@ -2406,6 +2474,11 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const bool bind_manifest_geometry = !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) &&
                                       flyx_backend_has_exact_load(api_) && model_ && model_->model_tree() != nullptr;
   unified_manifest_load_ = bind_manifest_geometry && !legacy_expert_override;
+  packed_experts_at_publish_ = false;
+  if (!unified_manifest_load_ && interfaces::backend_opt_get(clean_backend_opts, "expert_pack") == "publish") {
+    if (err) *err = "expert_pack=publish requires automatic resource planning and a model tree";
+    return false;
+  }
   load_kv_geometry_.clear();
   if (plan::use_new_planner() || unified_manifest_load_) {
     return load_with_new_planner(tiers, mo, later_drafters, clean_backend_opts,
@@ -10094,6 +10167,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   const bool unified_manifest_load =
       !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) && flyx_backend_has_exact_load(api_) &&
       model_ && model_->model_tree() != nullptr;
+  const bool publish_requested = interfaces::backend_opt_get(clean_backend_opts, "expert_pack") == "publish";
+  bool calibrate_after_pack = false;
+  if (publish_requested &&
+      (!unified_manifest_load || !unified_manifest_load_ || !opt_.resource_plan_file.empty() || forced_.active ||
+       !flyx_backend_has_startup_probe(api_) || new_planner_speed_injected_)) {
+    if (err) *err = "expert_pack=publish requires automatic resource planning and a model tree";
+    return false;
+  }
   bool unified_kv_offloads_global = false;
   ColdPathOptionResolution cold_opt_res = resolve_new_planner_cold_path_option(clean_backend_opts);
   if (unified_manifest_load && cold_opt_res.forced_path == interfaces::ColdExpertPath::gpu_and_cpu) {
@@ -11755,7 +11836,12 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const auto expected = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     if (!exact_load || expected.empty()) return true;
     std::vector<int32_t> actual(expected.size());
-    if (api_->opened_expert_split(bm_, actual.data(), uint32_t(actual.size())) != 0 || actual != expected) return false;
+    const int status = api_->opened_expert_split(bm_, actual.data(), uint32_t(actual.size()));
+    const bool pending = publish_requested && status == FLYX_EXPERT_SPLIT_PENDING;
+    if ((status != 0 && !pending) || actual != expected) return false;
+    // Only the backend can say whether any layers qualified. A fully materialized open uses
+    // the ordinary calibration path, even if the caller allowed packing at publish.
+    calibrate_after_pack = pending;
     *expert_cap = *std::max_element(actual.begin(), actual.end());
     return true;
   };
@@ -12354,8 +12440,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       return false;
     }
   }
-  // The speculation chooser starts from the rounds' timed costs on these lowered plans, as the other load path's.
-  {
+  // When the expert objects are filled by the load publish, the first model execution must follow it.
+  // Discard the previous load's timings before the hardware registry asks for its plain-round sample.
+  has_full_width_sample_ = false;
+  packed_experts_at_publish_ = calibrate_after_pack;
+  if (calibrate_after_pack) {
+    round_ms_.clear();
+    round_timed_.clear();
+  } else {
     std::string round_err;
     if (!time_load_rounds(&round_err)) {
       req.teardown_open();
@@ -12363,8 +12455,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (err) *err = round_err;
       return false;
     }
+    has_full_width_sample_ = true;
   }
-  has_full_width_sample_ = true;
   if (drafter_ != "none" && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
   }
@@ -12571,6 +12663,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         if (api_->expert_device_page_bytes(bm_, int32_t(l), count, &device_bytes, nullptr) == 0)
           bytes.emplace_back(count, device_bytes);
       }
+      if (calibrate_after_pack && bytes.empty()) continue;  // no legacy pages to query before packing
       new_planner_.layer_meta[l].expert_pages_movable =
           bytes.size() > 1 && bytes.front().first == 0 && bytes.back().first == layer.experts;
     }
@@ -14090,8 +14183,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }  // else (built_single valid)
     }  // else (measurement + PlanPrices::build)
     if ((bm_ != resource_plan_bm_ || active_resource_phase_ < 0 || active_resource_phase_ == 3) &&
-        !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active))
+        !publish_load_resource_manifest(err, /*publish_initial_decode=*/!hand_plan_.has_value() && !forced_.active,
+                                        calibrate_after_pack))
       return false;
+    if (calibrate_after_pack && !has_full_width_sample_) {
+      if (err) *err = resource_plan_error_.empty() ? "expert objects need a feasible load plan before calibration"
+                                                  : resource_plan_error_;
+      return false;
+    }
     // Defer the decode plan until decode starts when a hand plan or forced prefill shape will run
     // first, avoiding an unnecessary decode->prefill layout switch of resident weights at load.
     if (active_resource_phase_ == 2 && !default_resource_layers_.empty() &&
@@ -14103,7 +14202,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // device-resident loads, where warming it requires no weight transfers.
     const size_t plain = plain_round();
     const int warm_rows = std::min(prefill_chunk_, prompt_limit(opt_.max_ctx));
-    if (opt_.warm_prefill && active_resource_phase_ != 0 && has_device_budget && new_planner_.gpu_layers >= n_layers &&
+    if (!calibrate_after_pack && opt_.warm_prefill && active_resource_phase_ != 0 && has_device_budget && new_planner_.gpu_layers >= n_layers &&
         plan::plan_min_resident_experts(active_prefill) >= max_experts && plain < plans_.rounds.size() &&
         warm_rows > 0) {
       auto prompt = calibration_prompt();
@@ -14451,6 +14550,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
   }
 
+  if (calibrate_after_pack && !has_full_width_sample_) {
+    if (err) *err = "expert objects were not published during load";
+    return false;
+  }
   return true;
 }
 
@@ -14708,7 +14811,8 @@ bool project_hand_plan_walk(const plan::HandPlan& hand, const interfaces::Resour
 
 }  // namespace
 
-bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode) {
+bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initial_decode,
+                                            bool calibrate_after_pack) {
   resource_plan_error_.clear();
   hand_plan_.reset();
   session_pinned_keys_.clear();
@@ -15399,6 +15503,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
                 probe_err.c_str());
     }
+  }
+
+  if (calibrate_after_pack) {
+    if (!time_bound_load_rounds(err)) return false;
+    has_full_width_sample_ = true;
   }
 
   // Solve canonical steady-state decode layout R_home directly from the manifest walk (Lane A2) whenever the backend
