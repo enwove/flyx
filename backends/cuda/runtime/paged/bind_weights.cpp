@@ -1319,6 +1319,7 @@ void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { dele
 namespace {
 
 void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
+  const auto migrate_t0 = std::chrono::steady_clock::now();
   PagedRuntime& rt = *m->paged;
   ObjectTable& tbl = rt.objects();
   auto* ring = m->offload->layers();
@@ -2020,6 +2021,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
   }
 
+  const auto migrated_t = std::chrono::steady_clock::now();
   st.migrated = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 
@@ -2057,12 +2059,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     }
   }
+  const auto ws_lock_t = std::chrono::steady_clock::now();
   if (pageable_total > 0) {
     // Pre-allocate the shared 4 x 16 MiB Write-Combined H2D ring and spawn the unified striped memcpy workers at
     // load so the first post-pass decode populate pays zero cudaHostAlloc or thread-creation latency.
     rt.transfer_engine().ensure_wc_ring();
     rt.transfer_engine().ensure_workers();
   }
+  const auto migrate_t1 = std::chrono::steady_clock::now();
   if (m->verbose) {
     sample_peak_host();
     const ProcessMemorySample pm_after = sample_process_memory();
@@ -2070,13 +2074,17 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                  "flyx-cuda: paged weights migrated: %zu dense/embed/head objects, %zu expert layers, "
                  "host_pinned=%.1f MiB, host_pageable=%.1f MiB, session_resident_no_host=%.1f MiB, "
                  "ws_floor=%.1f MiB (hard=%d, err=%u), ws_locked=%.1f MiB, ws=%.1f MiB, avail_phys=%.1f MiB, "
-                 "legacy_freed=%.1f MiB, peak_host=%.1f MiB, legacy_dev=%.1f MiB\n",
+                 "legacy_freed=%.1f MiB, peak_host=%.1f MiB, legacy_dev=%.1f MiB, migrate_total=%.2f s, migrate_build_copy=%.2f s, ws_lock=%.2f s, xfer_prep=%.2f s\n",
                  st.dense_objs.size(), st.expert_layers.size(), double(pinned_total) / double(1 << 20),
                  double(pageable_total) / double(1 << 20), double(no_host_resident_total) / double(1 << 20),
                  double(ws_floor.applied_min_bytes) / double(1 << 20), int(ws_floor.hard_min), ws_floor.os_error,
                  double(ws_locked_total) / double(1 << 20), double(pm_after.working_set_bytes) / double(1 << 20),
                  double(pm_after.avail_phys_bytes) / double(1 << 20), double(legacy_before) / double(1 << 20),
-                 double(peak_host_bytes) / double(1 << 20), double(m->bytes) / double(1 << 20));
+                 double(peak_host_bytes) / double(1 << 20), double(m->bytes) / double(1 << 20),
+                  std::chrono::duration<double>(migrate_t1 - migrate_t0).count(),
+                  std::chrono::duration<double>(migrated_t - migrate_t0).count(),
+                  std::chrono::duration<double>(ws_lock_t - migrated_t).count(),
+                  std::chrono::duration<double>(migrate_t1 - ws_lock_t).count());
   }
 }
 

@@ -273,6 +273,14 @@ bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string
 // list of drafters sets the first; the rest, in order, go to *later (load() tries them for a longer context or more
 // target layers on the GPU).  True when it set the drafter.
 bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
+// Whether the unified load's real backend open is offered the core's reads of the model file (LoadReads),
+// mirroring the legacy open's gate: an explicit on (load_reads > 0) always offers, off (< 0) never; auto (0)
+// offers only where the system reads a model file unbuffered to profit, no read-ahead is already warming the
+// file, cold experts take no CPU path (cpu_cold), and the bytes the open copies plus the pinned/pageable host
+// bytes it keeps exceed the memory available at the open. The sum saturates: no wrap makes a huge demand small.
+bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
+                                uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
+                                uint64_t available_bytes);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).
@@ -1384,7 +1392,8 @@ class Engine {
   bool load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                              const std::vector<std::string>& later_drafters,
                              const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                             int dw_abi, int session_limit, bool requested_trees, std::string* err);
+                             int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
+                             std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;

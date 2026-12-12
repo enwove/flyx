@@ -560,7 +560,8 @@ uint64_t open_file_bytes(const flyx_model_desc& d, const std::vector<const os::M
   for (int i = 0; i < d.n_weights; ++i) {
     const flyx_tensor_view* v = d.weights[i].t;
     if (!v || !v->data || (on_demand && v->data == on_demand->data) || !mapped(v->data)) continue;
-    if (seen.insert(v->data).second) n += v->nbytes;
+    if (seen.insert(v->data).second)
+      n = v->nbytes > UINT64_MAX - n ? UINT64_MAX : n + v->nbytes;  // saturates: a huge count stays huge
   }
   return n;
 }
@@ -2381,7 +2382,8 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   if (plan::use_new_planner() || use_unified_manifest_load) {
     return load_with_new_planner(tiers, mo, later_drafters, clean_backend_opts,
                                  to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                                 to_abi_draft_weights(cur_dw), session_limit, requested_trees, err);
+                                 to_abi_draft_weights(cur_dw), session_limit, requested_trees, ahead.started(),
+                                 err);
   }
 
   const bool orig_has_vision = model_->vision() != nullptr;
@@ -10055,10 +10057,21 @@ ColdPathOptionResolution resolve_new_planner_cold_path_option(const std::string&
 }
 }  // namespace
 
+bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
+                                uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
+                                uint64_t available_bytes) {
+  if (load_reads > 0) return true;
+  if (load_reads < 0 || !unbuffered || ahead_started || cpu_cold) return false;
+  const uint64_t need =
+      new_planner_sat_add(new_planner_sat_add(copied_bytes, pinned_bytes), pageable_bytes);
+  return need > available_bytes;
+}
+
 bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                                    const std::vector<std::string>& later_drafters,
                                    const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                                   int dw_abi, int session_limit, bool requested_trees, std::string* err) {
+                                   int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
+                                   std::string* err) {
   new_planner_ = {};
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
   const bool unified_manifest_load =
@@ -10205,6 +10218,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       auto oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path, q.order,
                                 &opts_buf, uint64_t{0});
       if (ple && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
+      oo.file_reads = nullptr;  // an estimate copies no bytes: it is never offered the serving open's reads
       LoadSizing sizing;
       const uint64_t free_vram = inputs.device_free.value_or(0);
       const uint64_t total_vram = inputs.device_total.value_or(0);
@@ -11457,6 +11471,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 
     const auto available = query_live_available();
     flyx_open_options probe_options = serving;
+    probe_options.file_reads = nullptr;  // a measurement open: it neither takes nor is credited the serving reads
     probe_options.gpu_layers_plus_one = flyx_encode_cap(0);
     std::string probe_opts = serving.options ? serving.options : "";
     // This private open measures the device embedding alternative even if the
@@ -11597,6 +11612,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
   };
   req.open_once = [&](const plan::MemoryNeeded::CandidateQuote& winner, std::optional<uint64_t> pinned_room) -> int {
+    // This attempt's real open below is the last backend open load_reads() reports; until it runs (the staging
+    // guard may refuse before it), this attempt offered no reads. The measurement probe and the estimates in
+    // between are never credited either: their options carry no reads.
+    load_reads_ = LoadReads::Record{};
     flyx_open_options open_oo =
         build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
                         &active_open_opts);
@@ -11605,7 +11624,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     invalidate_new_planner_wall_quotes();
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);
     const auto movable = movable_placement(open_oo, counts, winner.layer_residency);
-    const flyx_open_layout_options exact = movable.empty()
+    flyx_open_layout_options exact = movable.empty()
         ? flyx_open_layout_options{open_oo, counts.data(), uint32_t(counts.size())}
         : flyx_open_layout_options{open_oo, nullptr, 0, movable.data(), uint32_t(movable.size())};
     const bool uses_pinned_bound_staging =
@@ -11637,6 +11656,33 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         }
       }
     }
+    // The legacy open's reads, for this real open only (the estimate above took exact with none): a file the
+    // read-ahead did not start on, whose copied bytes plus the pinned/pageable host bytes this quote keeps do
+    // not fit in the memory available now, is read past the file cache where the system says that pays; never
+    // where cold experts take a CPU path, whose archive is packed from the mapping behind unbuffered reads.
+    // The bytes counted are the views the description binds in the mappings, less a PLE table read on demand
+    // (disk/hybrid) and less any companion this open does not bind. FLYX_LOAD_READS=off never, =on on every
+    // load with every range from the disk, none tested for the file cache. A fresh object per attempt, alive
+    // until the open returns (ABI 84) and no longer.
+    std::unique_ptr<LoadReads> file_reads;
+    {
+      const bool cpu_cold = winner.cold_path == interfaces::ColdExpertPath::cpu ||
+                            winner.cold_path == interfaces::ColdExpertPath::gpu_and_cpu;
+      const bool unbuffered = os::load_reads_unbuffered();
+      uint64_t copied = 0;
+      if (opt_.load_reads == 0 && unbuffered && !ahead_started && !cpu_cold) {
+        const bool table_on_demand = ple && (open_oo.ple_placement == FLYX_PLE_DISK ||
+                                             open_oo.ple_placement == FLYX_PLE_HYBRID);
+        copied = open_file_bytes(model_->desc(), file_.mapped_files(), table_on_demand ? ple : nullptr);
+      }
+      if (unified_load_reads_offered(opt_.load_reads, unbuffered, ahead_started, cpu_cold, copied,
+                                     winner.pinned_ram_bytes, winner.pageable_ram_bytes,
+                                     os::host_memory().available))
+        file_reads = std::make_unique<LoadReads>(
+            file_.mapped_files(), opt_.load_reads > 0 ? LoadReads::Probe::none : LoadReads::Probe::timed);
+    }
+    open_oo.file_reads = file_reads ? file_reads->abi() : nullptr;
+    exact.open.file_reads = open_oo.file_reads;  // exact value-copies open_oo: refresh its pointer for the open
     const int rc = pinned_load && pinned_room
                        ? api_->open_layout_with_pinned_room(&model_->desc(), &exact, *pinned_room, &bm_)
                        : exact_load ? api_->open_layout(&model_->desc(), &exact, &bm_)
@@ -11644,6 +11690,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     if (rc != 0) {
       bm_ = nullptr;
       last_open_error = api_->last_error() ? api_->last_error() : "backend open failed";
+    }
+    load_reads_ = LoadReads::Record{};
+    if (file_reads) {
+      load_reads_ = file_reads->record();
+      const LoadReads::Report& r = load_reads_.report;
+      if (opt_.verbose && (r.reads || r.resident || r.failed))
+        log::info("flyx: load reads: %s", file_reads->what().c_str());
+      file_reads.reset();  // its buffers die with the open, before any retry or teardown can see them
     }
     return rc;
   };

@@ -1610,13 +1610,33 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     make_head_fp8(m.get());
     make_head_w12(m.get());
     CK(cudaDeviceSynchronize());
+    const double head_done = load_clock();
+    double seq_size_s = 0.0, cache_pages_s = 0.0;
+    uint64_t quote_pinned_bytes = 0, cache_pinned_delta = 0;
     if (m->offload && m->offload->maps_experts() && !m->opt.layer_residency.empty()) {
       const flyx_seq_layout session{m->max_ctx, INT32_MAX, FLYX_KV_READ_ALL};
       flyx_seq_size quote{};
+      const double seq_t0 = load_clock();
       if (const int rc = seq_size(m.get(), &session, &quote); rc != 0) return rc;
+      seq_size_s = load_clock() - seq_t0;
+      quote_pinned_bytes = quote.pinned;
+      const size_t pinned_before = m->pinned_bytes.load(std::memory_order_relaxed);
+      const double cache_t0 = load_clock();
       m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), free_pinned_ram_bytes);
+      cache_pages_s = load_clock() - cache_t0;
+      const size_t pinned_after = m->pinned_bytes.load(std::memory_order_relaxed);
+      cache_pinned_delta = pinned_after > pinned_before ? pinned_after - pinned_before : 0;
     }
     t[5] = load_clock();
+    // The head-copies segment (t[5]-t[4]) split into its three sequential parts, for the load report below to
+    // stay comparable: make_head_*+sync, the seq_size quote, and cache_movable_pages with the pinned bytes it
+    // actually added (quote.pinned is the headroom it was offered, not what it took).
+    if (m->verbose)
+      std::fprintf(stderr,
+                   "flyx-cuda: head section %.2f s: make_head+sync %.2f s; seq_size %.2f s; "
+                   "cache_movable_pages %.2f s (quote pinned %.1f MiB, cached %.1f MiB)\n",
+                   t[5] - t[4], head_done - t[4], seq_size_s, cache_pages_s,
+                   double(quote_pinned_bytes) / double(1 << 20), double(cache_pinned_delta) / double(1 << 20));
   } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
     // Past the free memory, what this process holds (the weights so far and its CUDA runtime) where the system says,
