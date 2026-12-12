@@ -163,6 +163,20 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
   const double t_start = os::now_ms();
   out->vmm = req.vmm_cost;
 
+  // ABI 112: what each physical layer's cold experts can execute, read before any probe (so before the first solve)
+  // from the weights the load's phase-2 publish bound.  No hook, nothing bound yet, or an error: none, so no layer's
+  // cold experts go to the CPU on a guess.
+  if (req.api && req.api->cold_layer_caps && req.bmodel) {
+    uint32_t n = 0;
+    if (req.api->cold_layer_caps(req.bmodel, nullptr, 0, &n) == 0 && n > 0) {
+      std::vector<uint32_t> caps(n, 0u);
+      uint32_t again = 0;
+      if (req.api->cold_layer_caps(req.bmodel, caps.data(), n, &again) == 0 && again == n) {
+        out->cold_layer_caps = std::move(caps);
+      }
+    }
+  }
+
   const bool is_cpu = !req.api || (req.api->name && std::string(req.api->name) == "cpu_ref");
   out->is_cpu_backend = is_cpu;
 

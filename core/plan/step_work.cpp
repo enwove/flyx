@@ -241,18 +241,61 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
   }
   out.act_bytes = row_bytes > 0 ? double(row_bytes) : (4.0 * double(r) * double(std::max(hidden_, 1)) * 2.0);
 
+  // Per-use split of the counted reads (use_read_bytes): an entry only where a use itself states what this estimate
+  // counted for it - never for a geometry-only total (no use counted it), a pure-write use, or an activation.
+  // Filled only on a step priced as prefill, which is also the totals' own test (step_prices_as_prefill: a stated
+  // prefill tail of a few rows included, not rows alone): a decode-priced step's callers price the totals, so the
+  // split would allocate on that path for nothing.
+  const bool prices_as_prefill = step_prices_as_prefill(st, r);
+  auto kind_at = [&](size_t i, interfaces::ObjectKind* k) {
+    const auto& u = st.uses[i];
+    if (u.object < 0 || size_t(u.object) >= manifest.objects.size()) return false;
+    *k = manifest.objects[size_t(u.object)].kind;
+    return true;
+  };
+  auto reads = [](const interfaces::StepUse& u) {
+    return (uint8_t(u.access) & uint8_t(interfaces::Access::read)) != 0;
+  };
+  auto is_dense_kind = [](interfaces::ObjectKind k) {
+    return k == interfaces::ObjectKind::dense_weights || k == interfaces::ObjectKind::embed_weights ||
+           k == interfaces::ObjectKind::head_weights || k == interfaces::ObjectKind::drafter_weights;
+  };
+
   if (st.kind == interfaces::StepKind::embed) {
     out.weight_read_bytes = double(r) * double(std::max(hidden_, 1)) * 2.0;  // row gather only
     out.compute_flops = double(r) * double(std::max(hidden_, 1));
     out.launch_count = 1;
+    if (prices_as_prefill) {
+      // The gather reads the prompt's rows of the step's one table; no table, or several: no split.
+      int tables = 0;
+      size_t table = 0;
+      for (size_t i = 0; i < st.uses.size(); ++i) {
+        interfaces::ObjectKind k;
+        if (kind_at(i, &k) && k == interfaces::ObjectKind::embed_weights) {
+          ++tables;
+          table = i;
+        }
+      }
+      if (tables == 1 && reads(st.uses[table])) {
+        out.use_read_bytes.assign(st.uses.size(), 0.0);
+        out.use_read_bytes[table] = out.weight_read_bytes;
+      }
+    }
     return out;
   }
   if (st.kind == interfaces::StepKind::head) {
-    const double head_rows = (r > FLYX_MAX_ROWS) ? 1.0 : double(r);
+    const double head_rows = prices_as_prefill ? 1.0 : double(r);  // prefill: the last row's logits
     const double wb = step_dense_obj_bytes > 0 ? double(step_dense_obj_bytes) : head_bytes_;
     out.weight_read_bytes = wb;
     out.compute_flops = 2.0 * head_rows * double(std::max(head_hidden_, 1)) * double(std::max(head_vocab_out_, 1));
     out.launch_count = 2;
+    if (prices_as_prefill && step_dense_obj_bytes > 0) {
+      out.use_read_bytes.assign(st.uses.size(), 0.0);
+      for (size_t i = 0; i < st.uses.size(); ++i) {
+        interfaces::ObjectKind k;
+        if (kind_at(i, &k) && is_dense_kind(k) && reads(st.uses[i])) out.use_read_bytes[i] = double(st.uses[i].bytes);
+      }
+    }
     return out;
   }
 
@@ -268,7 +311,8 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
     return estimate_manifest_step_work(manifest, step_index, ctx_pos, nullptr);
   }
 
-  const bool is_decode = (r <= FLYX_MAX_ROWS);
+  // `ctx_pos` is the caller's: a stated prefill step's absolute start from the speed paths, the live context on decode.
+  const bool is_decode = !prices_as_prefill;
   const double raw_ctx =
       is_decode ? double(std::max<int64_t>(ctx_pos, 1)) : (double(std::max<int64_t>(ctx_pos, 0)) + 0.5 * double(r));
   const double ctx_eff =
@@ -279,23 +323,30 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
   double gemm_flops = double(r) * (g->dense_flops_per_row + g->moe_router_and_shared_flops_per_row);
   double attn_flops = 0.0;
   double kv_read = 0.0;
+  double kv_exact_read = 0.0;  // of kv_read, the exact K/V's (the rest: the 2-bit draft's, where it was counted)
+  bool draft_counted = false;
   if (g->has_attn) {
     attn_flops = 4.0 * double(r) * double(g->n_heads) * double(g->head_dim) * ctx_eff;
     const double full_kv = g->kv_bytes_per_token * ctx_eff;
     if (has_kv_draft && kv_exact_in_place > 0) {
       // Strata indexed attention reads 2-bit draft + sparse refine slice (capped by full exact KV).
-      kv_read = std::min(full_kv, double(kv_exact_in_place)) + double(kv_draft_bytes);
+      kv_exact_read = std::min(full_kv, double(kv_exact_in_place));
+      kv_read = kv_exact_read + double(kv_draft_bytes);
+      draft_counted = true;
     } else {
       kv_read = full_kv;
+      kv_exact_read = full_kv;
     }
   } else if (kv_exact_in_place > 0) {
     kv_read = double(kv_exact_in_place);
+    kv_exact_read = kv_read;
   }
 
   double moe_wb = 0.0;
+  double touch_share = 0.0;
   if (g->has_moe) {
     const double total_moe_wb = step_expert_obj_bytes > 0 ? double(step_expert_obj_bytes) : g->moe_total_weight_bytes;
-    const double touch_share = interfaces::op_sizing::expected_expert_touch_share(r, g->moe_top_k, g->moe_n_experts);
+    touch_share = interfaces::op_sizing::expected_expert_touch_share(r, g->moe_top_k, g->moe_n_experts);
     moe_wb = total_moe_wb * touch_share;
     gemm_flops += double(r) * double(g->moe_top_k) * g->moe_flops_per_route;
     out.moe_flops_per_route = g->moe_flops_per_route;
@@ -310,6 +361,37 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
   out.attn_flops = attn_flops;
   out.compute_flops = gemm_flops + attn_flops;
   out.launch_count = std::max(g->dense_launches, 1);
+  if (prices_as_prefill) {
+    // Dense uses their bytes and routed groups their touched share, where the uses gave the count. Exact K/V: a
+    // single use takes the counted exact read; several take their own stated read amounts only where those sum to
+    // the counted total - otherwise the split would be a guess and the bytes stay in device memory. The draft
+    // takes its bytes only where the strata read above counted them.
+    size_t kv_exact_uses = 0;
+    for (size_t i = 0; i < st.uses.size(); ++i) {
+      interfaces::ObjectKind k;
+      if (kind_at(i, &k) && k == interfaces::ObjectKind::kv_exact) ++kv_exact_uses;
+    }
+    const bool kv_sum_matches = kv_exact_in_place > 0 && kv_exact_read == double(kv_exact_in_place);
+    out.use_read_bytes.assign(st.uses.size(), 0.0);
+    for (size_t i = 0; i < st.uses.size(); ++i) {
+      interfaces::ObjectKind k;
+      if (!kind_at(i, &k) || !reads(st.uses[i])) continue;
+      const auto& u = st.uses[i];
+      if (is_dense_kind(k) && step_dense_obj_bytes > 0) {
+        out.use_read_bytes[i] = double(u.bytes);
+      } else if (k == interfaces::ObjectKind::expert_group && g->has_moe && step_expert_obj_bytes > 0) {
+        out.use_read_bytes[i] = double(u.bytes) * touch_share;
+      } else if (k == interfaces::ObjectKind::kv_exact) {
+        if (kv_exact_uses == 1) {
+          out.use_read_bytes[i] = kv_exact_read;
+        } else if (kv_sum_matches) {
+          out.use_read_bytes[i] = double(u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
+        }
+      } else if (k == interfaces::ObjectKind::kv_draft && draft_counted) {
+        out.use_read_bytes[i] = double(u.bytes);
+      }
+    }
+  }
   return out;
 }
 
@@ -331,23 +413,51 @@ void ExactStepWorkModel::model_summary(double* out_active_decode_bytes, double* 
   if (out_total_weight_bytes) *out_total_weight_bytes = total_unique_weight_bytes_;
 }
 
-double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const {
-  if (rows <= 0) return 0.0;
-  const double r = double(rows);
-  const double avg_ctx = double(std::max<int64_t>(pos_begin, 0)) + 0.5 * r;
-  double flops_per_row = 0.0;
-  for (const auto& g : visits_) {
-    flops_per_row += g.dense_flops_per_row + g.moe_router_and_shared_flops_per_row;
-    if (g.has_attn) {
-      const double eff_ctx = g.sliding_window > 0 ? std::min(avg_ctx, double(g.sliding_window)) : avg_ctx;
-      flops_per_row += 4.0 * double(g.n_heads) * double(g.head_dim) * eff_ctx;
+PrefillPassWork ExactStepWorkModel::prefill_pass_work(int rows, int64_t pos_begin, int slice_rows) const {
+  PrefillPassWork out;
+  if (rows <= 0) return out;
+  const int slice = (slice_rows > 0 && slice_rows < rows) ? slice_rows : rows;
+  // Each slice at its own absolute start, with estimate_step's prefill formulas (a step's context: its start + half its
+  // rows, window-capped), so the sum is what pricing summed over the pass's layer steps.
+  for (int done = 0; done < rows; done += slice) {
+    const int r = std::min(slice, rows - done);
+    const double rr = double(r);
+    const double raw_ctx = double(std::max<int64_t>(pos_begin, 0) + done) + 0.5 * rr;
+    double gemm = 0.0;
+    for (const auto& g : visits_) {
+      gemm += rr * (g.dense_flops_per_row + g.moe_router_and_shared_flops_per_row);
+      if (g.has_moe) gemm += rr * double(g.moe_top_k) * g.moe_flops_per_route;
+      if (g.has_attn) {
+        const double ctx_eff =
+            g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : std::max(1.0, raw_ctx);
+        out.attn_flops += 4.0 * rr * double(g.n_heads) * double(g.head_dim) * ctx_eff;
+      }
     }
-    if (g.has_moe) {
-      flops_per_row += double(g.moe_top_k) * g.moe_flops_per_route;
+    out.gemm_flops += gemm;
+    if (r != slice) {
+      out.tail_rows = r;
+      out.tail_gemm_flops = gemm;
     }
   }
-  const double head_flops = 2.0 * double(head_hidden_) * double(head_vocab_out_);
-  return flops_per_row * r + head_flops;
+  out.head_flops = 2.0 * double(head_hidden_) * double(head_vocab_out_);
+  out.held_bytes = head_bytes_ + double(rows) * double(std::max(hidden_, 1)) * 2.0;  // + estimate_step's embed gather
+  return out;
+}
+
+double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const {
+  const PrefillPassWork w = prefill_pass_work(rows, pos_begin, rows);
+  return w.gemm_flops + w.attn_flops + w.head_flops;
+}
+
+double ExactStepWorkModel::decode_kv_read_bytes(int64_t ctx_pos) const {
+  // estimate_step's decode K/V read: every attention visit reads its K/V up to the live context, window-capped.
+  const double raw_ctx = double(std::max<int64_t>(ctx_pos, 1));
+  double bytes = 0.0;
+  for (const auto& g : visits_) {
+    if (!g.has_attn) continue;
+    bytes += g.kv_bytes_per_token * (g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : raw_ctx);
+  }
+  return bytes;
 }
 
 double ExactStepWorkModel::active_decode_weight_bytes(int rows) const {

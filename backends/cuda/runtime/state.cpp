@@ -11,6 +11,7 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
+#include "backends/cuda/runtime/paged/kv_slot_policy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
@@ -1257,6 +1258,49 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
   return peak;
 }
 
+int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
+                              uint64_t* out_bytes) try {
+  if (!m || !out_bytes) return fail("prefill_workspace_minimum: null argument");
+  if (rows <= 0) return fail("prefill_workspace_minimum: rows must be positive");
+  if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
+  if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
+    return fail("prefill_workspace_minimum: unknown step kind");
+  // Only the forced split attention outgrows the models' flash sizing (its partials span every row, where
+  // flash caps them at a round's rows plus its split-KV bound; prefill_part_floats). Under it, only a layer
+  // step runs such an op: embed, head and drafter steps carve the same under either attention and name no
+  // floor. The floor is the widest carve at these rows over every op kind (prefill_max_workspace_bytes): a
+  // manifest step does not say which of its ops is the attention's, so the maximum is the one floor that
+  // covers the step holding it, at the price of also raising a layer step whose widest op is another's.
+  // The exception: a generic op in the embedding's or the head's step (regions/step_spans.h), which grows with
+  // the split like a layer's. The embedding's step runs the HC EXPAND, the head's output_hc's COLLAPSE (a
+  // drafter's COLLAPSE runs in its draft, not in a step): each names the generic carve classify_node_workspace
+  // gives it, and a model without them (no hyper-connections) names none there, as before.
+  uint64_t floor_bytes = 0;
+  if (m->opt.kernels.attention == kAttnSplit) {
+    if (step_kind == -1 || step_kind == FLYX_RES_STEP_LAYER) {
+      floor_bytes = prefill_max_workspace_bytes(m, rows, enclosing_rows);
+    } else if (step_kind == FLYX_RES_STEP_EMBED || step_kind == FLYX_RES_STEP_HEAD) {
+      const int phase = step_kind == FLYX_RES_STEP_EMBED ? FLYX_HC_EXPAND : FLYX_HC_COLLAPSE;
+      std::vector<char> drafter(m->blocks.size(), 0);
+      for (const Block& blk : m->blocks)
+        if (const auto* t = std::get_if<MtpBlock>(&blk); t && t->has_hc && t->hc_head >= 0 &&
+                                                          size_t(t->hc_head) < drafter.size())
+          drafter[size_t(t->hc_head)] = 1;
+      bool generic = false;
+      for (size_t i = 0; i < m->blocks.size() && !generic; ++i)
+        if (const auto* h = std::get_if<HcBlock>(&m->blocks[i]); h && h->phase == phase && !drafter[i])
+          generic = true;
+      if (generic)
+        floor_bytes = carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
+                                              m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr);
+    }
+  }
+  *out_bytes = floor_bytes;
+  return 0;
+} catch (const std::exception& e) {
+  return fail_exception(e, "prefill_workspace_minimum: ");
+}
+
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st) {
   if (sc.q8_count) CK(cudaMemsetAsync(sc.q8_count, 0, kQ8Tiles * sizeof(int), st));
   if (sc.round_count && sc.round_count_cap > 0)
@@ -2074,6 +2118,8 @@ int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
 bool take_method(const flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq* s) {
   if (!layout || !m) return false;
   if (layout->n_device_positions < 0 || layout->n_copy_host < 0) return false;
+  if (!paged::paged_kv_mode_known(layout->paged_kv)) return false;  // ABI 113: no such FLYX_PAGED_KV_*
+  s->paged_kv_mode = layout->paged_kv;
   const int t_kv = target_kv_count(m);
   s->device_positions_per_cache.clear();
   if (layout->n_device_positions > 0) {
@@ -2465,19 +2511,26 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
   // Dry-run first to measure the exact arena sizes so the real build performs one device and one host allocation
   // instead of hundreds of per-layer cudaMalloc/cudaHostAlloc calls.
-  // Decide once whether this sequence may bind ObjectTable's single-sequence paged KV/ShortConv slots
-  // so dry-run sizing and real allocation choose the identical layout.
-  bool allow_paged_kv = false;
-  {
-    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-    allow_paged_kv = !capture_only && (m->paged_kv_owner == nullptr);
-  }
   flyx_seq probe;
   if (!take_method(m, layout, &probe)) return fail("seq_new: a K/V layout this backend does not read");
   probe.dry = true;
-  probe.allow_paged_kv = allow_paged_kv;
   probe.pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, &probe);
+  // ObjectTable's single-sequence paged K/V and ShortConv slots (paged/slot_owner.h): claimed before the build, so the
+  // dry run and the allocation read one answer and no concurrent build binds the same slots, then settled where the
+  // sequence is registered below (it owns them when it bound any) or given back by the claim's end (a failure, a throw,
+  // a refusal); no other thread sees the sequence before then.  Declared before it: a failed one is destroyed first.  A
+  // capture-only sequence never claims (it runs no pass and is deleted without seq_free).  The layout's paged_kv (ABI
+  // 113): OFF never claims; OWNER must hold the claim, else FLYX_ERR_BUSY before anything is built (the claim's end gives
+  // nothing back: it holds none), never a build in its own memory in the slots' stead.
+  const paged::SlotRequest want = paged::slot_request(layout->paged_kv, capture_only, m->paged != nullptr);
+  paged::SlotClaim<flyx_seq> slots(m->paged_kv_owner, m->active_seqs_mu, want.wanted);
+  if (want.required && !slots.held()) {
+    fail("seq_new: FLYX_PAGED_KV_OWNER, but the paged K/V slots are held (an owner, or another build in flight)");
+    return FLYX_ERR_BUSY;
+  }
+  const bool allow_paged_kv = slots.held();
+  probe.allow_paged_kv = allow_paged_kv;
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
   s->capture_only = capture_only;
@@ -2513,14 +2566,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   if (!capture_only) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
-    if (allow_paged_kv && m->paged_kv_owner == nullptr) {
-      bool any_paged = false;
-      for (const KvBuf& kb : s->kv)
-        if (kb.paged_k_id >= 0) any_paged = true;
-      for (const ShortConvBuf& sc : s->sconv)
-        if (sc.paged) any_paged = true;
-      if (any_paged) m->paged_kv_owner = s.get();
-    }
+    slots.settle_locked(s.get(), s->binds_paged_slots());
   }
   *out = s.release();
   return 0;
@@ -2598,11 +2644,19 @@ void qsa_row_bytes(flyx_bmodel* m, const flyx_seq& s, uint64_t* round, uint64_t*
 }  // namespace
 
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
-                        size_t* gather_lse) {
+                        size_t* gather_lse, std::vector<int8_t>* homes) {
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
-  s.allow_paged_kv = (m->paged != nullptr && m->paged_kv_owner == nullptr);
+  // What seq_new would claim now (paged/slot_owner.h): LIVE the slots, unless an owner or a build in flight holds them;
+  // OFF never; OWNER as a build that finds them free (ABI 113, paged/kv_slot_policy.h).  The dry build only reads the
+  // slots' objects (under prefill_mu, as a publish writes them), so an owner's are safe to size against.
+  bool claimed_now = false;
+  if (m->paged && layout->paged_kv == FLYX_PAGED_KV_LIVE) {
+    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+    claimed_now = m->paged_kv_owner.claimed();
+  }
+  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, claimed_now, vmm_supported());
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t room = 0;  // for its round graphs: the device memory the driver takes for them
@@ -2639,6 +2693,18 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
   out->copies = s.copies;
+  // ABI 113: the capacity the build gave it, whether it bound the slots' objects, and its target caches' homes.
+  out->kv_cap = s.cap;
+  out->rows_cap = s.rows_cap;
+  out->wide_rows = m->wide_rows;
+  out->paged = s.binds_paged_slots() ? 1 : 0;
+  out->n_kv_home = target_kv_count(m);
+  if (homes) {
+    homes->clear();
+    if (s.kv_home.size() != m->states.kv.size()) return fail("seq_kv_geometry: a cache the build placed nowhere");
+    for (size_t i = 0; i < s.kv_home.size(); ++i)
+      if (!m->states.kv[i].draft) homes->push_back(s.kv_home[i]);
+  }
   qsa_row_bytes(m, s, &out->qsa_round_bytes, &out->qsa_prompt_bytes);
   if (gather_pool) *gather_pool = s.transient_pool_bytes;
   if (gather_lse) *gather_lse = s.strata.lse ? s.strata_lse_bytes : 0;
@@ -2647,6 +2713,18 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
 
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out) {
   return seq_size_with_reuse(m, layout, out, nullptr, nullptr);
+}
+
+int seq_kv_geometry(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes,
+                    int32_t n) try {
+  if (!m || !layout || !out) return fail("seq_kv_geometry: null argument");
+  if (n < 0 || (n > 0 && !homes)) return fail("seq_kv_geometry: homes holds no " + std::to_string(n) + " entries");
+  std::vector<int8_t> placed;
+  if (const int r = seq_size_with_reuse(m, layout, out, nullptr, nullptr, &placed); r != 0) return r;
+  for (size_t i = 0; i < placed.size() && i < size_t(n); ++i) homes[i] = placed[i];
+  return 0;
+} catch (const std::exception& e) {
+  return fail_exception(e, "seq_kv_geometry: ");
 }
 
 int seq_bytes(flyx_bmodel* m, int32_t max_ctx, uint64_t* out) {
@@ -2859,6 +2937,23 @@ SwaRing swa_ring_of(const flyx_bmodel* m, const flyx_seq* s, size_t i) {
 }
 int swa_ring_slots(const flyx_bmodel* m, const flyx_seq* s, size_t i) { return swa_ring_of(m, s, i).slots; }
 
+// The ring a LIVE binding of the state table's cache i takes from the manifest (bind_kv.h paged_kv_slots: the slots the
+// record declares, the layout the walk maps for it), or -1 where swa_ring_slots' own ring stands: an OWNER session (its
+// manifests state its own ring, op_sizing::window_ring_slots of its kv_cap, rows_cap and wide_rows: kv_plane_fit.h), a
+// sequence that binds no slots (OFF, a LIVE build beside an owner, a capture: its ring in its own memory, sized by
+// nothing another session published), the MTP layer's cache, a drafter's.  Only a target sliding-window cache of one
+// layer.  alloc_state's allocation and checkpoint_slot_bytes' copy of it both read it here, so they take one count.
+namespace {
+int64_t live_manifest_ring(const flyx_bmodel* m, const flyx_seq* s, size_t i, int visit) {
+  const KvSpec& k = m->states.kv[i];
+  if (!s->allow_paged_kv || s->paged_kv_mode != FLYX_PAGED_KV_LIVE) return -1;
+  if (k.draft || k.window <= 0 || k.layers != 1 || mtp_part(m, s, i).on) return -1;
+  const int64_t slots = paged::paged_kv_slots(m, visit, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)),
+                                              k.fp8, k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
+  return slots > 0 ? slots : -1;
+}
+}  // namespace
+
 // The bytes of a checkpoint's slot in host memory (ensure_checkpoint_slot lays it out): per gated delta net its
 // state and convolution window, per ring of slots the K and V (and their FP8 scales) of its sink and window
 // (window_ring_keep_rows), per ShortConv its window, and the hidden ring's row, each 256-byte aligned.  The pinned
@@ -2898,17 +2993,12 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
   }
   int target_ord = 0;
   for (size_t i = 0; i < m->states.kv.size(); ++i) {
-    // A bound window cache's ring is the manifest's slot count (alloc_state overrides b.ring to it, and keeps a count
-    // at or past the cap linear), so its checkpoint slot is sized by the same count, not the sequence-width formula.
+    // A LIVE-bound window cache's ring is the manifest's slot count (alloc_state takes it, linear at or past the
+    // cap), so its checkpoint slot is sized by the same count; any other ring is swa_ring_of's (live_manifest_ring).
     SwaRing ring = swa_ring_of(m, s, i);
-    if (!mtp_part(m, s, i).on && !m->states.kv[i].draft && m->states.kv[i].window > 0 &&
-        m->states.kv[i].layers == 1) {
-      const KvSpec& k = m->states.kv[i];
+    {
       const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : target_ord;
-      if (const int64_t slots = paged::paged_kv_slots(
-              m, v_idx, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
-              k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
-          slots > 0)
+      if (const int64_t slots = live_manifest_ring(m, s, i, v_idx); slots > 0)
         ring.slots = slots < s->cap ? int(slots) : 0;
     }
     if (!m->states.kv[i].draft) ++target_ord;
@@ -3264,6 +3354,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   int max_qsa_enc_k_row = 0, max_qsa_enc_v_row = 0;
   const DFlashBlock* dflash = m->dflash_block >= 0 ? &block<DFlashBlock>(m, m->dflash_block) : nullptr;
   const int dflash_kv = dflash ? dflash->kv : -1;
+  s->kv_home.clear();  // one a cache, pushed with it below
   for (const KvSpec& k : m->states.kv) {
     KvBuf b;
     int positions = s->cap;
@@ -3315,16 +3406,15 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
       }
     }
-    if (!mtp.on && !k.draft && k.window > 0 && k.layers == 1) {
-      // Class 2 (paged K/V): a bound window cache's ring is the manifest's slot count (bind_kv.h
+    {
+      // Class 2 (paged K/V), LIVE: a bound window cache's ring is the manifest's slot count (bind_kv.h
       // paged_kv_slots), not swa_ring_slots' sequence-width formula — the width varies with the
       // widest permanent plan lowered before this sequence existed, and the walk maps the manifest's
-      // ring. Slots at or past this sequence's cap stay linear (a slot a position).
+      // ring. Slots at or past this sequence's cap stay linear (a slot a position).  An OWNER session's ring is
+      // swa_ring_slots' (its manifests' own); a sequence that binds no slots keeps its own (live_manifest_ring).
       const int cur_kv = int(s->kv.size());
       const int v_idx = kv_visit[size_t(cur_kv)] >= 0 ? kv_visit[size_t(cur_kv)] : target_ord_of[size_t(cur_kv)];
-      const int64_t slots = paged::paged_kv_slots(
-          m, v_idx, size_t(k.nkv) * size_t(k.hd) * (k.fp8 ? 1 : sizeof(kv16)), k.fp8,
-          k.fp8 ? size_t(k.nkv) * sizeof(float) : 0);
+      const int64_t slots = live_manifest_ring(m, s, size_t(cur_kv), v_idx);
       if (slots > 0) {
         if (slots < s->cap) {
           b.swa_ring = true;
@@ -3398,12 +3488,18 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does
     // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
     const int paged_v = kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
+    // slot_eligible: the one rule whether the cache binds the slots' planes, which seq_kv_geometry reports (kv_home).
+    const bool slot_eligible = s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
+                               !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap)));
+    // OWNER (ABI 113): the planes in the session's own layout, `positions` (s->cap, or swa_ring_slots' ring) the slots
+    // every manifest of its requests declares, whatever the record states now: dry and real builds bind one layout,
+    // and a longer owner after a shorter one binds the VA its key reserved (bind_kv.h own_layout).
+    const bool own_layout = s->paged_kv_mode == FLYX_PAGED_KV_OWNER;
     const paged::PagedKvPlanes planes =
-        (s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
-         !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap))))
+        slot_eligible
             ? paged::paged_kv_planes(m, paged_v, positions,
                                      size_t(k.nkv) * size_t(k.hd) * elem, k.fp8,
-                                     k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring)
+                                     k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout)
             : paged::PagedKvPlanes{};
     if (planes.bound) {
       b.row = size_t(k.nkv) * k.hd * elem;
@@ -3417,9 +3513,16 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.paged_kv_hd = k.hd;
       b.device_positions = positions;
       b.cap = s->cap;
+      if (own_layout && !s->dry) {
+        // A fresh owner at position 0: host ranges a previous owner's write-backs committed are another session's,
+        // laid out for its slots (its scale plane elsewhere), and the first decode publish would replay them into this
+        // layout (bind_paged_kv), past this session's planes where the layouts differ.
+        m->paged->objects().clear_host_valid(planes.k_id);
+        m->paged->objects().clear_host_valid(planes.v_id);
+      }
       if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
-            paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2);
+            paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout);
         if (draft.bound) {
           b.paged_draft_id = draft.id;
           b.paged_draft_vq_off = draft.vq_off;
@@ -3602,6 +3705,10 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
                             k.fp8 ? s->alloc<float>(w) : nullptr, k.fp8 ? s->alloc<float>(w) : nullptr};
       s->P_window = s->alloc<DevParams>(1);
     }
+    // Where it went (ABI 113): the slots' planes, a QSA layer's host store, tiers (a view past the device's part, the
+    // dry build's too), else the arena.
+    s->kv_home.push_back(
+        int8_t(paged::kv_home(s->paged_kv_mode, planes.bound, slot_eligible, qsa, b.vk != nullptr)));
     s->kv.push_back(b);
   }
   if (max_qsa_enc_k_row > 0 || max_qsa_enc_v_row > 0) {
@@ -3890,6 +3997,12 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         b.paged = true;
         b.paged_visit = sconv_visit[i];
         b.paged_obj_id = sc_tid;
+        if (s->paged_kv_mode == FLYX_PAGED_KV_OWNER && !s->dry) {
+          // A fresh owner at position 0, as its K/V planes above: the window's committed host copy is a previous
+          // owner's history.  Zeroed in place rather than dropped (a pass's pull of the window still finds a copy):
+          // a checkpoint of the unmapped window, a pull or a decode publish's replay then reads the zero state.
+          paged::paged_zero_host_valid(m, sc_tid, 0, win_bytes);
+        }
         if (s->dry) s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(win_bytes));
       } else {
         b.win = s->alloc<float>(FLYX_ROUND_SLOTS * b.w_stride);
@@ -4066,7 +4179,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
   // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them; none
   // where no layer gathers (avoiding hundreds of MiB of unused multi-row gather scratch that displaces resident
-  // experts).
+  // experts).  A dry sizing (seq_size) and a live build read the same reserve here, and build_sequence
+  // copies the probe's rows into the live sequence, so the priced scratch is the built scratch.  The paged reserve
+  // itself (max_paged_gather_rows) reads the separate class's measured rates, not the decode flags a first session
+  // has not published yet; the gather_bytes(1) guard stays: it is the size source alloc_rows prices the copies from,
+  // and the paged fits check repeats it per layer at its own pair count.
   if (s->own.gather_rows < 0) {
     int g_rows = 0;
     if (m->offload && m->offload->maps_experts() && m->opt.expert_gather &&
@@ -4396,33 +4513,43 @@ void seq_free(flyx_seq* s) {
       it = uses ? B.hits.erase(it) : std::next(it);
     }
   }
-  bool release_direct_kv = false;
+  // It leaves the live list, and the paged K/V slots it owns go back last (paged/slot_owner.h retire_sequence): only
+  // once its streams are idle and the direct K/V holds mapped for it (bind_kv.h) are given back.  Those holds and
+  // direct_seq are read and changed here under prefill_mu, as a prompt pass's scope, launch and load_plan map and
+  // release them; never under active_seqs_mu, which no wait runs under and which a pass takes inside prefill_mu.
+  // Given back first, a build on another thread could claim the slots, map its first pass onto the holds still in
+  // place, and lose those pages when they were released here; or zero a window a kernel of this sequence still writes.
+  // The holds go so that a calibration or scratch sequence does not pin K/V VRAM across later load probes.  A sequence
+  // that bound no slots waits for nothing here and takes no prefill_mu: nothing of it is mapped there.
   if (s && s->m) {
-    std::lock_guard<std::mutex> slock(s->m->active_seqs_mu);
-    auto& v = s->m->active_seqs;
-    v.erase(std::remove(v.begin(), v.end(), s), v.end());
-    if (s->m->paged_kv_owner == s) const_cast<flyx_bmodel*>(s->m)->paged_kv_owner = nullptr;
-    if (s->m->paged && s->m->paged->direct_seq() == s) {
-      s->m->paged->set_direct_seq(nullptr);
-      release_direct_kv = true;
-    }
-  }
-  if (release_direct_kv) {
-    // Return direct-path KV pages owned by this dying sequence so calibration / scratch
-    // sequences do not pin KV VRAM across subsequent load probes.
-    if (s->st) (void)cudaStreamSynchronize(s->st);
-    s->m->paged->release_direct_kv_holds();
-    s->m->paged->device_pool().trim(0);
+    flyx_bmodel* const bm = s->m;
+    paged::retire_sequence(
+        bm->paged_kv_owner, bm->active_seqs_mu, s,
+        [&] {
+          auto& v = bm->active_seqs;
+          v.erase(std::remove(v.begin(), v.end(), s), v.end());
+        },
+        [&](bool owned) {
+          if (s->capture_only || !bm->paged || !(owned || s->binds_paged_slots())) return;
+          try {
+            for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
+                                    s->qsa_side.st, s->qsa_stage_side.st, s->ple_side.st})
+              if (st) (void)cudaStreamSynchronize(st);
+            std::lock_guard<std::mutex> plock(bm->prefill_mu);
+            if (bm->paged->direct_seq() == s) {
+              bm->paged->release_direct_kv_holds();
+              bm->paged->device_pool().trim(0);
+            }
+          } catch (const std::exception& e) {
+            // Let go, as the rest here (seq_free runs in destructors); holds left in place are the next owner's.
+            (void)cudaGetLastError();
+            if (bm->verbose)
+              std::fprintf(stderr, "flyx-cuda: a session freed without its direct K/V holds given back (%s)\n",
+                           e.what());
+          }
+        });
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
-  if (m && m->paged) {
-    std::lock_guard<std::mutex> plock(m->prefill_mu);
-    if (m->paged->direct_seq() == s) {
-      if (s->st) (void)cudaStreamSynchronize(s->st);
-      m->paged->release_direct_kv_holds();
-      if (m->paged->device_pool().lent_bytes() == 0) m->paged->device_pool().trim(0);
-    }
-  }
   if (m && m->offload) m->offload->on_session_close(m, s);
   delete s;
 }

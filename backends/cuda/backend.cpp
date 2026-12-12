@@ -1805,13 +1805,33 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     make_head_fp8(m.get());
     make_head_w12(m.get());
     CK(cudaDeviceSynchronize());
+    const double head_done = load_clock();
+    double seq_size_s = 0.0, cache_pages_s = 0.0;
+    uint64_t quote_pinned_bytes = 0, cache_pinned_delta = 0;
     if (m->offload && m->offload->maps_experts() && !m->opt.layer_residency.empty()) {
       const flyx_seq_layout session{m->max_ctx, INT32_MAX, FLYX_KV_READ_ALL};
       flyx_seq_size quote{};
+      const double seq_t0 = load_clock();
       if (const int rc = seq_size(m.get(), &session, &quote); rc != 0) return rc;
+      seq_size_s = load_clock() - seq_t0;
+      quote_pinned_bytes = quote.pinned;
+      const size_t pinned_before = m->pinned_bytes.load(std::memory_order_relaxed);
+      const double cache_t0 = load_clock();
       m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), free_pinned_ram_bytes);
+      cache_pages_s = load_clock() - cache_t0;
+      const size_t pinned_after = m->pinned_bytes.load(std::memory_order_relaxed);
+      cache_pinned_delta = pinned_after > pinned_before ? pinned_after - pinned_before : 0;
     }
     t[5] = load_clock();
+    // The head-copies segment (t[5]-t[4]) split into its three sequential parts, for the load report below to
+    // stay comparable: make_head_*+sync, the seq_size quote, and cache_movable_pages with the pinned bytes it
+    // actually added (quote.pinned is the headroom it was offered, not what it took).
+    if (m->verbose)
+      std::fprintf(stderr,
+                   "flyx-cuda: head section %.2f s: make_head+sync %.2f s; seq_size %.2f s; "
+                   "cache_movable_pages %.2f s (quote pinned %.1f MiB, cached %.1f MiB)\n",
+                   t[5] - t[4], head_done - t[4], seq_size_s, cache_pages_s,
+                   double(quote_pinned_bytes) / double(1 << 20), double(cache_pinned_delta) / double(1 << 20));
   } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
     // Past the free memory, what this process holds (the weights so far and its CUDA runtime) where the system says,
@@ -2567,17 +2587,26 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       CK(cudaEventSynchronize(m->prefill_ev));
     }
     const auto pub_t1 = std::chrono::steady_clock::now();
-    bool preserve_resident_kv = false;
-    {
-      std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-      preserve_resident_kv = (m->paged_kv_owner != nullptr && m->paged_kv_owner->position > 0);
-    }
+    const bool preserve_resident_kv =
+        paged::owner_state_to_keep(m->paged_kv_owner, m->active_seqs_mu, [](const flyx_seq& owner) {
+          for (cudaStream_t st : {owner.st, owner.side.st, owner.expert_side.st, owner.gather_side.st})
+            if (st) CK(cudaStreamSynchronize(st));
+        });
     // Before an executable plan (phase 0/1) pins resident weights into ObjectTable, ensure legacy
     // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs so legacy + paged
     // VRAM are never simultaneously live. Phase 3 reserves VAs only before load probes; phase 2 is the post-probe
     // load publish that triggers migration.
     if (plan->phase != 2u && plan->phase != 3u && m->paged->has_plan()) {
       paged::migrate_paged_weights_if_needed(m);
+    }
+    // A plan handing cold experts to the CPU is checked, and the CPU workers started, before load_plan changes
+    // anything bound; refused here, the bound plan stays as it was (no clearing as in the catch below).
+    if (plan->phase != 3u) {
+      try {
+        paged::prepare_cpu_cold_experts(m, plan);
+      } catch (const std::exception& e) {
+        return fail_exception(e, "set_resource_plan: ");
+      }
     }
     const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
@@ -2739,6 +2768,36 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   return -1;
 }
 
+// ABI 113 (appended): the decode expert profile's blend for a target layer, router_hits' addressing.  Host only: the
+// file was read at open (ExpertAddressSpace::load_profile); the layer's key is its mapped pair's, or once its planes
+// are paged the one the migration kept (paged::paged_layer_profile_weights).
+int expert_prior_scores(flyx_bmodel* m, int32_t layer, double* out, int32_t n) {
+  if (!m || !out || layer < 0 || n <= 0) return -1;
+  try {
+    std::shared_lock lock(m->residency_mu);
+    OffloadRuntime* o = m->offload.get();
+    if (!o || !o->maps_experts()) return -1;
+    const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+    if (layer >= int(target_layers.size())) return -1;
+    const MoeBlock* moe = nullptr;
+    int block = -1;
+    for (int bi : target_layers[size_t(layer)]) {
+      if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
+        moe = blk;
+        block = bi;
+        break;
+      }
+    }
+    if (!moe || moe->n_experts != n) return -1;
+    std::pair<int, int> weights;
+    if (moe->mapped) weights = moe->mapped->weights;
+    else if (!paged::paged_layer_profile_weights(m, block, &weights)) return -1;
+    return o->mapped_experts().profile_scores(weights, out, size_t(n)) ? 0 : -1;
+  } catch (...) {
+    return -1;
+  }
+}
+
 int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
   if (!m || !out) return -1;
   *out = {};
@@ -2754,6 +2813,17 @@ int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
   out->stage_ms = st.stage_ms;
   out->compute_ms = st.compute_ms;
   return 0;
+}
+
+// ABI 112: read-only; the residency lock keeps a publish from changing the bound layers mid-read.
+int cold_layer_caps(flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
+  if (!m || !out_n_layers || (capacity > 0 && !out_caps)) return fail("cold_layer_caps: null argument");
+  try {
+    std::shared_lock<std::shared_mutex> residency(m->residency_mu);
+    return paged::read_cold_layer_caps(m, out_caps, capacity, out_n_layers);
+  } catch (const std::exception& e) {
+    return fail_exception(e, "cold_layer_caps: ");
+  }
 }
 
 const flyx_backend_api kApi = {
@@ -2793,6 +2863,10 @@ const flyx_backend_api kApi = {
     legacy_migratable_host_bytes,
     prefill_carried_workspace,
     last_pass_telemetry,
+    cold_layer_caps,
+    seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
+    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, the forced-split carve floor (0 otherwise)
+    expert_prior_scores,        // ABI 113: the decode expert profile's blend for the planner's seed (above)
     batch_rows,
 };
 

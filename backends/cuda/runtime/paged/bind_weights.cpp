@@ -4,10 +4,12 @@
 #include "backends/cuda/backend.h"
 #include "backends/cuda/kernels/expert_groups.h"
 #include "backends/cuda/kernels/inkling2_paged.h"
+#include "backends/cuda/regions/paged_separate_gather.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
@@ -178,6 +180,58 @@ void bind_expert_mat(ExpertMat& mat, uint8_t* base, size_t data_off, size_t scal
   if (mat.s) mat.s = base + scales_off;
   if (mat.blk.scales) mat.blk.scales = reinterpret_cast<const uint16_t*>(base + scales_off);
   if (has_rs && mat.rs) mat.rs = reinterpret_cast<float*>(base + rs_off);
+}
+
+// A group's matrices of `count` experts bound to its object at `base` (its layout describe_paged_group's): gate|up (or
+// a separately stored gate), down, and a separately stored up on planes of its own (else none).  Every binding of a
+// group (publish, a step's rebind, restore) goes through here, so the up moves with its object like gate and down.
+void bind_paged_group_mats(PagedExpertGroup& pg, const ExpertAddressSpace::PagedGroupLayout& lo, uint8_t* base,
+                           int count) {
+  auto bind = [&](ExpertMat& mat, const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off) {
+    mat = tmpl;
+    mat.n_experts = count;
+    if (mat.blk.data) mat.blk.rows = count * mat.N;
+    bind_expert_mat(mat, base, data_off, scales_off, rs_off, lo.has_rs);
+  };
+  bind(pg.gate_up, lo.gu_template, lo.gu_data_off, lo.gu_scales_off, lo.gu_rs_off);
+  bind(pg.down, lo.dn_template, lo.dn_data_off, lo.dn_scales_off, lo.dn_rs_off);
+  if (lo.separate) bind(pg.up, lo.up_template, lo.up_data_off, lo.up_scales_off, lo.up_rs_off);
+  else pg.up = ExpertMat{};
+}
+
+// The layer's whole-layer matrices (every expert, group 0's pointers): the shape and dtype the predicates and the
+// grouped kernels' tables read (ExpertGroupTable resolves each expert's group).  A separately stored up's too, so
+// moe.up never keeps the migrated MappedExpertPair's pages.
+void bind_paged_layer_mats(MoeBlock& moe, int n_experts) {
+  if (moe.paged_groups.empty()) return;
+  const auto& g0 = moe.paged_groups[0];
+  auto whole = [n_experts](ExpertMat& mat, const ExpertMat& group) {
+    mat = group;
+    mat.n_experts = n_experts;
+    if (mat.blk.data) mat.blk.rows = n_experts * mat.N;
+  };
+  whole(moe.gate_up, g0.gate_up);
+  whole(moe.down, g0.down);
+  if (moe.separate_gate_up) whole(moe.up, g0.up);
+}
+
+// A mapped layer stores its gate and up apart (MappedExpertPair::separate).
+bool maps_separate_experts(const flyx_bmodel* m) {
+  if (!m->offload || !m->offload->maps_experts()) return false;
+  for (const auto& blk : m->blocks)
+    if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
+  return false;
+}
+
+// The plan declares expert_group objects of the model's layers.  Separately stored gate/up layers migrate only with
+// them (their groups then carry gate, up and down planes); a plan without them leaves those layers' pages to
+// MappedExpertPair, as every such layer was before groups carried an up of their own.
+bool declares_expert_groups(const ObjectTable& tbl) {
+  for (int tid = 0; tid < int(tbl.size()); ++tid) {
+    const auto& rec = tbl.get(tid);
+    if (rec.active && rec.kind == ObjectClass::expert_group && rec.owner_kind == 1) return true;
+  }
+  return false;
 }
 
 bool is_object_resident(const PagedRuntime& rt, int tid) {
@@ -419,6 +473,34 @@ DrafterImageProbe probe_head_image(flyx_bmodel* m, std::span<const int> blocks) 
 
 }  // namespace
 
+// A layout class's paged gather rates from the load-time probe (ms; measure_paged_gather): per cold expert saved by
+// gathering it rather than reading it in place, and the gather's fixed cost a layer visit, for single-row rounds and
+// rounds of multi_rows rows.  Zero saving: not measured, refused (refusal) or not paying, and never enabled.
+struct PagedGatherRates {
+  double r1_overhead = 0.0, r1_save = 0.0, multi_overhead = 0.0, multi_save = 0.0;
+  int multi_rows = 8;
+  bool probed = false;
+  const char* refusal = nullptr;  // a static string
+};
+
+// The decode expert profile's recording once the planes moved here (profile_request_boundary): ExpertAddressSpace's
+// request boundaries stop at the migration, and its v2 file goes on taking a user request's decode routes from the
+// paged route_histogram's decode half, read in one batch when the first open request begins and when the last ends.
+struct PagedProfileRecorder {
+  std::unordered_map<int, std::pair<int, int>> weights_by_phys;  // migrated layer -> its histogram's key there
+  std::mutex mu;
+  std::vector<const void*> open;  // the sequences whose request is open (began after the migration)
+  // The window's start: each expert layer's decode half and the counter it was read from (a rebound one starts over).
+  std::vector<std::vector<uint32_t>> base;
+  std::vector<const uint32_t*> base_hist;
+  uint32_t* pinned = nullptr;
+  size_t pinned_cap = 0;
+  bool failed = false;  // a read failed: no more recording for this model, its requests untouched
+  ~PagedProfileRecorder() {
+    if (pinned) (void)cudaFreeHost(pinned);
+  }
+};
+
 struct PagedWeightsState {
   bool migrated = false;
   bool from_test = false;
@@ -450,6 +532,8 @@ struct PagedWeightsState {
   double multi_gather_overhead = 0.0;
   double multi_gather_save_per_cold = 0.0;
   int multi_gather_probe_rows = 8;
+  // The separately stored gate/up layers' rates (paged_separate_gather.h); the fields above are gate|up's.
+  PagedGatherRates sep_gather;
   uint8_t* pageable_decode_buf = nullptr;       // lazy VRAM scratch for staging routed pageable experts in decode
   size_t pageable_decode_buf_bytes = 0;
   size_t last_retier_moves = 0;
@@ -472,6 +556,10 @@ struct PagedWeightsState {
   bool owned_hybrid_down = false;
   int owned_hybrid_K = 0;
   int owned_hybrid_N = 0;
+  // prepare_cpu_cold_experts started the workers before load_plan: the next bind registers the host slabs load_plan
+  // left them to read.
+  bool hybrid_planes_pending = false;
+  PagedProfileRecorder profile;
   std::mutex tail_mu;
   std::condition_variable tail_cv;
   std::condition_variable tail_done_cv;
@@ -570,62 +658,115 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   });
 }
 
-void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
-  if (st.hybrid_pool || !m || !m->offload || st.expert_layers.empty()) return;
-  st.owner_model = m;
+// What the CPU can run of expert layer `li`'s cold experts, by shape, dtype and activation alone (no worker, scratch
+// or measurement): the one rule the pool's layer slots, cold_layer_caps (ABI 112) and set_resource_plan's check all
+// read.  gate_up: the CPU computes their gate|up; whole: also the activation and down; why: the first condition that
+// failed.  Where the layer can, adds what its scratch needs to *scratch, *max_K and *max_N (each optional).
+struct ColdCpuLayerFit {
+  bool gate_up = false;
+  bool whole = false;
+  const char* why = "";
+};
+int cold_cpu_mat_dtype(const ExpertMat& mat, int rounds) {
+  if (mat.packed()) return mat.blk.q8 ? mat.blk.dtype : 0;
+  if (mat.q && mat.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
+  return 0;
+}
+ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState& st, size_t li,
+                                   HybridScratchShape* scratch = nullptr, int* max_K = nullptr, int* max_N = nullptr) {
+  ColdCpuLayerFit fit;
+  if (!m || !m->offload) {
+    fit.why = "the model offloads nothing";
+    return fit;
+  }
+  if (li >= st.expert_layers.size() || int(li) >= kHybridSlots / 2) {
+    fit.why = "past the CPU workers' layer slots";
+    return fit;
+  }
+  const auto& el = st.expert_layers[li];
+  if (el.moe_blocks.empty() || el.group_experts <= 0) {
+    fit.why = "no paged expert groups";
+    return fit;
+  }
   const int rounds = nvfp4_rounds_of(m->opt.kernels);
-  auto mat_dtype = [&](const ExpertMat& mat) -> int {
-    if (mat.packed()) return mat.blk.q8 ? mat.blk.dtype : 0;
-    if (mat.q && mat.s) return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
-    return 0;
-  };
+  const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
+  const int gu_dt = cold_cpu_mat_dtype(el.layout.gu_template, rounds);
+  const int align = cold_split_block_align(gu_dt);
+  if (!base_act || moe.act.bias) {
+    fit.why = "its activation is neither SwiGLU nor SiTU without a bias";
+    return fit;
+  }
+  if (moe.separate_gate_up) {
+    fit.why = "its gate and up are stored apart";
+    return fit;
+  }
+  if (!cold_split_dot_type(gu_dt) || align <= 0 || (moe.hidden % align) != 0 || moe.hidden > kColdSplitMaxK) {
+    fit.why = "its gate|up dtype or hidden width has no CPU dot";
+    return fit;
+  }
+  fit.gate_up = true;
+  if (max_K) *max_K = std::max(*max_K, moe.hidden);
+  if (max_N) *max_N = std::max(*max_N, el.layout.gu_template.N);
+  if (scratch) {
+    scratch->max_K = std::max(scratch->max_K, moe.hidden);
+    if (cold_split_f32_input(gu_dt)) {
+      scratch->need_f32 = true;
+    } else {
+      scratch->need_q8 = true;
+      if (gu_dt == FLYX_DT_GGML_Q4_K) scratch->need_f32 = true;
+    }
+    if (gu_dt != FLYX_DT_GGML_Q8_0 && gu_dt != FLYX_DT_GGML_NVFP4) {
+      scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
+    }
+  }
+  const int dn_dt = cold_cpu_mat_dtype(el.layout.dn_template, rounds);
+  const int dn_align = cold_split_block_align(dn_dt);
+  const bool dn_nvfp4 = !el.layout.dn_template.packed() && el.layout.dn_template.q && el.layout.dn_template.s &&
+                        rounds == kNvfp4RoundsQ8;
+  if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
+      (dn_nvfp4 || (el.layout.dn_template.packed() && el.layout.dn_template.blk.q8)) && dn_align > 0 &&
+      (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
+    fit.whole = true;
+    if (max_N) *max_N = std::max(*max_N, el.layout.dn_template.N);
+    if (scratch) {
+      scratch->max_down_I = std::max(scratch->max_down_I, moe.inter);
+      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
+        scratch->worker_K = std::max(scratch->worker_K, moe.inter);
+      }
+    }
+  }
+  return fit;
+}
+
+// The paged CPU cold-expert workers and their scratch, built once for every layer cold_cpu_layer_fit admits.  True
+// once a pool is attached (this call's or an earlier one's).  False, with *why, where no layer is admitted or the
+// workers or their scratch cannot start: then nothing on `st` or the model changes.
+bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string* why = nullptr) {
+  if (st.hybrid_pool) return true;
+  if (!m || !m->offload || st.expert_layers.empty()) {
+    if (why) *why = "no paged expert layer is bound";
+    return false;
+  }
   HybridScratchShape scratch_shape{};
   int max_K = 0, max_N = 0, eligible = 0;
   bool any_down = false;
   std::vector<uint8_t> layer_ok(st.expert_layers.size(), 0);
   std::vector<uint8_t> layer_down(st.expert_layers.size(), 0);
-  for (size_t li = 0; li < st.expert_layers.size() && int(li) < kHybridSlots / 2; ++li) {
-    const auto& el = st.expert_layers[li];
-    if (el.moe_blocks.empty() || el.group_experts <= 0) continue;
-    const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
-    const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-    const int gu_dt = mat_dtype(el.layout.gu_template);
-    const int align = cold_split_block_align(gu_dt);
-    if (!base_act || moe.act.bias || moe.separate_gate_up || !cold_split_dot_type(gu_dt) || align <= 0 ||
-        (moe.hidden % align) != 0 || moe.hidden > kColdSplitMaxK) {
-      continue;
-    }
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, st, li, &scratch_shape, &max_K, &max_N);
+    if (!fit.gate_up) continue;
     layer_ok[li] = 1;
     ++eligible;
-    max_K = std::max(max_K, moe.hidden);
-    max_N = std::max(max_N, el.layout.gu_template.N);
-    scratch_shape.max_K = std::max(scratch_shape.max_K, moe.hidden);
-    if (cold_split_f32_input(gu_dt)) {
-      scratch_shape.need_f32 = true;
-    } else {
-      scratch_shape.need_q8 = true;
-      if (gu_dt == FLYX_DT_GGML_Q4_K) scratch_shape.need_f32 = true;
-    }
-    if (gu_dt != FLYX_DT_GGML_Q8_0 && gu_dt != FLYX_DT_GGML_NVFP4) {
-      scratch_shape.worker_K = std::max(scratch_shape.worker_K, moe.hidden);
-    }
-    const int dn_dt = mat_dtype(el.layout.dn_template);
-    const int dn_align = cold_split_block_align(dn_dt);
-    const bool dn_nvfp4 = !el.layout.dn_template.packed() && el.layout.dn_template.q && el.layout.dn_template.s &&
-                          rounds == kNvfp4RoundsQ8;
-    if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
-        (dn_nvfp4 || (el.layout.dn_template.packed() && el.layout.dn_template.blk.q8)) && dn_align > 0 &&
-        (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
+    if (fit.whole) {
       layer_down[li] = 1;
       any_down = true;
-      scratch_shape.max_down_I = std::max(scratch_shape.max_down_I, moe.inter);
-      max_N = std::max(max_N, el.layout.dn_template.N);
-      if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
-        scratch_shape.worker_K = std::max(scratch_shape.worker_K, moe.inter);
-      }
     }
   }
-  if (eligible == 0) return;
+  if (eligible == 0) {
+    if (why) *why = "no layer's cold experts can run on the CPU";
+    return false;
+  }
 
   const CpuIsa widest = cold_fast_isa();
   const CpuIsa isa = m->opt.expert_simd >= 512 ? widest
@@ -639,12 +780,15 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
     if (m->verbose) {
       std::fprintf(stderr, "flyx-cuda: paged object-level CPU cold experts could not start (%s)\n", e.what());
     }
-    return;
+    if (why) *why = std::string("the CPU workers could not start (") + e.what() + ")";
+    return false;
   }
   if (!st.owned_hybrid_pool->reserve_scratch(scratch_shape)) {
     st.owned_hybrid_pool.reset();
-    return;
+    if (why) *why = "the CPU workers' scratch could not be reserved";
+    return false;
   }
+  st.owner_model = m;
   if (any_down && !st.owned_hybrid_pool->reserve_whole(scratch_shape.max_down_I)) {
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
@@ -684,78 +828,46 @@ void ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st) {
                  "(whole_pair=%d)\n",
                  st.owned_hybrid_pool->threads(), int(isa), eligible, st.expert_layers.size(), int(any_down));
   }
+  return true;
 }
 
-void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
-                          const std::unordered_map<int, uint8_t*>* high_zone_dev_ptrs = nullptr) {
-  st.paged_gather_measured = true;
-  st.r1_gather_overhead = 0.0;
-  st.r1_gather_save_per_cold = 0.0;
-  st.multi_gather_overhead = 0.0;
-  st.multi_gather_save_per_cold = 0.0;
-  if (!m || st.from_test || !m->opt.expert_overlap || !m->opt.expert_gather) return;
+// The layout class of a paged expert layer, as its gather runs (layers.cpp): gate|up stacked (the grouped dp4a
+// branch) or stored apart (paged_separate_gather.h).  Each class is probed, priced and enabled on its own rates.
+bool layer_separate(const flyx_bmodel* m, const ExpertLayer& el) {
+  return !el.moe_blocks.empty() && std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]).separate_gate_up;
+}
 
-  const ExpertLayer* probe_el = nullptr;
-  const MoeBlock* probe_moe = nullptr;
-  std::vector<int> dev_ids;
-  std::vector<int> host_ids;
-  for (const auto& el : st.expert_layers) {
-    if (el.biased || el.group_experts <= 0 || el.moe_blocks.empty() || !el.dev_bases || !el.dev_hosts ||
-        !el.dev_resident || int(el.last_resident.size()) != el.n_experts) {
-      continue;
-    }
-    const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
-    if (moe.separate_gate_up || moe.act.bias || moe.down_b || moe.lora) continue;
-    std::vector<int> d_ids, h_ids;
-    for (const auto& ge : el.groups) {
-      const bool in_hz = high_zone_dev_ptrs && high_zone_dev_ptrs->count(ge.tid) != 0;
-      for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e) {
-        if (high_zone_dev_ptrs ? in_hz : (el.last_resident[size_t(e)] != 0)) d_ids.push_back(e);
-        else if (ge.host_ptr && ge.gpu_accessible) h_ids.push_back(e);
-      }
-    }
-    if (int(d_ids.size()) >= std::max(el.top_k, 1) && h_ids.size() >= 2) {
-      probe_el = &el;
-      probe_moe = &moe;
-      dev_ids = std::move(d_ids);
-      host_ids = std::move(h_ids);
-      break;
-    }
-  }
-  if (!probe_el || !probe_moe) {
-    if (high_zone_dev_ptrs) st.paged_gather_measured = false;  // retry on first phase=1 decode publish
-    return;
-  }
+// A separately stored layer as the probe runs it: the block's own (paged_separate_layer), on the layer's tables.
+PagedSeparateLayer probe_separate_layer(const ExpertLayer& el, const MoeBlock& moe) {
+  PagedSeparateLayer l = paged_separate_layer(moe);
+  l.group_bases = el.dev_bases;
+  l.group_hosts = el.dev_hosts;
+  l.resident = el.dev_resident;
+  l.group_experts = el.group_experts;
+  return l;
+}
 
-  const ExpertLayer& el = *probe_el;
-  const MoeBlock& moe = *probe_moe;
-  bool restore_probe_tables = false;
-  if (high_zone_dev_ptrs) {
-    std::vector<const uint8_t*> tmp_bases(el.groups.size(), nullptr);
-    std::vector<uint8_t> tmp_res(size_t(el.n_experts), 0);
-    for (size_t gi = 0; gi < el.groups.size(); ++gi) {
-      const auto& ge = el.groups[gi];
-      const auto hit = high_zone_dev_ptrs->find(ge.tid);
-      if (hit != high_zone_dev_ptrs->end()) {
-        tmp_bases[gi] = hit->second;
-        for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
-          tmp_res[size_t(e)] = 1;
-      } else {
-        tmp_bases[gi] = ge.host_ptr ? ge.host_ptr : el.last_bases[gi];
-      }
-    }
-    CK(cudaMemcpyAsync(el.dev_bases, tmp_bases.data(), tmp_bases.size() * sizeof(const uint8_t*),
-                       cudaMemcpyHostToDevice, st.copy_stream));
-    CK(cudaMemcpyAsync(el.dev_resident, tmp_res.data(), tmp_res.size() * sizeof(uint8_t), cudaMemcpyHostToDevice,
-                       st.copy_stream));
-    CK(cudaStreamSynchronize(st.copy_stream));
-    restore_probe_tables = true;
-  }
+// The rows of gather scratch a layer of either class would read for `pairs` pairs, and the bytes the sequences
+// reserve for them (state.cpp alloc_rows: mapped_experts().gather_bytes): a layer whose copies do not fit there is
+// refused by the flags as by the round, never enabled to run direct.
+bool separate_gather_fits(const flyx_bmodel* m, const PagedSeparateLayer& l, int pairs) {
+  if (!m->offload || !m->offload->maps_experts()) return false;
+  return paged_separate_gather_bytes(l, pairs) <= m->offload->mapped_experts().gather_bytes(pairs);
+}
+
+void probe_gather_class(flyx_bmodel* m, const ExpertLayer& el, const MoeBlock& moe,
+                        const std::vector<int>& dev_ids, const std::vector<int>& host_ids, bool separate,
+                        PagedGatherRates* out) {
+  *out = {};
+  out->probed = true;
+  const char* cls = separate ? "separate" : "gate|up";
   const int E = el.n_experts, K = std::max(el.top_k, 1), H = moe.hidden, I = moe.inter;
   int R_multi = std::min(8, std::min(FLYX_MAX_ROWS, std::min(E, kGatherPlanPairs) / K));
   if (R_multi < 2) R_multi = 1;
+  const PagedSeparateLayer sep = separate ? probe_separate_layer(el, moe) : PagedSeparateLayer{};
 
   auto gathered_bytes_for = [&](int pairs) -> size_t {
+    if (separate) return paged_separate_gather_bytes(sep, pairs);
     const size_t gu_sz = checkpoint_align(size_mul(el.layout.gu_data_stride, size_t(pairs))) +
                          checkpoint_align(size_mul(el.layout.gu_scales_stride, size_t(pairs))) +
                          (el.layout.has_rs ? checkpoint_align(size_mul(sizeof(float), size_t(pairs))) : 0);
@@ -772,7 +884,13 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
       if (free_vram >= need + (128ull << 20)) break;
       R_multi = (R_multi > 4) ? 4 : 1;
     }
-    if (free_vram < gathered_bytes_for(R_multi * K) + (96ull << 20)) return;
+    if (free_vram < gathered_bytes_for(R_multi * K) + (96ull << 20)) {
+      out->refusal = "free VRAM below the probe's scratch";
+      if (m->verbose)
+        std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (class=%s L%d: %s)\n", cls, el.physical_layer,
+                     out->refusal);
+      return;
+    }
   }
 
   const int max_R = std::max(1, R_multi);
@@ -841,8 +959,12 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
     CK(cudaEventCreate(&ev1));
     Launch L{pst, nullptr, &m->opt.kernels, nullptr, nullptr};
 
-    if (!moe_grouped_dp4a_takes(moe.gate_up, 1, K, H, &sc, L) ||
-        !moe_grouped_dp4a_takes(moe.down, 1, K, I, &sc, L)) {
+    // The shapes the class's rounds gather (the same predicate as the layer's round): a refused shape is not timed
+    // and keeps a zero rate, so no layer of it is ever priced as gathering.
+    if (separate) {
+      if (const char* why = paged_separate_gather_refusal(sep, 1, &sc, L)) throw std::runtime_error(why);
+    } else if (!moe_grouped_dp4a_takes(moe.gate_up, 1, K, H, &sc, L) ||
+               !moe_grouped_dp4a_takes(moe.down, 1, K, I, &sc, L)) {
       throw std::runtime_error("not grouped dp4a");
     }
 
@@ -861,8 +983,8 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
     const bool fused = moe_act_base(moe.act);
 
     auto make_copies = [&](const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off,
-                           size_t data_stride, size_t scales_stride, int M, GroupedGatherPlanes* out) {
-      GroupedGatherPlanes& pl = *out;
+                           size_t data_stride, size_t scales_stride, int M, GroupedGatherPlanes* out_planes) {
+      GroupedGatherPlanes& pl = *out_planes;
       pl = {};
       pl.group_experts = el.group_experts;
       const size_t scale_at = checkpoint_align(size_mul(data_stride, size_t(M)));
@@ -893,18 +1015,47 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
       CK(cudaEventRecord(copied, gs.st));
     };
 
+    // The separate class's rounds, direct and gathered, exactly as the layer runs them (paged_separate_gather.h).
+    auto separate_round = [&](int R, bool use_gather) {
+      PagedSeparateRound r;
+      r.x = x;
+      r.ids = ids;
+      r.weights = weights;
+      r.rows = R;
+      r.gu = sc.down_buf;
+      r.act = act;
+      r.out = y;
+      r.accumulate = false;
+      r.sc = &sc;
+      r.L = L;
+      r.exact_situ = moe_situ_exact(L, R, moe.gate_up);
+      r.gather_ids = gather_ids;
+      r.gather_slot = gather_slot;
+      r.gathered = gathered;
+      r.gathered_bytes = sz_gath;
+      r.side = gs;
+      r.copied = gather_gate;
+      if (use_gather) run_paged_separate_gather(sep, r);
+      else run_paged_separate_direct(sep, r);
+    };
+
     auto time_pair = [&](int R, int n_cold, double* d_med, double* g_med, double* diff_med) {
       const int M = R * K;
       GroupedGatherPlanes gate_planes, down_planes;
-      const ExpertMat gate_copies = make_copies(moe.gate_up, el.layout.gu_data_off, el.layout.gu_scales_off,
-                                                el.layout.gu_rs_off, el.layout.gu_data_stride,
-                                                el.layout.gu_scales_stride, M, &gate_planes);
-      const ExpertMat down_copies = make_copies(moe.down, el.layout.dn_data_off, el.layout.dn_scales_off,
-                                                el.layout.dn_rs_off, el.layout.dn_data_stride,
-                                                el.layout.dn_scales_stride, M, &down_planes);
+      const ExpertMat gate_copies = separate ? ExpertMat{}
+                                             : make_copies(moe.gate_up, el.layout.gu_data_off,
+                                                           el.layout.gu_scales_off, el.layout.gu_rs_off,
+                                                           el.layout.gu_data_stride, el.layout.gu_scales_stride, M,
+                                                           &gate_planes);
+      const ExpertMat down_copies = separate ? ExpertMat{}
+                                             : make_copies(moe.down, el.layout.dn_data_off, el.layout.dn_scales_off,
+                                                           el.layout.dn_rs_off, el.layout.dn_data_stride,
+                                                           el.layout.dn_scales_stride, M, &down_planes);
       auto run_once = [&](bool use_gather) -> double {
         CK(cudaEventRecord(ev0, pst));
-        if (use_gather) {
+        if (separate) {
+          separate_round(R, use_gather);
+        } else if (use_gather) {
           gather_plan(ids, M, el.dev_resident, E, M, gather_ids, gather_slot, pst);
           MoeStaged gu_staged = MoeStaged::none;
           MoeStaged dn_staged = MoeStaged::none;
@@ -999,38 +1150,50 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
     time_pair(1, 0, &d1_0, &g1_0, &diff1_0);
     time_pair(1, n1, &d1_c, &g1_c, &diff1_c);
     const double floor1 = std::max(0.002, 0.015 * d1_0);
-    st.r1_gather_overhead = std::max(floor1, -diff1_0);
+    out->r1_overhead = std::max(floor1, -diff1_0);
     const double slope1 = (diff1_c - diff1_0) / double(n1);
-    st.r1_gather_save_per_cold = (slope1 > floor1) ? slope1 : 0.0;
+    out->r1_save = (slope1 > floor1) ? slope1 : 0.0;
 
     double dM_0 = 0.0, dM_c = 0.0, gM_0 = 0.0, gM_c = 0.0, diffM_0 = 0.0, diffM_c = 0.0;
     int cM = 0;
-    if (R_multi > 1 && moe_grouped_dp4a_takes(moe.gate_up, R_multi, K, H, &sc, L) &&
-        moe_grouped_dp4a_takes(moe.down, R_multi, K, I, &sc, L)) {
+    const char* multi_refusal = nullptr;
+    if (R_multi <= 1) {
+      multi_refusal = "one row fits";
+    } else if (separate) {
+      multi_refusal = paged_separate_gather_refusal(sep, R_multi, &sc, L);
+    } else if (!moe_grouped_dp4a_takes(moe.gate_up, R_multi, K, H, &sc, L) ||
+               !moe_grouped_dp4a_takes(moe.down, R_multi, K, I, &sc, L)) {
+      multi_refusal = "not grouped dp4a";
+    }
+    if (!multi_refusal) {
       cM = std::min<int>(int(host_ids.size()), std::max(2, std::min(K, 8)));
       time_pair(R_multi, 0, &dM_0, &gM_0, &diffM_0);
       time_pair(R_multi, cM, &dM_c, &gM_c, &diffM_c);
       const double floorM = std::max(0.003, 0.015 * dM_0);
-      st.multi_gather_overhead = std::max(floorM, -diffM_0);
+      out->multi_overhead = std::max(floorM, -diffM_0);
       const double slopeM = (diffM_c - diffM_0) / double(cM);
-      st.multi_gather_save_per_cold = (slopeM > floorM) ? slopeM : 0.0;
-      st.multi_gather_probe_rows = R_multi;
+      out->multi_save = (slopeM > floorM) ? slopeM : 0.0;
+      out->multi_rows = R_multi;
     }
 
     if (m->verbose) {
       std::fprintf(stderr,
-                   "flyx-cuda: paged gather probe (L%d, R=1/%d, c=%d/%d): r1 direct=%.1f/%.1f us "
-                   "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold); multi direct=%.1f/%.1f us "
-                   "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold)\n",
-                   el.physical_layer, R_multi, n1, cM, d1_0 * 1e3, d1_c * 1e3, g1_0 * 1e3, g1_c * 1e3,
-                   st.r1_gather_overhead * 1e3, st.r1_gather_save_per_cold * 1e3, dM_0 * 1e3, dM_c * 1e3,
-                   gM_0 * 1e3, gM_c * 1e3, st.multi_gather_overhead * 1e3, st.multi_gather_save_per_cold * 1e3);
+                   "flyx-cuda: paged gather probe (class=%s L%d, R=1/%d, c=%d/%d): r1 direct=%.1f/%.1f us "
+                   "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s); multi direct=%.1f/%.1f us "
+                   "gather=%.1f/%.1f us (ovh=%.1f save=%.1f us/cold -> %s%s)\n",
+                   cls, el.physical_layer, R_multi, n1, cM, d1_0 * 1e3, d1_c * 1e3, g1_0 * 1e3, g1_c * 1e3,
+                   out->r1_overhead * 1e3, out->r1_save * 1e3, out->r1_save > 0.0 ? "saves; priced per layer" : "no saving",
+                   dM_0 * 1e3, dM_c * 1e3, gM_0 * 1e3, gM_c * 1e3, out->multi_overhead * 1e3, out->multi_save * 1e3,
+                   multi_refusal ? "not probed: " : (out->multi_save > 0.0 ? "saves; priced per layer" : "no saving"),
+                   multi_refusal ? multi_refusal : "");
     }
   } catch (const std::exception& e) {
-    st.r1_gather_save_per_cold = 0.0;
-    st.multi_gather_save_per_cold = 0.0;
+    out->r1_save = 0.0;
+    out->multi_save = 0.0;
+    out->refusal = "refused or failed";
     if (m->verbose) {
-      std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (%s)\n", e.what());
+      std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (class=%s L%d: %s)\n", cls, el.physical_layer,
+                   e.what());
     }
   }
   if (ev0) cudaEventDestroy(ev0);
@@ -1039,20 +1202,133 @@ void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
   destroy_side(gs);
   if (pst) cudaStreamDestroy(pst);
   if (slab) cudaFree(slab);
-  if (restore_probe_tables) {
-    (void)cudaMemcpyAsync(el.dev_bases, el.last_bases.data(), el.last_bases.size() * sizeof(const uint8_t*),
-                          cudaMemcpyHostToDevice, st.copy_stream);
-    (void)cudaMemcpyAsync(el.dev_resident, el.last_resident.data(), el.last_resident.size() * sizeof(uint8_t),
-                          cudaMemcpyHostToDevice, st.copy_stream);
-    (void)cudaStreamSynchronize(st.copy_stream);
+  cudaGetLastError();
+}
+
+void measure_paged_gather(flyx_bmodel* m, PagedWeightsState& st,
+                          const std::unordered_map<int, uint8_t*>* high_zone_dev_ptrs = nullptr) {
+  st.paged_gather_measured = true;
+  st.r1_gather_overhead = 0.0;
+  st.r1_gather_save_per_cold = 0.0;
+  st.multi_gather_overhead = 0.0;
+  st.multi_gather_save_per_cold = 0.0;
+  st.sep_gather = {};
+  if (!m || st.from_test || !m->opt.expert_overlap || !m->opt.expert_gather) {
+    if (m && m->verbose && !st.from_test)
+      std::fprintf(stderr, "flyx-cuda: paged gather probe skipped (%s off)\n",
+                   !m->opt.expert_overlap ? "expert_overlap" : "expert_gather");
+    return;
   }
+
+  bool any_class_unprobed = false;
+  for (const bool separate : {false, true}) {
+    const ExpertLayer* probe_el = nullptr;
+    const MoeBlock* probe_moe = nullptr;
+    std::vector<int> dev_ids;
+    std::vector<int> host_ids;
+    int class_layers = 0;
+    const char* why_none = "no layer with resident and GPU-readable host experts";
+    for (const auto& el : st.expert_layers) {
+      if (el.moe_blocks.empty() || layer_separate(m, el) != separate) continue;
+      ++class_layers;
+      if (el.biased || el.group_experts <= 0 || !el.dev_bases || !el.dev_hosts || !el.dev_resident ||
+          int(el.last_resident.size()) != el.n_experts) {
+        continue;
+      }
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+      if (moe.act.bias || moe.down_b || moe.lora) continue;
+      if (separate) {
+        if (const char* why = paged_separate_gather_shape_refusal(probe_separate_layer(el, moe))) {
+          why_none = why;
+          continue;
+        }
+      }
+      std::vector<int> d_ids, h_ids;
+      for (const auto& ge : el.groups) {
+        const bool in_hz = high_zone_dev_ptrs && high_zone_dev_ptrs->count(ge.tid) != 0;
+        for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e) {
+          if (high_zone_dev_ptrs ? in_hz : (el.last_resident[size_t(e)] != 0)) d_ids.push_back(e);
+          else if (ge.host_ptr && ge.gpu_accessible) h_ids.push_back(e);
+        }
+      }
+      if (int(d_ids.size()) >= std::max(el.top_k, 1) && h_ids.size() >= 2) {
+        probe_el = &el;
+        probe_moe = &moe;
+        dev_ids = std::move(d_ids);
+        host_ids = std::move(h_ids);
+        break;
+      }
+    }
+    if (class_layers == 0) continue;
+    if (!probe_el || !probe_moe) {
+      any_class_unprobed = true;
+      if (m->verbose)
+        std::fprintf(stderr, "flyx-cuda: paged gather probe: no probe layer (class=%s, %d layers: %s)%s\n",
+                     separate ? "separate" : "gate|up", class_layers, why_none,
+                     high_zone_dev_ptrs ? "; retried at the first decode publish" : "");
+      continue;
+    }
+
+    const ExpertLayer& el = *probe_el;
+    bool restore_probe_tables = false;
+    if (high_zone_dev_ptrs) {
+      std::vector<const uint8_t*> tmp_bases(el.groups.size(), nullptr);
+      std::vector<uint8_t> tmp_res(size_t(el.n_experts), 0);
+      for (size_t gi = 0; gi < el.groups.size(); ++gi) {
+        const auto& ge = el.groups[gi];
+        const auto hit = high_zone_dev_ptrs->find(ge.tid);
+        if (hit != high_zone_dev_ptrs->end()) {
+          tmp_bases[gi] = hit->second;
+          for (int e = ge.first_expert; e < ge.first_expert + ge.count && e < el.n_experts; ++e)
+            tmp_res[size_t(e)] = 1;
+        } else {
+          tmp_bases[gi] = ge.host_ptr ? ge.host_ptr : el.last_bases[gi];
+        }
+      }
+      CK(cudaMemcpyAsync(el.dev_bases, tmp_bases.data(), tmp_bases.size() * sizeof(const uint8_t*),
+                         cudaMemcpyHostToDevice, st.copy_stream));
+      CK(cudaMemcpyAsync(el.dev_resident, tmp_res.data(), tmp_res.size() * sizeof(uint8_t), cudaMemcpyHostToDevice,
+                         st.copy_stream));
+      CK(cudaStreamSynchronize(st.copy_stream));
+      restore_probe_tables = true;
+    }
+    PagedGatherRates rates;
+    probe_gather_class(m, el, *probe_moe, dev_ids, host_ids, separate, &rates);
+    if (separate) {
+      st.sep_gather = rates;
+    } else {
+      st.r1_gather_overhead = rates.r1_overhead;
+      st.r1_gather_save_per_cold = rates.r1_save;
+      st.multi_gather_overhead = rates.multi_overhead;
+      st.multi_gather_save_per_cold = rates.multi_save;
+      if (rates.multi_save > 0.0 || rates.multi_overhead > 0.0) st.multi_gather_probe_rows = rates.multi_rows;
+    }
+    if (restore_probe_tables) {
+      (void)cudaMemcpyAsync(el.dev_bases, el.last_bases.data(), el.last_bases.size() * sizeof(const uint8_t*),
+                            cudaMemcpyHostToDevice, st.copy_stream);
+      (void)cudaMemcpyAsync(el.dev_resident, el.last_resident.data(), el.last_resident.size() * sizeof(uint8_t),
+                            cudaMemcpyHostToDevice, st.copy_stream);
+      (void)cudaStreamSynchronize(st.copy_stream);
+    }
+  }
+  if (high_zone_dev_ptrs && any_class_unprobed) st.paged_gather_measured = false;  // retry on first decode publish
   cudaGetLastError();
 }
 
 void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_ptr_changed) {
   if (!m || st.expert_layers.empty()) return;
-  const int r_multi = std::max(st.multi_gather_probe_rows, 2);
-  const bool need_hist = !st.from_test && (st.r1_gather_save_per_cold > 0.0 || st.multi_gather_save_per_cold > 0.0);
+  // Each layer priced on its class's probe (gate|up stacked, or stored apart): the rates of the rounds it runs.
+  PagedGatherRates fused_rates;
+  fused_rates.r1_overhead = st.r1_gather_overhead;
+  fused_rates.r1_save = st.r1_gather_save_per_cold;
+  fused_rates.multi_overhead = st.multi_gather_overhead;
+  fused_rates.multi_save = st.multi_gather_save_per_cold;
+  fused_rates.multi_rows = st.multi_gather_probe_rows;
+  fused_rates.probed = st.paged_gather_measured;
+  auto rates_of = [&](bool separate) -> const PagedGatherRates& { return separate ? st.sep_gather : fused_rates; };
+  const bool need_hist =
+      !st.from_test && (fused_rates.r1_save > 0.0 || fused_rates.multi_save > 0.0 || st.sep_gather.r1_save > 0.0 ||
+                        st.sep_gather.multi_save > 0.0);
   // Reuse the pinned histogram buffer freshly fetched by read_paged_router_hits when valid, else batch all
   // per-layer route_histogram D2H copies into ONE non-blocking pinned transfer on hist_stream (avoiding 24x
   // synchronous pageable WDDM D2H stalls after bind_active_class_objects).
@@ -1104,8 +1380,12 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
   std::vector<uint8_t> want_r1_vec(st.expert_layers.size(), 0);
   std::vector<uint8_t> want_multi_vec(st.expert_layers.size(), 0);
   double total_multi_net_ms = 0.0;
-  int max_K = 0, max_E = 0;
+  int max_K = 0, max_E = 0, r_multi_wanted = 2;
   size_t total_visits = 0;
+  // Evidence for verbose: per class [0] gate|up, [1] separate, the layers that could gather, those enabled, and why
+  // the others were not (the last reason seen).
+  int class_layers[2] = {0, 0}, class_r1[2] = {0, 0}, class_multi[2] = {0, 0};
+  const char* class_refusal[2] = {nullptr, nullptr};
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const auto& el = st.expert_layers[li];
     const int E = el.n_experts;
@@ -1114,9 +1394,29 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     max_E = std::max(max_E, E);
     total_visits += el.moe_blocks.size();
     const bool want_all_res = (el.resident_experts >= E);
+    const bool separate = layer_separate(m, el);
+    const PagedGatherRates& rates = rates_of(separate);
+    const int r_multi = std::max(rates.multi_rows, 2);
+    if (!el.moe_blocks.empty()) ++class_layers[separate];
+    // A separately stored layer gathers through paged_separate_gather.h: the layer's own shape, and copies of all
+    // three projections within the scratch the sequences reserve (the round checks both again and runs direct when
+    // either fails, so a layer failing them here is never enabled and never priced as gathering).
+    bool r1_fits = true, multi_fits = true;
+    if (separate && !want_all_res && !el.biased && !el.moe_blocks.empty()) {
+      const PagedSeparateLayer sl =
+          paged_separate_layer(std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]));
+      if (const char* why = paged_separate_gather_shape_refusal(sl)) {
+        r1_fits = multi_fits = false;
+        class_refusal[1] = why;
+      } else {
+        r1_fits = separate_gather_fits(m, sl, K);
+        multi_fits = separate_gather_fits(m, sl, r_multi * K);
+        if (!r1_fits || !multi_fits) class_refusal[1] = "copies past the reserved gather scratch";
+      }
+    }
     bool want_r1 = false;
     bool want_multi = false;
-    if (!want_all_res && !el.biased && (st.r1_gather_save_per_cold > 0.0 || st.multi_gather_save_per_cold > 0.0)) {
+    if (!want_all_res && !el.biased && (r1_fits || multi_fits) && (rates.r1_save > 0.0 || rates.multi_save > 0.0)) {
       std::vector<double> p(size_t(E), 0.0);
       double p_sum = 0.0;
       if (hist_ready && st.host_hist_pinned && li < st.hist_offsets.size() && el.route_histogram &&
@@ -1152,12 +1452,17 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
         exp_distinct_multi += 1.0 - std::pow(1.0 - hit1, double(r_multi));
       }
       const double exp_cold_r1 = double(K) * p_cold;
-      want_r1 = st.r1_gather_save_per_cold > 0.0 &&
-                exp_cold_r1 * st.r1_gather_save_per_cold >= st.r1_gather_overhead;
-      const double multi_net_ms =
-          exp_distinct_multi * st.multi_gather_save_per_cold - st.multi_gather_overhead;
-      want_multi = st.multi_gather_save_per_cold > 0.0 && multi_net_ms >= 0.0;
-      if (want_multi) total_multi_net_ms += multi_net_ms * double(std::max<size_t>(1, el.moe_blocks.size()));
+      want_r1 = r1_fits && rates.r1_save > 0.0 && exp_cold_r1 * rates.r1_save >= rates.r1_overhead;
+      const double multi_net_ms = exp_distinct_multi * rates.multi_save - rates.multi_overhead;
+      want_multi = multi_fits && rates.multi_save > 0.0 && multi_net_ms >= 0.0;
+      if (want_multi) {
+        total_multi_net_ms += multi_net_ms * double(std::max<size_t>(1, el.moe_blocks.size()));
+        r_multi_wanted = std::max(r_multi_wanted, r_multi);
+      }
+      if (!want_r1 && !want_multi && !class_refusal[separate])
+        class_refusal[separate] = "expected cold routes below the measured overhead";
+    } else if (!want_all_res && !el.biased && !class_refusal[separate]) {
+      class_refusal[separate] = rates.probed ? (rates.refusal ? rates.refusal : "no measured saving") : "not probed";
     }
     want_r1_vec[li] = uint8_t(want_r1);
     want_multi_vec[li] = uint8_t(want_multi);
@@ -1167,6 +1472,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
   // PCIe opportunity cost of the experts that bounce buffer displaces.
   if (total_multi_net_ms > 0.0 && m->offload && m->offload->maps_experts() && max_K > 0 && max_E > 0 &&
       !st.expert_layers.empty()) {
+    const int r_multi = r_multi_wanted;
     const size_t gather_b = m->offload->mapped_experts().gather_bytes(r_multi * max_K);
     const double read_ms_b = m->offload->mapped_experts().measured_read_ms_per_byte();
     const double eff_read_ms_b = (read_ms_b > 0.0) ? read_ms_b : (1.0 / (60.0 * 1e6));
@@ -1178,20 +1484,39 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
       std::fill(want_multi_vec.begin(), want_multi_vec.end(), uint8_t(0));
     }
   }
+  bool changed = false;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const auto& el = st.expert_layers[li];
     const bool want_r1 = want_r1_vec[li] != 0;
     const bool want_multi = want_multi_vec[li] != 0;
+    const bool separate = layer_separate(m, el);
+    class_r1[separate] += int(want_r1);
+    class_multi[separate] += int(want_multi);
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       if (moe.paged_gather_r1 != want_r1) {
         moe.paged_gather_r1 = want_r1;
+        changed = true;
         if (any_ptr_changed) *any_ptr_changed = true;
       }
       if (moe.paged_gather_multi != want_multi) {
         moe.paged_gather_multi = want_multi;
+        changed = true;
         if (any_ptr_changed) *any_ptr_changed = true;
       }
+    }
+  }
+  if (m->verbose && changed) {
+    for (const bool separate : {false, true}) {
+      if (!class_layers[separate]) continue;
+      const PagedGatherRates& rates = rates_of(separate);
+      std::fprintf(stderr,
+                   "flyx-cuda: paged gather flags (class=%s): r1 %d/%d layers, multi %d/%d (probe save r1=%.1f "
+                   "multi=%.1f us/cold, ovh r1=%.1f multi=%.1f us)%s%s\n",
+                   separate ? "separate" : "gate|up", class_r1[separate], class_layers[separate],
+                   class_multi[separate], class_layers[separate], rates.r1_save * 1e3, rates.multi_save * 1e3,
+                   rates.r1_overhead * 1e3, rates.multi_overhead * 1e3, class_refusal[separate] ? "; not: " : "",
+                   class_refusal[separate] ? class_refusal[separate] : "");
     }
   }
 }
@@ -1202,6 +1527,7 @@ void PagedWeightsDeleter::operator()(PagedWeightsState* p) const noexcept { dele
 namespace {
 
 void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
+  const auto migrate_t0 = std::chrono::steady_clock::now();
   PagedRuntime& rt = *m->paged;
   ObjectTable& tbl = rt.objects();
   auto* ring = m->offload->layers();
@@ -1213,15 +1539,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   CK(create_stream_flags(&st.copy_stream, cudaStreamNonBlocking));
 
   // Release legacy resident-chunk host caches (~8-9 GiB pinned RAM on legacy WeightPages) only after checking
-  // whether all expert layers can migrate (M3: separate gate/up layers stay unpaged on MappedExpertPair).
-  const auto has_separate_experts = [&]() -> bool {
-    if (!m->offload->maps_experts()) return false;
-    for (const auto& blk : m->blocks) {
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
-    }
-    return false;
-  }();
-  const bool migrate_experts = m->offload->maps_experts() && !has_separate_experts;
+  // whether all expert layers can migrate.  Separately stored gate/up layers migrate when the plan declares
+  // expert_group objects (each group then carries the up's planes beside gate's and down's: describe_paged_group,
+  // which refuses a layout it cannot carry); without any they stay on MappedExpertPair as before (M3).
+  const bool separate_stay_mapped = maps_separate_experts(m) && !declares_expert_groups(tbl);
+  const bool migrate_experts = m->offload->maps_experts() && !separate_stay_mapped;
   const uint64_t legacy_before = ring->paged_migratable_host_bytes() +
                                  (migrate_experts ? m->offload->mapped_experts().paged_migratable_host_bytes() : 0);
   uint64_t peak_host_bytes = legacy_before;
@@ -1232,13 +1554,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     if (cur > peak_host_bytes) peak_host_bytes = cur;
   };
   if (!migrate_experts) {
-    // Leave expert_group unpaged when experts are not mapped (e.g. planes < 2 MiB granule staying in DeviceArena)
-    // or when separate gate/up matrices are used (M3).
+    // Leave expert_group unpaged when experts are not mapped (e.g. planes < 2 MiB granule staying in DeviceArena,
+    // fixed there and counted by the budget) or when separate gate/up layers have no expert_group objects (M3).
     rt.set_active_classes_mask(rt.active_classes_mask() & ~object_class_bit(ObjectClass::expert_group));
     if (m->verbose) {
       std::fprintf(stderr,
                    "flyx-cuda: paged bind_weights: leaving expert_group unpaged (%s)\n",
-                   has_separate_experts ? "separate gate/up matrices" : "unmapped experts");
+                   separate_stay_mapped ? "separate gate/up matrices without expert_group objects"
+                                        : "unmapped experts");
     }
   }
 
@@ -1390,6 +1713,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
           throw std::logic_error("paged bind_weights: expert_group '" + rec.name + "' range invalid");
         }
         const auto lo = mapped_exp.describe_paged_group(*moe0.mapped, int(rec.expert_count));
+        // A separately stored up runs GEMMs of its own on I columns each (layers.cpp moe_layer): refuse a layer whose
+        // flags or widths disagree before anything is released.
+        if (lo.separate != moe0.separate_gate_up ||
+            (lo.separate && (lo.gu_template.N != moe0.inter || lo.up_template.N != moe0.inter))) {
+          throw std::logic_error("paged bind_weights: expert_group '" + rec.name +
+                                 "' separately stored gate/up disagree with the MoE block's layout");
+        }
         if (lo.group_bytes > rec.logical_bytes) {
           throw std::out_of_range("paged bind_weights: " + rec.name + " packed bytes (" +
                                   std::to_string(lo.group_bytes) + ") exceed manifest logical_bytes (" +
@@ -1564,6 +1894,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       if (!moe0.mapped)
         throw std::logic_error("paged bind_weights: MoeBlock for layer " + std::to_string(p) + " is not mapped");
       pe.old_pair = moe0.mapped;
+      st.profile.weights_by_phys[p] = pe.old_pair->weights;  // the decode profile's key for the layer
       const int n_groups = int(tids.size());
       const int E = moe0.n_experts;
       pe.init_res = E;
@@ -1770,6 +2101,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_gu_scales_stride = pe.el.layout.gu_scales_stride;
         moe.paged_dn_data_stride = pe.el.layout.dn_data_stride;
         moe.paged_dn_scales_stride = pe.el.layout.dn_scales_stride;
+        moe.paged_up_data_off = pe.el.layout.up_data_off;
+        moe.paged_up_scales_off = pe.el.layout.up_scales_off;
+        moe.paged_up_rs_off = pe.el.layout.up_rs_off;
+        moe.paged_up_data_stride = pe.el.layout.up_data_stride;
+        moe.paged_up_scales_stride = pe.el.layout.up_scales_stride;
         moe.paged_group_experts = pe.el.group_experts;
         moe.paged_has_rs = pe.el.layout.has_rs;
         // Do not inherit legacy mapped_experts' unmeasured gather[1]=true before measure_paged_gather() runs;
@@ -1783,7 +2119,9 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_hybrid_share = hshare;
         moe.paged_hybrid_index = hidx;
         moe.paged_hybrid_down = hdown;
-        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0;
+        // The paged hybrid computes a gate|up matrix's experts (ensure_paged_hybrid_pool): a separately stored up's
+        // layer keeps every expert on the GPU.
+        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0 && !moe.separate_gate_up;
         moe.paged_groups.resize(size_t(n_groups));
       }
       st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
@@ -1892,6 +2230,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     }
   }
 
+  const auto migrated_t = std::chrono::steady_clock::now();
   st.migrated = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
 
@@ -1929,12 +2268,14 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     }
   }
+  const auto ws_lock_t = std::chrono::steady_clock::now();
   if (pageable_total > 0) {
     // Pre-allocate the shared 4 x 16 MiB Write-Combined H2D ring and spawn the unified striped memcpy workers at
     // load so the first post-pass decode populate pays zero cudaHostAlloc or thread-creation latency.
     rt.transfer_engine().ensure_wc_ring();
     rt.transfer_engine().ensure_workers();
   }
+  const auto migrate_t1 = std::chrono::steady_clock::now();
   if (m->verbose) {
     sample_peak_host();
     const ProcessMemorySample pm_after = sample_process_memory();
@@ -1942,13 +2283,17 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
                  "flyx-cuda: paged weights migrated: %zu dense/embed/head objects, %zu expert layers, "
                  "host_pinned=%.1f MiB, host_pageable=%.1f MiB, session_resident_no_host=%.1f MiB, "
                  "ws_floor=%.1f MiB (hard=%d, err=%u), ws_locked=%.1f MiB, ws=%.1f MiB, avail_phys=%.1f MiB, "
-                 "legacy_freed=%.1f MiB, peak_host=%.1f MiB, legacy_dev=%.1f MiB\n",
+                 "legacy_freed=%.1f MiB, peak_host=%.1f MiB, legacy_dev=%.1f MiB, migrate_total=%.2f s, migrate_build_copy=%.2f s, ws_lock=%.2f s, xfer_prep=%.2f s\n",
                  st.dense_objs.size(), st.expert_layers.size(), double(pinned_total) / double(1 << 20),
                  double(pageable_total) / double(1 << 20), double(no_host_resident_total) / double(1 << 20),
                  double(ws_floor.applied_min_bytes) / double(1 << 20), int(ws_floor.hard_min), ws_floor.os_error,
                  double(ws_locked_total) / double(1 << 20), double(pm_after.working_set_bytes) / double(1 << 20),
                  double(pm_after.avail_phys_bytes) / double(1 << 20), double(legacy_before) / double(1 << 20),
-                 double(peak_host_bytes) / double(1 << 20), double(m->bytes) / double(1 << 20));
+                 double(peak_host_bytes) / double(1 << 20), double(m->bytes) / double(1 << 20),
+                  std::chrono::duration<double>(migrate_t1 - migrate_t0).count(),
+                  std::chrono::duration<double>(migrated_t - migrate_t0).count(),
+                  std::chrono::duration<double>(ws_lock_t - migrated_t).count(),
+                  std::chrono::duration<double>(migrate_t1 - ws_lock_t).count());
   }
 }
 
@@ -2050,14 +2395,9 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     return ring->extract_blocks_for_paged(m, blocks, nullptr, 0, nullptr).total_bytes;
   };
 
-  const bool has_separate_experts = [&]() -> bool {
-    if (!m->offload->maps_experts()) return false;
-    for (const auto& blk : m->blocks) {
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) return true;
-    }
-    return false;
-  }();
-  const bool migrate_experts = m->offload->maps_experts() && !has_separate_experts;
+  // As migrate_weights decides: separately stored gate/up layers migrate with expert_group objects in the plan, and
+  // a plan of none raises no expert bytes; describe_paged_group refuses a separate layout its groups cannot carry.
+  const bool migrate_experts = m->offload->maps_experts();
 
   for (flyx_res_object& fo : *objects) {
     const auto kind = static_cast<ObjectClass>(fo.kind);
@@ -2469,23 +2809,14 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
   }
 
-  // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.
-  bool any_cpu_expert_requested = false;
-  for (const auto& el : st.expert_layers) {
-    for (const auto& ge : el.groups) {
-      const auto& rec = tbl.get(ge.tid);
-      if (!is_object_resident(rt, ge.tid) && streamed_tids.count(ge.tid) == 0 && ge.host_ptr && ge.gpu_accessible &&
-          rec.compute_target == FLYX_RES_COMPUTE_CPU) {
-        any_cpu_expert_requested = true;
-        break;
-      }
-    }
-    if (any_cpu_expert_requested) break;
+  // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for
+  //    CPU cold experts were prepared, or the plan refused, by prepare_cpu_cold_experts before load_plan.
+  if (st.hybrid_planes_pending && st.hybrid_pool) {
+    st.hybrid_pool->quiesce();
+    sync_hybrid_planes_quiesced(st, tbl);
+    st.hybrid_pool->resume();
   }
-  if (any_cpu_expert_requested && !st.hybrid_pool) {
-    ensure_paged_hybrid_pool(m, st);
-  }
-
+  st.hybrid_planes_pending = false;
   bool any_pageable_decode_model = false;
   bool any_host_changed = false;
   for (auto& el : st.expert_layers) {
@@ -2532,16 +2863,7 @@ void bind_paged_weights(flyx_bmodel* m) {
       pg.count = ge.count;
       pg.resident = resident;
       pg.host_read = host_read;
-      pg.gate_up = ge.layout.gu_template;
-      pg.down = ge.layout.dn_template;
-      pg.gate_up.n_experts = ge.count;
-      pg.down.n_experts = ge.count;
-      if (pg.gate_up.blk.data) pg.gate_up.blk.rows = ge.count * pg.gate_up.N;
-      if (pg.down.blk.data) pg.down.blk.rows = ge.count * pg.down.N;
-      bind_expert_mat(pg.gate_up, base, ge.layout.gu_data_off, ge.layout.gu_scales_off, ge.layout.gu_rs_off,
-                      ge.layout.has_rs);
-      bind_expert_mat(pg.down, base, ge.layout.dn_data_off, ge.layout.dn_scales_off, ge.layout.dn_rs_off,
-                      ge.layout.has_rs);
+      bind_paged_group_mats(pg, ge.layout, base, ge.count);
 
       if (resident) {
         res_experts += ge.count;
@@ -2560,17 +2882,16 @@ void bind_paged_weights(flyx_bmodel* m) {
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       moe.paged_groups = new_groups;
-      // Keep full-layer metadata on moe.gate_up / moe.down valid for shape/dtype predicates.
-      if (!moe.paged_groups.empty()) {
-        const auto& g0 = moe.paged_groups[0];
-        moe.gate_up = g0.gate_up;
-        moe.gate_up.n_experts = el.n_experts;
-        if (moe.gate_up.blk.data) moe.gate_up.blk.rows = el.n_experts * moe.gate_up.N;
-        moe.down = g0.down;
-        moe.down.n_experts = el.n_experts;
-        if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
+      // Keep full-layer metadata on moe.gate_up / moe.down (and a separately stored up) valid for shape/dtype
+      // predicates.
+      bind_paged_layer_mats(moe, el.n_experts);
+      // A plan handing this layer's cold experts to the CPU passed prepare_cpu_cold_experts, so the layer is ready;
+      // never fall back to mapped reads behind the plan's back.
+      if (any_cpu_in_layer && !want_all_res && !moe.paged_hybrid_ready) {
+        throw std::logic_error("paged bind_weights: layer " + std::to_string(el.physical_layer) +
+                               " has CPU cold experts but no CPU workers for them");
       }
-      const bool effective_cpu = any_cpu_in_layer && moe.paged_hybrid_ready && !want_all_res;
+      const bool effective_cpu = any_cpu_in_layer && !want_all_res;
       if (moe.paged_all_resident != want_all_res) {
         moe.paged_all_resident = want_all_res;
         any_ptr_changed = true;
@@ -2705,7 +3026,9 @@ void bind_paged_weights(flyx_bmodel* m) {
         }
         if (any_decode_cold_cpu) break;
       }
-      if (any_decode_cold_cpu) ensure_paged_hybrid_pool(m, st);
+      // The decode plan already chose CPU cold experts: start its workers outside request 0.  A failure here is
+      // that plan's to refuse when it is published (prepare_cpu_cold_experts), not this prefill publish's.
+      if (any_decode_cold_cpu) (void)ensure_paged_hybrid_pool(m, st);
     }
     if (!st.paged_gather_measured) {
       measure_paged_gather(m, st, &initial_high_zone_ptrs);
@@ -2777,11 +3100,14 @@ void bind_paged_weights(flyx_bmodel* m) {
       if (layer_indirected) {
         for (int blk : el.moe_blocks) {
           const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
-          const bool mat_grouped = (!moe.separate_gate_up && !moe.act.bias && !moe.down_b && !moe.lora &&
-                                    moe.paged_group_bases_dev && moe.paged_group_experts > 0);
+          const bool mat_grouped = (!moe.act.bias && !moe.down_b && !moe.lora && moe.paged_group_bases_dev &&
+                                    moe.paged_group_experts > 0);
+          // A separately stored gate and up: each its own table-read GEMM in rounds (paged_separate_table_type)
           const bool gu_ok =
-              (!moe.gate_up.packed() && moe.gate_up.q) ||
-              (moe.gate_up.packed() && moe.gate_up.blk.q8 && !moe.gate_up.blk.mxfp8 && !moe.gate_up.blk.bf16);
+              moe.separate_gate_up
+                  ? paged_separate_table_type(moe.gate_up) && paged_separate_table_type(moe.up)
+                  : (!moe.gate_up.packed() && moe.gate_up.q) ||
+                        (moe.gate_up.packed() && moe.gate_up.blk.q8 && !moe.gate_up.blk.mxfp8 && !moe.gate_up.blk.bf16);
           const bool dn_ok = (!moe.down.packed() && moe.down.q) ||
                              (moe.down.packed() && moe.down.blk.q8 && !moe.down.blk.mxfp8 && !moe.down.blk.bf16);
           if (!mat_grouped || !gu_ok || !dn_ok) {
@@ -2879,27 +3205,220 @@ bool has_paged_weights(const flyx_bmodel* m) {
   return m && m->paged_weights && m->paged_weights->migrated;
 }
 
+namespace {
+
+// One separately stored layer's gather reserve, by its own eligibility and the separate class's measured rates
+// (gather_reserve.h).  Neither the moe's enabled flags (false until the first decode publish enables them, after a
+// first session's sequence is built) nor its paged_all_resident (the prefill plan's, at that build) decides here:
+// both are phase=1 / decode facts the build cannot read yet, and update_paged_gather_flags prices the layer again
+// for the decode plan when it publishes.  The structural checks are the round's own (layers.cpp sep_gather, via
+// paged_separate_gather_shape_refusal) and update's fits (separate_gather_fits against the sequences' scratch).
+int reserve_separate_gather_rows_for(const flyx_bmodel* m, const PagedWeightsState& st, const ExpertLayer& el,
+                                     int planned_rows) {
+  if (el.moe_blocks.empty() || el.biased || el.top_k <= 0 || !layer_separate(m, el)) return 0;
+  if (st.from_test || !m->opt.expert_overlap || !m->opt.expert_gather) return 0;
+  const MoeBlock& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+  if (moe.paged_groups.empty()) return 0;
+  const PagedSeparateLayer sl = paged_separate_layer(moe);
+  if (paged_separate_gather_shape_refusal(sl)) return 0;
+  const int K = std::max(el.top_k, 1);
+  if (!separate_gather_fits(m, sl, K)) return 0;
+  const bool measured = st.sep_gather.probed;
+  const int multi_candidate = std::min(planned_rows, std::max(st.sep_gather.multi_rows, 2));
+  const bool fits_multi =
+      measured && st.sep_gather.multi_save > 0.0 && separate_gather_fits(m, sl, multi_candidate * K);
+  return separate_gather_reserve_rows(/*eligible=*/true, measured, st.sep_gather.r1_save > 0.0,
+                                      st.sep_gather.multi_save > 0.0, st.sep_gather.multi_rows,
+                                      /*fits_r1=*/true, fits_multi, planned_rows);
+}
+
+}  // namespace
+
 int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
   if (!has_paged_weights(m) || planned_rows <= 0) return 0;
+  const PagedWeightsState& st = *m->paged_weights;
   bool any_r1 = false;
+  int best = 0;
   for (const auto& blk : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&blk);
-    if (!moe || moe->paged_groups.empty() || moe->paged_all_resident) continue;
-    if (moe->paged_gather_multi) return planned_rows;
+    if (!moe || moe->paged_groups.empty()) continue;
+    if (moe->separate_gate_up) {
+      // Flags already published (a later session): they stay authoritative, whatever the prefill plan now says
+      // about residency.  Before the first decode publish they are all false and the reserve below decides.
+      if (moe->paged_gather_multi) best = planned_rows;
+      else if (moe->paged_gather_r1) best = std::max(best, 1);
+      continue;
+    }
+    if (moe->paged_all_resident) continue;
+    if (moe->paged_gather_multi) {
+      best = planned_rows;
+      break;
+    }
     if (moe->paged_gather_r1) any_r1 = true;
   }
-  return any_r1 ? 1 : 0;
+  if (best < planned_rows) {
+    if (any_r1) best = std::max(best, 1);
+    for (const auto& el : st.expert_layers) {
+      best = std::max(best, reserve_separate_gather_rows_for(m, st, el, planned_rows));
+      if (best >= planned_rows) break;
+    }
+  }
+  if (best > 0 && m->verbose && !st.from_test) {
+    // Reserved (this sizing) is not enabled (update_paged_gather_flags at the decode publish, printed there) and
+    // not run (layers.cpp's round): the three lines are told apart by their wording.
+    static std::atomic<bool> told_reserve{false};
+    if (!told_reserve.exchange(true))
+      std::fprintf(stderr, "flyx-cuda: paged gather scratch reserved rows=%d (flags publish at decode)\n", best);
+  }
+  return best;
 }
 
 bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
                              double* multi_save_ms) {
   if (!m || !m->paged_weights || !m->paged_weights->paged_gather_measured) return false;
   const auto& st = *m->paged_weights;
+  int separate_layers = 0;
+  for (const auto& el : st.expert_layers) separate_layers += int(layer_separate(m, el));
+  if (2 * separate_layers > int(st.expert_layers.size())) {
+    if (r1_ovh_ms) *r1_ovh_ms = st.sep_gather.r1_overhead;
+    if (r1_save_ms) *r1_save_ms = st.sep_gather.r1_save;
+    if (multi_ovh_ms) *multi_ovh_ms = st.sep_gather.multi_overhead;
+    if (multi_save_ms) *multi_save_ms = st.sep_gather.multi_save;
+    return true;
+  }
   if (r1_ovh_ms) *r1_ovh_ms = st.r1_gather_overhead;
   if (r1_save_ms) *r1_save_ms = st.r1_gather_save_per_cold;
   if (multi_ovh_ms) *multi_ovh_ms = st.multi_gather_overhead;
   if (multi_save_ms) *multi_save_ms = st.multi_gather_save_per_cold;
   return true;
+}
+
+PagedSeparateLayer paged_separate_layer(const MoeBlock& moe) {
+  PagedSeparateLayer l;
+  l.gate = moe.gate_up;
+  l.up = moe.up;
+  l.down = moe.down;
+  l.gate_planes = {moe.paged_gu_data_off, moe.paged_gu_scales_off, moe.paged_gu_rs_off, moe.paged_gu_data_stride,
+                   moe.paged_gu_scales_stride};
+  l.up_planes = {moe.paged_up_data_off, moe.paged_up_scales_off, moe.paged_up_rs_off, moe.paged_up_data_stride,
+                 moe.paged_up_scales_stride};
+  l.down_planes = {moe.paged_dn_data_off, moe.paged_dn_scales_off, moe.paged_dn_rs_off, moe.paged_dn_data_stride,
+                   moe.paged_dn_scales_stride};
+  l.group_bases = moe.paged_group_bases_dev;
+  l.group_hosts = moe.paged_group_hosts_dev;
+  l.resident = moe.paged_resident_dev;
+  l.group_experts = moe.paged_group_experts;
+  l.has_rs = moe.paged_has_rs;
+  l.hidden = moe.hidden;
+  l.inter = moe.inter;
+  l.n_experts = moe.n_experts;
+  l.top_k = moe.top_k;
+  l.act = moe.act;
+  l.down_bias = moe.down_b != nullptr;
+  l.lora = static_cast<bool>(moe.lora);
+  return l;
+}
+
+bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
+  auto mat_bit_exact = [rounds](const ExpertMat& mat) -> bool {
+    if (mat.packed()) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
+    return mat.q && mat.s && rounds == kNvfp4RoundsQ8;
+  };
+  const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
+  return base_act && !moe.act.bias && !moe.separate_gate_up && !moe.down_b && mat_bit_exact(moe.gate_up) &&
+         mat_bit_exact(moe.down);
+}
+
+int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
+  if (!out_n_layers || (capacity > 0 && !out_caps)) return -1;
+  for (uint32_t i = 0; i < capacity; ++i) out_caps[i] = 0;
+  *out_n_layers = 0;
+  const PagedWeightsState* st = m ? m->paged_weights.get() : nullptr;
+  if (!st || !st->migrated) return 0;  // nothing bound yet: no layer is known to run anywhere
+  const bool exact_situ = m->opt.kernels.moe_situ == kSituExact;
+  const int rounds = nvfp4_rounds_of(m->opt.kernels);
+  uint32_t n = 0;
+  for (size_t li = 0; li < st->expert_layers.size(); ++li) {
+    const ExpertLayer& el = st->expert_layers[li];
+    if (el.physical_layer < 0 || el.moe_blocks.empty()) continue;
+    const uint32_t p = uint32_t(el.physical_layer);
+    n = std::max(n, p + 1u);
+    if (p >= capacity) continue;
+    bool ready = true, down = true, exact = exact_situ, r1 = true, multi = true, unmapped = true;
+    for (int blk : el.moe_blocks) {
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
+      ready = ready && moe.paged_hybrid_ready;
+      down = down && moe.paged_hybrid_down;
+      exact = exact && moe_cold_cpu_bit_exact(moe, rounds);
+      r1 = r1 && moe.paged_gather_r1;
+      multi = multi && moe.paged_gather_multi;
+      unmapped = unmapped && !moe.mapped;
+    }
+    uint32_t bits = 0;
+    // The binder gives every paged expert layer in-place host reads (ColdLayerMechanics::has_mapped_pages).
+    if (m->offload && unmapped && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
+    // Workers already attached decide what they serve; before any, the rule they will be built by.
+    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, li);
+    const bool gate_up = fit.gate_up && (!st->hybrid_pool || ready);
+    const bool whole = gate_up && (st->hybrid_pool ? down : fit.whole);
+    if (gate_up) bits |= FLYX_COLD_CAP_CPU_GATE_UP;
+    if (whole) bits |= FLYX_COLD_CAP_CPU_WHOLE;
+    if (gate_up && exact) bits |= FLYX_COLD_CAP_CPU_EXACT;
+    // Gathers only where measured and enabled (update_paged_gather_flags), never assumed.
+    if (st->paged_gather_measured && r1) bits |= FLYX_COLD_CAP_GATHER_R1;
+    if (st->paged_gather_measured && multi) bits |= FLYX_COLD_CAP_GATHER_MULTI;
+    out_caps[p] = bits;
+  }
+  *out_n_layers = n;
+  return 0;
+}
+
+void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
+  if (!m || !plan || plan->n_objects == 0 || !plan->objects) return;
+  std::vector<int> layers;
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    const flyx_res_object& o = plan->objects[i];
+    if (o.compute_target != FLYX_RES_COMPUTE_CPU) continue;
+    if (o.kind != FLYX_RES_OBJ_EXPERT_GROUP || o.owner_kind != FLYX_RES_OWNER_LAYER || o.owner_index < 0) {
+      throw std::invalid_argument(std::string("object ") + (o.name ? o.name : "?") +
+                                  " asks for CPU compute, which only a layer's routed experts have");
+    }
+    layers.push_back(o.owner_index);
+  }
+  if (layers.empty()) return;
+  std::sort(layers.begin(), layers.end());
+  layers.erase(std::unique(layers.begin(), layers.end()), layers.end());
+  PagedWeightsState* st = m->paged_weights.get();
+  if (!st || !st->migrated || st->expert_layers.empty()) {
+    throw std::runtime_error("the plan hands cold experts to the CPU before any paged expert layer is bound");
+  }
+  auto layer_text = [](int p) { return "layer " + std::to_string(p); };
+  for (int p : layers) {
+    const auto it = st->phys_to_expert.find(p);
+    if (it == st->phys_to_expert.end()) {
+      throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, but no paged expert " +
+                               layer_text(p) + " is bound");
+    }
+    const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, it->second);
+    if (!fit.gate_up) {
+      throw std::runtime_error("the plan hands " + layer_text(p) + "'s cold experts to the CPU, which cannot run them: " +
+                               fit.why);
+    }
+  }
+  const bool started = !st->hybrid_pool;
+  std::string why;
+  if (!ensure_paged_hybrid_pool(m, *st, &why)) {
+    throw std::runtime_error("the plan hands cold experts to the CPU, but " + why);
+  }
+  if (started) st->hybrid_planes_pending = true;
+  for (int p : layers) {
+    for (int blk : st->expert_layers[st->phys_to_expert.at(p)].moe_blocks) {
+      if (!std::get<MoeBlock>(m->blocks[size_t(blk)]).paged_hybrid_ready) {
+        throw std::runtime_error("the plan hands " + layer_text(p) +
+                                 "'s cold experts to the CPU, but the CPU workers attached at load do not serve it");
+      }
+    }
+  }
 }
 
 template <class LayerRingFn, class ExpertsFn>
@@ -2909,15 +3428,12 @@ uint64_t sum_legacy_migratable(const flyx_bmodel* m, LayerRingFn&& layer_fn, Exp
     return 0;
   }
   uint64_t total = layer_fn(*m->offload->layers());
-  bool separate_experts = false;
   if (m->offload->maps_experts()) {
-    for (const auto& blk : m->blocks) {
-      if (const auto* moe = std::get_if<MoeBlock>(&blk); moe && moe->mapped && moe->mapped->separate) {
-        separate_experts = true;
-        break;
-      }
-    }
-    if (!separate_experts) total += expert_fn(m->offload->mapped_experts());
+    // Separately stored gate/up layers free their pages only where migrate_weights migrates them: a published plan
+    // with expert_group objects.  Before one, they count as nothing freed (the RAM fit credits no bytes it may keep).
+    const bool separate_migrate = !maps_separate_experts(m) ||
+                                  (m->paged && m->paged->has_plan() && declares_expert_groups(m->paged->objects()));
+    if (separate_migrate) total += expert_fn(m->offload->mapped_experts());
   }
   return total;
 }
@@ -3882,26 +4398,9 @@ void apply_expert_bases(flyx_bmodel* m, ExpertLayer& el, const std::vector<const
       const auto& ge = el.groups[size_t(gi)];
       auto& pg = moe.paged_groups[size_t(gi)];
       uint8_t* base = const_cast<uint8_t*>(bases[size_t(gi)]);
-      pg.gate_up = ge.layout.gu_template;
-      pg.down = ge.layout.dn_template;
-      pg.gate_up.n_experts = ge.count;
-      pg.down.n_experts = ge.count;
-      if (pg.gate_up.blk.data) pg.gate_up.blk.rows = ge.count * pg.gate_up.N;
-      if (pg.down.blk.data) pg.down.blk.rows = ge.count * pg.down.N;
-      bind_expert_mat(pg.gate_up, base, ge.layout.gu_data_off, ge.layout.gu_scales_off, ge.layout.gu_rs_off,
-                      ge.layout.has_rs);
-      bind_expert_mat(pg.down, base, ge.layout.dn_data_off, ge.layout.dn_scales_off, ge.layout.dn_rs_off,
-                      ge.layout.has_rs);
+      bind_paged_group_mats(pg, ge.layout, base, ge.count);
     }
-    if (!moe.paged_groups.empty()) {
-      const auto& g0 = moe.paged_groups[0];
-      moe.gate_up = g0.gate_up;
-      moe.gate_up.n_experts = el.n_experts;
-      if (moe.gate_up.blk.data) moe.gate_up.blk.rows = el.n_experts * moe.gate_up.N;
-      moe.down = g0.down;
-      moe.down.n_experts = el.n_experts;
-      if (moe.down.blk.data) moe.down.blk.rows = el.n_experts * moe.down.N;
-    }
+    bind_paged_layer_mats(moe, el.n_experts);
   }
   upload_expert_bases_async(el, bases, stream);
   el.last_bases = bases;
@@ -4047,6 +4546,11 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
       ge.layout.dn_template.q = reinterpret_cast<uint8_t*>(1);
       ge.layout.gu_data_off = 0;
       ge.layout.dn_data_off = ge.packed_bytes / 2;
+      if (ed.separate_up) {
+        ge.layout.separate = true;
+        ge.layout.up_template.q = reinterpret_cast<uint8_t*>(1);
+        ge.layout.up_data_off = ge.packed_bytes / 4;
+      }
       total_e += ge.count;
     }
     el.n_experts = total_e;
@@ -4080,6 +4584,155 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
   }
   st.migrated = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
+}
+
+bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pair<int, int>* out) {
+  if (!m || !m->paged_weights || !out) return false;
+  const PagedWeightsState& st = *m->paged_weights;
+  for (const auto& el : st.expert_layers) {
+    if (std::find(el.moe_blocks.begin(), el.moe_blocks.end(), block_index) == el.moe_blocks.end()) continue;
+    const auto it = st.profile.weights_by_phys.find(el.physical_layer);
+    if (it == st.profile.weights_by_phys.end()) return false;
+    *out = it->second;
+    return true;
+  }
+  return false;
+}
+
+namespace {
+
+// Every expert layer's decode half (route_histogram[E, 2E): the rounds' routes, layers.cpp's ps.round half; the
+// prompt passes' half is never read) into out, by expert_layers index, with the counter each was read from: queued
+// on `stream` behind its work into the recorder's own pinned buffer (the gather's hist cache is left alone), one fence.
+bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<std::vector<uint32_t>>* out,
+                        std::vector<const uint32_t*>* hists) {
+  PagedProfileRecorder& rec = st.profile;
+  size_t total = 0;
+  for (const auto& el : st.expert_layers)
+    if (el.route_histogram && el.n_experts > 0) total += size_t(el.n_experts);
+  if (total > rec.pinned_cap) {
+    if (rec.pinned) (void)cudaFreeHost(rec.pinned);
+    rec.pinned = nullptr;
+    rec.pinned_cap = 0;
+    if (cudaMallocHost(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) return false;
+    rec.pinned_cap = total;
+  }
+  size_t at = 0;
+  for (const auto& el : st.expert_layers) {
+    if (!el.route_histogram || el.n_experts <= 0) continue;
+    const size_t n = size_t(el.n_experts);
+    if (cudaMemcpyAsync(rec.pinned + at, el.route_histogram + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess)
+      return false;
+    at += n;
+  }
+  if (at && cudaStreamSynchronize(stream) != cudaSuccess) return false;
+  out->assign(st.expert_layers.size(), {});
+  hists->assign(st.expert_layers.size(), nullptr);
+  at = 0;
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const auto& el = st.expert_layers[li];
+    if (!el.route_histogram || el.n_experts <= 0) continue;
+    const size_t n = size_t(el.n_experts);
+    (*out)[li].assign(rec.pinned + at, rec.pinned + at + n);
+    (*hists)[li] = el.route_histogram;
+    at += n;
+  }
+  return true;
+}
+
+}  // namespace
+
+// The window opens when the first request after the migration begins and closes when the last open one ends: what
+// ran between windows (load calibration, probes, timing rounds) and every prompt pass stay out, a mid-decode replan
+// crosses no boundary, overlapping requests are recorded once, and a request open across the migration is not
+// recorded at all.  The counters are cumulative (never cleared after the migration), so the window is their
+// difference; ExpertAddressSpace's merge (save_profile) writes it into the same v2 file the legacy placement keeps.
+void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept {
+  if (!seq || !has_paged_weights(m) || !m->offload || !m->offload->maps_experts()) return;
+  ExpertAddressSpace& mapped_exp = m->offload->mapped_experts();
+  if (!mapped_exp.profile_recording()) return;
+  PagedWeightsState& st = *m->paged_weights;
+  PagedProfileRecorder& rec = st.profile;
+  uint64_t routes = 0, unmigrated = 0;
+  size_t layers = 0;
+  try {
+    std::lock_guard lock(rec.mu);
+    if (rec.failed) return;
+    {
+      // A sequence freed with its request open (an isolated failure's: no end follows) leaves the window.
+      std::lock_guard seqs(m->active_seqs_mu);
+      std::erase_if(rec.open, [&](const void* p) {
+        return std::find(m->active_seqs.begin(), m->active_seqs.end(), p) == m->active_seqs.end();
+      });
+    }
+    const bool was_open = std::find(rec.open.begin(), rec.open.end(), seq) != rec.open.end();
+    if (begin) {
+      if (was_open) return;
+      if (rec.open.empty()) {
+        if (!read_decode_halves(st, stream, &rec.base, &rec.base_hist))
+          throw std::runtime_error("reading the decode routes at a request's start failed");
+        (void)mapped_exp.record_unmigrated_profile(/*baseline_only=*/true);
+      }
+      rec.open.push_back(seq);
+      return;
+    }
+    if (!was_open) return;  // began before the migration: not this recorder's
+    std::erase(rec.open, seq);
+    if (!rec.open.empty()) return;
+    // Every round the requests queued has landed, fenced as the request boundary fenced before the migration: the
+    // session's stream alone, the device where other sessions live (their speculative work may still be queued).
+    size_t live = 0;
+    {
+      std::lock_guard seqs(m->active_seqs_mu);
+      live = m->active_seqs.size();
+    }
+    if ((live > 1 ? cudaDeviceSynchronize() : cudaStreamSynchronize(stream)) != cudaSuccess)
+      throw std::runtime_error("fencing the requests' rounds failed");
+    std::vector<std::vector<uint32_t>> cur;
+    std::vector<const uint32_t*> hists;
+    if (!read_decode_halves(st, stream, &cur, &hists))
+      throw std::runtime_error("reading the decode routes at the last request's end failed");
+    std::set<std::pair<int, int>> recorded;  // a key once, should two layers ever share one
+    for (size_t li = 0; li < cur.size(); ++li) {
+      if (!hists[li] || li >= rec.base.size() || rec.base_hist[li] != hists[li] ||
+          rec.base[li].size() != cur[li].size())
+        continue;  // a counter rebound since the window opened: it starts over below
+      const auto key = rec.weights_by_phys.find(st.expert_layers[li].physical_layer);
+      if (key == rec.weights_by_phys.end() || !recorded.insert(key->second).second) continue;
+      std::vector<uint64_t> delta(cur[li].size());
+      const uint64_t window = decode_window_routes(rec.base[li], cur[li], &delta);
+      if (window && mapped_exp.add_profile_routes(key->second, delta)) {
+        routes += window;
+        ++layers;
+      }
+    }
+    rec.base = std::move(cur);
+    rec.base_hist = std::move(hists);
+    unmigrated = mapped_exp.record_unmigrated_profile(/*baseline_only=*/false);
+  } catch (const std::exception& e) {
+    (void)cudaGetLastError();  // this recorder's own error, never left for a round's check
+    std::lock_guard lock(rec.mu);
+    rec.failed = true;
+    if (m->verbose) std::fprintf(stderr, "flyx-cuda: expert profile recording stopped: %s\n", e.what());
+    return;
+  } catch (...) {
+    (void)cudaGetLastError();
+    std::lock_guard lock(rec.mu);
+    rec.failed = true;
+    return;
+  }
+  if (!routes && !unmigrated) return;  // nothing decoded (a prompt-only request): the file is not touched
+  bool merged = false;
+  try {
+    merged = mapped_exp.flush_profile();  // outside the recorder's lock: the file's lock may wait on another engine
+  } catch (...) {
+  }
+  if (m->verbose)
+    std::fprintf(stderr, "flyx-cuda: expert profile recorded %llu decode routes in %zu layers (%llu in mapped layers), %s\n",
+                 static_cast<unsigned long long>(routes + unmigrated), layers,
+                 static_cast<unsigned long long>(unmigrated),
+                 merged ? "merged" : "kept for the next request's end (the file was busy or not written)");
 }
 
 }  // namespace flyx::cuda::paged

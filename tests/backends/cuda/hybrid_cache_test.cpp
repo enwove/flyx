@@ -98,5 +98,88 @@ int main() {
   check(std::abs(rare - (0.10522 * 13 - 0.89478 * 4)) < 1e-3 && std::abs(often - (0.85547 * 13 - 0.14453 * 4)) < 1e-3 &&
             none == -4 && all == 13 && hybrid_visit_gain(from3, HybridValue{}, 8, 0.15) > 0,
         "hybrid_visit_gain: a binomial visit's saving with the kernels, against their cost where none is handed");
+
+  // The decode expert profile for the unified planner (expert_profile.h: profile_planner_scores): the file's local
+  // routes plus the model prior at the placement's weight (2), once.  local {0,0,6,2}, prior {4,0,0,0}: {8,0,6,2}/16;
+  // the prior twice would give {16,0,6,2}/24, local alone {0,0,6,2}/8.
+  {
+    const std::vector<uint64_t> local = {0, 0, 6, 2};
+    const std::vector<uint16_t> prior = {4, 0, 0, 0};
+    const auto blended = profile_planner_scores(local, prior, 2);
+    const auto alone = profile_planner_scores(local, {}, 2);
+    check(blended.size() == 4 && std::abs(blended[0] - 0.5) < 1e-12 && blended[1] == 0 &&
+              std::abs(blended[2] - 0.375) < 1e-12 && std::abs(blended[3] - 0.125) < 1e-12,
+          "profile_planner_scores: local routes plus the prior at weight 2, normalized, the prior once");
+    check(alone.size() == 4 && alone[0] == 0 && std::abs(alone[2] - 0.75) < 1e-12 && std::abs(alone[3] - 0.25) < 1e-12,
+          "profile_planner_scores: without every layer's prior, the local routes alone");
+    check(profile_planner_scores(std::vector<uint64_t>(4, 0), prior, 2).empty() &&
+              profile_planner_scores(local, std::vector<uint16_t>{4, 0}, 2).empty() &&
+              profile_planner_scores({}, {}, 2).empty(),
+          "profile_planner_scores: no local route (the prior alone is the planner's own seed), or a prior of another "
+          "size: no signal");
+  }
+  // A request window's routes from the cumulative decode counter (decode_window_routes): what grew, never a counter
+  // that went back (a reset or wrap would otherwise count about 2^32 routes).
+  {
+    std::vector<uint64_t> delta(3, 77);
+    const std::vector<uint32_t> base = {10, 20, 5}, cur = {13, 20, 3};
+    check(decode_window_routes(base, cur, &delta) == 3 && delta == std::vector<uint64_t>{3, 0, 0},
+          "decode_window_routes: grown counts, 0 where the counter went back");
+    std::vector<uint64_t> untouched(2, 77);
+    check(decode_window_routes(base, std::vector<uint32_t>{1, 2}, &untouched) == 0 &&
+              untouched == std::vector<uint64_t>{77, 77} && decode_window_routes(base, cur, nullptr) == 0,
+          "decode_window_routes: counters of other sizes leave the result untouched");
+  }
+  // Two replies' windows into one profile file (the Qwen4 short pair: 2 prompts x 31 one-row rounds x 40 layers x
+  // top-8 = 19840 routes), the load calibration's and the between-request rounds' counts outside both windows, and
+  // the prior never written: the file grows by the windows' routes exactly, and its blend takes the prior once.
+  {
+    constexpr int kLayers = 40, kExperts = 16, kTopK = 8, kRounds = 31;
+    const auto folder = std::filesystem::temp_directory_path() / "flyx_expert_profile_window_test";
+    std::filesystem::remove_all(folder);
+    const uint64_t print = 0x208cd5ac455ba3c1ull;
+    const auto file = expert_profile_file(folder, print);
+    std::vector<std::vector<uint32_t>> counter(kLayers, std::vector<uint32_t>(kExperts, 0));
+    auto run_rounds = [&](int rounds, int salt) {  // each round routes top_k distinct experts of each layer
+      for (int r = 0; r < rounds; ++r)
+        for (int l = 0; l < kLayers; ++l)
+          for (int k = 0; k < kTopK; ++k) ++counter[size_t(l)][size_t((r + l + salt + 2 * k) % kExperts)];
+    };
+    run_rounds(64, 3);  // the load's calibration: before the first window
+    uint64_t merged_routes = 0;
+    bool merges = true;
+    for (int prompt = 0; prompt < 2; ++prompt) {
+      const auto base = counter;  // the first open request's start
+      run_rounds(kRounds, prompt);
+      std::vector<ProfileLayer> window;
+      for (int l = 0; l < kLayers; ++l) {
+        ProfileLayer layer{{2 * l, 2 * l + 1}, std::vector<uint64_t>(kExperts)};
+        merged_routes += decode_window_routes(base[size_t(l)], counter[size_t(l)], &layer.scores);
+        window.push_back(std::move(layer));
+      }
+      merges = merges && merge_expert_profile(file, print, &window);
+      run_rounds(5, 7);  // a timing probe between the requests: outside every window
+    }
+    std::vector<ProfileLayer> back;
+    for (int l = 0; l < kLayers; ++l) back.push_back({{2 * l, 2 * l + 1}, std::vector<uint64_t>(kExperts)});
+    uint64_t in_file = 0;
+    const bool read = load_expert_profile(file, print, &back);
+    for (const auto& layer : back)
+      for (const uint64_t n : layer.scores) in_file += n;
+    check(merges && read && merged_routes == 19840 && in_file == 19840,
+          "decode profile windows: two replies' 19840 routes in the file, the calibration's and the probe's none");
+    const std::vector<uint16_t> prior(kExperts, 1000);
+    const auto scores = profile_planner_scores(back[0].scores, prior, 2);
+    double sum = 0;
+    for (const double p : scores) sum += p;
+    check(scores.size() == size_t(kExperts) && std::abs(sum - 1) < 1e-12 &&
+              std::abs(scores[0] - double(back[0].scores[0] + 2000) / double(2 * kRounds * kTopK + 2000 * kExperts)) <
+                  1e-12,
+          "decode profile windows: the file holds local routes only, the prior joining the planner's blend once");
+    std::vector<ProfileLayer> other = back;
+    check(!load_expert_profile(file, print + 1, &other) && other[0].scores == back[0].scores,
+          "decode profile windows: another model's fingerprint reads nothing");
+    std::filesystem::remove_all(folder);
+  }
   return flyx::test::finish("hybrid_cache_test");
 }

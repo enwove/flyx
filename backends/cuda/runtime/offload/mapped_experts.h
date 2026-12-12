@@ -217,6 +217,13 @@ public:
     bool biased = false;
     bool gather_r1 = false;
     bool gather_multi = false;
+    // separate: gate (gu_*) and up (up_*) are stored apart (MappedExpertPair::separate), each with planes of its own
+    // in the group (paged_group_offsets: gate's, then up's, then down's), up never read as the second half of a
+    // gate|up matrix.  A gate|up layer's offsets are those of a layout without up's planes.
+    bool separate = false;
+    ExpertMat up_template;
+    size_t up_data_stride = 0, up_scales_stride = 0;
+    size_t up_data_off = 0, up_scales_off = 0, up_rs_off = 0;
   };
   PagedGroupLayout describe_paged_group(const MappedExpertPair& pair, int group_experts) const;
   // Copy logical experts [first_expert, first_expert + count) into `dst` (un-permuting physical slots to logical IDs).
@@ -242,6 +249,20 @@ public:
   int layer_router_hits(const MappedExpertPair& layer, uint64_t* out_distinct, uint64_t* out_rows,
                         uint64_t* per_expert, int32_t n_per_expert) const;
   std::vector<double> layer_prior_scores(const MappedExpertPair& layer) const;
+  // The decode profile for the unified planner (flyx_backend_api::expert_prior_scores): the layer named by its
+  // histogram's key, its file routes blended with the model prior as read_profile blends them, normalized into
+  // out[0..n); false (out untouched) where the layout ranks its own slots (not movable), profiles are off, no file of
+  // this model was read, the file held no route through the layer, or n is not its expert count.
+  bool profile_scores(std::pair<int, int> weights, double* out, size_t n) const;
+  // The unified load's recording of the decode profile (paged::profile_request_boundary), which the request
+  // boundaries here no longer do once the planes moved to the paged runtime: whether a profile file is read and
+  // written at all; a window's decode routes added to the layer's counts awaiting the merge; the layers whose planes
+  // did not move, recorded here as a boundary would (baseline_only: their counts now become the window's start);
+  // and the merge (save_profile: true merged, false kept for the next).
+  bool profile_recording() const { return profiles_enabled_ && !profile_.empty(); }
+  bool add_profile_routes(std::pair<int, int> weights, std::span<const uint64_t> routes);
+  uint64_t record_unmigrated_profile(bool baseline_only);
+  bool flush_profile() { return save_profile(); }
 
 private:
   struct Plane {
@@ -270,12 +291,17 @@ private:
   };
   std::pair<std::vector<Page>, std::vector<Page>> rank_pages(bool priced);
   bool read_profile();
+  // A movable layout's read of the profile for the planner alone (load_profile): profile_blend and profile_local of
+  // every layer, nothing the placement here ranks by (heat, order, warm_start_, has_prior_).
+  void read_profile_blend();
   bool preordered_load_ = false;
   bool exact_layer_counts_ = false;
   bool movable_ = false;
   // The layer (its histogram's key: gate|up or gate, and down) holds `weight`: one of those two or its separately
   // stored up.  Every page move and expert move of a layer takes all of its weights' planes.
   bool holds(std::pair<int, int> layer, int weight) const;
+  // The layer's separately stored up weight (ups_), or -1.
+  int up_weight(std::pair<int, int> layer) const;
   std::map<int, int> ups_;  // a layer's separately stored up, by its gate
   std::map<int, int> move_steps_;
   CudaStream move_stream_;
@@ -317,6 +343,14 @@ private:
     const MappedExpertPair* hybrid_layer = nullptr;
     // The distributions a sole request's prompt end ranked by (its prompt's routes, the prior), for the fit at its end.
     std::vector<double> mix_prompt, mix_prior;
+    // The profile file's counts for the layer as the load read them (profile_scores): their sum (0: no machine
+    // history here, the planner keeps its own seed) and their blend with the prior (read_profile's, kPriorWeight),
+    // normalized (profile_planner_scores; empty where the sum is 0).
+    uint64_t profile_local = 0;
+    std::vector<double> profile_blend;
+    // Its planes moved to the paged runtime (release_layer_planes): the paged recorder reads its counter from there;
+    // record_unmigrated_profile the others.
+    bool profile_migrated = false;
   };
   bool resident(std::pair<int, int> pair, size_t slot) const;
   size_t host_bytes(std::pair<int, int> pair, size_t slot) const;
@@ -332,7 +366,7 @@ private:
   bool record_decode(std::pair<int, int> pair, Histogram& h);
   void observe(bool between_requests = false);
   std::vector<ProfileLayer> profile_layers() const;
-  void save_profile();
+  bool save_profile();
   void select_gather(bool r1_only = false);
   enum class Placement { ColdPrompt, Load, BetweenRequests };
   // Load moves every page the scores ask for; the others the moves that `rows` decode rows are expected to repay

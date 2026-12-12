@@ -232,30 +232,7 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
   // (device when resident/mapped, else host_valid), and route restores to device (when mapped) and host
   // (when unmapped or already host-backed) so subsequent streamed prefill pulls see the restored state.
   auto move_paged = [&](int tid, size_t offset, void* ckpt_host, size_t bytes) {
-    if (bytes == 0) return;
-    auto* m = const_cast<flyx_bmodel*>(s->m);
-    auto& objs = m->paged->objects();
-    const auto& rec = objs.get(tid);
-    const bool dev_mapped = objs.device_range_resident_or_bound(tid, offset, bytes);
-    if (save) {
-      if (dev_mapped) {
-        CK(cudaMemcpyAsync(ckpt_host, objs.current_device_ptr(tid, offset, bytes), bytes, cudaMemcpyDeviceToHost, s->st));
-      } else if (rec.host_range_valid(offset, bytes)) {
-        CK(cudaMemcpyAsync(ckpt_host, rec.host_ptr() + offset, bytes, cudaMemcpyHostToHost, s->st));
-      } else {
-        throw std::logic_error("paged checkpoint save: '" + rec.name + "' range [" + std::to_string(offset) + ", " +
-                               std::to_string(offset + bytes) + ") has neither mapped device pages nor valid host copy");
-      }
-    } else {
-      if (dev_mapped) {
-        CK(cudaMemcpyAsync(objs.current_device_ptr(tid, offset, bytes), ckpt_host, bytes, cudaMemcpyHostToDevice, s->st));
-      }
-      if (!dev_mapped || rec.has_host_copy()) {
-        objs.ensure_host_backing_range(tid, offset, bytes);
-        CK(cudaMemcpyAsync(rec.host_ptr() + offset, ckpt_host, bytes, cudaMemcpyHostToHost, s->st));
-        objs.add_host_valid_range(tid, offset, bytes);
-      }
-    }
+    paged::paged_move(s->m, tid, offset, ckpt_host, bytes, save, s->st);
   };
   if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
     paged::sync_paged_kv_pointers(s->m, s);
@@ -271,9 +248,21 @@ void copy_checkpoint_state(flyx_seq* s, int c, int sl, int pos, bool save, bool 
     move(g.ckp_S[c], g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     move(g.ckp_win[c], g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
+  bool zeroed_synced = false;
   for (auto& sc : s->sconv) {
     const size_t bytes = size_t(sc.w_stride) * sizeof(float);
     if (sc.paged && sc.paged_obj_id >= 0 && s->m->paged) {
+      if (save && pos == 0) {
+        // Position 0's window is the zero state whatever the object holds: an unmapped window may have no home yet (a
+        // fresh owner's) or another sequence's committed copy.  The checkpoint's host bytes are written once nothing
+        // queued on the stream still reads them (a restore of this slot).
+        if (!std::exchange(zeroed_synced, true)) CK(cudaStreamSynchronize(s->st));
+        std::memset(sc.ckp_win[c], 0, bytes);
+        continue;
+      }
+      const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * bytes;
+      if (!save && !s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, size_t(sl) * bytes, bytes))
+        paged::paged_fill_host_window(s->m, sc.paged_obj_id, 0, win_bytes);  // the next pass pulls the whole window
       move_paged(sc.paged_obj_id, size_t(sl) * bytes, sc.ckp_win[c], bytes);
     } else {
       move(sc.ckp_win[c], sc.win + sl * sc.w_stride, bytes);
@@ -472,6 +461,7 @@ void set_params(flyx_seq* s, int position, int anchor, int round) {
   // a slide left would draft from a canvas of text no longer there).
   forget_canvas(s, s->st);
   s->position = position;
+  s->kept_state = position > 0;
   s->round = round;
   for (auto& kb : s->kv) {
     if (kb.paged_draft_id >= 0 && kb.paged_draft_valid_pos > position) {
@@ -504,6 +494,11 @@ void reset_state(flyx_seq* s, int anchor) {
     const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
     if (!sc.paged || paged::paged_range_mapped(s->m, reinterpret_cast<uint8_t*>(sc.win), win_bytes))
       CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
+    // Its committed host copy is the zero state too (the stream was synchronized above): else a checkpoint of the
+    // unmapped window, the next pass's pull or a decode publish's replay (bind_paged_kv) brings back the history the
+    // reset dropped.  Between passes only: a pass's own steps zero the window at position 0 (pass_hooks.cpp).
+    if (sc.paged && sc.paged_obj_id >= 0 && s->m->paged && !s->m->paged->executor().in_pass())
+      paged::paged_zero_host_valid(s->m, sc.paged_obj_id, 0, win_bytes);
   }
   for (auto& mt : s->meta) mt = {};
   s->rope_delta = 0;
@@ -700,6 +695,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
   }
   if (in->n_embeds < 0 || in->n_embeds > n) return fail("prefill_ex: n_embeds out of range");
   if (in->n_embeds > 0 && (!in->embeds || !in->embed_rows)) return fail("prefill_ex: missing embeds or embed_rows");
+  if (in->return_to_decode != 0 && in->return_to_decode != 1) return fail("prefill_ex: return_to_decode is not 0 or 1");
   return guarded([&] {
     check_idle(s, false, /*keep_late=*/true);  // also guarantees the staging buffer is free
     late_before(s, (long long)s->position + n);  // a checkpoint's rings this pass's rows would reach, ahead of it
@@ -716,6 +712,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
       return fail("prefill chunk size out of range for the session's cache rings");
     if (p->pass_by_pass && !p->owned_prefill_alloc && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
       return fail("prefill: the shared buffers are laid out for smaller sub-passes");
+    s->kept_state = true;  // the pass writes the slots from here on, whatever becomes of it
     RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
     if (!p->owned_prefill_alloc) {
       save_prefill_owner(m);
@@ -762,6 +759,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     }
     Pass ps{p, s, n, false, sample_last != 0, sample && certified(s, sample), sample && penalized(sample)};
     ps.v = rows_of(s, bufs);  // the prefill buffers it borrows
+    ps.return_to_decode = in->return_to_decode == 1;
     // A layer-major pass (LayerMajor): each sub-pass's embedding rows counted from its first row, the embeds of
     // sub-pass j at [embed_lo[j], embed_lo[j + 1]) (rows in ascending order, as the engine gives them).
     const bool split = sub_rows > 0 && n > sub_rows;
@@ -950,6 +948,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->mark(s);
     }
     if (s->m->offload) s->m->offload->request_boundary(begin != 0 ? 1 : 0, s->st);
+    // Once the weights are paged the boundary above records nothing: the decode expert profile's window (no-op else).
+    paged::profile_request_boundary(s->m, s, s->st, begin != 0);
     s->expert_probe_rounds = begin && s->m->offload && s->m->offload->maps_experts()
                                  ? std::max(0, s->m->opt.expert_probe_rounds)
                                  : 0;
@@ -2384,6 +2384,15 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   });
 }
 
+// A round whose paged planes the live plan backs with neither device pages nor host reads (paged::paged_round_backed: an
+// OWNER's planes under a plan published for another session) would address unmapped VA and lose the context: refused
+// before submit_round changes anything of the sequence or queues any work.  Kept per plan publish (backing_epoch).
+static int refuse_unbacked_round(flyx_seq* s, const char* what) {
+  std::string why;
+  if (paged::paged_round_backed(s->m, s, &why)) return 0;
+  return guarded([&] { return fail(std::string(what) + ": " + why); });
+}
+
 // A callback that fails after preflight is observed by ready/read, including when more
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
@@ -2391,11 +2400,16 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool take_cold = true) {
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
+    s->kept_state = true;  // the round writes rows from its position on, before read_result moves the position
     // Load-time phase-2 startup probes (round_dispatch, graph_capture) can launch a decode round
     // on a fresh scratch sequence without a preceding prefill pass. Ensure direct KV/ShortConv
     // holds are mapped before the round touches their fixed VAs; seq_free releases them on exit.
     if (s->m->paged && s->m->paged->has_plan()) {
       if (s->m->paged->plan_phase() == 2u && !paged::has_paged_weights(s->m)) {
+        // Under prefill_mu, as launch() maps them and seq_free's drain gives holds back: launch_serial_batch reaches
+        // here with no other mapping, and the holds are the model's (PagedRuntime), not this sequence's.  No caller
+        // holds prefill_mu here (launch released its own; the batch takes it later, after the expert page lock).
+        std::lock_guard<std::mutex> plock(s->m->prefill_mu);
         paged::ensure_direct_kv_mapped(s->m, s, s->st);
       } else if (s->m->paged->plan_phase() == 1u) {
         paged::sync_paged_kv_pointers(s->m, s, /*materialize_draft=*/true, p->width + 1);
@@ -2644,6 +2658,7 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
       return fail_exception(e, "launch: ");
     }
   }
+  if (const int rc = refuse_unbacked_round(s, "launch")) return rc;
   return submit_round(p, s, g);
 }
 
@@ -3062,21 +3077,17 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   std::shared_lock residency(m->residency_mu);
   if (m->residency_failed) return fail("launch_batch: unusable weight residency");
   m->residency_barrier.store(nullptr);
-  auto validate = [&](int i) {
-    if (plans[i]->phase != FLYX_PHASE_ROUND || seqs[i]->m != m)
-      return fail("launch_batch: round plans of the sequences' model");
-    for (int j = 0; j < i; ++j)
-      if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
-    // Its cold experts' failure, left for its own launch to take and report (one not taken here would be taken by its
-    // submission, after the members before it went out).
-    if (m->offload && m->offload->cold_error_pending(seqs[i]))
-      return fail("launch_batch: a sequence whose cold experts failed");
-    return validate_round(plans[i], seqs[i], gens[i]);
-  };
   // Each member's paged K/V and Strata draft pointers bound under the decode plan before anything reads them
   // (shares_round asks each sequence's strata_phase, which its draft's pointers decide); its Strata scratch sized by
   // its own rows, as its own round's (submit_round) and its strata attention in a batch's (check_strata_rows) are.
+  // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes), as a CUDA failure
+  // does: the C ABI's error, before any member's round goes out.
   if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+    // Every member's planes backed before any member's sync, which materializes its Strata draft from them (validate
+    // asks each again: the answer is kept per plan publish).
+    for (int i = 0; i < n; ++i)
+      if (seqs[i]->m == m && plans[i]->phase == FLYX_PHASE_ROUND)
+        if (const int rc = refuse_unbacked_round(seqs[i], "launch_batch")) return rc;
     if (const int rc = guarded([&] {
           for (int i = 0; i < n; ++i)
             if (seqs[i]->m == m && plans[i]->phase == FLYX_PHASE_ROUND)
@@ -3091,8 +3102,25 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // model's stack (shares_round).
   // (run_batch's own rows, in a model without a stack of relative-position attention or of hyper-connections:
   // the rounds of a plan with a block they do not take run one after the other too, batch_takes.)
-  if (!m->batch || (m->offload && !m->offload->allows_batched_rounds()) || serial_batch_model(m) ||
-      !shares_round(plans, seqs, gens, n) || (!shared_stack(m) && !batch_takes(plans[0])))
+  const bool serial = !m->batch || (m->offload && !m->offload->allows_batched_rounds()) || serial_batch_model(m) ||
+                      !shares_round(plans, seqs, gens, n) || (!shared_stack(m) && !batch_takes(plans[0]));
+  // One by one, submit_round maps a load-time sequence's planes itself (phase 2, no paged weights) before its round.
+  const bool maps_direct = serial && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 2u &&
+                           !paged::has_paged_weights(m);
+  auto validate = [&](int i) {
+    if (plans[i]->phase != FLYX_PHASE_ROUND || seqs[i]->m != m)
+      return fail("launch_batch: round plans of the sequences' model");
+    for (int j = 0; j < i; ++j)
+      if (seqs[j] == seqs[i]) return fail("launch_batch: a sequence twice");
+    // Its cold experts' failure, left for its own launch to take and report (one not taken here would be taken by its
+    // submission, after the members before it went out).
+    if (m->offload && m->offload->cold_error_pending(seqs[i]))
+      return fail("launch_batch: a sequence whose cold experts failed");
+    if (const int rc = validate_round(plans[i], seqs[i], gens[i])) return rc;
+    // Every member's planes backed before the first member's round (or sync) goes out.
+    return maps_direct ? 0 : refuse_unbacked_round(seqs[i], "launch_batch");
+  };
+  if (serial)
     return launch_serial_batch(
         n, validate, [&](int i) { return submit_round(plans[i], seqs[i], gens[i], false); },
         [&](int i) { seqs[i]->failed_launch = g_error; });
@@ -3161,6 +3189,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     for (int i = 0, at = 0; i < n; ++i) {
       const int idx = ord[i];
       flyx_seq* s = seqs[idx];
+      s->kept_state = true;  // as submit_round: the round writes rows from its position on
       if (s->bus_bill) s->bus_bill->launch(false);
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
@@ -3514,6 +3543,9 @@ int set_reply(flyx_seq* s, const int32_t* tokens, int32_t n) {
 
 int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   if (!s) return no_sequence("rewind");
+  // As prefill and launch: a rewind writes the slots' state and reads the paged bindings, so no resource publish
+  // (set_resource_plan, residency_mu exclusive) runs beside it.
+  std::shared_lock residency(s->m->residency_mu);
   return guarded([&] {
     check_idle(s, true);
     s->failed_launch.clear();
@@ -3559,6 +3591,15 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
         if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
           paged::sync_paged_kv_pointers(s->m, s);
         }
+        // A paged window without device pages under the published plan (another session's, or one keeping it off the
+        // device): the fold's kernel cannot read it, so no rollback, as a window a ring no longer holds.
+        for (const ShortConvBuf& sc : s->sconv) {
+          const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+          if (sc.paged && paged::paged_range_unmapped(s->m, reinterpret_cast<const uint8_t*>(sc.win), win_bytes)) {
+            reset_state(s, anchor);
+            return 0;
+          }
+        }
         if (s->sconv_alike) {
           const ShortConvBuf& f = s->sconv[0];
           shortconv_fold(s->sconv_layers, int(s->sconv.size()), f.w_stride, f.r_stride, kSlotExplicit + sl,
@@ -3593,6 +3634,9 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
 int checkpoint(flyx_seq* s, int32_t c) {
   if (!s) return no_sequence("checkpoint");
   if (c < 0 || c >= FLYX_CHECKPOINTS) return fail("bad checkpoint slot");
+  // As rewind: copy_checkpoint_state reads the paged bindings, so no resource publish (set_resource_plan,
+  // residency_mu exclusive) runs beside it.
+  std::shared_lock residency(s->m->residency_mu);
   return guarded([&] {
     check_idle(s, false, /*keep_late=*/true);
     s->ckp_late[c] = {};  // the slot's last checkpoint, its rings copied or not, gives way to this one
@@ -3620,6 +3664,8 @@ int checkpoint(flyx_seq* s, int32_t c) {
     // a pass that went on past the position (snap) no longer promises.
     const bool late = !snap && s->ckp_room > 0;
     copy_checkpoint_state(s, c, sl, pos, true, snap, late ? CkpPart::now : CkpPart::all);
+    sync_stream(s);  // the checkpoint's copies are done before its bytes are the caller's (as snapshot_save's), so
+                     // a publish after this lock goes cannot unmap under a copy still reading the bindings
     if (late) s->ckp_late[c] = {true, pos};
     s->dring.keep(c, pos);
     s->ckp[c].valid = true;
@@ -3649,6 +3695,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return -1;
   // The checkpoint keeps no drafter window of its own: what the ring held of it, a later position overwrote.
   if (!s->dring.kept(c)) return fail("restore: the drafter's window of that checkpoint is no longer in its ring");
+  std::shared_lock residency(s->m->residency_mu);  // as rewind
   return guarded([&] {
     check_idle(s, true);
     s->failed_launch.clear();
@@ -3657,6 +3704,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     // before its overwrite reaches host bookkeeping, so that layout requires a full snapshot or reset.
     if (failed && (s->dring.slots() || s->ckp[c].pos > s->position))
       return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
+    s->kept_state = true;  // the checkpoint's state goes onto the slots before set_params settles the position
     // Flush any uncommitted round rows to host memory and drop stale cached groups before restoring the
     // checkpoint's exact-window ring slots.
     s->qsa_resync(s->position, s->ckp[c].pos, s->ckp[c].pos);
@@ -3797,17 +3845,71 @@ uint64_t snapshot_size(const flyx_seq* s, int begin, int pos, int flags) {
   return n;
 }
 
+// A range of a paged K/V plane or ShortConv window a snapshot copies, named by its object and its offset there (the
+// binding's own layout: the K or V data plane, its FP8 scale plane at paged_*_scale_off, a ring's slots, a window's round
+// slot), never by looking its address up.
+struct PagedSpan {
+  int tid = -1;
+  size_t offset = 0;
+  size_t bytes = 0;
+};
+
+// What a snapshot's dry walk (snapshot_parts with a probe) finds before any byte moves.
+struct SnapshotProbe {
+  std::string unmapped;          // the first range of a paged object addressed directly without device pages behind it
+  std::vector<PagedSpan> paged;  // the routed ranges, in walk order: their homes (save) or targets (load) checked next
+  std::vector<PagedSpan> windows;  // the routed ShortConv round slots a load writes (their windows: paged_fill_host_window)
+};
+
+// The K/V cache's planes are its visit's ObjectTable objects bound as the sequence's own layout, at the object's live
+// base (sync_paged_kv_pointers just ran): a snapshot routes their ranges by object (paged::paged_move), so a plane without
+// device pages is read from, or restored into, the host copy the passes pull.  Not routed (copied through their pointers
+// as before, refused when unmapped): host_read planes, sparse staging (pageable), hosted QSA, split FP8 scales, a cache
+// whose pointers are not the objects' bases.
+bool kv_routed(const flyx_seq* s, const KvBuf& b, const KvSpec& k) {
+  if (!s->m->paged || b.paged_k_id < 0 || b.paged_v_id < 0 || b.pageable || b.qsa_host() || b.paged_kv_host_read ||
+      b.ks_host || b.vk || k.layers != 1)
+    return false;
+  const paged::ObjectTable& objs = s->m->paged->objects();
+  uint8_t* kb = objs.current_device_base_ptr(b.paged_k_id);
+  uint8_t* vb = objs.current_device_base_ptr(b.paged_v_id);
+  if (static_cast<uint8_t*>(b.k) != kb || static_cast<uint8_t*>(b.v) != vb) return false;
+  if (!k.fp8) return true;
+  return b.paged_k_scale_off > 0 && b.paged_v_scale_off > 0 &&
+         reinterpret_cast<uint8_t*>(b.ks) == kb + b.paged_k_scale_off &&
+         reinterpret_cast<uint8_t*>(b.vs) == vb + b.paged_v_scale_off;
+}
+
+bool sconv_routed(const flyx_seq* s, const ShortConvBuf& sc) {
+  return s->m->paged && sc.paged && sc.paged_obj_id >= 0 &&
+         reinterpret_cast<uint8_t*>(sc.win) == s->m->paged->objects().current_device_base_ptr(sc.paged_obj_id);
+}
+
 // Every part of a snapshot of the state at `pos`, between the host pieces and the device in the layout above.
 // Saving reads checkpoint c's recurrent part; loading writes the current round slot's, as restore() does.
-void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCursor& host, bool save) {
-  auto copy = [&](void* dev, size_t bytes) {
+// probe (non-null): copies nothing, touches neither the host pieces nor the stream nor any object; names the first device
+// range the copies would address directly in a paged object without device pages behind it (a copy through unmapped VA
+// would fault the context), and lists the routed ranges, whose homes or targets the caller checks before any byte moves.
+void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCursor& host, bool save,
+                    SnapshotProbe* probe = nullptr) {
+  auto copy = [&](void* dev, size_t bytes, PagedSpan span = {}) {
+    if (bytes == 0) return;
+    span.bytes = bytes;
+    if (probe) {
+      if (span.tid >= 0) probe->paged.push_back(span);
+      else if (probe->unmapped.empty() && paged::paged_range_unmapped(s->m, static_cast<const uint8_t*>(dev), bytes))
+        probe->unmapped = std::to_string(bytes) + " B at " + std::to_string(reinterpret_cast<uintptr_t>(dev));
+      return;
+    }
     host.take(bytes, [&](uint8_t* h, uint64_t o, uint64_t len) {
+      if (span.tid >= 0) return paged::paged_move(s->m, span.tid, span.offset + o, h, len, save, s->st);
       uint8_t* d = static_cast<uint8_t*>(dev) + o;
       // cudaMemcpyDefault: the checkpoints' recurrent part is in host memory, the K/V on the device
       CK(cudaMemcpyAsync(save ? static_cast<void*>(h) : static_cast<void*>(d), save ? static_cast<const void*>(d) : h,
                          len, cudaMemcpyDefault, s->st));
     });
   };
+  const bool unmapped = probe != nullptr;  // the walk's host-memory parts below copy nothing in a probe
   for (const IndexBuf& ib : s->index_bufs) {
     const int g_begin = begin / ib.group, g_end = pos / ib.group;
     const int tail = pos % ib.group;
@@ -3831,7 +3933,9 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     const int first = b.ring ? 0 : begin, end = b.ring ? std::min(pos, b.ring) : pos;
     const int slots = b.ring ? b.ring : s->cap;
     const size_t elem = k.fp8 ? 1 : sizeof(kv16), width = size_t(k.nkv) * k.hd;
+    const bool routed = kv_routed(s, b, k);
     auto copy_page = [&](void* ptr, size_t bytes) {
+      if (unmapped) return;  // pageable host pages
       if (save && !host_synced) {
         sync_stream(s);  // ensure prior stream writes (flush_page_prefill) completed before CPU reads pageable RAM
         host_synced = true;
@@ -3966,6 +4070,17 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
         }
         const size_t offset = (size_t(l) * b.layer_stride + size_t(first) * width) * elem;
         const size_t bytes = size_t(end - first) * width * elem;
+        if (routed) {  // the planes' data from offset 0, its scales from paged_*_scale_off (kv_plane_fit.h)
+          copy(static_cast<uint8_t*>(b.k) + offset, bytes, {b.paged_k_id, offset});
+          copy(static_cast<uint8_t*>(b.v) + offset, bytes, {b.paged_v_id, offset});
+          if (k.fp8) {
+            const size_t sc_off = (size_t(l) * slots + first) * k.nkv * sizeof(float);
+            const size_t sc_bytes = size_t(end - first) * k.nkv * sizeof(float);
+            copy(reinterpret_cast<uint8_t*>(b.ks) + sc_off, sc_bytes, {b.paged_k_id, b.paged_k_scale_off + sc_off});
+            copy(reinterpret_cast<uint8_t*>(b.vs) + sc_off, sc_bytes, {b.paged_v_id, b.paged_v_scale_off + sc_off});
+          }
+          continue;
+        }
         copy(static_cast<uint8_t*>(b.k) + offset, bytes);
         copy(static_cast<uint8_t*>(b.v) + offset, bytes);
         if (k.fp8 && b.ks_host) {  // the device part's scales, then the others' from host memory
@@ -3990,7 +4105,9 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
       const int file_words = strata_words(k.hd, b.bits);
       const size_t codes = size_t(strata_span(pos) - tile_begin) * k.nkv * file_words * sizeof(uint32_t);
       const size_t scales = size_t(pos - begin) * k.nkv * sizeof(__half2);
-      if (b.words != file_words) {  // a permanently hosted 256d three-bit copy, saved and loaded in canonical form
+      if (unmapped && b.words != file_words) {
+        // the hosted copy's codes are host memory, read by the CPU: nothing to probe
+      } else if (b.words != file_words) {  // a permanently hosted 256d three-bit copy, saved and loaded in canonical form
         if (!host_synced) {
           sync_stream(s);  // finish any queued copy_home / stream writes before CPU accesses b.kq / b.vq
           host_synced = true;
@@ -4014,35 +4131,55 @@ void snapshot_parts(flyx_seq* s, int c, int begin, int pos, int flags, HostCurso
     copy(save ? g.ckp_S[c] : g.S + sl * g.s_stride, g.s_stride * sizeof(float));
     copy(save ? g.ckp_win[c] : g.win + sl * g.w_stride, g.w_stride * sizeof(float));
   }
-  for (ShortConvBuf& sc : s->sconv)
-    copy(save ? sc.ckp_win[c] : sc.win + sl * sc.w_stride, sc.w_stride * sizeof(float));
+  for (ShortConvBuf& sc : s->sconv) {
+    const size_t bytes = sc.w_stride * sizeof(float);
+    if (!save && sconv_routed(s, sc)) {  // the current round slot of the window's object
+      copy(sc.win + sl * sc.w_stride, bytes, {sc.paged_obj_id, size_t(sl) * bytes});
+      if (probe) probe->windows.push_back({sc.paged_obj_id, size_t(sl) * bytes, bytes});
+      continue;
+    }
+    copy(save ? sc.ckp_win[c] : sc.win + sl * sc.w_stride, bytes);
+  }
   const size_t w = size_t(s->m->states.ring_width) * sizeof(float);
   if (w && pos > 0) copy(save ? s->ring_ckp[c] : s->ring + size_t((pos - 1) % kHring) * (w / sizeof(float)), w);
-  else if (w && save)  // no row before position 0
+  else if (w && save && !unmapped)  // no row before position 0
     host.take(w, [](uint8_t* h, uint64_t, uint64_t len) { std::memset(h, 0, len); });
   if ((flags & kSnapshotHasHead) && s->m->hidden > 0)
     copy(save ? s->head_ckp[c] : s->head_h, size_t(s->m->hidden) * sizeof(float));
 }
 
-}  // namespace
-
-int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
-  if (!s) return no_sequence("snapshot_bytes");
+// snapshot_bytes with residency_mu shared already held: snapshot_save takes that one lock for its size call and
+// its copy, never a recursive second lock on the same shared_mutex.
+int snapshot_bytes_locked(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
   if (c < 0 || c >= FLYX_CHECKPOINTS || !s->ckp[c].valid) return fail("no checkpoint in that slot");
   if (begin < 0 || begin > s->ckp[c].pos) return fail("snapshot starts outside the checkpoint");
   // A drafter's context ring is saved as its slots are now: the checkpoint's window must still be there.
   if (!s->dring.kept(c)) return fail("snapshot: the drafter's window of that checkpoint is no longer in its ring");
   if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
-    paged::sync_paged_kv_pointers(s->m, s);
+    // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes): the C ABI's error.
+    if (const int rc = guarded([&] { return paged::sync_paged_kv_pointers(s->m, s), 0; })) return rc;
   }
   const int flags = s->ckp[c].has_head ? kSnapshotHasHead : 0;
   *out = snapshot_size(s, begin, s->ckp[c].pos, flags);
   return 0;
 }
 
+}  // namespace
+
+int snapshot_bytes(flyx_seq* s, int32_t c, int32_t begin, uint64_t* out) {
+  if (!s) return no_sequence("snapshot_bytes");
+  std::shared_lock residency(s->m->residency_mu);  // as rewind: sync_paged_kv_pointers reads the paged bindings
+  return snapshot_bytes_locked(s, c, begin, out);
+}
+
 int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes) {
+  if (!s) return no_sequence("snapshot_bytes");
+  // One shared lock for the size call (the unlocked inner, snapshot_bytes_locked) and the copy below:
+  // sync_paged_kv_pointers, materialize_strata and snapshot_parts read the bindings, and the guarded body ends
+  // in sync_stream, so nothing this call queued still reads them once the lock goes.
+  std::shared_lock residency(s->m->residency_mu);
   uint64_t need = 0;
-  if (snapshot_bytes(s, c, begin, &need) != 0) return -1;
+  if (const int rc = snapshot_bytes_locked(s, c, begin, &need)) return rc;
   const int pos = s->ckp[c].pos;
   if (bytes < need || !pieces_hold(dst, need))
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
@@ -4070,6 +4207,20 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     host.put(&h, sizeof h);
     s->copy_home(false);  // the copy saved from its host home
     s->qsa_settle(s->position);  // QSA layers' K/V saved from host memory
+    // Before any byte moves: the pointers the copies read directly, none in a paged object without device pages (a copy
+    // through unmapped VA would fault the context); and every routed plane range read from where it lives now, its device
+    // pages or the host copy the passes committed (an OWNER session before its own plan is published, a plan keeping
+    // the planes off the device), never a range with neither.
+    SnapshotProbe probe;
+    snapshot_parts(s, c, begin, pos, flags, host, true, &probe);
+    if (!probe.unmapped.empty())
+      return sync_stream(s), fail("snapshot_save: the sequence's paged K/V or ShortConv bytes (" + probe.unmapped +
+                  ") have no device pages under the published plan; save after a plan that maps them is published");
+    for (const PagedSpan& p : probe.paged)
+      if (paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
+        return sync_stream(s), fail("snapshot_save: paged object '" + s->m->paged->objects().get(p.tid).name +
+                                    "' range [" + std::to_string(p.offset) + ", " + std::to_string(p.offset + p.bytes) +
+                                    ") has neither device pages nor a committed host copy; nothing was saved");
     snapshot_parts(s, c, begin, pos, flags, host, true);
     sync_stream(s);
     return pos;
@@ -4078,8 +4229,10 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
 
 int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor) {
   if (!s) return no_sequence("snapshot_load");
+  std::shared_lock residency(s->m->residency_mu);  // as rewind
   if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
-    paged::sync_paged_kv_pointers(s->m, s);
+    // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes): the C ABI's error.
+    if (const int rc = guarded([&] { return paged::sync_paged_kv_pointers(s->m, s), 0; })) return rc;
   }
   SnapshotHeader h{};
   std::string err;
@@ -4096,7 +4249,62 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     return fail(err);
   return guarded([&] {
     check_idle(s, h.begin == 0);
+    {
+      // Before any state or byte changes: every range the load writes through a pointer has device pages (a paged
+      // object's range without them, not routed below, refuses the load and leaves the sequence as it was).
+      HostCursor probe_cursor{src, sizeof h};
+      SnapshotProbe probe;
+      snapshot_parts(s, -1, h.begin, h.pos, h.flags, probe_cursor, false, &probe);
+      if (!probe.unmapped.empty())
+        return fail("snapshot_load: the sequence's paged K/V or ShortConv bytes (" + probe.unmapped +
+                    ") have no device pages under the published plan; load after a plan that maps them is published");
+      // Routed planes (kv_routed, sconv_routed) are written where they live now (paged::paged_load_targets): their device
+      // pages, and the host copy the next pass pulls or a publish replays.  A delta keeps [0, begin): each routed plane
+      // must hold it somewhere, else the load would leave a sequence missing its prefix.
+      if (h.begin > 0) {
+        for (size_t i = 0; i < s->kv.size(); ++i) {
+          const KvBuf& b = s->kv[i];
+          const KvSpec& k = s->m->states.kv[i];
+          if (b.ring || !kv_routed(s, b, k)) continue;
+          const size_t data = size_t(h.begin) * b.row, sc = size_t(h.begin) * size_t(k.nkv) * sizeof(float);
+          const PagedSpan prefix[] = {{b.paged_k_id, 0, data},
+                                      {b.paged_v_id, 0, data},
+                                      {b.paged_k_id, b.paged_k_scale_off, k.fp8 ? sc : 0},
+                                      {b.paged_v_id, b.paged_v_scale_off, k.fp8 ? sc : 0}};
+          for (const PagedSpan& p : prefix)
+            if (p.bytes && paged::paged_range_home(s->m, p.tid, p.offset, p.bytes) == paged::PagedHome::none)
+              return fail("snapshot_load: a delta from " + std::to_string(h.begin) + " keeps paged object '" +
+                          s->m->paged->objects().get(p.tid).name + "' range [" + std::to_string(p.offset) + ", " +
+                          std::to_string(p.offset + p.bytes) +
+                          "), which has neither device pages nor a committed host copy; load a whole snapshot");
+        }
+      }
+      // The host pages the routed writes need, before any of them: a refusal for want of host memory leaves every byte
+      // and every valid range as it was (backing the table's pools give the object, as a streamed pass's write-back).
+      const paged::ObjectTable* objs = s->m->paged ? &s->m->paged->objects() : nullptr;
+      std::vector<std::pair<int, size_t>> fill;  // windows' objects and bytes
+      try {
+        for (const PagedSpan& p : probe.paged) {
+          const bool mapped = objs->device_range_resident_or_bound(p.tid, p.offset, p.bytes);
+          if (paged::paged_load_targets(mapped, objs->get(p.tid).has_host_copy()).host)
+            paged::paged_ensure_host(s->m, p.tid, p.offset, p.bytes);
+        }
+        for (const PagedSpan& w : probe.windows) {
+          // A window whose round slot is unmapped (as copy_checkpoint_state's restore): the next pass pulls it whole, so
+          // the slots the load does not write become the zero state.
+          if (objs->device_range_resident_or_bound(w.tid, w.offset, w.bytes)) continue;
+          const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * w.bytes;
+          paged::paged_ensure_host(s->m, w.tid, 0, win_bytes);
+          fill.push_back({w.tid, win_bytes});
+        }
+      } catch (const std::exception& e) {
+        return fail(std::string("snapshot_load: no host pages for the paged K/V or ShortConv bytes the load restores "
+                                "without device pages (") + e.what() + "); nothing was loaded");
+      }
+      for (const auto& [tid, win_bytes] : fill) paged::paged_fill_host_window(s->m, tid, 0, win_bytes);
+    }
     s->failed_launch.clear();
+    s->kept_state = true;  // the load writes the slots before set_params settles the position
     HostCursor host{src, sizeof h};
     s->copy_home(false);  // the copy loaded to its host home, every position changed
     s->dring.replacing();  // a ring's every slot

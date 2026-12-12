@@ -1541,6 +1541,121 @@ void per_request_forced_width_new_planner() {
   }
 }
 
+// A wrapper around cpu_ref whose open records whether the core offered it reads (flyx_file_reads) and takes
+// one tensor range through them: the unified load's real open must hand the backend a working reads object
+// when load_reads is on, and none when off. (cpu_ref has no exact/pinned hooks, so this exercises the
+// FLYX_USE_NEW_PLANNER open's api_->open branch; the CUDA exact branch is covered by the *_load_reads goldens.)
+struct LoadReadsMock {
+  const flyx_backend_api* cpu = nullptr;
+  int opens = 0;
+  int opens_offered = 0;
+  int tickets_attempted = 0;
+  int served_bad = 0;  // a waited buffer whose bytes differed from the mapping's
+};
+LoadReadsMock g_load_reads_mock;
+flyx_backend_api g_load_reads_api;
+
+int load_reads_mock_open(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
+  ++g_load_reads_mock.opens;
+  const flyx_file_reads* reads = opts ? opts->file_reads : nullptr;
+  if (reads) {
+    ++g_load_reads_mock.opens_offered;
+    for (int i = 0; desc && i < desc->n_weights; ++i) {
+      const flyx_tensor_view* v = desc->weights[i].t;
+      if (!v || !v->data || !v->nbytes || v->nbytes > FLYX_FILE_READS_MAX_BYTES) continue;
+      const int64_t ticket = reads->begin(reads->ctx, v->data, v->nbytes);
+      if (!ticket) continue;
+      ++g_load_reads_mock.tickets_attempted;
+      const void* p = reads->wait(reads->ctx, ticket);
+      if (p && std::memcmp(p, v->data, size_t(v->nbytes)) != 0) ++g_load_reads_mock.served_bad;
+      reads->end(reads->ctx, ticket);
+      break;
+    }
+  }
+  return g_load_reads_mock.cpu->open(desc, opts, out);
+}
+
+const flyx_backend_api* load_reads_mock_entry() { return &g_load_reads_api; }
+
+void unified_load_reads_passed_to_backend() {
+  const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "flyx-new-planner-load-reads";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() {
+      std::error_code e;
+      std::filesystem::remove_all(dir, e);
+    }
+  } cleanup{tmp_dir};
+  const std::string model_path = (tmp_dir / "tiny_llama_load_reads.flyx").string();
+  check(flyx::testing::write_file(model_path, build_tiny_decoder_flyx()),
+        "unified load reads: write tiny Llama .flyx file");
+  ScopedEnv strata_guard(env::kStrataProfileDir, (tmp_dir / "strata_cache").string().c_str());
+
+  EngineOptions eo;
+  eo.backend = "cpu_ref";
+  eo.max_ctx = 128;
+  eo.ctx_given = true;
+  eo.prefill_chunk = 64;
+  eo.speculative = false;
+  const std::vector<std::pair<std::string, std::string>> stage_kernels = {
+      {"attn_qkv", "cpu_ref"}, {"attn_gpu", "cpu_ref"}, {"attn_o", "cpu_ref"}, {"kv_writeback", "cpu_ref"},
+      {"ffn", "cpu_ref"},
+  };
+  const plan::SpeedTable speed =
+      build_real_model_speed_table(model_path, 1, 64, 128, stage_kernels, /*gpu_layers=*/0);
+
+  Engine ref;
+  {
+    ScopedEnv off_guard(env::kUseNewPlanner, nullptr);
+    std::string err;
+    check(ref.load(model_path, eo, &err), "unified load reads: reference cpu_ref load (" + err + ")");
+  }
+  g_load_reads_mock.cpu = ref.api();
+  check(g_load_reads_mock.cpu && g_load_reads_mock.cpu->open, "unified load reads: cpu_ref api in hand");
+  if (!g_load_reads_mock.cpu || !g_load_reads_mock.cpu->open) return;
+  g_load_reads_api = *g_load_reads_mock.cpu;
+  g_load_reads_api.name = "test-load-reads";
+  g_load_reads_api.open = load_reads_mock_open;
+  register_builtin_backend("test-load-reads", load_reads_mock_entry);
+
+  auto load_mock = [&](int reads, Engine* e, std::string* err) {
+    EngineOptions o = eo;
+    o.backend = "test-load-reads";
+    o.load_reads = reads;
+    ScopedEnv on_guard(env::kUseNewPlanner, "1");
+    e->set_speed_table_for_test(speed, stage_kernels);
+    return e->load(model_path, o, err);
+  };
+  {
+    g_load_reads_mock = LoadReadsMock{g_load_reads_mock.cpu};
+    Engine e;
+    std::string err;
+    check(load_mock(1, &e, &err), "unified load reads on: loads (" + err + ")");
+    check(e.new_planner_active(), "unified load reads on: the new-planner load ran");
+    check(g_load_reads_mock.opens >= 1 && g_load_reads_mock.opens_offered == g_load_reads_mock.opens,
+          "unified load reads on: every backend open was offered the core's reads (opens=" +
+              std::to_string(g_load_reads_mock.opens) +
+              ", offered=" + std::to_string(g_load_reads_mock.opens_offered) + ")");
+    check(g_load_reads_mock.tickets_attempted >= 1 && g_load_reads_mock.served_bad == 0,
+          "unified load reads on: the backend took a range through the reads, bytes identical");
+    check(e.load_reads().offered, "unified load reads on: Engine records the offered reads");
+    check(e.load_reads().report.untaken == 0, "unified load reads on: no begun range left untaken");
+  }
+  {
+    g_load_reads_mock = LoadReadsMock{g_load_reads_mock.cpu};
+    Engine e;
+    std::string err;
+    check(load_mock(-1, &e, &err), "unified load reads off: loads (" + err + ")");
+    check(g_load_reads_mock.opens >= 1 && g_load_reads_mock.opens_offered == 0 &&
+              g_load_reads_mock.tickets_attempted == 0,
+          "unified load reads off: no backend open was offered the reads");
+    check(!e.load_reads().offered, "unified load reads off: Engine records none offered");
+  }
+}
+
 void real_engine_load_cpu_ref_end_to_end() {
   const std::filesystem::path tmp_dir =
       std::filesystem::temp_directory_path() / "flyx-new-planner-cpu-e2e";
@@ -2664,7 +2779,7 @@ void blocking4_round2_alignment_mismatch_and_legal_width_e2e() {
 }
 
 void opened_batch_rows_answer_e2e() {
-  // The opened backend's batch_rows() (ABI 112: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS) on the load of Probe 4b above:
+  // The opened backend's batch_rows() (ABI 114: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS) on the load of Probe 4b above:
   // - an answer outside that range -> MUST refuse, naming the answer and the range, and tear the opened backend down;
   // - an answer inside it -> loads cleanly, and Engine::batch_rows() is the answer.
   const std::filesystem::path tmp_dir =
@@ -5411,6 +5526,7 @@ int main() {
   blocking3_no_hidden_retry_and_demoted_drafters();
   blocking4_post_open_readiness_and_disk_only();
   backlog5_and_6_originating_reason_and_borrow_helper();
+  unified_load_reads_passed_to_backend();
   real_engine_load_cpu_ref_end_to_end();
   per_request_forced_width_new_planner();
   blocking1_round2_live_headroom_and_opened_bill();

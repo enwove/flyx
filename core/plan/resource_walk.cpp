@@ -490,26 +490,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       int a, b;
       size_t first_use, last_use;
     };
-    std::vector<Run> runs;
-    for (size_t i = 0; i < uses.size(); ++i) {
-      if (!runs.empty() && (hold || uses[i].step == runs.back().b + 1)) {
-        runs.back().b = uses[i].step;
-        runs.back().last_use = i;
-      } else {
-        runs.push_back({uses[i].step, uses[i].step, i, i});
-      }
-    }
-    std::vector<uint64_t> run_begin(runs.size(), 0), run_bytes(runs.size(), 0);
-    std::vector<uint64_t> run_w_begin(runs.size(), 0), run_w_bytes(runs.size(), 0);
-    std::vector<bool> run_writes(runs.size(), false);
-    std::vector<bool> run_multi_plane(runs.size(), false);
-    std::vector<std::vector<Interval>> run_read_ivs(runs.size());
-    std::vector<std::vector<Interval>> run_pre_write_ivs(runs.size());
-    std::vector<std::vector<Interval>> run_write_ivs(runs.size());
-    // The first write of each run, in step order: bytes of the read union before it are the only bytes a first
-    // (or write-less) run may legitimately pull, because the rest is produced on the device during the run
-    // (growing KV, ShortConv state).  Absent: no write in the run, so the whole read union precedes any write.
-    std::vector<std::optional<uint64_t>> run_first_write_begin(runs.size());
     auto add_minus_written = [&](std::vector<Interval>& dst, uint64_t lo, uint64_t hi,
                                  const std::vector<Interval>& written) {
       if (hi <= lo) return;
@@ -523,6 +503,186 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       }
       if (cur < hi) merge_into(dst, cur, hi);
     };
+    // The pull intervals a prospective run (whole use range [first, last]) would emit given the host-valid
+    // ranges before it: host-valid bytes inside its read union plus the bytes it reads before its first write
+    // (the same candidate the emission loop below builds per final run).  Empty means the run allocates only.
+    auto pull_candidate = [&](size_t first, size_t last, const std::vector<Interval>& host_before,
+                              bool is_first_run) -> std::vector<Interval> {
+      uint64_t rb = 0, re = 0;
+      bool has_r = false, multi = false, has_first_write = false;
+      uint64_t first_write_begin = 0;
+      for (size_t i = first; i <= last; ++i) {
+        if (!uses[i].sub_ranges.empty()) multi = true;
+        if (uses[i].read_end > uses[i].read_begin) {
+          if (!has_r) {
+            rb = uses[i].read_begin;
+            re = uses[i].read_end;
+            has_r = true;
+          } else {
+            rb = std::min(rb, uses[i].read_begin);
+            re = std::max(re, uses[i].read_end);
+          }
+        }
+        if (uses[i].has_write && !has_first_write) {
+          first_write_begin = uses[i].write_begin;
+          has_first_write = true;
+        }
+      }
+      if (!has_r) return {};
+      std::vector<Interval> candidate;
+      if (multi) {
+        std::vector<Interval> read_ivs, pre_write_ivs, write_ivs, written_so_far;
+        const auto process_sub = [&](const SubUseRange& sr) {
+          if (sr.r_end > sr.r_begin) {
+            merge_into(read_ivs, sr.r_begin, sr.r_end);
+            if (!sr.has_write) {
+              add_minus_written(pre_write_ivs, sr.r_begin, sr.r_end, written_so_far);
+            } else {
+              if (sr.w_begin > sr.r_begin) {
+                add_minus_written(pre_write_ivs, sr.r_begin, std::min(sr.r_end, sr.w_begin), written_so_far);
+              }
+              if (sr.w_end < sr.r_end) {
+                add_minus_written(pre_write_ivs, std::max(sr.r_begin, sr.w_end), sr.r_end, written_so_far);
+              }
+            }
+          }
+          if (sr.has_write && sr.w_end > sr.w_begin) {
+            merge_into(written_so_far, sr.w_begin, sr.w_end);
+            merge_into(write_ivs, sr.w_begin, sr.w_end);
+          }
+        };
+        for (size_t i = first; i <= last; ++i) {
+          if (!uses[i].sub_ranges.empty()) {
+            for (const SubUseRange& sr : uses[i].sub_ranges) process_sub(sr);
+          } else {
+            process_sub({uses[i].read_begin, uses[i].read_end, uses[i].has_write, uses[i].write_begin,
+                         uses[i].write_end});
+          }
+        }
+        for (const Interval& v : host_before) {
+          for (const Interval& rd : read_ivs) {
+            const uint64_t b = std::max(v.first, rd.first), e = std::min(v.second, rd.second);
+            if (b < e) {
+              if (is_first_run && o.prior_host_valid_bytes > 0) {
+                add_minus_written(candidate, b, e, write_ivs);
+              } else {
+                merge_into(candidate, b, e);
+              }
+            }
+          }
+        }
+        for (const Interval& pw : pre_write_ivs) merge_into(candidate, pw.first, pw.second);
+      } else {
+        for (const Interval& v : host_before) {
+          const uint64_t b = std::max(v.first, rb), e = std::min(v.second, re);
+          if (b < e) merge_into(candidate, b, e);
+        }
+        const uint64_t prefix_end = has_first_write ? std::min(first_write_begin, re) : re;
+        if (rb < prefix_end) merge_into(candidate, rb, prefix_end);
+      }
+      return candidate;
+    };
+    // The write-back intervals of a use range (its whole write span, or its disjoint planes when multi-plane).
+    auto write_intervals = [&](size_t first, size_t last) -> std::vector<Interval> {
+      bool multi = false, has_w = false;
+      uint64_t wb = 0, we = 0;
+      for (size_t i = first; i <= last; ++i) {
+        if (!uses[i].sub_ranges.empty()) multi = true;
+        if (uses[i].has_write) {
+          if (!has_w) {
+            wb = uses[i].write_begin;
+            we = uses[i].write_end;
+            has_w = true;
+          } else {
+            wb = std::min(wb, uses[i].write_begin);
+            we = std::max(we, uses[i].write_end);
+          }
+        }
+      }
+      if (!has_w) return {};
+      if (!multi) return {{wb, we}};
+      std::vector<Interval> ivs;
+      for (size_t i = first; i <= last; ++i) {
+        const auto add_write = [&](const SubUseRange& sr) {
+          if (sr.has_write && sr.w_end > sr.w_begin) merge_into(ivs, sr.w_begin, sr.w_end);
+        };
+        if (!uses[i].sub_ranges.empty()) {
+          for (const SubUseRange& sr : uses[i].sub_ranges) add_write(sr);
+        } else {
+          add_write({uses[i].read_begin, uses[i].read_end, uses[i].has_write, uses[i].write_begin,
+                     uses[i].write_end});
+        }
+      }
+      return ivs;
+    };
+    // Natural blocks: maximal consecutive-step use ranges (one block when the plan holds the piece).
+    std::vector<Run> blocks;
+    for (size_t i = 0; i < uses.size(); ++i) {
+      if (!blocks.empty() && (hold || uses[i].step == blocks.back().b + 1)) {
+        blocks.back().b = uses[i].step;
+        blocks.back().last_use = i;
+      } else {
+        blocks.push_back({uses[i].step, uses[i].step, i, i});
+      }
+    }
+    // A later run's pull is issued pull_ahead steps before its first step, while the previous run's binding is
+    // released (and its write-back enqueued) only at that run's last step's end.  Issuing the pull at or before
+    // that step would double-bind the piece and could read host bytes not yet written back, so whenever the
+    // whole prospective block would emit a pull crossing that boundary the block merges into the previous run:
+    // the piece stays on the device across the gap and the normal streamed accounting below prices the hold.
+    // Delaying just the pull is not an option (the executor waits positionally at the fixed pull_ahead).  The
+    // whole block decides, not its first use: a block that first writes a partial range and then reads an older
+    // range still pulls.  A block whose candidate is empty (pure writes, ranges produced in-block) never pulls,
+    // so it is never merged and keeps its allocate-only behavior.  Host-valid ranges are simulated run by run
+    // (prior bytes, pulls, write-backs of the runs decided so far) so the candidate is the real one.
+    std::vector<Run> runs;
+    {
+      std::vector<Interval> host_before_first;
+      if (o.prior_host_valid_bytes > 0) {
+        host_before_first.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
+      }
+      std::vector<Interval> host_after;   // host-valid after the last decided run (write-back at its last step)
+      std::vector<Interval> last_before;  // host-valid before the last decided run
+      for (size_t bi = 0; bi < blocks.size(); ++bi) {
+        const Run& blk = blocks[bi];
+        const bool later_block = bi + 1 < blocks.size();
+        const auto exposed_wb = [&](size_t first, size_t last) -> std::vector<Interval> {
+          return (o.persistent || later_block) ? write_intervals(first, last) : std::vector<Interval>{};
+        };
+        const auto cand = runs.empty() ? std::vector<Interval>{}
+                                       : pull_candidate(blk.first_use, blk.last_use, host_after, false);
+        if (!runs.empty() && !cand.empty() && blk.a - plan.pull_ahead <= runs.back().b) {
+          runs.back().b = blk.b;
+          runs.back().last_use = blk.last_use;
+          const auto merged_pull =
+              pull_candidate(runs.back().first_use, blk.last_use, last_before, runs.size() == 1);
+          const auto merged_wb = exposed_wb(runs.back().first_use, blk.last_use);
+          host_after = last_before;
+          for (const Interval& iv : merged_pull) merge_into(host_after, iv.first, iv.second);
+          for (const Interval& iv : merged_wb) merge_into(host_after, iv.first, iv.second);
+          continue;
+        }
+        const auto before = runs.empty() ? host_before_first : host_after;
+        const auto pull = runs.empty() ? pull_candidate(blk.first_use, blk.last_use, before, true) : cand;
+        const auto wb = exposed_wb(blk.first_use, blk.last_use);
+        last_before = before;
+        host_after = before;
+        for (const Interval& iv : pull) merge_into(host_after, iv.first, iv.second);
+        for (const Interval& iv : wb) merge_into(host_after, iv.first, iv.second);
+        runs.push_back(blk);
+      }
+    }
+    std::vector<uint64_t> run_begin(runs.size(), 0), run_bytes(runs.size(), 0);
+    std::vector<uint64_t> run_w_begin(runs.size(), 0), run_w_bytes(runs.size(), 0);
+    std::vector<bool> run_writes(runs.size(), false);
+    std::vector<bool> run_multi_plane(runs.size(), false);
+    std::vector<std::vector<Interval>> run_read_ivs(runs.size());
+    std::vector<std::vector<Interval>> run_pre_write_ivs(runs.size());
+    std::vector<std::vector<Interval>> run_write_ivs(runs.size());
+    // The first write of each run, in step order: bytes of the read union before it are the only bytes a first
+    // (or write-less) run may legitimately pull, because the rest is produced on the device during the run
+    // (growing KV, ShortConv state).  Absent: no write in the run, so the whole read union precedes any write.
+    std::vector<std::optional<uint64_t>> run_first_write_begin(runs.size());
     for (size_t k = 0; k < runs.size(); ++k) {
       uint64_t rb = 0, re = 0;
       bool has_r = false;
@@ -594,6 +754,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     // wrote back.  A run pulls only (its read union intersected with host-valid-before plus the pre-first-write
     // prefix) and allocates the rest of the union at its first step with no H2D, releasing each interval it
     // mapped so per-granule refcounts balance at granule boundaries between a pull and an allocate interval.
+    int prev_wb_step = -1;  // last step at which an earlier run of this piece enqueued a write-back
     std::vector<Interval> host_valid;
     if (o.prior_host_valid_bytes > 0) {
       host_valid.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
@@ -660,7 +821,12 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
           if (pageable) {
             // Stage into the pinned ring stage_ahead steps before the pull is issued (before the pass when
             // there is no earlier step); the pull then reads the ring slot, never pageable memory directly.
-            const int stage_step = pull_step - stage_ahead_eff;
+            // A pull whose bytes an earlier run wrote back may not be staged before that write-back step has
+            // ended (staging snapshots pageable host memory), so clamp to the step after it; that step can
+            // coincide with the pull step.  The ring is sized from the emitted stage/pull lists, so the later
+            // stage is accounted there.
+            const int stage_step = prev_wb_step >= 0 ? std::max(pull_step - stage_ahead_eff, prev_wb_step + 1)
+                                                     : pull_step - stage_ahead_eff;
             max_stage_piece_bytes = std::max(max_stage_piece_bytes, plen);
             const double sms = options.stage_bw_bytes_per_ms > 0.0
                                    ? double(plen) / options.stage_bw_bytes_per_ms
@@ -716,6 +882,7 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
           r.steps[size_t(run.b)].write_back.push_back({key.first, key.second, run_w_bytes[k], run_w_begin[k]});
         }
       }
+      if (writes_back) prev_wb_step = run.b;
       for (const Interval& p : pull_intervals) merge_into(host_valid, p.first, p.second);
       if (writes_back) {
         if (run_multi_plane[k]) {
@@ -876,13 +1043,16 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
   arena_opt.optimize_wb_overlap = false;
   arena_opt.compute_legacy_vmm = false;
   const StreamArenaPlan arena = plan_stream_arena(m, plan, r, arena_opt);
-  if (arena.valid) {
-    r.stream_arena_bytes = arena.arena_bytes;
-    r.peak_streamed_bytes = arena.peak_streamed_bytes;
-    r.peak_transient_bytes = arena.peak_transient_bytes;
-    r.arena_packing_waste_bytes =
-        arena.arena_bytes >= arena.peak_transient_bytes ? (arena.arena_bytes - arena.peak_transient_bytes) : 0;
-  }
+  // An empty or fully filtered arena is a valid 0-byte plan.  On the inputs checked above, the planner fails only when
+  // the walk's own piece lists break their open/release pairing; such a walk has no arena size, so it is refused rather
+  // than priced as a 0-byte arena that every device budget would accept.  arena.error names an object but dies with
+  // `arena`: the walk's error stays a literal.
+  if (!arena.valid) return invalid("the walk's streamed pieces do not pair into a transient arena");
+  r.stream_arena_bytes = arena.arena_bytes;
+  r.peak_streamed_bytes = arena.peak_streamed_bytes;
+  r.peak_transient_bytes = arena.peak_transient_bytes;
+  r.arena_packing_waste_bytes =
+      arena.arena_bytes >= arena.peak_transient_bytes ? (arena.arena_bytes - arena.peak_transient_bytes) : 0;
 
   // Exact per-granule held-VRAM tracking (mirrors PagedRuntime::load_plan Phase 4a byte-for-byte) plus optional VMM
   // call/time pricing: resident objects and the single transient arena map once at step 0 and are never unmapped

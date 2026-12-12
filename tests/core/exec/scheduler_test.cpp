@@ -22,6 +22,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/exec/fused_batch_launch.h"
 #include "core/exec/scheduler.h"
 #include "core/os/log.h"
 #include "core/os/os.h"
@@ -517,6 +518,14 @@ int gate_prefill(flyx_plan* plan, flyx_seq* seq, const int32_t* tokens, int32_t 
   }
   return cpu->prefill(plan, seq, tokens, n, params);
 }
+// The unified path's text passes (prefill_ex, ABI 112's return_to_decode), gated alike.
+int gate_prefill_ex(flyx_plan* plan, flyx_seq* seq, const flyx_prefill_input* in, const flyx_gen_params* params) {
+  if (passes_until_pause > 0 && --passes_until_pause == 0) {
+    fourth_pass.set_value();
+    resume_pass.get_future().wait();
+  }
+  return cpu->prefill_ex(plan, seq, in, params);
+}
 
 // A synthetic 5090-shaped placement. The CPU backend executes the visited rows, while the real
 // planner, leases, admission queue, checkpoint store and sequence lifetime see the full quoted bill.
@@ -569,6 +578,14 @@ void check_byte_queue(const char* model, EngineOptions eo, flyx_backend_api mock
     if (n && t[0] == 69) long_gate.pass();
     if (n && t[0] == 84) foreground_gate.pass();
     return cpu->prefill(p, s, t, n, g);
+  };
+  mock.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    const int32_t* t = in->tokens;
+    if (in->n && t[0] == 66) eight_gate.pass();
+    if (in->n && t[0] == 68) short_gate.pass();
+    if (in->n && t[0] == 69) long_gate.pass();
+    if (in->n && t[0] == 84) foreground_gate.pass();
+    return cpu->prefill_ex(p, s, in, g);
   };
   flyx_test_delegate(&mock);
   SchedulerOptions options;
@@ -958,6 +975,7 @@ void check_interrupted_prewarm(const char* model, EngineOptions eo, const Schedu
   if (!open_backend(eo, &lib, &cpu, &device, &err)) return check(false, err);
   auto gated = *cpu;
   gated.prefill = gate_prefill;
+  gated.prefill_ex = gate_prefill_ex;
   flyx_test_delegate(&gated);
   eo.backend = "test-host-kv";
   eo.speculative = false;
@@ -1024,6 +1042,9 @@ void check_device_failure(const char* model, EngineOptions eo, const SchedulerOp
   auto failing = *cpu;
   failing.prefill = [](flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
     return context_failed ? FLYX_ERR_DEVICE : cpu->prefill(p, s, t, n, g);
+  };
+  failing.prefill_ex = [](flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+    return context_failed ? FLYX_ERR_DEVICE : cpu->prefill_ex(p, s, in, g);
   };
   failing.rewind = [](flyx_seq* s, int32_t pos, int32_t anchor) {
     return context_failed ? FLYX_ERR_DEVICE : cpu->rewind(s, pos, anchor);
@@ -1459,10 +1480,95 @@ int dv_main(const char* model, const char* backend) {
   return flyx::test::finish("scheduler_test (DV)");
 }
 
+// A fused decode batch's one publication (core/exec/fused_batch_launch.h, as Scheduler::launch_rounds runs it): the
+// paged K/V owner's decode home wherever the owner's round is in the batch (an OFF session's home states none of the
+// slots' caches), else the first item's; the batch's order kept; one publication for its one-round fallback too.  The
+// owner flags are given here (production reads Session::paged_owner); the publish, launches and failures are recorded.
+struct FusedLaunchLog {
+  std::vector<size_t> published;          // the items whose home was published, in call order
+  std::vector<std::string> calls;         // "all", "one<i>", "ok<i>", "fail<i>", in call order
+};
+exec::FusedBatchLaunch run_fused(const std::vector<bool>& owner, FusedLaunchLog* log, bool publish_ok = true,
+                                 bool all_ok = true, const std::vector<bool>& one_ok = {}) {
+  return exec::launch_fused_batch(
+      owner.size(), [&](size_t i) { return bool(owner[i]); },
+      [&](size_t i, std::string* err) {
+        log->published.push_back(i);
+        if (!publish_ok) *err = "refused home " + std::to_string(i);
+        return publish_ok;
+      },
+      [&] {
+        log->calls.push_back("all");
+        return all_ok;
+      },
+      [&](size_t i) {
+        log->calls.push_back("one" + std::to_string(i));
+        return i < one_ok.size() && one_ok[i];
+      },
+      [&](size_t i) { log->calls.push_back("ok" + std::to_string(i)); },
+      [&](size_t i) { log->calls.push_back("fail" + std::to_string(i)); });
+}
+
+void check_fused_batch_publisher() {
+  using Calls = std::vector<std::string>;
+  {
+    FusedLaunchLog log;
+    const auto r = run_fused({false, true, false}, &log);
+    check(r.published && r.fused && r.publisher == 1 && log.published == std::vector<size_t>{1} &&
+              log.calls == Calls{"all", "ok0", "ok1", "ok2"},
+          "fused batch, OFF first: the owner's (item 1) decode home published once, the batch in its order");
+  }
+  {
+    FusedLaunchLog log;
+    const auto r = run_fused({true, false}, &log);
+    check(r.published && r.fused && r.publisher == 0 && log.published == std::vector<size_t>{0} &&
+              log.calls == Calls{"all", "ok0", "ok1"},
+          "fused batch, owner first: its own decode home published, as before");
+  }
+  {
+    FusedLaunchLog log;
+    const auto r = run_fused({false, false, false}, &log);
+    check(r.published && r.publisher == 0 && log.published == std::vector<size_t>{0} &&
+              log.calls == Calls{"all", "ok0", "ok1", "ok2"},
+          "fused batch, OFF sessions alone (the owner's round not in it): the first item's home, as before");
+  }
+  {
+    // The old load path, or the new planner: no session is a counted owner (LIVE builds), so the first item publishes,
+    // exactly as the scheduler did before; an empty batch publishes item 0, which the scheduler maps to the engine's.
+    FusedLaunchLog log, empty;
+    const auto r = run_fused({false, false}, &log);
+    const auto e = run_fused({}, &empty);
+    check(r.publisher == 0 && log.published == std::vector<size_t>{0} && e.published && e.publisher == 0 &&
+              empty.published == std::vector<size_t>{0} && empty.calls == Calls{"all"},
+          "fused batch, no owner (legacy path): the first item's home; an empty batch publishes once");
+  }
+  {
+    FusedLaunchLog log;
+    const auto r = run_fused({false, true, false}, &log, true, /*all_ok=*/false, {true, false, true});
+    check(r.published && !r.fused && r.publisher == 1 && log.published == std::vector<size_t>{1} &&
+              log.calls == Calls{"all", "one0", "ok0", "one1", "fail1", "one2", "ok2"},
+          "fused batch refused: each round alone under the owner's one published home, never published again");
+  }
+  {
+    FusedLaunchLog log;
+    const auto r = run_fused({false, true}, &log, /*publish_ok=*/false);
+    check(!r.published && !r.fused && r.publisher == 1 && r.publish_error == "refused home 1" &&
+              log.published == std::vector<size_t>{1} && log.calls.empty(),
+          "fused batch whose owner's home is refused: nothing launched, the refusal carried");
+  }
+  {
+    FusedLaunchLog log;
+    const auto r = run_fused({true}, &log, true, /*all_ok=*/false, {true});
+    check(r.published && !r.fused && log.calls == Calls{"all", "fail0"},
+          "a one-round batch the backend refuses fails alone (no second launch of the same round)");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
+  check_fused_batch_publisher();  // no model: every mode checks it
   if (argc < 3) {
     std::fprintf(stderr, "usage: scheduler_test MODEL.flyx BACKEND [dv]\n");
     return 2;

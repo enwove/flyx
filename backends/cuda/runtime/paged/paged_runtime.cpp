@@ -137,6 +137,7 @@ void PagedRuntime::trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* s
 }
 
 void PagedRuntime::retire_resident_holds() noexcept {
+  note_backing_change();
   table_.clear_all_resident_pool_bindings();
   for (auto it = fixed_resident_holds_.rbegin(); it != fixed_resident_holds_.rend(); ++it) {
     try {
@@ -326,6 +327,7 @@ void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
 }
 
 void PagedRuntime::unpin_resident_object(int tid) {
+  note_backing_change();
   for (auto it = resident_holds_.begin(); it != resident_holds_.end(); ++it) {
     if (it->object == tid) {
       resident_holds_.erase(it);
@@ -352,6 +354,7 @@ void PagedRuntime::move_device_to_host(int tid, HostTier dst_tier, cudaStream_t 
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::move_device_to_host: cannot move object while a pass is active");
   }
+  note_backing_change();
   if (dst_tier == HostTier::none) {
     throw std::invalid_argument("paged PagedRuntime::move_device_to_host: dst_tier cannot be HostTier::none");
   }
@@ -397,6 +400,7 @@ void PagedRuntime::move_host_to_device(int tid, bool release_host, cudaStream_t 
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::move_host_to_device: cannot move object while a pass is active");
   }
+  note_backing_change();
   const auto& rec = table_.get(tid);
   const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : rec.va_bytes;
   if (len == 0) return;
@@ -449,6 +453,7 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::execute_seesaw_transition: cannot transition while a pass is active");
   }
+  note_backing_change();
   const auto t0 = vmm::Clock::now();
   ensure_transition_streams();
 
@@ -1099,6 +1104,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
+  // Every outcome (committed, rolled back, cleared) may move a range's backing: checks made before it are stale.
+  note_backing_change();
   // Direct-mapped K/V ranges (bind_kv.h) belong to the outgoing lists' regime: release them before
   // any plan mutation (their streams are drained by the caller contract of a publish, as reads are
   // complete when plans publish between requests). When a live session has written state onto those

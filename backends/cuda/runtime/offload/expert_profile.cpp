@@ -88,6 +88,35 @@ uint64_t add_routes(uint64_t a, uint64_t b) {
   return a + std::min(UINT64_MAX - a, b);
 }
 
+// The counts summed as read_profile ranks by them (add_routes, saturating), then each over their sum.
+std::vector<double> profile_planner_scores(std::span<const uint64_t> local, std::span<const uint16_t> prior,
+                                           uint64_t prior_weight) {
+  if (local.empty() || (!prior.empty() && prior.size() != local.size())) return {};
+  uint64_t routes = 0;
+  for (const uint64_t n : local) routes = add_routes(routes, n);
+  if (!routes) return {};
+  std::vector<double> out(local.size());
+  double sum = 0;
+  for (size_t e = 0; e < local.size(); ++e) {
+    const uint64_t blended = prior.empty() ? local[e] : add_routes(local[e], uint64_t(prior[e]) * prior_weight);
+    out[e] = double(blended);
+    sum += out[e];
+  }
+  for (double& p : out) p /= sum;
+  return out;
+}
+
+uint64_t decode_window_routes(std::span<const uint32_t> base, std::span<const uint32_t> cur, std::vector<uint64_t>* out) {
+  if (!out || base.size() != cur.size() || out->size() != cur.size()) return 0;
+  uint64_t routes = 0;
+  for (size_t e = 0; e < cur.size(); ++e) {
+    const uint64_t delta = cur[e] >= base[e] ? uint64_t(cur[e] - base[e]) : 0;
+    (*out)[e] = delta;
+    routes += delta;
+  }
+  return routes;
+}
+
 uint64_t fingerprint_bytes(uint64_t h, const void* data, size_t bytes) {
   const auto* p = static_cast<const unsigned char*>(data);
   size_t i = 0;

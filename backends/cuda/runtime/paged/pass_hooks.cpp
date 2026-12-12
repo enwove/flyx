@@ -2,7 +2,9 @@
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 
 #include "backends/cuda/regions/layers.h"
+#include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
+#include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
@@ -10,25 +12,24 @@
 #include <chrono>
 #include <cstdio>
 #include <stdexcept>
+#include <utility>
 
 namespace flyx::cuda::paged {
 
-void PagedPassScope::build_active_lists() {
-  const auto& src = m_->paged->lists();
-  const auto& objs = m_->paged->objects();
-  uint32_t mask = m_->paged->active_classes_mask();
-  // When a second concurrent sequence runs a paged pass with its own private KV/ShortConv buffers,
-  // exclude kv_exact and recurrent_state from the executor's lists so it cannot overwrite the
-  // paged_kv_owner sequence's ObjectTable backing.
-  if (seq_ != nullptr) {
-    bool owns_kv = true;
-    {
-      std::lock_guard<std::mutex> slock(m_->active_seqs_mu);
-      if (m_->paged_kv_owner != nullptr && m_->paged_kv_owner != seq_) owns_kv = false;
-    }
-    if (!owns_kv) {
-      mask &= ~object_class_bit(ObjectClass::kv_exact);
-      mask &= ~object_class_bit(ObjectClass::recurrent_state);
+StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
+  const auto& src = m->paged->lists();
+  const auto& objs = m->paged->objects();
+  uint32_t mask = m->paged->active_classes_mask();
+  // ObjectTable's per-sequence objects (kv_exact, kv_draft, recurrent_state) are one sequence's
+  // (flyx_bmodel::paged_kv_owner, slot_owner.h): a pass of any other sequence -- one with its own buffers beside the
+  // owner, beside a build claiming them, or beside an owner since freed -- or of none while they are held leaves them
+  // out of the executor's lists, so it cannot pull, write back, zero or rebind the owner's backing.
+  {
+    const bool binds = seq != nullptr && seq->binds_paged_slots();
+    std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+    if (!m->paged_kv_owner.pass_maps(seq, binds)) {
+      mask &= ~(object_class_bit(ObjectClass::kv_exact) | object_class_bit(ObjectClass::kv_draft) |
+                object_class_bit(ObjectClass::recurrent_state));
     }
   }
   auto filter = [&](const std::vector<StepPiece>& in, std::vector<StepPiece>* out) {
@@ -44,14 +45,13 @@ void PagedPassScope::build_active_lists() {
       }
     }
   };
-  active_lists_ = {};
-  active_lists_.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
-  active_lists_.stage_ahead = src.stage_ahead;
-  active_lists_.workspace_object =
-      (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
-  filter(src.pull_before_first, &active_lists_.pull_before_first);
-  filter(src.stage_before_first, &active_lists_.stage_before_first);
-  active_lists_.steps.reserve(src.steps.size());
+  StepLists out;
+  out.pull_ahead = src.pull_ahead;  // the executor ring must match the walk's emission depth (M-1/fixes)
+  out.stage_ahead = src.stage_ahead;
+  out.workspace_object = (mask & object_class_bit(ObjectClass::workspace)) != 0 ? src.workspace_object : -1;
+  filter(src.pull_before_first, &out.pull_before_first);
+  filter(src.stage_before_first, &out.stage_before_first);
+  out.steps.reserve(src.steps.size());
   for (const auto& st : src.steps) {
     StepEntry e;
     e.kind = st.kind;
@@ -68,40 +68,111 @@ void PagedPassScope::build_active_lists() {
     filter(st.release, &e.release);
     filter(st.release_host, &e.release_host);
     filter(st.stage, &e.stage);
-    active_lists_.steps.push_back(std::move(e));
+    out.steps.push_back(std::move(e));
   }
+  return out;
+}
+
+PassAdmission PagedPassScope::decide(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                                     flyx_seq* seq, bool aligned_slices) {
+  PassAdmission a;
+  a.m_ = m;
+  a.seq_ = seq;
+  a.pass_rows_ = pass_rows;
+  a.active_ = active;
+  if (!active || !m || !m->paged) return a;
+  const bool plan_matches =
+      aligned_slices && m->paged->has_plan() && m->paged->plan_phase() == 0u && !m->paged->lists().steps.empty() &&
+      m->paged->plan_rows() == pass_rows &&
+      ((layer_major && m->paged->plan_order() == 1 && m->paged->plan_sub_rows() == sub_rows) ||
+       (layer_major && sub_rows >= pass_rows && m->paged->plan_order() == 0) ||
+       (!layer_major && (m->paged->plan_order() == 0 ||
+                         (m->paged->plan_order() == 1 && m->paged->plan_sub_rows() >= pass_rows))));
+  if (plan_matches && !m->paged->executor().in_pass()) {
+    a.lists_ = active_lists(m, seq);
+    a.plan_ = true;
+  }
+  return a;
+}
+
+PassAdmission PagedPassScope::admit(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                                    flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs) {
+  PassAdmission a = decide(m, pass_rows, sub_rows, layer_major, active, seq, aligned_slices);
+  if (!a.plan_) return a;
+  const int ws_id = m->paged->workspace_object();
+  std::vector<DeclaredStep> declared;
+  declared.reserve(a.lists_.steps.size());
+  for (const StepEntry& e : a.lists_.steps) {
+    // begin_step's own reading of a step's workspace: packed in the arena, else on the fixed-VA object.
+    const bool in_arena = ws_id >= 0 && e.workspace_bytes > 0 && e.workspace_arena_offset != kNoArenaOffset;
+    declared.push_back({e.kind, e.visit, e.slice, e.workspace_bytes, in_arena});
+  }
+  const size_t va_bytes = ws_id >= 0 ? m->paged->objects().get(ws_id).va_bytes : 0;
+  // Strict where begin_step will be: paged weights, or the row results the pass's PagedRowPassScope binds by the plan's
+  // step -- attach sets strict_steps on this condition, for the plan's chunk (plan_chunk(): its first step's).
+  std::vector<int> hidden_ids;
+  const bool rows_bind = has_paged_row_results(m) &&
+                         resolve_attn_res_hidden_objects(m, a.lists_.steps.front().chunk, &hidden_ids);
+  a.preflight_ = preflight_steps(declared, needs, ws_id >= 0, va_bytes, has_paged_weights(m) || rows_bind);
+  throw_if_refused(a.preflight_);
+  return a;
 }
 
 PagedPassScope::PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major,
-                               bool active, bool release_on_exit, flyx_seq* seq, bool aligned_slices)
-    : m_(m), seq_(seq), st_(st), pass_rows_(pass_rows), active_(active), release_on_exit_(release_on_exit) {
-  if (!active_ || !m_) return;
-  if (m_->paged) {
-    start_exec_vmm_ = m_->paged->executor().stats().vmm;
-    const bool plan_matches =
-        aligned_slices && m_->paged->has_plan() && m_->paged->plan_phase() == 0u &&
-        !m_->paged->lists().steps.empty() && m_->paged->plan_rows() == pass_rows &&
-        ((layer_major && m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() == sub_rows) ||
-         (layer_major && sub_rows >= pass_rows && m_->paged->plan_order() == 0) ||
-         (!layer_major && (m_->paged->plan_order() == 0 ||
-                           (m_->paged->plan_order() == 1 && m_->paged->plan_sub_rows() >= pass_rows))));
-    if (plan_matches && !m_->paged->executor().in_pass()) {
-      build_active_lists();
-      if (has_paged_weights(m_)) prepare_tail_decode_preload(m_, active_lists_);
-      if (!m_->opt.paged_step_trace.empty() && !m_->paged->executor().trace_enabled()) {
-        m_->paged->executor().set_trace_path(m_->opt.paged_step_trace);
-      }
-      // Always record lightweight CUDA stream events on paged prefill passes (~0.1 ms total) so ABI 111
-      // last_pass_telemetry returns separated pure H2D/D2H/stage/compute_ms without I/O stall contamination (P4).
-      m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/true);
-      plan_active_ = true;
-    } else if (seq) {
-      // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): sync live
-      // KV/ShortConv pointers to ObjectTable's active backing (shared pool if pool-resident, fixed VA otherwise)
-      // before mapping any unmapped ranges directly (bind_kv.h).
-      sync_paged_kv_pointers(m_, seq);
-      direct_kv_ = ensure_direct_kv_mapped(m_, seq, st_);
-    }
+                               bool active, bool release_on_exit, flyx_seq* seq, bool aligned_slices,
+                               bool return_to_decode)
+    : PagedPassScope(decide(m, pass_rows, sub_rows, layer_major, active, seq, aligned_slices), st, release_on_exit,
+                     return_to_decode) {}
+
+PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on_exit, bool return_to_decode)
+    : m_(a.m_),
+      seq_(a.seq_),
+      st_(st),
+      pass_rows_(a.pass_rows_),
+      active_(a.active_),
+      release_on_exit_(release_on_exit),
+      active_lists_(std::move(a.lists_)),
+      preflight_(std::move(a.preflight_)) {
+  if (!active_ || !m_ || !m_->paged) return;
+  start_exec_vmm_ = m_->paged->executor().stats().vmm;
+  if (a.plan_) {
+    // Admitted against an idle executor: a pass begun on this engine since is another's, whose tail preload the undo
+    // below would cancel, so refuse before starting anything.
+    if (m_->paged->executor().in_pass())
+      throw std::logic_error("PagedPassScope: a paged pass began on this engine after this pass's admission");
+    start_checked(
+        preflight_,
+        [&] {
+          if (has_paged_weights(m_)) {
+            // Only a pass the plan returns to decode after schedules a tail preload: an earlier pass's would be dropped
+            // by the next pass anyway (a sync, and its low-zone copies lost).  Any pass still drops a stale one left
+            // unpublished (a request that ended before its decode publish) before start_pass binds the arena: with no
+            // steps, prepare cancels only what is held (no sync when nothing is) and schedules nothing.
+            static const StepLists kNoTail{};
+            prepare_tail_decode_preload(m_, return_to_decode ? active_lists_ : kNoTail);
+            if (m_->verbose)
+              std::fprintf(stderr, "flyx-cuda: paged pass rows=%d tail preload %s\n", pass_rows_,
+                           return_to_decode ? "prepared (returns to decode)" : "skipped (no return to decode)");
+          }
+          if (!m_->opt.paged_step_trace.empty() && !m_->paged->executor().trace_enabled()) {
+            m_->paged->executor().set_trace_path(m_->opt.paged_step_trace);
+          }
+          // Always record lightweight CUDA stream events on paged prefill passes (~0.1 ms total) so ABI 111
+          // last_pass_telemetry returns separated pure H2D/D2H/stage/compute_ms without I/O stall contamination (P4).
+          m_->paged->executor().start_pass(active_lists_, st_, /*time_events=*/true);
+        },
+        // start_pass refuses atomically (the executor stays idle): what is left is the tail preload this pass
+        // prepared, which no decode publish follows.
+        [&]() noexcept {
+          if (has_paged_weights(m_)) cancel_tail_decode_preload(m_);
+        });
+    plan_active_ = true;
+  } else if (seq_) {
+    // No matching published plan (load calibration's scratch sequence or unaligned multi-slice cut): sync live
+    // KV/ShortConv pointers to ObjectTable's active backing (shared pool if pool-resident, fixed VA otherwise)
+    // before mapping any unmapped ranges directly (bind_kv.h).
+    sync_paged_kv_pointers(m_, seq_);
+    direct_kv_ = ensure_direct_kv_mapped(m_, seq_, st_);
   }
 }
 

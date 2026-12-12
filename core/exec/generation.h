@@ -405,10 +405,10 @@ class Generation {
   // Runs every prompt pass and decode/speculative round through UnifiedPlanner -> PlanAllocator -> async feedback.
   exec::UnifiedExecutionLoop unified_loop_;
   bool unified_active_ = false;
-  bool unified_prefill_planned_ = false;
-  plan::UnifiedPlan unified_prefill_plan_{};
-  std::vector<int> unified_prefill_passes_;
-  size_t unified_prefill_pass_idx_ = 0;
+  plan::UnifiedPlan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
+  plan::HandPlanShape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
+  // The latest solve's passes (prefill_passes.h): the next one, and PlanAllocator::epoch() after the last prepare.
+  plan::PrefillPassSchedule unified_prefill_schedule_;
   flyx_plan* unified_prefill_handle_ = nullptr;
   double unified_prefill_pass_t0_ = 0.0;
   int unified_prefill_pass_rows_ = 0;
@@ -420,9 +420,21 @@ class Generation {
   bool unified_heat_rebalance_pending_ = false;
   int unified_next_heat_check_tok_ = 96;
   int unified_last_rebalance_round_ = 0;
+  // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),
+  // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
+  // through here, so the session's layout is the one place its manifests are sized for.
+  plan::WorkBatch unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const;
+  // Whether this request's steps run through the unified loop (the engine's, not a forced shape's or the new
+  // planner's), and binding it to the session's own SessionBinding (its K/V geometry and capacity) from pos_begin.
+  // Every request that reaches a pass, a replayed head or a round binds before it: the backend's bound plan may be
+  // another session's (a fresh OFF session's R_home has none of an OWNER session's K/V homes).
+  bool unified_bindable() const;
+  void unified_bind_session(int pos_begin);
   bool unified_ensure_decode_home(std::string* err);
   void unified_check_mid_decode_heat_rebalance();
   bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
+  // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
+  plan::PrefillPassInputs unified_prefill_inputs(int align) const;
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   bool step4_prefill_moved_ = false;
@@ -463,6 +475,28 @@ class Generation {
 // Runs a request to its end on the calling thread (the C API, the command
 // line, tests).  0, or -1 with *err.
 int generate(Session& s, const GenerateRequest& req, const TextSink& sink, GenerateResult* result, std::string* err);
+
+// The unified loop's SessionBinding for `s` from pos_begin: the K/V geometry its sequence was made with (on the unified
+// manifest load alone, else none: the static sizing) and the capacity that geometry was sized for.  What a Generation
+// binds its loop to, so a session's manifests are sized in this one place whoever asks.
+interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin);
+
+// Rounds a caller launches itself through the backend ABI (flyx_backend_api::launch, launch_batch), outside generate()
+// and the Scheduler: the decode resource plan they must run under, published as a Generation publishes its own before
+// each of its rounds.  The backend runs a round under whatever plan was published last, which may be another
+// session's: a FLYX_PAGED_KV_OFF session's R_home states none of the paged K/V owner's slot caches, so the owner's
+// round under it reads K/V the plan left unmapped.  The caller holds e.resource_plan_mu() from the publish through its
+// launches (recursive: these take it too), and runs no Generation on the same engine meanwhile.
+//
+//   publish_session_decode_home   `s`'s own decode home: bound to its geometry and capacity at its live position,
+//                                 through the engine's planner and allocator (a home already active publishes
+//                                 nothing), or the engine's decode plan where the session's requests do not run
+//                                 through the unified loop (Generation::unified_bindable).
+//   publish_batch_decode_home     one batch's (launch_batch): the paged K/V owner's where the batch carries it, else
+//                                 its first session's (exec::fused_batch_publisher, as Scheduler::launch_rounds).
+// false: nothing to launch under, *err says why.
+bool publish_session_decode_home(Session& s, std::string* err);
+bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* err);
 
 // Whether a prompt can run on the engine at all (not empty, fits the context, every token in the vocabulary), else
 // why not: what a generation checks as it starts, for a caller that checks many prompts before running any.

@@ -10,6 +10,8 @@
 
 #include "nlohmann/json.hpp"
 
+#include "core/exec/fused_batch_launch.h"
+#include "core/exec/unified_session_capacity.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/options.h"
 #include "core/os/log.h"
@@ -353,6 +355,20 @@ bool Generation::admit(bool wait) {
   if (keep_ >= 0 && vision::inside_media_span(req_.media_spans, keep_)) keep_ = -1;
   if (reused == n_) {
     bool replay_ok = true;
+    // The whole prompt is reused: no pass runs, so nothing below would publish this session's plan before the replayed
+    // head, the read, the prompt-end checkpoint and the first round.  The backend's bound plan is whatever the last
+    // request published, possibly another session's of another K/V geometry (a fresh FLYX_PAGED_KV_OFF session's
+    // R_home has none of this OWNER session's K/V homes), and Engine::ensure_decode_resource_plan sees only that some
+    // decode plan is active.  Bind this session and settle its own R_home(n_) first: the allocator keys its bound
+    // state by the binding's geometry and capacity, so the same session's replay again is its fast path (no publish),
+    // and finish_prefill's own unified_ensure_decode_home then is too.
+    // (No replay_head: the request falls back to a prefill below, whose passes bind and publish as any other.)
+    if (unified_bindable() && (req_.prefill_only || api_->replay_head)) {
+      unified_bind_session(n_);
+      std::string home_err;
+      if (!unified_ensure_decode_home(&home_err))
+        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
+    }
     if (!req_.prefill_only) {
       if (!api_->replay_head) {
         replay_ok = false;
@@ -389,27 +405,7 @@ bool Generation::admit(bool wait) {
   }
   result_.usage.prompt_tokens = n_;
   result_.usage.reused_tokens = reused;
-  if (e_->unified_loop_available() && !e_->owns_forced_shape(*s_) && !plan::use_new_planner()) {
-    interfaces::SessionBinding sb;
-    sb.session_id = 0;  // primary paged KV slot; multi-session binding enabled in CUDA paged runtime (Step 5)
-    sb.pos_begin = reused;
-    sb.context_cap = e_->options().max_ctx;
-    sb.kv_fp8 = (e_->options().kv == FLYX_KV_FP8);
-    std::optional<bool> unused_force_idx;
-    e_->fill_kv_indexer_policy(&sb.kv_draft, &unused_force_idx);
-    sb.speculation = (e_->drafter() != "none" && e_->model().drafters() > 0);
-    sb.expert_group_size = e_->default_expert_group_size();
-    unified_loop_.bind(e_->make_unified_loop_context(), sb);
-    unified_active_ = true;
-    unified_prefill_planned_ = false;
-    unified_prefill_passes_.clear();
-    unified_prefill_pass_idx_ = 0;
-    unified_prefill_handle_ = nullptr;
-    unified_prefill_timing_pending_ = false;
-    unified_decode_ctx_bucket_ = -1;
-    unified_decode_bucket_pos_ = 0;
-    unified_replan_due_ = false;
-  }
+  if (unified_bindable()) unified_bind_session(reused);
   shadow_begin(reused);
   if (req_.on_prefill) req_.on_prefill(reused, n_);
   for (int32_t at : req_.checkpoints) {
@@ -652,14 +648,32 @@ bool Generation::prefill(bool wait) {
     unified_prefill_pass_pos_ = pos_;
     unified_prefill_timing_pending_ = true;
   }
+  // ABI 112: the plan goes back to the decode layout right after this pass, so the backend may preload decode weights
+  // during it.  Only the prompt's last pass: finish_prefill publishes the decode home after it, prefill_only's too
+  // (its end checkpoint reads that layout), whether the pass samples or not.  An earlier pass is followed by another
+  // prefill pass, or by none where the request is cancelled before it; a pass on a borrowed or forced plan gives
+  // that plan back first (end_prefill_borrow).
+  const bool return_to_decode = last && !e_->owns_prefill_borrow(*s_) && !e_->owns_forced_shape(*s_);
   bool waited_for_pass = false;
   if (!multimodal) {
     ++shadow_passes_;
-    const int prefill_rc =
-        api_->prefill(active_pf_plan, s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr);
+    // The unified path's text passes say it through prefill_ex; other text passes keep prefill() (no preload), as on a
+    // text-only backend (no prefill_ex).
+    const bool text_ex = use_unified_prefill && api_->prefill_ex;
+    int prefill_rc = 0;
+    if (text_ex) {
+      flyx_prefill_input in{};
+      in.tokens = prompt.data() + pos_;
+      in.n = end - pos_;
+      in.return_to_decode = return_to_decode ? 1 : 0;
+      prefill_rc = api_->prefill_ex(active_pf_plan, s_->seq(), &in, sample ? &g_ : nullptr);
+    } else {
+      prefill_rc =
+          api_->prefill(active_pf_plan, s_->seq(), prompt.data() + pos_, end - pos_, sample ? &g_ : nullptr);
+    }
     if (resource_lock.owns_lock()) resource_lock.unlock();
     if (prefill_rc != 0)
-      return fail(std::string("prefill: ") + api_->last_error(), true);
+      return fail(std::string(text_ex ? "prefill_ex: " : "prefill: ") + api_->last_error(), true);
     if (epoch) {
       int ready = 0;
       while ((ready = api_->ready(s_->seq())) == 0) os::sleep_us(50);
@@ -741,6 +755,7 @@ bool Generation::prefill(bool wait) {
         in.snap_rope_delta = snap_delta;
       }
     }
+    in.return_to_decode = return_to_decode ? 1 : 0;
     ++shadow_passes_;
     const int prefill_rc = api_->prefill_ex(active_pf_plan, s_->seq(), &in, sample ? &g_ : nullptr);
     if (resource_lock.owns_lock()) resource_lock.unlock();
@@ -1624,7 +1639,7 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
       // Always query R_home with canonical decode rows=1 so speculative width changes (DSpark 1..7, lookup 3..15)
       // hit home_cache_ + PlanAllocator already_active in microseconds with zero weight moves or Gate 4 drift.
-      const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, dec_pos, true);
+      const plan::WorkBatch dec_work = unified_work_batch(1, dec_pos, true);
       const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
       if (!prep.ok) {
         if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
@@ -1970,12 +1985,94 @@ bool Generation::finish_up() {
   return false;
 }
 
+plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const {
+  // The bound geometry is the loop's (sync_session never replaces it), so the gate is the binding's own; the
+  // capacity is the session's actual layout, read from the session (no backend ask on this path).
+  return unified_session_work_batch(e_->make_unified_work_batch(rows, pos_begin, is_decode_round),
+                                    unified_loop_.bound_model().session.kv_geometry.get(), s_->capacity());
+}
+
+bool Generation::unified_bindable() const {
+  return e_->unified_loop_available() && !e_->owns_forced_shape(*s_) && !plan::use_new_planner();
+}
+
+interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin) {
+  interfaces::SessionBinding sb;
+  sb.session_id = 0;  // primary paged KV slot; multi-session binding enabled in CUDA paged runtime (Step 5)
+  sb.pos_begin = pos_begin;
+  sb.kv_fp8 = (e.options().kv == FLYX_KV_FP8);
+  std::optional<bool> unused_force_idx;
+  e.fill_kv_indexer_policy(&sb.kv_draft, &unused_force_idx);
+  sb.speculation = (e.drafter() != "none" && e.model().drafters() > 0);
+  sb.expert_group_size = e.default_expert_group_size();
+  // The geometry the session's sequence was made with, frozen there (null: the static sizing); never asked again
+  // here.  Bound only on the unified manifest load, whose manifests are sized from it: any other load keeps the
+  // static sizing (its sessions carry no geometry), even where the unified loop runs on it.
+  sb.kv_geometry = e.unified_manifest_load() ? s.kv_geometry() : nullptr;
+  // A bound geometry sizes every manifest from the session's own layout, so the binding asks for that layout's
+  // capacity (Session::capacity()), not the engine's; no geometry keeps the engine's (the static sizing).
+  sb.context_cap = unified_session_context_cap(sb.kv_geometry.get(), s.capacity(), e.options().max_ctx);
+  return sb;
+}
+
+bool publish_session_decode_home(Session& s, std::string* err) {
+  Engine* e = s.engine();
+  if (!s.seq()) {
+    if (err) *err = "decode home: the session has no sequence";
+    return false;
+  }
+  std::lock_guard<std::recursive_mutex> rlock(e->resource_plan_mu());
+  // Generation::unified_bindable: a session whose requests run elsewhere launches under the engine's decode plan.
+  if (!e->unified_loop_available() || e->owns_forced_shape(s) || plan::use_new_planner())
+    return e->ensure_decode_resource_plan(err);
+  // Generation::unified_ensure_decode_home at the session's live position, outside any request: the same binding,
+  // work batch and engine-owned planner/allocator, so a home already active is the allocator's fast path.
+  const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
+  exec::UnifiedExecutionLoop loop;
+  loop.bind(e->make_unified_loop_context(), unified_session_binding(*e, s, int(live_pos)));
+  const plan::WorkBatch work = unified_session_work_batch(e->make_unified_work_batch(1, live_pos, true),
+                                                          loop.bound_model().session.kv_geometry.get(), s.capacity());
+  const exec::PreparedStep prep = loop.prepare_step(work);
+  if (!prep.ok) {
+    if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
+    return false;
+  }
+  e->note_resource_phase(prep.allocated.phase);
+  return true;
+}
+
+bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* err) {
+  if (n == 0 || !sessions) {
+    if (err) *err = "decode home: an empty batch";
+    return false;
+  }
+  for (size_t i = 0; i < n; ++i)
+    if (!sessions[i] || sessions[i]->engine() != sessions[0]->engine()) {
+      if (err) *err = "decode home: a batch's sessions on more than one engine, or none";
+      return false;
+    }
+  const size_t at = exec::fused_batch_publisher(n, [&](size_t i) { return sessions[i]->paged_owner(); });
+  return publish_session_decode_home(*sessions[at], err);
+}
+
+void Generation::unified_bind_session(int pos_begin) {
+  unified_loop_.bind(e_->make_unified_loop_context(), unified_session_binding(*e_, *s_, pos_begin));
+  unified_active_ = true;
+  unified_prefill_pass_shape_ = {};
+  unified_prefill_schedule_.clear();
+  unified_prefill_handle_ = nullptr;
+  unified_prefill_timing_pending_ = false;
+  unified_decode_ctx_bucket_ = -1;
+  unified_decode_bucket_pos_ = 0;
+  unified_replan_due_ = false;
+}
+
 bool Generation::unified_ensure_decode_home(std::string* err) {
   if (!unified_active_) return true;
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, live_pos, true);
+  const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
   if (!prep.ok) {
     if (err) *err = prep.error;
@@ -1997,7 +2094,9 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
     if (min_exp == INT32_MAX) min_exp = 0;
     log::info("flyx: unified decode R_home (pos=%lld, kv=%s, cold=%s): %d/%d dense, experts/layer %d..%d, "
               "held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
-              (long long)live_pos, prep.plan.kv_indexed ? "strata" : "exact",
+              (long long)live_pos,
+              unified_decode_kv_label(prep.plan.kv_indexed,
+                                      unified_loop_.bound_model().session.kv_geometry.get()),
               cpu_cold_layers > 0 ? "cpu" : "gpu_host_read", dense_gpu, n_layers, min_exp, max_exp,
               double(prep.plan.held_peak_bytes) / double(1ull << 20), prep.plan_ms, prep.allocate_ms);
   }
@@ -2017,7 +2116,7 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   const double rem_rounds_cap = (max_new_ > 0) ? (double(remaining_tok) / tok_per_round) : 0.0;
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
-  const plan::WorkBatch dec_work = e_->make_unified_work_batch(1, live_pos, true);
+  const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);
   const plan::RebalanceEval ev =
       unified_loop_.evaluate_mid_decode_rebalance(dec_work, preview, elapsed_rounds, rem_rounds_cap);
   if (!ev.worth_swapping) {
@@ -2041,279 +2140,210 @@ void Generation::unified_check_mid_decode_heat_rebalance() {
   }
 }
 
+plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
+  plan::PrefillPassInputs in;
+  in.begin = pos_;
+  in.end = n_;
+  in.align = std::max(align, 1);
+  in.explicit_chunk = e_->options().prefill_chunk;
+  in.base_chunk = e_->prefill_base();
+  in.prefill_snapshot = api_->prefill_snapshot != nullptr;
+  in.fresh_cut = fresh_.cut;
+  in.fresh_last = fresh_.last;
+  for (size_t i = cut_; i < cuts_.size(); ++i) {
+    // admit() keeps the last kMaxCuts cuts, ascending: one more is refused by the split, never dropped here.
+    if (cuts_[i] > pos_ && !in.add_cut(cuts_[i])) in.cut_count = plan::PrefillPassInputs::kMaxCuts + 1;
+  }
+  return in;
+}
+
 bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
-  const int remaining = std::max(1, n_ - pos_);
-  const int next_cut = cut_ < cuts_.size() ? cuts_[cut_] : n_;
-  bool has_lim = false;
-  flyx_seq_limits lim{};
-  auto get_limits = [&]() -> const flyx_seq_limits& {
-    if (!has_lim) {
-      lim = e_->pass_limits(*s_);
-      has_lim = true;
-    }
-    return lim;
+  const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
+  auto live_epoch = [alloc] { return alloc ? alloc->epoch() : uint64_t(0); };
+  // seq_limits, read only where a pass needs them (a pass wider than the base pass, a cut the backend may keep), at
+  // most once a solve: the split keeps them for its later passes.
+  const plan::PrefillPassLimitsReader read_limits = [this] {
+    const flyx_seq_limits lim = e_->pass_limits(*s_);
+    return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
   };
+  plan::PrefillPassSchedule& sched = unified_prefill_schedule_;
 
-  auto build_wide_work = [&](int rows) { return e_->make_unified_work_batch(rows, pos_, false); };
-
-  if (!unified_prefill_planned_) {
-    // Plan once across the whole remaining prompt (e.g. 32K or 128K) so multi-pass chunked prefill never
-    // ping-pongs back to R_home between chunks!
-    const plan::WorkBatch full_work = build_wide_work(remaining);
-    const exec::PreparedStep prep = unified_loop_.prepare_step(full_work);
-    if (!prep.ok) return fail(prep.error, false);
+  // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
+  auto adopt = [&](const exec::PreparedStep& prep) -> bool {
     e_->note_resource_phase(prep.allocated.phase);
-    result_.plan_ms += prep.plan_ms;
-    unified_prefill_plan_ = prep.plan;
-    if (e_->options().verbose) {
-      const auto& sh = prep.plan.shape;
-      const int pr = (sh.pass_rows > 0 && sh.pass_rows < sh.rows) ? sh.pass_rows : sh.rows;
-      log::info("flyx: unified plan (rows=%d, pos=%lld): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
-                "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_home=%.1f ms | held=%.1f MiB",
-                remaining, (long long)pos_, pr,
-                sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
-                prep.plan.cache_hit ? 1 : 0, prep.plan_ms, prep.allocate_ms, prep.plan.move_in_ms, prep.plan.exec_ms,
-                prep.plan.move_home_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20));
-    }
-
-    const int planned_pass = (prep.plan.shape.pass_rows > 0 && prep.plan.shape.pass_rows < remaining)
-                                 ? prep.plan.shape.pass_rows
-                                 : remaining;
-    const int explicit_chunk = e_->options().prefill_chunk;
-    const int base_cap = e_->prefill_base() > 0 ? e_->prefill_base() : explicit_chunk;
-    int capped_pass = std::max(1, planned_pass);
-    if (explicit_chunk > 0) capped_pass = std::min(capped_pass, explicit_chunk);
-    // Only query seq_limits.max_rows when widening past the session's already-admitted base chunk
-    // (ABI 75: normal passes within base_cap use the session's pass_cap without polling seq_limits).
-    if (base_cap > 0 && capped_pass > base_cap) {
-      const int max_r = get_limits().max_rows;
-      if (max_r > 0) capped_pass = std::max(base_cap, std::min(capped_pass, max_r));
-    }
-
-    // Materialize exact pass widths respecting checkpoint cuts, explicit prefill_chunk, and backend alignment.
-    unified_prefill_passes_.clear();
-    unified_prefill_pass_idx_ = 0;
-    int cur = pos_;
-    size_t cidx = cut_;
-    while (cur < n_) {
-      int step_end = std::min(n_, cur + capped_pass);
-      while (cidx < cuts_.size() && cuts_[cidx] <= cur) ++cidx;
-      if (cidx < cuts_.size() && cuts_[cidx] < step_end) {
-        const int c = cuts_[cidx];
-        const bool alone = cidx + 1 >= cuts_.size() || cuts_[cidx + 1] >= step_end;
-        const bool kept = align > 1 && (c == step_end / align * align || (api_->prefill_snapshot && alone));
-        if (!(kept && step_end - c <= get_limits().max_snap_lag)) step_end = c;
-      }
-      if (fresh_.last >= 0 && n_ - fresh_.last > FLYX_MAX_ROWS && cur >= fresh_.cut) {
-        if (const int rows = Session::first_long_pass(n_ - cur, capped_pass)) {
-          step_end = std::min(step_end, cur + rows);
-        }
-      }
-      if (step_end <= cur) step_end = std::min(n_, cur + std::max(align, 1));
-      unified_prefill_passes_.push_back(step_end - cur);
-      cur = step_end;
-    }
-    unified_prefill_planned_ = true;
-
-    // Helper: project the already-solved multi-pass UnifiedPlan onto an individual chunk width without re-running
-    // the multi-shape solver or changing resident weights between chunks.
-    auto make_chunk_plan = [&](int chunk_rows) -> plan::UnifiedPlan {
-      plan::UnifiedPlan cp = unified_prefill_plan_;
-      cp.shape.rows = chunk_rows;
-      cp.shape.pass_rows = chunk_rows;
-      if (cp.shape.order == interfaces::ManifestOrder::layer_by_layer &&
-          (cp.shape.sub_rows <= 0 || cp.shape.sub_rows >= chunk_rows)) {
-        cp.shape.order = interfaces::ManifestOrder::pass_by_pass;
-        cp.shape.sub_rows = 0;
-      }
-      const auto& bs = unified_prefill_plan_.shape;
-      const bool shape_changed =
-          (cp.shape.rows != bs.rows || cp.shape.pass_rows != bs.pass_rows || cp.shape.order != bs.order ||
-           cp.shape.sub_rows != bs.sub_rows);
-      if (shape_changed) {
-        cp.walk_plan.keep.clear();  // force key-based projection in PlanAllocator for the chunk manifest
-        uint64_t h = cp.layout_hash;
-        h ^= uint64_t(cp.shape.rows) * 1099511628211ull;
-        h ^= (uint64_t(int(cp.shape.order)) << 32) ^ uint64_t(cp.shape.sub_rows);
-        cp.layout_hash = h;
-      }
-      return cp;
-    };
-
-    // If the first chunk was narrowed by a cut/limit/explicit_chunk relative to the full planned pass width,
-    // publish the exact chunk width so StepExecutor's step lists and lowered plan match `end - pos_` 1-to-1.
-    const int first_rows = unified_prefill_passes_.front();
-    plan::HandPlanShape pass_shape = unified_prefill_plan_.shape;
-    if (first_rows != planned_pass) {
-      const plan::WorkBatch chunk_work = build_wide_work(first_rows);
-      const plan::UnifiedPlan chunk_plan = make_chunk_plan(first_rows);
-      exec::PreparedStep chunk_prep = unified_loop_.prepare_with_plan(chunk_work, chunk_plan);
-      if (!chunk_prep.ok) {
-        chunk_prep = unified_loop_.prepare_step(chunk_work);
-        if (!chunk_prep.ok) return fail(chunk_prep.error, false);
-        result_.plan_ms += chunk_prep.plan_ms;
-      }
-      e_->note_resource_phase(chunk_prep.allocated.phase);
-      pass_shape = chunk_prep.plan.shape;
-      const int eff_first = (pass_shape.pass_rows > 0 && pass_shape.pass_rows < first_rows)
-                                ? pass_shape.pass_rows
-                                : first_rows;
-      if (eff_first < first_rows) {
-        unified_prefill_passes_[0] = eff_first;
-        unified_prefill_passes_.insert(unified_prefill_passes_.begin() + 1, first_rows - eff_first);
-      }
-    }
+    sched.epoch = live_epoch();
+    unified_prefill_pass_shape_ = prep.bound_shape;
     std::string low_err;
-    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(pass_shape, &low_err);
+    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(prep.bound_shape, &low_err);
     if (!unified_prefill_handle_) {
       return fail(low_err.empty() ? "unified prefill plan lowering failed" : low_err, false);
     }
-  } else {
-    if (unified_prefill_pass_idx_ >= unified_prefill_passes_.size()) {
-      return fail("unified prefill pass schedule exhausted", false);
+    return true;
+  };
+
+  // At most one recompute a pass, always of the whole remaining prompt from pos_ (its split replaces the later
+  // passes; one pass is never re-solved alone under the old split): for a solve another session's publish made stale
+  // (allocator epoch), or a pass the allocator refused before touching the backend (rejected, e.g. a projection over
+  // the pass's live budget).  A failed set_resource_plan leaves the residency unknown and is never retried.
+  bool recomputed = false;
+  if (sched.split && !sched.serves(pos_, live_epoch())) {
+    sched.clear();
+    recomputed = true;
+  }
+  plan::PrefillPass pass;
+  for (;;) {
+    if (sched.split) {
+      if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
+      const exec::PreparedStep prep =
+          unified_loop_.prepare_with_plan(unified_work_batch(pass.rows, pos_, false),
+                                          plan::project_prefill_pass(unified_prefill_plan_, pass));
+      if (prep.ok) {
+        if (!adopt(prep)) return false;
+        break;
+      }
+      if (prep.failure != exec::PrepareFailure::rejected || recomputed) return fail(prep.error, false);
+      recomputed = true;
+      sched.clear();
+      continue;
     }
-    const int next_rows = unified_prefill_passes_[unified_prefill_pass_idx_];
-    const plan::WorkBatch chunk_work = build_wide_work(next_rows);
-    plan::UnifiedPlan chunk_plan = unified_prefill_plan_;
-    chunk_plan.shape.rows = next_rows;
-    chunk_plan.shape.pass_rows = next_rows;
-    if (chunk_plan.shape.order == interfaces::ManifestOrder::layer_by_layer &&
-        (chunk_plan.shape.sub_rows <= 0 || chunk_plan.shape.sub_rows >= next_rows)) {
-      chunk_plan.shape.order = interfaces::ManifestOrder::pass_by_pass;
-      chunk_plan.shape.sub_rows = 0;
+
+    // Plan once across the whole remaining prompt (e.g. 32K or 128K) so multi-pass chunked prefill never
+    // ping-pongs back to R_home between chunks.  The solve binds its real first pass (prefill_passes.h), checked with
+    // the whole cover first: a first pass narrower than the plan's (a cut, the backend's limit or --prefill-chunk)
+    // is bound alone, never the plan's width first and the pass's again.
+    const int remaining = std::max(1, n_ - pos_);
+    plan::WorkBatch work = unified_work_batch(remaining, pos_, false);
+    work.prefill_passes = unified_prefill_inputs(align);
+    // Verbose only, and only this generation's first prefill solve (unified_prefill_plan_ still unset): the planner's
+    // home-cache counters around the call, so the log below can say whether the R_home seeded at load was hit. This
+    // runs in the caller's resource_plan_mu_ critical section, as every solve does, so the plain counters cannot
+    // move under the reads and no other solve interleaves the delta; nothing is read on any other step.
+    const plan::UnifiedPlanner* const home_planner =
+        (e_->options().verbose && !unified_prefill_plan_.ok) ? unified_loop_.context().planner : nullptr;
+    const uint64_t home_hits_before = home_planner ? home_planner->home_cache_hits() : 0;
+    const uint64_t home_misses_before = home_planner ? home_planner->home_cache_misses() : 0;
+    const exec::PreparedStep prep = unified_loop_.prepare_step(work, read_limits);
+    result_.plan_ms += prep.plan_ms;
+    if (!prep.ok) {
+      // Only a narrowed first pass's bind refused before the backend is solved again (once, the whole remaining
+      // prompt); a solve that found no plan, or bound the plan's own pass, fails as before.
+      const bool narrowed = prep.passes && prep.passes->first().narrowed;
+      if (prep.failure != exec::PrepareFailure::rejected || recomputed || !narrowed) return fail(prep.error, false);
+      recomputed = true;
+      continue;
     }
-    const auto& bs = unified_prefill_plan_.shape;
-    const bool shape_changed =
-        (chunk_plan.shape.rows != bs.rows || chunk_plan.shape.pass_rows != bs.pass_rows ||
-         chunk_plan.shape.order != bs.order || chunk_plan.shape.sub_rows != bs.sub_rows);
-    if (shape_changed) {
-      chunk_plan.walk_plan.keep.clear();
-      uint64_t h = chunk_plan.layout_hash;
-      h ^= uint64_t(chunk_plan.shape.rows) * 1099511628211ull;
-      h ^= (uint64_t(int(chunk_plan.shape.order)) << 32) ^ uint64_t(chunk_plan.shape.sub_rows);
-      chunk_plan.layout_hash = h;
+    if (!prep.passes) return fail("unified prefill: the solve came back without its passes", false);
+    unified_prefill_plan_ = prep.plan;
+    if (e_->options().verbose) {
+      const auto& sh = prep.plan.shape;
+      const std::string home_tail =
+          home_planner ? (" | home_cache_dhit=" + std::to_string(home_planner->home_cache_hits() - home_hits_before) +
+                          " home_cache_dmiss=" +
+                          std::to_string(home_planner->home_cache_misses() - home_misses_before) + " wide_hit=" +
+                          std::to_string(prep.plan.cache_hit ? 1 : 0))
+                       : std::string{};
+      log::info("flyx: unified plan (rows=%d, pos=%lld): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
+                "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_home=%.1f ms | held=%.1f MiB | "
+                "passes=%d width=%d first=%d | walk_pull=%d walk_stage=%d solver_walks=%zu "
+                "probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d probe_won_in_solver=%d%s",
+                remaining, (long long)pos_, prep.passes->planned_pass(),
+                sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
+                prep.plan.cache_hit ? 1 : 0, prep.plan_ms, prep.allocate_ms, prep.plan.move_in_ms, prep.plan.exec_ms,
+                prep.plan.move_home_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20),
+                prep.passes->passes(), prep.passes->width(), prep.passes->first().rows,
+                prep.plan.walk_plan.pull_ahead, prep.plan.walk_plan.stage_ahead,
+                prep.plan.prefill_solver_walks_evaluated, prep.plan.prefill_depth_probe_pull,
+                prep.plan.prefill_depth_probe_stage, prep.plan.prefill_depth_probe_walks,
+                prep.plan.prefill_depth_probe_truncated ? 1 : 0, prep.plan.prefill_depth_probe_won ? 1 : 0,
+                home_tail.c_str());
     }
-    exec::PreparedStep chunk_prep = unified_loop_.prepare_with_plan(chunk_work, chunk_plan);
-    if (!chunk_prep.ok) {
-      chunk_prep = unified_loop_.prepare_step(chunk_work);
-      if (!chunk_prep.ok) return fail(chunk_prep.error, false);
-      result_.plan_ms += chunk_prep.plan_ms;
-    }
-    e_->note_resource_phase(chunk_prep.allocated.phase);
-    const plan::HandPlanShape pass_shape = chunk_prep.plan.shape;
-    const int eff_next = (pass_shape.pass_rows > 0 && pass_shape.pass_rows < next_rows)
-                             ? pass_shape.pass_rows
-                             : next_rows;
-    if (eff_next < next_rows) {
-      unified_prefill_passes_[unified_prefill_pass_idx_] = eff_next;
-      unified_prefill_passes_.insert(unified_prefill_passes_.begin() + int(unified_prefill_pass_idx_) + 1,
-                                     next_rows - eff_next);
-    }
-    std::string low_err;
-    unified_prefill_handle_ = e_->acquire_unified_prefill_plan(pass_shape, &low_err);
-    if (!unified_prefill_handle_) {
-      return fail(low_err.empty() ? "unified prefill chunk plan lowering failed" : low_err, false);
-    }
+    sched.begin(*prep.passes);
+    if (!sched.next(&pass)) return fail("unified prefill pass schedule exhausted", false);
+    if (!adopt(prep)) return false;
+    break;
   }
 
-  const int pass_rows = unified_prefill_passes_[unified_prefill_pass_idx_++];
-  const int end = pos_ + pass_rows;
-  int crossed = -1;
-  if (next_cut < end) {
-    const bool alone = cut_ + 1 >= cuts_.size() || cuts_[cut_ + 1] >= end;
-    const bool kept = align > 1 && (next_cut == end / align * align || (api_->prefill_snapshot && alone));
-    if (kept && end - next_cut <= get_limits().max_snap_lag) crossed = next_cut;
-  }
-  *end_out = end;
-  *crossed_out = crossed;
+  *end_out = int(pass.end());
+  *crossed_out = int(pass.crossed);
   *handle_out = unified_prefill_handle_;
   return true;
 }
 
 void Generation::unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
   if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
-  const auto& shape = unified_prefill_plan_.shape;
-  const auto& wr = unified_prefill_plan_.walk_result;
-  // Record the active kernel sub-batch width (not the full lbl pass width) so gemm_anchors reflect kernel occupancy.
-  const int eff_rows = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0)
-                           ? std::min(rows, shape.sub_rows)
-                           : rows;
-  plan::ExecutionMetrics m;
-  m.rows = eff_rows;
-  m.ctx_pos = pos_begin;
-  m.is_decode_round = false;
-
-  // Query separated CUDA event telemetry from the completed paged pass (ABI 111, P4) so H2D, D2H, CPU staging,
-  // and pure GPU compute_ms feed HardwareSpeeds::ingest() without cross-contaminating compute with PCIe/stage stalls.
+  // A sample is this pass's alone: another generation's kernels and copies would run inside its windows (and could
+  // replace the backend's last-pass telemetry), so a shared device gives none.  The host clock (elapsed_ms) is never
+  // taken for device time: without the backend's separated event windows nothing here is identifiable.
+  const flyx_backend_api* api = e_->api();
+  if (e_->generations() != 1 || !api || !api->last_pass_telemetry || !e_->bmodel()) return;
+  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // as passes and solves hold it
   flyx_pass_telemetry pt{};
-  const bool have_pt = e_->api() && e_->api()->last_pass_telemetry && e_->bmodel() &&
-                       e_->api()->last_pass_telemetry(e_->bmodel(), &pt) == 0 && pt.valid != 0;
-  if (have_pt) {
-    m.step_count = pt.steps_executed;
-    m.h2d_bytes = pt.h2d_bytes;
-    m.h2d_ms = pt.h2d_ms;
-    m.d2h_bytes = pt.d2h_bytes;
-    m.d2h_ms = pt.d2h_ms;
-    m.stage_bytes = pt.stage_bytes;
-    m.stage_ms = pt.stage_ms;
+  if (api->last_pass_telemetry(e_->bmodel(), &pt) != 0 || pt.valid == 0) return;
+
+  // The kernel width is the slice the pass was lowered with (a layer-major pass's sub-batch); the placement is the
+  // solve it ran under.  Mapped reads or CPU cold experts put PCIe/CPU time inside the kernels' window.
+  const plan::HandPlanShape& shape =
+      unified_prefill_pass_shape_.rows > 0 ? unified_prefill_pass_shape_ : unified_prefill_plan_.shape;
+  const int slice = (shape.order == interfaces::ManifestOrder::layer_by_layer && shape.sub_rows > 0)
+                        ? std::min(rows, shape.sub_rows)
+                        : rows;
+  const plan::UnifiedPlan& placed = unified_prefill_plan_;
+  bool host_in_kernels = placed.walk_result.host_read_total > 0 || !placed.host_compute_keys.empty();
+  for (const interfaces::ObjectLocation loc : placed.object_locations) {
+    host_in_kernels = host_in_kernels || loc == interfaces::ObjectLocation::host_read ||
+                      loc == interfaces::ObjectLocation::host_compute;
   }
 
-  const bool pure_gpu_timed = have_pt && pt.compute_ms > 0.1;
-  m.compute_ms = pure_gpu_timed ? pt.compute_ms : elapsed_ms;
-
-  const auto& hw = e_->hardware_speeds();
-  const double h2d_floor_ms =
-      (hw.pcie_h2d_bytes_per_ms > 0.0) ? (double(wr.h2d_total) / hw.pcie_h2d_bytes_per_ms) : 0.0;
-  const double stage_floor_ms =
-      (wr.stage_ms_total > 0.0)
-          ? wr.stage_ms_total
-          : ((hw.stage_bytes_per_ms > 0.0) ? (double(wr.pageable_bytes) / hw.stage_bytes_per_ms) : 0.0);
-  const double io_floor_ms = std::max(h2d_floor_ms, stage_floor_ms);
-  // With separated GPU stream events, pt.compute_ms is already free of PCIe/stage waits; fallback to wall-time
-  // compute-bound guard when backend did not supply event telemetry.
-  const bool compute_bound = pure_gpu_timed || (wr.pageable_bytes == 0) || (elapsed_ms > io_floor_ms * 1.15);
-  if (compute_bound) {
-    if (const auto* sw = e_->step_work_model()) {
-      m.total_flops = sw->prefill_pass_flops(rows, pos_begin);
-    } else {
-      const auto tmp = plan::ExactStepWorkModel::from_model(e_->model(), e_->options().kv == FLYX_KV_FP8);
-      m.total_flops = tmp ? tmp->prefill_pass_flops(rows, pos_begin) : 0.0;
-    }
+  plan::ExecutionMetrics m;
+  m.rows = slice;
+  m.ctx_pos = pos_begin;
+  m.is_decode_round = false;
+  m.step_count = pt.steps_executed;
+  m.host_in_kernels = host_in_kernels;
+  // Every window as the backend separated it; HardwareSpeeds::ingest decides which ran their resource alone.
+  m.h2d_bytes = pt.h2d_bytes;
+  m.h2d_ms = pt.h2d_ms;
+  m.d2h_bytes = pt.d2h_bytes;
+  m.d2h_ms = pt.d2h_ms;
+  m.stage_bytes = pt.stage_bytes;
+  m.stage_ms = pt.stage_ms;  // a sum over stage workers, beside the copies: never stage_exclusive
+  m.compute_ms = pt.compute_ms;
+  m.compute_events = pt.compute_ms > 0.0;
+  if (const plan::ExactStepWorkModel* sw = e_->step_work_model(); sw && m.compute_events) {
+    const plan::PrefillPassWork w = sw->prefill_pass_work(rows, pos_begin, slice);
+    m.total_flops = w.gemm_flops + w.attn_flops;
+    m.attn_flops = w.attn_flops;
+    m.held_hbm_bytes = w.held_bytes;
+    m.tail_rows = w.tail_rows;
+    m.tail_flops = w.tail_gemm_flops;
   }
   unified_loop_.observe_step(m);
 }
 
 void Generation::unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms) {
   if (!unified_active_ || rows <= 0 || !(elapsed_ms > 0.0)) return;
+  // Sampling is decided first, once per round: the rounds not sampled (>= 99%) pay nothing below.
+  if (!unified_loop_.sample_decode_round(elapsed_ms)) return;
+  // Device-memory bandwidth is measured only by a plain round (one row, on a session with no drafter whose work would
+  // run inside it) that reads all its weights and its exact K/V from the device: draft work, mapped host reads, CPU
+  // cold experts and a K/V indexer's partial reads are not HBM time.
+  const plan::ExactStepWorkModel* sw = e_->step_work_model();
+  if (rows != 1 || !sw || unified_loop_.bound_model().session.speculation) return;
+  const flyx_seq_size& seq = s_->bytes();
+  if (seq.host_mapped != 0 || seq.copies != 0) return;
+  std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());  // the allocator's state, as solves hold it
+  const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
+  if (!alloc || alloc->active_phase() != 1 || alloc->active_kv_indexed() || alloc->active_layers().empty()) return;
+  for (const auto& l : alloc->active_layers()) {
+    if (!l.dense_on_device || l.cold_on_cpu || (l.total_experts > 0 && l.resident_experts < l.total_experts)) return;
+  }
   plan::ExecutionMetrics m;
   m.rows = rows;
   m.ctx_pos = pos_begin;
   m.is_decode_round = true;
   m.compute_ms = elapsed_ms;
-  // Only feed decode weight bytes into GPU HBM bandwidth when the active decode layout is 100% GPU-resident;
-  // otherwise PCIe host_read / CPU host_compute stalls would drag gpu_hbm_bytes_per_ms downward and bust wide_cache_.
-  bool all_gpu_resident = true;
-  if (const auto* alloc = unified_loop_.context().allocator) {
-    const auto& layers = alloc->active_layers();
-    if (layers.empty()) all_gpu_resident = false;
-    for (const auto& l : layers) {
-      if (!l.dense_on_device || (l.total_experts > 0 && l.resident_experts < l.total_experts)) {
-        all_gpu_resident = false;
-        break;
-      }
-    }
-  } else {
-    all_gpu_resident = false;
-  }
-  if (all_gpu_resident) {
-    if (const auto* sw = e_->step_work_model()) {
-      m.total_weight_bytes = sw->active_decode_weight_bytes(rows);
-    } else {
-      const auto tmp = plan::ExactStepWorkModel::from_model(e_->model(), e_->options().kv == FLYX_KV_FP8);
-      m.total_weight_bytes = tmp ? tmp->active_decode_weight_bytes(rows) : 0.0;
-    }
-  }
-  unified_loop_.observe_step(m);
+  m.total_weight_bytes = sw->active_decode_weight_bytes(rows) + sw->decode_kv_read_bytes(pos_begin);
+  unified_loop_.push_decode_sample(m);  // the round sample_decode_round granted above, counted once
 }
 
 int generate(Session& s, const GenerateRequest& req, const TextSink& sink, GenerateResult* result, std::string* err) {

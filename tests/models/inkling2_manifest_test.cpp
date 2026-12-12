@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
+#include <utility>
 
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
@@ -454,6 +456,133 @@ int main() {
       }
       check(ok, "expert_group [expert_first, expert_count) contiguous and exact at G=" + std::to_string(g));
     }
+  }
+
+  {  // An explicit FLYX_PAGED_KV_OFF session through the real Inkling-2 builder (build_manifest -> the shared
+     // generator): visit K/V, the 2-bit draft and ShortConv recurrent state are published for an owner/unknown
+     // geometry and not at all for an OFF one, whose quote already priced them in the session's own memory.
+    const auto geo = [](std::vector<interfaces::KvHome> homes, interfaces::PagedKvMode mode) {
+      auto g = std::make_shared<interfaces::SessionKvGeometry>();
+      g->kv_cap = 8192;
+      g->rows_cap = INT32_MAX;
+      g->wide_rows = 16;
+      g->cache_home = std::move(homes);
+      g->paged_kv_mode = mode;
+      return g;
+    };
+    using GeoPtr = std::shared_ptr<const interfaces::SessionKvGeometry>;
+    // One home per visit-K/V the tree declares (9 visits, loop repeats included).
+    const GeoPtr owner_geo = geo(std::vector<interfaces::KvHome>(9, interfaces::KvHome::paged), interfaces::PagedKvMode::unknown);
+    const GeoPtr off_geo = geo(std::vector<interfaces::KvHome>(9, interfaces::KvHome::arena), interfaces::PagedKvMode::off);
+    const GeoPtr unknown_geo = geo(std::vector<interfaces::KvHome>(9, interfaces::KvHome::arena), interfaces::PagedKvMode::unknown);
+    ManifestRequest base;
+    base.rows = 64, base.context = 128, base.kv_draft = true, base.speculation = true;
+    const auto build = [&](ManifestRequest r, const GeoPtr& g) {
+      r.kv_geometry = g;
+      return build_manifest(L, r);
+    };
+    const auto is_visit_state = [](const interfaces::ResourceObject& o) {
+      return o.owner.kind == OwnerKind::visit &&
+             (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft ||
+              o.kind == ObjectKind::recurrent_state);
+    };
+    const auto count_state = [&](const ResourceManifest& m, ObjectKind kind) {
+      int n = 0;
+      for (const auto& o : m.objects) n += is_visit_state(o) && o.kind == kind;
+      return n;
+    };
+    const auto uses_in_range = [](const ResourceManifest& m) {
+      for (const auto& st : m.steps)
+        for (const auto& u : st.uses)
+          if (u.object < 0 || size_t(u.object) >= m.objects.size()) return false;
+      return true;
+    };
+    const auto state_uses = [&](const ResourceManifest& m) {
+      int n = 0;
+      for (const auto& st : m.steps)
+        for (const auto& u : st.uses)
+          if (is_visit_state(m.objects[size_t(u.object)])) ++n;
+      return n;
+    };
+    const auto keys_of = [](const ResourceManifest& m) {
+      std::set<uint64_t> keys;
+      for (const auto& o : m.objects) keys.insert(o.key);
+      return keys;
+    };
+    const auto model_kv = [](const ResourceManifest& m) {
+      int n = 0;
+      for (const auto& o : m.objects) n += o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::model;
+      return n;
+    };
+    const auto weights_bytes = [](const ResourceManifest& m) {
+      uint64_t b = 0;
+      for (const auto& o : m.objects)
+        if (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
+            o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
+            o.kind == ObjectKind::drafter_weights)
+          b += o.bytes;
+      return b;
+    };
+
+    const ResourceManifest owner_m = build(base, owner_geo);
+    const ResourceManifest off_m = build(base, off_geo);
+    const ResourceManifest owner_again = build(base, owner_geo);
+    check(owner_m.refusal.empty() && count_state(owner_m, ObjectKind::kv_exact) == 18 &&
+              count_state(owner_m, ObjectKind::kv_draft) == 5 && count_state(owner_m, ObjectKind::recurrent_state) == 9,
+          "OFF Inkling, owner: 18 K/V planes, 5 drafts and 9 ShortConv windows published");
+    check(off_m.refusal.empty() && count_state(off_m, ObjectKind::kv_exact) == 0 &&
+              count_state(off_m, ObjectKind::kv_draft) == 0 && count_state(off_m, ObjectKind::recurrent_state) == 0 &&
+              uses_in_range(owner_m) && state_uses(owner_m) > 0 && uses_in_range(off_m) && state_uses(off_m) == 0 &&
+              model_kv(off_m) == model_kv(owner_m) &&
+              model_kv(owner_m) == 2 && weights_bytes(off_m) == weights_bytes(owner_m) &&
+              off_m.steps.size() == owner_m.steps.size(),
+          "OFF Inkling: no visit K/V, draft or ShortConv object or use; drafter K/V, weights and steps stand");
+    std::set<uint64_t> want_keys = keys_of(owner_m);
+    uint64_t state_bytes = 0, total_owner = 0, total_off = 0;
+    for (const auto& o : owner_m.objects) {
+      total_owner += o.bytes;
+      if (is_visit_state(o)) {
+        want_keys.erase(o.key);
+        state_bytes += o.bytes;
+      }
+    }
+    for (const auto& o : off_m.objects) total_off += o.bytes;
+    check(keys_of(off_m) == want_keys && keys_of(owner_again) == keys_of(owner_m) &&
+              total_owner - total_off == state_bytes,
+          "OFF Inkling: retained keys are the owner's minus the visit state's, charged exactly once less");
+    const ResourceManifest unknown_m = build(base, unknown_geo);
+    check(unknown_m.refusal.empty() && count_state(unknown_m, ObjectKind::kv_exact) == 18 &&
+              count_state(unknown_m, ObjectKind::recurrent_state) == 9,
+          "OFF Inkling: all-arena homes under an unknown mode publish as before (never inferred)");
+
+    std::vector<interfaces::KvHome> mixed_homes(9, interfaces::KvHome::arena);
+    mixed_homes[8] = interfaces::KvHome::paged;
+    const ResourceManifest mixed_off = build(base, geo(mixed_homes, interfaces::PagedKvMode::off));
+    check(mixed_off.refusal.find("FLYX_PAGED_KV_OFF") != std::string::npos && mixed_off.objects.empty(),
+          "OFF Inkling: an OFF geometry with a paged home is refused (" + mixed_off.refusal + ")");
+
+    ManifestRequest indexed = base;
+    indexed.phase = ManifestPhase::decode, indexed.round_rows = 8;
+    indexed.kv_indexed = true;
+    const ResourceManifest indexed_owner = build(indexed, owner_geo);
+    int draft_uses = 0;
+    for (const auto& st : indexed_owner.steps)
+      for (const auto& u : st.uses)
+        if (indexed_owner.objects[size_t(u.object)].kind == ObjectKind::kv_draft) ++draft_uses;
+    check(indexed_owner.refusal.empty() && draft_uses > 0,
+          "OFF Inkling, owner indexed: the draft plane is published and read as before");
+    const ResourceManifest indexed_off = build(indexed, off_geo);
+    check(indexed_off.refusal.find("indexed") != std::string::npos &&
+              indexed_off.refusal.find("FLYX_PAGED_KV_OFF") != std::string::npos && indexed_off.objects.empty(),
+          "OFF Inkling: indexed under OFF refuses instead of pretending a draft plane ran (" +
+              indexed_off.refusal + ")");
+    ManifestRequest round_req = base;
+    round_req.phase = ManifestPhase::decode, round_req.round_rows = 8;
+    const ResourceManifest round_off = build(round_req, off_geo);
+    int graphs = 0;
+    for (const auto& o : round_off.objects) graphs += o.kind == ObjectKind::graph;
+    check(round_off.refusal.empty() && graphs == 1 && count_state(round_off, ObjectKind::kv_exact) == 0,
+          "OFF Inkling decode: the round graph stands, the visit K/V does not");
   }
 
   return flyx::test::finish("inkling2_manifest_test");

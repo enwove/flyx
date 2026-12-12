@@ -10,6 +10,7 @@
 // 12,372 MiB before the manifest's peak step stopped holding visit 30's two row slices as prefetch).
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <string>
 #include <vector>
@@ -17,6 +18,8 @@
 #include "core/interfaces/model.h"
 #include "core/modelfile/modelfile.h"
 #include "core/plan/hand_plan.h"
+#include "core/plan/residency_solver.h"
+#include "core/plan/walk_projection.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "models/inkling2/manifest.h"
@@ -710,9 +713,684 @@ void prefill_budgets_and_reserve_fit() {
   tight_ram.ram_bytes = 499;  // 200 pinned + 300 private pageable = 500 > 499
   check(!plan::check_hand_plan_fit(wr, m, tight_ram, &err) && contains(err, "shortfall 1 bytes"),
         "unified PrefillBudgets overload rejects joint pinned+private pageable RAM over 499 B: " + err);
+
+  // Saturating sums: a saturated need must never wrap past the reserve into apparent room, and a saturated
+  // credit pool must not wrap small. Device reserve here is the 256 B live floor (granularity > 0).
+  constexpr uint64_t kMax = std::numeric_limits<uint64_t>::max();
+  plan::PrefillBudgetInputs dev_in;
+  dev_in.device_total_bytes = 16 * kGiB;
+  dev_in.device_reserve_floor_bytes = 256;
+  dev_in.device_granularity_bytes = 2 * kMiB;
+  dev_in.device_free_bytes = 4096;
+  dev_in.pending_unpaged_session_device_bytes = kMax;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
+        "device budget: pending session at UINT64_MAX plus reserve saturates to no room (1), not a wrapped "
+        "small need");
+  dev_in.pending_unpaged_session_device_bytes = 0;
+  dev_in.pending_prefill_carried_device_bytes = kMax;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
+        "device budget: carried workspace at UINT64_MAX plus reserve saturates to no room (1)");
+  dev_in.pending_unpaged_session_device_bytes = kMax;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
+        "device budget: both pending device legs at UINT64_MAX saturate to no room (1)");
+  dev_in.pending_unpaged_session_device_bytes = 0;
+  dev_in.pending_prefill_carried_device_bytes = 0;
+  dev_in.device_free_bytes = kMax;
+  dev_in.live_paged_pool_device_bytes = kMax;
+  dev_in.reclaimable_device_bytes = kMax;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == kMax - 256,
+        "device budget: credit pool saturates at UINT64_MAX instead of wrapping");
+  dev_in.pending_unpaged_session_device_bytes = kMax;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1,
+        "device budget: saturated credit pool minus saturated pending need is no room (1)");
+  dev_in = plan::PrefillBudgetInputs{};
+  dev_in.device_total_bytes = 16 * kGiB;
+  dev_in.device_reserve_floor_bytes = 256;
+  dev_in.device_granularity_bytes = 2 * kMiB;
+  dev_in.device_free_bytes = 1000;
+  dev_in.pending_unpaged_session_device_bytes = 200;
+  dev_in.pending_prefill_carried_device_bytes = 44;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 500,
+        "device budget: ordinary inputs unchanged (1000 - 256 reserve - 200 pending - 44 carried)");
+  dev_in.device_free_bytes = 502;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 2, "device budget: one byte above the need is 2");
+  dev_in.device_free_bytes = 500;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1, "device budget: free exactly covering the need is 1");
+  dev_in.device_free_bytes = 499;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 1, "device budget: free below the need is 1");
+  dev_in.device_total_bytes = 0;
+  dev_in.device_free_bytes = kMax;
+  dev_in.pending_unpaged_session_device_bytes = kMax;
+  check(plan::compute_prefill_budgets(dev_in).device_bytes == 0,
+        "device budget: total 0 stays unknown (0) whatever the other legs hold");
+
+  plan::PrefillBudgetInputs pin_in;
+  pin_in.pinned_cap_bytes = 4096;
+  pin_in.pinned_usage_bytes = 100;
+  pin_in.pending_session_pinned_host_bytes = kMax;
+  check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 1,
+        "pinned budget: non-weight pinned plus pending session at UINT64_MAX saturates to no room (1), not a "
+        "wrapped small need");
+  pin_in.pending_session_pinned_host_bytes = 0;
+  pin_in.live_paged_pinned_bytes = kMax;
+  pin_in.reclaimable_pinned_bytes = 2;
+  check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 4096,
+        "pinned budget: reclaimable credit saturates so all 100 B of usage is reusable, leaving the whole cap");
+  pin_in = plan::PrefillBudgetInputs{};
+  pin_in.pinned_cap_bytes = 1002;
+  pin_in.pinned_usage_bytes = 100;
+  pin_in.pending_session_pinned_host_bytes = 900;
+  check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 2,
+        "pinned budget: ordinary inputs unchanged (1002 - 100 non-weight - 900 pending)");
+  pin_in.pinned_cap_bytes = 1000;
+  check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 1,
+        "pinned budget: cap exactly covering the non-weight need is 1");
+  pin_in.pinned_cap_bytes = 999;
+  check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 1, "pinned budget: cap below the need is 1");
+  pin_in.pinned_cap_bytes = 0;
+  pin_in.pending_session_pinned_host_bytes = kMax;
+  check(plan::compute_prefill_budgets(pin_in).pinned_bytes == 0,
+        "pinned budget: cap 0 stays unknown (0) whatever the pending session holds");
+
+  plan::PrefillBudgetInputs ram_in;
+  ram_in.ram_available_bytes = kMax;
+  ram_in.legacy_freed_host_bytes = kMax;
+  ram_in.live_paged_host_bytes = kMax;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == kMax,
+        "RAM budget: pool saturates at UINT64_MAX instead of wrapping");
+  ram_in.pending_session_pinned_host_bytes = 10;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == kMax - 10,
+        "RAM budget: saturated pool minus a small pending need");
+  ram_in.pending_session_pinned_host_bytes = kMax;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == 1,
+        "RAM budget: saturated pool minus pending at UINT64_MAX is no room (1)");
+  ram_in = plan::PrefillBudgetInputs{};
+  ram_in.ram_available_bytes = 1000;
+  ram_in.pending_session_pinned_host_bytes = 998;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == 2, "RAM budget: ordinary inputs unchanged (1000 - 998)");
+  ram_in.pending_session_pinned_host_bytes = 1000;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == 1, "RAM budget: available exactly covering pending is 1");
+  ram_in.pending_session_pinned_host_bytes = 1001;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == 1, "RAM budget: available below pending is 1");
+  ram_in.ram_available_bytes = 0;
+  ram_in.legacy_freed_host_bytes = kMax;
+  ram_in.pending_session_pinned_host_bytes = 0;
+  check(plan::compute_prefill_budgets(ram_in).ram_bytes == 0,
+        "RAM budget: available 0 stays unknown (0) whatever the credits hold");
+
+  // Post-publish steady sync: known 1 constrains a frozen budget, unknown 0 never overwrites one.
+  check(plan::synced_steady_decode_device_bytes(16 * kGiB, 1) == 1,
+        "steady sync: known no-room post budget 1 replaces a frozen huge budget");
+  check(plan::synced_steady_decode_device_bytes(16 * kGiB, 0) == 16 * kGiB,
+        "steady sync: unknown post budget 0 keeps a frozen nonzero budget");
+  check(plan::synced_steady_decode_device_bytes(0, 1) == 1,
+        "steady sync: known no-room post budget 1 replaces a frozen unknown (0) budget");
+  check(plan::synced_steady_decode_device_bytes(0, 0) == 0, "steady sync: unknown over unknown stays unknown");
+  check(plan::synced_steady_decode_device_bytes(0, 4096) == 4096,
+        "steady sync: known post budget replaces a frozen unknown (0) budget");
+  check(plan::synced_steady_decode_device_bytes(4096, 8192) == 8192, "steady sync: ordinary raise is kept");
+  check(plan::synced_steady_decode_device_bytes(8192, 4096) == 4096, "steady sync: ordinary drop is kept");
+  check(plan::synced_steady_decode_device_bytes(1, 0) == 1,
+        "steady sync: unknown post budget 0 keeps a frozen no-room (1) budget");
+  check(plan::synced_steady_decode_device_bytes(1, 1) == 1, "steady sync: no-room over no-room stays 1");
 }
 
 }  // namespace
+
+// ---- Plan files state every decision a solve makes: ownership, K/V and recurrent residency, host tiers ----
+
+ResourceStep toy_step(const char* name, interfaces::StepKind kind, int visit, int layer, std::vector<StepUse> uses) {
+  ResourceStep s;
+  s.name = name;
+  s.kind = kind;
+  s.visit = visit;
+  s.physical_layer = layer;
+  s.rows = 16;
+  s.uses = std::move(uses);
+  s.workspace_ops = {{"op", 16}};
+  return s;
+}
+
+// Embed, two dense layers, K and V (parts 0 and 1) of two visits, a recurrent state and a row result per visit, and
+// a head step reading the last rows.
+ResourceManifest kv_toy() {
+  using interfaces::StepKind;
+  ResourceManifest m;
+  const int emb = add(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 100);
+  const int d0 = add(m, "L0 dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 100);
+  const int d1 = add(m, "L1 dense", ObjectKind::dense_weights, OwnerKind::layer, 1, 100);
+  static const char* const kKv[2][2] = {{"K v0", "V v0"}, {"K v1", "V v1"}};
+  int kv[2][2];
+  for (int v = 0; v < 2; ++v)
+    for (int p = 0; p < 2; ++p) kv[v][p] = add(m, kKv[v][p], ObjectKind::kv_exact, OwnerKind::visit, v, 40, p, 1, true);
+  const int rs0 = add(m, "state v0", ObjectKind::recurrent_state, OwnerKind::visit, 0, 20, 0, 1, true);
+  const int rs1 = add(m, "state v1", ObjectKind::recurrent_state, OwnerKind::visit, 1, 20, 0, 1, true);
+  const int rr0 = add(m, "rows v0", ObjectKind::row_result, OwnerKind::visit, 0, 30);
+  const int rr1 = add(m, "rows v1", ObjectKind::row_result, OwnerKind::visit, 1, 30);
+  m.steps.push_back(toy_step("embed", StepKind::embed, -1, -1, {{emb, 0, 100, Access::read}}));
+  m.steps.push_back(toy_step("v0", StepKind::layer, 0, 0,
+                             {{d0, 0, 100, Access::read},
+                              {kv[0][0], 0, 40, Access::read_write, 40},
+                              {kv[0][1], 0, 40, Access::read_write, 40},
+                              {rs0, 0, 20, Access::read_write, 20},
+                              {rr0, 0, 30, Access::write, 30}}));
+  m.steps.push_back(toy_step("v1", StepKind::layer, 1, 1,
+                             {{d1, 0, 100, Access::read},
+                              {kv[1][0], 0, 40, Access::read_write, 40},
+                              {kv[1][1], 0, 40, Access::read_write, 40},
+                              {rs1, 0, 20, Access::read_write, 20},
+                              {rr0, 0, 30, Access::read},
+                              {rr1, 0, 30, Access::write, 30}}));
+  m.steps.push_back(toy_step("head", StepKind::head, -1, -1, {{rr1, 0, 30, Access::read}}));
+  return m;
+}
+
+int object_of(const ResourceManifest& m, ObjectKind kind, OwnerKind owner, int index, int part = 0) {
+  for (const auto& o : m.objects)
+    if (o.kind == kind && o.owner.kind == owner && o.owner.index == index && o.part == part) return o.id;
+  return -1;
+}
+
+plan::ResidencySolverInput toy_input(const ResourceManifest& m) {
+  plan::ResidencySolverInput in;
+  in.manifest = &m;
+  in.shape.rows = 16;
+  in.budgets.device_bytes = 100000;
+  in.budgets.pinned_bytes = 100000;
+  in.budgets.ram_bytes = 100000;
+  in.held_granule_bytes = 1;
+  in.speeds.step_compute_ms = {1.0, 10.0, 10.0, 1.0};
+  in.speeds.pcie_h2d_bytes_per_ms = 10.0;
+  in.speeds.pcie_d2h_bytes_per_ms = 10.0;
+  in.speeds.stage_bytes_per_ms = 5.0;
+  in.candidate_pull_ahead = {1};
+  in.candidate_stage_ahead = {1};
+  return in;
+}
+
+bool single_copy(const plan::WalkPlan& wp, int id) {
+  return id >= 0 && size_t(id) < wp.ownership.size() && wp.ownership[size_t(id)] == plan::OwnershipPolicy::single_copy;
+}
+
+bool pageable(const plan::WalkPlan& wp, int id) {
+  return id >= 0 && size_t(id) < wp.host_pageable.size() && wp.host_pageable[size_t(id)] != 0;
+}
+
+std::string bytes3(const plan::WalkResult& wr) {
+  return "held " + std::to_string(wr.held_peak_bytes) + ", pinned peak " + std::to_string(wr.host_peak_bytes) +
+         ", private RAM " + std::to_string(wr.private_pageable_bytes);
+}
+
+// A solve's plan file read back on its manifest: every decision a file states, the three budgets of its walk (held
+// VRAM, pinned peak, private RAM) and its flattened objects (keep, residency, host tier, release_source_on_move,
+// compute target) all equal the solve's.  moves_off is restored on the rebuilt plan as the runtime does: another
+// phase's layout is the session's, never a file decision.
+plan::WalkPlan check_solve_round_trip(const ResourceManifest& m, const plan::ResidencySolverInput& in,
+                                      const plan::ResidencySolverResult& res, const std::string& label) {
+  std::string err;
+  plan::WalkPlan rebuilt;
+  check(res.ok && !res.plan_json.empty(), label + ": the solve writes a plan file (" + res.error + ")");
+  if (!res.ok) return rebuilt;
+  HandPlan back;
+  const bool built =
+      plan::parse_hand_plan_json(res.plan_json, &back, &err) && plan::build_hand_plan_walk(back, m, &rebuilt, &err);
+  check(built, label + ": the plan file parses and builds on the solved manifest (" + err + ")");
+  if (rebuilt.keep.size() != m.objects.size()) return rebuilt;
+  const bool same = plan::same_hand_plan_decisions(m, res.walk_plan, rebuilt, &err);
+  check(same, label + ": the file reads back as the solve's plan (" + err + ")");
+  plan::WalkPlan at_runtime = rebuilt;
+  at_runtime.moves_off_device_in_other_phase = in.moves_off_device_in_other_phase;
+  plan::WalkOptions wo;
+  wo.held_granule_bytes = in.held_granule_bytes;
+  const plan::WalkResult wr_s = plan::walk(m, res.walk_plan, wo);
+  const plan::WalkResult wr_r = plan::walk(m, at_runtime, wo);
+  check(wr_s.valid && wr_r.valid && wr_r.held_peak_bytes == wr_s.held_peak_bytes &&
+            wr_r.host_peak_bytes == wr_s.host_peak_bytes && wr_r.private_pageable_bytes == wr_s.private_pageable_bytes &&
+            wr_r.pageable_bytes == wr_s.pageable_bytes && wr_r.h2d_total == wr_s.h2d_total &&
+            wr_r.d2h_total == wr_s.d2h_total,
+        label + ": the read-back walk holds the same three budgets and traffic (solve " + bytes3(wr_s) +
+            "; read back " + bytes3(wr_r) + ")");
+  const bool fits = plan::check_hand_plan_fit(wr_r, m, in.budgets, &err);
+  check(fits, label + ": the read-back plan fits the solve's budgets (" + err + ")");
+  const ManifestRequest req;
+  const auto fs = plan::flatten_resource_plan(m, wr_s, req, 0, nullptr, &res.walk_plan);
+  const auto fr = plan::flatten_resource_plan(m, wr_r, req, 0, nullptr, &at_runtime);
+  bool flat_same = fs.objects.size() == fr.objects.size() && fs.objects.size() == m.objects.size();
+  std::string first_diff;
+  for (size_t i = 0; flat_same && i < fs.objects.size(); ++i) {
+    const auto& a = fs.objects[i];
+    const auto& b = fr.objects[i];
+    flat_same = a.keep == b.keep && a.resident == b.resident && a.host_tier == b.host_tier &&
+                a.release_source_on_move == b.release_source_on_move && a.compute_target == b.compute_target;
+    if (!flat_same) first_diff = " (first: '" + m.objects[i].name + "')";
+  }
+  check(flat_same, label + ": the flattened objects agree on keep, residency, host tier, release_source_on_move and "
+                           "compute target" + first_diff);
+  return rebuilt;
+}
+
+void solve_round_trip_keeps_kv_and_ownership() {
+  const ResourceManifest m = kv_toy();
+  const size_t n = m.objects.size();
+  const int emb = object_of(m, ObjectKind::embed_weights, OwnerKind::model, 0);
+  const int d0 = object_of(m, ObjectKind::dense_weights, OwnerKind::layer, 0);
+  const int d1 = object_of(m, ObjectKind::dense_weights, OwnerKind::layer, 1);
+  const int kv00 = object_of(m, ObjectKind::kv_exact, OwnerKind::visit, 0, 0);
+  const int kv01 = object_of(m, ObjectKind::kv_exact, OwnerKind::visit, 0, 1);
+  const int kv10 = object_of(m, ObjectKind::kv_exact, OwnerKind::visit, 1, 0);
+  const int kv11 = object_of(m, ObjectKind::kv_exact, OwnerKind::visit, 1, 1);
+  const int rs0 = object_of(m, ObjectKind::recurrent_state, OwnerKind::visit, 0);
+  const int rs1 = object_of(m, ObjectKind::recurrent_state, OwnerKind::visit, 1);
+  // Decode keeps K/V of visit 0 part 1 and visit 1 part 0 (visit and part interleaved) and visit 1's recurrent
+  // state resident: the solve keeps them resident and single-copy in prefill too.
+  std::vector<uint8_t> decode_resident(n, 0);
+  decode_resident[size_t(kv01)] = decode_resident[size_t(kv10)] = decode_resident[size_t(rs1)] = 1;
+
+  {
+    plan::ResidencySolverInput in = toy_input(m);
+    in.decode_resident_in_other_phase = decode_resident;
+    const auto res = plan::solve_prefill_residency(in);
+    const auto& wp = res.walk_plan;
+    check(res.ok && wp.keep[size_t(kv01)] == Keep::resident && single_copy(wp, kv01) &&
+              wp.keep[size_t(kv10)] == Keep::resident && single_copy(wp, kv10) &&
+              wp.keep[size_t(rs1)] == Keep::resident && single_copy(wp, rs1) && wp.keep[size_t(kv00)] == Keep::streamed &&
+              wp.keep[size_t(kv11)] == Keep::streamed && wp.keep[size_t(rs0)] == Keep::streamed,
+          "decode-resident K/V: the solve keeps the decode-resident K/V and state resident single-copy, the rest "
+          "streamed (" + res.error + ")");
+    const plan::WalkPlan back = check_solve_round_trip(m, in, res, "decode-resident K/V");
+    if (back.keep.size() == n) {
+      check(back.keep[size_t(kv01)] == Keep::resident && single_copy(back, kv01) &&
+                back.keep[size_t(kv10)] == Keep::resident && single_copy(back, kv10) &&
+                back.keep[size_t(rs1)] == Keep::resident && single_copy(back, rs1) &&
+                back.keep[size_t(kv00)] == Keep::streamed && !single_copy(back, kv00) &&
+                back.keep[size_t(kv11)] == Keep::streamed && !single_copy(back, kv11) &&
+                back.keep[size_t(rs0)] == Keep::streamed,
+            "decode-resident K/V: the plan file restores visit 0 part 1, visit 1 part 0 and visit 1's state "
+            "resident single-copy, and their siblings streamed keep-host");
+      check(single_copy(wp, d0) == single_copy(back, d0) && single_copy(wp, emb) == single_copy(back, emb),
+            "decode-resident K/V: resident weights keep their single-copy ownership");
+    }
+    check(contains(res.plan_json, "\"ownership\": \"single_copy\"") && contains(res.plan_json, "\"visits\""),
+          "decode-resident K/V: the file states ownership and visits:\n" + res.plan_json);
+  }
+
+  // Mixed: under a shared phase pool the weights the solve keeps resident keep their host copies (keep-host) while
+  // the decode-resident K/V stay single-copy; decode moves L1's dense weights off the device, a session fact the
+  // file does not carry: the runtime restores it, and without it the read-back walk would miss that host copy.
+  {
+    plan::ResidencySolverInput in = toy_input(m);
+    in.decode_resident_in_other_phase = decode_resident;
+    in.decode_held_peak_bytes = 1;
+    in.moves_off_device_in_other_phase.assign(n, 0);
+    in.moves_off_device_in_other_phase[size_t(d1)] = 1;
+    const auto res = plan::solve_prefill_residency(in);
+    const auto& wp = res.walk_plan;
+    bool keep_host_resident = false, single_copy_resident = false;
+    for (size_t id = 0; res.ok && id < n; ++id) {
+      if (wp.keep[id] != Keep::resident) continue;
+      (single_copy(wp, int(id)) ? single_copy_resident : keep_host_resident) = true;
+    }
+    check(res.ok && keep_host_resident && single_copy_resident && wp.keep[size_t(d1)] == Keep::resident &&
+              !single_copy(wp, d1),
+          "mixed: the solve keeps keep-host residents (L1 dense among them) beside single-copy K/V (" + res.error + ")");
+    const plan::WalkPlan back = check_solve_round_trip(m, in, res, "mixed single-copy and keep-host residents");
+    if (back.keep.size() == n) {
+      check(back.moves_off_device_in_other_phase.empty(), "mixed: the plan file carries no moves_off");
+      plan::WalkOptions wo;
+      wo.held_granule_bytes = in.held_granule_bytes;
+      const auto without = plan::walk(m, back, wo);
+      const auto solved = plan::walk(m, wp, wo);
+      check(without.valid && solved.valid && without.host_peak_bytes + 100 == solved.host_peak_bytes,
+            "mixed: without the runtime's moves_off the read-back walk misses L1's 100-byte host copy (solve " +
+                bytes3(solved) + ", file alone " + bytes3(without) + ")");
+    }
+  }
+
+  // A pinned budget under the all-pinned peak: the solve moves streamed K/V to pageable RAM (its own host-tier
+  // decision, written as host=pageable on kv_exact rules) and stages it.
+  {
+    plan::ResidencySolverInput in = toy_input(m);
+    const auto free_pinned = plan::solve_prefill_residency(in);
+    check(free_pinned.ok && free_pinned.pinned_peak_bytes > 0, "pageable K/V: the all-pinned solve");
+    in.budgets.pinned_bytes = free_pinned.pinned_peak_bytes - 1;
+    const auto res = plan::solve_prefill_residency(in);
+    bool kv_pageable = false;
+    for (size_t id = 0; res.ok && id < n; ++id)
+      kv_pageable |= m.objects[id].kind == ObjectKind::kv_exact && res.walk_plan.keep[id] == Keep::streamed &&
+                     pageable(res.walk_plan, int(id));
+    check(res.ok && kv_pageable, "pageable K/V: the solve under " + std::to_string(in.budgets.pinned_bytes) +
+                                     " pinned bytes streams K/V from pageable RAM (" + res.error + ")");
+    check_solve_round_trip(m, in, res, "pageable K/V");
+    check(contains(res.plan_json, "\"host\": \"pageable\""), "pageable K/V: the file states the pageable tier");
+  }
+
+  // Several candidate shapes: the per-shape solves write no file; the winner's is written and read back once, on
+  // its manifest built once more (shapes + 1 builds in all), with the winner's shape.
+  {
+    plan::ResidencySolverInput in = toy_input(m);
+    in.manifest = nullptr;
+    int builds = 0;
+    in.build_manifest = [&](const plan::HandPlanShape&) {
+      ++builds;
+      return m;
+    };
+    in.build_speeds = [&](const ResourceManifest&, const plan::HandPlanShape&, plan::PrefillStepSpeeds* sp,
+                          std::string*) {
+      *sp = toy_input(m).speeds;
+      return true;
+    };
+    in.build_decode_resident_mask = [&](const ResourceManifest&) { return decode_resident; };
+    plan::HandPlanShape whole, halves;
+    whole.rows = halves.rows = 16;
+    halves.pass_rows = 8;
+    in.candidate_shapes = {whole, halves};
+    const auto res = plan::solve_prefill_residency(in);
+    check(res.ok && builds == 3, "several shapes: two shape solves, one more manifest build for the winner's file "
+                                 "(builds " + std::to_string(builds) + ", " + res.error + ")");
+    HandPlan back;
+    std::string err;
+    const bool shaped =
+        plan::parse_hand_plan_json(res.plan_json, &back, &err) &&
+        plan::check_hand_plan_shape(back, plan::hand_plan_request(res.hand_plan, ManifestRequest{}), &err);
+    check(shaped, "several shapes: the file names the winner's shape (" + err + ")");
+    in.decode_resident_in_other_phase = decode_resident;
+    check_solve_round_trip(m, in, res, "several shapes");
+  }
+}
+
+// Two model-owned dense objects of one part: no selector tells them apart, so a solve that keeps one resident and
+// streams the other has no plan file.  It is refused by name; without a file (emit off) the same solve succeeds.
+// A last step's 300-byte workspace, after both uses, makes the split: both resident hold 500 bytes there, one
+// resident 400, none 300, and keeping one resident saves its copy.
+void solve_refuses_a_plan_no_file_can_state() {
+  using interfaces::StepKind;
+  ResourceManifest m;
+  const int a = add(m, "dense A", ObjectKind::dense_weights, OwnerKind::model, 0, 100);
+  const int b = add(m, "dense B", ObjectKind::dense_weights, OwnerKind::model, 1, 100);
+  m.steps.push_back(toy_step("a", StepKind::layer, 0, -1, {{a, 0, 100, Access::read}}));
+  m.steps.push_back(toy_step("b", StepKind::layer, 1, -1, {{b, 0, 100, Access::read}}));
+  m.steps.push_back(toy_step("tail", StepKind::head, -1, -1, {}));
+  m.steps.back().workspace_ops = {{"op", 300}};
+  plan::ResidencySolverInput in = toy_input(m);
+  in.speeds.step_compute_ms = {10.0, 10.0, 10.0};
+  in.emit_hand_plan_json = false;
+  bool split = false;
+  for (uint64_t device = 100; device <= 4000 && !split; device += 10) {
+    in.budgets.device_bytes = device;
+    const auto r = plan::solve_prefill_residency(in);
+    split = r.ok && r.plan_json.empty() && (r.walk_plan.keep[size_t(a)] == Keep::resident) !=
+                                                (r.walk_plan.keep[size_t(b)] == Keep::resident);
+  }
+  check(split, "unwritable: a device budget keeps one of the two resident (emit off: solved, no file)");
+  in.emit_hand_plan_json = true;
+  const auto r = plan::solve_prefill_residency(in);
+  check(!r.ok && r.plan_json.empty() && contains(r.error, "cannot be written as a plan file") &&
+            contains(r.error, "tells them apart") && contains(r.error, "dense A") && contains(r.error, "dense B"),
+        "unwritable: the solve is refused, naming both objects, and writes no file: " + r.error);
+}
+
+// hand_plan_rules_from_walk on hand-made walk plans: exact by kind, layer, visit and part (a parts rule over
+// unowned objects restated for layer-owned siblings), compact, and refusing what no file can state.
+void rules_from_walk_states_exactly_and_refuses() {
+  ResourceManifest m;
+  for (int l = 0; l < 4; ++l)
+    for (int p = 0; p < 4; ++p) add(m, "experts", ObjectKind::expert_group, OwnerKind::layer, l, 10, p);
+  const int dense_model = add(m, "final norm", ObjectKind::dense_weights, OwnerKind::model, 0, 10, 0);
+  for (int l = 0; l < 4; ++l) add(m, "dense", ObjectKind::dense_weights, OwnerKind::layer, l, 10, 0);
+  for (int v = 0; v < 3; ++v)
+    for (int p = 0; p < 2; ++p) add(m, "K/V", ObjectKind::kv_exact, OwnerKind::visit, v, 10, p, 1, true);
+  const int embed = add(m, "embed", ObjectKind::embed_weights, OwnerKind::model, 0, 10);
+  const int graph = add(m, "graph", ObjectKind::graph, OwnerKind::model, 0, 10);
+  add(m, "gather buffer", ObjectKind::staging, OwnerKind::mover, 0, 10);
+  const size_t n = m.objects.size();
+
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.hold_between_uses.assign(n, 0);
+  wp.host_pageable.assign(n, 0);
+  wp.ownership.assign(n, plan::OwnershipPolicy::keep_host_for_streaming);
+  wp.stage_ahead = 2;
+  auto set = [&](int id, Keep k, uint8_t pageable, plan::OwnershipPolicy own, uint8_t hold = 0) {
+    wp.keep[size_t(id)] = k;
+    wp.host_pageable[size_t(id)] = pageable;
+    wp.ownership[size_t(id)] = own;
+    wp.hold_between_uses[size_t(id)] = hold;
+  };
+  const auto sc = plan::OwnershipPolicy::single_copy, kh = plan::OwnershipPolicy::keep_host_for_streaming;
+  for (const auto& o : m.objects) {
+    if (o.kind == ObjectKind::expert_group) {
+      if (o.owner.index == 2) set(o.id, Keep::streamed, 1, kh);  // layer 2: all streamed from pageable RAM
+      else if (o.part < 2) set(o.id, Keep::resident, 1, sc);  // a live tier under a single copy: not stated
+    }
+    if (o.kind == ObjectKind::dense_weights && o.owner.kind == OwnerKind::layer) set(o.id, Keep::streamed, 1, kh, 1);
+    if (o.kind == ObjectKind::kv_exact)
+      set(o.id, (o.owner.index + o.part) % 2 == 1 ? Keep::resident : Keep::streamed,
+          (o.owner.index + o.part) % 2 == 1 ? 0 : 1, (o.owner.index + o.part) % 2 == 1 ? sc : kh);
+  }
+  set(dense_model, Keep::resident, 0, kh);  // its part-0 layer siblings are streamed: restated after the parts rule
+  set(embed, Keep::host_read, 0, sc);
+  set(graph, Keep::resident, 0, sc);
+  wp.moves_off_device_in_other_phase.assign(n, 1);  // the session's: neither written nor compared
+  wp.host_file_backed.assign(n, 1);
+
+  std::string err;
+  HandPlan hp;
+  const bool stated = plan::hand_plan_rules_from_walk(m, wp, &hp, &err);
+  check(stated, "rules from walk: a plan file states it (" + err + ")");
+  hp.shape.rows = 16;
+  const std::string json = plan::format_hand_plan_json(hp);
+  HandPlan back;
+  plan::WalkPlan rebuilt;
+  const bool read_back = plan::parse_hand_plan_json(json, &back, &err) &&
+                         plan::build_hand_plan_walk(back, m, &rebuilt, &err) &&
+                         plan::same_hand_plan_decisions(m, wp, rebuilt, &err);
+  check(read_back, "rules from walk: the written file reads back as the plan (" + err + "):\n" + json);
+  check(back.rules.size() <= 12, "rules from walk: " + std::to_string(back.rules.size()) +
+                                     " rules for 4 layers x 4 expert parts, 5 dense, 6 K/V and 3 device objects");
+  if (rebuilt.keep.size() == n) {
+    check(rebuilt.keep[size_t(dense_model)] == Keep::resident && rebuilt.keep[size_t(embed)] == Keep::host_read &&
+              single_copy(rebuilt, embed) && single_copy(rebuilt, graph),
+          "rules from walk: the unowned dense object, the single-copy host_read embedding and the single-copy graph");
+    check(rebuilt.moves_off_device_in_other_phase.empty() && rebuilt.host_file_backed.empty(),
+          "rules from walk: moves_off and file-backed host copies are the session's, not the file's");
+  }
+  // A floor placement needs no rule beyond the device-only conventions, and no ownership.
+  HandPlan floor_hp;
+  const bool floor_stated = plan::hand_plan_rules_from_walk(m, plan::floor_plan(m), &floor_hp, &err);
+  check(floor_stated && floor_hp.rules.size() == 2 && !floor_hp.rules[0].has_ownership &&
+            !floor_hp.rules[1].has_ownership,
+        "rules from walk: the floor is the staging and graph conventions alone (" + err + ")");
+
+  auto refused = [&](plan::WalkPlan bad, const char* word, const std::string& what) {
+    HandPlan out;
+    std::string why;
+    const bool refused_it = !plan::hand_plan_rules_from_walk(m, bad, &out, &why);
+    check(refused_it && contains(why, word), "rules from walk refuses " + what + ": " + why);
+  };
+  const int streamed_expert = object_of(m, ObjectKind::expert_group, OwnerKind::layer, 2, 3);
+  {
+    plan::WalkPlan bad = wp;
+    bad.ownership[size_t(streamed_expert)] = sc;
+    refused(bad, "single_copy", "a streamed single copy");
+  }
+  {
+    plan::WalkPlan bad = wp;
+    bad.compute_target.assign(n, FLYX_RES_COMPUTE_GPU);
+    bad.compute_target[size_t(embed)] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+    HandPlan out;
+    const bool implied = plan::hand_plan_rules_from_walk(m, bad, &out, &err);
+    check(implied, "rules from walk accepts the compute targets the keeps imply (" + err + ")");
+    bad.compute_target[size_t(streamed_expert)] = FLYX_RES_COMPUTE_CPU;
+    refused(bad, "compute target", "a CPU compute target");
+  }
+  {
+    plan::WalkPlan bad = wp;
+    bad.host_tier.assign(n, int8_t(FLYX_RES_HOST_UNSPECIFIED));
+    refused(bad, "host_tier", "explicit host tiers");
+  }
+  {
+    plan::WalkPlan bad = wp;
+    bad.host_pageable[size_t(embed)] = 1;
+    refused(bad, "host_read", "a pageable host_read object");
+  }
+  {
+    plan::WalkPlan bad = wp;
+    bad.keep[size_t(graph)] = Keep::streamed;
+    bad.ownership[size_t(graph)] = kh;
+    refused(bad, "graph", "a streamed graph");
+  }
+  {
+    ResourceManifest twins;
+    add(twins, "dense A", ObjectKind::dense_weights, OwnerKind::model, 0, 10, 0);
+    add(twins, "dense B", ObjectKind::dense_weights, OwnerKind::model, 1, 10, 0);
+    plan::WalkPlan p = plan::floor_plan(twins);
+    p.keep[0] = Keep::resident;
+    HandPlan out;
+    std::string why;
+    const bool refused_it = !plan::hand_plan_rules_from_walk(twins, p, &out, &why);
+    check(refused_it && contains(why, "tells them apart"),
+          "rules from walk refuses two unowned objects of one part placed apart: " + why);
+  }
+}
+
+// The ownership field: absent, a file means what it always meant (no ownership vector); present, it is applied per
+// object; contradictions are refused with the rule or the object named.
+void ownership_field_in_plan_files(const std::string& plans_dir) {
+  std::string err;
+  for (const char* name : {"inkling2-32k-ring2.json", "inkling2-32k-ring2-pageable.json",
+                           "inkling2-32k-sub8192-floor.json", "inkling2-32k-sub8192-runc.json"}) {
+    HandPlan p;
+    bool any = false;
+    const bool loaded = plan::load_hand_plan_file(plans_dir + "/" + name, &p, &err);
+    check(loaded, std::string(name) + " loads (" + err + ")");
+    for (const auto& r : p.rules) any |= r.has_ownership;
+    check(!any, std::string(name) + " states no ownership");
+  }
+  const ResourceManifest m = kv_toy();
+  const int emb = object_of(m, ObjectKind::embed_weights, OwnerKind::model, 0);
+  const int d0 = object_of(m, ObjectKind::dense_weights, OwnerKind::layer, 0);
+  const int kv10 = object_of(m, ObjectKind::kv_exact, OwnerKind::visit, 1, 0);
+  const int kv11 = object_of(m, ObjectKind::kv_exact, OwnerKind::visit, 1, 1);
+  auto build = [&](const char* json, plan::WalkPlan* wp) {
+    HandPlan p;
+    return plan::parse_hand_plan_json(json, &p, &err) && plan::build_hand_plan_walk(p, m, wp, &err);
+  };
+  plan::WalkPlan wp;
+  bool built = build(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "resident"},
+                                                        {"kind": "dense_weights", "keep": "resident"}]})",
+                     &wp);
+  check(built && wp.ownership.empty() && wp.keep[size_t(kv10)] == Keep::resident,
+        "a file without ownership leaves the walk plan's ownership empty (the legacy keep-host behavior) (" + err + ")");
+  built = build(R"({"shape": {"rows": 16}, "rules": [
+                   {"kind": "kv_exact", "visits": [1], "parts": [0], "keep": "resident", "ownership": "single_copy"},
+                   {"kind": "embed_weights", "keep": "host_read", "host": "pinned", "ownership": "single_copy"},
+                   {"kind": "dense_weights", "layers": [0], "keep": "resident", "host": "pageable",
+                    "ownership": "keep_host_for_streaming"}]})",
+                &wp);
+  check(built && wp.ownership.size() == m.objects.size() && single_copy(wp, kv10) && !single_copy(wp, kv11) &&
+            wp.keep[size_t(kv11)] == Keep::streamed && single_copy(wp, emb) && !single_copy(wp, d0) &&
+            pageable(wp, d0),
+        "ownership applies per kind, visit and part: K/V visit 1 part 0 and the host_read embedding single-copy, "
+        "L0 dense keep-host in pageable RAM (" + err + ")");
+
+  auto refused = [&](const char* json, const char* word, const std::string& what) {
+    plan::WalkPlan out;
+    const bool refused_it = !build(json, &out);
+    check(refused_it && contains(err, word), what + " is refused: " + err);
+  };
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "resident", "ownership": "both"}]})",
+          "ownership", "an unknown ownership word");
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "resident", "ownership": 1}]})",
+          "ownership", "a non-string ownership");
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "streamed", "ownership": "single_copy"}]})",
+          "single_copy", "a streamed single copy");
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "row_result", "keep": "lent", "ownership": "single_copy"}]})",
+          "single_copy", "a lent single copy");
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "resident", "host": "pageable",
+                                              "ownership": "single_copy"}]})",
+          "'host'", "a host tier on a single-copy resident");
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "resident", "ownership": "single_copy"},
+                                              {"kind": "kv_exact", "visits": [1], "keep": "streamed"}]})",
+          "K v1", "a later keep that leaves a single copy streamed");
+  refused(R"({"shape": {"rows": 16}, "rules": [{"kind": "kv_exact", "keep": "resident", "owner": "x"}]})",
+          "unknown key", "an unknown rule key");
+}
+
+// A manual publish binds through project_pass_walk_plan with an explicit manual source (the shape
+// Engine::publish_prefill_resource_plan_for_shape now takes): the file's own decisions stand, and the session's
+// host-tier facts complete exactly the tiers the file left to the session -- a streamed pageable weight another
+// phase reads in place is pinned, a resident another phase moves off the device keeps its host copy, the tiers
+// fixed at load are restored, and the file's stage depth is neither raised nor dropped while a streamed
+// pageable piece remains to stage. A single_copy resident is the one exception: it moves its only copy, so no
+// host copy is restored for it.
+void manual_projection_restores_session_facts() {
+  const ResourceManifest m = three_layers();
+  const auto key_of = [](const ResourceObject& o) {
+    return o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+  };
+  std::string err;
+  auto project = [&](const char* json, const plan::HostTierFacts& facts) {
+    plan::HandPlan hp;
+    plan::WalkPlan rules;
+    check(plan::parse_hand_plan_json(json, &hp, &err) && plan::build_hand_plan_walk(hp, m, &rules, &err),
+          "manual projection: the plan parses and builds (" + err + ")");
+    plan::WalkSource src;
+    src.phase = 0;
+    src.walk_plan = &rules;
+    src.manifest = &m;
+    src.shape = hp.shape;
+    src.hand_plan = &hp;  // the explicit manual origin, as the engine's manual publish sets it
+    return plan::project_pass_walk_plan(src, m, /*target_kv_indexed=*/false, facts);
+  };
+  const char* json = R"({"shape": {"rows": 16}, "pull_ahead": 1, "stage_ahead": 1, "default_keep": "streamed",
+    "rules": [
+      {"kind": "dense_weights", "layers": [0], "keep": "resident"},
+      {"kind": "dense_weights", "layers": [1], "keep": "streamed", "host": "pageable"},
+      {"kind": "dense_weights", "layers": [2], "keep": "streamed", "host": "pageable"}]})";
+
+  const plan::PassProjection bare = project(json, plan::HostTierFacts{});
+  check(bare.ok && bare.wp.stage_ahead == 1 && bare.wp.host_pageable.size() == m.objects.size() &&
+            bare.wp.host_pageable[1] == 1 && bare.wp.host_pageable[2] == 1 &&
+            (bare.wp.moves_off_device_in_other_phase.empty() || bare.wp.moves_off_device_in_other_phase[0] == 0),
+        "manual projection without session facts: the file stands (stage_ahead 1, layers 1-2 pageable, no "
+        "moves_off): " +
+            bare.error);
+
+  const std::unordered_set<uint64_t> pinned{key_of(m.objects[1])};
+  const std::unordered_set<uint64_t> off_gpu{key_of(m.objects[0])};
+  const std::unordered_set<uint64_t> fixed_pageable{key_of(m.objects[2])};
+  plan::HostTierFacts facts;
+  facts.session_pinned_keys = &pinned;
+  facts.other_phase_off_gpu_keys = &off_gpu;
+  facts.fixed = true;
+  facts.fixed_pageable_keys = &fixed_pageable;
+  const plan::PassProjection proj = project(json, facts);
+  check(proj.ok && proj.retiered, "manual projection with session facts binds (" + proj.error + ")");
+  check(proj.wp.host_pageable[1] == 0 && proj.wp.host_pageable[2] == 1,
+        "manual projection: layer 1 (read in place by decode) is pinned against its pageable rule, layer 2 "
+        "keeps its load-fixed pageable tier");
+  check(proj.wp.moves_off_device_in_other_phase.size() == m.objects.size() &&
+            proj.wp.moves_off_device_in_other_phase[0] == 1,
+        "manual projection: resident layer 0, moved off the device by decode, keeps its host copy");
+  check(proj.wp.stage_ahead == 1,
+        "manual projection: stage_ahead stays the file's 1 while layer 2 still stages from pageable RAM "
+        "(never forced to 2, never dropped to 0)");
+  const plan::WalkResult wr = plan::walk(m, proj.wp);
+  check(wr.valid && wr.other_phase_host_bytes == 100,
+        "manual projection: the walk charges layer 0's restored host copy and nothing else");
+
+  const char* sc_json = R"({"shape": {"rows": 16}, "pull_ahead": 1, "stage_ahead": 1, "default_keep": "streamed",
+    "rules": [
+      {"kind": "dense_weights", "layers": [0], "keep": "resident", "ownership": "single_copy"},
+      {"kind": "dense_weights", "layers": [1, 2], "keep": "streamed", "host": "pageable"}]})";
+  const plan::PassProjection sc = project(sc_json, facts);
+  check(sc.ok && sc.wp.keep[0] == plan::Keep::resident && single_copy(sc.wp, 0),
+        "manual projection: a single_copy resident stays single_copy (" + sc.error + ")");
+  check(sc.wp.moves_off_device_in_other_phase.empty() || sc.wp.moves_off_device_in_other_phase[0] == 0,
+        "manual projection: no host copy is restored for the single_copy resident decode moves off");
+  const plan::WalkResult sc_wr = plan::walk(m, sc.wp);
+  check(sc_wr.valid && sc_wr.other_phase_host_bytes == 0,
+        "manual projection: the single_copy walk charges no other-phase host copy");
+}
 
 int main(int argc, char** argv) {
   const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
@@ -723,5 +1401,10 @@ int main(int argc, char** argv) {
   fit_refusals_name_the_peak();
   prefill_budgets_and_reserve_fit();
   ring2_on_inkling_manifest(plans_dir);
+  ownership_field_in_plan_files(plans_dir);
+  manual_projection_restores_session_facts();
+  rules_from_walk_states_exactly_and_refuses();
+  solve_round_trip_keeps_kv_and_ownership();
+  solve_refuses_a_plan_no_file_can_state();
   return test::finish("hand_plan_test");
 }

@@ -54,11 +54,22 @@ struct LoopContext {
   std::string model_name;
 };
 
+// The single producer of a RuntimeStateSnapshot: the engine-owned facts (ctx.snapshot_state: budgets, masks, session
+// keys) plus every allocator-owned field (PlanAllocator::fill_snapshot), each written once.
+plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work);
+
 struct PreparedStep {
   bool ok = false;
+  // Why it failed: rejected (planner found no plan, or the allocator refused before touching the backend) or
+  // backend_unknown (set_resource_plan failed: never retried automatically).
+  PrepareFailure failure = PrepareFailure::none;
   std::string error;
   plan::UnifiedPlan plan;
   PreparedExecution allocated;
+  // work.prefill_passes: the split of `plan` the prompt's passes follow (set before binding, also when the bind was
+  // refused).  Its first pass is the one bound: narrower than the plan's pass, alone (project_prefill_pass).
+  std::optional<plan::PrefillPassSplit> passes;
+  plan::HandPlanShape bound_shape;  // the shape handed to the allocator: plan.shape, or the narrowed first pass's
   double plan_ms = 0.0;
   double allocate_ms = 0.0;
 };
@@ -91,11 +102,15 @@ class UnifiedExecutionLoop {
   //   1. Drain pending async speed feedback + snapshot live RuntimeState
   //   2. plan      = planner.plan(bound_model, state, speeds, work)
   //   3. exec_plan = allocator.prepare(bound_model, plan, state)
-  PreparedStep prepare_step(const plan::WorkBatch& work);
+  // A prompt's work (work.prefill_passes) binds the real first pass of the solve's split, checked whole before
+  // anything binds; `read_limits` is called at most once, before the solve and only where a split may need seq_limits,
+  // and the solve and the bind both use what it returned (work.prefill_passes->limits); never on a decode round.
+  PreparedStep prepare_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits = {});
 
   // Stage 3 only: reuse a previously solved UnifiedPlan (e.g. subsequent chunks of an already-planned multi-pass
   // prefill), compiling walk/StreamArena for `work`'s exact chunk width and `pos_begin` without re-solving shapes.
-  PreparedStep prepare_with_plan(const plan::WorkBatch& work, const plan::UnifiedPlan& fixed_plan);
+  // The result's plan.cache_hit is false (no planner ran); a projection over its pass's budget comes back rejected.
+  PreparedStep prepare_with_plan(const plan::WorkBatch& work, plan::UnifiedPlan fixed_plan);
 
   // Read-only competitive Ski-Rental evaluation for mid-decode expert rebalancing under a preview ExpertHeatTable.
   // Never mutates planner caches, allocator active state, or backend residency.
@@ -104,7 +119,18 @@ class UnifiedExecutionLoop {
                                                     double elapsed_rounds, double remaining_rounds_cap) const;
 
   // Stage 5 of the unified loop: push observed ExecutionMetrics asynchronously (rate-limited on decode rounds).
+  // A decode round counts as one round here and is pushed only if sample_decode_round grants it.  A caller that asks
+  // first (to skip building metrics for an unsampled round) pushes with push_decode_sample instead, never both.
   void observe_step(const plan::ExecutionMetrics& metrics);
+
+  // Whether this decode round is a calibration sample, decided before any work is spent building its metrics.  At most
+  // one round in max(kMinDecodeSampleInterval, the event-overhead stride) is, counted across every request the
+  // feedback queue serves (SpeedFeedbackQueue::claim_decode_sample); never a request's first round.
+  static constexpr uint64_t kMinDecodeSampleInterval = 100;  // <= 1% of decode rounds
+  bool sample_decode_round(double round_ms);
+  // Pushes the round sample_decode_round just granted (once); anything else is dropped, so a refused or
+  // already-pushed claim never carries into another round.
+  void push_decode_sample(const plan::ExecutionMetrics& metrics);
 
   // Execute one full iteration (prepare_step -> execute -> observe_step).
   StepExecutionResult run_step(const plan::WorkBatch& work, const ExecutePreparedStepFn& execute_fn,
@@ -123,7 +149,8 @@ class UnifiedExecutionLoop {
   LoopContext ctx_;
   interfaces::BoundModelTree bound_model_;
   DecodeCadenceController decode_cadence_;
-  uint64_t decode_round_counter_ = 0;
+  uint64_t decode_round_counter_ = 0;  // this request's decode rounds (the sampling interval counts across requests)
+  bool decode_sample_open_ = false;  // sample_decode_round granted the current round; push_decode_sample not yet called
   uint64_t steps_planned_ = 0;
   uint64_t steady_fast_path_hits_ = 0;
   uint64_t metrics_ingested_ = 0;

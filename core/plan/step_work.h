@@ -43,6 +43,16 @@ struct LayerStepGeometry {
   double moe_router_and_shared_flops_per_row = 0.0;
 };
 
+// One prefill pass's work, split the way calibration holds or fits each part (ExecutionMetrics).
+struct PrefillPassWork {
+  double gemm_flops = 0.0;       // dense + router/shared + routed experts, over every slice
+  double attn_flops = 0.0;       // SDPA, each slice at its own absolute position
+  int tail_rows = 0;             // a narrower last slice's width (0: every slice is the full width)
+  double tail_gemm_flops = 0.0;  // that slice's part of gemm_flops
+  double head_flops = 0.0;       // the head's one row of logits
+  double held_bytes = 0.0;       // memory-bound reads: the head's weights (one row) and the embedding gather
+};
+
 // Immutable per-model exact work calculator shared by probe_lite, UnifiedPlanner, ResidencySolver, and telemetry.
 class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkModel> {
  public:
@@ -66,8 +76,15 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   // Exact total FLOPs for a prefill pass of `rows` tokens starting at `pos_begin` (including causal/windowed SDPA).
   double prefill_pass_flops(int rows, int64_t pos_begin) const;
 
+  // A prefill pass's work split as calibration fits it: `rows` tokens from absolute `pos_begin`, run in slices of
+  // `slice_rows` (a layer-major pass's sub-batch; <= 0 or >= rows: one slice).
+  PrefillPassWork prefill_pass_work(int rows, int64_t pos_begin, int slice_rows) const;
+
   // Exact active weight bytes read across one full decode round of `rows` tokens (using expected_expert_touch_share).
   double active_decode_weight_bytes(int rows) const;
+
+  // K/V bytes one decode round reads at live context `ctx_pos` (exact K/V; a K/V indexer reads less).
+  double decode_kv_read_bytes(int64_t ctx_pos) const;
 
   // Adapter callback matching PlanRequest::estimate_step_work.
   EstimateWorkForStepFn make_planner_callback() const;

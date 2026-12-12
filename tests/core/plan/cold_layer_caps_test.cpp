@@ -1,0 +1,344 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Per physical layer cold-expert capabilities (ABI 112 cold_layer_caps; OFFLOAD_REFACTOR PR A):
+//   * HardwareSpeeds: without caps no layer's cold experts may go to the CPU; a forced choice needs the CPU gate|up
+//     bit, an automatic one gate|up, whole pairs, the layer's exact bit and the global Gate 4 evidence;
+//   * UnifiedPlanner on a synthetic decode manifest of three MoE layers, each left with cold experts: mixed caps put
+//     forced CPU on the executable layers only and automatic CPU on the eligible layer only; empty caps, none, forced
+//     or not; without the global evidence no automatic CPU while a forced choice keeps the executable layers; with
+//     every expert resident, no CPU target even when forced (no workers needed);
+//   * HardwareProbeRegistry reads the caps before any backend fact (plan_facts), and keeps none where the backend has
+//     bound nothing yet, errs, or reports another layer count on the second read.
+// CPU only, synthetic inputs (no device, no weights); the times are formula outputs, not GPU measurements.
+#include <algorithm>
+#include <cstdint>
+#include <string>
+#include <unordered_set>
+#include <vector>
+
+#include "core/exec/hardware_probe_registry.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/hardware_speeds.h"
+#include "core/plan/unified_planner.h"
+#include "flyx/backend_abi.h"
+#include "tests/common/check.h"
+
+using namespace flyx;
+using namespace flyx::interfaces;
+using namespace flyx::plan;
+using flyx::test::check;
+
+namespace {
+
+constexpr int kLayers = 3;
+constexpr int kGroups = 8;
+constexpr uint64_t kGroupBytes = 64ull << 20;
+constexpr uint32_t kAll = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT |
+                          FLYX_COLD_CAP_GPU_MAPPED;
+
+// Three MoE layers, one visit each: dense weights, K/V and eight 64 MiB expert groups of eight experts per layer.
+ResourceManifest build_manifest(const ManifestRequest& req) {
+  ResourceManifest m;
+  m.visits = kLayers;
+  const int rows = std::max(req.rows, 1);
+  const int64_t ctx = std::max<int64_t>(req.context, rows);
+  auto add = [&](std::string name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int part = 0, int first = 0,
+                 int count = 0) {
+    ResourceObject o;
+    o.kind = kind;
+    o.owner = owner;
+    o.part = part;
+    o.scope = default_object_scope(kind);
+    o.session_id = (o.scope == ObjectScope::session) ? req.session_id : 0;
+    o.name = std::move(name);
+    o.bytes = bytes;
+    o.expert_first = first;
+    o.expert_count = count;
+    o.persistent = (kind == ObjectKind::kv_exact);
+    return m.add_object(std::move(o));
+  };
+  const int emb = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 32ull << 20);
+  const int head = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 32ull << 20);
+  const uint64_t row_bytes = uint64_t(rows) * 4096ull * 2ull;
+  const int row = add("rows", ObjectKind::row_result, {OwnerKind::region, 0}, row_bytes);
+  const int64_t active_ctx =
+      (req.phase == ManifestPhase::decode && req.pos_begin > 0) ? std::min<int64_t>(ctx, req.pos_begin + rows) : ctx;
+  const uint64_t kv_bytes = std::max<uint64_t>(uint64_t(ctx) * 4096ull, 1ull << 20);
+  const uint64_t active_kv = std::max<uint64_t>(uint64_t(active_ctx) * 4096ull, 4096ull);
+
+  ResourceStep embed;
+  embed.kind = StepKind::embed;
+  embed.name = "embed";
+  embed.rows = rows;
+  embed.uses.push_back(StepUse{emb, 0, m.objects[size_t(emb)].bytes, Access::read, 0, uint64_t(rows) * 4096ull});
+  embed.uses.push_back(StepUse{row, 0, row_bytes, Access::write, row_bytes});
+  m.steps.push_back(std::move(embed));
+  for (int p = 0; p < kLayers; ++p) {
+    const int dense = add("L" + std::to_string(p) + ".dense", ObjectKind::dense_weights, {OwnerKind::layer, p},
+                          32ull << 20);
+    const int kv = add("V" + std::to_string(p) + ".kv", ObjectKind::kv_exact, {OwnerKind::visit, p}, kv_bytes);
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.name = "v" + std::to_string(p);
+    s.visit = p;
+    s.physical_layer = p;
+    s.rows = rows;
+    s.workspace_carry_bytes = uint64_t(rows) * 8192ull;
+    s.uses.push_back(StepUse{row, 0, row_bytes, Access::read_write, row_bytes});
+    s.uses.push_back(StepUse{dense, 0, 32ull << 20, Access::read, 0, 0});
+    const uint64_t kv_use = (req.phase == ManifestPhase::decode) ? active_kv : kv_bytes;
+    s.uses.push_back(StepUse{kv, 0, kv_use, req.pos_begin > 0 ? Access::read_write : Access::write,
+                             uint64_t(rows) * 4096ull, 0});
+    for (int g = 0; g < kGroups; ++g) {
+      const int e = add("L" + std::to_string(p) + ".exp." + std::to_string(g), ObjectKind::expert_group,
+                        {OwnerKind::layer, p}, kGroupBytes, g, g * 8, 8);
+      s.uses.push_back(StepUse{e, 0, kGroupBytes, Access::read, 0, std::min<uint64_t>(kGroupBytes, 4ull << 20)});
+    }
+    m.steps.push_back(std::move(s));
+  }
+  ResourceStep h;
+  h.kind = StepKind::head;
+  h.name = "head";
+  h.rows = 1;
+  h.uses.push_back(StepUse{row, 0, row_bytes, Access::read, 0, 0});
+  h.uses.push_back(StepUse{head, 0, 32ull << 20, Access::read, 0, 0});
+  m.steps.push_back(std::move(h));
+  return m;
+}
+
+// Slow mapped reads and a fast CPU, so an automatic choice takes the CPU wherever it may.
+HardwareSpeeds cpu_favoured_speeds() {
+  HardwareSpeeds sp;
+  sp.pcie_h2d_bytes_per_ms = 2.0e6;
+  sp.pcie_d2h_bytes_per_ms = 2.0e6;
+  sp.stage_bytes_per_ms = 2.0e6;
+  sp.decode_copy_bytes_per_ms = 2.0e6;
+  sp.host_read_bytes_per_ms = 2.0e6;
+  sp.pcie_mapped_bytes_per_ms = 2.0e6;
+  sp.cpu_cold_bytes_per_ms = 500.0e6;
+  sp.cpu_cold_flops_per_ms = 5.0e12;
+  sp.gpu_hbm_bytes_per_ms = 600.0e6;
+  sp.gpu_compute_flops_per_ms = 200.0e9;
+  sp.gpu_attn_flops_per_ms = 160.0e9;
+  sp.gemm_anchors = {{1, 8.0e9}, {64, 80.0e9}, {512, 160.0e9}, {4096, 200.0e9}};
+  sp.cpu_cold_bit_exact_with_gpu = true;
+  return sp;
+}
+
+PlanRequest decode_request(const HardwareSpeeds* sp, uint64_t device_bytes, bool force) {
+  PlanRequest req;
+  req.speeds = sp;
+  req.build_manifest = [](const ManifestRequest& mr) { return build_manifest(mr); };
+  req.work.rows = 1;
+  req.work.pos_begin = 1024;
+  req.work.max_ctx = 4096;
+  req.work.is_decode_round = true;
+  req.work.allow_host_compute = true;
+  req.work.force_host_compute = force;
+  req.state.budgets.device_bytes = device_bytes;
+  req.state.budgets.pinned_bytes = 8192ull << 20;
+  req.state.budgets.ram_bytes = 16384ull << 20;
+  req.state.active_classes_mask = ~0u;
+  return req;
+}
+
+struct LayerTargets {
+  int cold[kLayers] = {};  // expert groups off the device
+  int cpu[kLayers] = {};   // of those, handed to the CPU
+};
+
+LayerTargets targets_of(const UnifiedPlan& p) {
+  LayerTargets t;
+  for (int l = 0; l < kLayers; ++l) {
+    for (int g = 0; g < kGroups; ++g) {
+      const uint64_t k = default_object_key(ObjectKind::expert_group, {OwnerKind::layer, l}, g);
+      if (p.host_read_keys.count(k)) ++t.cold[l];
+      if (p.host_compute_keys.count(k)) ++t.cpu[l];
+    }
+  }
+  return t;
+}
+
+constexpr uint64_t kTightDevice = 640ull << 20;  // leaves every layer cold experts (1.5 GiB of experts in all)
+
+void test_speeds_rules() {
+  HardwareSpeeds sp;
+  check(sp.cold_layer_caps.empty(), "a HardwareSpeeds nobody filled carries no caps");
+  check(!sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0), "no caps: no layer is executable on the CPU");
+  check(!HardwareSpeeds::conservative_defaults().cold_cpu_executable(0), "the fallback rates carry no caps either");
+  sp.cpu_cold_bit_exact_with_gpu = true;
+  sp.cold_layer_caps = {kAll, FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE,
+                        FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_EXACT, FLYX_COLD_CAP_GPU_MAPPED |
+                        FLYX_COLD_CAP_GATHER_R1 | FLYX_COLD_CAP_GATHER_MULTI};
+  check(sp.cold_cpu_executable(0) && sp.cold_cpu_auto_eligible(0), "every bit: forced and automatic");
+  check(sp.cold_cpu_executable(1) && !sp.cold_cpu_auto_eligible(1), "no exact bit: forced only");
+  check(sp.cold_cpu_executable(2) && !sp.cold_cpu_auto_eligible(2), "gate|up only: forced only (whole is priced)");
+  check(!sp.cold_cpu_executable(3) && !sp.cold_cpu_auto_eligible(3), "mapped and gathers alone: no CPU");
+  check(!sp.cold_cpu_executable(-1) && !sp.cold_cpu_executable(4) && !sp.cold_cpu_auto_eligible(4),
+        "a layer past the caps (or none): no CPU");
+  sp.cpu_cold_bit_exact_with_gpu = false;
+  check(sp.cold_cpu_executable(0) && !sp.cold_cpu_auto_eligible(0),
+        "without the global Gate 4 evidence a layer's exact bit does not allow automatic CPU");
+}
+
+void test_planner_mixed_caps() {
+  // Layer 0 eligible for everything, layer 1 executable but not exact, layer 2 nothing on the CPU.
+  HardwareSpeeds sp = cpu_favoured_speeds();
+  sp.cold_layer_caps = {kAll, FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_GPU_MAPPED,
+                        FLYX_COLD_CAP_GPU_MAPPED};
+  {
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_steady_layout(decode_request(&sp, kTightDevice, /*force=*/true), 1024, false);
+    check(p.ok, "forced, mixed caps: a plan");
+    const LayerTargets t = targets_of(p);
+    for (int l = 0; l < kLayers; ++l) check(t.cold[l] > 0, "forced, mixed caps: layer " + std::to_string(l) + " cold");
+    check(t.cpu[0] == t.cold[0] && t.cpu[1] == t.cold[1], "forced: every cold group of an executable layer on the CPU");
+    check(t.cpu[2] == 0, "forced: none of a layer the CPU cannot run (it keeps the GPU's mapped reads)");
+  }
+  {
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_steady_layout(decode_request(&sp, kTightDevice, /*force=*/false), 1024, false);
+    check(p.ok, "automatic, mixed caps: a plan");
+    const LayerTargets t = targets_of(p);
+    check(t.cold[0] > 0 && t.cpu[0] == t.cold[0], "automatic: the eligible layer's cold groups on the CPU");
+    check(t.cpu[1] == 0, "automatic: not a layer without the exact bit");
+    check(t.cpu[2] == 0, "automatic: not a layer the CPU cannot run");
+  }
+}
+
+void test_planner_missing_caps_and_evidence() {
+  HardwareSpeeds none = cpu_favoured_speeds();  // the evidence, but no caps
+  for (const bool force : {true, false}) {
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_steady_layout(decode_request(&none, kTightDevice, force), 1024, false);
+    const LayerTargets t = targets_of(p);
+    check(p.ok && t.cold[0] > 0 && p.host_compute_keys.empty(),
+          std::string(force ? "forced" : "automatic") + ", no caps: cold experts, none on the CPU");
+  }
+  {
+    PlanRequest req = decode_request(nullptr, kTightDevice, /*force=*/true);
+    UnifiedPlanner planner;
+    const UnifiedPlan p = planner.solve_steady_layout(req, 1024, false);
+    check(p.host_compute_keys.empty(), "forced without any speeds (so no caps): none on the CPU");
+  }
+  HardwareSpeeds no_evidence = cpu_favoured_speeds();
+  no_evidence.cpu_cold_bit_exact_with_gpu = false;
+  no_evidence.cold_layer_caps.assign(kLayers, kAll);
+  {
+    UnifiedPlanner planner;
+    const UnifiedPlan p =
+        planner.solve_steady_layout(decode_request(&no_evidence, kTightDevice, /*force=*/false), 1024, false);
+    check(p.ok && p.host_compute_keys.empty(), "automatic without the global evidence: none on the CPU");
+  }
+  {
+    UnifiedPlanner planner;
+    const UnifiedPlan p =
+        planner.solve_steady_layout(decode_request(&no_evidence, kTightDevice, /*force=*/true), 1024, false);
+    const LayerTargets t = targets_of(p);
+    bool all = p.ok;
+    for (int l = 0; l < kLayers; ++l) all = all && t.cold[l] > 0 && t.cpu[l] == t.cold[l];
+    check(all, "forced without the global evidence: the user's choice stands on every executable layer");
+  }
+}
+
+void test_planner_all_resident() {
+  HardwareSpeeds sp = cpu_favoured_speeds();
+  sp.cold_layer_caps.assign(kLayers, kAll);
+  UnifiedPlanner planner;
+  const UnifiedPlan p = planner.solve_steady_layout(decode_request(&sp, 16384ull << 20, /*force=*/true), 1024, false);
+  const LayerTargets t = targets_of(p);
+  check(p.ok && t.cold[0] == 0 && t.cold[1] == 0 && t.cold[2] == 0, "a roomy card keeps every expert resident");
+  check(p.host_compute_keys.empty(), "forced with no cold expert: no CPU target, so no workers to start");
+}
+
+// A backend whose cold_layer_caps and plan_facts note the order they are called in.
+struct MockCaps {
+  std::vector<uint32_t> caps;
+  int ret = 0;
+  bool grow_on_second = false;
+  int calls = 0;
+  std::vector<std::string> order;
+};
+MockCaps* g_mock = nullptr;
+
+int mock_cold_layer_caps(flyx_bmodel*, uint32_t* out, uint32_t capacity, uint32_t* n) {
+  g_mock->order.push_back("cold_layer_caps");
+  const int call = g_mock->calls++;
+  if (g_mock->ret != 0) return g_mock->ret;
+  const uint32_t have = uint32_t(g_mock->caps.size()) + ((g_mock->grow_on_second && call > 0) ? 1u : 0u);
+  for (uint32_t i = 0; i < capacity; ++i) out[i] = i < g_mock->caps.size() ? g_mock->caps[i] : 0u;
+  *n = have;
+  return 0;
+}
+
+int mock_plan_facts(flyx_bmodel*, flyx_plan_facts* out) {
+  g_mock->order.push_back("plan_facts");
+  *out = {};
+  return 0;
+}
+
+void test_registry_reads_caps_first() {
+  flyx_backend_api api{};
+  api.abi_version = FLYX_BACKEND_ABI_VERSION;
+  api.struct_size = uint32_t(sizeof(api));
+  api.name = "mock";
+  api.cold_layer_caps = mock_cold_layer_caps;
+  api.plan_facts = mock_plan_facts;
+  int model_token = 0;
+  exec::HardwareProbeRequest req;
+  req.api = &api;
+  req.bmodel = reinterpret_cast<flyx_bmodel*>(&model_token);
+
+  MockCaps mock;
+  g_mock = &mock;
+  mock.caps = {kAll, 0u, FLYX_COLD_CAP_CPU_GATE_UP};
+  exec::HardwareProbeRegistry reg;
+  HardwareSpeeds sp;
+  check(reg.populate(req, &sp, nullptr), "populate with a caps hook");
+  check(sp.cold_layer_caps == mock.caps, "the caps are the backend's, layer by layer");
+  check(!mock.order.empty() && mock.order.front() == "cold_layer_caps" &&
+            std::find(mock.order.begin(), mock.order.end(), "plan_facts") != mock.order.end(),
+        "the caps are read before any backend fact or probe");
+  check(sp.cold_cpu_executable(0) && !sp.cold_cpu_executable(1) && sp.cold_cpu_executable(2),
+        "the read caps drive the forced rule");
+
+  MockCaps unbound;  // nothing bound yet
+  g_mock = &unbound;
+  HardwareSpeeds sp_unbound;
+  check(reg.populate(req, &sp_unbound, nullptr) && sp_unbound.cold_layer_caps.empty(),
+        "no binding yet: no caps, so no CPU");
+
+  MockCaps failing;
+  failing.caps = {kAll};
+  failing.ret = -1;
+  g_mock = &failing;
+  HardwareSpeeds sp_fail;
+  check(reg.populate(req, &sp_fail, nullptr) && sp_fail.cold_layer_caps.empty(), "an error: no caps");
+
+  MockCaps moving;
+  moving.caps = {kAll, kAll};
+  moving.grow_on_second = true;
+  g_mock = &moving;
+  HardwareSpeeds sp_moving;
+  check(reg.populate(req, &sp_moving, nullptr) && sp_moving.cold_layer_caps.empty(),
+        "a count that changes between the two reads: no caps");
+
+  flyx_backend_api without = api;
+  without.cold_layer_caps = nullptr;
+  req.api = &without;
+  MockCaps quiet;
+  g_mock = &quiet;
+  HardwareSpeeds sp_without;
+  check(reg.populate(req, &sp_without, nullptr) && sp_without.cold_layer_caps.empty(), "no hook: no caps");
+  g_mock = nullptr;
+}
+
+}  // namespace
+
+int main() {
+  test_speeds_rules();
+  test_planner_mixed_caps();
+  test_planner_missing_caps_and_evidence();
+  test_planner_all_resident();
+  test_registry_reads_caps_first();
+  return flyx::test::finish("cold_layer_caps_test");
+}

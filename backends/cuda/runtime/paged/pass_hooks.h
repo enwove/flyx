@@ -15,9 +15,11 @@
 
 #include "backends/cuda/backend.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/paged/step_preflight.h"
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace flyx::cuda {
 struct Pass;
@@ -25,10 +27,54 @@ struct Pass;
 
 namespace flyx::cuda::paged {
 
+class PagedPassScope;
+
+// A prefill pass's admission (PagedPassScope::admit): whether a published plan matches the pass and, when one does, the
+// plan's steps as the pass's sequence sees them (the owner filter) with the traversal's steps checked against them.
+// Made from host reads alone and holding nothing to undo, so a pass refused there has started nothing; only a scope it is
+// moved into starts the pass.
+class PassAdmission {
+ public:
+  PassAdmission(PassAdmission&&) = default;
+  PassAdmission& operator=(PassAdmission&&) = default;
+  bool plan_active() const { return plan_; }
+  const StepPreflight& preflight() const { return preflight_; }
+
+ private:
+  friend class PagedPassScope;
+  PassAdmission() = default;
+
+  flyx_bmodel* m_ = nullptr;
+  flyx_seq* seq_ = nullptr;
+  int pass_rows_ = 0;
+  bool active_ = false;
+  bool plan_ = false;
+  StepLists lists_;
+  StepPreflight preflight_;
+};
+
 class PagedPassScope {
  public:
+  // A pass's admission, before any of its work (stagings, QSA flushes, sub-pass parameters, expert holds, the tail
+  // preload, the first pulls, a K/V pointer or mapping): whether a published plan matches the pass (its rows, sub-rows,
+  // order and phase, aligned slices, no pass in flight) and, when one does, `needs` -- every step the traversal will
+  // open, in order, with its ops' workspace (step_preflight.h) -- against the plan's steps.  Refuses a step whose
+  // workspace does not fit the plan's arena bytes, its declaration or the workspace's reserved VA (std::out_of_range),
+  // or, where begin_step binds by the plan's step (paged weights, or row results the row scope binds), a step the plan
+  // lists elsewhere or a plan step the traversal never opens (std::logic_error).  A refusal changes nothing.  Without
+  // a matching plan (or inactive): admitted, nothing checked.
+  static PassAdmission admit(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                             flyx_seq* seq, bool aligned_slices, const std::vector<StepNeed>& needs);
+  // Starts the pass `admission` admitted: with a plan, the tail preload and the first pulls (undone when either throws:
+  // a constructor that throws runs no destructor); without one, the sequence's K/V on their direct mappings.
+  // `return_to_decode` (Pass::return_to_decode): the plan returns to the decode layout after this pass, which alone
+  // starts the tail-of-pass decode preload; any other pass only drops a stale one before it uses the arena.
+  PagedPassScope(PassAdmission admission, cudaStream_t st, bool release_on_exit, bool return_to_decode = false);
+  // The same plan decision, unchecked: for a caller that opens its steps by hand (tests); begin_step still refuses a
+  // step the plan lists elsewhere where it binds by the plan's step.
   PagedPassScope(flyx_bmodel* m, cudaStream_t st, int pass_rows, int sub_rows, bool layer_major, bool active,
-                 bool release_on_exit, flyx_seq* seq = nullptr, bool aligned_slices = true);
+                 bool release_on_exit, flyx_seq* seq = nullptr, bool aligned_slices = true,
+                 bool return_to_decode = false);
   PagedPassScope(const PagedPassScope&) = delete;
   PagedPassScope& operator=(const PagedPassScope&) = delete;
   ~PagedPassScope();
@@ -65,10 +111,16 @@ class PagedPassScope {
   int pass_rows() const { return pass_rows_; }
   VmmStats* direct_vmm_stats() { return &direct_vmm_; }
   void set_strict_steps(bool strict) { strict_steps_ = strict; }
+  // What the pass's admission checked (nothing: no matching plan, or the unchecked constructor).
+  const StepPreflight& preflight_result() const { return preflight_; }
 
  private:
+  // admit()'s decision without its check.
+  static PassAdmission decide(flyx_bmodel* m, int pass_rows, int sub_rows, bool layer_major, bool active,
+                              flyx_seq* seq, bool aligned_slices);
+  // The published plan's steps as `seq`'s pass sees them: the active classes' pieces, the owner's alone.
+  static StepLists active_lists(flyx_bmodel* m, flyx_seq* seq);
   void refresh_ws_base(size_t prev_mapped);
-  void build_active_lists();
 
   flyx_bmodel* m_ = nullptr;
   flyx_seq* seq_ = nullptr;
@@ -85,6 +137,7 @@ class PagedPassScope {
   uint8_t* base_ = nullptr;
   const void* last_zeroed_sc_ = nullptr;
   StepLists active_lists_;
+  StepPreflight preflight_;
   VmmStats start_exec_vmm_{};
   VmmStats direct_vmm_{};
   size_t pass_peak_ws_bytes_ = 0;

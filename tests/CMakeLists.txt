@@ -239,6 +239,9 @@ flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 flyx_add_unit_test(plan_shadow_json_test core/exec/plan_shadow_json_test.cpp)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
+# The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
+flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
+flyx_register_test(session_room session_room_test)
 flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp)
 flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
 flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
@@ -246,6 +249,10 @@ flyx_add_unit_test(expert_touch_test core/plan/expert_touch_test.cpp)
 flyx_add_unit_test(work_key_test core/plan/work_key_test.cpp)
 flyx_add_unit_test(layer_inputs_test core/plan/layer_inputs_test.cpp)
 flyx_add_unit_test(split_passes_test core/plan/split_passes_test.cpp)
+flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
+flyx_add_unit_test(prefill_pricing_test core/plan/prefill_pricing_test.cpp)
+flyx_add_unit_test(unified_prefill_pricing_test core/plan/unified_prefill_pricing_test.cpp)
+flyx_add_unit_test(residency_pricing_test core/plan/residency_pricing_test.cpp)
 flyx_add_unit_test(time_source_test core/plan/time_source_test.cpp)
 flyx_add_unit_test(pass_pricer_test core/plan/pass_pricer_test.cpp)
 flyx_add_unit_test(move_cost_test core/plan/move_cost_test.cpp)
@@ -257,14 +264,19 @@ flyx_add_unit_test(residency_test core/plan/residency_test.cpp)
 flyx_add_unit_test(resource_walk_test core/plan/resource_walk_test.cpp)
 flyx_add_unit_test(hand_plan_test core/plan/hand_plan_test.cpp)
 flyx_add_unit_test(residency_solver_test core/plan/residency_solver_test.cpp)
+flyx_add_unit_test(residency_identity_test core/plan/residency_identity_test.cpp)
+flyx_add_unit_test(step_position_pricing_test core/plan/step_position_pricing_test.cpp)
 flyx_add_unit_test(host_tier_allocator_test core/plan/host_tier_allocator_test.cpp)
 flyx_register_test(host_tier_allocator host_tier_allocator_test)
 flyx_add_unit_test(stream_arena_test core/plan/stream_arena_test.cpp)
 flyx_add_unit_test(inkling2_manifest_test models/inkling2_manifest_test.cpp)
+flyx_add_unit_test(decoder_tree_test models/common/decoder_tree_test.cpp)
 flyx_add_unit_test(model_tree_test models/model_tree_test.cpp)
+flyx_add_unit_test(step_position_test models/common/step_position_test.cpp)
 flyx_add_unit_test(plan_prices_test core/plan/plan_prices_test.cpp)
 flyx_add_unit_test(plan_trace_test core/plan/plan_trace_test.cpp)
 flyx_add_unit_test(memory_table_test core/plan/memory_table_test.cpp)
+flyx_add_unit_test(cold_layer_caps_test core/plan/cold_layer_caps_test.cpp)
 flyx_add_unit_test(apply_candidate_test core/exec/apply_candidate_test.cpp)
 flyx_add_unit_test(shape_executor_test core/exec/shape_executor_test.cpp)
 flyx_register_test(shape_executor shape_executor_test)
@@ -272,6 +284,10 @@ flyx_add_unit_test(borrow_atomicity_test core/exec/borrow_atomicity_test.cpp)
 flyx_add_unit_test(startup_measurement_test core/exec/startup_measurement_test.cpp)
 flyx_add_unit_test(measurement_sink_test core/exec/measurement_sink_test.cpp)
 flyx_add_unit_test(unified_execution_loop_test core/exec/unified_execution_loop_test.cpp)
+flyx_add_unit_test(plan_allocator_facts_test core/exec/plan_allocator_facts_test.cpp)
+flyx_add_unit_test(load_bind_budget_test core/exec/load_bind_budget_test.cpp)
+flyx_add_unit_test(prefill_pass_bind_test core/exec/prefill_pass_bind_test.cpp)
+flyx_add_unit_test(load_manifests_test core/exec/load_manifests_test.cpp)
 flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
 flyx_add_unit_test(step4_plan_trace_test core/exec/step4_plan_trace_test.cpp)
 flyx_add_unit_test(step4_startup_probe e2e/step4_startup_probe.cpp)
@@ -308,6 +324,10 @@ add_test(NAME packed_rows COMMAND packed_rows_test)
 flyx_add_unit_test(cpu_ref_open_test backends/cpu_ref/open_test.cpp)
 add_dependencies(cpu_ref_open_test flyx-cpu_ref)
 add_test(NAME cpu_ref_open COMMAND cpu_ref_open_test)
+# ABI 113 on the reference: paged_kv modes and seq_kv_geometry from its own facts (no paged slots).
+flyx_add_unit_test(cpu_ref_seq_geometry_test backends/cpu_ref/seq_geometry_test.cpp)
+add_dependencies(cpu_ref_seq_geometry_test flyx-cpu_ref)
+add_test(NAME cpu_ref_seq_geometry COMMAND cpu_ref_seq_geometry_test)
 flyx_add_unit_test(qwen4exp_e2e_test e2e/qwen4exp_test.cpp)
 add_dependencies(qwen4exp_e2e_test flyx-cpu_ref)
 set(qwen4exp_assets ${CMAKE_BINARY_DIR}/qwen4exp)
@@ -315,6 +335,10 @@ add_test(NAME make_qwen4exp COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/te
 set_tests_properties(make_qwen4exp PROPERTIES FIXTURES_SETUP qwen4exp_models LABELS tiny)
 add_test(NAME qwen4exp_cpu_ref COMMAND qwen4exp_e2e_test ${qwen4exp_assets})
 set_tests_properties(qwen4exp_cpu_ref PROPERTIES FIXTURES_REQUIRED qwen4exp_models LABELS golden)
+# Qwen4's model-private tree and prefill manifest on the tiny fixtures, no speculation (pure CPU, no CUDA).
+flyx_add_unit_test(qwen4exp_tree_test models/qwen4exp_tree_test.cpp)
+add_test(NAME qwen4exp_tree COMMAND qwen4exp_tree_test ${qwen4exp_assets})
+set_tests_properties(qwen4exp_tree PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 flyx_add_unit_test(cold_dot_test backends/cuda/cold_dot_test.cpp)
 target_sources(cold_dot_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_dot.cpp
                                      ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/cold_q8.cpp
@@ -347,6 +371,23 @@ flyx_register_test(commit_room commit_room_test)
 flyx_add_unit_test(shared_pool_allocator_test backends/cuda/shared_pool_allocator_test.cpp)
 target_sources(shared_pool_allocator_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/paged/shared_pool_allocator.cpp)
 flyx_register_test(shared_pool_allocator shared_pool_allocator_test)
+flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
+flyx_register_test(paged_group_offsets paged_group_offsets_test)
+flyx_add_unit_test(step_spans_test backends/cuda/regions/step_spans_test.cpp)
+flyx_register_test(step_spans step_spans_test)
+flyx_add_unit_test(step_preflight_test backends/cuda/runtime/paged/step_preflight_test.cpp)
+flyx_register_test(step_preflight step_preflight_test)
+flyx_add_unit_test(slot_owner_test backends/cuda/runtime/paged/slot_owner_test.cpp)
+flyx_register_test(slot_owner slot_owner_test)
+# A visit's K/V plane objects against the cache a sequence sizes: slots per plane, ring exact (pure CPU, no CUDA).
+flyx_add_unit_test(kv_plane_fit_test backends/cuda/runtime/paged/kv_plane_fit_test.cpp)
+flyx_register_test(kv_plane_fit kv_plane_fit_test)
+# ABI 113 paged_kv over the slots' one owner: OFF/LIVE/OWNER claims, FLYX_ERR_BUSY, dry pricing, homes (pure CPU).
+flyx_add_unit_test(kv_slot_policy_test backends/cuda/runtime/paged/kv_slot_policy_test.cpp Threads::Threads)
+flyx_register_test(kv_slot_policy kv_slot_policy_test)
+# Where a paged K/V plane or ShortConv window range lives between passes, and where a restore writes it (pure CPU).
+flyx_add_unit_test(paged_home_test backends/cuda/runtime/paged/paged_home_test.cpp)
+flyx_register_test(paged_home paged_home_test)
 flyx_add_unit_test(sums_test ops/sums_test.cpp)
 flyx_add_unit_test(dv_tree_test ops/draft/dv_tree_test.cpp)
 flyx_add_unit_test(canvas_test ops/canvas/canvas_test.cpp)
@@ -674,6 +715,13 @@ add_test(NAME expert_touch COMMAND expert_touch_test)
 add_test(NAME work_key COMMAND work_key_test)
 add_test(NAME layer_inputs COMMAND layer_inputs_test)
 add_test(NAME split_passes COMMAND split_passes_test)
+# The unified prefill pass list (positions, cuts, limits, first-pass bind once, epoch recompute; pure CPU, no CUDA).
+add_test(NAME prefill_passes COMMAND prefill_passes_test)
+# Prefill candidate pricing over a work's real passes (fenced peaks, summed flows, one move-in; pure CPU, no CUDA).
+add_test(NAME prefill_pricing COMMAND prefill_pricing_test)
+add_test(NAME unified_prefill_pricing COMMAND unified_prefill_pricing_test)
+# The residency solver comparing candidates by their quotes over every pass (fence flips, one move-in, refused callbacks; pure CPU).
+add_test(NAME residency_pricing COMMAND residency_pricing_test)
 add_test(NAME time_source COMMAND time_source_test)
 add_test(NAME pass_pricer COMMAND pass_pricer_test)
 add_test(NAME move_cost COMMAND move_cost_test)
@@ -685,19 +733,33 @@ add_test(NAME residency COMMAND residency_test)
 add_test(NAME resource_walk COMMAND resource_walk_test)
 add_test(NAME hand_plan COMMAND hand_plan_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME residency_solver COMMAND residency_solver_test ${CMAKE_SOURCE_DIR}/tools/plans)
+add_test(NAME residency_identity COMMAND residency_identity_test)
+add_test(NAME step_position_pricing COMMAND step_position_pricing_test)
 add_test(NAME stream_arena COMMAND stream_arena_test ${CMAKE_SOURCE_DIR}/tools/plans)
 add_test(NAME inkling2_manifest COMMAND inkling2_manifest_test)
+add_test(NAME decoder_tree COMMAND decoder_tree_test)
 add_test(NAME model_tree COMMAND model_tree_test ${CMAKE_SOURCE_DIR}/tools/plans)
+add_test(NAME step_position COMMAND step_position_test)
 add_test(NAME plan_prices COMMAND plan_prices_test)
 add_test(NAME plan_trace COMMAND plan_trace_test)
 # The single concrete L2 MemoryTable quote contract (pure CPU, no CUDA).
 add_test(NAME memory_table COMMAND memory_table_test)
+add_test(NAME cold_layer_caps COMMAND cold_layer_caps_test)
 # The L4 apply_candidate entry skeleton: applied/rejected/return_later/isolated (pure CPU, no CUDA).
 add_test(NAME apply_candidate COMMAND apply_candidate_test)
 # Borrow/return atomicity fault matrix (Track D): every borrow/return change
 # through L4 ends in exactly one of the four states (pure CPU, no CUDA).
 add_test(NAME borrow_atomicity COMMAND borrow_atomicity_test)
 add_test(NAME unified_execution_loop COMMAND unified_execution_loop_test)
+# PlanAllocator bound-state facts, compile keys, failure classes and the single snapshot producer (pure CPU, no CUDA).
+add_test(NAME plan_allocator_facts COMMAND plan_allocator_facts_test)
+# The initial-load binding sequence: live-budget check of the load prefill, rejected fallbacks, backend_unknown stops (pure CPU, no CUDA).
+add_test(NAME load_bind_budget COMMAND load_bind_budget_test)
+# prepare_step binds a prompt's real first pass once; split refusals, epoch recompute (pure CPU, no CUDA).
+add_test(NAME prefill_pass_bind COMMAND prefill_pass_bind_test)
+# The load's manifests: a tree's required prefill/decode refused or empty fails with its reason, layer-by-layer is
+# optional, a one-row round without a drafter, the wide round kept (pure CPU, no CUDA).
+add_test(NAME load_manifests COMMAND load_manifests_test)
 add_test(NAME startup_measurement COMMAND startup_measurement_test)
 add_test(NAME measurement_sink COMMAND measurement_sink_test)
 add_test(NAME plan_runtime COMMAND plan_runtime_test)
@@ -970,6 +1032,26 @@ if(TARGET flyx-cuda)
   target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
+  # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
+  add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_slot_owner slot_owner_cuda_test)
+  # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, FLYX_ERR_BUSY.
+  add_executable(cuda_seq_geometry_test backends/cuda/seq_geometry_cuda_test.cpp
+                 ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_host flyx_core)
+  flyx_register_test(cuda_seq_geometry cuda_seq_geometry_test ${ASSETS}/tiny.flyx)
+  set_tests_properties(cuda_seq_geometry PROPERTIES FIXTURES_REQUIRED assets)
+  # ABI 113's claims raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
+  # published as the load's VA reservation (real kv_exact slots): two OWNERs one made one FLYX_ERR_BUSY, OFF private,
+  # two LIVEs one owner, the owner freed and claimed again, each build's bindings and arena checked.  Runs alone so
+  # its builds overlap on an idle device (the assertions hold in any interleaving); 77 without a device or CUDA VMM.
+  add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
+  target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
+  flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx)
+  set_tests_properties(cuda_seq_claim PROPERTIES FIXTURES_REQUIRED assets SKIP_RETURN_CODE 77 RUN_SERIAL TRUE)
+  set_property(TEST cuda_seq_claim APPEND PROPERTY LABELS gpu_serial)
   set_tests_properties(cuda_paged PROPERTIES SKIP_RETURN_CODE 77)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
   add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
@@ -1323,3 +1405,64 @@ if(TARGET flyx-cuda)
                     residual_decision cuda_cpu_profile_identity APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()
+
+# Pull-ahead depth x residency joint search: depth is not monotone, budgets/links flip the best depth, and
+# depth 1 fixed misses the joint optimum (pure CPU, no CUDA). Appended after flyx_finish_test_labels(), so
+# its labels are set by hand here.
+flyx_add_unit_test(residency_depth_test core/plan/residency_depth_test.cpp)
+add_test(NAME residency_depth COMMAND residency_depth_test)
+set_property(TEST residency_depth APPEND PROPERTY LABELS unit quick)
+
+# The unified path's session admission (ABI 113): an OWNER build at its exact bill, one the paged K/V slots refuse busy
+# re-admitted once as OFF, OFF over the budget refused with nothing leased, no promotion of an OFF session, and the
+# admitted geometry on every request of the binding (pure CPU: scripted ports over real ledgers, no engine).  Appended
+# after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(paged_admission_test core/session/paged_admission_test.cpp)
+add_test(NAME paged_admission COMMAND paged_admission_test)
+set_property(TEST paged_admission APPEND PROPERTY LABELS unit quick)
+
+# Prefill in-place reads leave device memory: build_step_speeds_from_hardware's roofline terms and per-object credits,
+# priced by price_walk_pass (pure CPU). Appended after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
+add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
+set_property(TEST hbm_dedupe APPEND PROPERTY LABELS unit quick)
+
+# Qwen4's tree route as open_model gives it (models/qwen4exp/qwen4exp.cpp: model_tree, generate_tree_manifest,
+# resource_manifest) on the tiny qwen4exp fixtures; a real Qwen4 GGUF's first shard as a second argument checks it too
+# (opt-in, by hand).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(qwen4exp_route_test models/qwen4exp_route_test.cpp)
+add_test(NAME qwen4exp_route COMMAND qwen4exp_route_test ${qwen4exp_assets})
+set_tests_properties(qwen4exp_route PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
+set_property(TEST qwen4exp_route APPEND PROPERTY LABELS tiny quick)
+
+# A session's K/V geometry from ABI 113's seq_kv_geometry (core/exec/seq_geometry.h): homes per cache, refusals and a
+# missing entry as errors, the load's snapshot asked again only on a layout change, the default a request without a
+# geometry gets (an explicit one kept), and the shared generator sized from it (pure CPU, a mock backend, no CUDA).
+# Appended after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
+add_test(NAME seq_geometry COMMAND seq_geometry_test)
+set_property(TEST seq_geometry APPEND PROPERTY LABELS unit quick)
+
+# The committed sessions' budget: N = max(1, --sessions), B1 (OWNER's dry build) then Bn (OFF's), sessions made never
+# taken again from the live figures, leased or in flight still pending, the reserve one bound of the floors, the
+# owner count and the counts read without session_mu_ (pure CPU, no CUDA).  Appended after flyx_finish_test_labels(),
+# so its labels are set by hand here.
+flyx_add_unit_test(committed_sessions_test core/exec/committed_sessions_test.cpp Threads::Threads)
+add_test(NAME committed_sessions COMMAND committed_sessions_test)
+set_property(TEST committed_sessions APPEND PROPERTY LABELS unit quick)
+
+# The bound session's K/V geometry through every runtime plan, projection and cache: same session_id 0 with the paged
+# owner's, OFF's or another kv_cap's geometry never shares an R_home, a wide plan, a compiled walk or the fast path;
+# rebinds and steady rounds resolve, build and publish nothing; a refused manifest is a refused bind (pure CPU, no
+# CUDA).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)
+add_test(NAME kv_geometry_identity COMMAND kv_geometry_identity_test)
+set_property(TEST kv_geometry_identity APPEND PROPERTY LABELS unit quick)
+
+# A visit's packed Strata copy (kv_draft) against the cache a sequence sizes
+# (backends/cuda/runtime/paged/kv_draft_fit.h): the binding's planes are always kv_draft_layout(cap)'s; a copy laid out
+# for the same planes or more positions binds, one for fewer, of another shape or short of VA is refused (pure CPU, no
+# CUDA).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(kv_draft_fit_test backends/cuda/runtime/paged/kv_draft_fit_test.cpp)
+add_test(NAME kv_draft_fit COMMAND kv_draft_fit_test)
+set_property(TEST kv_draft_fit APPEND PROPERTY LABELS unit quick)

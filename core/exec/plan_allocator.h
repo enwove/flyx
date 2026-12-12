@@ -2,10 +2,31 @@
 // PlanAllocator: compiles a UnifiedPlan into a backend-ready FlatResourcePlan (walk + StreamArena static packing,
 // zero in-pass VMM), caches compiled plans across rounds/requests, and applies incremental resident delta updates
 // through flyx_backend_api::set_resource_plan (leveraging PagedRuntime's shared pre-mapped phase pool).
+//
+// Bound-state facts (active_weights, active phase/layout) describe only what one successful set_resource_plan of this
+// allocator bound: a seed (phase 4) or a plan's intent never counts, and any backend call that failed or threw, an
+// external publish (invalidate()) and clear() make them unknown. A prepare() refused before the backend was called
+// leaves them as they were.
+//
+// The bound walk plan is plan::project_pass_walk_plan's (core/plan/walk_projection.h) over the pass's own manifest:
+// the plan's decisions by stable key (never by position or count), completed with the session's host-tier facts, and
+// walked under plan::pass_walk_options. Every prefill bind (a fresh publish, a cache hit, a reused planner walk, a
+// projection, a re-tier, and the fast path of a prefill pass) is checked against the live budgets of its actual shape
+// before the backend is touched; the planner's own verdict never excuses a walk over them. A decode round is checked
+// only when its walk is not the planner's own, and never on the steady fast path (no per-token query).
+//
+// Every manifest request carries the bound session's K/V geometry (SessionBinding::kv_geometry, whether or not the
+// binding has a model tree), and the compile key, the cache and the bound state are keyed by it (plan/kv_geometry_key.h):
+// a session of another geometry (another kv_cap, the paged slots' owner against FLYX_PAGED_KV_OFF) never binds an entry
+// compiled for one, nor rides the fast path on another's binding, whatever their session_id.  A known geometry pointer
+// costs a pointer compare per prepare (no hash, no walk over its caches).  A manifest the model refused (non-empty
+// ResourceManifest::refusal) is a refused bind with its reason, never "nothing to bind".
 #pragma once
 
 #include <cstdint>
 #include <functional>
+#include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -13,9 +34,11 @@
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
+#include "core/plan/kv_geometry_key.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 #include "core/plan/unified_planner.h"
+#include "core/plan/walk_projection.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::exec {
@@ -32,16 +55,34 @@ struct AllocateRequest {
   bool include_lent_in_arena = true;
   bool seed_only = false;  // true: ABI 107 phase=4 load-time seed of R_home without moving weights yet
   plan::BuildManifestForRequestFn build_manifest;
+  // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
+  // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
+  // is not the planner's own is checked against them before the backend is touched. A callback that returns nullopt
+  // is an error (the budgets are unknown): the bind is refused. Unset: the caller has no live budgets (a mock or a
+  // backend without memory facts): unchecked, and PreparedExecution::budget_checked says so.
+  plan::BudgetForShapeQueryFn budget_for_shape;
+};
+
+// How a prepare() that did not succeed left the backend.
+enum class PrepareFailure : uint8_t {
+  none = 0,
+  rejected,         // refused before set_resource_plan: residency and allocator state unchanged (a caller may recompute)
+  backend_unknown,  // set_resource_plan failed or threw: residency unknown; never retried automatically
 };
 
 struct PreparedExecution {
   bool ok = false;
-  bool cache_hit = false;
-  bool already_active = false;  // true on steady decode rounds 2..N: 0 compile, 0 moves, 0 set_resource_plan calls
+  PrepareFailure failure = PrepareFailure::none;
+  bool cache_hit = false;       // the compiled plan came from the compile cache
+  bool already_active = false;  // nothing published: the bound state already is this compiled plan (0 compile/moves)
+  bool projected = false;       // bound on another pass's manifest (shape or objects) than the plan was solved on
+  bool retiered = false;        // the session's host-tier facts changed the plan's tiers, stage depth or moves_off
+  bool budget_checked = false;  // the bound walk's peaks were checked against live budgets in this call
+  plan::ProjectionSource projection = plan::ProjectionSource::own;  // where the bound walk plan's decisions came from
+  int missing_objects = 0;      // objects of the bound manifest no plan decision named (placed by their kind's rule)
   int phase = 0;                // 0 = streamed/wide pass, 1 = steady/decode
-  uint64_t layout_hash = 0;
-  plan::HandPlanShape shape;
-  std::vector<plan::LayerResidency2D> layers;
+  uint64_t layout_hash = 0;     // the bound layout: the plan's own hash, or plan::pass_layout_hash of the bound walk
+  plan::HandPlanShape shape;    // the plan's shape (a projected pass: the shape the caller asked for)
   std::vector<uint64_t> host_read_keys;
   uint32_t out_active_classes_mask = 0;
   std::string error;
@@ -50,17 +91,19 @@ struct PreparedExecution {
 class PlanAllocator {
  public:
   // Prepare the backend for `req.plan`:
-  //   - Steady fast path: already active & cache hit -> returns immediately (0 compile, 0 moves, 0 VMM).
-  //   - Cache miss: emits manifest -> walk() (Last-Consumer release) -> StreamArena packing -> FlatResourcePlan.
-  //   - Publishes delta residency via api->set_resource_plan (preserving shared_phase_pool high-zone weights).
+  //   - Fast path: the bound state already is this request's compiled plan -> returns immediately (0 compile/moves);
+  //     a prefill pass's peaks are re-checked against the live budgets first (a decode round's never are).
+  //   - Otherwise: compile (or reuse) manifest -> project_pass_walk_plan -> walk() -> StreamArena ->
+  //     FlatResourcePlan, check its peaks (every prefill pass; a decode round not the planner's own), then publish
+  //     through api->set_resource_plan. Any refusal before that call is PrepareFailure::rejected.
   PreparedExecution prepare(const AllocateRequest& req);
 
-  // Reset all cached compiled plans and active-state tracking (called on model reload / close).
+  // Reset all cached compiled plans, seeded keys and bound state (model reload / close).
   void clear();
 
-  // Invalidate only the tracked active phase when an external Engine::publish_* path directly
-  // called set_resource_plan, without dropping compiled plans or session keys.
-  void invalidate_active_phase() { active_phase_ = -1; }
+  // The backend's residency is no longer what this allocator bound: Engine's own publish_* paths call this BEFORE
+  // their set_resource_plan, so a failed or throwing external call leaves the state unknown too.
+  void invalidate() noexcept;
 
   // Seed session-wide pinned and off-GPU weight keys (from load-time R_home) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
@@ -71,36 +114,68 @@ class PlanAllocator {
   // Any later phase=0/phase=1 plan honors these exact tiers (updating automatically when host_read triggers B2 re-tier).
   void seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys);
 
-  // Current active state tracked by the allocator (fed back into UnifiedPlanner's RuntimeStateSnapshot).
+  // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
+  // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy
+  // the session's pinned and other-phase off-GPU keys (the HostTierFacts prepare projects a pass with) by value, for a
+  // prompt's solve; otherwise they are left empty, never copied (a decode round).
+  void fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts = false) const;
+
   int active_phase() const { return active_phase_; }
   bool active_kv_indexed() const { return active_kv_indexed_; }
   uint64_t active_layout_hash() const { return active_layout_hash_; }
   const std::vector<plan::LayerResidency2D>& active_layers() const { return active_layers_; }
-  const std::unordered_set<uint64_t>& active_resident_keys() const { return active_resident_keys_; }
+  // Shared weights the last successful publish bound resident (nullptr: unknown).
+  const std::shared_ptr<const plan::ActiveWeightLayout>& active_weights() const { return active_weights_; }
   const std::unordered_set<uint64_t>& last_decode_resident_keys() const { return last_decode_resident_keys_; }
   const std::unordered_set<uint64_t>& session_pinned_keys() const { return session_pinned_keys_; }
   bool host_tiers_fixed() const { return has_fixed_host_tiers_; }
   const std::unordered_set<uint64_t>& host_pageable_keys() const { return host_pageable_keys_; }
 
+  // Changes whenever the bound backend state may have changed (a publish, invalidate(), clear()); unchanged by the
+  // fast path and by refused prepares. A plan solved at another epoch was priced against a state that no longer holds.
+  uint64_t epoch() const { return epoch_; }
+  // Changes whenever an allocator-owned compile input (seeded pinned/pageable/off-GPU keys) changes.
+  uint64_t inputs_version() const { return inputs_version_; }
+
   uint64_t compile_cache_hits() const { return compile_hits_; }
   uint64_t compile_cache_misses() const { return compile_misses_; }
   uint64_t fast_path_skips() const { return fast_path_skips_; }
+  // Geometry pointers resolved by content (one per new pointer, never one a round).
+  uint64_t kv_geometry_resolutions() const { return kv_geometries_.resolutions(); }
 
  private:
+  // Everything a compiled entry is a function of: the plan's identity, the exact manifest request, the walk/arena
+  // options and the allocator's own compile inputs (inputs_version).
   struct CompileKey {
     const flyx_bmodel* bm = nullptr;
     uint64_t layout_hash = 0;
-    int phase = 0;
-    bool kv_indexed = false;
+    // The plan's source for projection: its walk plan's size, its manifest's request shape and object count, and the
+    // shape it asks for (a pass narrowed from a solve keeps the solve's layout_hash and walk plan).
+    uint64_t source_sig = 0;
+    interfaces::ManifestPhase phase = interfaces::ManifestPhase::prefill;
+    interfaces::ManifestOrder order = interfaces::ManifestOrder::pass_by_pass;
     int rows = 0;
     int pass_rows = 0;
     int sub_rows = 0;
-    int order = 0;
-    int64_t pos_begin = 0;
     int64_t context = 0;
+    int64_t pos_begin = 0;  // kAnyPos: the entry is position-invariant
     uint64_t session_id = 0;
+    // The request's K/V geometry (canonical, held: no ABA): it sizes the manifest, which layout_hash does not see.
+    plan::KvGeometryKey kv_geometry;
+    int round_rows = 0;
+    bool speculation = false;
+    bool kv_draft = false;
+    bool kv_indexed = false;
+    bool kv_fp8 = true;
+    int expert_group = 8;
     uint32_t active_classes_mask = 0;
-    uint64_t host_tiers_version = 0;
+    bool include_lent = false;
+    uint64_t granule_bytes = 0;
+    bool has_vmm = false;
+    uint64_t vmm_map_bits = 0;
+    uint64_t vmm_unmap_bits = 0;
+    uint64_t vmm_access_bits = 0;
+    uint64_t inputs_version = 0;
     bool operator==(const CompileKey&) const = default;
   };
   struct CompileKeyHash {
@@ -111,27 +186,53 @@ class PlanAllocator {
     plan::FlatResourcePlan flat;
     std::vector<uint64_t> host_read_keys;
     std::vector<uint64_t> pageable_host_keys;
+    // Keep::resident shared weights of the bound flat plan; known_classes_mask = the weight classes it declares.
+    std::shared_ptr<const plan::ActiveWeightLayout> weights;
+    uint64_t layout_hash = 0;  // bound layout (projected or re-tiered: the bound walk's own hash)
+    bool projected = false;
+    bool retiered = false;
+    plan::ProjectionSource source = plan::ProjectionSource::own;
+    int missing = 0;
     bool pos_invariant = false;
+    bool recheck_peaks = false;      // checked against live budgets before every bind (every prefill pass)
+    plan::WalkResult peaks;          // scalar peak fields only (no steps)
+    plan::HandPlanShape pass_shape;  // the compiled pass's actual shape (budget query)
   };
 
+  static constexpr int64_t kAnyPos = std::numeric_limits<int64_t>::min();
+
+  CompileKey make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
+                      const interfaces::ManifestRequest& mr) const;
+  bool matches_active(const CompileKey& k) const;
+  void mark_inputs_changed() { ++inputs_version_; }
+  // Live-budget check of `peaks` for a pass of `shape`; false: `out` is refused (rejected, nothing changed).
+  static bool check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
+                                const plan::WalkResult& peaks, PreparedExecution* out);
+
   std::unordered_map<CompileKey, CompiledEntry, CompileKeyHash> cache_;
-  const flyx_bmodel* active_bm_ = nullptr;
+  // make_key's geometry identities (make_key is const; the interner only memoizes).
+  mutable plan::KvGeometryInterner kv_geometries_;
+
+  // Bound state (valid only while active_valid_).
+  bool active_valid_ = false;
+  CompileKey active_key_{};
   int active_phase_ = -1;
   bool active_kv_indexed_ = false;
   uint64_t active_layout_hash_ = 0;
-  int active_rows_ = 0;
-  int64_t active_pos_begin_ = -1;
-  bool active_pos_invariant_ = false;
-  uint64_t active_session_id_ = 0;
+  bool active_recheck_ = false;       // a prefill pass: its fast path re-checks active_peaks_ (budgets drift)
+  plan::WalkResult active_peaks_;     // the bound walk's scalar peaks
   std::vector<plan::LayerResidency2D> active_layers_;
-  std::unordered_set<uint64_t> active_resident_keys_;
+  std::shared_ptr<const plan::ActiveWeightLayout> active_weights_;
   std::unordered_set<uint64_t> last_decode_resident_keys_;
+
+  // Compile inputs owned by the allocator.
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> other_phase_off_gpu_keys_;
   bool has_fixed_host_tiers_ = false;
   std::unordered_set<uint64_t> host_pageable_keys_;
-  uint64_t host_tiers_version_ = 0;
 
+  uint64_t epoch_ = 0;
+  uint64_t inputs_version_ = 0;
   uint64_t compile_hits_ = 0;
   uint64_t compile_misses_ = 0;
   uint64_t fast_path_skips_ = 0;

@@ -1319,6 +1319,12 @@ int hook_unaligned_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t 
   if (rc == 0) g_unaligned_pos += n;
   return rc;
 }
+// The unified path's text passes (prefill_ex, ABI 112's return_to_decode).
+int hook_unaligned_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  const int rc = g_cpu->prefill_ex(p, s, in, g);
+  if (rc == 0) g_unaligned_pos += in->n;
+  return rc;
+}
 int hook_unaligned_rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
   const int rc = g_cpu->rewind(s, pos, anchor);
   if (rc == 1) g_unaligned_pos = pos;
@@ -1343,6 +1349,7 @@ void test_unaligned_prompt_end_replay(const char* model, const flyx_backend_api*
   auto delegated = *cpu;
   delegated.prefill_align = [](flyx_bmodel*) -> int32_t { return 16; };
   delegated.prefill = hook_unaligned_prefill;
+  delegated.prefill_ex = hook_unaligned_prefill_ex;
   delegated.rewind = hook_unaligned_rewind;
   delegated.restore = hook_unaligned_restore;
   delegated.checkpoint = hook_unaligned_checkpoint;
@@ -2470,6 +2477,11 @@ int default_off_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t 
   g_default_off_prefill_rows.push_back(n);
   return g_shadow_cpu->prefill(p, s, toks, n, gp);
 }
+// The unified path's text passes (prefill_ex, ABI 112's return_to_decode).
+int default_off_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* gp) {
+  g_default_off_prefill_rows.push_back(in->n);
+  return g_shadow_cpu->prefill_ex(p, s, in, gp);
+}
 
 void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_backend_api* cpu) {
   ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
@@ -2483,6 +2495,7 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
   auto delegated = *cpu;
   delegated.seq_limits = default_off_seq_limits;
   delegated.prefill = default_off_prefill;
+  delegated.prefill_ex = default_off_prefill_ex;
   flyx_test_delegate(&delegated);
 
   EngineOptions eo;
@@ -2569,6 +2582,338 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
   flyx_test_delegate(nullptr);
 }
 
+// ABI 112 flyx_prefill_input::return_to_decode, as Generation::prefill submits each text pass: only the prompt's last
+// pass says the plan returns to decode after it (prefill_only's too, which does not sample), every earlier pass, a
+// pass of a request cancelled or failed before its end, and the engine's own probes at load say not; the unified
+// path's passes give the same tokens through prefill_ex as through prefill().
+struct ReturnPass {
+  int32_t rows = 0;
+  int32_t return_to_decode = -1;  // -1: submitted through prefill(), which carries no flag
+  bool sample = false;
+};
+const flyx_backend_api* g_rtd_cpu = nullptr;
+std::vector<ReturnPass> g_rtd_passes;
+int g_rtd_fail_at = -1;  // the pass (counted in g_rtd_passes) whose prefill_ex fails
+
+int rtd_prefill(flyx_plan* p, flyx_seq* s, const int32_t* t, int32_t n, const flyx_gen_params* g) {
+  g_rtd_passes.push_back({n, -1, g != nullptr});
+  return g_rtd_cpu->prefill(p, s, t, n, g);
+}
+
+int rtd_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* g) {
+  const int at = int(g_rtd_passes.size());
+  g_rtd_passes.push_back({in->n, in->return_to_decode, g != nullptr});
+  if (at == g_rtd_fail_at) return -1;
+  return g_rtd_cpu->prefill_ex(p, s, in, g);
+}
+
+std::string rtd_trace() {
+  std::string out;
+  for (const auto& r : g_rtd_passes) {
+    out += "[" + std::to_string(r.rows);
+    out += r.return_to_decode < 0 ? " prefill" : " rtd=" + std::to_string(r.return_to_decode);
+    out += r.sample ? " sample]" : "]";
+  }
+  return out;
+}
+
+// Every pass through prefill_ex, only the last one returning to decode.
+bool rtd_last_only() {
+  if (g_rtd_passes.empty()) return false;
+  for (size_t i = 0; i < g_rtd_passes.size(); ++i)
+    if (g_rtd_passes[i].return_to_decode != (i + 1 == g_rtd_passes.size() ? 1 : 0)) return false;
+  return true;
+}
+
+bool rtd_none_return() {
+  return std::none_of(g_rtd_passes.begin(), g_rtd_passes.end(),
+                      [](const ReturnPass& r) { return r.return_to_decode == 1; });
+}
+
+void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_api* cpu) {
+  ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  g_rtd_cpu = cpu;
+  g_rtd_fail_at = -1;
+  g_rtd_passes.clear();
+  auto delegated = *cpu;
+  delegated.prefill = rtd_prefill;
+  delegated.prefill_ex = rtd_prefill_ex;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 256;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  eo.plan_shadow = false;
+
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "return_to_decode: load engine: " + err);
+    return;
+  }
+  check(rtd_none_return(), "return_to_decode: no probe or calibration pass at load returns to decode " + rtd_trace());
+  check(engine.unified_loop_available(), "return_to_decode: the CPU engine runs the unified loop");
+
+  auto prompt_of = [](int n, int salt) {
+    std::vector<int32_t> p(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) p[size_t(i)] = 3 + (i * 7 + salt) % 50;
+    return p;
+  };
+  auto run = [&](Session& s, GenerateRequest& rq, GenerateResult* res, std::vector<int32_t>* out) {
+    g_rtd_passes.clear();
+    std::string gen_err;
+    const int rc = generate(s, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              if (out) out->insert(out->end(), t, t + nt);
+                              return true;
+                            },
+                            res, &gen_err);
+    return rc;
+  };
+
+  // 1. A 100-token prompt in passes of 32 rows at most: one flag, on the last pass, which samples.
+  std::vector<int32_t> via_ex;
+  {
+    Session s(&engine);
+    check(s.init(&err), "return_to_decode: session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_of(100, 1);
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    check(run(s, rq, &res, &via_ex) == 0, "return_to_decode: 3+ pass prompt generates");
+    check(g_rtd_passes.size() >= 3 && rtd_last_only(),
+          "return_to_decode: only the last of 3+ passes returns to decode " + rtd_trace());
+    check(!g_rtd_passes.empty() && g_rtd_passes.back().sample &&
+              std::none_of(g_rtd_passes.begin(), g_rtd_passes.end() - 1, [](const ReturnPass& r) { return r.sample; }),
+          "return_to_decode: only the last pass samples " + rtd_trace());
+  }
+  // 2. prefill_only: its last pass returns to decode (the end checkpoint reads the decode layout) without sampling.
+  {
+    Session s(&engine);
+    check(s.init(&err), "return_to_decode: prefill_only session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_of(100, 2);
+    rq.prefill_only = true;
+    GenerateResult res;
+    check(run(s, rq, &res, nullptr) == 0, "return_to_decode: prefill_only prompt prepares");
+    check(g_rtd_passes.size() >= 3 && rtd_last_only(),
+          "return_to_decode: prefill_only's last pass alone returns to decode " + rtd_trace());
+    check(std::none_of(g_rtd_passes.begin(), g_rtd_passes.end(), [](const ReturnPass& r) { return r.sample; }),
+          "return_to_decode: prefill_only samples on no pass " + rtd_trace());
+  }
+  // 3. Cancelled after its first pass: the request ends before its last pass, and no pass returned to decode.
+  {
+    Session s(&engine);
+    check(s.init(&err), "return_to_decode: cancel session init: " + err);
+    std::atomic<bool> cancel{false};
+    GenerateRequest rq;
+    rq.prompt = prompt_of(100, 3);
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    rq.cancel = &cancel;
+    rq.on_prefill = [&](int done, int total) {
+      if (done > 0 && done < total) cancel.store(true);
+    };
+    GenerateResult res;
+    run(s, rq, &res, nullptr);
+    check(res.usage.finish_reason == FLYX_FINISH_CANCEL && g_rtd_passes.size() == 1 && rtd_none_return(),
+          "return_to_decode: a request cancelled between passes never returned to decode " + rtd_trace());
+  }
+  // 4. A failed second pass: nothing after it, and the next request's passes flag only its own last pass.
+  {
+    Session s(&engine);
+    check(s.init(&err), "return_to_decode: failure session init: " + err);
+    GenerateRequest rq;
+    rq.prompt = prompt_of(100, 4);
+    rq.max_new_tokens = 4;
+    rq.ignore_eos = true;
+    GenerateResult res;
+    g_rtd_fail_at = 1;
+    const int rc_failed = run(s, rq, &res, nullptr);
+    g_rtd_fail_at = -1;
+    check(rc_failed != 0, "return_to_decode: a failed pass fails the request");
+    check(g_rtd_passes.size() == 2 && rtd_none_return(),
+          "return_to_decode: no pass returned to decode before or at the failure " + rtd_trace());
+    Session s2(&engine);
+    check(s2.init(&err), "return_to_decode: session after failure init: " + err);
+    GenerateRequest rq2;
+    rq2.prompt = prompt_of(100, 5);
+    rq2.max_new_tokens = 4;
+    rq2.ignore_eos = true;
+    GenerateResult res2;
+    const int rc_after = run(s2, rq2, &res2, nullptr);
+    check(rc_after == 0 && g_rtd_passes.size() >= 3 && rtd_last_only(),
+          "return_to_decode: the request after a failure flags its last pass alone " + rtd_trace());
+  }
+  // 5. The same prompt through prefill() (a text-only backend: no prefill_ex) gives the same tokens.
+  {
+    auto text_only = delegated;
+    text_only.prefill_ex = nullptr;
+    flyx_test_delegate(&text_only);
+    Engine plain;
+    if (!plain.load(model, eo, &err)) {
+      check(false, "return_to_decode: load text-only engine: " + err);
+    } else {
+      Session s(&plain);
+      check(s.init(&err), "return_to_decode: text-only session init: " + err);
+      GenerateRequest rq;
+      rq.prompt = prompt_of(100, 1);
+      rq.max_new_tokens = 4;
+      rq.ignore_eos = true;
+      GenerateResult res;
+      std::vector<int32_t> via_prefill;
+      check(run(s, rq, &res, &via_prefill) == 0, "return_to_decode: text-only engine generates");
+      check(!g_rtd_passes.empty() && std::all_of(g_rtd_passes.begin(), g_rtd_passes.end(),
+                                                 [](const ReturnPass& r) { return r.return_to_decode < 0; }),
+            "return_to_decode: a text-only backend's passes go through prefill() " + rtd_trace());
+      check(!via_ex.empty() && via_prefill == via_ex,
+            "return_to_decode: prefill_ex and prefill() passes give the same tokens");
+    }
+  }
+
+  g_rtd_cpu = nullptr;
+  flyx_test_delegate(nullptr);
+}
+
+// A prompt-end replay after another session's request: the replayed head runs on this session's own decode plan.
+// golden_test's repeated_prompt_replay (an OWNER session, a fresh FLYX_PAGED_KV_OFF session's request, then the
+// OWNER session's whole prompt again) read freed addresses on CUDA: the replay returned from admit() before the
+// unified loop bound the session, so replay_head, the read and the first rounds ran on the other session's plan.  The
+// CPU reference carries no K/V geometry, so the stale plan here is the other session's prefill pass (a request
+// cancelled after its first pass never returns to decode): at replay_head the allocator must have published this
+// session's R_home (the decode phase), and the replay must still be a replay with fresh's tokens.
+const Engine* g_rb_engine = nullptr;
+const flyx_backend_api* g_rb_cpu = nullptr;
+int g_rb_replays = 0;
+int g_rb_phase_at_replay = -2;
+uint64_t g_rb_epoch_at_replay = 0;
+int rb_replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
+  if (g && g_rb_engine) {
+    ++g_rb_replays;
+    g_rb_phase_at_replay = g_rb_engine->plan_allocator().active_phase();
+    g_rb_epoch_at_replay = g_rb_engine->plan_allocator().epoch();
+  }
+  return g_rb_cpu->replay_head(p, s, g);
+}
+
+void test_replay_binds_own_decode_plan(const char* model, const flyx_backend_api* cpu) {
+  ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  g_rb_cpu = cpu;
+  auto delegated = *cpu;
+  delegated.replay_head = rb_replay_head;
+  flyx_test_delegate(&delegated);
+
+  EngineOptions eo;
+  eo.backend = "test-host-kv";
+  eo.max_ctx = 256;
+  eo.prefill_chunk = 32;
+  eo.speculative = false;
+  eo.plan_shadow = false;
+  Engine engine;
+  std::string err;
+  if (!engine.load(model, eo, &err)) {
+    flyx_test_delegate(nullptr);
+    check(false, "replay bind: load engine: " + err);
+    return;
+  }
+  check(engine.unified_loop_available(), "replay bind: the CPU engine runs the unified loop");
+  g_rb_engine = &engine;
+
+  auto prompt_of = [](int n, int salt) {
+    std::vector<int32_t> p(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) p[size_t(i)] = 3 + (i * 7 + salt) % 50;
+    return p;
+  };
+  const std::vector<int32_t> p = prompt_of(64, 11);
+  const int n = int(p.size());
+  auto run = [&](Session& s, GenerateRequest& rq, GenerateResult* res, std::vector<int32_t>* out,
+                 std::vector<int>* passes) {
+    if (passes) {
+      passes->clear();
+      rq.on_prefill = [passes](int done, int) { passes->push_back(done); };
+    }
+    std::string gen_err;
+    const int rc = generate(s, rq,
+                            [&](std::string_view, const int32_t* t, int nt) {
+                              if (out) out->insert(out->end(), t, t + nt);
+                              return true;
+                            },
+                            res, &gen_err);
+    check(rc == 0 || res->usage.finish_reason == FLYX_FINISH_CANCEL, "replay bind: generate: " + gen_err);
+    return rc;
+  };
+  auto make_req = [](const std::vector<int32_t>& prompt, int max_new) {
+    GenerateRequest rq;
+    rq.prompt = prompt;
+    rq.max_new_tokens = max_new;
+    rq.ignore_eos = true;
+    return rq;
+  };
+
+  std::vector<int32_t> want;
+  {
+    Session fresh(&engine);
+    check(fresh.init(&err), "replay bind: fresh session init: " + err);
+    GenerateRequest rq = make_req(p, 8);
+    GenerateResult res;
+    run(fresh, rq, &res, &want, nullptr);
+  }
+
+  Session owner(&engine);
+  check(owner.init(&err), "replay bind: owner session init: " + err);
+  {
+    GenerateRequest rq = make_req(p, 2);
+    GenerateResult res;
+    run(owner, rq, &res, nullptr, nullptr);
+  }
+  const int decode_phase = engine.plan_allocator().active_phase();
+
+  // Another session's request leaves its own plan bound: cancelled after its first pass, a prefill pass's.
+  {
+    Session other(&engine);
+    check(other.init(&err), "replay bind: other session init: " + err);
+    std::atomic<bool> cancel{false};
+    GenerateRequest rq = make_req(prompt_of(100, 12), 4);
+    rq.cancel = &cancel;
+    rq.on_prefill = [&](int done, int total) {
+      if (done > 0 && done < total) cancel.store(true);
+    };
+    GenerateResult res;
+    run(other, rq, &res, nullptr, nullptr);
+    check(res.usage.finish_reason == FLYX_FINISH_CANCEL, "replay bind: the other session's request was cancelled");
+  }
+  const int stale_phase = engine.plan_allocator().active_phase();
+  const uint64_t stale_epoch = engine.plan_allocator().epoch();
+  check(stale_phase != decode_phase,
+        "replay bind: the other session left a plan other than the owner's decode plan bound (phase " +
+            std::to_string(stale_phase) + ", decode " + std::to_string(decode_phase) +
+            "; equal makes the replay check below vacuous)");
+
+  g_rb_replays = 0;
+  g_rb_phase_at_replay = -2;
+  std::vector<int32_t> got;
+  std::vector<int> passes;
+  GenerateRequest rq = make_req(p, 8);
+  GenerateResult res;
+  run(owner, rq, &res, &got, &passes);
+  check(g_rb_replays == 1 && res.usage.reused_tokens == n && passes == std::vector<int>{n},
+        "replay bind: the owner's whole prompt again is a prompt-end replay (" + std::to_string(g_rb_replays) +
+            " replays, reused " + std::to_string(res.usage.reused_tokens) + "/" + std::to_string(n) + ", " +
+            res.reuse + ")");
+  check(g_rb_phase_at_replay == decode_phase && g_rb_epoch_at_replay != stale_epoch,
+        "replay bind: replay_head runs on the owner's own decode plan, published after the other session's (phase " +
+            std::to_string(g_rb_phase_at_replay) + ", want " + std::to_string(decode_phase) + ")");
+  check(got == want, "replay bind: the replayed reply matches a fresh session's");
+
+  g_rb_engine = nullptr;
+  g_rb_cpu = nullptr;
+  flyx_test_delegate(nullptr);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2605,5 +2950,7 @@ int main(int argc, char** argv) {
   test_shadow_pass_capture_end_to_end(argv[1], cpu);
   test_shadow_advance_no_wait_pending_passes(argv[1], cpu);
   test_default_off_prefill_and_loan_geometry(argv[1], cpu);
+  test_return_to_decode_last_pass_only(argv[1], cpu);
+  test_replay_binds_own_decode_plan(argv[1], cpu);
   return flyx::test::finish("generation_test");
 }

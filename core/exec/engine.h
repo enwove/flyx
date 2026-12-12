@@ -24,6 +24,7 @@
 #include "core/exec/plan_runtime.h"
 #include "core/exec/plan_shadow.h"
 #include "core/exec/probe_lite.h"
+#include "core/exec/seq_geometry.h"
 #include "core/exec/shape_executor.h"
 #include "core/exec/step4_plan_trace.h"
 #include "core/exec/telemetry.h"
@@ -272,6 +273,14 @@ bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string
 // list of drafters sets the first; the rest, in order, go to *later (load() tries them for a longer context or more
 // target layers on the GPU).  True when it set the drafter.
 bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
+// Whether the unified load's real backend open is offered the core's reads of the model file (LoadReads),
+// mirroring the legacy open's gate: an explicit on (load_reads > 0) always offers, off (< 0) never; auto (0)
+// offers only where the system reads a model file unbuffered to profit, no read-ahead is already warming the
+// file, cold experts take no CPU path (cpu_cold), and the bytes the open copies plus the pinned/pageable host
+// bytes it keeps exceed the memory available at the open. The sum saturates: no wrap makes a huge demand small.
+bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
+                                uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
+                                uint64_t available_bytes);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).
@@ -294,6 +303,71 @@ int auto_max_prefill_rows(const WidePrefill& wide);
 // free_bytes: 4096 from 16 GB, 2048 from 8 GB, else 1024 (engine.cpp says why), or wide.rows where that is more and
 // free_bytes is wide.free or more; at most auto_max_prefill_rows(wide), and max_rows where positive.
 int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide = {}, int max_rows = 0);
+
+namespace exec {
+
+// What each of a load's committed sessions costs, per tier, from two seq_size dry builds of the loaded layout (ABI
+// 113's flyx_seq_layout::paged_kv): `first` (B1) under FLYX_PAGED_KV_OWNER, the one sequence that can bind the model's
+// paged K/V slots (its K/V in the pool the manifest prices), `additional` (Bn) under FLYX_PAGED_KV_OFF, every other
+// one, all of its K/V in its own memory: Bn may far exceed B1.  Device bytes are those outside the paged pool
+// (plan::session_device_bill once the manifest prices the pool), the bill reserve_session leases.
+struct CommittedSessionBills {
+  bool known = false;        // the backend sized both (else nothing is pending: no bill is read as 0 bytes taken)
+  bool from_live = false;    // OWNER or OFF refused: both from the layout as given (FLYX_PAGED_KV_LIVE, as before)
+  uint64_t first_device = 0, additional_device = 0;
+  uint64_t first_pinned = 0, additional_pinned = 0;        // page-locked host bytes (flyx_seq_size::pinned)
+  uint64_t first_host = 0, additional_host = 0;            // all host bytes (flyx_seq_size::host)
+  uint64_t first_unmapped = 0, additional_unmapped = 0;    // host less host_mapped: the pageable ledger's part
+};
+CommittedSessionBills committed_session_bills(const flyx_seq_size& owner, const flyx_seq_size& off);
+
+// The committed sessions and what holds them now.  `leased` is the device ledger's session leases (one per Session
+// from reserve_session until its leases go back: made, or between its lease and the end of its build); `in_flight` is
+// Engine::session_allocations_ (a Session counts one from just after its lease, under session_mu_, until its build
+// made the sequence, or until the lease went back where none was made).  Leases come and go only under session_mu_
+// and the count only rises there, so under it every lease read is either made or counted in flight; without it an
+// admission or a refused build can fall between the two reads, any number of them.
+struct SessionCounts {
+  int committed = 1;             // N = max(1, the load's session limit)
+  int leased = 0;
+  int in_flight = 0;
+  bool admission_locked = true;  // read under session_mu_
+  int paged_owners = 0;          // made sequences holding the paged K/V slots (Engine::note_paged_owner)
+};
+// Sessions a live figure (the device's free memory, the process's pinned usage, the RAM available) already holds:
+// leased less in flight, read under session_mu_ (none where it was not: every committed session stays pending, more
+// kept than needed, never a session leased or in flight taken as made).  A live figure read after the counts holds
+// each of them.  The one moment it counts one made that is not: a Session frees its sequence before its leases go back.
+int sessions_in_live_free(const SessionCounts& c);
+
+// What the committed sessions still take on each tier: N = max(1, committed), `counted` of them already in the
+// figure the bytes are taken from (plan::pending_session_bytes per tier), all at Bn once an owner holds the slots.
+struct PendingSessions {
+  int sessions = 0;  // N - counted, at least 0
+  bool owner_taken = false;
+  uint64_t device = 0, pinned = 0, host = 0, unmapped = 0;
+};
+PendingSessions pending_sessions(const CommittedSessionBills& bills, int committed, int counted, bool owner_taken);
+
+// The device bytes kept free under the sessions: --vram-reserve, the live allocator floor and the device's floor as
+// one bound (their larger, never a sum), through plan::paged_prefill_device_reserve.
+uint64_t session_device_reserve(uint64_t total, bool gpu_paged, int64_t user_reserve, uint64_t live_floor,
+                                uint64_t device_floor, uint64_t granularity);
+
+// The end of a unified load: its committed sessions against one live report (`in`: total, free, reserve, leased; the
+// bills and sessions are filled here from `bills` and `counts`, the sessions already in `free` not taken again).
+struct CommittedRoom {
+  plan::SessionRoomInputs in;  // as passed to plan::session_room
+  plan::SessionRoom room;
+  PendingSessions pending;     // the live tiers' pending sessions (device, pinned)
+  uint64_t need = 0;           // pending.device: room.need where any session is pending, else 0
+  uint64_t shortfall = 0;      // need past room.room (0 where unknown)
+  bool fits() const { return shortfall == 0; }
+};
+CommittedRoom committed_session_room(plan::SessionRoomInputs in, const CommittedSessionBills& bills,
+                                     const SessionCounts& counts);
+
+}  // namespace exec
 
 class Engine {
  public:
@@ -507,8 +581,18 @@ class Engine {
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
   // ABI 100: reserve ObjectTable fixed VAs + probe VMM costs before load calibration rounds run (phase 3, zero
   // physical prewarm and no weight migration), then validate --resource-plan and publish initial decode residency.
-  bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0);
+  // `layout` (reserve): the layout the load opens its sessions with, for the K/V geometry the manifests are sized
+  // from (refresh_load_kv_geometry); null: the layout last asked, else budget_.layout.  The publish asks on
+  // budget_.layout.
+  bool reserve_load_resource_vas(std::string* err = nullptr, int ctx_override = 0,
+                                 const flyx_seq_layout* layout = nullptr);
   bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true);
+  // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
+  // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
+  // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and
+  // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
+  // published from a manifest without it.
+  bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
   // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
   // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
@@ -528,6 +612,10 @@ class Engine {
   // Unified execution loop entry points (core/exec/execution_loop.h):
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
+  // The load took the unified manifest route (unified_manifest_load_): its manifests are sized from the primary
+  // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
+  // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
+  bool unified_manifest_load() const { return unified_manifest_load_; }
   exec::LoopContext make_unified_loop_context();
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
@@ -696,6 +784,17 @@ class Engine {
   // their literal AUTO switch; false with *err where it does not or the backend refuses it.
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
+  // The Session side of the paged K/V slots' one owner: a sequence whose plan bound them (plan.size.paged) was made
+  // (live, called once seq_new_in succeeded) or freed (false, once seq_free returned), never before.  A count, not a
+  // flag: a new owner made before the old one's free is noted counts 2 for that moment; a free with none counted is
+  // ignored.  Budgets then price every pending session at Bn (exec::CommittedSessionBills).
+  void note_paged_owner(bool live);
+  int paged_owners() const { return paged_owners_.load(std::memory_order_acquire); }
+  // The committed sessions and what holds them now (session_mu_ tried, never waited on: exec::SessionCounts).
+  exec::SessionCounts session_counts() const;
+  // B1 and Bn at the sessions' current sizing (full_session_'s layout and sizing epoch): probed by two seq_size dry
+  // builds once per load, manifest publish or width change, cached between (known false: nothing to probe).
+  exec::CommittedSessionBills committed_session_bills() const;
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
   uint64_t host_in_use() const { return host_ledger_.used(); }
@@ -1297,7 +1396,8 @@ class Engine {
   bool load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                              const std::vector<std::string>& later_drafters,
                              const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                             int dw_abi, int session_limit, bool requested_trees, std::string* err);
+                             int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
+                             std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
@@ -1443,6 +1543,7 @@ class Engine {
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;
     backend_weight_bytes_by_key_.clear();
+    load_kv_geometry_.clear();  // the closed or replaced model's: a reopen asks its own
   }
   // ONE owned, generation-checked snapshot for shadow (P6). Bumped on retry/
   // reopen, live apply, borrow/return, and request-boundary
@@ -1479,6 +1580,22 @@ class Engine {
   // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
+  // The committed sessions' budget (exec::CommittedSessionBills): N from the load's session limit, the owners the
+  // Session side notes, and B1/Bn cached per sizing.  session_bills_mu_ is a leaf: taken after session_mu_ (tried) and
+  // never held while another engine lock is taken.
+  std::atomic<int> committed_sessions_{1};
+  std::atomic<int> paged_owners_{0};
+  struct SessionBillCache {
+    bool valid = false;
+    uint64_t epoch = 0;  // session_bill_epoch_ the bills were probed at
+    exec::CommittedSessionBills bills;
+  };
+  mutable std::mutex session_bills_mu_;
+  mutable SessionBillCache session_bills_;
+  // The two dry builds (OWNER, OFF) of `layout`; false with *err where seq_size refused even the layout as given.
+  bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err) const;
+  void store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const;
+  void invalidate_session_bills() const;
   std::atomic<uint64_t> host_mapped_{0};
   uint64_t host_weight_bytes_ = 0;  // host_weight_bytes()
   LoadReads::Record load_reads_;    // load_reads()
@@ -1684,6 +1801,14 @@ class Engine {
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
   bool unified_manifest_ready_ = false;
+  // The load takes the unified manifest route (load_impl's use_unified_manifest_load): its manifests are sized from
+  // the primary session's K/V geometry, and a tree's prefill and decode manifests are required.  Every other load
+  // (legacy flags, a backend without the exact load, FLYX_USE_NEW_PLANNER) keeps the static sizing and publishes
+  // nothing where the model states nothing, as before.
+  bool unified_manifest_load_ = false;
+  // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
+  // that names no geometry.  Dropped whenever the backend model is closed (invalidate_new_planner_wall_quotes).
+  LoadKvGeometry load_kv_geometry_;
 };
 
 // Registers a backend linked directly into the executable (used by standalone single-file builds).

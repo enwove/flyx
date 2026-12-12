@@ -174,6 +174,7 @@ inline uint64_t gemm_scratch_bytes(int rows, int k_max, bool q8_parts = true, bo
 
 constexpr int kPrefillAttentionSplits = 8;   // backends/cuda/backend.h:1374
 constexpr int kRoundAttentionSplits = 64;    // backends/cuda/kernels/kernels.cuh:1138
+constexpr int kQsaDecodeSplits = 32;         // backends/cuda/kernels/kernels.cuh (kQsaDecodeSplits)
 constexpr int kFlashStateExtraFloats = 8;    // backends/cuda/kernels/kernels.cuh:1557 (M, L, pad)
 constexpr int kRelAttnFlashMaxDRel = 64;     // backends/cuda/runtime/state.cpp:759
 
@@ -259,6 +260,11 @@ struct GenericWorkspaceDims {
   bool has_mtp = false;
   bool has_feats = false;
   bool has_global_attn = false;
+  // Indexed (QSA) attention: n_heads/head_dim of the largest attention block with an indexer state.  The backend
+  // reserves kQsaDecodeSplits partials for such a block in a prefill pass (prefill_part_floats), past the flash
+  // base; 0: no indexed attention.
+  int qsa_n_heads = 0;
+  int qsa_head_dim = 0;
 };
 
 inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d, bool prefill) {
@@ -290,6 +296,12 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
 
   uint64_t part = attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.n_heads, d.head_dim,
                                            prefill ? kPrefillAttentionSplits : kRoundAttentionSplits);
+  if (d.qsa_n_heads > 0 && d.qsa_head_dim > 0) {
+    // An indexed (QSA) block's partials (kQsaDecodeSplits over min(rows, 16) rows), as prefill_part_floats
+    // reserves them; in a round the wider round splits above already cover them.
+    part = std::max(part, attention_partial_floats(std::min(rows, FLYX_MAX_ROWS), d.qsa_n_heads, d.qsa_head_dim,
+                                                   kQsaDecodeSplits));
+  }
   if (prefill && rows > FLYX_MAX_ROWS && d.has_global_attn && d.n_heads > 0 && d.head_dim > 0) {
     // Upper bound for split-KV flash prefill partials (up to 7 splits on narrow bands <= 736 rows, 2 splits wide).
     const uint64_t split_rows_eff = std::max(7ull * std::min<uint64_t>(r, 736ull), 2ull * r);
