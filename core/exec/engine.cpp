@@ -15462,12 +15462,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       return false;
     }
   } else if (publish_initial_decode && load_r_home.ok) {
-    // Load directly into the default 16K prefill layout (phase=0) instead of populating decode (phase=1) first:
-    // 1. Seed decode R_home via phase=4 (seed_only=true: 0 GPU mapping, 0 weight copies) so the shared pool knows
-    //    decode's resident hold set and peak VRAM before prefill runs.
-    // 2. Solve and publish the default 16K prefill layout (min(16384, max_ctx), or --prefill-chunk if explicit) so
-    //    stream_arena, host_scratch_arena_, and stage_buf_ are warm at load and request 0 pays zero decode->prefill
-    //    teardown. Fall back to publishing decode (phase=1) only if prefill layout cannot be built.
+    // Seed the return layout without copying weights. Until a request supplies actual rows, prefer
+    // a prefill layout inside that pool and the same pass limits as the reservation. The first request
+    // plans again for its own shape. A rejected quote leaves the decode layout available as a fallback.
     default_resource_layers_.clear();
     default_resource_layers_.reserve(load_r_home.layers.size());
     for (const auto& lr : load_r_home.layers) {
@@ -15514,9 +15511,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       // Solve the default 16K prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
       // (which decrease cudaMemGetInfo free ahead of Windows WDDM DXGI commit and would skew wddm_budget_reserve).
       constexpr int kDefaultLoadPrefillRows = 16384;
-      const int target_rows = opt_.prefill_chunk > 0
-                                  ? std::min(opt_.prefill_chunk, std::max(1, opt_.max_ctx))
-                                  : std::min(kDefaultLoadPrefillRows, std::max(1, opt_.max_ctx));
+      const int requested_rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : kDefaultLoadPrefillRows;
+      const int target_rows = std::min(requested_rows, max_prefill);
       const plan::WorkBatch pf_work =
           make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
       const exec::LoopContext lctx = make_unified_loop_context();
