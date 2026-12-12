@@ -2075,7 +2075,8 @@ uint64_t floor_from_desc(const flyx_state& st) {
 
 std::map<uint64_t, std::string> fixed_keys(const ResourceManifest& man) {
   std::map<uint64_t, std::string> out;
-  for (const ResourceObject& o : man.fixed_objects) out[o.key] = o.name + "/" + std::to_string(o.bytes);
+  for (const ResourceObject& o : man.fixed_objects)
+    if (o.scope == interfaces::ObjectScope::session) out[o.key] = o.name + "/" + std::to_string(o.bytes);
   return out;
 }
 
@@ -2108,7 +2109,21 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
       each = each && n == 1;
     }
   }
-  check(each && man.fixed_objects.size() == want && want == t.unpaged_states.size() && want > 0,
+  const size_t stores = t.ple_table >= 0 ? 1 : 0;
+  auto table_key = [&](const ResourceManifest& manifest) {
+    uint64_t key = 0;
+    for (const ResourceObject& o : manifest.fixed_objects) {
+      if (o.fixed_role != interfaces::FixedWeightRole::ple_table) continue;
+      check(!key && o.key && o.owner.kind == OwnerKind::model && o.session_id == 0 &&
+                o.scope == interfaces::ObjectScope::shared && o.bytes == t.ple_table_bytes && o.bytes > 0,
+            at + ": one shared table at its full source size");
+      key = o.key;
+    }
+    return key;
+  };
+  const uint64_t table = table_key(man);
+  check(bool(table) == bool(stores), at + ": a shared PLE table exactly when described");
+  check(each && man.fixed_objects.size() == want + stores && want == t.unpaged_states.size() && want > 0,
         at + ": each GDN, indexer and PLE state once, its layer's visit and its floor (" + std::to_string(want) + ")");
   check(man.fixed_floor_bytes() == floor && floor > 0, at + ": the floor is the description's (" +
                                                            std::to_string(floor) + " B)");
@@ -2145,7 +2160,7 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
                                 std::pair{"an OFF session's prefill", bound(continuation(37, 16, 11), Geometry(off))},
                                 std::pair{"an OFF session's round", bound(round_at(48, kTinyCtx), Geometry(off))}}) {
     const Qwen4Manifest o = generate_qwen4_manifest(tree, t, r, ManifestGenOptions{});
-    check(!o.refused() && fixed_keys(o.gen.manifest) == keys,
+    check(!o.refused() && fixed_keys(o.gen.manifest) == keys && table_key(o.gen.manifest) == table,
           at + ": " + what + " names the same fixed objects (keys, names, floors): " + o.reason());
   }
 
@@ -2163,7 +2178,10 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
     for (const auto& [k, v] : fixed_keys(a.gen.manifest)) disjoint = disjoint && !fixed_keys(b.gen.manifest).count(k);
     for (const auto& [k, v] : fixed_keys(a.gen.manifest)) disjoint = disjoint && !keys.count(k);
     bool sessions = true;
-    for (const ResourceObject& o : a.gen.manifest.fixed_objects) sessions = sessions && o.session_id == 1;
+    for (const ResourceObject& o : a.gen.manifest.fixed_objects)
+      if (o.scope == interfaces::ObjectScope::session) sessions = sessions && o.session_id == 1;
+    check(table_key(a.gen.manifest) == table && table_key(b.gen.manifest) == table &&
+              table_key(ar.gen.manifest) == table, at + ": the table stays shared across sessions and phases");
     check(disjoint && sessions && fixed_keys(ar.gen.manifest) == fixed_keys(a.gen.manifest),
           at + ": keys scoped to the session (1 and 2 disjoint, 0 apart; session 1's the same at a round)");
   }
@@ -2190,7 +2208,7 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
       same_keys = same_keys && planes.count(o.key) && o.state == H.kv_state && o.bytes == 0 &&
                   o.owner.index == H.layer;
     }
-    check(hosted == 2 && same_keys && planes.size() == 2 && h.gen.manifest.fixed_objects.size() == want + 2,
+    check(hosted == 2 && same_keys && planes.size() == 2 && h.gen.manifest.fixed_objects.size() == want + stores + 2,
           hat + ": its K and V fixed (floor 0: the backend's store), the keys of its paged planes");
     const Qwen4Ledger led = reconcile_qwen4_manifest(h, t, r, ple_disk());
     check(led.ok && h.gen.manifest.fixed_floor_bytes() == floor, hat + ": the ledger reconciles it: " + led.reason);
@@ -2233,9 +2251,15 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
     b->gen.manifest.objects.push_back(o);
   }, "is fixed but listed among the planned");
   tampered("one missing", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects.pop_back(); }, "fixed objects");
-  tampered("one of another session", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects[0].session_id = 7; },
+  if (stores) {
+    tampered("the wrong PLE table size", [](Qwen4Manifest* b) {
+      for (auto& o : b->gen.manifest.fixed_objects)
+        if (o.fixed_role == interfaces::FixedWeightRole::ple_table) ++o.bytes;
+    }, "PLE table count or bytes");
+  }
+  tampered("one of another session", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects.back().session_id = 7; },
            "fixed objects");
-  tampered("one of another floor", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects[0].bytes += 4; },
+  tampered("one of another floor", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects.back().bytes += 4; },
            "fixed objects");
   {
     ResourceManifest twice = man;
@@ -2263,7 +2287,7 @@ void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const s
 
   // open()'s Decoder (the production route) carries the same fixed objects.
   const GeneratedManifest got = model.generate_tree_manifest(pre);
-  check(got.manifest.refusal.empty() && fixed_keys(got.manifest) == keys,
+  check(got.manifest.refusal.empty() && fixed_keys(got.manifest) == keys && table_key(got.manifest) == table,
         at + ": open()'s Decoder names the same fixed objects: " + got.manifest.refusal);
 }
 

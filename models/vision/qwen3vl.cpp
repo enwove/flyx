@@ -121,7 +121,7 @@ Qwen3VlBuilt build_qwen3vl_vision(const ModelFile& file, Tables& T, const Qwen3V
     st.pos_grid_h = pos_side;
     st.pos_grid_w = pos_side;
     st.merge_size = M;
-    st.cls_token = -1;
+    st.cls_token = st.cls_position = -1;
     st.pre_norm = {FLYX_NORM_LAYER, -1, -1, 0, 0.0, v.eps};
     vnodes.push_back({FLYX_NODE_RUN, T.block(b), 0, 0});
   }

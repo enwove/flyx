@@ -25,12 +25,17 @@ std::atomic<int> fail_after{-1};  // the reads to let through before one fails (
 bool observed_reset = false;
 std::atomic<bool> read_failed{false};
 
-int open_table(const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmodel** model) {
+int open_placement = -1;
+
+template <class Open>
+int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, Open open) {
+  open_placement = opts ? opts->ple_placement : -1;
   auto desc = *d;
   std::vector<flyx_weight> weights(d->weights, d->weights + d->n_weights);
   for (int i = 0; i < d->n_blocks; ++i) {
     if (d->blocks[i].kind != FLYX_BLOCK_PLE) continue;
     auto& weight = weights[d->blocks[i].ple.table];
+    if (weight.t == &table) continue;  // shared table, wrap its file reader only once
     table = *weight.t;
     read_row = table.read_at;
     table.read_at = [](const void* file, uint64_t at, void* dst, size_t bytes) {
@@ -44,7 +49,26 @@ int open_table(const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmo
     weight.t = &table;
   }
   desc.weights = weights.data();
-  return backend->open(&desc, opts, model);
+  return open(&desc);
+}
+
+// The unified loader calls an exact open, with or without a pinned-room bound. Intercept
+// the actual call and leave every layout field and the bound untouched.
+void intercept_opens(flyx_backend_api& api) {
+  api.open = [](const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmodel** out) {
+    return with_table_reader(d, opts, [&](const auto* desc) { return backend->open(desc, opts, out); });
+  };
+  if (api.open_layout)
+    api.open_layout = [](const flyx_model_desc* d, const flyx_open_layout_options* opts, flyx_bmodel** out) {
+      return with_table_reader(d, &opts->open, [&](const auto* desc) { return backend->open_layout(desc, opts, out); });
+    };
+  if (api.open_layout_with_pinned_room)
+    api.open_layout_with_pinned_room = [](const flyx_model_desc* d, const flyx_open_layout_options* opts,
+                                          uint64_t room, flyx_bmodel** out) {
+      return with_table_reader(d, &opts->open, [&](const auto* desc) {
+        return backend->open_layout_with_pinned_room(desc, opts, room, out);
+      });
+    };
 }
 
 int rewind_checked(flyx_seq* seq, int32_t pos, int32_t anchor) {
@@ -236,7 +260,7 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
   flyx_device_info device{};
   if (!open_backend(options, &lib, &backend, &device, err)) return false;
   auto delegated = *backend;
-  delegated.open = open_table;
+  intercept_opens(delegated);
   delegated.rewind = rewind_checked;
   flyx_test_delegate(&delegated);
   options.backend = "test-host-kv";
@@ -284,11 +308,6 @@ bool session_recovery(const char* file, const char* backend_name, std::string* e
 // The engine resolves AUTO itself (the backend's estimate, or the host's room where the backend has none) and opens
 // with AUTO where that put the table in host memory: the backend then pins it where page-locked memory has room and
 // otherwise reads it from its file, where a table the options keep in host memory is copied whole (CUDA's bind.cpp).
-int open_placement = -1;
-int open_recording(const flyx_model_desc* d, const flyx_open_options* opts, flyx_bmodel** model) {
-  open_placement = opts ? opts->ple_placement : -1;
-  return open_table(d, opts, model);
-}
 // A device short of room for the table: AUTO's estimate puts it in host memory.
 int estimate_on_host(const flyx_model_desc* d, const flyx_open_options* opts, uint64_t free, uint64_t total,
                      flyx_load_estimate* out) {
@@ -303,7 +322,7 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
   flyx_device_info device{};
   if (!open_backend(options, &lib, &backend, &device, err)) return false;
   auto delegated = *backend;
-  delegated.open = open_recording;
+  intercept_opens(delegated);
   if (delegated.estimate_load) delegated.estimate_load = estimate_on_host;
   flyx_test_delegate(&delegated);
   options.backend = "test-host-kv";
@@ -315,9 +334,11 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
     open_placement = -1;
     Engine engine;
     if (!engine.load(file, options, err)) return false;
-    check(open_placement == placement, placement == FLYX_PLE_AUTO
-                                           ? "a table AUTO puts in host memory opens as AUTO, its file the fallback"
-                                           : "a table the options keep in host memory opens as HOST");
+    const bool unified_disk = engine.unified_manifest_load() && std::string(backend_name) == "cuda";
+    const int expected = placement == FLYX_PLE_AUTO && unified_disk ? FLYX_PLE_DISK : placement;
+    check(open_placement == expected,
+          "the file-backed table follows the load's default or explicit home (expected " +
+              std::to_string(expected) + ", saw " + std::to_string(open_placement) + ")");
     Session session(&engine);
     if (!session.init(err)) return false;
     GenerateRequest request;

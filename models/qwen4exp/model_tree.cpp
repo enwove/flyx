@@ -786,8 +786,13 @@ uint64_t fixed_state_floor_bytes(const flyx_state& st) {
 Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& trunk, const ManifestRequest& req,
                                       const ManifestGenOptions& opts, const interfaces::TreePlacementSpec* placement) {
   Qwen4Manifest out;
+  auto add_stores = [&] {
+    if (trunk.ple_table >= 0 && out.gen.manifest.refusal.empty())
+      out.gen.manifest.add_fixed_weight(interfaces::FixedWeightRole::ple_table, trunk.ple_table_bytes, "PLE table");
+  };
   if (opts.target_weights_only) {
     out.gen = common::generate_tree_manifest(tree, req, opts);
+    add_stores();
     return out;
   }
   out.geometry = req.kv_geometry;
@@ -932,6 +937,7 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   stamp_native_indexers(trunk, out.kv_home, req.kv_fp8, &out.gen.manifest);
 
   // The session's own state as fixed objects: identity and floor, never planned (ResourceManifest::fixed_objects).
+  add_stores();
   interfaces::ResourceManifest& fm = out.gen.manifest;
   auto fixed = [&](const TrunkLayer& L, ObjectKind kind, int part, int state, const std::string& what) {
     interfaces::ResourceObject o;
@@ -1106,15 +1112,26 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
 
   // The PLE table: the only trunk weight no manifest object holds.
   out.fixed_device_bytes = 0;
+  size_t tables = 0, vision = 0;
+  uint64_t table_bytes = 0;
+  for (const auto& o : man.fixed_objects) {
+    if (o.fixed_role == interfaces::FixedWeightRole::ple_table) {
+      ++tables;
+      table_bytes = o.bytes;
+    }
+    if (o.fixed_role == interfaces::FixedWeightRole::vision_encoder) ++vision;
+  }
+  if (tables != size_t(t.ple_table >= 0) || table_bytes != t.ple_table_bytes)
+    refuse("fixed objects: PLE table count or bytes differ from the description");
   if (t.ple_table >= 0) {
     if (!f.ple_placement || *f.ple_placement == FLYX_PLE_AUTO) {
       need("ple_placement: the PLE table's resolved placement (gpu, host, disk or hybrid)");
     } else {
       const int p = *f.ple_placement;
-      if (p == FLYX_PLE_GPU) out.fixed_device_bytes += t.ple_table_bytes;
-      out.ple_table_host_bytes = interfaces::ple_host_bytes(p, t.ple_table_bytes, f.ple_hot_bytes);
-      add("PLE table", p == FLYX_PLE_GPU ? t.ple_table_bytes : out.ple_table_host_bytes, true,
-          p == FLYX_PLE_GPU    ? "the device, outside the manifest (the load's table): the plan adds it as fixed bytes"
+      if (p == FLYX_PLE_GPU) out.fixed_device_bytes += table_bytes;
+      out.ple_table_host_bytes = interfaces::ple_host_bytes(p, table_bytes, f.ple_hot_bytes);
+      add("PLE table", p == FLYX_PLE_GPU ? table_bytes : out.ple_table_host_bytes, true,
+          p == FLYX_PLE_GPU    ? "the device, in the load's fixed store: the plan adds it as fixed bytes"
           : p == FLYX_PLE_HOST ? "host memory (the whole table)"
           : p == FLYX_PLE_HYBRID
               ? "host memory (the hot row cache); the rest read from the file"
@@ -1151,12 +1168,13 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
           "flyx_seq_size.unpaged_device (the session arena): the fixed object '" + (fo ? fo->name : std::string("?")) +
               "' (never planned or priced again)");
     }
-  // Nothing else is fixed: the states above and the hosted caches' K and V (two a cache).
+  // Shared stores and session state have distinct payers.
   size_t hosted = 0;
   for (const TrunkLayer& L : t.layers) hosted += L.attention && home(L) == Qwen4KvHome::hosted_qsa;
-  if (man.fixed_objects.size() != fixed_states + 2 * hosted)
-    refuse(std::to_string(man.fixed_objects.size()) + " fixed objects, " + std::to_string(fixed_states + 2 * hosted) +
-           " expected (each unpaged state once, a hosted cache's K and V)");
+  const size_t expected = fixed_states + 2 * hosted + tables + vision;
+  if (man.fixed_objects.size() != expected)
+    refuse(std::to_string(man.fixed_objects.size()) + " fixed objects, " + std::to_string(expected) +
+           " expected (unpaged states, hosted K/V planes and model stores)");
   if (t.hc)
     add("HC carry (hc_wide, hc_norm, hc_inject)", q.hc_pass_carry_bytes, true,
         "flyx_seq_size.unpaged_device (the session arena; estimate)");

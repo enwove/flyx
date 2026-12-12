@@ -5,8 +5,12 @@
 //   - on the route (no drafter, no vision encoder, no adapter, no taps): one tree, the same on every call, whose
 //     manifests are the model-private generator's (models/qwen4exp/model_tree.h) on the request's own K/V geometry,
 //     objects and steps alike; an MTP layer the file holds and no drafter was made of keeps the route;
-//   - MTP and DFlash2 share the target tree. Off the route: a DSpark companion or
-//     a vision encoder: no tree, and a manifest neither stated nor refused;
+//   - MTP and DFlash2 share the target tree. Off the route: a DSpark companion: no tree, and a manifest neither
+//     stated nor refused;
+//   - a vision encoder (mmproj) keeps the route: the description only gains the encoder's own weights and blocks, the
+//     tree, objects and steps stay those of --no-vision, and every stated manifest (prefill, round, speculation, q8
+//     draft workspace, the load's target weights) holds the encoder as one fixed weight object (role
+//     vision_encoder) its load path pays; a refused one holds none;
 //   - refusals on the route, each with its reason and nothing stated: no geometry (what a request of the cpu_ref or
 //     legacy load path carries), a geometry of another cache count, a tiered or unknown home, too few positions,
 //     speculation, indexed attention, layer by layer, Mode B, a wider round;
@@ -27,6 +31,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -173,6 +178,12 @@ uint64_t sum_kind(const ResourceManifest& m, ObjectKind k) {
   for (const auto& o : m.objects)
     if (o.kind == k) s += o.bytes;
   return s;
+}
+
+// Fixed objects of this role (a weight the load pays, such as the vision encoder's), matched by role alone.
+int count_role(const ResourceManifest& m, interfaces::FixedWeightRole role) {
+  return int(std::count_if(m.fixed_objects.begin(), m.fixed_objects.end(),
+                           [&](const auto& o) { return o.fixed_role == role; }));
 }
 
 bool is_weight(ObjectKind k) {
@@ -834,28 +845,272 @@ void run_off_route(const std::string& dir) {
       }
     }
   }
-  // A vision encoder (mmproj): off the route; the same files with --no-vision: on it.
-  for (bool vision : {true, false}) {
+  // The same files with --no-vision (mmproj given, not read): on the route, no vision object.  With the encoder:
+  // run_vision.
+  {
     ModelFile file;
     error.clear();
     const bool files = file.open(dir + "/qwen4exp_parent.gguf", &error) &&
                        file.add(dir + "/qwen4exp_mmproj.gguf", &error, {}, ModelFile::CompanionRole::Projector);
     check(files, "parent + mmproj: opens: " + error);
-    if (!files) continue;
-    interfaces::ModelOptions mo;
-    mo.speculative = false;
-    mo.vision = vision;
-    bool ok = false;
-    Opened o = open_route(vision ? "parent +vision" : "parent --no-vision", file, mo, &ok);
-    if (!ok) continue;
-    const Session s = session(256, true, 1, target_caches(o.model->desc()), Homes::paged);
-    const ResourceManifest m = o.model->resource_manifest(round_at(s, 9));
-    if (vision) {
-      check(o.model->vision() != nullptr && o.model->model_tree() == nullptr && m.objects.empty() && m.refusal.empty(),
-            "parent +vision: a vision encoder keeps its own path: no tree, no manifest, no refusal");
+    if (files) {
+      interfaces::ModelOptions mo;
+      mo.speculative = false;
+      mo.vision = false;
+      bool ok = false;
+      Opened o = open_route("parent --no-vision", file, mo, &ok);
+      if (ok) {
+        const Session s = session(256, true, 1, target_caches(o.model->desc()), Homes::paged);
+        const ResourceManifest m = o.model->resource_manifest(round_at(s, 9));
+        check(o.model->vision() == nullptr && o.model->model_tree() != nullptr && m.refusal.empty() &&
+                  !m.objects.empty() && count_role(m, interfaces::FixedWeightRole::vision_encoder) == 0,
+              "parent --no-vision (mmproj given, not read): on the route, stated, no vision encoder object");
+      }
+    }
+  }
+}
+
+// The vision encoder's weights read from the description alone: every weight the blocks of its program name (ABI
+// 44's four vision kinds), ascending and once each.  *ok false for a node or block of another kind.
+std::vector<int> vision_weights_of(const interfaces::Model& model, bool* ok) {
+  const flyx_model_desc& d = model.desc();
+  std::vector<int> out;
+  *ok = true;
+  auto add = [&](std::initializer_list<int> ws) {
+    for (int w : ws)
+      if (w >= 0) out.push_back(w);
+  };
+  for (const flyx_node& n : model.vision_program()) {
+    if (n.kind != FLYX_NODE_RUN || n.block < 0 || n.block >= d.n_blocks) {
+      *ok = false;
+      continue;
+    }
+    const flyx_block& b = d.blocks[n.block];
+    if (b.kind == FLYX_BLOCK_VISION_STEM) {
+      const auto& s = b.vision_stem;
+      add({s.patch_w, s.patch_w2, s.patch_b, s.pos_w, s.cls_token, s.cls_position, s.pre_norm.w, s.pre_norm.b});
+    } else if (b.kind == FLYX_BLOCK_VIT_ATTN) {
+      const auto& a = b.vit_attn;
+      add({a.qkv, a.qkv_b, a.q, a.k, a.v, a.q_b, a.k_b, a.v_b, a.o, a.o_b, a.layer_scale, a.norm.w, a.norm.b,
+           a.q_norm.w, a.q_norm.b, a.k_norm.w, a.k_norm.b});
+    } else if (b.kind == FLYX_BLOCK_VIT_MLP) {
+      const auto& f = b.vit_mlp;
+      add({f.fc1, f.fc1_b, f.gate, f.gate_b, f.fc2, f.fc2_b, f.layer_scale, f.norm.w, f.norm.b});
+    } else if (b.kind == FLYX_BLOCK_VISION_MERGE) {
+      const auto& m = b.vision_merge;
+      add({m.fc1, m.fc1_b, m.fc2, m.fc2_b, m.norm.w, m.norm.b});
     } else {
-      check(o.model->vision() == nullptr && o.model->model_tree() != nullptr && m.refusal.empty() && !m.objects.empty(),
-            "parent --no-vision (mmproj given, not read): on the route, stated");
+      *ok = false;
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
+// A weight's logical bytes: its data and any scales, as the file holds them.
+uint64_t logical_bytes(const flyx_model_desc& d, int w) {
+  uint64_t b = 0;
+  for (const flyx_tensor_view* v : {d.weights[w].t, d.weights[w].scale, d.weights[w].scale2})
+    if (v) b += v->nbytes;
+  return b;
+}
+
+// The same open with and without the vision encoder (qwen4exp_parent + its mmproj), with no drafter and with each
+// drafter that keeps the route (DFlash2's paged parts, a shared MTP companion): the encoder only appends its own
+// weights and blocks to the description, the trunk, tree, objects and steps of every manifest stay the same, and each
+// stated manifest holds the encoder as exactly one more fixed object (role vision_encoder, shared, the model's dense
+// weights of the encoder's logical bytes), which nothing plans: the vision load path (disk by default) pays it, once.
+// Refused and empty manifests hold none.  A drafter off the route (DSpark's taps) stays off it with the encoder too.
+void run_vision(const std::string& dir) {
+  std::string error;
+  struct DrafterCase {
+    std::string tag, drafter, companion;  // companion "": none
+    bool route = true;
+  };
+  for (const DrafterCase& dc : {DrafterCase{"", "", ""},
+                                DrafterCase{" +dflash2", "dflash2", "/qwen4exp_dflash2.gguf"},
+                                DrafterCase{" +mtp", "mtp", "/qwen4exp_mtp_shared.gguf"},
+                                DrafterCase{" +dspark", "dspark", "/qwen4exp_dspark.gguf", false}}) {
+    const bool spec = !dc.drafter.empty();
+    Opened with, without;
+    ModelFile file_with, file_without;  // each open's file outlives its model (the description maps its tensors)
+    bool opened = true;
+    for (bool vision : {true, false}) {
+      ModelFile& file = vision ? file_with : file_without;
+      error.clear();
+      const bool files = file.open(dir + "/qwen4exp_parent.gguf", &error) &&
+                         (dc.companion.empty() || file.add(dir + dc.companion, &error)) &&
+                         file.add(dir + "/qwen4exp_mmproj.gguf", &error, {}, ModelFile::CompanionRole::Projector);
+      check(files, "parent" + dc.tag + " + mmproj: opens: " + error);
+      if (!files) {
+        opened = false;
+        break;
+      }
+      interfaces::ModelOptions mo;
+      mo.speculative = spec;
+      if (spec) mo.drafter = dc.drafter;
+      mo.vision = vision;
+      bool ok = false;
+      const std::string name = std::string("parent ") + (vision ? "+vision" : "--no-vision") + dc.tag;
+      Opened o = open_route(name, file, mo, &ok);
+      opened = opened && ok;
+      (vision ? with : without) = std::move(o);
+    }
+    if (!opened) continue;
+    const std::string at = "parent +vision" + dc.tag;
+    const interfaces::Model &v = *with.model, &p = *without.model;
+    check(v.vision() != nullptr && p.vision() == nullptr && v.drafters() == p.drafters() &&
+              (v.drafters() > 0) == spec,
+          at + ": the encoder opened, the drafters the same");
+    if (!dc.route) {
+      const Session s = session(256, true, 1, target_caches(v.desc()), Homes::paged);
+      const ResourceManifest m = v.resource_manifest(prefill(s, 64, 32, 0));
+      check(v.model_tree() == nullptr && p.model_tree() == nullptr && m.objects.empty() && m.refusal.empty() &&
+                m.fixed_objects.empty(),
+            at + ": a drafter off the route keeps it off with the encoder: no tree, no manifest, no refusal");
+      continue;
+    }
+    const flyx_model_desc &dv = v.desc(), &dp = p.desc();
+
+    // The description: the --no-vision one's weights, blocks and states first, then the encoder's alone.
+    bool prefix = dv.n_weights > dp.n_weights && dv.n_blocks > dp.n_blocks && dv.n_states == dp.n_states;
+    for (int w = 0; prefix && w < dp.n_weights; ++w)
+      prefix = dv.weights[w].t && dp.weights[w].t && dv.weights[w].t->name && dp.weights[w].t->name &&
+               std::strcmp(dv.weights[w].t->name, dp.weights[w].t->name) == 0 &&
+               logical_bytes(dv, w) == logical_bytes(dp, w);
+    for (int b = 0; prefix && b < dp.n_blocks; ++b) prefix = dv.blocks[b].kind == dp.blocks[b].kind;
+    check(prefix, at + ": the description is the --no-vision one's, the encoder's weights and blocks after it");
+    bool kinds = false;
+    const std::vector<int> own = vision_weights_of(v, &kinds);
+    bool fresh = kinds && !own.empty() && own.size() == size_t(dv.n_weights - dp.n_weights);
+    uint64_t own_bytes = 0;
+    for (int w : own) {
+      fresh = fresh && w >= dp.n_weights;  // none the target's or a drafter's
+      own_bytes += logical_bytes(dv, w);
+    }
+    check(fresh && own_bytes > 0, at + ": the encoder names exactly the weights it added, none of the target's or a "
+                                       "drafter's");
+
+    // The trunk and tree: the same; the encoder's weights only among those the trunk leaves unclaimed.
+    for (Opened* o : {&with, &without}) {
+      const std::vector<flyx_node> program = o->model->prefill_program(), round = o->model->round_program(0, 0, false);
+      std::vector<flyx_node> target_round = round;
+      std::erase_if(target_round, [](const flyx_node& n) { return n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_CONTEXT; });
+      check(models::qwen4exp::read_qwen4_trunk(o->model->desc(), program, &o->trunk, &error), at + ": trunk: " + error);
+      if (o->model->drafters() > 0) {
+        o->trunk.has_drafter = true;
+        models::drafters::widen_workspace(o->model->desc(), &o->trunk.draft_workspace);
+      }
+      check(models::qwen4exp::read_qwen4_round(o->model->desc(), target_round, &o->trunk, &error),
+            at + ": round: " + error);
+      o->ref_tree = models::qwen4exp::build_qwen4_model_tree(o->trunk, &o->model->desc());
+      o->caches = target_caches(o->model->desc());
+    }
+    std::vector<int> unclaimed = without.trunk.unclaimed_weights;
+    unclaimed.insert(unclaimed.end(), own.begin(), own.end());
+    std::sort(unclaimed.begin(), unclaimed.end());
+    check(with.trunk.unclaimed_weights == unclaimed,
+          at + ": the trunk leaves unclaimed the --no-vision trunk's weights and the encoder's, nothing else");
+    const ModuleNode *tv = v.model_tree(), *tp = p.model_tree();
+    check(tv && tp, at + ": on the tree route with and without the encoder");
+    if (!tv || !tp) continue;
+    const std::string td = differ_tree(*tv, *tp);
+    check(td.empty(), at + ": the encoder leaves the tree's shape alone: " + td);
+    const auto bytes_of = [](const flyx_model_desc& d) {
+      return [&d](int w) { return models::common::packed_weight_bytes(d, w); };
+    };
+    const auto pv = models::drafters::drafter_weight_parts(dv, bytes_of(dv)),
+               pp = models::drafters::drafter_weight_parts(dp, bytes_of(dp));
+    bool parts = pv.size() == pp.size();
+    for (size_t k = 0; parts && k < pv.size(); ++k) parts = pv[k].bytes == pp[k].bytes && pv[k].name == pp[k].name;
+    check(parts, at + ": the drafters' weight parts are the same (no encoder weight among them)");
+
+    // Every manifest: the same objects and steps, the encoder one more fixed object.
+    const Session s = session(256, true, 1, with.caches, Homes::paged);
+    struct Case {
+      std::string what;
+      ManifestRequest r;
+      ManifestGenOptions opts;
+      bool stated;
+    };
+    std::vector<Case> cases;
+    cases.push_back({"prefill", prefill(s, 64, 32, 0), {}, true});
+    cases.push_back({"prefill at 64", prefill(s, 64, 64, 64), {}, true});
+    {
+      ManifestRequest r = round_at(s, 9);
+      if (spec) r.rows = r.pass_rows = r.round_rows = 5;
+      r.speculation = spec;
+      cases.push_back({"round", r, {}, true});
+      ManifestGenOptions q8;
+      q8.force_q8_workspace = true;
+      cases.push_back({"round, q8 draft workspace", r, q8, true});
+    }
+    if (spec) {
+      ManifestRequest r = prefill(s, 64, 32, 0);
+      r.speculation = true;
+      cases.push_back({"prefill with speculation", r, {}, true});
+    }
+    {
+      ManifestRequest r;
+      r.kv_fp8 = true;
+      ManifestGenOptions load;
+      load.target_weights_only = true;
+      cases.push_back({"the load's target weights", r, load, true});
+    }
+    {
+      ManifestRequest r = prefill(s, 64, 32, 0);
+      r.kv_geometry = nullptr;
+      cases.push_back({"no geometry (refused)", r, {}, false});
+      ManifestRequest d = round_at(s, 9);
+      d.kv_indexed = true;
+      cases.push_back({"indexed attention (refused)", d, {}, false});
+      ManifestGenOptions leaf;
+      leaf.granularity = StepGranularity::leaf;
+      cases.push_back({"Mode B (refused)", prefill(s, 64, 32, 0), leaf, false});
+    }
+    for (const Case& c : cases) {
+      const std::string where = at + " " + c.what;
+      // The model-private generator's (no encoder) where the open's own tree is the plain one.
+      const bool plain_tree = !c.opts.force_q8_workspace && !c.opts.target_weights_only;
+      const GeneratedManifest gv = plain_tree ? route(where, with, c.r, c.opts) : v.generate_tree_manifest(c.r, c.opts);
+      const GeneratedManifest gp = plain_tree ? route(where, without, c.r, c.opts) : p.generate_tree_manifest(c.r, c.opts);
+      const ResourceManifest &mv = gv.manifest, &mp = gp.manifest;
+      check(c.stated ? mv.refusal.empty() && !mv.objects.empty() : !mv.refusal.empty() && mv.objects.empty(),
+            where + (c.stated ? ": stated (" + mv.refusal + ")" : ": refused"));
+      const std::string dm = differ(mv, mp);
+      check(dm.empty(), where + ": the same objects, steps and refusal with and without the encoder: " + dm);
+      check(count_role(mp, interfaces::FixedWeightRole::vision_encoder) == 0,
+            where + ": no vision encoder object without the encoder");
+      if (!c.stated) {
+        check(mv.fixed_objects.empty() && count_role(mv, interfaces::FixedWeightRole::vision_encoder) == 0,
+              where + ": a refused manifest holds no fixed object, the encoder's included");
+        continue;
+      }
+      // The --no-vision manifest's fixed objects, in order, then the encoder's (PLE or other fixed weight objects the
+      // generator states beside it are matched by role, never by position or count).
+      bool rest = mv.fixed_objects.size() == mp.fixed_objects.size() + 1;
+      for (size_t i = 0; rest && i < mp.fixed_objects.size(); ++i) {
+        const auto &x = mv.fixed_objects[i], &y = mp.fixed_objects[i];
+        rest = x.key == y.key && x.name == y.name && x.bytes == y.bytes && x.kind == y.kind && x.state == y.state &&
+               x.fixed_role == y.fixed_role && x.session_id == y.session_id;
+      }
+      check(rest, where + ": the fixed objects without the encoder, then one more (" +
+                      std::to_string(mv.fixed_objects.size()) + " vs " + std::to_string(mp.fixed_objects.size()) + ")");
+      check(count_role(mv, interfaces::FixedWeightRole::vision_encoder) == 1, where + ": one vision encoder object");
+      for (const auto& o : mv.fixed_objects) {
+        if (o.fixed_role != interfaces::FixedWeightRole::vision_encoder) continue;
+        check(o.fixed && o.bytes == own_bytes && o.kind == ObjectKind::dense_weights &&
+                  o.owner.kind == OwnerKind::model && o.scope == interfaces::ObjectScope::shared && o.session_id == 0,
+              where + ": the encoder's object: fixed, shared, the model's dense weights of " +
+                  std::to_string(own_bytes) + " B (" + std::to_string(o.bytes) + ")");
+        check(std::none_of(mv.objects.begin(), mv.objects.end(), [&](const auto& x) { return x.key == o.key; }),
+              where + ": the encoder's key is no planned object's");
+      }
+      if (c.what == "round")
+        std::printf("  %s: %zu objects, %zu steps, the same as --no-vision; the encoder a fixed object of %llu B "
+                    "(%zu weights)\n",
+                    where.c_str(), mv.objects.size(), mv.steps.size(), (unsigned long long)own_bytes, own.size());
     }
   }
 }
@@ -1057,6 +1312,7 @@ int main(int argc, char** argv) {
     run_tiny(dir, stem);
   run_block_drafter(dir);
   run_off_route(dir);
+  run_vision(dir);
   run_sweep(dir);
   run_bad_trunk(dir);
   if (argc > 2) run_real(argv[2]);

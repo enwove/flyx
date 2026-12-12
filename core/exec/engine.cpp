@@ -10152,9 +10152,16 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                              interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass,
                              std::string* opts_storage = nullptr,
                              std::optional<uint64_t> sized_host_room = std::nullopt) {
-    return new_planner_build_open_opts(gpu_layers, gpu_experts, ctx, cold_path, order, tiers,
-                                       vdev_abi, vquant_abi, dw_abi, clean_backend_opts, opts_storage,
-                                       sized_host_room);
+    auto oo = new_planner_build_open_opts(gpu_layers, gpu_experts, ctx, cold_path, order, tiers,
+                                          vdev_abi, vquant_abi, dw_abi, clean_backend_opts, opts_storage,
+                                          sized_host_room);
+    // The row store has one home across estimate, open and subsequent session quotes. A file-backed
+    // table can stay on disk for the whole load. Preserve explicit placements and in-memory models.
+    if (ple && oo.ple_placement == FLYX_PLE_AUTO)
+      oo.ple_placement = unified_manifest_load && ple->read_at && api_->name && std::strcmp(api_->name, "cuda") == 0
+                             ? FLYX_PLE_DISK
+                             : FLYX_PLE_HOST;
+    return oo;
   };
 
   auto query_live_device_room = [&](uint64_t* free_out, uint64_t* total_out) -> bool {
@@ -10234,7 +10241,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       std::string opts_buf;
       auto oo = build_open_opts(q.gpu_layers, q.gpu_experts_per_layer, q.layout.max_ctx, q.cold_path, q.order,
                                 &opts_buf, uint64_t{0});
-      if (ple && oo.ple_placement == FLYX_PLE_AUTO) oo.ple_placement = FLYX_PLE_HOST;
       oo.file_reads = nullptr;  // an estimate copies no bytes: it is never offered the serving open's reads
       LoadSizing sizing;
       const uint64_t free_vram = inputs.device_free.value_or(0);
@@ -11655,7 +11661,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         open_oo.options ? open_oo.options : "", api_->name && std::strcmp(api_->name, "cuda") == 0,
         unified_manifest_load);
     open_oo.options = active_open_opts.c_str();
-    if (ple && open_oo.ple_placement == FLYX_PLE_AUTO) open_oo.ple_placement = FLYX_PLE_HOST;
     measure_before_serving_open(winner, open_oo);
     invalidate_new_planner_wall_quotes();
     const auto counts = layer_experts(winner.gpu_experts_per_layer, winner.layer_residency);

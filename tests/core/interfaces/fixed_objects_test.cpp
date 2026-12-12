@@ -186,9 +186,31 @@ void test_geometry() {
   check(plan::kv_geometry_price_of(&g) == plan::kv_geometry_price_of(&h), "nor of its price");
 }
 
+void test_model_stores() {
+  ResourceManifest m = sample();
+  const uint64_t floor = m.fixed_floor_bytes();
+  m.add_fixed_weight(interfaces::FixedWeightRole::ple_table, 1ull << 32, "PLE");
+  m.add_fixed_weight(interfaces::FixedWeightRole::vision_encoder, 1ull << 31, "vision");
+  check(interfaces::fixed_objects_refusal(m).empty(), "two independent model stores beside the session state");
+  check(m.fixed_floor_bytes() == floor && m.fixed_objects.back().session_id == 0,
+        "shared weights do not inflate the session's budget");
+  auto bad = m;
+  bad.fixed_objects.back().session_id = 7;
+  check(has(interfaces::fixed_objects_refusal(bad), "invalid fixed model weight"), "cannot own a store per session");
+  bad = m;
+  bad.fixed_objects.back().state = 1;
+  check(has(interfaces::fixed_objects_refusal(bad), "invalid fixed model weight"), "a store cannot be a state");
+  bad = m;
+  bad.fixed_objects.back().bytes = 0;
+  check(has(interfaces::fixed_objects_refusal(bad), "invalid fixed model weight"), "a named empty store is refused");
+  m.add_fixed_weight(interfaces::FixedWeightRole::ple_table, 64, "duplicate");
+  check(has(interfaces::fixed_objects_refusal(m), "key named twice"), "one table per model");
+}
+
 }  // namespace
 
 int main() {
+  test_model_stores();
   test_add();
   test_refusals();
   test_quote();

@@ -74,6 +74,11 @@ struct ObjectOwner {
   int index = 0;  // layer: the physical layer; visit: the logical visit (0..47 on Inkling); region: its first visit
 };
 
+// These model-wide stores have a single home for the load's lifetime. The backend owns
+// their placement and row/layer cache. Their bytes describe the file weights, not a second
+// allocation in each session or an invitation to move them in a text pass.
+enum class FixedWeightRole : uint8_t { none, ple_table, vision_encoder };
+
 struct ResourceObject {
   int id = 0;
   std::string name;
@@ -97,16 +102,12 @@ struct ResourceObject {
   // Prefix [0, prior_host_valid_bytes) already valid in host memory before step 0 of this manifest (e.g.
   // persistent KV/ShortConv written back by earlier chunks or decode turns before a continuation prefill pass).
   uint64_t prior_host_valid_bytes = 0;
-  // A fixed object (listed in ResourceManifest::fixed_objects, never in `objects`): session state the backend
-  // allocates with the session's build at an address it alone holds for the session's life (its own device memory or
-  // its host store), never in the paged slots.  It is named for identity and accounting only: no step uses it, no walk,
-  // plan or VMM mapping places or moves it, and no budget deducts it, because the session's own quote (flyx_seq_size:
-  // unpaged_device and host) already holds it: one allocation, one payer.  Its `bytes` is the model's floor from the
-  // description (the committed content the state's ABI layout names), never more than the backend allocates; 0 where
-  // the layout is the backend's alone (a store's precision, grouping or compression).
+  // Fixed objects stay out of the paging walk. A session state's bytes are its minimum
+  // footprint in the backend quote. A model store names the source once across all sessions.
   bool fixed = false;
   // The description state (flyx_model_desc::states index) a fixed object is the backend's allocation of; -1: none.
   int state = -1;
+  FixedWeightRole fixed_role = FixedWeightRole::none;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {
@@ -211,7 +212,7 @@ struct ResourceManifest {
     objects.push_back(std::move(o));
     return objects.back().id;
   }
-  // The session's fixed objects (ResourceObject::fixed), apart from `objects` so that nothing which walks, prices,
+  // Fixed objects (ResourceObject::fixed), apart from `objects` so that nothing which walks, prices,
   // places or maps `objects` ever sees them.  Their ids number this list (0..n-1), never `objects`; a StepUse never
   // names one.  Keys share one space with `objects` (no key in both).
   std::vector<ResourceObject> fixed_objects;
@@ -225,10 +226,21 @@ struct ResourceManifest {
     fixed_objects.push_back(std::move(o));
     return fixed_objects.back().id;
   }
-  // The model's floor of every fixed object together (what the session's own quote must at least hold for them).
+  void add_fixed_weight(FixedWeightRole role, uint64_t bytes, std::string name) {
+    ResourceObject o;
+    o.name = std::move(name);
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::model, 0};
+    o.fixed_role = role;
+    o.part = int(role);
+    o.bytes = bytes;
+    add_fixed_object(std::move(o));
+  }
+  // Only session state counts against the session's own quote.
   uint64_t fixed_floor_bytes() const {
     uint64_t sum = 0;
-    for (const ResourceObject& o : fixed_objects) sum += o.bytes;
+    for (const ResourceObject& o : fixed_objects)
+      if (o.scope == ObjectScope::session) sum += o.bytes;
     return sum;
   }
   // Non-empty: the model refuses this request (its first reason) and states no objects or steps for it.  Empty with no
@@ -334,14 +346,12 @@ inline std::string paged_kv_off_refusal(const SessionKvGeometry& g) {
   return "";
 }
 
-// Why a manifest's fixed objects (ResourceManifest::fixed_objects) cannot stand: "" when they can.  A fixed object
-// listed among `objects` (where walks, plans, budgets and the paged slots would take it a second time), one in
-// fixed_objects that is not fixed, not the session's or not persistent, without its description state, numbered out of
-// its list, or a key named twice (in either list) are refused.
+// Fixed states and fixed model stores have separate payers. They share the identity
+// space with movable objects but must never also appear in the walk.
 inline std::string fixed_objects_refusal(const ResourceManifest& m) {
   for (const ResourceObject& o : m.objects)
     if (o.fixed) return "object " + std::to_string(o.id) + " (" + o.name + ") is fixed but listed among the planned "
-                        "objects: a fixed object is the session's own allocation, never planned, mapped or priced again";
+                        "objects: a fixed allocation cannot also be planned";
   std::vector<uint64_t> keys;
   keys.reserve(m.objects.size() + m.fixed_objects.size());
   for (const ResourceObject& o : m.objects) keys.push_back(o.key);
@@ -350,7 +360,16 @@ inline std::string fixed_objects_refusal(const ResourceManifest& m) {
     const std::string at = "fixed object " + std::to_string(i) + " (" + o.name + ")";
     if (!o.fixed) return at + ": not marked fixed";
     if (o.id != int(i)) return at + ": id " + std::to_string(o.id) + " outside its list's numbering";
-    if (o.scope != ObjectScope::session) return at + ": not the session's (a fixed object lives and dies with it)";
+    if (o.fixed_role != FixedWeightRole::none) {
+      if ((o.fixed_role != FixedWeightRole::ple_table && o.fixed_role != FixedWeightRole::vision_encoder) ||
+          o.scope != ObjectScope::shared || o.session_id != 0 || o.kind != ObjectKind::dense_weights ||
+          o.owner.kind != OwnerKind::model || o.owner.index != 0 || o.state != -1 || o.bytes == 0 ||
+          !o.persistent || o.part != int(o.fixed_role) || o.key != default_object_key(o.kind, o.owner, o.part))
+        return at + ": invalid fixed model weight";
+      keys.push_back(o.key);
+      continue;
+    }
+    if (o.scope != ObjectScope::session) return at + ": not the session's (a state lives and dies with it)";
     if (!o.persistent) return at + ": not persistent (the session keeps it across requests)";
     if (o.state < 0) return at + ": names no description state (the backend's allocation it stands for)";
     keys.push_back(o.key);
