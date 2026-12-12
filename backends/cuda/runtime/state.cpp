@@ -4139,7 +4139,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   auto seq_bytes_alloc = [&](size_t bytes) { return static_cast<void*>(s->alloc<unsigned char>(bytes)); };
   // The mapped experts' gather rows before alloc_rows, which sizes gathered, gather_ids and gather_slot by them; none
   // where no layer gathers (avoiding hundreds of MiB of unused multi-row gather scratch that displaces resident
-  // experts).
+  // experts).  A dry sizing (seq_size) and a live build read the same reserve here, and build_sequence
+  // copies the probe's rows into the live sequence, so the priced scratch is the built scratch.  The paged reserve
+  // itself (max_paged_gather_rows) reads the separate class's measured rates, not the decode flags a first session
+  // has not published yet; the gather_bytes(1) guard stays: it is the size source alloc_rows prices the copies from,
+  // and the paged fits check repeats it per layer at its own pair count.
   if (s->own.gather_rows < 0) {
     int g_rows = 0;
     if (m->offload && m->offload->maps_experts() && m->opt.expert_gather &&

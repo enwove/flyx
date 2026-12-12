@@ -15,6 +15,7 @@ struct flyx_bmodel;
 
 namespace flyx::cuda {
 struct MoeBlock;
+struct PagedSeparateLayer;  // regions/paged_separate_gather.h
 }
 
 namespace flyx::cuda::paged {
@@ -73,7 +74,13 @@ void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stre
 // Observed per-layer residency (dense_on_device, resident_experts) in LayerRing::weight_layers() order.
 std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m);
 
-// Read-only getter for the one-time paged gather micro-probe results (returns false until measured).
+// A migrated paged MoE block whose gate and up are stored apart, as paged_separate_gather.h's functions take it (its
+// bound group tables, its projections' planes; the whole-layer matrices bind_paged_layer_mats left on it).  The layer
+// (moe_layer), the probe and the flags build it here alone.
+PagedSeparateLayer paged_separate_layer(const MoeBlock& moe);
+
+// Read-only getter for the one-time paged gather micro-probe results (returns false until measured): the rates of the
+// layout class (gate|up stacked, or stored apart) most of the paged expert layers have.
 bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
                              double* multi_save_ms);
 
