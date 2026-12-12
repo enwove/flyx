@@ -2400,6 +2400,21 @@ static int refuse_unbacked_round(flyx_seq* s, const char* what) {
   return guarded([&] { return fail(std::string(what) + ": " + why); });
 }
 
+// A sequence at position 0 with nothing in flight has no row behind it: no prompt pass ran, and its paged ShortConv
+// windows that are resident or bound hold what was there before it.  A round's launch zeroes them first, on the
+// sequence's stream: under a decode plan, after sync_paged_kv_pointers gave the windows their pointers.  A round
+// alone (submit_round) and a round that shares its rows (launch_batch) both do.
+static void zero_fresh_windows(flyx_seq* s) {
+  if (s->position != 0 || !s->pending.empty()) return;
+  for (const ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || sc.paged_obj_id < 0 || !sc.win) continue;
+    const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+    if (win_bytes > 0 && s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, 0, win_bytes)) {
+      CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
+    }
+  }
+}
+
 // A callback that fails after preflight is observed by ready/read, including when more
 // than one valid round has already been submitted. Do not recheck the latch mid-batch.
 // take_cold: a failure of the sequence's earlier rounds' cold experts fails this launch.  A batch's members leave it
@@ -2420,15 +2435,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
         paged::ensure_direct_kv_mapped(s->m, s, s->st);
       } else if (s->m->paged->plan_phase() == 1u) {
         paged::sync_paged_kv_pointers(s->m, s, /*materialize_draft=*/true, p->width + 1);
-        if (s->position == 0 && s->pending.empty()) {
-          for (const ShortConvBuf& sc : s->sconv) {
-            if (!sc.paged || sc.paged_obj_id < 0 || !sc.win) continue;
-            const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
-            if (win_bytes > 0 && s->m->paged->objects().device_range_resident_or_bound(sc.paged_obj_id, 0, win_bytes)) {
-              CK(cudaMemsetAsync(sc.win, 0, win_bytes, s->st));
-            }
-          }
-        }
+        zero_fresh_windows(s);
       }
     }
     if (s->m->offload) {
@@ -3088,7 +3095,8 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // its own rows, as its own round's (submit_round) and its strata attention in a batch's (check_strata_rows) are.
   // An OWNER's planes the live plan lays out otherwise throw (bind_kv.cpp require_own_planes), as a CUDA failure
   // does: the C ABI's error, before any member's round goes out.
-  if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+  const bool decode_plan = m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u;
+  if (decode_plan) {
     // Every member's planes backed before any member's sync, which materializes its Strata draft from them (validate
     // asks each again: the answer is kept per plan publish).
     for (int i = 0; i < n; ++i)
@@ -3157,8 +3165,9 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
   // counts too: an error does not say how far the launches came; a graph of the whole round that is refused launched
   // nothing and leaves it unset).  A failure before that refuses the batch: nothing of the round ran, and the caller
   // launches its rounds one by one (what went out ahead of it writes no sequence's state: on the sequences' own
-  // streams their requests' parameters and their prefixes' copies, which a round of each alone sends again; on the
-  // batch's stream the round's tables, the model's).  From then on a failure is its sequences' own (below).
+  // streams their requests' parameters, their prefixes' copies and the zeros of the windows of a sequence with no row
+  // yet, which a round of each alone sends again; on the batch's stream the round's tables, the model's).  From then
+  // on a failure is its sequences' own (below).
   bool out = false;
   const int rc = guarded([&] {
     // Lock order: the expert page lock, then prefill_mu before B.mu (make_graph_room acquires B.mu while launch() may
@@ -3196,6 +3205,7 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
       const int idx = ord[i];
       flyx_seq* s = seqs[idx];
       s->kept_state = true;  // as submit_round: the round writes rows from its position on
+      if (decode_plan) zero_fresh_windows(s);  // (as submit_round too: after the members' sync above)
       if (s->bus_bill) s->bus_bill->launch(false);
       const int seq_rows = plans[idx]->width + 1;
       const int strata = s->strata_phase(seq_rows);
