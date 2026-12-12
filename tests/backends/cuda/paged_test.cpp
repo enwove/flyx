@@ -2512,8 +2512,9 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
     flyx::plan::FlatResourcePlan flat;
   };
   // embed pinned, dense and head pageable, the groups at their tiers; a group's object 256 bytes past its planes
-  // where `slack` (logical_bytes above the packed bytes: zeros the packer writes too)
-  auto make_plan = [&](const std::vector<Group>& groups, Plan& pl) {
+  // where `slack` (logical_bytes above the packed bytes: zeros the packer writes too).  single_copy: the resident
+  // groups' ownership is single_copy (release_source_on_move), every other object's keep_host.
+  auto make_plan = [&](const std::vector<Group>& groups, Plan& pl, bool single_copy = false) {
     auto add = [&](const char* name, ObjectKind kind, OwnerKind owner, int index, uint64_t bytes, int part = 0,
                    int first = 0, int count = 0) {
       ResourceObject o;
@@ -2561,6 +2562,11 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
       wp.host_pageable[oid] = groups[gi].tier == pageable ? 1 : 0;
       if (groups[gi].tier == resident) wp.keep[oid] = flyx::plan::Keep::resident;
     }
+    if (single_copy) {
+      wp.ownership.assign(pl.man.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
+      for (size_t gi = 0; gi < groups.size(); ++gi)
+        if (groups[gi].tier == resident) wp.ownership[size_t(pl.exp_oids[gi])] = flyx::plan::OwnershipPolicy::single_copy;
+    }
     const auto wr = flyx::plan::walk(pl.man, wp);
     EXPECT(wr.valid);
     const auto arena = flyx::plan::plan_stream_arena(pl.man, wp, wr);
@@ -2571,18 +2577,24 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
     req.pass_rows = 4;
     pl.flat = flyx::plan::flatten_resource_plan(pl.man, wr, req, 0, nullptr, &wp, &arena);
     pl.flat.mutable_c_plan()->phase = 2u;
-    for (size_t gi = 0; gi < groups.size(); ++gi)
-      EXPECT((pl.flat.objects[size_t(pl.exp_oids[gi])].resident != 0) == (groups[gi].tier == resident));
+    for (size_t gi = 0; gi < groups.size(); ++gi) {
+      const flyx_res_object& fo = pl.flat.objects[size_t(pl.exp_oids[gi])];
+      EXPECT((fo.resident != 0) == (groups[gi].tier == resident));
+      EXPECT((fo.release_source_on_move != 0) == (single_copy && groups[gi].tier == resident));
+    }
   };
 
   // Each group object's bytes after the phase-2 publish, read from its host slab or (resident) its device memory.
   // reads: the core's reads given to that publish (ABI 114), a serving one with the views' own bytes zeroed for it.
+  // single_copy: the phase-2 plan names the resident groups single_copy.  A deferred open then packs them into the
+  // shared phase pool (256-byte slots, granules mapped only under them, no fixed-VA pages, not session-resident); a
+  // legacy open, whose layer the open laid out, keeps them session-resident on their fixed VAs as before.
   auto migrate = [&](bool publish, const std::vector<Group>& groups, std::vector<std::vector<uint8_t>>& out,
-                     MockReads* reads = nullptr) {
+                     MockReads* reads = nullptr, bool single_copy = false) {
     Opened o;
     if (!open(publish, o)) return false;
     Plan pl;
-    make_plan(groups, pl);
+    make_plan(groups, pl, single_copy);
     // A deferred open's views zeroed under a serving mock (a legacy open's planes may be the mapping itself)
     const bool zeroed = publish && reads && reads->mode == MockReads::serve;
     struct Restore {  // the views' pattern back for the next open, however this one ends
@@ -2614,6 +2626,10 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
     const auto& moe = std::get<MoeBlock>(o.m->blocks[size_t(moe_b)]);
     EXPECT(moe.mapped == nullptr && moe.paged_groups.size() == groups.size());
     EXPECT(o.m->deferred_expert_weights.empty());  // dropped once the migration packed every deferred layer
+    const PagedRuntime& prt = *o.m->paged;
+    const ObjectTable& ptbl = prt.objects();
+    const bool to_pool = publish && single_copy;
+    std::vector<std::pair<size_t, size_t>> pool_slots;  // the resident groups' (offset, bytes) when packed in the pool
     for (size_t gi = 0; gi < groups.size(); ++gi) {
       const int tid = o.m->paged->find_object_by_key(pl.man.objects[size_t(pl.exp_oids[gi])].key);
       EXPECT(tid >= 0);
@@ -2622,7 +2638,18 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
       std::vector<uint8_t> bytes(size_t(pl.exp_bytes[gi]));
       if (groups[gi].tier == resident) {
         const uint8_t* dev = o.m->paged->resident_device_ptr(tid);
-        EXPECT(o.m->paged->is_session_resident_object(tid) && !rec.has_host_backing() && dev != nullptr);
+        EXPECT(!rec.has_host_backing() && dev != nullptr);
+        if (to_pool) {
+          EXPECT(!prt.is_session_resident_object(tid) && !prt.is_first_pack_candidate(tid) &&
+                 prt.is_first_pack_pool_object(tid) && prt.is_pool_resident_object(tid) && rec.mapped_bytes == 0);
+          EXPECT(dev == ptbl.stream_arena_ptr() + rec.resident_pool_offset && rec.resident_pool_offset % 256 == 0 &&
+                 rec.resident_pool_bytes >= bytes.size());
+          EXPECT(prt.is_runtime_populated(tid, rec.logical_bytes));  // the packer's bytes are the slot's valid ones
+          pool_slots.push_back({rec.resident_pool_offset, rec.resident_pool_bytes});
+        } else {
+          EXPECT(prt.is_session_resident_object(tid) && !prt.is_first_pack_pool_object(tid) &&
+                 !prt.is_first_pack_candidate(tid) && !rec.is_pool_resident() && rec.mapped_bytes >= bytes.size());
+        }
         if (!dev) return false;
         CK(cudaMemcpy(bytes.data(), dev, bytes.size(), cudaMemcpyDeviceToHost));
       } else {
@@ -2632,6 +2659,22 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
         std::memcpy(bytes.data(), rec.host_ptr(), bytes.size());
       }
       out.push_back(std::move(bytes));
+    }
+    if (to_pool) {
+      // Packed 256 bytes apart from the pool's start (nothing else in it at phase 2), only the granules under them
+      // mapped, and no fixed-VA page anywhere: a 2 MiB VA per group would map at least one granule each.
+      EXPECT(!pool_slots.empty());
+      std::sort(pool_slots.begin(), pool_slots.end());
+      for (size_t i = 0; i < pool_slots.size(); ++i) {
+        const size_t want = i == 0 ? 0 : (pool_slots[i - 1].first + pool_slots[i - 1].second + 255) / 256 * 256;
+        EXPECT(pool_slots[i].first == want);
+      }
+      if (!pool_slots.empty()) {
+        const size_t gran = ptbl.granule();
+        const size_t end = pool_slots.back().first + pool_slots.back().second;
+        EXPECT(ptbl.stream_arena_mapped_bytes() == (end + gran - 1) / gran * gran);
+        EXPECT(ptbl.total_mapped_device_bytes() == ptbl.stream_arena_mapped_bytes());
+      }
     }
     return true;
   };
@@ -2791,34 +2834,10 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
     expect_back(false, "decode resident single_copy again");
   };
 
-  const std::vector<std::vector<Group>> splits = {
-      {{E - 1, pinned}, {1, pageable}},                        // uniform with a short last group
-      {{1, resident}, {E - 2, pageable}, {1, pinned}},         // uneven, one of each tier
-  };
-  auto mock = [&](MockReads::Mode mode) {
-    auto r = std::make_unique<MockReads>(mode);
-    for (const auto& bytes : filled) r->shadow.push_back({bytes.data(), bytes});
-    return r;
-  };
-  std::vector<std::unique_ptr<MockReads>> mocks;  // every one checked for a late call once the models are closed
-  for (size_t si = 0; si < splits.size(); ++si) {
-    const auto& groups = splits[si];
-    std::vector<std::vector<uint8_t>> legacy, packed, served, mapped;
-    MockReads* legacy_reads = mocks.emplace_back(mock(MockReads::serve)).get();
-    MockReads* serving = mocks.emplace_back(mock(MockReads::serve)).get();
-    // the mapping's after the reads: declined on one split, failed on the other
-    MockReads* mapping = mocks.emplace_back(mock(si == 0 ? MockReads::decline : MockReads::fail)).get();
-    const bool ran = migrate(false, groups, legacy, legacy_reads) && migrate(true, groups, packed) &&
-                     migrate(true, groups, served, serving) && migrate(true, groups, mapped, mapping);
-    EXPECT(ran && legacy.size() == groups.size() && packed.size() == groups.size());
-    if (!ran || legacy.size() != groups.size() || packed.size() != groups.size()) continue;
-    // The legacy open laid its experts itself: its publish reads nothing.
-    EXPECT(legacy_reads->begun == 0 && legacy_reads->waits == 0);
-    // Every expert byte through the reads, each once (the views were zeros), and the same objects as the mapping's.
-    EXPECT(serving->begun > 0 && serving->waits == serving->begun && serving->served_once() == expert_bytes);
-    EXPECT(served == packed);
-    EXPECT(mapped == packed);
-    EXPECT(mapping->mode == MockReads::decline ? mapping->begun == 0 : mapping->begun > 0 && mapping->served.empty());
+  // The deferred pack's groups against the legacy load's: every plane the same bytes, zeros outside them, groups and
+  // (separate) gate and up told apart.
+  auto expect_planes_match = [&](const std::vector<Group>& groups, const std::vector<std::vector<uint8_t>>& packed,
+                                 const std::vector<std::vector<uint8_t>>& legacy) {
     for (size_t gi = 0; gi < groups.size(); ++gi) {
       const auto planes = planes_of(groups[gi].count);
       std::vector<uint8_t> in_plane(packed[gi].size(), 0);
@@ -2850,7 +2869,287 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
       EXPECT(std::memcmp(packed[0].data() + o.gu_data, packed[0].data() + o.up_data,
                          size_t(groups[0].count) * layer.group(1).up.data) != 0);
     }
+  };
+
+  // An executable (or phase-4 seed) plan over make_plan's manifest: tiers as the phase-2 plan's except group `oid`'s;
+  // a decode plan keeps every object resident (it may stream nothing); every object keep_host but `oid` (own0).
+  auto publish_plan = [&](flyx_bmodel* m, const Plan& pl, const std::vector<Group>& groups, ManifestPhase phase,
+                          int oid, flyx::plan::Keep keep0, bool pageable0, flyx::plan::OwnershipPolicy own0, bool seed,
+                          const char* what) {
+    using flyx::plan::Keep;
+    using flyx::plan::OwnershipPolicy;
+    const size_t n_obj = pl.man.objects.size();
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(pl.man);
+    wp.host_pageable.assign(n_obj, 1);
+    for (size_t i = 0; i < n_obj; ++i)
+      if (pl.man.objects[i].kind == ObjectKind::embed_weights) wp.host_pageable[i] = 0;
+    for (size_t gi = 0; gi < groups.size(); ++gi)
+      wp.host_pageable[size_t(pl.exp_oids[gi])] = groups[gi].tier == pageable ? 1 : 0;
+    if (phase == ManifestPhase::decode) wp.keep.assign(n_obj, Keep::resident);
+    wp.keep[size_t(oid)] = keep0;
+    wp.host_pageable[size_t(oid)] = pageable0 ? 1 : 0;
+    wp.ownership.assign(n_obj, OwnershipPolicy::keep_host_for_streaming);
+    wp.ownership[size_t(oid)] = own0;
+    const auto wr = flyx::plan::walk(pl.man, wp);
+    EXPECT(wr.valid);
+    const auto arena = flyx::plan::plan_stream_arena(pl.man, wp, wr);
+    EXPECT(arena.valid);
+    ManifestRequest req{};
+    req.phase = phase;
+    req.rows = phase == ManifestPhase::decode ? 1 : 4;
+    req.pass_rows = req.rows;
+    if (phase == ManifestPhase::decode) req.round_rows = 1;
+    const auto flat = flyx::plan::flatten_resource_plan(pl.man, wr, req, 0, nullptr, &wp, &arena);
+    EXPECT(flat.c_plan()->phase == (phase == ManifestPhase::decode ? 1u : 0u));
+    EXPECT((flat.objects[size_t(oid)].resident != 0) == (keep0 == Keep::resident));
+    EXPECT((flat.objects[size_t(oid)].release_source_on_move != 0) == (own0 == OwnershipPolicy::single_copy));
+    flyx_resource_plan c = *flat.c_plan();
+    if (seed) c.phase = 4u;  // the load-time decode seed (ABI 107): a layout and a prewarm, nothing mapped or moved
+    const int rc = api->set_resource_plan(m, &c);
+    if (rc != 0)
+      std::fprintf(stderr, "first-pack pool: %s publish failed rc=%d err=%s\n", what, rc,
+                   api->last_error ? api->last_error() : "");
+    EXPECT(rc == 0);
+    return rc == 0;
+  };
+
+  // Groups 0 and 1 first-packed into the shared phase pool by the phase-2 publish (single_copy: their only copy), then
+  // through executable plans.  refs: the packed objects the comparison with the legacy load passed; every copy of a
+  // group, in VRAM or on the host, must hold exactly it.
+  //   A. phase 4 seeds the decode layout at their slots, and the first decode plan finds them there: same address,
+  //      nothing relocated, nothing copied, no host copy made.
+  //   B. the first plan a prefill keeping group 0 resident while its phase-2 slot lies inside the prefill's streaming
+  //      arena: it moves up within VRAM (D2D, no host copy); group 1, streamed, is written back first.  Then group 0
+  //      streamed (written back to pageable), the arena overwritten as a pass would, decode brings it back (from the
+  //      host unless its slot past the arena was untouched), a host_read prefill writes it back to pinned memory, and
+  //      decode brings it back again.  Never session-resident, never a fixed-VA page.
+  auto pool_cycle = [&](const std::vector<Group>& groups, const std::vector<std::vector<uint8_t>>& refs) {
+    using flyx::plan::Keep;
+    using flyx::plan::OwnershipPolicy;
+    EXPECT(groups.size() >= 2 && refs.size() >= 2 && groups[0].tier == resident && groups[1].tier == resident);
+    if (groups.size() < 2 || refs.size() < 2 || groups[0].tier != resident || groups[1].tier != resident) return;
+    auto device_bytes = [](const uint8_t* p, size_t n) {
+      std::vector<uint8_t> b(n, 0);
+      if (p) CK(cudaMemcpy(b.data(), p, n, cudaMemcpyDeviceToHost));
+      return b;
+    };
+    struct Run {
+      Opened o;
+      Plan pl;
+      int tid[2] = {-1, -1};
+      size_t n[2] = {0, 0};
+    };
+    auto start = [&](Run& r) {
+      if (!open(true, r.o)) return false;
+      make_plan(groups, r.pl, /*single_copy=*/true);
+      EXPECT(api->set_resource_plan(r.o.m, r.pl.flat.c_plan()) == 0);
+      for (int k = 0; k < 2; ++k) {
+        r.tid[k] = r.o.m->paged->find_object_by_key(r.pl.man.objects[size_t(r.pl.exp_oids[size_t(k)])].key);
+        r.n[k] = size_t(r.pl.exp_bytes[size_t(k)]);
+        EXPECT(r.tid[k] >= 0 && refs[size_t(k)].size() == r.n[k]);
+        if (r.tid[k] < 0 || refs[size_t(k)].size() != r.n[k]) return false;
+        EXPECT(r.o.m->paged->is_first_pack_pool_object(r.tid[k]));
+      }
+      return true;
+    };
+    auto host_total = [](const PagedRuntime& rt) {
+      return rt.objects().weight_pinned_host_bytes() + rt.objects().weight_pageable_host_bytes();
+    };
+    auto group_base = [&](Run& r, int k) -> const uint8_t* {
+      const auto& moe = std::get<MoeBlock>(r.o.m->blocks[size_t(moe_b)]);
+      EXPECT(moe.paged_groups.size() > size_t(k));
+      if (moe.paged_groups.size() <= size_t(k)) return nullptr;
+      const ExpertMat& gu = moe.paged_groups[size_t(k)].gate_up;
+      return gu.blk.data ? static_cast<const uint8_t*>(gu.blk.data)
+                         : (gu.q ? gu.q : reinterpret_cast<const uint8_t*>(gu.w));
+    };
+    // In: a valid slot of the shared pool holding the packed bytes, the binding on it, no fixed VA, not session-resident.
+    auto expect_in_pool = [&](Run& r, int k, const char* what) -> const uint8_t* {
+      const PagedRuntime& rt = *r.o.m->paged;
+      const ObjectTable& tbl = rt.objects();
+      const ObjectRecord& rec = tbl.get(r.tid[k]);
+      const uint8_t* dev = rt.resident_device_ptr(r.tid[k]);
+      EXPECT(rt.is_resident_object(r.tid[k]) && rec.is_pool_resident() && rec.mapped_bytes == 0 &&
+             !rt.is_session_resident_object(r.tid[k]));
+      EXPECT(dev != nullptr && dev == tbl.stream_arena_ptr() + rec.resident_pool_offset &&
+             rec.resident_pool_offset % 256 == 0 && rec.resident_pool_bytes >= r.n[k]);
+      EXPECT(rt.is_runtime_populated(r.tid[k], rec.logical_bytes));
+      const bool same = device_bytes(dev, r.n[k]) == refs[size_t(k)];
+      if (!same) std::fprintf(stderr, "first-pack pool: %s: group %d device bytes differ\n", what, k);
+      EXPECT(same);
+      const auto& moe = std::get<MoeBlock>(r.o.m->blocks[size_t(moe_b)]);
+      const uint8_t* base = group_base(r, k);
+      EXPECT(moe.paged_groups.size() > size_t(k) && moe.paged_groups[size_t(k)].resident && dev && base >= dev &&
+             base < dev + r.n[k]);
+      return dev;
+    };
+    // Out: no device bytes of its own (slot unbound, no fixed VA), the whole object valid in `tier` on the host.
+    auto expect_written_back = [&](Run& r, int k, HostTier tier, const char* what) {
+      const PagedRuntime& rt = *r.o.m->paged;
+      const ObjectRecord& rec = rt.objects().get(r.tid[k]);
+      EXPECT(!rt.is_resident_object(r.tid[k]) && !rec.is_pool_resident() && rec.mapped_bytes == 0 &&
+             !rt.is_session_resident_object(r.tid[k]));
+      for (const auto& sp : rt.resident_pieces()) EXPECT(sp.object != r.tid[k]);
+      EXPECT(rec.has_host_backing() && rec.host_tier == tier && rec.host_range_valid(0, r.n[k]));
+      const bool same = rec.host_ptr() && std::memcmp(rec.host_ptr(), refs[size_t(k)].data(), r.n[k]) == 0;
+      if (!same) std::fprintf(stderr, "first-pack pool: %s: group %d host bytes differ\n", what, k);
+      EXPECT(same);
+    };
+
+    {  // A
+      Run r;
+      if (start(r)) {
+        PagedRuntime& rt = *r.o.m->paged;
+        const ObjectTable& tbl = rt.objects();
+        const uint8_t* dev0[2] = {expect_in_pool(r, 0, "phase 2"), expect_in_pool(r, 1, "phase 2")};
+        const size_t host0 = host_total(rt);
+        const int oid0 = r.pl.exp_oids[0];
+        if (publish_plan(r.o.m, r.pl, groups, ManifestPhase::decode, oid0, Keep::resident, false,
+                         OwnershipPolicy::single_copy, /*seed=*/true, "decode seed")) {
+          for (int k = 0; k < 2; ++k) EXPECT(rt.decode_pool_ptr(r.tid[k]) == dev0[k]);
+        }
+        if (publish_plan(r.o.m, r.pl, groups, ManifestPhase::decode, oid0, Keep::resident, false,
+                         OwnershipPolicy::single_copy, /*seed=*/false, "first decode")) {
+          EXPECT(rt.last_load_diag().stepc_bytes == 0 && rt.last_load_diag().reloc_count == 0 &&
+                 rt.last_load_diag().retire_count == 0);
+          for (int k = 0; k < 2; ++k) {
+            EXPECT(expect_in_pool(r, k, "first decode") == dev0[k]);
+            EXPECT(!tbl.get(r.tid[k]).has_host_backing());
+          }
+          EXPECT(host_total(rt) == host0);  // nothing written back, no host copy made
+        }
+      }
+    }
+
+    {  // B
+      Run r;
+      if (start(r)) {
+        PagedRuntime& rt = *r.o.m->paged;
+        const ObjectTable& tbl = rt.objects();
+        const int oid0 = r.pl.exp_oids[0];
+        const uint8_t* const dev0 = expect_in_pool(r, 0, "phase 2");
+        (void)expect_in_pool(r, 1, "phase 2");
+        const size_t off0 = tbl.get(r.tid[0]).resident_pool_offset;
+        const uint8_t* const va0 = tbl.stream_arena_ptr();
+        // B1: resident in the first prefill, its slot in that prefill's arena: moved up in VRAM.
+        const uint8_t* dev_b1 = nullptr;
+        size_t off_b1 = 0;
+        if (!publish_plan(r.o.m, r.pl, groups, ManifestPhase::prefill, oid0, Keep::resident, false,
+                          OwnershipPolicy::single_copy, false, "prefill resident"))
+          return;
+        {
+          const size_t arena = rt.shared_pool_prefill_arena_end_bytes();
+          const ObjectRecord& rec = tbl.get(r.tid[0]);
+          EXPECT(tbl.stream_arena_ptr() == va0);  // phase 2 reserved the VA: the pool grew in place
+          EXPECT(arena > off0);                    // its phase-2 slot was in the way: the case is real
+          EXPECT(rec.resident_pool_offset >= arena);
+          EXPECT(rt.last_load_diag().reloc_count >= 1 && rt.last_load_diag().reloc_bytes >= r.n[0]);
+          EXPECT(rt.last_load_diag().stepc_bytes == 0 && !rec.has_host_backing());
+          dev_b1 = expect_in_pool(r, 0, "prefill resident (moved)");
+          off_b1 = rec.resident_pool_offset;
+          EXPECT(dev_b1 != dev0);
+          expect_written_back(r, 1, HostTier::pinned, "group 1 streamed by the prefill");
+        }
+        // B2: streamed from pageable memory: written back, then the pass's arena overwritten.
+        if (!publish_plan(r.o.m, r.pl, groups, ManifestPhase::prefill, oid0, Keep::streamed, true,
+                          OwnershipPolicy::keep_host_for_streaming, false, "prefill streamed"))
+          return;
+        expect_written_back(r, 0, HostTier::pageable, "streamed (pageable host)");
+        const size_t arena_b2 = rt.shared_pool_prefill_arena_end_bytes();
+        EXPECT(arena_b2 > 0 && arena_b2 <= tbl.stream_arena_mapped_bytes());
+        CK(cudaMemset(tbl.stream_arena_ptr(), 0xEE, arena_b2));
+        CK(cudaDeviceSynchronize());
+        // B3: decode single_copy brings it back: copied from the host unless its old slot past the arena was kept.
+        if (!publish_plan(r.o.m, r.pl, groups, ManifestPhase::decode, oid0, Keep::resident, false,
+                          OwnershipPolicy::single_copy, false, "decode back"))
+          return;
+        const uint8_t* const dev_b3 = expect_in_pool(r, 0, "decode back");
+        const size_t off_b3 = tbl.get(r.tid[0]).resident_pool_offset;
+        {
+          // Its old slot past the arena may still hold it (nothing copied) unless the runtime let that tail go; a slot
+          // the arena covered, or a new one, is always copied from the host.
+          const uint64_t sc = rt.last_load_diag().stepc_bytes;
+          const bool may_reuse = dev_b3 == dev_b1 && off_b1 >= arena_b2;
+          EXPECT(sc == r.n[0] || (may_reuse && sc == 0));
+          EXPECT(!tbl.get(r.tid[0]).has_host_backing());
+          (void)expect_in_pool(r, 1, "group 1 in decode");
+        }
+        // B4: read in place from pinned memory by a prefill: written back to pinned, bound there.
+        if (!publish_plan(r.o.m, r.pl, groups, ManifestPhase::prefill, oid0, Keep::host_read, false,
+                          OwnershipPolicy::keep_host_for_streaming, false, "prefill host_read"))
+          return;
+        expect_written_back(r, 0, HostTier::pinned, "host_read (pinned host)");
+        {
+          const auto& moe = std::get<MoeBlock>(r.o.m->blocks[size_t(moe_b)]);
+          const uint8_t* dev_host0 = nullptr;
+          CK(cudaMemcpy(&dev_host0, moe.paged_group_hosts_dev, sizeof(const uint8_t*), cudaMemcpyDeviceToHost));
+          EXPECT(rt.is_host_read_object(r.tid[0]) && moe.paged_groups[0].host_read &&
+                 dev_host0 == tbl.get(r.tid[0]).host_ptr());
+        }
+        const size_t arena_b4 = rt.shared_pool_prefill_arena_end_bytes();
+        EXPECT(arena_b4 > 0 && arena_b4 <= tbl.stream_arena_mapped_bytes());
+        CK(cudaMemset(tbl.stream_arena_ptr(), 0xEE, arena_b4));
+        CK(cudaDeviceSynchronize());
+        // B5: and back again under single_copy.
+        if (!publish_plan(r.o.m, r.pl, groups, ManifestPhase::decode, oid0, Keep::resident, false,
+                          OwnershipPolicy::single_copy, false, "decode back again"))
+          return;
+        const uint8_t* const dev_b5 = expect_in_pool(r, 0, "decode back again");
+        const uint64_t sc5 = rt.last_load_diag().stepc_bytes;
+        const bool may_reuse5 = dev_b5 == dev_b3 && off_b3 >= arena_b4;
+        EXPECT(sc5 == r.n[0] || (may_reuse5 && sc5 == 0));
+        EXPECT(!tbl.get(r.tid[0]).has_host_backing());
+        EXPECT(!rt.is_session_resident_object(r.tid[0]) && !rt.is_session_resident_object(r.tid[1]));
+      }
+    }
+  };
+
+  const std::vector<std::vector<Group>> splits = {
+      {{E - 1, pinned}, {1, pageable}},                        // uniform with a short last group
+      {{1, resident}, {E - 2, pageable}, {1, pinned}},         // uneven, one of each tier
+  };
+  auto mock = [&](MockReads::Mode mode) {
+    auto r = std::make_unique<MockReads>(mode);
+    for (const auto& bytes : filled) r->shadow.push_back({bytes.data(), bytes});
+    return r;
+  };
+  std::vector<std::unique_ptr<MockReads>> mocks;  // every one checked for a late call once the models are closed
+  for (size_t si = 0; si < splits.size(); ++si) {
+    const auto& groups = splits[si];
+    std::vector<std::vector<uint8_t>> legacy, packed, served, mapped;
+    MockReads* legacy_reads = mocks.emplace_back(mock(MockReads::serve)).get();
+    MockReads* serving = mocks.emplace_back(mock(MockReads::serve)).get();
+    // the mapping's after the reads: declined on one split, failed on the other
+    MockReads* mapping = mocks.emplace_back(mock(si == 0 ? MockReads::decline : MockReads::fail)).get();
+    const bool ran = migrate(false, groups, legacy, legacy_reads) && migrate(true, groups, packed) &&
+                     migrate(true, groups, served, serving) && migrate(true, groups, mapped, mapping);
+    EXPECT(ran && legacy.size() == groups.size() && packed.size() == groups.size());
+    if (!ran || legacy.size() != groups.size() || packed.size() != groups.size()) continue;
+    // The legacy open laid its experts itself: its publish reads nothing.
+    EXPECT(legacy_reads->begun == 0 && legacy_reads->waits == 0);
+    // Every expert byte through the reads, each once (the views were zeros), and the same objects as the mapping's.
+    EXPECT(serving->begun > 0 && serving->waits == serving->begun && serving->served_once() == expert_bytes);
+    EXPECT(served == packed);
+    EXPECT(mapped == packed);
+    EXPECT(mapping->mode == MockReads::decline ? mapping->begun == 0 : mapping->begun > 0 && mapping->served.empty());
+    expect_planes_match(groups, packed, legacy);
     if (groups[0].tier == resident) swap_cycle(groups, packed[0]);
+  }
+
+  // First pack into the shared phase pool: two resident groups the phase-2 plan names single_copy.  The legacy open
+  // (its layer not deferred) keeps the fixed-VA session residency; the deferred open packs them into the pool, the
+  // same bytes the fixed-VA pack writes; then pool_cycle takes them through the executable plans.
+  {
+    const std::vector<Group> two = {{1, resident}, {1, resident}, {E - 2, pageable}};
+    std::vector<std::vector<uint8_t>> legacy_sc, fixed, pooled;
+    const bool ran = migrate(false, two, legacy_sc, nullptr, /*single_copy=*/true) && migrate(true, two, fixed) &&
+                     migrate(true, two, pooled, nullptr, /*single_copy=*/true);
+    EXPECT(ran && legacy_sc.size() == two.size() && fixed.size() == two.size() && pooled.size() == two.size());
+    if (ran && legacy_sc.size() == two.size() && fixed.size() == two.size() && pooled.size() == two.size()) {
+      EXPECT(pooled == fixed);
+      expect_planes_match(two, pooled, legacy_sc);
+      pool_cycle(two, pooled);
+    }
   }
 
   // A plan that would leave the deferred layer where it is (no expert_group objects) is refused before it changes

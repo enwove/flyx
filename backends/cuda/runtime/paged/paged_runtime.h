@@ -18,6 +18,7 @@
 #include <limits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 struct flyx_seq;
@@ -59,6 +60,24 @@ class PagedRuntime {
   bool is_session_resident_object(int tid) const;
   void pin_resident_object(int tid, size_t bytes);
   void unpin_resident_object(int tid);
+
+  // First pack into the shared phase pool. A phase-2 plan's resident single_copy expert_group (release_source_on_move)
+  // that has no bytes anywhere yet (no host backing, no fixed-VA pages, no pool slot) is a first-pack candidate, not
+  // session-resident: the weight binding decides it. A group it packs from the file (expert_pack=publish) is placed by
+  // place_first_pack_in_pool: 256-byte slots of the shared phase pool (the streaming arena's VA, granule-mapped), a
+  // resident hold with no fixed VA, its only copy, which later executable plans keep, move (D2D) or write back to
+  // host like any other single_copy weight. Any other candidate (its layer not deferred) is adopted as session-resident,
+  // the fixed-VA path it always had; so is any candidate still open when an executable or phase-4 plan publishes.
+  bool is_first_pack_candidate(int tid) const { return first_pack_candidates_.count(tid) != 0; }
+  void adopt_first_pack_candidate(int tid);
+  void adopt_first_pack_candidates();
+  // Places every (tid, bytes) of `items` (all candidates) in fresh 256-byte slots of the shared phase pool above every
+  // slot bound now, maps the granules they need, binds them and holds them resident. Contents are the caller's to write
+  // and then mark (mark_runtime_populated). Throws before binding anything when a candidate is missing or the pool
+  // cannot be mapped.
+  void place_first_pack_in_pool(const std::vector<std::pair<int, size_t>>& items);
+  // A group place_first_pack_in_pool placed (whatever its residency now): never session-resident at a later phase 2.
+  bool is_first_pack_pool_object(int tid) const { return first_pack_pool_tids_.count(tid) != 0; }
 
   // --- M2: Symmetric single-copy move primitives & deadlock-free full-duplex PhaseTransitionExecutor ---
   // Move a resident/mapped device object back to host (`dst_tier` = pinned or pageable), syncing D2H before
@@ -223,6 +242,12 @@ class PagedRuntime {
   void trim_host_pool_reclaiming(size_t keep_idle_bytes, VmmStats* stats = nullptr) noexcept;
   // Release every held resident range, newest first (best effort, never throws).
   void retire_resident_holds() noexcept;
+  // The streaming arena moved to a new VA with its first `preserved_bytes` mapped to the same handles in the same order
+  // (ObjectTable::ensure_stream_arena): a weight whose only copy is a valid pool slot inside them keeps that validity
+  // at the new base (its bytes did not move); every other entry is dropped, as a VA change always dropped it.
+  void rebase_single_copy_pool_validity(uintptr_t old_va, size_t preserved_bytes) noexcept;
+  // Pool contents past `mapped_bytes` were unmapped: no entry there is valid any more.
+  void drop_pool_validity_past(size_t mapped_bytes) noexcept;
   void build_decode_pool_layout(const std::vector<StepPiece>& specs,
                                 const std::unordered_set<int>& permanent_fixed_tids,
                                 std::unordered_map<int, PoolSlot>* out_layout,
@@ -262,6 +287,9 @@ class PagedRuntime {
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered
   uint64_t next_kv_draft_epoch_ = 1;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
+  std::unordered_set<int> first_pack_candidates_;         // phase-2 single_copy resident expert groups not yet decided
+  std::unordered_set<int> first_pack_pool_tids_;          // groups place_first_pack_in_pool put in the shared pool
+  size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
   bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
   std::vector<StepPiece> decode_resident_specs_;            // all active decode-resident objects (KV/SC + weights)

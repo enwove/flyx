@@ -2171,6 +2171,12 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       else if (pe.init_res < E) phase_a.push_back(std::move(pe));
       else phase_b.push_back(std::move(pe));
     }
+    // Only a layer packed from the file here (deferred) first-packs its phase-2 single_copy resident groups into the
+    // shared phase pool; a layer the open laid out keeps the fixed-VA session residency such groups always had.
+    for (const auto* layers : {&phase_a, &phase_b}) {
+      for (const PendingExpert& pe : *layers)
+        for (int tid : *pe.tids) rt.adopt_first_pack_candidate(tid);
+    }
 
     // The deferred layers' packer: one WeightLoader over the model's weight descriptions (bind kept a copy,
     // flyx_bmodel::deferred_expert_weights), reading the file as bind's loader does: through the core's reads where
@@ -2240,8 +2246,13 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       // expert_into returns with host objects written and device objects' copies done: only now are they valid.
       for (int gi = 0; gi < n_groups; ++gi) {
         const auto& entry = pe.el.groups[size_t(gi)];
-        if (targets[size_t(gi)].device) st.resident_populated[entry.tid] = entry.slab_bytes;
-        else tbl.add_host_valid_range(entry.tid, 0, entry.slab_bytes);
+        if (targets[size_t(gi)].device) {
+          st.resident_populated[entry.tid] = entry.slab_bytes;
+          // A pool slot is valid (bind and the next plans keep it) only now that its bytes are written.
+          if (tbl.get(entry.tid).is_pool_resident()) rt.mark_runtime_populated(entry.tid, entry.slab_bytes);
+        } else {
+          tbl.add_host_valid_range(entry.tid, 0, entry.slab_bytes);
+        }
         deferred_packed_bytes += entry.packed_bytes;
       }
     };
@@ -2252,7 +2263,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     // groups migrate directly into fixed-VA VRAM with zero host allocation.
     auto copy_packed_layer = [&](PendingExpert& pe) {
       const int n_groups = int(pe.el.groups.size());
-      std::vector<int> pinned_gis, pageable_gis, no_host_gis;
+      std::vector<int> pinned_gis, pageable_gis, no_host_gis, pool_gis;
       size_t total_pinned_bytes = 0;
       for (int gi = 0; gi < n_groups; ++gi) {
         const int tid = (*pe.tids)[size_t(gi)];
@@ -2277,7 +2288,15 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         entry.layout = lo;
         entry.packed_bytes = need;
         entry.slab_bytes = slab_bytes;
-        if (rt.is_session_resident_object(tid)) {
+        if (pe.deferred && rt.is_first_pack_pool_object(tid)) {
+          // Placed in the shared phase pool for this pack: written there below, no host slab.
+          if (!rec.is_pool_resident() || rec.resident_pool_bytes < slab_bytes || rec.has_host_backing()) {
+            throw std::logic_error("paged bind_weights: first-pack group " + rec.name +
+                                   " has no pool slot of its " + std::to_string(slab_bytes) + " B");
+          }
+          entry.gpu_accessible = false;
+          pool_gis.push_back(gi);
+        } else if (rt.is_session_resident_object(tid)) {
           entry.gpu_accessible = false;
           no_host_gis.push_back(gi);
         } else if (rec.host_pageable) {
@@ -2306,6 +2325,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         entry.gpu_accessible = false;
       }
       std::vector<uint8_t*> resident_dst(size_t(n_groups), nullptr);
+      for (int gi : pool_gis) {
+        auto& entry = pe.el.groups[size_t(gi)];
+        resident_dst[size_t(gi)] = tbl.current_device_ptr(entry.tid, 0, entry.slab_bytes);
+        entry.host_ptr = nullptr;
+      }
       for (int gi : no_host_gis) {
         auto& entry = pe.el.groups[size_t(gi)];
         rt.pin_resident_object(entry.tid, entry.slab_bytes);
@@ -2438,6 +2462,20 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       st.expert_layers.push_back(std::move(pe.el));
     };
 
+    // The deferred layers' first-pack groups: one placement for all of them (their slots packed 256 bytes apart, the
+    // granules under them mapped once), before any is written.  Their only copy is the one the packer writes there.
+    {
+      std::vector<std::pair<int, size_t>> first_pack;
+      for (const PendingExpert& pe : deferred_layers)
+        for (int tid : *pe.tids)
+          if (rt.is_first_pack_candidate(tid)) first_pack.push_back({tid, tbl.get(tid).logical_bytes});
+      if (!first_pack.empty()) {
+        const uintptr_t arena_va0 = reinterpret_cast<uintptr_t>(tbl.stream_arena_ptr());
+        rt.place_first_pack_in_pool(first_pack);
+        if (arena_va0 != 0 && reinterpret_cast<uintptr_t>(tbl.stream_arena_ptr()) != arena_va0)
+          m->opened_epoch.fetch_add(1, std::memory_order_relaxed);  // graphs holding the old pool base are stale
+      }
+    }
     queue_deferred_reads();
     for (auto& pe : deferred_layers) {
       copy_packed_layer(pe);
@@ -2493,6 +2531,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       st.hybrid_pool->resume();
     }
   }
+
+  // A candidate no deferred layer packed (none migrated, or its layer was not in the plan's groups) keeps the
+  // fixed-VA session residency it always had.
+  rt.adopt_first_pack_candidates();
 
   // 3. Migrate dense layers 0..P-1 and head (host-backed first, then session-permanent resident).
   for (int pass = 0; pass < 2; ++pass) {
@@ -2584,7 +2626,8 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   }
   for (const auto& el : st.expert_layers) {
     for (const auto& ge : el.groups) {
-      if (!ge.host_ptr && rt.is_session_resident_object(ge.tid)) no_host_resident_total += ge.slab_bytes;
+      if (!ge.host_ptr && (rt.is_session_resident_object(ge.tid) || rt.is_first_pack_pool_object(ge.tid)))
+        no_host_resident_total += ge.slab_bytes;
     }
   }
   WorkingSetFloorResult ws_floor{};
