@@ -539,7 +539,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       }
       continue;
     }
-    shared.before(p0, k);
+    shared.before(k);
     if (shared.node(n, b, fused)) continue;  // (the stack's own node, on every row)
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {

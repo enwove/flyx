@@ -38,11 +38,6 @@ RoundConv round_conv(const Pass& q, int sconv) {
           sc.channels};
 }
 
-bool takes_pending(const flyx_node& n, const Block* b) {
-  return n.kind == FLYX_NODE_RUN && b &&
-         (std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
-}
-
 // A round's table for ShortConv state `sconv` (a block's visit), an entry a row.
 const RelSeq* table_of(const BatchPass& bp, const RelSeq* tables, int sconv) {
   return tables + size_t(sconv) * size_t(bp.seq_rows);
@@ -492,11 +487,6 @@ void rel_draft(SharedRows& sr, std::vector<bool>*) {
   bp.drafted = DraftGroups{int(drafting.size()), int(ends.size()), side ? int(ends.size() / 2) : 0};
 }
 
-// A sublayer's pending ShortConv lands in x ahead of a node that does not take it itself.
-void rel_before(SharedRows& sr, const flyx_plan* p, size_t k) {
-  if (!takes_pending(p->nodes[k], p->block[k])) flush_pending_post_conv(sr.all, true);
-}
-
 // Whether every draft node of a round's plan is DSpark's block.  Its drafts have their probability and margin in a
 // round of several sequences as alone: the block's draft steps write them, in a group of the round's (rel_draft) and
 // by the sequence's own node.  A group of run_batch's own (MTP's steps in lockstep, DFlash's blocks together) leaves
@@ -618,6 +608,6 @@ bool rel_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_p
 
 }  // namespace
 
-const SharedStack kRelStack = {rel_shares, rel_before, rel_node, rel_drafts, rel_draft, rel_context};
+const SharedStack kRelStack = {rel_shares, rel_node, rel_drafts, rel_draft, rel_context};
 
 }  // namespace flyx::cuda

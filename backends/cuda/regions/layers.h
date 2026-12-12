@@ -139,6 +139,11 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused = false);
 void flush_pending_hc_scatter(const Pass& ps);
 void moe_layer(const Pass& ps, const MoeBlock& f, bool fused = false);
 void flush_pending_post_conv(const Pass& ps, bool require_in_x = true);
+// forward_nodes' steps ahead of node i of the plan of cur (regions/plan.cpp; its nodes up to end), whose residual's
+// state is cur.res: what an earlier node left for a later one lands (a sublayer's pending ShortConv, a deferred
+// scatter of the hyper-connections, the rows a mix staged for its body) unless node i is the one that takes it, and
+// cur is told the block after node i (Pass::next_block, next_fused, next_moe, next_attn, next_fused_attn).
+void before_node(Pass& cur, size_t i, size_t end);
 // regions/batch_rel.cpp: a round of several sequences through relative-position attention and MoE blocks.  Their
 // layers run once on every row of the round (rel_attn_layer and moe_layer on SharedRows::all, a pass with
 // Pass::batch set); what reads or writes a sequence's own state runs for each sequence on its rows of that pass, in
@@ -215,8 +220,6 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     rounds', that the sequences are one model's and each there once.  It holds a round to what the stack takes
 //     (its rows, its plans' nodes, no tree, adaptive or relaxed round): launch_batch's own checks of these after
 //     it fail no round of a stack, and are what holds a model without one.
-//   before: forward_nodes' steps ahead of node k of the round's plan p: what an earlier node left for a later one
-//     lands, unless node k is the one that takes it.
 //   node: a node of the stack's on every row of the round, or a node of each sequence's own state that the stack
 //     runs in one launch for all the sequences (false for any other node: run_batch's own blocks, or each
 //     sequence's own).
@@ -229,14 +232,13 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     and margin (rel_draft).
 //   context: the stack's drafter's context node, `at` nodes past the plans' targets' first, for the round's
 //     sequences (false for any other node).
-// before is also where a stack tells its layers the block after node k (Pass::next_block, next_fused, next_moe:
-// hc_before, for what a layer stages for the next one; rel_before tells none).  No hook follows the last node:
-// forward_nodes' steps after a pass's nodes (the joins of its side streams, what is still pending, its stages'
-// ends) have no place in a shared round, whose layers leave nothing for them.
+// Ahead of every node of the round's plan, whichever the stack, run_batch runs forward_nodes' steps ahead of a node
+// on the stack's pass of every row (SharedRows::before: before_node).  Nothing follows the last node: forward_nodes'
+// steps after a pass's nodes (the joins of its side streams, what is still pending, its stages' ends) have no place
+// in a shared round, whose layers leave nothing for them.
 struct SharedRows;
 struct SharedStack {
   bool (*shares)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
-  void (*before)(SharedRows& sr, const flyx_plan* p, size_t k);
   bool (*node)(SharedRows& sr, const flyx_node& n, const Block* b, bool fused);
   bool (*drafts)(SharedRows& sr, size_t i);
   void (*draft)(SharedRows& sr, std::vector<bool>* conf);
@@ -266,14 +268,17 @@ bool shares_round(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen
 // rows run apart: each part has its own, and none sees what another kept): the pass its row-by-row layers take
 // (all: every row, Pass::batch set) and the model's stack with what it keeps through the call: the residual's
 // state between the nodes as a sequence's own pass keeps it (forward_nodes' ResState), the drafter the round's
-// drafting sequences share and those sequences.  before, node, drafts, draft and context are the stack's hooks;
-// without a stack each does nothing, and says false.
+// drafting sequences share and those sequences.  node, drafts, draft and context are the stack's hooks, before is
+// before_node on all; without a stack each does nothing, and says false.
 struct SharedRows {
   explicit SharedRows(const BatchPass& bp);
   SharedRows(const SharedRows&) = delete;
   SharedRows& operator=(const SharedRows&) = delete;
-  void before(const flyx_plan* p, size_t k) {
-    if (stack) stack->before(*this, p, k);
+  // Ahead of node k of the round's plan (all's).  (The side-stream work a layer starts for the block after it,
+  // warm_side's L2 warm-ups and a relative attention's expert guesses, only a pass on its sequence's own stream
+  // starts: the round's stream is not one.)
+  void before(size_t k) {
+    if (stack) before_node(all, k, all.p->nodes.size());
   }
   bool node(const flyx_node& n, const Block* b, bool fused) { return stack && stack->node(*this, n, b, fused); }
   bool drafts(size_t i) { return stack && stack->drafts(*this, i); }

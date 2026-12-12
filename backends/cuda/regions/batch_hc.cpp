@@ -191,28 +191,6 @@ void hc_draft(SharedRows& sr, std::vector<bool>*) {
   });
 }
 
-void hc_before(SharedRows& sr, const flyx_plan* p, size_t k) {
-  // forward_nodes' steps ahead of a node: a scatter left for the next mix lands unless this node is that mix, the
-  // rows a mix staged for its body are gone unless this node is that body, and a node knows the block after it.
-  const flyx_node& n = p->nodes[k];
-  const Block* b = p->block[k];
-  const bool run = n.kind == FLYX_NODE_RUN && b;
-  const auto* hc = run ? std::get_if<HcBlock>(b) : nullptr;
-  const bool takes_scatter =
-      hc && !generic_impl(p->impl[k]) && (hc->phase == FLYX_HC_MIX || hc->phase == FLYX_HC_COLLAPSE);
-  if (!takes_scatter) flush_pending_hc_scatter(sr.all);
-  const bool takes_staged = run && (std::holds_alternative<GdnBlock>(*b) || std::holds_alternative<AttnBlock>(*b) ||
-                                    std::holds_alternative<MlpBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
-  if (!takes_staged) {
-    sr.res.x_staged = false;
-    sr.res.x_staged_moe_q8 = false;
-  }
-  const bool next_run = k + 1 < p->nodes.size() && p->nodes[k + 1].kind == FLYX_NODE_RUN && p->block[k + 1];
-  sr.all.next_block = next_run ? p->block[k + 1] : nullptr;
-  sr.all.next_fused = next_run && !generic_impl(p->impl[k + 1]);
-  sr.all.next_moe = next_run ? std::get_if<MoeBlock>(p->block[k + 1]) : nullptr;
-}
-
 // A mix, scatter, expand or collapse, a PLE block, a gated delta net, an attention or a dense MLP on every row of the
 // round.
 bool hc_node(SharedRows& sr, const flyx_node& n, const Block* b, bool fused) {
@@ -269,6 +247,6 @@ bool hc_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_pa
 
 }  // namespace
 
-const SharedStack kHcStack = {hc_shares, hc_before, hc_node, hc_drafts, hc_draft, hc_context};
+const SharedStack kHcStack = {hc_shares, hc_node, hc_drafts, hc_draft, hc_context};
 
 }  // namespace flyx::cuda

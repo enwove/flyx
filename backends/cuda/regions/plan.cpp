@@ -496,6 +496,65 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 
 namespace {
 
+// A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
+// checkpoint (the drafter's context of the row before it is the residual of every block).
+bool skipped_node(const Pass& ps, size_t i) {
+  const flyx_node& nd = ps.p->nodes[i];
+  return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
+         ps.s->pass_snap < 0;
+}
+
+// The blocks that land a sublayer's pending ShortConv themselves (rel_attn_layer, moe_layer).
+bool takes_post_conv(const flyx_node& n, const Block* b) {
+  return n.kind == FLYX_NODE_RUN && b &&
+         (std::holds_alternative<RelAttnBlock>(*b) || std::holds_alternative<MoeBlock>(*b));
+}
+
+}  // namespace
+
+void before_node(Pass& cur, size_t i, size_t end) {
+  const flyx_plan* p = cur.p;
+  const flyx_node& nd = p->nodes[i];
+  const Block* blk = p->block[i];
+  auto* s = cur.s;
+  if (!takes_post_conv(nd, blk)) flush_pending_post_conv(cur, true);
+  const bool takes_hc_scatter =
+      nd.kind == FLYX_NODE_RUN && blk && p->impl[i] != &kGeneric && std::holds_alternative<HcBlock>(*blk) &&
+      (std::get<HcBlock>(*blk).phase == FLYX_HC_MIX || std::get<HcBlock>(*blk).phase == FLYX_HC_COLLAPSE);
+  if (!takes_hc_scatter) flush_pending_hc_scatter(cur);
+  const bool takes_staged_x =
+      nd.kind == FLYX_NODE_RUN && blk &&
+      (std::holds_alternative<GdnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
+       std::holds_alternative<MlpBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+  if (!takes_staged_x) {
+    cur.res->x_staged = false;
+    cur.res->x_staged_moe_q8 = false;
+  }
+  // (a skipped node reads none of what this one would leave for it)
+  const bool next_is_run = i + 1 < end && p->nodes[i + 1].kind == FLYX_NODE_RUN && p->block[i + 1] != nullptr &&
+                           !skipped_node(cur, i + 1);
+  const bool next_streamed =
+      next_is_run &&
+      ((s->m->offload && s->m->offload->wraps_node(size_t(p->nodes[i + 1].block))) ||
+       (paged::has_paged_weights(s->m) && !paged::is_paged_block_dense_resident(s->m, p->nodes[i + 1].block)));
+  cur.next_block = next_is_run ? p->block[i + 1] : nullptr;
+  cur.next_fused = next_is_run && p->impl[i + 1] != &kGeneric;
+  cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*p->block[i + 1]))
+                     ? &std::get<MoeBlock>(*p->block[i + 1])
+                     : nullptr;
+  cur.next_attn = (next_is_run && !next_streamed && std::holds_alternative<RelAttnBlock>(*p->block[i + 1]))
+                      ? &std::get<RelAttnBlock>(*p->block[i + 1])
+                      : nullptr;
+  // The attention whose norm this node's producers may compute (moe_down's NextNorm): a resident one alone, as a
+  // streamed attention's weights are its own node's lease (LayerRing::archive), whatever of them the ring takes.
+  cur.next_fused_attn = (next_is_run && !next_streamed && p->impl[i + 1] != &kGeneric &&
+                         std::holds_alternative<AttnBlock>(*p->block[i + 1]))
+                            ? &std::get<AttnBlock>(*p->block[i + 1])
+                            : nullptr;
+}
+
+namespace {
+
 bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
 
 bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
@@ -831,13 +890,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   cudaStreamIsCapturing(s->st, &cs);
   const bool prof = s->profile && cs == cudaStreamCaptureStatusNone && begin == 0;
   const size_t nn = end - begin;
-  // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
-  // checkpoint (the drafter's context of the row before it is the residual of every block).
-  auto skipped = [&](size_t i) {
-    const flyx_node& nd = ps.p->nodes[i];
-    return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
-           s->pass_snap < 0;
-  };
+  auto skipped = [&](size_t i) { return skipped_node(ps, i); };
   // The pass's steps, planned once for its nodes (a round runs in none) and admitted against the matching plan's before
   // any of the pass's work -- its stagings, a QSA flush, the scope's tail preload and first pulls, a kernel: a refusal
   // starts nothing (PagedPassScope::admit).
@@ -992,44 +1045,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     }
     if (audit::on())
       if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, ps.rows);
-    const bool takes_pending =
-        nd.kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
-    if (!takes_pending) flush_pending_post_conv(cur, true);
-    const bool takes_hc_scatter =
-        nd.kind == FLYX_NODE_RUN && blk && ps.p->impl[i] != &kGeneric &&
-        std::holds_alternative<HcBlock>(*blk) &&
-        (std::get<HcBlock>(*blk).phase == FLYX_HC_MIX || std::get<HcBlock>(*blk).phase == FLYX_HC_COLLAPSE);
-    if (!takes_hc_scatter) flush_pending_hc_scatter(cur);
-    const bool takes_staged_x =
-        nd.kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<GdnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
-         std::holds_alternative<MlpBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
-    if (!takes_staged_x) {
-      res_state.x_staged = false;
-      res_state.x_staged_moe_q8 = false;
-    }
-    // (a skipped node reads none of what this one would leave for it)
-    const bool next_is_run = i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
-                             ps.p->block[i + 1] != nullptr && !skipped(i + 1);
-    const bool next_streamed =
-        next_is_run &&
-        ((s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block))) ||
-         (paged::has_paged_weights(s->m) && !paged::is_paged_block_dense_resident(s->m, ps.p->nodes[i + 1].block)));
-    cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
-    cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
-    cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
-                       ? &std::get<MoeBlock>(*ps.p->block[i + 1])
-                       : nullptr;
-    cur.next_attn = (next_is_run && !next_streamed && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
-                        ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
-                        : nullptr;
-    // The attention whose norm this node's producers may compute (moe_down's NextNorm): a resident one alone, as a
-    // streamed attention's weights are its own node's lease (LayerRing::archive), whatever of them the ring takes.
-    cur.next_fused_attn = (next_is_run && !next_streamed && ps.p->impl[i + 1] != &kGeneric &&
-                           std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
-                              ? &std::get<AttnBlock>(*ps.p->block[i + 1])
-                              : nullptr;
+    before_node(cur, i, end);
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
       auto staged_node = [&] {
         ps.p->impl[i]->fn(cur, nd, blk);
@@ -1245,11 +1261,7 @@ void forward_layer_major(const Pass& ps) {
   PagedRowPassScope row_scope(bm, &paged_pass);
   row_scope.set_tap_program(ps.p);
   row_scope.attach(res.data(), first.data(), sub_rows_vec.data(), subs);
-  auto takes_pending = [&](size_t i) {
-    const Block* blk = ps.p->block[i];
-    return ps.p->nodes[i].kind == FLYX_NODE_RUN && blk &&
-           (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
-  };
+  auto takes_pending = [&](size_t i) { return takes_post_conv(ps.p->nodes[i], ps.p->block[i]); };
   auto leased_run = [&](size_t i, const auto& run) {
     if (i < nodes && m->offload && ps.p->nodes[i].kind == FLYX_NODE_RUN &&
         m->offload->wraps_node(size_t(ps.p->nodes[i].block))) {
