@@ -98,13 +98,8 @@ void hc_draft(SharedRows& sr, std::vector<bool>*) {
   const BatchPass& bp = sr.bp;
   const std::vector<size_t>& drafting = sr.drafting;
   if (drafting.empty()) return;
-  abreast(bp, drafting.size(), !generic_impl(bp.seq[drafting[0]].p->impl[0]), [&](size_t j, cudaStream_t on) {
-    const Pass& q = bp.seq[drafting[j]];
-    Pass own = q;
-    own.v = rows_of(q.s);
-    own.v.L.st = on;
-    q.p->impl[0]->fn(own, q.p->nodes[0], q.p->block[0]);
-  });
+  abreast(bp, drafting.size(), !generic_impl(bp.seq[drafting[0]].p->impl[0]),
+          [&](size_t j, cudaStream_t on) { own_node(bp.seq[drafting[j]], 0, on); });
 }
 
 // A mix, scatter, expand or collapse, a PLE block, a gated delta net, an attention or a dense MLP on every row of the

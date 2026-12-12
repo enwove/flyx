@@ -81,6 +81,13 @@ void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const
             direct ? kSkipIfStopped : kSkipNever, st);
 }
 
+void own_node(const Pass& ps, size_t k, cudaStream_t st) {
+  Pass own = ps;
+  own.v = rows_of(ps.s);
+  own.v.L.st = st;
+  ps.p->impl[k]->fn(own, ps.p->nodes[k], ps.p->block[k]);
+}
+
 void attn_seq(const BatchPass& bp, size_t i, const AttnBlock& a, float* part, const Launch& L) {
   const RowView& v = bp.v;
   const Pass& ps = bp.seq[i];
@@ -326,11 +333,7 @@ void draft_block_rows(const BatchPass& bp, const DFlashBlock& b, const std::vect
   for (size_t off = 0; off < members.size();) {
     const size_t n = std::min(max_group, members.size() - off);
     if (n < 2) {
-      const Pass& ps = bp.seq[members[off]];
-      Pass own = ps;
-      own.v = rows_of(ps.s);
-      own.v.L.st = st;
-      ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
+      own_node(bp.seq[members[off]], 0, st);
       ++off;
       continue;
     }
@@ -544,34 +547,21 @@ void run_batch(const BatchPass& bp, BatchPart part) {
         continue;
       }
     }
-    for (size_t k = 0; k < ts; ++k) {
-      Pass own = ps;
-      own.v = rows_of(ps.s);
-      own.v.L.st = bp.v.L.st;
-      ps.p->impl[k]->fn(own, ps.p->nodes[k], ps.p->block[k]);
-    }
+    for (size_t k = 0; k < ts; ++k) own_node(ps, k, bp.v.L.st);
   }
   if (mtp_members.size() >= 2) {
     const bool fused = !generic_impl(bp.seq[mtp_members[0]].p->impl[0]);
     mtp_draft_rows(bp, *mtp_blk, mtp_members, fused);
     for (size_t idx : mtp_members) has_conf[idx] = false;
   } else if (mtp_members.size() == 1) {
-    const Pass& ps = bp.seq[mtp_members[0]];
-    Pass own = ps;
-    own.v = rows_of(ps.s);
-    own.v.L.st = bp.v.L.st;
-    ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
+    own_node(bp.seq[mtp_members[0]], 0, bp.v.L.st);
   }
   if (dflash_members.size() >= 2) {
     const bool fused = !generic_impl(bp.seq[dflash_members[0]].p->impl[0]);
     draft_block_rows(bp, *dflash_blk, dflash_members, fused);
     for (size_t idx : dflash_members) has_conf[idx] = false;
   } else if (dflash_members.size() == 1) {
-    const Pass& ps = bp.seq[dflash_members[0]];
-    Pass own = ps;
-    own.v = rows_of(ps.s);
-    own.v.L.st = bp.v.L.st;
-    ps.p->impl[0]->fn(own, ps.p->nodes[0], ps.p->block[0]);
+    own_node(bp.seq[dflash_members[0]], 0, bp.v.L.st);
   }
   shared.draft(&has_conf);
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).

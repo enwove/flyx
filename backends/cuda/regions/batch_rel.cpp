@@ -442,11 +442,7 @@ void rel_draft(SharedRows& sr, std::vector<bool>*) {
     if (ends[k] - at >= 2) {
       dspark_draft_group(bp, b, drafting.data() + at, int(ends[k] - at), fused, st, int(at), row0[k]);
     } else {  // a block of its own, as its plan runs it
-      const Pass& q = bp.seq[drafting[at]];
-      Pass own = q;
-      own.v = rows_of(q.s);
-      own.v.L.st = st;
-      q.p->impl[0]->fn(own, q.p->nodes[0], q.p->block[0]);
+      own_node(bp.seq[drafting[at]], 0, st);
     }
   }
   if (side) {

@@ -380,6 +380,10 @@ void compact_path(const Pass& ps);
 // the other on the round's stream.  Every round's choice of tokens (head_rows) and the hyper-connection stack's
 // launches of a sequence (gdn_seqs, attn_seqs, its drafts).
 void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
+// own_node: node k of a round's sequence's plan (ps's) as the sequence's own round runs it, on its own buffers and
+// scratch (rows_of) on stream st: a drafter's node, or a node ahead of the target, that the round does not run for
+// several sequences together.
+void own_node(const Pass& ps, size_t k, cudaStream_t st);
 // What of a gated delta net and an attention reads or writes sequence i's own state in a round of several
 // sequences, on its rows of the round's in-projection (BatchPass::v), as a round of its own runs it, on L's stream:
 // for run_batch's own blocks (gdn_rows, attn_rows: the sequences one after the other on the round's stream) and the
