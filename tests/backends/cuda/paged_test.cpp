@@ -5790,6 +5790,100 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
   }
 }
 
+// Growing the shared pool past its VA reservation moves the arena to a new VA. The granules move with it in order,
+// so a single-copy resident weight that keeps its slot keeps its bytes: it has no host copy to be reloaded from.
+void test_arena_va_move_keeps_single_copy_pool_contents() {
+  using namespace flyx::interfaces;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+  const size_t head_b = 2 * g;
+  const size_t expert_b = 24 * g;  // all four resident need more VA than the load plan reserved
+
+  ResourceManifest m;
+  auto add_obj = [&](const char* name, ObjectKind kind, int exp, size_t bytes) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {kind == ObjectKind::head_weights ? OwnerKind::model : OwnerKind::layer, 0};
+    o.part = exp;
+    o.expert_first = uint32_t(exp);
+    o.expert_count = (kind == ObjectKind::expert_group) ? 1u : 0u;
+    o.bytes = bytes;
+    o.key = default_object_key(kind, o.owner, exp);
+    return m.add_object(o);
+  };
+  const int o_head = add_obj("head", ObjectKind::head_weights, 0, head_b);
+  std::vector<int> o_exp;
+  for (int i = 0; i < 4; ++i) {
+    o_exp.push_back(add_obj(("expert_" + std::to_string(i)).c_str(), ObjectKind::expert_group, i, expert_b));
+  }
+  // One object a step: the load plan streams them one at a time, so the VA it reserves holds only a few of them.
+  m.visits = int(m.objects.size());
+  for (const auto& o : m.objects) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.visit = o.id;
+    st.physical_layer = o.id;
+    st.rows = 1;
+    st.uses.push_back({o.id, 0, o.bytes, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(std::move(st));
+  }
+
+  ManifestRequest req_load;
+  req_load.phase = ManifestPhase::prefill;
+  req_load.rows = 1;
+  req_load.pass_rows = 1;
+  flyx::plan::WalkPlan wp_load = flyx::plan::floor_plan(m);
+  const auto wr_load = flyx::plan::walk(m, wp_load);
+  EXPECT(wr_load.valid);
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_load, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  rt.load_plan(flat_load.c_plan());
+
+  std::vector<int> tids(m.objects.size(), -1);
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    tids[i] = rt.find_object_by_key(m.objects[i].key);
+    EXPECT(tids[i] >= 0);
+    rt.objects().ensure_host_backing_range(tids[i], 0, size_t(m.objects[i].bytes), HostTier::pinned);
+    std::memset(rt.objects().get(tids[i]).host_ptr(), int(0x30 + i), size_t(m.objects[i].bytes));
+    rt.objects().add_host_valid_range(tids[i], 0, size_t(m.objects[i].bytes));
+  }
+
+  auto publish_decode = [&](const std::vector<int>& res_ids) {
+    flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
+    wp.keep.assign(m.objects.size(), flyx::plan::Keep::host_read);
+    wp.ownership.assign(m.objects.size(), flyx::plan::OwnershipPolicy::single_copy);
+    wp.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+    for (int id : res_ids) {
+      wp.keep[size_t(id)] = flyx::plan::Keep::resident;
+      wp.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_NONE);
+    }
+    const auto wr = flyx::plan::walk(m, wp);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = ManifestPhase::decode;
+    req.rows = 1;
+    req.pass_rows = 1;
+    const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    rt.load_plan(flat.c_plan());
+  };
+
+  const int tid_head = tids[size_t(o_head)];
+  publish_decode({o_head});
+  EXPECT(!rt.objects().get(tid_head).has_host_backing());
+  EXPECT(rt.is_pool_contents_valid(tid_head, head_b));
+  const uintptr_t va_small = uintptr_t(rt.objects().stream_arena_ptr());
+  const size_t off_head = rt.objects().get(tid_head).resident_pool_offset;
+
+  publish_decode({o_head, o_exp[0], o_exp[1], o_exp[2], o_exp[3]});
+  EXPECT(uintptr_t(rt.objects().stream_arena_ptr()) != va_small);  // the case under test: the arena moved
+  EXPECT(rt.objects().get(tid_head).resident_pool_offset == off_head);
+  EXPECT(rt.is_pool_contents_valid(tid_head, head_b));
+  std::vector<uint8_t> back(head_b, 0);
+  CK(cudaMemcpy(back.data(), rt.resident_device_ptr(tid_head), head_b, cudaMemcpyDeviceToHost));
+  EXPECT(back == std::vector<uint8_t>(head_b, uint8_t(0x30)));
+}
+
 }  // namespace
 
 void test_m4_1_host_transfer_engine_wc_and_cached() {
@@ -6332,6 +6426,7 @@ int main() {
   run("test_m2_dual_full_seesaw_10_rounds_crc32", test_m2_dual_full_seesaw_10_rounds_crc32);
   run("test_m3_single_copy_release_on_move_and_kv_reuse", test_m3_single_copy_release_on_move_and_kv_reuse);
   run("test_p4b_inplace_decode_pool_slot_reuse", test_p4b_inplace_decode_pool_slot_reuse);
+  run("test_arena_va_move_keeps_single_copy_pool_contents", test_arena_va_move_keeps_single_copy_pool_contents);
   run("test_m4_1_host_transfer_engine_wc_and_cached", test_m4_1_host_transfer_engine_wc_and_cached);
   run("test_m4_4_sparse_kv_fetcher_bit_exact", test_m4_4_sparse_kv_fetcher_bit_exact);
   run("test_m4_4_sparse_kv_fetcher_preserves_inflight_tail_ring",

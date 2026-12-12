@@ -10,8 +10,8 @@ namespace flyx::bench {
 struct FileMatrix {
   int dtype, N, K;  // flyx_dtype, the matrix's rows (output columns) and K
 };
-// The 2-D tensors of a model file (GGUF or .flyx) a GEMM multiplies: every one but an embedding that is not the
-// head too.  False and *err: the file could not be read.
+// The 2-D tensors of a model file (GGUF or .flyx), or of a file that holds a drafter alone, a GEMM multiplies: every
+// one but an embedding that is not the head too.  False and *err: the file could not be read.
 bool file_matrices(const std::string& path, std::vector<FileMatrix>* out, std::string* err);
 
 struct FileExperts {

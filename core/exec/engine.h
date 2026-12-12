@@ -429,6 +429,10 @@ class Engine {
   const std::string& refused() const { return plans_.refused; }
   const EngineOptions& options() const { return opt_; }
   int width() const { return plans_.widest(); }  // the widest round
+  // The rows a round of several sessions of the loaded model takes in all (a session's own round FLYX_MAX_ROWS at
+  // most): what the backend says of the model it opened (flyx_backend_api::batch_rows, asked once a load, which
+  // fails on an answer outside FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS), FLYX_MAX_ROWS where it says nothing.
+  int batch_rows() const { return batch_rows_; }
   // The rounds to choose from: round i verifies widths()[i] drafts of drafter round_drafters()[i] (-1: none), as a
   // tree when round_trees()[i], and costs round_ms()[i] at a context of round_ms_at() tokens and
   // round_ms_per_token()[i] more for every token past it (from a second timing at round_ms_again_at() tokens where a
@@ -584,10 +588,10 @@ class Engine {
                                  const flyx_seq_layout* layout = nullptr);
   bool publish_load_resource_manifest(std::string* err = nullptr, bool publish_initial_decode = true);
   // The primary session's K/V geometry for the load's manifests (ABI 113 seq_kv_geometry, core/exec/seq_geometry.h):
-  // on the unified manifest load alone, asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as
-  // load_kv_geometry_, asked again only when the layout or the backend model changed.  Any other load asks nothing and
-  // keeps no snapshot (its manifests keep the static sizing).  false: *err says why; nothing may be reserved or
-  // published from a manifest without it.
+  // asked under FLYX_PAGED_KV_OWNER on `layout` (null: as reserve's) and kept as load_kv_geometry_, asked again only
+  // when the layout or the backend model changed.  The unified manifest load requires it: false, *err says why, and
+  // nothing may be reserved or published from a manifest without it.  Any other load keeps it where it pages a cache
+  // (kv_geometry_bound) and otherwise keeps no snapshot (its manifests keep the static sizing).
   bool refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string* err);
   // Publishes one prefill pass's step lists.  Fatal (F-12): false with *err when the hand plan is refused for
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
@@ -609,9 +613,13 @@ class Engine {
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
   bool unified_loop_available() const;
   // The load took the unified manifest route (unified_manifest_load_): its manifests are sized from the primary
-  // session's K/V geometry, the only load whose sessions carry a bound K/V geometry.  Any other load keeps the
-  // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
+  // session's K/V geometry, which it requires.
   bool unified_manifest_load() const { return unified_manifest_load_; }
+  // The load's manifests are sized from the primary session's K/V geometry (refresh_load_kv_geometry): the unified
+  // manifest load's, and another route's where the backend binds the paged K/V slots in a session's own layout.  Its
+  // sessions are quoted for their own geometry and their requests carry it (unified_session_binding).  Any other
+  // load keeps the static sizing, even where the unified loop runs on it (the CPU reference backend's among them).
+  bool kv_geometry_bound() const { return unified_manifest_load_ || load_kv_geometry_.get() != nullptr; }
   exec::LoopContext make_unified_loop_context();
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
@@ -1482,6 +1490,7 @@ class Engine {
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
+  int batch_rows_ = FLYX_MAX_ROWS;          // batch_rows()
   std::vector<double> round_ms_per_token_;  // ... more for every token of context past round_ms_at_
   mutable SharedTokens round_tokens_;
   mutable RoundCosts round_costs_, lookup_costs_;  // round_costs(), lookup_costs()
@@ -1798,8 +1807,8 @@ class Engine {
   bool unified_manifest_ready_ = false;
   // The load takes the unified manifest route (load_impl's use_unified_manifest_load): its manifests are sized from
   // the primary session's K/V geometry, and a tree's prefill and decode manifests are required.  Every other load
-  // (legacy flags, a backend without the exact load, FLYX_USE_NEW_PLANNER) keeps the static sizing and publishes
-  // nothing where the model states nothing, as before.
+  // (legacy flags, a backend without the exact load, FLYX_USE_NEW_PLANNER) takes the geometry only where the backend
+  // pages a cache (kv_geometry_bound), and publishes nothing where the model states nothing, as before.
   bool unified_manifest_load_ = false;
   // The load's immutable K/V geometry snapshot (refresh_load_kv_geometry): what build_adjusted_manifest gives a request
   // that names no geometry.  Dropped whenever the backend model is closed (invalidate_new_planner_wall_quotes).

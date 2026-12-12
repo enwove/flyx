@@ -217,6 +217,7 @@ void test_gemm_round() {
       g_fail += !same;
     };
     for (int rows : {17, 31, 32, 33, 48, 64}) {
+      if (!g_long_cases && rows != 17 && rows != 33 && rows != 64) continue;  // (long cases: 31, 32 and 48 rows)
       same_as_one("bf16 (the round's dispatch)", rows,
                   [&](int n, bool acc) { gemm(dx, s.K, dw, s.N, s.K, dy, s.N, n, acc, LR); },
                   [&](int r, bool acc) { gemm(dx + size_t(r) * s.K, s.K, dw, s.N, s.K, d1, s.N, 1, acc, TL); });
@@ -266,7 +267,9 @@ void test_gemm_round() {
     std::printf("  %-4s bf16 %d x %d, a prefill pass of %d rows: %d rows' bits differ from the row alone\n",
                 differ > 0 ? "ok" : "FAIL", s.N, s.K, rows, differ);
     g_fail += differ == 0;
-    if (s.K % 32 == 0) {  // a drafting pass: bf16 inputs, against linear_a16; each configuration the same bits again
+    // a drafting pass (DV's canvas alone, with DV's family in the long cases): bf16 inputs, against linear_a16; each
+    // configuration the same bits again
+    if (g_long_cases && s.K % 32 == 0) {
       std::vector<uint16_t> store;
       const Vec w = down_bf16(dw, size_t(s.N) * s.K);
       auto t = view_of(w, &store, s.N, s.K);
@@ -360,6 +363,7 @@ void test_gemm_draft_tables() {
               "K = 4096), %d not\n", wrong == 0 ? "ok" : "FAIL", tunings.size(), checked, gemm_draft_chunks(32),
               gemm_draft_chunks(4096), wrong);
   g_fail += wrong != 0;
+  if (!g_long_cases) return;  // the launches are DV's canvas (dv_context's alone): with DV's family
   // The launches: under the tables whose kernels this build has for the GPU (a release build: those of its
   // architecture, gemm_tuning_compiled_for; every table otherwise).
   cudaDeviceProp prop{};

@@ -235,13 +235,13 @@ struct Session::EngineAdmission final : AdmissionPorts {
     bill->layout.paged_kv = paged_kv;
     bill->sizing_epoch = e.session_bill_epoch_;
     flyx_seq_size size{};
-    if (e.unified_manifest_load() && seq_kv_geometry_available(e.api())) {
+    if (e.kv_geometry_bound() && seq_kv_geometry_available(e.api())) {
       std::string why;
       if (!query_seq_geometry(e.api(), e.bmodel(), bill->layout, &size, geometry, &why))
         return *err = std::move(why), false;
     } else if (e.api()->seq_size(e.bmodel(), &bill->layout, &size) != 0) {
-      // The static sizing: a load that is not the unified manifest load (its manifests keep the static sizing, so
-      // the session carries no bound geometry), or a backend without the optional geometry.  Its bill alone.
+      // The static sizing: a load whose manifests keep it (Engine::kv_geometry_bound: the session carries no bound
+      // geometry), or a backend without the optional geometry.  Its bill alone.
       const char* detail = e.api()->last_error();
       return *err = std::string("seq_size: ") + (detail && *detail ? detail : "refused"), false;
     } else {
@@ -660,6 +660,7 @@ void Session::advanced(const std::vector<int32_t>& prompt, int pos,
 void Session::record(const flyx_round_result& r, int round) {
   if (trace) trace->push_back(r);
   if (trace && trace_rounds) trace_rounds->push_back(round);
+  if (trace && trace_ms) trace_ms->push_back(os::now_ms());
   tokens_.insert(tokens_.end(), r.tokens, r.tokens + r.n_tokens);
   state_pos_ = r.position;
 }

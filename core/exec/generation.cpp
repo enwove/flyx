@@ -1704,8 +1704,8 @@ bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
   return !out->empty();
 }
 
-void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
-  s_->rounds().commit(choice, in_flight_);
+void Generation::commit_round(const RoundChoice& choice, NextRound* out, int room) {
+  s_->rounds().commit(choice, in_flight_, room);
   prepare_round(choice, every_, false, &out->g, &out->plan);
   out->round = choice;
   out->rows = choice.width + 1;
@@ -1995,9 +1995,9 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
   sb.speculation = (e.drafter() != "none" && e.model().drafters() > 0);
   sb.expert_group_size = e.default_expert_group_size();
   // The geometry the session's sequence was made with, frozen there (null: the static sizing); never asked again
-  // here.  Bound only on the unified manifest load, whose manifests are sized from it: any other load keeps the
-  // static sizing (its sessions carry no geometry), even where the unified loop runs on it.
-  sb.kv_geometry = e.unified_manifest_load() ? s.kv_geometry() : nullptr;
+  // here.  Bound where the load's manifests are sized from the K/V geometry (Engine::kv_geometry_bound): any other
+  // load keeps the static sizing (its sessions carry no geometry), even where the unified loop runs on it.
+  sb.kv_geometry = e.kv_geometry_bound() ? s.kv_geometry() : nullptr;
   // A bound geometry sizes every manifest from the session's own layout, so the binding asks for that layout's
   // capacity (Session::capacity()), not the engine's; no geometry keeps the engine's (the static sizing).
   sb.context_cap = unified_session_context_cap(sb.kv_geometry.get(), s.capacity(), e.options().max_ctx);

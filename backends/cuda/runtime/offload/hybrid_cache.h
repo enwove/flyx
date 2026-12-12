@@ -39,18 +39,21 @@ struct HybridTakeEntry {
   }
 };
 
-// Kernel dispatch knobs that affect calibrate_take's round timings: fused vs unfused round GEMM, moe_dp4a override, and
-// the active GEMM tuning table name (empty or "defaults" for built-in defaults).
+// Kernel dispatch knobs that affect calibrate_take's round timings: fused vs unfused round GEMM, moe_dp4a override, the
+// active GEMM tuning table name (empty or "defaults" for built-in defaults), and the options moe_expert_tasks and
+// moe_expert_spread (-1: that table's rules).
 struct HybridCacheKernel {
   bool fusion = true;
   int moe_dp4a = -1;
   std::string tuning;
+  int moe_expert_tasks = -1, moe_expert_spread = -1;
 };
 
 // "0": none; "auto": the cache's own folder (beside the decode profiles); else that folder.
 std::filesystem::path hybrid_cache_folder(const std::string& option);
 // The key: the machine's identity (the GPU, its PCI slot and driver, the CPU and the workers it runs; the caller's
-// text), the kernel configuration (fusion, moe_dp4a, active tuning table) and the shapes the model's layers calibrate.
+// text), the kernel configuration (fusion, moe_dp4a, the whole-expert options, active tuning table) and the shapes
+// the model's layers calibrate.
 uint64_t hybrid_cache_key(const std::string& machine, const HybridCacheKernel& kernel,
                           const std::vector<HybridTakeEntry>& shapes);
 std::filesystem::path hybrid_cache_file(const std::filesystem::path& folder, uint64_t key);

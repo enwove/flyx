@@ -24,6 +24,7 @@
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
+#include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -311,11 +312,6 @@ constexpr int kWarpTokens = kBT / 4, kWarpRows = kBR / 2;
 constexpr int kMmaTokens = kWarpTokens / 16, kMmaRows = kWarpRows / 8;
 constexpr int kK64 = 2;                  // 64-value MMA steps a stage (128 values of K)
 constexpr int kScaleSlots = (kStages + 2) / 2;  // a 16-byte column of scales serves two stages
-
-struct alignas(64) TmaDesc {
-  unsigned long long w[16];
-};
-static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
 
 struct Params {
   TmaDesc a_codes, a_scales, b_codes[2], b_scales[2];
@@ -607,9 +603,6 @@ __global__ void __launch_bounds__(kThreads, 1) k_gemm_w4a4_tma(const __grid_cons
     }
 }
 
-using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
-                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
-                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
 EncodeFn encode_fn() {
   static const EncodeFn f = [] {
     void* q = nullptr;
@@ -623,7 +616,6 @@ EncodeFn encode_fn() {
   }();
   return f;
 }
-// A byte matrix [rows][cols] (cols bytes a row), boxes of [box_r][box_c]; rows past the matrix read as zeros.
 bool map_2d(TmaDesc* d, const void* base, uint64_t cols, uint64_t rows, uint32_t box_c, uint32_t box_r,
             CUtensorMapSwizzle swizzle, CUtensorMapL2promotion promo) {
   const EncodeFn f = encode_fn();

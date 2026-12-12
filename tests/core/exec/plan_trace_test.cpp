@@ -771,7 +771,7 @@ void real_load_trace_success_and_off() {
     std::vector<std::vector<RoundCandidate>> sessions = {{c0}, {c1}};
     plan::PickScratch bscratch;
     plan::NoPlanReason refusal = plan::NoPlanReason::none;
-    const auto empty_batches = plan_batches(bcm, sessions, &bscratch, &refusal);
+    const auto empty_batches = plan_batches(bcm, sessions, FLYX_MAX_ROWS, &bscratch, &refusal);
     check(empty_batches.empty() && refusal == plan::NoPlanReason::no_table,
           "BatchCostModel refuses fused batch with no_table when fused PlanPrices missing (zero fallback)");
 
@@ -813,7 +813,7 @@ void real_load_trace_success_and_off() {
 
       bcm.attach_fused_plan_prices(fused_prices);
       refusal = plan::NoPlanReason::none;
-      const auto batches = plan_batches(bcm, sessions, &bscratch, &refusal);
+      const auto batches = plan_batches(bcm, sessions, FLYX_MAX_ROWS, &bscratch, &refusal);
       std::string miss;
       for (const auto& ev : bscratch.evaluated) {
         if (!ev.ok && !ev.missing.empty()) {

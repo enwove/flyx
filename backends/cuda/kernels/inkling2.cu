@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 #include <cooperative_groups.h>
 
@@ -19,6 +20,12 @@
 #include "backends/cuda/variants/prefill_shapes.h"
 
 namespace flyx::cuda {
+
+bool rel_far_pass(const Launch& L, int position, int rows, int rel_extent, int window) {
+  const long long far_keys = (long long)position + rows - rel_extent, pairs = opts(L).attn_far_pairs;
+  return window <= 0 && rel_extent > 0 && far_keys > 0 && pairs > 0 && rows * far_keys >= pairs;
+}
+
 namespace {
 
 // ---- softcap_rows -------------------------------------------------------------------------
@@ -70,19 +77,20 @@ struct RowSpan {
     else cooperative_groups::this_cluster().sync();
 #endif
   }
-  // The copy of the shared array a in the block of the row's thread t.
+  // The copy of the shared array a in the row's block b.
   template <class T>
-  __device__ static T* of_thread(T* a, int t) {
+  __device__ static T* of_block(T* a, int b) {
     if constexpr (CL == 1) return a;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    else return cooperative_groups::this_cluster().map_shared_rank(a, t / kThreads);
+    else return cooperative_groups::this_cluster().map_shared_rank(a, b);
 #else
     else return a;  // CL > 1 kernels are stubs in this image.
 #endif
   }
 };
 
-// block512_sum over the row of RowSpan<CL>: the same warp sums added in the same order.
+// block512_sum over the row of RowSpan<CL>: the same warp sums added in the same order.  A warp writes its sum to
+// every block's copy before the barrier, so no block reads another's shared memory after it.
 template <int CL>
 __device__ __forceinline__ float row512_sum(float v) {
   if constexpr (CL == 1) {
@@ -91,9 +99,9 @@ __device__ __forceinline__ float row512_sum(float v) {
     __shared__ float sh[16];
     const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
     v = warp_sum(v);
-    if (lane == 0) sh[warp] = v;
+    if (lane < CL) RowSpan<CL>::of_block(sh, lane)[warp] = v;
     RowSpan<CL>::sync();
-    const float t = lane < 16 ? RowSpan<CL>::of_thread(sh, lane * 32)[lane] : 0.f;
+    const float t = lane < 16 ? sh[lane] : 0.f;
     return warp_sum(t);
   }
 }
@@ -159,56 +167,58 @@ __device__ __forceinline__ void attn_res_dot_batch(const T* src, const T* querie
   }
 }
 
-// Lean (option attn_res_lean, four queries): one load a lane at a time, so that two blocks of 512 threads fit an SM.
-// The batch groups loads only: the same sums in the same order.
-template <bool Lean, class T, int NQ>
+// The loads a lane has in flight at once (the batch groups loads only: the same sums in the same order).  Lean
+// (option attn_res_lean, four queries): one load a lane at a time, so that two blocks of 512 threads fit an SM.
+// Else few enough to bound the live float4s when several queries share the same state load; more in a round's
+// fused boundary (Fused), where a batch is a memory round trip the whole round waits for.
+template <int NQ, bool Lean, bool Fused>
+constexpr int kAttnResDotBatch = Lean ? (NQ == 4 ? 1 : 2) : Fused ? (NQ == 4 ? 6 : 9) : NQ == 1 ? 6 : 3;
+
+template <int Batch, class T, int NQ>
 __device__ __forceinline__ void attn_res_state_dots(const T* src, const T* queries, int count, int lane,
                                                     float& ss, float (&dq)[NQ]) {
-  // Bound the number of live float4s when several queries share the same state load.
-  constexpr int batch = Lean ? (NQ == 4 ? 1 : 2) : NQ == 1 ? 6 : 3;
   int i = lane;
-  for (; i < count - 32 * (batch - 1); i += 32 * batch)
-    attn_res_dot_batch<batch>(src, queries, count, i, ss, dq);
+  for (; i < count - 32 * (Batch - 1); i += 32 * Batch)
+    attn_res_dot_batch<Batch>(src, queries, count, i, ss, dq);
   for (; i < count; i += 32) attn_res_dot_batch<1>(src, queries, count, i, ss, dq);
 }
 
-// CL > 1 (RowSpan): each state's values stay in the block of the warp that took them and every block copies all M,
-// so each takes the same softmax.
-template <int NQ, int CL = 1, bool Lean = false, class RowT = AttnResRow>
+// CL > 1 (RowSpan): the warp that took a state writes its values to every block's copy before the barrier, so each
+// block takes the same softmax from its own shared memory and none reads another's after the barrier.  Fused: the
+// fused boundary's load batches (kAttnResDotBatch).
+template <int NQ, int CL = 1, bool Lean = false, bool Fused = false, class RowT = AttnResRow>
 __device__ __forceinline__ void attn_res_weights(const RowT& row, int M, const float* queries, int H,
                                                  bool vec4, float (&alpha)[NQ][kMaxResStates]) {
   const int lane = threadIdx.x & 31, warp = RowSpan<CL>::tid() >> 5;
-  __shared__ float inv_own[kMaxResStates], dots[CL > 1 ? NQ : 1][kMaxResStates], inv_all[CL > 1 ? kMaxResStates : 1];
-  float* inv = inv_own;
-  float (*raw)[kMaxResStates] = CL > 1 ? dots : alpha;
+  __shared__ float inv[kMaxResStates];
+  constexpr int batch = kAttnResDotBatch<NQ, Lean, Fused>;
   const float inv_sqrt_h = rsqrtf(float(H));
   for (int m = warp; m < M; m += 16) {
     const float* src = row.state(m);
     float ss = 0.f, dq[NQ]{};
     if (vec4)
-      attn_res_state_dots<Lean>(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
-                                H / 4, lane, ss, dq);
+      attn_res_state_dots<batch>(reinterpret_cast<const float4*>(src), reinterpret_cast<const float4*>(queries),
+                                 H / 4, lane, ss, dq);
     else
-      attn_res_state_dots<Lean>(src, queries, H, lane, ss, dq);
+      attn_res_state_dots<batch>(src, queries, H, lane, ss, dq);
     const float inv_rms = rsqrtf(warp_sum(ss) / float(H) + 1e-6f);
     const float scale = inv_rms * inv_sqrt_h;
-    if (lane == 0) inv[m] = inv_rms;
+    if constexpr (CL == 1) {
+      if (lane == 0) inv[m] = inv_rms;
+    } else {
+      if (lane < CL) RowSpan<CL>::of_block(inv, lane)[m] = inv_rms;
+    }
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
       const float dot = warp_sum(dq[q]) * scale;
-      if (lane == 0) raw[q][m] = dot;
+      if constexpr (CL == 1) {
+        if (lane == 0) alpha[q][m] = dot;
+      } else {
+        if (lane < CL) RowSpan<CL>::of_block(&alpha[0][0], lane)[q * kMaxResStates + m] = dot;
+      }
     }
   }
   RowSpan<CL>::sync();
-  if constexpr (CL > 1) {
-    for (int k = threadIdx.x; k < (NQ + 1) * M; k += blockDim.x) {
-      const int q = k / M, m = k % M, owner = (m % 16) * 32;  // state m: warp m % 16
-      if (q < NQ) alpha[q][m] = RowSpan<CL>::of_thread(&dots[0][0], owner)[q * kMaxResStates + m];
-      else inv_all[m] = RowSpan<CL>::of_thread(inv_own, owner)[m];
-    }
-    inv = inv_all;
-    __syncthreads();
-  }
 
   // One warp per query evaluates the independent exponentials together. Both folds broadcast
   // exactly the M real states in ascending order, including when a lane owns a second state.
@@ -243,13 +253,15 @@ __device__ __forceinline__ void attn_res_add(float a, float4 v, float4& sum) {
   sum.w = __fmaf_rn(a, v.w, sum.w);
 }
 
-// The dot phase has finished reading cur. Each mixing thread owns its channels for the
-// whole state sweep, so it can replace them in-place with query zero in the fused kernel.
-template <int CL, class T, int NQ, class RowT = AttnResRow>
+// Every query's mix of the row's values tid + 512 k (T float4: four channels a value): a thread sums its values
+// over the M states in order, the first query's to out0, the others' to out (a query's rows query_stride values
+// apart; null: nowhere).
+// batch: the states whose loads a thread has in flight at once (the same sums in the same order).
+// also: the same mixed values in shared memory too, query q's at also + q count (null: not).
+template <int CL, int batch, class T, int NQ, class RowT = AttnResRow>
 __device__ __forceinline__ void attn_res_mix_channels(const RowT& row, int M, int count,
                                                       const float (&alpha)[NQ][kMaxResStates],
-                                                      T* out0, T* out, size_t query_stride) {
-  constexpr int batch = 4;
+                                                      T* out0, T* out, size_t query_stride, T* also = nullptr) {
   for (int i = RowSpan<CL>::tid(); i < count; i += 512) {
     T mix[NQ]{};
     for (int m = 0; m < M; m += batch) {
@@ -278,20 +290,76 @@ __device__ __forceinline__ void attn_res_mix_channels(const RowT& row, int M, in
         for (int q = 1; q < NQ; ++q) out[size_t(q) * query_stride + i] = mix[q];
       }
     }
+    if (also) {
+#pragma unroll
+      for (int q = 0; q < NQ; ++q) also[q * count + i] = mix[q];
+    }
   }
 }
 
-template <int NQ, int CL = 1, bool Lean = false, class RowT = AttnResRow>
+// A norm's mixes (the fused boundary's): every query's mix of the row's channels tid + 512 u, the channels rmsnorm
+// gives the thread, so the thread that squares a channel has mixed it: no barrier and no read of another thread's
+// values between the mix and the row's sum.  The first query's stay in mix0; the others' go to out (a query's rows
+// row.stride apart; null: nowhere).  attn_res_mix_channels' sums, a channel at a time.
+template <int NQ, int U, int CL>
+__device__ __forceinline__ void attn_res_mix_own(const AttnResRow& row, int M, int H,
+                                                 const float (&alpha)[NQ][kMaxResStates], float (&mix0)[U],
+                                                 float* out) {
+  constexpr int batch = U > 5 ? 4 : 8;  // the states in flight at once: 40 values a thread at either unroll
+  const int tid = RowSpan<CL>::tid();
+  float mix[NQ][U];
+#pragma unroll
+  for (int q = 0; q < NQ; ++q)
+#pragma unroll
+    for (int u = 0; u < U; ++u) mix[q][u] = 0.f;
+  for (int m = 0; m < M; m += batch) {
+    float v[batch][U], a[batch][NQ];
+#pragma unroll
+    for (int b = 0; b < batch; ++b) {
+      if (m + b < M) {
+        const float* src = row.state(m + b);
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+          if (tid + u * 512 < H) v[b][u] = src[tid + u * 512];
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) a[b][q] = alpha[q][m + b];
+      }
+    }
+#pragma unroll
+    for (int b = 0; b < batch; ++b) {
+      if (m + b < M) {
+#pragma unroll
+        for (int q = 0; q < NQ; ++q)
+#pragma unroll
+          for (int u = 0; u < U; ++u)
+            if (tid + u * 512 < H) attn_res_add(a[b][q], v[b][u], mix[q][u]);
+      }
+    }
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u) mix0[u] = mix[0][u];
+  if constexpr (NQ > 1) {
+    if (out) {
+#pragma unroll
+      for (int q = 1; q < NQ; ++q)
+#pragma unroll
+        for (int u = 0; u < U; ++u)
+          if (tid + u * 512 < H) out[size_t(q) * row.stride + tid + u * 512] = mix[q][u];
+    }
+  }
+}
+
+template <int NQ, bool Lean = false, class RowT = AttnResRow>
 __device__ __forceinline__ void attn_res_mix_row(const RowT& row, const float* queries, int H, bool vec4,
                                                  float* out0, float* out) {
   const int M = row.n_blocks + int(row.pushed != nullptr) + 1;
   __shared__ float alpha[NQ][kMaxResStates];
-  attn_res_weights<NQ, CL, Lean>(row, M, queries, H, vec4, alpha);
+  attn_res_weights<NQ, 1, Lean>(row, M, queries, H, vec4, alpha);
   if (vec4 && ((reinterpret_cast<uintptr_t>(out0) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0)
-    attn_res_mix_channels<CL>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
-                              reinterpret_cast<float4*>(out), row.stride / 4);
+    attn_res_mix_channels<1, 4>(row, M, H / 4, alpha, reinterpret_cast<float4*>(out0),
+                                reinterpret_cast<float4*>(out), row.stride / 4);
   else
-    attn_res_mix_channels<CL>(row, M, H, alpha, out0, out, row.stride);
+    attn_res_mix_channels<1, 4>(row, M, H, alpha, out0, out, row.stride);
 }
 
 template <int NQ, bool Lean>
@@ -305,7 +373,7 @@ __device__ __forceinline__ void attn_res_mix_block(const float* __restrict__ ban
                                       reinterpret_cast<uintptr_t>(queries)) & 15u) == 0;
   const int query = q0 + int(blockIdx.y);
   float* dest = out + size_t(query) * stride + offset;
-  attn_res_mix_row<NQ, 1, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+  attn_res_mix_row<NQ, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
 }
 
 template <int NQ>
@@ -333,7 +401,7 @@ __device__ __forceinline__ void attn_res_mix_ptrs_block(const PagedBankPtrs& ban
   const AttnResRowPaged row{bank_ptrs.ptr, offset, stride, n_blocks, cur + offset};
   const int query = q0 + int(blockIdx.y);
   float* dest = out + size_t(query) * stride + offset;
-  attn_res_mix_row<NQ, 1, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
+  attn_res_mix_row<NQ, Lean>(row, queries + size_t(query) * H, H, vec4, dest, dest);
 }
 
 template <int NQ>
@@ -363,6 +431,19 @@ __global__ void k_write_paged_ptr_table(const uint8_t** __restrict__ dst, PagedP
 // ---- loop_ctrl_prep, loop_ctrl_apply & loop_ctrl_apply_norm --------------------------------
 constexpr int kLoopNormCache = 10;
 
+// Element i of an array in a kernel's parameters, its elements read by constant index and selected: an index known
+// only at run time makes every thread copy the parameter to its stack first.
+template <class T, int N, int... K>
+__device__ __forceinline__ T param_at(T const (&a)[N], int i, std::integer_sequence<int, K...>) {
+  T v = a[0];
+  ((i == K + 1 ? void(v = a[K + 1]) : void()), ...);
+  return v;
+}
+template <class T, int N>
+__device__ __forceinline__ T param_at(T const (&a)[N], int i) {
+  return param_at(a, i, std::make_integer_sequence<int, N - 1>());
+}
+
 __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict__ cur, const float* __restrict__ msg,
                                                         int H, float* __restrict__ cat_out) {
   pdl_trigger();
@@ -378,17 +459,17 @@ __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict_
   for (int i = tid; i < H; i += 512) dst[i] = src[i] * inv;
 }
 
-__global__ void __launch_bounds__(512, 2)
-    k_loop_ctrl_prep_bf16(const float* __restrict__ cur, const float* __restrict__ msg, int H,
-                          bf16* __restrict__ cat_out) {
-  pdl_trigger();
-  const int r = blockIdx.x, which = blockIdx.y, tid = threadIdx.x;
-  const float* src = (which == 0 ? cur : msg) + size_t(r) * H;
-  bf16* dst = cat_out + size_t(r) * (2 * H) + (which == 0 ? 0 : H);
-  float xv[kLoopNormCache];
+// One input row's unit-RMS values (eps 1e-6) in bf16: each thread its values tid, tid + 512, ... in order, then
+// block512_sum (k_loop_ctrl_prep's sum), each product rounded once.  A thread keeps its first U values in registers
+// and reads the others again (Rest; without it H <= 512 U).  tid: threadIdx.x, as the caller read it (in a kernel:
+// with the range its launch bounds give it).
+template <int U = kLoopNormCache, bool Rest = true>
+__device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src, bf16* __restrict__ dst, int H,
+                                                   int tid) {
+  float xv[U];
   float ss = 0.f;
 #pragma unroll
-  for (int u = 0; u < kLoopNormCache; ++u) {
+  for (int u = 0; u < U; ++u) {
     const int i = tid + u * 512;
     if (i < H) {
       const float v = src[i];
@@ -396,17 +477,73 @@ __global__ void __launch_bounds__(512, 2)
       ss = __fmaf_rn(v, v, ss);
     }
   }
-  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
-    const float v = src[i];
-    ss = __fmaf_rn(v, v, ss);
+  if constexpr (Rest) {
+    for (int i = tid + U * 512; i < H; i += 512) {
+      const float v = src[i];
+      ss = __fmaf_rn(v, v, ss);
+    }
   }
   const float inv = rsqrtf(block512_sum(ss) / float(H) + 1e-6f);
 #pragma unroll
-  for (int u = 0; u < kLoopNormCache; ++u) {
+  for (int u = 0; u < U; ++u) {
     const int i = tid + u * 512;
     if (i < H) dst[i] = __float2bfloat16_rn(__fmul_rn(xv[u], inv));
   }
-  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) dst[i] = __float2bfloat16_rn(__fmul_rn(src[i], inv));
+  if constexpr (Rest) {
+    for (int i = tid + U * 512; i < H; i += 512) dst[i] = __float2bfloat16_rn(__fmul_rn(src[i], inv));
+  }
+}
+__device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src, bf16* __restrict__ dst, int H) {
+  loop_prep_row_bf16(src, dst, H, threadIdx.x);
+}
+
+__global__ void __launch_bounds__(512, 2)
+    k_loop_ctrl_prep_bf16(const float* __restrict__ cur, const float* __restrict__ msg, int H,
+                          bf16* __restrict__ cat_out) {
+  pdl_trigger();
+  const int r = blockIdx.x, which = blockIdx.y;
+  loop_prep_row_bf16((which == 0 ? cur : msg) + size_t(r) * H,
+                     cat_out + size_t(r) * (2 * H) + (which == 0 ? 0 : H), H);
+}
+
+// Option loop_ctrl_stack: a block's distinct controller inputs, each into a bf16 plane of its own (grid (rows, n)).
+__global__ void __launch_bounds__(512, 2) k_loop_ctrl_prep_planes(LoopPlanes p, int H) {
+  pdl_trigger();
+  const int r = blockIdx.x, i = blockIdx.y;
+  loop_prep_row_bf16(param_at(p.src, i) + size_t(r) * H, param_at(p.dst, i) + size_t(r) * H, H);
+}
+
+// ---- attn_res_mix_planes (option attn_res_planes) ------------------------------------------------------------
+// A prompt pass's mix that also writes its rows' unit-RMS planes in bf16 (eps 1e-6: loop_ctrl_prep_bf16's half of a
+// row), which a looped block's controllers read.  The mix is attn_res_mix's on float4 rows (the same FMAs in the same
+// order); each mixed value goes to shared memory too (NQ rows of H floats), from where loop_prep_row_bf16 takes them
+// as k_loop_ctrl_prep_bf16 does, so the same sum of squares in the same order, the same 1 / rms and the same rounded
+// products.  A query without a plane (planes.unit[q] null) is only mixed.  H % 4 == 0, H <= 512 U (a thread's values
+// all in registers).
+template <int NQ, bool Lean, int U>
+__global__ void __launch_bounds__(512, Lean ? 2 : 1)
+    k_attn_res_mix_planes(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
+                          const float* __restrict__ queries, int rows, int H, float* __restrict__ out,
+                          MixPlanes planes) {
+  pdl_trigger();
+  extern __shared__ float4 mix_rows[];
+  const int tid = threadIdx.x, r = blockIdx.x;
+  const size_t offset = size_t(r) * H, stride = size_t(rows) * H;
+  const AttnResRow row{n_blocks ? bank + offset : nullptr, stride, n_blocks, nullptr, cur + offset};
+  const int M = n_blocks + 1;
+  __shared__ float alpha[NQ][kMaxResStates];
+  attn_res_weights<NQ, 1, Lean>(row, M, queries, H, true, alpha);
+  float4* dest = reinterpret_cast<float4*>(out + offset);
+  attn_res_mix_channels<1, 4>(row, M, H / 4, alpha, dest, dest, stride / 4, mix_rows);
+  __syncthreads();  // a thread's values of the norm were mixed by other threads
+  const float* sh = reinterpret_cast<const float*>(mix_rows);
+#pragma unroll
+  for (int q = 0; q < NQ; ++q) {
+    bf16* p = planes.unit[q];
+    if (!p) continue;
+    loop_prep_row_bf16<U, false>(sh + size_t(q) * H, p + offset, H, tid);
+    __syncthreads();  // every warp has read block512_sum's sums before the next query's are written
+  }
 }
 
 __global__ void k_loop_ctrl_apply(const float* __restrict__ cur, const float* __restrict__ msg,
@@ -640,6 +777,10 @@ __global__ void __launch_bounds__(512, 2)
 // A matrix with exact bf16 values needs only its high words. Many small blocks each read their share at once.
 // A block takes NR rows (1, 2 or 4: a template, avoiding NR=8 register spills on multi-row rounds while reading
 // weights once per tile of rows). Rows past the last repeat it and are not written.
+// A thread asks for the weights of several of its chunks at once and takes them in order (Weights8), so its sums wait
+// for one round trip to memory, not for one a chunk: the sums and their order are those of a load a chunk.  The
+// weights are no kernel's output: a kernel launched as a programmatic dependent (loop_control, router_f32) asks for
+// them before it waits for the kernel before it.
 struct LoopGates {
   LoopGate g[kLoopGates];
 };
@@ -657,6 +798,31 @@ __device__ __forceinline__ void load_w8(const float* w, int idx8, float (&out)[8
   out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
 }
 
+// Eight contiguous values of a bf16 or float32 weight row as they lie in memory (aligned 16B), widened where they are
+// summed: load_w8's values, asked for ahead of the sums that take them.
+template <class W>
+struct Weights8;
+template <>
+struct Weights8<bf16> {
+  uint4 raw;
+  __device__ __forceinline__ void load(const bf16* w, int idx8) {
+    raw = __ldg(reinterpret_cast<const uint4*>(w) + idx8);
+  }
+  __device__ __forceinline__ void widen(float (&out)[8]) const { unpack8(raw, out); }
+};
+template <>
+struct Weights8<float> {
+  float4 a, b;
+  __device__ __forceinline__ void load(const float* w, int idx8) {
+    a = __ldg(reinterpret_cast<const float4*>(w) + 2 * idx8);
+    b = __ldg(reinterpret_cast<const float4*>(w) + 2 * idx8 + 1);
+  }
+  __device__ __forceinline__ void widen(float (&out)[8]) const {
+    out[0] = a.x; out[1] = a.y; out[2] = a.z; out[3] = a.w;
+    out[4] = b.x; out[5] = b.y; out[6] = b.z; out[7] = b.w;
+  }
+};
+
 // A controller owns a grid plane, so the choice of width is uniform across a block and made outside the dot product.
 template <typename Dot>
 __device__ __forceinline__ void with_weight_row(RoundWeight w, size_t offset, Dot dot) {
@@ -664,39 +830,66 @@ __device__ __forceinline__ void with_weight_row(RoundWeight w, size_t offset, Do
   else dot(w.f32 + offset);
 }
 
-// A block: NO outputs (1 or 2) of one controller's down projection for NR rows, 128 threads (4 warps).
-// When H % 8 == 0 (and pointers are aligned), each thread loads 8 weights and 8 activations at once (uint4 / 2x float4)
-// in identical order for bf16 and f32 weights, then reduces across 4 warps in one barrier.
-// Blocks of output 0 also sum the rows' squares for cur and msg norms (raw[2 rank], raw[2 rank + 1]).
-template <int NR, int NO>
-__global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int H, int rank, int rows, float* raw) {
-  pdl_trigger();
+// A block: NO outputs (1, 2 or 4) of one controller's down projection for NR rows, 128 threads (4 warps), each thread
+// its inputs 128 apart in order, then the block's tree.  The rows' squares for cur's and msg's norms (raw[2 rank],
+// raw[2 rank + 1]) are summed by the blocks of output 0 in the same pass, in the same order.
+// When H % 8 == 0 (and pointers are aligned), a thread takes 8 weights and 8 activations at a time (uint4 / 2x float4)
+// in identical order for bf16 and f32 weights, the weights of kLoopGateAhead of its chunks asked for at once.
+constexpr int kLoopGateAhead = 3;  // Inkling-2-Mini's H = 2304: a thread's 2 or 3 chunks of 8
+template <int NR, int NO, class W>
+__device__ __forceinline__ void loop_gate_block(const LoopGate& g, const W* wbase, bool vec8, int H, int rank,
+                                                int rows, float* raw, int c) {
   constexpr int kWarps = kLoopGateThreads / 32;
-  const int o0 = blockIdx.x * NO, r0 = blockIdx.y * NR, c = blockIdx.z, tid = threadIdx.x;
-  const int lane = tid & 31, warp = tid >> 5;
+  const int o0 = blockIdx.x * NO, r0 = blockIdx.y * NR, tid = threadIdx.x;
+  const int lane = tid & 31, warp = tid >> 5, H8 = H >> 3;
+  Weights8<W> wc[NO][kLoopGateAhead], wm[NO][kLoopGateAhead];
+  if (vec8) {
+#pragma unroll
+    for (int k = 0; k < kLoopGateAhead; ++k) {
+      const int i = tid + k * kLoopGateThreads;
+#pragma unroll
+      for (int p = 0; p < NO; ++p) {
+        if (i >= H8 || o0 + p >= rank) continue;
+        const W* wr = wbase + size_t(o0 + p) * size_t(2 * H);
+        wc[p][k].load(wr, i);
+        wm[p][k].load(wr + H, i);
+      }
+    }
+  }
+  pdl_wait();  // cur and msg: the kernels before
   const float *cur[NR], *msg[NR];
-  float acc[NO][2 * NR];
+  float acc[NO][2 * NR], ss[2 * NR];
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
     const int r = min(r0 + j, rows - 1);
-    cur[j] = G.g[c].cur + size_t(r) * H;
-    msg[j] = G.g[c].msg + size_t(r) * H;
+    cur[j] = g.cur + size_t(r) * H;
+    msg[j] = g.msg + size_t(r) * H;
+    ss[2 * j] = ss[2 * j + 1] = 0.f;
   }
 #pragma unroll
   for (int p = 0; p < NO; ++p)
 #pragma unroll
     for (int j = 0; j < 2 * NR; ++j) acc[p][j] = 0.f;
 
-  const bool vec8 =
-      (H & 7) == 0 &&
-      ((G.g[c].down.b16 ? (reinterpret_cast<uintptr_t>(G.g[c].down.b16) & 15u)
-                        : (reinterpret_cast<uintptr_t>(G.g[c].down.f32) & 15u)) == 0) &&
-      (reinterpret_cast<uintptr_t>(G.g[c].cur) & 15u) == 0 && (reinterpret_cast<uintptr_t>(G.g[c].msg) & 15u) == 0;
-
-  with_weight_row(G.g[c].down, 0, [&](const auto* wbase) {
-    if (vec8) {
-      const int H8 = H >> 3;
-      for (int i = tid; i < H8; i += kLoopGateThreads) {
+  if (vec8) {
+    for (int k0 = 0; tid + k0 * kLoopGateThreads < H8; k0 += kLoopGateAhead) {
+      if (k0) {  // (a wider model's further chunks)
+#pragma unroll
+        for (int k = 0; k < kLoopGateAhead; ++k) {
+          const int i = tid + (k0 + k) * kLoopGateThreads;
+#pragma unroll
+          for (int p = 0; p < NO; ++p) {
+            if (i >= H8 || o0 + p >= rank) continue;
+            const W* wr = wbase + size_t(o0 + p) * size_t(2 * H);
+            wc[p][k].load(wr, i);
+            wm[p][k].load(wr + H, i);
+          }
+        }
+      }
+#pragma unroll
+      for (int k = 0; k < kLoopGateAhead; ++k) {
+        const int i = tid + (k0 + k) * kLoopGateThreads;
+        if (i >= H8) continue;
         float xc[NR][8], xm[NR][8];
 #pragma unroll
         for (int j = 0; j < NR; ++j) {
@@ -711,45 +904,62 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
         }
 #pragma unroll
         for (int p = 0; p < NO; ++p) {
-          const int o = o0 + p;
-          if (o >= rank) continue;
-          const auto* wr = wbase + size_t(o) * size_t(2 * H);
-          float wc[8], wm[8];
-          load_w8(wr, i, wc);
-          load_w8(wr + H, i, wm);
+          if (o0 + p >= rank) continue;
+          float wcv[8], wmv[8];
+          wc[p][k].widen(wcv);
+          wm[p][k].widen(wmv);
 #pragma unroll
           for (int j = 0; j < NR; ++j) {
             float a0 = acc[p][2 * j], a1 = acc[p][2 * j + 1];
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-              a0 = __fmaf_rn(wc[e], xc[j][e], a0);
-              a1 = __fmaf_rn(wm[e], xm[j][e], a1);
+              a0 = __fmaf_rn(wcv[e], xc[j][e], a0);
+              a1 = __fmaf_rn(wmv[e], xm[j][e], a1);
             }
             acc[p][2 * j] = a0;
             acc[p][2 * j + 1] = a1;
           }
         }
-      }
-    } else {
-      for (int i = tid; i < H; i += kLoopGateThreads) {
-        float xc[NR], xm[NR];
-#pragma unroll
-        for (int j = 0; j < NR; ++j) xc[j] = cur[j][i], xm[j] = msg[j][i];
-#pragma unroll
-        for (int p = 0; p < NO; ++p) {
-          const int o = o0 + p;
-          if (o >= rank) continue;
-          const auto* wr = wbase + size_t(o) * size_t(2 * H);
-          const float wc = in_value(wr + i), wm = in_value(wr + H + i);
+        if (o0 == 0) {
 #pragma unroll
           for (int j = 0; j < NR; ++j) {
-            acc[p][2 * j] = __fmaf_rn(wc, xc[j], acc[p][2 * j]);
-            acc[p][2 * j + 1] = __fmaf_rn(wm, xm[j], acc[p][2 * j + 1]);
+            float a0 = ss[2 * j], a1 = ss[2 * j + 1];
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a0 = __fmaf_rn(xc[j][e], xc[j][e], a0);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) a1 = __fmaf_rn(xm[j][e], xm[j][e], a1);
+            ss[2 * j] = a0;
+            ss[2 * j + 1] = a1;
           }
         }
       }
     }
-  });
+  } else {
+    for (int i = tid; i < H; i += kLoopGateThreads) {
+      float xc[NR], xm[NR];
+#pragma unroll
+      for (int j = 0; j < NR; ++j) xc[j] = cur[j][i], xm[j] = msg[j][i];
+#pragma unroll
+      for (int p = 0; p < NO; ++p) {
+        const int o = o0 + p;
+        if (o >= rank) continue;
+        const W* wr = wbase + size_t(o) * size_t(2 * H);
+        const float wcv = in_value(wr + i), wmv = in_value(wr + H + i);
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          acc[p][2 * j] = __fmaf_rn(wcv, xc[j], acc[p][2 * j]);
+          acc[p][2 * j + 1] = __fmaf_rn(wmv, xm[j], acc[p][2 * j + 1]);
+        }
+      }
+      if (o0 == 0) {
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          ss[2 * j] = __fmaf_rn(xc[j], xc[j], ss[2 * j]);
+          ss[2 * j + 1] = __fmaf_rn(xm[j], xm[j], ss[2 * j + 1]);
+        }
+      }
+    }
+  }
 
   __shared__ float sh[NO * 2 * NR][kWarps];
 #pragma unroll
@@ -770,41 +980,6 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
   }
   if (o0 != 0) return;
 
-  float ss[2 * NR];
-#pragma unroll
-  for (int j = 0; j < 2 * NR; ++j) ss[j] = 0.f;
-  if (vec8) {
-    const int H8 = H >> 3;
-    for (int i = tid; i < H8; i += kLoopGateThreads) {
-#pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float4 c0 = reinterpret_cast<const float4*>(cur[j])[2 * i];
-        const float4 c1 = reinterpret_cast<const float4*>(cur[j])[2 * i + 1];
-        const float4 m0 = reinterpret_cast<const float4*>(msg[j])[2 * i];
-        const float4 m1 = reinterpret_cast<const float4*>(msg[j])[2 * i + 1];
-        float a0 = ss[2 * j], a1 = ss[2 * j + 1];
-        a0 = __fmaf_rn(c0.x, c0.x, a0); a0 = __fmaf_rn(c0.y, c0.y, a0);
-        a0 = __fmaf_rn(c0.z, c0.z, a0); a0 = __fmaf_rn(c0.w, c0.w, a0);
-        a0 = __fmaf_rn(c1.x, c1.x, a0); a0 = __fmaf_rn(c1.y, c1.y, a0);
-        a0 = __fmaf_rn(c1.z, c1.z, a0); a0 = __fmaf_rn(c1.w, c1.w, a0);
-        a1 = __fmaf_rn(m0.x, m0.x, a1); a1 = __fmaf_rn(m0.y, m0.y, a1);
-        a1 = __fmaf_rn(m0.z, m0.z, a1); a1 = __fmaf_rn(m0.w, m0.w, a1);
-        a1 = __fmaf_rn(m1.x, m1.x, a1); a1 = __fmaf_rn(m1.y, m1.y, a1);
-        a1 = __fmaf_rn(m1.z, m1.z, a1); a1 = __fmaf_rn(m1.w, m1.w, a1);
-        ss[2 * j] = a0;
-        ss[2 * j + 1] = a1;
-      }
-    }
-  } else {
-    for (int i = tid; i < H; i += kLoopGateThreads) {
-#pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float a = cur[j][i], b = msg[j][i];
-        ss[2 * j] = __fmaf_rn(a, a, ss[2 * j]);
-        ss[2 * j + 1] = __fmaf_rn(b, b, ss[2 * j + 1]);
-      }
-    }
-  }
   __syncthreads();  // finish reading sh above before reusing it for norms
 #pragma unroll
   for (int j = 0; j < 2 * NR; ++j) {
@@ -818,18 +993,49 @@ __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int
   }
 }
 
-// Fast path for rank % 8 == 0 && rank <= 128 (Inkling-2 rank = 64): precompute normalized gates s_gi[NR][rank] once
-// per block in shared memory (only 2*NR rsqrtf calls per block), then 8 lanes per output channel h (32 channels per
-// 256-thread block) read 8 weights per lane (uint4 for bf16 / 2x float4 for f32) in identical order.
-template <int NR>
-__global__ void __launch_bounds__(kLoopApplyBlock)
-    k_loop_apply_vec8(LoopGates G, int H, int rank, int rows, const float* raw) {
+template <int NR, int NO>
+__global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int H, int rank, int rows, float* raw) {
   pdl_trigger();
+  const int c = blockIdx.z;
+  const LoopGate g = param_at(G.g, c);
+  const bool vec8 =
+      (H & 7) == 0 &&
+      ((g.down.b16 ? reinterpret_cast<uintptr_t>(g.down.b16) : reinterpret_cast<uintptr_t>(g.down.f32)) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(g.cur) & 15u) == 0 && (reinterpret_cast<uintptr_t>(g.msg) & 15u) == 0;
+  if (g.down.b16) loop_gate_block<NR, NO>(g, g.down.b16, vec8, H, rank, rows, raw, c);
+  else loop_gate_block<NR, NO>(g, g.down.f32, vec8, H, rank, rows, raw, c);
+}
+
+// Fast path for rank % 8 == 0 && rank <= kLoopApplyMaxRank (Inkling-2 rank = 64): precompute normalized gates
+// s_gi[NR][rank] once per block in shared memory (only 2*NR rsqrtf calls per block), then 8 lanes per output channel h
+// (32 channels per 256-thread block) read 8 weights per lane (uint4 for bf16 / 2x float4 for f32) in identical order:
+// a lane's one or two chunks of each weight row, asked for before the wait.
+constexpr int kLoopApplyMaxRank = 128;  // 16 chunks of 8, a lane every eighth: kLoopApplyAhead of them
+constexpr int kLoopApplyAhead = 2;
+static_assert(8 * 8 * kLoopApplyAhead >= kLoopApplyMaxRank, "a lane asks for every chunk it sums");
+template <int NR, class WG, class WF>
+__device__ __forceinline__ void loop_apply_block(const LoopGate& g, const WG* gain, const WF* forget, int H, int rank,
+                                                 int rows, const float* raw, int c) {
   const int tid = threadIdx.x;
-  const int r0 = blockIdx.y * NR, c = blockIdx.z;
+  const int r0 = blockIdx.y * NR;
+  const int sub = tid & 7;
+  const int h = blockIdx.x * (kLoopApplyBlock / 8) + (tid >> 3);
+  const int chunks = rank >> 3;
+  Weights8<WG> wg[kLoopApplyAhead];
+  Weights8<WF> wf[kLoopApplyAhead];
+  if (h < H) {
+#pragma unroll
+    for (int u = 0; u < kLoopApplyAhead; ++u) {
+      const int ch = sub + 8 * u;
+      if (ch >= chunks) continue;
+      wg[u].load(gain + size_t(h) * rank, ch);
+      wf[u].load(forget + size_t(h) * rank, ch);
+    }
+  }
+  pdl_wait();  // raw: the gate's kernel; cur and msg: the kernels before it
   const size_t stride = loop_row_floats(rank);
   __shared__ float s_inv[2 * NR];
-  __shared__ float s_gi[NR][128];
+  __shared__ float s_gi[NR][kLoopApplyMaxRank];
   if (tid < 2 * NR) {
     const int j = tid >> 1, half = tid & 1;
     const float* rptr = raw + (size_t(c) * rows + min(r0 + j, rows - 1)) * stride;
@@ -843,60 +1049,73 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
   __syncthreads();
 
-  const int sub = tid & 7;
-  const int h = blockIdx.x * (kLoopApplyBlock / 8) + (tid >> 3);
   if (h >= H) return;
-  const int chunks = rank >> 3;
-  const size_t offset = size_t(h) * rank;
   float gn[NR], fg[NR];
 #pragma unroll
   for (int j = 0; j < NR; ++j) gn[j] = fg[j] = 0.f;
-  with_weight_row(G.g[c].gain, offset, [&](const auto* gain) {
-    with_weight_row(G.g[c].forget, offset, [&](const auto* forget) {
-      for (int ch = sub; ch < chunks; ch += 8) {
-        float wg[8], wf[8];
-        load_w8(gain, ch, wg);
-        load_w8(forget, ch, wf);
-        const int k0 = ch * 8;
 #pragma unroll
-        for (int j = 0; j < NR; ++j) {
-          const float* gp = s_gi[j] + k0;
-          float g = gn[j], f = fg[j];
+  for (int u = 0; u < kLoopApplyAhead; ++u) {
+    const int ch = sub + 8 * u;
+    if (ch >= chunks) continue;
+    float wgv[8], wfv[8];
+    wg[u].widen(wgv);
+    wf[u].widen(wfv);
+    const int k0 = ch * 8;
 #pragma unroll
-          for (int e = 0; e < 8; ++e) {
-            g = __fmaf_rn(wg[e], gp[e], g);
-            f = __fmaf_rn(wf[e], gp[e], f);
-          }
-          gn[j] = g;
-          fg[j] = f;
-        }
+    for (int j = 0; j < NR; ++j) {
+      const float* gp = s_gi[j] + k0;
+      float gg = gn[j], f = fg[j];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        gg = __fmaf_rn(wgv[e], gp[e], gg);
+        f = __fmaf_rn(wfv[e], gp[e], f);
       }
-    });
-  });
+      gn[j] = gg;
+      fg[j] = f;
+    }
+  }
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
-    float g = gn[j], f = fg[j];
-    g += __shfl_xor_sync(0xffffffffu, g, 4);
-    g += __shfl_xor_sync(0xffffffffu, g, 2);
-    g += __shfl_xor_sync(0xffffffffu, g, 1);
+    float gg = gn[j], f = fg[j];
+    gg += __shfl_xor_sync(0xffffffffu, gg, 4);
+    gg += __shfl_xor_sync(0xffffffffu, gg, 2);
+    gg += __shfl_xor_sync(0xffffffffu, gg, 1);
     f += __shfl_xor_sync(0xffffffffu, f, 4);
     f += __shfl_xor_sync(0xffffffffu, f, 2);
     f += __shfl_xor_sync(0xffffffffu, f, 1);
     if (sub == 0 && r0 + j < rows) {
       const size_t at = (size_t(r0) + j) * H + h;
-      const float cv = G.g[c].cur[at], mv = G.g[c].msg[at];
-      G.g[c].out[at] = __fmaf_rn(tanhf(g), mv, __fmaf_rn(-tanhf(f), cv, cv));
+      const float cv = g.cur[at], mv = g.msg[at];
+      g.out[at] = __fmaf_rn(tanhf(gg), mv, __fmaf_rn(-tanhf(f), cv, cv));
     }
   }
 }
 
-// General fallback for arbitrary rank (not a multiple of 8 or > 128): one warp per output h, still caching inv scales.
+template <int NR>
+__global__ void __launch_bounds__(kLoopApplyBlock)
+    k_loop_apply_vec8(LoopGates G, int H, int rank, int rows, const float* raw) {
+  pdl_trigger();
+  const int c = blockIdx.z;
+  const LoopGate g = param_at(G.g, c);
+  if (g.gain.b16) {
+    if (g.forget.b16) loop_apply_block<NR>(g, g.gain.b16, g.forget.b16, H, rank, rows, raw, c);
+    else loop_apply_block<NR>(g, g.gain.b16, g.forget.f32, H, rank, rows, raw, c);
+  } else {
+    if (g.forget.b16) loop_apply_block<NR>(g, g.gain.f32, g.forget.b16, H, rank, rows, raw, c);
+    else loop_apply_block<NR>(g, g.gain.f32, g.forget.f32, H, rank, rows, raw, c);
+  }
+}
+
+// General fallback for arbitrary rank (not a multiple of 8 or > kLoopApplyMaxRank): one warp per output h, still
+// caching inv scales.
 template <int NR>
 __global__ void __launch_bounds__(kLoopApplyBlock)
     k_loop_apply(LoopGates G, int H, int rank, int rows, const float* raw) {
   pdl_trigger();
+  pdl_wait();  // raw: the gate's kernel; cur and msg: the kernels before it
   const int tid = threadIdx.x, lane = tid & 31, h = blockIdx.x * (kLoopApplyBlock / 32) + (tid >> 5);
   const int r0 = blockIdx.y * NR, c = blockIdx.z;
+  const LoopGate g = param_at(G.g, c);
   const size_t stride = loop_row_floats(rank);
   __shared__ float s_inv[2 * NR];
   if (tid < 2 * NR) {
@@ -914,8 +1133,8 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
     gn[j] = fg[j] = 0.f;
   }
   const size_t offset = size_t(h) * rank;
-  with_weight_row(G.g[c].gain, offset, [&](const auto* gain) {
-    with_weight_row(G.g[c].forget, offset, [&](const auto* forget) {
+  with_weight_row(g.gain, offset, [&](const auto* gain) {
+    with_weight_row(g.forget, offset, [&](const auto* forget) {
       for (int i = lane; i < rank; i += 32) {
         const float wg = in_value(gain + i), wf = in_value(forget + i);
 #pragma unroll
@@ -929,25 +1148,61 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   });
 #pragma unroll
   for (int j = 0; j < NR; ++j) {
-    const float g = warp_sum(gn[j]), f = warp_sum(fg[j]);
+    const float gv = warp_sum(gn[j]), f = warp_sum(fg[j]);
     if (lane == 0 && r0 + j < rows) {
       const size_t at = (size_t(r0) + j) * H + h;
-      const float cv = G.g[c].cur[at], mv = G.g[c].msg[at];
-      G.g[c].out[at] = __fmaf_rn(tanhf(g), mv, __fmaf_rn(-tanhf(f), cv, cv));
+      const float cv = g.cur[at], mv = g.msg[at];
+      g.out[at] = __fmaf_rn(tanhf(gv), mv, __fmaf_rn(-tanhf(f), cv, cv));
     }
   }
 }
 
-// A warp: one output for NR rows; vectorized 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32).
-template <int NR, typename Weight>
-__global__ void __launch_bounds__(kLoopLinearBlock)
-    k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
-                 int accumulate) {
-  pdl_trigger();
-  const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
+// A row's sum of an 8-element chunk: its eight products added in order.
+__device__ __forceinline__ float linear_f32_chunk(float a, const float (&wv)[8], float4 x0, float4 x1) {
+  a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
+  a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
+  a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
+  a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
+  return a;
+}
+
+// 8-element chunks of K: K % 8 == 0, x's rows and the weights aligned to 16 bytes.
+template <typename Weight>
+__device__ __forceinline__ bool linear_f32_vec8(const float* x, int ldx, const Weight* W, int K) {
+  return (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
+         (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+}
+
+// A warp: one output n for NR rows, a lane's chunks lane, lane + 32, ... in order, then the warp's tree; vectorized
+// 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32), else single values.  Ahead
+// (k_router_f32, a programmatic dependent): with 8-element chunks a lane asks for the weights of kRouterAhead of its
+// chunks at once, before the wait for the rows, and for the rows' chunks two ahead of the sums that take them; the
+// same sums in the same order (gemm_router counts on it).  The router takes K8, vec8 and w before its wait,
+// k_linear_f32 after its early exit, each where it first needs them.  The kernel reads lane and n from its thread
+// index, whose range its launch bounds give it (read here, the index would have any block's range).
+constexpr int kRouterAhead = 10;  // a lane's chunks of K = 2304 (9) and 2560 (10): Inkling-2-Mini's, Qwen4Exp's
+static_assert(kRouterAhead % 2 == 0, "a lane's chunks take the rows' two slots in turn, past kRouterAhead too");
+template <int NR, typename Weight, bool Ahead>
+__device__ __forceinline__ void linear_f32_warp(const float* x, int ldx, const Weight* __restrict__ W, int N, int K,
+                                                float* y, int ldy, int rows, int accumulate, int lane, int n) {
   const int r0 = blockIdx.y * NR;
+  int K8;
+  bool vec8;
+  const Weight* w;
+  Weights8<Weight> wq[kRouterAhead];
+  if constexpr (Ahead) {
+    K8 = K >> 3;
+    vec8 = linear_f32_vec8(x, ldx, W, K);
+    w = W + size_t(n < N ? n : 0) * K;
+    if (vec8 && n < N) {
+#pragma unroll
+      for (int c = 0; c < kRouterAhead; ++c)
+        if (lane + 32 * c < K8) wq[c].load(w, lane + 32 * c);
+    }
+    pdl_wait();  // x: the kernel before
+  }
   if (n >= N) return;
-  const Weight* w = W + size_t(n) * K;
+  if constexpr (!Ahead) w = W + size_t(n) * K;
   const float* xr[NR];
   float acc[NR];
 #pragma unroll
@@ -955,24 +1210,61 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
     xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
     acc[j] = 0.f;
   }
-  const bool vec8 =
-      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  if constexpr (!Ahead) vec8 = linear_f32_vec8(x, ldx, W, K);
   if (vec8) {
-    const int K8 = K >> 3;
-    for (int k = lane; k < K8; k += 32) {
-      float wv[8];
-      load_w8(w, k, wv);
+    if constexpr (!Ahead) {
+      K8 = K >> 3;
+      for (int k = lane; k < K8; k += 32) {
+        float wv[8];
+        load_w8(w, k, wv);
 #pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
-        const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
-        float a = acc[j];
-        a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-        a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-        a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-        a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-        acc[j] = a;
+        for (int j = 0; j < NR; ++j) {
+          const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
+          const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
+          acc[j] = linear_f32_chunk(acc[j], wv, x0, x1);
+        }
+      }
+    } else {
+      float4 xq[2][NR][2];  // the rows' chunks in flight: the chunk about to be summed and the one after it
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int k = lane + 32 * c;
+        if (k >= K8) continue;
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          xq[c][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k];
+          xq[c][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
+        }
+      }
+      for (int c0 = 0; lane + 32 * c0 < K8; c0 += kRouterAhead) {
+        if (c0) {  // (a longer row's further chunks)
+#pragma unroll
+          for (int c = 0; c < kRouterAhead; ++c)
+            if (lane + 32 * (c0 + c) < K8) wq[c].load(w, lane + 32 * (c0 + c));
+        }
+#pragma unroll
+        for (int c = 0; c < kRouterAhead; ++c) {
+          const int k = lane + 32 * (c0 + c);
+          if (k >= K8) continue;
+          float4 x0[NR], x1[NR];
+#pragma unroll
+          for (int j = 0; j < NR; ++j) {
+            x0[j] = xq[c & 1][j][0];
+            x1[j] = xq[c & 1][j][1];
+          }
+          const int k2 = k + 64;
+          if (k2 < K8) {
+#pragma unroll
+            for (int j = 0; j < NR; ++j) {
+              xq[c & 1][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k2];
+              xq[c & 1][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k2 + 1];
+            }
+          }
+          float wv[8];
+          wq[c].widen(wv);
+#pragma unroll
+          for (int j = 0; j < NR; ++j) acc[j] = linear_f32_chunk(acc[j], wv, x0[j], x1[j]);
+        }
       }
     }
   } else {
@@ -990,6 +1282,25 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
       *out = accumulate ? *out + v : v;
     }
   }
+}
+
+// A sparse MoE's router as rounds run it (router_f32): linear_f32_warp's weights ahead, k_linear_f32's sums.
+template <int NR, typename Weight>
+__global__ void __launch_bounds__(kLoopLinearBlock)
+    k_router_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows) {
+  pdl_trigger();
+  linear_f32_warp<NR, Weight, true>(x, ldx, W, N, K, y, ldy, rows, 0, threadIdx.x & 31,
+                                    blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5));
+}
+
+// linear_f32's kernel for more than 128 outputs: linear_f32_warp, an ordinary launch.
+template <int NR, typename Weight>
+__global__ void __launch_bounds__(kLoopLinearBlock)
+    k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
+                 int accumulate) {
+  pdl_trigger();
+  linear_f32_warp<NR, Weight, false>(x, ldx, W, N, K, y, ldy, rows, accumulate, threadIdx.x & 31,
+                                     blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5));
 }
 
 // Few outputs (N <= 128: a router's): the block's 8 warps on one output for NR rows, warp p taking K's runs of 32
@@ -1144,18 +1455,21 @@ __device__ __forceinline__ float shortconv_output(float x, float taps, float inv
   return __fmul_rn(x + taps, inv_scale);
 }
 
-__global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const float* __restrict__ w,
-                                 const float* __restrict__ dyn, float* __restrict__ win, size_t win_stride, int in_sel,
-                                 int next_sel, int skip, float* __restrict__ replay, size_t replay_stride,
-                                 int replay_sel, int ch_off, int ch_total, int C, int conv, int n_heads,
-                                 const DevParams* P, int rows, int tile_rows, float* __restrict__ out, int ldo,
-                                 int accumulate, const float* __restrict__ res_src) {
+// k_shortconv_pass's block: channel c of the rows of tile `tile` (tile_rows rows a tile), the code of
+// k_shortconv_pass and of k_shortconv_pass_seqs for its sequence (the same in both kernels).
+__device__ __forceinline__ void shortconv_pass_block(const float* __restrict__ x, int ldx, const float* __restrict__ w,
+                                                     const float* __restrict__ dyn, float* __restrict__ win,
+                                                     size_t win_stride, int in_sel, int next_sel, int skip,
+                                                     float* __restrict__ replay, size_t replay_stride, int replay_sel,
+                                                     int ch_off, int ch_total, int C, int conv, int n_heads,
+                                                     const DevParams* P, int rows, int tile_rows,
+                                                     float* __restrict__ out, int ldo, int accumulate,
+                                                     const float* __restrict__ res_src, int c, int tile) {
   pdl_trigger();
   const bool skip_state = (skip == kSkipIfStopped && P->stopped) || (skip == kSkipIfNoop && P->noop);
-  const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= C) return;
   const int hist = conv - 1;
-  const int r0 = blockIdx.y * tile_rows;
+  const int r0 = tile * tile_rows;
   const int r1 = min(rows, r0 + tile_rows);
   const float inv_scale = rsqrtf(float((dyn ? 2 : 1) * conv + 1));
   const int head_idx = dyn ? (c / (C / n_heads)) : 0;
@@ -1165,7 +1479,7 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
   for (int k = 0; k < conv; ++k) wc[k] = wrow[k];
 
   float old_h[kMaxShortConv];
-  if (blockIdx.y == 0) {
+  if (tile == 0) {
     const float* win_in = win + size_t(slot_of(P, in_sel)) * win_stride;
     for (int k = 0; k < hist; ++k) old_h[k] = win_in[size_t(k) * ch_total + ch_off + c];
   }
@@ -1196,9 +1510,9 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
     *dst = accumulate ? (base + y) : y;
   }
 
-  // Only blockIdx.y == 0 reads win_in (tile_rows >= hist), so writing win_out after computing its tile is race-free
+  // Only tile 0 reads win_in (tile_rows >= hist), so writing win_out after computing its tile is race-free
   // even when next_sel == in_sel (prefill in-place update).
-  if (!skip_state && next_sel >= 0 && blockIdx.y == 0) {
+  if (!skip_state && next_sel >= 0 && tile == 0) {
     float* win_out = win + size_t(slot_of(P, next_sel)) * win_stride;
     for (int k = 0; k < hist; ++k) {
       const int src_r = rows - hist + k;
@@ -1206,6 +1520,37 @@ __global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const flo
       win_out[size_t(k) * ch_total + ch_off + c] = v;
     }
   }
+}
+
+__global__ void k_shortconv_pass(const float* __restrict__ x, int ldx, const float* __restrict__ w,
+                                 const float* __restrict__ dyn, float* __restrict__ win, size_t win_stride, int in_sel,
+                                 int next_sel, int skip, float* __restrict__ replay, size_t replay_stride,
+                                 int replay_sel, int ch_off, int ch_total, int C, int conv, int n_heads,
+                                 const DevParams* P, int rows, int tile_rows, float* __restrict__ out, int ldo,
+                                 int accumulate, const float* __restrict__ res_src) {
+  shortconv_pass_block(x, ldx, w, dyn, win, win_stride, in_sel, next_sel, skip, replay, replay_stride, replay_sel,
+                       ch_off, ch_total, C, conv, n_heads, P, rows, tile_rows, out, ldo, accumulate, res_src,
+                       int(blockIdx.x * blockDim.x + threadIdx.x), int(blockIdx.y));
+}
+
+// shortconv_pass_seqs: grid (C / 256, the launch's rows).  The blocks of a sequence's first row are k_shortconv_pass's
+// of the sequence's own launch (a round's rows: one tile): its rows of x, dyn, out and res_src from its first, its
+// window and replay, its next_sel and skip, its parameters.  The other rows' blocks do nothing.
+__global__ void k_shortconv_pass_seqs(const RelSeq* seqs, const float* __restrict__ x, int ldx,
+                                      const float* __restrict__ w, const float* __restrict__ dyn, size_t win_stride,
+                                      int in_sel, size_t replay_stride, int replay_sel, int ch_off, int ch_total, int C,
+                                      int conv, int n_heads, int tile_rows, float* __restrict__ out, int ldo,
+                                      int accumulate, const float* __restrict__ res_src) {
+  const RelSeq s = seqs[blockIdx.y];
+  if (s.rows <= 0 || s.first != int(blockIdx.y)) {
+    pdl_trigger();
+    return;
+  }
+  const size_t first = size_t(s.first);
+  shortconv_pass_block(x + first * ldx, ldx, w, dyn ? dyn + first * n_heads * conv : nullptr, s.win, win_stride, in_sel,
+                       s.next_sel, s.skip, s.replay, replay_stride, replay_sel, ch_off, ch_total, C, conv, n_heads, s.P,
+                       s.rows, tile_rows, out + first * ldo, ldo, accumulate,
+                       res_src ? res_src + first * ldo : nullptr, int(blockIdx.x * blockDim.x + threadIdx.x), 0);
 }
 
 // Prefill conv==4 ShortConv: 4 channels per thread with float4 loads/stores and a 3-row sliding register window
@@ -1299,21 +1644,77 @@ __global__ void k_shortconv_pass_conv4_vec4(const float* __restrict__ x, int ldx
   }
 }
 
+// put_q8 for a warp's groups grp0 + 16 u (u < U; in[u]: the row holds the group, v[u] its lane's value): each
+// group's steps as put_q8 takes them, the groups side by side, so that one group's shuffles do not wait for the
+// one before it.  The rounding and the stores are put_q8's (device.cuh) step for step: the two change together.
+template <bool CONTIGUOUS, int U>
+__device__ __forceinline__ void put_q8_groups(const Out& o, int row, int grp0, const float (&v)[U],
+                                              const bool (&in)[U]) {
+  const int lane = threadIdx.x & 31;
+  float m[U], dg[U];
+  int p[U], s16[U];
+#pragma unroll
+  for (int u = 0; u < U; ++u) m[u] = fabsf(v[u]);
+#pragma unroll
+  for (int s = 16; s; s >>= 1) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) m[u] = fmaxf(m[u], __shfl_xor_sync(0xffffffffu, m[u], s));
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u) {
+    dg[u] = m[u] / 127.f;
+    p[u] = q8_of(v[u], dg[u]);
+    s16[u] = p[u];
+  }
+  if (!o.q8_sums) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      if (in[u]) {
+        const int grp = grp0 + 16 * u;
+        o.q8[size_t(row) * o.q8_k + 32 * grp + lane] = int8_t(p[u]);
+        if (!lane) o.q8_d[size_t(row) * (o.q8_k / 32) + grp] = dg[u];
+      }
+    }
+    return;
+  }
+#pragma unroll
+  for (int s = 8; s; s >>= 1) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) s16[u] += __shfl_xor_sync(0xffffffffu, s16[u], s);
+  }
+#pragma unroll
+  for (int u = 0; u < U; ++u)
+    if (in[u]) q8_store<CONTIGUOUS>(o, row, grp0 + 16 * u, lane, p[u], dg[u], s16[u], !(lane & 15), !lane);
+}
+
 // ---- shortconv_res_mix_norm ---------------------------------------------------------------
-// Fused sublayer boundary for rounds (1..16 rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
-//   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm (F32/MoeQ8/AttnQ8Split).
-// The H-float shared row forwards the rounded residual to AttnRes and its first mixed query to RMSNorm.
+// Fused sublayer boundary for rounds (a round's rows, H <= 5120, n_blocks + res_push + 1 <= kMaxResStates):
+//   shortconv_pass(post_raw) + residual(+res_push to bank) + attn_res_mix + optional rmsnorm
+//   (F32/MoeQ8/AttnQ8Split/AttnQ8).
+// One block a row: the H-float shared row forwards the rounded residual to AttnRes.
 // CL > 1: the row over a cluster of CL blocks (RowSpan), each thread the one-block row's thread tid, the residual
-// read back from x_dst and the mixed row from the block of the thread that mixed it; the host picks it for float4
-// rows only, so every sum is the one-block row's.
+// read back from x_dst; the host picks it for float4 rows only, so every sum is the one-block row's.  What one
+// block's threads compute for all (a state's dot products, the row sum's warp sums) they write to every block's
+// shared memory before the barrier the others wait at: no block reads another's memory, and none waits for the
+// others at its end.
+// A norm takes the first query's mix in the threads that mixed it (attn_res_mix_own), and its row's 8-bit groups
+// side by side (put_q8_groups).
+// The row's work, the code of k_shortconv_res_mix_norm and of k_shortconv_res_mix_norm_seqs for its sequence (the
+// same in both kernels).  Row r of the launch's `all` rows is row r - first of its sequence's seq_rows: the launch's
+// row and row count address the row buffers (post_raw, x_src, x_dst, mix_out, the norm's outputs), the bank's blocks
+// and mix_out's queries (all rows apart); the row within the sequence and the sequence's row count its ShortConv
+// (the history before its first row from the window, the replay row, the next window after its last row), with the
+// sequence's parameters P and the window, replay, next_sel and skip sc holds.
 template <SublayerNorm NORM, int NQ, int U, int CL = 1>
 __device__ __forceinline__ void
     shortconv_res_mix_norm_row(SublayerPostConv sc, const float* __restrict__ x_src, float* __restrict__ x_dst,
                              float* __restrict__ bank, int n_blocks, const float* __restrict__ queries,
                              float* __restrict__ mix_out, const float* __restrict__ norm_w, float norm_offset,
-                             float norm_eps, Out norm_o, int ldy, const DevParams* P, int rows, int H) {
+                             float norm_eps, Out norm_o, int ldy, const DevParams* P, int r, int first, int seq_rows,
+                             int all, int H) {
   pdl_trigger();
-  const int r = RowSpan<CL>::row(), tid = RowSpan<CL>::tid();
+  const int tid = RowSpan<CL>::tid();
+  const int j = r - first;
   const int warp = tid >> 5;
   extern __shared__ float4 sublayer_row[];
   float* shared_row = reinterpret_cast<float*>(sublayer_row);
@@ -1323,13 +1724,14 @@ __device__ __forceinline__ void
   const float* __restrict__ post_raw = sc.post_raw;
   const float* __restrict__ conv_w = sc.conv_w;
   const float* __restrict__ win_in = sc.win + size_t(slot_of(P, sc.in_sel)) * sc.win_stride;
-  float* __restrict__ win_out = (!skip_sc && sc.next_sel >= 0 && r == 0)
+  float* __restrict__ win_out = (!skip_sc && sc.next_sel >= 0 && j == 0)
                                     ? (sc.win + size_t(slot_of(P, sc.next_sel)) * sc.win_stride)
                                     : nullptr;
   float* __restrict__ rep_base =
       (!skip_sc && sc.replay) ? (sc.replay + size_t(replay_slot_of(P, sc.replay_sel)) * sc.replay_stride) : nullptr;
   const int ch_off = sc.ch_off, ch_total = sc.ch_total, conv = sc.conv;
   const bool push = sc.res_push;
+  const float* __restrict__ seq_raw = post_raw + size_t(first) * H;  // the sequence's rows of post_raw
 
   // conv 4 (Inkling-2's): a thread's channels' loads all go out before any of their sums, one memory latency for
   // all of them where the loop below waits for each channel's in turn; the same products in the same order.
@@ -1347,8 +1749,8 @@ __device__ __forceinline__ void
         for (int k = 0; k < 4; ++k) wv[u][k] = __ldg(conv_w + size_t(c) * 4 + k);
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
-          const int t = r - 3 + k;
-          hv[u][k] = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : post_raw[size_t(t) * H + c];
+          const int t = j - 3 + k;
+          hv[u][k] = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : seq_raw[size_t(t) * H + c];
         }
       }
     }
@@ -1362,16 +1764,16 @@ __device__ __forceinline__ void
         acc = __fmaf_rn(xr[u], wv[u][3], acc);
         const float y = shortconv_output(xr[u], acc, inv_scale);
         const float xnew = push ? y : (xs[u] + y);
-        if (push) bank[(size_t(n_blocks) * rows + r) * H + c] = xs[u];
+        if (push) bank[(size_t(n_blocks) * all + r) * H + c] = xs[u];
         x_dst[size_t(r) * H + c] = xnew;
         if constexpr (CL == 1) shared_row[c] = xnew;
-        if (rep_base) rep_base[size_t(r) * ch_total + ch_off + c] = xr[u];
+        if (rep_base) rep_base[size_t(j) * ch_total + ch_off + c] = xr[u];
         if (win_out) {
 #pragma unroll
           for (int k = 0; k < 3; ++k) {
-            const int src_r = rows - 3 + k;
+            const int src_r = seq_rows - 3 + k;
             win_out[size_t(k) * ch_total + ch_off + c] =
-                src_r < 0 ? win_in[size_t(3 + src_r) * ch_total + ch_off + c] : post_raw[size_t(src_r) * H + c];
+                src_r < 0 ? win_in[size_t(3 + src_r) * ch_total + ch_off + c] : seq_raw[size_t(src_r) * H + c];
           }
         }
       }
@@ -1384,15 +1786,15 @@ __device__ __forceinline__ void
     if (conv == 4) {
 #pragma unroll
       for (int k = 0; k < 3; ++k) {
-        const int t = r - 3 + k;
-        const float hv = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : post_raw[size_t(t) * H + c];
+        const int t = j - 3 + k;
+        const float hv = t < 0 ? win_in[size_t(3 + t) * ch_total + ch_off + c] : seq_raw[size_t(t) * H + c];
         acc = __fmaf_rn(hv, __ldg(wrow + k), acc);
       }
       acc = __fmaf_rn(xr, __ldg(wrow + 3), acc);
     } else {
       for (int k = 0; k < hist; ++k) {
-        const int t = r - hist + k;
-        const float hv = t < 0 ? win_in[size_t(hist + t) * ch_total + ch_off + c] : post_raw[size_t(t) * H + c];
+        const int t = j - hist + k;
+        const float hv = t < 0 ? win_in[size_t(hist + t) * ch_total + ch_off + c] : seq_raw[size_t(t) * H + c];
         acc = __fmaf_rn(hv, __ldg(wrow + k), acc);
       }
       acc = __fmaf_rn(xr, __ldg(wrow + hist), acc);
@@ -1400,74 +1802,80 @@ __device__ __forceinline__ void
     const float y = shortconv_output(xr, acc, inv_scale);
     const float xs = x_src[size_t(r) * H + c];
     const float xnew = push ? y : (xs + y);
-    if (push) bank[(size_t(n_blocks) * rows + r) * H + c] = xs;
+    if (push) bank[(size_t(n_blocks) * all + r) * H + c] = xs;
     x_dst[size_t(r) * H + c] = xnew;
     if constexpr (CL == 1) shared_row[c] = xnew;
-    if (rep_base) rep_base[size_t(r) * ch_total + ch_off + c] = xr;
+    if (rep_base) rep_base[size_t(j) * ch_total + ch_off + c] = xr;
     if (win_out) {
       for (int k = 0; k < hist; ++k) {
-        const int src_r = rows - hist + k;
+        const int src_r = seq_rows - hist + k;
         win_out[size_t(k) * ch_total + ch_off + c] =
-            src_r < 0 ? win_in[size_t(hist + src_r) * ch_total + ch_off + c] : post_raw[size_t(src_r) * H + c];
+            src_r < 0 ? win_in[size_t(hist + src_r) * ch_total + ch_off + c] : seq_raw[size_t(src_r) * H + c];
       }
     }
   }
   RowSpan<CL>::sync();  // the state warp reads channels produced by other warps
 
   const size_t offset = size_t(r) * H;
-  const AttnResRow row{n_blocks ? bank + offset : nullptr, size_t(rows) * H, n_blocks,
+  const AttnResRow row{n_blocks ? bank + offset : nullptr, size_t(all) * H, n_blocks,
                        push ? x_src + offset : nullptr, CL == 1 ? shared_row : x_dst + offset};
   const bool vec4 = (H & 3) == 0 && ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(x_src) |
                                       reinterpret_cast<uintptr_t>(queries)) &
                                      15u) == 0;
   float* dest = mix_out ? mix_out + offset : nullptr;
-  attn_res_mix_row<NQ, CL>(row, queries, H, vec4, NORM == SublayerNorm::None ? dest : shared_row, dest);
+  const int M = n_blocks + int(push) + 1;
+  __shared__ float alpha[NQ][kMaxResStates];
+  attn_res_weights<NQ, CL, false, true>(row, M, queries, H, vec4, alpha);
 
-  if constexpr (NORM != SublayerNorm::None) {
-    float weight[U];
+  if constexpr (NORM == SublayerNorm::None) {
+    // up to 8 states' loads at once: a bank of Inkling-2's depth in one memory round trip
+    if (vec4 && (reinterpret_cast<uintptr_t>(dest) & 15u) == 0)
+      attn_res_mix_channels<CL, 8>(row, M, H / 4, alpha, reinterpret_cast<float4*>(dest),
+                                   reinterpret_cast<float4*>(dest), row.stride / 4);
+    else
+      attn_res_mix_channels<CL, 8>(row, M, H, alpha, dest, dest, row.stride);
+  } else {
+    float weight[U], mix0[U];
+    bool in[U];
 #pragma unroll
     for (int u = 0; u < U; ++u) {
       const int c = tid + u * 512;
-      if (c < H) weight[u] = __ldg(norm_w + c);
+      in[u] = c < H;
+      weight[u] = in[u] ? __ldg(norm_w + c) : 0.f;
     }
-    // The vector mix owns consecutive float4s. Restore rmsnorm's tid + 512*u ownership before
-    // any square, so block512_sum and the Q8 groups see exactly the generic kernel's inputs.
-    RowSpan<CL>::sync();
-    float mix0[U], ss = 0.f;
+    // The mix in rmsnorm's tid + 512 * u ownership, so block512_sum and the Q8 groups see exactly the generic
+    // kernel's inputs.
+    attn_res_mix_own<NQ, U, CL>(row, M, H, alpha, mix0, dest);
+    float ss = 0.f;
 #pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const int c = tid + u * 512;
-      if (c < H) {
-        mix0[u] = RowSpan<CL>::of_thread(shared_row, (c / 4) % 512)[c];  // float4 c / 4: thread (c / 4) % 512
-        ss = __fmaf_rn(mix0[u], mix0[u], ss);
-      }
-    }
+    for (int u = 0; u < U; ++u)
+      if (in[u]) ss = __fmaf_rn(mix0[u], mix0[u], ss);
     const float inv_rms = rsqrtf(row512_sum<CL>(ss) / float(H) + norm_eps);
+    if constexpr (NORM == SublayerNorm::F32) {
 #pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const int c = tid + u * 512;
-      if (c < H) {
+      for (int u = 0; u < U; ++u)
+        if (in[u]) norm_o.y[size_t(r) * ldy + tid + u * 512] = (mix0[u] * inv_rms) * (norm_offset + weight[u]);
+    } else {
+      float v[U];
+#pragma unroll
+      for (int u = 0; u < U; ++u) {
+        const int c = tid + u * 512;
         const float unit = mix0[u] * inv_rms;
         const float gain = norm_offset + weight[u];
-        if constexpr (NORM == SublayerNorm::F32) {
-          norm_o.y[size_t(r) * ldy + c] = unit * gain;
-        } else if constexpr (NORM == SublayerNorm::MoeQ8) {
-          const float v = unit * gain;
-          norm_o.y[size_t(r) * ldy + c] = v;
-          put_q8<true>(norm_o, r, u * 16 + warp, v);
-        } else if constexpr (NORM == SublayerNorm::AttnQ8) {
-          const float v = __fmul_rn(unit, gain);
-          put_q8<false>(norm_o, r, u * 16 + warp, v);
-        } else if constexpr (NORM == SublayerNorm::AttnQ8Split) {
-          const float v = __fmul_rn(unit, gain);
-          put_q8<false>(norm_o, r, u * 16 + warp, v);
-          const size_t at = size_t(r) * H + c;
-          put(norm_o, at, at, v);
+        if constexpr (NORM == SublayerNorm::MoeQ8) {
+          v[u] = in[u] ? unit * gain : 0.f;
+          if (in[u]) norm_o.y[size_t(r) * ldy + c] = v[u];
+        } else {
+          v[u] = in[u] ? __fmul_rn(unit, gain) : 0.f;
+          if constexpr (NORM == SublayerNorm::AttnQ8Split) {
+            const size_t at = size_t(r) * H + c;
+            if (in[u]) put(norm_o, at, at, v[u]);
+          }
         }
       }
+      put_q8_groups<NORM == SublayerNorm::MoeQ8, U>(norm_o, r, warp, v, in);
     }
   }
-  if constexpr (CL > 1) RowSpan<CL>::sync();  // no block leaves while another reads its shared memory
 }
 
 template <SublayerNorm NORM, int NQ, int U, int CL = 1>
@@ -1483,33 +1891,85 @@ __global__ void __launch_bounds__(512 / CL)
 #endif
   {
     shortconv_res_mix_norm_row<NORM, NQ, U, CL>(sc, x_src, x_dst, bank, n_blocks, queries, mix_out, norm_w,
-                                                norm_offset, norm_eps, norm_o, ldy, P, rows, H);
+                                                norm_offset, norm_eps, norm_o, ldy, P, RowSpan<CL>::row(), 0, rows,
+                                                rows, H);
   }
 }
 
+// shortconv_res_mix_norm_seqs: k_shortconv_res_mix_norm's grid over the launch's rows.  A row's blocks read its
+// sequence in the table (entry r: the RelSeq of row r's sequence) and do k_shortconv_res_mix_norm's work for that row
+// in a launch of the sequence's own: its window, replay, next_sel, skip and parameters, the row's index among the
+// sequence's rows.  The blocks of a row of no sequence do nothing.
+template <SublayerNorm NORM, int NQ, int U, int CL = 1>
+__global__ void __launch_bounds__(512 / CL)
+    k_shortconv_res_mix_norm_seqs(const RelSeq* seqs, SublayerPostConv sc, const float* __restrict__ x_src,
+                                  float* __restrict__ x_dst, float* __restrict__ bank, int n_blocks,
+                                  const float* __restrict__ queries, float* __restrict__ mix_out,
+                                  const float* __restrict__ norm_w, float norm_offset, float norm_eps, Out norm_o,
+                                  int ldy, int rows, int H) {
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ < 900
+  if constexpr (CL > 1) {
+    __trap();  // The host selects only CL=1 for this image.
+  } else
+#endif
+  {
+    const int r = RowSpan<CL>::row();
+    const RelSeq* e = seqs + r;
+    const int seq_rows = e->rows;
+    if (seq_rows <= 0) {
+      pdl_trigger();
+      return;
+    }
+    sc.win = e->win;
+    sc.replay = e->replay;
+    sc.next_sel = e->next_sel;
+    sc.skip = e->skip;
+    shortconv_res_mix_norm_row<NORM, NQ, U, CL>(sc, x_src, x_dst, bank, n_blocks, queries, mix_out, norm_w,
+                                                norm_offset, norm_eps, norm_o, ldy, e->P, r, e->first, seq_rows, rows,
+                                                H);
+  }
+}
+
+// A norm mode, query count and unroll's kernels: for one sequence and for the rows of several (seqs), each a block a
+// row and, where the device takes this cluster size for it, a cluster a row.
 struct SublayerVariant {
   using Kernel = decltype(&k_shortconv_res_mix_norm<SublayerNorm::None, 1, 1, 1>);
+  using SeqsKernel = decltype(&k_shortconv_res_mix_norm_seqs<SublayerNorm::None, 1, 1, 1>);
   SublayerNorm norm;
   int queries, unroll, cluster;
   Kernel single, clustered;
+  int seqs_cluster;
+  SeqsKernel seqs, seqs_clustered;
 };
 
-template <SublayerNorm N, int Q, int U>
-SublayerVariant sublayer_variant(int requested) {
-  SublayerVariant v{N, Q, U, 1, k_shortconv_res_mix_norm<N, Q, U, 1>, nullptr};
-  if (requested != 4 && requested != 8) return v;
-  auto kernel = requested == 4 ? k_shortconv_res_mix_norm<N, Q, U, 4> : k_shortconv_res_mix_norm<N, Q, U, 8>;
+// Whether the device runs `kernel` over a cluster of `requested` blocks (a clustered row takes no shared row).
+template <class Kernel>
+bool sublayer_cluster_fits(Kernel kernel, int requested) {
   cudaLaunchConfig_t cfg{};
   cfg.gridDim = dim3(requested);
   cfg.blockDim = dim3(512 / requested);
-  // Test the largest shared row this specialization takes. All smaller rows fit the same cluster.
-  cfg.dynamicSmemBytes = (U == 5 ? 2560 : 5120) * sizeof(float);
   int limit = 0;
   if (cudaOccupancyMaxPotentialClusterSize(&limit, kernel, &cfg) != cudaSuccess) {
     cudaGetLastError();
-  } else if (limit >= requested) {
+    return false;
+  }
+  return limit >= requested;
+}
+
+template <SublayerNorm N, int Q, int U>
+SublayerVariant sublayer_variant(int requested) {
+  SublayerVariant v{N, Q, U, 1, k_shortconv_res_mix_norm<N, Q, U, 1>, nullptr,
+                    1, k_shortconv_res_mix_norm_seqs<N, Q, U, 1>, nullptr};
+  if (requested != 4 && requested != 8) return v;
+  auto kernel = requested == 4 ? k_shortconv_res_mix_norm<N, Q, U, 4> : k_shortconv_res_mix_norm<N, Q, U, 8>;
+  if (sublayer_cluster_fits(kernel, requested)) {
     v.cluster = requested;
     v.clustered = kernel;
+  }
+  auto seqs = requested == 4 ? k_shortconv_res_mix_norm_seqs<N, Q, U, 4> : k_shortconv_res_mix_norm_seqs<N, Q, U, 8>;
+  if (sublayer_cluster_fits(seqs, requested)) {
+    v.seqs_cluster = requested;
+    v.seqs_clustered = seqs;
   }
   return v;
 }
@@ -1544,10 +2004,20 @@ const SublayerVariants& sublayer_variants(int requested) {
   return one;
 }
 
-__global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size_t win_stride, size_t replay_stride,
-                                 int in_sel, int out_sel, int replay_sel, int channels, int conv, const DevParams* P,
-                                 int rows, const int* rows_dev, int skip_if_noop) {
-  pdl_trigger();
+// The kernels of a norm mode and query count on rows of H values for a requested cluster size (null: none).
+const SublayerVariant* sublayer_variant_of(SublayerNorm norm_mode, int n_queries, int H, int requested) {
+  const int unroll = norm_mode == SublayerNorm::None ? 1 : H <= 2560 ? 5 : 10;
+  for (const auto& v : sublayer_variants(requested))
+    if (v.norm == norm_mode && v.queries == n_queries && v.unroll == unroll) return &v;
+  return nullptr;
+}
+
+// A block's fold of 256 channels of layer blockIdx.y of a sequence's layers: k_shortconv_fold's, and
+// k_shortconv_fold_seqs' for its sequence (the same code in both kernels).
+__device__ __forceinline__ void shortconv_fold_block(const ShortConvLayer* __restrict__ layers, size_t win_stride,
+                                                     size_t replay_stride, int in_sel, int out_sel, int replay_sel,
+                                                     int channels, int conv, const DevParams* P, int rows,
+                                                     const int* rows_dev, int skip_if_noop) {
   if (skip_if_noop && P->noop) return;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= channels) return;
@@ -1565,8 +2035,31 @@ __global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size
   }
 }
 
+__global__ void k_shortconv_fold(const ShortConvLayer* __restrict__ layers, size_t win_stride, size_t replay_stride,
+                                 int in_sel, int out_sel, int replay_sel, int channels, int conv, const DevParams* P,
+                                 int rows, const int* rows_dev, int skip_if_noop) {
+  pdl_trigger();
+  shortconv_fold_block(layers, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, P, rows,
+                       rows_dev, skip_if_noop);
+}
+
+// grid (channels / 256, layers, sequences): sequence blockIdx.z's fold to the rows its last round accepted.
+__global__ void k_shortconv_fold_seqs(const __grid_constant__ FoldSeqs t, size_t win_stride, size_t replay_stride,
+                                      int in_sel, int out_sel, int replay_sel, int channels, int conv,
+                                      int skip_if_noop) {
+  pdl_trigger();
+  const FoldSeq& q = t.e[blockIdx.z];
+  shortconv_fold_block(q.layers, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, q.P, 0,
+                       &q.P->last_n, skip_if_noop);
+}
+
 // Shared FWHT + uniform quantization + StrataLayout packing helper used by both eager k_rel_attn_prep and lazy
-// k_materialize_strata_from_kv so both paths produce bit-identical Strata codes and grids.
+// k_materialize_strata_from_kv so both paths produce bit-identical Strata codes and grids.  Every sum, difference,
+// product and quotient rounds on its own (none fuses into a multiply-add, a caller's dequantizing product included):
+// write_strata_codes_warp128 gives the same bits from the same values whatever its callers' code fuses.  The
+// transform's scale is 1 / sqrt(hd) by two correctly rounded operations, not rsqrtf: the GPU's rsqrtf of a run-time
+// 128 is an ulp below the value a compiler folds rsqrtf(128.f) to (nvcc 13.5, sm_120), which moved a few codes of
+// one path against the other.
 template <bool Compact>
 __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, int pos, int kh, int d, int strata_base,
                                                    float ko, float vo, float* sh) {
@@ -1577,8 +2070,8 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
   for (int len = 1; len < 32; len <<= 1) {
     const float ok = __shfl_xor_sync(0xffffffffu, fk, len);
     const float ov = __shfl_xor_sync(0xffffffffu, fv, len);
-    fk = (d & len) ? (ok - fk) : (fk + ok);
-    fv = (d & len) ? (ov - fv) : (fv + ov);
+    fk = (d & len) ? __fsub_rn(ok, fk) : __fadd_rn(fk, ok);
+    fv = (d & len) ? __fsub_rn(ov, fv) : __fadd_rn(fv, ov);
   }
   if (hd > 32) {
     if (d < hd) {
@@ -1591,44 +2084,45 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
       if (d < half_hd) {
         const int lo = ((d & ~(len - 1)) << 1) | (d & (len - 1));
         const float ak = xk[lo], bk = xk[lo + len];
-        xk[lo] = ak + bk;
-        xk[lo + len] = ak - bk;
+        xk[lo] = __fadd_rn(ak, bk);
+        xk[lo + len] = __fsub_rn(ak, bk);
         const float av = xv[lo], bv = xv[lo + len];
-        xv[lo] = av + bv;
-        xv[lo + len] = av - bv;
+        xv[lo] = __fadd_rn(av, bv);
+        xv[lo + len] = __fsub_rn(av, bv);
       }
       __syncthreads();
     }
     if (d < hd) {
       const float sk = xk[d], pk = xk[d ^ half_hd];
-      fk = (d & half_hd) ? (pk - sk) : (sk + pk);
+      fk = (d & half_hd) ? __fsub_rn(pk, sk) : __fadd_rn(sk, pk);
       const float sv = xv[d], pv = xv[d ^ half_hd];
-      fv = (d & half_hd) ? (pv - sv) : (sv + pv);
+      fv = (d & half_hd) ? __fsub_rn(pv, sv) : __fadd_rn(sv, pv);
     }
   }
-  const float inv_s = rsqrtf(float(hd));
-  const float xrk = d < hd ? fk * inv_s : 0.f, xrv = d < hd ? fv * inv_s : 0.f;
+  const float inv_s = __fdiv_rn(1.f, __fsqrt_rn(float(hd)));
+  const float xrk = d < hd ? __fmul_rn(fk, inv_s) : 0.f, xrv = d < hd ? __fmul_rn(fv, inv_s) : 0.f;
   const int top = (1 << kv.bits) - 1;
   float lok, stepk, lov, stepv;
   if (kv.grid) {
     float ms[2] = {xrk, xrv};
     block_sum_n(ms);
-    const float mk = ms[0] / float(hd), mv = ms[1] / float(hd);
-    float vs[2] = {d < hd ? (xrk - mk) * (xrk - mk) : 0.f, d < hd ? (xrv - mv) * (xrv - mv) : 0.f};
+    const float mk = __fdiv_rn(ms[0], float(hd)), mv = __fdiv_rn(ms[1], float(hd));
+    const float ek = __fsub_rn(xrk, mk), ev = __fsub_rn(xrv, mv);
+    float vs[2] = {d < hd ? __fmul_rn(ek, ek) : 0.f, d < hd ? __fmul_rn(ev, ev) : 0.f};
     block_sum_n(vs);
     const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = c * sqrtf(vs[0] / float(hd));
-    stepv = c * sqrtf(vs[1] / float(hd));
-    lok = mk - float((top + 1) / 2) * stepk;
-    lov = mv - float((top + 1) / 2) * stepv;
+    stepk = __fmul_rn(c, sqrtf(__fdiv_rn(vs[0], float(hd))));
+    stepv = __fmul_rn(c, sqrtf(__fdiv_rn(vs[1], float(hd))));
+    lok = __fsub_rn(mk, __fmul_rn(float((top + 1) / 2), stepk));
+    lov = __fsub_rn(mv, __fmul_rn(float((top + 1) / 2), stepv));
   } else {
     float mm[4] = {d < hd ? xrk : -INFINITY, d < hd ? -xrk : -INFINITY, d < hd ? xrv : -INFINITY,
                    d < hd ? -xrv : -INFINITY};
     block_max_n(mm);
     lok = -mm[1];
-    stepk = (mm[0] - lok) / float(top + 1);
+    stepk = __fdiv_rn(__fsub_rn(mm[0], lok), float(top + 1));
     lov = -mm[3];
-    stepv = (mm[2] - lov) / float(top + 1);
+    stepv = __fdiv_rn(__fsub_rn(mm[2], lov), float(top + 1));
   }
   const __half2 gridk = __floats2half2_rn(lok, stepk);
   const __half2 gridv = __floats2half2_rn(lov, stepv);
@@ -1639,8 +2133,8 @@ __device__ __forceinline__ void write_strata_codes(KvRef kv, int nkv, int hd, in
   uint8_t* codes_k = reinterpret_cast<uint8_t*>(xk);
   uint8_t* codes_v = codes_k + hd;
   if (d < hd) {
-    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk - lok) / stepk)))) : 0);
-    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv - lov) / stepv)))) : 0);
+    codes_k[d] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrk, lok), stepk))))) : 0);
+    codes_v[d] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrv, lov), stepv))))) : 0);
   }
   __syncthreads();
   if (d >= hd) return;
@@ -1819,16 +2313,19 @@ __global__ void __launch_bounds__(256)
 // grid (nh + nkv, rows); block size = round_up_32(max(hd, d_rel)).
 // When HasKvSc is true (rounds), KV blocks run exact K & V ShortConv (static + optional dynamic taps)
 // on k_in/v_in, update replay/win_out, and immediately perform K L2 clip, V RMSNorm, and KV cache write.
-template <bool Compact = false, bool HasKvSc = false>
-__global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
-                                const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
-                                const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
-                                float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
-                                int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
-                                float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base, KvShortConv kv_sc) {
+// A block's work for head hidx (the q heads, then the k heads) of row r of nrows: k_rel_attn_prep's, and
+// k_rel_attn_prep_seqs' for its sequence (the same code in both kernels).
+template <bool Compact, bool HasKvSc>
+__device__ __forceinline__ void rel_attn_prep_block(
+    const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in,
+    int ldv, const float* __restrict__ r_in, int ldr, const float* __restrict__ q_clip_w,
+    const float* __restrict__ r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor, float log_alpha,
+    int nh, int nkv, int hd, int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+    float* __restrict__ r_out, const KvRef& kv, int pos_add, int strata_base, const KvShortConv& kv_sc, int hidx, int r,
+    int nrows) {
   pdl_trigger();
   extern __shared__ float sh[];
-  const int hidx = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+  const int d = threadIdx.x;
   const int base = (pos_sel == kPosStart ? P->start : P->position) + pos_add;
   const int pos = base + r;
 
@@ -1961,7 +2458,6 @@ __global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const f
       // launcher rejects next_sel == in_sel when nrows > 1).
       if (!skip_sc && kv_sc.next_sel >= 0 && r == 0) {
         float* win_out = kv_sc.win + size_t(slot_of(P, kv_sc.next_sel)) * kv_sc.win_stride;
-        const int nrows = int(gridDim.y);
         for (int k = 0; k < hist; ++k) {
           const int src_r = nrows - hist + k;
           win_out[size_t(k) * kv_sc.ch_total + c] =
@@ -2020,6 +2516,48 @@ __global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const f
   if (kv.host_writes) host_writes_done();  // as k_attn_prep
 }
 
+template <bool Compact = false, bool HasKvSc = false>
+__global__ void k_rel_attn_prep(const float* __restrict__ q_in, int ldq, const float* __restrict__ k_in, int ldk,
+                                const float* __restrict__ v_in, int ldv, const float* __restrict__ r_in, int ldr,
+                                const float* __restrict__ q_clip_w, const float* __restrict__ r_clip_w, float qk_clip,
+                                float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd,
+                                int d_rel, const DevParams* P, int pos_sel, int is_swa, float* __restrict__ q_out,
+                                float* __restrict__ r_out, KvRef kv, int pos_add, int strata_base, KvShortConv kv_sc) {
+  rel_attn_prep_block<Compact, HasKvSc>(q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip,
+                                        rel_clip, v_eps, log_floor, log_alpha, nh, nkv, hd, d_rel, P, pos_sel, is_swa,
+                                        q_out, r_out, kv, pos_add, strata_base, kv_sc, blockIdx.x, blockIdx.y,
+                                        int(gridDim.y));
+}
+
+// rel_attn_prep_seqs: grid (nh + nkv, the launch's rows); a row's blocks k_rel_attn_prep's of its sequence's own
+// launch: its sequence's rows of the row buffers from the sequence's first, the row's index among them, the
+// sequence's position, cache, K/V ShortConv window and replay (a round's rows: positions from P->position).
+template <bool Compact, bool HasKvSc>
+__global__ void k_rel_attn_prep_seqs(const RelSeq* seqs, const float* __restrict__ q_in, int ldq,
+                                     const float* __restrict__ k_in, int ldk, const float* __restrict__ v_in, int ldv,
+                                     const float* __restrict__ r_in, int ldr, const float* __restrict__ q_clip_w,
+                                     const float* __restrict__ r_clip_w, float qk_clip, float rel_clip, float v_eps,
+                                     int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel, int is_swa,
+                                     float* __restrict__ q_out, float* __restrict__ r_out, KvShortConv kv_sc) {
+  const RelSeq s = seqs[blockIdx.y];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  const size_t first = size_t(s.first);
+  kv_sc.win = s.win;
+  kv_sc.replay = s.replay;
+  kv_sc.next_sel = s.next_sel;
+  kv_sc.skip = s.skip;
+  if (kv_sc.k_dyn) kv_sc.k_dyn += first * nkv * kv_sc.conv;
+  if (kv_sc.v_dyn) kv_sc.v_dyn += first * nkv * kv_sc.conv;
+  rel_attn_prep_block<Compact, HasKvSc>(q_in + first * ldq, ldq, k_in + first * ldk, ldk, v_in + first * ldv, ldv,
+                                        r_in + first * ldr, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps,
+                                        log_floor, log_alpha, nh, nkv, hd, d_rel, s.P, kPosPosition, is_swa,
+                                        q_out + first * nh * hd, r_out + first * nh * d_rel, s.kv, 0, 0, kv_sc,
+                                        blockIdx.x, int(blockIdx.y) - s.first, s.rows);
+}
+
 // ---- rel_bias_table -----------------------------------------------------------------------
 // Precomputes out[(r * nh + h) * extent + dist] = dot(rel_bias[dist], r_q[r, h]).
 __global__ void __launch_bounds__(128) k_rel_bias_table(const float* __restrict__ r_q,
@@ -2052,6 +2590,14 @@ __device__ __forceinline__ void rel_ldmatrix_x2_trans(uint32_t* r, const void* s
 template <int HD>
 __host__ __device__ constexpr int rel_flash_kt() {
   return HD >= 128 ? 32 : 64;
+}
+
+// The far key tiles of a group of 16 rows that starts at pass row wrow0 (the pass's first row at position base): the
+// keys [0, rel_far_keys), a multiple of the key tile KT, each at least the bias extent before every row of the group,
+// so none of their pairs takes a bias or a mask.  The far kernel (k_rel_flash_prefill_far) computes them and the
+// pass's other kernel the rest: both by this one rule.
+__device__ __forceinline__ int rel_far_keys(int base, int wrow0, int rel_extent, int KT) {
+  return max(0, (base + wrow0 - rel_extent + 1) & ~(KT - 1));
 }
 
 // Option attn_rb_stage: a key tile's relative-bias rows (d_rel 16) staged in shared memory, one row a distance the
@@ -2162,8 +2708,12 @@ __device__ __forceinline__ void rel_flash_state(bool store, float* state, int nh
 // exact fp32 relative-bias dot products, virtual 0 sink (m=0, l=(t==0?1:0)), and output sigmoid gate.
 // A block takes 64 positions of HG query heads (HG = 1, or a key/value head's whole group with option attn_gqa_block),
 // four warps a head, warp w the head's 16 rows (w % 4); every warp's rows go through the same key tiles and the same
-// arithmetic whatever HG is, so HG changes no bit.  FT: option attn_full_tiles (below), its own instances so that the
-// kernels without it keep their registers.
+// arithmetic whatever HG is, so HG changes no bit.  A pair's logit and the online softmax round each operation on its
+// own (__fmaf_rn, __fsub_rn, __fmul_rn, __fadd_rn: no product is fused into a sum), the one sequence that
+// k_rel_flash_prefill_gqa3, k_rel_flash_prefill_hd128_fast and k_rel_flash_prefill_far compute too, whatever the
+// compiler and the architecture.  FT: option attn_full_tiles (below), its own instances so that the kernels without it
+// keep their registers.  far_on: the far kernel took each 16-row group's far key tiles (rel_far_keys) and left the
+// group's softmax state in `state`: a group that has such tiles starts from that state at its first key past them.
 template <int HD, bool FP8, int HG = 1, bool FT = false>
 __global__ void __launch_bounds__(128 * HG)
     k_rel_flash_prefill(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
@@ -2171,7 +2721,7 @@ __global__ void __launch_bounds__(128 * HG)
                         const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
                         int window, int rows, float scale, const DevParams* P, int pos_add, int k_lo, int k_hi,
                         int first_win, int last_win, float* __restrict__ state, Out out, int ld_out,
-                        int rb_stage, int kv_prefetch) {
+                        int rb_stage, int kv_prefetch, int far_on) {
   pdl_trigger();
   constexpr int KT = rel_flash_kt<HD>(), LD = HD + 8, NT = HD / 8, ST = KT / 8;
   constexpr int kThreads = 128 * HG, kRows = 64 * HG;  // a block's threads, and its (head, position) rows
@@ -2208,8 +2758,10 @@ __global__ void __launch_bounds__(128 * HG)
   const int wrow0 = r0 + (warp & 3) * 16;
   const int last_row = min(rows, r0 + 64) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
+  // This warp's first key after its far key tiles; the block's first tile is its first group's.
+  const int far_k = far_on ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
   // Skip whole key tiles so moving a row to another query block preserves its online softmax groups.
-  const int kstart = max(k_lo, w_first & ~(KT - 1));
+  const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far_on ? rel_far_keys(base, r0, rel_extent, KT) : 0);
   const int kwin = min(base + last_row + 1, k_hi);
 
   float o[NT][4];
@@ -2218,7 +2770,7 @@ __global__ void __launch_bounds__(128 * HG)
   // Virtual 0 sink: logit 0 (0 in log2 units) with value 0 -> exp2(0 - 0) = 1 summed across the 4 lanes (t==0 holds 1).
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
-  if (state && !first_win) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (state && (far_on ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -2325,7 +2877,9 @@ __global__ void __launch_bounds__(128 * HG)
       }
     }
     __syncthreads();
-    if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) continue;
+    if (wrow0 >= rows || k0 < far_k || base + wrow0 + 15 < k0 ||
+        (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1))
+      continue;
 
     // FT (option attn_full_tiles): where every (row, key) pair of this warp's tile is in range and the bias applies to
     // all of them (from the staged rows) or to none, the logits below are computed without a branch per pair: the same
@@ -2381,7 +2935,7 @@ __global__ void __launch_bounds__(128 * HG)
             const float4 b0 = s4[0], b1 = s4[1], b2 = s4[2], b3 = s4[3];
             const float rb = rel_bias_dot16(rq0, rq1, rq2, rq3, b0, b1, b2, b3);
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else if ((tile_full_causal && !tile_has_rel) || full_plain) {
@@ -2390,7 +2944,7 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else {
@@ -2439,7 +2993,7 @@ __global__ void __launch_bounds__(128 * HG)
                   }
                 }
               }
-              v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+              v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             } else {
               v = -INFINITY;
             }
@@ -2450,13 +3004,13 @@ __global__ void __launch_bounds__(128 * HG)
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
       if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
         m[half] = mnew;
-        l[half] *= alpha;
+        l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
         }
       }
       if (tile_full_causal) {
@@ -2465,8 +3019,8 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
+            v = exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       } else {
 #pragma unroll
@@ -2474,8 +3028,8 @@ __global__ void __launch_bounds__(128 * HG)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
+            v = v == -INFINITY ? 0.f : exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       }
     }
@@ -2595,7 +3149,9 @@ constexpr size_t rel_flash_hd128_fast_smem(int d_rel, bool rb_stage) {
 // - WARPS=4 (64 Q-rows, 128 threads, 2 CTAs/SM, 47 KiB SMEM): SWA (window <= 1024) and short prompts. Hoists r_q into
 //   registers so Rs aliases prolog SMEM, leaving room for bank-conflict-free kRelRbLd=20 double-buffered RBs[2],
 //   4-way interleaved rel_bias_dot16 inside Q@K^T, and overlapped V dequant inside P@V.
-// Produces bit-identical outputs to k_rel_flash_prefill<128, FP8>.
+// Produces bit-identical outputs to k_rel_flash_prefill<128, FP8>: a pair's logit and the online softmax round each
+// operation on its own as there.  far_on: as k_rel_flash_prefill's; each warp skips the compute of its own 16 rows'
+// far tiles while the block's loads and barriers stay as they are.
 template <bool FP8, int WARPS>
 __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     k_rel_flash_prefill_hd128_fast(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
@@ -2603,7 +3159,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
                                    const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel,
                                    int rel_extent, int window, int rows, float scale, const DevParams* P, int pos_add,
                                    int k_lo, int k_hi, int first_win, int last_win, float* __restrict__ state, Out out,
-                                   int ld_out, int rb_stage, int kv_prefetch) {
+                                   int ld_out, int rb_stage, int kv_prefetch, int far_on) {
   static_assert(WARPS == 4 || WARPS == 8);
   pdl_trigger();
   constexpr int HD = 128, KT = 32, NT = HD / 8, ST = KT / 8;
@@ -2667,14 +3223,18 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 
   const int last_row = min(rows, r0 + kRows) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
-  const int kstart = max(k_lo, w_first & ~(KT - 1));
+  // This warp's first key after its far key tiles; the block's first tile is its first group's.
+  const int far_k = far_on ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
+  const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far_on ? rel_far_keys(base, r0, rel_extent, KT) : 0);
   const int kwin = min(base + last_row + 1, k_hi);
   const int n_tiles = kstart < kwin ? (kwin - kstart + KT - 1) / KT : 0;
 
   // Leading tiles where every row in the CTA is strictly causal, inside window, and beyond rel_extent (zero bias/mask).
+  // far_on: none (the far kernel took the first group's, and kstart ends within a tile of plain_k_limit), so every
+  // tile goes through compute_general_tile, which skips a warp's own far tiles.
   const int plain_k_limit = min(kwin, base + r0 + 1 - (use_rel ? rel_extent : 0));
   const int n_plain_raw =
-      (window <= 0 && plain_k_limit > kstart) ? min(n_tiles, (plain_k_limit - kstart) / KT) : 0;
+      (window <= 0 && !far_on && plain_k_limit > kstart) ? min(n_tiles, (plain_k_limit - kstart) / KT) : 0;
   const int n_plain = kStage64 ? (n_plain_raw & ~1) : n_plain_raw;
 
   float o[NT][4];
@@ -2682,7 +3242,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
-  if (state && !first_win) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (state && (far_on ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -2768,7 +3328,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
           float& v = s[j][2 * half + e];
-          v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+          v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
           mx_h[half] = fmaxf(mx_h[half], v);
         }
       mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
@@ -2780,13 +3340,13 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
       const float mnew = fmaxf(m[half], mx_h[half]);
       mnew_h[half] = mnew;
       if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
         m[half] = mnew;
-        l[half] *= alpha;
+        l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
         }
       }
     }
@@ -2794,10 +3354,10 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
     for (int j = 0; j < ST; ++j) {
 #pragma unroll
       for (int e = 0; e < 2; ++e) {
-        s[j][e] = exp2f(s[j][e] - mnew_h[0]);
-        l[0] += s[j][e];
-        s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
-        l[1] += s[j][2 + e];
+        s[j][e] = exp2f(__fsub_rn(s[j][e], mnew_h[0]));
+        l[0] = __fadd_rn(l[0], s[j][e]);
+        s[j][2 + e] = exp2f(__fsub_rn(s[j][2 + e], mnew_h[1]));
+        l[1] = __fadd_rn(l[1], s[j][2 + e]);
       }
     }
     compute_pv_ptr(V_tile, s);
@@ -2805,7 +3365,9 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 
   auto compute_general_tile = [&](int k0, int buf, float4 rq0_0, float4 rq1_0, float4 rq2_0, float4 rq3_0,
                                   float4 rq0_1, float4 rq1_1, float4 rq2_1, float4 rq3_1) {
-    if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) return;
+    if (wrow0 >= rows || k0 < far_k || base + wrow0 + 15 < k0 ||
+        (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1))
+      return;
     const int d_lo = base + r0 - (k0 + KT - 1);
     const int q_lo = base + wrow0, q_hi = base + min(wrow0 + 15, rows - 1);
     const bool full = k0 + KT - 1 <= q_lo && k0 + KT - 1 < kwin && (window <= 0 || k0 >= q_hi - window + 1);
@@ -2838,24 +3400,24 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
         if (step == 0) {
           float b10, b11;
           rel_bias_dot16_x2(rq0_1, rq1_1, rq2_1, rq3_1, p0, p1, p2, p3, q0, q1, q2, q3, b10, b11);
-          s[0][2] = __fsub_rn(__fmaf_rn(s[0][2], scale, b10), sv_half[1]) * kLog2e;
-          s[0][3] = __fsub_rn(__fmaf_rn(s[0][3], scale, b11), sv_half[1]) * kLog2e;
+          s[0][2] = __fmul_rn(__fsub_rn(__fmaf_rn(s[0][2], scale, b10), sv_half[1]), kLog2e);
+          s[0][3] = __fmul_rn(__fsub_rn(__fmaf_rn(s[0][3], scale, b11), sv_half[1]), kLog2e);
           mx_h[1] = fmaxf(mx_h[1], fmaxf(s[0][2], s[0][3]));
         } else if (step < ST) {
           float b10, b11, b00, b01;
           rel_bias_dot16_x4(rq0_1, rq1_1, rq2_1, rq3_1, rq0_0, rq1_0, rq2_0, rq3_0, p0, p1, p2, p3, q0, q1, q2, q3,
                             b10, b11, b00, b01);
-          s[step][2] = __fsub_rn(__fmaf_rn(s[step][2], scale, b10), sv_half[1]) * kLog2e;
-          s[step][3] = __fsub_rn(__fmaf_rn(s[step][3], scale, b11), sv_half[1]) * kLog2e;
+          s[step][2] = __fmul_rn(__fsub_rn(__fmaf_rn(s[step][2], scale, b10), sv_half[1]), kLog2e);
+          s[step][3] = __fmul_rn(__fsub_rn(__fmaf_rn(s[step][3], scale, b11), sv_half[1]), kLog2e);
           mx_h[1] = fmaxf(mx_h[1], fmaxf(s[step][2], s[step][3]));
-          s[step - 1][0] = __fsub_rn(__fmaf_rn(s[step - 1][0], scale, b00), sv_half[0]) * kLog2e;
-          s[step - 1][1] = __fsub_rn(__fmaf_rn(s[step - 1][1], scale, b01), sv_half[0]) * kLog2e;
+          s[step - 1][0] = __fmul_rn(__fsub_rn(__fmaf_rn(s[step - 1][0], scale, b00), sv_half[0]), kLog2e);
+          s[step - 1][1] = __fmul_rn(__fsub_rn(__fmaf_rn(s[step - 1][1], scale, b01), sv_half[0]), kLog2e);
           mx_h[0] = fmaxf(mx_h[0], fmaxf(s[step - 1][0], s[step - 1][1]));
         } else {
           float b00, b01;
           rel_bias_dot16_x2(rq0_0, rq1_0, rq2_0, rq3_0, p0, p1, p2, p3, q0, q1, q2, q3, b00, b01);
-          s[ST - 1][0] = __fsub_rn(__fmaf_rn(s[ST - 1][0], scale, b00), sv_half[0]) * kLog2e;
-          s[ST - 1][1] = __fsub_rn(__fmaf_rn(s[ST - 1][1], scale, b01), sv_half[0]) * kLog2e;
+          s[ST - 1][0] = __fmul_rn(__fsub_rn(__fmaf_rn(s[ST - 1][0], scale, b00), sv_half[0]), kLog2e);
+          s[ST - 1][1] = __fmul_rn(__fsub_rn(__fmaf_rn(s[ST - 1][1], scale, b01), sv_half[0]), kLog2e);
           mx_h[0] = fmaxf(mx_h[0], fmaxf(s[ST - 1][0], s[ST - 1][1]));
         }
       }
@@ -2873,7 +3435,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
               float& v = s[j][2 * half + e];
-              v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+              v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
               mx_h[half] = fmaxf(mx_h[half], v);
             }
         }
@@ -2918,7 +3480,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
                     }
                   }
                 }
-                v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+                v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
               } else {
                 v = -INFINITY;
               }
@@ -2935,13 +3497,13 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
       if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
         m[half] = mnew;
-        l[half] *= alpha;
+        l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
         }
       }
       if (tile_full_causal) {
@@ -2950,8 +3512,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
+            v = exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       } else {
 #pragma unroll
@@ -2959,8 +3521,8 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
+            v = v == -INFINITY ? 0.f : exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       }
     }
@@ -3148,7 +3710,7 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
 #pragma unroll
                 for (int e = 0; e < 2; ++e) {
                   float& v = s[j][2 * half + e];
-                  v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+                  v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
                   mx_h[half] = fmaxf(mx_h[half], v);
                 }
               mx_h[half] = fmaxf(mx_h[half], __shfl_xor_sync(0xffffffffu, mx_h[half], 1));
@@ -3160,13 +3722,13 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
               const float mnew = fmaxf(m[half], mx_h[half]);
               mnew_h[half] = mnew;
               if (mnew > m[half]) {
-                const float alpha = exp2f(m[half] - mnew);
+                const float alpha = exp2f(__fsub_rn(m[half], mnew));
                 m[half] = mnew;
-                l[half] *= alpha;
+                l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
                 for (int n = 0; n < NT; ++n) {
-                  o[n][2 * half] *= alpha;
-                  o[n][2 * half + 1] *= alpha;
+                  o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+                  o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
                 }
               }
             }
@@ -3174,10 +3736,10 @@ __global__ void __launch_bounds__(WARPS * 32, WARPS == 4 ? 2 : 1)
             for (int j = 0; j < ST; ++j) {
 #pragma unroll
               for (int e = 0; e < 2; ++e) {
-                s[j][e] = exp2f(s[j][e] - mnew_h[0]);
-                l[0] += s[j][e];
-                s[j][2 + e] = exp2f(s[j][2 + e] - mnew_h[1]);
-                l[1] += s[j][2 + e];
+                s[j][e] = exp2f(__fsub_rn(s[j][e], mnew_h[0]));
+                l[0] = __fadd_rn(l[0], s[j][e]);
+                s[j][2 + e] = exp2f(__fsub_rn(s[j][2 + e], mnew_h[1]));
+                l[1] = __fadd_rn(l[1], s[j][2 + e]);
               }
             }
 
@@ -3403,14 +3965,15 @@ constexpr size_t rel_flash_gqa3_smem(int d_rel) {
 // and ROW_WARPS*16 Q-rows (Q held in registers via prolog SMEM alias, bit-identical to k_rel_flash_prefill).
 // ROW_WARPS=4 (12 warps = 384 threads, 64 Q-rows) doubles SM occupancy, halves KV/FP8-unpack traffic per Q-row,
 // drops per-thread FP8 prefetch state to 1 chunk, stages double-buffered rel_bias in SMEM, and schedules longest
-// causal tiles first (reverse blockIdx.y) to eliminate tail-wave imbalance.
+// causal tiles first (reverse blockIdx.y) to eliminate tail-wave imbalance.  far_on: as k_rel_flash_prefill's.
 template <bool FP8, int ROW_WARPS = 2>
 __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
     k_rel_flash_prefill_gqa3(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
                              const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink,
                              const float* __restrict__ gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
                              int window, int rows, float scale, const DevParams* P, int pos_add, int k_lo, int k_hi,
-                             int first_win, int last_win, float* __restrict__ state, Out out, int ld_out) {
+                             int first_win, int last_win, float* __restrict__ state, Out out, int ld_out,
+                             int far_on) {
   pdl_trigger();
   constexpr int HD = 128, KT = 32, LD = HD + 8, NT = HD / 8, ST = KT / 8;
   constexpr int Q_ROWS = ROW_WARPS * 16;
@@ -3468,7 +4031,8 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   const int wrow0 = r0 + w_row * 16;
   const int last_row = min(rows, r0 + Q_ROWS) - 1;
   const int w_first = window > 0 ? max(0, base + r0 - window + 1) : 0;
-  const int kstart = max(k_lo, w_first & ~(KT - 1));
+  const int far_k = far_on ? rel_far_keys(base, wrow0, rel_extent, KT) : 0;
+  const int kstart = max(max(k_lo, w_first & ~(KT - 1)), far_on ? rel_far_keys(base, r0, rel_extent, KT) : 0);
   const int kwin = min(base + last_row + 1, k_hi);
   const int n_tiles = kstart < kwin ? (kwin - kstart + KT - 1) / KT : 0;
 
@@ -3477,7 +4041,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   for (int n = 0; n < NT; ++n) o[n][0] = o[n][1] = o[n][2] = o[n][3] = 0.f;
   float m[2] = {0.f, 0.f};
   float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
-  if (state && !first_win) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
+  if (state && (far_on ? far_k > 0 : !first_win)) rel_flash_state<NT>(false, state, nh, h, wrow0, rows, g, t, o, m, l);
 
   float sv_half[2];
 #pragma unroll
@@ -3502,7 +4066,9 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   };
 
   auto run_tile = [&](int k0, int buf) {
-    if (wrow0 >= rows || base + wrow0 + 15 < k0 || (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1)) return;
+    if (wrow0 >= rows || k0 < far_k || base + wrow0 + 15 < k0 ||
+        (window > 0 && k0 + KT - 1 < base + wrow0 - window + 1))
+      return;
     float s[ST][4];
 #pragma unroll
     for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
@@ -3537,7 +4103,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, 0.f), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else if (tile_all_rel_smem) {
@@ -3561,7 +4127,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
             rb = __fmaf_rn(rq2.x, b2.x, __fmaf_rn(rq2.y, b2.y, __fmaf_rn(rq2.z, b2.z, __fmaf_rn(rq2.w, b2.w, rb))));
             rb = __fmaf_rn(rq3.x, b3.x, __fmaf_rn(rq3.y, b3.y, __fmaf_rn(rq3.z, b3.z, __fmaf_rn(rq3.w, b3.w, rb))));
             float& v = s[j][2 * half + e];
-            v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+            v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             mx = fmaxf(mx, v);
           }
       } else {
@@ -3603,7 +4169,7 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
                   }
                 }
               }
-              v = __fsub_rn(__fmaf_rn(v, scale, rb), sv) * kLog2e;
+              v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, rb), sv), kLog2e);
             } else {
               v = -INFINITY;
             }
@@ -3614,13 +4180,13 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
       const float mnew = fmaxf(m[half], mx);
       if (mnew > m[half]) {
-        const float alpha = exp2f(m[half] - mnew);
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
         m[half] = mnew;
-        l[half] *= alpha;
+        l[half] = __fmul_rn(l[half], alpha);
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
-          o[n][2 * half] *= alpha;
-          o[n][2 * half + 1] *= alpha;
+          o[n][2 * half] = __fmul_rn(o[n][2 * half], alpha);
+          o[n][2 * half + 1] = __fmul_rn(o[n][2 * half + 1], alpha);
         }
       }
       if (tile_full_causal) {
@@ -3629,8 +4195,8 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = exp2f(v - mnew);
-            l[half] += v;
+            v = exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       } else {
 #pragma unroll
@@ -3638,8 +4204,8 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
 #pragma unroll
           for (int e = 0; e < 2; ++e) {
             float& v = s[j][2 * half + e];
-            v = v == -INFINITY ? 0.f : exp2f(v - mnew);
-            l[half] += v;
+            v = v == -INFINITY ? 0.f : exp2f(__fsub_rn(v, mnew));
+            l[half] = __fadd_rn(l[half], v);
           }
       }
     }
@@ -3800,6 +4366,234 @@ __global__ void __launch_bounds__(3 * ROW_WARPS * 32, 1)
   }
 }
 
+// A block of the far kernel: a KV head's three query heads, 64 rows each, a warp a head's 16 rows.
+constexpr int kRelFarRows = 64, kRelFarThreads = 3 * 2 * kRelFarRows;
+
+// The key tiles the far kernel computes between two barriers: two of a binary16 cache; one of an FP8 cache, whose
+// next tile's bytes wait in registers.
+__host__ __device__ constexpr int rel_far_tiles(bool fp8) { return fp8 ? 1 : 2; }
+
+constexpr size_t rel_flash_far_smem(bool fp8) {
+  constexpr int HD = 128, KT = 32, LD = HD + 8;
+  // The queries' staging (read into registers before the first key tile) lies over the K and V tiles' buffers.
+  const size_t queries = size_t(3 * kRelFarRows) * LD * sizeof(kv16);
+  const size_t tiles = size_t(4 * rel_far_tiles(fp8) * KT) * LD * sizeof(kv16);
+  return queries > tiles ? queries : tiles;
+}
+
+// A piece of an FP8 key tile as the far kernels move it through registers: 16 dimensions of K and of V at one
+// position of a KV head (head dim 128), with the position's scales.
+struct RelFarPiece {
+  uint4 k, v;
+  float ks, vs;
+};
+// The piece's values times their scales, as the other kernels convert them (e4m3x4_to_float, a product rounded to
+// binary16), into row r of tile set buf's K and V tiles, dimensions col .. col + 15.
+template <class Tiles>
+__device__ __forceinline__ void rel_far_store(const RelFarPiece& c, Tiles Ks, Tiles Vs, int buf, int r, int col) {
+  const float ksc = c.ks, vsc = c.vs;
+  float kf[8], vf[8];
+  e4m3x4_to_float(c.k.x, kf);
+  e4m3x4_to_float(c.k.y, kf + 4);
+  e4m3x4_to_float(c.v.x, vf);
+  e4m3x4_to_float(c.v.y, vf + 4);
+  *reinterpret_cast<uint4*>(&Ks[buf][r][col]) =
+      make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                 pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+  *reinterpret_cast<uint4*>(&Vs[buf][r][col]) =
+      make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                 pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+  e4m3x4_to_float(c.k.z, kf);
+  e4m3x4_to_float(c.k.w, kf + 4);
+  e4m3x4_to_float(c.v.z, vf);
+  e4m3x4_to_float(c.v.w, vf + 4);
+  *reinterpret_cast<uint4*>(&Ks[buf][r][col + 8]) =
+      make_uint4(pack_f16(kf[0] * ksc, kf[1] * ksc), pack_f16(kf[2] * ksc, kf[3] * ksc),
+                 pack_f16(kf[4] * ksc, kf[5] * ksc), pack_f16(kf[6] * ksc, kf[7] * ksc));
+  *reinterpret_cast<uint4*>(&Vs[buf][r][col + 8]) =
+      make_uint4(pack_f16(vf[0] * vsc, vf[1] * vsc), pack_f16(vf[2] * vsc, vf[3] * vsc),
+                 pack_f16(vf[4] * vsc, vf[5] * vsc), pack_f16(vf[6] * vsc, vf[7] * vsc));
+}
+
+// The far key tiles of a prompt pass (option attn_far_tiles; head dim 128, three query heads a KV head, no sliding
+// window, a cache of a slot a position): for each group of 16 rows the key tiles rel_far_keys names, which take no
+// bias and no mask.  The tiles, their order and every operation on a row are k_rel_flash_prefill's on such a tile
+// (each rounding written out, so that no product is fused into a sum), so the softmax state this kernel leaves in
+// `state` (rel_flash_state's layout) is to the bit what that kernel holds after them, and the pass's other kernel
+// goes on from it (its `far_on`).
+// Without the bias a thread keeps within the 170 registers a block of 12 warps leaves it (the queries in
+// registers), on every architecture, where a kernel that carries the bias has the warps its registers allow (on
+// sm_100 and sm_120 6 to 8 an SM; on sm_80 to sm_90 the group kernel 6, the per-head kernel over binary16 caches
+// up to 12): a warp scheduler's tensor cores take one MMA every 16 cycles (cuda_bench relflash probe), and a warp's
+// 64 MMAs a tile leave them idle most of the tile unless other warps of its scheduler have theirs ready.  One
+// barrier every TS tiles (rel_far_tiles): K and V of the next TS tiles arrive (cp.async; an FP8 tile's bytes
+// through registers, converted as the other kernels convert them) while the warps compute these.
+template <bool FP8>
+__global__ void __launch_bounds__(kRelFarThreads)
+    k_rel_flash_prefill_far(const float* __restrict__ q, KvRef kv, const float* __restrict__ sink, int ld_sink,
+                            int nh, int nkv, int rel_extent, int rows, float scale, const DevParams* P, int pos_add,
+                            float* __restrict__ state) {
+  pdl_trigger();
+  constexpr int HD = 128, KT = 32, LD = HD + 8, NT = HD / 8, ST = KT / 8, TS = rel_far_tiles(FP8);
+  constexpr float kLog2e = 1.4426950408889634f;
+  extern __shared__ __align__(16) unsigned char sm_raw[];
+  kv16(*Qs_tmp)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw);
+  // Two sets of TS tiles each of K and V: tile i in set (i / TS) & 1.
+  kv16(*Ks)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw);
+  kv16(*Vs)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw + size_t(2 * TS * KT) * LD * sizeof(kv16));
+
+  const int kvh = blockIdx.x, r0 = blockIdx.y * kRelFarRows, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int h = kvh * 3 + (warp >> 2), wrow0 = r0 + (warp & 3) * 16;
+  const int g = lane >> 2, t = lane & 3;
+  const int base = P->position + pos_add;
+  // This warp's far key tiles, and the block's: its last group of rows has the most.
+  const int wn = wrow0 < rows ? rel_far_keys(base, wrow0, rel_extent, KT) / KT : 0;
+  const int n = rel_far_keys(base, min(r0 + kRelFarRows - 16, (rows - 1) & ~15), rel_extent, KT) / KT;
+  if (n <= 0) return;
+
+  // The block's queries in binary16, head after head, then each warp's 16 rows into its registers.
+  for (int i = tid; i < 3 * kRelFarRows * (HD / 2); i += kRelFarThreads) {
+    const int rr = i / (HD / 2), c = 2 * (i % (HD / 2)), r = rr % kRelFarRows, hh = kvh * 3 + rr / kRelFarRows;
+    float2 v = make_float2(0.f, 0.f);
+    if (r0 + r < rows) v = *reinterpret_cast<const float2*>(q + (size_t(r0 + r) * nh + hh) * HD + c);
+    *reinterpret_cast<__half2*>(&Qs_tmp[rr][c]) = __floats2half2_rn(v.x, v.y);
+  }
+  __syncthreads();
+  uint32_t q_reg[HD / 16][4];
+#pragma unroll
+  for (int kk = 0; kk < HD; kk += 16)
+    ldmatrix_x4(q_reg[kk / 16], &Qs_tmp[warp * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+  __syncthreads();
+
+  float o[NT][4];
+#pragma unroll
+  for (int nn = 0; nn < NT; ++nn) o[nn][0] = o[nn][1] = o[nn][2] = o[nn][3] = 0.f;
+  // Virtual 0 sink, as k_rel_flash_prefill starts a row.
+  float m[2] = {0.f, 0.f};
+  float l[2] = {t == 0 ? 1.f : 0.f, t == 0 ? 1.f : 0.f};
+  float sv_half[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int row = wrow0 + g + 8 * half;
+    sv_half[half] = row < rows ? sink[size_t(row) * ld_sink + h] : 0.f;
+  }
+
+  auto tile_set = [](int ti) { return ((ti / TS) & 1) * TS + ti % TS; };
+  // One key tile for this warp's 16 rows: QK^T, the online softmax, PV.
+  auto run_tile = [&](int ti) {
+    const int buf = tile_set(ti);
+    float s[ST][4];
+#pragma unroll
+    for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < HD; kk += 16) {
+#pragma unroll
+      for (int j = 0; j < ST; ++j) {
+        uint32_t b[2];
+        ldmatrix_x2(b, &Ks[buf][j * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
+        mma_f16(s[j], q_reg[kk / 16], b);
+      }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const float sv = sv_half[half];
+      float mx = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float& v = s[j][2 * half + e];
+          v = __fmul_rn(__fsub_rn(__fmaf_rn(v, scale, 0.f), sv), kLog2e);
+          mx = fmaxf(mx, v);
+        }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float mnew = fmaxf(m[half], mx);
+      if (mnew > m[half]) {
+        const float alpha = exp2f(__fsub_rn(m[half], mnew));
+        m[half] = mnew;
+        l[half] = __fmul_rn(l[half], alpha);
+#pragma unroll
+        for (int nn = 0; nn < NT; ++nn) {
+          o[nn][2 * half] = __fmul_rn(o[nn][2 * half], alpha);
+          o[nn][2 * half + 1] = __fmul_rn(o[nn][2 * half + 1], alpha);
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float& v = s[j][2 * half + e];
+          v = exp2f(__fsub_rn(v, mnew));
+          l[half] = __fadd_rn(l[half], v);
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < KT; kk += 16) {
+      const int j = kk / 8;
+      const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
+                             pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
+#pragma unroll
+      for (int nn = 0; nn < NT; ++nn) {
+        uint32_t b[2];
+        rel_ldmatrix_x2_trans(b, &Vs[buf][kk + (lane & 15)][nn * 8]);
+        mma_f16(o[nn], a, b);
+      }
+    }
+  };
+
+  if constexpr (FP8) {
+    // A tile's bytes: 256 pieces of 16 dims of K and of V, a piece a thread.
+    auto fetch = [&](int ti, RelFarPiece& c) {
+      if (tid >= KT * (HD / 16)) return;
+      const int pos = ti * KT + (tid >> 3);
+      const size_t at = (size_t(pos) * nkv + kvh) * HD + ((tid & 7) << 4);
+      c.k = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) + at);
+      c.v = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.v) + at);
+      c.ks = kv.kscales(pos)[size_t(pos) * nkv + kvh];
+      c.vs = kv.vscales(pos)[size_t(pos) * nkv + kvh];
+    };
+    auto unpack = [&](int ti, const RelFarPiece& c) {
+      if (tid >= KT * (HD / 16)) return;
+      const int buf = tile_set(ti), r = tid >> 3, col = (tid & 7) << 4;
+      rel_far_store(c, Ks, Vs, buf, r, col);
+    };
+    RelFarPiece next;
+    fetch(0, next);
+    unpack(0, next);
+    for (int ti = 0; ti < n; ++ti) {
+      __syncthreads();  // tile ti is in its set, and no warp reads the other set any more
+      if (ti + 1 < n) fetch(ti + 1, next);
+      if (ti < wn) run_tile(ti);
+      if (ti + 1 < n) unpack(ti + 1, next);
+    }
+  } else {
+    const kv16* Kc = static_cast<const kv16*>(kv.k);
+    const kv16* Vc = static_cast<const kv16*>(kv.v);
+    auto issue = [&](int first) {  // the TS tiles from `first` on, those the block has
+      for (int i = tid; i < TS * KT * (HD / 8); i += kRelFarThreads) {
+        const int ti = first + i / (KT * (HD / 8)), r = (i >> 4) % KT, c = (i & 15) << 3;
+        if (ti >= n) break;
+        const size_t at = (size_t(ti * KT + r) * nkv + kvh) * HD + c;
+        cp_async16(&Ks[tile_set(ti)][r][c], Kc + at);
+        cp_async16(&Vs[tile_set(ti)][r][c], Vc + at);
+      }
+      cp_async_commit();
+    };
+    issue(0);
+    for (int first = 0; first < n; first += TS) {
+      cp_async_wait<0>();
+      __syncthreads();  // these TS tiles are in their set, and no warp reads the other set any more
+      if (first + TS < n) issue(first + TS);
+#pragma unroll
+      for (int u = 0; u < TS; ++u)
+        if (first + u < wn) run_tile(first + u);
+    }
+  }
+
+  if (wn > 0) rel_flash_state<NT>(true, state, nh, h, wrow0, rows, g, t, o, m, l);
+}
+
 template <int DPL, bool FP8>
 __device__ __forceinline__ void rel_load_kv(const KvRef& kv, int cell, int kvh, int nkv, int HD, int lane,
                                             float (&kf)[DPL], float (&vf)[DPL]) {
@@ -3877,15 +4671,16 @@ __device__ __forceinline__ void rel_load_kv(const KvRef& kv, int cell, int kvh, 
 
 // GQA-grouped exact float32 decode/verify kernel: 1 row x G query heads per block (100% row-count independent).
 // Reads K, V, and rel_bias once per KV head and shares them across all G query heads.
+// A block's work for row r, KV head kvh and split sp: k_rel_attention_gqa's, and k_rel_attention_gqa_seqs' for its
+// sequence (the same code in both kernels).
 template <int HD, int G, bool FP8>
-__global__ void __launch_bounds__(128)
-    k_rel_attention_gqa(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
-                        const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
-                        int nkv, int d_rel, int rel_extent, int window, float scale, const DevParams* P,
-                        float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi) {
+__device__ __forceinline__ void rel_attention_gqa_block(
+    const float* __restrict__ q, const float* __restrict__ r_q, const KvRef& kv, const float* __restrict__ rel_bias,
+    const float* __restrict__ sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window, float scale,
+    const DevParams* P, float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi, int r, int kvh,
+    int sp) {
   pdl_trigger();
   constexpr int DPL = HD / 32;
-  const int r = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
   const int p = P->position + pos_add + r;
   const int w_first = window > 0 ? max(0, p - window + 1) : 0;
   const int first = max(w_first, k_lo);
@@ -3993,18 +4788,46 @@ __global__ void __launch_bounds__(128)
   }
 }
 
+template <int HD, int G, bool FP8>
+__global__ void __launch_bounds__(128)
+    k_rel_attention_gqa(const float* __restrict__ q, const float* __restrict__ r_q, KvRef kv,
+                        const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
+                        int nkv, int d_rel, int rel_extent, int window, float scale, const DevParams* P,
+                        float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi) {
+  rel_attention_gqa_block<HD, G, FP8>(q, r_q, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, scale,
+                                      P, part, pos_add, splits, k_lo, k_hi, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+// rel_attention_seqs' grouped kernel: grid (the launch's rows, nkv, splits); a row's blocks k_rel_attention_gqa's of
+// its sequence's own launch (the launch's row of q, r_q, sink and the partials; the sequence's position and cache).
+template <int HD, int G, bool FP8>
+__global__ void __launch_bounds__(128)
+    k_rel_attention_gqa_seqs(const RelSeq* seqs, const float* __restrict__ q, const float* __restrict__ r_q,
+                             const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
+                             int nkv, int d_rel, int rel_extent, int window, float scale, float* __restrict__ part,
+                             int splits) {
+  const RelSeq s = seqs[blockIdx.x];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_attention_gqa_block<HD, G, FP8>(q, r_q, s.kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window,
+                                      scale, s.P, part, -s.first, splits, 0, INT_MAX, blockIdx.x, blockIdx.y,
+                                      blockIdx.z);
+}
+
+// A block's work for head h, split sp and the rows from r0: k_rel_attention_split's, and k_rel_attention_split_seqs'
+// for its sequence (the same code in both kernels).
 template <int HD, int RT>
-__global__ void __launch_bounds__(128) k_rel_attention_split(const float* __restrict__ q, const float* __restrict__ r_q,
-                                                             KvRef kv, const float* __restrict__ rel_bias,
-                                                             const float* __restrict__ sink, int ld_sink, int nh,
-                                                             int nkv, int d_rel, int rel_extent, int window, int rows,
-                                                             float scale, const DevParams* P, float* __restrict__ part,
-                                                             int pos_add, int splits, int k_lo, int k_hi) {
+__device__ __forceinline__ void rel_attention_split_block(
+    const float* __restrict__ q, const float* __restrict__ r_q, const KvRef& kv, const float* __restrict__ rel_bias,
+    const float* __restrict__ sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window, int rows,
+    float scale, const DevParams* P, float* __restrict__ part, int pos_add, int splits, int k_lo, int k_hi, int h,
+    int sp, int r0) {
   pdl_trigger();
   constexpr int DPL = HD / 32;
   __shared__ float s_m[4][RT], s_l[4][RT];
   __shared__ float s_acc[4][RT][HD];
-  const int h = blockIdx.x, sp = blockIdx.y, r0 = blockIdx.z * RT;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int kvh = h / (nh / nkv);
   const int base = P->position + pos_add;
@@ -4139,12 +4962,46 @@ __global__ void __launch_bounds__(128) k_rel_attention_split(const float* __rest
   }
 }
 
+template <int HD, int RT>
+__global__ void __launch_bounds__(128) k_rel_attention_split(const float* __restrict__ q, const float* __restrict__ r_q,
+                                                             KvRef kv, const float* __restrict__ rel_bias,
+                                                             const float* __restrict__ sink, int ld_sink, int nh,
+                                                             int nkv, int d_rel, int rel_extent, int window, int rows,
+                                                             float scale, const DevParams* P, float* __restrict__ part,
+                                                             int pos_add, int splits, int k_lo, int k_hi) {
+  rel_attention_split_block<HD, RT>(q, r_q, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows,
+                                    scale, P, part, pos_add, splits, k_lo, k_hi, blockIdx.x, blockIdx.y,
+                                    blockIdx.z * RT);
+}
+
+// rel_attention_seqs' per-head kernel: grid (nh, splits, the launch's rows); a row's blocks k_rel_attention_split's
+// with one row a block (which gives a row the bits its sequence's own launch does, four rows a block there), the
+// launch's row of q, r_q, sink and the partials, the sequence's position and cache.
+template <int HD>
+__global__ void __launch_bounds__(128)
+    k_rel_attention_split_seqs(const RelSeq* seqs, const float* __restrict__ q, const float* __restrict__ r_q,
+                               const float* __restrict__ rel_bias, const float* __restrict__ sink, int ld_sink, int nh,
+                               int nkv, int d_rel, int rel_extent, int window, int rows, float scale,
+                               float* __restrict__ part, int splits) {
+  const RelSeq s = seqs[blockIdx.z];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_attention_split_block<HD, 1>(q, r_q, s.kv, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows,
+                                   scale, s.P, part, -s.first, splits, 0, INT_MAX, blockIdx.x, blockIdx.y,
+                                   blockIdx.z);
+}
+
+// A block's work for head h of row r: k_rel_attention_combine's, and k_rel_attention_combine_seqs' for its sequence
+// (the same code in both kernels).
 template <bool Q8>
-__global__ void k_rel_attention_combine(const float* __restrict__ part, const float* __restrict__ gate, int ld_gate,
-                                        int nh, int hd, int window, int splits, const DevParams* P, int pos_add,
-                                        Out out, int ld_out) {
+__device__ __forceinline__ void rel_attention_combine_block(const float* __restrict__ part,
+                                                            const float* __restrict__ gate, int ld_gate, int nh,
+                                                            int hd, int window, int splits, const DevParams* P,
+                                                            int pos_add, const Out& out, int ld_out, int h, int r) {
   pdl_trigger();
-  const int h = blockIdx.x, r = blockIdx.y, d = threadIdx.x;
+  const int d = threadIdx.x;
   const int p = P->position + pos_add + r;
   const int first = window > 0 ? max(0, p - window + 1) : 0;
   const int used = rel_splits_used(max(0, p + 1 - first), splits);
@@ -4170,6 +5027,29 @@ __global__ void k_rel_attention_combine(const float* __restrict__ part, const fl
   } else {
     put(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
   }
+}
+
+template <bool Q8>
+__global__ void k_rel_attention_combine(const float* __restrict__ part, const float* __restrict__ gate, int ld_gate,
+                                        int nh, int hd, int window, int splits, const DevParams* P, int pos_add,
+                                        Out out, int ld_out) {
+  rel_attention_combine_block<Q8>(part, gate, ld_gate, nh, hd, window, splits, P, pos_add, out, ld_out, blockIdx.x,
+                                  blockIdx.y);
+}
+
+// rel_attention_seqs' combine: grid (nh, the launch's rows); a row's blocks k_rel_attention_combine's of its
+// sequence's own launch (the launch's row of the partials, gate and out; the sequence's position).
+template <bool Q8>
+__global__ void k_rel_attention_combine_seqs(const RelSeq* seqs, const float* __restrict__ part,
+                                             const float* __restrict__ gate, int ld_gate, int nh, int hd, int window,
+                                             int splits, Out out, int ld_out) {
+  const RelSeq s = seqs[blockIdx.y];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_attention_combine_block<Q8>(part, gate, ld_gate, nh, hd, window, splits, s.P, -s.first, out, ld_out,
+                                  blockIdx.x, blockIdx.y);
 }
 
 __global__ void k_rel_attention_combine_win(const float* __restrict__ part, const float* __restrict__ gate, int ld_gate,
@@ -4219,45 +5099,100 @@ __global__ void k_rel_attention_combine_win(const float* __restrict__ part, cons
   put(out, size_t(r) * ld_out + h * hd + d, size_t(r) * nh * hd + h * hd + d, o);
 }
 
-constexpr int kRelRoundTile = 16, kRelRoundWarps = 8, kRelRoundAhead = 4, kRelRoundMultiAhead = 1;
+constexpr int kRelRoundTile = 16, kRelRoundWarps = 8, kRelRoundAhead = 4;
+// A row whose splits each hold this many key tiles or more is a long row of k_rel_round_gqa: its blocks' time is
+// the keys they read, not their latency (RelRoundCtas).
+constexpr int kRelRoundLongTiles = 8;
+
+__device__ __forceinline__ int rel_round_used(int first, int p, int splits) {
+  return min(splits, p / kRelRoundTile - first / kRelRoundTile + 1);
+}
+
+// The blocks k_rel_round_gqa deals a row's splits of one KV head over: `brief` for a row of short splits, `stream`
+// for a long row (kRelRoundLongTiles); the grid's z is the larger (rel_round_ctas).
+struct RelRoundCtas {
+  int brief, stream;
+};
+
+// The far keys of a round's row (option attn_round_far): the key tiles of kRelRoundFarTile keys of a layer without
+// a sliding window that lie wholly beyond the bias extent of a row at position p, the tiles [0,
+// rel_round_far_tiles), none of whose pairs with the row takes a bias.  The row takes them on tensor cores
+// (k_rel_round_far) where they number `least` or more, and no key that way otherwise: by its own position alone,
+// so its keys divide the same way in a round of any rows, in a round of several sequences and in a round of its
+// own.  least 0: no row of the launch takes any.
+constexpr int kRelRoundFarTile = 32;
+__host__ __device__ inline int rel_round_far_tiles(int p, int rel_extent, int least) {
+  const int n = (p - rel_extent + 1) / kRelRoundFarTile;
+  return least > 0 && n >= least ? n : 0;
+}
+
+// A row's far tiles are dealt to kRelRoundFarSplits far splits, tile i to split i % kRelRoundFarSplits, each split's
+// tiles in their order one online softmax, whatever the GPU and the launch's rows.  RelRoundFar: where a launch's far
+// partials are (a row's kRelRoundFarSplits for each head: [maxima][sums][numerators: split x 128]; after the near
+// partials in the round's buffer) and its `least`; null and 0 in a launch without the far kernel.
+constexpr int kRelRoundFarSplits = 16;
+struct RelRoundFar {
+  float* part;
+  int least;
+};
+
+// A row's first near key (the key after its far tiles, or its window's first) and the far splits that hold its far
+// tiles.
+struct RelRoundSpan {
+  int first, far_used;
+};
+__device__ __forceinline__ RelRoundSpan rel_round_span(int p, int rel_extent, int window, int least) {
+  if (window > 0) return {max(0, p - window + 1), 0};
+  const int tiles = rel_round_far_tiles(p, rel_extent, least);
+  return {tiles * kRelRoundFarTile, min(tiles, kRelRoundFarSplits)};
+}
 
 // One warp finishes a head. Read the published partials through L2, including when a different CTA wrote them
-// earlier in this launch. The same lane owns split `lane` irrespective of the finishing CTA or round size (slots <= 32).
+// earlier in this launch. The same lane owns splits {lane, lane + 32} irrespective of the finishing CTA or round size;
+// the lanes 16..31, whose second split no launch has (kAttnRelMaxSplits), own the row's far split lane - 16 as
+// theirs (k_rel_round_far's partials, complete before a warp gets here): the near partials in their order, then
+// the far ones in theirs.
 __device__ __forceinline__ void rel_round_output(const float* part, const float* gate, int ld_gate, int nh, int row,
-                                                 int h, int splits, int used, Out out, int ld_out) {
+                                                 int h, int splits, int used, const float* far_part, int far_used,
+                                                 Out out, int ld_out) {
   constexpr int hd = 128;
   const int lane = threadIdx.x & 31;
   const float* pr = part + (size_t(row) * nh + h) * splits * (hd + 2);
+  const float* fr = far_used > 0 ? far_part + (size_t(row) * nh + h) * kRelRoundFarSplits * (hd + 2) : nullptr;
   const float ms0 = lane < used ? __ldcg(pr + lane) : -INFINITY;
   const float ls0 = lane < used ? __ldcg(pr + splits + lane) : 0.f;
-  const int lane1 = lane + 32;
-  const float ms1 = lane1 < used ? __ldcg(pr + lane1) : -INFINITY;
-  const float ls1 = lane1 < used ? __ldcg(pr + splits + lane1) : 0.f;
+  const int lane1 = lane + 32, far1 = lane - 16;
+  const bool has_far = far1 >= 0 && far1 < far_used;
+  const float ms1 = lane1 < used ? __ldcg(pr + lane1) : has_far ? __ldcg(fr + far1) : -INFINITY;
+  const float ls1 = lane1 < used ? __ldcg(pr + splits + lane1) : has_far ? __ldcg(fr + kRelRoundFarSplits + far1) : 0.f;
   float M = fmaxf(0.f, fmaxf(ms0, ms1));  // virtual zero-valued sink at logit 0
 #pragma unroll
   for (int k = 16; k; k >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, k));
-  const float w0 = (lane < used && ms0 > -INFINITY) ? __expf(__fsub_rn(ms0, M)) : 0.f;
-  const float w1 = (lane1 < used && ms1 > -INFINITY) ? __expf(__fsub_rn(ms1, M)) : 0.f;
+  const float w0 = lane < used ? __expf(__fsub_rn(ms0, M)) : 0.f;
+  const float w1 = lane1 < used || has_far ? __expf(__fsub_rn(ms1, M)) : 0.f;
   const float L = __fadd_rn(warp_sum(__fadd_rn(__fmul_rn(ls0, w0), __fmul_rn(ls1, w1))), __expf(-M));
   float acc[4] = {};
   const int n0 = min(used, 32);
 #pragma unroll 4
   for (int s = 0; s < n0; ++s) {
     const float f = __shfl_sync(0xffffffffu, w0, s);
-    if (f == 0.f) continue;
     const float* a = pr + 2 * splits + s * hd + lane;
 #pragma unroll
     for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(__ldcg(a + g * 32), f, acc[g]);
   }
-  if (used > 32) {
 #pragma unroll 4
-    for (int s = 32; s < used; ++s) {
-      const float f = __shfl_sync(0xffffffffu, w1, s - 32);
-      if (f == 0.f) continue;
-      const float* a = pr + 2 * splits + s * hd + lane;
+  for (int s = 32; s < used; ++s) {
+    const float f = __shfl_sync(0xffffffffu, w1, s - 32);
+    const float* a = pr + 2 * splits + s * hd + lane;
 #pragma unroll
-      for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(__ldcg(a + g * 32), f, acc[g]);
-    }
+    for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(__ldcg(a + g * 32), f, acc[g]);
+  }
+#pragma unroll 4
+  for (int s = 0; s < far_used; ++s) {
+    const float f = __shfl_sync(0xffffffffu, w1, 16 + s);
+    const float* a = fr + 2 * kRelRoundFarSplits + s * hd + lane;
+#pragma unroll
+    for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(__ldcg(a + g * 32), f, acc[g]);
   }
 #pragma unroll
   for (int g = 0; g < 4; ++g) {
@@ -4269,14 +5204,31 @@ __device__ __forceinline__ void rel_round_output(const float* part, const float*
   }
 }
 
-__global__ void k_rel_round_combine(const float* part, const float* gate, int ld_gate, int nh, int window, int splits,
-                                    const DevParams* P, int pos_add, Out out, int ld_out) {
+__global__ void k_rel_round_combine(const float* part, const float* gate, int ld_gate, int nh, int rel_extent,
+                                    int window, int splits, const DevParams* P, int pos_add, RelRoundFar round_far,
+                                    Out out, int ld_out) {
   pdl_trigger();
-  (void)window;
-  (void)P;
-  (void)pos_add;
   const int row = blockIdx.y, warp = threadIdx.x >> 5;
-  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits, splits, out, ld_out);
+  const int p = P->position + pos_add + row;
+  const RelRoundSpan span = rel_round_span(p, rel_extent, window, round_far.least);
+  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits,
+                   rel_round_used(span.first, p, splits), round_far.part, span.far_used, out, ld_out);
+}
+
+// rel_attention_seqs' reducer where the launch has no counters: grid (nkv, the launch's rows); a row's blocks
+// k_rel_round_combine's of its sequence's own launch (the launch's row of the partials, gate and out; the
+// sequence's position).
+__global__ void k_rel_round_combine_seqs(const RelSeq* seqs, const float* part, const float* gate, int ld_gate, int nh,
+                                         int rel_extent, int window, int splits, RelRoundFar round_far, Out out,
+                                         int ld_out) {
+  pdl_trigger();
+  const int row = blockIdx.y, warp = threadIdx.x >> 5;
+  const RelSeq s = seqs[row];
+  if (s.rows <= 0) return;
+  const int p = s.P->position + row - s.first;
+  const RelRoundSpan span = rel_round_span(p, rel_extent, window, round_far.least);
+  rel_round_output(part, gate, ld_gate, nh, row, blockIdx.x * 3 + warp, splits,
+                   rel_round_used(span.first, p, splits), round_far.part, span.far_used, out, ld_out);
 }
 
 // A lane's four values of a key's K and V as loaded; rel_round_widen makes of them what rel_load_kv<4, FP8> does.
@@ -4353,6 +5305,56 @@ __device__ __forceinline__ void rel_round_acc_add(float (&a)[4], float& m, float
   }
 }
 
+// rel_round_acc_add in parts, for the lean key loop (option attn_round_lean), which sums the logits of several
+// (key, head) pairs at a time: each part the operations of rel_round_acc_add on the same values.
+//
+// warp_sum of each of x[0..N), the trees level by level and two trees to a register after their first level: a
+// tree's lanes i and i ^ 16 hold the same value then, so x[2i]'s goes on in lanes 0..15 and x[2i + 1]'s in lanes
+// 16..31 (the adds a lane does are those warp_sum does in that lane, and warp_sum leaves every lane the same sum);
+// a last shuffle hands each half the other's sum.
+template <int N>
+__device__ __forceinline__ void rel_round_sums(float (&x)[N], int lane) {
+  constexpr int P = (N + 1) / 2;
+  float y[N], z[P], t[P];
+#pragma unroll
+  for (int i = 0; i < N; ++i) y[i] = __shfl_xor_sync(0xffffffffu, x[i], 16);
+#pragma unroll
+  for (int i = 0; i < N; ++i) x[i] = __fadd_rn(x[i], y[i]);
+#pragma unroll
+  for (int p = 0; p < P; ++p) z[p] = (2 * p + 1 < N && lane >= 16) ? x[2 * p + 1 < N ? 2 * p + 1 : 2 * p] : x[2 * p];
+#pragma unroll
+  for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+    for (int p = 0; p < P; ++p) t[p] = __shfl_xor_sync(0xffffffffu, z[p], o);
+#pragma unroll
+    for (int p = 0; p < P; ++p) z[p] = __fadd_rn(z[p], t[p]);
+  }
+#pragma unroll
+  for (int p = 0; p < P; ++p) {
+    if (2 * p + 1 < N) {
+      const float other = __shfl_xor_sync(0xffffffffu, z[p], 16);
+      x[2 * p] = lane < 16 ? z[p] : other;
+      x[2 * p + 1] = lane < 16 ? other : z[p];
+    } else {
+      x[2 * p] = z[p];
+    }
+  }
+}
+// The exponential of the update of a head at running maximum m by a key of logit s: of the smaller minus the larger,
+// which is the rounded difference with a minus sign either way (a rounded difference changes sign with its operands'
+// order, and a difference of zero has the exponential 1 with either sign).
+__device__ __forceinline__ float rel_round_factor(float m, float s) { return __expf(-fabsf(__fsub_rn(s, m))); }
+// The update of a head that has had a key (m is not -INFINITY) by a key of logit s and f = rel_round_factor(m, s):
+// the operations of rel_round_acc_add's two last branches, those of the branch that applies kept.
+__device__ __forceinline__ void rel_round_take(float (&a)[4], float& m, float& l, float s, float f,
+                                               const float (&v)[4]) {
+  const bool up = s > m;
+  l = up ? __fmaf_rn(l, f, 1.f) : __fadd_rn(l, f);
+#pragma unroll
+  for (int e = 0; e < 4; ++e) a[e] = up ? __fmaf_rn(a[e], f, v[e]) : __fmaf_rn(v[e], f, a[e]);
+  m = up ? s : m;
+}
+
 // A lane holds four adjacent head dimensions and one component of the 16-dimensional relative query.
 struct RelRoundHead {
   float q[4], a[4], r, sink, m, l;
@@ -4360,83 +5362,239 @@ struct RelRoundHead {
   __device__ __forceinline__ void add(const float (&k)[4], const float (&v)[4], float bias, float scale) {
     rel_round_acc_add(a, m, l, q, r, sink, k, v, bias, scale);
   }
+  // The lane's term of a key's logit: what rel_round_acc_add sums over the warp.
+  __device__ __forceinline__ float term(const float (&k)[4], float bias, float scale) const {
+    float d = 0.f;
+#pragma unroll
+    for (int e = 0; e < 4; ++e) d = __fmaf_rn(q[e], k[e], d);
+    return __fmaf_rn(d, scale, __fmul_rn(r, bias));
+  }
 };
 
-// A CTA shares one load/dequantization of K and V between three query heads for a single row (121 regs/thread,
-// 2 CTAs/SM, zero spills, zero inner-loop SMEM reads). Tile t goes to fixed absolute slot t % splits, and key j
-// goes to warp j % 8, so R=1 and multi-row k_rel_round_gqa_multi visit every tile/key in identical order (Gate 4).
-template <bool FP8>
-__global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
-    k_rel_round_gqa(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
-                    const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window, float scale,
-                    const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out) {
-  pdl_trigger();
-  constexpr int hd = 128, heads = 3;
-  const int row = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int p = P->position + pos_add + row;
-  const int first = window > 0 ? max(0, p - window + 1) : 0;
-  const int first_tile = first / kRelRoundTile, last_tile = p / kRelRoundTile;
-  int rem = sp - (first_tile % splits);
-  if (rem < 0) rem += splits;
-  const int t0 = first_tile + rem;
-  const int n_keys = t0 <= last_tile ? 2 * ((last_tile - t0) / splits + 1) : 0;
-
-  if (n_keys == 0) {
-    if (warp < heads) {
-      const int hh = kvh * heads + warp;
-      float* pr = part + (size_t(row) * nh + hh) * splits * (hd + 2);
-      if (!lane) {
-        pr[sp] = -INFINITY;
-        pr[splits + sp] = 0.f;
-      }
-    }
-  } else {
-    __shared__ float2 s_ml[heads][kRelRoundWarps];
-    __shared__ alignas(16) float s_numer[heads][kRelRoundWarps][hd];
-
-    RelRoundHead head[heads];
+// The lean key loop's step for N keys in a row (1 or 2) of heads that have each had a key: the keys' N x 3 logits
+// summed abreast, then the keys in their order, a key's three exponentials abreast.  rel_round_acc_add's values.
+template <int N>
+__device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const float (&k)[N][4],
+                                               const float (&v)[N][4], const float (&bias)[N], float scale,
+                                               int lane) {
+  constexpr int heads = 3;
+  float s[N * heads];
+#pragma unroll
+  for (int u = 0; u < N; ++u) {
+#pragma unroll
+    for (int h = 0; h < heads; ++h) s[u * heads + h] = head[h].term(k[u], bias[u], scale);
+  }
+  rel_round_sums<N * heads>(s, lane);
+#pragma unroll
+  for (int u = 0; u < N; ++u) {
+    float f[heads];
 #pragma unroll
     for (int h = 0; h < heads; ++h) {
-      const int hh = kvh * heads + h;
-      const size_t at = size_t(row) * nh + hh;
-      auto& z = head[h];
-      z.r = lane < 16 ? r_q[at * 16 + lane] : 0.f;
-      z.sink = sink[size_t(row) * ld_sink + hh];
-      z.m = -INFINITY;
-      z.l = 0.f;
-#pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        z.q[e] = q[at * hd + lane * 4 + e];
-        z.a[e] = 0.f;
-      }
+      s[u * heads + h] = __fsub_rn(s[u * heads + h], head[h].sink);
+      f[h] = rel_round_factor(head[h].m, s[u * heads + h]);
     }
+#pragma unroll
+    for (int h = 0; h < heads; ++h) rel_round_take(head[h].a, head[h].m, head[h].l, s[u * heads + h], f[h], v[u]);
+  }
+}
 
-    static_assert(kRelRoundTile == 2 * kRelRoundWarps, "a tile is two keys a warp");
-    auto key_of = [&](int n) { return (t0 + (n >> 1) * splits) * kRelRoundTile + (n & 1) * kRelRoundWarps + warp; };
-    RelRoundRaw<FP8> ahead[kRelRoundAhead]{};
+// A block shares one load and dequantization of K and V between a KV head's three query heads for one row (2 blocks
+// an SM, no spills, no shared memory read in the key loop).  A round's rows (up to FLYX_MAX_WIDE_ROWS, of one
+// sequence or of several) are blocks of their own that share K and V through L2, a row's math the same whatever rows
+// run beside it (Gate 4).
+// A row owns absolute 16-key tiles starting with the tile containing its first visible key. Tile i goes to
+// slot i % splits (i relative to that first tile), and key j goes to warp j % 8.
+// A block's work for row `row` and KV head kvh: k_rel_round_gqa's, and k_rel_round_gqa_seqs' for its sequence (the
+// same code in both kernels).  The row's splits are dealt over blocks: of n blocks, block cta takes the splits cta,
+// cta + n, ... one after the other, each split's partial what a block of its own makes of it; n is the launch's
+// count for the row's kind, a long row's (kRelRoundLongTiles) or a short one's (RelRoundCtas: any count gives the
+// same partials), and the grid's blocks past n do nothing.
+// Lean (option attn_round_lean): the key loop without a test a key.  A split's keys in range are a run of the
+// warp's keys (only the row's first tile has keys before its first, only its last tile keys after its position), so
+// the loop takes that run: its first key by rel_round_acc_add as it is (a head's first key takes no exponential),
+// the others two at a time by rel_round_keys, their slots in the cache stepped from key to key instead of divided
+// out (caches whose slots step so: rel_round_steps).  The same operations on the same values in the same order as
+// the loop with its tests: the same bits.
+// round_far: in a launch with the far kernel (option attn_round_far) a row whose far tiles that kernel took starts at
+// the key after them (rel_round_span), and the warps that finish it merge its far partials after these
+// (rel_round_output); where the launch is a programmatic dependent of the far kernel's, they wait for that kernel
+// first (pdl_wait).
+// Everything a block reads before that wait is written before the far kernel starts (launch_rel_round: the far
+// kernel is an ordinary launch after the prep), and the far partials are read after it alone.
+template <bool FP8, bool Lean>
+__device__ __forceinline__ void rel_round_gqa_block(const float* q, const float* r_q, const KvRef& kv,
+                                                    const float* rel_bias, const float* sink, int ld_sink,
+                                                    const float* gate, int ld_gate, int nh, int nkv, int rel_extent,
+                                                    int window, float scale, const DevParams* P, int pos_add,
+                                                    float* part, int splits, int* counts, const Out& out, int ld_out,
+                                                    int row, int kvh, int cta, RelRoundCtas dealt,
+                                                    RelRoundFar round_far) {
+  pdl_trigger();
+  constexpr int hd = 128, heads = 3;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int p = P->position + pos_add + row;
+  const RelRoundSpan span = rel_round_span(p, rel_extent, window, round_far.least);
+  const int first = span.first, first_tile = first / kRelRoundTile;
+  const int used = rel_round_used(first, p, splits);
+  const int ctas = p / kRelRoundTile - first_tile + 1 >= splits * kRelRoundLongTiles ? dealt.stream : dealt.brief;
+  if (cta >= min(used, ctas)) return;
+
+  __shared__ float2 s_ml[heads][kRelRoundWarps];
+  __shared__ alignas(16) float s_numer[heads][kRelRoundWarps][hd];
+
+  RelRoundHead head[heads];
 #pragma unroll
-    for (int d = 0; d < kRelRoundAhead; ++d) {
-      const int j = key_of(d);
-      if (d < n_keys && j >= first && j <= p) rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, ahead[d]);
-    }
-    for (int n0 = 0; n0 < n_keys; n0 += kRelRoundAhead) {
+  for (int h = 0; h < heads; ++h) {
+    const int hh = kvh * heads + h;
+    const size_t at = size_t(row) * nh + hh;
+    auto& z = head[h];
+    z.r = lane < 16 ? r_q[at * 16 + lane] : 0.f;
+    z.sink = sink[size_t(row) * ld_sink + hh];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) z.q[e] = q[at * hd + lane * 4 + e];
+  }
+
+  // The warp's keys n = 0, 1, ... of split sp: tile first_tile + sp + (n / 2) splits, offset (n % 2) 8, in the order
+  // of the tiles and their offsets. kRelRoundAhead keys' loads are in flight while a key's sums run.
+  static_assert(kRelRoundTile == 2 * kRelRoundWarps, "a tile is two keys a warp");
+  const int last_tile = p / kRelRoundTile;
+  auto keys_of = [&](int sp) { return 2 * ((last_tile - first_tile - sp) / splits + 1); };  // sp < used
+  auto key_at = [&](int sp, int n) {
+    return (first_tile + sp + (n >> 1) * splits) * kRelRoundTile + (n & 1) * kRelRoundWarps + warp;
+  };
+  auto bias_of = [&](int j) {
+    const int dist = p - j;
+    return dist < rel_extent && lane < 16 ? __ldg(rel_bias + size_t(dist) * 16 + lane) : 0.f;
+  };
+  RelRoundRaw<FP8> ahead[kRelRoundAhead]{};
+  float bias_ahead[kRelRoundAhead] = {};
+
+  // The lean loop's run of a split: `count` keys in range from the warp's key n_lo on, and the next of them to
+  // load: its position jn, its slot sn, whether it is its tile's second key of the warp, and how many are left.
+  // From a tile's first key of the warp to its second is 8 positions, from there to the first of the split's next
+  // tile `hop`; a ring's slot past its end is `ring_mod` slots too far (KvRef::slot_of; rel_round_steps: the
+  // caches whose slots step so).
+  const int hop = splits * kRelRoundTile - kRelRoundWarps;
+  const int ring_mod = kv.ring - kv.ring_pad;
+  int n_lo = 0, count = 0, jn = 0, sn = 0, odd = 0, left = 0;
+  auto load_next = [&](RelRoundRaw<FP8>& w, float& bias) {
+    if (left <= 0) return;
+    rel_round_load<FP8>(kv, sn, kvh, nkv, lane, w);
+    bias = bias_of(jn);
+    const int step = odd ? hop : kRelRoundWarps;
+    jn += step;
+    sn += step;
+    if (kv.ring > 0 && sn >= kv.ring) sn -= ring_mod;
+    odd ^= 1;
+    --left;
+  };
+  // A split's first loads.
+  auto begin = [&](int sp) {
+    const int n_keys = keys_of(sp);
+    if constexpr (Lean) {
+      int n_hi = n_keys - 1;
+      n_lo = key_at(sp, 0) >= first ? 0 : key_at(sp, 1) >= first ? 1 : 2;
+      if (key_at(sp, n_hi) > p) n_hi -= key_at(sp, n_hi - 1) > p ? 2 : 1;
+      count = max(0, n_hi - n_lo + 1);
+      left = count;
+      jn = key_at(sp, n_lo);
+      sn = kv.slot_of(jn);
+      odd = n_lo & 1;
+#pragma unroll
+      for (int d = 0; d < kRelRoundAhead; ++d) load_next(ahead[d], bias_ahead[d]);
+    } else {
 #pragma unroll
       for (int d = 0; d < kRelRoundAhead; ++d) {
-        const int n = n0 + d, j = key_of(n), jn = key_of(n + kRelRoundAhead);
-        if (n >= n_keys) break;
-        const RelRoundRaw<FP8> w = ahead[d];
-        if (n + kRelRoundAhead < n_keys && jn >= first && jn <= p)
-          rel_round_load<FP8>(kv, kv.slot_of(jn), kvh, nkv, lane, ahead[d]);
-        if (j < first || j > p) continue;
-        float k[4], v[4];
-        rel_round_widen<FP8>(w, k, v);
-        const int dist = p - j;
-        const float bias = dist < rel_extent && lane < 16 ? __ldg(rel_bias + size_t(dist) * 16 + lane) : 0.f;
-#pragma unroll
-        for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+        const int j = key_at(sp, d);
+        if (d < n_keys && j >= first && j <= p) rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, ahead[d]);
       }
     }
+  };
+  // The lean loop's next two keys, or its last one, out of their places in the lookahead (which take the next keys
+  // to load).
+  auto pair = [&](RelRoundRaw<FP8>& a0, float& b0, RelRoundRaw<FP8>& a1, float& b1) {
+    float k[2][4], v[2][4];
+    rel_round_widen<FP8>(a0, k[0], v[0]);
+    rel_round_widen<FP8>(a1, k[1], v[1]);
+    const float bias[2] = {b0, b1};
+    load_next(a0, b0);
+    load_next(a1, b1);
+    rel_round_keys<2>(head, k, v, bias, scale, lane);
+  };
+  auto single = [&](const RelRoundRaw<FP8>& a0, float b0) {
+    float k[1][4], v[1][4];
+    rel_round_widen<FP8>(a0, k[0], v[0]);
+    const float bias[1] = {b0};
+    rel_round_keys<1>(head, k, v, bias, scale, lane);
+  };
+
+  begin(cta);
+  for (int sp = cta;;) {
+#pragma unroll
+    for (int h = 0; h < heads; ++h) {
+      head[h].m = -INFINITY;
+      head[h].l = 0.f;
+#pragma unroll
+      for (int e = 0; e < 4; ++e) head[h].a[e] = 0.f;
+    }
+    if constexpr (Lean) {
+      if (count > 0) {
+        {
+          const RelRoundRaw<FP8> w = ahead[0];
+          const float bias = bias_ahead[0];
+          load_next(ahead[0], bias_ahead[0]);
+          float k[4], v[4];
+          rel_round_widen<FP8>(w, k, v);
+#pragma unroll
+          for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+        }
+        if (head[0].m == -INFINITY || head[1].m == -INFINITY || head[2].m == -INFINITY) {
+          // A first logit of -INFINITY leaves its head without a key: the split's other keys by rel_round_acc_add.
+          for (int u = 1; u < count; ++u) {
+            const int j = key_at(sp, n_lo + u);
+            RelRoundRaw<FP8> w;
+            rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, w);
+            float k[4], v[4];
+            rel_round_widen<FP8>(w, k, v);
+            const float bias = bias_of(j);
+#pragma unroll
+            for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+          }
+        } else {
+          // Key u of the run waits in the lookahead's place u % 4.
+          int u = 1;
+          for (; u + 3 < count; u += 4) {
+            pair(ahead[1], bias_ahead[1], ahead[2], bias_ahead[2]);
+            pair(ahead[3], bias_ahead[3], ahead[0], bias_ahead[0]);
+          }
+          const int rest = count - u;
+          if (rest >= 2) pair(ahead[1], bias_ahead[1], ahead[2], bias_ahead[2]);
+          if (rest == 3) single(ahead[3], bias_ahead[3]);
+          else if (rest == 1) single(ahead[1], bias_ahead[1]);
+        }
+      }
+    } else {
+      const int n_keys = keys_of(sp);
+      for (int n0 = 0; n0 < n_keys; n0 += kRelRoundAhead) {
+#pragma unroll
+        for (int d = 0; d < kRelRoundAhead; ++d) {
+          const int n = n0 + d, j = key_at(sp, n), jn2 = key_at(sp, n + kRelRoundAhead);
+          if (n >= n_keys) break;
+          const RelRoundRaw<FP8> w = ahead[d];
+          if (n + kRelRoundAhead < n_keys && jn2 >= first && jn2 <= p)
+            rel_round_load<FP8>(kv, kv.slot_of(jn2), kvh, nkv, lane, ahead[d]);
+          if (j < first || j > p) continue;
+          float k[4], v[4];
+          rel_round_widen<FP8>(w, k, v);
+          const float bias = bias_of(j);
+#pragma unroll
+          for (int h = 0; h < heads; ++h) head[h].add(k, v, bias, scale);
+        }
+      }
+    }
+    // The block's next split: its first keys' loads in flight while this split's stripes are reduced.
+    const int next = sp + ctas;
+    if (next < used) begin(next);
 
 #pragma unroll
     for (int h = 0; h < heads; ++h) {
@@ -4446,6 +5604,7 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
     }
     __syncthreads();
 
+    // One warp per query head publishes its partial. Transpose the eight key stripes back to consecutive columns.
     if (warp < heads) {
       const int h = warp, hh = kvh * heads + h;
       const float2 stripe = s_ml[h][lane % kRelRoundWarps];
@@ -4461,213 +5620,347 @@ __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
         pr[sp] = M;
         pr[splits + sp] = L;
       }
-      if (M > -INFINITY) {
-        float acc[4] = {};
+      float acc[4] = {};
 #pragma unroll
-        for (int w = 0; w < kRelRoundWarps; ++w) {
-          const float f = __shfl_sync(0xffffffffu, weight, w);
+      for (int w = 0; w < kRelRoundWarps; ++w) {
+        const float f = __shfl_sync(0xffffffffu, weight, w);
 #pragma unroll
-          for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(s_numer[h][w][g * 32 + lane], f, acc[g]);
-        }
-#pragma unroll
-        for (int g = 0; g < 4; ++g) pr[2 * splits + sp * hd + g * 32 + lane] = acc[g];
+        for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(s_numer[h][w][g * 32 + lane], f, acc[g]);
       }
+#pragma unroll
+      for (int g = 0; g < 4; ++g) pr[2 * splits + sp * hd + g * 32 + lane] = acc[g];
     }
+    if (next >= used) break;
+    __syncthreads();  // the next split's stripes go where this one's were read
+    sp = next;
   }
   if (!counts) return;
 
+  // Every writer fences its partial stores device-wide before the block arrives; the block that arrives last fences
+  // again before its warps read the others' partials (through L2: __ldcg). No block waits for another. Plain
+  // atomics and fences, not <cuda/atomic>: on Windows that header brings in <windows.h>, whose macros collide.
   __threadfence();
   __syncthreads();
   __shared__ int finish;
   if (tid == 0) {
-    int* count = counts + size_t(row) * nkv + kvh;
-    finish = atomicAdd(count, 1) == splits - 1;
+    int* count_all = counts + size_t(row) * nkv + kvh;
+    const int took = (used - 1 - cta) / ctas + 1;  // the block's splits
+    finish = atomicAdd(count_all, took) + took == used;
     if (finish) {
       __threadfence();
-      *count = 0;
+      *count_all = 0;  // zero between stream-ordered calls and graph replays
     }
   }
   __syncthreads();
-  if (finish && warp < heads)
-    rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, splits, out, ld_out);
+  if (finish && warp < heads) {
+    // Launched abreast of the far kernel (launch_rel_round), the row's far partials are complete once that
+    // kernel is: no other block of this one waits.
+    pdl_wait();
+    rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, used, round_far.part, span.far_used, out,
+                     ld_out);
+  }
 }
 
-// Multi-row shared-KV relative attention for R=2..16 rounds (RB=2 or 4 rows x 3 query heads per CTA):
-// loads and widens each K/V vector once for all RB*3 heads while keeping q/r in conflict-free SMEM (~19 KiB).
-// Fixed absolute tile modulo (tile t -> split t % splits) guarantees bit-identical output to k_rel_round_gqa (Gate 4).
-template <bool FP8, int RB>
+// grid (rows, nkv, the larger of dealt's counts): a row's splits dealt over blocks (rel_round_gqa_block).
+template <bool FP8, bool Lean>
 __global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
-    k_rel_round_gqa_multi(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink,
-                          int ld_sink, const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window,
-                          int rows, float scale, const DevParams* P, int pos_add, float* part, int splits, int* counts,
-                          Out out, int ld_out) {
-  pdl_trigger();
-  constexpr int hd = 128, heads = 3;
-  const int row0 = int(blockIdx.x) * RB;
-  const int nb = min(RB, rows - row0);
-  const int kvh = blockIdx.y, sp = blockIdx.z;
-  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-  const int p_lo = P->position + pos_add + row0;
-  const int p_hi = p_lo + nb - 1;
-  const int first_lo = window > 0 ? max(0, p_lo - window + 1) : 0;
-  const int ft_union = first_lo / kRelRoundTile, lt_union = p_hi / kRelRoundTile;
-  int rem = sp - (ft_union % splits);
-  if (rem < 0) rem += splits;
-  const int t0 = ft_union + rem;
-  const int n_keys = t0 <= lt_union ? 2 * ((lt_union - t0) / splits + 1) : 0;
+    k_rel_round_gqa(const float* q, const float* r_q, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
+                    const float* gate, int ld_gate, int nh, int nkv, int rel_extent, int window, float scale,
+                    const DevParams* P, int pos_add, float* part, int splits, int* counts, Out out, int ld_out,
+                    RelRoundCtas dealt, RelRoundFar round_far) {
+  rel_round_gqa_block<FP8, Lean>(q, r_q, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window,
+                                 scale, P, pos_add, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y,
+                                 blockIdx.z, dealt, round_far);
+}
 
-  if (n_keys == 0) {
-    for (int b = 0; b < nb; ++b) {
-      if (warp < heads) {
-        const int hh = kvh * heads + warp;
-        float* pr = part + (size_t(row0 + b) * nh + hh) * splits * (hd + 2);
-        if (!lane) {
-          pr[sp] = -INFINITY;
-          pr[splits + sp] = 0.f;
+// rel_attention_seqs' kernel at head dim 128, three query heads a KV head and relative dim 16: grid (the launch's
+// rows, nkv, the larger of dealt's counts); a row's blocks k_rel_round_gqa's of its sequence's own launch (the
+// launch's row of q, r_q, sink, gate, the partials, the counters and out; the sequence's position and cache).
+template <bool FP8, bool Lean>
+__global__ void __launch_bounds__(32 * kRelRoundWarps, 2)
+    k_rel_round_gqa_seqs(const RelSeq* seqs, const float* q, const float* r_q, const float* rel_bias,
+                         const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
+                         int rel_extent, int window, float scale, float* part, int splits, int* counts, Out out,
+                         int ld_out, RelRoundCtas dealt, RelRoundFar round_far) {
+  const RelSeq s = seqs[blockIdx.x];
+  if (s.rows <= 0) {
+    pdl_trigger();
+    return;
+  }
+  rel_round_gqa_block<FP8, Lean>(q, r_q, s.kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window,
+                                 scale, s.P, -s.first, part, splits, counts, out, ld_out, blockIdx.x, blockIdx.y,
+                                 blockIdx.z, dealt, round_far);
+}
+
+// A block of the far kernel: a KV head's three query heads, a warp a head's rows, kRelRoundFarRows of them; over an
+// FP8 cache five warps more, which take the tiles' bytes to binary16 while the three compute (a tile's conversion is
+// as long as its tensor-core work, so three warps doing both would take a tile twice as long).
+constexpr int kRelRoundFarRows = 16;
+__host__ __device__ constexpr int rel_round_far_threads(bool fp8) { return (fp8 ? 8 : 3) * 32; }
+
+// The far kernel's shared memory: two sets of a K and a V tile, and the queries' staging.
+constexpr size_t rel_round_far_smem() {
+  constexpr int HD = 128, LD = HD + 8;
+  return size_t(4 * kRelRoundFarTile + 3 * kRelRoundFarRows) * LD * sizeof(kv16);
+}
+static_assert(rel_round_far_smem() <= 48 * 1024,
+              "the far kernel's dynamic shared memory is what every device gives a kernel that asks for no more");
+
+// The far tiles of a round's rows (option attn_round_far; head dim 128, three query heads a KV head, no sliding
+// window, a cache of a slot a position): a block's work for the rows [row0, row0 + nrows) of one sequence (16 at
+// most), a KV head and one far split, k_rel_round_far's and k_rel_round_far_seqs' (the same code in both kernels).
+// A warp holds a query head's rows, rounded to binary16, in registers; the block takes the split's tiles split,
+// split + kRelRoundFarSplits, ... in their order, K and V of the next one arriving (cp.async; an FP8 tile's bytes
+// through the registers of the block's other warps, which convert them as the prompt passes' kernels do, the bytes
+// of the tile after it in flight meanwhile) while the three warps compute this one: QK^T
+// on mma.m16n8k16 (binary16 values, float32 sums), each logit fma(sum, scale, -sink), the row's running maximum, the
+// weights __expf(logit - maximum) summed in float32 and rounded to binary16 for PV on the tensor cores.  A row takes
+// the tiles its own position gives it (rel_round_far_tiles): in a tile another row of the group has and it has not,
+// its weights are zero and its maximum, sum and numerators stay as they were, so a row's partial is the same
+// whatever rows share its block (an MMA's sum for a row and a key reads that row and that key alone).  The block
+// leaves each of its rows that has a tile of the split one partial a head in `round_far` (maximum, sum, 128
+// numerators); rel_round_output merges them after the near keys' partials.
+template <bool FP8>
+__device__ __forceinline__ void rel_round_far_block(unsigned char* sm_raw, const float* q, const KvRef& kv,
+                                                    const float* sink, int ld_sink, int nh, int nkv, int rel_extent,
+                                                    float scale, const DevParams* P, int pos_add, RelRoundFar round_far,
+                                                    int row0, int nrows, int kvh, int split) {
+  pdl_trigger();
+  constexpr int HD = 128, KT = kRelRoundFarTile, LD = HD + 8, NT = HD / 8, ST = KT / 8, F = kRelRoundFarSplits;
+  constexpr int RG = kRelRoundFarRows, TH = rel_round_far_threads(FP8);
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  const bool head = warp < 3;  // a warp with a query head's rows; the others only move K and V
+  const int h = kvh * 3 + warp;
+  const int p0 = P->position + pos_add + row0;
+  // The far tiles of this lane's two rows (g and g + 8 of the group), and the block's: the group's last row has the
+  // most.
+  int tiles[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = g + 8 * half;
+    tiles[half] = r < nrows ? rel_round_far_tiles(p0 + r, rel_extent, round_far.least) : 0;
+  }
+  const int most = rel_round_far_tiles(p0 + nrows - 1, rel_extent, round_far.least);
+  const int n = most > split ? (most - 1 - split) / F + 1 : 0;
+  if (n <= 0) return;
+
+  // Tile i of the block in set i & 1.
+  kv16(*Ks)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw);
+  kv16(*Vs)[KT][LD] = reinterpret_cast<kv16(*)[KT][LD]>(sm_raw + size_t(2 * KT) * LD * sizeof(kv16));
+  kv16(*Qs)[LD] = reinterpret_cast<kv16(*)[LD]>(sm_raw + size_t(4 * KT) * LD * sizeof(kv16));
+
+  // An FP8 tile's bytes: 256 pieces of 16 dims of K and of V with their scales, in the registers of the warps
+  // without a head (PER pieces a thread at most).
+  constexpr int PIECES = KT * (HD / 16), MOVERS = TH > 96 ? TH - 96 : 1;
+  constexpr int PER = FP8 ? (PIECES + MOVERS - 1) / MOVERS : 1;
+  [[maybe_unused]] RelFarPiece next[PER];
+  [[maybe_unused]] auto fetch = [&](int i) {
+    const int ti = split + i * F;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+      const int x = tid - 96 + u * MOVERS;
+      if (x >= PIECES) break;
+      const int pos = ti * KT + (x >> 3);
+      const size_t at = (size_t(pos) * nkv + kvh) * HD + ((x & 7) << 4);
+      next[u].k = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.k) + at);
+      next[u].v = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(kv.v) + at);
+      next[u].ks = kv.kscales(pos)[size_t(pos) * nkv + kvh];
+      next[u].vs = kv.vscales(pos)[size_t(pos) * nkv + kvh];
+    }
+  };
+  [[maybe_unused]] auto unpack = [&](int i) {
+    const int buf = i & 1;
+#pragma unroll
+    for (int u = 0; u < PER; ++u) {
+      const int x = tid - 96 + u * MOVERS;
+      if (x >= PIECES) break;
+      const int r = x >> 3, col = (x & 7) << 4;
+      rel_far_store(next[u], Ks, Vs, buf, r, col);
+    }
+  };
+  // A binary16 tile: 512 pieces of 8 values of K and of V, straight into its set.
+  [[maybe_unused]] auto issue = [&](int i) {
+    const kv16* Kc = static_cast<const kv16*>(kv.k);
+    const kv16* Vc = static_cast<const kv16*>(kv.v);
+    const int ti = split + i * F, buf = i & 1;
+    for (int x = tid; x < KT * (HD / 8); x += TH) {
+      const int r = x >> 4, c = (x & 15) << 3;
+      const size_t at = (size_t(ti * KT + r) * nkv + kvh) * HD + c;
+      cp_async16(&Ks[buf][r][c], Kc + at);
+      cp_async16(&Vs[buf][r][c], Vc + at);
+    }
+    cp_async_commit();
+  };
+  // The first tile's bytes on their way while the queries are staged.
+  if constexpr (FP8) {
+    if (!head) fetch(0);
+  } else {
+    issue(0);
+  }
+
+  // The block's queries in binary16, head after head, then each warp's rows into its registers.
+  for (int i = tid; i < 3 * RG * (HD / 2); i += TH) {
+    const int rr = i / (HD / 2), c = 2 * (i % (HD / 2)), r = rr % RG, hh = kvh * 3 + rr / RG;
+    float2 v = make_float2(0.f, 0.f);
+    if (r < nrows) v = *reinterpret_cast<const float2*>(q + (size_t(row0 + r) * nh + hh) * HD + c);
+    *reinterpret_cast<__half2*>(&Qs[rr][c]) = __floats2half2_rn(v.x, v.y);
+  }
+  __syncthreads();
+  uint32_t q_reg[HD / 16][4];
+  if (head) {
+#pragma unroll
+    for (int kk = 0; kk < HD; kk += 16)
+      ldmatrix_x4(q_reg[kk / 16], &Qs[warp * RG + (lane & 15)][kk + (lane >> 4) * 8]);
+  }
+
+  float o[NT][4];
+#pragma unroll
+  for (int nn = 0; nn < NT; ++nn) o[nn][0] = o[nn][1] = o[nn][2] = o[nn][3] = 0.f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f}, sv[2];
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    const int r = g + 8 * half;
+    sv[half] = head && r < nrows ? sink[size_t(row0 + r) * ld_sink + h] : 0.f;
+  }
+
+  // The block's tile i for this warp's rows: QK^T, the online softmax, PV.
+  auto run_tile = [&](int i) {
+    const int ti = split + i * F, buf = i & 1;
+    float s[ST][4];
+#pragma unroll
+    for (int j = 0; j < ST; ++j) s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.f;
+#pragma unroll
+    for (int kk = 0; kk < HD; kk += 16) {
+#pragma unroll
+      for (int j = 0; j < ST; ++j) {
+        uint32_t b[2];
+        ldmatrix_x2(b, &Ks[buf][j * 8 + (lane & 7)][kk + ((lane >> 3) & 1) * 8]);
+        mma_f16(s[j], q_reg[kk / 16], b);
+      }
+    }
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+      const bool on = ti < tiles[half];
+      float mx = -INFINITY;
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float& v = s[j][2 * half + e];
+          v = __fmaf_rn(v, scale, -sv[half]);
+          mx = fmaxf(mx, v);
         }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      const float mnew = on ? fmaxf(m[half], mx) : m[half];
+      if (mnew > m[half]) {
+        const float alpha = __expf(__fsub_rn(m[half], mnew));
+        m[half] = mnew;
+        l[half] = __fmul_rn(l[half], alpha);
+#pragma unroll
+        for (int nn = 0; nn < NT; ++nn) {
+          o[nn][2 * half] = __fmul_rn(o[nn][2 * half], alpha);
+          o[nn][2 * half + 1] = __fmul_rn(o[nn][2 * half + 1], alpha);
+        }
+      }
+      // A row without the tile, or whose logits have all been -INFINITY so far: no weight.
+      const bool live = on && mnew > -INFINITY;
+#pragma unroll
+      for (int j = 0; j < ST; ++j)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+          float& v = s[j][2 * half + e];
+          v = live ? __expf(__fsub_rn(v, mnew)) : 0.f;
+          l[half] = __fadd_rn(l[half], v);
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < KT; kk += 16) {
+      const int j = kk / 8;
+      const uint32_t a[4] = {pack_f16(s[j][0], s[j][1]), pack_f16(s[j][2], s[j][3]),
+                             pack_f16(s[j + 1][0], s[j + 1][1]), pack_f16(s[j + 1][2], s[j + 1][3])};
+#pragma unroll
+      for (int nn = 0; nn < NT; ++nn) {
+        uint32_t b[2];
+        rel_ldmatrix_x2_trans(b, &Vs[buf][kk + (lane & 15)][nn * 8]);
+        mma_f16(o[nn], a, b);
+      }
+    }
+  };
+
+  if constexpr (FP8) {
+    // The warps without a head keep a tile ahead of the three: tile i + 1 into its set out of the registers, the
+    // bytes of tile i + 2 into the registers, while those compute tile i.
+    if (!head) {
+      unpack(0);
+      if (1 < n) fetch(1);
+    }
+    for (int i = 0; i < n; ++i) {
+      __syncthreads();  // tile i is in its set, and no warp reads the other set any more
+      if (head) {
+        run_tile(i);
+      } else if (i + 1 < n) {
+        unpack(i + 1);
+        if (i + 2 < n) fetch(i + 2);
       }
     }
   } else {
-    __shared__ alignas(16) float4 s_q[RB][heads][32];
-    __shared__ alignas(16) float s_r[RB][heads][16];
-    __shared__ float s_sink[RB][heads];
-    __shared__ float2 s_ml[heads][kRelRoundWarps];
-    __shared__ alignas(16) float s_numer[heads][kRelRoundWarps][hd];
-
-    const int nq4 = nb * heads * 32;
-    for (int idx = tid; idx < nq4; idx += 32 * kRelRoundWarps) {
-      const int l = idx & 31;
-      const int bh = idx >> 5;
-      const int b = bh / heads, h = bh - b * heads;
-      const int hh = kvh * heads + h;
-      const size_t at = size_t(row0 + b) * nh + hh;
-      s_q[b][h][l] = *reinterpret_cast<const float4*>(q + at * hd + l * 4);
-    }
-    const int nr_tot = nb * heads * 16;
-    if (tid < nr_tot) {
-      const int l = tid & 15;
-      const int bh = tid >> 4;
-      const int b = bh / heads, h = bh - b * heads;
-      const int hh = kvh * heads + h;
-      const size_t at = size_t(row0 + b) * nh + hh;
-      s_r[b][h][l] = r_q[at * 16 + l];
-    }
-    if (tid < nb * heads) {
-      const int b = tid / heads, h = tid - b * heads;
-      s_sink[b][h] = sink[size_t(row0 + b) * ld_sink + kvh * heads + h];
-    }
-    __syncthreads();
-
-    float acc_v[RB][heads][4];
-    float m_v[RB][heads];
-    float l_v[RB][heads];
-#pragma unroll
-    for (int b = 0; b < RB; ++b) {
-#pragma unroll
-      for (int h = 0; h < heads; ++h) {
-        m_v[b][h] = -INFINITY;
-        l_v[b][h] = 0.f;
-#pragma unroll
-        for (int e = 0; e < 4; ++e) acc_v[b][h][e] = 0.f;
-      }
-    }
-
-    auto key_of = [&](int n) { return (t0 + (n >> 1) * splits) * kRelRoundTile + (n & 1) * kRelRoundWarps + warp; };
-    RelRoundRaw<FP8> ahead[kRelRoundMultiAhead]{};
-#pragma unroll
-    for (int d = 0; d < kRelRoundMultiAhead; ++d) {
-      const int j = key_of(d);
-      if (d < n_keys && j >= first_lo && j <= p_hi) rel_round_load<FP8>(kv, kv.slot_of(j), kvh, nkv, lane, ahead[d]);
-    }
-    for (int n0 = 0; n0 < n_keys; n0 += kRelRoundMultiAhead) {
-#pragma unroll
-      for (int d = 0; d < kRelRoundMultiAhead; ++d) {
-        const int n = n0 + d, j = key_of(n), jn = key_of(n + kRelRoundMultiAhead);
-        if (n >= n_keys) break;
-        const RelRoundRaw<FP8> w = ahead[d];
-        if (n + kRelRoundMultiAhead < n_keys && jn >= first_lo && jn <= p_hi)
-          rel_round_load<FP8>(kv, kv.slot_of(jn), kvh, nkv, lane, ahead[d]);
-        if (j < first_lo || j > p_hi) continue;
-        float k[4], v[4];
-        rel_round_widen<FP8>(w, k, v);
-#pragma unroll
-        for (int b = 0; b < RB; ++b) {
-          if (b >= nb) break;
-          const int pb = p_lo + b;
-          const int fb = window > 0 ? max(0, pb - window + 1) : 0;
-          if (j < fb || j > pb) continue;
-          const int dist = pb - j;
-          const float bias = dist < rel_extent && lane < 16 ? __ldg(rel_bias + size_t(dist) * 16 + lane) : 0.f;
-#pragma unroll
-          for (int h = 0; h < heads; ++h) {
-            const float4 qv = s_q[b][h][lane];
-            const float q4[4] = {qv.x, qv.y, qv.z, qv.w};
-            const float rv = lane < 16 ? s_r[b][h][lane] : 0.f;
-            rel_round_acc_add(acc_v[b][h], m_v[b][h], l_v[b][h], q4, rv, s_sink[b][h], k, v, bias, scale);
-          }
-        }
-      }
-    }
-
-    for (int b = 0; b < nb; ++b) {
-#pragma unroll
-      for (int h = 0; h < heads; ++h) {
-        if (!lane) s_ml[h][warp] = make_float2(m_v[b][h], l_v[b][h]);
-        reinterpret_cast<float4*>(s_numer[h][warp])[lane] =
-            make_float4(acc_v[b][h][0], acc_v[b][h][1], acc_v[b][h][2], acc_v[b][h][3]);
-      }
-      __syncthreads();
-      if (warp < heads) {
-        const int h = warp, hh = kvh * heads + h;
-        const float2 stripe = s_ml[h][lane % kRelRoundWarps];
-        float M = stripe.x;
-#pragma unroll
-        for (int k = kRelRoundWarps / 2; k; k >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, k));
-        const float weight = M == -INFINITY ? 0.f : __expf(__fsub_rn(stripe.x, M));
-        float L = __fmul_rn(stripe.y, weight);
-#pragma unroll
-        for (int k = kRelRoundWarps / 2; k; k >>= 1) L += __shfl_xor_sync(0xffffffffu, L, k);
-        float* pr = part + (size_t(row0 + b) * nh + hh) * splits * (hd + 2);
-        if (!lane) {
-          pr[sp] = M;
-          pr[splits + sp] = L;
-        }
-        if (M > -INFINITY) {
-          float acc[4] = {};
-#pragma unroll
-          for (int w = 0; w < kRelRoundWarps; ++w) {
-            const float f = __shfl_sync(0xffffffffu, weight, w);
-#pragma unroll
-            for (int g = 0; g < 4; ++g) acc[g] = __fmaf_rn(s_numer[h][w][g * 32 + lane], f, acc[g]);
-          }
-#pragma unroll
-          for (int g = 0; g < 4; ++g) pr[2 * splits + sp * hd + g * 32 + lane] = acc[g];
-        }
-      }
-      __syncthreads();
+    for (int i = 0; i < n; ++i) {
+      cp_async_wait<0>();
+      __syncthreads();  // tile i is in its set, and no warp reads the other set any more
+      if (i + 1 < n) issue(i + 1);
+      run_tile(i);
     }
   }
-  if (!counts) return;
 
-  __threadfence();
-  __syncthreads();
-  __shared__ int finish;
-  if (tid == 0) {
-    int* count = counts + size_t(blockIdx.x) * nkv + kvh;
-    finish = atomicAdd(count, 1) == splits - 1;
-    if (finish) {
-      __threadfence();
-      *count = 0;
+  if (!head) return;
+#pragma unroll
+  for (int half = 0; half < 2; ++half) {
+    float sum = l[half];
+    sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 1));
+    sum = __fadd_rn(sum, __shfl_xor_sync(0xffffffffu, sum, 2));
+    if (tiles[half] <= split) continue;  // a row without a tile of this split: no partial
+    float* fr = round_far.part + (size_t(row0 + g + 8 * half) * nh + h) * F * (HD + 2);
+    if (t == 0) {
+      fr[split] = m[half];
+      fr[F + split] = sum;
     }
+#pragma unroll
+    for (int nn = 0; nn < NT; ++nn)
+      *reinterpret_cast<float2*>(fr + 2 * F + split * HD + nn * 8 + 2 * t) =
+          make_float2(o[nn][2 * half], o[nn][2 * half + 1]);
   }
-  __syncthreads();
-  if (finish) {
-    const int total_bh = nb * heads;
-    for (int bh = warp; bh < total_bh; bh += kRelRoundWarps) {
-      const int b = bh / heads, h = bh - b * heads;
-      rel_round_output(part, gate, ld_gate, nh, row0 + b, kvh * heads + h, splits, splits, out, ld_out);
-    }
+}
+
+// grid (the launch's groups of kRelRoundFarRows rows, nkv, kRelRoundFarSplits): rel_round_far_block.
+template <bool FP8>
+__global__ void __launch_bounds__(rel_round_far_threads(FP8))
+    k_rel_round_far(const float* q, KvRef kv, const float* sink, int ld_sink, int nh, int nkv, int rel_extent,
+                    float scale, const DevParams* P, int pos_add, RelRoundFar round_far, int rows) {
+  extern __shared__ __align__(16) unsigned char sm_raw[];
+  const int row0 = blockIdx.x * kRelRoundFarRows;
+  rel_round_far_block<FP8>(sm_raw, q, kv, sink, ld_sink, nh, nkv, rel_extent, scale, P, pos_add, round_far, row0,
+                           min(kRelRoundFarRows, rows - row0), blockIdx.y, blockIdx.z);
+}
+
+// rel_attention_seqs' far kernel: grid (the launch's rows, nkv, kRelRoundFarSplits); the blocks of a sequence's
+// rows first, first + kRelRoundFarRows, ... are k_rel_round_far's of the sequence's own launch for the group of rows
+// that starts there (the launch's rows of q, sink and the far partials; the sequence's position and cache), the
+// other rows' blocks do nothing.
+template <bool FP8>
+__global__ void __launch_bounds__(rel_round_far_threads(FP8))
+    k_rel_round_far_seqs(const RelSeq* seqs, const float* q, const float* sink, int ld_sink, int nh, int nkv,
+                         int rel_extent, float scale, RelRoundFar round_far) {
+  extern __shared__ __align__(16) unsigned char sm_raw[];
+  const int row = blockIdx.x;
+  const RelSeq s = seqs[row];
+  const int at = row - s.first;
+  if (s.rows <= 0 || at % kRelRoundFarRows != 0) {
+    pdl_trigger();
+    return;
   }
+  rel_round_far_block<FP8>(sm_raw, q, s.kv, sink, ld_sink, nh, nkv, rel_extent, scale, s.P, -s.first, round_far, row,
+                           min(kRelRoundFarRows, s.rows - at), blockIdx.y, blockIdx.z);
 }
 
 template <int HD, bool FP8>
@@ -4676,6 +5969,23 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
                       float scale, const DevParams* P, float* out, int ld_out, const Launch& L, int pos_add,
                       const RelWindow& win, bool q8 = false) {
   if (d_rel > 64 || (q8 && (out || win.state || HD % 32 || !FP8))) return false;
+  // Option attn_far_tiles: where the caller lends the pass a softmax state (RelWindow::far_state), the far kernel
+  // takes the key tiles beyond the bias extent first, and the pass's other kernel goes on from the state it leaves.
+  float* state = win.state;
+  int far_on = 0;
+  if constexpr (HD == 128) {
+    if (win.far_state && !win.state && opts(L).attn_far_tiles && nkv > 0 && nh == 3 * nkv && window <= 0 &&
+        kv.ring <= 0 && rel_bias && d_rel > 0 && rel_extent > 0) {
+      static const bool ready_far = set_dynamic_smem(k_rel_flash_prefill_far<FP8>, rel_flash_far_smem(FP8));
+      if (ready_far) {
+        const dim3 grid(nkv, ceil_div(rows, kRelFarRows));
+        k_rel_flash_prefill_far<FP8><<<grid, kRelFarThreads, rel_flash_far_smem(FP8), L.st>>>(
+            q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add, win.far_state);
+        state = win.far_state;
+        far_on = 1;
+      }
+    }
+  }
   const int k_lo = win.state ? win.k_lo : 0;
   const int k_hi = win.state ? win.k_hi : INT_MAX;
   const int first_win = win.state ? int(win.first) : 1;
@@ -4683,23 +5993,32 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
-    if (opts(L).attn_gqa_block && nkv > 0 && nh == 3 * nkv &&
-        !rel_flash_heads(opts(L).tuning, nh, nkv, HD, FP8, d_rel, rel_extent, window, rows)) {  // the GPU's table: a block a head
+    // The pass's block, as option attn_gqa_block counts them: 0 a head (the kernels below), 1 a KV head's query group
+    // with 32 rows of each head, 2 the group with 64 rows of each.  The option's default (-1) takes the block this
+    // GPU's table gives the pass (rel_flash_block: the group's 64 rows without a rule).  The group's 64 rows run where
+    // their shared memory holds the bias rows (d_rel <= 32) and the pass has more than 32 rows; elsewhere the group's 32.
+    const KernelOptions& o = opts(L);
+    const int block = !(nkv > 0 && nh == 3 * nkv) ? 0
+                      : o.attn_gqa_block >= 0     ? o.attn_gqa_block
+                      : rel_flash_block(o.tuning, own_table(o), nh, nkv, HD, FP8, d_rel, rel_extent, window, rows);
+    if (block == 2) {
       static const bool ready_gqa3_w4 =
           set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8, 4>, rel_flash_gqa3_smem<4>(32));
       if (ready_gqa3_w4 && d_rel <= 32 && rows > 32) {
         const size_t smem = rel_flash_gqa3_smem<4>(d_rel);
         k_rel_flash_prefill_gqa3<FP8, 4><<<dim3(nkv, ceil_div(rows, 64)), 384, smem, L.st>>>(
             q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P,
-            pos_add, k_lo, k_hi, first_win, last_win, win.state, dst, ld_out);
+            pos_add, k_lo, k_hi, first_win, last_win, state, dst, ld_out, far_on);
         return true;
       }
+    }
+    if (block != 0) {
       const size_t smem = rel_flash_gqa3_smem<2>(d_rel);
       static const bool ready_gqa3 = set_dynamic_smem(k_rel_flash_prefill_gqa3<FP8, 2>, rel_flash_gqa3_smem<2>(64));
       (void)ready_gqa3;
       k_rel_flash_prefill_gqa3<FP8, 2><<<dim3(nkv, ceil_div(rows, 32)), 192, smem, L.st>>>(
           q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-          k_lo, k_hi, first_win, last_win, win.state, dst, ld_out);
+          k_lo, k_hi, first_win, last_win, state, dst, ld_out, far_on);
       return true;
     }
   }
@@ -4710,7 +6029,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   auto run = [&](auto kernel, int blocks_x, int threads, size_t smem) {
     kernel<<<dim3(blocks_x, ceil_div(rows, 64)), threads, smem, L.st>>>(
         q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P, pos_add,
-        k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage), int(kv_prefetch));
+        k_lo, k_hi, first_win, last_win, state, dst, ld_out, int(rb_stage), int(kv_prefetch), far_on);
   };
   if constexpr (HD == 128) {
     if (opts(L).attn_full_tiles) {
@@ -4725,7 +6044,8 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
         if (ready_w8) {
           k_rel_flash_prefill_hd128_fast<FP8, 8><<<dim3(nh, ceil_div(rows, 128)), 256, smem8, L.st>>>(
               q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P,
-              pos_add, k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage_eff), int(kv_prefetch));
+              pos_add, k_lo, k_hi, first_win, last_win, state, dst, ld_out, int(rb_stage_eff), int(kv_prefetch),
+              far_on);
           return true;
         }
       }
@@ -4736,7 +6056,7 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
       if (ready_w4) {
         k_rel_flash_prefill_hd128_fast<FP8, 4><<<dim3(nh, ceil_div(rows, 64)), 128, smem4, L.st>>>(
             q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel, rel_extent, window, rows, scale, P,
-            pos_add, k_lo, k_hi, first_win, last_win, win.state, dst, ld_out, int(rb_stage_eff), int(kv_prefetch));
+            pos_add, k_lo, k_hi, first_win, last_win, state, dst, ld_out, int(rb_stage_eff), int(kv_prefetch), far_on);
         return true;
       }
     }
@@ -4745,31 +6065,229 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   return true;
 }
 
+// The query heads a KV head serves that the grouped kernels (k_rel_attention_gqa, k_rel_attention_gqa_seqs) are
+// compiled for: 1..4, and 6 and 8 at HD <= 128.  Calls launch(std::integral_constant<int, G>{}) where nh / nkv is
+// one of them, and says whether it was.
+template <int HD, class Launcher>
+bool rel_gqa_group(int nh, int nkv, Launcher&& launch) {
+  if (nkv <= 0 || nh % nkv != 0) return false;
+  switch (nh / nkv) {
+    case 1: launch(std::integral_constant<int, 1>{}); return true;
+    case 2: launch(std::integral_constant<int, 2>{}); return true;
+    case 3: launch(std::integral_constant<int, 3>{}); return true;
+    case 4: launch(std::integral_constant<int, 4>{}); return true;
+  }
+  if constexpr (HD <= 128) {
+    switch (nh / nkv) {
+      case 6: launch(std::integral_constant<int, 6>{}); return true;
+      case 8: launch(std::integral_constant<int, 8>{}); return true;
+    }
+  }
+  return false;
+}
+
+// The splits of the per-head and grouped kernels (k_rel_attention_split, k_rel_attention_gqa and their _seqs): the
+// caller's, at most kAttnCoresSplits.
+int rel_attention_splits(int splits) { return std::min(std::max(1, splits), kAttnCoresSplits); }
+
 template <int HD>
 bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                     int nh, int nkv, int d_rel, int rel_extent, int window, int rows, float scale, const DevParams* P,
                     float* partial, int eff_splits, cudaStream_t st, int pos_add, int k_lo, int k_hi) {
-  if (nkv <= 0 || nh % nkv != 0) return false;
-  const int G = nh / nkv;
   const dim3 grid(rows, nkv, eff_splits);
-#define FLYX_REL_GQA(G_)                                                                                               \
-  if (G == (G_)) {                                                                                                     \
-    if (kv.fp8())                                                                                                      \
-      k_rel_attention_gqa<HD, G_, true><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,       \
-                                                              rel_extent, window, scale, P, partial, pos_add,          \
-                                                              eff_splits, k_lo, k_hi);                                 \
-    else                                                                                                               \
-      k_rel_attention_gqa<HD, G_, false><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,      \
-                                                               rel_extent, window, scale, P, partial, pos_add,         \
-                                                               eff_splits, k_lo, k_hi);                                \
-    return true;                                                                                                       \
+  return rel_gqa_group<HD>(nh, nkv, [&](auto group) {
+    constexpr int G = decltype(group)::value;
+    if (kv.fp8())
+      k_rel_attention_gqa<HD, G, true><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,
+                                                             rel_extent, window, scale, P, partial, pos_add,
+                                                             eff_splits, k_lo, k_hi);
+    else
+      k_rel_attention_gqa<HD, G, false><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,
+                                                              rel_extent, window, scale, P, partial, pos_add,
+                                                              eff_splits, k_lo, k_hi);
+  });
+}
+
+// k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
+// rel_round_output): identical reduction order across GPUs and across plain vs speculative rounds (Gate 4).
+constexpr int kAttnRelMaxSplits = 48;
+static_assert(kAttnRelMaxSplits <= 48 && kRelRoundFarSplits <= 16,
+              "rel_round_output: the lanes 16..31 have no near split lane + 32 and own a far split each");
+static_assert(kAttnRelMaxSplits + kRelRoundFarSplits == kRelRoundPartSplits,
+              "the splits a caller's partials hold for the near and the far partials (kernels.cuh)");
+
+// Whether a launch at this head shape is the grouped round kernel's (k_rel_round_gqa: both dispatchers' branch).
+bool rel_round_shape(const Launch& L, int hd, int nh, int nkv, int d_rel) {
+  return hd == 128 && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead;
+}
+
+// Option attn_round_far: the far rule's `least` for a round's launch over cache `kv` (0: the launch has no far
+// kernel): a layer without a sliding window over a cache of a slot a position, in a launch whose partial buffer
+// holds the far partials after `slots` near splits (kRelRoundPartSplits: a round's; a prompt pass's last rows have
+// fewer).
+int rel_round_far_least(const Launch& L, bool slot_a_position, int rel_extent, int window, int splits, int slots) {
+  return window <= 0 && slot_a_position && rel_extent > 0 && splits >= slots + kRelRoundFarSplits
+             ? std::max(0, opts(L).attn_round_far)
+             : 0;
+}
+// Whether the lean key loop takes a cache: its slots step from one key of a warp to its next (a slot a position; or
+// a ring without a sink that no step of a split laps).  Other caches take the loop with its tests.
+bool rel_round_steps(const KvRef& kv, int slots) {
+  return kv.ring <= 0 || (kv.sink == 0 && slots * kRelRoundTile - kRelRoundWarps < kv.ring - kv.ring_pad);
+}
+
+// The blocks k_rel_round_gqa deals a row's `slots` splits of one KV head over, by the row's kind (RelRoundCtas), in a
+// launch of `rows` rows.  A count changes where and when a split's sums run, never a partial; option attn_round_ctas
+// names one count for both kinds.  Otherwise, from the blocks of the kernel the GPU runs at once (its occupancy):
+// - a row of short splits (a sliding window, a short context): a block's time is its latency, not its keys, and the
+//   launch's time the waves of blocks it takes: no more blocks than kRelRoundWaves waves of them.  (Sixteen rows of
+//   Inkling-2-Mini over full windows on an RTX PRO 6000 Blackwell, us a visit: 52 with a block a split, 16 waves; 40
+//   with 8 blocks a row and KV head.)
+// - a long row (kRelRoundLongTiles): a block a split, as the blocks' work is what bounds a launch of several rows.
+//   But one or two rows (kRelRoundStreamRows) over a binary16 cache read their keys faster than memory delivers
+//   them, and the blocks that wait for a slot (a row's 384 where 376 run at once) would read alone at the end: there
+//   the largest number of blocks that divides the splits and runs at once (24 for one row, 16 a row for two: 150K
+//   keys in 420 us instead of 512, 96 percent of the memory's rate).  An FP8 cache's keys are half the bytes and
+//   more work: its rows keep a block a split.
+// The waves, the rows and kRelRoundLongTiles hold on the GPUs measured (cuda_bench relround CTX 0 200
+// L0C48F0,L1C0F0: the lean loop with these counts against the loop with its tests and a block a split, no cell
+// slower): the RTX PRO 6000 Blackwell above (188 SMs, driver 620.70.06) and an RTX 5090 (170 SMs, 595.112.07:
+// sixteen rows over full windows 66 -> 37 us a visit, one row over 150K keys 522 -> 377) at positions 300, 37000
+// and 150000, an H100 (132 SMs, 620.70.06: sixteen rows over 301 keys 46 -> 30, one row over 37K keys 142 -> 93)
+// at 300 and 37000.
+constexpr int kRelRoundWaves = 3, kRelRoundStreamRows = 2;
+RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int nkv, int slots) {
+  if (opts(L).attn_round_ctas > 0) {
+    const int n = std::min(slots, opts(L).attn_round_ctas);
+    return {n, n};
   }
-  FLYX_REL_GQA(1) FLYX_REL_GQA(2) FLYX_REL_GQA(3) FLYX_REL_GQA(4)
-  if constexpr (HD <= 128) {
-    FLYX_REL_GQA(6) FLYX_REL_GQA(8)
+  static const int resident[2][2] = {
+      {resident_blocks(k_rel_round_gqa<false, false>, 32 * kRelRoundWarps),
+       resident_blocks(k_rel_round_gqa<false, true>, 32 * kRelRoundWarps)},
+      {resident_blocks(k_rel_round_gqa<true, false>, 32 * kRelRoundWarps),
+       resident_blocks(k_rel_round_gqa<true, true>, 32 * kRelRoundWarps)}};
+  const long long at_once = resident[fp8][lean], per_cta = (long long)rows * nkv;
+  // A wide round's rows (more than FLYX_MAX_ROWS) where the options say how many waves of blocks its launch takes
+  // (rel_wide_waves: the GPU's own table's) and the least it gives a row and KV head (rel_wide_least): both kinds of
+  // row as many blocks a row and KV head as so many waves hold, and no block of the grid beyond them (with the short
+  // rows' count as the grid's z, the grid of a block a split leaves most of its blocks with nothing to do; a long
+  // row's splits go several to a block, whose work bounds such a launch whatever their number).  The tables' heads
+  // say how each GPU's values were measured.
+  if (rows > FLYX_MAX_ROWS) {
+    if (const int waves = opts(L).rel_wide_waves; waves > 0) {
+      const int least = std::clamp(opts(L).rel_wide_least, 1, slots);
+      const int n = int(std::clamp<long long>(waves * at_once / per_cta, least, slots));
+      return {n, n};
+    }
   }
-#undef FLYX_REL_GQA
-  return false;
+  RelRoundCtas dealt{int(std::clamp<long long>(kRelRoundWaves * at_once / per_cta, 1, slots)), slots};
+  if (!fp8 && rows <= kRelRoundStreamRows && per_cta * slots > at_once)
+    for (int n = slots; n >= 1; --n)
+      if (slots % n == 0 && per_cta * n <= at_once) {
+        dealt.stream = n;
+        break;
+      }
+  return dealt;
+}
+
+// The near splits of a round's launch (k_rel_round_gqa): the caller's, at most kAttnRelMaxSplits.
+int rel_round_slots(int splits) { return std::min(std::max(1, splits), kAttnRelMaxSplits); }
+
+// What a launch of the grouped round kernel settles on the host before its kernels go out (launch_rel_round): the near
+// splits; the counters its blocks merge a row by; whether the key loop is the lean one; the blocks a row's splits
+// are dealt over and the grid; and the far rule's `least` (rel_round_far_least).  steps: the launch's caches take
+// the lean key loop (rel_round_steps); slot_a_position: none of them is a ring.
+struct RelRoundLaunch {
+  int slots = 1;
+  // Split GEMMs and attention use these zero-between-launch counters on the same stream.  Some scratch layouts
+  // omit them (nullptr): in that case the identical warp reduction runs in a stream-ordered second kernel.
+  int* counts = nullptr;
+  bool lean = false;
+  RelRoundCtas dealt{};
+  dim3 grid;
+  int least = 0;
+  // Whether the near kernel goes abreast of the far kernel, as a programmatic dependent of it, where dependent
+  // launches are on (KernelOptions::pdl: the GPU's table, or the option): the blocks that merge a row wait for
+  // that kernel (rel_round_gqa_block).  The far kernel itself is an ordinary launch, so the rows the prep wrote (q,
+  // r, the sink, this round's K/V) are complete before either kernel starts: the near kernel reads them before its
+  // wait.  With the reducer kernel, and without dependent launches, the launches go one after the other.
+  bool abreast(const RelRoundFar& round_far, const Launch& L) const {
+    return round_far.least > 0 && counts && opts(L).pdl;
+  }
+};
+RelRoundLaunch rel_round_launch(const Launch& L, bool fp8, bool steps, bool slot_a_position, int rows, int nkv,
+                                int rel_extent, int window, int splits) {
+  RelRoundLaunch s;
+  s.slots = rel_round_slots(splits);
+  const bool on_side = L.side && L.st == L.side->st;
+  if (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv) s.counts = L.scratch->round_count;
+  s.lean = opts(L).attn_round_lean && steps;
+  s.dealt = rel_round_ctas(L, fp8, s.lean, rows, nkv, s.slots);
+  s.grid = dim3(rows, nkv, std::max(s.dealt.brief, s.dealt.stream));
+  s.least = rel_round_far_least(L, slot_a_position, rel_extent, window, splits, s.slots);
+  return s;
+}
+
+// Whose rows a round's launch of the grouped round kernels runs (launch_rel_round): one sequence's (its cache, and P
+// and pos_add for where its rows sit) or those of several (the table `seqs`, device memory, says whose a row is).
+struct RelRowsOfOne {
+  KvRef kv;
+  const DevParams* P;
+  int pos_add;
+};
+struct RelRowsOfSeqs {
+  const RelSeq* seqs;
+};
+
+// A round's launch at the grouped round kernels' head shape (rel_round_shape), one body for one sequence's rows and
+// for the rows of several: the far kernel where the far rule takes the launch (an ordinary launch, before the near
+// kernel's on the same stream), the near kernel (abreast of it where RelRoundLaunch::abreast), and the combine
+// kernel where the launch has no counters.  steps: the launch's caches take the lean key loop (rel_round_steps);
+// slot_a_position: none of them is a ring.
+template <class Rows>
+void launch_rel_round(const Rows& who, bool fp8, bool steps, bool slot_a_position, const float* q, const float* r,
+                      const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
+                      int nkv, int rel_extent, int window, int rows, float scale, float* partial, int splits,
+                      const Out& dst, int ld_out, const Launch& L) {
+  constexpr bool several = std::is_same_v<Rows, RelRowsOfSeqs>;
+  const RelRoundLaunch rl = rel_round_launch(L, fp8, steps, slot_a_position, rows, nkv, rel_extent, window, splits);
+  RelRoundFar round_far{nullptr, 0};
+  if (rl.least > 0) {
+    round_far = {partial + attention_partial_floats(rows, nh, 128, rl.slots), rl.least};
+    const int threads = rel_round_far_threads(fp8);
+    if constexpr (several) {
+      const auto far_kernel = fp8 ? k_rel_round_far_seqs<true> : k_rel_round_far_seqs<false>;
+      far_kernel<<<dim3(rows, nkv, kRelRoundFarSplits), threads, rel_round_far_smem(), L.st>>>(
+          who.seqs, q, sink, ld_sink, nh, nkv, rel_extent, scale, round_far);
+    } else {
+      const auto far_kernel = fp8 ? k_rel_round_far<true> : k_rel_round_far<false>;
+      far_kernel<<<dim3(ceil_div(rows, kRelRoundFarRows), nkv, kRelRoundFarSplits), threads, rel_round_far_smem(),
+                   L.st>>>(q, who.kv, sink, ld_sink, nh, nkv, rel_extent, scale, who.P, who.pos_add, round_far, rows);
+    }
+  }
+  const bool abreast = rl.abreast(round_far, L);
+  const dim3 block(32 * kRelRoundWarps);
+  if constexpr (several) {
+    const auto near_kernel = fp8 ? (rl.lean ? k_rel_round_gqa_seqs<true, true> : k_rel_round_gqa_seqs<true, false>)
+                                 : (rl.lean ? k_rel_round_gqa_seqs<false, true> : k_rel_round_gqa_seqs<false, false>);
+    launch_dependent_if(abreast, near_kernel, rl.grid, block, 0, -1, L.st, who.seqs, q, r, rel_bias, sink, ld_sink,
+                        gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, rl.slots, rl.counts, dst, ld_out,
+                        rl.dealt, round_far);
+  } else {
+    const auto near_kernel = fp8 ? (rl.lean ? k_rel_round_gqa<true, true> : k_rel_round_gqa<true, false>)
+                                 : (rl.lean ? k_rel_round_gqa<false, true> : k_rel_round_gqa<false, false>);
+    launch_dependent_if(abreast, near_kernel, rl.grid, block, 0, -1, L.st, q, r, who.kv, rel_bias, sink, ld_sink, gate,
+                        ld_gate, nh, nkv, rel_extent, window, scale, who.P, who.pos_add, partial, rl.slots, rl.counts,
+                        dst, ld_out, rl.dealt, round_far);
+  }
+  if (!rl.counts) {
+    if constexpr (several)
+      k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(who.seqs, partial, gate, ld_gate, nh, rel_extent,
+                                                                 window, rl.slots, round_far, dst, ld_out);
+    else
+      k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, rel_extent, window, rl.slots,
+                                                            who.P, who.pos_add, round_far, dst, ld_out);
+  }
 }
 
 template <int HD>
@@ -4789,59 +6307,16 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
     if (ok) return;
     if (q8) throw std::invalid_argument("rel_attention: 8-bit output rows of a prompt pass need the flash kernel");
   }
-  const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
+  const int eff_splits = rel_attention_splits(splits);
   const int k_lo = win.state ? win.k_lo : 0;
   const int k_hi = win.state ? win.k_hi : INT_MAX;
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
-    if (!win.state && nkv > 0 && nh == 3 * nkv && d_rel == 16 && opts(L).attention != kAttnPerHead) {
-      // Fixed GPU- and row-count-independent split cap (SWA <= 1024 caps at 16 splits = 4 tiles/CTA and 128 CTAs at
-      // R=1 instead of 48 single-tile splits; global caps at 32 splits = 1 warp-width pass in rel_round_output).
-      constexpr int kAttnRelMaxSplits = 32;
-      const int cap = (window > 0 && window <= 1024) ? 16 : kAttnRelMaxSplits;
-      const int slots = std::min(std::max(1, splits), cap);
-      const bool on_side = L.side && L.st == L.side->st;
-      int* counts = (!on_side && L.scratch && L.scratch->round_count_cap >= size_t(rows) * nkv)
-                        ? L.scratch->round_count
-                        : nullptr;
-      if (rows == 1) {
-        const dim3 grid(1, nkv, slots);
-        if (kv.fp8()) {
-          k_rel_round_gqa<true><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(q, r, kv, rel_bias, sink, ld_sink, gate,
-                                                                        ld_gate, nh, nkv, rel_extent, window, scale, P,
-                                                                        pos_add, partial, slots, counts, dst, ld_out);
-        } else {
-          k_rel_round_gqa<false><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(q, r, kv, rel_bias, sink, ld_sink, gate,
-                                                                         ld_gate, nh, nkv, rel_extent, window, scale, P,
-                                                                         pos_add, partial, slots, counts, dst, ld_out);
-        }
-      } else if (rows == 2) {
-        const dim3 grid(1, nkv, slots);
-        if (kv.fp8()) {
-          k_rel_round_gqa_multi<true, 2><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(
-              q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows, scale, P, pos_add,
-              partial, slots, counts, dst, ld_out);
-        } else {
-          k_rel_round_gqa_multi<false, 2><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(
-              q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows, scale, P, pos_add,
-              partial, slots, counts, dst, ld_out);
-        }
-      } else {
-        const dim3 grid(ceil_div(rows, 4), nkv, slots);
-        if (kv.fp8()) {
-          k_rel_round_gqa_multi<true, 4><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(
-              q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows, scale, P, pos_add,
-              partial, slots, counts, dst, ld_out);
-        } else {
-          k_rel_round_gqa_multi<false, 4><<<grid, 32 * kRelRoundWarps, 0, L.st>>>(
-              q, r, kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows, scale, P, pos_add,
-              partial, slots, counts, dst, ld_out);
-        }
-      }
-      if (!counts)
-        k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, window, slots, P, pos_add,
-                                                              dst, ld_out);
+    if (!win.state && rel_round_shape(L, HD, nh, nkv, d_rel)) {
+      launch_rel_round(RelRowsOfOne{kv, P, pos_add}, kv.fp8(), rel_round_steps(kv, rel_round_slots(splits)),
+                       kv.ring <= 0, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows,
+                       scale, partial, splits, dst, ld_out, L);
       return;
     }
   }
@@ -4869,6 +6344,58 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
   } else {
     k_rel_attention_combine<false><<<dim3(nh, rows), HD, 0, L.st>>>(partial, gate, ld_gate, nh, HD, window, eff_splits,
                                                                     P, pos_add, dst, ld_out);
+  }
+}
+
+template <int HD>
+bool launch_rel_gqa_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
+                         const float* sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window,
+                         int rows, float scale, float* partial, int eff_splits, cudaStream_t st) {
+  const dim3 grid(rows, nkv, eff_splits);
+  return rel_gqa_group<HD>(nh, nkv, [&](auto group) {
+    constexpr int G = decltype(group)::value;
+    if (fp8)
+      k_rel_attention_gqa_seqs<HD, G, true><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel,
+                                                                  rel_extent, window, scale, partial, eff_splits);
+    else
+      k_rel_attention_gqa_seqs<HD, G, false><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv,
+                                                                   d_rel, rel_extent, window, scale, partial,
+                                                                   eff_splits);
+  });
+}
+
+// dispatch_rel_attention's kernels for a round's rows (no prompt pass's, no key windows), each a launch for the
+// rows of every sequence: the table `seqs` (device memory) says whose a row is.  steps: every sequence's cache takes
+// the lean key loop (rel_round_steps); slot_a_position: none is a ring (rel_round_far_least).
+template <int HD>
+void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
+                                 const float* sink, int ld_sink, const float* gate, int ld_gate, int nh, int nkv,
+                                 int d_rel, int rel_extent, int window, int rows, float scale, float* out, int ld_out,
+                                 float* partial, int splits, const Launch& L, bool q8, bool steps,
+                                 bool slot_a_position) {
+  const int eff_splits = rel_attention_splits(splits);
+  Out dst{};
+  if (out) dst.y = out;
+  else dst = split_out(L, rows, nh * HD, q8);
+  if constexpr (HD == 128) {
+    if (rel_round_shape(L, HD, nh, nkv, d_rel)) {
+      launch_rel_round(RelRowsOfSeqs{seqs}, fp8, steps, slot_a_position, q, r, rel_bias, sink, ld_sink, gate, ld_gate,
+                       nh, nkv, rel_extent, window, rows, scale, partial, splits, dst, ld_out, L);
+      return;
+    }
+  }
+  const bool gqa_ok = opts(L).attention != kAttnPerHead &&
+                      launch_rel_gqa_seqs<HD>(seqs, fp8, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent,
+                                              window, rows, scale, partial, eff_splits, L.st);
+  if (!gqa_ok)
+    k_rel_attention_split_seqs<HD><<<dim3(nh, eff_splits, rows), 128, 0, L.st>>>(
+        seqs, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel, rel_extent, window, rows, scale, partial, eff_splits);
+  if (q8) {
+    k_rel_attention_combine_seqs<true><<<dim3(nh, rows), HD, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, HD, window,
+                                                                        eff_splits, dst, ld_out);
+  } else {
+    k_rel_attention_combine_seqs<false><<<dim3(nh, rows), HD, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, HD, window,
+                                                                         eff_splits, dst, ld_out);
   }
 }
 
@@ -4902,6 +6429,49 @@ void attn_res_mix(const float* bank, int n_blocks, const float* cur, const float
       case 3: k_attn_res_mix<3><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
       default: k_attn_res_mix<4><<<rows, 512, 0, st>>>(bank, n_blocks, cur, queries, q0, rows, H, out); break;
     }
+  }
+}
+
+bool attn_res_mix_planes_takes(const float* bank, const float* cur, const float* queries, const float* out, int rows,
+                               int H, const Launch& L) {
+  // (the dynamic shared memory launch_mix_planes asks for four queries' mixed rows, beside the kernel's static arrays)
+  const size_t smem = size_t(4) * 512 * (H <= 512 * 5 ? 5 : kLoopNormCache) * sizeof(float) + 2048;
+  return opts(L).attn_res_planes && rows > FLYX_MAX_ROWS && H > 0 && (H & 3) == 0 && H <= 512 * kLoopNormCache &&
+         smem <= device_max_smem_optin() &&
+         ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(cur) |
+           reinterpret_cast<uintptr_t>(queries) | reinterpret_cast<uintptr_t>(out)) & 15u) == 0;
+}
+
+namespace {
+template <int NQ, bool Lean, int U>
+void launch_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int rows, int H,
+                       float* out, const MixPlanes& planes, cudaStream_t st) {
+  static const bool attr = set_dynamic_smem(k_attn_res_mix_planes<NQ, Lean, U>, size_t(NQ) * 512 * U * sizeof(float));
+  (void)attr;
+  k_attn_res_mix_planes<NQ, Lean, U><<<rows, 512, size_t(NQ) * H * sizeof(float), st>>>(bank, n_blocks, cur, queries,
+                                                                                   rows, H, out, planes);
+}
+template <int NQ, bool Lean>
+void launch_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int rows, int H,
+                       float* out, const MixPlanes& planes, cudaStream_t st) {
+  if (H <= 512 * 5) launch_mix_planes<NQ, Lean, 5>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+  else launch_mix_planes<NQ, Lean, kLoopNormCache>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+}
+}  // namespace
+
+void attn_res_mix_planes(const float* bank, int n_blocks, const float* cur, const float* queries, int n_queries,
+                         int rows, int H, float* out, const MixPlanes& planes, cudaStream_t st, bool lean) {
+  if (n_blocks < 0 || n_blocks >= kMaxResStates)
+    throw std::runtime_error("attn_res_mix_planes: bank depth exceeds kMaxResStates");
+  if (n_queries < 1 || n_queries > 4) throw std::invalid_argument("attn_res_mix_planes: 1 to 4 queries");
+  switch (n_queries) {
+    case 1: launch_mix_planes<1, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st); break;
+    case 2: launch_mix_planes<2, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st); break;
+    case 3: launch_mix_planes<3, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st); break;
+    default:
+      if (lean) launch_mix_planes<4, true>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+      else launch_mix_planes<4, false>(bank, n_blocks, cur, queries, rows, H, out, planes, st);
+      break;
   }
 }
 
@@ -4962,6 +6532,12 @@ void loop_ctrl_prep_bf16(const float* cur, const float* msg, int rows, int H, bf
   k_loop_ctrl_prep_bf16<<<dim3(rows, 2), 512, 0, st>>>(cur, msg, H, cat_out);
 }
 
+void loop_ctrl_prep_planes(const LoopPlanes& p, int n, int rows, int H, cudaStream_t st) {
+  if (n < 1 || n > 2 * kLoopCtrls) throw std::invalid_argument("loop_ctrl_prep_planes: 1 to 2 kLoopCtrls inputs");
+  if (rows <= 0 || H <= 0) return;
+  k_loop_ctrl_prep_planes<<<dim3(rows, n), 512, 0, st>>>(p, H);
+}
+
 void loop_ctrl_apply(const float* cur, const float* msg, const float* gain, int ld_gain, const float* forget,
                      int ld_forget, int rows, int H, float* out, cudaStream_t st, bool fast) {
   if (rows <= 0 || H <= 0) return;
@@ -5010,13 +6586,30 @@ void loop_ctrl_norm_rows(const float* v, const float* norm_w, float norm_offset,
   k_loop_ctrl_norm_rows<<<rows, 512, 0, st>>>(v, norm_w, norm_offset, norm_eps, H, y, ldy, abuf);
 }
 
-void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, cudaStream_t st) {
+int loop_gate_outs(const Launch& L, int rows, int n, int rank, bool down_f32) {
+  const KernelOptions& o = opts(L);
+  int want = o.loop_gate_outs;
+  if (want <= 0) {
+    const int two = o.loop_gate_two, four = o.loop_gate_four;
+    if (two > 0 || four > 0) want = four > 0 && rows * n >= four ? 4 : two > 0 && rows * n >= two ? 2 : 1;
+    else want = rows >= 4 && n > 1 ? 2 : 1;
+    // The rule takes two at most where a controller's down matrix is in float32: four outputs' weights of four rows,
+    // at twice bf16's words, are more than a thread's registers hold (cuda_bench loopctl 16 200 300 f32, three
+    // controllers on 16 rows, us a visit with two outputs a block and with four: RTX PRO 6000 Blackwell Server
+    // Edition, driver 620.70.06: 17.4, 20.0; RTX 5090, driver 595.112.07: 16.2, 19.9).
+    if (down_f32) want = std::min(want, 2);
+  }
+  return want >= 4 && rank >= 4 ? 4 : want >= 2 && rank >= 2 ? 2 : 1;
+}
+
+void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* scratch, const Launch& L) {
   if (n < 1 || n > kLoopGates) throw std::invalid_argument("loop_control: 1 to kLoopGates controllers");
   if (rows <= 0 || H <= 0 || rank <= 0) return;
   LoopGates G{};
-  bool apply_vec8 = (rank & 7) == 0 && rank <= 128;
+  bool apply_vec8 = (rank & 7) == 0 && rank <= kLoopApplyMaxRank, down_f32 = false;
   for (int c = 0; c < n; ++c) {
     G.g[c] = g[c];
+    down_f32 = down_f32 || !g[c].down.b16;
     const uintptr_t pg = g[c].gain.b16 ? reinterpret_cast<uintptr_t>(g[c].gain.b16)
                                        : reinterpret_cast<uintptr_t>(g[c].gain.f32);
     const uintptr_t pf = g[c].forget.b16 ? reinterpret_cast<uintptr_t>(g[c].forget.b16)
@@ -5024,28 +6617,54 @@ void loop_control(const LoopGate* g, int n, int rows, int H, int rank, float* sc
     if ((pg & 15u) != 0 || (pf & 15u) != 0) apply_vec8 = false;
   }
   const int nr = loop_rows(rows);
-  const int no = (rows >= 4 && n > 1 && rank >= 4) ? 2 : 1;
+  // Every gate block reads its rows of cur and msg, so a launch's time goes with its blocks, and a block's with the
+  // weights it asks for: the outputs a block takes are the option's count, else the rule's (loop_gate_outs).
+  const int no = loop_gate_outs(L, rows, n, rank, down_f32);
   const dim3 gate_grid(ceil_div(rank, no), ceil_div(rows, nr), n);
   const dim3 apply_grid(ceil_div(H, apply_vec8 ? (kLoopApplyBlock / 8) : (kLoopApplyBlock / 32)),
                         ceil_div(rows, nr), n);
+  // Programmatic dependents (KernelOptions::pdl): the gate asks for its weights while the kernel before it runs, the
+  // apply while the gate does.
 #define FLYX_LOOP_LAUNCH(NR)                                                                                     \
   case NR:                                                                                                       \
-    if (no == 2) k_loop_gate<NR, 2><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);          \
-    else k_loop_gate<NR, 1><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);                  \
-    if (apply_vec8) k_loop_apply_vec8<NR><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);    \
-    else k_loop_apply<NR><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);                    \
+    if (no == 4) launch_dependent(k_loop_gate<NR, 4>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch); \
+    else if (no == 2)                                                                                            \
+      launch_dependent(k_loop_gate<NR, 2>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch);    \
+    else launch_dependent(k_loop_gate<NR, 1>, gate_grid, dim3(kLoopGateThreads), L, G, H, rank, rows, scratch); \
+    if (apply_vec8)                                                                                              \
+      launch_dependent(k_loop_apply_vec8<NR>, apply_grid, dim3(kLoopApplyBlock), L, G, H, rank, rows, scratch); \
+    else launch_dependent(k_loop_apply<NR>, apply_grid, dim3(kLoopApplyBlock), L, G, H, rank, rows, scratch);   \
     break;
   switch (nr) {
     FLYX_LOOP_LAUNCH(1)
     FLYX_LOOP_LAUNCH(2)
-    default:
-      if (no == 2) k_loop_gate<4, 2><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);
-      else k_loop_gate<4, 1><<<gate_grid, kLoopGateThreads, 0, st>>>(G, H, rank, rows, scratch);
-      if (apply_vec8) k_loop_apply_vec8<4><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);
-      else k_loop_apply<4><<<apply_grid, kLoopApplyBlock, 0, st>>>(G, H, rank, rows, scratch);
-      break;
+    FLYX_LOOP_LAUNCH(4)
+    default: throw std::logic_error("loop_control: rows a block");
   }
 #undef FLYX_LOOP_LAUNCH
+}
+
+void router_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, const Launch& L) {
+  if (rows <= 0 || N <= 0) return;
+  const int nr = loop_rows(rows);
+  const dim3 grid(ceil_div(N, kLoopLinearBlock / 32), ceil_div(rows, nr));
+  // A programmatic dependent (KernelOptions::pdl): its warps ask for their weights while the kernel before it runs.
+  auto launch = [&](const auto* w) {
+    using Weight = std::remove_cv_t<std::remove_pointer_t<decltype(w)>>;
+    switch (nr) {
+      case 1:
+        launch_dependent(k_router_f32<1, Weight>, grid, dim3(kLoopLinearBlock), L, x, ldx, w, N, K, y, ldy, rows);
+        break;
+      case 2:
+        launch_dependent(k_router_f32<2, Weight>, grid, dim3(kLoopLinearBlock), L, x, ldx, w, N, K, y, ldy, rows);
+        break;
+      default:
+        launch_dependent(k_router_f32<4, Weight>, grid, dim3(kLoopLinearBlock), L, x, ldx, w, N, K, y, ldy, rows);
+        break;
+    }
+  };
+  if (W.b16) launch(W.b16);
+  else launch(W.f32);
 }
 
 void linear_f32(const float* x, int ldx, RoundWeight W, int N, int K, float* y, int ldy, int rows, bool accumulate,
@@ -5156,15 +6775,65 @@ void shortconv_pass(const float* x, int ldx, const float* w, const float* dyn, f
       conv, n_heads, P, rows, tile_rows, out, ldo, int(accumulate), res_src);
 }
 
+namespace {
+// Whether entry r of a round's table (entry r the sequence of row r) is a whole sequence's: the sequence's rows lie
+// in the round's, row r among them, and every one of them names the same sequence, with the same fields as `same`
+// compares them.
+template <class Same>
+bool whole_seq_rows(const RelSeq* seqs, int rows, int r, Same same) {
+  const RelSeq& e = seqs[r];
+  bool whole = e.first >= 0 && e.first <= r && r < e.first + e.rows && e.first + e.rows <= rows;
+  for (int i = 0; whole && i < e.rows; ++i) {
+    const RelSeq& o = seqs[e.first + i];
+    whole = o.first == e.first && o.rows == e.rows && same(o, e);
+  }
+  return whole;
+}
+// What a ShortConv launch reads of a row's sequence.
+bool same_conv_seq(const RelSeq& o, const RelSeq& e) {
+  return o.P == e.P && o.win == e.win && o.replay == e.replay && o.next_sel == e.next_sel && o.skip == e.skip;
+}
+}  // namespace
+
+void shortconv_pass_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* x, int ldx, const float* w,
+                         const float* dyn, size_t win_stride, int in_sel, size_t replay_stride, int replay_sel,
+                         int ch_off, int ch_total, int C, int conv, int n_heads, float* out, int ldo, cudaStream_t st,
+                         bool accumulate, const float* res_src) {
+  if (conv < 2 || conv > kMaxShortConv) throw std::invalid_argument("shortconv_pass_seqs: conv out of range");
+  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_WIDE_ROWS)
+    throw std::invalid_argument("shortconv_pass_seqs: a round's rows, with their table");
+  if (C <= 0) return;
+  for (int r = 0; r < rows; ++r) {  // every row of a sequence names it, and it has a window
+    const RelSeq& e = seqs[r];
+    if (e.rows <= 0) continue;
+    if (!e.P || !e.win || !whole_seq_rows(seqs, rows, r, same_conv_seq))
+      throw std::invalid_argument("shortconv_pass_seqs: the table's entries are not whole sequences' rows");
+  }
+  const int tile_rows = std::max(16, conv - 1);  // shortconv_pass's: a round's rows are one tile
+  k_shortconv_pass_seqs<<<dim3(ceil_div(C, 256), rows), 256, 0, st>>>(
+      dev, x, ldx, w, dyn, win_stride, in_sel, replay_stride, replay_sel, ch_off, ch_total, C, conv, n_heads, tile_rows,
+      out, ldo, int(accumulate), res_src);
+}
+
 void prepare_sublayer_clusters(int cluster) { (void)sublayer_variants(cluster); }
 
-void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
-                            const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
-                            const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
-                            const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H,
-                            const Launch& L) {
-  if (rows < 1 || rows > FLYX_MAX_ROWS || H <= 0 || H > 5120)
-    throw std::invalid_argument("shortconv_res_mix_norm: expects 1..16 rows and H <= 5120");
+int sublayer_cluster(SublayerNorm norm_mode, int n_queries, int H, int requested, bool seqs) {
+  const SublayerVariant* v = sublayer_variant_of(norm_mode, n_queries, H, requested);
+  return !v ? 1 : seqs ? v->seqs_cluster : v->cluster;
+}
+
+namespace {
+
+// shortconv_res_mix_norm's launch (seqs == nullptr: one sequence's rows, its parameters P) and
+// shortconv_res_mix_norm_seqs' (seqs: the device's table of the launch's rows; sc without a sequence's state).
+void launch_sublayer(const RelSeq* seqs, const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank,
+                     int n_blocks, const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
+                     const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
+                     const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H, const Launch& L) {
+  if (rows < 1 || rows > (L.round_rows ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS) || H <= 0 || H > 5120)
+    throw std::invalid_argument("shortconv_res_mix_norm: expects a round's rows and H <= 5120");
+  if (rows > FLYX_MAX_ROWS && norm_mode == SublayerNorm::AttnQ8Split)
+    throw std::invalid_argument("shortconv_res_mix_norm: the norm in three bf16 parts takes 1..16 rows");
   if (sc.conv < 2 || sc.conv > kMaxShortConv) throw std::invalid_argument("shortconv_res_mix_norm: conv out of range");
   if (sc.next_sel >= 0 && sc.next_sel == sc.in_sel)
     throw std::invalid_argument("shortconv_res_mix_norm: next_sel must not alias in_sel");
@@ -5190,32 +6859,70 @@ void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, floa
     o.lo = parts.lo;
   }
   // A row over a cluster of 8 SMs (float4 rows only: the one-block row's sums); option sc_cluster=1 keeps the
-  // one-block row (4: 4 blocks).  RTX 5090, Inkling-2-Mini UD-IQ4_XS plain decoding 219.1 -> 222.2 tok/s.
+  // one-block row (4: 4 blocks).  RTX PRO 6000 Blackwell Server Edition, cuda_bench sublayer 1 with
+  // FLYX_BENCH_SC_CLUSTER 8 / 4 / 1, a row without a norm: 5.6 / 5.8 / 8.0 us a visit.
   const bool vec4 = (H & 3) == 0 && ((reinterpret_cast<uintptr_t>(bank) | reinterpret_cast<uintptr_t>(x_src) |
                                       reinterpret_cast<uintptr_t>(x_dst) | reinterpret_cast<uintptr_t>(queries) |
                                       reinterpret_cast<uintptr_t>(mix_out)) & 15u) == 0;
-  const int unroll = norm_mode == SublayerNorm::None ? 1 : H <= 2560 ? 5 : 10;
-  for (const auto& v : sublayer_variants(opts(L).sc_cluster)) {
-    if (v.norm != norm_mode || v.queries != n_queries || v.unroll != unroll) continue;
-    const int cl = vec4 ? v.cluster : 1;
-    cudaLaunchConfig_t cfg{};
-    cfg.gridDim = cl == 1 ? dim3(rows) : dim3(cl, rows);
-    cfg.blockDim = dim3(512 / cl);
-    cfg.dynamicSmemBytes = size_t(H) * sizeof(float);
-    cfg.stream = L.st;
-    cudaLaunchAttribute at{};
-    if (cl > 1) {
-      at.id = cudaLaunchAttributeClusterDimension;
-      at.val.clusterDim = {unsigned(cl), 1, 1};
-      cfg.attrs = &at;
-      cfg.numAttrs = 1;
-    }
-    const auto err = cudaLaunchKernelEx(&cfg, cl == 1 ? v.single : v.clustered, sc, x_src, x_dst, bank, n_blocks,
-                                        queries, mix_out, norm_w, norm_offset, norm_eps, o, ldy, P, rows, H);
-    if (err != cudaSuccess) throw std::runtime_error(std::string("shortconv_res_mix_norm: ") + cudaGetErrorString(err));
-    return;
+  const SublayerVariant* v = sublayer_variant_of(norm_mode, n_queries, H, opts(L).sc_cluster);
+  if (!v) throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
+  const int cl = vec4 ? (seqs ? v->seqs_cluster : v->cluster) : 1;
+  cudaLaunchConfig_t cfg{};
+  cfg.gridDim = cl == 1 ? dim3(rows) : dim3(cl, rows);
+  cfg.blockDim = dim3(512 / cl);
+  cfg.dynamicSmemBytes = cl == 1 ? size_t(H) * sizeof(float) : 0;  // the one-block row's shared row
+  cfg.stream = L.st;
+  cudaLaunchAttribute at{};
+  if (cl > 1) {
+    at.id = cudaLaunchAttributeClusterDimension;
+    at.val.clusterDim = {unsigned(cl), 1, 1};
+    cfg.attrs = &at;
+    cfg.numAttrs = 1;
   }
-  throw std::invalid_argument("shortconv_res_mix_norm: unsupported norm and query count");
+  const auto err =
+      seqs ? cudaLaunchKernelEx(&cfg, cl == 1 ? v->seqs : v->seqs_clustered, seqs, sc, x_src, x_dst, bank, n_blocks,
+                                queries, mix_out, norm_w, norm_offset, norm_eps, o, ldy, rows, H)
+           : cudaLaunchKernelEx(&cfg, cl == 1 ? v->single : v->clustered, sc, x_src, x_dst, bank, n_blocks, queries,
+                                mix_out, norm_w, norm_offset, norm_eps, o, ldy, P, rows, H);
+  if (err != cudaSuccess) throw std::runtime_error(std::string("shortconv_res_mix_norm: ") + cudaGetErrorString(err));
+}
+
+}  // namespace
+
+void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
+                            const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
+                            const float* norm_w, float norm_offset, float norm_eps, float* norm_y, int ldy,
+                            const MoeScratch* msc, bool moe_mins, const DevParams* P, int rows, int H,
+                            const Launch& L) {
+  launch_sublayer(nullptr, sc, x_src, x_dst, bank, n_blocks, queries, n_queries, mix_out, norm_mode, norm_w,
+                  norm_offset, norm_eps, norm_y, ldy, msc, moe_mins, P, rows, H, L);
+}
+
+void shortconv_res_mix_norm_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const SublayerPostConv& sc,
+                                 const float* x_src, float* x_dst, float* bank, int n_blocks, const float* queries,
+                                 int n_queries, float* mix_out, SublayerNorm norm_mode, const float* norm_w,
+                                 float norm_offset, float norm_eps, float* norm_y, int ldy, const MoeScratch* msc,
+                                 bool moe_mins, int H, const Launch& L) {
+  if (!seqs || !dev || rows < 1 || rows > FLYX_MAX_WIDE_ROWS)
+    throw std::invalid_argument("shortconv_res_mix_norm_seqs: a round's rows, with their table");
+  // Every row of a sequence names it; it has its parameters and a window, and reads another window than it writes.
+  for (int r = 0; r < rows; ++r) {
+    const RelSeq& e = seqs[r];
+    if (e.rows <= 0) continue;
+    if (!whole_seq_rows(seqs, rows, r, same_conv_seq))
+      throw std::invalid_argument("shortconv_res_mix_norm_seqs: the table's entries are not whole sequences' rows");
+    if (!e.P || !e.win)
+      throw std::invalid_argument("shortconv_res_mix_norm_seqs: a sequence without its parameters or its window");
+    if (e.next_sel >= 0 && e.next_sel == sc.in_sel)
+      throw std::invalid_argument("shortconv_res_mix_norm_seqs: next_sel must not alias in_sel");
+  }
+  SublayerPostConv rows_sc = sc;  // each row's block takes its sequence's from the table
+  rows_sc.win = nullptr;
+  rows_sc.replay = nullptr;
+  rows_sc.next_sel = -1;
+  rows_sc.skip = kSkipNever;
+  launch_sublayer(dev, rows_sc, x_src, x_dst, bank, n_blocks, queries, n_queries, mix_out, norm_mode, norm_w,
+                  norm_offset, norm_eps, norm_y, ldy, msc, moe_mins, nullptr, rows, H, L);
 }
 
 namespace {
@@ -5226,7 +6933,8 @@ namespace {
 // (as each warp there), then the quarters as block_sum's second level adds them, (s0 + s2) + (s1 + s3); maxima are
 // exact in any order.  When WriteStrata is true (hd == 128, non-compact low-bit K/V copy), the 128-point FWHT runs
 // purely in registers (5 in-warp xor stages + 2 cross-quarter register butterflies, bit-identical to write_strata_codes)
-// and packs codes through per-warp scratch with __syncwarp() only.
+// and packs codes through per-warp scratch with __syncwarp() only.  Every sum, difference, product and quotient of
+// the low-bit copy rounds on its own, as write_strata_codes' do: no fused multiply-add can tell the two apart.
 __device__ __forceinline__ float prep_quarter_sum(const float (&x)[4]) {
   float s[4];
 #pragma unroll
@@ -5246,36 +6954,41 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
     for (int len = 1; len < 32; len <<= 1) {
       const float ok = __shfl_xor_sync(0xffffffffu, fk[j], len);
       const float ov = __shfl_xor_sync(0xffffffffu, fv[j], len);
-      fk[j] = (lane & len) ? (ok - fk[j]) : (fk[j] + ok);
-      fv[j] = (lane & len) ? (ov - fv[j]) : (fv[j] + ov);
+      fk[j] = (lane & len) ? __fsub_rn(ok, fk[j]) : __fadd_rn(fk[j], ok);
+      fv[j] = (lane & len) ? __fsub_rn(ov, fv[j]) : __fadd_rn(fv[j], ov);
     }
   }
   // Cross-quarter stages len = 32 and len = 64 in registers (exact match to write_strata_codes for hd = 128).
-  const float k01p = fk[0] + fk[1], k01m = fk[0] - fk[1];
-  const float k23p = fk[2] + fk[3], k23m = fk[2] - fk[3];
-  const float v01p = fv[0] + fv[1], v01m = fv[0] - fv[1];
-  const float v23p = fv[2] + fv[3], v23m = fv[2] - fv[3];
-  fk[0] = k01p + k23p, fk[2] = k01p - k23p, fk[1] = k01m + k23m, fk[3] = k01m - k23m;
-  fv[0] = v01p + v23p, fv[2] = v01p - v23p, fv[1] = v01m + v23m, fv[3] = v01m - v23m;
+  const float k01p = __fadd_rn(fk[0], fk[1]), k01m = __fsub_rn(fk[0], fk[1]);
+  const float k23p = __fadd_rn(fk[2], fk[3]), k23m = __fsub_rn(fk[2], fk[3]);
+  const float v01p = __fadd_rn(fv[0], fv[1]), v01m = __fsub_rn(fv[0], fv[1]);
+  const float v23p = __fadd_rn(fv[2], fv[3]), v23m = __fsub_rn(fv[2], fv[3]);
+  fk[0] = __fadd_rn(k01p, k23p), fk[2] = __fsub_rn(k01p, k23p);
+  fk[1] = __fadd_rn(k01m, k23m), fk[3] = __fsub_rn(k01m, k23m);
+  fv[0] = __fadd_rn(v01p, v23p), fv[2] = __fsub_rn(v01p, v23p);
+  fv[1] = __fadd_rn(v01m, v23m), fv[3] = __fsub_rn(v01m, v23m);
 
-  const float inv_s = rsqrtf(128.f);
+  const float inv_s = __fdiv_rn(1.f, __fsqrt_rn(128.f));  // write_strata_codes' scale, folded or not: the same bits
   float xrk[4], xrv[4];
 #pragma unroll
-  for (int j = 0; j < 4; ++j) xrk[j] = fk[j] * inv_s, xrv[j] = fv[j] * inv_s;
+  for (int j = 0; j < 4; ++j) xrk[j] = __fmul_rn(fk[j], inv_s), xrv[j] = __fmul_rn(fv[j], inv_s);
 
   const int top = (1 << kv.bits) - 1;
   float lok, stepk, lov, stepv;
   if (kv.grid) {
-    const float mk = prep_quarter_sum(xrk) / 128.f;
-    const float mv = prep_quarter_sum(xrv) / 128.f;
+    const float mk = __fdiv_rn(prep_quarter_sum(xrk), 128.f);
+    const float mv = __fdiv_rn(prep_quarter_sum(xrv), 128.f);
     float vk[4], vv[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) vk[j] = (xrk[j] - mk) * (xrk[j] - mk), vv[j] = (xrv[j] - mv) * (xrv[j] - mv);
+    for (int j = 0; j < 4; ++j) {
+      const float ek = __fsub_rn(xrk[j], mk), ev = __fsub_rn(xrv[j], mv);
+      vk[j] = __fmul_rn(ek, ek), vv[j] = __fmul_rn(ev, ev);
+    }
     const float c = kv.bits == 2 ? 0.9957f : kv.bits == 3 ? 0.5860f : 0.3352f;
-    stepk = c * sqrtf(prep_quarter_sum(vk) / 128.f);
-    stepv = c * sqrtf(prep_quarter_sum(vv) / 128.f);
-    lok = mk - float((top + 1) / 2) * stepk;
-    lov = mv - float((top + 1) / 2) * stepv;
+    stepk = __fmul_rn(c, sqrtf(__fdiv_rn(prep_quarter_sum(vk), 128.f)));
+    stepv = __fmul_rn(c, sqrtf(__fdiv_rn(prep_quarter_sum(vv), 128.f)));
+    lok = __fsub_rn(mk, __fmul_rn(float((top + 1) / 2), stepk));
+    lov = __fsub_rn(mv, __fmul_rn(float((top + 1) / 2), stepv));
   } else {
     float kmax = -INFINITY, knmax = -INFINITY, vmax = -INFINITY, vnmax = -INFINITY;
 #pragma unroll
@@ -5291,9 +7004,9 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
       vnmax = fmaxf(vnmax, __shfl_xor_sync(0xffffffffu, vnmax, o));
     }
     lok = -knmax;
-    stepk = (kmax - lok) / float(top + 1);
+    stepk = __fdiv_rn(__fsub_rn(kmax, lok), float(top + 1));
     lov = -vnmax;
-    stepv = (vmax - lov) / float(top + 1);
+    stepv = __fdiv_rn(__fsub_rn(vmax, lov), float(top + 1));
   }
   const __half2 gridk = __floats2half2_rn(lok, stepk);
   const __half2 gridv = __floats2half2_rn(lov, stepv);
@@ -5304,8 +7017,10 @@ __device__ __forceinline__ void write_strata_codes_warp128(KvRef kv, int nkv, in
 
 #pragma unroll
   for (int j = 0; j < 4; ++j) {
-    codes_k[lane + 32 * j] = uint8_t(stepk > 0.f ? min(top, max(0, int(floorf((xrk[j] - lok) / stepk)))) : 0);
-    codes_v[lane + 32 * j] = uint8_t(stepv > 0.f ? min(top, max(0, int(floorf((xrv[j] - lov) / stepv)))) : 0);
+    codes_k[lane + 32 * j] =
+        uint8_t(stepk > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrk[j], lok), stepk))))) : 0);
+    codes_v[lane + 32 * j] =
+        uint8_t(stepv > 0.f ? min(top, max(0, int(floorf(__fdiv_rn(__fsub_rn(xrv[j], lov), stepv))))) : 0);
   }
   __syncwarp();
 
@@ -5641,6 +7356,19 @@ void shortconv_fold(const ShortConvLayer* layers, int n, size_t win_stride, size
                                                                      int(skip_if_noop));
 }
 
+void shortconv_fold_seqs(const FoldSeq* seqs, int n_seqs, int n, size_t win_stride, size_t replay_stride, int in_sel,
+                         int out_sel, int replay_sel, int channels, int conv, bool skip_if_noop, cudaStream_t st) {
+  if (n_seqs <= 0 || n <= 0 || channels <= 0) return;
+  if (conv < 2 || conv > kMaxShortConv) throw std::runtime_error("shortconv_fold_seqs: conv out of range");
+  for (int at = 0; at < n_seqs; at += kFoldSeqs) {
+    const int m = std::min(kFoldSeqs, n_seqs - at);
+    FoldSeqs t{};
+    std::copy(seqs + at, seqs + at + m, t.e);
+    k_shortconv_fold_seqs<<<dim3(ceil_div(channels, 256), n, m), 256, 0, st>>>(
+        t, win_stride, replay_stride, in_sel, out_sel, replay_sel, channels, conv, int(skip_if_noop));
+  }
+}
+
 void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const float* v_in, int ldv,
                    const float* r_in, int ldr, const float* q_clip_w, const float* r_clip_w, float qk_clip,
                    float rel_clip, float v_eps, int log_floor, float log_alpha, int nh, int nkv, int hd, int d_rel,
@@ -5774,6 +7502,160 @@ void rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bi
       return;
     default: throw std::runtime_error("rel_attention: unsupported head dim " + std::to_string(hd));
   }
+}
+
+namespace {
+// What the host's copy of a launch's table says of its sequences (entry r the sequence of row r; RelSeq::rows 0:
+// none): whether there is one, their caches' kind, and whether they differ in what picks a kernel (FP8 or binary16;
+// the low-bit copies' layout).  Throws where the entries are not whole sequences' rows.
+// rel_attn_prep_seqs and rel_attention_seqs read the host's table for this and for RelSeqsRound, and decide by
+// their fields alone which kernels they launch for it and with which launch parameters; rel_seqs_kernels gives the
+// two as one number (number(): every such field a bit of it), by which a caller keeps the launches for other tables.
+struct RelSeqsKind {
+  bool any = false, fp8 = false, copy = false, compact = false, mixed_fp8 = false, mixed_copy = false;
+  static constexpr int kBits = 4;  // number()'s
+  int number() const { return int(any) | int(fp8) << 1 | int(copy) << 2 | int(compact) << 3; }
+};
+RelSeqsKind rel_seqs_kind(const RelSeq* seqs, int rows, int hd, const char* what) {
+  if (!seqs || rows < 1) throw std::invalid_argument(std::string(what) + ": no rows");
+  RelSeqsKind k;
+  for (int r = 0; r < rows; ++r) {
+    const RelSeq& e = seqs[r];
+    if (e.rows <= 0) continue;
+    const auto same_cache = [](const RelSeq& o, const RelSeq& s) {
+      return o.P == s.P && o.kv.k == s.kv.k && o.kv.v == s.kv.v;
+    };
+    if (!e.P || !whole_seq_rows(seqs, rows, r, same_cache))
+      throw std::invalid_argument(std::string(what) + ": the table's entries are not whole sequences' rows");
+    const bool fp8 = e.kv.fp8(), copy = e.kv.kq != nullptr;
+    const bool compact = copy && hd == 256 && e.kv.bits == 3 && e.kv.words == 24;
+    if (k.any && fp8 != k.fp8) k.mixed_fp8 = true;
+    if (copy && k.copy && compact != k.compact) k.mixed_copy = true;
+    k.any = true;
+    k.fp8 = fp8;
+    if (copy) k.copy = true, k.compact = compact;
+  }
+  return k;
+}
+// What of a table's caches picks rel_attention_seqs' round kernels for `slots` splits a row: whether the lean key
+// loop takes every one (rel_round_steps), whether every one holds a slot a position (rel_round_far_least), and
+// whether some do and others are rings (`mixed`).
+struct RelSeqsRound {
+  bool steps = true, slot_a_position = true, mixed = false;
+  static constexpr int kBits = 3;  // number()'s
+  int number() const { return int(steps) | int(slot_a_position) << 1 | int(mixed) << 2; }
+};
+// rel_seqs_kernels' value: a caller keeps it in a signed char, -1 beside it.
+static_assert(RelSeqsKind::kBits + RelSeqsRound::kBits <= 7);
+RelSeqsRound rel_seqs_round(const RelSeq* seqs, int rows, int slots) {
+  RelSeqsRound k;
+  bool any_slot_a_position = false;
+  for (int r = 0; r < rows; ++r) {
+    if (seqs[r].rows <= 0) continue;
+    k.steps = k.steps && rel_round_steps(seqs[r].kv, slots);
+    k.slot_a_position = k.slot_a_position && seqs[r].kv.ring <= 0;
+    any_slot_a_position = any_slot_a_position || seqs[r].kv.ring <= 0;
+  }
+  k.mixed = any_slot_a_position && !k.slot_a_position;
+  return k;
+}
+}  // namespace
+
+int rel_seqs_kernels(const RelSeq* seqs, int rows, int hd, int splits) {
+  const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_seqs_kernels");
+  if (kind.mixed_fp8 || kind.mixed_copy) return -1;
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, rel_round_slots(splits));
+  return kind.number() | round.number() << RelSeqsKind::kBits;
+}
+
+bool rel_attn_prep_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q_in, int ldq, const float* k_in,
+                        int ldk, const float* v_in, int ldv, const float* r_in, int ldr, const float* q_clip_w,
+                        const float* r_clip_w, float qk_clip, float rel_clip, float v_eps, int log_floor,
+                        float log_alpha, int nh, int nkv, int hd, int d_rel, bool is_swa, float* q_out, float* r_out,
+                        cudaStream_t st, const KvShortConv* kv_sc) {
+  const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_attn_prep_seqs");
+  if (kind.mixed_fp8 || kind.mixed_copy) return false;
+  if (!kind.any) return true;
+  const int threads = std::max(32, ((std::max(hd, d_rel) + 31) / 32) * 32);
+  const size_t smem = kind.copy ? size_t(2) * size_t(hd) * sizeof(float) : 0;
+  const bool has_sc = kv_sc && kv_sc->k_w && kv_sc->v_w;
+  KvShortConv sc{};
+  if (has_sc) {
+    sc = *kv_sc;
+    if (sc.conv < 2 || sc.conv > kMaxShortConv)
+      throw std::invalid_argument("rel_attn_prep_seqs: kv_sc conv out of range");
+    for (int r = 0; r < rows; ++r) {
+      const RelSeq& e = seqs[r];
+      if (e.rows <= 0) continue;
+      if (!e.win) throw std::invalid_argument("rel_attn_prep_seqs: a sequence without a K/V ShortConv window");
+      if (e.next_sel >= 0 && e.next_sel == sc.in_sel && e.rows > 1)
+        throw std::invalid_argument("rel_attn_prep_seqs: next_sel aliases in_sel for a sequence of several rows");
+    }
+  }
+  const dim3 grid(nh + nkv, rows);
+  if (has_sc) {
+    if (kind.compact)
+      k_rel_attn_prep_seqs<true, true><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+    else
+      k_rel_attn_prep_seqs<false, true><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+  } else {
+    if (kind.compact)
+      k_rel_attn_prep_seqs<true, false><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+    else
+      k_rel_attn_prep_seqs<false, false><<<grid, threads, smem, st>>>(
+          dev, q_in, ldq, k_in, ldk, v_in, ldv, r_in, ldr, q_clip_w, r_clip_w, qk_clip, rel_clip, v_eps, log_floor,
+          log_alpha, nh, nkv, hd, d_rel, int(is_swa), q_out, r_out, sc);
+  }
+  return true;
+}
+
+bool rel_attention_seqs(const RelSeq* seqs, const RelSeq* dev, int rows, const float* q, const float* r,
+                        const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
+                        int nkv, int hd, int d_rel, int rel_extent, int window, float* out, int ld_out, float* partial,
+                        int splits, const Launch& L, bool q8) {
+  if (q8 && out) throw std::invalid_argument("rel_attention_seqs: Q8 output needs null out");
+  const RelSeqsKind kind = rel_seqs_kind(seqs, rows, hd, "rel_attention_seqs");
+  if (kind.mixed_fp8 || (hd != 32 && hd != 64 && hd != 128 && hd != 256)) return false;
+  if (!kind.any) return true;
+  const float scale = 1.f / std::sqrt(float(hd));
+  const int slots = rel_round_slots(splits);
+  const RelSeqsRound round = rel_seqs_round(seqs, rows, slots);
+  // The far kernel is a launch's for every sequence or for none: where a sequence over a cache of a slot a position
+  // would take far tiles in a launch of its own and another's cache is a ring, the sequences are not taken together
+  // (each row keeps its own launch's bits).
+  if (round.mixed && rel_round_shape(L, hd, nh, nkv, d_rel) &&
+      rel_round_far_least(L, true, rel_extent, window, splits, slots) > 0)
+    return false;
+  const bool steps = round.steps, slot_a_position = round.slot_a_position;
+  switch (hd) {
+    case 32:
+      dispatch_rel_attention_seqs<32>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                      slot_a_position);
+      break;
+    case 64:
+      dispatch_rel_attention_seqs<64>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                      rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                      slot_a_position);
+      break;
+    case 128:
+      dispatch_rel_attention_seqs<128>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                       slot_a_position);
+      break;
+    default:
+      dispatch_rel_attention_seqs<256>(dev, kind.fp8, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, d_rel,
+                                       rel_extent, window, rows, scale, out, ld_out, partial, splits, L, q8, steps,
+                                       slot_a_position);
+      break;
+  }
+  return true;
 }
 
 }  // namespace flyx::cuda

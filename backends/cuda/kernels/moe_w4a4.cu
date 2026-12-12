@@ -6,14 +6,22 @@
 // The tiles follow gemm_w4a4.cu's (swizzled 64-byte rows through cp.async, ldmatrix operands, scale registers per
 // 64-value step), over a task's routed rows of one expert (moe.cu's group_tasks).  The inputs' two FP4 terms, and a
 // weight fragment taking both into one float32 chain, are Basalt's (src/prefill/moe_fp4.cu, MIT, Copyright (c) 2026
-// Jesús Gulfo): a row rounded to NVFP4, then what that leaves rounded again under the same row scale.
+// Jesús Gulfo): a row rounded to NVFP4, then what that leaves rounded again under the same row scale.  With option
+// moe_w4a4_tma the tiles come from a ring that producer warps fill, after gemm_w4a4.cu's TMA configuration (a
+// three-stage mbarrier ring, TMA boxes of swizzled 64-byte rows); a producer lane arrives on a stage's barrier once
+// its own cp.async copies of the stage have landed, as gemm_q8_tma.cu's first producer did (docs/prior-art.md).
+#include <cuda.h>
+
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#include <type_traits>
 
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/expert_groups.h"
+#include "backends/cuda/kernels/gemm_internal.h"
 #include "backends/cuda/kernels/kernels.cuh"
 #include "backends/cuda/kernels/moe_act.cuh"
 
@@ -469,6 +477,311 @@ __global__ void __launch_bounds__(kThreads, 1)
   }
 }
 
+// ---- The same tiles from a ring producer warps fill (option moe_w4a4_tma) ---------------------------------------
+// A block is eight consumer warps and four producer warps.  The producers stream a stage's weight codes with TMA (the
+// expert's rows are contiguous: one box of 256 rows, or PAIRED the 128 gate rows and their 128 up rows), the weights'
+// scales with TMA too where a weight row's scales are a multiple of 16 bytes (K a multiple of 256: a box of 16 bytes
+// a row holds two stages' scales), else with cp.async, and the routed rows' codes and scales with cp.async, a group a
+// stage, into a three-stage ring guarded by mbarriers: a producer lane arrives for a stage once its group has landed,
+// by when the next stage's copies are on their way.  A consumer warp takes 32 weight rows and the task's 16-row
+// slices: it reads fragments with ldmatrix and runs the MMAs, a step's first term through its accumulators and then
+// its second.  Its stage loop is compiled once for each number of slices a task can have and chosen by a branch
+// outside it: around a slice's four MMAs `if (m < slices)` becomes a predicate on each, and an MMA that its predicate
+// nullifies still takes its turn of the tensor pipe.  Every output takes k_moe_w4a4_tiles' products in its order into
+// one float32 sum, and the epilogue is its expressions: the same bits.
+// Measured on an RTX PRO 6000 Blackwell (cuda_bench moepf, Inkling-2-Mini's experts, 838 to 8192 rows) against the
+// tiles above as they were before their producer warpgroup and 128-row tasks (not against these): the gate|up call
+// took 21 to 28% less time, and the down call, whose K is no multiple of 256 and whose time holds its quantizer and
+// the weighted sum, 5 to 12%.  A block's time there (clock64 inside the kernel, 4096 rows, gate|up): half in the
+// consumers' MMAs at the tensor pipe's rate, 31% in the epilogue (SiTU and the stores), 10% waiting for a stage's
+// copies.  What a producer costs is the number of its copies, not their bytes (each lane's cp.async is a request):
+// with two producer warps the consumers wait for them, and stages of 64 values, which double the requests, are
+// slower.  Also measured and slower: a routed row's codes as one bulk copy a row, sixteen consumer warps (tasks of
+// 128 rows, or 512 weight rows a block), two blocks an SM on stages of 64 values.
+namespace ring {
+
+// A task's rows: the ring is built for tasks of 64 rows of an expert in W's own planes (launch_terms gives it those
+// alone; tasks of 128 rows and paged expert groups take the tiles above).
+constexpr int kRows = kMoeA4Rows;
+constexpr int kRingStages = 3;
+constexpr int kRingConsumers = 8;  // warps of 32 weight rows by the task's rows
+constexpr int kRingProducers = 4;  // warps issuing the stages' copies
+constexpr int kRingThreads = 32 * (kRingConsumers + kRingProducers);
+constexpr int kScaleStages = 16 / (kKB / 8);  // the stages a 16-byte box of a weight row's scales holds
+static_assert(kRingStages <= kScaleStages + 1, "a box of scales is read out before the box two after it is issued");
+
+struct Params {
+  tma4::TmaDesc b_codes;   // the experts' codes [n_experts * N][K / 2]: boxes of 64 bytes by 256 rows (PAIRED: 128)
+  tma4::TmaDesc b_scales;  // sb_boxes: their scales [n_experts * N][K / 16]: boxes of 16 bytes by as many rows
+  const uint8_t* Aq;
+  const uint8_t* As;
+  const float* Ar;
+  const uint8_t* S;
+  const float* RS;
+  const MoeTask* tasks;
+  const int* n_tasks;
+  const int* pairs;
+  float* out;
+  int a_rows, N_exp, I_or_H, K, pairs_a_row, ld_out, fuse, sb_boxes;
+  float situ_beta, situ_linear_beta;
+};
+
+// From a 512-byte boundary (the 64-byte swizzle's period); a stage of b is a multiple of it, and sb starts at a
+// multiple of 128 bytes (a TMA box's alignment).
+template <int TERMS>
+struct RingSmem {
+  uint8_t b[kRingStages][kBN][kKB];
+  uint8_t a[kRingStages][TERMS][kRows][kKB];
+  uint8_t sa[kRingStages][TERMS][kRows][kKB / 8];
+  // A weight row's scales: a stage's 8 bytes in the stage's slot, or (sb_boxes) a box's 16 in the slots 0 and 1.
+  uint8_t sb[kRingStages][kBN][16];
+  uint64_t full[kRingStages], empty[kRingStages];
+  int pid[kRows];
+  int row[kRows];
+};
+template <int TERMS>
+constexpr size_t kRingSmem = sizeof(RingSmem<TERMS>) + 512;
+static_assert(offsetof(RingSmem<kMoeA4Terms>, sb) % 128 == 0 && sizeof(RingSmem<kMoeA4Terms>::sb[0]) % 128 == 0,
+              "the scales' boxes land on 128-byte boundaries");
+
+// mbar_wait without its suspend-time hint: the ring's waits as they were measured.
+__device__ __forceinline__ void mbar_wait_unhinted(uint64_t* b, uint32_t phase) {
+  asm volatile(
+      "{\n .reg .pred done;\n wait_%=:\n mbarrier.try_wait.parity.shared::cta.b64 done, [%0], %1;\n"
+      " @!done bra wait_%=;\n}\n" ::"r"(saddr_u32(b)),
+      "r"(phase)
+      : "memory");
+}
+__device__ __forceinline__ void mbar_expect_tx(uint64_t* b, uint32_t bytes) {
+  asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(saddr_u32(b)), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void tma_2d(void* dst, const tma4::TmaDesc* map, int x, int y, uint64_t* bar) {
+  asm volatile(
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes [%0], [%1, {%2, %3}], [%4];" ::"r"(
+          saddr_u32(dst)),
+      "l"(map), "r"(x), "r"(y), "r"(saddr_u32(bar))
+      : "memory");
+}
+
+template <int TERMS, bool PAIRED, bool OUT16>
+__global__ void __launch_bounds__(kRingThreads, 1) k_moe_w4a4_ring(const __grid_constant__ Params p) {
+  constexpr int CW = kRingConsumers, MI = kRows / 16;  // a consumer warp takes the task's 16-row slices
+  constexpr int PL = 32 * kRingProducers;              // the producers' lanes
+  static_assert(TERMS * kRows * 4 % PL == 0 && TERMS * kRows % PL == 0 && kBN % PL == 0,
+                "every producer lane issues the same copies a stage");
+  pdl_trigger();
+  pdl_wait();  // the planes, the experts and the tasks: the kernels before
+  const int task = int(blockIdx.y);
+  if (task >= *p.n_tasks) return;
+  const MoeTask tk = p.tasks[task];
+  const int e = tk.expert, nb = tk.nb;
+  extern __shared__ unsigned char smem_raw[];
+  auto& sm = *reinterpret_cast<RingSmem<TERMS>*>((reinterpret_cast<uintptr_t>(smem_raw) + 511) & ~uintptr_t(511));
+  const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5, g = lane >> 2, t4 = lane & 3;
+  const int N_work = PAIRED ? p.I_or_H : p.N_exp;
+  const int n0 = int(blockIdx.x) * (PAIRED ? kBN / 2 : kBN);  // the block's first output column
+  const int slices = (nb + 15) >> 4;
+  const int RB = p.K / 2, KS = p.K / 16, ktiles = p.K / (2 * kKB);
+  // Consumer warp w: its first output column in the block; whether it has columns.
+  auto warp_col = [&](int w) { return (PAIRED ? 16 : 32) * w; };
+  auto warp_live = [&](int w) { return n0 + warp_col(w) < N_work; };
+  if (tid < kRows) {
+    const int pid = tid < nb ? p.pairs[tk.p0 + tid] : -1;
+    sm.pid[tid] = pid;
+    sm.row[tid] = pid < 0 ? -1 : pid / p.pairs_a_row;
+  }
+  if (tid == 0) {
+    int consumers = 0;
+    for (int w = 0; w < CW; ++w) consumers += int(warp_live(w));
+#pragma unroll
+    for (int s = 0; s < kRingStages; ++s) {
+      mbar_init(&sm.full[s], 1 + PL);  // the TMA's expect_tx arrival and the producer lanes' arrivals
+      mbar_init(&sm.empty[s], uint32_t(consumers));
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+
+  // Weight row of the block's B row br, and whether its output column is real.
+  auto b_row = [&](int br, bool* ok) {
+    const int oc = n0 + (PAIRED ? (br & (kBN / 2 - 1)) : br);
+    const int col = PAIRED && br >= kBN / 2 ? p.I_or_H + oc : oc;
+    *ok = oc < N_work && col < p.N_exp;
+    return size_t(e) * p.N_exp + min(col, p.N_exp - 1);
+  };
+
+  if (warp >= CW) {  // a producer
+    int any_live = 0;
+    for (int w = 0; w < CW; ++w) any_live |= int(warp_live(w));
+    if (!any_live) return;  // no consumer waits
+    const int pl = (warp - CW) * 32 + lane;  // its lane among the producers'
+    const size_t plane_q = size_t(p.a_rows) * RB, plane_s = size_t(p.a_rows) * KS;
+    const int w_row = e * p.N_exp + n0;
+    const bool sb_boxes = p.sb_boxes != 0;
+    for (int kt = 0; kt < ktiles; ++kt) {
+      const int s = kt % kRingStages;
+      if (kt >= kRingStages) mbar_wait_unhinted(&sm.empty[s], ((kt / kRingStages) - 1) & 1);
+      // A box of the weights' scales with every kScaleStages-th stage: its slot's last readers were the stages of
+      // the box two before, the later of which held the ring slot this stage waited for.
+      const bool sb_now = sb_boxes && kt % kScaleStages == 0;
+      if (pl == 0) {
+        mbar_expect_tx(&sm.full[s], kBN * kKB + (sb_now ? kBN * 16 : 0));
+        if constexpr (PAIRED) {
+          tma_2d(sm.b[s], &p.b_codes, kt * kKB, w_row, &sm.full[s]);
+          tma_2d(sm.b[s][kBN / 2], &p.b_codes, kt * kKB, w_row + p.I_or_H, &sm.full[s]);
+        } else {
+          tma_2d(sm.b[s], &p.b_codes, kt * kKB, w_row, &sm.full[s]);
+        }
+        if (sb_now) {
+          const int slot = (kt / kScaleStages) & 1;
+          if constexpr (PAIRED) {
+            tma_2d(sm.sb[slot], &p.b_scales, kt * (kKB / 8), w_row, &sm.full[s]);
+            tma_2d(sm.sb[slot][kBN / 2], &p.b_scales, kt * (kKB / 8), w_row + p.I_or_H, &sm.full[s]);
+          } else {
+            tma_2d(sm.sb[slot], &p.b_scales, kt * (kKB / 8), w_row, &sm.full[s]);
+          }
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < TERMS * kRows * 4 / PL; ++i) {  // A codes: rows x 4 chunks a term
+        const int idx = pl + PL * i, t = idx / (kRows * 4), r = (idx >> 2) & (kRows - 1), c = idx & 3;
+        const int ar = sm.row[r];
+        const uint8_t* src = ar >= 0 ? p.Aq + t * plane_q + size_t(ar) * RB + kt * kKB + 16 * c : p.Aq;
+        cp_async16(&sm.a[s][t][r][swz(r, c)], src, ar >= 0);
+      }
+#pragma unroll
+      for (int i = 0; i < TERMS * kRows / PL; ++i) {  // A scales: 8 bytes a row and term
+        const int idx = pl + PL * i, t = idx / kRows, r = idx & (kRows - 1), ar = sm.row[r];
+        cp_async8(&sm.sa[s][t][r][0], ar >= 0 ? p.As + t * plane_s + size_t(ar) * KS + kt * (kKB / 8) : p.As,
+                  ar >= 0);
+      }
+#pragma unroll
+      for (int i = 0; i < kBN / PL; ++i) {  // B scales: 8 bytes a weight row, where no box brings them
+        if (sb_boxes) break;
+        const int br = pl + PL * i;
+        bool ok;
+        const size_t wr = b_row(br, &ok);
+        cp_async8(&sm.sb[s][br][0], ok ? p.S + wr * KS + kt * (kKB / 8) : p.S, ok);
+      }
+      // The stage's copies are one group.  A lane arrives for the stage before once that stage's group has landed
+      // (the consumers' wait then orders their reads after the writes), with this stage's copies on their way.
+      cp_async_commit();
+      if (kt > 0) {
+        cp_async_wait<1>();
+        mbar_arrive(&sm.full[(kt - 1) % kRingStages]);
+      }
+    }
+    cp_async_wait<0>();
+    mbar_arrive(&sm.full[(ktiles - 1) % kRingStages]);
+    return;
+  }
+
+  if (!warp_live(warp)) return;
+  const int w0 = warp_col(warp);
+  float acc[MI][4][4];
+#pragma unroll
+  for (int m = 0; m < MI; ++m)
+#pragma unroll
+    for (int i = 0; i < 4; ++i) acc[m][i][0] = acc[m][i][1] = acc[m][i][2] = acc[m][i][3] = 0.f;
+  // The warp's two pairs of 8-row B tiles (an ldmatrix x4 each): paired, its 16 gate rows and their 16 up rows.
+  const int bt[2] = {w0, PAIRED ? kBN / 2 + w0 : w0 + 16};
+  const bool sb_boxes = p.sb_boxes != 0;
+  // The stages of a task of NS slices.
+  auto stages = [&](auto ns) {
+    constexpr int NS = decltype(ns)::value;
+    for (int kt = 0; kt < ktiles; ++kt) {
+      const int st = kt % kRingStages;
+      // the weight rows' scales of the stage: its slot's 8 bytes, or its part of a 16-byte box
+      const int sb_slot = sb_boxes ? (kt / kScaleStages) & 1 : st;
+      const int sb_at = sb_boxes ? (kt % kScaleStages) * (kKB / 8) : 0;
+      mbar_wait_unhinted(&sm.full[st], (kt / kRingStages) & 1);
+#pragma unroll
+      for (int ks = 0; ks < kKB / 32; ++ks) {  // the stage's 64-value steps, in order
+        uint32_t bf[4][2], sfb[4];
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+          const int r = bt[q] + (lane & 7) + 8 * (lane >> 4), c = 2 * ks + ((lane >> 3) & 1);
+          uint32_t b4[4];
+          ldmatrix_x4(b4, &sm.b[st][r][swz(r, c)]);
+          bf[2 * q][0] = b4[0], bf[2 * q][1] = b4[1], bf[2 * q + 1][0] = b4[2], bf[2 * q + 1][1] = b4[3];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          sfb[i] = *reinterpret_cast<const uint32_t*>(&sm.sb[sb_slot][bt[i >> 1] + 8 * (i & 1) + g][sb_at + 4 * ks]);
+#pragma unroll
+        for (int t = 0; t < TERMS; ++t) {  // a term through every accumulator, then the next
+          uint32_t af[NS][4], sfa[NS];
+#pragma unroll
+          for (int m = 0; m < NS; ++m) {
+            const int r = m * 16 + (lane & 15), c = 2 * ks + (lane >> 4);
+            ldmatrix_x4(af[m], &sm.a[st][t][r][swz(r, c)]);
+            sfa[m] = *reinterpret_cast<const uint32_t*>(&sm.sa[st][t][m * 16 + g + 8 * (lane & 1)][4 * ks]);
+          }
+#pragma unroll
+          for (int m = 0; m < NS; ++m)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) mma_fp4(acc[m][i], af[m], bf[i], sfa[m], sfb[i]);
+        }
+      }
+      // this warp's ldmatrix reads of the stage (generic proxy) before the TMA boxes that refill its weight tiles
+      // (async proxy)
+      asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+      __syncwarp();
+      if (lane == 0) mbar_arrive(&sm.empty[st]);
+    }
+  };
+  switch (slices) {
+    case 1: stages(std::integral_constant<int, 1>{}); break;
+    case 2: stages(std::integral_constant<int, 2>{}); break;
+    case 3: stages(std::integral_constant<int, 3>{}); break;
+    default: stages(std::integral_constant<int, MI>{}); break;
+  }
+  const float rs = p.RS ? p.RS[e] : 1.f;
+  float* const out = p.out;
+  const int ld_out = p.ld_out, I_or_H = p.I_or_H, fuse = p.fuse;
+#pragma unroll
+  for (int m = 0; m < MI; ++m) {
+    if (m >= slices) continue;
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+      const int r = m * 16 + g + 8 * hr;
+      if (r >= nb) continue;
+      const float ar = p.Ar[sm.row[r]];
+      float* o = out + size_t(sm.pid[r]) * ld_out;
+      __half* o16 = reinterpret_cast<__half*>(out) + size_t(sm.pid[r]) * ld_out;
+#pragma unroll
+      for (int i = 0; i < (PAIRED ? 2 : 4); ++i)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+          const int col = n0 + w0 + 8 * i + 2 * t4 + c;
+          if (col >= N_work) continue;
+          const float v = acc[m][i][2 * hr + c] * rs * ar;
+          if constexpr (PAIRED) {
+            const float u = acc[m][i + 2][2 * hr + c] * rs * ar;
+            if (fuse) {
+              o[col] = situ_val(v, u, p.situ_beta, p.situ_linear_beta);
+            } else {
+              o[col] = v;
+              o[col + I_or_H] = u;
+            }
+          } else if constexpr (OUT16) {
+            auto clamp_f16 = [](float x) { return isfinite(x) ? fminf(fmaxf(x, -65504.f), 65504.f) : x; };
+            if (c == 0 && col + 1 < N_work) {  // both columns in one store (col even, rows of even ld_out)
+              *reinterpret_cast<__half2*>(o16 + col) =
+                  __floats2half2_rn(clamp_f16(v), clamp_f16(acc[m][i][2 * hr + 1] * rs * ar));
+              break;
+            }
+            o16[col] = __float2half_rn(clamp_f16(v));
+          } else {
+            o[col] = v;
+          }
+        }
+    }
+  }
+}
+
+}  // namespace ring
+
 // Fast single-pass NVFP4 activation quantizer for K <= 2048 (K % 16 == 0): each thread reads its 16 floats once into
 // registers, computes block/row amax via warp+block reduction, and uses sm_120a hardware e2m1x2 / f16x2 conversions.
 // Canonicalizes -0 nibbles to +0 so every byte is bit-identical to k_moe_quant_a4.
@@ -732,6 +1045,64 @@ bool prepare_all_rows() {
          prepare_one<TERMS, true, false, true, true, M_ROWS>();
 }
 
+template <int TERMS, bool PAIRED, bool OUT16>
+bool ring_prepare_one() {
+  cudaFuncAttributes a{};
+  const bool image = cudaFuncGetAttributes(&a, ring::k_moe_w4a4_ring<TERMS, PAIRED, OUT16>) == cudaSuccess;
+  cudaGetLastError();
+  return image && cudaFuncSetAttribute(ring::k_moe_w4a4_ring<TERMS, PAIRED, OUT16>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                       int(ring::kRingSmem<TERMS>)) == cudaSuccess;
+}
+template <int TERMS>
+bool ring_prepare() {
+  return tma4::encode_fn() != nullptr && ring_prepare_one<TERMS, true, false>() &&
+         ring_prepare_one<TERMS, false, false>() && ring_prepare_one<TERMS, false, true>();
+}
+
+// The ring's launch of launch_terms' call.  A reason (nothing launched): the driver has no entry point for its TMA
+// boxes, the device does not take its kernels, or the weights' plane or K does not fit the boxes; null: launched,
+// and counted by where the weights' scales come from (launch_took).
+template <int TERMS>
+const char* ring_launch(bool paired, const uint8_t* q, const uint8_t* s, const float* inv, int a_rows,
+                        const ExpertMat& W, int I_or_H, int K, int pairs_a_row, float beta, float lbeta, bool fuse,
+                        float* out, int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16) {
+  static const bool ready = ring_prepare<TERMS>();
+  if (!ready)
+    return tma4::encode_fn() ? "the device does not take the ring's kernels"
+                             : "the driver has no cuTensorMapEncodeTiled for the ring's boxes";
+  if (reinterpret_cast<uintptr_t>(W.q) & 15) return "the experts' codes are not 16-byte aligned, as TMA boxes are";
+  if (K % (2 * kKB)) return "K is not a multiple of the ring's stage of 128 values";
+  ring::Params p{};
+  const size_t w_rows = size_t(W.n_experts) * W.N;
+  const int box_rows = paired ? kBN / 2 : kBN;
+  if (!tma4::map_2d(&p.b_codes, W.q, K / 2, w_rows, kKB, box_rows, CU_TENSOR_MAP_SWIZZLE_64B,
+                    CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
+    return "the driver refuses the tensor map of the experts' codes";
+  // The weights' scales in boxes where a row of them is a multiple of 16 bytes (a tensor map's stride) in an aligned
+  // plane; else by cp.async, a fallback where their rows are such a multiple (no_boxes: why).
+  const char* no_boxes = nullptr;
+  if ((K / 16) % 16 == 0) {
+    if (reinterpret_cast<uintptr_t>(W.s) & 15) no_boxes = "the scales' plane is not 16-byte aligned, as TMA boxes are";
+    else if (!tma4::map_2d(&p.b_scales, W.s, K / 16, w_rows, 16, box_rows, CU_TENSOR_MAP_SWIZZLE_NONE,
+                           CU_TENSOR_MAP_L2_PROMOTION_L2_128B))
+      no_boxes = "the driver refuses the tensor map of the scales";
+    else p.sb_boxes = 1;
+  }
+  p.Aq = q, p.As = s, p.Ar = inv, p.S = W.s, p.RS = W.rs;
+  p.tasks = sc->tasks, p.n_tasks = sc->n_tasks, p.pairs = sc->pairs, p.out = out;
+  p.a_rows = a_rows, p.N_exp = W.N, p.I_or_H = I_or_H, p.K = K, p.pairs_a_row = pairs_a_row;
+  p.ld_out = ld_out, p.fuse = int(fuse), p.situ_beta = beta, p.situ_linear_beta = lbeta;
+  const int N_work = paired ? I_or_H : W.N;
+  const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles), block(ring::kRingThreads);
+  const size_t smem = ring::kRingSmem<TERMS>;
+  if (paired) launch_dependent_smem(ring::k_moe_w4a4_ring<TERMS, true, false>, grid, block, smem, L, p);
+  else if (out16) launch_dependent_smem(ring::k_moe_w4a4_ring<TERMS, false, true>, grid, block, smem, L, p);
+  else launch_dependent_smem(ring::k_moe_w4a4_ring<TERMS, false, false>, grid, block, smem, L, p);
+  launch_took(L, p.sb_boxes ? kMoeW4a4Ring : kMoeW4a4RingCp, no_boxes);
+  return nullptr;
+}
+
 // mact: the block's activation, as SiTU's two betas (kernels.cuh moe_situ_beta) where the fused one is not gpt-oss's
 // (moe_act_base: the MACT instance).
 template <int TERMS, int M_ROWS>
@@ -740,10 +1111,30 @@ void launch_terms(bool paired, bool is_down, const uint8_t* q, const uint8_t* s,
                   int ld_out, const MoeScratch* sc, int max_tiles, const Launch& L, bool out16,
                   const ExpertGroupTable* gt = nullptr) {
   const int N_work = paired ? I_or_H : W.N;
-  const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
-  const size_t smem = sizeof(Smem<TERMS, M_ROWS>);
   const float beta = moe_situ_beta(mact), lbeta = moe_situ_linear_beta(mact);
   const ExpertGroupTable tbl = gt ? *gt : ExpertGroupTable{};
+  // Option moe_w4a4_tma: the ring's tiles where its TMA boxes fit the planes; the same bits.  Where the ring does
+  // not take the launch the cp.async tiles do, as a fallback (no_ring: why).
+  const char* no_ring = nullptr;
+  if (opts(L).moe_w4a4_tma) {
+    // The ring's boxes are of W's own planes and its tasks of 64 rows at most: a group table's experts lie in other
+    // planes, and a task of 128 rows is more than its stages hold.  Its epilogue is SiTU's of the two betas: a fused
+    // activation of another kind (moe_act_base: gpt-oss's) is the cp.async tiles', whose MACT instance computes it.
+    if (tbl.group_base) {
+      no_ring = "the ring reads no paged expert groups";
+    } else if (M_ROWS != ring::kRows) {
+      no_ring = "the ring takes tasks of 64 rows, not 128";
+    } else if (fuse && !moe_act_base(mact)) {
+      no_ring = "the ring has no kernel of the block's activation";
+    } else {
+      no_ring = ring_launch<TERMS>(paired, q, s, inv, a_rows, W, I_or_H, K, is_down ? 1 : top_k, beta, lbeta, fuse,
+                                   out, ld_out, sc, max_tiles, L, out16);
+      if (!no_ring) return;
+    }
+  }
+  launch_took(L, kMoeW4a4Tiles, no_ring);
+  const dim3 grid(ceil_div(N_work, paired ? kBN / 2 : kBN), max_tiles);
+  const size_t smem = sizeof(Smem<TERMS, M_ROWS>);
   auto go = [&](auto kernel) {
     launch_dependent_smem(kernel, grid, dim3(kThreads), smem, L, q, s, inv, a_rows, W.q, W.s, W.rs, W.N, I_or_H, K,
                           sc->tasks, sc->n_tasks, sc->pairs, is_down ? 1 : top_k, beta, lbeta, out, ld_out,

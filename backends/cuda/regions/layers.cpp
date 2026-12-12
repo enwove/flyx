@@ -72,28 +72,33 @@ bool draft_head_additive_ready(const HeadBlock& head, const Lin& extra, const Si
 
 void draft_head_pick_additive_step(const HeadBlock& head, const float* x_base, const Lin& extra,
                                    const SignHead& extra_coarse, const float* extra_bias, const float* x_extra,
-                                   int K_extra, float softcap, float* cand_row, int ld, float* scratch_add, int k,
-                                   int* idx_out, float* val_out, float* prob_out, float* margin_out, const Launch& L,
-                                   const DevParams* P, int pos_add, const DevGen* G) {
+                                   int K_extra, float softcap, float* cand_rows, int ld, float* scratch_add, int rows,
+                                   const DSparkSeqs& seqs, int first, int pos_add, int at, int* idx_out,
+                                   const Launch& L) {
   const int H = head.hidden, V = head.vocab;
   cudaStream_t st = L.st;
-  gemm_sign_rough_add(x_extra, K_extra, extra_coarse, extra_bias, V, K_extra, cand_row, ld, L);
-  draft_select_cands(cand_row, ld, V, 1, L);
-  int* cand_i = reinterpret_cast<int*>(cand_row);
+  gemm_sign_rough_add(x_extra, K_extra, extra_coarse, extra_bias, V, K_extra, cand_rows, ld, L, rows);
+  for (int r0 = 0, take = draft_select_rows(L, V, rows); r0 < rows; r0 += take)
+    draft_select_cands(cand_rows + size_t(r0) * ld, ld, V, std::min(take, rows - r0), L);
+  int* cand_i = reinterpret_cast<int*>(cand_rows);
   if (head.wb.data) {
-    dots_blocks(head.wb, H, cand_i, cand_i + 2 * kDraftCandCap, cand_row + kDraftCandCap, size_t(ld), kDraftCandCap,
-                x_base, H, 1, st);
+    dots_blocks(head.wb, H, cand_i, cand_i + 2 * kDraftCandCap, cand_rows + kDraftCandCap, size_t(ld), kDraftCandCap,
+                x_base, H, rows, st);
   } else {
-    draft_score_bf16(x_base, H, head.w, nullptr, H, 1, cand_row, ld, false, 0.f, st);
+    draft_score_bf16(x_base, H, head.w, nullptr, H, rows, cand_rows, ld, false, 0.f, st);
   }
   if (extra.w) {
-    draft_score_bf16(x_extra, K_extra, extra.w, extra_bias, K_extra, 1, cand_row, ld, true, softcap, st);
+    draft_score_bf16(x_extra, K_extra, extra.w, extra_bias, K_extra, rows, cand_rows, ld, true, softcap, st);
   } else {
-    dots_blocks(extra.blk[0], K_extra, cand_i, cand_i + 2 * kDraftCandCap, scratch_add, 0, kDraftCandCap, x_extra,
-                K_extra, 1, st);
-    draft_combine_cands(scratch_add, 0, extra_bias, softcap, 1, cand_row, ld, st);
+    // (dots_blocks reads its indices and writes its dots at one stride: a launch a row into scratch_add's rows.)
+    for (int r = 0; r < rows; ++r) {
+      const int* ci = cand_i + size_t(r) * ld;
+      dots_blocks(extra.blk[0], K_extra, ci, ci + 2 * kDraftCandCap, scratch_add + size_t(r) * kDraftCandCap, 0,
+                  kDraftCandCap, x_extra + size_t(r) * K_extra, K_extra, 1, st);
+    }
+    draft_combine_cands(scratch_add, kDraftCandCap, extra_bias, softcap, rows, cand_rows, ld, st);
   }
-  draft_pick_topk(cand_row, ld, 1, k, idx_out, val_out, st, prob_out, margin_out, P, pos_add, G);
+  draft_pick_topk_seqs(cand_rows, ld, rows, seqs, first, pos_add, at, idx_out, st);
 }
 
 void norm_project(const float* x, float* h, float* out, int ld_out, int R, const Norm& n, const Lin& w, int N, int H,
@@ -234,9 +239,19 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
   }
 }
 
+// Whether a round of R rows is a wide round's (more than FLYX_MAX_ROWS rows of a round: one sequence's given rows, or
+// several sequences' together) whose fused layers' kernels take them: the boundaries, the norms, the attention's
+// kernels and the producers in 8 bits run a row a block for any number of rows, and the GEMMs on rows in 8 bits
+// take them a part a launch (round_parts).  What a round of 16 rows or fewer has beside that stays at 16 rows: the
+// skinny GEMMs' three bf16 parts, the rows staged once for a projection and its companion outside a group, the side
+// stream's projections, the expert guess.
+static bool wide_round_rows(const Pass& ps, int R) {
+  return ps.round && R > FLYX_MAX_ROWS && R <= FLYX_MAX_WIDE_ROWS && ps.v.L.round_rows && ps.v.L.scratch;
+}
+
 // Whether a fused producer may stage 1..16 rows directly into L.scratch (q8 or the three planes, Scratch::plane) for
-// gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters >16-row wide
-// rounds in linear.cpp; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
+// gemm_presplit: safe in both short prefill passes and 1..FLYX_MAX_ROWS rounds (L.round_rows only alters wide rounds,
+// of more than 16 rows; L.scratch->q8 and the planes are dedicated per-launch staging buffers never overwritten by
 // MoE/GDN/attention).
 static bool can_stage_lin(const Lin& w, int K, int R, const Launch& L) {
   if (!L.scratch || R <= 0 || R > FLYX_MAX_ROWS) return false;
@@ -1026,6 +1041,9 @@ void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused) {
     if (!ps.round && R > 16 && !g.w_in.packed() && prefill_rows_bf16(L, g.w_in.q, H))  // the fused path's bf16 rows
       round_rows_bf16(rv.b.proj, rv.ld_proj, g.n_in(), R, st);
   }
+  // (a round of several sequences: the rest in regions/batch_hc.cpp.  A model with adapters shares no round,
+  // hc_round_model: fused is fused_mixer there.)
+  if (ps.batch) return gdn_seqs(ps, g, fused);
   const float* b = rv.b.proj + C + vd;
   const float* a = b + gd.nv;
   // Plain decoding (no drafts) always keeps its one row: the pass writes the
@@ -1319,6 +1337,8 @@ void attn_layer(const Pass& ps, const AttnBlock& a, bool fused) {
     const int width = (a.index_heads + 1) * a.index_dim;
     norm_project(rv.b.x, rv.b.h, rv.b.index_proj, width, R, a.norm, a.index_in, width, H, L, fused);
   }
+  // (a round of several sequences: the rest in regions/batch_hc.cpp)
+  if (ps.batch) return attn_seqs(ps, a, fused, index_proj_done);
   const KvBuf& kb = s->kv[size_t(a.kv)];
   // A block reading another's K/V (kv_shared: Gemma 4's E2B / E4B) preps q alone, over what its source layer wrote
   // this pass: no K/V heads and no cache to write (the bind gives it no k norm, bias or v norm either)
@@ -1710,10 +1730,10 @@ namespace {
 
 // A block's loop gate controllers run in two ways (ops/attnres/ref.h loop_control).  Rounds, and the passes of
 // FLYX_MAX_ROWS rows or fewer that compute as rounds, read the exact weights, all of a block's
-// controllers in two launches (loop_control).  A prefill pass of more rows runs each as linears on tensor cores from
-// bf16 inputs (apply_loop_ctrl), as its other bf16 linears run there: the two agree within tolerance
-// (docs/design/numerics.md, "Not promised"), and in float32 such a pass took 15% longer (Inkling-2-Mini, 6,280
-// tokens in passes of 1,024, RTX 5070 Ti).
+// controllers in two launches (loop_control).  A prefill pass of more rows runs them as linears on tensor cores from
+// bf16 inputs, a block's together where apply_loop_ctrls takes them, else each by apply_loop_ctrl, as its other bf16
+// linears run there: the two agree within tolerance (docs/design/numerics.md, "Not promised"), and in float32 such a
+// pass took 15% longer (Inkling-2-Mini, 6,280 tokens in passes of 1,024, RTX 5070 Ti).
 bool loop_as_round(const Pass& ps) { return ps.round || ps.rows <= FLYX_MAX_ROWS; }
 
 // The same weights, offset and epsilon bit for bit: the same rows of the same input.
@@ -1763,6 +1783,84 @@ bool loop_up_fused(const LoopWeights& w, const float* ctrl_gate, const float* cu
          loop_ctrl_up_apply_takes(ctrl_gate, u.w, cur, msg, out, rank, rows, H, L);
 }
 
+// Option loop_ctrl_stack: a prompt pass's controllers of one block together (kernels.cuh LoopPlanes, LoopDown): their
+// distinct inputs normed once into bf16 planes and their down projections in one launch, then each controller's up
+// projection and apply in a launch of its own (loop_ctrl_up_apply), each controller the bits of its own launches
+// (apply_loop_ctrl_down, then loop_ctrl_up_apply).  The planes lie in ctrl_cat and the scratch's bf16 rows
+// (loop_plane); the first controller's gate in ctrl_gate, the others' in ctrl_gf's second half, behind the rows the
+// first may write there.  False (nothing launched) where a controller does not take these kernels, or the GPU's
+// table names the configuration of a down projection's own GEMM (loop_ctrl_down_ruled): the caller runs each one's
+// own launches.
+struct LoopCtl {
+  const LoopWeights* w;
+  const float *cur, *msg;  // [rows][H]
+  float* out;              // [rows][H]: its own cur, or rows no controller reads
+  // cur's and msg's unit-RMS planes where the mix that made them wrote those too (option attn_res_planes)
+  const bf16 *cur16 = nullptr, *msg16 = nullptr;
+};
+
+// Whether a controller takes the stacked kernels on a pass's own buffers (apply_loop_ctrls's conditions on it).
+bool loop_stack_takes(const LoopWeights& w, int rows, int H, int rank, const RowBufs& b, const Launch& L) {
+  return opts(L).loop_ctrl_stack && opts(L).prefill_proj_fuse && H % 32 == 0 && 2 * rank <= H &&
+         !loop_ctrl_down_ruled(rank, rows, H, L) && can_bf16_presplit(w.down, rows, 2 * H, L) &&
+         loop_up_fused(w, b.ctrl_gate, b.attn_in, b.loop_msg, b.ctrl_gf, rows, H, rank, true, L);
+}
+
+// The i-th place of a unit-RMS plane [rows][H] of a prompt pass: four in ctrl_cat (RowBufs: [rows][2 H] floats, the
+// bytes of four planes), then the scratch's bf16 rows (which the next staged GEMM writes over); null past them.
+bf16* loop_plane(int i, int rows, int H, float* ctrl_cat, const Launch& L) {
+  const size_t plane = size_t(rows) * H;
+  if (i < 4) return reinterpret_cast<bf16*>(ctrl_cat) + size_t(i) * plane;
+  const size_t at = size_t(i - 4) * plane;
+  return L.scratch && L.scratch->abuf && !L.scratch->af32 && at + plane <= L.scratch->abuf_cap ? L.scratch->abuf + at
+                                                                                               : nullptr;
+}
+
+bool apply_loop_ctrls(const LoopCtl* ctl, int n, int rows, int H, int rank, float* ctrl_cat, float* ctrl_gate,
+                      float* ctrl_gf, const Launch& L) {
+  if (!opts(L).loop_ctrl_stack || !opts(L).prefill_proj_fuse || n < 1 || n > kLoopCtrls) return false;
+  if (n > 1 && (n - 1) * rank > H) return false;
+  const size_t plane = size_t(rows) * H;
+  LoopPlanes planes;
+  LoopDown down;
+  int np = 0, place = 0;
+  // A plane a mix wrote, else one this call norms, in the next place that holds none of the given planes.
+  auto plane_of = [&](const float* src, const bf16* given) -> const bf16* {
+    if (given) return given;
+    for (int i = 0; i < np; ++i)
+      if (planes.src[i] == src) return planes.dst[i];
+    for (;; ++place) {
+      bf16* at = loop_plane(place, rows, H, ctrl_cat, L);
+      if (!at) return nullptr;
+      bool taken = false;
+      for (int c = 0; c < n; ++c) taken |= ctl[c].cur16 == at || ctl[c].msg16 == at;
+      if (taken) continue;
+      ++place;
+      planes.src[np] = src;
+      planes.dst[np] = at;
+      return planes.dst[np++];
+    }
+  };
+  for (int c = 0; c < n; ++c) {
+    const LoopWeights& w = *ctl[c].w;
+    float* gate = c == 0 ? ctrl_gate : ctrl_gf + plane + size_t(c - 1) * rows * rank;
+    if (!can_bf16_presplit(w.down, rows, 2 * H, L) ||
+        !loop_up_fused(w, gate, ctl[c].cur, ctl[c].msg, ctl[c].out, rows, H, rank, true, L))
+      return false;
+    down.cur[c] = plane_of(ctl[c].cur, ctl[c].cur16);
+    down.msg[c] = plane_of(ctl[c].msg, ctl[c].msg16);
+    if (!down.cur[c] || !down.msg[c]) return false;
+    down.w[c] = w.down.w;
+    down.gate[c] = gate;
+  }
+  if (!loop_ctrl_down_takes(down, n, rank, rows, H, L)) return false;
+  if (np) loop_ctrl_prep_planes(planes, np, rows, H, L.st);
+  loop_ctrl_down(down, n, rank, rows, H, L.st);
+  for (int c = 0; c < n; ++c)
+    loop_ctrl_up_apply(down.gate[c], ctl[c].w->gain_forget.w, rank, ctl[c].cur, ctl[c].msg, rows, H, ctl[c].out, L.st);
+  return true;
+}
+
 void apply_loop_ctrl(const float* cur, const float* msg, int rows, int H, int rank, const LoopWeights& w,
                      float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* out, bool fused, const Launch& L) {
   if (loop_up_fused(w, ctrl_gate, cur, msg, out, rows, H, rank, fused, L)) {
@@ -1779,8 +1877,11 @@ void apply_loop_ctrl_norm(const float* cur, const float* msg, int rows, int H, i
                           const Norm& n, float* ctrl_cat, float* ctrl_gate, float* ctrl_gf, float* y, int ldy,
                           const Launch& L, bf16* abuf = nullptr) {
   if (loop_up_fused(w, ctrl_gate, cur, msg, ctrl_gf, rows, H, rank, true, L)) {  // the applied rows in ctrl_gf, then their norm
-    apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
-    loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
+    const LoopCtl one{&w, cur, msg, ctrl_gf};
+    if (!apply_loop_ctrls(&one, 1, rows, H, rank, ctrl_cat, ctrl_gate, ctrl_gf, L)) {
+      apply_loop_ctrl_down(cur, msg, rows, H, rank, w, ctrl_cat, ctrl_gate, true, L);
+      loop_ctrl_up_apply(ctrl_gate, w.gain_forget.w, rank, cur, msg, rows, H, ctrl_gf, L.st);
+    }
     loop_ctrl_norm_rows(ctrl_gf, n.w, n.offset, n.eps, rows, H, y, ldy, L.st, abuf);
     return;
   }
@@ -1799,6 +1900,44 @@ SublayerPostConv make_sublayer_post_conv(const Pass& ps, const PendingPostConv& 
   const size_t rep_stride = ps.round ? sc.r_stride : 0;
   return SublayerPostConv{pend.post_raw, pend.conv_w, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride,
                           kSlotCur, pend.ch_off, sc.channels, pend.conv, pend.res_push};
+}
+
+// The ShortConv of the pass's rows x (ldx apart; C channels from ch_off of ShortConv state `sconv`; dyn: a global
+// layer's taps, n_heads x conv a row) into out, through the sequence's window and replay: a prompt pass writes the
+// window it reads (fast: shortconv_pass's kernel of option prefill_proj_fuse), plain decoding the next window, a
+// round with drafts the replay.  A round of several sequences: each one's rows through its own (shortconv_seqs,
+// regions/batch_rel.cpp), in one launch for all of them (one_launch: the convolution a fused layer left pending,
+// flush_pending_post_conv) or a launch a sequence.
+void shortconv_rows(const Pass& ps, int sconv, const float* x, int ldx, const float* w, const float* dyn, int n_heads,
+                    int ch_off, int C, int conv, float* out, int ldo, bool accumulate, const float* res_src, bool fast,
+                    bool one_launch) {
+  if (ps.batch)
+    return shortconv_seqs(ps, sconv, x, ldx, w, dyn, n_heads, ch_off, C, conv, out, ldo, accumulate, res_src,
+                          one_launch);
+  auto* s = ps.s;
+  ShortConvBuf& sc = s->sconv[size_t(sconv)];
+  const bool direct = ps.round && ps.p->width == 0;
+  const int next_sel = ps.round ? (direct ? kSlotNext : -1) : kSlotCur;
+  const int skip = ps.round && direct ? kSkipIfStopped : kSkipNever;
+  float* rep = ps.round ? sc.replay : nullptr;
+  const size_t rep_stride = ps.round ? sc.r_stride : 0;
+  shortconv_pass(x, ldx, w, dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride, kSlotCur, ch_off,
+                 sc.channels, C, conv, n_heads, s->P, ps.rows, out, ldo, ps.v.L.st, accumulate, res_src, fast);
+}
+
+// The fused sublayer boundary of a round's rows (shortconv_res_mix_norm: the pending ShortConv `sc` of state `sconv`,
+// the residual's step from x_src to x_dst, the bank's push, the mix by `queries` and the norm).  A round of several
+// sequences: each one's rows through its own window and replay (sublayer_seqs, regions/batch_rel.cpp).
+void sublayer_boundary(const Pass& ps, int sconv, const SublayerPostConv& sc, const float* x_src, float* x_dst,
+                       const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
+                       const float* norm_w, float norm_offset, float norm_eps, float* norm_y, const MoeScratch* msc,
+                       bool moe_mins) {
+  if (ps.batch)
+    return sublayer_seqs(ps, sconv, sc, x_src, x_dst, queries, n_queries, mix_out, norm_mode, norm_w, norm_offset,
+                         norm_eps, norm_y, msc, moe_mins);
+  const int H = ps.s->m->hidden;  // the residual's width (flush_pending_post_conv's H, for the same pending rows)
+  shortconv_res_mix_norm(sc, x_src, x_dst, ps.v.b.res_bank, ps.res->res_n, queries, n_queries, mix_out, norm_mode,
+                         norm_w, norm_offset, norm_eps, norm_y, H, msc, moe_mins, ps.s->P, ps.rows, H, ps.v.L);
 }
 
 void rel_attn_windows(const Pass& ps, const RelAttnBlock& a, const KvBuf& kb, int windows, float* out, int ld_out) {
@@ -1838,20 +1977,17 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
   const size_t row_bytes = size_t(R) * size_t(H) * sizeof(float);
   if (ps.res->pending.post_raw) {
     const PendingPostConv pend = ps.res->pending;
-    const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
     const bool fast_sc = !ps.round && s->m->opt.fusion && opts(rv.L).prefill_proj_fuse;
     float* dst = require_in_x ? rv.b.x : x_cur;
     if (pend.res_push) {
       CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice,
                          st));
       ++ps.res->res_n;
-      shortconv_pass(spc.post_raw, H, spc.conv_w, nullptr, spc.win, spc.win_stride, spc.in_sel, spc.next_sel, spc.skip,
-                     spc.replay, spc.replay_stride, spc.replay_sel, spc.ch_off, spc.ch_total, H, spc.conv, 0, s->P, R,
-                     dst, H, st, false, nullptr, fast_sc);
+      shortconv_rows(ps, pend.sconv, pend.post_raw, H, pend.conv_w, nullptr, 0, pend.ch_off, H, pend.conv, dst, H,
+                     false, nullptr, fast_sc, true);
     } else {
-      shortconv_pass(spc.post_raw, H, spc.conv_w, nullptr, spc.win, spc.win_stride, spc.in_sel, spc.next_sel, spc.skip,
-                     spc.replay, spc.replay_stride, spc.replay_sel, spc.ch_off, spc.ch_total, H, spc.conv, 0, s->P, R,
-                     dst, H, st, true, dst == x_cur ? nullptr : x_cur, fast_sc);
+      shortconv_rows(ps, pend.sconv, pend.post_raw, H, pend.conv_w, nullptr, 0, pend.ch_off, H, pend.conv, dst, H,
+                     true, dst == x_cur ? nullptr : x_cur, fast_sc, true);
     }
     ps.res->pending = {};
     ps.res->x_cur = dst;
@@ -1863,17 +1999,26 @@ void flush_pending_post_conv(const Pass& ps, bool require_in_x) {
   }
 }
 
-// The expert stream rejoins the main stream at the end of this pass.
-static void warm_side(const Pass& ps, const L2Ranges& r) {
+// Byte ranges asked of L2 on a side stream, from the end of the kernels this pass has launched so far, beside the
+// ones it launches next; the side stream rejoins the main stream at the end of this pass (forward_nodes,
+// forward_layer_major, a split round's spans).  On the expert stream (l2_warm), or with ahead on the ahead stream:
+// weights asked of L2 ahead of the launch that reads them (blocks_ahead).  false: nothing asked (no such stream: for
+// the ahead stream a GPU with no blocks to ask from, KernelOptions::ahead_blocks, or one before sm_90; a pass that is
+// not on its sequence's own stream).  A sequence's own round asks whatever else the device runs: beside other
+// sequences' rounds the bus has less idle time for the requests.
+static bool warm_side(const Pass& ps, const L2Ranges& r, bool ahead = false) {
   auto* s = ps.s;
   const cudaStream_t st = ps.v.L.st;
-  if (!r.count || !ps.res || !s->expert_side.st || st != s->st) return;  // a sequence's own stream (batched passes: not)
-  const SideStream& es = s->expert_side;
-  CK(cudaEventRecord(es.fork, st));
-  CK(cudaStreamWaitEvent(es.st, es.fork, 0));
-  l2_warm(r, es.st);
-  CK(cudaEventRecord(es.join, es.st));
-  ps.res->expert_work = true;
+  const SideStream& side = ahead ? s->ahead_side : s->expert_side;
+  if (!r.count || !ps.res || !side.st || st != s->st) return false;  // a sequence's own stream (batched passes: not)
+  CK(cudaEventRecord(side.fork, st));
+  CK(cudaStreamWaitEvent(side.st, side.fork, 0));
+  Launch on = ps.v.L;
+  on.st = side.st;
+  const bool asked = ahead ? blocks_ahead(r, on) : l2_warm(r, side.st);
+  CK(cudaEventRecord(side.join, side.st));
+  (ahead ? ps.res->ahead_work : ps.res->expert_work) = true;
+  return asked;
 }
 
 // A linear's round weights (Lin::round) of n values: binary16 or float32.
@@ -1883,6 +2028,10 @@ static void add_round(L2Ranges& r, const Lin& w, size_t n) {
 }
 
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
+  // (a round of more than FLYX_MAX_ROWS rows that is no wide round's of the launch's scratch, or one of an adapted
+  // layer: the generic layer)
+  if (fused && ps.round && ps.rows > FLYX_MAX_ROWS && (!wide_round_rows(ps, ps.rows) || a.lora))
+    return rel_attn_layer(ps, a, false);
   // Its adapters (ABI 92) on the float32 rows each linear reads, which the generic layer's GEMMs read too: its
   // projections unfused.  Its sublayer boundaries stay fused (shortconv_res_mix_norm, bit for bit the generic steps;
   // o's adapter adds to post_raw before the next boundary reads it), and with them the next MoE's expert guess.
@@ -1905,42 +2054,87 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   float* rep = ps.round ? sc.replay : nullptr;
   const size_t rep_stride = ps.round ? sc.r_stride : 0;
 
-  // Each guess consumes the residual on the expert stream. Only that read must finish before an
-  // in-place ShortConv or the next layer can reuse the row/bank. Prefetching weights can continue.
+  // The MoE after this block: its experts guessed on the expert stream and their NVFP4 planes asked of L2 before it
+  // runs.  The guess is the MoE's router on the first row of the residual as the sublayer boundary leaves it, through
+  // the MoE's own residual mix where the boundary is fused (normed by the MoE norm's gain only, and without what this
+  // block's attention adds): its best-scored guess_k experts and the planes of option guess in a one-row round,
+  // prefetch_k experts and the planes of option prefetch in a round of more rows (option expert_prefetch).  The
+  // requests go out behind this block's attention, where the kernels up to the MoE's GEMMs mostly read what L2
+  // already holds (the MoE's sublayer boundary, router and routing): a one-row round's as its attention ends, beside
+  // the output projection; those of a round of more rows, whose output projection they would slow by more than they
+  // gain, once that is done.  Beside the Q/K/V projections or the attention they and those kernels wait on each
+  // other.  How many experts a GPU asks for is its tuning table's (guess_experts, prefetch_experts: measured as the
+  // heads of variants/sm120/tables/rtxpro6000.toml and rtx5090.toml say).
+  // Each guess consumes the residual on the expert stream. Only that read must finish before an in-place ShortConv
+  // or the next layer can reuse the row/bank. Prefetching weights can continue.
   bool expert_read_pending = false;
-  auto guess_experts = [&](const float* row, bool mix, int planes) {
-    if (!ps.round || !ps.res || !ps.next_moe || !rv.b.moe_guess || !s->expert_side.st || st != s->st) return;
+  struct {
+    int planes = 0, n = 0;
+    bool late = false;  // requested once the output projection is done, not as the attention ends
+  } guessed;  // a guess whose requests are still to go out (ask_experts)
+  auto ask_experts = [&](bool late) {
+    if (!guessed.planes || guessed.late != late) return;
+    const MoeBlock& f = *ps.next_moe;
+    const SideStream& es = s->expert_side;
+    CK(cudaEventRecord(es.fork, st));
+    CK(cudaStreamWaitEvent(es.st, es.fork, 0));
+    moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, guessed.planes, guessed.n,
+                 es.st);
+    CK(cudaEventRecord(es.join, es.st));
+    guessed = {};
+  };
+  // x [R][H]: the rows' residual (mix: to go through the MoE's residual mix first).
+  auto guess_experts = [&](const float* x, bool mix) {
+    const bool rows_rule = R > 1 || ko.expert_prefetch == 1;  // option prefetch's planes and experts, requested late
+    const int planes = (rows_rule ? (ko.expert_prefetch ? ko.prefetch : 0) : ko.guess) & 15;
+    if (!planes || R > FLYX_MAX_ROWS || !ps.round || !ps.res || !ps.next_moe || !rv.b.moe_guess ||
+        !s->expert_side.st || st != s->st)
+      return;
     const MoeBlock& f = *ps.next_moe;
     const bf16* rb = f.router.round.b16 ? f.router.round.b16 : (f.router.round.f32 ? nullptr : f.router.w);
+    // The requests name an expert's planes by its index: a MoE whose experts lie by slot (route_slots: some of
+    // them in host memory, placed by how often they are routed to) is not guessed, nor one whose cold experts the
+    // CPU computes (cold_gu), nor one whose experts lie in paged groups (paged_groups: its gate_up and down are the
+    // first group's, past which an index names no expert's planes).
     if ((!rb && !f.router.round.f32) || f.n_experts < 1 || f.n_experts > 256 ||
         f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK) ||
-        f.cold_gu || !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() || f.down.packed() ||
-        (mix && !f.res_query)) return;
+        f.cold_gu || f.route_slots || !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() ||
+        f.down.packed() || !f.paged_groups.empty() || (mix && !f.res_query))
+      return;
     const SideStream& es = s->expert_side;
     CK(cudaEventRecord(es.fork, st));
     CK(cudaStreamWaitEvent(es.st, es.fork, 0));
     if (mix) {
       float* mixed = rv.b.moe_guess + f.n_experts;
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, row, f.res_query, 1, 1, H, mixed, es.st);
+      attn_res_mix(rv.b.res_bank, ps.res->res_n, x, f.res_query, 1, R, H, mixed, es.st);
       CK(cudaEventRecord(s->expert_read, es.st));
-      row = mixed;
+      x = mixed;
     }
-    moe_guess_scores(row, f.norm.w, f.norm.offset, rb, rb ? nullptr : f.router.round.f32,
+    moe_guess_scores(x, f.norm.w, f.norm.offset, rb, rb ? nullptr : f.router.round.f32,
                      f.router_bias, f.gating_sigmoid, f.n_experts, H, rv.b.moe_guess, es.st);
     if (!mix) CK(cudaEventRecord(s->expert_read, es.st));
     expert_read_pending = true;
-    moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, planes, ko.guess_k, es.st);
     CK(cudaEventRecord(es.join, es.st));
     ps.res->expert_work = true;
+    guessed = {planes, rows_rule ? ko.prefetch_k : ko.guess_k, rows_rule};
   };
   auto finish_residual_read = [&] {
     if (expert_read_pending) CK(cudaStreamWaitEvent(st, s->expert_read, 0));
     expert_read_pending = false;
   };
-  const int prefetch = ko.expert_prefetch;
-  if (prefetch && (prefetch != 2 || R > 1) && R <= FLYX_MAX_ROWS && ps.res)
-    guess_experts(ps.res->x_cur ? ps.res->x_cur : rv.b.x, false, -1);
 
+  // Option attn_res_planes (prompt passes): a looped block whose controllers take the stacked kernels gets their
+  // inputs' unit-RMS planes from the mixes themselves: the q, k and v messages' in ctrl_cat's first three places
+  // (the fourth message is the MoE's, which norms its own inputs), the mixed inputs' behind them.
+  // (not where the banks are tables of row pointers, ResState::paged_rows: only attn_res_mix_ptrs reads those)
+  const bool stack_planes =
+      fused && a.loop_msg_query && a.loop_rank > 0 && !loop_as_round(ps) && !(ps.res && ps.res->paged_rows) &&
+      loop_stack_takes(a.loop_ctrl[0], R, H, a.loop_rank, rv.b, L) &&
+      loop_stack_takes(a.loop_ctrl[1], R, H, a.loop_rank, rv.b, L) &&
+      loop_stack_takes(a.loop_ctrl[2], R, H, a.loop_rank, rv.b, L) &&
+      attn_res_mix_planes_takes(rv.b.loop_bank, rv.b.loop_bank_out, a.loop_msg_query, rv.b.loop_msg, R, H, L);
+  bf16* const msg16 = stack_planes ? loop_plane(0, R, H, rv.b.ctrl_cat, L) : nullptr;
+  const bf16* cur16[3] = {nullptr, nullptr, nullptr};
   // The loop messages read only the loop bank, which no kernel of the pass writes: on the side stream beside the
   // sublayer's mix, joined before the controllers read them (option side_loop_msg=0: in turn).  Same bits.
   bool loop_msg_side = false;
@@ -1956,6 +2150,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       const auto* pr = ps.res->paged_rows;
       attn_res_mix_ptrs(pr->loop_ptrs, ps.res->loop_n, pr->loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st,
                         !ps.round && ko.attn_res_lean);
+    } else if (msg16) {
+      MixPlanes mp;
+      for (int j = 0; j < 3; ++j) mp.unit[j] = msg16 + size_t(j) * R * H;
+      attn_res_mix_planes(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg,
+                          mp, st, ko.attn_res_lean);
     } else {
       attn_res_mix(rv.b.loop_bank, ps.res->loop_n, rv.b.loop_bank_out, a.loop_msg_query, 4, R, H, rv.b.loop_msg, st,
                    !ps.round && ko.attn_res_lean);
@@ -1963,12 +2162,37 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   }
 
   // A fused round's producers write a projection's input as its GEMM reads it, in the launch that computes it; the
-  // generic layer stages it from float32 rows in a launch of its own for each reader.
-  const bool round_q8 = fused && ps.round && R <= FLYX_MAX_ROWS;
-  const bool boundary_round = fused_boundary && ps.round && R <= FLYX_MAX_ROWS;
+  // generic layer stages it from float32 rows in a launch of its own for each reader.  A wide round's rows too
+  // (wide_round_rows), in 8 bits alone.
+  const bool wide = wide_round_rows(ps, R);
+  const bool round_q8 = fused && ps.round && (R <= FLYX_MAX_ROWS || wide);
+  const bool boundary_round = fused_boundary && ps.round && (R <= FLYX_MAX_ROWS || wide);
   bool q_staged = false;
   bool q_normed = false;
   const float* in_raw[3] = {rv.b.x, rv.b.x, rv.b.x};
+  // Every input projection packed with 8-bit inputs (RelAttnBlock::in_group; option attn_group): the round stages
+  // each of the block's inputs once (the one row a sliding-window block's q, k and v share where it is not looped;
+  // else q's, k's and v's own) and one launch computes every projection on them (gemm_group).  An input's 8-bit rows
+  // are those each projection's own staging makes of it, a projection's output its own GEMM's: the same bits.
+  const bool same_in_norm = same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in);
+  const bool grouped = round_q8 && ko.attn_group && a.in_group && H % 32 == 0 && a.conv <= 64 && L.scratch &&
+                       size_t(kRoundGroupInputs) * R * H <= L.scratch->q8_round_cap;
+  bool group_staged = false;
+  // The projections' weights asked of L2 from here: the kernels before the group's launch (the boundary's, the loop
+  // controllers', the norms') leave the bus idle, so the weights travel beside them and the launch reads them from
+  // L2.  On the GPUs whose tuning table names the blocks to ask from (ahead_blocks: measured as the head of
+  // variants/sm120/tables/rtxpro6000.toml says; option ahead_blocks).
+  bool group_asked = false;
+  if (grouped) {
+    L2Ranges r;
+    r.add(a.w_qgr.blk[0], H);
+    r.add(a.w_sink.blk[0], H);
+    r.add(a.w_k.blk[0], H);
+    if (!is_swa) r.add(a.w_k_conv_proj.blk[0], H);
+    r.add(a.w_v.blk[0], H);
+    if (!is_swa) r.add(a.w_v_conv_proj.blk[0], H);
+    group_asked = warm_side(ps, r, true);
+  }
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
   const bool can_fuse_sub = has_pending && boundary_round && a.res_query && rv.b.post_out && H <= 5120 &&
@@ -1980,20 +2204,23 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     const int nq = a.res_queries();
     // (not an adapted layer's: its q path reads float32 normed rows, which the generic norm writes)
-    const bool q_q8_only = round_q8 && a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() && (H % 32 == 0) &&
-                           a.w_sink.q8_inputs();
-    const bool q_dual = !q_q8_only && round_q8 && a.loop_rank == 0 && a.stacked_qgr && a.w_qgr.q8_inputs() &&
-                        (H % 32 == 0) && gemm_reads_split(rv.b.h, H, a.w_sink, H, L);
+    const bool q_q8_only = round_q8 && !wide && !grouped && a.loop_rank == 0 && a.stacked_qgr &&
+                           a.w_qgr.q8_inputs() && (H % 32 == 0) && a.w_sink.q8_inputs();
+    const bool q_dual = !q_q8_only && round_q8 && !wide && a.loop_rank == 0 && a.stacked_qgr &&
+                        a.w_qgr.q8_inputs() && (H % 32 == 0) && gemm_reads_split(rv.b.h, H, a.w_sink, H, L);
     const bool swa_reuse = is_swa && same_norm(a.q_norm_in, a.k_norm_in) && same_norm(a.q_norm_in, a.v_norm_in) &&
                            a.w_k.q8_inputs() && a.w_v.q8_inputs();
     const bool fuse_q_norm = (q_q8_only || q_dual) && (!is_swa || swa_reuse);
-    const SublayerNorm q_nmode = !fuse_q_norm ? SublayerNorm::None
-                                 : q_q8_only  ? SublayerNorm::AttnQ8
-                                              : SublayerNorm::AttnQ8Split;
-    shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, a.res_query, nq,
-                           (fuse_q_norm && is_swa) ? nullptr : rv.b.attn_in, q_nmode,
-                           fuse_q_norm ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, H,
-                           nullptr, false, s->P, R, H, L);
+    // A group's one input: the mix's norm in 8 bits, for every projection.
+    const bool group_norm = grouped && a.loop_rank == 0 && is_swa && same_in_norm;
+    const bool mix_normed = fuse_q_norm || group_norm;
+    const SublayerNorm nmode = fuse_q_norm  ? (q_q8_only ? SublayerNorm::AttnQ8 : SublayerNorm::AttnQ8Split)
+                               : group_norm ? SublayerNorm::AttnQ8
+                                            : SublayerNorm::None;
+    sublayer_boundary(ps, pend.sconv, spc, x_src, x_dst, a.res_query, nq,
+                      (mix_normed && is_swa) ? nullptr : rv.b.attn_in, nmode,
+                      mix_normed ? a.q_norm_in.w : nullptr, a.q_norm_in.offset, a.q_norm_in.eps, nullptr, nullptr,
+                      false);
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -2021,18 +2248,19 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       }
       warm_side(ps, r);
     }
-    // The one-row guess uses the mixed residual before the attention adds its contribution.
-    if (ko.guess > 0 && R == 1) guess_experts(x_dst, true, ko.guess & 15);
+    guess_experts(x_dst, true);
     in_raw[0] = rv.b.attn_in;
     in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
     in_raw[2] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(2) * R * H;
     q_staged = fuse_q_norm;
+    group_staged = group_norm;
   } else {
     if (has_pending) {
       finish_residual_read();
       flush_pending_post_conv(ps, false);
     }
     const float* cur_x = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
+    if (R > 1) guess_experts(cur_x, false);
     in_raw[0] = in_raw[1] = in_raw[2] = cur_x;
     if (a.res_query) {
       const int nq = a.res_queries();
@@ -2040,8 +2268,19 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
         attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
                           !ps.round && ko.attn_res_lean);
       } else {
-        attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
-                     !ps.round && ko.attn_res_lean);
+        MixPlanes mp;
+        bool planes = msg16 && attn_res_mix_planes_takes(rv.b.res_bank, cur_x, a.res_query, rv.b.attn_in, R, H, L);
+        for (int q = 0; q < nq && planes; ++q) {  // behind the messages' planes
+          mp.unit[q] = loop_plane(3 + q, R, H, rv.b.ctrl_cat, L);
+          planes = mp.unit[q] != nullptr;
+        }
+        if (planes) {
+          attn_res_mix_planes(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, mp, st);
+          for (int j = 0; j < 3; ++j) cur16[j] = mp.unit[is_swa ? 0 : j];
+        } else {
+          attn_res_mix(rv.b.res_bank, ps.res->res_n, cur_x, a.res_query, nq, R, H, rv.b.attn_in, st,
+                       !ps.round && ko.attn_res_lean);
+        }
       }
       in_raw[0] = rv.b.attn_in;
       in_raw[1] = is_swa ? rv.b.attn_in : rv.b.attn_in + size_t(R) * H;
@@ -2058,32 +2297,48 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       float* dst = j == 0 && in_raw[1] == rv.b.attn_in ? rv.b.ctrl_cat : rv.b.attn_in + size_t(j) * R * H;
       gates[j] = loop_gate(a.loop_ctrl[j], in_raw[j], rv.b.loop_msg + size_t(j) * R * H, dst);
     }
-    loop_control(gates, 3, R, H, a.loop_rank, rv.b.ctrl_scratch, st);
+    loop_control(gates, 3, R, H, a.loop_rank, rv.b.ctrl_scratch, L);
     for (int j = 0; j < 3; ++j) in_raw[j] = gates[j].out;
   } else if (a.loop_rank > 0) {
-    // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.
-    for (int j = 2; j >= 0; --j) {
-      const float* msg = rv.b.loop_msg + size_t(j) * R * H;
-      if (j == 0 && fused) {
-        if (ko.proj_norm_q8 && !ps.round && R > 16 && H % 32 == 0 && a.stacked_qgr && !a.lora &&
-            a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() &&
-            loop_up_fused(a.loop_ctrl[0], rv.b.ctrl_gate, in_raw[0], msg, rv.b.ctrl_gf, R, H, a.loop_rank, true, L)) {
-          apply_loop_ctrl_down(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], rv.b.ctrl_cat, rv.b.ctrl_gate,
-                               true, L);
-          loop_ctrl_up_apply(rv.b.ctrl_gate, a.loop_ctrl[0].gain_forget.w, a.loop_rank, in_raw[0], msg, R, H,
-                             rv.b.ctrl_gf, L.st);
-          rmsnorm_split(rv.b.ctrl_gf, H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps, R, H, L, true);
-          q_staged = true;
+    // Option loop_ctrl_stack: the three controllers together, q's applied rows in ctrl_gf (its norm below), k's and
+    // v's where their inputs were mixed.
+    // (the mixes' planes all or none: the stack norms what is missing into ctrl_cat from its first place)
+    LoopCtl ctl[3];
+    for (int j = 0; j < 3; ++j)
+      ctl[j] = {&a.loop_ctrl[j], in_raw[j], rv.b.loop_msg + size_t(j) * R * H,
+                j == 0 ? rv.b.ctrl_gf : rv.b.attn_in + size_t(j) * R * H, cur16[j],
+                cur16[j] ? msg16 + size_t(j) * R * H : nullptr};
+    if (fused && apply_loop_ctrls(ctl, 3, R, H, a.loop_rank, rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf, L)) {
+      for (int j = 0; j < 3; ++j) in_raw[j] = ctl[j].out;
+      s->m->loop_together.fetch_add(1, std::memory_order_relaxed);
+      if (cur16[0]) s->m->loop_mix_planes.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      s->m->loop_each.fetch_add(1, std::memory_order_relaxed);
+      // Reverse order so when is_swa shares in_raw[0..2] == attn_in, j=2,1 read attn_in before j=0 overwrites it.
+      for (int j = 2; j >= 0; --j) {
+        const float* msg = rv.b.loop_msg + size_t(j) * R * H;
+        if (j == 0 && fused) {
+          if (ko.proj_norm_q8 && !ps.round && R > 16 && H % 32 == 0 && a.stacked_qgr && !a.lora &&
+              a.w_qgr.q8_inputs() && a.w_sink.q8_inputs() &&
+              loop_up_fused(a.loop_ctrl[0], rv.b.ctrl_gate, in_raw[0], msg, rv.b.ctrl_gf, R, H, a.loop_rank, true,
+                            L)) {
+            apply_loop_ctrl_down(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], rv.b.ctrl_cat, rv.b.ctrl_gate,
+                                 true, L);
+            loop_ctrl_up_apply(rv.b.ctrl_gate, a.loop_ctrl[0].gain_forget.w, a.loop_rank, in_raw[0], msg, R, H,
+                               rv.b.ctrl_gf, L.st);
+            rmsnorm_split(rv.b.ctrl_gf, H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps, R, H, L, true);
+            q_staged = true;
+          } else {
+            apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
+                                 rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
+            q_normed = true;
+          }
         } else {
-          apply_loop_ctrl_norm(in_raw[0], msg, R, H, a.loop_rank, a.loop_ctrl[0], a.q_norm_in, rv.b.ctrl_cat,
-                               rv.b.ctrl_gate, rv.b.ctrl_gf, rv.b.h, H, L);
-          q_normed = true;
+          float* dst = rv.b.attn_in + size_t(j) * R * H;
+          apply_loop_ctrl(in_raw[j], msg, R, H, a.loop_rank, a.loop_ctrl[j], rv.b.ctrl_cat, rv.b.ctrl_gate,
+                          rv.b.ctrl_gf, dst, fused, L);
+          in_raw[j] = dst;
         }
-      } else {
-        float* dst = rv.b.attn_in + size_t(j) * R * H;
-        apply_loop_ctrl(in_raw[j], msg, R, H, a.loop_rank, a.loop_ctrl[j], rv.b.ctrl_cat, rv.b.ctrl_gate, rv.b.ctrl_gf,
-                        dst, fused, L);
-        in_raw[j] = dst;
       }
     }
   }
@@ -2114,8 +2369,9 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
   // bits and its companion as three bf16 parts.  One launch writes the staged input rows for both GEMMs.
   auto project_pair = [&](const float* x, const Norm& n, const Lin& w, int cols, float* out, int ld_out,
                           const Lin& companion, int companion_cols, float* companion_out) {
-    const bool both_q8 = round_q8 && H % 32 == 0 && w.q8_inputs() && companion.q8_inputs();
-    const bool dual = !both_q8 && round_q8 && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
+    const bool both_q8 = round_q8 && !wide && H % 32 == 0 && w.q8_inputs() && companion.q8_inputs();
+    const bool dual =
+        !both_q8 && round_q8 && !wide && w.q8_inputs() && gemm_reads_split(rv.b.h, H, companion, H, L);
     if (both_q8 || dual) {
       if (both_q8) rmsnorm_split(x, H, n.w, n.offset, n.eps, R, H, L, true);
       else rmsnorm_q8_split(x, H, n.w, n.offset, n.eps, R, H, L);
@@ -2143,16 +2399,13 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                            same_norm(a.q_norm_in, a.v_norm_in);
   // K and V weights in 8 bits only: their norms then write the side scratch's q8 rows, never the bf16 split rows
   // the q path's GEMMs share (rmsnorm_split of other weights writes the scratch's planes).
-  const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && a.conv <= 64 &&
-                         a.w_k.q8_inputs() && a.w_v.q8_inputs() &&
+  const bool kv_beside = ko.side_kv && ps.round && is_swa && fused && H % 64 == 0 && round_q8 && !wide &&
+                         a.conv <= 64 && a.w_k.q8_inputs() && a.w_v.q8_inputs() && !grouped &&
                          !kv_shares_q && L.side && L.side->st && ko.side_stream && !q_normed;
   if (kv_beside) {
     // The side's 8-bit rows in the GLU's buffers (Launch::glu), which no attention block uses: the q path's
     // rows stay in q8 while the K and V norms write theirs.
-    Scratch side_scr = side_scratch(*L.scratch);
-    side_scr.q8 = side_scr.q8_glu;
-    side_scr.q8_scale = side_scr.q8_glu_scale;
-    side_scr.q8_sums = side_scr.q8_glu_sums;
+    Scratch side_scr = glu_inputs(side_scratch(*L.scratch));
     Launch on = L;
     on.st = L.side->st;
     on.scratch = &side_scr;
@@ -2165,7 +2418,33 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     CK(cudaEventRecord(L.side->join, on.st));
   }
 
-  if (q_staged) {
+  if (grouped) {
+    // One input where q, k and v read one row through one norm (the boundary's kernel may have staged it), else q's,
+    // k's and v's rows through their norms in one launch, one input after the other.
+    const int inputs = kv_shares_q ? 1 : kRoundGroupInputs;
+    if (group_staged) {  // (the boundary's kernel wrote the one input's rows)
+    } else if (inputs == 1) {
+      rmsnorm_split(in_raw[0], H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps, R, H, L, true);
+    } else {
+      const NormRows in[kRoundGroupInputs] = {
+          {in_raw[0], H, a.q_norm_in.w, a.q_norm_in.offset, a.q_norm_in.eps},
+          {in_raw[1], H, a.k_norm_in.w, a.k_norm_in.offset, a.k_norm_in.eps},
+          {in_raw[2], H, a.v_norm_in.w, a.v_norm_in.offset, a.v_norm_in.eps}};
+      rmsnorm_q8_inputs(in, kRoundGroupInputs, R, H, L);
+    }
+    // The outputs where the block's kernels read them: q|gate|rel, the sink, K and V before their ShortConv (which
+    // rel_attn_prep runs: a.conv <= 64) and a global block's dynamic taps, K's then V's.
+    const int k_in = inputs == 1 ? 0 : 1, v_in = inputs == 1 ? 0 : 2, taps = nkv * a.conv;
+    RoundGroupRun runs[kRoundGroupRuns];
+    int n = 0;
+    runs[n++] = {a.w_qgr.blk[0], 0, rv.b.proj, rv.ld_proj};
+    runs[n++] = {a.w_sink.blk[0], 0, rv.b.sink, nh};
+    runs[n++] = {a.w_k.blk[0], k_in, rv.b.kv_conv, kv_dim};
+    if (!is_swa) runs[n++] = {a.w_k_conv_proj.blk[0], k_in, rv.b.kv_dyn, taps};
+    runs[n++] = {a.w_v.blk[0], v_in, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim};
+    if (!is_swa) runs[n++] = {a.w_v_conv_proj.blk[0], v_in, rv.b.kv_dyn + size_t(R) * taps, taps};
+    gemm_group(runs, n, inputs, H, R, L, group_asked);
+  } else if (q_staged) {
     launch_pair_presplit(a.w_qgr, 2 * q_dim + nh * dr, rv.b.proj, rv.ld_proj, a.w_sink, nh, rv.b.sink);
   } else if (q_normed) {
     if (a.stacked_qgr) {
@@ -2208,7 +2487,8 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     if (reuse_q) {
       gemm_presplit(w, kv_dim, H, raw_dst, kv_dim, R, false, L);
     } else if (is_swa) {
-      norm_project(x, rv.b.h, raw_dst, kv_dim, R, n, w, kv_dim, H, L, fused && H % 64 == 0);
+      norm_project(x, rv.b.h, raw_dst, kv_dim, R, n, w, kv_dim, H, L,
+                   fused && H % 64 == 0 && (R <= FLYX_MAX_ROWS || !ps.round || (wide && w.q8_inputs())));
     } else {
       dyn = dyn_dst;
       project_pair(x, n, w, kv_dim, raw_dst, kv_dim, taps, nkv * a.conv, dyn);
@@ -2219,17 +2499,16 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                  kv_dim, R, ldu);
     }
     if (!fuse_kv_sc) {
-      shortconv_pass(rv.b.act, kv_dim, conv, dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep, rep_stride,
-                     kSlotCur, offset, sc.channels, kv_dim, a.conv, nkv, s->P, R, rv.b.kv_conv + size_t(R) * offset,
-                     kv_dim, st, false, nullptr, fast_sc);
+      shortconv_rows(ps, a.sconv, rv.b.act, kv_dim, conv, dyn, nkv, offset, kv_dim, a.conv,
+                     rv.b.kv_conv + size_t(R) * offset, kv_dim, false, nullptr, fast_sc, false);
     }
   };
   float* k_dyn = is_swa ? nullptr : rv.b.kv_dyn;
   float* v_dyn = is_swa ? nullptr : (fuse_kv_sc ? rv.b.kv_dyn + size_t(R) * nkv * a.conv : rv.b.kv_dyn);
   if (kv_beside) {
     CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
-  } else if (reuse_q && fuse_kv_sc && !a.lora && ko.side_kv && ps.round && L.side && L.side->st && ko.side_stream &&
-             L.scratch) {
+  } else if (!grouped && reuse_q && fuse_kv_sc && !a.lora && ko.side_kv && ps.round && L.side && L.side->st &&
+             ko.side_stream && L.scratch) {
     // Both K and V (each narrow, e.g. 1024 cols) read the same staged q8 rows and write disjoint kv_conv slices:
     // running V on the side stream beside K (with side_scratch's own split counters) saturates the GPU in one wave.
     Scratch side_scr = side_scratch(*L.scratch);
@@ -2243,27 +2522,31 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     CK(cudaEventRecord(L.side->join, on.st));
     gemm_presplit(a.w_k, kv_dim, H, rv.b.kv_conv, kv_dim, R, false, L);
     CK(cudaStreamWaitEvent(L.st, L.side->join, 0));
-  } else {
+  } else if (!grouped) {
     project_kv(in_raw[1], a.k_norm_in, a.w_k, a.w_k_conv_proj, a.k_conv, 0, k_dyn, kRelLoraK);
     project_kv(in_raw[2], a.v_norm_in, a.w_v, a.w_v_conv_proj, a.v_conv, kv_dim, v_dyn, kRelLoraV);
   }
 
   const KvBuf& kb = s->kv[size_t(a.kv)];
   KvRef kv = kb.ref();
-  // Stage aligned 16-row prefill Strata writes in dead device memory (rv.b.act) and flush contiguously
-  // via cudaMemcpyAsync instead of scattering 4-byte writes across PCIe into host-pinned Strata buffers.
-  const bool stage_strata =
-      !ps.round && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0 && R >= 16 && (R & 15) == 0 &&
-      (s->position & 15) == 0;
+  // A prompt pass's writes to a Strata copy in host memory: staged in dead device memory (rv.b.act) and flushed
+  // contiguously via cudaMemcpyAsync instead of scattering 4-byte writes across PCIe into host-pinned Strata buffers.
+  // The copy keeps the words of 16 positions together, so the staging holds whole groups of 16 from the pass's first
+  // (stage_base); a pass that starts or ends inside a group first takes that group's words from the host, and what it
+  // flushes for the positions it does not write is what was there.
+  const bool stage_strata = !ps.round && rv.b.act && kb.kq && kb.kq_host && kb.kq == kb.kq_host && kb.ring == 0;
   const bool stage_grids = kb.copy_hosted;
-  const size_t q_words = size_t(R) * size_t(nkv) * size_t(kb.words);
-  const size_t grid_cnt = size_t(R) * size_t(nkv);
+  const int stage_base = s->position & ~15, stage_lead = s->position & 15;
+  const int stage_groups = (stage_lead + R + 15) / 16;
+  const size_t group_words = size_t(16) * size_t(nkv) * size_t(kb.words);
+  const size_t q_words = size_t(stage_groups) * group_words;
+  const size_t grid_cnt = size_t(stage_lead + R) * size_t(nkv);
   const size_t need_bytes =
       2 * q_words * sizeof(uint32_t) + (stage_grids ? 2 * grid_cnt * sizeof(__half2) : 0);
   const bool use_stage = stage_strata && need_bytes <= size_t(R) * size_t(rv.ld_act) * sizeof(float);
   uint32_t *stg_kq = nullptr, *stg_vq = nullptr;
   __half2 *stg_kqs = nullptr, *stg_vqs = nullptr;
-  const size_t goff = size_t(s->position) * size_t(nkv);
+  const size_t goff = size_t(stage_base) * size_t(nkv);
   if (use_stage) {
     stg_kq = reinterpret_cast<uint32_t*>(rv.b.act);
     stg_vq = stg_kq + q_words;
@@ -2278,16 +2561,27 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
       kv.kqs = kb.kqs + goff;
       kv.vqs = kb.vqs + goff;
     }
+    const size_t woff = strata_words_at(stage_base, 0, nkv, kb.words);
+    auto from_host = [&](int group) {
+      const size_t at = size_t(group) * group_words;
+      CK(cudaMemcpyAsync(stg_kq + at, kb.kq + woff + at, group_words * sizeof(uint32_t), cudaMemcpyDefault, st));
+      CK(cudaMemcpyAsync(stg_vq + at, kb.vq + woff + at, group_words * sizeof(uint32_t), cudaMemcpyDefault, st));
+    };
+    const bool ends_inside = ((stage_lead + R) & 15) != 0;
+    if (stage_lead) from_host(0);
+    if (ends_inside && (stage_groups > 1 || !stage_lead)) from_host(stage_groups - 1);
   }
   // The output projection's 8-bit rows from the attention's last kernel (a warp a group of 32 within a head); a
   // round that reads a low-bit copy ends in that copy's attention, which writes float32 rows.
-  const bool q8_out = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 && !ps.reads_copy(kb);
+  bool q8_out = round_q8 && a.w_o.q8_inputs() && hd % 32 == 0 &&
+                (!wide || size_t(R) * q_dim <= L.scratch->q8_round_cap) && !ps.reads_copy(kb);
   const KvShortConv kv_sc{a.k_conv, a.v_conv, k_dyn, v_dyn, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
                           rep_stride, kSlotCur, sc.channels, a.conv};
   const int swa_span = kb.swa_ring ? std::max(1, kb.ring - a.window) : R;
   const bool chunk_swa = !ps.round && kb.swa_ring && R > swa_span && !fuse_kv_sc && !use_stage && !kb.vk &&
                          !ps.reads_copy(kb) && !q8_out;
-  const bool split = !chunk_swa && fused && !a.w_o.q8_inputs() && q_dim % 64 == 0;
+  bool split = !chunk_swa && fused && !wide && !a.w_o.q8_inputs() && q_dim % 64 == 0 &&
+               (R <= FLYX_MAX_ROWS || !ps.round);
   // Option attn_out_q8 (prompt passes): the flash kernel writes those 8-bit rows as well (not across prefill windows
   // or sliding-window sub-chunks, whose float32 rows the out projection quantizes to the same bits).
   bool q8_flash = false;
@@ -2306,7 +2600,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                            !kv.kq && !kv.host_writes && kv.scale_split == INT32_MAX && kb.ring > a.window &&
                            kb.sink == 0 && kv.ring_pad == 0 && !kb.copy_hosted && rv.b.act &&
                            lin_need <= size_t(R) * size_t(rv.ld_act) * sizeof(float);
-  if (use_lin_swa) {
+  if (ps.batch) {
+    // A round of several sequences (regions/batch_rel.cpp): its attention writes the out projection's input rows as
+    // q8_out and split say where one launch attends every sequence's rows, else float32 rows for that projection.
+    if (!rel_attn_seqs(ps, a, k_dyn, v_dyn, fuse_kv_sc, fused, q8_out, split)) q8_out = split = false;
+  } else if (use_lin_swa) {
     KvRef lin_kv = kv;
     lin_kv.ring = 0;
     lin_kv.sink = 0;
@@ -2380,15 +2678,16 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     rel_attn_prep(rv.b.proj, rv.ld_proj, rv.b.kv_conv, kv_dim, rv.b.kv_conv + size_t(R) * kv_dim, kv_dim,
                   rv.b.proj + 2 * q_dim, rv.ld_proj, a.q_clip_w, a.rel_clip_w, a.qk_clip, a.rel_clip, a.eps,
                   a.log_scale_floor, a.log_scale_alpha, nh, nkv, hd, dr, R, s->P, kPosPosition, is_swa, rv.b.qbuf,
-                  rv.b.rel_q, kv, st, 0, use_stage ? s->position : 0, fuse_kv_sc ? &kv_sc : nullptr,
+                  rv.b.rel_q, kv, st, 0, use_stage ? stage_base : 0, fuse_kv_sc ? &kv_sc : nullptr,
                   ko.attn_prep_warp && !ps.round);
     if (use_stage) {
-      const size_t woff = strata_words_at(s->position, 0, nkv, kb.words);
+      const size_t woff = strata_words_at(stage_base, 0, nkv, kb.words);
       CK(cudaMemcpyAsync(kb.kq + woff, stg_kq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
       CK(cudaMemcpyAsync(kb.vq + woff, stg_vq, q_words * sizeof(uint32_t), cudaMemcpyDefault, st));
-      if (stage_grids) {
-        CK(cudaMemcpyAsync(kb.kqs + goff, stg_kqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
-        CK(cudaMemcpyAsync(kb.vqs + goff, stg_vqs, grid_cnt * sizeof(__half2), cudaMemcpyDefault, st));
+      if (stage_grids) {  // a position's own grid: the pass's positions alone
+        const size_t lead = size_t(stage_lead) * size_t(nkv), cnt = size_t(R) * size_t(nkv);
+        CK(cudaMemcpyAsync(kb.kqs + goff + lead, stg_kqs + lead, cnt * sizeof(__half2), cudaMemcpyDefault, st));
+        CK(cudaMemcpyAsync(kb.vqs + goff + lead, stg_vqs + lead, cnt * sizeof(__half2), cudaMemcpyDefault, st));
       }
     }
 
@@ -2402,10 +2701,15 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                    a.w_o.q8_inputs() && hd % 32 == 0 && dr <= 64 && !ps.reads_copy(kb) &&
                    ko.attention != kAttnSplit && ((kb.vk && !direct_kv) ? kb.staged() : kb.ref()).fp8();
         if (kb.vk && !direct_kv) s->stage_before(kb, 0, R, st);
+        // A prompt pass far into a global layer lends its rows' softmax state to the far key tiles' kernel (option
+        // attn_far_tiles).
+        RelWindow lent;
+        if (!ps.round && rv.b.attn_state && rel_far_pass(L, s->position, R, a.rel_extent, a.window))
+          lent.far_state = rv.b.attn_state;
         rel_attention(rv.b.qbuf, rv.b.rel_q, (kb.vk && !direct_kv) ? kb.staged() : kb.ref(), a.rel_bias, rv.b.sink,
                       nh, rv.b.proj + q_dim, rv.ld_proj, nh, nkv, hd, dr, a.rel_extent, a.window, R, s->P,
                       split || q8_out || q8_flash ? nullptr : rv.b.act, q_dim, rv.b.part,
-                      ps.round ? kRoundSplits : kPrefillSplits, L, 0, {}, q8_out || q8_flash);
+                      ps.round ? kRoundSplits : kPrefillSplits, L, 0, lent, q8_out || q8_flash);
         if (kb.vk && !direct_kv) s->stage_after(kb, st);
       }
     }
@@ -2444,6 +2748,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     }
   }
 
+  ask_experts(false);
   probe_stage(ps, "attn_o", st);
   if (split || q8_out || q8_flash) gemm_presplit(a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
   else gemm(rv.b.act, q_dim, a.w_o, H, q_dim, rv.b.post_raw, H, R, false, L);
@@ -2451,6 +2756,7 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     const int col = 0;
     lora_after(rv, a.lora, a.lora.a_out, kRelLoraO, 1, &H, &col, rv.b.act, q_dim, rv.b.post_raw, H, R, ldu);
   }
+  ask_experts(true);
 
   finish_residual_read();
   if (boundary_round && ps.res && a.post_conv && rv.b.post_out && H <= 5120) {
@@ -2479,13 +2785,11 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     const size_t row_bytes = size_t(R) * size_t(H) * sizeof(float);
     CK(cudaMemcpyAsync(rv.b.res_bank + size_t(ps.res->res_n) * R * H, x_cur, row_bytes, cudaMemcpyDeviceToDevice, st));
     ++ps.res->res_n;
-    shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, false, nullptr,
-                   fast_sc);
+    shortconv_rows(ps, a.sconv, rv.b.post_raw, H, a.post_conv, nullptr, 0, 2 * kv_dim, H, a.conv, x_cur, H, false,
+                   nullptr, fast_sc, false);
   } else {
-    shortconv_pass(rv.b.post_raw, H, a.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, 2 * kv_dim, sc.channels, H, a.conv, 0, s->P, R, x_cur, H, st, true, nullptr,
-                   fast_sc);
+    shortconv_rows(ps, a.sconv, rv.b.post_raw, H, a.post_conv, nullptr, 0, 2 * kv_dim, H, a.conv, x_cur, H, true,
+                   nullptr, fast_sc, false);
   }
 }
 
@@ -2581,7 +2885,9 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   cudaStream_t st = rv.L.st;
   probe_stage(ps, "ple", st);
   if (b.table) {
-    ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
+    // (A round of several sequences: each one's rows through its own token window, regions/batch_hc.cpp.)
+    if (ps.batch) ple_hash_seqs(ps, b);
+    else ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
   } else if (ps.res && s->ple_side.st && st == s->st) {
     if (!ps.res->ple_prefetched || ps.res->ple_prefetched_state != b.state) {
@@ -2643,6 +2949,7 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   hc_rmsnorm(buf.hc_wide, W, b.nq.w, b.nq.offset, b.nq.eps, buf.hc_norm, W, R, C, H, st);
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
   hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st);
+  if (ps.batch) return ple_convolve_seqs(ps, b);  // (each sequence's rows through its own token window)
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
   const int next = !ps.round ? kSlotCur : ps.width() == 0 ? kSlotNext : -1;
   ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round, next,
@@ -3255,6 +3562,12 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const Launch& L = rv.L;
   probe_stage(ps, "moe_router", st);
   const int ldu = s->m->need.lora;
+  // A wide round's rows (wide_round_rows) take the fused layer of a block that keeps it for them
+  // (MoeBlock::wide_fused: no paged expert groups, no adapter): its boundary, its norm in 8 bits and, on the rows
+  // the norm staged, the fused gate|up where its tasks are whole experts, else the pair as the generic layer runs it.
+  // Any other layer of a round of more than FLYX_MAX_ROWS rows is the generic one, its boundary too.
+  const bool wide = ps.round && R > FLYX_MAX_ROWS;
+  if (wide && fused_boundary && !(wide_round_rows(ps, R) && f.wide_fused())) return moe_layer(ps, f, false);
 
   // A fused round's kernels write what the next one reads, where the generic layer stages it from float32 rows in
   // a launch between them: the norm the gate|up GEMM's 8-bit rows beside the router's float32 ones, and that GEMM
@@ -3270,14 +3583,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     ps.res->x_staged_moe_q8 = false;
   }
   const MoeScratch* msc = rv.b.moe_sc.pairs ? &rv.b.moe_sc : nullptr;
-  const bool round_q8 =
-      !f.body_only && !f.separate_gate_up && fused && ps.round && moe_round_q8(f.gate_up, R, K, H, msc, L);
+  const bool round_q8 = !f.body_only && !f.separate_gate_up && fused && ps.round &&
+                        moe_round_q8(f.gate_up, R, K, H, msc, L, wide ? FLYX_MAX_WIDE_ROWS : FLYX_MAX_ROWS);
   bool norm_done = false;
   const float* cur = rv.b.x;
 
   const bool has_pending = ps.res && ps.res->pending.post_raw != nullptr;
-  const bool can_fuse_sub = has_pending && fused_boundary && ps.round && R <= FLYX_MAX_ROWS && f.res_query &&
-                            rv.b.post_out && H <= 5120 && (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
+  const bool can_fuse_sub = has_pending && fused_boundary && ps.round && f.res_query && rv.b.post_out && H <= 5120 &&
+                            (ps.res->res_n + int(ps.res->pending.res_push) + 1) <= 64;
   if (can_fuse_sub) {
     const PendingPostConv pend = ps.res->pending;
     const SublayerPostConv spc = make_sublayer_post_conv(ps, pend);
@@ -3285,10 +3598,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     float* x_dst = (x_src == rv.b.x) ? rv.b.post_out : rv.b.x;
     SublayerNorm nmode = SublayerNorm::None;
     if (f.loop_rank == 0) nmode = (round_q8 && H % 32 == 0) ? SublayerNorm::MoeQ8 : SublayerNorm::F32;
-    shortconv_res_mix_norm(spc, x_src, x_dst, rv.b.res_bank, ps.res->res_n, f.res_query, 1,
-                           nmode == SublayerNorm::None ? rv.b.attn_in : nullptr, nmode, f.norm.w, f.norm.offset,
-                           f.norm.eps, rv.b.h, H, msc,
-                           moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)), s->P, R, H, L);
+    sublayer_boundary(ps, pend.sconv, spc, x_src, x_dst, f.res_query, 1,
+                      nmode == SublayerNorm::None ? rv.b.attn_in : nullptr, nmode, f.norm.w, f.norm.offset,
+                      f.norm.eps, rv.b.h, msc, moe_q8_mins(f.gate_up) || (f.separate_gate_up && moe_q8_mins(f.up)));
     if (pend.res_push) ++ps.res->res_n;
     ps.res->pending = {};
     ps.res->x_cur = x_dst;
@@ -3315,7 +3627,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   if (s->expert_side.st && (opts(L).warm & 16) && ps.next_attn && ps.round) {
     const RelAttnBlock& a = *ps.next_attn;
     const size_t HH = size_t(a.hidden), kvd = size_t(a.nkv) * a.hd;
-    L2Ranges ctrl, small;  // L2Ranges holds 8 ranges
+    L2Ranges ctrl, small;  // L2Ranges holds 12 ranges
     if (a.loop_rank > 0)
       for (int j = 0; j < 3; ++j) {
         const size_t rk = size_t(a.loop_rank);
@@ -3343,7 +3655,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const float* msg = rv.b.loop_msg + size_t(3) * R * H;
     if (loop_as_round(ps)) {
       const LoopGate gate = loop_gate(f.loop_ctrl, cur, msg, rv.b.attn_in);
-      loop_control(&gate, 1, R, H, f.loop_rank, rv.b.ctrl_scratch, st);
+      loop_control(&gate, 1, R, H, f.loop_rank, rv.b.ctrl_scratch, L);
       cur = rv.b.attn_in;
     } else if (fused) {
       apply_loop_ctrl_norm(cur, msg, R, H, f.loop_rank, f.loop_ctrl, f.norm, rv.b.ctrl_cat, rv.b.ctrl_gate,
@@ -3417,7 +3729,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   } else {
     if (route_pass) linear_f32_pass(router_x, H, f.router.round, E, H, rv.b.proj, E, R, false, st);
     else if (router_presplit || router_staged) gemm_presplit(f.router, E, H, rv.b.proj, E, R, false, L);
-    else gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
+    else if (!gemm_router(router_x, H, f.router, E, H, rv.b.proj, E, R, L))
+      gemm(router_x, H, f.router, E, H, rv.b.proj, E, R, false, L);
     moe_route(rv.b.proj, f.router_bias, R, E, K, f.gating_sigmoid, f.norm_weights, f.norm_eps, f.route_scale,
               rv.b.moe_idx, rv.b.moe_w, L, f.router_logit_b, false, f.expert_scale);
   }
@@ -3897,11 +4210,16 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                  sl_grouped, f.down_b, act8, NextNorm{}, down_q8_ready);
       }
       return;
-    } else if (fused) {
+    } else if (fused && (!wide || (round_q8 && moe_expert_tasks(L, nvfp4_q8_view(gate), R, H)))) {
+      // (a wide round's rows too where the norm staged them in 8 bits and the GEMM takes whole experts as its tasks,
+      // moe_expert_tasks: cuda_bench moe's `fused` rows against its `wide` ones.)
       grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L, q8_in, act_bf16,
                             act8);
     } else {
-      grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L);
+      // (a wide round's fused layer otherwise too, on the rows the norm staged where it did: with the dp4a tile's
+      // tasks of four pairs the pair's GEMM and its SiTU apart are the faster past 16 rows.)
+      act_bf16 = nullptr;
+      grouped = moe_gate_up(moe_in, H, gate, ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L, q8_in);
       adapt_gate_up();
       moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, R * K, st, moe_situ_exact(L, R, f.gate_up));
     }
@@ -3958,21 +4276,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
   }  // end !f.paged_groups.empty()
   if (f.post_conv) {
-    if (fused_boundary && ps.round && R <= FLYX_MAX_ROWS && ps.res && rv.b.post_out && H <= 5120) {
+    if (fused_boundary && ps.round && ps.res && rv.b.post_out && H <= 5120) {
       ps.res->pending = PendingPostConv{rv.b.post_raw, f.post_conv, f.sconv, f.sconv_offset, f.conv, false};
       return;
     }
-    ShortConvBuf& sc = s->sconv[size_t(f.sconv)];
-    const bool direct = ps.round && ps.p->width == 0;
-    const int next_sel = ps.round ? (direct ? kSlotNext : -1) : kSlotCur;
-    const int skip = ps.round && direct ? kSkipIfStopped : kSkipNever;
-    float* rep = ps.round ? sc.replay : nullptr;
-    const size_t rep_stride = ps.round ? sc.r_stride : 0;
     float* x_cur = (ps.res && ps.res->x_cur) ? ps.res->x_cur : rv.b.x;
     const bool fast_sc = !ps.round && fused && opts(L).prefill_proj_fuse;
-    shortconv_pass(rv.b.post_raw, H, f.post_conv, nullptr, sc.win, sc.w_stride, kSlotCur, next_sel, skip, rep,
-                   rep_stride, kSlotCur, f.sconv_offset, sc.channels, H, f.conv, 0, s->P, R, x_cur, H, st, true,
-                   nullptr, fast_sc);
+    shortconv_rows(ps, f.sconv, rv.b.post_raw, H, f.post_conv, nullptr, 0, f.sconv_offset, H, f.conv, x_cur, H, true,
+                   nullptr, fast_sc, false);
   } else if (mlp_y) {
     // Gemma 4's: the experts' output (in h: down_out) normed and added to the MLP's, the sum normed and added to x,
     // x then times the layer's scalar
@@ -4016,32 +4327,23 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   }
 }
 
-void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
-  const RowView& rv = ps.v;
-  auto* s = ps.s;
-  const auto* m = s->m;
-  const int H = b.hidden, R = ps.rows, nkv = b.nkv, hd = b.hd;
-  const int sel = ps.round ? kPosStart : kPosPosition;
+void dspark_context_layers(const flyx_bmodel* m, const DSparkBlock& b, const RowView& rv, int R, const float* feats,
+                           const float* const* taps, const std::function<void()>& ring,
+                           const std::function<void(const DSparkLayer&)>& cache) {
+  const int H = b.hidden, nkv = b.nkv, hd = b.hd;
   cudaStream_t st = rv.L.st;
   const Launch& L = rv.L;
-
-  const bool paged_taps = !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty();
-  const std::vector<const float*> taps =
-      paged_taps ? ps.res->paged_rows->taps_for_block(m->dspark_block) : std::vector<const float*>{};
-  const float* const* tap_ptrs = paged_taps ? taps.data() : nullptr;
-  const float* feats = paged_taps ? nullptr : (rv.b.feats + b.feats_offset);
   auto mix_norm = [&](const float* mix, const Norm& nm) {
-    if (tap_ptrs)
-      dspark_ctx_mix_norm_taps(tap_ptrs, mix, nm.w, nm.eps, b.n_taps, R, H, rv.b.cx, st);
+    if (taps)
+      dspark_ctx_mix_norm_taps(taps, mix, nm.w, nm.eps, b.n_taps, R, H, rv.b.cx, st);
     else
       dspark_ctx_mix_norm(feats, rv.ld_feats, mix, nm.w, nm.eps, b.n_taps, R, H, rv.b.cx, st);
   };
   mix_norm(b.markov_ctx_mix, b.markov_ctx_norm);
-  put_context_ring(ps, rv.b.cx, H);
+  ring();
 
   for (int j = 0; j < b.layers(); ++j) {
     const auto& l = block<DSparkLayer>(m, b.first_layer + j);
-    const KvBuf& kv = s->kv[size_t(l.kv)];
     mix_norm(l.ctx_mix, l.ctx_norm);
     if (l.stacked_ctx_kv) {
       gemm(rv.b.cx, H, l.w_ctx_kv, 2 * nkv * hd, H, rv.b.ckv, rv.ld_ckv, R, false, L);
@@ -4049,6 +4351,26 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
       gemm(rv.b.cx, H, l.w_k_ctx, nkv * hd, H, rv.b.ckv, rv.ld_ckv, R, false, L);
       gemm(rv.b.cx, H, l.w_v_ctx, nkv * hd, H, rv.b.ckv + nkv * hd, rv.ld_ckv, R, false, L);
     }
+    cache(l);
+  }
+}
+
+void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
+  const RowView& rv = ps.v;
+  auto* s = ps.s;
+  const auto* m = s->m;
+  const int H = b.hidden, R = ps.rows, nkv = b.nkv, hd = b.hd;
+  const int sel = ps.round ? kPosStart : kPosPosition;
+  cudaStream_t st = rv.L.st;
+
+  const bool paged_taps = !ps.round && ps.res && ps.res->paged_rows && !ps.res->paged_rows->tap_ptrs.empty();
+  const std::vector<const float*> taps =
+      paged_taps ? ps.res->paged_rows->taps_for_block(m->dspark_block) : std::vector<const float*>{};
+  const float* const* tap_ptrs = paged_taps ? taps.data() : nullptr;
+  const float* feats = paged_taps ? nullptr : (rv.b.feats + b.feats_offset);
+  auto put_ring = [&] { put_context_ring(ps, rv.b.cx, H); };
+  auto put_cache = [&](const DSparkLayer& l) {
+    const KvBuf& kv = s->kv[size_t(l.kv)];
     if (!ps.round && kv.ring > 0 && R > kv.ring) {
       for (int r0 = 0; r0 < R; r0 += kv.ring) {
         const int cnt = std::min(kv.ring, R - r0);
@@ -4060,6 +4382,41 @@ void dspark_context(const Pass& ps, const DSparkBlock& b, bool /*fused*/) {
       draft_ctx_kv(rv.b.ckv, rv.ld_ckv, l.k_ctx_norm.w, l.k_ctx_norm.eps, b.theta, 1, nkv, hd, R, s->P, sel, ps.round,
                    kv.k16(0), kv.v16(0), kv.layer_stride, st, kv.ring);
     }
+  };
+  dspark_context_layers(m, b, rv, R, feats, tap_ptrs, put_ring, put_cache);
+}
+
+void dspark_layers(const flyx_bmodel* m, const DSparkBlock& b, const DSparkRows& r, const Launch& L, bool fused,
+                   const std::function<void(const DSparkLayer&)>& attend) {
+  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter, R = r.rows;
+  const int q_dim = nh * hd, nqkv = (nh + 2 * nkv) * hd;
+  cudaStream_t st = L.st;
+  for (int j = 0; j < b.layers(); ++j) {
+    const auto& l = block<DSparkLayer>(m, b.first_layer + j);
+    if (l.stacked_qkv) {
+      norm_project(r.x, r.h, r.proj, r.ld_proj, R, l.norm, l.w_qkv, nqkv, H, L, fused);
+    } else {
+      rmsnorm(r.x, H, l.norm.w, l.norm.offset, l.norm.eps, r.h, H, R, H, st);
+      gemm(r.h, H, l.w_q, q_dim, H, r.proj, r.ld_proj, R, false, L);
+      gemm(r.h, H, l.w_k, nkv * hd, H, r.proj + q_dim, r.ld_proj, R, false, L);
+      gemm(r.h, H, l.w_v, nkv * hd, H, r.proj + (nh + nkv) * hd, r.ld_proj, R, false, L);
+    }
+    attend(l);
+    gemm(r.act, q_dim, l.w_o, H, q_dim, r.x, H, R, true, L);
+    if (l.stacked_gu) {
+      norm_project(r.x, r.h, r.proj, r.ld_proj, R, l.post_norm, l.w_gu, 2 * I, H, L, fused);
+    } else {
+      rmsnorm(r.x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, r.h, H, R, H, st);
+      gemm(r.h, H, l.w_gate, I, H, r.proj, r.ld_proj, R, false, L);
+      gemm(r.h, H, l.w_up, I, H, r.proj + I, r.ld_proj, R, false, L);
+    }
+    if (fused) {
+      swiglu_split(r.proj, r.ld_proj, I, R, L, l.w_down.q8_inputs());
+      gemm_presplit(l.w_down, H, I, r.x, H, R, true, L);
+    } else {
+      swiglu(r.proj, r.ld_proj, I, r.act, r.ld_act, R, st);
+      gemm(r.act, r.ld_act, l.w_down, H, I, r.x, H, R, true, L);
+    }
   }
 }
 
@@ -4070,8 +4427,8 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
   const auto& head = block<HeadBlock>(m, b.head);
   const int total = total_width > 0 ? total_width : width;
   const int B = std::min(b.block, total + 1);
-  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd, I = b.inter;
-  const int V = head.vocab, Rk = b.markov_rank, nqkv = (nh + 2 * nkv) * hd;
+  const int H = b.hidden, nh = b.nh, nkv = b.nkv, hd = b.hd;
+  const int V = head.vocab, Rk = b.markov_rank;
   const int nr_total = std::min(total, B - 1);
   const int nr_end = std::min(width, nr_total);
   const bool two_stage = draft_head_additive_ready(head, b.markov_w2, b.markov_coarse, Rk);
@@ -4086,67 +4443,86 @@ void dspark_draft(flyx_seq* s, const DSparkBlock& b, int width, const Launch& L,
                       Rk, st);
 
     const float scale = 1.f / std::sqrt(float(hd));
-    for (int j = 0; j < b.layers(); ++j) {
-      const auto& l = block<DSparkLayer>(m, b.first_layer + j);
+    const DSparkRows rows{s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, s->ds_act, s->ld_ds_act, B};
+    dspark_layers(m, b, rows, L, fused, [&](const DSparkLayer& l) {
       const KvBuf& kv = s->kv[size_t(l.kv)];
       const int eff_win = l.window > 0 ? l.window : kv.window;
-      if (l.stacked_qkv) {
-        norm_project(s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, B, l.norm, l.w_qkv, nqkv, H, L, fused);
-      } else {
-        rmsnorm(s->ds_x, H, l.norm.w, l.norm.offset, l.norm.eps, s->ds_h, H, B, H, st);
-        gemm(s->ds_h, H, l.w_q, nh * hd, H, s->ds_proj, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_k, nkv * hd, H, s->ds_proj + nh * hd, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_v, nkv * hd, H, s->ds_proj + (nh + nkv) * hd, s->ld_ds_proj, B, false, L);
-      }
       attn_prep(s->ds_proj, s->ld_ds_proj, 0, nh * hd, (nh + nkv) * hd, l.q_norm.w, l.k_norm.w, l.q_norm.offset,
                 l.q_norm.eps, b.theta, hd, nh, nkv, hd, B, s->P, kPosPosition, false, s->ds_q, kv.draft_ref(0), st);
       dspark_block_attention(s->ds_q, kv.k16(0), kv.v16(0), nh, nkv, hd, B, eff_win, scale, s->P, s->ds_act, nh * hd,
                              s->own.part, kRoundSplits, L, kv.ring);
-      gemm(s->ds_act, nh * hd, l.w_o, H, nh * hd, s->ds_x, H, B, true, L);
-      if (l.stacked_gu) {
-        norm_project(s->ds_x, s->ds_h, s->ds_proj, s->ld_ds_proj, B, l.post_norm, l.w_gu, 2 * I, H, L, fused);
-      } else {
-        rmsnorm(s->ds_x, H, l.post_norm.w, l.post_norm.offset, l.post_norm.eps, s->ds_h, H, B, H, st);
-        gemm(s->ds_h, H, l.w_gate, I, H, s->ds_proj, s->ld_ds_proj, B, false, L);
-        gemm(s->ds_h, H, l.w_up, I, H, s->ds_proj + I, s->ld_ds_proj, B, false, L);
-      }
-      if (fused) {
-        swiglu_split(s->ds_proj, s->ld_ds_proj, I, B, L, l.w_down.q8_inputs());
-        gemm_presplit(l.w_down, H, I, s->ds_x, H, B, true, L);
-      } else {
-        swiglu(s->ds_proj, s->ld_ds_proj, I, s->ds_act, s->ld_ds_act, B, st);
-        gemm(s->ds_act, s->ld_ds_act, l.w_down, H, I, s->ds_x, H, B, true, L);
-      }
-    }
+    });
 
     // The drafts' logits are softcap(head(hn) + markov_w2(markov) + bias), a step's Markov vector made from the draft
     // before it.  With 1-bit copies of both heads (loader/weights.cpp) the rows' rough head scores are made at once and
     // each step adds its rough Markov scores, picks its candidates from the sum and scores only those exactly on both
     // heads (draft_head_pick_additive_step); picked from the head's rough scores alone, the drafts the Markov head
     // moves up were lost.  Otherwise both heads are read whole: the head once for every row, the Markov head a step.
+    // The rough head scores of one draft are those the row has among several (gemm_sign_rough_rows): a round of
+    // several sequences scores its sequences' rows in one launch (regions/batch_rel.cpp), each what it is here.
     rmsnorm(s->ds_x + H, H, b.norm.w, b.norm.offset, b.norm.eps, s->ds_hn, H, nr_total, H, st);
-    if (two_stage) gemm_sign_rough(s->ds_hn, H, head.coarse, V, H, s->logits, ld, nr_total, L);
+    if (two_stage) gemm_sign_rough_rows(s->ds_hn, H, head.coarse, V, H, s->logits, ld, nr_total, L);
     else draft_logits(head, s->ds_hn, H, s->logits, nr_total, L);
   }
-  for (int step = start; step < nr_end; ++step) {
-    if (b.markov_w1_blk.data) embed_blocks(s->ds_prev, b.markov_w1_blk, Rk, s->ds_joint + Rk, 1, st);
-    else embed(s->ds_prev, b.markov_w1, Rk, s->ds_joint + Rk, 1, st);
-    dspark_markov_pack(s->P, s->ds_state, nullptr, s->ds_hn + size_t(step) * H, s->ring, Rk, H, s->ds_joint, st);
-    gemm(s->ds_joint, 2 * Rk + 2 * H, b.joint_proj, 3 * Rk, 2 * Rk + 2 * H, s->ds_jout, 3 * Rk, 1, false, L);
-    dspark_markov_gate(s->ds_jout, b.joint_proj_b, Rk, s->ds_state, s->ds_markov, st);
-    float* row_logits = s->logits + size_t(step) * ld;
+  DSparkSteps own{};  // its steps in its own buffers
+  own.n = 1;
+  own.seq[0] = s;
+  own.end[0] = nr_end;
+  own.prev = s->ds_prev;
+  own.state = s->ds_state;
+  own.joint = s->ds_joint;
+  own.jout = s->ds_jout;
+  own.markov = s->ds_markov;
+  own.bias = s->ds_bias;
+  dspark_draft_steps(b, own, start, s->ds_hn, s->logits, L);
+}
+
+void dspark_draft_steps(const DSparkBlock& b, const DSparkSteps& g, int start, const float* hn, float* scores,
+                        const Launch& L) {
+  const int n = g.n;
+  if (n < 1 || n > kDraftGroupSeqs) throw std::logic_error("dspark_draft_steps: the sequences of a launch");
+  const auto& head = block<HeadBlock>(g.seq[0]->m, b.head);
+  const int H = b.hidden, V = head.vocab, Rk = b.markov_rank, J = 2 * Rk + 2 * H;
+  const bool two_stage = draft_head_additive_ready(head, b.markov_w2, b.markov_coarse, Rk);
+  const int ld = two_stage ? std::max(V, kDraftPickFloats) : V;
+  cudaStream_t st = L.st;
+  // Several sequences: the two-stage head's rows, the Markov embedding's rows beside the joint rows, and the order
+  // that makes a step's sequences the first ones.
+  int last = 0;
+  DSparkSeqs seqs{};
+  for (int u = 0; u < n; ++u) {
+    const flyx_seq* s = g.seq[u];
+    seqs.e[u] = DSparkSeq{s->P, s->G, s->ring, s->oracle, s->drafts, s->draft_prob, s->draft_margin};
+    last = std::max(last, g.end[u]);
+    if (n > 1 && (!two_stage || !g.w1 || g.end[u] < 1 || (u > 0 && g.end[u] > g.end[u - 1])))
+      throw std::logic_error("dspark_draft_steps: sequences that share no launch");
+  }
+  for (int step = 0, row = 0; step < last; ++step) {
+    // The step's sequences, the first m, and their rows of hn and the scores from `row`.
+    int m = 0;
+    while (m < n && g.end[m] > step) ++m;
+    const float* hn_at = hn + size_t(row) * H;
+    float* row_logits = scores + size_t(row) * ld;
+    row += m;
+    if (step < start) continue;
+    float* w1 = g.w1 ? g.w1 : g.joint + Rk;
+    if (b.markov_w1_blk.data) embed_blocks(g.prev, b.markov_w1_blk, Rk, w1, m, st);
+    else embed(g.prev, b.markov_w1, Rk, w1, m, st);
+    dspark_markov_pack(seqs, 0, m, g.state, g.w1, hn_at, Rk, H, g.joint, st);
+    gemm(g.joint, J, b.joint_proj, 3 * Rk, J, g.jout, 3 * Rk, m, false, L);
+    dspark_markov_gate(g.jout, b.joint_proj_b, Rk, g.state, g.markov, st, m);
     if (two_stage) {
-      draft_head_pick_additive_step(head, s->ds_hn + size_t(step) * H, b.markov_w2, b.markov_coarse, b.markov_w2_b,
-                                    s->ds_markov, Rk, b.softcap, row_logits, ld, s->ds_bias, 1, s->ds_prev, nullptr,
-                                    s->draft_prob + step, s->draft_margin + step, L, s->P, 1 + step, s->G);
-    } else {
-      gemm(s->ds_markov, Rk, b.markov_w2, V, Rk, s->ds_bias, V, 1, false, L);
-      dspark_combine_logits(row_logits, s->ds_bias, b.markov_w2_b, V, b.softcap, row_logits, st);
-      topk_rows(row_logits, V, V, 1, s->ds_prev, nullptr, 1, st, s->topv, s->topi, s->top_rows, s->draft_prob + step,
+      draft_head_pick_additive_step(head, hn_at, b.markov_w2, b.markov_coarse, b.markov_w2_b, g.markov, Rk, b.softcap,
+                                    row_logits, ld, g.bias, m, seqs, 0, 1 + step, step, g.prev, L);
+    } else {  // one sequence, both heads read whole
+      flyx_seq* s = g.seq[0];
+      gemm(g.markov, Rk, b.markov_w2, V, Rk, g.bias, V, 1, false, L);
+      dspark_combine_logits(row_logits, g.bias, b.markov_w2_b, V, b.softcap, row_logits, st);
+      topk_rows(row_logits, V, V, 1, g.prev, nullptr, 1, st, s->topv, s->topi, s->top_rows, s->draft_prob + step,
                 s->draft_margin + step);
-      sample_rows(row_logits, V, V, 1, s->P, 1 + step, s->G, nullptr, s->cz, s->ci, s->ds_prev, st);
+      sample_rows(row_logits, V, V, 1, s->P, 1 + step, s->G, nullptr, s->cz, s->ci, g.prev, st);
     }
-    dspark_pick_step(s->P, s->oracle, step, s->ds_prev, s->drafts, st);
+    dspark_pick_step(seqs, 0, m, step, g.prev, st);
   }
 }
 
@@ -4157,21 +4533,31 @@ void head(const Pass& ps, const HeadBlock& h, bool last_only) {
   const int r0 = last_only ? ps.rows - 1 : 0, n = last_only ? 1 : ps.rows;
   cudaStream_t st = rv.L.st;
   if (ps.round && n > FLYX_MAX_ROWS) {
-    // A wide round: the head and the choice 16 rows at a time (the logits hold a round's 16), each row's choice what
-    // a round of 16 makes.  A tree's row chooses at its depth's position and its penalties count its ancestors'
-    // drafts; for the relaxed rules each row's statistics, and each draft's logit in its parent's row (child_logits:
-    // what accept_tree reads of the logits), are kept as the rows go.
+    // A wide round: the choice 16 rows at a time, each row's choice what a round of 16 makes; the head with it (the
+    // logits hold a round's 16), or once for every row where the head is one that scores a wide round's rows at once
+    // (flyx_bmodel::head_once_rows: a packed head in 8 bits, whose launches take them, gemm_blocks_staged; the
+    // session's logits hold them).  A tree's row chooses at its depth's position and its penalties count its
+    // ancestors' drafts; for the relaxed rules each row's statistics, and each draft's logit in its parent's row
+    // (child_logits: what accept_tree reads of the logits), are kept as the rows go.
     const TreeRows* tree = tree_of(ps);
+    const bool once = n <= s->m->head_once_rows;
+    if (once) {
+      head_logits(h, rv, 0, n, ps.cert, s->cert, s->m->opt.kernels);
+      if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, n, h.softcap, st);
+    }
     for (int a = 0; a < n; a += FLYX_MAX_ROWS) {
       const int k = std::min(FLYX_MAX_ROWS, n - a);
-      head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels);
-      if (h.softcap > 0.f) softcap_rows(rv.logits, V, V, k, h.softcap, st);
-      if (ps.pen) penalize_rows(rv.logits, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
-      choose_rows(rv.logits, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
+      float* lg = rv.logits + (once ? size_t(a) * V : 0);
+      if (!once) {
+        head_logits(h, rv, a, k, ps.cert, s->cert, s->m->opt.kernels);
+        if (h.softcap > 0.f) softcap_rows(lg, V, V, k, h.softcap, st);
+      }
+      if (ps.pen) penalize_rows(lg, V, V, k, s->G, s->reply, s->drafts, st, tree, a);
+      choose_rows(lg, V, V, k, s->P, a + 1, s->G, a == 0 ? s->mask : nullptr, s->cz, s->ci, s->argv, s->argi,
                   rv.b.choice + a, st, tree, a);  // the mask is the round's first row's
       if (ps.relaxed) {
-        row_stats(rv.logits, V, V, k, s->G, s->accept_stats + 3 * a, st);
-        child_logits(rv.logits, V, a, k, s->drafts, ps.p->width, tree, s->child_z, st);
+        row_stats(lg, V, V, k, s->G, s->accept_stats + 3 * a, st);
+        child_logits(lg, V, a, k, s->drafts, ps.p->width, tree, s->child_z, st);
       }
     }
     return;

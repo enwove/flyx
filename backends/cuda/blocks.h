@@ -493,6 +493,10 @@ struct RelAttnBlock {
   Lin w_qgr, w_q, w_gate, w_rel;  // stacked {q, gate, rel} when compatible, else separate
   bool stacked_qgr = false;
   Lin w_k, w_v, w_o, w_sink, w_k_conv_proj, w_v_conv_proj;
+  // The input projections (q|gate|rel, sink, k, v and a global block's taps) each one run of packed blocks with 8-bit
+  // inputs, all of one type that one round launch takes together (gemm_blocks_round_group): a round stages each of
+  // the block's inputs once and runs them in that launch.
+  bool in_group = false;
   float *rel_bias = nullptr, *q_clip_w = nullptr, *rel_clip_w = nullptr;
   float *k_conv = nullptr, *v_conv = nullptr, *post_conv = nullptr;
   float *res_query = nullptr, *loop_msg_query = nullptr;
@@ -556,6 +560,14 @@ struct MoeBlock {
   int loop_rank = 0;
   LoopWeights loop_ctrl;
   int sconv = -1, sconv_offset = 0;
+  // Whether a wide round's rows (more than FLYX_MAX_ROWS) take this block's fused layer (regions/layers.cpp:
+  // moe_layer): every expert the GPU's own and none in paged groups, gate|up one matrix, no shared expert or MLP
+  // beside the experts, the block a layer of its own, no adapter.  Any other block runs the generic layer on such
+  // rows.
+  bool wide_fused() const {
+    return !mapped && paged_groups.empty() && !cold_gu && !body_only && !separate_gate_up && !shared_inter &&
+           mlp < 0 && !lora;
+  }
   // Gemma 4's (ABI 91): the router's own input rmsnorm(x) * router_in (router_in: its scale times router_mul times
   // the norm's weight, null: the router reads the experts' normed rows); the routed weights times expert_scale [E];
   // the MLP block `mlp` beside the experts (-1: none); the experts' output normed (post_norm), the sum normed
@@ -691,11 +703,15 @@ struct KvBuf {
   size_t hot_tags = 0;  // slots, all heads
   // Sliding-window caches kept as a ring of `ring` physical slots holding positions via KvRef::slot_of (0: a slot a
   // position): a sliding-window DFlash2 drafter's context (s->dring says what it still holds), and, with `swa_ring`
-  // (copied to host with every checkpoint, rewinds bounded by flyx_seq::rewind_floor), the SWA target layers and
-  // DSpark's (KvSpec::window > 0, or DSpark's Full layer at long contexts) and the MTP layer's at long contexts (its
-  // draft steps attend to its first `sink` positions and its last `window`).
+  // (its sink and the window before the position copied to host with every checkpoint, window_ring_keep; rewinds
+  // bounded by flyx_seq::rewind_floor), the SWA target layers and DSpark's (KvSpec::window > 0, or DSpark's Full layer
+  // at long contexts) and the MTP layer's at long contexts (its draft steps attend to its first `sink` positions and
+  // its last `window`).
   int ring = 0, sink = 0, window = 0;
   bool swa_ring = false;
+  // Its entries a position behind the sequence's (the MTP layer's: a draft step at p writes entry p - 1, inside the
+  // window before p).
+  bool lags = false;
   void* ckp_k[FLYX_CHECKPOINTS]{};
   void* ckp_v[FLYX_CHECKPOINTS]{};
   float* ckp_ks[FLYX_CHECKPOINTS]{};

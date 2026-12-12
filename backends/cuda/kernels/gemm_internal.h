@@ -2,6 +2,8 @@
 // What the GEMM files share besides the public launchers (kernels.cuh).
 #pragma once
 
+#include <cuda.h>
+
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
@@ -91,5 +93,22 @@ void gemm_blocks_round_q8(const BlockMat& W, int K, float* y, int ldy, int rows,
 bool gemm_blocks_round_q8_stack_takes(const BlockMat* W, int n, int rows, const Launch& L);
 void gemm_blocks_round_q8_stack(const BlockMat* W, int n, int K, float* y, int ldy, int rows, bool accumulate,
                                 const Launch& L);
+
+// TMA boxes of byte matrices (sm_120a only): gemm_w4a4.cu's configuration 4 defines these, moe_w4a4.cu's ring uses
+// them too.
+namespace tma4 {
+struct alignas(64) TmaDesc {
+  unsigned long long w[16];
+};
+static_assert(sizeof(TmaDesc) == sizeof(CUtensorMap), "a descriptor argument is the descriptor's size");
+using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
+                              const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
+                              CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
+// The driver's cuTensorMapEncodeTiled, or null where it has none.
+EncodeFn encode_fn();
+// A byte matrix [rows][cols] (cols bytes a row), boxes of [box_r][box_c]; rows past the matrix read as zeros.
+bool map_2d(TmaDesc* d, const void* base, uint64_t cols, uint64_t rows, uint32_t box_c, uint32_t box_r,
+            CUtensorMapSwizzle swizzle, CUtensorMapL2promotion promo);
+}  // namespace tma4
 
 }  // namespace flyx::cuda

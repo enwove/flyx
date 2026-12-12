@@ -27,6 +27,14 @@ using Vec = std::vector<double>;
 
 inline int g_fail = 0;
 
+// The families' long cases (docs/testing.md says which they are).  cuda_op_test --smoke (a run by hand) leaves them
+// out, as does a part run with it (--shard X --smoke); every other run has them (ctest's cuda_ops_<shard>: the run
+// without an argument, in parts).  A new case that takes long goes under this.
+inline bool g_long_cases = true;
+
+// Whether a Linux process's GPU is a Windows host's (WSL2; op_test_host.cpp, by core/os).
+bool windows_hosts_gpu();
+
 // Every test draws its inputs from a sequence of its own, seeded by its name and parameters (FNV-1a of them), so a
 // test added, changed or reordered leaves the other tests' inputs as they were.  FLYX_OPS_SEED=S gives every
 // test other inputs (a tolerance is for any inputs, not for one set).
@@ -116,6 +124,14 @@ inline kv16* up_f16(const Vec& v) {
   CK(cudaMemcpy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
   return p;
 }
+// A host vector's elements on the device as they are (nullptr for none: a plane the kernel must not read).
+template <class T>
+T* up_plane(const std::vector<T>& v) {
+  if (v.empty()) return nullptr;
+  T* d = dev<T>(v.size());
+  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return d;
+}
 inline Vec down(const float* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<float> f(n);
@@ -179,7 +195,7 @@ std::vector<uint8_t> random_blocks(const BlockType& bt, size_t n);
 BlockMat up_blocks(int dtype, const std::vector<uint8_t>& file, int rows, bool host = false);
 
 // The test scratch's rows x K in 8 bits as a fused producer or blocks_stage left them: the integers, the scales
-// and (up to 16 rows) a round's sums.
+// and a round's sums (up to 16 rows; round: a wide round's rows, Launch::round_rows, which have them too).
 struct Q8Rows {
   std::vector<int8_t> q;
   std::vector<float> d, sums;
@@ -190,15 +206,17 @@ struct Q8Rows {
     return q == o.q && same_bits(d, o.d) && same_bits(sums, o.sums);
   }
 };
-inline Q8Rows q8_rows(int rows, int K) {
+inline Q8Rows q8_rows(int rows, int K, bool round = false) {
   CK(cudaDeviceSynchronize());
   const Scratch& sc = *TL.scratch;
+  if (round && size_t(rows) * K > sc.q8_round_cap)
+    throw std::logic_error("the test scratch holds no such round in 8 bits");
   Q8Rows r;
   r.q.resize(size_t(rows) * K);
   r.d.resize(size_t(rows) * K / 32);
   CK(cudaMemcpy(r.q.data(), sc.q8, r.q.size(), cudaMemcpyDeviceToHost));
   CK(cudaMemcpy(r.d.data(), sc.q8_scale, r.d.size() * 4, cudaMemcpyDeviceToHost));
-  if (rows <= 16) {
+  if (rows <= 16 || round) {
     r.sums.resize(size_t(rows) * K / 16);
     CK(cudaMemcpy(r.sums.data(), sc.q8_sums, r.sums.size() * 4, cudaMemcpyDeviceToHost));
   }
@@ -380,6 +398,9 @@ void test_blocks_decode_once_pdl();
 void test_blocks_round_stacks();
 void test_blocks_round_glu();
 void test_blocks_round_side();
+void test_blocks_round_group();
+void test_blocks_round_wide();
+void test_rmsnorm_q8_inputs();
 void test_attention(int hd, int rot, int nh, int nkv, int rows, int ctx, bool causal, double theta, int window = 0,
                     bool qk_norm = true);
 void test_attention_staged(int nh, int nkv, int ctx);
@@ -448,13 +469,22 @@ void test_inkling2_softcap();
 void test_inkling2_attn_res();
 void test_inkling2_loop_ctrl();
 void test_inkling2_loop_control();
+void test_inkling2_router_f32();
 void test_inkling2_linear_f32();
 void test_linear_f32_pass();
 void test_inkling2_shortconv();
+void test_inkling2_shortconv_seqs();
+void test_inkling2_accept_seqs();
+void test_inkling2_shortconv_fold_seqs();
+void test_inkling2_context_seqs();
 void test_inkling2_sublayer_fusion();
+void test_inkling2_sublayer_seqs();
 void test_inkling2_rel_prep_kv_sc();
 void test_inkling2_materialize_strata();
 void test_inkling2_rel_attn();
+void test_inkling2_rel_seqs();
+void test_inkling2_rel_round();
+void test_inkling2_rel_round_far();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();
 void test_moe_prompt_fast();

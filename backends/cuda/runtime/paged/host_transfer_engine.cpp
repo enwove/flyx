@@ -422,6 +422,7 @@ uint8_t* HostTransferEngine::acquire_h2d_wc_bounce(size_t want_bytes, size_t* ou
         account_pinned(int64_t(try_bytes));
         break;
       }
+      (void)cudaGetLastError();  // not sticky: clear it, or the next launch's check reports it
       h2d_wc_bounce_ = nullptr;
       if (try_bytes == g) break;
       try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
@@ -452,6 +453,7 @@ uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t
       d2h_cached_bounce_bytes_ = try_bytes;
       account_pinned(int64_t(try_bytes));
     } else {
+      (void)cudaGetLastError();  // not sticky: clear it, or the next launch's check reports it
       d2h_cached_bounce_ = nullptr;
       if (on_oom_trim) on_oom_trim();
       while (try_bytes >= g) {
@@ -461,6 +463,7 @@ uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t
           account_pinned(int64_t(try_bytes));
           break;
         }
+        (void)cudaGetLastError();  // not sticky: clear it, or the next launch's check reports it
         d2h_cached_bounce_ = nullptr;
         if (try_bytes == g) break;
         try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));

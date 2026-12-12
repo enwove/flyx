@@ -19,7 +19,7 @@ A unit of work is what runs next without interruption:
 
 The lookup takes the current `PlanState` and a `WorkKey`.
 - `single` identifies the session and rows to fill.
-- `fused_decode` identifies each request's rows and session in a `std::span<const RequestShape>`. The launch runs at most `FLYX_MAX_ROWS` rows and is priced exactly at lookup (Section 5).
+- `fused_decode` identifies each request's rows and session in a `std::span<const RequestShape>`. The launch runs at most `FLYX_MAX_ROWS` rows and is priced exactly at lookup (Section 5). Under this planner the scheduler plans no wider fused launch, whatever the backend's `batch_rows` answers (which can exceed `FLYX_MAX_ROWS` for a model whose sessions share wide rounds).
 - The state supplies each session's filled KV length alongside its per-layer KV layout.
 - Why fused has no `(R, A)` key: equal `R` and `A` can still be different work. Contexts `[0, 4]` and `[2, 2]` have equal `A`, but when host KV starts at position `2` they read different host bytes. Window attention counts pairs differently too. No short summary of a fused launch is safe, and its candidates are few (Section 5), so it is priced from the real geometry.
 - Each kind is priced only from measurements of that kind. Single-request timings are never applied to fused launches.

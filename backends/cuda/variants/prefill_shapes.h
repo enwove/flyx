@@ -1,9 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A GPU's own choices between prompt-pass kernels or shapes that give the same bits, by shape and the pass's rows
-// (its table's [[rel_flash_heads]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]; sku: KernelOptions::tuning).
-// No table, no rule: the kernel's own choice.  A rule names the shape it was measured on whole, dtypes and window
-// included: any other shape (a binary16 cache, another d_rel, rel_extent or window, float32 router weights) keeps the
-// kernel's own.
+// (its table's [[rel_flash_heads]], [[rel_flash_block]], [[route_pass]], [[prefill_tc]] and [[q8_0_tiles]]; sku:
+// KernelOptions::tuning).  No table, no rule: the kernel's own choice.  A rule names the shape it was measured on
+// whole, dtypes and window included: any other shape (a binary16 cache, another d_rel, rel_extent or window, float32
+// router weights) keeps the kernel's own.  [[rel_flash_block]] names the heads and the cache's dtype alone, and is
+// read from the GPU's own table (rel_flash_block).
 #pragma once
 
 #include "flyx/gemm_tables.inc"
@@ -22,6 +23,25 @@ inline constexpr bool rel_flash_heads(int sku, int nh, int nkv, int hd, bool fp8
       return true;
   }
   return false;
+}
+
+// The block relative attention's prompt pass takes where option attn_gqa_block leaves it to the GPU's table (-1), as
+// the option's values count the blocks: 0 one query head a block (k_rel_flash_prefill, k_rel_flash_prefill_hd128_fast
+// with full tiles), 1 a K/V head's three query heads with 32 rows of each (k_rel_flash_prefill_gqa3), 2 the three with
+// 64 rows of each (its four row warps a head; where d_rel > 32 or the pass has 32 rows or fewer, 32 of each).
+// A pass [[rel_flash_heads]] names: 0.  Else [[rel_flash_block]]'s for the head shape and the cache's dtype, whatever
+// d_rel, rel_extent and window: an entry is the measurement of the GPUs its table names, so it is asked of `own`, the
+// launch's own table (kernels.cuh's own_table: -1, none, where the GPU runs `sku` as its architecture's table).  No
+// rule: 2, the group's 64 rows of each head wherever they fit (else its 32).
+inline constexpr int rel_flash_block(int sku, int own, int nh, int nkv, int hd, bool fp8, int d_rel, int rel_extent,
+                                     int window, int rows) {
+  if (rel_flash_heads(sku, nh, nkv, hd, fp8, d_rel, rel_extent, window, rows)) return 0;
+  for (int i = 0; i < tables::kRelFlashBlockCount; ++i) {
+    const auto& r = tables::kRelFlashBlock[i];
+    if (r.sku == own && r.nh == nh && r.nkv == nkv && r.hd == hd && r.fp8 == int(fp8) && r.lo <= rows && rows <= r.hi)
+      return r.attn_gqa_block;
+  }
+  return 2;
 }
 
 // The rows a block of the one-launch router pass (k_moe_route_pass128): 8, 16 or 24; 0: the kernel's own cuts.  For

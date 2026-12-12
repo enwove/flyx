@@ -15,8 +15,9 @@ namespace flyx::cuda {
 namespace {
 // The calibration's method as well as the file's: 2 measures takes up to kHybridMaxJobs (1 up to 4) and keeps what
 // each saves and the kernels' idle cost; 3 distinguishes separate and stacked gate/up; 4 versions the restored 9-type
-// fast integer/float worker kernels under ColdWorkExecutor.
-constexpr unsigned kVersion = 4;
+// fast integer/float worker kernels under ColdWorkExecutor; 5 has the whole-expert options (moe_expert_tasks,
+// moe_expert_spread) in every file's key.
+constexpr unsigned kVersion = 5;
 constexpr const char* kMagic = "flyx hybrid takes";
 
 std::string hex_take(const HybridTake& t) {
@@ -103,7 +104,8 @@ uint64_t hybrid_cache_key(const std::string& machine, const HybridCacheKernel& k
                           const std::vector<HybridTakeEntry>& shapes) {
   uint64_t h = fingerprint_bytes(kFingerprintSeed, machine.data(), machine.size());
   const std::string tuning = kernel.tuning.empty() ? "defaults" : kernel.tuning;
-  const int64_t kwords[] = {kernel.fusion ? 1 : 0, kernel.moe_dp4a, int64_t(tuning.size())};
+  const int64_t kwords[] = {kernel.fusion ? 1 : 0, kernel.moe_dp4a, kernel.moe_expert_tasks, kernel.moe_expert_spread,
+                            int64_t(tuning.size())};
   h = fingerprint_bytes(h, kwords, sizeof(kwords));
   h = fingerprint_bytes(h, tuning.data(), tuning.size());
   for (const auto& e : shapes) {

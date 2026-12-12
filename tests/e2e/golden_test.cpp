@@ -977,15 +977,41 @@ void adaptive_stopping(const std::string& model, const std::string& backend, con
   sampled.temperature = 0.8f;
   sampled.seed = 7;
   constexpr int kTokens = 48;
-  bool same = true;
+  bool same = true, verified = true;
+  int stopped = 0;  // drafter's rounds that verified a checkpoint of its adaptive plan
   for (const SamplingParams& sp : {SamplingParams{}, sampled}) {
     Session a(on.get()), b(off.get());
     if (!init_checked(a) || !init_checked(b)) return;
-    same = same && gen(a, prompt, kTokens, nullptr, sp).tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    std::vector<flyx_round_result> trace;
+    std::vector<int> which;
+    a.trace_rounds = &which;
+    const std::vector<int32_t> tokens = gen(a, prompt, kTokens, &trace, sp).tokens;
+    a.trace_rounds = nullptr;
+    same = same && tokens == gen(b, prompt, kTokens, nullptr, sp).tokens;
+    // The drafts a round's result says it verified (the ring's n_drafts; `flyx bench --prompts --json` records it a
+    // round): plain decoding's none, a drafter's round its chain's width or, stopped by the drafter's adaptive plan,
+    // one of its checkpoints; never fewer than the round accepted.
+    const auto& cps = on->adaptive_checkpoints();
+    for (size_t k = 1; k < trace.size() && k < which.size(); ++k) {
+      const flyx_round_result& r = trace[k];
+      bool ok = r.n_accepted <= r.n_drafts;
+      if (which[k] >= 0) {
+        const size_t i = size_t(which[k]);
+        const int d = on->round_drafters()[i];
+        const bool at_checkpoint = d >= 0 && on->adaptive_plan(d) && size_t(d) < cps.size() &&
+                                   std::find(cps[size_t(d)].begin(), cps[size_t(d)].end(), r.n_drafts) !=
+                                       cps[size_t(d)].end();
+        ok = ok && (d < 0 ? r.n_drafts == 0 : r.n_drafts == on->widths()[i] || at_checkpoint);
+        stopped += at_checkpoint;
+      }
+      verified = verified && ok;
+    }
   }
   check(same, "adaptive stopping on and off (" + std::string(planned ? "active, " : "inactive, ") +
                   std::to_string(planned) + " of " + std::to_string(on->model().drafters()) +
                   " drafters planned): the same tokens, greedy and sampled");
+  check(verified, "adaptive stopping: a round's result says the drafts it verified, a drafter's its chain's width "
+                  "or a checkpoint of its adaptive plan (" + std::to_string(stopped) + " rounds at a checkpoint)");
 }
 
 // The end of the context, the same on every backend (flyx_room): plain
@@ -2062,6 +2088,16 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
     check(advised && report.source == FLYX_STRATA_DEFAULT && report.warm_ms > 0,
           "a switch no timed round prices still loads the probe's kernels at load (" +
               std::to_string(report.warm_ms) + " ms; " + report.note + ")");
+    // The load's probe time bounds measuring, not that: with all of it spent (earlier passes of the load, or a host
+    // too busy to set a probe up within it) the probe still runs through the step that asks for its kernels' modules
+    // (warm_ms: that step's time, of the call's wall_ms), and the backend's note names nothing left unloaded.
+    rq.spent_ms = 1e9;
+    report = flyx_strata_report{};
+    const bool again = advised && e->api()->prepare_strata_advice(e->bmodel(), &layout, &rq, &report) == 0;
+    check(again && report.source == FLYX_STRATA_DEFAULT && report.warm_ms > 0 &&
+              std::string(report.note).find("not loaded at load") == std::string::npos,
+          "and with the load's probe time spent (" + std::to_string(report.warm_ms) + " ms of " +
+              std::to_string(report.wall_ms) + " ms; " + report.note + ")");
   }
   auto tokens = [&](Engine* e) {
     Session s(e);
@@ -4097,6 +4133,52 @@ void repeated_prompt_replay(Engine* plain, Engine* spec, const std::vector<int32
   }
 }
 
+// The head's rows of a round of several sequences (launch_batch) as each sequence reads them (the ABI's logits; on
+// CUDA an engine that scores every row, backend option head_cert=0): its own row of the round, the bits the same
+// round gives it alone, whichever sequence's buffers the backend scored the round's rows into.
+void batch_logits(Engine* e, const std::vector<std::vector<int32_t>>& prompts, size_t plan, const std::string& what) {
+  const auto* api = e->api();
+  const size_t n = prompts.size(), vocab = size_t(e->model().desc().vocab);
+  std::vector<std::unique_ptr<Session>> alone, together;
+  const std::vector<flyx_plan*> plans(n, e->round_plan(plan));
+  std::vector<flyx_seq*> seqs;
+  std::vector<Session*> members;
+  for (size_t i = 0; i < n; ++i) {
+    alone.push_back(std::make_unique<Session>(e));
+    together.push_back(std::make_unique<Session>(e));
+    if (!init_checked(*alone.back()) || !init_checked(*together.back())) return;
+    gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
+    gen(*together.back(), prompts[i], 1);
+    seqs.push_back(together.back()->seq());
+    members.push_back(together.back().get());
+  }
+  flyx_gen_params g{};
+  g.top_p = 1.f;
+  const std::vector<const flyx_gen_params*> gens(n, &g);
+  int same = 0, total = 0;
+  bool ok = true;
+  std::string why;
+  for (int r = 0; r < 3 && ok; ++r) {
+    std::vector<std::vector<float>> la(n, std::vector<float>(vocab)), lb(n, std::vector<float>(vocab));
+    flyx_round_result entry{};
+    // As batch_rounds: each round alone under its own session's decode home, the batch under the Scheduler's.
+    for (size_t i = 0; i < n; ++i)
+      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &entry) == 0 &&
+           api->logits(alone[i]->seq(), 0, la[i].data()) == 0;
+    ok = ok && launch_together(e, plans, members, gens, &why);
+    for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &entry) == 0;
+    if (!ok) {
+      std::printf("  %s: %s\n", what.c_str(), why.empty() ? api->last_error() : why.c_str());
+      break;
+    }
+    for (size_t i = 0; i < n; ++i, ++total)
+      same += api->logits(seqs[i], 0, lb[i].data()) == 0 && la[i] == lb[i];
+  }
+  check(ok && total > 0 && same == total,
+        what + ": each sequence reads its own row of the round's logits, the bits of its round alone (" +
+            std::to_string(same) + " of " + std::to_string(total) + ")");
+}
+
 int plain_only(const json& g, const std::string& model, const std::string& backend, const std::string& required) {
   auto plain = make(model, backend, false);
   auto plain8 = make(model, backend, false, "", true);
@@ -4306,9 +4388,12 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       auto twice = prompt;
       twice.insert(twice.end(), prompt.begin(), prompt.end());
       check(round < plain->widths().size(), "rounds of several sequences: a plain round");
-      if (round < plain->widths().size())
+      if (round < plain->widths().size()) {
         batch_rounds(plain.get(), {prompt, other, twice}, {round, round, round},
                      "rounds of three sequences, plain decoding");
+        auto scored = make(model, backend, false, "", false, backend == "cuda" ? "head_cert=0" : "");
+        batch_logits(scored.get(), {prompt, other, twice}, round, "rounds of three sequences, plain decoding");
+      }
     }
     // A gated delta net's tree recurrence stages 16 rows: a file with one (the tiny Qwen3.5 beside a LoRA adapter)
     // lowers no tree past them, which golden.json's checks hold.

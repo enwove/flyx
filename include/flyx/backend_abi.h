@@ -135,7 +135,9 @@ extern "C" {
  * model's generic sizing of them; 0 bytes: the manifest stands as written), and the optional
  * flyx_backend_api::expert_prior_scores (appended at the table's tail before publication: a target layer's routing
  * distribution from this machine's decode expert profile, blended with the model prior, for the planner's seed). */
-#define FLYX_BACKEND_ABI_VERSION 113u
+/* ABI 114: optional flyx_backend_api::batch_rows (the rows a round of several sequences takes in all on an opened
+ * model: launch_batch's limit, up to FLYX_MAX_WIDE_ROWS). */
+#define FLYX_BACKEND_ABI_VERSION 114u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -147,7 +149,8 @@ extern "C" {
 #define FLYX_MAX_ROWS 16       /* rows in one round: the anchor plus up to 15 drafts */
 #define FLYX_DSPINE_MAX_TOPK 16 /* the head's candidates DSpine's walk scores a row, at most (ABI 51) */
 /* Rows of a round whose drafts are given (a lookup round, ABI 36), where the backend lowers such plans: a copy of
- * the context verified up to 63 drafts at once.  A round result holds this many tokens. */
+ * the context verified up to 63 drafts at once; and the most rows a round of several sequences takes in all
+ * (flyx_backend_api::batch_rows).  A round result holds this many tokens. */
 #define FLYX_MAX_WIDE_ROWS 64
 #define FLYX_MAX_STOP_IDS 8
 #define FLYX_MAX_STOP_BUCKETS 8 /* sorted verify checkpoints in an adaptive round plan */
@@ -2432,14 +2435,18 @@ typedef struct flyx_backend_api {
   int (*snapshot_save)(flyx_seq* s, int32_t slot, int32_t begin, const flyx_host_pieces* dst, uint64_t bytes);
   int (*snapshot_load)(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int32_t anchor);
   /* One round of several sequences (ABI 21): sequence i runs
-   * round plan plans[i] with gens[i], its rows after sequence i - 1's, at most
-   * FLYX_MAX_ROWS rows in all; the plans may differ in their drafter and
-   * width only.  Each sequence gets what launch(plans[i], seqs[i], gens[i])
-   * gives it, read with read(); the weights are read once for all of them.
-   * Returns without waiting.  It fails only before any sequence's round
-   * went out (the caller launches a refused batch's rounds again one by
-   * one): a sequence whose round fails after another's went out reports
-   * that failure at its read, after its rounds before. */
+   * round plan plans[i] with gens[i], its rows after sequence i - 1's: at most
+   * FLYX_MAX_ROWS sequences, FLYX_MAX_ROWS rows a sequence and batch_rows(m)
+   * rows in all (FLYX_MAX_ROWS in all where the backend has no batch_rows);
+   * the plans may differ in their drafter and width only.  Each sequence gets
+   * what launch(plans[i], seqs[i], gens[i]) gives it, read with read(); the
+   * weights are read once for all of them.  Returns without waiting.  It
+   * fails only before any sequence's round went out (the caller launches a
+   * refused batch's rounds again one by one): a batch of more sequences than
+   * that is refused, one of more rows in all is refused or runs its
+   * sequences' rounds one after the other, and a sequence whose round fails
+   * after another's went out reports that failure at its read, after its
+   * rounds before. */
   int (*launch_batch)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens,
                       int32_t n);
   /* Host memory the device copies to and from at the bus's speed (ABI 22):
@@ -2775,6 +2782,13 @@ typedef struct flyx_backend_api {
    * through this layer, a layout whose placement the backend ranks itself, a NULL m or out, n not the layer's expert
    * count, or a layer it does not know. */
   int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
+  /* ABI 114: optional.  The rows a round of several sequences (launch_batch) takes in all on the opened model, a
+   * sequence's own round FLYX_MAX_ROWS at most and the round's sequences FLYX_MAX_ROWS at most: FLYX_MAX_ROWS, or
+   * more, up to FLYX_MAX_WIDE_ROWS, where the model's sequences hold a wider round's rows for the rounds they share
+   * (the CUDA backend: a model whose shared rounds take them, by its GPU's tuning table or backend option
+   * batch_rows).  The same for as long as the model is open: the engine asks once, at the load, which fails on an
+   * answer outside that range, and plans no round of several sequences of more rows.  NULL: FLYX_MAX_ROWS. */
+  int32_t (*batch_rows)(flyx_bmodel* m);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

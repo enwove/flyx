@@ -230,14 +230,17 @@ class Generation {
   // In the round phase with its reply going on: it will want rounds (round_ready: one now).
   bool in_rounds() const { return phase_ == Phase::kRounds && launching_; }
   bool round_ready() const;
+  // Rounds launched and not yet read.
+  int in_flight() const { return in_flight_; }
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
   // Ensure the backend's active resource plan is in decode phase (phase 1) for this generation.
   bool ensure_decode_resource_plan(std::string* err = nullptr);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
-  // Follow with commit_round() for the selected candidate before launching.
+  // Follow with commit_round() for the selected candidate before launching (room: RoundChooser::commit's, the rows
+  // the batch it goes out in leaves a lookup round of this generation's).
   bool round_candidates(std::vector<RoundCandidate>* out);
-  void commit_round(const RoundChoice& choice, NextRound* out);
+  void commit_round(const RoundChoice& choice, NextRound* out, int room);
   void launched(const NextRound& r) {
     launch_ms_[in_flight_] = kUntimed;  // batched: the time between reads is the batch's
     launch_at_[in_flight_] = 0;
@@ -470,8 +473,9 @@ class Generation {
 // line, tests).  0, or -1 with *err.
 int generate(Session& s, const GenerateRequest& req, const TextSink& sink, GenerateResult* result, std::string* err);
 
-// The unified loop's SessionBinding for `s` from pos_begin: the K/V geometry its sequence was made with (on the unified
-// manifest load alone, else none: the static sizing) and the capacity that geometry was sized for.  What a Generation
+// The unified loop's SessionBinding for `s` from pos_begin: the K/V geometry its sequence was made with (where the
+// load's manifests are sized from one, Engine::kv_geometry_bound; else none: the static sizing) and the capacity that
+// geometry was sized for.  What a Generation
 // binds its loop to, so a session's manifests are sized in this one place whoever asks.
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin);
 

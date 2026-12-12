@@ -317,6 +317,13 @@ void keys() {
             with([](sp::Options& o) { o.rows_attention_parts = 2; }) != base &&
             with([](sp::Options& o) { o.rows_attention_q8 = true; }) != base,
         "rows_attention, rows_attention_from, rows_attention_parts and rows_attention_q: each its own record");
+  check(with([](sp::Options& o) { o.attn_round_lean = true; }) != base &&
+            with([](sp::Options& o) { o.attn_round_ctas = 48; }) != base &&
+            with([](sp::Options& o) { o.attn_round_far = 128; }) != base &&
+            with([](sp::Options& o) { o.pdl = true; }) != base &&
+            with([](sp::Options& o) { o.attn_round_far = 128; }) != with([](sp::Options& o) { o.attn_round_far = 1; }),
+        "attn_round_lean, attn_round_ctas, attn_round_far and pdl (a relative attention's exact round kernels): "
+        "each its own record");
   check(with([](sp::Options& o) { o.strata_chunk = 64; }) != base &&
             with([](sp::Options& o) { o.stage_blocks = 8; }) != base &&
             with([](sp::Options& o) { o.stage_window = 8192; }) != base &&

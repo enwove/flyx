@@ -25,12 +25,18 @@ std::vector<uint8_t> bytes_of(const T* p, size_t n) {
 // into float32 rows and into the output projection's 8-bit rows.  Passes of 17..33 rows after 1007..1009 tokens
 // (the bias table's extent 1024 reached by the pass's own rows: a pass's last warp holds rows past its end, which
 // take no relative bias and read no uninitialized register, under compute-sanitizer too) also run against the
-// kernel without attn_full_tiles (both on the one-head kernel, which the option changes), whose bits they must give.
+// kernel without attn_full_tiles (a head a block, attn_gqa_block=0: k_rel_flash_prefill), whose bits they must give:
+// a head a block with full tiles (k_rel_flash_prefill_hd128_fast), and the pass's other blocks, a KV head's three
+// query heads in one (the grouped kernel, attn_gqa_block=1, with 32 rows of each head; attn_gqa_block=2, with 64),
+// whose last warp holds such rows too.
 void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch) {
   constexpr int nh = 24, nkv = 8, hd = 128, dr = 16, extent = 1024, q_dim = nh * hd, kv_dim = nkv * hd;
   for (const int window : {1024, 0}) {
     for (const int ctx : {0, 1007, 1008, 1009, 1500}) {
       for (const int rows : {17, 18, 31, 33, 64, 65, 128, 129, 256, 257, 384, 561}) {
+        // (long cases: the passes of more rows at the three contexts beside the extent; the bands' edges run at 0
+        // and 1500 tokens)
+        if (!g_long_cases && rows > 33 && ctx >= 1007 && ctx <= 1009) continue;
         seed("rel_flash_heads", window, ctx, rows);
         const size_t pos = size_t(ctx) + rows + 16;
         float* q = up(randv(size_t(rows) * q_dim, 0.3));
@@ -54,7 +60,7 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
         DevParams* P = params(ctx);
         float* out = dev<float>(size_t(rows) * q_dim);
         float* part = dev<float>(attention_partial_floats(FLYX_MAX_ROWS, nh, hd, 8));
-        auto run = [&](int tuning, bool q8, bool full_tiles = true, bool gqa_block = true) {
+        auto run = [&](int tuning, bool q8, bool full_tiles = true, int gqa_block = -1) {
           KernelOptions o = base;
           o.tuning = tuning;
           o.attn_full_tiles = full_tiles;
@@ -75,11 +81,17 @@ void test_rel_flash(int tuned, const KernelOptions& base, const Scratch& scratch
                                 (rel_flash_heads(tuned, nh, nkv, hd, true, dr, extent, window, rows) ? " (a block a head)" : "");
         check("rel_flash_heads, float32 rows, " + tag, run(tuned, false) == run(-1, false));
         check("rel_flash_heads, 8-bit rows, " + tag, run(tuned, true) == run(-1, true));
-        // attn_full_tiles only changes k_rel_flash_prefill: without attn_gqa_block both arms run that kernel (with it, and
-        // no table rule, 24:8 x 128 takes the grouped one whatever the toggle says)
-        if (rows <= 33 && ctx >= 1007 && ctx <= 1009)
-          check("rel_flash_heads, full tiles against none, " + tag,
-                run(-1, false, true, false) == run(-1, false, false, false));
+        // attn_full_tiles only changes a head a block, here by attn_gqa_block=0: k_rel_flash_prefill_hd128_fast with
+        // full tiles, k_rel_flash_prefill without them, the same bits (at attn_gqa_block's default, and no table rule,
+        // 24:8 x 128 takes the grouped one whatever the toggle says)
+        if (rows <= 33 && ctx >= 1007 && ctx <= 1009) {
+          const auto none = run(-1, false, false, 0), none8 = run(-1, true, false, 0);
+          check("rel_flash_heads, full tiles against none, " + tag, run(-1, false, true, 0) == none);
+          check("rel_flash_heads, the grouped kernel against a head a block without full tiles, " + tag,
+                run(-1, false, true, 1) == none && run(-1, true, true, 1) == none8);
+          check("rel_flash_heads, 64 rows of each head against a head a block without full tiles, " + tag,
+                run(-1, false, true, 2) == none && run(-1, true, true, 2) == none8);
+        }
         for (void* p : {static_cast<void*>(q), static_cast<void*>(r), static_cast<void*>(bias),
                         static_cast<void*>(sink), static_cast<void*>(gate), static_cast<void*>(dk),
                         static_cast<void*>(dv), static_cast<void*>(ks), static_cast<void*>(vs), static_cast<void*>(P),
@@ -157,6 +169,36 @@ void test_prefill_tc(int tuned, const KernelOptions& base, const Scratch& scratc
     check("prefill_tc rows " + std::to_string(rows) + " (configuration " +
               std::to_string(prefill_tc_cfg(tuned, N, K, rows)) + " by the table)",
           run(tuned) == run(-1));
+  }
+  // This GEMM is a controller's own launch.  Where the table names its configuration, a block's controllers take
+  // it one after the other (regions/layers.cpp, loop_stack_takes) and not the kernel of all their down projections
+  // together (loop_ctrl_down, option loop_ctrl_stack), which no table configures.
+  {
+    KernelOptions o = base;
+    Launch L;
+    L.scratch = &scratch;
+    L.opt = &o;
+    constexpr int H = K / 2;
+    bool ruled = true, unruled = true;
+    for (const int rows : {257, 512, 1024, 4096, 4097, 32768}) {
+      o.tuning = tuned;
+      ruled = ruled && loop_ctrl_down_ruled(N, rows, H, L);
+      o.tuning = -1;
+      unruled = unruled && !loop_ctrl_down_ruled(N, rows, H, L);
+    }
+    o.tuning = tuned;
+    // (rows the table leaves to the kernels' own choice, and another rank or width)
+    unruled = unruled && !loop_ctrl_down_ruled(N, 17, H, L) && !loop_ctrl_down_ruled(N, 256, H, L) &&
+           !loop_ctrl_down_ruled(32, 1024, H, L) && !loop_ctrl_down_ruled(N, 1024, 256, L);
+    LoopDown one;
+    one.cur[0] = one.msg[0] = scratch.abuf;
+    one.w[0] = w;
+    one.gate[0] = y;
+    const bool takes_256 = loop_ctrl_down_takes(one, 1, N, 256, H, L);
+    const bool takes_257 = loop_ctrl_down_takes(one, 1, N, 257, H, L);
+    o.tuning = -1;
+    check("prefill_tc: the controllers of a pass the table configures run their own GEMMs, the others together",
+          ruled && unruled && takes_256 && !takes_257 && loop_ctrl_down_takes(one, 1, N, 257, H, L));
   }
   CK(cudaFree(w));
   CK(cudaFree(y));

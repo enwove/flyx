@@ -238,6 +238,7 @@ void add_options(Key* key, const Options& o) {
                            o.strata_chunk, o.strata_grid, o.strata_mma, o.strata_cta2}));
   key->add("rows_attention", list({o.rows_attention, o.rows_attention_from, o.rows_attention_parts,
                                    o.rows_attention_q8}));
+  key->add("attn_round", list({o.attn_round_lean, o.attn_round_ctas, o.attn_round_far, o.pdl}));
   key->add("kernels", list({o.attention, o.tuning, o.fusion}));
   key->add("stage", list({o.stage_ahead, o.stage_dma, o.stage_blocks, o.stage_window, o.copy_slots, o.copy_chunks,
                           o.compact, o.pageable_kv, o.pinned_host_mb}));

@@ -31,7 +31,7 @@ double cpu_seconds() {
 
 // Drain only work belonging to this sequence. The side streams can run past a node's compute work.
 void fence(flyx_seq* s) {
-  for (auto st : {s->st, s->stage_side.st, s->expert_side.st, s->gather_side.st, s->side.st})
+  for (auto st : {s->st, s->stage_side.st, s->expert_side.st, s->ahead_side.st, s->gather_side.st, s->side.st})
     if (st) CK(cudaStreamSynchronize(st));
 }
 }  // namespace

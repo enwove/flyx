@@ -235,6 +235,10 @@ struct TcSmem {
 // GRP: experts' GEMMs (bf16 weights [n_experts][N][K]), a block a task of grp (blockIdx.x; up to BM of one expert's
 // pairs): its rows of A gathered (a pair's row: the pair, or the pair's token for the gate|up input), its outputs
 // scattered to the pairs' rows of y, times the expert's scale.  A row's sums are the same MMAs as ungrouped.
+// LOOP: a block's loop controllers' down projections (kernels.cuh LoopDown, the last argument in place of TcGroup),
+// controller blockIdx.z's: its rows of A from two bf16 planes [M][lda], cur's for the first lda values of K and msg's
+// for the rest (lda % BK == 0: a k-tile lies in one plane), W and y its own.  A row's sums are the same MMAs as on
+// the planes' rows side by side.
 struct TcGroup {
   const MoeTask* tasks = nullptr;
   const int* n_tasks = nullptr;
@@ -243,12 +247,14 @@ struct TcGroup {
   int top_k = 1;
   int down = 0;  // A's rows: the pairs' (down projection), else their tokens'
 };
-template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, bool GRP = false, int BK = kTcBK>
+template <bool LOOP>
+using TcRowSource = std::conditional_t<LOOP, LoopDown, TcGroup>;  // k_gemm_tc's last argument
+template <bool FP4, int WN, int WM, int ST, bool GLU, int BN, bool GRP = false, int BK = kTcBK, bool LOOP = false>
 __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict__ A, int lda, const bf16* __restrict__ W,
                                                     const uint8_t* __restrict__ Q, const uint8_t* __restrict__ S,
                                                     const float* __restrict__ RS, int N, int K, float* __restrict__ y,
                                                     int ldy, int M, int accumulate, bf16* __restrict__ glu,
-                                                    int act, TcGroup grp = {}) {
+                                                    int act, TcRowSource<LOOP> grp = {}) {
   pdl_trigger();
   constexpr int BM = 64 * WM, THREADS = 32 * WM * WN, NI = BN / WN / 8;
   constexpr int CH = BK / 8;  // 16-byte chunks of a tile row
@@ -256,6 +262,7 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
   // NVFP4: each thread loads at most one row's scale pair per k-tile (store_scales keeps one).
   static_assert(NI >= 1 && CPA >= 1 && CPB >= 1 && BN <= THREADS, "block tile and threads");
   static_assert(!GRP || (!FP4 && !GLU), "experts' GEMMs: bf16 weights, no fused activation");
+  static_assert(!LOOP || (!FP4 && !GLU && !GRP && BK == kTcBK), "loop controllers: bf16 weights, plain outputs");
   static_assert(BK == kTcBK || (BK == 64 && !FP4), "k-tiles of 64: bf16 weights");
   extern __shared__ __align__(16) unsigned char smem_raw[];
   auto& sm = *reinterpret_cast<TcSmem<FP4, BM, BN, ST, BK>*>(smem_raw);
@@ -280,6 +287,17 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
     __syncthreads();
     W += size_t(expert) * N * K;
   }
+  const bf16* msg = nullptr;  // LOOP: the plane of K's second half
+  if constexpr (LOOP) {  // (by constant index, selected: an index known only at run time makes every thread copy the
+                         // parameter to its stack)
+    const int c = blockIdx.z;
+    const bf16 *cur = grp.cur[0], *half = grp.msg[0], *w = grp.w[0];
+    float* gate = grp.gate[0];
+#pragma unroll
+    for (int k = 1; k < kLoopCtrls; ++k)
+      if (c == k) cur = grp.cur[k], half = grp.msg[k], w = grp.w[k], gate = grp.gate[k];
+    A = cur, msg = half, W = w, y = gate;
+  }
 
   // Each thread copies CPA x 16 bytes of A (BM rows x 64 bytes) and, for bf16, CPB x 16 of W.
   // NVFP4 scales: two bytes per row and k-tile.  When K % 256 == 0 the 16
@@ -301,13 +319,18 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
   };
   auto load_stage = [&](int stage, int kt) {
     const int k0 = kt * BK;
+    const bf16* a_plane = A;  // the k-tile's plane of A and its first column there
+    int a_k0 = k0;
+    if constexpr (LOOP) {
+      if (k0 >= lda) a_plane = msg, a_k0 = k0 - lda;
+    }
 #pragma unroll
     for (int i = 0; i < CPA; ++i) {
       const int idx = tid + i * THREADS, r = idx / CH, c = (idx % CH) * 8;
       const int gm = m0 + r;
       const bool ok = gm < M && k0 + c < K;
       const size_t ar = GRP ? size_t(g_row[r]) : size_t(gm);
-      cp_async16(&sm.a[stage][r][tc_swz_k<BK>(r, c)], ok ? A + ar * lda + k0 + c : A, ok);
+      cp_async16(&sm.a[stage][r][tc_swz_k<BK>(r, c)], ok ? a_plane + ar * lda + a_k0 + c : A, ok);
     }
     if constexpr (!FP4) {
 #pragma unroll
@@ -439,7 +462,9 @@ __global__ void __launch_bounds__(32 * WM * WN) k_gemm_tc(const bf16* __restrict
           if (r < M && c < N) {
             float v = acc[mi][ni][e];
             if (FP4) v *= RS[c];
-            if (GRP && grp.rs) v *= grp.rs[expert];
+            if constexpr (GRP) {
+              if (grp.rs) v *= grp.rs[expert];
+            }
             float* dst = y + size_t(GRP ? g_out[r] : r) * ldy + c;
             *dst = accumulate ? *dst + v : v;
           }
@@ -786,6 +811,37 @@ void gemm_on_glu(const bf16* W, const uint8_t* Q, const uint8_t* S, const float*
     return gemm_w4a4(sc.q4, sc.q4_scale, sc.q4_inv, Q, S, RS, N, K, y, ldy, M, accumulate, L.st);
   }
   tc_rows(-1, sc.glu, W, Q, S, RS, N, K, y, ldy, M, accumulate, L);
+}
+
+bool loop_ctrl_down_ruled(int rank, int rows, int H, const Launch& L) {
+  return prefill_tc_cfg(opts(L).tuning, rank, 2 * H, rows) >= 0;
+}
+
+bool loop_ctrl_down_takes(const LoopDown& d, int n, int rank, int rows, int H, const Launch& L) {
+  if (n < 1 || n > kLoopCtrls || rank < 1 || H < kTcBK || H % kTcBK) return false;
+  if (rows <= 16 || L.round_rows || L.draft || opts(L).row_gemms) return false;
+  if (loop_ctrl_down_ruled(rank, rows, H, L)) return false;
+  uintptr_t bits = 0;
+  for (int c = 0; c < n; ++c) {
+    if (!d.cur[c] || !d.msg[c] || !d.w[c] || !d.gate[c]) return false;
+    bits |= reinterpret_cast<uintptr_t>(d.cur[c]) | reinterpret_cast<uintptr_t>(d.msg[c]) |
+            reinterpret_cast<uintptr_t>(d.w[c]) | reinterpret_cast<uintptr_t>(d.gate[c]);
+  }
+  return (bits & 15u) == 0;
+}
+
+// k_gemm_tc's LOOP mode on a tile of 64 rows x 64 columns, four warps of 64 x 16 and four pipeline stages, a grid
+// layer a controller: the weights are read once a pass, from DRAM, and a launch's time is a block's walk over K (the
+// rows only add blocks), so a block keeps three k-tiles on their way while it multiplies one.
+void loop_ctrl_down(const LoopDown& d, int n, int rank, int rows, int H, cudaStream_t st) {
+  constexpr int WN = 4, WM = 1, ST = 4, BN = 64;
+  using Smem = TcSmem<false, 64 * WM, BN, ST>;
+  auto* const kernel = k_gemm_tc<false, WN, WM, ST, false, BN, false, kTcBK, true>;
+  static const bool attr = set_dynamic_smem(kernel, sizeof(Smem), true);
+  (void)attr;
+  const dim3 grid(ceil_div(rows, 64 * WM), ceil_div(rank, BN), n);
+  kernel<<<grid, 32 * WM * WN, sizeof(Smem), st>>>(nullptr, H, nullptr, nullptr, nullptr, nullptr, rank, 2 * H, nullptr,
+                                                   rank, rows, 0, nullptr, 0, d);
 }
 
 }  // namespace flyx::cuda

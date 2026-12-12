@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -63,8 +64,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
       }
       rpos = ax == 0 ? pt : (ax == 1 ? ph : pw);
     }
-    if (rope) rope_cs_inv(rpos, rope[d], &cs[d], &cs[half + d], mrope.yarn.mscale());
-    else rope_cs(rpos, d, rot_dim, theta, &cs[d], &cs[half + d], mrope.yarn);
+    attn_prep_factors(rpos, d, rot_dim, theta, rope, cs, mrope.yarn);
   }
   const int h_end = min(nh + nkv, (blockIdx.x + 1) * hpb);
   for (int hidx = blockIdx.x * hpb; hidx < h_end; ++hidx) {
@@ -74,23 +74,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
     const float* norm_w = is_q ? q_norm : k_norm;  // null: no norm (block-uniform, like is_q)
     float nv = src[d];
     if constexpr (BIAS) nv += bias[(is_q ? q_off : k_off) + head * hd + d];  // the row's q or k bias
-    if (norm_w) {
-      const float v = nv, nw = norm_w[d];  // the weight loads with v, not after the sum
-      const float inv = rsqrtf(block_sum(v * v) / hd + eps);
-      nv = v * inv * (norm_offset + nw);
-    } else {
-      __syncthreads();  // what block_sum's barriers do otherwise: the last head's reads of sh before this one's write
-    }
-    sh[d] = nv;
-    __syncthreads();
-    float out = nv;
-    if (d < rot_dim) {
-      const int i = d < half ? d : d - half;
-      const float c = cs[i], s = cs[half + i];
-      // The roundings spelled out (nvcc contracts x c - y s either way, by architecture): k_attn_prep_pass's and
-      // FlashForms' rotations take the same, so a row's q and K are one kernel's bits whichever rotates it.
-      out = d < half ? __fmaf_rn(nv, c, -__fmul_rn(sh[d + half], s)) : __fmaf_rn(nv, c, __fmul_rn(sh[d - half], s));
-    }
+    const float out = attn_prep_head(nv, d, norm_w, norm_offset, eps, hd, rot_dim, cs, sh);
     if (is_q) {
       q_out[(size_t(r) * nh + head) * hd + d] = out;
     } else if (slot >= 0) {  // block-uniform, like is_q
@@ -110,8 +94,7 @@ __global__ void k_attn_prep(const float* qkv, int ld, int q_off, int k_off, int 
           kv.vscales(cell)[size_t(cell) * nkv + head] = vsc;
         }
       } else {
-        static_cast<kv16*>(kv.k)[at] = kv.saturate ? kv16_of(out) : __float2half_rn(out);
-        static_cast<kv16*>(kv.v)[at] = kv.saturate ? kv16_of(vv) : __float2half_rn(vv);
+        attn_prep_kv16(static_cast<kv16*>(kv.k), static_cast<kv16*>(kv.v), at, out, vv, kv.saturate);
       }
       if (kv.kq) {  // the low-bit copy strata attention reads: rotated, quantized, packed
         // xk and xv reuse the 2*hd scratch floats (after the grid reduction they hold byte-packed codes_k/codes_v).

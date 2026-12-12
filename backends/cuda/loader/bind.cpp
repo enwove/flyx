@@ -1032,6 +1032,16 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   a.w_sink = L.lin_f32(b.sink_proj);
   if (b.k_conv_proj >= 0) a.w_k_conv_proj = L.lin_f32(b.k_conv_proj);
   if (b.v_conv_proj >= 0) a.w_v_conv_proj = L.lin_f32(b.v_conv_proj);
+  {
+    std::vector<const Lin*> in = {&a.w_qgr, &a.w_sink, &a.w_k, &a.w_v};
+    if (b.k_conv_proj >= 0) in.push_back(&a.w_k_conv_proj);
+    if (b.v_conv_proj >= 0) in.push_back(&a.w_v_conv_proj);
+    a.in_group = a.stacked_qgr && (b.k_conv_proj >= 0) == (b.v_conv_proj >= 0) &&
+                 std::all_of(in.begin(), in.end(), [&](const Lin* w) {
+                   return w->blk.size() == 1 && w->blk[0].q8 && w->blk[0].dtype == a.w_qgr.blk[0].dtype;
+                 }) &&
+                 gemm_blocks_round_group_compiled(a.w_qgr.blk[0].dtype);
+  }
   a.rel_bias = L.vec(b.rel_bias);
   a.q_clip_w = L.vec(b.q_clip_w);
   a.rel_clip_w = L.vec(b.rel_clip_w);
@@ -2364,15 +2374,23 @@ struct RuntimeShape {
   size_t gather_pool = 0, gather_lse = 0;
 };
 
+// Whether bind makes the model an offload runtime (m->offload) by the options and the load's plan: an exact layout's
+// movable weights, layers streamed, or experts mapped or left to the CPU.
+bool makes_offload_runtime(const BackendOptions& o, const LoadLayout& offload) {
+  return !o.layer_residency.empty() || !offload.stream.blocks.empty() || offload.cold.pairs || offload.direct;
+}
+
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
-// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  nullopt: not sized this
-// way.
+// buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  offloaded: the open
+// makes the model an offload runtime (makes_offload_runtime), with which its batches run a sequence at a time
+// (serial_batch_model): its sessions hold no round of several sequences' rows.  nullopt: not sized this way.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
-                                          std::optional<uint64_t> free_after_weights) try {
+                                          std::optional<uint64_t> free_after_weights, bool offloaded) try {
   if (!opts || opts->max_ctx <= 0) return std::nullopt;
+  if (offloaded) bo.batch_rows = FLYX_MAX_ROWS;  // (the shape model has no offload runtime for settle_rows to see)
   std::string why;
   if (!nvfp4_inputs(d, &bo.kernels.prefill_fp4, &why)) return std::nullopt;
   bo.keep_expert_archive = bo.expert_prefill_min != 0;
@@ -2635,8 +2653,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     }
   }
   const auto& streamed = offload.stream.blocks;
-  if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
-    m->offload = std::make_unique<OffloadRuntime>();
+  if (makes_offload_runtime(m->opt, offload)) m->offload = std::make_unique<OffloadRuntime>();
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
   bool preordered = movable_weights && m->opt.expert_hybrid;
 #ifdef _WIN32
@@ -3298,7 +3315,7 @@ static int estimate_options(const flyx_model_desc& desc, const flyx_open_options
       bo.draft_weights = interfaces::DraftWeightsMode::kAuto;
   }
   std::string err;
-  if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return -1;
+  if (!resolve_options(opts ? opts->options : nullptr, &bo, &err)) return fail("options: " + err);
   if (!apply_weight_caps(opts, &bo)) return fail("GPU residency cap exceeds INT_MAX");
   if (!read_weight_residency_options(exact, &bo)) return fail("invalid exact layer residency");
   if (opts) {  // the core's CPU ledger (ABI 65), as open_model takes it: the rates' machine key and threads
@@ -3332,9 +3349,12 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     bo = BackendOptions{};
     if (estimate_options(*desc, opts, &bo, held_pinned, free_vram, exact) != 0) return -1;
   }
-  // The open's tuning table: a session's round scratch holds its NVFP4 planes that far in (gemm_tuning_nvfp4_planes_at).
+  // The open's tuning table (a session's round scratch holds its NVFP4 planes that far in:
+  // gemm_tuning_nvfp4_planes_at) and its counts (a session's buffers hold the rows of a round of several sequences:
+  // settle_rows).
   std::string err;
   if (!resolve_tuning(&bo, &err)) return fail(err);
+  take_table_counts(&bo);
 
   if (desc->n_weights < 0 || (desc->n_weights && !desc->weights) || desc->n_blocks < 0 ||
       (desc->n_blocks && !desc->blocks))
@@ -3843,7 +3863,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     }
   }
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights)) {
+                                   is_mtp_blk, free_after_weights, makes_offload_runtime(bo, offload))) {
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
@@ -3882,7 +3902,8 @@ bool estimate_prefill_quote(const flyx_model_desc& desc, const BackendOptions& b
   const DrafterBlocks drafters = drafter_blocks(desc);
   const TargetQuant tq = target_quant(desc, drafters.draft, bo.packed_blocks);
   const auto shape = shape_runtime(desc, bo, opts, FLYX_PLE_GPU, resolve_draft_quant(desc, bo.draft_weights, tq),
-                                   resolve_hc_quant(bo, tq), drafters.mtp, /*free_after_weights=*/uint64_t(0));
+                                   resolve_hc_quant(bo, tq), drafters.mtp, /*free_after_weights=*/uint64_t(0),
+                                   /*offloaded=*/false);
   if (!shape) return false;
   *fixed = shape->prefill_fixed;
   *row = shape->prefill_row;

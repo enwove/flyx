@@ -29,6 +29,7 @@
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/module_loading.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_placement.h"
@@ -36,6 +37,7 @@
 #include "backends/cuda/runtime/offload/host_handoff.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
+#include "backends/cuda/variants/prefill_shapes.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/budget.h"
@@ -2083,7 +2085,9 @@ int probe_retry_main() {
 // A prefill slab whose zeroing the device refuses gives back what it took: its pieces' mappings and its reserved
 // addresses, beside the handles the slab releases.  Before, the throw skipped the unmapping, so every piece stayed
 // mapped (the device keeps a released handle's memory while it is mapped) and the range reserved: each retry took
-// another slab's memory.
+// another slab's memory.  It compares the device's free memory, the whole GPU's, so it has a run of its own, alone
+// (cuda_loader_test slab-refused, the test cuda_prefill_slab_refused): beside the other tests of a preset their
+// allocations count as its slabs' (a slab's 64 MiB of slack against 0.5 to 1.2 GB taken meanwhile).
 void prefill_slab_zero_refused() {
   if (!vmm_supported()) {
     std::printf("  skip prefill slab zeroing: the driver maps no memory\n");
@@ -2178,6 +2182,69 @@ int sticky_main() {
   return 0;
 }
 
+// The driver's loader threads (runtime/module_loading.h): a host's first call for the backend's API names them, the
+// count of the hardware threads the process may run on, in an environment that names none, and leaves an
+// environment's own count alone; named once a process, so a run of its own each (cuda_loader_test module-loading
+// [given]).  What the environment holds is read right after that first call, before any call of the test's own.
+// Nothing of the device is touched.  The backend names them on Linux alone.
+int module_loading_main(bool given) {
+  static_assert(loader_threads(0) == 1 && loader_threads(1) == 1 && loader_threads(6) == 6 &&
+                loader_threads(kMaxLoaderThreads) == kMaxLoaderThreads && loader_threads(64) == kMaxLoaderThreads);
+#if defined(__linux__)
+  constexpr char kVariable[] = "CUDA_BINARY_LOADER_THREAD_COUNT";
+  const auto held = [&] {
+    const char* v = std::getenv(kVariable);
+    return std::string(v ? v : "(unset)");
+  };
+  if (given) setenv(kVariable, "3", 1);
+  else unsetenv(kVariable);
+  flyx_backend_get_api();
+  const std::string after_entry = held();
+  const std::string want = given ? "3" : std::to_string(loader_threads(loader_cpus()));
+  const std::string said = configure_module_loading();
+  g_error = std::string(kVariable) + " " + after_entry + " after the backend's first call, which says: " + said;
+  require(after_entry == want, given ? "the environment's loader threads stay"
+                                     : "the backend's first call names the count of the process's hardware threads");
+  require(said.find(std::string(kVariable) + "=" + want + " ") == 0 &&
+              (said.find("the environment's") != std::string::npos) == given &&
+              (said.find("set by flyx:") != std::string::npos) == !given,
+          "a load's log says what the driver was given and by whom");
+  require(!module_loading_warning(), "named before CUDA started in the process: nothing to tell the user");
+  setenv(kVariable, "5", 1);
+  flyx_backend_get_api();
+  require(held() == "5" && said == configure_module_loading(), "named once a process: a later call changes nothing");
+  g_error.clear();
+#else
+  (void)given;
+  std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
+#endif
+  return 0;
+}
+
+// A host that used CUDA before it asked for the backend's API: the driver read its environment when it started, so
+// the threads flyx names then come too late.  The load's log says so instead of claiming them, and the backend has a
+// line for the user (cuda_loader_test module-loading late: a run of its own, CUDA started by a call of the test's).
+int module_loading_late_main() {
+#if defined(__linux__)
+  constexpr char kVariable[] = "CUDA_BINARY_LOADER_THREAD_COUNT";
+  unsetenv(kVariable);
+  int devices = 0;
+  CK(cudaGetDeviceCount(&devices));
+  flyx_backend_get_api();
+  const std::string said = configure_module_loading();
+  const char* warning = module_loading_warning();
+  g_error = "the backend says: " + said + "; its warning: " + (warning ? warning : "(none)");
+  require(said.find("after CUDA had started") != std::string::npos && said.find("set by flyx:") == std::string::npos,
+          "a load's log says that the threads were named after CUDA had started");
+  require(warning && std::string(warning).find(kVariable) != std::string::npos,
+          "the backend's line for the user names the variable to set");
+  g_error.clear();
+#else
+  std::printf("  skip module loading: the backend names the driver's loader threads on Linux alone\n");
+#endif
+  return 0;
+}
+
 // plane_gap: room for 16 rows of K values, never less for a wider K, and 16 rows of each of the three planes in a
 // round set's first 2 MiB page up to K = 16384; the spacings measured (launch.cu) at the K of the shapes they were
 // measured on.  lay_out: a round set's 1..16-row GEMMs' planes first, planes_at into it (0, or an NVFP4 stack's on
@@ -2250,6 +2317,105 @@ void scratch_planes() {
                           end <= addr(s.pairs),
                       "another scratch's planes between its 8-bit staging and its pairs");
           }
+}
+
+// A round set with room for a group launch's inputs in 8 bits (ScratchRoom::round_q8: more than 16 rows of k_max):
+// q8 holds them, while the SwiGLU's rows stay 16 of k_max, and that is the room the views on them name (glu_inputs,
+// on the side stream's scratch too), inside the scratch.
+void scratch_group_room() {
+  auto addr = [](const void* p) { return reinterpret_cast<uintptr_t>(p); };
+  for (int k_max : {4608, 17408})
+    for (size_t inputs : {size_t(0), size_t(3) * 16 * 2304, size_t(3) * 16 * 17408 + 5}) {
+      const ScratchRoom room{inputs};
+      const size_t bytes = scratch_bytes(16, k_max, true, false, true, true, kPlanesStaged, room);
+      unsigned char* base = reinterpret_cast<unsigned char*>(uintptr_t(1) << 40);
+      const Scratch s = scratch_carve(base, bytes, 16, k_max, true, false, true, true, kPlanesStaged, room);
+      const size_t glu = size_t(16) * k_max, q8 = std::max(glu, (inputs + 31) / 32 * 32);
+      require(s.q8_round_cap == q8 && s.q8_glu_cap == glu, "a round's 8-bit rows: the inputs' room, the SwiGLU's 16");
+      for (const Scratch& g : {glu_inputs(s), glu_inputs(side_scratch(s))})
+        require(g.q8 == s.q8_glu && g.q8_scale == s.q8_glu_scale && g.q8_sums == s.q8_glu_sums &&
+                    g.q8_round_cap == glu,
+                "glu_inputs: the SwiGLU's rows and their room, not the inputs'");
+      require(addr(s.q8_glu_scale) + glu / 32 * sizeof(float) <= addr(s.q8_glu_sums) &&
+                  addr(s.q8_glu_sums) + glu / 16 * sizeof(float) <= addr(s.q8_glu) &&
+                  addr(s.q8_glu) + glu <= addr(s.round_parts) && addr(s.q8) + q8 <= addr(s.q8_scale) &&
+                  addr(s.q8_scale) + q8 / 32 * sizeof(float) <= addr(s.q8_glu_scale) &&
+                  addr(s.q8_sums) + q8 / 16 * sizeof(float) <= addr(s.q8_glu_scale) &&
+                  addr(s.side_parts) + s.side_parts_cap * sizeof(float) <= addr(base) + bytes,
+              "the rows, their scales and sums each in room of their own");
+      const Scratch in = group_input(s, 2, 16, int(q8 / 48));
+      require(in.q8 == s.q8 + 2 * 16 * (q8 / 48) && in.q8_round_cap == q8 - 2 * 16 * (q8 / 48),
+              "group_input: an input's rows after the inputs before it, the room left");
+    }
+}
+
+// The table a launch asks a table's own counts by (own_table) on a GPU that runs `tuning` as the table of compute
+// capability arch_cc (0: its own table, or the one the options name).
+int own_table_of(int tuning, int arch_cc) {
+  KernelOptions k;
+  k.tuning = tuning;
+  k.tuning_arch = arch_cc;
+  return own_table(k);
+}
+
+// The blocks a GPU asks L2 ahead from are its own table's (gemm_tuning_ahead_blocks): the count of the GPUs the table
+// names, 8 on the two whose rounds were timed; none where the table says none, though it inherits one that has a
+// count, and none on a GPU that runs a table as its architecture's (an sm_120 GPU no table names runs the RTX
+// 5090's).  And the rows a launch of a wide round's packed GEMMs takes on a GPU (gemm_tuning_round_wide), the
+// blocks of its wide rounds' relative attention and the rows a round of several sequences takes
+// (gemm_tuning_batch_rows): its table's.
+void tuning_ahead_blocks() {
+  const int rtx5090 = gemm_tuning_named("rtx5090");
+  require(rtx5090 >= 0 && gemm_tuning_ahead_blocks(rtx5090) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000")) == 8 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_ahead_blocks(gemm_tuning_named("h100sxm")) == 0 && gemm_tuning_ahead_blocks(-1) == 0,
+          "the tables' blocks that ask L2 ahead");
+  auto every = [](int, int) { return true; };  // (whatever kernels this build compiled the tables' for)
+  const char* const unnamed = "An sm_120 GPU no table names";
+  bool by_arch = false;
+  int arch_cc = -1;
+  require(gemm_tuning_for(unnamed, 120, &by_arch) == rtx5090 && by_arch &&
+              gemm_tuning_auto(unnamed, 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 120 &&
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 0,
+          "a GPU that runs the RTX 5090's table as its architecture's asks none");
+  require(gemm_tuning_auto("NVIDIA GeForce RTX 5090", 120, 120, &arch_cc, every) == rtx5090 && arch_cc == 0 &&
+              gemm_tuning_ahead_blocks(own_table_of(rtx5090, arch_cc)) == 8,
+          "the RTX 5090 asks from its own table's blocks");
+  // The rows a launch of a wide round's packed GEMMs takes on the GPUs a table names: its own blocks_round_wide,
+  // else 16.
+  require(gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000")) == kRoundWideRows &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtxpro6000ws")) == 16 &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtx5090")) == kRoundWideRows &&
+              gemm_tuning_round_wide(gemm_tuning_named("rtx5070")) == 16 &&
+              gemm_tuning_round_wide(gemm_tuning_named("h100sxm")) == 16 && gemm_tuning_round_wide(-1) == 16,
+          "the tables' rows a launch of a wide round takes");
+  // The waves of blocks a wide round's relative attention launch takes and the least it gives a row and KV head.
+  require(gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtxpro6000")) == 3 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000")) == 4 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtxpro6000ws")) == 0 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtxpro6000ws")) == 1 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtx5090")) == 3 &&
+              gemm_tuning_rel_round_wide_least(gemm_tuning_named("rtx5090")) == 5 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("rtx5070")) == 0 &&
+              gemm_tuning_rel_round_wide_waves(gemm_tuning_named("h100sxm")) == 0 &&
+              gemm_tuning_rel_round_wide_waves(-1) == 0 && gemm_tuning_rel_round_wide_least(-1) == 1,
+          "the tables' blocks of a wide round's relative attention");
+  // The rows a round of several sequences takes in all on the GPUs a table names: its own batch_rows, the limit
+  // its served rounds were timed with; FLYX_MAX_ROWS where the table says none (though it inherits one that says)
+  // and without a table.
+  const int pro6000 = gemm_tuning_named("rtxpro6000");
+  require(pro6000 >= 0 && gemm_tuning_batch_rows(pro6000) == 32 &&
+              gemm_tuning_batch_rows(gemm_tuning_named("rtxpro6000ws")) == FLYX_MAX_ROWS &&
+              gemm_tuning_batch_rows(rtx5090) == FLYX_MAX_ROWS &&
+              gemm_tuning_batch_rows(gemm_tuning_named("rtx5070")) == FLYX_MAX_ROWS &&
+              gemm_tuning_batch_rows(gemm_tuning_named("h100sxm")) == FLYX_MAX_ROWS &&
+              gemm_tuning_batch_rows(-1) == FLYX_MAX_ROWS,
+          "the tables' rows of a round of several sequences");
+  require(gemm_tuning_auto("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, 120, &arch_cc, every) == pro6000 &&
+              arch_cc == 0,
+          "the RTX PRO 6000 Blackwell Server Edition runs its own table");
 }
 
 // A session's round set starts its device arena and its scratch starts the round set (build_seq, alloc_rows): its
@@ -2402,6 +2568,53 @@ void pinned_commit_bound() {
   require(check_cpu_path_host_commit(guard_opts, 4ull << 30, 4ull << 30, &guard_why),
           "CPU-path commit guard accepts 8 GiB at 20 GiB forced commit room");
   commit_room_for_test(0);
+}
+
+// The outputs a block of loop_control's gate kernel takes for a launch's rows and controllers (loop_gate_outs): the
+// rule of the table the GPU is named in (gemm_tuning_loop_gate: the Workstation Edition's table inherits the Server
+// Edition's and the RTX 5070's the RTX 5090's, and neither names a rule; a GPU that runs a table as its
+// architecture's takes none of it); the kernel's rule where no count is named; of either rule two at most for a down
+// matrix in float32; the option's count before any of them; no more outputs than the rank.
+void tuning_loop_gate() {
+  KernelOptions o;
+  Launch L;
+  L.opt = &o;
+  int rank = 64;
+  bool down_f32 = false;
+  auto outs = [&](const char* table, int rows, int n, int arch_cc = 0) {
+    o.tuning = table ? gemm_tuning_named(table) : -1;
+    o.tuning_arch = arch_cc;
+    gemm_tuning_loop_gate(own_table(o), &o.loop_gate_two, &o.loop_gate_four);
+    return loop_gate_outs(L, rows, n, rank, down_f32);
+  };
+  require(outs("rtxpro6000", 1, 3) == 1 && outs("rtxpro6000", 2, 3) == 2 && outs("rtxpro6000", 5, 3) == 2 &&
+              outs("rtxpro6000", 6, 3) == 4 && outs("rtxpro6000", 5, 1) == 1 && outs("rtxpro6000", 6, 1) == 2 &&
+              outs("rtxpro6000", 17, 1) == 2 && outs("rtxpro6000", 18, 1) == 4,
+          "the RTX PRO 6000's gate blocks: two outputs from 6 rows times controllers, four from 18");
+  require(outs("rtx5090", 1, 3) == 1 && outs("rtx5090", 2, 3) == 2 && outs("rtx5090", 5, 3) == 2 &&
+              outs("rtx5090", 6, 3) == 4 && outs("rtx5090", 5, 1) == 1 && outs("rtx5090", 6, 1) == 2 &&
+              outs("rtx5090", 15, 1) == 2 && outs("rtx5090", 16, 1) == 4,
+          "the RTX 5090's gate blocks: two outputs from 6 rows times controllers, four from 16");
+  for (const char* table : {"rtxpro6000ws", "rtx5070", "h100sxm", static_cast<const char*>(nullptr)})
+    require(outs(table, 3, 3) == 1 && outs(table, 4, 3) == 2 && outs(table, 64, 3) == 2 && outs(table, 4, 2) == 2 &&
+                outs(table, 64, 1) == 1,
+            "a table that names no gate rule, and no table: two outputs for several controllers on four rows and more");
+  require(outs("rtx5090", 16, 3, 120) == 2 && outs("rtx5090", 16, 1, 120) == 1 &&
+              outs("rtxpro6000", 16, 3, 120) == 2 && outs("rtxpro6000", 16, 1, 120) == 1,
+          "a table run as an architecture's: none of its gate rule");
+  down_f32 = true;
+  require(outs("rtxpro6000", 16, 3) == 2 && outs("rtx5090", 16, 3) == 2 && outs("rtxpro6000", 1, 3) == 1 &&
+              outs(nullptr, 16, 3) == 2 && outs(nullptr, 2, 3) == 1,
+          "a down matrix in float32: two outputs at most by a table's rule and by the kernel's");
+  o.loop_gate_outs = 4;
+  require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4,
+          "option loop_gate_outs before the table's rule, for a down matrix in float32 too");
+  down_f32 = false;
+  require(outs("rtxpro6000", 1, 1) == 4 && outs(nullptr, 1, 1) == 4, "option loop_gate_outs before the table's rule");
+  rank = 3;
+  require(outs("rtxpro6000", 16, 3) == 2 && outs(nullptr, 1, 1) == 2, "no more outputs a block than the rank: 2 of 3");
+  rank = 1;
+  require(outs("rtxpro6000", 16, 3) == 1, "no more outputs a block than the rank: 1 of 1");
 }
 
 void residual_query_extent() {
@@ -5973,7 +6186,9 @@ struct DecodeOnceDesc {
 };
 
 // Through estimate_load's shape model and its quote.  Needs a device to read the tuning table's GPU from
-// (resolve_tuning queries device 0), so it is skipped where none is visible; the same quote on the host is
+// (resolve_tuning queries device 0), so it is skipped where none is visible, and the kernels of the table its options
+// name (the RTX 5070 Ti's) for the loaded code, so it is skipped where the build has none (a release build on another
+// architecture's code, where resolve_tuning refuses the name); the same quote on the host is
 // lora_decode_once_estimate_quote's.
 void decode_once_estimate_quote() {
   size_t free_b = 0, total_b = 0;
@@ -5984,6 +6199,11 @@ void decode_once_estimate_quote() {
   }
   const int target = gemm_tuning_named("rtx5070ti");
   require(target >= 0, "the tuning tables name the RTX 5070 Ti");
+  if (const int code_cc = compiled_arch(); !gemm_tuning_compiled_for(target, code_cc)) {
+    std::printf("decode_once_estimate_quote: table rtx5070ti is not compiled for loaded sm_%d code, skipped\n",
+                code_cc);
+    return;
+  }
   DecodeOnceDesc layer(0);
   flyx_open_options opts{};
   opts.max_ctx = 4096;
@@ -6187,6 +6407,152 @@ void env_aliases() {
               old.guess_k == 0 && old.side_loop_msg,
           "integers keep their old meanings");
   require(resolved(nullptr, {{"FLYX_SC_CLUSTER", "8"}, {"FLYX_GUESS", "-4"}}).kernels.guess == 0, "a negative guess");
+  // A GPU table's counts of guessed experts (guess_experts, prefetch_experts) apply unless the options name theirs.
+  require(!resolved(nullptr, {}).guess_k_given && !resolved(nullptr, {}).prefetch_k_given &&
+              resolved("guess_k=4", {}).guess_k_given && resolved(nullptr, {{"FLYX_GUESS_K", "4"}}).guess_k_given &&
+              resolved("prefetch_k=0", {}).prefetch_k_given && !resolved("prefetch_k=0", {}).guess_k_given,
+          "guess_k and prefetch_k given, by option or variable");
+  // The table's counts go to the GPUs it names (the RTX PRO 6000 Blackwell's: five guessed experts in a one-row
+  // round; the RTX 5090's: six in a round of more rows), not to a GPU that runs the table as its architecture's (as
+  // every sm_120 GPU without a table runs the RTX 5090's), nor past an option; a table that inherits another's rules
+  // has no count of its own.
+  const auto counts = [](const char* table, const char* text, int arch_cc) {
+    BackendOptions o = resolved(text, {});
+    o.kernels.tuning = gemm_tuning_named(table);
+    o.kernels.tuning_arch = arch_cc;
+    take_table_counts(&o);
+    return std::pair<int, int>(o.kernels.guess_k, o.kernels.prefetch_k);
+  };
+  const KernelOptions own;  // the options' defaults
+  require(counts("rtxpro6000", nullptr, 0).first == 5 && counts("rtxpro6000", nullptr, 120).first == own.guess_k &&
+              counts("rtxpro6000", "guess_k=3", 0).first == 3 &&
+              counts("rtxpro6000ws", nullptr, 0) == std::pair<int, int>(own.guess_k, own.prefetch_k) &&
+              counts("rtx5090", nullptr, 0) == std::pair<int, int>(own.guess_k, 6) &&
+              counts("rtx5090", nullptr, 120) == std::pair<int, int>(own.guess_k, own.prefetch_k) &&
+              counts("rtx5090", "prefetch_k=8", 0).second == 8,
+          "a table's counts of guessed experts: the GPUs it names, no option given");
+  // So does its count of blocks that ask L2 ahead (ahead_blocks), 0 to 64: a given 0 stands against the table's count,
+  // and the options' line says it.
+  require(!resolved(nullptr, {}).ahead_blocks_given && resolved(nullptr, {}).kernels.ahead_blocks == 0 &&
+              resolved("ahead_blocks=0", {}).ahead_blocks_given && resolved("ahead_blocks=64", {}).ahead_blocks_given &&
+              resolved("ahead_blocks=64", {}).kernels.ahead_blocks == 64 &&
+              describe(resolved("ahead_blocks=0", {})) == "ahead_blocks=0" &&
+              describe(resolved("ahead_blocks=8", {})) == "ahead_blocks=8",
+          "ahead_blocks given by option, and said where given");
+  // The rows a launch of a wide round's packed GEMMs takes (round_wide): 16 or the split kernel's; a GPU table's
+  // blocks_round_wide applies unless the option is given.  A build whose loaded code has no kernel of a launch of
+  // the split kernel's rows (a release build, for an architecture none of whose GPU tables names blocks_round_wide)
+  // refuses those rows, naming the option, its value and what the build lacks.
+  require(!resolved(nullptr, {}).round_wide_given && resolved("round_wide=16", {}).round_wide_given &&
+              resolved("round_wide=16", {}).kernels.round_wide == 16,
+          "round_wide given: 16 rows a launch");
+  const bool wide_launch = gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, kRoundWideRows);
+  {
+    BackendOptions o;
+    std::string why;
+    if (parse_options("round_wide=32", &o, &why))
+      require(wide_launch && o.round_wide_given && o.kernels.round_wide == kRoundWideRows,
+              "round_wide=32 given: the split kernel's rows, where the loaded code has that kernel");
+    else
+      require(!wide_launch && why.find("round_wide=32") != std::string::npos &&
+                  why.find("is not compiled for loaded sm_") != std::string::npos,
+              ("round_wide=32 refused: only where the loaded code has no kernel of such a launch, saying so (" + why +
+               ")").c_str());
+  }
+  // The rows a round of several sequences takes (batch_rows): a round's 16 up to a wide round's; a GPU table's
+  // batch_rows applies unless the option is given.
+  require(!resolved(nullptr, {}).batch_rows_given && resolved(nullptr, {}).batch_rows == FLYX_MAX_ROWS &&
+              resolved("batch_rows=16", {}).batch_rows_given && resolved("batch_rows=16", {}).batch_rows == 16 &&
+              resolved("batch_rows=17", {}).batch_rows == 17 &&
+              resolved("batch_rows=64", {}).batch_rows == FLYX_MAX_WIDE_ROWS,
+          "batch_rows given: a round's rows up to a wide round's");
+  // take_table_counts: a wide round's table values go to the GPUs the table names, not to one that runs the table
+  // as its architecture's (every sm_120 GPU without a table runs the RTX 5090's: 16 rows a launch and the rule of a
+  // round of 16 rows there), nor past option round_wide; a table without the entries (the Workstation Edition's,
+  // which inherits the Server Edition's rules) and no table: 16 rows a launch, no waves.
+  const auto wide_of = [](const char* table, const char* text, int arch_cc) {
+    BackendOptions o = resolved(text, {});
+    o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
+    o.kernels.tuning_arch = arch_cc;
+    take_table_counts(&o);
+    return std::array<int, 3>{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_waves,
+                              o.kernels.rel_wide_least};
+  };
+  using Wide = std::array<int, 3>;
+  require(wide_of("rtx5090", nullptr, 0) == Wide{kRoundWideRows, 3, 5} &&
+              wide_of("rtxpro6000", nullptr, 0) == Wide{kRoundWideRows, 3, 4} &&
+              wide_of("rtx5090", nullptr, 120) == Wide{16, 0, 1} &&
+              wide_of("rtxpro6000ws", nullptr, 0) == Wide{16, 0, 1} &&
+              wide_of("rtx5070", nullptr, 0) == Wide{16, 0, 1} && wide_of("h100sxm", nullptr, 0) == Wide{16, 0, 1} &&
+              wide_of(nullptr, nullptr, 0) == Wide{16, 0, 1} &&
+              wide_of("rtx5090", "round_wide=16", 0) == Wide{16, 3, 5} &&
+              (!wide_launch || wide_of("rtx5090", "round_wide=32", 120) == Wide{kRoundWideRows, 0, 1}),
+          "a wide round's table values: the GPUs the table names, no option given");
+  // So with the table's batch_rows where the option names none (the RTX PRO 6000 Blackwell Server Edition's: 32; the
+  // Workstation Edition's table and the RTX 5090's name none); a given option stands on any GPU.
+  const auto batch_rows_of = [](const char* table, const char* text, int arch_cc) {
+    BackendOptions o = resolved(text, {});
+    o.kernels.tuning = table ? gemm_tuning_named(table) : -1;
+    o.kernels.tuning_arch = arch_cc;
+    take_table_counts(&o);
+    return o.batch_rows;
+  };
+  require(batch_rows_of("rtxpro6000", nullptr, 0) == 32 &&
+              batch_rows_of("rtxpro6000", nullptr, 120) == FLYX_MAX_ROWS &&
+              batch_rows_of("rtxpro6000", "batch_rows=24", 0) == 24 &&
+              batch_rows_of("rtxpro6000", "batch_rows=16", 0) == FLYX_MAX_ROWS &&
+              batch_rows_of("rtxpro6000", "batch_rows=24", 120) == 24 &&
+              batch_rows_of("rtxpro6000ws", nullptr, 0) == FLYX_MAX_ROWS &&
+              batch_rows_of("rtx5090", nullptr, 0) == FLYX_MAX_ROWS &&
+              batch_rows_of("rtx5090", nullptr, 120) == FLYX_MAX_ROWS &&
+              batch_rows_of(nullptr, nullptr, 0) == FLYX_MAX_ROWS,
+          "batch_rows: the option's, else the table's on the GPUs it names");
+  // As open_model and estimate_load settle the options (resolve_tuning, then take_table_counts) with a table named:
+  // the named table's counts, whichever GPU runs the test.  A release build without a table's kernels for the
+  // loaded code refuses its name: that table's cell is left out.
+  {
+    struct Settled {
+      const char* text;
+      int batch_rows;
+      bool given;
+      Wide wide;
+    };
+    int checked = 0, held = 0;
+    for (const Settled& c : {Settled{"tuning=rtxpro6000", 32, false, {kRoundWideRows, 3, 4}},
+                             Settled{"tuning=rtxpro6000,batch_rows=24", 24, true, {kRoundWideRows, 3, 4}},
+                             Settled{"tuning=rtxpro6000,batch_rows=16,round_wide=16", 16, true, {16, 3, 4}},
+                             Settled{"tuning=rtxpro6000ws", FLYX_MAX_ROWS, false, {16, 0, 1}},
+                             Settled{"tuning=rtx5090", FLYX_MAX_ROWS, false, {kRoundWideRows, 3, 5}},
+                             Settled{"tuning=defaults", FLYX_MAX_ROWS, false, {16, 0, 1}}}) {
+      BackendOptions o = resolved(c.text, {});
+      std::string why;
+      if (!resolve_tuning(&o, &why)) {
+        require(why.find("is not compiled for") != std::string::npos, c.text);
+        continue;
+      }
+      take_table_counts(&o);
+      ++checked;
+      held += o.kernels.tuning_arch == 0 && o.batch_rows == c.batch_rows && o.batch_rows_given == c.given &&
+              Wide{round_wide_rows(Launch{nullptr, nullptr, &o.kernels}), o.kernels.rel_wide_waves,
+                   o.kernels.rel_wide_least} == c.wide;
+    }
+    require(checked > 0 && held == checked, "a named table's counts as the open settles them");
+  }
+  // The options' line (describe, -v) says an option a GPU's table sets where it was given, at its default too, and
+  // where its value is not the default: a table's (the RTX 5090's 32 rows a launch of a wide round), not the ones the
+  // table leaves at their defaults (its 16 rows a round of several sequences, its guessed experts).
+  require(describe(resolved("guess_k=4,prefetch_k=0,round_wide=16,batch_rows=16", {})) ==
+              "guess_k=4,prefetch_k=0,round_wide=16,batch_rows=16",
+          "the options a table sets: said where given, at their defaults too");
+  {
+    BackendOptions o = resolved(nullptr, {});
+    o.kernels.tuning = gemm_tuning_named("rtx5090");
+    take_table_counts(&o);
+    const std::string said = describe(o);
+    require(said.find("round_wide=" + std::to_string(kRoundWideRows)) != std::string::npos &&
+                said.find("batch_rows=") == std::string::npos && said.find("guess_k=") == std::string::npos,
+            ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
+  }
 
   // The options given override the variables, whichever way.
   const BackendOptions over =
@@ -6376,7 +6742,10 @@ void env_aliases() {
   for (const char* bad : {"sc_cluster=2", "moe_vec=2", "warm=8", "warm=-1", "expert_prefetch=3", "guess=16",
                           "guess_k=-1", "side_kv=yes", "warm=", "expert_hybrid_share=101",
                           "expert_hybrid_share=-4", "expert_hybrid_share=", "moe_nvfp4_rounds=1",
-                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16="}) {
+                          "moe_nvfp4_rounds=", "moe_vec_rounds=vec", "moe_pairs_f16=2", "moe_pairs_f16=",
+                          "ahead_blocks=65", "ahead_blocks=-1", "ahead_blocks=", "round_wide=24", "round_wide=0",
+                          "round_wide=64", "round_wide=", "batch_rows=15", "batch_rows=0", "batch_rows=65",
+                          "batch_rows=-1", "batch_rows="}) {
     BackendOptions o;
     std::string err;
     require(!parse_options(bad, &o, &err) && !err.empty(), bad);
@@ -6386,6 +6755,21 @@ void env_aliases() {
     BackendOptions o;
     std::string err;
     require(!parse_options(removed, &o, &err) && !err.empty(), removed);
+  }
+  // An estimate refuses an option as the open does: its error is "options: " and the parser's words, whatever error
+  // the thread had left.
+  {
+    const flyx_model_desc empty{};
+    flyx_open_options opts{};
+    opts.options = "warm=8";
+    flyx_load_estimate est{};
+    BackendOptions o;
+    std::string err;
+    g_error = "an earlier error";
+    require(!parse_options(opts.options, &o, &err) && estimate_load(&empty, &opts, 0, 0, &est) != 0 &&
+                g_error == "options: " + err,
+            "a refused option at the estimate: the parser's words");
+    g_error.clear();
   }
 
   // The process environment (no lookup given: std::getenv), read again at each load.
@@ -8788,6 +9172,248 @@ void cpu_profile_estimate_parity(bool plans_only = false) {
     check_case("separate_gate_up", d, true, 3, 5, 7, 9);
   }
 }
+
+// resolve_tuning leaves in the options how the GPU came by its table (kernels.tuning_arch), on this device: the
+// compute capability whose table it runs as an architecture's, and 0 for its own table, for a table the options
+// name and for none.  A launch tells a table's own rules from an architecture's by it.
+void tuning_resolved() {
+  std::string why;
+  BackendOptions o = resolved(nullptr, {});
+  o.kernels.tuning_arch = 77;
+  require(resolve_tuning(&o, &why) && o.kernels.tuning_arch != 77 && o.kernels.tuning_arch >= 0 &&
+              (o.kernels.tuning >= 0 || o.kernels.tuning_arch == 0),
+          "resolve_tuning: the options say whether the GPU runs its table as its architecture's");
+  BackendOptions none = resolved("tuning=defaults", {});
+  none.kernels.tuning_arch = 77;
+  require(resolve_tuning(&none, &why) && none.kernels.tuning == -1 && none.kernels.tuning_arch == 0,
+          "tuning=defaults: no table, and none run as an architecture's");
+  if (o.kernels.tuning >= 0) {
+    // the same table named by the options: the options' own, whatever GPU runs it
+    BackendOptions named = resolved(("tuning=" + std::string(gemm_tuning_name(o.kernels.tuning))).c_str(), {});
+    named.kernels.tuning_arch = 77;
+    require(resolve_tuning(&named, &why) && named.kernels.tuning == o.kernels.tuning &&
+                named.kernels.tuning_arch == 0,
+            "a table the options name is not run as an architecture's");
+    require(own_table(named.kernels) == o.kernels.tuning, "own_table: a table the options name");
+  }
+  // own_table: what a launch asks a table's own rules by.
+  KernelOptions k;
+  require(own_table(k) == -1 && own_table(none.kernels) == -1 &&
+              own_table(o.kernels) == (o.kernels.tuning_arch ? -1 : o.kernels.tuning),
+          "own_table: none without a table, this device's table only where the table names it");
+  k.tuning = 3, k.tuning_arch = 0;
+  require(own_table(k) == 3, "own_table: the GPU's own table");
+  k.tuning_arch = 120;
+  require(own_table(k) == -1, "own_table: none where the GPU runs the table as its architecture's");
+}
+
+// The options as open_model settles them on a GPU of this CUDA device name and compute capability (resolve_tuning,
+// then take_table_counts), with every table's kernels compiled: the table it runs, how it came by it, the table's
+// counts.
+BackendOptions settled_on(const char* device, int cc, const char* text = nullptr) {
+  BackendOptions o = resolved(text, {});
+  o.kernels.tuning =
+      gemm_tuning_auto(device, cc, cc, &o.kernels.tuning_arch, [](int, int) { return true; });
+  take_table_counts(&o);
+  return o;
+}
+
+// The far key tiles of relative-position attention are the counts of a GPU's own table (gemm_tuning_attn_far,
+// take_table_counts): the tiles from which a round's row takes them on binary16 tensor cores (option attn_round_far:
+// other bits for such a row than the float32 kernel's, so off on every GPU whose own table names none) and the rows
+// times far keys from which a prompt pass takes them on a kernel of their own (option attn_far_pairs: the same bits).
+// The two GPUs they were measured on take their tables'; no other table names attn_round_far; the Workstation
+// Edition, whose table inherits the Server Edition's, a GPU that runs a table as its architecture's and a GPU
+// without a table take neither count; an option given stands on any GPU, a 0 against a table's count too; and the
+// options' line says what a load runs.
+void tuning_attn_far() {
+  const KernelOptions own;  // the options' defaults
+  require(own.attn_round_far == 0 && own.attn_far_pairs == 0,
+          "the options' own: no far tile on tensor cores in a round, no far kernel in a prompt pass");
+  const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+  const BackendOptions rtx5090 = settled_on("NVIDIA GeForce RTX 5090", 120);
+  require(pro.kernels.tuning == gemm_tuning_named("rtxpro6000") && pro.kernels.tuning_arch == 0 &&
+              pro.kernels.attn_round_far == 128 && pro.kernels.attn_far_pairs == 1 << 20,
+          "the RTX PRO 6000 Blackwell Server Edition takes its table's far tiles: a round's row from 128, a prompt "
+          "pass from 2^20 rows times far keys");
+  require(rtx5090.kernels.tuning == gemm_tuning_named("rtx5090") && rtx5090.kernels.tuning_arch == 0 &&
+              rtx5090.kernels.attn_round_far == 128 && rtx5090.kernels.attn_far_pairs == 1 << 20,
+          "the RTX 5090 takes its table's far tiles: a round's row from 128, a prompt pass from its own 2^20 rows "
+          "times far keys");
+  // No other table names attn_round_far, the count that changes bits (a new one comes with its GPU's timing and with
+  // the accuracy held for that GPU's caches); attn_far_pairs, which changes none, is any table's to name from its
+  // GPU's measurement; and a table run by a GPU it does not name gives neither.
+  const std::string names = gemm_tuning_names();
+  for (size_t at = 0; at < names.size();) {
+    const size_t end = std::min(names.find(", ", at), names.size());
+    const std::string name = names.substr(at, end - at);
+    at = end + 2;
+    const int tuning = gemm_tuning_named(name.c_str());
+    int round_far = -1, far_pairs = -1;
+    gemm_tuning_attn_far(tuning, &round_far, &far_pairs);
+    const bool measured = name == "rtxpro6000" || name == "rtx5090";
+    require(measured ? round_far > 0 && far_pairs > 0 : round_far == 0,
+            ("table " + name + ": far tiles on tensor cores on the GPUs they were measured on alone").c_str());
+    gemm_tuning_attn_far(own_table_of(tuning, 120), &round_far, &far_pairs);
+    require(round_far == 0 && far_pairs == 0, ("table " + name + " as an architecture's: no far tiles").c_str());
+  }
+  int round_far = -1, far_pairs = -1;
+  gemm_tuning_attn_far(-1, &round_far, &far_pairs);
+  require(round_far == 0 && far_pairs == 0, "no table: no far tiles");
+  struct Device {
+    const char* name;
+    int cc;
+    const char* table;  // null: none
+    int arch;           // the compute capability it runs the table by; 0: by its name
+  };
+  for (const Device& d : {Device{"NVIDIA RTX PRO 6000 Blackwell Workstation Edition", 120, "rtxpro6000ws", 0},
+                          Device{"An sm_120 GPU no table names", 120, "rtx5090", 120},
+                          Device{"NVIDIA GeForce RTX 5070 Ti", 120, "rtx5070ti", 0},
+                          Device{"NVIDIA B200", 100, nullptr, 0},
+                          Device{"NVIDIA H100 80GB HBM3", 90, "h100sxm", 0},
+                          Device{"NVIDIA L4", 89, "l4", 0},
+                          Device{"An sm_89 GPU no table names", 89, "rtx4080super", 89},
+                          Device{"NVIDIA GeForce RTX 3090", 86, "rtx3090", 0},
+                          Device{"NVIDIA A100-PCIE-40GB", 80, "a100pcie40gb", 0},
+                          Device{"NVIDIA A100-SXM4-80GB", 80, "a100pcie40gb", 80}}) {
+    const BackendOptions o = settled_on(d.name, d.cc);
+    require(o.kernels.tuning == (d.table ? gemm_tuning_named(d.table) : -1) && o.kernels.tuning_arch == d.arch,
+            (std::string(d.name) + ": the table it runs").c_str());
+    // a prompt pass's far kernel: by the count of the GPU's own table, where the table names the GPU
+    int own_round = -1, own_pairs = -1;
+    gemm_tuning_attn_far(o.kernels.tuning, &own_round, &own_pairs);
+    const int pairs = d.arch ? 0 : own_pairs;
+    require(o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == pairs &&
+                (pairs || describe(o) == "defaults"),
+            (std::string(d.name) + ": no far tile on tensor cores, a prompt pass's far kernel by its own table alone")
+                .c_str());
+    const BackendOptions given = settled_on(d.name, d.cc, "attn_round_far=96,attn_far_pairs=4096");
+    require(given.kernels.attn_round_far == 96 && given.kernels.attn_far_pairs == 4096,
+            (std::string(d.name) + ": the options' far tiles").c_str());
+  }
+  // The options given: over a table's counts, a 0 too, and said in the options' line; the tables' counts are said
+  // there as well (what the load runs).
+  const BackendOptions off = settled_on("NVIDIA GeForce RTX 5090", 120, "attn_round_far=0,attn_far_pairs=0");
+  require(off.attn_round_far_given && off.attn_far_pairs_given && off.kernels.attn_round_far == 0 &&
+              off.kernels.attn_far_pairs == 0 &&
+              describe(off).find("attn_round_far=0") != std::string::npos &&
+              describe(off).find("attn_far_pairs=0") != std::string::npos,
+          "attn_round_far=0 and attn_far_pairs=0 stand against the table's counts, and are said");
+  const BackendOptions more = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120, "attn_round_far=1");
+  require(more.kernels.attn_round_far == 1 && more.kernels.attn_far_pairs == 1 << 20,
+          "attn_round_far given, attn_far_pairs the table's");
+  require(!resolved(nullptr, {}).attn_round_far_given && !resolved(nullptr, {}).attn_far_pairs_given &&
+              describe(pro).find("attn_round_far=128") != std::string::npos &&
+              describe(pro).find("attn_far_pairs=1048576") != std::string::npos,
+          "a table's far tiles in the options' line");
+  // What takes a prompt pass to the far kernel: the launch's count against the pass's rows times the keys its last
+  // row has beyond the bias extent; never without a count, on a sliding-window layer or before the extent.
+  KernelOptions k;
+  Launch L;
+  L.opt = &k;
+  require(!rel_far_pass(L, 1 << 20, 4096, 1024, 0), "no count: no pass takes the far kernel");
+  k.attn_far_pairs = 1 << 20;
+  require(rel_far_pass(L, 1024, 1024, 1024, 0) && !rel_far_pass(L, 1023, 1024, 1024, 0) &&
+              rel_far_pass(L, 0, 4096, 1024, 0) && !rel_far_pass(L, 2048, 64, 1024, 0) &&
+              !rel_far_pass(L, 1 << 20, 4096, 1024, 1024) && !rel_far_pass(L, 0, 1024, 1024, 0),
+          "a pass takes the far kernel from the count's rows times far keys on, on a layer without a sliding window");
+  k.attn_far_pairs = 1;
+  require(rel_far_pass(L, 1024, 17, 1024, 0) && !rel_far_pass(L, 1000, 24, 1024, 0),
+          "a count of 1: every pass whose last row has a key beyond the bias extent");
+}
+
+// A GPU no table names runs the table that serves its architecture (an sm_120 one the RTX 5090's) for its GEMM
+// rules, and takes none of the rules that are the measurements of the GPUs a table names: no far tile on tensor
+// cores and no far kernel in a prompt pass (attn_round_far, attn_far_pairs), no whole-expert task of the staged
+// expert GEMMs (moe_expert_tasks, moe_expert_spread: a table that serves an architecture's GPUs names none, the
+// generator refuses it), the options' own counts of guessed
+// experts (guess_experts, prefetch_experts), no block that asks L2 ahead (ahead_blocks), the kernel's rule for the
+// loop gate's outputs (loop_gate_two, loop_gate_four), no [[rel_flash_block]] entry (the prompt-pass kernel's block
+// is a KV head's group with 64 rows of each head, as on a GPU without a table), the options' own launches of a wide
+// round (blocks_round_wide, rel_round_wide_waves, rel_round_wide_least) and FLYX_MAX_ROWS rows a round of several
+// sequences (batch_rows).  The RTX 5090 itself, by its name, takes each of them from the same table.
+void tuning_unlisted_device() {
+  const int table = gemm_tuning_named("rtx5090");
+  const KernelOptions own;  // the options' defaults
+  const BackendOptions named = settled_on("NVIDIA GeForce RTX 5090", 120);
+  const BackendOptions unlisted = settled_on("An sm_120 GPU no table names", 120);
+  require(table >= 0 && named.kernels.tuning == table && named.kernels.tuning_arch == 0 &&
+              unlisted.kernels.tuning == table && unlisted.kernels.tuning_arch == 120,
+          "an sm_120 GPU no table names runs the RTX 5090's table, as its architecture's");
+  require(own_table(named.kernels) == table && own_table(unlisted.kernels) == -1 && own_table(own) == -1,
+          "own_table: the table of the GPU it names, none on a GPU that runs it as its architecture's");
+  // the far key tiles
+  require(named.kernels.attn_round_far > 0 && named.kernels.attn_far_pairs > 0 &&
+              unlisted.kernels.attn_round_far == 0 && unlisted.kernels.attn_far_pairs == 0,
+          "an unlisted GPU: no far tile on tensor cores, no far kernel in a prompt pass");
+  // the guessed experts
+  require(named.kernels.prefetch_k == 6 && unlisted.kernels.guess_k == own.guess_k &&
+              unlisted.kernels.prefetch_k == own.prefetch_k,
+          "an unlisted GPU: the options' own counts of guessed experts");
+  // the blocks that ask L2 ahead
+  require(named.kernels.ahead_blocks == 8 && unlisted.kernels.ahead_blocks == own.ahead_blocks,
+          "an unlisted GPU: no block asks L2 ahead");
+  // the loop gate's outputs
+  require(unlisted.kernels.loop_gate_two == 0 && unlisted.kernels.loop_gate_four == 0,
+          "an unlisted GPU: no count for the loop gate's outputs");
+  require(named.kernels.loop_gate_two == 6 && named.kernels.loop_gate_four == 16,
+          "the RTX 5090: its table's counts for the loop gate's outputs");
+  // the prompt-pass kernel's block at Inkling-2-Mini's head shape (24 query heads over 8 KV heads of 128), asked as
+  // launch_rel_flash asks it, of the table the GPU runs and of the launch's own: the table has the entry (0: a head
+  // a block), an unlisted GPU does not take it (2: a pass of 4,096 rows on a sliding-window layer and on a
+  // full-context one)
+  auto block = [](const KernelOptions& k, bool fp8, int window) {
+    return rel_flash_block(k.tuning, own_table(k), 24, 8, 128, fp8, 16, 1024, window, 4096);
+  };
+  for (bool fp8 : {false, true})
+    for (int window : {1024, 0}) {
+      require(block(named.kernels, fp8, window) == 0,
+              "the RTX 5090: its table's [[rel_flash_block]] entry, a head a block");
+      require(rel_flash_block(table, table, 24, 8, 128, fp8, 16, 1024, window, 4096) == 0 &&
+                  block(unlisted.kernels, fp8, window) == 2,
+              "an unlisted GPU: no [[rel_flash_block]] entry of the table it runs (the group's block of 64 rows)");
+    }
+  // the whole-expert tasks of the staged expert GEMMs, which moe_expert_tasks reads by the table a launch's GPU runs:
+  // the RTX PRO 6000 Blackwell Server Edition's table names NVFP4's from two rows, the table an unlisted GPU runs none
+  {
+    ExpertMat nvfp4{};
+    nvfp4.blk.data = reinterpret_cast<const uint8_t*>(&nvfp4);  // a packed 8-bit matrix of the type: never read
+    nvfp4.blk.dtype = FLYX_DT_GGML_NVFP4;
+    nvfp4.blk.q8 = true;
+    const BackendOptions pro = settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120);
+    Launch by_pro, by_unlisted;
+    by_pro.opt = &pro.kernels;
+    by_unlisted.opt = &unlisted.kernels;
+    bool any = false;
+    for (int rows = 1; rows <= FLYX_MAX_WIDE_ROWS; ++rows)
+      any = any || moe_expert_tasks(by_unlisted, nvfp4, rows, 2304);
+    require(moe_expert_tasks(by_pro, nvfp4, 2, 2304) && !any,
+            "an unlisted GPU: no whole-expert task (the dp4a tile's tasks at every row count)");
+  }
+  // (Every own-table key and rule list of the tables is held here, `named` against `unlisted`.)
+  // a wide round's launches: the rows a launch of its packed GEMMs takes, the blocks its relative attention gives a
+  // row and KV head
+  require(named.kernels.round_wide == 32 && named.kernels.rel_wide_waves == 3 && named.kernels.rel_wide_least == 5 &&
+              round_wide_rows(Launch{nullptr, nullptr, &unlisted.kernels}) ==
+                  round_wide_rows(Launch{nullptr, nullptr, &own}) &&
+              unlisted.kernels.rel_wide_waves == own.rel_wide_waves &&
+              unlisted.kernels.rel_wide_least == own.rel_wide_least,
+          "an unlisted GPU: the options' own launches of a wide round");
+  // the rows a round of several sequences takes in all: the RTX 5090's table names none, the RTX PRO 6000's 32
+  require(settled_on("NVIDIA RTX PRO 6000 Blackwell Server Edition", 120).batch_rows == 32 &&
+              named.batch_rows == FLYX_MAX_ROWS && unlisted.batch_rows == FLYX_MAX_ROWS,
+          "an unlisted GPU: FLYX_MAX_ROWS rows a round of several sequences");
+  // the same on the other architectures' tables that serve unlisted GPUs: none names an entry, and none is taken
+  for (const auto& [device, cc] : {std::pair{"An sm_89 GPU no table names", 89}, std::pair{"An sm_86 GPU", 86},
+                                   std::pair{"An sm_80 GPU", 80}}) {
+    const BackendOptions o = settled_on(device, cc);
+    require(o.kernels.tuning >= 0 && o.kernels.tuning_arch == cc && own_table(o.kernels) == -1 &&
+                o.kernels.attn_round_far == 0 && o.kernels.attn_far_pairs == 0 &&
+                o.kernels.guess_k == own.guess_k && o.kernels.prefetch_k == own.prefetch_k &&
+                o.kernels.ahead_blocks == own.ahead_blocks,
+            (std::string(device) + ": its architecture's table, none of that table's own counts").c_str());
+  }
+}
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
@@ -10320,6 +10946,9 @@ void capture_only_seq_not_in_active_seqs() {
 int main(int argc, char** argv) {
   using namespace flyx::cuda;
   try {
+    if (argc > 2 && std::string(argv[1]) == "module-loading" && std::string(argv[2]) == "late")
+      return module_loading_late_main();
+    if (argc > 1 && std::string(argv[1]) == "module-loading") return module_loading_main(argc > 2);
     if ((argc == 3 || argc == 4 || argc == 6) && std::string_view(argv[1]) == "whole-layer-moves") {
       std::setvbuf(stdout, nullptr, _IONBF, 0);
       whole_layer_moves(argv[2], argc >= 4 ? argv[3] : nullptr,
@@ -10399,6 +11028,11 @@ int main(int argc, char** argv) {
       cpu_profile_estimate_parity();
       return 0;
     }
+    if (argc > 1 && std::string(argv[1]) == "slab-refused") {
+      prefill_slab_zero_refused();
+      std::printf("cuda_loader_test slab-refused: ok\n");
+      return 0;
+    }
     if (argc == 3 && std::string_view(argv[1]) == "stream-qwen4") {
       qwen4_stream_binding(argv[2]);
       return 0;
@@ -10432,7 +11066,6 @@ int main(int argc, char** argv) {
     mlp_body_stages();
     new_kinds_session_estimates();
     staging_rollover();
-    prefill_slab_zero_refused();
     expert_staging();
     mxfp4_pass_limits();
     wide_prefill_rules();
@@ -10442,6 +11075,11 @@ int main(int argc, char** argv) {
     moe_stage_views();
     residual_query_extent();
     scratch_planes();
+    scratch_group_room();
+    tuning_ahead_blocks();
+    tuning_resolved();
+    tuning_attn_far();
+    tuning_unlisted_device();
     drafter_dimensions();
     clustered_assistant_head();
     fp8_cache_shapes();
@@ -10487,6 +11125,7 @@ int main(int argc, char** argv) {
     quantized_bytes(DraftQuant::kNvfp4);
     packed_drafter(false);
     packed_drafter(true);
+    tuning_loop_gate();
     assistant_head_copy();
     held_labels();
     env_aliases();

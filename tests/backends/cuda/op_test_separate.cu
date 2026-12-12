@@ -800,9 +800,13 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
 }  // namespace
 
 void test_moe_separate_gate_up() {
+  // Every block type at three row counts and three widths.  (Long cases: the six pairs of them that are not 1 row
+  // at 64, 4 at 128 or 37 at 35: each row count and each width stays, once a type.)
+  constexpr int kRows[3] = {1, 4, 37}, kWidths[3] = {64, 128, 35};
   for (const BlockType& bt : kBlockTypes)
-    for (int R : {1, 4, 37})
-      for (int I : {64, 128, 35}) separate_case(bt.dtype, R, I);
+    for (int r = 0; r < 3; ++r)
+      for (int i = 0; i < 3; ++i)
+        if (g_long_cases || r == i) separate_case(bt.dtype, kRows[r], kWidths[i]);
   for (int R : {1, 4})
     for (int I : {64, 35}) separate_nvfp4_exact_case(R, I);
   // Without and with minima, and IQ4_XS (Qwen4's paged separate gate/up): Q8_0, Q4_K and IQ4_XS throughout.  Then

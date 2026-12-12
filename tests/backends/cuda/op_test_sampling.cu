@@ -352,6 +352,7 @@ void test_sample() {
   }
   for (const auto& c : cfgs)
     for (uint64_t seed : {1ull, 77ull, 123456789ull}) {
+      if (!g_long_cases && seed != 1ull) continue;  // (long cases: the other seeds; a draw's float64 reference 2 ms)
       choose_rows(dl, V, V, rows, P, 1, gen_params(c.T, c.top_p, c.top_k, seed), nullptr, cz, ci, sv, si, out, 0);
       auto got = down_i(out, rows);
       flyx_gen_params g{};
@@ -369,8 +370,10 @@ void test_sample() {
   // reference, for a mask that keeps a quarter of the tokens and one that
   // allows only tokens outside every filter's kept set (the fallback).  The
   // other rows are not masked.  And the property core/grammar relies on: when
-  // the unmasked choice is allowed, the masked choice is that token.
-  {
+  // the unmasked choice is allowed, the masked choice is that token.  (A long case: the float64 reference of sixteen
+  // rows of 50,000 logits for every filter, seed and mask takes seconds; the masks on the three-token rows above run
+  // in every run.)
+  if (g_long_cases) {
     const int words = (V + 31) / 32;
     std::vector<uint32_t> quarter(size_t(words), 0), tail(size_t(words), 0);
     for (int v = 0; v < V; ++v)
@@ -643,6 +646,8 @@ void test_select() {
     for (const auto& shape : {std::pair{248320, 64}, std::pair{248320, 256}, std::pair{248320, 1024},
                               std::pair{300, 256}, std::pair{40, 17}}) {
       const int Vw = shape.first, kw = shape.second;
+      // long cases: the walk and the tree over 256 and 1,024 candidates (tables of the whole vocabulary by rank 256)
+      if (Vw > 1000 && kw >= 256 && !g_long_cases) continue;
       Vec l = randv(size_t(rows) * Vw);
       for (auto& x : l) x = double(float(x));
       if (Vw > 1000) {

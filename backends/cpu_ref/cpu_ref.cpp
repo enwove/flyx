@@ -4023,6 +4023,7 @@ const flyx_backend_api kApi = {
     seq_kv_geometry,
     nullptr,  // prefill_workspace_minimum: the reference carves no device workspace, so no step needs a floor
     nullptr,  // expert_prior_scores: the reference keeps no decode expert profile
+    nullptr,  // batch_rows: a round takes FLYX_MAX_ROWS rows in all
 };
 
 }  // namespace

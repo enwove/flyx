@@ -814,13 +814,49 @@ void gemma4_dense(const std::string& dir, const std::string& backend) {
   }
 }
 
+// Wide lookup rounds (backend option wide=1: 31, 47 and 63 given drafts, rows past FLYX_MAX_ROWS) with plain
+// decoding's own continuation as their drafts, every row accepted: whether they give its tokens (`rounds`: how many
+// ran).
+bool wide_lookup_tokens(Engine& plain, Engine& wide, const std::vector<int32_t>& prompt, int* rounds) {
+  std::vector<size_t> ks;
+  for (size_t k = 0; k < wide.lookup_widths().size(); ++k)
+    if (wide.lookup_widths()[k] >= FLYX_MAX_ROWS) ks.push_back(k);
+  *rounds = 0;
+  if (ks.empty()) return false;
+  const std::vector<int32_t> ref = tokens_of(plain, prompt, 200);
+  Session s(&wide);
+  std::string error;
+  if (!s.init(&error)) throw std::runtime_error(error);
+  generate_tokens(s, prompt, 1);  // the prompt and ref[0], the next round's anchor
+  size_t at = 1;                  // ref[at]: the token after the anchor
+  for (int i = 0;; ++i) {
+    const size_t k = ks[size_t(i) % ks.size()];
+    const int w = wide.lookup_widths()[k];
+    if (at + size_t(w) + 1 > ref.size()) break;
+    std::vector<int32_t> d(ref.begin() + std::ptrdiff_t(at), ref.begin() + std::ptrdiff_t(at) + w);
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    g.drafts = d.data();
+    g.n_drafts = w;
+    g.drafts_at = int32_t(prompt.size() + at);
+    flyx_round_result r{};
+    if (wide.api()->launch(wide.lookup_plan(k), s.seq(), &g) != 0 || wide.api()->read(s.seq(), &r) != 0) return false;
+    for (int t = 0; t < r.n_tokens; ++t)
+      if (at + size_t(t) >= ref.size() || r.tokens[t] != ref[at + size_t(t)]) return false;
+    at += size_t(r.n_tokens);
+    ++*rounds;
+  }
+  return *rounds > 0;
+}
+
 // Gemma 4 with experts beside every MLP (26B-A4B's layers, tiny_gemma4_moe.gguf): transformers' tokens on float32
 // weights, from the GGUF file and from transformers' layout through python/convert (tiny_gemma4_moe_f32.flyx: its MoE
 // rules, models/gemma4's .flyx names of the experts), and its tokens teacher forced in passes of 64 rows (bf16 tensor
 // cores) and on Q8_0 weights (half-precision inputs).  A row's experts are the router's two best of eight: of the
 // hundreds of choices a case makes some nearly tie, and the rounding of an input moves an expert there, which can move
 // a token.  Prompt lookup's rounds and the unfused kernels give plain decoding's tokens; the float64 backend's,
-// teacher forced, at 8-bit inputs.
+// teacher forced, at 8-bit inputs.  On CUDA, wide lookup rounds (wide=1: the generic MoE layer on every row, the MLP
+// beside the experts included) give plain decoding's tokens, on the Q8_0 file and the float32 one.
 void gemma4_moe(const std::string& dir, const std::string& backend) {
   const std::string moe = dir + "/tiny_gemma4_moe.gguf", moe32 = dir + "/tiny_gemma4_moe_f32.gguf";
   std::ifstream fm(dir + "/golden_gemma4_moe.json"), fm32(dir + "/golden_gemma4_moe_f32.json");
@@ -855,6 +891,18 @@ void gemma4_moe(const std::string& dir, const std::string& backend) {
     const int agree = forced_agreement(*q8_exact, p, want);
     check(agree + 2 >= int(want.size()), "tiny gemma4_moe: transformers' tokens teacher forced, at " +
                                          std::to_string(agree) + " of " + std::to_string(want.size()));
+  }
+  if (backend != "cpu_ref") {
+    const auto p = gm.at("cases")[0].at("prompt").get<std::vector<int32_t>>();
+    for (const std::string& file : {moe, moe32}) {
+      auto plain = engine(file, backend);
+      auto wide = engine(file, backend, {.speculative = true, .drafter = "none", .options = "wide=1", .lookup = true});
+      int rounds = 0;
+      const bool same = wide_lookup_tokens(*plain, *wide, p, &rounds);
+      check(same, "tiny gemma4 MoE (" + std::filesystem::path(file).filename().string() +
+                      "): wide lookup rounds of 31 to 63 drafts give plain decoding's tokens (" +
+                      std::to_string(rounds) + " rounds)");
+    }
   }
   auto m_plain = engine(moe, backend);
   auto m_lookup = engine(moe, backend, {.speculative = true, .drafter = "none", .lookup = true});
@@ -1610,6 +1658,16 @@ bool same_rounds(const std::vector<flyx_round_result>& a, const std::vector<flyx
 // Size both rings at a context where even the tiny FP8 MTP cache saves more than a 2 MiB VMM allocation granule.
 constexpr int ring_sizing_ctx = 32768;
 
+// The device bytes a session of `ctx` positions takes with every cache in its own memory (FLYX_PAGED_KV_OFF): the
+// load's paged K/V slots hold its own context's caches, not another's; 0 where the backend refuses the layout.
+uint64_t own_cache_bytes(Engine& e, int ctx) {
+  flyx_seq_layout own = e.kv_layout();
+  own.max_ctx = ctx;
+  own.paged_kv = FLYX_PAGED_KV_OFF;
+  flyx_seq_size size{};
+  return e.api()->seq_size(e.bmodel(), &own, &size) == 0 ? size.device : uint64_t(0);
+}
+
 // A sliding-window DFlash2 drafter's context cache as a ring of slots (backend option dflash_ring, on by default)
 // beside the same cache a slot a position (dflash_ring=0): at max_ctx 512, prefill passes of 64 rows and rounds of 16,
 // the window of 8 in a ring of 128 slots (256 with wide rounds) that a 300-token prompt and its reply wrap around.
@@ -1642,10 +1700,7 @@ void dflash_ring(const std::string& dir, const std::string& backend, const std::
     flat_load.options = "dflash_ring=0";
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
-    auto bytes = [&](Engine& e, int ctx) {
-      uint64_t b = 0;
-      return e.api()->seq_bytes(e.bmodel(), ctx, &b) == 0 ? b : uint64_t(0);
-    };
+    const auto bytes = own_cache_bytes;
     const uint64_t ring_bytes = bytes(*ring_eng, ring_sizing_ctx), flat_bytes = bytes(*flat_eng, ring_sizing_ctx);
     check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": the ring shrinks a session (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) +
@@ -1858,10 +1913,9 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
     auto ring_eng = engine(model, backend, ring_load);
     auto flat_eng = engine(model, backend, flat_load);
     const auto* api = ring_eng->api();
-    uint64_t ring_bytes = 0, flat_bytes = 0;
-    const bool sized = api->seq_bytes(ring_eng->bmodel(), ring_sizing_ctx, &ring_bytes) == 0 &&
-                       flat_eng->api()->seq_bytes(flat_eng->bmodel(), ring_sizing_ctx, &flat_bytes) == 0;
-    check(sized && ring_bytes < flat_bytes,
+    const uint64_t ring_bytes = own_cache_bytes(*ring_eng, ring_sizing_ctx),
+                   flat_bytes = own_cache_bytes(*flat_eng, ring_sizing_ctx);
+    check(ring_bytes > 0 && ring_bytes < flat_bytes,
           which + ": a ring of slots (" + std::to_string(ring_bytes) + " < " + std::to_string(flat_bytes) + " bytes)");
     // The flat cache's continuation of a fresh prefill of the prompt to `at`, in the same passes.
     auto fresh_from = [&](size_t at, std::vector<int32_t>* tokens, std::vector<int32_t>* drafts) {
@@ -1923,6 +1977,29 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
            decode_from(*ring_eng, dst, prompt[size_t(at)], 24, &loaded, &loaded_dr);
       check(ok && same(loaded, loaded_dr, want_at, want_at_dr),
             "  saved after the ring went round and loaded elsewhere: a fresh prefill's tokens and drafts");
+      // The same bytes in a session whose passes take 64 rows: its ring has other slots, and a snapshot holds the
+      // ring's sink and window by position, of as many bytes at either pass size (a checkpoint where a pass ends
+      // holds the head's input vector too, one kept inside a pass none).
+      Load small_load = ring_load;
+      small_load.prefill_chunk = 64;
+      auto small_eng = engine(model, backend, small_load);
+      Session small_dst(small_eng.get()), sized_at(small_eng.get());
+      const auto* small_api = small_eng->api();
+      const uint64_t head_bytes = inside ? uint64_t(ring_eng->model().desc().hidden) * sizeof(float) : 0;
+      uint64_t small_sb = 0;
+      const bool same_size = ok && sized_at.init(&err) &&
+                             prefill_span(*small_eng, sized_at, prompt, 0, size_t(at), 64) &&
+                             small_api->checkpoint(sized_at.seq(), 0) == at &&
+                             small_api->snapshot_bytes(sized_at.seq(), 0, 0, &small_sb) == 0 &&
+                             small_sb == sb + head_bytes;
+      std::vector<int32_t> other, other_dr;
+      ok = ok && small_dst.init(&err) &&
+           small_api->snapshot_load(small_dst.seq(), &pieces, sb, prompt[size_t(at)]) == at &&
+           decode_from(*small_eng, small_dst, prompt[size_t(at)], 24, &other, &other_dr);
+      check(ok && same_size && same(other, other_dr, want_at, want_at_dr),
+            "  loaded into a session of passes of 64 rows (a ring of other slots; a checkpoint's " +
+                std::to_string(small_sb) + " bytes there, " + std::to_string(sb) +
+                " here): a fresh prefill's tokens and drafts");
     }
     // Rounds after a prompt, then prefill passes past them (the next turn's prompt, its reply not asked for), then a
     // rewind into the last round: past one pass of 64 rows the ring still holds the window there, past three not.

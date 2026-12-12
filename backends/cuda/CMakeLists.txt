@@ -24,7 +24,8 @@ add_custom_target(flyx_gemm_tables DEPENDS ${FLYX_GEMM_TABLES})
 # block weights compile as one unit per group of block types (gemm_blocks_<group>.cu, side by side: as one they
 # took 100 s of a build's 99) and one for their staging and API (gemm_blocks.cu); so do their rounds in 8 bits
 # (gemm_blocks_round_<group>.cu: every configuration the variants compile, for every type, alone and before a run in
-# Q8_0; gemm_blocks_round.cu), and the dp4a kernel's GLU variant for every type (gemm_blocks_round_glu.cu).
+# Q8_0; gemm_blocks_round.cu), the dp4a kernel's GLU variant for every type (gemm_blocks_round_glu.cu) and the
+# kernels of a group's runs in one launch (gemm_blocks_round_group.cu).
 # Non-FP8 heavy kernel units (GGML block GEMMs, strata attention, GDN): they use no sm_86-only instructions, so when
 # sm_80 is built its cubin runs on sm_86 via CUDA minor-version binary compatibility.  sm_89 keeps its own: the
 # prefill GEMM in 8 bits converts its sums exactly from zero there (kMagic's note), 5% faster prefill on an L4 and an
@@ -33,7 +34,8 @@ set(FLYX_CUDA_COMPAT_BLOCK_SOURCES
     kernels/gemm_blocks_legacy.cu kernels/gemm_blocks_k.cu
     kernels/gemm_blocks_iq_low.cu kernels/gemm_blocks_iq_high.cu
     kernels/gemm_blocks_round_legacy.cu kernels/gemm_blocks_round_k.cu
-    kernels/gemm_blocks_round_iq_low.cu kernels/gemm_blocks_round_iq_high.cu kernels/gemm_blocks_round_glu.cu)
+    kernels/gemm_blocks_round_iq_low.cu kernels/gemm_blocks_round_iq_high.cu kernels/gemm_blocks_round_glu.cu
+    kernels/gemm_blocks_round_group.cu)
 set(FLYX_CUDA_COMPAT_SOURCES ${FLYX_CUDA_COMPAT_BLOCK_SOURCES}
     kernels/moe_blocks_legacy.cu kernels/moe_blocks_k.cu
     kernels/moe_blocks_iq_low.cu kernels/moe_blocks_iq_high.cu kernels/moe_blocks_nvfp4.cu
@@ -125,11 +127,13 @@ set(FLYX_CUDA_HOST_SOURCES
   runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/shared_pool_allocator.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp runtime/paged/bind_weights.cpp
   loader/bind.cpp loader/draft_experts.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/load_layout.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
   runtime/offload/cold_pool.cpp runtime/offload/cold_driver.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
+  runtime/module_loading.cpp
   runtime/offload/hybrid_pool.cpp runtime/offload/hybrid_cache.cpp runtime/offload/ddr_envelope.cpp
   runtime/offload/cold_work_executor.cpp
   runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
   runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp runtime/startup_probe.cpp
-  regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/paged_row_banks.cpp regions/plan.cpp)
+  regions/batch.cpp regions/batch_hc.cpp regions/batch_rel.cpp regions/layers.cpp regions/linear.cpp
+  regions/paged_row_banks.cpp regions/plan.cpp)
 # The CPU path's ggml dots give their scalar form's bits only with their roundings as
 # written: GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements
 # (tests/CMakeLists.txt and bench/CMakeLists.txt set the same).

@@ -181,7 +181,8 @@ give. `--width N` pins the widest at most N.
 
 Such rounds keep every verify row's one-row bits (AGENTS.md gate 4): a round of more than 16 rows runs as a wide lookup
 round does, its GEMMs on the 1..16-row kernels' arithmetic for every 16-row tile (`k_gemm_skinny_mt` for bf16 weights,
-the weights read once for up to four tiles; `gemm_fp4_rows` for NVFP4), its head and choice 16 rows at a time, each
+the weights read once for up to four tiles; `gemm_fp4_rows` for NVFP4; GGML block weights with 8-bit inputs a part
+of the rows a launch), its choice 16 rows at a time and its head with it (a packed head with 8-bit inputs once), each
 tree row at its depth's position ([numerics](numerics.md) classes R and C). The canvas pass has no such rule: only
 drafting reads it, so it must be deterministic, not row-count invariant.
 
