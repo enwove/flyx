@@ -895,7 +895,13 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
       seeded.seed_from_model_tree(root);
       const std::vector<double> blend = {602.0 / 1200, 304.0 / 1200, 110.0 / 1200, 184.0 / 1200};
       seeded.set_layer_prior(0, blend);
-      for (int e = 0; e < 4; ++e) CHECK(std::abs(seeded.expert_share(0, e) - blend[size_t(e)]) < 1e-12);
+      // The prior is stored as normalize_probs gives it (core/plan/expert_heat.cpp, smoothing 1e-6 spread over the
+      // layer's experts): with no routes observed the share is exactly that, (p + 1e-6 / 4) / (1 + 1e-6).
+      const double smooth = 1e-6;
+      for (int e = 0; e < 4; ++e) {
+        const double want = (blend[size_t(e)] + smooth / 4.0) / (1.0 + smooth);
+        CHECK(std::abs(seeded.expert_share(0, e) - want) < 1e-12);
+      }
       const uint64_t applied = seeded.version();
       seeded.set_layer_prior(0, blend);  // a publish repeated on the same load: the same blend changes nothing
       CHECK(seeded.version() == applied);
