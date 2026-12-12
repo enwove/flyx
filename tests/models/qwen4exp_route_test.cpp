@@ -5,7 +5,7 @@
 //   - on the route (no drafter, no vision encoder, no adapter, no taps): one tree, the same on every call, whose
 //     manifests are the model-private generator's (models/qwen4exp/model_tree.h) on the request's own K/V geometry,
 //     objects and steps alike; an MTP layer the file holds and no drafter was made of keeps the route;
-//   - off the route, each feature on its own path as before: a drafter (the file's MTP, a DSpark companion's taps) or
+//   - MTP and DFlash2 share the target tree. Off the route: a DSpark companion or
 //     a vision encoder: no tree, and a manifest neither stated nor refused;
 //   - refusals on the route, each with its reason and nothing stated: no geometry (what a request of the cpu_ref or
 //     legacy load path carries), a geometry of another cache count, a tiered or unknown home, too few positions,
@@ -671,7 +671,7 @@ void run_tiny(const std::string& dir, const std::string& stem) {
   check_route(stem, o, 256, true, 200, 64, /*hosted_ring=*/48, false);
   if (mtp) std::printf("  %s: the file's MTP layer, no drafter made of it: on the route\n", stem.c_str());
 
-  // The same file with its MTP layer drafting: off the route, the drafter's own path (no tree, no manifest).
+  // MTP uses the target tree with widened verification and session-owned draft state.
   if (mtp) {
     interfaces::ModelOptions spec;
     spec.vision = false;
@@ -680,11 +680,61 @@ void run_tiny(const std::string& dir, const std::string& stem) {
     if (ok) {
       check(s.model->drafters() > 0, stem + ": the file's MTP layer drafts with speculation");
       const Session ss = session(256, true, 1, target_caches(s.model->desc()), Homes::paged);
-      const ResourceManifest m = s.model->resource_manifest(round_at(ss, 9));
-      const GeneratedManifest g = s.model->generate_tree_manifest(prefill(ss, 64, 32, 0));
-      check(s.model->model_tree() == nullptr && m.objects.empty() && m.refusal.empty() &&
-                g.manifest.objects.empty() && g.manifest.refusal.empty(),
-            stem + " +mtp: off the route: no tree, no manifest, no refusal (the drafter's own path)");
+      ManifestRequest p = prefill(ss, 64, 32, 0), r = round_at(ss, 9);
+      p.speculation = r.speculation = true;
+      r.rows = r.pass_rows = r.round_rows = 5;
+      const auto m = s.model->resource_manifest(r);
+      const auto g = s.model->generate_tree_manifest(p);
+      check(s.model->model_tree() && !m.objects.empty() && m.refusal.empty() &&
+                !g.manifest.objects.empty() && g.manifest.refusal.empty(),
+            stem + " +mtp: one tree for prefill and wide verification: " + m.refusal + g.manifest.refusal);
+      check(count_kind(m, ObjectKind::drafter_weights) == 0,
+            stem + " +mtp: no paged duplicate of fixed MTP weights");
+    }
+  }
+}
+
+void run_block_drafter(const std::string& dir) {
+  ModelFile file;
+  std::string error;
+  if (!file.open(dir + "/qwen4exp_parent.gguf", &error) || !file.add(dir + "/qwen4exp_dflash2.gguf", &error)) {
+    check(false, "DFlash2 fixture: " + error);
+    return;
+  }
+  interfaces::ModelOptions mo;
+  mo.drafter = "dflash2";
+  mo.vision = false;
+  bool ok = false;
+  Opened o = open_route("parent +dflash2", file, mo, &ok);
+  if (!ok) return;
+  const auto& model = *o.model;
+  check(model.drafters() == 1 && model.model_tree(), "DFlash2 shares the target tree");
+  const auto ss = session(256, false, 1, target_caches(model.desc()), Homes::paged);
+  for (bool decode : {false, true}) {
+    auto req = decode ? round_at(ss, 32) : prefill(ss, 32, 32, 0);
+    req.speculation = true;
+    if (decode) req.rows = req.pass_rows = req.round_rows = 5;
+    const auto m = model.resource_manifest(req);
+    check(m.refusal.empty() && count_kind(m, ObjectKind::drafter_weights) == 1 &&
+              sum_kind(m, ObjectKind::drafter_weights) > 0 && count_kind(m, ObjectKind::head_weights) == 1,
+          "target and block drafter weights in one manifest: " + m.refusal);
+    check(std::any_of(m.objects.begin(), m.objects.end(), [](const auto& o) {
+            return o.kind == ObjectKind::kv_exact && o.owner.kind == interfaces::OwnerKind::model && o.bytes > 0;
+          }), "DFlash2 has its own KV in the joint plan");
+    check(m.steps.size() >= 2 && (decode ? m.steps.front().kind == StepKind::drafter_round
+                                        : m.steps[m.steps.size() - 2].kind == StepKind::head &&
+                                              m.steps.back().kind == StepKind::drafter_context),
+          "draft before verification, prompt context after the head (the program's order)");
+    if (!decode) {
+      const auto prog = model.prefill_program();
+      const auto head_at = std::find_if(prog.begin(), prog.end(), [&](const flyx_node& n) {
+        return n.kind == FLYX_NODE_RUN && model.desc().blocks[n.block].kind == FLYX_BLOCK_HEAD;
+      });
+      const auto ctx_at = std::find_if(prog.begin(), prog.end(), [](const flyx_node& n) {
+        return n.kind == FLYX_NODE_CONTEXT;
+      });
+      check(head_at != prog.end() && ctx_at != prog.end() && head_at < ctx_at,
+            "the prefill program runs the head before the drafter's context, as the manifest lists them");
     }
   }
 }
@@ -935,6 +985,7 @@ int main(int argc, char** argv) {
   for (const char* stem : {"qwen4_moe", "qwen4_35b_gate_up_exps", "qwen4_35b", "qwen4exp_parent", "qwen4_plain_moe",
                            "qwen4_27b"})
     run_tiny(dir, stem);
+  run_block_drafter(dir);
   run_off_route(dir);
   run_sweep(dir);
   run_bad_trunk(dir);

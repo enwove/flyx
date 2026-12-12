@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "models/drafters/drafter_tree.h"
 #include "models/drafters/registry.h"
 #include "models/gguf.h"
 #include "models/layer_work.h"
@@ -110,12 +111,6 @@ bool runs_adapter(const flyx_model_desc& d) {
   return false;
 }
 
-// Whether a program feeds a drafter: a TAP or CONTEXT node.
-bool feeds_drafter(const std::vector<flyx_node>& program) {
-  return std::any_of(program.begin(), program.end(),
-                     [](const flyx_node& n) { return n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_CONTEXT; });
-}
-
 class Decoder final : public Model {
  public:
   explicit Decoder(const ModelFile& file) : Model(file), meta_(file) {}
@@ -130,9 +125,11 @@ class Decoder final : public Model {
                                                              const interfaces::LayerPlacementInput& placement,
                                                              int rows_max, int64_t ctx_max) const override;
   std::vector<flyx_node> prefill_program() const override {
+    // The post-norm tap opens the head's step (output_hc's collapse, the tap, the head): a drafter's context
+    // after it keeps that one step whole, as in Inkling-2.  The context reads the taps only.
     auto p = trunk_;
-    drafters_reg_.emit_contexts(&p);
     p.push_back({FLYX_NODE_RUN, head_, 1, 0});
+    drafters_reg_.emit_contexts(&p);
     return p;
   }
   std::vector<flyx_node> round_program(int width, int d, bool given) const override {
@@ -147,8 +144,6 @@ class Decoder final : public Model {
     drafters_reg_.emit_contexts(&p);
     return p;
   }
-  // The tree route: the no-spec trunk's tree and manifests (models/qwen4exp/model_tree.h), each request's K/V placed
-  // by its own geometry (ManifestRequest::kv_geometry).  Off the route the model declares no tree and no manifest.
   const interfaces::ModuleNode* model_tree() const override;
   interfaces::GeneratedManifest generate_tree_manifest(
       const interfaces::ManifestRequest& request, const interfaces::ManifestGenOptions& opts = {},
@@ -186,12 +181,10 @@ class Decoder final : public Model {
   std::vector<uint64_t> multipliers_, offsets_, moduli_;
   std::vector<flyx_node> trunk_;
   drafters::DrafterRegistry drafters_reg_;
-  // The tree route: the trunk read at build from the description and its no-spec programs, and its tree.  Off it (a
-  // drafter, a vision encoder, an adapter or a program that feeds a drafter, each on its own path) the model declares
-  // no tree and no manifest; an MTP layer the file holds and no drafter was made of keeps it on.
   bool tree_route_ = false;
   Qwen4Trunk tree_trunk_;
-  interfaces::ModuleNode tree_;
+  interfaces::ModuleNode tree_, tree_q8_;
+  Qwen4Trunk tree_trunk_q8_;
 };
 
 int Decoder::hc_block(int phase, const std::string& prefix, int rank, double eps) {
@@ -797,20 +790,35 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   finish(h_, vocab_);
   layer_blocks_ = std::move(layers);
 
-  // The tree route takes the trunk alone: what a drafter, the vision encoder or an adapter adds is not declared, and
-  // keeps its own path.  On it, a trunk or round program the reader does not take refuses the open with the reader's
-  // reason, rather than leave an open without a tree for the engine to load another way.
-  const std::vector<flyx_node> prefill = prefill_program(), round = round_program(0, 0, false);
-  tree_route_ =
-      drafters() == 0 && !vision() && !runs_adapter(desc()) && !feeds_drafter(prefill) && !feeds_drafter(round);
+  // Attach supported drafters to the same tree before load admission. A shared MTP's
+  // weights and state are part of the backend's fixed bill, as on other decoders.
+  tree_route_ = !vision() && !runs_adapter(desc()) &&
+                std::all_of(requested.begin(), requested.end(), [](Drafter k) {
+                  return k == Drafter::kDFlash2 || k == Drafter::kMtp;
+                });
   if (tree_route_) {
-    // Each read runs before its reason is used: a call's arguments are evaluated in no fixed order.
+    const auto prefill = prefill_program();
+    auto round = round_program(0, 0, false);
     std::string why;
     const bool trunk_read = read_qwen4_trunk(desc(), prefill, &tree_trunk_, &why);
     require(trunk_read, "the tree route: " + why);
+    if (!requested.empty()) {
+      tree_trunk_.has_drafter = true;
+      drafters::widen_workspace(desc(), &tree_trunk_.draft_workspace);
+      // Both programs use the same trunk_ and registry. Validate the target-only round
+      // after removing just the registry's feature taps and post-commit context writes.
+      std::erase_if(round, [](const flyx_node& n) {
+        return n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_CONTEXT;
+      });
+    }
     const bool round_read = read_qwen4_round(desc(), round, &tree_trunk_, &why);
     require(round_read, "the tree route: " + why);
-    tree_ = build_qwen4_model_tree(tree_trunk_);
+    tree_ = build_qwen4_model_tree(tree_trunk_, &desc());
+    if (tree_trunk_.has_drafter && !tree_trunk_.q8_inputs && !tree_trunk_.draft_workspace.q8_parts) {
+      tree_trunk_q8_ = tree_trunk_;
+      tree_trunk_q8_.draft_workspace.q8_parts = true;
+      tree_q8_ = build_qwen4_model_tree(tree_trunk_q8_, &desc());
+    }
   }
 }
 
@@ -1012,14 +1020,13 @@ interfaces::LayerWorkBranchPoints Decoder::layer_work_branch_points(int layer_in
 
 const interfaces::ModuleNode* Decoder::model_tree() const { return tree_route_ ? &tree_ : nullptr; }
 
-// Mode A, pass by pass, plain one-row rounds, on the request's own K/V geometry (request.kv_geometry): whatever the
-// generator does not take (no geometry or one it does not resolve, speculation, another order or round) is its
-// refusal, with its reason, and so is a generator that throws.
 interfaces::GeneratedManifest Decoder::generate_tree_manifest(const interfaces::ManifestRequest& request,
                                                               const interfaces::ManifestGenOptions& opts,
                                                               const interfaces::TreePlacementSpec* placement) const {
   if (!tree_route_) return {};
   try {
+    if (opts.force_q8_workspace && tree_trunk_q8_.has_drafter)
+      return generate_qwen4_manifest(tree_q8_, tree_trunk_q8_, request, opts, placement).gen;
     return generate_qwen4_manifest(tree_, tree_trunk_, request, opts, placement).gen;
   } catch (const std::exception& e) {
     interfaces::GeneratedManifest refused;

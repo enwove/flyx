@@ -7,6 +7,7 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/interfaces/options.h"
 #include "models/common/model_tree_builder.h"
+#include "models/drafters/drafter_tree.h"
 
 namespace flyx::models::qwen4exp {
 namespace {
@@ -91,6 +92,7 @@ class Reader {
 // The model-global needs of WorkspaceOpKind::generic, as row_needs (backends/cuda/runtime/state.cpp) derives them
 // for the block kinds a Qwen4 trunk holds.  Captured by value in the tree's sizing functions.
 struct Needs {
+  op_sizing::GenericWorkspaceDims draft{};
   int hidden = 0, streams = 1, k = 0, proj = 0, act = 0, q = 0, gdn_o = 0;
   int n_heads = 0, head_dim = 0, qsa_n_heads = 0, qsa_head_dim = 0, gdn_nk = 0, gdn_nv = 0, gdn_dk = 0, gdn_dv = 0;
   int ple_embed = 0, ple_input = 0, index_proj = 0;
@@ -104,7 +106,8 @@ Needs needs_of(const Qwen4Trunk& t) {
   n.hidden = t.hidden;
   n.streams = t.hc ? t.streams : 1;
   n.hc = t.hc;
-  n.q8 = t.q8_inputs;
+  n.draft = t.draft_workspace;
+  n.q8 = t.q8_inputs || n.draft.q8_parts;
   auto ks = [&](std::initializer_list<int> l) { n.k = std::max(n.k, std::max(l)); };
   const int W = n.streams * t.hidden;
   if (t.hc) {
@@ -165,14 +168,10 @@ Needs needs_of(const Qwen4Trunk& t) {
   return n;
 }
 
-WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std::string& name) {
-  WorkspaceOp op;
-  op.name = name;
-  if (rows <= 0 || n.hidden <= 0) return op;
-  const uint64_t r = u(rows);
-  op_sizing::GenericWorkspaceDims g;
+op_sizing::GenericWorkspaceDims workspace_dims(const Needs& n) {
+  auto g = n.draft;
   g.hidden = n.hidden;
-  g.k_max = op_sizing::round_up_64(n.k);
+  g.k_max = op_sizing::round_up_64(std::max(n.k, g.k_max));
   g.proj = n.proj;
   g.act = n.act;
   g.q = n.q;
@@ -188,12 +187,23 @@ WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std:
   g.q8_parts = n.q8;
   g.need_glu = n.glu;
   g.has_global_attn = n.global_attn;
+  g.hc_streams = n.hc ? n.streams : 0;
+  return g;
+}
+
+WorkspaceOp generic_workspace(const Needs& n, int rows, bool prefill, const std::string& name) {
+  WorkspaceOp op;
+  op.name = name;
+  if (rows <= 0 || n.hidden <= 0) return op;
+  const uint64_t r = u(rows);
+  const auto g = workspace_dims(n);
   auto add = [&](const char* what, uint64_t b) {
     if (b == 0) return;
     op.items.push_back({what, b});
     op.bytes += b;
   };
-  add("scratch and slots p/a/b (op_sizing::generic_workspace_bytes)", op_sizing::generic_workspace_bytes(rows, g, prefill));
+  add("scratch and slots p/a/b (op_sizing::generic_workspace_bytes)",
+      op_sizing::generic_workspace_bytes(rows, g, prefill));
   add("PLE embedded rows", a256(r * u(n.ple_embed) * sizeof(float)));
   add("PLE input rows", a256(r * u(n.ple_input) * sizeof(float)));
   add("index projection", a256(r * u(n.index_proj) * sizeof(float)));
@@ -593,7 +603,7 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
   return done(true);
 }
 
-ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t) {
+ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* desc) {
   common::ModelTreeBuilder b;
   const Needs needs = needs_of(t);
   ModuleNode root = b.make_node("qwen4exp", ModuleKind::model);
@@ -675,7 +685,7 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t) {
   // The head: with hyper-connections output_hc's collapse first (generic workspace), then the head's GEMM on the
   // pass's last row (prefill's arg0 = 1).  head_bytes already leaves a tied table out (the embedding holds it) and
   // keeps the head's own norm, so the node is built untied.
-  const bool q8 = t.q8_inputs;
+  const bool q8 = needs.q8;
   const int H = t.hidden;
   root.children.push_back(b.make_head(
       t.hidden, t.vocab, t.head_bytes, /*tied=*/false, 0, q8, t.head_dtype,
@@ -688,6 +698,11 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t) {
         return {std::move(collapse),
                 {"head (estimate)", gemm + mixed, {{"GEMM staging", gemm}, {"mixed rows", mixed}}}};
       }));
+  if (desc && t.has_drafter) {
+    ModuleNode dr;
+    if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr))
+      root.children.push_back(std::move(dr));
+  }
   return root;
 }
 
@@ -752,7 +767,7 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   if (req.order != ManifestOrder::pass_by_pass) refuse("layer_by_layer order is not enabled for Qwen4");
   if (opts.granularity != StepGranularity::layer_visit)
     refuse("Mode B (leaf steps): the backend's step hook does not split Qwen4's mixer and FFN steps");
-  if (req.speculation) refuse("speculation: no drafter is declared (no-spec only)");
+  if (req.speculation && !trunk.has_drafter) refuse("speculation: no drafter is declared (no-spec only)");
   // kv_draft only allows a 2-bit draft: the tree declares none, so the generator makes no kv_draft object.
   if (req.kv_indexed) refuse("indexed attention: it reads a 2-bit draft K/V, and Qwen4 declares exact K/V only");
   if (common::unfold_model_tree(tree).visits.size() != trunk.layers.size())
@@ -760,9 +775,11 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   if (req.pos_begin < 0) refuse("a negative position");
   if (decode) {
     if (!trunk.round_read) refuse("decode: the round program was not read (read_qwen4_round)");
-    if (req.round_rows != 1)
+    if (!trunk.has_drafter && req.round_rows != 1)
       refuse("decode: a no-spec round is one row (round_program(0): ACCEPT of width 0), not " +
              std::to_string(req.round_rows));
+    if (trunk.has_drafter && (req.round_rows < 1 || req.round_rows > FLYX_MAX_WIDE_ROWS))
+      refuse("decode: invalid verification width");
     if (req.context < 1) refuse("decode: a round without a context");
     else if (req.pos_begin > 0 && req.pos_begin + req.round_rows > req.context)
       refuse("decode: the round at position " + std::to_string(req.pos_begin) + " writes past the context " + ctx +
@@ -853,7 +870,10 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   hooks.mode_a_carry_bytes = [](const common::UnfoldedVisit&, int, bool) -> uint64_t { return 0; };
   hooks.recurrent_state_label = "unused";
   // KvCache's bound sizing: every cache of kv_cap slots, whatever the request's context.
-  out.gen = common::generate_tree_manifest(tree, req, opts, placement, &hooks);
+  // prefill_program runs the head before a drafter's context (the post-norm tap opens the head's step).
+  auto options = opts;
+  options.drafter_context_before_head = false;
+  out.gen = common::generate_tree_manifest(tree, req, options, placement, &hooks);
   if (out.refused()) {
     out.kv_home.assign(trunk.layers.size(), Qwen4KvHome::none);
     return out;

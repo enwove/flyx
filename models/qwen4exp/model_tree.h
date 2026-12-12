@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "core/interfaces/model_tree.h"
+#include "core/interfaces/op_sizing.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::models::qwen4exp {
@@ -100,6 +101,10 @@ struct Qwen4Trunk {
   // Set by read_qwen4_round: the no-spec round program runs this trunk's blocks, the head on every row, ACCEPT of
   // width 0 and COMMIT.  A decode manifest is refused without it.
   bool round_read = false;
+  // The shared row workspace also serves draft context and verification. MTP state stays
+  // in the backend session, while a block drafter adds its own paged node.
+  interfaces::op_sizing::GenericWorkspaceDims draft_workspace{};
+  bool has_drafter = false;
 };
 
 // Read the trunk from a description and the prefill program open() built for it.  Refuses (false, *err) a program
@@ -117,7 +122,7 @@ bool read_qwen4_round(const flyx_model_desc& desc, std::span<const flyx_node> ro
 
 // The ModelTree: embed, sequence of layers (mixer: attention or gdn node; FFN: moe with packed expert leaves, or
 // mlp), head.  K/V exact on attention visits only (visit = layer), without the rebuildable 2-bit draft.
-interfaces::ModuleNode build_qwen4_model_tree(const Qwen4Trunk& trunk);
+interfaces::ModuleNode build_qwen4_model_tree(const Qwen4Trunk& trunk, const flyx_model_desc* desc = nullptr);
 
 // Where an attention visit's K/V lives, as the session's geometry places its cache.
 enum class Qwen4KvHome : uint8_t {
@@ -144,10 +149,10 @@ struct Qwen4Manifest {
 // carve_prefill_workspace).  Items name each piece; `exact` lists nothing (every piece is an estimate).
 interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int rows, bool prefill);
 
-// The no-spec manifest of a bound session (request.kv_geometry), Mode A (one step a layer visit), pass by pass:
+// The manifest of a bound session (request.kv_geometry), Mode A (one step a layer visit), pass by pass:
 //   - prefill: the request's rows in passes from pos_begin (0: a fresh prompt; > 0: a continuation), K/V written at
 //     the absolute positions [pos_begin, pos_begin + rows);
-//   - decode: one round of one row (round_program(0): the trunk, the head on its row, ACCEPT of width 0).  pos_begin
+//   - decode: one row without a drafter, or the verification rows of an attached drafter.  pos_begin
 //     > 0 is the live position the round writes; pos_begin = 0 is the capacity case, the round at the context's end.
 // req.context is the request's capacity (core: max(max_ctx, pos_begin + rows)).  A paged cache is two kv_exact
 // objects of the geometry's kv_cap slots (KvCache's bound sizing), so every manifest of one session names the same
@@ -155,7 +160,7 @@ interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int row
 // is refused (interfaces::kv_geometry_refusal, then Qwen4's): missing, a cache count other than the description's
 // target caches, a cache no trunk layer reads, a tiered cache, a hosted QSA cache without an indexer, a paged cache bound
 // to another visit, or a prefill pass wider than a hosted QSA cache's ring (rows_cap).  req.kv_draft only allows a 2-bit
-// draft (none is declared); req.kv_indexed, speculation, layer_by_layer, Mode B, a round of more than one row, or a
+// draft (none is declared); req.kv_indexed, layer_by_layer, Mode B, speculation without a drafter, or a
 // decode round program not read refuse it.  The tree is never copied: what the session holds itself is left out of the
 // generated manifest.  Each QSA layer's own selection (its group and token budget, a native KvIndexerSpec, layers of
 // different budgets apart) is named on its visit's steps (ResourceManifest::kv_indexers, ResourceStep::kv_indexer),
