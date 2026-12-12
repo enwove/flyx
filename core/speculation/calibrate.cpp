@@ -26,28 +26,36 @@ flyx_seq_layout scratch_layout(int32_t ctx, const flyx_seq_layout* layout) {
   return l;
 }
 
+}  // namespace
+
+CalibrationStart calibration_start(int prompt_rows, int chunk, const flyx_seq_layout* layout) {
+  // Space for four wide rounds and another round after the timing prompt.
+  constexpr int room = 512;
+  return {scratch_layout(prompt_rows + room, layout), std::min(prompt_rows, std::max(1, chunk))};
+}
+
+namespace {
+
 // A scratch sequence brought to the end of `prompt` before each round: prefilled once and checkpointed there, then
 // restored (a copy of the state on the device, where a prefill of the 27B's 64 tokens takes 57 ms on a 5070 Ti), or
 // prefilled again where the backend's checkpoint lies before the prompt's end or it keeps none.
 class Scratch {
  public:
-  // Room past the prompt: the rounds a calibration runs (four, of up to FLYX_MAX_WIDE_ROWS tokens each) and a round's.
-  static constexpr int kRoom = 512;
   // layout (where given): the sequence's placement and read method kept, its max_ctx the prompt's and the room's,
   // and paged_kv OFF (scratch_layout): as seq_new_in makes it; no layout: seq_new's layout with OFF; no seq_new_in
   // (an older backend API table): seq_new, as before (it cannot be asked for OFF).
-  // bindings (where given): CalibrationBindings, handed layout_ (the layout the build was asked for).
+  // bindings (where given): CalibrationBindings, handed first_.layout (the layout the build was asked for).
   Scratch(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
           const std::vector<int32_t>& prompt, uint64_t keep_free, uint64_t* short_by,
           const flyx_seq_layout* layout = nullptr, const CalibrationBindings* bindings = nullptr)
       : api_(api),
         prefill_(prefill),
-        chunk_(std::max(1, chunk)),
+        first_(calibration_start(int(prompt.size()), chunk, layout)),
+        chunk_(std::max(1, first_.rows)),
         prompt_(prompt),
-        bindings_(bindings),
-        layout_(scratch_layout(static_cast<int32_t>(prompt.size()) + kRoom, layout)) {
-    const int32_t ctx = layout_.max_ctx;
-    const flyx_seq_layout& l = layout_;
+        bindings_(bindings) {
+    const int32_t ctx = first_.layout.max_ctx;
+    const flyx_seq_layout& l = first_.layout;
     if ((rc_ = api_->seq_new_in ? api_->seq_new_in(bm, &l, &seq_) : api_->seq_new(bm, ctx, &seq_)) != 0) {
       seq_ = nullptr;
       // Refused for want of memory: what it asked (the same layout the build was asked for, OFF included) and the
@@ -166,7 +174,7 @@ class Scratch {
   flyx_plan* pass_plan(int at, int rows) {
     if (!has_prefill_binding()) return prefill_;
     decode_published_ = false;
-    flyx_plan* plan = bindings_->prefill(layout_, at, rows);
+    flyx_plan* plan = bindings_->prefill(first_.layout, at, rows);
     if (!plan) refuse();
     return plan;
   }
@@ -185,10 +193,10 @@ class Scratch {
   static constexpr int32_t kSlot = 0;
   const flyx_backend_api* api_;
   flyx_plan* prefill_;
-  int chunk_;
+  const CalibrationStart first_;
+  const int chunk_;
   const std::vector<int32_t>& prompt_;
   const CalibrationBindings* bindings_;
-  const flyx_seq_layout layout_;  // what seq_new_in was asked for (scratch_layout), its per-cache arrays the caller's
   flyx_seq* seq_ = nullptr;
   int32_t anchor_ = -1;  // the token the prompt's prefill chose, once its state is checkpointed
   int rc_ = 0;

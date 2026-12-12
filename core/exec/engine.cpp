@@ -15146,9 +15146,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   constexpr int kDefaultLoadPrefillRows = 16384;
   const int requested_rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : kDefaultLoadPrefillRows;
   const int target_rows = std::min(requested_rows, max_prefill);
-  auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work) {
+  auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work,
+                                const interfaces::BoundModelTree* binding) {
     plan::PlanRequest pf_req;
-    pf_req.bound_model = load_bound_model_ptr;
+    pf_req.bound_model = binding;
     pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
     pf_req.budget_for_shape = lctx.budget_for_shape;
     pf_req.speeds = &hardware_speeds_;
@@ -15252,13 +15253,24 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         }
       }
       if (calibrate_after_pack && hardware_speeds_.valid()) {
-        const auto work = make_unified_work_batch(target_rows, 0, false);
-        const auto initial = solve_load_prefill(make_unified_loop_context(), work);
+        // The first consumer is time_bound_load_rounds, with a short private prompt. Reserving a serving
+        // pass of max_prefill rows here would displace the very experts the timing pass immediately needs.
+        const auto first = spec::calibration_start(int(calibration_prompt().size()), prefill_chunk_);
+        interfaces::BoundModelTree timing;
+        flyx_seq_size timing_size{};
+        std::string why;
+        const bool use_timing = first.rows > 0 &&
+            query_seq_geometry(api_, bm_, first.layout, &timing_size, &timing.session.kv_geometry, &why) &&
+            timing.session.kv_geometry && timing.session.kv_geometry->paged_kv_off();
+        auto work = make_unified_work_batch(use_timing ? first.rows : target_rows, 0, false);
+        if (use_timing) work.max_ctx = first.layout.max_ctx;
+        const auto initial = solve_load_prefill(make_unified_loop_context(), work,
+                                               use_timing ? &timing : load_bound_model_ptr);
         const size_t groups = exec::place_initial_experts(manifest, initial, max_obj_bytes, wopt,
                                                            pre_load_budgets.device_bytes, load_wp);
         if (opt_.verbose)
           log::info("flyx: load prefill placement at %d rows, solved=%d, %zu expert groups direct to device",
-                    target_rows, initial.ok ? 1 : 0, groups);
+                    int(work.rows), initial.ok ? 1 : 0, groups);
       }
     }
   }
@@ -15688,7 +15700,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       const plan::WorkBatch pf_work =
           make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
       const exec::LoopContext lctx = make_unified_loop_context();
-      const plan::UnifiedPlan load_pf_plan = solve_load_prefill(lctx, pf_work);
+      const plan::UnifiedPlan load_pf_plan = solve_load_prefill(lctx, pf_work, load_bound_model_ptr);
       if (opt_.verbose) {
         // Pre-solve only: solved says plan() returned ok, bound_yet is still 0 -- the publish below (and its
         // "loaded directly" log) is what actually binds it. Probe fields are the solver's own (see UnifiedPlan).

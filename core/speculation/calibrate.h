@@ -13,6 +13,14 @@
 
 namespace flyx::spec {
 
+// A load may place weights before creating the timing sequence. Use exactly its first
+// pass and private K/V layout, even when the serving session has a much larger capacity.
+struct CalibrationStart {
+  flyx_seq_layout layout;
+  int rows;
+};
+CalibrationStart calibration_start(int prompt_rows, int chunk, const flyx_seq_layout* layout = nullptr);
+
 struct TimedGroup {
   const std::vector<flyx_plan*>* rounds;
   const std::vector<std::string>* labels;

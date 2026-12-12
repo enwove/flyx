@@ -618,6 +618,12 @@ int main() {
   flyx::test::print_passes = false;
   timed_rounds_had_no_failed_read();
   scratch_never_takes_paged_slots();
+  const auto first = flyx::spec::calibration_start(37, 8192);
+  check(first.rows == 37 && first.layout.max_ctx == 549 && first.layout.paged_kv == FLYX_PAGED_KV_OFF,
+        "timing pass uses the actual prompt and private sequence, not the serving chunk");
+  check(flyx::spec::calibration_start(37, 16).rows == 16 && flyx::spec::calibration_start(37, 0).rows == 1 &&
+            flyx::spec::calibration_start(0, 8192).rows == 0,
+        "first timing pass respects narrow chunks and empty prompts");
   bindings_publish_around_the_scratch_sequence();
   return flyx::test::finish("calibrate_test");
 }
