@@ -886,6 +886,24 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     CHECK(heat.expert_share(0, 3) > 0.90);
     CHECK(heat.expert_share(0, 0) < 0.02);
 
+    // The backend's decode expert profile (expert_prior_scores, ABI 113): Engine::publish_load_resource_manifest
+    // replaces a seeded layer's prior with the profile's blend, which holds the model prior once already.  Model
+    // prior counts {1,2,5,92} at weight 2 plus local routes {600,300,100,0}: {602,304,110,184}/1200.  Mixed with the
+    // tree's prior a second time instead, expert 3 would take about (0.92 + 0.153) / 2.
+    {
+      ExpertHeatTable seeded;
+      seeded.seed_from_model_tree(root);
+      const std::vector<double> blend = {602.0 / 1200, 304.0 / 1200, 110.0 / 1200, 184.0 / 1200};
+      seeded.set_layer_prior(0, blend);
+      for (int e = 0; e < 4; ++e) CHECK(std::abs(seeded.expert_share(0, e) - blend[size_t(e)]) < 1e-12);
+      const uint64_t applied = seeded.version();
+      seeded.set_layer_prior(0, blend);  // a publish repeated on the same load: the same blend changes nothing
+      CHECK(seeded.version() == applied);
+      // The blend is the layer's prior from here on: a decode reply's routes weigh against it as against any prior.
+      CHECK(seeded.observe_decode(0, std::vector<uint64_t>{0, 0, 0, 40000}));
+      CHECK(seeded.expert_share(0, 3) > blend[3] && seeded.expert_share(0, 3) < 0.92);
+    }
+
     // Hysteresis: a prompt identical to the prior must NOT bump version().
     const uint64_t v_before = heat.version();
     const std::vector<uint64_t> same_prompt = {100, 200, 500, 9200};

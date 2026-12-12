@@ -2545,6 +2545,36 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
   return -1;
 }
 
+// ABI 113 (appended): the decode expert profile's blend for a target layer, router_hits' addressing.  Host only: the
+// file was read at open (ExpertAddressSpace::load_profile); the layer's key is its mapped pair's, or once its planes
+// are paged the one the migration kept (paged::paged_layer_profile_weights).
+int expert_prior_scores(flyx_bmodel* m, int32_t layer, double* out, int32_t n) {
+  if (!m || !out || layer < 0 || n <= 0) return -1;
+  try {
+    std::shared_lock lock(m->residency_mu);
+    OffloadRuntime* o = m->offload.get();
+    if (!o || !o->maps_experts()) return -1;
+    const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
+    if (layer >= int(target_layers.size())) return -1;
+    const MoeBlock* moe = nullptr;
+    int block = -1;
+    for (int bi : target_layers[size_t(layer)]) {
+      if (const auto* blk = std::get_if<MoeBlock>(&m->blocks[size_t(bi)])) {
+        moe = blk;
+        block = bi;
+        break;
+      }
+    }
+    if (!moe || moe->n_experts != n) return -1;
+    std::pair<int, int> weights;
+    if (moe->mapped) weights = moe->mapped->weights;
+    else if (!paged::paged_layer_profile_weights(m, block, &weights)) return -1;
+    return o->mapped_experts().profile_scores(weights, out, size_t(n)) ? 0 : -1;
+  } catch (...) {
+    return -1;
+  }
+}
+
 int last_pass_telemetry(flyx_bmodel* m, flyx_pass_telemetry* out) {
   if (!m || !out) return -1;
   *out = {};
@@ -2613,6 +2643,7 @@ const flyx_backend_api kApi = {
     cold_layer_caps,
     seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
     prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, the forced-split carve floor (0 otherwise)
+    expert_prior_scores,        // ABI 113: the decode expert profile's blend for the planner's seed (above)
 };
 
 }  // namespace flyx::cuda

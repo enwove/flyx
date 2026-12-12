@@ -4022,6 +4022,7 @@ const flyx_backend_api kApi = {
     cold_layer_caps,
     seq_kv_geometry,
     nullptr,  // prefill_workspace_minimum: the reference carves no device workspace, so no step needs a floor
+    nullptr,  // expert_prior_scores: the reference keeps no decode expert profile
 };
 
 }  // namespace

@@ -471,6 +471,24 @@ DrafterImageProbe probe_head_image(flyx_bmodel* m, std::span<const int> blocks) 
 
 }  // namespace
 
+// The decode expert profile's recording once the planes moved here (profile_request_boundary): ExpertAddressSpace's
+// request boundaries stop at the migration, and its v2 file goes on taking a user request's decode routes from the
+// paged route_histogram's decode half, read in one batch when the first open request begins and when the last ends.
+struct PagedProfileRecorder {
+  std::unordered_map<int, std::pair<int, int>> weights_by_phys;  // migrated layer -> its histogram's key there
+  std::mutex mu;
+  std::vector<const void*> open;  // the sequences whose request is open (began after the migration)
+  // The window's start: each expert layer's decode half and the counter it was read from (a rebound one starts over).
+  std::vector<std::vector<uint32_t>> base;
+  std::vector<const uint32_t*> base_hist;
+  uint32_t* pinned = nullptr;
+  size_t pinned_cap = 0;
+  bool failed = false;  // a read failed: no more recording for this model, its requests untouched
+  ~PagedProfileRecorder() {
+    if (pinned) (void)cudaFreeHost(pinned);
+  }
+};
+
 struct PagedWeightsState {
   bool migrated = false;
   bool from_test = false;
@@ -527,6 +545,7 @@ struct PagedWeightsState {
   // prepare_cpu_cold_experts started the workers before load_plan: the next bind registers the host slabs load_plan
   // left them to read.
   bool hybrid_planes_pending = false;
+  PagedProfileRecorder profile;
   std::mutex tail_mu;
   std::condition_variable tail_cv;
   std::condition_variable tail_done_cv;
@@ -1686,6 +1705,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       if (!moe0.mapped)
         throw std::logic_error("paged bind_weights: MoeBlock for layer " + std::to_string(p) + " is not mapped");
       pe.old_pair = moe0.mapped;
+      st.profile.weights_by_phys[p] = pe.old_pair->weights;  // the decode profile's key for the layer
       const int n_groups = int(tids.size());
       const int E = moe0.n_experts;
       pe.init_res = E;
@@ -4284,6 +4304,155 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
   }
   st.migrated = true;
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
+}
+
+bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pair<int, int>* out) {
+  if (!m || !m->paged_weights || !out) return false;
+  const PagedWeightsState& st = *m->paged_weights;
+  for (const auto& el : st.expert_layers) {
+    if (std::find(el.moe_blocks.begin(), el.moe_blocks.end(), block_index) == el.moe_blocks.end()) continue;
+    const auto it = st.profile.weights_by_phys.find(el.physical_layer);
+    if (it == st.profile.weights_by_phys.end()) return false;
+    *out = it->second;
+    return true;
+  }
+  return false;
+}
+
+namespace {
+
+// Every expert layer's decode half (route_histogram[E, 2E): the rounds' routes, layers.cpp's ps.round half; the
+// prompt passes' half is never read) into out, by expert_layers index, with the counter each was read from: queued
+// on `stream` behind its work into the recorder's own pinned buffer (the gather's hist cache is left alone), one fence.
+bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<std::vector<uint32_t>>* out,
+                        std::vector<const uint32_t*>* hists) {
+  PagedProfileRecorder& rec = st.profile;
+  size_t total = 0;
+  for (const auto& el : st.expert_layers)
+    if (el.route_histogram && el.n_experts > 0) total += size_t(el.n_experts);
+  if (total > rec.pinned_cap) {
+    if (rec.pinned) (void)cudaFreeHost(rec.pinned);
+    rec.pinned = nullptr;
+    rec.pinned_cap = 0;
+    if (cudaMallocHost(&rec.pinned, total * sizeof(uint32_t)) != cudaSuccess) return false;
+    rec.pinned_cap = total;
+  }
+  size_t at = 0;
+  for (const auto& el : st.expert_layers) {
+    if (!el.route_histogram || el.n_experts <= 0) continue;
+    const size_t n = size_t(el.n_experts);
+    if (cudaMemcpyAsync(rec.pinned + at, el.route_histogram + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                        stream) != cudaSuccess)
+      return false;
+    at += n;
+  }
+  if (at && cudaStreamSynchronize(stream) != cudaSuccess) return false;
+  out->assign(st.expert_layers.size(), {});
+  hists->assign(st.expert_layers.size(), nullptr);
+  at = 0;
+  for (size_t li = 0; li < st.expert_layers.size(); ++li) {
+    const auto& el = st.expert_layers[li];
+    if (!el.route_histogram || el.n_experts <= 0) continue;
+    const size_t n = size_t(el.n_experts);
+    (*out)[li].assign(rec.pinned + at, rec.pinned + at + n);
+    (*hists)[li] = el.route_histogram;
+    at += n;
+  }
+  return true;
+}
+
+}  // namespace
+
+// The window opens when the first request after the migration begins and closes when the last open one ends: what
+// ran between windows (load calibration, probes, timing rounds) and every prompt pass stay out, a mid-decode replan
+// crosses no boundary, overlapping requests are recorded once, and a request open across the migration is not
+// recorded at all.  The counters are cumulative (never cleared after the migration), so the window is their
+// difference; ExpertAddressSpace's merge (save_profile) writes it into the same v2 file the legacy placement keeps.
+void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept {
+  if (!seq || !has_paged_weights(m) || !m->offload || !m->offload->maps_experts()) return;
+  ExpertAddressSpace& mapped_exp = m->offload->mapped_experts();
+  if (!mapped_exp.profile_recording()) return;
+  PagedWeightsState& st = *m->paged_weights;
+  PagedProfileRecorder& rec = st.profile;
+  uint64_t routes = 0, unmigrated = 0;
+  size_t layers = 0;
+  try {
+    std::lock_guard lock(rec.mu);
+    if (rec.failed) return;
+    {
+      // A sequence freed with its request open (an isolated failure's: no end follows) leaves the window.
+      std::lock_guard seqs(m->active_seqs_mu);
+      std::erase_if(rec.open, [&](const void* p) {
+        return std::find(m->active_seqs.begin(), m->active_seqs.end(), p) == m->active_seqs.end();
+      });
+    }
+    const bool was_open = std::find(rec.open.begin(), rec.open.end(), seq) != rec.open.end();
+    if (begin) {
+      if (was_open) return;
+      if (rec.open.empty()) {
+        if (!read_decode_halves(st, stream, &rec.base, &rec.base_hist))
+          throw std::runtime_error("reading the decode routes at a request's start failed");
+        (void)mapped_exp.record_unmigrated_profile(/*baseline_only=*/true);
+      }
+      rec.open.push_back(seq);
+      return;
+    }
+    if (!was_open) return;  // began before the migration: not this recorder's
+    std::erase(rec.open, seq);
+    if (!rec.open.empty()) return;
+    // Every round the requests queued has landed, fenced as the request boundary fenced before the migration: the
+    // session's stream alone, the device where other sessions live (their speculative work may still be queued).
+    size_t live = 0;
+    {
+      std::lock_guard seqs(m->active_seqs_mu);
+      live = m->active_seqs.size();
+    }
+    if ((live > 1 ? cudaDeviceSynchronize() : cudaStreamSynchronize(stream)) != cudaSuccess)
+      throw std::runtime_error("fencing the requests' rounds failed");
+    std::vector<std::vector<uint32_t>> cur;
+    std::vector<const uint32_t*> hists;
+    if (!read_decode_halves(st, stream, &cur, &hists))
+      throw std::runtime_error("reading the decode routes at the last request's end failed");
+    std::set<std::pair<int, int>> recorded;  // a key once, should two layers ever share one
+    for (size_t li = 0; li < cur.size(); ++li) {
+      if (!hists[li] || li >= rec.base.size() || rec.base_hist[li] != hists[li] ||
+          rec.base[li].size() != cur[li].size())
+        continue;  // a counter rebound since the window opened: it starts over below
+      const auto key = rec.weights_by_phys.find(st.expert_layers[li].physical_layer);
+      if (key == rec.weights_by_phys.end() || !recorded.insert(key->second).second) continue;
+      std::vector<uint64_t> delta(cur[li].size());
+      const uint64_t window = decode_window_routes(rec.base[li], cur[li], &delta);
+      if (window && mapped_exp.add_profile_routes(key->second, delta)) {
+        routes += window;
+        ++layers;
+      }
+    }
+    rec.base = std::move(cur);
+    rec.base_hist = std::move(hists);
+    unmigrated = mapped_exp.record_unmigrated_profile(/*baseline_only=*/false);
+  } catch (const std::exception& e) {
+    (void)cudaGetLastError();  // this recorder's own error, never left for a round's check
+    std::lock_guard lock(rec.mu);
+    rec.failed = true;
+    if (m->verbose) std::fprintf(stderr, "flyx-cuda: expert profile recording stopped: %s\n", e.what());
+    return;
+  } catch (...) {
+    (void)cudaGetLastError();
+    std::lock_guard lock(rec.mu);
+    rec.failed = true;
+    return;
+  }
+  if (!routes && !unmigrated) return;  // nothing decoded (a prompt-only request): the file is not touched
+  bool merged = false;
+  try {
+    merged = mapped_exp.flush_profile();  // outside the recorder's lock: the file's lock may wait on another engine
+  } catch (...) {
+  }
+  if (m->verbose)
+    std::fprintf(stderr, "flyx-cuda: expert profile recorded %llu decode routes in %zu layers (%llu in mapped layers), %s\n",
+                 static_cast<unsigned long long>(routes + unmigrated), layers,
+                 static_cast<unsigned long long>(unmigrated),
+                 merged ? "merged" : "kept for the next request's end (the file was busy or not written)");
 }
 
 }  // namespace flyx::cuda::paged

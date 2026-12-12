@@ -8,6 +8,7 @@
 
 #include <cuda_runtime.h>
 
+#include <utility>
 #include <vector>
 
 struct flyx_bmodel;
@@ -60,6 +61,14 @@ int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* mo
 // Returns 0 on success, -1 if `moe` is not a migrated paged expert layer with a histogram.
 int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
                            uint64_t* per_expert, int32_t n_per_expert);
+
+// The decode expert profile's key (ExpertAddressSpace's histogram: gate|up or gate, and down weights) of the migrated
+// paged layer holding block `block_index`, whose MoeBlock no longer names its mapped pair; false if none.
+bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pair<int, int>* out);
+// A request's start (begin) or end on `seq`'s stream, for the decode expert profile once the weights are paged: the
+// routes the requests' rounds decoded between the first open request's start and the last one's end, merged into the
+// profile file (bind_weights.cpp).  No-op unless migrated with profiles on; never throws: a failure stops recording.
+void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept;
 
 // Observed per-layer residency (dense_on_device, resident_experts) in LayerRing::weight_layers() order.
 std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m);

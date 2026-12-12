@@ -132,7 +132,9 @@ extern "C" {
  * optional flyx_backend_api::seq_kv_geometry (seq_size's dry build plus each target cache's FLYX_KV_HOME_*), and
  * the optional flyx_backend_api::prefill_workspace_minimum (appended at the table's tail before publication: a
  * pure-host floor a prefill step's declared workspace stands at when the backend's own ops carve more than the
- * model's generic sizing of them; 0 bytes: the manifest stands as written). */
+ * model's generic sizing of them; 0 bytes: the manifest stands as written), and the optional
+ * flyx_backend_api::expert_prior_scores (appended at the table's tail before publication: a target layer's routing
+ * distribution from this machine's decode expert profile, blended with the model prior, for the planner's seed). */
 #define FLYX_BACKEND_ABI_VERSION 113u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -2763,6 +2765,16 @@ typedef struct flyx_backend_api {
    * (a NULL m or out_bytes, rows <= 0, enclosing_rows < 0, or a step_kind past the enum: *out_bytes unchanged). */
   int (*prefill_workspace_minimum)(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                                    uint64_t* out_bytes);
+  /* ABI 113 (appended at the tail before publication): optional, read-only, pure host (no device work, allocation,
+   * stream or synchronization; the backend read its file at open).  For target layer `layer` (router_hits'
+   * addressing), out[0..n) = a probability over its n logical experts: the routes this machine's earlier user
+   * requests decoded through the layer (the decode expert profile the backend keeps between runs), blended with the
+   * model's expert prior exactly as the backend's own placement blends them, so a caller that seeds from it replaces
+   * its prior for the layer rather than adding the model's a second time.  Returns 0 with out[] written; negative,
+   * out[] unchanged, where there is no such signal: profiles off, no profile file of this model, none of its routes
+   * through this layer, a layout whose placement the backend ranks itself, a NULL m or out, n not the layer's expert
+   * count, or a layer it does not know. */
+  int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI
@@ -2858,6 +2870,12 @@ static inline int flyx_backend_has_prefill_workspace_minimum(const flyx_backend_
          api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, prefill_workspace_minimum) +
                                         sizeof(api->prefill_workspace_minimum)) &&
          api->prefill_workspace_minimum != 0;
+}
+static inline int flyx_backend_has_expert_prior_scores(const flyx_backend_api* api) {
+  return api && api->abi_version >= 113u &&
+         api->struct_size >= (uint32_t)(offsetof(flyx_backend_api, expert_prior_scores) +
+                                        sizeof(api->expert_prior_scores)) &&
+         api->expert_prior_scores != 0;
 }
 
 /* Query the optional extension, including the fixed host-only contract of the built-in CPU reference backend.

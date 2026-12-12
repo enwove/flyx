@@ -830,6 +830,8 @@ int request_boundary(flyx_seq* s, int32_t begin) {
       s->bus_bill->mark(s);
     }
     if (s->m->offload) s->m->offload->request_boundary(begin != 0 ? 1 : 0, s->st);
+    // Once the weights are paged the boundary above records nothing: the decode expert profile's window (no-op else).
+    paged::profile_request_boundary(s->m, s, s->st, begin != 0);
     s->expert_probe_rounds = begin && s->m->offload && s->m->offload->maps_experts()
                                  ? std::max(0, s->m->opt.expert_probe_rounds)
                                  : 0;

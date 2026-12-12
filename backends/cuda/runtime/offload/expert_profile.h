@@ -49,4 +49,14 @@ bool merge_expert_profile(const std::filesystem::path& file, uint64_t fingerprin
 // Monotonically incremented after every successful merge_expert_profile() in this process.
 uint64_t expert_profile_generation() noexcept;
 
+// One layer's planner distribution from the profile (flyx_backend_api::expert_prior_scores): its file counts `local`
+// plus `prior` times prior_weight (the placement's own blend; prior empty: local alone), normalized over the layer's
+// experts.  Empty where local holds no route (the caller keeps its own seed) or prior's size is not local's.
+std::vector<double> profile_planner_scores(std::span<const uint64_t> local, std::span<const uint16_t> prior,
+                                           uint64_t prior_weight);
+// A request window's decode routes by expert from a cumulative device counter read at its start (base) and end (cur):
+// cur - base where the counter grew, 0 where it went back (a reset or a wrap is never counted, nor counted twice).
+// Returns the window's routes; false sizes leave out untouched and return 0.
+uint64_t decode_window_routes(std::span<const uint32_t> base, std::span<const uint32_t> cur, std::vector<uint64_t>* out);
+
 }  // namespace flyx::cuda

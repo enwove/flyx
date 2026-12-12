@@ -66,6 +66,19 @@ int main(int argc, char** argv) {
   flyx_bmodel* m = nullptr;
   if (api->open(&d, &opts, &m) != 0) return std::fprintf(stderr, "open: %s\n", api->last_error()), 2;
   check(api->seq_kv_geometry != nullptr, "the CUDA backend offers seq_kv_geometry");
+  // ABI 113's expert_prior_scores (appended): offered, the table the core's size, and no signal where there is none:
+  // bad arguments, a layer past the model's, and this open's layers (no mapped experts, so no profile read) leave out
+  // as it was.
+  check(flyx_backend_abi_compatible(api) && flyx_backend_has_expert_prior_scores(api),
+        "the CUDA backend's table is the core's size and offers expert_prior_scores");
+  if (api->expert_prior_scores) {
+    double scores[4] = {7, 7, 7, 7};
+    check(api->expert_prior_scores(nullptr, 0, scores, 4) < 0 && api->expert_prior_scores(m, -1, scores, 4) < 0 &&
+              api->expert_prior_scores(m, 0, nullptr, 4) < 0 && api->expert_prior_scores(m, 0, scores, 0) < 0 &&
+              api->expert_prior_scores(m, 1 << 20, scores, 4) < 0 && api->expert_prior_scores(m, 0, scores, 4) < 0 &&
+              scores[0] == 7 && scores[3] == 7,
+          "expert_prior_scores: refused arguments and a layer without a profile give no signal, out untouched");
+  }
   // ABI 113's prefill workspace minimum on the same open model: the default (auto/flash) attention names no
   // floor at any width, and only a layer step under the forced split attention names one (the widest carve); the
   // embedding's and head's steps name the generic carve only for a model whose HC EXPAND / COLLAPSE runs in them

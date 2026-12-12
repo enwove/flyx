@@ -2423,7 +2423,7 @@ std::vector<ProfileLayer> ExpertAddressSpace::profile_layers() const {
 // file's totals plus what other boundaries recorded since are the lifetime counts.  One merge at a time, its snapshot
 // taken inside (save_mu_): two request ends that each took the counts before either had taken them off would merge
 // them twice.  On contention or an I/O failure they stay unsaved for the next boundary.
-void ExpertAddressSpace::save_profile() {
+bool ExpertAddressSpace::save_profile() {
   std::lock_guard saving(save_mu_);
   std::vector<ProfileLayer> taken;
   {
@@ -2431,7 +2431,7 @@ void ExpertAddressSpace::save_profile() {
     taken = profile_layers();
   }
   auto totals = taken;
-  if (!merge_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &totals)) return;
+  if (!merge_expert_profile(expert_profile_file(profile_, fingerprint_), fingerprint_, &totals)) return false;
   std::lock_guard lock(mutex_);
   size_t i = 0;
   for (auto& [_, h] : histograms_) {
@@ -2442,6 +2442,7 @@ void ExpertAddressSpace::save_profile() {
       h.heat[e] = add_routes(add_routes(total[e], h.unsaved[e]), has_prior_ ? h.prior[e] * kPriorWeight : 0);
     }
   }
+  return true;
 }
 
 bool ExpertAddressSpace::read_profile() {
@@ -2464,6 +2465,11 @@ bool ExpertAddressSpace::read_profile() {
   size_t i = 0;
   for (auto& [_, h] : histograms_) {
     h.heat = std::move(layers[i++].scores);
+    // The planner's read of the same file (profile_scores): the blend heat takes below, normalized.
+    h.profile_blend = profile_planner_scores(h.heat, has_prior_ ? std::span<const uint16_t>(h.prior)
+                                                                  : std::span<const uint16_t>(), kPriorWeight);
+    h.profile_local = 0;
+    for (const uint64_t n : h.heat) h.profile_local = add_routes(h.profile_local, n);
     if (has_prior_)
       for (size_t e = 0; e < h.heat.size(); ++e) h.heat[e] = add_routes(h.heat[e], h.prior[e] * kPriorWeight);
     h.order.scores = h.heat;
@@ -2505,7 +2511,12 @@ std::span<const int> ExpertAddressSpace::load_order(int weight) const {
 }
 
 void ExpertAddressSpace::load_profile() {
-  if (movable_) return;  // an exact layout uses one fixed physical slot order for every placement
+  // An exact layout uses one fixed physical slot order for every placement: the planner that picks its residents
+  // reads the profile (profile_scores), nothing here ranks by it.  A preordered load read it already (prepare_load).
+  if (movable_) {
+    if (!preordered_load_) read_profile_blend();
+    return;
+  }
   if (preordered_load_ || !read_profile()) return;
   CK(cudaDeviceSynchronize());
   if (exact_layer_counts_) {
@@ -2518,6 +2529,96 @@ void ExpertAddressSpace::load_profile() {
     move_refused(e);  // the profile's placement in part: the pages that moved stand, request boundaries move more
     pending_ = true;
   }
+}
+
+// The file read_profile reads, of the same fingerprint and layers, read only into profile_local and profile_blend: the
+// planner picks a movable layout's residents, and what the placement here ranks by stays as a load without the file
+// leaves it (heat and order: the paged gather's prices read order's scores; warm_start_: the calibration's gating).
+void ExpertAddressSpace::read_profile_blend() {
+  if (!profile_recording() || histograms_.empty()) return;
+  std::vector<ProfileLayer> layers;
+  layers.reserve(histograms_.size());
+  for (const auto& [weights, h] : histograms_) layers.push_back({weights, std::vector<uint64_t>(h.unsaved.size(), 0)});
+  const auto file = expert_profile_file(profile_, fingerprint_);
+  const bool read = load_expert_profile(file, fingerprint_, &layers);
+  // read_profile's has_prior_: the model's prior joins the blend only where every layer has one.
+  const bool every_prior = std::all_of(histograms_.begin(), histograms_.end(), [](const auto& entry) {
+    return !entry.second.prior.empty();
+  });
+  uint64_t local_slots = 0;
+  size_t with_routes = 0;
+  {
+    std::lock_guard lock(mutex_);
+    size_t i = 0;
+    for (auto& [_, h] : histograms_) {
+      const auto& local = layers[i++].scores;
+      h.profile_local = 0;
+      for (const uint64_t n : local) h.profile_local = add_routes(h.profile_local, n);
+      h.profile_blend = profile_planner_scores(
+          local, every_prior ? std::span<const uint16_t>(h.prior) : std::span<const uint16_t>(), kPriorWeight);
+      if (h.profile_blend.empty()) continue;
+      local_slots = add_routes(local_slots, h.profile_local);
+      ++with_routes;
+    }
+  }
+  if (verbose_)
+    std::fprintf(stderr,
+                 "flyx-cuda: %s decode expert profile %s for the planner (%llu local routed slots in %zu of %zu "
+                 "layers)\n",
+                 !read ? "no" : !local_slots ? "empty" : every_prior ? "loaded blended" : "loaded local",
+                 file.filename().string().c_str(), static_cast<unsigned long long>(local_slots), with_routes,
+                 histograms_.size());
+}
+
+bool ExpertAddressSpace::profile_scores(std::pair<int, int> weights, double* out, size_t n) const {
+  if (!movable_ || !out || !n) return false;
+  std::lock_guard lock(mutex_);
+  const auto it = histograms_.find(weights);
+  if (it == histograms_.end() || it->second.profile_blend.size() != n) return false;
+  std::copy(it->second.profile_blend.begin(), it->second.profile_blend.end(), out);
+  return true;
+}
+
+// record_decode's accounting for the paged runtime's window (its counts and heat; none of the request's placement
+// statistics, which the unified planner keeps itself).
+bool ExpertAddressSpace::add_profile_routes(std::pair<int, int> weights, std::span<const uint64_t> routes) {
+  std::lock_guard lock(mutex_);
+  const auto it = histograms_.find(weights);
+  if (it == histograms_.end() || it->second.unsaved.size() != routes.size()) return false;
+  Histogram& h = it->second;
+  bool added = false;
+  for (size_t e = 0; e < routes.size(); ++e) {
+    if (!routes[e]) continue;
+    h.heat[e] = add_routes(h.heat[e], routes[e]);
+    h.unsaved[e] = add_routes(h.unsaved[e], routes[e]);
+    added = true;
+  }
+  return added;
+}
+
+// The decode half of each counter whose planes did not move (its blocks still count into h.device): read after the
+// caller's fence, each against what the last window left in recorded.  Throws on a failed read (the caller's
+// recorder stops; nothing here was changed for that layer).
+uint64_t ExpertAddressSpace::record_unmigrated_profile(bool baseline_only) {
+  std::lock_guard lock(mutex_);
+  uint64_t routes = 0;
+  for (auto& [_, h] : histograms_) {
+    if (h.profile_migrated || !h.device) continue;
+    const size_t n = h.recorded.size();
+    std::vector<uint32_t> cur(n);
+    if (cudaMemcpy(cur.data(), h.device + n, n * sizeof(uint32_t), cudaMemcpyDeviceToHost) != cudaSuccess)
+      throw std::runtime_error("expert profile: reading a mapped layer's decode routes failed");
+    if (!baseline_only) {
+      std::vector<uint64_t> delta(n);
+      routes += decode_window_routes(h.recorded, cur, &delta);
+      for (size_t e = 0; e < n; ++e) {
+        h.heat[e] = add_routes(h.heat[e], delta[e]);
+        h.unsaved[e] = add_routes(h.unsaved[e], delta[e]);
+      }
+    }
+    h.recorded = std::move(cur);
+  }
+  return routes;
 }
 
 void ExpertAddressSpace::refresh_scale_copies() noexcept {
@@ -3907,6 +4008,7 @@ void ExpertAddressSpace::release_layer_planes(flyx_bmodel* model, const MappedEx
   std::unique_lock pages(pages_mu_);
   std::lock_guard lock(mutex_);
   paged_released_ = true;
+  if (const auto it = histograms_.find(pair.weights); it != histograms_.end()) it->second.profile_migrated = true;
   for (auto& pl : planes_) {
     if (!holds(pair.weights, pl.weight)) continue;
     pl.views.clear();

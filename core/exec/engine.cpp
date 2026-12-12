@@ -14761,6 +14761,30 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       cnt = std::max(cnt, int(o.expert_first + o.expert_count));
     }
   }
+  // This machine's decode expert profile (expert_prior_scores, ABI 113): where the backend holds routes its earlier
+  // user requests decoded through a layer, their blend with the model's prior (the backend's own, mixed there once)
+  // replaces the layer's seeded prior before any R_home is solved below; every other layer keeps the seed above.
+  if (flyx_backend_has_expert_prior_scores(api_)) {
+    int applied = 0;
+    for (const auto& [phys, visit] : phys_to_first_visit_) {
+      const auto eit = phys_expert_count_.find(phys);
+      if (eit == phys_expert_count_.end() || eit->second <= 0) continue;
+      std::vector<double> scores(size_t(eit->second), 0.0);
+      if (api_->expert_prior_scores(bm_, visit, scores.data(), eit->second) != 0) continue;
+      double sum = 0.0;
+      bool valid = true;
+      for (const double p : scores) {
+        valid = valid && std::isfinite(p) && p >= 0.0;
+        sum += p;
+      }
+      if (!valid || !(sum > 0.0)) continue;
+      expert_heat_.set_layer_prior(phys, scores);
+      ++applied;
+    }
+    if (opt_.verbose)
+      log::info("flyx: expert heat seeded from this machine's decode expert profile in %d of %zu layers", applied,
+                phys_expert_count_.size());
+  }
 
   std::unordered_map<uint64_t, uint64_t> max_obj_bytes;
   uint64_t max_ws_bytes = 0;
