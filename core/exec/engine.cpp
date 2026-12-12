@@ -15266,8 +15266,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         if (use_timing) work.max_ctx = first.layout.max_ctx;
         const auto initial = solve_load_prefill(make_unified_loop_context(), work,
                                                use_timing ? &timing : load_bound_model_ptr);
+        plan::PrefillBudgets first_budgets;
+        const bool have_first_budget = use_timing && prefill_budgets(
+            plan::HandPlanShape{first.rows, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &first_budgets, nullptr);
+        const auto& room = have_first_budget ? first_budgets : pre_load_budgets;
         const size_t groups = exec::place_initial_experts(manifest, initial, max_obj_bytes, wopt,
-                                                           pre_load_budgets.device_bytes, load_wp);
+                                                         room.device_bytes, load_wp);
         if (opt_.verbose)
           log::info("flyx: load prefill placement at %d rows, solved=%d, %zu expert groups direct to device",
                     int(work.rows), initial.ok ? 1 : 0, groups);

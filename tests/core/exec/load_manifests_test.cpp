@@ -637,10 +637,24 @@ void test_initial_expert_placement() {
     const auto wr = plan::walk(m, load, options);
     check(wr.valid && wr.held_peak_bytes >= options.held_granule_bytes && wr.host_peak_bytes == 1024,
           "the load charges a whole device granule and only the other group on the host");
-    return wr.held_peak_bytes;
+    // The step workspace and the other group's streaming arena are VA reservations only at load.
+    check(wr.held_peak_bytes > options.held_granule_bytes, "serving the full pass needs more than packing it");
+    return options.held_granule_bytes;
   };
   const uint64_t need = run(UINT64_MAX);
   check(need > 0 && run(need) == need && !run(need - 1), "recheck the exact device budget before committing");
+  pf.walk_plan.keep[1] = plan::Keep::resident;
+  capacities[m.objects[0].key] = 1024;
+  {
+    auto load = plan::floor_plan(m);
+    const auto n = exec::place_initial_experts(m, pf, capacities, options, 2 * need - 1, load);
+    check(n == 1 && load.keep[0] == plan::Keep::resident && load.keep[1] != plan::Keep::resident,
+          "one byte short for two standalone mappings still places the first whole group");
+    load = plan::floor_plan(m);
+    check(exec::place_initial_experts(m, pf, capacities, options, 2 * need, load) == 2,
+          "two complete mappings fit exactly");
+  }
+  pf.walk_plan.keep[1] = plan::Keep::streamed;
   ++src->objects[0].expert_first;
   check(!run(UINT64_MAX), "same key, different range cannot be projected");
   --src->objects[0].expert_first;
