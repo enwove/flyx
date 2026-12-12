@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -20,11 +21,14 @@
 #include "core/exec/generation.h"
 #include "core/exec/request.h"
 #include "core/exec/scheduler.h"
+#include "core/exec/unified_session_capacity.h"
 #include "core/grammar/grammar.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/joint_fit.h"
+#include "core/plan/memory_table.h"
+#include "core/plan/prefill_passes.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
 #include "core/session/session.h"
@@ -1898,6 +1902,51 @@ void test_qwen4_passes(const std::string& dir, const std::string& backend, bool 
         "qwen4_wide MTP sampled == plain (Gate 4)");
 }
 
+// One prompt pass of exactly `n` rows from `at`, published the way a request's unified prefill pass is
+// (Generation::unified_bind_session, unified_prepare_prefill_pass): the session's own binding (its K/V geometry and
+// capacity) at `at`, the engine's work batch for those rows with their pass inputs, the planner's solve and the
+// allocator's publish, then the prefill plan lowered for the shape bound.  The backend runs a pass under the published
+// plan only where its rows match it (PagedPassScope::decide), so the pass must be the whole work batch: a split into
+// more passes, or a bound shape of any other width, is refused here, never run.  The caller holds
+// engine.resource_plan_mu() from this call through the pass's submission, as Generation::prefill does.
+flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const std::string& where) {
+  const std::string pass = where + ", pass of " + std::to_string(n) + " rows at " + std::to_string(at);
+  require(engine.unified_loop_available() && !engine.owns_forced_shape(s) && !plan::use_new_planner(),
+          pass + ": the session's prompt passes run through the unified loop (Generation::unified_bindable)");
+  exec::UnifiedExecutionLoop loop;
+  loop.bind(engine.make_unified_loop_context(), unified_session_binding(engine, s, at));
+  plan::WorkBatch work = unified_session_work_batch(engine.make_unified_work_batch(n, at, /*is_decode_round=*/false),
+                                                    loop.bound_model().session.kv_geometry.get(), s.capacity());
+  plan::PrefillPassInputs in;  // Generation::unified_prefill_inputs, for a prompt that ends with this pass
+  in.begin = at;
+  in.end = int64_t(at) + n;
+  in.align = std::max(engine.prefill_align(), 1);
+  in.explicit_chunk = engine.options().prefill_chunk;
+  in.base_chunk = engine.prefill_base();
+  in.prefill_snapshot = engine.api()->prefill_snapshot != nullptr;
+  work.prefill_passes = in;
+  const plan::PrefillPassLimitsReader read_limits = [&engine, &s] {
+    const flyx_seq_limits lim = engine.pass_limits(s);
+    return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
+  };
+  const exec::PreparedStep prep = loop.prepare_step(work, read_limits);
+  require(prep.ok, pass + ": the unified loop's prefill publish: " + prep.error);
+  require(prep.passes && prep.passes->passes() == 1 && prep.passes->first().pos == at &&
+              prep.passes->first().rows == n && !prep.passes->first().narrowed,
+          pass + ": the solve's split is this one whole pass (" +
+              std::to_string(prep.passes ? prep.passes->passes() : 0) + " passes, the first " +
+              std::to_string(prep.passes ? prep.passes->first().rows : 0) + " rows)");
+  const plan::HandPlanShape& shape = prep.bound_shape;
+  require(shape.rows == n && (shape.pass_rows <= 0 || shape.pass_rows >= n) && prep.allocated.shape.rows == n,
+          pass + ": the plan bound and published is this pass's (" + std::to_string(shape.rows) + " rows, pass " +
+              std::to_string(shape.pass_rows) + ", published " + std::to_string(prep.allocated.shape.rows) + ")");
+  engine.note_resource_phase(prep.allocated.phase);
+  std::string err;
+  flyx_plan* lowered = engine.acquire_unified_prefill_plan(shape, &err);
+  require(lowered != nullptr, pass + ": the prefill plan for the bound shape: " + err);
+  return lowered;
+}
+
 // Prompt passes of more than two n-gram chunks (kPleStage rows each): read from the file (disk, hybrid), their rows go
 // through the side stream's two staging buffers in turn, each chunk read while the one before it decodes.  The same
 // last logits, bit for bit, as from the table on the device, for each way of passing the prompt (passes that split
@@ -1923,19 +1972,36 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
     for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t((i * 7919 + 13) % size_t(vocab - 2));
     for (size_t k = 0; k < splits.size(); ++k) {
       const auto& passes = splits[k];
+      const std::string where = "PLE tier " + std::to_string(tier) + ", split " + std::to_string(k);
       Session s(&engine);
       std::string err;
-      require(s.init(&err), err);
+      require(s.init(&err), where + ": session init: " + err);
       flyx_gen_params gen{};
       int at = 0;
+      // Each call's code is taken before last_error is read: an argument list fixes no order of evaluation.
+      auto require_ok = [&](int rc, const char* call, int n) {
+        if (rc == 0) return;
+        throw std::runtime_error(where + ", " + call + " at " + std::to_string(at) + " for " + std::to_string(n) +
+                                 " rows returned " + std::to_string(rc) + ": " + api->last_error());
+      };
       for (int n : passes) {
-        require(api->prefill(engine.prefill_plan(), s.seq(), prompt.data() + at, n, &gen) == 0, api->last_error());
+        // Each pass runs under its own published n-row plan, never the load's default plan (a pass of other rows than
+        // the plan published runs unplanned: PagedPassScope::decide).  Held from the publish through the submission.
+        int prefilled = 0;
+        {
+          std::lock_guard<std::recursive_mutex> rlock(engine.resource_plan_mu());
+          flyx_plan* pass_plan = publish_unified_pass(engine, s, at, n, where);
+          prefilled = api->prefill(pass_plan, s.seq(), prompt.data() + at, n, &gen);
+        }
+        require_ok(prefilled, "prefill", n);
         flyx_round_result r{};
-        require(api->read(s.seq(), &r) == 0, api->last_error());
+        const int read = api->read(s.seq(), &r);
+        require_ok(read, "read", n);
         at += n;
       }
       std::vector<float> last(static_cast<size_t>(vocab));
-      require(api->logits(s.seq(), 0, last.data()) == 0, api->last_error());
+      const int logits = api->logits(s.seq(), 0, last.data());
+      require_ok(logits, "logits", 0);
       if (tier == FLYX_PLE_GPU) want[k] = last;
       else
         check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
@@ -3590,13 +3656,19 @@ int main(int argc, char** argv) {
   const std::string backend = argc >= 3 ? argv[2] : "cpu_ref";
   const bool qsa_only = argc == 4 && std::string(argv[3]) == "qsa-layout";
   const bool reads_only = argc == 4 && std::string(argv[3]) == "load-reads";
-  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only && !reads_only) return 2;
+  const bool ple_only = argc == 4 && std::string(argv[3]) == "ple-long";
+  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only && !reads_only && !ple_only) return 2;
   const bool fused = argc < 4;
   try {
     const std::string dir = argv[1];
     if (qsa_only) {
       test_qsa_layout_and_lag(dir, true);
       return flyx::test::finish("qsa-layout");
+    }
+    if (ple_only) {  // the PLE long passes alone (CUDA): the main run's test_ple_long_passes, fused
+      if (backend != "cuda") return 2;
+      test_ple_long_passes(dir, true);
+      return flyx::test::finish("qwen4exp PLE long passes");
     }
     if (reads_only) {
       if (backend != "cuda") return 2;
