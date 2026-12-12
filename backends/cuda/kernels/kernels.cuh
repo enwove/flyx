@@ -279,7 +279,7 @@ struct KernelOptions {
                               // stream, adjacent groups side by side (regions/batch_rel.cpp).  Same drafts
   int draft_group_rows = kDraftGroupRows;  // the most block rows of such a group: a round's drafting sequences
                               // are one group where their rows fit one.  Same drafts
-  int round_wide = 0;         // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
+  int round_wide = 16;        // a wide round's rows (17 and more) of a GEMM on packed weights with 8-bit inputs: the
                               // rows a launch takes, 16 (a launch of the rules' kernel every 16 rows, each reading
                               // the weights) or up to kRoundWideRows (the split kernel's launch, a slice of 16 rows
                               // an MMA: the weights read once); 0: 16; the backend: the GPU's own table's where

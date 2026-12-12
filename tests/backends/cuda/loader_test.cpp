@@ -6538,6 +6538,21 @@ void env_aliases() {
     }
     require(checked > 0 && held == checked, "a named table's counts as the open settles them");
   }
+  // The options' line (describe, -v) says an option a GPU's table sets where it was given, at its default too, and
+  // where its value is not the default: a table's (the RTX 5090's 32 rows a launch of a wide round), not the ones the
+  // table leaves at their defaults (its 16 rows a round of several sequences, its guessed experts).
+  require(describe(resolved("guess_k=4,prefetch_k=0,round_wide=16,batch_rows=16", {})) ==
+              "guess_k=4,prefetch_k=0,round_wide=16,batch_rows=16",
+          "the options a table sets: said where given, at their defaults too");
+  {
+    BackendOptions o = resolved(nullptr, {});
+    o.kernels.tuning = gemm_tuning_named("rtx5090");
+    take_table_counts(&o);
+    const std::string said = describe(o);
+    require(said.find("round_wide=" + std::to_string(kRoundWideRows)) != std::string::npos &&
+                said.find("batch_rows=") == std::string::npos && said.find("guess_k=") == std::string::npos,
+            ("the options a table sets: said where the table's value is not the default (" + said + ")").c_str());
+  }
 
   // The options given override the variables, whichever way.
   const BackendOptions over =

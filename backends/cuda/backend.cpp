@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -337,6 +338,17 @@ bool parse_whole_val(const std::string& key, const std::string& val, int* v, std
   return true;
 }
 
+// A whole number from min_val to max_val.
+bool parse_whole_in(const std::string& key, const std::string& val, int min_val, int max_val, int* v,
+                    std::string* err) {
+  if (!parse_whole_val(key, val, v, err)) return false;
+  if (*v < min_val || *v > max_val)
+    return *err = key + " takes " + std::to_string(min_val) +
+                  (max_val == INT_MAX ? " or more" : " to " + std::to_string(max_val)),
+           false;
+  return true;
+}
+
 bool check_choice(const std::string& key, const std::string& val, std::initializer_list<const char*> allowed,
                   std::string* err) {
   for (const char* a : allowed)
@@ -411,13 +423,7 @@ OptionSpec kernel_whole_opt(const char* name, int KernelOptions::*ptr, int min_v
   return {
       name,
       [ptr, min_val, max_val](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-        if (!parse_whole_val(key, val, &(o->kernels.*ptr), err)) return false;
-        if (o->kernels.*ptr < min_val || o->kernels.*ptr > max_val) {
-          *err = key + " takes " + std::to_string(min_val) +
-                 (max_val == INT_MAX ? " or more" : " to " + std::to_string(max_val));
-          return false;
-        }
-        return true;
+        return parse_whole_in(key, val, min_val, max_val, &(o->kernels.*ptr), err);
       },
       [name, ptr](const BackendOptions& o, const BackendOptions& def) -> std::string {
         return o.kernels.*ptr != def.kernels.*ptr ? std::string(name) + "=" + std::to_string(o.kernels.*ptr) : "";
@@ -472,6 +478,54 @@ OptionSpec auto_name_choice_opt(const char* name, int KernelOptions::*ptr, bool 
         return std::string(name) + "=" + (v >= 0 && size_t(v) < choices.size() ? choices[size_t(v)] : "?");
       },
   };
+}
+
+// A whole-number option's value in the options: a backend option's or a kernel option's.
+template <class Options, class Field>
+auto& whole_field(Options& o, Field field) {
+  if constexpr (std::is_same_v<Field, int KernelOptions::*>)
+    return o.kernels.*field;
+  else
+    return o.*field;
+}
+
+// Which values in its range a whole-number option takes, saying why not in err (round_wide_takes).
+using WholeTakes = bool (*)(const std::string& key, const std::string& val, int v, std::string* err);
+
+// A whole-number option from min_val to max_val (those of them `takes` takes, where there is one) that a GPU's own
+// table sets at load unless it is given (take_table_counts).  Given, it sets `given`, which keeps it at load; the
+// description says it where it was given or is not the default (a table's value), as auto_name_choice_opt's does.
+template <class Field>
+OptionSpec table_whole_opt(const char* name, Field field, bool BackendOptions::*given, int min_val = 0,
+                           int max_val = INT_MAX, WholeTakes takes = nullptr) {
+  return {
+      name,
+      [field, given, min_val, max_val, takes](const std::string& key, const std::string& val, BackendOptions* o,
+                                              std::string* err) {
+        int v = 0;
+        if (!parse_whole_in(key, val, min_val, max_val, &v, err) || (takes && !takes(key, val, v, err))) return false;
+        whole_field(*o, field) = v;
+        o->*given = true;
+        return true;
+      },
+      [name, field, given](const BackendOptions& o, const BackendOptions& def) -> std::string {
+        const int v = whole_field(o, field);
+        if (v == whole_field(def, field) && !(o.*given)) return "";
+        return std::string(name) + "=" + std::to_string(v);
+      },
+  };
+}
+
+// round_wide's rows: 16, or the split kernel's where the loaded code has the kernel of a launch of them (a release
+// build compiles it, for every block type, for the architectures of the GPU tables that name blocks_round_wide).
+bool round_wide_takes(const std::string& key, const std::string& val, int rows, std::string* err) {
+  if (rows != 16 && rows != kRoundWideRows) return *err = key + " takes 16 or " + std::to_string(kRoundWideRows), false;
+  if (rows > 16 && !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, rows))
+    return *err = key + "=" + val + ": the kernel of a " + std::to_string(rows) +
+                  "-row launch is not compiled for loaded sm_" + std::to_string(compiled_arch()) +
+                  " code in this release build (configure with -DFLYX_TUNE_CANDIDATES=ON)",
+           false;
+  return true;
 }
 
 OptionSpec whole_opt(const char* name, int BackendOptions::*field) {
@@ -965,18 +1019,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("loop_gate_outs", &KernelOptions::loop_gate_outs, {"0", "1", "2", "4"}),
       kernel_flag_opt("attn_round_lean", &KernelOptions::attn_round_lean),
       kernel_whole_opt("attn_round_ctas", &KernelOptions::attn_round_ctas, 0, 48),
-      {"attn_round_far",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->kernels.attn_round_far, err)) return false;
-         o->attn_round_far_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         // (given: a 0 that turns a GPU table's tiles off is said too)
-         return o.attn_round_far_given || o.kernels.attn_round_far != def.kernels.attn_round_far
-                    ? "attn_round_far=" + std::to_string(o.kernels.attn_round_far)
-                    : "";
-       }},
+      table_whole_opt("attn_round_far", &KernelOptions::attn_round_far, &BackendOptions::attn_round_far_given),
       kernel_flag_opt("moe_vec", &KernelOptions::moe_vec),
       // auto (the default): resolve_nvfp4_decode's choice at load (q8 and exact on an NVFP4 expert file, else mma and
       // fast).
@@ -1006,17 +1049,7 @@ const std::vector<OptionSpec>& option_specs() {
       kernel_int_choice_opt("attn_gqa_block", &KernelOptions::attn_gqa_block, {"0", "1", "2"}),
       kernel_flag_opt("attn_full_tiles", &KernelOptions::attn_full_tiles),
       kernel_flag_opt("attn_far_tiles", &KernelOptions::attn_far_tiles),
-      {"attn_far_pairs",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->kernels.attn_far_pairs, err)) return false;
-         o->attn_far_pairs_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.attn_far_pairs_given || o.kernels.attn_far_pairs != def.kernels.attn_far_pairs
-                    ? "attn_far_pairs=" + std::to_string(o.kernels.attn_far_pairs)
-                    : "";
-       }},
+      table_whole_opt("attn_far_pairs", &KernelOptions::attn_far_pairs, &BackendOptions::attn_far_pairs_given),
       kernel_flag_opt("attn_prep_warp", &KernelOptions::attn_prep_warp),
       kernel_flag_opt("proj_norm_q8", &KernelOptions::proj_norm_q8),
       kernel_flag_opt("attn_out_q8", &KernelOptions::attn_out_q8),
@@ -1056,78 +1089,20 @@ const std::vector<OptionSpec>& option_specs() {
        }},
       kernel_int_choice_opt("expert_prefetch", &KernelOptions::expert_prefetch, {"0", "1", "2"}),
       kernel_whole_opt("guess", &KernelOptions::guess, 0, 15),
-      {"guess_k",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         o->guess_k_given = true;
-         return parse_whole_val(key, val, &o->kernels.guess_k, err);
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.kernels.guess_k != def.kernels.guess_k ? "guess_k=" + std::to_string(o.kernels.guess_k) : "";
-       }},
+      table_whole_opt("guess_k", &KernelOptions::guess_k, &BackendOptions::guess_k_given),
       kernel_whole_opt("prefetch", &KernelOptions::prefetch, 0, 15),
-      {"prefetch_k",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->kernels.prefetch_k, err)) return false;
-         if (o->kernels.prefetch_k > 256) return *err = key + " takes 0 to 256", false;
-         o->prefetch_k_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.kernels.prefetch_k != def.kernels.prefetch_k ? "prefetch_k=" + std::to_string(o.kernels.prefetch_k)
-                                                               : "";
-       }},
-      {"round_wide",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->kernels.round_wide, err)) return false;
-         if (o->kernels.round_wide != 16 && o->kernels.round_wide != kRoundWideRows)
-           return *err = key + " takes 16 or " + std::to_string(kRoundWideRows), false;
-         // A launch of more than 16 rows is the split kernel's: a release build compiles it, for every block type,
-         // for the architectures of the GPU tables that name blocks_round_wide.
-         if (o->kernels.round_wide > 16 &&
-             !gemm_blocks_round_kernel_compiled(FLYX_DT_GGML_Q8_0, 3, o->kernels.round_wide))
-           return *err = key + "=" + val + ": the kernel of a " + std::to_string(o->kernels.round_wide) +
-                         "-row launch is not compiled for loaded sm_" + std::to_string(compiled_arch()) +
-                         " code in this release build (configure with -DFLYX_TUNE_CANDIDATES=ON)",
-                  false;
-         o->round_wide_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         return o.round_wide_given && o.kernels.round_wide != def.kernels.round_wide
-                    ? "round_wide=" + std::to_string(o.kernels.round_wide)
-                    : "";
-       }},
-      {"batch_rows",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->batch_rows, err)) return false;
-         if (o->batch_rows < FLYX_MAX_ROWS || o->batch_rows > FLYX_MAX_WIDE_ROWS)
-           return *err = key + " takes " + std::to_string(FLYX_MAX_ROWS) + " to " + std::to_string(FLYX_MAX_WIDE_ROWS),
-                  false;
-         o->batch_rows_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions&) -> std::string {
-         return o.batch_rows_given ? "batch_rows=" + std::to_string(o.batch_rows) : "";
-       }},
+      table_whole_opt("prefetch_k", &KernelOptions::prefetch_k, &BackendOptions::prefetch_k_given, 0, 256),
+      table_whole_opt("round_wide", &KernelOptions::round_wide, &BackendOptions::round_wide_given, 0, INT_MAX,
+                      round_wide_takes),
+      table_whole_opt("batch_rows", &BackendOptions::batch_rows, &BackendOptions::batch_rows_given, FLYX_MAX_ROWS,
+                      FLYX_MAX_WIDE_ROWS),
       kernel_flag_opt("side_loop_msg", &KernelOptions::side_loop_msg),
       kernel_flag_opt("side_companion", &KernelOptions::side_companion),
       kernel_flag_opt("side_kv", &KernelOptions::side_kv),
       kernel_flag_opt("side_drafts", &KernelOptions::side_drafts),
       kernel_whole_opt("draft_group_rows", &KernelOptions::draft_group_rows, 1, kDraftGroupRows),
       kernel_flag_opt("attn_group", &KernelOptions::attn_group),
-      {"ahead_blocks",
-       [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
-         if (!parse_whole_val(key, val, &o->kernels.ahead_blocks, err)) return false;
-         if (o->kernels.ahead_blocks > 64) return *err = key + " takes 0 to 64", false;
-         o->ahead_blocks_given = true;
-         return true;
-       },
-       [](const BackendOptions& o, const BackendOptions& def) -> std::string {
-         // (given: a 0 that turns a GPU table's count off is said too)
-         return o.ahead_blocks_given || o.kernels.ahead_blocks != def.kernels.ahead_blocks
-                    ? "ahead_blocks=" + std::to_string(o.kernels.ahead_blocks)
-                    : "";
-       }},
+      table_whole_opt("ahead_blocks", &KernelOptions::ahead_blocks, &BackendOptions::ahead_blocks_given, 0, 64),
       {"pageable_kv",
        [](const std::string& key, const std::string& val, BackendOptions* o, std::string* err) {
          if (!check_choice(key, val, {"auto", "on", "off"}, err)) return false;
