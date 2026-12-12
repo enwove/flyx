@@ -17,14 +17,14 @@ const KernelOptions& opts(const Launch& L) {
   return L.opt ? *L.opt : defaults;
 }
 
-// ---- which kernel a launcher with a fallback launched -----------------------------------
+// ---- which kernel a moe_w4a4 launch took (kernels.cuh PathTaken) ------------------------
 namespace {
 struct PathRecord {
   std::string path;
   PathTaken taken;
 };
 std::mutex g_paths_mu;
-// The process's paths, a handful: found by name under g_paths_mu.
+// The process's paths (moe_w4a4's three): found by name under g_paths_mu.
 PathRecord* path_record(const char* path, bool make) {
   static std::vector<PathRecord> records;
   for (PathRecord& r : records)

@@ -170,8 +170,8 @@ struct KernelOptions {
   int lora_lanes = 0;         // measurement: an adapter's second product with this many lanes an output (lora_lanes)
   bool lora_glu = true;       // the SwiGLU takes gate's and up's adapter products, for ranks of one lane (LoraGlu)
   bool log_shapes = false;    // the backend prints every GEMM shape once
-  bool verbose = false;       // a verbose load's launches: a launcher that leaves an option's kernel for its
-                              // fallback says so once (launch_took); set from the load, not an option
+  bool verbose = false;       // a verbose load's launches: moe_w4a4, where it falls back from option
+                              // moe_w4a4_tma's kernel, says so once (launch_took); set from the load, not an option
   bool prefill_fp4 = false;   // NVFP4 weights in prefill GEMMs take NVFP4 activations (W4A4, sm_120a; gemm_w4a4):
                               // set from the model's weights (FLYX_ACT_NVFP4_BF16), not an option
   bool head_fp8 = false;      // the target's output head in FP8 (e4m3 per row; gemm_fp8_skinny)
@@ -493,12 +493,12 @@ struct Launch {
 };
 // The launch's options (the defaults when it has none).
 const KernelOptions& opts(const Launch& L);
-// Which kernel a launcher with a fallback launched.  A launcher that has an option's kernel and another for where
-// the device, the driver or the launch's planes do not take it counts each launch under the name of the path it
-// took (launch_took), with the reason where the launch left the option's kernel (`why`): the first such
-// launch of a path whose options are a verbose load's (KernelOptions::verbose) is said on stderr, once a process:
-// "flyx-cuda: <path>, a fallback: <why>".  A test holds a launch to the kernel it means to check by the
-// counts (path_taken).  A launch captured in a graph counts at its capture, not when the graph runs.
+// Which kernel a moe_w4a4 launch took, the one launcher that counts its launches: each under the name of the path it
+// took (launch_took; kMoeW4a4Ring, kMoeW4a4RingCp, kMoeW4a4Tiles), with the reason where it fell back (`why`: from
+// the ring to the tiles, or from the scales' TMA boxes to cp.async): the first such launch of a path whose options
+// are a verbose load's (KernelOptions::verbose) is said on stderr, once a process: "flyx-cuda: <path>, a fallback:
+// <why>".  Its tests hold a launch to the kernel they check by the counts (path_taken).  A launch captured in a graph
+// counts at its capture, not when the graph runs.
 struct PathTaken {
   long launches = 0;   // the launches counted under the path
   long fell_back = 0;  // those of them that left an option's kernel for it
