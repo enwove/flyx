@@ -748,6 +748,12 @@ void test_workspace_minimum_carry_overflow_is_atomic() {
 int main() {
   const ModuleNode tree = build_tree();
   test_load_weight_view();
+  check(exec::draft_needs_q8_workspace("", "Q8_0") && exec::draft_needs_q8_workspace("", "Q8") &&
+            exec::draft_needs_q8_workspace("q8", "auto") && exec::draft_needs_q8_workspace("auto", "q8_0"),
+        "drafter workspace follows the loader's Q8 aliases and its active precision");
+  check(!exec::draft_needs_q8_workspace("nvfp4", "q8") && !exec::draft_needs_q8_workspace("exact", "Q8") &&
+            !exec::draft_needs_q8_workspace("", "auto") && !exec::draft_needs_q8_workspace("", "unrecognized"),
+        "a changed draft precision after refit supersedes the original request");
   test_initial_expert_placement();
   test_tree_prefill_refused_or_empty(tree);
   test_tree_decode_refused(tree);

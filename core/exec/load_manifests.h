@@ -13,13 +13,26 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "core/interfaces/options.h"
 #include "core/interfaces/resource_manifest.h"
 
 namespace flyx::exec {
+
+// The backend's chosen precision wins over the original request after an elastic refit. Before
+// open (and for backends without the query), use the same aliases as the loader.
+inline bool draft_needs_q8_workspace(std::string_view active, std::string_view requested) {
+  interfaces::DraftWeightsMode mode{};
+  if (!active.empty() && interfaces::parse_draft_weights(active, &mode, nullptr, nullptr) &&
+      mode != interfaces::DraftWeightsMode::kAuto)
+    return mode == interfaces::DraftWeightsMode::kQ8;
+  return interfaces::parse_draft_weights(requested, &mode, nullptr, nullptr) &&
+         mode == interfaces::DraftWeightsMode::kQ8;
+}
 
 // The manifest states something to reserve or publish: objects, and no refusal.
 inline bool manifest_stated(const interfaces::ResourceManifest& m) { return m.refusal.empty() && !m.objects.empty(); }

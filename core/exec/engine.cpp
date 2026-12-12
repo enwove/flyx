@@ -11803,9 +11803,15 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
       file_reads.reset();
     }
+    // The reservation and the calibration prompt already need the opened model's actual precision.
+    active_draft_weights_.clear();
+    if (rc == 0 && bm_ && drafter_ != "none" && api_->draft_weights) {
+      if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
+    }
     return rc;
   };
   req.teardown_open = [&]() {
+    active_draft_weights_.clear();
     pack_reads.reset();
     step4_clear_plan_cache();
     plan::free_plans(api_, &plans_);
@@ -12441,10 +12447,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
     has_full_width_sample_ = true;
   }
-  if (drafter_ != "none" && api_->draft_weights) {
-    if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
-  }
-
   loaded_layer_residency_ = out.winner.layer_residency;
   loaded_kv_device_positions_ = std::move(pending_kv_dev_pos);
   loaded_kv_copy_host_ = std::move(pending_kv_copy_host);
@@ -16906,8 +16908,8 @@ void Engine::clear_unified_runtime() {
 interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::ManifestRequest& req) const {
   if (!model_) return {};
   interfaces::ManifestGenOptions opts{};
-  opts.force_q8_workspace =
-      (active_draft_weights_ == "q8" || interfaces::backend_opt_get(opt_.backend_options, "draft_weights") == "q8");
+  opts.force_q8_workspace = exec::draft_needs_q8_workspace(
+      active_draft_weights_, interfaces::backend_opt_get(opt_.backend_options, "draft_weights"));
   // Every caller (the load's shapes, the planners, hand plans) builds through here.  A request that names no K/V
   // geometry gets the load's snapshot (the primary session's, refresh_load_kv_geometry); one that names its own, a
   // session's off the paged slots among them, keeps it.  No backend call: the snapshot was asked at load.
