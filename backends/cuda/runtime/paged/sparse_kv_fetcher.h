@@ -71,6 +71,9 @@ class SparseKvFetcher {
                                       int max_rows, int wide_rows, int sel_stride);
   // The missed pairs a gather of `rows` rows sizes for (dry: the round's rows; live: also the rows a bind asks for).
   static size_t gather_misses(int rows, int nkv_most, int sel_stride);
+  // The device staging materialize_from_pageable reuses (materialize_staging_bytes at the session's capacity): the dry
+  // quote's count at the widest layer's dims; the buffer takes the same count at each layer's own.
+  static size_t estimate_materialize_bytes(int cap, int nkv_most, int hd_most, int elem_most, bool fp8);
 
   // Synchronize all paged global KvBuf bindings with the current PagedRuntime plan.
   // Allocates/reuses cached tail rings and mapped pinned gather/drain buffers for any
@@ -85,14 +88,17 @@ class SparseKvFetcher {
   bool unbind_all(flyx_seq* s);
 
   // Bit-identical chunked materialization of indexed draft codes (e.g. 2-bit Strata) from a
-  // HostTier::pageable exact-KV layer via HostTransferEngine::copy_pageable_h2d into a temporary
-  // GPU staging buffer (freed immediately on exit so steady-state VRAM overhead is 0).
+  // HostTier::pageable exact-KV layer via HostTransferEngine::copy_pageable_h2d through the fetcher's device staging
+  // (materialize_staging_bytes): one buffer, sized at the session's capacity on first use, reused by every layer and
+  // every later materialization (stream-ordered on s->st), counted in device_bytes() and quoted in seq_size
+  // (estimate_materialize_bytes), freed with the fetcher.
   void materialize_from_pageable(const flyx_bmodel* m, flyx_seq* s, const KvBuf& kb, int start_pos, int end_pos);
 
   // Release all GPU and mapped-pinned allocations owned by this fetcher.
   void release() noexcept;
 
   size_t device_bytes() const noexcept { return dev_bytes_; }
+  size_t materialize_bytes() const noexcept { return mat_bytes_; }
   size_t pinned_bytes() const noexcept { return pinned_bytes_; }
 
  private:
@@ -118,6 +124,9 @@ class SparseKvFetcher {
   size_t miss_map_cap_ = 0;
   PageDrainLayer* drain_dev_ = nullptr;
   size_t drain_dev_cap_ = 0;
+
+  void* mat_buf_ = nullptr;  // materialize_from_pageable's staging (materialize_staging_bytes at the capacity)
+  size_t mat_bytes_ = 0;
 
   void* pinned_host_ = nullptr;
   void* pinned_dev_ = nullptr;

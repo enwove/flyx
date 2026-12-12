@@ -2911,7 +2911,11 @@ size_t quote_paged_draft(const flyx_bmodel* m, flyx_seq* s) {
   StrataScratch st{};
   const size_t scratch = paged_strata_layout(m, s, st, rows);
   const int nkv = s->paged_strata_nkv, hd = s->paged_strata_hd;
-  const size_t fetcher = paged::SparseKvFetcher::estimate_vram_bytes(layers, nkv, hd, elem, fp8, rows, st.sel_stride);
+  // The fetcher's rings and gather, and the one staging its materializations reuse (at the session's capacity): the
+  // device buffers sync_bindings and materialize_from_pageable allocate past the arena.
+  const size_t fetcher =
+      size_add(paged::SparseKvFetcher::estimate_vram_bytes(layers, nkv, hd, elem, fp8, rows, st.sel_stride),
+               paged::SparseKvFetcher::estimate_materialize_bytes(s->cap, nkv, hd, elem, fp8));
   const size_t pinned = paged::SparseKvFetcher::estimate_pinned_bytes(
       layers, nkv, hd, elem, fp8, rows, std::max(m->wide_rows, 1), st.sel_stride);
   s->dry_host_bytes = size_add(s->dry_host_bytes, pinned);

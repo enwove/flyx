@@ -97,6 +97,11 @@ void SparseKvFetcher::release() noexcept {
     drain_dev_ = nullptr;
     drain_dev_cap_ = 0;
   }
+  if (mat_buf_) {
+    (void)cudaFree(mat_buf_);
+    mat_buf_ = nullptr;
+    mat_bytes_ = 0;
+  }
   if (pinned_host_) {
     (void)cudaFreeHost(pinned_host_);
     pinned_host_ = nullptr;
@@ -138,6 +143,12 @@ size_t SparseKvFetcher::estimate_vram_bytes(int n_global_layers, int nkv_most, i
   const size_t miss_b = align256((max_misses + 1) * sizeof(int32_t));
   const size_t drain_b = align256(size_t(n_global_layers) * sizeof(PageDrainLayer));
   return size_t(n_global_layers) * per_layer + miss_b + drain_b;
+}
+
+size_t SparseKvFetcher::estimate_materialize_bytes(int cap, int nkv_most, int hd_most, int elem_most, bool fp8) {
+  if (cap <= 0 || nkv_most <= 0 || hd_most <= 0 || elem_most <= 0) return 0;
+  const size_t row = size_t(nkv_most) * size_t(hd_most) * size_t(elem_most);
+  return materialize_staging_bytes(materialize_chunk_positions(cap), row, nkv_most, fp8).total();
 }
 
 size_t SparseKvFetcher::estimate_pinned_bytes(int n_global_layers, int nkv_most, int hd_most, int elem_most, bool fp8,
@@ -502,17 +513,29 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
   const bool fp8 = (kb.ks_page != nullptr && kb.vs_page != nullptr);
   const size_t row = kb.row;
   const size_t sc_row = fp8 ? size_t(kb.nkv) * sizeof(float) : 0;
-  // 16-aligned chunk (matches Strata 16-position tiles); ~8.2 MiB temporary VRAM for Inkling-2 FP8.
-  constexpr int kChunkPos = 4096;
-  const int chunk_cap = std::min(kChunkPos, ((end_pos - start_pos + 15) / 16) * 16);
-  const size_t kv_sz = align256(size_t(chunk_cap) * row);
-  const size_t sc_sz = fp8 ? align256(size_t(chunk_cap) * sc_row) : 0;
-  const size_t total = 2 * kv_sz + 2 * sc_sz;
-
-  void* scratch = nullptr;
-  CK(cudaMalloc(&scratch, total));
+  // 16-aligned chunks (Strata's 16-position tiles), as many positions as the span takes up to kMaterializeChunk.
+  const int chunk_cap = materialize_chunk_positions(end_pos - start_pos);
+  const MaterializeStagingBytes chunk = materialize_staging_bytes(chunk_cap, row, kb.nkv, fp8);
+  // The buffer at the session's capacity (the quote's count at this layer's dims), so no later span or layer of the
+  // same dims regrows it; a span past the capacity (none in a built session) still gets its own chunk's room.
+  const size_t need = std::max(
+      materialize_staging_bytes(materialize_chunk_positions(s->cap), row, kb.nkv, fp8).total(), chunk.total());
+  if (need > mat_bytes_) {
+    if (mat_buf_) {
+      CK(cudaStreamSynchronize(s->st));  // an earlier layer's copies may still read the old buffer
+      dev_bytes_ = dev_bytes_ >= mat_bytes_ ? dev_bytes_ - mat_bytes_ : 0;
+      (void)cudaFree(mat_buf_);
+      mat_buf_ = nullptr;
+      mat_bytes_ = 0;
+    }
+    CK(cudaMalloc(&mat_buf_, need));
+    mat_bytes_ = need;
+    dev_bytes_ += need;
+  }
+  const size_t kv_sz = chunk.kv;
+  const size_t sc_sz = chunk.scale;
   try {
-    auto* base = static_cast<uint8_t*>(scratch);
+    auto* base = static_cast<uint8_t*>(mat_buf_);
     uint8_t* dk = base;
     uint8_t* dv = base + kv_sz;
     float* dks = fp8 ? reinterpret_cast<float*>(base + 2 * kv_sz) : nullptr;
@@ -553,10 +576,8 @@ void SparseKvFetcher::materialize_from_pageable(const flyx_bmodel* m, flyx_seq* 
     CK(cudaStreamSynchronize(s->st));
   } catch (...) {
     (void)cudaStreamSynchronize(s->st);
-    (void)cudaFree(scratch);
     throw;
   }
-  (void)cudaFree(scratch);
 }
 
 }  // namespace flyx::cuda::paged

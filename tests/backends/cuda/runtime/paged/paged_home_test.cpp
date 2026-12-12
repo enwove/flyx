@@ -525,6 +525,54 @@ void sparse_bytes_one_count() {
         "qsa stage: a binary16 exact store on one slot: no scales, no encoded chunks, no second slot");
 }
 
+// materialize_from_pageable's device staging (materialize_staging_bytes): the chunk a span takes, the bytes a chunk
+// lays out (as the fetcher's temporary cudaMalloc counted them), and the one buffer at the session's capacity that the
+// dry quote counts and every later span and layer of no wider dims reuses.
+void sparse_materialize_staging() {
+  // Chunks: Strata's 16-position tiles, at most kMaterializeChunk, none for an empty or negative span.
+  check(materialize_chunk_positions(0) == 0 && materialize_chunk_positions(-7) == 0,
+        "materialize: an empty span takes no chunk");
+  check(materialize_chunk_positions(1) == 16 && materialize_chunk_positions(16) == 16 &&
+            materialize_chunk_positions(17) == 32,
+        "materialize: a span rounds up to whole 16-position tiles");
+  check(materialize_chunk_positions(kMaterializeChunk) == kMaterializeChunk &&
+            materialize_chunk_positions(kMaterializeChunk + 1) == kMaterializeChunk &&
+            materialize_chunk_positions(INT32_MAX) == kMaterializeChunk,
+        "materialize: a chunk never passes kMaterializeChunk positions, even at INT32_MAX (no overflow)");
+  // Bytes: K and V rows and an FP8 cache's scales, each 256-aligned, as the old per-call allocation took them.
+  const int nkv = 4;
+  const size_t row8 = size_t(nkv) * 256;  // FP8: 1 byte an element
+  const MaterializeStagingBytes f8 = materialize_staging_bytes(4096, row8, nkv, true);
+  check(f8.kv == sparse_align(4096 * row8) && f8.scale == sparse_align(4096 * nkv * sizeof(float)) &&
+            f8.total() == 2 * f8.kv + 2 * f8.scale,
+        "materialize: FP8 K, V and their scales");
+  check(f8.total() == 8 * 1024 * 1024 + 128 * 1024, "materialize: a 4096-position FP8 chunk of 4x256 is 8.125 MiB");
+  const MaterializeStagingBytes b16 = materialize_staging_bytes(4096, 2 * row8, nkv, false);
+  check(b16.scale == 0 && b16.total() == 2 * sparse_align(4096 * 2 * row8), "materialize: binary16 has no scales");
+  const MaterializeStagingBytes odd = materialize_staging_bytes(48, 100, 3, true);
+  check(odd.kv == 4864 && odd.scale == 768 && odd.total() == 11264, "materialize: a part not a 256 multiple aligns up");
+  check(materialize_staging_bytes(0, row8, nkv, true).total() == 0 &&
+            materialize_staging_bytes(4096, 0, nkv, true).total() == 0,
+        "materialize: no positions or no row: no staging");
+  // The quote at the capacity bounds every span the session can materialize, at the widest layer's dims.
+  for (const int cap : {1, 15, 100, 4095, 4096, 4097, 1 << 20}) {
+    const size_t quoted = materialize_staging_bytes(materialize_chunk_positions(cap), row8, nkv, true).total();
+    for (const int span : {1, 16, 17, cap / 2, cap - 1, cap}) {
+      if (span <= 0 || span > cap) continue;
+      const size_t one = materialize_staging_bytes(materialize_chunk_positions(span), row8, nkv, true).total();
+      const size_t narrower = materialize_staging_bytes(materialize_chunk_positions(span), row8 / 2, nkv, true).total();
+      check(one <= quoted && narrower <= quoted,
+            "materialize: a span within the capacity, of a layer no wider, fits the quoted buffer (reused)");
+    }
+  }
+  // Shape, not the worst case: a short session quotes its own tiles, never kMaterializeChunk positions.
+  check(materialize_staging_bytes(materialize_chunk_positions(100), row8, nkv, true).total() ==
+            2 * sparse_align(112 * row8) + 2 * sparse_align(112 * nkv * sizeof(float)),
+        "materialize: a 100-position session quotes 112 positions");
+  check(materialize_staging_bytes(materialize_chunk_positions(1 << 20), row8, nkv, true).total() == f8.total(),
+        "materialize: a 1M-position session quotes one 4096-position chunk, not its whole context");
+}
+
 // checkpoint_slot_bytes counts a QSA cache's checkpoint window where alloc_state hosts it: by the cache's own device
 // part.  The sequence's scalar (the least of the tiered caches' parts) errs both ways.
 void sparse_checkpoint_follows_cache_part() {
@@ -663,6 +711,7 @@ int main() {
   sparse_qsa_checkpoint_window();
   sparse_tiers();
   sparse_bytes_one_count();
+  sparse_materialize_staging();
   sparse_checkpoint_follows_cache_part();
   sparse_qsa_shape_is_the_spec();
   sparse_page_bounce_quote();

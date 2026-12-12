@@ -30,4 +30,11 @@ inline int separate_gather_reserve_rows(bool eligible, bool measured, bool r1_sa
   return 1;  // unmeasured until phase=1: the single row only, never the multi-row buffer
 }
 
+// After a decode publish (update_paged_gather_flags) a layer's flags are the decision: multi reserves the planned rows,
+// r1 the single row, neither nothing (max_paged_gather_rows then skips the rates' reserve above for every layer).
+inline int published_gather_reserve_rows(bool r1, bool multi, int planned_rows) {
+  if (planned_rows <= 0) return 0;
+  return multi ? planned_rows : (r1 ? 1 : 0);
+}
+
 }  // namespace flyx::cuda::paged

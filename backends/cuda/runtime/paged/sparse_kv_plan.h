@@ -124,6 +124,27 @@ inline TailRingBytes tail_ring_bytes(int slots, size_t row, int nkv, bool fp8) {
   return t;
 }
 
+// The device staging SparseKvFetcher::materialize_from_pageable copies a pageable layer's exact rows through to encode
+// its Strata codes: a chunk of positions at a time (16-aligned, Strata's tiles; at most kMaterializeChunk), K's and V's
+// rows and an FP8 cache's scales.  A materialization spans no more than the session's capacity, so the chunk at the
+// capacity bounds every chunk the session takes: the dry quote (quote_paged_draft: the capacity, the widest layer)
+// and the fetcher's one reused buffer (the capacity, the layer's own dims) count it here.
+constexpr int kMaterializeChunk = 4096;
+constexpr int materialize_chunk_positions(int span) {
+  return span <= 0 ? 0 : int(std::min<int64_t>(kMaterializeChunk, (int64_t(span) + 15) / 16 * 16));
+}
+struct MaterializeStagingBytes {
+  size_t kv = 0, scale = 0;  // one plane's (K's; V's the same)
+  size_t total() const { return size_add(size_mul(2, kv), size_mul(2, scale)); }
+};
+inline MaterializeStagingBytes materialize_staging_bytes(int positions, size_t row, int nkv, bool fp8) {
+  MaterializeStagingBytes b;
+  if (positions <= 0 || row == 0) return b;
+  b.kv = sparse_align(size_mul(size_t(positions), row));
+  b.scale = fp8 ? sparse_align(size_mul(size_mul(size_t(positions), size_t(std::max(nkv, 0))), sizeof(float))) : 0;
+  return b;
+}
+
 // A QSA layer's home in page-locked memory: every position's K and V rows as its store keeps them (k_row, v_row:
 // qsa_host_k_row / qsa_host_v_row) and an FP8 cache's scales, each part as flyx_seq::host_alloc takes it.  alloc_state
 // allocates these parts and the pinned budget's split counts pinned(): one count.

@@ -10,6 +10,7 @@
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
+#include "backends/cuda/runtime/paged/pageable_stage.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 #include "backends/cuda/runtime/working_set.h"
@@ -559,7 +560,12 @@ struct PagedWeightsState {
   int multi_gather_probe_rows = 8;
   // The separately stored gate/up layers' rates (paged_separate_gather.h); the fields above are gate|up's.
   PagedGatherRates sep_gather;
-  uint8_t* pageable_decode_buf = nullptr;       // lazy VRAM scratch for staging routed pageable experts in decode
+  // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
+  // decision a later session's reserve takes (max_paged_gather_rows), not the measured rates again.
+  bool gather_flags_published = false;
+  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): held from the first round that stages
+  // until a decode publish leaves no pageable group, grown to a layer's bound for a wider round.
+  uint8_t* pageable_decode_buf = nullptr;
   size_t pageable_decode_buf_bytes = 0;
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
@@ -1510,6 +1516,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
     }
   }
   bool changed = false;
+  st.gather_flags_published = true;
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
     const auto& el = st.expert_layers[li];
     const bool want_r1 = want_r1_vec[li] != 0;
@@ -3110,6 +3117,13 @@ void bind_paged_weights(flyx_bmodel* m) {
   if (!st.from_test) {
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
     m->paged_any_pageable_decode = (rt.plan_phase() == 1u) && any_pageable_decode_model;
+    // A decode plan with no pageable group stages none: its rounds give the staging back (cudaFree waits for the
+    // rounds that read it).  A prefill publish keeps it for the next decode (pageable_stage.h).
+    if (rt.plan_phase() == 1u && !any_pageable_decode_model && st.pageable_decode_buf) {
+      CK(cudaFree(st.pageable_decode_buf));
+      st.pageable_decode_buf = nullptr;
+      st.pageable_decode_buf_bytes = 0;
+    }
   }
   if (rt.plan_phase() == 1u) {
     if (!st.from_test && !st.paged_gather_measured && !st.expert_layers.empty()) {
@@ -3282,8 +3296,7 @@ int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
     if (moe->separate_gate_up) {
       // Flags already published (a later session): they stay authoritative, whatever the prefill plan now says
       // about residency.  Before the first decode publish they are all false and the reserve below decides.
-      if (moe->paged_gather_multi) best = planned_rows;
-      else if (moe->paged_gather_r1) best = std::max(best, 1);
+      best = std::max(best, published_gather_reserve_rows(moe->paged_gather_r1, moe->paged_gather_multi, planned_rows));
       continue;
     }
     if (moe->paged_all_resident) continue;
@@ -3293,8 +3306,10 @@ int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows) {
     }
     if (moe->paged_gather_r1) any_r1 = true;
   }
-  if (best < planned_rows) {
-    if (any_r1) best = std::max(best, 1);
+  if (any_r1) best = std::max(best, 1);
+  // The measured rates decide a separate layer's reserve only until a decode publish priced it (its flags above):
+  // after that a layer the flags left off reserves nothing, whatever its class's rates would have reserved.
+  if (best < planned_rows && !st.gather_flags_published) {
     for (const auto& el : st.expert_layers) {
       best = std::max(best, reserve_separate_gather_rows_for(m, st, el, planned_rows));
       if (best >= planned_rows) break;
@@ -4383,20 +4398,32 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
     if (!rec.host_ptr() || ge.slab_bytes == 0) continue;
     if (std::find(hit_groups.begin(), hit_groups.end(), gi) == hit_groups.end()) {
       hit_groups.push_back(gi);
-      total_bytes = ((total_bytes + 255u) & ~size_t(255u)) + ge.slab_bytes;
+      total_bytes = pageable_stage_next(total_bytes, ge.slab_bytes);
     }
   }
   if (hit_groups.empty()) return;
 
   if (total_bytes > wst.pageable_decode_buf_bytes) {
+    // Grow once to the layer's bound for this round's pairs (pageable_stage.h), never per new routing.  The routes'
+    // read above synchronized `st`: the previous layers' kernels reading the old buffer are done.
+    std::vector<size_t> slabs;
+    for (const auto& ge : found->groups) {
+      if (ge.slab_bytes == 0 || ge.gpu_accessible || is_object_resident(rt, ge.tid)) continue;
+      if (!tbl.get(ge.tid).host_ptr()) continue;
+      slabs.push_back(ge.slab_bytes);
+    }
+    const size_t want = pageable_stage_capacity(wst.pageable_decode_buf_bytes, total_bytes,
+                                                pageable_stage_bound(std::move(slabs), n_pairs));
     if (wst.pageable_decode_buf) {
       CK(cudaFree(wst.pageable_decode_buf));
       wst.pageable_decode_buf = nullptr;
       wst.pageable_decode_buf_bytes = 0;
     }
-    const size_t alloc_bytes = ((total_bytes + (size_t(4) << 20) - 1) / (size_t(4) << 20)) * (size_t(4) << 20);
-    CK(cudaMalloc(reinterpret_cast<void**>(&wst.pageable_decode_buf), alloc_bytes));
-    wst.pageable_decode_buf_bytes = alloc_bytes;
+    CK(cudaMalloc(reinterpret_cast<void**>(&wst.pageable_decode_buf), want));
+    wst.pageable_decode_buf_bytes = want;
+    if (m->verbose)
+      std::fprintf(stderr, "flyx-cuda: pageable expert stage holds %.1f MiB (a round of %d pairs packs %.1f MiB)\n",
+                   double(want) / double(1 << 20), n_pairs, double(total_bytes) / double(1 << 20));
   }
 
   std::vector<const uint8_t*> patched_bases = found->baseline_bases;
@@ -4404,11 +4431,11 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
   for (int gi : hit_groups) {
     const auto& ge = found->groups[size_t(gi)];
     const auto& rec = tbl.get(ge.tid);
-    off = (off + 255u) & ~size_t(255u);
+    off = pageable_stage_align(off);
     uint8_t* dst = wst.pageable_decode_buf + off;
     m->paged->transfer_engine().copy_pageable_h2d(dst, rec.host_ptr(), ge.slab_bytes, st, /*parallel=*/true);
     patched_bases[size_t(gi)] = dst;
-    off += ge.slab_bytes;
+    off = pageable_stage_next(off, ge.slab_bytes);
   }
   // Upload patched dev_bases table on `st` (same kernel stream, strictly ordered after staged copies).
   write_paged_ptr_table(found->dev_bases, patched_bases.data(), int(patched_bases.size()), st);
