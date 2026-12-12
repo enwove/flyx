@@ -210,6 +210,10 @@ class RoundChooser {
   // Whether a round may be looked up at this context: lookup is on and not
   // resting, and the controller would not run a drafter that keeps a state.
   bool looks_up(size_t context) const;
+  // Round i runs alone, never in a round of several sessions: a tree's (launch_batch), or one of more rows than such
+  // a round holds.  (A drafter's warm-up is no tree: it may go out with other sessions' rounds, its canvas pass a
+  // sequence at a time.)
+  bool runs_alone(size_t i) const;
   // The scheduler's other choices beside the controller's round `pref` of drafter pref_drafter (candidates()): the
   // drafter's other rounds and plain decoding (an untried drafter's: its own alone), or, where plain decoding is
   // the controller's round, the narrowest round of each drafter.

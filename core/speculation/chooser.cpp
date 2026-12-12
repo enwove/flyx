@@ -171,6 +171,10 @@ double RoundChooser::shared_tokens(size_t i, bool plain) const {
   return e;
 }
 
+bool RoundChooser::runs_alone(size_t i) const {
+  return ((*widths_)[i] > 0 && spec_.is_tree(i)) || (*widths_)[i] + 1 > FLYX_MAX_ROWS;
+}
+
 void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight, std::vector<RoundCandidate>* out) {
   out->clear();
   context_ = static_cast<int>(tokens.size());
@@ -199,15 +203,10 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
     }
     if (!cycle_.empty()) return;
   }
-  // A round that runs alone: a tree's (launch_batch), or one of more rows than a round of several sessions holds.  (A
-  // drafter's warm-up is no tree: it may go out with other sessions' rounds, its canvas pass a sequence at a time.)
-  auto alone = [&](size_t i) {
-    return ((*widths_)[i] > 0 && spec_.is_tree(i)) || (*widths_)[i] + 1 > FLYX_MAX_ROWS;
-  };
   if (!cycle_.empty()) {
     const size_t i = cycle_[cycled_ % cycle_.size()];
     out->push_back({{false, i, (*widths_)[i], (*drafters_)[i]}, spec_.round_tokens(i), spec_.cost(i, context_),
-                    !alone(i), true});
+                    !runs_alone(i), true});
     return;
   }
   const bool preferred = !looked_up;  // (beside lookup rounds none of the controller's is the preferred round)
@@ -259,7 +258,7 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
                     spec_.cost(pref, context_), true, false});
   } else {
     out->push_back({{false, pref, (*widths_)[pref], pref_drafter, false}, shared_tokens(pref, plain),
-                    spec_.cost(pref, context_), !alone(pref), preferred});
+                    spec_.cost(pref, context_), !runs_alone(pref), preferred});
   }
   // Probes and a drafter's rounds that keep a state keep their exact solo choice.
   if (!forced && !spec_.keeps_state(pref)) alternates(pref, pref_drafter, untried, plain, out);
@@ -267,9 +266,6 @@ void RoundChooser::candidates(const std::vector<int32_t>& tokens, int in_flight,
 
 void RoundChooser::alternates(size_t pref, int pref_drafter, bool untried, bool plain,
                               std::vector<RoundCandidate>* out) const {
-  auto alone = [&](size_t i) {
-    return ((*widths_)[i] > 0 && spec_.is_tree(i)) || (*widths_)[i] + 1 > FLYX_MAX_ROWS;
-  };
   if (pref_drafter < 0) {
     // Plain decoding is the better round at the session's own prices.  Among several sessions' rounds a row costs
     // far less than a round of its own, so the scheduler may take a drafter's narrowest round instead.
@@ -280,7 +276,7 @@ void RoundChooser::alternates(size_t pref, int pref_drafter, bool untried, bool 
     return;
   }
   for (size_t i = 0; i < widths_->size(); ++i) {
-    if (i == pref || alone(i) || spec_.keeps_state(i)) continue;  // DV's rounds never in place of another's
+    if (i == pref || runs_alone(i) || spec_.keeps_state(i)) continue;  // DV's rounds never in place of another's
     const int d = (*drafters_)[i];
     // For an untried drafter, keep only its own widths so it still drafts once on round 1; otherwise also allow plain.
     if (d != pref_drafter && (untried || d >= 0)) continue;
