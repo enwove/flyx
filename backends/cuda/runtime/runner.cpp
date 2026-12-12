@@ -3713,6 +3713,7 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
   std::shared_lock residency(s->m->residency_mu);  // as rewind
   return guarded([&] {
     check_idle(s, true);
+    if (!s->ckp[c].valid) return -1;  // (given up by its rings' copy just now: late_copy)
     s->failed_launch.clear();
     const bool failed = s->state_unknown();
     // Older exact K/V positions survive failed appends. An unread round can wrap a drafter window
@@ -4205,6 +4206,7 @@ int snapshot_save(flyx_seq* s, int32_t c, int32_t begin, const flyx_host_pieces*
     return fail("a snapshot of this checkpoint takes " + std::to_string(need) + " bytes");
   return guarded([&] {
     check_idle(s);
+    if (!s->ckp[c].valid) return fail("no checkpoint in that slot");  // (given up by its rings' copy just now)
     if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
       paged::sync_paged_kv_pointers(s->m, s);
       for (KvBuf& kb : s->kv) {
