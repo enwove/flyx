@@ -187,12 +187,6 @@ bool rel_attn_seqs(const Pass& ps, const RelAttnBlock& a, const float* k_dyn, co
 // every position; then the out projection of every row;
 // ple_hash_seqs, ple_convolve_seqs: a PLE block's table rows of each sequence's tokens and their convolution into
 // its rows of the wide residual, through its own token window (plain decoding writes the next window).
-// abreast: the launches of n of the round's sequences on their own state (each(j, st): the j-th one's, on st),
-// between a fork from the round's stream and a join back to it: the first one's on the round's stream, each
-// other's on a stream of its own, so that the round's graph runs them side by side.  They read and write nothing
-// of one another: each its rows of the round's buffers, its own state and its own scratch.  beside false, or a
-// model without those streams (any other stack): one after the other on the round's stream.
-void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
 void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused);
 void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected);
 void ple_hash_seqs(const Pass& ps, const PleBlock& b);
@@ -378,10 +372,18 @@ inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ?
 // After a tree round's accept: its accepted path to rows 0 .. n in every cache and buffer read after it.
 void compact_path(const Pass& ps);
 
-// regions/batch.cpp: what of a gated delta net and an attention reads or writes sequence i's own state in a round of
-// several sequences, on its rows of the round's in-projection (BatchPass::v), as a round of its own runs it, on L's
-// stream: for run_batch's own blocks (gdn_rows, attn_rows: the sequences one after the other on the round's stream)
-// and the hyper-connection stack's (gdn_seqs, attn_seqs: abreast).
+// regions/batch.cpp: abreast: the launches of n of a round's sequences on their own state (each(j, st): the j-th
+// one's, on st), between a fork from the round's stream and a join back to it: the first one's on the round's stream,
+// each other's on a stream of its own, so that the round's graph runs them side by side.  They read and write
+// nothing of one another: each its rows of the round's buffers, its own state and its own scratch.  beside false, or
+// a model without those streams (BatchRounds::seq_abreast: the hyper-connection stack's models have them): one after
+// the other on the round's stream.  Every round's choice of tokens (head_rows) and the hyper-connection stack's
+// launches of a sequence (gdn_seqs, attn_seqs, its drafts).
+void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<void(size_t, cudaStream_t)>& each);
+// What of a gated delta net and an attention reads or writes sequence i's own state in a round of several
+// sequences, on its rows of the round's in-projection (BatchPass::v), as a round of its own runs it, on L's stream:
+// for run_batch's own blocks (gdn_rows, attn_rows: the sequences one after the other on the round's stream) and the
+// hyper-connection stack's (gdn_seqs, attn_seqs: abreast).
 // gdn_rounds_fit: whether every sequence's rows take gdn_round (gdn_layer's test for a round of its own);
 // gdn_seq: gdn_round into the sequence's rows of the out projection's staged input (round), else its convolution,
 // gates and recurrence into its rows of gdn_o;
