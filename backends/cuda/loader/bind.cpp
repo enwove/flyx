@@ -2374,12 +2374,17 @@ struct RuntimeShape {
   size_t gather_pool = 0, gather_lse = 0;
 };
 
+// Whether bind makes the model an offload runtime (m->offload) by the options and the load's plan: an exact layout's
+// movable weights, layers streamed, or experts mapped or left to the CPU.
+bool makes_offload_runtime(const BackendOptions& o, const LoadLayout& offload) {
+  return !o.layer_residency.empty() || !offload.stream.blocks.empty() || offload.cold.pairs || offload.direct;
+}
+
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
 // window rings and staging hold a pass's rows: alloc_state's rows_cap, the model's prefill_rows), and its prefill
 // buffers' line in the rows (prefill_rows_bytes): each the line through 256 and 1,024 rows.  offloaded: the open
-// makes the model an offload runtime (an exact layout's movable weights, layers streamed, experts mapped or left to
-// the CPU), with which its batches run a sequence at a time (serial_batch_model): its sessions hold no round of
-// several sequences' rows.  nullopt: not sized this way.
+// makes the model an offload runtime (makes_offload_runtime), with which its batches run a sequence at a time
+// (serial_batch_model): its sessions hold no round of several sequences' rows.  nullopt: not sized this way.
 std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptions bo, const flyx_open_options* opts,
                                           int ple_placement, const DraftQuants& dq, DraftQuant hc_dq,
                                           const std::vector<char>& is_mtp_blk,
@@ -2648,8 +2653,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     }
   }
   const auto& streamed = offload.stream.blocks;
-  if (movable_weights || !streamed.empty() || offload.cold.pairs || offload.direct)
-    m->offload = std::make_unique<OffloadRuntime>();
+  if (makes_offload_runtime(m->opt, offload)) m->offload = std::make_unique<OffloadRuntime>();
   bool experts_reordered = false;  // mapped experts copied in the order of a profile (expert_load_order)
   bool preordered = movable_weights && m->opt.expert_hybrid;
 #ifdef _WIN32
@@ -3858,11 +3862,8 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
       cudaGetLastError();
     }
   }
-  // As bind makes it: an exact layout's movable weights, streamed layers, or experts mapped or left to the CPU.
-  const bool offloaded =
-      !bo.layer_residency.empty() || !offload.stream.blocks.empty() || offload.cold.pairs || offload.direct;
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
-                                   is_mtp_blk, free_after_weights, offloaded)) {
+                                   is_mtp_blk, free_after_weights, makes_offload_runtime(bo, offload))) {
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;
