@@ -1393,6 +1393,8 @@ set_property(TEST qwen4exp_route APPEND PROPERTY LABELS tiny quick)
 # Appended after flyx_finish_test_labels(), so its labels are set by hand here.
 flyx_add_unit_test(seq_geometry_test core/exec/seq_geometry_test.cpp)
 add_test(NAME seq_geometry COMMAND seq_geometry_test)
+flyx_add_unit_test(fixed_objects_test core/interfaces/fixed_objects_test.cpp)
+add_test(NAME fixed_objects COMMAND fixed_objects_test)
 set_property(TEST seq_geometry APPEND PROPERTY LABELS unit quick)
 
 # The committed sessions' budget: N = max(1, --sessions), B1 (OWNER's dry build) then Bn (OFF's), sessions made never

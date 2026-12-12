@@ -2,6 +2,7 @@
 #include "models/qwen4exp/model_tree.h"
 
 #include <algorithm>
+#include <tuple>
 #include <utility>
 
 #include "core/interfaces/op_sizing.h"
@@ -360,7 +361,17 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
   t.hidden = d.hidden;
   t.vocab = d.vocab;
   Reader rd(d, &t);
+  if (d.n_states > 0 && d.states) t.states.assign(d.states, d.states + d.n_states);
   auto done = [&](bool ok) {
+    // Every unpaged state the trunk names is the description's, of the kind its block reads: its fixed object's floor
+    // and identity are that state's.
+    for (const TrunkLayer& L : t.layers)
+      for (const auto& [state, kind, what] : {std::tuple{L.gdn_state, int(FLYX_STATE_GDN), "GDN"},
+                                              std::tuple{L.index_state, int(FLYX_STATE_INDEXER), "INDEXER"},
+                                              std::tuple{L.ple_state, int(FLYX_STATE_PLE), "PLE"}})
+        if (state >= 0 && (size_t(state) >= t.states.size() || t.states[size_t(state)].kind != kind))
+          rd.fail("layer " + std::to_string(L.layer) + ": state " + std::to_string(state) + " is no FLYX_STATE_" +
+                  what + " of the description");
     if (!ok || !rd.ok()) {
       if (err) *err = "qwen4 trunk: " + rd.error();
       return false;
@@ -759,6 +770,19 @@ bool read_qwen4_round(const flyx_model_desc& d, std::span<const flyx_node> progr
   return true;
 }
 
+uint64_t fixed_state_floor_bytes(const flyx_state& st) {
+  switch (st.kind) {
+    case FLYX_STATE_GDN: {
+      const uint64_t values = u(st.nv) * u(st.dv);
+      return (values * u(st.dk) + u(st.conv - 1) * (2 * u(st.nk) * u(st.dk) + values)) * sizeof(float);
+    }
+    case FLYX_STATE_PLE:
+      return (u(st.conv - 1) * u(st.channels) + u(st.width)) * sizeof(float);
+    default:
+      return 0;  // an indexer's keys, a K/V cache: the backend's store
+  }
+}
+
 Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& trunk, const ManifestRequest& req,
                                       const ManifestGenOptions& opts, const interfaces::TreePlacementSpec* placement) {
   Qwen4Manifest out;
@@ -906,6 +930,37 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   }
   drop_objects(out.gen, drop);
   stamp_native_indexers(trunk, out.kv_home, req.kv_fp8, &out.gen.manifest);
+
+  // The session's own state as fixed objects: identity and floor, never planned (ResourceManifest::fixed_objects).
+  interfaces::ResourceManifest& fm = out.gen.manifest;
+  auto fixed = [&](const TrunkLayer& L, ObjectKind kind, int part, int state, const std::string& what) {
+    interfaces::ResourceObject o;
+    o.name = "L" + std::to_string(L.layer) + " " + what + " (state " + std::to_string(state) + ", fixed)";
+    o.kind = kind;
+    o.owner = {interfaces::OwnerKind::visit, L.layer};
+    o.part = part;
+    o.session_id = req.session_id;
+    o.state = state;
+    o.bytes = state >= 0 && size_t(state) < trunk.states.size() ? fixed_state_floor_bytes(trunk.states[size_t(state)])
+                                                                 : 0;
+    fm.add_fixed_object(std::move(o));
+  };
+  for (const TrunkLayer& L : trunk.layers) {
+    if (L.gdn_state >= 0) fixed(L, ObjectKind::recurrent_state, 0, L.gdn_state, "GDN state");
+    if (L.ple_state >= 0) fixed(L, ObjectKind::recurrent_state, 1, L.ple_state, "PLE history");
+    if (out.kv_home[size_t(L.layer)] == Qwen4KvHome::hosted_qsa) {
+      fixed(L, ObjectKind::kv_exact, 0, L.kv_state, "hosted QSA K");
+      fixed(L, ObjectKind::kv_exact, 1, L.kv_state, "hosted QSA V");
+    }
+    if (L.index_state >= 0) fixed(L, ObjectKind::kv_exact, 2, L.index_state, "indexer keys");
+  }
+  std::string why = interfaces::fixed_objects_refusal(fm);
+  if (why.empty()) why = interfaces::fixed_objects_quote_refusal(fm, g);
+  if (!why.empty()) {
+    out.gen = interfaces::GeneratedManifest{};
+    out.gen.manifest.refusal = why;
+    out.kv_home.assign(trunk.layers.size(), Qwen4KvHome::none);
+  }
   return out;
 }
 
@@ -921,6 +976,8 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     return out;
   }
   const interfaces::ResourceManifest& man = q.gen.manifest;
+  // First: a fixed object among the planned ones would be paid twice (the plan's budget and the session's quote).
+  if (std::string why = interfaces::fixed_objects_refusal(man); !why.empty()) refuse(why);
   const bool decode = req.phase == ManifestPhase::decode;
   auto add = [&](std::string what, uint64_t bytes, bool known, std::string payer) {
     out.entries.push_back({std::move(what), bytes, known, std::move(payer)});
@@ -1017,6 +1074,14 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     const int want_objects = home(L) == Qwen4KvHome::paged_object ? 2 : 0;
     if (objects != want_objects)
       refuse(at + ": " + std::to_string(objects) + " kv_exact objects, " + std::to_string(want_objects) + " expected");
+    int fixed_kv = 0;
+    for (const auto& o : man.fixed_objects)
+      fixed_kv += o.kind == ObjectKind::kv_exact && o.owner.kind == interfaces::OwnerKind::visit &&
+                  o.owner.index == L.layer && o.state == L.kv_state && (o.part == 0 || o.part == 1) && o.bytes == 0;
+    const int want_fixed = home(L) == Qwen4KvHome::hosted_qsa ? 2 : 0;
+    if (fixed_kv != want_fixed)
+      refuse(at + ": " + std::to_string(fixed_kv) + " fixed K/V objects of its cache, " + std::to_string(want_fixed) +
+             " expected (a hosted cache's K and V are the session's own; a paged or arena cache's never fixed)");
     switch (home(L)) {
       case Qwen4KvHome::paged_object:
         add(at, bytes, true,
@@ -1030,7 +1095,8 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
       case Qwen4KvHome::hosted_qsa:
         add(at + " (hosted QSA)", 0, false,
             "device cells: flyx_seq_size.unpaged_device; every position: flyx_seq_size.host (pinned host store); "
-            "fetches: qsa_round_bytes a round row, qsa_prompt_bytes a prompt row (no manifest object)");
+            "fetches: qsa_round_bytes a round row, qsa_prompt_bytes a prompt row (its K and V fixed objects only: "
+            "never planned or priced again)");
         break;
       case Qwen4KvHome::none:
         refuse(at + ": no home in a generated manifest");
@@ -1058,13 +1124,39 @@ Qwen4Ledger reconcile_qwen4_manifest(const Qwen4Manifest& q, const Qwen4Trunk& t
     }
   }
 
-  // Unpaged states, the HC carry and the round graph: the session arena, none of them a manifest object.
+  // Unpaged states, the HC carry and the round graph: the session arena, none of them a planned object.  Each state is
+  // exactly one fixed object (its state, its layer's visit, its floor), paid by the session's quote alone.
+  size_t fixed_states = 0;
   for (const TrunkLayer& L : t.layers)
     for (const auto& [state, what] : {std::pair{L.gdn_state, "GDN state"}, std::pair{L.index_state, "indexer state"},
-                                      std::pair{L.ple_state, "PLE state"}})
-      if (state >= 0)
-        add("layer " + std::to_string(L.layer) + " " + what + " (state " + std::to_string(state) + ")", 0, false,
-            "flyx_seq_size.unpaged_device (the session arena; no manifest object)");
+                                      std::pair{L.ple_state, "PLE state"}}) {
+      if (state < 0) continue;
+      const std::string at = "layer " + std::to_string(L.layer) + " " + what + " (state " + std::to_string(state) + ")";
+      const interfaces::ResourceObject* fo = nullptr;
+      int n = 0;
+      for (const auto& o : man.fixed_objects) {
+        if (o.state != state) continue;
+        fo = &o;
+        ++n;
+      }
+      const uint64_t floor =
+          size_t(state) < t.states.size() ? fixed_state_floor_bytes(t.states[size_t(state)]) : uint64_t(0);
+      if (n != 1 || !fo || fo->owner.kind != interfaces::OwnerKind::visit || fo->owner.index != L.layer ||
+          fo->bytes != floor || fo->session_id != req.session_id)
+        refuse(at + ": " + std::to_string(n) + " fixed objects, one of its layer's visit, floor " +
+               std::to_string(floor) + " B and the request's session expected");
+      else
+        ++fixed_states;
+      add(at, 0, false,
+          "flyx_seq_size.unpaged_device (the session arena): the fixed object '" + (fo ? fo->name : std::string("?")) +
+              "' (never planned or priced again)");
+    }
+  // Nothing else is fixed: the states above and the hosted caches' K and V (two a cache).
+  size_t hosted = 0;
+  for (const TrunkLayer& L : t.layers) hosted += L.attention && home(L) == Qwen4KvHome::hosted_qsa;
+  if (man.fixed_objects.size() != fixed_states + 2 * hosted)
+    refuse(std::to_string(man.fixed_objects.size()) + " fixed objects, " + std::to_string(fixed_states + 2 * hosted) +
+           " expected (each unpaged state once, a hosted cache's K and V)");
   if (t.hc)
     add("HC carry (hc_wide, hc_norm, hc_inject)", q.hc_pass_carry_bytes, true,
         "flyx_seq_size.unpaged_device (the session arena; estimate)");

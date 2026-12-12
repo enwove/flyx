@@ -27,6 +27,9 @@
 //   - an attention visit's K/V the session does not page (its arena, or a hosted QSA cache);
 //   - a decode round's CUDA graph: its room is flyx_seq_size.unpaged_device's, so no graph object (one payer).
 // No ShortConv or recurrent_state objects are declared for them, and no 2-bit draft K/V.
+// The GDN, indexer and PLE states, and a hosted QSA cache's K and V, are the manifest's fixed objects instead
+// (ResourceManifest::fixed_objects: identity and floor only, never planned, mapped or priced; the session's own quote
+// is their one payer), which reconcile_qwen4_manifest holds one to a state, with its layer's visit and floor.
 #pragma once
 
 #include <cstdint>
@@ -100,6 +103,8 @@ struct Qwen4Trunk {
   std::vector<int> kv_cache_layer;
   bool q8_inputs = false;          // some trunk weight takes 8-bit inputs (FLYX_ACT_Q8 / MXFP8_Q8)
   int program_taps = 0, program_contexts = 0;  // TAP / CONTEXT nodes the program holds (no-spec: none)
+  // The description's states (flyx_model_desc::states, by index), as read: the fixed objects' floors are theirs.
+  std::vector<flyx_state> states;
   // Set by read_qwen4_round: the no-spec round program runs this trunk's blocks, the head on every row, ACCEPT of
   // width 0 and COMMIT.  A decode manifest is refused without it.
   bool round_read = false;
@@ -151,6 +156,13 @@ struct Qwen4Manifest {
 // carve_prefill_workspace).  Items name each piece; `exact` lists nothing (every piece is an estimate).
 interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int rows, bool prefill);
 
+// The floor, in bytes, of the session state `st` as a fixed object (ResourceObject::fixed): the committed content its
+// ABI layout names, in float32 as both backends keep it (CUDA alloc_state and checkpoint_slot_bytes, cpu_ref's
+// recurrent state): a gated delta net's state [nv][dv][dk] and convolution window [conv - 1][2 nk dk + nv dv], a PLE
+// history's conv - 1 rows of channels and its width token IDs.  0 for an indexer's keys and a K/V cache, whose store
+// (precision, grouping, a hosted store's packing) is the backend's alone, and for every other kind.
+uint64_t fixed_state_floor_bytes(const flyx_state& st);
+
 // The manifest of a bound session (request.kv_geometry), Mode A (one step a layer visit), pass by pass:
 //   - prefill: the request's rows in passes from pos_begin (0: a fresh prompt; > 0: a continuation), K/V written at
 //     the absolute positions [pos_begin, pos_begin + rows);
@@ -168,6 +180,12 @@ interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int row
 // different budgets apart) is named on its visit's steps (ResourceManifest::kv_indexers, ResourceStep::kv_indexer),
 // whatever its cache's home, and a paged full-context cache's exact K/V uses state the positions the step's rows read
 // in place (read_in_place_bytes) once they read fewer than they see.  No 2-bit draft is declared for it.
+// Every GDN, indexer and PLE state of the trunk, and each hosted QSA cache's K and V, is a fixed object of the session
+// (ResourceManifest::fixed_objects, owner its layer's visit, key scoped to req.session_id): GDN state and PLE history
+// recurrent_state parts 0 and 1, a hosted cache's K and V kv_exact parts 0 and 1 (the identity its paged planes would
+// have), an indexer's keys kv_exact part 2; the same objects whatever the phase, pass or paged_kv mode (none of them is
+// ever in the slots).  The manifest is refused when they do not stand (interfaces::fixed_objects_refusal) or when
+// their floor is past the geometry's own quote (interfaces::fixed_objects_quote_refusal).
 Qwen4Manifest generate_qwen4_manifest(const interfaces::ModuleNode& tree, const Qwen4Trunk& trunk,
                                       const interfaces::ManifestRequest& request,
                                       const interfaces::ManifestGenOptions& options,

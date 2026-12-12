@@ -14,7 +14,9 @@
 //                                               cannot carry: no capacity, a home that is 0 or no FLYX_KV_HOME_*, or a
 //                                               cache count other than the answer's.  The answer's hosted-cache fetch
 //                                               quote (qsa_round_bytes, qsa_prompt_bytes) is carried as the geometry's
-//                                               price, outside its identity (kv_geometry_key.h).  Its freshness is the
+//                                               price, and its own quote (unpaged_device, host) as what pays for the
+//                                               fixed objects, both outside its identity (kv_geometry_key.h).
+//                                               Its freshness is the
 //                                               ask's: LoadKvGeometry asks again only on a new model or layout, so a
 //                                               caller that wants the backend's later measurements of the same layout
 //                                               asks query_seq_geometry itself (the connection point).
@@ -100,6 +102,10 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   // identity, so a fresher quote of the same layout rebinds nothing; the planner's caches key it apart.
   g.hosted_round_row_bytes = size.qsa_round_bytes;
   g.hosted_prompt_row_bytes = size.qsa_prompt_bytes;
+  // The same build's own quote, outside identity and price: what pays for the manifest's fixed objects (the session's
+  // GDN, indexer and PLE states, a hosted cache's cells and store), held to their floor by fixed_objects_quote_refusal.
+  g.own_device_bytes = size.unpaged_device;
+  g.own_host_bytes = size.host;
   *out = std::move(g);
   return true;
 }

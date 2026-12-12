@@ -10,6 +10,9 @@
 //     ABI 90 ordinal a session's geometry is indexed by), never its mixer's place (GDN layers count there);
 //   - no 2-bit draft K/V and no recurrent_state objects: K/V exact on attention visits only (visit = layer), the GDN,
 //     indexer and PLE states unpaged;
+//   - those states (and a hosted QSA cache's K and V) as the session's fixed objects (check_fixed_objects): one each,
+//     floors from the description, session-scoped keys stable across the session's manifests, never planned, held to
+//     the session's own quote, reconciled by the ledger (tampered lists refused), states of another kind refused;
 //   - prefill: absolute positions on every step of a continuation (pos_begin > 0) with a short last pass, and a fresh
 //     prompt's K/V with nothing valid before it;
 //   - decode: open()'s round program read against the trunk (and tampered ones refused), one-row rounds at live
@@ -2056,6 +2059,214 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
   }
 }
 
+// The session's own state as fixed objects (ResourceManifest::fixed_objects), never planned: every GDN, indexer and PLE
+// state once, of its layer's visit, its floor recomputed here from the description alone (float32 state and window, PLE
+// history rows and IDs; indexer keys 0), keys scoped to the session and the same in every manifest of it (phases,
+// passes, positions, paged_kv modes), none of them among the planned objects, whose keys and bytes they leave as they
+// were; a hosted QSA cache adds its K and V (the keys its paged planes have); the floor held to the session's own quote
+// (refused past it, unchecked without one); the ledger names each with its payer once and refuses a tampered list; the
+// reader refuses a state of another kind; and open()'s Decoder carries the same fixed objects.
+uint64_t floor_from_desc(const flyx_state& st) {
+  if (st.kind == FLYX_STATE_GDN)
+    return 4ull * (uint64_t(st.nv) * st.dv * st.dk + uint64_t(st.conv - 1) * (2ull * st.nk * st.dk + uint64_t(st.nv) * st.dv));
+  if (st.kind == FLYX_STATE_PLE) return 4ull * (uint64_t(st.conv - 1) * st.channels + uint64_t(st.width));
+  return 0;
+}
+
+std::map<uint64_t, std::string> fixed_keys(const ResourceManifest& man) {
+  std::map<uint64_t, std::string> out;
+  for (const ResourceObject& o : man.fixed_objects) out[o.key] = o.name + "/" + std::to_string(o.bytes);
+  return out;
+}
+
+void check_fixed_objects(const std::string& m, const flyx_model_desc& d, const std::vector<flyx_node>& program,
+                         const Qwen4Trunk& t, const ModuleNode& tree, const interfaces::Model& model) {
+  const std::string at = m + ": fixed objects";
+  const Geometry geo = session(t, kTinyCtx);
+  const ManifestRequest pre = bound(continuation(37, 16, 11), geo);
+  const Qwen4Manifest q = generate_qwen4_manifest(tree, t, pre, ManifestGenOptions{});
+  check(!q.refused(), at + ": the prefill generates: " + q.reason());
+  if (q.refused()) return;
+  const ResourceManifest& man = q.gen.manifest;
+
+  // One a state, of its layer's visit, its floor the description's, its kind and part as the generator names them.
+  size_t want = 0;
+  uint64_t floor = 0;
+  bool each = true;
+  for (const TrunkLayer& L : t.layers) {
+    for (const auto& [state, kind, part] : {std::tuple{L.gdn_state, ObjectKind::recurrent_state, 0},
+                                            std::tuple{L.ple_state, ObjectKind::recurrent_state, 1},
+                                            std::tuple{L.index_state, ObjectKind::kv_exact, 2}}) {
+      if (state < 0) continue;
+      ++want;
+      floor += floor_from_desc(d.states[state]);
+      int n = 0;
+      for (const ResourceObject& o : man.fixed_objects)
+        n += o.state == state && o.kind == kind && o.part == part && o.owner.kind == OwnerKind::visit &&
+             o.owner.index == L.layer && o.bytes == floor_from_desc(d.states[state]) && o.fixed && o.persistent &&
+             o.scope == interfaces::ObjectScope::session;
+      each = each && n == 1;
+    }
+  }
+  check(each && man.fixed_objects.size() == want && want == t.unpaged_states.size() && want > 0,
+        at + ": each GDN, indexer and PLE state once, its layer's visit and its floor (" + std::to_string(want) + ")");
+  check(man.fixed_floor_bytes() == floor && floor > 0, at + ": the floor is the description's (" +
+                                                           std::to_string(floor) + " B)");
+  if (floor == 0) return;
+  check(interfaces::fixed_objects_refusal(man).empty(), at + ": the list stands");
+  bool none_planned = true;
+  for (const ResourceObject& o : man.objects)
+    none_planned = none_planned && !o.fixed && !(o.kind == ObjectKind::recurrent_state) &&
+                   !(o.kind == ObjectKind::kv_exact && o.part == 2);
+  check(none_planned, at + ": none among the planned objects (no recurrent_state, no indexer keys there)");
+
+  // The planned objects are what they were without them: the fixed list cleared leaves the same keys and bytes, and the
+  // whole manifest's planned bytes do not count a fixed byte (one allocation, one payer).
+  {
+    uint64_t planned = 0;
+    for (const ResourceObject& o : man.objects) planned += o.bytes;
+    ResourceManifest bare = man;
+    bare.fixed_objects.clear();
+    uint64_t bare_planned = 0;
+    for (const ResourceObject& o : bare.objects) bare_planned += o.bytes;
+    check(keyed(bare, true) == keyed(man, true) && keyed(bare, false) == keyed(man, false) && planned == bare_planned,
+          at + ": the planned objects' keys and bytes are untouched by them");
+  }
+
+  // The same objects in every manifest of the session: other passes, positions, a decode round, an OFF quote.
+  const auto keys = fixed_keys(man);
+  auto off = std::make_shared<SessionKvGeometry>(*geo);
+  off->cache_home.assign(off->cache_home.size(), KvHome::arena);
+  off->paged_kv_mode = PagedKvMode::off;
+  for (const auto& [what, r] : {std::pair{"a fresh prompt", bound(continuation(48, 48, 0), geo)},
+                                std::pair{"one pass", bound(continuation(37, 0, 11), geo)},
+                                std::pair{"a decode round", bound(round_at(48, kTinyCtx), geo)},
+                                std::pair{"the capacity round", bound(round_at(0, kTinyCtx), geo)},
+                                std::pair{"an OFF session's prefill", bound(continuation(37, 16, 11), Geometry(off))},
+                                std::pair{"an OFF session's round", bound(round_at(48, kTinyCtx), Geometry(off))}}) {
+    const Qwen4Manifest o = generate_qwen4_manifest(tree, t, r, ManifestGenOptions{});
+    check(!o.refused() && fixed_keys(o.gen.manifest) == keys,
+          at + ": " + what + " names the same fixed objects (keys, names, floors): " + o.reason());
+  }
+
+  // Keys scoped to the session: another session's are disjoint, its own the same across its manifests.
+  {
+    ManifestRequest s1 = pre, s2 = pre;
+    s1.session_id = 1;
+    s2.session_id = 2;
+    const Qwen4Manifest a = generate_qwen4_manifest(tree, t, s1, ManifestGenOptions{});
+    const Qwen4Manifest b = generate_qwen4_manifest(tree, t, s2, ManifestGenOptions{});
+    ManifestRequest s1r = bound(round_at(48, kTinyCtx), geo);
+    s1r.session_id = 1;
+    const Qwen4Manifest ar = generate_qwen4_manifest(tree, t, s1r, ManifestGenOptions{});
+    bool disjoint = !a.refused() && !b.refused();
+    for (const auto& [k, v] : fixed_keys(a.gen.manifest)) disjoint = disjoint && !fixed_keys(b.gen.manifest).count(k);
+    for (const auto& [k, v] : fixed_keys(a.gen.manifest)) disjoint = disjoint && !keys.count(k);
+    bool sessions = true;
+    for (const ResourceObject& o : a.gen.manifest.fixed_objects) sessions = sessions && o.session_id == 1;
+    check(disjoint && sessions && fixed_keys(ar.gen.manifest) == fixed_keys(a.gen.manifest),
+          at + ": keys scoped to the session (1 and 2 disjoint, 0 apart; session 1's the same at a round)");
+  }
+
+  // A hosted QSA cache: its K and V are fixed objects too, with the keys its paged planes have; nothing else changes.
+  for (const TrunkLayer& H : t.layers) {
+    if (!H.qsa) continue;
+    const std::string hat = at + ": hosted QSA on layer " + std::to_string(H.layer);
+    const ManifestRequest r = bound(round_at(48, kTinyCtx), with_home(geo, H.kv_cache, KvHome::hosted_qsa));
+    const Qwen4Manifest h = generate_qwen4_manifest(tree, t, r, ManifestGenOptions{});
+    const Qwen4Manifest p = generate_qwen4_manifest(tree, t, bound(round_at(48, kTinyCtx), geo), ManifestGenOptions{});
+    if (h.refused() || p.refused()) {
+      check(false, hat + ": generates: " + h.reason() + p.reason());
+      continue;
+    }
+    std::map<uint64_t, std::string> planes;
+    for (const ResourceObject& o : p.gen.manifest.objects)
+      if (o.kind == ObjectKind::kv_exact && o.owner.index == H.layer) planes[o.key] = o.name;
+    int hosted = 0;
+    bool same_keys = true;
+    for (const ResourceObject& o : h.gen.manifest.fixed_objects) {
+      if (o.kind != ObjectKind::kv_exact || o.part > 1) continue;
+      ++hosted;
+      same_keys = same_keys && planes.count(o.key) && o.state == H.kv_state && o.bytes == 0 &&
+                  o.owner.index == H.layer;
+    }
+    check(hosted == 2 && same_keys && planes.size() == 2 && h.gen.manifest.fixed_objects.size() == want + 2,
+          hat + ": its K and V fixed (floor 0: the backend's store), the keys of its paged planes");
+    const Qwen4Ledger led = reconcile_qwen4_manifest(h, t, r, ple_disk());
+    check(led.ok && h.gen.manifest.fixed_floor_bytes() == floor, hat + ": the ledger reconciles it: " + led.reason);
+  }
+
+  // The session's own quote pays for them: past it refused (one would be unpaid), at it or unstated not.
+  for (const auto& [own, refused] : {std::pair{floor - 1, true}, std::pair{floor, false}, std::pair{uint64_t(0), false},
+                                     std::pair{floor * 1000, false}}) {
+    auto g = std::make_shared<SessionKvGeometry>(*geo);
+    g->own_device_bytes = own / 2;
+    g->own_host_bytes = own - own / 2;
+    const Qwen4Manifest o = generate_qwen4_manifest(tree, t, bound(continuation(37, 16, 11), Geometry(g)),
+                                                    ManifestGenOptions{});
+    check(o.refused() == refused && (!refused || refused_with(o, "own quote")),
+          at + ": a session quote of " + std::to_string(own) + " B " + (refused ? "refused" : "taken") + ": " +
+              o.reason());
+    // The quote is neither identity nor price: the planned objects are the unquoted session's.
+    if (!refused) check(keyed(o.gen.manifest, false) == keyed(man, false), at + ": the quote changes no object");
+  }
+
+  // The ledger: each state's line names its fixed object and the payer, bytes 0 (the backend's count), the floor once.
+  const Qwen4Ledger led = reconcile_qwen4_manifest(q, t, pre, ple_disk());
+  size_t named = 0;
+  for (const auto& e : led.entries) named += has(e.payer, "fixed object") && has(e.payer, "unpaged_device") && !e.known;
+  check(led.ok && named == want && q.gen.manifest.fixed_floor_bytes() == floor,
+        at + ": the ledger names each once with its payer and the floor apart: " + led.reason);
+  // Counterexamples the ledger refuses: a fixed object listed among the planned (a second payer), one missing, one of
+  // another session, one of another floor.
+  auto tampered = [&](const std::string& what, const std::function<void(Qwen4Manifest*)>& edit,
+                      const std::string& because) {
+    Qwen4Manifest bad = q;
+    edit(&bad);
+    const Qwen4Ledger l = reconcile_qwen4_manifest(bad, t, pre, ple_disk());
+    check(!l.ok && has(l.reason, because), at + ": " + what + " refused: " + l.reason);
+  };
+  tampered("one among the planned objects", [](Qwen4Manifest* b) {
+    ResourceObject o = b->gen.manifest.fixed_objects.back();
+    b->gen.manifest.fixed_objects.pop_back();
+    o.id = int(b->gen.manifest.objects.size());
+    b->gen.manifest.objects.push_back(o);
+  }, "is fixed but listed among the planned");
+  tampered("one missing", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects.pop_back(); }, "fixed objects");
+  tampered("one of another session", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects[0].session_id = 7; },
+           "fixed objects");
+  tampered("one of another floor", [](Qwen4Manifest* b) { b->gen.manifest.fixed_objects[0].bytes += 4; },
+           "fixed objects");
+  {
+    ResourceManifest twice = man;
+    ResourceObject o = twice.fixed_objects.front();
+    o.id = int(twice.objects.size());
+    twice.objects.push_back(o);
+    check(has(interfaces::fixed_objects_refusal(twice), "listed among the planned"),
+          at + ": a fixed object among the planned objects is refused by the list's own check");
+  }
+
+  // The reader: a block's state of another kind is refused (its floor and identity would be another state's).
+  for (const TrunkLayer& L : t.layers) {
+    const int s = L.gdn_state >= 0 ? L.gdn_state : L.index_state >= 0 ? L.index_state : L.ple_state;
+    if (s < 0) continue;
+    std::vector<flyx_state> states(d.states, d.states + d.n_states);
+    states[size_t(s)].kind = FLYX_STATE_KV;
+    flyx_model_desc bad = d;
+    bad.states = states.data();
+    Qwen4Trunk tb;
+    std::string err;
+    check(!models::qwen4exp::read_qwen4_trunk(bad, program, &tb, &err) && has(err, "is no FLYX_STATE_"),
+          at + ": the reader refuses state " + std::to_string(s) + " of another kind: " + err);
+    break;
+  }
+
+  // open()'s Decoder (the production route) carries the same fixed objects.
+  const GeneratedManifest got = model.generate_tree_manifest(pre);
+  check(got.manifest.refusal.empty() && fixed_keys(got.manifest) == keys,
+        at + ": open()'s Decoder names the same fixed objects: " + got.manifest.refusal);
+}
+
 void run_model(const std::string& path, const std::string& name, bool real) {
   ModelFile file;
   std::string error;
@@ -2145,6 +2356,7 @@ void run_model(const std::string& path, const std::string& name, bool real) {
     check(plain_ok, name + " (three caches): plain attention beside QSA: a selection on the QSA steps only");
   }
   check_native_pricing(name, d, program, t, tree, real ? 8192 : kTinyCtx);
+  check_fixed_objects(name, d, program, t, tree, *model);
   if (real) {
     // The local session: --ctx 8192 --kv 16 --no-spec --ple disk --ple-hot-mb 0 --no-vision (the geometry as given).
     check_decode(name, t, tree, 8192, false, true);

@@ -97,6 +97,16 @@ struct ResourceObject {
   // Prefix [0, prior_host_valid_bytes) already valid in host memory before step 0 of this manifest (e.g.
   // persistent KV/ShortConv written back by earlier chunks or decode turns before a continuation prefill pass).
   uint64_t prior_host_valid_bytes = 0;
+  // A fixed object (listed in ResourceManifest::fixed_objects, never in `objects`): session state the backend
+  // allocates with the session's build at an address it alone holds for the session's life (its own device memory or
+  // its host store), never in the paged slots.  It is named for identity and accounting only: no step uses it, no walk,
+  // plan or VMM mapping places or moves it, and no budget deducts it, because the session's own quote (flyx_seq_size:
+  // unpaged_device and host) already holds it: one allocation, one payer.  Its `bytes` is the model's floor from the
+  // description (the committed content the state's ABI layout names), never more than the backend allocates; 0 where
+  // the layout is the backend's alone (a store's precision, grouping or compression).
+  bool fixed = false;
+  // The description state (flyx_model_desc::states index) a fixed object is the backend's allocation of; -1: none.
+  int state = -1;
 };
 
 inline uint64_t default_object_key(ObjectKind kind, ObjectOwner owner, int part) {
@@ -201,6 +211,26 @@ struct ResourceManifest {
     objects.push_back(std::move(o));
     return objects.back().id;
   }
+  // The session's fixed objects (ResourceObject::fixed), apart from `objects` so that nothing which walks, prices,
+  // places or maps `objects` ever sees them.  Their ids number this list (0..n-1), never `objects`; a StepUse never
+  // names one.  Keys share one space with `objects` (no key in both).
+  std::vector<ResourceObject> fixed_objects;
+  int add_fixed_object(ResourceObject o) {
+    o.id = int(fixed_objects.size());
+    o.fixed = true;
+    o.scope = default_object_scope(o.kind);
+    o.persistent = true;
+    if (o.scope != ObjectScope::session) o.session_id = 0;
+    if (o.key == 0) o.key = scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
+    fixed_objects.push_back(std::move(o));
+    return fixed_objects.back().id;
+  }
+  // The model's floor of every fixed object together (what the session's own quote must at least hold for them).
+  uint64_t fixed_floor_bytes() const {
+    uint64_t sum = 0;
+    for (const ResourceObject& o : fixed_objects) sum += o.bytes;
+    return sum;
+  }
   // Non-empty: the model refuses this request (its first reason) and states no objects or steps for it.  Empty with no
   // objects: the model declares no manifest.  Nothing is priced, walked or published from a refused manifest.
   std::string refusal;
@@ -271,6 +301,12 @@ struct SessionKvGeometry {
   bool has_hosted_cache() const {
     return std::find(cache_home.begin(), cache_home.end(), KvHome::hosted_qsa) != cache_home.end();
   }
+  // ---- Neither identity nor price: the dry build's own quote of the session (flyx_seq_size.unpaged_device and .host,
+  // read with the geometry, core/exec/seq_geometry.h), what the session allocates outside the paged slots.  It already
+  // pays for the manifest's fixed objects (ResourceManifest::fixed_objects), which fixed_objects_quote_refusal holds
+  // their floor to.  0 both: not stated (a handmade geometry, or a backend that sizes no session: cpu_ref). ----
+  uint64_t own_device_bytes = 0;
+  uint64_t own_host_bytes = 0;
   // The bytes the hosted caches fetch for the rows at positions [pos, pos + rows): each row at or past `dense_prefix`
   // (the rows before it run dense on device cells; 0: every row fetches) at the decode or the prompt quote.  The old
   // chooser's clamp(length - qsa_sink, 0, R) and after_sink, counted once for the whole model, never per layer.
@@ -296,6 +332,46 @@ inline std::string paged_kv_off_refusal(const SessionKvGeometry& g) {
     }
   }
   return "";
+}
+
+// Why a manifest's fixed objects (ResourceManifest::fixed_objects) cannot stand: "" when they can.  A fixed object
+// listed among `objects` (where walks, plans, budgets and the paged slots would take it a second time), one in
+// fixed_objects that is not fixed, not the session's or not persistent, without its description state, numbered out of
+// its list, or a key named twice (in either list) are refused.
+inline std::string fixed_objects_refusal(const ResourceManifest& m) {
+  for (const ResourceObject& o : m.objects)
+    if (o.fixed) return "object " + std::to_string(o.id) + " (" + o.name + ") is fixed but listed among the planned "
+                        "objects: a fixed object is the session's own allocation, never planned, mapped or priced again";
+  std::vector<uint64_t> keys;
+  keys.reserve(m.objects.size() + m.fixed_objects.size());
+  for (const ResourceObject& o : m.objects) keys.push_back(o.key);
+  for (size_t i = 0; i < m.fixed_objects.size(); ++i) {
+    const ResourceObject& o = m.fixed_objects[i];
+    const std::string at = "fixed object " + std::to_string(i) + " (" + o.name + ")";
+    if (!o.fixed) return at + ": not marked fixed";
+    if (o.id != int(i)) return at + ": id " + std::to_string(o.id) + " outside its list's numbering";
+    if (o.scope != ObjectScope::session) return at + ": not the session's (a fixed object lives and dies with it)";
+    if (!o.persistent) return at + ": not persistent (the session keeps it across requests)";
+    if (o.state < 0) return at + ": names no description state (the backend's allocation it stands for)";
+    keys.push_back(o.key);
+  }
+  std::sort(keys.begin(), keys.end());
+  if (std::adjacent_find(keys.begin(), keys.end()) != keys.end())
+    return "an object key named twice among the planned and fixed objects";
+  return "";
+}
+
+// Why the session's own quote cannot hold a manifest's fixed objects: "" when it can, or when the geometry states no
+// quote (own_device_bytes and own_host_bytes 0).  The fixed objects are paid by that quote alone, so their floor past it
+// means the quote leaves a state out (or the model's floor is wrong): either way one of them would be unpaid.
+inline std::string fixed_objects_quote_refusal(const ResourceManifest& m, const SessionKvGeometry* g) {
+  if (!g || (g->own_device_bytes == 0 && g->own_host_bytes == 0)) return "";
+  const uint64_t floor = m.fixed_floor_bytes();
+  const uint64_t own = g->own_device_bytes + g->own_host_bytes;
+  if (floor <= own) return "";
+  return "fixed objects: their floor " + std::to_string(floor) + " B is past the session's own quote " +
+         std::to_string(own) + " B (unpaged_device " + std::to_string(g->own_device_bytes) + " + host " +
+         std::to_string(g->own_host_bytes) + "), which alone pays for them";
 }
 
 struct ManifestRequest {
