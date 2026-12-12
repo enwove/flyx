@@ -9957,6 +9957,115 @@ void explicit_program_order_overrides_option() {
   api->close(m);
 }
 
+// expert_load_caches (docs/server.md): a movable mapped layer's device-resident expert pages take pinned host copies at
+// load by default (cache_movable_pages) and none under 0, where the load makes the move streams alone; a demotion then
+// still moves them, copying them to the host as it goes.  The sizes put every plane's expert stride on a multiple of
+// half a 2 MiB page, so two of four experts make a legal resident prefix.
+void expert_load_caches_option() {
+  if (!vmm_supported() || !expert_pages_supported() || vmm_granularity() != (size_t(2) << 20)) {
+    std::printf("expert_load_caches_option: skipped (needs 2 MiB VMM expert pages)\n");
+    return;
+  }
+  constexpr int H = 1024, I = 16384, E = 4, V = 16, kResident = 2;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * (2 * I) * gu_row, 0);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row, 0);
+  std::vector<uint16_t> rt_data(size_t(E) * H, 0);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0);
+  std::vector<float> norm_data(H, 1.f);
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, rt_data.data(), rt_data.size() * 2},
+  };
+  flyx_weight weights[] = {{&views[0]}, {&views[1]}, {&views[2]}, {&views[3]}, {&views[4]}};
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 2;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  // embed, the MoE layer, head (weight_layers' order)
+  const flyx_layer_residency start[3] = {{1, 0}, {1, kResident}, {1, 0}};
+  const std::string base = "head_cert=0,expert_path=mapped,expert_hybrid=0,expert_adapt=0,expert_profile=0";
+  auto open = [&](const std::string& options) {
+    flyx_open_layout_options lo{};
+    lo.open.options = options.c_str();
+    lo.open.max_ctx = 64;
+    lo.layer_residency = start;
+    lo.n_layer_residency = 3;
+    flyx_bmodel* m = nullptr;
+    require(api->open_layout(&d, &lo, &m) == 0 && m != nullptr, ("expert_load_caches: open " + options).c_str());
+    std::unique_ptr<flyx_bmodel, decltype(api->close)> held(m, api->close);
+    flyx_residency_abilities abilities{};
+    require(api->residency_abilities(m, &abilities) == 0 && abilities.can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT],
+            "expert_load_caches: the layer's experts are movable (paged planes)");
+    flyx_opened_placement placed{};
+    require(api->opened_placement(m, &placed) == 0 && placed.gpu_experts_per_layer == kResident,
+            "expert_load_caches: the load keeps the asked resident prefix");
+    return held;
+  };
+  auto host_copies = [&](flyx_bmodel* m) {
+    int n = 0;
+    for (int e = 0; e < E; ++e) {
+      const int hc = api->expert_host_copy(m, 0, e);
+      require(hc == 0 || hc == 1, "expert_load_caches: expert_host_copy answers 0 or 1");
+      n += hc;
+    }
+    return n;
+  };
+  auto mirrored_bytes = [&](flyx_bmodel* m) {
+    flyx_expert_move_room room{};
+    require(api->expert_move_room && api->expert_move_room(m, &room) == 0, "expert_load_caches: expert_move_room");
+    return room.bytes;
+  };
+  {
+    auto cached = open(base);
+    require(host_copies(cached.get()) == E, "expert_load_caches default: resident experts have host copies at load");
+    require(mirrored_bytes(cached.get()) > 0, "expert_load_caches default: resident bytes with pinned mirrors");
+  }
+  auto bare = open(base + ",expert_load_caches=0");
+  require(host_copies(bare.get()) == E - kResident,
+          "expert_load_caches=0: resident experts have no host copy, cold ones keep theirs");
+  require(mirrored_bytes(bare.get()) == 0, "expert_load_caches=0: no resident bytes with pinned mirrors");
+  const flyx_layer_residency demoted[3] = {{1, 0}, {1, 0}, {1, 0}};
+  flyx_layer_residency_cost cost{};
+  require(api->layer_residency(bare.get(), demoted, 3, nullptr, &cost) == 0,
+          "expert_load_caches=0: the resident experts still demote (move streams made at load)");
+  require(cost.to_host[FLYX_WEIGHT_ROUTED_EXPERT].bytes > 0,
+          "expert_load_caches=0: the demotion copied the resident pages to the host");
+  flyx_opened_placement after{};
+  require(api->opened_placement(bare.get(), &after) == 0 && after.gpu_experts_per_layer == 0,
+          "expert_load_caches=0: no expert resident after the demotion");
+  require(host_copies(bare.get()) == E, "expert_load_caches=0: every expert has its host copy after the demotion");
+}
+
 void mapped_observation_and_router_hits() {
   constexpr int H = 1024, I = 2048, E = 4, V = 16;
   const size_t gu_row = size_t(H) / 64 * 36;
@@ -10508,6 +10617,7 @@ int main(int argc, char** argv) {
     per_cache_nonuniform_kv();
     explicit_program_order_overrides_option();
     mapped_observation_and_router_hits();
+    expert_load_caches_option();
     mapped_prefill_through_cold_executor();
     capture_only_seq_not_in_active_seqs();
   } catch (const std::exception& e) {

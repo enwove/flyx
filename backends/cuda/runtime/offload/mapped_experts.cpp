@@ -316,6 +316,14 @@ void* ExpertAddressSpace::allocate(flyx_bmodel* model, int weight, size_t bytes,
   return plane.data;
 }
 
+bool ExpertAddressSpace::ensure_move_streams(flyx_bmodel* model) {
+  if (std::none_of(planes_.begin(), planes_.end(), [](const Plane& plane) { return bool(plane.paged); })) return false;
+  // Once each: CudaStream::create makes a new stream on every call, and the one it replaced would leak.
+  if (!static_cast<cudaStream_t>(move_stream_)) move_stream_.create();
+  if (model->opt.expert_hybrid && !static_cast<cudaStream_t>(adapt_stream_)) adapt_stream_.create();
+  return true;
+}
+
 void ExpertAddressSpace::cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom,
                                              std::optional<uint64_t> admitted_room) {
   struct Cache {
@@ -323,19 +331,15 @@ void ExpertAddressSpace::cache_movable_pages(flyx_bmodel* model, size_t pinned_h
     size_t index, expert_end;
   };
   std::vector<Cache> order;
-  bool any = false;
   for (auto& plane : planes_) {
     if (!plane.paged) continue;
-    any = true;
     for (size_t i = 0; i < plane.paged->chunks().size(); ++i) {
       const auto& chunk = plane.paged->chunks()[i];
       if (chunk.resident())
         order.push_back({plane.paged.get(), i, (chunk.offset + chunk.bytes) / plane.stride});
     }
   }
-  if (!any) return;
-  move_stream_.create();
-  if (model->opt.expert_hybrid) adapt_stream_.create();
+  if (!ensure_move_streams(model)) return;
   const uint64_t before = query_pinned_budget(model->opt);
   DevicePieces headroom;
   // The session's paged storage and the canonical pool use the same driver

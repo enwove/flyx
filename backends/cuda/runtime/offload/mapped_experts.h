@@ -106,7 +106,14 @@ public:
   void prepare_load();
   void set_movable(bool movable) { movable_ = movable; }
   void describe_move_step(int weight, int step);
+  // Pins host copies of the device-resident chunks of every paged plane (WeightPages::pin), those a demotion takes
+  // first (the highest expert slots) first, in the pinned room left past `pinned_headroom`; makes the moves' streams
+  // first (ensure_move_streams).
   void cache_movable_pages(flyx_bmodel* model, size_t pinned_headroom, std::optional<uint64_t> admitted_room);
+  // The streams expert moves and exchanges run on (move_stream_; adapt_stream_ under expert_hybrid), made once where a
+  // plane is paged; false where none is (nothing moves).  A load that keeps no host copies of its device-resident pages
+  // (BackendOptions::expert_load_caches = 0) calls this alone.
+  bool ensure_move_streams(flyx_bmodel* model);
   std::span<const int> load_order(int weight) const;
   // `experts` rows of `bytes` in all, one an expert of the layer `weight` names (one of its projections' weights), in
   // model memory: a placement or an exchange that moves an expert to another slot moves its row with it, so the row

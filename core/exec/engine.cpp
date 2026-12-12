@@ -8452,6 +8452,13 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::new_planner_live_avail
   return snap;
 }
 
+std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load) {
+  if (!cuda_backend || !unified_manifest_load || !interfaces::backend_opt_get(options, "expert_load_caches").empty())
+    return options;
+  const bool separated = options.empty() || options.back() == ',';
+  return options + (separated ? "expert_load_caches=0" : ",expert_load_caches=0");
+}
+
 flyx_open_options Engine::new_planner_build_open_opts(int gpu_layers, int gpu_experts, int ctx,
                                                       interfaces::ColdExpertPath cold_path,
                                                       interfaces::PrefillOrder order, const plan::KvTiers& tiers,
@@ -11643,6 +11650,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     flyx_open_options open_oo =
         build_open_opts(winner.gpu_layers, winner.gpu_experts_per_layer, winner.max_ctx, winner.cold_path, winner.order,
                         &active_open_opts);
+    // Every open of this attempt (the measurement probe's, the estimate's, the real one) with the same options.
+    active_open_opts = unified_open_backend_options(
+        open_oo.options ? open_oo.options : "", api_->name && std::strcmp(api_->name, "cuda") == 0,
+        unified_manifest_load);
+    open_oo.options = active_open_opts.c_str();
     if (ple && open_oo.ple_placement == FLYX_PLE_AUTO) open_oo.ple_placement = FLYX_PLE_HOST;
     measure_before_serving_open(winner, open_oo);
     invalidate_new_planner_wall_quotes();

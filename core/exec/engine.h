@@ -282,6 +282,11 @@ bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vect
 bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_started, bool cpu_cold,
                                 uint64_t copied_bytes, uint64_t pinned_bytes, uint64_t pageable_bytes,
                                 uint64_t available_bytes);
+// The backend options of the unified load's opens: `options`, plus expert_load_caches=0 for the CUDA backend on the
+// unified manifest load, whose first published resource plan migrates every mapped expert layer into the paged runtime
+// and so frees load-time host copies of the device-resident expert pages unread (backends/cuda: cache_movable_pages,
+// migrate_weights).  An expert_load_caches the options already give is kept; any other backend or load is unchanged.
+std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).

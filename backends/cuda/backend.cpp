@@ -635,6 +635,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("expert_cpu_handoff", &BackendOptions::expert_cpu_handoff),
       flag_opt("expert_cpu_driver", &BackendOptions::expert_cpu_driver),
       flag_opt("expert_adapt", &BackendOptions::expert_adapt),
+      flag_opt("expert_load_caches", &BackendOptions::expert_load_caches),
       flag_opt("expert_load_order", &BackendOptions::expert_load_order),
       flag_opt("expert_relocate_batch", &BackendOptions::expert_relocate_batch),
       flag_opt("profile", &BackendOptions::profile),
@@ -1622,7 +1623,10 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       quote_pinned_bytes = quote.pinned;
       const size_t pinned_before = m->pinned_bytes.load(std::memory_order_relaxed);
       const double cache_t0 = load_clock();
-      m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), free_pinned_ram_bytes);
+      if (m->opt.expert_load_caches)
+        m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), free_pinned_ram_bytes);
+      else  // no pinned copies to fill or free unread: the moves' streams, which cache_movable_pages also makes
+        m->offload->mapped_experts().ensure_move_streams(m.get());
       cache_pages_s = load_clock() - cache_t0;
       const size_t pinned_after = m->pinned_bytes.load(std::memory_order_relaxed);
       cache_pinned_delta = pinned_after > pinned_before ? pinned_after - pinned_before : 0;
@@ -1634,9 +1638,10 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (m->verbose)
       std::fprintf(stderr,
                    "flyx-cuda: head section %.2f s: make_head+sync %.2f s; seq_size %.2f s; "
-                   "cache_movable_pages %.2f s (quote pinned %.1f MiB, cached %.1f MiB)\n",
+                   "cache_movable_pages %.2f s (quote pinned %.1f MiB, cached %.1f MiB%s)\n",
                    t[5] - t[4], head_done - t[4], seq_size_s, cache_pages_s,
-                   double(quote_pinned_bytes) / double(1 << 20), double(cache_pinned_delta) / double(1 << 20));
+                   double(quote_pinned_bytes) / double(1 << 20), double(cache_pinned_delta) / double(1 << 20),
+                   m->opt.expert_load_caches ? "" : "; expert_load_caches=0: move streams only");
   } catch (const OutOfDeviceMemory& e) {
     // Not the free memory at the start: on Windows that leaves out what other programs hold until the GPU runs short.
     // Past the free memory, what this process holds (the weights so far and its CUDA runtime) where the system says,

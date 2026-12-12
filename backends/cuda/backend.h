@@ -267,6 +267,11 @@ struct BackendOptions {
   bool expert_ticket = true, expert_mapped_output = true, expert_direct = true;
   int expert_simd = 512;  // upper bound on vector width for cold CPU dots
   bool keep_expert_archive = true;
+  // Pinned host copies of the device-resident expert pages made at load (cache_movable_pages), so that a later
+  // demotion of those pages needs no device-to-host copy.  0: none, the load creates the move streams alone.  The
+  // core's unified load passes 0: its first published resource plan migrates every mapped expert layer into the paged
+  // runtime, and that migration frees these copies unread (bind_weights.cpp migrate_weights).
+  bool expert_load_caches = true;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
