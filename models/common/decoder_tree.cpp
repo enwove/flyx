@@ -7,6 +7,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/op_sizing.h"
 #include "models/common/model_tree_builder.h"
 #include "models/drafters/drafter_tree.h"
@@ -34,11 +35,13 @@ const flyx_tensor_view* tensor(const flyx_model_desc& d, int wi) {
   return wi >= 0 && wi < d.n_weights ? d.weights[wi].t : nullptr;
 }
 
-uint64_t node_bytes(const flyx_model_desc& d, std::initializer_list<int> weights, std::span<const flyx_lora> loras) {
+// A block's node: its weights as packed, and its adapters as the backend carves them (adapter_sizing: the padded
+// rank, zeros for the block's unadapted linears), which stay with the block's layer: the carve pins the block, and the
+// opening keeps such a layer on the device (exec::adapter_resident_floor).
+uint64_t node_bytes(const flyx_model_desc& d, std::initializer_list<int> weights, int block) {
   uint64_t b = 0;
   for (int wi : weights) b += packed_weight_bytes(d, wi);
-  for (const auto& l : loras) b += packed_lora_bytes(d, l);
-  return b;
+  return b + interfaces::adapter_sizing::block_bytes(d, block);
 }
 
 int max_rank(std::span<const flyx_lora> loras) {
@@ -241,7 +244,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       add_dense_weights(gn, lp + " gdn dense",
                         node_bytes(d, {g.norm.w, g.qkv, g.z, g.b, g.a, g.out, g.conv_w, g.A_log, g.dt_bias,
                                        g.out_norm.w},
-                                   g.lora));
+                                   spec.mixers[i]));
       gn.scratch_fn = layer_ws;
       layer.children.push_back(std::move(gn));
     } else if (mb.kind == FLYX_BLOCK_ATTN) {
@@ -255,7 +258,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
       add_dense_weights(an, lp + " attn dense",
                         node_bytes(d, {a.norm.w, a.q, a.k, a.v, a.o, a.q_norm.w, a.k_norm.w, a.q_b, a.k_b, a.v_b, a.o_b,
                                        a.sinks},
-                                   a.lora));
+                                   spec.mixers[i]));
       KvCache kv{};
       kv.n_kv = a.n_kv;
       kv.head_dim = a.head_dim;
@@ -273,7 +276,7 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
     ModuleNode mn = tb.make_node(lp + ".mlp", ModuleKind::mlp, p);
     mn.dims.hidden = f.hidden;
     mn.dims.inter = f.inter;
-    add_dense_weights(mn, lp + " mlp dense", node_bytes(d, {f.norm.w, f.gate, f.up, f.down}, f.lora));
+    add_dense_weights(mn, lp + " mlp dense", node_bytes(d, {f.norm.w, f.gate, f.up, f.down}, spec.ffns[i]));
     mn.scratch_fn = layer_ws;
     layer.children.push_back(std::move(mn));
 
@@ -287,7 +290,10 @@ ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& s
 
   // Even when the head reads the embedding's table, it holds the output norm and a device copy of the table when the
   // embedding lives in host memory, so its bytes stay; ABI 109 reports the exact packed bytes from the head block.
-  root.children.push_back(tb.make_head(d.hidden, vocab_out, align256(spec.pass.head_bytes) + head_norm_bytes,
+  // The head's own adapter (none a decoder builds today) is carved and pinned with it.
+  const uint64_t head_adapter_bytes = has_head ? interfaces::adapter_sizing::block_bytes(d, head) : 0;
+  root.children.push_back(tb.make_head(d.hidden, vocab_out,
+                                       align256(spec.pass.head_bytes) + head_norm_bytes + head_adapter_bytes,
                                        /*tied=*/false, head_lora_rank, ws.q8_parts, head_dt, head_ws));
   return root;
 }

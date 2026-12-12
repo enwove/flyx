@@ -16,6 +16,7 @@
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "core/interfaces/adapter_sizing.h"
 #include "ops/dtype/ref.h"
 #include "ops/rope/ref.h"
 #include "ops/sampling/sampling.h"
@@ -249,7 +250,7 @@ struct AdapterOrder {
 
 // An adapter's rank as uploaded: its stored rank's up to a multiple of 8 (the second GEMM's K: gemm() takes those),
 // the a's rows past it and the b's columns zeros, so that B(Ax) is the same (r 1, 3 and 4 are on the Hub).
-int padded_rank(int rank) { return (rank + 7) / 8 * 8; }
+int padded_rank(int rank) { return interfaces::adapter_sizing::padded_rank(rank); }
 
 // A target block's own adapters as uploaded (ABI 43; n linears, the last one's input its own): the a's of the n - 1
 // linears that read the block's input stacked, the last one's a, then each b, of the padded rank; a linear without an
@@ -261,7 +262,8 @@ std::vector<AdapterPiece> block_adapters(const WeightLoader& L, const flyx_lora*
   const size_t rank = size_t(padded_rank(stored)), more = rank - size_t(stored);
   auto part = [&](int i, bool a) {
     AdapterPiece p;
-    const int w = a ? l[i].a : l[i].b;
+    // None on this linear: rank 0 (a block built zeroed leaves a and b at 0, weight 0, which is no adapter's).
+    const int w = l[i].rank <= 0 ? -1 : a ? l[i].a : l[i].b;
     if (w < 0) return AdapterPiece{AdapterPart{-1, rank * size_t(a ? in[i] : out[i])}};
     if (a) {
       p.push_back(AdapterPart{w, WeightLoader::numel(L.t(w))});
@@ -2775,6 +2777,11 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     if (!pieces.empty()) keep(i);
     for (const auto& p : pieces) carve.size(p);
   }
+  // The load estimate, the models' trees and the core's opening entries size adapters by adapter_sizing: the carve
+  // these pieces make is the one they bill.
+  expect(carve.left == interfaces::adapter_sizing::carve_elems(d),
+         "adapters: the carve differs from adapter_sizing's (" + std::to_string(carve.left) + " vs " +
+             std::to_string(interfaces::adapter_sizing::carve_elems(d)) + " elements)");
   for (size_t l = 0; l < move_layers.size(); ++l)
     if (!m->opt.layer_residency[l].dense_on_device)
       for (const int block : move_layers[l].blocks)
@@ -3834,12 +3841,21 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     }
   }
 
-  uint64_t target_bytes = moe_bias_target, dv_bytes = dv_extra, cur_draft_bytes = moe_bias_draft,
-           nvfp4_draft_bytes = moe_bias_draft;
+  // The adapters bind carves (every block's but DV's canvas adapters, which DV's bytes hold as stored): their carve's
+  // elements at the padded rank, a linear without one as zeros (adapter_sizing, which bind checks its carve against),
+  // in model memory whether their layer streams or not -- never their stored tensors' bytes.
+  std::vector<char> is_adapter(size_t(nw), 0);
+  for (int i = 0; i < desc->n_blocks; ++i) {
+    if (desc->blocks[i].kind == FLYX_BLOCK_DV_LAYER) continue;
+    for (const auto& piece : interfaces::adapter_sizing::block_pieces(*desc, i))
+      for (const auto& part : piece) mark(is_adapter, part.w);
+  }
+  uint64_t target_bytes = moe_bias_target + interfaces::adapter_sizing::carve_bytes(*desc, /*include_dv=*/false),
+           dv_bytes = dv_extra, cur_draft_bytes = moe_bias_draft, nvfp4_draft_bytes = moe_bias_draft;
   const bool compact = bo.draft_weights == interfaces::DraftWeightsMode::kNvfp4;
   for (int i = 0; i < nw; ++i) {
     const flyx_tensor_view* v = desc->weights[i].t;
-    if (!v || is_vis[size_t(i)] || is_moe_bias[size_t(i)]) continue;
+    if (!v || is_vis[size_t(i)] || is_moe_bias[size_t(i)] || is_adapter[size_t(i)]) continue;
     if (!streamed.host_weight.empty() && streamed.host_weight[size_t(i)] && !is_drafter[size_t(i)] &&
         !is_dv_w[size_t(i)] && !is_expert[size_t(i)]) continue;
     if (is_expert[size_t(i)]) {

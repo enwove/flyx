@@ -223,6 +223,10 @@ struct PlanFacts {
   // Optional forced-layout hooks (0 / -1 = normal solver).
   int forced_width = 0;
   int forced_resident_layers = -1;
+  // The leading dense transformer layers (in forced_resident_layers' ordinals) that stay on the device whatever the
+  // solver prefers, the others its to place: a backend pins the layers holding adapters it carves into one allocation
+  // (exec::adapter_resident_floor).  0: none.  With forced_resident_layers, the larger of the two is kept.
+  int min_resident_layers = 0;
 };
 
 // A drafter can serve wide verification even if the current placement has

@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/model_tree.h"
 #include "core/plan/resource_walk.h"
 #include "models/drafters/drafter_tree.h"
@@ -301,9 +302,17 @@ int main() {
   uint64_t attn_bytes = 0;
   for (int wi : {attn.norm.w, attn.q, attn.k, attn.v, attn.o}) attn_bytes += models::common::packed_weight_bytes(d, wi);
   check(layers[1].children[0].weights.at(0).bytes == attn_bytes, "the attention node: its weights' packed bytes");
-  const uint64_t adapter_bytes = (2ull * 8 * H + 512) + (2ull * 2 * kHeads * kHd * 8 + 512);
+  // As the backend carves it (adapter_sizing): rank 8, the q|k|v a's stacked (k's and v's zeros), o's a zeros, then
+  // each linear's b (k's, v's and o's zeros) -- not q's two stored tensors alone.
+  const flyx_model_desc dl = lora.d.view();
+  const uint64_t q_dim = kHeads * kHd, kv_dim = kKv * kHd;
+  const uint64_t adapter_bytes = 2 * (3ull * 8 * H + 8 * q_dim + 2 * q_dim * 8 + 2 * kv_dim * 8 + H * 8);
+  check(interfaces::adapter_sizing::block_bytes(dl, lora.global_attn) == adapter_bytes, "the carve's bytes");
   check(tl.children[1].children[1].children[0].weights.at(0).bytes == attn_bytes + adapter_bytes,
-        "an adapter adds its two weights' packed bytes");
+        "an adapter adds the bytes the backend carves for its block, zeros for its unadapted linears");
+  check(tl.children[1].children[1].children[1].weights.at(0).bytes == t.children[1].children[1].children[1].weights.at(0).bytes &&
+            tl.children[2].weights.at(0).bytes == t.children[2].weights.at(0).bytes,
+        "an adapter in the attention block: the MLP's and the head's bytes unchanged");
   check(t.children[0].weights.at(0).bytes == 2ull * V * H && t.children[2].weights.at(0).bytes == 2ull * V * H + 4 * H,
         "embedding and head bytes from the pass layers, the head's with its norm");
 

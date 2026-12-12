@@ -17,6 +17,7 @@
 #include <string>
 #include <vector>
 
+#include "core/interfaces/adapter_sizing.h"
 #include "core/interfaces/op_sizing.h"
 #include "models/common/decoder_tree.h"
 #include "models/drafters/drafter_tree.h"
@@ -813,17 +814,11 @@ void Inkling2::ensure_model_tree() const {
         mark_tw(a.loop_ctrl_gain[j]);
         mark_tw(a.loop_ctrl_forget[j]);
       }
-      for (const auto& lr : a.lora) {
-        mark_tw(lr.a);
-        mark_tw(lr.b);
-      }
+      // Adapters are not counted by their stored tensors (a --lora companion's are not named blk.<n>. at all): the
+      // layer's nodes take them below as the backend carves them.
       for (int w : {m.norm.w, m.router, m.router_bias, m.gate_up, m.down, m.post_conv, m.res_query, m.loop_ctrl_down,
                     m.loop_ctrl_gain, m.loop_ctrl_forget})
         mark_tw(w);
-      for (const auto& lr : m.lora) {
-        mark_tw(lr.a);
-        mark_tw(lr.b);
-      }
       if (a.loop_rank > spec.gate_rank) spec.gate_rank = a.loop_rank;
       const int iv = int(v);
       const int p = iv < core_start_ ? iv : iv < core_start_ + n_passes_ * core_len
@@ -851,6 +846,10 @@ void Inkling2::ensure_model_tree() const {
       for (const auto& lr : m.lora) m_rank = std::max(m_rank, lr.rank);
       ls.lora_rank = a_rank;
       ls.moe_lora_rank = m_rank;
+      // The physical layer's adapters (every visit reads the same ones; the carve holds them once) as the backend carves
+      // them: the padded rank, zeros for the block's unadapted linears (adapter_sizing).  The carve pins their blocks.
+      ls.attn_dense_bytes += interfaces::adapter_sizing::block_bytes(d, visits_[v].attn);
+      ls.moe_dense_bytes += interfaces::adapter_sizing::block_bytes(d, visits_[v].moe);
       if (m.expert_prior && m.n_experts > 0) {
         ls.expert_prior.assign(m.expert_prior, m.expert_prior + m.n_experts);
       }
@@ -874,6 +873,9 @@ void Inkling2::ensure_model_tree() const {
     spec.head_bytes = layers.tied ? 0 : align256(layers.head_bytes) + head_norm;
     if (head_ >= 0 && head_ < d.n_blocks && d.blocks[head_].kind == FLYX_BLOCK_HEAD) {
       spec.head_lora_rank = d.blocks[head_].head.lora.rank;
+      // The head's adapter (b over the padded vocabulary) as carved, on the object holding the head's residency: the
+      // head's own, or the embedding's where the head reads its table.
+      (layers.tied ? spec.embed_bytes : spec.head_bytes) += interfaces::adapter_sizing::block_bytes(d, head_);
     }
     int done = 0;
     for (const flyx_node& n : prefill_program()) {

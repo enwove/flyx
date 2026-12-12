@@ -26,6 +26,7 @@ struct FactsStateStamp {
   uint64_t state_ver = 0;
   int forced_width = 0;
   int forced_resident_layers = -1;
+  int min_resident_layers = 0;
   size_t n_layers = 0;
   size_t n_sessions = 0;
   int cpu_threads = 1;
@@ -38,6 +39,7 @@ struct FactsStateStamp {
            router_ver == facts.router_profile.version && abilities_ver == facts.abilities.version &&
            mix_ver == facts.decode_round_mix_version && state_ver == state.version &&
            forced_width == facts.forced_width && forced_resident_layers == facts.forced_resident_layers &&
+           min_resident_layers == facts.min_resident_layers &&
            n_layers == facts.memory.layers.size() && n_sessions == state.session_kv_layouts.size() &&
            cpu_threads == facts.cpu_threads && dtypes == facts.dtypes && split_rules == facts.split_rules &&
            options == opts;
@@ -53,6 +55,7 @@ struct FactsStateStamp {
     state_ver = state.version;
     forced_width = facts.forced_width;
     forced_resident_layers = facts.forced_resident_layers;
+    min_resident_layers = facts.min_resident_layers;
     n_layers = facts.memory.layers.size();
     n_sessions = state.session_kv_layouts.size();
     cpu_threads = facts.cpu_threads;

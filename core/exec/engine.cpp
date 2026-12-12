@@ -32,6 +32,7 @@
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
 #include "core/exec/load_expert_placement.h"
+#include "core/exec/load_layer_groups.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/plans.h"
 #include "core/exec/post_open_quotes.h"
@@ -9872,22 +9873,6 @@ std::vector<plan::MemoryEntry> build_descriptor_entries_for_load(const interface
                                                              int* out_layers, int* out_max_experts,
                                                              std::vector<LoadLayerMeta>* out_meta = nullptr) {
   const flyx_model_desc& d = model.desc();
-  // The backend counts target layers the same way (its observation hooks, its exact expert split) and the two are
-  // compared: a drafter's layers are none of them (MTP's attention and MLP; a kv-shared MTP drafter's, an attention
-  // and an MLP block each), and the MLP an MoE block runs beside its experts is in that block's layer, no
-  // feed-forward block of its own.
-  std::unordered_set<int> draft_blocks, beside_experts;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind == FLYX_BLOCK_MTP) {
-      if (d.blocks[i].mtp.attn >= 0) draft_blocks.insert(d.blocks[i].mtp.attn);
-      if (d.blocks[i].mtp.mlp >= 0) draft_blocks.insert(d.blocks[i].mtp.mlp);
-    } else if (d.blocks[i].kind == FLYX_BLOCK_KV_SHARED_MTP) {
-      const flyx_kv_shared_mtp_block& g = d.blocks[i].kv_shared_mtp;
-      for (int64_t j = 0; j < 2 * int64_t(g.layers); ++j) draft_blocks.insert(int(g.first_layer + j));
-    } else if (d.blocks[i].kind == FLYX_BLOCK_MOE && d.blocks[i].moe.has_mlp) {
-      beside_experts.insert(d.blocks[i].moe.mlp);
-    }
-  }
   auto add_w = [&](int wi, std::unordered_set<int>& seen, uint64_t& sum) {
     if (wi < 0 || wi >= d.n_weights || !seen.insert(wi).second) return;
     const flyx_tensor_view* t = d.weights[wi].t;
@@ -9900,6 +9885,9 @@ std::vector<plan::MemoryEntry> build_descriptor_entries_for_load(const interface
     uint64_t sum = 0;
     for (int bi : bis) {
       const flyx_block& b = d.blocks[bi];
+      // A block's adapters as the backend carves them (padded rank, zeros for its unadapted linears): the carve pins
+      // the block, so they stay with this layer, which adapter_resident_floor keeps on the device.
+      sum = new_planner_sat_add(sum, interfaces::adapter_sizing::block_bytes(d, bi));
       if (b.kind == FLYX_BLOCK_ATTN) {
         add_w(b.attn.norm.w, seen, sum);
         add_w(b.attn.q_norm.w, seen, sum);
@@ -9975,45 +9963,7 @@ std::vector<plan::MemoryEntry> build_descriptor_entries_for_load(const interface
     return sum;
   };
 
-  struct LayerGroup {
-    std::vector<int> blocks;
-    int experts = 0;
-    int top_k = 0;
-  };
-  std::vector<LayerGroup> groups;
-  bool expecting_ffn = false;
-  for (int i = 0; i < d.n_blocks; ++i) {
-    if (draft_blocks.count(i) || beside_experts.count(i)) continue;
-    const flyx_block& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_PLE ||
-        b.kind == FLYX_BLOCK_PER_LAYER_INPUT || b.kind == FLYX_BLOCK_VISION_STEM ||
-        b.kind == FLYX_BLOCK_VIT_ATTN || b.kind == FLYX_BLOCK_VIT_MLP || b.kind == FLYX_BLOCK_VISION_MERGE) {
-      continue;
-    }
-    if (b.kind == FLYX_BLOCK_ATTN || b.kind == FLYX_BLOCK_GDN || b.kind == FLYX_BLOCK_REL_ATTN) {
-      groups.push_back({{i}, 0, 0});
-      expecting_ffn = true;
-    } else if (b.kind == FLYX_BLOCK_MLP) {
-      if (expecting_ffn && !groups.empty()) {
-        groups.back().blocks.push_back(i);
-        expecting_ffn = false;
-      } else {
-        groups.push_back({{i}, 0, 0});
-      }
-    } else if (b.kind == FLYX_BLOCK_MOE) {
-      const int ne = std::max(0, b.moe.n_experts);
-      const int tk = std::max(1, b.moe.top_k);
-      if (expecting_ffn && !groups.empty()) {
-        groups.back().blocks.push_back(i);
-        groups.back().experts = ne;
-        groups.back().top_k = tk;
-        expecting_ffn = false;
-      } else {
-        groups.push_back({{i}, ne, tk});
-      }
-      if (b.moe.has_mlp && b.moe.mlp >= 0 && b.moe.mlp < d.n_blocks) groups.back().blocks.push_back(b.moe.mlp);
-    }
-  }
+  const std::vector<exec::LoadLayerGroup> groups = exec::load_layer_groups(d);
   const uint64_t kv_elem_bytes = kv_fp8 ? 1 : 2;
   std::vector<plan::MemoryEntry> entries;
   if (out_meta) out_meta->clear();
@@ -10904,6 +10854,21 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (const auto& e0 = estimate_at(no_layers, init_inputs, estimates))
         dense_layers_placeable = e0->bill.weights_bytes != r0_est.weights_bytes;
     }
+    // The leading layers this load keeps on the device for their adapters: the backend carves adapters into one
+    // allocation and pins the blocks holding them, refusing a load that puts such a layer off the device.  0: none
+    // (no adapter, or no dense layer placement, where every layer stays anyway).
+    const int adapter_floor = dense_layers_placeable ? exec::adapter_resident_floor(model_->desc(), n_layers) : 0;
+    const auto with_adapter_floor = [adapter_floor, n_layers](int layers) {
+      return std::min(n_layers, std::max(layers, adapter_floor));
+    };
+    if (opt_.gpu_layers >= 0 && opt_.gpu_layers < adapter_floor) {
+      const auto reason = fit_refusal_reason("placement", "--gpu-layers " + std::to_string(opt_.gpu_layers) +
+          " would stream adapter weights that need at least " + std::to_string(adapter_floor) +
+          " leading layers on the device");
+      emit_trace_refusal(reason);
+      if (err) *err = reason;
+      return false;
+    }
 
     // On the unified manifest path, set_resource_plan(phase=2) immediately replaces open_layout's legacy weight
     // placement with PagedWeights sized to live prefill_budgets(). For models spilling VRAM, keep a pre-open margin
@@ -10931,10 +10896,11 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       res_facts.memory.decode_draft_cap_rows =
           plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
       if (opt_.gpu_layers >= 0) {
-        res_facts.forced_resident_layers = std::min(opt_.gpu_layers, n_layers);
+        res_facts.forced_resident_layers = with_adapter_floor(std::min(opt_.gpu_layers, n_layers));
       } else if (!dense_layers_placeable) {
         res_facts.forced_resident_layers = n_layers;  // the backend opens every dense layer on the device
       }
+      res_facts.min_resident_layers = adapter_floor;
       if (has_device_budget && opt_.gpu_layers < 0 && max_experts > 0 && init_live && init_live->free_vram_known) {
         plan::QuoteRequest dense_only = full;
         dense_only.gpu_layers = n_layers;
@@ -11118,18 +11084,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     }
 
     plan::MemoryTable::CandidatesToQuote opts;
-    int r0_gpu_layers = has_device_budget ? (opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers) : 0;
+    int r0_gpu_layers =
+        has_device_budget ? (opt_.gpu_layers >= 0 ? with_adapter_floor(std::min(opt_.gpu_layers, n_layers)) : n_layers)
+                          : 0;
     int r0_gpu_experts =
         has_device_budget ? (opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts) : 0;
     std::vector<plan::LayerResidency> r0_layers;
     std::vector<int32_t> r0_kv_dev_pos;
     std::vector<int32_t> r0_kv_copy_host;
     if (has_device_budget) {
-      const int full_layers = opt_.gpu_layers >= 0 ? std::min(opt_.gpu_layers, n_layers) : n_layers;
+      const int full_layers = opt_.gpu_layers >= 0 ? with_adapter_floor(std::min(opt_.gpu_layers, n_layers)) : n_layers;
       opts.gpu_layers = {full_layers};
       if (opt_.gpu_layers < 0 && last_decode_report.ok && !last_decode_residency.empty()) {
-        r0_gpu_layers = int(std::count_if(last_decode_residency.begin(), last_decode_residency.end(),
-                                         [](const auto& layer) { return layer.dense_on_device; }));
+        r0_gpu_layers = with_adapter_floor(int(std::count_if(last_decode_residency.begin(), last_decode_residency.end(),
+                                                             [](const auto& layer) { return layer.dense_on_device; })));
         opts.gpu_layers = {r0_gpu_layers};
       } else if (opt_.gpu_layers < 0 && !last_decode_report.ok && have_r0_est && init_live &&
                  init_live->free_vram_known && r0_est.weights_bytes > init_live->free_vram && full_layers > 1 &&
@@ -11137,7 +11105,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         const int est_fit = int(std::min<uint64_t>(
             uint64_t(full_layers - 1),
             (init_live->free_vram * uint64_t(full_layers)) / std::max<uint64_t>(1, r0_est.weights_bytes)));
-        opts.gpu_layers.push_back(std::max(0, est_fit));
+        opts.gpu_layers.push_back(with_adapter_floor(std::max(0, est_fit)));
       }
       const int full_experts = opt_.gpu_experts >= 0 ? std::min(opt_.gpu_experts, max_experts) : max_experts;
       opts.gpu_experts = {full_experts};

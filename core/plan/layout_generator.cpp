@@ -669,9 +669,9 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
           ? workspace_for(facts, facts.memory.shared_row_buffers, interfaces::PrefillOrder::pass_by_pass)
           : 0;
 
-  // Determine canonical transformer ordinals when forced_resident_layers >= 0.
+  // Determine canonical transformer ordinals when forced_resident_layers >= 0 or a prefix is pinned.
   std::vector<int> dense_ordinal(size_t(n_layers), -1);
-  if (facts.forced_resident_layers >= 0) {
+  if (facts.forced_resident_layers >= 0 || facts.min_resident_layers > 0) {
     int ord = 0;
     for (int l = 0; l < n_layers; ++l) {
       if (facts.memory.layers[size_t(l)].kind == interfaces::LayerKind::transformer &&
@@ -761,8 +761,16 @@ void LayoutGenerator::layouts_into(const PlanFacts& facts, const PlanState& stat
             (facts.forced_resident_layers >= 0 && dense_ordinal[size_t(l)] >= 0);
 
         bool movable = (mode == SolveMode::optimal) || backend_can_move_at_runtime(facts.abilities, lm.kind, false);
+        // A pinned layer (min_resident_layers: its adapters) stays whatever the solver would prefer.
+        const bool pinned_dense = dense_ordinal[size_t(l)] >= 0 && dense_ordinal[size_t(l)] < facts.min_resident_layers;
+        if (pinned_dense && !forced_dense) {
+          mandatory_bytes += lm.dense_bytes;
+          all_items_bytes += lm.dense_bytes;
+          scratch.layer_dense_on_device[size_t(l)] = true;
+          continue;
+        }
         if (forced_dense) {
-          const bool keep = dense_ordinal[size_t(l)] < facts.forced_resident_layers;
+          const bool keep = dense_ordinal[size_t(l)] < std::max(facts.forced_resident_layers, facts.min_resident_layers);
           if (keep) {
             mandatory_bytes += lm.dense_bytes;
             all_items_bytes += lm.dense_bytes;
@@ -1386,9 +1394,10 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
   std::vector<LayerResidency> res;
   res.resize(size_t(n_layers));
 
-  // Forced dense transformer ordinals (--gpu-layers / forced_resident_layers).
+  // Forced dense transformer ordinals (--gpu-layers / forced_resident_layers) and the pinned prefix
+  // (min_resident_layers).
   std::vector<int> dense_ord(size_t(n_layers), -1);
-  if (facts.forced_resident_layers >= 0) {
+  if (facts.forced_resident_layers >= 0 || facts.min_resident_layers > 0) {
     int ord = 0;
     for (int l = 0; l < n_layers; ++l) {
       const auto& lm = facts.memory.layers[size_t(l)];
@@ -1426,8 +1435,9 @@ std::vector<LayerResidency> decode_layout(const PlanFacts& facts, DecodeLayoutRe
     const auto& lm = facts.memory.layers[size_t(l)];
     if (lm.dense_bytes == 0) continue;
 
-    if (facts.forced_resident_layers >= 0 && dense_ord[size_t(l)] >= 0) {
-      if (dense_ord[size_t(l)] < facts.forced_resident_layers) {
+    if ((facts.forced_resident_layers >= 0 || facts.min_resident_layers > 0) && dense_ord[size_t(l)] >= 0 &&
+        (facts.forced_resident_layers >= 0 || dense_ord[size_t(l)] < facts.min_resident_layers)) {
+      if (dense_ord[size_t(l)] < std::max(facts.forced_resident_layers, facts.min_resident_layers)) {
         res[size_t(l)].dense_on_device = true;
         forced_bytes += lm.dense_bytes;
         mandatory_weight_bytes += lm.dense_bytes;

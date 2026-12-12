@@ -184,6 +184,46 @@ void dense_prefix_and_uniform_experts_at_load() {
   }
 }
 
+// Adapters pin the leading layers (min_resident_layers, the CUDA carve's): 512, 64 and 64 MiB dense layers, 600 MiB.
+// The solver alone keeps the two cheaper-per-byte 64 MiB layers and drops layer 0, which a load whose layer 0 holds an
+// adapter refuses; with layer 0 pinned it stays and one 64 MiB layer beside it.  --gpu-layers 0 is raised to it.
+void adapter_floor_pins_leading_layers() {
+  plan::PlanFacts facts;
+  facts.memory.vram_budget_bytes = 600ull << 20;
+  facts.abilities.place_whole_layer_at_load = true;
+  facts.abilities.dense_prefix_only_at_load = false;
+  facts.memory.layers = {make_tx_layer(0, 512ull << 20), make_tx_layer(1, 64ull << 20), make_tx_layer(2, 64ull << 20)};
+  plan::MeasurementSeries ms;
+  ms.varies = plan::MeasurementSeries::Varies::bytes;
+  ms.device = interfaces::WorkStage::Device::pcie_h2d;
+  ms.host_memory_class = plan::HostMemoryClass::pinned;
+  ms.points = {
+      {0, 0, 0, double(64ull << 20), 8.0, 8.0, 4, 0.0},
+      {0, 0, 0, double(512ull << 20), 32.0, 32.0, 4, 0.0},
+  };
+  facts.speed_table.measurement_series.push_back(std::move(ms));
+
+  plan::DecodeLayoutReport rep;
+  const auto free_choice = plan::decode_layout(facts, &rep);
+  check(rep.ok && !free_choice[0].dense_on_device && free_choice[1].dense_on_device && free_choice[2].dense_on_device,
+        "unpinned: the solver drops the 512 MiB layer 0 for the two 64 MiB layers");
+
+  facts.min_resident_layers = 1;
+  const auto pinned = plan::decode_layout(facts, &rep);
+  check(rep.ok && pinned[0].dense_on_device && (pinned[1].dense_on_device != pinned[2].dense_on_device),
+        "layer 0 pinned: it stays, one 64 MiB layer beside it");
+
+  facts.forced_resident_layers = 0;
+  const auto forced = plan::decode_layout(facts, &rep);
+  check(rep.ok && forced[0].dense_on_device && !forced[1].dense_on_device && !forced[2].dense_on_device,
+        "--gpu-layers 0 below the pinned prefix: the prefix alone stays");
+
+  facts.forced_resident_layers = -1;
+  facts.min_resident_layers = 0;
+  const auto again = plan::decode_layout(facts, &rep);
+  check(rep.ok && again == free_choice, "no pin: the layout is the unpinned one, unchanged");
+}
+
 void resplit_v1_noop() {
   const std::vector<plan::LayerResidency> cur = {{true, 4, 1024}, {false, 0, 256}};
   plan::ResplitRequest rr{cur, 2048ull << 20, 2048ull << 20, 512};
@@ -276,6 +316,7 @@ int main() {
   greedy_kv_and_tight_budget();
   measured_round_mix_and_refusals();
   dense_prefix_and_uniform_experts_at_load();
+  adapter_floor_pins_leading_layers();
   deterministic_decode_layout_under_jitter();
   resplit_v1_noop();
   return flyx::test::finish("residency_test");
