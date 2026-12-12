@@ -441,12 +441,7 @@ bool batch_takes(const flyx_plan* p) {
     if (p->nodes[k].kind != FLYX_NODE_RUN) continue;
     const Block* b = p->block[k];
     if (const auto* a = std::get_if<AttnBlock>(b)) {
-      // what attn_rows runs: q|k|v from w_in and the q and k norms (no biases, no v of k's projection or v norm, no
-      // K/V read from another block's), rope_table's rotary (no factors of the block's own), 1 / sqrt(hd) as the
-      // scores' scale, every key (no window or sinks), o added straight to x (no norm after it)
-      if (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope || a->v_from_k || a->v_eps > 0.f ||
-          a->kv_shared || a->post_norm.w || a->scale != 1.f / std::sqrt(float(a->hd)))
-        return false;
+      if (!attn_rows_takes(*a)) return false;
     } else if (!std::holds_alternative<EmbedBlock>(*b) && !std::holds_alternative<GdnBlock>(*b) &&
                !std::holds_alternative<MlpBlock>(*b) && !std::holds_alternative<HeadBlock>(*b)) {
       return false;

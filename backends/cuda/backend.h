@@ -1505,15 +1505,23 @@ struct flyx_plan {
 
 namespace flyx::cuda {
 
+// An attention block whose rows of several sequences run as attn_rows runs a dense stack's (batch_takes), and as
+// attn_seqs runs a sequence's in a stack of hyper-connections that shares a round (hc_round_model): q|k|v from w_in
+// and the q and k norms (no biases, no v of k's projection or v norm, no K/V read from another block's), rope_table's
+// rotary (no factors of the block's own), 1 / sqrt(hd) as the scores' scale, every key (no window or sinks), o added
+// straight to x (no norm after it): none of Gemma 4's stages.
+inline bool attn_rows_takes(const AttnBlock& a) {
+  return !(a.qkv_b || a.o_b || a.sinks || a.window > 0 || a.rope || a.v_from_k || a.v_eps > 0.f || a.kv_shared ||
+           a.post_norm.w || a.scale != 1.f / std::sqrt(float(a.hd)));
+}
+
 // A stack of hyper-connections whose sequences share a round (regions/batch_hc.cpp): its mixes, bodies' projections,
 // routed experts and head run once on every row, each sequence's gated delta nets, attention (QSA indexers and groups
 // included) and PLE window on its own rows.  Every layer and expert resident on the device (no offload runtime), a
 // PLE table the kernels read where it is (on the device, or in mapped host memory: not one fetched through a
 // sequence's stage), no adapters, and no drafter but the stack's own MTP layer.  Its attention blocks are what
-// attn_seqs runs for a sequence, as batch_takes holds a dense stack's to what attn_rows runs (q|k|v from w_in with
-// no biases, rope_table's rotary, 1 / sqrt(hd) as the scores' scale, every key (no window or sinks), o added
-// straight to x with no bias: none of Gemma 4's stages), and no block reads per-layer inputs, which a shared round
-// has no node for.
+// attn_seqs runs for a sequence (attn_rows_takes), and no block reads per-layer inputs, which a shared round has no
+// node for.
 inline bool hc_round_model(const flyx_bmodel* m) {
   if (m->need.hc_streams == 0 || m->offload || m->need.lora > 0 || m->need.per_layer > 0) return false;
   if (m->dflash_block >= 0 || m->dv_block >= 0 || m->eagle4_block >= 0 || m->dspark_block >= 0 ||
@@ -1521,10 +1529,7 @@ inline bool hc_round_model(const flyx_bmodel* m) {
     return false;
   for (const Block& b : m->blocks) {
     if (const auto* p = std::get_if<PleBlock>(&b); p && !p->table) return false;
-    if (const auto* a = std::get_if<AttnBlock>(&b);
-        a && (a->qkv_b || a->o_b || a->sinks || a->window > 0 || a->rope || a->v_from_k || a->v_eps > 0.f ||
-              a->kv_shared || a->post_norm.w || a->scale != 1.f / std::sqrt(float(a->hd))))
-      return false;
+    if (const auto* a = std::get_if<AttnBlock>(&b); a && !attn_rows_takes(*a)) return false;
   }
   return true;
 }
