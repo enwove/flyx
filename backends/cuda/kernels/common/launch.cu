@@ -122,9 +122,9 @@ struct Carve {
 // A round set's 1..16-row GEMMs' planes come first, plane_gap(K) apart, planes_at into it (a session's round set
 // starts its arena: build_seq): 0, or for an NVFP4 stack (RowNeeds::fp4, whose GEMMs read the high plane alone) its
 // GPU's table's nvfp4_planes_kib (the measurements: there).  Counters stay dedicated (kernels expect them zeroed
-// between launches); the other GEMM staging areas are mutually exclusive per launch (1..16-row round staging vs
-// >16-row 8-bit block GEMMs vs >16-row bf16/NVFP4/non-Q8 GEMMs) and share one union base, where another scratch's
-// planes lie one after the other.
+// between launches); the other GEMM staging areas are mutually exclusive per launch (the round kernels' 8-bit
+// staging, of 1..16 rows or a wide round's, vs >16-row 8-bit block GEMMs of a prompt pass vs >16-row bf16/NVFP4/non-Q8
+// GEMMs) and share one union base, where another scratch's planes lie one after the other.
 uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_rows, bool need_glu, bool need_q4,
                   size_t planes_at, const ScratchRoom& room, Scratch* s) {
   Carve c{base};
@@ -150,11 +150,13 @@ uintptr_t lay_out(uintptr_t base, int rows, int k_max, bool q8_parts, bool f32_r
   }
   const uintptr_t work = (c.at + kScratchAlign - 1) / kScratchAlign * kScratchAlign;
 
-  // Branch 1: 8-bit block-weight staging (q8, q8_scale) followed by either >16-row q8_parts OR <=16-row round staging
-  // (the planes where not first, pairs, q8_sums, q8_glu, round_parts, side_parts).  A single launch never runs both >16
-  // and <=16 rows.
+  // Branch 1: 8-bit block-weight staging (q8, q8_scale) followed by either a prompt pass's q8_parts (more than 16
+  // rows) OR the round kernels' staging (the planes where not first, pairs, q8_sums, q8_glu, round_parts,
+  // side_parts).  A pass takes one of them: its 8-bit GEMMs are the round kernels at 1..16 rows and in a round of any
+  // rows (a wide round's: Launch::round_rows; gemm_blocks.cu), else the prompt pass's, which alone read q8_parts.
   Carve cq{work};
-  // A round's rows: 16 of k_max, or a group launch's inputs where they take more (ScratchRoom::round_q8).
+  // A round's rows: 16 of k_max, or more where a group launch's inputs or a wide round's rows take them
+  // (ScratchRoom::round_q8).
   s->q8_round_cap = std::max(size_t(16) * k_max, (room.round_q8 + 31) / 32 * 32);
   const size_t q8 = std::max(size_t(std::max(rows, 16)) * k_max, s->q8_round_cap);
   s->q8 = cq.take<int8_t>(q8, 256);
