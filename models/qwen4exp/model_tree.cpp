@@ -326,6 +326,7 @@ void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHom
     if (id < 0) continue;
     st.kv_indexer = id;
     const TrunkLayer& L = *layer_at[size_t(st.visit)];
+    st.indexed_cache = L.kv_cache;
     if (L.window != 0 || size_t(st.visit) >= kv_home.size() || kv_home[size_t(st.visit)] != Qwen4KvHome::paged_object)
       continue;
     const interfaces::KvIndexerSpec& s = m->kv_indexers[size_t(id)];

@@ -184,6 +184,9 @@ struct ResourceStep {
   // the model's math, whatever the cache's home, and never the optional low-bit copy (kv_draft).  -1: the step reads
   // every K/V position it sees.
   int kv_indexer = -1;
+  // Target cache ordinal in SessionKvGeometry, independent of the physical layer and visit.
+  // A synthetic manifest can leave it unknown if it cannot distinguish cache homes.
+  int indexed_cache = -1;
 };
 
 struct ResourceManifest {

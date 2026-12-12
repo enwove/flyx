@@ -3,6 +3,7 @@
 #include "core/plan/prefill_pricing.h"
 
 #include <algorithm>
+#include <cmath>
 #include <exception>
 #include <utility>
 
@@ -11,6 +12,8 @@ namespace {
 
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
+using interfaces::ResourceStep;
+using interfaces::SessionKvGeometry;
 
 constexpr double kMsEps = 1e-9;  // better_plan's tie band
 
@@ -70,14 +73,125 @@ PrefillQuote refused(PrefillQuote q, int pass, std::string why) {
 
 // The sums a feasible quote publishes, gathered aside so a refused one publishes none.
 struct Sums {
-  uint64_t h2d = 0, d2h = 0, stage = 0, host_read = 0;
+  uint64_t h2d = 0, d2h = 0, stage = 0, host_read = 0, hosted_bytes = 0;
   double pass_ms = 0.0, compute_ms = 0.0, exposed_ms = 0.0, vmm_ms = 0.0;
   double before_last_ms = 0.0;  // the pass_ms of every pass but the last
   double hosted_ms = 0.0;       // every pass's hosted_kv_ms (inside pass_ms)
-  double last_hosted_ms = 0.0;  // the last pass's (not in before_last_ms; added to the total after its ttft)
+  double hosted_serial_ms = 0.0;     // every pass's serially placed fetch (inside hosted_ms)
+  double last_hosted_serial_ms = 0.0;  // the last pass's (not in its ttft; added to the total after it)
 };
 
+// A step that may fetch from a hosted cache: a layer step reading by a native selection with a dense prefix (only
+// such a step's cache can be hosted: KvHome::hosted_qsa is a QSA cache's).  A low-bit (Strata) selection never is.
+bool reads_hosted_selection(const ResourceManifest& m, const ResourceStep& st, const SessionKvGeometry& g) {
+  if (st.kind != interfaces::StepKind::layer) return false;
+  if (st.indexed_cache >= 0 && (size_t(st.indexed_cache) >= g.cache_home.size() ||
+                              g.cache_home[size_t(st.indexed_cache)] != interfaces::KvHome::hosted_qsa))
+    return false;
+  const interfaces::KvIndexerSpec* spec = m.kv_indexer_of(st);
+  return spec && spec->native && spec->sparse_from_tokens() > 0;
+}
+
+// The quote's bytes for rows [pos, pos + rows): an integer (a per-row quote times whole rows), carried exactly by the
+// double hosted_fetch_bytes computes below 2^53.
+uint64_t fetch_bytes(const SessionKvGeometry& g, int64_t dense_prefix, int64_t pos, int64_t rows) {
+  const double b = g.hosted_fetch_bytes(dense_prefix, pos, rows, /*decode=*/false);
+  return b > 0.0 ? uint64_t(std::llround(b)) : 0;
+}
+
 }  // namespace
+
+int64_t hosted_sparse_prefix(const ResourceManifest& m, const SessionKvGeometry& g) {
+  if (!g.has_hosted_cache()) return 0;
+  int64_t first = 0;
+  for (const auto& st : m.steps) {
+    if (!reads_hosted_selection(m, st, g)) continue;
+    const int64_t f = m.kv_indexer_of(st)->sparse_from_tokens();
+    if (!first || f < first) first = f;
+  }
+  return first ? first : m.native_sparse_from_tokens();
+}
+
+HostedFetchAttribution attribute_hosted_fetch(const ResourceManifest& m, const SessionKvGeometry* g, int64_t pos,
+                                              int64_t rows) {
+  HostedFetchAttribution a;
+  if (!g || !g->has_hosted_cache() || g->hosted_prompt_row_bytes == 0) return a;
+  const int64_t prefix = hosted_sparse_prefix(m, *g);
+
+  // The readers and their slices (distinct row ranges, in first-step order).
+  struct Slice {
+    int64_t pos = 0;
+    int64_t rows = 0;
+    std::vector<int> steps;
+  };
+  std::vector<Slice> slices;
+  std::string why;
+  for (size_t s = 0; s < m.steps.size(); ++s) {
+    const ResourceStep& st = m.steps[s];
+    if (!reads_hosted_selection(m, st, *g)) continue;
+    ++a.reader_steps;
+    if (st.pos_begin < 0 || st.rows <= 0) {
+      if (why.empty()) why = "reader step " + std::to_string(s) + " states no rows";
+      continue;
+    }
+    auto it = std::find_if(slices.begin(), slices.end(),
+                           [&](const Slice& x) { return x.pos == st.pos_begin && x.rows == int64_t(st.rows); });
+    if (it == slices.end()) {
+      slices.push_back(Slice{st.pos_begin, int64_t(st.rows), {}});
+      it = slices.end() - 1;
+    }
+    it->steps.push_back(int(s));
+  }
+  if (a.reader_steps == 0) why = "no step reads by a native selection";
+
+  // The slices must tile the pass: sorted by position, each starting where the previous ended.
+  int64_t begin = pos, end = pos + rows;
+  if (why.empty()) {
+    std::vector<const Slice*> order;
+    for (const Slice& x : slices) order.push_back(&x);
+    std::sort(order.begin(), order.end(), [](const Slice* x, const Slice* y) { return x->pos < y->pos; });
+    if (rows <= 0) {
+      begin = order.front()->pos;
+      end = order.back()->pos + order.back()->rows;
+    }
+    // Every slice starts where the previous one ended (so none overlaps another), from the pass's first row to its end.
+    int64_t at = begin;
+    bool tiles = true;
+    for (const Slice* x : order) {
+      tiles = tiles && x->pos == at;
+      at = x->pos + x->rows;
+    }
+    if (!tiles || at != end) {
+      why = "the readers' rows do not tile [" + std::to_string(begin) + ", " + std::to_string(end) + ")";
+    }
+  }
+
+  if (!why.empty()) {
+    // No step carries it: the whole pass's fetch, one serial block.
+    a.bytes = rows > 0 ? fetch_bytes(*g, prefix, pos, rows) : 0;
+    if (a.bytes == 0) return a;  // nothing fetched: nothing to place
+    a.placement = HostedFetchPlacement::serial;
+    a.serial_reason = std::move(why);
+    return a;
+  }
+
+  a.step_bytes.assign(m.steps.size(), 0);
+  for (const Slice& x : slices) {
+    const uint64_t b = fetch_bytes(*g, prefix, x.pos, x.rows);
+    a.bytes += b;
+    const uint64_t k = uint64_t(x.steps.size());
+    const uint64_t each = b / k, extra = b % k;
+    for (uint64_t i = 0; i < k; ++i) a.step_bytes[size_t(x.steps[size_t(i)])] = each + (i < extra ? 1 : 0);
+  }
+  a.slices = int(slices.size());
+  if (a.bytes == 0) {  // every row inside the dense prefix
+    a.step_bytes.clear();
+    a.slices = 0;
+    return a;
+  }
+  a.placement = HostedFetchPlacement::steps;
+  return a;
+}
 
 bool better_keys(const PrefillQuoteKeys& a, const PrefillQuoteKeys& b) {
   if (a.total_ms + kMsEps < b.total_ms) return true;
@@ -168,10 +282,14 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     if (!build_step_speeds_from_hardware(m, *in.speeds, work, &pf.speeds, &why)) {
       return (void)refuse(pass_name(p) + ": " + why);
     }
-    if (in.kv_geometry) {
-      pf.hosted_kv_ms = hosted_fetch_ms(
-          in.kv_geometry->hosted_fetch_bytes(m.native_sparse_from_tokens(), p.pos, p.rows, /*decode=*/false),
-          *in.speeds);
+    // The pass's hosted fetch on its own timeline (attribute_hosted_fetch): on its reader steps as in-place reads at
+    // the rate hosted_fetch_ms prices, else one serial block after its walk price.
+    pf.hosted = attribute_hosted_fetch(m, in.kv_geometry.get(), p.pos, p.rows);
+    if (pf.hosted.placement == HostedFetchPlacement::steps) {
+      pf.speeds.hosted_read_bytes = pf.hosted.step_bytes;
+      pf.speeds.hosted_read_bytes_per_ms = in.speeds->pcie_h2d_bytes_per_ms;
+    } else if (pf.hosted.placement == HostedFetchPlacement::serial) {
+      pf.hosted_serial_ms = hosted_fetch_ms(double(pf.hosted.bytes), *in.speeds);
     }
     const HandPlanShape shape = prefill_pass_shape(p);
     const auto known = std::find_if(shape_budgets.begin(), shape_budgets.end(),
@@ -354,22 +472,26 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         }
       } else {
         pp.priced = true;
-        // The hosted fetch follows the pass's walk price (0 without one: every sum below is then bit for bit the
-        // walk's own).
-        pp.hosted_kv_ms = pf.hosted_kv_ms;
-        pp.pass_ms = t.pass_ms + pf.hosted_kv_ms;
+        // The hosted fetch: placed on the pass's steps, inside the walk price already (t.hosted_read_total_ms of its
+        // makespan); placed serially, after it (0 without one: every sum below is then bit for bit the walk's own).
+        pp.hosted_kv_ms = t.hosted_read_total_ms + pf.hosted_serial_ms;
+        pp.hosted_bytes = pf.hosted.bytes;
+        pp.hosted_placement = pf.hosted.placement;
+        pp.pass_ms = t.pass_ms + pf.hosted_serial_ms;
         pp.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
         sum.h2d += wr.h2d_total;
         sum.d2h += wr.d2h_total;
         sum.stage += t.stage_bytes_total;
         sum.host_read += wr.host_read_total;
         sum.pass_ms += pp.pass_ms;
-        sum.hosted_ms += pf.hosted_kv_ms;
+        sum.hosted_ms += pp.hosted_kv_ms;
+        sum.hosted_serial_ms += pf.hosted_serial_ms;
+        sum.hosted_bytes += pf.hosted.bytes;
         sum.compute_ms += t.compute_total_ms;
         sum.exposed_ms += t.exposed_transfer_total_ms;
         sum.vmm_ms += t.vmm_pass_total_ms;
         if (!last) sum.before_last_ms += pp.pass_ms;
-        if (last) sum.last_hosted_ms = pf.hosted_kv_ms;
+        if (last) sum.last_hosted_serial_ms = pf.hosted_serial_ms;
         if (k == 0 && price_move_in_) {
           q.move_in = count_move_in(m, proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
                                     move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
@@ -400,6 +522,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   q.host_read_bytes = sum.host_read;
   q.pass_ms = sum.pass_ms;
   q.hosted_kv_ms = sum.hosted_ms;
+  q.hosted_bytes = sum.hosted_bytes;
+  q.hosted_serial_ms = sum.hosted_serial_ms;
   q.compute_ms = sum.compute_ms;
   q.exposed_transfer_ms = sum.exposed_ms;
   q.vmm_pass_ms = sum.vmm_ms;
@@ -407,8 +531,9 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   q.kv_reload_ms = last_timing.kv_reload_ms;
   q.transition_vmm_ms = last_timing.transition_vmm_ms;
   // In the order a one-pass candidate is totalled (price_walk_pass's total, then its move-in), so one pass is the
-  // same number to the bit (the last pass's hosted fetch, 0 without a hosted cache, adds nothing then).
-  q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms + sum.last_hosted_ms;
+  // same number to the bit (the last pass's serially placed hosted fetch, 0 without one, adds nothing then; one
+  // placed on its steps is inside last_timing.total_ms, never added again).
+  q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms + sum.last_hosted_serial_ms;
   q.keys.traffic_bytes =
       sum.h2d + sum.d2h + sum.stage + q.move_in.h2d_pinned_bytes + q.move_in.h2d_pageable_bytes + q.move_in.d2h_bytes;
   q.keys.private_ram_bytes = q.private_ram_bytes;

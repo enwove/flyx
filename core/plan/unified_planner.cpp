@@ -1769,10 +1769,13 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       }
       // The hosted caches' fetch for the round's rows at or past the native dense prefix, by the request geometry's
       // own quote (once for the whole model; the rows [ctx - R, ctx), the old chooser's clamp(length - sink, 0, R)).
-      // No manifest object carries it, so it is the same for every residency candidate of this geometry.
+      // No manifest object carries it, so it is the same for every residency candidate of this geometry.  A round
+      // is priced as one serial sum (every step's compute and in-place reads in turn, no transfer lanes), which is
+      // the timeline a prefill pass places the fetch on with nothing in flight beside it: adding it per reader step
+      // would give the same sum, so it is added once here.
       if (const interfaces::SessionKvGeometry* g = request_kv_geometry(req).get()) {
         const int64_t first_row = std::max<int64_t>(0, active_ctx - dec_rows);
-        step_sum += hosted_fetch_ms(g->hosted_fetch_bytes(m.native_sparse_from_tokens(), first_row,
+        step_sum += hosted_fetch_ms(g->hosted_fetch_bytes(hosted_sparse_prefix(m, *g), first_row,
                                                           active_ctx - first_row, /*decode=*/true),
                                     *req.speeds);
       }
@@ -3040,6 +3043,14 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       PrefillStepSpeeds wsp;
       std::string werr;
       if (sin.build_speeds(wm, win_shape, &wsp, &werr)) {
+        // The replay sees the hosted fetch where the quote places it (on wm's own reader steps, at the quote's rate):
+        // a heuristic only, the probe's candidates are quoted as every other.
+        const HostedFetchAttribution hosted =
+            attribute_hosted_fetch(wm, request_kv_geometry(req).get(), /*pos=*/0, /*rows=*/0);
+        if (hosted.placement == HostedFetchPlacement::steps && req.speeds) {
+          wsp.hosted_read_bytes = hosted.step_bytes;
+          wsp.hosted_read_bytes_per_ms = req.speeds->pcie_h2d_bytes_per_ms;
+        }
         deeper = propose_deeper_prefill_depth(wm, solved.walk_plan, solved.walk_result, wsp,
                                               solved.prefill_quote->pull_ahead_limit);
       }

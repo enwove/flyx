@@ -111,6 +111,19 @@ struct PrefillStepSpeeds {
   // Steps with weight or K/V uses whose estimate gave no per-use split (StepWorkEstimate::use_read_bytes): none of
   // their in-place reads leaves device memory, so such a step is priced as it was before (both reads counted).
   int hbm_unattributed_steps = 0;
+
+  // ---- A session's hosted K/V caches (KvHome::hosted_qsa): no manifest object, the backend's own model-level quote
+  // placed on the steps that read them (attribute_hosted_fetch, core/plan/prefill_pricing.h) ----
+  // Bytes step s fetches from host memory into its hosted caches' device cells before its attention reads them: the
+  // backend's k_qsa_fetch* kernels, launched on the step's own compute stream between its selection and the attention
+  // (CUDA qsa_prepare inside indexed_attention), reading page-locked host memory in place.  So they are in-place reads:
+  // price_walk_pass runs them on the in-place lane right after the step's Keep::host_read bytes and before its compute,
+  // sharing the host-to-device link with the H2D pulls and the host DDR cap with every lane, and never hidden behind
+  // the step's own compute.  Empty (no hosted fetch: every price is as before), or one per step.
+  std::vector<uint64_t> hosted_read_bytes;
+  // Their single-path rate (B/ms); 0/negative/non-finite = pcie_h2d_bytes_per_ms (the rate the hosted quote has always
+  // been priced at: hosted_fetch_ms).
+  double hosted_read_bytes_per_ms = 0.0;
 };
 
 // Caller-supplied model work callback for one step at (rows, context_pos); keeps core/plan independent of models/.
@@ -140,6 +153,7 @@ struct StepTiming {
   double stage_start_ms = 0.0;
   double stage_end_ms = 0.0;
   double wb_end_ms = 0.0;
+  double hosted_read_ms = 0.0;       // of compute_ms: the hosted caches' fetch (PrefillStepSpeeds::hosted_read_bytes)
 };
 
 // Codes of ResidencySolverInput::move_in_source: where a shared weight's valid copy is when the request starts, read
@@ -195,6 +209,10 @@ struct PassTiming {
   uint64_t non_overlappable_pageable_bytes = 0;
   uint64_t kv_reload_bytes = 0;
   uint64_t stage_bytes_total = 0;          // total bytes copied pageable->pinned during the pass
+  // The hosted caches' fetch inside the pass (PrefillStepSpeeds::hosted_read_bytes): its bytes, and its busy time on
+  // the in-place lane (contended where it shared the link or the DDR cap), part of compute_total_ms and of pass_ms.
+  uint64_t hosted_read_bytes_total = 0;
+  double hosted_read_total_ms = 0.0;
   std::vector<StepTiming> steps;
   // Set by the solver's candidate scoring when ResidencySolverInput::price_move_in holds (never by price_walk_pass):
   // then total_ms = ttft_ms + move_in.ms, so every comparison sees the move from the bound layout exactly once.
@@ -217,8 +235,10 @@ struct DecodeTransitionContext {
 //     ranges;
 //   - GPU compute stream starts step s at max(prev_comp_end + step_vmm_ms, pull_end[issuer(s)]) where
 //     issuer(s) = (s < pull_ahead) ? -1 : (s - pull_ahead), reads step s's Keep::host_read bytes in place first
-//     (pcie_mapped_bytes_per_ms alone), then runs its compute; the in-place reads share the host-to-device link with
-//     the H2D pulls (a D2H write-back runs the other direction).
+//     (pcie_mapped_bytes_per_ms alone), then its hosted caches' fetch (speeds.hosted_read_bytes, at
+//     hosted_read_bytes_per_ms), then runs its compute; the in-place reads share the host-to-device link with the H2D
+//     pulls (a D2H write-back runs the other direction).  Uncontended, a step's compute is its kernel time plus each
+//     read's bytes / rate, the additive price verbatim; otherwise its kernel follows the last read's end.
 // A finite positive speeds.host_ddr_bytes_per_ms is an explicit hard cap on the stage, copy and in-place read lanes
 // together and on each lane alone. Refuses a plan whose CPU reads a Keep::host_read object in place
 // (compute_target CPU): those are host DDR reads, not link traffic. When `transition` supplies decode residency, adds
@@ -250,9 +270,11 @@ PassTiming price_walk_pass(const interfaces::ResourceManifest& manifest, const W
 // sweep then runs deeper than the source stage at that pull, to at most the step count, and only when something is
 // staged at a measurable stage rate. The replay is price_walk_pass's three lanes at their nominal issue points
 // (GPU, copy FIFO, CPU stage; the startup is one merged pull every step below the pull depth waits for in full),
-// with no prev write-back stage clamp, no host DDR cap, and in-place reads priced additively off the link.
+// with no prev write-back stage clamp, no host DDR cap, and in-place reads (Keep::host_read and the hosted caches'
+// fetch, speeds.hosted_read_bytes) priced additively off the link.
 // nullopt: nothing deeper replays faster, no transfer to hide, or inputs it cannot read (no steps, speeds of
-// another length, a non-finite or negative step time, no H2D rate, a pull past the last step).
+// another length -- hosted_read_bytes included --, a non-finite or negative step time, no H2D rate, a pull past the
+// last step).
 struct DeeperDepthProposal {
   int pull_ahead = 1;
   int stage_ahead = 0;          // the source's raw stage_ahead when nothing is pageable (0 = pull_ahead)

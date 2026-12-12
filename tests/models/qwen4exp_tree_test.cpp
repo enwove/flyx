@@ -1617,6 +1617,7 @@ bool stamps_match(const Qwen4Trunk& t, const Qwen4Manifest& q, bool kv_fp8, int*
     const TrunkLayer& L = t.layers[size_t(st.visit)];
     const QsaRule rule = qsa_rule(L);
     const interfaces::KvIndexerSpec* spec = man.kv_indexer_of(st);
+    ok = ok && st.indexed_cache == (rule.valid() ? L.kv_cache : -1);
     ok = ok && (rule.valid() ? spec != nullptr && spec->block_tokens == rule.group && spec->keep_blocks == rule.keep
                              : st.kv_indexer < 0);
     const bool priced = rule.valid() && L.window == 0 && q.kv_home[size_t(L.layer)] == Qwen4KvHome::paged_object;

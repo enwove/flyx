@@ -22,6 +22,14 @@
 // pass's kept as binding data), one fit check and one price.  A one-pass split whose manifest is the candidate's own
 // manifest object is not walked again when the caller hands the walk it made under walk_options() and the projection
 // reproduces the candidate's walk plan field for field (same_as_source).
+//
+// A session's hosted K/V caches (KvHome::hosted_qsa) are no manifest object: the backend quotes their fetch for the
+// whole model (SessionKvGeometry::hosted_prompt_row_bytes, a prompt row's, every hosted cache together).  Each pass
+// places that quote on its own transfer timeline (attribute_hosted_fetch): the bytes of a slice's rows go to the steps
+// that read that slice by a native selection, as in-place reads price_walk_pass runs beside the pass's pulls and
+// write-backs (PrefillStepSpeeds::hosted_read_bytes).  Only a pass with no such step, or whose readers' rows do not
+// tile it, takes the quote as one serial block after its walk price (the old rule).  Never both: a pass's fetch is
+// priced once, on the timeline or after it.
 #pragma once
 
 #include <cstdint>
@@ -70,17 +78,63 @@ struct PrefillPricingInputs {
   std::function<MoveInCost(const interfaces::ResourceManifest&)> move_in_outside;
   // The request's own session geometry, read here only for its price: its hosted caches' prompt-row fetch quote
   // (SessionKvGeometry::hosted_prompt_row_bytes, all of them once) billed per pass for the rows past each pass
-  // manifest's native dense prefix (hosted_fetch_ms).  null, no hosted cache or a zero quote: nothing billed.
+  // manifest's native dense prefix, placed on that pass's timeline (attribute_hosted_fetch).  null, no hosted cache
+  // or a zero quote: nothing billed, every price as without it.
   std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
 };
 
-// The time the hosted caches take to fetch `bytes` from host memory: copies on the H2D link, as the old chooser's
-// qsa bytes / rates.link.  Added after a pass's walk price, not inside it: the fetch is no manifest object, so the walk
-// neither overlaps it with the pass's pulls nor lets a residency choice move it (it is the same for every candidate
-// of one geometry and work; a wider round or a longer prompt fetches more).  0 when the speeds are not valid.
+// The time the hosted caches take to fetch `bytes` from host memory alone: their in-place reads at the H2D rate, as the
+// old chooser's qsa bytes / rates.link.  The rate price_walk_pass runs a placed fetch at
+// (PrefillStepSpeeds::hosted_read_bytes_per_ms) and the price of a pass that places it serially.  0 when the speeds are
+// not valid.
 inline double hosted_fetch_ms(double bytes, const HardwareSpeeds& speeds) {
   return bytes > 0.0 && speeds.valid() ? bytes / speeds.pcie_h2d_bytes_per_ms : 0.0;
 }
+
+// Where one pass's hosted fetch goes on its timeline.
+enum class HostedFetchPlacement : uint8_t {
+  none,    // nothing fetched: no geometry, no hosted cache, a zero quote, or every row inside the dense prefix
+  steps,   // on the steps that read a native selection (HostedFetchAttribution::step_bytes), in place
+  serial,  // one block after the pass's walk price (the old rule): no step to place it on (serial_reason)
+};
+
+// One pass's hosted fetch placed on its steps.
+//
+// What is known.  The quote is a prompt row's bytes for every hosted cache together (the backend's qsa_row_bytes sums
+// its caches), fetched for each row at or past the manifest's native dense prefix (SessionKvGeometry::
+// hosted_fetch_bytes).  The backend fetches a tile's selected groups inside the attention of a layer whose cache is
+// hosted, on that step's compute stream, before the attention reads them.  A hosted cache is a QSA layer's: only a
+// step that reads by a native selection (ResourceManifest::kv_indexer_of: native, with a dense prefix) can fetch.  A
+// step states the rows it runs (pos_begin, rows), so a slice's rows -- and their bytes, the quote being per row -- are
+// the slice's own.
+//
+// What is not known, and the rule for it.  The manifest does not say which native readers' caches are hosted (the
+// geometry's homes are per cache, the manifest's steps per visit, and a hosted cache states no object), nor how the
+// quote splits between caches (their budgets, heads and stores differ).  Rule: a slice's bytes are split evenly over
+// that slice's native readers, in step order, the remainder a byte each to the first ones.  So:
+//   - the bytes are exact per slice and in total (sum of step_bytes == bytes == the pass's hosted_fetch_bytes): never
+//     counted twice, never moved to another slice's rows;
+//   - each byte is read on the compute stream of a step of its own slice, never hidden behind any compute;
+//   - between the readers of one slice the split is an assumption.  It moves only how the fetch overlaps or contends
+//     with the transfers in flight (pulls share the link, every lane the DDR cap); uncontended, the pass costs
+//     exactly its walk price plus bytes / rate whatever the split.
+// The pass falls back to `serial` (the old rule: one block after the walk price, contending with nothing) when no
+// step reads by a native selection, a reader states no rows (pos_begin < 0 or rows <= 0), or the readers' slices do
+// not tile [pos, pos + rows) exactly (pos and rows the pass's; rows <= 0: the readers' own span, which must then be
+// contiguous).
+struct HostedFetchAttribution {
+  HostedFetchPlacement placement = HostedFetchPlacement::none;
+  uint64_t bytes = 0;                // the pass's whole fetch, whatever the placement
+  std::vector<uint64_t> step_bytes;  // placement steps: one per manifest step, summing to `bytes`; else empty
+  int reader_steps = 0;              // steps reading by a native selection with a dense prefix
+  int slices = 0;                    // distinct row ranges among them (placement steps)
+  std::string serial_reason;         // placement serial: why no step carries the fetch
+};
+// A device-only reader must neither start the hosted charge early nor share its bytes.
+int64_t hosted_sparse_prefix(const interfaces::ResourceManifest& m, const interfaces::SessionKvGeometry& g);
+HostedFetchAttribution attribute_hosted_fetch(const interfaces::ResourceManifest& m,
+                                              const interfaces::SessionKvGeometry* geometry, int64_t pos,
+                                              int64_t rows);
 
 // A shared budget over real walk() calls, charged at the call site.  max_walks = 0 means unlimited (the default
 // everywhere: no walk is ever refused).  take() charges one walk before it is made: a walk that is then refused by
@@ -125,7 +179,11 @@ struct PrefillPassPrice {
   bool fits = false;               // inside its own shape's budgets (check_hand_plan_fit)
   bool priced = false;             // price_walk_pass priced it (only while every pass before it fit and priced)
   double pass_ms = 0.0;            // its makespan alone (no move-in, no return home), hosted_kv_ms included
-  double hosted_kv_ms = 0.0;       // its hosted caches' fetch (PrefillPricingInputs::kv_geometry)
+  // Its hosted caches' fetch (PrefillPricingInputs::kv_geometry): on its steps, their busy time on the in-place lane
+  // (inside the walk price's makespan, contended or not); placed serially, the block added after it.
+  double hosted_kv_ms = 0.0;
+  uint64_t hosted_bytes = 0;
+  HostedFetchPlacement hosted_placement = HostedFetchPlacement::none;
   uint64_t device_need_bytes = 0;  // what check_hand_plan_fit compares with the device budget
   uint64_t held_vram_bytes = 0;    // the key's held VRAM
   uint64_t pinned_peak_bytes = 0;
@@ -178,6 +236,8 @@ struct PrefillQuote {
   uint64_t host_read_bytes = 0;
   double pass_ms = 0.0;              // the passes one after another (each its makespan, in-pass VMM inside)
   double hosted_kv_ms = 0.0;         // part of pass_ms (and of keys.total_ms): the hosted caches' fetches, summed
+  uint64_t hosted_bytes = 0;         // what they fetch, summed (never in traffic_bytes: the same for every candidate)
+  double hosted_serial_ms = 0.0;     // of hosted_kv_ms: the passes that placed it serially (no reader step)
   double compute_ms = 0.0;           // parts of pass_ms, summed for telemetry
   double exposed_transfer_ms = 0.0;
   double vmm_pass_ms = 0.0;
@@ -188,8 +248,9 @@ struct PrefillQuote {
   double transition_vmm_ms = 0.0;
   double home_ms() const { return decode_copy_back_ms + kv_reload_ms + transition_vmm_ms; }
 
-  // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms + the last's hosted_kv_ms (0
-  // without a hosted cache: then the sum is a one-pass candidate's keys_of to the bit).
+  // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms + the last's serially placed
+  // hosted fetch (0 without one: then the sum is a one-pass candidate's keys_of to the bit).  A fetch placed on the
+  // last pass's steps is inside its ttft already.
   PrefillQuoteKeys keys;
   std::vector<PrefillPassPrice> passes;
   PrefillFirstPass first;  // set once the first pass is walked
@@ -248,7 +309,10 @@ class PrefillPricing {
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
     PrefillStepSpeeds speeds;
     PrefillBudgets budgets;
-    double hosted_kv_ms = 0.0;  // the same for every candidate (no object moves it)
+    // The pass's hosted fetch: on its steps (speeds.hosted_read_bytes, priced inside the walk), or serial: then
+    // hosted_serial_ms, the same for every candidate (no object moves it), is added after the walk price.
+    HostedFetchAttribution hosted;
+    double hosted_serial_ms = 0.0;
   };
   void build(const PrefillPricingInputs& in);
   bool refuse(std::string why);

@@ -1372,6 +1372,13 @@ flyx_add_unit_test(hbm_dedupe_test core/plan/hbm_dedupe_test.cpp)
 add_test(NAME hbm_dedupe COMMAND hbm_dedupe_test)
 set_property(TEST hbm_dedupe APPEND PROPERTY LABELS unit quick)
 
+# A session's hosted K/V fetch (KvHome::hosted_qsa, a model-level quote) on the prefill transfer timeline: placed on the
+# native readers' steps by slice, priced by price_walk_pass beside pulls and write-backs, serial only without a reader
+# (pure CPU). Appended after flyx_finish_test_labels(), so its labels are set by hand here.
+flyx_add_unit_test(hosted_fetch_test core/plan/hosted_fetch_test.cpp)
+add_test(NAME hosted_fetch COMMAND hosted_fetch_test)
+set_property(TEST hosted_fetch APPEND PROPERTY LABELS unit quick)
+
 # Qwen4's tree route as open_model gives it (models/qwen4exp/qwen4exp.cpp: model_tree, generate_tree_manifest,
 # resource_manifest) on the tiny qwen4exp fixtures; a real Qwen4 GGUF's first shard as a second argument checks it too
 # (opt-in, by hand).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.

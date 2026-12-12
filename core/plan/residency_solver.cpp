@@ -1636,6 +1636,16 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
       (speeds.pcie_mapped_bytes_per_ms > 0.0 && std::isfinite(speeds.pcie_mapped_bytes_per_ms))
           ? speeds.pcie_mapped_bytes_per_ms
           : r_h2d;
+  // The hosted caches' fetch (one entry a step, or none) at its own single-path rate, else the H2D rate.
+  if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes.size() != n) {
+    return fail("hosted_read_bytes does not match manifest.steps");
+  }
+  const bool any_hosted = std::any_of(speeds.hosted_read_bytes.begin(), speeds.hosted_read_bytes.end(),
+                                      [](uint64_t b) { return b > 0; });
+  const double r_hosted =
+      (speeds.hosted_read_bytes_per_ms > 0.0 && std::isfinite(speeds.hosted_read_bytes_per_ms))
+          ? speeds.hosted_read_bytes_per_ms
+          : r_h2d;
   // The walk counts every Keep::host_read use in host_read_bytes whatever reads it, and this pass prices those bytes
   // as GPU reads over PCIe: a plan that hands such an object to the CPU (host DDR reads, no link) is refused rather
   // than priced as link traffic.
@@ -1653,9 +1663,9 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   }
   // Transfers run on two FIFO lanes (TransferLanes) issued at StepExecutor's nominal points: stage(s) and
   // pull_for_next(s) at begin_step(s), when step s's compute starts; write_back(s) and streamed-arena release fences
-  // at end_step(s), behind compute_done[s]. Step s's in-place reads (Keep::host_read) run on a third lane at the front
-  // of its compute: they start with it and its compute follows them, serially, as the additive model priced them
-  // (compute + bytes / rate). With an explicit host DDR cap all three share it (one DDR byte per H2D, D2H or in-place
+  // at end_step(s), behind compute_done[s]. Step s's in-place reads (Keep::host_read, then its hosted caches' fetch,
+  // speeds.hosted_read_bytes) run on a third lane at the front of its compute: they start with it and its compute
+  // follows them, serially, as the additive model priced them (compute + bytes / rate). With an explicit host DDR cap all three share it (one DDR byte per H2D, D2H or in-place
   // byte, two per staged byte), and the in-place reads share the host-to-device link with the H2D pulls, never with a
   // D2H write-back. A staged piece snapshots pageable host bytes, so it starts no earlier than the most recent
   // write-back already enqueued for the same object (StepExecutor::sync_and_commit_wb_for before issue_stage);
@@ -1666,9 +1676,11 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   const double h2d_rate = std::max(r_h2d, 1e-6);
   const double d2h_rate = std::max(r_d2h, 1e-6);
   const double mapped_rate = std::max(r_mapped, 1e-6);
+  const double hosted_rate = std::max(r_hosted, 1e-6);
   // No probe measures H2D copies and in-place reads running together, so the link carries at most the faster rate
-  // either demonstrated alone: never their sum, and no overlap factor.
-  const double link_cap = std::max(h2d_rate, mapped_rate);
+  // either demonstrated alone: never their sum, and no overlap factor.  A hosted fetch's rate counts among them only
+  // when a step fetches something (without one the cap is the two-rate cap to the bit).
+  const double link_cap = any_hosted ? std::max({h2d_rate, mapped_rate, hosted_rate}) : std::max(h2d_rate, mapped_rate);
 
   // Separate one-time publish VMM (resident objects + streaming arena mapped at load_plan) from per-step pass VMM
   // (workspace delta resizes + Keep::lent map/unmap): publish_vmm_ms, shared with the depth replay.
@@ -1676,8 +1688,10 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
 
   size_t stage_pieces = walk_result.stage_before_first.size();
   for (const StepWalk& sw : walk_result.steps) stage_pieces += sw.stage.size();
-  // Copy jobs: the first pull, then at most a pull and a write-back or fence a step; at most one in-place read a step.
-  TransferLanes lanes(ddr_cap, link_cap, stage_pieces, 2 * n + 1, walk_result.host_read_total > 0 ? n : 0);
+  // Copy jobs: the first pull, then at most a pull and a write-back or fence a step; at most two in-place reads a step
+  // (its Keep::host_read bytes, then its hosted fetch).
+  TransferLanes lanes(ddr_cap, link_cap, stage_pieces, 2 * n + 1,
+                      (walk_result.host_read_total > 0 ? n : 0) + (any_hosted ? n : 0));
   // Most recently issued write-back (copy-lane job id) per object, recorded only at end_step(s) below. A stage
   // issued at begin_step(s) therefore waits on write-backs of steps < s only, never on wb(s) itself.
   std::unordered_map<int, int> last_wb_by_object;
@@ -1818,21 +1832,46 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
         }
       }
     }
-    if (sw.host_read_bytes == 0) {
+    // The step's hosted fetch (PrefillStepSpeeds::hosted_read_bytes): issued by the same compute stream right after
+    // its in-place reads, so it queues behind them on the in-place lane and the kernel waits for both.
+    const uint64_t hosted_bytes = any_hosted ? speeds.hosted_read_bytes[s] : 0;
+    if (sw.host_read_bytes == 0 && hosted_bytes == 0) {
       st.compute_ms = kernel_ms;
       st.comp_end_ms = st.comp_start_ms + st.compute_ms;
     } else {
       const int read_job =
-          lanes.add(TransferLanes::kMapped, sw.host_read_bytes, mapped_rate, st.comp_start_ms, /*on_link=*/true);
-      if (!lanes.run_until(read_job, &lane_error)) return fail(lane_error);
-      const TransferLanes::Job& rj = lanes.job(read_job);
-      if (rj.solo && rj.start == st.comp_start_ms) {
-        // Uncontended: the additive price (compute + bytes / rate) verbatim.
-        st.compute_ms = kernel_ms + rj.busy_ms;
+          sw.host_read_bytes > 0
+              ? lanes.add(TransferLanes::kMapped, sw.host_read_bytes, mapped_rate, st.comp_start_ms, /*on_link=*/true)
+              : -1;
+      const int hosted_job =
+          hosted_bytes > 0
+              ? lanes.add(TransferLanes::kMapped, hosted_bytes, hosted_rate, st.comp_start_ms, /*on_link=*/true)
+              : -1;
+      const int last_job = hosted_job >= 0 ? hosted_job : read_job;
+      if (!lanes.run_until(last_job, &lane_error)) return fail(lane_error);
+      // Uncontended: each read ran alone at its rate, the first from the compute start, the second right behind it.
+      bool solo = true;
+      double expect_start = st.comp_start_ms;
+      for (const int id : {read_job, hosted_job}) {
+        if (id < 0) continue;
+        const TransferLanes::Job& j = lanes.job(id);
+        solo = solo && j.solo && j.start == expect_start;
+        expect_start = j.end;
+      }
+      if (solo) {
+        // The additive price (compute + bytes / rate, each read in turn) verbatim.
+        st.compute_ms = kernel_ms;
+        if (read_job >= 0) st.compute_ms += lanes.job(read_job).busy_ms;
+        if (hosted_job >= 0) st.compute_ms += lanes.job(hosted_job).busy_ms;
         st.comp_end_ms = st.comp_start_ms + st.compute_ms;
       } else {
-        st.comp_end_ms = rj.end + kernel_ms;
+        st.comp_end_ms = lanes.job(last_job).end + kernel_ms;
         st.compute_ms = st.comp_end_ms - st.comp_start_ms;
+      }
+      if (hosted_job >= 0) {
+        st.hosted_read_ms = lanes.job(hosted_job).busy_ms;
+        out.hosted_read_total_ms += st.hosted_read_ms;
+        out.hosted_read_bytes_total += hosted_bytes;
       }
     }
     st.step_ms = st.comp_end_ms - prev_gpu;
@@ -3128,6 +3167,8 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     t.ttft_ms = t.pass_ms + t.decode_copy_back_ms + t.kv_reload_ms + t.transition_vmm_ms;  // price_walk_pass's order
     t.total_ms = q.keys.total_ms;
     t.stage_bytes_total = q.stage_bytes;
+    t.hosted_read_bytes_total = q.hosted_bytes;
+    t.hosted_read_total_ms = q.hosted_kv_ms;  // the quote's: a pass placed serially (no reader step) included
     t.move_in = q.move_in;
     out.timing = std::move(t);
     out.held_vram_bytes = q.held_vram_bytes;
@@ -3477,6 +3518,10 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
   const double stage_rate = rate_or_zero(speeds.stage_bytes_per_ms);  // 0: stages unpriced here
   const double mapped_rate = rate_or_zero(speeds.pcie_mapped_bytes_per_ms) > 0.0 ? speeds.pcie_mapped_bytes_per_ms
                                                                                   : h2d_rate;
+  // The hosted caches' fetch, at price_walk_pass's rate (H2D when unstated); speeds of another length are refused.
+  if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes.size() != n) return std::nullopt;
+  const double hosted_rate = rate_or_zero(speeds.hosted_read_bytes_per_ms) > 0.0 ? speeds.hosted_read_bytes_per_ms
+                                                                                  : h2d_rate;
   // Depths in int64 throughout: a source depth of INT_MAX plus one never overflows, and every depth at or past the step
   // count replays the same (all pulls, resp. all stages, before the pass), so the replay clamps to n.
   const int64_t n64 = int64_t(std::min<size_t>(n, size_t(std::numeric_limits<int>::max())));
@@ -3492,7 +3537,7 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
     return i < plan.host_pageable.size() && plan.host_pageable[i] != 0;
   };
 
-  // Per step: compute (in-place reads added uncontended), VMM, write-back (a copy-FIFO job only when the step writes
+  // Per step: compute (in-place reads -- Keep::host_read, then the hosted fetch -- added uncontended), VMM, write-back (a copy-FIFO job only when the step writes
   // something back, as end_step issues it). Per use step u >= p0: its pull and stage, and whether a pull exists at all
   // (an empty pull_for_next issues no copy job: it neither waits behind an earlier write-back nor moves the FIFO).
   // pull_before_first serves the uses below p0 and is kept whole: at every replayed depth P >= p0 those uses stay
@@ -3519,6 +3564,9 @@ std::optional<DeeperDepthProposal> propose_deeper_prefill_depth(const ResourceMa
     const double c = speeds.step_compute_ms[s];
     if (!std::isfinite(c) || c < 0.0) return std::nullopt;
     comp[s] = c + (sw.host_read_bytes > 0 ? double(sw.host_read_bytes) / mapped_rate : 0.0);
+    if (!speeds.hosted_read_bytes.empty() && speeds.hosted_read_bytes[s] > 0) {
+      comp[s] += double(speeds.hosted_read_bytes[s]) / hosted_rate;
+    }
     vmm[s] = std::isfinite(sw.vmm_overhead_ms) ? std::max(0.0, sw.vmm_overhead_ms) : 0.0;
     if (!sw.write_back.empty()) {
       has_wb[s] = 1;
