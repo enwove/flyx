@@ -587,11 +587,11 @@ __device__ __forceinline__ void moe_expert_task(
   }
 }
 
-// The grid: (task slots, column blocks) where the block type has no local table, else (column blocks, task slots);
-// a slot of an expert that takes several (moe_blocks_ops.h: kMoeExpertParts) takes its share of the column blocks
-// in the grid's first rows of them and none after.  MINB: the blocks an SM the kernel is compiled to fit (its
-// registers a thread at most 65536 / (256 MINB); 0: as they come): what an SM gets through goes with the warps it
-// holds, and the units a lane keeps decoded are most of a thread's registers.
+// The grid: (task slots, column blocks); a slot of an expert that takes several (moe_blocks_ops.h: kMoeExpertParts)
+// takes its share of the column blocks in the grid's first rows of them and none after.  Its block types
+// (moe_expert_tasks_type) decode a unit with no table of the block's, so a block holds none.  MINB: the blocks an SM
+// the kernel is compiled to fit (its registers a thread at most 65536 / (256 MINB); 0: as they come): what an SM
+// gets through goes with the warps it holds, and the units a lane keeps decoded are most of a thread's registers.
 template <class F, bool FUSE_ACT, bool IS_DOWN, int UL, int NCP, int MINB>
 __global__ void __launch_bounds__(32 * kMoeDp4aWarps, MINB)
     k_moe_blocks_q8_expert(Tables T, const int8_t* __restrict__ q8_a, const float* __restrict__ q8_d,
@@ -601,32 +601,21 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps, MINB)
                            const float* __restrict__ RS_up, int N_exp, int I_or_H, int K, const MoeTask* tasks,
                            const int* n_tasks, const int* pairs, int top_k, float situ_beta, float situ_linear_beta,
                            float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16, int exact_situ) {
+  static_assert(kNoLocalTable<F>, "a block type whose units decode with no table of the block's");
   pdl_trigger();
   pdl_wait();
-  constexpr bool SWAP = kNoLocalTable<F>;
-  const int task = int(SWAP ? blockIdx.x : blockIdx.y);
+  const int task = int(blockIdx.x);
   if (task >= *n_tasks) return;
   const MoeTask tk = tasks[task];
   // The slot's column block: part j of m slots takes j, j + m, ... (kMoeTaskPartShift); past the last: none.
   const int nb = tk.nb & 0xFF, part = (tk.nb >> kMoeTaskPartShift) & 0xFF;
   const int parts = ((tk.nb >> kMoeTaskPartsShift) & 0xFF) + 1;
-  const int cb = int(SWAP ? blockIdx.y : blockIdx.x) * parts + part;
+  const int cb = int(blockIdx.y) * parts + part;
   const int col0 = (cb * kMoeDp4aWarps + int(threadIdx.x >> 5)) * (FUSE_ACT ? 1 : NCP);
-  if constexpr (kNoLocalTable<F>) {
-    typename F::Local local{};
-    moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
-                                                   I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
-                                                   situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
-  } else {
-    __shared__ typename F::Local local;
-    if constexpr (!std::is_same_v<F, FQ8_0>) {  // Q8_0's units are their bytes: no table
-      F::tables(T, local);
-      __syncthreads();
-    }
-    moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
-                                                   I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
-                                                   situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
-  }
+  const EmptyLocal local{};
+  moe_expert_task<F, FUSE_ACT, IS_DOWN, UL, NCP>(T, local, q8_a, q8_d, q8_s, W, D, RS, W_up, D_up, RS_up, N_exp,
+                                                 I_or_H, K, tk.expert, nb, pairs + tk.p0, col0, top_k, situ_beta,
+                                                 situ_linear_beta, out, ld_out, act_bf16, exact_situ != 0);
 }
 
 // ---- INT8 Tensor Core mma.m16n8k32 grouped MoE kernel (BM = 16 rows/task, CT sets of 8 cols/block: kMoeMmaCT) ----
@@ -2100,7 +2089,7 @@ void launch_expert_q8(const Tables& T, const ExpertMat& W, int I_or_H, int K, in
     throw std::logic_error("moe dp4a: whole-expert tasks of K = " + std::to_string(K));
   auto run = [&](auto kernel, int ncp) {
     const int nx = ceil_div(N_work, kMoeDp4aWarps * (FUSE_ACT ? 1 : ncp));
-    const dim3 grid = kNoLocalTable<F> ? dim3(max_tiles, nx) : dim3(nx, max_tiles);
+    const dim3 grid(max_tiles, nx);  // (task slots, column blocks)
     launch_dependent(kernel, grid, dim3(32 * kMoeDp4aWarps), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data,
                      W.blk.scales, W.rs, w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, sc->tasks, sc->n_tasks, sc->pairs,
                      top_k, situ_beta, situ_linear_beta, out, ld_out, act_bf16, int(exact_situ));
