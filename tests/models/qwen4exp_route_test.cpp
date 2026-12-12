@@ -240,6 +240,49 @@ std::map<uint64_t, std::tuple<int, uint64_t, std::string>> persistent(const Reso
   return out;
 }
 
+// Every object of a manifest the route compacted keeps its name and its provenance, whatever was left out before or
+// after it: a name, one provenance entry an object naming it, its node on a chain from the tree's root, and for a
+// weight or K/V object the node, layer, or visit it is owned by.  Checked on each manifest alone, so requests that
+// all lost the same names or ancestors still fail here (persistent() would compare them equal).
+void check_names_and_provenance(const std::string& at, const GeneratedManifest& g, int root_id) {
+  const ResourceManifest& m = g.manifest;
+  bool named = true, provenance = g.provenance.size() == m.objects.size(), owners = provenance;
+  std::string first;
+  auto note = [&](size_t i, const char* what) {
+    if (first.empty())
+      first = " (object " + std::to_string(i) + " '" + m.objects[i].name + "': " + what + ")";
+  };
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    const auto& o = m.objects[i];
+    if (o.name.empty()) {
+      named = false;
+      note(i, "no name");
+    }
+    if (i >= g.provenance.size()) continue;
+    const interfaces::ObjectProvenance& p = g.provenance[i];
+    const std::vector<int>& anc = p.ancestor_node_ids;
+    if (p.object_id != int(i) || p.node_id < 0 || anc.empty() || anc.front() != root_id ||
+        std::find(anc.begin(), anc.end(), p.node_id) == anc.end()) {
+      provenance = false;
+      note(i, "provenance id, node, or ancestor chain");
+    }
+    if (!is_weight(o.kind) && o.kind != ObjectKind::kv_exact) continue;
+    const bool owned = o.kind == ObjectKind::embed_weights   ? p.node_kind == ModuleKind::embed
+                       : o.kind == ObjectKind::head_weights  ? p.node_kind == ModuleKind::head
+                       : o.owner.kind == OwnerKind::layer    ? p.physical_layer == o.owner.index
+                       : o.owner.kind == OwnerKind::visit    ? p.visit == o.owner.index
+                                                             : true;
+    if (!owned) {
+      owners = false;
+      note(i, "provenance owner");
+    }
+  }
+  check(named, at + ": every object keeps its name" + first);
+  check(provenance, at + ": one provenance entry an object (" + std::to_string(g.provenance.size()) + " for " +
+                        std::to_string(m.objects.size()) + "), each on a chain from the root to its node" + first);
+  check(owners, at + ": each weight and K/V object's provenance names its owner (embed, head, layer, visit)" + first);
+}
+
 // What open_model gave, and the model-private reading of the same description and programs, to compare with.
 struct Opened {
   std::unique_ptr<interfaces::Model> model;
@@ -388,6 +431,7 @@ void check_session(const std::string& at, const Opened& o, const Session& s, int
     const std::string tag = at + " " + what;
     const GeneratedManifest g = route(tag, o, r);
     check_stated(tag, g.manifest, o, r, s);
+    check_names_and_provenance(tag, g, o.ref_tree.id);
     const auto p = persistent(g.manifest);
     if (shared.empty()) {
       shared = p;
@@ -861,9 +905,13 @@ void run_real(const std::string& path) {
   check(o.trunk.layers.size() == 40, "real: 40 trunk layers (the file's MTP layer left out)");
   const Session s = session(8192, false, 1, o.caches, Homes::paged);
   const auto t3 = std::chrono::steady_clock::now();
-  const ResourceManifest pre = route("real one pass", o, prefill(s, 8192, 8192, 0)).manifest;
+  const GeneratedManifest pre_gen = route("real one pass", o, prefill(s, 8192, 8192, 0));
+  const ResourceManifest& pre = pre_gen.manifest;
   const auto t4 = std::chrono::steady_clock::now();
-  const ResourceManifest dec = route("real round", o, round_at(s, 4096)).manifest;
+  const GeneratedManifest dec_gen = route("real round", o, round_at(s, 4096));
+  const ResourceManifest& dec = dec_gen.manifest;
+  check_names_and_provenance("real one pass", pre_gen, o.ref_tree.id);
+  check_names_and_provenance("real round", dec_gen, o.ref_tree.id);
   check(pre.steps.size() == 42 && dec.steps.size() == 42, "real: 42 steps a pass and a round (embed, 40 layers, head)");
   check(count_kind(dec, ObjectKind::expert_group) == 40 * 256, "real: expert_group 1: 10240 expert objects");
   check(persistent(pre) == persistent(dec), "real: prefill and decode name the same weight and K/V objects");
