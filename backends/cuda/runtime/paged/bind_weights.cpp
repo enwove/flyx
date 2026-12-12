@@ -298,23 +298,56 @@ struct DrafterImageProbe {
   size_t total_bytes = 0;
 };
 
+// The MTP layer whose weights are drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal):
+// m->mtp_block when it has hyper-connections and borrows the model's only embedding and only head; -1 otherwise (its
+// weights then stay where bind put them, as before).  The CUDA bind unpacks the same blocks (loader/bind.cpp,
+// mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step (regions/plan.cpp).
+int mtp_part_block(const flyx_bmodel* m) {
+  if (!m || m->mtp_block < 0 || size_t(m->mtp_block) >= m->blocks.size()) return -1;
+  const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(m->mtp_block)]);
+  if (!t || !t->has_hc) return -1;
+  int embeds = 0, heads = 0;
+  for (const Block& b : m->blocks) {
+    embeds += std::holds_alternative<EmbedBlock>(b);
+    heads += std::holds_alternative<HeadBlock>(b);
+  }
+  if (embeds != 1 || heads != 1) return -1;
+  auto is_hc = [&](int j) { return j >= 0 && size_t(j) < m->blocks.size() && std::holds_alternative<HcBlock>(m->blocks[size_t(j)]); };
+  if (!is_hc(t->hc_attn) || !is_hc(t->hc_ffn) || !is_hc(t->hc_head) || t->attn < 0 ||
+      size_t(t->attn) >= m->blocks.size() || !std::holds_alternative<AttnBlock>(m->blocks[size_t(t->attn)]))
+    return -1;
+  return m->mtp_block;
+}
+
 // The blocks of each drafter_weights part, in the models' binding order (models/drafters/drafter_tree.h,
-// drafter_weight_parts): the block drafters (DSpark, DFlash2; not DSpine) in block order, each one's own block (its
-// shared weights) first and then each of its layer blocks.  Part k of the manifest is entry k.
-std::vector<int> drafter_part_blocks(const flyx_bmodel* m) {
+// drafter_weight_parts): the paged drafters (DSpark, DFlash2, not DSpine; the MTP layer of mtp_part_block) in block
+// order, each one's own block (its shared weights) first and then each of its layer blocks; the MTP layer's context
+// part (its block, HC attention mix and attention) and then its layer part (its HC FFN mix, its MLP when dense, its HC
+// head collapse).  Part k of the manifest is entry k.
+std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
   std::vector<int> heads;
   if (m->dspark_block >= 0) heads.push_back(m->dspark_block);
   if (m->dflash_block >= 0 && !std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]).dspine)
     heads.push_back(m->dflash_block);
+  if (const int mtp = mtp_part_block(m); mtp >= 0) heads.push_back(mtp);
   std::sort(heads.begin(), heads.end());
-  std::vector<int> out;
+  std::vector<std::vector<int>> out;
   for (int h : heads) {
-    out.push_back(h);
+    if (const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(h)])) {
+      std::vector<int> context{h, t->hc_attn, t->attn}, layer{t->hc_ffn, t->hc_head};
+      if (std::holds_alternative<MlpBlock>(m->blocks[size_t(t->mlp)])) layer.push_back(t->mlp);
+      std::sort(context.begin(), context.end());
+      std::sort(layer.begin(), layer.end());
+      out.push_back(std::move(context));
+      out.push_back(std::move(layer));
+      continue;
+    }
+    out.push_back({h});
     if (const auto* ds = std::get_if<DSparkBlock>(&m->blocks[size_t(h)])) {
-      for (int j = 0; j < ds->layers(); ++j) out.push_back(ds->first_layer + j);
+      for (int j = 0; j < ds->layers(); ++j) out.push_back({ds->first_layer + j});
     } else {
       const auto& df = std::get<DFlashBlock>(m->blocks[size_t(h)]);
-      for (int j = 0; j < df.layers(); ++j) out.push_back(df.first_layer + j);
+      for (int j = 0; j < df.layers(); ++j) out.push_back({df.first_layer + j});
     }
   }
   return out;
@@ -323,26 +356,29 @@ std::vector<int> drafter_part_blocks(const flyx_bmodel* m) {
 // Every device allocation of each drafter part (drafter_part_blocks' order), excluding post-bind optional draft-head
 // copies such as markov_coarse, which stay separately trimmable via trim_draft_heads.  A part's planes are packed
 // back to back at 256-byte offsets in its own object.  An allocation two parts would both point at cannot move with
-// either alone: refused.
+// either alone: refused.  An MTP part takes only the MTP layer's own allocations (m->mtp_part_allocs): a pointer of
+// its blocks into an allocation another block made stays where it is.
 std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
-  const std::vector<int> part_blocks = drafter_part_blocks(m);
+  const std::vector<std::vector<int>> part_blocks = drafter_part_blocks(m);
   std::vector<DrafterImageProbe> parts(part_blocks.size());
   std::unordered_map<const void*, int> part_of;  // allocation -> the part that holds it
   for (size_t k = 0; k < part_blocks.size(); ++k) {
     DrafterImageProbe& out = parts[k];
     std::unordered_map<const void*, size_t> off_of;
-    const int bi = part_blocks[k];
-    out.blocks.push_back(bi);
+    bool own_only = false;  // an MTP part: only m->mtp_part_allocs
+    int bi = -1;
 
     auto track_ptr = [&](const void* p, std::function<void(uint8_t*)> set) {
       if (!p) return;
+      if (own_only && !m->mtp_part_allocs.count(p)) return;
       auto oit = off_of.find(p);
       if (oit == off_of.end()) {
         auto ait = m->allocs.find(const_cast<void*>(p));
         if (ait == m->allocs.end()) return;
         if (auto pit = part_of.find(p); pit != part_of.end() && pit->second != int(k)) {
-          throw std::logic_error("paged bind_weights: drafter blocks " + std::to_string(part_blocks[size_t(pit->second)]) +
-                                 " and " + std::to_string(bi) +
+          throw std::logic_error("paged bind_weights: drafter blocks " +
+                                 std::to_string(part_blocks[size_t(pit->second)].front()) + " and " +
+                                 std::to_string(bi) +
                                  " share one device allocation, so their drafter_weights parts cannot move apart");
         }
         part_of[p] = int(k);
@@ -372,8 +408,50 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       for (BlockMat& bm : lin.blk) track_bmat(bm);
     };
 
+    // An MTP part holds the MTP block or its HC blocks (a block drafter's part never holds either).
+    own_only = std::any_of(part_blocks[k].begin(), part_blocks[k].end(), [&](int j) {
+      return std::holds_alternative<MtpBlock>(m->blocks[size_t(j)]) ||
+             std::holds_alternative<HcBlock>(m->blocks[size_t(j)]);
+    });
+    for (const int block_index : part_blocks[k]) {
+    bi = block_index;
+    out.blocks.push_back(bi);
     Block& blk = m->blocks[size_t(bi)];
-    if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
+    if (auto* t = own_only ? std::get_if<MtpBlock>(&blk) : nullptr) {
+      track_norm(t->norm_emb);
+      track_norm(t->norm_hidden);
+      track_norm(t->norm);
+      track_lin(t->fc);
+    } else if (auto* h = own_only ? std::get_if<HcBlock>(&blk) : nullptr) {
+      track_norm(h->norm);
+      track_lin(h->down);
+      track_lin(h->up);
+      track_lin(h->inject);
+      track_lin(h->down_inject);
+    } else if (auto* a = own_only ? std::get_if<AttnBlock>(&blk) : nullptr) {
+      // Its rotary factors (rope) are never its own planes here: a table bind may share between attention blocks.
+      track_norm(a->norm);
+      track_norm(a->q_norm);
+      track_norm(a->k_norm);
+      track_norm(a->post_norm);
+      track_norm(a->index_q_norm);
+      track_norm(a->index_k_norm);
+      track_lin(a->w_in);
+      track_lin(a->w_out);
+      track_lin(a->index_in);
+      track_ptr(a->qkv_b, [a](uint8_t* p) { a->qkv_b = reinterpret_cast<float*>(p); });
+      track_ptr(a->o_b, [a](uint8_t* p) { a->o_b = reinterpret_cast<float*>(p); });
+      track_ptr(a->sinks, [a](uint8_t* p) { a->sinks = reinterpret_cast<float*>(p); });
+    } else if (auto* f = own_only ? std::get_if<MlpBlock>(&blk) : nullptr) {
+      track_norm(f->norm);
+      track_norm(f->post_norm);
+      track_norm(f->pl_norm);
+      track_lin(f->w_gu);
+      track_lin(f->w_down);
+      track_lin(f->w_pl_gate);
+      track_lin(f->w_pl_proj);
+      track_ptr(f->out_scale, [f](uint8_t* p) { f->out_scale = reinterpret_cast<const float*>(p); });
+    } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
       track_norm(ds->tok_norm);
       track_norm(ds->norm);
       track_norm(ds->markov_ctx_norm);
@@ -430,7 +508,8 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       track_ptr(fl->mlp_base, [fl](uint8_t* p) { fl->mlp_base = reinterpret_cast<float*>(p); });
     } else {
       throw std::logic_error("paged bind_weights: drafter part block " + std::to_string(bi) +
-                             " is not a DSpark or DFlash2 block or layer");
+                             " is not a DSpark or DFlash2 block or layer, nor an MTP layer's");
+    }
     }
   }
   return parts;
@@ -505,6 +584,8 @@ ObjectImage probe_object_image(flyx_bmodel* m, const LayerRing& ring, ObjectClas
 }
 
 }  // namespace
+
+int paged_mtp_part_block(const flyx_bmodel* m) { return mtp_part_block(m); }
 
 // A layout class's paged gather rates from the load-time probe (ms; measure_paged_gather): per cold expert saved by
 // gathering it rather than reading it in place, and the gather's fixed cost a layer visit, for single-row rounds and
@@ -1775,6 +1856,12 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
       for (const auto& [part, tid] : drafter_tids) {
         const auto& rec = tbl.get(tid);
         const size_t packed = drafter_probes[size_t(part)].total_bytes;
+        // A part of nothing movable (an MTP layer bound packed, its planes all another block's) would stay where bind
+        // put it while the plan places, streams and budgets it: refused, never a part that only looks movable.
+        if (packed == 0) {
+          throw std::logic_error("paged bind_weights: drafter_weights part '" + rec.name +
+                                 "' holds no allocation of its own to move (bound into the load arena)");
+        }
         if (packed > rec.logical_bytes) {
           throw std::logic_error("paged bind_weights: packed drafter weights of '" + rec.name + "' (" +
                                  std::to_string(packed) + ") exceed manifest logical_bytes (" +

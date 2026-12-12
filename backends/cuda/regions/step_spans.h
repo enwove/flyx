@@ -54,6 +54,9 @@ struct WeightLayers {
   std::vector<LayerOwner> owner;         // per block
   std::vector<std::vector<int>> blocks;  // per dense layer: its blocks, in weight_layers()' order
   std::vector<char> has_mixer, has_ffn;  // per dense layer
+  // The MTP block whose context opens a drafter context step (its layer two drafter_weights parts:
+  // paged::paged_mtp_part_block), -1: none (an MTP context then runs outside every step, as before).
+  int mtp_context_block = -1;
 };
 
 // weight_layers()' rule: a target mixer starts a layer, an FFN joins the mixer before it (else starts one of its own),

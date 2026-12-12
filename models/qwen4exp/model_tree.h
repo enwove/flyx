@@ -108,10 +108,12 @@ struct Qwen4Trunk {
   // Set by read_qwen4_round: the no-spec round program runs this trunk's blocks, the head on every row, ACCEPT of
   // width 0 and COMMIT.  A decode manifest is refused without it.
   bool round_read = false;
-  // The shared row workspace also serves draft context and verification. MTP state stays
-  // in the backend session, while a block drafter adds its own paged node.
+  // The shared row workspace also serves draft context and verification.  MTP state (its K/V and hidden ring) stays
+  // in the backend session; its weights are drafter_weights parts of the drafter node when mtp_parts
+  // (drafters::mtp_weight_parts_refusal accepts its block), beside a block drafter's own parts.
   interfaces::op_sizing::GenericWorkspaceDims draft_workspace{};
   bool has_drafter = false;
+  bool mtp_parts = false;  // the drafter node holds an MTP layer's parts: its context step maps the generic carve
 };
 
 // Read the trunk from a description and the prefill program open() built for it.  Refuses (false, *err) a program

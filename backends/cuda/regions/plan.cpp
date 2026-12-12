@@ -658,6 +658,7 @@ WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
     for (size_t b = 0; b < nb; ++b)
       if (ring_of[b] >= 0 && lb[b].target && wl.owner[b].layer < 0) refuse(b, "is in a ring layer but no step's");
   }
+  wl.mtp_context_block = paged::paged_mtp_part_block(m);
   return wl;
 }
 
@@ -697,7 +698,10 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
       case FLYX_NODE_COMMIT:
       case FLYX_NODE_GIVEN: o.kind = NodeKind::loop_next; break;
       case FLYX_NODE_CONTEXT:
-        if (is_paged_drafter_context(nd, blk)) o.kind = NodeKind::drafter_context;
+        // An MTP layer of drafter parts: its context reads its context part, bound by that step (its own carve stays
+        // the generic one, classify_node_workspace).
+        if (is_paged_drafter_context(nd, blk) || (wl.mtp_context_block >= 0 && nd.block == wl.mtp_context_block))
+          o.kind = NodeKind::drafter_context;
         break;
       default: break;
     }

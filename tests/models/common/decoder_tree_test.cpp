@@ -11,7 +11,11 @@
 //    bytes and order (drafter context before the head);
 //  * a drafter's weights one object per part (a DFlash2 / DSpark block's shared weights, then each layer's), each
 //    priced, read and placed on its own: DFlash2's context reads its shared part alone, DSpark's every part, a round
-//    every part; a part kept resident is never pulled; the target embedding and head it reads are counted once.
+//    every part; a part kept resident is never pulled; the target embedding and head it reads are counted once;
+//  * an MTP layer between hyper-connections as two drafter parts (its context part: MTP block, HC attention mix,
+//    attention; its layer part: HC FFN mix, a dense MLP, HC head collapse), an MoE's router and experts in neither,
+//    none for a plain MTP layer or one with a head of its own; its context step reads the context part alone, its
+//    round both, the target's embedding and head counted once.
 #include <algorithm>
 #include <deque>
 #include <initializer_list>
@@ -182,6 +186,67 @@ void add_dspark(Model* m) {
     y.gate = d.w({I, H}), y.up = d.w({I, H}), y.down = d.w({H, I});
     d.add(l);
   }
+}
+
+constexpr int kStreams = 4, kHcRank = 8, kExperts = 8, kExpertInter = 128;
+
+int hc_block(Desc& d, int phase) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_HC;
+  flyx_hc_block& h = b.hc;
+  h.phase = phase, h.hidden = H, h.streams = kStreams, h.rank = kHcRank;
+  h.down = d.w({kHcRank, kStreams * H}), h.up = d.w({kStreams * H, kHcRank});
+  h.inject = phase == FLYX_HC_MIX ? d.w({kStreams, kStreams * H}) : -1;
+  h.norm = d.norm(kStreams * H);
+  return d.add(b);
+}
+
+int body_moe(Desc& d) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  flyx_moe_block& f = b.moe;
+  f.hidden = H, f.inter = kExpertInter, f.n_experts = kExperts, f.top_k = 2, f.body_only = 1;
+  f.norm = kNoNorm;
+  f.router = d.w({kExperts, H}), f.router_bias = -1;
+  f.gate_up = d.w({kExperts, 2 * kExpertInter, H}), f.down = d.w({kExperts, H, kExpertInter});
+  f.gate = f.up = f.post_conv = f.res_query = f.sconv = f.gate_b = f.up_b = f.down_b = f.router_logit_b = -1;
+  f.has_shared = 1, f.shared_inter = I;
+  f.shared_gate = d.w({I, H}), f.shared_up = d.w({I, H}), f.shared_down = d.w({H, I}), f.shared_router = d.w({1, H});
+  f.router_in = f.expert_scale = f.mlp = f.out_scale = -1;
+  return d.add(b);
+}
+
+// An MTP layer beside the model's blocks: with hyper-connections (HC attention mix, attention, HC FFN mix, a dense MLP
+// or an MoE body, HC head collapse) or without (attention and MLP, its own output norm), reading the model's embedding
+// and head, or a head of its own.
+struct MtpFixture {
+  int block = -1, attn = -1, mlp = -1, hc_attn = -1, hc_ffn = -1, hc_head = -1, own_head = -1;
+};
+MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
+  Desc& d = m->d;
+  MtpFixture out;
+  if (hc) out.hc_attn = hc_block(d, FLYX_HC_MIX);
+  out.attn = attention(d, 0);
+  if (hc) out.hc_ffn = hc_block(d, FLYX_HC_MIX);
+  out.mlp = moe ? body_moe(d) : mlp(d);
+  if (hc) out.hc_head = hc_block(d, FLYX_HC_COLLAPSE);
+  if (own_head) {
+    flyx_block h{};
+    h.kind = FLYX_BLOCK_HEAD;
+    h.head.hidden = H, h.head.vocab = V, h.head.vocab_out = V, h.head.norm = kNoNorm, h.head.w = d.w({V, H});
+    out.own_head = d.add(h);
+  }
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MTP;
+  flyx_mtp_block& t = b.mtp;
+  t.embed = m->pass.embed_block, t.head = own_head ? out.own_head : m->pass.head_block;
+  t.attn = out.attn, t.mlp = out.mlp;
+  t.norm_emb = d.norm(H), t.norm_hidden = d.norm(hc ? kStreams * H : H), t.norm = hc ? kNoNorm : d.norm(H);
+  t.fc = d.w({H, 2 * H});
+  t.ring = -1;
+  t.has_hc = hc ? 1 : 0, t.hc_attn = out.hc_attn, t.hc_ffn = out.hc_ffn, t.hc_head = out.hc_head;
+  out.block = d.add(b);
+  return out;
 }
 
 ModuleNode tree(const Model& m, bool force_q8 = false) {
@@ -504,6 +569,211 @@ int main() {
     const ModuleNode tb2 = tree(both);
     check(tb2.children[2].weights.size() == 6 && tb2.children[2].states.size() == 4,
           "one node: six weight parts and a K/V for each of the four drafter layers");
+  }
+
+  // An MTP layer between hyper-connections: two drafter parts, sized here from the description apart from
+  // drafter_weight_parts.
+  {
+    const auto hc_bytes = [](const flyx_model_desc& dd, int b) {
+      const flyx_hc_block& h = dd.blocks[size_t(b)].hc;
+      uint64_t s = 0;
+      for (int w : {h.down, h.up, h.inject, h.norm.w}) s += models::common::packed_weight_bytes(dd, w);
+      return s;
+    };
+    const auto context_bytes = [&](const flyx_model_desc& dd, const MtpFixture& x) {
+      const flyx_mtp_block& t = dd.blocks[size_t(x.block)].mtp;
+      const flyx_attn_block& a = dd.blocks[size_t(x.attn)].attn;
+      uint64_t s = hc_bytes(dd, x.hc_attn);
+      for (int w : {t.norm_emb.w, t.norm_hidden.w, t.fc, a.norm.w, a.q, a.k, a.v, a.o})
+        s += models::common::packed_weight_bytes(dd, w);
+      return s;
+    };
+    // A dense MLP inside the hyper-connections.
+    Model dense;
+    make(&dense, 0, false);
+    const MtpFixture xd = add_mtp(&dense, /*hc=*/true, /*moe=*/false, /*own_head=*/false);
+    const flyx_model_desc dd = dense.d.view();
+    const auto pbd = [&](int w) { return models::common::packed_weight_bytes(dd, w); };
+    const auto parts = models::drafters::drafter_weight_parts(dd, pbd);
+    check(models::drafters::mtp_weight_parts_refusal(dd, xd.block).empty(), "an HC MTP layer gets weight parts");
+    check(parts.size() == 2, "an HC MTP layer: two drafter parts (its context part, its layer part)");
+    const flyx_mlp_block& f = dd.blocks[size_t(xd.mlp)].mlp;
+    const uint64_t mlp_bytes = pbd(f.norm.w) + pbd(f.gate) + pbd(f.up) + pbd(f.down);
+    if (parts.size() == 2) {
+      check(parts[0].header_block == xd.block && parts[0].block == xd.block && parts[0].layer == -1 &&
+                parts[0].read_by_context && parts[0].blocks == std::vector<int>{xd.hc_attn, xd.attn, xd.block} &&
+                parts[0].name.find("MTP context") != std::string::npos,
+            "MTP part 0: its block, HC attention mix and attention, read by its context");
+      check(parts[0].bytes == context_bytes(dd, xd),
+            "MTP part 0's bytes: norm_emb, norm_hidden, fc, the HC attention mix and the attention's weights");
+      check(parts[1].header_block == xd.block && parts[1].layer == 0 && !parts[1].read_by_context &&
+                parts[1].blocks == std::vector<int>{xd.hc_ffn, xd.mlp, xd.hc_head} && parts[1].block == xd.hc_ffn,
+            "MTP part 1: its HC FFN mix, its MLP and its HC head collapse, read by its draft alone");
+      check(parts[1].bytes == hc_bytes(dd, xd.hc_ffn) + mlp_bytes + hc_bytes(dd, xd.hc_head),
+            "MTP part 1's bytes: both HC blocks and the dense MLP");
+      bool io = false;
+      for (const auto& p : parts)
+        for (int b : p.blocks) io = io || b == dense.pass.embed_block || b == dense.pass.head_block;
+      check(!io, "the target's embedding and head the MTP layer reads are no MTP part");
+    }
+    const ModuleNode tdm = tree(dense);
+    check(tdm.children.size() == 4 && tdm.children[2].kind == ModuleKind::drafter &&
+              tdm.children[2].weights.size() == 2 && tdm.children[2].states.empty() &&
+              tdm.children[2].dims.top_k == 1 && tdm.children[2].dims.n_experts == 1,
+          "the drafter node: the MTP layer's two parts, no state (its K/V and ring the session's), a row a step");
+
+    // An MoE body: its router, shared expert and routed experts in no part (the load's and the offload's).
+    Model moe;
+    make(&moe, 0, false);
+    const MtpFixture xm = add_mtp(&moe, true, true, false);
+    const flyx_model_desc md = moe.d.view();
+    const auto pbm = [&](int w) { return models::common::packed_weight_bytes(md, w); };
+    const auto mparts = models::drafters::drafter_weight_parts(md, pbm);
+    check(mparts.size() == 2 && mparts[1].blocks == std::vector<int>{xm.hc_ffn, xm.hc_head} &&
+              mparts[1].bytes == hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) &&
+              mparts[0].bytes == context_bytes(md, xm),
+          "an MoE body: part 1 holds the two HC blocks alone, part 0 as with a dense MLP");
+    const flyx_moe_block& mf = md.blocks[size_t(xm.mlp)].moe;
+    const uint64_t moe_bytes = pbm(mf.router) + pbm(mf.gate_up) + pbm(mf.down) + pbm(mf.shared_gate) +
+                               pbm(mf.shared_up) + pbm(mf.shared_down) + pbm(mf.shared_router);
+    uint64_t all_parts = 0;
+    for (const auto& p : mparts) all_parts += p.bytes;
+    check(moe_bytes > 0 && all_parts == context_bytes(md, xm) + hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head),
+          "no part counts the MoE's router, shared or routed experts");
+
+    // The parts' bytes (zero when the checks above failed, so the rest fails rather than reads past the end).
+    const uint64_t p0 = mparts.size() == 2 ? mparts[0].bytes : 0, p1 = mparts.size() == 2 ? mparts[1].bytes : 0;
+    // Through the manifest generator: a prompt's context steps read part 0 alone, a round both parts, each whole.
+    const ModuleNode tm = tree(moe);
+    ManifestRequest pr = prompt;
+    const ResourceManifest mpm = models::common::generate_tree_manifest(tm, pr, opts).manifest;
+    std::vector<int> ids;
+    for (const auto& o : mpm.objects)
+      if (o.kind == ObjectKind::drafter_weights) ids.push_back(o.id);
+    check(mpm.refusal.empty() && ids.size() == 2 && mpm.objects[size_t(ids[0])].part == 0 &&
+              mpm.objects[size_t(ids[1])].part == 1 &&
+              mpm.objects[size_t(ids[0])].key != mpm.objects[size_t(ids[1])].key &&
+              mpm.objects[size_t(ids[0])].bytes == p0 &&
+              mpm.objects[size_t(ids[1])].bytes == p1,
+          "the prompt's manifest: two MTP drafter_weights objects, parts 0 and 1, distinct keys, the parts' bytes");
+    int mtp_context_steps = 0;
+    bool part0_alone = true;
+    for (const auto& st : mpm.steps) {
+      std::set<int> read;
+      for (const auto& u : st.uses)
+        if (mpm.objects[size_t(u.object)].kind == ObjectKind::drafter_weights)
+          read.insert(mpm.objects[size_t(u.object)].part);
+      if (st.kind == StepKind::drafter_context) {
+        ++mtp_context_steps;
+        part0_alone = part0_alone && read == std::set<int>{0};
+      } else if (!read.empty()) {
+        part0_alone = false;
+      }
+    }
+    check(mtp_context_steps > 0 && part0_alone, "a prompt's MTP context steps read the context part alone");
+    {
+      const plan::WalkResult r = plan::walk(mpm, plan::floor_plan(mpm));
+      uint64_t pulled[2] = {0, 0};
+      auto count = [&](const std::vector<plan::Piece>& ps) {
+        for (const auto& p : ps)
+          if (mpm.objects[size_t(p.object)].kind == ObjectKind::drafter_weights)
+            pulled[mpm.objects[size_t(p.object)].part] += p.bytes;
+      };
+      count(r.pull_before_first);
+      for (const auto& sw : r.steps) count(sw.pull_for_next);
+      check(pulled[0] == p0 * uint64_t(mtp_context_steps) && pulled[1] == 0,
+            "streamed: each MTP context step pulls the context part; a prompt never pulls the layer part");
+    }
+    ManifestRequest rr = round;
+    const ResourceManifest mdm = models::common::generate_tree_manifest(tm, rr, opts).manifest;
+    std::map<int, uint64_t> reads;
+    int rounds = 0;
+    for (const auto& st : mdm.steps) {
+      if (st.kind != StepKind::drafter_round) continue;
+      ++rounds;
+      for (const auto& u : st.uses)
+        if (mdm.objects[size_t(u.object)].kind == ObjectKind::drafter_weights)
+          reads[mdm.objects[size_t(u.object)].part] += u.bytes;
+    }
+    check(rounds == 1 && reads.size() == 2 && reads[0] == p0 && reads[1] == p1,
+          "an MTP round reads both parts, each whole");
+    plan::WalkPlan wp = plan::floor_plan(mdm);
+    for (const auto& o : mdm.objects)
+      if (o.kind == ObjectKind::drafter_weights && o.part == 0) wp.keep[size_t(o.id)] = plan::Keep::resident;
+    const plan::WalkResult wr = plan::walk(mdm, wp);
+    uint64_t rpulled[2] = {0, 0};
+    auto rcount = [&](const std::vector<plan::Piece>& ps) {
+      for (const auto& p : ps)
+        if (mdm.objects[size_t(p.object)].kind == ObjectKind::drafter_weights)
+          rpulled[mdm.objects[size_t(p.object)].part] += p.bytes;
+    };
+    rcount(wr.pull_before_first);
+    for (const auto& sw : wr.steps) rcount(sw.pull_for_next);
+    check(rpulled[0] == 0 && rpulled[1] == p1,
+          "the context part kept on the card, the layer part streamed: a round pulls the layer part alone");
+
+    // The target's embedding and head counted once: the same objects with and without the MTP layer, and the
+    // manifest's weights the plain model's plus the two parts exactly.
+    const ResourceManifest plain_pm = models::common::generate_tree_manifest(t, pr, opts).manifest;
+    uint64_t eh_with = 0, eh_without = 0, w_with = 0, w_without = 0;
+    const auto weightish = [](ObjectKind k) {
+      return k == ObjectKind::dense_weights || k == ObjectKind::embed_weights || k == ObjectKind::head_weights ||
+             k == ObjectKind::drafter_weights;
+    };
+    for (const auto& o : mpm.objects) {
+      eh_with += (o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights) ? o.bytes : 0;
+      w_with += weightish(o.kind) ? o.bytes : 0;
+    }
+    for (const auto& o : plain_pm.objects) {
+      eh_without += (o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights) ? o.bytes : 0;
+      w_without += weightish(o.kind) ? o.bytes : 0;
+    }
+    check(eh_with == eh_without && eh_with > 0, "the embedding and head the MTP layer shares are counted once");
+    check(w_with == w_without + p0 + p1,
+          "the manifest's weights: the plain model's plus the MTP layer's two parts, nothing twice");
+    ManifestRequest plain_prompt = pr;
+    plain_prompt.speculation = false;
+    int unspec = 0;
+    for (const auto& o : models::common::generate_tree_manifest(tm, plain_prompt, opts).manifest.objects)
+      unspec += o.kind == ObjectKind::drafter_weights;
+    check(unspec == 0, "without speculation: no MTP part");
+
+    // No parts: a plain MTP layer (its context reads the head's norm outside the head's step), and one with a head of
+    // its own (bound with the target's).
+    Model plain_mtp;
+    make(&plain_mtp, 0, false);
+    const MtpFixture xp = add_mtp(&plain_mtp, false, false, false);
+    const flyx_model_desc pd = plain_mtp.d.view();
+    check(models::drafters::drafter_weight_parts(pd, [&](int w) { return models::common::packed_weight_bytes(pd, w); })
+                  .empty() &&
+              models::drafters::mtp_weight_parts_refusal(pd, xp.block).find("hyper-connections") != std::string::npos &&
+              tree(plain_mtp).children.size() == 3,
+          "a plain MTP layer: no part and no drafter node (" + models::drafters::mtp_weight_parts_refusal(pd, xp.block) +
+              ")");
+    Model headed;
+    make(&headed, 0, false);
+    const MtpFixture xh = add_mtp(&headed, true, false, true);
+    const flyx_model_desc hd = headed.d.view();
+    check(models::drafters::drafter_weight_parts(hd, [&](int w) { return models::common::packed_weight_bytes(hd, w); })
+                  .empty() &&
+              models::drafters::mtp_weight_parts_refusal(hd, xh.block).find("of its own") != std::string::npos,
+          "an MTP layer with a head of its own: no part");
+    check(!models::drafters::mtp_weight_parts_refusal(hd, xh.attn).empty(), "a block other than MTP is refused");
+
+    // Beside DFlash2: its three parts, then the MTP layer's two, in block order.
+    Model both;
+    make(&both, 0, true);
+    const MtpFixture xb = add_mtp(&both, true, false, false);
+    const flyx_model_desc bd = both.d.view();
+    const auto bp = models::drafters::drafter_weight_parts(bd, [&](int w) { return models::common::packed_weight_bytes(bd, w); });
+    check(bp.size() == 5 && bd.blocks[size_t(bp[0].header_block)].kind == FLYX_BLOCK_DFLASH2 &&
+              bp[3].header_block == xb.block && bp[3].layer == -1 && bp[4].header_block == xb.block &&
+              bp[4].layer == 0,
+          "DFlash2 then the MTP layer in block order: five parts");
+    const ModuleNode tb = tree(both);
+    check(tb.children[2].weights.size() == 5 && tb.children[2].states.size() == 2 &&
+              tb.children[2].weights[3].read_by_context && !tb.children[2].weights[4].read_by_context,
+          "one node: five parts, the K/V of DFlash2's two layers alone");
   }
 
   // An explicit FLYX_PAGED_KV_OFF session through the real builder (the drafted tree above is the one Qwen35's

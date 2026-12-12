@@ -11,6 +11,7 @@
 #include "backends/cuda/loader/paged_expert_layout.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/paged/class_bindings.h"
 #include "backends/cuda/runtime/paged/kv_slot_policy.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
@@ -1351,6 +1352,9 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
       floor_bytes = std::max<uint64_t>(
           floor_bytes, carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
                                                false, 0, nullptr, nullptr));
+    // An MTP layer of drafter parts runs its context in that step on the generic carve (classify_node_workspace).
+    if ((any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && paged::paged_mtp_part_block(m) >= 0)
+      floor_bytes = std::max(floor_bytes, generic());
   }
   *out_bytes = floor_bytes;
   return 0;

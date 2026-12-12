@@ -756,8 +756,67 @@ void run_tiny(const std::string& dir, const std::string& stem) {
       check(s.model->model_tree() && !m.objects.empty() && m.refusal.empty() &&
                 !g.manifest.objects.empty() && g.manifest.refusal.empty(),
             stem + " +mtp: one tree for prefill and wide verification: " + m.refusal + g.manifest.refusal);
-      check(count_kind(m, ObjectKind::drafter_weights) == 0,
-            stem + " +mtp: no paged duplicate of fixed MTP weights");
+      // An HC MTP layer is two drafter_weights parts (context, layer), its embedding and head the target's
+      // alone; an MTP the parts refuse stays the backend's fixed bill, with no paged duplicate.
+      const flyx_model_desc& sd = s.model->desc();
+      // Read off the description, not the refusal: Qwen4's MTP layer (mHC) has hyper-connections and the
+      // target's one embedding and head, so it is offered as parts.
+      std::string mtp_refusal = "no MTP block";
+      bool hc_mtp = false;
+      for (int b = 0; b < sd.n_blocks; ++b)
+        if (sd.blocks[b].kind == FLYX_BLOCK_MTP) {
+          mtp_refusal = models::drafters::mtp_weight_parts_refusal(sd, b);
+          hc_mtp = sd.blocks[b].mtp.has_hc != 0;
+        }
+      check(mtp_refusal.empty() == hc_mtp, stem + " +mtp: an HC MTP layer is offered as parts, another refused: " +
+                                               mtp_refusal);
+      const auto parts = models::drafters::drafter_weight_parts(
+          sd, [&](int w) { return models::common::packed_weight_bytes(sd, w); });
+      const size_t want = hc_mtp ? 2 : 0;
+      check(parts.size() == want && count_kind(m, ObjectKind::drafter_weights) == int(want) &&
+                count_kind(g.manifest, ObjectKind::drafter_weights) == int(want),
+            stem + " +mtp: " + (want ? "two MTP parts, one object each" : "no paged duplicate of fixed MTP weights: " +
+                                                                               mtp_refusal));
+      check(count_kind(m, ObjectKind::head_weights) == 1 && count_kind(g.manifest, ObjectKind::head_weights) == 1,
+            stem + " +mtp: the shared head is one object");
+      if (want) {
+        uint64_t part_bytes = 0;
+        for (const auto& pt : parts) part_bytes += pt.bytes;
+        check(sum_kind(m, ObjectKind::drafter_weights) == part_bytes,
+              stem + " +mtp: the parts' objects hold the parts' bytes");
+        // The layer part of an MoE MTP: its two HC blocks alone (router, shared and routed experts stay fixed).
+        for (int b = 0; parts.size() == want && b < sd.n_blocks; ++b) {
+          if (sd.blocks[b].kind != FLYX_BLOCK_MTP || sd.blocks[sd.blocks[b].mtp.mlp].kind != FLYX_BLOCK_MOE) continue;
+          const auto pb = [&](int w) { return models::common::packed_weight_bytes(sd, w); };
+          const auto hc = [&](int j) {
+            const flyx_hc_block& h = sd.blocks[j].hc;
+            return pb(h.down) + pb(h.up) + pb(h.inject) + pb(h.norm.w);
+          };
+          check(parts[1].bytes == hc(sd.blocks[b].mtp.hc_ffn) + hc(sd.blocks[b].mtp.hc_head),
+                stem + " +mtp: an MoE MTP's layer part is its HC FFN mix and HC head collapse alone");
+        }
+        int round_reads = 0, context_reads = 0, context_steps = 0;
+        for (const auto& st : m.steps)
+          for (const auto& u : st.uses)
+            round_reads += st.kind == StepKind::drafter_round &&
+                           m.objects[size_t(u.object)].kind == ObjectKind::drafter_weights;
+        bool context_part0 = true;
+        for (const auto& st : g.manifest.steps) {
+          if (st.kind != StepKind::drafter_context) continue;
+          ++context_steps;
+          int reads = 0;
+          for (const auto& u : st.uses) {
+            const auto& ob = g.manifest.objects[size_t(u.object)];
+            if (ob.kind != ObjectKind::drafter_weights) continue;
+            ++reads;
+            context_part0 = context_part0 && ob.bytes == parts[0].bytes;
+          }
+          context_reads += reads;
+        }
+        check(round_reads == 2, stem + " +mtp: the round reads both MTP parts");
+        check(context_steps > 0 && context_reads == context_steps && context_part0,
+              stem + " +mtp: each prompt context step reads the context part alone");
+      }
     }
   }
 }
@@ -998,6 +1057,8 @@ void run_vision(const std::string& dir) {
       std::vector<flyx_node> target_round = round;
       std::erase_if(target_round, [](const flyx_node& n) { return n.kind == FLYX_NODE_TAP || n.kind == FLYX_NODE_CONTEXT; });
       check(models::qwen4exp::read_qwen4_trunk(o->model->desc(), program, &o->trunk, &error), at + ": trunk: " + error);
+      check(o->trunk.mtp_parts == (dc.drafter == "mtp"),
+            at + ": the shared MTP supplies a generic context workspace with or without the encoder");
       if (o->model->drafters() > 0) {
         o->trunk.has_drafter = true;
         models::drafters::widen_workspace(o->model->desc(), &o->trunk.draft_workspace);

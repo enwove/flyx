@@ -901,8 +901,10 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   finish(h_, vocab_);
   layer_blocks_ = std::move(layers);
 
-  // Attach supported drafters to the same tree before load admission. A shared MTP's
-  // weights and state are part of the backend's fixed bill, as on other decoders.
+  // Attach supported drafters to the same tree before load admission.  An MTP layer between hyper-connections that
+  // borrows the target's embedding and head is two drafter_weights parts of the drafter node (its context part and its
+  // layer part, drafters::drafter_weight_parts), planned and bound as a block drafter's; its MoE's router, shared and
+  // routed experts and its state stay the backend's fixed bill and the session's.
   // A vision encoder joins the route only when its weights are its own alone (vision_only_weights): the trunk and
   // drafters keep the same tree with or without it, and the encoder is a fixed weight object its load path pays.
   if (vision() && !vision_own.why.empty())

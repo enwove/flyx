@@ -64,6 +64,28 @@ void widen_workspace(const flyx_model_desc& d, GenericWorkspaceDims* out) {
   }
 }
 
+std::string mtp_weight_parts_refusal(const flyx_model_desc& d, int b) {
+  if (b < 0 || b >= d.n_blocks || d.blocks[b].kind != FLYX_BLOCK_MTP) return "not an MTP block";
+  const flyx_mtp_block& m = d.blocks[b].mtp;
+  auto kind_of = [&](int j) { return j >= 0 && j < d.n_blocks ? int(d.blocks[j].kind) : -1; };
+  auto hc_phase = [&](int j, int phase) { return kind_of(j) == FLYX_BLOCK_HC && d.blocks[j].hc.phase == phase; };
+  if (!m.has_hc)
+    return "an MTP layer without hyper-connections (its context reads the target head's norm outside the head's step)";
+  if (!hc_phase(m.hc_attn, FLYX_HC_MIX) || !hc_phase(m.hc_ffn, FLYX_HC_MIX) || !hc_phase(m.hc_head, FLYX_HC_COLLAPSE))
+    return "an MTP layer whose HC blocks are not MIX, MIX and COLLAPSE";
+  if (kind_of(m.attn) != FLYX_BLOCK_ATTN) return "an MTP layer without an attention block";
+  if (kind_of(m.mlp) != FLYX_BLOCK_MLP && kind_of(m.mlp) != FLYX_BLOCK_MOE)
+    return "an MTP layer without an MLP or MoE block";
+  int embeds = 0, heads = 0;
+  for (int j = 0; j < d.n_blocks; ++j) {
+    embeds += d.blocks[j].kind == FLYX_BLOCK_EMBED;
+    heads += d.blocks[j].kind == FLYX_BLOCK_HEAD;
+  }
+  if (embeds != 1 || heads != 1 || kind_of(m.embed) != FLYX_BLOCK_EMBED || kind_of(m.head) != FLYX_BLOCK_HEAD)
+    return "an MTP layer with an embedding or head of its own (bound with the target's, not as a drafter part)";
+  return {};
+}
+
 std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
                                                     const std::function<uint64_t(int)>& bytes) {
   auto align256 = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
@@ -72,15 +94,57 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
     for (int w : ws) b += bytes(w);
     return b;
   };
+  auto norm = [&](const flyx_norm& n) { return bytes(n.w); };
+  auto hc = [&](int j) {
+    const flyx_hc_block& h = d.blocks[j].hc;
+    return sum({h.down, h.up, h.inject}) + norm(h.norm);
+  };
   std::vector<DrafterWeightPart> out;
   for (int b = 0; b < d.n_blocks; ++b) {
     const flyx_block& blk = d.blocks[b];
-    if (blk.kind == FLYX_BLOCK_DFLASH2) {
+    if (blk.kind == FLYX_BLOCK_MTP) {
+      if (!mtp_weight_parts_refusal(d, b).empty()) continue;  // the backend's fixed bill, as before
+      const flyx_mtp_block& m = blk.mtp;
+      const flyx_attn_block& a = d.blocks[m.attn].attn;
+      const std::string at = "drafter " + std::to_string(b);
+      DrafterWeightPart c;
+      c.name = at + " MTP context weights";
+      c.header_block = c.block = b;
+      c.blocks = {m.hc_attn, m.attn, b};
+      c.bytes = norm(m.norm_emb) + norm(m.norm_hidden) + norm(m.norm) + bytes(m.fc) + hc(m.hc_attn);
+      c.bytes += norm(a.norm) + norm(a.q_norm) + norm(a.k_norm) +
+                 sum({a.q, a.k, a.v, a.o, a.q_b, a.k_b, a.v_b, a.o_b, a.sinks});
+      if (a.has_post_norm) c.bytes += norm(a.post_norm);
+      if (a.has_indexer)
+        c.bytes += sum({a.index_q, a.index_k}) + norm(a.index_q_norm) + norm(a.index_k_norm);
+      c.read_by_context = true;  // mtp_context: gather (norm_emb, norm_hidden), fc, hc_attn's mix, attention's w_in
+      std::sort(c.blocks.begin(), c.blocks.end());
+      out.push_back(std::move(c));
+      DrafterWeightPart l;
+      l.name = at + " MTP layer weights";
+      l.header_block = b;
+      l.layer = 0;
+      l.blocks = {m.hc_ffn, m.hc_head};
+      l.bytes = hc(m.hc_ffn) + hc(m.hc_head);
+      if (d.blocks[m.mlp].kind == FLYX_BLOCK_MLP) {
+        const flyx_mlp_block& f = d.blocks[m.mlp].mlp;
+        l.blocks.push_back(m.mlp);
+        l.bytes += norm(f.norm) + sum({f.gate, f.up, f.down});
+        if (f.has_post_norm) l.bytes += norm(f.post_norm);
+        if (f.has_out_scale) l.bytes += bytes(f.out_scale);
+        if (f.has_per_layer) l.bytes += sum({f.per_layer_gate, f.per_layer_proj}) + norm(f.per_layer_norm);
+      }
+      std::sort(l.blocks.begin(), l.blocks.end());
+      l.block = l.blocks.front();
+      l.read_by_context = false;  // the draft alone runs the FFN and the head collapse
+      out.push_back(std::move(l));
+    } else if (blk.kind == FLYX_BLOCK_DFLASH2) {
       const auto& df = blk.dflash2;
       const std::string at = "drafter " + std::to_string(b);
       DrafterWeightPart h;
       h.name = at + " DFlash2 shared weights";
       h.header_block = h.block = b;
+      h.blocks = {b};
       h.bytes = sum({df.hidden_norm.w, df.norm.w, df.fc, df.sel_hid, df.sel_pred, df.sel_succ});
       if (df.layers > 0 && df.head_dim > 0)  // every layer's K norm, stacked for the context step
         h.bytes += align256(uint64_t(df.layers) * uint64_t(df.head_dim) * sizeof(float)) +
@@ -101,6 +165,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         p.name = at + " DFlash2 layer " + std::to_string(i) + " weights";
         p.header_block = b;
         p.block = df.first_layer + i;
+        p.blocks = {p.block};
         p.layer = i;
         p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.attn_conv_base, l.mlp_conv_base, l.q, l.k,
                        l.v, l.o, l.gate, l.up, l.down, l.attn_conv_proj, l.mlp_conv_proj});
@@ -113,6 +178,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
       DrafterWeightPart h;
       h.name = at + " DSpark shared weights";
       h.header_block = h.block = b;
+      h.blocks = {b};
       h.bytes = sum({sp.tok_norm.w, sp.norm.w, sp.markov_ctx_norm.w, sp.mask_embd, sp.markov_ctx_mix, sp.markov_w1,
                      sp.markov_w2, sp.markov_w2_b, sp.joint_proj, sp.joint_proj_b});
       h.read_by_context = true;  // dspark_context mixes the taps through markov_ctx_mix / markov_ctx_norm
@@ -123,6 +189,7 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         p.name = at + " DSpark layer " + std::to_string(i) + " weights";
         p.header_block = b;
         p.block = sp.first_layer + i;
+        p.blocks = {p.block};
         p.layer = i;
         p.bytes = sum({l.norm.w, l.post_norm.w, l.q_norm.w, l.k_norm.w, l.k_ctx_norm.w, l.ctx_norm.w, l.ctx_mix, l.q,
                        l.k, l.v, l.o, l.k_ctx, l.v_ctx, l.gate, l.up, l.down});
@@ -166,6 +233,19 @@ bool paged_drafter_node(const flyx_model_desc& d, const GenericWorkspaceDims& ws
       dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
       stage_taps = std::max(stage_taps, df.n_taps);
       for (int i = 0; i < df.layers; ++i) add_kv(df.n_kv, df.head_dim, df.window);
+    } else if (blk.kind == FLYX_BLOCK_MTP && mtp_weight_parts_refusal(d, b).empty()) {
+      // A step a draft: one row a step through its attention and FFN; its K/V and ring stay the session's (no state).
+      const flyx_attn_block& a = d.blocks[blk.mtp.attn].attn;
+      const flyx_block& f = d.blocks[blk.mtp.mlp];
+      any = true;
+      dr.dims.hidden = std::max(dr.dims.hidden, a.hidden);
+      dr.dims.n_heads = std::max(dr.dims.n_heads, a.n_heads);
+      dr.dims.n_kv = std::max(dr.dims.n_kv, a.n_kv);
+      dr.dims.head_dim = std::max(dr.dims.head_dim, a.head_dim);
+      dr.dims.inter = std::max(dr.dims.inter, f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter);
+      dr.dims.n_experts += 1;
+      dr.dims.top_k = std::max(dr.dims.top_k, 1);
+      dr.dims.shared_inter = std::max(dr.dims.shared_inter, vocab_out);
     } else if (blk.kind == FLYX_BLOCK_DSPARK) {
       const auto& sp = blk.dspark;
       any = true;

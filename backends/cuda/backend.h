@@ -1139,6 +1139,10 @@ struct flyx_bmodel : ModelAllocations {
   int eagle4_block = -1;                  // the EAGLE-4 drafter (it drafts a step a draft, as MTP), -1: none
   int kv_shared_mtp_block = -1;           // the kv-shared MTP drafter (a step a draft, as MTP), -1: none
   int head_block = -1;                    // the head they read
+  // The MTP layer's own device allocations: those bind() made while it bound the blocks of the MTP layer's
+  // drafter_weights parts unpacked (paged weights; mtp_part_blocks_of).  The only planes bind_weights moves into
+  // those parts: an allocation another block made (a shared table, an earlier binding) is never moved with them.
+  std::set<const void*> mtp_part_allocs;
   std::unordered_map<int, float*> vec_weights;  // 1D device vectors referenced by FLYX_NODE_RES_MIX (weight index -> GPU)
   flyx::cuda::RowNeeds need;
 

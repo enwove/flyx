@@ -376,6 +376,10 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
       if (err) *err = "qwen4 trunk: " + rd.error();
       return false;
     }
+    // A context step's workspace follows the same movable MTP parts for all readers of this description.
+    for (int b = 0; b < d.n_blocks; ++b)
+      if (d.blocks[b].kind == FLYX_BLOCK_MTP && drafters::mtp_weight_parts_refusal(d, b).empty())
+        t.mtp_parts = true;
     t.unclaimed_weights = rd.unclaimed();
     *out = std::move(t);
     return true;
@@ -910,6 +914,18 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
     return {};  // the FFN maps the same generic workspace as the mixer
   };
   hooks.mode_a_carry_bytes = [](const common::UnfoldedVisit&, int, bool) -> uint64_t { return 0; };
+  // An MTP layer's context runs as a node of the generic carve (CUDA classify_node_workspace: not a block drafter's
+  // context carve), so its drafter context step maps at least the layers' generic workspace; a block drafter's own
+  // context carve beside it, the larger of the two.  Without MTP parts the block drafters' scratch stands as before.
+  if (trunk.mtp_parts)
+    hooks.drafter_context_workspace_ops = [needs](const ModuleNode&, const ModuleNode& drafter,
+                                                  int rows) -> std::vector<WorkspaceOp> {
+      WorkspaceOp op = generic_workspace(needs, rows, true, "drafter context: generic workspace (estimate)");
+      if (drafter.scratch_fn)
+        for (const WorkspaceOp& own : drafter.scratch_fn(rows, true))
+          if (own.bytes > op.bytes) op = own;
+      return {std::move(op)};
+    };
   hooks.recurrent_state_label = "unused";
   // KvCache's bound sizing: every cache of kv_cap slots, whatever the request's context.
   // prefill_program runs the head before a drafter's context (the post-norm tap opens the head's step).

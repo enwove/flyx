@@ -54,6 +54,11 @@ void drain_paged_weight_streams(flyx_bmodel* m);
 // True if `block_index`'s dense/embed/head weight object is currently resident on device.
 bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
 
+// The MTP block whose layer is two drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal:
+// hyper-connections, the model's only embedding and head), -1 for none.  Its prefill context is a drafter context
+// step (regions/plan.cpp), whatever the weights' migration: the manifest names that step whenever it names the parts.
+int paged_mtp_part_block(const flyx_bmodel* m);
+
 // 1 if `expert` on `moe` has a GPU-accessible pinned host slab, 0 if its host slab is pageable (cannot host_read),
 // -1 if `moe` is not a paged expert layer (B5).
 int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert);

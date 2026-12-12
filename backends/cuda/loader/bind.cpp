@@ -1628,6 +1628,32 @@ struct DrafterBlocks {
   std::vector<char> draft, mtp;  // by block index
 };
 
+// The blocks of an MTP layer's drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal and
+// drafter_weight_parts: its MTP block, HC mixes and collapse, attention, and its MLP when that is dense), by block
+// index; all zero where the MTP layer gets no parts (no hyper-connections, or an embedding or head of its own beside
+// the target's).  An MTP MoE block is none of them: its router, shared expert and experts stay the load's.
+std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
+  std::vector<char> out(size_t(std::max(d.n_blocks, 0)), 0);
+  int embeds = 0, heads = 0;
+  for (int i = 0; i < d.n_blocks; ++i) {
+    embeds += d.blocks[i].kind == FLYX_BLOCK_EMBED;
+    heads += d.blocks[i].kind == FLYX_BLOCK_HEAD;
+  }
+  auto is = [&](int j, int kind) { return j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind; };
+  for (int i = 0; i < d.n_blocks; ++i) {
+    const flyx_block& b = d.blocks[i];
+    if (b.kind != FLYX_BLOCK_MTP || !b.mtp.has_hc || embeds != 1 || heads != 1) continue;
+    const flyx_mtp_block& t = b.mtp;
+    if (!is(t.embed, FLYX_BLOCK_EMBED) || !is(t.head, FLYX_BLOCK_HEAD) || !is(t.attn, FLYX_BLOCK_ATTN) ||
+        !is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC) ||
+        !(is(t.mlp, FLYX_BLOCK_MLP) || is(t.mlp, FLYX_BLOCK_MOE)))
+      continue;
+    for (int j : {i, t.attn, t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
+    if (is(t.mlp, FLYX_BLOCK_MLP)) out[size_t(t.mlp)] = 1;
+  }
+  return out;
+}
+
 DrafterBlocks drafter_blocks(const flyx_model_desc& d) {
   const size_t n = size_t(std::max(d.n_blocks, 0));
   DrafterBlocks out{std::vector<char>(n, 0), std::vector<char>(n, 0)};
@@ -3028,14 +3054,21 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   // Pass 2: MTP and block drafters, stream-quantized directly into final VRAM allocations. The
   // embedding and head they read were bound in Pass 1.
   const size_t pre_draft_bytes = m->bytes;
+  const std::vector<char> mtp_part_block = movable_weights ? mtp_part_blocks_of(d) : std::vector<char>{};
+  m->mtp_part_allocs.clear();
   for (int i = 0; i < d.n_blocks; ++i) {
     if (!is_draft[size_t(i)]) continue;
     const flyx_block& b = d.blocks[i];
     // On the paged path, bind Inkling-2 drafters with individual m->allocs entries so bind_paged_weights migrates them
-    // into the drafter_weights ObjectTable object (rather than permanently packing them in m->arena).
+    // into the drafter_weights ObjectTable object (rather than permanently packing them in m->arena).  So too the
+    // blocks of an MTP layer's drafter parts, whose new allocations are recorded as the MTP layer's own.
+    const bool unpack_mtp = !mtp_part_block.empty() && mtp_part_block[size_t(i)];
     const bool unpack_drafter =
-        movable_weights && (b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER ||
-                            b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER);
+        unpack_mtp || (movable_weights && (b.kind == FLYX_BLOCK_DSPARK || b.kind == FLYX_BLOCK_DSPARK_LAYER ||
+                                           b.kind == FLYX_BLOCK_DFLASH2 || b.kind == FLYX_BLOCK_DFLASH2_LAYER));
+    std::set<const void*> allocs_before;
+    if (unpack_mtp)
+      for (const auto& entry : m->allocs) allocs_before.insert(entry.first);
     if (unpack_drafter) m->packing = false;
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
@@ -3197,6 +3230,9 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       default: throw std::runtime_error("unexpected draft block kind " + std::to_string(b.kind));
     }
     if (unpack_drafter) m->packing = true;
+    if (unpack_mtp)
+      for (const auto& entry : m->allocs)
+        if (!allocs_before.count(entry.first)) m->mtp_part_allocs.insert(entry.first);
     L.trim_read();
   }
   // EAGLE-4 keeps its state where MTP keeps its own (the sequence's ring, its draft tokens and candidates): never both
