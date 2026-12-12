@@ -2236,8 +2236,8 @@ plan::MemoryTable::ObservedCandidateSizing Engine::new_planner_observe_post_open
       m.pinned_ram_bytes = est.offload_pinned_bytes;
       m.pageable_ram_bytes = est.offload_pageable_bytes;
       uint64_t cold_exp_bytes = 0;
-      if (m.pinned_ram_bytes + m.pageable_ram_bytes > 0) {
-        for (const auto& en : new_planner_.entries) {
+      if (new_planner_.table && (m.pinned_ram_bytes || m.pageable_ram_bytes)) {
+        for (const auto& en : new_planner_.table->entries()) {
           if (en.kind != plan::MemoryEntry::Kind::moe_expert) continue;
           const int layer_cap =
               (en.layer >= 0 && size_t(en.layer) < rq.layer_residency.size())

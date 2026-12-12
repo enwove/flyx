@@ -34,6 +34,7 @@
 #include <tuple>
 #include <vector>
 
+#include "core/exec/load_weight_view.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
@@ -490,6 +491,50 @@ Opened open_route(const std::string& name, const ModelFile& file, const interfac
   return o;
 }
 
+// Opening precedes the session. Check both cache formats against the independent block reader,
+// then regroup the experts in the published manifest without changing their physical byte total.
+void check_open_view(const std::string& name, const Opened& o, int64_t ctx, bool fp8) {
+  std::vector<exec::LoadLayerMeta> layers;
+  std::vector<plan::MemoryEntry> entries;
+  int widest = 0;
+  std::string error;
+  ManifestRequest req;
+  req.kv_fp8 = fp8;
+  ManifestGenOptions opts;
+  opts.target_weights_only = true;
+  const auto weights = o.model->generate_tree_manifest(req, opts);
+  const bool ok = exec::project_load_weights(weights, plan::MemoryLocation::gpu, layers, widest, entries, &error);
+  check(ok && layers.size() == o.trunk.layers.size(), name + ": load visits match trunk: " + error);
+  if (!ok || layers.size() != o.trunk.layers.size()) return;
+  const auto s = session(ctx, fp8, 8, o.caches, Homes::paged);
+  const auto m = route(name, o, round_at(s, 1)).manifest;
+  std::vector<uint64_t> dense(layers.size()), experts(layers.size()), routed(layers.size());
+  for (const auto& obj : m.objects) {
+    if (obj.owner.kind != OwnerKind::layer || size_t(obj.owner.index) >= layers.size()) continue;
+    if (obj.kind == ObjectKind::dense_weights) dense[obj.owner.index] += obj.bytes;
+    if (obj.kind == ObjectKind::expert_group) experts[obj.owner.index] += obj.bytes;
+  }
+  for (const auto& cell : entries) {
+    if (cell.kind == plan::MemoryEntry::Kind::moe_expert) routed.at(cell.layer) += cell.bytes;
+  }
+  int max_e = 0;
+  for (size_t i = 0; i < layers.size(); ++i) {
+    const auto& meta = layers[i];
+    const auto& l = o.trunk.layers[i];
+    const std::string at = name + ": open layer " + std::to_string(i);
+    check(meta.dense_bytes == l.mixer_bytes + l.ffn_bytes && meta.dense_bytes == dense[i],
+          at + " HC, mixer, index and feed-forward weights");
+    check(meta.n_experts == l.n_experts && meta.top_k == l.top_k && routed[i] == experts[i] &&
+              routed[i] == l.expert_bytes, at + " expert cells match regrouped objects");
+    const bool narrow = fp8 && !l.window;
+    const uint64_t bytes = l.attention ? 2ull * l.n_kv * (l.head_dim * (narrow ? 1 : 2) + (narrow ? 4 : 0)) : 0;
+    check(meta.has_kv == l.attention && meta.kv_bytes_per_pos == bytes && meta.kv_window == l.window &&
+              meta.kv_token_budget == l.index_budget, at + " actual K/V row and index budget");
+    max_e = std::max(max_e, l.n_experts);
+  }
+  check(widest == max_e, name + ": widest expert layer");
+}
+
 // The route's checks on one open (no drafter, no vision encoder).  hosted_ring: the rows_cap of the sessions that
 // host their QSA caches (a ring narrower than pass_rows asks each of check_hosted_ring's cases).
 void check_route(const std::string& name, Opened& o, int64_t ctx, bool kv_fp8, int long_rows, int pass_rows,
@@ -515,6 +560,8 @@ void check_route(const std::string& name, Opened& o, int64_t ctx, bool kv_fp8, i
   check(o.trunk.program_taps == 0 && o.trunk.program_contexts == 0 && o.trunk.unclaimed_weights.empty(),
         name + ": no taps, contexts or weights outside the trunk");
   check(o.trunk.kv_cache_layer.size() == o.caches.size(), name + ": the trunk's caches are the description's");
+  check_open_view(name, o, ctx, kv_fp8);
+  if (!real) check_open_view(name, o, ctx, !kv_fp8);
   size_t attn = 0, qsa = 0, moe = 0;
   for (const TrunkLayer& l : o.trunk.layers) {
     attn += l.attention;

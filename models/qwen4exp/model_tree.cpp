@@ -637,6 +637,7 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
     mixer.dims.qsa_index_heads = L.index_heads;
     mixer.dims.qsa_index_dim = L.index_dim;
     mixer.dims.qsa_group = L.index_group;
+    mixer.dims.qsa_keep = interfaces::KvIndexerSpec::grouped_indexer_of_budget(L.index_group, L.index_budget).keep_blocks;
     mixer.dims.gdn_nk = L.gdn_nk;
     mixer.dims.gdn_nv = L.gdn_nv;
     mixer.dims.gdn_dk = L.gdn_dk;
@@ -753,6 +754,10 @@ bool read_qwen4_round(const flyx_model_desc& d, std::span<const flyx_node> progr
 Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& trunk, const ManifestRequest& req,
                                       const ManifestGenOptions& opts, const interfaces::TreePlacementSpec* placement) {
   Qwen4Manifest out;
+  if (opts.target_weights_only) {
+    out.gen = common::generate_tree_manifest(tree, req, opts);
+    return out;
+  }
   out.geometry = req.kv_geometry;
   out.kv_home.assign(trunk.layers.size(), Qwen4KvHome::none);
   out.unpaged_states = trunk.unpaged_states;

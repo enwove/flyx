@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "core/exec/load_manifests.h"
+#include "core/exec/load_weight_view.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
@@ -122,6 +123,83 @@ ManifestRequest primary_request(int rows, bool speculation) {
   r.speculation = speculation;
   r.kv_fp8 = false;
   return r;
+}
+
+void test_load_weight_view() {
+  auto tree = build_tree();
+  auto& body = tree.children[1];
+  body.kind = ModuleKind::loop;
+  body.iterations = 2;
+  auto& mixer = body.children[0].children[0];
+  mixer.dims.qsa_group = 4;
+  mixer.dims.qsa_keep = 3;
+  auto& moe = body.children[0].children[1];
+  moe.kind = ModuleKind::moe;
+  moe.dims.n_experts = 3;
+  moe.dims.top_k = 2;
+  models::common::ModelTreeBuilder builder;
+  builder.add_packed_experts(moe, 0, "L0", 3, 2, 100, FLYX_DT_GGML_Q8_0);
+  auto& local = std::get<interfaces::KvCache>(body.children[1].children[0].states.front().data);
+  local.allow_fp8 = false;
+  local.window = 32;
+
+  std::vector<exec::LoadLayerMeta> layers;
+  std::vector<plan::MemoryEntry> cells;
+  int widest = -1;
+  std::string why;
+  constexpr auto loc = plan::MemoryLocation::pinned_ram;
+  ManifestRequest req;
+  req.kv_fp8 = true;
+  req.speculation = true;
+  req.expert_group = 8;
+  interfaces::ManifestGenOptions options;
+  options.target_weights_only = true;
+  const auto weights = models::common::generate_tree_manifest(tree, req, options);
+  const bool ok = exec::project_load_weights(weights, loc, layers, widest, cells, &why);
+  check(ok, "weight view accepts the target tree: " + why);
+  check(widest == 3 && layers.size() == 4 && cells.size() == 10, "two visits per layer, no embed/head/drafter");
+  if (!ok || layers.size() != 4 || cells.size() != 10) return;
+  const auto m = models::common::generate_tree_manifest(tree, primary_request(8, false)).manifest;
+  check(m.refusal.empty(), "weight view reference manifest: " + m.refusal);
+  uint64_t dense[2]{}, experts[2]{};
+  for (const auto& o : m.objects) {
+    if (o.owner.kind != OwnerKind::layer || o.owner.index < 0 || o.owner.index >= 2) continue;
+    if (o.kind == ObjectKind::dense_weights) dense[o.owner.index] += o.bytes;
+    if (o.kind == ObjectKind::expert_group) experts[o.owner.index] += o.bytes;
+  }
+  check(experts[0] == 100 && experts[1] == 0 && dense[0] == (5ull << 20) && dense[1] == dense[0],
+        "manifest owns the physical weights once");
+  for (int v = 0; v < 4; ++v) {
+    const auto& layer = layers[v];
+    const bool routed = v % 2 == 0;
+    check(layer.has_kv && layer.kv_bytes_per_pos == (routed ? 272 : 512) && layer.kv_window == (routed ? 0 : 32) &&
+              layer.kv_token_budget == (routed ? 12 : 0), "per-cache precision, window and native group budget");
+    check(layer.expert_owner == (routed ? 0 : -1) && layer.per_expert_bytes == (routed ? 34 : 0) &&
+              layer.n_experts == (routed ? 3 : 0), "repeated visits share the first expert table");
+    uint64_t d = 0, e = 0;
+    for (const auto& cell : cells) {
+      if (cell.layer != v) continue;
+      check(cell.location == loc && cell.drafter_id < 0, "target cells start at the requested location");
+      if (cell.kind == plan::MemoryEntry::Kind::whole_layer) {
+        d += cell.bytes;
+      } else {
+        check(cell.kind == plan::MemoryEntry::Kind::moe_expert && cell.bytes == (cell.expert ? 33 : 34),
+              "packed remainder preserved per expert");
+        e += cell.bytes;
+      }
+    }
+    check(d == dense[v % 2] && e == experts[v % 2] && d == layer.dense_bytes, "visit matches its physical objects");
+  }
+  check(weights.manifest.steps.empty() && weights.manifest.objects.size() == 7 &&
+            weights.provenance.size() == weights.manifest.objects.size(),
+        "unbound physical objects only, no session or drafter state");
+  moe.children[1].expert_index = 2;
+  widest = -1;
+  req.kv_fp8 = false;
+  const auto bad = models::common::generate_tree_manifest(tree, req, options);
+  check(!exec::project_load_weights(bad, loc, layers, widest, cells, &why) && !why.empty() &&
+            widest == -1 && layers.size() == 4 && layers[0].kv_bytes_per_pos == 272 && cells.size() == 10,
+        "unordered leaf refuses without replacing the prior view");
 }
 
 ResourceManifest refused(const std::string& why) {
@@ -591,6 +669,7 @@ void test_workspace_minimum_carry_overflow_is_atomic() {
 
 int main() {
   const ModuleNode tree = build_tree();
+  test_load_weight_view();
   test_tree_prefill_refused_or_empty(tree);
   test_tree_decode_refused(tree);
   test_optional_layer_by_layer_refused(tree);

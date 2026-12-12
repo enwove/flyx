@@ -713,6 +713,9 @@ struct ManifestGenOptions {
   bool drafter_context_before_head = false;
   // Backend quantized a drafter's float weights to Q8_0 (e.g. draft_weights=q8), enabling Q8 GEMM scratch buffers.
   bool force_q8_workspace = false;
+  // The load's unbound target view. Emit the same shared weight objects as execution, one per expert,
+  // plus layer visits. No session, steps, workspace, placement or assumed K/V home exists at this point.
+  bool target_weights_only = false;
 };
 
 // Where each generated ResourceObject came from in the model tree (1:1 with ResourceManifest::objects).
@@ -764,11 +767,20 @@ struct ResolvedTreePlacement {
   int pull_ahead = 1;
 };
 
+// Shape of one visit before a session is bound. Weight sizes and expert ranges live only on ResourceObject.
+struct TargetWeightVisit {
+  int physical_layer = -1;
+  int experts = 0, top_k = 0;
+  uint64_t kv_row_bytes = 0;
+  int window = 0, index_budget = 0;
+};
+
 struct GeneratedManifest {
   ResourceManifest manifest;
   std::vector<ObjectProvenance> provenance;
   std::vector<StepComputeSplit> step_splits;
   ResolvedTreePlacement placement;  // populated when a TreePlacementSpec was supplied to generate_manifest
+  std::vector<TargetWeightVisit> target_visits;  // populated only for target_weights_only
 };
 
 // Resolve a TreePlacementSpec against a generated manifest's tree provenance, inheriting rules down subtrees.

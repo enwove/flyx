@@ -19,6 +19,7 @@
 #include "core/exec/apply_candidate.h"
 #include "core/exec/execution_loop.h"
 #include "core/exec/hardware_probe_registry.h"
+#include "core/exec/load_weight_view.h"
 #include "core/exec/measurement_sink.h"
 #include "core/exec/plan_allocator.h"
 #include "core/exec/plan_runtime.h"
@@ -956,18 +957,7 @@ class Engine {
   // it is the only generation and its request boundary is not open.  `next`: the prompt about to run.  True where the
   // session's state moved (prepare it again; *out the change, recorded, with its measured time and bytes); false where
   // nothing moved (out->why).
-  struct NewPlannerLayerMeta {
-    int n_experts = 0;
-    int top_k = 0;
-    uint64_t dense_bytes = 0;
-    uint64_t per_expert_bytes = 0;
-    bool has_kv = false;
-    uint64_t kv_bytes_per_pos = 0;
-    int kv_window = 0;
-    int kv_token_budget = 0;
-    int expert_quantum = 1;  // experts per move unit the backend accepts for this layer's expert shape
-    std::optional<bool> expert_pages_movable;
-  };
+  using NewPlannerLayerMeta = exec::LoadLayerMeta;
   // The target layers' residency a plan names where its experts differ between layers (the current layers' dense and
   // K/V placement kept); empty where they are the same on every layer (the uniform count says it all).
   std::vector<plan::LayerResidency> new_planner_residency_of_plan(const plan::OffloadPlan& plan) const;
@@ -1335,7 +1325,7 @@ class Engine {
   Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
   std::vector<LayerShape> planned_shape_return_;
   bool movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
-                           std::vector<int32_t>* experts) const;
+                           std::vector<int32_t>* experts, std::span<const NewPlannerLayerMeta> meta = {}) const;
   struct ExpertArithmetic {
     int experts;
     bool cpu_arithmetic;
@@ -1662,7 +1652,6 @@ class Engine {
     std::vector<int32_t> kv_copy_host;
     std::vector<plan::LayerResidency> layer_residency;
     std::vector<NewPlannerLayerMeta> layer_meta;
-    std::vector<plan::MemoryEntry> entries;
     plan::MemorySizeCalculator shape_calc{};
     int n_layers = 0;
     int max_experts = 0;

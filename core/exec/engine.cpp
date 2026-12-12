@@ -9785,7 +9785,7 @@ bool lower_plans_explicit(const flyx_backend_api* api, flyx_bmodel* bm, const in
 
 using LoadLayerMeta = Engine::NewPlannerLayerMeta;
 
-std::vector<plan::MemoryEntry> build_target_entries_for_load(const interfaces::Model& model,
+std::vector<plan::MemoryEntry> build_descriptor_entries_for_load(const interfaces::Model& model,
                                                              plan::MemoryLocation default_loc,
                                                              bool kv_fp8,
                                                              int* out_layers, int* out_max_experts,
@@ -10191,7 +10191,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   plan::DecodeLayoutReport last_decode_report;
   std::vector<plan::LayerResidency> last_decode_residency;
   std::vector<LoadLayerMeta> last_layer_meta;
-  std::vector<plan::MemoryEntry> last_table_entries;
   plan::MemorySizeCalculator last_shape_calc;
   const bool exact_load = flyx_backend_has_exact_load(api_);
   const bool pinned_load = flyx_backend_has_pinned_load(api_);
@@ -10203,7 +10202,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
                                      std::span<const plan::LayerResidency> placement) {
     std::vector<flyx_layer_residency> movable;
     std::vector<int32_t> scalar_counts;
-    if (!api_->layer_residency || !api_->prefill_workspace || !movable_open_layout(oo, &movable, &scalar_counts))
+    if (!api_->layer_residency || !api_->prefill_workspace ||
+        !movable_open_layout(oo, &movable, &scalar_counts, last_layer_meta))
       return movable;
     for (size_t l = 1; l + 1 < movable.size(); ++l) {
       if (l <= counts.size()) movable[l].resident_experts = counts[l - 1];
@@ -10555,8 +10555,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   auto rebuild_for_current_model = [&](NewPlannerLoadRequest* target_req, std::string* why) -> bool {
     const plan::MemoryLocation init_loc =
         has_device_budget ? plan::MemoryLocation::pinned_ram : plan::MemoryLocation::pageable_ram;
-    std::vector<plan::MemoryEntry> entries = build_target_entries_for_load(
-        *model_, init_loc, opt_.kv == FLYX_KV_FP8, &n_layers, &max_experts, &last_layer_meta);
+    std::vector<plan::MemoryEntry> entries;
+    const auto* load_tree = unified_manifest_load ? model_->model_tree() : nullptr;
+    if (load_tree) {
+      interfaces::ManifestRequest request;
+      request.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+      interfaces::ManifestGenOptions options;
+      options.target_weights_only = true;
+      const auto weights = model_->generate_tree_manifest(request, options);
+      if (!exec::project_load_weights(weights, init_loc, last_layer_meta, max_experts, entries, why)) return false;
+      n_layers = int(last_layer_meta.size());
+    } else {
+      entries = build_descriptor_entries_for_load(*model_, init_loc, opt_.kv == FLYX_KV_FP8, &n_layers, &max_experts,
+                                                  &last_layer_meta);
+    }
     if (entries.empty()) {
       if (why) *why = fit_refusal_reason("unknown_room", "straight-line load found no target layer to place");
       return false;
@@ -10593,6 +10605,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       }
     }
 
+    // Use the backend's packed total as an opening estimate only. This correction must never change
+    // the per-object byte ranges used later for binding or transfer.
     if (have_r0_est && r0_est.weights_bytes > 0) {
       uint64_t raw_entry_sum = 0;
       for (const auto& en : entries) raw_entry_sum = new_planner_sat_add(raw_entry_sum, en.bytes);
@@ -10604,25 +10618,20 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
         for (auto& lm : last_layer_meta) {
           if (lm.n_experts > 0) {
             lm.per_expert_bytes = std::max<uint64_t>(1, uint64_t((long double)lm.per_expert_bytes * scale));
-          } else {
+          }
+          if (load_tree || lm.n_experts == 0) {
             lm.dense_bytes = std::max<uint64_t>(1, uint64_t((long double)lm.dense_bytes * scale));
           }
         }
       }
     }
 
-    std::vector<plan::MemoryEntry> source_entries;
     std::vector<uint64_t> dense_host_bytes(size_t(n_layers), 0);
     if (source_cells) {
       for (const auto& cell : *source_cells) {
         auto& bytes = dense_host_bytes[size_t(cell.layer)];
         bytes = new_planner_sat_add(bytes, cell.bytes);
       }
-      source_entries = *source_cells;
-    }
-    for (const auto& entry : entries) {
-      if (entry.kind != plan::MemoryEntry::Kind::whole_layer || dense_host_bytes[size_t(entry.layer)] == 0)
-        source_entries.push_back(entry);
     }
 
     const bool live_startup_probe = !new_planner_speed_injected_ && flyx_backend_has_startup_probe(api_);
@@ -10882,9 +10891,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       // What an exact split may hold per layer.  A mapped split is accepted only at expert counts that end on a page
       // (the backend refuses the others), so each layer's items move in the smallest accepted count; the backend's
       // own estimate says which.  Layers reading one expert table (a looped model's visits) share its residency.
-      const auto expert_groups = exact_load && has_device_budget && max_experts > 0
-                                     ? new_planner_expert_layer_groups(model_->desc(), n_layers)
-                                     : std::vector<int>{};
+      std::vector<int> expert_groups;
+      if (exact_load && has_device_budget && max_experts > 0) {
+        if (load_tree) {
+          for (const auto& lm : last_layer_meta) expert_groups.push_back(lm.expert_owner);
+        } else {
+          expert_groups = new_planner_expert_layer_groups(model_->desc(), n_layers);
+        }
+      }
       std::map<std::pair<int, uint64_t>, int> quantum_by_shape;
       auto expert_quantum = [&](int l) -> int {
         const auto& src = last_layer_meta[size_t(l)];
@@ -10938,6 +10952,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
           }
         }
         uint64_t db = dense_host_bytes[size_t(l)];
+        if (!db && load_tree) db = last_layer_meta[size_t(l)].dense_bytes;
         if (db == 0) {
           for (const auto& en : entries) {
             if (en.drafter_id < 0 && en.layer == l && en.kind == plan::MemoryEntry::Kind::whole_layer) {
@@ -11363,7 +11378,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       if (lm.top_k > 0) shape_calc.topk = std::max(shape_calc.topk, lm.top_k);
     }
     opts.layer_residency = r0_layers;
-    last_table_entries = entries;
     last_shape_calc = shape_calc;
     table = std::make_unique<plan::MemoryTable>(std::move(observed), std::move(entries), shape_calc);
 
@@ -12523,7 +12537,6 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   }
   new_planner_.layer_residency = loaded_layer_residency_;
   new_planner_.layer_meta = std::move(last_layer_meta);
-  new_planner_.entries = std::move(last_table_entries);
   new_planner_.shape_calc = last_shape_calc;
   new_planner_.n_layers = n_layers;
   new_planner_.max_experts = max_experts;
@@ -12735,7 +12748,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       // quote sums them over the layers it shrinks; a layer kept whole adds none).
       qgrid.layer_expert_range_bytes = [this](size_t layer, int from, int to) -> uint64_t {
         uint64_t sum = 0;
-        for (const auto& en : new_planner_.entries) {
+        for (const auto& en : new_planner_.table->entries()) {
           if (en.kind != plan::MemoryEntry::Kind::moe_expert || size_t(en.layer) != layer) continue;
           if (en.expert >= from && en.expert < to && sum <= UINT64_MAX - en.bytes) sum += en.bytes;
         }
@@ -14443,13 +14456,18 @@ void Engine::append_prefill_workspaces(plan::PlanFacts& facts, int width) const 
 }
 
 bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
-                                 std::vector<int32_t>* experts) const {
-  int n_layers = 0, max_experts = 0;
-  std::vector<LoadLayerMeta> meta;
+                                 std::vector<int32_t>* experts, std::span<const LoadLayerMeta> meta) const {
   if (!model_) return false;
-  build_target_entries_for_load(*model_, plan::MemoryLocation::pinned_ram, opt_.kv == FLYX_KV_FP8, &n_layers,
-                                &max_experts, &meta);
-  if (n_layers <= 0 || meta.size() != size_t(n_layers)) return false;
+  std::vector<LoadLayerMeta> legacy;
+  if (meta.empty()) {
+    int n = 0, max_experts = 0;
+    build_descriptor_entries_for_load(*model_, plan::MemoryLocation::pinned_ram, opt_.kv == FLYX_KV_FP8, &n,
+                                      &max_experts, &legacy);
+    meta = legacy;
+  }
+  const int n_layers = int(meta.size());
+  if (!n_layers) return false;
+  const bool has_experts = std::any_of(meta.begin(), meta.end(), [](const auto& l) { return l.n_experts > 0; });
   const int cap_experts = oo.gpu_experts_plus_one > 0 ? int(oo.gpu_experts_plus_one) - 1 : INT32_MAX;
   const int cap_layers = oo.gpu_layers_plus_one > 0 ? int(oo.gpu_layers_plus_one) - 1 : INT32_MAX;
   layers->clear();
@@ -14473,7 +14491,7 @@ bool Engine::movable_open_layout(const flyx_open_options& oo, std::vector<flyx_l
   for (int l = 0; l < n_layers; ++l) {
     const int n = meta[size_t(l)].n_experts > 0 ? std::min(meta[size_t(l)].n_experts, cap_experts) : 0;
     layers->push_back({l < cap_layers ? 1 : 0, n});
-    if (max_experts > 0) experts->push_back(n);
+    if (has_experts) experts->push_back(n);
   }
   layers->push_back({1, 0});  // head
   return true;

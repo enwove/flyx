@@ -2,6 +2,7 @@
 #include "models/common/model_tree_builder.h"
 
 #include <algorithm>
+#include <limits>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -287,7 +288,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   const bool prefill = req.phase == ManifestPhase::prefill;
   const bool lbl = prefill && req.order == ManifestOrder::layer_by_layer;
   const bool leaf_mode = opts.granularity == StepGranularity::leaf;
-  const int expert_group = std::max(opts.expert_group_size > 0 ? opts.expert_group_size : req.expert_group, 1);
+  const int expert_group = opts.target_weights_only ? 1 :
+      std::max(opts.expert_group_size > 0 ? opts.expert_group_size : req.expert_group, 1);
   const std::string recurrent_label = (hooks && !hooks->recurrent_state_label.empty()) ? hooks->recurrent_state_label : "State";
 
   // ---- 1. Unfold the tree in execution order
@@ -399,7 +401,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       }
     }
   }
-  if (req.speculation && unfolded.drafter_node && !unfolded.drafter_node->weights.empty()) {
+  if (!opts.target_weights_only && req.speculation && unfolded.drafter_node && !unfolded.drafter_node->weights.empty()) {
     ObjectProvenance dprov;
     dprov.node_id = unfolded.drafter_node->id;
     dprov.node_kind = ModuleKind::drafter;
@@ -423,7 +425,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   }
 
   int gather = -1, ring = -1, graph = -1;
-  if (req.gather_rows > 0) {
+  if (!opts.target_weights_only && req.gather_rows > 0) {
     uint64_t largest = 0;
     int top_k = 0;
     for (const auto& [p, layer_node] : unfolded.phys_layer_nodes) {
@@ -448,7 +450,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     gather = add_obj("expert gather buffer", ObjectKind::staging, {OwnerKind::mover, 0},
                      u(req.gather_rows) * u(top_k) * largest, 1, false, 0, std::move(prov));
   }
-  if (req.ring_slots > 0) {
+  if (!opts.target_weights_only && req.ring_slots > 0) {
     ObjectProvenance prov;
     prov.node_id = tree.id;
     prov.node_kind = ModuleKind::model;
@@ -456,7 +458,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
     ring = add_obj("layer streaming ring", ObjectKind::staging, {OwnerKind::mover, 0},
                    u(req.ring_slots) * req.ring_slot_bytes, 1, false, 1, std::move(prov));
   }
-  if (!prefill) {
+  if (!opts.target_weights_only && !prefill) {
     ObjectProvenance prov;
     prov.node_id = tree.id;
     prov.node_kind = ModuleKind::model;
@@ -578,6 +580,30 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       expert_objs[p].push_back(eid);
       expert_meta[p].push_back(meta);
     }
+  }
+
+  if (opts.target_weights_only) {
+    gen.target_visits.reserve(visits.size());
+    for (const auto& v : visits) {
+      auto& shape = gen.target_visits.emplace_back();
+      shape.physical_layer = v.physical_layer;
+      if (v.ffn_node && v.ffn_node->kind == ModuleKind::moe) {
+        shape.experts = v.ffn_node->dims.n_experts;
+        shape.top_k = v.ffn_node->dims.top_k;
+      }
+      if (v.has_kv) {
+        shape.kv_row_bytes = v.kv_spec.row_bytes(req);
+        shape.window = v.kv_spec.window;
+        const auto& d = v.attn_node->dims;
+        const int64_t budget = int64_t(d.qsa_keep) * d.qsa_group;
+        if (budget < 0 || budget > std::numeric_limits<int>::max() || !shape.kv_row_bytes) {
+          m.refusal = "invalid target cache dimensions";
+          return gen;
+        }
+        shape.index_budget = int(budget);
+      }
+    }
+    return gen;
   }
 
   // ---- 4. Per-visit persistent state objects (KV, optional 2-bit KV draft, recurrent state).  Under an explicit
