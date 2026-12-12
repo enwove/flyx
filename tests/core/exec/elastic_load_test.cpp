@@ -9462,7 +9462,10 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     check(e.ledger().used() == expected_fixed && expected_session > 0,
           "loaded engine holds fixed weight lease and positive session_bytes");
 
-    // Late OOM on seq_new_in fails cleanly without mutating engine options, budget, or fixed weight lease.
+    // Late OOM on seq_new_in fails cleanly without mutating engine options, budget, or fixed weight lease.  The load's
+    // calibration scratch sequences (core/speculation/calibrate.cpp: paged_kv OFF) go through seq_new_in too, so the
+    // session's calls are counted from here.
+    const int seq_calls_after_load = g_seq_new_calls;
     g_oom_raise_floor = 768ull << 20;
     Session failed(&e);
     std::string init_err;
@@ -9471,7 +9474,8 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
               init_err.find("simulated late VMM fallback OOM") != std::string::npos &&
               init_err.find("restart flyx") != std::string::npos,
           "late seq_new_in OOM refuses cleanly with actionable advice: " + init_err);
-    check(g_seq_new_calls == 1 && e.options().max_ctx == 8192 && e.budget().device_reserve == (256ull << 20) &&
+    check(g_seq_new_calls == seq_calls_after_load + 1 && e.options().max_ctx == 8192 &&
+              e.budget().device_reserve == (256ull << 20) &&
               e.session_bytes() == expected_session && e.ledger().used() == expected_fixed,
           "late OOM leaves engine context, budget, session_bytes, and fixed weight lease intact");
 
@@ -9598,9 +9602,12 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
       flyx_seq_size size{};
       flyx_seq_layout l = e.kv_layout();
       r.effective = e.api()->seq_size(e.bmodel(), &l, &size) == 0 ? size.strata_from : -100;
+      // The sessions' layouts only: the load's calibration scratch sequences (paged_kv OFF, seq_new's layout) are made
+      // by seq_new_in too, before any session.
+      const size_t made_by_load = g_seq_layouts.size();
       tokens(e);
       r.short_frozen = e.plan_for_capacity(kCtx / 2).layout.strata_from;
-      r.sessions = g_seq_layouts;
+      r.sessions.assign(g_seq_layouts.begin() + std::ptrdiff_t(made_by_load), g_seq_layouts.end());
       return r;
     };
     // Spilled: 2,560 MiB for the sessions, the open's switch (3,276) past the GPU part (2,048): frozen at the part.

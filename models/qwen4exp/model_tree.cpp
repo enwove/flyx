@@ -251,11 +251,16 @@ void drop_objects(interfaces::GeneratedManifest& gen, const std::vector<uint8_t>
   for (size_t i = 0; i < n; ++i)
     if (!drop[i]) to[i] = kept++;
   if (size_t(kept) == n) return;
+  // A kept entry before the first dropped one stays in place: moving it onto itself would leave it valid but
+  // unspecified (libstdc++ empties a self-moved string or vector: object names, provenance ancestors).
   auto compact = [&](auto& v) {
     if (v.size() != n) return;
     size_t w = 0;
-    for (size_t i = 0; i < n; ++i)
-      if (!drop[i]) v[w++] = std::move(v[i]);
+    for (size_t i = 0; i < n; ++i) {
+      if (drop[i]) continue;
+      if (w != i) v[w] = std::move(v[i]);
+      ++w;
+    }
     v.resize(w);
   };
   compact(m.objects);
