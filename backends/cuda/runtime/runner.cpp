@@ -3669,8 +3669,8 @@ int checkpoint(flyx_seq* s, int32_t c) {
     // a pass that went on past the position (snap) no longer promises.
     const bool late = !snap && s->ckp_room > 0;
     copy_checkpoint_state(s, c, sl, pos, true, snap, late ? CkpPart::now : CkpPart::all);
-    sync_stream(s);  // the checkpoint's copies are done before its bytes are the caller's (as snapshot_save's), so
-                     // a publish after this lock goes cannot unmap under a copy still reading the bindings
+    sync_stream(s);  // the copies made here are done before this lock goes, so a publish after it cannot unmap under
+                     // a copy still reading the bindings (the rings left for later: late_copy, under the lock too)
     if (late) s->ckp_late[c] = {true, pos};
     s->dring.keep(c, pos);
     s->ckp[c].valid = true;
