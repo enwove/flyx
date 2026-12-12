@@ -1027,7 +1027,7 @@ def table_arch(path: str, table: dict) -> int:
 ARCH_BUCKETS = (80, 86, 89, 90, 100, 120, 0)  # 0: union of all tables + defaults
 
 
-def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_counts=None):
+def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_counts):
     """Exact first-match reachable kernel bitmasks per compute-capability bucket (for pruned release builds).
 
     Bucket 80 includes sm_80, sm_86 and sm_89 tables because an sm_80 cubin serves all three via CUDA minor-version
@@ -1160,7 +1160,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
                                 break
         # blocks_round_wide: the split kernel's launch of a wide round's rows, every type (bit 12, kernels.cuh's
         # kRoundWideTcBit: bits 0 to 11 are the kernels of rounds of 16 rows or fewer)
-        wide = (sku_counts or {}).get("blocks_round_wide") or [0] * len(skus)
+        wide = sku_counts["blocks_round_wide"]
         if any(sid >= 0 and wide[sid] > 16 for sid in bskus):
             for di in range(n_dt):
                 round_tc[bi][di] |= 1 << ROUND_WIDE_TC_BIT
@@ -1184,7 +1184,7 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families, sku_coun
 
 
 def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_placement=(), sku_archs=None,
-         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), sku_counts=None, expert_by_type=None,
+         expert_prefill=(), attention_rows=(), flash_gqa_split=(), gdn=(), *, sku_counts, expert_by_type,
          blocks_decode_once=(), prefill_shapes=None) -> str:
     """families: (sku, {family: rules}), the skus' first, the defaults (sku -1) last; archs: (cc, sku)."""
     out = ["// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0",
@@ -1241,13 +1241,13 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
                "from which a prompt pass takes them on a kernel of their own (0: never); the rows a round of several "
                "sequences takes in all (0: FLYX_MAX_ROWS).")
     for key, array, *_ in SKU_COUNTS:
-        counts = (sku_counts or {}).get(key) or [0] * max(1, len(skus))
+        counts = sku_counts[key] or [0] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[] = {{" + ", ".join(map(str, counts)) + "};")
     out.append("// The rows from which a staged packed expert dp4a GEMM takes whole experts as its tasks, and the "
                "pairs from which such a task takes its task slots in parts, by GPU and block type "
                "([sku][ggml_type_index]; 0: never).")
     for key, array, _, _, _ in EXPERT_BY_TYPE:
-        tasks = (expert_by_type or {}).get(key) or [None] * max(1, len(skus))
+        tasks = expert_by_type[key] or [None] * max(1, len(skus))
         out.append(f"inline constexpr int {array}[][{len(GGML_TYPES)}] = {{")
         for by_type in tasks:
             out.append("    {" + ", ".join(str((by_type or {}).get(t, 0)) for t in GGML_TYPES) + "},")
