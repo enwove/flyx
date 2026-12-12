@@ -76,7 +76,11 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
   const uint64_t align = max_stage_piece_bytes >= 256 ? 256 : 1;
   auto align_up = [&](uint64_t v) -> uint64_t { return align == 1 ? v : ((v + align - 1) & ~(align - 1)); };
 
-  const int ring_slots = std::max(1, pull_ahead) + 1;
+  // The executor's ring holds pull_ahead + 1 slots, and load_plan refuses a depth past the step count. Every depth at
+  // or past the step count emits the same lists (each pull before the pass, every crossable run merged), so a deeper
+  // walk is sized as that depth; at INT_MAX, pull_ahead + 1 would overflow.
+  const int ahead = int(std::min<int64_t>(std::max(1, pull_ahead), std::max<int64_t>(1, int64_t(r.steps.size()))));
+  const int64_t ring_slots = int64_t(ahead) + 1;
   auto slot_for = [&](int64_t issuer) -> int {
     int64_t s = issuer % ring_slots;
     return int(s < 0 ? s + ring_slots : s);
@@ -157,7 +161,6 @@ uint64_t compute_stage_ring_bytes(const WalkResult& r, int pull_ahead, uint64_t 
     }
   };
 
-  const int ahead = std::max(1, pull_ahead);
   emit_stage(r.stage_before_first);
   emit_pull(r.pull_before_first, slot_for(-1));
   for (size_t s = 0; s < r.steps.size(); ++s) {
@@ -633,16 +636,30 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     // Delaying just the pull is not an option (the executor waits positionally at the fixed pull_ahead).  The
     // whole block decides, not its first use: a block that first writes a partial range and then reads an older
     // range still pulls.  A block whose candidate is empty (pure writes, ranges produced in-block) never pulls,
-    // so it is never merged and keeps its allocate-only behavior.  Host-valid ranges are simulated run by run
+    // so it never merges on its own and keeps its allocate-only behavior.  Host-valid ranges are simulated run by run
     // (prior bytes, pulls, write-backs of the runs decided so far) so the candidate is the real one.
+    // A merge can make a run that pulled nothing pull (a block writing only new bytes, then a reader of older ones):
+    // the merged run's pull then crosses its own predecessor when their boundary is crossable (its first step -
+    // pull_ahead <= the predecessor's last step), so the merge cascades down until the top run pulls nothing or its
+    // boundary is not crossable.  A boundary's crossability is fixed while both runs exist (only the top run grows,
+    // at its end), so no cascade passes the latest run whose boundary is not crossable (`chain_base`).  Each run from
+    // there up keeps only the host-valid bytes it added: the bytes valid before it are those before the run above it
+    // minus them, exactly, since nothing below a run changes while it exists.
     std::vector<Run> runs;
     {
       std::vector<Interval> host_before_first;
       if (o.prior_host_valid_bytes > 0) {
         host_before_first.push_back({0, std::min(o.prior_host_valid_bytes, o.bytes)});
       }
-      std::vector<Interval> host_after;   // host-valid after the last decided run (write-back at its last step)
-      std::vector<Interval> last_before;  // host-valid before the last decided run
+      std::vector<Interval> top_before;  // host-valid before the top (last decided) run
+      std::vector<Interval> host_after;  // host-valid after the top run (write-back at its last step)
+      std::vector<std::vector<Interval>> chain_added;  // per run from chain_base up: its host_after minus its before
+      size_t chain_base = 0;
+      const auto minus = [&](const std::vector<Interval>& a, const std::vector<Interval>& b) {
+        std::vector<Interval> out;
+        for (const Interval& iv : a) add_minus_written(out, iv.first, iv.second, b);
+        return out;
+      };
       for (size_t bi = 0; bi < blocks.size(); ++bi) {
         const Run& blk = blocks[bi];
         const bool later_block = bi + 1 < blocks.size();
@@ -651,25 +668,40 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         };
         const auto cand = runs.empty() ? std::vector<Interval>{}
                                        : pull_candidate(blk.first_use, blk.last_use, host_after, false);
+        std::vector<Interval> pull;
         if (!runs.empty() && !cand.empty() && blk.a - plan.pull_ahead <= runs.back().b) {
           runs.back().b = blk.b;
           runs.back().last_use = blk.last_use;
-          const auto merged_pull =
-              pull_candidate(runs.back().first_use, blk.last_use, last_before, runs.size() == 1);
-          const auto merged_wb = exposed_wb(runs.back().first_use, blk.last_use);
-          host_after = last_before;
-          for (const Interval& iv : merged_pull) merge_into(host_after, iv.first, iv.second);
-          for (const Interval& iv : merged_wb) merge_into(host_after, iv.first, iv.second);
-          continue;
+          for (;;) {
+            const size_t top = runs.size() - 1;
+            pull = pull_candidate(runs[top].first_use, runs[top].last_use, top_before, top == 0);
+            if (pull.empty() || top == chain_base) break;
+            top_before = minus(top_before, chain_added[top - 1 - chain_base]);
+            runs[top - 1].b = runs[top].b;
+            runs[top - 1].last_use = runs[top].last_use;
+            runs.pop_back();
+            chain_added.pop_back();
+          }
+        } else {
+          if (runs.empty()) {
+            top_before = host_before_first;
+            pull = pull_candidate(blk.first_use, blk.last_use, top_before, true);
+          } else {
+            if (blk.a - plan.pull_ahead > runs.back().b) {
+              chain_base = runs.size();
+              chain_added.clear();
+            }
+            top_before = std::move(host_after);
+            pull = cand;
+          }
+          runs.push_back(blk);
+          chain_added.emplace_back();
         }
-        const auto before = runs.empty() ? host_before_first : host_after;
-        const auto pull = runs.empty() ? pull_candidate(blk.first_use, blk.last_use, before, true) : cand;
-        const auto wb = exposed_wb(blk.first_use, blk.last_use);
-        last_before = before;
-        host_after = before;
+        const Run& cur = runs.back();
+        host_after = top_before;
         for (const Interval& iv : pull) merge_into(host_after, iv.first, iv.second);
-        for (const Interval& iv : wb) merge_into(host_after, iv.first, iv.second);
-        runs.push_back(blk);
+        for (const Interval& iv : exposed_wb(cur.first_use, cur.last_use)) merge_into(host_after, iv.first, iv.second);
+        chain_added.back() = minus(host_after, top_before);
       }
     }
     std::vector<uint64_t> run_begin(runs.size(), 0), run_bytes(runs.size(), 0);
@@ -815,18 +847,20 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
         r.h2d_total += pull_bytes;
         const int pull_step = run.a - plan.pull_ahead;
         const bool pageable = is_obj_pageable(size_t(key.first));
-        const int stage_ahead_eff = plan.stage_ahead > 0 ? plan.stage_ahead : plan.pull_ahead;
+        // 64-bit: a legal stage depth goes up to INT_MAX while pull_step goes down to 1 - INT_MAX.
+        const int64_t stage_ahead_eff = plan.stage_ahead > 0 ? plan.stage_ahead : plan.pull_ahead;
         for (const Interval& p : pull_intervals) {
           const uint64_t plen = p.second - p.first;
           if (pageable) {
             // Stage into the pinned ring stage_ahead steps before the pull is issued (before the pass when
-            // there is no earlier step); the pull then reads the ring slot, never pageable memory directly.
+            // there is no earlier step, however deep); the pull then reads the ring slot, never pageable memory.
             // A pull whose bytes an earlier run wrote back may not be staged before that write-back step has
             // ended (staging snapshots pageable host memory), so clamp to the step after it; that step can
             // coincide with the pull step.  The ring is sized from the emitted stage/pull lists, so the later
             // stage is accounted there.
-            const int stage_step = prev_wb_step >= 0 ? std::max(pull_step - stage_ahead_eff, prev_wb_step + 1)
-                                                     : pull_step - stage_ahead_eff;
+            const int64_t stage_from = int64_t(pull_step) - stage_ahead_eff;
+            const int64_t stage_step =
+                prev_wb_step >= 0 ? std::max<int64_t>(stage_from, int64_t(prev_wb_step) + 1) : stage_from;
             max_stage_piece_bytes = std::max(max_stage_piece_bytes, plen);
             const double sms = options.stage_bw_bytes_per_ms > 0.0
                                    ? double(plen) / options.stage_bw_bytes_per_ms
@@ -984,7 +1018,8 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
       host_diff[size_t(e) + 1][size_t(o.kind)] -= int64_t(obj_host_bytes);
     }
     // The pinned staging ring lives for the whole pass: sized from peak live staged pieces plus ring wrap margin,
-    // floored at (pull_ahead + 1) slots of the largest staged piece, counted in the pinned peak under staging.
+    // floored at (pull_ahead + 1) slots of the largest staged piece (the depth capped at the step count), counted in
+    // the pinned peak under staging.
     r.stage_ring_bytes = compute_stage_ring_bytes(r, plan.pull_ahead, max_stage_piece_bytes);
     if (r.stage_ring_bytes > 0 && n > 0) {
       host_diff[0][size_t(ObjectKind::staging)] += int64_t(r.stage_ring_bytes);

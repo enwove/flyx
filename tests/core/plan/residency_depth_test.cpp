@@ -1004,6 +1004,75 @@ void test_deeper_depth_bounds_and_long_walk() {
   }
 }
 
+// An explicit stage depth of INT_MAX is legal (an explicit policy drops only negative depths): the real solver walks
+// it and stages every pageable piece before the pass, exactly as stage 5 (a depth past every use of these 5 steps)
+// does. Pull 2 with A pageable and read at step 0 put pull_step - stage at -2 - INT_MAX, which overflowed int. The 8
+// MiB workspace at step 4 under the 8 MiB device budget prunes every resident, so A and B both stream. Without fixed
+// tiers the 3 MiB all-pinned plan overflows the 2.5 MiB pinned budget and the solver splits tiers, reading its
+// startup cutoff (pull + stage, which overflowed int too); staging everything before the pass keeps every pageable
+// piece in the ring, so no split saves a pinned byte and stage INT_MAX refuses exactly as stage 5 does.
+void test_int_max_stage_depth_in_the_solver() {
+  ResourceManifest m;
+  const int a = add_obj(m, "A", 0, 1 * kMiB);
+  const int b = add_obj(m, "B", 3, 2 * kMiB);
+  add_step(m, "s0", 0, 0, {{a, 0, 1 * kMiB, Access::read}});
+  add_step(m, "s1", 1, 0, {});
+  add_step(m, "s2", 2, 0, {});
+  add_step(m, "s3", 3, 0, {{b, 0, 2 * kMiB, Access::read}});
+  add_step(m, "s4", 4, 8 * kMiB, {});
+  const std::vector<double> compute = {1.0, 1.0, 1.0, 1.0, 1.0};
+  const int imax = std::numeric_limits<int>::max();
+  auto solve_with = [&](int pull, int stage, bool fixed_tiers, uint64_t pinned_bytes) {
+    plan::ResidencySolverInput in;
+    in.manifest = &m;
+    in.shape = {16, ManifestOrder::layer_by_layer, 16};
+    in.budgets.device_bytes = 8 * kMiB;
+    in.budgets.pinned_bytes = pinned_bytes;
+    in.budgets.ram_bytes = 64 * kMiB;
+    if (fixed_tiers) in.fixed_host_pageable = {1, 1};
+    in.speeds = speeds(compute, 1.0);
+    in.candidate_pull_ahead = {pull};
+    in.candidate_stage_ahead = {stage};
+    in.held_granule_bytes = 2 * kMiB;
+    in.emit_hand_plan_json = false;
+    return plan::solve_prefill_residency(in);
+  };
+  const auto count_in = [](const std::vector<plan::Piece>& ps, int obj) {
+    int k = 0;
+    for (const auto& p : ps) k += p.object == obj;
+    return k;
+  };
+
+  const plan::ResidencySolverResult deep = solve_with(2, imax, true, 64 * kMiB);
+  const plan::ResidencySolverResult past = solve_with(2, 5, true, 64 * kMiB);
+  check(deep.ok && past.ok, "stage INT_MAX and stage 5 both solve (" + deep.error + " / " + past.error + ")");
+  if (deep.ok && past.ok) {
+    const plan::WalkResult& w = deep.walk_result;
+    bool staged_in_pass = false;
+    for (const auto& s : w.steps) staged_in_pass = staged_in_pass || !s.stage.empty();
+    check(deep.walk_plan.stage_ahead == imax && deep.walk_plan.pull_ahead == 2 &&
+              deep.walk_plan.keep[size_t(a)] == Keep::streamed && deep.walk_plan.keep[size_t(b)] == Keep::streamed,
+          "stage INT_MAX: the winner keeps the depth and streams both weights");
+    check(count_in(w.stage_before_first, a) == 1 && count_in(w.stage_before_first, b) == 1 && !staged_in_pass &&
+              count_in(w.pull_before_first, a) == 1 && w.steps.size() == 5 &&
+              count_in(w.steps[1].pull_for_next, b) == 1,
+          "stage INT_MAX: A (pulled before the pass) and B (pulled at step 1) both stage before the pass");
+    check(near(deep.timing.pass_ms, past.timing.pass_ms) &&
+              w.stage_ring_bytes == past.walk_result.stage_ring_bytes &&
+              w.host_peak_bytes == past.walk_result.host_peak_bytes &&
+              w.held_peak_bytes == past.walk_result.held_peak_bytes &&
+              past.walk_result.stage_before_first.size() == w.stage_before_first.size(),
+          "stage INT_MAX prices, stages and fits exactly as stage 5");
+  }
+
+  const plan::ResidencySolverResult deep_split = solve_with(1, imax, false, 5 * kMiB / 2);
+  const plan::ResidencySolverResult past_split = solve_with(1, 5, false, 5 * kMiB / 2);
+  check(!deep_split.ok && !past_split.ok && deep_split.fail_kind == past_split.fail_kind &&
+            deep_split.walks_evaluated == past_split.walks_evaluated,
+        "tier split at stage INT_MAX: refused exactly as at stage 5 (a ring holding every pageable piece saves no "
+        "pinned byte)");
+}
+
 }  // namespace
 
 int main() {
@@ -1022,5 +1091,6 @@ int main() {
   test_deeper_depth_publish_vmm();
   test_deeper_depth_publish_vmm_per_object_rounding();
   test_deeper_depth_bounds_and_long_walk();
+  test_int_max_stage_depth_in_the_solver();
   return test::finish("residency_depth_test");
 }

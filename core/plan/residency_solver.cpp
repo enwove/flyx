@@ -812,8 +812,9 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     return has_pin_mask && id >= 0 && size_t(id) < input.pinned_in_other_phase.size() &&
            input.pinned_in_other_phase[size_t(id)] != 0;
   };
-  const int stage_eff = stage_ahead > 0 ? stage_ahead : pull_ahead;
-  const int startup_cutoff = pull_ahead + stage_eff;
+  // A use below pull + stage stages before the pass. 64-bit: an explicit stage depth may be as deep as INT_MAX.
+  const int64_t stage_eff = stage_ahead > 0 ? int64_t(stage_ahead) : int64_t(pull_ahead);
+  const int64_t startup_cutoff = int64_t(pull_ahead) + stage_eff;
   const double r_stage_est = (input.speeds.stage_bytes_per_ms > 0.0) ? input.speeds.stage_bytes_per_ms
                                                                      : std::max(input.speeds.pcie_h2d_bytes_per_ms, 1.0);
   // Same lane model as price_walk_pass: a pinned home saves the staged byte's stage-lane time under the hard DDR cap.
@@ -842,7 +843,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     c.access_bytes_per_pass = b * uint64_t(std::max(om.pull_count, 1));
     c.pinned_benefit_ms = double(c.access_bytes_per_pass) * per_byte_stage_benefit;
     c.must_be_pinned = must_pin;
-    c.startup_critical = om.first_use_step >= 0 && om.first_use_step < startup_cutoff;
+    c.startup_critical = om.first_use_step >= 0 && int64_t(om.first_use_step) < startup_cutoff;
     c.first_use_step = om.first_use_step;
     c.tie_key = id;
     tier_req.candidates.push_back(c);

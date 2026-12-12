@@ -2,6 +2,7 @@
 // plan::walk (core/plan/resource_walk.h) on small synthetic manifests: the live set of each step by placement, the
 // pull, release and write-back lists, the peak step, and the gaps between uses.
 #include <algorithm>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -666,6 +667,209 @@ void reload_pull_never_crosses_previous_run() {
     check(count_in(r.steps[0].pull_for_next, w, -1) == 1,
           "unrelated weight: its step-2 pull still issues at step 0 under pull_ahead=2");
   }
+  const auto total_stages = [&](const plan::WalkResult& r, int obj) {
+    int n = count_in(r.stage_before_first, obj, -1);
+    for (const auto& s : r.steps) n += count_in(s.stage, obj, -1);
+    return n;
+  };
+  {  // Cascade: s0 writes [0,256), s2 writes only [256,512), s4 reads [0,512).  s2's run pulls nothing, so it stays
+     // apart from s0; s4's pull crosses it, so s4 merges into s2, and the merged run then pulls [0,256) (the bytes s0
+     // writes back) at step 0, s0's own last step.  The merge must cascade into s0: one run 0..4 that pulls nothing
+     // and writes [0,512) back once after step 4.  Pageable, it stages nothing (a merge stopping at s2 pulled at step
+     // 0 and staged that pull at step 1, after it).  Reading only the tail [256,512) at s4 crosses nothing below s2,
+     // so s0 keeps its own run and write-back; pull_ahead 1 keeps three runs and the legal re-pull at step 3, staged
+     // no earlier than that step (the one after s2's write-back).
+    const auto build = [](uint64_t s4_offset) {
+      ResourceManifest m;
+      const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+      m.steps.push_back(step("s0", 0, {{o, 0, 256, Access::write, 256, 0, 0, 0}}));
+      m.steps.push_back(step("gap", 0, {}));
+      m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::write, 256, 0, 256, 256}}));
+      m.steps.push_back(step("gap", 0, {}));
+      m.steps.push_back(step("s4", 0, {{o, 0, 512 - s4_offset, Access::read, 0, 0, s4_offset, 0}}));
+      m.steps.push_back(step("end", 0, {}));
+      return std::pair<ResourceManifest, int>{std::move(m), o};
+    };
+    for (int sa : {-1, 0, 2}) {  // -1: pinned host copy; 0 and 2: pageable
+      auto [m, o] = build(0);
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = 2;
+      if (sa >= 0) {
+        wp.stage_ahead = sa;
+        wp.host_pageable.assign(m.objects.size(), 0);
+        wp.host_pageable[size_t(o)] = 1;
+      }
+      const auto r = plan::walk(m, wp);
+      const std::string tag = sa < 0 ? std::string("cascade pull_ahead=2 pinned: ")
+                                     : "cascade pull_ahead=2 pageable stage_ahead=" + std::to_string(sa) + ": ";
+      check(r.valid && total_pulls(r, o) == 0 && r.h2d_total == 0, tag + "the merged run pulls nothing");
+      check(total_wb(r, o) == 1 && count_in(r.steps[4].write_back, o, -1) == 1 && r.d2h_total == 512,
+            tag + "no write-back at step 0: [0,512) is written back once after step 4");
+      check(total_allocs(r, o) == 1 && count_in(r.steps[0].allocate, o, -1) == 1 && total_releases(r, o) == 1 &&
+                count_in(r.steps[4].release, o, -1) == 1,
+            tag + "one run 0..4: allocated at step 0, released after step 4");
+      check(r.steps[1].live_bytes == 512 && r.steps[3].live_bytes == 512 && r.peak_bytes == 512 &&
+                r.stream_arena_bytes == 512,
+            tag + "held across both gaps in one 512 B binding");
+      check(total_stages(r, o) == 0 && r.stage_ring_bytes == 0, tag + "nothing pulled, nothing staged");
+    }
+    {
+      auto [m, o] = build(256);
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = 2;
+      const auto r = plan::walk(m, wp);
+      check(r.valid && total_pulls(r, o) == 0 && count_in(r.steps[0].write_back, o, -1) == 1 &&
+                count_in(r.steps[0].release, o, -1) == 1 && count_in(r.steps[4].write_back, o, -1) == 1 &&
+                total_releases(r, o) == 2 && r.steps[1].live_bytes == 0 && r.steps[3].live_bytes == 256,
+            "cascade tail read pull_ahead=2: s4 merges into s2 only; s0 keeps its own run and write-back");
+    }
+    for (int sa : {0, 2}) {
+      auto [m, o] = build(0);
+      auto wp = plan::keep_everything(m, plan::Keep::streamed);
+      wp.pull_ahead = 1;
+      wp.stage_ahead = sa;
+      wp.host_pageable.assign(m.objects.size(), 0);
+      wp.host_pageable[size_t(o)] = 1;
+      const auto r = plan::walk(m, wp);
+      const std::string tag = "cascade pull_ahead=1 stage_ahead=" + std::to_string(sa) + ": ";
+      check(r.valid && total_pulls(r, o) == 1 && count_in(r.steps[3].pull_for_next, o, -1) == 1 &&
+                r.h2d_total == 512,
+            tag + "three runs; s4's legal re-pull of [0,512) issues at step 3");
+      check(count_in(r.steps[0].write_back, o, -1) == 1 && count_in(r.steps[2].write_back, o, -1) == 1 &&
+                total_wb(r, o) == 2,
+            tag + "s0 and s2 write back their own halves");
+      check(total_stages(r, o) == 1 && count_in(r.steps[3].stage, o, -1) == 1,
+            tag + "the re-pull stages at step 3 (after s2's write-back), never before it");
+    }
+  }
+  {  // Multi-plane cascade (pull_ahead 2): KV data plane [0,256) and scale plane [512,768), each written in halves at
+     // s0 and s2 (s2's run pulls nothing), then read whole at s4.  The merged s2..s4 run would pull both s0 halves at
+     // step 0, so it cascades into s0: no pull, both planes written back only after step 4.
+    ResourceManifest m;
+    const int o = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 1024, 1, true);
+    const auto half = [o](uint64_t off) { return StepUse{o, 0, 128, Access::write, 128, 0, off, off}; };
+    const auto whole = [o](uint64_t off) { return StepUse{o, 0, 256, Access::read, 0, 0, off, 0}; };
+    m.steps.push_back(step("s0", 0, {half(0), half(512)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {half(128), half(640)}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s4", 0, {whole(0), whole(512)}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 2;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && total_pulls(r, o) == 0 && r.h2d_total == 0 && count_in(r.steps[0].write_back, o, -1) == 0 &&
+              count_in(r.steps[2].write_back, o, -1) == 0 && count_in(r.steps[4].write_back, o, -1) == 2 &&
+              r.d2h_total == 512,
+          "multi-plane cascade: one run 0..4, no pull, both planes written back once after step 4");
+    check(r.steps[1].live_bytes == 768 && r.steps[3].live_bytes == 768 && total_releases(r, o) == 1,
+          "multi-plane cascade: the planes' span stays bound across both gaps");
+  }
+  {  // Prior cascade (pull_ahead 2): [0,256) host-valid before the pass; s0 writes [256,512), s2 writes [512,768), s4
+     // reads [0,768).  Neither write run pulls; the merged s2..s4 run would pull [0,512) at step 0 (s0's write-back
+     // included), so it cascades into s0, whose merged run pulls only the prior [0,256), before the pass, and writes
+     // [256,768) back once after step 4.
+    ResourceManifest m;
+    const int o = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 768, 1, true);
+    m.objects[size_t(o)].prior_host_valid_bytes = 256;
+    m.steps.push_back(step("s0", 0, {{o, 0, 256, Access::write, 256, 0, 256, 256}}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s2", 0, {{o, 0, 256, Access::write, 256, 0, 512, 512}}));
+    m.steps.push_back(step("gap", 0, {}));
+    m.steps.push_back(step("s4", 0, {{o, 0, 768, Access::read}}));
+    m.steps.push_back(step("end", 0, {}));
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = 2;
+    const auto r = plan::walk(m, wp);
+    check(r.valid && total_pulls(r, o) == 1 && count_in(r.pull_before_first, o, -1) == 1 &&
+              r.pull_before_first[0].offset == 0 && r.pull_before_first[0].bytes == 256 && r.h2d_total == 256,
+          "prior cascade: only the prior [0,256) is pulled, before the pass");
+    check(total_wb(r, o) == 1 && count_in(r.steps[4].write_back, o, -1) == 1 && r.d2h_total == 512,
+          "prior cascade: no write-back at step 0; [256,768) written back once after step 4");
+  }
+}
+
+// Depth arithmetic at INT_MAX.  A stage at or before step 0 stages before the pass, so a stage depth reaching past the
+// pass (at INT_MAX, pull_step - stage_ahead overflowed int) emits exactly the walk of a finite depth past every use,
+// and an earlier run's write-back still holds the re-pull's stage to the step after it.  A pull depth at or past the
+// step count emits the lists of the step-count depth, and its staging ring is sized as that depth's (pull_ahead + 1
+// overflowed int at INT_MAX).
+void deep_depths_stay_defined() {
+  const int imax = std::numeric_limits<int>::max();
+  ResourceManifest m;
+  const int w0 = add(m, "w0", ObjectKind::dense_weights, OwnerKind::layer, 0, 200);
+  const int w1 = add(m, "w1", ObjectKind::dense_weights, OwnerKind::layer, 3, 200);
+  const int st = add(m, "state", ObjectKind::recurrent_state, OwnerKind::visit, 0, 512, 1, true);
+  m.objects[size_t(st)].prior_host_valid_bytes = 512;
+  const StepUse rw{st, 0, 512, Access::read_write, 512, 0, 0, 0};
+  m.steps.push_back(step("s0", 0, {{w0, 0, 200, Access::read}, rw}));
+  m.steps.push_back(step("s1", 0, {}));
+  m.steps.push_back(step("s2", 0, {}));
+  m.steps.push_back(step("s3", 0, {{w1, 0, 200, Access::read}, rw}));
+  m.steps.push_back(step("s4", 0, {}));
+  m.steps.push_back(step("s5", 0, {}));
+  const int n = int(m.steps.size());
+  const auto walk_at = [&](int pull, int stage) {
+    auto wp = plan::keep_everything(m, plan::Keep::streamed);
+    wp.pull_ahead = pull;
+    wp.stage_ahead = stage;
+    wp.host_pageable.assign(m.objects.size(), 1);
+    return plan::walk(m, wp);
+  };
+  const auto count_in = [](const std::vector<plan::Piece>& ps, int obj) {
+    int k = 0;
+    for (const auto& p : ps) k += p.object == obj;
+    return k;
+  };
+  const auto same_pieces = [](const std::vector<plan::Piece>& a, const std::vector<plan::Piece>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+      if (a[i].object != b[i].object || a[i].slice != b[i].slice || a[i].offset != b[i].offset ||
+          a[i].bytes != b[i].bytes)
+        return false;
+    }
+    return true;
+  };
+  const auto same_walk = [&](const plan::WalkResult& a, const plan::WalkResult& b) {
+    if (!a.valid || !b.valid || a.steps.size() != b.steps.size()) return false;
+    if (!same_pieces(a.stage_before_first, b.stage_before_first) ||
+        !same_pieces(a.pull_before_first, b.pull_before_first))
+      return false;
+    for (size_t s = 0; s < a.steps.size(); ++s) {
+      const plan::StepWalk& x = a.steps[s];
+      const plan::StepWalk& y = b.steps[s];
+      if (!same_pieces(x.stage, y.stage) || !same_pieces(x.pull_for_next, y.pull_for_next) ||
+          !same_pieces(x.write_back, y.write_back) || !same_pieces(x.allocate, y.allocate) ||
+          !same_pieces(x.release, y.release) || x.live_bytes != y.live_bytes)
+        return false;
+    }
+    return a.stage_ring_bytes == b.stage_ring_bytes && a.host_peak_bytes == b.host_peak_bytes &&
+           a.peak_bytes == b.peak_bytes && a.h2d_total == b.h2d_total && a.d2h_total == b.d2h_total;
+  };
+
+  // pull_ahead 2: w0 and the state's first run are pulled before the pass, w1 and the state's re-pull at step 1
+  // (the state's runs at steps 0 and 3 do not cross: 3 - 2 > 0).
+  const auto deep = walk_at(2, imax);
+  check(deep.valid && count_in(deep.pull_before_first, w0) == 1 && count_in(deep.pull_before_first, st) == 1 &&
+            count_in(deep.steps[1].pull_for_next, w1) == 1 && count_in(deep.steps[1].pull_for_next, st) == 1 &&
+            count_in(deep.steps[0].write_back, st) == 1,
+        "stage INT_MAX, pull 2: the walk is valid, with the state's write-back at step 0 and its re-pull at step 1");
+  check(count_in(deep.stage_before_first, w0) == 1 && count_in(deep.stage_before_first, w1) == 1 &&
+            count_in(deep.stage_before_first, st) == 1,
+        "stage INT_MAX, pull 2: w0, w1 and the state's first pull stage before the pass");
+  check(count_in(deep.steps[1].stage, st) == 1 && deep.steps[1].stage.size() == 1 && deep.steps[0].stage.empty(),
+        "stage INT_MAX, pull 2: the state's re-pull stages at step 1, the step after its write-back, not before");
+  check(same_walk(deep, walk_at(2, n)), "stage INT_MAX emits the walk of stage n (a depth past every use)");
+
+  // pull_ahead at or past the step count: every pull before the pass, the state's runs merged into one.
+  const auto at_n = walk_at(n, 0);
+  check(at_n.valid && at_n.steps[1].pull_for_next.empty() && count_in(at_n.pull_before_first, w1) == 1 &&
+            count_in(at_n.pull_before_first, st) == 1 && count_in(at_n.steps[3].write_back, st) == 1 &&
+            count_in(at_n.steps[0].write_back, st) == 0 && at_n.stage_ring_bytes > 0,
+        "pull n: every pull and stage before the pass, the state held from step 0 to its write-back after step 3");
+  check(same_walk(walk_at(imax, 0), at_n), "pull INT_MAX (stage = pull) emits and sizes the walk of pull n");
+  check(same_walk(walk_at(imax, imax), at_n), "pull and stage INT_MAX emit and size the walk of pull n");
+  check(same_walk(walk_at(n + 1, 0), at_n), "pull n + 1 emits and sizes the walk of pull n");
 }
 
 }  // namespace
@@ -688,6 +892,7 @@ int main() {
   invalid_manifests_are_refused();
   arena_failures_refuse_the_walk();
   reload_pull_never_crosses_previous_run();
+  deep_depths_stay_defined();
   {
     ResourceManifest m = three_layers();
     plan::WalkOptions o;
