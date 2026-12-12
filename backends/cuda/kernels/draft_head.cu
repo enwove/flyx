@@ -836,6 +836,34 @@ __global__ void __launch_bounds__(kPickThreads) k_draft_sort_topk(float* __restr
   }
   if (margin_out && tid == 0) margin_out[r] = count > 1 && isfinite(sv[1]) ? sv[0] - sv[1] : 0.f;
 }
+
+// k_sign_rough_lut on R rows: T tiles of vocabulary rows a block, TILE_G2 pairs of scales a table.
+template <int R, int T, int TILE_G2, bool ACCUM_BIAS>
+void launch_sign_rough(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y, int ldy,
+                       cudaStream_t st) {
+  const int grid = ceil_div(N, T * kSign1Rows);
+  k_sign_rough_lut<R, T, TILE_G2, ACCUM_BIAS><<<grid, kSign1Rows, 0, st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
+                                                                          ldy);
+}
+
+// Rough scores of rows four at a time, a launch of k_sign_rough_lut each: one row's with TILE_1 pairs of scales a
+// table (the launch a sequence's step has alone), 2..4 rows' with TILE_R, tables that fit R rows' in a block's shared
+// memory.  A row's sums do not depend on how K is cut into tables (a pair of scales at a time, in order) or on the
+// rows beside it: a row alone's bits.  ACCUM_BIAS: added to y with the bias.
+template <bool ACCUM_BIAS, int TILE_1, int TILE_R>
+void sign_rough_rows(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y, int ldy,
+                     int rows, cudaStream_t st) {
+  for (int r0 = 0; r0 < rows;) {  // 4 rows a launch
+    const int chunk = std::min(rows - r0, 4);
+    const float* xr = x + size_t(r0) * ldx;
+    float* yr = y + size_t(r0) * ldy;
+    if (chunk == 1) launch_sign_rough<1, kSignTiles1, TILE_1, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    else if (chunk == 2) launch_sign_rough<2, kSignTilesR, TILE_R, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    else if (chunk == 3) launch_sign_rough<3, kSignTilesR, TILE_R, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    else launch_sign_rough<4, kSignTilesR, TILE_R, ACCUM_BIAS>(xr, ldx, h, bias, N, K, yr, ldy, st);
+    r0 += chunk;
+  }
+}
 }  // namespace
 
 size_t sign_head_bytes(int N, int K) {
@@ -854,30 +882,8 @@ void make_sign_head_rows(const float* W, int n0, int n, int K, SignHead* h, cuda
 void gemm_sign_rough(const float* x, int ldx, const SignHead& h, int N, int K, float* y, int ldy, int rows,
                      const Launch& L, bool exact_1row) {
   const bool fits_1row = K % 128 == 0;
-  if (rows == 1 && fits_1row) {
-    const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
-    k_sign_rough_lut<1, kSignTiles1, 10><<<grid, kSign1Rows, 0, L.st>>>(x, ldx, h.bits, h.scales, nullptr, N, K, y,
-                                                                        ldy);
-    return;
-  }
-  if (exact_1row && rows >= 2 && fits_1row) {
-    const int grid = ceil_div(N, kSignTilesR * kSign1Rows);
-    for (int r0 = 0; r0 < rows;) {
-      const int chunk = std::min(rows - r0, 4);
-      const float* xr = x + size_t(r0) * ldx;
-      float* yr = y + size_t(r0) * ldy;
-      if (chunk == 1) gemm_sign_rough(xr, ldx, h, N, K, yr, ldy, 1, L, true);
-      else if (chunk == 2)
-        k_sign_rough_lut<2, kSignTilesR, 4><<<grid, kSign1Rows, 0, L.st>>>(xr, ldx, h.bits, h.scales, nullptr, N, K, yr,
-                                                                           ldy);
-      else if (chunk == 3)
-        k_sign_rough_lut<3, kSignTilesR, 4><<<grid, kSign1Rows, 0, L.st>>>(xr, ldx, h.bits, h.scales, nullptr, N, K, yr,
-                                                                           ldy);
-      else
-        k_sign_rough_lut<4, kSignTilesR, 4><<<grid, kSign1Rows, 0, L.st>>>(xr, ldx, h.bits, h.scales, nullptr, N, K, yr,
-                                                                           ldy);
-      r0 += chunk;
-    }
+  if (fits_1row && rows >= 1 && (rows == 1 || exact_1row)) {
+    sign_rough_rows<false, 10, 4>(x, ldx, h, nullptr, N, K, y, ldy, rows, L.st);
     return;
   }
   gemm_sign_rough_rows(x, ldx, h, N, K, y, ldy, rows, L);
@@ -896,50 +902,12 @@ void gemm_sign_rough_rows(const float* x, int ldx, const SignHead& h, int N, int
     k_gemm_sign<8, 4><<<grid, 128, 0, L.st>>>(xh, K, h.bits, h.scales, N, K, y, ldy, rows);
 }
 
-namespace {
-
-// k_sign_rough_lut accumulating into R rows' rough scores (R 2..4), TILE_G2 pairs of scales a table: a row's sums do
-// not depend on how K is cut into tables (a pair of scales at a time, in order), so these take tables that fit
-// R rows' in a block's shared memory.
-template <int R, int TILE_G2>
-void launch_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
-                           int ldy, cudaStream_t st) {
-  const int grid = ceil_div(N, kSignTilesR * kSign1Rows);
-  k_sign_rough_lut<R, kSignTilesR, TILE_G2, true><<<grid, kSign1Rows, 0, st>>>(x, ldx, h.bits, h.scales, bias, N, K, y,
-                                                                               ldy);
-}
-
-// TILE_1: the tables of a launch of one row (the launch a sequence's step has alone); TILE_R: of 2..4 rows.
-template <int TILE_1, int TILE_R>
-void sign_rough_add_rows(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y, int ldy,
-                         int rows, cudaStream_t st) {
-  for (int r0 = 0; r0 < rows;) {  // 4 rows a launch
-    const int chunk = std::min(rows - r0, 4);
-    const float* xr = x + size_t(r0) * ldx;
-    float* yr = y + size_t(r0) * ldy;
-    if (chunk == 1) {
-      const int grid = ceil_div(N, kSignTiles1 * kSign1Rows);
-      k_sign_rough_lut<1, kSignTiles1, TILE_1, true><<<grid, kSign1Rows, 0, st>>>(xr, ldx, h.bits, h.scales, bias, N, K,
-                                                                                  yr, ldy);
-    } else if (chunk == 2) {
-      launch_sign_rough_add<2, TILE_R>(xr, ldx, h, bias, N, K, yr, ldy, st);
-    } else if (chunk == 3) {
-      launch_sign_rough_add<3, TILE_R>(xr, ldx, h, bias, N, K, yr, ldy, st);
-    } else {
-      launch_sign_rough_add<4, TILE_R>(xr, ldx, h, bias, N, K, yr, ldy, st);
-    }
-    r0 += chunk;
-  }
-}
-
-}  // namespace
-
 void gemm_sign_rough_add(const float* x, int ldx, const SignHead& h, const float* bias, int N, int K, float* y,
                          int ldy, const Launch& L, int rows) {
   if (N <= 0 || K <= 0 || rows <= 0) return;
   if (K % 128 != 0) throw std::invalid_argument("gemm_sign_rough_add: K must be a multiple of 128");
-  if (K <= 256) sign_rough_add_rows<2, 2>(x, ldx, h, bias, N, K, y, ldy, rows, L.st);
-  else sign_rough_add_rows<10, 4>(x, ldx, h, bias, N, K, y, ldy, rows, L.st);
+  if (K <= 256) sign_rough_rows<true, 2, 2>(x, ldx, h, bias, N, K, y, ldy, rows, L.st);
+  else sign_rough_rows<true, 10, 4>(x, ldx, h, bias, N, K, y, ldy, rows, L.st);
 }
 
 int draft_select_rows(const Launch& L, int V, int rows) {
