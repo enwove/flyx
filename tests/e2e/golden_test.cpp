@@ -4142,6 +4142,7 @@ void batch_logits(Engine* e, const std::vector<std::vector<int32_t>>& prompts, s
   std::vector<std::unique_ptr<Session>> alone, together;
   const std::vector<flyx_plan*> plans(n, e->round_plan(plan));
   std::vector<flyx_seq*> seqs;
+  std::vector<Session*> members;
   for (size_t i = 0; i < n; ++i) {
     alone.push_back(std::make_unique<Session>(e));
     together.push_back(std::make_unique<Session>(e));
@@ -4149,22 +4150,25 @@ void batch_logits(Engine* e, const std::vector<std::vector<int32_t>>& prompts, s
     gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
     gen(*together.back(), prompts[i], 1);
     seqs.push_back(together.back()->seq());
+    members.push_back(together.back().get());
   }
   flyx_gen_params g{};
   g.top_p = 1.f;
   const std::vector<const flyx_gen_params*> gens(n, &g);
   int same = 0, total = 0;
   bool ok = true;
+  std::string why;
   for (int r = 0; r < 3 && ok; ++r) {
     std::vector<std::vector<float>> la(n, std::vector<float>(vocab)), lb(n, std::vector<float>(vocab));
     flyx_round_result entry{};
+    // As batch_rounds: each round alone under its own session's decode home, the batch under the Scheduler's.
     for (size_t i = 0; i < n; ++i)
-      ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &entry) == 0 &&
+      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &entry) == 0 &&
            api->logits(alone[i]->seq(), 0, la[i].data()) == 0;
-    ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
+    ok = ok && launch_together(e, plans, members, gens, &why);
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &entry) == 0;
     if (!ok) {
-      std::printf("  %s: %s\n", what.c_str(), api->last_error());
+      std::printf("  %s: %s\n", what.c_str(), why.empty() ? api->last_error() : why.c_str());
       break;
     }
     for (size_t i = 0; i < n; ++i, ++total)
