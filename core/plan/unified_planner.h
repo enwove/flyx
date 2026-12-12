@@ -331,6 +331,9 @@ class UnifiedPlanner {
     uint64_t session_id = 0;
     // The bound session's K/V geometry (canonical, held): R_home's manifests are sized on it, its layout_hash is not.
     KvGeometryKey kv_geometry;
+    // The request geometry's own price (not the canonical geometry's, which may hold an older quote): R_home's step
+    // time bills the hosted caches' fetches by it.
+    KvGeometryPrice kv_price;
     bool kv_fp8 = true;
     bool kv_draft = false;
     uint8_t force_kv_indexed_mode = 0;  // 0 = auto, 1 = exact, 2 = indexed
@@ -377,6 +380,7 @@ class UnifiedPlanner {
     int64_t pos_begin = 0;
     uint64_t session_id = 0;
     KvGeometryKey kv_geometry;  // the bound session's K/V geometry (canonical, held), as HomeCacheKey's
+    KvGeometryPrice kv_price;   // its price (the request's own), as HomeCacheKey's: the passes bill hosted fetches
     int64_t max_ctx = 0;
     uint64_t home_hash = 0;
     uint64_t speeds_version = 0;   // HardwareSpeeds::version: the replanning signal (>= 15% drift)

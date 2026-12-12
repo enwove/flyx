@@ -21,7 +21,10 @@
 
 namespace flyx::plan {
 
-// The same geometry: one object, or equal fields (null equals only null).
+// The same geometry: one object, or equal fields (null equals only null).  The physical layout only: the price the
+// geometry carries (hosted_round_row_bytes, hosted_prompt_row_bytes) is left out, so a fresher quote of the same layout
+// shares its canonical geometry and PlanAllocator's walks and bound state (no rebinding per quote).  A cache whose
+// entries were priced under the quote keys it apart, KvGeometryPrice.
 inline bool same_kv_geometry_content(const interfaces::SessionKvGeometry* a, const interfaces::SessionKvGeometry* b) {
   if (a == b) return true;
   if (!a || !b) return false;
@@ -45,6 +48,21 @@ inline uint64_t kv_geometry_content_hash(const interfaces::SessionKvGeometry* g)
   for (interfaces::KvHome home : g->cache_home) h = mix(h, uint64_t(home));
   h = mix(h, uint64_t(g->paged_kv_mode));
   return h | 1;
+}
+
+// The price a geometry carries for the planner: the hosted caches' fetch quote per row past the native dense prefix
+// (SessionKvGeometry::hosted_*_row_bytes), zero where no cache is hosted_qsa (nothing then reads it).  Compared by
+// value, never through the interner: the canonical geometry of a key may hold an older quote of the same layout, so a
+// price is always read from the request's own geometry and keyed with this.
+struct KvGeometryPrice {
+  uint64_t hosted_round_row_bytes = 0;
+  uint64_t hosted_prompt_row_bytes = 0;
+  bool operator==(const KvGeometryPrice&) const = default;
+};
+
+inline KvGeometryPrice kv_geometry_price_of(const interfaces::SessionKvGeometry* g) {
+  if (!g || !g->has_hosted_cache()) return {};
+  return KvGeometryPrice{g->hosted_round_row_bytes, g->hosted_prompt_row_bytes};
 }
 
 // A cache key's geometry part: the canonical geometry of its content (null: the request carried none, the static

@@ -551,6 +551,8 @@ class PrefillPricer {
     in.move_in_source = [this](const ResourceManifest& m) { return move_src_.codes(m); };
     in.must_be_resident = [this](const ResourceManifest& m) { return move_src_.must_be_resident(m); };
     in.move_in_outside = [this](const ResourceManifest& m) { return move_src_.outside(m); };
+    // The request's own geometry, for its hosted fetch quote (the wide cache keys that price apart, kv_price).
+    in.kv_geometry = request_kv_geometry(req_);
     return std::make_shared<const PrefillPricing>(in);
   }
 
@@ -687,6 +689,8 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, uint64_t(k.active_classes_mask));
   h = fnv1a_mix(h, k.session_id);
   h = fnv1a_mix(h, k.kv_geometry.hash);
+  h = fnv1a_mix(h, k.kv_price.hosted_round_row_bytes);
+  h = fnv1a_mix(h, k.kv_price.hosted_prompt_row_bytes);
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
                        (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
                        (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
@@ -704,6 +708,8 @@ size_t UnifiedPlanner::WideCacheKeyHash::operator()(const WideCacheKey& k) const
   h = fnv1a_mix(h, uint64_t(k.pos_begin));
   h = fnv1a_mix(h, k.session_id);
   h = fnv1a_mix(h, k.kv_geometry.hash);
+  h = fnv1a_mix(h, k.kv_price.hosted_round_row_bytes);
+  h = fnv1a_mix(h, k.kv_price.hosted_prompt_row_bytes);
   h = fnv1a_mix(h, k.constraints_hash);
   h = fnv1a_mix(h, uint64_t(k.max_ctx));
   h = fnv1a_mix(h, k.home_hash);
@@ -803,6 +809,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.active_classes_mask = req.state.active_classes_mask;
   ckey.session_id = req.work.session_id;
   ckey.kv_geometry = kv_geometries_.key_of(request_kv_geometry(req));
+  ckey.kv_price = kv_geometry_price_of(request_kv_geometry(req).get());
   ckey.kv_fp8 = req.work.kv_fp8;
   ckey.kv_draft = req.work.kv_draft;
   ckey.force_kv_indexed_mode = force_mode;
@@ -1760,6 +1767,15 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
           step_sum += kKvHostGatherCallbackMs;
         }
       }
+      // The hosted caches' fetch for the round's rows at or past the native dense prefix, by the request geometry's
+      // own quote (once for the whole model; the rows [ctx - R, ctx), the old chooser's clamp(length - sink, 0, R)).
+      // No manifest object carries it, so it is the same for every residency candidate of this geometry.
+      if (const interfaces::SessionKvGeometry* g = request_kv_geometry(req).get()) {
+        const int64_t first_row = std::max<int64_t>(0, active_ctx - dec_rows);
+        step_sum += hosted_fetch_ms(g->hosted_fetch_bytes(m.native_sparse_from_tokens(), first_row,
+                                                          active_ctx - first_row, /*decode=*/true),
+                                    *req.speeds);
+      }
       if (use_indexed && cand.global_indexed_visits > 0) {
         // Two-stage KV index scan + block selection + refine launch/sync overhead per global attention visit (P10).
         const double per_visit_ms =
@@ -2030,6 +2046,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   wkey.pos_begin = std::max<int64_t>(req.work.pos_begin, 0);
   wkey.session_id = req.work.session_id;
   wkey.kv_geometry = kv_geometries_.key_of(request_kv_geometry(req));
+  wkey.kv_price = kv_geometry_price_of(request_kv_geometry(req).get());
   wkey.max_ctx = std::max<int64_t>(req.work.max_ctx, post_ctx);
   wkey.home_hash = r_home.layout_hash;
   wkey.speeds_version = speeds_ver;

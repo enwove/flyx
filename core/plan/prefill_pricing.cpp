@@ -73,6 +73,8 @@ struct Sums {
   uint64_t h2d = 0, d2h = 0, stage = 0, host_read = 0;
   double pass_ms = 0.0, compute_ms = 0.0, exposed_ms = 0.0, vmm_ms = 0.0;
   double before_last_ms = 0.0;  // the pass_ms of every pass but the last
+  double hosted_ms = 0.0;       // every pass's hosted_kv_ms (inside pass_ms)
+  double last_hosted_ms = 0.0;  // the last pass's (not in before_last_ms; added to the total after its ttft)
 };
 
 }  // namespace
@@ -165,6 +167,11 @@ void PrefillPricing::build(const PrefillPricingInputs& in) {
     std::string why;
     if (!build_step_speeds_from_hardware(m, *in.speeds, work, &pf.speeds, &why)) {
       return (void)refuse(pass_name(p) + ": " + why);
+    }
+    if (in.kv_geometry) {
+      pf.hosted_kv_ms = hosted_fetch_ms(
+          in.kv_geometry->hosted_fetch_bytes(m.native_sparse_from_tokens(), p.pos, p.rows, /*decode=*/false),
+          *in.speeds);
     }
     const HandPlanShape shape = prefill_pass_shape(p);
     const auto known = std::find_if(shape_budgets.begin(), shape_budgets.end(),
@@ -347,17 +354,22 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
         }
       } else {
         pp.priced = true;
-        pp.pass_ms = t.pass_ms;
+        // The hosted fetch follows the pass's walk price (0 without one: every sum below is then bit for bit the
+        // walk's own).
+        pp.hosted_kv_ms = pf.hosted_kv_ms;
+        pp.pass_ms = t.pass_ms + pf.hosted_kv_ms;
         pp.traffic_bytes = wr.h2d_total + wr.d2h_total + t.stage_bytes_total;
         sum.h2d += wr.h2d_total;
         sum.d2h += wr.d2h_total;
         sum.stage += t.stage_bytes_total;
         sum.host_read += wr.host_read_total;
-        sum.pass_ms += t.pass_ms;
+        sum.pass_ms += pp.pass_ms;
+        sum.hosted_ms += pf.hosted_kv_ms;
         sum.compute_ms += t.compute_total_ms;
         sum.exposed_ms += t.exposed_transfer_total_ms;
         sum.vmm_ms += t.vmm_pass_total_ms;
-        if (!last) sum.before_last_ms += t.pass_ms;
+        if (!last) sum.before_last_ms += pp.pass_ms;
+        if (last) sum.last_hosted_ms = pf.hosted_kv_ms;
         if (k == 0 && price_move_in_) {
           q.move_in = count_move_in(m, proj.wp, move_in_source_, must_be_resident_, move_in_outside_,
                                     move_in_granule_bytes_, wopt_.pack_resident_weights_in_pool);
@@ -387,6 +399,7 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   q.stage_bytes = sum.stage;
   q.host_read_bytes = sum.host_read;
   q.pass_ms = sum.pass_ms;
+  q.hosted_kv_ms = sum.hosted_ms;
   q.compute_ms = sum.compute_ms;
   q.exposed_transfer_ms = sum.exposed_ms;
   q.vmm_pass_ms = sum.vmm_ms;
@@ -394,8 +407,8 @@ PrefillQuote PrefillPricing::quote(const WalkSource& src, const WalkResult* walk
   q.kv_reload_ms = last_timing.kv_reload_ms;
   q.transition_vmm_ms = last_timing.transition_vmm_ms;
   // In the order a one-pass candidate is totalled (price_walk_pass's total, then its move-in), so one pass is the
-  // same number to the bit.
-  q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms;
+  // same number to the bit (the last pass's hosted fetch, 0 without a hosted cache, adds nothing then).
+  q.keys.total_ms = sum.before_last_ms + last_timing.total_ms + q.move_in.ms + sum.last_hosted_ms;
   q.keys.traffic_bytes =
       sum.h2d + sum.d2h + sum.stage + q.move_in.h2d_pinned_bytes + q.move_in.h2d_pageable_bytes + q.move_in.d2h_bytes;
   q.keys.private_ram_bytes = q.private_ram_bytes;

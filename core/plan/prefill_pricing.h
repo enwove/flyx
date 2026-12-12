@@ -68,7 +68,19 @@ struct PrefillPricingInputs {
   OtherPhaseMaskFn move_in_source;
   OtherPhaseMaskFn must_be_resident;
   std::function<MoveInCost(const interfaces::ResourceManifest&)> move_in_outside;
+  // The request's own session geometry, read here only for its price: its hosted caches' prompt-row fetch quote
+  // (SessionKvGeometry::hosted_prompt_row_bytes, all of them once) billed per pass for the rows past each pass
+  // manifest's native dense prefix (hosted_fetch_ms).  null, no hosted cache or a zero quote: nothing billed.
+  std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
 };
+
+// The time the hosted caches take to fetch `bytes` from host memory: copies on the H2D link, as the old chooser's
+// qsa bytes / rates.link.  Added after a pass's walk price, not inside it: the fetch is no manifest object, so the walk
+// neither overlaps it with the pass's pulls nor lets a residency choice move it (it is the same for every candidate
+// of one geometry and work; a wider round or a longer prompt fetches more).  0 when the speeds are not valid.
+inline double hosted_fetch_ms(double bytes, const HardwareSpeeds& speeds) {
+  return bytes > 0.0 && speeds.valid() ? bytes / speeds.pcie_h2d_bytes_per_ms : 0.0;
+}
 
 // A shared budget over real walk() calls, charged at the call site.  max_walks = 0 means unlimited (the default
 // everywhere: no walk is ever refused).  take() charges one walk before it is made: a walk that is then refused by
@@ -112,7 +124,8 @@ struct PrefillPassPrice {
   PrefillPass pass;
   bool fits = false;               // inside its own shape's budgets (check_hand_plan_fit)
   bool priced = false;             // price_walk_pass priced it (only while every pass before it fit and priced)
-  double pass_ms = 0.0;            // its makespan alone (no move-in, no return home)
+  double pass_ms = 0.0;            // its makespan alone (no move-in, no return home), hosted_kv_ms included
+  double hosted_kv_ms = 0.0;       // its hosted caches' fetch (PrefillPricingInputs::kv_geometry)
   uint64_t device_need_bytes = 0;  // what check_hand_plan_fit compares with the device budget
   uint64_t held_vram_bytes = 0;    // the key's held VRAM
   uint64_t pinned_peak_bytes = 0;
@@ -164,6 +177,7 @@ struct PrefillQuote {
   uint64_t stage_bytes = 0;
   uint64_t host_read_bytes = 0;
   double pass_ms = 0.0;              // the passes one after another (each its makespan, in-pass VMM inside)
+  double hosted_kv_ms = 0.0;         // part of pass_ms (and of keys.total_ms): the hosted caches' fetches, summed
   double compute_ms = 0.0;           // parts of pass_ms, summed for telemetry
   double exposed_transfer_ms = 0.0;
   double vmm_pass_ms = 0.0;
@@ -174,7 +188,9 @@ struct PrefillQuote {
   double transition_vmm_ms = 0.0;
   double home_ms() const { return decode_copy_back_ms + kv_reload_ms + transition_vmm_ms; }
 
-  PrefillQuoteKeys keys;  // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms
+  // keys.total_ms = every pass but the last's pass_ms + the last's ttft + move_in.ms + the last's hosted_kv_ms (0
+  // without a hosted cache: then the sum is a one-pass candidate's keys_of to the bit).
+  PrefillQuoteKeys keys;
   std::vector<PrefillPassPrice> passes;
   PrefillFirstPass first;  // set once the first pass is walked
   // The deepest pull_ahead legal for every segment this quote priced: the source segment's bound when the source
@@ -232,6 +248,7 @@ class PrefillPricing {
     std::shared_ptr<const interfaces::ResourceManifest> manifest;
     PrefillStepSpeeds speeds;
     PrefillBudgets budgets;
+    double hosted_kv_ms = 0.0;  // the same for every candidate (no object moves it)
   };
   void build(const PrefillPricingInputs& in);
   bool refuse(std::string why);

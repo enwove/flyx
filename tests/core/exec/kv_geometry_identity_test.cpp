@@ -8,8 +8,11 @@
 // (a rebind) keeps every cache warm with one resolution and no publish; steady rounds resolve, build, query and
 // publish nothing; a model's refusal of a manifest is a refused bind, never "nothing to bind"; and a frozen OFF
 // geometry is never tried for the paged kv_draft candidate, whatever the force/auto switch asks (counted at the
-// builder callback).
+// builder callback).  The hosted caches' fetch quote the geometry carries is a price, not identity: one canonical
+// geometry and one bound state for every quote of a layout, while the planner's plans are keyed by the quote they were
+// priced under.
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <memory>
 #include <optional>
@@ -18,6 +21,7 @@
 
 #include "core/exec/execution_loop.h"
 #include "core/exec/plan_allocator.h"
+#include "core/exec/seq_geometry.h"
 #include "core/exec/unified_session_capacity.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
@@ -1182,6 +1186,137 @@ void test_treeless_load_seeds_owner_caches() {
   CHECK(h.model.log.refused == 0);
 }
 
+// The hosted caches' fetch quote (flyx_seq_size::qsa_round_bytes / qsa_prompt_bytes) rides in the geometry as a price:
+// session_kv_geometry_from carries the backend's own answer (0 included, never raw K/V bytes); the physical identity
+// (content, hash, the interner's canonical geometry, the allocator's walks and bound state) leaves it out, so a fresher
+// quote of one layout rebinds and publishes nothing; the planner keys R_home and wide plans by the request geometry's
+// own quote, so a plan priced under one quote is never served for another, and an equal quote is served again.  The
+// rows past the dense prefix are billed once for the whole model (this model names no native indexer: every row),
+// never per visit; a geometry without a hosted cache has no price whatever its quote.
+void test_hosted_quote_is_price_not_identity() {
+  flyx_seq_size size{};
+  size.kv_cap = kOwnerCap;
+  size.rows_cap = 4096;
+  size.wide_rows = FLYX_MAX_ROWS;
+  size.n_kv_home = kVisits;
+  size.qsa_round_bytes = 24000000;
+  size.qsa_prompt_bytes = 12000000;
+  const int32_t homes[kVisits] = {FLYX_KV_HOME_HOSTED_QSA, FLYX_KV_HOME_PAGED};
+  SessionKvGeometry conv, zero;
+  std::string err;
+  CHECK(session_kv_geometry_from(size, homes, kVisits, &conv, &err));
+  CHECK(conv.has_hosted_cache() && conv.hosted_round_row_bytes == 24000000 && conv.hosted_prompt_row_bytes == 12000000);
+  size.qsa_round_bytes = size.qsa_prompt_bytes = 0;
+  CHECK(session_kv_geometry_from(size, homes, kVisits, &zero, &err));
+  CHECK(zero.hosted_round_row_bytes == 0 && zero.hosted_prompt_row_bytes == 0);  // an answer: nothing fetched
+  CHECK(same_kv_geometry_content(&conv, &zero) && kv_geometry_content_hash(&conv) == kv_geometry_content_hash(&zero));
+  CHECK(!(kv_geometry_price_of(&conv) == kv_geometry_price_of(&zero)));
+  CHECK(kv_geometry_price_of(&zero) == KvGeometryPrice{} && kv_geometry_price_of(nullptr) == KvGeometryPrice{});
+  // Rows [pos, pos + rows) at or past the dense prefix, counted once: none before it, the rest after, every row
+  // without one; a zero quote fetches nothing.
+  CHECK(conv.hosted_fetch_bytes(12, 0, 10, /*decode=*/false) == 0.0);
+  CHECK(conv.hosted_fetch_bytes(12, 8, 10, false) == 6.0 * 12000000.0);
+  CHECK(conv.hosted_fetch_bytes(12, 20, 1, /*decode=*/true) == 24000000.0);
+  CHECK(conv.hosted_fetch_bytes(12, 11, 1, true) == 0.0);
+  CHECK(conv.hosted_fetch_bytes(0, 0, 5, false) == 5.0 * 12000000.0);
+  CHECK(conv.hosted_fetch_bytes(12, 0, 0, false) == 0.0 && zero.hosted_fetch_bytes(0, 0, 5, false) == 0.0);
+  // No hosted cache: no price, nothing fetched, whatever the quote says.
+  SessionKvGeometry paged = conv;
+  paged.cache_home.assign(kVisits, KvHome::paged);
+  CHECK(kv_geometry_price_of(&paged) == KvGeometryPrice{} && paged.hosted_fetch_bytes(0, 0, 5, false) == 0.0);
+
+  auto hosted = [](uint64_t round_row, uint64_t prompt_row, KvHome home = KvHome::hosted_qsa) {
+    auto g = std::make_shared<SessionKvGeometry>(*make_geometry(kOwnerCap, home));
+    g->hosted_round_row_bytes = round_row;
+    g->hosted_prompt_row_bytes = prompt_row;
+    return Geometry(g);
+  };
+  const double h2d = test_speeds().pcie_h2d_bytes_per_ms;
+  const Geometry q1 = hosted(24000000, 2400000);  // a round row 1 ms on the link, a prompt row 0.1 ms
+  const Geometry q2 = hosted(48000000, 4800000);  // the same layout, twice the quote
+  const Geometry q1_again = hosted(24000000, 2400000);
+  CHECK(same_kv_geometry_content(q1.get(), q2.get()) && !(kv_geometry_price_of(q1.get()) == kv_geometry_price_of(q2.get())));
+
+  // The planner: R_home at one context, and the prompt's wide plan.
+  {
+    Harness h;
+    auto request = [&](const BoundModelTree& bound, const WorkBatch& work) {
+      const LoopContext c = h.ctx();
+      PlanRequest preq;
+      preq.bound_model = &bound;
+      preq.work = work;
+      preq.state = snapshot_runtime_state(c, preq.work);
+      preq.speeds = &h.speeds;
+      preq.budget_for_shape = c.budget_for_shape;
+      preq.build_manifest = [&h](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
+      return preq;
+    };
+    auto steady = [&](const Geometry& g) {
+      const BoundModelTree bound = h.model.bind_session(binding(g));
+      return h.planner.solve_steady_layout(request(bound, round_at(kPrompt)), kPrompt + 1);
+    };
+    const uint64_t miss0 = h.planner.home_cache_misses(), hit0 = h.planner.home_cache_hits();
+    const UnifiedPlan p1 = steady(q1);
+    CHECK(p1.ok && h.planner.home_cache_misses() == miss0 + 1);
+    const UnifiedPlan p1_hit = steady(q1);
+    CHECK(p1_hit.ok && h.planner.home_cache_hits() == hit0 + 1 && p1_hit.exec_ms == p1.exec_ms);
+    const UnifiedPlan p2 = steady(q2);
+    CHECK(p2.ok && h.planner.home_cache_misses() == miss0 + 2);  // another quote: priced again, never p1's
+    CHECK(p2.layout_hash == p1.layout_hash);                     // the same layout: nothing to bind again
+    // One row past the (absent) dense prefix, once for both hosted visits.
+    CHECK(std::abs((p2.exec_ms - p1.exec_ms) - (48000000.0 - 24000000.0) / h2d) < 1e-9 * (1.0 + p2.exec_ms));
+    const UnifiedPlan p3 = steady(q1_again);  // an equal quote under a new pointer: the first plan, by value
+    CHECK(p3.ok && h.planner.home_cache_hits() == hit0 + 2 && p3.exec_ms == p1.exec_ms);
+    // The interner gave q2 and q1_again q1's canonical geometry: the price never splits the physical identity.
+    CHECK(h.planner.kv_geometry_resolutions() == 3);
+
+    auto wide = [&](const Geometry& g) {
+      const BoundModelTree bound = h.model.bind_session(binding(g));
+      return h.planner.plan(request(bound, prompt(kPrompt, 0)));
+    };
+    const uint64_t wmiss0 = h.planner.wide_cache_misses();
+    const UnifiedPlan w1 = wide(q1);
+    const UnifiedPlan w2 = wide(q2);
+    if (!w1.ok || !w2.ok) std::fprintf(stderr, "hosted prompt: %s / %s\n", w1.error.c_str(), w2.error.c_str());
+    CHECK(w1.ok && w2.ok && h.planner.wide_cache_misses() == wmiss0 + 2);
+    // Every prompt row (no dense prefix stated) at the prompt quote, once: the passes' total and the time key alike.
+    const double prompt_delta = double(kPrompt) * (4800000.0 - 2400000.0) / h2d;
+    CHECK(std::abs((w2.total_cost_ms - w1.total_cost_ms) - prompt_delta) < 1e-9 * (1.0 + w2.total_cost_ms));
+    CHECK(std::abs((w2.exec_ms - w1.exec_ms) - prompt_delta) < 1e-9 * (1.0 + w2.exec_ms));
+    const UnifiedPlan w1_again = wide(q1_again);
+    CHECK(w1_again.ok && w1_again.cache_hit && w1_again.total_cost_ms == w1.total_cost_ms);
+
+    // No hosted cache: the quote is no price, so neither plan nor cache entry moves with it.
+    const Geometry pa = hosted(24000000, 2400000, KvHome::paged);
+    const Geometry pb = hosted(48000000, 4800000, KvHome::paged);
+    const UnifiedPlan a = steady(pa);
+    const uint64_t hits = h.planner.home_cache_hits();
+    const UnifiedPlan b = steady(pb);
+    CHECK(a.ok && b.ok && h.planner.home_cache_hits() == hits + 1 && b.exec_ms == a.exec_ms);
+  }
+
+  // Through the loop: a session rebound to its layout under a fresher quote binds and publishes nothing (the
+  // allocator's walk and bound state are the layout's), and its rounds are priced by the fresh quote.
+  {
+    Harness h;
+    UnifiedExecutionLoop loop;
+    loop.bind(h.ctx(), binding(q1));
+    CHECK(loop.prepare_step(prompt(kPrompt, 0)).ok && loop.prepare_step(round_at(kPrompt)).ok);
+    const PreparedStep r0 = loop.prepare_step(round_at(kPrompt + 1));  // steady: R_home under q1
+    CHECK(r0.ok && r0.allocated.already_active);
+    const int calls = h.mock.calls;
+    const uint64_t ares = h.alloc.kv_geometry_resolutions(), misses = h.planner.home_cache_misses();
+    loop.bind(h.ctx(), binding(q2));
+    const PreparedStep r = loop.prepare_step(round_at(kPrompt + 2));
+    CHECK(r.ok && r.allocated.already_active && h.mock.calls == calls);  // no rebind, no publish
+    CHECK(h.alloc.kv_geometry_resolutions() == ares + 1);                // the new pointer, to the same layout
+    CHECK(h.planner.home_cache_misses() == misses + 1);                  // R_home priced again under q2
+    CHECK(r.plan.exec_ms > r0.plan.exec_ms + 0.5);                       // + 1 ms a round on the link
+    CHECK(loop.prepare_step(round_at(kPrompt + 3)).allocated.already_active && h.mock.calls == calls);
+    CHECK(h.model.log.refused == 0);
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1202,6 +1337,7 @@ int main() {
   test_short_session_reused_longer_capacity();
   test_short_session_off_label_and_static();
   test_treeless_load_seeds_owner_caches();
+  test_hosted_quote_is_price_not_identity();
   std::printf("kv_geometry_identity_test: %d checks, %d failures\n", g_checks, g_fails);
   return g_fails == 0 ? 0 : 1;
 }

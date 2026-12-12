@@ -12,7 +12,12 @@
 //
 //   kv_home_from_abi, session_kv_geometry_from  the pure conversion of the backend's answer.  It refuses an answer it
 //                                               cannot carry: no capacity, a home that is 0 or no FLYX_KV_HOME_*, or a
-//                                               cache count other than the answer's.
+//                                               cache count other than the answer's.  The answer's hosted-cache fetch
+//                                               quote (qsa_round_bytes, qsa_prompt_bytes) is carried as the geometry's
+//                                               price, outside its identity (kv_geometry_key.h).  Its freshness is the
+//                                               ask's: LoadKvGeometry asks again only on a new model or layout, so a
+//                                               caller that wants the backend's later measurements of the same layout
+//                                               asks query_seq_geometry itself (the connection point).
 //   query_seq_geometry                          the backend call.  The entry's presence is checked (abi_version,
 //                                               struct_size, the pointer); every refusal is an explicit error, and
 //                                               nothing is written on failure.
@@ -91,6 +96,10 @@ inline bool session_kv_geometry_from(const flyx_seq_size& size, const int32_t* h
   }
   g.paged_kv_mode = paged_kv_mode;
   if (std::string why = interfaces::paged_kv_off_refusal(g); !why.empty()) return fail(why);
+  // The hosted caches' fetch quote rides along as a price (0 legal: nothing fetched).  It is no part of the geometry's
+  // identity, so a fresher quote of the same layout rebinds nothing; the planner's caches key it apart.
+  g.hosted_round_row_bytes = size.qsa_round_bytes;
+  g.hosted_prompt_row_bytes = size.qsa_prompt_bytes;
   *out = std::move(g);
   return true;
 }

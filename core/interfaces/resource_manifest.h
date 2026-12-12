@@ -14,11 +14,14 @@
 // the largest of its internal ops (they run in turn and reuse it) beside what lives through the whole layer.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "core/interfaces/kv_indexer.h"
 
 namespace flyx::interfaces {
 
@@ -177,6 +180,10 @@ struct ResourceStep {
   int64_t pos_begin = -1;
   ManifestPhase phase = ManifestPhase::prefill;  // meaningful only where pos_begin is stated
   bool stated_prefill() const { return pos_begin >= 0 && phase == ManifestPhase::prefill; }
+  // The native indexer this visit's attention reads its exact K/V by (an index into ResourceManifest::kv_indexers):
+  // the model's math, whatever the cache's home, and never the optional low-bit copy (kv_draft).  -1: the step reads
+  // every K/V position it sees.
+  int kv_indexer = -1;
 };
 
 struct ResourceManifest {
@@ -194,6 +201,23 @@ struct ResourceManifest {
   // Non-empty: the model refuses this request (its first reason) and states no objects or steps for it.  Empty with no
   // objects: the model declares no manifest.  Nothing is priced, walked or published from a refused manifest.
   std::string refusal;
+  // The native K/V indexers (KvIndexerSpec::native) the visits' attention reads by, each distinct selection once; a
+  // step names its own (ResourceStep::kv_indexer).  Layers of one model may differ (budgets per layer) or have none.
+  std::vector<KvIndexerSpec> kv_indexers;
+  const KvIndexerSpec* kv_indexer_of(const ResourceStep& st) const {
+    return st.kv_indexer >= 0 && size_t(st.kv_indexer) < kv_indexers.size() ? &kv_indexers[size_t(st.kv_indexer)]
+                                                                            : nullptr;
+  }
+  // The smallest visible count at which a native indexer of this manifest reads fewer positions than it sees
+  // (KvIndexerSpec::sparse_from_tokens), the dense prefix a session's hosted cells keep on the device; 0: none.
+  int64_t native_sparse_from_tokens() const {
+    int64_t from = 0;
+    for (const KvIndexerSpec& s : kv_indexers) {
+      const int64_t f = s.native ? s.sparse_from_tokens() : 0;
+      if (f > 0) from = from == 0 ? f : std::min(from, f);
+    }
+    return from;
+  }
 };
 
 // The plan's variables a manifest's sizes depend on.
@@ -231,6 +255,30 @@ struct SessionKvGeometry {
   // behaviour (visit objects published).  Part of the geometry's identity (core/plan/kv_geometry_key.h).
   PagedKvMode paged_kv_mode = PagedKvMode::unknown;
   bool paged_kv_off() const { return paged_kv_mode == PagedKvMode::off; }
+
+  // ---- A price, not layout: never part of the geometry's identity (core/plan/kv_geometry_key.h compares and interns
+  // the fields above only, so a new quote rebinds nothing; planner caches key the price apart, kv_price_hash) ----
+  // What the session's hosted caches (KvHome::hosted_qsa: device cells, every position in host memory, no manifest
+  // object) fetch from host memory, all of them together, for one row past the native indexers' dense prefix
+  // (ResourceManifest::native_sparse_from_tokens): the backend's own quote of the session (ABI 74
+  // flyx_seq_size::qsa_round_bytes for a decode round's row, qsa_prompt_bytes for a prompt row; its packed store and
+  // cell reuse included).  0 is an answer (nothing fetched), never "unknown": the raw K/V is never priced instead.
+  uint64_t hosted_round_row_bytes = 0;
+  uint64_t hosted_prompt_row_bytes = 0;
+  bool has_hosted_cache() const {
+    return std::find(cache_home.begin(), cache_home.end(), KvHome::hosted_qsa) != cache_home.end();
+  }
+  // The bytes the hosted caches fetch for the rows at positions [pos, pos + rows): each row at or past `dense_prefix`
+  // (the rows before it run dense on device cells; 0: every row fetches) at the decode or the prompt quote.  The old
+  // chooser's clamp(length - qsa_sink, 0, R) and after_sink, counted once for the whole model, never per layer.
+  double hosted_fetch_bytes(int64_t dense_prefix, int64_t pos, int64_t rows, bool decode) const {
+    const uint64_t per_row = decode ? hosted_round_row_bytes : hosted_prompt_row_bytes;
+    if (per_row == 0 || rows <= 0 || !has_hosted_cache()) return 0.0;
+    pos = std::max<int64_t>(pos, 0);
+    const int64_t from = std::max(pos, std::max<int64_t>(dense_prefix, 0));
+    const int64_t fetched = from - pos >= rows ? 0 : rows - (from - pos);
+    return double(per_row) * double(fetched);
+  }
 };
 
 // Why a geometry stating FLYX_PAGED_KV_OFF cannot be honoured: "" when it can.  An OFF session's caches live in its

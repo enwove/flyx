@@ -26,6 +26,28 @@ bool is_ffn_block(int32_t k) {
   return k == FLYX_BLOCK_MLP || k == FLYX_BLOCK_MOE;
 }
 
+// What a native indexer changes on one full-context attention visit of `rows` rows whose last row sees
+// `last_visible` positions (row i sees last_visible - rows + 1 + i): nothing (sparse false) while that row reads
+// every position it sees; past the dense prefix, the rows' mean read (their SDPA pairs a row) and the union of their
+// reads (the K/V positions read, an upper bound: KvIndexerSpec::rows_read_tokens).
+struct NativeRead {
+  bool sparse = false;
+  double mean_tokens = 0.0;
+  double union_tokens = 0.0;
+};
+
+NativeRead native_read(const interfaces::KvIndexerSpec* spec, const LayerStepGeometry& g, int64_t last_visible,
+                       int rows) {
+  NativeRead out;
+  if (!spec || !spec->native || !spec->valid() || !g.has_attn || g.sliding_window > 0 || rows <= 0) return out;
+  const int64_t last = std::max<int64_t>(last_visible, 1);
+  if (spec->exact_read_tokens(last) >= last) return out;
+  out.sparse = true;
+  out.mean_tokens = spec->mean_read_tokens(last - rows + 1, rows);
+  out.union_tokens = double(spec->rows_read_tokens(last, rows));
+  return out;
+}
+
 }  // namespace
 
 std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_model_desc& d,
@@ -104,6 +126,9 @@ std::shared_ptr<ExactStepWorkModel> ExactStepWorkModel::from_desc(const flyx_mod
         cur->head_dim = a.head_dim;
         cur->sliding_window = a.window;
         cur->kv_bytes_per_token = 2.0 * kvd * kv_elem_bytes;
+        if (a.has_indexer) {
+          cur->native_indexer = interfaces::KvIndexerSpec::grouped_indexer_of_budget(a.group_size, a.token_budget);
+        }
         break;
       }
       case FLYX_BLOCK_REL_ATTN: {
@@ -336,6 +361,21 @@ StepWorkEstimate ExactStepWorkModel::estimate_step(const interfaces::ResourceMan
     } else {
       kv_read = full_kv;
       kv_exact_read = full_kv;
+      // The visit's native indexer (the model's own selection): the manifest's per-visit stamp where the manifest
+      // states any (ResourceManifest::kv_indexers), else the description's.  Past its dense prefix, SDPA runs over the
+      // rows' mean read and the exact K/V read is their union; no low-bit copy is read.  Before it, the dense price
+      // bit for bit.
+      const interfaces::KvIndexerSpec* native =
+          manifest.kv_indexers.empty() ? &g->native_indexer : manifest.kv_indexer_of(st);
+      const int64_t last_visible =
+          is_decode ? std::max<int64_t>(ctx_pos, 1) : std::max<int64_t>(ctx_pos, 0) + int64_t(r);
+      const NativeRead nr = native_read(native, *g, last_visible, r);
+      if (nr.sparse) {
+        attn_flops =
+            4.0 * double(r) * double(g->n_heads) * double(g->head_dim) * std::min(ctx_eff, nr.mean_tokens);
+        kv_exact_read = std::min(full_kv, g->kv_bytes_per_token * nr.union_tokens);
+        kv_read = kv_exact_read;
+      }
     }
   } else if (kv_exact_in_place > 0) {
     kv_read = double(kv_exact_in_place);
@@ -430,7 +470,11 @@ PrefillPassWork ExactStepWorkModel::prefill_pass_work(int rows, int64_t pos_begi
       if (g.has_attn) {
         const double ctx_eff =
             g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : std::max(1.0, raw_ctx);
-        out.attn_flops += 4.0 * rr * double(g.n_heads) * double(g.head_dim) * ctx_eff;
+        // estimate_step's native read for the slice (its rows see start + 1 ... start + r), the description's indexer.
+        const NativeRead nr =
+            native_read(&g.native_indexer, g, std::max<int64_t>(pos_begin, 0) + int64_t(done) + int64_t(r), r);
+        out.attn_flops +=
+            4.0 * rr * double(g.n_heads) * double(g.head_dim) * (nr.sparse ? std::min(ctx_eff, nr.mean_tokens) : ctx_eff);
       }
     }
     out.gemm_flops += gemm;
@@ -450,12 +494,15 @@ double ExactStepWorkModel::prefill_pass_flops(int rows, int64_t pos_begin) const
 }
 
 double ExactStepWorkModel::decode_kv_read_bytes(int64_t ctx_pos) const {
-  // estimate_step's decode K/V read: every attention visit reads its K/V up to the live context, window-capped.
+  // estimate_step's decode K/V read: every attention visit reads its K/V up to the live context, window-capped; a
+  // native indexer's visit past its dense prefix one row's exact read.
   const double raw_ctx = double(std::max<int64_t>(ctx_pos, 1));
   double bytes = 0.0;
   for (const auto& g : visits_) {
     if (!g.has_attn) continue;
-    bytes += g.kv_bytes_per_token * (g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : raw_ctx);
+    const double full = g.sliding_window > 0 ? std::min(raw_ctx, double(g.sliding_window)) : raw_ctx;
+    const NativeRead nr = native_read(&g.native_indexer, g, ctx_pos, 1);
+    bytes += g.kv_bytes_per_token * (nr.sparse ? std::min(full, nr.union_tokens) : full);
   }
   return bytes;
 }

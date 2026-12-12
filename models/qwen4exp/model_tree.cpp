@@ -282,6 +282,65 @@ void drop_objects(interfaces::GeneratedManifest& gen, const std::vector<uint8_t>
   }
 }
 
+// Each QSA layer's own selection on its visit's steps (ResourceStep::kv_indexer into kv_indexers, each distinct
+// selection once): KvIndexerSpec::grouped_indexer_of_budget of its group and token budget, whatever its cache's home
+// (a hosted or arena cache has no object; its step carries the selection alone, and the hosted fetch is the session's
+// quote, SessionKvGeometry::hosted_*_row_bytes).  On a paged full-context cache, each exact K/V use also states the
+// positions the step's rows read in place (read_in_place_bytes: their union, KvIndexerSpec::rows_read_tokens, at least
+// the bytes the step writes), only where fewer than the use's span: the read a host-memory plane costs on the link,
+// and the HBM credit the step's dedupe takes.  A layer whose budget is not whole groups (the backend refuses it)
+// claims nothing.
+void stamp_native_indexers(const Qwen4Trunk& trunk, const std::vector<Qwen4KvHome>& kv_home, bool kv_fp8,
+                           interfaces::ResourceManifest* m) {
+  std::vector<int> spec_of(trunk.layers.size(), -1);
+  std::vector<const TrunkLayer*> layer_at(trunk.layers.size(), nullptr);
+  for (const TrunkLayer& L : trunk.layers) {
+    if (!L.attention || !L.qsa || L.layer < 0 || size_t(L.layer) >= spec_of.size()) continue;
+    layer_at[size_t(L.layer)] = &L;
+    const interfaces::KvIndexerSpec s =
+        interfaces::KvIndexerSpec::grouped_indexer_of_budget(L.index_group, L.index_budget);
+    if (!s.valid()) continue;
+    int id = -1;
+    for (size_t k = 0; k < m->kv_indexers.size() && id < 0; ++k)
+      if (m->kv_indexers[k].same_selection(s)) id = int(k);
+    if (id < 0) {
+      id = int(m->kv_indexers.size());
+      m->kv_indexers.push_back(s);
+    }
+    spec_of[size_t(L.layer)] = id;
+  }
+  if (m->kv_indexers.empty()) return;
+  for (interfaces::ResourceStep& st : m->steps) {
+    if (st.kind != interfaces::StepKind::layer || st.visit < 0 || size_t(st.visit) >= spec_of.size()) continue;
+    const int id = spec_of[size_t(st.visit)];
+    if (id < 0) continue;
+    st.kv_indexer = id;
+    const TrunkLayer& L = *layer_at[size_t(st.visit)];
+    if (L.window != 0 || size_t(st.visit) >= kv_home.size() || kv_home[size_t(st.visit)] != Qwen4KvHome::paged_object)
+      continue;
+    const interfaces::KvIndexerSpec& s = m->kv_indexers[size_t(id)];
+    // A plane's row as KvCache sizes it (reconcile_qwen4_manifest's kv_row): data, then the FP8 scales.
+    const bool fp8 = kv_fp8;  // a full-context cache: FP8 whenever the request asks
+    const uint64_t prow = u(L.n_kv) * u(L.head_dim) * (fp8 ? 1 : 2);
+    const uint64_t srow = fp8 ? u(L.n_kv) * sizeof(float) : 0;
+    if (prow == 0) continue;
+    for (interfaces::StepUse& use : st.uses) {
+      if (use.object < 0 || size_t(use.object) >= m->objects.size()) continue;
+      const interfaces::ResourceObject& o = m->objects[size_t(use.object)];
+      if (o.kind != ObjectKind::kv_exact || o.owner.kind != interfaces::OwnerKind::visit || o.owner.index != st.visit)
+        continue;
+      if (o.bytes % (prow + srow) != 0) continue;  // not this row's planes (reconcile_qwen4_manifest refuses it)
+      const uint64_t slots = o.bytes / (prow + srow);
+      const uint64_t row = srow > 0 && use.offset >= slots * prow ? srow : prow;
+      const int64_t seen = int64_t(use.bytes / row);
+      const int64_t read = s.rows_read_tokens(seen, std::max(st.rows, 1));
+      if (read >= seen) continue;
+      const uint64_t in_place = std::max<uint64_t>(use.write_bytes, uint64_t(read) * row);
+      if (in_place < use.bytes) use.read_in_place_bytes = in_place;
+    }
+  }
+}
+
 }  // namespace
 
 bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> program, Qwen4Trunk* out,
@@ -813,6 +872,7 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
       drop[i] = 1;
   }
   drop_objects(out.gen, drop);
+  stamp_native_indexers(trunk, out.kv_home, req.kv_fp8, &out.gen.manifest);
   return out;
 }
 

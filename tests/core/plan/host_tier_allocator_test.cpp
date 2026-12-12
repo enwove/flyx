@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -255,6 +256,87 @@ void test_ddr5_conservation_roofline_in_price_walk_pass() {
     CHECK(pt_low.h2d_total_ms > pt_pin_0.h2d_total_ms * 2.0);
     CHECK(pt_low.pass_ms > pt_pin_1.pass_ms);
   }
+}
+
+// The native grouped indexer (KvIndexerSpec::grouped_indexer: a fixed budget of whole groups, no low-bit copy) against
+// the backend's own count for one row (CUDA indexed attention: min(visible / group, keep) * group + visible % group),
+// its boundaries, invalid inputs (no saving claimed), overflow, the union and mean over rows against brute force, and
+// the ratio family (pair_indexer, aggregate initialization) unchanged by the appended fields.
+void test_native_grouped_indexer_spec() {
+  auto cuda_count = [](int64_t visible, int64_t group, int64_t keep) {
+    return std::min(visible / group, keep) * group + visible % group;
+  };
+  const KvIndexerSpec q = KvIndexerSpec::grouped_indexer(4, 2);
+  CHECK(q.native && q.valid() && q.fixed_budget() && !q.has_low_bit_copy() && q.bits_per_elem == 0);
+  CHECK(q.min_quality_ctx == 0 && q.block_tokens == 4 && q.keep_blocks == 2 && q.budget_tokens() == 8);
+  for (int64_t ctx : {int64_t(-5), int64_t(0), int64_t(1), int64_t(7), int64_t(8), int64_t(9), int64_t(1) << 40})
+    CHECK(q.expected_selected_tokens(ctx) == std::min<int64_t>(std::max<int64_t>(ctx, 0), 8));
+  CHECK(q.sparse_from_tokens() == 12);  // (keep + 1) * group: CUDA kv_storage::qsa_sink
+  for (int64_t v = 0; v <= 200; ++v) {
+    CHECK(q.exact_read_tokens(v) == cuda_count(v, 4, 2));
+    CHECK((q.exact_read_tokens(v) < v) == (v >= q.sparse_from_tokens()));
+    CHECK(q.rows_read_tokens(v, 1) == q.exact_read_tokens(v));
+  }
+  CHECK(q.open_block_tokens(9) == 1 && q.open_block_tokens(12) == 0 && q.open_block_tokens(13) == 1 &&
+        q.open_block_tokens(8) == 0);
+  // The union of rows' reads: the last row's, plus at most budget + group - 1 a row before it, never past what it sees.
+  CHECK(q.rows_read_tokens(200, 3) == 8 + 2 * 11);
+  CHECK(q.rows_read_tokens(30, 16) == 30 && q.rows_read_tokens(12, 2) == 12);
+  const int64_t huge = std::numeric_limits<int64_t>::max() / 2;
+  CHECK(q.rows_read_tokens(huge, huge) == huge);  // saturates without overflow
+  // The mean over consecutive rows, against brute force (rows below, across and past the dense prefix).
+  for (int64_t first : {int64_t(0), int64_t(1), int64_t(7), int64_t(11), int64_t(12), int64_t(37), int64_t(100)}) {
+    for (int64_t rows : {int64_t(1), int64_t(2), int64_t(5), int64_t(16), int64_t(37)}) {
+      double sum = 0.0;
+      for (int64_t r = 0; r < rows; ++r) sum += double(cuda_count(first + r, 4, 2));
+      CHECK(std::abs(q.mean_read_tokens(first, rows) - sum / double(rows)) < 1e-9);
+    }
+  }
+  CHECK(q.mean_read_tokens(5, 0) == 0.0);
+
+  // Invalid inputs: no group or no kept group (or negative) make a spec that claims no saving.
+  for (const KvIndexerSpec& bad : {KvIndexerSpec::grouped_indexer(0, 2), KvIndexerSpec::grouped_indexer(4, 0),
+                                   KvIndexerSpec::grouped_indexer(-4, 2), KvIndexerSpec::grouped_indexer(4, -1)}) {
+    CHECK(bad.native && !bad.valid() && bad.budget_tokens() == 0 && bad.sparse_from_tokens() == 0);
+    for (int64_t v : {int64_t(-3), int64_t(0), int64_t(9), int64_t(4096)}) {
+      CHECK(bad.expected_selected_tokens(v) == std::max<int64_t>(v, 0));
+      CHECK(bad.exact_read_tokens(v) == std::max<int64_t>(v, 0) && bad.open_block_tokens(v) == 0);
+      CHECK(bad.rows_read_tokens(v, 8) == std::max<int64_t>(v, 0));
+    }
+    CHECK(std::abs(bad.mean_read_tokens(10, 4) - 11.5) < 1e-12);  // the rows' own mean: every position
+  }
+  // From a description's group and token budget: whole groups only (as the backend binds it).
+  CHECK(KvIndexerSpec::grouped_indexer_of_budget(4, 8).same_selection(q));
+  for (const auto& [g, b] : {std::pair{4, 10}, std::pair{4, 2}, std::pair{0, 8}, std::pair{4, 0}, std::pair{-4, 8}})
+    CHECK(!KvIndexerSpec::grouped_indexer_of_budget(g, b).valid());
+  // Overflow: the largest ints multiply within int64 and every derived count stays in range.
+  const int big = std::numeric_limits<int>::max();
+  const KvIndexerSpec wide = KvIndexerSpec::grouped_indexer(big, big);
+  CHECK(wide.valid() && wide.budget_tokens() == int64_t(big) * int64_t(big));
+  CHECK(wide.expected_selected_tokens(std::numeric_limits<int64_t>::max()) == wide.budget_tokens());
+  CHECK(wide.sparse_from_tokens() == wide.budget_tokens() + big);
+  const int64_t most = std::numeric_limits<int64_t>::max();
+  CHECK(wide.exact_read_tokens(most) == wide.budget_tokens() + most % big);  // kept groups + the open group
+  CHECK(wide.rows_read_tokens(most, most) == most);
+  // Same selection whatever the label; another keep or group is another selection.
+  KvIndexerSpec renamed = q;
+  renamed.name = "another label";
+  CHECK(renamed.same_selection(q) && !KvIndexerSpec::grouped_indexer(4, 3).same_selection(q) &&
+        !KvIndexerSpec::grouped_indexer(8, 1).same_selection(q));
+
+  // The ratio family is untouched: pair_indexer and an aggregate of the fields before the appended ones.
+  const KvIndexerSpec strata = KvIndexerSpec::pair_indexer("strata-2bit");
+  CHECK(!strata.native && strata.keep_blocks == 0 && !strata.fixed_budget() && strata.has_low_bit_copy());
+  CHECK(strata.valid() && strata.block_tokens == 2 && strata.select_denom == 16 && strata.select_least == 64 &&
+        strata.select_most == 512 && strata.recent_tokens == 256 && strata.min_quality_ctx == 4096);
+  CHECK(strata.expected_selected_tokens(4096) == 256);     // 2048 blocks / 16 = 128 -> 256 tokens
+  CHECK(strata.expected_selected_tokens(100) == 100);      // 50 blocks: least 64, capped at the 50 there are
+  CHECK(strata.expected_selected_tokens(1 << 20) == 1024);  // 524288 blocks / 16 = 32768, capped at 512 blocks
+  CHECK(strata.open_block_tokens(4096) == 0 && strata.sparse_from_tokens() == 0);
+  CHECK(strata.exact_read_tokens(4096) == 256 && strata.mean_read_tokens(4000, 97) == 256.0);
+  const KvIndexerSpec agg{"quest", 2, 16, 8192, 16, 16, 64, 256, 0.08};
+  CHECK(!agg.native && agg.keep_blocks == 0 && agg.valid() && agg.expected_selected_tokens(4096) == 256);
+  CHECK(!agg.same_selection(strata) && !KvIndexerSpec{}.native && KvIndexerSpec{}.valid());
 }
 
 void test_m4_4_kv_indexer_spec_and_decode_host_spill_priority() {
@@ -908,6 +990,7 @@ int main() {
   test_prefill_tier_priority_and_ring_selection();
   test_decode_granule_ledger_no_magic_ratios();
   test_ddr5_conservation_roofline_in_price_walk_pass();
+  test_native_grouped_indexer_spec();
   test_m4_4_kv_indexer_spec_and_decode_host_spill_priority();
   test_host_read_shares_the_h2d_link_with_pulls();
   test_host_read_uncontended_keeps_the_additive_price();

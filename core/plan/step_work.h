@@ -29,6 +29,10 @@ struct LayerStepGeometry {
   int head_dim = 0;
   int sliding_window = 0;  // 0 = full context
   double kv_bytes_per_token = 0.0;
+  // The attention's own K/V selection (the description's indexer: KvIndexerSpec::grouped_indexer_of_budget of its
+  // group and token budget), read where a manifest step names none (ResourceStep::kv_indexer).  `native` false: the
+  // visit reads every position it sees.  Priced on a full-context visit only (sliding_window 0).
+  interfaces::KvIndexerSpec native_indexer;
 
   // Sparse MoE geometry (if present on this layer).
   bool has_moe = false;
@@ -83,7 +87,8 @@ class ExactStepWorkModel : public std::enable_shared_from_this<ExactStepWorkMode
   // Exact active weight bytes read across one full decode round of `rows` tokens (using expected_expert_touch_share).
   double active_decode_weight_bytes(int rows) const;
 
-  // K/V bytes one decode round reads at live context `ctx_pos` (exact K/V; a K/V indexer reads less).
+  // K/V bytes one decode round reads at live context `ctx_pos` (exact K/V; a K/V indexer reads less): one row's, a
+  // native indexer's visit its exact_read_tokens (estimate_step's one-row read).
   double decode_kv_read_bytes(int64_t ctx_pos) const;
 
   // Adapter callback matching PlanRequest::estimate_step_work.

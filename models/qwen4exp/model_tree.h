@@ -157,7 +157,10 @@ interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int row
 // to another visit, or a prefill pass wider than a hosted QSA cache's ring (rows_cap).  req.kv_draft only allows a 2-bit
 // draft (none is declared); req.kv_indexed, speculation, layer_by_layer, Mode B, a round of more than one row, or a
 // decode round program not read refuse it.  The tree is never copied: what the session holds itself is left out of the
-// generated manifest.
+// generated manifest.  Each QSA layer's own selection (its group and token budget, a native KvIndexerSpec, layers of
+// different budgets apart) is named on its visit's steps (ResourceManifest::kv_indexers, ResourceStep::kv_indexer),
+// whatever its cache's home, and a paged full-context cache's exact K/V uses state the positions the step's rows read
+// in place (read_in_place_bytes) once they read fewer than they see.  No 2-bit draft is declared for it.
 Qwen4Manifest generate_qwen4_manifest(const interfaces::ModuleNode& tree, const Qwen4Trunk& trunk,
                                       const interfaces::ManifestRequest& request,
                                       const interfaces::ManifestGenOptions& options,

@@ -31,24 +31,36 @@
 //   - Qwen4ManifestSource: its tree, its manifests as generate's, a trunk or a round program that does not read kept
 //     as the refusal;
 //   - open()'s Decoder: a request without a geometry refused with its reason through both overrides; with one, the
-//     paged K/V objects generate_qwen4_manifest names.
+//     paged K/V objects generate_qwen4_manifest names;
+//   - the native QSA selection (check_native_pricing), held to the kernel's count read from the trunk: each distinct
+//     selection once in ResourceManifest::kv_indexers, on its layer's steps only (plain attention beside it none), the
+//     in-place K/V reads past the dense prefix; ExactStepWorkModel's price of a step (flat past the dense prefix, the
+//     stamp what prices, a 2-bit draft still Strata's) and calibration's helpers; cheaper than the same model without
+//     its selection past the dense prefix and equal before it, through UnifiedPlanner's R_home and plan(); a hosted
+//     cache's quote (SessionKvGeometry::hosted_*_row_bytes) billed once for the model past the dense prefix only,
+//     never a layout change.
 //
 //   qwen4exp_tree_test <qwen4exp assets dir> [a real Qwen4 GGUF's first shard: the same checks, opt-in, and the
 //   session of --ctx 8192 --kv 16 --no-spec --ple disk --ple-hot-mb 0 --no-vision]
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <map>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/modelfile.h"
+#include "core/plan/step_work.h"
+#include "core/plan/unified_planner.h"
 #include "models/common/model_tree_builder.h"
 #include "models/qwen4exp/model_tree.h"
 #include "tests/common/check.h"
@@ -1304,6 +1316,421 @@ void check_workspace_backend(const std::string& m, const Qwen4Trunk& t, const Mo
   }
 }
 
+// ---- The native QSA selection, from the manifest to the production pricer ----
+
+constexpr uint64_t kNativeBudget = 64ull << 30;  // every budget the planner checks here: everything fits
+
+// One QSA layer's selection read from the trunk alone, as the CUDA kernel runs it (indexed attention binds group > 0,
+// budget >= group, budget % group == 0; a row that sees v positions reads min(v / group, keep) * group + v % group, so
+// a row that sees fewer than (keep + 1) * group reads every one): never through KvIndexerSpec, so the checks below
+// hold the manifest's spec and the pricer to the kernel's count.
+struct QsaRule {
+  int64_t group = 0;
+  int64_t keep = 0;
+  bool valid() const { return group > 0 && keep > 0; }
+  int64_t read(int64_t v) const { return std::min(v / group, keep) * group + v % group; }
+  int64_t sink() const { return (keep + 1) * group; }
+  // What `rows` consecutive rows (the last one seeing v) read at least once, the bound the manifest states: the last
+  // row's read and at most budget + group - 1 for each row before it, never more than v.
+  int64_t rows_read(int64_t v, int64_t rows) const {
+    const int64_t last = read(v);
+    if (rows <= 1 || last >= v) return last;
+    return std::min(v, last + (rows - 1) * std::min(v, keep * group + group - 1));
+  }
+};
+
+QsaRule qsa_rule(const TrunkLayer& L) {
+  QsaRule r;
+  if (L.attention && L.qsa && L.index_group > 0 && L.index_budget >= L.index_group &&
+      L.index_budget % L.index_group == 0) {
+    r.group = L.index_group;
+    r.keep = L.index_budget / L.index_group;
+  }
+  return r;
+}
+
+bool close_to(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max({1.0, std::abs(a), std::abs(b)}); }
+
+// The manifest's selections: each distinct QSA selection once (native, valid, no low-bit copy, the kernel's group and
+// keep); its dense prefix the smallest sink.
+bool indexers_match(const Qwen4Trunk& t, const ResourceManifest& man) {
+  std::set<std::pair<int64_t, int64_t>> want;
+  int64_t sink = 0;
+  for (const TrunkLayer& L : t.layers) {
+    const QsaRule r = qsa_rule(L);
+    if (!r.valid()) continue;
+    want.insert({r.group, r.keep});
+    sink = sink == 0 ? r.sink() : std::min(sink, r.sink());
+  }
+  bool ok = man.kv_indexers.size() == want.size() && man.native_sparse_from_tokens() == sink;
+  for (const interfaces::KvIndexerSpec& s : man.kv_indexers)
+    ok = ok && s.native && s.valid() && !s.has_low_bit_copy() && s.bits_per_elem == 0 &&
+         want.count({int64_t(s.block_tokens), int64_t(s.keep_blocks)}) == 1;
+  return ok;
+}
+
+// Each step's selection and in-place K/V reads: a QSA layer's step names its selection (whatever its cache's home),
+// every other step none; on a paged full-context cache each exact K/V use reads in place what the step's rows read at
+// least once (never less than the step writes) when that is fewer positions than they see, and states nothing
+// otherwise (the dense prefix, a wide pass, every other layer).  `stamped` counts the uses that state a read.
+bool stamps_match(const Qwen4Trunk& t, const Qwen4Manifest& q, bool kv_fp8, int* stamped) {
+  const ResourceManifest& man = q.gen.manifest;
+  bool ok = !q.refused();
+  for (const auto& st : man.steps) {
+    if (st.kind != StepKind::layer || st.visit < 0 || size_t(st.visit) >= t.layers.size()) {
+      ok = ok && st.kv_indexer < 0;
+      continue;
+    }
+    const TrunkLayer& L = t.layers[size_t(st.visit)];
+    const QsaRule rule = qsa_rule(L);
+    const interfaces::KvIndexerSpec* spec = man.kv_indexer_of(st);
+    ok = ok && (rule.valid() ? spec != nullptr && spec->block_tokens == rule.group && spec->keep_blocks == rule.keep
+                             : st.kv_indexer < 0);
+    const bool priced = rule.valid() && L.window == 0 && q.kv_home[size_t(L.layer)] == Qwen4KvHome::paged_object;
+    const int64_t seen = st.pos_begin + st.rows;
+    for (const auto& use : st.uses) {
+      if (man.objects[size_t(use.object)].kind != ObjectKind::kv_exact) continue;
+      const bool fp8 = kv_fp8 && L.window == 0;
+      const uint64_t prow = uint64_t(L.n_kv) * uint64_t(L.head_dim) * (fp8 ? 1 : 2);
+      const uint64_t srow = fp8 ? uint64_t(L.n_kv) * 4 : 0;
+      const uint64_t row = use.offset != 0 ? srow : prow;
+      uint64_t want = 0;
+      if (priced) {
+        const int64_t read = rule.rows_read(seen, st.rows);
+        const uint64_t in_place = std::max<uint64_t>(use.write_bytes, uint64_t(read) * row);
+        if (read < seen && in_place < use.bytes) want = in_place;
+      }
+      ok = ok && use.read_in_place_bytes == want;
+      *stamped += want > 0;
+    }
+  }
+  return ok;
+}
+
+// The native QSA selection from the manifest to the production pricer, on a bound session of `cap` positions (FP8
+// K/V): the manifest's stamps on rounds before, at and past the dense prefix's end, prompt passes and hosted caches;
+// ExactStepWorkModel's step price against the kernel's count (flat in the context past the dense prefix; the stamp is
+// what prices: twice the kept groups the wider read, no stamp the dense read, a 2-bit draft Strata's price) and against
+// calibration's helpers; the same model without its selection (its attention blocks' indexer off, the manifest
+// stripped) dearer past the dense prefix and equal before it, step by step and through UnifiedPlanner's R_home and
+// plan(); a hosted cache's quote billed once for the model, for rows past the dense prefix only, a price and never a
+// layout.
+void check_native_pricing(const std::string& m, const flyx_model_desc& d, const std::vector<flyx_node>& program,
+                          const Qwen4Trunk& t, const ModuleNode& tree, int64_t cap) {
+  const std::string at = m + " native QSA (ctx " + std::to_string(cap) + ")";
+  const TrunkLayer* probe = nullptr;  // the full-context QSA layer whose dense prefix ends first
+  int64_t dense_end = 0;              // the manifest's dense prefix: the smallest sink of every QSA layer
+  for (const TrunkLayer& L : t.layers) {
+    const QsaRule r = qsa_rule(L);
+    if (!r.valid()) continue;
+    dense_end = dense_end == 0 ? r.sink() : std::min(dense_end, r.sink());
+    if (L.window == 0 && (!probe || r.sink() < qsa_rule(*probe).sink())) probe = &L;
+  }
+  if (!probe || 2 * qsa_rule(*probe).sink() + 2 * qsa_rule(*probe).group + 64 > cap) {
+    check(false, at + ": a full-context QSA layer whose dense prefix ends well inside the session");
+    return;
+  }
+  const QsaRule rule = qsa_rule(*probe);
+  const int64_t sink = rule.sink();
+  const int64_t late = cap - 56;  // a round's visible positions far past the dense prefix
+  const ManifestGenOptions opts{};
+  const Geometry paged = session(t, cap);
+  Geometry hosted = paged;  // every QSA cache hosted
+  int hosted_caches = 0;
+  for (const TrunkLayer& L : t.layers) {
+    if (!qsa_rule(L).valid()) continue;
+    hosted = with_home(hosted, L.kv_cache, KvHome::hosted_qsa);
+    ++hosted_caches;
+  }
+  auto round_manifest = [&](int64_t visible, const Geometry& g) {
+    return generate_qwen4_manifest(tree, t, bound(round_at(visible - 1, cap), g), opts);
+  };
+  auto layer_step = [](const ResourceManifest& man, int layer) {
+    for (size_t s = 0; s < man.steps.size(); ++s)
+      if (man.steps[s].kind == StepKind::layer && man.steps[s].visit == layer) return int(s);
+    return -1;
+  };
+
+  // The manifest: each selection once, on its layer's steps; in-place reads past the dense prefix only; no draft.
+  {
+    int stamped = 0;
+    bool ok = true;
+    std::string why;
+    for (int64_t v : {sink - 1, sink, 2 * sink, late}) {
+      const Qwen4Manifest q = round_manifest(v, paged);
+      const bool good = !q.refused() && indexers_match(t, q.gen.manifest) && stamps_match(t, q, true, &stamped) &&
+                        count_kind(q.gen.manifest, ObjectKind::kv_draft) == 0;
+      if (!good && why.empty()) why = "round seeing " + std::to_string(v) + ": " + q.reason();
+      ok = ok && good;
+    }
+    for (const ManifestRequest& r : {continuation(2, 2, late - 2, cap), continuation(37, 16, 11, cap)}) {
+      ManifestRequest fp8 = r;
+      fp8.kv_fp8 = true;
+      const Qwen4Manifest q = generate_qwen4_manifest(tree, t, bound(fp8, paged), opts);
+      const bool good = !q.refused() && indexers_match(t, q.gen.manifest) && stamps_match(t, q, true, &stamped);
+      if (!good && why.empty()) why = "prompt at " + std::to_string(r.pos_begin) + ": " + q.reason();
+      ok = ok && good;
+    }
+    const Qwen4Manifest h = round_manifest(late, hosted);
+    const bool hosted_ok = !h.refused() && indexers_match(t, h.gen.manifest) && stamps_match(t, h, true, &stamped) &&
+                           count_kind(h.gen.manifest, ObjectKind::kv_exact) == 2 * (attention_layers(t) - hosted_caches);
+    if (!hosted_ok && why.empty()) why = "hosted: " + h.reason();
+    check(ok && hosted_ok && stamped > 0,
+          at + ": each QSA selection stated once, on its layer's steps (a hosted cache's too, without objects); the "
+               "in-place K/V reads the kernel's past the dense prefix only; no draft: " + why);
+  }
+
+  // The work model: the description's selection on each QSA attention visit, the manifest's rule.
+  const auto sw = plan::ExactStepWorkModel::from_desc(d, program, /*kv_fp8=*/true);
+  bool geometry_ok = sw->visit_count() == int(t.layers.size());
+  for (const TrunkLayer& L : t.layers) {
+    if (!geometry_ok) break;
+    const plan::LayerStepGeometry& g = sw->visits()[size_t(L.layer)];
+    const QsaRule r = qsa_rule(L);
+    const interfaces::KvIndexerSpec& own = g.native_indexer;
+    geometry_ok = g.has_attn == L.attention && own.native == (L.attention && L.qsa) &&
+                  (own.native && own.valid()) == r.valid() &&
+                  (!r.valid() || (own.block_tokens == r.group && own.keep_blocks == r.keep));
+  }
+  check(geometry_ok, at + ": the work model's visits are the trunk's layers, each QSA attention's selection the "
+                          "description's (the manifest's rule)");
+
+  const double sdpa = 4.0 * double(probe->n_heads) * double(probe->head_dim);  // a row's SDPA FLOPs a position
+  const double bpt = 2.0 * double(probe->n_kv) * double(probe->head_dim);       // K and V a position (FP8: a byte)
+  {
+    bool ok = true;
+    for (int64_t v : {sink - 1, sink, sink + 1, 2 * sink, late}) {
+      const Qwen4Manifest q = round_manifest(v, paged);
+      const int s = layer_step(q.gen.manifest, probe->layer);
+      const plan::StepWorkEstimate w = sw->estimate_step(q.gen.manifest, s, 1, v);
+      ok = ok && s >= 0 && close_to(w.attn_flops, sdpa * double(rule.read(v))) &&
+           close_to(w.kv_read_bytes, bpt * double(rule.read(v)));
+    }
+    check(ok, at + ": a decode row's SDPA and K/V read are the kernel's count (every position up to the dense "
+                   "prefix's end; past it the kept groups and the open one)");
+  }
+  {
+    const int64_t v1 = 2 * sink, v2 = (cap - 1) / rule.group * rule.group;
+    const Qwen4Manifest q1 = round_manifest(v1, paged), q2 = round_manifest(v2, paged);
+    const int s1 = layer_step(q1.gen.manifest, probe->layer), s2 = layer_step(q2.gen.manifest, probe->layer);
+    const plan::StepWorkEstimate w1 = sw->estimate_step(q1.gen.manifest, s1, 1, v1);
+    const plan::StepWorkEstimate w2 = sw->estimate_step(q2.gen.manifest, s2, 1, v2);
+    check(s1 >= 0 && s2 >= 0 && v2 > v1 && w1.attn_flops > 0.0 && w1.attn_flops == w2.attn_flops &&
+              w1.kv_read_bytes == w2.kv_read_bytes,
+          at + ": past the dense prefix a row's price stops growing with the context (" + std::to_string(v1) +
+              " and " + std::to_string(v2) + " positions: the same kept groups)");
+  }
+  {
+    const Qwen4Manifest q = round_manifest(late, paged);
+    const int s = layer_step(q.gen.manifest, probe->layer);
+    const bool stamped = s >= 0 && q.gen.manifest.steps[size_t(s)].kv_indexer >= 0;
+    ResourceManifest twice = q.gen.manifest, none = q.gen.manifest, drafted = q.gen.manifest;
+    QsaRule wider = rule;
+    wider.keep *= 2;
+    uint64_t exact_in_place = 0;
+    if (stamped) {
+      twice.kv_indexers[size_t(twice.steps[size_t(s)].kv_indexer)].keep_blocks *= 2;
+      none.steps[size_t(s)].kv_indexer = -1;
+      for (const auto& u : drafted.steps[size_t(s)].uses)
+        if (drafted.objects[size_t(u.object)].kind == ObjectKind::kv_exact)
+          exact_in_place += u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes;
+      ResourceObject draft;  // a 2-bit draft the step reads (Strata's): never a Qwen4 object
+      draft.id = int(drafted.objects.size());
+      draft.kind = ObjectKind::kv_draft;
+      draft.owner.kind = OwnerKind::visit;
+      draft.owner.index = probe->layer;
+      draft.bytes = 4096;
+      interfaces::StepUse use;
+      use.object = draft.id;
+      use.bytes = 4096;
+      use.access = Access::read;
+      drafted.objects.push_back(draft);
+      drafted.steps[size_t(s)].uses.push_back(use);
+    }
+    const plan::StepWorkEstimate w = sw->estimate_step(q.gen.manifest, s, 1, late);
+    const plan::StepWorkEstimate w2 = sw->estimate_step(twice, s, 1, late);
+    const plan::StepWorkEstimate wn = sw->estimate_step(none, s, 1, late);
+    const plan::StepWorkEstimate wd = sw->estimate_step(drafted, s, 1, late);
+    check(stamped && close_to(w2.attn_flops, sdpa * double(wider.read(late))) && w2.attn_flops > w.attn_flops &&
+              w2.kv_read_bytes > w.kv_read_bytes,
+          at + ": the manifest's stamp is what prices the visit (twice the kept groups: the wider read)");
+    check(stamped && close_to(wn.attn_flops, sdpa * double(late)) && close_to(wn.kv_read_bytes, bpt * double(late)),
+          at + ": a step the manifest names no selection for reads every position (the description's indexer is "
+               "not consulted once the manifest states any)");
+    check(stamped && close_to(wd.attn_flops, sdpa * double(late)) &&
+              close_to(wd.kv_read_bytes, std::min(bpt * double(late), double(exact_in_place)) + 4096.0),
+          at + ": a step that reads a 2-bit draft keeps Strata's price (its stated exact read plus the draft, every "
+               "position's SDPA): the native selection never stands in for it");
+  }
+  {
+    // Calibration's helpers (generation's decode K/V and prompt-pass SDPA fits) read the description's selection:
+    // the manifest steps' priced totals.
+    const Qwen4Manifest q = round_manifest(late, paged);
+    double kv = 0.0;
+    for (size_t s = 0; s < q.gen.manifest.steps.size(); ++s)
+      kv += sw->estimate_step(q.gen.manifest, int(s), 1, late).kv_read_bytes;
+    ManifestRequest pre = continuation(37, 37, late - 37, cap);
+    pre.kv_fp8 = true;
+    const Qwen4Manifest p = generate_qwen4_manifest(tree, t, bound(pre, paged), opts);
+    double attn = 0.0;
+    for (size_t s = 0; s < p.gen.manifest.steps.size(); ++s)
+      attn += sw->estimate_step(p.gen.manifest, int(s), 37, late - 37).attn_flops;
+    check(!q.refused() && kv > 0.0 && close_to(sw->decode_kv_read_bytes(late), kv),
+          at + ": calibration's decode K/V read (decode_kv_read_bytes) is the manifest steps' priced read");
+    check(!p.refused() && attn > 0.0 && close_to(sw->prefill_pass_work(37, late - 37, 37).attn_flops, attn),
+          at + ": calibration's prompt-pass SDPA (prefill_pass_work) is the manifest steps' priced SDPA");
+  }
+
+  // The same model without its selection: its attention blocks' indexer off, its manifests stripped of every stamp.
+  std::vector<flyx_block> plain_blocks(d.blocks, d.blocks + d.n_blocks);
+  for (flyx_block& b : plain_blocks)
+    if (b.kind == FLYX_BLOCK_ATTN) b.attn.has_indexer = 0;
+  flyx_model_desc plain_desc = d;
+  plain_desc.blocks = plain_blocks.data();
+  const auto dense = plan::ExactStepWorkModel::from_desc(plain_desc, program, /*kv_fp8=*/true);
+  const auto strip = [](ResourceManifest man) {
+    for (auto& st : man.steps) {
+      for (auto& u : st.uses)
+        if (st.kv_indexer >= 0 && man.objects[size_t(u.object)].kind == ObjectKind::kv_exact)
+          u.read_in_place_bytes = 0;
+      st.kv_indexer = -1;
+    }
+    man.kv_indexers.clear();
+    return man;
+  };
+  {
+    bool ok = true;
+    for (int64_t v : {dense_end - 1, late}) {
+      const Qwen4Manifest q = round_manifest(v, paged);
+      const ResourceManifest plain = strip(q.gen.manifest);
+      double nat_attn = 0.0, den_attn = 0.0, nat_kv = 0.0, den_kv = 0.0;
+      bool equal = true;
+      for (size_t s = 0; s < plain.steps.size(); ++s) {
+        const plan::StepWorkEstimate a = sw->estimate_step(q.gen.manifest, int(s), 1, v);
+        const plan::StepWorkEstimate b = dense->estimate_step(plain, int(s), 1, v);
+        nat_attn += a.attn_flops;
+        den_attn += b.attn_flops;
+        nat_kv += a.kv_read_bytes;
+        den_kv += b.kv_read_bytes;
+        equal = equal && a.attn_flops == b.attn_flops && a.kv_read_bytes == b.kv_read_bytes &&
+                a.compute_flops == b.compute_flops && a.weight_read_bytes == b.weight_read_bytes;
+      }
+      ok = ok && !q.refused() && (v < dense_end ? equal : nat_attn < den_attn && nat_kv < den_kv);
+    }
+    check(ok, at + ": step by step, the dense model's price up to the dense prefix's end, past it less SDPA and less "
+                   "K/V read than the same model without its selection");
+  }
+
+  // Through the production planner (R_home and plan()): a fresh UnifiedPlanner a solve, the work model's callback.
+  const plan::HardwareSpeeds speeds = plan::HardwareSpeeds::conservative_defaults();
+  const plan::BuildManifestForRequestFn build = [&](const ManifestRequest& mr) {
+    return generate_qwen4_manifest(tree, t, mr, ManifestGenOptions{}).gen.manifest;
+  };
+  const plan::BuildManifestForRequestFn build_plain = [&](const ManifestRequest& mr) { return strip(build(mr)); };
+  auto solve = [&](const Geometry& g, bool native, const plan::WorkBatch& w, bool steady) {
+    plan::UnifiedPlanner planner;
+    interfaces::SessionBinding sb;
+    sb.context_cap = cap;
+    sb.kv_fp8 = true;
+    sb.kv_geometry = g;
+    const interfaces::BoundModelTree bm = interfaces::bind_model_tree(tree, sb);
+    plan::PlanRequest r;
+    r.bound_model = &bm;
+    r.speeds = &speeds;
+    r.work = w;
+    r.state.budgets = plan::PrefillBudgets{kNativeBudget, kNativeBudget, kNativeBudget};
+    r.state.max_prefill_rows = 4096;
+    r.state.min_shape_rows = 256;
+    r.state.allow_layer_by_layer = false;  // Qwen4's manifests are pass by pass
+    r.build_manifest = native ? build : build_plain;
+    r.estimate_step_work = (native ? sw : dense)->make_planner_callback();
+    r.budget_for_shape = [](const plan::HandPlanShape&) -> std::optional<plan::PrefillBudgets> {
+      return plan::PrefillBudgets{kNativeBudget, kNativeBudget, kNativeBudget};
+    };
+    r.model_name = "qwen4exp";
+    return steady ? planner.solve_steady_layout(r, w.post_ctx()) : planner.plan(r);
+  };
+  auto decode_work = [&](int64_t visible) {
+    plan::WorkBatch w;
+    w.rows = 1;
+    w.pos_begin = visible - 1;
+    w.max_ctx = cap;
+    w.is_decode_round = true;
+    w.kv_fp8 = true;
+    return w;
+  };
+  auto prompt_work = [&](int rows, int64_t pos) {
+    plan::WorkBatch w;
+    w.rows = rows;
+    w.pos_begin = pos;
+    w.max_ctx = cap;
+    w.is_decode_round = false;
+    w.kv_fp8 = true;
+    return w;
+  };
+  {
+    const plan::UnifiedPlan nat = solve(paged, true, decode_work(late), true);
+    const plan::UnifiedPlan den = solve(paged, false, decode_work(late), true);
+    const plan::UnifiedPlan nat0 = solve(paged, true, decode_work(dense_end - 1), true);
+    const plan::UnifiedPlan den0 = solve(paged, false, decode_work(dense_end - 1), true);
+    std::printf("  %s: group %lld keep %lld (dense prefix %lld): R_home round at %lld %.6f ms, without the selection "
+                "%.6f ms; at %lld %.6f / %.6f ms\n",
+                at.c_str(), (long long)rule.group, (long long)rule.keep, (long long)dense_end, (long long)late,
+                nat.exec_ms, den.exec_ms, (long long)(dense_end - 1), nat0.exec_ms, den0.exec_ms);
+    check(nat.ok && den.ok && nat0.ok && den0.ok,
+          at + ": R_home solves on the manifests: " + nat.error + den.error + nat0.error + den0.error);
+    check(nat.ok && den.ok && nat.exec_ms < den.exec_ms,
+          at + ": R_home's round past the dense prefix is cheaper with the selection than without it");
+    check(nat0.ok && den0.ok && close_to(nat0.exec_ms, den0.exec_ms),
+          at + ": R_home's round up to the dense prefix's end is the dense round's price");
+    const plan::UnifiedPlan pn = solve(paged, true, prompt_work(16, late - 16), false);
+    const plan::UnifiedPlan pd = solve(paged, false, prompt_work(16, late - 16), false);
+    check(pn.ok && pd.ok && pn.total_cost_ms < pd.total_cost_ms,
+          at + ": plan()'s continuation past the dense prefix is cheaper with the selection than without it (" +
+              std::to_string(pn.total_cost_ms) + " vs " + std::to_string(pd.total_cost_ms) + " ms): " + pn.error +
+              pd.error);
+  }
+  {
+    // A hosted cache: the session's own quote (flyx_seq_size::qsa_round_bytes / qsa_prompt_bytes) for the rows past
+    // the dense prefix, once for the model however many caches are hosted; the layout unchanged.
+    constexpr uint64_t kRoundQuote = 3'000'000, kPromptQuote = 5'000'000;
+    auto quote = [&](const Geometry& g) {
+      auto out = std::make_shared<SessionKvGeometry>(*g);
+      out->hosted_round_row_bytes = kRoundQuote;
+      out->hosted_prompt_row_bytes = kPromptQuote;
+      return Geometry(out);
+    };
+    const Geometry hosted_quoted = quote(hosted);
+    const Geometry one = with_home(paged, probe->kv_cache, KvHome::hosted_qsa);
+    const double h2d = speeds.pcie_h2d_bytes_per_ms;
+    bool rounds = true, layout = true;
+    std::string why;
+    for (int64_t v : {dense_end, dense_end + 1, late}) {
+      const plan::UnifiedPlan a = solve(hosted, true, decode_work(v), true);
+      const plan::UnifiedPlan b = solve(hosted_quoted, true, decode_work(v), true);
+      const double want = v > dense_end ? double(kRoundQuote) / h2d : 0.0;
+      rounds = rounds && a.ok && b.ok && close_to(b.exec_ms - a.exec_ms, want);
+      layout = layout && a.layout_hash == b.layout_hash;
+      if (!(a.ok && b.ok) && why.empty()) why = a.error + b.error;
+    }
+    const plan::UnifiedPlan o0 = solve(one, true, decode_work(late), true);
+    const plan::UnifiedPlan oq = solve(quote(one), true, decode_work(late), true);
+    const bool once = o0.ok && oq.ok && close_to(oq.exec_ms - o0.exec_ms, double(kRoundQuote) / h2d);
+    check(rounds && layout && once,
+          at + ": a hosted round bills the session's quote for a row past the dense prefix only, once for the model (" +
+              std::to_string(hosted_caches) + " hosted caches or one), a price that leaves the layout as it is: " +
+              why);
+    const plan::UnifiedPlan pa = solve(hosted, true, prompt_work(37, 0), false);
+    const plan::UnifiedPlan pb = solve(hosted_quoted, true, prompt_work(37, 0), false);
+    const int64_t past = std::max<int64_t>(0, 37 - dense_end);
+    const double want = double(kPromptQuote) * double(past) / h2d;
+    check(pa.ok && pb.ok && close_to(pb.exec_ms - pa.exec_ms, want) &&
+              close_to(pb.total_cost_ms - pa.total_cost_ms, want),
+          at + ": a hosted prompt bills the quote for its rows past the dense prefix (" + std::to_string(past) +
+              " of 37), in its passes and the plan's total: " + pa.error + pb.error);
+  }
+}
+
 void run_model(const std::string& path, const std::string& name, bool real) {
   ModelFile file;
   std::string error;
@@ -1381,7 +1808,17 @@ void run_model(const std::string& path, const std::string& name, bool real) {
     const ModuleNode tree3 = models::qwen4exp::build_qwen4_model_tree(t3);
     check_mixed(name + " (three caches)", t3, tree3, kTinyCtx, true);
     check_mixed(name + " (three caches)", t3, tree3, kTinyCtx, false);
+    // Plain attention beside QSA in one session: the plain layers' steps name no selection and read every position.
+    int stamped = 0;
+    bool plain_ok = true;
+    for (int64_t v : {int64_t(48), int64_t(200)}) {
+      const ManifestRequest r = bound(round_at(v - 1, kTinyCtx), session(t3, kTinyCtx));
+      const Qwen4Manifest q = generate_qwen4_manifest(tree3, t3, r, ManifestGenOptions{});
+      plain_ok = plain_ok && indexers_match(t3, q.gen.manifest) && stamps_match(t3, q, true, &stamped);
+    }
+    check(plain_ok, name + " (three caches): plain attention beside QSA: a selection on the QSA steps only");
   }
+  check_native_pricing(name, d, program, t, tree, real ? 8192 : kTinyCtx);
   if (real) {
     // The local session: --ctx 8192 --kv 16 --no-spec --ple disk --ple-hot-mb 0 --no-vision (the geometry as given).
     check_decode(name, t, tree, 8192, false, true);
