@@ -113,11 +113,11 @@ __global__ void __launch_bounds__(512, 2) k_rmsnorm(const TIn* x, int ldx, const
 // dynamic-tap projection beside its packed ones).  Float: the float32 row itself (y, ldy: a sparse MoE's router), the
 // 8-bit row then laid out as the expert GEMMs read theirs.
 enum class Q8Also { None, Split, Float };
+// (One function for the kernel of one input and the kernel of several: xr, the block's part of it as output row
+// `row`.)
 template <Q8Also ALSO>
-__global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, const float* w, float offset, float eps,
-                                                    Out o, int ldy, int n) {
-  pdl_trigger();
-  const float* xr = x + size_t(blockIdx.x) * ldx;
+__device__ __forceinline__ void rmsnorm_q8_row(const float* xr, const float* w, float offset, float eps, Out o,
+                                               int ldy, int n, int row) {
   const int grp = int(blockIdx.y) * 16 + int(threadIdx.x >> 5), i = 32 * grp + (threadIdx.x & 31);
   // Preload only this block's own weight element before the reduction so its latency overlaps with xr.
   const float wi = i < n ? w[i] : 0.f;
@@ -125,18 +125,24 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, con
   const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
   if (i < n) {
     const float v = rms_value<ALSO == Q8Also::Split>(xi, inv, offset, wi);
-    if constexpr (ALSO == Q8Also::Float) o.y[size_t(blockIdx.x) * ldy + i] = v;
-    put_q8<ALSO == Q8Also::Float, true>(o, blockIdx.x, grp, v);
+    if constexpr (ALSO == Q8Also::Float) o.y[size_t(row) * ldy + i] = v;
+    put_q8<ALSO == Q8Also::Float, true>(o, row, grp, v);
     if constexpr (ALSO == Q8Also::Split) {
-      const size_t at = size_t(blockIdx.x) * n + i;
+      const size_t at = size_t(row) * n + i;
       put<true>(o, at, at, v);
     }
   }
 }
+template <Q8Also ALSO>
+__global__ void __launch_bounds__(512) k_rmsnorm_q8(const float* x, int ldx, const float* w, float offset, float eps,
+                                                    Out o, int ldy, int n) {
+  pdl_trigger();
+  rmsnorm_q8_row<ALSO>(x + size_t(blockIdx.x) * ldx, w, offset, eps, o, ldy, n, int(blockIdx.x));
+}
 
 // k_rmsnorm_q8<None> for the rows of up to kRoundGroupInputs inputs at once, grid (rows, ceil(n / 512), inputs): input
 // blockIdx.z's row blockIdx.x through that input's norm, written as the staged row inputs' rows before it and its
-// own (a group launch's layout, gemm_blocks_round_group).  A block does for its row what k_rmsnorm_q8's does: its bits.
+// own (a group launch's layout, gemm_blocks_round_group).  A block's part of its row is k_rmsnorm_q8's: its bits.
 struct NormInputs {
   const float* x[kRoundGroupInputs];
   const float* w[kRoundGroupInputs];
@@ -154,12 +160,8 @@ __global__ void __launch_bounds__(512) k_rmsnorm_q8_inputs(NormInputs in, Out o,
   float offset = in.offset[0], eps = in.eps[0];
   if (g == 1) x = in.x[1], w = in.w[1], ldx = in.ldx[1], offset = in.offset[1], eps = in.eps[1];
   if (g == 2) x = in.x[2], w = in.w[2], ldx = in.ldx[2], offset = in.offset[2], eps = in.eps[2];
-  const float* xr = x + size_t(blockIdx.x) * ldx;
-  const int grp = int(blockIdx.y) * 16 + int(threadIdx.x >> 5), i = 32 * grp + (threadIdx.x & 31);
-  const float wi = i < n ? w[i] : 0.f;
-  float xi = 0.f;
-  const float inv = rms_inv_spread(xr, n, eps, int(blockIdx.y), i, &xi);
-  if (i < n) put_q8<false, true>(o, g * int(gridDim.x) + int(blockIdx.x), grp, rms_value(xi, inv, offset, wi));
+  rmsnorm_q8_row<Q8Also::None>(x + size_t(blockIdx.x) * ldx, w, offset, eps, o, 0, n,
+                                g * int(gridDim.x) + int(blockIdx.x));
 }
 
 // The same spread for a round's few rows in any other form (float32, or bf16 parts for the skinny GEMMs): grid (rows,
