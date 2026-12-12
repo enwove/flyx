@@ -395,6 +395,7 @@ struct ResidencySolverInput {
   // Residents of the source the manifest does not name, retired by every candidate of it (count_move_in's `outside`).
   MoveInCost move_in_outside;
   // Every non-empty per-object vector above must hold one entry per manifest object; the solve fails otherwise.
+  bool single_copy_experts = false;  // keep the load's ownership when a pass promotes a group
   uint64_t decode_held_peak_bytes = 0;
   // Optional joint shape-search callbacks. When build_manifest and build_speeds are set, solve_prefill_residency
   // searches over candidate_shapes (or default_candidate_shapes(shape.rows, min_shape_rows) when empty) jointly with

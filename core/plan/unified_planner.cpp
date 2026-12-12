@@ -220,7 +220,7 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
   h = fnv1a_mix(h, uint64_t(st.host_tiers_fixed) | (uint64_t(st.include_lent_in_arena) << 1) |
                        (uint64_t(st.allow_layer_by_layer) << 2) | (uint64_t(req.work.allow_host_compute) << 3) |
                        (uint64_t(req.work.force_host_compute) << 4) | (uint64_t(st.home_budgets.has_value()) << 5) |
-                       (uint64_t(st.vmm_cost.has_value()) << 6));
+                       (uint64_t(st.vmm_cost.has_value()) << 6) | (uint64_t(st.single_copy_experts) << 7));
   h = fnv1a_mix(h, uint64_t(int64_t(st.max_prefill_rows)));
   h = fnv1a_mix(h, uint64_t(int64_t(st.min_shape_rows)));
   h = fnv1a_mix(h, st.held_granule_bytes);
@@ -694,7 +694,7 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
                        (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
                        (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
-                       (uint64_t(k.host_tiers_fixed) << 8));
+                       (uint64_t(k.host_tiers_fixed) << 8) | (uint64_t(k.single_copy_experts) << 9));
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
@@ -822,6 +822,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.allow_host_compute = req.work.allow_host_compute;
   ckey.force_host_compute = req.work.force_host_compute;
   ckey.host_tiers_fixed = req.state.host_tiers_fixed;
+  ckey.single_copy_experts = req.state.single_copy_experts;
   ckey.round_width = std::max(req.work.round_width, 0);
   ckey.widest_round_rows = std::max(req.work.widest_round_rows, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
@@ -1662,6 +1663,9 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       for (const ResourceObject& o : m.objects) {
         const size_t id = size_t(o.id);
         if (!is_weight_kind(o.kind) || wp_keep.keep[id] != Keep::resident) continue;
+        // A directly packed group has no host mirror to retain. Keep the same ownership on promotion
+        // after a prefill used the device space, so repeated requests do not rebuild a full host image.
+        if (req.state.single_copy_experts && o.kind == ObjectKind::expert_group) continue;
         if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
         const bool is_pg = (req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0);
         wp_keep.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
@@ -2878,6 +2882,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   sin.pack_resident_weights_in_pool = true;
   sin.emit_hand_plan_json = false;
   sin.decode_held_peak_bytes = r_home.held_peak_bytes;
+  sin.single_copy_experts = req.state.single_copy_experts;
   // Every candidate of every shape pays its move from the bound layout before it is compared (exact, knapsack, ring
   // depth and shape alike); the codes also keep differently sourced objects in separate classes.
   sin.price_move_in = true;

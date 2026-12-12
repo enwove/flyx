@@ -1496,6 +1496,16 @@ void test_bound_layout_hash() {
 }  // namespace
 
 int main() {
+  {
+    Fixture f;
+    RuntimeStateSnapshot st;
+    f.alloc.seed_host_pageable_keys({42}, true);
+    f.alloc.fill_snapshot(&st, false);
+    CHECK(st.single_copy_experts && st.fixed_host_pageable_keys.count(42));
+    f.alloc.clear();
+    f.alloc.fill_snapshot(&st, true);
+    CHECK(!st.single_copy_experts && !st.host_tiers_fixed && st.fixed_host_pageable_keys.empty());
+  }
   test_publish_and_pointer_reuse();
   test_backend_failure_then_same_plan();
   test_seed_is_not_bound_state();

@@ -112,7 +112,8 @@ class PlanAllocator {
 
   // Record the exact set of weight keys whose HostSlabs were allocated as pageable at load (phase=2).
   // Any later phase=0/phase=1 plan honors these exact tiers (updating automatically when host_read triggers B2 re-tier).
-  void seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys);
+  void seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys,
+                               bool single_copy_experts = false);
 
   // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
   // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy
@@ -229,6 +230,7 @@ class PlanAllocator {
   std::unordered_set<uint64_t> session_pinned_keys_;
   std::unordered_set<uint64_t> other_phase_off_gpu_keys_;
   bool has_fixed_host_tiers_ = false;
+  bool single_copy_experts_ = false;
   std::unordered_set<uint64_t> host_pageable_keys_;
 
   uint64_t epoch_ = 0;

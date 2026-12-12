@@ -1203,6 +1203,40 @@ void test_decode_pageable_expert_stage() {
   CHECK(!blind_tight.ok && blind_tight.error.find("pageable expert groups") != std::string::npos);
   // Pinned RAM holds every cold group: nothing pageable, no stage.
   const UnifiedPlan roomy = plan_with(512, 4096, 4, true);
+  // Same planner, same ample host budget, same placement. Only the ownership inherited from load changes.
+  {
+    UnifiedPlanner planner;
+    PlanRequest q;
+    q.speeds = &speeds;
+    q.build_manifest = [](const ManifestRequest& x) { return stage_manifest(x, 32, 16); };
+    q.work.rows = 1;
+    q.work.max_ctx = 4096;
+    q.work.pos_begin = 1024;
+    q.work.is_decode_round = true;
+    q.work.expert_group_size = 1;
+    q.state.budgets.device_bytes = 512ull << 20;
+    q.state.budgets.pinned_bytes = 4096ull << 20;
+    q.state.budgets.ram_bytes = 8192ull << 20;
+    q.state.host_tiers_fixed = true;
+    int resident = -1;
+    for (bool direct : {false, true, false}) {
+      q.state.single_copy_experts = direct;
+      const UnifiedPlan p = planner.plan(q);
+      CHECK(p.ok);
+      if (!p.ok) continue;
+      const auto m = manifest_of(p);
+      int count = 0;
+      for (const auto& o : m.objects) {
+        const size_t id = size_t(o.id);
+        if (o.kind != ObjectKind::expert_group || p.walk_plan.keep[id] != Keep::resident) continue;
+        ++count;
+        CHECK(p.walk_plan.ownership[id] == (direct ? OwnershipPolicy::single_copy
+                                                   : OwnershipPolicy::keep_host_for_streaming));
+      }
+      CHECK(count > 0 && (resident < 0 || count == resident));
+      resident = count;
+    }
+  }
   CHECK(roomy.ok && roomy.walk_result.pageable_stage_bytes == 0 && roomy.pageable_stage_rounds.round_rows == 0);
   // Wider rounds widen the stage (more groups a round may route to), still inside the budget.
   const UnifiedPlan wide = plan_with(512, 64, 6, true);

@@ -99,6 +99,8 @@ struct RuntimeStateSnapshot {
   bool include_lent_in_arena = true;
   uint64_t held_granule_bytes = 2ull << 20;
   bool host_tiers_fixed = false;
+  // The load delivered resident groups without host copies. Returning to decode must preserve that policy.
+  bool single_copy_experts = false;
   std::unordered_set<uint64_t> fixed_host_pageable_keys;
   // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
   std::unordered_set<uint64_t> session_resident_keys;
@@ -349,6 +351,7 @@ class UnifiedPlanner {
     bool allow_host_compute = false;
     bool force_host_compute = false;
     bool host_tiers_fixed = false;
+    bool single_copy_experts = false;
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)
     int expert_group_size = 8;

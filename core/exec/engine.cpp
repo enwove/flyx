@@ -15550,7 +15550,14 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         load_pageable_keys.insert(o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part));
       }
     }
-    plan_allocator_.seed_host_pageable_keys(load_pageable_keys);
+    const bool single_copy_experts = calibrate_after_pack &&
+        std::any_of(manifest.objects.begin(), manifest.objects.end(), [&](const auto& o) {
+          return o.kind == interfaces::ObjectKind::expert_group &&
+                 load_wp.keep[size_t(o.id)] == plan::Keep::resident &&
+                 size_t(o.id) < load_wp.ownership.size() &&
+                 load_wp.ownership[size_t(o.id)] == plan::OwnershipPolicy::single_copy;
+        });
+    plan_allocator_.seed_host_pageable_keys(load_pageable_keys, single_copy_experts);
   }
   unified_manifest_ready_ = true;
   // The published plan made the paged K/V slots an OWNER build binds: B1 is priced again (before it, OWNER built as

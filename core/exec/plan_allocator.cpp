@@ -270,6 +270,7 @@ void PlanAllocator::clear() {
   session_pinned_keys_.clear();
   other_phase_off_gpu_keys_.clear();
   has_fixed_host_tiers_ = false;
+  single_copy_experts_ = false;
   host_pageable_keys_.clear();
   mark_inputs_changed();
 }
@@ -282,7 +283,9 @@ void PlanAllocator::seed_session_keys(const std::unordered_set<uint64_t>& pinned
   if (changed) mark_inputs_changed();
 }
 
-void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys) {
+void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys,
+                                            bool single_copy_experts) {
+  single_copy_experts_ = single_copy_experts;
   has_fixed_host_tiers_ = true;
   host_pageable_keys_ = pageable_keys;
   mark_inputs_changed();
@@ -304,6 +307,7 @@ void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_p
   st->active_layout_hash = active_layout_hash_;
   st->current_layers = active_layers_;
   st->host_tiers_fixed = has_fixed_host_tiers_;
+  st->single_copy_experts = single_copy_experts_;
   if (has_fixed_host_tiers_) {
     st->fixed_host_pageable_keys = host_pageable_keys_;
   } else {

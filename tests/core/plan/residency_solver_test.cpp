@@ -326,6 +326,14 @@ void test_r1_decode_and_fixed_tier_are_not_exchangeable() {
         res.walk_result.h2d_total + res.walk_result.d2h_total + res.timing.stage_bytes_total;
     check(solver_mask == best.mask && near(res.timing.total_ms, best.ms) && solver_traffic == best.traffic,
           std::string(tag) + ": solver optimum matches independent enumeration (incl. traffic tie-break)");
+    if (check_base_table) {
+      in.single_copy_experts = true;
+      const auto direct = plan::solve_prefill_residency(in);
+      check(direct.ok && direct.walk_plan.keep == res.walk_plan.keep && direct.walk_plan.ownership.size() == 2 &&
+                direct.walk_plan.ownership[1] == plan::OwnershipPolicy::single_copy &&
+                direct.walk_plan.ownership[0] == plan::OwnershipPolicy::keep_host_for_streaming,
+            "a directly packed expert keeps sole device ownership while its streamed peer retains its source");
+    }
     return best;
   };
 

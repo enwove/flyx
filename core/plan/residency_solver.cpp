@@ -558,7 +558,8 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
         // shared phase pool (decode_held_peak_bytes > 0), keep host copies on phase=0 resident weights first so
         // width/phase changes never pay D2H eviction + VMM churn, falling back to single_copy below only if host
         // RAM or pinned budgets actually require freeing their host backing (e.g. 384K-1M contexts).
-        if (input.moves_off_device_in_other_phase.empty() && input.decode_held_peak_bytes == 0) {
+        if ((input.single_copy_experts && c.kind == ObjectKind::expert_group) ||
+            (input.moves_off_device_in_other_phase.empty() && input.decode_held_peak_bytes == 0)) {
           wp.ownership[size_t(id)] = OwnershipPolicy::single_copy;
         }
       } else {
