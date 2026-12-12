@@ -1170,110 +1170,52 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   }
 }
 
-// A sparse MoE's router as rounds run it (router_f32): k_linear_f32's sums below, an output a warp for NR rows, a
-// lane's chunks lane, lane + 32, ... in order, then the warp's tree.  With 8-element chunks (K % 8 == 0 and aligned;
-// identical order for bf16/f32) a lane asks for the weights of kRouterAhead of its chunks at once, before the wait,
-// and for the rows' chunks two ahead of the sums that take them.
-constexpr int kRouterAhead = 10;  // a lane's chunks of K = 2304 (9) and 2560 (10): Inkling-2-Mini's, Qwen4Exp's
-static_assert(kRouterAhead % 2 == 0, "a lane's chunks take the rows' two slots in turn, past kRouterAhead too");
-template <int NR, typename Weight>
-__global__ void __launch_bounds__(kLoopLinearBlock)
-    k_router_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows) {
-  pdl_trigger();
-  const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
-  const int r0 = blockIdx.y * NR, K8 = K >> 3;
-  const bool vec8 =
-      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
-  const Weight* w = W + size_t(n < N ? n : 0) * K;
-  Weights8<Weight> wq[kRouterAhead];
-  if (vec8 && n < N) {
-#pragma unroll
-    for (int c = 0; c < kRouterAhead; ++c)
-      if (lane + 32 * c < K8) wq[c].load(w, lane + 32 * c);
-  }
-  pdl_wait();  // x: the kernel before
-  if (n >= N) return;
-  const float* xr[NR];
-  float acc[NR];
-#pragma unroll
-  for (int j = 0; j < NR; ++j) {
-    xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
-    acc[j] = 0.f;
-  }
-  if (vec8) {
-    float4 xq[2][NR][2];  // the rows' chunks in flight: the chunk about to be summed and the one after it
-#pragma unroll
-    for (int c = 0; c < 2; ++c) {
-      const int k = lane + 32 * c;
-      if (k >= K8) continue;
-#pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        xq[c][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k];
-        xq[c][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
-      }
-    }
-    for (int c0 = 0; lane + 32 * c0 < K8; c0 += kRouterAhead) {
-      if (c0) {  // (a longer row's further chunks)
-#pragma unroll
-        for (int c = 0; c < kRouterAhead; ++c)
-          if (lane + 32 * (c0 + c) < K8) wq[c].load(w, lane + 32 * (c0 + c));
-      }
-#pragma unroll
-      for (int c = 0; c < kRouterAhead; ++c) {
-        const int k = lane + 32 * (c0 + c);
-        if (k >= K8) continue;
-        float4 x0[NR], x1[NR];
-#pragma unroll
-        for (int j = 0; j < NR; ++j) {
-          x0[j] = xq[c & 1][j][0];
-          x1[j] = xq[c & 1][j][1];
-        }
-        const int k2 = k + 64;
-        if (k2 < K8) {
-#pragma unroll
-          for (int j = 0; j < NR; ++j) {
-            xq[c & 1][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k2];
-            xq[c & 1][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k2 + 1];
-          }
-        }
-        float wv[8];
-        wq[c].widen(wv);
-#pragma unroll
-        for (int j = 0; j < NR; ++j) {
-          float a = acc[j];
-          a = __fmaf_rn(wv[0], x0[j].x, a); a = __fmaf_rn(wv[1], x0[j].y, a);
-          a = __fmaf_rn(wv[2], x0[j].z, a); a = __fmaf_rn(wv[3], x0[j].w, a);
-          a = __fmaf_rn(wv[4], x1[j].x, a); a = __fmaf_rn(wv[5], x1[j].y, a);
-          a = __fmaf_rn(wv[6], x1[j].z, a); a = __fmaf_rn(wv[7], x1[j].w, a);
-          acc[j] = a;
-        }
-      }
-    }
-  } else {
-    for (int k = lane; k < K; k += 32) {
-      const float wk = in_value(w + k);
-#pragma unroll
-      for (int j = 0; j < NR; ++j) acc[j] = __fmaf_rn(wk, xr[j][k], acc[j]);
-    }
-  }
-#pragma unroll
-  for (int j = 0; j < NR; ++j) {
-    const float v = warp_sum(acc[j]);
-    if (lane == 0 && r0 + j < rows) y[(size_t(r0) + j) * ldy + n] = v;
-  }
+// A row's sum of an 8-element chunk: its eight products added in order.
+__device__ __forceinline__ float linear_f32_chunk(float a, const float (&wv)[8], float4 x0, float4 x1) {
+  a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
+  a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
+  a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
+  a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
+  return a;
 }
 
-// A warp: one output for NR rows; vectorized 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32).
-template <int NR, typename Weight>
-__global__ void __launch_bounds__(kLoopLinearBlock)
-    k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
-                 int accumulate) {
-  pdl_trigger();
-  const int lane = threadIdx.x & 31, n = blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5);
+// 8-element chunks of K: K % 8 == 0, x's rows and the weights aligned to 16 bytes.
+template <typename Weight>
+__device__ __forceinline__ bool linear_f32_vec8(const float* x, int ldx, const Weight* W, int K) {
+  return (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
+         (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+}
+
+// A warp: one output n for NR rows, a lane's chunks lane, lane + 32, ... in order, then the warp's tree; vectorized
+// 8-element chunks when K % 8 == 0 and aligned (identical order for bf16/f32), else single values.  Ahead
+// (k_router_f32, a programmatic dependent): with 8-element chunks a lane asks for the weights of kRouterAhead of its
+// chunks at once, before the wait for the rows, and for the rows' chunks two ahead of the sums that take them; the
+// same sums in the same order (gemm_router counts on it).  The router takes K8, vec8 and w before its wait,
+// k_linear_f32 after its early exit, each where it first needs them.  The kernel reads lane and n from its thread
+// index, whose range its launch bounds give it (read here, the index would have any block's range).
+constexpr int kRouterAhead = 10;  // a lane's chunks of K = 2304 (9) and 2560 (10): Inkling-2-Mini's, Qwen4Exp's
+static_assert(kRouterAhead % 2 == 0, "a lane's chunks take the rows' two slots in turn, past kRouterAhead too");
+template <int NR, typename Weight, bool Ahead>
+__device__ __forceinline__ void linear_f32_warp(const float* x, int ldx, const Weight* __restrict__ W, int N, int K,
+                                                float* y, int ldy, int rows, int accumulate, int lane, int n) {
   const int r0 = blockIdx.y * NR;
+  int K8;
+  bool vec8;
+  const Weight* w;
+  Weights8<Weight> wq[kRouterAhead];
+  if constexpr (Ahead) {
+    K8 = K >> 3;
+    vec8 = linear_f32_vec8(x, ldx, W, K);
+    w = W + size_t(n < N ? n : 0) * K;
+    if (vec8 && n < N) {
+#pragma unroll
+      for (int c = 0; c < kRouterAhead; ++c)
+        if (lane + 32 * c < K8) wq[c].load(w, lane + 32 * c);
+    }
+    pdl_wait();  // x: the kernel before
+  }
   if (n >= N) return;
-  const Weight* w = W + size_t(n) * K;
+  if constexpr (!Ahead) w = W + size_t(n) * K;
   const float* xr[NR];
   float acc[NR];
 #pragma unroll
@@ -1281,24 +1223,61 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
     xr[j] = x + size_t(min(r0 + j, rows - 1)) * ldx;
     acc[j] = 0.f;
   }
-  const bool vec8 =
-      (K & 7) == 0 && (ldx & 3) == 0 && (reinterpret_cast<uintptr_t>(W) & 15u) == 0 &&
-      (reinterpret_cast<uintptr_t>(x) & 15u) == 0;
+  if constexpr (!Ahead) vec8 = linear_f32_vec8(x, ldx, W, K);
   if (vec8) {
-    const int K8 = K >> 3;
-    for (int k = lane; k < K8; k += 32) {
-      float wv[8];
-      load_w8(w, k, wv);
+    if constexpr (!Ahead) {
+      K8 = K >> 3;
+      for (int k = lane; k < K8; k += 32) {
+        float wv[8];
+        load_w8(w, k, wv);
 #pragma unroll
-      for (int j = 0; j < NR; ++j) {
-        const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
-        const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
-        float a = acc[j];
-        a = __fmaf_rn(wv[0], x0.x, a); a = __fmaf_rn(wv[1], x0.y, a);
-        a = __fmaf_rn(wv[2], x0.z, a); a = __fmaf_rn(wv[3], x0.w, a);
-        a = __fmaf_rn(wv[4], x1.x, a); a = __fmaf_rn(wv[5], x1.y, a);
-        a = __fmaf_rn(wv[6], x1.z, a); a = __fmaf_rn(wv[7], x1.w, a);
-        acc[j] = a;
+        for (int j = 0; j < NR; ++j) {
+          const float4 x0 = reinterpret_cast<const float4*>(xr[j])[2 * k];
+          const float4 x1 = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
+          acc[j] = linear_f32_chunk(acc[j], wv, x0, x1);
+        }
+      }
+    } else {
+      float4 xq[2][NR][2];  // the rows' chunks in flight: the chunk about to be summed and the one after it
+#pragma unroll
+      for (int c = 0; c < 2; ++c) {
+        const int k = lane + 32 * c;
+        if (k >= K8) continue;
+#pragma unroll
+        for (int j = 0; j < NR; ++j) {
+          xq[c][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k];
+          xq[c][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k + 1];
+        }
+      }
+      for (int c0 = 0; lane + 32 * c0 < K8; c0 += kRouterAhead) {
+        if (c0) {  // (a longer row's further chunks)
+#pragma unroll
+          for (int c = 0; c < kRouterAhead; ++c)
+            if (lane + 32 * (c0 + c) < K8) wq[c].load(w, lane + 32 * (c0 + c));
+        }
+#pragma unroll
+        for (int c = 0; c < kRouterAhead; ++c) {
+          const int k = lane + 32 * (c0 + c);
+          if (k >= K8) continue;
+          float4 x0[NR], x1[NR];
+#pragma unroll
+          for (int j = 0; j < NR; ++j) {
+            x0[j] = xq[c & 1][j][0];
+            x1[j] = xq[c & 1][j][1];
+          }
+          const int k2 = k + 64;
+          if (k2 < K8) {
+#pragma unroll
+            for (int j = 0; j < NR; ++j) {
+              xq[c & 1][j][0] = reinterpret_cast<const float4*>(xr[j])[2 * k2];
+              xq[c & 1][j][1] = reinterpret_cast<const float4*>(xr[j])[2 * k2 + 1];
+            }
+          }
+          float wv[8];
+          wq[c].widen(wv);
+#pragma unroll
+          for (int j = 0; j < NR; ++j) acc[j] = linear_f32_chunk(acc[j], wv, x0[j], x1[j]);
+        }
       }
     }
   } else {
@@ -1316,6 +1295,25 @@ __global__ void __launch_bounds__(kLoopLinearBlock)
       *out = accumulate ? *out + v : v;
     }
   }
+}
+
+// A sparse MoE's router as rounds run it (router_f32): linear_f32_warp's weights ahead, k_linear_f32's sums.
+template <int NR, typename Weight>
+__global__ void __launch_bounds__(kLoopLinearBlock)
+    k_router_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows) {
+  pdl_trigger();
+  linear_f32_warp<NR, Weight, true>(x, ldx, W, N, K, y, ldy, rows, 0, threadIdx.x & 31,
+                                    blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5));
+}
+
+// linear_f32's kernel for more than 128 outputs: linear_f32_warp, an ordinary launch.
+template <int NR, typename Weight>
+__global__ void __launch_bounds__(kLoopLinearBlock)
+    k_linear_f32(const float* x, int ldx, const Weight* __restrict__ W, int N, int K, float* y, int ldy, int rows,
+                 int accumulate) {
+  pdl_trigger();
+  linear_f32_warp<NR, Weight, false>(x, ldx, W, N, K, y, ldy, rows, accumulate, threadIdx.x & 31,
+                                     blockIdx.x * (kLoopLinearBlock / 32) + (threadIdx.x >> 5));
 }
 
 // Few outputs (N <= 128: a router's): the block's 8 warps on one output for NR rows, warp p taking K's runs of 32
