@@ -373,6 +373,8 @@ target_sources(shared_pool_allocator_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/c
 flyx_register_test(shared_pool_allocator shared_pool_allocator_test)
 flyx_add_unit_test(paged_group_offsets_test backends/cuda/paged_group_offsets_test.cpp)
 flyx_register_test(paged_group_offsets paged_group_offsets_test)
+flyx_add_unit_test(expert_destination_test backends/cuda/expert_destination_test.cpp)
+flyx_register_test(expert_destination expert_destination_test)
 flyx_add_unit_test(step_spans_test backends/cuda/regions/step_spans_test.cpp)
 flyx_register_test(step_spans step_spans_test)
 flyx_add_unit_test(step_preflight_test backends/cuda/runtime/paged/step_preflight_test.cpp)

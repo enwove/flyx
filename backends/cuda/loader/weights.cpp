@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
+#include <span>
 
 #include "backends/cuda/loader/exact_bf16.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
@@ -948,6 +950,159 @@ std::vector<float> WeightLoader::expert_scales(int w) const {
   return s;
 }
 
+namespace {
+
+// A stack's row r, of N an expert (part_rows: each part's): slot r / N's expert (`order`'s where it has one), its row
+// of the part that holds it, and that part.
+size_t expert_stack_source(std::span<const int> order, size_t N, const std::vector<size_t>& part_rows, size_t r,
+                           size_t* row) {
+  const size_t e = order.empty() ? r / N : size_t(order[r / N]);
+  size_t j = r % N, i = 0;
+  while (j >= part_rows[i]) j -= part_rows[i++];
+  *row = e * part_rows[i] + j;
+  return i;
+}
+
+}  // namespace
+
+// A stack's parts checked against its first (expert_mat's refusals): each part's rows an expert and its view, looked
+// up once here (t() records the ask).
+void WeightLoader::expert_parts(const std::vector<int>& ws, bool first_scales, std::vector<size_t>& part_rows,
+                                std::vector<const flyx_tensor_view*>& part_views) {
+  const int w = ws.front();
+  const auto* v = t(w);
+  const size_t all = size_t(v->shape[0]), K = size_t(v->shape[2]);
+  for (int x : ws) {
+    const auto* u = t(x);
+    if (u->ndim != 3 || u->dtype != v->dtype || size_t(u->shape[0]) != all || size_t(u->shape[2]) != K ||
+        bool(weights_[x].scale2) != bool(weights_[w].scale2) || (ws.size() > 1 && weights_[x].scale2 && !first_scales))
+      throw std::runtime_error(std::string(u->name) + ": experts stacked with another dtype, shape or scale");
+    part_rows.push_back(size_t(u->shape[1]));
+    part_views.push_back(u);
+  }
+}
+
+// The NVFP4 or GGML-block rows of `copy` packed a staging slot at a time (pack_expert_nvfp4, blocks_pack and
+// blocks_e8m0), from the core's reads of the file where it reads them (FileReads), each slot handed to sink before
+// the slot's event: the only place expert_mat and expert_into pack experts.
+void WeightLoader::pack_expert_chunks(const std::vector<int>& ws, const ExpertCopy& copy, const ExpertLayout& layout,
+                                      const std::vector<size_t>& part_rows,
+                                      const std::vector<const flyx_tensor_view*>& part_views,
+                                      const ExpertChunkSink& sink) {
+  const size_t N = copy.N, K = copy.K, total_rows = layout.rows, file_row = copy.file_row;
+  const auto order = copy.order;
+  // A chunk's rows r0 .. r0 + nr - 1 where the loops read them: in the file's order from the core's reads of them
+  // (copy.reads(): one run of the file, a stack's one of each part's; the mapping's bytes where the core declined),
+  // each the core's until the chunk is packed; in another order from the mapping.
+  struct ChunkReads {
+    std::vector<FileReads::Range> pieces;
+    std::vector<const uint8_t*> at;  // each run's bytes
+    std::vector<size_t> first;       // each run's first row of its part
+  };
+  auto chunk_reads = [&](size_t r0, size_t nr) {
+    ChunkReads c;
+    if (!copy.reads()) return c;
+    for (size_t p = 0; p < std::max<size_t>(1, copy.parts.size()); ++p) {
+      const auto [first, n] = copy.parts.empty() ? std::pair{r0, nr} : copy.part_run(p, r0, r0 + nr);
+      const uint8_t* file = copy.parts.empty() ? copy.file : copy.parts[p].file;
+      c.pieces.push_back(reads_.get(file + first * copy.file_row, n * copy.file_row));
+      c.first.push_back(first);
+    }
+    for (auto& piece : c.pieces) c.at.push_back(piece.data());
+    return c;
+  };
+  // Row r of the copy: in its chunk's reads, else the mapping's.
+  auto file_at = [&](const ChunkReads& c, size_t r) -> const uint8_t* {
+    size_t row = 0;
+    const size_t i = expert_stack_source(order, N, part_rows, r, &row);
+    if (!c.at.empty()) return c.at[i] + (row - c.first[i]) * copy.file_row;
+    return static_cast<const uint8_t*>(part_views[i]->data) + row * copy.file_row;
+  };
+  times_.file_bytes += total_rows * file_row;
+  if (!staging_) staging_ = std::make_unique<LoadStaging>();
+  LoadStaging& S = *staging_;
+
+  if (layout.format == ExpertLayout::nvfp4) {
+    const size_t per_row = K / 64;
+    const size_t q_row = layout.payload_row, s_row = layout.scales_row;
+    queue_expert_reads(copy);
+    for (size_t r0 = 0; r0 < total_rows; r0 += copy.chunk) {
+      const size_t nr = copy.rows_at(r0);
+      const int b = S.next;
+      S.next ^= 1;
+      const double t0 = load_clock();
+      CK(cudaEventSynchronize(S.slots[b].done));
+      const double t1 = load_clock();
+      const ChunkReads src = chunk_reads(r0, nr);
+      const double t2 = load_clock();
+      uint8_t* hq = S.slots[b].buf;
+      uint8_t* hs = hq + (nr * q_row + 15) / 16 * 16;
+      parallel_rows(nr, [&](size_t a, size_t e) {
+        for (size_t r = a; r < e; ++r) {
+          const uint8_t* in = file_at(src, r0 + r);
+          uint8_t* qo = hq + r * q_row;
+          uint8_t* so = hs + r * s_row;
+          pack_expert_nvfp4(in, per_row, qo, so);
+        }
+      });
+      sink(r0, nr, hq, hs, nullptr, S.st);
+      CK(cudaEventRecord(S.slots[b].done, S.st));
+      times_.copy_s += t1 - t0;
+      times_.read_s += t2 - t1;
+      times_.pack_s += load_clock() - t2;
+    }
+    return;
+  }
+
+  if (layout.format != ExpertLayout::ggml_blocks) throw std::logic_error("pack_expert_chunks: an unpacked layout");
+  const flyx_tensor_view* v = part_views.front();
+  const BlockLayout l = blocks_layout(v->dtype);
+  const size_t per_row = K / size_t(l.values);
+  const size_t row_bytes = layout.payload_row, row_scales = layout.scales_row / sizeof(uint16_t);
+  // MXFP4 blocks that take MXFP8 inputs: their E8M0 exponents, a row of them on a 16-byte stride, beside the scales
+  // or in their place (ExpertLayout)
+  const size_t e8_row = layout.e8_row;
+  const size_t scale_bytes = row_scales * sizeof(uint16_t);
+  const int dtype = v->dtype;
+  queue_expert_reads(copy);
+  for (size_t r0 = 0; r0 < total_rows; r0 += copy.chunk) {
+    const size_t nr = copy.rows_at(r0);
+    const int b = S.next;
+    S.next ^= 1;
+    const double t0 = load_clock();
+    CK(cudaEventSynchronize(S.slots[b].done));
+    const double t1 = load_clock();
+    const ChunkReads src = chunk_reads(r0, nr);
+    const double t2 = load_clock();
+    // the slot: the chunk's payloads, then its scales, then its exponents, each from a 16-byte boundary
+    uint8_t* hp = S.slots[b].buf;
+    uint8_t* hs = hp + (nr * row_bytes + 15) / 16 * 16;
+    uint8_t* he = hs + (nr * scale_bytes + 15) / 16 * 16;
+    auto scales_at = [&](size_t r) { return row_scales ? reinterpret_cast<uint16_t*>(hs) + r * row_scales : nullptr; };
+    parallel_rows(nr, [&](size_t a, size_t e) {
+      if (ws.size() == 1) {  // the rows as stored: one run, or one an expert where the load orders them
+        for (size_t r = a; r < e;) {
+          const size_t take = order.empty() ? e - r : std::min(e - r, N - (r0 + r) % N);
+          blocks_pack(dtype, file_at(src, r0 + r), take * per_row, hp + r * row_bytes, scales_at(r));
+          r += take;
+        }
+      } else {
+        for (size_t r = a; r < e; ++r)
+          blocks_pack(dtype, file_at(src, r0 + r), per_row, hp + r * row_bytes, scales_at(r));
+      }
+      for (size_t r = a; e8_row && r < e; ++r) {
+        blocks_e8m0(file_at(src, r0 + r), per_row, he + r * e8_row);
+        std::memset(he + r * e8_row + per_row, 0, e8_row - per_row);
+      }
+    });
+    sink(r0, nr, hp, row_scales ? hs : nullptr, e8_row ? he : nullptr, S.st);
+    CK(cudaEventRecord(S.slots[b].done, S.st));
+    times_.copy_s += t1 - t0;
+    times_.read_s += t2 - t1;
+    times_.pack_s += load_clock() - t2;
+  }
+}
+
 // Weights [E, N_i, K] of one dtype stacked expert by expert: expert e's rows of the first, then its rows of the
 // next (gpt-oss's gate and up, stored apart, as the fused [E, 2 I, K] the kernels read).  The first names the stack's
 // mapped planes; only a single weight leaves cold experts to the CPU.  first_scales: parts with per-expert scales of
@@ -962,16 +1117,9 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   const auto* v = t(w);
   auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
   const size_t all = size_t(v->shape[0]), K = size_t(v->shape[2]);
-  std::vector<size_t> part_rows;  // N_i
-  std::vector<const flyx_tensor_view*> part_views;  // each part's view, looked up once here (t() records the ask)
-  for (int x : ws) {
-    const auto* u = t(x);
-    if (u->ndim != 3 || u->dtype != v->dtype || size_t(u->shape[0]) != all || size_t(u->shape[2]) != K ||
-        bool(weights_[x].scale2) != bool(weights_[w].scale2) || (ws.size() > 1 && weights_[x].scale2 && !first_scales))
-      throw std::runtime_error(std::string(u->name) + ": experts stacked with another dtype, shape or scale");
-    part_rows.push_back(size_t(u->shape[1]));
-    part_views.push_back(u);
-  }
+  std::vector<size_t> part_rows;                    // N_i
+  std::vector<const flyx_tensor_view*> part_views;  // each part's view
+  expert_parts(ws, first_scales, part_rows, part_views);
   const ExpertCopy copy = expert_copy(ws, hot, mapped);
   const size_t E = copy.E, N = copy.N;
   const bool direct = copy.direct;
@@ -1006,42 +1154,6 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   const size_t total_rows = layout.rows;
   if (copy.chunk && copy.rows != total_rows)
     throw std::logic_error(std::string(v->name) + ": the expert copy's rows differ from the layout's");
-  // The stack's row r: slot r / N's expert (the load's order, where it has one), its row of the part that holds it, and
-  // that part.
-  auto source = [&](size_t r, size_t* row) {
-    const size_t e = order.empty() ? r / N : size_t(order[r / N]);
-    size_t j = r % N, i = 0;
-    while (j >= part_rows[i]) j -= part_rows[i++];
-    *row = e * part_rows[i] + j;
-    return i;
-  };
-  // A chunk's rows r0 .. r0 + nr - 1 where the loops read them: in the file's order from the core's reads of them
-  // (copy.reads(): one run of the file, a stack's one of each part's; the mapping's bytes where the core declined),
-  // each the core's until the chunk is packed; in another order from the mapping.
-  struct ChunkReads {
-    std::vector<FileReads::Range> pieces;
-    std::vector<const uint8_t*> at;  // each run's bytes
-    std::vector<size_t> first;       // each run's first row of its part
-  };
-  auto chunk_reads = [&](size_t r0, size_t nr) {
-    ChunkReads c;
-    if (!copy.reads()) return c;
-    for (size_t p = 0; p < std::max<size_t>(1, copy.parts.size()); ++p) {
-      const auto [first, n] = copy.parts.empty() ? std::pair{r0, nr} : copy.part_run(p, r0, r0 + nr);
-      const uint8_t* file = copy.parts.empty() ? copy.file : copy.parts[p].file;
-      c.pieces.push_back(reads_.get(file + first * copy.file_row, n * copy.file_row));
-      c.first.push_back(first);
-    }
-    for (auto& piece : c.pieces) c.at.push_back(piece.data());
-    return c;
-  };
-  // Row r of the copy: in its chunk's reads, else the mapping's.
-  auto file_at = [&](const ChunkReads& c, size_t r) -> const uint8_t* {
-    size_t row = 0;
-    const size_t i = source(r, &row);
-    if (!c.at.empty()) return c.at[i] + (row - c.first[i]) * copy.file_row;
-    return static_cast<const uint8_t*>(part_views[i]->data) + row * copy.file_row;
-  };
   ExpertMat em{};
   em.n_experts = int(E);
   em.N = int(N);
@@ -1059,40 +1171,15 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   };
 
   if (layout.format == ExpertLayout::nvfp4) {
-    const size_t per_row = K / 64;
-    const size_t q_row = layout.payload_row, s_row = layout.scales_row, file_row = copy.file_row;
+    const size_t q_row = layout.payload_row, s_row = layout.scales_row;
     uint8_t* q_dev = plane.operator()<uint8_t>(layout.payload_bytes());
     uint8_t* s_dev = plane.operator()<uint8_t>(layout.scale_bytes());
-    times_.file_bytes += total_rows * file_row;
-    if (!staging_) staging_ = std::make_unique<LoadStaging>();
-    LoadStaging& S = *staging_;
-    queue_expert_reads(copy);
-    for (size_t r0 = 0; r0 < total_rows; r0 += copy.chunk) {
-      const size_t nr = copy.rows_at(r0);
-      const int b = S.next;
-      S.next ^= 1;
-      const double t0 = load_clock();
-      CK(cudaEventSynchronize(S.slots[b].done));
-      const double t1 = load_clock();
-      const ChunkReads src = chunk_reads(r0, nr);
-      const double t2 = load_clock();
-      uint8_t* hq = S.slots[b].buf;
-      uint8_t* hs = hq + (nr * q_row + 15) / 16 * 16;
-      parallel_rows(nr, [&](size_t a, size_t e) {
-        for (size_t r = a; r < e; ++r) {
-          const uint8_t* in = file_at(src, r0 + r);
-          uint8_t* qo = hq + r * q_row;
-          uint8_t* so = hs + r * s_row;
-          pack_expert_nvfp4(in, per_row, qo, so);
-        }
-      });
-      CK(cudaMemcpyAsync(q_dev + r0 * q_row, hq, nr * q_row, cudaMemcpyHostToDevice, S.st));
-      CK(cudaMemcpyAsync(s_dev + r0 * s_row, hs, nr * s_row, cudaMemcpyHostToDevice, S.st));
-      CK(cudaEventRecord(S.slots[b].done, S.st));
-      times_.copy_s += t1 - t0;
-      times_.read_s += t2 - t1;
-      times_.pack_s += load_clock() - t2;
-    }
+    pack_expert_chunks(ws, copy, layout, part_rows, part_views,
+                       [&](size_t r0, size_t nr, const uint8_t* hq, const uint8_t* hs, const uint8_t*,
+                           cudaStream_t st) {
+                         CK(cudaMemcpyAsync(q_dev + r0 * q_row, hq, nr * q_row, cudaMemcpyHostToDevice, st));
+                         CK(cudaMemcpyAsync(s_dev + r0 * s_row, hs, nr * s_row, cudaMemcpyHostToDevice, st));
+                       });
     em.q = q_dev;
     em.s = s_dev;
     auto* gains = upload_expert_scales();
@@ -1103,60 +1190,21 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
 
   if (layout.format == ExpertLayout::ggml_blocks) {
     blocks_init();
-    const BlockLayout l = blocks_layout(v->dtype);
-    const size_t per_row = K / size_t(l.values);
     const size_t row_bytes = layout.payload_row, row_scales = layout.scales_row / sizeof(uint16_t);
-    const size_t file_row = copy.file_row;
-    // MXFP4 blocks that take MXFP8 inputs: their E8M0 exponents, a row of them on a 16-byte stride, beside the scales
-    // or in their place (ExpertLayout)
     const size_t e8_row = layout.e8_row;
     uint8_t* data = plane.operator()<uint8_t>(layout.payload_bytes());
     uint16_t* scales = row_scales ? plane.operator()<uint16_t>(layout.scale_bytes() / sizeof(uint16_t)) : nullptr;
     uint8_t* e8 = e8_row ? plane.operator()<uint8_t>(layout.e8_bytes()) : nullptr;
-    times_.file_bytes += total_rows * file_row;
-    if (!staging_) staging_ = std::make_unique<LoadStaging>();
-    LoadStaging& S = *staging_;
     const size_t scale_bytes = row_scales * sizeof(uint16_t);
-    const int dtype = v->dtype;
-    queue_expert_reads(copy);
-    for (size_t r0 = 0; r0 < total_rows; r0 += copy.chunk) {
-      const size_t nr = copy.rows_at(r0);
-      const int b = S.next;
-      S.next ^= 1;
-      const double t0 = load_clock();
-      CK(cudaEventSynchronize(S.slots[b].done));
-      const double t1 = load_clock();
-      const ChunkReads src = chunk_reads(r0, nr);
-      const double t2 = load_clock();
-      // the slot: the chunk's payloads, then its scales, then its exponents, each from a 16-byte boundary
-      uint8_t* hp = S.slots[b].buf;
-      uint8_t* hs = hp + (nr * row_bytes + 15) / 16 * 16;
-      uint8_t* he = hs + (nr * scale_bytes + 15) / 16 * 16;
-      auto scales_at = [&](size_t r) { return scales ? reinterpret_cast<uint16_t*>(hs) + r * row_scales : nullptr; };
-      parallel_rows(nr, [&](size_t a, size_t e) {
-        if (ws.size() == 1) {  // the rows as stored: one run, or one an expert where the load orders them
-          for (size_t r = a; r < e;) {
-            const size_t take = order.empty() ? e - r : std::min(e - r, N - (r0 + r) % N);
-            blocks_pack(dtype, file_at(src, r0 + r), take * per_row, hp + r * row_bytes, scales_at(r));
-            r += take;
-          }
-        } else {
-          for (size_t r = a; r < e; ++r)
-            blocks_pack(dtype, file_at(src, r0 + r), per_row, hp + r * row_bytes, scales_at(r));
-        }
-        for (size_t r = a; e8_row && r < e; ++r) {
-          blocks_e8m0(file_at(src, r0 + r), per_row, he + r * e8_row);
-          std::memset(he + r * e8_row + per_row, 0, e8_row - per_row);
-        }
-      });
-      CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
-      if (scales) CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice, S.st));
-      if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, S.st));
-      CK(cudaEventRecord(S.slots[b].done, S.st));
-      times_.copy_s += t1 - t0;
-      times_.read_s += t2 - t1;
-      times_.pack_s += load_clock() - t2;
-    }
+    pack_expert_chunks(ws, copy, layout, part_rows, part_views,
+                       [&](size_t r0, size_t nr, const uint8_t* hp, const uint8_t* hs, const uint8_t* he,
+                           cudaStream_t st) {
+                         CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, st));
+                         if (scales)
+                           CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice,
+                                              st));
+                         if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, st));
+                       });
     em.blk = block_mat(data, scales, v->dtype, int(total_rows), weights_[w].activations);
     em.blk.e8 = e8;
     auto* gains = upload_expert_scales();
@@ -1176,7 +1224,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
     auto conv_rows = [&](size_t r0, size_t count, uint16_t* out) {
       for (size_t i = 0; i < count; ++i) {
         size_t row = 0;
-        const auto* u = part_views[source(r0 + i, &row)];
+        const auto* u = part_views[expert_stack_source(order, N, part_rows, r0 + i, &row)];
         const size_t from = row * K;
         if (v->dtype == FLYX_DT_BF16) {
           std::memcpy(out + i * K, static_cast<const uint8_t*>(u->data) + from * sizeof(uint16_t), row_bytes);
@@ -1211,6 +1259,69 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   em.rs = gains;
   if (cold) cold->resident = {dst, nullptr, gains};
   return experts_[ws] = em;
+}
+
+// The packed experts of ws (expert_mat's stack, every expert of the layer) laid in the group objects of `dest` in
+// logical order: the same packing and file reads as expert_mat (pack_expert_chunks), each staging slot's rows copied
+// to the groups that hold them (host: memcpy; device: H2D on the staging stream), the per-expert scales after; no
+// whole-layer plane, no cold copy, nothing kept in experts_.  Device copies are complete when it returns.
+void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales) {
+  if (ws.empty()) throw std::invalid_argument("expert_into: no expert weights");
+  const int w = ws.front();
+  const auto* v = t(w);
+  auto refuse = [v](const char* why) {
+    throw std::runtime_error(std::string(v->name) + ": experts laid in group objects " + why);
+  };
+  if (experts_.count(ws)) refuse("after planes of their own were uploaded (expert_mat)");
+  auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
+  if (layout.format == ExpertLayout::bf16_rows) refuse("must be NVFP4 or packed GGML blocks (bf16 rows are not)");
+  if (layout.e8_row) refuse("cannot carry E8M0 exponent planes (MXFP4 with MXFP8 inputs)");
+  std::vector<size_t> part_rows;
+  std::vector<const flyx_tensor_view*> part_views;
+  expert_parts(ws, first_scales, part_rows, part_views);
+  // The groups hold experts in logical order (copy_group_to_host's after reset_order_identity): a load order of a
+  // profile (expert_load_order) would lay them in its slots instead.
+  if (m_->offload && m_->offload->maps_experts()) {
+    const auto order = m_->offload->mapped_experts().load_order(w);
+    for (size_t i = 0; i < order.size(); ++i)
+      if (order[i] != int(i)) refuse("in a load order other than the experts' own (expert_load_order)");
+  }
+  const size_t all = size_t(v->shape[0]);
+  // Every expert, in the file's order: the chunks and file ranges of expert_ahead(ws, all, false).
+  const ExpertCopy copy = expert_copy(ws, int(all), false);
+  const size_t N = copy.N;
+  layout.rows = all * N;
+  if (!copy.chunk || !copy.order.empty() || copy.rows != layout.rows)
+    throw std::logic_error(std::string(v->name) + ": the expert copy's rows differ from the layout's");
+  const size_t q_row = layout.payload_row, s_row = layout.scales_row;
+  check_expert_destination(dest, all, size_mul(N, q_row), size_mul(N, s_row), layout.expert_scales != 0, v->name);
+  if (layout.format == ExpertLayout::ggml_blocks) blocks_init();
+  bool device = false;
+  for (const ExpertGroupTarget& g : dest.groups) device = device || g.device;
+  auto put = [](const ExpertGroupTarget& g, uint8_t* dst, const void* src, size_t bytes, cudaStream_t st) {
+    if (!bytes) return;
+    if (g.device) CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st));
+    else std::memcpy(dst, src, bytes);
+  };
+  pack_expert_chunks(ws, copy, layout, part_rows, part_views,
+                     [&](size_t r0, size_t nr, const uint8_t* hp, const uint8_t* hs, const uint8_t*, cudaStream_t st) {
+                       for_each_group_run(dest, N, r0, nr,
+                                          [&](const ExpertGroupTarget& g, size_t at, size_t from, size_t rows) {
+                                            put(g, g.base + g.data_off + at * q_row, hp + from * q_row,
+                                                rows * q_row, st);
+                                            if (s_row)
+                                              put(g, g.base + g.scales_off + at * s_row, hs + from * s_row,
+                                                  rows * s_row, st);
+                                          });
+                     });
+  // A float32 scale an expert, as upload_expert_scales gives the whole-layer plane (1 where the file has none).
+  std::vector<float> gains;
+  if (layout.expert_scales) {
+    gains = expert_scales(w);
+    for (const ExpertGroupTarget& g : dest.groups)
+      put(g, g.base + g.rs_off, gains.data() + g.first_expert, size_t(g.count) * sizeof(float), staging_->st);
+  }
+  if (device) CK(cudaStreamSynchronize(staging_->st));
 }
 
 PackedQuantScratch::~PackedQuantScratch() {

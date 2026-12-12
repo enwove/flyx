@@ -10424,6 +10424,236 @@ void capture_only_seq_not_in_active_seqs() {
   }
 }
 
+// ---- expert_into: packed experts laid straight into expert_group objects ----------------------------------------
+// WeightLoader::expert_into against expert_mat's whole-layer planes, byte for byte: for each layer every group object
+// (host memory and device memory in turn) holds what copy_group_to_host would copy out of expert_mat's planes in
+// logical order at paged_group_offsets' offsets of its own count (a short last group's too), and nothing else (the
+// bytes around the planes stay the fill).  Layers: Q4_K with a scale an expert, IQ4_XS without, GGML NVFP4 (a scale
+// an expert, 1 where the file has none), Q4_K gate and up stacked expert by expert (gpt-oss's gate|up) beside a down,
+// NVFP4 gate, up and down stored apart, and a Q4_K layer of more rows than two staging slots (chunks crossing groups)
+// from the core's reads of the file: every range expert_ahead(ws, E, false) queues taken, every byte read once.
+// expert_into allocates no plane (the model's device and host bytes stay 0); it refuses bf16 rows, MXFP4 with MXFP8
+// inputs, a destination of other strides, and weights expert_mat uploaded already.
+void expert_group_delivery() {
+  struct WeightSpec {
+    const char* name;
+    int dtype;
+    size_t N, K;
+    bool gains;  // a per-expert scale tensor (NAME.scale) of E values
+  };
+  struct ProjSpec {
+    std::vector<int> ws;
+    GroupProjection role;
+  };
+  uint32_t h = 2166136261u;
+  auto next = [&] { return h = h * 1664525u + 1013904223u; };
+  auto run = [&](const char* what, size_t E, size_t G, const std::vector<WeightSpec>& specs,
+                 const std::vector<ProjSpec>& projs, bool core_reads) {
+    const size_t W = specs.size();
+    std::vector<std::vector<uint8_t>> bytes(W);
+    std::vector<std::vector<float>> gains(W);
+    std::vector<flyx_tensor_view> views(W), gain_views(W);
+    std::vector<flyx_weight> weights(W);
+    for (size_t i = 0; i < W; ++i) {
+      const WeightSpec& s = specs[i];
+      const size_t file_row = s.K / size_t(flyx_block_values(s.dtype)) * size_t(flyx_block_bytes(s.dtype));
+      bytes[i].resize(E * s.N * file_row);
+      for (uint8_t& b : bytes[i]) b = uint8_t(next() >> 24);
+      // GGML stores four scales before each block's 32 payload bytes. 0xff is not a valid scale.
+      if (s.dtype == FLYX_DT_GGML_NVFP4)
+        for (size_t block = 0; block < bytes[i].size(); block += size_t(flyx_block_bytes(s.dtype)))
+          for (size_t g = 0; g < 4; ++g) bytes[i][block + g] &= 0x7f;
+      views[i] = {s.name, s.dtype, 3, {int64_t(E), int64_t(s.N), int64_t(s.K)}, bytes[i].data(), bytes[i].size()};
+      weights[i] = {&views[i], nullptr, nullptr, FLYX_ACT_FORMAT};
+      if (s.gains) {
+        for (size_t e = 0; e < E; ++e) gains[i].push_back(0.25f + float(next() % 4096) / 1024.f);
+        gain_views[i] = {"scale", FLYX_DT_F32, 1, {int64_t(E)}, gains[i].data(), E * sizeof(float)};
+        weights[i].scale2 = &gain_views[i];
+      }
+    }
+    flyx_model_desc d{};
+    d.weights = weights.data();
+    d.n_weights = int(W);
+    // expert_mat's whole-layer planes, read back: payload, block scales, a float32 scale an expert.
+    struct Planes {
+      std::vector<uint8_t> data, scales;
+      std::vector<float> rs;
+      PagedProjectionBytes bytes;
+    };
+    std::vector<Planes> ref(projs.size());
+    {
+      flyx_bmodel m;
+      WeightLoader loader(&m, d);
+      std::vector<ExpertMat> ems;
+      for (const ProjSpec& p : projs) {
+        std::shared_ptr<ColdMatrix> cold;
+        ems.push_back(loader.expert_mat(p.ws, int(E), false, cold));
+      }
+      loader.finish();
+      require(m.bytes > 0, (std::string(what) + ": expert_mat allocates its planes").c_str());
+      for (size_t j = 0; j < projs.size(); ++j) {
+        const ExpertMat& em = ems[j];
+        ExpertLayout lo = expert_layout(weights[size_t(projs[j].ws[0])], true);
+        size_t N = 0;
+        for (const int w : projs[j].ws) N += specs[size_t(w)].N;
+        const size_t data_bytes = E * N * lo.payload_row, scale_bytes = E * N * lo.scales_row;
+        auto back = [](const void* dev, size_t n) {
+          std::vector<uint8_t> v(n);
+          if (n) CK(cudaMemcpy(v.data(), dev, n, cudaMemcpyDeviceToHost));
+          return v;
+        };
+        ref[j].data = back(em.q ? static_cast<const void*>(em.q) : em.blk.data, data_bytes);
+        ref[j].scales = back(em.s ? static_cast<const void*>(em.s) : em.blk.scales, scale_bytes);
+        if (em.rs) {
+          ref[j].rs.resize(E);
+          CK(cudaMemcpy(ref[j].rs.data(), em.rs, E * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        ref[j].bytes = {N * lo.payload_row, N * lo.scales_row, em.rs != nullptr};
+      }
+    }
+    const Planes* gu = nullptr;
+    const Planes* up = nullptr;
+    const Planes* dn = nullptr;
+    for (size_t j = 0; j < projs.size(); ++j)
+      (projs[j].role == GroupProjection::gate_up ? gu : projs[j].role == GroupProjection::up ? up : dn) = &ref[j];
+    require(gu && dn, "a layer of gate|up (or gate) and down");
+    const PagedProjectionBytes* up_bytes = up ? &up->bytes : nullptr;
+    // The group objects: expected bytes as copy_group_to_host lays them, and the objects expert_into fills (odd groups
+    // in device memory), every byte first the fill.
+    const size_t n_groups = (E + G - 1) / G;
+    std::vector<std::vector<uint8_t>> expected(n_groups), host(n_groups);
+    std::vector<void*> device(n_groups, nullptr);
+    std::vector<ExpertGroupBase> bases;
+    for (size_t g = 0; g < n_groups; ++g) {
+      const int first = int(g * G), count = int(std::min(G, E - g * G));
+      const PagedGroupOffsets o = paged_group_offsets(count, gu->bytes, up_bytes, dn->bytes);
+      expected[g].assign(o.bytes, 0xA5);
+      auto lay = [&](const Planes& p, size_t data_off, size_t scales_off, size_t rs_off) {
+        std::memcpy(expected[g].data() + data_off, p.data.data() + size_t(first) * p.bytes.data,
+                    size_t(count) * p.bytes.data);
+        if (p.bytes.scales)
+          std::memcpy(expected[g].data() + scales_off, p.scales.data() + size_t(first) * p.bytes.scales,
+                      size_t(count) * p.bytes.scales);
+        if (o.has_rs && p.bytes.rs)
+          std::memcpy(expected[g].data() + rs_off, p.rs.data() + first, size_t(count) * sizeof(float));
+      };
+      lay(*gu, o.gu_data, o.gu_scales, o.gu_rs);
+      if (up) lay(*up, o.up_data, o.up_scales, o.up_rs);
+      lay(*dn, o.dn_data, o.dn_scales, o.dn_rs);
+      if (g % 2) {
+        CK(cudaMalloc(&device[g], o.bytes));
+        CK(cudaMemset(device[g], 0xA5, o.bytes));
+        bases.push_back({static_cast<uint8_t*>(device[g]), true});
+      } else {
+        host[g].assign(o.bytes, 0xA5);
+        bases.push_back({host[g].data(), false});
+      }
+    }
+    FakeFileReads fake;
+    flyx_bmodel m;
+    if (core_reads) m.file_reads = &fake.abi;
+    WeightLoader loader(&m, d);
+    std::vector<std::pair<const uint8_t*, uint64_t>> ahead;
+    if (core_reads) {
+      for (const ProjSpec& p : projs) loader.expert_ahead(p.ws, int(E), false);
+      ahead = fake.begun;
+    }
+    for (const ProjSpec& p : projs)
+      loader.expert_into(p.ws, expert_group_destination(int(E), int(G), bases, gu->bytes, up_bytes, dn->bytes, p.role));
+    require(m.bytes == 0 && m.host_bytes == 0, (std::string(what) + ": expert_into allocates no plane").c_str());
+    loader.finish();
+    bool same = true;
+    for (size_t g = 0; g < n_groups; ++g) {
+      std::vector<uint8_t> got = host[g];
+      if (device[g]) {
+        got.resize(expected[g].size());
+        CK(cudaMemcpy(got.data(), device[g], got.size(), cudaMemcpyDeviceToHost));
+        CK(cudaFree(device[g]));
+      }
+      same = same && got == expected[g];
+    }
+    require(same, (std::string(what) + ": every group object byte for byte as copy_group_to_host lays it").c_str());
+    if (!core_reads) return;
+    // Every tensor's bytes read once, end to end, each range queued ahead and taken.
+    bool once = true;
+    for (size_t i = 0; i < W; ++i) {
+      size_t at = 0;
+      for (const auto& [p, n] : fake.begun) {
+        if (p < bytes[i].data() || p >= bytes[i].data() + bytes[i].size()) continue;
+        once = once && p == bytes[i].data() + at;
+        at += size_t(n);
+      }
+      once = once && at == bytes[i].size();
+    }
+    require(once && ahead == fake.begun && fake.waits == int(fake.begun.size()) &&
+                fake.ended == int(fake.begun.size()) && !fake.bad_ends && fake.live.empty(),
+            (std::string(what) + ": every byte read once from the core's reads queued ahead").c_str());
+  };
+
+  run("Q4_K experts with a scale an expert, 6 in groups of 4", 6, 4,
+      {{"gate_up", FLYX_DT_GGML_Q4_K, 40, 512, true}, {"down", FLYX_DT_GGML_Q4_K, 24, 256, true}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, false);
+  run("IQ4_XS experts, 5 in groups of 2", 5, 2,
+      {{"gate_up", FLYX_DT_GGML_IQ4_XS, 24, 256, false}, {"down", FLYX_DT_GGML_IQ4_XS, 16, 512, false}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+  run("GGML NVFP4 experts, 7 in groups of 3 (down without a scale tensor)", 7, 3,
+      {{"gate_up", FLYX_DT_GGML_NVFP4, 32, 128, true}, {"down", FLYX_DT_GGML_NVFP4, 16, 192, false}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+  run("Q4_K gate and up stacked expert by expert, 5 in groups of 2", 5, 2,
+      {{"gate", FLYX_DT_GGML_Q4_K, 16, 256, false},
+       {"up", FLYX_DT_GGML_Q4_K, 16, 256, false},
+       {"down", FLYX_DT_GGML_Q4_K, 24, 256, false}},
+      {{{0, 1}, GroupProjection::gate_up}, {{2}, GroupProjection::down}}, true);
+  run("NVFP4 gate, up and down stored apart, 9 in groups of 4", 9, 4,
+      {{"gate", FLYX_DT_GGML_NVFP4, 24, 128, true},
+       {"up", FLYX_DT_GGML_NVFP4, 24, 128, true},
+       {"down", FLYX_DT_GGML_NVFP4, 16, 256, true}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::up}, {{2}, GroupProjection::down}}, true);
+  // 16 x 2048 rows of 2304 payload and 192 scale bytes: about 2.3 staging slots, chunks ending inside groups.
+  run("Q4_K experts over two staging slots, 16 in groups of 6", 16, 6,
+      {{"gate_up", FLYX_DT_GGML_Q4_K, 2048, 4096, true}, {"down", FLYX_DT_GGML_Q4_K, 64, 256, false}},
+      {{{0}, GroupProjection::gate_up}, {{1}, GroupProjection::down}}, true);
+
+  // Refusals: bf16 rows, MXFP4 with MXFP8 inputs, other strides, weights expert_mat uploaded.
+  {
+    std::vector<uint8_t> bf(4 * 8 * 64 * 2), mx(4 * 8 * 64 / 32 * 17), q4(4 * 8 * 256 / 256 * 144);
+    flyx_tensor_view vb{"bf16", FLYX_DT_BF16, 3, {4, 8, 64}, bf.data(), bf.size()};
+    flyx_tensor_view vm{"mxfp4", FLYX_DT_GGML_MXFP4, 3, {4, 8, 64}, mx.data(), mx.size()};
+    flyx_tensor_view vq{"q4k", FLYX_DT_GGML_Q4_K, 3, {4, 8, 256}, q4.data(), q4.size()};
+    flyx_weight ws[3] = {{&vb, nullptr, nullptr, FLYX_ACT_FORMAT},
+                         {&vm, nullptr, nullptr, FLYX_ACT_MXFP8},
+                         {&vq, nullptr, nullptr, FLYX_ACT_FORMAT}};
+    flyx_model_desc d{};
+    d.weights = ws;
+    d.n_weights = 3;
+    flyx_bmodel m;
+    WeightLoader loader(&m, d);
+    std::vector<uint8_t> obj(1 << 20);
+    auto refused = [&](int w, size_t data_stride, size_t scales_stride) {
+      ExpertDestination dest;
+      dest.data_stride = data_stride;
+      dest.scales_stride = scales_stride;
+      dest.groups = {{obj.data(), false, 0, 4, 0, 0, 0}};
+      try {
+        loader.expert_into({w}, dest);
+      } catch (const std::exception&) {
+        return true;
+      }
+      return false;
+    };
+    const ExpertLayout q = expert_layout(ws[2], true);
+    require(refused(0, 8 * 128, 0), "expert_into refuses bf16 rows");
+    require(refused(1, 8 * 2 * 16, 0), "expert_into refuses MXFP4 with MXFP8 inputs (E8M0 planes)");
+    require(refused(2, 8 * q.payload_row + 16, 8 * q.scales_row), "expert_into refuses other strides");
+    require(!refused(2, 8 * q.payload_row, 8 * q.scales_row), "expert_into takes the layout's strides");
+    std::shared_ptr<ColdMatrix> cold;
+    loader.expert_mat(2, 4, false, cold);
+    require(refused(2, 8 * q.payload_row, 8 * q.scales_row), "expert_into refuses weights expert_mat uploaded");
+    loader.finish();
+  }
+  std::printf("cuda_loader_test expert-into: ok\n");
+}
+
 }  // namespace flyx::cuda
 
 int main(int argc, char** argv) {
@@ -10543,6 +10773,7 @@ int main(int argc, char** argv) {
     staging_rollover();
     prefill_slab_zero_refused();
     expert_staging();
+    expert_group_delivery();
     mxfp4_pass_limits();
     wide_prefill_rules();
     bf16_pass_rules();

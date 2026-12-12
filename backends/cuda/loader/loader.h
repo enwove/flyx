@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/loader/expert_destination.h"
 #include "backends/cuda/loader/file_reads.h"
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/runtime/working_set.h"
@@ -159,6 +160,14 @@ class WeightLoader {
   // them elsewhere.
   ExpertMat expert_mat(const std::vector<int>& ws, int hot, bool mapped, std::shared_ptr<ColdMatrix>& cold,
                        bool pinned_archive = true, size_t layer_max_stride = 0, bool first_scales = false);
+  // The same packed experts (NVFP4 or GGML blocks, every expert of the layer, one weight or a stack as expert_mat's)
+  // laid straight into the paged expert_group objects `dest` names (expert_group_destination: paged_group_offsets'
+  // planes, each group's experts at its plane + (e - first) x stride, logical order), without a whole-layer plane:
+  // expert_mat's packing and file reads (queue them ahead with expert_ahead(ws, E, false)), the per-expert scales at
+  // rs_off.  Refuses bf16 rows, E8M0 planes, a load order other than the identity, a destination that does not take
+  // the packed layout (check_expert_destination) and weights expert_mat uploaded already; keeps nothing (a later
+  // expert_mat of ws reads the file again).  Host groups are written when it returns, device groups' copies done.
+  void expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales = false);
   // A 3D weight's per-expert scales: [E], 1 where it has none.
   std::vector<float> expert_scales(int w) const;
   void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
@@ -222,6 +231,19 @@ class WeightLoader {
     std::pair<size_t, size_t> part_run(size_t p, size_t r0, size_t r1) const;
   };
   ExpertCopy expert_copy(const std::vector<int>& ws, int hot, bool mapped) const;
+  // A stack's parts checked against its first (one dtype, expert count, width and scale): each one's rows an expert
+  // and its view.
+  void expert_parts(const std::vector<int>& ws, bool first_scales, std::vector<size_t>& part_rows,
+                    std::vector<const flyx_tensor_view*>& part_views);
+  // Where a staging slot's packed rows r0 .. r0 + nr - 1 go: payloads, scales (null where none) and E8M0 exponents
+  // (null where none) in the slot, copied by the sink before the slot is reused (ordered on `st`, or done on return).
+  using ExpertChunkSink = std::function<void(size_t r0, size_t nr, const uint8_t* payload, const uint8_t* scales,
+                                             const uint8_t* e8, cudaStream_t st)>;
+  // copy's NVFP4 or GGML-block rows packed a slot at a time from the core's reads (or the mapping), each slot to sink:
+  // expert_mat's and expert_into's one packing.
+  void pack_expert_chunks(const std::vector<int>& ws, const ExpertCopy& copy, const ExpertLayout& layout,
+                          const std::vector<size_t>& part_rows,
+                          const std::vector<const flyx_tensor_view*>& part_views, const ExpertChunkSink& sink);
   // reads_.ahead of each chunk (a stack's: of each part's run of it), where c.reads()
   void queue_expert_reads(const ExpertCopy& c);
   Lin pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out, const std::vector<RowOrder>& orders);
