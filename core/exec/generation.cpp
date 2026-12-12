@@ -2134,7 +2134,9 @@ plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
   in.begin = pos_;
   in.end = n_;
   in.align = std::max(align, 1);
-  in.explicit_chunk = e_->options().prefill_chunk;
+  // The bench override belongs to this generation. Lowering the engine's row buffers does not change
+  // its load options, and the unified planner prices and binds the passes from these inputs.
+  in.explicit_chunk = req_.prefill_chunk_override > 0 ? req_.prefill_chunk_override : e_->options().prefill_chunk;
   in.base_chunk = e_->prefill_base();
   in.prefill_snapshot = api_->prefill_snapshot != nullptr;
   in.fresh_cut = fresh_.cut;

@@ -2116,6 +2116,31 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
         check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
                                             " passes: the device table's last logits bit for bit");
     }
+    if (tier == FLYX_PLE_GPU) {
+      // Observe actual pass boundaries, not the requested chunk printed by bench. A fresh session still
+      // shares the engine and its plans, so the following request also catches a leaked override.
+      auto run = [&](int width, int& widest) {
+        auto req = make_text_req(std::vector<int32_t>(prompt.begin(), prompt.begin() + 153), 4, false);
+        req.prefix_reuse = false;
+        req.prefill_chunk_override = width;
+        int prior = 0;
+        req.on_prefill = [&](int done, int) {
+          widest = std::max(widest, done - prior);
+          prior = done;
+        };
+        auto ids = fresh_generate(engine, req);
+        check(prior == 153, "per-request prefill reports the full prompt");
+        return ids;
+      };
+      int normal = 0, forced = 0, restored = 0;
+      const auto plain = run(0, normal);
+      const auto limited = run(64, forced);
+      const auto after = run(0, restored);
+      check(normal > 64 && restored > 64 && forced > 0 && forced <= 64,
+            "the unified pass split honors only this request's chunk (before, limited, after: " +
+                std::to_string(normal) + ", " + std::to_string(forced) + ", " + std::to_string(restored) + ")");
+      check(!plain.empty() && plain == limited && plain == after, "a per-request prefill width preserves the tokens");
+    }
   }
 }
 
