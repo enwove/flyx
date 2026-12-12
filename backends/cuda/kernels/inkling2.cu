@@ -5418,8 +5418,8 @@ __device__ __forceinline__ void rel_round_keys(RelRoundHead (&head)[3], const fl
 // the key after them (rel_round_span), and the warps that finish it merge its far partials after these
 // (rel_round_output); where the launch is a programmatic dependent of the far kernel's, they wait for that kernel
 // first (pdl_wait).
-// Everything a block reads before that wait is written before the far kernel starts (dispatch_rel_attention: the
-// far kernel is an ordinary launch after the prep), and the far partials are read after it alone.
+// Everything a block reads before that wait is written before the far kernel starts (launch_rel_round: the far
+// kernel is an ordinary launch after the prep), and the far partials are read after it alone.
 template <bool FP8, bool Lean>
 __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float* r_q, const KvRef& kv,
                                                     const float* rel_bias, const float* sink, int ld_sink,
@@ -5652,7 +5652,7 @@ __device__ __forceinline__ void rel_round_gqa_block(const float* q, const float*
   }
   __syncthreads();
   if (finish && warp < heads) {
-    // Launched abreast of the far kernel (dispatch_rel_attention), the row's far partials are complete once that
+    // Launched abreast of the far kernel (launch_rel_round), the row's far partials are complete once that
     // kernel is: no other block of this one waits.
     pdl_wait();
     rel_round_output(part, gate, ld_gate, nh, row, kvh * heads + warp, splits, used, round_far.part, span.far_used, out,
@@ -6064,31 +6064,47 @@ bool launch_rel_flash(const float* q, const float* r, KvRef kv, const float* rel
   return true;
 }
 
+// The query heads a KV head serves that the grouped kernels (k_rel_attention_gqa, k_rel_attention_gqa_seqs) are
+// compiled for: 1..4, and 6 and 8 at HD <= 128.  Calls launch(std::integral_constant<int, G>{}) where nh / nkv is
+// one of them, and says whether it was.
+template <int HD, class Launcher>
+bool rel_gqa_group(int nh, int nkv, Launcher&& launch) {
+  if (nkv <= 0 || nh % nkv != 0) return false;
+  switch (nh / nkv) {
+    case 1: launch(std::integral_constant<int, 1>{}); return true;
+    case 2: launch(std::integral_constant<int, 2>{}); return true;
+    case 3: launch(std::integral_constant<int, 3>{}); return true;
+    case 4: launch(std::integral_constant<int, 4>{}); return true;
+  }
+  if constexpr (HD <= 128) {
+    switch (nh / nkv) {
+      case 6: launch(std::integral_constant<int, 6>{}); return true;
+      case 8: launch(std::integral_constant<int, 8>{}); return true;
+    }
+  }
+  return false;
+}
+
+// The splits of the per-head and grouped kernels (k_rel_attention_split, k_rel_attention_gqa and their _seqs): the
+// caller's, at most kAttnCoresSplits.
+int rel_attention_splits(int splits) { return std::min(std::max(1, splits), kAttnCoresSplits); }
+
 template <int HD>
 bool launch_rel_gqa(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink, int ld_sink,
                     int nh, int nkv, int d_rel, int rel_extent, int window, int rows, float scale, const DevParams* P,
                     float* partial, int eff_splits, cudaStream_t st, int pos_add, int k_lo, int k_hi) {
-  if (nkv <= 0 || nh % nkv != 0) return false;
-  const int G = nh / nkv;
   const dim3 grid(rows, nkv, eff_splits);
-#define FLYX_REL_GQA(G_)                                                                                               \
-  if (G == (G_)) {                                                                                                     \
-    if (kv.fp8())                                                                                                      \
-      k_rel_attention_gqa<HD, G_, true><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,       \
-                                                              rel_extent, window, scale, P, partial, pos_add,          \
-                                                              eff_splits, k_lo, k_hi);                                 \
-    else                                                                                                               \
-      k_rel_attention_gqa<HD, G_, false><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,      \
-                                                               rel_extent, window, scale, P, partial, pos_add,         \
-                                                               eff_splits, k_lo, k_hi);                                \
-    return true;                                                                                                       \
-  }
-  FLYX_REL_GQA(1) FLYX_REL_GQA(2) FLYX_REL_GQA(3) FLYX_REL_GQA(4)
-  if constexpr (HD <= 128) {
-    FLYX_REL_GQA(6) FLYX_REL_GQA(8)
-  }
-#undef FLYX_REL_GQA
-  return false;
+  return rel_gqa_group<HD>(nh, nkv, [&](auto group) {
+    constexpr int G = decltype(group)::value;
+    if (kv.fp8())
+      k_rel_attention_gqa<HD, G, true><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,
+                                                             rel_extent, window, scale, P, partial, pos_add,
+                                                             eff_splits, k_lo, k_hi);
+    else
+      k_rel_attention_gqa<HD, G, false><<<grid, 128, 0, st>>>(q, r, kv, rel_bias, sink, ld_sink, nh, nkv, d_rel,
+                                                              rel_extent, window, scale, P, partial, pos_add,
+                                                              eff_splits, k_lo, k_hi);
+  });
 }
 
 // k_rel_round_gqa's split cap, fixed whatever the GPU and the rows of a launch (up to 2 splits/lane in
@@ -6113,29 +6129,6 @@ int rel_round_far_least(const Launch& L, bool slot_a_position, int rel_extent, i
              ? std::max(0, opts(L).attn_round_far)
              : 0;
 }
-// The far kernel's launch before the near kernel's on the same stream, and what the near kernel takes of it.
-template <bool FP8>
-RelRoundFar launch_rel_round_far(const float* q, const KvRef& kv, const float* sink, int ld_sink, int nh, int nkv,
-                                 int rel_extent, int rows, float scale, const DevParams* P, int pos_add,
-                                 float* partial, int slots, int least, const Launch& L) {
-  if (least <= 0) return {nullptr, 0};
-  const RelRoundFar round_far{partial + attention_partial_floats(rows, nh, 128, slots), least};
-  k_rel_round_far<FP8><<<dim3(ceil_div(rows, kRelRoundFarRows), nkv, kRelRoundFarSplits), rel_round_far_threads(FP8),
-                         rel_round_far_smem(), L.st>>>(q, kv, sink, ld_sink, nh, nkv, rel_extent, scale, P, pos_add,
-                                                       round_far, rows);
-  return round_far;
-}
-template <bool FP8>
-RelRoundFar launch_rel_round_far_seqs(const RelSeq* seqs, const float* q, const float* sink, int ld_sink, int nh,
-                                      int nkv, int rel_extent, int rows, float scale, float* partial, int slots,
-                                      int least, const Launch& L) {
-  if (least <= 0) return {nullptr, 0};
-  const RelRoundFar round_far{partial + attention_partial_floats(rows, nh, 128, slots), least};
-  k_rel_round_far_seqs<FP8><<<dim3(rows, nkv, kRelRoundFarSplits), rel_round_far_threads(FP8), rel_round_far_smem(),
-                              L.st>>>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, scale, round_far);
-  return round_far;
-}
-
 // Whether the lean key loop takes a cache: its slots step from one key of a warp to its next (a slot a position; or
 // a ring without a sink that no step of a split laps).  Other caches take the loop with its tests.
 bool rel_round_steps(const KvRef& kv, int slots) {
@@ -6199,8 +6192,7 @@ RelRoundCtas rel_round_ctas(const Launch& L, bool fp8, bool lean, int rows, int 
 // The near splits of a round's launch (k_rel_round_gqa): the caller's, at most kAttnRelMaxSplits.
 int rel_round_slots(int splits) { return std::min(std::max(1, splits), kAttnRelMaxSplits); }
 
-// What a launch of the grouped round kernel settles on the host before its kernels go out, the same for one
-// sequence's rows (dispatch_rel_attention) and for the rows of several (dispatch_rel_attention_seqs): the near
+// What a launch of the grouped round kernel settles on the host before its kernels go out (launch_rel_round): the near
 // splits; the counters its blocks merge a row by; whether the key loop is the lean one; the blocks a row's splits
 // are dealt over and the grid; and the far rule's `least` (rel_round_far_least).  steps: the launch's caches take
 // the lean key loop (rel_round_steps); slot_a_position: none of them is a ring.
@@ -6235,6 +6227,68 @@ RelRoundLaunch rel_round_launch(const Launch& L, bool fp8, bool steps, bool slot
   return s;
 }
 
+// Whose rows a round's launch of the grouped round kernels runs (launch_rel_round): one sequence's (its cache, and P
+// and pos_add for where its rows sit) or those of several (the table `seqs`, device memory, says whose a row is).
+struct RelRowsOfOne {
+  KvRef kv;
+  const DevParams* P;
+  int pos_add;
+};
+struct RelRowsOfSeqs {
+  const RelSeq* seqs;
+};
+
+// A round's launch at the grouped round kernels' head shape (rel_round_shape), one body for one sequence's rows and
+// for the rows of several: the far kernel where the far rule takes the launch (an ordinary launch, before the near
+// kernel's on the same stream), the near kernel (abreast of it where RelRoundLaunch::abreast), and the combine
+// kernel where the launch has no counters.  steps: the launch's caches take the lean key loop (rel_round_steps);
+// slot_a_position: none of them is a ring.
+template <class Rows>
+void launch_rel_round(const Rows& who, bool fp8, bool steps, bool slot_a_position, const float* q, const float* r,
+                      const float* rel_bias, const float* sink, int ld_sink, const float* gate, int ld_gate, int nh,
+                      int nkv, int rel_extent, int window, int rows, float scale, float* partial, int splits,
+                      const Out& dst, int ld_out, const Launch& L) {
+  constexpr bool several = std::is_same_v<Rows, RelRowsOfSeqs>;
+  const RelRoundLaunch rl = rel_round_launch(L, fp8, steps, slot_a_position, rows, nkv, rel_extent, window, splits);
+  RelRoundFar round_far{nullptr, 0};
+  if (rl.least > 0) {
+    round_far = {partial + attention_partial_floats(rows, nh, 128, rl.slots), rl.least};
+    const int threads = rel_round_far_threads(fp8);
+    if constexpr (several) {
+      const auto far_kernel = fp8 ? k_rel_round_far_seqs<true> : k_rel_round_far_seqs<false>;
+      far_kernel<<<dim3(rows, nkv, kRelRoundFarSplits), threads, rel_round_far_smem(), L.st>>>(
+          who.seqs, q, sink, ld_sink, nh, nkv, rel_extent, scale, round_far);
+    } else {
+      const auto far_kernel = fp8 ? k_rel_round_far<true> : k_rel_round_far<false>;
+      far_kernel<<<dim3(ceil_div(rows, kRelRoundFarRows), nkv, kRelRoundFarSplits), threads, rel_round_far_smem(),
+                   L.st>>>(q, who.kv, sink, ld_sink, nh, nkv, rel_extent, scale, who.P, who.pos_add, round_far, rows);
+    }
+  }
+  const bool abreast = rl.abreast(round_far, L);
+  const dim3 block(32 * kRelRoundWarps);
+  if constexpr (several) {
+    const auto near_kernel = fp8 ? (rl.lean ? k_rel_round_gqa_seqs<true, true> : k_rel_round_gqa_seqs<true, false>)
+                                 : (rl.lean ? k_rel_round_gqa_seqs<false, true> : k_rel_round_gqa_seqs<false, false>);
+    launch_dependent_if(abreast, near_kernel, rl.grid, block, 0, -1, L.st, who.seqs, q, r, rel_bias, sink, ld_sink,
+                        gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, rl.slots, rl.counts, dst, ld_out,
+                        rl.dealt, round_far);
+  } else {
+    const auto near_kernel = fp8 ? (rl.lean ? k_rel_round_gqa<true, true> : k_rel_round_gqa<true, false>)
+                                 : (rl.lean ? k_rel_round_gqa<false, true> : k_rel_round_gqa<false, false>);
+    launch_dependent_if(abreast, near_kernel, rl.grid, block, 0, -1, L.st, q, r, who.kv, rel_bias, sink, ld_sink, gate,
+                        ld_gate, nh, nkv, rel_extent, window, scale, who.P, who.pos_add, partial, rl.slots, rl.counts,
+                        dst, ld_out, rl.dealt, round_far);
+  }
+  if (!rl.counts) {
+    if constexpr (several)
+      k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(who.seqs, partial, gate, ld_gate, nh, rel_extent,
+                                                                 window, rl.slots, round_far, dst, ld_out);
+    else
+      k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, rel_extent, window, rl.slots,
+                                                            who.P, who.pos_add, round_far, dst, ld_out);
+  }
+}
+
 template <int HD>
 void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const float* rel_bias, const float* sink,
                             int ld_sink, const float* gate, int ld_gate, int nh, int nkv, int d_rel, int rel_extent,
@@ -6252,37 +6306,16 @@ void dispatch_rel_attention(const float* q, const float* r, KvRef kv, const floa
     if (ok) return;
     if (q8) throw std::invalid_argument("rel_attention: 8-bit output rows of a prompt pass need the flash kernel");
   }
-  const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
+  const int eff_splits = rel_attention_splits(splits);
   const int k_lo = win.state ? win.k_lo : 0;
   const int k_hi = win.state ? win.k_hi : INT_MAX;
   const Out dst = (!win.state || win.last) ? (out ? Out{out, nullptr, nullptr} : split_out(L, rows, nh * HD, q8))
                                            : Out{nullptr, nullptr, nullptr};
   if constexpr (HD == 128) {
     if (!win.state && rel_round_shape(L, HD, nh, nkv, d_rel)) {
-      const RelRoundLaunch rl =
-          rel_round_launch(L, kv.fp8(), rel_round_steps(kv, rel_round_slots(splits)), kv.ring <= 0, rows, nkv,
-                           rel_extent, window, splits);
-      const RelRoundFar round_far =
-          kv.fp8() ? launch_rel_round_far<true>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add,
-                                                partial, rl.slots, rl.least, L)
-                   : launch_rel_round_far<false>(q, kv, sink, ld_sink, nh, nkv, rel_extent, rows, scale, P, pos_add,
-                                                 partial, rl.slots, rl.least, L);
-      const bool abreast = rl.abreast(round_far, L);
-#define FLYX_REL_ROUND(FP8_, LEAN_)                                                                                    \
-  launch_dependent_if(abreast, k_rel_round_gqa<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, -1, L.st, q, r,    \
-                      kv, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, P, pos_add,      \
-                      partial, rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
-      if (kv.fp8()) {
-        if (rl.lean) FLYX_REL_ROUND(true, true);
-        else FLYX_REL_ROUND(true, false);
-      } else {
-        if (rl.lean) FLYX_REL_ROUND(false, true);
-        else FLYX_REL_ROUND(false, false);
-      }
-#undef FLYX_REL_ROUND
-      if (!rl.counts)
-        k_rel_round_combine<<<dim3(nkv, rows), 96, 0, L.st>>>(partial, gate, ld_gate, nh, rel_extent, window, rl.slots,
-                                                              P, pos_add, round_far, dst, ld_out);
+      launch_rel_round(RelRowsOfOne{kv, P, pos_add}, kv.fp8(), rel_round_steps(kv, rel_round_slots(splits)),
+                       kv.ring <= 0, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, rows,
+                       scale, partial, splits, dst, ld_out, L);
       return;
     }
   }
@@ -6317,27 +6350,17 @@ template <int HD>
 bool launch_rel_gqa_seqs(const RelSeq* seqs, bool fp8, const float* q, const float* r, const float* rel_bias,
                          const float* sink, int ld_sink, int nh, int nkv, int d_rel, int rel_extent, int window,
                          int rows, float scale, float* partial, int eff_splits, cudaStream_t st) {
-  if (nkv <= 0 || nh % nkv != 0) return false;
-  const int G = nh / nkv;
   const dim3 grid(rows, nkv, eff_splits);
-#define FLYX_REL_GQA_SEQS(G_)                                                                                         \
-  if (G == (G_)) {                                                                                                    \
-    if (fp8)                                                                                                          \
-      k_rel_attention_gqa_seqs<HD, G_, true><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv,      \
-                                                                   d_rel, rel_extent, window, scale, partial,         \
-                                                                   eff_splits);                                       \
-    else                                                                                                              \
-      k_rel_attention_gqa_seqs<HD, G_, false><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv,     \
-                                                                    d_rel, rel_extent, window, scale, partial,        \
-                                                                    eff_splits);                                      \
-    return true;                                                                                                      \
-  }
-  FLYX_REL_GQA_SEQS(1) FLYX_REL_GQA_SEQS(2) FLYX_REL_GQA_SEQS(3) FLYX_REL_GQA_SEQS(4)
-  if constexpr (HD <= 128) {
-    FLYX_REL_GQA_SEQS(6) FLYX_REL_GQA_SEQS(8)
-  }
-#undef FLYX_REL_GQA_SEQS
-  return false;
+  return rel_gqa_group<HD>(nh, nkv, [&](auto group) {
+    constexpr int G = decltype(group)::value;
+    if (fp8)
+      k_rel_attention_gqa_seqs<HD, G, true><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv, d_rel,
+                                                                  rel_extent, window, scale, partial, eff_splits);
+    else
+      k_rel_attention_gqa_seqs<HD, G, false><<<grid, 128, 0, st>>>(seqs, q, r, rel_bias, sink, ld_sink, nh, nkv,
+                                                                   d_rel, rel_extent, window, scale, partial,
+                                                                   eff_splits);
+  });
 }
 
 // dispatch_rel_attention's kernels for a round's rows (no prompt pass's, no key windows), each a launch for the
@@ -6349,35 +6372,14 @@ void dispatch_rel_attention_seqs(const RelSeq* seqs, bool fp8, const float* q, c
                                  int d_rel, int rel_extent, int window, int rows, float scale, float* out, int ld_out,
                                  float* partial, int splits, const Launch& L, bool q8, bool steps,
                                  bool slot_a_position) {
-  const int eff_splits = std::min(std::max(1, splits), kAttnCoresSplits);
+  const int eff_splits = rel_attention_splits(splits);
   Out dst{};
   if (out) dst.y = out;
   else dst = split_out(L, rows, nh * HD, q8);
   if constexpr (HD == 128) {
     if (rel_round_shape(L, HD, nh, nkv, d_rel)) {
-      const RelRoundLaunch rl =
-          rel_round_launch(L, fp8, steps, slot_a_position, rows, nkv, rel_extent, window, splits);
-      const RelRoundFar round_far =
-          fp8 ? launch_rel_round_far_seqs<true>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows, scale, partial,
-                                                rl.slots, rl.least, L)
-              : launch_rel_round_far_seqs<false>(seqs, q, sink, ld_sink, nh, nkv, rel_extent, rows, scale, partial,
-                                                 rl.slots, rl.least, L);
-      const bool abreast = rl.abreast(round_far, L);
-#define FLYX_REL_ROUND_SEQS(FP8_, LEAN_)                                                                               \
-  launch_dependent_if(abreast, k_rel_round_gqa_seqs<FP8_, LEAN_>, rl.grid, dim3(32 * kRelRoundWarps), 0, -1, L.st,     \
-                      seqs, q, r, rel_bias, sink, ld_sink, gate, ld_gate, nh, nkv, rel_extent, window, scale, partial, \
-                      rl.slots, rl.counts, dst, ld_out, rl.dealt, round_far)
-      if (fp8) {
-        if (rl.lean) FLYX_REL_ROUND_SEQS(true, true);
-        else FLYX_REL_ROUND_SEQS(true, false);
-      } else {
-        if (rl.lean) FLYX_REL_ROUND_SEQS(false, true);
-        else FLYX_REL_ROUND_SEQS(false, false);
-      }
-#undef FLYX_REL_ROUND_SEQS
-      if (!rl.counts)
-        k_rel_round_combine_seqs<<<dim3(nkv, rows), 96, 0, L.st>>>(seqs, partial, gate, ld_gate, nh, rel_extent,
-                                                                   window, rl.slots, round_far, dst, ld_out);
+      launch_rel_round(RelRowsOfSeqs{seqs}, fp8, steps, slot_a_position, q, r, rel_bias, sink, ld_sink, gate, ld_gate,
+                       nh, nkv, rel_extent, window, rows, scale, partial, splits, dst, ld_out, L);
       return;
     }
   }
