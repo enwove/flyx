@@ -1,0 +1,345 @@
+{
+ "device": "NVIDIA RTX PRO 6000 Blackwell Server Edition, 97887 MiB, 620.70.06, 5, 16",
+ "platform": "linux",
+ "model": "Inkling-2-Mini-UD-IQ2_XXS.gguf",
+ "ctx": 32768,
+ "budget_gb": 4.7,
+ "common_args": [
+  "--no-spec",
+  "--ctx",
+  "32768",
+  "--vram-reserve",
+  "97.33"
+ ],
+ "r0": {
+  "experts": 22,
+  "n_experts": 128,
+  "width": 1024,
+  "moves": [
+   {
+    "from": 21,
+    "to": 20,
+    "pages": 20,
+    "ms": 20.8
+   },
+   {
+    "from": 20,
+    "to": 19,
+    "pages": 10,
+    "ms": 13.4
+   },
+   {
+    "from": 19,
+    "to": 18,
+    "pages": 19,
+    "ms": 35.0
+   },
+   {
+    "from": 18,
+    "to": 17,
+    "pages": 13,
+    "ms": 15.1
+   },
+   {
+    "from": 17,
+    "to": 16,
+    "pages": 14,
+    "ms": 23.2
+   },
+   {
+    "from": 16,
+    "to": 15,
+    "pages": 15,
+    "ms": 13.9
+   },
+   {
+    "from": 15,
+    "to": 14,
+    "pages": 28,
+    "ms": 25.4
+   },
+   {
+    "from": 14,
+    "to": 13,
+    "pages": 3,
+    "ms": 2.6
+   },
+   {
+    "from": 13,
+    "to": 12,
+    "pages": 16,
+    "ms": 12.2
+   },
+   {
+    "from": 12,
+    "to": 11,
+    "pages": 21,
+    "ms": 18.3
+   },
+   {
+    "from": 11,
+    "to": 10,
+    "pages": 4,
+    "ms": 3.9
+   },
+   {
+    "from": 10,
+    "to": 9,
+    "pages": 11,
+    "ms": 9.2
+   },
+   {
+    "from": 9,
+    "to": 8,
+    "pages": 11,
+    "ms": 9.1
+   },
+   {
+    "from": 8,
+    "to": 7,
+    "pages": 22,
+    "ms": 17.9
+   },
+   {
+    "from": 7,
+    "to": 6,
+    "pages": 8,
+    "ms": 13.0
+   },
+   {
+    "from": 6,
+    "to": 5,
+    "pages": 10,
+    "ms": 8.3
+   },
+   {
+    "from": 5,
+    "to": 4,
+    "pages": 22,
+    "ms": 27.7
+   },
+   {
+    "from": 4,
+    "to": 3,
+    "pages": 7,
+    "ms": 6.2
+   },
+   {
+    "from": 3,
+    "to": 2,
+    "pages": 21,
+    "ms": 22.3
+   },
+   {
+    "from": 2,
+    "to": 1,
+    "pages": 56,
+    "ms": 47.0
+   },
+   {
+    "from": 1,
+    "to": 0,
+    "pages": 0,
+    "ms": 0.1
+   },
+   {
+    "from": 0,
+    "to": 22,
+    "pages": 353,
+    "ms": 237.2
+   },
+   {
+    "from": 22,
+    "to": 10,
+    "pages": 185,
+    "ms": 160.2
+   },
+   {
+    "from": 10,
+    "to": 22,
+    "pages": 185,
+    "ms": 114.2
+   }
+  ],
+  "down_ms_per_expert": 15.296969696969697,
+  "up_ms_per_expert": 10.335294117647058
+ },
+ "states": [
+  {
+   "experts": 22,
+   "width": 1024,
+   "refused": false,
+   "seconds": 33.38348054885864,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 3606.3807984999985,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 201.08336950000012,
+   "dec_long_ms": 18.026928933333323,
+   "dec_short_ms": 16.621256531372552
+  },
+  {
+   "experts": 22,
+   "width": 2048,
+   "refused": true
+  },
+  {
+   "experts": 22,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 22,
+   "width": 8192,
+   "refused": true
+  },
+  {
+   "experts": 16,
+   "width": 1024,
+   "refused": false,
+   "seconds": 32.071189165115356,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 3783.1129569999976,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 214.6964919999955,
+   "dec_long_ms": 18.33353626666666,
+   "dec_short_ms": 17.465221896078425
+  },
+  {
+   "experts": 16,
+   "width": 2048,
+   "refused": true
+  },
+  {
+   "experts": 16,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 16,
+   "width": 8192,
+   "refused": true
+  },
+  {
+   "experts": 11,
+   "width": 1024,
+   "refused": false,
+   "seconds": 34.40273380279541,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 4009.7470450000037,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 229.43704550000257,
+   "dec_long_ms": 19.87501040980395,
+   "dec_short_ms": 19.24991646862746
+  },
+  {
+   "experts": 11,
+   "width": 2048,
+   "refused": true
+  },
+  {
+   "experts": 11,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 11,
+   "width": 8192,
+   "refused": true
+  },
+  {
+   "experts": 8,
+   "width": 1024,
+   "refused": false,
+   "seconds": 35.62018299102783,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 4113.261811500008,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 236.2776925000071,
+   "dec_long_ms": 20.993348880392197,
+   "dec_short_ms": 20.50607727843139
+  },
+  {
+   "experts": 8,
+   "width": 2048,
+   "refused": true
+  },
+  {
+   "experts": 8,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 8,
+   "width": 8192,
+   "refused": true
+  },
+  {
+   "experts": 5,
+   "width": 1024,
+   "refused": false,
+   "seconds": 37.060975790023804,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 4261.5784570000105,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 245.02768850000575,
+   "dec_long_ms": 22.142118007843166,
+   "dec_short_ms": 21.617545164705884
+  },
+  {
+   "experts": 5,
+   "width": 2048,
+   "refused": false,
+   "seconds": 33.40678548812866,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 2260.8104549999844,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 245.56609300000127,
+   "dec_long_ms": 22.335549715686334,
+   "dec_short_ms": 21.616780307843214
+  },
+  {
+   "experts": 5,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 5,
+   "width": 8192,
+   "refused": true
+  },
+  {
+   "experts": 0,
+   "width": 1024,
+   "refused": false,
+   "seconds": 43.44950771331787,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 4625.026531500014,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 263.7921619999979,
+   "dec_long_ms": 27.593843582352992,
+   "dec_short_ms": 26.658132450980382
+  },
+  {
+   "experts": 0,
+   "width": 2048,
+   "refused": false,
+   "seconds": 40.96863341331482,
+   "doc_L": 17224.0,
+   "doc_prefill_ms": 2413.6101074999897,
+   "chat_L": 26.5,
+   "chat_prefill_ms": 264.34003200000734,
+   "dec_long_ms": 27.55463707254898,
+   "dec_short_ms": 26.755317200000135
+  },
+  {
+   "experts": 0,
+   "width": 4096,
+   "refused": true
+  },
+  {
+   "experts": 0,
+   "width": 8192,
+   "refused": true
+  }
+ ]
+}
