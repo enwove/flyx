@@ -46,14 +46,6 @@ void round_in(In in, double* row, int K) {
   else ops::round_a16h(row, K);
 }
 
-template <class T>
-T* up_plane(const std::vector<T>& v) {
-  if (v.empty()) return nullptr;
-  T* d = dev<T>(v.size());
-  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return d;
-}
-
 // E MXFP4 experts [N][K] from the file's blocks raw, taking inputs as `in` says, in the planes the loader makes
 // (WeightLoader::expert_mat, ExpertLayout): the codes; the blocks' binary16 scales but where every pass takes MXFP8
 // inputs; their E8M0 exponents where passes take MXFP8 inputs.  So a kernel that read a plane the loader leaves out

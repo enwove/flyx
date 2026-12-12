@@ -124,6 +124,14 @@ inline kv16* up_f16(const Vec& v) {
   CK(cudaMemcpy(p, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
   return p;
 }
+// A host vector's elements on the device as they are (nullptr for none: a plane the kernel must not read).
+template <class T>
+T* up_plane(const std::vector<T>& v) {
+  if (v.empty()) return nullptr;
+  T* d = dev<T>(v.size());
+  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+  return d;
+}
 inline Vec down(const float* p, size_t n) {
   CK(cudaDeviceSynchronize());
   std::vector<float> f(n);

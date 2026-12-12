@@ -9574,17 +9574,6 @@ void test_inkling2_rel_round_far() {
   }
 }
 
-namespace {
-
-template <class T>
-T* up_raw(const std::vector<T>& v) {
-  T* d = dev<T>(v.size());
-  CK(cudaMemcpy(d, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return d;
-}
-
-}  // namespace
-
 // accept_seqs: the accepts of a round's sequences in one launch against accept a sequence, byte for byte: each
 // sequence's parameters, its ring's entries and its reply's counts.  Chain rounds of 0 to 15 drafts (a plain round's
 // accept too), all, some and none of them accepted, a stop token among the choices, a reply at its limit, a
@@ -9648,23 +9637,23 @@ void test_inkling2_accept_seqs() {
       for (int i = 0; i < n; ++i) {
         const Spec& q = specs[size_t(i)];
         State& d = st[copy][i];
-        d.P = up_raw(std::vector<DevParams>{q.p});
-        d.G = up_raw(std::vector<DevGen>{q.g});
-        d.drafts = up_raw(q.drafts);
-        d.choice = up_raw(q.choice);
+        d.P = up_plane(std::vector<DevParams>{q.p});
+        d.G = up_plane(std::vector<DevGen>{q.g});
+        d.drafts = up_plane(q.drafts);
+        d.choice = up_plane(q.choice);
         std::vector<int> count(kVocab, 0), seen(kVocab, -1), n_seen{2};
         count[size_t(q.choice[0])] = 2;  // a reply that has two tokens already
         seen[0] = q.choice[0];
         count[88] = 1;
         seen[1] = 88;
         if (q.choice[0] == 88) count[88] = 3, n_seen[0] = 1;
-        d.count = up_raw(count);
-        d.seen = up_raw(seen);
-        d.n_seen = up_raw(n_seen);
+        d.count = up_plane(count);
+        d.seen = up_plane(seen);
+        d.n_seen = up_plane(n_seen);
         d.ring = dev<flyx_round_result>(kRing);
         CK(cudaMemcpy(d.ring, ring0.data(), ring0.size(), cudaMemcpyHostToDevice));
-        d.prob = up_raw(conf0);
-        d.margin = up_raw(conf0);
+        d.prob = up_plane(conf0);
+        d.margin = up_plane(conf0);
       }
     std::vector<AcceptSeq> table(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -9764,21 +9753,21 @@ void test_inkling2_shortconv_fold_seqs() {
       p.last_n = (i * 7 + n) % kReplayRows;  // 0 .. 15 drafts accepted: 1 .. 16 rows
       p.position = 60 + 11 * i;
       p.noop = n > 1 && i == 2;
-      P[size_t(i)] = up_raw(std::vector<DevParams>{p});
+      P[size_t(i)] = up_plane(std::vector<DevParams>{p});
       for (int l = 0; l < kLayers; ++l) {
         win0[size_t(i) * kLayers + l] = as_f32(randv(win_floats, 0.5));
         rep0[size_t(i) * kLayers + l] = as_f32(randv(rep_floats, 0.4));
-        d_rep[size_t(i) * kLayers + l] = up_raw(rep0[size_t(i) * kLayers + l]);
+        d_rep[size_t(i) * kLayers + l] = up_plane(rep0[size_t(i) * kLayers + l]);
       }
     }
     for (int copy : {0, 1})
       for (int i = 0; i < n; ++i) {
         std::vector<ShortConvLayer> layers(kLayers);
         for (int l = 0; l < kLayers; ++l) {
-          d_win[copy].push_back(up_raw(win0[size_t(i) * kLayers + l]));
+          d_win[copy].push_back(up_plane(win0[size_t(i) * kLayers + l]));
           layers[size_t(l)] = {d_win[copy].back(), d_rep[size_t(i) * kLayers + l]};
         }
-        d_layers[copy].push_back(up_raw(layers));
+        d_layers[copy].push_back(up_plane(layers));
       }
     std::vector<FoldSeq> table(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
@@ -9873,10 +9862,10 @@ void test_inkling2_context_seqs() {
           p.position = p.start + 1 + i % 3;
           p.round = 3 + i;
           p.noop = n > 2 && i == 1;
-          P[size_t(i)] = up_raw(std::vector<DevParams>{p});
+          P[size_t(i)] = up_plane(std::vector<DevParams>{p});
           ring_of[size_t(i)] = i % 3 == 2 ? 24 : 0;  // a ring of 24 cells, or a slot a position
           for (int copy : {0, 1}) {
-            d_hring[copy][i] = up_raw(hring0);
+            d_hring[copy][i] = up_plane(hring0);
             dK[copy][i] = up_f16(cache0);
             dV[copy][i] = up_f16(cache0);
           }
