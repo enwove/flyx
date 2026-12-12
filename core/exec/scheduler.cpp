@@ -920,9 +920,8 @@ void Scheduler::advance_all() {
 // average).
 double Scheduler::turn_ms() const { return turn_host_ms_ + 0.5 * sleep_ms_; }
 
-// Every running generation's next round, jointly scheduled across sessions into batches of at most the rows a
-// round of several sessions of the model takes (Engine::batch_rows(); core/speculation/batch_schedule.h). In step:
-// they go out when every generation in its round
+// Every running generation's next round, jointly scheduled across sessions into batches of at most
+// batch_row_limit's rows (core/speculation/batch_schedule.h). In step: they go out when every generation in its round
 // phase has one to launch (one whose rounds in flight are at its limit reads one soon), so they share rounds rather
 // than each keeping its own two in flight at its own times.
 bool Scheduler::launch_rounds() {
@@ -979,8 +978,7 @@ bool Scheduler::launch_rounds() {
     return false;
   }
   batch_cost_.set_turn(turn_ms());
-  // (The fused prices of FLYX_USE_NEW_PLANNER price rounds of FLYX_MAX_ROWS rows at most, and refuse wider ones.)
-  const int most_rows = new_planner ? FLYX_MAX_ROWS : engine_->batch_rows();
+  const int most_rows = batch_row_limit(batch_cost_, engine_->batch_rows());
   plan::NoPlanReason batch_refusal = plan::NoPlanReason::none;
   const auto batches = plan_batches(batch_cost_, batch_cands_, most_rows, &batch_pick_scratch_, &batch_refusal);
   if (batch_refusal != plan::NoPlanReason::none) {

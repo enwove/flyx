@@ -114,10 +114,15 @@ struct ScheduledBatch {
 // of several sequences take (a backend refuses a call of more).
 inline constexpr int kBatchSessions = FLYX_MAX_ROWS;
 
+// The rows a batch holds at most where the backend's rounds of several sessions take `backend_rows` rows in all
+// (Engine::batch_rows: FLYX_MAX_ROWS to FLYX_MAX_WIDE_ROWS, a session's own round FLYX_MAX_ROWS at most): those, but
+// FLYX_MAX_ROWS where `cost` prices batches by fused PlanPrices (FLYX_USE_NEW_PLANNER), which price no wider launch
+// (plan::NoPlanReason::launch_too_wide).  plan_batches packs its batches to it, and whoever launches them tells each
+// session's chooser the rows of it the other sessions leave (RoundChooser::commit's room) by the same limit.
+int batch_row_limit(const BatchCostModel& cost, int backend_rows);
+
 // Assigns each session in `sessions` one of its candidates and groups them into
-// batches of at most `max_rows` total rows (FLYX_MAX_ROWS; a backend whose rounds of several
-// sessions take more rows: up to FLYX_MAX_WIDE_ROWS, a session's own round FLYX_MAX_ROWS
-// at most; under fused PlanPrices FLYX_MAX_ROWS at most, they price no wider launch)
+// batches of at most batch_row_limit(cost, max_rows) total rows
 // and kBatchSessions sessions: more sessions than that go out in several batches, each
 // session at its preferred round.  Non-batchable sessions (tree rounds,
 // relaxed acceptance) are isolated into solo batches so they never prevent other

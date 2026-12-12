@@ -184,6 +184,11 @@ double BatchCostModel::shared_draft_ms(const std::vector<const RoundCandidate*>&
   return total;
 }
 
+int batch_row_limit(const BatchCostModel& cost, int backend_rows) {
+  const bool use_fused = cost.has_fused_plan_prices() || cost.require_fused_plan_prices();
+  return std::clamp(backend_rows, 1, use_fused ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS);
+}
+
 std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
                                          const std::vector<std::vector<RoundCandidate>>& sessions, int max_rows,
                                          plan::PickScratch* scratch,
@@ -197,8 +202,7 @@ std::vector<ScheduledBatch> plan_batches(const BatchCostModel& cost,
   plan::PickScratch local_scratch;
   plan::PickScratch& scratch_ref = scratch ? *scratch : local_scratch;
   if (cost.has_fused_plan_prices()) cost.fused_plan_prices()->init_scratch(scratch_ref);
-  // Fused PlanPrices (FLYX_USE_NEW_PLANNER) price launches of FLYX_MAX_ROWS rows at most (launch_too_wide past them).
-  max_rows = std::clamp(max_rows, 1, use_fused ? FLYX_MAX_ROWS : FLYX_MAX_WIDE_ROWS);
+  max_rows = batch_row_limit(cost, max_rows);
   std::vector<ScheduledBatch> result;
   std::vector<size_t> batchable;
   batchable.reserve(sessions.size());
