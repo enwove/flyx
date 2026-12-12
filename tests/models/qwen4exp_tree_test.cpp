@@ -2,7 +2,10 @@
 // Qwen4's model-private tree and no-spec manifests (models/qwen4exp/model_tree.h) on the tiny qwen4exp fixtures
 // (tests/e2e/make_qwen4exp.py), opened without speculation and vision:
 //   - every description weight claimed once (dense part, experts, embed, head, fixed set or PLE table), every file
-//     tensor's bytes covered once, the MTP layer's left out;
+//     tensor's bytes covered once, the MTP layer's left out, a GGUF NVFP4 or F8_E4M3 matrix's calibration input scale
+//     (NAME.input_scale, in GGUF's NAME.scale contract beside a claimed NAME.weight) the one tensor left unread, and
+//     the rule itself on made-up tensors (check_input_scale_rule: other types, shapes, sizes, suffixes, orphans and a
+//     read one stay faults);
 //   - each attention layer's target cache: its K/V state's place among the description's non-draft K/V states (the
 //     ABI 90 ordinal a session's geometry is indexed by), never its mixer's place (GDN layers count there);
 //   - no 2-bit draft K/V and no recurrent_state objects: K/V exact on attention visits only (visit = layer), the GDN,
@@ -45,12 +48,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -219,8 +224,248 @@ void check_claims(const std::string& m, const flyx_model_desc& d, const Qwen4Tru
   for (int w = 0; w < d.n_weights; ++w) mtp_weights += starts_with(weight_name(d, w), mtp);
   check(mtp_weights == 0, m + ": the MTP layer's weights are not in the description without speculation");
 }
+using TensorLookup = std::function<const flyx_tensor_view*(const std::string&)>;
+
+// NAME.input_scale beside a GGUF NVFP4 or F8_E4M3 matrix NAME.weight: W4A4's and W8A8's calibrated input scale, which
+// nothing reads (docs/design/gguf.md: inputs are rounded from each row's own values; models/model.cpp, Tables::weight,
+// takes NAME.scale alone). Recognized only in the contract GGUF gives that matrix's NAME.scale: float32 [1], or [E]
+// beside a 3D stack of E experts, of exactly that many bytes, beside a 2D or 3D NAME.weight of GGML NVFP4 or F8_E4M3
+// in the same file. Any other tensor of that suffix (another weight type, no weight, another shape, count or size) is
+// not one, and is held to coverage like every other.
+bool calibration_input_scale(const std::string& name, const TensorLookup& tensor) {
+  constexpr std::string_view kSuffix = ".input_scale";
+  if (name.size() <= kSuffix.size() || !name.ends_with(kSuffix)) return false;
+  const flyx_tensor_view* s = tensor(name);
+  const flyx_tensor_view* w = tensor(name.substr(0, name.size() - kSuffix.size()) + ".weight");
+  if (!s || !w) return false;
+  if (w->dtype != FLYX_DT_GGML_NVFP4 && w->dtype != FLYX_DT_F8E4M3) return false;
+  if (w->ndim != 2 && w->ndim != 3) return false;
+  if (s->dtype != FLYX_DT_F32 || s->ndim != 1) return false;
+  const int64_t n = s->shape[0];
+  if (n != 1 && !(w->ndim == 3 && n == w->shape[0])) return false;
+  return s->nbytes == uint64_t(n) * sizeof(float);
+}
+
+// A file's tensors against the description's views over them (byte spans from each tensor's start).
+using Spans = std::vector<std::pair<uint64_t, uint64_t>>;
+struct CoverageTally {
+  int bad = 0;                   // a trunk tensor not covered exactly once (calibration input scales aside)
+  int mtp_tensors = 0, mtp_hit = 0;
+  int calibration = 0;           // calibration input scales set aside: unread, beside a claimed NAME.weight
+  uint64_t calibration_bytes = 0;
+  int calibration_read = 0;      // calibration input scales a description view reads (never allowed)
+  std::vector<std::string> faults;
+};
+
+CoverageTally tally_coverage(const std::vector<std::string>& names, const TensorLookup& tensor,
+                             std::map<std::string, Spans>& covered, const std::string& mtp) {
+  CoverageTally out;
+  auto spans_once = [](Spans& c, uint64_t bytes, uint64_t* sum, bool* overlap) {
+    std::sort(c.begin(), c.end());
+    *sum = 0;
+    *overlap = false;
+    for (size_t i = 0; i < c.size(); ++i) {
+      *sum += c[i].second - c[i].first;
+      if (i && c[i].first < c[i - 1].second) *overlap = true;
+    }
+    return !*overlap && *sum == bytes;
+  };
+  for (const std::string& n : names) {
+    const flyx_tensor_view* v = tensor(n);
+    if (!v) continue;
+    Spans& c = covered[n];
+    if (starts_with(n, mtp)) {
+      ++out.mtp_tensors;
+      out.mtp_hit += !c.empty();
+      continue;
+    }
+    if (calibration_input_scale(n, tensor)) {
+      const std::string weight = n.substr(0, n.size() - std::string_view(".input_scale").size()) + ".weight";
+      const auto w = covered.find(weight);
+      if (w != covered.end() && !w->second.empty()) {  // its matrix is the description's (held to once below)
+        if (!c.empty()) {
+          ++out.calibration_read;
+          out.faults.push_back(n + " is a calibration input scale, read by the description");
+        } else {
+          ++out.calibration;
+          out.calibration_bytes += v->nbytes;
+        }
+        continue;
+      }
+      // Beside a matrix the description does not claim: an orphan, held to coverage (and found uncovered).
+    }
+    uint64_t sum = 0;
+    bool overlap = false;
+    if (!spans_once(c, v->nbytes, &sum, &overlap)) {
+      ++out.bad;
+      out.faults.push_back(n + " covered " + std::to_string(sum) + " of " + std::to_string(v->nbytes) + " bytes" +
+                           (overlap ? " (overlapping)" : ""));
+    }
+  }
+  return out;
+}
+
+// The rule above on made-up tensors: what it sets aside, and that everything else stays held to coverage.
+void check_input_scale_rule() {
+  const std::string m = "input scale rule";
+  auto view = [](const char* name, int32_t dtype, std::vector<int64_t> shape, uint64_t nbytes) {
+    flyx_tensor_view v{};
+    v.name = name;
+    v.dtype = dtype;
+    v.ndim = int32_t(shape.size());
+    for (size_t i = 0; i < shape.size(); ++i) v.shape[i] = shape[i];
+    v.nbytes = nbytes;
+    return v;
+  };
+  constexpr int64_t E = 256;
+  struct Files {
+    std::map<std::string, flyx_tensor_view> t;
+    TensorLookup lookup() const {
+      return [this](const std::string& n) -> const flyx_tensor_view* {
+        const auto it = t.find(n);
+        return it == t.end() ? nullptr : &it->second;
+      };
+    }
+  };
+  // The real NVFP4 file's expert stack: 3D GGML NVFP4 [E, 512, 2048], NAME.scale and NAME.input_scale float32 [E].
+  auto expert_files = [&](int32_t weight_dtype) {
+    Files f;
+    f.t["blk.0.ffn_up_exps.weight"] = view("w", weight_dtype, {E, 512, 2048}, 4096);
+    f.t["blk.0.ffn_up_exps.scale"] = view("s", FLYX_DT_F32, {E}, E * 4);
+    f.t["blk.0.ffn_up_exps.input_scale"] = view("i", FLYX_DT_F32, {E}, E * 4);
+    return f;
+  };
+  const std::string is = "blk.0.ffn_up_exps.input_scale";
+  {
+    const Files f = expert_files(FLYX_DT_GGML_NVFP4);
+    check(calibration_input_scale(is, f.lookup()), m + ": GGML NVFP4 3D stack's [E] float32 input scale");
+    check(calibration_input_scale(is, expert_files(FLYX_DT_F8E4M3).lookup()), m + ": F8_E4M3's too");
+    check(!calibration_input_scale("blk.0.ffn_up_exps.scale", f.lookup()), m + ": NAME.scale is not one");
+    check(!calibration_input_scale("blk.0.ffn_up_exps.weight", f.lookup()), m + ": NAME.weight is not one");
+  }
+  for (int32_t other : {int32_t(FLYX_DT_NVFP4), int32_t(FLYX_DT_GGML_Q8_0), int32_t(FLYX_DT_GGML_Q4_K),
+                        int32_t(FLYX_DT_BF16), int32_t(FLYX_DT_F32)})
+    check(!calibration_input_scale(is, expert_files(other).lookup()),
+          m + ": not beside a weight of dtype " + std::to_string(other));
+  {
+    Files f;  // 2D: [1] only, never one an expert
+    f.t["a.weight"] = view("w", FLYX_DT_GGML_NVFP4, {64, 128}, 4096);
+    f.t["a.input_scale"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t["b.weight"] = view("w", FLYX_DT_GGML_NVFP4, {64, 128}, 4096);
+    f.t["b.input_scale"] = view("i", FLYX_DT_F32, {64}, 256);
+    f.t["c.weight"] = view("w", FLYX_DT_GGML_NVFP4, {128}, 64);
+    f.t["c.input_scale"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t["d.weight"] = view("w", FLYX_DT_GGML_NVFP4, {2, 2, 64, 128}, 4096);
+    f.t["d.input_scale"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t["e.scale"] = view("s", FLYX_DT_F32, {1}, 4);
+    f.t["e.input_scale"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t["x.weight"] = view("w", FLYX_DT_GGML_NVFP4, {64, 128}, 4096);
+    f.t["x.input_scales"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t["x.weight_scale_2"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t[".input_scale"] = view("i", FLYX_DT_F32, {1}, 4);
+    f.t[".weight"] = view("w", FLYX_DT_GGML_NVFP4, {64, 128}, 4096);
+    const TensorLookup l = f.lookup();
+    check(calibration_input_scale("a.input_scale", l), m + ": a 2D matrix's [1]");
+    check(!calibration_input_scale("b.input_scale", l), m + ": a 2D matrix's [rows] is not one");
+    check(!calibration_input_scale("c.input_scale", l), m + ": a 1D weight's is not one");
+    check(!calibration_input_scale("d.input_scale", l), m + ": a 4D weight's is not one");
+    check(!calibration_input_scale("e.input_scale", l), m + ": without NAME.weight (NAME.scale alone) not one");
+    check(!calibration_input_scale("x.input_scales", l) && !calibration_input_scale("x.weight_scale_2", l) &&
+              !calibration_input_scale(".input_scale", l) && !calibration_input_scale("z.input_scale", l),
+          m + ": other suffixes, an empty base and a missing tensor are not one");
+  }
+  {
+    Files f = expert_files(FLYX_DT_GGML_NVFP4);
+    f.t[is] = view("i", FLYX_DT_F32, {E / 2}, E * 2);
+    check(!calibration_input_scale(is, f.lookup()), m + ": a count other than the stack's experts is not one");
+    f.t[is] = view("i", FLYX_DT_F32, {E}, E * 4 + 4);
+    check(!calibration_input_scale(is, f.lookup()), m + ": bytes other than its elements' is not one");
+    f.t[is] = view("i", FLYX_DT_F16, {E}, E * 2);
+    check(!calibration_input_scale(is, f.lookup()), m + ": not float32 is not one");
+    f.t[is] = view("i", FLYX_DT_F32, {1, E}, E * 4);
+    check(!calibration_input_scale(is, f.lookup()), m + ": 2D is not one");
+  }
+
+  // The tally: the expert stack's weight and scale claimed once, a plain F32 tensor claimed once.
+  const std::string w = "blk.0.ffn_up_exps.weight", sc = "blk.0.ffn_up_exps.scale", plain = "blk.0.ssm_a";
+  const std::vector<std::string> names = {w, sc, is, plain, "blk.1.ffn_up_exps.input_scale"};
+  auto files = [&](int32_t weight_dtype) {
+    Files f = expert_files(weight_dtype);
+    f.t[plain] = view("p", FLYX_DT_F32, {32}, 128);
+    f.t["blk.1.ffn_up_exps.weight"] = view("w", FLYX_DT_GGML_NVFP4, {E, 512, 2048}, 4096);  // the MTP layer's
+    f.t["blk.1.ffn_up_exps.input_scale"] = view("i", FLYX_DT_F32, {E}, E * 4);
+    return f;
+  };
+  auto claimed = [&]() {
+    std::map<std::string, Spans> c;
+    c[w] = {{0, 2048}, {2048, 4096}};  // two row views of a merged tensor
+    c[sc] = {{0, E * 4}};
+    c[plain] = {{0, 128}};
+    return c;
+  };
+  const std::string mtp = "blk.1.";
+  {
+    const Files f = files(FLYX_DT_GGML_NVFP4);
+    auto c = claimed();
+    const CoverageTally t = tally_coverage(names, f.lookup(), c, mtp);
+    check(t.bad == 0 && t.calibration == 1 && t.calibration_bytes == uint64_t(E * 4) && t.calibration_read == 0 &&
+              t.mtp_tensors == 1 && t.mtp_hit == 0,
+          m + ": an unread calibration input scale beside its claimed matrix set aside, nothing else");
+  }
+  {
+    const Files f = files(FLYX_DT_GGML_NVFP4);
+    auto c = claimed();
+    c[is] = {{0, E * 4}};
+    const CoverageTally t = tally_coverage(names, f.lookup(), c, mtp);
+    check(t.calibration_read == 1 && t.calibration == 0, m + ": a calibration input scale read is a fault");
+  }
+  {
+    const Files f = files(FLYX_DT_GGML_NVFP4);
+    auto c = claimed();
+    c.erase(w);
+    const CoverageTally t = tally_coverage(names, f.lookup(), c, mtp);
+    check(t.bad == 2 && t.calibration == 0, m + ": beside an unclaimed matrix, the input scale and matrix are faults");
+  }
+  {
+    const Files f = files(FLYX_DT_GGML_Q8_0);
+    auto c = claimed();
+    const CoverageTally t = tally_coverage(names, f.lookup(), c, mtp);
+    check(t.bad == 1 && t.calibration == 0, m + ": beside a Q8_0 matrix the input scale is held to coverage");
+  }
+  {
+    const Files f = files(FLYX_DT_GGML_NVFP4);
+    auto c = claimed();
+    c.erase(sc);
+    check(tally_coverage(names, f.lookup(), c, mtp).bad == 1, m + ": NAME.scale still covered once");
+    c = claimed();
+    c[w].push_back({1024, 1536});
+    check(tally_coverage(names, f.lookup(), c, mtp).bad == 1, m + ": NAME.weight covered twice is a fault");
+    c = claimed();
+    c[w].pop_back();
+    check(tally_coverage(names, f.lookup(), c, mtp).bad == 1, m + ": NAME.weight covered in part is a fault");
+    c = claimed();
+    c[plain] = {{0, 64}, {32, 128}};
+    check(tally_coverage(names, f.lookup(), c, mtp).bad == 1, m + ": overlapping views are a fault");
+    c = claimed();
+    c["blk.1.ffn_up_exps.input_scale"] = {{0, 4}};
+    check(tally_coverage(names, f.lookup(), c, mtp).mtp_hit == 1, m + ": an MTP tensor claimed is counted");
+  }
+  {
+    Files f = files(FLYX_DT_GGML_NVFP4);
+    f.t["blk.0.ffn_up_exps.input_scales"] = view("i", FLYX_DT_F32, {E}, E * 4);
+    f.t["blk.0.ffn_up_exps.weight_scale_2"] = view("i", FLYX_DT_F32, {1}, 4);
+    std::vector<std::string> more = names;
+    more.push_back("blk.0.ffn_up_exps.input_scales");
+    more.push_back("blk.0.ffn_up_exps.weight_scale_2");
+    auto c = claimed();
+    const CoverageTally t = tally_coverage(more, f.lookup(), c, mtp);
+    check(t.bad == 2 && t.calibration == 1, m + ": unknown suffixes uncovered stay faults");
+  }
+}
+
 // Every file tensor's bytes covered exactly once by the claimed weights' views (row views of merged tensors
-// included), the MTP layer's not at all.
+// included), the MTP layer's not at all; a GGUF NVFP4 or F8_E4M3 matrix's calibration input scale
+// (calibration_input_scale) the one tensor set aside, and only unread beside a matrix the description claims.
 void check_file_coverage(const std::string& m, const ModelFile& file, const flyx_model_desc& d, size_t layers) {
   struct Range {
     const uint8_t* begin;
@@ -228,13 +473,15 @@ void check_file_coverage(const std::string& m, const ModelFile& file, const flyx
     std::string name;
   };
   std::vector<Range> ranges;
+  std::vector<std::string> names;
   for (const std::string& n : file.tensor_names()) {
     const flyx_tensor_view* v = file.tensor(n);
     if (!v || !v->data) continue;
     const auto* b = static_cast<const uint8_t*>(v->data);
     ranges.push_back({b, b + v->nbytes, n});
+    names.push_back(n);
   }
-  std::map<std::string, std::vector<std::pair<const uint8_t*, const uint8_t*>>> covered;
+  std::map<std::string, Spans> covered;
   int unmapped = 0;
   for (int w = 0; w < d.n_weights; ++w) {
     for (const flyx_tensor_view* v : {d.weights[w].t, d.weights[w].scale, d.weights[w].scale2}) {
@@ -247,34 +494,20 @@ void check_file_coverage(const std::string& m, const ModelFile& file, const flyx
         if (++unmapped <= 5) std::printf("  %s: %s is not a view of the file\n", m.c_str(), weight_name(d, w).c_str());
         continue;
       }
-      covered[at->name].push_back({b, e});
+      covered[at->name].push_back({uint64_t(b - at->begin), uint64_t(e - at->begin)});
     }
   }
   check(unmapped == 0, m + ": every weight view lies in a file tensor");
   const std::string mtp = "blk." + std::to_string(layers) + ".";
-  int bad = 0, mtp_hit = 0, mtp_tensors = 0;
-  for (const Range& r : ranges) {
-    auto& c = covered[r.name];
-    std::sort(c.begin(), c.end());
-    uint64_t sum = 0;
-    bool overlap = false;
-    for (size_t i = 0; i < c.size(); ++i) {
-      sum += uint64_t(c[i].second - c[i].first);
-      if (i && c[i].first < c[i - 1].second) overlap = true;
-    }
-    if (starts_with(r.name, mtp)) {
-      ++mtp_tensors;
-      mtp_hit += !c.empty();
-      continue;
-    }
-    if (overlap || sum != uint64_t(r.end - r.begin)) {
-      if (++bad <= 5)
-        std::printf("  %s: %s covered %llu of %llu bytes%s\n", m.c_str(), r.name.c_str(), (unsigned long long)sum,
-                    (unsigned long long)(r.end - r.begin), overlap ? " (overlapping)" : "");
-    }
-  }
-  check(bad == 0, m + ": every trunk tensor of the file covered once");
-  check(mtp_hit == 0, m + ": no MTP tensor (" + std::to_string(mtp_tensors) + " in the file) claimed");
+  const CoverageTally t =
+      tally_coverage(names, [&](const std::string& n) { return file.tensor(n); }, covered, mtp);
+  for (size_t i = 0; i < t.faults.size() && i < 5; ++i) std::printf("  %s: %s\n", m.c_str(), t.faults[i].c_str());
+  if (t.calibration)
+    std::printf("  %s: %d calibration input scales (%llu bytes) beside claimed NVFP4/F8_E4M3 matrices, unread\n",
+                m.c_str(), t.calibration, (unsigned long long)t.calibration_bytes);
+  check(t.bad == 0, m + ": every trunk tensor of the file covered once (calibration input scales aside)");
+  check(t.calibration_read == 0, m + ": no calibration input scale read by the description");
+  check(t.mtp_hit == 0, m + ": no MTP tensor (" + std::to_string(t.mtp_tensors) + " in the file) claimed");
 }
 
 void check_tree(const std::string& m, const flyx_model_desc& d, const Qwen4Trunk& t, const ModuleNode& tree) {
@@ -1879,6 +2112,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   const std::string dir = argv[1];
+  check_input_scale_rule();
   for (const char* name : {"qwen4_moe", "qwen4_q8_exp", "qwen4exp_parent", "qwen4_35b"})
     run_model(dir + "/" + name + ".gguf", name, false);
   // Opt-in: a real file, mapped (its routers read for the prior's fingerprint, no expert or table bytes).
