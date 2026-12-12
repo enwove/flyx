@@ -1945,9 +1945,8 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
   }
 }
 
-// Two concurrent sessions launched together through api->launch_batch produce the exact tokens single-session
-// execution produces (Gate 4): on one residual stream through runner.cpp's serialization path (its MoE, QSA and PLE
-// layers), between hyper-connections in a round of both (regions/batch_hc.cpp).
+// Two concurrent sessions launched together through api->launch_batch (exercising runner.cpp's MoE/QSA/PLE/HC
+// serialization path) produce the exact tokens single-session execution produces (Gate 4).
 void test_qwen4_batch(const std::string& dir, const std::string& backend, bool fused) {
   for (const char* name : {"qwen4_plain_moe", "qwen4_plain", "qwen4_moe"}) {
     const std::string stem = dir + "/" + name;
@@ -3569,8 +3568,14 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
   const std::filesystem::path tmp =
       std::filesystem::temp_directory_path() / ("flyx-qwen4-shared-" + std::to_string(os::process_id()));
   std::filesystem::create_directories(tmp);
+  // An engine without a drafter loads by an expert option (every expert on the device: the 35B-A3B's 256; the 27B has
+  // none).  Its default load is the model tree's, which lays out movable weights, whose rounds run a sequence after
+  // the other; an expert option keeps the load on the loader whose rounds share their rows (as inkling2_test's
+  // shared_load).  The MTP layer's engines take that loader as they are.
+  const std::string resident = "gpu_experts=256";
   auto options = [&](const std::string& how, bool mtp, int ple) {
     EngineOptions opt = base_opts("cuda", fused);
+    if (!mtp) opt.backend_options += "," + resident;
     if (!how.empty()) opt.backend_options += "," + how;
     opt.max_ctx = 256;
     opt.verbose = 1;
@@ -3769,7 +3774,7 @@ void test_qwen4_shared(const std::string& dir, bool fused) {
     // (a head of float32 rows has one; a head stored as blocks is scored whole).
     if (name.find("_q8") == std::string::npos) {
       EngineOptions opt = options("", false, FLYX_PLE_GPU);
-      opt.backend_options = fused ? "" : "fusion=0";
+      opt.backend_options = fused ? resident : "fusion=0," + resident;
       const std::string report = engine_rounds(model, opt, tag + ", the certified head", [&](Engine& e) {
         flyx_plan* plain = e.round_plan(0);
         return shared_rounds(&e,

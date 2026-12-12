@@ -372,7 +372,10 @@ void rel_stack(const std::string& model, const std::string& dspark) {
 }
 
 // A stack of hyper-connections (the tiny Qwen4-35B-A3B's shape, its PLE table on the GPU): whole rounds, launched
-// kernel by kernel or as one graph, which launches nothing where it is refused.
+// kernel by kernel or as one graph, which launches nothing where it is refused.  The engine without a drafter loads
+// by an expert option (gpu_experts, the tiny file's 256), as rel_stack's do: its default load is the model tree's,
+// whose weights are movable and whose rounds of several sequences run one after the other.  The MTP layer's engine
+// takes the loader whose rounds share their rows as it is.
 void hc_stack(const std::string& model) {
   const std::vector<int32_t> p1 = seeded_prompt(20, 10, 7, 150), p2 = seeded_prompt(16, 30, 11, 150),
                              p3 = seeded_prompt(9, 50, 13, 150), p4 = seeded_prompt(14, 70, 17, 150);
@@ -381,6 +384,7 @@ void hc_stack(const std::string& model) {
     opt.max_ctx = 256;
     opt.ple_placement = FLYX_PLE_GPU;
     opt.drafter = "none";
+    opt.backend_options = "gpu_experts=256";
     auto e = load(model, opt, "hyper-connections, plain decoding");
     const std::vector<Member> two = {{p1, 0}, {p2, 0}}, four = {{p1, 0}, {p2, 0}, {p3, 0}, {p4, 0}};
     const std::string t = "hyper-connections: ";
