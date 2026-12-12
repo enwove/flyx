@@ -1495,12 +1495,11 @@ void take_table_counts(BackendOptions* r) {
 }
 
 // Whether a model's head scores a wide round's rows at once: its round GEMM is its packed blocks' with inputs in 8
-// bits (no FP8, certified or W12 copy beside them: head_gemm), whose launches take a wide round's rows
-// (gemm_blocks_staged).
+// bits (head_gemm), whose launches take a wide round's rows (gemm_blocks_staged).
 static bool head_scores_wide(const flyx_bmodel* m) {
   for (const Block& b : m->blocks)
     if (const auto* h = std::get_if<HeadBlock>(&b))
-      if (!h->wb.data || !h->wb.q8 || h->w8 || h->cert || h->w12.hi) return false;
+      if (!h->wb.data || !h->wb.q8) return false;
   return true;
 }
 
