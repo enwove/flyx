@@ -460,13 +460,16 @@ __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict_
 }
 
 // One input row's unit-RMS values (eps 1e-6) in bf16: each thread its values tid, tid + 512, ... in order, then
-// block512_sum (k_loop_ctrl_prep's sum), each product rounded once.
-__device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src, bf16* __restrict__ dst, int H) {
-  const int tid = threadIdx.x;
-  float xv[kLoopNormCache];
+// block512_sum (k_loop_ctrl_prep's sum), each product rounded once.  A thread keeps its first U values in registers
+// and reads the others again (Rest; without it H <= 512 U).  tid: threadIdx.x, as the caller read it (in a kernel:
+// with the range its launch bounds give it).
+template <int U = kLoopNormCache, bool Rest = true>
+__device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src, bf16* __restrict__ dst, int H,
+                                                   int tid) {
+  float xv[U];
   float ss = 0.f;
 #pragma unroll
-  for (int u = 0; u < kLoopNormCache; ++u) {
+  for (int u = 0; u < U; ++u) {
     const int i = tid + u * 512;
     if (i < H) {
       const float v = src[i];
@@ -474,17 +477,24 @@ __device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src
       ss = __fmaf_rn(v, v, ss);
     }
   }
-  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) {
-    const float v = src[i];
-    ss = __fmaf_rn(v, v, ss);
+  if constexpr (Rest) {
+    for (int i = tid + U * 512; i < H; i += 512) {
+      const float v = src[i];
+      ss = __fmaf_rn(v, v, ss);
+    }
   }
   const float inv = rsqrtf(block512_sum(ss) / float(H) + 1e-6f);
 #pragma unroll
-  for (int u = 0; u < kLoopNormCache; ++u) {
+  for (int u = 0; u < U; ++u) {
     const int i = tid + u * 512;
     if (i < H) dst[i] = __float2bfloat16_rn(__fmul_rn(xv[u], inv));
   }
-  for (int i = tid + kLoopNormCache * 512; i < H; i += 512) dst[i] = __float2bfloat16_rn(__fmul_rn(src[i], inv));
+  if constexpr (Rest) {
+    for (int i = tid + U * 512; i < H; i += 512) dst[i] = __float2bfloat16_rn(__fmul_rn(src[i], inv));
+  }
+}
+__device__ __forceinline__ void loop_prep_row_bf16(const float* __restrict__ src, bf16* __restrict__ dst, int H) {
+  loop_prep_row_bf16(src, dst, H, threadIdx.x);
 }
 
 __global__ void __launch_bounds__(512, 2)
@@ -506,10 +516,10 @@ __global__ void __launch_bounds__(512, 2) k_loop_ctrl_prep_planes(LoopPlanes p, 
 // ---- attn_res_mix_planes (option attn_res_planes) ------------------------------------------------------------
 // A prompt pass's mix that also writes its rows' unit-RMS planes in bf16 (eps 1e-6: loop_ctrl_prep_bf16's half of a
 // row), which a looped block's controllers read.  The mix is attn_res_mix's on float4 rows (the same FMAs in the same
-// order); each mixed value goes to shared memory too (NQ rows of H floats), from where every thread takes its values
-// tid, tid + 512, ... as k_loop_ctrl_prep_bf16 does, so the same sum of squares in the same order, the same 1 / rms
-// and the same rounded products.  A query without a plane (planes.unit[q] null) is only mixed.  H % 4 == 0,
-// H <= 512 U.
+// order); each mixed value goes to shared memory too (NQ rows of H floats), from where loop_prep_row_bf16 takes them
+// as k_loop_ctrl_prep_bf16 does, so the same sum of squares in the same order, the same 1 / rms and the same rounded
+// products.  A query without a plane (planes.unit[q] null) is only mixed.  H % 4 == 0, H <= 512 U (a thread's values
+// all in registers).
 template <int NQ, bool Lean, int U>
 __global__ void __launch_bounds__(512, Lean ? 2 : 1)
     k_attn_res_mix_planes(const float* __restrict__ bank, int n_blocks, const float* __restrict__ cur,
@@ -531,24 +541,7 @@ __global__ void __launch_bounds__(512, Lean ? 2 : 1)
   for (int q = 0; q < NQ; ++q) {
     bf16* p = planes.unit[q];
     if (!p) continue;
-    p += offset;
-    const float* v = sh + size_t(q) * H;
-    float xv[U];
-    float ss = 0.f;
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const int i = tid + u * 512;
-      if (i < H) {
-        xv[u] = v[i];
-        ss = __fmaf_rn(xv[u], xv[u], ss);
-      }
-    }
-    const float inv = rsqrtf(block512_sum(ss) / float(H) + 1e-6f);
-#pragma unroll
-    for (int u = 0; u < U; ++u) {
-      const int i = tid + u * 512;
-      if (i < H) p[i] = __float2bfloat16_rn(__fmul_rn(xv[u], inv));
-    }
+    loop_prep_row_bf16<U, false>(sh + size_t(q) * H, p + offset, H, tid);
     __syncthreads();  // every warp has read block512_sum's sums before the next query's are written
   }
 }
