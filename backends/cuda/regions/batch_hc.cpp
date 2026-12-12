@@ -152,8 +152,6 @@ bool hc_round_target(const flyx_plan* p) {
 // tiers, in pageable memory or behind a QSA cache in host memory, no pool shared with the prefill buffers, no row
 // past the switch to a low-bit copy).
 bool hc_shares(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n) {
-  for (int i = 0; i < n; ++i)
-    if (!seqs[i]->qsa_layers.empty()) return false;
   const int rows = shared_round_rows(plans, seqs, gens, n, hc_round_target);
   return rows >= 0 && rows <= FLYX_MAX_ROWS;
 }

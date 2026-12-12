@@ -634,8 +634,8 @@ void run_batch(const BatchPass& bp, BatchPart part) {
     }
     if (shared.context(n, b, k - t0)) continue;  // (the stack's drafter's, for the round's sequences)
     // Share MTP's (but an MTP layer's on hyper-connection streams: its stack's, above) and DFlash2's context GEMMs
-    // across all batch rows; the other drafters' contexts (DV's canvas pass, a warm-up's: its trees run alone; a
-    // DSpark context not shared above; EAGLE-4's; Gemma 4's assistant's) run a sequence at a time below.
+    // across all batch rows; the other drafters' contexts (DV's canvas pass, a warm-up's: its trees run alone;
+    // EAGLE-4's; Gemma 4's assistant's) run a sequence at a time below.
     if (n.kind == FLYX_NODE_CONTEXT) {
       if (const auto* t = std::get_if<MtpBlock>(b); t && !t->has_hc) {
         mtp_context_rows(bp, *t, fused);
