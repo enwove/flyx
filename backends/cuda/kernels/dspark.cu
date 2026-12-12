@@ -5,6 +5,7 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "backends/cuda/kernels/attn_prep.cuh"
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/common/launch.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -138,11 +139,11 @@ __global__ void k_dspark_anchors(DSparkBlockSeqs seqs, int* tokens) {
   if (int(threadIdx.x) < seqs.n) tokens[threadIdx.x] = seqs.e[threadIdx.x].P->anchor;
 }
 
-// attn_prep's arithmetic (kernels/attention.cu k_attn_prep, a head a block) for the block rows of several sequences:
-// grid (nh + nkv, rows), block hd threads, head blockIdx.x (the q heads, then the k heads) of launch row blockIdx.y,
-// which is row (blockIdx.y - first) of its sequence: normed, rotated to the sequence's position + that row, a q head
-// into q_out, a k head and its v into the sequence's binary16 cache at that position (saturating: kv16_of).  The
-// same operations in the same order as k_attn_prep's: its bits (test_dspark holds the two together).
+// attn_prep's arithmetic (kernels/attention.cu k_attn_prep, a head a block: attn_prep.cuh) for the block rows of
+// several sequences: grid (nh + nkv, rows), block hd threads, head blockIdx.x (the q heads, then the k heads) of launch
+// row blockIdx.y, which is row (blockIdx.y - first) of its sequence: normed, rotated to the sequence's position + that
+// row, a q head into q_out, a k head and its v into the sequence's binary16 cache at that position (a DSpark cache
+// saturates: kv16_of).  k_attn_prep's bits (test_dspark holds the two together).
 __global__ void k_dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int k_off, int v_off,
                                         const float* q_norm, const float* k_norm, float norm_offset, float eps,
                                         double theta, int rot_dim, int nh, int nkv, int hd, DSparkBlockSeqs seqs,
@@ -152,33 +153,13 @@ __global__ void k_dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int
   const int r = blockIdx.y, d = threadIdx.x;
   const DSparkBlockSeq& q = seqs.e[block_seq_of(seqs, r)];
   const int pos = q.P->position + (r - q.first), slot = pos;
-  const int half = rot_dim / 2;
   float* cs = sh + hd;
-  if (d < half) {  // the pair's factor from rope_table, or its pow (a pair never registered)
-    if (rope) rope_cs_inv(pos, rope[d], &cs[d], &cs[half + d]);
-    else rope_cs(pos, d, rot_dim, theta, &cs[d], &cs[half + d]);
-  }
+  if (d < rot_dim / 2) attn_prep_factors(pos, d, rot_dim, theta, rope, cs);
   const int hidx = blockIdx.x;
   const bool is_q = hidx < nh;
   const int head = is_q ? hidx : hidx - nh;
   const float* src = qkv + size_t(r) * ld + (is_q ? q_off : k_off) + head * hd;
-  const float* norm_w = is_q ? q_norm : k_norm;
-  float nv = src[d];
-  if (norm_w) {
-    const float v = nv, nw = norm_w[d];
-    const float inv = rsqrtf(block_sum(v * v) / hd + eps);
-    nv = v * inv * (norm_offset + nw);
-  } else {
-    __syncthreads();
-  }
-  sh[d] = nv;
-  __syncthreads();
-  float out = nv;
-  if (d < rot_dim) {
-    const int i = d < half ? d : d - half;
-    const float c = cs[i], s = cs[half + i];
-    out = d < half ? __fmaf_rn(nv, c, -__fmul_rn(sh[d + half], s)) : __fmaf_rn(nv, c, __fmul_rn(sh[d - half], s));
-  }
+  const float out = attn_prep_head(src[d], d, is_q ? q_norm : k_norm, norm_offset, eps, hd, rot_dim, cs, sh);
   if (is_q) {
     q_out[(size_t(r) * nh + head) * hd + d] = out;
   } else if (slot >= 0) {
@@ -188,8 +169,7 @@ __global__ void k_dspark_attn_prep_seqs(const float* qkv, int ld, int q_off, int
     const int cell = where.slot_of(slot);  // a ring's slot
     const size_t at = (size_t(cell) * nkv + head) * hd + d;
     const float vv = qkv[size_t(r) * ld + v_off + head * hd + d];
-    q.K[at] = kv16_of(out);
-    q.V[at] = kv16_of(vv);
+    attn_prep_kv16(q.K, q.V, at, out, vv, true);
   }
 }
 
