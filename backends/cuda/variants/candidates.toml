@@ -557,6 +557,9 @@ blocks = [
 moe_gate_up = [
   { columns = 0, units = 0 },
 ]
+moe_down = [
+  { columns = 0, units = 0 },
+]
 # Prefill passes of an automatic size wider than the engine's own (4,096 rows), for a model whose every MoE layer's
 # experts take the MXFP4 expert pass kernels (gpt-oss's: MXFP4 with the clamped SwiGLU): none here.  A GPU whose
 # table names them measured them faster, from the device memory its rule names (free_gb: the least memory left that

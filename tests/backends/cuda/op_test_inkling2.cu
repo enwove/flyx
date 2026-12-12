@@ -2102,16 +2102,24 @@ void test_moe_gate_up_rules() {
       const int di = t::ggml_type_index(dtype);
       for (int rows = 1; rows <= 64; ++rows) {
         const int cfg = moe_gate_up_dp4a(tuning, dtype, rows);
+        const int cfg_dn = moe_down_dp4a(tuning, dtype, rows);
         const int band = rows == 1 ? 0 : 1;
         for (int b = 0; b < t::kArchBucketCount; ++b) {
           if (!runs(b, tbl_arch)) continue;
           if ((di < 0 || cfg < 0 || cfg >= 32 || !(t::kReachMoeDp4a[b][band][di] & (1u << cfg))) && bad++ < 4)
             std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_dp4a configuration %d not reachable\n",
                         tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg);
+          if ((di < 0 || cfg_dn < 0 || cfg_dn >= 32 || !(t::kReachMoeDownDp4a[b][band][di] & (1u << cfg_dn))) &&
+              bad++ < 4)
+            std::printf("  FAIL table %s, bucket %d, %s, %d rows: moe_down configuration %d not reachable\n",
+                        tuning < 0 ? "defaults" : t::kSkus[tuning].name, b, name, rows, cfg_dn);
         }
-        if (live && !moe_dp4a_compiled(dtype, cfg, true, rows) && bad++ < 4)
+        if (live && !moe_dp4a_compiled(dtype, cfg, true, rows, false) && bad++ < 4)
           std::printf("  FAIL table %s, %s, %d rows: moe_dp4a configuration %d not compiled on sm_%d\n",
                       tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg, arch);
+        if (live && !moe_dp4a_compiled(dtype, cfg_dn, false, rows, true) && bad++ < 4)
+          std::printf("  FAIL table %s, %s, %d rows: moe_down configuration %d not compiled on sm_%d\n",
+                      tuning < 0 ? "defaults" : t::kSkus[tuning].name, name, rows, cfg_dn, arch);
       }
     };
     for (const BlockType& bt : kBlockTypes) check_type(bt.dtype, bt.name);
@@ -2185,7 +2193,7 @@ void test_moe_dp4a_variants() {
     if (nvfp4) base_opts.moe_nvfp4_rounds = kNvfp4RoundsQ8;
     Launch base_launch = TL;
     base_launch.opt = &base_opts;
-    auto check = [&](const char* op, bool fused_gate_up, int words_per_row, auto run) {
+    auto check = [&](const char* op, bool fused_gate_up, bool is_down, int words_per_row, auto run) {
       float* alone = dev<float>(R * words_per_row);
       float* got = dev<float>(R * words_per_row);
       CK(cudaMemset(alone, 0xff, R * words_per_row * sizeof(float)));
@@ -2194,11 +2202,11 @@ void test_moe_dp4a_variants() {
       Launch launch = TL;
       launch.opt = &options;
       // -1: the rules; then every configuration this build compiles for the type, op and row band (a release build:
-      // fused gate|up configs reached on this architecture, and the original tiles everywhere)
+      // fused gate|up and down configs reached on this architecture, and the original tiles everywhere)
       for (int v = -1; v < kMoeDp4aConfigCount; ++v) {
         options.moe_dp4a = v;
         for (int rows : {1, 2, 4, 8, R}) {
-          if (v >= 0 && !moe_dp4a_compiled(dtype, v, fused_gate_up, rows)) continue;
+          if (v >= 0 && !moe_dp4a_compiled(dtype, v, fused_gate_up, rows, is_down)) continue;
           const size_t words = size_t(rows) * words_per_row;
           CK(cudaMemset(got, 0xff, words * sizeof(float)));
           run(0, rows, launch, got);
@@ -2213,13 +2221,13 @@ void test_moe_dp4a_variants() {
 
     for (bool fused : {false, true}) {
       const int ld = (fused ? I : 2 * I) + 5;
-      check(fused ? "SiTU" : "gate|up", fused, top_k * ld, [&](int r, int rows, const Launch& L, float* out) {
+      check(fused ? "SiTU" : "gate|up", fused, false, top_k * ld, [&](int r, int rows, const Launch& L, float* out) {
         moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, fused,
                     out, ld, &sc, L);
       });
     }
     // Two BF16 expert slots per row occupy exactly I 32-bit words, so this compares the stored BF16 bits directly.
-    check("BF16 SiTU", true, I, [&](int r, int rows, const Launch& L, float* out) {
+    check("BF16 SiTU", true, false, I, [&](int r, int rows, const Launch& L, float* out) {
       moe_stage_q8(x + r * ldx, ldx, K, rows, sc, moe_q8_mins(gu), L.st);
       moe_gate_up(x + r * ldx, ldx, gu, eidx + r * top_k, rows, top_k, I, K, MoeAct{FLYX_MOE_SITU, 6.f, 8.f}, true,
                   nullptr, I, &sc, L,
@@ -2227,7 +2235,7 @@ void test_moe_dp4a_variants() {
     });
     // Inspect individual projections as well: rounding in the weighted sum can hide a difference in a single expert.
     for (bool per_expert : {true, false}) {
-      check(per_expert ? "down experts" : "down sum", false, per_expert ? top_k * H : ld_down,
+      check(per_expert ? "down experts" : "down sum", false, true, per_expert ? top_k * H : ld_down,
             [&](int r, int rows, const Launch& L, float* out) {
               MoeScratch down_sc = sc;
               down_sc.down_buf = per_expert ? out : pairs_out;

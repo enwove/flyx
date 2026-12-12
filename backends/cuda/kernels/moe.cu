@@ -2502,10 +2502,12 @@ bool moe_round_scratch(const ExpertMat& W, int rows, int top_k, const MoeScratch
 }
 
 // The moe_dp4a configuration of a packed expert dp4a GEMM of `rows` rows of block type `dtype`: the options' where
-// they force one compiled for this op and row band, else a fused gate|up GEMM's by the rules, else the original tiles.
-int moe_dp4a_cfg(const KernelOptions& o, int dtype, int rows, bool fused_gate_up) {
-  if (o.moe_dp4a >= 0 && moe_dp4a_compiled(dtype, o.moe_dp4a, fused_gate_up, rows)) return o.moe_dp4a;
-  return fused_gate_up ? moe_gate_up_dp4a(o.tuning, dtype, rows) : tables::kMoeDp4aOriginal;
+// they force one compiled for this op and row band, else fused gate|up or down rules, else the original tiles.
+int moe_dp4a_cfg(const KernelOptions& o, int dtype, int rows, bool fused_gate_up, bool is_down = false) {
+  if (o.moe_dp4a >= 0 && moe_dp4a_compiled(dtype, o.moe_dp4a, fused_gate_up, rows, is_down)) return o.moe_dp4a;
+  if (fused_gate_up) return moe_gate_up_dp4a(o.tuning, dtype, rows);
+  if (is_down) return moe_down_dp4a(o.tuning, dtype, rows);
+  return tables::kMoeDp4aOriginal;
 }
 
 // ---- expert reads ahead (moe_prefetch) ------------------------------------------------------
@@ -2609,13 +2611,13 @@ const char* moe_dp4a_name(int cfg) {
   return cfg >= 0 && cfg < FLYX_MOE_DP4A_COUNT ? kNames[cfg] : "default";
 }
 
-bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up, int rows) {
+bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up, int rows, bool is_down) {
 #if FLYX_TUNE_CANDIDATES
-  return moe_dp4a_cfg_compiled(dtype, cfg, fused_gate_up, rows, 0);
+  return moe_dp4a_cfg_compiled(dtype, cfg, fused_gate_up, rows, 0, is_down);
 #else
   if (cfg == tables::kMoeDp4aOriginal) return true;
   const int arch = compiled_arch();
-  return arch > 0 && moe_dp4a_cfg_compiled(dtype, cfg, fused_gate_up, rows, arch);
+  return arch > 0 && moe_dp4a_cfg_compiled(dtype, cfg, fused_gate_up, rows, arch, is_down);
 #endif
 }
 
@@ -2625,6 +2627,13 @@ int moe_gate_up_dp4a(int tuning, int dtype, int rows) {
     if (r.sku == s && (r.dtype == dtype || r.dtype < 0) && rows >= r.lo && rows <= r.hi) return r.cfg;
   // gen_gemm_tables.py: every list of these rules ends with one for the rest
   throw std::runtime_error("moe_gate_up: no rule for " + std::to_string(rows) + " rows (variants)");
+}
+
+int moe_down_dp4a(int tuning, int dtype, int rows) {
+  const int s = tables::rules_sku(tuning, tables::kFamilyMoeDown);
+  for (const tables::MoeGateUpRule& r : tables::kMoeDown)
+    if (r.sku == s && (r.dtype == dtype || r.dtype < 0) && rows >= r.lo && rows <= r.hi) return r.cfg;
+  throw std::runtime_error("moe_down: no rule for " + std::to_string(rows) + " rows (variants)");
 }
 
 void moe_guess_scores(const float* x, const float* norm_w, float norm_offset, const bf16* router_b16,
@@ -3527,6 +3536,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
           (!W_up && can_q8 && has_sc && !ops->rounds_only)
               ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
               : 0;
+      const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act, false);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
@@ -3535,8 +3545,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         grouped = rc == rows ? bm : 0;
       }
       // moe_situ=exact's sequence applies to SwiGLU and SiTU alone (moe_act_base): the others have no exact form.
-      ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, mma,
-              moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act), L, act_bf16,
+      ops->gu(xc, ldx, W, ec, rc, top_k, I, K, mact, fuse_act, oc, ld_out, sc, mt, mma, dp4a, L, act_bf16,
               moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, W_up, gt);
     }
     return grouped;
@@ -3776,6 +3785,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
           can_q8 && has_sc && !ops->rounds_only
               ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, ops->mmq, *ops, K)
               : 0;
+      const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false, true);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
         const int bm = mma ? mma : 4;
@@ -3792,9 +3802,8 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         if (chunk_sc.down16) chunk_sc.down16 += size_t(r0) * top_k * H;
         csc = &chunk_sc;
       }
-      const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt,
-                                       mma, moe_dp4a_cfg(opts(L), W.blk.dtype, rc, false), L, dispatch.range, bias,
-                                       gt);
+      const bool wrote_buf = ops->down(ac, ld_act, W, ec, ewc, rc, top_k, H, K, oc, ld_out, accumulate, csc, mt, mma,
+                                       dp4a, L, dispatch.range, bias, gt);
       if (wrote_buf && !dispatch.defer_reduce)
         launch_weighted_sum(sc->down_buf, ewc, rc, top_k, H, oc, ld_out, accumulate, L, packed_pdl(L), sc->down16,
                             ec, bias);
@@ -3892,15 +3901,16 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
   if (!q8_ready && stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
     stage_q8_dependent(x, ldx, K, rows, *sc, ops->mins, L);
   const int M = rows * top_k;
+  const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, fuse_act, false);
   int mt = 0, grouped = 0;
   if (rows > 1) {
-    mt = max_work_tiles(M, W.n_experts, 4);
-    group_tasks(eidx, M, W.n_experts, 4, sc, L.st, bank.first, opts(L).moe_group_wide);
-    grouped = 4;
+    const int bm = 4;
+    mt = max_work_tiles(M, W.n_experts, bm);
+    group_tasks(eidx, M, W.n_experts, bm, sc, L.st, bank.first, opts(L).moe_group_wide);
+    grouped = bm;
   }
-  ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, 0,
-          moe_dp4a_cfg(opts(L), W.blk.dtype, rows, fuse_act), L, act_bf16,
-          moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, nullptr, &gt);
+  ops->gu(x, ldx, W, eidx, rows, top_k, I, K, mact, fuse_act, act_bf16 ? nullptr : out, ld_out, sc, mt, 0, dp4a, L,
+          act_bf16, moe_situ_exact(L, rows, W) && moe_act_base(mact), bank, nullptr, &gt);
   return grouped;
 }
 
@@ -3920,15 +3930,17 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
   const int M = rows * top_k;
   if (!q8_ready && stage_inputs(dispatch.range.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rows, rows))
     stage_q8_dependent(act, ld_act, K, M, *sc, ops->mins, L);
+  const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false, true);
   int mt = 0;
   if (rows > 1) {
-    mt = max_work_tiles(M, W.n_experts, 4);
-    if (!tiles_serve(grouped, 4, rows))
-      group_tasks(eidx, M, W.n_experts, 4, sc, L.st, dispatch.range.first, opts(L).moe_group_wide);
+    const int bm = 4;
+    mt = max_work_tiles(M, W.n_experts, bm);
+    if (!tiles_serve(grouped, bm, rows))
+      group_tasks(eidx, M, W.n_experts, bm, sc, L.st, dispatch.range.first, opts(L).moe_group_wide);
   }
   const bool wrote_buf =
-      ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0,
-                moe_dp4a_cfg(opts(L), W.blk.dtype, rows, false), L, dispatch.range, nullptr, &gt);
+      ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0, dp4a, L,
+                dispatch.range, nullptr, &gt);
   if (wrote_buf && !dispatch.defer_reduce)
     launch_weighted_sum(sc->down_buf, ew, rows, top_k, H, out, ld_out, accumulate, L, packed_pdl(L), nullptr, eidx,
                         nullptr);

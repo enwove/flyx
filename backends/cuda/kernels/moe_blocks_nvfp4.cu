@@ -40,7 +40,8 @@ struct FNvfp4Planes {
     const uint32_t t = p | n;
     return t | ((t << 1) & 0x80808080u);
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t v = word(u.q, j);

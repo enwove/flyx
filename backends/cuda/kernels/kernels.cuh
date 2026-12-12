@@ -93,7 +93,7 @@ enum AttnImpl : int { kAttnAuto = 0, kAttnSplit = 1, kAttnPerHead = 2 };
 // alone.  Also those cuda_bench and cuda_op_test exercise.
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XXS,
                                         FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K,
-                                        FLYX_DT_GGML_NVFP4};
+                                        FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -105,6 +105,7 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ4_NL:
     case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q8_0:
     case FLYX_DT_GGML_NVFP4: return true;
     default: return false;
   }
@@ -2652,8 +2653,9 @@ struct MoeDp4aConfig {
 extern const MoeDp4aConfig kMoeDp4aConfigs[];
 extern const int kMoeDp4aConfigCount;
 const char* moe_dp4a_name(int cfg);
-bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2);
+bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2, bool is_down = false);
 int moe_gate_up_dp4a(int tuning, int dtype, int rows);
+int moe_down_dp4a(int tuning, int dtype, int rows);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
