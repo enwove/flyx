@@ -798,6 +798,65 @@ void test_planner_own_walk_over_budget_refused() {
   CHECK(ok.layout_hash == 0xF1 && f.alloc.compile_cache_misses() == 1);
 }
 
+// A decode plan whose walk the allocator makes itself (here: another class mask) is admitted with the pageable expert
+// stage its rounds take beside the pool (core/plan/pageable_stage.h), priced for the plan's rounds; plans that differ
+// only in those rounds are not served each other's compiled peaks.
+uint64_t held_in(const std::string& error) {
+  const size_t at = error.find("held ");
+  return at == std::string::npos ? 0 : std::stoull(error.substr(at + 5));
+}
+
+void test_decode_pageable_stage_admitted() {
+  const ManifestRequest mr = solved_request(1, 1);
+  Ids ids;
+  const ResourceManifest m = tiny_manifest(mr, &ids);
+  auto staged_plan = [&](int round_rows, uint64_t hash) {
+    UnifiedPlan p = make_plan(1, 1, {0, 1}, true, hash);
+    p.walk_plan.host_pageable.assign(m.objects.size(), 0);
+    for (int e : {2, 3}) {
+      p.walk_plan.keep[size_t(ids.exp[e])] = Keep::host_read;
+      p.walk_plan.host_pageable[size_t(ids.exp[e])] = 1;
+    }
+    attach_solved(&p, m, mr);
+    if (round_rows > 0) p.pageable_stage_rounds = PageableStageRounds{round_rows, {{0, 1}}};
+    return p;
+  };
+  const UnifiedPlan none = staged_plan(0, 0x57A0), one = staged_plan(1, 0x57A1), two = staged_plan(2, 0x57A2);
+  auto refused_held = [&](Fixture& f, const UnifiedPlan& p) {
+    BudgetProbe probe;
+    probe.answer = device_budget(1);
+    AllocateRequest r = f.req(&p);
+    r.active_classes_mask = ~bit(ObjectKind::graph);  // not the planner's walk: the allocator walks and checks it
+    r.budget_for_shape = probe.fn();
+    const PreparedExecution out = f.alloc.prepare(r);
+    CHECK(!out.ok && out.failure == PrepareFailure::rejected && out.budget_checked && probe.queries == 1);
+    return held_in(out.error);
+  };
+  Fixture f;
+  const uint64_t pool = refused_held(f, none);
+  const uint64_t held1 = refused_held(f, one);
+  const uint64_t held2 = refused_held(f, two);
+  std::fprintf(stderr, "decode stage admitted: pool %llu, 1 row %llu, 2 rows %llu\n", (unsigned long long)pool,
+               (unsigned long long)held1, (unsigned long long)held2);
+  CHECK(pool > 0);
+  CHECK(held1 == pool + 8 * kMiB);   // one row x top_k 1: the one 8 MiB group a round can route to
+  CHECK(held2 == pool + 16 * kMiB);  // two rows: both pageable groups, not a cached peak of the one-row plan
+  CHECK(f.mock.calls == 0);
+
+  Fixture g;
+  BudgetProbe probe;
+  AllocateRequest r = g.req(&two);
+  r.active_classes_mask = ~bit(ObjectKind::graph);
+  r.budget_for_shape = probe.fn();
+  probe.answer = device_budget(held2 - 1);  // the pool fits, the stage beside it does not
+  const PreparedExecution over = g.alloc.prepare(r);
+  CHECK(!over.ok && over.failure == PrepareFailure::rejected && g.mock.calls == 0);
+  probe.answer = device_budget(held2);
+  const PreparedExecution fits = g.alloc.prepare(r);
+  CHECK(fits.ok && fits.budget_checked && g.mock.calls == 1);
+  CHECK(g.mock.bound.count(key_at(ids.exp[3])) && g.mock.bound[key_at(ids.exp[3])].host_tier == FLYX_RES_HOST_PAGEABLE);
+}
+
 // Budgets drift between passes: a cache hit and the fast path of a bound prefill pass are checked again (one query a
 // pass, no publish); unknown budgets refuse; no callback binds unchecked and says so.
 void test_budget_drift_cache_and_fast_path() {
@@ -1448,6 +1507,7 @@ int main() {
   test_single_snapshot_producer();
   test_prefill_facts_snapshot();
   test_planner_own_walk_over_budget_refused();
+  test_decode_pageable_stage_admitted();
   test_budget_drift_cache_and_fast_path();
   test_steady_decode_no_budget_query();
   test_decode_explicit_tiers_keep_planner_hash();

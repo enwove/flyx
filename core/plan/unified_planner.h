@@ -26,6 +26,7 @@
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/kv_geometry_key.h"
+#include "core/plan/pageable_stage.h"
 #include "core/plan/prefill_passes.h"
 #include "core/plan/residency_solver.h"
 #include "core/plan/resource_walk.h"
@@ -51,6 +52,9 @@ struct WorkBatch {
   int64_t max_ctx = 0;             // session KV capacity
   uint64_t session_id = 0;         // active session id for ObjectScope::session binding
   int round_width = 0;             // drafts verified in this round (0 for plain 1-token decode or wide pass)
+  // Rows of the widest round any lowered round plan may run (Plans::widest_round_rows; 0: none known, the plan's own
+  // round): the rounds a decode plan's pageable expert stage is priced for (core/plan/pageable_stage.h).
+  int widest_round_rows = 0;
   bool is_decode_round = false;    // true for steady narrow decode/speculative rounds; false for wide prompt passes
   bool kv_fp8 = true;
   bool kv_draft = false;           // model/session supports a sparse KV indexer (e.g. 2-bit draft KV)
@@ -135,6 +139,9 @@ struct UnifiedPlan {
   uint32_t walk_arena_mask = 0;
   bool walk_include_lent = false;
   uint64_t walk_granule_bytes = 0;
+  // A decode plan's rounds its pageable expert stage covers (walk_result.pageable_stage_bytes): what PlanAllocator
+  // prices a walk plan of its own for this plan with (decode_pageable_stage_bytes); none for a prefill plan.
+  PageableStageRounds pageable_stage_rounds;
   std::vector<interfaces::ObjectLocation> object_locations;
   std::unordered_set<uint64_t> resident_keys;
   std::unordered_set<uint64_t> host_read_keys;
@@ -343,6 +350,7 @@ class UnifiedPlanner {
     bool force_host_compute = false;
     bool host_tiers_fixed = false;
     int round_width = 0;
+    int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)
     int expert_group_size = 8;
     uint64_t expert_heat_version = 0;
     uint64_t prev_decode_resident_hash = 0;

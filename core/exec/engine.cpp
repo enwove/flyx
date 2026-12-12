@@ -17039,6 +17039,7 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.max_ctx = std::max<int64_t>(opt_.max_ctx, 1);
   wb.session_id = session_id;
   wb.round_width = unified_decode_round_width();
+  wb.widest_round_rows = plans_.widest_round_rows();
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);

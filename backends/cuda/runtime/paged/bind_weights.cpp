@@ -584,10 +584,12 @@ struct PagedWeightsState {
   // update_paged_gather_flags has priced the layers for a decode plan: their paged_gather_r1/multi flags are the
   // decision a later session's reserve takes (max_paged_gather_rows), not the measured rates again.
   bool gather_flags_published = false;
-  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): held from the first round that stages
-  // until a decode publish leaves no pageable group, grown to a layer's bound for a wider round.
+  // Decode rounds' staging of routed pageable expert groups (pageable_stage.h): sized by the decode publish that
+  // binds them (hold_pageable_stage) and given back before every executable publish (release_pageable_stage), so it is
+  // held only while a plan that priced it is bound.  flyx_bmodel::pageable_stage_bytes mirrors its size.
   uint8_t* pageable_decode_buf = nullptr;
   size_t pageable_decode_buf_bytes = 0;
+  size_t pageable_stage_planned = 0;  // what the bound plan's rounds take: take_pageable_stage holds it
   size_t last_retier_moves = 0;
   size_t last_retier_bytes = 0;
   double last_retier_ms = 0.0;
@@ -702,6 +704,25 @@ struct PagedWeightsState {
 };
 
 namespace {
+// Holds exactly `bytes` of pageable expert stage (none: 0).  The caller holds residency_mu exclusive (a publish) or,
+// for a round's growth, its sequence's stream is synchronized: cudaFree waits for any kernel still reading the old one.
+// The old buffer goes first, so a refused allocation leaves none (a round then grows it again or fails as before).
+void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
+  if (st.pageable_decode_buf_bytes == bytes && (bytes == 0 || st.pageable_decode_buf)) return;
+  if (st.pageable_decode_buf) {
+    CK(cudaFree(st.pageable_decode_buf));
+    st.pageable_decode_buf = nullptr;
+  }
+  st.pageable_decode_buf_bytes = 0;
+  m->pageable_stage_bytes.store(0, std::memory_order_relaxed);
+  if (bytes == 0) return;
+  // device_malloc: never past the free memory less its floor (on Windows the driver would place it in host memory),
+  // a refusal throws OutOfDeviceMemory like any other device allocation the plan did not fit.
+  st.pageable_decode_buf = static_cast<uint8_t*>(device_malloc(bytes));
+  st.pageable_decode_buf_bytes = bytes;
+  m->pageable_stage_bytes.store(bytes, std::memory_order_relaxed);
+}
+
 void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) {
   if (!st.hybrid_pool) return;
   st.hybrid_pool->clear_planes();
@@ -2866,6 +2887,12 @@ void bind_paged_weights(flyx_bmodel* m) {
   st.hybrid_planes_pending = false;
   bool any_pageable_decode_model = false;
   bool any_host_changed = false;
+  // The pageable expert stage this plan's rounds take (pageable_stage.h): the largest layer's bound for the widest
+  // round a lowered plan runs, as the planner priced it (core/plan/pageable_stage.h).  set_resource_plan holds
+  // prefill_mu, which guards round_plan_rows.
+  const int widest_round = m->round_plan_rows.empty() ? 0 : *m->round_plan_rows.rbegin();
+  const int stage_rows = std::max({rt.plan_rows(), widest_round, 1});
+  size_t stage_need = 0;
   for (auto& el : st.expert_layers) {
     const int n_groups = int(el.groups.size());
     std::vector<const uint8_t*> cur_bases(size_t(n_groups), nullptr);
@@ -2876,6 +2903,7 @@ void bind_paged_weights(flyx_bmodel* m) {
     int res_experts = 0;
     bool any_cpu_in_layer = false;
     bool any_pageable_cold_in_layer = false;
+    std::vector<uint64_t> pageable_slabs;
 
     for (int gi = 0; gi < n_groups; ++gi) {
       const auto& ge = el.groups[size_t(gi)];
@@ -2893,6 +2921,7 @@ void bind_paged_weights(flyx_bmodel* m) {
           if (rec.planned_host_pageable == 1 && rec.has_host_backing()) {
             any_pageable_cold_in_layer = true;
             any_pageable_decode_model = true;
+            if (ge.slab_bytes > 0) pageable_slabs.push_back(ge.slab_bytes);
             base = rec.fixed_device_ptr();  // patched on-demand by stage_pageable_decode_experts before kernel launch
           } else {
             throw std::logic_error("paged bind_weights: host_read expert_group " + rec.name +
@@ -2925,6 +2954,13 @@ void bind_paged_weights(flyx_bmodel* m) {
 
     el.resident_experts = res_experts;
     el.baseline_bases = cur_bases;
+    if (!pageable_slabs.empty()) {
+      int top_k = 0;
+      for (int blk : el.moe_blocks) top_k = std::max(top_k, std::get<MoeBlock>(m->blocks[size_t(blk)]).top_k);
+      namespace ps = ::flyx::interfaces::pageable_stage;
+      const int64_t pairs = top_k > 0 ? ps::round_pairs(stage_rows, top_k) : -1;
+      stage_need = std::max<size_t>(stage_need, size_t(ps::bound(std::move(pageable_slabs), pairs)));
+    }
     const bool want_all_res = (res_experts >= el.n_experts);
     for (int blk : el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
@@ -3120,13 +3156,13 @@ void bind_paged_weights(flyx_bmodel* m) {
   if (!st.from_test) {
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
     m->paged_any_pageable_decode = (rt.plan_phase() == 1u) && any_pageable_decode_model;
-    // A decode plan with no pageable group stages none: its rounds give the staging back (cudaFree waits for the
-    // rounds that read it).  A prefill publish keeps it for the next decode (pageable_stage.h).
-    if (rt.plan_phase() == 1u && !any_pageable_decode_model && st.pageable_decode_buf) {
-      CK(cudaFree(st.pageable_decode_buf));
-      st.pageable_decode_buf = nullptr;
-      st.pageable_decode_buf_bytes = 0;
-    }
+    // The decode plan's stage, taken by its publish once the pool gave back the pages the plan does not hold
+    // (take_pageable_stage); any other plan holds none.
+    st.pageable_stage_planned = rt.plan_phase() == 1u ? stage_need : 0;
+    if (st.pageable_stage_planned == 0) hold_pageable_stage(m, st, 0);
+    if (m->verbose && st.pageable_stage_planned > 0)
+      std::fprintf(stderr, "flyx-cuda: pageable expert stage %.1f MiB (rounds of %d rows)\n",
+                   double(stage_need) / double(1 << 20), stage_rows);
   }
   if (rt.plan_phase() == 1u) {
     if (!st.from_test && !st.paged_gather_measured && !st.expert_layers.empty()) {
@@ -4350,8 +4386,18 @@ std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel*
   return out;
 }
 
+void release_pageable_stage(flyx_bmodel* m) {
+  if (m && m->paged_weights) hold_pageable_stage(m, *m->paged_weights, 0);
+}
+
+void take_pageable_stage(flyx_bmodel* m) {
+  if (m && m->paged_weights) hold_pageable_stage(m, *m->paged_weights, m->paged_weights->pageable_stage_planned);
+}
+
 void on_paged_plan_cleared(flyx_bmodel* m) {
   if (!m || !m->paged_weights) return;
+  m->paged_weights->pageable_stage_planned = 0;
+  release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
   m->paged_weights->resident_populated.clear();
@@ -4407,8 +4453,10 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
   if (hit_groups.empty()) return;
 
   if (total_bytes > wst.pageable_decode_buf_bytes) {
-    // Grow once to the layer's bound for this round's pairs (pageable_stage.h), never per new routing.  The routes'
-    // read above synchronized `st`: the previous layers' kernels reading the old buffer are done.
+    // The publish sized the stage for the widest lowered round (hold_pageable_stage), so a round reaches here only
+    // past it: a round plan lowered after that publish, or a round under a plan that priced no stage.  It still runs
+    // (grown once to the layer's bound for its pairs, never per new routing) and the next publish sizes it again;
+    // the routes' read above synchronized `st`, so the previous layers' kernels reading the old buffer are done.
     std::vector<size_t> slabs;
     for (const auto& ge : found->groups) {
       if (ge.slab_bytes == 0 || ge.gpu_accessible || is_object_resident(rt, ge.tid)) continue;
@@ -4417,16 +4465,13 @@ void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const in
     }
     const size_t want = pageable_stage_capacity(wst.pageable_decode_buf_bytes, total_bytes,
                                                 pageable_stage_bound(std::move(slabs), n_pairs));
-    if (wst.pageable_decode_buf) {
-      CK(cudaFree(wst.pageable_decode_buf));
-      wst.pageable_decode_buf = nullptr;
-      wst.pageable_decode_buf_bytes = 0;
-    }
-    CK(cudaMalloc(reinterpret_cast<void**>(&wst.pageable_decode_buf), want));
-    wst.pageable_decode_buf_bytes = want;
     if (m->verbose)
-      std::fprintf(stderr, "flyx-cuda: pageable expert stage holds %.1f MiB (a round of %d pairs packs %.1f MiB)\n",
-                   double(want) / double(1 << 20), n_pairs, double(total_bytes) / double(1 << 20));
+      std::fprintf(stderr,
+                   "flyx-cuda: pageable expert stage grows past its publish: %.1f -> %.1f MiB (a round of %d pairs "
+                   "packs %.1f MiB)\n",
+                   double(wst.pageable_decode_buf_bytes) / double(1 << 20), double(want) / double(1 << 20), n_pairs,
+                   double(total_bytes) / double(1 << 20));
+    hold_pageable_stage(m, wst, want);
   }
 
   std::vector<const uint8_t*> patched_bases = found->baseline_bases;

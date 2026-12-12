@@ -1048,6 +1048,9 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
+  // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): sized by a decode publish,
+  // given back before every executable publish, read with the pool above by memory() (flyx_memory_info::paged_device).
+  std::atomic<size_t> pageable_stage_bytes{0};
   // Backend's own counters for paged weight host slabs (updated by HostSlab::allocate/release).
   std::atomic<size_t> pinned_weight_bytes{0};
   std::atomic<size_t> pageable_weight_bytes{0};
@@ -1138,6 +1141,10 @@ struct flyx_bmodel : ModelAllocations {
   // The rows of the widest round plan lowered, FLYX_MAX_ROWS at most (a wider one reads strata attention 16 rows at a
   // time): a session's strata scratch holds this many rows, whose log-sum-exps grow with its context.
   int round_rows = 1;
+  // The rows of each round plan lowered and not yet freed, uncapped (a wide lookup round's too; lower, plan_free;
+  // under prefill_mu): the widest is the round a decode publish sizes the pageable expert stage for, as the engine's
+  // planner priced it from the same plans (Plans::widest_round_rows).
+  std::multiset<int> round_plan_rows;
   // A chain round plan past FLYX_MAX_ROWS lowered (a wide lookup round): its strata attention reads the copy 16 rows
   // at a time, so a session's copy ring then holds whole copies, each staged once for all of a round's rows
   // (copy_ring_geometry), rather than chunks every 16 rows would copy again.

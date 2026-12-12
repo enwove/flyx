@@ -2010,6 +2010,10 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
           p->resident_routes += f->top_k;
   if (p->phase == FLYX_PHASE_ROUND && !(p->tree && !p->drafted_tree)) plan_lowered(m, p.get());
   if (p->phase == FLYX_PHASE_ROUND) m->round_rows = std::max(m->round_rows, std::min(p->max_rows, FLYX_MAX_ROWS));
+  if (p->phase == FLYX_PHASE_ROUND) {
+    std::lock_guard<std::mutex> lock(m->prefill_mu);
+    m->round_plan_rows.insert(p->max_rows);
+  }
   // (a wide tree reads no strata copy: validate_round)
   if (wide && !p->tree) m->wide_round = true;
   *out = p.release();
@@ -2018,6 +2022,11 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
+  if (p && p->phase == FLYX_PHASE_ROUND && p->m) {
+    std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+    if (const auto it = p->m->round_plan_rows.find(p->max_rows); it != p->m->round_plan_rows.end())
+      p->m->round_plan_rows.erase(it);
+  }
   if (p && p->owned_prefill_alloc) {
     if (!p->temporary) {
       const int width = p->owned_layer_major.sub_rows ? p->owned_layer_major.sub_rows : p->max_rows;

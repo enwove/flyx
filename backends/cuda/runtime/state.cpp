@@ -2783,7 +2783,11 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
   out->granularity = vmm_piece_bytes();
-  out->paged_device = m->paged_dev_bytes.load(std::memory_order_relaxed);
+  // The decode rounds' pageable expert stage with the pool: the next executable publish gives both back before it
+  // places its plan, and a decode plan's admission charges its own stage (core/plan/pageable_stage.h), so a budget
+  // that adds these back counts the stage once.
+  out->paged_device = m->paged_dev_bytes.load(std::memory_order_relaxed) +
+                      m->pageable_stage_bytes.load(std::memory_order_relaxed);
   out->paged_pinned = m->paged ? uint64_t(m->paged->host_pool().created_bytes())
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);

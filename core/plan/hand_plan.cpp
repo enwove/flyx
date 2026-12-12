@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/hand_plan.h"
+#include "core/plan/pageable_stage.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -880,17 +881,18 @@ bool check_device_and_pinned_fit(const WalkResult& wr, const ResourceManifest& m
   }
   // Fit against what the physical VRAM pool actually holds (granule-rounded resident + lent + pre-mapped
   // transient arena), not the unrounded logical sum: the pool maps 2 MiB granules and holds the transient arena
-  // for the whole pass.
-  const uint64_t device_need =
-      wr.held_peak_bytes > 0 ? wr.held_peak_bytes : (wr.arena_peak_bytes > 0 ? wr.arena_peak_bytes : wr.peak_bytes);
+  // for the whole pass.  A decode plan's pageable expert stage sits beside the pool (pageable_stage.h).
+  const uint64_t device_need = walk_device_need(wr);
   const int need_step =
       wr.held_peak_bytes > 0 && wr.held_peak_step >= 0 ? wr.held_peak_step : wr.peak_step;
   if (device_budget_bytes > 0 && device_need > device_budget_bytes) {
     if (!err) return false;
+    const std::string stage =
+        wr.pageable_stage_bytes > 0 ? " with a pageable expert stage of " + fmt_bytes(wr.pageable_stage_bytes) : "";
     return fail(err, "hand plan does not fit the device budget at " + live_at_step(wr, m, need_step) +
-                         ": peak held " + fmt_bytes(device_need) + " (logical peak " + fmt_bytes(wr.peak_bytes) +
-                         ") exceeds budget " + fmt_bytes(device_budget_bytes) + " by shortfall " +
-                         fmt_bytes(device_need - device_budget_bytes));
+                         ": peak held " + fmt_bytes(device_need) + stage + " (logical peak " +
+                         fmt_bytes(wr.peak_bytes) + ") exceeds budget " + fmt_bytes(device_budget_bytes) +
+                         " by shortfall " + fmt_bytes(device_need - device_budget_bytes));
   }
   if (pinned_budget_bytes > 0 && wr.host_peak_bytes > pinned_budget_bytes) {
     if (!err) return false;

@@ -39,6 +39,10 @@ struct Plans {
   bool oom = false;
 
   int widest() const;  // the most drafts a round verifies
+  // Rows of the widest round any lowered round plan runs (width + 1 for its anchor: drafted, given, tree and adaptive
+  // rounds alike), 0 when none is lowered: the rounds a decode plan's pageable expert stage covers
+  // (WorkBatch::widest_round_rows, core/plan/pageable_stage.h).
+  int widest_round_rows() const;
   void clear_handles();
 };
 

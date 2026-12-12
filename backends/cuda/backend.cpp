@@ -2368,6 +2368,9 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         return fail_exception(e, "set_resource_plan: ");
       }
     }
+    // The pageable expert stage goes before the plan maps: its budget counted these bytes as its own to place (the
+    // paged pool's, memory()), and a decode plan's bind sizes the stage again for its own rounds.
+    if (plan->phase == 0u || plan->phase == 1u) paged::release_pageable_stage(m);
     const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     std::vector<flyx_res_object> probed_objects;
@@ -2401,6 +2404,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     // have full VRAM room while resident weight pins stay untouched.
     if (plan->phase == 1u && m->paged) {
       m->paged->device_pool().trim(0);
+      paged::take_pageable_stage(m);
     }
     const auto pub_t4 = std::chrono::steady_clock::now();
     if (m->verbose && (plan->phase == 0u || plan->phase == 1u)) {

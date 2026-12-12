@@ -252,5 +252,33 @@ int main() {
     check(!b.ok, "  one the backend refuses: the load fails (" + b.err + ")");
     plan::free_plans(&api, &b.plans);
   }
+  {
+    // The rows of the widest round a lowered plan runs (what a decode plan's pageable expert stage is priced for):
+    // width + 1 of every lowered round, given, tree and adaptive alike; a width whose handle is null was not lowered.
+    flyx_plan a{0, -1, 0}, b{3, kDrafterBlock, 0}, c{7, -1, 0}, d{11, kDrafterBlock, 0};
+    plan::Plans p;
+    check(p.widest_round_rows() == 0, "no lowered round: no round rows");
+    p.widths = {0, 3};
+    p.rounds = {&a, &b};
+    check(p.widest_round_rows() == 4, "drafted rounds of 0 and 3: 4 rows");
+    p.given_widths = {7, 63};
+    p.given = {&c, nullptr};
+    check(p.widest_round_rows() == 8, "a given round of 7 lowered, 63 not: 8 rows");
+    p.tree_widths = {15};
+    p.trees = {nullptr};
+    check(p.widest_round_rows() == 8, "  a tree of 15 not lowered counts nothing");
+    p.adaptive = {&d};
+    p.adaptive_checkpoints = {{3, 11}};
+    check(p.widest_round_rows() == 12, "an adaptive round stopping at 3 or 11 drafts: 12 rows");
+    p.adaptive = {nullptr};
+    check(p.widest_round_rows() == 8, "  not lowered: back to 8");
+    Built built = build(chain, -1, true, false, true);
+    int expect = 0;
+    for (int w : built.plans.widths) expect = std::max(expect, w + 1);
+    for (int w : built.plans.given_widths) expect = std::max(expect, w + 1);
+    check(built.ok && built.plans.widest_round_rows() == expect && expect >= 16,
+          "a built set: its widest drafted or given round's rows (" + std::to_string(expect) + ")");
+    plan::free_plans(&api, &built.plans);
+  }
   return flyx::test::finish("plans_test");
 }

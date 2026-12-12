@@ -696,6 +696,7 @@ size_t UnifiedPlanner::HomeCacheKeyHash::operator()(const HomeCacheKey& k) const
                        (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
                        (uint64_t(k.host_tiers_fixed) << 8));
   h = fnv1a_mix(h, uint64_t(k.round_width));
+  h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
   h = fnv1a_mix(h, k.expert_heat_version);
   h = fnv1a_mix(h, k.prev_decode_resident_hash);
@@ -757,7 +758,10 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   }
   const int64_t alloc_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});
   const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
-  const PrefillBudgets home_b = req.state.home_budgets.value_or(req.state.budgets);
+  // The budgets the solve was given; home_b is what a candidate's residency packs against, short of the pageable
+  // expert stage a first solve found its rounds need (solve_staged).
+  const PrefillBudgets home_given = req.state.home_budgets.value_or(req.state.budgets);
+  PrefillBudgets home_b = home_given;
   const uint8_t force_mode = req.work.force_kv_indexed.has_value() ? (*req.work.force_kv_indexed ? 2u : 1u) : 0u;
   HomeCacheKey ckey;
   ckey.ctx_bucket = ctx_bucket_of(active_ctx);
@@ -819,6 +823,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
   ckey.force_host_compute = req.work.force_host_compute;
   ckey.host_tiers_fixed = req.state.host_tiers_fixed;
   ckey.round_width = std::max(req.work.round_width, 0);
+  ckey.widest_round_rows = std::max(req.work.widest_round_rows, 0);
   ckey.expert_group_size = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
   ckey.expert_heat_version = req.expert_heat ? req.expert_heat->version() : 0;
   auto hash_key_set = [](const std::unordered_set<uint64_t>& ks) -> uint64_t {
@@ -855,6 +860,28 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
 
   const bool cpu_backend = req.speeds && req.speeds->is_cpu_backend;
   const bool unlimited_vram = (home_b.device_bytes == 0) || cpu_backend;
+
+  // The rounds a decode plan's pageable expert stage covers: the widest a lowered round plan may run (never below the
+  // plan's own), and the top_k the model states for each layer that leaves an expert group pageable (0, unknown: the
+  // layer's every pageable group).
+  auto pageable_stage_rounds_of = [&](const ResourceManifest& m, const WalkPlan& wp) {
+    PageableStageRounds r;
+    std::unordered_set<int> pageable_layers;
+    for (const ResourceObject& o : m.objects) {
+      if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer && o.id >= 0 &&
+          pageable_host_read(wp, size_t(o.id)))
+        pageable_layers.insert(o.owner.index);
+    }
+    if (pageable_layers.empty()) return r;
+    r.round_rows = std::max({dec_rows, req.work.widest_round_rows, 1});
+    for (size_t s = 0; s < m.steps.size(); ++s) {
+      const int pl = m.steps[s].physical_layer;
+      if (pl < 0 || pageable_layers.count(pl) == 0 || r.top_k_by_layer.count(pl) != 0) continue;
+      r.top_k_by_layer[pl] =
+          req.estimate_step_work ? std::max(req.estimate_step_work(m, int(s), dec_rows, active_ctx).moe_top_k, 0) : 0;
+    }
+    return r;
+  };
 
   struct SteadyCandidate {
     UnifiedPlan plan;
@@ -1660,6 +1687,12 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
       cand.plan.error = wr.error ? wr.error : "UnifiedPlanner::solve_steady_layout: decode walk invalid";
       return cand;
     }
+    // The device stage its rounds copy the pageable expert groups above through (core/plan/pageable_stage.h), for
+    // the widest round a lowered plan may run: beside the pool the walk sized, admitted with it (solve_staged).
+    if (!cpu_backend) {
+      cand.plan.pageable_stage_rounds = pageable_stage_rounds_of(m, wp);
+      wr.pageable_stage_bytes = decode_pageable_stage_bytes(m, wp, cand.plan.pageable_stage_rounds);
+    }
 
     cand.plan.ok = true;
     cand.plan.is_steady_home = true;
@@ -1795,6 +1828,45 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     return cand;
   };
 
+  // A candidate whose pageable expert stage takes its pool past the device budget is solved again with the stage
+  // taken off the budget its residency packs against, so the experts that make room are the ones the residency
+  // values least.  Holding fewer experts can leave more of them pageable and so widen the stage: the reserve only
+  // grows (the most any solve asked), each solve packs less, and a candidate whose pool fits but not with its stage
+  // after the last is refused rather than admitted past the budget.  A pool past the budget on its own is the solve's
+  // as before (the stage does not decide it); nothing changes for a plan with no pageable group or no device limit.
+  auto solve_staged = [&](bool use_indexed) -> SteadyCandidate {
+    constexpr int kStageSolves = 4;
+    const uint64_t budget = home_given.device_bytes;
+    const auto stage_of = [](const SteadyCandidate& c) { return c.plan.walk_result.pageable_stage_bytes; };
+    const auto pool_of = [&](const SteadyCandidate& c) { return walk_device_need(c.plan.walk_result) - stage_of(c); };
+    const auto over = [&](const SteadyCandidate& c) {
+      return c.plan.ok && stage_of(c) > 0 && walk_device_need(c.plan.walk_result) > budget;
+    };
+    home_b = home_given;
+    SteadyCandidate c = solve_candidate(use_indexed);
+    if (unlimited_vram) return c;
+    uint64_t reserve = 0;
+    for (int i = 1; i < kStageSolves && over(c); ++i) {
+      reserve = std::max(reserve, stage_of(c));
+      if (reserve >= budget) break;
+      home_b.device_bytes = budget - reserve;
+      SteadyCandidate again = solve_candidate(use_indexed);
+      home_b = home_given;
+      if (!again.plan.ok) break;  // keep the last solve that placed the layout
+      c = std::move(again);
+    }
+    home_b = home_given;
+    if (over(c) && pool_of(c) <= budget) {
+      c.plan.ok = false;
+      c.plan.error = "UnifiedPlanner::solve_steady_layout: the decode layout's pool (" + std::to_string(pool_of(c)) +
+                     " B) and the stage its rounds copy pageable expert groups through (" +
+                     std::to_string(stage_of(c)) + " B, rounds of " +
+                     std::to_string(c.plan.pageable_stage_rounds.round_rows) + " rows) pass the device budget (" +
+                     std::to_string(budget) + " B)";
+    }
+    return c;
+  };
+
   const interfaces::KvIndexerSpec top_idx_spec = req.work.kv_indexer.value_or(interfaces::KvIndexerSpec{});
   // An OFF session (paged_kv_off(): only a successful FLYX_PAGED_KV_OFF quote freezes it) never takes the paged
   // slots, so its builder states no visit kv_draft object for the paged indexed candidate to read and refuses an
@@ -1815,10 +1887,10 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
 
   SteadyCandidate winner;
   if (force_indexed) {
-    winner = solve_candidate(/*use_indexed=*/true);
-    if (!winner.plan.ok) winner = solve_candidate(/*use_indexed=*/false);
+    winner = solve_staged(/*use_indexed=*/true);
+    if (!winner.plan.ok) winner = solve_staged(/*use_indexed=*/false);
   } else {
-    SteadyCandidate exact = solve_candidate(/*use_indexed=*/false);
+    SteadyCandidate exact = solve_staged(/*use_indexed=*/false);
     // Dual Shadow Price lambda(V) trigger (zero magic thresholds, fully indexer-agnostic via KvIndexerSpec):
     // Evaluate Indexed whenever Exact failed/spilled KV, Indexed is already active, or the VRAM freed by switching
     // global KV to compressed draft (valued at the DP dual shadow price lambda(V)!) plus HBM KV scan time exceeds
@@ -1853,7 +1925,7 @@ UnifiedPlan UnifiedPlanner::solve_steady_layout(const PlanRequest& req, int64_t 
     if (!eval_indexed) {
       winner = std::move(exact);
     } else {
-      SteadyCandidate indexed = solve_candidate(/*use_indexed=*/true);
+      SteadyCandidate indexed = solve_staged(/*use_indexed=*/true);
       auto indexed_fits_host = [&](const UnifiedPlan& p) {
         if (!p.ok) return false;
         if (home_b.pinned_bytes > 0 && p.walk_result.host_peak_bytes > home_b.pinned_bytes) return false;

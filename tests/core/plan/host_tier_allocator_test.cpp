@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <limits>
 #include <cstdlib>
+#include <functional>
 #include <random>
 #include <string>
 #include <utility>
@@ -984,6 +985,236 @@ void test_stage_waits_for_prior_write_back_of_same_object() {
   CHECK(capped.stage_total_ms + 1e-9 >= 24.0 / 9.0);
 }
 
+// ---- A decode plan's pageable expert stage (core/plan/pageable_stage.h) ----
+
+// Two MoE layers of `experts` groups of `group_mib` MiB each (layer 1's groups half the size) and a small resident
+// K/V per layer, one decode row a round.
+ResourceManifest stage_manifest(const ManifestRequest& mr, int experts = 8, uint64_t group_mib = 64) {
+  ResourceManifest m;
+  m.visits = 2;
+  for (int l = 0; l < 2; ++l) {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L" + std::to_string(l);
+    st.visit = l;
+    st.physical_layer = l;
+    st.rows = std::max(mr.rows, 1);
+    ResourceObject kv;
+    kv.name = "kv";
+    kv.kind = ObjectKind::kv_exact;
+    kv.owner = {OwnerKind::visit, l};
+    kv.bytes = 4ull << 20;
+    kv.persistent = true;
+    const int kid = m.add_object(kv);
+    st.uses.push_back({kid, 0, kv.bytes, Access::read_write, 1024, kv.bytes, 0, 0});
+    const uint64_t gb = (l == 0 ? group_mib : group_mib / 2) << 20;
+    for (int e = 0; e < experts; ++e) {
+      ResourceObject o;
+      o.name = "exp";
+      o.kind = ObjectKind::expert_group;
+      o.owner = {OwnerKind::layer, l};
+      o.part = e;
+      o.bytes = gb;
+      o.expert_first = uint32_t(e);
+      o.expert_count = 1;
+      o.prior_heat = 1.0 / double(e + 1);
+      const int eid = m.add_object(o);
+      st.uses.push_back({eid, 0, gb, Access::read, 0, gb / 4, 0, 0});
+    }
+    m.steps.push_back(std::move(st));
+  }
+  return m;
+}
+
+// What the stage holds for `wp`, counted here from its parts: per layer, the min(pairs, groups) largest pageable
+// host_read groups, 256-aligned; the largest layer's.
+uint64_t stage_by_hand(const ResourceManifest& m, const WalkPlan& wp, int64_t pairs, int* most_groups = nullptr) {
+  uint64_t most = 0;
+  int groups_most = 0;
+  for (int l = 0; l < 2; ++l) {
+    std::vector<uint64_t> slabs;
+    for (const auto& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind != ObjectKind::expert_group || o.owner.index != l || wp.keep[id] != Keep::host_read) continue;
+      const bool pg = id < wp.host_tier.size() ? wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)
+                                               : (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
+      if (pg) slabs.push_back((o.bytes + 255) / 256 * 256);
+    }
+    groups_most = std::max(groups_most, int(slabs.size()));
+    std::sort(slabs.begin(), slabs.end(), std::greater<uint64_t>());
+    const size_t take = pairs < 0 ? slabs.size() : std::min(slabs.size(), size_t(pairs));
+    uint64_t sum = 0;
+    for (size_t i = 0; i < take; ++i) sum += slabs[i];
+    most = std::max(most, sum);
+  }
+  if (most_groups) *most_groups = groups_most;
+  return most;
+}
+
+void test_decode_pageable_expert_stage() {
+  namespace ps = flyx::interfaces::pageable_stage;
+  // The bound alone: the largest min(pairs, groups) slabs, each 256-aligned; unknown width takes every group; none
+  // for no pairs.
+  CHECK(ps::bound({100, 1000, 300}, 2) == 1024 + 512);
+  CHECK(ps::bound({100, 1000, 300}, 9) == 1024 + 512 + 256);
+  CHECK(ps::bound({100, 1000, 300}, -1) == 1024 + 512 + 256);
+  CHECK(ps::bound({100, 1000, 300}, 0) == 0);
+  CHECK(ps::bound({}, 4) == 0);
+  CHECK(ps::round_pairs(4, 8) == 32 && ps::round_pairs(0, 8) == 0 && ps::round_pairs(4, 0) == 0);
+  CHECK(ps::bound({UINT64_MAX - 10, UINT64_MAX - 10}, 2) == UINT64_MAX);  // saturates
+
+  // A hand walk plan: layer 0's groups 0..5 pageable host_read (6 x 64 MiB), 6 pinned host_read, 7 resident; layer
+  // 1's groups 0..1 pageable (2 x 32 MiB).  The stage is one layer's at a time: the largest, never the sum.
+  ManifestRequest mr;
+  mr.phase = ManifestPhase::decode;
+  mr.rows = 1;
+  const ResourceManifest m = stage_manifest(mr, 8, 64);
+  WalkPlan wp = floor_plan(m);
+  wp.host_pageable.assign(m.objects.size(), 0);
+  for (const auto& o : m.objects) {
+    if (o.kind != ObjectKind::expert_group) {
+      wp.keep[size_t(o.id)] = Keep::resident;
+      continue;
+    }
+    const int e = o.part;
+    const bool pageable = o.owner.index == 0 ? e < 6 : e < 2;
+    wp.keep[size_t(o.id)] = (o.owner.index == 0 && e == 7) ? Keep::resident : Keep::host_read;
+    wp.host_pageable[size_t(o.id)] = pageable ? 1 : 0;
+  }
+  const uint64_t g64 = 64ull << 20, g32 = 32ull << 20;
+  PageableStageRounds r;
+  r.round_rows = 2;
+  r.top_k_by_layer = {{0, 2}, {1, 2}};
+  CHECK(decode_pageable_stage_bytes(m, wp, r) == 4 * g64);  // 2 rows x top_k 2: 4 of layer 0's 6
+  r.round_rows = 1;
+  CHECK(decode_pageable_stage_bytes(m, wp, r) == 2 * g64);
+  r.round_rows = 16;
+  CHECK(decode_pageable_stage_bytes(m, wp, r) == 6 * g64);  // every pageable group, not the pinned or resident ones
+  r.round_rows = 2;
+  r.top_k_by_layer = {{1, 2}};  // layer 0's top_k unknown: all its pageable groups
+  CHECK(decode_pageable_stage_bytes(m, wp, r) == 6 * g64);
+  r.round_rows = 0;
+  CHECK(decode_pageable_stage_bytes(m, wp, r) == 0);  // no round priced
+  r = PageableStageRounds{2, {{0, 2}, {1, 2}}};
+  // host_tier wins over the host_pageable flag where the plan has one (flatten_resource_plan's rule).
+  WalkPlan tiered = wp;
+  tiered.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_PINNED));
+  for (const auto& o : m.objects)
+    if (o.kind == ObjectKind::expert_group && o.owner.index == 1 && o.part < 4)
+      tiered.host_tier[size_t(o.id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  CHECK(decode_pageable_stage_bytes(m, tiered, r) == 4 * g32);  // layer 0 pinned by its tier, layer 1's 4 pageable
+
+  // Admission: the walk's pool and the stage beside it, against the device budget, positive and negative.
+  WalkOptions wo;
+  wo.held_granule_bytes = 2ull << 20;
+  WalkResult wr = walk(m, wp, wo);
+  CHECK(wr.valid && wr.pageable_stage_bytes == 0);  // walk() never sets it
+  const uint64_t pool = walk_device_need(wr);
+  wr.pageable_stage_bytes = decode_pageable_stage_bytes(m, wp, r);
+  CHECK(walk_device_need(wr) == pool + 4 * g64);
+  std::string err;
+  CHECK(check_hand_plan_fit(wr, m, pool + 4 * g64, 0, &err));
+  CHECK(!check_hand_plan_fit(wr, m, pool + 4 * g64 - 1, 0, &err));
+  CHECK(err.find("pageable expert stage") != std::string::npos && err.find("shortfall 1 bytes") != std::string::npos);
+  PrefillBudgets b;
+  b.device_bytes = pool + 4 * g64 - 1;
+  CHECK(!check_hand_plan_fit(wr, m, b, nullptr));
+  b.device_bytes = pool;  // the pool alone fits: the stage is what refuses it
+  WalkResult no_stage = wr;
+  no_stage.pageable_stage_bytes = 0;
+  CHECK(check_hand_plan_fit(no_stage, m, b, nullptr) && !check_hand_plan_fit(wr, m, b, nullptr));
+
+  // The planner, on 32 groups of 16 MiB (layer 1: 8 MiB): a device budget that holds some groups and a pinned budget
+  // that holds fewer leaves cold groups pageable; the plan states its stage for the widest round (4 rows x top_k 2 =
+  // 8 groups at most, not the layer's every pageable one), inside the budget beside its pool.
+  HardwareSpeeds speeds = HardwareSpeeds::conservative_defaults();
+  speeds.pcie_h2d_bytes_per_ms = 50.0e6;
+  speeds.pcie_d2h_bytes_per_ms = 50.0e6;
+  speeds.host_read_bytes_per_ms = 25.0e6;
+  speeds.pcie_mapped_bytes_per_ms = 25.0e6;
+  speeds.stage_bytes_per_ms = 18.0e6;
+  speeds.decode_copy_bytes_per_ms = 22.0e6;
+  speeds.gpu_hbm_bytes_per_ms = 800.0e6;
+  speeds.gpu_compute_flops_per_ms = 200.0e9;
+  int top_k_asked = 0;
+  auto plan_with = [&](uint64_t device_mib, uint64_t pinned_mib, int widest_rows, bool knows_top_k) {
+    UnifiedPlanner planner;
+    PlanRequest q;
+    q.speeds = &speeds;
+    q.build_manifest = [](const ManifestRequest& x) { return stage_manifest(x, 32, 16); };
+    q.work.rows = 1;
+    q.work.max_ctx = 4096;
+    q.work.pos_begin = 1024;
+    q.work.is_decode_round = true;
+    q.work.expert_group_size = 1;
+    q.work.widest_round_rows = widest_rows;
+    q.state.budgets.device_bytes = device_mib << 20;
+    q.state.budgets.pinned_bytes = pinned_mib << 20;
+    q.state.budgets.ram_bytes = 8192ull << 20;
+    if (knows_top_k) {
+      q.estimate_step_work = [&](const ResourceManifest&, int, int, int64_t) {
+        ++top_k_asked;
+        StepWorkEstimate w;
+        w.moe_top_k = 2;
+        return w;
+      };
+    }
+    return planner.plan(q);
+  };
+  auto manifest_of = [](const UnifiedPlan& p) {
+    if (p.manifest) return *p.manifest;
+    ManifestRequest x;
+    x.phase = ManifestPhase::decode;
+    x.rows = 1;
+    return stage_manifest(x, 32, 16);
+  };
+
+  const UnifiedPlan tight = plan_with(512, 64, 4, true);
+  CHECK(tight.ok);
+  if (tight.ok) {
+    const ResourceManifest pm = manifest_of(tight);
+    int groups = 0;
+    const uint64_t expect = stage_by_hand(pm, tight.walk_plan, 4 * 2, &groups);
+    std::fprintf(stderr, "stage tight: %llu MiB (pageable groups of a layer up to %d), pool %llu MiB, rows %d\n",
+                 (unsigned long long)(tight.walk_result.pageable_stage_bytes >> 20), groups,
+                 (unsigned long long)((walk_device_need(tight.walk_result) -
+                                       tight.walk_result.pageable_stage_bytes) >> 20),
+                 tight.pageable_stage_rounds.round_rows);
+    CHECK(groups > 0 && expect > 0);                                  // cold groups went pageable
+    CHECK(tight.walk_result.pageable_stage_bytes == expect);          // rows 4 x top_k 2, not every group
+    CHECK(tight.pageable_stage_rounds.round_rows == 4 && top_k_asked > 0);
+    CHECK(walk_device_need(tight.walk_result) <= (512ull << 20));     // pool + stage inside the device budget
+    CHECK(check_hand_plan_fit(tight.walk_result, pm, 512ull << 20, 0, nullptr));
+    CHECK(!check_hand_plan_fit(tight.walk_result, pm, walk_device_need(tight.walk_result) - 1, 0, nullptr));
+    CHECK(groups > 8 && expect < stage_by_hand(pm, tight.walk_plan, -1));
+  }
+  // Unknown top_k: the stage takes every pageable group of the largest layer.  With room for it the plan holds it
+  // inside the budget; where a layer's groups (resident or staged, 512 MiB) cannot fit beside the pool, the plan is
+  // refused rather than admitted past the budget.
+  const UnifiedPlan blind = plan_with(704, 64, 4, false);
+  CHECK(blind.ok);
+  if (blind.ok) {
+    const ResourceManifest pm = manifest_of(blind);
+    CHECK(blind.walk_result.pageable_stage_bytes > 0);
+    CHECK(blind.walk_result.pageable_stage_bytes == stage_by_hand(pm, blind.walk_plan, -1));
+    CHECK(walk_device_need(blind.walk_result) <= (704ull << 20));
+  }
+  const UnifiedPlan blind_tight = plan_with(512, 64, 4, false);
+  CHECK(!blind_tight.ok && blind_tight.error.find("pageable expert groups") != std::string::npos);
+  // Pinned RAM holds every cold group: nothing pageable, no stage.
+  const UnifiedPlan roomy = plan_with(512, 4096, 4, true);
+  CHECK(roomy.ok && roomy.walk_result.pageable_stage_bytes == 0 && roomy.pageable_stage_rounds.round_rows == 0);
+  // Wider rounds widen the stage (more groups a round may route to), still inside the budget.
+  const UnifiedPlan wide = plan_with(512, 64, 6, true);
+  CHECK(wide.ok && tight.ok);
+  if (wide.ok && tight.ok) {
+    CHECK(wide.pageable_stage_rounds.round_rows == 6);
+    CHECK(wide.walk_result.pageable_stage_bytes == stage_by_hand(manifest_of(wide), wide.walk_plan, 6 * 2));
+    CHECK(wide.walk_result.pageable_stage_bytes > tight.walk_result.pageable_stage_bytes);
+    CHECK(walk_device_need(wide.walk_result) <= (512ull << 20));
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1001,6 +1232,7 @@ int main() {
   test_no_host_read_ignores_the_mapped_rate();
   test_mapped_rate_has_one_source();
   test_stage_waits_for_prior_write_back_of_same_object();
+  test_decode_pageable_expert_stage();
   if (g_failed) {
     std::fprintf(stderr, "host_tier_allocator_test: %d checks failed\n", g_failed);
     return 1;

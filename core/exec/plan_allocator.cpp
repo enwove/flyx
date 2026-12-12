@@ -82,6 +82,7 @@ plan::WalkResult peak_fields(const plan::WalkResult& wr) {
   p.peak_bytes = wr.peak_bytes;
   p.arena_peak_bytes = wr.arena_peak_bytes;
   p.held_peak_bytes = wr.held_peak_bytes;
+  p.pageable_stage_bytes = wr.pageable_stage_bytes;
   p.host_peak_bytes = wr.host_peak_bytes;
   p.private_pageable_bytes = wr.private_pageable_bytes;
   return p;
@@ -92,9 +93,7 @@ bool fits(const plan::WalkResult& peaks, const plan::PrefillBudgets& b) {
   return plan::check_hand_plan_fit(peaks, kNoManifest, b, nullptr);
 }
 
-uint64_t device_need(const plan::WalkResult& w) {
-  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
-}
+uint64_t device_need(const plan::WalkResult& w) { return plan::walk_device_need(w); }
 
 // The bound pass has the pass shape the plan's walk was solved for (its manifest request's pass, order and
 // sub-batch). A decode round's row count is the round's, not the layout's; a plan without a manifest is own only when
@@ -122,6 +121,12 @@ uint64_t source_signature(const plan::UnifiedPlan& p) {
     h = mix(h, 1 + p.manifest->objects.size());
     h = mix(h, uint64_t(uint32_t(r.rows)) | (uint64_t(uint32_t(r.pass_rows)) << 32));
     h = mix(h, uint64_t(uint32_t(r.sub_rows)) | (uint64_t(r.order) << 32) | (uint64_t(r.phase) << 40));
+  }
+  // The rounds a decode plan's pageable expert stage is priced for: part of the peaks a walk of its own states.
+  if (p.pageable_stage_rounds.round_rows > 0) {
+    h = mix(h, uint64_t(uint32_t(p.pageable_stage_rounds.round_rows)));
+    for (const auto& [layer, top_k] : p.pageable_stage_rounds.top_k_by_layer)
+      h = mix(h, uint64_t(uint32_t(layer)) | (uint64_t(uint32_t(top_k)) << 32));
   }
   return h;
 }
@@ -452,7 +457,14 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
                             p.walk_include_lent == wopt.include_lent_in_arena &&
                             p.walk_granule_bytes == wopt.held_granule_bytes;
     plan::WalkResult computed_wr;
-    const plan::WalkResult& wr = reuse_walk ? p.walk_result : (computed_wr = plan::walk(manifest, wp, wopt));
+    if (!reuse_walk) {
+      computed_wr = plan::walk(manifest, wp, wopt);
+      // A decode walk plan of its own (projected or re-walked) stages the groups it leaves pageable for the same
+      // rounds the planner priced; a prefill plan has none.
+      if (computed_wr.valid && p.phase == 1)
+        computed_wr.pageable_stage_bytes = plan::decode_pageable_stage_bytes(manifest, wp, p.pageable_stage_rounds);
+    }
+    const plan::WalkResult& wr = reuse_walk ? p.walk_result : computed_wr;
     if (!wr.valid) {
       out.failure = PrepareFailure::rejected;
       out.error = std::string("PlanAllocator::prepare walk failed: ") + (wr.error ? wr.error : "invalid walk");

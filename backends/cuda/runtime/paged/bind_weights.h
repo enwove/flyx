@@ -101,6 +101,14 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan);
 // Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
 void on_paged_plan_cleared(flyx_bmodel* m);
 
+// Gives back the decode rounds' pageable expert stage (pageable_stage.h) before an executable publish maps its plan:
+// that plan was priced with these bytes free (memory() reports them with the paged pool), and a decode plan's own
+// bind sizes the stage again (take_pageable_stage).  Under residency_mu exclusive.
+void release_pageable_stage(flyx_bmodel* m);
+// Holds the stage the bound decode plan's rounds take (bind_paged_weights sized it), after the publish's pool gave
+// back the pages that plan does not hold: an allocation that fails fails the publish, never a round.
+void take_pageable_stage(flyx_bmodel* m);
+
 // Refresh streamed weight pointers (expert_group dev_bases + paged_groups, dense_weights, embed_weights,
 // head_weights) from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
 // after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after pull_done_.

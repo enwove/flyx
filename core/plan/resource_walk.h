@@ -179,6 +179,9 @@ struct WalkResult {
   int arena_peak_step = -1;
   uint64_t held_peak_bytes = 0;            // granule-rounded held VRAM peak matching PagedRuntime::load_plan Phase 4a
   int held_peak_step = -1;
+  // A decode plan's pageable expert stage, beside the pool above: never computed by walk() (0), set by the planner
+  // that placed the plan (core/plan/pageable_stage.h decode_pageable_stage_bytes); admitted with walk_device_need.
+  uint64_t pageable_stage_bytes = 0;
   uint64_t host_bytes_ever_needed = 0;  // sum over objects that ever need host backing (NOT the live peak: see below)
   uint64_t other_phase_host_bytes = 0;  // resident objects forced to keep a host copy because another phase moves them off GPU
   uint64_t host_peak_bytes = 0;         // peak live host-backed bytes at any step (the pinned-pool sizing number)

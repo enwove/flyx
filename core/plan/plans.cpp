@@ -7,6 +7,20 @@ namespace flyx::plan {
 
 int Plans::widest() const { return widths.empty() ? 0 : *std::max_element(widths.begin(), widths.end()); }
 
+int Plans::widest_round_rows() const {
+  int rows = 0;
+  const auto take = [&rows](const std::vector<int>& w, const std::vector<flyx_plan*>& handles) {
+    for (size_t i = 0; i < w.size() && i < handles.size(); ++i)
+      if (handles[i]) rows = std::max(rows, w[i] + 1);
+  };
+  take(widths, rounds);
+  take(given_widths, given);
+  take(tree_widths, trees);
+  for (size_t d = 0; d < adaptive.size() && d < adaptive_checkpoints.size(); ++d)
+    if (adaptive[d] && !adaptive_checkpoints[d].empty()) rows = std::max(rows, adaptive_checkpoints[d].back() + 1);
+  return rows;
+}
+
 void Plans::clear_handles() {
   rounds.clear();
   widths.clear();
