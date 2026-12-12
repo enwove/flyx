@@ -1682,6 +1682,11 @@ void test_fused_rounds(const std::filesystem::path& path, const std::string& mod
     if (api->prefill(e->prefill_plan(), s.seq(), prompt.data(), prefix, &plain) || api->read(s.seq(), &r))
       throw std::runtime_error(api->last_error());
     bool matches = r.n_tokens == 1 && r.tokens[0] == want[0];
+    // The rounds below run under this session's own decode home (publish_session_decode_home), published and launched
+    // under one hold of the resource plan lock: the plan the backend holds is otherwise the one published last, a
+    // generation's of another session (fresh_gen's above).
+    std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+    if (std::string why; !publish_session_decode_home(s, &why)) throw std::runtime_error("decode home: " + why);
     std::vector<float> logits;
     auto round = [&](flyx_plan* p, const flyx_gen_params& g, int rows) {
       if (api->launch(p, s.seq(), &g) || api->read(s.seq(), &r)) throw std::runtime_error(api->last_error());
@@ -8716,13 +8721,21 @@ int main(int argc, char** argv) {
             std::vector<flyx_plan*> plans(ready.size());
             std::vector<flyx_seq*> seqs(ready.size());
             std::vector<const flyx_gen_params*> gens(ready.size());
+            std::vector<Session*> members(ready.size());
             for (size_t i = 0; i < ready.size(); ++i) {
               plans[i] = nr[i].plan;
               seqs[i] = ready[i]->session()->seq();
               gens[i] = &nr[i].g;
+              members[i] = ready[i]->session();
             }
+            // As the Scheduler launches them: under the batch's decode home (publish_batch_decode_home, the paged K/V
+            // owner's where the batch carries it), published and launched under one hold of the resource plan lock.
+            std::lock_guard<std::recursive_mutex> hold(cu_dspark->resource_plan_mu());
+            std::string why;
+            if (!publish_batch_decode_home(members.data(), members.size(), &why))
+              throw std::runtime_error("launch_batch's decode home: " + why);
             const int rc = cu_dspark->api()->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(ready.size()));
-            if (rc != 0) throw std::runtime_error("launch_batch failed");
+            if (rc != 0) throw std::runtime_error(std::string("launch_batch: ") + cu_dspark->api()->last_error());
             for (size_t i = 0; i < ready.size(); ++i) ready[i]->launched(nr[i]);
             if (ready.size() == 2) ++batch_calls;
           } else {
