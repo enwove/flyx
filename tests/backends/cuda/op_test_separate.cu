@@ -611,7 +611,7 @@ void separate_paged_gather_case(int gate_dtype, int up_dtype, int down_dtype, bo
     };
     auto slots_of = [&] {
       CK(cudaDeviceSynchronize());
-      std::vector<int> v(size_t(Mmax));
+      std::vector<int> v(static_cast<size_t>(Mmax));
       CK(cudaMemcpy(v.data(), r.gather_slot, v.size() * sizeof(int), cudaMemcpyDeviceToHost));
       return v;
     };
