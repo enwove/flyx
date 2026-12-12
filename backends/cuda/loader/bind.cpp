@@ -1276,13 +1276,20 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     biases(b.gate);
   }
   bind_mapped_moe(L, b, plan, &f, deferred);
+  // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
+  // stored in native planes. Their first call may be inside adaptive graph capture, where
+  // the table upload is forbidden. Deferred projections have no data pointers until publish.
+  const bool q8_rounds = nvfp4_rounds_of(L.model()->opt.kernels) == kNvfp4RoundsQ8;
+  if (q8_rounds && (deferred ? deferred->gate_up.layout.format == ExpertLayout::nvfp4 ||
+                                 deferred->down.layout.format == ExpertLayout::nvfp4
+                           : f.gate_up.q || f.down.q))
+    blocks_init();
   // The clamped SwiGLU and expert biases (gpt-oss's) have the expert kernels' instances of their own on MXFP4 blocks,
   // NVFP4 planes and bf16 rows alone; the other GGML blocks' kernels take neither (moe_blocks_impl.cuh moe_blocks_own),
   // nor do NVFP4 planes' q8 rounds (moe_nvfp4_rounds=q8: the GGML blocks' dp4a tile, moe_blocks_nvfp4.cu).  GELU with
   // no biases (Gemma 4's) takes those instances where they are and, on the other GGML blocks, the instances without a
   // MoeAct (moe_blocks_impl.cuh moe_blocks_gelu); NVFP4 planes' q8 rounds take it no more than the clamped SwiGLU.
   if (!moe_act_base(f.act) || f.down_b) {
-    const bool q8_rounds = nvfp4_rounds_of(L.model()->opt.kernels) == kNvfp4RoundsQ8;
     const bool gelu = f.act.kind == FLYX_MOE_GELU_TANH && !f.act.bias && !f.down_b;
     auto own = [&](const ExpertMat& m) {
       return m.packed() ? m.blk.dtype == FLYX_DT_GGML_MXFP4 || gelu : !(m.q && q8_rounds);
