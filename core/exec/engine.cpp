@@ -8527,11 +8527,20 @@ std::optional<plan::MemoryTable::AvailableMemory> Engine::new_planner_live_avail
   return snap;
 }
 
-std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load) {
-  if (!cuda_backend || !unified_manifest_load || !interfaces::backend_opt_get(options, "expert_load_caches").empty())
-    return options;
-  const bool separated = options.empty() || options.back() == ',';
-  return options + (separated ? "expert_load_caches=0" : ",expert_load_caches=0");
+std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load,
+                                         bool allow_publish) {
+  if (!cuda_backend || !unified_manifest_load) return options;
+  std::string result = options;
+  const auto add_default = [&](const char* key, const char* value) {
+    if (!interfaces::backend_opt_get(options, key).empty()) return;
+    if (!result.empty() && result.back() != ',') result += ',';
+    result += key;
+    result += '=';
+    result += value;
+  };
+  add_default("expert_load_caches", "0");
+  if (allow_publish) add_default("expert_pack", "publish");
+  return result;
 }
 
 flyx_open_options Engine::new_planner_build_open_opts(int gpu_layers, int gpu_experts, int ctx,
@@ -10118,16 +10127,17 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   const bool unified_manifest_load =
       !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) && flyx_backend_has_exact_load(api_) &&
       model_ && model_->model_tree() != nullptr;
-  const bool publish_requested = interfaces::backend_opt_get(clean_backend_opts, "expert_pack") == "publish";
+  const bool allow_publish = unified_manifest_load && unified_manifest_load_ && opt_.resource_plan_file.empty() &&
+                             !forced_.active && flyx_backend_has_startup_probe(api_) && !new_planner_speed_injected_;
+  const bool explicit_publish = interfaces::backend_opt_get(clean_backend_opts, "expert_pack") == "publish";
+  bool publish_requested = false;
   bool calibrate_after_pack = false;
   // The core's reads of the file the real open was given (LoadReads, offered as the legacy open's are), kept past an
   // open that deferred its experts (expert_pack=publish) for the phase-2 publish that packs them (ABI 114
   // flyx_resource_plan::file_reads), and released after it: by the attempt's teardown, the next attempt's open, an
   // open that deferred nothing, or this function's return, refused, failed or thrown.
   std::unique_ptr<LoadReads> pack_reads;
-  if (publish_requested &&
-      (!unified_manifest_load || !unified_manifest_load_ || !opt_.resource_plan_file.empty() || forced_.active ||
-       !flyx_backend_has_startup_probe(api_) || new_planner_speed_injected_)) {
+  if (explicit_publish && !allow_publish) {
     if (err) *err = "expert_pack=publish requires automatic resource planning and a model tree";
     return false;
   }
@@ -11715,7 +11725,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     // Every open of this attempt (the measurement probe's, the estimate's, the real one) with the same options.
     active_open_opts = unified_open_backend_options(
         open_oo.options ? open_oo.options : "", api_->name && std::strcmp(api_->name, "cuda") == 0,
-        unified_manifest_load);
+        unified_manifest_load, allow_publish && winner.order == interfaces::PrefillOrder::pass_by_pass);
+    publish_requested = interfaces::backend_opt_get(active_open_opts, "expert_pack") == "publish";
     open_oo.options = active_open_opts.c_str();
     measure_before_serving_open(winner, open_oo);
     invalidate_new_planner_wall_quotes();

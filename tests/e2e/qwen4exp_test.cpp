@@ -1109,11 +1109,13 @@ void test_expert_publish(const std::string& dir) {
   for (int i = 0; i < 45; ++i) prompt.push_back((i * 37 + 11) % 250);
   for (const std::string stem : {"qwen4exp_wide", "qwen4exp_nvfp4"}) {
     std::vector<int32_t> greedy, sampled;
-    for (const bool publish : {false, true}) {
+    for (const std::string pack : {"legacy", "publish", "auto"}) {
+      const bool publish = pack != "legacy";
       Engine e;
       EngineOptions opt;
       opt.backend = "cuda";
-      opt.backend_options = std::string("head_cert=0,expert_profile=0,expert_pack=") + (publish ? "publish" : "legacy");
+      opt.backend_options = "head_cert=0,expert_profile=0";
+      if (pack != "auto") opt.backend_options += ",expert_pack=" + pack;
       opt.max_ctx = 128;
       opt.prefill_chunk = 32;
       opt.verbose = 1;

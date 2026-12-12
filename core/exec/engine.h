@@ -286,7 +286,10 @@ bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_star
 // unified manifest load, whose first published resource plan migrates every mapped expert layer into the paged runtime
 // and so frees load-time host copies of the device-resident expert pages unread (backends/cuda: cache_movable_pages,
 // migrate_weights).  An expert_load_caches the options already give is kept; any other backend or load is unchanged.
-std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load);
+// Where calibration can follow the automatic resource plan, prefer packing eligible experts
+// into the planned objects. Explicit user choices always win.
+std::string unified_open_backend_options(const std::string& options, bool cuda_backend, bool unified_manifest_load,
+                                         bool allow_publish = false);
 
 // The backend library `o` asks for (else the first of cuda, cpu_ref that loads) and the device it found.  *lib must
 // stay loaded while *api is used.  *path (where given): the library's file ("" for a backend built in).

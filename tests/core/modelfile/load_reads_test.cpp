@@ -72,6 +72,17 @@ void test_unified_gate() {
 // another backend or a load off the unified manifest path leaves the options as given.
 void test_unified_open_options() {
   using flyx::unified_open_backend_options;
+  check(unified_open_backend_options("", true, true, true) == "expert_load_caches=0,expert_pack=publish",
+        "automatic CUDA open requests direct packing");
+  check(unified_open_backend_options("expert_pack=legacy", true, true, true) ==
+            "expert_pack=legacy,expert_load_caches=0",
+        "explicit legacy packing survives automatic CUDA open");
+  check(unified_open_backend_options("expert_load_caches=1,", true, true, true) ==
+            "expert_load_caches=1,expert_pack=publish",
+        "cache and packing preferences are independent");
+  check(unified_open_backend_options("", false, true, true).empty() &&
+            unified_open_backend_options("", true, false, true).empty(),
+        "other backends and non-manifest opens do not inherit CUDA packing options");
   check(unified_open_backend_options("", true, true) == "expert_load_caches=0", "empty options take the key alone");
   check(unified_open_backend_options("head_cert=0", true, true) == "head_cert=0,expert_load_caches=0",
         "the key follows the given options");
