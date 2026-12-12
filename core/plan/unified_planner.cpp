@@ -2323,11 +2323,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                             : std::min(sb.device_bytes, req.state.home_budgets->device_bytes);
     }
 
-    auto fits_stay = [&](const WalkResult& r) {
+    auto fits_device = [&](const WalkResult& r) {
       const uint64_t dn = r.held_peak_bytes > 0 ? r.held_peak_bytes : r.arena_peak_bytes;
-      const bool d_ok = (sb.device_bytes == 0 || dn <= sb.device_bytes);
-      const bool p_ok = (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
-      return r.valid && d_ok && p_ok;
+      return r.valid && (sb.device_bytes == 0 || dn <= sb.device_bytes);
+    };
+    auto fits_stay = [&](const WalkResult& r) {
+      return fits_device(r) && (sb.pinned_bytes == 0 || r.host_peak_bytes <= sb.pinned_bytes);
     };
 
     WalkPlan swp = base_swp;
@@ -2414,7 +2415,9 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         }
         trial.stage_ahead = any_pg ? 2 : 0;
         WalkResult twr = walk(sm, trial, swopt);
-        if (!fits_stay(twr)) return false;
+        // Evicting more weights can only make the pinned constraint tighter for
+        // mapped reads. Find the minimum trim for device room before testing both.
+        if (!fits_device(twr)) return false;
         *wp_out = std::move(trial);
         *wr_out = std::move(twr);
         *trimmed_bytes = tb;
@@ -2444,7 +2447,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         swp = std::move(best_wp);
         swr = std::move(best_wr);
         trimmed_frac = double(best_tb) / double(base_res_weight_bytes);
-        stay_fits = true;
+        stay_fits = fits_stay(swr);
       }
     }
 

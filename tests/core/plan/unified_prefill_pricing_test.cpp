@@ -841,6 +841,26 @@ void test_stay_carries_manifest() {
   check_priced_like(s, reference_quote(rig.req, s), "stay");
 }
 
+// Evicting a weight frees device memory but consumes pinned memory. The maximum trim
+// can fail the latter constraint even when moving only one expert meets both budgets.
+void test_stay_trim_pinned_limit() {
+  Rig rig(0, 38);
+  rig.req.state.home_budgets = ample();
+  rig.req.state.budgets.device_bytes = 78 * kMiB;
+  rig.req.state.budgets.pinned_bytes = 12 * kMiB;
+  const auto p = UnifiedPlanner().plan(rig.req);
+  check(p.ok, "a small trim fits both device and pinned budgets");
+  if (!p.ok) {
+    std::printf("  trim: %s\n", p.error.c_str());
+    return;
+  }
+  check(p.held_peak_bytes <= rig.req.state.budgets.device_bytes &&
+            p.walk_result.host_peak_bytes <= rig.req.state.budgets.pinned_bytes,
+        "the trimmed plan stays within both limits");
+  check(p.host_read_keys.size() == 1 && p.walk_result.host_peak_bytes == 8 * kMiB,
+        "only one expert moves, even though the largest trim would exceed the pinned budget");
+}
+
 // A manual plan whose rules state ownership carries its manifest: the bind (and its quote) still complete moves_off of
 // a resident another phase moves off the device, by key, on every pass manifest.
 void test_manual_moves_off_with_manifest() {
@@ -1786,6 +1806,7 @@ int main(int argc, char**) {
   test_wide_cache_checks_every_pass();
   test_unfrozen_limits_priced_not_cached();
   test_stay_carries_manifest();
+  test_stay_trim_pinned_limit();
   test_manual_moves_off_with_manifest();
   test_prefill_policy_depth_domains();
   test_pass_manifest_reuse_across_probe();
