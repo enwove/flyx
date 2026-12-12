@@ -18,12 +18,15 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <unordered_map>
 #include <set>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "core/exec/load_expert_placement.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/load_weight_view.h"
 #include "core/interfaces/model_tree.h"
@@ -590,6 +593,67 @@ void test_workspace_minimum_layer_by_layer_enclosing() {
   }
 }
 
+void test_initial_expert_placement() {
+  ResourceManifest m;
+  auto group = [](int part) {
+    interfaces::ResourceObject o;
+    o.name = "group " + std::to_string(part);
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 0};
+    o.part = part;
+    o.bytes = 1024;
+    o.expert_first = 4 * part;
+    o.expert_count = 4;
+    return o;
+  };
+  m.add_object(group(0));
+  m.add_object(group(1));
+  auto st = ws_step(StepKind::layer, 16, 0, 0, 0, 0, {{"layer", 512}});
+  st.uses = {{0, 0, 1024, Access::read}, {1, 0, 1024, Access::read}};
+  m.steps.push_back(st);
+
+  // The prefill refers to the same physical groups in reverse order.
+  auto src = std::make_shared<ResourceManifest>();
+  src->add_object(group(1));
+  src->add_object(group(0));
+  plan::UnifiedPlan pf;
+  pf.ok = true;
+  pf.manifest = src;
+  pf.walk_plan.keep = {plan::Keep::resident, plan::Keep::streamed};
+  const auto key = m.objects[1].key;
+  std::unordered_map<uint64_t, uint64_t> capacities{{key, 1024}};
+  plan::WalkOptions options{};
+  auto run = [&](uint64_t bytes) {
+    auto load = plan::floor_plan(m);
+    const auto old = load;
+    const auto n = exec::place_initial_experts(m, pf, capacities, options, bytes, load);
+    if (!n) {
+      check(load.keep == old.keep && load.ownership == old.ownership, "declined placement retains the load plan");
+      return uint64_t(0);
+    }
+    check(n == 1 && load.keep[0] == old.keep[0] && load.keep[1] == plan::Keep::resident &&
+              load.ownership[1] == plan::OwnershipPolicy::single_copy,
+          "only the prefill's resident group goes directly to the device");
+    const auto wr = plan::walk(m, load, options);
+    check(wr.valid && wr.held_peak_bytes >= options.held_granule_bytes && wr.host_peak_bytes == 1024,
+          "the load charges a whole device granule and only the other group on the host");
+    return wr.held_peak_bytes;
+  };
+  const uint64_t need = run(UINT64_MAX);
+  check(need > 0 && run(need) == need && !run(need - 1), "recheck the exact device budget before committing");
+  ++src->objects[0].expert_first;
+  check(!run(UINT64_MAX), "same key, different range cannot be projected");
+  --src->objects[0].expert_first;
+  capacities[key]++;
+  check(!run(UINT64_MAX), "a larger packed capacity may not use the smaller placement");
+  capacities[key]--;
+  pf.phase = 1;
+  check(!run(UINT64_MAX), "no decode layout in place of a prefill");
+  pf.phase = 0;
+  pf.ok = false;
+  check(!run(UINT64_MAX), "a refused prefill leaves the capacity-only load unchanged");
+}
+
 void test_workspace_minimum_walk_budget_short_one_byte() {
   ResourceManifest m;
   interfaces::ResourceObject o;
@@ -670,6 +734,7 @@ void test_workspace_minimum_carry_overflow_is_atomic() {
 int main() {
   const ModuleNode tree = build_tree();
   test_load_weight_view();
+  test_initial_expert_placement();
   test_tree_prefill_refused_or_empty(tree);
   test_tree_decode_refused(tree);
   test_optional_layer_by_layer_refused(tree);

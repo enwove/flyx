@@ -2551,6 +2551,144 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
     return p;
   };
 
+  // A group the phase-2 publish packed straight into VRAM (session-resident, no host copy) is not pinned for good: an
+  // executable plan that streams it or reads it from host saves the whole object to that plan's host tier before its
+  // device pages go back to the pool (its fixed VA kept), and a later plan making it resident under single_copy brings
+  // it back to the same address and drops the host copy again.  `ref` is the packed object the legacy comparison
+  // above passed (the legacy load's planes, zeros elsewhere); every copy of the group must hold exactly it.  A
+  // keep_host return (release_source_on_move = 0) keeps both copies: core must name single_copy for the returns.
+  auto swap_cycle = [&](const std::vector<Group>& groups, const std::vector<uint8_t>& ref) {
+    Opened o;
+    if (!open(true, o)) return;
+    Plan pl;
+    make_plan(groups, pl);
+    EXPECT(api->set_resource_plan(o.m, pl.flat.c_plan()) == 0);
+    const int oid = pl.exp_oids[0];
+    const int tid = o.m->paged->find_object_by_key(pl.man.objects[size_t(oid)].key);
+    EXPECT(tid >= 0 && groups[0].tier == resident && ref.size() == size_t(pl.exp_bytes[0]));
+    if (tid < 0 || groups[0].tier != resident || ref.size() != size_t(pl.exp_bytes[0])) return;
+    PagedRuntime& rt = *o.m->paged;
+    const ObjectTable& tbl = rt.objects();
+    const size_t n = ref.size();
+    const uint8_t* const dev0 = rt.resident_device_ptr(tid);
+    const size_t host0 = tbl.weight_pinned_host_bytes() + tbl.weight_pageable_host_bytes();
+    EXPECT(dev0 != nullptr && rt.is_session_resident_object(tid) && !tbl.get(tid).has_host_backing() &&
+           rt.resident_bytes_for_object(tid) >= n);
+    if (!dev0) return;
+    auto same_as_ref = [&](const uint8_t* bytes, const char* where) {
+      const bool same = bytes && std::memcmp(bytes, ref.data(), n) == 0;
+      if (!same) std::fprintf(stderr, "session-resident swap: %s bytes differ from the packed group\n", where);
+      return same;
+    };
+    auto device_bytes = [&]() {
+      std::vector<uint8_t> b(n);
+      CK(cudaMemcpy(b.data(), rt.resident_device_ptr(tid), n, cudaMemcpyDeviceToHost));
+      return b;
+    };
+    EXPECT(same_as_ref(device_bytes().data(), "phase-2 device"));
+
+    // Tiers as the phase-2 plan's (embed pinned, dense and head pageable, the other groups at their own) except the
+    // swapped group's; a decode plan keeps everything resident (it may stream nothing).
+    using flyx::plan::Keep;
+    using flyx::plan::OwnershipPolicy;
+    auto publish = [&](ManifestPhase phase, Keep keep0, bool pageable0, OwnershipPolicy own0, const char* what) {
+      const size_t n_obj = pl.man.objects.size();
+      flyx::plan::WalkPlan wp = flyx::plan::floor_plan(pl.man);
+      wp.host_pageable.assign(n_obj, 1);
+      for (size_t i = 0; i < n_obj; ++i)
+        if (pl.man.objects[i].kind == ObjectKind::embed_weights) wp.host_pageable[i] = 0;
+      for (size_t gi = 0; gi < groups.size(); ++gi)
+        wp.host_pageable[size_t(pl.exp_oids[gi])] = groups[gi].tier == pageable ? 1 : 0;
+      if (phase == ManifestPhase::decode) wp.keep.assign(n_obj, Keep::resident);
+      wp.keep[size_t(oid)] = keep0;
+      wp.host_pageable[size_t(oid)] = pageable0 ? 1 : 0;
+      wp.ownership.assign(n_obj, OwnershipPolicy::keep_host_for_streaming);
+      wp.ownership[size_t(oid)] = own0;
+      const auto wr = flyx::plan::walk(pl.man, wp);
+      EXPECT(wr.valid);
+      const auto arena = flyx::plan::plan_stream_arena(pl.man, wp, wr);
+      EXPECT(arena.valid);
+      ManifestRequest req{};
+      req.phase = phase;
+      req.rows = phase == ManifestPhase::decode ? 1 : 4;
+      req.pass_rows = req.rows;
+      if (phase == ManifestPhase::decode) req.round_rows = 1;
+      const auto flat = flyx::plan::flatten_resource_plan(pl.man, wr, req, 0, nullptr, &wp, &arena);
+      EXPECT(flat.c_plan()->phase == (phase == ManifestPhase::decode ? 1u : 0u));
+      EXPECT((flat.objects[size_t(oid)].resident != 0) == (keep0 == Keep::resident));
+      EXPECT((flat.objects[size_t(oid)].release_source_on_move != 0) == (own0 == OwnershipPolicy::single_copy));
+      const int rc = api->set_resource_plan(o.m, flat.c_plan());
+      if (rc != 0)
+        std::fprintf(stderr, "session-resident swap: %s publish failed rc=%d err=%s\n", what, rc,
+                     api->last_error ? api->last_error() : "");
+      EXPECT(rc == 0);
+      return rc == 0;
+    };
+    const auto& moe = std::get<MoeBlock>(o.m->blocks[size_t(moe_b)]);
+    auto group_base = [&]() -> const uint8_t* {
+      EXPECT(!moe.paged_groups.empty());
+      if (moe.paged_groups.empty()) return nullptr;
+      const ExpertMat& gu = moe.paged_groups[0].gate_up;
+      return gu.blk.data ? static_cast<const uint8_t*>(gu.blk.data)
+                         : (gu.q ? gu.q : reinterpret_cast<const uint8_t*>(gu.w));
+    };
+    // Out: the device pages are back in the pool, the fixed VA stays reserved, the whole object is valid in `tier`.
+    auto expect_out = [&](HostTier tier, const char* what) {
+      const ObjectRecord& rec = tbl.get(tid);
+      EXPECT(!rt.is_resident_object(tid) && rt.resident_bytes_for_object(tid) == 0 && rec.mapped_bytes == 0);
+      for (const auto& sp : rt.resident_pieces()) EXPECT(sp.object != tid);
+      EXPECT(rec.device_va == reinterpret_cast<uintptr_t>(dev0));
+      EXPECT(rec.has_host_backing() && rec.host_tier == tier && rec.host_range_valid(0, n));
+      EXPECT(same_as_ref(rec.host_ptr(), what));
+      EXPECT(rt.is_session_resident_object(tid));  // the phase-2 mark stays: only its tier moved
+      EXPECT(tbl.weight_pinned_host_bytes() + tbl.weight_pageable_host_bytes() > host0);
+    };
+    // Back: resident at its first address again, the bytes the packer wrote, the binding on the device copy.
+    auto expect_back = [&](bool host_kept, const char* what) {
+      const ObjectRecord& rec = tbl.get(tid);
+      EXPECT(rt.is_resident_object(tid) && rt.resident_bytes_for_object(tid) >= n);
+      EXPECT(rt.resident_device_ptr(tid) == dev0 && rec.mapped_bytes >= n);
+      EXPECT(same_as_ref(device_bytes().data(), what));
+      EXPECT(rec.has_host_backing() == host_kept);
+      EXPECT((tbl.weight_pinned_host_bytes() + tbl.weight_pageable_host_bytes() == host0) == !host_kept);
+      const uint8_t* base = group_base();
+      EXPECT(moe.paged_groups[0].resident && base >= dev0 && base < dev0 + n);
+    };
+
+    // 1. Prefill streams it from pageable memory.
+    if (!publish(ManifestPhase::prefill, Keep::streamed, true, OwnershipPolicy::keep_host_for_streaming,
+                 "prefill streamed"))
+      return;
+    expect_out(HostTier::pageable, "streamed (pageable host)");
+    // 2. Decode makes it resident under single_copy: Step C copies it up once and drops the host copy.
+    if (!publish(ManifestPhase::decode, Keep::resident, false, OwnershipPolicy::single_copy, "decode single_copy"))
+      return;
+    EXPECT(rt.last_load_diag().stepc_bytes == n);
+    expect_back(false, "decode resident after streamed");
+    // 3. Prefill reads it in place from pinned memory: saved pinned, bound there.
+    if (!publish(ManifestPhase::prefill, Keep::host_read, false, OwnershipPolicy::keep_host_for_streaming,
+                 "prefill host_read"))
+      return;
+    expect_out(HostTier::pinned, "host_read (pinned host)");
+    {
+      const uint8_t* dev_host0 = nullptr;
+      CK(cudaMemcpy(&dev_host0, moe.paged_group_hosts_dev, sizeof(const uint8_t*), cudaMemcpyDeviceToHost));
+      EXPECT(rt.is_host_read_object(tid) && moe.paged_groups[0].host_read && dev_host0 == tbl.get(tid).host_ptr());
+      const uint8_t* base = group_base();
+      EXPECT(base >= tbl.get(tid).host_ptr() && base < tbl.get(tid).host_ptr() + n);
+    }
+    // 4. Counterexample: a keep_host return copies it up but keeps the host copy too (two copies of one group).
+    if (!publish(ManifestPhase::decode, Keep::resident, false, OwnershipPolicy::keep_host_for_streaming,
+                 "decode keep_host"))
+      return;
+    expect_back(true, "decode resident keep_host");
+    // 5. The same decode under single_copy: nothing copied again (the device copy is known valid), host dropped.
+    if (!publish(ManifestPhase::decode, Keep::resident, false, OwnershipPolicy::single_copy, "decode single_copy again"))
+      return;
+    EXPECT(rt.last_load_diag().stepc_bytes == 0);
+    expect_back(false, "decode resident single_copy again");
+  };
+
   const std::vector<std::vector<Group>> splits = {
       {{E - 1, pinned}, {1, pageable}},                        // uniform with a short last group
       {{1, resident}, {E - 2, pageable}, {1, pinned}},         // uneven, one of each tier
@@ -2591,6 +2729,7 @@ void expect_deferred_pack_matches_legacy(const flyx_model_desc& base, uint64_t t
       EXPECT(std::memcmp(packed[0].data() + o.gu_data, packed[0].data() + o.up_data,
                          size_t(groups[0].count) * layer.group(1).up.data) != 0);
     }
+    if (groups[0].tier == resident) swap_cycle(groups, packed[0]);
   }
 
   // A plan that would leave the deferred layer where it is (no expert_group objects) is refused before it changes

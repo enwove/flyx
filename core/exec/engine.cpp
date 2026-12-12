@@ -31,6 +31,7 @@
 #include "core/plan/offload_planner.h"
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
+#include "core/exec/load_expert_placement.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/plans.h"
 #include "core/exec/post_open_quotes.h"
@@ -15138,6 +15139,60 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
   }
 
+  // The load-time solves and publishes below are for the primary (owner) session, whose geometry is the snapshot
+  // this load took -- but no session exists yet, so they carried no bound model and the planner/allocator keyed
+  // their caches on an empty geometry the first real owner request could never hit. This tree-less binding (valid()
+  // false: every other request field still comes from the work batch, as with a null bound model) keys them on that
+  // snapshot, so the owner session hits them (equal content under a new pointer interns to the same key; OFF and
+  // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
+  // snapshot is reused as-is: no further backend ask.
+  interfaces::BoundModelTree load_bound_model;
+  load_bound_model.session.kv_geometry = kv_geometry;
+  const interfaces::BoundModelTree* const load_bound_model_ptr =
+      (unified_manifest_load_ && kv_geometry) ? &load_bound_model : nullptr;
+  constexpr int kDefaultLoadPrefillRows = 16384;
+  const int requested_rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : kDefaultLoadPrefillRows;
+  const int target_rows = std::min(requested_rows, max_prefill);
+  auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work) {
+    plan::PlanRequest pf_req;
+    pf_req.bound_model = load_bound_model_ptr;
+    pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
+    pf_req.budget_for_shape = lctx.budget_for_shape;
+    pf_req.speeds = &hardware_speeds_;
+    pf_req.expert_heat = &expert_heat_;
+    pf_req.work = pf_work;
+    pf_req.build_manifest = lctx.build_manifest;
+    pf_req.estimate_step_work = lctx.estimate_step_work;
+    pf_req.model_name = model_file().arch();
+    return unified_planner_.plan(pf_req);
+  };
+
+  // A cold load may need a placement before there are weights to run. The hardware registry
+  // measures transfers independently of the model. Seed it once, reusing it for calibration.
+  auto initialize_load_prices = [&] {
+    // Build the unified ExactStepWorkModel once from flyx_model_desc + prefill_program and seed HardwareSpeeds
+    // through the single-source HardwareProbeRegistry (zero duplicate probes; unified hw_profile_v2 cache).
+    step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
+    {
+      exec::HardwareProbeRequest hpr;
+      hpr.api = api_;
+      hpr.bmodel = bm_;
+      hpr.model = model_.get();
+      hpr.step_work = step_work_model_.get();
+      hpr.vmm_cost = resource_vmm_cost_;
+      hpr.plain_round_ms =
+          (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
+      hpr.max_ctx = opt_.max_ctx;
+      hpr.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
+      std::string probe_err;
+      if (!hw_probe_registry_.populate(hpr, &hardware_speeds_, nullptr, &probe_err)) {
+        log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
+                  probe_err.c_str());
+      }
+    }
+  };
+  if (calibrate_after_pack) initialize_load_prices();
+
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
   plan::WalkPlan load_wp = plan::floor_plan(manifest);
@@ -15202,6 +15257,15 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           load_wp.keep[size_t(id)] = plan::Keep::resident;
           session_resident_keys_.insert(k);
         }
+      }
+      if (calibrate_after_pack && hardware_speeds_.valid()) {
+        const auto work = make_unified_work_batch(target_rows, 0, false);
+        const auto initial = solve_load_prefill(make_unified_loop_context(), work);
+        const size_t groups = exec::place_initial_experts(manifest, initial, max_obj_bytes, wopt,
+                                                           pre_load_budgets.device_bytes, load_wp);
+        if (opt_.verbose)
+          log::info("flyx: load prefill placement at %d rows, solved=%d, %zu expert groups direct to device",
+                    target_rows, initial.ok ? 1 : 0, groups);
       }
     }
   }
@@ -15280,7 +15344,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         for (const auto& o : manifest.objects) {
           if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
           const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-          if (session_resident_keys_.count(k) != 0 || session_pinned_keys_.count(k) != 0) continue;
+          if (load_wp.keep[size_t(o.id)] == plan::Keep::resident || session_pinned_keys_.count(k) != 0) continue;
           spillable.push_back(o.id);
         }
         // Keep-pinned priority at load phase=2:
@@ -15369,7 +15433,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           for (const auto& o : manifest.objects) {
             if (!is_weight_kind(o.kind) || o.bytes == 0) continue;
             const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
-            if (session_resident_keys_.count(k) != 0) continue;
+            if (load_wp.keep[size_t(o.id)] == plan::Keep::resident) continue;
             if (session_pinned_keys_.count(k) != 0) all_weights.push_back(o.id);
           }
           all_weights.insert(all_weights.end(), spillable.begin(), spillable.end());
@@ -15484,26 +15548,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // LIVE does where there are no slots, at Bn).
   invalidate_session_bills();
 
-  // Build the unified ExactStepWorkModel once from flyx_model_desc + prefill_program and seed HardwareSpeeds
-  // through the single-source HardwareProbeRegistry (zero duplicate probes; unified hw_profile_v2 cache).
-  step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
-  {
-    exec::HardwareProbeRequest hpr;
-    hpr.api = api_;
-    hpr.bmodel = bm_;
-    hpr.model = model_.get();
-    hpr.step_work = step_work_model_.get();
-    hpr.vmm_cost = resource_vmm_cost_;
-    hpr.plain_round_ms =
-        (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
-    hpr.max_ctx = opt_.max_ctx;
-    hpr.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
-    std::string probe_err;
-    if (!hw_probe_registry_.populate(hpr, &hardware_speeds_, nullptr, &probe_err)) {
-      log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
-                probe_err.c_str());
-    }
-  }
+  if (!calibrate_after_pack) initialize_load_prices();
 
   if (calibrate_after_pack) {
     if (!time_bound_load_rounds(err)) return false;
@@ -15514,17 +15559,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // did not lock a fixed open layout (or to seed UnifiedPlanner's steady cache at load).
   plan::UnifiedPlan load_r_home;
   plan::WorkBatch load_dec_work;
-  // The load-time solves and publishes below are for the primary (owner) session, whose geometry is the snapshot
-  // this load took -- but no session exists yet, so they carried no bound model and the planner/allocator keyed
-  // their caches on an empty geometry the first real owner request could never hit. This tree-less binding (valid()
-  // false: every other request field still comes from the work batch, as with a null bound model) keys them on that
-  // snapshot, so the owner session hits them (equal content under a new pointer interns to the same key; OFF and
-  // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
-  // snapshot is reused as-is: no further backend ask.
-  interfaces::BoundModelTree load_bound_model;
-  load_bound_model.session.kv_geometry = kv_geometry;
-  const interfaces::BoundModelTree* const load_bound_model_ptr =
-      (unified_manifest_load_ && kv_geometry) ? &load_bound_model : nullptr;
   if (hardware_speeds_.valid()) {
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
     const exec::LoopContext lctx = make_unified_loop_context();
@@ -15654,23 +15688,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (unified_loop_available() && !legacy_override && !plan::use_new_planner() && enough_pinned_for_load_prefill) {
       // Solve the default 16K prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
       // (which decrease cudaMemGetInfo free ahead of Windows WDDM DXGI commit and would skew wddm_budget_reserve).
-      constexpr int kDefaultLoadPrefillRows = 16384;
-      const int requested_rows = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : kDefaultLoadPrefillRows;
-      const int target_rows = std::min(requested_rows, max_prefill);
       const plan::WorkBatch pf_work =
           make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
       const exec::LoopContext lctx = make_unified_loop_context();
-      plan::PlanRequest pf_req;
-      pf_req.bound_model = load_bound_model_ptr;
-      pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
-      pf_req.budget_for_shape = lctx.budget_for_shape;
-      pf_req.speeds = &hardware_speeds_;
-      pf_req.expert_heat = &expert_heat_;
-      pf_req.work = pf_work;
-      pf_req.build_manifest = lctx.build_manifest;
-      pf_req.estimate_step_work = lctx.estimate_step_work;
-      pf_req.model_name = model_file().arch();
-      const plan::UnifiedPlan load_pf_plan = unified_planner_.plan(pf_req);
+      const plan::UnifiedPlan load_pf_plan = solve_load_prefill(lctx, pf_work);
       if (opt_.verbose) {
         // Pre-solve only: solved says plan() returned ok, bound_yet is still 0 -- the publish below (and its
         // "loaded directly" log) is what actually binds it. Probe fields are the solver's own (see UnifiedPlan).
