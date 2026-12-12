@@ -521,11 +521,13 @@ bool rel_commit(SharedRows& sr) {
 // model's layers run fused (the option: these nodes have no fused override), a launch a sequence by each one's own
 // node with the generic ones (fusion=0); the stack's blocks are run_batch's own (rel_attn_layer and moe_layer on
 // SharedRows::all).
-bool rel_node(SharedRows& sr, const flyx_node& n, const Block* b, bool) {
+bool rel_node(SharedRows& sr, size_t k) {
+  const flyx_plan* p = sr.all.p;
+  const flyx_node& n = p->nodes[k];
   if (n.kind == FLYX_NODE_ACCEPT) return sr.bp.seq[0].s->m->opt.fusion && rel_accept(sr);
   if (n.kind == FLYX_NODE_COMMIT) return sr.bp.seq[0].s->m->opt.fusion && rel_commit(sr);
   if (!bank_node(n)) return false;
-  run_node(sr.all, n, b);
+  p->impl[k]->fn(sr.all, n, p->block[k]);
   return true;
 }
 

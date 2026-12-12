@@ -569,7 +569,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
       continue;
     }
     shared.before(k);
-    if (shared.node(n, b, fused)) continue;  // (the stack's own node, on every row)
+    if (shared.node(k)) continue;  // (the stack's own node, on every row)
     if (n.kind == FLYX_NODE_RUN) {
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         embed_rows(bp, *e, before, true);
@@ -577,15 +577,13 @@ void run_batch(const BatchPass& bp, BatchPart part) {
         gdn_rows(bp, *g, fused);
       } else if (const auto* a = std::get_if<AttnBlock>(b)) {
         attn_rows(bp, *a, fused);
-      } else if (const auto* f = std::get_if<MlpBlock>(b)) {
+      } else if (std::get_if<MlpBlock>(b)) {
         Pass all = bp.seq[0];  // row by row: every row at once
         all.rows = bp.rows;
         all.v = bp.v;
-        mlp_layer(all, *f, fused);
-      } else if (const auto* r = std::get_if<RelAttnBlock>(b)) {
-        rel_attn_layer(shared.all, *r, fused);
-      } else if (const auto* me = std::get_if<MoeBlock>(b)) {
-        moe_layer(shared.all, *me, fused);
+        p0->impl[k]->fn(all, n, b);
+      } else if (std::get_if<RelAttnBlock>(b) || std::get_if<MoeBlock>(b)) {
+        p0->impl[k]->fn(shared.all, n, b);
       } else if (!n.arg0) {
         head_rows(bp, std::get<HeadBlock>(*b), true, after);
       }

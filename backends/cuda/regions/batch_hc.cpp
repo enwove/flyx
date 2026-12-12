@@ -138,14 +138,16 @@ void hc_draft(SharedRows& sr, std::vector<bool>*) {
 
 // A mix, scatter, expand or collapse, a PLE block, a gated delta net, an attention or a dense MLP on every row of the
 // round.
-bool hc_node(SharedRows& sr, const flyx_node& n, const Block* b, bool fused) {
+bool hc_node(SharedRows& sr, size_t k) {
+  const flyx_plan* p = sr.all.p;
+  const flyx_node& n = p->nodes[k];
+  const Block* b = p->block[k];
   if (n.kind != FLYX_NODE_RUN || !b) return false;
-  if (const auto* hc = std::get_if<HcBlock>(b)) hc_layer(sr.all, *hc, fused);
-  else if (const auto* p = std::get_if<PleBlock>(b)) ple_layer(sr.all, *p);
-  else if (const auto* g = std::get_if<GdnBlock>(b)) gdn_layer(sr.all, *g, fused);
-  else if (const auto* a = std::get_if<AttnBlock>(b)) attn_layer(sr.all, *a, fused);
-  else if (const auto* f = std::get_if<MlpBlock>(b)) mlp_layer(sr.all, *f, fused);
-  else return false;  // (the embedding, the routed experts and the head: run_batch's own)
+  if (!std::holds_alternative<HcBlock>(*b) && !std::holds_alternative<PleBlock>(*b) &&
+      !std::holds_alternative<GdnBlock>(*b) && !std::holds_alternative<AttnBlock>(*b) &&
+      !std::holds_alternative<MlpBlock>(*b))
+    return false;  // (the embedding, the routed experts and the head: run_batch's own)
+  p->impl[k]->fn(sr.all, n, b);
   return true;
 }
 

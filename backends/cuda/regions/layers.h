@@ -220,8 +220,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     rounds', that the sequences are one model's and each there once.  It holds a round to what the stack takes
 //     (its rows, its plans' nodes, no tree, adaptive or relaxed round): launch_batch's own checks of these after
 //     it fail no round of a stack, and are what holds a model without one.
-//   node: a node of the stack's on every row of the round, or a node of each sequence's own state that the stack
-//     runs in one launch for all the sequences (false for any other node: run_batch's own blocks, or each
+//   node: node k of the round's plan (all's) when it is the stack's on every row of the round, by the plan's
+//     implementation of it (RegionImpl::fn on SharedRows::all), or a node of each sequence's own state that the
+//     stack runs in one launch for all the sequences (false for any other node: run_batch's own blocks, or each
 //     sequence's own).
 //   drafts: takes sequence i's drafting from its plan's own node, for the stack's drafter (false: the node runs
 //     as it is).
@@ -239,7 +240,7 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 struct SharedRows;
 struct SharedStack {
   bool (*shares)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
-  bool (*node)(SharedRows& sr, const flyx_node& n, const Block* b, bool fused);
+  bool (*node)(SharedRows& sr, size_t k);
   bool (*drafts)(SharedRows& sr, size_t i);
   void (*draft)(SharedRows& sr, std::vector<bool>* conf);
   bool (*context)(SharedRows& sr, const flyx_node& n, const Block* b, size_t at);
@@ -280,7 +281,7 @@ struct SharedRows {
   void before(size_t k) {
     if (stack) before_node(all, k, all.p->nodes.size());
   }
-  bool node(const flyx_node& n, const Block* b, bool fused) { return stack && stack->node(*this, n, b, fused); }
+  bool node(size_t k) { return stack && stack->node(*this, k); }
   bool drafts(size_t i) { return stack && stack->drafts(*this, i); }
   void draft(std::vector<bool>* conf) {
     if (stack) stack->draft(*this, conf);
