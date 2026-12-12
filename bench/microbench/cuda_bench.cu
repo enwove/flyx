@@ -213,7 +213,7 @@ void bench_moe_projection(int dtype, bool down) {
   constexpr int H = 2304, I = 1152, E = kMoeExperts, top = kMoeTopK, max_pairs = kMaxBenchRows * top;
   const bool nvfp4 = dtype == FLYX_DT_GGML_NVFP4;
   const int N = down ? H : 2 * I;
-  const int K = down ? (nvfp4 ? I : 1280) : H;  // Q4_K down needs whole 256-value blocks
+  const int K = down ? ((nvfp4 || dtype == FLYX_DT_GGML_Q8_0 || dtype == FLYX_DT_GGML_IQ4_NL) ? I : 1280) : H;
   const size_t input_elems = size_t(down ? max_pairs : kMaxBenchRows) * K;
   MoeBenchBuffers mem;
   ExpertMat W{};
@@ -312,13 +312,13 @@ void bench_moe_projection(int dtype, bool down) {
       run_case(kNvfp4RoundsMma, -1, "mma");
       run_case(kNvfp4RoundsVec, -1, "vec");
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
-        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows)) continue;
+        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
         const std::string name = c < 0 ? "q8" : (std::string("q8:") + moe_dp4a_name(c));
         run_case(kNvfp4RoundsQ8, c, name.c_str());
       }
     } else {
       for (int c = -1; c < kMoeDp4aConfigCount; ++c) {
-        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows)) continue;
+        if (c >= 0 && !moe_dp4a_compiled(dtype, c, !down, rows, down)) continue;
         run_case(kNvfp4RoundsMma, c, moe_dp4a_name(c));
       }
     }
@@ -344,7 +344,9 @@ void bench_moe() {
     if (dtype != FLYX_DT_GGML_NVFP4) bench_moe_projection(dtype, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, false);
   bench_moe_projection(FLYX_DT_GGML_NVFP4, true);
+  bench_moe_projection(FLYX_DT_GGML_Q8_0, true);
   bench_moe_projection(FLYX_DT_GGML_Q4_K, true);
+  bench_moe_projection(FLYX_DT_GGML_IQ3_XXS, true);
 }
 
 // Inkling-2-Mini's (or Qwen4-35B-A3B's) prefill MoE projections on GGML block experts and NVFP4 ones (GGML NVFP4's

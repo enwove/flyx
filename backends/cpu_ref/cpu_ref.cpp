@@ -19,6 +19,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -85,6 +86,10 @@ struct RefModel {
   // load here.
   std::vector<int32_t> warm_prefill;
   uint64_t placement_epoch = 0;  // ABI 90: backend-owned monotonic epoch assigned at open_model
+  bool resource_plan_active = false;
+  uint32_t resource_plan_phase = 0;
+  uint32_t resource_plan_objects = 0;
+  uint32_t resource_plan_steps = 0;
   mutable std::unordered_map<std::string, double> profile_ms;
   mutable std::mutex mu;  // cache and profile_ms: sessions may run on several threads
 
@@ -2779,6 +2784,8 @@ int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_
 void close_model(flyx_bmodel* m) { delete as_m(m); }
 
 int lower(flyx_bmodel* bm, const flyx_program* prog, flyx_plan** out) {
+  if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER || prog->sub_rows != 0)
+    return fail("lower: CPU reference runs whole prefill passes");
   if (prog->n_checkpoints > 0) return fail("adaptive rounds: not in this backend");
   // ABI 90 (PR 4): the program names the exact path; cpu_ref computes the same bits on every path, so it
   // accepts any in-range value and never auto-chooses (zero decisions). Out-of-range values are refused.
@@ -3475,10 +3482,17 @@ bool per_cache_matches_scalar(const int32_t* arr, int32_t n, int32_t scalar) {
     if (arr[i] != scalar) return false;
   return true;
 }
+// ABI 113: a FLYX_PAGED_KV_* it defines.  It keeps no paged slots, so each is the sequence's own memory here: OWNER
+// has nothing to claim or be busy over, as a CUDA model without a resource plan's slots.
+bool paged_kv_known(const flyx_seq_layout* layout) {
+  return !layout || layout->paged_kv == FLYX_PAGED_KV_LIVE || layout->paged_kv == FLYX_PAGED_KV_OFF ||
+         layout->paged_kv == FLYX_PAGED_KV_OWNER;
+}
 bool readable(const flyx_seq_layout* layout) {
   if (!layout || !((layout->method == FLYX_KV_READ_ALL || layout->method == FLYX_KV_AUTO) &&
                    layout->strata_from >= FLYX_STRATA_ADVISE))
     return false;
+  if (!paged_kv_known(layout)) return false;
   if (!per_cache_matches_scalar(layout->device_positions_per_cache, layout->n_device_positions,
                                 layout->device_positions))
     return false;
@@ -3491,7 +3505,15 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out) {
   return seq_new(m, layout->max_ctx, out);
 }
 
-int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
+// The target's K/V caches (the ABI 90 per-cache order): its KV states but a drafter's.
+int32_t target_kv_caches(const RefModel* m) {
+  int32_t n = 0;
+  if (m)
+    for (const flyx_state& st : m->states) n += st.kind == FLYX_STATE_KV && !st.draft;
+  return n;
+}
+
+int seq_size(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out) {
   *out = {};
   if (layout && layout->strata_from < FLYX_STRATA_ADVISE) return fail("seq_size: no such FLYX_KV_AUTO switch");
   if (layout &&
@@ -3499,8 +3521,26 @@ int seq_size(flyx_bmodel*, const flyx_seq_layout* layout, flyx_seq_size* out) {
                                  layout->device_positions) ||
        !per_cache_matches_scalar(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)))
     return fail("seq_size: per-cache boundaries this backend does not place");
+  if (!paged_kv_known(layout)) return fail("seq_size: no such FLYX_PAGED_KV_* mode");
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
+  out->unpaged_device = out->device;
+  // ABI 113, its own: every cache holds max_ctx positions (seq_new), no ring bounds a pass, a round takes at most
+  // FLYX_MAX_ROWS rows (lower), and nothing is ever bound to paged slots, whatever paged_kv asks.
+  out->kv_cap = layout ? layout->max_ctx : 0;
+  out->rows_cap = INT32_MAX;
+  out->wide_rows = FLYX_MAX_ROWS;
+  out->paged = 0;
+  out->n_kv_home = target_kv_caches(as_m(bm));
+  return 0;
+}
+
+// ABI 113: seq_size's answer, and every target cache in the sequence's own memory (FLYX_KV_HOME_ARENA).
+int seq_kv_geometry(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out, int32_t* homes, int32_t n) {
+  if (!bm || !layout || !out) return fail("seq_kv_geometry: null argument");
+  if (n < 0 || (n > 0 && !homes)) return fail("seq_kv_geometry: homes holds no " + std::to_string(n) + " entries");
+  if (const int r = seq_size(bm, layout, out); r != 0) return r;
+  for (int32_t i = 0; i < std::min(n, out->n_kv_home); ++i) homes[i] = FLYX_KV_HOME_ARENA;
   return 0;
 }
 
@@ -3823,6 +3863,100 @@ int opened_placement(flyx_bmodel* bm, flyx_opened_placement* out) {
   return 0;
 }
 
+int set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+  auto* m = reinterpret_cast<RefModel*>(bm);
+  if (!m) return fail("set_resource_plan: null model");
+  if (!plan) {
+    m->resource_plan_active = false;
+    m->resource_plan_phase = 0;
+    m->resource_plan_objects = 0;
+    m->resource_plan_steps = 0;
+    return 0;
+  }
+  if (plan->struct_size < sizeof(flyx_resource_plan)) {
+    return fail("set_resource_plan: struct_size mismatch");
+  }
+  if (plan->n_objects > 0 && !plan->objects) return fail("set_resource_plan: null objects array");
+  if (plan->n_steps > 0 && !plan->steps) return fail("set_resource_plan: null steps array");
+  if (plan->n_pieces > 0 && !plan->pieces) return fail("set_resource_plan: null pieces array");
+  // cold_layer_caps reports no layer whose experts split between devices, so no plan may hand experts to the CPU.
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    if (plan->objects[i].compute_target == FLYX_RES_COMPUTE_CPU) {
+      const char* name = plan->objects[i].name ? plan->objects[i].name : "?";
+      return fail(std::string("set_resource_plan: object ") + name +
+                  " asks for CPU cold experts, which the CPU reference reports for no layer");
+    }
+  }
+  auto check_piece = [&](const flyx_res_piece& pc, const char* where) -> bool {
+    if (pc.object < 0 || uint32_t(pc.object) >= plan->n_objects) {
+      fail(std::string("set_resource_plan: ") + where + " references out-of-range object " + std::to_string(pc.object));
+      return false;
+    }
+    const flyx_res_object& obj = plan->objects[pc.object];
+    if (pc.bytes > 0 && (pc.offset > obj.bytes || pc.bytes > obj.bytes - pc.offset)) {
+      fail(std::string("set_resource_plan: ") + where + " piece exceeds object bytes");
+      return false;
+    }
+    return true;
+  };
+  for (uint32_t i = 0; i < plan->n_pull_before_first; ++i) {
+    if (!plan->pull_before_first) return fail("set_resource_plan: null pull_before_first");
+    if (!check_piece(plan->pull_before_first[i], "pull_before_first")) return -1;
+  }
+  for (uint32_t i = 0; i < plan->n_stage_before_first; ++i) {
+    if (!plan->stage_before_first) return fail("set_resource_plan: null stage_before_first");
+    if (!check_piece(plan->stage_before_first[i], "stage_before_first")) return -1;
+  }
+  for (uint32_t i = 0; i < plan->n_steps; ++i) {
+    const flyx_res_step& st = plan->steps[i];
+    if (st.workspace_bytes > plan->max_workspace_bytes) {
+      return fail("set_resource_plan: step workspace_bytes exceeds max_workspace_bytes");
+    }
+    auto check_range = [&](uint32_t off, uint32_t cnt, const char* label) -> bool {
+      if (cnt == 0) return true;
+      if (off > plan->n_pieces || cnt > plan->n_pieces - off) {
+        fail(std::string("set_resource_plan: ") + label + " slice out of range");
+        return false;
+      }
+      for (uint32_t k = 0; k < cnt; ++k) {
+        if (!check_piece(plan->pieces[off + k], label)) return false;
+      }
+      return true;
+    };
+    if (!check_range(st.pull_offset, st.pull_count, "pull") ||
+        !check_range(st.alloc_offset, st.alloc_count, "alloc") ||
+        !check_range(st.write_back_offset, st.write_back_count, "write_back") ||
+        !check_range(st.release_offset, st.release_count, "release") ||
+        !check_range(st.host_release_offset, st.host_release_count, "host_release") ||
+        !check_range(st.stage_offset, st.stage_count, "stage")) {
+      return -1;
+    }
+  }
+  m->resource_plan_active = true;
+  m->resource_plan_phase = plan->phase;
+  m->resource_plan_objects = plan->n_objects;
+  m->resource_plan_steps = plan->n_steps;
+  if (plan->out_vmm_cost) {
+    plan->out_vmm_cost->granule_bytes = 2ull << 20;
+    plan->out_vmm_cost->map_ms_per_granule = 0.0;
+    plan->out_vmm_cost->unmap_ms_per_granule = 0.0;
+    plan->out_vmm_cost->access_ms_per_granule = 0.0;
+  }
+  if (plan->out_active_classes_mask) {
+    *plan->out_active_classes_mask = 0xFFFu;
+  }
+  return 0;
+}
+
+// Every layer computes on the one CPU device: none splits its routed experts between devices, so none has cold
+// experts another path could take.
+int cold_layer_caps(flyx_bmodel* bm, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
+  if (!bm || !out_n_layers || (capacity > 0 && !out_caps)) return fail("cold_layer_caps: null argument");
+  for (uint32_t i = 0; i < capacity; ++i) out_caps[i] = 0;
+  *out_n_layers = 0;
+  return 0;
+}
+
 const flyx_backend_api kApi = {
     FLYX_BACKEND_ABI_VERSION, sizeof(flyx_backend_api), "cpu_ref",
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
@@ -3858,6 +3992,37 @@ const flyx_backend_api kApi = {
     opened_placement,
     expert_host_copy,
     router_hits,
+    nullptr,  // estimate_load_layout
+    nullptr,  // open_layout
+    nullptr,  // opened_expert_split
+    nullptr,  // estimate_load_layout_with_pinned_room
+    nullptr,  // open_layout_with_pinned_room
+    nullptr,  // layer_residency: no device weights
+    nullptr,  // residency_abilities
+    nullptr,  // measure_layer_move
+    nullptr,  // prefill_workspace: CPU reference does not quote a GPU workspace
+    nullptr,  // startup_query_switches: not implemented on cpu_ref
+    nullptr,  // startup_measure_event_overhead
+    nullptr,  // startup_measure_pcie
+    nullptr,  // startup_measure_stages
+    nullptr,  // startup_measure_cpu_moe
+    nullptr,  // startup_measure_graph_capture
+    nullptr,  // startup_measure_concurrent_ram
+    nullptr,  // backend_abilities
+    nullptr,  // prefill_workspace_budget
+    nullptr,  // set_expert_residency_layers
+    nullptr,  // expert_device_page_bytes
+    nullptr,  // expert_prefill_copy
+    nullptr,  // startup_measure_clocked_stages
+    nullptr,  // expert_move_room
+    set_resource_plan,
+    nullptr,  // legacy_migratable_host_bytes
+    nullptr,  // prefill_carried_workspace
+    nullptr,  // last_pass_telemetry
+    cold_layer_caps,
+    seq_kv_geometry,
+    nullptr,  // prefill_workspace_minimum: the reference carves no device workspace, so no step needs a floor
+    nullptr,  // expert_prior_scores: the reference keeps no decode expert profile
 };
 
 }  // namespace

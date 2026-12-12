@@ -614,6 +614,28 @@ int main() {
       check(Engine::recorded_lock_order_for_test() == std::vector<std::string>{"borrow", "session"},
             "T-lock-order: open_request orders borrow-then-session");
     }
+    {  // Auto-shape path with a hand plan (including pass_rows < rows) and no --shape-*
+      // runs under open_request's held borrow_mu_ without self-deadlocking.
+      plan::HandPlan hp;
+      hp.shape.rows = 32768;
+      hp.shape.pass_rows = 8192;
+      hp.shape.order = interfaces::ManifestOrder::layer_by_layer;
+      hp.shape.sub_rows = 4096;
+      e->set_hand_plan_for_test(hp);
+      Session s(e.get());
+      bool borrowed = false;
+      std::string note;
+      const auto rc = e->open_request(s, 0, 4096, true, &borrowed, &note);
+      check(rc.has_value() && *rc == -1 && !note.empty(),
+            "T-lock-order: open_request auto-shape without --shape-* runs without borrow_mu_ deadlock (" + note + ")");
+      check(e->forced_shape_active(), "T-lock-order: auto-shape activated forced shape");
+      const auto rep = e->forced_shape_report();
+      check(rep.shape.width == 8192 && rep.shape.order == interfaces::PrefillOrder::layer_by_layer &&
+                rep.shape.sub_rows == 4096 && rep.shape.decode == DecodeLayout::return_to_default,
+            "T-lock-order: auto-shape adopted pass_rows=8192, order=layer_by_layer, sub_rows=4096");
+      check(Engine::recorded_lock_order_for_test() == std::vector<std::string>{"borrow", "session"},
+            "T-lock-order: auto-shape open_request preserved borrow-then-session lock order");
+    }
   }
 
   {  // Track D backlog #5: per-layer cold-byte estimate on heterogeneous MoE layers (4 vs 8 experts).

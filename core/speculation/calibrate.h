@@ -39,7 +39,9 @@ struct TimedGroup {
 // timed); a prompt pass's cost beside the rows' (the request plans' price of a prefill pass, Engine::plan_seed_link).
 // layout (where given): the scratch sequence's placement and read method (seq_new_in; its max_ctx set to the prompt's
 // and the rounds' room): the rounds timed reading their keys as it says (the cost fit times plain decoding's round
-// exactly and through the low-bit copy).
+// exactly and through the low-bit copy).  The scratch sequence is a temporary: it never takes the model's paged K/V
+// slots (FLYX_PAGED_KV_OFF, whatever layout asks), and where a build is refused for memory the reserve it lacks is
+// quoted from that same layout.  No layout: seq_new's layout with OFF; no seq_new_in: seq_new, as before.
 // times (where given): what the scratch sequence times at the end for the request plans (ScratchTimes).
 struct ScratchTimes;
 int time_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
@@ -60,18 +62,21 @@ bool costs_plausible(const std::vector<double>& at_short, const std::vector<doub
 // up at start (vLLM's and SGLang's profile runs) does not.  They cost a load what they cost a prompt (Qwen3.8-27B
 // UD-IQ3_XXS's, 256 to 8192 rows on an RTX PRO 6000: 3.6 s), which Engine::load pays for the passes the backend names
 // alone (flyx_backend_api::warm_prefill_rows).  The tokens: `prompt` over and over.  What failed, or "" (a warm-up
-// only: a request that fails the same way says so).
+// only: a request that fails the same way says so).  Its sequence is a temporary as time_rounds' (layout, where
+// given, kept but for max_ctx and the forced OFF).
 std::string warm_prefill(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill,
-                         const std::vector<int>& lengths, const std::vector<int32_t>& prompt);
+                         const std::vector<int>& lengths, const std::vector<int32_t>& prompt,
+                         const flyx_seq_layout* layout = nullptr);
 // Each of `rounds` once on a scratch sequence that first prefills `prompt` (in passes of `chunk` tokens, the prefill
 // plan's rows), untimed: a kernel's first launch loads its module (CUDA loads them as first used), which would
 // otherwise wait in a request's first rounds.  Returns 0, or the backend's status where the scratch sequence, the
 // prompt's prefill or round `plain` (plain decoding's) failed (-1 where the failing call gave no status); another
-// round's failure, 0.  keep_free and short_by as time_rounds'.
+// round's failure, 0.  keep_free and short_by as time_rounds'.  Its sequence is a temporary as time_rounds'
+// (layout, where given, as there).
 int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill, int chunk,
                 const std::vector<flyx_plan*>& rounds, const std::vector<int32_t>& prompt, size_t plain = SIZE_MAX,
                 uint64_t keep_free = 0, uint64_t* short_by = nullptr, double* prefill_ms = nullptr,
-                ScratchTimes* times = nullptr);
+                ScratchTimes* times = nullptr, const flyx_seq_layout* layout = nullptr);
 
 // What the scratch sequence times at the end for the request plans (Engine::setup_request_plans); 0: not timed.
 struct ScratchTimes {

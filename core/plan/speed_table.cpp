@@ -42,8 +42,23 @@ bool same_series_scope_key(const LogicalMeasurementSeries& a, const LogicalMeasu
   const KernelScope ka{a.kernel, a.dims, a.device, a.precision, a.cpu_threads};
   const KernelScope kb{b.kernel, b.dims, b.device, b.precision, b.cpu_threads};
   if (!(ka == kb)) return false;
+  if (a.context_independent != b.context_independent || a.rows_interpolable != b.rows_interpolable) {
+    return false;
+  }
   return a.varies == MeasurementSeries::Varies::rows ? (a.fixed_context_pos == b.fixed_context_pos)
                                                      : (a.fixed_rows == b.fixed_rows);
+}
+
+bool is_spread_noise_pair(const MeasurementSeries::Point& lo, const MeasurementSeries::Point& hi,
+                          bool is_rule_a) {
+  const double spread_lo = std::max(0.0, lo.max_ms - lo.min_ms);
+  const double spread_hi = std::max(0.0, hi.max_ms - hi.min_ms);
+  constexpr double kEventQuantMs = 0.015;  // 15 us WDDM/GPU-event timer quantization floor on sub-20us launches
+  if (is_rule_a) {
+    return (lo.min_ms - hi.max_ms) <= (spread_lo + spread_hi + kEventQuantMs);
+  }
+  const double scale = (lo.work > 0) ? (hi.work / lo.work) : 1.0;
+  return (hi.min_ms - scale * lo.max_ms) <= (scale * spread_lo + spread_hi + kEventQuantMs);
 }
 
 void finalize_logical_series(LogicalMeasurementSeries& ls) {
@@ -83,17 +98,21 @@ void finalize_logical_series(LogicalMeasurementSeries& ls) {
     check.total_time_rule_ok = !(hi.max_ms < lo.min_ms - 1e-12);
     check.per_unit_rule_ok = !(hi.min_ms / hi.work > lo.max_ms / lo.work * (1.0 + 1e-12));
     if (!check.total_time_rule_ok) {
-      ls.excluded[i] = 1;
-      ls.excluded[i + 1] = 1;
-      const double ratio = lo.max_ms > 0 ? hi.max_ms / lo.max_ms : 0.0;
-      ls.contradictions.push_back({lo, hi, ratio});
+      if (!is_spread_noise_pair(lo, hi, /*is_rule_a=*/true)) {
+        ls.excluded[i] = 1;
+        ls.excluded[i + 1] = 1;
+        const double ratio = lo.max_ms > 0 ? hi.max_ms / lo.max_ms : 0.0;
+        ls.contradictions.push_back({lo, hi, ratio});
+      }
     }
     if (!check.per_unit_rule_ok) {
       ls.interval_b_dropped[i] = 1;
-      const double rate_lo = lo.max_ms / lo.work;
-      const double rate_hi = hi.min_ms / hi.work;
-      const double ratio = rate_lo > 0 ? rate_hi / rate_lo : 0.0;
-      ls.contradictions.push_back({lo, hi, ratio});
+      if (!is_spread_noise_pair(lo, hi, /*is_rule_a=*/false)) {
+        const double rate_lo = lo.max_ms / lo.work;
+        const double rate_hi = hi.min_ms / hi.work;
+        const double ratio = rate_lo > 0 ? rate_hi / rate_lo : 0.0;
+        ls.contradictions.push_back({lo, hi, ratio});
+      }
     }
   }
   ls.healthy_indices.clear();
@@ -183,7 +202,9 @@ bool insert_measurement_series(SpeedTable& speed, const MeasurementSeries& entry
         const KernelScope kb{existing.kernel, existing.dims, existing.device, existing.precision,
                              existing.cpu_threads};
         if (!(ka == kb)) continue;
-        if (existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos) {
+        if (existing.fixed_rows != entry.fixed_rows || existing.fixed_context_pos != entry.fixed_context_pos ||
+            existing.context_independent != entry.context_independent ||
+            existing.rows_interpolable != entry.rows_interpolable) {
           continue;
         }
       }
@@ -238,6 +259,28 @@ bool record_residency_point(SpeedTable& speed, ResidencySeries::Direction direct
     target = &speed.residency_series.back();
   }
   target->points.push_back(ResidencySeries::Point{bytes, min_ms, max_ms, sample_count});
+  return true;
+}
+
+bool record_row_buffer_point(SpeedTable& speed, bool is_free, double bytes, double min_ms, double max_ms,
+                             int sample_count, std::string* diagnostic, bool serving) {
+  if (!(bytes > 0) || !std::isfinite(bytes)) {
+    if (diagnostic) *diagnostic = "rejected row_buffer point: non-positive or non-finite bytes";
+    return false;
+  }
+  if (!is_valid_transfer_point(bytes, min_ms, diagnostic)) return false;
+  if (!is_valid_transfer_point(bytes, max_ms, diagnostic)) return false;
+  if (!std::isfinite(min_ms) || !std::isfinite(max_ms) || min_ms < 0 || max_ms < min_ms) {
+    if (diagnostic) *diagnostic = "rejected row_buffer point: non-finite, negative, or unordered interval";
+    return false;
+  }
+  if (sample_count < 0) {
+    if (diagnostic) *diagnostic = "rejected row_buffer point: negative sample_count";
+    return false;
+  }
+  auto& dst = serving ? (is_free ? speed.serving_row_buffer_free_points : speed.serving_row_buffer_alloc_points)
+                      : (is_free ? speed.row_buffer_free_points : speed.row_buffer_alloc_points);
+  dst.push_back(ResidencySeries::Point{bytes, min_ms, max_ms, sample_count});
   return true;
 }
 
@@ -307,6 +350,8 @@ std::vector<LogicalMeasurementSeries> build_measurement_series_index(const Speed
     key.dims = ms.dims;
     key.fixed_rows = ms.fixed_rows;
     key.fixed_context_pos = ms.fixed_context_pos;
+    key.context_independent = ms.context_independent;
+    key.rows_interpolable = ms.rows_interpolable;
     key.host_memory_class = (ms.device == interfaces::WorkStage::Device::disk) ? HostMemoryClass::pinned
                                                                                : ms.host_memory_class;
 
@@ -372,7 +417,19 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
   const auto& h = *h_ptr;
   if (h.empty()) return out;
   const char* axis_cstr = (ls.varies == MeasurementSeries::Varies::bytes) ? "bytes=" : "w=";
-  if (ls.points.size() >= 2) {
+  // Exact-work query against a healthy point: either a calibrated multi-work
+  // axis (points.size() >= 2), or a context_length series where >= 2 distinct
+  // context positions share constant sparse QSA work (e.g. ctx > token_budget).
+  bool distinct_context_merged = false;
+  if (ls.varies == MeasurementSeries::Varies::context_length && ls.points.size() == 1 && ls.raw.size() >= 2) {
+    for (size_t i = 1; i < ls.raw.size(); ++i) {
+      if (ls.raw[i].context_pos != ls.raw[0].context_pos) {
+        distinct_context_merged = true;
+        break;
+      }
+    }
+  }
+  if (ls.points.size() >= 2 || distinct_context_merged) {
     double eq_ms = -1.0;
     int eq_count = 0;
     double eq_min = 0;
@@ -388,10 +445,14 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     if (eq_ms >= 0.0) {
       out.ok = true;
       out.bound_ms = eq_ms;
+      out.noise_ms = std::max(0.0, eq_max - eq_min);
       out.linear_interp_ms = 0.0;
       out.sample_count = eq_count;
       out.min_ms = eq_min;
       out.max_ms = eq_max;
+      out.seg_w_lo = w;
+      out.seg_w_hi = w;
+      out.seg_tag = 1;
       if (build_basis) {
         out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(w) + " (" +
                     fmt_series_num(eq_ms) + " ms)";
@@ -410,30 +471,12 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     return false;
   };
   const size_t f = h.front(), b = h.back();
+  // Section 5 Build Step 5: NEVER extrapolate below the first healthy point or
+  // above the last healthy point. Refusal names the missing scope at caller.
   if (w < ls.points[f].work) {
-    out.ok = true;
-    out.bound_ms = ls.points[f].max_ms;
-    out.linear_interp_ms = 0.0;
-    out.sample_count = ls.points[f].sample_count;
-    out.min_ms = ls.points[f].min_ms;
-    out.max_ms = ls.points[f].max_ms;
-    if (build_basis) {
-      out.basis = std::string("rule(a) from series point ") + axis_cstr + fmt_series_num(ls.points[f].work) + " (" +
-                  fmt_series_num(ls.points[f].max_ms) + " ms)";
-    }
     return out;
   }
   if (w > ls.points[b].work) {
-    out.ok = true;
-    out.bound_ms = ls.points[b].max_ms * (w / ls.points[b].work);
-    out.linear_interp_ms = 0.0;
-    out.sample_count = ls.points[b].sample_count;
-    out.min_ms = ls.points[b].min_ms;
-    out.max_ms = ls.points[b].max_ms;
-    if (build_basis) {
-      out.basis = std::string("rule(b) from series point ") + axis_cstr + fmt_series_num(ls.points[b].work) + " (" +
-                  fmt_series_num(ls.points[b].max_ms) + " ms)";
-    }
     return out;
   }
   for (size_t k = 0; k + 1 < h.size(); ++k) {
@@ -441,9 +484,15 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
     if (ls.points[loi].work < w && w < ls.points[hii].work) {
       const auto& lo = ls.points[loi];
       const auto& hi = ls.points[hii];
-      const double bound_a = hi.max_ms;
+      const double bound_a = std::max(lo.max_ms, hi.max_ms);
       const bool dropped = is_dropped(loi, hii);
-      const double bound_b = dropped ? bound_a : lo.max_ms * (w / lo.work);
+      out.rule_b_dropped = dropped;
+      out.bracket_lo_work = lo.work;
+      out.bracket_lo_ms = lo.max_ms;
+      out.bracket_hi_work = hi.work;
+      out.bracket_hi_ms = hi.max_ms;
+      const double scale = (lo.work > 0) ? (w / lo.work) : 1.0;
+      const double bound_b = dropped ? bound_a : lo.max_ms * scale;
       out.ok = true;
       out.bound_ms = std::min(bound_a, bound_b);
       out.linear_interp_ms = lo.max_ms + (hi.max_ms - lo.max_ms) * ((w - lo.work) / (hi.work - lo.work));
@@ -451,6 +500,23 @@ TwoRuleSeriesBound evaluate_two_rule_series_bound(const LogicalMeasurementSeries
       out.sample_count = use_b ? lo.sample_count : hi.sample_count;
       out.min_ms = use_b ? lo.min_ms : hi.min_ms;
       out.max_ms = use_b ? lo.max_ms : hi.max_ms;
+      out.noise_ms = use_b ? (std::max(0.0, lo.max_ms - lo.min_ms) * scale) : std::max(0.0, hi.max_ms - hi.min_ms);
+      if (dropped || !(lo.max_ms > 0) || !(lo.work > 0)) {
+        out.seg_w_lo = std::nextafter(lo.work, hi.work);
+        out.seg_w_hi = hi.work;
+        out.seg_tag = 3;
+      } else {
+        const double w_kink = hi.max_ms * lo.work / lo.max_ms;
+        if (use_b) {
+          out.seg_w_lo = lo.work;
+          out.seg_w_hi = std::min(w_kink, hi.work);
+          out.seg_tag = 2;
+        } else {
+          out.seg_w_lo = std::max(lo.work, w_kink);
+          out.seg_w_hi = hi.work;
+          out.seg_tag = 3;
+        }
+      }
       if (build_basis) {
         out.basis = std::string(use_b ? "rule(b)" : "rule(a)") + " over [" + axis_cstr +
                     fmt_series_num(lo.work) + " (" + fmt_series_num(lo.max_ms) + " ms), " + axis_cstr +

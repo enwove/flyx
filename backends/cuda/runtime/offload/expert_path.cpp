@@ -25,7 +25,8 @@ namespace {
 // 2: the CPU path's NVFP4 dot in ggml's arithmetic.  3: every choice's CPU-side rates (ggml and GPU order; vec and q8).
 // 4: visit-level CPU rates at 1 and 4 round rows (with GPU<->Host ticket handoff) and concurrent GPU+CPU hybrid rates.
 // 5: fast cold_dot/cold_q8 split-plane kernels (removed GPU-order CPU rates stay 0) with both q8 and vec hybrid rates.
-constexpr unsigned kVersion = 5;
+// 6: multi-row L2-resident CPU cold-expert compute ceilings (exact_vec_gflops, exact_q8_gflops) for roofline pricing.
+constexpr unsigned kVersion = 6;
 constexpr const char* kMagic = "flyx expert path rates";
 // Upper bound for plausible GB/s rates (1 PB/s): orders of magnitude above hardware, well below binary64 overflow.
 constexpr double kMaxPlausibleRateGBs = 1e6;
@@ -422,17 +423,18 @@ std::string encode_path_rates(uint64_t key, const PathRates& r) {
       !rate_valid(r.cpu_gpu) || !rate_valid(r.exact_vec) || !rate_valid(r.exact_q8) || !rate_valid(r.cpu_ggml_r1) ||
       !rate_valid(r.cpu_ggml_r4) || !rate_valid(r.cpu_gpu_r1) || !rate_valid(r.cpu_gpu_r4) ||
       !rate_valid(r.link_mapped) || !rate_valid(r.hybrid_link_vec) || !rate_valid(r.hybrid_exact_vec) ||
-      !rate_valid(r.hybrid_link_q8) || !rate_valid(r.hybrid_exact_q8) || !threads_valid(r.cpu_threads) ||
-      !threads_valid(r.hybrid_threads))
+      !rate_valid(r.hybrid_link_q8) || !rate_valid(r.hybrid_exact_q8) || !rate_valid(r.exact_vec_gflops) ||
+      !rate_valid(r.exact_q8_gflops) || !threads_valid(r.cpu_threads) || !threads_valid(r.hybrid_threads))
     return {};
-  char body[512];
+  char body[640];
   const int nb = std::snprintf(
       body, sizeof(body),
       "%s %u\nkey %016llx\nrates %.4f %.4f %.4f %d %d\nchoices %.4f %.4f %.4f %.4f\n"
-      "visits %.4f %.4f %.4f %.4f\nhybrid %.4f %.4f %.4f %.4f %.4f\n",
+      "visits %.4f %.4f %.4f %.4f\nhybrid %.4f %.4f %.4f %.4f %.4f\nflops %.4f %.4f\n",
       kMagic, kVersion, static_cast<unsigned long long>(key), r.link, r.cpu, r.exact, r.cpu_threads, r.hybrid_threads,
       r.cpu_ggml, r.cpu_gpu, r.exact_vec, r.exact_q8, r.cpu_ggml_r1, r.cpu_ggml_r4, r.cpu_gpu_r1, r.cpu_gpu_r4,
-      r.link_mapped, r.hybrid_link_vec, r.hybrid_exact_vec, r.hybrid_link_q8, r.hybrid_exact_q8);
+      r.link_mapped, r.hybrid_link_vec, r.hybrid_exact_vec, r.hybrid_link_q8, r.hybrid_exact_q8, r.exact_vec_gflops,
+      r.exact_q8_gflops);
   if (nb <= 0 || size_t(nb) >= sizeof(body)) return {};
   const std::string text(body, size_t(nb));
   char sum[40];
@@ -456,18 +458,18 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
   if (!parse_hex_u64(tail.substr(4), &sum) ||
       sum != fingerprint_bytes(kFingerprintSeed, body.data(), body.size()))
     return false;
-  // Split body into exactly 6 LF/CRLF-terminated lines (no trailing garbage).
-  std::string_view lines[6];
+  // Split body into exactly 7 LF/CRLF-terminated lines (no trailing garbage).
+  std::string_view lines[7];
   size_t pos = 0, n_lines = 0;
   while (pos < body.size()) {
     const size_t nl = body.find('\n', pos);
-    if (nl == std::string_view::npos || n_lines >= 6) return false;
+    if (nl == std::string_view::npos || n_lines >= 7) return false;
     std::string_view line = body.substr(pos, nl - pos);
     if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
     lines[n_lines++] = line;
     pos = nl + 1;
   }
-  if (n_lines != 6) return false;
+  if (n_lines != 7) return false;
 
   std::string_view tok[6];
   // Line 0: "flyx expert path rates <version>"
@@ -508,6 +510,11 @@ bool decode_path_rates(const std::string& text, uint64_t key, PathRates* out) {
   if (!split_line_tokens(lines[5], tok, 6) || tok[0] != "hybrid" || !parse_strict_double(tok[1], &r.link_mapped) ||
       !parse_strict_double(tok[2], &r.hybrid_link_vec) || !parse_strict_double(tok[3], &r.hybrid_exact_vec) ||
       !parse_strict_double(tok[4], &r.hybrid_link_q8) || !parse_strict_double(tok[5], &r.hybrid_exact_q8))
+    return false;
+
+  // Line 6: "flops <exact_vec_gflops> <exact_q8_gflops>"
+  if (!split_line_tokens(lines[6], tok, 3) || tok[0] != "flops" ||
+      !parse_strict_double(tok[1], &r.exact_vec_gflops) || !parse_strict_double(tok[2], &r.exact_q8_gflops))
     return false;
 
   if (out) *out = r;

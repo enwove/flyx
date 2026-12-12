@@ -453,6 +453,7 @@ void test_linear_f32_pass();
 void test_inkling2_shortconv();
 void test_inkling2_sublayer_fusion();
 void test_inkling2_rel_prep_kv_sc();
+void test_inkling2_materialize_strata();
 void test_inkling2_rel_attn();
 void test_inkling2_rel_strata();
 void test_inkling2_moe();

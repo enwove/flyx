@@ -1,0 +1,604 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "core/exec/plan_allocator.h"
+
+#include <algorithm>
+#include <bit>
+#include <utility>
+
+namespace flyx::exec {
+namespace {
+
+// splitmix64 finalizer of each word, folded in order (CompileKey has many small, correlated fields).
+uint64_t mix(uint64_t h, uint64_t v) {
+  v += 0x9e3779b97f4a7c15ull;
+  v = (v ^ (v >> 30)) * 0xbf58476d1ce4e5b9ull;
+  v = (v ^ (v >> 27)) * 0x94d049bb133111ebull;
+  v ^= v >> 31;
+  return (h ^ v) * 0x100000001b3ull + (h >> 29);
+}
+
+uint64_t key_of(const interfaces::ResourceObject& o) {
+  return o.key ? o.key : interfaces::scoped_object_key(o.kind, o.owner, o.part, o.scope, o.session_id);
+}
+
+bool is_weight_kind(interfaces::ObjectKind k) {
+  switch (k) {
+    case interfaces::ObjectKind::dense_weights:
+    case interfaces::ObjectKind::expert_group:
+    case interfaces::ObjectKind::embed_weights:
+    case interfaces::ObjectKind::head_weights:
+    case interfaces::ObjectKind::drafter_weights:
+      return true;
+    default:
+      return false;
+  }
+}
+
+uint32_t kind_bit(int32_t kind) { return (kind >= 0 && kind < 32) ? (1u << uint32_t(kind)) : 0u; }
+
+// The shared weights a flat plan binds resident. Known classes: the weight classes the manifest declares, all of whose
+// objects are shared (a class with any other object is unprovable). nullptr: the flat plan does not mirror the manifest.
+std::shared_ptr<const plan::ActiveWeightLayout> bound_weights(const interfaces::ResourceManifest& m,
+                                                              const plan::FlatResourcePlan& flat) {
+  if (flat.objects.size() != m.objects.size()) return nullptr;
+  uint32_t declared = 0;
+  uint32_t unprovable = 0;
+  for (const auto& o : m.objects) {
+    if (!is_weight_kind(o.kind)) continue;
+    const uint32_t bit = kind_bit(int32_t(o.kind));
+    declared |= bit;
+    if (o.scope != interfaces::ObjectScope::shared) unprovable |= bit;
+  }
+  auto w = std::make_shared<plan::ActiveWeightLayout>();
+  w->known_classes_mask = declared & ~unprovable;
+  for (const flyx_res_object& fo : flat.objects) {
+    if (fo.resident == 0 || (w->known_classes_mask & kind_bit(fo.kind)) == 0) continue;
+    w->resident[fo.key] = plan::ActiveWeightLayout::Entry{fo.bytes, fo.release_source_on_move != 0};
+  }
+  return w;
+}
+
+// `weights` restricted to the classes in `mask` (allocates only when the mask drops a known class).
+std::shared_ptr<const plan::ActiveWeightLayout> restrict_weights(
+    const std::shared_ptr<const plan::ActiveWeightLayout>& weights, const plan::FlatResourcePlan& flat,
+    uint32_t mask) {
+  if (!weights) return nullptr;
+  const uint32_t known = weights->known_classes_mask & mask;
+  if (known == 0) return nullptr;
+  if (known == weights->known_classes_mask) return weights;
+  auto w = std::make_shared<plan::ActiveWeightLayout>();
+  w->known_classes_mask = known;
+  for (const flyx_res_object& fo : flat.objects) {
+    if (fo.resident == 0 || (known & kind_bit(fo.kind)) == 0) continue;
+    w->resident[fo.key] = plan::ActiveWeightLayout::Entry{fo.bytes, fo.release_source_on_move != 0};
+  }
+  return w;
+}
+
+// The scalar fields check_hand_plan_fit reads (cached entries keep these, not the walk's steps).
+plan::WalkResult peak_fields(const plan::WalkResult& wr) {
+  plan::WalkResult p;
+  p.valid = wr.valid;
+  p.peak_bytes = wr.peak_bytes;
+  p.arena_peak_bytes = wr.arena_peak_bytes;
+  p.held_peak_bytes = wr.held_peak_bytes;
+  p.host_peak_bytes = wr.host_peak_bytes;
+  p.private_pageable_bytes = wr.private_pageable_bytes;
+  return p;
+}
+
+bool fits(const plan::WalkResult& peaks, const plan::PrefillBudgets& b) {
+  static const interfaces::ResourceManifest kNoManifest;
+  return plan::check_hand_plan_fit(peaks, kNoManifest, b, nullptr);
+}
+
+uint64_t device_need(const plan::WalkResult& w) {
+  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+}
+
+// The bound pass has the pass shape the plan's walk was solved for (its manifest request's pass, order and
+// sub-batch). A decode round's row count is the round's, not the layout's; a plan without a manifest is own only when
+// its hash, over its own shape, reproduced on the bound manifest.
+bool solved_pass_shape(const plan::UnifiedPlan& p, const interfaces::ManifestRequest& mr) {
+  if (p.phase == 1 || !p.manifest) return true;
+  const interfaces::ManifestRequest& r = p.manifest_req;
+  const int pass = (r.pass_rows > 0 && r.pass_rows < r.rows) ? r.pass_rows : r.rows;
+  const int sub =
+      (r.order == interfaces::ManifestOrder::layer_by_layer && r.sub_rows > 0 && r.sub_rows < pass) ? r.sub_rows : 0;
+  return r.phase == mr.phase && r.order == mr.order && pass == mr.pass_rows && sub == mr.sub_rows;
+}
+
+// What projection reads of the plan beyond layout_hash: a pass narrowed from a solve keeps the solve's layout_hash,
+// walk plan and manifest and changes only its shape.  The explicit origin is part of it: a manual plan and an
+// automatic twin with identical content project differently (moves_off completion), so the compile cache must
+// never serve one's bound walk for the other.
+uint64_t source_signature(const plan::UnifiedPlan& p) {
+  uint64_t h = mix(0x51ed27cbe1f00d5ull, p.walk_plan.keep.size());
+  h = mix(h, uint64_t(p.manual_origin ? 1 : 0));
+  h = mix(h, uint64_t(uint32_t(p.shape.rows)) | (uint64_t(uint32_t(p.shape.pass_rows)) << 32));
+  h = mix(h, uint64_t(uint32_t(p.shape.sub_rows)) | (uint64_t(p.shape.order) << 32));
+  if (p.manifest) {
+    const interfaces::ManifestRequest& r = p.manifest_req;
+    h = mix(h, 1 + p.manifest->objects.size());
+    h = mix(h, uint64_t(uint32_t(r.rows)) | (uint64_t(uint32_t(r.pass_rows)) << 32));
+    h = mix(h, uint64_t(uint32_t(r.sub_rows)) | (uint64_t(r.order) << 32) | (uint64_t(r.phase) << 40));
+  }
+  return h;
+}
+
+interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const plan::UnifiedPlan& p) {
+  const bool decode = p.phase == 1;
+  const int pass_rows = (p.shape.pass_rows > 0 && p.shape.pass_rows < p.shape.rows) ? p.shape.pass_rows : p.shape.rows;
+  const int sub_rows = (p.shape.order == interfaces::ManifestOrder::layer_by_layer && p.shape.sub_rows > 0 &&
+                        p.shape.sub_rows < pass_rows)
+                           ? p.shape.sub_rows
+                           : 0;
+  const int rows = decode ? 1 : pass_rows;
+  const interfaces::ManifestOrder order = decode ? interfaces::ManifestOrder::pass_by_pass : p.shape.order;
+  const int sub = decode ? 0 : sub_rows;
+  const int64_t pos0 = std::max<int64_t>(req.work.pos_begin, 0);
+  const int64_t ctx = std::max<int64_t>(req.work.max_ctx, pos0 + std::max(req.work.rows, 1));
+  const bool kv_indexed = decode && p.kv_indexed;
+
+  interfaces::ManifestRequest mr;
+  if (req.bound_model && req.bound_model->valid()) {
+    mr = req.bound_model->make_request(rows, decode, order, sub, rows);
+  } else {
+    mr.phase = decode ? interfaces::ManifestPhase::decode : interfaces::ManifestPhase::prefill;
+    mr.order = order;
+    mr.rows = rows;
+    mr.pass_rows = rows;
+    mr.sub_rows = sub;
+    mr.session_id = req.work.session_id;
+    mr.round_rows = decode ? std::max(1, 1 + req.work.round_width) : 1;
+    mr.speculation = req.work.speculation;
+    mr.kv_fp8 = req.work.kv_fp8;
+    mr.kv_draft = req.work.kv_draft;
+    mr.expert_group = req.work.expert_group_size > 0 ? req.work.expert_group_size : 8;
+    // A binding without a model tree is still the session's: its caches are sized on its geometry, never the static
+    // sizing in its place.
+    if (req.bound_model) mr.kv_geometry = req.bound_model->session.kv_geometry;
+  }
+  // A decode manifest is built at position 0 (its round reads every visit's K/V whole).
+  mr.pos_begin = decode ? 0 : pos0;
+  mr.context = ctx;
+  mr.kv_indexed = kv_indexed;
+  return mr;
+}
+
+bool manifest_req_matches(const interfaces::ManifestRequest& a, const interfaces::ManifestRequest& b) {
+  return a.phase == b.phase && a.order == b.order && a.rows == b.rows && a.pass_rows == b.pass_rows &&
+         a.sub_rows == b.sub_rows && a.pos_begin == b.pos_begin && a.context == b.context &&
+         a.session_id == b.session_id && a.round_rows == b.round_rows && a.speculation == b.speculation &&
+         a.kv_fp8 == b.kv_fp8 && a.kv_draft == b.kv_draft && a.kv_indexed == b.kv_indexed &&
+         a.expert_group == b.expert_group && a.graph_kernel_nodes == b.graph_kernel_nodes &&
+         a.gather_rows == b.gather_rows && a.ring_slots == b.ring_slots && a.ring_slot_bytes == b.ring_slot_bytes &&
+         plan::same_kv_geometry_content(a.kv_geometry.get(), b.kv_geometry.get());
+}
+
+}  // namespace
+
+size_t PlanAllocator::CompileKeyHash::operator()(const CompileKey& k) const noexcept {
+  uint64_t h = 0x84222325cbf29ce4ull;
+  h = mix(h, uint64_t(reinterpret_cast<uintptr_t>(k.bm)));
+  h = mix(h, k.layout_hash);
+  h = mix(h, k.source_sig);
+  h = mix(h, uint64_t(k.phase) | (uint64_t(k.order) << 8) | (uint64_t(k.speculation) << 16) |
+                 (uint64_t(k.kv_draft) << 17) | (uint64_t(k.kv_indexed) << 18) | (uint64_t(k.kv_fp8) << 19) |
+                 (uint64_t(k.include_lent) << 20) | (uint64_t(k.has_vmm) << 21));
+  h = mix(h, uint64_t(uint32_t(k.rows)) | (uint64_t(uint32_t(k.pass_rows)) << 32));
+  h = mix(h, uint64_t(uint32_t(k.sub_rows)) | (uint64_t(uint32_t(k.round_rows)) << 32));
+  h = mix(h, uint64_t(k.context));
+  h = mix(h, uint64_t(k.pos_begin));
+  h = mix(h, k.session_id);
+  h = mix(h, k.kv_geometry.hash);
+  h = mix(h, uint64_t(uint32_t(k.expert_group)) | (uint64_t(k.active_classes_mask) << 32));
+  h = mix(h, k.granule_bytes);
+  h = mix(h, k.vmm_map_bits);
+  h = mix(h, k.vmm_unmap_bits);
+  h = mix(h, k.vmm_access_bits);
+  h = mix(h, k.inputs_version);
+  return size_t(h);
+}
+
+PlanAllocator::CompileKey PlanAllocator::make_key(const AllocateRequest& req, const plan::UnifiedPlan& p,
+                                                  const interfaces::ManifestRequest& mr) const {
+  CompileKey k;
+  k.bm = req.bmodel;
+  k.layout_hash = p.layout_hash;
+  k.source_sig = source_signature(p);
+  k.phase = mr.phase;
+  k.order = mr.order;
+  k.rows = mr.rows;
+  k.pass_rows = mr.pass_rows;
+  k.sub_rows = mr.sub_rows;
+  k.context = mr.context;
+  k.pos_begin = mr.pos_begin;
+  k.session_id = mr.session_id;
+  k.kv_geometry = kv_geometries_.key_of(mr.kv_geometry);
+  k.round_rows = mr.round_rows;
+  k.speculation = mr.speculation;
+  k.kv_draft = mr.kv_draft;
+  k.kv_indexed = mr.kv_indexed;
+  k.kv_fp8 = mr.kv_fp8;
+  k.expert_group = mr.expert_group;
+  k.active_classes_mask = req.active_classes_mask;
+  k.include_lent = (p.phase == 0) && req.include_lent_in_arena;
+  k.granule_bytes =
+      (req.vmm_cost && req.vmm_cost->granule_bytes > 0) ? req.vmm_cost->granule_bytes : req.held_granule_bytes;
+  k.has_vmm = req.vmm_cost.has_value();
+  if (req.vmm_cost) {
+    k.vmm_map_bits = std::bit_cast<uint64_t>(req.vmm_cost->map_ms_per_granule);
+    k.vmm_unmap_bits = std::bit_cast<uint64_t>(req.vmm_cost->unmap_ms_per_granule);
+    k.vmm_access_bits = std::bit_cast<uint64_t>(req.vmm_cost->access_ms_per_granule);
+  }
+  k.inputs_version = inputs_version_;
+  return k;
+}
+
+bool PlanAllocator::matches_active(const CompileKey& k) const {
+  if (!active_valid_) return false;
+  if (active_key_.pos_begin != kAnyPos) return k == active_key_;
+  CompileKey any = k;
+  any.pos_begin = kAnyPos;
+  return any == active_key_;
+}
+
+void PlanAllocator::invalidate() noexcept {
+  active_valid_ = false;
+  active_key_ = CompileKey{};
+  active_phase_ = -1;
+  active_kv_indexed_ = false;
+  active_layout_hash_ = 0;
+  active_recheck_ = false;
+  active_peaks_ = plan::WalkResult{};
+  active_layers_.clear();
+  active_weights_.reset();
+  ++epoch_;
+}
+
+void PlanAllocator::clear() {
+  cache_.clear();
+  invalidate();
+  kv_geometries_.clear();
+  last_decode_resident_keys_.clear();
+  session_pinned_keys_.clear();
+  other_phase_off_gpu_keys_.clear();
+  has_fixed_host_tiers_ = false;
+  host_pageable_keys_.clear();
+  mark_inputs_changed();
+}
+
+void PlanAllocator::seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,
+                                      const std::unordered_set<uint64_t>& other_phase_off_gpu_keys) {
+  bool changed = false;
+  for (uint64_t k : pinned_keys) changed |= session_pinned_keys_.insert(k).second;
+  for (uint64_t k : other_phase_off_gpu_keys) changed |= other_phase_off_gpu_keys_.insert(k).second;
+  if (changed) mark_inputs_changed();
+}
+
+void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys) {
+  has_fixed_host_tiers_ = true;
+  host_pageable_keys_ = pageable_keys;
+  mark_inputs_changed();
+}
+
+void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts) const {
+  if (!st) return;
+  // Copies, not pointers: a publish swaps these sets (prepare's commit), so a snapshot that pointed at them would see
+  // another state than the one it priced, or dangle after clear().
+  if (include_prefill_facts) {
+    st->session_pinned_keys = session_pinned_keys_;
+    st->other_phase_off_gpu_keys = other_phase_off_gpu_keys_;
+  } else {
+    st->session_pinned_keys.clear();
+    st->other_phase_off_gpu_keys.clear();
+  }
+  st->active_phase = active_phase_;
+  st->active_kv_indexed = active_kv_indexed_;
+  st->active_layout_hash = active_layout_hash_;
+  st->current_layers = active_layers_;
+  st->host_tiers_fixed = has_fixed_host_tiers_;
+  if (has_fixed_host_tiers_) {
+    st->fixed_host_pageable_keys = host_pageable_keys_;
+  } else {
+    st->fixed_host_pageable_keys.clear();
+  }
+  st->prev_decode_resident_keys = last_decode_resident_keys_;
+  st->active_weights = active_weights_;
+}
+
+bool PlanAllocator::check_live_budget(const AllocateRequest& req, const plan::HandPlanShape& shape,
+                                      const plan::WalkResult& peaks, PreparedExecution* out) {
+  // No live budgets supplied (a mock, or a backend without memory facts): unchecked, and budget_checked says so.
+  if (!req.budget_for_shape) return true;
+  const std::optional<plan::PrefillBudgets> b = req.budget_for_shape(shape);
+  if (!b) {
+    out->failure = PrepareFailure::rejected;
+    out->error = "PlanAllocator::prepare: the live budgets of the pass (rows=" + std::to_string(shape.rows) +
+                 ") are unavailable: a walk is never bound unchecked against an unknown budget";
+    return false;
+  }
+  out->budget_checked = true;
+  // The budgets count what the bound plan holds (paged pool, pinned and host slabs) as usable, so the whole peak of the
+  // walk to bind (or the one already bound, on the fast path) is compared once: nothing it holds is charged twice.
+  if (fits(peaks, *b)) return true;
+  out->failure = PrepareFailure::rejected;
+  out->error = "PlanAllocator::prepare: the bound walk exceeds the live budgets of its pass (rows=" +
+               std::to_string(shape.rows) + "): held " + std::to_string(device_need(peaks)) + " / device " +
+               std::to_string(b->device_bytes) + ", pinned " + std::to_string(peaks.host_peak_bytes) + " / " +
+               std::to_string(b->pinned_bytes) + ", private " +
+               std::to_string(peaks.host_peak_bytes + peaks.private_pageable_bytes) + " / " +
+               std::to_string(b->ram_bytes) + " bytes";
+  return false;
+}
+
+PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
+  PreparedExecution out;
+  if (!req.plan || !req.plan->ok) {
+    out.failure = PrepareFailure::rejected;
+    out.error = req.plan && !req.plan->error.empty() ? req.plan->error : "PlanAllocator::prepare: invalid UnifiedPlan";
+    return out;
+  }
+  const plan::UnifiedPlan& p = *req.plan;
+  out.phase = p.phase;
+  out.layout_hash = p.layout_hash;
+  out.shape = p.shape;
+
+  // Backend without set_resource_plan: a logical no-op (nothing is bound, so nothing becomes known).
+  if (!req.api || !req.bmodel || !flyx_backend_has_resource_plan(req.api)) {
+    out.ok = true;
+    out.already_active = true;
+    return out;
+  }
+
+  const interfaces::ManifestRequest mr = manifest_request(req, p);
+  const CompileKey ckey = make_key(req, p, mr);
+
+  // Fast path: the bound state already is this compiled plan (steady decode rounds 2..N, or the same pass again).
+  // A prefill pass's budgets move with other sessions between passes: its bound peaks are checked again (one query a
+  // pass). A decode round's never are: the steady fast path makes no query.
+  if (!req.seed_only && matches_active(ckey)) {
+    if (active_recheck_ && !check_live_budget(req, p.shape, active_peaks_, &out)) return out;
+    ++fast_path_skips_;
+    out.ok = true;
+    out.already_active = true;
+    out.layout_hash = active_layout_hash_;
+    return out;
+  }
+
+  CompileKey any_pos_key = ckey;
+  any_pos_key.pos_begin = kAnyPos;
+  auto it = cache_.find(any_pos_key);
+  if (it == cache_.end()) it = cache_.find(ckey);
+
+  CompiledEntry* entry = nullptr;
+  if (it != cache_.end()) {
+    ++compile_hits_;
+    out.cache_hit = true;
+    entry = &it->second;
+  } else {
+    ++compile_misses_;
+    if (!req.build_manifest) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare: missing build_manifest callback";
+      return out;
+    }
+
+    const bool reuse_manifest = p.manifest && manifest_req_matches(mr, p.manifest_req);
+    interfaces::ResourceManifest built_manifest;
+    const interfaces::ResourceManifest& manifest = reuse_manifest ? *p.manifest : (built_manifest = req.build_manifest(mr));
+    // A refused manifest (a session geometry too small for the pass, a cache with no home, ...) binds nothing: it is
+    // never "nothing to bind", which would leave the backend running the previous binding for this pass.
+    if (!manifest.refusal.empty()) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare: the model refused the pass's manifest: " + manifest.refusal;
+      return out;
+    }
+    if (manifest.objects.empty()) {
+      // Nothing to bind: the backend keeps whatever it holds.
+      out.ok = true;
+      out.already_active = true;
+      return out;
+    }
+
+    // The plan's decisions on this pass's own manifest, by stable key, with the session's host-tier facts.
+    plan::WalkSource src;
+    src.phase = p.phase;
+    src.walk_plan = &p.walk_plan;
+    src.manifest = p.manifest.get();
+    src.layout_hash = p.layout_hash;
+    src.shape = p.shape;
+    src.hashed_classes_mask = req.active_classes_mask;
+    src.kv_indexed = p.kv_indexed;
+    src.resident_keys = &p.resident_keys;
+    src.host_read_keys = &p.host_read_keys;
+    src.host_compute_keys = &p.host_compute_keys;
+    src.off_gpu_keys = &p.off_gpu_keys;
+    // A manual plan's rules with or without its manifest: without one they place the pass, with one they leave its
+    // residents' moves_off open to completion by key (walk_projection.h; UnifiedPlanner prices the same source).
+    // Manual is the plan's explicit origin, never inferred from its hand_plan content (an automatic winner may
+    // carry an exported one; an all-default manual plan is still manual).
+    src.hand_plan = p.manual_origin ? &p.hand_plan : nullptr;
+    plan::HostTierFacts facts;
+    facts.session_pinned_keys = &session_pinned_keys_;
+    facts.other_phase_off_gpu_keys = &other_phase_off_gpu_keys_;
+    facts.fixed = has_fixed_host_tiers_;
+    facts.fixed_pageable_keys = &host_pageable_keys_;
+    const plan::PassProjection proj = plan::project_pass_walk_plan(src, manifest, mr.kv_indexed, facts);
+    if (!proj.ok) {
+      out.failure = PrepareFailure::rejected;
+      out.error = "PlanAllocator::prepare: " + proj.error;
+      return out;
+    }
+    const plan::WalkPlan& wp = proj.wp;
+    // The plan's own walk plan on the pass shape it was solved for: anything else is another layout.
+    const bool own_shape = proj.source == plan::ProjectionSource::own && solved_pass_shape(p, mr);
+    // The planner's decisions on its own shape keep its layout name (the steady decode fast path compares it); its
+    // walk (peaks) is its own only under the classes it walked.
+    const bool planners_layout = proj.same_as_source && own_shape;
+    const bool planners_walk = planners_layout && (!p.manifest || p.walk_arena_mask == req.active_classes_mask);
+
+    plan::PassWalkContract contract;
+    contract.phase = p.phase;
+    contract.active_classes_mask = req.active_classes_mask;
+    contract.vmm = req.vmm_cost;
+    contract.held_granule_bytes = req.held_granule_bytes;
+    contract.include_lent_in_arena = req.include_lent_in_arena;
+    const plan::WalkOptions wopt = plan::pass_walk_options(contract);
+
+    const bool reuse_walk = reuse_manifest && planners_walk && p.walk_result.valid &&
+                            p.walk_arena_mask == wopt.stream_arena_kind_mask &&
+                            p.walk_include_lent == wopt.include_lent_in_arena &&
+                            p.walk_granule_bytes == wopt.held_granule_bytes;
+    plan::WalkResult computed_wr;
+    const plan::WalkResult& wr = reuse_walk ? p.walk_result : (computed_wr = plan::walk(manifest, wp, wopt));
+    if (!wr.valid) {
+      out.failure = PrepareFailure::rejected;
+      out.error = std::string("PlanAllocator::prepare walk failed: ") + (wr.error ? wr.error : "invalid walk");
+      return out;
+    }
+
+    plan::StreamArenaOptions arena_opt;
+    arena_opt.object_kind_mask = req.active_classes_mask;
+    arena_opt.include_workspace = (p.phase == 0);
+    arena_opt.include_lent = ckey.include_lent;
+    arena_opt.compute_legacy_vmm = false;
+    const plan::StreamArenaPlan arena_plan = plan::plan_stream_arena(manifest, wp, wr, arena_opt);
+    std::string arena_why;
+    if (!arena_plan.valid || !plan::validate_stream_arena(manifest, wp, wr, arena_plan, &arena_why)) {
+      out.failure = PrepareFailure::rejected;
+      out.error = std::string("PlanAllocator::prepare stream arena failed: ") +
+                  (!arena_plan.valid ? (arena_plan.error.empty() ? "invalid arena" : arena_plan.error) : arena_why);
+      return out;
+    }
+
+    CompiledEntry compiled;
+    compiled.flat = plan::flatten_resource_plan(manifest, wr, mr, 0, nullptr, &wp, &arena_plan);
+    compiled.weights = bound_weights(manifest, compiled.flat);
+    compiled.projected = !own_shape;
+    compiled.retiered = proj.retiered;
+    compiled.source = proj.source;
+    compiled.missing = proj.missing;
+    compiled.pass_shape = p.shape;
+    // A walk plan or shape the planner did not hash is named by its own layout.
+    compiled.layout_hash =
+        planners_layout ? p.layout_hash
+                        : plan::pass_layout_hash(manifest, wp,
+                                                 plan::HandPlanShape{mr.rows, mr.order, mr.sub_rows, mr.pass_rows},
+                                                 p.phase, req.active_classes_mask, mr.kv_indexed);
+    // Every prefill pass: its budgets are live. A decode round: only a walk the planner did not choose (its own was
+    // solved against the steady decode budgets, and a steady round must not query).
+    compiled.recheck_peaks = p.phase == 0 || !planners_walk;
+    compiled.peaks = peak_fields(wr);
+    compiled.pos_invariant = true;
+    for (const auto& o : manifest.objects) {
+      const size_t id = size_t(o.id);
+      if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {
+        const bool is_explicit_pg =
+            (id < wp.host_tier.size() && wp.host_tier[id] == int8_t(FLYX_RES_HOST_PAGEABLE)) ||
+            (id < wp.host_pageable.size() && wp.host_pageable[id] != 0);
+        if (is_explicit_pg) compiled.pageable_host_keys.push_back(key_of(o));
+        else compiled.host_read_keys.push_back(key_of(o));
+      }
+      if ((o.kind == interfaces::ObjectKind::kv_exact || o.kind == interfaces::ObjectKind::kv_draft ||
+           o.kind == interfaces::ObjectKind::recurrent_state) &&
+          o.bytes > 0 && id < wp.keep.size() && wp.keep[id] != plan::Keep::resident) {
+        compiled.pos_invariant = false;
+      }
+    }
+
+    // Cap cache size to keep memory bounded across arbitrary prompt lengths.
+    if (cache_.size() >= 64) cache_.clear();
+    auto [inserted, _] = cache_.emplace(compiled.pos_invariant ? any_pos_key : ckey, std::move(compiled));
+    entry = &inserted->second;
+  }
+  out.projected = entry->projected;
+  out.retiered = entry->retiered;
+  out.projection = entry->source;
+  out.missing_objects = entry->missing;
+  out.layout_hash = entry->layout_hash;
+
+  // Check the walk about to be bound against this pass's live budgets (they move with other sessions), whoever chose
+  // it: a cached, reused, projected or re-tiered walk alike, and the planner's own too (its verdict excuses nothing).
+  // A seed moves nothing.
+  if (!req.seed_only && entry->recheck_peaks && !check_live_budget(req, entry->pass_shape, entry->peaks, &out)) {
+    return out;
+  }
+
+  // Everything the commit needs is allocated before the backend is called, so a successful call commits without
+  // throwing; a failed or throwing call leaves the state unknown (the guard), never the previous phase.
+  std::shared_ptr<const plan::ActiveWeightLayout> next_weights =
+      req.seed_only ? nullptr : restrict_weights(entry->weights, entry->flat, req.active_classes_mask);
+  std::vector<plan::LayerResidency2D> next_layers;
+  std::unordered_set<uint64_t> next_pinned;
+  std::unordered_set<uint64_t> next_pageable;
+  bool inputs_changed = false;
+  if (!req.seed_only) {
+    next_layers = p.layers;
+    next_pinned = session_pinned_keys_;
+    next_pageable = host_pageable_keys_;
+    for (uint64_t k : entry->host_read_keys) {
+      inputs_changed |= next_pinned.insert(k).second;
+      if (has_fixed_host_tiers_) inputs_changed |= next_pageable.erase(k) > 0;
+    }
+    for (uint64_t k : entry->pageable_host_keys) {
+      inputs_changed |= next_pinned.erase(k) > 0;
+      if (has_fixed_host_tiers_) inputs_changed |= next_pageable.insert(k).second;
+    }
+  }
+  plan::WalkResult next_peaks = req.seed_only ? plan::WalkResult{} : entry->peaks;  // scalars: no allocation
+  const bool sets_last_decode = req.seed_only || p.phase == 1;
+  std::unordered_set<uint64_t> next_last_decode;
+  if (sets_last_decode) next_last_decode = p.resident_keys;
+  out.host_read_keys = entry->host_read_keys;
+
+  uint32_t out_mask = req.active_classes_mask;
+  flyx_resource_plan cplan = *entry->flat.c_plan();
+  cplan.out_active_classes_mask = &out_mask;
+  if (req.seed_only) cplan.phase = 4u;
+
+  struct InvalidateUnlessCommitted {
+    PlanAllocator* allocator;
+    bool committed = false;
+    ~InvalidateUnlessCommitted() {
+      if (!committed) allocator->invalidate();
+    }
+  } guard{this};
+  if (req.api->set_resource_plan(req.bmodel, &cplan) != 0) {
+    out.failure = PrepareFailure::backend_unknown;
+    const char* berr = req.api->last_error ? req.api->last_error() : "set_resource_plan failed";
+    out.error = std::string("PlanAllocator::prepare set_resource_plan failed: ") + (berr ? berr : "unknown error");
+    return out;
+  }
+
+  // Commit (no allocation below).
+  if (sets_last_decode) last_decode_resident_keys_.swap(next_last_decode);
+  if (!req.seed_only) {
+    session_pinned_keys_.swap(next_pinned);
+    host_pageable_keys_.swap(next_pageable);
+    if (inputs_changed) mark_inputs_changed();
+    // The backend's own active classes bound what is known.
+    if (next_weights && (next_weights->known_classes_mask & ~out_mask) != 0) next_weights.reset();
+    active_valid_ = true;
+    active_key_ = ckey;
+    if (entry->pos_invariant) active_key_.pos_begin = kAnyPos;
+    // The inputs this publish itself changed (its host_read keys now pinned) are the bound plan's own: compiling the
+    // same request again would bind the same tiers, so the bound key carries the post-publish version.
+    active_key_.inputs_version = inputs_version_;
+    active_phase_ = p.phase;
+    if (p.phase == 1) active_kv_indexed_ = p.kv_indexed;
+    active_layout_hash_ = entry->layout_hash;
+    active_recheck_ = p.phase == 0;
+    active_peaks_ = std::move(next_peaks);
+    active_layers_.swap(next_layers);
+    active_weights_ = std::move(next_weights);
+    ++epoch_;
+  }
+  guard.committed = true;
+  out.out_active_classes_mask = out_mask;
+  out.ok = true;
+  return out;
+}
+
+}  // namespace flyx::exec

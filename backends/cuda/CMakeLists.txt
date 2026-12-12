@@ -121,13 +121,15 @@ set_source_files_properties(${FLYX_CUDA_TABLE_SOURCES} runtime/state.cpp
 
 # Host code only: built by the C++ compiler, kernels come from the static library.
 set(FLYX_CUDA_HOST_SOURCES
+  runtime/offload/weight_pages.cpp
+  runtime/paged/page_pool.cpp runtime/paged/pageable_pool.cpp runtime/paged/object_table.cpp runtime/paged/host_transfer_engine.cpp runtime/paged/shared_pool_allocator.cpp runtime/paged/sparse_kv_fetcher.cpp runtime/paged/step_executor.cpp runtime/paged/paged_runtime.cpp runtime/paged/pass_hooks.cpp runtime/paged/bind_kv.cpp runtime/paged/bind_rows.cpp runtime/paged/bind_weights.cpp
   loader/bind.cpp loader/draft_experts.cpp loader/weights.cpp runtime/offload/layer_ring.cpp runtime/offload/split_round.cpp runtime/offload/mapped_experts.cpp runtime/offload/expert_profile.cpp runtime/offload/load_layout.cpp runtime/offload/expert_placement.cpp runtime/offload/expert_store.cpp runtime/offload/expert_archive.cpp runtime/offload/hybrid_moe.cpp runtime/offload/cold_dot.cpp runtime/offload/cold_q8.cpp
   runtime/offload/cold_pool.cpp runtime/offload/cold_driver.cpp runtime/offload/expert_path.cpp runtime/offload/expert_path_rates.cpp
   runtime/offload/hybrid_pool.cpp runtime/offload/hybrid_cache.cpp runtime/offload/ddr_envelope.cpp
   runtime/offload/cold_work_executor.cpp
-  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/tiers.cpp
-  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp
-  regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/plan.cpp)
+  runtime/state.cpp runtime/runner.cpp runtime/graphs.cpp runtime/sleep.cpp runtime/working_set.cpp runtime/bus_bill.cpp runtime/plan_facts.cpp runtime/commit_room.cpp runtime/device_stats.cpp runtime/alloc_audit.cpp runtime/alloc_audit_rows.cpp runtime/tiers.cpp
+  runtime/vision_disk.cpp runtime/strata_profile.cpp runtime/strata_probe.cpp runtime/host_link.cpp runtime/startup_probe.cpp
+  regions/batch.cpp regions/layers.cpp regions/linear.cpp regions/paged_row_banks.cpp regions/plan.cpp)
 # The CPU path's ggml dots give their scalar form's bits only with their roundings as
 # written: GCC and Clang in GNU mode would fuse a multiply and an add into one rounding, even across statements
 # (tests/CMakeLists.txt and bench/CMakeLists.txt set the same).

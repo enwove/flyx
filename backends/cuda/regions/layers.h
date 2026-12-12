@@ -22,6 +22,11 @@ inline void embed_tokens(const EmbedBlock& e, const int* tokens, float* x, int r
 // inputs in the scratch, and a model whose every residual add is a W4A4 GEMM (layers.cpp).  The fused producers
 // keep the rows in bf16 in RowBufs::x's memory (residual16, x16_of); the generic ops (fusion=0) keep them as float32
 // rows of bf16 values, each add's sum rounded once (add_rows_bf16): the same bits (AGENTS.md rule 2).
+// A prompt pass's MoE layer on binary16 down pairs (option moe_pairs_f16; runtime/moe_pairs16.h): msc with
+// MoeScratch::down16 set, in store, where every expert kernel of the pass writes them so; else msc itself.  The startup
+// probe's moe_merge asks it too, so it times the sum the pass runs.
+const MoeScratch* moe_pairs16_view(const MoeBlock& f, const MoeScratch* msc, bool round, int rows, const Launch& L,
+                                   MoeScratch& store);
 bool residual16_pass(const Pass& ps);
 bool residual16(const Pass& ps);
 // The model's part of it, decided once (flyx_bmodel::res16): open_model reports it (-v).
@@ -42,9 +47,9 @@ void mlp_body(float* x, const MlpBlock& f, int R, float* h, float* proj, int ld_
 void gdn_out_project(const RowView& v, const GdnBlock& g, int R, bool fused, bool add16 = false);
 void head_norm(const HeadBlock& h, const RowView& v, int r0, int n, float* dst, bool x16 = false);
 void head_gemm(const HeadBlock& h, const RowView& v, int n, bool cert, const CertScratch& cs, const KernelOptions& ko,
-               const float* in = nullptr);
+               const float* in = nullptr, const Pass* probe = nullptr);
 void head_logits(const HeadBlock& h, const RowView& v, int r0, int n, bool cert, const CertScratch& cs,
-                 const KernelOptions& ko, bool x16 = false);
+                 const KernelOptions& ko, bool x16 = false, const Pass* probe = nullptr);
 // Where a draft head's pick keeps its scores and its choice's scratch: a sequence's own, or (logits given) a batch's
 // scores with one of its sequences' choice scratch, the batch's rows sharing a launch.
 struct DraftPickScratch {
@@ -117,6 +122,9 @@ int eagle4_tree_steps(const flyx_bmodel* m, int width);
 // A tree step's candidates a row: a node's `beam` children, and the chain's draft at a trunk node (mtp_choose's, from
 // min(kMtpCands, vocab)).
 inline int eagle4_tree_cands(int beam, int vocab) { return std::max(beam, std::min(ops::kMtpCands, vocab)); }
+inline void probe_stage(const Pass& ps, const char* stage_id, cudaStream_t st) {
+  if (ps.stage_probe.enter) ps.stage_probe.enter(ps.stage_probe.ctx, stage_id, st);
+}
 void gdn_layer(const Pass& ps, const GdnBlock& g, bool fused = false);
 void attn_layer(const Pass& ps, const AttnBlock& a, bool fused = false);
 void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused = false);
@@ -163,5 +171,9 @@ void commit(const Pass& ps);  // fold the accepted rows into the recurrent state
 inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ? ps.s->tree : nullptr; }
 // After a tree round's accept: its accepted path to rows 0 .. n in every cache and buffer read after it.
 void compact_path(const Pass& ps);
+
+// Runs a single target GdnBlock or standard AttnBlock across multiple sequences via run_batch's kernels.
+// Returns false if the block uses single-sequence/serialized execution (MoE, QSA, windowed/sinks, HC).
+bool run_batch_block(const BatchPass& bp, const Block* blk, bool fused);
 
 }  // namespace flyx::cuda

@@ -8,6 +8,7 @@
 // windows, disjoint GPU/CPU splits, single KV write-back, dense FFN + MoE
 // rows_per_expert, combined stage order, placement sensitivity), refusal on
 // missing quotes/residency/routing, and estimate tagging.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,11 +20,10 @@
 
 #include "core/interfaces/layer_work.h"
 #include "core/plan/baked_state.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/expert_touch.h"
 #include "core/plan/memory_table.h"
 #include "core/plan/pass_pricer.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/plan_prices.h"
 #include "core/modelfile/modelfile.h"
 #include "models/layer_work.h"
 #include "models/llama/llama.h"
@@ -1216,12 +1216,10 @@ int main() {
       baked.speed_table_version = 1;
       baked.cpu_threads = 1;
 
-      std::string cs_refuse;
-      const auto quoted = plan::CandidateSource::enumerate(baked, mt, &cs_refuse);
-      check(!quoted.empty() && quoted[0].write_kv_to_host,
-            "formal-quote mixed fused KV: CandidateSource sets layer write_kv_to_host=true (" + cs_refuse + ")");
-
-      if (!quoted.empty()) baked.cached_graph_plans = {quoted[0].plan};
+      const std::vector<plan::OffloadPlan> quoted = {plan::make_uniform_plan(1, true, 0, 3)};
+      check(mn.has_value() && !mn->candidates.empty() && mn->candidates[0].session.pinned_ram_bytes > 0,
+            "formal-quote mixed fused KV: L2 quote carries host KV bytes");
+      baked.cached_graph_plans = {quoted[0]};
 
       // Build exact SpeedTable for all stages emitted by models::build_layer_work_into on `d`:
       // every GPU / PCIe H2D stage has tiny cost (1e-6 ms), while PCIe D2H (kv_writeback_host)
@@ -1261,7 +1259,7 @@ int main() {
           s.host_memory_class = plan::HostMemoryClass::pinned;
           s.kernel.clear();
           s.dims = interfaces::LayerDims{};
-          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 64.0, 64.0, 64.0, 4, 64.0});
+          s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 16.0, 16.0, 16.0, 4, 16.0});
           s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 256.0, 256.0, 256.0, 4, 256.0});
         } else if (st.device == interfaces::WorkStage::Device::pcie_h2d) {
           s.varies = plan::MeasurementSeries::Varies::bytes;
@@ -1287,12 +1285,9 @@ int main() {
       sp.sync_ms = {0.0, plan::TimeCountedBy::measurement, 4, "sync", false};
       sp.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph", false};
 
-      const plan::RequestShape reqs[2] = {{0, 1, 0}, {20, 2, 1}};
-      plan::WorkKey fk;
-      fk.kind = plan::BatchKind::fused_decode;
-      fk.rows = 3;
-      fk.context_length = 20;
-      fk.requests = std::span<const plan::RequestShape>(reqs, 2);
+      const plan::RequestShape reqs[] = {{1, 0}, {2, 1}};
+      const plan::SessionKv kv[] = {{0, 0}, {1, 20}};
+      const auto fk = plan::make_work_key(reqs);
 
       plan::PlanDomain dom;
       dom.kind = plan::BatchKind::fused_decode;
@@ -1306,11 +1301,11 @@ int main() {
 
       // Case A: default (session 0 NOT mirrored to host) -> ~128 ms (2 host rows * 64 B), NOT 192 ms!
       plan::PassPricer pricer_nomirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
-      const auto pt_nomirror = plan::PlanTable::build(dom, quoted, pricer_nomirror, moves, plan::choose, &missing);
-      check(pt_nomirror.has_value(), "formal-quote mixed fused KV: PlanTable built without mirror (" + missing + ")");
+      const auto pt_nomirror = plan::PlanPrices::build(dom, quoted, pricer_nomirror, moves, plan::choose, &missing);
+      check(pt_nomirror.has_value(), "formal-quote mixed fused KV: PlanPrices built without mirror (" + missing + ")");
       if (pt_nomirror) {
         pt_nomirror->init_scratch(sc);
-        const auto pick_nomirror = plan::pick_offload_plan(*pt_nomirror, fk, sc);
+        const auto pick_nomirror = plan::pick_offload_plan(*pt_nomirror, fk, sc, {kv});
         check(pick_nomirror.plan != nullptr && std::fabs(sc.picked_total_ms - 128.0) < 1e-3,
               "formal-quote fused path bills 128 B host D2H (not 192 B) even with layer write_kv_to_host=true (plan=" +
                   std::string(pick_nomirror.plan ? "ok" : "null") + " reason=" +
@@ -1323,11 +1318,11 @@ int main() {
       baked.session_kv_mirror_to_host = {{true}, {false}};
       baked.session_kv_host_copy_bytes_per_pos = {{16.0}, {0.0}};
       plan::PassPricer pricer_mirror(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
-      const auto pt_mirror = plan::PlanTable::build(dom, quoted, pricer_mirror, moves, plan::choose, &missing);
-      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanTable built with hosted copy (" + missing + ")");
+      const auto pt_mirror = plan::PlanPrices::build(dom, quoted, pricer_mirror, moves, plan::choose, &missing);
+      check(pt_mirror.has_value(), "formal-quote mixed fused KV: PlanPrices built with hosted copy (" + missing + ")");
       if (pt_mirror) {
         pt_mirror->init_scratch(sc);
-        const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc);
+        const auto pick_mirror = plan::pick_offload_plan(*pt_mirror, fk, sc, {kv});
         check(pick_mirror.plan != nullptr && std::fabs(sc.picked_total_ms - 144.0) < 1e-3,
               "formal-quote fused path bills 144 B host D2H (16 B copy + 128 B primary) while keeping primary GPU write (" +
                   std::string(pick_mirror.plan ? "ok" : "null") + " reason=" +
@@ -1337,10 +1332,10 @@ int main() {
       // Case C: session 0 sets mirror_kv_to_host=true WITHOUT host_copy_bytes_per_pos -> refuses!
       baked.session_kv_host_copy_bytes_per_pos = {{0.0}, {0.0}};
       plan::PassPricer pricer_missing_copy(baked, sp, plan::BatchKind::fused_decode, layer_into, 1);
-      const auto pt_missing_copy = plan::PlanTable::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
+      const auto pt_missing_copy = plan::PlanPrices::build(dom, quoted, pricer_missing_copy, moves, plan::choose, &missing);
       if (pt_missing_copy) {
         pt_missing_copy->init_scratch(sc);
-        const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc);
+        const auto pick_missing = plan::pick_offload_plan(*pt_missing_copy, fk, sc, {kv});
         check(pick_missing.plan == nullptr,
               "formal-quote fused path refuses when session_kv_mirror_to_host=true lacks host_copy_bytes_per_pos");
       } else {
@@ -1356,6 +1351,401 @@ int main() {
     auto has_r = [&](int x) { return std::find(bp.row_edges.begin(), bp.row_edges.end(), x) != bp.row_edges.end(); };
     check(has_c(64) && has_c(4) && has_r(FLYX_MAX_ROWS) && has_r(FLYX_MAX_ROWS + 1),
           "layer_work_branch_points reports gpu_kv_positions, sliding_window, and FLYX_MAX_ROWS edges");
+  }
+
+  // Item 1: Closed-form piecewise attention sums vs test-only per-row reference oracle.
+  {
+    auto gqa_oracle = [](int64_t p, int64_t r, int64_t sw, int64_t cb, int64_t ce) {
+      double gpu = 0.0, cpu = 0.0;
+      for (int64_t i = 0; i < r; ++i) {
+        const int64_t pos = p + i;
+        int64_t span = pos + 1;
+        if (sw > 0) span = std::min(span, sw);
+        const int64_t lo = sw > 0 ? std::max<int64_t>(0, pos + 1 - sw) : 0;
+        const int64_t hi = pos + 1;
+        const int64_t c = std::max<int64_t>(0, std::min(hi, ce) - std::max(lo, cb));
+        cpu += double(c);
+        gpu += double(span - c);
+      }
+      return std::pair<double, double>{gpu, cpu};
+    };
+    auto qsa_oracle = [](int64_t p, int64_t r, int64_t sw, int64_t sink, int64_t keep, int64_t group, int64_t cb,
+                         int64_t ce) {
+      double gpu = 0.0, cpu = 0.0;
+      for (int64_t i = 0; i < r; ++i) {
+        const int64_t pos = p + i;
+        const int64_t wl = sw > 0 ? std::max<int64_t>(0, pos + 1 - sw) : 0;
+        const int64_t avail = pos + 1 - wl;
+        const int64_t st = std::min(sink, avail);
+        const int64_t ns = avail - st;
+        const int64_t sel = std::min(ns, keep * group);
+        const double pairs = double(st + sel);
+        const double cs = double(std::max<int64_t>(0, std::min(wl + st, ce) - std::max(wl, cb)));
+        double cn = cs;
+        if (ns > 0) {
+          const double cns = double(std::max<int64_t>(0, std::min(pos + 1, ce) - std::max(wl + st, cb)));
+          cn += cns * double(sel) / double(ns);
+        }
+        cpu += cn;
+        gpu += pairs - cn;
+      }
+      return std::pair<double, double>{gpu, cpu};
+    };
+
+    // Deterministic edge sweep across causal, sliding window, QSA token_budget, and CPU KV boundaries.
+    uint64_t rng = 0x9e3779b97f4a7c15ull;
+    auto next_u32 = [&]() -> uint32_t {
+      rng ^= rng >> 12;
+      rng ^= rng << 25;
+      rng ^= rng >> 27;
+      return uint32_t((rng * 2685821657736338717ull) >> 32);
+    };
+
+    bool gqa_all_ok = true;
+    for (int tc = 0; tc < 120; ++tc) {
+      interfaces::LayerDims d;
+      d.hidden = 128;
+      d.inter = 256;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 32;
+      const int sw_choices[] = {0, 0, 8, 32, 64, 128};
+      d.sliding_window = sw_choices[tc % 6];
+      const int p = (tc < 12) ? (tc * 7) : int(next_u32() % 512);
+      const int r = (tc < 12) ? (1 + tc * 13) : int(1 + next_u32() % 300);
+      const int cb = (tc % 3 == 0) ? 0 : int(next_u32() % 256);
+      const int ce = (tc % 3 == 0) ? 0 : (cb + int(next_u32() % 256));
+
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = r;
+      in.shape.context_pos = p;
+      in.placement.gpu_kv_positions = 4096;
+      in.placement.cpu_kv_begin = cb;
+      in.placement.cpu_kv_end = ce;
+      interfaces::LayerWork lw;
+      models::build_layer_work_into(in, d, lw);
+      const auto [want_gpu, want_cpu] = gqa_oracle(p, r, d.sliding_window, cb, ce);
+      if (!lw.valid || std::fabs(lw.gpu_attention_pairs - want_gpu) > 1e-9 * std::max(1.0, want_gpu) ||
+          std::fabs(lw.cpu_attention_pairs - want_cpu) > 1e-9 * std::max(1.0, want_cpu)) {
+        gqa_all_ok = false;
+        break;
+      }
+    }
+    check(gqa_all_ok, "closed-form GQA pairs match per-row oracle across 120 causal/sliding-window/CPU-KV cases");
+
+    // Fused GQA multi-request closed form vs per-row oracle.
+    {
+      interfaces::LayerDims d;
+      d.hidden = 128;
+      d.inter = 256;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 32;
+      d.sliding_window = 64;
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = 12;
+      in.shape.context_pos = 0;
+      in.shape.fused_request_count = 3;
+      in.shape.fused_requests[0] = {10, 4, 4096, false, 0.0};
+      in.shape.fused_requests[1] = {60, 5, 4096, false, 0.0};
+      in.shape.fused_requests[2] = {200, 3, 4096, false, 0.0};
+      in.placement.gpu_kv_positions = 4096;
+      in.placement.cpu_kv_begin = 20;
+      in.placement.cpu_kv_end = 150;
+      interfaces::LayerWork lw;
+      models::build_layer_work_into(in, d, lw);
+      double want_gpu = 0.0, want_cpu = 0.0;
+      for (int k = 0; k < 3; ++k) {
+        auto [g, c] = gqa_oracle(in.shape.fused_requests[size_t(k)].context_pos,
+                                 in.shape.fused_requests[size_t(k)].rows, d.sliding_window, 20, 150);
+        want_gpu += g;
+        want_cpu += c;
+      }
+      check(lw.valid && std::fabs(lw.gpu_attention_pairs - want_gpu) <= 1e-9 &&
+                std::fabs(lw.cpu_attention_pairs - want_cpu) <= 1e-9,
+            "closed-form fused GQA pairs match per-row oracle");
+    }
+
+    // QSA closed form vs per-row oracle across sink, token_budget, sliding window, and harmonic CPU KV cases.
+    bool qsa_all_ok = true;
+    for (int tc = 0; tc < 120; ++tc) {
+      interfaces::LayerDims d;
+      d.hidden = 128;
+      d.inter = 256;
+      d.n_heads = 4;
+      d.n_kv = 2;
+      d.head_dim = 32;
+      d.qsa_sink = (tc % 4 == 0) ? 0 : 4;
+      d.qsa_keep = 4;
+      d.qsa_group = 8;  // token_budget = sink + 32
+      const int sw_choices[] = {0, 0, 20, 64, 128};
+      d.sliding_window = sw_choices[tc % 5];
+      const int p = (tc < 10) ? (tc * 5) : int(next_u32() % 400);
+      const int r = (tc < 10) ? (1 + tc * 17) : int(1 + next_u32() % 300);
+      const int cb = (tc % 3 == 0) ? 0 : int(next_u32() % 200);
+      const int ce = (tc % 3 == 0) ? 0 : (cb + int(next_u32() % 200));
+
+      interfaces::LayerWorkInput in;
+      in.layer_index = 0;
+      in.shape.rows = r;
+      in.shape.context_pos = p;
+      in.placement.gpu_kv_positions = 4096;
+      in.placement.cpu_kv_begin = cb;
+      in.placement.cpu_kv_end = ce;
+      in.placement.measured_gpu_pcie_kv_positions = 0.0;
+      in.placement.measured_cpu_positions = 0.0;
+      interfaces::LayerWork lw;
+      models::build_layer_work_into(in, d, lw);
+      const auto [want_gpu, want_cpu] = qsa_oracle(p, r, d.sliding_window, d.qsa_sink, d.qsa_keep, d.qsa_group, cb, ce);
+      if (!lw.valid || std::fabs(lw.gpu_attention_pairs - want_gpu) > 1e-9 * std::max(1.0, want_gpu) ||
+          std::fabs(lw.cpu_attention_pairs - want_cpu) > 1e-9 * std::max(1.0, want_cpu)) {
+        qsa_all_ok = false;
+        break;
+      }
+    }
+    check(qsa_all_ok, "closed-form QSA pairs match per-row oracle across 120 sink/budget/window/CPU-KV cases");
+  }
+
+  // Item 2: Scalar (E[D], E[T]) pricing mode matches full per-expert layer_work (same single source of truth).
+  {
+    interfaces::LayerDims moe_d;
+    moe_d.hidden = 256;
+    moe_d.n_heads = 4;
+    moe_d.n_kv = 2;
+    moe_d.head_dim = 64;
+    moe_d.n_experts = 64;
+    moe_d.top_k = 8;
+    moe_d.expert_inter = 128;
+    moe_d.shared_inter = 128;
+    moe_d.moe_expert_one_bytes = 98304.0;
+
+    bool scalar_eq_ok = true;
+    for (auto cold_path : {interfaces::ColdExpertPath::gpu_reads_ram, interfaces::ColdExpertPath::cpu,
+                           interfaces::ColdExpertPath::gpu_and_cpu}) {
+      for (int resident : {0, 40, 64}) {
+        for (int rows : {1, 8, 64}) {
+          plan::ExpertTouchSource ets;
+          ets.set_layer(0, moe_d.n_experts, moe_d.top_k);
+          const plan::ExpertTouch touch = ets.expert_touch(0, resident, rows);
+
+          interfaces::LayerWorkInput full_in;
+          full_in.layer_index = 0;
+          full_in.shape.rows = rows;
+          full_in.shape.context_pos = 128;
+          full_in.placement.gpu_kv_positions = 4096;
+          full_in.placement.cold_path = cold_path;
+          full_in.placement.stream_weights = (resident < moe_d.n_experts);
+          if (full_in.placement.stream_weights) full_in.placement.weight_upload_bytes = 0.0;
+          for (int e = 0; e < moe_d.n_experts; ++e) {
+            if (e < resident) full_in.placement.gpu_experts.push_back(e);
+            else full_in.placement.cold_expert_indices.push_back(e);
+          }
+          interfaces::ExpertRowCounts rc;
+          rc.rows_per_expert.resize(1);
+          rc.rows_per_expert[0] = plan::bound_rows_per_expert(
+              moe_d.n_experts, moe_d.top_k, rows, full_in.placement.gpu_experts,
+              full_in.placement.cold_expert_indices, touch);
+          rc.counted_by = interfaces::BytesCountedBy::bound;
+          full_in.expert_rows = &rc;
+
+          interfaces::LayerWork full_lw;
+          models::build_layer_work_into(full_in, moe_d, full_lw);
+
+          interfaces::LayerWorkInput scalar_in;
+          scalar_in.layer_index = 0;
+          scalar_in.shape = full_in.shape;
+          scalar_in.placement = full_in.placement;
+          scalar_in.placement.gpu_experts.clear();
+          scalar_in.placement.cold_expert_indices.clear();
+          scalar_in.expert_rows = nullptr;
+          scalar_in.scalar_experts =
+              plan::scalar_expert_summary(moe_d.n_experts, moe_d.top_k, rows, resident, touch);
+
+          interfaces::LayerWork scalar_lw;
+          models::build_layer_work_into(scalar_in, moe_d, scalar_lw);
+
+          if (!full_lw.valid || !scalar_lw.valid || full_lw.stages.size() != scalar_lw.stages.size() ||
+              full_lw.routing_counted_by != scalar_lw.routing_counted_by) {
+            scalar_eq_ok = false;
+            break;
+          }
+          for (size_t si = 0; si < full_lw.stages.size(); ++si) {
+            const auto& a = full_lw.stages[si];
+            const auto& b = scalar_lw.stages[si];
+            if (a.stage_id != b.stage_id || a.device != b.device || a.kernel != b.kernel ||
+                a.depends_on != b.depends_on || a.needs_sync != b.needs_sync ||
+                a.needs_copy_start != b.needs_copy_start || a.releases_weight_buffer != b.releases_weight_buffer ||
+                std::fabs(a.bytes - b.bytes) > 1e-6 * std::max(1.0, a.bytes) ||
+                std::fabs(a.flops - b.flops) > 1e-6 * std::max(1.0, a.flops)) {
+              scalar_eq_ok = false;
+              break;
+            }
+            if (a.stage_id == "moe_cpu") {
+              // Executor mode populates per-expert CpuWorkItem list; scalar pricing mode skips it.
+              if (a.cpu_items.empty() || !b.cpu_items.empty()) {
+                scalar_eq_ok = false;
+                break;
+              }
+            }
+          }
+          if (!scalar_eq_ok) break;
+        }
+        if (!scalar_eq_ok) break;
+      }
+      if (!scalar_eq_ok) break;
+    }
+    check(scalar_eq_ok,
+          "scalar (E[D], E[T]) pricing mode matches full per-expert layer_work across all cold_paths, residencies, and rows");
+
+    // Invalid scalar_experts refuses cleanly.
+    interfaces::LayerWorkInput bad_in;
+    bad_in.layer_index = 0;
+    bad_in.shape.rows = 1;
+    bad_in.shape.context_pos = 0;
+    bad_in.placement.gpu_kv_positions = 4096;
+    bad_in.scalar_experts = interfaces::LayerWorkInput::ScalarExpertSummary{70, 1.0, 8.0, 0.0, 0.0};
+    interfaces::LayerWork bad_lw;
+    models::build_layer_work_into(bad_in, moe_d, bad_lw);
+    check(!bad_lw.valid, "scalar_experts with resident_count > n_experts refuses cleanly");
+
+    // Section 5 Table item c: gpu_and_cpu cold accounting (zero, intermediate,
+    // full CPU share on the same nonempty route, plus all-hot route).
+    {
+      auto run_share = [&](double share, bool all_hot) {
+        interfaces::LayerWorkInput in;
+        in.layer_index = 0;
+        in.shape.rows = 2;
+        in.shape.context_pos = 64;
+        in.placement.gpu_kv_positions = 4096;
+        in.placement.cold_path = interfaces::ColdExpertPath::gpu_and_cpu;
+        in.placement.cpu_cold_share = share;
+        for (int e = 0; e < moe_d.n_experts; ++e) {
+          if (e < 32) in.placement.gpu_experts.push_back(e);
+          else in.placement.cold_expert_indices.push_back(e);
+        }
+        interfaces::ExpertRowCounts rc;
+        rc.rows_per_expert.assign(1, std::vector<double>(size_t(moe_d.n_experts), 0.0));
+        if (all_hot) {
+          for (int e = 0; e < 8; ++e) rc.rows_per_expert[0][size_t(e)] = 2.0;  // 16 hot pairs, 0 cold
+        } else {
+          for (int e = 0; e < 4; ++e) rc.rows_per_expert[0][size_t(e)] = 1.5;       // 6 hot pairs
+          for (int e = 32; e < 37; ++e) rc.rows_per_expert[0][size_t(e)] = 2.0;     // 10 cold pairs
+        }
+        rc.counted_by = interfaces::BytesCountedBy::measurement;
+        in.expert_rows = &rc;
+        return models::build_layer_work(in, moe_d);
+      };
+
+      const auto w0 = run_share(0.0, false);
+      check(w0.valid && std::fabs(w0.moe_hot_pairs - 6.0) <= 1e-9 &&
+                std::fabs(w0.moe_gpu_cold_pairs - 10.0) <= 1e-9 && std::fabs(w0.moe_cpu_cold_pairs) <= 1e-9,
+            "item c share=0.0: exact pair conservation (6 hot, 10 gpu_cold, 0 cpu_cold)");
+      check(find_stage(w0, "moe_cold_h2d") != nullptr && find_stage(w0, "moe_cpu") == nullptr &&
+                find_stage(w0, "moe_merge") == nullptr,
+            "item c share=0.0: routes all cold pairs to GPU mapped path without CPU/merge stages");
+
+      const auto wmid = run_share(0.4, false);
+      check(wmid.valid && std::fabs(wmid.moe_hot_pairs - 6.0) <= 1e-9 &&
+                std::fabs(wmid.moe_gpu_cold_pairs - 6.0) <= 1e-9 &&
+                std::fabs(wmid.moe_cpu_cold_pairs - 4.0) <= 1e-9 &&
+                std::fabs(wmid.moe_gpu_cold_bytes + wmid.moe_cpu_cold_bytes - 5.0 * moe_d.moe_expert_one_bytes) <= 1e-6,
+            "item c share=0.4: exact pair and byte conservation across GPU and CPU branches");
+      const auto* mid_d2h = find_stage(wmid, "moe_d2h");
+      const auto* mid_cpu = find_stage(wmid, "moe_cpu");
+      const auto* mid_h2d = find_stage(wmid, "moe_h2d");
+      const auto* mid_cold = find_stage(wmid, "moe_cold_h2d");
+      const auto* mid_merge = find_stage(wmid, "moe_merge");
+      check(mid_d2h && mid_cpu && mid_h2d && mid_cold && mid_merge && mid_merge->stable_merge_order &&
+                wmid.moe_mailbox_bytes > 0.0,
+            "item c share=0.4: emits both GPU cold and CPU mailbox/compute/return branches joining at stable merge");
+
+      const auto wfull = run_share(1.0, false);
+      check(wfull.valid && std::fabs(wfull.moe_gpu_cold_pairs) <= 1e-9 &&
+                std::fabs(wfull.moe_cpu_cold_pairs - 10.0) <= 1e-9 &&
+                find_stage(wfull, "moe_cold_h2d") == nullptr && find_stage(wfull, "moe_cpu") != nullptr &&
+                find_stage(wfull, "moe_merge") != nullptr,
+            "item c share=1.0: routes all cold pairs to CPU + merge without GPU cold transfer");
+
+      const auto whot = run_share(0.5, true);
+      check(whot.valid && std::fabs(whot.moe_hot_pairs - 16.0) <= 1e-9 &&
+                std::fabs(whot.moe_gpu_cold_pairs) <= 1e-9 && std::fabs(whot.moe_cpu_cold_pairs) <= 1e-9 &&
+                find_stage(whot, "moe_cold_h2d") == nullptr && find_stage(whot, "moe_cpu") == nullptr &&
+                find_stage(whot, "moe_merge") == nullptr,
+            "item c all-hot route: emits zero cold stages on both GPU and CPU");
+    }
+
+    // Section 5 Table item d: staged_projection_hold vs route_gather vs direct_mapped vs predicted_prefetch.
+    {
+      auto run_mode = [&](interfaces::ColdExpertAccessMode mode) {
+        interfaces::LayerWorkInput in;
+        in.layer_index = 0;
+        in.shape.rows = 2;
+        in.shape.context_pos = 64;
+        in.placement.gpu_kv_positions = 4096;
+        in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
+        in.placement.cold_access_mode = mode;
+        in.placement.separate_gate_up = true;
+        in.placement.staged_gate_bytes = 8e6;
+        in.placement.staged_up_bytes = 8e6;
+        in.placement.staged_down_bytes = 8e6;
+        in.placement.cold_backing_pages = 12;
+        in.placement.predicted_prefetch_hit_rate = 0.75;
+        for (int e = 0; e < moe_d.n_experts; ++e) {
+          if (e < 32) in.placement.gpu_experts.push_back(e);
+          else in.placement.cold_expert_indices.push_back(e);
+        }
+        interfaces::ExpertRowCounts rc;
+        rc.rows_per_expert.assign(1, std::vector<double>(size_t(moe_d.n_experts), 0.0));
+        rc.rows_per_expert[0][32] = 1.0;
+        rc.rows_per_expert[0][33] = 1.0;  // sparse: only 2 cold experts active out of 32!
+        rc.counted_by = interfaces::BytesCountedBy::measurement;
+        in.expert_rows = &rc;
+        return models::build_layer_work(in, moe_d);
+      };
+
+      const auto w_hold = run_mode(interfaces::ColdExpertAccessMode::staged_projection_hold);
+      const auto* hg = find_stage(w_hold, "moe_hold_gate");
+      const auto* hu = find_stage(w_hold, "moe_hold_up");
+      const auto* hd = find_stage(w_hold, "moe_hold_down");
+      const auto* mg = find_stage(w_hold, "moe_gpu");
+      check(w_hold.valid && hg && hu && hd && mg && hg->is_expert_hold_upload && hg->depends_on.empty() &&
+                hg->expert_hold_slot == 0 && hu->expert_hold_slot == 2 && hd->expert_hold_slot == 1 &&
+                hg->bytes == 8e6 && w_hold.moe_cold_backing_pages == 12 && mg->releases_expert_hold &&
+                mg->expert_hold_release_mask == 0x7u,
+            "item d held staging: pre-router full-plane DMA on StagingRing<3> slots 0/2/1 with release mask 0x7");
+      // Whole planes do not depend on what the router chose, so their copies never wait for it, whatever order the
+      // prefill runs in: the copy stream runs layer L+1's planes while layer L computes, and only the consumer waits.
+      bool router_first_free = true;
+      for (const auto* h : {hg, hu, hd}) {
+        for (int d : h->depends_on) router_first_free = router_first_free && w_hold.stages[size_t(d)].stage_id != "moe_router";
+      }
+      bool consumer_waits = true;
+      for (const auto* h : {hg, hu, hd}) {
+        const int idx = int(h - w_hold.stages.data());
+        consumer_waits = consumer_waits && std::find(mg->depends_on.begin(), mg->depends_on.end(), idx) != mg->depends_on.end();
+      }
+      check(router_first_free && consumer_waits,
+            "item d staged planes never wait for the router; the expert GEMMs wait for all three planes");
+
+      const auto w_gath = run_mode(interfaces::ColdExpertAccessMode::route_gather);
+      const auto* ga = find_stage(w_gath, "moe_cold_h2d");
+      check(w_gath.valid && ga && !ga->depends_on.empty() && !ga->is_expert_hold_upload &&
+                std::fabs(ga->bytes - 2.0 * moe_d.moe_expert_one_bytes) <= 1e-6,
+            "item d route_gather: post-router sparse active bytes only");
+
+      const auto w_dir = run_mode(interfaces::ColdExpertAccessMode::direct_mapped);
+      const auto* dm = find_stage(w_dir, "moe_direct_mapped");
+      check(w_dir.valid && dm && !dm->needs_copy_start && !dm->depends_on.empty(),
+            "item d direct_mapped: post-router mapped read without copy_start");
+
+      const auto w_pref = run_mode(interfaces::ColdExpertAccessMode::predicted_prefetch);
+      const auto* pf = find_stage(w_pref, "moe_prefetch_h2d");
+      const auto* pm = find_stage(w_pref, "moe_cold_h2d");
+      check(w_pref.valid && pf && pm && pf->depends_on.empty() && !pm->depends_on.empty(),
+            "item d predicted_prefetch: pre-router prefetch + post-router residual miss gather");
+    }
   }
 
   return flyx::test::finish("layer_work_test");

@@ -28,7 +28,7 @@ __all__ = [
 
 # The version of the C API the structures below mirror (FLYX_API_VERSION in include/flyx/flyx.h): they
 # change together.  A library of another version lays its structs out differently, so it is refused when loaded.
-_API_VERSION = 4
+_API_VERSION = 5
 
 FLYX_EVENT_TEXT = 1
 FLYX_EVENT_DONE = 2
@@ -62,7 +62,7 @@ class _LoadOpts(C.Structure):
                 ("backend_options", C.c_char_p), ("activations", C.c_char_p), ("chat_template", C.c_char_p),
                 ("drafter_file", C.c_char_p), ("mmproj_file", C.c_char_p), ("no_vision", C.c_int32),
                 ("vision_device", C.c_char_p), ("vision_quant", C.c_char_p), ("vision_max_tokens", C.c_int32),
-                ("shard_file", C.c_char_p)]
+                ("shard_file", C.c_char_p), ("resource_plan_file", C.c_char_p)]
 
 
 class _Msg(C.Structure):
@@ -158,7 +158,7 @@ class Engine:
                  mmproj_file: str | None = None, vision: bool = True,
                  vision_device: str | None = None, vision_quant: str | None = None,
                  vision_max_tokens: int = 0, ple: str | None = None, ple_hot_mb: int | None = None,
-                 shard_file: str | list[str] | None = None):
+                 shard_file: str | list[str] | None = None, resource_plan_file: str | None = None):
         """max_ctx: tokens, or "max": the model's own context, or the longest the GPU and host memory hold.
         width: drafts per round (0: chosen each round by the speculation controller).
         activations: PREFILL[/DECODE] (docs/models.md, Precision), None as the file has it: "q8", "bf16", "mxfp8",
@@ -218,7 +218,8 @@ class Engine:
                          vision_device.encode() if vision_device else None,
                          vision_quant.encode() if vision_quant else None,
                          int(vision_max_tokens),
-                         shard_file.encode() if shard_file else None)
+                         shard_file.encode() if shard_file else None,
+                         os.path.expanduser(os.fspath(resource_plan_file)).encode() if resource_plan_file else None)
         err = _Err()
         self._h = self._lib.flyx_load(os.path.expanduser(model).encode(), C.byref(opts), C.byref(err))
         if not self._h:

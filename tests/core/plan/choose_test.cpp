@@ -14,9 +14,7 @@ using namespace flyx;
 namespace {
 
 plan::PricedCandidate priced(double ms, int experts = 0, bool ok = true) {
-  plan::OffloadPlan p;
-  p.experts_per_layer = experts;
-  return plan::PricedCandidate{p, ms, ok};
+  return plan::PricedCandidate{plan::make_uniform_plan(1, true, experts, 1), ms, ok};
 }
 
 void lowest_wins() {

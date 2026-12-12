@@ -235,10 +235,10 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
   auto by_id = [&](int id) {
     return std::find_if(slots_.begin(), slots_.end(), [&](const Slot& slot) { return slot.id == id; });
   };
-  auto wait = [&](uint64_t room_device, uint64_t room_host) -> Session* {
+  auto wait = [&](uint64_t room_device, uint64_t room_host, const flyx_seq_size& need) -> Session* {
     choice->pressure = true;
-    choice->need_device = plan.size.device;
-    choice->need_host = plan.size.host;
+    choice->need_device = need.device;
+    choice->need_host = need.host;
     choice->room_device = room_device;
     choice->room_host = room_host;
     return nullptr;
@@ -267,6 +267,10 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
         e_->host_pageable_room() - std::min(e_->host_pageable_room(), e_->host_unmapped_in_use());
     const bool fits = device >= plan.size.device && host >= plan.size.host && host_pg >= need_unmapped;
     bool backend_oom = false;
+    // The build's own bill where init refused an OFF reservation (kOffBudget): what room is measured against below,
+    // in place of the requested (OWNER) bill the fits pre-check used.
+    bool off_budget = false;
+    plan::SessionPlan refused;
     if (size() < max_ && fits) {
       preferred = by_id(previous);
       // Park the growing history before the new host lease shrinks the cache. Keep its sequence live
@@ -275,7 +279,7 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       cache_room(plan.size.host, plan.size.host_mapped, restore());
       auto session = std::make_unique<Session>(e_);
       Session::InitFailure failure;
-      if (session->init(plan, err, &failure)) {
+      if (session->init(plan, err, &failure, &refused)) {
         if (preferred != slots_.end()) release(preferred);
         auto share = by_id(choice->share);
         if (share != slots_.end()) share->s->share_system_checkpoint(restore());
@@ -287,7 +291,12 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       cache_room(0, 0, restore());
       if (failure == Session::InitFailure::kError) return nullptr;
       backend_oom = failure == Session::InitFailure::kBackendOom || failure == Session::InitFailure::kHostOom;
-      if (!backend_oom) return wait(device, host < plan.size.host ? host : host_pg);  // concurrent reservation won
+      off_budget = failure == Session::InitFailure::kOffBudget;
+      // A plain kBudget is a concurrent reservation winning room the pre-check saw: wait for it.  An OFF bill's
+      // refusal is no race (the slots are held, the build takes its own memory): fall through to the idle reuse
+      // below, measured at that bill, so a qualified idle session serves where a new one cannot be leased.
+      if (!backend_oom && !off_budget)
+        return wait(device, host < plan.size.host ? host : host_pg, plan.size);
     }
 
     auto sibling = by_id(choice->sibling);
@@ -332,10 +341,15 @@ Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vec
       choice->park = store_ && store_->keeps() && slot.s->resident_tokens();
       return give(slot);
     }
-    if (possible_device < plan.size.device || possible_host < plan.size.host || possible_pg < need_unmapped)
-      return wait(possible_device, possible_host < plan.size.host ? possible_host : possible_pg);
+    // Measure what the idle sessions could yield against the bill this build needs: the OFF bill where its
+    // reservation was refused, else the requested one.  Below it, wait with every idle session intact; at or
+    // above it, release a victim and retry (each release shrinks the slots, so the retry ends).
+    const flyx_seq_size& need = off_budget ? refused.size : plan.size;
+    const uint64_t need_pg = need.host > need.host_mapped ? need.host - need.host_mapped : 0;
+    if (possible_device < need.device || possible_host < need.host || possible_pg < need_pg)
+      return wait(possible_device, possible_host < need.host ? possible_host : possible_pg, need);
     if (victim == slots_.end()) {
-      if (!backend_oom) return wait(possible_device, possible_host < plan.size.host ? possible_host : possible_pg);
+      if (!backend_oom) return wait(possible_device, possible_host < need.host ? possible_host : possible_pg, need);
       choice->refused_memory = true;
       return nullptr;
     }

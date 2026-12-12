@@ -211,6 +211,20 @@ __global__ void k_tap_copy(const TIn* x, int H, float* feats, int ld, int slot) 
     feats[size_t(blockIdx.x) * ld + size_t(slot) * H + i] = in_value(x + size_t(blockIdx.x) * H + i);
 }
 
+struct TapPackPtrs {
+  const float* p[kMaxPagedTaps];
+};
+
+__global__ void k_tap_pack_rows(TapPackPtrs taps, int n_taps, int row_offset, int H, float* __restrict__ out,
+                                  int ld_out) {
+  pdl_trigger();
+  const int r = blockIdx.x;
+  const int t = blockIdx.y;
+  const float* src = taps.p[t] + size_t(row_offset + r) * H;
+  float* dst = out + size_t(r) * ld_out + size_t(t) * H;
+  for (int i = threadIdx.x; i < H; i += blockDim.x) dst[i] = src[i];
+}
+
 __global__ void k_tap_hc_mean(const float* x, int H, int streams, float* feats, int ld, int slot) {
   pdl_trigger();
   const float* row = x + size_t(blockIdx.x) * size_t(streams) * H;
@@ -558,6 +572,15 @@ void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int r
 
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st) {
   k_tap_copy<<<rows, 256, 0, st>>>(x, H, feats, ld_feats, slot);
+}
+
+void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int rows, int H, float* out, int ld_out,
+                   cudaStream_t st) {
+  if (rows <= 0 || n_taps <= 0 || H <= 0) return;
+  if (n_taps > kMaxPagedTaps) throw std::runtime_error("tap_pack_rows: tap count out of range");
+  TapPackPtrs pt{};
+  for (int t = 0; t < n_taps; ++t) pt.p[t] = taps[t];
+  k_tap_pack_rows<<<dim3(rows, n_taps), 256, 0, st>>>(pt, n_taps, row_offset, H, out, ld_out);
 }
 
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,

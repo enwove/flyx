@@ -11,6 +11,9 @@
 
 namespace flyx::models {
 
+interfaces::LayerWork build_pass_layer_work(const interfaces::LayerWorkInput& in, const flyx_model_desc& desc,
+                                            int embed_block, int head_block);
+
 // One shared work formula per block kind. Each appends its stages to `out`
 // and returns its completion stage index (or -1 where the kind is absent).
 // `first_dep` is the stage the kind's first compute stage chains after

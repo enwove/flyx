@@ -29,10 +29,12 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "core/exec/engine.h"
+#include "core/exec/execution_loop.h"
 #include "core/exec/reply_text.h"
 #include "core/exec/telemetry.h"
 #include "core/exec/thinking_budget.h"
@@ -101,11 +103,27 @@ struct GenerateRequest {
   // template drop the thinking of the turns since that message, so the next
   // question's prompt differs from the session right after it.
   int32_t keep_checkpoint = -1;
+  // Bench --prompts per-request forced prefill width (0: the load's width, else 1..INT_MAX): this request's
+  // passes run at this width through the same forced-width path as --prefill-chunk (Engine::set_pass_rows via
+  // plan_widths / plan_move), restored after so nothing leaks to the next request.
+  int prefill_chunk_override = 0;
+  bool uniform_decode_experts = false;
+  // Bench --prompts per-request prefix reuse (default true): false prefills from token 0, skipping prefix-cache
+  // lookup/reuse for this request (Session::prepare with allow_reuse=false).
+  bool prefix_reuse = true;
   // Monitoring: called as the prompt goes to the device with the tokens done
   // (the first call: those reused) and the prompt's length.
   std::function<void(int done, int total)> on_prefill;
   // Monitoring: called as each round is read, with the drafts it verified (its width) and the ones accepted.
   std::function<void(int drafted, int accepted)> on_round;
+  // Every round read, with its numbers for a measurement (flyx bench): rows verified (1 + drafts), drafts accepted,
+  // tokens emitted, the round plan chosen (-1: a lookup round), the clock's cost of the round (0 where it tells
+  // none), and the time since the previous round was read (the first: since the rounds began).
+  struct RoundDetail {
+    int rows = 0, drafted = 0, accepted = 0, tokens = 0, round = 0;
+    double took_ms = 0, interval_ms = 0;
+  };
+  std::function<void(const RoundDetail&)> on_round_detail;
   // Optional multimodal prefill payload (empty for text-only requests).
   std::vector<interfaces::MediaSpan> media_spans;
   std::vector<float> prompt_embeds;          // [prompt_embed_rows.size() * hidden], row-major
@@ -128,6 +146,7 @@ struct GenerateRequest {
 
 struct GenerateResult {
   flyx_usage usage{};
+  double plan_ms = 0.0;  // wall time spent choosing the prefill plan, included in usage.prefill_ms
   std::string stop_string;                // the stop string that ended the generation, if any
   int32_t stop_token = -1;                // the stop token that ended it, if any
   // The tokens the model chose: the reply's, and the stop token that ended it (a round chose that one too).  The
@@ -221,6 +240,8 @@ class Generation {
   bool round_ready() const;
   // False: no round to launch now (not in the round phase, its reply over, or its rounds in flight at the limit).
   bool next_round(NextRound* out);
+  // Ensure the backend's active resource plan is in decode phase (phase 1) for this generation.
+  bool ensure_decode_resource_plan(std::string* err = nullptr);
   // Candidate rounds for joint batch scheduling (core/speculation/batch_schedule.h); does not advance chooser state.
   // Follow with commit_round() for the selected candidate before launching.
   bool round_candidates(std::vector<RoundCandidate>* out);
@@ -328,6 +349,12 @@ class Generation {
                                    // the first token is the kept one
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
   bool prefill_borrowed_ = false;    // this generation used a temporary wide prefill borrow
+  // Bench per-request forced width (GenerateRequest::prefill_chunk_override): saved load width and whether the
+  // single forced-width path (Engine::apply_per_request_prefill_chunk) was applied; restored in finish_up/fail
+  // so nothing leaks to the next request.
+  int saved_prefill_chunk_ = 0;
+  bool applied_forced_width_ = false;
+  void restore_forced_width();
   FreshPasses fresh_;              // fresh_passes()
   int tail_start_ = -1;            // the last pass computed as a round: where its round tail starts, the prompt's
                                    // restore point in place of its end (-1: none; Session::round_tail)
@@ -355,11 +382,131 @@ class Generation {
   uint64_t launch_epoch_[FLYX_MAX_IN_FLIGHT] = {};  // Engine::generation_epoch() at its launch
   double read_ms_ = 0;
   bool alone_ = true;
+
+  // Step 4 new-planner runtime state (active ONLY when FLYX_USE_NEW_PLANNER=1 && e_->new_planner_active()).
+  struct Step4DecodeWidthEntry {
+    int rows = 0;  // 1 + round.width
+    bool plain_decode_graph = false;
+    uint64_t prices_generation = 0;
+    uint64_t first_lookup_unit_id = 0;
+    plan::OffloadPlan plan{};
+    double priced_total_ms = 0.0;
+    uint64_t reuse_count = 0;
+    double actual_ms_sum = 0.0;
+    double actual_min_ms = 0.0;
+    double actual_max_ms = 0.0;
+  };
+  bool step4_prepare_prefill_once(int align, const flyx_seq_limits& lim);
+  void step4_trace_prefill_pick();
+  void step4_complete_pending_last_pass();
+  bool step4_finish_prefill_return(bool publish_now = true);
+  void step4_publish_prefill_result(bool observe);
+  void step4_write_prefill_trace();
+  void step4_flush_decode_cache();
+  bool step4_pick_decode_plan(const RoundChoice& round, bool plain_decode_graph, plan::OffloadPlan* out_plan,
+                              exec::UnitTraceRecord* trace_out = nullptr, bool* has_trace_out = nullptr);
+
+  uint64_t step4_gen_id_ = 0;
+  bool step4_prefill_picked_ = false;
+  bool step4_prefill_explicit_ = false;
+  bool step4_planned_decode_ = false;
+  std::array<uint64_t, FLYX_MAX_WIDE_ROWS + 1> step4_round_widths_{};
+  // Unified execution loop state (core/exec/execution_loop.h):
+  // Runs every prompt pass and decode/speculative round through UnifiedPlanner -> PlanAllocator -> async feedback.
+  exec::UnifiedExecutionLoop unified_loop_;
+  bool unified_active_ = false;
+  plan::UnifiedPlan unified_prefill_plan_{};  // the latest solve for the remaining prompt (replaced on a recompute)
+  plan::HandPlanShape unified_prefill_pass_shape_{};  // the shape the current pass was prepared and lowered with
+  // The latest solve's passes (prefill_passes.h): the next one, and PlanAllocator::epoch() after the last prepare.
+  plan::PrefillPassSchedule unified_prefill_schedule_;
+  flyx_plan* unified_prefill_handle_ = nullptr;
+  double unified_prefill_pass_t0_ = 0.0;
+  int unified_prefill_pass_rows_ = 0;
+  int64_t unified_prefill_pass_pos_ = 0;
+  bool unified_prefill_timing_pending_ = false;
+  int64_t unified_decode_ctx_bucket_ = -1;
+  int64_t unified_decode_bucket_pos_ = 0;
+  bool unified_replan_due_ = false;
+  bool unified_heat_rebalance_pending_ = false;
+  int unified_next_heat_check_tok_ = 96;
+  int unified_last_rebalance_round_ = 0;
+  // A WorkBatch at this session's own capacity where it carries a bound K/V geometry (unified_session_capacity.h),
+  // else the engine's global: every unified step of this generation (prefill, continuation, decode, rebalance) asks
+  // through here, so the session's layout is the one place its manifests are sized for.
+  plan::WorkBatch unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const;
+  // Whether this request's steps run through the unified loop (the engine's, not a forced shape's or the new
+  // planner's), and binding it to the session's own SessionBinding (its K/V geometry and capacity) from pos_begin.
+  // Every request that reaches a pass, a replayed head or a round binds before it: the backend's bound plan may be
+  // another session's (a fresh OFF session's R_home has none of an OWNER session's K/V homes).
+  bool unified_bindable() const;
+  void unified_bind_session(int pos_begin);
+  bool unified_ensure_decode_home(std::string* err);
+  void unified_check_mid_decode_heat_rebalance();
+  bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
+  // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
+  plan::PrefillPassInputs unified_prefill_inputs(int align) const;
+  void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
+  void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
+  bool step4_prefill_moved_ = false;
+  bool step4_prefill_loan_ = false;
+  bool step4_prefill_owns_handle_ = false;
+  int step4_prefill_r0_experts_ = 0;
+  int step4_prefill_r0_rows_ = 0;
+  plan::OffloadPlan step4_prefill_plan_{};
+  std::vector<int> step4_prefill_passes_;
+  size_t step4_prefill_pass_idx_ = 0;
+  flyx_plan* step4_prefill_handle_ = nullptr;
+  bool step4_prefill_trace_active_ = false;
+  exec::UnitTraceRecord step4_prefill_trace_{};
+  struct PrefillTracePick {
+    exec::PlanPricesManager::PickUnitResult result;
+    plan::WorkKey key;
+    plan::SessionKv kv;
+    plan::SplitInput split;
+  };
+  std::optional<PrefillTracePick> step4_prefill_trace_pick_;
+  bool step4_last_pass_pending_ = false;
+  double step4_last_pass_start_ms_ = 0.0;
+  int step4_last_pass_pos_ = 0;
+  int step4_last_pass_rows_ = 0;
+  double step4_last_pass_priced_ms_ = 0.0;
+  const char* step4_last_pass_call_ = "prefill";
+  plan::PickScratch step4_pick_scratch_;
+  std::vector<Step4DecodeWidthEntry> step4_decode_cache_;
+  uint64_t step4_decode_cache_gen_ = 0;
+  plan::OffloadPlan step4_launched_plan_[FLYX_MAX_IN_FLIGHT]{};
+  bool step4_launched_valid_[FLYX_MAX_IN_FLIGHT]{};
+  bool step4_launched_plain_graph_[FLYX_MAX_IN_FLIGHT]{};
+  bool step4_launched_has_trace_[FLYX_MAX_IN_FLIGHT]{};
+  exec::UnitTraceRecord step4_launched_trace_[FLYX_MAX_IN_FLIGHT]{};
+  double step4_launched_at_ms_[FLYX_MAX_IN_FLIGHT]{};
 };
 
 // Runs a request to its end on the calling thread (the C API, the command
 // line, tests).  0, or -1 with *err.
 int generate(Session& s, const GenerateRequest& req, const TextSink& sink, GenerateResult* result, std::string* err);
+
+// The unified loop's SessionBinding for `s` from pos_begin: the K/V geometry its sequence was made with (on the unified
+// manifest load alone, else none: the static sizing) and the capacity that geometry was sized for.  What a Generation
+// binds its loop to, so a session's manifests are sized in this one place whoever asks.
+interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin);
+
+// Rounds a caller launches itself through the backend ABI (flyx_backend_api::launch, launch_batch), outside generate()
+// and the Scheduler: the decode resource plan they must run under, published as a Generation publishes its own before
+// each of its rounds.  The backend runs a round under whatever plan was published last, which may be another
+// session's: a FLYX_PAGED_KV_OFF session's R_home states none of the paged K/V owner's slot caches, so the owner's
+// round under it reads K/V the plan left unmapped.  The caller holds e.resource_plan_mu() from the publish through its
+// launches (recursive: these take it too), and runs no Generation on the same engine meanwhile.
+//
+//   publish_session_decode_home   `s`'s own decode home: bound to its geometry and capacity at its live position,
+//                                 through the engine's planner and allocator (a home already active publishes
+//                                 nothing), or the engine's decode plan where the session's requests do not run
+//                                 through the unified loop (Generation::unified_bindable).
+//   publish_batch_decode_home     one batch's (launch_batch): the paged K/V owner's where the batch carries it, else
+//                                 its first session's (exec::fused_batch_publisher, as Scheduler::launch_rounds).
+// false: nothing to launch under, *err says why.
+bool publish_session_decode_home(Session& s, std::string* err);
+bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* err);
 
 // Whether a prompt can run on the engine at all (not empty, fits the context, every token in the vocabulary), else
 // why not: what a generation checks as it starts, for a caller that checks many prompts before running any.

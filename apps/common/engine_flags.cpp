@@ -191,6 +191,8 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
       std::fprintf(stderr, "error: cannot read %s\n", path.c_str()), std::exit(2);
   } else if (a == "--plan-trace") {
     eo->plan_trace_path = value();
+  } else if (a == "--resource-plan-file" || a == "--resource-plan") {
+    eo->resource_plan_file = value();
   } else {
     return false;
   }
@@ -297,8 +299,12 @@ std::string engine_flags_help(int ctx) {
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n"
-          "  --plan-trace F       JSONL plan trace file for load-time decisions (choose_residency, admission,\n"
-          "                       opened-placement verification); off by default (no file, zero overhead)\n";
+          "  --plan-trace F       JSONL plan trace file for planner decisions (startup, prices built, decode_layout,\n"
+          "                       load admission, opened placement, and per-unit picks); off by default (zero overhead)\n"
+          "  --resource-plan-file F hand-written JSON plan (tools/plans/README.md): the shape, per-object placement\n"
+          "                       and pull-ahead the resource walk runs; validated against the manifest and the\n"
+          "                       device/pinned budgets at load, and refused if the request runs another shape;\n"
+          "                       default is floor placement (--resource-plan is the same flag)\n";
 }
 
 }  // namespace flyx::apps

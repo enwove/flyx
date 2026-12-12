@@ -40,7 +40,8 @@ struct FNvfp4Planes {
     const uint32_t t = p | n;
     return t | ((t << 1) & 0x80808080u);
   }
-  static __device__ __forceinline__ void unit_codes(const Tables&, const Local&, const Unit& u, int, uint32_t* w) {
+  template <class L>
+  static __device__ __forceinline__ void unit_codes(const Tables&, const L&, const Unit& u, int, uint32_t* w) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
       const uint32_t v = word(u.q, j);
@@ -68,7 +69,8 @@ using F = FNvfp4Planes;
 // groups two or more rows into the dp4a tile's tasks, never into the tensor cores' (MoeBlockOps::rounds_only).
 void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                  MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
-                 int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up) {
+                 int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank, const ExpertMat* W_up,
+                 const ExpertGroupTable* gt) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || sc->q8_capacity() < size_t(rows) * size_t(K) ||
       (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_gate_up: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
@@ -79,21 +81,21 @@ void nvfp4_q8_gu(const float*, int, const ExpertMat& W, const int* eidx, int row
   const Tables T = block_tables();
   if (fuse_act)
     launch_dp4a_q8<F, true, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, act_bf16,
-                                   exact_situ, bank, W_up);
+                                   exact_situ, bank, W_up, gt);
   else
     launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L, nullptr,
-                                    false, bank, nullptr);
+                                    false, bank, nullptr, gt);
 }
 
 // down_buf's pairs: the weighted sum after it adds the down biases.
 bool nvfp4_q8_down(const float*, int, const ExpertMat& W, const int* eidx, const float*, int rows, int top_k, int H,
                    int K, float*, int, bool, const MoeScratch* sc, int max_tiles, int mma, int dp4a, const Launch& L,
-                   BankRange bank, const float*) {
+                   BankRange bank, const float*, const ExpertGroupTable* gt) {
   if (mma || !W.blk.q8 || !sc || !sc->q8_a || !sc->down_buf ||
       sc->q8_capacity() < size_t(rows) * size_t(top_k) * size_t(K) || (rows > 1 && (!sc->tasks || max_tiles <= 0)))
     throw std::logic_error("moe_down: NVFP4 rounds in 8 bits take staged rows on the dp4a tile");
   launch_dp4a_q8<F, false, true>(dp4a, block_tables(), W, H, K, eidx, rows, top_k, MoeAct{}, sc->down_buf, H, sc,
-                                 max_tiles, L, nullptr, false, bank, nullptr);
+                                 max_tiles, L, nullptr, false, bank, nullptr, gt);
   return true;
 }
 

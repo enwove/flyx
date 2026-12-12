@@ -93,7 +93,7 @@ enum AttnImpl : int { kAttnAuto = 0, kAttnSplit = 1, kAttnPerHead = 2 };
 // alone.  Also those cuda_bench and cuda_op_test exercise.
 inline constexpr int kMoeDp4aTypes[] = {FLYX_DT_GGML_IQ3_XXS, FLYX_DT_GGML_IQ2_S, FLYX_DT_GGML_IQ2_XXS,
                                         FLYX_DT_GGML_IQ2_XS, FLYX_DT_GGML_IQ4_NL, FLYX_DT_GGML_Q4_K,
-                                        FLYX_DT_GGML_NVFP4};
+                                        FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_NVFP4};
 #ifdef __CUDACC__
 __host__ __device__
 #endif
@@ -105,6 +105,7 @@ constexpr bool has_moe_dp4a_variants(int dtype) {
     case FLYX_DT_GGML_IQ2_XS:
     case FLYX_DT_GGML_IQ4_NL:
     case FLYX_DT_GGML_Q4_K:
+    case FLYX_DT_GGML_Q8_0:
     case FLYX_DT_GGML_NVFP4: return true;
     default: return false;
   }
@@ -1912,6 +1913,10 @@ void dspine_walk(const DevParams* P, const int* cand, const int* pick, int k, in
 // Copy rows of x into feats at column block `slot` (taps); streams > 1 averages `streams` HC streams of x [rows, streams, H].
 void tap_copy(const float* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st, int streams = 1);
 void tap_copy(const bf16* x, int H, float* feats, int ld_feats, int slot, int rows, cudaStream_t st);
+// Gather rows [row_offset, row_offset + rows) across `n_taps` separate [*, H] tap planes into contiguous
+// [rows, ld_out] output (`t * H` offset per tap). Exact float32 copy for DFlash2 context GEMM staging.
+void tap_pack_rows(const float* const* taps, int n_taps, int row_offset, int rows, int H, float* out, int ld_out,
+                   cudaStream_t st);
 // Draft context K/V: kv rows [rows, layers * 2 * nkv * hd] = per layer [k | v]; k -> rmsnorm -> rope -> dK[layer][slot].
 // ring > 0: slot = pos % ring (sliding-window DFlash2 context ring; rotary still uses logical pos).
 void draft_ctx_kv(const float* kv, int ld, const float* k_norms, float eps, double theta, int layers, int nkv, int hd,
@@ -2421,7 +2426,7 @@ struct SublayerPostConv {
   int ch_off = 0, ch_total = 0, conv = 0;
   bool res_push = false;
 };
-enum class SublayerNorm { None, F32, MoeQ8, AttnQ8Split };
+enum class SublayerNorm { None, F32, MoeQ8, AttnQ8, AttnQ8Split };
 struct MoeScratch;
 void shortconv_res_mix_norm(const SublayerPostConv& sc, const float* x_src, float* x_dst, float* bank, int n_blocks,
                             const float* queries, int n_queries, float* mix_out, SublayerNorm norm_mode,
@@ -2438,6 +2443,10 @@ void rel_attn_prep(const float* q_in, int ldq, const float* k_in, int ldk, const
                    int rows, const DevParams* P, int pos_sel, bool is_swa, float* q_out, float* r_out, KvRef kv,
                    cudaStream_t st, int pos_add = 0, int strata_base = 0, const KvShortConv* kv_sc = nullptr,
                    bool warp_heads = false);
+// Materialize Strata low-bit codes and quantization grids for positions [pos_begin, pos_end) directly from exact
+// K/V planes (FP8+scales or binary16, resident GPU or GPU-accessible pinned host memory).
+void materialize_strata_from_kv(KvRef kv, int nkv, int hd, int pos_begin, int pos_end, cudaStream_t st,
+                                int src_base = 0);
 // Precompute relative-position bias table out[r, h, dist] = dot(rel_bias[dist], r_q[r, h]) for Strata attention.
 void rel_bias_table(const float* r_q, const float* rel_bias, int nh, int d_rel, int rel_extent, int rows, float* out,
                     cudaStream_t st);
@@ -2539,6 +2548,7 @@ struct MoeScratch {
 constexpr int kMoeA4Terms = 2;
 // The rows of moe_w4a4's tasks (group_tasks over a prompt pass's routed pairs).
 constexpr int kMoeA4Rows = 64;
+constexpr int kMoeA4RowsWide = 128;
 // Whether this build has the kernels and the device runs them (compute capability 12.0).
 bool moe_w4a4_supported();
 // The bytes moe_quant_a4 writes for `rows` rows of K values: codes [kMoeA4Terms][rows][K/2], block scales
@@ -2548,14 +2558,14 @@ size_t moe_a4_bytes(int rows, int K);
 // scale and e2m1 codes (quantize_rows_nvfp4's rounding, bit for bit), then the same of the rest x g - c s in float32.
 void moe_quant_a4(const float* x, int ldx, int rows, int K, uint8_t* planes, const Launch& L);
 // The expert GEMM of a prompt pass's group on those planes (a_rows rows: gate|up the tokens', down the pairs') and
-// the experts' NVFP4 planes, over sc's tasks of up to 64 pairs: paired (stacked gate|up, I_or_H = I): mact's
-// activation (fuse; kernels.cuh MoeAct, its biases by the tasks' experts) or both raw columns of each output; else the
-// raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
+// the experts' NVFP4 planes, over sc's tasks of up to tile_rows (64 or 128) pairs: paired (stacked gate|up, I_or_H = I):
+// mact's activation (fuse; kernels.cuh MoeAct, its biases by the tasks' experts) or both raw columns of each output; else
+// the raw columns [pairs][ld_out] (gate|up) or the down projection into down_buf's rows (is_down).  K % 128 == 0.
 // out16 (is_down): the pairs in binary16 at out (MoeScratch::down16), each rounded once from its float32 value.
 struct MoeAct;
 void moe_w4a4(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W, int I_or_H, int K,
               int top_k, const MoeAct& mact, bool fuse, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
-              const Launch& L, bool out16 = false);
+              const Launch& L, bool out16 = false, int tile_rows = kMoeA4Rows);
 // The rows of x in 8 bits where the expert GEMMs on packed blocks read them (sc.q8_a): a scale per 32 values and
 // the integers in place, not in round_q8_at's order; mins: also the scale times the sum of each 16 integers, which
 // a format with minima takes (moe_q8_mins).
@@ -2643,8 +2653,9 @@ struct MoeDp4aConfig {
 extern const MoeDp4aConfig kMoeDp4aConfigs[];
 extern const int kMoeDp4aConfigCount;
 const char* moe_dp4a_name(int cfg);
-bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2);
+bool moe_dp4a_compiled(int dtype, int cfg, bool fused_gate_up = true, int rows = 2, bool is_down = false);
 int moe_gate_up_dp4a(int tuning, int dtype, int rows);
+int moe_down_dp4a(int tuning, int dtype, int rows);
 // What one of a fused round's MoE kernels may leave for the next without a staging launch between them, the
 // round's 1..16 rows in one chunk of the scratch.  moe_round_q8: the gate|up GEMM on W reads rows staged in 8 bits
 // (q8_ready below: staged already, by rmsnorm_moe_q8); moe_round_bf16_down: the NVFP4 down GEMM in MMA mode (L's
@@ -2856,6 +2867,7 @@ void gather_copy(GatherPlanes planes, const int* ids, const int* copy_slot, int 
 // Bytes from one expert page to another, copied by a kernel: once the CPU's workers may read a host-located page
 // (grant_host_reads), the driver can take a cudaMemcpy that touches it for a CPU copy and fault writing device memory.
 void copy_page_bytes(void* dst, const void* src, size_t bytes, cudaStream_t st);
+void swap_page_bytes(void* a, void* b, size_t bytes, cudaStream_t st);  // nonoverlapping GPU-accessible ranges
 
 // ---- hybrid cold experts (hybrid.cu, weight-offload.md) ----------------------------------------------------------
 // A round of up to kHybridMaxRows rows hands the gate|up of some of its host-resident experts to the CPU through a
@@ -2897,6 +2909,12 @@ struct HybridPublish {
   const void* down_scales = nullptr;
   size_t down_expert_payload = 0, down_expert_scales = 0;
   const float* down_gains = nullptr;
+  // Optional paged Class 4 expert_group table (non-null: resolve per-expert host pointers from paged slabs).
+  const uint8_t* const* paged_group_hosts = nullptr;
+  int paged_group_experts = 0;
+  int paged_has_rs = 0;
+  size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
+  size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
   HybridVisit* visit = nullptr;
@@ -2905,6 +2923,18 @@ struct HybridPublish {
 };
 void hybrid_publish(const HybridPublish& a, cudaStream_t st);
 void hybrid_wait(HybridMailbox* box, HybridVisit* visit, int wait_us, cudaStream_t st);
+// Device-side lookup table for resolving physical expert `e` across per-group fixed-VA buffers:
+//   g = e / group_experts, local_e = e % group_experts
+//   base = group_base[g] (either rec.device_ptr() for resident/streamed groups or rec.host_ptr() for host_read)
+//   W = base + data_off, D = base + scales_off, RS = has_rs ? (base + rs_off) : nullptr.
+struct ExpertGroupTable {
+  const uint8_t* const* group_base = nullptr;
+  size_t data_off = 0;
+  size_t scales_off = 0;
+  size_t rs_off = 0;
+  int group_experts = 0;
+  int has_rs = 0;
+};
 struct HybridFinish {
   const HybridMailbox* box = nullptr;
   const HybridVisit* visit = nullptr;
@@ -2927,6 +2957,8 @@ struct HybridFinish {
   float* out = nullptr;          // as the gate|up GEMM writes: fused moe_act (or act_bf16), else the raw rows
   int ld_out = 0;
   bf16* act_bf16 = nullptr;
+  // Optional paged Class 4 expert_group table (group_base != nullptr: late GPU fallback resolves per-group pointers).
+  ExpertGroupTable gt{};
 };
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type); NVFP4
 // takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.
@@ -2964,19 +2996,26 @@ struct BankDispatch {
   bool defer_reduce = false;
 };
 // A bank's ids are its slots, not experts: biases (act.bias, the down's) on a bank are refused.
+bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                              const Launch& L);
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,
-                     const ExpertMat* W_up = nullptr);
+                     const ExpertMat* W_up = nullptr, const ExpertGroupTable* gt = nullptr);
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch,
-                   const float* bias = nullptr, bool q8_ready = false);
+                   const float* bias = nullptr, bool q8_ready = false, const ExpertGroupTable* gt = nullptr);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
+// Maximum feature_tap planes passed by value to dspark_ctx_mix_norm_taps.
+constexpr int kMaxPagedTaps = 32;
 // Weighted sum of n_taps tapped features [rows, ld_feats] -> RMSNorm -> out [rows, H].
 void dspark_ctx_mix_norm(const float* feats, int ld_feats, const float* mix, const float* norm_w, float eps, int n_taps,
                          int rows, int H, float* out, cudaStream_t st);
+// Paged variant of dspark_ctx_mix_norm reading separate [rows, H] tap planes with identical FMA/sum order.
+void dspark_ctx_mix_norm_taps(const float* const* taps, const float* mix, const float* norm_w, float eps, int n_taps,
+                              int rows, int H, float* out, cudaStream_t st);
 // Initialize DSpark draft block: row 0 = rmsnorm(anchor_emb, tok_norm), rows 1..B-1 = mask_embd[0..B-2],
 // *prev_out = P->anchor, state_out[0..markov_rank) = 0.
 void dspark_prep_block(const DevParams* P, const float* anchor_emb, const float* tok_norm_w, float eps,

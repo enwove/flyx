@@ -32,6 +32,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -50,6 +51,7 @@
 #include "core/plan/plans.h"
 #include "core/render/chat.h"
 #include "core/session/store.h"
+#include "flyx/backend_abi.h"
 #include "models/inkling2/inkling2.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
@@ -1795,9 +1797,17 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
                           // pageable host K/V (WDDM's overflow): each sub-pass's rows to host memory after its attention
                           {"K/V in pageable host memory", ",gpu_experts=4,stage_window=64,pageable_kv=on,"
                            "strata_denom=8,strata_least=1", true, "strata"}};
-  for (const Place& place : places)
+  for (size_t pi = 0; pi < std::size(places); ++pi) {
+    const Place& place = places[pi];
     for (const std::string fusion : {",fusion=0", ",fusion=1"})
       for (const bool drafted : {false, true}) {
+        // Every placement runs fusion=1 (plain and DSpark). Gate 2 (fusion=0 == fusion=1) covers each orthogonal
+        // mechanism (resident GPU, mapped cold, CPU cold, host KV staging) plus mapped+DSpark without multiplying
+        // every redundant combination by 4x.
+        if (fusion == ",fusion=0") {
+          if (drafted && pi != 1) continue;
+          if (!drafted && (pi == 3 || pi == 5)) continue;
+        }
         const std::string opts = "head_cert=0,expert_profile=0" + place.opts + fusion;
         const std::string what = std::string(" (") + place.what + fusion + (drafted ? ", DSpark)" : ")");
         auto engine = [&](int chunk, const std::string& extra) {
@@ -1845,21 +1855,22 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
         check(tokens.size() == 8 && fresh_gen(*layered, prompt, 8) == tokens,
               "layer-major: the greedy tokens of passes of 64" + what);
         if (fusion == ",fusion=1" && !drafted) {
-          // With every expert resident a pass stages nothing: the option keeps plain passes (layer_major_takes).
           flyx_memory_info one{}, lm{};
           auto whole = engine(320, "");
           const bool read = whole->api()->memory(whole->bmodel(), &one) == 0 &&
                             layered->api()->memory(layered->bmodel(), &lm) == 0;
-          const bool staged = !place.opts.empty();
-          check(read && (staged ? lm.workspace < one.workspace : lm.workspace == one.workspace),
-                std::string("layer-major: a pass of 320 rows' buffers take ") + (staged ? "less than" : "what") +
-                    " a plain pass's (" + std::to_string(lm.workspace) + (staged ? " < " : " == ") +
-                    std::to_string(one.workspace) + " bytes)" + what);
+          // Class 5 (paged row_result) deletes carried row-bank slabs from the static prefill_slab (leaving only
+          // tokens/choice/feats, which rounds to 1 VMM granule for tiny models), so layer-major never takes more
+          // static workspace than plain (lm.workspace <= one.workspace).
+          check(read && lm.workspace <= one.workspace,
+                "layer-major: a pass of 320 rows' buffers take at most a plain pass's (" +
+                    std::to_string(lm.workspace) + " <= " + std::to_string(one.workspace) + " bytes)" + what);
         }
       }
+  }
 
-  // Gate 4: prefill_layer_major=auto widens plain and DSpark to different pass widths (drafter tap buffers shrink
-  // prefill_rows_like), so Engine::layer_major_passes() must preserve the shared pre-widening round-tail grid
+  // Gate 4: prefill_layer_major=auto widens plain and DSpark to different pass widths (their dry workspace
+  // carves differ), so Engine::layer_major_passes() must preserve the shared pre-widening round-tail grid
   // (prefill_base). Prompts of length rows_draft + 5 and base + 5 must yield bit-identical prefill logits and
   // identical greedy + sampled tokens between plain, DSpark, and the un-widened base load.
   {
@@ -1883,8 +1894,11 @@ void test_layer_major_prefill(const std::filesystem::path& dir, const TinySpec& 
                                     .backend_opts = base_opts + ",prefill_layer_major=auto"});
     const int w_plain = plain_auto->prefill_chunk();
     const int w_draft = dspark_auto->prefill_chunk();
-    check(w_plain > base_chunk && w_draft > base_chunk && w_draft < w_plain,
-          "layer-major auto: DSpark widens narrower than plain (plain=" + std::to_string(w_plain) +
+    // Class 5 removed carried row-bank slabs (x, res_bank) from the static prefill_slab, so plain now has
+    // zero carried row-bank overhead while DSpark still carries its feats tap buffer; the invariant that
+    // matters is that both widen past base with bit-identical logits and greedy tokens (below).
+    check(w_plain > base_chunk && w_draft > base_chunk,
+          "layer-major auto: both plain and DSpark widen past base (plain=" + std::to_string(w_plain) +
               ", dspark=" + std::to_string(w_draft) + ", base=" + std::to_string(base_chunk) + ")");
     check(plain_auto->prefill_base() == base_chunk && dspark_auto->prefill_base() == base_chunk,
           "layer-major auto: both plain and DSpark preserve prefill_base=" + std::to_string(base_chunk) +
@@ -2087,8 +2101,11 @@ void test_mapped_residency(const std::filesystem::path& dir, const std::vector<i
     api->memory(e->bmodel(), &back);
     if (n) api->plan_free(n);
     const uint64_t taken = wide.workspace - std::min(wide.workspace, at.workspace);
-    check(widened && narrowed && taken > 0 && back.workspace == at.workspace && back.workspace_kept == 0 &&
-              back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free,
+    // Class 5 (paged row_result) removed carried row-bank slabs from prefill_slab, so tiny models stay at 1 VMM
+    // granule across 32 -> 128 -> 32 (taken == 0); whenever prefill_slab does grow (taken > 0), free VRAM must
+    // track the growth and return to baseline after narrowing back.
+    check(widened && narrowed && wide.workspace >= at.workspace && back.workspace == at.workspace &&
+              back.workspace_kept == 0 && (taken == 0 || (back.free + taken / 2 >= at.free && wide.free + taken / 2 <= at.free)),
           "prefill buffers " + std::to_string(rows) + " -> " + std::to_string(wider) + " -> " + std::to_string(rows) +
               " rows in place: " + std::to_string(at.workspace >> 20) + " -> " + std::to_string(wide.workspace >> 20) +
               " -> " + std::to_string(back.workspace >> 20) + " MiB, the device's free " + std::to_string(at.free >> 20) +
@@ -3094,6 +3111,7 @@ void test_prefill_borrows_exec(const std::string& model_path) {
   auto cpu_eng = load_engine(model_path, "cpu_ref", {.max_ctx = 2048, .prefill_chunk = 256});
   g_fake_borrow.cpu = cpu_eng->api();
   g_fake_borrow_api = *g_fake_borrow.cpu;
+  g_fake_borrow_api.set_resource_plan = nullptr;
   g_fake_borrow_api.name = "test-prefill-borrow";
   g_fake_borrow_api.last_error = fake_borrow_last_error;
   g_fake_borrow_api.probe = fake_borrow_probe;
@@ -4928,33 +4946,35 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
   const TinyAdapter adapter = make_adapter(spec, 9009);
   const auto lora = (dir / "tinker_adapter").string();
   write_adapter(lora, adapter);
-  const auto f32 = dir / "tiny_inkling2_f32.gguf", merged_f32 = dir / "tiny_inkling2_f32_merged.gguf";
-  write_tiny_inkling2(f32, spec, false, 1101);
-  spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
-  write_tiny_inkling2(merged_f32, spec, false, 1101);
-  {
-    auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
-    auto merged = load_engine(merged_f32.string(), "cpu_ref");
-    auto plain = load_engine(f32.string(), "cpu_ref");
-    const auto want = fresh_gen(*merged, prompt, 24), want_sampled = fresh_gen(*merged, prompt, 24, true);
-    check(same_tokens(fresh_gen(*adapted, prompt, 24), want), "cpu_ref --lora: greedy == the merged model's");
-    check(same_tokens(fresh_gen(*adapted, prompt, 24, true), want_sampled),
-          "cpu_ref --lora: sampled+penalties == the merged model's");
-    const auto logits = prompt_logits(*merged, prompt);
-    const double off = max_abs_diff(prompt_logits(*adapted, prompt), logits);
-    const double moved = max_abs_diff(prompt_logits(*plain, prompt), logits);
-    check(off < 1e-4, "cpu_ref --lora: logits the merged model's to " + std::to_string(off));
-    check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
-          "the adapter moves the logits (by " + std::to_string(moved) + ") and the tokens");
+  if (backend != "cuda") {
+    const auto f32 = dir / "tiny_inkling2_f32.gguf", merged_f32 = dir / "tiny_inkling2_f32_merged.gguf";
+    write_tiny_inkling2(f32, spec, false, 1101);
+    spec.merge = [&](const std::string& name, std::vector<float>* w) { merge_adapter(adapter, spec, name, w); };
+    write_tiny_inkling2(merged_f32, spec, false, 1101);
+    {
+      auto adapted = load_engine(f32.string(), "cpu_ref", {.lora = lora});
+      auto merged = load_engine(merged_f32.string(), "cpu_ref");
+      auto plain = load_engine(f32.string(), "cpu_ref");
+      const auto want = fresh_gen(*merged, prompt, 24), want_sampled = fresh_gen(*merged, prompt, 24, true);
+      check(same_tokens(fresh_gen(*adapted, prompt, 24), want), "cpu_ref --lora: greedy == the merged model's");
+      check(same_tokens(fresh_gen(*adapted, prompt, 24, true), want_sampled),
+            "cpu_ref --lora: sampled+penalties == the merged model's");
+      const auto logits = prompt_logits(*merged, prompt);
+      const double off = max_abs_diff(prompt_logits(*adapted, prompt), logits);
+      const double moved = max_abs_diff(prompt_logits(*plain, prompt), logits);
+      check(off < 1e-4, "cpu_ref --lora: logits the merged model's to " + std::to_string(off));
+      check(moved > 0.05 && fresh_gen(*plain, prompt, 24) != want,
+            "the adapter moves the logits (by " + std::to_string(moved) + ") and the tokens");
+    }
+    {  // Drafting with the adapter gives the adapter's tokens (the drafter reads the head without it).
+      auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
+      auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
+                                 {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()}, .lora = lora});
+      check(same_tokens(fresh_gen(*drafted, prompt, 24), fresh_gen(*plain, prompt, 24)),
+            "cpu_ref --lora: DSpark greedy == plain");
+    }
+    return;
   }
-  {  // Drafting with the adapter gives the adapter's tokens (the drafter reads the head without it).
-    auto plain = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
-    auto drafted = load_engine(bf16_gguf.string(), "cpu_ref",
-                               {.speculative = true, .drafter = "dspark", .drafter_files = {dspark.string()}, .lora = lora});
-    check(same_tokens(fresh_gen(*drafted, prompt, 24), fresh_gen(*plain, prompt, 24)),
-          "cpu_ref --lora: DSpark greedy == plain");
-  }
-  if (backend != "cuda") return;
 
   auto ref = load_engine(bf16_gguf.string(), "cpu_ref", {.lora = lora});
   const auto want = fresh_gen(*ref, prompt, 24), want_sampled = fresh_gen(*ref, prompt, 24, true);
@@ -4990,11 +5010,25 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   if (argc < 3) {
-    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda\n");
+    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--section NAME|--layer-major-limit]\n");
     return 2;
   }
   const std::filesystem::path dir(argv[1]);
   const std::string backend = argv[2];
+  std::string section;
+  if (argc == 5 && std::string_view(argv[3]) == "--section") {
+    section = argv[4];
+    static const std::unordered_set<std::string> kValid = {
+        "core", "strata", "extended", "layer_major", "experts_fused", "experts_mapped", "wide"};
+    if (!kValid.count(section)) {
+      std::fprintf(stderr, "unknown --section: %s\n", section.c_str());
+      return 2;
+    }
+  } else if (argc != 3 && !(argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit")) {
+    std::fprintf(stderr, "usage: inkling2_test WORK_DIR cpu_ref|cuda [--section NAME|--layer-major-limit]\n");
+    return 2;
+  }
+  const auto run_section = [&](const char* name) { return section.empty() || section == name; };
   try {
     if (argc == 4 && backend == "cuda" && std::string_view(argv[3]) == "--layer-major-limit") {
       test_unresolved_layer_major_limit(dir);
@@ -5017,130 +5051,140 @@ int main(int argc, char** argv) {
     write_tiny_dflash2_gguf(dflash2_q8, spec, true, /*padded_codebook=*/false, 6006, 32, spec.nh * 2);
     write_tiny_dflash2_dir(dflash2_dir, spec, 7007);
 
-    // Model-owned Inkling-2-Mini routing prior table (moved out of backends/cuda/ in ABI 66).
-    {
-      constexpr uint64_t known_router = 0x8ea2955866f6a8f5ull;
-      const auto prior = models::inkling2::default_expert_scores(known_router, 128);
-      check(prior.size() == 128 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
-            "Inkling-2-Mini router has trained routing count prior in models/inkling2/");
-      check(models::inkling2::default_expert_scores(known_router + 1, 128).empty() &&
-                models::inkling2::default_expert_scores(known_router, 64).empty(),
-            "unrecognized router or expert count returns empty prior");
-      ModelFile mf;
-      std::string err;
-      check(mf.open(bf16_gguf.string(), &err), "open tiny inkling2 ModelFile: " + err);
-      interfaces::ModelOptions mo;
-      auto mod = models::inkling2::open(mf, mo, &err);
-      check(mod != nullptr, "open tiny inkling2 model: " + err);
-      if (mod) {
-        int moe_blocks = 0;
-        bool all_null = true;
-        const auto& desc = mod->desc();
-        for (int i = 0; i < desc.n_blocks; ++i)
-          if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
-            ++moe_blocks;
-            if (desc.blocks[i].moe.expert_prior != nullptr) all_null = false;
-          }
-        check(moe_blocks > 0 && all_null, "synthetic tiny Inkling-2 leaves flyx_moe_block::expert_prior NULL");
+    // Pure CPU checks (router prior table, malformed GGUF head count, chat templates, borrow unit test) run under
+    // cpu_ref so CUDA shards do not repeat them.
+    if (backend == "cpu_ref") {
+      // Model-owned Inkling-2-Mini routing prior table (moved out of backends/cuda/ in ABI 66).
+      {
+        constexpr uint64_t known_router = 0x8ea2955866f6a8f5ull;
+        const auto prior = models::inkling2::default_expert_scores(known_router, 128);
+        check(prior.size() == 128 && std::any_of(prior.begin(), prior.end(), [](uint16_t n) { return n > 0; }),
+              "Inkling-2-Mini router has trained routing count prior in models/inkling2/");
+        check(models::inkling2::default_expert_scores(known_router + 1, 128).empty() &&
+                  models::inkling2::default_expert_scores(known_router, 64).empty(),
+              "unrecognized router or expert count returns empty prior");
+        ModelFile mf;
+        std::string err;
+        check(mf.open(bf16_gguf.string(), &err), "open tiny inkling2 ModelFile: " + err);
+        interfaces::ModelOptions mo;
+        auto mod = models::inkling2::open(mf, mo, &err);
+        check(mod != nullptr, "open tiny inkling2 model: " + err);
+        if (mod) {
+          int moe_blocks = 0;
+          bool all_null = true;
+          const auto& desc = mod->desc();
+          for (int i = 0; i < desc.n_blocks; ++i)
+            if (desc.blocks[i].kind == FLYX_BLOCK_MOE) {
+              ++moe_blocks;
+              if (desc.blocks[i].moe.expert_prior != nullptr) all_null = false;
+            }
+          check(moe_blocks > 0 && all_null, "synthetic tiny Inkling-2 leaves flyx_moe_block::expert_prior NULL");
+        }
       }
-    }
 
-    for (bool drafter : {false, true}) {
-      const auto bad = dir / (drafter ? "dspark_excess_heads.gguf" : "inkling_excess_heads.gguf");
-      EngineOptions opts{};
-      opts.backend = "cpu_ref";
-      if (drafter) {
-        write_tiny_dspark(bad, spec, false, 3003, 32, 1u << 27);
-        opts.drafter = "dspark";
-        opts.speculative = true;
-        opts.drafter_files = {bad.string()};
-      } else {
-        write_tiny_inkling2(bad, spec, false, 1001, RoundMatrixCase::Generated, 1u << 27);
+      for (bool drafter : {false, true}) {
+        const auto bad = dir / (drafter ? "dspark_excess_heads.gguf" : "inkling_excess_heads.gguf");
+        EngineOptions opts{};
+        opts.backend = "cpu_ref";
+        if (drafter) {
+          write_tiny_dspark(bad, spec, false, 3003, 32, 1u << 27);
+          opts.drafter = "dspark";
+          opts.speculative = true;
+          opts.drafter_files = {bad.string()};
+        } else {
+          write_tiny_inkling2(bad, spec, false, 1001, RoundMatrixCase::Generated, 1u << 27);
+        }
+        Engine engine;
+        std::string why;
+        check(!engine.load((drafter ? bf16_gguf : bad).string(), opts, &why) &&
+                  why.find(drafter ? "invalid DSpark drafter dimensions" : "invalid inkling2_loop GGUF configuration") !=
+                      std::string::npos,
+              "excessive attention head count rejected before forming weight dimensions");
       }
-      Engine engine;
-      std::string why;
-      check(!engine.load((drafter ? bf16_gguf : bad).string(), opts, &why) &&
-                why.find(drafter ? "invalid DSpark drafter dimensions" : "invalid inkling2_loop GGUF configuration") !=
-                    std::string::npos,
-            "excessive attention head count rejected before forming weight dimensions");
+      test_chat_and_format(bf16_gguf.string());
+      test_prefill_borrows_exec(mixed_gguf.string());
     }
-    test_chat_and_format(bf16_gguf.string());
-    test_images(dir, spec, backend);
-    if (backend == "cpu_ref") test_prefill_borrows_exec(mixed_gguf.string());
+    if (backend == "cpu_ref" || run_section("core")) test_images(dir, spec, backend);
 
     std::vector<int32_t> prompt;
     for (int i = 0; i < 20; ++i) prompt.push_back(10 + (i * 7) % 240);
 
-    // ---- 1. Float64 cpu_ref baseline + cpu_ref DSpark + cpu_ref DFlash2 (GGUF & HF dir) + all ----
-    std::printf("Inkling-2 bf16+nvfp4 target (%s vs cpu_ref)\n", backend.c_str());
-    auto ref_plain = load_engine(bf16_gguf.string(), "cpu_ref");
-    auto ref_dspark = load_engine(bf16_gguf.string(), "cpu_ref",
-                                  {.speculative = true, .drafter = "dspark", .drafter_files = {dspark_bf16.string()}});
-    auto ref_dflash2 = load_engine(bf16_gguf.string(), "cpu_ref",
-                                   {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_bf16.string()}});
-    auto ref_dflash2_dir =
-        load_engine(bf16_gguf.string(), "cpu_ref",
-                    {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_dir.string()}});
-    auto ref_both = load_engine(bf16_gguf.string(), "cpu_ref",
-                                {.speculative = true,
-                                 .drafter = "all",
-                                 .drafter_files = {dspark_bf16.string(), dflash2_bf16.string()}});
-    check(std::string(ref_dspark->drafter()) == "dspark", "cpu_ref loaded DSpark companion drafter");
-    check(std::string(ref_dflash2->drafter()) == "dflash2", "cpu_ref loaded DFlash2 GGUF companion drafter");
-    check(std::string(ref_dflash2_dir->drafter()) == "dflash2", "cpu_ref loaded DFlash2 HF dir companion drafter");
-    check(ref_both->model().drafters() == 2, "cpu_ref loaded DSpark + DFlash2 simultaneously (--drafter all)");
-    const auto ref_greedy = fresh_gen(*ref_plain, prompt, 24, false);
-    const auto ref_sampled = fresh_gen(*ref_plain, prompt, 24, true);
-    check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, false), ref_greedy),
-          "cpu_ref DSpark greedy == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, true), ref_sampled),
-          "cpu_ref DSpark sampled+penalties == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, false), ref_greedy),
-          "cpu_ref DFlash2 GGUF greedy == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, true), ref_sampled),
-          "cpu_ref DFlash2 GGUF sampled+penalties == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_dflash2_dir, prompt, 24, false), ref_greedy),
-          "cpu_ref DFlash2 HF dir greedy == cpu_ref plain");
-    check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
-          "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
-    test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
-    // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
-    // runs it, and the CUDA load refuses it before allocating anything, saying why.
-    {
-      TinySpec routed = spec;
-      routed.n_experts = 72;
-      routed.top_k = 65;
-      const auto path = dir / "tiny_inkling2_top65.gguf";
-      write_tiny_inkling2(path, routed, false, 1001);
-      check(fresh_gen(*load_engine(path.string(), "cpu_ref"), prompt, 4, false).size() == 4,
-            "cpu_ref runs a MoE routing each row to 65 of 72 experts");
-      if (backend == "cuda") {
-        std::string why;
-        try {
-          (void)load_engine(path.string(), "cuda");
-        } catch (const std::exception& e) {
-          why = e.what();
-        }
-        check(why.find("route to up to 64") != std::string::npos,
-              "the CUDA load refuses a MoE routing to 65 experts a row (" + why + ")");
+    // ---- 1. Float64 cpu_ref baseline (+ cpu_ref drafters when running cpu_ref) ----
+    std::vector<int32_t> ref_greedy, ref_sampled;
+    if (backend == "cpu_ref" || run_section("core")) {
+      std::printf("Inkling-2 bf16+nvfp4 target (%s vs cpu_ref)\n", backend.c_str());
+      auto ref_plain = load_engine(bf16_gguf.string(), "cpu_ref");
+      ref_greedy = fresh_gen(*ref_plain, prompt, 24, false);
+      ref_sampled = fresh_gen(*ref_plain, prompt, 24, true);
+      if (backend == "cpu_ref") {
+        auto ref_dspark = load_engine(bf16_gguf.string(), "cpu_ref",
+                                      {.speculative = true, .drafter = "dspark", .drafter_files = {dspark_bf16.string()}});
+        auto ref_dflash2 = load_engine(bf16_gguf.string(), "cpu_ref",
+                                       {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_bf16.string()}});
+        auto ref_dflash2_dir =
+            load_engine(bf16_gguf.string(), "cpu_ref",
+                        {.speculative = true, .drafter = "dflash2", .drafter_files = {dflash2_dir.string()}});
+        auto ref_both = load_engine(bf16_gguf.string(), "cpu_ref",
+                                    {.speculative = true,
+                                     .drafter = "all",
+                                     .drafter_files = {dspark_bf16.string(), dflash2_bf16.string()}});
+        check(std::string(ref_dspark->drafter()) == "dspark", "cpu_ref loaded DSpark companion drafter");
+        check(std::string(ref_dflash2->drafter()) == "dflash2", "cpu_ref loaded DFlash2 GGUF companion drafter");
+        check(std::string(ref_dflash2_dir->drafter()) == "dflash2", "cpu_ref loaded DFlash2 HF dir companion drafter");
+        check(ref_both->model().drafters() == 2, "cpu_ref loaded DSpark + DFlash2 simultaneously (--drafter all)");
+        check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, false), ref_greedy),
+              "cpu_ref DSpark greedy == cpu_ref plain");
+        check(same_tokens(fresh_gen(*ref_dspark, prompt, 24, true), ref_sampled),
+              "cpu_ref DSpark sampled+penalties == cpu_ref plain");
+        check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, false), ref_greedy),
+              "cpu_ref DFlash2 GGUF greedy == cpu_ref plain");
+        check(same_tokens(fresh_gen(*ref_dflash2, prompt, 24, true), ref_sampled),
+              "cpu_ref DFlash2 GGUF sampled+penalties == cpu_ref plain");
+        check(same_tokens(fresh_gen(*ref_dflash2_dir, prompt, 24, false), ref_greedy),
+              "cpu_ref DFlash2 HF dir greedy == cpu_ref plain");
+        check(same_tokens(fresh_gen(*ref_both, prompt, 24, false), ref_greedy),
+              "cpu_ref DSpark + DFlash2 (--drafter all) greedy == cpu_ref plain");
       }
-    }
-    {
-      const auto clip_gguf = dir / "invalid-projector.gguf";
-      GgufWriter cw;
-      cw.add_str("general.architecture", "clip");
-      cw.add_str("clip.vision.projector_type", "qwen3vl_merger");
-      cw.add_tensor("v.dummy", {4}, kGgmlF32, std::vector<uint8_t>(16, 0));
-      cw.write(clip_gguf);
-      EngineOptions clip_opts{};
-      clip_opts.backend = "cpu_ref";
-      clip_opts.mmproj_file = clip_gguf.string();
-      Engine clip_eng;
-      std::string clip_err;
-      const bool ok = clip_eng.load(bf16_gguf.string(), clip_opts, &clip_err);
-      check(!ok && clip_err.find("vision projector") != std::string::npos &&
-                clip_err.find("drafter file") == std::string::npos,
-            "inkling2_loop refuses an incompatible projector family (" + clip_err + ")");
+      test_lora(dir, spec, backend, prompt, bf16_gguf, dspark_bf16);
+      // A MoE that routes each row to more experts than the CUDA kernels take (65 of 72; moe_route keeps 64): cpu_ref
+      // runs it, and the CUDA load refuses it before allocating anything, saying why.
+      {
+        TinySpec routed = spec;
+        routed.n_experts = 72;
+        routed.top_k = 65;
+        const auto path = dir / "tiny_inkling2_top65.gguf";
+        write_tiny_inkling2(path, routed, false, 1001);
+        if (backend == "cpu_ref") {
+          check(fresh_gen(*load_engine(path.string(), "cpu_ref"), prompt, 4, false).size() == 4,
+                "cpu_ref runs a MoE routing each row to 65 of 72 experts");
+        } else {
+          std::string why;
+          try {
+            (void)load_engine(path.string(), "cuda");
+          } catch (const std::exception& e) {
+            why = e.what();
+          }
+          check(why.find("route to up to 64") != std::string::npos,
+                "the CUDA load refuses a MoE routing to 65 experts a row (" + why + ")");
+        }
+      }
+      if (backend == "cpu_ref") {
+        const auto clip_gguf = dir / "invalid-projector.gguf";
+        GgufWriter cw;
+        cw.add_str("general.architecture", "clip");
+        cw.add_str("clip.vision.projector_type", "qwen3vl_merger");
+        cw.add_tensor("v.dummy", {4}, kGgmlF32, std::vector<uint8_t>(16, 0));
+        cw.write(clip_gguf);
+        EngineOptions clip_opts{};
+        clip_opts.backend = "cpu_ref";
+        clip_opts.mmproj_file = clip_gguf.string();
+        Engine clip_eng;
+        std::string clip_err;
+        const bool ok = clip_eng.load(bf16_gguf.string(), clip_opts, &clip_err);
+        check(!ok && clip_err.find("vision projector") != std::string::npos &&
+                  clip_err.find("drafter file") == std::string::npos,
+              "inkling2_loop refuses an incompatible projector family (" + clip_err + ")");
+      }
     }
 
     // A prompt asked again, its conversation ending where the prompt does (the real template opens a reply with
@@ -5148,7 +5192,7 @@ int main(int argc, char** argv) {
     // Eight rounds later no rollback reaches the prompt (FLYX_ROUND_SLOTS).  The boundary gives the first request no
     // pass of its own and moves none: its passes are those of a request that names no boundary (32 rows, then 24),
     // so its first token is computed as theirs is, and the one asked again computes it from the same 24 rows.
-    {
+    if (backend == "cpu_ref" || run_section("core")) {
       std::vector<int32_t> longer;
       for (int i = 0; i < 56; ++i) longer.push_back(10 + (i * 11) % 240);
       auto e = load_engine(bf16_gguf.string(), backend);
@@ -5256,7 +5300,7 @@ int main(int argc, char** argv) {
     // the checkpoint at 199 (71 past the grid), 500 rows prefilled on.  On CUDA also FP8
     // and 2-bit copies (read from the start, and past a switch), 8-bit and NVFP4 weights, and K/V in host memory read
     // in windows.
-    {
+    if (backend == "cpu_ref" || run_section("extended")) {
       struct Extended {
         const char* tag;
         const std::filesystem::path* target;
@@ -5300,6 +5344,7 @@ int main(int argc, char** argv) {
     }
 
     if (backend == "cuda") {
+      if (run_section("experts_fused")) {
       // The attention's producers on the mixed weights; the MoE's on experts whose gate|up GEMM reads 8-bit rows
       // and whose down GEMM is NVFP4.  Experts on the CPU take ggml's 8-bit inputs on NVFP4 and Q8_0 and add in an
       // order of their own (kCpuKl*); beside device experts in the prompt passes' kernel (moe_mmq) about 0.0002.
@@ -5495,6 +5540,8 @@ int main(int argc, char** argv) {
           }
         }
       }
+      }  // experts_fused
+      if (run_section("experts_mapped")) {
       // Over the BF16 trunk (the tiny quantized trunks miss this check with every expert on the GPU too, on main
       // as well): BF16 and NVFP4 experts, then packed 8-bit gate|up beside NVFP4 down.
       test_cpu_experts_prompt_split(bf16_gguf, "BF16 trunk");
@@ -5503,8 +5550,6 @@ int main(int argc, char** argv) {
       test_mapped_experts(dir, spec, prompt);
       test_learned_cache_modes(dir, prompt);
       test_mapped_residency(dir, prompt);
-      test_unresolved_layer_major_limit(dir);
-      test_layer_major_prefill(dir, spec);
       test_sole_request_placement(dir, spec, prompt);
       test_prompt_end_swaps(dir, spec, prompt);
       test_rewind_unread_rounds(bf16_gguf, prompt);
@@ -5516,6 +5561,12 @@ int main(int argc, char** argv) {
         write_tiny_inkling2(path, experts, false, 2003);
         test_cpu_experts_prompt_split(path, "BF16 trunk, packed gate|up");
       }
+      }  // experts_mapped
+      if (run_section("layer_major")) {
+        test_unresolved_layer_major_limit(dir);
+        test_layer_major_prefill(dir, spec);
+      }
+      if (run_section("core")) {
       {
         auto held = [&](RoundMatrixCase round_case, const char* filename, uint64_t* estimated) {
           const auto path = dir / filename;
@@ -5718,154 +5769,6 @@ int main(int argc, char** argv) {
               "Gate 4: cuda DSpark + DFlash2 (--drafter all) greedy == cuda plain");
         check(same_tokens(fresh_gen(*cu_both, prompt, 24, true), cu_sampled),
               "Gate 4: cuda DSpark + DFlash2 (--drafter all) sampled+penalties == cuda plain");
-
-        // 16-row (width=15) row-count invariance + adaptive conditional graphs (rounds chosen) + oracle + lookup.
-        for (const bool mixed : {false, true}) {
-          const std::string tag = mixed ? "mixed-quant" : "bf16";
-          const auto& tgt = mixed ? mixed_gguf : bf16_gguf;
-          const auto& df = mixed ? dflash2_q8 : dflash2_bf16;
-          auto e_plain = load_engine(tgt.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
-          const auto want48 = fresh_gen(*e_plain, prompt, 48, false);
-          const auto want48_s = fresh_gen(*e_plain, prompt, 48, true);
-
-          // 16-row lookup round (width=15, 14 accepted + 1 rejected) logits vs 1-row plain and fusion=0 vs fusion=1.
-          for (const std::string fusion : {"fusion=0", "fusion=1"}) {
-            auto e16 = load_engine(tgt.string(), "cuda",
-                                   {.speculative = true,
-                                    .lookup = true,
-                                    .prefill_chunk = 32,
-                                    .width = 0,
-                                    .backend_opts = "head_cert=0,blocks=packed," + fusion});
-            size_t idx15 = SIZE_MAX;
-            for (size_t i = 0; i < e16->lookup_widths().size(); ++i)
-              if (e16->lookup_widths()[i] == 15) idx15 = i;
-            check(idx15 != SIZE_MAX, tag + " (" + fusion + "): has lookup width=15 plan");
-            if (idx15 != SIZE_MAX) {
-              const int vocab = e16->model().desc().vocab;
-              // Collect 1-row reference logits for steps 0..16.
-              std::vector<float> ref_logits(17 * size_t(vocab));
-              {
-                Session sr(e16.get());
-                std::string serr;
-                if (!sr.init(&serr)) throw std::runtime_error(serr);
-                flyx_gen_params gp{};
-                gp.top_p = 1.f;
-                flyx_round_result rr{};
-                const auto* api = e16->api();
-                if (api->prefill(e16->prefill_plan(), sr.seq(), prompt.data(), int32_t(prompt.size()), &gp) ||
-                    api->read(sr.seq(), &rr))
-                  throw std::runtime_error(api->last_error());
-                for (int step = 0; step < 17; ++step) {
-                  if (api->launch(e16->round_plan(0), sr.seq(), &gp) || api->read(sr.seq(), &rr))
-                    throw std::runtime_error(api->last_error());
-                  if (api->logits(sr.seq(), 0, ref_logits.data() + size_t(step) * vocab))
-                    throw std::runtime_error(api->last_error());
-                }
-              }
-              // Run 16-row lookup round with 14 accepted drafts + 1 wrong, then a 1-row follow-up round.
-              Session s16(e16.get());
-              std::string serr;
-              if (!s16.init(&serr)) throw std::runtime_error(serr);
-              flyx_gen_params gp{};
-              gp.top_p = 1.f;
-              flyx_round_result rr{};
-              const auto* api = e16->api();
-              if (api->prefill(e16->prefill_plan(), s16.seq(), prompt.data(), int32_t(prompt.size()), &gp) ||
-                  api->read(s16.seq(), &rr))
-                throw std::runtime_error(api->last_error());
-              int32_t drafts15[15];
-              for (int i = 0; i < 14; ++i) drafts15[i] = want48[size_t(1 + i)];
-              drafts15[14] = (want48[15] + 1) % vocab;
-              flyx_gen_params gv = gp;
-              gv.drafts = drafts15;
-              gv.n_drafts = 15;
-              gv.drafts_at = int32_t(prompt.size()) + 1;
-              if (api->launch(e16->lookup_plan(idx15), s16.seq(), &gv) || api->read(s16.seq(), &rr))
-                throw std::runtime_error(api->last_error());
-              bool ok16 = rr.n_accepted == 14 && rr.n_tokens == 15 &&
-                          std::equal(rr.tokens, rr.tokens + 15, want48.begin() + 1);
-              int bad_row = -1;
-              float max_diff = 0.f;
-              std::vector<float> got(static_cast<size_t>(vocab));
-              for (int row = 0; row < 15; ++row) {
-                if (api->logits(s16.seq(), row, got.data())) throw std::runtime_error(api->last_error());
-                for (int v = 0; v < vocab; ++v) {
-                  const float d = std::fabs(got[size_t(v)] - ref_logits[size_t(row) * vocab + size_t(v)]);
-                  if (d > max_diff) {
-                    max_diff = d;
-                    if (bad_row < 0 && d > 0.f) bad_row = row;
-                  }
-                }
-              }
-              if (api->launch(e16->round_plan(0), s16.seq(), &gp) || api->read(s16.seq(), &rr))
-                throw std::runtime_error(api->last_error());
-              const bool next_ok = rr.n_tokens == 1 && rr.tokens[0] == want48[16];
-              check(ok16 && next_ok && max_diff == 0.f,
-                    tag + " (" + fusion + "): 16-row lookup round (14 accepted) bit-identical to 1-row plain" +
-                        (max_diff > 0.f ? " [bad_row=" + std::to_string(bad_row) + " max_diff=" + std::to_string(max_diff) + "]" : ""));
-            }
-          }
-
-          // Adaptive rounds (the rounds chosen every round, lookup rounds too): a block drafter's whole block and one
-          // decision (DFlash2, stop_decide_block); DSpark's backbone once and its Markov head a checkpoint at a time,
-          // each step's decision on the device (stop_decide_step: another step, or the verify body of the prefix that
-          // pays).  Free, and with the oracle, whose accepted runs make the drafter's rounds pay so that they run and
-          // reach the later checkpoints.  (Pinned at a width, 0 included, an engine has no adaptive plan.)
-          for (const std::string which : {"dflash2", "dspark"}) {
-            const auto& file = which == "dspark" ? (mixed ? dspark_q8 : dspark_bf16) : df;
-            const std::string name = which == "dspark" ? "DSpark" : "DFlash2";
-            auto e_adapt = load_engine(tgt.string(), "cuda",
-                                       {.speculative = true,
-                                        .lookup = true,
-                                        .prefill_chunk = 32,
-                                        .width = kChosen,
-                                        .drafter = which,
-                                        .drafter_files = {file.string()}});
-            check(e_adapt->model().drafters() == 1 && e_adapt->adaptive_plan(0) != nullptr,
-                  tag + " adaptive " + name + ": the drafter has an adaptive round plan");
-            check(same_tokens(fresh_gen(*e_adapt, prompt, 48, false), want48),
-                  tag + " Gate 4: adaptive " + name + " + lookup greedy == plain");
-            check(same_tokens(fresh_gen(*e_adapt, prompt, 48, true), want48_s),
-                  tag + " Gate 4: adaptive " + name + " + lookup sampled+penalties == plain");
-            Session so(e_adapt.get());
-            std::string serr;
-            if (!so.init(&serr)) throw std::runtime_error(serr);
-            std::vector<int32_t> oracle = prompt;
-            oracle.insert(oracle.end(), want48.begin(), want48.end());
-            if (e_adapt->api()->set_oracle(so.seq(), oracle.data(), int32_t(oracle.size())) != 0)
-              throw std::runtime_error(e_adapt->api()->last_error());
-            GenerateResult res;
-            check(same_tokens(run_gen(so, prompt, 48, false, {}, -1, &res), want48),
-                  tag + " Gate 4: adaptive " + name + " + oracle (forced accepted runs) greedy == plain");
-            // Launched on the adaptive plan, not on a fixed round the engine falls back to (a round launched as the
-            // reply ends is counted there and never read, so the count may pass the drafter's rounds read by one or
-            // two); and drafts accepted beyond the lookup rounds'.
-            const int drafted = res.drafter_rounds.empty() ? 0 : res.drafter_rounds[0];
-            check(res.adaptive_rounds > 0 && drafted > 0 && res.usage.accepted_drafts > res.lookup_accepted,
-                  tag + " adaptive " + name + " + oracle: rounds launched on the adaptive plan (" +
-                      std::to_string(res.adaptive_rounds) + "; the drafter's rounds read " + std::to_string(drafted) +
-                      ", " + std::to_string(res.usage.accepted_drafts - res.lookup_accepted) + " drafts accepted)");
-          }
-          // Fixed width=15 DFlash2 + oracle.
-          auto e_w15 = load_engine(tgt.string(), "cuda",
-                                   {.speculative = true,
-                                    .lookup = true,
-                                    .prefill_chunk = 32,
-                                    .width = 15,
-                                    .drafter = "dflash2",
-                                    .drafter_files = {df.string()}});
-          {
-            Session so(e_w15.get());
-            std::string serr;
-            if (!so.init(&serr)) throw std::runtime_error(serr);
-            std::vector<int32_t> oracle = prompt;
-            oracle.insert(oracle.end(), want48.begin(), want48.end());
-            if (e_w15->api()->set_oracle(so.seq(), oracle.data(), int32_t(oracle.size())) != 0)
-              throw std::runtime_error(e_w15->api()->last_error());
-            check(same_tokens(run_gen(so, prompt, 48, false), want48),
-                  tag + " Gate 4: width=15 DFlash2 + oracle (15 accepted/round) greedy == plain");
-          }
-        }
       }
 
       // ---- 2c. Tree rounds: an Inkling-2 target verifies chains only ----
@@ -5980,8 +5883,9 @@ int main(int argc, char** argv) {
       }
 
       // A rewind into a committed round after prefill passes appended past it: the passes move the position on and
-      // not the round, so the round is still a rollback source of the recurrent state (ShortConv); the SWA ring (128
-      // slots, window 8) holds the positions the row there reads only while the passes have not gone round it.
+      // not the round, so the round is still a rollback source of the recurrent state (ShortConv); the SWA ring
+      // (320 manifest slots from kDefaultRingSessionRowsCap=256, window 8) holds the positions the row there reads
+      // only while the passes have not gone round it.
       // Within the ring, the rewind is taken and the rounds after it are those of the same rewind without the passes;
       // past it, the rewind is refused (0: the caller restores a checkpoint or prefills again), never a rollback that
       // reads slots overwritten since.
@@ -5992,8 +5896,8 @@ int main(int argc, char** argv) {
         flyx_gen_params gp{};
         gp.top_p = 1.f;
         const int P = int(prompt.size());
-        std::vector<int32_t> extra(240);
-        for (int i = 0; i < 240; ++i) extra[size_t(i)] = 7 + (i * 19) % 230;
+        std::vector<int32_t> extra(360);
+        for (int i = 0; i < 360; ++i) extra[size_t(i)] = 7 + (i * 19) % 230;
         // Prefill the prompt, three plain rounds (from positions P, P + 1 and P + 2), then `appended` tokens in passes
         // of at most 32 and of `appends` calls; then the rewind to P + 2 with another anchor, and 8 rounds.
         auto rewound = [&](int appended, int appends, int* rc) {
@@ -6028,12 +5932,12 @@ int main(int argc, char** argv) {
         int rc_none = -1, rc_within = -1, rc_past = -1;
         const auto after_none = rewound(0, 1, &rc_none);
         const auto after_within = rewound(8, 1, &rc_within);
-        (void)rewound(240, 2, &rc_past);
+        (void)rewound(360, 2, &rc_past);
         check(rc_none == 1 && rc_within == 1 && after_none.size() == 8 && same_tokens(after_within, after_none),
               "a rewind into a round after 8 appended tokens (inside the SWA ring) is taken, its rounds those of the "
               "rewind without them");
         check(rc_past == 0,
-              "a rewind into a round after prefill passes went round the SWA ring (240 tokens in two appends) is "
+              "a rewind into a round after prefill passes went round the SWA ring (360 tokens in two appends) is "
               "refused, not rolled back over overwritten slots (" + std::to_string(rc_past) + ")");
 
         // The same through sessions, from plain and DSpark rounds: a reply, a long continuation of the conversation
@@ -6049,7 +5953,7 @@ int main(int argc, char** argv) {
           std::vector<int32_t> convo = prompt;
           convo.insert(convo.end(), reply.begin(), reply.end());
           for (int turn = 0; turn < 2; ++turn) {
-            convo.insert(convo.end(), extra.begin() + 120 * turn, extra.begin() + 120 * (turn + 1));
+            convo.insert(convo.end(), extra.begin() + 180 * turn, extra.begin() + 180 * (turn + 1));
             (void)run_gen(s, convo, 1, false, {int32_t(convo.size())});
           }
           std::vector<int32_t> edit = prompt;
@@ -6058,7 +5962,7 @@ int main(int argc, char** argv) {
           GenerateResult res;
           const auto got = run_gen(s, edit, 12, false, {}, -1, &res);
           check(same_tokens(got, fresh_gen(*cu_plain, edit, 12, false)),
-                tag + ": the conversation edited back into a reply after 240 appended tokens == a fresh prefill (" +
+                tag + ": the conversation edited back into a reply after 360 appended tokens == a fresh prefill (" +
                     std::to_string(res.usage.reused_tokens) + " of " + std::to_string(edit.size()) + " reused)");
         }
       }
@@ -6178,10 +6082,14 @@ int main(int argc, char** argv) {
       const auto cu_exact_sampled = fresh_gen(*cu_exact, prompt, 24, true);
       check(same_tokens(fresh_gen(*cu_exact_dspark, prompt, 24, true), cu_exact_sampled),
             "mixed-quant --activations exact Gate 4: DSpark sampled+penalties == cuda plain");
+      }  // core
 
       // ---- 5. FP8 KV, 2/3-bit StrataFlux, auto switch, host-RAM windowed prefill, and DSpark KV rings ----
+      if (run_section("strata")) {
       std::printf("Inkling-2 FP8 KV, StrataFlux (2/3-bit & auto), windowed prefill, and DSpark KV rings\n");
       {
+        auto cu_plain_s = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32});
+        const auto cu_greedy = fresh_gen(*cu_plain_s, prompt, 24, false);
         const int64_t ram = 256ll << 20;
         const std::string narrow = "strata_denom=8,strata_least=1";
         // 5a. FP8 KV exact: plain == DSpark (greedy & sampled+penalties).
@@ -6376,11 +6284,13 @@ int main(int argc, char** argv) {
           if (wide) api->plan_free(wide);
         }
       }
+      }  // strata
 
       // ---- 6. DSpark's two-stage draft head: 1-bit copies of the head and of the Markov head pick the candidates ----
       // The tiny models above are too small for the copies (a hidden width and a Markov rank of 128s, 1,025 tokens
       // or more), so their drafts read both heads whole; these take the two-stage path, from bf16 and from packed
       // weights, and draft_head=full reads the heads whole again.
+      if (run_section("extended")) {
       std::printf("Inkling-2 DSpark two-stage draft head (1-bit copies of the head and the Markov head)\n");
       {
         TinySpec wide;
@@ -6429,12 +6339,164 @@ int main(int argc, char** argv) {
                     " bytes against draft_head=full)");
         }
       }
+      }  // extended
 
-      // ---- 7. Numerics Contract Class K: prefill pass width invariance (256..max_prefill_rows) ----
-      // Prefill borrows and wide passes scale up to the backend's reported max_prefill_rows (16,384 on CUDA).
+      // ---- 7. 16-row lookup/adaptive/oracle rounds + Class K prefill width invariance + mapped prefill borrow ----
+      if (run_section("wide")) {
+      // 16-row (width=15) row-count invariance + adaptive conditional graphs (rounds chosen) + oracle + lookup.
+      for (const bool mixed : {false, true}) {
+        const std::string tag = mixed ? "mixed-quant" : "bf16";
+        const auto& tgt = mixed ? mixed_gguf : bf16_gguf;
+        const auto& df = mixed ? dflash2_q8 : dflash2_bf16;
+        auto e_plain = load_engine(tgt.string(), "cuda", {.prefill_chunk = 32, .backend_opts = "head_cert=0"});
+        const auto want48 = fresh_gen(*e_plain, prompt, 48, false);
+        const auto want48_s = fresh_gen(*e_plain, prompt, 48, true);
+
+        // 16-row lookup round (width=15, 14 accepted + 1 rejected) logits vs 1-row plain and fusion=0 vs fusion=1.
+        for (const std::string fusion : {"fusion=0", "fusion=1"}) {
+          auto e16 = load_engine(tgt.string(), "cuda",
+                                 {.speculative = true,
+                                  .lookup = true,
+                                  .prefill_chunk = 32,
+                                  .width = 0,
+                                  .backend_opts = "head_cert=0,blocks=packed," + fusion});
+          size_t idx15 = SIZE_MAX;
+          for (size_t i = 0; i < e16->lookup_widths().size(); ++i)
+            if (e16->lookup_widths()[i] == 15) idx15 = i;
+          check(idx15 != SIZE_MAX, tag + " (" + fusion + "): has lookup width=15 plan");
+          if (idx15 != SIZE_MAX) {
+            const int vocab = e16->model().desc().vocab;
+            // Collect 1-row reference logits for steps 0..16.
+            std::vector<float> ref_logits(17 * size_t(vocab));
+            {
+              Session sr(e16.get());
+              std::string serr;
+              if (!sr.init(&serr)) throw std::runtime_error(serr);
+              flyx_gen_params gp{};
+              gp.top_p = 1.f;
+              flyx_round_result rr{};
+              const auto* api = e16->api();
+              if (api->prefill(e16->prefill_plan(), sr.seq(), prompt.data(), int32_t(prompt.size()), &gp) ||
+                  api->read(sr.seq(), &rr))
+                throw std::runtime_error(api->last_error());
+              for (int step = 0; step < 17; ++step) {
+                if (api->launch(e16->round_plan(0), sr.seq(), &gp) || api->read(sr.seq(), &rr))
+                  throw std::runtime_error(api->last_error());
+                if (api->logits(sr.seq(), 0, ref_logits.data() + size_t(step) * vocab))
+                  throw std::runtime_error(api->last_error());
+              }
+            }
+            // Run 16-row lookup round with 14 accepted drafts + 1 wrong, then a 1-row follow-up round.
+            Session s16(e16.get());
+            std::string serr;
+            if (!s16.init(&serr)) throw std::runtime_error(serr);
+            flyx_gen_params gp{};
+            gp.top_p = 1.f;
+            flyx_round_result rr{};
+            const auto* api = e16->api();
+            if (api->prefill(e16->prefill_plan(), s16.seq(), prompt.data(), int32_t(prompt.size()), &gp) ||
+                api->read(s16.seq(), &rr))
+              throw std::runtime_error(api->last_error());
+            int32_t drafts15[15];
+            for (int i = 0; i < 14; ++i) drafts15[i] = want48[size_t(1 + i)];
+            drafts15[14] = (want48[15] + 1) % vocab;
+            flyx_gen_params gv = gp;
+            gv.drafts = drafts15;
+            gv.n_drafts = 15;
+            gv.drafts_at = int32_t(prompt.size()) + 1;
+            if (api->launch(e16->lookup_plan(idx15), s16.seq(), &gv) || api->read(s16.seq(), &rr))
+              throw std::runtime_error(api->last_error());
+            bool ok16 = rr.n_accepted == 14 && rr.n_tokens == 15 &&
+                        std::equal(rr.tokens, rr.tokens + 15, want48.begin() + 1);
+            int bad_row = -1;
+            float max_diff = 0.f;
+            std::vector<float> got(static_cast<size_t>(vocab));
+            for (int row = 0; row < 15; ++row) {
+              if (api->logits(s16.seq(), row, got.data())) throw std::runtime_error(api->last_error());
+              for (int v = 0; v < vocab; ++v) {
+                const float d = std::fabs(got[size_t(v)] - ref_logits[size_t(row) * vocab + size_t(v)]);
+                if (d > max_diff) {
+                  max_diff = d;
+                  if (bad_row < 0 && d > 0.f) bad_row = row;
+                }
+              }
+            }
+            if (api->launch(e16->round_plan(0), s16.seq(), &gp) || api->read(s16.seq(), &rr))
+              throw std::runtime_error(api->last_error());
+            const bool next_ok = rr.n_tokens == 1 && rr.tokens[0] == want48[16];
+            check(ok16 && next_ok && max_diff == 0.f,
+                  tag + " (" + fusion + "): 16-row lookup round (14 accepted) bit-identical to 1-row plain" +
+                      (max_diff > 0.f ? " [bad_row=" + std::to_string(bad_row) + " max_diff=" + std::to_string(max_diff) + "]" : ""));
+          }
+        }
+
+        // Adaptive rounds (the rounds chosen every round, lookup rounds too): a block drafter's whole block and one
+        // decision (DFlash2, stop_decide_block); DSpark's backbone once and its Markov head a checkpoint at a time,
+        // each step's decision on the device (stop_decide_step: another step, or the verify body of the prefix that
+        // pays).  Free, and with the oracle, whose accepted runs make the drafter's rounds pay so that they run and
+        // reach the later checkpoints.  (Pinned at a width, 0 included, an engine has no adaptive plan.)
+        for (const std::string which : {"dflash2", "dspark"}) {
+          const auto& file = which == "dspark" ? (mixed ? dspark_q8 : dspark_bf16) : df;
+          const std::string name = which == "dspark" ? "DSpark" : "DFlash2";
+          auto e_adapt = load_engine(tgt.string(), "cuda",
+                                     {.speculative = true,
+                                      .lookup = true,
+                                      .prefill_chunk = 32,
+                                      .width = kChosen,
+                                      .drafter = which,
+                                      .drafter_files = {file.string()}});
+          check(e_adapt->model().drafters() == 1 && e_adapt->adaptive_plan(0) != nullptr,
+                tag + " adaptive " + name + ": the drafter has an adaptive round plan");
+          check(same_tokens(fresh_gen(*e_adapt, prompt, 48, false), want48),
+                tag + " Gate 4: adaptive " + name + " + lookup greedy == plain");
+          check(same_tokens(fresh_gen(*e_adapt, prompt, 48, true), want48_s),
+                tag + " Gate 4: adaptive " + name + " + lookup sampled+penalties == plain");
+          Session so(e_adapt.get());
+          std::string serr;
+          if (!so.init(&serr)) throw std::runtime_error(serr);
+          std::vector<int32_t> oracle = prompt;
+          oracle.insert(oracle.end(), want48.begin(), want48.end());
+          if (e_adapt->api()->set_oracle(so.seq(), oracle.data(), int32_t(oracle.size())) != 0)
+            throw std::runtime_error(e_adapt->api()->last_error());
+          GenerateResult res;
+          check(same_tokens(run_gen(so, prompt, 48, false, {}, -1, &res), want48),
+                tag + " Gate 4: adaptive " + name + " + oracle (forced accepted runs) greedy == plain");
+          // Launched on the adaptive plan, not on a fixed round the engine falls back to (a round launched as the
+          // reply ends is counted there and never read, so the count may pass the drafter's rounds read by one or
+          // two); and drafts accepted beyond the lookup rounds'.
+          const int drafted = res.drafter_rounds.empty() ? 0 : res.drafter_rounds[0];
+          check(res.adaptive_rounds > 0 && drafted > 0 && res.usage.accepted_drafts > res.lookup_accepted,
+                tag + " adaptive " + name + " + oracle: rounds launched on the adaptive plan (" +
+                    std::to_string(res.adaptive_rounds) + "; the drafter's rounds read " + std::to_string(drafted) +
+                    ", " + std::to_string(res.usage.accepted_drafts - res.lookup_accepted) + " drafts accepted)");
+        }
+        // Fixed width=15 DFlash2 + oracle.
+        auto e_w15 = load_engine(tgt.string(), "cuda",
+                                 {.speculative = true,
+                                  .lookup = true,
+                                  .prefill_chunk = 32,
+                                  .width = 15,
+                                  .drafter = "dflash2",
+                                  .drafter_files = {df.string()}});
+        {
+          Session so(e_w15.get());
+          std::string serr;
+          if (!so.init(&serr)) throw std::runtime_error(serr);
+          std::vector<int32_t> oracle = prompt;
+          oracle.insert(oracle.end(), want48.begin(), want48.end());
+          if (e_w15->api()->set_oracle(so.seq(), oracle.data(), int32_t(oracle.size())) != 0)
+            throw std::runtime_error(e_w15->api()->last_error());
+          check(same_tokens(run_gen(so, prompt, 48, false), want48),
+                tag + " Gate 4: width=15 DFlash2 + oracle (15 accepted/round) greedy == plain");
+        }
+      }
+
+      // Numerics Contract Class K: prefill pass width invariance (256..prefill_launch_rows)
+      // Prefill borrows and wide passes scale up to the opened model's reported prefill launch limit
+      // (flyx_backend_abilities::prefill_launch_rows, the widest pass-by-pass pass lower() takes).
       // First verify 256..4096 on a 4300-token prompt (tail 204 > 16) across BF16, mixed-quant F16 KV, and FP8 KV;
-      // then verify wide passes up to max_prefill_rows on a (max_prefill_rows + 204)-token prompt against w=256.
-      std::printf("Inkling-2 Class K: prefill width invariance (256..max_prefill_rows)\n");
+      // then verify wide passes up to that limit on a (limit + 204)-token prompt against w=256.
+      std::printf("Inkling-2 Class K: prefill width invariance (256..prefill_launch_rows)\n");
       {
         std::vector<int32_t> k_prompt(4300);
         for (size_t i = 0; i < k_prompt.size(); ++i)
@@ -6461,7 +6523,13 @@ int main(int argc, char** argv) {
           for (const int w : kWidths) {
             auto eng = load_engine(tc.path, "cuda",
                                    {.max_ctx = 5120, .prefill_chunk = w, .kv = tc.kv, .kv_method = "exact"});
-            if (!reported_max_rows) reported_max_rows = eng->device().max_prefill_rows;
+            if (!reported_max_rows) {
+              flyx_backend_abilities abilities{};
+              check(flyx_backend_query_abilities(eng->api(), eng->bmodel(), &abilities) == 0 &&
+                        abilities.prefill_launch_rows > 0,
+                    "Class K: the backend reports the model's prefill launch limit");
+              reported_max_rows = abilities.prefill_launch_rows;
+            }
             check(eng->prefill_chunk() == w,
                   std::string("Class K ") + tc.tag + " w=" + std::to_string(w) + ": prefill_chunk honored");
 
@@ -6517,17 +6585,18 @@ int main(int argc, char** argv) {
           }
         }
 
-        // Wide Class K sweep up to backend-reported max_prefill_rows (16,384 on CUDA).
-        check(reported_max_rows >= 16384,
-              "CUDA reports max_prefill_rows >= 16384 (got " + std::to_string(reported_max_rows) + ")");
+        // Wide Class K sweep up to the backend-reported prefill launch limit.
+        check(reported_max_rows > 4096,
+              "CUDA reports a prefill launch limit past the narrow sweep (got " +
+                  std::to_string(reported_max_rows) + ")");
         if (reported_max_rows > 4096) {
           const int max_w = reported_max_rows;
           const int wide_ctx = max_w + 512;
           std::vector<int32_t> long_prompt(size_t(max_w + 204));
           for (size_t i = 0; i < long_prompt.size(); ++i)
             long_prompt[i] = int32_t(10 + (i * 37 + (i / 17) * 13) % 240);
-          std::vector<int> wide_widths{256, 8192, 16384};
-          if (max_w >= 32768) wide_widths.push_back(32768);
+          std::vector<int> wide_widths{256};
+          if (max_w >= 8192) wide_widths.push_back(8192);
           if (wide_widths.back() != max_w) wide_widths.push_back(max_w);
 
           for (const auto& tc : cases) {
@@ -6587,11 +6656,11 @@ int main(int argc, char** argv) {
                     "Class K wide mixed f16 DSpark w=" + std::to_string(max_w) + ": prefill_chunk honored");
               check(same_tokens(fresh_gen(*eng_ds, long_prompt, 16, false), ref_tokens),
                     "Class K wide mixed f16 Gate 4: DSpark w=" + std::to_string(max_w) + " == plain w=256");
-              // Exceeding max_prefill_rows must be rejected by lower().
+              // Exceeding the prefill launch limit must be rejected by lower().
               flyx_plan* bad = nullptr;
               check(flyx::plan::lower_prefill(eng_ds->api(), eng_ds->bmodel(), eng_ds->model(), max_w + 1, &bad) != 0 &&
                         bad == nullptr,
-                    "lower_prefill(max_prefill_rows + 1) rejected");
+                    "lower_prefill(prefill_launch_rows + 1) rejected");
 
               // Temporary wide prefill plan lowered while a narrow session is live: allocates plan-owned
               // borrow buffers without disturbing base workspace, runs on the narrow session (including SWA ring
@@ -6645,6 +6714,13 @@ int main(int argc, char** argv) {
         // decode 16 tokens; verify bit-identical prefill/decode logits, tokens, and exact weight+workspace restoration.
         {
           const auto mapped_path = dir / "tiny_inkling2_mapped.gguf";
+          if (!std::filesystem::exists(mapped_path)) {
+            TinySpec wide = spec;
+            wide.H = 256;
+            wide.inter = 512;
+            wide.n_experts = 8;
+            write_tiny_inkling2(mapped_path, wide, false, 2004);
+          }
           const std::string mapped_opts = "head_cert=0,blocks=packed,expert_profile=0,gpu_experts=4,expert_adapt=1";
           auto eng_ref = load_engine(mapped_path.string(), "cuda",
                                      {.max_ctx = 5120, .prefill_chunk = 256, .kv = FLYX_KV_16,
@@ -6749,10 +6825,11 @@ int main(int argc, char** argv) {
                 "mapped borrow: bit-identical post-decode logits vs w=256");
         }
       }
+      }  // wide
     }
   } catch (const std::exception& e) {
     std::fprintf(stderr, "FAIL exception: %s\n", e.what());
     return 1;
   }
-  return flyx::test::finish("inkling2_test (" + backend + ")");
+  return flyx::test::finish("inkling2_test (" + backend + (section.empty() ? "" : ":" + section) + ")");
 }

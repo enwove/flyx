@@ -140,6 +140,20 @@ void the_controller_follows() {
   check(fixed.preview(35000) == 1, "without a cost model: the load's costs throughout, the drafter's rounds");
 }
 
+void heat_convergence_tracks_faster_wider_round() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, -1, 1};
+  c.reset({13.6, 19.6, 41.7}, nullptr, 64, &narrower);
+  for (int k = 0; k < 120; ++k) {
+    c.observe(0, 64, 9.0);
+    c.observe(1, 64, 13.0);
+    c.observe(2, 64, 18.0);
+  }
+  check(c.cost(2, 64) >= c.cost(1, 64) && c.cost(2, 64) < 22.0,
+        "wider round tracks live heat-converged speedup instead of locking at startup delta (" +
+            ms(c.cost(2, 64)) + " vs narrower " + ms(c.cost(1, 64)) + ")");
+}
+
 }  // namespace
 
 int main() {
@@ -152,5 +166,6 @@ int main() {
   a_wider_chain_no_cheaper();
   untimed_rounds();
   the_controller_leaves_a_stopping_drafter();
+  heat_convergence_tracks_faster_wider_round();
   return flyx::test::finish("round_costs_test");
 }

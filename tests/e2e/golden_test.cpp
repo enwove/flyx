@@ -64,6 +64,44 @@ bool init_checked(Session& s, std::source_location at = std::source_location::cu
   return false;
 }
 
+// Rounds launched here through the backend ABI, past generate() and the Scheduler: each under the decode home its
+// session's own requests run under (publish_session_decode_home), or a batch's under the one the Scheduler publishes
+// for it (publish_batch_decode_home: the paged K/V owner's where the batch carries it), published and launched under
+// one hold of the engine's resource plan lock.  The plan the backend holds is otherwise whichever session published
+// last: another session's of another K/V geometry (an OFF session's states none of the owner's slot caches).  A
+// refused publish launches nothing: false, with why it was refused in *why where asked.
+bool launch_on(Engine* e, flyx_plan* p, Session& s, const flyx_gen_params* g, std::string* why = nullptr) {
+  std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+  std::string err;
+  if (!publish_session_decode_home(s, &err)) {
+    if (why) *why = err;
+    return false;
+  }
+  if (e->api()->launch(p, s.seq(), g) == 0) return true;
+  if (why) *why = e->api()->last_error();
+  return false;
+}
+
+bool launch_together(Engine* e, const std::vector<flyx_plan*>& plans, const std::vector<Session*>& sessions,
+                     const std::vector<const flyx_gen_params*>& gens, std::string* why = nullptr) {
+  std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
+  std::string err;
+  if (!publish_batch_decode_home(sessions.data(), sessions.size(), &err)) {
+    if (why) *why = err;
+    return false;
+  }
+  std::vector<flyx_seq*> seqs;
+  for (Session* s : sessions) seqs.push_back(s->seq());
+  if (plans.size() != seqs.size() || gens.size() != seqs.size()) {
+    if (why) *why = "launch_together: a plan and parameters per session";
+    return false;
+  }
+  if (e->api()->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(seqs.size())) == 0)
+    return true;
+  if (why) *why = e->api()->last_error();
+  return false;
+}
+
 std::string str(const std::vector<int32_t>& v, size_t n = 12) {
   std::string s;
   for (size_t i = 0; i < v.size() && i < n; ++i) s += (i ? " " : "") + std::to_string(v[i]);
@@ -294,37 +332,88 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
 // (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
-// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.  owner_not_first (off by
+// default, the allocation order in the else branch): the mixed-owner batch, where the batch's paged K/V owner is
+// together[1], not a member at all in the default order (alone[0] takes the slots there, so every together
+// session is OFF).
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
-                  const std::string& what, int expected_drafts = -1) {
+                  const std::string& what, int expected_drafts = -1, bool owner_not_first = false) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   std::string err;
   std::vector<std::unique_ptr<Session>> alone, together;
   std::vector<flyx_plan*> plans;
   std::vector<flyx_seq*> seqs;
-  for (size_t i = 0; i < n; ++i) {
-    alone.push_back(std::make_unique<Session>(e));
-    together.push_back(std::make_unique<Session>(e));
-    if (!init_checked(*alone.back()) || !init_checked(*together.back())) return;
-    gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
-    gen(*together.back(), prompts[i], 1);
-    plans.push_back(e->round_plan(plan_of[i]));
-    seqs.push_back(together.back()->seq());
+  std::vector<Session*> members;
+  if (owner_not_first) {
+    // together[1] made first, before any other session on this engine: it alone takes the paged K/V slots, every
+    // other together session and every private alone reference is built OFF.  The caller establishes the unified
+    // load and no counted owner on entry; the owner flags, geometries and batch order are asserted here, never
+    // assumed.  Prompts are prepared with together[0] (OFF) last, so the rounds start from an OFF session's
+    // decode home: launch_together (publish_batch_decode_home) must switch to together[1]'s home for the batch.
+    if (n < 2 || e->paged_owners() != 0) {
+      check(false, what + ": mixed-owner batch needs a non-first owner and no counted owner on entry");
+      return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      alone.push_back(std::make_unique<Session>(e));
+      together.push_back(std::make_unique<Session>(e));
+    }
+    if (!init_checked(*together[1])) return;
+    for (size_t i = 0; i < n; ++i)
+      if (i != 1 && !init_checked(*together[i])) return;
+    for (size_t i = 0; i < n; ++i)
+      if (!init_checked(*alone[i])) return;
+    for (size_t i = 0; i < n; ++i) {
+      plans.push_back(e->round_plan(plan_of[i]));
+      seqs.push_back(together[i]->seq());
+      members.push_back(together[i].get());
+    }
+    bool mixed = together[1]->paged_owner() && together[1]->paged_kv() == FLYX_PAGED_KV_OWNER &&
+                 together[1]->kv_geometry() && !together[1]->kv_geometry()->paged_kv_off() &&
+                 e->paged_owners() == 1;
+    for (size_t i = 0; i < n; ++i) {
+      mixed = mixed && members[i] == together[i].get() && seqs[i] == together[i]->seq() &&
+              !alone[i]->paged_owner() && alone[i]->paged_kv() == FLYX_PAGED_KV_OFF && alone[i]->kv_geometry() &&
+              alone[i]->kv_geometry()->paged_kv_off();
+      if (i != 1)
+        mixed = mixed && !together[i]->paged_owner() && together[i]->paged_kv() == FLYX_PAGED_KV_OFF &&
+                together[i]->kv_geometry() && together[i]->kv_geometry()->paged_kv_off();
+    }
+    check(mixed, what + ": mixed-owner batch [OFF, OWNER, OFF]: paged_owner(), off geometries and batch order");
+    if (!mixed) return;
+    for (size_t i = 0; i < n; ++i) gen(*alone[i], prompts[i], 1);  // at the end of its prompt, its first token next
+    gen(*together[1], prompts[1], 1);
+    for (size_t i = 2; i < n; ++i) gen(*together[i], prompts[i], 1);
+    gen(*together[0], prompts[0], 1);  // OFF prepared last: the start is not the owner's decode home
+  } else {
+    for (size_t i = 0; i < n; ++i) {
+      alone.push_back(std::make_unique<Session>(e));
+      together.push_back(std::make_unique<Session>(e));
+      if (!init_checked(*alone.back()) || !init_checked(*together.back())) return;
+      gen(*alone.back(), prompts[i], 1);  // at the end of its prompt, its first token the next input
+      gen(*together.back(), prompts[i], 1);
+      plans.push_back(e->round_plan(plan_of[i]));
+      seqs.push_back(together.back()->seq());
+      members.push_back(together.back().get());
+    }
   }
   flyx_gen_params g{};
   g.top_p = 1.f;
   const std::vector<const flyx_gen_params*> gens(n, &g);
   int same = 0, total = 0;
   bool ok = true;
+  std::string why;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
+    // Each round alone under its own session's decode home (the paged K/V owner's under its own), the batch under the
+    // one the Scheduler publishes for it: the plan the last generate published is another session's.
     for (size_t i = 0; i < n; ++i)
-      ok = ok && api->launch(plans[i], alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0;
-    ok = ok && api->launch_batch(plans.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
+      ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0;
+    ok = ok && launch_together(e, plans, members, gens, &why);
     for (size_t i = 0; i < n; ++i) ok = ok && api->read(seqs[i], &b[i]) == 0;
     if (!ok) {
-      std::printf("  %s: %s\n", what.c_str(), api->last_error());
+      std::printf("  %s: %s\n", what.c_str(), why.empty() ? api->last_error() : why.c_str());
       break;
     }
     for (size_t i = 0; i < n; ++i, ++total) {
@@ -1138,8 +1227,10 @@ void rewind_prefill_rewind(const std::string& model, const std::string& backend,
   oracle.insert(oracle.end(), truth.begin(), truth.end());
   bool ok = api->prefill(e->prefill_plan(), s.seq(), base.data(), l0, &g) == 0 && api->read(s.seq(), &r) == 0;
   // Force all 4 drafts to match the model's greedy continuation so meta[0] records start=l0, rows=5.
+  // The round under s's own decode home (launch_on): ref, of another K/V geometry where s holds the paged K/V slots,
+  // published the last one.
   ok = ok && api->set_oracle(s.seq(), oracle.data(), int32_t(oracle.size())) == 0 &&
-       api->launch(e->round_plan(plan_idx), s.seq(), &g) == 0 && api->read(s.seq(), &r) == 0 && r.n_tokens == 5;
+       launch_on(e.get(), e->round_plan(plan_idx), s, &g) && api->read(s.seq(), &r) == 0 && r.n_tokens == 5;
   // Rewind to l0 + 1 (clamping meta[0].rows from 5 to 1), then prefill 4 different tokens to l0 + 5.
   std::vector<int32_t> alt(4);
   for (int i = 0; i < 4; ++i) alt[size_t(i)] = truth[size_t(i + 1)] == 1 ? 2 : 1;
@@ -1840,10 +1931,26 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
       if (t > 0 && size_t(t) <= moves.size()) {
         const plan::SessionPlan& to = moves[size_t(t) - 1];
         Session::Relayout r;
+        const flyx_seq_layout before = s.plan().layout;
         const bool ok = s.relayout(to, p, &r, &err);
-        if (refused) *refused = !ok && !r.moved && s.seq() && r.at == r.from && r.at > 0;
+        // A refused target, not a failed detach or a snapshot the target takes no part of (both leave moved
+        // false, at == from and the old sequence in place): the refusal names the target and says the old
+        // layout was kept, and the kept layout is the one the session left on.
+        const bool refused_target =
+            err.rfind("relayout: ", 0) == 0 && err.find("(kept the old layout)") != std::string::npos &&
+            err.find("snapshot_load") == std::string::npos &&
+            (err.find("no such FLYX_KV_AUTO switch") != std::string::npos ||
+             err.find("a K/V layout this backend does not read") != std::string::npos ||
+             err.find("another K/V method, copy or AUTO switch than the loaded sessions'") != std::string::npos ||
+             err.find("--kv-ram") != std::string::npos);
+        if (refused)
+          *refused = !ok && refused_target && !r.moved && s.seq() && r.at == r.from && r.at > 0 &&
+                     s.plan().layout.device_positions == before.device_positions &&
+                     s.plan().layout.copy_host == before.copy_host &&
+                     s.plan().layout.strata_from == before.strata_from && s.plan().layout.method == before.method;
         if (!ok && !(refused && *refused))
           return *what = "turn " + std::to_string(t) + ": " + err, std::vector<int32_t>{-1};
+        if (!ok) *what = err;  // the tolerated refusal, said in the caller's check
         if (ok && (!r.moved || r.at != r.from || r.at <= 0 || r.bytes == 0 ||
                    s.plan().layout.device_positions != to.layout.device_positions ||
                    s.plan().layout.copy_host != to.layout.copy_host))
@@ -1909,16 +2016,19 @@ void relayout_turns(const std::string& model, const std::string& backend, const 
     there_and_back(plain.get(), "relayout, K/V in host memory");
     auto spec = make(model, backend, true, g_block, false, logits, false, 512, kReferenceWidth, false, 0);
     there_and_back(spec.get(), "relayout, K/V in host memory, " + block_label());
-    // a plan the engine refuses (more host memory than it has): the session goes on where it was
-    plan::SessionPlan greedy = plain->full_session();
-    greedy.size.host = uint64_t(1) << 62;
+    // A plan no backend reads (strata_from below FLYX_STRATA_ADVISE is refused by both backends' seq_size, and a
+    // stale sizing epoch makes the static route reprice it through session_plan instead of trusting the saved
+    // bill): the session goes on where it was.
+    plan::SessionPlan refused_plan = plain->full_session();
+    refused_plan.layout.strata_from = FLYX_STRATA_ADVISE - 1;
+    refused_plan.sizing_epoch += 1;
     std::vector<float> still, kept;
     std::string what;
     bool refused = false;
     const auto want_tokens = run(plain.get(), nullptr, {}, &still, &what);
-    const auto got = run(plain.get(), nullptr, {greedy}, &kept, &what, &refused);
+    const auto got = run(plain.get(), nullptr, {refused_plan}, &kept, &what, &refused);
     const auto [ok, note] = same(got, want_tokens, kept, still, what);
-    check(refused && ok, "relayout refused (more host memory than the engine has): the session stays, the same "
+    check(refused && ok, "relayout refused (a layout no backend reads): the session stays, the same "
                          "tokens and logits" + note);
   }
   if (backend != "cuda") return;
@@ -2917,6 +3027,7 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
     const size_t n = prompts.size();
     std::vector<std::unique_ptr<Session>> alone, together;
     std::vector<flyx_seq*> seqs;
+    std::vector<Session*> members;
     bool made = true;  // six sessions: an engine with room for fewer refuses one
     for (const auto& p : prompts) {
       for (auto* v : {&alone, &together}) {
@@ -2925,6 +3036,7 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
         if (made) gen(*v->back(), p, 1);  // at the end of its prompt, its first token the next input
       }
       seqs.push_back(together.back()->seq());
+      members.push_back(together.back().get());
     }
     if (!made) std::printf("  %swarm-ups in rounds of several sequences: a session: %s\n", at.c_str(), err.c_str());
     flyx_plan* const warm_plan = e->round_plan(warm);
@@ -2942,16 +3054,20 @@ void dv_mixed(const std::string& model, const std::string& backend, const std::v
     };
     bool ok = made;
     int trees = 0, same = 0, grown = 0;
+    std::string why;
     for (int r = 0; r < 12 && ok; ++r) {
       std::vector<flyx_round_result> a(n), b(n), ta(n), tb(n);
+      // Every round under its session's own decode home, the batch under the Scheduler's (launch_on, launch_together).
       for (size_t i = 0; i < n && ok; ++i)
-        ok = api->launch(warm_plan, alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &a[i]) == 0 &&
-             api->launch(tree_plan, alone[i]->seq(), &g) == 0 && api->read(alone[i]->seq(), &ta[i]) == 0;
-      ok = ok && api->launch_batch(warms.data(), seqs.data(), gens.data(), static_cast<int32_t>(n)) == 0;
+        ok = launch_on(e.get(), warm_plan, *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0 &&
+             launch_on(e.get(), tree_plan, *alone[i], &g, &why) && api->read(alone[i]->seq(), &ta[i]) == 0;
+      ok = ok && launch_together(e.get(), warms, members, gens, &why);
       for (size_t i = 0; i < n && ok; ++i) ok = api->read(seqs[i], &b[i]) == 0;
       for (size_t i = 0; i < n && ok; ++i)
-        ok = api->launch(tree_plan, seqs[i], &g) == 0 && api->read(seqs[i], &tb[i]) == 0;
-      if (!ok) std::printf("  %swarm-ups in rounds of several sequences: %s\n", at.c_str(), api->last_error());
+        ok = launch_on(e.get(), tree_plan, *members[i], &g, &why) && api->read(seqs[i], &tb[i]) == 0;
+      if (!ok)
+        std::printf("  %swarm-ups in rounds of several sequences: %s\n", at.c_str(),
+                    why.empty() ? api->last_error() : why.c_str());
       for (size_t i = 0; ok && i < n; ++i, ++trees) {
         same += same_entry(a[i], b[i]) && same_entry(ta[i], tb[i]);
         grown += !star(ta[i]) && !star(tb[i]);
@@ -4271,14 +4387,13 @@ bool batched(Engine* e, flyx_plan* p, const std::vector<Session*>& sessions, int
   flyx_gen_params g{};
   g.top_p = 1.f;
   std::vector<flyx_plan*> plans(sessions.size(), p);
-  std::vector<flyx_seq*> seqs;
-  for (Session* s : sessions) seqs.push_back(s->seq());
   const std::vector<const flyx_gen_params*> gens(sessions.size(), &g);
   flyx_round_result r{};
   for (int i = 0; i < rounds; ++i) {
-    if (api->launch_batch(plans.data(), seqs.data(), gens.data(), int32_t(seqs.size())) != 0) return false;
-    for (flyx_seq* q : seqs)
-      if (api->read(q, &r) != 0) return false;
+    // under the decode home the Scheduler publishes for the batch (launch_together)
+    if (!launch_together(e, plans, sessions, gens)) return false;
+    for (Session* s : sessions)
+      if (api->read(s->seq(), &r) != 0) return false;
   }
   return true;
 }
@@ -4462,8 +4577,8 @@ bool alone(Engine* e, flyx_plan* p, Session& s, int rounds) {
   flyx_gen_params g{};
   g.top_p = 1.f;
   flyx_round_result r{};
-  for (int i = 0; i < rounds; ++i)
-    if (e->api()->launch(p, s.seq(), &g) != 0 || e->api()->read(s.seq(), &r) != 0) return false;
+  for (int i = 0; i < rounds; ++i)  // under its own decode home (launch_on), not the last batch's
+    if (!launch_on(e, p, s, &g) || e->api()->read(s.seq(), &r) != 0) return false;
   return true;
 }
 
@@ -4730,11 +4845,17 @@ int device_memory(const std::string& model, const std::string& backend, const st
                           api->estimate_load(&spec->model().desc(), &opts, di.mem_free, di.mem_total, &estimate) == 0 &&
                           api->estimate_load(&plain->model().desc(), &opts, di.mem_free, di.mem_total, &plain_est) == 0 &&
                           api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
-    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes &&
-              without.weights == plain_est.weights_bytes && with.weights >= without.weights,
-          "DSpine weights: " + std::to_string(with.weights) + " bytes resident (estimated " +
-              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(without.weights) + ", draft " +
-              std::to_string(estimate.draft_weights_bytes) + ")");
+    const uint64_t with_resident = with.weights + with.paged_device;
+    const uint64_t plain_resident = without.weights + without.paged_device;
+    const bool plain_ok = without.paged_device > 0
+                              ? (without.weights == 0 && plain_resident > 0 && plain_resident <= plain_est.weights_bytes)
+                              : (without.weights == plain_est.weights_bytes);
+    check(measured && estimate.draft_weights_bytes > 0 && with.weights == estimate.weights_bytes && plain_ok &&
+              with_resident >= plain_resident,
+          "DSpine weights: " + std::to_string(with_resident) + " bytes resident (estimated " +
+              std::to_string(estimate.weights_bytes) + ", plain " + std::to_string(plain_resident) +
+              " [legacy " + std::to_string(without.weights) + ", paged " + std::to_string(without.paged_device) +
+              "], draft " + std::to_string(estimate.draft_weights_bytes) + ")");
   }
   return flyx::test::finish("golden_test");
 }
@@ -4984,6 +5105,14 @@ int main(int argc, char** argv) {
                    pick, "rounds of several sequences, plain and each drafter");
       batch_rounds(E, {prompt, other, twice}, {pick.back(), pick.back(), pick.back()},
                    "rounds of three sequences, one plan");
+      // The same three prompts under one plain plan, the batch holding its paged owner second ([OFF, OWNER, OFF]):
+      // only on a unified CUDA load (where sessions are built OWNER/OFF at all) with the slots free again, the two
+      // batch_rounds above having returned theirs.  pick[0] is the plain (width 0) round.  Legacy and cpu_ref
+      // loads are not asked for an owner they never build.
+      if (backend == "cuda" && E->unified_manifest_load() && E->unified_loop_available() &&
+          seq_kv_geometry_available(E->api()) && E->paged_owners() == 0 && !pick.empty() && E->widths()[pick[0]] == 0)
+        batch_rounds(E, {prompt, other, twice}, {pick[0], pick[0], pick[0]},
+                     "rounds of three sequences, plain, non-first paged owner ([OFF, OWNER, OFF])", -1, true);
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;

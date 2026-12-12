@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/backend.h"
 
+#include <algorithm>
+
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -210,7 +212,8 @@ std::vector<BusBill::Visit> BusBill::visits(const Pass& ps, size_t begin, size_t
     const auto* block = ps.p->block[i];
     if (node.kind != FLYX_NODE_RUN || !block) return FLYX_BUS_OTHER;
     if (ps.s->m->offload && ps.s->m->offload->wraps_node(size_t(node.block))) return FLYX_BUS_STAGING;
-    if (const auto* m = std::get_if<MoeBlock>(block); m && (m->mapped || m->cold_gu)) return FLYX_BUS_COLD_EXPERTS;
+    if (const auto* m = std::get_if<MoeBlock>(block); m && (m->mapped || m->cold_gu || !m->paged_groups.empty()))
+      return FLYX_BUS_COLD_EXPERTS;
     const auto* a = std::get_if<AttnBlock>(block);
     const auto* r = std::get_if<RelAttnBlock>(block);
     if (a || r) {

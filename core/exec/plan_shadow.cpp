@@ -14,10 +14,10 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/memory_table.h"
-#include "core/plan/candidate_source.h"
 #include "core/plan/choose.h"
 #include "core/plan/layer_inputs.h"
-#include "core/plan/plan_table.h"
+#include "core/plan/layout_generator.h"
+#include "core/plan/plan_prices.h"
 #include "core/plan/residency_fitter.h"
 #include "flyx/kv_storage.h"
 #include "nlohmann/json.hpp"
@@ -1239,12 +1239,13 @@ plan::BakedState shadow_baked_state(const ShadowSnapshot& snap, const std::vecto
 // naming the missing scopes.
 PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTable& table, int prompt_rows,
                                int prompt_start, int new_tokens, const plan::Observed& o) {
+  (void)table;
   PickedPlanLog log;
   log.attempted = true;
   auto seam_names = [] {
     plan::PlanSeamNames s;
     s.work_key = plan::work_key_implementation_name();
-    s.candidate_source = plan::CandidateSource::implementation_name();
+    s.layout_generator = plan::LayoutGenerator::implementation_name();
     s.layer_inputs = plan::layer_inputs_implementation_name();
     s.split_passes = plan::split_passes_implementation_name();
     s.pricer = plan::PassPricer::implementation_name();
@@ -1252,16 +1253,30 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
     s.expert_touch = plan::ExpertTouchSource::implementation_name();
     s.move_cost = plan::MoveCost::implementation_name();
     s.choose = plan::choose_implementation_name();
-    s.table = plan::PlanTable::implementation_name();
+    s.prices = plan::PlanPrices::implementation_name();
     return s;
   };
   log.seams = seam_names();
   const plan::MemorySizeCalculator shape = shadow_memory_size_calculator(snap);
   const plan::BakedState baked = shadow_baked_state(snap, shadow_memory_entries(snap), std::max(0, shape.topk));
-  std::string enum_reason;
-  const std::vector<plan::QuotedCandidate> quoted = plan::CandidateSource::enumerate(baked, table, &enum_reason);
-  if (quoted.empty()) {
-    log.refusal = enum_reason.empty() ? "no unit candidates enumerated" : enum_reason;
+  std::vector<plan::OffloadPlan> candidate_plans;
+  {
+    const int r0_exp =
+        baked.residency.empty() ? 0 : baked.residency.front().resident_experts;
+    const bool dense_ok =
+        baked.residency.empty() ? (snap.gpu_layers > 0) : baked.residency.front().dense_on_device;
+    std::vector<int> widths;
+    if (snap.rows_per_pass > 0) widths.push_back(snap.rows_per_pass);
+    if (baked.shared_row_buffers > 0) widths.push_back(baked.shared_row_buffers);
+    if (widths.empty()) widths.push_back(1);
+    std::sort(widths.begin(), widths.end());
+    widths.erase(std::unique(widths.begin(), widths.end()), widths.end());
+    for (int w : widths) {
+      candidate_plans.push_back(plan::make_uniform_plan(baked.layer_count(), dense_ok, r0_exp, w));
+    }
+  }
+  if (candidate_plans.empty()) {
+    log.refusal = "no unit candidates generated";
     return log;
   }
   plan::SpeedTable speed;  // the shadow holds no measured series yet (Step 4 measures)
@@ -1293,16 +1308,17 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
   domain.ctx_max = std::max({1, domain.rows_max, prompt_start + prompt_rows + new_tokens, o.length});
   domain.collect_trace = false;
   std::string build_missing;
-  auto built = plan::PlanTable::build(domain, quoted, pricer, moves, plan::choose, &build_missing, "shadow");
+  auto built = plan::PlanPrices::build(domain, candidate_plans, pricer, moves, plan::choose, &build_missing, "shadow");
   if (!built || !built->valid) {
-    log.refusal = build_missing.empty() ? "table build failed" : build_missing;
+    log.refusal = build_missing.empty() ? "prices build failed" : build_missing;
     return log;
   }
-  const plan::WorkKey key = prompt_rows > 0 ? plan::make_single_key(prompt_rows, prompt_start)
-                                           : plan::make_single_key(std::max(1, o.rows),
-                                                                   std::max(0, o.length - std::max(1, o.rows)));
+  const int rows = prompt_rows > 0 ? prompt_rows : std::max(1, o.rows);
+  const plan::WorkKey key = plan::make_single_key(rows);
+  const plan::SessionKv kv[] = {{key.session, prompt_rows > 0 ? prompt_start : std::max(0, o.length - rows)}};
   plan::PickScratch scratch;
-  const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch);
+  built->init_scratch(scratch);
+  const plan::PickedPlan picked = plan::pick_offload_plan(*built, key, scratch, {kv});
   if (!picked.plan) {
     log.refusal = std::string("lookup refused: ") + plan::no_plan_reason_name(picked.no_plan);
     return log;
@@ -1313,10 +1329,15 @@ PickedPlanLog shadow_pick_plan(const ShadowSnapshot& snap, const plan::MemoryTab
   log.move_out_ms = scratch.picked_move_out_ms;
   log.pass_ms = scratch.picked_pass_ms;
   log.move_back_ms = scratch.picked_move_back_ms;
-  if (scratch.cell) {
-    log.runner_up_hi = scratch.cell->runner_up_hi;
-    log.runner_up_lo = scratch.cell->runner_up_lo;
+  double best_other = -1.0;
+  for (size_t i = 0; i < scratch.evaluated.size(); ++i) {
+    if (int(i) == scratch.picked_merged_index || !scratch.evaluated[i].ok) continue;
+    if (best_other < 0.0 || scratch.evaluated[i].total_ms < best_other) {
+      best_other = scratch.evaluated[i].total_ms;
+    }
   }
+  log.runner_up_hi = best_other;
+  log.runner_up_lo = best_other;
   log.seams = built->seams;
   return log;
 }
@@ -1693,9 +1714,10 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
     nlohmann::ordered_json picked;
     picked["picked"] = r.picked_plan.picked;
     if (r.picked_plan.picked) {
-      picked["plan"] = {{"experts_per_layer", r.picked_plan.plan.experts_per_layer},
+      picked["plan"] = {{"dense_layers", plan::plan_dense_layer_count(r.picked_plan.plan)},
+                        {"min_resident_experts", plan::plan_min_resident_experts(r.picked_plan.plan)},
                         {"rows_per_pass", r.picked_plan.plan.rows_per_pass},
-                        {"cold_path", int(r.picked_plan.plan.cold_path)},
+                        {"cold_path", int(plan::plan_cold_path(r.picked_plan.plan))},
                         {"order", int(r.picked_plan.plan.order)},
                         {"own_row_buffers", r.picked_plan.plan.own_row_buffers},
                         {"id", plan::make_placement_id(r.picked_plan.plan)}};
@@ -1713,7 +1735,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
       return s ? nlohmann::ordered_json(std::string(s)) : nlohmann::ordered_json(nullptr);
     };
     picked["seams"] = {{"work_key", name_or_null(sn.work_key)},
-                       {"candidate_source", name_or_null(sn.candidate_source)},
+                       {"layout_generator", name_or_null(sn.layout_generator)},
                        {"layer_inputs", name_or_null(sn.layer_inputs)},
                        {"split_passes", name_or_null(sn.split_passes)},
                        {"pricer", name_or_null(sn.pricer)},
@@ -1721,7 +1743,7 @@ std::string plan_record_json(const PlanRecord& r, bool compact) {
                        {"expert_touch", name_or_null(sn.expert_touch)},
                        {"move_cost", name_or_null(sn.move_cost)},
                        {"choose", name_or_null(sn.choose)},
-                       {"table", name_or_null(sn.table)}};
+                       {"prices", name_or_null(sn.prices)}};
     j["picked_plan"] = picked;
   }
   if (!r.measured_time_diff.empty()) {

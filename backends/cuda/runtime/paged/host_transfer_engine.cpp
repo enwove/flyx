@@ -1,0 +1,547 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/paged/host_transfer_engine.h"
+
+#include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/vmm.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define FLYX_HAS_X86_SFENCE 1
+#else
+#define FLYX_HAS_X86_SFENCE 0
+#endif
+
+namespace flyx::cuda::paged {
+
+HostTransferEngine::HostTransferEngine(BytesCallback on_pinned_bytes, bool use_write_combined)
+    : on_pinned_bytes_(std::move(on_pinned_bytes)), use_write_combined_(use_write_combined) {
+  const unsigned hw = std::thread::hardware_concurrency();
+  n_workers_ = std::clamp<size_t>(hw / 4u, size_t(2), size_t(4));
+}
+
+HostTransferEngine::~HostTransferEngine() {
+  stop_workers();
+  release_wb_bounce();
+  release_pass_stage_ring();
+  release_transient_bounces();
+  release_wc_ring();
+}
+
+void HostTransferEngine::wc_store_fence() noexcept {
+#if FLYX_HAS_X86_SFENCE
+  _mm_sfence();
+#else
+  std::atomic_thread_fence(std::memory_order_release);
+#endif
+}
+
+void HostTransferEngine::account_pinned(int64_t delta) noexcept {
+  if (delta == 0) return;
+  if (delta > 0) {
+    accounted_pinned_bytes_ += size_t(delta);
+  } else {
+    const size_t sub = size_t(-delta);
+    accounted_pinned_bytes_ = accounted_pinned_bytes_ >= sub ? (accounted_pinned_bytes_ - sub) : 0;
+  }
+  if (on_pinned_bytes_) {
+    try {
+      on_pinned_bytes_(delta);
+    } catch (...) {
+    }
+  }
+}
+
+void HostTransferEngine::run_stripe_copy(uint8_t* dst, const uint8_t* src, size_t bytes, size_t stripe,
+                                         size_t n_stripes, bool dst_write_combined) noexcept {
+  if (bytes == 0 || !dst || !src) return;
+  const size_t n = std::max<size_t>(1, n_stripes);
+  constexpr size_t kAlign = 4096;
+  const size_t raw_chunk = (bytes + n - 1) / n;
+  const size_t chunk = ((raw_chunk + kAlign - 1) / kAlign) * kAlign;
+  const size_t lo = std::min(stripe * chunk, bytes);
+  const size_t hi = (stripe + 1 == n) ? bytes : std::min(lo + chunk, bytes);
+  if (hi > lo) {
+    std::memcpy(dst + lo, src + lo, hi - lo);
+    if (dst_write_combined) wc_store_fence();
+  }
+}
+
+void HostTransferEngine::set_async_concurrency_limit(size_t limit) noexcept {
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    async_concurrency_limit_ = limit;
+  }
+  pool_cv_.notify_all();
+}
+
+size_t HostTransferEngine::async_concurrency_limit() const noexcept { return async_concurrency_limit_; }
+
+void HostTransferEngine::worker_loop() {
+  for (;;) {
+    WorkItem item;
+    bool counted_async = false;
+    {
+      std::unique_lock<std::mutex> lock(pool_mu_);
+      pool_cv_.wait(lock, [this] {
+        if (pool_stop_) return true;
+        if (work_queue_.empty()) return false;
+        if (work_queue_.front().sync_task != nullptr) return true;
+        const size_t lim = async_concurrency_limit_ > 0 ? async_concurrency_limit_ : n_workers_;
+        return async_active_workers_ < lim;
+      });
+      if (work_queue_.empty()) return;
+      item = std::move(work_queue_.front());
+      work_queue_.pop();
+      if (item.async_task) {
+        ++async_active_workers_;
+        counted_async = true;
+      }
+    }
+    if (item.async_task) {
+      const auto& task = item.async_task;
+      if (task->bytes > 0) {
+        const auto t_now = std::chrono::steady_clock::now();
+        const int64_t start_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(t_now - task->time_origin).count();
+        int64_t expected = 0;
+        task->first_start_ns.compare_exchange_strong(expected, start_ns, std::memory_order_relaxed);
+        run_stripe_copy(task->dst, task->src, task->bytes, item.stripe, task->n_stripes,
+                        task->dst_write_combined && use_write_combined_);
+        if (task->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          const auto t1 = std::chrono::steady_clock::now();
+          const int64_t end_ns =
+              std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - task->time_origin).count();
+          const int64_t t0_ns = task->first_start_ns.load(std::memory_order_relaxed);
+          const uint64_t dur_ns = end_ns > t0_ns ? uint64_t(end_ns - t0_ns) : 0;
+          if (task->on_complete) task->on_complete(t0_ns, end_ns, dur_ns);
+        }
+      } else {
+        if (task->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          if (task->on_complete) task->on_complete(0, 0, 0);
+        }
+      }
+    } else if (item.sync_task) {
+      SyncCopyState* st = item.sync_task;
+      if (st->spans) {
+        for (;;) {
+          const size_t idx = st->next_span.fetch_add(1, std::memory_order_relaxed);
+          if (idx >= st->span_count) break;
+          const CopySpan& sp = st->spans[idx];
+          if (sp.bytes > 0 && sp.dst && sp.src) std::memcpy(sp.dst, sp.src, sp.bytes);
+        }
+      } else {
+        run_stripe_copy(st->dst, st->src, st->bytes, item.stripe, st->n_stripes,
+                        st->dst_write_combined && use_write_combined_);
+      }
+      {
+        std::lock_guard<std::mutex> lk(st->mu);
+        if (st->remaining > 0 && --st->remaining == 0) st->done_cv.notify_one();
+      }
+    }
+    if (counted_async) {
+      {
+        std::lock_guard<std::mutex> lock(pool_mu_);
+        if (async_active_workers_ > 0) --async_active_workers_;
+      }
+      pool_cv_.notify_one();
+    }
+  }
+}
+
+void HostTransferEngine::ensure_workers() {
+  std::lock_guard<std::mutex> lock(pool_mu_);
+  if (pool_running_) return;
+  pool_stop_ = false;
+  workers_.clear();
+  workers_.reserve(n_workers_);
+  for (size_t i = 0; i < n_workers_; ++i) {
+    workers_.emplace_back([this] { worker_loop(); });
+  }
+  pool_running_ = true;
+}
+
+void HostTransferEngine::stop_workers() noexcept {
+  std::vector<std::thread> to_join;
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    if (!pool_running_) return;
+    pool_stop_ = true;
+    to_join.swap(workers_);
+    pool_running_ = false;
+  }
+  pool_cv_.notify_all();
+  for (auto& t : to_join) {
+    if (t.joinable()) t.join();
+  }
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    pool_stop_ = false;
+  }
+}
+
+void HostTransferEngine::submit_async_copy(std::shared_ptr<AsyncCopyTask> task) {
+  if (!task) return;
+  ensure_workers();
+  const size_t stripes = std::max<size_t>(1, task->n_stripes);
+  task->n_stripes = stripes;
+  task->remaining.store(stripes, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    for (size_t si = 0; si < stripes; ++si) {
+      work_queue_.push(WorkItem{task, nullptr, si});
+    }
+  }
+  if (stripes > 1) pool_cv_.notify_all();
+  else pool_cv_.notify_one();
+}
+
+void HostTransferEngine::parallel_memcpy(uint8_t* dst, const uint8_t* src, size_t bytes, bool dst_write_combined,
+                                         size_t max_stripes) {
+  if (bytes == 0) return;
+  if (!dst || !src) throw std::invalid_argument("HostTransferEngine::parallel_memcpy: null pointer");
+  const size_t cap_stripes = max_stripes > 0 ? std::min(n_workers_, max_stripes) : n_workers_;
+  if (bytes < kParallelThreshold || cap_stripes <= 1) {
+    std::memcpy(dst, src, bytes);
+    if (dst_write_combined && use_write_combined_) wc_store_fence();
+    return;
+  }
+  ensure_workers();
+  SyncCopyState st;
+  st.dst = dst;
+  st.src = src;
+  st.bytes = bytes;
+  st.n_stripes = cap_stripes;
+  st.dst_write_combined = dst_write_combined;
+  st.remaining = cap_stripes - 1;
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    for (size_t si = 1; si < cap_stripes; ++si) {
+      work_queue_.push(WorkItem{nullptr, &st, si});
+    }
+  }
+  pool_cv_.notify_all();
+  // Caller executes stripe 0 concurrently with helper workers executing stripes 1..cap_stripes-1.
+  run_stripe_copy(dst, src, bytes, 0, cap_stripes, dst_write_combined && use_write_combined_);
+  {
+    std::unique_lock<std::mutex> lk(st.mu);
+    st.done_cv.wait(lk, [&] { return st.remaining == 0; });
+  }
+}
+
+void HostTransferEngine::parallel_memcpy_batch(const CopySpan* spans, size_t count, size_t max_stripes) {
+  if (!spans || count == 0) return;
+  size_t total_bytes = 0;
+  for (size_t i = 0; i < count; ++i) total_bytes += spans[i].bytes;
+  if (total_bytes == 0) return;
+  const size_t cap_stripes = max_stripes > 0 ? std::min(n_workers_, max_stripes) : n_workers_;
+  if (count == 1) {
+    parallel_memcpy(spans[0].dst, spans[0].src, spans[0].bytes, /*dst_write_combined=*/false, cap_stripes);
+    return;
+  }
+  if (total_bytes < kParallelThreshold || cap_stripes <= 1) {
+    for (size_t i = 0; i < count; ++i) {
+      if (spans[i].bytes > 0 && spans[i].dst && spans[i].src) {
+        std::memcpy(spans[i].dst, spans[i].src, spans[i].bytes);
+      }
+    }
+    return;
+  }
+  const size_t n_threads = std::min(cap_stripes, count);
+  ensure_workers();
+  SyncCopyState st;
+  st.spans = spans;
+  st.span_count = count;
+  st.next_span.store(0, std::memory_order_relaxed);
+  st.remaining = n_threads - 1;
+  {
+    std::lock_guard<std::mutex> lock(pool_mu_);
+    for (size_t si = 1; si < n_threads; ++si) {
+      work_queue_.push(WorkItem{nullptr, &st, si});
+    }
+  }
+  pool_cv_.notify_all();
+  for (;;) {
+    const size_t idx = st.next_span.fetch_add(1, std::memory_order_relaxed);
+    if (idx >= count) break;
+    const CopySpan& sp = spans[idx];
+    if (sp.bytes > 0 && sp.dst && sp.src) std::memcpy(sp.dst, sp.src, sp.bytes);
+  }
+  {
+    std::unique_lock<std::mutex> lk(st.mu);
+    st.done_cv.wait(lk, [&] { return st.remaining == 0; });
+  }
+}
+
+uint8_t* HostTransferEngine::allocate_pass_stage_ring(size_t bytes, double* out_alloc_ms) {
+  if (out_alloc_ms) *out_alloc_ms = 0.0;
+  if (bytes == 0) return nullptr;
+  if (pass_stage_buf_ && pass_stage_bytes_ == bytes) return pass_stage_buf_;
+  release_pass_stage_ring();
+  const auto t0 = std::chrono::steady_clock::now();
+  uint8_t* ptr = nullptr;
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), bytes, wc_alloc_flags()));
+  if (out_alloc_ms) {
+    *out_alloc_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  }
+  pass_stage_buf_ = ptr;
+  pass_stage_bytes_ = bytes;
+  account_pinned(int64_t(bytes));
+  return pass_stage_buf_;
+}
+
+void HostTransferEngine::release_pass_stage_ring() noexcept {
+  if (!pass_stage_buf_) return;
+  (void)cudaFreeHost(pass_stage_buf_);
+  pass_stage_buf_ = nullptr;
+  const size_t freed = pass_stage_bytes_;
+  pass_stage_bytes_ = 0;
+  if (freed > 0) account_pinned(-int64_t(freed));
+}
+
+void HostTransferEngine::ensure_wc_ring() {
+  std::lock_guard<std::mutex> lk(wc_ring_mu_);
+  for (int s = 0; s < kWcRingSlots; ++s) {
+    if (!wc_buf_[s]) {
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, wc_alloc_flags()));
+      wc_ring_alloc_bytes_ += kWcRingChunkBytes;
+      account_pinned(int64_t(kWcRingChunkBytes));
+    }
+    if (!wc_done_[s]) {
+      CK(cudaEventCreateWithFlags(&wc_done_[s], cudaEventDisableTiming));
+    }
+  }
+}
+
+void HostTransferEngine::copy_pageable_h2d(uint8_t* dev_dst, const uint8_t* host_src, size_t bytes,
+                                           cudaStream_t stream, bool parallel,
+                                           const std::function<bool()>& before_chunk, size_t max_stripes) {
+  if (bytes == 0) return;
+  if (!dev_dst || !host_src) {
+    throw std::logic_error("HostTransferEngine::copy_pageable_h2d: null device or host pointer");
+  }
+  std::lock_guard<std::mutex> lk(wc_ring_mu_);
+  for (int s = 0; s < kWcRingSlots; ++s) {
+    if (!wc_buf_[s]) {
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&wc_buf_[s]), kWcRingChunkBytes, wc_alloc_flags()));
+      wc_ring_alloc_bytes_ += kWcRingChunkBytes;
+      account_pinned(int64_t(kWcRingChunkBytes));
+    }
+    if (!wc_done_[s]) {
+      CK(cudaEventCreateWithFlags(&wc_done_[s], cudaEventDisableTiming));
+    }
+  }
+  size_t off = 0;
+  while (off < bytes) {
+    if (before_chunk && !before_chunk()) return;
+    const int slot = wc_next_slot_;
+    if (wc_pending_[slot]) {
+      CK(cudaEventSynchronize(wc_done_[slot]));
+      wc_pending_[slot] = false;
+    }
+    const size_t chunk = std::min(bytes - off, kWcRingChunkBytes);
+    if (parallel) {
+      // DDR5 contention backoff (Design C): when other ring slots have active H2D DMA in flight, 1-thread WC copy
+      // saturates pipelined DDR5 without colliding with the PCIe root complex (4-thread contention drops GPU DMA).
+      bool dma_inflight = false;
+      for (int s = 0; s < kWcRingSlots; ++s) {
+        if (wc_pending_[s]) {
+          dma_inflight = true;
+          break;
+        }
+      }
+      const size_t eff_stripes = (max_stripes > 0) ? max_stripes : (dma_inflight ? size_t(1) : size_t(0));
+      parallel_memcpy(wc_buf_[slot], host_src + off, chunk, /*dst_write_combined=*/true, eff_stripes);
+    } else {
+      std::memcpy(wc_buf_[slot], host_src + off, chunk);
+      if (use_write_combined_) wc_store_fence();
+    }
+    CK(cudaMemcpyAsync(dev_dst + off, wc_buf_[slot], chunk, cudaMemcpyHostToDevice, stream));
+    CK(cudaEventRecord(wc_done_[slot], stream));
+    wc_pending_[slot] = true;
+    wc_next_slot_ = (slot + 1) % kWcRingSlots;
+    off += chunk;
+  }
+}
+
+void HostTransferEngine::clear_wc_ring_pending() noexcept {
+  std::lock_guard<std::mutex> lk(wc_ring_mu_);
+  for (int s = 0; s < kWcRingSlots; ++s) wc_pending_[s] = false;
+}
+
+void HostTransferEngine::release_wc_ring() noexcept {
+  std::lock_guard<std::mutex> lk(wc_ring_mu_);
+  for (int s = 0; s < kWcRingSlots; ++s) {
+    if (wc_done_[s]) {
+      (void)cudaEventDestroy(wc_done_[s]);
+      wc_done_[s] = nullptr;
+    }
+    if (wc_buf_[s]) {
+      (void)cudaFreeHost(wc_buf_[s]);
+      wc_buf_[s] = nullptr;
+    }
+    wc_pending_[s] = false;
+  }
+  wc_next_slot_ = 0;
+  if (wc_ring_alloc_bytes_ > 0) {
+    const size_t freed = wc_ring_alloc_bytes_;
+    wc_ring_alloc_bytes_ = 0;
+    account_pinned(-int64_t(freed));
+  }
+}
+
+uint8_t* HostTransferEngine::acquire_h2d_wc_bounce(size_t want_bytes, size_t* out_bytes, size_t gran,
+                                                   bool can_borrow_stage_buf,
+                                                   const std::function<void()>& on_oom_trim) {
+  if (out_bytes) *out_bytes = 0;
+  const size_t g = std::max<size_t>(gran, 4096);
+  const size_t target = std::max(g, vmm::round_up(want_bytes, g));
+  // H2D-only caller: safe to borrow idle WC pass_stage_buf_ with zero extra pinned RAM.
+  if (can_borrow_stage_buf && pass_stage_buf_ && pass_stage_bytes_ >= g) {
+    if (out_bytes) *out_bytes = std::min(pass_stage_bytes_, target);
+    return pass_stage_buf_;
+  }
+  if (!h2d_wc_bounce_ || h2d_wc_bounce_bytes_ < target) {
+    if (h2d_wc_bounce_) {
+      const size_t old = h2d_wc_bounce_bytes_;
+      (void)cudaFreeHost(h2d_wc_bounce_);
+      h2d_wc_bounce_ = nullptr;
+      h2d_wc_bounce_bytes_ = 0;
+      account_pinned(-int64_t(old));
+    }
+    if (on_oom_trim) on_oom_trim();
+    size_t try_bytes = target;
+    cudaError_t err = cudaErrorMemoryAllocation;
+    while (try_bytes >= g) {
+      err = cudaHostAlloc(reinterpret_cast<void**>(&h2d_wc_bounce_), try_bytes, wc_alloc_flags());
+      if (err == cudaSuccess) {
+        h2d_wc_bounce_bytes_ = try_bytes;
+        account_pinned(int64_t(try_bytes));
+        break;
+      }
+      h2d_wc_bounce_ = nullptr;
+      if (try_bytes == g) break;
+      try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
+    }
+    CK(err);
+  }
+  if (out_bytes) *out_bytes = h2d_wc_bounce_bytes_;
+  return h2d_wc_bounce_;
+}
+
+uint8_t* HostTransferEngine::acquire_d2h_cached_bounce(size_t want_bytes, size_t* out_bytes, size_t gran,
+                                                       const std::function<void()>& on_oom_trim) {
+  if (out_bytes) *out_bytes = 0;
+  const size_t g = std::max<size_t>(gran, 4096);
+  const size_t target = std::max(g, vmm::round_up(want_bytes, g));
+  // NEVER borrow WC pass_stage_buf_ for D2H: CPU reads from WC memory drop to ~0.1-0.5 GB/s!
+  if (!d2h_cached_bounce_ || d2h_cached_bounce_bytes_ < target) {
+    if (d2h_cached_bounce_) {
+      const size_t old = d2h_cached_bounce_bytes_;
+      (void)cudaFreeHost(d2h_cached_bounce_);
+      d2h_cached_bounce_ = nullptr;
+      d2h_cached_bounce_bytes_ = 0;
+      account_pinned(-int64_t(old));
+    }
+    size_t try_bytes = target;
+    cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
+    if (err == cudaSuccess) {
+      d2h_cached_bounce_bytes_ = try_bytes;
+      account_pinned(int64_t(try_bytes));
+    } else {
+      d2h_cached_bounce_ = nullptr;
+      if (on_oom_trim) on_oom_trim();
+      while (try_bytes >= g) {
+        err = cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), try_bytes, cudaHostAllocDefault);
+        if (err == cudaSuccess) {
+          d2h_cached_bounce_bytes_ = try_bytes;
+          account_pinned(int64_t(try_bytes));
+          break;
+        }
+        d2h_cached_bounce_ = nullptr;
+        if (try_bytes == g) break;
+        try_bytes = std::max(g, vmm::round_up(try_bytes / 2u, g));
+      }
+      CK(err);
+    }
+  }
+  if (out_bytes) *out_bytes = d2h_cached_bounce_bytes_;
+  return d2h_cached_bounce_;
+}
+
+uint8_t* HostTransferEngine::acquire_exact_cached_bounce(size_t exact_bytes) {
+  if (exact_bytes == 0) return nullptr;
+  if (d2h_cached_bounce_ && d2h_cached_bounce_bytes_ == exact_bytes) return d2h_cached_bounce_;
+  if (d2h_cached_bounce_) {
+    const size_t old = d2h_cached_bounce_bytes_;
+    (void)cudaFreeHost(d2h_cached_bounce_);
+    d2h_cached_bounce_ = nullptr;
+    d2h_cached_bounce_bytes_ = 0;
+    account_pinned(-int64_t(old));
+  }
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&d2h_cached_bounce_), exact_bytes, cudaHostAllocDefault));
+  d2h_cached_bounce_bytes_ = exact_bytes;
+  account_pinned(int64_t(exact_bytes));
+  return d2h_cached_bounce_;
+}
+
+uint8_t* HostTransferEngine::ensure_wb_bounce_slot(size_t slot, size_t need_bytes) {
+  if (need_bytes == 0) return nullptr;
+  if (slot >= wb_bounce_slots_.size()) {
+    wb_bounce_slots_.resize(slot + 1, nullptr);
+    wb_bounce_slot_cap_.resize(slot + 1, 0);
+  }
+  const size_t aligned = (need_bytes + 4095u) & ~size_t(4095u);
+  if (wb_bounce_slots_[slot] && wb_bounce_slot_cap_[slot] >= aligned) return wb_bounce_slots_[slot];
+  if (wb_bounce_slots_[slot]) {
+    const size_t old_cap = wb_bounce_slot_cap_[slot];
+    (void)cudaFreeHost(wb_bounce_slots_[slot]);
+    wb_bounce_slots_[slot] = nullptr;
+    wb_bounce_slot_cap_[slot] = 0;
+    if (old_cap > 0) account_pinned(-int64_t(old_cap));
+  }
+  uint8_t* ptr = nullptr;
+  // Write-back bounce is read by CPU -> MUST remain cached (cudaHostAllocDefault).
+  CK(cudaHostAlloc(reinterpret_cast<void**>(&ptr), aligned, cudaHostAllocDefault));
+  wb_bounce_slots_[slot] = ptr;
+  wb_bounce_slot_cap_[slot] = aligned;
+  account_pinned(int64_t(aligned));
+  return ptr;
+}
+
+void HostTransferEngine::release_wb_bounce() noexcept {
+  size_t total_freed = 0;
+  for (size_t i = 0; i < wb_bounce_slots_.size(); ++i) {
+    if (wb_bounce_slots_[i]) {
+      (void)cudaFreeHost(wb_bounce_slots_[i]);
+      wb_bounce_slots_[i] = nullptr;
+    }
+    total_freed += wb_bounce_slot_cap_[i];
+    wb_bounce_slot_cap_[i] = 0;
+  }
+  wb_bounce_slots_.clear();
+  wb_bounce_slot_cap_.clear();
+  if (total_freed > 0) account_pinned(-int64_t(total_freed));
+}
+
+void HostTransferEngine::release_transient_bounces() noexcept {
+  if (h2d_wc_bounce_) {
+    const size_t freed = h2d_wc_bounce_bytes_;
+    (void)cudaFreeHost(h2d_wc_bounce_);
+    h2d_wc_bounce_ = nullptr;
+    h2d_wc_bounce_bytes_ = 0;
+    account_pinned(-int64_t(freed));
+  }
+  if (d2h_cached_bounce_) {
+    const size_t freed = d2h_cached_bounce_bytes_;
+    (void)cudaFreeHost(d2h_cached_bounce_);
+    d2h_cached_bounce_ = nullptr;
+    d2h_cached_bounce_bytes_ = 0;
+    account_pinned(-int64_t(freed));
+  }
+}
+
+}  // namespace flyx::cuda::paged

@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "backends/cuda/runtime/offload/expert_order.h"
+#include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/prefill_slab.h"
 #include "backends/cuda/runtime/prefill_width.h"
 #include "tests/common/check.h"
@@ -41,6 +42,60 @@ void session_construction() {
     claimed = std::min(s.arena_dev_bytes, slab.size());
   });
   check(!shrank_during_allocation && claimed == 3, "construction claims every slab page it sized");
+}
+
+// The separate gate/up reserve (backends/cuda/runtime/paged/gather_reserve.h), as a first session reads it after
+// the phase=0 probe and before the phase=1 flags: measured rates, not flags, and not the prefill plan's residency.
+void separate_gather_reserve() {
+  using flyx::cuda::paged::separate_gather_reserve_rows;
+  // (eligible, measured, r1_save, multi_save, multi_rows, fits_r1, fits_multi, planned_rows)
+  check(separate_gather_reserve_rows(true, true, true, false, 8, true, false, 8) == 1,
+        "a measured separate saving reserves the single row");
+  check(separate_gather_reserve_rows(true, true, false, true, 8, true, true, 8) == 8,
+        "a measured multi saving alone reserves the probed multi width");
+  check(separate_gather_reserve_rows(true, true, true, true, 8, true, true, 16) == 8,
+        "a proven multi reserves at most the probed width, not every planned row");
+  check(separate_gather_reserve_rows(true, true, true, true, 8, true, true, 4) == 4,
+        "a proven multi never exceeds planned rows");
+  check(separate_gather_reserve_rows(true, true, true, true, 8, true, false, 8) == 1,
+        "a multi that does not fit the scratch falls back to the single row");
+  check(separate_gather_reserve_rows(true, true, false, false, 8, true, false, 8) == 0,
+        "measured with no saving reserves nothing");
+  check(separate_gather_reserve_rows(true, false, false, false, 8, true, false, 8) == 1,
+        "unmeasured until phase=1 reserves the single row only");
+  check(separate_gather_reserve_rows(true, false, false, false, 8, true, false, 1) == 1,
+        "the unmeasured single row fits a one-row plan");
+  check(separate_gather_reserve_rows(false, true, true, true, 8, true, true, 8) == 0,
+        "a structurally ineligible separate layer reserves nothing");
+  check(separate_gather_reserve_rows(true, true, true, true, 8, false, true, 8) == 0,
+        "copies past the reserved scratch reserve nothing");
+  check(separate_gather_reserve_rows(true, true, true, true, 8, true, true, 0) == 0,
+        "no planned rows reserve nothing");
+}
+
+// seq_size's dry build and the live build take the same gather_rows: build_sequence (prefill_width.h) copies the
+// probe's reserve into the live sequence before its build, whose own reserve step then keeps it.
+void gather_rows_probe_to_live() {
+  struct Seq {
+    struct {
+      int gather_rows = -1;
+    } own;
+    size_t arena_dev_bytes = 0, arena_host_bytes = 0;
+  };
+  for (const int want : {1, 4}) {
+    Seq probe, seq;
+    std::mutex prefill_mu;
+    int live_saw = -1;
+    flyx::cuda::build_sequence(prefill_mu, probe, seq, [&](Seq& s) {
+      if (&s == &probe) {
+        s.own.gather_rows = want;  // the dry build's reserve (max_paged_gather_rows)
+        return;
+      }
+      live_saw = s.own.gather_rows;
+    });
+    check(probe.own.gather_rows == want && live_saw == want && seq.own.gather_rows == want,
+          "the live build inherits the dry build's gather reserve");
+  }
 }
 
 void calibration_clear() {
@@ -95,6 +150,8 @@ void refused_release() {
 
 int main() {
   session_construction();
+  separate_gather_reserve();
+  gather_rows_probe_to_live();
   calibration_clear();
   refused_unmap();
   refused_release();

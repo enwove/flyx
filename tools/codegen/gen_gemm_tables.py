@@ -177,13 +177,14 @@ GGML_TYPES = ("Q4_0", "Q4_1", "Q5_0", "Q5_1", "Q8_0", "Q2_K", "Q3_K", "Q4_K", "Q
 FAMILIES = {"bf16": ("bf16",), "nvfp4": ("nvfp4_k128", "nvfp4_k64"), "blocks": ("blocks",),
             "blocks_q8": ("blocks_q8",), "blocks_q8_runs": ("blocks_q8_runs",), "blocks_round": ("blocks_round",),
             "bf16_rows": ("bf16_rows",), "bf16_draft": ("bf16_draft",), "moe_gate_up": ("moe_gate_up",),
-            "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",), "q8_0_pass": ("q8_0_pass",)}
+            "moe_down": ("moe_down",), "wide_prefill": ("wide_prefill",), "mxfp4_bf16_pass": ("mxfp4_bf16_pass",),
+            "q8_0_pass": ("q8_0_pass",)}
 # MoE layers' packed expert dp4a GEMMs (moe_dp4a): output columns a warp, units a lane has in flight.
 MOE_KEYS = ("columns", "units")
 MOE_ORIGINAL = (0, 0)  # the original tiles, which every block type compiles
 # The types every moe_dp4a configuration is compiled for, the others the original tiles alone (kernels.cuh:
 # kMoeDp4aTypes).
-MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "NVFP4"})
+MOE_DP4A_TYPES = frozenset({"IQ3_XXS", "IQ2_S", "IQ2_XXS", "IQ2_XS", "IQ4_NL", "Q4_K", "Q8_0", "NVFP4"})
 # bf16 GEMMs of 17..64 rows on k_gemm_skinny_mt (bf16_mt): a round's in three parts, a drafting pass's in one.
 MT_PARTS = {"bf16_rows": 3, "bf16_draft": 1}
 MT_ROWS = (17, 64)
@@ -477,29 +478,29 @@ def round_rules(rules, where, c: Compiled, default_rounds=None):
     return out
 
 
-def moe_rules(rules, where, c: Compiled):
-    """MoE layers' fused gate|up GEMMs on dp4a: the first rule that matches the block types it names (none: every
-    other type) and the pass's rows (1 and more).  Rules naming types come first, and each list of types, like the
-    rules for every other type, ends with a rule for the rest, so a type is served by its own rules alone.  A rule
-    that serves a type outside MOE_DP4A_TYPES (each rule for every other type among them) takes the original tiles,
-    the one configuration those types compile.  (types, lo, hi, cfg)."""
+def moe_rules(rules, where, c: Compiled, family: str = "moe_gate_up"):
+    """MoE layers' packed expert dp4a GEMMs (moe_gate_up or moe_down): the first rule that matches the block types
+    it names (none: every other type) and the pass's rows (1 and more).  Rules naming types come first, and each list
+    of types, like the rules for every other type, ends with a rule for the rest, so a type is served by its own rules
+    alone.  A rule that serves a type outside MOE_DP4A_TYPES (each rule for every other type among them) takes the
+    original tiles, the one configuration those types compile.  (types, lo, hi, cfg)."""
     out, groups, generic = [], [], False
     for r in rules:
         types = tuple(r.get("types", ()))
         if (any(t not in GGML_TYPES for t in types) or not set(MOE_KEYS) <= set(r)
                 or set(r) - {"types", "rows", *MOE_KEYS}):
-            raise SystemExit(f"{where}: a moe_gate_up rule names known block types, maybe rows, and columns and units: "
+            raise SystemExit(f"{where}: a {family} rule names known block types, maybe rows, and columns and units: "
                              f"{r}")
         lo, hi = r.get("rows", [1, INF])
         k = key(r, MOE_KEYS)
         if not 1 <= lo <= hi or k not in c.moe:
-            raise SystemExit(f"{where}: a moe_gate_up rule takes rows from 1 on and a compiled moe_dp4a "
+            raise SystemExit(f"{where}: a {family} rule takes rows from 1 on and a compiled moe_dp4a "
                              f"configuration: {r}")
         if k != MOE_ORIGINAL and (not types or any(t not in MOE_DP4A_TYPES for t in types)):
-            raise SystemExit(f"{where}: moe_gate_up rule {r}: only {', '.join(sorted(MOE_DP4A_TYPES))} compile "
+            raise SystemExit(f"{where}: {family} rule {r}: only {', '.join(sorted(MOE_DP4A_TYPES))} compile "
                              "configurations beside the original tiles (columns 0, units 0)")
         if types and generic:
-            raise SystemExit(f"{where}: moe_gate_up rules that name types come before the others")
+            raise SystemExit(f"{where}: {family} rules that name types come before the others")
         generic = generic or not types
         if not groups or groups[-1][0] != types:
             groups.append((types, []))
@@ -508,7 +509,7 @@ def moe_rules(rules, where, c: Compiled):
     named = [t for types, _ in groups for t in types]
     if (not generic or len(named) != len(set(named)) or len(groups) != len({types for types, _ in groups})
             or any(rs[-1] != (1, INF) for _, rs in groups)):
-        raise SystemExit(f"{where}: each list of types in the moe_gate_up rules, and the rules for every other type, "
+        raise SystemExit(f"{where}: each list of types in the {family} rules, and the rules for every other type, "
                          "are consecutive and end with a rule for the rest (no rows); a type is named once")
     return out
 
@@ -637,8 +638,8 @@ def family_rules(d: dict, where: str, c: Compiled, every: bool, defaults=None) -
             out[family] = q8_runs_rules(d["blocks_q8_runs"], where)
         elif family in MT_PARTS:
             out[family] = mt_rules(d[family], where, c, family)
-        elif family == "moe_gate_up":
-            out[family] = moe_rules(d["moe_gate_up"], where, c)
+        elif family in ("moe_gate_up", "moe_down"):
+            out[family] = moe_rules(d[family], where, c, family)
         elif family == "wide_prefill":
             out[family] = wide_prefill_rules(d["wide_prefill"], where)
         elif family == "mxfp4_bf16_pass":
@@ -957,10 +958,11 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
     w12_mask = [[0, 0] for _ in range(n_b)]
     fp4_mask = [[0, 0] for _ in range(n_b)]
     mt_mask = [0] * n_b  # bf16_mt configurations (k_gemm_skinny_mt, 17..64 rows)
-    # moe_dp4a configurations for fused gate|up by rows band (0: rows == 1, 1: rows >= 2);
-    # the original tiles stay compiled for every type in both bands (and for down / unfused projections).
+    # moe_dp4a configurations for fused gate|up and down by rows band (0: rows == 1, 1: rows >= 2);
+    # the original tiles stay compiled for every type in both bands (and for unfused gate|up projections).
     orig_bit = 1 << c.moe.index(MOE_ORIGINAL)
     moe = [[[orig_bit] * n_dt for _ in range(2)] for _ in range(n_b)]
+    moe_down = [[[orig_bit] * n_dt for _ in range(2)] for _ in range(n_b)]
 
     # Per-SKU shape rules; bf16_rows and bf16_draft (fmt 3, 4) name bf16_mt configurations, not a 1..16-row kernel's
     rules_by_sku = {}
@@ -1052,21 +1054,22 @@ def compute_reachability(c: Compiled, skus, sku_archs, rules, families):
                                 elif eng == 7:
                                     round_tc[bi][di] |= 1 << (10 if rows <= 8 else 11)
                                 break
-        # moe_gate_up (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
-        for sid in bskus:
-            mr = resolve(sid, "moe_gate_up")
-            probes = sorted({1, 2, INF} | {v for _, lo, hi, _ in mr for v in (lo, hi, hi + 1) if v <= INF})
-            for dt in GGML_TYPES:
-                di = dt_idx[dt]
-                for rows in probes:
-                    for types, lo, hi, cfg in mr:
-                        if (not types or dt in types) and lo <= rows <= hi:
-                            moe[bi][0 if rows == 1 else 1][di] |= 1 << cfg
-                            break
+        # moe_gate_up and moe_down (exact first-match by type and rows; band 0: rows == 1, band 1: rows >= 2)
+        for fam_name, mat in (("moe_gate_up", moe), ("moe_down", moe_down)):
+            for sid in bskus:
+                mr = resolve(sid, fam_name)
+                probes = sorted({1, 2, INF} | {v for _, lo, hi, _ in mr for v in (lo, hi, hi + 1) if v <= INF})
+                for dt in GGML_TYPES:
+                    di = dt_idx[dt]
+                    for rows in probes:
+                        for types, lo, hi, cfg in mr:
+                            if (not types or dt in types) and lo <= rows <= hi:
+                                mat[bi][0 if rows == 1 else 1][di] |= 1 << cfg
+                                break
     return {
         "round_dp4a": round_dp4a, "round_stack": round_stack, "round_glu": round_glu,
         "round_tc": round_tc, "blocks_q8": blocks_q8, "blocks_skinny": blocks_skinny,
-        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe,
+        "bf16": bf16_mask, "w12": w12_mask, "fp4": fp4_mask, "mt": mt_mask, "moe": moe, "moe_down": moe_down,
     }
 
 
@@ -1266,6 +1269,11 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
         out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {cfg}}}," for t in types]
                 or [f"    {{{sku}, -1, {lo}, {hi}, {cfg}}},"])
     out.append("};")
+    out.append("inline constexpr MoeGateUpRule kMoeDown[] = {")
+    for sku, (types, lo, hi, cfg) in rows_of("moe_down"):
+        out += ([f"    {{{sku}, FLYX_DT_GGML_{t}, {lo}, {hi}, {cfg}}}," for t in types]
+                or [f"    {{{sku}, -1, {lo}, {hi}, {cfg}}},"])
+    out.append("};")
     wide = rows_of("wide_prefill")
     out.append("// Prefill passes of an automatic size wider than the engine's own for a model of MXFP4 pass experts:")
     out.append("// an expert getting lo..hi rows of a pass of `rows` rows on average (rows * top_k / n_experts),")
@@ -1332,14 +1340,15 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     emit_mat("kReachRoundGlu", reach["round_glu"])
     emit_mat("kReachRoundTc", reach["round_tc"])  # bits: 0:mma8 1:mma16 2:cols8 3:split8 4:split16 5:split_cols8 6:warps8 7:warps16 8:split1_8 9:split1_16 10:warps8_8 11:warps8_16
     emit_mat("kReachBlocksQ8", reach["blocks_q8"])
-    # bit i: moe_dp4a configuration i for fused gate|up ([arch_bucket][rows > 1][ggml_type])
-    out.append(f"inline constexpr unsigned kReachMoeDp4a[{n_buckets}][2][{len(GGML_TYPES)}] = {{")
-    for bmat in reach["moe"]:
-        out.append("    {")
-        for row in bmat:
-            out.append("        {" + ", ".join(f"{v:#x}u" for v in row) + "},")
-        out.append("    },")
-    out.append("};")
+    # bit i: moe_dp4a configuration i for fused gate|up and down ([arch_bucket][rows > 1][ggml_type])
+    for name, key_name in (("kReachMoeDp4a", "moe"), ("kReachMoeDownDp4a", "moe_down")):
+        out.append(f"inline constexpr unsigned {name}[{n_buckets}][2][{len(GGML_TYPES)}] = {{")
+        for bmat in reach[key_name]:
+            out.append("    {")
+            for row in bmat:
+                out.append("        {" + ", ".join(f"{v:#x}u" for v in row) + "},")
+            out.append("    },")
+        out.append("};")
     out.append(f"inline constexpr unsigned kReachBlocksSkinny[{n_buckets}] = {{" +
                ", ".join(f"{v:#x}u" for v in reach["blocks_skinny"]) + "};")
     out.append("inline constexpr unsigned kReachBf16Mt[7] = {" + ", ".join(f"{v:#x}u" for v in reach["mt"]) + "};")

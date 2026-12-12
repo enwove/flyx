@@ -3,11 +3,17 @@
 // token by token (teacher forcing): KL divergence, top-1 agreement, perplexity.
 //
 //   kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] [--activations exact]
+//       [-v | --verbose]       show backend diagnostics, including CPU expert visits
 //       [--kv fp8|16]           the K/V cache's format (the model's default otherwise)
 //       [--kv-method M]         how rounds read it (exact, strata[:BITS])
 //       [--kv-ram GB]           host memory for K/V the GPU does not hold (the engine's default otherwise)
 //       [--ctx N]               context length (default: auto)
+//       [--gpu-experts N]       number of routed experts resident per layer
+//       [--move-experts N]      drop to N resident experts for prefill and restore before measuring logits
 //       [--prefill-chunk N]     prefill chunk size (default: auto)
+//       [--prefill-sub-rows N]  compare both explicit CUDA orders at each --start depth, without --save or --ref
+//       [--prefill-ref-width N] the pass_by_pass reference arm's pass rows (default: the width, at most 16384); the load takes it
+//       [--workspace-csv FILE]  quote every width through --ctx in the layer-major comparison
 //       [--mmproj FILE]         multimodal vision projector GGUF
 //       [--lora DIR]            a LoRA adapter as Hugging Face PEFT saves it (EngineOptions::lora_file)
 //       [--image FILE ...]      pair each --text (assistant reply) 1:1 with an image prompt
@@ -26,6 +32,8 @@
 // divergence D(ref || this) and its 90th / 99th percentiles, how often both put the same token first, and each one's
 // perplexity on the text.
 #include <algorithm>
+#include <chrono>
+#include <memory>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -64,6 +72,136 @@ double percentile(std::vector<double> v, double q) {
   return v[std::min(v.size() - 1, size_t(q * double(v.size())))];
 }
 
+// Run both orders on the same open model, so each expert and dense layer keeps the same placement.
+int compare_prefill(Engine& e, const std::vector<std::string>& texts, const std::vector<int>& depths, int width,
+                    int sub_rows, int ref_width, int ctx, int tokens, const std::string& workspace_csv) {
+  const auto* api = e.api();
+  if (!api->prefill_workspace || !api->opened_placement)
+    throw std::runtime_error("backend cannot quote explicit prefill workspace or report placement");
+  flyx_opened_placement placement{};
+  if (api->opened_placement(e.bmodel(), &placement)) throw std::runtime_error(api->last_error());
+  std::printf("gpu_layers=%d gpu_experts_per_layer=%d device_weight_bytes=%llu cold_path=%d placement_epoch=%llu\n",
+              placement.gpu_layers, placement.gpu_experts_per_layer,
+              static_cast<unsigned long long>(placement.device_weight_bytes), placement.cold_path,
+              static_cast<unsigned long long>(placement.placement_epoch));
+  const auto nodes = e.model().prefill_program();
+  flyx_program prog{FLYX_PHASE_PREFILL, 0, width, int32_t(nodes.size()), nodes.data()};
+  prog.order = FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+  prog.sub_rows = sub_rows;
+  if (!workspace_csv.empty()) {
+    std::ofstream csv(workspace_csv);
+    if (!csv) throw std::runtime_error("cannot open workspace CSV: " + workspace_csv);
+    csv << "rows,sub_rows,device_bytes,carried_bytes_per_row\n";
+    for (int rows = 1; rows <= ctx; ++rows) {
+      prog.max_rows = rows;
+      uint64_t bytes = 0, carry = 0;
+      if (api->prefill_workspace(e.bmodel(), &prog, &bytes, &carry)) throw std::runtime_error(api->last_error());
+      csv << rows << ',' << sub_rows << ',' << bytes << ',' << carry << '\n';
+    }
+    if (!csv) throw std::runtime_error("cannot write workspace CSV: " + workspace_csv);
+  }
+  prog.max_rows = width;
+  auto lower = [&] {
+    flyx_plan* p = nullptr;
+    if (api->lower(e.bmodel(), &prog, &p)) throw std::runtime_error(api->last_error());
+    return std::unique_ptr<flyx_plan, decltype(api->plan_free)>(p, api->plan_free);
+  };
+  auto layer = lower();
+  // The CUDA per-launch cap (16,384 rows) bounds a sub-pass and a pass_by_pass pass, not a layer_by_layer pass, which
+  // may be as wide as the context: the reference arm takes the widest pass_by_pass pass there is, the same bits.
+  const int pass_width = ref_width > 0 ? ref_width : std::min(width, 16384);
+  prog.order = FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+  prog.sub_rows = 0;
+  prog.max_rows = pass_width;
+  auto pass = lower();
+  flyx_plan* round = nullptr;
+  for (size_t i = 0; i < e.widths().size(); ++i)
+    if (e.widths()[i] == 0) round = e.round_plan(i);
+  if (!round) throw std::runtime_error("no plain round plan");
+  struct Result {
+    double ms;
+    int64_t start_epoch_ms;
+    std::vector<int32_t> ids;
+    std::vector<std::vector<float>> logits;
+  };
+  using Clock = std::chrono::steady_clock;
+  auto run = [&](flyx_plan* plan, int arm_width, const std::vector<int32_t>& prompt, int depth) {
+    Session s(&e);
+    std::string err;
+    if (!s.init(&err)) throw std::runtime_error("session: " + err);
+    const auto begin = Clock::now();
+    const int64_t start_epoch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    flyx_gen_params g{};
+    g.top_p = 1.f;
+    g.limit = ctx;
+    flyx_round_result reply{};
+    for (int at = 0; at < depth;) {
+      const int rows = std::min(arm_width, depth - at);
+      if (api->prefill(plan, s.seq(), prompt.data() + at, rows, at + rows == depth ? &g : nullptr))
+        throw std::runtime_error(api->last_error());
+      at += rows;
+    }
+    if (api->read(s.seq(), &reply)) throw std::runtime_error(api->last_error());
+    Result out{std::chrono::duration<double, std::milli>(Clock::now() - begin).count(), start_epoch_ms};
+    for (int i = 0; i < tokens; ++i) {
+      if (i && (api->launch(round, s.seq(), &g) || api->read(s.seq(), &reply)))
+        throw std::runtime_error(api->last_error());
+      out.ids.push_back(reply.tokens[0]);
+      auto& row = out.logits.emplace_back(size_t(e.model().desc().vocab));
+      if (api->logits(s.seq(), 0, row.data())) throw std::runtime_error(api->last_error());
+    }
+    return out;
+  };
+  int failed = 0;
+  for (const auto& path : texts) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) throw std::runtime_error("cannot open prompt: " + path);
+    const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    const auto prompt = e.tokenizer().encode_prompt(text);
+    for (int depth : depths) {
+      if (depth < 1 || int(prompt.size()) < depth || int64_t(depth) + tokens + FLYX_MAX_ROWS > ctx)
+        throw std::runtime_error("prompt or context too short for " + std::to_string(depth) + " rows");
+      const Result base = run(pass.get(), pass_width, prompt, depth),
+                   candidate = run(layer.get(), width, prompt, depth);
+      flyx_opened_placement after{};
+      if (api->opened_placement(e.bmodel(), &after)) throw std::runtime_error(api->last_error());
+      if (after.placement_epoch != placement.placement_epoch) throw std::runtime_error("placement changed during comparison");
+      double total_kl = 0, max_logit_diff = 0;
+      int exact = 0, same_tokens = 0;
+      std::vector<float> ref, lp;
+      for (int i = 0; i < tokens; ++i) {
+        const auto& a = base.logits[i];
+        const auto& b = candidate.logits[i];
+        exact += std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+        same_tokens += base.ids[i] == candidate.ids[i];
+        log_softmax(a, &ref);
+        log_softmax(b, &lp);
+        double kl = 0;
+        for (size_t j = 0; j < a.size(); ++j) {
+          kl += std::exp(double(ref[j])) * (double(ref[j]) - lp[j]);
+          max_logit_diff = std::max(max_logit_diff, std::abs(double(a[j]) - b[j]));
+        }
+        total_kl += std::max(0., kl);
+      }
+      std::printf("prefill_compare text=%s depth=%d width=%d sub_rows=%d pass_by_pass_width=%d pass_by_pass_ms=%.3f layer_by_layer_ms=%.3f "
+                  "kl_mean=%.17g max_logit_diff=%.17g exact_logits=%d/%d greedy_tokens=%d/%d "
+                  "pass_by_pass_start_epoch_ms=%lld layer_by_layer_start_epoch_ms=%lld\n",
+                  path.c_str(), depth, width, sub_rows, pass_width, base.ms, candidate.ms, total_kl / tokens, max_logit_diff,
+                  exact, tokens, same_tokens, tokens, static_cast<long long>(base.start_epoch_ms),
+                  static_cast<long long>(candidate.start_epoch_ms));
+      for (const auto* result : {&base, &candidate}) {
+        std::printf("%s_ids", result == &base ? "pass_by_pass" : "layer_by_layer");
+        for (int id : result->ids) std::printf(" %d", id);
+        std::puts("");
+      }
+      std::fflush(stdout);
+      failed |= exact != tokens || same_tokens != tokens;
+    }
+  }
+  return failed;
+}
+
 struct Totals {
   std::vector<double> kl;
   long same_top = 0, n = 0;
@@ -83,7 +221,7 @@ struct Totals {
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::fprintf(stderr, "usage: kld MODEL --text FILE [--text FILE ...] [--tokens N] [--start S] [--backend-options O] "
-                         "[--activations exact] (--save REF.bin | --ref REF.bin)\n");
+                         "[--activations exact] [-v] (--save REF.bin | --ref REF.bin)\n");
     return 2;
   }
   const std::string model = argv[1];
@@ -91,10 +229,18 @@ int main(int argc, char** argv) {
   std::string save, ref, activations, backend_options, kv, kv_method;
   std::string mmproj, lora, vision_device, vision_quant, prompt_text = "Describe this image in detail.";
   double kv_ram = -1;
-  int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0;
+  int tokens = 1024, start = 32, ctx = 0, prefill_chunk = 0, sub_rows = 0, ref_width = 0;
+  int gpu_experts = -1, move_experts = -1;
+  int verbose = 0;
+  std::vector<int> depths;
+  std::string workspace_csv;
   bool enable_thinking = true;
   for (int i = 2; i < argc; ++i) {
     const std::string k = argv[i];
+    if (k == "-v" || k == "--verbose") {
+      ++verbose;
+      continue;
+    }
     if (k == "--no-think") {
       enable_thinking = false;
       continue;
@@ -112,9 +258,17 @@ int main(int argc, char** argv) {
     else if (k == "--vision-device") vision_device = v;
     else if (k == "--vision-quant") vision_quant = v;
     else if (k == "--tokens") tokens = std::atoi(v.c_str());
-    else if (k == "--start") start = std::atoi(v.c_str());
+    else if (k == "--start") {
+      start = std::atoi(v.c_str());
+      depths.push_back(start);
+    }
     else if (k == "--ctx") ctx = std::atoi(v.c_str());
+    else if (k == "--gpu-experts") gpu_experts = std::atoi(v.c_str());
+    else if (k == "--move-experts") move_experts = std::atoi(v.c_str());
     else if (k == "--prefill-chunk") prefill_chunk = std::atoi(v.c_str());
+    else if (k == "--prefill-sub-rows") sub_rows = std::atoi(v.c_str());
+    else if (k == "--prefill-ref-width") ref_width = std::atoi(v.c_str());
+    else if (k == "--workspace-csv") workspace_csv = v;
     else if (k == "--save") save = v;
     else if (k == "--ref") ref = v;
     else if (k == "--activations") activations = v;
@@ -127,7 +281,13 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
-  if (texts.empty() || save.empty() == ref.empty()) {
+  if (sub_rows != 0 && (sub_rows < 1 || depths.empty() || ctx <= 0 || prefill_chunk < 1 ||
+                        tokens < 1 || !images.empty() || !save.empty() || !ref.empty())) {
+    std::fprintf(stderr, "kld: prefill comparison requires text, --start, --ctx, --tokens and --prefill-chunk (sub_rows <= width; "
+                         "sub_rows == width runs one sub-pass per layer)\n");
+    return 2;
+  }
+  if (texts.empty() || (sub_rows == 0 && save.empty() == ref.empty())) {
     std::fprintf(stderr, "kld: one --text at least, and --save or --ref\n");
     return 2;
   }
@@ -135,12 +295,21 @@ int main(int argc, char** argv) {
     std::fprintf(stderr, "kld: --image count (%zu) must match --text count (%zu)\n", images.size(), texts.size());
     return 2;
   }
+  if (move_experts >= 0 && (gpu_experts <= move_experts || sub_rows != 0)) {
+    std::fprintf(stderr, "kld: --move-experts requires a larger --gpu-experts cap and the logit comparison\n");
+    return 2;
+  }
   EngineOptions o;
+  o.verbose = verbose;
+  o.gpu_experts = gpu_experts;
+  o.movable_residency = move_experts >= 0;
   o.speculative = false;
   o.lookup = false;
   o.max_ctx = ctx > 0 ? ctx : (!images.empty() ? std::max(2048, tokens + 1024) : start + tokens + 64);
   o.ctx_given = true;
-  if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
+  // A prefill comparison loads at a pass the backend takes whole; the layer_by_layer arm lowers its own wider one.
+  if (prefill_chunk > 0)
+    o.prefill_chunk = sub_rows != 0 ? (ref_width > 0 ? ref_width : std::min(prefill_chunk, 16384)) : prefill_chunk;
   o.activations = activations;
   if (!kv.empty()) o.kv = kv == "fp8" ? FLYX_KV_FP8 : FLYX_KV_16;
   if (!kv_method.empty()) o.kv_method = kv_method;
@@ -153,9 +322,20 @@ int main(int argc, char** argv) {
   o.backend_options = backend_options.empty() ? "head_cert=0" : backend_options + ",head_cert=0";
   Engine e;
   std::string err;
+  const auto load_begin = std::chrono::steady_clock::now();
   if (!e.load(model, o, &err)) {
     std::fprintf(stderr, "load: %s\n", err.c_str());
     return 1;
+  }
+  if (sub_rows != 0) {
+    std::printf("load_ms=%.3f\n",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_begin).count());
+    try {
+      return compare_prefill(e, texts, depths, prefill_chunk, sub_rows, ref_width, ctx, tokens, workspace_csv);
+    } catch (const std::exception& ex) {
+      std::fprintf(stderr, "kld: %s\n", ex.what());
+      return 1;
+    }
   }
   if (!images.empty() && (!e.has_vision() || !e.chat().ok())) {
     std::fprintf(stderr, "kld: --image requires a model with a chat template and a loaded vision encoder\n");
@@ -227,6 +407,29 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "session: %s\n", err.c_str());
       return 1;
     }
+    std::vector<flyx_layer_residency> original;
+    auto set_residency = [&](const std::vector<flyx_layer_residency>& layout) {
+      flyx_layer_residency_cost cost{};
+      if (api->layer_residency(e.bmodel(), layout.data(), uint32_t(layout.size()), nullptr, &cost)) {
+        std::fprintf(stderr, "kld: layer residency move failed: %s\n", api->last_error());
+        return false;
+      }
+      std::printf("move_wall_ms=%.3f\n", cost.ms);
+      return true;
+    };
+    if (move_experts >= 0) {
+      flyx_residency_abilities abilities{};
+      if (!api->residency_abilities || !api->layer_residency ||
+          api->residency_abilities(e.bmodel(), &abilities) || !abilities.layer_count) {
+        std::fprintf(stderr, "kld: the open does not expose movable expert residency\n");
+        return 1;
+      }
+      original.resize(abilities.layer_count);
+      if (api->layer_residency(e.bmodel(), nullptr, abilities.layer_count, original.data(), nullptr)) return 1;
+      auto prefill = original;
+      for (auto& layer : prefill) layer.resident_experts = std::min(layer.resident_experts, move_experts);
+      if (!set_residency(prefill)) return 1;
+    }
     int base_pos = start;
     int t_start = start;
     if (multimodal) {
@@ -273,6 +476,7 @@ int main(int argc, char** argv) {
         return 1;
       }
     }
+    if (!original.empty() && !set_residency(original)) return 1;
     Totals one;
     flyx_gen_params g{};
     g.top_p = 1.f;

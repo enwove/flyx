@@ -1,0 +1,157 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Paged Inkling Classes 3 & 4 (dense_weights, expert_group, plus embed_weights & head_weights):
+// binds pinned external host slabs into PagedRuntime's ObjectTable, deletes legacy LayerRing /
+// ExpertAddressSpace backing, populates newly resident VRAM objects, and updates block pointers.
+#pragma once
+
+#include "flyx/backend_abi.h"
+
+#include <cuda_runtime.h>
+
+#include <utility>
+#include <vector>
+
+struct flyx_bmodel;
+
+namespace flyx::cuda {
+struct MoeBlock;
+struct PagedSeparateLayer;  // regions/paged_separate_gather.h
+}
+
+namespace flyx::cuda::paged {
+
+struct StepLists;
+
+// Read-only load-time probe (ABI 109): raises each weight object's bytes/max_bytes to at least its actual
+// backend-packed byte size (e.g. GGML K-quant/IQ repacking or blocks=bf16) before VA reservation and migration.
+void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects);
+
+// Migrates legacy WeightPages/LayerRing weights out of VRAM into packed host slabs before the first
+// executable plan (phase 0/1) pins resident weights into ObjectTable, so legacy and paged VRAM never coexist.
+void migrate_paged_weights_if_needed(flyx_bmodel* m);
+
+// Called right after PagedRuntime::load_plan(plan).
+void bind_paged_weights(flyx_bmodel* m);
+
+// Legacy weight bytes currently held on `m` that migrate_weights() frees (0 once migrated or unoffloaded).
+uint64_t legacy_migratable_host_bytes(const flyx_bmodel* m);
+uint64_t legacy_migratable_device_bytes(const flyx_bmodel* m);
+uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m);
+
+// True if `m` has migrated its weights onto PagedRuntime.
+bool has_paged_weights(const flyx_bmodel* m);
+
+// Maximum round row count that any migrated paged MoE layer wants to gather on a side stream (0: none, 1: single-row
+// only, planned_rows: multi-row). Avoids reserving hundreds of MiB of unused gather scratch when no layer gathers.
+int max_paged_gather_rows(const flyx_bmodel* m, int planned_rows);
+
+// True if applying `plan` will change any active weight object's resident pin set, size, or bound base pointer (B3).
+bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan);
+
+// Synchronize the binder's internal H2D copy stream (called before unmapping/rebinding resident weight pins).
+void drain_paged_weight_streams(flyx_bmodel* m);
+
+// True if `block_index`'s dense/embed/head weight object is currently resident on device.
+bool is_paged_block_dense_resident(const flyx_bmodel* m, int block_index);
+
+// 1 if `expert` on `moe` has a GPU-accessible pinned host slab, 0 if its host slab is pageable (cannot host_read),
+// -1 if `moe` is not a paged expert layer (B5).
+int is_paged_expert_gpu_host_accessible(const flyx_bmodel* m, const MoeBlock* moe, int expert);
+
+// Read per-logical-expert routing hits from a migrated paged MoE layer's route_histogram (prefill + decode counters).
+// Returns 0 on success, -1 if `moe` is not a migrated paged expert layer with a histogram.
+int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* out_distinct, uint64_t* out_rows,
+                           uint64_t* per_expert, int32_t n_per_expert);
+
+// The decode expert profile's key (ExpertAddressSpace's histogram: gate|up or gate, and down weights) of the migrated
+// paged layer holding block `block_index`, whose MoeBlock no longer names its mapped pair; false if none.
+bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pair<int, int>* out);
+// A request's start (begin) or end on `seq`'s stream, for the decode expert profile once the weights are paged: the
+// routes the requests' rounds decoded between the first open request's start and the last one's end, merged into the
+// profile file (bind_weights.cpp).  No-op unless migrated with profiles on; never throws: a failure stops recording.
+void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept;
+
+// Observed per-layer residency (dense_on_device, resident_experts) in LayerRing::weight_layers() order.
+std::vector<flyx_layer_residency> read_paged_weight_residency(const flyx_bmodel* m);
+
+// A migrated paged MoE block whose gate and up are stored apart, as paged_separate_gather.h's functions take it (its
+// bound group tables, its projections' planes; the whole-layer matrices bind_paged_layer_mats left on it).  The layer
+// (moe_layer), the probe and the flags build it here alone.
+PagedSeparateLayer paged_separate_layer(const MoeBlock& moe);
+
+// Read-only getter for the one-time paged gather micro-probe results (returns false until measured): the rates of the
+// layout class (gate|up stacked, or stored apart) most of the paged expert layers have.
+bool read_paged_gather_probe(const flyx_bmodel* m, double* r1_ovh_ms, double* r1_save_ms, double* multi_ovh_ms,
+                             double* multi_save_ms);
+
+// Gate 4 evidence for one MoE block (plan_facts' cpu_gpu_order and cold_layer_caps' CPU_EXACT read only this): the
+// CPU's cold-expert arithmetic is the GPU kernel's bit for bit (Q8_0, or NVFP4 under q8 rounds; SwiGLU or SiTU with
+// no bias and no separately stored up).  The caller adds exact SiTU.
+bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds);
+
+// ABI 112 cold_layer_caps, read-only (no worker, scratch or measurement starts): FLYX_COLD_CAP_* bits of each bound
+// paged expert layer at its physical layer; *out_n_layers 0 before weights migrate.
+int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers);
+
+// Before set_resource_plan changes anything bound: every object `plan` hands the CPU must be a cold expert group of a
+// bound layer the CPU can run, and the CPU workers and their scratch must start (only now, when a plan first hands
+// them a layer).  Throws with the reason otherwise; a refused plan leaves every binding as it was.
+void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan);
+
+// Called when PagedRuntime::load_plan(nullptr) drops all resident pins.
+void on_paged_plan_cleared(flyx_bmodel* m);
+
+// Refresh streamed weight pointers (expert_group dev_bases + paged_groups, dense_weights, embed_weights,
+// head_weights) from ObjectTable for the active step on compute stream `st`. Called from PagedPassScope::begin_step
+// after StepExecutor::begin_step has bound the step's streaming-arena offsets and ordered `st` after pull_done_.
+void rebind_step_weight_pointers(flyx_bmodel* m, int step_kind, int physical_layer, cudaStream_t st);
+
+// Restore every weight block pointer and expert dev_bases table to its plan-publish fixed-VA / host_read baseline
+// on stream `st` when a prefill pass finishes.
+void restore_fixed_weight_pointers(flyx_bmodel* m, cudaStream_t st);
+
+// On-demand pageable cold-expert staging for decode rounds (768K-1M+ contexts where cold experts overflow pinned
+// RAM into PageablePool): reads routed expert IDs from `moe_idx_dev`, stages any hit pageable expert groups into
+// a small VRAM scratch buffer via the parallel copy ring, and patches `dev_bases` so the exact same grouped GPU
+// MoE kernels execute bit-identically (Gate 4). No-op when no hit expert is pageable.
+void stage_pageable_decode_experts(flyx_bmodel* m, const MoeBlock* moe, const int* moe_idx_dev, int n_pairs,
+                                   cudaStream_t st);
+
+// Tail-of-pass async decode-resident weight preload: overlaps mapping and H2D copy-back of decode-resident weights
+// whose layers have completed in the active prefill pass, strictly within idle VRAM headroom (dev_pool_.free_bytes()).
+void prepare_tail_decode_preload(flyx_bmodel* m, const StepLists& active_lists);
+void record_tail_step_event(flyx_bmodel* m, size_t step_idx, cudaStream_t compute_stream,
+                            cudaStream_t exec_copy_stream = nullptr);
+void advance_tail_decode_preload(flyx_bmodel* m, size_t completed_step, size_t total_steps, bool is_last_step);
+void cancel_tail_decode_preload(flyx_bmodel* m) noexcept;
+
+// Synthetic binding descriptors used by paged_test to drive PagedPassScope::begin_step ->
+// rebind_step_weight_pointers -> restore_fixed_weight_pointers end-to-end without a GGUF checkpoint.
+struct PagedDenseTestBinding {
+  int tid = -1;
+  int kind = 0;                 // ObjectClass (embed_weights, head_weights, dense_weights)
+  int layer_index = -1;         // physical layer (-1 for embed/head)
+  size_t packed_bytes = 0;
+  uint8_t** target_ptr = nullptr;
+  size_t fixup_offset = 0;
+  bool gpu_accessible = true;
+};
+
+struct PagedExpertLayerTestBinding {
+  int physical_layer = -1;
+  int moe_block_index = -1;
+  std::vector<int> group_tids;
+  std::vector<int> group_first_expert;
+  std::vector<int> group_counts;
+  std::vector<size_t> group_packed_bytes;
+  bool gpu_accessible = true;
+  // The MoE block stores its up apart (set MoeBlock::separate_gate_up too): each group binds an up plane at
+  // packed_bytes / 4, between gate's (0) and down's (packed_bytes / 2).
+  bool separate_up = false;
+};
+
+void install_paged_weight_bindings_for_test(flyx_bmodel* m,
+                                            const std::vector<PagedDenseTestBinding>& dense_descs,
+                                            const std::vector<PagedExpertLayerTestBinding>& expert_descs);
+
+}  // namespace flyx::cuda::paged

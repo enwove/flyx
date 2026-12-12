@@ -31,7 +31,7 @@ namespace flyx::cuda {
 // 75 to 100% on 4.0 x16 with 15 and on 3.0 x4 with 4 (weight-offload.md).  So kEarlyVisits answers in a row the GPU
 // waited at most kSlowNs for raise the share by kStep, an answer it waited longer for lowers it by kStep, and a late
 // or refused one by a quarter (at least kStep).  A share that leaves its slot no answer to measure for a while
-// (kProbeMinMs, doubling up to kProbeMaxMs while it stays late) is tried kStep higher.  Shares stay within 0 and 255.
+// (kProbeMinMs, doubling up to kProbeMaxMs on slow or late answers) is tried kStep higher. Shares stay within 0 and 255.
 //
 // The GPU's wait does not show every cost of a larger share: beside a fast link the CPU's reads of host memory slow
 // the GPU's own reads of it, and answers in time then raise a share past the best one (rented RTX 5070 Ti, PCIe 5.0
@@ -232,6 +232,8 @@ class HybridPool {
   // Pages change between readable and not only while quiesced.
   void add_plane(const uint8_t* base, size_t pages, size_t granule);
   void set_readable(const uint8_t* base, size_t page, bool readable);
+  void clear_planes();
+  void register_readable_slab(const uint8_t* base, size_t bytes);
   bool readable(const void* at, size_t bytes);
   // A sequence's mailbox.  remove returns once no worker uses it.
   void add(HybridMailbox* box);

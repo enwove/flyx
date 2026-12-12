@@ -21,6 +21,17 @@
 
 namespace flyx::interfaces {
 
+enum class LayerKind { transformer, embed, head };
+
+struct ModelPassLayers {
+  int embed_block = -1;
+  int head_block = -1;
+  uint64_t embed_bytes = 0;
+  uint64_t head_bytes = 0;
+  bool tied = false;
+  bool enabled() const { return embed_block >= 0 && head_block >= 0; }
+};
+
 // Which device computes an offloaded expert's work. Owner-confirmed name:
 // ColdExpertPath (never ColdPath, zero aliases).
 enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
@@ -29,13 +40,25 @@ enum class ColdExpertPath { gpu_reads_ram = 0, gpu_and_cpu = 1, cpu = 2 };
 // PrefillOrder (never PassOrder, zero aliases).
 enum class PrefillOrder { pass_by_pass = 0, layer_by_layer = 1 };
 
+// How non-resident expert weights are accessed by the GPU path (Section 5 item d):
+// kept strictly distinct because DMA timing relative to the router, byte counts
+// per plane/page, and StagingRing<3> lease lifetime differ across modes.
+enum class ColdExpertAccessMode {
+  route_gather = 0,            // post-router gather of active cold experts only
+  direct_mapped = 1,           // post-router direct GPU loads over mapped host RAM (no staging copy)
+  staged_projection_hold = 2,  // full cold-backing-page upload per plane on StagingRing<3> (pre-router when held)
+  predicted_prefetch = 3,      // pre-router side-stream predicted prefetch + post-router miss gather
+};
+
 // How L2 counted a quote's bytes (or a routing / access-pattern estimate):
 // its own formula, a measurement, or a guess. Estimates rank labeled; only
 // measurements (or proven conservative bounds) authorize execution.
 enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2,
                               // A proven conservative upper bound (the section-6 physical expert/QSA
                               // bound or a two-rule series bound): prices AND authorizes execution.
-                              bound = 3 };
+                              bound = 3,
+                              // Expectation for latency only. Capacity still uses the physical bound.
+                              routing_expectation = 4 };
 
 // Routing statistics: the rows each expert of each layer serves in one pass.
 // Separate from SpeedTable (it is not a time): sampled from router output,
@@ -105,6 +128,14 @@ struct LayerDims {
   double gdn_out_bytes = -1;   // out projection (+ output norm)
   double hc_mix_bytes = -1;    // one MIX block's down+up+inject (+ norm)
   double ple_bytes = -1;       // table + key + value + conv weights
+  // Model-local representative block with the same ordered tensor shapes,
+  // dtypes and byte counts (including scale tensors and adapters). A model
+  // providing this identity must keep these measurements in its model cache.
+  int weight_storage_block = -1;
+  int residual_bank_depth = 0;
+  int loop_bank_depth = 0;
+  int loop_rank = 0;
+  int lora_rank = 0;
   bool operator==(const LayerDims&) const = default;  // exact struct equality for KernelScope (Fix 1)
 };
 
@@ -112,6 +143,9 @@ struct LayerDims {
 // weights arrive. The same (rows, context) with a different placement yields
 // different work.
 struct LayerPlacementInput {
+  // Live residency of the layer's weight. A mapped embedding still executes on
+  // the device, reading just the accessed rows of its host table.
+  bool dense_on_device = true;
   // KV layout: exact positions on the device, the CPU attention segment
   // [cpu_kv_begin, cpu_kv_end), whether newly produced KV is written to host,
   // and the KV bytes of one position.
@@ -132,6 +166,24 @@ struct LayerPlacementInput {
   std::vector<int> gpu_experts;
   std::vector<int> cold_expert_indices;
   ColdExpertPath cold_path = ColdExpertPath::gpu_reads_ram;
+  // Section 5 item c (gpu_and_cpu): per-layer CPU share in [0.0, 1.0] of cold
+  // routed pairs (from measured conditional share or explicit policy). When
+  // nullopt under gpu_and_cpu, defaults to 0.5 (or the pricer's balance law).
+  std::optional<double> cpu_cold_share;
+  // Section 5 item d (mapped projection hold): distinguishes route-dependent
+  // gathers, direct mapped loads, full staged projections, and predicted prefetch.
+  ColdExpertAccessMode cold_access_mode = ColdExpertAccessMode::route_gather;
+  bool separate_gate_up = false;       // true when gate and up are separate planes (3 StagingRing slots: 0=gate, 2=up, 1=down)
+  double staged_gate_bytes = -1.0;     // cold backing page bytes for gate (or gate|up) plane (<0: derive from all cold experts)
+  double staged_up_bytes = -1.0;       // cold backing page bytes for separate up plane (<0: derive when separate_gate_up)
+  double staged_down_bytes = -1.0;     // cold backing page bytes for down plane (<0: derive from all cold experts)
+  int cold_backing_pages = 0;          // VMM cold backing page count (for accounting and trace)
+  double predicted_prefetch_hit_rate = 0.0;  // fraction [0, 1] of active cold experts hit by predicted prefetch
+  // Section 5 item a: explicit fixed LayerRing slot per archived block (>=0:
+  // bound to slot % n_slots; <0: assigned by archived-block parity skipping resident nodes).
+  int weight_buffer_slot = -1;
+  // Section 5 item b: layer carries a last-only head stage (runs once on last sub-pass of a layer-major group).
+  bool has_head_last_only = false;
   // Weight residence: streamed per use (with a buffer pool), read from disk,
   // staged through pageable host memory, and the L2-quoted move sizes. The
   // quoted sizes are optional: an engaged quote carries the bytes; a missing
@@ -168,6 +220,9 @@ struct ExecutionShape {
   flyx_dtype weight_dtype = FLYX_DT_BF16;
   flyx_dtype compute_dtype = FLYX_DT_BF16;
   flyx_dtype kv_dtype = FLYX_DT_BF16;
+  std::optional<double> attention_work;  // optional exact A for fused_decode launches
+  int moe_prefill_min_rows = 0;          // optional MoE decode -> prefill switch threshold (0: default FLYX_MAX_ROWS + 1)
+  int gdn_round_max_rows = 0;            // optional GDN fused decode round max rows (0: default FLYX_MAX_ROWS, <0: disabled)
   // Zero-alloc fixed-size per-request launch geometry for fused_decode:
   // each request carries its own context length, row count, its session's
   // per-layer GPU KV device-position boundary, and whether that request's own
@@ -182,6 +237,9 @@ struct ExecutionShape {
   };
   std::array<FusedRequest, FLYX_MAX_ROWS> fused_requests{};
   int fused_request_count = 0;
+  bool decode_round = false;
+  int logits_rows = 0;
+  bool all_logits = false;
 };
 
 // Rows and context positions where a layer's stage KernelScope set changes
@@ -196,10 +254,27 @@ struct LayerWorkBranchPoints {
 
 // Everything layer_work needs for one layer.
 struct LayerWorkInput {
+  LayerKind kind = LayerKind::transformer;
   int layer_index = 0;
   LayerPlacementInput placement;
   ExecutionShape shape;
   const ExpertRowCounts* expert_rows = nullptr;
+  // Optional scalar MoE routing summary (Section 6: E[D] and E[T]) for pricing:
+  // when engaged, build_layer_work_into computes the exact same MoE stages and
+  // formulas directly from scalar (hot/cold distinct & routed rows) without
+  // building per-expert vectors or CpuWorkItem lists (residency index sets are
+  // validated once when BakedState is built). Executor paths leave this empty
+  // and build full per-expert CpuWorkItem lists from the same layer_work code.
+  struct ScalarExpertSummary {
+    int resident_count = 0;
+    double hot_distinct = 0.0;
+    double hot_rows = 0.0;
+    double cold_distinct = 0.0;
+    double cold_rows = 0.0;
+    BytesCountedBy counted_by = BytesCountedBy::bound;
+    bool operator==(const ScalarExpertSummary&) const = default;
+  };
+  std::optional<ScalarExpertSummary> scalar_experts;
   // Optional (stage_id, kernel) variants supplied by the model or backend.
   // Unlisted stages keep kernel empty and never match a series point.
   std::vector<std::pair<std::string, std::string>> stage_kernels;
@@ -214,6 +289,9 @@ struct LayerWorkInput {
 // flags below: L3 never interprets stage_id strings to discover them.
 struct WorkStage {
   enum class Device { gpu = 0, cpu = 1, pcie_h2d = 2, pcie_d2h = 3, disk = 4, host_ram_stage = 5 };
+  // Explicit single physical work axis declared by layer_work (one stage, one axis;
+  // stage_work never silently falls back between flops and bytes).
+  enum class WorkAxis { flops = 0, bytes = 1, attention_work = 2 };
 
   std::string stage_id;  // unique within the layer (e.g. "weight_upload")
   Device device = Device::gpu;
@@ -227,6 +305,20 @@ struct WorkStage {
   bool waits_for_weight_buffer = false;   // weight streaming: waits for a free buffer slot
   bool releases_weight_buffer = false;    // weight streaming: releases the slot when GPU use ends
   bool waits_for_prev_layer_gpu = false;  // chains to the previous layer's GPU completion
+  // Section 5 item a: fixed LayerRing slot binding (>=0: bound slot; <0: archived-block parity)
+  // and pageable host-bounce synchronization (waits on prior slot.uploaded before bounce copy).
+  int weight_buffer_slot = -1;
+  bool needs_host_bounce = false;
+  // Section 5 item b: last-only head stage executes only on the final sub-pass of a layer-major group.
+  bool is_head_last_only = false;
+  int measurement_rows = 0;  // positive for a stage that executes on a subset of the pass
+  // Section 5 item d: StagingRing<3> held projection upload and release (distinct from LayerRing).
+  bool is_expert_hold_upload = false;
+  int expert_hold_slot = -1;          // 0=gate(/gate|up), 1=down, 2=separate up
+  bool releases_expert_hold = false;
+  uint8_t expert_hold_release_mask = 0;  // bitmask of StagingRing<3> slots released (1<<0, 1<<1, 1<<2)
+  // Section 5 item c: merge stage preserves stable router-slot order.
+  bool stable_merge_order = false;
   // Explicit cross-pass / grouping identity (L3 uses ONLY these, never
   // stage_id strings): weight-upload groups stream once, attention segments
   // read the previous pass's KV, and kv_writeback provides it for the next.
@@ -246,6 +338,8 @@ struct WorkStage {
   // The layer's shared geometry (set by build_layer_work from its LayerDims):
   // L3 compares it by exact struct equality for KernelScope matching (Fix 1).
   LayerDims dims;
+  // Declared single work axis for this stage (flops, bytes, or attention_work).
+  WorkAxis work_axis = WorkAxis::flops;
 };
 
 // One layer's work for r rows from position p: an ordered list of dependent
@@ -267,6 +361,18 @@ struct LayerWork {
   double cpu_ram_kv_bytes = 0;
   // Per-expert rows carried for inspection and tests.
   std::vector<double> rows_per_expert;
+  // Section 5 items c & d: inspectable MoE pair conservation and projection bytes.
+  double moe_hot_pairs = 0;
+  double moe_gpu_cold_pairs = 0;
+  double moe_cpu_cold_pairs = 0;
+  double moe_gpu_cold_bytes = 0;
+  double moe_cpu_cold_bytes = 0;
+  double moe_mailbox_bytes = 0;
+  ColdExpertAccessMode cold_access_mode = ColdExpertAccessMode::route_gather;
+  double moe_staged_gate_bytes = 0;
+  double moe_staged_up_bytes = 0;
+  double moe_staged_down_bytes = 0;
+  int moe_cold_backing_pages = 0;
   // Validity: model inputs that are incomplete or out of range refuse cleanly
   // here (valid = false with an explicit error) so L3 never prices them.
   bool valid = true;

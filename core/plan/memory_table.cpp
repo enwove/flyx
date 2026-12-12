@@ -326,6 +326,45 @@ bool MemoryNeeded::CandidateQuote::fits_vram(uint64_t free_vram,
   return true;
 }
 
+namespace {
+
+// What a fenced return holds beside a move. The fence is the space the experts a move gave up need to come back; a
+// borrow's wide plan is freed before they are uploaded again (the engine frees the temporary plan first), so the
+// borrowed workspace never coexists with the return and only the move's upload and session growth do. Every other
+// move keeps the fence beside its workspace.
+uint64_t fence_coexisting_peak(const MemoryNeeded::CandidateQuote& q, uint64_t pre_shrink_peak,
+                               uint64_t no_fence_peak, uint64_t fence) {
+  const uint64_t base = q.borrow_target.has_value() ? pre_shrink_peak : no_fence_peak;
+  return base > UINT64_MAX - fence ? UINT64_MAX : base + fence;
+}
+
+}  // namespace
+
+bool MemoryNeeded::CandidateQuote::fits_room_for_move(uint64_t room, std::string* refuse_reason) const {
+  if (pre_open || !prior_candidate_id.has_value()) return true;
+  const auto need = memory_to_reserve(refuse_reason, std::nullopt);
+  if (!need) return false;
+  if (*prior_candidate_id == candidate_id && prior_layout_matches) return true;
+  const uint64_t pre_shrink = need->session_growth_bytes > UINT64_MAX - upload_bytes.value_or(0)
+                                  ? UINT64_MAX
+                                  : upload_bytes.value_or(0) + need->session_growth_bytes;
+  const uint64_t peak = pre_shrink > UINT64_MAX - need->new_workspace_bytes ? UINT64_MAX
+                                                                          : pre_shrink + need->new_workspace_bytes;
+  const uint64_t after_shrink =
+      borrow_target.has_value() && room <= UINT64_MAX - download_bytes.value_or(0) ? room + download_bytes.value_or(0)
+                                                                                   : room;
+  const uint64_t with_fence = fence_coexisting_peak(*this, pre_shrink, peak, need->return_fence);
+  if (pre_shrink > room || peak > after_shrink || with_fence > after_shrink) {
+    if (refuse_reason)
+      *refuse_reason = "move peak (upload " + std::to_string(upload_bytes.value_or(0)) + " + session growth " +
+                       std::to_string(need->session_growth_bytes) + " + workspace " +
+                       std::to_string(need->new_workspace_bytes) + ", return " + std::to_string(need->return_fence) +
+                       ") exceeds the " + std::to_string(after_shrink) + " bytes the device offers";
+    return false;
+  }
+  return true;
+}
+
 bool MemoryNeeded::CandidateQuote::fits_settle_vram(uint64_t free_vram,
                                                     std::optional<uint64_t> return_fence_override,
                                                     std::string* refuse_reason) const {
@@ -459,12 +498,24 @@ bool ordered_device_peak_fits(const MemoryNeeded::CandidateQuote& q,
       q.borrow_target.has_value() ? sat_add_u64_local(*vram_free, q.download_bytes.value_or(0)) : *vram_free;
   if (pre_shrink_peak > *vram_free || no_fence_peak > post_shrink_avail) {
     return refuse(include_fence ? "device headroom short: upload, workspace, session growth, and return exceed backend"
-                                : "insufficient live VRAM: incremental peak exceeds live free_vram, nothing moved");
+                                : "insufficient live VRAM: incremental peak exceeds live free_vram, nothing moved (upload " +
+                                      std::to_string(upload) + " + session growth " + std::to_string(need.session_growth_bytes) +
+                                      " = " + std::to_string(pre_shrink_peak) + ", with new workspace " +
+                                      std::to_string(need.new_workspace_bytes) + " = " + std::to_string(no_fence_peak) +
+                                      " bytes; free " + std::to_string(*vram_free) + ", free after the shrink " +
+                                      std::to_string(post_shrink_avail) + ")");
   }
   if (include_fence) {
-    const uint64_t with_fence_peak = sat_add_u64_local(no_fence_peak, fence);
+    const uint64_t with_fence_peak = fence_coexisting_peak(q, pre_shrink_peak, no_fence_peak, fence);
     if (with_fence_peak > post_shrink_avail) {
-      return refuse("device headroom short: upload, workspace, session growth, and return exceed backend");
+      return refuse("device headroom short: upload, workspace, session growth, and return exceed backend (upload " +
+                    std::to_string(upload) + ", workspace " + std::to_string(need.new_workspace_bytes) +
+                    ", session growth " + std::to_string(need.session_growth_bytes) + ", return " +
+                    std::to_string(fence) + "; the backend offered " + std::to_string(post_shrink_avail) +
+                    " bytes: free " + std::to_string(*vram_free) +
+                    (q.borrow_target.has_value()
+                         ? " plus the " + std::to_string(q.download_bytes.value_or(0)) + " its shrink gives back)"
+                         : ")"));
     }
   }
   return true;
@@ -480,22 +531,20 @@ std::vector<int> merge_demoted_drafters(const std::vector<int>& base, const std:
 
 }  // namespace
 
-int new_planner_max_prefill_rows(int backend_max_rows, int fit_ctx, int base_rows, int align_rows) {
-  const int backend_cap = backend_max_rows > 0 ? backend_max_rows : INT32_MAX;
-  if (fit_ctx <= 0) return 0;
-  const int64_t a = std::max(1, align_rows);
-  const int64_t b = base_rows > 0 ? int64_t(base_rows) : a;
-  const int64_t g = std::gcd(a, b);
-  const int64_t step = a / g * b;
-  if (step <= 0 || step > INT32_MAX) return 0;
-  const int64_t cap = std::min<int64_t>(backend_cap, fit_ctx);
-  if (cap < step) return 0;
-  return int(cap / step * step);
-}
-
 // Memory matrix: structural checks, two-bill MTP, drafter independence,
 // dual host ceilings, legal widths, enumeration, and on-demand re-quoting.
 // All bytes are backend-quoted; missing quotes refuse naming the resource.
+
+void MemoryTable::record_pass_weight(int block, uint64_t bytes, MemoryLocation location) {
+  MemoryEntry weight;
+  weight.layer = block;
+  weight.expert = -1;
+  weight.bytes = bytes;
+  weight.location = location;
+  weight.kind = MemoryEntry::Kind::pass_weight;
+  weight.borrowable = false;
+  entries_.push_back(weight);
+}
 
 std::optional<std::string> MemoryTable::check_entry(const MemoryEntry& e) {
   if (e.kind == MemoryEntry::Kind::kv_part && e.borrowable)
@@ -556,6 +605,7 @@ std::optional<std::string> MemoryTable::check_entries(const std::vector<MemoryEn
       if (e.kind == MemoryEntry::Kind::kv_part) continue;
       if (e.kind == MemoryEntry::Kind::ple_part) continue;
       if (e.kind == MemoryEntry::Kind::vision_part) continue;
+      if (e.kind == MemoryEntry::Kind::pass_weight) continue;
       return std::string("MTP tail rows must be the matrix last rows");
     }
   }
@@ -1339,7 +1389,9 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
     return refuse("gpu_experts_per_layer exceeds target matrix experts: candidate not in the populated matrix");
   const ObservedCandidateSizing* obs = override_obs ? override_obs : find_observed_sizing(req);
   if (!obs || !obs->main_model_memory)
-    return refuse("no main_model_memory quote for candidate: target bytes unknown, never guessed");
+    return refuse("no main_model_memory quote for candidate: target bytes unknown, never guessed" +
+                  (obs && !obs->main_model_memory_missing.empty() ? " (" + obs->main_model_memory_missing + ")"
+                                                                    : std::string()));
   const auto& main_cap = obs->main_model_memory;
   if (!obs->seq_size) return refuse("no seq_size quote for candidate: session bytes unknown, never guessed");
   const auto& seq = obs->seq_size;
@@ -2043,6 +2095,28 @@ std::optional<MemoryNeeded> MemoryTable::quote_one(const QuoteRequest& req,
   return out;
 }
 
+namespace {
+// Whether the room read after a quote still holds what the quote counted.  Room that grew between the two reads (a
+// transient buffer this process let go of) cannot unfit a quote, so a read with at least the room of the first and
+// every other field the same stands; any room that shrank, by however little, is a changed snapshot and the caller
+// quotes again against the smaller room.
+bool room_not_smaller(MemoryTable::AvailableMemory after, MemoryTable::AvailableMemory before) {
+  const auto no_less = [&](uint64_t& a, uint64_t& b) {
+    if (a >= b) a = b;
+  };
+  const auto no_less_opt = [&](std::optional<uint64_t>& a, std::optional<uint64_t>& b) {
+    if (a && b) no_less(*a, *b);
+  };
+  no_less(after.free_vram, before.free_vram);
+  no_less_opt(after.pinned_host_budget, before.pinned_host_budget);
+  no_less_opt(after.pageable_host_budget, before.pageable_host_budget);
+  no_less_opt(after.total_host_budget, before.total_host_budget);
+  no_less_opt(after.device_free_before_reserve, before.device_free_before_reserve);
+  no_less_opt(after.free_pinned_ram_bytes, before.free_pinned_ram_bytes);
+  return after == before;
+}
+}  // namespace
+
 std::optional<MemoryNeeded> MemoryTable::memory_needed(
     const QuoteRequest& req, const std::optional<AvailableMemory>& live_snapshot, std::string* refuse_reason,
     const std::optional<AvailableMemory>* post_quote_snapshot,
@@ -2086,7 +2160,7 @@ std::optional<MemoryNeeded> MemoryTable::memory_needed(
   auto quoted = quote_one(req, *snapshot_before, demoted_, &reason, override_obs);
   if (post_quote_snapshot) {
     const std::optional<AvailableMemory>& snapshot_after = *post_quote_snapshot;
-    if (!snapshot_after || *snapshot_after != *snapshot_before) {
+    if (!snapshot_after || !room_not_smaller(*snapshot_after, *snapshot_before)) {
       advance_epoch();
       last_snapshot_ = snapshot_after;
       sync_issued_quotes_epoch();

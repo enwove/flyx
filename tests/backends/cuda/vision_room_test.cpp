@@ -276,7 +276,7 @@ void borrow_keeps_session() {
       seen += " (seq_new_in: " + std::string(api->last_error()) + ")";
       break;
     }
-    overlaid = s->uses_shared_prefill() && s->owned_pool_bytes == s->staging_bytes && first_in_workspace(s).home;
+    overlaid = s->uses_shared_prefill() && first_in_workspace(s).home;
     seen = std::to_string(rows) + "-row passes: " + sizes(s);
     api->seq_free(s);
   }

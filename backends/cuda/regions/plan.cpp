@@ -2,11 +2,16 @@
 // Plans: which block a node runs, which blocks the kernels take, and the
 // implementation of each node (the generic one or a fused override that fits);
 // lower() resolves a program into a plan, forward() executes its nodes on a sequence (a prefill pass or a round).
+#include "backends/cuda/kernels/inkling2_paged.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
+#include "backends/cuda/regions/paged_row_banks.h"
+#include "backends/cuda/regions/step_spans.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
+#include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "ops/vision/ref.h"
 
 #include <algorithm>
@@ -213,7 +218,7 @@ bool supported(const flyx_bmodel* m, const Block& blk, std::string* why) {
 // blocks again): MoE routing (moe_route), the MXFP4 expert passes' 32-bit offsets (MXFP8, bf16 and 8-bit inputs), the
 // AttnRes bank's depth (row_needs: max_bank, which attn_res_mix and shortconv_res_mix_norm read with the current
 // state), the ShortConvs' taps.  Counts in 64 bits: a description's int32 fields can multiply past an int.
-bool kernel_limits(const flyx_model_desc& d, std::string* why) {
+bool kernel_limits(const flyx_model_desc& d, int* prefill_launch_rows, std::string* why) {
   auto no = [&](const std::string& w) { return *why = w, false; };
   if (d.n_blocks < 0 || (d.n_blocks > 0 && !d.blocks)) return no("a model description without its blocks");
   int64_t tap_stride = 0;
@@ -262,15 +267,17 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
                                                         d.weights[w].activations == FLYX_ACT_MXFP8_Q8));
       const int64_t plane = int64_t(e.inter) * e.hidden;  // n_experts: at most kMoeRouteMaxExperts (above)
       const int64_t codes = plane > INT64_MAX / kMoeRouteMaxExperts ? INT64_MAX : plane * e.n_experts;
-      const int64_t staged = int64_t(kMaxPrefillRows) * std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
-      if (mxfp8 && std::max(codes, staged) > int64_t(UINT32_MAX))
-        return no("MoE block " + std::to_string(i) + ": MXFP8 inputs on experts of " + std::to_string(codes) +
-                  " bytes of codes, " + std::to_string(staged) + " of a prefill pass's staged rows: past the kernels' "
-                  "32-bit offsets");
+      if (mxfp8) {
+        if (codes > int64_t(UINT32_MAX))
+          return no("MoE block " + std::to_string(i) + ": MXFP8 expert codes exceed the kernels' 32-bit offsets");
+        const int64_t staged_per_row = std::max<int64_t>(e.hidden, int64_t(e.top_k) * e.inter);
+        if (staged_per_row > 0)
+          *prefill_launch_rows = int(std::min<int64_t>(*prefill_launch_rows, UINT32_MAX / staged_per_row));
+      }
       // MXFP4 experts with bf16 inputs, and with 8-bit ones in a model of MXFP4 down experts alone (mxfp4_downs): the
       // pass kernels' 32-bit offsets (moe_mxfp4_bf16_pass, moe_mxfp4_q8_pass: moe_mxfp4_pass_offsets_fit) into the
       // experts' units of 32 values (gate|up's E x 2 I rows of H values, down's E x H of I) and into the rows a prefill
-      // pass stages for them (at most kMaxPrefillRows rows of as many pairs as the model's largest top_k, H values each
+      // pass stages for them (as many pairs per row as the model's largest top_k, H values each
       // for gate|up, I for down)
       for (int w : {e.gate_up, e.gate, e.up, e.down}) {
         if (w < 0 || w >= d.n_weights) continue;
@@ -280,12 +287,14 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
           continue;
         const bool down = w == e.down;
         const int64_t N = down ? int64_t(e.hidden) : 2 * int64_t(e.inter), K = down ? e.inter : e.hidden;
-        if (!moe_mxfp4_pass_offsets_fit(e.n_experts, N, K, kMaxPrefillRows, max_top_k))
+        if (!moe_mxfp4_pass_offsets_fit(e.n_experts, N, K, 0, max_top_k))
           return no("MoE block " + std::to_string(i) + ": " + (wt.activations == FLYX_ACT_BF16 ? "bf16" : "8-bit") +
                     " inputs on MXFP4 experts (" + (down ? "down" : "gate|up") + ": " + std::to_string(e.n_experts) +
-                    " x " + std::to_string(N) + " rows of " + std::to_string(K) + " values; a prefill pass's " +
-                    std::to_string(kMaxPrefillRows) + " rows of " + std::to_string(max_top_k) +
-                    " pairs): past the pass kernels' 32-bit offsets");
+                    " x " + std::to_string(N) + " rows of " + std::to_string(K) +
+                    " values): past the pass kernels' 32-bit offsets");
+        const int64_t staged_per_row = K * max_top_k;
+        if (staged_per_row > 0)
+          *prefill_launch_rows = int(std::min<int64_t>(*prefill_launch_rows, (UINT32_MAX - 1) / staged_per_row));
       }
     } else if (b.kind == FLYX_BLOCK_HC) {
       const flyx_hc_block& hc = b.hc;
@@ -307,6 +316,7 @@ bool kernel_limits(const flyx_model_desc& d, std::string* why) {
   if (bank >= kAttnResMaxStates)
     return no("an AttnRes bank of " + std::to_string(bank) + " blocks, where the CUDA kernels mix fewer than " +
               std::to_string(kAttnResMaxStates));
+  if (*prefill_launch_rows < 1) return no("one prefill row exceeds CUDA kernel offsets");
   return true;
 }
 
@@ -418,6 +428,19 @@ bool fused_dspark_draft(const flyx_bmodel*, const Block& blk) {
 
 void run_node(const Pass& ps, const flyx_node& n, const Block* b);
 
+namespace {
+// The allocation audit's name for the step a node starts (alloc_audit.h).
+const char* audit_step_kind(const flyx_node& n, const Block* b) {
+  if (n.kind == FLYX_NODE_RES_MIX) return "head";  // the final bank mix starts the head's step (every sub-pass's)
+  if (n.kind != FLYX_NODE_RUN || !b) return nullptr;
+  if (std::holds_alternative<RelAttnBlock>(*b)) return "attn";
+  if (std::holds_alternative<MoeBlock>(*b)) return "moe";
+  if (std::holds_alternative<EmbedBlock>(*b)) return "embed";
+  if (std::holds_alternative<HeadBlock>(*b)) return "headrun";  // the last row's logits: inside the head's step
+  return nullptr;
+}
+}  // namespace
+
 // RegionImpl (backend.h) lists an implementation; the table below is what resolve() picks from.
 const RegionImpl kGeneric = {0, "generic", 1 << 30, nullptr, run_node};
 const RegionImpl kOverrides[] = {
@@ -473,12 +496,360 @@ const RegionImpl* resolve(const flyx_bmodel* m, const flyx_node& n, const Block*
 
 namespace {
 
+bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0 && !f.router_in; }
+
+bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
+  if (nd.kind != FLYX_NODE_CONTEXT || !blk) return false;
+  if (std::holds_alternative<DSparkBlock>(*blk)) return true;
+  if (const auto* df = std::get_if<DFlashBlock>(blk)) return !df->dspine;
+  return false;
+}
+
+void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
+                             WorkspaceOpKind* kind, bool* is_global, bool* has_loop, int* moe_experts, int* op_rows,
+                             bool* leave_unchanged) {
+  *kind = WorkspaceOpKind::generic;
+  *is_global = true;
+  *has_loop = m->need.max_loop_rank > 0;
+  *moe_experts = m->need.moe_experts;
+  *op_rows = R;
+  *leave_unchanged = false;
+  if (nd.kind == FLYX_NODE_RES_RESET || nd.kind == FLYX_NODE_LOOP_PRELUDE || nd.kind == FLYX_NODE_LOOP_NEXT) {
+    *leave_unchanged = true;
+    return;
+  }
+  if (nd.kind == FLYX_NODE_RES_MIX) {
+    *kind = WorkspaceOpKind::res_mix;
+    return;
+  }
+  if (nd.kind == FLYX_NODE_TAP) {
+    if (nd.arg1 == FLYX_TAP_NORMED) {
+      *kind = WorkspaceOpKind::tap;
+    } else {
+      *leave_unchanged = true;
+    }
+    return;
+  }
+  if (is_paged_drafter_context(nd, blk)) {
+    *kind = WorkspaceOpKind::drafter_context;
+    return;
+  }
+  if (nd.kind != FLYX_NODE_RUN || !blk) return;
+  if (const auto* e = std::get_if<EmbedBlock>(blk)) {
+    *kind = e->has_norm ? WorkspaceOpKind::res_mix : WorkspaceOpKind::embed;
+    return;
+  }
+  if (const auto* r = std::get_if<RelAttnBlock>(blk)) {
+    *kind = WorkspaceOpKind::rel_attn;
+    *is_global = (r->window == 0);
+    *has_loop = (r->loop_rank > 0);
+    *moe_experts = 0;
+    return;
+  }
+  if (const auto* f = std::get_if<MoeBlock>(blk)) {
+    if (m->need.rel_q > 0 && is_compact_moe(*f)) {
+      *kind = WorkspaceOpKind::moe;
+      *is_global = false;
+      *has_loop = (f->loop_rank > 0);
+      *moe_experts = f->n_experts;
+    }
+    return;
+  }
+  if (std::holds_alternative<HeadBlock>(*blk)) {
+    *kind = WorkspaceOpKind::head;
+    *op_rows = nd.arg0 ? 1 : R;
+    return;
+  }
+  (void)enclosing_rows;
+}
+
+// ---- a prefill pass's steps (regions/step_spans.h) ----------------------------------------------------------------
+
+// A node's workspace op (classify_node_workspace) and the bytes it carves for `rows` of a pass of `enclosing` rows.
+struct NodeOp {
+  WorkspaceOpKind kind = WorkspaceOpKind::generic;
+  bool is_global = true, has_loop = false, leave = false;
+  int moe_experts = 0, op_rows = 0;
+  size_t bytes = 0;
+};
+
+NodeOp node_op(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int rows, int enclosing) {
+  NodeOp op;
+  classify_node_workspace(m, nd, blk, rows, enclosing, &op.kind, &op.is_global, &op.has_loop, &op.moe_experts,
+                          &op.op_rows, &op.leave);
+  if (!op.leave)
+    op.bytes = carve_prefill_workspace(m, op.op_rows, enclosing, op.kind, op.is_global, op.has_loop, op.moe_experts,
+                                       nullptr, nullptr);
+  return op;
+}
+
+// The weight layers of the blocks `p` runs: LayerRing's weight_layers() over the target's blocks (a drafter's left out
+// as drafter_blocks() leaves them).  Where the load built the ring's layers they are the same layers, else a step
+// would bind one layer's weights for another's nodes: checked here, once a pass.
+WeightLayers program_weight_layers(const flyx_bmodel* m, const flyx_plan* p) {
+  const size_t nb = m->blocks.size();
+  std::vector<char> draft(nb, 0), runs(nb, 0);
+  auto drafter = [&](int j) {
+    if (j >= 0 && size_t(j) < nb) draft[size_t(j)] = 1;
+  };
+  for (const Block& b : m->blocks) {
+    if (const auto* t = std::get_if<MtpBlock>(&b)) {
+      drafter(t->attn);
+      drafter(t->mlp);
+      if (t->has_hc) {
+        drafter(t->hc_attn);
+        drafter(t->hc_ffn);
+        drafter(t->hc_head);
+      }
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&b)) {
+      for (int j = 0; j < g->layers; ++j) {
+        drafter(g->first_layer + 2 * j);
+        drafter(g->first_layer + 2 * j + 1);
+      }
+    }
+  }
+  for (const flyx_node& nd : p->nodes)
+    if (nd.kind == FLYX_NODE_RUN && nd.block >= 0 && size_t(nd.block) < nb) runs[size_t(nd.block)] = 1;
+  std::vector<LayerBlock> lb(nb);
+  for (size_t i = 0; i < nb; ++i) {
+    const Block& b = m->blocks[i];
+    LayerBlock& o = lb[i];
+    o.target = runs[i] && !draft[i];
+    if (std::holds_alternative<AttnBlock>(b) || std::holds_alternative<GdnBlock>(b) ||
+        std::holds_alternative<RelAttnBlock>(b)) {
+      o.part = LayerPart::mixer;
+    } else if (std::holds_alternative<MlpBlock>(b)) {
+      o.part = LayerPart::ffn;
+    } else if (const auto* f = std::get_if<MoeBlock>(&b)) {
+      o.part = LayerPart::ffn;
+      o.beside = f->mlp;
+    } else if (const auto* h = std::get_if<HcBlock>(&b); h && h->phase == FLYX_HC_MIX) {
+      o.part = LayerPart::hc_mix;
+    }
+  }
+  WeightLayers wl = block_weight_layers(lb);
+  const LayerRing* ring = m->offload ? m->offload->layers() : nullptr;
+  if (ring && !ring->weight_layers().empty()) {
+    const auto& rl = ring->weight_layers();
+    std::vector<int> ring_of(nb, -1);
+    for (size_t r = 0; r < rl.size(); ++r)
+      if (rl[r].kind == FLYX_WEIGHT_DENSE_LAYER)
+        for (int b : rl[r].blocks)
+          if (b >= 0 && size_t(b) < nb) ring_of[size_t(b)] = int(r);
+    auto refuse = [](size_t block, const char* why) {
+      throw std::logic_error("cuda: prefill steps: block " + std::to_string(block) + " " + why +
+                             " (step_spans.h against LayerRing::weight_layers())");
+    };
+    std::vector<int> layer_of_ring(rl.size(), -1);
+    for (size_t l = 0; l < wl.blocks.size(); ++l) {
+      int ring_layer = -1;
+      for (int b : wl.blocks[l]) {
+        const int r = ring_of[size_t(b)];
+        if (r < 0) refuse(size_t(b), "is in a step's layer the ring does not move");
+        if (ring_layer >= 0 && r != ring_layer) refuse(size_t(b), "is in a step's layer over two ring layers");
+        if (layer_of_ring[size_t(r)] >= 0 && layer_of_ring[size_t(r)] != int(l))
+          refuse(size_t(b), "is in a ring layer split over two steps' layers");
+        ring_layer = r;
+        layer_of_ring[size_t(r)] = int(l);
+      }
+    }
+    for (size_t b = 0; b < nb; ++b)
+      if (ring_of[b] >= 0 && lb[b].target && wl.owner[b].layer < 0) refuse(b, "is in a ring layer but no step's");
+  }
+  return wl;
+}
+
+// A prefill pass's nodes [begin, end) as the steps read them.
+std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t end, const WeightLayers& wl) {
+  std::vector<ProgramNode> out(end - begin);
+  for (size_t i = begin; i < end; ++i) {
+    const flyx_node& nd = p->nodes[i];
+    const Block* blk = p->block[i];
+    ProgramNode& o = out[i - begin];
+    o.block = nd.block;
+    switch (nd.kind) {
+      case FLYX_NODE_RUN:
+        if (!blk) break;
+        if (std::holds_alternative<EmbedBlock>(*blk)) {
+          o.kind = NodeKind::embed;
+        } else if (std::holds_alternative<HeadBlock>(*blk)) {
+          o.kind = NodeKind::head;
+        } else if (nd.block >= 0 && size_t(nd.block) < wl.owner.size() && wl.owner[size_t(nd.block)].layer >= 0) {
+          o.kind = NodeKind::run;
+        } else if (const auto* h = std::get_if<HcBlock>(blk); h && h->phase == FLYX_HC_SCATTER) {
+          o.kind = NodeKind::scatter;
+        } else if (h && h->phase == FLYX_HC_EXPAND) {
+          o.kind = NodeKind::hc_expand;
+        } else if (h && h->phase == FLYX_HC_COLLAPSE) {
+          o.kind = NodeKind::head_lead;  // output_hc's (a drafter's COLLAPSE runs in its draft, never as a node here)
+        } else if (std::holds_alternative<PleBlock>(*blk)) {
+          o.kind = NodeKind::layer_lead;
+        }
+        break;
+      case FLYX_NODE_TAP: o.kind = nd.arg1 == FLYX_TAP_NORMED ? NodeKind::normed_tap : NodeKind::tap; break;
+      case FLYX_NODE_RES_MIX: o.kind = NodeKind::res_mix; break;
+      case FLYX_NODE_RES_RESET:
+      case FLYX_NODE_LOOP_PRELUDE: o.kind = NodeKind::pass_through; break;
+      case FLYX_NODE_LOOP_NEXT:
+      case FLYX_NODE_ACCEPT:
+      case FLYX_NODE_COMMIT:
+      case FLYX_NODE_GIVEN: o.kind = NodeKind::loop_next; break;
+      case FLYX_NODE_CONTEXT:
+        if (is_paged_drafter_context(nd, blk)) o.kind = NodeKind::drafter_context;
+        break;
+      default: break;
+    }
+  }
+  return out;
+}
+
+// A prefill pass's steps: its spans (node indices relative to the pass's first node) and, in the order the traversal
+// opens them, every step's identity and the workspace its nodes carve at their widest (carve_prefill_workspace, as
+// classify_node_workspace sorts them).  PagedPassScope::admit checks the list against the plan before any of the pass's
+// work; the traversal opens each step with its entry, in turn.
+struct PrefillSteps {
+  StepPlan plan;
+  std::vector<paged::StepNeed> needs;
+  std::vector<size_t> first_need, need_count;  // per span: its entries of needs
+  std::vector<char> need_loop;                 // per span: its anchor's loop rows (PagedRowPassScope::bind_step)
+  std::vector<char> idle;                      // per span (pass by pass): the pass skips every node of it
+  std::vector<int> leased;                     // per span (layer-major): its nodes the load's layer ring leases
+};
+
+PrefillSteps plan_prefill_steps(const flyx_bmodel* m, const flyx_plan* p, size_t begin, size_t end) {
+  PrefillSteps out;
+  const WeightLayers wl = program_weight_layers(m, p);
+  out.plan = plan_steps(program_nodes(p, begin, end, wl), wl);
+  if (!out.plan.error.empty()) throw std::logic_error("cuda: prefill steps: " + out.plan.error);
+  const size_t n = out.plan.spans.size();
+  out.first_need.assign(n, 0);
+  out.need_count.assign(n, 0);
+  out.need_loop.assign(n, 0);
+  out.idle.assign(n, 0);
+  out.leased.assign(n, 0);
+  for (size_t k = 0; k < n; ++k) {
+    const StepSpan& sp = out.plan.spans[k];
+    if (sp.kind != FLYX_RES_STEP_LAYER) continue;
+    // A relative attention keeps its loop carry at the front of its carve for the compact MoE after it
+    // (carve_prefill_workspace): a layer of one with another FFN would carve over it.
+    bool rel = false, other_ffn = false;
+    for (size_t i = sp.begin; i < sp.end; ++i) {
+      const flyx_node& nd = p->nodes[begin + i];
+      const Block* blk = p->block[begin + i];
+      if (nd.kind != FLYX_NODE_RUN || !blk) continue;
+      if (std::holds_alternative<RelAttnBlock>(*blk)) rel = true;
+      if (std::holds_alternative<MlpBlock>(*blk)) other_ffn = true;
+      if (const auto* f = std::get_if<MoeBlock>(blk); f && !(m->need.rel_q > 0 && is_compact_moe(*f))) other_ffn = true;
+    }
+    if (rel && other_ffn)
+      throw std::logic_error("cuda: prefill steps: visit " + std::to_string(sp.visit) +
+                             " pairs a relative attention with an FFN its carve was not written for");
+  }
+  return out;
+}
+
+// Pass by pass: each span once, as slice 0, at its nodes' widest carve (a node the pass skips carves nothing).
+PrefillSteps pass_prefill_steps(const Pass& ps, size_t begin, size_t end, const std::vector<char>& skipped) {
+  const flyx_bmodel* m = ps.s->m;
+  PrefillSteps out = plan_prefill_steps(m, ps.p, begin, end);
+  for (size_t k = 0; k < out.plan.spans.size(); ++k) {
+    const StepSpan& sp = out.plan.spans[k];
+    size_t need = 0;
+    bool idle = true;
+    for (size_t i = sp.begin; i < sp.end; ++i) {
+      if (skipped[i]) continue;
+      idle = false;
+      need = std::max(need, node_op(m, ps.p->nodes[begin + i], ps.p->block[begin + i], ps.rows, ps.enclosing_rows).bytes);
+    }
+    out.idle[k] = idle;
+    out.need_loop[k] = sp.kind == FLYX_RES_STEP_LAYER &&
+                       node_op(m, ps.p->nodes[begin + sp.anchor], ps.p->block[begin + sp.anchor], ps.rows,
+                               ps.enclosing_rows).has_loop;
+    out.first_need[k] = out.needs.size();
+    out.need_count[k] = 1;
+    out.needs.push_back({sp.kind, sp.visit, 0, need});
+  }
+  return out;
+}
+
+// The head of the pass's last row runs in a layer-major pass's last sub-pass alone.
+bool last_row_head(const flyx_node& nd, const Block* blk) {
+  return nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
+}
+
+// Layer-major: each span over the sub-passes in turn, one step a sub-pass any of its nodes runs in, at the widest carve
+// of the nodes it runs there.  The layer-major refusal's topologies (layer_major_model_takes) are refused here again:
+// a pass of them is not written for sub-passes, whatever chose it.
+PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& sub) {
+  const flyx_bmodel* m = ps.s->m;
+  const size_t nodes = ps.p->nodes.size();
+  for (size_t i = 0; i < nodes; ++i) {
+    const Block* blk = ps.p->block[i];
+    if (ps.p->nodes[i].kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<HcBlock>(*blk) || std::holds_alternative<PleBlock>(*blk) ||
+         std::holds_alternative<PerLayerInputBlock>(*blk)))
+      throw std::logic_error("cuda: a layer-major pass over hyper-connections, PLE or per-layer inputs");
+  }
+  PrefillSteps out = plan_prefill_steps(m, ps.p, 0, nodes);
+  const int subs = int(sub.size());
+  for (size_t k = 0; k < out.plan.spans.size(); ++k) {
+    const StepSpan& sp = out.plan.spans[k];
+    for (size_t i = sp.begin; i < sp.end; ++i)
+      if (m->offload && ps.p->nodes[i].kind == FLYX_NODE_RUN && m->offload->wraps_node(size_t(ps.p->nodes[i].block)))
+        ++out.leased[k];
+    out.need_loop[k] = sp.kind == FLYX_RES_STEP_LAYER &&
+                       node_op(m, ps.p->nodes[sp.anchor], ps.p->block[sp.anchor], ps.rows, ps.rows).has_loop;
+    out.first_need[k] = out.needs.size();
+    for (int j = 0; j < subs; ++j) {
+      size_t need = 0;
+      bool runs = false;
+      for (size_t i = sp.begin; i < sp.end; ++i) {
+        if (last_row_head(ps.p->nodes[i], ps.p->block[i]) && j + 1 != subs) continue;
+        runs = true;
+        need = std::max(need, node_op(m, ps.p->nodes[i], ps.p->block[i], sub[size_t(j)].rows, ps.rows).bytes);
+      }
+      if (runs) out.needs.push_back({sp.kind, sp.visit, j, need});
+    }
+    out.need_count[k] = out.needs.size() - out.first_need[k];
+  }
+  return out;
+}
+
+// The step `sp` opens next: needs[cursor], which the traversal consumes in order (the list its admission checked).
+const paged::StepNeed& take_need(const PrefillSteps& steps, size_t* cursor, const StepSpan& sp, int slice) {
+  if (*cursor >= steps.needs.size())
+    throw std::logic_error("cuda: prefill steps: a step past the pass's list");
+  const paged::StepNeed& need = steps.needs[(*cursor)++];
+  if (need.kind != sp.kind || need.visit != sp.visit || need.slice != slice)
+    throw std::logic_error("cuda: prefill steps: the traversal opens a step its list has elsewhere");
+  return need;
+}
+
 void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   auto* s = ps.s;
   cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s->st, &cs);
   const bool prof = s->profile && cs == cudaStreamCaptureStatusNone && begin == 0;
   const size_t nn = end - begin;
+  // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
+  // checkpoint (the drafter's context of the row before it is the residual of every block).
+  auto skipped = [&](size_t i) {
+    const flyx_node& nd = ps.p->nodes[i];
+    return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
+           s->pass_snap < 0;
+  };
+  // The pass's steps, planned once for its nodes (a round runs in none) and admitted against the matching plan's before
+  // any of the pass's work -- its stagings, a QSA flush, the scope's tail preload and first pulls, a kernel: a refusal
+  // starts nothing (PagedPassScope::admit).
+  PrefillSteps steps;
+  if (!ps.round) {
+    std::vector<char> skips(end - begin, 0);
+    for (size_t i = begin; i < end; ++i) skips[i - begin] = skipped(i);
+    steps = pass_prefill_steps(ps, begin, end, skips);
+  }
+  auto* bm = const_cast<flyx_bmodel*>(s->m);
+  paged::PassAdmission admission = paged::PagedPassScope::admit(bm, ps.rows, 0, /*layer_major=*/false, !ps.round, s,
+                                                                /*aligned_slices=*/true, steps.needs);
   if (prof)
     while (s->prof_ev.size() < nn + 1) {
       cudaEvent_t e;
@@ -515,13 +886,6 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     if (kb.copy_hosted && ps.reads_copy_only(kb) && (ps.rows <= FLYX_MAX_ROWS || s->copy_plan.n == 1))
       for (int c = 0; c < s->copy_plan.n; ++c)
         staged.push_back({kv_idx, true, dma_end, 0, -1, c, copy_items++ % s->copy_ring});
-  };
-  // A prefill pass that samples nothing skips the blocks only the head reads (FLYX_RUN_SAMPLED), unless it keeps a
-  // checkpoint (the drafter's context of the row before it is the residual of every block).
-  auto skipped = [&](size_t i) {
-    const flyx_node& nd = ps.p->nodes[i];
-    return nd.kind == FLYX_NODE_RUN && (nd.arg1 & FLYX_RUN_SAMPLED) && !ps.round && !ps.sample_last &&
-           s->pass_snap < 0;
   };
   for (size_t i = begin; i < end; ++i) {
     if (ps.p->nodes[i].kind != FLYX_NODE_RUN || !ps.p->block[i] || skipped(i)) continue;
@@ -567,6 +931,23 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
   auto next = visits.begin();
   bool skipped_any = false;
+  paged::PagedPassScope paged_pass(std::move(admission), cur.v.L.st, ps.p->temporary, ps.return_to_decode);
+  PagedRowPassScope row_scope(bm, &paged_pass);
+  row_scope.set_tap_program(ps.p);
+  const int zero_first = 0;
+  const int single_rows = ps.rows;
+  row_scope.attach(&res_state, &zero_first, &single_rows, 1);
+  // Every node of a step runs between its begin_step and end_step (step_spans.h): its layer's weights, K/V and
+  // workspace bound for each of them, whatever the program runs between the layer's blocks.
+  size_t need_cursor = 0;
+  bool step_open = false;
+  auto close_step = [&] {
+    paged_pass.issue_next_pull();
+    flush_pending_post_conv(cur, false);
+    paged_pass.end_step();
+    row_scope.on_step_end(0);
+    step_open = false;
+  };
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -577,11 +958,40 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       }
       if (next != visits.end() && i == next->begin) ps.audit->mark(s);
     }
+    const int span = ps.round ? -1 : steps.plan.span_of[i - begin];
+    const StepSpan* sp = span >= 0 ? &steps.plan.spans[size_t(span)] : nullptr;
+    if (sp && begin + sp->begin == i) {
+      // At the step's first node, run or skipped: a plan's step is consumed whatever the pass skips of it.
+      const paged::StepNeed& need = take_need(steps, &need_cursor, *sp, 0);
+      if (!steps.idle[size_t(span)] || paged_pass.plan_active()) {
+        paged_pass.begin_step(need.kind, need.visit, need.slice, need.workspace_bytes);
+        row_scope.bind_step(need.kind, need.visit, need.slice, steps.need_loop[size_t(span)] != 0, &cur);
+        step_open = true;
+      }
+    }
+    const bool closes_step = sp && begin + sp->end == i + 1 && step_open;
     if (skipped(i)) {  // after the audit's edges: a visit begins and ends at its nodes, run or not
       skipped_any = true;
+      if (closes_step) close_step();
       if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
       continue;
     }
+    if (!ps.round) {
+      const NodeOp op = node_op(s->m, nd, blk, ps.rows, ps.enclosing_rows);
+      if (sp) {
+        // In its step, which mapped what its widest node carves: a later node reads the rows the step bound.
+        if (begin + sp->begin != i && row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+      } else if (!op.leave) {
+        paged_pass.map_workspace_only(op.bytes);
+      } else if (row_scope.rows_active()) {
+        cur.v.b.x = cur.res->x_cur;
+      }
+      if (!op.leave)
+        paged_pass.bind_op(s->m, op.op_rows, ps.enclosing_rows, op.kind, op.is_global, op.has_loop, op.moe_experts,
+                           &cur);
+    }
+    if (audit::on())
+      if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, ps.rows);
     const bool takes_pending =
         nd.kind == FLYX_NODE_RUN && blk &&
         (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
@@ -602,31 +1012,45 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     // (a skipped node reads none of what this one would leave for it)
     const bool next_is_run = i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
                              ps.p->block[i + 1] != nullptr && !skipped(i + 1);
+    const bool next_streamed =
+        next_is_run &&
+        ((s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block))) ||
+         (paged::has_paged_weights(s->m) && !paged::is_paged_block_dense_resident(s->m, ps.p->nodes[i + 1].block)));
     cur.next_block = next_is_run ? ps.p->block[i + 1] : nullptr;
     cur.next_fused = next_is_run && ps.p->impl[i + 1] != &kGeneric;
-    cur.next_moe = (next_is_run && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
+    cur.next_moe = (next_is_run && !next_streamed && std::holds_alternative<MoeBlock>(*ps.p->block[i + 1]))
                        ? &std::get<MoeBlock>(*ps.p->block[i + 1])
                        : nullptr;
-    cur.next_attn = (next_is_run && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
+    cur.next_attn = (next_is_run && !next_streamed && std::holds_alternative<RelAttnBlock>(*ps.p->block[i + 1]))
                         ? &std::get<RelAttnBlock>(*ps.p->block[i + 1])
                         : nullptr;
     // The attention whose norm this node's producers may compute (moe_down's NextNorm): a resident one alone, as a
     // streamed attention's weights are its own node's lease (LayerRing::archive), whatever of them the ring takes.
-    const bool next_streamed =
-        next_is_run && s->m->offload && s->m->offload->wraps_node(size_t(ps.p->nodes[i + 1].block));
     cur.next_fused_attn = (next_is_run && !next_streamed && ps.p->impl[i + 1] != &kGeneric &&
                            std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
                               ? &std::get<AttnBlock>(*ps.p->block[i + 1])
                               : nullptr;
     if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
+      auto staged_node = [&] {
+        ps.p->impl[i]->fn(cur, nd, blk);
+        auto& pending = res_state.pending;
+        // The next node may fuse the pending convolution, by which time
+        // another stream is free to reuse this layer's staging slot.
+        if (pending.conv_w && cur.v.b.pending_post_conv_weights &&
+            pending.conv_w != cur.v.b.pending_post_conv_weights) {
+          CK(cudaMemcpyAsync(cur.v.b.pending_post_conv_weights, pending.conv_w,
+                             size_t(s->m->hidden) * pending.conv * sizeof(float), cudaMemcpyDeviceToDevice, cur.v.L.st));
+          pending.conv_w = cur.v.b.pending_post_conv_weights;
+        }
+      };
       if (cur.split) {
         cur.split->begin_layer(cur, nd.block);
-        ps.p->impl[i]->fn(cur, nd, blk);
+        staged_node();
         cur.split->end_layer(cur);
       } else {
         auto lease = s->m->offload->lease_node(nd.block, ps.round, cur.v.L.st);
         lease.wait();
-        ps.p->impl[i]->fn(cur, nd, blk);
+        staged_node();
         lease.release();
       }
     } else if (nd.kind == FLYX_NODE_DRAFT && ps.round && ps.p->adaptive() && ps.accept_width >= 0) {
@@ -635,6 +1059,11 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
       draft_step_range(ps, 0, sequential_draft(ps.p) ? ps.accept_width : ps.p->width);
     } else {
       ps.p->impl[i]->fn(cur, nd, blk);
+    }
+    if (closes_step) {
+      close_step();
+    } else if (nd.kind == FLYX_NODE_LOOP_NEXT) {
+      row_scope.on_step_end(0);
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
@@ -667,7 +1096,7 @@ class ExpertNodeHold {
  public:
   ExpertNodeHold(const Pass& first, const flyx_node& n, const Block* b) {
     const auto* f = n.kind == FLYX_NODE_RUN && b ? std::get_if<MoeBlock>(b) : nullptr;
-    if (!f || first.round) return;
+    if (!f || first.round || !f->paged_groups.empty()) return;
     const auto* offload = first.s->m->offload.get();
     const ColdWorkPlan cold_plan =
         offload ? offload->cold_executor().plan_work(ColdWorkItem{CpuWorkKind::cold_expert, f, first.rows, true})
@@ -702,40 +1131,41 @@ class ExpertNodeHold {
 // A layer-major pass (LayerMajor): every node over the sub-passes in turn, each sub-pass a pass of its own rows at its
 // own position (s->position and s->P moved to it), with its slot of the buffers a node leaves to the next and its own
 // AttnRes counters.  A streamed layer's weights are leased and an offloaded MoE's cold experts staged once a node.
-// The attentions' stagings are ordered node by node, a node's sub-passes in turn, each item copying ahead what was
-// written before its own sub-pass.  A session with pageable K/V (whose GPU tail ring holds a sub-pass's rows) moves
+// The attentions stage after the earlier sub-pass's cache writes. A session with pageable K/V moves
 // each pageable cache's rows of a sub-pass to host memory right after its attention's sub-pass, and stages in turn on
 // the pass's stream (no copy ahead: the next sub-pass's staging reads host memory the flush before it wrote).
 void forward_layer_major(const Pass& ps) {
   auto* s = ps.s;
   const flyx_bmodel* m = s->m;
-  const LayerMajor& lm = m->layer_major;
+  const LayerMajor& lm = layer_major_of(ps.p);
   const cudaStream_t st = ps.v.L.st;
-  const int rows = ps.rows, subs = layer_major_subs(rows, lm.sub_rows), H = m->hidden;
+  const int H = m->hidden, pos0 = s->position, snap = s->pass_snap;
+  const auto first = layer_major_boundaries(ps.rows, lm, pos0);
+  const int subs = int(first.size()) - 1;
   if (subs > lm.slots || !lm.params) throw std::logic_error("cuda: a layer-major pass past its buffers");
-  std::vector<int> first(static_cast<size_t>(subs) + 1);
-  for (int j = 0; j <= subs; ++j) first[size_t(j)] = layer_major_first(rows, subs, j);
-  const int pos0 = s->position;
   DevParams* const P0 = s->P;
   struct Restore {
     flyx_seq* s;
-    int position;
+    int position, snapshot;
     DevParams* P;
     ~Restore() {
       s->position = position;
+      s->pass_snap = snapshot;
       s->P = P;
     }
-  } restore{s, pos0, P0};
+  } restore{s, pos0, snap, P0};
   std::vector<ResState> res(static_cast<size_t>(subs));
   std::vector<Pass> sub(static_cast<size_t>(subs), ps);
   for (int j = 0; j < subs; ++j) {
     Pass& q = sub[size_t(j)];
     q.rows = first[size_t(j) + 1] - first[size_t(j)];
     if (q.rows <= FLYX_MAX_ROWS) throw std::logic_error("cuda: a layer-major sub-pass of a round's rows");
-    q.v.b = layer_major_slot(m, ps.v.b, j, first[size_t(j)]);
+    q.v.b = layer_major_slot(m, lm, ps.v.b, j, first[size_t(j)]);
     q.sample_last = ps.sample_last && j + 1 == subs;
     q.sub = j;
     q.subs = subs;
+    q.enclosing_rows = ps.rows;
+    q.enclosing_position = pos0;
     q.embed_lo = nullptr;
     if (ps.embed_lo) {
       const int lo = ps.embed_lo[j], hi = ps.embed_lo[j + 1];
@@ -747,11 +1177,30 @@ void forward_layer_major(const Pass& ps) {
     if (ps.mtp_pos_3d) q.mtp_pos_3d = ps.mtp_pos_3d + size_t(first[size_t(j)]) * 3;
     res[size_t(j)].x_cur = q.v.b.x;
     q.res = &res[size_t(j)];
-    params_at(P0, lm.params + j, first[size_t(j)], st);  // P at the sub-pass's first row
   }
+  // The pass's steps, planned once for its nodes and sub-passes and admitted against the matching plan's before any of
+  // its work -- the sub-passes' parameters, a staging, an expert hold's copies, the scope's tail preload and first pulls,
+  // a kernel: a refusal starts nothing (PagedPassScope::admit).
+  const PrefillSteps steps = layer_major_prefill_steps(ps, sub);
+  auto* bm = const_cast<flyx_bmodel*>(m);
+  // Manifest multi-slice offsets follow slice_rows(rows, sub_rows) from row 0; an unaligned follow-up turn shifts
+  // slice boundaries, so fall back to direct fixed-VA mapping when pos0 is not alignment-aligned on subs > 1.
+  const bool aligned_slices = (subs <= 1) || (pos0 % lm.alignment == 0);
+  paged::PassAdmission admission = paged::PagedPassScope::admit(bm, ps.rows, lm.sub_rows, /*layer_major=*/true,
+                                                                /*active=*/true, s, aligned_slices, steps.needs);
+  // A step leases at most one streamed node around its sub-passes (two leases at once could each wait on a ring slot
+  // the other holds); a step of more runs its nodes node by node outside every step, which a plan does not take.
+  for (size_t k = 0; k < steps.plan.spans.size(); ++k)
+    if (steps.leased[k] > 1 && admission.plan_active())
+      throw std::logic_error("cuda: a layer-major step of " + std::to_string(steps.leased[k]) +
+                             " streamed nodes under a published plan");
+  for (int j = 0; j < subs; ++j) params_at(P0, lm.params + j, first[size_t(j)], st);  // P at each sub-pass's first row
   auto at = [&](int j) {
     s->position = pos0 + first[size_t(j)];
     s->P = lm.params + j;
+    // A recurrent layer saves exactly the sub-pass containing the checkpoint. At a cut the next sub-pass
+    // saves its input state, which is the preceding sub-pass's output state.
+    s->pass_snap = snap >= s->position && snap < s->position + sub[size_t(j)].rows ? snap : -1;
   };
   const size_t nodes = ps.p->nodes.size();
   const bool pageable = !s->page_layers.empty();
@@ -771,39 +1220,9 @@ void forward_layer_major(const Pass& ps) {
       s->prof_ev.push_back(e);
     }
   if (prof) CK(cudaEventRecord(s->prof_ev[0], s->st));
-  // The attentions' stagings in the order they read them: node by node, its sub-passes in turn (forward_nodes'
-  // stage_kv at each sub-pass's position and rows; a prefill reads no copy).
-  std::vector<flyx_seq::StageItem> staged;
-  int parity = 0;
-  for (size_t i = 0; i < nodes && !pageable; ++i) {
-    const int kv_idx = kv_of(i);
-    if (kv_idx < 0) continue;
-    const KvBuf& kb = s->kv[size_t(kv_idx)];
-    if (!kb.vk) continue;
-    for (int j = 0; j < subs; ++j) {
-      at(j);
-      const int r = sub[size_t(j)].rows;
-      if (const int windows = s->windows(kb, r)) {
-        const int from = s->window_from(kb), len = s->window_len(kb), end_pos = s->position + r;
-        for (int w = 0; w < windows; ++w) {
-          const int w0 = from + w * len;
-          flyx_seq::StageItem x{kv_idx, false, w0, std::min(end_pos, w0 + len), parity};
-          x.pass_at = s->position;
-          x.pass_params = s->P;
-          staged.push_back(x);
-          parity = kb.wslot[1] >= 0 ? parity ^ 1 : 0;
-        }
-      } else if (!s->reads_direct(kb, r, false)) {
-        flyx_seq::StageItem x{kv_idx, false};
-        x.pass_at = s->position;
-        x.pass_params = s->P;
-        staged.push_back(x);
-      }
-    }
-  }
-  s->position = pos0;
-  s->P = P0;
-  s->stage_begin(std::move(staged), st);
+  // Earlier sub-passes write into the same cache a later one reads. A copy launched ahead on another
+  // stream (including a different staging parity) could read that range before its producer writes it.
+  s->stage_begin({}, st);
   // A MoE node's cold experts start their copies as soon as the MoE node before it let their slots go (after its last
   // sub-pass's use of each), beside the nodes between them: the attention over every sub-pass.
   auto moe_at = [&](size_t from) {
@@ -815,40 +1234,126 @@ void forward_layer_major(const Pass& ps) {
   size_t held = moe_at(0);
   std::unique_ptr<ExpertNodeHold> hold;
   if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
-  for (size_t i = 0; i < nodes; ++i) {
-    const flyx_node& nd = ps.p->nodes[i];
+  int max_sub_rows = 0;
+  std::vector<int> sub_rows_vec(static_cast<size_t>(subs), 0);
+  for (int j = 0; j < subs; ++j) {
+    sub_rows_vec[size_t(j)] = sub[size_t(j)].rows;
+    max_sub_rows = std::max(max_sub_rows, sub[size_t(j)].rows);
+  }
+  paged::PagedPassScope paged_pass(std::move(admission), st, ps.p->temporary, ps.return_to_decode);
+  PagedRowPassScope row_scope(bm, &paged_pass);
+  row_scope.set_tap_program(ps.p);
+  row_scope.attach(res.data(), first.data(), sub_rows_vec.data(), subs);
+  auto takes_pending = [&](size_t i) {
     const Block* blk = ps.p->block[i];
-    const bool takes_pending =
-        nd.kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
-    // The head of the pass's last row: the last sub-pass's.
-    const bool last_only = nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
-    const int flushed_kv = pageable ? kv_of(i) : -1;
-    auto run_subs = [&] {
-      for (int j = last_only ? subs - 1 : 0; j < subs; ++j) {
-        at(j);
-        Pass& cur = sub[size_t(j)];
-        if (!takes_pending) flush_pending_post_conv(cur, true);
-        ps.p->impl[i]->fn(cur, nd, blk);
-        if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
-      }
-    };
-    if (s->m->offload && nd.kind == FLYX_NODE_RUN && s->m->offload->wraps_node(size_t(nd.block))) {
-      auto lease = s->m->offload->lease_node(nd.block, false, st);
+    return ps.p->nodes[i].kind == FLYX_NODE_RUN && blk &&
+           (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+  };
+  auto leased_run = [&](size_t i, const auto& run) {
+    if (i < nodes && m->offload && ps.p->nodes[i].kind == FLYX_NODE_RUN &&
+        m->offload->wraps_node(size_t(ps.p->nodes[i].block))) {
+      auto lease = m->offload->lease_node(ps.p->nodes[i].block, false, st);
       lease.wait();
-      run_subs();
+      run();
       lease.release();
     } else {
-      run_subs();
+      run();
+    }
+  };
+  // A node outside every step, over the sub-passes in turn (the head of the last row: the last sub-pass alone).
+  auto run_free = [&](size_t i) {
+    const flyx_node& nd = ps.p->nodes[i];
+    const Block* blk = ps.p->block[i];
+    const int flushed_kv = pageable ? kv_of(i) : -1;
+    leased_run(i, [&] {
+      for (int j = last_row_head(nd, blk) ? subs - 1 : 0; j < subs; ++j) {
+        at(j);
+        Pass& cur = sub[size_t(j)];
+        const NodeOp op = node_op(m, nd, blk, cur.rows, ps.rows);
+        if (!op.leave) {
+          paged_pass.map_workspace_only(op.bytes);
+          paged_pass.bind_op(m, op.op_rows, ps.rows, op.kind, op.is_global, op.has_loop, op.moe_experts, &cur);
+        } else if (row_scope.rows_active()) {
+          cur.v.b.x = cur.res->x_cur;
+        }
+        if (!takes_pending(i)) flush_pending_post_conv(cur, true);
+        if (audit::on())
+          if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
+        ps.p->impl[i]->fn(cur, nd, blk);
+        if (flushed_kv >= 0) s->flush_page_layer(flushed_kv, s->position, cur.rows);
+        if (nd.kind == FLYX_NODE_LOOP_NEXT) row_scope.on_step_end(j);
+      }
+    });
+  };
+  // A step's nodes, one step a sub-pass that runs any of them (the list's entries, in turn): each sub-pass's nodes
+  // between its begin_step and end_step, the step's one streamed node leased around every sub-pass.
+  size_t need_cursor = 0;
+  auto run_span = [&](size_t k) {
+    const StepSpan& sp = steps.plan.spans[k];
+    size_t leased = nodes;
+    for (size_t i = sp.begin; i < sp.end && steps.leased[k] > 0; ++i)
+      if (m->offload && ps.p->nodes[i].kind == FLYX_NODE_RUN && m->offload->wraps_node(size_t(ps.p->nodes[i].block)))
+        leased = i;
+    leased_run(leased, [&] {
+      const size_t span_needs_end = steps.first_need[k] + steps.need_count[k];
+      for (int j = 0; j < subs; ++j) {
+        if (need_cursor >= span_needs_end || steps.needs[need_cursor].slice != j) continue;
+        at(j);
+        Pass& cur = sub[size_t(j)];
+        const paged::StepNeed& need = take_need(steps, &need_cursor, sp, j);
+        paged_pass.begin_step(need.kind, need.visit, need.slice, need.workspace_bytes);
+        row_scope.bind_step(need.kind, need.visit, need.slice, steps.need_loop[k] != 0, &cur);
+        auto runs_here = [&](size_t i) { return !(last_row_head(ps.p->nodes[i], ps.p->block[i]) && j + 1 != subs); };
+        size_t pull_after = sp.begin;  // the step's last node of its own this sub-pass runs: the next step's pull
+        for (size_t i = sp.begin; i <= sp.last_member; ++i)
+          if (runs_here(i)) pull_after = i;
+        for (size_t i = sp.begin; i < sp.end; ++i) {
+          if (!runs_here(i)) continue;
+          const flyx_node& nd = ps.p->nodes[i];
+          const Block* blk = ps.p->block[i];
+          if (i != sp.begin && row_scope.rows_active()) cur.v.b.x = cur.res->x_cur;
+          const NodeOp op = node_op(m, nd, blk, cur.rows, ps.rows);
+          if (!op.leave)
+            paged_pass.bind_op(m, op.op_rows, ps.rows, op.kind, op.is_global, op.has_loop, op.moe_experts, &cur);
+          if (!takes_pending(i)) flush_pending_post_conv(cur, true);
+          if (audit::on()) {
+            if (nd.kind == FLYX_NODE_TAP) audit::step("tap", nd.block, cur.rows);
+            else if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, cur.rows);
+          }
+          ps.p->impl[i]->fn(cur, nd, blk);
+          if (const int kv = pageable ? kv_of(i) : -1; kv >= 0) s->flush_page_layer(kv, s->position, cur.rows);
+          if (i == pull_after) paged_pass.issue_next_pull();
+        }
+        flush_pending_post_conv(cur, false);
+        paged_pass.end_step();
+        row_scope.on_step_end(j);
+      }
+    });
+  };
+  for (size_t i = 0; i < nodes;) {
+    const int span = steps.plan.span_of[i];
+    size_t to = i + 1;
+    if (span < 0) {
+      run_free(i);
+    } else if (steps.leased[size_t(span)] > 1) {  // no plan (refused above): node by node, as before the steps
+      const StepSpan& sp = steps.plan.spans[size_t(span)];
+      need_cursor += steps.need_count[size_t(span)];
+      for (size_t k = sp.begin; k < sp.end; ++k) run_free(k);
+      to = sp.end;
+    } else {
+      run_span(size_t(span));
+      to = steps.plan.spans[size_t(span)].end;
     }
     s->position = pos0;
     s->P = P0;
-    if (i == held) {
+    if (prof)
+      for (size_t k = i + 1; k <= to; ++k) CK(cudaEventRecord(s->prof_ev[k], s->st));
+    if (held >= i && held < to) {  // the held MoE's last sub-pass ran: the next MoE's experts start their copies
       hold.reset();
-      held = moe_at(i + 1);
+      held = moe_at(to);
       if (held < nodes) hold = std::make_unique<ExpertNodeHold>(sub.front(), ps.p->nodes[held], ps.p->block[held]);
     }
-    if (prof) CK(cudaEventRecord(s->prof_ev[i + 1], s->st));
+    i = to;
   }
   bool expert_work = false;
   for (int j = 0; j < subs; ++j) {
@@ -876,8 +1381,8 @@ void forward_layer_major(const Pass& ps) {
 }  // namespace
 
 void forward(const Pass& ps, int copy_prefix) {
-  const int sub_rows = layer_major_rows_of(ps.p);
-  if (!ps.round && ps.sub < 0 && sub_rows > 0 && ps.rows > sub_rows) return forward_layer_major(ps);
+  const int sub_rows = ps.round ? 0 : layer_major_rows_of(ps.p);
+  if (ps.sub < 0 && sub_rows > 0 && ps.rows > sub_rows) return forward_layer_major(ps);
   forward_nodes(ps, 0, ps.p->nodes.size(), copy_prefix);
 }
 
@@ -984,9 +1489,12 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
         head_idx = ds.head;
         feats_off = ds.feats_offset;
       }
+      float* paged_tap_dst = resolve_paged_tap_write(s->m, ps, n.block, n.arg0);
+      float* tap_dst = paged_tap_dst ? paged_tap_dst : (rv.b.feats + feats_off);
+      const int tap_ld = paged_tap_dst ? s->m->hidden : rv.ld_feats;
+      const int tap_slot = paged_tap_dst ? 0 : n.arg0;
       if (n.arg1 == FLYX_TAP_HC_MEAN) {
-        tap_copy(rv.b.hc_wide, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st,
-                 s->m->need.hc_streams);
+        tap_copy(rv.b.hc_wide, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st, s->m->need.hc_streams);
       } else if (n.arg1 == FLYX_TAP_NORMED) {
         const auto& hb = block<HeadBlock>(s->m, head_idx);
         if (hb.norm.w) {
@@ -996,16 +1504,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
           else
             rmsnorm(rv.b.x, s->m->hidden, hb.norm.w, hb.norm.offset, hb.norm.eps, rv.b.h, s->m->hidden, ps.rows,
                     s->m->hidden, st);
-          tap_copy(rv.b.h, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+          tap_copy(rv.b.h, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
         } else if (residual16(ps)) {
-          tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+          tap_copy(x16_of(rv), s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
         } else {
-          tap_copy(rv.b.x, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+          tap_copy(rv.b.x, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
         }
       } else if (residual16(ps)) {
-        tap_copy(x16_of(rv), s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        tap_copy(x16_of(rv), s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
       } else {
-        tap_copy(rv.b.x, s->m->hidden, rv.b.feats + feats_off, rv.ld_feats, n.arg0, ps.rows, st);
+        tap_copy(rv.b.x, s->m->hidden, tap_dst, tap_ld, tap_slot, ps.rows, st);
       }
       break;
     }
@@ -1052,6 +1560,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       ps.res->loop_n = 0;
       break;
     case FLYX_NODE_LOOP_PRELUDE: {
+      if (ps.res && ps.res->paged_rows) {
+        auto* pr = ps.res->paged_rows;
+        pr->prelude_cur_obj = pr->x_cur_obj;
+        for (int k = 0; k < ps.res->res_n; ++k) pr->prelude_objs[k] = pr->res_objs[k];
+        ps.res->prelude_n = ps.res->res_n;
+        break;
+      }
+      if (!ps.round) {
+        throw std::logic_error("cuda: prefill LOOP_PRELUDE requires paged row_result state (no carried-row slab fallback)");
+      }
       const size_t row_bytes = size_t(ps.rows) * size_t(s->m->hidden) * sizeof(float);
       CK(cudaMemcpyAsync(rv.b.prelude_cur, rv.b.x, row_bytes, cudaMemcpyDeviceToDevice, st));
       if (ps.res->res_n > 0)
@@ -1061,6 +1579,21 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
       break;
     }
     case FLYX_NODE_LOOP_NEXT: {
+      if (ps.res && ps.res->paged_rows) {
+        auto* pr = ps.res->paged_rows;
+        const int skip = ps.res->prelude_n + 1;
+        const int ln = std::max(0, ps.res->res_n - skip);
+        pr->loop_bank_out_obj = pr->x_cur_obj;
+        for (int k = 0; k < ln; ++k) pr->loop_objs[k] = pr->res_objs[skip + k];
+        ps.res->loop_n = ln;
+        pr->x_cur_obj = pr->prelude_cur_obj;
+        for (int k = 0; k < ps.res->prelude_n; ++k) pr->res_objs[k] = pr->prelude_objs[k];
+        ps.res->res_n = ps.res->prelude_n;
+        break;
+      }
+      if (!ps.round) {
+        throw std::logic_error("cuda: prefill LOOP_NEXT requires paged row_result state (no carried-row slab fallback)");
+      }
       const size_t row_bytes = size_t(ps.rows) * size_t(s->m->hidden) * sizeof(float);
       const int skip = ps.res->prelude_n + 1;
       const int ln = std::max(0, ps.res->res_n - skip);
@@ -1078,6 +1611,16 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
     }
     case FLYX_NODE_RES_MIX: {
       const int H = s->m->hidden;
+      if (ps.res && ps.res->paged_rows) {
+        float* cur_x = ps.res->x_cur ? ps.res->x_cur : rv.b.x;
+        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, cur_x, s->m->vec_weights.at(n.arg0), 1,
+                          ps.rows, H, rv.b.h, st);
+        CK(cudaMemcpyAsync(cur_x, rv.b.h, size_t(ps.rows) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
+        break;
+      }
+      if (!ps.round) {
+        throw std::logic_error("cuda: prefill RES_MIX requires paged row_result state (no carried-row slab fallback)");
+      }
       attn_res_mix(rv.b.res_bank, ps.res->res_n, rv.b.x, s->m->vec_weights.at(n.arg0), 1, ps.rows, H, rv.b.h, st);
       CK(cudaMemcpyAsync(rv.b.x, rv.b.h, size_t(ps.rows) * size_t(H) * sizeof(float), cudaMemcpyDeviceToDevice, st));
       break;
@@ -1114,10 +1657,10 @@ namespace {
 // The AttnRes bank's, the prelude's and the loop bank's deepest entries a prefill plan keeps (the counters
 // run_node and the attentions keep: RES_RESET, a pushing attention, LOOP_PRELUDE, LOOP_NEXT): a layer-major pass's
 // slots hold these, not RowNeeds::max_bank.
-void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
+int layer_major_depths(flyx_bmodel* m, const flyx_program& prog, LayerMajor* lm) {
   int res = 0, prelude = 0, loop = 0;
-  for (size_t i = 0; i < p.nodes.size(); ++i) {
-    const flyx_node& n = p.nodes[i];
+  for (int i = 0; i < prog.n_nodes; ++i) {
+    const flyx_node& n = prog.nodes[i];
     if (n.kind == FLYX_NODE_RES_RESET) {
       res = prelude = loop = 0;
     } else if (n.kind == FLYX_NODE_LOOP_PRELUDE) {
@@ -1125,15 +1668,80 @@ void layer_major_depths(const flyx_plan& p, LayerMajor* lm) {
     } else if (n.kind == FLYX_NODE_LOOP_NEXT) {
       loop = std::max(0, res - (prelude + 1));
       res = prelude;
-    } else if (n.kind == FLYX_NODE_RUN && p.block[i]) {
-      if (const auto* a = std::get_if<RelAttnBlock>(p.block[i]); a && a->res_push) ++res;
+    } else if (n.kind == FLYX_NODE_RUN) {
+      std::string err;
+      const Block* block = block_of(m, n, &err);
+      if (!err.empty()) return fail("prefill layout: " + err);
+      if (const auto* a = block ? std::get_if<RelAttnBlock>(block) : nullptr; a && a->res_push) ++res;
     }
     lm->res_depth = std::max(lm->res_depth, res);
     lm->prelude_depth = std::max(lm->prelude_depth, prelude);
     lm->loop_depth = std::max(lm->loop_depth, loop);
   }
+  lm->depths = true;
+  return 0;
+}
+
+bool prefill_sub_rows_valid(int rows, int sub_rows, int alignment) {
+  if (rows <= sub_rows) return true;
+  // Both sides of a cut must use the prefill kernels. An aligned cut may have to move by one
+  // chunk when it would leave a tail on the round kernels.
+  const int minimum = 2 * FLYX_MAX_ROWS + alignment;
+  return sub_rows >= minimum && sub_rows % alignment == 0;
+}
+
+int explicit_prefill_layout(flyx_bmodel* m, const flyx_program& prog, LayerMajor* out) {
+  if (prog.phase != FLYX_PHASE_PREFILL || prog.max_rows < 1 ||
+      prog.n_nodes < 1 || !prog.nodes)
+    return fail("prefill layout: invalid prefill program");
+  if (prog.order == FLYX_PROGRAM_ORDER_PASS_BY_PASS) {
+    if (prog.sub_rows != 0 || prog.max_rows > kMaxPrefillRows)
+      return fail("prefill layout: invalid pass_by_pass width");
+    return 0;
+  }
+  if (prog.order != FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
+    return fail("prefill layout: an explicit order is required");
+  std::string reason;
+  if (!layer_major_model_takes(m, &reason)) return fail("prefill layout: " + reason);
+  if ((m->max_ctx > 0 && prog.max_rows > m->max_ctx) || prog.sub_rows <= 0 || prog.sub_rows > kMaxPrefillRows)
+    return fail("prefill layout: pass exceeds context or sub-pass exceeds kernel row capacity");
+  if (!prefill_sub_rows_valid(prog.max_rows, prog.sub_rows, m->prefill_align))
+    return fail("prefill layout: sub_rows cannot keep both sides of a cut on the prefill kernels and alignment");
+  if (const int rc = layer_major_depths(m, prog, out); rc != 0) return rc;
+  *out = prefill_layout(m, prog.max_rows, prog.sub_rows, *out);
+  return 0;
 }
 }  // namespace
+
+int prefill_workspace_quote(flyx_bmodel* m, const flyx_program* prog, bool assume_ws_in_arena, uint64_t* bytes,
+                          uint64_t* carried_bytes_per_row) {
+  if (!m || !prog || !bytes || !carried_bytes_per_row) return fail("prefill_workspace: missing argument");
+  try {
+    LayerMajor lm;
+    if (const int rc = explicit_prefill_layout(m, *prog, &lm); rc != 0) return rc;
+    // When the active prefill PagedRuntime places per-step workspace inside the streaming arena, that arena
+    // already holds carve_prefill_workspace; lower_prefill only allocates the carried buffers.
+    const bool ws_in_arena =
+        assume_ws_in_arena || (m->paged && m->paged->owns_prefill_workspace_in_arena(prog->max_rows, lm.sub_rows));
+    const size_t layout_bytes = ws_in_arena
+                                    ? prefill_carried_bytes(m, prog->max_rows, lm, carried_bytes_per_row)
+                                    : prefill_layout_bytes(m, prog->max_rows, lm, carried_bytes_per_row);
+    const size_t gran = vmm_supported() ? vmm_granularity() : 1;
+    *bytes = (layout_bytes + gran - 1) / gran * gran;
+    return 0;
+  } catch (const std::exception& e) {
+    return fail_exception(e, "prefill_workspace: ");
+  }
+}
+
+int prefill_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes, uint64_t* carried_bytes_per_row) {
+  return prefill_workspace_quote(m, prog, /*assume_ws_in_arena=*/false, bytes, carried_bytes_per_row);
+}
+
+int prefill_carried_workspace(flyx_bmodel* m, const flyx_program* prog, uint64_t* bytes,
+                              uint64_t* carried_bytes_per_row) {
+  return prefill_workspace_quote(m, prog, /*assume_ws_in_arena=*/true, bytes, carried_bytes_per_row);
+}
 
 int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   // ABI 90 (PR 4): the program names the exact path. 0/auto keeps the backend's old heuristic (default-off
@@ -1142,26 +1750,16 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return fail("lower: no such cold_path");
   if (prog->order < FLYX_PROGRAM_ORDER_AUTO || prog->order > FLYX_PROGRAM_ORDER_LAYER_BY_LAYER)
     return fail("lower: no such order");
-  if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER) {
-    if (prog->phase != FLYX_PHASE_PREFILL)
-      return fail("lower: layer_by_layer order is only valid for prefill programs");
-    if (prog->temporary)
-      return fail("lower: layer_by_layer order is unsupported on temporary prefill plans");
-    if (!layer_major_model_takes(m, nullptr))
-      return fail("lower: layer_by_layer order on a model whose passes run as one");
+  LayerMajor explicit_layout;
+  const bool explicit_layer = prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER;
+  if (!explicit_layer && prog->sub_rows != 0) return fail("lower: sub_rows requires layer_by_layer order");
+  if (explicit_layer) {
+    if (const int rc = explicit_prefill_layout(m, *prog, &explicit_layout); rc != 0) return rc;
   }
   if (prog->cold_path != FLYX_PROGRAM_COLD_AUTO && m->offload) {
-    const OffloadRuntime* o = m->offload.get();
-    const bool mapped = o->maps_experts();
-    const bool hybrid = mapped && o->hybrid();
-    const bool cpu_path = !mapped && o->experts() != nullptr;
-    const bool no_cold = !mapped && !cpu_path;
-    bool ok = false;
-    if (no_cold) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM;
-    if (mapped && !hybrid) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_READS_RAM;
-    if (hybrid) ok = prog->cold_path == FLYX_PROGRAM_COLD_GPU_AND_CPU;
-    if (cpu_path) ok = prog->cold_path == FLYX_PROGRAM_COLD_CPU;
-    if (!ok) return fail("lower: cold_path the loaded model does not execute");
+    const int cold = loaded_cold_path(m);
+    const int allowed = cold == FLYX_PROGRAM_COLD_AUTO ? FLYX_PROGRAM_COLD_GPU_READS_RAM : cold;
+    if (prog->cold_path != allowed) return fail("lower: cold_path the loaded model does not execute");
   }
   if (prog->phase == FLYX_PHASE_VISION) {
     if (prog->max_rows < 1 || prog->n_nodes < 1) return fail("lower: bad vision program");
@@ -1195,20 +1793,22 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     return 0;
   }
   // A layer-major prefill pass (LayerMajor) holds more rows: its sub-passes are kMaxPrefillRows at most.
-  // A temporary plan (a prefill loan's) runs its passes as one unless explicitly rejected above.
-  // ABI 90 explicit order overrides the option: pass_by_pass forces one pass, layer_by_layer requires model support.
+  // An explicit order overrides the legacy option. Explicit layer-major plans keep their exact layout
+  // alongside shared legacy buffers so lowering or running another plan cannot reconfigure them.
   const bool layer_major_auto = prog->phase == FLYX_PHASE_PREFILL && !prog->temporary && layer_major_takes(m, nullptr);
   const bool layer_major = prog->phase == FLYX_PHASE_PREFILL &&
                            (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER ||
                             (prog->order == FLYX_PROGRAM_ORDER_AUTO && layer_major_auto));
-  const bool layered =
-      layer_major && (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER || layer_major_sub_rows(m) > 0);
+  const int legacy_sub_rows = layer_major_sub_rows(m);
+  const bool layered = layer_major && (explicit_layer || legacy_sub_rows > 0);
+  if (!explicit_layer && layered && !prefill_sub_rows_valid(prog->max_rows, legacy_sub_rows, m->prefill_align))
+    return fail("lower: prefill_layer_major sub-pass width does not fit the recurrence alignment");
   if (prog->phase == FLYX_PHASE_PREFILL && !layered && prog->max_rows > kMaxPrefillRows)
     return fail("prefill passes of " + std::to_string(prog->max_rows) + " rows: the CUDA backend's passes take " +
                 std::to_string(kMaxPrefillRows) + " at most (--prefill-chunk 1 to " + std::to_string(kMaxPrefillRows) +
                 ")");
   if (prog->max_rows < 1 || (prog->phase == FLYX_PHASE_ROUND && prog->max_rows > m->wide_rows) ||
-      prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows))
+      (!explicit_layer && prog->max_rows > (layered ? kMaxLayerMajorRows : kMaxPrefillRows)))
     return fail("bad row count");
   // A wide round (more rows than FLYX_MAX_ROWS): given drafts in a chain or a tree, the generic regions on every row's
   // 1..16-row bits (Launch::round_rows).
@@ -1218,6 +1818,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   p->phase = prog->phase;
   p->width = prog->width;
   p->max_rows = prog->max_rows;
+  p->temporary = prog->temporary != 0;
+  p->pass_by_pass = prog->order == FLYX_PROGRAM_ORDER_PASS_BY_PASS;
   p->nodes.assign(prog->nodes, prog->nodes + prog->n_nodes);
   std::map<std::string, int> used;
   int most = 0;  // drafts the round may verify: up to a full round of given ones, else what its drafter proposes
@@ -1330,12 +1932,22 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     // A temporary plan (a prefill loan's) has row buffers of its own: growing the shared ones while sessions live would
     // keep the old pieces mapped beside the new until every session let go of them (ensure_prefill_rows).  It is not
     // one of prefill_plans: the shared buffers' rows are the other plans'.
-    if (prog->temporary) {
-      if (const int rc = alloc_loan_prefill(m, p.get(), prog->max_rows); rc != 0) return rc;
+    if (prog->temporary || explicit_layer) {
+      p->owned_layer_major = explicit_layout;
+      if (const int rc = alloc_prefill_buffers(m, p.get(), prog->max_rows); rc != 0) return rc;
+      if (!p->temporary) {
+        try {
+          std::lock_guard<std::mutex> lock(m->prefill_mu);
+          m->owned_prefill_widths.insert(explicit_layout.sub_rows ? explicit_layout.sub_rows : p->max_rows);
+        } catch (const std::exception& e) {
+          free_prefill_buffers(m, p.get());
+          return fail_exception(e, "lower: remember prefill sub-pass width: ");
+        }
+      }
     } else {
       if (layer_major) {
         LayerMajor depths = m->layer_major;
-        layer_major_depths(*p, &depths);
+        if (const int rc = layer_major_depths(m, *prog, &depths); rc != 0) return rc;
         if (depths.res_depth != m->layer_major.res_depth || depths.prelude_depth != m->layer_major.prelude_depth ||
             depths.loop_depth != m->layer_major.loop_depth) {
           std::lock_guard<std::mutex> lock(m->prefill_mu);
@@ -1350,14 +1962,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
         if (!layer_major_takes(m, &why))
           std::fprintf(stderr, "flyx-cuda: prefill passes run as one, not layer-major: %s\n", why.c_str());
       }
-      const std::optional<bool> force_lm =
-          prog->order == FLYX_PROGRAM_ORDER_AUTO
-              ? std::nullopt
-              : std::optional<bool>(prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER);
+      const std::optional<bool> force_lm = p->pass_by_pass ? std::optional<bool>(false) : std::nullopt;
       if (const int rc = ensure_prefill_rows(m, prog->max_rows, force_lm); rc != 0) return rc;
-      if (prog->order == FLYX_PROGRAM_ORDER_LAYER_BY_LAYER && !m->prefill_lm_active)
-        return fail("lower: layer_by_layer order did not activate layer-major prefill buffers for max_rows=" +
-                    std::to_string(prog->max_rows));
       if (m->verbose && m->layer_major.sub_rows)
         std::fprintf(stderr,
                      "flyx-cuda: prefill passes of up to %d rows layer-major in sub-passes of %d rows (banks %d/%d/%d)\n",
@@ -1390,8 +1996,14 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
 
 void plan_free(flyx_plan* p) {
   if (p && p->phase == FLYX_PHASE_ROUND) forget_graphs(p->m, p);
-  if (p && p->loan_alloc) {
-    free_loan_prefill(p->m, p);
+  if (p && p->owned_prefill_alloc) {
+    if (!p->temporary) {
+      const int width = p->owned_layer_major.sub_rows ? p->owned_layer_major.sub_rows : p->max_rows;
+      std::lock_guard<std::mutex> lock(p->m->prefill_mu);
+      auto& widths = p->m->owned_prefill_widths;
+      if (const auto at = widths.find(width); at != widths.end()) widths.erase(at);
+    }
+    free_prefill_buffers(p->m, p);
   } else if (p && p->phase == FLYX_PHASE_PREFILL && p->m) {  // the buffers keep its rows until a narrower plan is lowered
     std::lock_guard<std::mutex> lock(p->m->prefill_mu);
     if (const auto it = p->m->prefill_plans.find(p->max_rows); it != p->m->prefill_plans.end())

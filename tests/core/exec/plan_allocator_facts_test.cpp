@@ -1,0 +1,1463 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// PlanAllocator's bound-state facts (ActiveWeightLayout), compile-key correspondence, failure classes and epoch, and
+// the loop's single snapshot producer (a prompt's host-tier facts copied, a decode round's never), on a mock backend (pure CPU, no CUDA); the live-budget check of every prefill
+// bind (no exemption for the planner's own walk, cache hits and the fast path included, no query on steady decode);
+// and plan::project_pass_walk_plan: decisions carried by stable key (reordered or resized manifests), the session's
+// host-tier facts, plans without a manifest, and the bound layout's hash.
+#include <algorithm>
+#include <cstdio>
+#include <memory>
+#include <optional>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include "core/exec/execution_loop.h"
+#include "core/exec/plan_allocator.h"
+#include "core/interfaces/resource_manifest.h"
+#include "core/plan/hand_plan.h"
+#include "core/plan/resource_walk.h"
+#include "core/plan/unified_planner.h"
+#include "core/plan/walk_projection.h"
+#include "flyx/backend_abi.h"
+
+namespace {
+
+using namespace flyx;
+using namespace flyx::interfaces;
+using namespace flyx::plan;
+using namespace flyx::exec;
+
+int g_checks = 0;
+int g_fails = 0;
+
+void check_impl(bool ok, const char* expr, int line) {
+  ++g_checks;
+  if (!ok) {
+    ++g_fails;
+    std::fprintf(stderr, "FAIL plan_allocator_facts_test.cpp:%d: %s\n", line, expr);
+  }
+}
+
+#define CHECK(expr) check_impl(!!(expr), #expr, __LINE__)
+
+constexpr int kExperts = 4;
+constexpr uint64_t kMiB = 1ull << 20;
+constexpr int64_t kCtx = 8192;
+
+uint32_t bit(ObjectKind k) { return 1u << uint32_t(k); }
+const uint32_t kWeightBits = bit(ObjectKind::embed_weights) | bit(ObjectKind::dense_weights) |
+                             bit(ObjectKind::expert_group) | bit(ObjectKind::head_weights);
+
+struct Ids {
+  int embed = -1, dense = -1, head = -1, kv = -1, rows = -1;
+  int exp[kExperts] = {-1, -1, -1, -1};
+};
+
+bool g_session_scoped_experts = false;  // a manifest whose expert objects are not shared: their class is unprovable
+
+// One layer (dense + 4 experts), embed/head, one visit's K/V and the row results.
+ResourceManifest tiny_manifest(const ManifestRequest& req, Ids* ids_out = nullptr) {
+  ResourceManifest m;
+  m.visits = 1;
+  const int rows = std::max(req.rows, 1);
+  const int64_t ctx = std::max<int64_t>(req.context, req.pos_begin + rows);
+  auto add = [&](const char* name, ObjectKind kind, ObjectOwner owner, uint64_t bytes, int part = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = owner;
+    o.part = part;
+    o.bytes = bytes;
+    o.persistent = kind == ObjectKind::kv_exact;
+    if (kind == ObjectKind::expert_group) {
+      o.expert_first = uint32_t(part);
+      o.expert_count = 1;
+    }
+    return m.add_object(std::move(o));
+  };
+  Ids ids;
+  ids.embed = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 4 * kMiB);
+  ids.dense = add("L0.dense", ObjectKind::dense_weights, {OwnerKind::layer, 0}, 4 * kMiB);
+  for (int e = 0; e < kExperts; ++e) {
+    ids.exp[e] = add("L0.exp", ObjectKind::expert_group, {OwnerKind::layer, 0}, 8 * kMiB, e);
+    if (g_session_scoped_experts) m.objects[size_t(ids.exp[e])].scope = ObjectScope::session;
+  }
+  ids.head = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 4 * kMiB);
+  ids.kv = add("V0.kv", ObjectKind::kv_exact, {OwnerKind::visit, 0}, uint64_t(ctx) * 1024ull);
+  ids.rows = add("rows", ObjectKind::row_result, {OwnerKind::region, 0}, uint64_t(rows) * 8192ull);
+  const uint64_t rb = m.objects[size_t(ids.rows)].bytes;
+  {
+    ResourceStep s;
+    s.kind = StepKind::embed;
+    s.name = "embed";
+    s.rows = rows;
+    s.uses.push_back(StepUse{ids.embed, 0, 4 * kMiB, Access::read});
+    s.uses.push_back(StepUse{ids.rows, 0, rb, Access::write, rb});
+    m.steps.push_back(std::move(s));
+  }
+  {
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.name = "v0";
+    s.visit = 0;
+    s.physical_layer = 0;
+    s.rows = rows;
+    s.uses.push_back(StepUse{ids.rows, 0, rb, Access::read_write, rb});
+    s.uses.push_back(StepUse{ids.dense, 0, 4 * kMiB, Access::read});
+    s.uses.push_back(StepUse{ids.kv, 0, m.objects[size_t(ids.kv)].bytes,
+                             req.pos_begin > 0 ? Access::read_write : Access::write, uint64_t(rows) * 1024ull});
+    for (int e = 0; e < kExperts; ++e) s.uses.push_back(StepUse{ids.exp[e], 0, 8 * kMiB, Access::read});
+    m.steps.push_back(std::move(s));
+  }
+  {
+    ResourceStep s;
+    s.kind = StepKind::head;
+    s.name = "head";
+    s.rows = 1;
+    s.uses.push_back(StepUse{ids.rows, 0, rb, Access::read});
+    s.uses.push_back(StepUse{ids.head, 0, 4 * kMiB, Access::read});
+    m.steps.push_back(std::move(s));
+  }
+  if (ids_out) *ids_out = ids;
+  return m;
+}
+
+Ids tiny_ids() {
+  Ids ids;
+  ManifestRequest mr;
+  mr.context = kCtx;
+  (void)tiny_manifest(mr, &ids);
+  return ids;
+}
+
+uint64_t key_at(int id) {
+  ManifestRequest mr;
+  mr.context = kCtx;
+  return tiny_manifest(mr).objects[size_t(id)].key;
+}
+
+// `m` with its objects listed in the order `order` names (order[i]: the old id of new object i), uses remapped.
+ResourceManifest permuted(const ResourceManifest& m, const std::vector<int>& order) {
+  ResourceManifest out = m;
+  std::vector<int> new_id(m.objects.size(), -1);
+  for (size_t i = 0; i < order.size(); ++i) {
+    out.objects[i] = m.objects[size_t(order[i])];
+    out.objects[i].id = int(i);
+    new_id[size_t(order[i])] = int(i);
+  }
+  for (auto& s : out.steps)
+    for (auto& u : s.uses) u.object = new_id[size_t(u.object)];
+  return out;
+}
+
+std::vector<int> reversed_ids(size_t n) {
+  std::vector<int> v(n);
+  for (size_t i = 0; i < n; ++i) v[i] = int(n - 1 - i);
+  return v;
+}
+
+ResourceManifest reversed_tiny(const ManifestRequest& mr) {
+  const ResourceManifest m = tiny_manifest(mr);
+  return permuted(m, reversed_ids(m.objects.size()));
+}
+
+// The walk a pass of `phase` is bound under (the allocator's contract, default request options).
+WalkOptions contract_options(int phase) {
+  PassWalkContract c;
+  c.phase = phase;
+  return pass_walk_options(c);
+}
+
+// The planner's output fields for a solved walk plan: its manifest and request, its walk under the binding contract,
+// and its key sets (populate_key_sets).
+void attach_solved(UnifiedPlan* p, const ResourceManifest& m, const ManifestRequest& mr) {
+  p->manifest = std::make_shared<ResourceManifest>(m);
+  p->manifest_req = mr;
+  const WalkOptions o = contract_options(p->phase);
+  p->walk_result = walk(m, p->walk_plan, o);
+  p->walk_arena_mask = o.stream_arena_kind_mask;
+  p->walk_include_lent = o.include_lent_in_arena;
+  p->walk_granule_bytes = o.held_granule_bytes;
+  p->resident_keys.clear();
+  p->host_read_keys.clear();
+  p->host_compute_keys.clear();
+  p->off_gpu_keys.clear();
+  for (const auto& o2 : m.objects) {
+    const size_t id = size_t(o2.id);
+    const Keep k = p->walk_plan.keep[id];
+    if (k == Keep::resident) p->resident_keys.insert(o2.key);
+    if (k == Keep::host_read) {
+      p->host_read_keys.insert(o2.key);
+      if (id < p->walk_plan.compute_target.size() && p->walk_plan.compute_target[id] == FLYX_RES_COMPUTE_CPU)
+        p->host_compute_keys.insert(o2.key);
+    }
+    if (k == Keep::host_read || k == Keep::streamed) p->off_gpu_keys.insert(o2.key);
+  }
+}
+
+// The manifest request the allocator builds for a plan of `phase` and pass `rows` at position 0 (no bound model).
+ManifestRequest solved_request(int phase, int rows) {
+  ManifestRequest mr;
+  mr.phase = phase == 1 ? ManifestPhase::decode : ManifestPhase::prefill;
+  mr.rows = phase == 1 ? 1 : rows;
+  mr.pass_rows = mr.rows;
+  mr.round_rows = 1;
+  mr.context = kCtx;
+  return mr;
+}
+
+// A planner-shaped plan: embed/dense/head resident, the listed experts resident, the rest streamed; it carries its
+// manifest, request and walk as the planner's solves do.
+UnifiedPlan make_plan(int phase, int rows, const std::vector<int>& resident_experts, bool kv_resident,
+                      uint64_t layout_hash, bool weights_resident = true, int single_copy_expert = -1) {
+  const ManifestRequest mr = solved_request(phase, rows);
+  Ids ids;
+  const ResourceManifest m = tiny_manifest(mr, &ids);
+  UnifiedPlan p;
+  p.ok = true;
+  p.phase = phase;
+  p.layout_hash = layout_hash;
+  p.shape.rows = rows;
+  p.shape.pass_rows = rows;
+  p.walk_plan = floor_plan(m);
+  auto make_resident = [&](int id) {
+    p.walk_plan.keep[size_t(id)] = Keep::resident;
+    p.resident_keys.insert(m.objects[size_t(id)].key);
+  };
+  if (weights_resident) {
+    make_resident(ids.embed);
+    make_resident(ids.dense);
+    make_resident(ids.head);
+  }
+  for (int e : resident_experts) make_resident(ids.exp[e]);
+  p.walk_plan.keep[size_t(ids.kv)] = kv_resident ? Keep::resident : Keep::streamed;
+  p.walk_plan.keep[size_t(ids.rows)] = phase == 1 ? Keep::lent : Keep::streamed;
+  if (single_copy_expert >= 0) {
+    p.walk_plan.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+    p.walk_plan.ownership[size_t(ids.exp[single_copy_expert])] = OwnershipPolicy::single_copy;
+  }
+  LayerResidency2D lr;
+  lr.physical_layer = 0;
+  lr.resident_experts = int(resident_experts.size());
+  lr.total_experts = kExperts;
+  p.layers = {lr};
+  attach_solved(&p, m, mr);
+  return p;
+}
+
+struct BoundObject {
+  int32_t keep = -1, host_tier = -2, compute_target = -1;
+  uint8_t single_copy = 0;
+};
+
+struct MockBackend {
+  int calls = 0;
+  int fail_next = 0;
+  bool write_mask = false;
+  uint32_t mask_to_write = 0;
+  uint32_t last_phase = 99;
+  int32_t last_pull_ahead = -1, last_stage_ahead = -1;
+  std::unordered_set<uint64_t> bound_resident_weights;  // what the last non-seed plan actually bound
+  std::unordered_map<uint64_t, BoundObject> bound;      // the last plan's objects by key
+};
+
+int mock_set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
+  auto* mock = reinterpret_cast<MockBackend*>(bm);
+  ++mock->calls;
+  if (mock->fail_next > 0) {
+    --mock->fail_next;
+    return -1;
+  }
+  mock->last_phase = plan->phase;
+  mock->last_pull_ahead = plan->pull_ahead;
+  mock->last_stage_ahead = plan->stage_ahead;
+  mock->bound.clear();
+  for (uint32_t i = 0; i < plan->n_objects; ++i) {
+    const flyx_res_object& o = plan->objects[i];
+    mock->bound[o.key] = BoundObject{o.keep, o.host_tier, o.compute_target, o.release_source_on_move};
+  }
+  if (plan->phase != 4u) {
+    mock->bound_resident_weights.clear();
+    for (uint32_t i = 0; i < plan->n_objects; ++i) {
+      const flyx_res_object& o = plan->objects[i];
+      if (o.resident && (kWeightBits & (1u << uint32_t(o.kind))) != 0) mock->bound_resident_weights.insert(o.key);
+    }
+  }
+  if (mock->write_mask && plan->out_active_classes_mask) *plan->out_active_classes_mask = mock->mask_to_write;
+  return 0;
+}
+
+const char* mock_last_error() { return "mock refused the plan"; }
+
+struct Fixture {
+  MockBackend mock;
+  flyx_backend_api api{};
+  PlanAllocator alloc;
+  Fixture() {
+    api.abi_version = FLYX_BACKEND_ABI_VERSION;
+    api.struct_size = sizeof(flyx_backend_api);
+    api.set_resource_plan = mock_set_resource_plan;
+    api.last_error = mock_last_error;
+  }
+  AllocateRequest req(const UnifiedPlan* p, int64_t pos = 0) {
+    AllocateRequest r;
+    r.api = &api;
+    r.bmodel = reinterpret_cast<flyx_bmodel*>(&mock);
+    r.plan = p;
+    r.work.rows = p->phase == 1 ? 1 : std::max(p->shape.rows, 1);
+    r.work.pos_begin = pos;
+    r.work.max_ctx = kCtx;
+    r.work.is_decode_round = p->phase == 1;
+    r.build_manifest = [](const ManifestRequest& mr) { return tiny_manifest(mr); };
+    return r;
+  }
+};
+
+std::unordered_set<uint64_t> resident_keys(const ActiveWeightLayout& w) {
+  std::unordered_set<uint64_t> out;
+  for (const auto& [k, e] : w.resident) out.insert(k);
+  return out;
+}
+
+// A successful publish names exactly the shared weights the backend bound; snapshots and the fast path share it.
+void test_publish_and_pointer_reuse() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xD1, true, /*single_copy_expert=*/0);
+  const uint64_t e0 = f.alloc.epoch();
+  CHECK(f.alloc.active_weights() == nullptr);  // nothing bound yet: unknown
+
+  const PreparedExecution r = f.alloc.prepare(f.req(&d));
+  CHECK(r.ok && !r.already_active && !r.projected);
+  CHECK(f.mock.calls == 1);
+  CHECK(f.alloc.epoch() != e0);
+  const std::shared_ptr<const ActiveWeightLayout> w = f.alloc.active_weights();
+  CHECK(w != nullptr);
+  if (!w) return;
+  CHECK(w->known_classes_mask == kWeightBits);
+  CHECK(w->resident.size() == 5);  // embed, dense, head, experts 0 and 1
+  CHECK(resident_keys(*w) == f.mock.bound_resident_weights);
+  CHECK(w->resident.count(key_at(ids.kv)) == 0);  // session K/V (session 0, legacy key) is never a shared weight
+  CHECK(w->resident.count(key_at(ids.exp[2])) == 0);
+  if (w->resident.count(key_at(ids.exp[0])) && w->resident.count(key_at(ids.exp[1]))) {
+    CHECK(w->resident.at(key_at(ids.exp[0])).bytes == 8 * kMiB);
+    CHECK(w->resident.at(key_at(ids.exp[0])).single_copy);
+    CHECK(!w->resident.at(key_at(ids.exp[1])).single_copy);
+  }
+
+  RuntimeStateSnapshot st;
+  f.alloc.fill_snapshot(&st);
+  CHECK(st.active_weights.get() == w.get());
+  CHECK(st.active_phase == 1);
+  CHECK(st.active_layout_hash == 0xD1);
+  CHECK(st.current_layers.size() == 1);
+
+  // Steady rounds: no publish, the same immutable pointer, the same epoch.
+  const uint64_t e1 = f.alloc.epoch();
+  for (int i = 0; i < 3; ++i) {
+    const PreparedExecution again = f.alloc.prepare(f.req(&d));
+    CHECK(again.ok && again.already_active && !again.cache_hit);
+  }
+  CHECK(f.mock.calls == 1);
+  CHECK(f.alloc.fast_path_skips() == 3);
+  CHECK(f.alloc.active_weights().get() == w.get());
+  CHECK(f.alloc.epoch() == e1);
+}
+
+// A failed set_resource_plan leaves everything unknown (no old phase); publishing the same plan again is a fresh,
+// explicit publish from the compile cache, never the fast path.
+void test_backend_failure_then_same_plan() {
+  Fixture f;
+  const UnifiedPlan a = make_plan(1, 1, {0, 1}, true, 0xA1);
+  const UnifiedPlan b = make_plan(1, 1, {2, 3}, true, 0xB1);
+  CHECK(f.alloc.prepare(f.req(&a)).ok);
+  const uint64_t e1 = f.alloc.epoch();
+
+  f.mock.fail_next = 1;
+  const PreparedExecution fail = f.alloc.prepare(f.req(&b));
+  CHECK(!fail.ok);
+  CHECK(fail.failure == PrepareFailure::backend_unknown);
+  CHECK(fail.error.find("mock refused") != std::string::npos);
+  CHECK(f.alloc.active_weights() == nullptr);
+  CHECK(f.alloc.active_phase() == -1);
+  CHECK(f.alloc.active_layout_hash() == 0);
+  CHECK(f.alloc.active_layers().empty());
+  CHECK(f.alloc.epoch() != e1);
+  RuntimeStateSnapshot st;
+  f.alloc.fill_snapshot(&st);
+  CHECK(st.active_weights == nullptr && st.active_phase == -1 && st.current_layers.empty());
+
+  // The plan bound before the failure is not active any more: preparing it publishes again.
+  const int calls = f.mock.calls;
+  const PreparedExecution back = f.alloc.prepare(f.req(&a));
+  CHECK(back.ok && !back.already_active && back.cache_hit);
+  CHECK(f.mock.calls == calls + 1);
+
+  const PreparedExecution retry = f.alloc.prepare(f.req(&b));
+  CHECK(retry.ok && !retry.already_active && retry.cache_hit);  // compiled once, published twice
+  CHECK(f.alloc.compile_cache_misses() == 2);
+  const auto w = f.alloc.active_weights();
+  CHECK(w && w->resident.count(key_at(tiny_ids().exp[2])) == 1 && w->resident.count(key_at(tiny_ids().exp[0])) == 0);
+}
+
+// A seed (phase 4) moves nothing: it is never the active layout, and it does not change the epoch.
+void test_seed_is_not_bound_state() {
+  Fixture f;
+  const UnifiedPlan home = make_plan(1, 1, {0, 1}, true, 0x5E);
+  AllocateRequest seed = f.req(&home);
+  seed.seed_only = true;
+  const uint64_t e0 = f.alloc.epoch();
+  const PreparedExecution s = f.alloc.prepare(seed);
+  CHECK(s.ok);
+  CHECK(f.mock.last_phase == 4u);
+  CHECK(f.alloc.active_weights() == nullptr);
+  CHECK(f.alloc.active_phase() == -1);
+  CHECK(f.alloc.epoch() == e0);
+  CHECK(f.alloc.last_decode_resident_keys() == home.resident_keys);
+
+  const UnifiedPlan pf = make_plan(0, 512, {2}, true, 0x9F);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  const auto w = f.alloc.active_weights();
+  const uint64_t e1 = f.alloc.epoch();
+  CHECK(w != nullptr);
+  CHECK(f.alloc.prepare(seed).ok);  // seeding again keeps the bound prefill layout
+  CHECK(f.alloc.active_weights().get() == w.get());
+  CHECK(f.alloc.active_phase() == 0);
+  CHECK(f.alloc.epoch() == e1);
+
+  f.mock.fail_next = 1;
+  const PreparedExecution sf = f.alloc.prepare(seed);
+  CHECK(!sf.ok && sf.failure == PrepareFailure::backend_unknown);
+  CHECK(f.alloc.active_weights() == nullptr);  // the backend's state after a failed seed is unknown
+}
+
+// Known-empty vs unknown: an all-streamed bind is known to hold no weight; classes the backend or the manifest cannot
+// vouch for are unknown.
+void test_known_empty_and_unknown_classes() {
+  {
+    Fixture f;
+    const UnifiedPlan streamed = make_plan(0, 512, {}, false, 0xE0, /*weights_resident=*/false);
+    CHECK(f.alloc.prepare(f.req(&streamed)).ok);
+    const auto w = f.alloc.active_weights();
+    CHECK(w != nullptr);
+    CHECK(w && w->resident.empty() && w->known_classes_mask == kWeightBits);
+  }
+  {
+    Fixture f;  // the backend reports it does not manage expert groups through the plan
+    f.mock.write_mask = true;
+    f.mock.mask_to_write = ~bit(ObjectKind::expert_group);
+    const UnifiedPlan d = make_plan(1, 1, {0, 1}, true, 0xE1);
+    CHECK(f.alloc.prepare(f.req(&d)).ok);
+    CHECK(f.alloc.active_weights() == nullptr);
+    CHECK(f.alloc.active_phase() == 1);
+  }
+  {
+    Fixture f;  // the caller's class mask leaves experts out: only the other classes are known
+    const UnifiedPlan d = make_plan(1, 1, {0, 1}, true, 0xE2);
+    AllocateRequest r = f.req(&d);
+    r.active_classes_mask = ~bit(ObjectKind::expert_group);
+    CHECK(f.alloc.prepare(r).ok);
+    const auto w = f.alloc.active_weights();
+    CHECK(w && w->known_classes_mask == (kWeightBits & ~bit(ObjectKind::expert_group)));
+    CHECK(w && w->resident.size() == 3 && w->resident.count(key_at(tiny_ids().exp[0])) == 0);
+  }
+  {
+    Fixture f;  // expert objects that are not shared: their class cannot be proven
+    g_session_scoped_experts = true;
+    const UnifiedPlan d = make_plan(1, 1, {0, 1}, true, 0xE3);
+    CHECK(f.alloc.prepare(f.req(&d)).ok);
+    const auto w = f.alloc.active_weights();
+    CHECK(w && (w->known_classes_mask & bit(ObjectKind::expert_group)) == 0);
+    CHECK(w && w->resident.size() == 3);
+    g_session_scoped_experts = false;
+  }
+}
+
+// Two layouts holding the same number of experts are different bound states (identity, not counts).
+void test_same_count_different_keys() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const UnifiedPlan a = make_plan(1, 1, {0, 1}, true, 0xAA);
+  const UnifiedPlan b = make_plan(1, 1, {2, 3}, true, 0xBB);
+  CHECK(f.alloc.prepare(f.req(&a)).ok);
+  const auto wa = f.alloc.active_weights();
+  const PreparedExecution rb = f.alloc.prepare(f.req(&b));
+  CHECK(rb.ok && !rb.already_active);
+  const auto wb = f.alloc.active_weights();
+  CHECK(f.mock.calls == 2);
+  CHECK(wa && wb && wa->resident.size() == wb->resident.size());
+  CHECK(wa && wa->resident.count(key_at(ids.exp[0])) == 1 && wa->resident.count(key_at(ids.exp[2])) == 0);
+  CHECK(wb && wb->resident.count(key_at(ids.exp[2])) == 1 && wb->resident.count(key_at(ids.exp[0])) == 0);
+  CHECK(wb && resident_keys(*wb) == f.mock.bound_resident_weights);
+}
+
+// The fast path ends at an external publish, and every compile input outside the plan is part of the key.
+void test_fast_path_and_compile_key() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0}, false, 0xC0);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  CHECK(f.alloc.prepare(f.req(&pf)).already_active);
+  CHECK(f.mock.calls == 1);
+
+  const uint64_t e = f.alloc.epoch();
+  f.alloc.invalidate();  // Engine::publish_* bound something else
+  CHECK(f.alloc.epoch() != e);
+  CHECK(f.alloc.active_weights() == nullptr);
+  const PreparedExecution re = f.alloc.prepare(f.req(&pf));
+  CHECK(re.ok && !re.already_active && re.cache_hit);
+  CHECK(f.mock.calls == 2);
+
+  const uint64_t misses = f.alloc.compile_cache_misses();
+  AllocateRequest r = f.req(&pf);
+  r.include_lent_in_arena = false;
+  CHECK(f.alloc.prepare(r).cache_hit == false);
+  r = f.req(&pf);
+  r.held_granule_bytes = 4ull << 20;
+  CHECK(f.alloc.prepare(r).cache_hit == false);
+  r = f.req(&pf);
+  r.active_classes_mask = ~bit(ObjectKind::graph);
+  CHECK(f.alloc.prepare(r).cache_hit == false);
+  CHECK(f.alloc.compile_cache_misses() == misses + 3);
+
+  // Decode: the round width shapes the manifest request.
+  const UnifiedPlan d = make_plan(1, 1, {0}, true, 0xC1);
+  AllocateRequest dr = f.req(&d);
+  CHECK(f.alloc.prepare(dr).ok);
+  dr.work.round_width = 3;
+  const PreparedExecution wide = f.alloc.prepare(dr);
+  CHECK(wide.ok && !wide.already_active && !wide.cache_hit);
+
+  // A new seeded pinned key changes the allocator's compile inputs: no stale fast path or cache hit.
+  const uint64_t v = f.alloc.inputs_version();
+  f.alloc.seed_session_keys({key_at(tiny_ids().exp[3])}, {});
+  CHECK(f.alloc.inputs_version() != v);
+  const PreparedExecution after_seed = f.alloc.prepare(dr);
+  CHECK(after_seed.ok && !after_seed.already_active && !after_seed.cache_hit);
+  CHECK(f.alloc.prepare(dr).already_active);
+}
+
+// Position-invariant passes (all K/V resident) share one compiled entry and stay active across chunks; passes that
+// stream K/V compile per position.
+void test_pos_invariance() {
+  Fixture f;
+  const UnifiedPlan inv = make_plan(0, 512, {0}, /*kv_resident=*/true, 0x11);
+  CHECK(f.alloc.prepare(f.req(&inv, 0)).ok);
+  const PreparedExecution next = f.alloc.prepare(f.req(&inv, 512));
+  CHECK(next.ok && next.already_active);
+  CHECK(f.mock.calls == 1);
+
+  Fixture g;
+  const UnifiedPlan var = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x12);
+  CHECK(g.alloc.prepare(g.req(&var, 0)).ok);
+  const PreparedExecution moved = g.alloc.prepare(g.req(&var, 512));
+  CHECK(moved.ok && !moved.already_active && !moved.cache_hit);
+  CHECK(g.mock.calls == 2);
+  CHECK(g.alloc.compile_cache_misses() == 2);
+}
+
+// A pass projected from another shape's plan names its own layout and is re-checked against its pass budget before
+// the backend is touched; a refusal changes nothing (the caller may recompute once).
+void test_projection_budget_recheck() {
+  Fixture f;
+  const UnifiedPlan base = make_plan(0, 1024, {0, 1}, false, 0xBA5E);
+  CHECK(f.alloc.prepare(f.req(&base)).ok);
+  const auto w_before = f.alloc.active_weights();
+  const uint64_t e_before = f.alloc.epoch();
+  const int calls = f.mock.calls;
+
+  UnifiedPlan chunk = base;
+  chunk.shape.rows = 512;
+  chunk.shape.pass_rows = 512;
+  chunk.walk_plan.keep.clear();  // another shape: project by object key
+
+  PrefillBudgets tight;
+  tight.device_bytes = 1;
+  PrefillBudgets roomy;
+  roomy.device_bytes = 1ull << 40;
+  HandPlanShape asked{};
+  AllocateRequest r = f.req(&chunk, 1024);
+  r.budget_for_shape = [&](const HandPlanShape& sh) -> std::optional<PrefillBudgets> {
+    asked = sh;
+    return tight;
+  };
+  const PreparedExecution refused = f.alloc.prepare(r);
+  CHECK(!refused.ok);
+  CHECK(refused.failure == PrepareFailure::rejected);
+  CHECK(asked.rows == 512);
+  CHECK(f.mock.calls == calls);
+  CHECK(f.alloc.active_weights().get() == w_before.get());
+  CHECK(f.alloc.epoch() == e_before);
+  CHECK(f.alloc.active_layout_hash() == 0xBA5E);
+
+  r.budget_for_shape = [&](const HandPlanShape&) -> std::optional<PrefillBudgets> { return roomy; };
+  const PreparedExecution ok = f.alloc.prepare(r);
+  CHECK(ok.ok && ok.projected && ok.cache_hit);  // compiled by the refused attempt, re-checked now
+  CHECK(ok.layout_hash != 0xBA5E);
+  CHECK(f.alloc.active_layout_hash() == ok.layout_hash);
+  const auto w = f.alloc.active_weights();
+  CHECK(w && w->resident.size() == 5 && resident_keys(*w) == f.mock.bound_resident_weights);
+
+  // A cached projected entry is re-checked on every publish (budgets move with other sessions).
+  f.alloc.invalidate();
+  r.budget_for_shape = [&](const HandPlanShape&) -> std::optional<PrefillBudgets> { return tight; };
+  const PreparedExecution later = f.alloc.prepare(r);
+  CHECK(!later.ok && later.failure == PrepareFailure::rejected && later.cache_hit);
+}
+
+// The loop's snapshot: engine facts from the callback, every allocator field from the allocator alone.
+void test_single_snapshot_producer() {
+  Fixture f;
+  const UnifiedPlan d = make_plan(1, 1, {0, 1}, true, 0x77);
+  CHECK(f.alloc.prepare(f.req(&d)).ok);
+  LoopContext ctx;
+  ctx.allocator = &f.alloc;
+  ctx.snapshot_state = [](const WorkBatch&) {
+    RuntimeStateSnapshot st;
+    st.budgets.device_bytes = 123;
+    st.active_phase = 7;  // an engine-side guess never survives
+    st.session_resident_keys = {42};
+    return st;
+  };
+  WorkBatch work;
+  work.is_decode_round = true;
+  const RuntimeStateSnapshot st = snapshot_runtime_state(ctx, work);
+  CHECK(st.budgets.device_bytes == 123);
+  CHECK(st.session_resident_keys.count(42) == 1);
+  CHECK(st.active_phase == 1);
+  CHECK(st.active_layout_hash == 0x77);
+  CHECK(st.active_weights.get() == f.alloc.active_weights().get());
+  CHECK(st.prev_decode_resident_keys == d.resident_keys);
+
+  f.alloc.invalidate();
+  const RuntimeStateSnapshot st2 = snapshot_runtime_state(ctx, work);
+  CHECK(st2.active_phase == -1);
+  CHECK(st2.active_weights == nullptr);
+  CHECK(st2.current_layers.empty());
+}
+
+// The host-tier facts a prompt's solve prices with (RuntimeStateSnapshot::session_pinned_keys,
+// other_phase_off_gpu_keys): the allocator's own sets at the snapshot, copied, so a later seed, publish or clear()
+// never moves them under a snapshot already taken; a decode round's snapshot copies neither (empty, whatever the
+// engine callback or a reused snapshot held).
+void test_prefill_facts_snapshot() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  const uint64_t k0 = key_at(ids.exp[0]), k1 = key_at(ids.exp[1]), k2 = key_at(ids.exp[2]), k3 = key_at(ids.exp[3]);
+  f.alloc.seed_session_keys({k2}, {k0});
+
+  RuntimeStateSnapshot dec;
+  dec.session_pinned_keys = {99};
+  dec.other_phase_off_gpu_keys = {98};
+  f.alloc.fill_snapshot(&dec);  // the default: a decode round's
+  CHECK(dec.session_pinned_keys.empty() && dec.other_phase_off_gpu_keys.empty());
+
+  RuntimeStateSnapshot a;
+  f.alloc.fill_snapshot(&a, /*include_prefill_facts=*/true);
+  CHECK(a.session_pinned_keys == f.alloc.session_pinned_keys());
+  CHECK(a.session_pinned_keys == std::unordered_set<uint64_t>{k2});
+  CHECK(a.other_phase_off_gpu_keys == std::unordered_set<uint64_t>{k0});
+
+  // The loop's producer: a prompt's work gets the facts, a decode round's never does (an engine guess never survives).
+  LoopContext ctx;
+  ctx.allocator = &f.alloc;
+  ctx.snapshot_state = [](const WorkBatch&) {
+    RuntimeStateSnapshot st;
+    st.session_pinned_keys = {7};
+    st.other_phase_off_gpu_keys = {8};
+    return st;
+  };
+  WorkBatch prompt;
+  prompt.rows = 512;
+  WorkBatch round;
+  round.is_decode_round = true;
+  const RuntimeStateSnapshot ps = snapshot_runtime_state(ctx, prompt);
+  CHECK(ps.session_pinned_keys == a.session_pinned_keys && ps.other_phase_off_gpu_keys == a.other_phase_off_gpu_keys);
+  for (int i = 0; i < 3; ++i) {
+    const RuntimeStateSnapshot ds = snapshot_runtime_state(ctx, round);
+    CHECK(ds.session_pinned_keys.empty() && ds.other_phase_off_gpu_keys.empty());
+  }
+
+  // Across rounds: a later seed changes the allocator, never a snapshot already taken.
+  f.alloc.seed_session_keys({k3}, {});
+  CHECK(a.session_pinned_keys == std::unordered_set<uint64_t>{k2});
+  RuntimeStateSnapshot b;
+  f.alloc.fill_snapshot(&b, true);
+  CHECK(b.session_pinned_keys == (std::unordered_set<uint64_t>{k2, k3}));
+  CHECK(b.other_phase_off_gpu_keys == std::unordered_set<uint64_t>{k0});
+
+  // A publish whose plan reads expert 1 in place pins it (prepare's commit swaps the set): the snapshots stand.
+  UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x5A);
+  pf.walk_plan.keep[size_t(ids.exp[1])] = Keep::host_read;
+  const ResourceManifest solved = *pf.manifest;
+  const ManifestRequest solved_mr = pf.manifest_req;
+  attach_solved(&pf, solved, solved_mr);
+  CHECK(f.alloc.prepare(f.req(&pf)).ok);
+  CHECK(f.alloc.session_pinned_keys().count(k1) == 1);
+  CHECK(a.session_pinned_keys == std::unordered_set<uint64_t>{k2});
+  CHECK(b.session_pinned_keys == (std::unordered_set<uint64_t>{k2, k3}));
+  RuntimeStateSnapshot c;
+  f.alloc.fill_snapshot(&c, true);
+  CHECK(c.session_pinned_keys == f.alloc.session_pinned_keys() && c.session_pinned_keys.count(k1) == 1);
+
+  // clear() drops the allocator's sets; the snapshots own theirs (nothing dangles).
+  f.alloc.clear();
+  CHECK(b.session_pinned_keys.size() == 2 && b.other_phase_off_gpu_keys.count(k0) == 1);
+  CHECK(c.session_pinned_keys.count(k1) == 1);
+  RuntimeStateSnapshot d;
+  f.alloc.fill_snapshot(&d, true);
+  CHECK(d.session_pinned_keys.empty() && d.other_phase_off_gpu_keys.empty());
+}
+
+constexpr size_t kNpos = std::string::npos;
+
+uint64_t need_device(const WalkResult& w) {
+  return w.held_peak_bytes > 0 ? w.held_peak_bytes : (w.arena_peak_bytes > 0 ? w.arena_peak_bytes : w.peak_bytes);
+}
+
+// A live-budget callback that counts its queries.
+struct BudgetProbe {
+  int queries = 0;
+  std::optional<PrefillBudgets> answer;
+  HandPlanShape last{};
+  BudgetForShapeQueryFn fn() {
+    return [this](const HandPlanShape& s) {
+      ++queries;
+      last = s;
+      return answer;
+    };
+  }
+};
+
+PrefillBudgets device_budget(uint64_t bytes) {
+  PrefillBudgets b;
+  b.device_bytes = bytes;
+  return b;
+}
+
+// The WalkSource PlanAllocator builds for a plan.
+WalkSource source_of(const UnifiedPlan& p, const HandPlan* manual = nullptr) {
+  WalkSource s;
+  s.phase = p.phase;
+  s.walk_plan = &p.walk_plan;
+  s.manifest = p.manifest.get();
+  s.layout_hash = p.layout_hash;
+  s.shape = p.shape;
+  s.kv_indexed = p.kv_indexed;
+  s.resident_keys = &p.resident_keys;
+  s.host_read_keys = &p.host_read_keys;
+  s.host_compute_keys = &p.host_compute_keys;
+  s.off_gpu_keys = &p.off_gpu_keys;
+  s.hand_plan = manual;
+  return s;
+}
+
+int id_of_key(const ResourceManifest& m, uint64_t key) {
+  for (const auto& o : m.objects)
+    if (o.key == key) return o.id;
+  return -1;
+}
+
+// The planner's own walk over the live budget is refused like any other: there is no exemption for a walk the planner
+// chose over budget. Device, pinned and private RAM are each checked; nothing is published until it fits.
+void test_planner_own_walk_over_budget_refused() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0, 1}, /*kv_resident=*/false, 0xF1);
+  const WalkResult& wr = pf.walk_result;
+  const uint64_t need = need_device(wr);
+  CHECK(need > 0 && wr.host_peak_bytes > 0);
+  if (need == 0 || wr.host_peak_bytes == 0) return;
+  BudgetProbe probe;
+  PrefillBudgets b = device_budget(need - 1);
+  probe.answer = b;
+  AllocateRequest r = f.req(&pf);
+  r.budget_for_shape = probe.fn();
+  const uint64_t e0 = f.alloc.epoch();
+  const PreparedExecution over = f.alloc.prepare(r);
+  CHECK(!over.ok && over.failure == PrepareFailure::rejected && over.budget_checked);
+  CHECK(!over.projected && !over.retiered && over.projection == ProjectionSource::own);  // the planner's own walk
+  CHECK(over.error.find("exceeds the live budgets") != kNpos);
+  CHECK(probe.queries == 1 && probe.last.rows == 512);
+  CHECK(f.mock.calls == 0 && f.alloc.epoch() == e0 && f.alloc.active_weights() == nullptr);
+
+  b.device_bytes = need;
+  b.pinned_bytes = wr.host_peak_bytes - 1;
+  probe.answer = b;
+  CHECK(f.alloc.prepare(r).failure == PrepareFailure::rejected);
+  b.pinned_bytes = wr.host_peak_bytes;
+  b.ram_bytes = wr.host_peak_bytes + wr.private_pageable_bytes - 1;
+  probe.answer = b;
+  CHECK(f.alloc.prepare(r).failure == PrepareFailure::rejected);
+  CHECK(f.mock.calls == 0 && f.alloc.epoch() == e0);
+
+  b.ram_bytes += 1;  // at the limit: bound once, from the entry the refused attempts compiled
+  probe.answer = b;
+  const PreparedExecution ok = f.alloc.prepare(r);
+  CHECK(ok.ok && ok.budget_checked && ok.cache_hit && !ok.already_active && f.mock.calls == 1);
+  CHECK(ok.layout_hash == 0xF1 && f.alloc.compile_cache_misses() == 1);
+}
+
+// Budgets drift between passes: a cache hit and the fast path of a bound prefill pass are checked again (one query a
+// pass, no publish); unknown budgets refuse; no callback binds unchecked and says so.
+void test_budget_drift_cache_and_fast_path() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/true, 0xD7);  // position-invariant passes
+  BudgetProbe probe;
+  const PrefillBudgets roomy = device_budget(1ull << 40);
+  const PrefillBudgets tight = device_budget(1);
+  probe.answer = roomy;
+  AllocateRequest r = f.req(&pf, 0);
+  r.budget_for_shape = probe.fn();
+  CHECK(f.alloc.prepare(r).ok && f.mock.calls == 1 && probe.queries == 1);
+
+  AllocateRequest next = f.req(&pf, 512);
+  next.budget_for_shape = probe.fn();
+  const PreparedExecution again = f.alloc.prepare(next);
+  CHECK(again.ok && again.already_active && again.budget_checked && probe.queries == 2 && f.mock.calls == 1);
+
+  // Another session took memory: the bound pass no longer fits, and the fast path does not let it through.
+  probe.answer = tight;
+  const auto w = f.alloc.active_weights();
+  const uint64_t e = f.alloc.epoch();
+  const uint64_t skips = f.alloc.fast_path_skips();
+  AllocateRequest third = f.req(&pf, 1024);
+  third.budget_for_shape = probe.fn();
+  const PreparedExecution drift = f.alloc.prepare(third);
+  CHECK(!drift.ok && drift.failure == PrepareFailure::rejected && !drift.already_active && probe.queries == 3);
+  CHECK(f.mock.calls == 1 && f.alloc.epoch() == e && f.alloc.active_weights().get() == w.get());
+  CHECK(f.alloc.fast_path_skips() == skips && f.alloc.active_layout_hash() == 0xD7);
+
+  // After another publish the plan comes back from the compile cache: checked again, refused while over.
+  const UnifiedPlan other = make_plan(0, 512, {2}, true, 0xD8);
+  probe.answer = roomy;
+  AllocateRequest ro = f.req(&other);
+  ro.budget_for_shape = probe.fn();
+  CHECK(f.alloc.prepare(ro).ok && f.mock.calls == 2);
+  probe.answer = tight;
+  const PreparedExecution hit = f.alloc.prepare(r);
+  CHECK(!hit.ok && hit.cache_hit && hit.failure == PrepareFailure::rejected && f.mock.calls == 2);
+  CHECK(f.alloc.active_layout_hash() == 0xD8);
+  probe.answer = roomy;
+  const PreparedExecution back = f.alloc.prepare(r);
+  CHECK(back.ok && back.cache_hit && !back.already_active && f.mock.calls == 3);
+
+  // Unknown budgets (the callback answers nothing) are an error, never a pass.
+  f.alloc.invalidate();
+  probe.answer = std::nullopt;
+  const PreparedExecution unknown = f.alloc.prepare(r);
+  CHECK(!unknown.ok && unknown.failure == PrepareFailure::rejected && unknown.error.find("unavailable") != kNpos);
+  CHECK(f.mock.calls == 3);
+  // No callback (a mock without memory facts): bound unchecked, and said so.
+  const PreparedExecution unchecked = f.alloc.prepare(f.req(&pf));
+  CHECK(unchecked.ok && !unchecked.budget_checked && f.mock.calls == 4);
+}
+
+// Steady decode: the planner's own round walk is bound without a query, and steady rounds make none (no compile, no
+// publish, no budget query); a decode walk the session's facts re-tiered is checked once, when it is bound.
+void test_steady_decode_no_budget_query() {
+  Fixture f;
+  const UnifiedPlan d = make_plan(1, 1, {0, 1}, true, 0xDEC);
+  BudgetProbe probe;
+  probe.answer = device_budget(1);  // would refuse anything checked
+  AllocateRequest r = f.req(&d);
+  r.budget_for_shape = probe.fn();
+  const PreparedExecution first = f.alloc.prepare(r);
+  CHECK(first.ok && !first.budget_checked && probe.queries == 0 && f.mock.calls == 1);
+  const uint64_t misses = f.alloc.compile_cache_misses(), hits = f.alloc.compile_cache_hits();
+  for (int i = 0; i < 16; ++i) {
+    const PreparedExecution round = f.alloc.prepare(r);
+    CHECK(round.ok && round.already_active && !round.budget_checked);
+  }
+  CHECK(probe.queries == 0 && f.mock.calls == 1 && f.alloc.fast_path_skips() == 16);
+  CHECK(f.alloc.compile_cache_misses() == misses && f.alloc.compile_cache_hits() == hits);
+
+  Fixture g;
+  g.alloc.seed_host_pageable_keys({key_at(tiny_ids().exp[3])});  // load put expert 3's host copy in pageable RAM
+  AllocateRequest gr = g.req(&d);
+  gr.budget_for_shape = probe.fn();
+  const PreparedExecution refused = g.alloc.prepare(gr);
+  CHECK(!refused.ok && refused.failure == PrepareFailure::rejected && refused.retiered && probe.queries == 1);
+  CHECK(g.mock.calls == 0);
+  probe.answer = device_budget(1ull << 40);
+  const PreparedExecution bound = g.alloc.prepare(gr);
+  CHECK(bound.ok && bound.retiered && bound.budget_checked && bound.layout_hash != 0xDEC && probe.queries == 2);
+  for (int i = 0; i < 4; ++i) CHECK(g.alloc.prepare(gr).already_active);
+  CHECK(probe.queries == 2 && g.mock.calls == 1);
+}
+
+// A steady decode layout names every object's host tier (device-only rows lent with HOST_NONE): bound as the
+// planner's own, under its hash, so the planner's steady fast path (active hash == R_home's) holds from round 2 on.
+void test_decode_explicit_tiers_keep_planner_hash() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  UnifiedPlan d = make_plan(1, 1, {0, 1}, /*kv_resident=*/true, 0xD0D0);
+  const size_t n = d.walk_plan.keep.size();
+  d.walk_plan.host_tier.assign(n, int8_t(FLYX_RES_HOST_PINNED));
+  for (size_t id = 0; id < n; ++id) {
+    const Keep k = d.walk_plan.keep[id];
+    if (k == Keep::resident || k == Keep::lent) d.walk_plan.host_tier[id] = int8_t(FLYX_RES_HOST_NONE);
+  }
+  CHECK(d.walk_plan.keep[size_t(ids.rows)] == Keep::lent);
+  const ResourceManifest m = *d.manifest;
+  const ManifestRequest mr = d.manifest_req;
+  attach_solved(&d, m, mr);
+  const PassProjection pr = project_pass_walk_plan(source_of(d), m, false, {});
+  CHECK(pr.ok && pr.source == ProjectionSource::own && pr.same_as_source && !pr.retiered);
+  CHECK(pr.wp.host_tier[size_t(ids.rows)] == int8_t(FLYX_RES_HOST_NONE));
+  const PreparedExecution r = f.alloc.prepare(f.req(&d));
+  CHECK(r.ok && !r.projected && !r.retiered && r.layout_hash == 0xD0D0 && f.alloc.active_layout_hash() == 0xD0D0);
+  CHECK(f.mock.bound[key_at(ids.rows)].host_tier == FLYX_RES_HOST_NONE);
+}
+
+// The live budgets count what the bound plan holds as reclaimable (compute_prefill_budgets): the bound walk's whole
+// peak is compared once, so a pass that holds all it needs still fits on the fast path.
+void test_reclaimable_held_counted_once() {
+  Fixture f;
+  const UnifiedPlan pf = make_plan(0, 512, {0, 1}, /*kv_resident=*/true, 0xAC);
+  const uint64_t need = need_device(pf.walk_result);
+  const uint64_t host = pf.walk_result.host_peak_bytes;
+  PrefillBudgetInputs in;
+  in.device_total_bytes = 8ull << 30;
+  in.device_reserve_override_bytes = 0;
+  in.device_free_bytes = paged_prefill_device_reserve(in.device_total_bytes, false, 0, 0, 0);  // the reserve alone
+  in.live_paged_pool_device_bytes = need;  // the bound walk's held VRAM
+  in.pinned_cap_bytes = std::max<uint64_t>(host, 1);
+  in.pinned_usage_bytes = host;  // the bound walk's pinned slabs
+  in.live_paged_pinned_bytes = host;
+  const PrefillBudgets held = compute_prefill_budgets(in);
+  CHECK(held.device_bytes == need);
+
+  BudgetProbe probe;
+  probe.answer = device_budget(1ull << 40);
+  AllocateRequest r = f.req(&pf);
+  r.budget_for_shape = probe.fn();
+  CHECK(f.alloc.prepare(r).ok && f.mock.calls == 1);
+  probe.answer = held;
+  const PreparedExecution again = f.alloc.prepare(r);
+  CHECK(again.ok && again.already_active && again.budget_checked && f.mock.calls == 1);
+  // Charging the held pool twice (not reclaimable) would refuse the pass its own memory.
+  PrefillBudgetInputs naive = in;
+  naive.live_paged_pool_device_bytes = 0;
+  probe.answer = compute_prefill_budgets(naive);
+  CHECK(!f.alloc.prepare(r).ok && f.mock.calls == 1);
+}
+
+// A narrowed pass keeps its solve's walk plan and manifest (project_prefill_pass); its own manifest lists the same
+// objects in another order. Every decision binds by key: keep, CPU target, host tier, ownership and depth.
+void test_same_count_reorder_restored_by_key() {
+  Fixture f;
+  const Ids ids = tiny_ids();
+  UnifiedPlan base = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x0EDE);
+  WalkPlan& wp = base.walk_plan;
+  const size_t n = wp.keep.size();
+  wp.keep[size_t(ids.exp[1])] = Keep::host_read;
+  wp.keep[size_t(ids.exp[2])] = Keep::host_read;
+  wp.compute_target.assign(n, FLYX_RES_COMPUTE_GPU);
+  wp.compute_target[size_t(ids.exp[1])] = FLYX_RES_COMPUTE_CPU;
+  wp.compute_target[size_t(ids.exp[2])] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+  wp.ownership.assign(n, OwnershipPolicy::keep_host_for_streaming);
+  wp.ownership[size_t(ids.exp[0])] = OwnershipPolicy::single_copy;
+  wp.host_tier.assign(n, int8_t(FLYX_RES_HOST_UNSPECIFIED));
+  wp.host_tier[size_t(ids.exp[0])] = int8_t(FLYX_RES_HOST_NONE);
+  wp.host_tier[size_t(ids.exp[2])] = int8_t(FLYX_RES_HOST_PINNED);
+  wp.host_tier[size_t(ids.exp[3])] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  wp.hold_between_uses.assign(n, 0);
+  wp.hold_between_uses[size_t(ids.exp[3])] = 1;
+  wp.pull_ahead = 2;
+  wp.stage_ahead = 1;
+  const ResourceManifest solved = *base.manifest;  // attach_solved replaces the plan's manifest: pass a copy
+  const ManifestRequest solved_mr = base.manifest_req;
+  attach_solved(&base, solved, solved_mr);
+
+  UnifiedPlan pass = base;  // only the shape changes
+  pass.shape.rows = 256;
+  pass.shape.pass_rows = 256;
+  AllocateRequest r = f.req(&pass);
+  r.build_manifest = [](const ManifestRequest& mr) { return reversed_tiny(mr); };
+  const PreparedExecution res = f.alloc.prepare(r);
+  CHECK(res.ok && res.projected && !res.retiered);
+  CHECK(res.projection == ProjectionSource::by_key && res.missing_objects == 0);
+  CHECK(f.mock.calls == 1 && f.mock.last_pull_ahead == 2 && f.mock.last_stage_ahead == 1);
+  const auto at = [&](int id) { return f.mock.bound[key_at(id)]; };
+  CHECK(at(ids.exp[0]).keep == FLYX_RES_KEEP_RESIDENT && at(ids.exp[0]).host_tier == FLYX_RES_HOST_NONE &&
+        at(ids.exp[0]).single_copy == 1);
+  CHECK(at(ids.exp[1]).keep == FLYX_RES_KEEP_HOST_READ && at(ids.exp[1]).compute_target == FLYX_RES_COMPUTE_CPU &&
+        at(ids.exp[1]).single_copy == 0);
+  CHECK(at(ids.exp[2]).keep == FLYX_RES_KEEP_HOST_READ &&
+        at(ids.exp[2]).compute_target == FLYX_RES_COMPUTE_GPU_HOST_READ &&
+        at(ids.exp[2]).host_tier == FLYX_RES_HOST_PINNED);
+  CHECK(at(ids.exp[3]).keep == FLYX_RES_KEEP_STREAMED && at(ids.exp[3]).host_tier == FLYX_RES_HOST_PAGEABLE);
+  CHECK(at(ids.embed).keep == FLYX_RES_KEEP_RESIDENT && at(ids.kv).keep == FLYX_RES_KEEP_STREAMED &&
+        at(ids.rows).keep == FLYX_RES_KEEP_STREAMED);
+
+  // The bound layout is named by the bound walk: the projection's own hash over the reordered manifest.
+  const ResourceManifest target = reversed_tiny(solved_request(0, 256));
+  const PassProjection pr = project_pass_walk_plan(source_of(pass), target, false, {});
+  CHECK(pr.ok && pr.source == ProjectionSource::by_key && pr.per_id_adopted);
+  CHECK(pr.wp.hold_between_uses.size() == n &&
+        pr.wp.hold_between_uses[size_t(id_of_key(target, key_at(ids.exp[3])))] == 1);
+  const uint64_t expect = compute_plan_layout_hash(
+      target, pr.wp, HandPlanShape{256, ManifestOrder::pass_by_pass, 0, 256}, 0, ~0u, false);
+  CHECK(res.layout_hash == expect && res.layout_hash != 0x0EDE && f.alloc.active_layout_hash() == expect);
+}
+
+// Every per-object decision follows its key across reorder and a resized object set: the source object the pass lacks
+// is dropped (its hold ends at the pass), the object the source lacks takes its kind's rule and is named missing.
+void test_projection_fields_by_key() {
+  const ManifestRequest mr = solved_request(0, 512);
+  Ids ids;
+  ResourceManifest sm = tiny_manifest(mr, &ids);
+  {
+    ResourceObject extra;
+    extra.name = "L1.dense";
+    extra.kind = ObjectKind::dense_weights;
+    extra.owner = {OwnerKind::layer, 1};
+    extra.bytes = 4 * kMiB;
+    sm.add_object(std::move(extra));
+  }
+  ResourceManifest tm = tiny_manifest(mr);
+  {
+    ResourceObject tap;
+    tap.name = "tap";
+    tap.kind = ObjectKind::feature_tap;
+    tap.owner = {OwnerKind::region, 0};
+    tap.bytes = kMiB;
+    tm.add_object(std::move(tap));
+  }
+  tm = permuted(tm, reversed_ids(tm.objects.size()));
+  const size_t n = sm.objects.size();
+  const size_t extra_id = n - 1;
+  WalkPlan sw = floor_plan(sm);
+  sw.keep[size_t(ids.embed)] = Keep::resident;
+  sw.keep[size_t(ids.exp[0])] = Keep::resident;
+  sw.keep[size_t(ids.exp[1])] = Keep::host_read;
+  sw.keep[extra_id] = Keep::resident;
+  sw.compute_target.assign(n, FLYX_RES_COMPUTE_GPU);
+  sw.compute_target[size_t(ids.exp[1])] = FLYX_RES_COMPUTE_CPU;
+  sw.ownership.assign(n, OwnershipPolicy::keep_host_for_streaming);
+  sw.ownership[size_t(ids.exp[0])] = OwnershipPolicy::single_copy;
+  sw.host_tier.assign(n, int8_t(FLYX_RES_HOST_UNSPECIFIED));
+  sw.host_tier[size_t(ids.exp[0])] = int8_t(FLYX_RES_HOST_NONE);
+  sw.host_tier[size_t(ids.exp[3])] = int8_t(FLYX_RES_HOST_PAGEABLE);
+  sw.hold_between_uses.assign(n, 0);
+  sw.hold_between_uses[size_t(ids.exp[3])] = 1;
+  sw.hold_between_uses[extra_id] = 1;
+  sw.moves_off_device_in_other_phase.assign(n, 0);
+  sw.moves_off_device_in_other_phase[size_t(ids.exp[0])] = 1;
+  sw.host_pageable.assign(n, 0);
+  sw.host_pageable[size_t(ids.exp[3])] = 1;
+  sw.host_file_backed.assign(n, 0);
+  sw.host_file_backed[size_t(ids.exp[2])] = 1;
+  sw.pull_ahead = 3;
+  sw.stage_ahead = 2;
+  WalkSource src;
+  src.phase = 0;
+  src.walk_plan = &sw;
+  src.manifest = &sm;
+  const PassProjection pr = project_pass_walk_plan(src, tm, false, {});
+  CHECK(pr.ok && pr.source == ProjectionSource::by_key && !pr.same_as_source && !pr.retiered);
+  CHECK(pr.dropped == 1 && pr.missing == 1 && pr.per_id_adopted);
+  CHECK(pr.wp.pull_ahead == 3 && pr.wp.stage_ahead == 2);
+  int matched = 0;
+  for (const auto& o : tm.objects) {
+    const size_t t = size_t(o.id);
+    const int s = id_of_key(sm, o.key);
+    if (s < 0) {  // the tap: its kind's rule
+      CHECK(o.kind == ObjectKind::feature_tap && pr.wp.keep[t] == Keep::streamed);
+      CHECK(pr.wp.hold_between_uses[t] == 0 && pr.wp.moves_off_device_in_other_phase[t] == 0);
+      CHECK(pr.wp.ownership[t] == OwnershipPolicy::keep_host_for_streaming);
+      CHECK(pr.wp.host_tier[t] == int8_t(FLYX_RES_HOST_UNSPECIFIED) && pr.wp.host_pageable[t] == 0);
+      continue;
+    }
+    ++matched;
+    const size_t si = size_t(s);
+    CHECK(pr.wp.keep[t] == sw.keep[si]);
+    CHECK(pr.wp.compute_target[t] == sw.compute_target[si]);
+    CHECK(pr.wp.ownership[t] == sw.ownership[si]);
+    CHECK(pr.wp.host_tier[t] == sw.host_tier[si]);
+    CHECK(pr.wp.hold_between_uses[t] == sw.hold_between_uses[si]);
+    CHECK(pr.wp.moves_off_device_in_other_phase[t] == sw.moves_off_device_in_other_phase[si]);
+    CHECK(pr.wp.host_pageable[t] == sw.host_pageable[si]);
+    CHECK(pr.wp.host_file_backed[t] == sw.host_file_backed[si]);
+  }
+  CHECK(matched == int(n) - 1);
+  CHECK(pr.wp.compute_target[size_t(id_of_key(tm, key_at(ids.exp[1])))] == FLYX_RES_COMPUTE_CPU);
+
+  // The same keys in the same order: the identity, the source's own walk plan.
+  const ResourceManifest same = tiny_manifest(mr);
+  WalkPlan own = floor_plan(same);
+  own.keep[size_t(ids.exp[0])] = Keep::resident;
+  own.hold_between_uses.assign(same.objects.size(), 0);
+  own.hold_between_uses[size_t(ids.exp[2])] = 1;
+  WalkSource os;
+  os.walk_plan = &own;
+  os.manifest = &same;
+  const PassProjection po = project_pass_walk_plan(os, tiny_manifest(solved_request(0, 128)), false, {});
+  CHECK(po.ok && po.source == ProjectionSource::own && po.same_as_source && po.dropped == 0 && po.missing == 0);
+
+  // A source whose keys repeat cannot carry decisions by key: refused, never guessed.
+  ResourceManifest dup = same;
+  dup.objects[1].key = dup.objects[0].key;
+  os.manifest = &dup;
+  const PassProjection pd = project_pass_walk_plan(os, same, false, {});
+  CHECK(!pd.ok && pd.error.find("share one stable key") != kNpos);
+}
+
+// The session's host-tier facts apply where the plan left a tier open; the plan's own depth stands (no constant).
+void test_host_tier_facts() {
+  const ManifestRequest mr = solved_request(0, 512);
+  Ids ids;
+  const ResourceManifest m = tiny_manifest(mr, &ids);
+  const size_t n = m.objects.size();
+  const auto key = [&](int id) { return m.objects[size_t(id)].key; };
+  const auto exp = [&](int e) { return size_t(ids.exp[e]); };
+  WalkPlan sw = floor_plan(m);
+  sw.keep[size_t(ids.embed)] = Keep::resident;
+  sw.keep[exp(0)] = Keep::resident;
+  sw.pull_ahead = 1;
+  sw.stage_ahead = 1;
+  WalkSource src;
+  src.walk_plan = &sw;
+  src.manifest = &m;
+
+  // Tiers fixed at load: expert 3's host copy is pageable; the walk says so and keeps the plan's stage depth.
+  std::unordered_set<uint64_t> pg = {key(ids.exp[3])};
+  HostTierFacts fixed;
+  fixed.fixed = true;
+  fixed.fixed_pageable_keys = &pg;
+  PassProjection a = project_pass_walk_plan(src, m, false, fixed);
+  CHECK(a.ok && a.retiered && !a.same_as_source && a.wp.host_pageable.size() == n);
+  CHECK(a.ok && a.wp.host_pageable[exp(3)] == 1 && a.wp.stage_ahead == 1);
+  sw.stage_ahead = 0;  // 0 = pull_ahead: kept, never raised to 2
+  a = project_pass_walk_plan(src, m, false, fixed);
+  CHECK(a.ok && a.wp.stage_ahead == 0);
+  sw.keep[exp(2)] = Keep::host_read;  // a host_read copy is pinned whatever its load tier
+  pg.insert(key(ids.exp[2]));
+  a = project_pass_walk_plan(src, m, false, fixed);
+  CHECK(a.ok && a.wp.host_pageable[exp(2)] == 0 && a.wp.host_pageable[exp(3)] == 1);
+  // Nothing in the fixed set: an unchanged plan is the planner's own.
+  const std::unordered_set<uint64_t> none;
+  HostTierFacts fixed_none;
+  fixed_none.fixed = true;
+  fixed_none.fixed_pageable_keys = &none;
+  a = project_pass_walk_plan(src, m, false, fixed_none);
+  CHECK(a.ok && !a.retiered && a.same_as_source && a.wp.host_pageable.empty());
+  // The plan's explicit tiers stand.
+  WalkPlan tiered = sw;
+  tiered.host_tier.assign(n, int8_t(FLYX_RES_HOST_PINNED));
+  WalkSource ts = src;
+  ts.walk_plan = &tiered;
+  a = project_pass_walk_plan(ts, m, false, fixed);
+  CHECK(a.ok && !a.retiered && a.same_as_source);
+
+  // Read in place by another phase: pinned; a prefill pass's pageable K/V stays pageable (its write-backs stream).
+  WalkPlan pgp = floor_plan(m);
+  pgp.host_pageable.assign(n, 0);
+  pgp.host_pageable[exp(3)] = 1;
+  pgp.host_pageable[size_t(ids.kv)] = 1;
+  pgp.stage_ahead = 2;
+  WalkSource ps = src;
+  ps.walk_plan = &pgp;
+  const std::unordered_set<uint64_t> pinned = {key(ids.exp[3]), key(ids.kv)};
+  HostTierFacts pin;
+  pin.session_pinned_keys = &pinned;
+  a = project_pass_walk_plan(ps, m, false, pin);
+  CHECK(a.ok && a.retiered && a.wp.host_pageable[exp(3)] == 0 && a.wp.host_pageable[size_t(ids.kv)] == 1);
+  CHECK(a.ok && a.wp.stage_ahead == 2);  // the K/V still stages
+  ps.phase = 1;                          // a decode round: the K/V is read in place, pinned; nothing left to stage
+  a = project_pass_walk_plan(ps, m, false, pin);
+  CHECK(a.ok && a.wp.host_pageable[size_t(ids.kv)] == 0 && a.wp.stage_ahead == 0);
+
+  // No ownership decisions: a resident another phase moves off the device keeps its host copy.
+  const std::unordered_set<uint64_t> off = {key(ids.exp[0])};
+  HostTierFacts other;
+  other.other_phase_off_gpu_keys = &off;
+  a = project_pass_walk_plan(src, m, false, other);
+  CHECK(a.ok && a.retiered && a.wp.moves_off_device_in_other_phase.size() == n &&
+        a.wp.moves_off_device_in_other_phase[exp(0)] == 1);
+  WalkPlan owned = sw;
+  owned.ownership.assign(n, OwnershipPolicy::single_copy);
+  WalkSource os = src;
+  os.walk_plan = &owned;
+  a = project_pass_walk_plan(os, m, false, other);
+  CHECK(a.ok && !a.retiered && a.wp.moves_off_device_in_other_phase.empty());
+}
+
+// A manual plan may mix single_copy and ordinary residents: each ordinary resident another phase moves off the device
+// keeps its host copy, by key (the walk charges it); a single_copy one does not. A solve's arrays are its own pricing:
+// the same mixed ownership, or a mask it set, is never completed.
+void test_manual_mixed_ownership_moves_off() {
+  const ManifestRequest mr = solved_request(0, 512);
+  Ids ids;
+  const ResourceManifest m = tiny_manifest(mr, &ids);
+  const size_t n = m.objects.size();
+  const auto key = [&](int id) { return m.objects[size_t(id)].key; };
+  const size_t dense = size_t(ids.dense), e0 = size_t(ids.exp[0]), e1 = size_t(ids.exp[1]), e2 = size_t(ids.exp[2]),
+               e3 = size_t(ids.exp[3]);
+  WalkPlan sw = floor_plan(m);
+  for (size_t id : {dense, e0, e1, e2}) sw.keep[id] = Keep::resident;
+  sw.ownership.assign(n, OwnershipPolicy::keep_host_for_streaming);
+  sw.ownership[e0] = OwnershipPolicy::single_copy;
+  const std::unordered_set<uint64_t> off = {key(ids.dense), key(ids.exp[0]), key(ids.exp[1]), key(ids.exp[3])};
+  HostTierFacts facts;
+  facts.other_phase_off_gpu_keys = &off;
+  HandPlan manual_rules;
+  manual_rules.default_keep = Keep::resident;
+  WalkSource src;
+  src.walk_plan = &sw;
+  src.manifest = &m;
+  src.hand_plan = &manual_rules;
+
+  const auto moves = [](const PassProjection& p, size_t id) {
+    return id < p.wp.moves_off_device_in_other_phase.size() ? int(p.wp.moves_off_device_in_other_phase[id]) : 0;
+  };
+  PassProjection a = project_pass_walk_plan(src, m, false, facts);
+  CHECK(a.ok && a.retiered && !a.same_as_source && a.wp.moves_off_device_in_other_phase.size() == n);
+  CHECK(moves(a, dense) == 1 && moves(a, e1) == 1);  // ordinary residents another phase moves off
+  CHECK(moves(a, e0) == 0);                          // single_copy: its only copy moves
+  CHECK(moves(a, e2) == 0 && moves(a, e3) == 0);     // not moved off / not resident
+  const WalkOptions o = contract_options(0);
+  const WalkResult before = walk(m, sw, o);
+  const WalkResult after = walk(m, a.wp, o);
+  CHECK(before.valid && after.valid && before.other_phase_host_bytes == 0);
+  CHECK(after.other_phase_host_bytes == m.objects[dense].bytes + m.objects[e1].bytes);
+
+  // A set bit stands; the open ones are completed.
+  sw.moves_off_device_in_other_phase.assign(n, 0);
+  sw.moves_off_device_in_other_phase[e2] = 1;
+  a = project_pass_walk_plan(src, m, false, facts);
+  CHECK(a.ok && a.retiered && moves(a, e2) == 1 && moves(a, dense) == 1 && moves(a, e1) == 1 && moves(a, e0) == 0);
+  // A decode round: never derived.
+  WalkSource dec = src;
+  dec.phase = 1;
+  a = project_pass_walk_plan(dec, m, false, facts);
+  CHECK(a.ok && !a.retiered && a.same_as_source);
+
+  // The solve's mask (given or absent with its ownership) is its own.
+  WalkSource solve = src;
+  solve.hand_plan = nullptr;
+  a = project_pass_walk_plan(solve, m, false, facts);
+  CHECK(a.ok && !a.retiered && a.same_as_source && moves(a, e1) == 0 && moves(a, e2) == 1);
+  sw.moves_off_device_in_other_phase.clear();
+  a = project_pass_walk_plan(solve, m, false, facts);
+  CHECK(a.ok && !a.retiered && a.same_as_source && a.wp.moves_off_device_in_other_phase.empty());
+
+  // Through the allocator: a manual plan (no manifest: the planner's hand-plan path) is completed and named by its
+  // own layout; an automatic plan with identical content (same arrays, same hand_plan) binds unchanged under the
+  // planner's hash.  Manual is the explicit origin alone: all-default rules count, an exported hand_plan does not,
+  // and a preset moves_off mask stands uncompleted for an automatic plan (never cleared, never filled).
+  struct OriginCase {
+    bool manual;
+    bool preset_mask;
+    bool default_rules;
+  };
+  for (const OriginCase c : {OriginCase{true, false, false}, OriginCase{false, false, false},
+                             OriginCase{true, false, true}, OriginCase{false, false, true},
+                             OriginCase{true, true, false}, OriginCase{false, true, false}}) {
+    Fixture f;
+    f.alloc.seed_session_keys({}, off);
+    UnifiedPlan p;
+    p.ok = true;
+    p.phase = 0;
+    p.shape = HandPlanShape{512, ManifestOrder::pass_by_pass, 0, 512};
+    p.walk_plan = sw;
+    p.walk_plan.stage_ahead = 0;
+    if (c.preset_mask) {
+      p.walk_plan.moves_off_device_in_other_phase.assign(n, 0);
+      p.walk_plan.moves_off_device_in_other_phase[e2] = 1;  // a resident another phase does not move off: stands
+    }
+    p.hand_plan = c.default_rules ? HandPlan{} : manual_rules;  // identical content in both origins
+    p.manual_origin = c.manual;
+    p.layout_hash = compute_plan_layout_hash(m, p.walk_plan, p.shape, 0, ~0u, false);
+    const PreparedExecution r = f.alloc.prepare(f.req(&p));
+    CHECK(r.ok && r.projection == ProjectionSource::own && f.mock.calls == 1);
+    CHECK(r.retiered == c.manual && (r.layout_hash == p.layout_hash) == !c.manual);
+  }
+
+  // One allocator, identical content, two origins: the compile cache never serves one's bound walk for the other.
+  {
+    Fixture f;
+    f.alloc.seed_session_keys({}, off);
+    for (const bool is_manual : {false, true}) {
+      UnifiedPlan p;
+      p.ok = true;
+      p.phase = 0;
+      p.shape = HandPlanShape{512, ManifestOrder::pass_by_pass, 0, 512};
+      p.walk_plan = sw;
+      p.walk_plan.stage_ahead = 0;
+      p.hand_plan = manual_rules;
+      p.manual_origin = is_manual;
+      p.layout_hash = compute_plan_layout_hash(m, p.walk_plan, p.shape, 0, ~0u, false);
+      const PreparedExecution r = f.alloc.prepare(f.req(&p));
+      CHECK(r.ok && !r.cache_hit && r.retiered == is_manual && (r.layout_hash == p.layout_hash) == !is_manual);
+    }
+    CHECK(f.mock.calls == 2 && f.alloc.compile_cache_misses() == 2);
+  }
+
+  // The bound peak: at the automatic walk's exact pinned/RAM peak the automatic plan binds, while the manual plan
+  // (its completed moves_off charges the residents' host copies) is refused before the backend is touched.
+  const WalkResult auto_wr = walk(m, sw, contract_options(0));
+  const PassProjection mp = project_pass_walk_plan(src, m, false, facts);
+  CHECK(mp.ok && auto_wr.valid && auto_wr.host_peak_bytes > 0);
+  if (mp.ok && auto_wr.valid && auto_wr.host_peak_bytes > 0) {
+    const WalkResult manual_wr = walk(m, mp.wp, contract_options(0));
+    CHECK(manual_wr.valid && manual_wr.other_phase_host_bytes == m.objects[dense].bytes + m.objects[e1].bytes);
+    CHECK(manual_wr.host_peak_bytes > auto_wr.host_peak_bytes);
+    PrefillBudgets at_auto;
+    at_auto.pinned_bytes = auto_wr.host_peak_bytes;
+    at_auto.ram_bytes = auto_wr.host_peak_bytes + auto_wr.private_pageable_bytes;
+    for (const bool is_manual : {false, true}) {
+      Fixture f;
+      f.alloc.seed_session_keys({}, off);
+      UnifiedPlan p;
+      p.ok = true;
+      p.phase = 0;
+      p.shape = HandPlanShape{512, ManifestOrder::pass_by_pass, 0, 512};
+      p.walk_plan = sw;
+      p.walk_plan.stage_ahead = 0;
+      p.hand_plan = manual_rules;
+      p.manual_origin = is_manual;
+      p.layout_hash = compute_plan_layout_hash(m, p.walk_plan, p.shape, 0, ~0u, false);
+      AllocateRequest req = f.req(&p);
+      req.budget_for_shape = [&at_auto](const HandPlanShape&) -> std::optional<PrefillBudgets> { return at_auto; };
+      const PreparedExecution r = f.alloc.prepare(req);
+      CHECK(r.ok == !is_manual && r.budget_checked);
+      if (is_manual) {
+        CHECK(!r.ok && r.failure == PrepareFailure::rejected && f.mock.calls == 0);
+      } else {
+        CHECK(f.mock.calls == 1);
+      }
+    }
+  }
+}
+
+// Without a source manifest: the plan's own hash proves its ids; a narrowed pass of the same objects adopts them by
+// key-set agreement; a reordered pass takes placements from the key sets only (missing named); a manual plan's rules
+// are applied to the pass's manifest.
+void test_no_manifest_sources() {
+  const Ids ids = tiny_ids();
+  UnifiedPlan p = make_plan(0, 512, {0}, /*kv_resident=*/false, 0);
+  const ResourceManifest m = *p.manifest;
+  p.manifest.reset();
+  p.walk_plan.hold_between_uses.assign(m.objects.size(), 0);
+  p.walk_plan.hold_between_uses[size_t(ids.exp[3])] = 1;
+  p.layout_hash = compute_plan_layout_hash(m, p.walk_plan, p.shape, 0, ~0u, false);
+  PassProjection a = project_pass_walk_plan(source_of(p), m, false, {});
+  CHECK(a.ok && a.source == ProjectionSource::own && a.same_as_source && a.per_id_adopted);
+
+  UnifiedPlan narrow = p;
+  narrow.shape = HandPlanShape{256, ManifestOrder::pass_by_pass, 0, 256};
+  const ResourceManifest m256 = tiny_manifest(solved_request(0, 256));
+  a = project_pass_walk_plan(source_of(narrow), m256, false, {});
+  CHECK(a.ok && a.source == ProjectionSource::key_sets && a.per_id_adopted && !a.same_as_source);
+  CHECK(a.ok && a.wp.hold_between_uses.size() == m.objects.size() &&
+        a.wp.hold_between_uses[size_t(ids.exp[3])] == 1);
+
+  const ResourceManifest rev = reversed_tiny(solved_request(0, 256));
+  a = project_pass_walk_plan(source_of(narrow), rev, false, {});
+  CHECK(a.ok && a.source == ProjectionSource::key_sets && !a.per_id_adopted && a.missing == 0);
+  CHECK(a.ok && a.wp.keep[size_t(id_of_key(rev, key_at(ids.exp[0])))] == Keep::resident);
+  CHECK(a.ok && a.wp.keep[size_t(id_of_key(rev, key_at(ids.exp[3])))] == Keep::streamed);
+  CHECK(a.ok && a.wp.hold_between_uses.empty());  // per-id decisions are not guessed by position
+  UnifiedPlan bare = narrow;
+  bare.off_gpu_keys.clear();  // streamed objects no key set names
+  a = project_pass_walk_plan(source_of(bare), rev, false, {});
+  CHECK(a.ok && a.missing == 4);  // experts 1-3 and the K/V: floor (streamed)
+
+  HandPlan hp;
+  hp.default_keep = Keep::resident;
+  hp.pull_ahead = 2;
+  hp.stage_ahead = 1;
+  HandPlanRule rule;
+  rule.kind = ObjectKind::expert_group;
+  rule.keep = Keep::streamed;
+  rule.has_parts = true;
+  rule.parts = {3};
+  rule.has_hold_between_uses = true;
+  rule.hold_between_uses = 1;
+  rule.has_host = true;
+  rule.host = HostTier::pageable;
+  hp.rules = {rule};
+  UnifiedPlan manual;
+  manual.ok = true;
+  manual.phase = 0;
+  manual.shape = HandPlanShape{256, ManifestOrder::pass_by_pass, 0, 256};
+  manual.hand_plan = hp;
+  manual.manual_origin = true;
+  std::string why;
+  manual.walk_plan = floor_plan(m);
+  CHECK(build_hand_plan_walk(hp, m, &manual.walk_plan, &why));
+  a = project_pass_walk_plan(source_of(manual, &manual.hand_plan), rev, false, {});
+  const size_t e3 = size_t(id_of_key(rev, key_at(ids.exp[3])));
+  CHECK(a.ok && a.source == ProjectionSource::hand_rules);
+  CHECK(a.ok && a.wp.keep[e3] == Keep::streamed && a.wp.hold_between_uses[e3] == 1 && a.wp.host_pageable[e3] == 1);
+  CHECK(a.ok && a.wp.keep[size_t(id_of_key(rev, key_at(ids.exp[0])))] == Keep::resident);
+  CHECK(a.ok && a.wp.pull_ahead == 2 && a.wp.stage_ahead == 1);
+}
+
+// The bound layout's hash: the planner's own walk keeps its hash; a re-tier or a narrowed pass is named by its own.
+void test_bound_layout_hash() {
+  const Ids ids = tiny_ids();
+  {
+    Fixture f;
+    const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x7E7);
+    f.alloc.seed_host_pageable_keys({key_at(ids.exp[3])});
+    const PreparedExecution r = f.alloc.prepare(f.req(&pf));
+    std::unordered_set<uint64_t> pg = {key_at(ids.exp[3])};
+    HostTierFacts facts;
+    facts.fixed = true;
+    facts.fixed_pageable_keys = &pg;
+    const PassProjection pr = project_pass_walk_plan(source_of(pf), *pf.manifest, false, facts);
+    const uint64_t expect = compute_plan_layout_hash(
+        *pf.manifest, pr.wp, HandPlanShape{512, ManifestOrder::pass_by_pass, 0, 512}, 0, ~0u, false);
+    CHECK(r.ok && r.retiered && !r.projected && r.layout_hash == expect && expect != 0x7E7);
+    CHECK(f.alloc.active_layout_hash() == expect);
+    CHECK(f.mock.bound[key_at(ids.exp[3])].host_tier == FLYX_RES_HOST_PAGEABLE);
+  }
+  {
+    Fixture f;  // tiers fixed, none pageable: nothing changes, the planner's own hash
+    const UnifiedPlan pf = make_plan(0, 512, {0}, /*kv_resident=*/false, 0x7E8);
+    f.alloc.seed_host_pageable_keys({});
+    const PreparedExecution r = f.alloc.prepare(f.req(&pf));
+    CHECK(r.ok && !r.retiered && !r.projected && r.layout_hash == 0x7E8);
+    // A pass narrowed from it (same objects and order): projected, named by its own shape.
+    UnifiedPlan narrow = pf;
+    narrow.shape.rows = 128;
+    narrow.shape.pass_rows = 128;
+    const PreparedExecution rn = f.alloc.prepare(f.req(&narrow, 512));
+    const uint64_t expect =
+        compute_plan_layout_hash(tiny_manifest(solved_request(0, 128)), pf.walk_plan,
+                                 HandPlanShape{128, ManifestOrder::pass_by_pass, 0, 128}, 0, ~0u, false);
+    CHECK(rn.ok && rn.projected && rn.projection == ProjectionSource::own && rn.layout_hash == expect);
+    CHECK(f.mock.calls == 2);
+  }
+}
+
+}  // namespace
+
+int main() {
+  test_publish_and_pointer_reuse();
+  test_backend_failure_then_same_plan();
+  test_seed_is_not_bound_state();
+  test_known_empty_and_unknown_classes();
+  test_same_count_different_keys();
+  test_fast_path_and_compile_key();
+  test_pos_invariance();
+  test_projection_budget_recheck();
+  test_single_snapshot_producer();
+  test_prefill_facts_snapshot();
+  test_planner_own_walk_over_budget_refused();
+  test_budget_drift_cache_and_fast_path();
+  test_steady_decode_no_budget_query();
+  test_decode_explicit_tiers_keep_planner_hash();
+  test_reclaimable_held_counted_once();
+  test_same_count_reorder_restored_by_key();
+  test_projection_fields_by_key();
+  test_host_tier_facts();
+  test_manual_mixed_ownership_moves_off();
+  test_no_manifest_sources();
+  test_bound_layout_hash();
+  std::printf("plan_allocator_facts_test: %d checks, %d failures\n", g_checks, g_fails);
+  return g_fails == 0 ? 0 : 1;
+}

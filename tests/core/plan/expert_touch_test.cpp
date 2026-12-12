@@ -124,6 +124,20 @@ void hot_and_cold_canonical_fill() {
         "fully resident experts receive non-zero r * top_k GEMM rows");
 }
 
+void unseen_decode_prices_distinct_weights_once() {
+  plan::ExpertTouchSource source;
+  source.set_layer(0, 128, 8);
+  const auto bound = source.physical_bound(0, 96, 4);
+  const auto quote = plan::decode_expert_summary(128, 8, 4, 96, bound);
+  check(bound.distinct == 32 && bound.touched_rows == 32, "space admission still requires every possible cold expert");
+  check(std::fabs(quote.cold_distinct - 32 * (1 - std::pow(120.0 / 128, 4))) < 1e-9 &&
+            quote.cold_rows == 8 && quote.hot_rows == 24,
+        "an unseen round bills expected distinct DMA and every routed compute pair");
+  const auto measured = plan::decode_expert_summary(
+      128, 8, 4, 96, {3, 5, plan::ExpertTouchKind::measured_mean});
+  check(measured.cold_distinct == 3 && measured.cold_rows == 5, "direct observations replace the unseen prior");
+}
+
 }  // namespace
 
 int main() {
@@ -132,5 +146,6 @@ int main() {
   exact_width_mean_never_overwritten_by_another_width();
   unknown_layer_refuses();
   hot_and_cold_canonical_fill();
+  unseen_decode_prices_distinct_weights_once();
   return flyx::test::finish("expert_touch_test");
 }

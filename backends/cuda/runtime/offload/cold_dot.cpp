@@ -455,9 +455,17 @@ FLYX_AVX2 void vector_dot_rows(const uint8_t* row, const float* const* inputs, i
         auto magnitudes = _mm256_i32gather_ps(kFp4Codes.data(), codes, 4);
         if constexpr (!nv) magnitudes = _mm256_add_ps(magnitudes, magnitudes);
         w = _mm256_mul_ps(magnitudes, _mm256_set1_ps(scale));
-      } else if constexpr (Type == FLYX_DT_GGML_IQ4_NL) {
+      } else if constexpr (Type == FLYX_DT_GGML_IQ4_NL || Type == FLYX_DT_GGML_IQ4_XS) {
         uint64_t bytes;
-        std::memcpy(&bytes, b.qs + (k & 8), 8);
+        float sc_scale = half[b.d];
+        if constexpr (Type == FLYX_DT_GGML_IQ4_XS) {
+          const int ib = k / 32;
+          const int sc6 = ((b.scales_l[ib / 2] >> (4 * (ib % 2))) & 15) | (((b.scales_h >> (2 * ib)) & 3) << 4);
+          sc_scale *= float(sc6 - 32);
+          std::memcpy(&bytes, b.qs + 16 * ib + (k & 8), 8);
+        } else {
+          std::memcpy(&bytes, b.qs + (k & 8), 8);
+        }
         auto idx = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(bytes));
         if (k & 16) idx = _mm256_srli_epi32(idx, 4);
         idx = _mm256_and_si256(idx, _mm256_set1_epi32(15));
@@ -466,7 +474,7 @@ FLYX_AVX2 void vector_dot_rows(const uint8_t* row, const float* const* inputs, i
           std::copy_n(kvalues_iq4nl, 16, values.begin());
           return values;
         }();
-        w = _mm256_mul_ps(_mm256_i32gather_ps(magnitudes.data(), idx, 4), _mm256_set1_ps(half[b.d]));
+        w = _mm256_mul_ps(_mm256_i32gather_ps(magnitudes.data(), idx, 4), _mm256_set1_ps(sc_scale));
       } else if constexpr (Type == FLYX_DT_GGML_Q2_0) {
         uint16_t word;
         std::memcpy(&word, b.qs + (k % 64) / 4, 2);
@@ -791,6 +799,7 @@ FloatDot cold_float_kernel(int dtype, int cols, CpuIsa max_isa, ExpertKernel* sh
       FLYX_DOT(FLYX_DT_GGML_MXFP4, block_mxfp4, 32);
       FLYX_DOT(FLYX_DT_GGML_Q2_0, block_q2_0, 64);
       FLYX_DOT(FLYX_DT_GGML_IQ4_NL, block_iq4_nl, 32);
+      FLYX_DOT(FLYX_DT_GGML_IQ4_XS, block_iq4_xs, 256);
       FLYX_DOT(FLYX_DT_GGML_IQ1_S, block_iq1_s, 256);
       FLYX_DOT(FLYX_DT_GGML_IQ2_S, block_iq2_s, 256);
       FLYX_DOT(FLYX_DT_GGML_IQ2_XS, block_iq2_xs, 256);

@@ -300,6 +300,29 @@ int main() {
                 api->layer_ready(bm, 2) == 0,
             what + ": two target layers, each ready (the MLP in its experts' layer, no v where it is k's projection, "
                    "no k or v on another's K/V; the drafter's layer no target's)");
+      // ABI 112: no layer of the reference splits its experts between devices: it reports none, and refuses a plan
+      // that hands the CPU cold experts while still taking the same plan without that.
+      uint32_t caps[4] = {7u, 7u, 7u, 7u}, n_layers = 9u;
+      check(api->cold_layer_caps && api->cold_layer_caps(bm, caps, 4, &n_layers) == 0 && n_layers == 0 &&
+                caps[0] == 0 && caps[1] == 0 && caps[2] == 0 && caps[3] == 0,
+            what + ": cold_layer_caps reports no layer with cold experts");
+      flyx_res_object experts{};
+      experts.kind = FLYX_RES_OBJ_EXPERT_GROUP;
+      experts.owner_kind = FLYX_RES_OWNER_LAYER;
+      experts.keep = FLYX_RES_KEEP_HOST_READ;
+      experts.compute_target = FLYX_RES_COMPUTE_CPU;
+      experts.name = "L0.experts";
+      experts.bytes = experts.max_bytes = 4096;
+      flyx_resource_plan plan{};
+      plan.struct_size = uint32_t(sizeof(plan));
+      plan.phase = 1;
+      plan.objects = &experts;
+      plan.n_objects = 1;
+      check(api->set_resource_plan(bm, &plan) != 0 &&
+                std::string(api->last_error()).find("CPU cold experts") != std::string::npos,
+            what + ": a plan handing the CPU cold experts is refused");
+      experts.compute_target = FLYX_RES_COMPUTE_GPU_HOST_READ;
+      check(api->set_resource_plan(bm, &plan) == 0, what + ": the same plan on the GPU's path is taken");
       api->close(bm);
     }
   }
