@@ -352,6 +352,20 @@ inline const TreeRows* tree_of(const Pass& ps) { return ps.round && ps.p->tree ?
 // After a tree round's accept: its accepted path to rows 0 .. n in every cache and buffer read after it.
 void compact_path(const Pass& ps);
 
+// regions/batch.cpp: what of a gated delta net and an attention reads or writes sequence i's own state in a round of
+// several sequences, on its rows of the round's in-projection (BatchPass::v), as a round of its own runs it, on L's
+// stream: for run_batch's own blocks (gdn_rows, attn_rows: the sequences one after the other on the round's stream)
+// and the hyper-connection stack's (gdn_seqs, attn_seqs: abreast).
+// gdn_rounds_fit: whether every sequence's rows take gdn_round (gdn_layer's test for a round of its own);
+// gdn_seq: gdn_round into the sequence's rows of the out projection's staged input (round), else its convolution,
+// gates and recurrence into its rows of gdn_o;
+// attn_seq: rotary and the K/V append of its rows at its positions, then its attention over its own cache into its
+// float32 rows of act (part: the attention's partials; a QSA layer's through its own index keys, group scores and
+// selection, from the round's index_proj).
+bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g);
+void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L);
+void attn_seq(const BatchPass& bp, size_t i, const AttnBlock& a, float* part, const Launch& L);
+
 // Runs a single target GdnBlock or standard AttnBlock across multiple sequences via run_batch's kernels.
 // Returns false if the block uses single-sequence/serialized execution (MoE, QSA, windowed/sinks, HC).
 bool run_batch_block(const BatchPass& bp, const Block* blk, bool fused);

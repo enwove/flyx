@@ -11,6 +11,101 @@
 #include "backends/cuda/regions/layers.h"
 
 namespace flyx::cuda {
+
+bool gdn_rounds_fit(const BatchPass& bp, const GdnBlock& g) {
+  for (const Pass& ps : bp.seq) {
+    const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
+    if (!gdn_round_fits(g.gd, ps.rows, sb.S, sb.s_stride, bp.v.L, g.w_out.q8_inputs())) return false;
+  }
+  return true;
+}
+
+void gdn_seq(const BatchPass& bp, size_t i, const GdnBlock& g, bool round, const Launch& L) {
+  const RowView& v = bp.v;
+  const Pass& ps = bp.seq[i];
+  flyx_seq* s = ps.s;
+  GdnBuf& sb = s->gdn[size_t(g.state)];
+  const GdnDims gd = g.gd;
+  const int C = gd.C(), vd = g.v_width();
+  const size_t first = size_t(bp.first[i]);
+  const float* proj = v.b.proj + first * v.ld_proj;
+  const cudaStream_t st = L.st;
+  const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
+  const int next = direct ? kSlotNext : -1;
+  if (round) {
+    GdnBufs replay = sb.replay;
+    replay.d.sigmoid_output = gd.sigmoid_output;
+    gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias, g.gated.w,
+              g.gated.eps, replay, s->P, ps.rows, nullptr, L, g.w_out.q8_inputs(), bp.rows, bp.first[i],
+              g.lora ? v.b.act + first * vd : nullptr);
+    return;
+  }
+  const float* b = proj + C + vd;
+  const float* a = b + gd.nv;
+  const GdnBufs& bf = sb.replay;
+  probe_stage(bp.seq[0], "gdn_conv", st);
+  gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P, ps.rows,
+           st);
+  gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(L).tuning);
+  probe_stage(bp.seq[0], "gdn_recur", st);
+  gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + first * vd, ps.rows, nullptr,
+            direct ? kSkipIfStopped : kSkipNever, st);
+}
+
+void attn_seq(const BatchPass& bp, size_t i, const AttnBlock& a, float* part, const Launch& L) {
+  const RowView& v = bp.v;
+  const Pass& ps = bp.seq[i];
+  flyx_seq* s = ps.s;
+  const int nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
+  const size_t first = size_t(bp.first[i]);
+  const KvBuf& kb = s->kv[size_t(a.kv)];
+  const float* proj = v.b.proj + first * size_t(v.ld_proj);
+  const float* gate = a.gate ? proj + w : nullptr;
+  float* q = v.b.qbuf + first * size_t(w);
+  float* out = v.b.act + first * size_t(w);
+  const cudaStream_t st = L.st;
+  probe_stage(bp.seq[0], "attn_qkv", st);
+  attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
+            a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, s->P, kPosPosition, false, q, kb.ref(), st, 0, nullptr,
+            0, CanvasKeys{}, a.mrope());
+  probe_stage(bp.seq[0], "attn_gpu", st);
+  if (a.index_state >= 0) {  // a QSA layer: the sequence's index keys, its groups' scores and the ones it keeps
+    const int width = (a.index_heads + 1) * a.index_dim;
+    const SparseIndex ix{a.index_dim,
+                         a.index_heads,
+                         a.group,
+                         a.budget / a.group,
+                         a.rot,
+                         a.theta,
+                         a.mrope(),
+                         a.index_q_norm.w,
+                         a.index_k_norm.w,
+                         a.index_q_norm.eps,
+                         a.index_q_norm.offset};
+    indexed_attention(ix, v.b.index_proj + first * size_t(width), s->index_bufs.at(a.index_state).ref(),
+                      s->index_scores, s->cap / s->m->need.index_group + 1, s->index_selected, q, kb.ref(), nh, nkv,
+                      hd, gate, v.ld_proj, out, ps.rows, s->P, nullptr, st, s->index_tile, s->own.part,
+                      kQsaDecodeSplits, false, s->index_select_scratch, nullptr);
+    return;
+  }
+  if (ps.reads_cache(kb)) {
+    s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
+    attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, gate, v.ld_proj, out, w,
+              part, round_splits(hd, nkv), L);
+  }
+  if (ps.reads_copy(kb)) {
+    s->check_strata_rows(ps.rows);
+    // A copy in host memory through the copy ring, its chunks copied on the batch's stream; where the ring is the
+    // shared prefill memory another session holds (copy_dev false), read where it is.
+    const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted && (!s->uses_shared_prefill() || s->copy_dev);
+    StrataChunks chunks;
+    if (chunked) s->copy_chunks(kb, s->P, ps.rows, st, &chunks);
+    attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P, gate, v.ld_proj,
+                     out, w, part, kRoundSplits, L, ps.strata == kStrataBoth ? s->strata_from : 0, nullptr, nullptr,
+                     {}, chunked ? &chunks : nullptr);
+  }
+}
+
 namespace {
 
 // Each sequence's rows' tokens (its anchor and its drafts: tokens), which each sequence launches itself, and the
@@ -46,55 +141,17 @@ void gdn_rows(const BatchPass& bp, const GdnBlock& g, bool fused) {
   } else {
     norm_and_project(v, R, g.norm, g.w_in, g.n_in(), H, fused);
   }
-  if (fused_mixer) {
-    const bool q8 = g.w_out.q8_inputs();
-    bool all_fit = true;
-    for (const Pass& ps : bp.seq) {
-      const GdnBuf& sb = ps.s->gdn[size_t(g.state)];
-      if (!gdn_round_fits(gd, ps.rows, sb.S, sb.s_stride, v.L, q8)) {
-        all_fit = false;
-        break;
-      }
-    }
-    if (all_fit) {
-      probe_stage(bp.seq[0], "gdn_round", st);
-      for (size_t i = 0; i < bp.seq.size(); ++i) {
-        const Pass& ps = bp.seq[i];
-        flyx_seq* s = ps.s;
-        GdnBuf& sb = s->gdn[size_t(g.state)];
-        const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-        const int next = ps.p->width == 0 ? kSlotNext : -1;
-        GdnBufs replay = sb.replay;
-        replay.d.sigmoid_output = gd.sigmoid_output;
-        gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                  g.gated.w, g.gated.eps, replay, s->P, ps.rows, nullptr, v.L, q8, R, bp.first[i],
-                  g.lora ? v.b.act + size_t(bp.first[i]) * vd : nullptr);
-      }
-      if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
-      probe_stage(bp.seq[0], "gdn_o", st);
-      gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
-      if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
-      return;
-    }
+  if (fused_mixer && gdn_rounds_fit(bp, g)) {
+    probe_stage(bp.seq[0], "gdn_round", st);
+    for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, true, v.L);
+    if (g.lora) lora_begin(v, g.lora.a_out, g.lora.rank, v.b.act, vd, vd, R, ldu, v.L);
+    probe_stage(bp.seq[0], "gdn_o", st);
+    gemm_presplit(g.w_out, H, vd, v.b.x, H, R, true, v.L);
+    if (g.lora) lora_out_end(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
+    return;
   }
-  for (size_t i = 0; i < bp.seq.size(); ++i) {  // each sequence's convolution and recurrence, as in a round of its own
-    const Pass& ps = bp.seq[i];
-    flyx_seq* s = ps.s;
-    GdnBuf& sb = s->gdn[size_t(g.state)];
-    const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-    const float* b = proj + C + vd;
-    const float* a = b + gd.nv;
-    const bool direct = ps.p->width == 0;  // plain decoding writes the next window and state in the pass
-    const int next = direct ? kSlotNext : -1;
-    const GdnBufs& bf = sb.replay;
-    probe_stage(bp.seq[0], "gdn_conv", st);
-    gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-             ps.rows, st);
-    gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, ps.rows, st, opts(v.L).tuning);
-    probe_stage(bp.seq[0], "gdn_recur", st);
-    gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, ps.rows,
-              nullptr, direct ? kSkipIfStopped : kSkipNever, st);
-  }
+  // each sequence's convolution and recurrence, as in a round of its own
+  for (size_t i = 0; i < bp.seq.size(); ++i) gdn_seq(bp, i, g, false, v.L);
   probe_stage(bp.seq[0], "gdn_o", st);
   gdn_out_project(v, g, R, fused);
   if (g.lora) lora_out(v, g.lora, 4, v.b.act, vd, vd, H, R, ldu, v.L);
@@ -113,36 +170,8 @@ void attn_rows(const BatchPass& bp, const AttnBlock& a, bool fused) {
   } else {
     norm_and_project(v, R, a.norm, a.w_in, a.n_in(), H, fused);
   }
-  for (size_t i = 0; i < bp.seq.size(); ++i) {  // rotary, the K/V append and attention: each sequence's own
-    const Pass& ps = bp.seq[i];
-    flyx_seq* s = ps.s;
-    const KvBuf& kb = s->kv[size_t(a.kv)];
-    const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-    float* q = v.b.qbuf + size_t(bp.first[i]) * w;
-    probe_stage(bp.seq[0], "attn_qkv", st);
-    attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, ps.rows, s->P, kPosPosition, false, q, kb.ref(), st, 0,
-              nullptr, 0, CanvasKeys{}, a.mrope());
-    probe_stage(bp.seq[0], "attn_gpu", st);
-    if (ps.reads_cache(kb)) {
-      s->stage_before(kb, 0, ps.rows, st);  // all its positions in host memory
-      attention(q, kb.staged(), nh, nkv, hd, ps.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P,
-                a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
-                round_splits(hd, nkv), v.L);
-    }
-    if (ps.reads_copy(kb)) {
-      s->check_strata_rows(ps.rows);
-      // A copy in host memory through the copy ring, its chunks copied on the batch's stream; where the ring is the
-      // shared prefill memory another session holds (copy_dev false), read where it is.
-      const bool chunked = ps.reads_copy_only(kb) && kb.copy_hosted && (!s->uses_shared_prefill() || s->copy_dev);
-      StrataChunks chunks;
-      if (chunked) s->copy_chunks(kb, s->P, ps.rows, st, &chunks);
-      attention_strata(q, kb.ref(), s->strata, nh, nkv, hd, ps.rows, 1.f / std::sqrt(float(hd)), s->P,
-                       a.gate ? proj + w : nullptr, v.ld_proj, v.b.act + size_t(bp.first[i]) * w, w, v.b.part,
-                       kRoundSplits, v.L, ps.strata == kStrataBoth ? s->strata_from : 0, nullptr, nullptr, {},
-                       chunked ? &chunks : nullptr);
-    }
-  }
+  // rotary, the K/V append and attention: each sequence's own
+  for (size_t i = 0; i < bp.seq.size(); ++i) attn_seq(bp, i, a, v.b.part, v.L);
   if (a.lora) lora_begin(v, a.lora.a_out, a.lora.rank, v.b.act, w, w, R, ldu, v.L);
   probe_stage(bp.seq[0], "attn_o", st);
   gemm(v.b.act, w, a.w_out, H, w, v.b.x, H, R, true, v.L);

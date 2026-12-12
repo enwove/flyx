@@ -8,7 +8,8 @@
 // and recurrent state, rotary and the K/V a block writes and attends over at the sequence's positions (a QSA
 // layer's index keys, groups and selection among them), the PLE block's token window.  A gated delta net and an
 // attention hand the round over once, after their in-projection (gdn_seqs, attn_seqs): the rest of the layer is
-// here with it, to the out projection of every row, as batch.cpp's gdn_rows and attn_rows hold theirs.  A row's
+// here with it, to the out projection of every row, as batch.cpp's gdn_rows and attn_rows hold theirs, each
+// sequence's part by the same launches as theirs (gdn_seq, attn_seq) on a stream of its own.  A row's
 // mix, projection, expert and head bits are its own whatever rows run with it, so a sequence's blocks are those of
 // a round of its own, on its rows' values: the same bits.
 // An MTP layer between hyper-connections drafts for each sequence with its plan's own node, in the sequence's own
@@ -50,39 +51,13 @@ void abreast(const BatchPass& bp, size_t n, bool beside, const std::function<voi
 void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
   const BatchPass& bp = *ps.batch;
   const RowView& v = ps.v;
-  const GdnDims gd = g.gd;
-  const int H = g.hidden, R = ps.rows, C = gd.C(), vd = g.v_width();
-  const bool q8 = g.w_out.q8_inputs();
+  const int H = g.hidden, R = ps.rows, vd = g.v_width();
   // gdn_round where every sequence's rows take it, as gdn_layer asks of a sequence's own round.
-  bool rounds = fused;
-  for (const Pass& q : bp.seq) {
-    const GdnBuf& sb = q.s->gdn[size_t(g.state)];
-    rounds = rounds && gdn_round_fits(gd, q.rows, sb.S, sb.s_stride, v.L, q8);
-  }
+  const bool rounds = fused && gdn_rounds_fit(bp, g);
   abreast(bp, bp.seq.size(), rounds, [&](size_t i, cudaStream_t st) {
-    const Pass& q = bp.seq[i];
-    flyx_seq* s = q.s;
-    GdnBuf& sb = s->gdn[size_t(g.state)];
-    const float* proj = v.b.proj + size_t(bp.first[i]) * v.ld_proj;
-    const bool direct = q.p->width == 0;  // plain decoding writes the next window and state in the pass
-    const int next = direct ? kSlotNext : -1;
-    if (rounds) {
-      GdnBufs replay = sb.replay;
-      replay.d.sigmoid_output = gd.sigmoid_output;
-      Launch own = v.L;
-      own.st = st;
-      gdn_round(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, sb.S, sb.s_stride, next, g.A_log, g.dt_bias,
-                g.gated.w, g.gated.eps, replay, s->P, q.rows, nullptr, own, q8, R, bp.first[i]);
-      return;
-    }
-    const float* b = proj + C + vd;
-    const float* a = b + gd.nv;
-    const GdnBufs& bf = sb.replay;
-    gdn_conv(proj, v.ld_proj, g.conv_w, sb.win, sb.w_stride, kSlotCur, next, kSkipIfStopped, bf, kSlotCur, s->P,
-             q.rows, st);
-    gdn_prep(bf, kSlotCur, b, a, v.ld_proj, g.A_log, g.dt_bias, s->P, q.rows, st, opts(v.L).tuning);
-    gdn_recur(sb.S, sb.s_stride, kSlotCur, next, bf, kSlotCur, s->P, v.b.gdn_o + size_t(bp.first[i]) * vd, q.rows,
-              nullptr, direct ? kSkipIfStopped : kSkipNever, st);
+    Launch own = v.L;
+    own.st = st;
+    gdn_seq(bp, i, g, rounds, own);
   });
   if (rounds) gemm_presplit(g.w_out, H, vd, v.b.x, H, R, !g.body_only, v.L);
   else gdn_out_project(v, g, R, fused, false);
@@ -91,45 +66,15 @@ void gdn_seqs(const Pass& ps, const GdnBlock& g, bool fused) {
 void attn_seqs(const Pass& ps, const AttnBlock& a, bool fused, bool index_projected) {
   const BatchPass& bp = *ps.batch;
   const RowView& v = ps.v;
-  const int H = a.hidden, R = ps.rows, nh = a.nh, nkv = a.nkv, hd = a.hd, w = nh * hd;
+  const int H = a.hidden, R = ps.rows, w = a.nh * a.hd;
   const int width = (a.index_heads + 1) * a.index_dim;
   if (a.index_state >= 0 && a.body_only && !index_projected)
     gemm(v.b.x, H, a.index_in, width, H, v.b.index_proj, width, R, false, v.L);
   abreast(bp, bp.seq.size(), fused, [&](size_t i, cudaStream_t st) {
-    const Pass& q = bp.seq[i];
-    flyx_seq* s = q.s;
-    const size_t first = size_t(bp.first[i]);
-    const KvBuf& kb = s->kv[size_t(a.kv)];
-    const float* proj = v.b.proj + first * size_t(v.ld_proj);
-    const float* gate = a.gate ? proj + w : nullptr;
-    float* qb = v.b.qbuf + first * size_t(w);
-    float* out = v.b.act + first * size_t(w);
-    attn_prep(proj, v.ld_proj, 0, a.q_width(), a.q_width() + nkv * hd, a.q_norm.w, a.k_norm.w, a.q_norm.offset,
-              a.q_norm.eps, a.theta, a.rot, nh, nkv, hd, q.rows, s->P, kPosPosition, false, qb, kb.ref(), st, 0,
-              nullptr, 0, CanvasKeys{}, a.mrope());
-    if (a.index_state >= 0) {  // a QSA layer: the sequence's index keys, its groups' scores and the ones it keeps
-      const SparseIndex ix{a.index_dim,
-                           a.index_heads,
-                           a.group,
-                           a.budget / a.group,
-                           a.rot,
-                           a.theta,
-                           a.mrope(),
-                           a.index_q_norm.w,
-                           a.index_k_norm.w,
-                           a.index_q_norm.eps,
-                           a.index_q_norm.offset};
-      indexed_attention(ix, v.b.index_proj + first * size_t(width), s->index_bufs.at(a.index_state).ref(),
-                        s->index_scores, s->cap / s->m->need.index_group + 1, s->index_selected, qb, kb.ref(), nh, nkv,
-                        hd, gate, v.ld_proj, out, q.rows, s->P, nullptr, st, s->index_tile, s->own.part,
-                        kQsaDecodeSplits, false, s->index_select_scratch, nullptr);
-    } else if (q.reads_cache(kb)) {
-      Launch own = rows_of(s).L;  // its attention's partials and counters, as in a round of its own
-      own.st = st;
-      s->stage_before(kb, 0, q.rows, st);
-      attention(qb, kb.staged(), nh, nkv, hd, q.rows, true, 0, 1.f / std::sqrt(float(hd)), s->P, gate, v.ld_proj, out,
-                w, s->own.part, round_splits(hd, nkv), own);  // a row's splits its round alone's
-    }
+    flyx_seq* s = bp.seq[i].s;
+    Launch own = rows_of(s).L;  // its attention's partials and counters, as in a round of its own
+    own.st = st;
+    attn_seq(bp, i, a, s->own.part, own);  // (a row's splits its round alone's)
   });
   gemm(v.b.act, w, a.w_out, H, w, v.b.x, H, R, !a.body_only, v.L);
 }
