@@ -398,7 +398,7 @@ bool rel_drafts(SharedRows& sr, size_t i) {
 // as few as hold the rows, each with its share of them (a group ends once it has it, or where the next sequence's
 // rows would pass a group's), and go by turns to the round's stream and its side stream (option side_drafts=0: the
 // round's stream alone): adjacent groups run side by side.  The same drafts whatever the groups and the streams.
-void rel_draft(SharedRows& sr, std::vector<bool>*) {
+void rel_draft(SharedRows& sr) {
   const BatchPass& bp = sr.bp;
   const std::vector<size_t>& drafting = sr.drafting;
   if (drafting.empty()) return;

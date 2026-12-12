@@ -563,7 +563,7 @@ void run_batch(const BatchPass& bp, BatchPart part) {
   } else if (dflash_members.size() == 1) {
     own_node(bp.seq[dflash_members[0]], 0, bp.v.L.st);
   }
-  shared.draft(&has_conf);
+  shared.draft();
   // The target's nodes: the first sequence's plan names them (launch_batch checked the others run the same).
   const flyx_plan* p0 = bp.seq[0].p;
   const size_t t0 = target_start(p0);

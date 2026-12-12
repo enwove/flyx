@@ -94,7 +94,7 @@ bool hc_drafts(SharedRows& sr, size_t i) {
 // Each of those sequences drafts with its plan's own node, in its own buffers: the drafts, their probability and
 // their margin of a draft of its own.  The fused node's on a stream of its own beside the others' (abreast), the
 // generic one's one sequence after the other.
-void hc_draft(SharedRows& sr, std::vector<bool>*) {
+void hc_draft(SharedRows& sr) {
   const BatchPass& bp = sr.bp;
   const std::vector<size_t>& drafting = sr.drafting;
   if (drafting.empty()) return;

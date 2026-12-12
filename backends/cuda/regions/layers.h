@@ -221,11 +221,9 @@ void seq_tables(BatchRounds& B, BatchPass* bp);
 //     sequence's own).
 //   drafts: takes sequence i's drafting from its plan's own node, for the stack's drafter (false: the node runs
 //     as it is).
-//   draft: the stack's drafter for those sequences together, each one's drafts what its own node drafts; it marks
-//     in conf the sequences whose drafts it leaves without a probability and margin, for the accept of a whole
-//     round.  A round whose rows run apart (launch_batch, by rows_apart) is three calls of run_batch, and its
-//     accept sees no mark of its drafting: the drafter of a stack with such rounds leaves every draft's probability
-//     and margin (rel_draft).
+//   draft: the stack's drafter for those sequences together, each one's drafts, their probability and their margin
+//     what its own node leaves (Pass::draft_conf stays set: a round whose rows run apart, launch_batch's by
+//     rows_apart, is three calls of run_batch, and its accept sees nothing of the drafting but what it left).
 //   context: the stack's drafter's context node, `at` nodes past the plans' targets' first, for the round's
 //     sequences (false for any other node).
 // Ahead of every node of the round's plan, whichever the stack, run_batch runs forward_nodes' steps ahead of a node
@@ -237,7 +235,7 @@ struct SharedStack {
   bool (*shares)(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_params* const* gens, int n);
   bool (*node)(SharedRows& sr, size_t k);
   bool (*drafts)(SharedRows& sr, size_t i);
-  void (*draft)(SharedRows& sr, std::vector<bool>* conf);
+  void (*draft)(SharedRows& sr);
   bool (*context)(SharedRows& sr, const flyx_node& n, const Block* b, size_t at);
 };
 // Whether a node is of the AttnRes bank or of the loop (RES_RESET, LOOP_PRELUDE, LOOP_NEXT, RES_MIX): among the
@@ -278,8 +276,8 @@ struct SharedRows {
   }
   bool node(size_t k) { return stack && stack->node(*this, k); }
   bool drafts(size_t i) { return stack && stack->drafts(*this, i); }
-  void draft(std::vector<bool>* conf) {
-    if (stack) stack->draft(*this, conf);
+  void draft() {
+    if (stack) stack->draft(*this);
   }
   bool context(const flyx_node& n, const Block* b, size_t at) { return stack && stack->context(*this, n, b, at); }
   const BatchPass& bp;
