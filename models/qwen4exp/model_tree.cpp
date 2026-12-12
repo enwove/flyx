@@ -893,8 +893,8 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
       "workspace: moe_task_room as op_sizing::moe_pairs_and_tasks_bytes, moe_stage_size as op_sizing::moe_stage_bytes",
       "workspace: attention partials as op_sizing, QSA blocks at kQsaDecodeSplits splits",
       "workspace: HC expand in the embedding step, output_hc collapse in the head step, PLE in its layer's step (the "
-      "CUDA backend runs each in that step: regions/step_spans.h; forced split attention raises the embedding and "
-      "head steps to the generic carve, prefill_workspace_minimum)",
+      "CUDA backend runs each in that step, regions/step_spans.h). The backend also quotes its actual carve for "
+      "forced split attention, Q8 staging introduced at load and decode-once staging via prefill_workspace_minimum",
       "hc_pass_carry_bytes: hc_wide + hc_norm + hc_inject sized for the pass's (decode: the round's) rows"};
 
   if (!reason.empty()) {

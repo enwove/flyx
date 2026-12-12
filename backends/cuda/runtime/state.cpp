@@ -113,6 +113,69 @@ void decode_once_critical_widths(const flyx_bmodel* m, int w_max, std::vector<in
     out.push_back(at);
   });
 }
+
+// The fewest rows at which decode_once_stage_need names staging (RowNeeds::decode_once_from): a candidate's
+// min_rows is INT_MAX exactly where its codes or scales would be 0, so past FLYX_MAX_ROWS the staging is nonzero
+// from the least min_rows on.
+int decode_once_first_width(const flyx_bmodel* m) {
+  const int tuning = m->opt.kernels.tuning;
+  int from = INT_MAX;
+  for_each_decode_once_candidate(m, [&](const BlockMat& w, int K) {
+    from = std::min(from, gemm_blocks_decode_once_min_rows(tuning, w.dtype, w.rows, K));
+  });
+  return from == INT_MAX ? INT_MAX : std::max(from, FLYX_MAX_ROWS + 1);
+}
+
+// The blocks a drafter binds (loader/bind.cpp drafter_blocks' Pass 2, read from the bound blocks): an MTP layer's
+// own block, attention, MLP or MoE and hyper-connection mixes; a kv-shared MTP block and its layers; DFlash2's,
+// DSpine's and DSpark's blocks and layers; EAGLE-4's block.  Their embeddings and heads are the target's.
+std::vector<char> drafter_owned_blocks(const flyx_bmodel* m) {
+  std::vector<char> out(m->blocks.size(), 0);
+  auto mark = [&](int j) {
+    if (j >= 0 && size_t(j) < out.size()) out[size_t(j)] = 1;
+  };
+  for (size_t i = 0; i < m->blocks.size(); ++i) {
+    const Block& blk = m->blocks[i];
+    if (const auto* t = std::get_if<MtpBlock>(&blk)) {
+      for (int j : {int(i), t->attn, t->mlp}) mark(j);
+      if (t->has_hc)
+        for (int j : {t->hc_attn, t->hc_ffn, t->hc_head}) mark(j);
+    } else if (const auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+      mark(int(i));
+      for (int j = 0; j < 2 * g->layers; ++j) mark(g->first_layer + j);
+    } else if (std::holds_alternative<DFlashBlock>(blk) || std::holds_alternative<DFlashLayer>(blk) ||
+               std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<DSparkLayer>(blk) ||
+               std::holds_alternative<Eagle4Block>(blk)) {
+      mark(int(i));
+    }
+  }
+  return out;
+}
+
+// Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
+// loader/bind.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's carve
+// stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
+// generic sizing takes q8 from its file's weight activations (FLYX_ACT_Q8), which say nothing of a conversion the
+// backend chose. The test is the effective quantization, not the option: auto keeping a float file's projections,
+// or a model without hyper-connections, made none.
+bool hc_made_q8(const flyx_bmodel* m, const RowNeeds& n) {
+  if (m->opt.hc_quant == 0 || !n.q8 || n.hc_streams == 0) return false;
+  for (const Block& blk : m->blocks)
+    if (const auto* h = std::get_if<HcBlock>(&blk);
+        h && (h->down.q8_inputs() || h->up.q8_inputs() || h->inject.q8_inputs() || h->down_inject.q8_inputs()))
+      return true;
+  return false;
+}
+
+// A MoE block's expert banks with 8-bit inputs, on the device or cold: RowNeeds::q8 takes them from the file's
+// activations (settle_rows), and so does a model's generic sizing.
+bool experts_take_q8(const Block& blk) {
+  const auto* e = std::get_if<MoeBlock>(&blk);
+  if (!e) return false;
+  auto cold = [](const auto& c) { return c && c->q8; };
+  return e->gate_up.blk.q8 || e->up.blk.q8 || e->down.blk.q8 || cold(e->cold_gu) || cold(e->cold_up) ||
+         cold(e->cold_down);
+}
 }  // namespace
 
 RowNeeds row_needs(const flyx_bmodel* m) {
@@ -130,7 +193,13 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       n.lora_part = std::max({n.lora_part, lora_down_part_floats(linears * rank, in, 1),
                               lora_down_part_floats(rank, last_in, 1)});
   };
-  for (const Block& blk : m->blocks) {
+  // Each block's 8-bit inputs are told apart by owner (RowNeeds::q8_target, q8_drafter): q8 is cleared before a
+  // block's branch and folded back after it, so the branches below set it as they always have.
+  const std::vector<char> drafter = drafter_owned_blocks(m);
+  for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+    const Block& blk = m->blocks[bi];
+    const bool q8_before = n.q8;
+    n.q8 = false;
     if (const auto* p = std::get_if<PleBlock>(&blk)) {
       const int W = p->dims.streams * p->dims.hidden, Z = p->heads() * p->dims.row_width;
       n.ple_embed = std::max(n.ple_embed, Z);
@@ -305,6 +374,8 @@ RowNeeds row_needs(const flyx_bmodel* m) {
                            &dsl->w_v_ctx, &dsl->w_gu, &dsl->w_gate, &dsl->w_up, &dsl->w_down})
         if (l->q8_inputs()) n.q8 = true;
     }
+    (drafter[bi] ? n.q8_drafter : n.q8_target) |= n.q8 || experts_take_q8(blk);
+    n.q8 = q8_before || n.q8;
   }
   if (has_rel_attn) n.max_bank = std::max(pass0_pushes + 2, 4);
   n.k_max = (k + 63) / 64 * 64;
@@ -325,6 +396,9 @@ RowNeeds row_needs(const flyx_bmodel* m) {
     else if (const auto* f = std::get_if<MlpBlock>(&b)) n.fp4 = n.fp4 && f->w_gu.q && f->w_down.q;
     else if (std::holds_alternative<RelAttnBlock>(b) || std::holds_alternative<MoeBlock>(b)) n.fp4 = false;
   }
+  // Settled here once, so a prefill workspace quote reads them without a look over the blocks.
+  n.load_q8 = hc_made_q8(m, n) || (n.q8_drafter && !n.q8_target);
+  n.decode_once_from = decode_once_first_width(m);
   return n;
 }
 
@@ -1274,22 +1348,6 @@ size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_ro
 
 namespace {
 
-// Hyper-connection projections the load made Q8_0 (BackendOptions::hc_quant: 1, or auto on a quantized model;
-// loader/bind.cpp resolve_hc_quant). Their 8-bit inputs set RowNeeds::q8 for the whole model, so every op's carve
-// stages 8-bit rows (scratch_bytes' q8 parts: past 16 rows the prefill GEMMs' 24 MiB of partial sums). A model's
-// generic sizing takes q8 from its file's weight activations (FLYX_ACT_Q8), which say nothing of a conversion the
-// backend chose. The test is the effective quantization, not the option: auto keeping a float file's projections,
-// or a model without hyper-connections, made none. O(1) where hc_quant is off (the default); else one look over
-// the blocks, per quote, never per step.
-bool hc_made_q8(const flyx_bmodel* m) {
-  if (m->opt.hc_quant == 0 || !m->need.q8 || m->need.hc_streams == 0) return false;
-  for (const Block& blk : m->blocks)
-    if (const auto* h = std::get_if<HcBlock>(&blk);
-        h && (h->down.q8_inputs() || h->up.q8_inputs() || h->inject.q8_inputs() || h->down_inject.q8_inputs()))
-      return true;
-  return false;
-}
-
 // Whether the target's HC block of `phase` runs in a prefill step of its own (regions/step_spans.h): the embedding's
 // step runs the HC EXPAND, the head's output_hc's COLLAPSE (an MTP drafter's COLLAPSE runs in its draft, not in a
 // step).
@@ -1322,8 +1380,10 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   if (enclosing_rows < 0) return fail("prefill_workspace_minimum: enclosing rows must not be negative");
   if (step_kind < -1 || step_kind > FLYX_RES_STEP_DRAFTER_ROUND)
     return fail("prefill_workspace_minimum: unknown step kind");
-  // Two of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
-  // other mode and model names 0 (the manifest stands).
+  // Three of the backend's own choices outgrow the models' generic sizing of an op; only they name a floor, and every
+  // other mode, model and width names 0 (the manifest stands).  Whether one applies is read from what the load
+  // settled (RowNeeds::load_q8, decode_once_from) in O(1); how much is the real carve of the step's ops at its rows
+  // (carve_prefill_workspace, the function the pass carves by), never an estimate.
   // * The forced split attention: its partials span every row, where flash caps them at a round's rows plus its
   //   split-KV bound (prefill_part_floats). A layer step names the widest carve at these rows over every op kind
   //   (prefill_max_workspace_bytes): a manifest step does not say which of its ops is the attention's, so the
@@ -1331,15 +1391,24 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
   //   widest op is another's. The embedding's and the head's steps name the generic carve of the HC EXPAND /
   //   COLLAPSE they run (none without hyper-connections); a drafter's context carves the same under either
   //   attention and names none.
-  // * Hyper-connection projections made Q8_0 at load (hc_made_q8): the 8-bit staging lands in every op's carve,
-  //   so each step kind names the real carve of the ops it runs: a layer step's widest as above, the embedding's
-  //   and the head's their HC generic carve, the head's also its own GEMM on the pass's last row
-  //   (classify_node_workspace: a prefill head is arg0's one row), a drafter's paged context its context carve.
+  // * 8-bit staging the load made (load_q8: hyper-connection projections made Q8_0, or a drafter's linears with
+  //   8-bit inputs beside a target without any: draft_weights=q8, auto beside GGML blocks, packed blocks kept as
+  //   stored): RowNeeds::q8 lands in every op's carve, so each step kind names the real carve of the ops it runs: a
+  //   layer step's widest as above, the embedding's and the head's their HC generic carve, the head's also its own
+  //   GEMM on the pass's last row (classify_node_workspace: a prefill head is arg0's one row), a drafter's paged
+  //   context its context carve.  A target with 8-bit inputs of its own names none for a drafter's: the generic
+  //   sizing has q8 from the target's activations already.
+  // * Decode-once weight staging (decode_once_stage_need), from the width the GPU's tuning table first takes it
+  //   for one of the model's matrices: every op's scratch at these rows holds it, so the same kinds as load_q8 name
+  //   their carve, the head's own one-row GEMM aside (decode-once never takes a round's rows).  Below that width,
+  //   on a GPU without such a rule, or under tuning=defaults, nothing.
   // -1 (any step) names the largest of its kinds' floors.
   const bool split = m->opt.kernels.attention == kAttnSplit;
-  const bool hc_q8 = hc_made_q8(m);
+  const bool load_q8 = m->need.load_q8;
+  const bool decode_once = rows > FLYX_MAX_ROWS && rows >= m->need.decode_once_from;
+  const bool staging = load_q8 || decode_once;
   uint64_t floor_bytes = 0;
-  if (split || hc_q8) {
+  if (split || staging) {
     const bool any = step_kind == -1;
     const auto generic = [&]() -> uint64_t {
       return carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::generic, true,
@@ -1350,12 +1419,12 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
       floor_bytes = std::max(floor_bytes, generic());
     if (any || step_kind == FLYX_RES_STEP_HEAD) {
       if (hc_phase_in_step(m, FLYX_HC_COLLAPSE)) floor_bytes = std::max(floor_bytes, generic());
-      if (hc_q8)
+      if (load_q8)
         floor_bytes = std::max<uint64_t>(
             floor_bytes, carve_prefill_workspace(m, 1, enclosing_rows, WorkspaceOpKind::head, true,
                                                  m->need.max_loop_rank > 0, m->need.moe_experts, nullptr, nullptr));
     }
-    if (hc_q8 && (any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && has_paged_drafter_context(m))
+    if (staging && (any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && has_paged_drafter_context(m))
       floor_bytes = std::max<uint64_t>(
           floor_bytes, carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
                                                false, 0, nullptr, nullptr));

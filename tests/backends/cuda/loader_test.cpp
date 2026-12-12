@@ -5936,6 +5936,162 @@ void decode_once_quote_dry_sizing() {
           "the staging steps in at gate|up's 385 rows, once");
 }
 
+// prefill_workspace_minimum's floors for the staging the backend adds past what the file's activations declare, on
+// models described on the host (no device memory, no kernel): decode-once weight staging from the width the
+// tuning table first takes it, and 8-bit inputs a drafter's linears were given at load beside a target without any.
+// Each floor is the real carve at the step's rows (prefill_max_workspace_bytes, carve_prefill_workspace), and
+// every case the generic sizing already covers names 0: another GPU's table, tuning=defaults, a width below the
+// crossover, a target with 8-bit inputs of its own, a drafter kept in float.
+void prefill_floor_staging() {
+  const int target = gemm_tuning_named("rtx5070ti");
+  require(target >= 0, "the tuning tables name the RTX 5070 Ti");
+  auto floor_of = [](flyx_bmodel& m, int rows, int kind, int enclosing = 0) {
+    uint64_t bytes = 12345;
+    require(prefill_workspace_minimum(&m, rows, enclosing, kind, &bytes) == 0, "the floor is quoted");
+    return bytes;
+  };
+  const int non_layer[] = {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT};
+
+  // Decode-once: the IQ3_XXS MLP layer of decode_once_quote_dry_sizing (5070 Ti crossovers: gate|up 385, down 513).
+  // Its 8-bit inputs are the file's (FLYX_ACT_Q8), so the generic sizing has q8 and load_q8 stays off; the staging
+  // is the backend's alone.
+  {
+    BackendOptions tuned, untuned, other;
+    tuned.kernels.tuning = target;
+    untuned.kernels.tuning = -1;
+    other.kernels.tuning = gemm_tuning_named("rtx5090");
+    require(other.kernels.tuning >= 0, "the tuning tables name the RTX 5090");
+    flyx_bmodel m(tuned), defaults(untuned), no_rule(other);
+    describe_decode_once_mlp(m);
+    describe_decode_once_mlp(defaults);
+    describe_decode_once_mlp(no_rule);
+    require(m.need.decode_once_from == 385 && defaults.need.decode_once_from == INT_MAX &&
+                no_rule.need.decode_once_from == INT_MAX,
+            "decode_once_from: the least crossover of the model's matrices, none without a rule for them");
+    require(m.need.q8_target && !m.need.q8_drafter && !m.need.load_q8,
+            "a target's own 8-bit inputs: q8 the file declares, no load-made staging");
+    const size_t stage_gu = gemm_blocks_decode_once_codes_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120) +
+                            gemm_blocks_decode_once_scales_bytes(FLYX_DT_GGML_IQ3_XXS, 34816, 5120);
+    for (const int w : {1, 16, 17, 256, 384}) {
+      require(floor_of(m, w, FLYX_RES_STEP_LAYER) == 0 && floor_of(m, w, -1) == 0,
+              "below gate|up's crossover the generic sizing stands: no floor");
+    }
+    for (const int w : {385, 512, 513, 1024, 4096}) {
+      const uint64_t layer = floor_of(m, w, FLYX_RES_STEP_LAYER);
+      require(layer == prefill_max_workspace_bytes(&m, w, 0) &&
+                  layer >= prefill_max_workspace_bytes(&defaults, w, 0) + stage_gu,
+              "from the crossover a layer step's floor is the real carve, its decode-once staging in it");
+      require(floor_of(m, w, -1) == layer, "any-kind names the layer floor");
+      require(floor_of(m, w, FLYX_RES_STEP_LAYER, 2 * w) == prefill_max_workspace_bytes(&m, w, 2 * w),
+              "a layer-major slice's floor is carved at its own rows inside its pass");
+      for (const int kind : non_layer)
+        require(floor_of(m, w, kind) == 0,
+                "no hyper-connections, no drafter context: the other step kinds name no floor");
+      require(floor_of(defaults, w, FLYX_RES_STEP_LAYER) == 0 && floor_of(no_rule, w, FLYX_RES_STEP_LAYER) == 0,
+              "tuning=defaults and a GPU without the rule name no floor");
+    }
+    // A DSpark drafter's paged context carves the same scratch (carve_scratch_k): its step names its context carve
+    // from the crossover, nothing below it.
+    flyx_bmodel with_context(tuned);
+    describe_decode_once_mlp(with_context);
+    DSparkBlock ds;
+    ds.hidden = 1024;
+    ds.nh = 8;
+    ds.nkv = 2;
+    ds.hd = 128;
+    ds.inter = 3072;
+    ds.block = 8;
+    ds.n_taps = 3;
+    with_context.blocks.push_back(ds);
+    with_context.need = row_needs(&with_context);
+    require(with_context.need.q8 && with_context.need.decode_once_from == 385 && !with_context.need.load_q8,
+            "the drafter block adds no 8-bit inputs of its own");
+    require(floor_of(with_context, 384, FLYX_RES_STEP_DRAFTER_CONTEXT) == 0,
+            "a drafter context below the crossover names no floor");
+    require(floor_of(with_context, 385, FLYX_RES_STEP_DRAFTER_CONTEXT) ==
+                carve_prefill_workspace(&with_context, 385, 0, WorkspaceOpKind::drafter_context, false, false, 0,
+                                        nullptr, nullptr),
+            "a drafter context from the crossover names its own carve");
+    require(floor_of(with_context, 385, FLYX_RES_STEP_HEAD) == 0,
+            "the head's one-row GEMM never takes decode-once: no head floor");
+  }
+
+  // Load-made 8-bit inputs of a drafter: a float target MLP beside a DSpark drafter whose layer's linears are Q8_0
+  // blocks with 8-bit inputs (draft_weights=q8, auto beside GGML blocks, or packed blocks kept as stored).
+  auto q8_lin = [](int rows) {
+    Lin l;
+    l.blk.push_back(BlockMat{reinterpret_cast<const uint8_t*>(0x1000), nullptr, FLYX_DT_GGML_Q8_0, rows, true});
+    return l;
+  };
+  auto describe = [&](flyx_bmodel& m, bool drafter_q8, bool target_q8, bool file_q8_only = false) {
+    m.hidden = 1024;
+    m.max_ctx = 4096;
+    MlpBlock mlp;
+    mlp.hidden = 1024;
+    mlp.inter = 4096;
+    if (target_q8) {
+      mlp.w_gu = q8_lin(2 * 4096);
+      mlp.w_down = q8_lin(1024);
+    }
+    DSparkBlock ds;
+    ds.hidden = 1024;
+    ds.nh = 8;
+    ds.nkv = 2;
+    ds.hd = 128;
+    ds.inter = 3072;
+    ds.block = 8;
+    ds.n_taps = 3;
+    ds.first_layer = 2;
+    ds.n_layers = 1;
+    DSparkLayer layer;
+    if (drafter_q8) {
+      layer.w_qkv = q8_lin(1024 + 2 * 256);
+      layer.w_o = q8_lin(1024);
+      layer.w_gu = q8_lin(2 * 3072);
+      layer.w_down = q8_lin(1024);
+    }
+    m.blocks = {mlp, ds, layer};
+    m.need = row_needs(&m);
+    if (file_q8_only) m.need.q8 = false;  // what the generic sizing of a float target sees
+  };
+  {
+    flyx_bmodel m, blind, kept, both;
+    describe(m, true, false);
+    describe(blind, true, false, true);
+    describe(kept, false, false);
+    describe(both, true, true);
+    require(m.need.q8 && m.need.q8_drafter && !m.need.q8_target && m.need.load_q8,
+            "a drafter's 8-bit inputs beside a float target: load-made staging");
+    require(!kept.need.q8 && !kept.need.load_q8 && both.need.q8_target && both.need.q8_drafter &&
+                !both.need.load_q8,
+            "a float drafter, or a target with 8-bit inputs of its own: none the generic sizing misses");
+    for (const int w : {1, 16, 17, 65, 512, 4096}) {
+      const uint64_t layer = floor_of(m, w, FLYX_RES_STEP_LAYER);
+      require(layer == prefill_max_workspace_bytes(&m, w, 0) && layer > 0,
+              "load-made 8-bit staging: a layer step's floor is the real carve");
+      // The scratch's 8-bit branch (q8 rows, 24 MiB of partial sums) against its bf16 one (rows x K twice beside a
+      // float target's GLU): past 16 rows and up to some hundreds of rows the 8-bit one is the wider; at 4,096 rows
+      // the bf16 branch covers it (launch.cu lay_out), so the floor is then the carve the generic sizing gives.
+      if (w > 16 && w <= 512)
+        require(layer > prefill_max_workspace_bytes(&blind, w, 0),
+                "past 16 rows the 8-bit parts outgrow what a float target's sizing carves");
+      require(floor_of(m, w, FLYX_RES_STEP_HEAD) ==
+                  carve_prefill_workspace(&m, 1, 0, WorkspaceOpKind::head, true, false, 0, nullptr, nullptr),
+              "the head step names its one-row GEMM's carve with the 8-bit staging");
+      require(floor_of(m, w, FLYX_RES_STEP_DRAFTER_CONTEXT) ==
+                  carve_prefill_workspace(&m, w, 0, WorkspaceOpKind::drafter_context, false, false, 0, nullptr,
+                                          nullptr),
+              "the drafter's paged context names its context carve");
+      require(floor_of(m, w, FLYX_RES_STEP_EMBED) == 0, "no hyper-connections: the embedding step names none");
+      for (flyx_bmodel* none : {&kept, &both})
+        for (const int kind : {-1, int(FLYX_RES_STEP_LAYER), int(FLYX_RES_STEP_EMBED), int(FLYX_RES_STEP_HEAD),
+                               int(FLYX_RES_STEP_DRAFTER_CONTEXT)})
+          require(floor_of(*none, w, kind) == 0,
+                  "a float drafter or a target's own 8-bit inputs name no floor");
+    }
+  }
+}
+
 // The same layer as the load estimate sees it: gate and up as two weights of N = 17,408, which bind packs into one
 // N = 34,816 matrix (stack_run_end), as a model description, with `lora_rank` on its three linears (0: none).
 struct DecodeOnceDesc {
@@ -10700,6 +10856,7 @@ int main(int argc, char** argv) {
     if (argc > 1 && std::string_view(argv[1]) == "prefill-quote") {
       prefill_quote_dry_sizing();
       decode_once_quote_dry_sizing();
+      prefill_floor_staging();
       decode_once_estimate_quote();
       lora_decode_once_estimate_quote();
       stack_runs();
@@ -10795,6 +10952,7 @@ int main(int argc, char** argv) {
     staging_file_ranges();
     decode_once_workspace_conditional();
     decode_once_quote_dry_sizing();
+    prefill_floor_staging();
     decode_once_estimate_quote();
     lora_decode_once_estimate_quote();
     stack_runs();

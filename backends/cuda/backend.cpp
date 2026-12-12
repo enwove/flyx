@@ -2643,7 +2643,7 @@ const flyx_backend_api kApi = {
     last_pass_telemetry,
     cold_layer_caps,
     seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
-    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split and hc_made_q8 carve floors (else 0)
+    prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split, load-made 8-bit and decode-once floors
     expert_prior_scores,        // ABI 113: the decode expert profile's blend for the planner's seed (above)
 };
 

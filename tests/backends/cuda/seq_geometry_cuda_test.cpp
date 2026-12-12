@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 extern "C" const flyx_backend_api* flyx_backend_get_api(void);
@@ -146,6 +147,47 @@ int main(int argc, char** argv) {
                     std::to_string(rows) + " rows");
         }
       api->close(hcq_m);
+    }
+    // draft_weights=q8 makes the tiny model's drafter linears Q8_0 at load beside its bf16 target: 8-bit staging the
+    // file's activations (the model's generic sizing) do not declare, so every op's carve holds it from the first
+    // row.  A layer step names the widest carve, the head step its one-row GEMM's, the DFlash2 context its context
+    // carve.  draft_weights=nvfp4 makes none, and names no floor (loader_test prefill_floor_staging has the host
+    // cases: decode-once's crossover, a target with 8-bit inputs of its own).
+    flyx::interfaces::ModelOptions with_dflash;
+    with_dflash.drafter = "dflash2";
+    const auto draft_model = flyx::models::open(file, with_dflash, &err);
+    if (!draft_model) return std::fprintf(stderr, "open DFlash2: %s\n", err.c_str()), 2;
+    for (const char* dw : {"draft_weights=q8", "draft_weights=nvfp4"}) {
+      const bool q8 = std::string_view(dw) == "draft_weights=q8";
+      flyx_open_options dw_opts{};
+      dw_opts.max_ctx = 1024;
+      dw_opts.options = dw;
+      flyx_bmodel* dw_m = nullptr;
+      check(api->open(&draft_model->desc(), &dw_opts, &dw_m) == 0 && dw_m, std::string("a ") + dw + " model opens");
+      if (!dw_m) continue;
+      check(dw_m->need.load_q8 == q8 && dw_m->need.q8_drafter == q8 && !dw_m->need.q8_target,
+            std::string(dw) + ": the drafter's 8-bit inputs are the load's, the bf16 target has none");
+      for (const int32_t rows : {1, 16, 17, 65, 1024}) {
+        uint64_t layer = 12345, head = 12345, context = 12345, embed = 12345;
+        check(api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_LAYER, &layer) == 0 &&
+                  api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_HEAD, &head) == 0 &&
+                  api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_DRAFTER_CONTEXT, &context) == 0 &&
+                  api->prefill_workspace_minimum(dw_m, rows, 0, FLYX_RES_STEP_EMBED, &embed) == 0,
+              std::string(dw) + ": quoted at " + std::to_string(rows) + " rows");
+        if (q8)
+          check(layer == prefill_max_workspace_bytes(dw_m, rows, 0) && layer > 0 &&
+                    head == carve_prefill_workspace(dw_m, 1, 0, WorkspaceOpKind::head, true,
+                                                    dw_m->need.max_loop_rank > 0, dw_m->need.moe_experts, nullptr,
+                                                    nullptr) &&
+                    context == carve_prefill_workspace(dw_m, rows, 0, WorkspaceOpKind::drafter_context, false,
+                                                       false, 0, nullptr, nullptr) &&
+                    context > 0 && embed == 0,
+                std::string(dw) + ": the real carves at " + std::to_string(rows) + " rows, none for the embedding");
+        else
+          check(layer == 0 && head == 0 && context == 0 && embed == 0,
+                std::string(dw) + ": no floor at " + std::to_string(rows) + " rows");
+      }
+      api->close(dw_m);
     }
   }
   check(m->paged == nullptr, "no resource plan yet: no paged runtime");

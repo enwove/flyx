@@ -610,6 +610,18 @@ struct RowNeeds {
   // (wide=auto)
   bool fp4 = false;
   bool dspark = false;
+  // Where q8's 8-bit staging comes from, for the prefill workspace floor (prefill_workspace_minimum): a target
+  // block's linears or expert banks (q8_target: what the file's own activations, and so a model's generic sizing,
+  // declare), and a drafter's own blocks (q8_drafter: draft_weights=q8, auto beside GGML blocks, or packed blocks
+  // kept as stored, which the target's activations say nothing of).
+  bool q8_target = false, q8_drafter = false;
+  // 8-bit staging the load made that a model's generic sizing does not see: hyper-connection projections made Q8_0
+  // (hc_quant), or a drafter's 8-bit inputs beside a target without any.  Settled once at load (row_needs).
+  bool load_q8 = false;
+  // The fewest rows at which decode-once weight staging (decode_once_stage_need) steps into the prefill scratch:
+  // the least gemm_blocks_decode_once_min_rows of any candidate matrix under the tuning table; INT_MAX where none
+  // (no rule for this GPU, tuning=defaults, or no matrix of a decode-once block type).  Settled once at load.
+  int decode_once_from = INT_MAX;
 };
 
 // option head_cert: head_certify's scratch (row norms, bound keys, surviving columns and their count), shared in shape
@@ -2442,9 +2454,11 @@ size_t carve_prefill_workspace(const flyx_bmodel* m, int R, int enclosing_rows, 
                                bool has_loop, int moe_experts, void* base, RowBufs* b);
 size_t prefill_max_workspace_bytes(const flyx_bmodel* m, int R, int enclosing_rows);
 // The ABI's prefill_workspace_minimum (113): pure host. A floor only where a choice of the backend's own outgrows
-// the generic sizing the models quote: the forced split attention (partials over every row of the pass) and
-// hyper-connection projections made Q8_0 at load (hc_made_q8, under any attention: 8-bit staging in every op's
-// carve). Each step kind then names the carve of the ops it runs (runtime/state.cpp); otherwise 0, the manifest stands.
+// the generic sizing the models quote: the forced split attention (partials over every row of the pass), 8-bit
+// staging the load made (RowNeeds::load_q8: hyper-connection projections made Q8_0, or a drafter's 8-bit inputs
+// beside a target without any), and decode-once weight staging from the width the tuning table first takes it
+// (RowNeeds::decode_once_from). Each step kind then names the carve of the ops it runs (runtime/state.cpp);
+// otherwise 0, the manifest stands.
 int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_rows, int32_t step_kind,
                               uint64_t* out_bytes);
 void zero_workspace_counters(const Scratch& sc, cudaStream_t st);
