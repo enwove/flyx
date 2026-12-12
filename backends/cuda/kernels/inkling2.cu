@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 #include <cooperative_groups.h>
 
@@ -432,12 +433,15 @@ constexpr int kLoopNormCache = 10;
 
 // Element i of an array in a kernel's parameters, its elements read by constant index and selected: an index known
 // only at run time makes every thread copy the parameter to its stack first.
+template <class T, int N, int... K>
+__device__ __forceinline__ T param_at(T const (&a)[N], int i, std::integer_sequence<int, K...>) {
+  T v = a[0];
+  ((i == K + 1 ? void(v = a[K + 1]) : void()), ...);
+  return v;
+}
 template <class T, int N>
 __device__ __forceinline__ T param_at(T const (&a)[N], int i) {
-  T v = a[0];
-#pragma unroll
-  for (int k = 1; k < N; ++k) v = i == k ? a[k] : v;
-  return v;
+  return param_at(a, i, std::make_integer_sequence<int, N - 1>());
 }
 
 __global__ void __launch_bounds__(512) k_loop_ctrl_prep(const float* __restrict__ cur, const float* __restrict__ msg,
@@ -833,16 +837,6 @@ __device__ __forceinline__ void with_weight_row(RoundWeight w, size_t offset, Do
   else dot(w.f32 + offset);
 }
 
-// The launch's controller c, its members picked in registers: an index into the kernel's by-value argument would have
-// every thread copy the controllers to its stack first.
-__device__ __forceinline__ LoopGate loop_gate_of(const LoopGates& G, int c) {
-  static_assert(kLoopGates == 3);
-  LoopGate g = G.g[0];
-  if (c == 1) g = G.g[1];
-  if (c == 2) g = G.g[2];
-  return g;
-}
-
 // A block: NO outputs (1, 2 or 4) of one controller's down projection for NR rows, 128 threads (4 warps), each thread
 // its inputs 128 apart in order, then the block's tree.  The rows' squares for cur's and msg's norms (raw[2 rank],
 // raw[2 rank + 1]) are summed by the blocks of output 0 in the same pass, in the same order.
@@ -1010,7 +1004,7 @@ template <int NR, int NO>
 __global__ void __launch_bounds__(kLoopGateThreads) k_loop_gate(LoopGates G, int H, int rank, int rows, float* raw) {
   pdl_trigger();
   const int c = blockIdx.z;
-  const LoopGate g = loop_gate_of(G, c);
+  const LoopGate g = param_at(G.g, c);
   const bool vec8 =
       (H & 7) == 0 &&
       ((g.down.b16 ? reinterpret_cast<uintptr_t>(g.down.b16) : reinterpret_cast<uintptr_t>(g.down.f32)) & 15u) == 0 &&
@@ -1109,7 +1103,7 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
     k_loop_apply_vec8(LoopGates G, int H, int rank, int rows, const float* raw) {
   pdl_trigger();
   const int c = blockIdx.z;
-  const LoopGate g = loop_gate_of(G, c);
+  const LoopGate g = param_at(G.g, c);
   if (g.gain.b16) {
     if (g.forget.b16) loop_apply_block<NR>(g, g.gain.b16, g.forget.b16, H, rank, rows, raw, c);
     else loop_apply_block<NR>(g, g.gain.b16, g.forget.f32, H, rank, rows, raw, c);
@@ -1128,7 +1122,7 @@ __global__ void __launch_bounds__(kLoopApplyBlock)
   pdl_wait();  // raw: the gate's kernel; cur and msg: the kernels before it
   const int tid = threadIdx.x, lane = tid & 31, h = blockIdx.x * (kLoopApplyBlock / 32) + (tid >> 5);
   const int r0 = blockIdx.y * NR, c = blockIdx.z;
-  const LoopGate g = loop_gate_of(G, c);
+  const LoopGate g = param_at(G.g, c);
   const size_t stride = loop_row_floats(rank);
   __shared__ float s_inv[2 * NR];
   if (tid < 2 * NR) {
