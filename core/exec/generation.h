@@ -259,9 +259,6 @@ class Generation {
   bool prefill(bool wait);
   bool finish_prefill();
   bool checkpoint_prompt_end();
-  // The session's chooser with the engine's rounds, and whether this reply's rounds may look drafts up in the sequence.
-  RoundChooser& rounds_configured();
-  bool lookup_rounds() const;
   // How a fresh prefill of the prompt, under this request's boundaries, ends its passes (no last pass for an
   // alignment above 1 or passes of a round's rows: no round tails there).
   FreshPasses fresh_passes() const;

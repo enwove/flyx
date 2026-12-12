@@ -912,21 +912,6 @@ bool Generation::checkpoint_prompt_end() {
                              false, media);
 }
 
-RoundChooser& Generation::rounds_configured() {
-  RoundChooser& rounds = s_->rounds();
-  if (!rounds.configured())
-    rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
-                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), &e_->round_ms_per_token(), e_->round_ms_at(),
-                     e_->round_tokens(), e_->round_costs(), e_->lookup_costs());
-  return rounds;
-}
-
-// Not for the reference of grammar tests (it masks every round's first token, one round at a time) nor in a
-// measurement's fixed cycle of rounds.
-bool Generation::lookup_rounds() const {
-  return e_->options().lookup && !(req_.grammar && req_.grammar_reference) && e_->options().cycle.empty();
-}
-
 bool Generation::finish_prefill() {
   if (cancelled()) clear_pending_shadow_pass();
   else complete_pending_shadow_pass();
@@ -1030,10 +1015,14 @@ bool Generation::finish_prefill() {
 
   // Rounds.  Which one to launch, and how many may be in flight, is the
   // session's RoundChooser's to say (core/speculation/chooser.h).
+  RoundChooser& rounds = s_->rounds();
   // Bit-exact output hides a chooser running on stand-in costs (all widths 1.0 ms: every round the widest), so fail
   // loudly in debug builds where the load did not time the rounds it may choose (Engine::time_load_rounds).
   assert(e_->round_costs_timed() && "speculation chooser entered with untimed round costs");
-  RoundChooser& rounds = rounds_configured();
+  if (!rounds.configured())
+    rounds.configure(&e_->widths(), &e_->round_drafters(), &e_->round_ms(), &e_->lookup_widths(), &e_->round_trunks(),
+                     &e_->lookup_ms(), &e_->adaptive_checkpoints(), &e_->round_ms_per_token(), e_->round_ms_at(),
+                     e_->round_tokens(), e_->round_costs(), e_->lookup_costs());
   // The reference for grammar tests masks every round's first token, one round at a time.
   every_ = req_.grammar && req_.grammar_reference;
   const std::vector<size_t>& cycle = e_->options().cycle;
@@ -1042,7 +1031,7 @@ bool Generation::finish_prefill() {
   const bool wide = !req_.grammar && g_.presence_penalty == 0.f && g_.frequency_penalty == 0.f &&
                     g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
   const bool adaptive = e_->options().adaptive && !every_ && g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
-  rounds.begin(lookup_rounds(), wide, adaptive);
+  rounds.begin(e_->options().lookup && !every_ && cycle.empty(), wide, adaptive);
   in_flight_ = 0;
   read_ms_ = 0;
   launching_ = more;
