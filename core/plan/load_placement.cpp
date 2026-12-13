@@ -425,12 +425,14 @@ void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, LoadPlacement&
   const uint64_t direct_reserve = std::max(reserve, 1536 * mib);
   uint64_t direct = b.pinned_bytes > direct_reserve ? b.pinned_bytes - direct_reserve : target;
   if (in.explicit_pinned_mb > 0) direct = std::min(direct, target);
+  PrefillBudgets host_budgets = b;
+  host_budgets.device_bytes = 0;
   if (out.walk.host_peak_bytes <= std::min(target, direct) &&
-      check_hand_plan_fit(out.walk, in.manifest, b, nullptr)) return;
+      check_hand_plan_fit(out.walk, in.manifest, host_budgets, nullptr)) return;
   const ExpertOrder order(in);
   if (in.allow_promotion && b.device_bytes && out.walk.host_peak_bytes > direct)
     promote_groups(in, order, direct, arena, out, promoted_keys);
-  if (out.walk.host_peak_bytes > target || !check_hand_plan_fit(out.walk, in.manifest, b, nullptr))
+  if (out.walk.host_peak_bytes > target || !check_hand_plan_fit(out.walk, in.manifest, host_budgets, nullptr))
     spill_weights(in, order, target, out);
 }
 }  // namespace
@@ -457,8 +459,12 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
   std::unordered_set<uint64_t> promoted_keys;
   if (!in.hand) {
     fit_host_tiers(in, arena, out, &promoted_keys);
+    // Phase 2 only maps resident objects (checked in place_initial_experts / promote_groups against device_bytes);
+    // out.walk also counts unmapped max-width VA workspace/arena, so validate host pinned & RAM budgets here.
+    PrefillBudgets host_budgets = in.budgets;
+    host_budgets.device_bytes = 0;
     std::string why;
-    if (!check_hand_plan_fit(out.walk, in.manifest, in.budgets, &why)) {
+    if (!check_hand_plan_fit(out.walk, in.manifest, host_budgets, &why)) {
       out.error = "initial load placement exceeds budgets: " + why;
       return out;
     }

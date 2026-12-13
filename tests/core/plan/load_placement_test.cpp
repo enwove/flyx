@@ -203,6 +203,12 @@ void test_host_tiers() {
   check(r.error.empty() && r.promoted && r.single_copy_experts && r.plan.keep.back() == plan::Keep::resident &&
             r.plan.keep.front() != plan::Keep::resident && r.pageable.count(last),
         "promote hot groups without moving pinned reads and spill promoted single_copy groups to pageable: " + r.error);
+  // Phase-2 unmapped max-width VA workspace can exceed device_bytes while physical packed residents still fit.
+  f.manifest.steps[0].workspace_carry_bytes = f.input.budgets.device_bytes;
+  r = f.solve();
+  check(r.error.empty() && r.promoted && r.single_copy_experts,
+        "phase-2 unmapped VA workspace does not reject valid physical load placement: " + r.error);
+  f.manifest.steps[0].workspace_carry_bytes = 0;
   f.input.allow_promotion = false;
   f.input.explicit_pinned_mb = 0;
   r = f.solve();
