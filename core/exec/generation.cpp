@@ -1999,8 +1999,7 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
   sb.session_id = s.plan_session_id();
   sb.pos_begin = pos_begin;
   sb.kv_fp8 = (e.options().kv == FLYX_KV_FP8);
-  std::optional<bool> unused_force_idx;
-  e.fill_kv_indexer_policy(&sb.kv_draft, &unused_force_idx);
+  sb.kv_draft = e.uses_kv_indexer();
   sb.speculation = (e.drafter() != "none" && e.model().drafters() > 0);
   sb.expert_group_size = e.default_expert_group_size();
   // The geometry the session's sequence was made with, frozen there (null: the static sizing); never asked again

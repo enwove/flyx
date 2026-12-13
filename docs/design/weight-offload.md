@@ -18,6 +18,11 @@ selects another device. See the [load options](../server.md) for the supported c
    The backend can use the file-read interface during the weight sweep (phase 2). The resulting
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
 
+After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
+once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`
+gives the session and planner the same four-bit index. With `auto`, the last explicit `strata_from` or
+`kv_full_precision_rows` sets the switch. Draft trees require exact reads.
+
 On CUDA, sessions have distinct virtual addresses. Physical KV pages come from shared device and host
 pools as the prefixes grow. `--sessions` limits the number of resident sessions. It does not multiply
 the KV budget by the context length. Admission accounts for the prompt and the requested reply, can

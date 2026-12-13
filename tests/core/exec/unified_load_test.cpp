@@ -3,6 +3,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "core/exec/engine.h"
@@ -34,8 +35,8 @@ void planner_env(bool on) {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const bool cuda = argc == 2 && std::string(argv[1]) == "--cuda";
-  if (!cuda && argc != 3) return 2;
+  if (argc != 3) return 2;
+  const bool cuda = std::string(argv[1]) == "--cuda";
   EngineOptions o;
   o.backend = cuda ? "cuda" : "cpu_ref";
   o.max_ctx = 512;
@@ -48,6 +49,47 @@ int main(int argc, char** argv) {
     check(false, err);
     return test::finish("unified_load");
   }
+  // The backend layout and both planner phases must use the same effective KV settings.
+  {
+    auto e = std::make_unique<Engine>();
+    auto opts = o;
+    auto verify = [&](const char* method, int mode, int bits, std::optional<bool> forced,
+                      int start, int denom, int recent) {
+      opts.kv_method = method;
+      if (!e->load(cuda ? argv[2] : argv[1], opts, &err)) return check(false, std::string(method) + " load: " + err);
+      const auto& sl = e->kv_layout();
+      check(sl.method == mode && sl.method_arg == bits && sl.strata_from == start,
+            std::string(method) + " session method, precision and switch");
+      for (const bool decode : {false, true}) {
+        auto work = e->make_unified_work_batch(decode ? 1 : 32, 0, decode);
+        check(work.force_kv_indexed == forced && work.kv_draft == (bits != 0) &&
+                  work.kv_indexer.has_value() == (bits != 0),
+              std::string(method) + " indexer policy");
+        if (work.kv_indexer) {
+          const auto& idx = *work.kv_indexer;
+          check(idx.bits_per_elem == sl.method_arg && idx.select_denom == denom && idx.recent_tokens == recent,
+                std::string(method) + " planner prices the configured copy and refinement");
+        }
+      }
+    };
+    verify("auto", FLYX_KV_AUTO, 2, std::nullopt, FLYX_STRATA_INHERIT, 16, 0);
+    verify("auto:3", FLYX_KV_AUTO, 3, std::nullopt, FLYX_STRATA_INHERIT, 64, 0);
+    verify("strata:4", FLYX_KV_STRATA, 4, true, FLYX_STRATA_INHERIT, 64, 0);
+    if (cuda) {
+      opts.backend_options = "kv_full_precision_rows=256,strata_from=96,strata_denom=8,strata_recent=12";
+      verify("auto:4", FLYX_KV_AUTO, 4, true, 96, 8, 12);
+      opts.backend_options = "strata_from=96,kv_full_precision_rows=0";
+      verify("auto", FLYX_KV_AUTO, 2, true, FLYX_STRATA_AT_ZERO, 16, 0);
+      opts.backend_options.clear();
+    }
+    verify("exact", FLYX_KV_READ_ALL, 0, false, opts.max_ctx, 0, 0);
+    opts.draft_trees = opts.draft_trees_given = true;
+    verify("auto:4", FLYX_KV_READ_ALL, 0, false, opts.max_ctx, 0, 0);
+    opts.kv_method = "strata:4";
+    const bool loaded = e->load(cuda ? argv[2] : argv[1], opts, &err);
+    check(!loaded && err.find("--draft-trees") != std::string::npos, "reject explicit Strata with draft trees");
+  }
+
   if (cuda) {
     check(!host->open_layout && !host->open_layout_with_pinned_room, "CUDA exposes no legacy open hooks");
     flyx_model_desc desc{};

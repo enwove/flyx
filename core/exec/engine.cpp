@@ -500,17 +500,12 @@ bool meaningful_draft_savings(const flyx_load_estimate& est) {
          est.draft_compact_savings * 10 >= est.draft_weights_bytes;
 }
 
-bool set_kv_method(const EngineOptions& opt, plan::KvTiers* tiers, std::string* err) {
-  interfaces::KvMethodSpec spec;
-  if (!interfaces::parse_kv_method(opt.kv_method, &spec, err)) return false;
-  if (spec.kind == interfaces::KvMethodKind::kExact) return true;
-  const bool strata = spec.kind == interfaces::KvMethodKind::kStrata;
-  if (opt.draft_trees && strata)
-    return *err = "--draft-trees: strata attention reads chains of drafts only", false;
-  // Trees of drafts read every position even in auto mode.
-  if (!opt.draft_trees) tiers->method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
-  tiers->method_arg = spec.bits;
-  return true;
+// Keep backend option validation at open. Only the effective values reach the planner.
+int kv_option_value(const std::string& text, int fallback) {
+  if (text.empty()) return fallback;
+  char* end = nullptr;
+  const long long value = std::strtoll(text.c_str(), &end, 10);
+  return *end == 0 && value >= 0 && value <= INT_MAX ? int(value) : fallback;
 }
 
 // A model file read from disk on a thread of its own while the load runs (ModelFile::read_ahead): the backend's
@@ -2506,8 +2501,10 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   if (opt_.vision_max_tokens < 0)
     return *err = "invalid --vision-max-tokens (must be >= 0)", false;
   if (!opt_.vision) opt_.mmproj_file.clear();
-  plan::KvTiers tiers;
-  if (!set_kv_method(opt_, &tiers, err)) return false;
+  interfaces::KvMethodSpec kv_method;
+  if (!interfaces::parse_kv_method(opt_.kv_method, &kv_method, err)) return false;
+  if (opt_.draft_trees && kv_method.kind == interfaces::KvMethodKind::kStrata)
+    return *err = "--draft-trees: strata attention reads chains of drafts only", false;
   host_keep_profile_ = plan::HostKeepProfile{};
   host_keep_measured_.store(false);
   host_keep_session_pending_ = false;
@@ -2614,7 +2611,32 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   model_ = interfaces::open_model(file_, mo, err);
   if (!model_) return false;
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
-  const bool requested_trees = opt_.draft_trees;
+  const bool strata = kv_method.kind == interfaces::KvMethodKind::kStrata;
+  opt_.draft_trees = opt_.draft_trees || (!opt_.draft_trees_given && opt_.speculative &&
+                                          model_->draft_trees_by_default() && !strata);
+  kv_config_ = {};
+  auto& tiers = kv_config_.tiers;
+  tiers.gpu = opt_.kv_gpu;
+  tiers.ram = opt_.kv_ram;
+  tiers.copy_gpu = opt_.kv_copy_gpu;
+  // Draft trees always read the full cache, including when the model selected them by default.
+  if (!opt_.draft_trees && kv_method.kind != interfaces::KvMethodKind::kExact) {
+    tiers.method = strata ? FLYX_KV_STRATA : FLYX_KV_AUTO;
+    tiers.method_arg = kv_method.bits;
+    if (!strata) {
+      const int start = kv_option_value(interfaces::backend_opt_get_switch(clean_backend_opts), -1);
+      if (start >= 0) tiers.strata_from = start == 0 ? FLYX_STRATA_AT_ZERO : start;
+    }
+    auto option = [&](const char* key, int fallback) {
+      return kv_option_value(interfaces::backend_opt_get(clean_backend_opts, key), fallback);
+    };
+    const int bits = kv_method.bits;
+    kv_config_.indexer = interfaces::KvIndexerSpec::pair_indexer(
+        "strata-" + std::to_string(bits) + "bit", bits,
+        option("strata_denom", kv_storage::strata_default_denom(bits)),
+        option("strata_least", kv_storage::kStrataLeast), option("strata_most", kv_storage::kStrataMost),
+        option("strata_recent", 0));
+  }
   if (opt_.vision && !opt_.mmproj_file.empty() && !model_->vision())
     return *err = "--mmproj " + opt_.mmproj_file + ": file is not a supported vision projector (mmproj)", false;
   if (const std::string modes = activations_summary(model_->desc()); !modes.empty())
@@ -2631,8 +2653,8 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
   model_max_new_ = file_.max_new_tokens();
 
-  return load_unified(tiers, clean_backend_opts, to_abi_vision_device(vdev),
-                      to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), requested_trees, ahead.started(), err);
+  return load_unified(clean_backend_opts, to_abi_vision_device(vdev),
+                      to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), ahead.started(), err);
 
 #if 0  // Retired fitter. No option, probe or failure can enter this code.
   const bool orig_has_vision = model_->vision() != nullptr;
@@ -14948,11 +14970,8 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
   }
 
   auto select = [&](int ctx) {
-    auto layout = initial;
-    layout.max_ctx = ctx;
-    if (opt_.kv_gpu >= 0) layout.device_positions = std::min(ctx, opt_.kv_gpu);
-    if (layout.device_positions >= ctx) layout.copy_host = 0;
-    if (layout.strata_from > ctx) layout.strata_from = ctx;
+    auto layout = kv_config_.layout(ctx);
+    if (layout.device_positions < ctx) layout.copy_host = initial.copy_host;
     opt_.max_ctx = ctx;
     budget_.layout = full_session_.layout = layout;
     full_session_.sizing_epoch = ++session_bill_epoch_;
@@ -15054,9 +15073,9 @@ bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) 
   return true;
 }
 
-bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                          int dw_abi, bool requested_trees, bool ahead_started,
-                          std::string* err) {
+bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+                          int dw_abi, bool ahead_started, std::string* err) {
+  const auto& tiers = kv_config_.tiers;
   const double t_load0 = os::now_ms();
   new_planner_ = {};
   deferred_return_fence_bytes_.store(0, std::memory_order_release);
@@ -15153,7 +15172,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_b
   if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
     open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
   open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
-  open_oo.auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
+  open_oo.auto_from = tiers.gpu >= 0 && tiers.ram != 0 ? tiers.gpu : INT32_MAX;
   open_oo.kv_fp8 = opt_.kv == FLYX_KV_FP8;
   open_oo.vision_device = vdev_abi;
   open_oo.vision_quant = vquant_abi;
@@ -15194,8 +15213,6 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_b
   }
   prefill_align_ = actual_align;
   unmerged_chunk_ = 0;
-  opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
-                                         model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
 
   // 2. Lower execution plans on the open handle.
   {
@@ -15220,31 +15237,14 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_b
   if (model_->drafters() == 0) active_draft_weights_.clear();
 
   // 3. Build un-tiered session layout and reserve VAs + probe exact packed object bytes (phase=3).
-  flyx_seq_layout loaded_layout{};
-  loaded_layout.max_ctx = target_ctx;
-  loaded_layout.device_positions = opt_.kv_gpu >= 0 ? std::min(target_ctx, opt_.kv_gpu) : INT32_MAX;
-  loaded_layout.method = tiers.method;
-  loaded_layout.method_arg = tiers.method_arg;
-  loaded_layout.copy_host = 0;
-  loaded_layout.strata_from = tiers.method == FLYX_KV_READ_ALL ? target_ctx : FLYX_STRATA_INHERIT;
-  if (tiers.method == FLYX_KV_AUTO) {
-    for (const char* key : {"strata_from", "kv_full_precision_rows"}) {
-      const std::string val = interfaces::backend_opt_get(clean_backend_opts, key);
-      if (!val.empty()) {
-        char* endp = nullptr;
-        const long parsed = std::strtol(val.c_str(), &endp, 10);
-        if (endp && *endp == '\0' && parsed >= 0 && parsed <= INT_MAX)
-          loaded_layout.strata_from = std::clamp(int(parsed), 0, target_ctx);
-      }
-    }
-  }
-  if (tiers.method != FLYX_KV_READ_ALL && loaded_layout.device_positions < target_ctx && opt_.kv_copy_gpu >= 0 &&
+  flyx_seq_layout loaded_layout = kv_config_.layout(target_ctx);
+  if (tiers.method != FLYX_KV_READ_ALL && loaded_layout.device_positions < target_ctx && tiers.copy_gpu >= 0 &&
       api_->seq_size) {
     flyx_seq_layout probe_layout = loaded_layout;
     probe_layout.copy_host = INT32_MAX;
     flyx_seq_size probe_sz{};
     if (api_->seq_size(bm_, &probe_layout, &probe_sz) == 0 && probe_sz.copies > 0) {
-      loaded_layout.copy_host = std::max(0, probe_sz.copies - opt_.kv_copy_gpu);
+      loaded_layout.copy_host = std::max(0, probe_sz.copies - tiers.copy_gpu);
     }
   }
   {
@@ -15256,7 +15256,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_b
 
   // 4. Query unpaged session size and skeleton memory to initialize Engine ledgers & budgets before phase=2.
   auto as_loaded_session = [&](flyx_seq_size sz) {
-    if (opt_.kv_gpu < 0 || (api_->kv_pool_usage && (sz.paged || sz.demand_device)))
+    if (tiers.gpu < 0 || (api_->kv_pool_usage && (sz.paged || sz.demand_device)))
       sz.device = plan::session_device_bill(sz, true);
     if (sz.device_positions == INT32_MAX) sz.device_positions = opt_.max_ctx;
     return sz;
@@ -15307,11 +15307,11 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_b
     ledger_.set_budget(0);
   }
   plan::KvTiers host = tiers;
-  host.ram = opt_.kv_ram == 0 ? -1 : opt_.kv_ram;
+  host.ram = tiers.ram == 0 ? -1 : tiers.ram;
   host.reserved = opt_.host_reserved;
   host.ram_reserve = opt_.ram_reserve;
   host.host_keep_profile = host_keep_profile_;
-  if (opt_.kv_ram == 0) host.pageable_host = true;
+  if (tiers.ram == 0) host.pageable_host = true;
   const os::HostMemory host_now = os::host_memory();
   host_ledger_.set_budget(plan::host_budget(host, host_now));
   host_pageable_budget_ = std::min(host_ledger_.budget(), plan::host_pageable_budget(host, host_now));
@@ -15619,7 +15619,7 @@ bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const
       prefill_pass_rows_cap(std::min(std::max(eff_ctx, 1), backend_max_prefill_rows()), kv_geometry.get());
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
   const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = (opt_.kv_method != "exact" && !opt_.draft_trees);
+  const bool kv_draft = uses_kv_indexer();
 
   interfaces::ManifestRequest primary_req;
   primary_req.phase = interfaces::ManifestPhase::prefill;
@@ -15773,7 +15773,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // the largest shape the planner can pick (F-07, F-14: uses backend_max_prefill_rows(), never hardcoded 16384).
   const bool spec = (drafter_ != "none" && model_->drafters() > 0);
   const bool kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  const bool kv_draft = (opt_.kv_method != "exact" && !opt_.draft_trees);
+  const bool kv_draft = uses_kv_indexer();
 
   // The primary session's K/V geometry on the layout the load settled (budget_.layout, the sessions' own), asked
   // again where it changed since phase 3: every manifest published below, and every request the planners later build
@@ -17105,7 +17105,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   req.context = std::max<int64_t>(opt_.max_ctx, 1);
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  req.kv_draft = (opt_.kv_method != "exact");
+  req.kv_draft = uses_kv_indexer();
   req.expert_group = default_expert_group_size();
 
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_) : layers;
@@ -17325,7 +17325,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   req.context = std::max<int64_t>(opt_.max_ctx, req.pos_begin + width);
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  req.kv_draft = (opt_.kv_method != "exact");
+  req.kv_draft = uses_kv_indexer();
   req.expert_group = default_expert_group_size();
 
   if (order == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && width > sub_rows) {
@@ -17613,12 +17613,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       // No loaded sessions' layout (or none sized yet while admission holds session_mu_): the budget's layout, or one
       // of the options', sized now and not kept.
       flyx_seq_layout sl = budget_.layout;
-      if (sl.max_ctx <= 0) {
-        sl.max_ctx = std::max<int32_t>({opt_.max_ctx, shape.rows, 1});
-        sl.device_positions = INT32_MAX;
-        sl.method = (opt_.kv_method == "exact") ? FLYX_KV_READ_ALL : FLYX_KV_AUTO;
-        sl.strata_from = FLYX_STRATA_INHERIT;
-      }
+      if (sl.max_ctx <= 0) sl = kv_config_.layout(std::max<int32_t>({opt_.max_ctx, shape.rows, 1}));
       std::string why;
       (void)probe_session_bills(sl, &bills, &why);  // refused: nothing pending, as a refused seq_size was before
     }
@@ -18291,22 +18286,6 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
   return ctx;
 }
 
-void Engine::fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const {
-  interfaces::KvMethodSpec kv_spec;
-  if (!interfaces::parse_kv_method(opt_.kv_method, &kv_spec, nullptr) ||
-      kv_spec.kind == interfaces::KvMethodKind::kExact || opt_.draft_trees) {
-    if (kv_draft_out) *kv_draft_out = false;
-    if (force_kv_indexed_out) *force_kv_indexed_out = false;
-  } else if (kv_spec.kind == interfaces::KvMethodKind::kStrata ||
-             !interfaces::backend_opt_get_switch(opt_.backend_options).empty()) {
-    if (kv_draft_out) *kv_draft_out = true;
-    if (force_kv_indexed_out) *force_kv_indexed_out = true;
-  } else {
-    if (kv_draft_out) *kv_draft_out = true;
-    if (force_kv_indexed_out) *force_kv_indexed_out = std::nullopt;
-  }
-}
-
 int Engine::unified_decode_round_width() const {
   if (!model_ || drafter() == "none" || model_->drafters() == 0) return 0;
   if (opt_.width > 0) return opt_.width;
@@ -18444,25 +18423,9 @@ plan::WorkBatch Engine::make_unified_work_batch(int rows, int64_t pos_begin, boo
   wb.widest_round_rows = plans_.widest_round_rows();
   wb.is_decode_round = is_decode_round;
   wb.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
-  fill_kv_indexer_policy(&wb.kv_draft, &wb.force_kv_indexed);
-  if (wb.kv_draft) {
-    auto opt_int = [&](const char* key, int fallback) -> int {
-      const std::string v = interfaces::backend_opt_get(opt_.backend_options, key);
-      if (v.empty()) return fallback;
-      try {
-        return std::stoi(v);
-      } catch (...) {
-        return fallback;
-      }
-    };
-    const int bits = opt_int("strata_bits", 2);
-    const int denom = opt_int("strata_denom", kv_storage::strata_default_denom(bits));
-    const int least = opt_int("strata_least", kv_storage::kStrataLeast);
-    const int most = opt_int("strata_most", kv_storage::kStrataMost);
-    const int recent = opt_int("strata_recent", 256);
-    wb.kv_indexer = interfaces::KvIndexerSpec::pair_indexer("strata-" + std::to_string(bits) + "bit", bits, denom,
-                                                            least, most, recent, /*min_ctx=*/4096);
-  }
+  wb.kv_draft = uses_kv_indexer();
+  wb.force_kv_indexed = kv_config_.force_indexed();
+  wb.kv_indexer = kv_config_.indexer;
   wb.speculation = (model_ != nullptr && drafter() != "none" && model_->drafters() > 0);
   wb.expert_group_size = default_expert_group_size();
   const std::string eh = interfaces::backend_opt_get(opt_.backend_options, "expert_hybrid");

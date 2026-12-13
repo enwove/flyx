@@ -631,7 +631,7 @@ class Engine {
   exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
-  void fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const;
+  bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
   int unified_decode_round_width() const;
   int default_expert_group_size() const;
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
@@ -1394,9 +1394,8 @@ class Engine {
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
   // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
   // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
-  bool load_unified(const plan::KvTiers& tiers, const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                    int dw_abi, bool requested_trees, bool ahead_started,
-                    std::string* err);
+  bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+                    int dw_abi, bool ahead_started, std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
@@ -1565,6 +1564,28 @@ class Engine {
   Grammar grammar_;
   std::mutex grammar_mu_;
   mutable vision::VisionCache vision_cache_;
+  // Resolve once after model defaults, before backend open. Session capacities can change
+  // without reinterpreting CLI options or changing the indexer's precision.
+  struct ResolvedKvConfig {
+    plan::KvTiers tiers;
+    std::optional<interfaces::KvIndexerSpec> indexer;
+
+    flyx_seq_layout layout(int ctx) const {
+      flyx_seq_layout sl{};
+      sl.max_ctx = ctx;
+      sl.device_positions = tiers.gpu >= 0 ? std::min(ctx, tiers.gpu) : INT32_MAX;
+      sl.method = tiers.method;
+      sl.method_arg = tiers.method_arg;
+      sl.strata_from = tiers.method == FLYX_KV_READ_ALL ? ctx : std::min(ctx, tiers.strata_from);
+      return sl;
+    }
+
+    std::optional<bool> force_indexed() const {
+      if (!indexer) return false;
+      if (tiers.method == FLYX_KV_STRATA || tiers.strata_from != FLYX_STRATA_INHERIT) return true;
+      return std::nullopt;
+    }
+  } kv_config_;
   ResourceLedger ledger_;
   plan::Budget budget_;                     // leases from ledger_
   int wanted_ctx_ = 0;                      // the context before the budget fitted it
