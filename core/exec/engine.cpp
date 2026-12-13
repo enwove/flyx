@@ -52,6 +52,7 @@
 #include "core/plan/move_cost.h"
 #include "core/plan/offload_plan.h"
 #include "core/plan/offload_planner.h"
+#include "core/plan/pageable_stage.h"
 #include "core/plan/pass_pricer.h"
 #include "core/plan/pass_width.h"
 #include "core/plan/plan_prices.h"
@@ -624,10 +625,7 @@ bool recommended_drafters(const nlohmann::json& d, std::vector<std::string>* out
 // The settings measured best for a model file (its header's "recommended": flyx pack --recommended), under every other
 // word: its drafter when neither the caller nor the environment named one (nor a drafter file to draft with).  Only
 // the drafter: backend options stay the caller's and the environment's, so a downloaded file changes no rounding.
-// "drafter" is a drafter word or a list of them, fastest first: the load drafts with the first, and the others are
-// tried in turn when it gets a shorter context than asked or streams target layers from RAM (*later; Engine::load
-// keeps the longest context, then the most target layers on the GPU).
-bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<std::string>* later) {
+bool apply_recommended(const nlohmann::json& h, EngineOptions* o) {
   const auto rec = h.is_object() ? h.find("recommended") : h.end();
   if (!h.is_object() || rec == h.end() || !rec->is_object()) return false;
   const auto drafter = rec->find("drafter");
@@ -636,13 +634,7 @@ bool apply_recommended(const nlohmann::json& h, EngineOptions* o, std::vector<st
       !recommended_drafters(*drafter, &words))
     return false;
   o->drafter = words[0];
-  std::string applied = " drafter " + words[0];
-  for (size_t i = 1; i < words.size(); ++i) {
-    applied += (i == 1 ? " (then " : ", ") + words[i];
-    if (later) later->push_back(words[i]);
-  }
-  log::info("flyx: the model file's recommended settings:%s%s", applied.c_str(),
-            words.size() > 1 ? " for a longer context or more target layers on the GPU)" : "");
+  log::info("flyx: the model file recommends drafter %s", o->drafter.c_str());
   return true;
 }
 
@@ -984,7 +976,7 @@ std::string load_options_key(EngineOptions o) {
   for (const size_t c : o.cycle) k << " " << c;
   k << "|options " << sanitize_key_field(o.backend_options) << "|act " << sanitize_key_field(o.activations)
     << "|chat " << sanitize_key_field(o.chat_template) << " " << o.chat_native << "|rounds " << o.lookup << " "
-    << o.draft_trees << " " << o.adaptive << " " << o.learn_costs << "|elastic " << o.elastic_load << " "
+    << o.draft_trees << " " << o.adaptive << " " << o.learn_costs << "|wide_prefill_cpu "
     << o.wide_prefill_cpu;
   return k.str();
 }
@@ -1978,7 +1970,7 @@ bool Engine::plan_memory(plan::KvTiers* tiers, int session_limit, int* asked_ctx
   else if (!plans_.refused.empty())
     log::warn("flyx: drafter %s: rounds of %d drafts at most (the backend does not run the others: %s)",
               drafter_.c_str(), plans_.widest(), plans_.refused.c_str());
-  if (opt_.ctx_max) opt_.max_ctx = model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed;
+  if (opt_.ctx_max) opt_.max_ctx = model_->trained_ctx() > 0 ? model_->trained_ctx() : interfaces::kMaxContext;
   *asked_ctx = opt_.max_ctx;
   // A file that drafts trees already locked AUTO to exact attention before preflight.
   const bool trees =
@@ -2192,7 +2184,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
   }
   if (opt_.ctx_max && model_->trained_ctx() <= 0)
     log::info("flyx: --ctx max: the model's file names no context of its own; %d tokens at most",
-              kCtxMaxUnnamed);
+              interfaces::kMaxContext);
   if (opt_.ctx_max && opt_.max_ctx == asked_ctx)
     log::info("flyx: --ctx max: context %d tokens, the model's own", opt_.max_ctx);
   else if (opt_.ctx_max)
@@ -2521,8 +2513,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   host_keep_session_pending_ = false;
   host_keep_profile_.exec_working_set = plan::sample_exec_working_set(os::host_memory());
   if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
-  std::vector<std::string> later_drafters;  // the file's other recommended drafters (tried: the drafter loop below)
-  const bool recommended = apply_recommended(file_.header(), &opt_, &later_drafters);
+  apply_recommended(file_.header(), &opt_);
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
@@ -2621,15 +2612,6 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   mo.activations = opt_.activations;
   mo.fp4_inputs = device_.fp4_inputs != 0;
   model_ = interfaces::open_model(file_, mo, err);
-  // A recommended drafter the file does not open with (a file packed elsewhere): the next, else none.
-  for (size_t i = 0; !model_ && recommended && i <= later_drafters.size(); ++i) {
-    log::warn("flyx: the model file's recommended drafter %s does not open: %s", mo.drafter.c_str(), err->c_str());
-    mo.drafter = opt_.drafter = i < later_drafters.size() ? later_drafters[i] : "none";
-    model_ = interfaces::open_model(file_, mo, err);
-    if (model_ && i < later_drafters.size())
-      later_drafters.erase(later_drafters.begin(), later_drafters.begin() + i + 1);
-    else if (model_) later_drafters.clear();
-  }
   if (!model_) return false;
   if (const char* note = model_->load_note()) log::info("flyx: %s", note);
   const bool requested_trees = opt_.draft_trees;
@@ -2649,7 +2631,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   }
   model_max_new_ = file_.max_new_tokens();
 
-  return load_unified(tiers, mo, later_drafters, clean_backend_opts, to_abi_vision_device(vdev),
+  return load_unified(tiers, clean_backend_opts, to_abi_vision_device(vdev),
                       to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), requested_trees, ahead.started(), err);
 
 #if 0  // Retired fitter. No option, probe or failure can enter this code.
@@ -2818,7 +2800,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     oo.gpu_experts_plus_one = flyx_encode_cap(resident_experts);
     oo.gpu_layers_plus_one = flyx_encode_cap(resident_layers);
     oo.max_ctx = ple && opt_.ctx_max
-                     ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed)
+                     ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : interfaces::kMaxContext)
                      : opt_.max_ctx;
     oo.verbose = opt_.verbose;
     oo.ple_placement = ple_placement;
@@ -2867,7 +2849,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
   // split, AUTO's switch and a drafter's start beside CPU experts.
   std::optional<int> joint_split;
   std::optional<flyx_load_estimate> joint_estimate;
-  const int joint_ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
+  const int joint_ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : interfaces::kMaxContext) : opt_.max_ctx;
   auto physical_host_rooms = [&] {
     const auto ram = os::host_memory();
     return plan::ResidencyFitter::host_rooms(ram, opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
@@ -5506,7 +5488,7 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
         host_keep_cache_on_ && host_keep_profile_.has_measurement)
       plan::write_host_keep(host_keep_dir_, host_keep_key_, host_keep_profile_, host_keep_max_extra_);
     if (ok && trees_by_switch) {
-      const int ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed)
+      const int ctx = opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : interfaces::kMaxContext)
                                    : opt_.max_ctx;
       // The layout's device positions do not move the switch: the open locked it (lock_auto_from) to auto_from, the
       // target-only K/V on the GPU (or --kv-gpu), unless a backend option's strata_from replaces it; either way it is
@@ -7247,7 +7229,6 @@ void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_expert
   if (!api_->set_expert_residency || !api_->estimate_load) return off("the backend moves no expert residency");
   if (!fit_experts) return off("--gpu-experts gives the split");
   if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");
-  if (!opt_.elastic_load) return off("the elastic load is off");
   dyn_.open = estimate;
   dyn_.open_text = estimate.options;
   dyn_.open.options = dyn_.open_text.c_str();
@@ -7489,7 +7470,7 @@ exec::SessionCounts Engine::session_counts() const {
 }
 
 bool Engine::probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out,
-                                 std::string* err) const {
+                                 std::string* err, bool at_capacity) const {
   *out = {};
   if (!api_ || !bm_ || !api_->seq_size) return *err = "no backend model to size sessions", false;
   flyx_seq_layout owner = layout, off = layout;
@@ -7497,6 +7478,12 @@ bool Engine::probe_session_bills(const flyx_seq_layout& layout, exec::CommittedS
   off.paged_kv = FLYX_PAGED_KV_OFF;
   flyx_seq_size owner_size{}, off_size{};
   if (api_->seq_size(bm_, &owner, &owner_size) == 0 && api_->seq_size(bm_, &off, &off_size) == 0) {
+    // A cache outside the paged slots can still map its linear buffers on demand. At the last
+    // token the whole buffer must fit. For a slot owner the walk already prices the paged planes.
+    if (at_capacity) {
+      if (!owner_size.paged) owner_size.unpaged_device = owner_size.device;
+      off_size.unpaged_device = off_size.device;
+    }
     *out = exec::committed_session_bills(owner_size, off_size);
     return true;
   }
@@ -10381,7 +10368,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   const bool has_device_budget = (device_.mem_total > 0) || (api_->estimate_load != nullptr);
   pre_load_ram_available_ = os::host_memory().available;
   const int target_ctx =
-      opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
+      opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : interfaces::kMaxContext) : opt_.max_ctx;
   if (target_ctx <= 0) {
     const std::string r = fit_refusal_reason("unknown_room", "straight-line load has non-positive max_ctx");
     emit_trace_refusal(r);
@@ -14812,9 +14799,149 @@ std::string unsupported_load_option(const EngineOptions& opt) {
 }
 }  // namespace
 
-bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
-                          const std::vector<std::string>& later_drafters,
-                          const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+// CUDA needs rates before packing. The host can seed prices after timing its loaded rounds.
+void Engine::initialize_load_prices() {
+  step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
+  {
+    exec::HardwareProbeRequest hpr;
+    hpr.api = api_;
+    hpr.bmodel = bm_;
+    hpr.model = model_.get();
+    hpr.step_work = step_work_model_.get();
+    hpr.vmm_cost = resource_vmm_cost_;
+    hpr.plain_round_ms =
+        (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
+    hpr.max_ctx = opt_.max_ctx;
+    hpr.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
+    std::string probe_err;
+    if (!hw_probe_registry_.populate(hpr, &hardware_speeds_, nullptr, &probe_err)) {
+      log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
+                probe_err.c_str());
+    }
+  }
+}
+
+// A context probe changes only the session layout. The open model, drafters and weights stay fixed.
+// At the upper bound the backend has reserved addresses, but phase 2 has not read target weights.
+bool Engine::fit_load_context(const flyx_memory_info& memory, std::string* err) {
+  const flyx_seq_layout initial = full_session_.layout;
+  const int sessions = session_counts().committed;
+  const bool device = unified_manifest_load_ && memory.total != 0;
+  uint64_t pinned_room = UINT64_MAX;
+  if (api_->host_pinned) {
+    uint64_t used = 0, cap = 0;
+    if (api_->host_pinned(&used, &cap) != 0) return *err = "cannot query pinned host capacity", false;
+    if (cap) pinned_room = cap - std::min(cap, used);
+  }
+
+  auto select = [&](int ctx) {
+    auto layout = initial;
+    layout.max_ctx = ctx;
+    if (opt_.kv_gpu >= 0) layout.device_positions = std::min(ctx, opt_.kv_gpu);
+    if (layout.device_positions >= ctx) layout.copy_host = 0;
+    if (layout.strata_from > ctx) layout.strata_from = ctx;
+    opt_.max_ctx = ctx;
+    budget_.layout = full_session_.layout = layout;
+    full_session_.sizing_epoch = ++session_bill_epoch_;
+    invalidate_session_bills();
+  };
+
+  // Unknown sizes, invalid manifests and backend errors are fatal even in automatic mode.
+  // Only a measured shortfall can lower the context.
+  plan::CtxLimit limit = plan::CtxLimit::kNone;
+  std::string shortage;
+  auto fits = [&](int ctx) -> std::optional<bool> {
+    select(ctx);
+    const auto& layout = full_session_.layout;
+    exec::CommittedSessionBills bills;
+    if (!probe_session_bills(layout, &bills, err, /*at_capacity=*/true)) return std::nullopt;
+    store_session_bills(bills, full_session_.sizing_epoch);
+    const auto pending = exec::pending_sessions(bills, sessions, 0, false);
+    auto short_of = [&](plan::CtxLimit by, const char* resource, uint64_t need, uint64_t room) {
+      limit = by;
+      shortage = std::string(resource) + " requires " + std::to_string(need) +
+                 " bytes, only " + std::to_string(room) + " available";
+      return false;
+    };
+    if (pending.host > host_ledger_.available())
+      return short_of(plan::CtxLimit::kHost, "session RAM", pending.host, host_ledger_.available());
+    if (pending.unmapped > host_pageable_budget_)
+      return short_of(plan::CtxLimit::kHost, "session process memory", pending.unmapped, host_pageable_budget_);
+    if (pending.pinned > pinned_room)
+      return short_of(plan::CtxLimit::kHost, "pinned session RAM", pending.pinned, pinned_room);
+    if (memory.total == 0) return true;
+    const uint64_t room = memory.free - std::min(memory.free, budget_.device_reserve);
+    if (pending.device > room)
+      return short_of(plan::CtxLimit::kGpu, "session VRAM", pending.device, room);
+    if (!device) return true;
+
+    // With demand paging the initial bucket alone says nothing about whether the last token fits.
+    // Quote the steady layout at the end of this context. The planner bills the owner's paged K/V
+    // and movable weights, while prefill_budgets deducts the session arenas exactly once.
+    if (!refresh_load_kv_geometry(&layout, err)) return std::nullopt;
+    interfaces::BoundModelTree bound;
+    bound.session.kv_geometry = load_kv_geometry_.get();
+    const auto loop = make_unified_loop_context();
+    plan::PlanRequest request;
+    // The solver places the full speculative round at the supplied end position. Starting
+    // it at ctx - 1 here would count the extra rows again in the manifest's context.
+    request.work = make_unified_work_batch(1, 0, true);
+    request.state = exec::snapshot_runtime_state(loop, request.work);
+    request.state.weights_on_disk = true;
+    request.bound_model = &bound;
+    request.speeds = &hardware_speeds_;
+    request.expert_heat = &expert_heat_;
+    request.build_manifest = loop.build_manifest;
+    request.estimate_step_work = loop.estimate_step_work;
+    request.model_name = model_file().arch();
+    const auto& b = request.state.budgets;
+    if (!b.device_bytes) {
+      plan::PrefillBudgets checked;
+      if (!prefill_budgets({}, &checked, err)) return std::nullopt;
+      limit = plan::CtxLimit::kGpu;
+      shortage = "no decode VRAM remains after reserving session memory and device headroom";
+      return false;
+    }
+    const auto candidate = unified_planner_.solve_decode_layout(request, ctx, /*use_cache=*/false);
+    const auto& walk = candidate.walk_result;
+    if (!candidate.manifest || !walk.valid) {
+      *err = candidate.error.empty() ? "cannot size the full decode layout" : candidate.error;
+      return std::nullopt;
+    }
+    const uint64_t need = plan::walk_device_need(walk);
+    if (need > b.device_bytes) return short_of(plan::CtxLimit::kGpu, "decode VRAM", need, b.device_bytes);
+    if (!candidate.ok) {
+      *err = candidate.error;
+      return std::nullopt;
+    }
+    if (b.pinned_bytes && walk.host_peak_bytes > b.pinned_bytes)
+      return short_of(plan::CtxLimit::kHost, "pinned decode RAM", walk.host_peak_bytes, b.pinned_bytes);
+    if (b.ram_bytes && (walk.host_peak_bytes > b.ram_bytes ||
+                        walk.private_pageable_bytes > b.ram_bytes - walk.host_peak_bytes))
+      return short_of(plan::CtxLimit::kHost, "decode RAM", walk.private_pageable_bytes + walk.host_peak_bytes, b.ram_bytes);
+    return true;
+  };
+
+  const auto full = fits(initial.max_ctx);
+  if (!full) return false;
+  if (*full) return true;
+  if (!opt_.ctx_max)
+    return *err = "--ctx " + std::to_string(initial.max_ctx) + " does not fit. " + shortage, false;
+  int lo = 0, hi = initial.max_ctx;
+  while (hi - lo > 1) {
+    const int mid = lo + (hi - lo) / 2;
+    const auto ok = fits(mid);
+    if (!ok) return false;
+    if (*ok) lo = mid;
+    else hi = mid;
+  }
+  if (!lo) return *err = "no context fits the selected model. " + shortage, false;
+  if (opt_.max_ctx != lo) select(lo);
+  budget_.ctx_limit = limit;
+  return true;
+}
+
+bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                           int dw_abi, bool requested_trees, bool ahead_started,
                           std::string* err) {
   const double t_load0 = os::now_ms();
@@ -14872,11 +14999,12 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   // no device round headroom. The reference backend validates the same manifests with static sizes.
   unified_manifest_load_ = cuda;
 
-  const int target_ctx =
-      opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
-  if (target_ctx <= 0) {
-    return fail_load(fit_refusal_reason("unknown_room", "unified load has non-positive max_ctx"));
-  }
+  opt_.ctx_max = opt_.ctx_max || (!opt_.ctx_given && opt_.max_ctx == 0);
+  const int trained = model_->trained_ctx();
+  const int ceiling = trained > 0 ? std::min(trained, interfaces::kMaxContext) : interfaces::kMaxContext;
+  const int target_ctx = opt_.ctx_max ? ceiling : opt_.max_ctx;
+  if (target_ctx <= 0 || target_ctx > interfaces::kMaxContext)
+    return fail_load("invalid context length " + std::to_string(target_ctx));
   opt_.max_ctx = target_ctx;
 
   // Resolve the cache precision once, before opening the model.
@@ -14891,7 +15019,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   }
 
   const auto* ple = interfaces::ple_table(file_);
-  // Keep the option string alive through all open attempts and force the same CUDA binding on each.
+  // The selected model, including its drafters, is fixed before backend open.
   std::string open_text = clean_backend_opts;
   if (cuda) {
     open_text = interfaces::backend_opt_strip(open_text, "expert_pack");
@@ -14918,32 +15046,15 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   open_oo.vision_quant = vquant_abi;
   open_oo.draft_weights = dw_abi;
   const double t_skel0 = os::now_ms();
-  size_t next = 0;
-  for (;;) {
-    if (cuda && !model_->model_tree())
-      return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
-                       ". Use --backend cpu_ref for reference execution.");
-    open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
-    if (api_->open(&model_->desc(), &open_oo, &bm_) == 0) {
-      if (!bm_) return fail_load("unified backend open returned no model");
-      break;
-    }
+  if (cuda && !model_->model_tree())
+    return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
+                     ". Use --backend cpu_ref for reference execution.");
+  open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+  if (api_->open(&model_->desc(), &open_oo, &bm_) != 0) {
     const char* message = api_->last_error ? api_->last_error() : nullptr;
-    const std::string why = message && *message ? message : "unified backend open failed";
-    if (!opt_.elastic_load || !model_->drafters() || bm_) return fail_load(why);
-    // Only change the drafter, never the loader or the placement policy.
-    std::unique_ptr<interfaces::Model> candidate;
-    interfaces::ModelOptions mo = base_mo;
-    while (!candidate && next <= later_drafters.size()) {
-      mo.drafter = next < later_drafters.size() ? later_drafters[next] : "none";
-      ++next;
-      std::string ignored;
-      candidate = interfaces::open_model(file_, mo, &ignored);
-    }
-    if (!candidate) return fail_load(why);
-    model_ = std::move(candidate);
-    opt_.drafter = mo.drafter;
+    return fail_load(message && *message ? message : "unified backend open failed");
   }
+  if (!bm_) return fail_load("unified backend open returned no model");
   const double t_skel_ms = os::now_ms() - t_skel0;
   cached_prefill_launch_bm_ = nullptr;
   cached_prefill_launch_rows_ = 0;
@@ -14982,18 +15093,18 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
       return fail_load(lower_err);
     }
   }
-  const int refused = plans_.refused_drafter;
-  if (refused >= 0 && opt_.drafter == model_->drafter_name(refused)) {
-    return fail_load("--drafter " + opt_.drafter + ": the backend does not run its rounds (" + plans_.refused + ")");
+  if (const int refused = plans_.refused_drafter; refused >= 0)
+    return fail_load(std::string("backend cannot run selected drafter ") + model_->drafter_name(refused) +
+                     " (" + plans_.refused + ")");
+  for (const size_t i : opt_.cycle) {
+    if (i < plans_.widths.size()) continue;
+    std::string why = "--cycle " + std::to_string(i) + ": the rounds are";
+    for (size_t k = 0; k < plans_.widths.size(); ++k)
+      why += (k ? ", " : " ") + std::to_string(k) + " (" + round_name(k) + ")";
+    return fail_load(why);
   }
-  drafter_.clear();
-  for (int d = 0; d < model_->drafters(); ++d) {
-    if (d != refused) drafter_ += (drafter_.empty() ? "" : "+") + std::string(model_->drafter_name(d));
-  }
-  if (drafter_.empty()) {
-    drafter_ = "none";
-    active_draft_weights_.clear();
-  }
+  drafter_ = model_->drafter();
+  if (model_->drafters() == 0) active_draft_weights_.clear();
 
   // 3. Build un-tiered session layout and reserve VAs + probe exact packed object bytes (phase=3).
   flyx_seq_layout loaded_layout{};
@@ -15033,7 +15144,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   // 4. Query unpaged session size and skeleton memory to initialize Engine ledgers & budgets before phase=2.
   auto as_loaded_session = [&](flyx_seq_size sz) {
     if (opt_.kv_gpu < 0 && sz.unpaged_device > 0) sz.device = sz.unpaged_device;
-    if (sz.device_positions == INT32_MAX && target_ctx > 0) sz.device_positions = target_ctx;
+    if (sz.device_positions == INT32_MAX) sz.device_positions = opt_.max_ctx;
     return sz;
   };
   flyx_seq_size real_loaded_size{};
@@ -15092,7 +15203,25 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   host_pageable_budget_ = std::min(host_ledger_.budget(), plan::host_pageable_budget(host, host_now));
   budget_.host_budget = host_ledger_.budget();
   budget_.host_pageable_budget = host_pageable_budget_;
-  wanted_ctx_ = opt_.max_ctx;
+  round_ms_.clear();
+  round_timed_.clear();
+  if (cuda) initialize_load_prices();
+
+  wanted_ctx_ = target_ctx;
+  std::string capacity_error;
+  if (!fit_load_context(post_lower_mi, &capacity_error)) return fail_load(capacity_error);
+  invalidate_session_bills();  // Publication prices the starting footprint of demand-paged caches.
+  if (opt_.max_ctx != target_ctx) {
+    // Phase 3 reserved the upper bound. Publish only the chosen layout, with its own K/V geometry.
+    flyx_seq_size fitted{};
+    if (api_->seq_size(bm_, &full_session_.layout, &fitted) != 0)
+      return fail_load("failed to size the selected session");
+    full_session_.size = as_loaded_session(fitted);
+    budget_.session_bytes = full_session_.size.device;
+    budget_.session_host_bytes = fitted.host;
+    budget_.session_host_mapped = fitted.host_mapped;
+    log::info("flyx: --ctx max selected %d tokens (upper bound %d)", opt_.max_ctx, target_ctx);
+  }
   loaded_open_ = open_oo;
   loaded_open_text_ = open_text;
   loaded_open_.options = nullptr;
@@ -15118,8 +15247,6 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   //    and publish phase=0.
   has_full_width_sample_ = false;
   packed_experts_at_publish_ = cuda;
-  round_ms_.clear();
-  round_timed_.clear();
   // A host backend already has all its weights. Time its actual rounds without a device packing pass.
   if (!cuda) {
     std::string why;
@@ -15674,32 +15801,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   load_bound_model.session.kv_geometry = kv_geometry;
   const interfaces::BoundModelTree* const load_bound_model_ptr =
       (unified_manifest_load_ && kv_geometry) ? &load_bound_model : nullptr;
-
-  // A cold load may need a placement before there are weights to run. The hardware registry
-  // measures transfers independently of the model. Seed it once, reusing it for calibration.
-  auto initialize_load_prices = [&] {
-    // Build the unified ExactStepWorkModel once from flyx_model_desc + prefill_program and seed HardwareSpeeds
-    // through the single-source HardwareProbeRegistry (zero duplicate probes; unified hw_profile_v2 cache).
-    step_work_model_ = plan::ExactStepWorkModel::from_model(*model_, opt_.kv == FLYX_KV_FP8);
-    {
-      exec::HardwareProbeRequest hpr;
-      hpr.api = api_;
-      hpr.bmodel = bm_;
-      hpr.model = model_.get();
-      hpr.step_work = step_work_model_.get();
-      hpr.vmm_cost = resource_vmm_cost_;
-      hpr.plain_round_ms =
-          (!round_ms_.empty() && !round_timed_.empty() && round_timed_[0] && round_ms_[0] > 0.0) ? round_ms_[0] : 0.0;
-      hpr.max_ctx = opt_.max_ctx;
-      hpr.cache_dir = !step4_cache_dir_.empty() ? step4_cache_dir_ : (os::strata_profile_dir() + "/plan_cache");
-      std::string probe_err;
-      if (!hw_probe_registry_.populate(hpr, &hardware_speeds_, nullptr, &probe_err)) {
-        log::warn("flyx: hardware probe registry failed (%s); unified solver will rely on fallback rates",
-                  probe_err.c_str());
-      }
-    }
-  };
-  if (calibrate_after_pack) initialize_load_prices();
 
   default_resource_layers_.clear();
   active_resource_phase_ = -1;

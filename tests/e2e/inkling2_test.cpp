@@ -3338,7 +3338,21 @@ void test_prefill_borrows_exec(const std::string& model_path) {
     g_fake_borrow.reset(2048);
     Engine e;
     std::string err;
-    check(e.load(model_path, make_opts("off"), &err), "borrow baseline load: " + err);
+    // The old borrow baseline explicitly required the retired switch. Never construct
+    // a session on a failed load. Exercise its prompt lengths on the unified path.
+    const bool loaded = e.load(model_path, make_opts("off"), &err);
+    check(!loaded && !e.bmodel() && err.find("--plan-switch off") != std::string::npos,
+          "refuse the legacy borrow baseline before opening a session: " + err);
+    if (!loaded) {
+      auto automatic = load_engine(model_path, "cpu_ref", {.max_ctx = 2048, .prefill_chunk = 0});
+      for (const auto* prompt : {&prompt_64, &prompt_1024, &prompt_1536}) {
+        GenerateResult fixed{}, fitted{};
+        const auto expected = run_gen(*cpu_eng, *prompt, 8, &fixed);
+        const auto actual = run_gen(*automatic, *prompt, 8, &fitted);
+        check(expected.size() == 8 && actual == expected, "unified prefill preserves tokens across chunk sizes");
+      }
+      return;
+    }
     check(e.prefill_chunk() == 256 && !e.plan_dynamic(),
           "borrow baseline: prefill_chunk=256, dynamic off (chunk=" + std::to_string(e.prefill_chunk()) +
               " dyn=" + std::to_string(e.plan_dynamic()) + ")");

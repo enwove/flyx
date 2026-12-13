@@ -5,7 +5,7 @@ the record (a round whose last token, the end token, was a draft marked so), the
 decoding (tests/e2e/check_dv.py, which refuses a drafted run as plain decoding), the record on stdout with --json
 alone, a bad line refused by its number before any prompt runs, and an output file that cannot be written before the
 model loads; the built-in prompts' --json as before; --cycle's rounds past the engine's refused at load; both
-records list what the (elastic) load changed to fit the device.
+records preserve the empty load_adjustments field.
 
     python tests/apps/flyx-cli/bench_prompts_test.py FLYX ASSETS TEMPLATE   (TEMPLATE: tests/core/render/templates/
                                                                             qwen3.5.jinja, the tiny model's has none)
@@ -78,8 +78,6 @@ with tempfile.TemporaryDirectory() as tmp:
     check(ps[1]["prompt_ids"] == rendered, "messages: rendered as written")
     check(ps[2]["prompt_ids"] == [1, 5, 6, 7], "token ids: the prompt as given")
     check(rec["max_new_tokens"] == 64 and rec["kv"] in ("16", "fp8") and rec["eos_ids"], "what the run used")
-    # bench loads through the elastic fit as run and serve do; the record lists what the load changed to fit the
-    # device (the float64 backend has no device memory to fit: nothing).
     check(rec.get("load_adjustments") == [], "the load's adjustments in the record: none here",
           rec.get("load_adjustments"))
     # and whether the per-request plans run, the moves they made during each prompt (a prompt after a move runs on
@@ -163,7 +161,7 @@ with tempfile.TemporaryDirectory() as tmp:
         builtin = None
     check(builtin is not None and len(builtin["prompts"]) == 3 and "decode_tok_s" in builtin,
           "the built-in prompts: --json still the record alone on stdout", r.stdout[:200])
-    check(builtin is not None and builtin.get("load_adjustments") == [] and builtin.get("ctx", 0) > 0,
+    check(builtin is not None and builtin.get("load_adjustments") == [] and builtin.get("ctx") == 4096,
           "the built-in prompts' record: the load's adjustments (none) and the context it ran at",
           None if builtin is None else (builtin.get("load_adjustments"), builtin.get("ctx")))
     check(builtin is not None and isinstance(builtin.get("plans_off"), str) and
@@ -174,13 +172,16 @@ with tempfile.TemporaryDirectory() as tmp:
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "-n", "8", "--json", out)
     check(r.returncode == 0 and os.path.exists(out) and "decode:" in r.stdout,
           "the built-in prompts: --json FILE, the summary on stdout", r.stdout)
+    # Remove the training bound without shifting the offsets in the fixture. Keep the real
+    # session small while checking that the search starts at the supported context limit.
+    unnamed = os.path.join(tmp, "unnamed.flyx")
+    with open(MODEL, "rb") as src, open(unnamed, "wb") as dst:
+        dst.write(src.read().replace(b'"max_pos": 4096', b'"max_pos": 0   ', 1))
+    r = flyx("bench", unnamed, "--backend", "cpu_ref", "--kv-ram", "0.02", "-n", "4", "--json")
+    check(r.returncode == 0 and "(upper bound 16777216)" in r.stderr and json.loads(r.stdout)["ctx"] > 4096,
+          "a missing training length uses the hardware budget up to the supported limit", r.stderr[:200])
     r = flyx("bench", MODEL, "--backend", "cpu_ref", "--strict", "-n", "8", "--json")
-    try:
-        strict_rec = json.loads(r.stdout)
-    except ValueError:
-        strict_rec = None
-    check(r.returncode == 0 and strict_rec is not None and strict_rec.get("load_adjustments") == [],
-          "bench --strict succeeds when the requested configuration fits without adjustments",
-          (r.returncode, r.stdout[:200], r.stderr[:200]))
+    check(r.returncode == 2 and "unknown option --strict" in r.stderr,
+          "bench rejects the retired elastic loading switch", (r.returncode, r.stderr[:200]))
 
 sys.exit(finish("bench_prompts_test"))

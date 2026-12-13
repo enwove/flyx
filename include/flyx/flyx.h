@@ -46,8 +46,8 @@ typedef struct {
 #define FLYX_KV_16 2
 
 typedef struct {
-  int32_t max_ctx;          /* tokens per session; 0 = 8192, or the most that fits in GPU memory (at least 4096);
-                               -1 = the model's own, or the longest the GPU and host memory hold (--ctx max) */
+  int32_t max_ctx;          /* exact tokens per session. 0 and -1 select the largest length that fits,
+                               bounded by the training context when the model declares one. */
   const char* backend;      /* "cuda", "cpu_ref" or NULL to pick the best available */
   const char* backend_dir;  /* where backend libraries live; NULL = next to the executable */
   int32_t speculative;      /* use the model's drafters (default 1) */

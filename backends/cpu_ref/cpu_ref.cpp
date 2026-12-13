@@ -3522,6 +3522,22 @@ int seq_size(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out)
        !per_cache_matches_scalar(layout->copy_host_per_cache, layout->n_copy_host, layout->copy_host)))
     return fail("seq_size: per-cache boundaries this backend does not place");
   if (!paged_kv_known(layout)) return fail("seq_size: no such FLYX_PAGED_KV_* mode");
+  // Match the double arrays in seq_new and reset_state. No device or pinned storage is used.
+  if (const auto* m = as_m(bm); m && layout && layout->max_ctx > 0) {
+    const uint64_t ctx = layout->max_ctx;
+    uint64_t elements = (ctx + FLYX_MAX_ROWS) * m->ring_width;
+    for (const auto& st : m->states) {
+      if (st.kind == FLYX_STATE_KV) elements += 2 * ctx * st.layers * st.n_kv * st.head_dim;
+      if (st.kind == FLYX_STATE_INDEXER) elements += ctx * (st.head_dim + 3);
+      if (st.kind == FLYX_STATE_GDN)
+        elements += uint64_t(FLYX_ROUND_SLOTS) *
+                    (uint64_t(st.nv) * st.dv * st.dk + uint64_t(st.conv - 1) * cdim_of(st));
+      if (st.kind == FLYX_STATE_PLE || st.kind == FLYX_STATE_SHORTCONV)
+        elements += uint64_t(FLYX_ROUND_SLOTS) *
+                    (uint64_t(st.conv - 1) * st.channels + (st.kind == FLYX_STATE_PLE ? st.width : 0));
+    }
+    out->host = elements * sizeof(double);
+  }
   out->device_positions = layout ? layout->max_ctx : 0;
   out->strata_from = out->device_positions;
   out->unpaged_device = out->device;

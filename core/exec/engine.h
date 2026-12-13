@@ -69,8 +69,6 @@ struct GenerateRequest;
 // The shortest context a context the caller did not ask for shrinks to when its session does not fit (llama.cpp's
 // --fit stops at the same); shorter, the load fails and says what would fit.
 inline constexpr int kMinFittedCtx = 4096;
-// --ctx max for a model whose file names no context of its own.
-inline constexpr int kCtxMaxUnnamed = 262144;
 // The fewest rows of a prefill pass of an automatic size the elastic load goes down to before it gives up (a
 // shorter pass reads every weight once for fewer rows).
 inline constexpr int kElasticMinPrefill = 256;
@@ -93,12 +91,9 @@ inline constexpr int kAutoMaxPrefillRows = 4096;
 inline constexpr int kWidenBackoffDivisor = 4;
 
 struct EngineOptions {
-  int max_ctx = 8192;
-  // max_ctx was asked for (--ctx) and stays as it is.  Otherwise a context whose session does not fit in GPU memory
-  // shrinks to the longest that does, down to kMinFittedCtx tokens.
+  // A positive caller-supplied length is exact. Zero and --ctx max request capacity fitting.
+  int max_ctx = 0;
   bool ctx_given = false;
-  // --ctx max: the model's own context (Model::trained_ctx; kCtxMaxUnnamed when its file names none), or the longest
-  // the GPU and host memory hold together when that does not fit (max_ctx is set at load).
   bool ctx_max = false;
   std::string backend;       // empty = auto
   std::string backend_dir;   // empty = next to the executable
@@ -230,10 +225,6 @@ struct EngineOptions {
   // is the same either way.
   bool warm_prefill = true;
   bool warm_prefill_given = false;
-  // Automatically step down VRAM-heavy optional features on tight GPUs (vision gpu->disk, draft_weights->nvfp4,
-  // drop DFlash2 keeping MTP, drop drafters keeping prompt lookup). Never changes target output tokens.
-  // Benchmarks set this to false so measurements never silently alter configuration.
-  bool elastic_load = true;
   // The per-request plan chooser in shadow mode (core/exec/plan_shadow.h): forecasts logged beside the plan that runs.
   bool plan_shadow = true;
   // FLYX_PLAN=live: between requests, apply what the loaded representation takes of the chooser's pick (PlanShadow::
@@ -269,11 +260,8 @@ void apply_environment(EngineOptions* o);
 // drafters (no "", all or none), each once.  False, *out empty, for anything else (flyx pack refuses it, a load
 // ignores it).
 bool recommended_drafters(const nlohmann::json& drafter, std::vector<std::string>* out);
-// The settings a model file's header recommends ("recommended": flyx pack --recommended), applied by load() after
-// apply_environment: "drafter" when o->drafter is still empty and o names no drafter file (and o->speculative).  A
-// list of drafters sets the first; the rest, in order, go to *later (load() tries them for a longer context or more
-// target layers on the GPU).  True when it set the drafter.
-bool apply_recommended(const nlohmann::json& header, EngineOptions* o, std::vector<std::string>* later = nullptr);
+// Select the first recommendation once, only when the caller supplied no drafter.
+bool apply_recommended(const nlohmann::json& header, EngineOptions* o);
 // Whether the unified load's real backend open is offered the core's reads of the model file (LoadReads),
 // mirroring the legacy open's gate: an explicit on (load_reads > 0) always offers, off (< 0) never; auto (0)
 // offers only where the system reads a model file unbuffered to profit, no read-ahead is already warming the
@@ -1400,14 +1388,14 @@ class Engine {
   // workspace) and the page-locked cap now beside what the process held before this load opened.  *why: what does not
   // hold, or with -v what does.
   bool plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const;
+  void initialize_load_prices();
+  bool fit_load_context(const flyx_memory_info& memory, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (paged_skeleton=1, zero target weight I/O, zero LayerRing/MappedExperts),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
   // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
   // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
-  bool load_unified(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
-                    const std::vector<std::string>& later_drafters,
-                    const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+  bool load_unified(const plan::KvTiers& tiers, const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool requested_trees, bool ahead_started,
                     std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
@@ -1502,7 +1490,7 @@ class Engine {
   plan::Plans plans_;
   std::string drafter_ = "none";            // drafter(): the model's drafters whose rounds the plans have
   std::string active_draft_weights_;        // effective drafter weights precision (nvfp4/q8/exact, or empty)
-  std::vector<LoadAdjustment> load_adjustments_;  // automatic VRAM adjustments applied during load()
+  std::vector<LoadAdjustment> load_adjustments_;  // empty for compatibility with previous telemetry
   std::vector<double> round_ms_;            // measured cost of each round plan (core/speculation)
   std::vector<bool> round_timed_;           // ... whether each was timed (not time_rounds' 1.0 stand-in)
   std::vector<double> lookup_ms_;           // measured cost of each lookup plan (core/speculation)
@@ -1615,7 +1603,8 @@ class Engine {
   mutable std::mutex session_bills_mu_;
   mutable SessionBillCache session_bills_;
   // The two dry builds (OWNER, OFF) of `layout`; false with *err where seq_size refused even the layout as given.
-  bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err) const;
+  bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err,
+                           bool at_capacity = false) const;
   void store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const;
   void invalidate_session_bills() const;
   std::atomic<uint64_t> host_mapped_{0};

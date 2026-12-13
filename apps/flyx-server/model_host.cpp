@@ -268,13 +268,6 @@ std::string unreserved_note(const std::string& why) {
          "): the first request makes its own, and is refused if that memory is refused again then";
 }
 
-ojson degraded_json(const std::vector<LoadAdjustment>& list) {
-  ojson out = ojson::array();
-  for (const LoadAdjustment& a : list)
-    out.push_back({{"kind", a.kind}, {"from", a.from}, {"to", a.to}, {"detail", a.detail}});
-  return out;
-}
-
 // The model a drafter's speeds are kept under (drafter_speeds.h): a Hub name as named, else its file's absolute path.
 std::string speed_model(const std::string& named, const std::string& path) {
   std::error_code ec;
@@ -848,7 +841,7 @@ ojson ModelHost::status() const {
              {"error", error_.empty() ? ojson(nullptr) : ojson(error_)},
              {"notes", notes},
              {"fallback", ojson(nullptr)},
-             {"degraded", served_.sched && has_active ? degraded_json(active_model.load_adjustments) : ojson::array()},
+             {"degraded", ojson::array()},
              {"drafters", drafters_json(active_drafters, "from")},
              {"suggested", served_.sched
                                ? known_drafters_json(speed_model(last_.model, fetched_.model), fetched_.suggested)
@@ -890,8 +883,6 @@ void log_loaded(const Scheduler& sched, const std::string& name, double load_s) 
     std::fprintf(stderr, "flyx-server: vision: %s (%s)%s\n", m.vision_device.c_str(), m.vision_quant.c_str(),
                  m.vision_max_tokens > 0 ? (" max " + std::to_string(m.vision_max_tokens) + " tok/img").c_str() : "");
   }
-  for (const LoadAdjustment& a : m.load_adjustments)
-    std::fprintf(stderr, "flyx-server: VRAM adjustment: %s\n", a.detail.c_str());
   if (!m.unreserved.empty()) std::fprintf(stderr, "flyx-server: %s\n", unreserved_note(m.unreserved).c_str());
   std::fprintf(stderr, "flyx-server: chat template: %s\n",
                !m.chat_ok ? "none (chat endpoints answer 400)"

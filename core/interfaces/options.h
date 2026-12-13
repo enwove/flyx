@@ -13,6 +13,10 @@
 
 namespace flyx::interfaces {
 
+// Same representable context range for the CLI, HTTP and automatic capacity search.
+inline constexpr int kMaxContext = 1 << 24;
+
+
 enum class DrafterMode { kAuto, kMtp, kDFlash2, kDv, kDSpark, kDSpine, kDFlash, kEagle4, kAll, kNone };
 
 // --drafter's words (FLYX_DRAFTER's, the server's "drafter"); "" is kAuto.

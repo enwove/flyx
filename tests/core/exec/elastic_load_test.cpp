@@ -1,10 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// Elastic VRAM loading (Engine::load, ABI 48): verifies the ordered degradation ladder on FLYX_ERR_OOM and
-// backend-reported pre-flight estimates (estimate_load / draft_weights), meaningful NVFP4 savings threshold,
-// strict non-degradation when elastic_load=false (bench mode), immediate failure on non-OOM errors (even if the
-// error message mentions VRAM; a packed file's later recommended drafter passed over once another loaded), Gate 4
-// bit-identical greedy outputs across every degraded tier, and a packed file's recommended drafters tried in order for
-// the longest context, then the most target layers on the GPU.
+// The default fixture verifies that unified loading never substitutes a cheaper configuration.
+// The standalone planner fixtures below still share its backend hooks.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -881,7 +877,6 @@ void pass_widths(const std::string& model, flyx_backend_api* delegated) {
     // preserve the original unmerged base (1024), not replace it with 2048 or 4096.
     {
       EngineOptions eo = setup(4096);
-      eo.elastic_load = false;
       eo.gpu_experts = 17;
       g_free_vram += 512ull << 20;  // spare room for widen_prefill (1024 -> 2048) after reserving default sessions
       g_prefill_rows_like = 0;
@@ -7680,8 +7675,58 @@ void test_pr129_review_fixes(const std::string& model, flyx_backend_api& delegat
   }
 }
 
-int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
-                           flyx_backend_api& delegated);
+int fixed_load_tests(const std::string& model, EngineOptions options) {
+  std::string err;
+  std::vector<int32_t> greedy, sampled;
+  for (const char* drafter : {"none", "mtp"}) {
+    options.drafter = drafter;
+    options.max_ctx = 128;
+    options.ctx_given = true;
+    Engine engine;
+    if (!engine.load(model, options, &err)) {
+      check(false, err);
+      return 1;
+    }
+    check(engine.drafter() == options.drafter && engine.options().max_ctx == 128 &&
+              engine.load_adjustments().empty(), "the requested model and context are unchanged");
+    auto g = tokens(engine);
+    auto s = tokens(engine, 0, true);
+    check(g.size() == 12 && s.size() == 12, "the selected model generates both sequences");
+    if (greedy.empty()) {
+      greedy = g;
+      sampled = s;
+    } else {
+      check(g == greedy && s == sampled, "MTP preserves greedy and fixed-seed sampled tokens");
+    }
+  }
+
+  const auto assets = std::filesystem::path(model).parent_path();
+  const auto packed = std::filesystem::temp_directory_path() /
+                      ("fixed_load-" + std::to_string(os::process_id()) + ".flyx");
+  ModelFile two;
+  if (!two.open((assets / "tiny_gguf.gguf").string(), &err) ||
+      !two.add((assets / "tiny_draft_q8.gguf").string(), &err, {}, ModelFile::CompanionRole::Drafter) ||
+      !modelfile::write_packed(two, {{"recommended", {{"drafter", {"dflash2", "mtp"}}}}}, packed.string(), &err)) {
+    check(false, err);
+    return 1;
+  }
+  // Only the DFlash2 open is refused. MTP or plain decoding would be a silent substitution.
+  for (const char* drafter : {"", "dflash2", "all"}) {
+    reset_hooks();
+    g_oom_any_dflash = true;
+    EngineOptions eo;
+    eo.backend = "test-host-kv";
+    eo.drafter = drafter;
+    Engine engine;
+    err.clear();
+    const bool ok = engine.load(packed.string(), eo, &err);
+    check(!ok && g_open_calls == 1 && !engine.bmodel() && err.find("VRAM") != std::string::npos,
+          std::string("no OOM retry for ") + (*drafter ? drafter : "the first recommendation") + ": " + err);
+  }
+  std::error_code ec;
+  std::filesystem::remove(packed, ec);
+  return flyx::test::finish("fixed_load");
+}
 
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
@@ -7828,7 +7873,7 @@ int main(int argc, char** argv) {
     qsa_probe_pinned(model);
     return flyx::test::finish("elastic_load_test --qsa");
   }
-  return run_main_elastic_tests(argv[0], model, probe_eo, delegated);
+  return fixed_load_tests(model, probe_eo);
 }
 
 // Gate 4 beside auto's CPU path where plain decoding's own load (the drafted load's probe of it) decides: the
@@ -7959,7 +8004,8 @@ __declspec(noinline)
 #elif defined(__GNUC__)
 __attribute__((noinline))
 #endif
-int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
+// Retired with the elastic fitter. Kept alongside it until the legacy implementation is removed.
+[[maybe_unused]] int run_main_elastic_tests(const char* argv0, const std::string& model, const EngineOptions& probe_eo,
                            flyx_backend_api& delegated) {
   std::string err;
   // Reference greedy tokens from plain decoding (Gate 4: degradation never changes output tokens).
@@ -7996,7 +8042,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.max_ctx = 4096;
     eo.gpu_experts = 3;
     eo.speculative = false;
-    eo.elastic_load = false;
     if (trial == 3) eo.prefill_chunk = 1024;
     Engine e;
     if (!e.load(model, eo, &err, 1)) { check(false, err); return 1; }
@@ -8047,7 +8092,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.max_ctx = trial == 4 ? 1024 : 4096;
     eo.gpu_experts = trial == 1 ? 7 : -1;
     eo.speculative = false;
-    eo.elastic_load = false;
     if (trial == 3) eo.prefill_chunk = 1024;
     Engine e;
     if (!e.load(model, eo, &err, 0)) { check(false, err); return 1; }
@@ -8096,7 +8140,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.backend = "test-host-kv";
     eo.max_ctx = 4096;
     eo.speculative = false;
-    eo.elastic_load = false;
     Engine e;
     if (!e.load(model, eo, &err, sessions)) { check(false, err); return 1; }
     const int want_rows = sessions ? 2048 : 1024, want_sessions = sessions ? 4 : 5;
@@ -8116,7 +8159,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.backend = "test-host-kv";
     eo.max_ctx = 4096;
     eo.speculative = false;
-    eo.elastic_load = false;
     Engine e;
     if (!e.load(model, eo, &err, 0)) { check(false, err); return 1; }
     check(e.prefill_chunk() == 4096 && e.sessions_that_fit() >= kDefaultSessions && g_open_calls == 1,
@@ -8136,7 +8178,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.max_ctx = 4096;
     eo.gpu_experts = 7;
     eo.speculative = false;
-    eo.elastic_load = false;
     Engine e;
     if (!e.load(model, eo, &err, sessions)) { check(false, err); return 1; }
     const int want_rows = sessions ? 2048 : 4096, want_sessions = sessions ? 4 : 2;
@@ -8157,7 +8198,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.backend = "test-host-kv";
     eo.max_ctx = 4096;
     eo.speculative = false;
-    eo.elastic_load = false;
     Engine e;
     const bool ok = e.load(model, eo, &err, 0);
     check(ok && e.prefill_chunk() == 1536 && g_prefill_rows == 1536 && g_open_calls == 1,
@@ -8178,7 +8218,6 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.max_ctx = 4096;
     eo.gpu_experts = 7;
     eo.speculative = false;
-    eo.elastic_load = false;
     Engine e;
     const bool ok = e.load(model, eo, &err, 0);
     check(ok && e.prefill_chunk() == 2048 && g_prefill_rows == 2048 && g_open_calls == 1,
@@ -9168,7 +9207,7 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
           "neither fits: no drafter, neither tried again (" + std::to_string(g_open_calls) + " opens): " + err);
   }
 
-  // 6. Strict mode (elastic_load=false, used by flyx bench): fails immediately without silently degrading.
+  // 6. Strict mode (loading the selected model, used by flyx bench): fails immediately without silently degrading.
   {
     reset_hooks();
     g_total_vram = 24ull << 30;
@@ -9178,11 +9217,10 @@ int run_main_elastic_tests(const char* argv0, const std::string& model, const En
     eo.backend = "test-host-kv";
     eo.max_ctx = 128;
     eo.drafter = "all";
-    eo.elastic_load = false;
     Engine e;
     err.clear();
     check(!e.load(model, eo, &err) && g_open_calls == 1 && err.find("Not enough VRAM") != std::string::npos,
-          "elastic_load=false refuses OOM immediately without retrying or degrading");
+          "loading the selected model refuses OOM immediately without retrying or degrading");
   }
 
   // 7. Non-OOM error never triggers elastic retries (even if the message mentions VRAM — ABI 48 checks FLYX_ERR_OOM).

@@ -135,10 +135,7 @@ ojson snapshot_json(const Server& s, int recent) {
     model["memory"] = m.memory;
     model["load_s"] = m.load_s;
     model["loaded_at"] = t.loaded_at;  // the figures of "the last request" are of requests since
-    ojson deg = ojson::array();
-    for (const LoadAdjustment& a : m.load_adjustments)
-      deg.push_back({{"kind", a.kind}, {"from", a.from}, {"to", a.to}, {"detail", a.detail}});
-    model["degraded"] = std::move(deg);
+    model["degraded"] = ojson::array();
     if (m.ctx_limit != plan::CtxLimit::kNone) {  // memory cut the context under the one wanted
       const bool gpu = m.ctx_limit == plan::CtxLimit::kGpu;
       model["context_limit"] = {{"by", gpu ? "gpu" : "host"},

@@ -68,7 +68,7 @@ namespace {
 
 struct Args {
   std::string cmd, model, prompt, extra, rounds;
-  bool chat = false, ignore_eos = false, json = false, strict = false;
+  bool chat = false, ignore_eos = false, json = false;
   ChatOptions chat_options;
   int n = 256, verbose = 0;
   bool n_given = false;     // -n was on the command line (a prompt set's default is its own)
@@ -142,13 +142,12 @@ constexpr int kPromptSetMaxNew = 512;
                "  --reuse-session      bench --prompts: run every request in one session\n"
                "  --suffix S           bench --prompts: after each question (\\n in S a newline, \\\\ a backslash)\n"
                "  --limit N            bench --prompts: the set's first N prompts\n"
-               "  --strict             bench: refuse elastic load adjustments (fail instead of adapting to VRAM)\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
                "%s"
                 "  -v                   verbose\n"
                "the engine:\n%s",
-               apps::shape_flags_help().c_str(), apps::engine_flags_help(EngineOptions{}.max_ctx).c_str());
+               apps::shape_flags_help().c_str(), apps::engine_flags_help().c_str());
   std::exit(asked ? 0 : 2);
 }
 
@@ -208,10 +207,7 @@ Args parse(int argc, char** argv) {
     else if (s == "--suffix") a.suffix = next();
     else if (s == "--reuse-session") a.reuse_session = true;
     else if (s == "--limit") a.limit = apps::whole_flag("--limit", next(), 0, INT_MAX);
-    else if (s == "--strict") {
-      if (a.cmd != "bench") bad_usage("--strict applies to bench");
-      a.strict = true;
-    } else if (s == "--rounds") a.rounds = next();
+    else if (s == "--rounds") a.rounds = next();
     else if (a.cmd == "solve-plan" && s == "--out") a.out_file = next();
     else if (a.cmd == "solve-plan" && s == "--rows") a.solve_rows = apps::whole_flag("--rows", next(), 1, INT_MAX);
     else if (a.cmd == "solve-plan" && s == "--max-sub-rows")
@@ -362,15 +358,9 @@ std::string widths_str(const Engine& e) {
   return s;
 }
 
-// Every command loads as `flyx serve` does, through the elastic fit (EngineOptions::elastic_load): what the command
-// line names (--gpu-experts, --gpu-layers, --prefill-chunk, --ctx, a --drafter) it keeps, the rest fits the device.
-// bench loads elastically by default so it benchmarks the same configuration run and serve load (any adjustments are
-// printed to stderr and listed in load_adjustments); `bench --strict` disables elastic adjustments so load fails
-// instead of silently adapting to VRAM.
 std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
-  o.elastic_load = !a.strict;
   if (a.shape.given || a.shape.facts) o.movable_residency = true;  // dense weights move only where the open bound them so
   auto e = std::make_unique<Engine>();
   std::string err;
@@ -535,22 +525,6 @@ nlohmann::json print_device(const Engine& e, const char* when) {
                limits.c_str());
   return {{"sm_mhz", d.sm_clock_mhz}, {"mem_mhz", d.mem_clock_mhz}, {"power_w", d.power_w},
           {"power_limit_w", d.power_limit_w}, {"temp_c", d.temp_c}, {"clocks_limited_by", limits}};
-}
-
-// What the load changed from the command line to fit the device (the elastic fit's steps, as run and serve log them;
-// empty where it loaded as asked), for benchmark records: a measurement says the configuration it ran.
-nlohmann::json load_adjustments(const Engine& e) {
-  nlohmann::json out = nlohmann::json::array();
-  for (const LoadAdjustment& a : e.load_adjustments())
-    out.push_back({{"kind", a.kind}, {"from", a.from}, {"to", a.to}, {"detail", a.detail}});
-  return out;
-}
-
-void print_load_adjustments(const Engine& e) {
-  for (const LoadAdjustment& a : e.load_adjustments()) {
-    std::fprintf(stderr, "flyx bench: load adjusted %s (%s -> %s%s%s); pass --strict to fail instead\n",
-                 a.kind.c_str(), a.from.c_str(), a.to.c_str(), a.detail.empty() ? "" : ", ", a.detail.c_str());
-  }
 }
 
 // The per-request plans' changes since `epoch` (expert residency and the session's placement moved at a request's
@@ -786,7 +760,6 @@ int cmd_bench_prompts(const Args& a) {
   if (!open_record(a, &out)) return 1;
 
   auto e = load(a);
-  print_load_adjustments(*e);
   nlohmann::json shape_record = nlohmann::json::object();
   if (!setup_shape(*e, a, &shape_record)) return 1;
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
@@ -836,7 +809,7 @@ int cmd_bench_prompts(const Args& a) {
                            {"widths", e->widths()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
-                           {"load_adjustments", load_adjustments(*e)},
+                           {"load_adjustments", nlohmann::json::array()},
                            {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")}};
   for (auto& [key, value] : shape_record.items()) record[key] = value;
@@ -990,7 +963,6 @@ int cmd_bench(const Args& a) {
   std::ofstream out;
   if (!open_record(a, &out)) return 1;
   auto e = load(a);
-  print_load_adjustments(*e);
   nlohmann::json shape_record = nlohmann::json::object();
   if (!setup_shape(*e, a, &shape_record)) return 1;
   if (a.shape.facts && !a.shape.given && !a.json) return 0;  // facts alone
@@ -1006,7 +978,7 @@ int cmd_bench(const Args& a) {
                            {"widths", e->widths()},
                            {"rounds", round_names},
                            {"round_ms", e->round_ms()},
-                           {"load_adjustments", load_adjustments(*e)},
+                           {"load_adjustments", nlohmann::json::array()},
                            {"plans_off", plan_switch_off(*e)},
                            {"device_before", print_device(*e, "before")},
                            {"prompts", nlohmann::json::array()}};
@@ -1132,11 +1104,11 @@ int cmd_template(const Args& a) {
 }
 
 int cmd_solve_plan(const Args& a) {
-  Args load_args = a;
-  if (load_args.engine.max_ctx < load_args.solve_rows) {
-    load_args.engine.max_ctx = load_args.solve_rows + 512;
+  auto e = load(a);
+  if (a.solve_rows > e->options().max_ctx) {
+    std::fprintf(stderr, "error: --rows exceeds the loaded context of %d tokens\n", e->options().max_ctx);
+    return 1;
   }
-  auto e = load(load_args);
   plan::PrefillBudgets b;
   std::string err;
   plan::HandPlanShape shape;
@@ -1163,7 +1135,7 @@ int cmd_solve_plan(const Args& a) {
     forced_cands.push_back(sh);
   }
   plan::ResidencySolverResult solved;
-  if (!e->solve_prefill_plan(a.solve_rows, load_args.engine.max_ctx, a.solve_max_sub_rows, a.solve_plan_name,
+  if (!e->solve_prefill_plan(a.solve_rows, e->options().max_ctx, a.solve_max_sub_rows, a.solve_plan_name,
                               &solved, &err, 0.0, forced_cands)) {
     std::fprintf(stderr, "error: solve_prefill_plan: %s\n", err.c_str());
     return 1;

@@ -150,7 +150,7 @@ def _load_lib(path: str):
 
 
 class Engine:
-    def __init__(self, model: str, lib: str | None = None, backend: str | None = None, max_ctx: int | str = 8192,
+    def __init__(self, model: str, lib: str | None = None, backend: str | None = None, max_ctx: int | str = "max",
                  speculative: bool = True, verbose: bool = False, backend_dir: str | None = None,
                  drafter: str | None = None, width: int = 0, prefill_chunk: int = 0, kv: str | None = None,
                  backend_options: str | None = None, activations: str | None = None,

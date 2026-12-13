@@ -148,7 +148,7 @@ void pause_owned_console() {
                "                       repository) where it has them: a change to the page shows on a reload\n"
                "  -v                   log every request\n"
                "the engine:\n%s",
-               flyx::apps::engine_flags_help(0).c_str());
+               flyx::apps::engine_flags_help().c_str());
   std::exit(asked ? 0 : 2);
 }
 

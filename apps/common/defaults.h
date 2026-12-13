@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "core/interfaces/options.h"
+
 namespace flyx::apps {
 
 inline constexpr const char* kDefaultHost = "127.0.0.1";
@@ -23,7 +25,7 @@ inline constexpr int kHttpTimeoutSec = 600;
 inline constexpr int kHttpReadTimeoutSec = 30;
 inline constexpr int kStartWaitMs = 10000;
 inline constexpr int kMinTerminalCols = 60;
-inline constexpr int kMaxCtx = 1 << 24;
+inline constexpr int kMaxCtx = interfaces::kMaxContext;
 inline constexpr int kMaxDraftWidth = 64;
 inline constexpr double kMaxGb = 1e6;
 

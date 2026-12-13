@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
   probe.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
     ++opens;
     skeleton = opts && opts->options && interfaces::backend_opt_get(opts->options, "paged_skeleton") == "1";
+    if (reject_phase == -1) return -1;
     auto copy = *opts;
     copy.options = nullptr;
     return host->open(desc, &copy, out);
@@ -91,6 +92,42 @@ int main(int argc, char** argv) {
     const bool ok = e->load(path, o, &err);
     check(ok && !e->new_planner_active(), "host materialization through unified load: " + err);
     if (ok && path == argv[2]) without_tree = !e->model().model_tree();
+  }
+
+  // The 4096-token fixture has a known per-position footprint. Give two sessions room
+  // for exactly 1537 positions each, including the fixed state. No 1K rounding.
+  {
+    auto e = std::make_unique<Engine>();
+    auto automatic = o;
+    automatic.max_ctx = 0;
+    if (!e->load(argv[1], automatic, &err)) {
+      check(false, err);
+      return test::finish("unified_load");
+    }
+    check(e->options().max_ctx == 4096, "an omitted context is capped by the training length");
+    auto layout = e->full_session().layout;
+    layout.max_ctx = 1537;
+    flyx_seq_size size{};
+    check(host->seq_size(e->bmodel(), &layout, &size) == 0 && size.host > 0, "host cache has a physical bill");
+    automatic.kv_ram = 2 * size.host;
+    for (bool explicit_max : {false, true}) {
+      auto fitted = std::make_unique<Engine>();
+      automatic.ctx_given = automatic.ctx_max = explicit_max;
+      const bool ok = fitted->load(argv[1], automatic, &err, 2);
+      check(ok && fitted->options().max_ctx == 1537 && fitted->full_session().layout.max_ctx == 1537 &&
+                fitted->budget().layout.max_ctx == 1537 && fitted->full_session().size.host == size.host,
+            "automatic context fits two sessions at the exact host boundary: " + err);
+    }
+    auto exact = std::make_unique<Engine>();
+    automatic.ctx_max = false;
+    automatic.max_ctx = 1538;
+    const bool loaded = exact->load(argv[1], automatic, &err, 2);
+    check(!loaded && !exact->bmodel() && err.find("--ctx 1538") != std::string::npos,
+          "one more token must fail without shrinking: " + err);
+    automatic.max_ctx = 5000;
+    automatic.kv_ram = 0;
+    check(exact->load(argv[1], automatic, &err) && exact->options().max_ctx == 5000,
+          "an explicit length can exceed the training length when it fits: " + err);
   }
 
   o.backend = "unified-probe";
@@ -134,6 +171,15 @@ int main(int argc, char** argv) {
   reject(argv[1], o, "set_resource_plan");
   check(opens == 0, "unsupported inputs are refused before backend open");
   probe.set_resource_plan = publish;
+  for (const char* name : {"", "all", "dflash2", "mtp"}) {
+    auto drafted = o;
+    drafted.drafter = name;
+    drafted.speculative = true;
+    opens = closes = reserves = publishes = 0;
+    reject_phase = -1;
+    reject(argv[1], drafted, "injected plan rejection");
+    check(opens == 1 && !closes && !reserves && !publishes, "open failure cannot replace or drop a drafter");
+  }
   for (int phase : {3, 2}) {
     opens = closes = reserves = publishes = 0;
     skeleton = false;

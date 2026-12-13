@@ -40,7 +40,7 @@ bool engine_flag(const std::string& arg, const std::function<std::string()>& val
 bool sampling_flag(const std::string& arg, const std::function<std::string()>& value, SamplingOverrides* out,
                    bool cli_only = false);
 
-// The help of those options, a line or two each as the programs print them; `ctx`: the program's default context.
-std::string engine_flags_help(int ctx);
+// Help shared by the CLI and server.
+std::string engine_flags_help();
 
 }  // namespace flyx::apps

@@ -46,7 +46,7 @@ for args, says in [(("run", model, "-p", "hello", "--frobnicate"), "unknown opti
                    (("serve", model, "--host", "[::]:3456"), "(--host :: --port 3456)"),
                    (("run", model, "--joint-fit", "maybe"), "invalid --joint-fit"),
                    (("serve", model, "--plan-switch", "maybe"), "invalid --plan-switch"),
-                   (("run", model, "-p", "hello", "--strict"), "--strict applies to bench")]:
+                   (("run", model, "-p", "hello", "--strict"), "unknown option --strict")]:
     rc, out, err = run(*args)
     assert rc == 2 and says in err and not out, (args, rc, out[:80], err[:300])
     assert err.count("\n") <= 2, (args, err)  # what is wrong, not the usage it would be lost in
@@ -56,7 +56,7 @@ assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("run", "--help")
 assert rc == 0 and "--plan-trace" in out and not err, (rc, out[:200], err[:200])
 rc, out, err = run("bench", "--help")
-assert rc == 0 and "--strict" in out and not err, (rc, out[:200], err[:200])
+assert rc == 0 and "--strict" not in out and not err, (rc, out[:200], err[:200])
 
 for cmd in ("run", "chat", "template", "serve"):
     for value in ("", "{", "{} trailing", "[]", '"text"', "1", "null", '{"enable_thinking":"false"}'):

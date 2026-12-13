@@ -199,16 +199,9 @@ bool engine_flag(const std::string& a, const std::function<std::string()>& value
   return true;
 }
 
-std::string engine_flags_help(int ctx) {
-  const std::string ctx_line =
-      ctx > 0
-          ? "  --ctx N              context per session (default " + std::to_string(ctx) + ", or the most that fits in\n" +
-                "                       GPU memory, at least " + std::to_string(kMinFittedCtx) + ")\n" +
-                "  --ctx max            the model's own context (its file says), or the longest the GPU and host memory\n"
-                "                       hold together when that does not fit\n"
-          : "  --ctx N|max          context per session (default max: the model's own context, or the longest the\n"
-            "                       GPU and host memory hold together when that does not fit)\n";
-  return ctx_line +
+std::string engine_flags_help() {
+  return "  --ctx N|max          default max fits the largest context up to the training limit\n"
+         "                       an explicit length must fit without shrinking\n"
          "  --prefill-chunk N    prompt rows per prefill pass (default 1024 to 4096 by the GPU memory the weights\n"
          "                       leave, wider where the backend names wider passes for the model and GPU: gpt-oss\n"
          "                       8192 on an RTX PRO 6000 or H100; more is faster, up to the backend's pass limit,\n"
