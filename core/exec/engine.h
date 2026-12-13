@@ -610,15 +610,18 @@ class Engine {
   // manifest applies (the pass runs as it always did).
   bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, const plan::OffloadPlan* planned,
                                      std::string* err = nullptr, int request_rows = 0);
-  bool publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
-                                               std::span<const LayerShape> layers, std::string* err = nullptr,
-                                               int64_t pos_begin = 0, int request_rows = 0);
+  bool publish_prefill_resource_plan_for_shape(
+      int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers,
+      std::string* err = nullptr, int64_t pos_begin = 0, int request_rows = 0, uint64_t session_id = 0,
+      std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr, int64_t session_capacity = 0);
   bool publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err = nullptr,
-                                    bool seed_only = false);
-  bool ensure_decode_resource_plan(std::string* err = nullptr);
+                                    bool seed_only = false, uint64_t session_id = 0,
+                                    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
+                                    int64_t session_capacity = 0);
+  bool ensure_decode_resource_plan(std::string* err = nullptr, const Session* session = nullptr);
   bool has_paged_resource_plan() const { return !default_resource_layers_.empty(); }
   std::recursive_mutex& resource_plan_mu() const { return resource_plan_mu_; }
-  void note_resource_phase(int phase);
+  void note_resource_phase(int phase, uint64_t session_id = 0);
 
   // Unified execution loop entry points (core/exec/execution_loop.h):
   // Single path combining ModelTree::bind_session -> UnifiedPlanner -> PlanAllocator -> StepExecutor / CUDA Graph.
@@ -1333,7 +1336,9 @@ class Engine {
   mutable std::vector<flyx_node> shape_nodes_;
   // The forced shape's open and return, under borrow_mu_ then session_mu_ (open_request's locks).
   std::optional<int> begin_forced_shape_locked(Session& s, std::string* note);
-  bool settle_forced_return_locked(std::string* note);
+  bool settle_forced_return_locked(std::string* note, uint64_t session_id = 0,
+                                   std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
+                                   int64_t session_capacity = 0);
   void note_forced_memory(int point);
   // The per-layer residency a movable open binds for the placement `oo`'s scalar caps name (engine.cpp).
   void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
@@ -1777,6 +1782,8 @@ class Engine {
   mutable std::recursive_mutex resource_plan_mu_;
   const flyx_bmodel* resource_plan_bm_ = nullptr;
   int active_resource_phase_ = -1;
+  uint64_t active_resource_session_ = 0;
+  std::shared_ptr<const interfaces::SessionKvGeometry> active_resource_kv_geometry_;
   int active_prefill_res_rows_ = 0;
   int64_t active_prefill_res_pos_ = 0;
   bool active_prefill_pos_invariant_ = false;
@@ -1786,6 +1793,8 @@ class Engine {
   struct CachedDecodeResourcePlan {
     bool valid = false;
     const flyx_bmodel* bm = nullptr;
+    uint64_t session_id = 0;
+    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
     int64_t context = 0;
     bool speculation = false;
     bool kv_fp8 = false;
@@ -1799,6 +1808,8 @@ class Engine {
   struct CachedPrefillResourcePlan {
     bool valid = false;
     const flyx_bmodel* bm = nullptr;
+    uint64_t session_id = 0;
+    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry;
     int width = 0;
     interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
     int sub_rows = 0;

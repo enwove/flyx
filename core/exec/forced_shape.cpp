@@ -141,11 +141,15 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
   forced_.report = rep;
   note_forced_memory(0);
   ex.graph_captures(&forced_.captures_before, &forced_.capture_s_before);
+  const uint64_t sid = s.plan_session_id();
+  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
+  const int64_t sess_cap = s.capacity();
   ShapeMoveReport out_move;
   if (has_paged_resource_plan()) {
     const double mt0 = os::now_ms();
     if (!publish_prefill_resource_plan_for_shape(forced_.shape.width, forced_.shape.order, forced_.shape.sub_rows,
-                                                 forced_.shape.layers, &err)) {
+                                                 forced_.shape.layers, &err, /*pos_begin=*/0, /*request_rows=*/0, sid,
+                                                 kv_geom, sess_cap)) {
       rep = forced_.report;
       return refuse(err);
     }
@@ -180,7 +184,7 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
       // Put the residency back where it was before refusing, so the refusal leaves nothing moved.
       if (has_paged_resource_plan()) {
         std::string back_err;
-        if (!publish_decode_resource_plan(facts.current, &back_err)) {
+        if (!publish_decode_resource_plan(facts.current, &back_err, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
           err += "; restoring the initial decode resource plan failed: " + back_err;
         }
       } else if (out_move.moved) {
@@ -204,14 +208,17 @@ std::optional<int> Engine::begin_forced_shape_locked(Session& s, std::string* no
   return 0;
 }
 
-bool Engine::settle_forced_return_locked(std::string* note) {
+bool Engine::settle_forced_return_locked(std::string* note, uint64_t session_id,
+                                         std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry,
+                                         int64_t session_capacity) {
   if (!forced_.return_due || !forced_.has_default) return true;
   const ShapeExecutor ex = shape_executor();
   std::string err;
   ShapeMoveReport back;
   if (has_paged_resource_plan()) {
     const double t0 = os::now_ms();
-    if (!publish_decode_resource_plan(forced_.default_layers, &err)) {
+    if (!publish_decode_resource_plan(forced_.default_layers, &err, /*seed_only=*/false, session_id,
+                                      std::move(kv_geometry), session_capacity)) {
       forced_.report.refused = "return to the default decode resource plan refused: " + err;
       if (note) *note = forced_.report.refused;
       return false;
@@ -257,6 +264,9 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
   }
   forced_.width = 0;
   bool ok = true;
+  const uint64_t sid = s.plan_session_id();
+  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
+  const int64_t sess_cap = s.capacity();
   if (forced_.shape.decode == DecodeLayout::return_to_default && forced_.has_default &&
       (!forced_.shape.layers.empty() || has_paged_resource_plan())) {
     const bool another = inside_request && api_->request_boundary && s.seq() && api_->request_boundary(s.seq(), 2) != 0;
@@ -265,7 +275,15 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
       forced_.report.refused = "return to the default residency deferred: another request is open";
     } else {
       std::string note;
-      ok = settle_forced_return_locked(&note);
+      ok = settle_forced_return_locked(&note, sid, kv_geom, sess_cap);
+    }
+  } else if (forced_.shape.decode == DecodeLayout::stay_in_prefill && has_paged_resource_plan()) {
+    std::string stay_err;
+    const auto target = forced_.shape.layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
+                                                     : std::span<const LayerShape>(forced_.shape.layers);
+    if (!publish_decode_resource_plan(target, &stay_err, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
+      forced_.report.refused = "decode resource plan (stay_in_prefill) refused: " + stay_err;
+      ok = false;
     }
   }
   note_forced_memory(3);
@@ -294,9 +312,13 @@ bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx
   shape.decode = DecodeLayout::planner_choice;
   for (const auto& layer : plan.layers) shape.layers.push_back({layer.dense_on_device, layer.resident_experts});
   if (!executor.check(shape, facts, err)) return false;
+  const uint64_t sid = s.plan_session_id();
+  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
+  const int64_t sess_cap = s.capacity();
   if (has_paged_resource_plan()) {
     const double mt0 = os::now_ms();
-    if (!publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, err))
+    if (!publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, err,
+                                                 /*pos_begin=*/0, /*request_rows=*/0, sid, kv_geom, sess_cap))
       return false;
     moved->wall_ms = os::now_ms() - mt0;
     moved->call_ms = moved->wall_ms;
@@ -308,7 +330,7 @@ bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx
     ShapeMoveReport back;
     std::string restoration;
     if (has_paged_resource_plan()) {
-      if (!publish_decode_resource_plan(facts.current, &restoration)) {
+      if (!publish_decode_resource_plan(facts.current, &restoration, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
         *err += "; restoring the initial decode resource plan failed: " + restoration;
       }
     } else if (moved->moved && !executor.apply_residency(facts.current, &back, &restoration)) {
@@ -334,10 +356,13 @@ bool Engine::end_planned_shape(Session& s, flyx_plan* handle, std::span<const pl
   for (const auto& layer : decode_layers) decode.push_back({layer.dense_on_device, layer.resident_experts});
   const auto& target = decode.empty() ? planned_shape_return_ : decode;
   const auto executor = shape_executor();
+  const uint64_t sid = s.plan_session_id();
+  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
+  const int64_t sess_cap = s.capacity();
   auto apply = [&] {
     if (has_paged_resource_plan()) {
       const double t0 = os::now_ms();
-      if (!publish_decode_resource_plan(target, err)) return false;
+      if (!publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap)) return false;
       moved->wall_ms = os::now_ms() - t0;
       moved->call_ms = moved->wall_ms;
       moved->moved = true;

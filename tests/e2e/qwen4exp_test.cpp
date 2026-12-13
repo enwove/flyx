@@ -2047,9 +2047,11 @@ flyx_plan* publish_unified_pass(Engine& engine, Session& s, int at, int n, const
   require(engine.unified_loop_available() && !engine.owns_forced_shape(s) && !plan::use_new_planner(),
           pass + ": the session's prompt passes run through the unified loop (Generation::unified_bindable)");
   exec::UnifiedExecutionLoop loop;
-  loop.bind(engine.make_unified_loop_context(), unified_session_binding(engine, s, at));
-  plan::WorkBatch work = unified_session_work_batch(engine.make_unified_work_batch(n, at, /*is_decode_round=*/false),
-                                                    loop.bound_model().session.kv_geometry.get(), s.capacity());
+  loop.bind(engine.make_unified_loop_context(s.plan_session_id(), int64_t(at) + n),
+            unified_session_binding(engine, s, at));
+  plan::WorkBatch work = unified_session_work_batch(
+      engine.make_unified_work_batch(n, at, /*is_decode_round=*/false, s.plan_session_id()),
+      loop.bound_model().session.kv_geometry.get(), s.capacity());
   plan::PrefillPassInputs in;  // Generation::unified_prefill_inputs, for a prompt that ends with this pass
   in.begin = at;
   in.end = int64_t(at) + n;

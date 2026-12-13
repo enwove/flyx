@@ -374,6 +374,10 @@ bool Generation::admit(bool wait) {
       std::string home_err;
       if (!unified_ensure_decode_home(&home_err))
         return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
+    } else if (req_.prefill_only || api_->replay_head) {
+      std::string home_err;
+      if (!e_->ensure_decode_resource_plan(&home_err, s_))
+        return fail(home_err.empty() ? "the replayed prompt's decode resource plan failed" : home_err, false);
     }
     if (!req_.prefill_only) {
       if (!api_->replay_head) {
@@ -930,7 +934,7 @@ bool Generation::finish_prefill() {
       std::string dec_err;
       if (unified_active_) {
         if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
-      } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
+      } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
         return fail(dec_err, false);
       }
     }
@@ -1000,7 +1004,7 @@ bool Generation::finish_prefill() {
         e_->ingest_router_hits(/*is_decode=*/false);
       }
       if (!unified_ensure_decode_home(&dec_err)) return fail(dec_err, false);
-    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
+    } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
       return fail(dec_err, false);
     }
   }
@@ -1641,8 +1645,8 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
         fail(prep.error.empty() ? "unified decode resource plan failed" : prep.error, false);
         return false;
       }
-      e_->note_resource_phase(prep.allocated.phase);
-    } else if (!e_->ensure_decode_resource_plan(&dec_err)) {
+      e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
+    } else if (!e_->ensure_decode_resource_plan(&dec_err, s_)) {
       if (has_decode_trace) e_->step4_write_unit_trace(decode_trace);
       fail(dec_err.empty() ? "decode resource plan is not active before round launch" : dec_err, false);
       return false;
@@ -1699,7 +1703,7 @@ bool Generation::next_round(NextRound* out) {
 bool Generation::ensure_decode_resource_plan(std::string* err) {
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
   if (unified_active_) return unified_ensure_decode_home(err);
-  return e_->ensure_decode_resource_plan(err);
+  return e_->ensure_decode_resource_plan(err, s_);
 }
 
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
@@ -2022,7 +2026,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
   if (e->generations() <= 1) e->release_unified_prefill_plans();
   // Generation::unified_bindable: a session whose requests run elsewhere launches under the engine's decode plan.
   if (!e->unified_loop_available() || e->owns_forced_shape(s) || plan::use_new_planner())
-    return e->ensure_decode_resource_plan(err);
+    return e->ensure_decode_resource_plan(err, &s);
   // Generation::unified_ensure_decode_home at the session's live position, outside any request: the same binding,
   // work batch and engine-owned planner/allocator, so a home already active is the allocator's fast path.
   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
@@ -2035,7 +2039,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
     if (err) *err = prep.error.empty() ? "decode home: unified decode resource plan failed" : prep.error;
     return false;
   }
-  e->note_resource_phase(prep.allocated.phase);
+  e->note_resource_phase(prep.allocated.phase, s.plan_session_id());
   return true;
 }
 
@@ -2081,7 +2085,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
     if (err) *err = prep.error;
     return false;
   }
-  e_->note_resource_phase(prep.allocated.phase);
+  e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
   unified_decode_bucket_pos_ = live_pos;
   const int64_t headroom = std::max<int64_t>(2 * FLYX_MAX_WIDE_ROWS, 64);
   const int64_t cap_ctx = std::max<int64_t>(e_->options().max_ctx, 1);
@@ -2206,7 +2210,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
 
   // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
   auto adopt = [&](const exec::PreparedStep& prep) -> bool {
-    e_->note_resource_phase(prep.allocated.phase);
+    e_->note_resource_phase(prep.allocated.phase, s_->plan_session_id());
     sched.epoch = live_epoch();
     unified_prefill_pass_shape_ = prep.bound_shape;
     std::string low_err;

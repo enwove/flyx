@@ -31,6 +31,7 @@
 #include "core/plan/offload_planner.h"
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
+#include "core/exec/unified_session_capacity.h"
 #include "core/plan/load_placement.h"
 #include "core/exec/load_layer_groups.h"
 #include "core/exec/load_manifests.h"
@@ -15922,6 +15923,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
 
   default_resource_layers_.clear();
   active_resource_phase_ = -1;
+  active_resource_session_ = 0;
+  active_resource_kv_geometry_.reset();
   cached_decode_plan_.valid = false;
   cached_prefill_plan_.valid = false;
   {
@@ -16695,18 +16698,25 @@ bool layer_shapes_equal(std::span<const LayerShape> a, std::span<const LayerShap
 }
 }  // namespace
 
-bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only) {
+bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, std::string* err, bool seed_only,
+                                          uint64_t session_id,
+                                          std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry,
+                                          int64_t session_capacity) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   if (!seed_only && !hand_plan_ && !resource_plan_error_.empty() &&
       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
     return true;
+  const auto geom = kv_geometry ? std::move(kv_geometry)
+                                : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
   interfaces::ManifestRequest req;
   req.phase = interfaces::ManifestPhase::decode;
+  req.session_id = session_id;
+  req.kv_geometry = geom;
   req.rows = 1;
   req.pass_rows = 1;
   req.round_rows = 1;
-  req.context = std::max<int64_t>(opt_.max_ctx, 1);
+  req.context = std::max<int64_t>(unified_session_context_cap(geom.get(), session_capacity, opt_.max_ctx), 1);
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = uses_kv_indexer();
@@ -16717,14 +16727,18 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
                                 ? resource_vmm_cost_->granule_bytes
                                 : 0;
   const bool cache_hit = !seed_only && cached_decode_plan_.valid && active_resource_phase_ != 2 &&
-                         cached_decode_plan_.bm == bm_ && cached_decode_plan_.context == req.context &&
+                         cached_decode_plan_.bm == bm_ && cached_decode_plan_.session_id == req.session_id &&
+                         cached_decode_plan_.kv_geometry == req.kv_geometry &&
+                         cached_decode_plan_.context == req.context &&
                          cached_decode_plan_.speculation == req.speculation &&
                          cached_decode_plan_.kv_fp8 == req.kv_fp8 && cached_decode_plan_.kv_draft == req.kv_draft &&
                          cached_decode_plan_.active_classes_mask == resource_active_classes_mask_ &&
                          cached_decode_plan_.vmm_granule_bytes == vmm_gran &&
                          layer_shapes_equal(cached_decode_plan_.layers, target);
   if (cache_hit) {
-    if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0) return true;
+    if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
+        active_resource_session_ == req.session_id && active_resource_kv_geometry_ == req.kv_geometry)
+      return true;
     plan_allocator_.invalidate();
     if (api_->set_resource_plan(bm_, cached_decode_plan_.flat.c_plan()) != 0) {
       const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
@@ -16734,6 +16748,8 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
     }
     for (uint64_t k : cached_decode_plan_.host_read_keys) session_pinned_keys_.insert(k);
     active_resource_phase_ = 1;
+    active_resource_session_ = req.session_id;
+    active_resource_kv_geometry_ = req.kv_geometry;
     active_prefill_res_rows_ = 0;
     active_prefill_res_layers_.clear();
     return true;
@@ -16824,6 +16840,8 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   if (seed_only || active_resource_phase_ != 2) {
     cached_decode_plan_.valid = true;
     cached_decode_plan_.bm = bm_;
+    cached_decode_plan_.session_id = req.session_id;
+    cached_decode_plan_.kv_geometry = req.kv_geometry;
     cached_decode_plan_.context = req.context;
     cached_decode_plan_.speculation = req.speculation;
     cached_decode_plan_.kv_fp8 = req.kv_fp8;
@@ -16836,39 +16854,66 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   }
   if (!seed_only) {
     active_resource_phase_ = 1;
+    active_resource_session_ = req.session_id;
+    active_resource_kv_geometry_ = req.kv_geometry;
     active_prefill_res_rows_ = 0;
     active_prefill_res_layers_.clear();
   }
   return true;
 }
 
-void Engine::note_resource_phase(int phase) {
+void Engine::note_resource_phase(int phase, uint64_t session_id) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   active_resource_phase_ = phase;
+  active_resource_session_ = session_id;
+  active_resource_kv_geometry_.reset();
   if (phase != 0) {
     active_prefill_res_rows_ = 0;
     active_prefill_res_layers_.clear();
   }
 }
 
-bool Engine::ensure_decode_resource_plan(std::string* err) {
+bool Engine::ensure_decode_resource_plan(std::string* err, const Session* session) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   if (generations() <= 1) release_unified_prefill_plans();
+  const uint64_t sid = session ? session->plan_session_id() : 0;
+  const auto kv_geom = session ? (unified_manifest_load_ ? session->kv_geometry() : nullptr)
+                               : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
+  const int64_t sess_cap = session ? session->capacity() : 0;
+  if (session && active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
+      active_resource_session_ == sid && active_resource_kv_geometry_ == kv_geom) {
+    return true;
+  }
+  if (session && owns_forced_shape(*session)) {
+    const auto target = (forced_.shape.decode == DecodeLayout::stay_in_prefill && !forced_.shape.layers.empty())
+                            ? std::span<const LayerShape>(forced_.shape.layers)
+                            : std::span<const LayerShape>(default_resource_layers_);
+    return publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
+  }
   if (unified_loop_available() && !plan::use_new_planner()) {
-    if (plan_allocator_.active_phase() == 1) {
+    if (!session && plan_allocator_.active_phase() == 1) {
       active_resource_phase_ = 1;
       active_prefill_res_rows_ = 0;
       active_prefill_res_layers_.clear();
       return true;
     }
-    const plan::WorkBatch dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
-    const exec::LoopContext lctx = make_unified_loop_context();
+    const int64_t live_pos =
+        session ? std::max<int64_t>({int64_t(session->state_pos()), int64_t(session->tokens().size()), 1}) : 0;
+    const plan::WorkBatch dec_work = unified_session_work_batch(
+        make_unified_work_batch(/*rows=*/1, live_pos, /*is_decode_round=*/true, sid), kv_geom.get(), sess_cap);
+    const exec::LoopContext lctx = make_unified_loop_context(sid);
     interfaces::BoundModelTree load_binding;
-    const auto kv_geom = load_kv_geometry_.get();
     const interfaces::BoundModelTree* binding_ptr = nullptr;
     if (unified_manifest_load_ && kv_geom) {
+      load_binding.session.session_id = sid;
+      load_binding.session.pos_begin = int(live_pos);
+      load_binding.session.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
+      load_binding.session.kv_draft = uses_kv_indexer();
+      load_binding.session.speculation = (drafter_ != "none" && model_->drafters() > 0);
+      load_binding.session.expert_group_size = default_expert_group_size();
       load_binding.session.kv_geometry = kv_geom;
+      load_binding.session.context_cap = unified_session_context_cap(kv_geom.get(), sess_cap, opt_.max_ctx);
       binding_ptr = &load_binding;
     }
     plan::PlanRequest hreq;
@@ -16905,29 +16950,39 @@ bool Engine::ensure_decode_resource_plan(std::string* err) {
       return false;
     }
     active_resource_phase_ = 1;
+    active_resource_session_ = sid;
+    active_resource_kv_geometry_ = kv_geom;
     active_prefill_res_rows_ = 0;
     active_prefill_res_layers_.clear();
     return true;
   }
-  if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0) return true;
+  if (active_resource_phase_ == 1 && plan_allocator_.active_phase() != 0 &&
+      active_resource_session_ == sid && active_resource_kv_geometry_ == kv_geom)
+    return true;
   if (active_resource_phase_ < 0 && default_resource_layers_.empty()) return true;
-  return publish_decode_resource_plan(default_resource_layers_, err);
+  return publish_decode_resource_plan(default_resource_layers_, err, /*seed_only=*/false, sid, kv_geom, sess_cap);
 }
 
-bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::PrefillOrder order, int sub_rows,
-                                                     std::span<const LayerShape> layers, std::string* err,
-                                                     int64_t pos_begin, int request_rows) {
+bool Engine::publish_prefill_resource_plan_for_shape(
+    int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers, std::string* err,
+    int64_t pos_begin, int request_rows, uint64_t session_id,
+    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry, int64_t session_capacity) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || width <= 0) return true;
   if (!hand_plan_ && !resource_plan_error_.empty() &&
       (active_resource_phase_ < 0 || active_resource_phase_ == 3))
     return true;
+  const auto geom = kv_geometry ? std::move(kv_geometry)
+                                : (unified_manifest_load_ ? load_kv_geometry_.get() : nullptr);
+  const int64_t ctx_cap = std::max<int64_t>(unified_session_context_cap(geom.get(), session_capacity, opt_.max_ctx), 1);
   interfaces::ManifestRequest req;
   req.phase = interfaces::ManifestPhase::prefill;
+  req.session_id = session_id;
+  req.kv_geometry = geom;
   req.rows = width;
   req.pass_rows = width;
   req.pos_begin = std::max<int64_t>(pos_begin, 0);
-  req.context = std::max<int64_t>(opt_.max_ctx, req.pos_begin + width);
+  req.context = std::max<int64_t>(ctx_cap, req.pos_begin + width);
   req.speculation = (drafter_ != "none" && model_->drafters() > 0);
   req.kv_fp8 = (opt_.kv == FLYX_KV_FP8);
   req.kv_draft = uses_kv_indexer();
@@ -16965,6 +17020,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   // publish (the cache key carries only a pinned count), so every manual pass re-projects, re-walks and
   // re-checks against the live facts and budgets below, as PlanAllocator::prepare binds a manual plan.
   const bool cache_hit = !hand_plan_ && cached_prefill_plan_.valid && cached_prefill_plan_.bm == bm_ &&
+                         cached_prefill_plan_.session_id == req.session_id &&
+                         cached_prefill_plan_.kv_geometry == req.kv_geometry &&
                          cached_prefill_plan_.width == width && cached_prefill_plan_.order == order &&
                          cached_prefill_plan_.sub_rows == sub_rows &&
                          (cached_prefill_plan_.pos_invariant || cached_prefill_plan_.pos_begin == req.pos_begin) &&
@@ -16977,7 +17034,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
                          cached_prefill_plan_.session_pinned_count == session_pinned_keys_.size() &&
                          layer_shapes_equal(cached_prefill_plan_.layers, target);
   if (cache_hit) {
-    if (active_resource_phase_ == 0 && active_prefill_res_rows_ == width &&
+    if (active_resource_phase_ == 0 && active_resource_session_ == req.session_id &&
+        active_resource_kv_geometry_ == req.kv_geometry && active_prefill_res_rows_ == width &&
         (active_prefill_pos_invariant_ || active_prefill_res_pos_ == req.pos_begin) &&
         active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows &&
         layer_shapes_equal(active_prefill_res_layers_, target)) {
@@ -16991,6 +17049,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
       return false;
     }
     active_resource_phase_ = 0;
+    active_resource_session_ = req.session_id;
+    active_resource_kv_geometry_ = req.kv_geometry;
     active_prefill_res_rows_ = width;
     active_prefill_res_pos_ = req.pos_begin;
     active_prefill_pos_invariant_ = cached_prefill_plan_.pos_invariant;
@@ -17132,6 +17192,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   }
   cached_prefill_plan_.valid = true;
   cached_prefill_plan_.bm = bm_;
+  cached_prefill_plan_.session_id = req.session_id;
+  cached_prefill_plan_.kv_geometry = req.kv_geometry;
   cached_prefill_plan_.width = width;
   cached_prefill_plan_.order = order;
   cached_prefill_plan_.sub_rows = sub_rows;
@@ -17148,6 +17210,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   cached_prefill_plan_.layers.assign(target.begin(), target.end());
   cached_prefill_plan_.flat = std::move(flat);
   active_resource_phase_ = 0;
+  active_resource_session_ = req.session_id;
+  active_resource_kv_geometry_ = req.kv_geometry;
   active_prefill_res_rows_ = width;
   active_prefill_res_pos_ = req.pos_begin;
   active_prefill_pos_invariant_ = pos_invariant;
@@ -17180,18 +17244,22 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t p
   const auto target = layers.empty() ? std::span<const LayerShape>(default_resource_layers_)
                                      : std::span<const LayerShape>(layers);
   const int64_t pos0 = std::max<int64_t>(pos_begin, 0);
+  const uint64_t sid = s.plan_session_id();
+  const auto kv_geom = unified_manifest_load_ ? (s.kv_geometry() ? s.kv_geometry() : load_kv_geometry_.get()) : nullptr;
   const bool req_rows_ok =
       !hand_plan_ || request_rows <= 0 || request_rows == hand_plan_->shape.rows ||
       hand_plan_->shape.pass_rows <= 0 || hand_plan_->shape.pass_rows >= hand_plan_->shape.rows;
   // No active-binding fast path for a manual plan: the binding was priced under earlier facts and budgets, so
   // every manual pass goes through publish_prefill_resource_plan_for_shape's re-projection and live-budget check.
-  if (!hand_plan_ && active_resource_phase_ == 0 && active_prefill_res_rows_ == rows &&
+  if (!hand_plan_ && active_resource_phase_ == 0 && active_resource_session_ == sid &&
+      active_resource_kv_geometry_ == kv_geom && active_prefill_res_rows_ == rows &&
       (active_prefill_pos_invariant_ || active_prefill_res_pos_ == pos0) &&
       active_prefill_res_order_ == order && active_prefill_res_sub_ == sub_rows && req_rows_ok &&
       (hand_plan_ || layer_shapes_equal(target, active_prefill_res_layers_))) {
     return true;
   }
-  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0, request_rows);
+  return publish_prefill_resource_plan_for_shape(rows, order, sub_rows, layers, err, pos0, request_rows, sid, kv_geom,
+                                                 s.capacity());
 }
 
 bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err) const {
