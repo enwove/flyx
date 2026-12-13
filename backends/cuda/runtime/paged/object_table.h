@@ -236,6 +236,19 @@ class ObjectTable {
   void ensure_host_backing(int id, size_t bytes, VmmStats* stats = nullptr) {
     ensure_host_backing_range(id, 0, bytes, stats);
   }
+  struct PinnedAccessRange {
+    int seg = -1;
+    size_t first_g = 0;
+    size_t end_g = 0;
+  };
+  // Batch-allocate host backing for multiple unbacked expert_group objects into one contiguous tier-arena span,
+  // collapsing thousands of per-object cuMemSetAccess / VirtualAlloc calls into one per contiguous run.
+  // When `out_deferred_access` is non-null (pinned tier only), skips vmm::access() and appends the newly mapped
+  // granule runs so the caller can run apply_pinned_arena_access() concurrently with disk I/O before writing.
+  void ensure_host_backing_batch(const std::vector<std::pair<int, size_t>>& items, HostTier tier,
+                                 VmmStats* stats = nullptr,
+                                 std::vector<PinnedAccessRange>* out_deferred_access = nullptr);
+  void apply_pinned_arena_access(const PinnedAccessRange& range, VmmStats* stats = nullptr);
 
   // Re-tier an object's host backing (with its currently valid ranges) cleanly between HostTier::pinned and
   // HostTier::pageable. Allocates destination backing before releasing the old backing so OOM leaves state untouched.

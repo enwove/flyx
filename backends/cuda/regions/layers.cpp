@@ -2944,7 +2944,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
   if (paged) {
     a.paged_group_hosts = f.paged_group_hosts_dev;
     a.paged_group_experts = f.paged_group_experts;
-    a.paged_has_rs = int(f.paged_has_rs);
+    a.paged_gu_has_rs = int(f.paged_has_rs && g.rs != nullptr);
     a.paged_gu_data_off = f.paged_gu_data_off;
     a.paged_gu_scales_off = f.paged_gu_scales_off;
     a.paged_gu_rs_off = f.paged_gu_rs_off;
@@ -2957,6 +2957,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
       a.I = f.inter;
       a.situ_beta = moe_situ_beta(f.act);
       a.situ_linear_beta = moe_situ_linear_beta(f.act);
+      a.paged_dn_has_rs = int(f.paged_has_rs && d.rs != nullptr);
       a.paged_dn_data_off = f.paged_dn_data_off;
       a.paged_dn_scales_off = f.paged_dn_scales_off;
       a.paged_dn_rs_off = f.paged_dn_rs_off;
@@ -3051,7 +3052,7 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
     a.act_bf16 = bf16_out;
     if (!f.paged_groups.empty() && f.paged_group_bases_dev && f.paged_group_experts > 0) {
       a.gt = {f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off, f.paged_gu_rs_off,
-              f.paged_group_experts,   int(f.paged_has_rs)};
+              f.paged_group_experts,   int(f.paged_has_rs && w.rs != nullptr)};
     }
     hybrid_finish(a, dtype, fuse, pairs, rv.L.st);
   };
@@ -3106,7 +3107,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     a.ld_out = f.inter;
     if (!f.paged_groups.empty() && f.paged_group_bases_dev && f.paged_group_experts > 0) {
       a.gt = {f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off, f.paged_gu_rs_off,
-              f.paged_group_experts,   int(f.paged_has_rs)};
+              f.paged_group_experts,   int(f.paged_has_rs && g.rs != nullptr)};
     }
     hybrid_finish(a, dtype, true, pairs, rv.L.st);
   }
@@ -3131,7 +3132,7 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     a.ld_out = f.hidden;
     if (!f.paged_groups.empty() && f.paged_group_bases_dev && f.paged_group_experts > 0) {
       a.gt = {f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off, f.paged_dn_rs_off,
-              f.paged_group_experts,   int(f.paged_has_rs)};
+              f.paged_group_experts,   int(f.paged_has_rs && d.rs != nullptr)};
     }
     hybrid_finish_down(a, down_dtype, pairs, rv.L.st);
   }
@@ -3461,9 +3462,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       paged::stage_pageable_decode_experts(s->m, &f, rv.b.moe_idx, R * K, st);
     }
     const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
-                                 f.paged_gu_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+                                 f.paged_gu_rs_off,       f.paged_group_experts,
+                                 int(f.paged_has_rs && f.gate_up.rs != nullptr)};
     const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
-                                 f.paged_dn_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+                                 f.paged_dn_rs_off,       f.paged_group_experts,
+                                 int(f.paged_has_rs && f.down.rs != nullptr)};
     // tables: the uniform groups' ExpertGroupTable reads every expert (no biases, no adapters).  A gate|up matrix's
     // grouped kernels take it (can_grouped); a separately stored gate and up each run GEMMs of their own (sep_table),
     // and down's grouped kernels take it either way.
@@ -3477,7 +3480,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const bool gu_blocks = !gu_dp4a && !gu_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.gate_up, R, K, H, msc, L);
     const bool dn_blocks = !dn_dp4a && !dn_nvfp4 && tables && moe_grouped_blocks_takes(f.down, R, K, I, msc, L);
     const ExpertGroupTable gt_up{f.paged_group_bases_dev, f.paged_up_data_off, f.paged_up_scales_off,
-                                 f.paged_up_rs_off,       f.paged_group_experts, int(f.paged_has_rs)};
+                                 f.paged_up_rs_off,       f.paged_group_experts,
+                                 int(f.paged_has_rs && f.up.rs != nullptr)};
     // A separately stored gate or up reads its groups through a table on the packed 8-bit block kernels alone (an
     // NVFP4 matrix as their view in rounds of 8-bit inputs), every chunk's rows staged in 8 bits (else the a16h
     // kernels, which read no table); otherwise the per-group bank loop on each group's own pointers.
@@ -3671,8 +3675,17 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         const int rc = std::min(slice_cap, R - r0);
         const float* in_s = moe_in + size_t(r0) * H;
         const int* idx_s = rv.b.moe_idx + size_t(r0) * K;
+        const int* lora_ids_s = rv.b.lora_ids ? (rv.b.lora_ids + size_t(r0) * K) : nullptr;
         const float* w_s = rv.b.moe_w + size_t(r0) * K;
         float* out_s = down_out + size_t(r0) * H;
+        auto adapt_gate_up_s = [&] {
+          if (!f.lora) return;
+          const int r = f.lora.rank;
+          lora_begin(rv, f.lora.a_in, 2 * r, in_s, H, H, rc, ldu, L);
+          lora_ready(rv, f.lora.a_in, 2 * r, in_s, H, H, rc, ldu, L);
+          moe_lora_gate_up(rv.b.lora, ldu, lora_ids_s, rc, K, f.lora.b[0], f.lora.b[1], I, r, f.lora.scale,
+                           rv.b.moe_gu, 2 * I, st);
+        };
         int grouped_blocks = 0;
         if (f.separate_gate_up) {
           // Separately stored gate and up (each group's object holds planes of both): a GEMM each into its half of
@@ -3701,6 +3714,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           };
           project(f.gate_up, gt_gu, false);
           project(f.up, gt_up, true);
+          adapt_gate_up_s();
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
         } else if (gu_dp4a) {
@@ -3725,9 +3739,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                              fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr, bank);
           }
         }
-        if (!fused && !f.separate_gate_up)
+        if (!fused && !f.separate_gate_up) {
+          adapt_gate_up_s();
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
+        }
         if (dn_dp4a) {
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc,
                                 L, nullptr, /*grouped=*/0, {BankRange{}, false}, false);
@@ -3746,6 +3762,14 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                           nullptr, 0, {bank, /*defer_reduce=*/true});
           }
           moe_sum_slots(msc->down_buf, w_s, rc, K, H, out_s, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
+        }
+        if (f.lora) {
+          moe_lora_down(rv.b.moe_act, I, lora_ids_s, w_s, rc, K, f.lora.a_out, I, f.lora.rank, rv.b.lora, ldu, st);
+          LoraUp up;
+          up.b[0] = f.lora.b[2];
+          up.n[0] = H;
+          up.linears = 1;
+          lora_up_any(rv, f.lora, up, out_s, H, rc, ldu, L);
         }
       }
     }

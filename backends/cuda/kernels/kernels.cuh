@@ -2912,7 +2912,8 @@ struct HybridPublish {
   // Optional paged Class 4 expert_group table (non-null: resolve per-expert host pointers from paged slabs).
   const uint8_t* const* paged_group_hosts = nullptr;
   int paged_group_experts = 0;
-  int paged_has_rs = 0;
+  int paged_gu_has_rs = 0;
+  int paged_dn_has_rs = 0;
   size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
   size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)

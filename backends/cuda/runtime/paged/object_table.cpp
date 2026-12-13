@@ -1046,6 +1046,276 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
   ensure_host_backing_range(id, offset, bytes, tier, stats);
 }
 
+void ObjectTable::apply_pinned_arena_access(const PinnedAccessRange& range, VmmStats* stats) {
+  if (range.seg < 0 || size_t(range.seg) >= pinned_arena_.size() || range.end_g <= range.first_g) return;
+  const auto& seg = pinned_arena_[size_t(range.seg)];
+  const size_t gran = seg.granule;
+  const size_t run_g = range.end_g - range.first_g;
+  const auto t0 = vmm::Clock::now();
+  vmm::access(seg.va_base + range.first_g * gran, run_g * gran, host_pool_.device(), /*cpu=*/true);
+  if (stats) {
+    stats->access_calls += 1;
+    stats->access_granules += run_g;
+    stats->access_ms += vmm::elapsed_ms(t0);
+  }
+}
+
+void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, size_t>>& items, HostTier tier,
+                                            VmmStats* stats,
+                                            std::vector<PinnedAccessRange>* out_deferred_access) {
+  if (items.empty()) return;
+  if (tier != HostTier::pinned && tier != HostTier::pageable) {
+    for (const auto& [id, bytes] : items) ensure_host_backing(id, bytes, tier, stats);
+    return;
+  }
+  struct BatchItem {
+    int id = -1;
+    size_t want_bytes = 0;
+    size_t aligned = 0;
+    size_t off = 0;
+  };
+  std::vector<BatchItem> batch;
+  batch.reserve(items.size());
+  size_t total_aligned = 0;
+  for (const auto& [id, bytes] : items) {
+    auto& rec = get(id);
+    if (bytes == 0) continue;
+    if (rec.kind == ObjectClass::expert_group && !rec.external_host && !rec.has_host_backing() && !rec.tier_arena_ptr) {
+      const size_t need = std::max(rec.logical_bytes, bytes);
+      const size_t aligned = vmm::round_up(std::max<size_t>(need, size_t(256)), size_t(256));
+      batch.push_back({id, need, aligned, total_aligned});
+      total_aligned += aligned;
+    } else {
+      ensure_host_backing(id, bytes, tier, stats);
+    }
+  }
+  if (batch.size() <= 1) {
+    for (const auto& bi : batch) ensure_host_backing(bi.id, bi.want_bytes, tier, stats);
+    return;
+  }
+
+  const size_t gran = device_pool_.granule();
+  auto& segs = (tier == HostTier::pinned) ? pinned_arena_ : pageable_arena_;
+  int chosen_seg = -1;
+  size_t chosen_off = 0;
+  size_t best_need_g = std::numeric_limits<size_t>::max();
+  for (size_t si = 0; si < segs.size(); ++si) {
+    const auto& seg = segs[si];
+    for (const auto& sp : seg.free_spans) {
+      if (sp.second < sp.first || sp.second - sp.first < total_aligned) continue;
+      if (tier != HostTier::pinned) {
+        chosen_seg = int(si);
+        chosen_off = sp.first;
+        best_need_g = 0;
+        break;
+      }
+      const size_t fg = sp.first / gran;
+      const size_t eg = (sp.first + total_aligned + gran - 1) / gran;
+      size_t unmapped = 0;
+      for (size_t g = fg; g < eg; ++g) {
+        if (!seg.pinned_handles[g]) ++unmapped;
+      }
+      if (unmapped < best_need_g) {
+        chosen_seg = int(si);
+        chosen_off = sp.first;
+        best_need_g = unmapped;
+        if (best_need_g == 0) break;
+      }
+    }
+    if (chosen_seg >= 0 && best_need_g == 0) break;
+  }
+
+  if (chosen_seg < 0) {
+    size_t hint = 0;
+    for (const auto& o : objects_) {
+      if (!o.active || o.kind != ObjectClass::expert_group) continue;
+      const size_t ob = o.logical_bytes > 0 ? o.logical_bytes : o.va_bytes;
+      hint += vmm::round_up(ob, size_t(256));
+    }
+    size_t seg_va = vmm::round_up(std::max({total_aligned, hint, size_t(256) << 20}), gran);
+    HostArenaSegment seg;
+    seg.tier = tier;
+    seg.granule = gran;
+    if (tier == HostTier::pinned) {
+      try {
+        seg.va_base = vmm::reserve(seg_va);
+      } catch (...) {
+        const size_t fallback_va = vmm::round_up(std::max(total_aligned, size_t(1) << 30), gran);
+        if (fallback_va >= seg_va) {
+          for (const auto& bi : batch) ensure_host_backing(bi.id, bi.want_bytes, tier, stats);
+          return;
+        }
+        seg_va = fallback_va;
+        seg.va_base = vmm::reserve(seg_va);
+      }
+      seg.va_bytes = seg_va;
+      const size_t ng = seg_va / gran;
+      seg.granule_refs.assign(ng, 0);
+      seg.pinned_handles.assign(ng, 0);
+    } else {
+      seg.va_base = reinterpret_cast<uintptr_t>(PageablePool::reserve_va(seg_va));
+      seg.va_bytes = seg_va;
+      const size_t ng = seg_va / gran;
+      seg.granule_refs.assign(ng, 0);
+      seg.pageable_committed.assign(ng, 0);
+      seg.pageable_ws_locked.assign(ng, 0);
+    }
+    seg.free_spans.push_back({0, seg_va});
+    chosen_seg = int(segs.size());
+    chosen_off = 0;
+    segs.push_back(std::move(seg));
+  }
+
+  auto& seg = segs[size_t(chosen_seg)];
+  subtract_interval(seg.free_spans, chosen_off, chosen_off + total_aligned);
+  const size_t batch_first_g = chosen_off / gran;
+  const size_t batch_end_g = (chosen_off + total_aligned + gran - 1) / gran;
+
+  if (tier == HostTier::pinned) {
+    size_t need_g = 0;
+    size_t reused_idle_g = 0;
+    for (const auto& bi : batch) {
+      const size_t fg = (chosen_off + bi.off) / gran;
+      const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
+      for (size_t g = fg; g < eg; ++g) {
+        if (seg.granule_refs[g] == 0) {
+          if (seg.pinned_handles[g]) ++reused_idle_g;
+          else ++need_g;
+        }
+        seg.granule_refs[g] += 1;
+      }
+    }
+    pinned_arena_idle_bytes_ =
+        pinned_arena_idle_bytes_ >= reused_idle_g * gran ? (pinned_arena_idle_bytes_ - reused_idle_g * gran) : 0;
+    auto rollback_refs = [&]() noexcept {
+      for (const auto& bi : batch) {
+        const size_t fg = (chosen_off + bi.off) / gran;
+        const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
+        for (size_t g = fg; g < eg; ++g) {
+          if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
+          if (seg.granule_refs[g] == 0 && seg.pinned_handles[g]) pinned_arena_idle_bytes_ += gran;
+        }
+      }
+      add_interval(seg.free_spans, chosen_off, chosen_off + total_aligned);
+    };
+    if (need_g > 0) {
+      std::vector<uint64_t> fresh;
+      try {
+        acquire_host_granules_reclaiming(need_g, &fresh, stats);
+      } catch (...) {
+        rollback_refs();
+        throw;
+      }
+      const auto& api = vmm::driver();
+      const int dev = host_pool_.device();
+      std::vector<size_t> mapped_slots;
+      mapped_slots.reserve(need_g);
+      try {
+        size_t f_idx = 0;
+        size_t g = batch_first_g;
+        while (g < batch_end_g) {
+          if (seg.pinned_handles[g]) {
+            ++g;
+            continue;
+          }
+          const size_t run_start = g;
+          while (g < batch_end_g && !seg.pinned_handles[g]) {
+            const uint64_t h = fresh[f_idx++];
+            const auto t0 = vmm::Clock::now();
+            vmm::check(api.map(seg.va_base + g * gran, gran, 0, h, 0), "mapping pinned host arena batch");
+            if (stats) {
+              stats->map_calls += 1;
+              stats->map_granules += 1;
+              stats->map_ms += vmm::elapsed_ms(t0);
+            }
+            seg.pinned_handles[g] = h;
+            mapped_slots.push_back(g);
+            ++g;
+          }
+          const size_t run_g = g - run_start;
+          if (out_deferred_access) {
+            out_deferred_access->push_back({chosen_seg, run_start, g});
+          } else {
+            const auto t0 = vmm::Clock::now();
+            vmm::access(seg.va_base + run_start * gran, run_g * gran, dev, /*cpu=*/true);
+            if (stats) {
+              stats->access_calls += 1;
+              stats->access_granules += run_g;
+              stats->access_ms += vmm::elapsed_ms(t0);
+            }
+          }
+        }
+      } catch (...) {
+        for (size_t slot : mapped_slots) {
+          (void)api.unmap(seg.va_base + slot * gran, gran);
+          seg.pinned_handles[slot] = 0;
+        }
+        host_pool_.give_back(fresh);
+        rollback_refs();
+        throw;
+      }
+      seg.backed_bytes += need_g * gran;
+    }
+  } else {
+    size_t reused_idle_g = 0;
+    for (const auto& bi : batch) {
+      const size_t fg = (chosen_off + bi.off) / gran;
+      const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
+      for (size_t g = fg; g < eg; ++g) {
+        if (seg.granule_refs[g] == 0 && seg.pageable_committed[g]) ++reused_idle_g;
+        seg.granule_refs[g] += 1;
+      }
+    }
+    pageable_arena_idle_bytes_ =
+        pageable_arena_idle_bytes_ >= reused_idle_g * gran ? (pageable_arena_idle_bytes_ - reused_idle_g * gran) : 0;
+    std::vector<std::pair<size_t, size_t>> committed_runs;
+    try {
+      size_t g = batch_first_g;
+      while (g < batch_end_g) {
+        if (seg.pageable_committed[g]) {
+          ++g;
+          continue;
+        }
+        const size_t run_start = g;
+        while (g < batch_end_g && !seg.pageable_committed[g]) ++g;
+        const size_t run_g = g - run_start;
+        commit_pageable_range_reclaiming(reinterpret_cast<uint8_t*>(seg.va_base), run_start * gran, run_g * gran);
+        for (size_t s = run_start; s < g; ++s) seg.pageable_committed[s] = 1;
+        committed_runs.push_back({run_start, run_g});
+        seg.backed_bytes += run_g * gran;
+      }
+    } catch (...) {
+      for (const auto& [rs, rg] : committed_runs) {
+        pageable_pool_->decommit_range(reinterpret_cast<uint8_t*>(seg.va_base), rs * gran, rg * gran);
+        for (size_t s = rs; s < rs + rg; ++s) seg.pageable_committed[s] = 0;
+        seg.backed_bytes = seg.backed_bytes >= rg * gran ? (seg.backed_bytes - rg * gran) : 0;
+      }
+      for (const auto& bi : batch) {
+        const size_t fg = (chosen_off + bi.off) / gran;
+        const size_t eg = (chosen_off + bi.off + bi.aligned + gran - 1) / gran;
+        for (size_t g = fg; g < eg; ++g) {
+          if (seg.granule_refs[g] > 0) --seg.granule_refs[g];
+          if (seg.granule_refs[g] == 0 && seg.pageable_committed[g]) pageable_arena_idle_bytes_ += gran;
+        }
+      }
+      add_interval(seg.free_spans, chosen_off, chosen_off + total_aligned);
+      throw;
+    }
+  }
+
+  for (const auto& bi : batch) {
+    auto& rec = get(bi.id);
+    const size_t obj_off = chosen_off + bi.off;
+    rec.tier_arena_seg = chosen_seg;
+    rec.tier_arena_off = obj_off;
+    rec.tier_arena_bytes = bi.aligned;
+    rec.tier_arena_ptr = reinterpret_cast<uint8_t*>(seg.va_base + obj_off);
+    rec.tier_arena_base = reinterpret_cast<const uint8_t*>(seg.va_base);
+    rec.host_tier = tier;
+    rec.host_pageable = (tier == HostTier::pageable);
+  }
+}
+
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats) {
   auto& rec = get(id);
   if (bytes == 0) return;

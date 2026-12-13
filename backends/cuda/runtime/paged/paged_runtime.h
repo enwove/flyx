@@ -281,7 +281,10 @@ class PagedRuntime {
   uint32_t plan_phase_ = 2u;
   int pull_ahead_ = 1;
   std::vector<StepPiece> resident_holds_;
+  std::vector<size_t> resident_bytes_by_tid_;               // O(1) mirror of resident_holds_ indexed by table object id
   std::vector<StepPiece> fixed_resident_holds_;             // subset of resident_holds_ backed by per-object fixed VAs
+  void set_resident_bytes_index(int tid, size_t bytes);
+  void rebuild_resident_bytes_index();
   std::vector<StepPiece> last_decode_resident_holds_;
   std::unordered_set<int> host_read_tids_;                // active-class objects placed in Keep::host_read (GPU-accessible pinned host)
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered

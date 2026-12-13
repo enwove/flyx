@@ -768,10 +768,11 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
   // Holds outlive the sequence that acquired them (load calibration's scratch sequence frees its seq
-  // while the holds persist until the next load_plan). A different sequence — or any fresh sequence
-  // starting at position 0 (including one whose heap address reuses a freed sequence) — must not
-  // read the previous sequence's ShortConv history: zero the recurrent windows on a change or pos 0.
-  const bool zero_sconv = (rt.direct_seq() != s) || (s->position == 0);
+  // while the holds persist until the next load_plan). A fresh sequence starting at position 0
+  // (including one whose heap address reuses a freed sequence) must start with zero ShortConv history;
+  // a sequence continuing past position 0 (e.g., a direct tail pass after plan-active passes on resident
+  // recurrent_state objects) must preserve its already-backed ShortConv windows.
+  const bool zero_sconv = (s->position == 0);
   bool any = false;
   for (const KvBuf& kb : s->kv) {
     const int64_t positions = kb.ring > 0 ? kb.ring : s->cap;
@@ -796,8 +797,9 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
     const int tid = find_containing(table, sc.win, &off);
     if (tid < 0) continue;
     const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
-    rt.ensure_direct_range(tid, off + win_bytes, stream, /*zero=*/true);
-    if (zero_sconv && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
+    const bool already_backed = table.device_range_resident_or_bound(tid, off, win_bytes);
+    rt.ensure_direct_range(tid, off + win_bytes, stream, /*zero=*/!already_backed);
+    if (zero_sconv && already_backed && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
     any = true;
   }
   if (any) rt.set_direct_seq(s);

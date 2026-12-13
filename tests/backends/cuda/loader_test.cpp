@@ -7910,6 +7910,72 @@ void resolve_expert_path_guards() {
                   "R2-B1: exact activations CPU path reports cpu_experts != 0");
         }
       }
+      // 7) Draft-only MTP MoE block in Q4_K must not poison target NVFP4 q8exact resolution (Gate 4).
+      {
+        std::vector<uint8_t> q4_buf(144, 0);
+        flyx_tensor_view tv_q4{};
+        tv_q4.name = "mtp_q4";
+        tv_q4.dtype = FLYX_DT_GGML_Q4_K;
+        tv_q4.ndim = 3;
+        tv_q4.shape[0] = e;
+        tv_q4.shape[1] = 2 * inter;
+        tv_q4.shape[2] = hidden;
+        tv_q4.data = q4_buf.data();
+        tv_q4.nbytes = q4_buf.size();
+        flyx_weight mweights[4] = {weights[0], weights[1], weights[2], {&tv_q4, nullptr, nullptr, FLYX_ACT_Q8, 0}};
+        flyx_block mblocks[3] = {desc.blocks[0], desc.blocks[0], {}};
+        mblocks[1].moe.gate_up = 3;
+        mblocks[1].moe.down = 3;
+        mblocks[2].kind = FLYX_BLOCK_MTP;
+        mblocks[2].mtp.mlp = 1;
+        flyx_model_desc mtp_desc = desc;
+        mtp_desc.n_weights = 4;
+        mtp_desc.weights = mweights;
+        mtp_desc.n_blocks = 3;
+        mtp_desc.blocks = mblocks;
+        require(nvfp4_expert_file(mtp_desc),
+                "draft-only Q4_K MTP MoE block does not poison target nvfp4_expert_file");
+        const BackendOptions mtp_bo = pick(mtp_desc, "gpu_experts=0", 1);
+        require(nvfp4_rounds_of(mtp_bo.kernels) == kNvfp4RoundsQ8 && mtp_bo.kernels.moe_situ == kSituExact,
+                "NVFP4 target + Q4_K MTP resolves target q8exact bundle identically to plain");
+      }
+      // 8) pack_expert_nvfp4 AVX2/SWAR path matches scalar definition bit-for-bit including 0x7F -> 0 and 0xFF throw.
+      {
+        constexpr size_t kBlocks = 17;
+        std::vector<uint8_t> in(kBlocks * 36);
+        for (size_t i = 0; i < in.size(); ++i) in[i] = uint8_t((i * 73 + 19) & 0xFF);
+        for (size_t k = 0; k < kBlocks; ++k) {
+          for (int g = 0; g < 4; ++g) {
+            if (in[k * 36 + size_t(g)] == 0xFF) in[k * 36 + size_t(g)] = 0xFE;
+          }
+        }
+        in[0] = 0x7F;
+        in[36 * 3 + 2] = 0x7F;
+        in[36 * 5 + 1] = 0x80;  // sign bit stripped -> 0
+        std::vector<uint8_t> qo(kBlocks * 32, 0), so(kBlocks * 4, 0);
+        pack_expert_nvfp4(in.data(), kBlocks, qo.data(), so.data());
+        for (size_t k = 0; k < kBlocks; ++k) {
+          const uint8_t* d = in.data() + k * 36;
+          const uint8_t* qs = d + 4;
+          for (int g = 0; g < 4; ++g) {
+            const uint8_t want_s = d[g] == 0x7F ? 0 : uint8_t(d[g] & 0x7F);
+            require(so[4 * k + size_t(g)] == want_s, "pack_expert_nvfp4 scale bit-exact");
+            auto code = [&](int l) { return l < 8 ? qs[8 * g + l] & 15 : qs[8 * g + l - 8] >> 4; };
+            for (int i = 0; i < 8; ++i) {
+              const uint8_t want_q = uint8_t(code(2 * i) | (code(2 * i + 1) << 4));
+              require(qo[32 * k + 8 * size_t(g) + size_t(i)] == want_q, "pack_expert_nvfp4 nibble bit-exact");
+            }
+          }
+        }
+        in[36 * 2 + 3] = 0xFF;
+        bool threw = false;
+        try {
+          pack_expert_nvfp4(in.data(), kBlocks, qo.data(), so.data());
+        } catch (const std::runtime_error&) {
+          threw = true;
+        }
+        require(threw, "pack_expert_nvfp4 throws on 0xFF scale");
+      }
     }
     // B3 / R2-L1: v4 rate probes and cache keys bound expert_threads to the execution pool's cap (64 for ColdPool,
     // hardware_concurrency for RowPool), while the legacy v3 machine identity preserves unclamped explicit counts so

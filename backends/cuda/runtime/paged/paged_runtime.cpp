@@ -148,7 +148,25 @@ void PagedRuntime::retire_resident_holds() noexcept {
   }
   fixed_resident_holds_.clear();
   resident_holds_.clear();
+  resident_bytes_by_tid_.clear();
   clear_pool_valid_contents();
+}
+
+void PagedRuntime::set_resident_bytes_index(int tid, size_t bytes) {
+  if (tid < 0) return;
+  const size_t idx = size_t(tid);
+  if (idx >= resident_bytes_by_tid_.size()) {
+    if (bytes == 0) return;
+    resident_bytes_by_tid_.resize(idx + 1, 0);
+  }
+  resident_bytes_by_tid_[idx] = bytes;
+}
+
+void PagedRuntime::rebuild_resident_bytes_index() {
+  resident_bytes_by_tid_.assign(table_.size(), 0);
+  for (const auto& piece : resident_holds_) {
+    if (piece.object >= 0 && piece.bytes > 0) set_resident_bytes_index(piece.object, piece.bytes);
+  }
 }
 
 void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
@@ -324,6 +342,7 @@ void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
   table_.acquire_device_range(tid, 0, bytes, &load_vmm_stats_);
   const StepPiece sp{tid, 0, bytes, 0};
   resident_holds_.push_back(sp);
+  set_resident_bytes_index(tid, bytes);
   fixed_resident_holds_.push_back(sp);
 }
 
@@ -335,6 +354,7 @@ void PagedRuntime::unpin_resident_object(int tid) {
       break;
     }
   }
+  set_resident_bytes_index(tid, 0);
   if (table_.get(tid).is_pool_resident()) {
     table_.unbind_resident_pool_range(tid);
     erase_pool_valid_tid(tid);
@@ -427,6 +447,7 @@ void PagedRuntime::place_first_pack_in_pool(const std::vector<std::pair<int, siz
   }
   for (const auto& sp : specs) {
     resident_holds_.push_back(sp);
+    set_resident_bytes_index(sp.object, sp.bytes);
     first_pack_candidates_.erase(sp.object);
     first_pack_pool_tids_.insert(sp.object);
     // No stale validity (a slot is valid only once its packer marks it).
@@ -529,7 +550,10 @@ void PagedRuntime::move_host_to_device(int tid, bool release_host, cudaStream_t 
       if (rec.is_pool_resident()) table_.unbind_resident_pool_range(tid);
       table_.bind_resident_pool_range(tid, target_pool_offset, len);
     }
-    if (!is_resident_object(tid)) resident_holds_.push_back({tid, 0, len, 0});
+    if (!is_resident_object(tid)) {
+      resident_holds_.push_back({tid, 0, len, 0});
+      set_resident_bytes_index(tid, len);
+    }
   } else if (!table_.device_range_resident_or_bound(tid, 0, len)) {
     pin_resident_object(tid, len);
   }
@@ -695,7 +719,10 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
             if (hrec.is_pool_resident()) table_.unbind_resident_pool_range(hm.tid);
             table_.bind_resident_pool_range(hm.tid, hm.pool_offset, h_len);
           }
-          if (!is_resident_object(hm.tid)) resident_holds_.push_back({hm.tid, 0, h_len, 0});
+          if (!is_resident_object(hm.tid)) {
+            resident_holds_.push_back({hm.tid, 0, h_len, 0});
+            set_resident_bytes_index(hm.tid, h_len);
+          }
         } else if (!table_.device_range_resident_or_bound(hm.tid, 0, h_len)) {
           pin_resident_object(hm.tid, h_len);
         }
@@ -983,6 +1010,7 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
         break;
       }
     }
+    set_resident_bytes_index(dm.tid, 0);
     for (auto it = fixed_resident_holds_.begin(); it != fixed_resident_holds_.end(); ++it) {
       if (it->object == dm.tid) {
         fixed_resident_holds_.erase(it);
@@ -992,6 +1020,7 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
     table_.clear_dirty_range(dm.tid, 0, d_len);
     const StepPiece h_sp{hm.tid, 0, h_len, 0};
     resident_holds_.push_back(h_sp);
+    set_resident_bytes_index(hm.tid, h_len);
     fixed_resident_holds_.push_back(h_sp);
     table_.clear_dirty_range(hm.tid, 0, h_len);
     ++stats.d2h_moves;
@@ -1028,10 +1057,8 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
 }
 
 size_t PagedRuntime::resident_bytes_for_object(int tid) const {
-  for (const auto& piece : resident_holds_) {
-    if (piece.object == tid && piece.bytes > 0) return piece.bytes;
-  }
-  return 0;
+  if (tid < 0 || size_t(tid) >= resident_bytes_by_tid_.size()) return 0;
+  return resident_bytes_by_tid_[size_t(tid)];
 }
 
 const uint8_t* PagedRuntime::resident_device_ptr(int tid) const {
@@ -3079,6 +3106,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     host_read_tids_ = std::move(next_host_read_tids);
 
     resident_holds_ = std::move(planned_resident_holds);
+    rebuild_resident_bytes_index();
     fixed_resident_holds_ = std::move(planned_fixed_holds);
     shared_phase_pool_enabled_ = next_shared_pool_enabled;
     decode_pool_layout_ = std::move(next_decode_layout);

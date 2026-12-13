@@ -363,8 +363,18 @@ double nvfp4_expert_gu_share(const flyx_model_desc& d, int gpu_experts, bool pac
 bool nvfp4_expert_file(const flyx_model_desc& d, std::optional<bool> packed_blocks) {
   bool nvfp4 = false;
   if (d.n_blocks < 0 || (d.n_blocks && !d.blocks) || d.n_weights < 0 || (d.n_weights && !d.weights)) return false;
+  // Draft-only MTP MoE blocks (e.g. Q8_0 or requantized Q4_K) must not alter target NVFP4 decode arithmetic:
+  // plain decoding has no MTP block, so Gate 4 requires target rounds to resolve from target MoE blocks alone.
+  std::vector<char> draft_moe(size_t(d.n_blocks), 0);
   for (int i = 0; i < d.n_blocks; ++i) {
-    if (d.blocks[i].kind != FLYX_BLOCK_MOE) continue;
+    const flyx_block& b = d.blocks[i];
+    if (b.kind == FLYX_BLOCK_MTP && b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+        d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE) {
+      draft_moe[size_t(b.mtp.mlp)] = 1;
+    }
+  }
+  for (int i = 0; i < d.n_blocks; ++i) {
+    if (d.blocks[i].kind != FLYX_BLOCK_MOE || draft_moe[size_t(i)]) continue;
     const auto& f = d.blocks[i].moe;
     // The q8exact bundle (the q8 rounds and the exact SiTU) is SwiGLU's and SiTU's with no expert
     // bias: the CPU path computes no other activation nor biases, and the exact SiTU has no form of another.
