@@ -2096,6 +2096,143 @@ void test_gpt_oss() {
     CK(cudaFree(dx));
     CK(cudaFree(dw));
   }
+  // Grouped paged MXFP4 prefill (gpt-oss-20b layout: biased FLYX_MOE_SWIGLU_OAI + down biases, mixed VRAM and pinned
+  // host groups with partial tail group): single-launch grouped Q8 pass (with act8) and BF16 pass (with act_bf16) ==
+  // unified moe_gate_up + moe_down, bit for bit.
+  {
+    auto grouped_mxfp4_case = [](int R, bool bf16_mode) {
+      constexpr int E = 10, G = 3, top_k = 2, H = 256, I = 128;
+      const int M = R * top_k, groups = (E + G - 1) / G;
+      const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
+      const BlockLayout l = blocks_layout(FLYX_DT_GGML_MXFP4);
+      seed("gpt_oss_grouped_mxfp4", R, int(bf16_mode));
+      std::vector<int> ids(size_t(M), 0);
+      std::vector<float> weights(size_t(M), 0.f);
+      for (int r = 0; r < R; ++r) {
+        const int a = int(rng() % E), b = (a + 1 + int(rng() % (E - 1))) % E;
+        ids[size_t(r) * top_k] = a, ids[size_t(r) * top_k + 1] = b;
+        weights[size_t(r) * top_k] = 0.6f, weights[size_t(r) * top_k + 1] = 0.4f;
+      }
+      int* eidx = dev<int>(ids.size());
+      float* ew = dev<float>(weights.size());
+      CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+      CK(cudaMemcpy(ew, weights.data(), weights.size() * sizeof(float), cudaMemcpyHostToDevice));
+      float* x = up(randv(size_t(R) * H, 0.25));
+      float* gu_b = up(randv(size_t(E) * 2 * I, 0.2));
+      float* dn_b = up(randv(size_t(E) * H, 0.2));
+      const auto gu_file = random_blocks(bt, size_t(E) * (2 * I) * (H / l.values));
+      const auto dn_file = random_blocks(bt, size_t(E) * H * (I / l.values));
+      auto make_mat = [&](const std::vector<uint8_t>& file, int n) {
+        ExpertMat w{};
+        w.n_experts = E;
+        w.N = n;
+        w.blk = up_blocks(FLYX_DT_GGML_MXFP4, file, E * n);
+        w.blk.q8 = !bf16_mode;
+        w.blk.bf16 = bf16_mode;
+        return w;
+      };
+      const ExpertMat w_gu = make_mat(gu_file, 2 * I), w_dn = make_mat(dn_file, H);
+      auto pack_groups = [&](const ExpertMat& m, int K, size_t* d_off, size_t* s_off, size_t* grp_bytes,
+                             std::vector<uint8_t*>* hosts, uint8_t** vram0, const uint8_t*** bases_d) {
+        const size_t rb = size_t(K / l.values);
+        const size_t de = size_t(m.N) * rb * l.stride;
+        const size_t se = size_t(m.N) * rb * l.scales * sizeof(uint16_t);
+        std::vector<uint8_t> hd(size_t(E) * de), hs(size_t(E) * se);
+        CK(cudaMemcpy(hd.data(), m.blk.data, hd.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hs.data(), m.blk.scales, hs.size(), cudaMemcpyDeviceToHost));
+        auto align256 = [](size_t v) { return (v + 255) & ~size_t(255); };
+        *d_off = 0;
+        *s_off = align256(size_t(G) * de);
+        *grp_bytes = *s_off + align256(size_t(G) * se);
+        *vram0 = dev<uint8_t>(*grp_bytes);
+        std::vector<const uint8_t*> bh(groups, nullptr);
+        for (int g = 0; g < groups; ++g) {
+          uint8_t* h = nullptr;
+          CK(cudaHostAlloc(&h, *grp_bytes, cudaHostAllocMapped));
+          std::memset(h, 0, *grp_bytes);
+          hosts->push_back(h);
+          const int e0 = g * G, cnt = std::min(G, E - e0);
+          std::memcpy(h + *d_off, hd.data() + size_t(e0) * de, size_t(cnt) * de);
+          std::memcpy(h + *s_off, hs.data() + size_t(e0) * se, size_t(cnt) * se);
+          if (g == 0) {
+            CK(cudaMemcpy(*vram0, h, *grp_bytes, cudaMemcpyHostToDevice));
+            bh[g] = *vram0;
+          } else {
+            void* dp = nullptr;
+            CK(cudaHostGetDevicePointer(&dp, h, 0));
+            bh[g] = static_cast<const uint8_t*>(dp);
+          }
+        }
+        *bases_d = dev<const uint8_t*>(groups);
+        CK(cudaMemcpy(*bases_d, bh.data(), size_t(groups) * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+      };
+      size_t gu_do = 0, gu_so = 0, gu_gb = 0, dn_do = 0, dn_so = 0, dn_gb = 0;
+      std::vector<uint8_t*> gu_hosts, dn_hosts;
+      uint8_t *gu_v0 = nullptr, *dn_v0 = nullptr;
+      const uint8_t **gu_bd = nullptr, **dn_bd = nullptr;
+      pack_groups(w_gu, H, &gu_do, &gu_so, &gu_gb, &gu_hosts, &gu_v0, &gu_bd);
+      pack_groups(w_dn, I, &dn_do, &dn_so, &dn_gb, &dn_hosts, &dn_v0, &dn_bd);
+      const ExpertGroupTable gt_gu{gu_bd, gu_do, gu_so, 0, G, 0};
+      const ExpertGroupTable gt_dn{dn_bd, dn_do, dn_so, 0, G, 0};
+
+      MoeScratch sc{};
+      sc.chunk_rows = R;
+      sc.group_rows = R;
+      sc.max_experts = E;
+      sc.max_top_k = top_k;
+      sc.mxfp4_passes = true;
+      sc.pairs = dev<int>(size_t(M) * 2);
+      sc.tasks = dev<MoeTask>(size_t(M) * 2);
+      sc.n_tasks = dev<int>(4);
+      sc.stage_elems = size_t(M) * std::max(H, I);
+      sc.q8_a = dev<int8_t>(sc.stage_elems);
+      sc.q8_d = dev<float>(sc.stage_elems / 32);
+      sc.bf16_a = dev<bf16>(sc.stage_elems);
+      sc.down_buf = dev<float>(size_t(M) * H);
+
+      const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.0f, gu_b};
+      float* act_buf = dev<float>(size_t(M) * std::max(I, H));
+      float* out_ref = dev<float>(size_t(R) * H);
+      float* out_got = dev<float>(size_t(R) * H);
+      bf16* act_bf16 = bf16_mode ? reinterpret_cast<bf16*>(act_buf) : nullptr;
+      uint8_t* act8 = !bf16_mode ? reinterpret_cast<uint8_t*>(act_buf) : nullptr;
+
+      const bool takes = moe_grouped_mxfp4_takes(w_gu, R, top_k, H, &sc, TL) &&
+                         moe_grouped_mxfp4_takes(w_dn, R, top_k, I, &sc, TL);
+      const int g_ref = moe_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, act_buf, I, &sc, TL, false, act_bf16,
+                                    act8);
+      moe_down(act_buf, I, w_dn, eidx, ew, R, top_k, H, I, out_ref, H, false, &sc, TL, act_bf16, g_ref, dn_b, act8);
+
+      const int g_got = moe_bank_gate_up(x, H, w_gu, eidx, R, top_k, I, H, act, true, act_buf, I, &sc, TL, false,
+                                         act_bf16, BankRange{}, act8, nullptr, &gt_gu);
+      moe_bank_down(act_buf, I, w_dn, eidx, ew, R, top_k, H, I, out_got, H, false, &sc, TL, act_bf16, g_got,
+                    {BankRange{}, false}, dn_b, false, &gt_dn, act8);
+      CK(cudaDeviceSynchronize());
+      std::vector<float> wr(size_t(R) * H), gr(size_t(R) * H);
+      CK(cudaMemcpy(wr.data(), out_ref, wr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(gr.data(), out_got, gr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      const bool same = takes && std::memcmp(wr.data(), gr.data(), wr.size() * sizeof(float)) == 0;
+      const std::string what = std::string("grouped paged MXFP4 biased pass ") + (bf16_mode ? "bf16" : "q8+act8") +
+                               " R=" + std::to_string(R) + " == unified, bit for bit";
+      std::printf("  %-4s %s\n", same ? "ok" : "FAIL", what.c_str());
+      if (!same) ++g_fail;
+
+      for (uint8_t* h : gu_hosts) CK(cudaFreeHost(h));
+      for (uint8_t* h : dn_hosts) CK(cudaFreeHost(h));
+      for (void* p : std::initializer_list<void*>{gu_v0, dn_v0, gu_bd, dn_bd, eidx, ew, x, gu_b, dn_b, sc.pairs,
+                                                  sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d, sc.bf16_a, sc.down_buf,
+                                                  act_buf, out_ref, out_got})
+        CK(cudaFree(p));
+      for (const ExpertMat* m : {&w_gu, &w_dn}) {
+        CK(cudaFree(const_cast<uint8_t*>(m->blk.data)));
+        CK(cudaFree(const_cast<uint16_t*>(m->blk.scales)));
+      }
+    };
+    for (int R : {37, 140}) {
+      grouped_mxfp4_case(R, false);
+      grouped_mxfp4_case(R, true);
+    }
+  }
   for (int base : {0, 70000}) prep_pass_case(300, base, 0);
   prep_pass_case(77, 1000, 77 + 200);
   for (int R : {2 * FLYX_MAX_ROWS + 16, FLYX_MAX_WIDE_ROWS}) tree_prep_case(R, 1000);

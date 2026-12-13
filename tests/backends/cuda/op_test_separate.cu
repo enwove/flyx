@@ -77,8 +77,9 @@ void separate_case(int dtype, int R, int I) {
   if (!same) ++g_fail;
   if (!untouched) ++g_fail;
 
-  // Fused single-launch separate gate+up with SwiGLU for round rows (R <= 16): bit-identical to stacked gate|up.
-  if (R <= 16) {
+  // Fused single-launch separate gate+up with SwiGLU for round rows (R <= 16) or 64-row MMQ passes: bit-identical to
+  // stacked gate|up.
+  if (R <= 16 || moe_separate_mmq_takes(gate, upm, R, top_k, K, &sc, TL)) {
     float* want_act = dev<float>(size_t(M) * I);
     float* got_act = dev<float>(size_t(M) * I);
     moe_gate_up(x, K, stacked, eidx, R, top_k, I, K, MoeAct{}, true, want_act, I, &sc, TL);
@@ -90,7 +91,7 @@ void separate_case(int dtype, int R, int I) {
     const bool same_fused = std::memcmp(wa.data(), ga.data(), wa.size() * sizeof(float)) == 0;
     std::printf("  %-4s %s fused SwiGLU == stacked, bit for bit\n", same_fused ? "ok" : "FAIL", label.c_str());
     if (!same_fused) ++g_fail;
-    if (I % 32 == 0) {
+    if (R <= 16 && I % 32 == 0) {
       // swiglu_moe_q8 produces exact same Q8 buffer as swiglu + moe_stage_q8.
       const size_t act_elems = size_t(M) * I;
       MoeScratch sc_ref = sc;
@@ -1014,6 +1015,137 @@ void separate_nvfp4_grouped_case(int R, int I, bool gains) {
   }
 }
 
+// Paged grouped separate GGML MMQ prefill via gt_up (Q8_0 fast MMQ, Q4_K, IQ4_XS): mixed VRAM + pinned host group
+// bases with partial tail group and optional per-expert gains. Verifies 0-ULP bit-identity vs stacked gate|up.
+void separate_mmq_grouped_case(int dtype, int R, int I, bool gains) {
+  constexpr int E = 8, G = 3, top_k = 2, K = 256;
+  const BlockType& bt = block_type(dtype);
+  const BlockLayout l = blocks_layout(dtype);
+  const int M = R * top_k, N = 2 * I, groups = (E + G - 1) / G, row_blocks = K / l.values;
+  seed("separate_mmq_grouped", dtype, R, I, int(gains));
+  std::vector<int> ids(size_t(M), 0);
+  for (int r = 0; r < R; ++r) {
+    const int a = int(rng() % E), b = (a + 1 + int(rng() % (E - 1))) % E;
+    ids[size_t(r) * top_k] = a, ids[size_t(r) * top_k + 1] = b;
+  }
+  int* eidx = dev<int>(ids.size());
+  CK(cudaMemcpy(eidx, ids.data(), ids.size() * sizeof(int), cudaMemcpyHostToDevice));
+  float* x = up(randv(size_t(R) * K, 0.25));
+
+  const auto gate_file = random_blocks(bt, size_t(E) * I * row_blocks);
+  const auto up_file = random_blocks(bt, size_t(E) * I * row_blocks);
+  std::vector<float> rsg(E, 1.f), rsu(E, 1.f);
+  if (gains) {
+    for (int e = 0; e < E; ++e) {
+      rsg[e] = 0.75f + 0.09f * float(e);
+      rsu[e] = 1.3f - 0.07f * float(e);
+    }
+  }
+  auto make_mat = [&](const std::vector<uint8_t>& file, const std::vector<float>& hrs, int n) {
+    ExpertMat w{};
+    w.n_experts = E;
+    w.N = n;
+    w.blk = up_blocks(dtype, file, E * n);
+    w.blk.q8 = true;
+    if (gains) {
+      auto* drs = dev<float>(E);
+      CK(cudaMemcpy(drs, hrs.data(), size_t(E) * sizeof(float), cudaMemcpyHostToDevice));
+      w.rs = drs;
+    }
+    return w;
+  };
+  const ExpertMat gate = make_mat(gate_file, rsg, I), upm = make_mat(up_file, rsu, I);
+  const size_t d_exp = size_t(I) * row_blocks * l.stride;
+  const size_t s_exp = size_t(I) * row_blocks * l.scales * sizeof(uint16_t);
+  std::vector<uint8_t> hgd(size_t(E) * d_exp), hud(size_t(E) * d_exp);
+  std::vector<uint8_t> hgs(size_t(E) * s_exp), hus(size_t(E) * s_exp);
+  CK(cudaMemcpy(hgd.data(), gate.blk.data, hgd.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hud.data(), upm.blk.data, hud.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hgs.data(), gate.blk.scales, hgs.size(), cudaMemcpyDeviceToHost));
+  CK(cudaMemcpy(hus.data(), upm.blk.scales, hus.size(), cudaMemcpyDeviceToHost));
+
+  const size_t d_grp = checkpoint_align(size_t(G) * d_exp);
+  const size_t s_grp = checkpoint_align(size_t(G) * s_exp);
+  const size_t rs_grp = gains ? checkpoint_align(size_t(G) * sizeof(float)) : 0;
+  const size_t gu_d_off = 0, gu_s_off = d_grp, gu_rs_off = gu_s_off + s_grp;
+  const size_t up_d_off = gu_rs_off + rs_grp, up_s_off = up_d_off + d_grp, up_rs_off = up_s_off + s_grp;
+  const size_t group_bytes = up_rs_off + rs_grp;
+  std::vector<uint8_t*> host_groups;
+  uint8_t* vram0 = dev<uint8_t>(group_bytes);
+  std::vector<const uint8_t*> bases_h(groups, nullptr);
+  for (int g = 0; g < groups; ++g) {
+    uint8_t* h = nullptr;
+    CK(cudaHostAlloc(&h, group_bytes, cudaHostAllocMapped));
+    std::memset(h, 0, group_bytes);
+    host_groups.push_back(h);
+    const int e0 = g * G, cnt = std::min(G, E - e0);
+    std::memcpy(h + gu_d_off, hgd.data() + size_t(e0) * d_exp, size_t(cnt) * d_exp);
+    std::memcpy(h + gu_s_off, hgs.data() + size_t(e0) * s_exp, size_t(cnt) * s_exp);
+    std::memcpy(h + up_d_off, hud.data() + size_t(e0) * d_exp, size_t(cnt) * d_exp);
+    std::memcpy(h + up_s_off, hus.data() + size_t(e0) * s_exp, size_t(cnt) * s_exp);
+    if (gains) {
+      std::memcpy(h + gu_rs_off, rsg.data() + e0, size_t(cnt) * sizeof(float));
+      std::memcpy(h + up_rs_off, rsu.data() + e0, size_t(cnt) * sizeof(float));
+    }
+    if (g == 0) {
+      CK(cudaMemcpy(vram0, h, group_bytes, cudaMemcpyHostToDevice));
+      bases_h[g] = vram0;
+    } else {
+      void* dp = nullptr;
+      CK(cudaHostGetDevicePointer(&dp, h, 0));
+      bases_h[g] = static_cast<const uint8_t*>(dp);
+    }
+  }
+  const uint8_t** bases_d = dev<const uint8_t*>(groups);
+  CK(cudaMemcpy(bases_d, bases_h.data(), size_t(groups) * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+  const ExpertGroupTable gt_g{bases_d, gu_d_off, gu_s_off, gu_rs_off, G, int(gains)};
+  const ExpertGroupTable gt_u{bases_d, up_d_off, up_s_off, up_rs_off, G, int(gains)};
+
+  MoeScratch sc{};
+  sc.chunk_rows = R;
+  sc.group_rows = R;
+  sc.max_experts = E;
+  sc.max_top_k = top_k;
+  sc.pairs = dev<int>(ids.size());
+  sc.tasks = dev<MoeTask>(ids.size());
+  sc.n_tasks = dev<int>(1);
+  sc.stage_elems = size_t(M) * K;
+  sc.q8_a = dev<int8_t>(sc.stage_elems);
+  sc.q8_d = dev<float>(sc.stage_elems / 32);
+  sc.q8_s = dev<float>(sc.stage_elems / 16);
+
+  float* raw_ref = dev<float>(size_t(M) * N);
+  float* want_act = dev<float>(size_t(M) * I);
+  float* got_act = dev<float>(size_t(M) * I);
+  const std::string tag = std::string("paged separate MMQ ") + bt.name + " R=" + std::to_string(R) +
+                          " I=" + std::to_string(I) + (gains ? " gains" : "");
+  for (const auto& [beta, lbeta, what] : {std::tuple{0.f, 0.f, "SwiGLU"}, std::tuple{1.5f, 2.0f, "SiTU"}}) {
+    const MoeAct act_spec{FLYX_MOE_SITU, beta, lbeta};
+    moe_gate_up(x, K, gate, eidx, R, top_k, I, K, MoeAct{}, false, raw_ref, N, &sc, TL);
+    moe_gate_up(x, K, upm, eidx, R, top_k, I, K, MoeAct{}, false, raw_ref + I, N, &sc, TL);
+    moe_act_rows(raw_ref, N, I, act_spec, eidx, want_act, I, M, TL.st, false);
+    moe_bank_gate_up(x, K, gate, eidx, R, top_k, I, K, act_spec, true, got_act, I, &sc, TL, false, nullptr,
+                     BankRange{}, nullptr, &upm, &gt_g, &gt_u);
+    CK(cudaDeviceSynchronize());
+    std::vector<float> wa(size_t(M) * I), ga(size_t(M) * I);
+    CK(cudaMemcpy(wa.data(), want_act, wa.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(ga.data(), got_act, ga.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    const bool same = std::memcmp(wa.data(), ga.data(), wa.size() * sizeof(float)) == 0;
+    std::printf("  %-4s %s gt_up fused %s == unfused, bit for bit\n", same ? "ok" : "FAIL", tag.c_str(), what);
+    if (!same) ++g_fail;
+  }
+
+  for (uint8_t* h : host_groups) CK(cudaFreeHost(h));
+  for (void* p : std::initializer_list<void*>{vram0, bases_d, eidx, x, sc.pairs, sc.tasks, sc.n_tasks, sc.q8_a, sc.q8_d,
+                                              sc.q8_s, raw_ref, want_act, got_act})
+    CK(cudaFree(p));
+  for (const ExpertMat* m : {&gate, &upm}) {
+    CK(cudaFree(const_cast<uint8_t*>(m->blk.data)));
+    CK(cudaFree(const_cast<uint16_t*>(m->blk.scales)));
+    if (gains) CK(cudaFree(const_cast<float*>(m->rs)));
+  }
+}
+
 }  // namespace
 
 void test_moe_separate_gate_up() {
@@ -1025,6 +1157,9 @@ void test_moe_separate_gate_up() {
   for (int R : {1, 4, 37})
     for (int I : {64, 35})
       for (bool gains : {false, true}) separate_nvfp4_grouped_case(R, I, gains);
+  for (int dtype : {FLYX_DT_GGML_Q8_0, FLYX_DT_GGML_Q4_K, FLYX_DT_GGML_IQ4_XS})
+    for (int I : {64, 35})
+      for (bool gains : {false, true}) separate_mmq_grouped_case(dtype, 37, I, gains);
   // Without and with minima, and IQ4_XS (Qwen4's paged separate gate/up): Q8_0, Q4_K and IQ4_XS throughout.  Then
   // gate and up of different minima classes in both orders (the shared gate/up staging record restages between their
   // banks), the first of them carrying per-expert gains, and IQ4_XS gate and up over a Q4_K down.

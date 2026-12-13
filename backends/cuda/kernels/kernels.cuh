@@ -2726,11 +2726,13 @@ void moe_mxfp4_mxfp8_pass(bool fuse_act, bool is_down, int tok, const uint8_t* x
 // expert GEMMs (these and moe_mxfp4_mxfp8_mma) for `pairs` (row, expert) pairs over n_experts (16 or 32: the same
 // bits); and the expert GEMM over the tasks sc holds (grouped bm rows a task) of the staged rows xa [rows][K]: is_down
 // the down projection, else gate | up, fuse_act its activation.
+struct ExpertGroupTable;
+
 void moe_mxfp4_bf16_stage(const float* x, int ldx, int K, int rows, bf16* out, const Launch& L);
 int moe_mxfp4_bm(int pairs, int n_experts);
 void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, const ExpertMat& W, int N_work, int I_or_H,
                     int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out, int ld_out,
-                    const Launch& L);
+                    const Launch& L, const ExpertGroupTable* gt = nullptr);
 // The same products for a prefill pass (more than FLYX_MAX_ROWS rows): one float32 sum an output in K's order, every
 // tile shape the same bits (within float32 sums of the rounds' kernel above); tok rows a task, the tasks grouped so
 // (moe_mxfp4_bf16_pass_plan: a launch a class of experts, sc the class's tasks).
@@ -2738,7 +2740,7 @@ void moe_mxfp4_bf16_mma(bool fuse_act, bool is_down, int bm, const bf16* xa, con
 // (the down GEMM's input, ld_out a row), in place of out.
 void moe_mxfp4_bf16_pass(bool fuse_act, bool is_down, int tok, const bf16* xa, const ExpertMat& W, int N_work,
                          int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact, float* out,
-                         int ld_out, const Launch& L, bf16* out16 = nullptr);
+                         int ld_out, const Launch& L, bf16* out16 = nullptr, const ExpertGroupTable* gt = nullptr);
 // Whether a pass of `rows` on these MXFP4 experts with bf16 inputs takes its gate|up's activations in bf16 straight
 // into the down GEMM (moe_gate_up's and moe_down's act_bf16; the same bits as staging them).
 bool moe_mxfp4_bf16_act_staged(const ExpertMat& W, int rows, const Launch& L);
@@ -2769,7 +2771,8 @@ inline bool moe_mxfp4_pass_offsets_fit(int64_t n_experts, int64_t N, int64_t K, 
 int moe_mxfp4_q8_pass_rows(int pairs, int n_experts, bool f32_gate_up);
 void moe_mxfp4_q8_pass(bool fuse_act, bool is_down, int tok, const int8_t* xa, const float* xs, const ExpertMat& W,
                        int N_work, int I_or_H, int K, const MoeScratch& sc, int max_tiles, int top_k, MoeAct mact,
-                       float* out, int ld_out, const Launch& L, int8_t* oq = nullptr, float* os = nullptr);
+                       float* out, int ld_out, const Launch& L, int8_t* oq = nullptr, float* os = nullptr,
+                       const ExpertGroupTable* gt = nullptr);
 // Whether a pass of `rows` on these MXFP4 experts with MXFP8 or 8-bit inputs (8-bit: the pass kernel's, sc's
 // mxfp4_passes and option moe_mmq) takes its gate|up's activations staged for the down GEMM by the gate|up pass kernel
 // (moe_gate_up's and moe_down's act8; the same bits as staging them).
@@ -3014,7 +3017,8 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch,
-                   const float* bias = nullptr, bool q8_ready = false, const ExpertGroupTable* gt = nullptr);
+                   const float* bias = nullptr, bool q8_ready = false, const ExpertGroupTable* gt = nullptr,
+                   const uint8_t* act8 = nullptr);
 
 // ---- DSpark drafter kernels (dspark.cu) -----------------------------------------------------
 // Maximum feature_tap planes passed by value to dspark_ctx_mix_norm_taps.

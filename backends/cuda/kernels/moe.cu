@@ -3521,10 +3521,10 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
         const MoeScratch sk = class_view(*sc, plan, k);
         if (pass)
           moe_mxfp4_bf16_pass(fuse_act, false, plan.tok[k], sc->bf16_a, W, N_work, I, K, sk, plan.cap[k], top_k, mact,
-                              oc, ld_out, L, oc16);
+                              oc, ld_out, L, oc16, gt);
         else
           moe_mxfp4_bf16_mma(fuse_act, false, plan.tok[k], sc->bf16_a, W, N_work, I, K, sk, plan.cap[k], top_k, mact,
-                             oc, ld_out, L);
+                             oc, ld_out, L, gt);
       }
     }
     return grouped;
@@ -3553,7 +3553,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
       int8_t* oq = act8 ? reinterpret_cast<int8_t*>(act8 + act8_values(r0, top_k, I)) : nullptr;
       float* os = act8 ? reinterpret_cast<float*>(act8 + act8_scales(rows, r0, top_k, I, sizeof(float))) : nullptr;
       moe_mxfp4_q8_pass(fuse_act, false, bm, sc->q8_a, sc->q8_d, W, N_work, I, K, *sc,
-                        max_work_tiles(M, W.n_experts, bm), top_k, mact, oc, ld_out, L, oq, os);
+                        max_work_tiles(M, W.n_experts, bm), top_k, mact, oc, ld_out, L, oq, os, gt);
     }
     return grouped;
   }
@@ -3562,7 +3562,7 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
     const MoeBlockOps* ops = moe_block_ops(W.blk.dtype);
     if (!ops) throw std::runtime_error("moe_gate_up: unsupported GGML block dtype " + std::to_string(W.blk.dtype));
     const bool has_sc = sc && sc->tasks && sc->pairs && W.n_experts <= sc->max_experts && top_k <= sc->max_top_k;
-    const bool mmq = !W_up && ops->mmq && (!fuse_act || W.N == 2 * I);
+    const bool mmq = ops->mmq && (!fuse_act || W.N == 2 * I || (W_up && W.N == I));
     const int chunk =
         moe_packed_chunk(has_sc ? sc : nullptr, L, rows, pass_rows, W.n_experts, top_k, size_t(K), W.blk.q8 && mmq);
     int grouped = 0;
@@ -3576,12 +3576,11 @@ int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eid
           stage_inputs(bank.staged, ops->mins ? MoeStaged::q8_mins : MoeStaged::q8, rc, rows))
         stage_q8_dependent(xc, ldx, K, rc, *sc, ops->mins, L);
       const int M = rc * top_k;
-      // The prompt kernel takes any matrix's raw columns as two halves (moe_blocks_gu), SiTU only of stacked gate|up
-      // rows: separately stored gate and up (Qwen4Exp) take it unfused in prompt chunks and fused on dp4a in rounds.
-      const int mma =
-          (!W_up && can_q8 && has_sc && !ops->rounds_only)
-              ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
-              : 0;
+      // The 64-row prompt MMQ kernel and dp4a both support separate W_up/gt_up fusion; launch_mma_q8 does not.
+      int mma = (can_q8 && has_sc && !ops->rounds_only)
+                    ? moe_mma_rows(L, pass_rows, rc, M, W.n_experts, mmq, *ops, K)
+                    : 0;
+      if (W_up && mma != kMoeMmqRows) mma = 0;
       const int dp4a = moe_dp4a_cfg(opts(L), W.blk.dtype, rc, fuse_act, false);
       int mt = 0;
       if ((rc > 1 || mma || (!can_q8 && first >= 0)) && has_sc) {
@@ -3764,10 +3763,10 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
         const MoeScratch sk = class_view(*sc, plan, k);
         if (pass)
           moe_mxfp4_bf16_pass(false, true, plan.tok[k], xa, W, H, H, K, sk, plan.cap[k], top_k, MoeAct{},
-                              sc->down_buf, H, L);
+                              sc->down_buf, H, L, nullptr, gt);
         else
           moe_mxfp4_bf16_mma(false, true, plan.tok[k], xa, W, H, H, K, sk, plan.cap[k], top_k, MoeAct{}, sc->down_buf,
-                             H, L);
+                             H, L, gt);
       }
       if (!dispatch.defer_reduce)
         weighted_sum(r0, rc, ec);
@@ -3799,7 +3798,7 @@ bool moe_down_rows(const float* act, int ld_act, const ExpertMat& W, const int* 
       // at their own place.
       float* pairs = sc->down_buf + (dispatch.defer_reduce ? size_t(r0) * top_k * H : 0);
       moe_mxfp4_q8_pass(false, true, bm, xa, xs, W, H, H, K, *sc, max_work_tiles(M, W.n_experts, bm), top_k,
-                        MoeAct{}, pairs, H, L);
+                        MoeAct{}, pairs, H, L, nullptr, nullptr, gt);
       if (!dispatch.defer_reduce)
         weighted_sum(r0, rc, ec);
     }
@@ -4068,12 +4067,45 @@ bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int 
   return true;
 }
 
+bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                             const Launch& L) {
+  if (rows <= 0 || !W_meta.packed() || W_meta.blk.dtype != FLYX_DT_GGML_MXFP4) return false;
+  if (W_meta.blk.mxfp8 || W_meta.blk.mxfp8_q8) return false;
+  if (!sc || !sc->tasks || !sc->pairs || !sc->down_buf || W_meta.n_experts > sc->max_experts ||
+      top_k > sc->max_top_k)
+    return false;
+  if (W_meta.blk.bf16) return sc->bf16_a != nullptr;
+  const int pass_rows = L.pass_rows ? L.pass_rows : rows;
+  const bool pass = pass_rows > FLYX_MAX_ROWS && !L.round_rows;
+  return pass && W_meta.blk.q8 && moe_mxfp4_q8_passes(L, sc) && sc->q8_a && sc->q8_d && !sc->down16 &&
+         (K % 32 == 0);
+}
+
+bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows, int top_k, int K,
+                            const MoeScratch* sc, const Launch& L) {
+  if (rows <= 0 || !gate.packed() || !up.packed() || !gate.blk.q8 || !up.blk.q8) return false;
+  if (gate.blk.dtype != up.blk.dtype || gate.blk.dtype == FLYX_DT_GGML_MXFP4) return false;
+  if (gate.blk.mxfp8 || gate.blk.mxfp8_q8 || gate.blk.bf16 || up.blk.mxfp8 || up.blk.mxfp8_q8 || up.blk.bf16)
+    return false;
+  if (gate.N != up.N || gate.n_experts != up.n_experts) return false;
+  blocks_init();
+  const MoeBlockOps* ops = moe_block_ops(gate.blk.dtype);
+  if (!ops || !ops->mmq || ops->rounds_only) return false;
+  if (!sc || !sc->tasks || !sc->pairs || !sc->q8_a || gate.n_experts > sc->max_experts || top_k > sc->max_top_k)
+    return false;
+  const int pass_rows = L.pass_rows ? L.pass_rows : rows;
+  const int chunk = moe_packed_chunk(sc, L, rows, pass_rows, gate.n_experts, top_k, size_t(K), true);
+  const int rc = std::min(chunk, rows);
+  if (sc->q8_capacity() < size_t(rc) * size_t(K)) return false;
+  return moe_mma_rows(L, pass_rows, rc, rc * top_k, gate.n_experts, true, *ops, K) == kMoeMmqRows;
+}
+
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch, const float* bias,
-                   bool q8_ready, const ExpertGroupTable* gt) {
+                   bool q8_ready, const ExpertGroupTable* gt, const uint8_t* act8) {
   moe_down_rows(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, L, act_bf16, grouped, dispatch,
-                bias, nullptr, {}, q8_ready, gt);
+                bias, act8, {}, q8_ready, gt);
 }
 
 int moe_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,

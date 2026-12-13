@@ -68,4 +68,13 @@ void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& 
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,
                                  int ld_out, bool accumulate, const MoeScratch* sc, const Launch& L, int grouped = 0);
 
+// Whether single-launch grouped MXFP4 prefill/rounds (Q8 pass or BF16 pass/MMA) handles this shape through gt
+// (bit-identical to unified moe_gate_up / moe_down, including biased gpt-oss experts and act8 / act_bf16 staging).
+bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                             const Launch& L);
+
+// Whether same-dtype separate gate + up GGML blocks take the single-launch fused 64-row MMQ prompt kernel via gt_up.
+bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows, int top_k, int K,
+                            const MoeScratch* sc, const Launch& L);
+
 }  // namespace flyx::cuda
