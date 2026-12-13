@@ -13,10 +13,8 @@
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
 #include "core/interfaces/adapter_sizing.h"
 #include "ops/dtype/ref.h"
@@ -1170,44 +1168,16 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     expect(L.t(b.down_b)->ndim == 2 && size_t(L.t(b.down_b)->shape[0]) == E && size_t(L.t(b.down_b)->shape[1]) == H,
            "an MoE block's down biases are not [E, H]");
   }
-  // The experts' biases on the device, the GEMMs reading them by the slot a route maps to: where the layer maps
-  // experts, beside its pages as rows that move with their experts' slots (ExpertAddressSpace::rows, named by the
-  // projection they follow: gate_rows for the gate|up biases, the down for the down's); else in model memory.
-  auto biases = [&](int gate_rows) {
-    auto beside = [&](const std::vector<float>& v, int weight) {
-      const size_t bytes = v.size() * sizeof(float), row = v.size() / E;
-      auto& mapped_experts = L.model()->offload->mapped_experts();
-      auto* rows = static_cast<float*>(mapped_experts.rows(L.model(), weight, bytes, E));
-      // A load that puts the experts in their placement's slots at once (load_order, as expert_mat uploads the
-      // planes) puts each expert's row at its slot too.
-      std::vector<float> placed;
-      if (const auto order = mapped_experts.load_order(weight); !order.empty()) {
-        placed.resize(v.size());
-        for (size_t slot = 0; slot < E; ++slot)
-          std::copy_n(v.data() + size_t(order[slot]) * row, row, placed.data() + slot * row);
-      }
-      L.copy_to_dst(rows, placed.empty() ? v.data() : placed.data(), bytes);
-      return rows;
-    };
+  auto biases = [&]() {
     if (b.gate_b >= 0 || b.up_b >= 0) {
       if (measure_only) f.act.bias = L.model()->alloc<float>(E * 2 * I);
-      else if (!gu_b.empty()) f.act.bias = mapped ? beside(gu_b, gate_rows) : L.put(gu_b);
+      else if (!gu_b.empty()) f.act.bias = L.put(gu_b);
     }
-    if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
+    if (b.down_b >= 0) f.down_b = L.vec(b.down_b);
   };
   f.separate_gate_up = b.separate_gate_up != 0;
-  const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  if (mapped && pack.movable) {
-    auto& pages = L.model()->offload->mapped_experts();
-    pages.describe_move_step(gate, b.expert_residency_step);
-    pages.describe_move_step(b.down, b.expert_residency_step);
-    if (f.separate_gate_up) pages.describe_move_step(b.up, b.expert_residency_step);
-  }
   if (deferred) {
-    // expert_pack=publish (deferred_moe_layer) or paged_skeleton (SlabSink): the matrices expert_mat would make,
-    // holding nothing; their weights noted as the block's (t(): asked, and trimmed from the working set as read ones
-    // are, though none is read here).
-    if (!slab) expect(mapped && pack.movable, "a deferred MoE layer off movable mapped pages");
+    if (!slab) expect(false, "a deferred MoE layer requires paged slab binding");
     if (f.separate_gate_up)
       expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU),
              "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -1219,38 +1189,27 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     if (f.separate_gate_up) f.up = describe(deferred->up);
     f.down = describe(deferred->down);
     if (slab) f.described_experts = deferred;
-    biases(gate);  // in the block's own memory, in expert order (a deferred layer maps no pages): gpt-oss's
+    biases();
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
-    const int hot = resident(b.gate);
-    if (hot < b.n_experts && (resident(b.up) != hot || resident(b.down) != hot))
-      throw std::logic_error("separately stored gate, up and down must share one expert split");
-    f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, pack.pin_archive, stride(b.gate));
-    f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, pack.pin_archive, stride(b.up));
-    f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, pack.pin_archive, stride(b.down));
-    biases(b.gate);
+    std::shared_ptr<ColdMatrix> unused_cold;
+    f.gate_up = L.expert_mat(b.gate, b.n_experts, false, unused_cold, false, stride(b.gate));
+    f.up = L.expert_mat(b.up, b.n_experts, false, unused_cold, false, stride(b.up));
+    f.down = L.expert_mat(b.down, b.n_experts, false, unused_cold, false, stride(b.down));
+    biases();
   } else if (b.gate_up >= 0) {
-    f.gate_up = L.expert_mat(b.gate_up, resident(b.gate_up), mapped, f.cold_gu, pack.pin_archive,
-                             stride(b.gate_up));
-    f.down = L.expert_mat(b.down, resident(b.down), mapped, f.cold_down, pack.pin_archive,
-                          stride(b.down));
-    biases(b.gate_up);
+    std::shared_ptr<ColdMatrix> unused_cold;
+    f.gate_up = L.expert_mat(b.gate_up, b.n_experts, false, unused_cold, false, stride(b.gate_up));
+    f.down = L.expert_mat(b.down, b.n_experts, false, unused_cold, false, stride(b.down));
+    biases();
   } else {
-    // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
-    // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
-    // (LoadLayout::kept_whole: the CPU path computes no stack made at load).
-    const int hot = resident(b.gate);
-    if (hot < b.n_experts && (!mapped || resident(b.up) != hot || resident(b.down) != hot))
-      throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
-    // Their per-expert scales may differ: the stack takes gate's (first_scales), the routed weights up's over them
-    // (up_over_gate above).
+    // Gate and up stored apart, stacked here as one gate|up matrix (all experts resident).
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, mapped, gate_cold, pack.pin_archive,
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, b.n_experts, false, gate_cold, false,
                              stride(b.gate), true);
-    f.down = L.expert_mat(b.down, hot, mapped, down_cold, pack.pin_archive,
-                          stride(b.down));
-    biases(b.gate);
+    f.down = L.expert_mat(b.down, b.n_experts, false, down_cold, false, stride(b.down));
+    biases();
   }
   // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
   // stored in native planes. Their first call may be inside adaptive graph capture, where
@@ -1351,7 +1310,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   }
   f.lora = moe_lora(L, b, carve);
   // Its adapters read the gate|up rows the GPU's expert GEMMs write: the CPU computes none of its experts
-  expect(!f.lora || !f.cold_gu, "an MoE layer with adapters whose cold experts the CPU computes");
+  // LoRA on MoE blocks runs on the GPU path.
   // nor stacks gate and up under gate's scale (up_over_gate): up's delta would come out times up's over gate's
   expect(!f.lora || up_over_gate.empty(), "an MoE layer with adapters whose gate and up have scales apart");
   return f;
@@ -3087,7 +3046,6 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
 
 size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   if (!m || pairs <= 0) return 0;
-  if (m->offload && m->offload->maps_experts()) return m->offload->mapped_experts().gather_bytes(pairs);
   size_t most = 0;
   auto proj_bytes = [&](const PagedExpertProjection& p) -> size_t {
     if (p.experts <= 0) return 0;
@@ -3113,8 +3071,8 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
 // prior alone, and no request adds to the file.
 static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, const SkeletonData& sk) {
   if (sk.expert_layers.empty()) return;
-  m->skeleton_profile = std::make_shared<ExpertAddressSpace>();
-  ExpertAddressSpace& profile = *m->skeleton_profile;
+  m->skeleton_profile = std::make_unique<DecodeExpertProfile>();
+  DecodeExpertProfile& profile = *m->skeleton_profile;
   auto t = [&](int w) { return w >= 0 && w < d.n_weights ? d.weights[w].t : nullptr; };
   for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
     if (!sk.expert_layers.count(int(p))) continue;
@@ -3127,10 +3085,9 @@ static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, 
     const flyx_moe_block& b = *moe;
     const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
     const std::array views{t(b.router), b.router_bias >= 0 ? t(b.router_bias) : nullptr, t(gate), t(b.down)};
-    profile.describe_layer(m, gate, b.down, /*resident=*/0, size_t(b.n_experts), views,
-                           b.separate_gate_up ? b.up : -1, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
+    profile.describe_layer(m->opt.expert_adapt, m->opt.expert_profile, m->verbose != 0, m->opt.profile, gate, b.down,
+                           size_t(b.n_experts), views, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
   }
-  profile.set_movable(true);  // the planner ranks: load_profile reads the file's blend for it alone
   profile.load_profile();
 }
 

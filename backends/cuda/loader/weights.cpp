@@ -5,7 +5,6 @@
 
 #include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -14,7 +13,7 @@
 #include <span>
 
 #include "backends/cuda/loader/exact_bf16.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 
 namespace flyx::cuda {
 
@@ -114,11 +113,8 @@ bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
   return false;
 }
 
-bool movable_head(const flyx_bmodel* m, size_t idx) {
-  // A movable head keeps its canonical projection. The optional certified
-  // and lossless copies have different storage and independent trim hooks.
-  return m->skeleton_mode ||
-         (!m->opt.layer_residency.empty() && m->offload && m->offload->layers() && m->offload->layers()->movable(idx));
+bool movable_head(const flyx_bmodel* m, size_t /*idx*/) {
+  return m->skeleton_mode;
 }
 }  // namespace
 
@@ -991,14 +987,6 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   return L;
 }
 
-void WeightLoader::describe_mapped_expert(int w, int hot, size_t layer_max_stride) {
-  const auto* v = t(w);
-  const auto layout = expert_layout(weights_[w], m_->opt.packed_blocks);
-  m_->offload->mapped_experts().describe_weight(w, size_t(v->shape[0]), size_t(hot), layer_max_stride,
-                                               layout.payload_bytes(), layout.scale_bytes(),
-                                               size_mul(layout.expert_scales, sizeof(float)));
-}
-
 WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, int hot, bool mapped) const {
   const int w = ws.front();
   const flyx_tensor_view* v = weights_[w].t;  // not t(): bind's trims follow what the block reads
@@ -1009,7 +997,6 @@ WeightLoader::ExpertCopy WeightLoader::expert_copy(const std::vector<int>& ws, i
   c.E = c.direct ? c.all : std::min(c.all, size_t(hot));
   c.N = size_t(v->shape[1]);
   c.K = size_t(v->shape[2]);
-  if (c.direct) c.order = m_->offload->mapped_experts().load_order(w);
   c.file = static_cast<const uint8_t*>(v->data);
   c.rows = c.E < c.all ? c.E * c.N : layout.rows;
   if (ws.size() > 1) {  // a stack (expert_mat checks that its parts agree): an expert's rows are every part's
@@ -1260,27 +1247,15 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   const bool direct = copy.direct;
   const auto order = copy.order;
   auto plane = [&]<class T>(size_t count) -> T* {
-    if (!direct) return m_->alloc<T>(count);
-    const size_t bytes = size_mul(count, sizeof(T));
-    return static_cast<T*>(
-        m_->offload->mapped_experts().allocate(m_, w, bytes, all, size_t(hot), layer_max_stride));
+    if (direct) throw std::logic_error("legacy mapped expert allocation is retired");
+    return m_->alloc<T>(count);
   };
   layout.rows = all * N;
   if (E < all) {
     if (ws.size() > 1) throw std::logic_error("experts stacked at load leave no cold expert to the CPU");
-    // The bank-plane fast path was removed with the GPU-bits reproduction kernels in Gate 4 (expert_cpu_planes is a
-    // deprecated no-op): the CPU path always keeps its own copy of the cold experts.
     auto matrix = std::make_shared<ColdMatrix>(weights_[w], int(E), layout, true);
     matrix->resolve(m_->opt.expert_simd, m_->opt.expert_integer, m_->opt.expert_cpu_kernels,
                     m_->opt.kernels.moe_situ == kSituExact);
-    if (m_->opt.keep_expert_archive) {
-      uint8_t* pinned = nullptr;
-      if (pinned_archive) {
-        const auto bank = ExpertBankLayout::from(layout, all, all - E, size_t(m_->opt.expert_bank_experts));
-        pinned = m_->host_pinned<uint8_t>(bank.archive_bytes(all - E));
-      }
-      matrix->pack_banks(weights_[w], layout, all, pinned, size_t(m_->opt.expert_bank_experts));
-    }
     cold = cold_experts_[w] = std::move(matrix);
     m_->host_bytes += cold->bytes();
     layout.rows = E * N;
@@ -1444,13 +1419,6 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
   std::vector<size_t> part_rows;
   std::vector<const flyx_tensor_view*> part_views;
   expert_parts(ws, first_scales, part_rows, part_views);
-  // The groups hold experts in logical order (copy_group_to_host's after reset_order_identity): a load order of a
-  // profile (expert_load_order) would lay them in its slots instead.
-  if (m_->offload && m_->offload->maps_experts()) {
-    const auto order = m_->offload->mapped_experts().load_order(w);
-    for (size_t i = 0; i < order.size(); ++i)
-      if (order[i] != int(i)) refuse("in a load order other than the experts' own (expert_load_order)");
-  }
   const size_t all = size_t(v->shape[0]);
   // Every expert, in the file's order: the chunks and file ranges of expert_ahead(ws, all, false).
   const ExpertCopy copy = expert_copy(ws, int(all), false);

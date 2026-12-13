@@ -1,16 +1,28 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <array>
 #include <map>
 #include <optional>
 #include <string>
 #include <utility>
 
+#include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/offload/exact_expert_split.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/expert_order.h"
 
 namespace flyx::cuda {
+
+struct BackendOptions;
+
+// A target attention or GDN mixer starts a dense layer. Its MLP and preceding HC mixes use the same residency policy.
+std::vector<char> streamed_blocks(const flyx_model_desc& desc, const std::vector<char>& draft, int resident);
+
+struct StreamEstimate {
+  std::vector<char> blocks, host_weight;
+  size_t host_bytes = 0, ring_bytes = 0;
+};
+StreamEstimate estimate_stream(const flyx_model_desc& d, const std::vector<char>& draft, const BackendOptions& options);
 // The mapped path's split of a group of MoE layers (equal experts and routes, in eviction order: the larger
 // projections first): each layer's cold experts at `gpu_experts` a layer.  The load sizes each layer's pages by it
 // (plan_offload), and a residency change at quiescence moves the pages to it (ExpertAddressSpace::set_resident).

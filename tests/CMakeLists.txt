@@ -365,10 +365,6 @@ flyx_add_unit_test(prefill_resources_test backends/cuda/prefill_resources_test.c
 flyx_register_test(prefill_resources prefill_resources_test)
 flyx_add_unit_test(core_ledger_test core/resources/core_ledger_test.cpp)
 flyx_register_test(core_ledger core_ledger_test)
-flyx_add_unit_test(hybrid_cache_test backends/cuda/hybrid_cache_test.cpp)
-target_sources(hybrid_cache_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/hybrid_cache.cpp
-                                         ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/offload/expert_profile.cpp)
-flyx_register_test(hybrid_cache hybrid_cache_test)
 flyx_add_unit_test(commit_room_test backends/cuda/commit_room_test.cpp)
 target_sources(commit_room_test PRIVATE ${CMAKE_SOURCE_DIR}/backends/cuda/runtime/commit_room.cpp)
 flyx_register_test(commit_room commit_room_test)

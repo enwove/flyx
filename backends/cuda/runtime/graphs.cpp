@@ -14,7 +14,6 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
 
 namespace flyx::cuda {
 
@@ -265,7 +264,7 @@ void plan_lowered(flyx_bmodel* m, const flyx_plan* p) {
       g.mtp_steps += std::max(0, p->nodes[i].arg0);
   std::lock_guard<std::mutex> lock(m->graph_mu);
   m->round_graphs[p] = g;
-  if (m->offload && m->offload->maps_experts()) m->offload->mapped_experts().note_rows(p->width + 1);
+  // Graph captures are invalidated via opened_epoch on layout changes.
 }
 
 void plan_counted(flyx_bmodel* m, const flyx_plan* p, size_t bytes) {
@@ -419,7 +418,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     }
     // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs
     // (when dynamic hybrid tuning can switch modes) beside each other without evicting during mode switches.
-    const bool hybrid_down = m->offload && m->offload->has_hybrid_down();
+    const bool hybrid_down = m->hybrid_down();
     const bool hybrid_timed =
         m->opt.expert_hybrid_share == -3 && m->cpu_workers() && !m->ddr.points.empty();
     room += (1 + size_t(hybrid_timed) + size_t(hybrid_down)) * round;

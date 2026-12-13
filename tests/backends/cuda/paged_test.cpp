@@ -6,8 +6,7 @@
 #include "backends/cuda/loader/paged_group_layout.h"
 #include "backends/cuda/regions/paged_row_banks.h"
 #include "backends/cuda/runtime/alloc_audit.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/runtime/paged/paged_group_offsets.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
@@ -6396,7 +6395,7 @@ void test_paged_skeleton_materialize_and_parity() {
   flyx_bmodel* ms = sk_g.m;
   EXPECT(ms->skeleton != nullptr);
   EXPECT(ms->skeleton_mode);
-  EXPECT(!ms->offload && ms->cpu_execution);
+  EXPECT(ms->cpu_execution != nullptr);
   EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   // Skeleton plan_facts must already report bit-exact CPU order from described_experts metadata before Phase 2.
   {
@@ -6503,11 +6502,10 @@ void test_paged_skeleton_materialize_and_parity() {
   flat_p2_sk.mutable_c_plan()->out_object_bytes = post_sk.data();
   EXPECT(api->set_resource_plan(ms, flat_p2_sk.c_plan()) == 0);
   EXPECT(ms->skeleton == nullptr);
-  EXPECT(!ms->offload && ms->cpu_execution);
+  EXPECT(ms->cpu_execution != nullptr);
   EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   EXPECT(ms->paged_weights != nullptr);
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_groups.size() == static_cast<size_t>(E));
-  EXPECT(std::get<MoeBlock>(ms->blocks[1]).mapped == nullptr);
   for (size_t i = 0; i < man.objects.size(); ++i) EXPECT(post_sk[i] == probed_sk[i]);
   {
     flyx_plan_facts pf{};

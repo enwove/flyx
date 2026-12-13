@@ -11,8 +11,8 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/commit_room.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/expert_profile.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/paged/deferred_expert_pack.h"
 #include "backends/cuda/runtime/paged/gather_reserve.h"
 #include "backends/cuda/runtime/paged/pageable_stage.h"
@@ -2028,10 +2028,7 @@ void update_paged_gather_flags(flyx_bmodel* m, PagedWeightsState& st, bool* any_
   const size_t gather_b = (max_K > 0 && r_multi_wanted > 0) ? paged_gather_bytes(m, r_multi_wanted * max_K) : 0;
   if (total_multi_net_ms > 0.0 && gather_b > 0 && max_K > 0 && max_E > 0 && !st.expert_layers.empty()) {
     const int r_multi = r_multi_wanted;
-    const double read_ms_b = (m->offload && m->offload->maps_experts())
-                                 ? m->offload->mapped_experts().measured_read_ms_per_byte()
-                                 : 0.0;
-    const double eff_read_ms_b = (read_ms_b > 0.0) ? read_ms_b : (1.0 / (60.0 * 1e6));
+    const double eff_read_ms_b = 1.0 / (60.0 * 1e6);
     const double avg_visits = double(std::max<size_t>(total_visits, st.expert_layers.size())) /
                               double(st.expert_layers.size());
     const double vram_opp_ms =
@@ -2757,7 +2754,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
     for (int bi : pe.el.moe_blocks) {
       auto& moe = std::get<MoeBlock>(m->blocks[size_t(bi)]);
       moe.described_experts = pe.layer;
-      moe.mapped = nullptr;
       moe.route_histogram = shared_hist;
       moe.route_slots = nullptr;
       moe.paged_group_bases_dev = pe.el.dev_bases;
@@ -3590,7 +3586,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
         moe.paged_any_pageable_cold = any_pageable_cold_in_layer;
         any_ptr_changed = true;
       }
-      if (m->cpu_dispatch() && !moe.mapped && !moe.cold_gu) {
+      if (m->cpu_dispatch()) {
         ColdWorkExecutor& cexec = *m->cpu_dispatch();
         ColdLayerMechanics mech = cexec.layer_mechanics(&moe);
         mech.has_mapped_pages = true;
@@ -4062,7 +4058,7 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     const uint32_t p = uint32_t(el.physical_layer);
     n = std::max(n, p + 1u);
     if (p >= capacity) continue;
-    bool ready = true, down = true, exact = exact_situ, r1 = true, multi = true, unmapped = true;
+    bool ready = true, down = true, exact = exact_situ, r1 = true, multi = true;
     for (int blk : el.moe_blocks) {
       const auto& moe = std::get<MoeBlock>(m->blocks[size_t(blk)]);
       ready = ready && moe.paged_hybrid_ready;
@@ -4070,11 +4066,10 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
       exact = exact && moe_cold_cpu_bit_exact(moe, rounds);
       r1 = r1 && moe.paged_gather_r1;
       multi = multi && moe.paged_gather_multi;
-      unmapped = unmapped && !moe.mapped;
     }
     uint32_t bits = 0;
     // The binder gives every paged expert layer in-place host reads (ColdLayerMechanics::has_mapped_pages).
-    if (m->cpu_dispatch() && unmapped && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
+    if (m->cpu_dispatch() && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
     // Workers already attached decide what they serve; before any, the rule they will be built by.
     const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, li);
     const bool gate_up = fit.gate_up && (!st->workers() || ready);
@@ -5399,13 +5394,13 @@ bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<
 // recorded at all.  The counters are cumulative (never cleared after the migration), so the window is their
 // difference; ExpertAddressSpace's merge (save_profile) writes it into the same v2 file the legacy placement keeps.
 void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept {
-  ExpertAddressSpace* profile = m ? m->expert_profile() : nullptr;
+  DecodeExpertProfile* profile = m ? m->expert_profile() : nullptr;
   if (!seq || !has_paged_weights(m) || !profile) return;
-  ExpertAddressSpace& mapped_exp = *profile;  // a skeleton load's has no mapped layers
-  if (!mapped_exp.profile_recording()) return;
+  DecodeExpertProfile& prof = *profile;
+  if (!prof.profile_recording()) return;
   PagedWeightsState& st = *m->paged_weights;
   PagedProfileRecorder& rec = st.profile;
-  uint64_t routes = 0, unmigrated = 0;
+  uint64_t routes = 0;
   size_t layers = 0;
   try {
     std::lock_guard lock(rec.mu);
@@ -5423,16 +5418,13 @@ void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stre
       if (rec.open.empty()) {
         if (!read_decode_halves(st, stream, &rec.base, &rec.base_hist))
           throw std::runtime_error("reading the decode routes at a request's start failed");
-        (void)mapped_exp.record_unmigrated_profile(/*baseline_only=*/true);
       }
       rec.open.push_back(seq);
       return;
     }
-    if (!was_open) return;  // began before the migration: not this recorder's
+    if (!was_open) return;
     std::erase(rec.open, seq);
     if (!rec.open.empty()) return;
-    // Every round the requests queued has landed, fenced as the request boundary fenced before the migration: the
-    // session's stream alone, the device where other sessions live (their speculative work may still be queued).
     size_t live = 0;
     {
       std::lock_guard seqs(m->active_seqs_mu);
@@ -5444,25 +5436,24 @@ void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stre
     std::vector<const uint32_t*> hists;
     if (!read_decode_halves(st, stream, &cur, &hists))
       throw std::runtime_error("reading the decode routes at the last request's end failed");
-    std::set<std::pair<int, int>> recorded;  // a key once, should two layers ever share one
+    std::set<std::pair<int, int>> recorded;
     for (size_t li = 0; li < cur.size(); ++li) {
       if (!hists[li] || li >= rec.base.size() || rec.base_hist[li] != hists[li] ||
           rec.base[li].size() != cur[li].size())
-        continue;  // a counter rebound since the window opened: it starts over below
+        continue;
       const auto key = rec.weights_by_phys.find(st.expert_layers[li].physical_layer);
       if (key == rec.weights_by_phys.end() || !recorded.insert(key->second).second) continue;
       std::vector<uint64_t> delta(cur[li].size());
       const uint64_t window = decode_window_routes(rec.base[li], cur[li], &delta);
-      if (window && mapped_exp.add_profile_routes(key->second, delta)) {
+      if (window && prof.add_profile_routes(key->second, delta)) {
         routes += window;
         ++layers;
       }
     }
     rec.base = std::move(cur);
     rec.base_hist = std::move(hists);
-    unmigrated = mapped_exp.record_unmigrated_profile(/*baseline_only=*/false);
   } catch (const std::exception& e) {
-    (void)cudaGetLastError();  // this recorder's own error, never left for a round's check
+    (void)cudaGetLastError();
     std::lock_guard lock(rec.mu);
     rec.failed = true;
     if (m->verbose) std::fprintf(stderr, "flyx-cuda: expert profile recording stopped: %s\n", e.what());
@@ -5473,16 +5464,15 @@ void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stre
     rec.failed = true;
     return;
   }
-  if (!routes && !unmigrated) return;  // nothing decoded (a prompt-only request): the file is not touched
+  if (!routes) return;
   bool merged = false;
   try {
-    merged = mapped_exp.flush_profile();  // outside the recorder's lock: the file's lock may wait on another engine
+    merged = prof.flush_profile();
   } catch (...) {
   }
   if (m->verbose)
-    std::fprintf(stderr, "flyx-cuda: expert profile recorded %llu decode routes in %zu layers (%llu in mapped layers), %s\n",
-                 static_cast<unsigned long long>(routes + unmigrated), layers,
-                 static_cast<unsigned long long>(unmigrated),
+    std::fprintf(stderr, "flyx-cuda: expert profile recorded %llu decode routes in %zu layers, %s\n",
+                 static_cast<unsigned long long>(routes), layers,
                  merged ? "merged" : "kept for the next request's end (the file was busy or not written)");
 }
 

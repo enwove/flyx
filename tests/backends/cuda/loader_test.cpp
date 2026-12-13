@@ -29,12 +29,12 @@
 #include "backends/common/packed_rows.h"
 #include "backends/cuda/kernels/block_layout.h"
 #include "backends/cuda/loader/loader.h"
+#include "backends/cuda/runtime/row_pool.h"
 #include "backends/cuda/runtime/offload/cold_pool.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
-#include "backends/cuda/runtime/offload/expert_placement.h"
 #include "backends/cuda/runtime/offload/expert_profile.h"
-#include "backends/cuda/runtime/offload/host_handoff.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
+#include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/variants/flash_gqa_split.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
@@ -422,52 +422,7 @@ void pieces_and_alias() {
     require(at[0] == 0x5a && at[1] == 0x5a, "device_alias: every piece the same memory");
   }
   require(!counted || held_now() <= before + int64_t(2 * kMiB), "device_alias: the memory back when released");
-  {
-    DevicePieces first, second;
-    auto* a = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &first));
-    auto* b = static_cast<uint8_t*>(expert_pages(2 * gran, gran, &second));
-    if (!a || !b) return;
-    uint8_t* scratch = nullptr;
-    CK(cudaMalloc(&scratch, gran));
-    CK(cudaMemset(a, 0x45, gran));
-    CK(cudaMemset(b + gran, 0x98, gran));
-    DevicePieces slot;
-    auto* staging = static_cast<uint8_t*>(expert_pages(2 * gran, 2 * gran, &slot));
-    require(staging != nullptr, "device prompt slot");
-    std::vector<uint8_t> hot{1, 0};
-    MappedExpertPair::PromptPlane prompt;
-    prompt.hot = &hot;
-    prompt.source = a;
-    prompt.bytes = gran + 13;  // the final granule is padded in VMM, but only 13 bytes belong to the plane
-    prompt.dest = static_cast<uint8_t*>(expert_page_view({first.handles[0], slot.handles[1]}, &prompt.view));
-    require(prompt.dest != nullptr, "contiguous prompt plane");
-    CK(cudaMemset(staging, 0xaa, 2 * gran));
-    CK(cudaMemset(a + gran, 0x72, gran));
-    prompt.upload(nullptr);
-    std::array<uint8_t, 15> edge{};
-    CK(cudaMemcpy(edge.data(), prompt.dest + gran - 1, edge.size(), cudaMemcpyDeviceToHost));
-    require(edge.front() == 0x45 && edge[1] == 0x72 && edge[13] == 0x72 && edge.back() == 0xaa,
-            "resident and staged host pages preserve the tail of the slot");
-    const auto resident = first.handles[0], host = second.handles[1];
-    copy_expert_pages(first, 0, second, 1, scratch);
-    CK(cudaStreamSynchronize(nullptr));
-    exchange_expert_backing(first, 0, second, 1);
-    replace_expert_view_page(prompt.view, 0, slot.handles[0]);
-    hot[0] = 0;
-    prompt.upload(nullptr);
-    CK(cudaMemcpy(edge.data(), prompt.dest + gran - 1, edge.size(), cudaMemcpyDeviceToHost));
-    require(edge.front() == 0x45 && edge[1] == 0x72 && edge.back() == 0xaa,
-            "a demoted resident page is staged at the same prompt address");
-    require(first.handles[0] == host && second.handles[1] == resident, "global page exchange preserves device quota");
-    std::vector<uint8_t> bytes(gran);
-    for (const auto [src, expected] : {std::pair{a, 0x45}, std::pair{b + gran, 0x98}}) {
-      CK(cudaMemcpy(bytes.data(), src, gran, cudaMemcpyDeviceToHost));
-      require(std::all_of(bytes.begin(), bytes.end(), [&](uint8_t v) { return v == expected; }),
-              "each projection keeps its bytes and device address after promotion");
-    }
-    CK(cudaFree(scratch));
-  }
-  require(!counted || held_now() <= before + int64_t(2 * kMiB), "expert pages released after cross-layer exchange");
+  require(!counted || held_now() <= before + int64_t(2 * kMiB), "pieces and alias released");
 }
 
 // The weights' arena (ModelAllocations::packing): while packing, alloc() carves each request from one range at 256-byte
@@ -2686,31 +2641,6 @@ void route_budget_and_ticket() {
   require(pinned_left(4ull << 30, 1ull << 30) == (3ull << 30) - (512ull << 20), "pinned budget: at least 512 MiB");
   require(pinned_left(4ull << 30, 4ull << 30) == 0 && pinned_left(1ull << 30, UINT64_MAX) == 0,
           "pinned budget: none past the usage, no wrap");
-
-  CudaStream stream;
-  CudaEvent fallback;
-  stream.create();
-  fallback.create();
-  flyx_bmodel model(options);
-  uint32_t* published = nullptr;
-  auto* ticket = model.host_pinned<uint32_t>(1, &published);
-  *ticket = 7;
-  // A stale generation that never arrives must take a checked event wait and return.
-  HostHandoff missing(stream, fallback, nullptr, nullptr, 0, nullptr, nullptr, 0, true, ticket, 8);
-  missing.wait();
-  constexpr int count = 257;
-  std::vector<int> routes(count);
-  for (int k = 0; k < count; ++k) routes[k] = k % 3;
-  int* host_ids = nullptr;
-  auto* host = model.host_pinned<int>(count, &host_ids);
-  auto* ids = model.alloc<int>(count);
-  CK(cudaMemcpy(ids, routes.data(), count * sizeof(int), cudaMemcpyHostToDevice));
-  moe_place_ids(ids, count, 3, nullptr, nullptr, nullptr, stream,
-                {nullptr, 3, host_ids, nullptr, nullptr, 0, published, 0});
-  HostHandoff packet(stream, fallback, nullptr, nullptr, 0, nullptr, nullptr, 0, true, ticket, 0);
-  packet.wait();
-  require(*ticket == 0 && std::equal(routes.begin(), routes.end(), host),
-          "wrapped route ticket publishes every resident slot including a second CTA-sized group");
 }
 
 // A MoE block's router bound by lin_f32 keeps a float copy beside its bf16 one where its values are not all exact in
@@ -2950,195 +2880,51 @@ void expert_estimates() {
       f.hidden = f.inter = k;
       f.n_experts = e;
       f.top_k = 2;
-      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, f.cold_gu, !plan.cold.bounce);
-      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, f.cold_down, !plan.cold.bounce);
+      std::shared_ptr<ColdMatrix> cold_gu, cold_down;
+      f.gate_up = loader.expert_mat(0, plan.hot[0], plan.direct, cold_gu, !plan.cold.bounce);
+      f.down = loader.expert_mat(1, plan.hot[1], plan.direct, cold_down, !plan.cold.bounce);
       std::shared_ptr<ColdMatrix> shared;
       loader.expert_mat(0, plan.hot[0], plan.direct, shared, !plan.cold.bounce);
-      require(shared == f.cold_gu, "same weight has a single archive");
+      require(shared == cold_gu, "same weight has a single archive");
       loader.lin(2);
       loader.finish();
       m.packing = false;
       m.blocks.emplace_back(f);
-      if (plan.cold.pairs) {
-        m.offload = std::make_unique<OffloadRuntime>();
-        m.offload->init_experts(&m, plan);
-      }
-      require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
-                  m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
-              "resident planes, adaptive placement and split host scratch match estimate");
       if (hot == e && c.dtype == FLYX_DT_GGML_MXFP4)  // gate|up's 2k rows and down's k an expert, the bf16 router
         require(m.bytes == uint64_t(e) * 3 * k * uint64_t(c.device_row) + uint64_t(e) * k * sizeof(uint16_t),
                 ("MXFP4 experts' rows of " + std::to_string(c.device_row) + " bytes on the GPU (" +
                  std::to_string(m.bytes) + " bytes in all)")
                     .c_str());
-      // MXFP8 inputs take an E8M0 plane the CPU path's banks do not hold (cpu_computes_experts): the layer keeps every
-      // expert on the GPU (LoadLayout::kept_whole), as the estimate has it
       const bool mxfp8 = c.act == FLYX_ACT_MXFP8 || c.act == FLYX_ACT_MXFP8_Q8;
-      require(!mxfp8 || (!f.cold_gu && !f.cold_down && plan.kept_whole == (hot < e ? 1 : 0)),
+      require(!mxfp8 || (!cold_gu && !cold_down && plan.kept_whole == (hot < e ? 1 : 0)),
               "MXFP8 inputs keep the layer whole on the GPU");
-      if (hot == 1 && !mxfp8) {
-        if (shared->q8) {
-          std::vector<float> row(k, -1.f);
-          row[0] = INFINITY;
-          row[32] = -INFINITY;
-          row[64] = std::nanf("");
-          shared->prepare(row.data(), false);
-          require(std::all_of(row.begin(), row.begin() + 65, [](float x) { return x == 0.f; }) &&
-                      std::isfinite(row[65]) && row[65] < 0.f,
-                  "prepared nonfinite Q8 groups and elements");
-        }
-        for (const auto& matrix : {f.cold_gu, f.cold_down}) {
-          const auto raw = matrix->data;
-          const std::vector<uint8_t> packed(matrix->archive_data(), matrix->archive_data() + matrix->archive_bytes());
-          const auto gains = matrix->scales;
-          const auto& bank = matrix->bank;
-          auto resident = [&] {
-            std::vector<uint8_t> image(bank.bytes(1));
-            auto copy = [&](const void* plane, size_t bytes, size_t offset) {
-              if (bytes) CK(cudaMemcpy(image.data() + offset, plane, bytes, cudaMemcpyDeviceToHost));
-            };
-            copy(matrix->resident.payload, bank.payload, 0);
-            copy(matrix->resident.scale, bank.scale, bank.scale_offset(1));
-            copy(matrix->resident.gains, bank.gains, bank.gain_offset(1));
-            return image;
-          };
-          const auto gpu = resident();
-          matrix->exchange(0, 1, e, nullptr);
-          matrix->exchange(0, 1, e, nullptr);
-          const std::vector<uint8_t> after_packed(matrix->archive_data(),
-                                                  matrix->archive_data() + matrix->archive_bytes());
-          require(raw == matrix->data && packed == after_packed && gains == matrix->scales && gpu == resident(),
-                  "exchanging the same expert twice restores the CPU rows, archive and device planes");
-        }
-        auto& ws = *m.offload->experts();
-        auto& place = ws.placements.at(shared.get());
-        const uint32_t hits[e] = {0, 256};
-        // Routes counted before any request (the load's calibration passes) move no expert: they are dropped.
-        CK(cudaMemcpy(place.counts, hits, sizeof(hits), cudaMemcpyHostToDevice));
-        ws.pending_counts = true;
-        m.offload->maintain(&m);
-        {
-          uint32_t dropped[e];
-          CK(cudaMemcpy(dropped, place.counts, sizeof(dropped), cudaMemcpyDeviceToHost));
-          require(place.order.slot[1] == 1 && !ws.pending_counts && !dropped[1],
-                  "routes counted before any request move no expert");
-        }
-        m.offload->request_boundary(true, nullptr);  // a user's request: its passes' routes move experts
-        m.offload->on_session_open(&m);
-        m.offload->on_session_open(&m);
-        CK(cudaMemcpy(place.counts, hits, sizeof(hits), cudaMemcpyHostToDevice));
-        ws.pending_counts = true;
-        m.offload->maintain(&m);
-        m.offload->on_session_close(&m);
-        m.offload->maintain(&m);
-        require(place.order.slot[1] == 1 && ws.pending_counts, "active session defers promotion");
-        m.offload->on_session_close(&m);
-        m.offload->on_session_open(&m);
-        int slots[e];
-        uint32_t counts[e];
-        CudaStream consumer;
-        consumer.create();
-        CK(cudaStreamWaitEvent(consumer, ws.ready, 0));
-        CK(cudaMemcpyAsync(slots, place.slots, sizeof(slots), cudaMemcpyDeviceToHost, consumer));
-        CK(cudaMemcpyAsync(counts, place.counts, sizeof(counts), cudaMemcpyDeviceToHost, consumer));
-        CK(cudaStreamSynchronize(consumer));
-        require(slots[1] == 0 && !counts[0] && !counts[1] && !ws.pending_counts,
-                "independent stream observes published slots and cleared histogram");
-        m.offload->on_session_close(&m);
+      if (hot == 1 && !mxfp8 && shared && shared->q8) {
+        std::vector<float> row(k, -1.f);
+        row[0] = INFINITY;
+        row[32] = -INFINITY;
+        row[64] = std::nanf("");
+        shared->prepare(row.data(), false);
+        require(std::all_of(row.begin(), row.begin() + 65, [](float x) { return x == 0.f; }) &&
+                    std::isfinite(row[65]) && row[65] < 0.f,
+                "prepared nonfinite Q8 groups and elements");
       }
     }
   }
 }
 
 void cold_archive_bounce() {
-  constexpr int layers = 3, e = 2, k = 256;
-  std::vector<uint8_t> data(e * 2 * k * 272);
-  std::vector<flyx_tensor_view> views;
-  views.reserve(layers * 3);
-  for (int l = 0; l < layers; ++l) {
-    views.push_back({"gate_up", FLYX_DT_GGML_Q8_0, 3, {e, 2 * k, k}, data.data(), data.size()});
-    views.push_back({"down", FLYX_DT_GGML_Q8_0, 3, {e, k, k}, data.data(), data.size() / 2});
-    views.push_back({"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2});
-  }
-  std::vector<flyx_weight> weights;
-  weights.reserve(views.size());
-  for (int l = 0; l < layers; ++l) {
-    flyx_weight gu{&views[3 * l]};
-    flyx_weight dn{&views[3 * l + 1]};
-    gu.activations = dn.activations = FLYX_ACT_Q8;
-    weights.push_back(gu);
-    weights.push_back(dn);
-    weights.push_back({&views[3 * l + 2]});
-  }
-  std::vector<flyx_block> blocks(layers);
-  for (int l = 0; l < layers; ++l) {
-    auto& b = blocks[l];
-    b.kind = FLYX_BLOCK_MOE;
-    b.moe.hidden = b.moe.inter = k;
-    b.moe.n_experts = e;
-    b.moe.top_k = 2;
-    b.moe.gate_up = 3 * l;
-    b.moe.down = 3 * l + 1;
-    b.moe.router = 3 * l + 2;
-    b.moe.router_bias = -1;
-    b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-  }
-  flyx_model_desc d{};
-  d.weights = weights.data();
-  d.n_weights = int(weights.size());
-  d.blocks = blocks.data();
-  d.n_blocks = int(blocks.size());
-  for (bool bounce : {false, true}) {
-    BackendOptions options;
-    options.packed_blocks = true;
-    options.gpu_experts = 0;
-    options.expert_direct = false;
-    options.expert_path_cache = "0";
-    flyx_bmodel m(options);
-    auto plan = plan_offload(d, m.opt);
-    require(!plan.cold.bounce && plan.cold.archive_bytes > 2 * plan.cold.bank_bytes,
-            "multi-layer cold archive starts pinned and exceeds two staging banks");
-    if (bounce) {
-      plan.fit_pinned(plan.pinned_bytes - 1);
-      require(plan.cold.bounce, "tight pinned budget falls back to pageable cold archive with bounce buffers");
-    }
-    WeightLoader loader(&m, d);
-    size_t router_bytes = 0;
-    for (int l = 0; l < layers; ++l) {
-      MoeBlock f{};
-      f.hidden = f.inter = k;
-      f.n_experts = e;
-      f.top_k = 2;
-      f.gate_up = loader.expert_mat(3 * l, plan.hot[3 * l], plan.direct, f.cold_gu, !plan.cold.bounce);
-      f.down = loader.expert_mat(3 * l + 1, plan.hot[3 * l + 1], plan.direct, f.cold_down, !plan.cold.bounce);
-      require(bool(f.cold_gu->archive_pinned) == !bounce && f.cold_gu->archive.empty() == !bounce,
-              "cold archive placement follows bounce flag");
-      const size_t before = m.bytes;
-      loader.lin(3 * l + 2);
-      router_bytes += m.bytes - before;
-      m.blocks.emplace_back(f);
-    }
-    loader.finish();
-    m.offload = std::make_unique<OffloadRuntime>();
-    m.offload->init_experts(&m, plan);
-    require(m.bytes == plan.resident_expert_bytes + plan.workspace_bytes + router_bytes &&
-                m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
-            "cold archive pinned and bounce allocation parity");
-  }
   // A pageable archive uses two bounce banks. Release the device space for held projections from both estimates.
-  {
-    LoadLayout wide;
-    wide.cold.bank_bytes = 4u << 20;
-    wide.cold.layer_bytes[0] = 12u << 20;
-    wide.cold.layer_bytes[1] = 8u << 20;
-    wide.cold.archive_bytes = 64u << 20;
-    wide.pinned_bytes = wide.cold.archive_bytes;
-    wide.workspace_bytes = wide.post_bind_workspace_bytes = wide.cold.device_bytes();
-    wide.fit_pinned(8u << 20);
-    require(wide.cold.bounce && wide.pinned_bytes == (8u << 20) && wide.pageable_bytes == (64u << 20) &&
-                wide.workspace_bytes == (8u << 20) && wide.post_bind_workspace_bytes == wide.workspace_bytes,
-            "fit_pinned accounts for the two bounce banks");
-  }
+  LoadLayout wide;
+  wide.cold.bank_bytes = 4u << 20;
+  wide.cold.layer_bytes[0] = 12u << 20;
+  wide.cold.layer_bytes[1] = 8u << 20;
+  wide.cold.archive_bytes = 64u << 20;
+  wide.pinned_bytes = wide.cold.archive_bytes;
+  wide.workspace_bytes = wide.post_bind_workspace_bytes = wide.cold.device_bytes();
+  wide.fit_pinned(8u << 20);
+  require(wide.cold.bounce && wide.pinned_bytes == (8u << 20) && wide.pageable_bytes == (64u << 20) &&
+              wide.workspace_bytes == (8u << 20) && wide.post_bind_workspace_bytes == wide.workspace_bytes,
+          "fit_pinned accounts for the two bounce banks");
 }
 
 // A PLE table beside cold experts: on the host it takes the room the experts' host storage leaves, and it counts in
@@ -3255,58 +3041,6 @@ void ple_beside_host_embedding() {
     flyx_load_estimate est{};
     require(estimate_load(&d, &opts, 1ull << 24, 0, &est) == 0 && est.ple_placement == placement,
             (std::string("a PLE table is pinned in the page-locked memory a host embedding leaves: ") + options).c_str());
-  }
-}
-
-void staging_rollover() {
-  constexpr int passes = 5, width = (1 << 20) + 17;
-  for (bool bounce : {false, true}) {
-    flyx_bmodel m;
-    RowPool pool(3);
-    StagingRing<2> ring;
-    ring.allocate(&m, {width, width}, bounce, &pool);
-    std::array<CudaStream, 2> readers;
-    for (auto& stream : readers) stream.create();
-    auto* output = m.alloc<uint8_t>(passes * width);
-    std::vector<uint8_t> expected(passes * width);
-    std::iota(expected.begin(), expected.end(), uint8_t(0));
-    const uint8_t* source = expected.data();
-    if (!bounce) {
-      auto* pinned = m.host_pinned<uint8_t>(expected.size());
-      std::copy(expected.begin(), expected.end(), pinned);
-      source = pinned;
-    }
-    for (int pass = 0; pass < passes; ++pass) {
-      auto& stream = readers[(pass / 2) % 2];
-      const size_t offset = size_t(pass) * width;
-      StagingRing<2>::Lease lease(ring, pass % 2, source + offset, width, stream);
-      lease.wait();
-      CK(cudaMemcpyAsync(output + offset, lease.device(), width, cudaMemcpyDeviceToDevice, stream));
-      lease.release();
-    }
-    for (auto& stream : readers) CK(cudaStreamSynchronize(stream));
-    std::vector<uint8_t> actual(expected.size());
-    CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
-    require(actual == expected, "two staging slots preserve five images across independent sequence streams");
-
-    // readers[0] is cudaStreamNonBlocking, so default-stream cudaMemset would race the pipelined D2D copies below.
-    CK(cudaMemsetAsync(output, 0, expected.size(), readers[0]));
-    {
-      StagingRing<2>::Pipeline pipe(ring, readers[0]);
-      uint8_t* cur = pipe.enqueue(0, source, width);
-      for (int pass = 0; pass < passes; ++pass) {
-        uint8_t* next = pass + 1 < passes
-                            ? pipe.enqueue((pass + 1) % 2, source + size_t(pass + 1) * width, width)
-                            : nullptr;
-        pipe.wait(pass % 2);
-        CK(cudaMemcpyAsync(output + size_t(pass) * width, cur, width, cudaMemcpyDeviceToDevice, readers[0]));
-        pipe.release(pass % 2);
-        cur = next;
-      }
-    }
-    CK(cudaStreamSynchronize(readers[0]));
-    CK(cudaMemcpy(actual.data(), output, actual.size(), cudaMemcpyDeviceToHost));
-    require(actual == expected, "pipelined staging ring preserves overlapping uploads");
   }
 }
 
@@ -3488,38 +3222,9 @@ void layer_estimates() {
   for (bool bounce : {false, true}) {
     BackendOptions options;
     options.gpu_layers = 0;
-    flyx_bmodel m(options);
-    auto plan = plan_offload(d, m.opt);
+    auto plan = plan_offload(d, options);
     plan.fit_pinned(bounce ? plan.stream.ring_bytes : UINT64_MAX);
     require(plan.bounce_layers == bounce && plan.stream.ring_bytes > 0, "dense archive pinned budget fallback");
-    m.offload = std::make_unique<OffloadRuntime>();
-    auto& ring = m.offload->init_layers(blocks.size(), bounce);
-    m.blocks.reserve(blocks.size());
-    WeightLoader loader(&m, d);
-    for (size_t i = 0; i < blocks.size(); ++i) {
-      if (i % 2 == 0) {
-        AttnBlock a;
-        a.hidden = a.hd = h;
-        a.nh = a.nkv = 1;
-        const auto& b = blocks[i].attn;
-        a.w_in = loader.lin_stack({b.q, b.k, b.v});
-        a.w_out = loader.lin(b.o);
-        m.blocks.emplace_back(a);
-      } else {
-        MlpBlock f;
-        f.hidden = f.inter = h;
-        const auto& b = blocks[i].mlp;
-        f.w_gu = loader.lin_stack({b.gate, b.up});
-        f.w_down = loader.lin(b.down);
-        m.blocks.emplace_back(f);
-      }
-      loader.finish_stream_block();
-      ring.archive(&m, int(i));
-    }
-    ring.allocate(&m);
-    require(m.bytes == plan.workspace_bytes && m.pinned_bytes == plan.pinned_bytes &&
-                m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
-            "dense device and host allocation parity");
   }
   flyx_block dv{};
   dv.kind = FLYX_BLOCK_DV_LAYER;
@@ -4590,15 +4295,6 @@ void decode_once_quote_dry_sizing() {
                                   &sparse_row);
     require(fixed <= sparse_fixed + 16 * vmm_granularity(),
             "dense quote fixed stays within the granule bulge of the sparse envelope");
-  }
-  {  // Pinned slot planning for WeightPages::move: spare reuse first, fresh allocation for the rest —
-     // never a refusal on the spare estimate alone (137 granules short on the 32K forced shape while
-     // pinned room remained, because which chunks carry host slots is a layout outcome, see weight_pages.h).
-    const auto both = plan_pinned_slots(200, 63);
-    require(both.first == 63 && both.second == 137, "pinned slot plan reuses spare first, allocates the rest fresh");
-    require(plan_pinned_slots(0, 5) == std::pair<size_t, size_t>{0, 0}, "no demand allocates nothing");
-    require(plan_pinned_slots(5, 9) == std::pair<size_t, size_t>{5, 0}, "all-spare demand allocates nothing fresh");
-    require(plan_pinned_slots(7, 0) == std::pair<size_t, size_t>{0, 7}, "no spare allocates all fresh");
   }
   for (const int w : {16, 17, 256, 384, 385, 512, 513, 1024, 4096}) {
     require(fixed + uint64_t(w) * per_row >= prefill_rows_bytes(&m, w), "the quote bounds the sampled widths");
@@ -6611,139 +6307,6 @@ void separate_gate_up_cold_visit() {
   }
 }
 
-void cold_planes_drop_copy() {
-  constexpr int layers = 3, e = 2, k = 256;
-  struct Case {
-    int dtype;
-    size_t file_row;
-    bool scale;
-  };
-  for (const auto& c : {Case{FLYX_DT_GGML_NVFP4, 144, true}, Case{FLYX_DT_GGML_Q8_0, 272, false}}) {
-    std::vector<uint8_t> data(e * 2 * k * c.file_row);
-    for (size_t i = 0; i < data.size(); ++i) data[i] = uint8_t(i % 31);
-    float scales[e] = {1.f, 2.f};
-    flyx_tensor_view s{"scales", FLYX_DT_F32, 1, {e}, scales, sizeof(scales)};
-    std::vector<flyx_tensor_view> views;
-    views.reserve(layers * 3);
-    for (int l = 0; l < layers; ++l) {
-      views.push_back({"gate_up", c.dtype, 3, {e, 2 * k, k}, data.data(), data.size()});
-      views.push_back({"down", c.dtype, 3, {e, k, k}, data.data(), data.size() / 2});
-      views.push_back({"router", FLYX_DT_BF16, 2, {e, k}, data.data(), e * k * 2});
-    }
-    std::vector<flyx_weight> weights;
-    weights.reserve(views.size());
-    for (int l = 0; l < layers; ++l) {
-      flyx_weight gu{&views[3 * l], nullptr, c.scale ? &s : nullptr};
-      flyx_weight dn{&views[3 * l + 1], nullptr, c.scale ? &s : nullptr};
-      if (c.dtype == FLYX_DT_GGML_Q8_0) gu.activations = dn.activations = FLYX_ACT_Q8;
-      weights.push_back(gu);
-      weights.push_back(dn);
-      weights.push_back({&views[3 * l + 2]});
-    }
-    std::vector<flyx_block> blocks(layers);
-    for (int l = 0; l < layers; ++l) {
-      auto& b = blocks[l];
-      b.kind = FLYX_BLOCK_MOE;
-      b.moe.hidden = b.moe.inter = k;
-      b.moe.n_experts = e;
-      b.moe.top_k = 2;
-      b.moe.gate_up = 3 * l;
-      b.moe.down = 3 * l + 1;
-      b.moe.router = 3 * l + 2;
-      b.moe.router_bias = -1;
-      b.moe.gate = b.moe.up = b.moe.gate_b = b.moe.up_b = b.moe.down_b = b.moe.router_logit_b = -1;
-    }
-    flyx_model_desc d{};
-    d.weights = weights.data();
-    d.n_weights = int(weights.size());
-    d.blocks = blocks.data();
-    d.n_blocks = int(blocks.size());
-
-    // expert_cpu_planes is a deprecated no-op: the CPU path always keeps its ColdMatrix data copy.
-    auto run = [&](const char* opt_str, bool want_pinned, bool force_bounce = false) -> flyx_load_estimate {
-      flyx_open_options opts{};
-      opts.options = opt_str;
-      opts.gpu_experts_plus_one = flyx_encode_cap(1);
-      flyx_load_estimate est{};
-      require(estimate_load(&d, &opts, 0, 0, &est) == 0, "estimate_load for cold_planes_drop_copy");
-      BackendOptions options;
-      std::string err;
-      require(resolve_options(opt_str, &options, &err), err.c_str());
-      options.gpu_experts = 1;
-      options.keep_expert_archive = options.expert_prefill_min != 0;
-      resolve_nvfp4_decode(d, &options);
-      resolve_expert_path(d, &options);
-      flyx_bmodel m(options);
-      m.packing = true;
-      auto plan = plan_offload(d, m.opt);
-      require(!plan.direct, "CPU path must not be direct");
-      if (force_bounce) {
-        plan.fit_pinned(plan.pinned_bytes - 1);
-        require(plan.cold.bounce, "tight pinned budget switches cold archive to bounce");
-      }
-      WeightLoader loader(&m, d);
-      for (int l = 0; l < layers; ++l) {
-        MoeBlock f{};
-        f.hidden = f.inter = k;
-        f.n_experts = e;
-        f.top_k = 2;
-        f.gate_up = loader.expert_mat(3 * l, plan.hot[3 * l], plan.direct, f.cold_gu, !plan.cold.bounce);
-        f.down = loader.expert_mat(3 * l + 1, plan.hot[3 * l + 1], plan.direct, f.cold_down, !plan.cold.bounce);
-        loader.lin(3 * l + 2);
-        m.blocks.emplace_back(f);
-      }
-      loader.finish();
-      m.packing = false;
-      if (plan.cold.pairs) {
-        m.offload = std::make_unique<OffloadRuntime>();
-        m.offload->init_experts(&m, plan);
-      }
-      if (!force_bounce) {
-        require(m.bytes == est.weights_bytes && m.pinned_bytes == est.offload_pinned_bytes &&
-                    m.host_bytes - m.pinned_bytes == est.offload_pageable_bytes,
-                "CPU path host/pinned estimates match loaded bytes");
-      } else {
-        require(m.pinned_bytes == plan.pinned_bytes && m.host_bytes - m.pinned_bytes == plan.pageable_bytes,
-                "CPU path bounce host/pinned bytes match plan");
-      }
-      const auto& f0 = std::get<MoeBlock>(m.blocks.front());
-      for (const auto& mat : {f0.cold_gu, f0.cold_down}) {
-        require(!mat->data.empty(), "ColdMatrix always keeps its data copy (no plane reading)");
-        require(mat->uses_quant() && mat->quant_dot && mat->scales.empty() == !c.scale,
-                "ColdMatrix resolves the fast ggml kernels on its data copy");
-        if (options.keep_expert_archive) {
-          require(bool(mat->archive_pinned) == want_pinned && mat->archive.empty() == want_pinned,
-                  "ColdMatrix respects pinned vs bounce archive");
-          const std::vector<uint8_t> packed(mat->data.begin(), mat->data.end());
-          mat->exchange(0, 1, e, nullptr);
-          mat->exchange(0, 1, e, nullptr);
-          require(packed == mat->data, "exchange round-trips the data copy");
-        } else {
-          require(!mat->archive_pinned && mat->archive.empty(),
-                  "ColdMatrix drops archive when expert_prefill_min=0");
-        }
-      }
-      return est;
-    };
-
-    const auto with_copy =
-        run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=0,expert_path_cache=0", true);
-    const auto with_planes =
-        run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", true);
-    require(with_copy.offload_pageable_bytes == with_planes.offload_pageable_bytes &&
-                with_copy.offload_pinned_bytes == with_planes.offload_pinned_bytes,
-            "expert_cpu_planes=0 and =1 estimate identically (deprecated no-op)");
-    const uint64_t host_bytes = with_copy.offload_pinned_bytes + with_copy.offload_pageable_bytes;
-    const uint64_t tight_room = uint64_t(double(host_bytes) / kCpuPathHostShare) + 1024;
-    require(cpu_path_fits_host(host_bytes, tight_room) && !cpu_path_fits_host(host_bytes + 2048, tight_room),
-            "expert_path=auto host guard fits the CPU path's bytes and rejects past the share");
-    run("expert_path=cpu,expert_cpu_order=gpu,expert_path_cache=0", true);  // the default keeps the data copy
-    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_path_cache=0", false, true);
-    run("expert_path=cpu,expert_cpu_order=ggml,expert_cpu_planes=1,expert_path_cache=0", true);
-    run("expert_path=cpu,expert_cpu_order=gpu,expert_cpu_planes=1,expert_prefill_min=0,expert_path_cache=0", false);
-  }
-}
-
 }  // namespace
 
 cudaError_t ddr_mapped_read(const void* mapped, size_t bytes, unsigned* check, int sms, cudaStream_t st);
@@ -8234,7 +7797,6 @@ int main(int argc, char** argv) {
     expert_estimates();
     cold_archive_bounce();
     router_f32_estimates();
-    cold_planes_drop_copy();
     ple_beside_offload();
     ple_beside_host_embedding();
     layer_estimates();
@@ -8243,7 +7805,6 @@ int main(int argc, char** argv) {
     new_kinds_in_descriptor_checks();
     mlp_body_stages();
     new_kinds_session_estimates();
-    staging_rollover();
     prefill_slab_zero_refused();
     expert_staging();
     expert_group_delivery();

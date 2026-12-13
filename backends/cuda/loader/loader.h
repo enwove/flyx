@@ -232,7 +232,6 @@ class WeightLoader {
   void sync_staging();
   // A 3D weight's per-expert scales: [E], 1 where it has none.
   std::vector<float> expert_scales(int w) const;
-  void describe_mapped_expert(int w, int hot, size_t layer_max_stride);
   // Queues the core's reads of the file ranges expert_mat(ws, hot, mapped, ...) copies (where the core reads the file:
   // FileReads), so that the disk reads them while the load works on the blocks before.
   void expert_ahead(int w, int hot, bool mapped) { expert_ahead(std::vector<int>{w}, hot, mapped); }

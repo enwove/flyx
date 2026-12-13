@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <set>
 #include <source_location>
@@ -45,7 +46,8 @@
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
 #include "backends/cuda/runtime/cpu_execution.h"
-#include "backends/cuda/runtime/offload/offload_runtime.h"
+#include "backends/cuda/runtime/offload/cold_work_executor.h"
+#include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/strata_profile.h"
@@ -1041,8 +1043,6 @@ std::vector<int> layer_major_boundaries(int rows, const LayerMajor& lm, int posi
 }  // namespace flyx::cuda
 
 namespace flyx::cuda {
-struct ColdWorkspace;
-struct LayerRing;
 namespace paged {
 class PagedRuntime;
 struct PagedRuntimeDeleter {
@@ -1160,26 +1160,18 @@ struct flyx_bmodel : ModelAllocations {
   }
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
-  std::unique_ptr<flyx::cuda::OffloadRuntime> offload;  // legacy binder only
   std::unique_ptr<flyx::cuda::CpuExecution> cpu_execution;
-  // A skeleton load's decode expert profile (bind_skeleton): it describes the paged expert layers and reads and merges
-  // the profile file alone, no planes and no placement of its own (the paged runtime places).  Shared, so the header
-  // needs no complete ExpertAddressSpace (mapped_experts.h includes this one).
-  std::shared_ptr<flyx::cuda::ExpertAddressSpace> skeleton_profile;
-  // This machine's decode expert profile (expert_prior_scores, paged::profile_request_boundary): a mapped load's
-  // expert address space, else a skeleton load's own; null without either.
-  flyx::cuda::ExpertAddressSpace* expert_profile() const {
-    return offload && offload->maps_experts() ? &offload->mapped_experts() : skeleton_profile.get();
-  }
+  // A skeleton load's decode expert profile (bind_skeleton): fingerprints the paged expert layers and reads/merges
+  // the v2 profile file for the planner (expert_prior_scores, paged::profile_request_boundary).
+  std::unique_ptr<flyx::cuda::DecodeExpertProfile> skeleton_profile;
+  flyx::cuda::DecodeExpertProfile* expert_profile() const { return skeleton_profile.get(); }
   flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
-    return cpu_execution ? &cpu_execution->dispatch : offload ? &offload->cold_executor() : nullptr;
+    return cpu_execution ? &cpu_execution->dispatch : nullptr;
   }
   flyx::cuda::HybridPool* cpu_workers() const {
-    return cpu_execution ? cpu_execution->workers() : offload ? offload->hybrid() : nullptr;
+    return cpu_execution ? cpu_execution->workers() : nullptr;
   }
-  bool hybrid_down() const {
-    return cpu_execution ? cpu_execution->has_down() : offload && offload->has_hybrid_down();
-  }
+  bool hybrid_down() const { return cpu_execution && cpu_execution->has_down(); }
   // Declared before paged_weights so ~PagedWeightsState joins tail_thread before ~PagedRuntime destroys transfer_engine_.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
@@ -1187,7 +1179,7 @@ struct flyx_bmodel : ModelAllocations {
   bool skeleton_mode = false;
   std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
-  bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
+  bool allows_graphs() const { return opt.graphs; }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
   flyx::cuda::VisionDiskStore vision_disk;  // auto-deleted temp file when vision=disk (0 VRAM, 0 locked host RAM)
   // Tiny 2-slot pinned host ring (<= 16 MiB total) allocated lazily on first disk encode_vision() under prefill_mu.
@@ -1438,7 +1430,6 @@ struct flyx_bmodel : ModelAllocations {
 
 namespace flyx::cuda {
 struct Pass;
-class SplitRound;
 
 // ---- regions: the generic implementation of every node, and overrides --------------------
 // lower() resolves each node to the most specific implementation that fits
@@ -1799,8 +1790,7 @@ struct flyx_seq {
     int copy_prefix;              // positions transferred by fixed-size H2D nodes captured in this graph
     size_t bytes = 0;             // what it takes at most (graph_size), in graph_held
     unsigned long long used = 0;  // its last launch's seq_no
-    std::shared_ptr<flyx::cuda::SplitRound> split;
-    uint64_t gather_gen = 0;      // OffloadRuntime::gather_gen() when this graph was captured
+    uint64_t gather_gen = 0;      // opened_epoch when this graph was captured
   };
   std::map<std::pair<const flyx_plan*, int>, RoundGraph> graph;
   // Its graphs' bytes and its shares of batch graphs, within its room.  Atomic: a batch graph dropped
@@ -2376,7 +2366,6 @@ struct Pass {
   const RelAttnBlock* next_attn = nullptr;  // the attention right after this node: its L2 warm-up
   const Block* next_block = nullptr;        // immediate next RUN node's block (forward_nodes): cross-node staging
   bool next_fused = false;                  // whether that next node uses a fused override
-  SplitRound* split = nullptr;  // records host boundaries during split capture
   BusBill* audit = nullptr;
   // Row classes (bit 0: fewer than kHybridTakeWideRows rows, bit 1: more) whose rounds the per-token hybrid runs
   // plain: their MoE layers record none of the hand-off (hybrid_round).

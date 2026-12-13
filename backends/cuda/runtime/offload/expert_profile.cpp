@@ -285,4 +285,106 @@ bool merge_expert_profile(const std::filesystem::path& file, uint64_t fingerprin
   }
 }
 
+void DecodeExpertProfile::describe_layer(bool enabled, const std::string& profile_option, bool verbose, bool log_router,
+                                         int gate, int down, size_t n_experts,
+                                         const std::array<const flyx_tensor_view*, 4>& views,
+                                         const flyx_tensor_view* up_view, const uint16_t* expert_prior) {
+  verbose_ = verbose;
+  auto [it, added] = layers_.try_emplace({gate, down}, n_experts);
+  if (!added) return;
+  LayerState& h = it->second;
+  enabled_ = enabled && profile_option != "0";
+  if (enabled_) {
+    folder_ = expert_profile_folder(profile_option);
+    if (expert_prior && std::any_of(expert_prior, expert_prior + n_experts, [](uint16_t v) { return v != 0; }))
+      h.prior.assign(expert_prior, expert_prior + n_experts);
+    if (verbose_ && log_router) {
+      const uint64_t router = fingerprint_tensor(fingerprint_tensor(kFingerprintSeed, views[0], true), views[1], true);
+      std::fprintf(stderr, "flyx-cuda: expert router %d %d %016llx\n", gate, down,
+                   static_cast<unsigned long long>(router));
+    }
+  }
+  if (!folder_.empty()) {
+    for (size_t i = 0; i < views.size(); ++i) fingerprint_ = fingerprint_tensor(fingerprint_, views[i], i < 2);
+    fingerprint_ = fingerprint_tensor(fingerprint_, up_view, false);
+  }
+}
+
+void DecodeExpertProfile::load_profile() {
+  if (!profile_recording() || layers_.empty()) return;
+  std::vector<ProfileLayer> file_layers;
+  file_layers.reserve(layers_.size());
+  for (const auto& [weights, h] : layers_) file_layers.push_back({weights, std::vector<uint64_t>(h.unsaved.size(), 0)});
+  const auto file = expert_profile_file(folder_, fingerprint_);
+  const bool read = load_expert_profile(file, fingerprint_, &file_layers);
+  const bool every_prior =
+      std::all_of(layers_.begin(), layers_.end(), [](const auto& entry) { return !entry.second.prior.empty(); });
+  uint64_t local_slots = 0;
+  size_t with_routes = 0;
+  {
+    std::lock_guard lock(mutex_);
+    size_t i = 0;
+    for (auto& [_, h] : layers_) {
+      const auto& local = file_layers[i++].scores;
+      h.profile_local = 0;
+      for (const uint64_t n : local) h.profile_local = add_routes(h.profile_local, n);
+      h.profile_blend = profile_planner_scores(
+          local, every_prior ? std::span<const uint16_t>(h.prior) : std::span<const uint16_t>(), kPriorWeight);
+      if (h.profile_blend.empty()) continue;
+      local_slots = add_routes(local_slots, h.profile_local);
+      ++with_routes;
+    }
+  }
+  if (verbose_)
+    std::fprintf(stderr,
+                 "flyx-cuda: %s decode expert profile %s for the planner (%llu local routed slots in %zu of %zu "
+                 "layers)\n",
+                 !read ? "no" : !local_slots ? "empty" : every_prior ? "loaded blended" : "loaded local",
+                 file.filename().string().c_str(), static_cast<unsigned long long>(local_slots), with_routes,
+                 layers_.size());
+}
+
+bool DecodeExpertProfile::profile_scores(std::pair<int, int> weights, double* out, size_t n) const {
+  if (!out || !n) return false;
+  std::lock_guard lock(mutex_);
+  const auto it = layers_.find(weights);
+  if (it == layers_.end() || it->second.profile_blend.size() != n) return false;
+  std::copy(it->second.profile_blend.begin(), it->second.profile_blend.end(), out);
+  return true;
+}
+
+bool DecodeExpertProfile::add_profile_routes(std::pair<int, int> weights, std::span<const uint64_t> routes) {
+  std::lock_guard lock(mutex_);
+  const auto it = layers_.find(weights);
+  if (it == layers_.end() || it->second.unsaved.size() != routes.size()) return false;
+  LayerState& h = it->second;
+  bool added = false;
+  for (size_t e = 0; e < routes.size(); ++e) {
+    if (!routes[e]) continue;
+    h.unsaved[e] = add_routes(h.unsaved[e], routes[e]);
+    added = true;
+  }
+  return added;
+}
+
+bool DecodeExpertProfile::flush_profile() {
+  if (!profile_recording()) return false;
+  std::lock_guard saving(save_mu_);
+  std::vector<ProfileLayer> taken;
+  {
+    std::lock_guard lock(mutex_);
+    taken.reserve(layers_.size());
+    for (const auto& [weights, h] : layers_) taken.push_back({weights, h.unsaved});
+  }
+  auto totals = taken;
+  if (!merge_expert_profile(expert_profile_file(folder_, fingerprint_), fingerprint_, &totals)) return false;
+  std::lock_guard lock(mutex_);
+  size_t i = 0;
+  for (auto& [_, h] : layers_) {
+    const auto& saved = taken[i++].scores;
+    for (size_t e = 0; e < h.unsaved.size(); ++e) h.unsaved[e] -= std::min(h.unsaved[e], saved[e]);
+  }
+  return true;
+}
+
 }  // namespace flyx::cuda

@@ -11,8 +11,6 @@
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/hybrid_pool.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
-#include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
 
 namespace flyx::cuda {
@@ -27,8 +25,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   *out = {};
   out->graph_captures = m->graph_captures.load(std::memory_order_relaxed);
   out->capture_seconds = double(m->graph_capture_ns.load(std::memory_order_relaxed)) * 1e-9;
-  OffloadRuntime* o = m->offload.get();
-  const bool legacy_offload = o && (o->maps_experts() || o->experts());
   bool has_paged_moe = false;
   if (m->paged || m->skeleton_mode) {
     for (const auto& b : m->blocks) {
@@ -38,14 +34,8 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       }
     }
   }
-  if (!legacy_offload && !has_paged_moe) return 0;  // nothing offloaded: no choice to report
+  if (!has_paged_moe) return 0;  // nothing offloaded: no choice to report
   try {
-    if (legacy_offload) {
-      out->path = o->maps_experts() ? (o->hybrid() ? 2 : 1) : 3;
-      out->hybrid_mode = out->path == 2 ? hybrid_mode_of(o->hybrid(), 1) : 0;
-      out->hybrid_mode_wide = out->path == 2 ? hybrid_mode_of(o->hybrid(), kHybridTakeWideRows) : 0;
-      out->choice = 1;
-    }
     out->cold_worker_threads = m->opt.expert_hybrid_threads > 0 ? m->opt.expert_hybrid_threads : hybrid_pool_threads(m->opt);
     out->rounds = nvfp4_rounds_of(m->opt.kernels);
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
@@ -101,12 +91,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->hybrid_dot[kNvfp4RoundsQ8] = r.exact_q8 * 1e9;
     out->cpu_cold_flops[kNvfp4RoundsVec] = r.exact_vec_gflops * 1e9;
     out->cpu_cold_flops[kNvfp4RoundsQ8] = r.exact_q8_gflops * 1e9;
-    if (legacy_offload && o->maps_experts()) {
-      const double rmb = o->mapped_experts().measured_read_ms_per_byte();
-      if (rmb > 0.0) out->host_read_measured = 1000.0 / rmb;
-      out->gather_overhead_ms = o->mapped_experts().r1_gather_overhead();
-      out->gather_save_per_cold_ms = o->mapped_experts().r1_gather_save_per_cold();
-    }
     double pg_r1_ovh = 0.0, pg_r1_save = 0.0, pg_m_ovh = 0.0, pg_m_save = 0.0;
     if (paged::read_paged_gather_probe(m, &pg_r1_ovh, &pg_r1_save, &pg_m_ovh, &pg_m_save)) {
       if (pg_r1_ovh > 0.0) out->gather_overhead_ms = pg_r1_ovh;
@@ -120,19 +104,6 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
       out->ddr[i].gpu_read = m->ddr.points[size_t(i)].gpu_read;
       out->ddr[i].cpu_read = m->ddr.points[size_t(i)].cpu_read;
     }
-    if (legacy_offload) {
-      uint64_t pairs = 0, cold = 0, bytes = 0, cpu_path_cold = 0;
-      double seconds = 0, resident = 0;
-      o->decode_counts(&pairs, &cold, &bytes, &seconds, &resident, &cpu_path_cold);
-      out->decode_cold_cpu_path = cpu_path_cold;
-      out->decode_pairs = pairs;
-      out->decode_cold = cold;
-      out->cpu_cold_bytes = bytes;
-      out->cpu_cold_seconds = seconds;
-      out->resident = resident;
-      o->switch_counts(&out->pool_start_seconds, &out->exchange_seconds, &out->exchanges, &out->redistribute_seconds,
-                       &out->redistributed_pages);
-    }
     return 0;
   } catch (const std::exception& e) {
     return fail_exception(e, "plan_facts: ");
@@ -144,7 +115,6 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   if (device_lost()) return fail_device_lost();
   *out = {};
   out->hybrid_cap = out->hybrid_ceiling = -1;
-  const OffloadRuntime* o = m->offload.get();
   HybridPool* pool = m->cpu_workers();
   try {
     if (plan) {
@@ -170,7 +140,7 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
       m->plan_epoch.store(plan->epoch, std::memory_order_relaxed);
     }
     out->epoch = m->plan_epoch.load(std::memory_order_relaxed);
-    out->path = !o || (!o->maps_experts() && !o->experts()) ? 0 : o->maps_experts() ? (pool ? 2 : 1) : 3;
+    out->path = pool ? 2 : 0;
     // Under ABI 90, FLYX_EXPERT_ARITHMETIC_PLACEMENT_INVARIANT means cold execution does not pin the
     // gpu_experts split (true for both mapped and Gate 4 hybrid; hybrid is timing-dependent rather than
     // bit-invariant, with any dedicated enum value deferred to ABI 91).
