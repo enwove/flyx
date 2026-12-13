@@ -15922,6 +15922,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
   }
   bool pre_decode_layout_solved = false;
+  uint64_t pre_decode_held_peak = 0;
   if (default_resource_layers_.empty() && calibrate_after_pack && hardware_speeds_.valid()) {
     // Skeleton load (zero legacy LayerRing/MappedExperts): solve steady decode layout on the skeleton's live
     // free VRAM before phase=2 so session_pinned_keys_ (host_read cold experts), decode_off_gpu_keys_, and
@@ -15942,6 +15943,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     const plan::UnifiedPlan pre_decode_plan = unified_planner_.solve_decode_layout(pre_hreq, /*post_ctx=*/pre_home_ctx);
     if (pre_decode_plan.ok) {
       pre_decode_layout_solved = true;
+      pre_decode_held_peak = pre_decode_plan.held_peak_bytes;
       steady_decode_budgets_ = pre_hreq.state.budgets;
       default_resource_layers_.reserve(pre_decode_plan.layers.size());
       for (const auto& lr : pre_decode_plan.layers) {
@@ -16050,12 +16052,25 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // short sessions key apart by content). Only a unified load that already took its geometry passes it, and the
   // snapshot is reused as-is: no further backend ask.
   auto solve_load_prefill = [&](const exec::LoopContext& lctx, const plan::WorkBatch& pf_work,
-                                const interfaces::BoundModelTree* binding, bool weights_on_disk = false) {
+                                const interfaces::BoundModelTree* binding, bool weights_on_disk = false,
+                                const plan::LoadPlacementInput* load_headroom = nullptr) {
     plan::PlanRequest pf_req;
     pf_req.bound_model = binding;
     pf_req.state = exec::snapshot_runtime_state(lctx, pf_work);
     pf_req.state.weights_on_disk = weights_on_disk;
-    pf_req.budget_for_shape = lctx.budget_for_shape;
+    if (load_headroom) {
+      pf_req.state.budgets = plan::load_prefill_solve_budgets(*load_headroom, pf_req.state.budgets);
+      const auto base_budget_fn = lctx.budget_for_shape;
+      pf_req.budget_for_shape = [base_budget_fn, load_headroom](
+                                    const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
+        if (!base_budget_fn) return std::nullopt;
+        auto b = base_budget_fn(sh);
+        if (!b) return std::nullopt;
+        return plan::load_prefill_solve_budgets(*load_headroom, *b);
+      };
+    } else {
+      pf_req.budget_for_shape = lctx.budget_for_shape;
+    }
     pf_req.speeds = &hardware_speeds_;
     pf_req.expert_heat = &expert_heat_;
     pf_req.work = pf_work;
@@ -16104,6 +16119,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   load.hand = hand_placement ? &*hand_placement : nullptr;
   session_resident_keys_.clear();
   std::optional<plan::UnifiedPlan> first_prefill;
+  bool first_prefill_is_target = false;
   uint64_t prefill_room = 0;
   if (!load.hand) {
     const int rows = target_rows > 0 ? std::min(target_rows, max_prefill) : max_prefill;
@@ -16124,7 +16140,16 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         auto work = make_unified_work_batch(use_timing ? first.rows : target_rows, 0, false);
         if (use_timing) work.max_ctx = first.layout.max_ctx;
         first_prefill = solve_load_prefill(make_unified_loop_context(), work,
-                                           use_timing ? &timing : load_bound_model_ptr, /*weights_on_disk=*/true);
+                                           use_timing ? &timing : load_bound_model_ptr, /*weights_on_disk=*/true,
+                                           &load);
+        const bool lands_in_first_prefill =
+            first_prefill && first_prefill->ok && first_prefill->phase == 0 &&
+            (use_timing || !pre_decode_held_peak || first_prefill->held_peak_bytes <= pre_decode_held_peak);
+        if (!lands_in_first_prefill) {
+          first_prefill.reset();
+        } else {
+          first_prefill_is_target = !use_timing && first_prefill->shape.rows == target_rows;
+        }
         plan::PrefillBudgets first_budget;
         if (work.rows != rows && !quote(int(work.rows), &first_budget)) return false;
         prefill_room = work.rows == rows ? load.budgets.device_bytes : first_budget.device_bytes;
@@ -16133,7 +16158,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
   auto placement = plan::plan_load_placement(load, session_resident_keys_,
                                               first_prefill ? &*first_prefill : nullptr, prefill_room);
-  first_prefill.reset();
   if (!placement.error.empty()) {
     resource_plan_error_ = placement.error;
     if (err) *err = placement.error;
@@ -16154,7 +16178,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (hand_plan_stream_arena > flat.c_plan()->stream_arena_bytes) {
       flat.mutable_c_plan()->stream_arena_bytes = hand_plan_stream_arena;
     }
+  } else if (first_prefill && first_prefill->ok && first_prefill->phase == 0) {
+    // Mirror the hand-plan contract: Phase 2 uses the solved target prefill layout's own pinned peak and reserves
+    // enough stream_arena VA for both the target prefill and the shared decode pool (0 physical VRAM mapped for VA).
+    if (first_prefill->walk_result.valid && first_prefill->walk_result.host_peak_bytes > 0) {
+      flat.mutable_c_plan()->host_peak_bytes = first_prefill->walk_result.host_peak_bytes;
+    }
+    const uint64_t va_hint = std::max(first_prefill->walk_result.stream_arena_bytes, pre_decode_held_peak);
+    if (va_hint > flat.c_plan()->stream_arena_bytes) {
+      flat.mutable_c_plan()->stream_arena_bytes = va_hint;
+    }
   }
+  if (!first_prefill_is_target) first_prefill.reset();
   flyx_res_vmm_cost measured_vmm{};
   uint32_t active_mask = ~0u;
   std::vector<uint64_t> actual_obj_bytes(flat.objects.size(), 0);
@@ -16173,7 +16208,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     if (err) *err = "set_resource_plan (load): " + resource_plan_error_;
     return false;
   }
-  record_backend_object_bytes(flat, actual_obj_bytes);
+  const bool phase2_bytes_changed = record_backend_object_bytes(flat, actual_obj_bytes);
   resource_active_classes_mask_ = active_mask;
   resource_plan_bm_ = bm_;
   active_resource_phase_ = 2;
@@ -16381,7 +16416,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
 
     bool loaded_into_prefill = false;
     bool enough_pinned_for_load_prefill = true;
-    if (api_->host_pinned) {
+    const bool have_reusable_first_prefill =
+        first_prefill_is_target && !phase2_bytes_changed && first_prefill && first_prefill->ok &&
+        first_prefill->phase == 0 && first_prefill->held_peak_bytes <= load_decode_plan.held_peak_bytes;
+    if (!have_reusable_first_prefill && api_->host_pinned) {
       uint64_t pin_use = 0, pin_cap = 0;
       if (api_->host_pinned(&pin_use, &pin_cap) == 0 && pin_cap > 0) {
         const uint64_t pin_left = pin_cap > pin_use ? (pin_cap - pin_use) : 0;
@@ -16389,19 +16427,23 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       }
     }
     if (unified_loop_available() && enough_pinned_for_load_prefill) {
-      // Solve the initial prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
-      // (which decrease cudaMemGetInfo free ahead of Windows WDDM DXGI commit and would skew wddm_budget_reserve).
+      // Reuse the exact target prefill plan solved before Phase 2 when object sizes did not change and it fits the
+      // decode pool ceiling (PlanAllocator::prepare re-projects fixed host tiers and rechecks live budgets before
+      // touching the backend); otherwise solve fresh BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles.
       const plan::WorkBatch pf_work =
           make_unified_work_batch(target_rows, /*pos_begin=*/0, /*is_decode_round=*/false);
       const exec::LoopContext lctx = make_unified_loop_context();
-      const plan::UnifiedPlan load_pf_plan = solve_load_prefill(lctx, pf_work, load_bound_model_ptr);
+      bool reused_first_prefill = have_reusable_first_prefill;
+      plan::UnifiedPlan load_pf_plan =
+          reused_first_prefill ? std::move(*first_prefill) : solve_load_prefill(lctx, pf_work, load_bound_model_ptr);
+      first_prefill.reset();
       if (opt_.verbose) {
         // Pre-solve only: solved says plan() returned ok, bound_yet is still 0 -- the publish below (and its
         // "loaded directly" log) is what actually binds it. Probe fields are the solver's own (see UnifiedPlan).
-        log::info("flyx: load default prefill plan (rows=%d): solved=%d bound_yet=%d walk_pull=%d walk_stage=%d "
-                  "solver_walks=%zu probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d "
+        log::info("flyx: load default prefill plan (rows=%d): solved=%d reused=%d bound_yet=%d walk_pull=%d "
+                  "walk_stage=%d solver_walks=%zu probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d "
                   "probe_won_in_solver=%d",
-                  target_rows, load_pf_plan.ok ? 1 : 0, loaded_into_prefill ? 1 : 0,
+                  target_rows, load_pf_plan.ok ? 1 : 0, reused_first_prefill ? 1 : 0, loaded_into_prefill ? 1 : 0,
                   load_pf_plan.walk_plan.pull_ahead, load_pf_plan.walk_plan.stage_ahead,
                   load_pf_plan.prefill_solver_walks_evaluated, load_pf_plan.prefill_depth_probe_pull,
                   load_pf_plan.prefill_depth_probe_stage, load_pf_plan.prefill_depth_probe_walks,
@@ -16414,8 +16456,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
             plan_allocator_.prepare(make_base_areq(load_decode_plan, load_dec_work, /*seed_only=*/true,
                                                    /*include_lent=*/false));
         if (seed_prep.ok) {
-          const exec::PreparedExecution pf_prep = plan_allocator_.prepare(make_base_areq(
+          exec::PreparedExecution pf_prep = plan_allocator_.prepare(make_base_areq(
               load_pf_plan, pf_work, /*seed_only=*/false, /*include_lent=*/true, lctx.budget_for_shape));
+          if (!pf_prep.ok && pf_prep.failure == exec::PrepareFailure::rejected && reused_first_prefill) {
+            // Re-projected pre-Phase-2 plan was rejected before touching the backend: solve fresh once against live budgets.
+            load_pf_plan = solve_load_prefill(lctx, pf_work, load_bound_model_ptr);
+            reused_first_prefill = false;
+            if (load_pf_plan.ok && load_pf_plan.phase == 0 &&
+                load_pf_plan.held_peak_bytes <= load_decode_plan.held_peak_bytes) {
+              pf_prep = plan_allocator_.prepare(make_base_areq(
+                  load_pf_plan, pf_work, /*seed_only=*/false, /*include_lent=*/true, lctx.budget_for_shape));
+            }
+          }
           if (pf_prep.ok) {
             const int pf_pass_rows =
                 (load_pf_plan.shape.pass_rows > 0 && load_pf_plan.shape.pass_rows < load_pf_plan.shape.rows)
@@ -17721,8 +17773,9 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
   return m;
 }
 
-void Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
+bool Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
                                          const std::vector<uint64_t>& actual_bytes) {
+  bool changed = false;
   const size_t n = std::min(flat.objects.size(), actual_bytes.size());
   for (size_t i = 0; i < n; ++i) {
     const auto& fo = flat.objects[i];
@@ -17733,8 +17786,12 @@ void Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
     const uint64_t k = fo.key;
     if (k == 0) continue;
     uint64_t& slot = backend_weight_bytes_by_key_[k];
-    if (exact || actual_bytes[i] > slot) slot = actual_bytes[i];
+    if (exact || actual_bytes[i] > slot) {
+      if (slot != actual_bytes[i]) changed = true;
+      slot = actual_bytes[i];
+    }
   }
+  return changed;
 }
 
 bool Engine::unified_loop_available() const {

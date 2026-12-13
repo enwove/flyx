@@ -60,6 +60,9 @@ struct LoadPlacementInput {
 // Fixed residents must already be visible to the prefill solve that prices the first disk sweep.
 std::unordered_set<uint64_t> load_resident_keys(const LoadPlacementInput& input);
 
+// Session headroom reserved when solving the pre-pack target prefill layout whose host tiers freeze at load.
+PrefillBudgets load_prefill_solve_budgets(const LoadPlacementInput& input, PrefillBudgets raw);
+
 struct LoadPlacement {
   WalkPlan plan;
   WalkResult walk;

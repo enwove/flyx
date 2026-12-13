@@ -34,7 +34,17 @@ size_t place_initial_experts(const interfaces::ResourceManifest& load, const Uni
   for (const auto& o : src.objects) {
     if (o.kind != ObjectKind::expert_group || !o.key || !o.bytes || !o.expert_count) continue;
     if (o.id < 0 || size_t(o.id) >= src.objects.size()) return 0;
-    if (prefill.walk_plan.keep[size_t(o.id)] == Keep::resident && !groups.emplace(o.key, &o).second) return 0;
+    if (prefill.walk_plan.keep[size_t(o.id)] != Keep::resident) continue;
+    // Match resource_walk.cpp: a Keep::resident object only carries a host mirror when it is not single_copy
+    // AND moves_off_device_in_other_phase explicitly requests that host copy. Otherwise the target layout
+    // itself budgets 0 host bytes for it, so pack it directly to the device as single_copy.
+    const bool single_copy = size_t(o.id) < prefill.walk_plan.ownership.size() &&
+                             prefill.walk_plan.ownership[size_t(o.id)] == OwnershipPolicy::single_copy;
+    const bool keeps_host_mirror =
+        !single_copy && size_t(o.id) < prefill.walk_plan.moves_off_device_in_other_phase.size() &&
+        prefill.walk_plan.moves_off_device_in_other_phase[size_t(o.id)] != 0;
+    if (keeps_host_mirror) continue;
+    if (!groups.emplace(o.key, &o).second) return 0;
   }
   if (groups.empty()) return 0;
 
@@ -190,6 +200,18 @@ std::unordered_set<uint64_t> load_resident_keys(const LoadPlacementInput& in) {
   return keys;
 }
 
+PrefillBudgets load_prefill_solve_budgets(const LoadPlacementInput& in, PrefillBudgets b) {
+  const uint64_t mib = 1ull << 20;
+  // Reserve headroom for Phase-2 runtime host pools (TransferEngine wc_ring ~256 MiB + host tables) and wider
+  // post-load serving passes (stage_ring / feature_taps / row_results) before freezing host tiers at load.
+  const uint64_t pin_pad =
+      (in.row_results ? (in.max_ctx >= 65536 ? 3072 : 2048) : 1024) * mib;
+  const uint64_t ram_pad = (in.row_results ? 1024 : 384) * mib;
+  if (b.pinned_bytes > pin_pad * 2) b.pinned_bytes -= pin_pad;
+  if (b.ram_bytes > ram_pad * 2) b.ram_bytes -= ram_pad;
+  return b;
+}
+
 namespace {
 WalkPlan initial_walk(const LoadPlacementInput& in, const std::unordered_set<uint64_t>& residents) {
   const auto& m = in.manifest;
@@ -276,7 +298,7 @@ class ExpertOrder {
 // Under pinned pressure, promote hot groups to single-copy device storage first.
 // Quote the largest packed size across phases and leave space for the first pass's arena.
 void promote_groups(const LoadPlacementInput& in, const ExpertOrder& order, uint64_t pin_target,
-                    uint64_t arena, LoadPlacement& out, std::unordered_set<uint64_t>* promoted_keys) {
+                    uint64_t arena, LoadPlacement& out) {
   WalkOptions packed = in.options;
   packed.pack_resident_weights_in_pool = true;
   const uint64_t gran = packed.vmm ? packed.vmm->granule_bytes : packed.held_granule_bytes;
@@ -328,14 +350,6 @@ void promote_groups(const LoadPlacementInput& in, const ExpertOrder& order, uint
   out.plan = std::move(trial);
   out.walk = std::move(checked);
   out.promoted = promoted;
-  if (promoted_keys) {
-    for (int id : candidates) {
-      if (out.plan.keep[size_t(id)] == Keep::resident && size_t(id) < out.plan.ownership.size() &&
-          out.plan.ownership[size_t(id)] == OwnershipPolicy::single_copy) {
-        promoted_keys->insert(key(in.manifest.objects[size_t(id)]));
-      }
-    }
-  }
 }
 
 // Find the largest prefix of the priority order that can stay pinned. The target
@@ -393,8 +407,7 @@ bool spill_weights(const LoadPlacementInput& in, const ExpertOrder& order, uint6
   return true;
 }
 
-void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, LoadPlacement& out,
-                    std::unordered_set<uint64_t>* promoted_keys) {
+void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, bool allow_promote, LoadPlacement& out) {
   if (in.explicit_pinned_mb == 0) {
     out.plan.host_pageable.resize(in.manifest.objects.size(), 0);
     size_t spilled = 0;
@@ -430,8 +443,8 @@ void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, LoadPlacement&
   if (out.walk.host_peak_bytes <= std::min(target, direct) &&
       check_hand_plan_fit(out.walk, in.manifest, host_budgets, nullptr)) return;
   const ExpertOrder order(in);
-  if (in.allow_promotion && b.device_bytes && out.walk.host_peak_bytes > direct)
-    promote_groups(in, order, direct, arena, out, promoted_keys);
+  if (allow_promote && in.allow_promotion && b.device_bytes && out.walk.host_peak_bytes > direct)
+    promote_groups(in, order, direct, arena, out);
   if (out.walk.host_peak_bytes > target || !check_hand_plan_fit(out.walk, in.manifest, host_budgets, nullptr))
     spill_weights(in, order, target, out);
 }
@@ -442,23 +455,97 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
   LoadPlacement out;
   out.pinned = in.pinned;
   out.plan = initial_walk(in, residents);
-  uint64_t arena = 0;
-  if (!in.hand && first_prefill && first_prefill->ok) {
+  const bool has_target_layout = !in.hand && first_prefill && first_prefill->ok && first_prefill->manifest;
+  bool projected_host_tiers = false;
+  if (has_target_layout) {
+    // Project the solved target layout's exact residency, ownership, and host tiers onto the Phase-2
+    // VA-reservation manifest by stable key (same contract as hand_load_placement): materialize straight
+    // into the target layout without speculative promotion or re-validating against max-width VA steps.
     WalkOptions packed = in.options;
     packed.pack_resident_weights_in_pool = true;
-    arena = first_prefill->walk_result.stream_arena_bytes;
     out.initial_groups = place_initial_experts(in.manifest, *first_prefill, in.capacity, packed,
                                                prefill_device_room, out.plan);
+    const auto& src = *first_prefill->manifest;
+    const auto& sw = first_prefill->walk_plan;
+    if (sw.keep.size() == src.objects.size()) {
+      std::unordered_map<uint64_t, size_t> src_by_key;
+      src_by_key.reserve(src.objects.size());
+      for (const auto& o : src.objects) {
+        if (weight(o.kind) && o.id >= 0 && size_t(o.id) < src.objects.size())
+          src_by_key.emplace(key(o), size_t(o.id));
+      }
+      const bool has_src_tiers =
+          sw.host_pageable.size() == src.objects.size() || sw.host_tier.size() == src.objects.size();
+      out.plan.host_pageable.resize(in.manifest.objects.size(), 0);
+      if (out.plan.ownership.empty())
+        out.plan.ownership.assign(in.manifest.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+      uint64_t weight_pinned_bytes = 0;
+      for (const auto& o : in.manifest.objects) {
+        if (!weight(o.kind) || !o.bytes) continue;
+        const size_t id = size_t(o.id);
+        const uint64_t k = key(o);
+        const auto it = src_by_key.find(k);
+        if (it != src_by_key.end()) {
+          const size_t sid = it->second;
+          const bool src_single_copy =
+              sid < sw.ownership.size() && sw.ownership[sid] == OwnershipPolicy::single_copy;
+          const bool src_keeps_host = !src_single_copy && sid < sw.moves_off_device_in_other_phase.size() &&
+                                      sw.moves_off_device_in_other_phase[sid] != 0;
+          if (o.kind != ObjectKind::expert_group && out.plan.keep[id] != Keep::resident &&
+              sw.keep[sid] == Keep::resident && !src_keeps_host) {
+            out.plan.keep[id] = Keep::resident;
+            out.plan.ownership[id] = OwnershipPolicy::single_copy;
+            out.pinned.erase(k);
+            continue;
+          }
+          if (out.plan.keep[id] == Keep::resident) continue;
+          const bool tier_set =
+              sid < sw.host_tier.size() && sw.host_tier[sid] != int8_t(FLYX_RES_HOST_UNSPECIFIED);
+          const bool is_pg =
+              (in.explicit_pinned_mb == 0) ||
+              (tier_set ? (sw.host_tier[sid] == int8_t(FLYX_RES_HOST_PAGEABLE))
+                        : (sid < sw.host_pageable.size() && sw.host_pageable[sid] != 0));
+          if (is_pg) {
+            out.plan.host_pageable[id] = 1;
+            out.pinned.erase(k);
+            ++out.spilled;
+          } else {
+            out.plan.host_pageable[id] = 0;
+            weight_pinned_bytes += o.bytes;
+          }
+        } else if (out.plan.keep[id] != Keep::resident) {
+          if (in.explicit_pinned_mb == 0) {
+            out.plan.host_pageable[id] = 1;
+            out.pinned.erase(k);
+            ++out.spilled;
+          } else {
+            weight_pinned_bytes += o.bytes;
+          }
+        }
+      }
+      uint64_t pin_cap = in.budgets.pinned_bytes;
+      if (in.explicit_pinned_mb > 0) {
+        const uint64_t exp_cap = uint64_t(in.explicit_pinned_mb) << 20;
+        pin_cap = pin_cap ? std::min(pin_cap, exp_cap) : exp_cap;
+      }
+      projected_host_tiers =
+          (in.explicit_pinned_mb == 0) || (has_src_tiers && (pin_cap == 0 || weight_pinned_bytes <= pin_cap));
+      if (projected_host_tiers) {
+        out.plan.pull_ahead = sw.pull_ahead;
+        out.plan.stage_ahead = sw.stage_ahead;
+      }
+    }
   }
   out.walk = walk(in.manifest, out.plan, in.options);
   if (!out.walk.valid) {
     out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid resource walk");
     return out;
   }
-  // The manual shape was validated against its own budgets before projection.
-  std::unordered_set<uint64_t> promoted_keys;
-  if (!in.hand) {
-    fit_host_tiers(in, arena, out, &promoted_keys);
+  // A manual hand plan or solved target layout was already validated on its own pass shape; only fit host tiers
+  // when no target host-tier split was supplied (and never promote over a supplied target layout).
+  if (!in.hand && !projected_host_tiers) {
+    fit_host_tiers(in, has_target_layout ? first_prefill->walk_result.stream_arena_bytes : 0,
+                   /*allow_promote=*/!has_target_layout, out);
     // Phase 2 only maps resident objects (checked in place_initial_experts / promote_groups against device_bytes);
     // out.walk also counts unmapped max-width VA workspace/arena, so validate host pinned & RAM budgets here.
     PrefillBudgets host_budgets = in.budgets;
@@ -474,12 +561,13 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
     if (weight(o.kind) && id < out.plan.host_pageable.size() && out.plan.host_pageable[id])
       out.pageable.insert(key(o));
     if (o.kind == ObjectKind::expert_group && out.plan.keep[id] == Keep::resident &&
-        id < out.plan.ownership.size() && out.plan.ownership[id] == OwnershipPolicy::single_copy)
+        id < out.plan.ownership.size() && out.plan.ownership[id] == OwnershipPolicy::single_copy) {
       out.single_copy_experts = true;
+      // Direct-to-GPU single_copy expert groups have no host copy at load; if wide prefill later retires any
+      // of them off GPU to stream them, their spill home must be HostTier::pageable (staged via stage_ring).
+      out.pageable.insert(key(o));
+    }
   }
-  // Direct-to-GPU single_copy expert groups were promoted under pinned pressure; if wide prefill later retires any
-  // of them off GPU to stream them, their temporary spill home must be HostTier::pageable (staged via stage_ring).
-  for (uint64_t k : promoted_keys) out.pageable.insert(k);
   return out;
 }
 

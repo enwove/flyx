@@ -630,7 +630,7 @@ class Engine {
   bool packed_experts_at_publish() const { return packed_experts_at_publish_; }
   exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
-  void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
+  bool record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   bool uses_kv_indexer() const { return kv_config_.indexer.has_value(); }
   int unified_decode_round_width() const;
   int default_expert_group_size() const;

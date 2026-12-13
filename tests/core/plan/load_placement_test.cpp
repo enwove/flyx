@@ -86,6 +86,20 @@ void test_initial_expert_placement() {
           "packed shared pool fits both 1024-byte groups inside one VMM granule");
   }
   pf.walk_plan.keep[1] = plan::Keep::streamed;
+  // A resident that explicitly keeps a host mirror (moves_off_device_in_other_phase=1 + keep_host_for_streaming)
+  // stays on the host instead of forcing single_copy; without a host mirror (single_copy or moves_off=0) it packs
+  // directly to the device.
+  pf.walk_plan.ownership = {plan::OwnershipPolicy::keep_host_for_streaming,
+                            plan::OwnershipPolicy::keep_host_for_streaming};
+  pf.walk_plan.moves_off_device_in_other_phase = {1, 0};
+  check(!run(UINT64_MAX), "a resident that explicitly keeps a host mirror is not forced single_copy at load");
+  pf.walk_plan.ownership = {plan::OwnershipPolicy::single_copy, plan::OwnershipPolicy::keep_host_for_streaming};
+  check(run(UINT64_MAX) == need, "an explicit single_copy resident still packs directly to the device");
+  pf.walk_plan.moves_off_device_in_other_phase.clear();
+  pf.walk_plan.ownership = {plan::OwnershipPolicy::keep_host_for_streaming,
+                            plan::OwnershipPolicy::keep_host_for_streaming};
+  check(run(UINT64_MAX) == need, "a resident without a host mirror packs directly to the device");
+  pf.walk_plan.ownership.clear();
   ++src->objects[0].expert_first;
   check(!run(UINT64_MAX), "same key, different range cannot be projected");
   --src->objects[0].expert_first;
@@ -153,6 +167,18 @@ void test_decode_keys() {
 void test_fixed_residents() {
   check(plan::load_decode_context(65535) == 1 && plan::load_decode_context(65536) == 16384,
         "the same context seeds decode before and after packing");
+  {
+    Fixture bf;
+    const plan::PrefillBudgets raw{12 * 1024 * MiB, 14 * 1024 * MiB, 20 * 1024 * MiB};
+    const plan::PrefillBudgets padded = plan::load_prefill_solve_budgets(bf.input, raw);
+    check(padded.device_bytes == raw.device_bytes && padded.pinned_bytes == raw.pinned_bytes - 1024 * MiB &&
+              padded.ram_bytes == raw.ram_bytes - 384 * MiB,
+          "load prefill solve budgets reserve pinned and RAM headroom without altering device room");
+    const plan::PrefillBudgets tiny{256 * MiB, 512 * MiB, 512 * MiB};
+    const plan::PrefillBudgets tiny_out = plan::load_prefill_solve_budgets(bf.input, tiny);
+    check(tiny_out.pinned_bytes == tiny.pinned_bytes && tiny_out.ram_bytes == tiny.ram_bytes,
+          "small budgets are not shrunk below their safety floor");
+  }
   Fixture f;
   const auto head = f.add(ObjectKind::head_weights, MiB);
   const auto dense = f.add(ObjectKind::dense_weights, MiB);
@@ -203,6 +229,39 @@ void test_host_tiers() {
   check(r.error.empty() && r.promoted && r.single_copy_experts && r.plan.keep.back() == plan::Keep::resident &&
             r.plan.keep.front() != plan::Keep::resident && r.pageable.count(last),
         "promote hot groups without moving pinned reads and spill promoted single_copy groups to pageable: " + r.error);
+  // When a target prefill layout is supplied, honor its streamed groups and explicit host tiers verbatim instead
+  // of promoting them to single_copy device storage only for the immediate publish to D2H-retire them.
+  {
+    plan::UnifiedPlan target;
+    target.ok = true;
+    target.phase = 0;
+    target.manifest = std::make_shared<ResourceManifest>(f.manifest);
+    target.walk_plan = plan::floor_plan(f.manifest);
+    target.walk_plan.ownership.assign(f.manifest.objects.size(), plan::OwnershipPolicy::keep_host_for_streaming);
+    auto rt = plan::plan_load_placement(f.input, plan::load_resident_keys(f.input), &target, f.input.budgets.device_bytes);
+    check(rt.error.empty() && rt.promoted == 0 && !rt.single_copy_experts && rt.spilled > 0 &&
+              rt.plan.keep.back() != plan::Keep::resident && rt.pageable.count(last) && rt.pinned.count(first) &&
+              rt.walk.host_peak_bytes <= 30 * MiB,
+          "target prefill layout spills directly to pageable without single_copy promotion: " + rt.error);
+    // Explicit host_pageable tiers from the solved target layout are projected verbatim onto Phase 2.
+    target.walk_plan.host_pageable.assign(f.manifest.objects.size(), 0);
+    for (size_t i = 6; i < f.manifest.objects.size(); ++i) target.walk_plan.host_pageable[i] = 1;
+    auto rt2 =
+        plan::plan_load_placement(f.input, plan::load_resident_keys(f.input), &target, f.input.budgets.device_bytes);
+    check(rt2.error.empty() && rt2.promoted == 0 && !rt2.single_copy_experts && rt2.spilled == 6 &&
+              rt2.pageable.size() == 6 && rt2.pageable.count(last) && !rt2.pageable.count(first) &&
+              rt2.pinned.count(first),
+          "target prefill layout projects explicit host_pageable tiers verbatim: " + rt2.error);
+    // Direct-to-GPU single_copy expert groups placed from the target layout also spill to pageable if later retired.
+    target.walk_plan.keep.back() = plan::Keep::resident;
+    target.walk_plan.ownership.back() = plan::OwnershipPolicy::single_copy;
+    target.walk_plan.host_pageable.assign(f.manifest.objects.size(), 0);
+    auto rt3 =
+        plan::plan_load_placement(f.input, plan::load_resident_keys(f.input), &target, f.input.budgets.device_bytes);
+    check(rt3.error.empty() && rt3.initial_groups == 1 && rt3.promoted == 0 && rt3.single_copy_experts &&
+              rt3.plan.keep.back() == plan::Keep::resident && rt3.pageable.count(last) && !rt3.pageable.count(first),
+          "direct single_copy expert groups from target layout seed pageable spill home: " + rt3.error);
+  }
   // Phase-2 unmapped max-width VA workspace can exceed device_bytes while physical packed residents still fit.
   f.manifest.steps[0].workspace_carry_bytes = f.input.budgets.device_bytes;
   r = f.solve();
