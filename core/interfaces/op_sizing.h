@@ -226,6 +226,107 @@ inline int decode_once_sub(int dtype) {
   }
 }
 
+// ---- MoE scratch (mirrors kernels.cuh:2470-2479, moe_w4a4.cu:466, state.cpp:348-380,936) ----
+
+constexpr int kMoeA4Terms = 2;                                // kernels.cuh:2539
+constexpr uint64_t kMoeTaskBytes = 3 * sizeof(int32_t);       // struct MoeTask { int expert, p0, nb; } (kernels.cuh:2470)
+constexpr int kMoeTaskClasses = 3;                            // kernels.cuh:2479
+constexpr int kMoeDefaultChunkRows = 256;                     // state.cpp:346
+constexpr int kMoePrefillSliceRows = 16384;                   // state.cpp:935 & layers.cpp wide MoE prefill slice
+
+// NVFP4 W4A4 two-term input plane staging (mirrors moe_a4_bytes in backends/cuda/kernels/moe_w4a4.cu:466-469).
+inline uint64_t moe_a4_stage_bytes(int rows, int k) {
+  if (rows <= 0 || k <= 0) return 0;
+  const uint64_t codes = uint64_t(kMoeA4Terms) * uint64_t(rows) * uint64_t(k / 2);
+  const uint64_t scales = uint64_t(kMoeA4Terms) * uint64_t(rows) * uint64_t(k / 16);
+  return align_up(codes, kBufferAlignBytes) + align_up(scales, kBufferAlignBytes) + uint64_t(rows) * sizeof(float);
+}
+
+// Q8 MMQ / block-weight MoE input staging (mirrors q8_a + q8_d + q8_s in state.cpp:372-375).
+inline uint64_t moe_q8_stage_bytes(uint64_t elems) {
+  if (elems == 0) return 0;
+  const uint64_t q8_a = align_up(elems, kBufferAlignBytes);
+  const uint64_t q8_d = align_up(((elems + 31) / 32) * sizeof(float), kBufferAlignBytes);
+  const uint64_t q8_s = align_up(((elems + 15) / 16) * sizeof(float), kBufferAlignBytes);
+  return q8_a + q8_d + q8_s;
+}
+
+inline uint64_t moe_bf16_stage_bytes(uint64_t elems) { return elems * sizeof(uint16_t); }
+
+// MoE input stage bytes for a single MoE leaf (mirrors moe_stage_size in state.cpp:348-380).
+// When expert_dtype is FLYX_DT_GGML_NVFP4 / FLYX_DT_NVFP4 (and !use_q8_mmq), prefill uses moe_a4_stage_bytes on
+// sm_120a (W4A4) vs chunk-256 bf16/q8; when expert_dtype is Q8_0/block MMQ (or unknown in synthetic layouts),
+// prefill uses moe_q8_stage_bytes over the full pass; decode uses bf16 over R rows.
+inline uint64_t moe_stage_bytes(int rows, int hidden, int top_k, int inter, bool prefill,
+                                flyx_dtype expert_dtype = FLYX_DT_GGML_Q8_0, bool force_q8_mmq = false) {
+  if (rows <= 0 || hidden <= 0 || top_k <= 0 || inter <= 0) return 0;
+  const uint64_t r = uint64_t(rows), h = uint64_t(hidden), tk = uint64_t(top_k), i = uint64_t(inter);
+  const uint64_t max_row_elems = std::max(h, tk * i);
+  if (!prefill || rows <= FLYX_MAX_ROWS) {
+    const uint64_t elems = r * max_row_elems;
+    return std::max(moe_bf16_stage_bytes(elems), moe_q8_stage_bytes(elems));
+  }
+  const bool is_nvfp4 = (expert_dtype == FLYX_DT_NVFP4 || expert_dtype == FLYX_DT_GGML_NVFP4);
+  if (is_nvfp4 && !force_q8_mmq) {
+    const uint64_t chunk = uint64_t(std::min(rows, kMoeDefaultChunkRows));
+    const uint64_t chunk_elems = chunk * max_row_elems;
+    const uint64_t a4 = std::max(moe_a4_stage_bytes(rows, hidden), moe_a4_stage_bytes(rows * top_k, inter));
+    return std::max({moe_bf16_stage_bytes(chunk_elems), moe_q8_stage_bytes(chunk_elems), a4});
+  }
+  const uint64_t pass_elems = r * max_row_elems;
+  const uint64_t chunk_bf16 = uint64_t(std::min(rows, kMoeDefaultChunkRows)) * max_row_elems;
+  return std::max(moe_bf16_stage_bytes(chunk_bf16), moe_q8_stage_bytes(pass_elems));
+}
+
+// MoE pairs + compacted tasks + task class counts (mirrors state.cpp:780,936-939 & kernels.cuh:2470-2479).
+inline uint64_t moe_pairs_and_tasks_bytes(int rows, int top_k) {
+  if (rows <= 0 || top_k <= 0) return 0;
+  const uint64_t pairs = uint64_t(rows) * uint64_t(top_k);
+  return align_up(pairs * sizeof(int32_t), kBufferAlignBytes) +
+         align_up(pairs * kMoeTaskBytes, kBufferAlignBytes) +
+         align_up(uint64_t(kMoeTaskClasses) * sizeof(int32_t), kBufferAlignBytes);
+}
+
+// Room for the compacted tasks of `pairs` (row, expert) pairs over n_experts, on any GPU (mirrors moe_task_room in
+// backends/cuda/kernels/moe_mxfp4_bf16.cu: a task a pair, or the bf16 MXFP4 passes' two classes, experts of up to 112
+// rows in tasks of 32 and the others in tasks of 128, where the GPU's table takes them).
+inline uint64_t moe_task_room_bound(int pairs, int n_experts) {
+  if (pairs <= 0) return 0;
+  const int k_max = std::min(n_experts, pairs);
+  const int tasks_of_32 = std::min(4 * k_max, pairs / 32 + k_max);
+  const int tasks_of_128 = pairs / 128 + std::min(n_experts, pairs / 113);
+  return uint64_t(std::max(pairs, tasks_of_32 + tasks_of_128));
+}
+
+// The expert formats of a model's routed MoE blocks that size their input stage (RowNeeds in
+// backends/cuda/runtime/state.cpp).
+struct MoeStageFormats {
+  bool mxfp4_only = false;   // every MoE block's experts MXFP4 (gpt-oss's): RowNeeds::moe_mxfp4
+  bool nvfp4 = false;        // NVFP4 experts in some block: chunks of 256 rows, a prompt pass's FP4 input planes
+  bool bf16_inputs = false;  // MXFP4 experts taking bf16 inputs (FLYX_ACT_BF16): RowNeeds::moe_bf16
+  bool pass_view = false;    // some block's kernels stage a whole chunk in bf16 (stage_pass_block: MXFP4 or bf16 experts)
+};
+
+// The MoE input stage of a prefill workspace of `rows` rows in the generic (non-compact) carve, every block's
+// largest (mirrors moe_stage_size in backends/cuda/runtime/state.cpp; a prompt pass's 8-bit inputs counted at a whole
+// pass's rows, the most moe_mmq_inputs asks).
+inline uint64_t generic_moe_stage_bytes(int rows, int hidden, int top_k, int inter, const MoeStageFormats& f) {
+  if (rows <= 0 || hidden <= 0 || top_k <= 0 || inter <= 0) return 0;
+  const uint64_t r = uint64_t(rows);
+  const uint64_t row_elems = std::max(uint64_t(hidden), uint64_t(top_k) * uint64_t(inter));
+  const uint64_t chunk = f.nvfp4 ? std::min<uint64_t>(r, kMoeDefaultChunkRows) : r;  // moe_chunk_rows
+  const uint64_t wide = f.pass_view ? chunk : std::min<uint64_t>(chunk, kMoeDefaultChunkRows);
+  uint64_t elems = wide * row_elems;
+  uint64_t a4 = 0;
+  if (f.nvfp4 && rows > FLYX_MAX_ROWS) {  // the FP4 planes (moe_nvfp4=2 on sm_120a), else the pass's bf16 rows
+    a4 = std::max(moe_a4_stage_bytes(rows, hidden), moe_a4_stage_bytes(rows * top_k, inter));
+    elems = std::max(elems, r * row_elems);
+  }
+  const uint64_t q8_elems = std::max(elems, r * row_elems);
+  const bool bf16_view = !f.mxfp4_only || f.nvfp4 || f.bf16_inputs;
+  return std::max({bf16_view ? moe_bf16_stage_bytes(elems) : 0, moe_q8_stage_bytes(q8_elems), a4});
+}
+
 // LoRA down-projection split-K partial buffer floats (mirrors lora_down_part_floats in gemm.cu:548).
 constexpr int kLoraSliceK = 256;
 inline int lora_down_part_floats(int n, int k, int rows = 1) {
@@ -268,6 +369,12 @@ struct GenericWorkspaceDims {
   // Hyper-connection residual streams (0: none).  Beside an MTP the backend stages GEMM inputs for at least this
   // many rows (state.cpp's scratch_rows): its draft projects the streams together, even past a pass of fewer rows.
   int hc_streams = 0;
+  // Routed MoE blocks (gpt-oss's): RowNeeds::moe_experts, moe_topk, moe_inter, lora_moe and the stage's formats.
+  int moe_experts = 0;
+  int moe_topk = 0;
+  int moe_inter = 0;
+  bool moe_lora = false;
+  MoeStageFormats moe_stage{};
 };
 
 // The rows a pass's GEMM staging holds (state.cpp's scratch_rows): its own, or the HC streams beside an MTP.
@@ -286,12 +393,26 @@ inline uint64_t generic_workspace_bytes(int rows, const GenericWorkspaceDims& d,
     off = align_up(off, kBufferAlignBytes) + align_up(d.decode_once_codes_bytes, kBufferAlignBytes) +
           align_up(d.decode_once_scales_bytes, kBufferAlignBytes);
   }
-  auto take_f = [&](uint64_t floats) {
-    if (floats == 0) return;
-    off = align_up(off, kBufferAlignBytes) + floats * sizeof(float);
+  auto take = [&](uint64_t bytes) {
+    if (bytes == 0) return;
+    off = align_up(off, kBufferAlignBytes) + bytes;
   };
+  auto take_f = [&](uint64_t floats) { take(floats * sizeof(float)); };
   if (d.lora > 0) take_f(r * uint64_t(d.lora));
   if (d.lora_part > 0) take_f(uint64_t(std::min(rows, 256)) * uint64_t(d.lora_part));
+  if (d.moe_experts > 0) {
+    const uint64_t pairs = r * uint64_t(d.moe_topk), inter = uint64_t(d.moe_inter);
+    take_f(r * uint64_t(d.hidden));  // the experts' summed rows (post_raw)
+    take(pairs * sizeof(int32_t));   // the routed experts' ids
+    if (d.moe_lora) take(pairs * sizeof(int32_t));
+    take_f(pairs);                                                // their weights
+    take_f(pairs * std::max(2 * inter, uint64_t(d.hidden)));      // gate|up's rows, then down's
+    take_f(pairs * inter);                                        // the activation's
+    take(pairs * sizeof(int32_t));                                // pairs
+    take(moe_task_room_bound(int(pairs), d.moe_experts) * kMoeTaskBytes);
+    take(uint64_t(kMoeTaskClasses) * sizeof(int32_t));
+    take(generic_moe_stage_bytes(rows, d.hidden, d.moe_topk, d.moe_inter, d.moe_stage));
+  }
 
   uint64_t slot_p = r * uint64_t(d.proj);
   if (d.has_mtp) slot_p = std::max(slot_p, af(uint64_t(scratch_rows) * 2 * d.hidden) + r * uint64_t(d.hidden));
@@ -367,67 +488,6 @@ inline uint64_t loop_control_gate_scratch_bytes(int rows, int loop_rank) {
   if (rows <= 0 || loop_rank <= 0) return 0;
   return uint64_t(kLoopControlGates) * uint64_t(std::min(rows, FLYX_MAX_ROWS)) *
          loop_control_row_floats(loop_rank) * sizeof(float);
-}
-
-// ---- MoE scratch (mirrors kernels.cuh:2470-2479, moe_w4a4.cu:466, state.cpp:348-380,936) ----
-
-constexpr int kMoeA4Terms = 2;                                // kernels.cuh:2539
-constexpr uint64_t kMoeTaskBytes = 3 * sizeof(int32_t);       // struct MoeTask { int expert, p0, nb; } (kernels.cuh:2470)
-constexpr int kMoeTaskClasses = 3;                            // kernels.cuh:2479
-constexpr int kMoeDefaultChunkRows = 256;                     // state.cpp:346
-constexpr int kMoePrefillSliceRows = 16384;                   // state.cpp:935 & layers.cpp wide MoE prefill slice
-
-// NVFP4 W4A4 two-term input plane staging (mirrors moe_a4_bytes in backends/cuda/kernels/moe_w4a4.cu:466-469).
-inline uint64_t moe_a4_stage_bytes(int rows, int k) {
-  if (rows <= 0 || k <= 0) return 0;
-  const uint64_t codes = uint64_t(kMoeA4Terms) * uint64_t(rows) * uint64_t(k / 2);
-  const uint64_t scales = uint64_t(kMoeA4Terms) * uint64_t(rows) * uint64_t(k / 16);
-  return align_up(codes, kBufferAlignBytes) + align_up(scales, kBufferAlignBytes) + uint64_t(rows) * sizeof(float);
-}
-
-// Q8 MMQ / block-weight MoE input staging (mirrors q8_a + q8_d + q8_s in state.cpp:372-375).
-inline uint64_t moe_q8_stage_bytes(uint64_t elems) {
-  if (elems == 0) return 0;
-  const uint64_t q8_a = align_up(elems, kBufferAlignBytes);
-  const uint64_t q8_d = align_up(((elems + 31) / 32) * sizeof(float), kBufferAlignBytes);
-  const uint64_t q8_s = align_up(((elems + 15) / 16) * sizeof(float), kBufferAlignBytes);
-  return q8_a + q8_d + q8_s;
-}
-
-inline uint64_t moe_bf16_stage_bytes(uint64_t elems) { return elems * sizeof(uint16_t); }
-
-// MoE input stage bytes for a single MoE leaf (mirrors moe_stage_size in state.cpp:348-380).
-// When expert_dtype is FLYX_DT_GGML_NVFP4 / FLYX_DT_NVFP4 (and !use_q8_mmq), prefill uses moe_a4_stage_bytes on
-// sm_120a (W4A4) vs chunk-256 bf16/q8; when expert_dtype is Q8_0/block MMQ (or unknown in synthetic layouts),
-// prefill uses moe_q8_stage_bytes over the full pass; decode uses bf16 over R rows.
-inline uint64_t moe_stage_bytes(int rows, int hidden, int top_k, int inter, bool prefill,
-                                flyx_dtype expert_dtype = FLYX_DT_GGML_Q8_0, bool force_q8_mmq = false) {
-  if (rows <= 0 || hidden <= 0 || top_k <= 0 || inter <= 0) return 0;
-  const uint64_t r = uint64_t(rows), h = uint64_t(hidden), tk = uint64_t(top_k), i = uint64_t(inter);
-  const uint64_t max_row_elems = std::max(h, tk * i);
-  if (!prefill || rows <= FLYX_MAX_ROWS) {
-    const uint64_t elems = r * max_row_elems;
-    return std::max(moe_bf16_stage_bytes(elems), moe_q8_stage_bytes(elems));
-  }
-  const bool is_nvfp4 = (expert_dtype == FLYX_DT_NVFP4 || expert_dtype == FLYX_DT_GGML_NVFP4);
-  if (is_nvfp4 && !force_q8_mmq) {
-    const uint64_t chunk = uint64_t(std::min(rows, kMoeDefaultChunkRows));
-    const uint64_t chunk_elems = chunk * max_row_elems;
-    const uint64_t a4 = std::max(moe_a4_stage_bytes(rows, hidden), moe_a4_stage_bytes(rows * top_k, inter));
-    return std::max({moe_bf16_stage_bytes(chunk_elems), moe_q8_stage_bytes(chunk_elems), a4});
-  }
-  const uint64_t pass_elems = r * max_row_elems;
-  const uint64_t chunk_bf16 = uint64_t(std::min(rows, kMoeDefaultChunkRows)) * max_row_elems;
-  return std::max(moe_bf16_stage_bytes(chunk_bf16), moe_q8_stage_bytes(pass_elems));
-}
-
-// MoE pairs + compacted tasks + task class counts (mirrors state.cpp:780,936-939 & kernels.cuh:2470-2479).
-inline uint64_t moe_pairs_and_tasks_bytes(int rows, int top_k) {
-  if (rows <= 0 || top_k <= 0) return 0;
-  const uint64_t pairs = uint64_t(rows) * uint64_t(top_k);
-  return align_up(pairs * sizeof(int32_t), kBufferAlignBytes) +
-         align_up(pairs * kMoeTaskBytes, kBufferAlignBytes) +
-         align_up(uint64_t(kMoeTaskClasses) * sizeof(int32_t), kBufferAlignBytes);
 }
 
 // Expected fraction of an expert group touched by `rows` uniformly routed rows (top_k of n_experts).
