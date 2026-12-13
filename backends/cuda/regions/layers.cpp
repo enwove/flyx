@@ -1910,15 +1910,19 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
     const MoeBlock& f = *ps.next_moe;
     const bf16* rb = f.router.round.b16 ? f.router.round.b16 : (f.router.round.f32 ? nullptr : f.router.w);
     if ((!rb && !f.router.round.f32) || f.n_experts < 1 || f.n_experts > 256 ||
-        f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK) ||
+        f.top_k < 1 || f.top_k > std::min(f.n_experts, kMoeRouteMaxTopK) || f.separate_gate_up ||
         !f.gate_up.q || !f.gate_up.s || !f.down.q || !f.down.s || f.gate_up.packed() || f.down.packed() ||
+        (!f.paged_groups.empty() && (!f.paged_group_bases_dev || f.paged_group_experts <= 0)) ||
         (mix && !f.res_query)) return;
     const SideStream& es = s->expert_side;
     CK(cudaEventRecord(es.fork, st));
     CK(cudaStreamWaitEvent(es.st, es.fork, 0));
     if (mix) {
       float* mixed = rv.b.moe_guess + f.n_experts;
-      attn_res_mix(rv.b.res_bank, ps.res->res_n, row, f.res_query, 1, 1, H, mixed, es.st);
+      if (ps.res->paged_rows)
+        attn_res_mix_ptrs(ps.res->paged_rows->res_ptrs, ps.res->res_n, row, f.res_query, 1, 1, H, mixed, es.st);
+      else
+        attn_res_mix(rv.b.res_bank, ps.res->res_n, row, f.res_query, 1, 1, H, mixed, es.st);
       CK(cudaEventRecord(s->expert_read, es.st));
       row = mixed;
     }
@@ -1926,7 +1930,18 @@ void rel_attn_layer(const Pass& ps, const RelAttnBlock& a, bool fused) {
                      f.router_bias, f.gating_sigmoid, f.n_experts, H, rv.b.moe_guess, es.st);
     if (!mix) CK(cudaEventRecord(s->expert_read, es.st));
     expert_read_pending = true;
-    moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, planes, ko.guess_k, es.st);
+    if (!f.paged_groups.empty()) {
+      const ExpertGroupTable gt_gu{f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off,
+                                   f.paged_gu_rs_off,       f.paged_group_experts,
+                                   int(f.paged_has_rs && f.gate_up.rs != nullptr)};
+      const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
+                                   f.paged_dn_rs_off,       f.paged_group_experts,
+                                   int(f.paged_has_rs && f.down.rs != nullptr)};
+      moe_prefetch_grouped(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, gt_gu, gt_dn,
+                           f.paged_all_resident ? nullptr : f.paged_resident_dev, planes, ko.guess_k, es.st);
+    } else {
+      moe_prefetch(rv.b.moe_guess, f.n_experts, f.top_k, H, f.inter, f.gate_up, f.down, planes, ko.guess_k, es.st);
+    }
     CK(cudaEventRecord(es.join, es.st));
     ps.res->expert_work = true;
   };

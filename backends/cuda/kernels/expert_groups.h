@@ -77,4 +77,10 @@ bool moe_grouped_mxfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K
 bool moe_separate_mmq_takes(const ExpertMat& gate, const ExpertMat& up, int rows, int top_k, int K,
                             const MoeScratch* sc, const Launch& L);
 
+// Paged-group L2 prefetch for NVFP4 experts (replaces raw contiguous moe_prefetch on paged layers so guessed experts
+// resolve through gt_gu/gt_dn instead of indexing past group 0; skips non-resident experts when `resident` is set).
+void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up,
+                          const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
+                          const uint8_t* resident, int planes, int guess_k, cudaStream_t st);
+
 }  // namespace flyx::cuda

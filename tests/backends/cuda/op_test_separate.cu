@@ -1146,9 +1146,64 @@ void separate_mmq_grouped_case(int dtype, int R, int I, bool gains) {
   }
 }
 
+void grouped_prefetch_case() {
+  constexpr int E = 10, G = 3, top_k = 4, H = 256, I = 128;
+  constexpr int groups = (E + G - 1) / G;
+  auto align256 = [](size_t v) { return (v + 255u) & ~size_t(255u); };
+  const size_t gu_q_exp = size_t(2 * I) * size_t(H) / 2;
+  const size_t gu_s_exp = size_t(2 * I) * size_t(H) / 16;
+  const size_t dn_q_exp = size_t(H) * size_t(I) / 2;
+  const size_t dn_s_exp = size_t(H) * size_t(I) / 16;
+  const size_t gu_q_off = 0;
+  const size_t gu_s_off = align256(size_t(G) * gu_q_exp);
+  const size_t dn_q_off = gu_s_off + align256(size_t(G) * gu_s_exp);
+  const size_t dn_s_off = dn_q_off + align256(size_t(G) * dn_q_exp);
+  const size_t grp_bytes = dn_s_off + align256(size_t(G) * dn_s_exp);
+
+  uint8_t* vram0 = dev<uint8_t>(grp_bytes);
+  CK(cudaMemset(vram0, 0x11, grp_bytes));
+  std::vector<uint8_t*> host_groups;
+  std::vector<const uint8_t*> bases_h(groups, nullptr);
+  bases_h[0] = vram0;
+  for (int g = 1; g < groups; ++g) {
+    uint8_t* h = nullptr;
+    CK(cudaHostAlloc(&h, grp_bytes, cudaHostAllocMapped));
+    std::memset(h, 0x22, grp_bytes);
+    host_groups.push_back(h);
+    void* dp = nullptr;
+    CK(cudaHostGetDevicePointer(&dp, h, 0));
+    bases_h[g] = static_cast<const uint8_t*>(dp);
+  }
+  const uint8_t** bases_d = dev<const uint8_t*>(groups);
+  CK(cudaMemcpy(bases_d, bases_h.data(), size_t(groups) * sizeof(const uint8_t*), cudaMemcpyHostToDevice));
+  std::vector<uint8_t> res_h(E, 0);
+  for (int e = 0; e < G; ++e) res_h[e] = 1;
+  uint8_t* res_d = dev<uint8_t>(E);
+  CK(cudaMemcpy(res_d, res_h.data(), E, cudaMemcpyHostToDevice));
+  std::vector<float> scores_h(E);
+  for (int e = 0; e < E; ++e) scores_h[e] = float(e) * 0.25f;
+  float* scores_d = dev<float>(E);
+  CK(cudaMemcpy(scores_d, scores_h.data(), size_t(E) * sizeof(float), cudaMemcpyHostToDevice));
+
+  ExpertMat gu{}, dn{};
+  gu.n_experts = E, gu.N = 2 * I, gu.q = vram0 + gu_q_off, gu.s = vram0 + gu_s_off;
+  dn.n_experts = E, dn.N = H, dn.q = vram0 + dn_q_off, dn.s = vram0 + dn_s_off;
+  const ExpertGroupTable gt_gu{bases_d, gu_q_off, gu_s_off, 0, G, 0};
+  const ExpertGroupTable gt_dn{bases_d, dn_q_off, dn_s_off, 0, G, 0};
+  moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, res_d, 5, 4, 0);
+  moe_prefetch_grouped(scores_d, E, top_k, H, I, gu, dn, gt_gu, gt_dn, nullptr, -1, 0, 0);
+  const bool ok = cudaDeviceSynchronize() == cudaSuccess;
+  std::printf("  %-4s moe_prefetch_grouped mixed VRAM/host + resident mask\n", ok ? "ok" : "FAIL");
+  if (!ok) ++g_fail;
+
+  for (uint8_t* h : host_groups) CK(cudaFreeHost(h));
+  for (void* p : std::initializer_list<void*>{vram0, bases_d, res_d, scores_d}) CK(cudaFree(p));
+}
+
 }  // namespace
 
 void test_moe_separate_gate_up() {
+  grouped_prefetch_case();
   for (const BlockType& bt : kBlockTypes)
     for (int R : {1, 4, 37})
       for (int I : {64, 128, 35}) separate_case(bt.dtype, R, I);

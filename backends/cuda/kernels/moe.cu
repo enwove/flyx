@@ -2598,16 +2598,20 @@ __global__ void k_l2_warm(L2Ranges r) {
   }
 }
 
-// An expert-major plane: one expert's bytes contiguous, per_expert of them.
+// An expert-major plane: one expert's bytes contiguous, per_expert of them (or grouped via group_base + group_off).
 struct PrefetchPlane {
-  const uint8_t* base;
-  size_t per_expert;
+  const uint8_t* base = nullptr;
+  const uint8_t* const* group_base = nullptr;
+  size_t group_off = 0;
+  size_t per_expert = 0;
+  int group_experts = 0;
 };
 
 // Many blocks: block (j, q) asks L2 for plane q of the expert whose score ranks j-th (higher
 // first, lower index on ties), a 16 KB piece a thread, so the requests go out at once.
-__global__ void __launch_bounds__(256) k_moe_prefetch_wide(const float* scores, int E, PrefetchPlane p0,
-                                                           PrefetchPlane p1, PrefetchPlane p2, PrefetchPlane p3) {
+__global__ void __launch_bounds__(256) k_moe_prefetch_wide(const float* scores, int E, const uint8_t* resident,
+                                                           PrefetchPlane p0, PrefetchPlane p1, PrefetchPlane p2,
+                                                           PrefetchPlane p3) {
   __shared__ float s_sc[256];
   __shared__ int s_e;
   const int tid = threadIdx.x, j = blockIdx.x;
@@ -2623,9 +2627,19 @@ __global__ void __launch_bounds__(256) k_moe_prefetch_wide(const float* scores, 
   __syncthreads();
   const int e = s_e;
   const PrefetchPlane pl = blockIdx.y == 0 ? p0 : blockIdx.y == 1 ? p1 : blockIdx.y == 2 ? p2 : p3;
-  if (e < 0 || !pl.base) return;
+  if (e < 0 || (!pl.base && !pl.group_base)) return;
+  if (resident && !resident[e]) return;
   constexpr size_t kPiece = 16384;
-  const uint8_t* a = pl.base + size_t(e) * pl.per_expert;
+  const uint8_t* a = nullptr;
+  if (pl.group_base && pl.group_experts > 0) {
+    const int grp = e / pl.group_experts;
+    const int le = e - grp * pl.group_experts;
+    const uint8_t* gbase = pl.group_base[grp];
+    if (!gbase) return;
+    a = gbase + pl.group_off + size_t(le) * pl.per_expert;
+  } else {
+    a = pl.base + size_t(e) * pl.per_expert;
+  }
   const size_t pieces = (pl.per_expert + kPiece - 1) / kPiece;
   for (size_t c = tid; c < pieces; c += blockDim.x) {
     const size_t off = c * kPiece;
@@ -2696,15 +2710,41 @@ void moe_prefetch(const float* scores, int E, int top_k, int H, int I, const Exp
       gate_up.packed() || down.packed()) return;
   const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
   const int mask = planes < 0 ? 15 : planes;
-  const PrefetchPlane none{nullptr, 0};
+  const PrefetchPlane none{};
   // For multi-row rounds (planes < 0) prefetch all top_k experts across all 4 planes with wide CTAs;
   // for single-row guesses (planes > 0) keep the best-scored guess_k experts (default 4).
   const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
   k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
-      scores, E, (mask & 1) ? PrefetchPlane{gate_up.q, gu_n * size_t(H) / 2} : none,
-      (mask & 2) ? PrefetchPlane{gate_up.s, gu_n * size_t(H) / 16} : none,
-      (mask & 4) ? PrefetchPlane{down.q, dn_n * size_t(I) / 2} : none,
-      (mask & 8) ? PrefetchPlane{down.s, dn_n * size_t(I) / 16} : none);
+      scores, E, nullptr,
+      (mask & 1) ? PrefetchPlane{gate_up.q, nullptr, 0, gu_n * size_t(H) / 2, 0} : none,
+      (mask & 2) ? PrefetchPlane{gate_up.s, nullptr, 0, gu_n * size_t(H) / 16, 0} : none,
+      (mask & 4) ? PrefetchPlane{down.q, nullptr, 0, dn_n * size_t(I) / 2, 0} : none,
+      (mask & 8) ? PrefetchPlane{down.s, nullptr, 0, dn_n * size_t(I) / 16, 0} : none);
+}
+
+void moe_prefetch_grouped(const float* scores, int E, int top_k, int H, int I, const ExpertMat& gate_up,
+                          const ExpertMat& down, const ExpertGroupTable& gt_gu, const ExpertGroupTable& gt_dn,
+                          const uint8_t* resident, int planes, int guess_k, cudaStream_t st) {
+  if (!sm90_or_newer() || !planes || !scores || E < 1 || E > 256 || top_k < 1 || top_k > std::min(E, kRouteTop) ||
+      gate_up.packed() || down.packed() || !gt_gu.group_base || gt_gu.group_experts <= 0 || !gt_dn.group_base ||
+      gt_dn.group_experts <= 0)
+    return;
+  const size_t gu_n = size_t(gate_up.N), dn_n = size_t(down.N);
+  const int mask = planes < 0 ? 15 : planes;
+  const PrefetchPlane none{};
+  const int k = planes < 0 ? top_k : (guess_k > 0 ? std::min(guess_k, top_k) : top_k);
+  k_moe_prefetch_wide<<<dim3(k, 4), 256, 0, st>>>(
+      scores, E, resident,
+      (mask & 1) ? PrefetchPlane{nullptr, gt_gu.group_base, gt_gu.data_off, gu_n * size_t(H) / 2, gt_gu.group_experts}
+                 : none,
+      (mask & 2) ? PrefetchPlane{nullptr, gt_gu.group_base, gt_gu.scales_off, gu_n * size_t(H) / 16,
+                                 gt_gu.group_experts}
+                 : none,
+      (mask & 4) ? PrefetchPlane{nullptr, gt_dn.group_base, gt_dn.data_off, dn_n * size_t(I) / 2, gt_dn.group_experts}
+                 : none,
+      (mask & 8) ? PrefetchPlane{nullptr, gt_dn.group_base, gt_dn.scales_off, dn_n * size_t(I) / 16,
+                                 gt_dn.group_experts}
+                 : none);
 }
 
 void moe_stage_q8(const float* x, int ldx, int K, int rows, const MoeScratch& sc, bool mins, cudaStream_t st) {
