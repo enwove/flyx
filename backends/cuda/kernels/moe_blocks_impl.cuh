@@ -271,6 +271,18 @@ __device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt,
     e -= g * gt.group_experts;
   }
 }
+// ... and of the activation's expert biases (MoeAct::bias [E, 2 I], gpt-oss's gate|up biases): their rows are the
+// layer's experts', so where the table makes e its group's own index they are read from the group's first expert on.
+template <bool MACT>
+__device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt, int& e, const uint8_t* __restrict__& W,
+                                                     const uint16_t* __restrict__& D, const float* __restrict__& RS,
+                                                     MoeAct& mact, int I) {
+  const int layer_e = e;
+  resolve_expert_group(gt, e, W, D, RS);
+  if constexpr (MACT) {
+    if (mact.bias) mact.bias += size_t(layer_e - e) * 2 * I;
+  }
+}
 
 struct EmptyLocal {};
 
@@ -312,14 +324,14 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
       nb = 1;
       pids[0] = by;
       rids[0] = IS_DOWN ? by : 0;
-      resolve_expert_group(gt, e, W, D, RS);
+      resolve_expert_group<MACT>(gt, e, W, D, RS, mact, I_or_H);
     } else {
       const int tid_y = int(blockIdx.x);
       if (tid_y >= *n_tasks) return;
       const MoeTask tk = tasks[tid_y];
       e = tk.expert;
       nb = tk.nb;
-      resolve_expert_group(gt, e, W, D, RS);
+      resolve_expert_group<MACT>(gt, e, W, D, RS, mact, I_or_H);
       if (nb == 1) {
         const int pid = __ldg(pairs + tk.p0);
         pids[0] = pid;
@@ -375,7 +387,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
     if constexpr (UnitLocalType<F>::custom || EXPLICIT_CONFIG) F::unit_tables(T, local);
     else F::tables(T, local);
     __syncthreads();  // the block's rows (s_pids, s_rids), and its tables
-    resolve_expert_group(gt, e, W, D, RS);
+    resolve_expert_group<MACT>(gt, e, W, D, RS, mact, I_or_H);
 
     if constexpr (EXPLICIT_CONFIG && !DIRECT_R1) {
       if (nb == 1) {

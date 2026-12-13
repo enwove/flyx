@@ -3491,18 +3491,22 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     const ExpertGroupTable gt_dn{f.paged_group_bases_dev, f.paged_dn_data_off, f.paged_dn_scales_off,
                                  f.paged_dn_rs_off,       f.paged_group_experts,
                                  int(f.paged_has_rs && f.down.rs != nullptr)};
-    // tables: the uniform groups' ExpertGroupTable reads every expert (no biases, no adapters).  A gate|up matrix's
-    // grouped kernels take it (can_grouped); a separately stored gate and up each run GEMMs of their own (sep_table),
-    // and down's grouped kernels take it either way.
-    const bool tables =
-        !f.act.bias && !f.down_b && !f.lora && f.paged_group_bases_dev && f.paged_group_experts > 0;
+    // tables: the uniform groups' ExpertGroupTable reads every expert (no adapters).  A gate|up matrix's grouped
+    // kernels take it (can_grouped); a separately stored gate and up each run GEMMs of their own (sep_table), and
+    // down's grouped kernels take it either way.  Expert biases (gpt-oss's) are the layer's experts', read by their
+    // ids: the grouped dp4a GEMMs alone take them, over all the experts at once (never a gather's copies, a hybrid's
+    // rounds or a bank, whose ids are slots), the others' layers run the per-group loop below.
+    const bool biased = f.act.bias || f.down_b;
+    const bool tables = !f.lora && f.paged_group_bases_dev && f.paged_group_experts > 0;
     const bool can_grouped = tables && !f.separate_gate_up;
     const bool gu_dp4a = can_grouped && moe_grouped_dp4a_takes(f.gate_up, R, K, H, msc, L);
     const bool dn_dp4a = tables && moe_grouped_dp4a_takes(f.down, R, K, I, msc, L);
-    const bool gu_nvfp4 = !gu_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L);
-    const bool dn_nvfp4 = !dn_dp4a && tables && moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
-    const bool gu_blocks = !gu_dp4a && !gu_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.gate_up, R, K, H, msc, L);
-    const bool dn_blocks = !dn_dp4a && !dn_nvfp4 && tables && moe_grouped_blocks_takes(f.down, R, K, I, msc, L);
+    const bool gu_nvfp4 = !biased && !gu_dp4a && can_grouped && moe_grouped_nvfp4_takes(f.gate_up, R, K, H, msc, L);
+    const bool dn_nvfp4 = !biased && !dn_dp4a && tables && moe_grouped_nvfp4_takes(f.down, R, K, I, msc, L);
+    const bool gu_blocks =
+        !biased && !gu_dp4a && !gu_nvfp4 && can_grouped && moe_grouped_blocks_takes(f.gate_up, R, K, H, msc, L);
+    const bool dn_blocks =
+        !biased && !dn_dp4a && !dn_nvfp4 && tables && moe_grouped_blocks_takes(f.down, R, K, I, msc, L);
     const ExpertGroupTable gt_up{f.paged_group_bases_dev, f.paged_up_data_off, f.paged_up_scales_off,
                                  f.paged_up_rs_off,       f.paged_group_experts,
                                  int(f.paged_has_rs && f.up.rs != nullptr)};
@@ -3510,7 +3514,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // NVFP4 matrix as their view in rounds of 8-bit inputs), every chunk's rows staged in 8 bits (else the a16h
     // kernels, which read no table); otherwise the per-group bank loop on each group's own pointers.
     auto sep_table = [&](const ExpertMat& w, int rows) {
-      if (!tables || !msc || !msc->q8_a) return false;
+      if (!tables || biased || !msc || !msc->q8_a) return false;
       const bool takes = (!w.packed() && w.q) ? moe_grouped_dp4a_takes(w, rows, K, H, msc, L)
                                               : moe_grouped_blocks_takes(w, rows, K, H, msc, L);
       const size_t chunk_rows = size_t(std::min(rows, std::max(1, msc->chunk_rows)));
@@ -3572,11 +3576,11 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                           (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, R, K, H, msc, L);
       const bool q8_in = round_q8 || pre_q8;
       const int M = R * K;
-      const bool gather_ok = ps.round && !ps.probe_routes && R >= 1 && R <= rv.b.gather_rows && !f.paged_all_resident &&
-                             !f.paged_any_cpu_compute && !f.paged_any_pageable_cold && f.paged_resident_dev &&
-                             f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gathered && s->m->opt.expert_overlap &&
-                             s->gather_side.st && st == s->st && M <= E && M <= kGatherPlanPairs &&
-                             (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
+      const bool gather_ok = !biased && ps.round && !ps.probe_routes && R >= 1 && R <= rv.b.gather_rows &&
+                             !f.paged_all_resident && !f.paged_any_cpu_compute && !f.paged_any_pageable_cold &&
+                             f.paged_resident_dev && f.paged_group_hosts_dev && rv.b.gather_slot && rv.b.gathered &&
+                             s->m->opt.expert_overlap && s->gather_side.st && st == s->st && M <= E &&
+                             M <= kGatherPlanPairs && (R > 1 ? f.paged_gather_multi : f.paged_gather_r1);
       if (gather_ok) {
         gather_plan(rv.b.moe_idx, M, f.paged_resident_dev, E, M, rv.b.gather_ids, rv.b.gather_slot, st);
         auto make_copies = [&](const ExpertMat& tmpl, size_t data_off, size_t scales_off, size_t rs_off,
@@ -3640,7 +3644,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       } else {
         // The pageable stage patches only the GPU base table. The CPU uses the independent
         // host table and per-expert cpu_ok mask, which excludes every staged group.
-        const bool hybrid = !f.lora && hybrid_round(ps, f, msc, cold_plan);
+        const bool hybrid = !biased && !f.lora && hybrid_round(ps, f, msc, cold_plan);
         const bool hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
         const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc, cold_plan);
         if (hybrid) {
@@ -3674,7 +3678,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
                          moe_situ_exact(L, R, f.gate_up));
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
-                                moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, false}, false);
+                                moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, false}, false, f.down_b);
         }
       }
     } else if (sep_hybrid) {
@@ -3772,7 +3776,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             // The per-group loop reads the pointers of the last rebind, which a round may not see: a captured round of
             // a table type keeps its graph across base swaps (bind_weights layer_indirected), and a round's pageable
             // groups are staged into the table alone (stage_pageable_decode_experts).  Such rounds refuse.
-            if (ps.round && tables &&
+            if (ps.round && tables && !biased &&
                 ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
                  (paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
               throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
@@ -3824,7 +3828,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         }
         if (dn_dp4a) {
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc,
-                                L, nullptr, /*grouped=*/0, {BankRange{}, false}, false);
+                                L, nullptr, /*grouped=*/0, {BankRange{}, false}, false, f.down_b);
         } else if (dn_nvfp4) {
           moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
                                       msc, L, /*grouped=*/0);
