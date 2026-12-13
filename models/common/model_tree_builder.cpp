@@ -1199,7 +1199,7 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           add_hv_use(st, co.pending[size_t(V) - 1], hv_hidden, ctx, Access::read);
         }
         add_tap_uses(st, V, true, ctx);
-        if (ctx.is_last_slice && head_w >= 0) {
+        if ((ctx.is_last_slice || has_post_norm_tap) && head_w >= 0) {
           add_use_or_cpu(st, split, {head_w, 0, head_weight_bytes, Access::read, 0, 0, 0, 0}, true);
         }
         if (ctx.is_last_slice) add_embed_read(st, split, head_embed_read, ctx.rows);

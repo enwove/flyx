@@ -606,6 +606,9 @@ RegressionSummary compare_mode_a_vs_manifest_cpp(const std::string& label, const
     }
     for (const auto& [oname, glist] : gu) {
       if (ru.find(oname) == ru.end()) {
+        // Known fix: layer_by_layer head steps with a post-norm tap read head weights (output_norm / output_hc)
+        // on every slice, not only the last slice.
+        if (gs.kind == StepKind::head && oname == "head") continue;
         ++s.unexpected_diffs;
         s.notes.push_back(label + " step " + std::to_string(i) + " extra use of " + oname);
       }

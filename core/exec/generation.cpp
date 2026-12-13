@@ -358,8 +358,8 @@ bool Generation::admit(bool wait) {
     // The whole prompt is reused: no pass runs, so nothing below would publish this session's plan before the replayed
     // head, the read, the prompt-end checkpoint and the first round.  The backend's bound plan is whatever the last
     // request published, possibly another session's of another K/V geometry (a fresh FLYX_PAGED_KV_OFF session's
-    // R_home has none of this OWNER session's K/V homes), and Engine::ensure_decode_resource_plan sees only that some
-    // decode plan is active.  Bind this session and settle its own R_home(n_) first: the allocator keys its bound
+    // decode layout has none of this OWNER session's K/V homes), and Engine::ensure_decode_resource_plan sees only that some
+    // decode plan is active.  Bind this session and settle its own decode_layout(n_) first: the allocator keys its bound
     // state by the binding's geometry and capacity, so the same session's replay again is its fast path (no publish),
     // and finish_prefill's own unified_ensure_decode_home then is too.
     // (No replay_head: the request falls back to a prefill below, whose passes bind and publish as any other.)
@@ -987,7 +987,7 @@ bool Generation::finish_prefill() {
   {
     std::string dec_err;
     // Prefill released each visit's K/V after its visit; the checkpoint below and every round read
-    // them again. Transition to the canonical steady decode layout R_home(n_) via the unified loop
+    // them again. Transition to the canonical steady decode layout(n_) via the unified loop
     // (or legacy ensure_decode_resource_plan when unified loop is inactive) so its cost rides in prefill_ms.
     if (unified_active_) {
       if (result_.usage.reused_tokens < n_) {
@@ -1626,8 +1626,8 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
       // Bucket-crossing replans are drained cleanly in Generation::round() when in_flight_ == 0.
       const int64_t dec_pos =
           unified_decode_bucket_pos_ > 0 ? unified_decode_bucket_pos_ : static_cast<int64_t>(s_->tokens().size());
-      // Always query R_home with canonical decode rows=1 so speculative width changes (DSpark 1..7, lookup 3..15)
-      // hit home_cache_ + PlanAllocator already_active in microseconds with zero weight moves or Gate 4 drift.
+      // Always query decode layout with canonical decode rows=1 so speculative width changes (DSpark 1..7, lookup 3..15)
+      // hit decode_layout_cache_ + PlanAllocator already_active in microseconds with zero weight moves or Gate 4 drift.
       const plan::WorkBatch dec_work = unified_work_batch(1, dec_pos, true);
       const exec::PreparedStep prep = unified_loop_.prepare_step(dec_work);
       if (!prep.ok) {
@@ -2081,7 +2081,7 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
       max_exp = std::max(max_exp, prep.plan.layers[li].resident_experts);
     }
     if (min_exp == INT32_MAX) min_exp = 0;
-    log::info("flyx: unified decode R_home (pos=%lld, kv=%s, cold=%s): %d/%d dense, experts/layer %d..%d, "
+    log::info("flyx: unified decode layout (pos=%lld, kv=%s, cold=%s): %d/%d dense, experts/layer %d..%d, "
               "held=%.1f MiB, plan=%.1f ms, alloc=%.1f ms",
               (long long)live_pos,
               unified_decode_kv_label(prep.plan.kv_indexed,
@@ -2200,20 +2200,20 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     }
 
     // Plan once across the whole remaining prompt (e.g. 32K or 128K) so multi-pass chunked prefill never
-    // ping-pongs back to R_home between chunks.  The solve binds its real first pass (prefill_passes.h), checked with
+    // ping-pongs back to decode layout between chunks.  The solve binds its real first pass (prefill_passes.h), checked with
     // the whole cover first: a first pass narrower than the plan's (a cut, the backend's limit or --prefill-chunk)
     // is bound alone, never the plan's width first and the pass's again.
     const int remaining = std::max(1, n_ - pos_);
     plan::WorkBatch work = unified_work_batch(remaining, pos_, false);
     work.prefill_passes = unified_prefill_inputs(align);
     // Verbose only, and only this generation's first prefill solve (unified_prefill_plan_ still unset): the planner's
-    // home-cache counters around the call, so the log below can say whether the R_home seeded at load was hit. This
+    // home-cache counters around the call, so the log below can say whether the decode layout seeded at load was hit. This
     // runs in the caller's resource_plan_mu_ critical section, as every solve does, so the plain counters cannot
     // move under the reads and no other solve interleaves the delta; nothing is read on any other step.
     const plan::UnifiedPlanner* const home_planner =
         (e_->options().verbose && !unified_prefill_plan_.ok) ? unified_loop_.context().planner : nullptr;
-    const uint64_t home_hits_before = home_planner ? home_planner->home_cache_hits() : 0;
-    const uint64_t home_misses_before = home_planner ? home_planner->home_cache_misses() : 0;
+    const uint64_t home_hits_before = home_planner ? home_planner->decode_layout_cache_hits() : 0;
+    const uint64_t home_misses_before = home_planner ? home_planner->decode_layout_cache_misses() : 0;
     const exec::PreparedStep prep = unified_loop_.prepare_step(work, read_limits);
     result_.plan_ms += prep.plan_ms;
     if (!prep.ok) {
@@ -2229,19 +2229,19 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     if (e_->options().verbose) {
       const auto& sh = prep.plan.shape;
       const std::string home_tail =
-          home_planner ? (" | home_cache_dhit=" + std::to_string(home_planner->home_cache_hits() - home_hits_before) +
-                          " home_cache_dmiss=" +
-                          std::to_string(home_planner->home_cache_misses() - home_misses_before) + " wide_hit=" +
+          home_planner ? (" | decode_cache_hit=" + std::to_string(home_planner->decode_layout_cache_hits() - home_hits_before) +
+                          " decode_cache_miss=" +
+                          std::to_string(home_planner->decode_layout_cache_misses() - home_misses_before) + " wide_hit=" +
                           std::to_string(prep.plan.cache_hit ? 1 : 0))
                        : std::string{};
       log::info("flyx: unified plan (rows=%d, pos=%lld): pass_rows=%d order=%s sub_rows=%d cache_hit=%d | "
-                "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_home=%.1f ms | held=%.1f MiB | "
+                "plan=%.1f ms alloc=%.1f ms | est move_in=%.1f exec=%.1f move_to_decode=%.1f ms | held=%.1f MiB | "
                 "passes=%d width=%d first=%d | walk_pull=%d walk_stage=%d solver_walks=%zu "
                 "probe_pull=%d probe_stage=%d probe_walks=%zu probe_truncated=%d probe_won_in_solver=%d%s",
                 remaining, (long long)pos_, prep.passes->planned_pass(),
                 sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
                 prep.plan.cache_hit ? 1 : 0, prep.plan_ms, prep.allocate_ms, prep.plan.move_in_ms, prep.plan.exec_ms,
-                prep.plan.move_home_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20),
+                prep.plan.move_to_decode_ms, double(prep.plan.held_peak_bytes) / double(1ull << 20),
                 prep.passes->passes(), prep.passes->width(), prep.passes->first().rows,
                 prep.plan.walk_plan.pull_ahead, prep.plan.walk_plan.stage_ahead,
                 prep.plan.prefill_solver_walks_evaluated, prep.plan.prefill_depth_probe_pull,

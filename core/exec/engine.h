@@ -569,11 +569,21 @@ class Engine {
   // The load's own pass size, of which wider passes join whole ones (prefill_end): where a prompt's passes end in a
   // pass of a round's rows or fewer (a round's bits, numerics.md: K) goes by it, whatever width the passes join to.
   int prefill_base() const { return unmerged_chunk_ ? unmerged_chunk_ : prefill_chunk_; }
-  // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), used only to
-  // bound automatic pass sizing. User-requested widths are validated against the opened model's
-  // abilities instead (plan::user_prefill_width_refused).
+  // The device's launch-grid ceiling (flyx_device_info::max_prefill_rows; 0 = unlimited), bounded by the
+  // opened backend model's pass-by-pass launch limit (flyx_backend_abilities::prefill_launch_rows) once open.
+  // Used to bound automatic pass sizing; user-requested widths are validated via plan::user_prefill_width_refused.
   int backend_max_prefill_rows() const {
-    return device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
+    int cap = device_.max_prefill_rows > 0 ? device_.max_prefill_rows : INT32_MAX;
+    if (api_ && bm_ && api_->backend_abilities) {
+      if (cached_prefill_launch_bm_ != bm_) {
+        flyx_backend_abilities ab{};
+        cached_prefill_launch_rows_ =
+            (api_->backend_abilities(bm_, &ab) == 0 && ab.prefill_launch_rows > 0) ? int(ab.prefill_launch_rows) : 0;
+        cached_prefill_launch_bm_ = bm_;
+      }
+      if (cached_prefill_launch_rows_ > 0) cap = std::min(cap, cached_prefill_launch_rows_);
+    }
+    return cap;
   }
   // Where a pass from `pos` ends: at most `most` rows (0: prefill_chunk()), whole passes of prefill_base() joined.
   int prefill_end(int pos, int tokens, int next_cut, int most = 0) const;
@@ -1427,9 +1437,9 @@ class Engine {
   // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, for both load paths.
   bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
   bool time_bound_load_rounds(std::string* err);
-  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved R_home layout (<1 ms, zero dummy
+  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved decode layout (<1 ms, zero dummy
   // calibration passes); RoundCosts::observe() refines every round's exact latency online during real generation.
-  bool seed_unified_round_costs(const plan::UnifiedPlan& r_home, const interfaces::ResourceManifest& manifest,
+  bool seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                 std::string* err);
   void refresh_cold_layer_caps();
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
@@ -1493,6 +1503,8 @@ class Engine {
   bool roomy_ = false;
   std::unique_ptr<interfaces::Model> model_;          // the file as blocks, with the drafters in use
   flyx_bmodel* bm_ = nullptr;
+  mutable const flyx_bmodel* cached_prefill_launch_bm_ = nullptr;
+  mutable int cached_prefill_launch_rows_ = 0;
   int prefill_align_ = 1, prefill_chunk_ = 1024;
   mutable std::atomic<int> per_request_forced_rows_{0};  // bench per-request forced width (0: none), see above
   bool has_full_width_sample_ = true;

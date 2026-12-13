@@ -3,9 +3,9 @@
 //
 // Design invariants:
 //   - One planner for every step (prefill, continuation prefill, chunked prefill, decode, speculative verify).
-//   - No output-length horizon heuristics: every step prices transition from current layout -> P -> R_home(post_ctx),
-//     where R_home(post_ctx) is the canonical steady-state 2D decode layout for the context after this step.
-//   - Steady decode steps where current layout == R_home hit the fast-path cache in microseconds (0 moves, 0 walk).
+//   - No output-length horizon heuristics: every step prices transition from current layout -> P -> decode_layout(post_ctx),
+//     where decode_layout(post_ctx) is the canonical steady-state 2D decode layout for the context after this step.
+//   - Steady decode steps where current layout == decode layout hit the fast-path cache in microseconds (0 moves, 0 walk).
 //   - Pure C++ in core/plan: knows no model family, no backend internals, and no wall clock.
 #pragma once
 
@@ -109,8 +109,8 @@ struct RuntimeStateSnapshot {
   // Resident weight keys of the previous steady decode layout (already valid in shared-pool high_zone or
   // tail_preload), used for physics-derived swap hysteresis when prompt expert heat refreshes decode residency.
   std::unordered_set<uint64_t> prev_decode_resident_keys;
-  // Optional steady-state decode budgets for R_home so wide prefill solves R_home against the exact decode budget.
-  std::optional<PrefillBudgets> home_budgets;
+  // Optional steady-state decode budgets for decode layout so wide prefill solves decode layout against the exact decode budget.
+  std::optional<PrefillBudgets> decode_budgets;
   // Shared weights the backend actually holds on the device right now (ActiveWeightLayout), where move-in pricing
   // reads each object's source (ResidencySolverInput::move_in_source). nullptr = unknown. Immutable and shared, so
   // snapshots copy it for free.
@@ -127,7 +127,7 @@ struct RuntimeStateSnapshot {
 struct UnifiedPlan {
   bool ok = false;
   std::string error;
-  bool is_steady_home = false;
+  bool is_decode_layout = false;
   bool cache_hit = false;
   bool kv_indexed = false;  // true when steady decode uses KV indexer (e.g. 2-bit Strata) + sparse global KV refine
   uint64_t layout_hash = 0;
@@ -159,16 +159,16 @@ struct UnifiedPlan {
   MoveInCost move_in;
   double move_in_ms = 0.0;
   double exec_ms = 0.0;
-  double move_home_ms = 0.0;
+  double move_to_decode_ms = 0.0;
   double total_cost_ms = 0.0;
   // Explicit origin, set once at construction and carried by every copy (caches, pass projections): true only for a
   // plan built from PlanRequest::hand_plan_override (all-default rules included), false for every automatic plan
-  // (steady R_home, stay-at-home, a solver winner).  Never inferred from `hand_plan`'s content: an automatic winner
+  // (steady decode layout, stay-at-home, a solver winner).  Never inferred from `hand_plan`'s content: an automatic winner
   // may carry an exported hand_plan (rules, default_keep) that is a serialization of its walk, not a manual plan.
   bool manual_origin = false;
   // Automatic wide-solver search statistics for this plan's request (PrefillSearchPolicy below). Scope: only
   // solve_prefill_residency walks of the automatic wide candidates in plan() -- never the analytical shape ranker,
-  // stay-at-home walks/quotes, the steady R_home solve, or a hand plan (all three keep their defaults on the steady,
+  // stay-at-home walks/quotes, the steady decode layout solve, or a hand plan (all three keep their defaults on the steady,
   // manual and short-prompt early exits, which never consult the policy). prefill_solver_walks_evaluated counts
   // every solver walk spent by this call (the main search and, when it runs, the depth probe below). A wide cache
   // hit spent none, so it reports 0 here and 0 probe walks (cache_hit distinguishes it); every other statistic
@@ -201,21 +201,21 @@ using EstimateWorkForStepFn =
     std::function<StepWorkEstimate(const interfaces::ResourceManifest&, int step_idx, int rows, int64_t ctx_pos)>;
 using BudgetForShapeQueryFn = std::function<std::optional<PrefillBudgets>(const HandPlanShape&)>;
 
-// How many steady decode rounds each one-time move an R_home solve weighs must pay itself back over (unit: decode
-// rounds of R_home's width).  Each prices one choice against a per-round saving:
+// How many steady decode rounds each one-time move a decode layout solve weighs must pay itself back over (unit: decode
+// rounds of decode layout's width).  Each prices one choice against a per-round saving:
 //   expert_swap_rounds: replace an expert group the previous decode layout holds by a hotter host one (its reload
 //     against the cold reads saved each round);
 //   kv_pin_rounds: pin an indexed K/V plane rather than stage it (VMM map/unmap/access of its granules against the
 //     staging saved each round);
 //   kv_switch_rounds: flip Exact <-> Indexed in steady decode (moving the live K/V against the round time saved).
 // The defaults are the planner's long-standing values.  Any value < 1 is refused (UnifiedPlan::error), never clamped.
-// R_home and wide plans are cached per policy: one priced under a policy is never served under another.
-struct HomeAmortization {
+// decode layout and wide plans are cached per policy: one priced under a policy is never served under another.
+struct DecodeLayoutAmortization {
   int expert_swap_rounds = 64;
   int kv_pin_rounds = 256;
   int kv_switch_rounds = 64;
   bool valid() const { return expert_swap_rounds >= 1 && kv_pin_rounds >= 1 && kv_switch_rounds >= 1; }
-  bool operator==(const HomeAmortization&) const = default;
+  bool operator==(const DecodeLayoutAmortization&) const = default;
 };
 
 // The automatic wide (prefill) solver's search domain and walk budgets for one plan() call: value semantics, carried
@@ -225,7 +225,7 @@ struct HomeAmortization {
 // and shape by the solver -- no winner-only depth refinement and no depth pruning in the planner. max_seed_walks
 // is the solver's per-seed knapsack cap (production 14; 0 reads as the solver default). max_walks is one budget
 // shared by every solver batch of the call (first batch, ranked retry, min_shape_rows rounds): 0 = unlimited.
-// The steady R_home solve, hand plans and the short-prompt stay-at-home exit never read this policy.
+// The steady decode layout solve, hand plans and the short-prompt stay-at-home exit never read this policy.
 // Only the default policy (== PrefillSearchPolicy{}) with no PlanRequest::candidate_shapes adds one heuristic probe
 // after that search, which runs whole and unchanged first: when its winner's quote exposes transfer time and
 // propose_deeper_prefill_depth (residency_solver.h) replays a deeper (pull, stage) faster on that winner's walk, one
@@ -261,7 +261,7 @@ struct PlanRequest {
   const HandPlan* hand_plan_override = nullptr;  // optional --resource-plan-file or --shape-* hand plan
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
-  HomeAmortization amortization;  // R_home's payback horizons (decode rounds)
+  DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
   PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets (value semantics, tail)
 };
 
@@ -294,30 +294,30 @@ RebalanceEval evaluate_mid_decode_rebalance(
 
 class UnifiedPlanner {
  public:
-  // Solve (or hit cache for) the canonical steady-state 2D decode layout R_home at `post_ctx`.
+  // Solve (or hit cache for) the canonical steady-state 2D decode layout at `post_ctx`.
   // Pure walk-based 2D optimization: keeps height (dense + KV + recurrent + drafter) resident first,
   // then fills remaining VRAM width-wise across expert_group leaves, assigning cold groups to
   // ObjectLocation::host_compute (CPU) or ObjectLocation::host_read (GPU direct PCIe).
-  // Set `use_cache = false` for read-only speculative/preview solves so home_cache_ is never polluted.
-  UnifiedPlan solve_steady_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
+  // Set `use_cache = false` for read-only speculative/preview solves so decode_layout_cache_ is never polluted.
+  UnifiedPlan solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache = true);
 
   // Main unified entry point:
-  //   min [ move(state.current -> P) + exec(P, work) + move(P -> R_home(post_ctx)) ]
-  // Returns cached R_home in microseconds on steady decode rounds when state already matches R_home.
+  //   min [ move(state.current -> P) + exec(P, work) + move(P -> decode_layout(post_ctx)) ]
+  // Returns cached decode layout in microseconds on steady decode rounds when state already matches decode layout.
   UnifiedPlan plan(const PlanRequest& req);
 
-  // Drop cached R_home and solved wide plans (e.g., after model reload or option change).
+  // Drop cached decode layout and solved wide plans (e.g., after model reload or option change).
   void clear_cache();
 
-  uint64_t home_cache_hits() const { return home_cache_hits_; }
-  uint64_t home_cache_misses() const { return home_cache_misses_; }
+  uint64_t decode_layout_cache_hits() const { return decode_layout_cache_hits_; }
+  uint64_t decode_layout_cache_misses() const { return decode_layout_cache_misses_; }
   uint64_t wide_cache_hits() const { return wide_cache_hits_; }
   uint64_t wide_cache_misses() const { return wide_cache_misses_; }
   // Geometry pointers resolved by content (one per new pointer, never one a round).
   uint64_t kv_geometry_resolutions() const { return kv_geometries_.resolutions(); }
 
  private:
-  struct HomeCacheKey {
+  struct DecodeLayoutCacheKey {
     int64_t ctx_bucket = 0;
     int64_t max_ctx = 0;
     uint64_t device_budget = 0;
@@ -325,7 +325,7 @@ class UnifiedPlanner {
     uint64_t ram_budget = 0;
     // The hardware prices the solve reads.  speeds_version (HardwareSpeeds::version) moves at every probe seed and at
     // >= 15% drift of a rate online calibration moves; price_revision is not read, so calibration inside that band
-    // never re-solves R_home.  rates: one log-scale bucket per rate (filled in solve_steady_layout), each its own
+    // never re-solves decode layout.  rates: one log-scale bucket per rate (filled in solve_decode_layout), each its own
     // slot, the calibrated ones read at their value at the last version bump.  Tables (GEMM anchors, DDR contention
     // curve, cold layer caps) are not hashed per round: they change only with a version bump.
     static constexpr size_t kRateCount = 21;
@@ -337,12 +337,12 @@ class UnifiedPlanner {
     std::array<int32_t, kRateCount> rates{};
     uint64_t speeds_vmm_granule = 0;
     uint64_t held_granule = 0;
-    HomeAmortization amortization;
+    DecodeLayoutAmortization amortization;
     uint32_t active_classes_mask = 0;
     uint64_t session_id = 0;
-    // The bound session's K/V geometry (canonical, held): R_home's manifests are sized on it, its layout_hash is not.
+    // The bound session's K/V geometry (canonical, held): decode layout's manifests are sized on it, its layout_hash is not.
     KvGeometryKey kv_geometry;
-    // The request geometry's own price (not the canonical geometry's, which may hold an older quote): R_home's step
+    // The request geometry's own price (not the canonical geometry's, which may hold an older quote): decode layout's step
     // time bills the hosted caches' fetches by it.
     KvGeometryPrice kv_price;
     bool kv_fp8 = true;
@@ -359,10 +359,10 @@ class UnifiedPlanner {
     int expert_group_size = 8;
     uint64_t expert_heat_version = 0;
     uint64_t prev_decode_resident_hash = 0;
-    bool operator==(const HomeCacheKey&) const = default;
+    bool operator==(const DecodeLayoutCacheKey&) const = default;
   };
-  struct HomeCacheKeyHash {
-    size_t operator()(const HomeCacheKey& k) const noexcept;
+  struct DecodeLayoutCacheKeyHash {
+    size_t operator()(const DecodeLayoutCacheKey& k) const noexcept;
   };
 
   // Where a wide request's passes end (WorkBatch::prefill_passes), compared whole: the cuts it holds (cut_count of
@@ -387,13 +387,13 @@ class UnifiedPlanner {
   };
 
   // A wide plan is reused only for the same work at the same place: its manifests stamp absolute positions
-  // (ResourceStep::pos_begin), so the exact start and session are part of the key; steady decode keeps home_cache_.
+  // (ResourceStep::pos_begin), so the exact start and session are part of the key; steady decode keeps decode_layout_cache_.
   struct WideCacheKey {
     int rows = 0;
     int64_t pos_begin = 0;
     uint64_t session_id = 0;
-    KvGeometryKey kv_geometry;  // the bound session's K/V geometry (canonical, held), as HomeCacheKey's
-    KvGeometryPrice kv_price;   // its price (the request's own), as HomeCacheKey's: the passes bill hosted fetches
+    KvGeometryKey kv_geometry;  // the bound session's K/V geometry (canonical, held), as DecodeLayoutCacheKey's
+    KvGeometryPrice kv_price;   // its price (the request's own), as DecodeLayoutCacheKey's: the passes bill hosted fetches
     int64_t max_ctx = 0;
     uint64_t home_hash = 0;
     uint64_t speeds_version = 0;   // HardwareSpeeds::version: the replanning signal (>= 15% drift)
@@ -430,10 +430,10 @@ class UnifiedPlanner {
   };
   static constexpr size_t kWideCacheCap = 64;  // exact positions make entries per request: bound the memory they hold
 
-  std::unordered_map<HomeCacheKey, UnifiedPlan, HomeCacheKeyHash> home_cache_;
+  std::unordered_map<DecodeLayoutCacheKey, UnifiedPlan, DecodeLayoutCacheKeyHash> decode_layout_cache_;
   std::unordered_map<WideCacheKey, WideCacheEntry, WideCacheKeyHash> wide_cache_;
-  uint64_t home_cache_hits_ = 0;
-  uint64_t home_cache_misses_ = 0;
+  uint64_t decode_layout_cache_hits_ = 0;
+  uint64_t decode_layout_cache_misses_ = 0;
   uint64_t wide_cache_hits_ = 0;
   uint64_t wide_cache_misses_ = 0;
   KvGeometryInterner kv_geometries_;  // the cache keys' geometry identities (cleared with the caches)

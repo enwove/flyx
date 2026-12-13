@@ -45,7 +45,7 @@
 //     selection once in ResourceManifest::kv_indexers, on its layer's steps only (plain attention beside it none), the
 //     in-place K/V reads past the dense prefix; ExactStepWorkModel's price of a step (flat past the dense prefix, the
 //     stamp what prices, a 2-bit draft still Strata's) and calibration's helpers; cheaper than the same model without
-//     its selection past the dense prefix and equal before it, through UnifiedPlanner's R_home and plan(); a hosted
+//     its selection past the dense prefix and equal before it, through UnifiedPlanner's decode layout and plan(); a hosted
 //     cache's quote (SessionKvGeometry::hosted_*_row_bytes) billed once for the model past the dense prefix only,
 //     never a layout change.
 //
@@ -1349,10 +1349,30 @@ void check_refusals(const std::string& m, const Qwen4Trunk& t, const ModuleNode&
       check(!q.refused(), m + ": rows_cap binds a hosted ring only (paged caches take a wider pass): " + q.reason());
       break;
     }
-  // The request.
+  // The request: layer_by_layer is accepted and slices sub-batches against rows_cap and HC norm carry.
   ManifestRequest r = req;
   r.order = ManifestOrder::layer_by_layer;
-  refused_by("layer_by_layer", r, opts, "layer_by_layer");
+  const int pass_w = r.pass_rows > 0 ? std::min(r.pass_rows, r.rows) : r.rows;
+  r.sub_rows = std::max(1, pass_w / 2);
+  {
+    const Qwen4Manifest q_lbl = generate_qwen4_manifest(tree, t, r, opts);
+    check(!q_lbl.refused(), m + ": layer_by_layer accepted: " + q_lbl.reason());
+    check(!q_lbl.gen.manifest.steps.empty(), m + ": layer_by_layer emits steps");
+    if (t.hc) {
+      const Qwen4Manifest q_pbp = generate_qwen4_manifest(tree, t, req, opts);
+      check(q_lbl.hc_pass_carry_bytes < q_pbp.hc_pass_carry_bytes,
+            m + ": layer_by_layer sizes hc_norm at sub_rows (strictly smaller carry than pass_by_pass)");
+    }
+    for (const TrunkLayer& L : t.layers) {
+      if (!L.attention || !L.qsa) continue;
+      const Geometry narrow = session(t, kTinyCtx, KvHome::paged, FLYX_MAX_ROWS, r.sub_rows);
+      const Qwen4Manifest q_sub =
+          generate_qwen4_manifest(tree, t, bound(r, with_home(narrow, L.kv_cache, KvHome::hosted_qsa)), opts);
+      check(!q_sub.refused(), m + ": hosted QSA accepts layer_by_layer when sub_rows <= rows_cap < pass: " +
+                                  q_sub.reason());
+      break;
+    }
+  }
   r = req;
   r.speculation = true;
   refused_by("speculation", r, opts, "speculation");
@@ -1740,7 +1760,7 @@ bool stamps_match(const Qwen4Trunk& t, const Qwen4Manifest& q, bool kv_fp8, int*
 // ExactStepWorkModel's step price against the kernel's count (flat in the context past the dense prefix; the stamp is
 // what prices: twice the kept groups the wider read, no stamp the dense read, a 2-bit draft Strata's price) and against
 // calibration's helpers; the same model without its selection (its attention blocks' indexer off, the manifest
-// stripped) dearer past the dense prefix and equal before it, step by step and through UnifiedPlanner's R_home and
+// stripped) dearer past the dense prefix and equal before it, step by step and through UnifiedPlanner's decode layout and
 // plan(); a hosted cache's quote billed once for the model, for rows past the dense prefix only, a price and never a
 // layout.
 void check_native_pricing(const std::string& m, const flyx_model_desc& d, const std::vector<flyx_node>& program,
@@ -1949,7 +1969,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
                    "K/V read than the same model without its selection");
   }
 
-  // Through the production planner (R_home and plan()): a fresh UnifiedPlanner a solve, the work model's callback.
+  // Through the production planner (decode layout and plan()): a fresh UnifiedPlanner a solve, the work model's callback.
   const plan::HardwareSpeeds speeds = plan::HardwareSpeeds::conservative_defaults();
   const plan::BuildManifestForRequestFn build = [&](const ManifestRequest& mr) {
     return generate_qwen4_manifest(tree, t, mr, ManifestGenOptions{}).gen.manifest;
@@ -1976,7 +1996,7 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
       return plan::PrefillBudgets{kNativeBudget, kNativeBudget, kNativeBudget};
     };
     r.model_name = "qwen4exp";
-    return steady ? planner.solve_steady_layout(r, w.post_ctx()) : planner.plan(r);
+    return steady ? planner.solve_decode_layout(r, w.post_ctx()) : planner.plan(r);
   };
   auto decode_work = [&](int64_t visible) {
     plan::WorkBatch w;
@@ -2001,16 +2021,16 @@ void check_native_pricing(const std::string& m, const flyx_model_desc& d, const 
     const plan::UnifiedPlan den = solve(paged, false, decode_work(late), true);
     const plan::UnifiedPlan nat0 = solve(paged, true, decode_work(dense_end - 1), true);
     const plan::UnifiedPlan den0 = solve(paged, false, decode_work(dense_end - 1), true);
-    std::printf("  %s: group %lld keep %lld (dense prefix %lld): R_home round at %lld %.6f ms, without the selection "
+    std::printf("  %s: group %lld keep %lld (dense prefix %lld): decode layout round at %lld %.6f ms, without the selection "
                 "%.6f ms; at %lld %.6f / %.6f ms\n",
                 at.c_str(), (long long)rule.group, (long long)rule.keep, (long long)dense_end, (long long)late,
                 nat.exec_ms, den.exec_ms, (long long)(dense_end - 1), nat0.exec_ms, den0.exec_ms);
     check(nat.ok && den.ok && nat0.ok && den0.ok,
-          at + ": R_home solves on the manifests: " + nat.error + den.error + nat0.error + den0.error);
+          at + ": decode layout solves on the manifests: " + nat.error + den.error + nat0.error + den0.error);
     check(nat.ok && den.ok && nat.exec_ms < den.exec_ms,
-          at + ": R_home's round past the dense prefix is cheaper with the selection than without it");
+          at + ": decode layout's round past the dense prefix is cheaper with the selection than without it");
     check(nat0.ok && den0.ok && close_to(nat0.exec_ms, den0.exec_ms),
-          at + ": R_home's round up to the dense prefix's end is the dense round's price");
+          at + ": decode layout's round up to the dense prefix's end is the dense round's price");
     const plan::UnifiedPlan pn = solve(paged, true, prompt_work(16, late - 16), false);
     const plan::UnifiedPlan pd = solve(paged, false, prompt_work(16, late - 16), false);
     check(pn.ok && pd.ok && pn.total_cost_ms < pd.total_cost_ms,

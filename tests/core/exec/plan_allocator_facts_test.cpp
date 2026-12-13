@@ -946,7 +946,7 @@ void test_steady_decode_no_budget_query() {
 }
 
 // A steady decode layout names every object's host tier (device-only rows lent with HOST_NONE): bound as the
-// planner's own, under its hash, so the planner's steady fast path (active hash == R_home's) holds from round 2 on.
+// planner's own, under its hash, so the planner's steady fast path (active hash == decode layout's) holds from round 2 on.
 void test_decode_explicit_tiers_keep_planner_hash() {
   Fixture f;
   const Ids ids = tiny_ids();

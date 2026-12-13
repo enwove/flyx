@@ -67,7 +67,7 @@ struct PrefillPricingInputs {
   BudgetForShapeFn budget_for_shape;
   PrefillBudgets budgets;
   HostTierFacts facts;  // the session's host-tier facts; the sets it points to must outlive the pricing
-  // The decode layout resumed after the prompt's last pass (R_home's resident keys) and its held peak.  nullptr or
+  // The decode layout resumed after the prompt's last pass (decode layout's resident keys) and its held peak.  nullptr or
   // empty: decode does not resume here, no return home is priced.
   const std::unordered_set<uint64_t>* decode_resident_keys = nullptr;
   uint64_t decode_held_peak_bytes = 0;

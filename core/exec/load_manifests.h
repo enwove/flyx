@@ -80,7 +80,12 @@ inline LoadManifests build_load_manifests(const interfaces::ManifestRequest& pri
   if (lbl_sub_rows > 0) {
     interfaces::ManifestRequest lbl_req = primary;
     lbl_req.order = interfaces::ManifestOrder::layer_by_layer;
-    lbl_req.sub_rows = lbl_sub_rows;
+    // A layer-by-layer pass can span up to the session context (past pass_by_pass's single-launch row cap),
+    // so reserve row_result / feature_tap VAs for the full context width while slicing sub-passes at lbl_sub_rows.
+    const int lbl_rows = int(std::min<int64_t>(std::max<int64_t>(primary.context, primary.rows), INT32_MAX));
+    lbl_req.rows = lbl_rows;
+    lbl_req.pass_rows = lbl_rows;
+    lbl_req.sub_rows = std::min(lbl_sub_rows, lbl_rows);
     out.lbl = build(lbl_req);
     if (!manifest_stated(out.lbl)) {
       out.lbl_refusal = manifest_unstated_reason(out.lbl);

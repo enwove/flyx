@@ -703,7 +703,12 @@ void check_route(const std::string& name, Opened& o, int64_t ctx, bool kv_fp8, i
     ManifestRequest r = prefill(good, 64, 64, 0);
     r.order = ManifestOrder::layer_by_layer;
     r.sub_rows = 16;
-    check_refused(name + " layer by layer", route(name + " layer by layer", o, r).manifest);
+    const ResourceManifest m = route(name + " layer by layer", o, r).manifest;
+    const size_t L = o.trunk.layers.size();
+    const size_t want_steps = 4 + L * 4 + (o.trunk.has_post_norm_tap ? 4 : 1);
+    check(m.refusal.empty() && !m.objects.empty() && m.steps.size() == want_steps,
+          name + " layer by layer: stated with " + std::to_string(want_steps) + " steps (got " +
+              std::to_string(m.steps.size()) + ", refusal='" + m.refusal + "')");
   }
   {
     ManifestGenOptions leaf;

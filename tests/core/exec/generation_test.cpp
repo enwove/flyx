@@ -2785,7 +2785,7 @@ void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_
 // unified loop bound the session, so replay_head, the read and the first rounds ran on the other session's plan.  The
 // CPU reference carries no K/V geometry, so the stale plan here is the other session's prefill pass (a request
 // cancelled after its first pass never returns to decode): at replay_head the allocator must have published this
-// session's R_home (the decode phase), and the replay must still be a replay with fresh's tokens.
+// session's decode layout (the decode phase), and the replay must still be a replay with fresh's tokens.
 const Engine* g_rb_engine = nullptr;
 const flyx_backend_api* g_rb_cpu = nullptr;
 int g_rb_replays = 0;

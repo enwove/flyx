@@ -50,7 +50,7 @@ inline plan::WorkBatch unified_session_work_batch(plan::WorkBatch work,
   return unified_session_work_batch(std::move(work), geometry != nullptr, session_capacity);
 }
 
-// The verbose decode R_home label: an explicit FLYX_PAGED_KV_OFF geometry (paged_kv_off()) runs the backend layout's
+// The verbose decode layout label: an explicit FLYX_PAGED_KV_OFF geometry (paged_kv_off()) runs the backend layout's
 // own private method under OFF, so neither "strata" nor "exact" describes it; every other geometry keeps the label
 // it had.
 inline const char* unified_decode_kv_label(bool kv_indexed, bool paged_kv_off) {

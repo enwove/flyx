@@ -512,9 +512,9 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
       b->ple_ids = static_cast<int*>(alloc(across_layers(size_t(n.ple_heads) * sizeof(int))));
     }
     if (n.hc_streams) {
-      b->hc_wide = f(size_t(R) * n.hc_streams * H);
+      b->hc_wide = carry_floats(size_t(n.hc_streams) * H);
       b->hc_norm = f(size_t(R) * n.hc_streams * H);
-      b->hc_inject = f(size_t(R) * n.hc_streams);
+      b->hc_inject = carry_floats(size_t(n.hc_streams));
     }
     if (n.feats && !paged_taps) b->feats = carry_floats(n.feats);  // DFlash2/DSpark taps live in feature_tap when paged
     if (n.per_layer) b->pli = carry_floats(n.per_layer);  // every layer reads its slice
@@ -727,6 +727,8 @@ RowBufs layer_major_slot(const flyx_bmodel* m, const LayerMajor& lm, const RowBu
   if (b.feats) v.feats = b.feats + j * R * size_t(n.feats);
   if (b.pli) v.pli = b.pli + j * R * size_t(n.per_layer);
   if (b.ple_ids) v.ple_ids = b.ple_ids + j * R * size_t(n.ple_heads);
+  if (b.hc_wide) v.hc_wide = b.hc_wide + j * R * size_t(n.hc_streams) * H;
+  if (b.hc_inject) v.hc_inject = b.hc_inject + j * R * size_t(n.hc_streams);
   if (b.loop_msg) v.loop_msg = b.loop_msg + j * size_t(4) * R * H;
   return v;
 }

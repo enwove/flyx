@@ -2442,7 +2442,32 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       paged::probe_packed_weight_bytes(m, &probed_objects);
       effective_plan.objects = probed_objects.data();
     }
-    m->paged->load_plan(&effective_plan, preserve_resident_kv);
+    // On prefill (phase 0), bound speculative decode high-zone retention to live VRAM headroom so wide prefill passes
+    // that intentionally shed resident experts actually release enough VRAM for carried prefill buffers (hc_wide/norm).
+    size_t phase0_pool_ceiling = std::numeric_limits<size_t>::max();
+    size_t phase0_need_outside = 0;
+    if (plan->phase == 0u && plan->rows > 0) {
+      const int pass_r = (plan->pass_rows > 0 && plan->pass_rows < plan->rows) ? plan->pass_rows : plan->rows;
+      LayerMajor lm{};
+      if (plan->order == 1 && plan->sub_rows > 0 && pass_r > plan->sub_rows) {
+        lm.res_depth = std::max(m->need.max_bank, 1);
+        lm.prelude_depth = std::max(m->need.max_bank, 1);
+        lm.loop_depth = std::max(m->need.max_bank, 1);
+        lm = prefill_layout(m, pass_r, plan->sub_rows, lm);
+      }
+      const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
+      const size_t carried_ws = (prefill_carried_bytes(m, pass_r, lm, nullptr) + gran - 1) / gran * gran;
+      size_t fr_before = 0, tot_before = 0;
+      if (gpu_memory(&fr_before, &tot_before)) {
+        size_t reserve = device_reserve_floor();
+        if (m->opt.wddm_budget || m->skeleton_mode || !m->opt.layer_residency.empty() || m->paged)
+          reserve = wddm_budget_reserve(fr_before, reserve);
+        phase0_need_outside = reserve + carried_ws + (size_t(128) << 20);
+        const size_t cur_pool = m->paged->device_pool().created_bytes();
+        phase0_pool_ceiling = (fr_before + cur_pool > phase0_need_outside) ? (fr_before + cur_pool - phase0_need_outside) : 0;
+      }
+    }
+    m->paged->load_plan(&effective_plan, preserve_resident_kv, phase0_pool_ceiling);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
       // Shared phase pool VA relocated on growth: invalidate any captured decode graphs holding the old base.
@@ -2462,11 +2487,13 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (plan->out_active_classes_mask) {
       *plan->out_active_classes_mask = m->paged->active_classes_mask();
     }
-    // In decode (phase 1), trim excess idle pages left over from prefill workspace/streaming so decode KV & graphs
-    // have full VRAM room while resident weight pins stay untouched.
+    // In decode (phase 1) and prefill (phase 0), trim excess idle pages so carried prefill buffers, pending
+    // sessions (seq_new), KV & decode graphs see full free VRAM while resident weight pins stay untouched.
     if (plan->phase == 1u && m->paged) {
       m->paged->device_pool().trim(0);
       paged::take_pageable_stage(m);
+    } else if (plan->phase == 0u && m->paged && m->paged->device_pool().free_bytes() > 0) {
+      m->paged->device_pool().trim(0);
     }
     const auto pub_t4 = std::chrono::steady_clock::now();
     if (m->verbose && (plan->phase == 0u || plan->phase == 1u)) {

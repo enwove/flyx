@@ -3762,6 +3762,97 @@ void test_load_reads(const std::string& dir) {
   }
 }
 
+// Qwen4 layer_by_layer prefill + 2D offload (dense layer + MoE expert streaming, PLE fixed on disk):
+// verifies Gate 2 (fused == fusion=0) and Gate 4 (plain, DFlash2 with post-norm tap, HC-MTP, and prefix reuse
+// all match pass_by_pass bit-for-bit).
+void test_layer_by_layer(const std::string& dir, bool fused) {
+  const std::string model_path = dir + "/qwen4exp_parent.gguf";
+  const std::string tag = fused ? "qwen4exp lbl fused" : "qwen4exp lbl unfused";
+  auto make_opts = [&](const std::string& drafter, std::vector<std::string> dfiles) {
+    EngineOptions opt;
+    opt.backend = "cuda";
+    opt.backend_options = fused ? "head_cert=0,index_prec=fp32" : "head_cert=0,index_prec=fp32,fusion=0";
+    opt.max_ctx = 512;
+    opt.prefill_chunk = 384;
+    opt.ple_placement = FLYX_PLE_DISK;
+    opt.drafter = drafter;
+    opt.drafter_files = std::move(dfiles);
+    return opt;
+  };
+
+  Engine ref_eng;
+  load_or_throw(ref_eng, model_path, make_opts("none", {}), tag + " ref load");
+  const int vocab = ref_eng.model().desc().vocab;
+  std::vector<int32_t> prompt(320);
+  for (size_t i = 0; i < prompt.size(); ++i) prompt[i] = int32_t((i * 7919 + 17) % size_t(vocab - 2));
+  std::vector<int32_t> extended = prompt;
+  for (int i = 0; i < 64; ++i) extended.push_back(int32_t((size_t(i + 320) * 7919 + 17) % size_t(vocab - 2)));
+
+  const auto want_greedy = fresh_generate(ref_eng, make_text_req(prompt, 12, false));
+  const auto want_sampled = fresh_generate(ref_eng, make_text_req(prompt, 12, true));
+  std::vector<int32_t> want_cont;
+  {
+    Session s(&ref_eng);
+    std::string err;
+    require(s.init(&err), tag + " ref cont init: " + err);
+    (void)run_generate(ref_eng, s, make_text_req(prompt, 4, false));
+    want_cont = run_generate(ref_eng, s, make_text_req(extended, 8, false));
+  }
+  require(want_greedy.size() == 12 && want_sampled.size() == 12 && want_cont.size() == 8, tag + " ref token counts");
+
+  struct LblCase {
+    std::string name;
+    std::string drafter;
+    std::vector<std::string> dfiles;
+    bool stream_2d;
+  };
+  const std::vector<LblCase> cases = {
+      {"plain_lbl", "none", {}, false},
+      {"plain_lbl_2d", "none", {}, true},
+      {"dflash2_lbl", "dflash2", {dir + "/qwen4exp_dflash2.gguf"}, false},
+      {"mtp_lbl", "mtp", {dir + "/qwen4exp_mtp_full.gguf"}, false},
+  };
+  for (const LblCase& c : cases) {
+    Engine eng;
+    load_or_throw(eng, model_path, make_opts(c.drafter, c.dfiles), tag + "/" + c.name + " load");
+    ForcedShape fs;
+    fs.width = 384;
+    fs.order = interfaces::PrefillOrder::layer_by_layer;
+    fs.sub_rows = 128;
+    fs.decode = DecodeLayout::return_to_default;
+    if (c.stream_2d) {
+      ResidencyFacts rf;
+      std::string rf_err;
+      require(eng.shape_executor().residency_facts(&rf, &rf_err), tag + "/" + c.name + " residency_facts: " + rf_err);
+      if (!rf.current.empty()) {
+        fs.layers = rf.current;
+        // Stream the last two target layers' dense weights and shed experts to 1/layer (2D offload).
+        int streamed = 0;
+        for (int li = int(fs.layers.size()) - 2; li >= 1; --li) {
+          if (streamed < 2) {
+            fs.layers[size_t(li)].dense_on_device = false;
+            ++streamed;
+          }
+          if (fs.layers[size_t(li)].resident_experts > 1) fs.layers[size_t(li)].resident_experts = 1;
+        }
+      }
+    }
+    std::string err;
+    require(eng.set_forced_shape(fs, &err), tag + "/" + c.name + " set_forced_shape: " + err);
+    check(fresh_generate(eng, make_text_req(prompt, 12, false)) == want_greedy,
+          tag + "/" + c.name + " greedy == pass_by_pass");
+    check(fresh_generate(eng, make_text_req(prompt, 12, true)) == want_sampled,
+          tag + "/" + c.name + " sampled == pass_by_pass");
+    {
+      Session s(&eng);
+      require(s.init(&err), tag + "/" + c.name + " cont init: " + err);
+      (void)run_generate(eng, s, make_text_req(prompt, 4, false));
+      const auto got_cont = run_generate(eng, s, make_text_req(extended, 8, false));
+      check(got_cont == want_cont, tag + "/" + c.name + " continuation == pass_by_pass");
+    }
+  }
+}
+
 }  // namespace
 int main(int argc, char** argv) {
   if (argc < 2 || argc > 4) return 2;
@@ -3779,7 +3870,8 @@ int main(int argc, char** argv) {
   const bool qsa_only = argc == 4 && std::string(argv[3]) == "qsa-layout";
   const bool reads_only = argc == 4 && std::string(argv[3]) == "load-reads";
   const bool ple_only = argc == 4 && std::string(argv[3]) == "ple-long";
-  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only && !reads_only && !ple_only) return 2;
+  const bool lbl_only = argc == 4 && std::string(argv[3]) == "layer-by-layer";
+  if (argc == 4 && std::string(argv[3]) != "unfused" && !qsa_only && !reads_only && !ple_only && !lbl_only) return 2;
   const bool fused = argc < 4;
   try {
     const std::string dir = argv[1];
@@ -3791,6 +3883,12 @@ int main(int argc, char** argv) {
       if (backend != "cuda") return 2;
       test_ple_long_passes(dir, true);
       return flyx::test::finish("qwen4exp PLE long passes");
+    }
+    if (lbl_only) {
+      if (backend != "cuda") return 2;
+      test_layer_by_layer(dir, true);
+      test_layer_by_layer(dir, false);
+      return flyx::test::finish("qwen4exp layer_by_layer");
     }
     if (reads_only) {
       if (backend != "cuda") return 2;
@@ -3824,6 +3922,7 @@ int main(int argc, char** argv) {
       test_qsa_layout_and_lag(dir, fused);
       test_qsa_host(dir, fused);
       test_ple_long_passes(dir, fused);
+      test_layer_by_layer(dir, fused);
     }
     test_qwen4_family(dir, backend, fused);
     test_qwen4_batch(dir, backend, fused);

@@ -392,6 +392,7 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
       runs.push_back(n);
     } else if (n.kind == FLYX_NODE_TAP) {
       ++t.program_taps;
+      if ((n.arg1 & FLYX_TAP_NORMED) != 0) t.has_post_norm_tap = true;
     } else if (n.kind == FLYX_NODE_CONTEXT) {
       ++t.program_contexts;
     } else {
@@ -727,8 +728,13 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
   if (t.head_tied) root.children.back().weights[0].embed_read = interfaces::EmbedRead::whole_table;
   if (desc && t.has_drafter) {
     ModuleNode dr;
-    if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr))
+    if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr)) {
+      if (t.has_post_norm_tap) {
+        dr.inputs.push_back({"post_norm_tap", interfaces::HiddenVector{t.hidden, FLYX_DT_F32}, ObjectKind::feature_tap,
+                             false, int(t.layers.size()) * 2 + 1});
+      }
       root.children.push_back(std::move(dr));
+    }
   }
   return root;
 }
@@ -810,10 +816,11 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
     if (reason.empty()) reason = why;
   };
   const bool decode = req.phase == ManifestPhase::decode;
+  const bool lbl = !decode && req.order == ManifestOrder::layer_by_layer;
   const std::string ctx = std::to_string(req.context);
   const int pass = decode ? req.round_rows : req.pass_rows > 0 ? std::min(req.pass_rows, req.rows) : req.rows;
+  const int slice = (lbl && req.sub_rows > 0 && req.sub_rows < pass) ? req.sub_rows : pass;
 
-  if (req.order != ManifestOrder::pass_by_pass) refuse("layer_by_layer order is not enabled for Qwen4");
   if (opts.granularity != StepGranularity::layer_visit)
     refuse("Mode B (leaf steps): the backend's step hook does not split Qwen4's mixer and FFN steps");
   if (req.speculation && !trunk.has_drafter) refuse("speculation: no drafter is declared (no-spec only)");
@@ -871,9 +878,9 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
         case interfaces::KvHome::hosted_qsa:
           home = Qwen4KvHome::hosted_qsa;
           if (!L.qsa) refuse(at + ": a hosted QSA cache on attention without an indexer");
-          // The backend runs a wider pass in pieces of the cache's ring (max_pass_rows): one step would not be one.
-          if (!decode && pass > g->rows_cap)
-            refuse(at + ": prefill passes of " + std::to_string(pass) + " rows past its hosted ring (rows_cap " +
+          // The backend runs a wider pass in pieces of the cache's ring (max_pass_rows / sub_rows): one step would not be one.
+          if (!decode && slice > g->rows_cap)
+            refuse(at + ": prefill passes of " + std::to_string(slice) + " rows past its hosted ring (rows_cap " +
                    std::to_string(g->rows_cap) + ")");
           break;
         case interfaces::KvHome::tiered:
@@ -887,8 +894,9 @@ Qwen4Manifest generate_qwen4_manifest(const ModuleNode& tree, const Qwen4Trunk& 
   }
 
   if (trunk.hc) {
-    const uint64_t r = u(pass), wide = u(trunk.streams) * u(trunk.hidden);
-    out.hc_pass_carry_bytes = 2 * a256(r * wide * sizeof(float)) + a256(r * u(trunk.streams) * sizeof(float));
+    const uint64_t r_wide = u(pass), r_norm = u(slice), wide = u(trunk.streams) * u(trunk.hidden);
+    out.hc_pass_carry_bytes = a256(r_wide * wide * sizeof(float)) + a256(r_norm * wide * sizeof(float)) +
+                              a256(r_wide * u(trunk.streams) * sizeof(float));
   }
   out.estimates = {
       "workspace: the generic carve priced from the description (row_needs mirrored; q8 from weight activations, glu "

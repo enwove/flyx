@@ -798,6 +798,29 @@ bool last_row_head(const flyx_node& nd, const Block* blk) {
   return nd.kind == FLYX_NODE_RUN && blk && nd.arg0 && std::holds_alternative<HeadBlock>(*blk);
 }
 
+bool head_hc_collapse(const flyx_node& nd, const Block* blk) {
+  if (nd.kind != FLYX_NODE_RUN || !blk) return false;
+  const auto* hc = std::get_if<HcBlock>(blk);
+  return hc && hc->phase == FLYX_HC_COLLAPSE;
+}
+
+// When a head span holds only an output_hc COLLAPSE lead and a last-row HeadBlock (no post-norm tap or res_mix
+// reading collapsed x on earlier sub-passes), COLLAPSE also runs on the last sub-pass alone, matching
+// model_tree_builder.cpp's single-slice head step.
+bool span_skips_collapse_before_last(const flyx_plan* p, const StepSpan& sp) {
+  if (sp.kind != FLYX_RES_STEP_HEAD) return false;
+  bool has_last_head = false;
+  for (size_t i = sp.begin; i < sp.end; ++i) {
+    if (last_row_head(p->nodes[i], p->block[i])) {
+      has_last_head = true;
+      continue;
+    }
+    if (head_hc_collapse(p->nodes[i], p->block[i])) continue;
+    return false;
+  }
+  return has_last_head;
+}
+
 // Layer-major: each span over the sub-passes in turn, one step a sub-pass any of its nodes runs in, at the widest carve
 // of the nodes it runs there.  The layer-major refusal's topologies (layer_major_model_takes) are refused here again:
 // a pass of them is not written for sub-passes, whatever chose it.
@@ -806,15 +829,14 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
   const size_t nodes = ps.p->nodes.size();
   for (size_t i = 0; i < nodes; ++i) {
     const Block* blk = ps.p->block[i];
-    if (ps.p->nodes[i].kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<HcBlock>(*blk) || std::holds_alternative<PleBlock>(*blk) ||
-         std::holds_alternative<PerLayerInputBlock>(*blk)))
-      throw std::logic_error("cuda: a layer-major pass over hyper-connections, PLE or per-layer inputs");
+    if (ps.p->nodes[i].kind == FLYX_NODE_RUN && blk && std::holds_alternative<PerLayerInputBlock>(*blk))
+      throw std::logic_error("cuda: a layer-major pass over per-layer inputs");
   }
   PrefillSteps out = plan_prefill_steps(m, ps.p, 0, nodes);
   const int subs = int(sub.size());
   for (size_t k = 0; k < out.plan.spans.size(); ++k) {
     const StepSpan& sp = out.plan.spans[k];
+    const bool skip_collapse = span_skips_collapse_before_last(ps.p, sp);
     for (size_t i = sp.begin; i < sp.end; ++i)
       if (m->offload && ps.p->nodes[i].kind == FLYX_NODE_RUN && m->offload->wraps_node(size_t(ps.p->nodes[i].block)))
         ++out.leased[k];
@@ -825,7 +847,10 @@ PrefillSteps layer_major_prefill_steps(const Pass& ps, const std::vector<Pass>& 
       size_t need = 0;
       bool runs = false;
       for (size_t i = sp.begin; i < sp.end; ++i) {
-        if (last_row_head(ps.p->nodes[i], ps.p->block[i]) && j + 1 != subs) continue;
+        if ((last_row_head(ps.p->nodes[i], ps.p->block[i]) ||
+             (skip_collapse && head_hc_collapse(ps.p->nodes[i], ps.p->block[i]))) &&
+            j + 1 != subs)
+          continue;
         runs = true;
         need = std::max(need, node_op(m, ps.p->nodes[i], ps.p->block[i], sub[size_t(j)].rows, ps.rows).bytes);
       }
@@ -1329,7 +1354,12 @@ void forward_layer_major(const Pass& ps) {
         const paged::StepNeed& need = take_need(steps, &need_cursor, sp, j);
         paged_pass.begin_step(need.kind, need.visit, need.slice, need.workspace_bytes);
         row_scope.bind_step(need.kind, need.visit, need.slice, steps.need_loop[k] != 0, &cur);
-        auto runs_here = [&](size_t i) { return !(last_row_head(ps.p->nodes[i], ps.p->block[i]) && j + 1 != subs); };
+        const bool skip_collapse = span_skips_collapse_before_last(ps.p, sp);
+        auto runs_here = [&](size_t i) {
+          return !((last_row_head(ps.p->nodes[i], ps.p->block[i]) ||
+                    (skip_collapse && head_hc_collapse(ps.p->nodes[i], ps.p->block[i]))) &&
+                   j + 1 != subs);
+        };
         size_t pull_after = sp.begin;  // the step's last node of its own this sub-pass runs: the next step's pull
         for (size_t i = sp.begin; i <= sp.last_member; ++i)
           if (runs_here(i)) pull_after = i;

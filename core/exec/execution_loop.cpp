@@ -116,7 +116,7 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
   const plan::BuildManifestForRequestFn build_manifest = manifest_builder(ctx_, bound_model_.session.kv_geometry);
 
   // Stage 1: Read-only snapshot of live RuntimeState (current weights/KV layout + real VRAM/Pinned/RAM budgets).
-  // Stage 2: Unified 2D offload planner — min [ move(R_cur -> P) + exec(P, work) + move(P -> R_home(post_ctx)) ].
+  // Stage 2: Unified 2D offload planner — min [ move(R_cur -> P) + exec(P, work) + move(P -> decode_layout(post_ctx)) ].
   plan::PlanRequest preq;
   preq.work = work;
   // A prompt's split: the solve prices and Stage 2b binds one split, so seq_limits any split of the solve may read are
@@ -261,7 +261,7 @@ plan::RebalanceEval UnifiedExecutionLoop::evaluate_mid_decode_rebalance(const pl
   preq.model_name = ctx_.model_name;
 
   const int64_t post_ctx = work.post_ctx();
-  const plan::UnifiedPlan cand = ctx_.planner->solve_steady_layout(preq, post_ctx, /*use_cache=*/false);
+  const plan::UnifiedPlan cand = ctx_.planner->solve_decode_layout(preq, post_ctx, /*use_cache=*/false);
   if (!cand.ok || cand.layout_hash == state.active_layout_hash) return ev;
 
   const int dec_rows = std::max(1, 1 + work.round_width);

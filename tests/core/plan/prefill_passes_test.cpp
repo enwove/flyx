@@ -269,6 +269,26 @@ void test_explicit_and_backend_caps() {
   std::string err;
   CHECK(PrefillPassSplit::make(inputs(0, 20000, 1, 4096), shape(20000, 16384), {}, &s, &err) ==
         PrefillSplitStatus::needs_limits);
+
+  // layer_by_layer whose sub_rows already fit seq_limits' max_rows keeps its full pass width (e.g. 32K in 1 pass
+  // of 4K sub-batches under a 16K launch cap); when sub_rows exceeds max_rows, max_rows still caps the pass.
+  lim.limits.max_rows = 16384;
+  lim.reads = 0;
+  CHECK(make_ok(inputs(0, 32768, 1, 256), shape(32768, 0, ManifestOrder::layer_by_layer, 4096), &s, lim.reader()));
+  CHECK(s.width() == 32768 && s.passes() == 1 && lim.reads == 1);
+  {
+    const auto p32 = all(s);
+    CHECK(p32.size() == 1 && p32[0].rows == 32768 && p32[0].order == ManifestOrder::layer_by_layer &&
+          p32[0].sub_rows == 4096);
+  }
+  lim.limits.max_rows = 2048;
+  CHECK(make_ok(inputs(0, 32768, 1, 256), shape(32768, 0, ManifestOrder::layer_by_layer, 4096), &s, lim.reader()));
+  CHECK(s.width() == 2048);
+  {
+    const auto p_cap = all(s);
+    CHECK(p_cap.size() == 16 && p_cap[0].rows == 2048 && p_cap[0].order == ManifestOrder::pass_by_pass &&
+          p_cap[0].sub_rows == 0);
+  }
 }
 
 // The cover is refused before anything binds.
@@ -387,7 +407,9 @@ std::vector<OldPass> old_unified(int pos0, int n, const std::vector<int>& cuts, 
   if (explicit_chunk > 0) capped_pass = std::min(capped_pass, explicit_chunk);
   if (base_cap > 0 && capped_pass > base_cap) {
     const int max_r = get_limits().max_rows;
-    if (max_r > 0) capped_pass = std::max(base_cap, std::min(capped_pass, max_r));
+    const bool lbl_sub_fits = sh.order == ManifestOrder::layer_by_layer && sh.sub_rows > 0 &&
+                              sh.sub_rows < capped_pass && max_r > 0 && sh.sub_rows <= max_r;
+    if (max_r > 0 && !lbl_sub_fits) capped_pass = std::max(base_cap, std::min(capped_pass, max_r));
   }
   std::vector<int> passes;
   int cur = pos0;

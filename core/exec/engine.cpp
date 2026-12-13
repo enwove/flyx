@@ -1405,7 +1405,7 @@ void Engine::refresh_cold_layer_caps() {
   }
 }
 
-bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& r_home, const interfaces::ResourceManifest& manifest,
+bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, const interfaces::ResourceManifest& manifest,
                                       std::string* err) {
   (void)err;
   const size_t n_plans = plans_.widths.size();
@@ -1452,16 +1452,16 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& r_home, const int
     }
   }
 
-  // Per-physical-layer residency summary from solved R_home (index 0 = embed, 1..L = layers, L+1 = head).
+  // Per-physical-layer residency summary from solved decode layout (index 0 = embed, 1..L = layers, L+1 = head).
   const auto layer_info = [&](int phys_layer, bool* dense_gpu, int* res_experts, bool* cold_cpu) {
     *dense_gpu = true;
     *res_experts = 0;
     *cold_cpu = false;
     const size_t idx = size_t(phys_layer + 1);
-    if (r_home.ok && phys_layer >= 0 && idx < r_home.layers.size()) {
-      *dense_gpu = r_home.layers[idx].dense_on_device;
-      *res_experts = r_home.layers[idx].resident_experts;
-      *cold_cpu = r_home.layers[idx].cold_on_cpu;
+    if (decode_plan.ok && phys_layer >= 0 && idx < decode_plan.layers.size()) {
+      *dense_gpu = decode_plan.layers[idx].dense_on_device;
+      *res_experts = decode_plan.layers[idx].resident_experts;
+      *cold_cpu = decode_plan.layers[idx].cold_on_cpu;
     } else if (phys_layer >= 0 && idx < default_resource_layers_.size()) {
       *dense_gpu = default_resource_layers_[idx].dense_on_device;
       *res_experts = default_resource_layers_[idx].resident_experts;
@@ -12991,7 +12991,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
     const auto& active_prefill = new_planner_.active.placement;
     // A hand plan or the unified execution loop (ModelTree + probe-lite + UnifiedPlanner) drives placement
     // without Track-A's post-open quote grid, 25-curve startup measurement, or PlanPrices tables: proceed directly
-    // to publish_load_resource_manifest (which runs probe-lite in <100 ms and solves 2D R_home).
+    // to publish_load_resource_manifest (which runs probe-lite in <100 ms and solves 2D decode layout).
     const bool skip_track_a_measurement =
         !opt_.resource_plan_file.empty() || (!plan::use_new_planner() && model_ && model_->model_tree() != nullptr);
     if (skip_track_a_measurement) {
@@ -14625,6 +14625,8 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       clear_unified_runtime();
       req.teardown_open();
       // A later open at the same address must publish its own plan, not find this one's.
+      cached_prefill_launch_bm_ = nullptr;
+      cached_prefill_launch_rows_ = 0;
       resource_plan_bm_ = nullptr;
       active_resource_phase_ = -1;
       budget_ = plan::Budget{};  // the weights' and workspace's leases go back before the budget does
@@ -14645,7 +14647,7 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
       live_size = as_loaded_session(live_size);
       // The committed sessions at this report: N = max(1, --sessions), the first at B1 (the paged K/V slots' owner)
       // and each other at Bn, every tier from the same two dry builds of the loaded layout (exec::CommittedSessionBills)
-      // that prefill_budgets prices the load's R_home and its later budgets with.
+      // that prefill_budgets prices the load's decode layout and its later budgets with.
       exec::CommittedSessionBills bills;
       std::string bills_why;
       if (!probe_session_bills(full_session_.layout, &bills, &bills_why))
@@ -14845,6 +14847,8 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
       api_->close(bm_);
       bm_ = nullptr;
     }
+    cached_prefill_launch_bm_ = nullptr;
+    cached_prefill_launch_rows_ = 0;
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;
     budget_ = plan::Budget{};
@@ -14948,6 +14952,8 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
     return fail_load(last_open_error.empty() ? "backend skeleton open failed" : last_open_error);
   }
   const double t_skel_ms = os::now_ms() - t_skel0;
+  cached_prefill_launch_bm_ = nullptr;
+  cached_prefill_launch_rows_ = 0;
 
   if (model_->drafters() > 0 && api_->draft_weights) {
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
@@ -15615,7 +15621,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
   // This machine's decode expert profile (expert_prior_scores, ABI 113): where the backend holds routes its earlier
   // user requests decoded through a layer, their blend with the model's prior (the backend's own, mixed there once)
-  // replaces the layer's seeded prior before any R_home is solved below; every other layer keeps the seed above.
+  // replaces the layer's seeded prior before any decode layout is solved below; every other layer keeps the seed above.
   if (flyx_backend_has_expert_prior_scores(api_)) {
     int applied = 0;
     for (const auto& [phys, visit] : phys_to_first_visit_) {
@@ -15710,9 +15716,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       default_resource_layers_ = std::move(open_facts.current);
     }
   }
-  bool pre_r_home_solved = false;
+  bool pre_decode_layout_solved = false;
   if (default_resource_layers_.empty() && calibrate_after_pack && hardware_speeds_.valid()) {
-    // Skeleton load (zero legacy LayerRing/MappedExperts): solve steady decode R_home on the skeleton's live
+    // Skeleton load (zero legacy LayerRing/MappedExperts): solve steady decode layout on the skeleton's live
     // free VRAM before phase=2 so session_pinned_keys_ (host_read cold experts), decode_off_gpu_keys_, and
     // initial prefill placement from Tier::Disk all agree on the very first materialization pass.
     const plan::WorkBatch pre_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
@@ -15728,19 +15734,19 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     pre_hreq.estimate_step_work = pre_lctx.estimate_step_work;
     pre_hreq.model_name = model_file().arch();
     const int64_t pre_home_ctx = (opt_.max_ctx >= 65536) ? std::min<int64_t>(opt_.max_ctx, 16384) : 1;
-    const plan::UnifiedPlan pre_r_home = unified_planner_.solve_steady_layout(pre_hreq, /*post_ctx=*/pre_home_ctx);
-    if (pre_r_home.ok) {
-      pre_r_home_solved = true;
+    const plan::UnifiedPlan pre_decode_plan = unified_planner_.solve_decode_layout(pre_hreq, /*post_ctx=*/pre_home_ctx);
+    if (pre_decode_plan.ok) {
+      pre_decode_layout_solved = true;
       steady_decode_budgets_ = pre_hreq.state.budgets;
-      default_resource_layers_.reserve(pre_r_home.layers.size());
-      for (const auto& lr : pre_r_home.layers) {
+      default_resource_layers_.reserve(pre_decode_plan.layers.size());
+      for (const auto& lr : pre_decode_plan.layers) {
         default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
       }
-      for (uint64_t k : pre_r_home.host_read_keys) session_pinned_keys_.insert(k);
-      for (uint64_t k : pre_r_home.off_gpu_keys) decode_off_gpu_keys_.insert(k);
+      for (uint64_t k : pre_decode_plan.host_read_keys) session_pinned_keys_.insert(k);
+      for (uint64_t k : pre_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
     }
   }
-  if (!pre_r_home_solved && !default_resource_layers_.empty() && !dec_manifest.objects.empty()) {
+  if (!pre_decode_layout_solved && !default_resource_layers_.empty() && !dec_manifest.objects.empty()) {
     plan::WalkPlan dec_wp = plan::floor_plan(dec_manifest);
     if (apply_layer_residency_to_walk(dec_manifest, default_resource_layers_, /*decode_phase=*/true,
                                       /*check_host_accessibility=*/false, nullptr, nullptr, &dec_wp, nullptr)) {
@@ -15964,10 +15970,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     const bool legacy_override_load =
         opt_.gpu_experts >= 0 || !interfaces::backend_opt_get(opt_.backend_options, "gpu_experts").empty() ||
         interfaces::backend_opt_get(opt_.backend_options, "expert_path") == "cpu";
+    const int load_budget_rows = target_rows > 0 ? std::min(target_rows, max_prefill) : max_prefill;
     plan::PrefillBudgets pre_load_budgets;
     const bool have_pre_budgets =
         (api_->prefill_workspace != nullptr) && !legacy_override_load && !plan::use_new_planner() &&
-        prefill_budgets(plan::HandPlanShape{max_prefill, interfaces::ManifestOrder::pass_by_pass, 0, 0},
+        prefill_budgets(plan::HandPlanShape{load_budget_rows, interfaces::ManifestOrder::pass_by_pass, 0, 0},
                         &pre_load_budgets, nullptr) &&
         pre_load_budgets.device_bytes > 0;
     if (have_pre_budgets) {
@@ -16090,8 +16097,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // (spilling the tail to host_pageable=1) so phase=2 VA reservation & host slabs succeed cleanly on the first try.
     plan::PrefillBudgets load_budgets;
     std::string fit_why;
+    const int load_budget_rows = target_rows > 0 ? std::min(target_rows, max_prefill) : max_prefill;
     const bool have_load_budgets = prefill_budgets(
-        plan::HandPlanShape{max_prefill, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load_budgets, &fit_why);
+        plan::HandPlanShape{load_budget_rows, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load_budgets, &fit_why);
     // Reserve pinned headroom for phase=0 host_scratch_arena_ and pageable stage_ring (cudaHostAlloc(&stage_buf_)):
     // 2.5 GiB at <=32K context, 3.5 GiB at >=64K context (where wide 32K-128K row_result scratch + stage ring need
     // ~3.5-4 GiB). When keeping all session_pinned_keys_ (decode host_read cold experts) already exceeds
@@ -16205,7 +16213,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           }
         } else {
           // Even spilling 100% of non-session weights exceeds pinned_bytes: spill excess session_pinned weights too
-          // (keeping them prioritized first) and drop any spilled keys from session_pinned_keys_ so R_home stays
+          // (keeping them prioritized first) and drop any spilled keys from session_pinned_keys_ so decode layout stays
           // consistent with the actual host slab tier.
           std::vector<int> all_weights;
           for (const auto& o : manifest.objects) {
@@ -16340,7 +16348,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   if (!calibrate_after_pack) {
     initialize_load_prices();
   } else {
-    // Phase-2 publish just bound paged_weights: refresh ABI-112 cold_layer_caps before solving R_home.
+    // Phase-2 publish just bound paged_weights: refresh ABI-112 cold_layer_caps before solving decode layout.
     refresh_cold_layer_caps();
   }
 
@@ -16349,11 +16357,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     has_full_width_sample_ = true;
   }
 
-  // Solve canonical steady-state decode layout R_home directly from the manifest walk (Lane A2) whenever the backend
+  // Solve canonical steady-state decode layout directly from the manifest walk (Lane A2) whenever the backend
   // did not lock a fixed open layout (or to seed UnifiedPlanner's steady cache at load).
-  // Reset any preliminary skeleton steady budget so R_home sees live post-phase-2 memory and full cold_layer_caps.
+  // Reset any preliminary skeleton steady budget so decode layout sees live post-phase-2 memory and full cold_layer_caps.
   steady_decode_budgets_.reset();
-  plan::UnifiedPlan load_r_home;
+  plan::UnifiedPlan load_decode_plan;
   plan::WorkBatch load_dec_work;
   if (hardware_speeds_.valid()) {
     load_dec_work = make_unified_work_batch(/*rows=*/1, /*pos_begin=*/0, /*is_decode_round=*/true);
@@ -16368,46 +16376,46 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     hreq.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };
     hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
-    // Solve load-time R_home for the expected post-prefill steady context (16K on long contexts,
+    // Solve load-time decode layout for the expected post-prefill steady context (16K on long contexts,
     // or 1 on tiny contexts) so 384K-1M loads immediately seed Strata/3-tier decode without mapping 6-16 GiB of
     // temporary Exact KV in VRAM or re-tiering weights on the first request.
     const int64_t load_home_ctx =
         (opt_.max_ctx >= 65536) ? std::min<int64_t>(opt_.max_ctx, 16384) : 1;
-    load_r_home = unified_planner_.solve_steady_layout(hreq, /*post_ctx=*/load_home_ctx);
-    if (load_r_home.ok) {
-      if ((default_resource_layers_.empty() || pre_r_home_solved) && !load_r_home.layers.empty()) {
+    load_decode_plan = unified_planner_.solve_decode_layout(hreq, /*post_ctx=*/load_home_ctx);
+    if (load_decode_plan.ok) {
+      if ((default_resource_layers_.empty() || pre_decode_layout_solved) && !load_decode_plan.layers.empty()) {
         default_resource_layers_.clear();
-        default_resource_layers_.reserve(load_r_home.layers.size());
-        for (const auto& lr : load_r_home.layers) {
+        default_resource_layers_.reserve(load_decode_plan.layers.size());
+        for (const auto& lr : load_decode_plan.layers) {
           default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
         }
       }
-      for (uint64_t k : load_r_home.host_read_keys) session_pinned_keys_.insert(k);
-      for (uint64_t k : load_r_home.off_gpu_keys) decode_off_gpu_keys_.insert(k);
+      for (uint64_t k : load_decode_plan.host_read_keys) session_pinned_keys_.insert(k);
+      for (uint64_t k : load_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
       plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
     }
-    if (load_r_home.ok && opt_.verbose) {
+    if (load_decode_plan.ok && opt_.verbose) {
       int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
-      for (size_t li = 1; li + 1 < load_r_home.layers.size(); ++li) {
+      for (size_t li = 1; li + 1 < load_decode_plan.layers.size(); ++li) {
         ++n_layers;
-        if (load_r_home.layers[li].dense_on_device) ++dense_gpu;
-        if (load_r_home.layers[li].cold_on_cpu) ++cpu_cold_layers;
-        min_exp = std::min(min_exp, load_r_home.layers[li].resident_experts);
-        max_exp = std::max(max_exp, load_r_home.layers[li].resident_experts);
+        if (load_decode_plan.layers[li].dense_on_device) ++dense_gpu;
+        if (load_decode_plan.layers[li].cold_on_cpu) ++cpu_cold_layers;
+        min_exp = std::min(min_exp, load_decode_plan.layers[li].resident_experts);
+        max_exp = std::max(max_exp, load_decode_plan.layers[li].resident_experts);
       }
       if (min_exp == INT32_MAX) min_exp = 0;
       const uint64_t solve_budget = steady_decode_budgets_ ? steady_decode_budgets_->device_bytes : 0;
-      log::info("flyx: unified R_home solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, experts/layer %d..%d, "
+      log::info("flyx: unified decode layout solved from walk (kv=%s, cold=%s): %d/%d dense on GPU, experts/layer %d..%d, "
                 "held peak %.1f MiB, budget %.1f MiB (slack %.1f MiB)",
-                load_r_home.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
-                dense_gpu, n_layers, min_exp, max_exp, double(load_r_home.held_peak_bytes) / double(1ull << 20),
+                load_decode_plan.kv_indexed ? "strata" : "exact", cpu_cold_layers > 0 ? "cpu" : "gpu_host_read",
+                dense_gpu, n_layers, min_exp, max_exp, double(load_decode_plan.held_peak_bytes) / double(1ull << 20),
                 double(solve_budget) / double(1ull << 20),
-                double(solve_budget > load_r_home.held_peak_bytes ? solve_budget - load_r_home.held_peak_bytes : 0) /
+                double(solve_budget > load_decode_plan.held_peak_bytes ? solve_budget - load_decode_plan.held_peak_bytes : 0) /
                     double(1ull << 20));
     }
   }
   if (can_seed_rounds) {
-    if (!seed_unified_round_costs(load_r_home, manifest, err)) return false;
+    if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
     has_full_width_sample_ = true;
   }
   plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
@@ -16441,14 +16449,14 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // 2. Publish the validated hand prefill plan (phase 0) right at load so host_pool_, host_scratch_arena_,
     //    persistent KV backing, pinned stage ring, and the streaming arena are all allocated and warm before
     //    request 0 starts (eliminating the cold request-0 setup stall and PCIe Gen1 drop).
-    if (unified_loop_available() && !plan::use_new_planner() && load_r_home.ok) {
+    if (unified_loop_available() && !plan::use_new_planner() && load_decode_plan.ok) {
       default_resource_layers_.clear();
-      default_resource_layers_.reserve(load_r_home.layers.size());
-      for (const auto& lr : load_r_home.layers) {
+      default_resource_layers_.reserve(load_decode_plan.layers.size());
+      for (const auto& lr : load_decode_plan.layers) {
         default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
       }
       const exec::PreparedExecution seed_prep = plan_allocator_.prepare(
-          make_base_areq(load_r_home, load_dec_work, /*seed_only=*/true, /*include_lent=*/false));
+          make_base_areq(load_decode_plan, load_dec_work, /*seed_only=*/true, /*include_lent=*/false));
       if (!seed_prep.ok) {
         resource_plan_error_ = std::string("decode resource plan seed failed: ") + seed_prep.error;
         if (err) *err = resource_plan_error_;
@@ -16505,13 +16513,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         return false;
       }
     }
-  } else if (publish_initial_decode && load_r_home.ok) {
+  } else if (publish_initial_decode && load_decode_plan.ok) {
     // Seed the return layout without copying weights. Until a request supplies actual rows, prefer
     // a prefill layout inside that pool and the same pass limits as the reservation. The first request
     // plans again for its own shape. A rejected quote leaves the decode layout available as a fallback.
     default_resource_layers_.clear();
-    default_resource_layers_.reserve(load_r_home.layers.size());
-    for (const auto& lr : load_r_home.layers) {
+    default_resource_layers_.reserve(load_decode_plan.layers.size());
+    for (const auto& lr : load_decode_plan.layers) {
       default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
     }
 
@@ -16548,9 +16556,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                   load_pf_plan.prefill_depth_probe_won ? 1 : 0);
       }
       if (load_pf_plan.ok && load_pf_plan.phase == 0 &&
-          load_pf_plan.held_peak_bytes <= load_r_home.held_peak_bytes) {
+          load_pf_plan.held_peak_bytes <= load_decode_plan.held_peak_bytes) {
         const exec::PreparedExecution seed_prep =
-            plan_allocator_.prepare(make_base_areq(load_r_home, load_dec_work, /*seed_only=*/true,
+            plan_allocator_.prepare(make_base_areq(load_decode_plan, load_dec_work, /*seed_only=*/true,
                                                    /*include_lent=*/false));
         if (seed_prep.ok) {
           const exec::PreparedExecution pf_prep = plan_allocator_.prepare(make_base_areq(
@@ -16584,13 +16592,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
             return false;
           } else if (opt_.verbose) {
             // Rejected before the backend was touched (e.g. the live budgets shrank since the solve, or no quote
-            // was available): nothing was published for this pass, so the decode R_home fallback below may run.
-            log::warn("flyx: default %d-row prefill load publish failed (%s); falling back to decode R_home",
+            // was available): nothing was published for this pass, so the decode layout fallback below may run.
+            log::warn("flyx: default %d-row prefill load publish failed (%s); falling back to decode layout",
                       target_rows, pf_prep.error.c_str());
           }
         } else if (seed_prep.failure == exec::PrepareFailure::backend_unknown) {
           // As above for the phase=4 seed: its failed backend call leaves residency unknown; do not publish decode
-          // R_home over it, and keep the seed's diagnostic as the load's reason.
+          // decode layout over it, and keep the seed's diagnostic as the load's reason.
           resource_plan_error_ = std::string("initial decode seed resource plan failed: ") + seed_prep.error;
           if (err) *err = resource_plan_error_;
           return false;
@@ -16599,9 +16607,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     if (!loaded_into_prefill) {
       const exec::PreparedExecution prep = plan_allocator_.prepare(
-          make_base_areq(load_r_home, load_dec_work, /*seed_only=*/false, /*include_lent=*/false));
+          make_base_areq(load_decode_plan, load_dec_work, /*seed_only=*/false, /*include_lent=*/false));
       if (!prep.ok) {
-        resource_plan_error_ = std::string("initial unified decode R_home failed: ") + prep.error;
+        resource_plan_error_ = std::string("initial unified decode layout failed: ") + prep.error;
         if (err) *err = resource_plan_error_;
         return false;
       }
@@ -16617,9 +16625,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   }
   // After load-time paged weight migration & gather probing, session scratch/graph reservations can shrink
   // (e.g. paged decode gather 0/24 drops unused multi-row gather buffers), so more VRAM may be available than
-  // the frozen budget R_home was solved against; the reverse also holds (the publish retained mappings the
+  // the frozen budget decode layout was solved against; the reverse also holds (the publish retained mappings the
   // solve had not yet created). Sync the frozen steady budget to the post-publish budget either way: keeping
-  // only a raise left request 0's R_home solving against the larger, stale figure and expanding into room the
+  // only a raise left request 0's decode layout solving against the larger, stale figure and expanding into room the
   // publish had already spent, while a dropped frozen budget would waste the freed scratch. A post-publish
   // budget of 1 is compute_prefill_budgets' known no-room value (only 0 is unknown), so it constrains the
   // frozen budget too; an unknown 0 (synced_steady_decode_device_bytes) keeps the frozen budget.
@@ -16639,9 +16647,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         flyx_memory_info post_mi{};
         const bool have_mi = api_->memory && api_->memory(bm_, &post_mi) == 0;
         const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
-        log::info("flyx: steady decode budget after publish: frozen %.1f MiB -> %.1f MiB (R_home held peak "
+        log::info("flyx: steady decode budget after publish: frozen %.1f MiB -> %.1f MiB (decode layout held peak "
                   "%.1f MiB; free %.1f MiB paged_device %.1f MiB reclaimable %.1f MiB)",
-                  mib(frozen_before), mib(post_b.device_bytes), mib(load_r_home.held_peak_bytes),
+                  mib(frozen_before), mib(post_b.device_bytes), mib(load_decode_plan.held_peak_bytes),
                   have_mi ? mib(post_mi.free) : 0.0, have_mi ? mib(post_mi.paged_device) : 0.0,
                   have_mi ? mib(post_mi.reclaimable_device) : 0.0);
       }
@@ -16945,7 +16953,7 @@ bool Engine::ensure_decode_resource_plan(std::string* err) {
     hreq.build_manifest = lctx.build_manifest;
     hreq.estimate_step_work = lctx.estimate_step_work;
     hreq.model_name = model_file().arch();
-    const plan::UnifiedPlan home = unified_planner_.solve_steady_layout(hreq, dec_work.post_ctx(), /*use_cache=*/true);
+    const plan::UnifiedPlan home = unified_planner_.solve_decode_layout(hreq, dec_work.post_ctx(), /*use_cache=*/true);
     if (!home.ok) {
       if (err) *err = home.error.empty() ? "unified decode home solve failed" : home.error;
       return false;
@@ -17085,7 +17093,7 @@ bool Engine::publish_prefill_resource_plan_for_shape(int width, interfaces::Pref
   if (hand_plan_) {
     // The unified bind of a manual plan (PlanAllocator::prepare): the file's rules over this pass's own
     // manifest at its actual width, completed by key with the session's facts -- session_pinned_keys_ (the
-    // decode-default set merged with R_home's host_read keys at seed_session_keys) and decode_off_gpu_keys_,
+    // decode-default set merged with decode layout's host_read keys at seed_session_keys) and decode_off_gpu_keys_,
     // plus the host tiers fixed at load. Depth is the file's, single_copy residents keep no host copy, and a
     // resident another phase moves off the device keeps its host copy unless it is single_copy.
     plan::HostTierFacts facts;
@@ -17326,7 +17334,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   const uint64_t pending_pageable_host = pending.host > pending.pinned ? pending.host - pending.pinned : 0;
   // On WDDM / paged GPU memory, always keep steady headroom whatever the sessions: once a session opens,
   // its unpaged device allocation is already subtracted from mi.free, so dropping the WDDM pad lets post-prefill
-  // decode R_home expand into the DXGI local-segment cliff (causing silent WDDM page-out thrashing and OOM on the
+  // decode layout expand into the DXGI local-segment cliff (causing silent WDDM page-out thrashing and OOM on the
   // next prompt's seq_new / cuMemSetAccess). The pad is priced as a gap over what the reserve already keeps
   // (plan::steady_headroom_pad): the reserve stays the larger of --vram-reserve and the device floor, an explicit
   // reserve above the 768 MiB WDDM allocation floor owes no floor gap, and the dynamic part covers allocations
@@ -17896,9 +17904,9 @@ exec::LoopContext Engine::make_unified_loop_context() {
       st.held_granule_bytes = resource_vmm_cost_->granule_bytes;
     }
     if (steady_decode_budgets_) {
-      // Always provide the load-time steady decode budget for R_home so wide prefill solves R_home against the exact
-      // decode budget (instant home_cache hit + exact transition cost) and steady decode never flaps on WDDM jitter.
-      st.home_budgets = *steady_decode_budgets_;
+      // Always provide the load-time steady decode budget for decode layout so wide prefill solves decode layout against the exact
+      // decode budget (instant decode_layout_cache hit + exact transition cost) and steady decode never flaps on WDDM jitter.
+      st.decode_budgets = *steady_decode_budgets_;
     }
     if (work.is_decode_round && steady_decode_budgets_) {
       st.budgets = *steady_decode_budgets_;

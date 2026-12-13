@@ -43,7 +43,8 @@ class PagedRuntime {
   // grown) before the lists commit, so a pin failure leaves the previous plan live (M-7); dropped pins and shrink
   // deltas are retired right after the commit. When `preserve_resident_kv` is true, any resident persistent
   // kv_exact / recurrent_state object being retired is saved to pinned host backing before its fixed VA is unmapped.
-  void load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv = false);
+  void load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv = false,
+                 size_t phase0_pool_ceiling = std::numeric_limits<size_t>::max());
 
   // Resident contents are the class wiring's to load (this runtime only maps/pins). After a successful load_plan
   // these expose where a pin lives and how large it is, and load_resident_contents fills it from a host buffer.

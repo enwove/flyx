@@ -187,7 +187,7 @@ void test_planner_mixed_caps() {
                         FLYX_COLD_CAP_GPU_MAPPED};
   {
     UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_steady_layout(decode_request(&sp, kTightDevice, /*force=*/true), 1024, false);
+    const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, kTightDevice, /*force=*/true), 1024, false);
     check(p.ok, "forced, mixed caps: a plan");
     const LayerTargets t = targets_of(p);
     for (int l = 0; l < kLayers; ++l) check(t.cold[l] > 0, "forced, mixed caps: layer " + std::to_string(l) + " cold");
@@ -196,7 +196,7 @@ void test_planner_mixed_caps() {
   }
   {
     UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_steady_layout(decode_request(&sp, kTightDevice, /*force=*/false), 1024, false);
+    const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, kTightDevice, /*force=*/false), 1024, false);
     check(p.ok, "automatic, mixed caps: a plan");
     const LayerTargets t = targets_of(p);
     check(t.cold[0] > 0 && t.cpu[0] == t.cold[0], "automatic: the eligible layer's cold groups on the CPU");
@@ -209,7 +209,7 @@ void test_planner_missing_caps_and_evidence() {
   HardwareSpeeds none = cpu_favoured_speeds();  // the evidence, but no caps
   for (const bool force : {true, false}) {
     UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_steady_layout(decode_request(&none, kTightDevice, force), 1024, false);
+    const UnifiedPlan p = planner.solve_decode_layout(decode_request(&none, kTightDevice, force), 1024, false);
     const LayerTargets t = targets_of(p);
     check(p.ok && t.cold[0] > 0 && p.host_compute_keys.empty(),
           std::string(force ? "forced" : "automatic") + ", no caps: cold experts, none on the CPU");
@@ -217,7 +217,7 @@ void test_planner_missing_caps_and_evidence() {
   {
     PlanRequest req = decode_request(nullptr, kTightDevice, /*force=*/true);
     UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_steady_layout(req, 1024, false);
+    const UnifiedPlan p = planner.solve_decode_layout(req, 1024, false);
     check(p.host_compute_keys.empty(), "forced without any speeds (so no caps): none on the CPU");
   }
   HardwareSpeeds no_evidence = cpu_favoured_speeds();
@@ -226,13 +226,13 @@ void test_planner_missing_caps_and_evidence() {
   {
     UnifiedPlanner planner;
     const UnifiedPlan p =
-        planner.solve_steady_layout(decode_request(&no_evidence, kTightDevice, /*force=*/false), 1024, false);
+        planner.solve_decode_layout(decode_request(&no_evidence, kTightDevice, /*force=*/false), 1024, false);
     check(p.ok && p.host_compute_keys.empty(), "automatic without the global evidence: none on the CPU");
   }
   {
     UnifiedPlanner planner;
     const UnifiedPlan p =
-        planner.solve_steady_layout(decode_request(&no_evidence, kTightDevice, /*force=*/true), 1024, false);
+        planner.solve_decode_layout(decode_request(&no_evidence, kTightDevice, /*force=*/true), 1024, false);
     const LayerTargets t = targets_of(p);
     bool all = p.ok;
     for (int l = 0; l < kLayers; ++l) all = all && t.cold[l] > 0 && t.cpu[l] == t.cold[l];
@@ -244,7 +244,7 @@ void test_planner_all_resident() {
   HardwareSpeeds sp = cpu_favoured_speeds();
   sp.cold_layer_caps.assign(kLayers, kAll);
   UnifiedPlanner planner;
-  const UnifiedPlan p = planner.solve_steady_layout(decode_request(&sp, 16384ull << 20, /*force=*/true), 1024, false);
+  const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, 16384ull << 20, /*force=*/true), 1024, false);
   const LayerTargets t = targets_of(p);
   check(p.ok && t.cold[0] == 0 && t.cold[1] == 0 && t.cold[2] == 0, "a roomy card keeps every expert resident");
   check(p.host_compute_keys.empty(), "forced with no cold expert: no CPU target, so no workers to start");

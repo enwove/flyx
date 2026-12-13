@@ -730,7 +730,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
         }
       }
       // M1+M3: Try spilling streamed kv_exact write-backs to PageablePool FIRST (0 pinned KV bytes, 0 fixed-VA
-      // VRAM conflict with R_home's shared phase pool!).
+      // VRAM conflict with decode layout's shared phase pool!).
       if (any_non_res_kv) {
         WalkPlan wp_pg_kv = wp;
         bool flipped = false;

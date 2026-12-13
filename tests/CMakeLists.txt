@@ -1422,7 +1422,7 @@ add_test(NAME committed_sessions COMMAND committed_sessions_test)
 set_property(TEST committed_sessions APPEND PROPERTY LABELS unit quick)
 
 # The bound session's K/V geometry through every runtime plan, projection and cache: same session_id 0 with the paged
-# owner's, OFF's or another kv_cap's geometry never shares an R_home, a wide plan, a compiled walk or the fast path;
+# owner's, OFF's or another kv_cap's geometry never shares a decode layout, a wide plan, a compiled walk or the fast path;
 # rebinds and steady rounds resolve, build and publish nothing; a refused manifest is a refused bind (pure CPU, no
 # CUDA).  Appended after flyx_finish_test_labels(), so its labels are set by hand here.
 flyx_add_unit_test(kv_geometry_identity_test core/exec/kv_geometry_identity_test.cpp)

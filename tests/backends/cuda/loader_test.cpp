@@ -8667,8 +8667,8 @@ void official_moe_plan(const char* path, const std::string& check_name) {
 
   options.prefill_layer_major = 64;
   const auto official = plan_offload(program, options);
-  require(official.cold.device_bytes() == uniform.cold.device_bytes() && official.workspace_bytes == uniform.workspace_bytes,
-          "Qwen4 uses ordinary staging even with layer-major prefill requested");
+  require(official.cold.device_bytes() > uniform.cold.device_bytes(),
+          "Qwen4 enables layer-major prefill hold staging when requested");
 
   // Keep the fixture's actual expert weights and use an embedding, MoE layers and head that can run layer-major.
   flyx_model_desc simple = program;

@@ -1,8 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// UnifiedPlanner::plan prices every prefill entry (a solved shape, stay at R_home, a manual plan) by its quote over the
+// UnifiedPlanner::plan prices every prefill entry (a solved shape, stay at decode layout, a manual plan) by its quote over the
 // passes its work really runs (OFFLOAD_REFACTOR R5, prefill_pricing.h).  Pure CPU, a synthetic two-layer MoE:
 //   * the returned price equals an independent PrefillPricing quote built the way each pass is bound (the split of the
-//     plan's shape, each pass manifest at its absolute position and rows, the allocator's walk source, R_home as the
+//     plan's shape, each pass manifest at its absolute position and rows, the allocator's walk source, decode layout as the
 //     decode layout resumed): a continuation with a checkpoint cut and a tail no pass width divides, and a plain
 //     request without split inputs, split from its rows alone; the passes are fenced (times add, peaks are the max);
 //   * a pass over its own shape's budget refuses a manual plan even when the first pass fits (also with the plan
@@ -300,10 +300,10 @@ bool weight_kind(ObjectKind k) {
 }
 
 // An independent quote of plan `p` over the passes of `req`'s work: the split of p's shape, each pass manifest built
-// here at the bind's request, the request's budgets and host-tier facts, R_home (solved by another planner) as the
+// here at the bind's request, the request's budgets and host-tier facts, decode layout (solved by another planner) as the
 // decode layout resumed, and every weight's source unknown (the request binds no layout).
 struct Reference {
-  UnifiedPlan r_home;
+  UnifiedPlan decode_plan;
   PrefillPassSplit split;
   std::vector<PrefillPass> passes;
   std::vector<std::shared_ptr<const ResourceManifest>> manifests;
@@ -316,9 +316,9 @@ Reference reference_quote(const PlanRequest& req0, const UnifiedPlan& p) {
   PlanRequest req = req0;
   req.build_manifest = model_manifest;
   UnifiedPlanner other;
-  r.r_home = other.solve_steady_layout(req, req.work.post_ctx());
-  if (!r.r_home.ok) {
-    std::printf("  reference R_home: %s\n", r.r_home.error.c_str());
+  r.decode_plan = other.solve_decode_layout(req, req.work.post_ctx());
+  if (!r.decode_plan.ok) {
+    std::printf("  reference decode layout: %s\n", r.decode_plan.error.c_str());
     return r;
   }
   const std::optional<PrefillPassSplit> s = split_of(req, p.shape);
@@ -347,8 +347,8 @@ Reference reference_quote(const PlanRequest& req0, const UnifiedPlan& p) {
   in.facts.other_phase_off_gpu_keys = &req0.state.other_phase_off_gpu_keys;
   in.facts.fixed = req.state.host_tiers_fixed;
   in.facts.fixed_pageable_keys = &req0.state.fixed_host_pageable_keys;
-  if (!r.r_home.resident_keys.empty()) in.decode_resident_keys = &r.r_home.resident_keys;
-  in.decode_held_peak_bytes = r.r_home.held_peak_bytes;
+  if (!r.decode_plan.resident_keys.empty()) in.decode_resident_keys = &r.decode_plan.resident_keys;
+  in.decode_held_peak_bytes = r.decode_plan.held_peak_bytes;
   in.move_in_source = [](const ResourceManifest& m) {
     std::vector<uint8_t> codes(m.objects.size(), kMoveInNoDeviceCopy);
     for (const ResourceObject& o : m.objects) {
@@ -377,10 +377,10 @@ void check_priced_like(const UnifiedPlan& p, const Reference& r, const char* wha
   check(near(p.total_cost_ms, r.quote.keys.total_ms), w + ": total = the quote's (move-in + passes + return home)");
   check(near(p.exec_ms, r.quote.pass_ms), w + ": exec = every pass's makespan, summed");
   check(near(p.move_in_ms, r.quote.move_in.ms) && near(p.move_in.ms, r.quote.move_in.ms), w + ": move-in once");
-  check(near(p.move_home_ms, r.quote.home_ms()), w + ": the return home once");
+  check(near(p.move_to_decode_ms, r.quote.home_ms()), w + ": the return home once");
   if (!near(p.total_cost_ms, r.quote.keys.total_ms)) {
     std::printf("  %s: plan total %.9f exec %.9f in %.9f home %.9f; quote %.9f pass %.9f in %.9f home %.9f\n", what,
-                p.total_cost_ms, p.exec_ms, p.move_in_ms, p.move_home_ms, r.quote.keys.total_ms, r.quote.pass_ms,
+                p.total_cost_ms, p.exec_ms, p.move_in_ms, p.move_to_decode_ms, r.quote.keys.total_ms, r.quote.pass_ms,
                 r.quote.move_in.ms, r.quote.home_ms());
   }
 }
@@ -665,7 +665,7 @@ void test_manual_and_solved_same_decisions_same_price() {
   }
   check(same, "every pass binds the same walk plan from the solved and the manual plan");
   check(near(m.total_cost_ms, a.total_cost_ms), "same decisions, same total");
-  check(near(m.exec_ms, a.exec_ms) && near(m.move_in_ms, a.move_in_ms) && near(m.move_home_ms, a.move_home_ms),
+  check(near(m.exec_ms, a.exec_ms) && near(m.move_in_ms, a.move_in_ms) && near(m.move_to_decode_ms, a.move_to_decode_ms),
         "same decisions, same passes, move-in and return home");
   check_priced_like(a, ra, "solved");
   check_priced_like(m, reference_quote(rig.req, m), "manual");
@@ -814,13 +814,17 @@ void test_unfrozen_limits_priced_not_cached() {
   if (c0.ok) {
     const Reference r = reference_quote(rig.req, c0);
     bool capped = !r.passes.empty();
-    for (const PrefillPass& pp : r.passes) capped = capped && pp.rows <= std::max(1024, 256);
-    check(capped, "every pass within the frozen max_rows");
+    for (const PrefillPass& pp : r.passes) {
+      const int eff_rows =
+          (pp.order == ManifestOrder::layer_by_layer && pp.sub_rows > 0) ? std::min(pp.rows, pp.sub_rows) : pp.rows;
+      capped = capped && eff_rows <= std::max(1024, 256);
+    }
+    check(capped, "every pass (or layer_by_layer sub-batch) within the frozen max_rows");
     check_priced_like(c0, r, "frozen max_rows");
   }
 }
 
-// A short prompt stays at R_home: the plan carries its manifest, request and walk contract, priced like any other.
+// A short prompt stays at decode layout: the plan carries its manifest, request and walk contract, priced like any other.
 void test_stay_carries_manifest() {
   Rig rig(512, 200);
   UnifiedPlanner planner;
@@ -845,7 +849,7 @@ void test_stay_carries_manifest() {
 // can fail the latter constraint even when moving only one expert meets both budgets.
 void test_stay_trim_pinned_limit() {
   Rig rig(0, 38);
-  rig.req.state.home_budgets = ample();
+  rig.req.state.decode_budgets = ample();
   rig.req.state.budgets.device_bytes = 78 * kMiB;
   rig.req.state.budgets.pinned_bytes = 12 * kMiB;
   const auto p = UnifiedPlanner().plan(rig.req);
@@ -988,7 +992,7 @@ void test_prefill_policy_depth_domains() {
   // compute 1.5/0.5/1/1 ms. Depth 1's best fit keeps A resident and streams B (pull issued at step 1 hides
   // only step 1's 0.5 ms: 5.5 ms); depth 2 issues B's pull at step 0, hides it behind steps 0-1 (2 ms) and
   // reaches pure compute (4 ms), same residency. Keeping both resident holds 4 + 2 = 6 MiB, over the 4 MiB
-  // budget. Equal sizes keep move-in and (with R_home holding both, below) move-home identical between the
+  // budget. Equal sizes keep move-in and (with decode layout holding both, below) move-home identical between the
   // standalone depth winners, so the total gap is the pass gap alone.
   auto flip_manifest = [](const ManifestRequest&) {
     ResourceManifest m;
@@ -1076,7 +1080,7 @@ void test_prefill_policy_depth_domains() {
     home.device_bytes = 64 * kMiB;
     home.pinned_bytes = 64 * kMiB;
     home.ram_bytes = 64 * kMiB;
-    rq.state.home_budgets = home;  // R_home keeps both flip weights: move-home stays symmetric in A/B
+    rq.state.decode_budgets = home;  // decode layout keeps both flip weights: move-home stays symmetric in A/B
     rq.state.max_prefill_rows = 2048;
     rq.state.min_shape_rows = 16;
     rq.work.rows = 16;
@@ -1166,8 +1170,8 @@ void test_prefill_policy_depth_domains() {
     check(near(f1.exec_ms, 5.5) && near(f2.exec_ms, 4.0),
           "standalone pass times inside the totals are the oracle's 5.5 / 4.0 ms");
     check(near(f1.move_in_ms, f2.move_in_ms) && near(f1.move_in.ms, f2.move_in.ms) &&
-              near(f1.move_home_ms, f2.move_home_ms),
-          "same residency and same R_home: move-in and return home are identical at both depths");
+              near(f1.move_to_decode_ms, f2.move_to_decode_ms),
+          "same residency and same decode layout: move-in and return home are identical at both depths");
     check(f2.total_cost_ms < f1.total_cost_ms - 1.0,
           "depth 2 alone is strictly faster than depth 1 alone (1.5 ms pass margin, move-in/home equal)");
     check(f12.walk_plan.pull_ahead == 2, "{1,2} selects depth 2, not the depth-1 winner relabelled");
@@ -1176,7 +1180,7 @@ void test_prefill_policy_depth_domains() {
               f12.resident_keys == f2.resident_keys,
           "{1,2} winner is the standalone {2} plan, layout for layout");
     check(near(f12.total_cost_ms, f2.total_cost_ms) && near(f12.exec_ms, f2.exec_ms) &&
-              near(f12.move_in_ms, f2.move_in_ms) && near(f12.move_home_ms, f2.move_home_ms),
+              near(f12.move_in_ms, f2.move_in_ms) && near(f12.move_to_decode_ms, f2.move_to_decode_ms),
           "{1,2} price equals standalone {2} price component for component (move-in + pass + home)");
     check(f12.prefill_solver_walks_evaluated > f1.prefill_solver_walks_evaluated,
           "{1,2} walks both depths in the joint search");
@@ -1568,7 +1572,7 @@ void test_pass_manifest_reuse_across_probe() {
     home.device_bytes = 64 * kMiB;
     home.pinned_bytes = 64 * kMiB;
     home.ram_bytes = 64 * kMiB;
-    rq.state.home_budgets = home;
+    rq.state.decode_budgets = home;
     rq.state.max_prefill_rows = 16;
     rq.state.min_shape_rows = 16;
     rq.state.allow_layer_by_layer = false;

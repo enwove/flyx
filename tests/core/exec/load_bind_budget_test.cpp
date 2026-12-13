@@ -1,12 +1,12 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The initial-load binding sequence of Engine::publish_load_resource_manifest (the default prefill branch), on a
 // mock backend (pure CPU, no CUDA), driving the real PlanAllocator:
-//   * the phase=4 seed of decode R_home carries no live-budget query and moves nothing;
+//   * the phase=4 seed of decode layout carries no live-budget query and moves nothing;
 //   * the load prefill plan is bound with the loop context's budget query (lctx.budget_for_shape), so prepare()
 //     checks the walk of its actual pass shape against the live budgets before the backend is touched: a live
 //     shrink, or a budget query that answers nothing (no quote), refuses it as rejected (no side effect, the
-//     decode R_home fallback may publish);
-//   * a rejected seed likewise falls back to publishing decode R_home;
+//     decode layout fallback may publish);
+//   * a rejected seed likewise falls back to publishing decode layout;
 //   * backend_unknown from the seed or the prefill prepare (set_resource_plan failed) stops the load at once:
 //     no decode fallback, no retry, and the prepare's own diagnostic is preserved as the outcome's error;
 //   * the healthy path publishes seed (phase 4) then prefill (phase 0), querying the budget once, for the
@@ -263,8 +263,8 @@ struct LoadOutcome {
   bool prefill_budget_checked = false;
 };
 
-// The engine branch's sequence for an eligible load prefill plan: seed decode R_home (phase 4, no budget query),
-// prepare the prefill with the live budget query, and publish decode R_home (phase 1, no budget query) only as
+// The engine branch's sequence for an eligible load prefill plan: seed decode layout (phase 4, no budget query),
+// prepare the prefill with the live budget query, and publish decode layout (phase 1, no budget query) only as
 // the fallback for a prepare refused before the backend was touched. backend_unknown fails at once, keeping the
 // failing prepare's diagnostic and publishing nothing further.
 LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const UnifiedPlan& pf,
@@ -297,7 +297,7 @@ LoadOutcome load_into_prefill(Fixture& f, const UnifiedPlan& home, const Unified
   const PreparedExecution dec = f.alloc.prepare(f.req(&home, /*seed_only=*/false, /*include_lent=*/false));
   if (!dec.ok) {
     out.failure = dec.failure;
-    out.error = std::string("initial unified decode R_home failed: ") + dec.error;
+    out.error = std::string("initial unified decode layout failed: ") + dec.error;
     return out;
   }
   out.ok = true;
@@ -331,7 +331,7 @@ void test_healthy_load() {
 }
 
 // Live shrink since the solve: the prefill walk exceeds the budgets now, so it is rejected before the backend
-// is touched (no phase-0 publish) and the load falls back to decode R_home — whose bind gets no budget query.
+// is touched (no phase-0 publish) and the load falls back to decode layout — whose bind gets no budget query.
 void test_live_shrink_refuses_prefill() {
   Fixture f;
   const UnifiedPlan home = home_plan();
@@ -397,7 +397,7 @@ void test_seed_backend_unknown_stops() {
 }
 
 // A rejected seed (the model refuses its manifest before anything binds) has no side effect: the load falls
-// back to publishing decode R_home, exactly as a rejected prefill does.
+// back to publishing decode layout, exactly as a rejected prefill does.
 void test_seed_rejected_falls_back_to_decode() {
   Fixture f;
   f.refuse_decode_manifests = 1;

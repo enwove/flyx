@@ -362,11 +362,9 @@ const char* layer_major_refusal(const flyx_model_desc& d) {
   };
   for (int i = 0; i < d.n_blocks; ++i) {
     const auto& b = d.blocks[i];
-    if (b.kind == FLYX_BLOCK_MTP || b.kind == FLYX_BLOCK_KV_SHARED_MTP || b.kind == FLYX_BLOCK_EAGLE4 ||
-        b.kind == FLYX_BLOCK_DV)
+    if ((b.kind == FLYX_BLOCK_MTP && !b.mtp.has_hc) || b.kind == FLYX_BLOCK_KV_SHARED_MTP ||
+        b.kind == FLYX_BLOCK_EAGLE4 || b.kind == FLYX_BLOCK_DV)
       return "an MTP, EAGLE-4 or DV drafter";
-    if (b.kind == FLYX_BLOCK_HC || b.kind == FLYX_BLOCK_PLE || (b.kind == FLYX_BLOCK_ATTN && b.attn.has_indexer))
-      return "hyper-connections, PLE or an index projection";
     // A pass's per-layer inputs are written once and read by every later layer's MLP: no pass has run them a sub-pass
     // at a time.
     if (b.kind == FLYX_BLOCK_PER_LAYER_INPUT) return "per-layer inputs";

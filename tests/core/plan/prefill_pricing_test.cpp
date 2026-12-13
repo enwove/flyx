@@ -214,7 +214,7 @@ struct Harness {
     in.estimate_step_work = work;
     in.contract.phase = 0;
   }
-  // Decode resumes with every weight and K/V resident (R_home), with no headroom to overlap.
+  // Decode resumes with every weight and K/V resident (decode layout), with no headroom to overlap.
   void resume_decode() {
     Ids ids;
     const ResourceManifest m = pass_manifest(0, 1, false, &ids);

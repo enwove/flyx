@@ -103,6 +103,7 @@ struct Qwen4Trunk {
   std::vector<int> kv_cache_layer;
   bool q8_inputs = false;          // some trunk weight takes 8-bit inputs (FLYX_ACT_Q8 / MXFP8_Q8)
   int program_taps = 0, program_contexts = 0;  // TAP / CONTEXT nodes the program holds (no-spec: none)
+  bool has_post_norm_tap = false;              // FLYX_NODE_TAP with FLYX_TAP_NORMED inside the head span
   // The description's states (flyx_model_desc::states, by index), as read: the fixed objects' floors are theirs.
   std::vector<flyx_state> states;
   // Set by read_qwen4_round: the no-spec round program runs this trunk's blocks, the head on every row, ACCEPT of
@@ -165,7 +166,7 @@ interfaces::WorkspaceOp qwen4_generic_workspace(const Qwen4Trunk& trunk, int row
 // (precision, grouping, a hosted store's packing) is the backend's alone, and for every other kind.
 uint64_t fixed_state_floor_bytes(const flyx_state& st);
 
-// The manifest of a bound session (request.kv_geometry), Mode A (one step a layer visit), pass by pass:
+// The manifest of a bound session (request.kv_geometry), Mode A (one step a layer visit), pass by pass or layer by layer:
 //   - prefill: the request's rows in passes from pos_begin (0: a fresh prompt; > 0: a continuation), K/V written at
 //     the absolute positions [pos_begin, pos_begin + rows);
 //   - decode: one row without a drafter, or the verification rows of an attached drafter.  pos_begin
@@ -175,8 +176,8 @@ uint64_t fixed_state_floor_bytes(const flyx_state& st);
 // objects (keys and bytes); its arena and a hosted QSA cache are none, and no graph object is declared.  The geometry
 // is refused (interfaces::kv_geometry_refusal, then Qwen4's): missing, a cache count other than the description's
 // target caches, a cache no trunk layer reads, a tiered cache, a hosted QSA cache without an indexer, a paged cache bound
-// to another visit, or a prefill pass wider than a hosted QSA cache's ring (rows_cap).  req.kv_draft only allows a 2-bit
-// draft (none is declared); req.kv_indexed, layer_by_layer, Mode B, speculation without a drafter, or a
+// to another visit, or a prefill slice wider than a hosted QSA cache's ring (rows_cap).  req.kv_draft only allows a 2-bit
+// draft (none is declared); req.kv_indexed, Mode B, speculation without a drafter, or a
 // decode round program not read refuse it.  The tree is never copied: what the session holds itself is left out of the
 // generated manifest.  Each QSA layer's own selection (its group and token budget, a native KvIndexerSpec, layers of
 // different budgets apart) is named on its visit's steps (ResourceManifest::kv_indexers, ResourceStep::kv_indexer),

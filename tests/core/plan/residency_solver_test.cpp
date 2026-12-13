@@ -1124,15 +1124,15 @@ void test_real_inkling_model(const std::string& plans_dir) {
 
   // Real 16 GB card / 31 GB RAM machine budgets (c.err: 15109 MiB VRAM budget; c.shape.json: 14,926,546,560 B pinned;
   // 28 GiB available RAM).
-  PrefillBudgets home_budgets;
-  home_budgets.device_bytes = 15109ull << 20;      // 15,842,934,784 B (~15.1 GiB usable on 16 GB RTX 5070 Ti)
-  home_budgets.pinned_bytes = 14926546560ull;     // exact c.shape.json:225 WDDM pinned budget
-  home_budgets.ram_bytes = 28ull << 30;           // 28 GiB available RAM on 31.2 GB machine
+  PrefillBudgets decode_budgets;
+  decode_budgets.device_bytes = 15109ull << 20;      // 15,842,934,784 B (~15.1 GiB usable on 16 GB RTX 5070 Ti)
+  decode_budgets.pinned_bytes = 14926546560ull;     // exact c.shape.json:225 WDDM pinned budget
+  decode_budgets.ram_bytes = 28ull << 30;           // 28 GiB available RAM on 31.2 GB machine
 
   ResidencySolverInput sin;
   sin.manifest = &m;
   sin.shape = owner_plan.shape;
-  sin.budgets = home_budgets;
+  sin.budgets = decode_budgets;
   sin.speeds = speeds;
   sin.moves_off_device_in_other_phase = decode_off_gpu;
   sin.plan_name = "inkling2-32k-solved";
@@ -1140,7 +1140,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
 
   const auto solved = plan::solve_prefill_residency(sin);
   check(solved.ok, "solver succeeded on real Inkling-2-Mini (" + solved.error + ")");
-  verify_json_roundtrip_and_fit(m, solved, home_budgets, "real_inkling_solved");
+  verify_json_roundtrip_and_fit(m, solved, decode_budgets, "real_inkling_solved");
   check(solved.timing.total_ms <= owner_timing.total_ms + 1e-6,
         "solved plan is at least as fast as owner ring-2-pageable");
 
@@ -1415,7 +1415,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
                                ResidencySolverResult* best_out) {
     ResidencySolverInput jin;
     jin.shape.rows = req_rows;
-    jin.budgets = home_budgets;
+    jin.budgets = decode_budgets;
     jin.candidate_shapes = cands;
     jin.candidate_pull_ahead = {1};
     jin.candidate_stage_ahead = {2};
@@ -1438,7 +1438,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
     check(res.ok, std::string(title) + " joint solve succeeded (" + res.error + ")");
     if (res.ok) {
       const ResourceManifest bm = jin.build_manifest(res.hand_plan.shape);
-      verify_json_roundtrip_and_fit(bm, res, home_budgets, title);
+      verify_json_roundtrip_and_fit(bm, res, decode_budgets, title);
     }
 
     std::printf("\n=== %s (rows=%d, ctx=%lld, 15109 MiB VRAM, 14.93 GB pinned, 28 GiB RAM) ===\n", title, req_rows,
@@ -1546,7 +1546,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
     const auto pt64 = ok_sp ? plan::price_walk_pass(m64, wp64, wr64, sp64) : plan::PassTiming{};
     // Fit as the runtime and the solver check it: granule-rounded held VRAM, pinned peak, pinned + private pageable.
     const uint64_t priv_ram = wr64.host_peak_bytes + wr64.private_pageable_bytes;
-    const bool fits = wr64.valid && pt64.valid && plan::check_hand_plan_fit(wr64, m64, home_budgets, nullptr);
+    const bool fits = wr64.valid && pt64.valid && plan::check_hand_plan_fit(wr64, m64, decode_budgets, nullptr);
     std::printf("  %-34s | %-18s | %s | total=%7.1f ms (comp=%7.1f exp=%5.1f vmm=%5.1f) | res=%7.1f MiB arena=%7.1f MiB held=%7.1f MiB | H2D=%8.1f D2H=%7.1f | pinned=%7.1f pg=%7.1f privRAM=%7.1f MiB\n",
                 label, format_shape_label(sh).c_str(), fits ? " FITS " : "OVERFL", pt64.total_ms,
                 pt64.compute_total_ms, pt64.exposed_transfer_total_ms, pt64.vmm_pass_total_ms,
@@ -1593,7 +1593,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
     ResidencySolverInput rin;
     rin.manifest = &tm;
     rin.shape = sh;
-    rin.budgets = home_budgets;
+    rin.budgets = decode_budgets;
     rin.speeds = sp;
     rin.moves_off_device_in_other_phase = build_decode_mask(tm);
     rin.candidate_pull_ahead = {1};
@@ -1606,7 +1606,7 @@ void test_real_inkling_model(const std::string& plans_dir) {
     rin.optimize_row_result_hold = true;
     const auto r_opt = plan::solve_prefill_residency(rin);
     check(r_spill.ok && r_opt.ok, std::string(tag) + " spill vs opt both fit");
-    verify_json_roundtrip_and_fit(tm, r_opt, home_budgets, tag);
+    verify_json_roundtrip_and_fit(tm, r_opt, decode_budgets, tag);
 
     auto pr_row = [&](const char* mode, const ResidencySolverResult& r) {
       std::printf("  %-18s %-10s | total=%7.1f ms (comp=%7.1f exp=%5.1f vmm=%5.1f) | res=%7.1f held=%7.1f | "

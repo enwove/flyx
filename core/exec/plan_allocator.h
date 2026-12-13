@@ -53,7 +53,7 @@ struct AllocateRequest {
   std::optional<plan::VmmCostModel> vmm_cost;
   uint64_t held_granule_bytes = 2ull << 20;
   bool include_lent_in_arena = true;
-  bool seed_only = false;  // true: ABI 107 phase=4 load-time seed of R_home without moving weights yet
+  bool seed_only = false;  // true: ABI 107 phase=4 load-time seed of decode layout without moving weights yet
   plan::BuildManifestForRequestFn build_manifest;
   // Live budgets of a pass shape (device / pinned / RAM, each counting what the bound plan holds as reclaimable, so a
   // walk's whole peak is compared once: compute_prefill_budgets). Every prefill bind and every decode bind whose walk
@@ -105,7 +105,7 @@ class PlanAllocator {
   // their set_resource_plan, so a failed or throwing external call leaves the state unknown too.
   void invalidate() noexcept;
 
-  // Seed session-wide pinned and off-GPU weight keys (from load-time R_home) so prefill passes never
+  // Seed session-wide pinned and off-GPU weight keys (from load-time decode layout) so prefill passes never
   // re-tier host_read decode weights to pageable or drop host copies needed when transitioning back to decode.
   void seed_session_keys(const std::unordered_set<uint64_t>& pinned_keys,
                          const std::unordered_set<uint64_t>& other_phase_off_gpu_keys);

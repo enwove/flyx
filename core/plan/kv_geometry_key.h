@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The bound session's K/V geometry (interfaces::SessionKvGeometry, ManifestRequest::kv_geometry) as part of a cache
-// key.  Every runtime cache whose entries were sized under one geometry (UnifiedPlanner's R_home and wide plans,
+// key.  Every runtime cache whose entries were sized under one geometry (UnifiedPlanner's decode layout and wide plans,
 // PlanAllocator's compiled walks and its bound state) keys its entries apart by it, so a plan, a walk or a bound layout
 // made for one session's caches (the paged slots' owner, a FLYX_PAGED_KV_OFF session in its own memory, another kv_cap,
 // rows_cap or wide_rows) is never served to another session, whatever their session_id.

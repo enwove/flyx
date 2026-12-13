@@ -114,13 +114,20 @@ PrefillSplitStatus PrefillPassSplit::make(PrefillPassInputs in, const HandPlanSh
   const int base = in.base_chunk > 0 ? in.base_chunk : in.explicit_chunk;
   int width = std::max(1, planned_pass);
   if (in.explicit_chunk > 0) width = std::min(width, in.explicit_chunk);
-  // seq_limits' max_rows only bounds a pass wider than the session's admitted base pass.
+  // seq_limits' max_rows bounds the rows one kernel/cache-ring launch touches (pass width for pass_by_pass,
+  // sub_rows for layer_by_layer). A layer_by_layer pass whose sub-batches already fit max_rows keeps its full
+  // pass width instead of being split back down to max_rows.
   if (base > 0 && width > base) {
     if (!need_limits()) {
       if (err) *err = "prefill passes: a pass wider than the base pass needs seq_limits";
       return PrefillSplitStatus::needs_limits;
     }
-    if (in.limits->max_rows > 0) width = std::max(base, std::min(width, in.limits->max_rows));
+    const bool lbl_sub_fits = planned.order == interfaces::ManifestOrder::layer_by_layer &&
+                              planned.sub_rows > 0 && planned.sub_rows < width &&
+                              in.limits->max_rows > 0 && planned.sub_rows <= in.limits->max_rows;
+    if (in.limits->max_rows > 0 && !lbl_sub_fits) {
+      width = std::max(base, std::min(width, in.limits->max_rows));
+    }
   }
 
   PrefillPassSplit s;

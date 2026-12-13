@@ -2771,7 +2771,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_group_experts = pe.el.group_experts;
         moe.paged_has_rs = pe.el.layout.has_rs;
         // Do not inherit legacy mapped_experts' unmeasured gather[1]=true before measure_paged_gather() runs;
-        // otherwise load-time seq_size reserves up to 326 MiB of unused multi-row gather scratch from R_home.
+        // otherwise load-time seq_size reserves up to 326 MiB of unused multi-row gather scratch from decode layout.
         moe.paged_gather_r1 = false;
         moe.paged_gather_multi = false;
         moe.paged_cpu_ok_dev = pe.el.dev_cpu_ok;

@@ -2,7 +2,7 @@
 // The bound session's K/V geometry (SessionBinding::kv_geometry) through every runtime plan, projection and cache
 // (pure CPU, no CUDA): every manifest a step builds carries the session's own geometry, whatever the model tree (a tree
 // or none), the phase, the pass (a narrowed first pass included) or the request path (planner, allocator, rebalance);
-// UnifiedPlanner's R_home and wide caches and PlanAllocator's compiled entries, seeds and bound state key by it, so
+// UnifiedPlanner's decode layout and wide caches and PlanAllocator's compiled entries, seeds and bound state key by it, so
 // sessions with the same session_id 0 and other geometries (the paged slots' owner, FLYX_PAGED_KV_OFF, another kv_cap
 // under one layout hash) never share a plan, a compiled walk or the fast path; an equal geometry under a new pointer
 // (a rebind) keeps every cache warm with one resolution and no publish; steady rounds resolve, build, query and
@@ -498,7 +498,7 @@ void test_rebalance_carries_session_geometry() {
 }
 
 // Same session_id 0, other geometries, one planner and one allocator: the owner's paged K/V, an OFF session and a
-// wider kv_cap under the very same layout hash never share an R_home, a wide plan, a compiled walk or the fast path.
+// wider kv_cap under the very same layout hash never share a decode layout, a wide plan, a compiled walk or the fast path.
 void test_same_session_id_other_geometries_isolated() {
   Harness h;
   const Geometry owner = make_geometry(kOwnerCap, KvHome::paged);
@@ -524,18 +524,18 @@ void test_same_session_id_other_geometries_isolated() {
   const PreparedStep b0 = lb.prepare_step(prompt(kPrompt, 0));
   CHECK(b0.ok && !b0.plan.cache_hit && !b0.allocated.already_active && h.planner.wide_cache_misses() == wide_miss + 1);
   CHECK(h.mock.calls == ++calls && h.mock.kv_objects == 0 && h.model.log.all_since(from, off.get()));
-  // Back to the owner: its rounds bind its own R_home.
+  // Back to the owner: its rounds bind its own decode layout.
   const PreparedStep a1 = la.prepare_step(round_at(kPrompt));
   CHECK(a1.ok && h.mock.last_phase == 1 && h.mock.calls == ++calls && h.mock.kv_bytes == owner_kv);
   CHECK(la.prepare_step(round_at(kPrompt + 1)).allocated.already_active && h.mock.calls == calls);
-  // The OFF session's first round: its own R_home (a miss: the owner's R_home is keyed apart), its own compiled walk,
+  // The OFF session's first round: its own decode layout (a miss: the owner's decode layout is keyed apart), its own compiled walk,
   // published; then steady on its own.
-  const uint64_t home_miss = h.planner.home_cache_misses();
+  const uint64_t home_miss = h.planner.decode_layout_cache_misses();
   from = h.model.log.count();
   const PreparedStep b1 = lb.prepare_step(round_at(kPrompt));
   CHECK(h.model.log.count() > from && h.model.log.all_since(from, off.get()));
   CHECK(b1.ok && !b1.allocated.already_active && h.mock.calls == ++calls && h.mock.kv_objects == 0);
-  CHECK(h.planner.home_cache_misses() > home_miss);
+  CHECK(h.planner.decode_layout_cache_misses() > home_miss);
   CHECK(lb.prepare_step(round_at(kPrompt + 1)).allocated.already_active && h.mock.calls == calls);
 
   // The owner again: never the OFF session's binding through the fast path; its compiled walk comes back (a hit).
@@ -558,7 +558,7 @@ void test_same_session_id_other_geometries_isolated() {
 }
 
 // A rebind on the same geometry pointer, or on an equal one under a new pointer (a new Generation binding the same
-// session), keeps R_home, the compiled walk and the bound state: no build, no publish, one resolution for the new
+// session), keeps decode layout, the compiled walk and the bound state: no build, no publish, one resolution for the new
 // pointer.  A rebuild (another geometry) binds its own once, then rounds are steady again.
 void test_rebind_and_rebuild() {
   Harness h;
@@ -644,7 +644,7 @@ void test_seed_keys_by_geometry() {
   preq.state = snapshot_runtime_state(c, preq.work);
   preq.speeds = &h.speeds;
   preq.build_manifest = [&](const ManifestRequest& mr) { return h.model.resource_manifest(mr); };
-  const UnifiedPlan home = h.planner.solve_steady_layout(preq, kPrompt + 1);
+  const UnifiedPlan home = h.planner.solve_decode_layout(preq, kPrompt + 1);
   CHECK(home.ok && home.manifest_req.kv_geometry == owner);
   if (!home.ok) return;
 
@@ -716,7 +716,7 @@ void test_explicit_geometry_not_overwritten() {
 // so zero indexed builds under OFF prove the planner does not try -- forced indexed, auto with an indexed layout
 // still active, and forced exact alike -- while unknown/owner geometries (paged_kv_off() false, arena homes
 // included: OFF is the frozen mode, never inferred from homes) try and select exactly as before. The same
-// session_id under owner -> OFF -> owner never shares an R_home across the switch and gets its own back after
+// session_id under owner -> OFF -> owner never shares a decode layout across the switch and gets its own back after
 // it. Forcing indexed under OFF still solves the exact candidate (and with it the session): the backend layout's
 // FLYX_KV_STRATA method is the caller's and runs as the session's private eager strata copy under OFF, priced by
 // seq_size -- the planner's switch only ever chose among paged objects, and never rewrites that method.
@@ -757,7 +757,7 @@ void test_paged_kv_off_never_tries_indexed() {
     req.state.active_kv_indexed = active_indexed;
     req.speeds = &h.speeds;
     req.build_manifest = build;
-    return planner.solve_steady_layout(req, kPrompt + 1, use_cache);
+    return planner.solve_decode_layout(req, kPrompt + 1, use_cache);
   };
 
   // Unknown/owner geometry, forced indexed: tried once and selected.
@@ -810,18 +810,18 @@ void test_paged_kv_off_never_tries_indexed() {
     int before = indexed_builds;
     const UnifiedPlan own1 = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
     CHECK(own1.ok && own1.kv_indexed && indexed_builds == before + 1);
-    const uint64_t misses0 = planner.home_cache_misses(), hits0 = planner.home_cache_hits();
+    const uint64_t misses0 = planner.decode_layout_cache_misses(), hits0 = planner.decode_layout_cache_hits();
     before = indexed_builds;
     int builds_before = builds;
     const UnifiedPlan off1 = solve(planner, off_same_homes, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
     CHECK(off1.ok && !off1.kv_indexed && indexed_builds == before && builds == builds_before + 1);
-    CHECK(planner.home_cache_misses() == misses0 + 1 && off1.layout_hash != own1.layout_hash);
+    CHECK(planner.decode_layout_cache_misses() == misses0 + 1 && off1.layout_hash != own1.layout_hash);
     before = indexed_builds;
     builds_before = builds;
     const UnifiedPlan own2 = solve(planner, owner, /*force=*/true, /*active_indexed=*/false, /*use_cache=*/true);
     if (!own2.ok) std::fprintf(stderr, "owner again: %s\n", own2.error.c_str());
     CHECK(own2.ok && own2.kv_indexed && indexed_builds == before && builds == builds_before);
-    CHECK(planner.home_cache_hits() == hits0 + 1 && own2.layout_hash == own1.layout_hash);
+    CHECK(planner.decode_layout_cache_hits() == hits0 + 1 && own2.layout_hash == own1.layout_hash);
   }
 }
 
@@ -1039,7 +1039,7 @@ void test_short_session_off_label_and_static() {
 
 // The load-time solves/publishes (engine's hreq, pf_req and make_base_areq) run before any session exists, so they
 // carry a tree-less binding on the load's geometry snapshot: the real owner session -- equal content under a new
-// pointer -- hits the R_home it seeded, the wide plan it solved and the phase=4 seed it compiled, while OFF and
+// pointer -- hits the decode layout it seeded, the wide plan it solved and the phase=4 seed it compiled, while OFF and
 // short sessions key apart by content. Budgets are part of the home key and bound the wide/compiled plans, so a
 // shrunken live budget re-solves/refuses rather than reusing what no longer fits.
 void test_treeless_load_seeds_owner_caches() {
@@ -1077,16 +1077,16 @@ void test_treeless_load_seeds_owner_caches() {
   };
   const WorkBatch dec_work = round_at(kPrompt);
 
-  // Load R_home (hreq, tree-less) -> the owner session's first steady solve (equal content, new pointer) hits it.
-  uint64_t hits0 = h.planner.home_cache_hits(), misses0 = h.planner.home_cache_misses();
-  const UnifiedPlan home_load = h.planner.solve_steady_layout(home_req(&load_bound, dec_work), kPrompt + 1);
-  CHECK(home_load.ok && h.planner.home_cache_misses() == misses0 + 1 && h.planner.home_cache_hits() == hits0);
+  // Load decode layout (hreq, tree-less) -> the owner session's first steady solve (equal content, new pointer) hits it.
+  uint64_t hits0 = h.planner.decode_layout_cache_hits(), misses0 = h.planner.decode_layout_cache_misses();
+  const UnifiedPlan home_load = h.planner.solve_decode_layout(home_req(&load_bound, dec_work), kPrompt + 1);
+  CHECK(home_load.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   if (!home_load.ok) return;
   const size_t builds = h.model.log.count();
-  hits0 = h.planner.home_cache_hits();
-  misses0 = h.planner.home_cache_misses();
-  const UnifiedPlan home_owner = h.planner.solve_steady_layout(home_req(&owner_bound, dec_work), kPrompt + 1);
-  CHECK(home_owner.ok && h.planner.home_cache_hits() == hits0 + 1 && h.planner.home_cache_misses() == misses0);
+  hits0 = h.planner.decode_layout_cache_hits();
+  misses0 = h.planner.decode_layout_cache_misses();
+  const UnifiedPlan home_owner = h.planner.solve_decode_layout(home_req(&owner_bound, dec_work), kPrompt + 1);
+  CHECK(home_owner.ok && h.planner.decode_layout_cache_hits() == hits0 + 1 && h.planner.decode_layout_cache_misses() == misses0);
   CHECK(home_owner.layout_hash == home_load.layout_hash && h.model.log.count() == builds);
   CHECK(same_kv_geometry_content(home_owner.manifest_req.kv_geometry.get(), owner_copy.get()));
 
@@ -1094,19 +1094,19 @@ void test_treeless_load_seeds_owner_caches() {
   {
     PlanRequest r = home_req(&owner_bound, dec_work);
     r.state.budgets.device_bytes -= 1;
-    hits0 = h.planner.home_cache_hits();
-    misses0 = h.planner.home_cache_misses();
-    const UnifiedPlan shrunk = h.planner.solve_steady_layout(r, kPrompt + 1);
-    CHECK(shrunk.ok && h.planner.home_cache_misses() == misses0 + 1 && h.planner.home_cache_hits() == hits0);
+    hits0 = h.planner.decode_layout_cache_hits();
+    misses0 = h.planner.decode_layout_cache_misses();
+    const UnifiedPlan shrunk = h.planner.solve_decode_layout(r, kPrompt + 1);
+    CHECK(shrunk.ok && h.planner.decode_layout_cache_misses() == misses0 + 1 && h.planner.decode_layout_cache_hits() == hits0);
   }
   // OFF and short sessions, same everything else: their own geometries, their own misses.
-  misses0 = h.planner.home_cache_misses();
-  const UnifiedPlan home_off = h.planner.solve_steady_layout(home_req(&off_bound, dec_work), kPrompt + 1);
+  misses0 = h.planner.decode_layout_cache_misses();
+  const UnifiedPlan home_off = h.planner.solve_decode_layout(home_req(&off_bound, dec_work), kPrompt + 1);
   CHECK(home_off.ok && home_off.manifest_req.kv_geometry == off_geo &&
-        h.planner.home_cache_misses() == misses0 + 1);
-  const UnifiedPlan home_short = h.planner.solve_steady_layout(home_req(&short_bound, dec_work), kPrompt + 1);
+        h.planner.decode_layout_cache_misses() == misses0 + 1);
+  const UnifiedPlan home_short = h.planner.solve_decode_layout(home_req(&short_bound, dec_work), kPrompt + 1);
   CHECK(home_short.ok && home_short.manifest_req.kv_geometry == short_geo &&
-        h.planner.home_cache_misses() == misses0 + 2);
+        h.planner.decode_layout_cache_misses() == misses0 + 2);
 
   // Load wide plan (pf_req, tree-less) -> the owner session's identical first prefill hits it; OFF keys apart.
   const WorkBatch pf_work = prompt(kPrompt, 0);
@@ -1189,7 +1189,7 @@ void test_treeless_load_seeds_owner_caches() {
 // The hosted caches' fetch quote (flyx_seq_size::qsa_round_bytes / qsa_prompt_bytes) rides in the geometry as a price:
 // session_kv_geometry_from carries the backend's own answer (0 included, never raw K/V bytes); the physical identity
 // (content, hash, the interner's canonical geometry, the allocator's walks and bound state) leaves it out, so a fresher
-// quote of one layout rebinds and publishes nothing; the planner keys R_home and wide plans by the request geometry's
+// quote of one layout rebinds and publishes nothing; the planner keys decode layout and wide plans by the request geometry's
 // own quote, so a plan priced under one quote is never served for another, and an equal quote is served again.  The
 // rows past the dense prefix are billed once for the whole model (this model names no native indexer: every row),
 // never per visit; a geometry without a hosted cache has no price whatever its quote.
@@ -1237,7 +1237,7 @@ void test_hosted_quote_is_price_not_identity() {
   const Geometry q1_again = hosted(24000000, 2400000);
   CHECK(same_kv_geometry_content(q1.get(), q2.get()) && !(kv_geometry_price_of(q1.get()) == kv_geometry_price_of(q2.get())));
 
-  // The planner: R_home at one context, and the prompt's wide plan.
+  // The planner: decode layout at one context, and the prompt's wide plan.
   {
     Harness h;
     auto request = [&](const BoundModelTree& bound, const WorkBatch& work) {
@@ -1253,20 +1253,20 @@ void test_hosted_quote_is_price_not_identity() {
     };
     auto steady = [&](const Geometry& g) {
       const BoundModelTree bound = h.model.bind_session(binding(g));
-      return h.planner.solve_steady_layout(request(bound, round_at(kPrompt)), kPrompt + 1);
+      return h.planner.solve_decode_layout(request(bound, round_at(kPrompt)), kPrompt + 1);
     };
-    const uint64_t miss0 = h.planner.home_cache_misses(), hit0 = h.planner.home_cache_hits();
+    const uint64_t miss0 = h.planner.decode_layout_cache_misses(), hit0 = h.planner.decode_layout_cache_hits();
     const UnifiedPlan p1 = steady(q1);
-    CHECK(p1.ok && h.planner.home_cache_misses() == miss0 + 1);
+    CHECK(p1.ok && h.planner.decode_layout_cache_misses() == miss0 + 1);
     const UnifiedPlan p1_hit = steady(q1);
-    CHECK(p1_hit.ok && h.planner.home_cache_hits() == hit0 + 1 && p1_hit.exec_ms == p1.exec_ms);
+    CHECK(p1_hit.ok && h.planner.decode_layout_cache_hits() == hit0 + 1 && p1_hit.exec_ms == p1.exec_ms);
     const UnifiedPlan p2 = steady(q2);
-    CHECK(p2.ok && h.planner.home_cache_misses() == miss0 + 2);  // another quote: priced again, never p1's
+    CHECK(p2.ok && h.planner.decode_layout_cache_misses() == miss0 + 2);  // another quote: priced again, never p1's
     CHECK(p2.layout_hash == p1.layout_hash);                     // the same layout: nothing to bind again
     // One row past the (absent) dense prefix, once for both hosted visits.
     CHECK(std::abs((p2.exec_ms - p1.exec_ms) - (48000000.0 - 24000000.0) / h2d) < 1e-9 * (1.0 + p2.exec_ms));
     const UnifiedPlan p3 = steady(q1_again);  // an equal quote under a new pointer: the first plan, by value
-    CHECK(p3.ok && h.planner.home_cache_hits() == hit0 + 2 && p3.exec_ms == p1.exec_ms);
+    CHECK(p3.ok && h.planner.decode_layout_cache_hits() == hit0 + 2 && p3.exec_ms == p1.exec_ms);
     // The interner gave q2 and q1_again q1's canonical geometry: the price never splits the physical identity.
     CHECK(h.planner.kv_geometry_resolutions() == 3);
 
@@ -1290,9 +1290,9 @@ void test_hosted_quote_is_price_not_identity() {
     const Geometry pa = hosted(24000000, 2400000, KvHome::paged);
     const Geometry pb = hosted(48000000, 4800000, KvHome::paged);
     const UnifiedPlan a = steady(pa);
-    const uint64_t hits = h.planner.home_cache_hits();
+    const uint64_t hits = h.planner.decode_layout_cache_hits();
     const UnifiedPlan b = steady(pb);
-    CHECK(a.ok && b.ok && h.planner.home_cache_hits() == hits + 1 && b.exec_ms == a.exec_ms);
+    CHECK(a.ok && b.ok && h.planner.decode_layout_cache_hits() == hits + 1 && b.exec_ms == a.exec_ms);
   }
 
   // Through the loop: a session rebound to its layout under a fresher quote binds and publishes nothing (the
@@ -1302,15 +1302,15 @@ void test_hosted_quote_is_price_not_identity() {
     UnifiedExecutionLoop loop;
     loop.bind(h.ctx(), binding(q1));
     CHECK(loop.prepare_step(prompt(kPrompt, 0)).ok && loop.prepare_step(round_at(kPrompt)).ok);
-    const PreparedStep r0 = loop.prepare_step(round_at(kPrompt + 1));  // steady: R_home under q1
+    const PreparedStep r0 = loop.prepare_step(round_at(kPrompt + 1));  // steady: decode layout under q1
     CHECK(r0.ok && r0.allocated.already_active);
     const int calls = h.mock.calls;
-    const uint64_t ares = h.alloc.kv_geometry_resolutions(), misses = h.planner.home_cache_misses();
+    const uint64_t ares = h.alloc.kv_geometry_resolutions(), misses = h.planner.decode_layout_cache_misses();
     loop.bind(h.ctx(), binding(q2));
     const PreparedStep r = loop.prepare_step(round_at(kPrompt + 2));
     CHECK(r.ok && r.allocated.already_active && h.mock.calls == calls);  // no rebind, no publish
     CHECK(h.alloc.kv_geometry_resolutions() == ares + 1);                // the new pointer, to the same layout
-    CHECK(h.planner.home_cache_misses() == misses + 1);                  // R_home priced again under q2
+    CHECK(h.planner.decode_layout_cache_misses() == misses + 1);                  // decode layout priced again under q2
     CHECK(r.plan.exec_ms > r0.plan.exec_ms + 0.5);                       // + 1 ms a round on the link
     CHECK(loop.prepare_step(round_at(kPrompt + 3)).allocated.already_active && h.mock.calls == calls);
     CHECK(h.model.log.refused == 0);

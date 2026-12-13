@@ -291,7 +291,7 @@ void test_scope_and_session_binding() {
   CHECK(mr.kv_draft);
 }
 
-void test_2d_steady_home_prioritizes_high_density_layers() {
+void test_2d_decode_layout_prioritizes_high_density_layers() {
   SyntheticModel model;
   HardwareSpeeds speeds = make_test_speeds();
   UnifiedPlanner planner;
@@ -310,23 +310,23 @@ void test_2d_steady_home_prioritizes_high_density_layers() {
   req.work.is_decode_round = true;
   req.work.allow_host_compute = true;
 
-  const UnifiedPlan r_home = planner.solve_steady_layout(req, 8192);
-  CHECK(r_home.ok);
-  CHECK(r_home.is_steady_home);
-  CHECK(r_home.phase == 1);
-  CHECK(r_home.layers.size() == 7);  // embed + 5 visits + head
+  const UnifiedPlan decode_plan = planner.solve_decode_layout(req, 8192);
+  CHECK(decode_plan.ok);
+  CHECK(decode_plan.is_decode_layout);
+  CHECK(decode_plan.phase == 1);
+  CHECK(decode_plan.layers.size() == 7);  // embed + 5 visits + head
   // All dense layers resident (height axis kept whole for fast decode).
-  for (size_t i = 1; i <= 5; ++i) CHECK(r_home.layers[i].dense_on_device);
+  for (size_t i = 1; i <= 5; ++i) CHECK(decode_plan.layers[i].dense_on_device);
   // Looped core visits (visits 0..3 -> layers 0,1) should hold MORE resident experts than coda visit 4 (layer 2).
-  CHECK(r_home.layers[1].resident_experts > r_home.layers[5].resident_experts);
-  CHECK(r_home.layers[1].resident_experts == 64);  // all 8 groups x 8 experts resident on high-density core!
-  CHECK(r_home.layers[5].cold_on_cpu);             // cold coda experts assigned to host_compute!
+  CHECK(decode_plan.layers[1].resident_experts > decode_plan.layers[5].resident_experts);
+  CHECK(decode_plan.layers[1].resident_experts == 64);  // all 8 groups x 8 experts resident on high-density core!
+  CHECK(decode_plan.layers[5].cold_on_cpu);             // cold coda experts assigned to host_compute!
 
   // Second call at ctx 7900 (same 8K bucket as 8192) hits home cache immediately.
-  const UnifiedPlan r_home2 = planner.solve_steady_layout(req, 7900);
-  CHECK(r_home2.ok);
-  CHECK(r_home2.layout_hash == r_home.layout_hash);
-  CHECK(planner.home_cache_hits() >= 1);
+  const UnifiedPlan decode_plan2 = planner.solve_decode_layout(req, 7900);
+  CHECK(decode_plan2.ok);
+  CHECK(decode_plan2.layout_hash == decode_plan.layout_hash);
+  CHECK(planner.decode_layout_cache_hits() >= 1);
 }
 
 void test_unified_loop_prefill_to_steady_decode_no_horizon() {
@@ -394,7 +394,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
           ++prefill_steps;
           CHECK(prep.plan.phase == 0);
           CHECK(prep.plan.exec_ms > 0.0);
-          CHECK(prep.plan.move_home_ms >= 0.0);
+          CHECK(prep.plan.move_to_decode_ms >= 0.0);
           res.metrics.rows = w.rows;
           res.metrics.is_decode_round = false;
           res.metrics.total_flops = 1e12;
@@ -435,7 +435,7 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
   CHECK(decode_steps == 10);
   CHECK(loop.steady_fast_path_hits() >= 9);
   CHECK(allocator.fast_path_skips() >= 9);
-  CHECK(mock_bm.set_plan_calls == 2);  // exactly 1 prefill publish + 1 return-to-R_home publish!
+  CHECK(mock_bm.set_plan_calls == 2);  // exactly 1 prefill publish + 1 return-to-decode layout publish!
   CHECK(feedback_q.pending() >= 1);    // async feedback queued without mutating speeds mid-decode!
   CHECK(feedback_q.drain_into(&speeds) >= 1);
   CHECK(speeds.online_samples >= 1);   // async feedback queue refined HardwareSpeeds for next request!
@@ -495,7 +495,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 1) Short context (2K) under large --ctx 131072 where Exact fits VRAM: stays Exact, kv_draft stays 0-byte empty!
   {
     const auto req = make_req(/*active_ctx=*/2048, /*max_ctx=*/131072, /*dev_bytes=*/3200ull << 20, false);
-    const UnifiedPlan p = planner.solve_steady_layout(req, 2048);
+    const UnifiedPlan p = planner.solve_decode_layout(req, 2048);
     CHECK(p.ok);
     CHECK(!p.kv_indexed);
     const ResourceManifest m = req.build_manifest(make_dec_mr(2047, 131072, false));
@@ -517,8 +517,8 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
     const uint64_t tight_vram = 2800ull << 20;
     const auto req_auto = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, std::nullopt);
     const auto req_exact = make_req(/*active_ctx=*/131072, /*max_ctx=*/131072, tight_vram, false, false);
-    const UnifiedPlan p_auto = planner.solve_steady_layout(req_auto, 131072);
-    const UnifiedPlan p_exact = planner.solve_steady_layout(req_exact, 131072);
+    const UnifiedPlan p_auto = planner.solve_decode_layout(req_auto, 131072);
+    const UnifiedPlan p_exact = planner.solve_decode_layout(req_exact, 131072);
     CHECK(p_auto.ok && p_exact.ok);
     CHECK(p_auto.kv_indexed);
     CHECK(!p_exact.kv_indexed);
@@ -544,7 +544,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 3) Forced --kv-method strata honors Indexed even at short context (512).
   {
     const auto req = make_req(/*active_ctx=*/512, /*max_ctx=*/32768, /*dev_bytes=*/2800ull << 20, false, true);
-    const UnifiedPlan p = planner.solve_steady_layout(req, 512);
+    const UnifiedPlan p = planner.solve_decode_layout(req, 512);
     CHECK(p.ok);
     CHECK(p.kv_indexed);
   }
@@ -552,7 +552,7 @@ void test_kv_indexer_auto_switch_and_hysteresis() {
   // 4) Extreme VRAM limit where even kv_draft overflows VRAM (1M+ ctx): demotes kv_draft to host_read without OOM!
   {
     const auto req = make_req(/*active_ctx=*/524288, /*max_ctx=*/524288, /*dev_bytes=*/1200ull << 20, false, true);
-    const UnifiedPlan p = planner.solve_steady_layout(req, 524288);
+    const UnifiedPlan p = planner.solve_decode_layout(req, 524288);
     CHECK(p.ok);
     CHECK(p.kv_indexed);
     const ResourceManifest dm = req.build_manifest(make_dec_mr(524287, 524288, true));
@@ -595,14 +595,14 @@ void test_object_level_compute_target_propagation() {
   // Case A: Fast PCIe 5.0 host_read (58 GB/s) vs moderate CPU (30 GB/s) -> auto chooses gpu_host_read.
   HardwareSpeeds sp_fast_pcie;
   const PlanRequest req_gpu = make_req(58.0, 30.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_fast_pcie);
-  const UnifiedPlan p_gpu = planner.solve_steady_layout(req_gpu, 1024);
+  const UnifiedPlan p_gpu = planner.solve_decode_layout(req_gpu, 1024);
   CHECK(p_gpu.ok);
   CHECK(p_gpu.host_compute_keys.empty());
 
   // Case B: Slower PCIe (24 GB/s) vs fast AVX-512 CPU (32 GB/s) -> auto promotes off-GPU expert_group to ComputeTarget::cpu.
   HardwareSpeeds sp_slow_pcie;
   const PlanRequest req_cpu = make_req(24.0, 32.0, /*allow_cpu=*/true, /*force_cpu=*/false, &sp_slow_pcie);
-  const UnifiedPlan p_cpu = planner.solve_steady_layout(req_cpu, 1024);
+  const UnifiedPlan p_cpu = planner.solve_decode_layout(req_cpu, 1024);
   CHECK(p_cpu.ok);
   CHECK(!p_cpu.host_compute_keys.empty());
   CHECK(p_cpu.layout_hash != p_gpu.layout_hash);  // ComputeTarget flip must invalidate cached decode graph hash!
@@ -610,7 +610,7 @@ void test_object_level_compute_target_propagation() {
   // Case C: Explicit force_host_compute overrides fast PCIe and serializes FLYX_RES_COMPUTE_CPU into FlatResourcePlan.
   HardwareSpeeds sp_forced;
   const PlanRequest req_forced = make_req(58.0, 20.0, /*allow_cpu=*/true, /*force_cpu=*/true, &sp_forced);
-  const UnifiedPlan p_forced = planner.solve_steady_layout(req_forced, 1024);
+  const UnifiedPlan p_forced = planner.solve_decode_layout(req_forced, 1024);
   CHECK(p_forced.ok);
   CHECK(!p_forced.host_compute_keys.empty());
 
@@ -663,7 +663,7 @@ void test_physics_ranker_and_online_compute_convergence() {
   const UnifiedPlan p = planner.plan(req);
   CHECK(p.ok);
   CHECK(p.phase == 0);
-  // 1 R_home + 1 stay_home + 2 probes (r_lo/r_hi) + Top-2..3 exact verify + 1 winner rebuild <= 10 (vs 20+ brute force).
+  // 1 decode layout + 1 stay_home + 2 probes (r_lo/r_hi) + Top-2..3 exact verify + 1 winner rebuild <= 10 (vs 20+ brute force).
   CHECK(manifest_calls <= 12);
 
   // 2) First wide compute pass (device-event window, no attention in it) converges briskly (alpha=0.55) from an
@@ -694,7 +694,7 @@ void test_physics_ranker_and_online_compute_convergence() {
 }
 
 void test_stay_home_minimal_trim_and_post_router_overlap() {
-  // 1) Short prefill (rows=16, e.g. Turn-2 continuation / Vision) when R_home fills nearly 100% of device_bytes:
+  // 1) Short prefill (rows=16, e.g. Turn-2 continuation / Vision) when decode layout fills nearly 100% of device_bytes:
   //    stay_home_cand trims only a small tail of lowest-priority resident weights to fit prefill workspace instead of
   //    evicting the entire model into wide streaming.
   {
@@ -702,7 +702,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     UnifiedPlanner planner;
     auto build_m = [](const ManifestRequest& mr) { return build_synthetic_moe_manifest(mr); };
 
-    // First solve R_home at 1600 MiB (fills device_bytes closely with resident dense + expert groups).
+    // First solve decode layout at 1600 MiB (fills device_bytes closely with resident dense + expert groups).
     PlanRequest dec_req;
     dec_req.speeds = &speeds;
     dec_req.build_manifest = build_m;
@@ -714,21 +714,21 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     dec_req.state.budgets.pinned_bytes = 4096ull << 20;
     dec_req.state.budgets.ram_bytes = 8192ull << 20;
     dec_req.state.active_classes_mask = ~0u;
-    const UnifiedPlan r_home = planner.solve_steady_layout(dec_req, 1024);
-    CHECK(r_home.ok);
+    const UnifiedPlan decode_plan = planner.solve_decode_layout(dec_req, 1024);
+    CHECK(decode_plan.ok);
     int home_experts = 0;
-    for (const auto& lr : r_home.layers) home_experts += lr.resident_experts;
+    for (const auto& lr : decode_plan.layers) home_experts += lr.resident_experts;
     CHECK(home_experts > 0);
 
-    // Now run a short 16-row continuation with device_bytes tightly equal to R_home's held peak so extra prefill
+    // Now run a short 16-row continuation with device_bytes tightly equal to decode layout's held peak so extra prefill
     // workspace forces stay_home_cand to minimally tail-trim rather than failing and evicting everything.
     PlanRequest pf_req = dec_req;
     pf_req.work.rows = 16;
     pf_req.work.pos_begin = 1024;
     pf_req.work.is_decode_round = false;
-    pf_req.state.current_layers = r_home.layers;
-    pf_req.state.home_budgets = dec_req.state.budgets;
-    pf_req.state.budgets.device_bytes = r_home.held_peak_bytes;
+    pf_req.state.current_layers = decode_plan.layers;
+    pf_req.state.decode_budgets = dec_req.state.budgets;
+    pf_req.state.budgets.device_bytes = decode_plan.held_peak_bytes;
     pf_req.state.max_prefill_rows = 4096;
     pf_req.state.min_shape_rows = 512;
     const UnifiedPlan pf = planner.plan(pf_req);
@@ -737,7 +737,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     CHECK(pf.shape.order == ManifestOrder::pass_by_pass);
     int pf_experts = 0;
     for (const auto& lr : pf.layers) pf_experts += lr.resident_experts;
-    // Retained >= 75% of R_home's resident experts (minimal tail-trim, not full eviction).
+    // Retained >= 75% of decode layout's resident experts (minimal tail-trim, not full eviction).
     CHECK(pf_experts * 4 >= home_experts * 3);
   }
 
@@ -761,7 +761,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     req.state.budgets.pinned_bytes = 4096ull << 20;
     req.state.budgets.ram_bytes = 8192ull << 20;
     req.state.active_classes_mask = ~0u;
-    const UnifiedPlan p = planner.solve_steady_layout(req, 1024);
+    const UnifiedPlan p = planner.solve_decode_layout(req, 1024);
     CHECK(p.ok);
     CHECK(p.host_compute_keys.empty());
 
@@ -770,7 +770,7 @@ void test_stay_home_minimal_trim_and_post_router_overlap() {
     PlanRequest spec_req = req;
     spec_req.work.rows = 8;
     spec_req.work.speculation = true;
-    const UnifiedPlan ps = planner.solve_steady_layout(spec_req, 1024);
+    const UnifiedPlan ps = planner.solve_decode_layout(spec_req, 1024);
     CHECK(ps.ok);
     CHECK(ps.host_compute_keys.empty());
   }
@@ -928,7 +928,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     CHECK(heat.layer_stats(0).prompt_mix > 0.50);
   }
 
-  // 2) UnifiedPlanner::solve_steady_layout with G=1 per-expert OBJs:
+  // 2) UnifiedPlanner::solve_decode_layout with G=1 per-expert OBJs:
   //    cross-layer visits * heat_share / bytes selects a super-hot 1x coda expert over a dead-cold 2x core expert,
   //    populates exact non-contiguous resident_expert_ids, honors fixed_host_pageable_keys, and adapts to prompts.
   {
@@ -1024,7 +1024,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req.state.budgets.ram_bytes = 8192ull << 20;
     req.state.active_classes_mask = ~0u;
 
-    const UnifiedPlan p1 = planner.solve_steady_layout(req, 128);
+    const UnifiedPlan p1 = planner.solve_decode_layout(req, 128);
     CHECK(p1.ok);
     CHECK(p1.layers.size() == 7);  // embed + 5 visits + head
     const auto& l0 = p1.layers[1];  // physical layer 0
@@ -1047,7 +1047,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     req_rebalance.state.host_tiers_fixed = true;
     req_rebalance.state.fixed_host_pageable_keys.insert(
         default_object_key(ObjectKind::expert_group, {OwnerKind::layer, 0}, 0));
-    const UnifiedPlan p_rebalance = planner.solve_steady_layout(req_rebalance, 128);
+    const UnifiedPlan p_rebalance = planner.solve_decode_layout(req_rebalance, 128);
     CHECK(p_rebalance.ok);
     CHECK(!contains(p_rebalance.layers[1].resident_expert_ids, 0));
     CHECK(contains(p_rebalance.layers[1].host_expert_ids, 0));
@@ -1056,7 +1056,7 @@ void test_per_expert_obj_heat_ranking_and_online_adaptation() {
     // Online prompt shift: prompt routes heavily to L2 expert 3 -> bumps heat version and promotes expert 3 to VRAM.
     const std::vector<uint64_t> l2_prompt = {10, 10, 10, 20000, 10, 10, 10, 10};
     CHECK(heat.observe_prompt(2, l2_prompt));
-    const UnifiedPlan p2 = planner.solve_steady_layout(req, 128);
+    const UnifiedPlan p2 = planner.solve_decode_layout(req, 128);
     CHECK(p2.ok);
     CHECK(!p2.cache_hit);
     CHECK(contains(p2.layers[5].resident_expert_ids, 3));
@@ -1183,10 +1183,10 @@ void test_m0_tight_pinned_fast_fallback_and_session_resident_no_host() {
   req.state.budgets.device_bytes = 1800ull << 20;
   req.state.budgets.pinned_bytes = 1100ull << 20;
   req.state.budgets.ram_bytes = 4096ull << 20;
-  req.state.home_budgets = req.state.budgets;
+  req.state.decode_budgets = req.state.budgets;
 
-  // 1. Verify session_resident_keys stay Keep::resident in R_home with 0 host backing.
-  const UnifiedPlan home = planner.solve_steady_layout(req, 16384);
+  // 1. Verify session_resident_keys stay Keep::resident in decode layout with 0 host backing.
+  const UnifiedPlan home = planner.solve_decode_layout(req, 16384);
   CHECK(home.ok);
   for (uint64_t k : req.state.session_resident_keys) {
     CHECK(home.resident_keys.count(k) == 1);
@@ -1295,9 +1295,9 @@ void test_m3_single_copy_3tier_decode_and_1m_hybrid_kv() {
   req.state.budgets.device_bytes = 2800ull << 20;
   req.state.budgets.pinned_bytes = 1600ull << 20;
   req.state.budgets.ram_bytes = 8192ull << 20;
-  req.state.home_budgets = req.state.budgets;
+  req.state.decode_budgets = req.state.budgets;
 
-  const UnifiedPlan home = planner.solve_steady_layout(req, 1048576);
+  const UnifiedPlan home = planner.solve_decode_layout(req, 1048576);
   CHECK(home.ok);
   if (!home.ok) return;
   CHECK(home.kv_indexed);
@@ -2499,8 +2499,8 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   req_fit.work.is_decode_round = true;
   req_fit.work.speculation = true;
   req_fit.state.budgets = {500ull << 20, 4096ull << 20, 8192ull << 20};
-  req_fit.state.home_budgets = req_fit.state.budgets;
-  const UnifiedPlan p_fit = planner.solve_steady_layout(req_fit, 512);
+  req_fit.state.decode_budgets = req_fit.state.budgets;
+  const UnifiedPlan p_fit = planner.solve_decode_layout(req_fit, 512);
   CHECK(p_fit.ok);
   CHECK(p_fit.walk_plan.keep[0] == Keep::resident);  // dense0 resident
   CHECK(p_fit.walk_plan.keep[1] == Keep::resident);  // drafter_weights promoted by DP!
@@ -2509,8 +2509,8 @@ void test_p3_drafter_weights_dynamic_2d_offload() {
   //    dynamic DP keeps higher-density looped dense0 resident and demotes drafter_weights to Keep::host_read!
   PlanRequest req_tight = req_fit;
   req_tight.state.budgets = {200ull << 20, 4096ull << 20, 8192ull << 20};
-  req_tight.state.home_budgets = req_tight.state.budgets;
-  const UnifiedPlan p_tight = planner.solve_steady_layout(req_tight, 512);
+  req_tight.state.decode_budgets = req_tight.state.budgets;
+  const UnifiedPlan p_tight = planner.solve_decode_layout(req_tight, 512);
   CHECK(p_tight.ok);
   CHECK(p_tight.walk_plan.keep[0] == Keep::resident);   // dense0 (2x visits) kept resident
   CHECK(p_tight.walk_plan.keep[1] == Keep::host_read);  // drafter_weights dynamically demoted to host_read!
@@ -2552,7 +2552,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   CHECK(!heat.has_active_decode(0));
   CHECK(heat.layer_stats(0).decode_hits == 2000);  // exact 1600 + 400!
 
-  // 2. Competitive 2-Ski-Rental evaluator + zero home_cache_ pollution on read-only preview solves.
+  // 2. Competitive 2-Ski-Rental evaluator + zero decode_layout_cache_ pollution on read-only preview solves.
   auto build_moe = [](const ManifestRequest& mr) {
     ResourceManifest m;
     auto add_obj = [&](const char* name, ObjectKind k, ObjectOwner o, uint64_t bytes, uint32_t ef = 0, uint32_t ec = 0) {
@@ -2590,7 +2590,7 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   sp.gpu_hbm_bytes_per_ms = 800.0e6;   // 800 GB/s HBM
   UnifiedPlanner planner;
 
-  // Initial R_home under prompt heat (experts 0..7 resident).
+  // Initial decode layout under prompt heat (experts 0..7 resident).
   ExpertHeatTable heat_prompt;
   heat_prompt.set_layer_prior(0, prior);
   PlanRequest req_cur;
@@ -2603,19 +2603,19 @@ void test_p4c_active_decode_heat_and_ski_rental() {
   req_cur.work.max_ctx = 4096;
   req_cur.work.is_decode_round = true;
   req_cur.state.budgets = {64ull << 20, 1024ull << 20, 4096ull << 20};  // fits exact 8 of 16 experts (64 MiB)
-  req_cur.state.home_budgets = req_cur.state.budgets;
-  const UnifiedPlan cur_plan = planner.solve_steady_layout(req_cur, 256, /*use_cache=*/true);
+  req_cur.state.decode_budgets = req_cur.state.budgets;
+  const UnifiedPlan cur_plan = planner.solve_decode_layout(req_cur, 256, /*use_cache=*/true);
   CHECK(cur_plan.ok);
-  const uint64_t misses_before = planner.home_cache_misses();
+  const uint64_t misses_before = planner.decode_layout_cache_misses();
 
-  // Preview heat shifts strongly to experts 8..15; read-only solve (use_cache=false) must NOT pollute home_cache_!
+  // Preview heat shifts strongly to experts 8..15; read-only solve (use_cache=false) must NOT pollute decode_layout_cache_!
   ExpertHeatTable preview = heat_prompt;
   CHECK(preview.observe_active_decode(0, active_delta));
   PlanRequest req_prev = req_cur;
   req_prev.expert_heat = &preview;
-  const UnifiedPlan cand_plan = planner.solve_steady_layout(req_prev, 256, /*use_cache=*/false);
+  const UnifiedPlan cand_plan = planner.solve_decode_layout(req_prev, 256, /*use_cache=*/false);
   CHECK(cand_plan.ok);
-  CHECK(planner.home_cache_misses() == misses_before);  // zero cache mutation!
+  CHECK(planner.decode_layout_cache_misses() == misses_before);  // zero cache mutation!
 
   ManifestRequest mr;
   mr.phase = ManifestPhase::decode;
@@ -2821,7 +2821,7 @@ void test_r4_move_in_flips_solver_optimum() {
 }
 
 // R4 in the planner: the bound layout is read by object key (never by count), only for shared weight classes it knows,
-// and never on the steady decode fast path. Round #1 after a wide pass prices the move into R_home.
+// and never on the steady decode fast path. Round #1 after a wide pass prices the move into decode layout.
 void test_r4_move_in_from_bound_layout_by_key() {
   constexpr uint64_t MiB = 1ull << 20;
   HardwareSpeeds speeds = make_test_speeds();
@@ -2887,7 +2887,7 @@ void test_r4_move_in_from_bound_layout_by_key() {
   CHECK(r4_near(unknown.move_in_ms, unknown.move_in.ms) &&
         r4_near(unknown.total_cost_ms, unknown.move_in_ms + unknown.exec_ms));
 
-  // Known and already R_home: nothing moves (resident KV included).
+  // Known and already decode layout: nothing moves (resident KV included).
   const UnifiedPlan exact = first_round(layout_of(kR4WeightClasses, home_ids, false), ~0u);
   CHECK(exact.ok && exact.resident_keys == unknown.resident_keys);
   CHECK(exact.move_in.entered_objects == 0 && exact.move_in.left_objects == 0 && moved_bytes(exact.move_in) == 0 &&
@@ -2945,7 +2945,7 @@ void test_r4_move_in_from_bound_layout_by_key() {
           kept.move_in.entered_objects == 0);
   }
 
-  // Steady decode at R_home: the cached layout answers with no move-in priced and no manifest built.
+  // Steady decode at decode layout: the cached layout answers with no move-in priced and no manifest built.
   {
     PlanRequest steady = req;
     steady.state.active_phase = 1;
@@ -2973,7 +2973,7 @@ void test_r4_wide_cache_binds_position_session_and_source() {
     for (ResourceStep& s : m.steps) s.pos_begin = mr.pos_begin;
     return m;
   };
-  // Past 1024 rows, with R_home not all resident (host_read experts), no stay-at-home candidate is built; 2400 MiB
+  // Past 1024 rows, with decode layout not all resident (host_read experts), no stay-at-home candidate is built; 2400 MiB
   // holds the streamed coda step, so the solver's winner, which carries its stamped manifest, returns and is cached.
   req.work.rows = 2048;
   req.work.pos_begin = 4097;
@@ -3213,9 +3213,9 @@ void test_shape_guards_budget_drift() {
   constexpr uint64_t MiB = 1ull << 20;
   HardwareSpeeds speeds = make_test_speeds();
   PlanRequest base = shape_guard_request(&speeds);
-  // R_home against the steady decode budget, as the engine sets it (home_budgets): only the wide budgets drift here,
-  // so R_home, and with it the key, stays.
-  base.state.home_budgets = base.state.budgets;
+  // decode layout against the steady decode budget, as the engine sets it (decode_budgets): only the wide budgets drift here,
+  // so decode layout, and with it the key, stays.
+  base.state.decode_budgets = base.state.budgets;
   const PrefillBudgets b = base.state.budgets;
   const uint64_t band = base.state.held_granule_bytes;  // no VMM cost model: one held granule
   UnifiedPlan solved;
@@ -3253,7 +3253,7 @@ void test_shape_guards_budget_drift() {
   CHECK(!planner.plan(cb).cache_hit);
 }
 
-// Steady decode keeps its fast path: at R_home it answers from the home cache (a price revision below the version band
+// Steady decode keeps its fast path: at decode layout it answers from the home cache (a price revision below the version band
 // changes nothing there, and no shape budget is read); from another bound layout there is no fast path.
 void test_shape_guards_steady_fast_path() {
   HardwareSpeeds speeds = make_test_speeds();
@@ -3266,11 +3266,11 @@ void test_shape_guards_steady_fast_path() {
   CHECK(first.ok && !first.cache_hit);
   dec.state.active_phase = 1;
   dec.state.active_layout_hash = first.layout_hash;
-  const uint64_t misses = planner.home_cache_misses();
+  const uint64_t misses = planner.decode_layout_cache_misses();
   const UnifiedPlan fast = planner.plan(dec);
   CHECK(fast.ok && fast.cache_hit && fast.layout_hash == first.layout_hash);
   ++speeds.price_revision;
-  CHECK(planner.plan(dec).cache_hit && planner.home_cache_misses() == misses);
+  CHECK(planner.plan(dec).cache_hit && planner.decode_layout_cache_misses() == misses);
   PlanRequest guarded = dec;
   guarded.budget_for_shape = [](const HandPlanShape&) -> std::optional<PrefillBudgets> { return std::nullopt; };
   CHECK(planner.plan(guarded).cache_hit);
@@ -3293,75 +3293,75 @@ bool r6_same_plan(const UnifiedPlan& a, const UnifiedPlan& b) {
   return a.ok && b.ok && a.layout_hash == b.layout_hash && a.kv_indexed == b.kv_indexed && a.exec_ms == b.exec_ms;
 }
 
-// R6: R_home's three payback horizons are one policy in decode rounds (HomeAmortization), 64/256/64 by default, and
-// both caches are keyed by it: with every other input fixed, each horizon alone re-solves R_home and the wide plan (a
+// R6: decode layout's three payback horizons are one policy in decode rounds (DecodeLayoutAmortization), 64/256/64 by default, and
+// both caches are keyed by it: with every other input fixed, each horizon alone re-solves decode layout and the wide plan (a
 // plan priced under one policy is never served under another, even at the same layout), the answer is a fresh
 // planner's, the same policy again hits, and the first policy is still served.  A horizon < 1 is refused before
 // either cache is read.
 void test_r6_amortization_policy_keys_home_and_wide() {
-  const HomeAmortization def;
+  const DecodeLayoutAmortization def;
   CHECK(def.expert_swap_rounds == 64 && def.kv_pin_rounds == 256 && def.kv_switch_rounds == 64 && def.valid());
-  const HomeAmortization flips[] = {{65, 256, 64}, {64, 255, 64}, {64, 256, 63}};
+  const DecodeLayoutAmortization flips[] = {{65, 256, 64}, {64, 255, 64}, {64, 256, 63}};
 
   HardwareSpeeds speeds = make_test_speeds();
   const PlanRequest dec = r6_decode_request(&speeds);
   const int64_t ctx = dec.work.post_ctx();
   UnifiedPlanner planner;
-  const UnifiedPlan h0 = planner.solve_steady_layout(dec, ctx);
-  CHECK(h0.ok && planner.home_cache_misses() == 1);
-  CHECK(r6_same_plan(planner.solve_steady_layout(dec, ctx), h0) && planner.home_cache_misses() == 1);
+  const UnifiedPlan h0 = planner.solve_decode_layout(dec, ctx);
+  CHECK(h0.ok && planner.decode_layout_cache_misses() == 1);
+  CHECK(r6_same_plan(planner.solve_decode_layout(dec, ctx), h0) && planner.decode_layout_cache_misses() == 1);
   PlanRequest spelled = dec;  // the defaults written out are the same key
-  spelled.amortization = HomeAmortization{64, 256, 64};
-  CHECK(r6_same_plan(planner.solve_steady_layout(spelled, ctx), h0) && planner.home_cache_misses() == 1);
+  spelled.amortization = DecodeLayoutAmortization{64, 256, 64};
+  CHECK(r6_same_plan(planner.solve_decode_layout(spelled, ctx), h0) && planner.decode_layout_cache_misses() == 1);
   uint64_t misses = 1;
-  for (const HomeAmortization& a : flips) {
+  for (const DecodeLayoutAmortization& a : flips) {
     PlanRequest r = dec;
     r.amortization = a;
-    const UnifiedPlan p = planner.solve_steady_layout(r, ctx);
-    CHECK(p.ok && planner.home_cache_misses() == ++misses);
-    CHECK(r6_same_plan(p, UnifiedPlanner().solve_steady_layout(r, ctx)));
-    CHECK(r6_same_plan(planner.solve_steady_layout(r, ctx), p) && planner.home_cache_misses() == misses);
+    const UnifiedPlan p = planner.solve_decode_layout(r, ctx);
+    CHECK(p.ok && planner.decode_layout_cache_misses() == ++misses);
+    CHECK(r6_same_plan(p, UnifiedPlanner().solve_decode_layout(r, ctx)));
+    CHECK(r6_same_plan(planner.solve_decode_layout(r, ctx), p) && planner.decode_layout_cache_misses() == misses);
   }
-  CHECK(r6_same_plan(planner.solve_steady_layout(dec, ctx), h0) && planner.home_cache_misses() == misses);
+  CHECK(r6_same_plan(planner.solve_decode_layout(dec, ctx), h0) && planner.decode_layout_cache_misses() == misses);
 
   const PlanRequest wide = shape_guard_request(&speeds);
   UnifiedPlanner wp;
   const UnifiedPlan w0 = wp.plan(wide);
   CHECK(w0.ok && !w0.cache_hit);
   CHECK(wp.plan(wide).cache_hit);
-  for (const HomeAmortization& a : flips) {
+  for (const DecodeLayoutAmortization& a : flips) {
     PlanRequest r = wide;
     r.amortization = a;
-    const uint64_t home_misses = wp.home_cache_misses();
+    const uint64_t home_misses = wp.decode_layout_cache_misses();
     const uint64_t wide_hits = wp.wide_cache_hits();
     const UnifiedPlan p = wp.plan(r);
-    CHECK(p.ok && !p.cache_hit && wp.wide_cache_hits() == wide_hits && wp.home_cache_misses() == home_misses + 1);
+    CHECK(p.ok && !p.cache_hit && wp.wide_cache_hits() == wide_hits && wp.decode_layout_cache_misses() == home_misses + 1);
     CHECK(wp.plan(r).cache_hit);
   }
   const UnifiedPlan w_back = wp.plan(wide);
   CHECK(w_back.cache_hit && w_back.layout_hash == w0.layout_hash);
 
-  const uint64_t hh = planner.home_cache_hits(), hm = planner.home_cache_misses();
+  const uint64_t hh = planner.decode_layout_cache_hits(), hm = planner.decode_layout_cache_misses();
   const uint64_t wh = wp.wide_cache_hits(), wm = wp.wide_cache_misses();
-  const uint64_t whh = wp.home_cache_hits(), whm = wp.home_cache_misses();
-  for (const HomeAmortization& bad :
-       {HomeAmortization{0, 256, 64}, HomeAmortization{64, -1, 64}, HomeAmortization{64, 256, 0}}) {
+  const uint64_t whh = wp.decode_layout_cache_hits(), whm = wp.decode_layout_cache_misses();
+  for (const DecodeLayoutAmortization& bad :
+       {DecodeLayoutAmortization{0, 256, 64}, DecodeLayoutAmortization{64, -1, 64}, DecodeLayoutAmortization{64, 256, 0}}) {
     CHECK(!bad.valid());
     PlanRequest r = dec;
     r.amortization = bad;
-    const UnifiedPlan p = planner.solve_steady_layout(r, ctx);
-    CHECK(!p.ok && p.error.find("HomeAmortization") != std::string::npos);
+    const UnifiedPlan p = planner.solve_decode_layout(r, ctx);
+    CHECK(!p.ok && p.error.find("DecodeLayoutAmortization") != std::string::npos);
     PlanRequest w = wide;
     w.amortization = bad;
     const UnifiedPlan pw = wp.plan(w);
-    CHECK(!pw.ok && pw.error.find("HomeAmortization") != std::string::npos);
+    CHECK(!pw.ok && pw.error.find("DecodeLayoutAmortization") != std::string::npos);
   }
-  CHECK(planner.home_cache_hits() == hh && planner.home_cache_misses() == hm);
+  CHECK(planner.decode_layout_cache_hits() == hh && planner.decode_layout_cache_misses() == hm);
   CHECK(wp.wide_cache_hits() == wh && wp.wide_cache_misses() == wm);
-  CHECK(wp.home_cache_hits() == whh && wp.home_cache_misses() == whm);
+  CHECK(wp.decode_layout_cache_hits() == whh && wp.decode_layout_cache_misses() == whm);
 }
 
-// R6: the horizons decide R_home, so a plan served across policies would be a wrong plan, not just a stale price.
+// R6: the horizons decide decode layout, so a plan served across policies would be a wrong plan, not just a stale price.
 // Mid-decode on the K/V mode opposite to the unbiased winner, a 1-round switch horizon keeps the live mode and a
 // 2^30-round one takes the winner; with a VMM cost per granule, a 1-round pin horizon stages the indexed K/V planes a
 // 256-round one pins.  One planner serves each policy what a fresh planner solves for it.
@@ -3382,7 +3382,7 @@ void test_r6_policy_flip_changes_home_choice() {
   };
   {
     const PlanRequest base = request(65536, 8ull << 30, std::nullopt);
-    const UnifiedPlan unbiased = UnifiedPlanner().solve_steady_layout(base, 65536);  // not in steady decode
+    const UnifiedPlan unbiased = UnifiedPlanner().solve_decode_layout(base, 65536);  // not in steady decode
     CHECK(unbiased.ok);
     PlanRequest keep = base;
     keep.state.active_phase = 1;
@@ -3391,13 +3391,13 @@ void test_r6_policy_flip_changes_home_choice() {
     keep.amortization.kv_switch_rounds = 1;
     take.amortization.kv_switch_rounds = 1 << 30;
     UnifiedPlanner planner;
-    const UnifiedPlan k = planner.solve_steady_layout(keep, 65536);
-    const UnifiedPlan t = planner.solve_steady_layout(take, 65536);
+    const UnifiedPlan k = planner.solve_decode_layout(keep, 65536);
+    const UnifiedPlan t = planner.solve_decode_layout(take, 65536);
     CHECK(k.ok && k.kv_indexed == !unbiased.kv_indexed);
     CHECK(t.ok && t.kv_indexed == unbiased.kv_indexed);
-    CHECK(planner.home_cache_misses() == 2);
-    CHECK(r6_same_plan(k, UnifiedPlanner().solve_steady_layout(keep, 65536)));
-    CHECK(r6_same_plan(t, UnifiedPlanner().solve_steady_layout(take, 65536)));
+    CHECK(planner.decode_layout_cache_misses() == 2);
+    CHECK(r6_same_plan(k, UnifiedPlanner().solve_decode_layout(keep, 65536)));
+    CHECK(r6_same_plan(t, UnifiedPlanner().solve_decode_layout(take, 65536)));
   }
   {
     speeds.vmm = VmmCostModel{2ull << 20, 0.05, 0.05, 0.05};
@@ -3405,12 +3405,12 @@ void test_r6_policy_flip_changes_home_choice() {
     PlanRequest stage = pin;
     stage.amortization.kv_pin_rounds = 1;
     UnifiedPlanner planner;
-    const UnifiedPlan p = planner.solve_steady_layout(pin, 131072);
-    const UnifiedPlan s = planner.solve_steady_layout(stage, 131072);
+    const UnifiedPlan p = planner.solve_decode_layout(pin, 131072);
+    const UnifiedPlan s = planner.solve_decode_layout(stage, 131072);
     CHECK(p.ok && s.ok && p.kv_indexed && s.kv_indexed && p.layout_hash != s.layout_hash);
-    CHECK(planner.home_cache_misses() == 2);
-    CHECK(r6_same_plan(p, UnifiedPlanner().solve_steady_layout(pin, 131072)));
-    CHECK(r6_same_plan(s, UnifiedPlanner().solve_steady_layout(stage, 131072)));
+    CHECK(planner.decode_layout_cache_misses() == 2);
+    CHECK(r6_same_plan(p, UnifiedPlanner().solve_decode_layout(pin, 131072)));
+    CHECK(r6_same_plan(s, UnifiedPlanner().solve_decode_layout(stage, 131072)));
     auto pageable_kv = [&](const UnifiedPlan& plan) {
       int n = 0;
       for (const ResourceObject& o : plan.manifest->objects) {
@@ -3422,7 +3422,7 @@ void test_r6_policy_flip_changes_home_choice() {
   }
 }
 
-// R6: R_home's key reads every rate its solve prices with, each in its own slot (no bit-packed buckets).  Same inputs
+// R6: decode layout's key reads every rate its solve prices with, each in its own slot (no bit-packed buckets).  Same inputs
 // keep hitting with the same plan.  A rate only a probe writes (mapped read, host read, decode copy-back, CPU cold,
 // VMM) re-solves when it moves, and so do H2D/D2H/staging before any calibration; going back serves the first entry.
 // A rate online calibration moves (HardwareSpeeds::ingest) is read at its value at the last version bump: a sample
@@ -3432,14 +3432,14 @@ void test_r6_home_key_reads_rates_through_version_band() {
   PlanRequest dec = r6_decode_request(&speeds);
   const int64_t ctx = dec.work.post_ctx();
   UnifiedPlanner planner;
-  const UnifiedPlan h0 = planner.solve_steady_layout(dec, ctx);
+  const UnifiedPlan h0 = planner.solve_decode_layout(dec, ctx);
   CHECK(h0.ok);
-  uint64_t misses = planner.home_cache_misses();
+  uint64_t misses = planner.decode_layout_cache_misses();
   UnifiedPlan last;
   auto solved = [&]() {  // true: this call solved (a miss), false: it was served from the home cache
-    last = planner.solve_steady_layout(dec, ctx);
-    const bool miss = planner.home_cache_misses() != misses;
-    misses = planner.home_cache_misses();
+    last = planner.solve_decode_layout(dec, ctx);
+    const bool miss = planner.decode_layout_cache_misses() != misses;
+    misses = planner.decode_layout_cache_misses();
     return miss;
   };
   for (int i = 0; i < 3; ++i) CHECK(!solved() && r6_same_plan(last, h0));
@@ -3455,7 +3455,7 @@ void test_r6_home_key_reads_rates_through_version_band() {
     const double before = speeds.*rate;
     speeds.*rate = before > 0.0 ? before * 1.5 : 1.0;
     CHECK(solved());
-    CHECK(r6_same_plan(last, UnifiedPlanner().solve_steady_layout(dec, ctx)));
+    CHECK(r6_same_plan(last, UnifiedPlanner().solve_decode_layout(dec, ctx)));
     speeds.*rate = before;
     CHECK(!solved() && r6_same_plan(last, h0));
   }
@@ -3487,7 +3487,7 @@ void test_r6_home_key_reads_rates_through_version_band() {
   d2h.d2h_ms = double(d2h.d2h_bytes) / (speeds.pcie_d2h_bytes_per_ms * 0.95);
   CHECK(speeds.ingest(d2h) && speeds.version == v0);
   CHECK(!solved());
-  // Past the band: the version bumps and R_home is solved again, then holds through the next small sample.
+  // Past the band: the version bumps and decode layout is solved again, then holds through the next small sample.
   int samples = 0;
   while (speeds.version == v0 && samples < 16) {
     CHECK(speeds.ingest(h2d_sample(h2d0 * 2.0)));
@@ -3495,7 +3495,7 @@ void test_r6_home_key_reads_rates_through_version_band() {
   }
   CHECK(speeds.version == v0 + 1);
   CHECK(solved());
-  CHECK(r6_same_plan(last, UnifiedPlanner().solve_steady_layout(dec, ctx)));
+  CHECK(r6_same_plan(last, UnifiedPlanner().solve_decode_layout(dec, ctx)));
   CHECK(speeds.ingest(h2d_sample(speeds.pcie_h2d_bytes_per_ms * 1.03)) && speeds.version == v0 + 1);
   CHECK(!solved());
 }
@@ -3504,7 +3504,7 @@ void test_r6_home_key_reads_rates_through_version_band() {
 
 int main() {
   test_scope_and_session_binding();
-  test_2d_steady_home_prioritizes_high_density_layers();
+  test_2d_decode_layout_prioritizes_high_density_layers();
   test_unified_loop_prefill_to_steady_decode_no_horizon();
   test_feedback_queue_bounded_and_ewma();
   test_kv_indexer_auto_switch_and_hysteresis();

@@ -7,7 +7,7 @@
 //   bound_model = model.bind_session(session)
 //   while (!work.done()) {
 //     1. state     = snapshot_state(bound_model)
-//     2. plan      = planner.plan(bound_model, state, speeds, work)   // unified 2D offload, default return R_home
+//     2. plan      = planner.plan(bound_model, state, speeds, work)   // unified 2D offload, default return decode layout
 //     3. exec_plan = allocator.prepare(bound_model, plan, state)      // resident diff + walk/StreamArena cache / Graph
 //     4. result    = execute_step(exec_plan, bound_model, work)       // 3-timeline async StepExecutor / CUDA Graph
 //     5. speeds.ingest_async(result.metrics)                          // low-cadence async feedback (<=1% overhead)
