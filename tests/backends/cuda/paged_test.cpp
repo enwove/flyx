@@ -8845,6 +8845,75 @@ static void test_fixed_va_retire_clears_runtime_populated() {
   rt.load_plan(nullptr);
 }
 
+// Regression test: when host_pool_.cap_bytes() is unbounded (production) and a phase-0 plan carries a tight
+// plan->host_peak_bytes budget, load_plan must clamp stage_ring slack rounding, release transient D2H/H2D
+// bounce buffers, and trim idle host_pool_ handles so total pinned memory stays within plan->host_peak_bytes.
+static void test_tight_host_peak_caps_stage_ring_and_trims_idle_pool() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  if (!flyx::cuda::vmm_supported()) return;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*audit=*/false);
+  const size_t gran = rt.host_pool().granule();
+  // Two 36 MiB pageable objects streamed back-to-back push sim_stage_ring_bytes >= 64 MiB so
+  // StepExecutor::preallocate_stage_ring would otherwise add +32..64 MiB slack padding.
+  const size_t obj_bytes = vmm::round_up(size_t(36) << 20, gran);
+  ResourceManifest m;
+  for (int i = 0; i < 2; ++i) {
+    ResourceObject o;
+    o.id = i;
+    o.key = 0x99200ull + uint64_t(i);
+    o.name = i == 0 ? "L0.pg" : "L1.pg";
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, i};
+    o.bytes = obj_bytes;
+    m.objects.push_back(o);
+
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.name = o.name;
+    s.visit = i;
+    s.physical_layer = i;
+    s.uses.push_back({i, 0, obj_bytes, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(s);
+  }
+  WalkPlan wp = floor_plan(m);
+  wp.pull_ahead = 1;
+  wp.stage_ahead = 1;
+  wp.host_pageable = {1, 1};
+  WalkOptions wopt;
+  wopt.held_granule_bytes = gran;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr = walk(m, wp, wopt);
+  EXPECT(wr.valid && wr.stage_ring_bytes >= (size_t(64) << 20));
+
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 64;
+  req.context = 512;
+  const StreamArenaPlan arena = plan_stream_arena(m, wp, wr);
+  FlatResourcePlan flat = flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &arena);
+  flat.mutable_c_plan()->phase = 0u;
+
+  // Inflate idle host_pool_ handles and a 16 MiB transient bounce before load_plan.
+  rt.host_pool().prewarm(size_t(16) << 20);
+  size_t bounce_cap = 0;
+  uint8_t* bounce = rt.transfer_engine().acquire_d2h_cached_bounce(size_t(16) << 20, &bounce_cap, gran);
+  EXPECT(bounce != nullptr && rt.transfer_engine().transient_bounce_bytes() >= (size_t(16) << 20));
+  EXPECT(rt.host_pool().created_bytes() >= (size_t(16) << 20));
+
+  rt.load_plan(flat.c_plan());
+  const size_t sim_ring = compute_stage_ring_bytes(rt.lists());
+  const size_t got_ring = rt.executor().stage_ring_bytes();
+  const size_t got_bounce = rt.transfer_engine().transient_bounce_bytes();
+  const size_t got_pool = rt.host_pool().created_bytes();
+  EXPECT(sim_ring >= (size_t(64) << 20));
+  EXPECT(got_ring == sim_ring);
+  EXPECT(got_bounce == 0);
+  EXPECT(got_pool + got_ring + got_bounce <= size_t(flat.c_plan()->host_peak_bytes));
+  rt.load_plan(nullptr);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8939,6 +9008,8 @@ int main() {
   run("test_paged_separate_gate_up_cpu_cold_parity", test_paged_separate_gate_up_cpu_cold_parity);
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
   run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
+  run("test_tight_host_peak_caps_stage_ring_and_trims_idle_pool",
+      test_tight_host_peak_caps_stage_ring_and_trims_idle_pool);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

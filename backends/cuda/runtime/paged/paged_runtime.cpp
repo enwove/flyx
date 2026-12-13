@@ -3882,6 +3882,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       const size_t live_weight_pinned = table_.weight_pinned_host_bytes();
       const size_t desired_pool =
           std::max(live_weight_pinned + sim_host_peak, live_weight_pinned + pers_host_total + non_pers_host_peak);
+      const size_t eff_host_cap = std::min(host_cap, live_pinned_ceiling);
+      const size_t plan_pin_cap =
+          (plan->host_peak_bytes > 0) ? size_t(plan->host_peak_bytes) : std::numeric_limits<size_t>::max();
+      const size_t tight_pin_cap = std::min(eff_host_cap, plan_pin_cap);
       // Pre-allocate (or release if tight in decode) the contiguous pinned staging ring AFTER Step C has freed
       // single-copy resident weight granules and demoted pageable weights. Trim only the excess above
       // host_pool_cap_after_stage so pooled WDDM host handles stay warm for phase=1 (avoiding multi-second
@@ -3889,7 +3893,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       if (plan->phase == 0u && sim_stage_ring_bytes > 0) {
         const size_t cur_ring = executor_.stage_ring_bytes();
         const bool ring_fits_cap =
-            (host_cap == std::numeric_limits<size_t>::max()) || (desired_pool + cur_ring <= host_cap);
+            (tight_pin_cap == std::numeric_limits<size_t>::max()) || (desired_pool + cur_ring <= tight_pin_cap);
         const bool need_realloc_ring = (cur_ring < sim_stage_ring_bytes) || (cur_ring > sim_stage_ring_bytes && !ring_fits_cap);
         if (need_realloc_ring) {
           transfer_engine_.release_transient_bounces();
@@ -3897,10 +3901,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           const size_t created = host_pool_.created_bytes();
           const size_t lent = active_host_lent_bytes();
           const size_t unlent = created > lent ? (created - lent) : 0;
-          if (host_pool_cap_after_stage < std::numeric_limits<size_t>::max()) {
-            if (created > host_pool_cap_after_stage) {
-              trim_host_pool_reclaiming(host_pool_cap_after_stage > lent ? (host_pool_cap_after_stage - lent) : 0,
-                                        &load_vmm_stats_);
+          const size_t trim_cap =
+              (tight_pin_cap < std::numeric_limits<size_t>::max() && tight_pin_cap > sim_stage_ring_bytes)
+                  ? std::min(host_pool_cap_after_stage, tight_pin_cap - sim_stage_ring_bytes)
+                  : host_pool_cap_after_stage;
+          if (trim_cap < std::numeric_limits<size_t>::max()) {
+            if (created > trim_cap) {
+              trim_host_pool_reclaiming(trim_cap > lent ? (trim_cap - lent) : 0, &load_vmm_stats_);
             }
           } else if (unlent > 0) {
             // When host_pool_ has no explicit cap (runtime), trim excess idle handles before contiguous cudaHostAlloc
@@ -3913,8 +3920,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           }
         }
         const size_t ring_max =
-            (host_cap < std::numeric_limits<size_t>::max() && host_cap > desired_pool)
-                ? (host_cap - desired_pool)
+            (tight_pin_cap < std::numeric_limits<size_t>::max())
+                ? (tight_pin_cap > desired_pool ? std::max(sim_stage_ring_bytes, tight_pin_cap - desired_pool)
+                                                : sim_stage_ring_bytes)
                 : std::numeric_limits<size_t>::max();
         try {
           executor_.preallocate_stage_ring(lists_, ring_max);
@@ -3927,17 +3935,26 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                  ((plan->phase == 1u &&
                    std::any_of(next_host_read_kv_tids.begin(), next_host_read_kv_tids.end(),
                                [&](int tid) { return table_.get(tid).planned_host_pageable != 1; })) ||
-                  (host_cap < std::numeric_limits<size_t>::max() &&
-                   desired_pool + executor_.stage_ring_bytes() > host_cap))) {
+                  (tight_pin_cap < std::numeric_limits<size_t>::max() &&
+                   desired_pool + executor_.stage_ring_bytes() > tight_pin_cap))) {
         executor_.release_stage_ring();
       }
-      if (transfer_engine_.transient_bounce_bytes() > 0 && host_cap < std::numeric_limits<size_t>::max() &&
-          desired_pool + executor_.stage_ring_bytes() + transfer_engine_.transient_bounce_bytes() > host_cap) {
+      if (transfer_engine_.transient_bounce_bytes() > 0 && tight_pin_cap < std::numeric_limits<size_t>::max() &&
+          desired_pool + executor_.stage_ring_bytes() + transfer_engine_.transient_bounce_bytes() > tight_pin_cap) {
         transfer_engine_.release_transient_bounces();
       }
+      const size_t cur_outside_pin = executor_.stage_ring_bytes() + transfer_engine_.transient_bounce_bytes();
+      const size_t tight_pool_cap =
+          (tight_pin_cap < std::numeric_limits<size_t>::max())
+              ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
+              : host_pool_cap_after_stage;
       const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
       if (prewarm_target > host_pool_.created_bytes()) {
         host_pool_.prewarm(prewarm_target, &load_vmm_stats_);
+      } else if (tight_pool_cap < std::numeric_limits<size_t>::max() && host_pool_.created_bytes() > tight_pool_cap) {
+        const size_t lent = active_host_lent_bytes();
+        const size_t keep_idle = tight_pool_cap > lent ? (tight_pool_cap - lent) : 0;
+        trim_host_pool_reclaiming(keep_idle, &load_vmm_stats_);
       } else if (plan->phase == 0u && active_pageable_lent_bytes() > (size_t(8) << 30)) {
         // When phase=0 streams large PageablePool weights (e.g. 768K-1M ctx), release excess idle pinned handles
         // left over from phase=1's host KV so total (Pinned + Pageable) stays in physical RAM without OS paging.

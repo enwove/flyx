@@ -235,6 +235,7 @@ class PagedRuntime {
   HostTransferEngine& transfer_engine() { return transfer_engine_; }
   const HostTransferEngine& transfer_engine() const { return transfer_engine_; }
   StepExecutor& executor() { return executor_; }
+  const StepExecutor& executor() const { return executor_; }
   const StepLists& lists() const { return lists_; }
 
   // Direct-mapped K/V ranges (bind_kv.h): whole-cache ranges a sequence without a matching published

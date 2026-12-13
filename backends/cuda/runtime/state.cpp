@@ -2974,7 +2974,9 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   // that adds these back counts the stage once.
   out->paged_device = m->paged_dev_bytes.load(std::memory_order_relaxed) +
                       m->pageable_stage_bytes.load(std::memory_order_relaxed);
-  out->paged_pinned = m->paged ? uint64_t(m->paged->host_pool().created_bytes())
+  out->paged_pinned = m->paged ? (uint64_t(m->paged->host_pool().created_bytes()) +
+                                  uint64_t(m->paged->executor().stage_ring_bytes()) +
+                                  uint64_t(m->paged->transfer_engine().transient_bounce_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
 #ifdef FLYX_TEST_LEGACY_BIND
