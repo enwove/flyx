@@ -2613,6 +2613,10 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
+// Whether FLYX_KV_AUTO keeps a low-bit copy for the model: strata's kernels take every attention block that reads a
+// cache in tiers (none with sinks or rotary of its own; the shapes strata_supported names).  Where not, auto's
+// sequences read every position exactly whatever the switch asked (flyx_load_estimate::strata_copy).
+bool auto_keeps_copy(const flyx_bmodel* m);
 // homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes = nullptr);

@@ -2310,6 +2310,8 @@ int advise_switch(const flyx_bmodel* m, const flyx_seq_layout* l) {
 
 }  // namespace
 
+bool auto_keeps_copy(const flyx_bmodel* m) { return strata_takes(m, 2); }
+
 // The layout's method for the sequence: exact, strata with a low-bit copy of 2 to 4 bits, or exact below a switch
 // and strata past it.  FLYX_KV_AUTO's switch, the first match of: a backend option's strata_from (the user's); the
 // layout's strata_from (ABI 60: a position, -1 for 0, FLYX_STRATA_ADVISE for advise_switch's); the switch the open

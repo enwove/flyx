@@ -10909,8 +10909,10 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
             if (endp && *endp == '\0' && parsed >= 0 && parsed <= INT_MAX) user_sf = int(parsed);
           }
         }
-        bool strata_unsupported = false;
-        for (int bi = 0; bi < md.n_blocks; ++bi) {
+        // The backend's say where its estimate sized a session (ABI 119: the tiny Llama's 8 query heads a KV head take
+        // no copy, so the open places no switch), else what the description shows: sinks, which no copy takes.
+        bool strata_unsupported = est.strata_copy == 0;
+        for (int bi = 0; est.strata_copy < 0 && bi < md.n_blocks; ++bi) {
           if (md.blocks[bi].kind == FLYX_BLOCK_ATTN && md.blocks[bi].attn.sinks >= 0) {
             strata_unsupported = true;
             break;
