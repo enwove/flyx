@@ -302,6 +302,7 @@ if (MSVC)
   target_link_options(new_planner_replace_test PRIVATE /STACK:8388608)
 endif()
 flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
+add_dependencies(exec_plan_trace_test flyx-cpu_ref)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
@@ -773,12 +774,15 @@ add_test(NAME measurement_sink COMMAND measurement_sink_test)
 add_test(NAME plan_runtime COMMAND plan_runtime_test)
 add_test(NAME step4_plan_trace COMMAND step4_plan_trace_test)
 add_test(NAME step4_offline_optimum COMMAND step4_offline_optimum)
-# PR 4 Step A straight-line new-planner load behind FLYX_USE_NEW_PLANNER (pure CPU, no CUDA).
-add_test(NAME new_planner_load COMMAND new_planner_load_test)
-# PR 4 Step B Part 2 in-place placement replacement P7 behind FLYX_USE_NEW_PLANNER (pure CPU, no CUDA).
-add_test(NAME new_planner_replace COMMAND new_planner_replace_test)
-# PR 4 Step B plan trace (Section 8 load & residency JSONL records, pure CPU, no CUDA).
-add_test(NAME exec_plan_trace COMMAND exec_plan_trace_test)
+# Quote helper units and real unified CPU loads with request-specific widths.
+add_test(NAME new_planner_load COMMAND new_planner_load_test ${ASSETS}/tiny.flyx)
+set_tests_properties(new_planner_load PROPERTIES FIXTURES_REQUIRED assets)
+# Observe actual backend publications and reject a failed transition without retry.
+add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
+set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
+# Retired trace refusal, fresh-session preview and startup cache round trip.
+add_test(NAME exec_plan_trace COMMAND exec_plan_trace_test ${ASSETS}/tiny.flyx)
+set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
 # A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
 # that moves to the faster one where it pays for the move (no model, no GPU).
 add_test(NAME request_plan COMMAND request_plan_test)
@@ -929,13 +933,11 @@ add_test(NAME session_host_budget COMMAND session_budget_test ${ASSETS}/tiny.fly
 flyx_register_test(model_host model_host_test ${ASSETS}/tiny.flyx)
 add_test(NAME generation_edges COMMAND generation_test ${ASSETS}/tiny.flyx)
 flyx_register_test(elastic_load elastic_load_test ${ASSETS}/tiny.flyx)
-# Per-request plans on the tiny Inkling-2 MoE model (core/exec/request_plans.cpp): a long request moves to fewer experts
-# and its K/V on the GPU, a follow-up stays, the tokens are the load's plan's.
+# Unified request splits, placement and token parity on the tiny Inkling-2 MoE model.
 add_test(NAME request_plans
          COMMAND elastic_load_test --plans ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
 set_tests_properties(request_plans PROPERTIES FIXTURES_REQUIRED inkling2_models)
-# Prefill passes against resident experts on the tiny Qwen4Exp of 32 experts a layer (engine.cpp's price_widths): an
-# expert for 512-row passes at 4,096 tokens and at 32K, one open, the tokens of the least passes'.
+# Real dense and sparse models at two explicit prefill widths, including partial final passes.
 add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/qwen4exp_wide.gguf)
 set_tests_properties(pass_widths PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 add_test(NAME qsa_load_plans COMMAND elastic_load_test --qsa ${qwen4exp_assets}/qwen4_moe.gguf)

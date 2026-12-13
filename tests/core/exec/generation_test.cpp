@@ -1919,21 +1919,19 @@ void test_opening_single_token_grammar_mask(const char* model, const flyx_backen
   }
 }
 
-void test_shadow_pass_capture_end_to_end(const char* model, const flyx_backend_api* cpu);
-
 // RAII env guard for FLYX_USE_NEW_PLANNER.
-struct ShadowEnvGuard {
+struct PlannerEnvGuard {
   std::string key;
   bool had = false;
   std::string prev;
-  ShadowEnvGuard(const char* k, const char* v) : key(k) {
+  PlannerEnvGuard(const char* k, const char* v) : key(k) {
     if (const char* cur = std::getenv(k)) {
       had = true;
       prev = cur;
     }
     set(v);
   }
-  ~ShadowEnvGuard() { set(had ? prev.c_str() : nullptr); }
+  ~PlannerEnvGuard() { set(had ? prev.c_str() : nullptr); }
   void set(const char* v) {
 #ifdef _WIN32
     _putenv_s(key.c_str(), v ? v : "");
@@ -1947,513 +1945,80 @@ struct ShadowEnvGuard {
   }
 };
 
-const flyx_backend_api* g_shadow_cpu = nullptr;
-Engine* g_shadow_engine = nullptr;
-int g_shadow_prefill_calls = 0;
-int g_shadow_ready_polls_pending = 0;
-int g_shadow_async_polls = 0;
-bool g_shadow_bump_on_prefill = false;
+const flyx_backend_api* g_prefill_cpu = nullptr;
+// The unified loop uses prefill_ex for text too. Delay each completion once so a
+// non-blocking caller must resume the pending pass, never submit it twice.
+std::vector<int> pending_rows;
+bool pending_ready = false;
+int pending_polls = 0;
 
-int shadow_hook_probe(flyx_device_info* out) {
-  const int rc = (g_shadow_cpu && g_shadow_cpu->probe) ? g_shadow_cpu->probe(out) : 0;
-  if (out) {
-    out->mem_total = 32ULL << 30;
-    out->mem_free = 16ULL << 30;
-    std::snprintf(out->name, sizeof(out->name), "test_gpu");
+int record_prefill(flyx_plan* p, flyx_seq* seq, const flyx_prefill_input* in, const flyx_gen_params* gp) {
+  const int rc = g_prefill_cpu->prefill_ex(p, seq, in, gp);
+  if (!rc) {
+    pending_rows.push_back(in->n);
+    pending_ready = true;
   }
   return rc;
 }
 
-int shadow_hook_memory(flyx_bmodel*, flyx_memory_info* out) {
-  *out = flyx_memory_info{};
-  out->total = 32ULL << 30;
-  out->free = 16ULL << 30;
-  out->weights = 1ULL << 30;
-  out->workspace = 64ULL << 20;
-  return 0;
-}
-
-int shadow_hook_device_stats(flyx_device_stats* out) {
-  *out = flyx_device_stats{};
-  out->mem_total = 32ULL << 30;
-  out->mem_used = 16ULL << 30;
-  return 0;
-}
-
-int shadow_hook_opened_placement(flyx_bmodel* m, flyx_opened_placement* out) {
-  static uint64_t s_epoch = 0;
-  (void)m;
-  *out = flyx_opened_placement{};
-  out->gpu_layers = 1;
-  out->gpu_experts_per_layer = 0;
-  out->prefill_order = FLYX_OBSERVED_ORDER_PASS_BY_PASS;
-  out->cold_path = FLYX_OBSERVED_COLD_GPU_READS_RAM;
-  out->device_weight_bytes = 1ULL << 30;
-  out->placement_epoch = ++s_epoch;
-  return 0;
-}
-
-int shadow_hook_plan_facts(flyx_bmodel*, flyx_plan_facts* out) {
-  *out = flyx_plan_facts{};
-  out->choice = 1;
-  out->path = 1;  // plan::kMapped
-  out->link = 16000000000.0;
-  out->n_ddr = 1;
-  out->ddr[0].gpu_read = 16e9;
-  return 0;
-}
-
-int shadow_hook_estimate_load(const flyx_model_desc*, const flyx_open_options*, uint64_t, uint64_t,
-                              flyx_load_estimate* out) {
-  *out = flyx_load_estimate{};
-  out->weights_bytes = 1ULL << 30;
-  out->min_runtime_bytes = 128ULL << 20;
-  out->dense_layers = 16;
-  out->experts_per_layer = 0;
-  out->cold_path = 1;  // plan::kMapped
-  out->session_bytes = 64ULL << 20;
-  out->link_rate = 16e9;
-  return 0;
-}
-
-int shadow_hook_host_pinned(uint64_t* usage, uint64_t* cap) {
-  if (usage) *usage = 0;
-  if (cap) *cap = 16ULL << 30;
-  return 0;
-}
-
-int shadow_hook_host_copy_rate(flyx_bmodel*, double* bytes_per_ms) {
-  if (bytes_per_ms) *bytes_per_ms = 16e6;
-  return 0;
-}
-
-int shadow_hook_link_rate(double* bytes_per_ms) {
-  if (bytes_per_ms) *bytes_per_ms = 16e6;
-  return 0;
-}
-
-int shadow_hook_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n,
-                        const flyx_gen_params* gp) {
-  ++g_shadow_prefill_calls;
-  if (g_shadow_prefill_calls == 2 && !g_shadow_bump_on_prefill) {
-    // Exercise the async pending -> finish_prefill() completion path on pass 2.
-    g_shadow_ready_polls_pending = 1;
-  }
-  const int rc = g_shadow_cpu->prefill(p, s, toks, n, gp);
-  if (g_shadow_bump_on_prefill && g_shadow_engine) {
-    g_shadow_engine->advance_shadow_version(false);
-  }
-  return rc;
-}
-
-int shadow_hook_ready(flyx_seq* s) {
-  if (g_shadow_ready_polls_pending > 0) {
-    --g_shadow_ready_polls_pending;
-    ++g_shadow_async_polls;
+int delayed_ready(flyx_seq* seq) {
+  if (pending_ready) {
+    pending_ready = false;
+    ++pending_polls;
     return 0;
   }
-  return g_shadow_cpu->ready(s);
+  return g_prefill_cpu->ready(seq);
 }
 
-std::string make_shadow_llama_bytes() {
-  using json = nlohmann::json;
-  constexpr int H = 32, I = 64, NH = 2, NKV = 2, HD = 16, V = 257;
-  std::string data;
-  json tensors = json::object();
-  auto add_bf16 = [&](const std::string& name, std::vector<int64_t> shape, uint16_t fill_bf16) {
-    int64_t elems = 1;
-    for (int64_t d : shape) elems *= d;
-    const uint64_t off = data.size();
-    const uint64_t nb = uint64_t(elems) * 2;
-    for (int64_t k = 0; k < elems; ++k) {
-      data.push_back(char(fill_bf16 & 0xff));
-      data.push_back(char((fill_bf16 >> 8) & 0xff));
-    }
-    tensors[name] = {{"dtype", "bf16"}, {"shape", shape}, {"offset", off}, {"nbytes", nb}};
-  };
-  add_bf16("target.embed", {V, H}, 0x3c00);
-  add_bf16("target.norm", {H}, 0x3f80);
-  add_bf16("target.lm_head", {V, H}, 0x3c00);
-  add_bf16("target.L0.in_norm", {H}, 0x3f80);
-  add_bf16("target.L0.attn.q", {NH * HD, H}, 0x3c00);
-  add_bf16("target.L0.attn.k", {NKV * HD, H}, 0x3c00);
-  add_bf16("target.L0.attn.v", {NKV * HD, H}, 0x3c00);
-  add_bf16("target.L0.attn.o", {H, NH * HD}, 0x3c00);
-  add_bf16("target.L0.post_norm", {H}, 0x3f80);
-  add_bf16("target.L0.mlp.gate", {I, H}, 0x3c00);
-  add_bf16("target.L0.mlp.up", {I, H}, 0x3c00);
-  add_bf16("target.L0.mlp.down", {H, I}, 0x3c00);
-
-  std::string vocab_blob;
-  vocab_blob.resize((V + 1) * 4, '\0');
-  std::string strings;
-  auto put_u32 = [&](size_t idx, uint32_t val) { std::memcpy(&vocab_blob[idx * 4], &val, 4); };
-  for (int b = 0; b < 256; ++b) {
-    put_u32(size_t(b), uint32_t(strings.size()));
-    strings.push_back(char(b));
-  }
-  put_u32(256, uint32_t(strings.size()));
-  strings += "<|endoftext|>";
-  put_u32(257, uint32_t(strings.size()));
-  vocab_blob += strings;
-  const std::string added_blob = R"([{"id":256,"content":"<|endoftext|>","special":true}])";
-  json blobs = json::object();
-  auto add_blob = [&](const std::string& name, const std::string& bytes) {
-    const uint64_t off = data.size();
-    data += bytes;
-    blobs[name] = {{"offset", off}, {"nbytes", uint64_t(bytes.size())}};
-  };
-  add_blob("tokenizer.vocab", vocab_blob);
-  add_blob("tokenizer.added", added_blob);
-  add_blob("tokenizer.merges", "");
-
-  json header = {
-      {"arch", "llama"},
-      {"config",
-       {{"hidden", H}, {"layers", 1}, {"vocab", V}, {"inter", I},
-        {"n_heads", NH}, {"n_kv", NKV}, {"head_dim", HD}, {"rope_theta", 10000.0}, {"eps", 1e-6}}},
-      {"tokenizer",
-       {{"pretokenizer", "qwen35"}, {"normalizer", "none"}, {"n_tokens", V}, {"eos_ids", {256}}}},
-      {"tensors", tensors},
-      {"blobs", blobs},
-  };
-  return flyx::testing::flyx_file(header.dump(), data);
-}
-
-struct ShadowTestFixture {
-  std::filesystem::path dir;
-  std::string model_path;
-  plan::SpeedTable speed;
-  std::vector<std::pair<std::string, std::string>> stage_kernels;
-  ShadowTestFixture() = default;
-  ShadowTestFixture(const ShadowTestFixture&) = delete;
-  ShadowTestFixture& operator=(const ShadowTestFixture&) = delete;
-  ~ShadowTestFixture() {
-    if (!dir.empty()) {
-      std::error_code ec;
-      std::filesystem::remove_all(dir, ec);
-    }
-  }
-};
-
-void init_shadow_fixture(ShadowTestFixture& fx, const std::string& tag, int ctx, int chunk, const char* kernel_name) {
-  fx.dir = std::filesystem::temp_directory_path() / ("flyx-gen-shadow-" + tag);
-  std::error_code ec;
-  std::filesystem::remove_all(fx.dir, ec);
-  std::filesystem::create_directories(fx.dir, ec);
-  fx.model_path = (fx.dir / "tiny_llama.flyx").string();
-  flyx::testing::write_file(fx.model_path, make_shadow_llama_bytes());
-
-  fx.stage_kernels = {
-      {"attn_qkv", kernel_name},
-      {"attn_gpu", kernel_name},
-      {"attn_o", kernel_name},
-      {"kv_writeback", kernel_name},
-      {"ffn", kernel_name},
-  };
-  fx.speed.version = 1;
-  fx.speed.copy_start_ms = {0.005, plan::TimeCountedBy::measurement, 4, "copy_start", false};
-  fx.speed.sync_ms = {0.005, plan::TimeCountedBy::measurement, 4, "sync", false};
-  fx.speed.graph_capture_ms = {0.5, plan::TimeCountedBy::measurement, 4, "graph_capture", false};
-  fx.speed.disk_read_bytes_per_ms = {3e6, plan::TimeCountedBy::measurement, 4, "disk", false};
-  fx.speed.shared_ram_bytes_per_ms = {3e7, plan::TimeCountedBy::measurement, 4, "ram", false};
-  std::string diag;
-  auto add_xfer = [&](interfaces::WorkStage::Device dev, plan::HostMemoryClass mc) {
-    plan::MeasurementSeries s;
-    s.varies = plan::MeasurementSeries::Varies::bytes;
-    s.device = dev;
-    s.host_memory_class = mc;
-    s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1.0, 1.0 / 1.6e7, 1.0 / 1.6e7, 4, 1.0});
-    s.points.push_back(plan::MeasurementSeries::Point{0, 0, 0, 1e18, 1e18 / 1.6e7, 1e18 / 1.6e7, 4, 1e18});
-    plan::insert_measurement_series(fx.speed, s, &diag);
-  };
-  for (auto dev : {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::pcie_d2h}) {
-    add_xfer(dev, plan::HostMemoryClass::pinned);
-    add_xfer(dev, plan::HostMemoryClass::pageable);
-  }
-
-  ModelFile mf;
-  std::string err;
-  if (mf.open(fx.model_path, &err)) {
-    interfaces::ModelOptions mo;
-    mo.speculative = false;
-    mo.drafter = "none";
-    if (auto m = interfaces::open_model(mf, mo, &err)) {
-      interfaces::LayerWorkInput in;
-      in.layer_index = 0;
-      in.shape.rows = chunk;
-      in.shape.context_pos = 0;
-      in.shape.rows_per_pass = chunk;
-      in.shape.cpu_threads = 1;
-      in.shape.weight_dtype = FLYX_DT_BF16;
-      in.shape.compute_dtype = FLYX_DT_BF16;
-      in.shape.kv_dtype = FLYX_DT_BF16;
-      in.stage_kernels = fx.stage_kernels;
-      in.placement.gpu_kv_positions = ctx;
-      in.placement.cold_path = interfaces::ColdExpertPath::gpu_reads_ram;
-      const interfaces::LayerWork lw = m->layer_work(in);
-      for (const auto& st : lw.stages) {
-        if (st.device != interfaces::WorkStage::Device::gpu &&
-            st.device != interfaces::WorkStage::Device::cpu)
-          continue;
-        for (int c = 0; c <= ctx; ++c) {
-          plan::MeasurementSeries gs;
-          gs.varies = plan::MeasurementSeries::Varies::rows;
-          gs.precision = st.precision;
-          gs.device = st.device;
-          gs.kernel = st.kernel;
-          gs.dims = st.dims;
-          gs.cpu_threads = 1;
-          gs.fixed_context_pos = c;
-          gs.points.push_back(plan::MeasurementSeries::Point{1, c, c, 1.0, 1.0, 1.0, 4, 1.0});
-          gs.points.push_back(plan::MeasurementSeries::Point{std::max(2, chunk), c, c, 1e18, 1.0, 1.0, 4, 1e18});
-          plan::insert_measurement_series(fx.speed, gs, &diag);
-        }
-      }
-    }
-  }
-}
-
-void test_shadow_pass_capture_end_to_end(const char* /*model*/, const flyx_backend_api* cpu) {
-  ShadowEnvGuard env_guard(env::kUseNewPlanner, "1");
-  ShadowTestFixture fx;
-  init_shadow_fixture(fx, "sync-async", 64, 8, "test_gpu");
-  g_shadow_cpu = cpu;
-  g_shadow_engine = nullptr;
-  g_shadow_prefill_calls = 0;
-  g_shadow_ready_polls_pending = 0;
-  g_shadow_async_polls = 0;
-  g_shadow_bump_on_prefill = false;
-
+void test_unified_pass_completion(const char* model, const flyx_backend_api* cpu) {
+  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  g_prefill_cpu = cpu;
   auto delegated = *cpu;
-  delegated.name = "test_gpu";
-  delegated.probe = shadow_hook_probe;
-  delegated.device_stats = shadow_hook_device_stats;
-  delegated.memory = shadow_hook_memory;
-  delegated.opened_placement = shadow_hook_opened_placement;
-  delegated.plan_facts = shadow_hook_plan_facts;
-  delegated.estimate_load = shadow_hook_estimate_load;
-  delegated.host_pinned = shadow_hook_host_pinned;
-  delegated.host_copy_rate = shadow_hook_host_copy_rate;
-  delegated.link_rate = shadow_hook_link_rate;
-  delegated.prefill = shadow_hook_prefill;
-  delegated.ready = shadow_hook_ready;
+  delegated.prefill_ex = record_prefill;
+  delegated.ready = delayed_ready;
   flyx_test_delegate(&delegated);
-
+  struct Reset {
+    ~Reset() {
+      flyx_test_delegate(nullptr);
+      g_prefill_cpu = nullptr;
+    }
+  } reset;
   EngineOptions eo;
   eo.backend = "test-host-kv";
-  eo.max_ctx = 64;
-  eo.prefill_chunk = 8;
-  eo.plan_shadow = true;
+  eo.max_ctx = 256;
+  eo.prefill_chunk = 32;
   eo.speculative = false;
-
   Engine engine;
-  engine.set_speed_table_for_test(fx.speed, fx.stage_kernels);
   std::string err;
-  if (!engine.load(fx.model_path, eo, &err)) {
-    flyx_test_delegate(nullptr);
-    check(false, "load engine for shadow pass capture test: " + err);
-    return;
-  }
-  g_shadow_engine = &engine;
-
-  std::vector<int32_t> prompt = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
-  if (prompt.size() > 20) prompt.resize(20);
-  if (prompt.size() < 20) prompt.resize(20, 1);
-
-  Session s(&engine);
-  if (!s.init(&err)) {
-    flyx_test_delegate(nullptr);
-    check(false, "session init for shadow pass capture test: " + err);
-    return;
-  }
-
-  g_shadow_prefill_calls = 0;
-  g_shadow_ready_polls_pending = 0;
-  g_shadow_async_polls = 0;
-
-  GenerateRequest rq1;
-  rq1.prompt = prompt;
-  rq1.max_new_tokens = 2;
-  rq1.ignore_eos = true;
-  GenerateResult res1;
-  const int rc1 = generate(s, rq1, [](std::string_view, const int32_t*, int) { return true; }, &res1, &err);
-  const auto rec1 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rc1 == 0 && g_shadow_prefill_calls == 3 && g_shadow_async_polls >= 1 && rec1.passes == 3,
-        "end-to-end Generation captures all full-width and short-tail prefill passes (sync + async) "
-        "(rc1=" + std::to_string(rc1) + ", err=" + err + ", calls=" + std::to_string(g_shadow_prefill_calls) +
-            ", polls=" + std::to_string(g_shadow_async_polls) +
-            ", ps=" + std::to_string(engine.plan_shadow() != nullptr) +
-            ", passes=" + std::to_string(rec1.passes) + ")");
-  check(rec1.planner_comparison.active && rec1.planner_comparison.new_choice.empty() &&
-            !rec1.planner_comparison.agrees.has_value() &&
-            rec1.planner_comparison.status == "unavailable",
-        "PlanShadow::end without measured SpeedTable samples publishes unavailable (status=" +
-            rec1.planner_comparison.status + ")");
-
-  // Now simulate a mid-pass shadow generation bump via Engine::advance_shadow_version() during prefill().
-  g_shadow_bump_on_prefill = true;
-  std::vector<int32_t> prompt2 = engine.tokenizer().encode("Another distinct prompt for shadow bump.");
-  if (prompt2.size() > 12) prompt2.resize(12);
-  if (prompt2.size() < 12) prompt2.resize(12, 2);
-  if (prompt2[0] == prompt[0]) prompt2[0] = (prompt[0] == 1 ? 2 : 1);
-  GenerateRequest rq2;
-  rq2.prompt = prompt2;
-  rq2.max_new_tokens = 2;
-  rq2.ignore_eos = true;
-  GenerateResult res2;
-  const int rc2 = generate(s, rq2, [](std::string_view, const int32_t*, int) { return true; }, &res2, &err);
-  const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rc2 == 0 && rec2.planner_comparison.status == "unavailable",
-        "mid-pass Engine::advance_shadow_version discards stale timings cleanly (rc2=" + std::to_string(rc2) +
-            ", err=" + err + ", status=" + rec2.planner_comparison.status + ")");
-
-  g_shadow_engine = nullptr;
-  g_shadow_cpu = nullptr;
-  flyx_test_delegate(nullptr);
-}
-
-int g_9c_zero_next_ready = 0;
-
-int shadow_9c_ready(flyx_seq* s) {
-  if (g_9c_zero_next_ready > 0) {
-    --g_9c_zero_next_ready;
-    return 0;
-  }
-  return g_shadow_cpu && g_shadow_cpu->ready ? g_shadow_cpu->ready(s) : 1;
-}
-
-int shadow_9c_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n,
-                       const flyx_gen_params* gp) {
-  ++g_shadow_prefill_calls;
-  const int rc = g_shadow_cpu->prefill(p, s, toks, n, gp);
-  // The device reports busy once per launched pass, so advance(false) observes
-  // Progress::kBusy and every shadow pass completes through the async pending
-  // path (pending_shadow_pass_ -> complete_pending_shadow_pass()).
-  g_9c_zero_next_ready = 1;
-  return rc;
-}
-
-// Real Generation::advance(false) regression: drives a Generation directly in
-// a loop calling advance(/*wait=*/false) with FLYX_USE_NEW_PLANNER=1 and
-// api.ready returning 0 on pass boundaries, exercising pending_shadow_pass_
-// across multiple passes and finish_prefill().
-void test_shadow_advance_no_wait_pending_passes(const char* /*model*/, const flyx_backend_api* cpu) {
-  ShadowEnvGuard env_guard(env::kUseNewPlanner, "1");
-  ShadowTestFixture fx;
-  init_shadow_fixture(fx, "advance-async", 64, 8, "test_gpu");
-  g_shadow_cpu = cpu;
-  g_shadow_engine = nullptr;
-  g_shadow_prefill_calls = 0;
-  g_shadow_ready_polls_pending = 0;
-  g_shadow_async_polls = 0;
-  g_shadow_bump_on_prefill = false;
-  g_9c_zero_next_ready = 0;
-
-  auto delegated = *cpu;
-  delegated.name = "test_gpu";
-  delegated.probe = shadow_hook_probe;
-  delegated.device_stats = shadow_hook_device_stats;
-  delegated.memory = shadow_hook_memory;
-  delegated.opened_placement = shadow_hook_opened_placement;
-  delegated.plan_facts = shadow_hook_plan_facts;
-  delegated.estimate_load = shadow_hook_estimate_load;
-  delegated.host_pinned = shadow_hook_host_pinned;
-  delegated.host_copy_rate = shadow_hook_host_copy_rate;
-  delegated.link_rate = shadow_hook_link_rate;
-  delegated.prefill = shadow_9c_prefill;
-  delegated.ready = shadow_9c_ready;
-  flyx_test_delegate(&delegated);
-
-  EngineOptions eo;
-  eo.backend = "test-host-kv";
-  eo.max_ctx = 64;
-  eo.prefill_chunk = 8;
-  eo.plan_shadow = true;
-  eo.speculative = false;
-
-  Engine engine;
-  engine.set_speed_table_for_test(fx.speed, fx.stage_kernels);
-  std::string err;
-  if (!engine.load(fx.model_path, eo, &err)) {
-    flyx_test_delegate(nullptr);
-    check(false, "load engine for advance(false) shadow test: " + err);
-    return;
-  }
-
-  std::vector<int32_t> prompt = engine.tokenizer().encode("The quick brown fox jumps over the lazy dog.");
-  if (prompt.size() > 20) prompt.resize(20);
-  if (prompt.size() < 20) prompt.resize(20, 1);
-
-  Session s(&engine);
-  if (!s.init(&err)) {
-    flyx_test_delegate(nullptr);
-    check(false, "session init for advance(false) shadow test: " + err);
-    return;
-  }
-  // Reset after load: the load's own warm-up prefills already ran.
-  g_shadow_prefill_calls = 0;
-
-  // Part 1+2: drive advance(false) to completion; kBusy must occur during
-  // prefill and every pass must publish through the async pending path.
-  bool saw_busy = false;
-  {
-    GenerateRequest rq;
-    rq.prompt = prompt;
-    rq.max_new_tokens = 2;
-    rq.ignore_eos = true;
-    Generation gen(&s, rq, [](std::string_view, const int32_t*, int) { return true; });
-    int steps = 0;
-    for (; !gen.done() && steps < 100000; ++steps) {
-      if (gen.advance(false) == Generation::Progress::kBusy) saw_busy = true;
+  if (!engine.load(model, eo, &err)) return check(false, "load for prefill completion: " + err);
+  check(engine.unified_loop_available(), "pending passes use the unified loop");
+  GenerateRequest rq;
+  rq.prompt.assign(84, 7);
+  rq.max_new_tokens = 4;
+  rq.ignore_eos = true;
+  std::vector<int32_t> reference;
+  for (bool wait : {true, false}) {
+    Session session(&engine);
+    if (!session.init(&err)) return check(false, "init for prefill completion: " + err);
+    pending_rows.clear();
+    pending_ready = false;
+    pending_polls = 0;
+    std::vector<int32_t> ids;
+    Generation gen(&session, rq, [&](std::string_view, const int32_t* t, int n) {
+      if (n) ids.insert(ids.end(), t, t + n);
+      return true;
+    });
+    int busy = 0;
+    for (int steps = 0; !gen.done() && steps < 10000; ++steps)
+      if (gen.advance(wait) == Generation::Progress::kBusy) ++busy;
+    check(gen.done() && !gen.failed() && ids.size() == 4, "finish all passes: " + gen.error());
+    check(pending_rows == std::vector<int>({32, 32, 20}), "each full pass and the tail launch exactly once");
+    if (wait) reference = ids;
+    else {
+      check(busy > 0 && pending_polls > 0, "advance(false) yields while the backend is busy");
+      check(ids == reference, "resuming a pending pass preserves generated tokens");
     }
-    check(gen.done() && !gen.failed(), "advance(false) loop runs the request to done (err=" + gen.error() + ")");
-    check(saw_busy, "advance(false) returns Progress::kBusy while the device works a prefill pass");
-    check(g_shadow_prefill_calls == 3, "all three prefill passes launched (calls=" +
-                                           std::to_string(g_shadow_prefill_calls) + ")");
   }
-  const auto rec1 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rec1.passes == 3, "all passes captured through the async pending path (passes=" +
-                              std::to_string(rec1.passes) + ")");
-  check(rec1.planner_comparison.active &&
-            !rec1.planner_comparison.agrees.has_value() && rec1.planner_comparison.status == "unavailable",
-        "async pending passes publish unavailable absent measurements (status=" +
-            rec1.planner_comparison.status + ")");
-
-  // Part 3: bumping the shadow generation while a pass is pending discards
-  // the timing cleanly and publishes unavailable.
-  {
-    std::vector<int32_t> prompt2 = engine.tokenizer().encode("Another distinct prompt for shadow bump.");
-    if (prompt2.size() > 12) prompt2.resize(12);
-    if (prompt2.size() < 12) prompt2.resize(12, 2);
-    if (prompt2[0] == prompt[0]) prompt2[0] = (prompt[0] == 1 ? 2 : 1);
-    GenerateRequest rq2;
-    rq2.prompt = prompt2;
-    rq2.max_new_tokens = 2;
-    rq2.ignore_eos = true;
-    g_shadow_prefill_calls = 0;
-    Generation gen(&s, rq2, [](std::string_view, const int32_t*, int) { return true; });
-    int steps = 0;
-    bool bumped = false;
-    for (; !gen.done() && steps < 100000; ++steps) {
-      (void)gen.advance(false);
-      // The first launched pass is pending (wait=false always defers shadow
-      // completion): bump now, before it completes.
-      if (!bumped && g_shadow_prefill_calls >= 1) {
-        engine.advance_shadow_version(false);
-        bumped = true;
-      }
-    }
-    check(gen.done() && !gen.failed() && bumped, "bumped run completes (err=" + gen.error() + ")");
-  }
-  const auto rec2 = engine.plan_shadow() ? engine.plan_shadow()->last() : PlanRecord{};
-  check(rec2.planner_comparison.status == "unavailable",
-        "bump while pending discards timing: unavailable (status=" +
-            rec2.planner_comparison.status + ")");
-
-  g_shadow_engine = nullptr;
-  g_shadow_cpu = nullptr;
-  flyx_test_delegate(nullptr);
 }
 
 // Blocking #1 regression: with FLYX_USE_NEW_PLANNER unset (default-off),
@@ -2482,17 +2047,17 @@ int default_off_seq_limits(flyx_seq*, flyx_seq_limits* out) {
 
 int default_off_prefill(flyx_plan* p, flyx_seq* s, const int32_t* toks, int32_t n, const flyx_gen_params* gp) {
   g_default_off_prefill_rows.push_back(n);
-  return g_shadow_cpu->prefill(p, s, toks, n, gp);
+  return g_prefill_cpu->prefill(p, s, toks, n, gp);
 }
 // The unified path's text passes (prefill_ex, ABI 112's return_to_decode).
 int default_off_prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const flyx_gen_params* gp) {
   g_default_off_prefill_rows.push_back(in->n);
-  return g_shadow_cpu->prefill_ex(p, s, in, gp);
+  return g_prefill_cpu->prefill_ex(p, s, in, gp);
 }
 
 void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_backend_api* cpu) {
-  ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
-  g_shadow_cpu = cpu;
+  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  g_prefill_cpu = cpu;
   g_default_off_prefill_rows.clear();
   g_default_off_seq_limits_calls = 0;
   g_default_off_seq_max_rows = 8;
@@ -2585,7 +2150,7 @@ void test_default_off_prefill_and_loan_geometry(const char* model, const flyx_ba
     check(false, "default-off aligned engine load: " + err);
   }
 
-  g_shadow_cpu = nullptr;
+  g_prefill_cpu = nullptr;
   flyx_test_delegate(nullptr);
 }
 
@@ -2638,7 +2203,7 @@ bool rtd_none_return() {
 }
 
 void test_return_to_decode_last_pass_only(const char* model, const flyx_backend_api* cpu) {
-  ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
   g_rtd_cpu = cpu;
   g_rtd_fail_at = -1;
   g_rtd_passes.clear();
@@ -2808,7 +2373,7 @@ int rb_replay_head(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 }
 
 void test_replay_binds_own_decode_plan(const char* model, const flyx_backend_api* cpu) {
-  ShadowEnvGuard env_off(env::kUseNewPlanner, nullptr);
+  PlannerEnvGuard env_off(env::kUseNewPlanner, nullptr);
   g_rb_cpu = cpu;
   auto delegated = *cpu;
   delegated.replay_head = rb_replay_head;
@@ -2954,8 +2519,7 @@ int main(int argc, char** argv) {
   test_while_sole_generation();
   test_trailing_round_not_launched(argv[1], cpu);
   test_opening_single_token_grammar_mask(argv[1], cpu);
-  test_shadow_pass_capture_end_to_end(argv[1], cpu);
-  test_shadow_advance_no_wait_pending_passes(argv[1], cpu);
+  test_unified_pass_completion(argv[1], cpu);
   test_default_off_prefill_and_loan_geometry(argv[1], cpu);
   test_return_to_decode_last_pass_only(argv[1], cpu);
   test_replay_binds_own_decode_plan(argv[1], cpu);

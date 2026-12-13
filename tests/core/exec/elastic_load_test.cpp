@@ -1,6 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The default fixture verifies that unified loading never substitutes a cheaper configuration.
-// The standalone planner fixtures below still share its backend hooks.
+// Width, QSA and request-plan checks use real backend execution and never depend on simulated fit retries.
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -7728,6 +7728,87 @@ int fixed_load_tests(const std::string& model, EngineOptions options) {
   return flyx::test::finish("fixed_load");
 }
 
+// Exercise the actual model and sequence layouts. The former fixtures removed experts or
+// changed placement until they fit, so a rejected load could leave no engine to run.
+int request_layout_tests(const std::string& path, EngineOptions options, bool moe, bool qsa) {
+  options.max_ctx = 512;
+  options.ctx_given = true;
+  options.drafter = "none";
+  options.speculative = false;
+  options.kv_method = "exact";
+  options.kv_ram = 0;
+  std::string err;
+  auto rejects = [&](EngineOptions bad, const char* reason) {
+    Engine engine;
+    err.clear();
+    const bool ok = engine.load(path, bad, &err);
+    check(!ok && !engine.bmodel() && err.find(reason) != std::string::npos,
+          std::string("reject before opening: ") + reason + " (" + err + ")");
+  };
+  auto bad = options;
+  if (moe) {
+    bad.backend_options = "cost_fit=on";
+    rejects(bad, "cost_fit");
+    bad.backend_options = "cost_switch=on";
+    rejects(bad, "cost_switch");
+  } else if (qsa) {
+    bad.backend_options = "expert_path=cpu,qsa_stage=0";
+    rejects(bad, "expert_path=cpu");
+  } else {
+    bad.gpu_experts = 20;
+    rejects(bad, "--gpu-experts");
+  }
+
+  std::vector<int32_t> greedy, sampled;
+  for (const int width : {32, 64}) {
+    Engine engine;
+    options.prefill_chunk = width;
+    err.clear();
+    if (!engine.load(path, options, &err)) {
+      check(false, "load at width " + std::to_string(width) + ": " + err);
+      return test::finish("request layouts");
+    }
+    check(engine.options().max_ctx == 512 && engine.prefill_chunk() == width &&
+              engine.load_adjustments().empty(), "load keeps explicit context and prefill width");
+    if (qsa) {
+      const auto& d = engine.model().desc();
+      int indexers = 0;
+      for (int i = 0; i < d.n_states; ++i) indexers += d.states[i].kind == FLYX_STATE_INDEXER;
+      check(indexers > 0, "sparse fixture exercises indexer state");
+      auto layout = engine.full_session().layout;
+      flyx_seq_size short_size{}, full{};
+      const auto quote = [&](int ctx, flyx_seq_size* size) {
+        layout.max_ctx = ctx;
+        return engine.api()->seq_size(engine.bmodel(), &layout, size) == 0;
+      };
+      check(quote(128, &short_size) && quote(512, &full) && short_size.host > 0 && full.host > short_size.host,
+            "reference KV and indexer storage grows with the requested capacity");
+    }
+    if (moe) {
+      for (const int rows : {17, 193, 17}) {
+        exec::PrefillPreview preview;
+        const auto step = Generation::preview_prefill(engine, rows, preview);
+        check(step.ok && step.passes && step.passes->passes() == (rows + width - 1) / width &&
+                  step.plan.manifest && step.plan.walk_result.valid && !step.allocated.ok,
+              "a short or long request gets its own valid split without publication: " + step.error);
+      }
+    }
+
+    // The tail crosses a pass boundary and, on QSA, an incomplete index group.
+    auto g = tokens(engine, 193);
+    auto sampled_now = tokens(engine, 193, true);
+    check(g.size() == 12 && sampled_now.size() == 12, "generate after planning");
+    check(tokens(engine, 17).size() == 12 && tokens(engine, 193) == g, "long-short-long preserves tokens");
+    if (width == 32) {
+      greedy = std::move(g);
+      sampled = std::move(sampled_now);
+    } else {
+      check(g == greedy && sampled_now == sampled, "pass width preserves greedy and fixed-seed tokens");
+    }
+  }
+  return test::finish(moe ? "request plans" : qsa ? "QSA load plans" : "pass widths");
+}
+
 int main(int argc, char** argv) {
   flyx::test::print_passes = true;
   // Isolate tests from the host machine's physical RAM, CMA, cgroup limits, and /proc/zoneinfo so results are
@@ -7772,6 +7853,8 @@ int main(int argc, char** argv) {
   // Delegate execution to cpu_ref or CUDA while our hooks control VRAM, estimate_load, and FLYX_ERR_OOM.
   EngineOptions probe_eo;
   probe_eo.backend = argc > backend_arg ? argv[backend_arg] : "cpu_ref";
+  if (plans_only || widths_only || qsa_only)
+    return request_layout_tests(model, probe_eo, plans_only, qsa_only);
   std::unique_ptr<os::DynLib> lib;
 
   flyx_device_info info{};
@@ -7844,34 +7927,6 @@ int main(int argc, char** argv) {
       }
     }
     return 0;
-  }
-  if (plans_only) {
-    cost_fit_splits(model, &delegated);
-    request_plans(model, &delegated);
-    request_widths(model, &delegated);
-    request_widths_long(model);
-    request_session_growth(model, &delegated);
-    request_cached_shrink(model, &delegated);
-    request_admission(model, &delegated);
-    request_session_bills(model, &delegated);
-    request_borrow_admission(model, &delegated);
-    request_live_reserve(model);
-    return flyx::test::finish("elastic_load_test --plans");
-  }
-  if (widths_only) {
-    pass_widths(model, &delegated);
-    return flyx::test::finish("elastic_load_test --widths");
-  }
-  if (qsa_only) {
-    qsa_placement(model, delegated);
-    qsa_drafter_arithmetic(model, delegated);
-    qsa_default_mtp(model);
-    qsa_kept_mtp_cpu_path(model);
-    qsa_ple_auto(model);
-    qsa_probe_cache(model);
-    qsa_probe_serve(model);
-    qsa_probe_pinned(model);
-    return flyx::test::finish("elastic_load_test --qsa");
   }
   return fixed_load_tests(model, probe_eo);
 }

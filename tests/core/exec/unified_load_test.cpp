@@ -1,6 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // A CUDA-shaped backend with cpu_ref storage, no exact-open ABI and observable failure points.
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -18,6 +19,8 @@ flyx_backend_api probe;
 int opens, closes, reserves, publishes;
 int reject_phase;
 bool skeleton;
+const flyx_model_desc* opened_desc;
+int reads_offered, tickets;
 const flyx_backend_api* entry() { return &probe; }
 
 void planner_env(bool on) {
@@ -64,6 +67,8 @@ int main(int argc, char** argv) {
   probe.name = "cuda";
   probe.open = [](const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
     ++opens;
+    opened_desc = desc;
+    check(opts && !opts->file_reads, "the skeleton does not consume materialization reads");
     skeleton = opts && opts->options && interfaces::backend_opt_get(opts->options, "paged_skeleton") == "1";
     if (reject_phase == -1) return -1;
     auto copy = *opts;
@@ -80,7 +85,24 @@ int main(int argc, char** argv) {
   probe.last_error = []() { return "injected plan rejection"; };
   probe.set_resource_plan = [](flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (plan && plan->phase == 3) ++reserves;
-    if (plan && plan->phase == 2) ++publishes;
+    if (plan && plan->phase != 2) check(!plan->file_reads, "only materialization may borrow file reads");
+    if (plan && plan->phase == 2) {
+      ++publishes;
+      if (const auto* reads = plan->file_reads) {
+        ++reads_offered;
+        for (int i = 0; i < opened_desc->n_weights; ++i) {
+          const auto* v = opened_desc->weights[i].t;
+          if (!v || !v->data || !v->nbytes || v->nbytes > FLYX_FILE_READS_MAX_BYTES) continue;
+          const int64_t ticket = reads->begin(reads->ctx, v->data, v->nbytes);
+          if (!ticket) continue;
+          ++tickets;
+          const void* p = reads->wait(reads->ctx, ticket);
+          check(!p || !std::memcmp(p, v->data, size_t(v->nbytes)), "read bytes match the mapped tensor");
+          reads->end(reads->ctx, ticket);
+          break;
+        }
+      }
+    }
     if (plan && int(plan->phase) == reject_phase) return -1;
     return host->set_resource_plan(m, plan);
   };
@@ -187,6 +209,16 @@ int main(int argc, char** argv) {
     reject(argv[1], o, "injected plan rejection");
     check(opens == 1 && skeleton && closes == 1, "one skeleton open, one close, no fallback");
     check(reserves == 1 && publishes == (phase == 2 ? 1 : 0), "stop at the failed publish");
+  }
+  for (const int enabled : {1, -1}) {
+    opens = closes = reserves = publishes = reads_offered = tickets = 0;
+    reject_phase = 2;
+    auto options = o;
+    options.load_reads = enabled;
+    reject(argv[1], options, "injected plan rejection");
+    check(opens == 1 && closes == 1 && publishes == 1, "failed packing cleans up after a single publish");
+    check(reads_offered == int(enabled > 0) && tickets == int(enabled > 0),
+          "load_reads controls phase-2 reads independently of skeleton open");
   }
   return test::finish("unified_load");
 }

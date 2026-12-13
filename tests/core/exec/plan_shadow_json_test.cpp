@@ -514,140 +514,33 @@ int main() {
     base_snap.model = &stub_model;
     base_snap.workspace_bytes = budget.workspace.bytes();
 
-    EnvGuard new_planner_guard(env::kUseNewPlanner, "1");
-
-    // (a) Borrow returned before request end: borrowed wall never binds to normal; unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case a)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      check(b.ok && b.shadow_version == 7, "begin captures generation 7 (case a)");
-      b.prefill_borrowed = true;
-      b.pass_timings = {{borrowed_id, 0, 256, 10.0, 7}};
-      ps.advance_shadow_version();
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 0, 1, 0, 0.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects borrowed/returned request as unavailable");
-    }
-
-    // (b) Generation changes mid-capture inside PlanShadow::end() -> invalid -> unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case b)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      g_fake.ps = &ps;
-      g_fake.bump_in_memory = true;
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end detects mid-capture generation change as unavailable");
-    }
-
-    // (c) Aggregate prefill_ms without bound b.pass_timings (negative control).
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case c)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings.clear();
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end never attaches aggregate prefill_ms when pass_timings is empty");
-    }
-
-    // (d) Bound non-borrowed pass timed at timing time with matching id/pos/rows & unchanged generation.
-    // The stub model supplies no LayerWork and the shadow holds no measured
-    // SpeedTable samples, so no L3 quote can price: the request publishes
-    // unavailable (never a fabricated rank). The snapshot
-    // path still runs, so the placement source reports estimated.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case d)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end without measurements publishes unavailable");
-      check(r.planner_comparison.placement_source == "estimated",
-            "unmeasured end still reports the estimated placement source");
-      check(g_fake.host_copy_rate_calls <= 1, "PlanShadow::end calls host_copy_rate at most once");
-    }
-
-    // (e) Generation changes DURING L2 quote (inside api.seq_size) -> unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case e)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      g_fake.ps = &ps;
-      g_fake.bump_in_seq_size = true;
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
-                !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects generation bump during L2 seq_size as unavailable");
-    }
-
-    // (f) Generation changes BETWEEN ranking and publication (via run_before_saving_for_test) -> unavailable.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case f)");
-      ps.set_shadow_snapshot(base_snap);
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      ps.run_before_saving_for_test([&]() { ps.advance_shadow_version(); });
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active && r.planner_comparison.new_choice.empty() &&
-                !r.planner_comparison.agrees.has_value() && r.planner_comparison.status == "unavailable",
-            "real PlanShadow::end rejects generation bump between ranking and publication as unavailable");
-      check(!r.picked_plan.attempted && !r.picked_plan.picked && r.picked_plan.refusal.empty() &&
-                r.measured_time_diff.empty(),
-            "generation bump clears picked_plan alongside measured_time_diff");
-    }
-
-    // (g) Monotonic set_shadow_snapshot: a delayed older generation never
-    // rolls the shadow generation backwards after a bump.
-    {
-      g_fake = {};
-      PlanShadow ps;
-      check(ps.init(ls), "PlanShadow::init succeeds (case g)");
-      ps.set_shadow_snapshot(base_snap);
-      check(ps.shadow_version() == 7, "snapshot installs generation 7");
-      ps.advance_shadow_version();
-      check(ps.shadow_version() == 8, "bump advances to generation 8");
-      ps.set_shadow_snapshot(base_snap);  // delayed gen-7 snapshot
-      check(ps.shadow_version() == 8, "delayed gen-7 snapshot never rolls generation 8 backwards");
-      auto b = ps.begin(&api, fake_bm, 0, 256, 0);
-      b.shadow_version = 7;  // a request bound before the bump
-      b.prefill_borrowed = false;
-      b.pass_timings = {{normal_id, 0, 256, 10.0, 7}};
-      const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
-      check(r.present && r.planner_comparison.active &&
-                r.planner_comparison.new_choice.empty() && !r.planner_comparison.agrees.has_value() &&
-                r.planner_comparison.status == "unavailable",
-            "stale gen-7 request after gen-8 bump publishes unavailable");
+    // An old environment setting must not resurrect the retired comparison or attach
+    // borrowed timings to the next normal request. The ordinary record still exists.
+    for (const char* setting : {"", "1"}) {
+      EnvGuard guard(env::kUseNewPlanner, *setting ? setting : nullptr);
+      for (bool borrowed : {false, true}) {
+        g_fake = {};
+        PlanShadow ps;
+        check(ps.init(ls), "initialize the shadow record fixture");
+        ps.set_shadow_snapshot(base_snap);
+        auto b = ps.begin(&api, fake_bm, 0, 256, 0);
+        check(b.ok && b.shadow_version == 7, "begin captures generation 7");
+        b.prefill_borrowed = borrowed;
+        b.pass_timings = {{borrowed ? borrowed_id : normal_id, 0, 256, 10.0, 7}};
+        if (borrowed) {
+          ps.advance_shadow_version();
+          ps.set_shadow_snapshot(base_snap);
+          check(ps.shadow_version() == 8, "a delayed snapshot cannot roll generation 8 back");
+        }
+        const PlanRecord r = ps.end(&api, fake_bm, b, 0, 256, 1, 10.0, 1, 2, 1, 5.0);
+        check(r.present && !r.planner_comparison.active && !r.planner_comparison.agrees.has_value() &&
+                  r.planner_comparison.new_choice.empty() && !r.picked_plan.attempted && r.measured_time_diff.empty(),
+              "no legacy comparison or pick for either generation");
+        const auto json = plan_record_json(r, false);
+        check(json.find("\"planner_comparison\"") == std::string::npos &&
+                  json.find("\"picked_plan\"") == std::string::npos,
+              "an inactive comparison and pick are omitted from the wire record");
+      }
     }
 
     // (h) Producer-level pinned room (ABI 89): finite zero vs uncapped vs unknown.
