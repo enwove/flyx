@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "backends/cuda/backend.h"
+#include "backends/cuda/runtime/paged/class_bindings.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 #include "tests/common/tiny_vlm.h"
@@ -136,19 +138,24 @@ struct Vlm {
   }
 };
 
-void vision_room_holds(int32_t vision_device, const char* where) {
+void vision_room_holds(int32_t vision_device, const char* where, bool paged_vmm = false) {
   TinyVlm vlm;
   Vlm v;
   v.api = flyx_backend_get_api();
-  v.name = std::string("vision weights ") + where;
+  v.name = std::string("vision weights ") + where + (paged_vmm ? " (paged VMM)" : "");
   flyx_open_options oo{};
   oo.max_ctx = 256;
   oo.kv_fp8 = 0;
   oo.vision_device = vision_device;
   oo.vision_quant = FLYX_VISION_QUANT_EXACT;
+  if (paged_vmm) oo.options = "paged_skeleton=1";
   if (v.api->open(&vlm.desc, &oo, &v.bm) != 0) {
     check(false, v.name + ": open: " + v.api->last_error());
     return;
+  }
+  if (paged_vmm) {
+    flyx::cuda::paged::ensure_runtime(v.bm);
+    check(v.bm->paged != nullptr, v.name + ": paged runtime initialized");
   }
   std::vector<flyx_node> vision_nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0},
                                          {FLYX_NODE_RUN, 9, 0, 0}, {FLYX_NODE_RUN, 10, 0, 0}};
@@ -157,6 +164,7 @@ void vision_room_holds(int32_t vision_device, const char* where) {
 
   // No prefill workspace: each size of free memory, a page at a time, until it holds every row.
   const size_t gran = flyx::cuda::vmm_granularity();
+  const size_t created_before = paged_vmm && v.bm->paged ? v.bm->paged->device_pool().created_bytes() : 0;
   int last = -1, steps = 0;
   for (size_t spare = gran; v.vision && last < kRows && spare <= kRows * gran; spare += gran) {
     const int r = v.room(spare);
@@ -171,6 +179,15 @@ void vision_room_holds(int32_t vision_device, const char* where) {
   }
   check(steps >= 2 && v.room(0) == 0, v.name + ": the room grows with free memory (" + std::to_string(steps) +
                                           " sizes), none without any");
+  if (paged_vmm && v.bm->paged) {
+    check(v.bm->paged->device_pool().created_bytes() == created_before,
+          v.name + ": temporary vision VMM granules trimmed back to baseline");
+  }
+  if (paged_vmm) {
+    if (v.vision) v.api->plan_free(v.vision);
+    v.api->close(v.bm);
+    return;
+  }
 
   // A prefill workspace: borrowed, with no free memory at all.
   std::vector<flyx_node> prefill_nodes = {{FLYX_NODE_RUN, 0, 0, 0}, {FLYX_NODE_RUN, 1, 0, 0},
@@ -448,6 +465,10 @@ int main() {
   }
   vision_room_holds(FLYX_VISION_DEV_GPU, "on the GPU");
   vision_room_holds(FLYX_VISION_DEV_DISK, "on disk (a staging slot)");
+  if (flyx::cuda::vmm_supported()) {
+    vision_room_holds(FLYX_VISION_DEV_GPU, "on the GPU", /*paged_vmm=*/true);
+    vision_room_holds(FLYX_VISION_DEV_DISK, "on disk (a staging slot)", /*paged_vmm=*/true);
+  }
   borrow_keeps_session();
   inputs_in_row_buffers();
   return flyx::test::finish("vision_room_test");

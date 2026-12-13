@@ -25,6 +25,7 @@
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/ple_io.h"
 #include "backends/cuda/runtime/strata_snapshot.h"
+#include "backends/cuda/runtime/vmm_demand.h"
 #include "backends/cuda/runtime/window_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/runtime/offload/split_round.h"
@@ -1177,6 +1178,50 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
       }
     } own_mem, stage_mem;
 
+    // On unified paged models (2 MiB VMM granules at pieces_floor() instead of monolithic cudaMalloc at
+    // kPagedFloor), allocate transient vision scratch as VMM granules (reusing idle device_pool() handles
+    // and trimming temporary growth back to the driver on exit) so VRAM-filling MoE models never hit a
+    // spurious WDDM kPagedFloor OOM when hundreds of MiB remain above pieces_floor().
+    struct VmmVisionGuard {
+      VmmDemandBuf buf;
+      paged::PagePool* pool = nullptr;
+      size_t prev_free = 0;
+      void* alloc(paged::PagePool* p, size_t bytes) {
+        release();
+        if (bytes == 0) return nullptr;
+        const size_t gran = p ? p->granule() : vmm_granularity();
+        const size_t need = (bytes + gran - 1) / gran * gran;
+        const size_t pooled = p ? p->free_bytes() : 0;
+        const size_t pool_add = need > pooled ? (need - pooled) : 0;
+        const bool pool_fits =
+            p && (p->cap_bytes() == std::numeric_limits<size_t>::max() ||
+                  p->created_bytes() + pool_add <= p->cap_bytes());
+        const size_t from_driver = pool_fits ? pool_add : need;
+        if (from_driver > 0) device_room(from_driver, pieces_floor());
+        pool = pool_fits ? p : nullptr;
+        prev_free = pool ? pool->free_bytes() : 0;
+        void* base = buf.reserve(-1, need, nullptr, "vision_scratch", pool);
+        try {
+          buf.ensure(need);
+        } catch (...) {
+          release();
+          throw;
+        }
+        return base;
+      }
+      void release() noexcept {
+        buf.release();
+        if (pool) {
+          try {
+            pool->trim(prev_free);
+          } catch (...) {
+          }
+          pool = nullptr;
+        }
+      }
+      ~VmmVisionGuard() { release(); }
+    } vmm_mem;
+
     struct EventGuard {
       cudaEvent_t ev = nullptr;
       ~EventGuard() {
@@ -1238,6 +1283,8 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
       borrowed = true;
     };
 
+    const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
+    const size_t base_aligned = (base_bytes + 255) & ~size_t(255);
     if (prefill_base && m->prefill_bytes >= base_bytes) {
       claim_prefill();
       if (!host_lins.empty()) {
@@ -1249,20 +1296,46 @@ int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, 
           n_slots = 1;
         }
       }
+    } else if (use_paged_vmm) {
+      paged::PagePool* pool = &m->paged->device_pool();
+      if (!host_lins.empty()) {
+        try {
+          arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_aligned + 2 * slot_stride));
+          stage_base = arena + base_aligned;
+          n_slots = 2;
+        } catch (const OutOfDeviceMemory&) {
+          arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_aligned + slot_stride));
+          stage_base = arena + base_aligned;
+          n_slots = 1;
+        }
+      } else {
+        arena = static_cast<unsigned char*>(vmm_mem.alloc(pool, base_bytes));
+      }
     } else {
       own_mem.ptr = device_malloc(base_bytes);
       arena = static_cast<unsigned char*>(own_mem.ptr);
     }
 
     if (!host_lins.empty() && n_slots == 0) {
-      try {
-        stage_mem.ptr = device_malloc(2 * slot_stride);
-        stage_base = static_cast<unsigned char*>(stage_mem.ptr);
-        n_slots = 2;
-      } catch (const OutOfDeviceMemory&) {
-        stage_mem.ptr = device_malloc(slot_stride);
-        stage_base = static_cast<unsigned char*>(stage_mem.ptr);
-        n_slots = 1;
+      if (use_paged_vmm) {
+        paged::PagePool* pool = &m->paged->device_pool();
+        try {
+          stage_base = static_cast<unsigned char*>(vmm_mem.alloc(pool, 2 * slot_stride));
+          n_slots = 2;
+        } catch (const OutOfDeviceMemory&) {
+          stage_base = static_cast<unsigned char*>(vmm_mem.alloc(pool, slot_stride));
+          n_slots = 1;
+        }
+      } else {
+        try {
+          stage_mem.ptr = device_malloc(2 * slot_stride);
+          stage_base = static_cast<unsigned char*>(stage_mem.ptr);
+          n_slots = 2;
+        } catch (const OutOfDeviceMemory&) {
+          stage_mem.ptr = device_malloc(slot_stride);
+          stage_base = static_cast<unsigned char*>(stage_mem.ptr);
+          n_slots = 1;
+        }
       }
     }
 
@@ -1743,13 +1816,20 @@ int vision_room(flyx_plan* p, int32_t* out_patches) {
       std::lock_guard<std::mutex> lock(m->prefill_mu);
       if (m->prefill_va || !m->prefill_allocs.empty()) workspace = m->prefill_bytes;
     }
-    const size_t spare = device_spare(kPagedFloor), gran = vmm_granularity();
+    const bool use_paged_vmm = m->paged != nullptr && vmm_supported();
+    const size_t gran = use_paged_vmm ? m->paged->device_pool().granule() : vmm_granularity();
+    const size_t pooled = use_paged_vmm ? m->paged->device_pool().free_bytes() : 0;
+    const size_t spare = device_spare(use_paged_vmm ? pieces_floor() : kPagedFloor) + pooled;
     auto pages = [&](size_t bytes) { return (bytes + gran - 1) / gran * gran; };
     auto fits = [&](int patches) {
       const int N = patches + class_rows;
       const VisionArena arena = size_vision_arena(p, N, patches);
       const size_t base = arena.base_bytes(N, 1), slot = arena.host_lins.empty() ? 0 : arena.slot_stride();
       if (workspace >= base) return workspace - base >= slot || pages(slot) <= spare;
+      if (use_paged_vmm) {
+        const size_t total = slot > 0 ? (((base + 255) & ~size_t(255)) + slot) : base;
+        return pages(total) <= spare;
+      }
       return pages(base) + pages(slot) <= spare;
     };
     int lo = 0, hi = p->max_rows;  // fits(lo); 0: none
