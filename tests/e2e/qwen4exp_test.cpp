@@ -40,8 +40,10 @@
 using namespace flyx;
 using flyx::test::check;
 namespace {
-void require(bool ok, const std::string& message) {
-  if (!ok) throw std::runtime_error(message);
+void require(bool ok, const std::string& message, std::source_location where = std::source_location::current()) {
+  if (!ok)
+    throw std::runtime_error(std::string(flyx::test::repo_path(where.file_name())) + ":" +
+                             std::to_string(where.line()) + ": " + message);
 }
 bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
   return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
@@ -60,18 +62,29 @@ void check_rounds(Engine& engine, const std::vector<int32_t>& prompt, bool sampl
   g.seed = 1123;
   auto read = [&](Session& s) {
     flyx_round_result r{};
-    require(api->read(s.seq(), &r) == 0, api->last_error());
+    const int rc = api->read(s.seq(), &r);
+    require(rc == 0, api->last_error());
     return r;
   };
   auto round = [&](Session& s, flyx_plan* plan, const flyx_gen_params& gen) {
-    require(api->launch(plan, s.seq(), &gen) == 0, api->last_error());
+    std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
+    std::string pub_err;
+    require(publish_session_decode_home(s, &pub_err), pub_err);
+    const int rc = api->launch(plan, s.seq(), &gen);
+    require(rc == 0, api->last_error());
     return read(s);
   };
   auto plain_plan = engine.round_plan(0);
   std::vector<int> want;
   int anchor = -1;
   for (auto* s : {&plain, &spec}) {
-    require(api->prefill(engine.prefill_plan(), s->seq(), prompt.data(), at, &g) == 0, api->last_error());
+    {
+      std::lock_guard<std::recursive_mutex> hold(engine.resource_plan_mu());
+      std::string pub_err;
+      require(publish_session_decode_home(*s, &pub_err), pub_err);
+      const int rc = api->prefill(engine.prefill_plan(), s->seq(), prompt.data(), at, &g);
+      require(rc == 0, api->last_error());
+    }
     auto r = read(*s);
     require(r.n_tokens == 1, "prefill returns an anchor");
     if (anchor >= 0) require(r.tokens[0] == anchor, "same prefix anchor");
@@ -198,10 +211,11 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
             "qwen4exp zero-legacy guard: unified load & loop");
       check(engine.plan_shadow() == nullptr && !engine.new_planner_active() && !engine.forced_shape_active(),
             "qwen4exp zero-legacy guard: zero legacy shadow/planner/forced_shape");
-      uint64_t mig = 1;
-      check(engine.api()->legacy_migratable_host_bytes &&
-                engine.api()->legacy_migratable_host_bytes(engine.bmodel(), &mig) == 0 && mig == 0,
-            "qwen4exp zero-legacy guard: zero legacy offload buffers");
+      check(!engine.api()->legacy_migratable_host_bytes, "qwen4exp zero-legacy guard: no legacy migration callback");
+      flyx_memory_info mi{};
+      check(engine.api()->memory && engine.api()->memory(engine.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
+                !mi.reclaimable_pinned,
+            "qwen4exp zero-legacy guard: zero legacy migration credits");
     }
     const auto& desc = engine.model().desc();
     const auto states_of = [&](int kind) {

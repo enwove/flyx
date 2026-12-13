@@ -334,8 +334,8 @@ bool auto_keeps_fallback(const char* file, const char* backend_name, std::string
     open_placement = -1;
     Engine engine;
     if (!engine.load(file, options, err)) return false;
-    const bool unified_disk = engine.unified_manifest_load() && std::string(backend_name) == "cuda";
-    const int expected = placement == FLYX_PLE_AUTO && unified_disk ? FLYX_PLE_DISK : placement;
+    // load_unified resolves FLYX_PLE_AUTO to FLYX_PLE_DISK on file-backed PLE tables for every backend.
+    const int expected = placement == FLYX_PLE_AUTO ? FLYX_PLE_DISK : placement;
     check(open_placement == expected,
           "the file-backed table follows the load's default or explicit home (expected " +
               std::to_string(expected) + ", saw " + std::to_string(open_placement) + ")");

@@ -5474,10 +5474,12 @@ int main(int argc, char** argv) {
                 "inkling2 zero-legacy guard (" + tag + " plain): unified load & loop");
           check(plain->plan_shadow() == nullptr && !plain->new_planner_active() && !plain->forced_shape_active(),
                 "inkling2 zero-legacy guard (" + tag + " plain): zero legacy shadow/planner/forced_shape");
-          uint64_t mig = 1;
-          check(plain->api()->legacy_migratable_host_bytes &&
-                    plain->api()->legacy_migratable_host_bytes(plain->bmodel(), &mig) == 0 && mig == 0,
-                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy offload buffers");
+          check(!plain->api()->legacy_migratable_host_bytes,
+                "inkling2 zero-legacy guard (" + tag + " plain): no legacy migration callback");
+          flyx_memory_info mi{};
+          check(plain->api()->memory && plain->api()->memory(plain->bmodel(), &mi) == 0 && !mi.reclaimable_device &&
+                    !mi.reclaimable_pinned,
+                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy migration credits");
         }
         // Passes of 32 rows, where some restarts have no passes longer than a round's rows: the first case only.
         LoadOpts small_o = o;
@@ -5491,10 +5493,12 @@ int main(int argc, char** argv) {
           const std::string tag(c.tag);
           check(drafted->unified_manifest_load() && drafted->unified_loop_available(),
                 "inkling2 zero-legacy guard (" + tag + " dspark): unified load & loop");
-          uint64_t mig = 1;
-          check(drafted->api()->legacy_migratable_host_bytes &&
-                    drafted->api()->legacy_migratable_host_bytes(drafted->bmodel(), &mig) == 0 && mig == 0,
-                "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy offload buffers");
+          check(!drafted->api()->legacy_migratable_host_bytes,
+                "inkling2 zero-legacy guard (" + tag + " dspark): no legacy migration callback");
+          flyx_memory_info mi{};
+          check(drafted->api()->memory && drafted->api()->memory(drafted->bmodel(), &mi) == 0 &&
+                    !mi.reclaimable_device && !mi.reclaimable_pinned,
+                "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy migration credits");
         }
         test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
         test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);

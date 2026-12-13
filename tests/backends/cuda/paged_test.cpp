@@ -7476,7 +7476,8 @@ void test_sparse_kv_home_moves_share_one_path() {
     uint8_t *k = nullptr, *v = nullptr;
     float *ks = nullptr, *vs = nullptr;
     int cells = 0;
-    explicit Planes(int n) : cells(n) {
+    cudaStream_t stream = nullptr;
+    Planes(int n, cudaStream_t s) : cells(n), stream(s) {
       CK(cudaMalloc(&k, size_t(n) * kRowB));
       CK(cudaMalloc(&v, size_t(n) * kRowB));
       CK(cudaMalloc(&ks, size_t(n) * kNkv * sizeof(float)));
@@ -7484,22 +7485,33 @@ void test_sparse_kv_home_moves_share_one_path() {
       clear();
     }
     void clear() {
-      CK(cudaMemset(k, 0, size_t(cells) * kRowB));
-      CK(cudaMemset(v, 0, size_t(cells) * kRowB));
-      CK(cudaMemset(ks, 0, size_t(cells) * kNkv * sizeof(float)));
-      CK(cudaMemset(vs, 0, size_t(cells) * kNkv * sizeof(float)));
+      CK(cudaMemsetAsync(k, 0, size_t(cells) * kRowB, stream));
+      CK(cudaMemsetAsync(v, 0, size_t(cells) * kRowB, stream));
+      CK(cudaMemsetAsync(ks, 0, size_t(cells) * kNkv * sizeof(float), stream));
+      CK(cudaMemsetAsync(vs, 0, size_t(cells) * kNkv * sizeof(float), stream));
+    }
+    void write(const std::vector<uint8_t>& rk, const std::vector<uint8_t>& rv,
+               const std::vector<float>* rks = nullptr, const std::vector<float>* rvs = nullptr) const {
+      CK(cudaMemcpyAsync(k, rk.data(), rk.size(), cudaMemcpyHostToDevice, stream));
+      CK(cudaMemcpyAsync(v, rv.data(), rv.size(), cudaMemcpyHostToDevice, stream));
+      if (rks) CK(cudaMemcpyAsync(ks, rks->data(), rks->size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+      if (rvs) CK(cudaMemcpyAsync(vs, rvs->data(), rvs->size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+      CK(cudaStreamSynchronize(stream));
     }
     std::vector<uint8_t> read(const uint8_t* p) const {
       std::vector<uint8_t> out(size_t(cells) * kRowB);
-      CK(cudaMemcpy(out.data(), p, out.size(), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpyAsync(out.data(), p, out.size(), cudaMemcpyDeviceToHost, stream));
+      CK(cudaStreamSynchronize(stream));
       return out;
     }
     std::vector<float> read_scales(const float* p) const {
       std::vector<float> out(size_t(cells) * kNkv);
-      CK(cudaMemcpy(out.data(), p, out.size() * sizeof(float), cudaMemcpyDeviceToHost));
+      CK(cudaMemcpyAsync(out.data(), p, out.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+      CK(cudaStreamSynchronize(stream));
       return out;
     }
     ~Planes() {
+      (void)cudaStreamSynchronize(stream);
       (void)cudaFree(k);
       (void)cudaFree(v);
       (void)cudaFree(ks);
@@ -7510,7 +7522,7 @@ void test_sparse_kv_home_moves_share_one_path() {
   // ---- Strata: 16 positions on the device, a pad cell, a tail ring of 12; its pageable home from position 16 ----
   {
     constexpr int kDp = 16, kBase = kDp + 1, kTail = 12, kRingCells = kBase + kTail, kCap = 64;
-    Planes dev(kRingCells);
+    Planes dev(kRingCells, st);
     std::vector<uint8_t> hk(size_t(kCap - kDp) * kRowB, 0), hv(hk.size(), 0);
     std::vector<float> hks(size_t(kCap - kDp) * kNkv, 0.f), hvs(hks.size(), 0.f);
     flyx_seq seq;
@@ -7547,10 +7559,7 @@ void test_sparse_kv_home_moves_share_one_path() {
       for (size_t i = 0; i < kRowB; ++i) rk[c * kRowB + i] = value(p, 0, i), rv[c * kRowB + i] = value(p, 1, i);
       for (int h = 0; h < kNkv; ++h) rks[c * kNkv + h] = scale(p, 0, h), rvs[c * kNkv + h] = scale(p, 1, h);
     }
-    CK(cudaMemcpy(dev.k, rk.data(), rk.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dev.v, rv.data(), rv.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dev.ks, rks.data(), rks.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dev.vs, rvs.data(), rvs.size() * sizeof(float), cudaMemcpyHostToDevice));
+    dev.write(rk, rv, &rks, &rvs);
     const uint64_t paged0 = home_moves_for_test(SparseKvTier::pageable_staged);
     const uint64_t pinned0 = home_moves_for_test(SparseKvTier::pinned_zero_copy);
     seq.flush_page_layer(0, 34, 10);
@@ -7602,7 +7611,7 @@ void test_sparse_kv_home_moves_share_one_path() {
   {
     constexpr int kSink = 8, kGroup = 4, kSlotsQ = 2, kQTail = 12, kCells = kSink + kSlotsQ * kGroup + kQTail;
     constexpr int kCap = 64;
-    Planes dev(kCells);
+    Planes dev(kCells, st);
     flyx_seq seq;
     seq.st = st;
     KvBuf b;
@@ -7667,8 +7676,7 @@ void test_sparse_kv_home_moves_share_one_path() {
       const size_t cell = size_t(cells.slot_of(p));
       for (size_t i = 0; i < kRowB; ++i) rk[cell * kRowB + i] = value(p, 6, i), rv[cell * kRowB + i] = value(p, 7, i);
     }
-    CK(cudaMemcpy(dev.k, rk.data(), rk.size(), cudaMemcpyHostToDevice));
-    CK(cudaMemcpy(dev.v, rv.data(), rv.size(), cudaMemcpyHostToDevice));
+    dev.write(rk, rv);
     seq.qsa_copy(c, cells, 40, 46, /*to_host=*/true, st);
     CK(cudaStreamSynchronize(st));
     bool copied = true;
