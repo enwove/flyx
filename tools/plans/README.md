@@ -134,15 +134,12 @@ This check runs once, for the winning plan only; candidate searches never write 
 - `inkling2-32k-sub8192-floor.json` — today's floor placement for comparison: the same pass in 8192-row
   sub-batches, pull_ahead 1, everything streamed except the workspace.
 
-Run one by naming it at load and forcing the same shape for the request (`--shape-*` are `flyx bench`
-flags):
+Pass the plan file directly to `flyx bench`. Its `shape` specifies the prefill order and pass sizes.
 
 ```sh
 flyx bench MODEL --resource-plan-file tools/plans/inkling2-32k-ring2.json \
-  --shape-width 32768 --shape-order layer_by_layer --shape-sub-rows 32768 \
   --prompts PROMPTS.jsonl
 flyx bench MODEL --resource-plan-file tools/plans/inkling2-32k-sub8192-floor.json \
-  --shape-width 32768 --shape-order layer_by_layer --shape-sub-rows 8192 \
   --prompts PROMPTS.jsonl
 ```
 

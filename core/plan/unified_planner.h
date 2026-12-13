@@ -258,7 +258,7 @@ struct PlanRequest {
   // dropped, a hand plan is refused, a cached plan of it is not served), never state.budgets in its place.  Unset:
   // state.budgets serve every shape.
   BudgetForShapeQueryFn budget_for_shape;
-  const HandPlan* hand_plan_override = nullptr;  // optional --resource-plan-file or --shape-* hand plan
+  const HandPlan* hand_plan_override = nullptr;  // optional --resource-plan-file override
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)

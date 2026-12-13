@@ -86,7 +86,8 @@ struct Args {
   int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
   std::string solve_order;    // solve-plan --solve-order lbl|pbp
   std::string solve_plan_name; // solve-plan --plan-name NAME
-  apps::ShapeFlags shape;   // bench --shape-*: the 2D shape a request is forced to (apps/flyx-cli/shape_flags.h)
+  bool shape_facts = false;
+  std::string shape_facts_file;
   EngineOptions engine;     // the engine's options (apps/common/engine_flags.h)
   apps::SamplingOverrides sampling_overrides;
   SamplingParams sampling;  // greedy unless --temperature
@@ -144,10 +145,11 @@ constexpr int kPromptSetMaxNew = 512;
                "  --limit N            bench --prompts: the set's first N prompts\n"
                "  --rounds FILE        run: every round the device gave, a JSON line each (position, tokens, drafts,\n"
                "                       accepted)\n"
-               "%s"
-                "  -v                   verbose\n"
+               "  --shape-facts        bench: report layer movement costs and prefill workspace sizes as JSON\n"
+               "  --shape-facts-file F bench: write these diagnostics to F\n"
+               "  -v                   verbose\n"
                "the engine:\n%s",
-               apps::shape_flags_help().c_str(), apps::engine_flags_help().c_str());
+               apps::engine_flags_help().c_str());
   std::exit(asked ? 0 : 2);
 }
 
@@ -223,8 +225,15 @@ Args parse(int argc, char** argv) {
         bad_usage("--solve-order must be lbl, layer_by_layer, pbp, or pass_by_pass");
       }
     } else if (a.cmd == "solve-plan" && s == "--plan-name") a.solve_plan_name = next();
-    else if (apps::shape_flag(s, next, &a.shape)) {
+    else if (s == "--shape-facts" || s == "--shape-facts-file") {
       if (a.cmd != "bench") bad_usage(s + " applies to bench");
+      a.shape_facts = true;
+      if (s == "--shape-facts-file") a.shape_facts_file = next();
+    } else if (s == "--shape-width" || s == "--shape-order" || s == "--shape-sub-rows" ||
+               s == "--shape-stream" || s == "--shape-stream-last" || s == "--shape-experts" ||
+               s == "--shape-decode") {
+      bad_usage(s + " is retired. Use --resource-plan-file for explicit prefill placement "
+                    "or omit the flag for automatic planning.");
     } else if (apps::engine_flag(s, next, &a.engine)) {
       if (s == "--chat-template") a.read_files.push_back(argv[i]);  // next() moved i to its file
       continue;
@@ -361,7 +370,7 @@ std::string widths_str(const Engine& e) {
 std::unique_ptr<Engine> load(const Args& a) {
   EngineOptions o = a.engine;
   o.verbose = a.verbose;
-  if (a.shape.given || a.shape.facts) o.movable_residency = true;  // dense weights move only where the open bound them so
+  if (a.shape_facts) o.movable_residency = true;  // dense weights move only where the open bound them so
   auto e = std::make_unique<Engine>();
   std::string err;
   if (!e->load(a.model, o, &err)) {
@@ -543,7 +552,8 @@ nlohmann::json plan_changes_since(const Engine& e, uint64_t epoch) {
 // and LoRA adapter (a folder's: the weights and configs a load reads there), and the ones its command line gives it.
 std::vector<std::filesystem::path> files_read(const Args& a) {
   namespace fs = std::filesystem;
-  std::vector<std::string> named = {a.model, a.engine.mmproj_file, a.engine.lora_file, a.prompts};
+  std::vector<std::string> named = {a.model, a.engine.mmproj_file, a.engine.lora_file, a.prompts,
+                                    a.engine.resource_plan_file};
   if (hub::SplitGguf sp; hub::parse_split_gguf_name(a.model, &sp))
     for (const std::string& part : gguf_part_paths(a.model, sp.count)) named.push_back(part);
   for (const auto* list : {&a.engine.shards, &a.engine.drafter_files, &a.images, &a.read_files})
@@ -569,18 +579,28 @@ std::vector<std::filesystem::path> files_read(const Args& a) {
   return files;
 }
 
-// Whether the file a command writes (bench --json FILE, run --rounds FILE) is none it reads, by the file system's
-// identity (a link to one, another spelling of its path): opened to write, a file is emptied, and bench opens its
-// record before the model.
+// Check output paths before truncating any file, including aliases of an input.
 bool writes_no_input(const Args& a) {
   const std::string out = a.cmd == "bench" ? a.json_file : a.cmd == "run" ? a.rounds : "";
-  if (out.empty()) return true;
-  for (const auto& in : files_read(a)) {
+  if (out.empty() && a.shape_facts_file.empty()) return true;
+  if (!out.empty() && !a.shape_facts_file.empty()) {
+    const auto record = os::to_path(out), facts = os::to_path(a.shape_facts_file);
     std::error_code ec;
-    if (std::filesystem::equivalent(in, os::to_path(out), ec)) {
-      std::fprintf(stderr, "error: %s is %s, a file this command reads: not written over\n", out.c_str(),
-                   os::from_path(in).c_str());
+    if (record.lexically_normal() == facts.lexically_normal() || std::filesystem::equivalent(record, facts, ec)) {
+      std::fprintf(stderr, "error: --json and --shape-facts-file must use different files\n");
       return false;
+    }
+  }
+  const auto inputs = files_read(a);
+  for (const auto& path : {out, a.shape_facts_file}) {
+    if (path.empty()) continue;
+    for (const auto& in : inputs) {
+      std::error_code ec;
+      if (std::filesystem::equivalent(in, os::to_path(path), ec)) {
+        std::fprintf(stderr, "error: %s is %s, a file this command reads: not written over\n", path.c_str(),
+                     os::from_path(in).c_str());
+        return false;
+      }
     }
   }
   return true;
@@ -700,28 +720,19 @@ bool last_token_drafted(const flyx_round_result& r) {
   return true;
 }
 
-// bench --shape-*: forces the 2D shape every request of the run takes (Engine::set_forced_shape) and writes the
-// executor's facts (--shape-facts) into the record.  False, an error printed: the shape cannot be run exactly.
-bool setup_shape(Engine& e, const Args& a, nlohmann::json* record) {
-  if (a.shape.facts) {
-    const nlohmann::json facts = apps::shape_facts_json(e);
-    if (record) (*record)["shape_facts"] = facts;
-    const std::string text = facts.dump(1) + "\n";
-    if (!a.shape.facts_file.empty()) {
-      std::ofstream f(os::to_path(a.shape.facts_file), std::ios::binary);
-      f << text;
-      if (!f) return std::fprintf(stderr, "error: cannot write %s\n", a.shape.facts_file.c_str()), false;
-    } else if (!a.json) {
-      std::fwrite(text.data(), 1, text.size(), stdout);
-      std::fflush(stdout);
-    }
+bool report_shape_facts(const Engine& e, const Args& a, nlohmann::json* record) {
+  if (!a.shape_facts) return true;
+  const nlohmann::json facts = apps::shape_facts_json(e);
+  if (record) (*record)["shape_facts"] = facts;
+  const std::string text = facts.dump(1) + "\n";
+  if (!a.shape_facts_file.empty()) {
+    std::ofstream f(os::to_path(a.shape_facts_file), std::ios::binary);
+    f << text;
+    if (!f) return std::fprintf(stderr, "error: cannot write %s\n", a.shape_facts_file.c_str()), false;
+  } else if (!a.json) {
+    std::fwrite(text.data(), 1, text.size(), stdout);
+    std::fflush(stdout);
   }
-  if (!a.shape.given) return true;
-  ForcedShape shape;
-  std::string err;
-  if (!apps::build_forced_shape(e, a.shape, &shape, &err) || !e.set_forced_shape(shape, &err))
-    return std::fprintf(stderr, "error: forced shape: %s\n", err.c_str()), false;
-  if (record) (*record)["shape"] = apps::forced_shape_json(shape);
   return true;
 }
 
@@ -761,7 +772,7 @@ int cmd_bench_prompts(const Args& a) {
 
   auto e = load(a);
   nlohmann::json shape_record = nlohmann::json::object();
-  if (!setup_shape(*e, a, &shape_record)) return 1;
+  if (!report_shape_facts(*e, a, &shape_record)) return 1;
   const int max_new = a.n_given ? a.n : kPromptSetMaxNew;
   // The prompts as tokens (a fresh session's: no history to continue), each one the engine can run.  Each stays with
   // its PreparedRequest, which owns the reply grammar its GenerateRequest points to: a chat without thinking has one
@@ -947,8 +958,7 @@ int cmd_bench_prompts(const Args& a) {
                                    {"plan", plan},
                                    {"plan_changes", plan_changes_since(*e, epoch)},
                                    {"round_detail_rows_accepted_tokens_round_tookms_intervalms", round_detail},
-                                   {"forced_shape", a.shape.given ? apps::forced_report_json(e->forced_shape_report())
-                                                                  : nlohmann::json(nullptr)},
+                                   {"forced_shape", nullptr},  // Keep the bench JSON schema stable.
                                    {"finish", finish_reason},
                                    {"prompt_ids", gen.prompt},
                                    {"ids", ids},
@@ -964,8 +974,8 @@ int cmd_bench(const Args& a) {
   if (!open_record(a, &out)) return 1;
   auto e = load(a);
   nlohmann::json shape_record = nlohmann::json::object();
-  if (!setup_shape(*e, a, &shape_record)) return 1;
-  if (a.shape.facts && !a.shape.given && !a.json) return 0;  // facts alone
+  if (!report_shape_facts(*e, a, &shape_record)) return 1;
+  if (a.shape_facts && !a.json) return 0;  // facts alone
   std::vector<std::string> round_names;
   for (size_t i = 0; i < e->widths().size(); ++i) round_names.push_back(e->round_name(i));
   nlohmann::json record = {{"model", a.model},

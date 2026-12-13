@@ -32,33 +32,21 @@ A `layer_by_layer` pass may be as wide as the context; the CUDA 16,384-row launc
 `pass_by_pass` pass only.  A `sub_rows` wider than the pass is the pass (one sub-pass a layer).  Carried row state
 (`carried_bytes_per_row`) is device memory; moving it to host memory is the next lever, not done here.
 
-## A forced request
+## Benchmarking a plan
 
-`Engine::set_forced_shape` names the shape of the requests that follow.  At each request's open (before its request
-boundary) the residency moves to the shape, the prefill plan is lowered, and the prefill runs on it.  When the prefill
-ends the plan is freed, then, for `return_to_default`, the residency moves back in one more call (deferred to the
-request's close where another request is open).  The planner does not run while a shape is forced.  A load can only
-move dense weights if it bound them as movable allocations: `EngineOptions::movable_residency` (set by any
-`flyx bench --shape-*` flag) opens the model that way.  `Engine::forced_shape_report` has the last request's moves
-(bytes and milliseconds each way, dense and experts apart), the workspace quote, the plan's lowering and free times,
-the round graphs recaptured and their milliseconds, and the process's device and page-locked host memory at each step.
+By default, `flyx bench` uses the unified planner. To specify the prefill shape and placement,
+pass `--resource-plan-file PLAN.json`. The [plan file examples](../../tools/plans/README.md)
+show how to set pass rows, order, sub-batch size and the placement of weights.
 
-## `flyx bench` flags
+The former `--shape-*` execution controls now produce a usage error before loading the model.
+The internal `ForcedShape` executor remains available to tests. A benchmark's per-prompt
+`forced_shape` field remains `null` for compatibility.
 
-```
---shape-width N  --shape-order pass_by_pass|layer_by_layer  --shape-sub-rows N
---shape-stream LIST | --shape-stream-last N      dense weights streamed (layers 1..n, embed, head)
---shape-experts N                                routed experts a layer kept on the device
---shape-decode return_to_default|stay_in_prefill|planner_choice
---shape-facts[-file F]                           the executor's facts as JSON
-```
+## Diagnostics
 
-With `--prompts FILE --json`, every prompt's record has `round_detail_rows_accepted_tokens_round_tookms_intervalms`
-(one row per round read), `ids` (every generated token), and `forced_shape` (the report above); the record has `shape`,
-`shape_facts` and `memory`.
+- `flyx bench MODEL --shape-facts` prints the executor's residency capabilities, measured layer
+  movement costs and prefill workspace quotes as JSON.
+- `flyx bench MODEL --shape-facts-file FILE` writes those diagnostics to a separate file.
+- With `--json`, the benchmark record also contains `shape_facts` when either diagnostic is requested.
 
-## Handoff to the planner
-
-The planner reads `ResidencyFacts` (`can_move`), `ShapeExecutor::measure_layer_moves` (per layer, per direction),
-`ShapeExecutor::prefill_workspace(width, order, sub_rows)` and `legal_sub_rows`, and gives the executor a `ForcedShape`.
-Nothing in the executor ranks, prices or picks.
+With no prompt set and no `--json`, either diagnostic exits after reporting the facts.

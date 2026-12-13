@@ -2116,7 +2116,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // Every prefill entry below (hand plan, stay-at-home, the solver's shapes) is priced by it alike.
   const PrefillPricer pricer(req, rows, decode_plan, move_src);
 
-  // Step 3: Explicit hand plan override (--resource-plan-file or --shape-* converted to HandPlan).
+  // Step 3: Explicit hand plan override (--resource-plan-file).
   if (req.hand_plan_override) {
     const HandPlan& hp = *req.hand_plan_override;
     const int eff_pass = (hp.shape.pass_rows > 0 && hp.shape.pass_rows < rows) ? hp.shape.pass_rows : rows;
