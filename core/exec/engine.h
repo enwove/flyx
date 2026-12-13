@@ -1344,8 +1344,6 @@ class Engine {
   void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
   Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
   std::vector<LayerShape> planned_shape_return_;
-  bool movable_open_layout(const flyx_open_options& oo, std::vector<flyx_layer_residency>* layers,
-                           std::vector<int32_t>* experts, std::span<const NewPlannerLayerMeta> meta = {}) const;
   struct ExpertArithmetic {
     int experts;
     bool cpu_arithmetic;
@@ -1858,95 +1856,6 @@ class Engine {
 void register_builtin_backend(const char* name, flyx_backend_entry_fn entry);
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail);
-
-bool open_from_quote(const plan::MemoryNeeded::CandidateQuote& winner,
-                     const std::function<int()>& open_once, std::string* refuse_reason);
-
-struct NewPlannerOpenedState {
-  flyx_seq_size session{};
-  uint64_t model_device_weights = 0;
-  uint64_t model_device_workspace = 0;
-  std::optional<uint64_t> device_total_room;
-  std::optional<uint64_t> device_free;
-  std::optional<uint64_t> host_pinned_free;
-  std::optional<uint64_t> host_pageable_free;
-  std::optional<uint64_t> host_total_free;
-  int prefill_align = 1;
-  int observed_gpu_layers = -1;
-  std::optional<plan::ChosenCandidate> active_candidate;
-  std::string applied_quote_id;
-  uint64_t applied_epoch = 0;
-};
-
-struct NewPlannerLoadRequest {
-  const plan::MemoryTable* table = nullptr;
-  plan::MemoryTable::CandidatesToQuote candidates;
-  flyx_seq_layout base_layout{};
-  plan::SpeedTable speed;
-  plan::LayerWorkFn layer_work;
-  plan::LayerWorkIntoFn layer_work_into;
-  std::vector<std::pair<std::string, std::string>> stage_kernels;
-  std::optional<int> buffer_count;
-  plan::PassDtypes dtypes;
-  std::vector<plan::LayerStatic> layer_static;
-  std::vector<bool> layer_has_kv;
-  std::optional<plan::LayerWorkBranchPointsFn> branch_points;
-  plan::PassRules split_rules;
-  int workload_rows = 0;             // <= 0 defaults to min(base_rows, ctx_max)
-  int workload_context_length = 0;   // context position for initial unit lookup
-  // Cold-boot hardware startup probe mode (real backend with ABI 90 startup probe, no cached
-  // kernel series yet): open R0 from choose_residency first, then measure missing scopes on the
-  // open backend and build PlanPrices immediately after open.
-  bool defer_pricing_until_post_open = false;
-  // Canonical identifier of the active model-level drafter choice (e.g.
-  // "dflash2", "mtp", "none"). Combined with MemoryTable active/demoted
-  // drafters to require a demonstrably different drafter choice on OOM.
-  std::string drafter_choice;
-  // One open attempt for the winning admission; called exactly once per
-  // drafter choice tried (never retries a narrower placement on the same
-  // drafter set, and never retries terminal non-OOM backend errors).
-  std::function<int(const plan::MemoryNeeded::CandidateQuote&, std::optional<uint64_t> pinned_room)> open_once;
-  // Required teardown invoked whenever post-open readiness, alignment, or
-  // real opened bill verification fails after open_once returned success.
-  std::function<void()> teardown_open;
-  // Required post-open observation hook: queries the real opened backend for
-  // its alignment, session bill, device memory, live post-open room, and
-  // active placement/epoch.
-  std::function<std::optional<NewPlannerOpenedState>(const plan::MemoryNeeded::CandidateQuote& winner,
-                                                     std::string* reason)>
-      observe_opened;
-  // Live resource snapshot queried directly in core/exec (never via core/plan forwarding).
-  std::function<std::optional<plan::MemoryTable::AvailableMemory>()> live_snapshot;
-  // Fresh sizing of the issued request, collected under the load admission barrier.
-  std::function<plan::MemoryTable::ObservedCandidateSizing(const plan::QuoteRequest&,
-                                                           const plan::MemoryTable::SizingInputs&)>
-      observe_sizing;
-  // Per-layer readiness facts queried directly in core/exec via api_->layer_ready.
-  std::function<bool(int layer, std::string* reason)> check_layer;
-  // Optional model-level drafter-ladder advancement on genuine OOM only.
-  std::function<bool(NewPlannerLoadRequest* next, std::string* refused_label)> advance_drafter;
-  // Borrow targets validated against check_borrow_target_for_step_b.
-  std::optional<std::string> borrow_target;
-  // Plan trace file (offload-plan.md Section 8, JSONL, off by default).
-  std::string plan_trace_path;
-  // Capability & budget flags bound by Engine::load_with_new_planner.
-  bool pinned_open_capable = true;
-  bool has_device_budget = false;
-};
-struct NewPlannerLoadResult {
-  bool ok = false;
-  std::string quote_id;
-  std::string candidate_id;
-  std::string refuse_reason;
-  plan::MemoryNeeded::CandidateQuote winner;
-  std::optional<plan::OffloadPlan> picked_plan;
-  std::optional<plan::PlanPrices> built_prices;
-  std::optional<NewPlannerOpenedState> observed_after_open;
-  // Drafter ladder record: refused drafters with their named reasons.
-  std::vector<std::pair<std::string, std::string>> refused_drafters;
-  int open_calls = 0;
-};
-NewPlannerLoadResult run_new_planner_load(const NewPlannerLoadRequest& req);
 
 uint64_t estimate_borrow_cold_expert_bytes(const flyx_model_desc& d, int gpu_experts_per_layer,
                                           uint64_t offload_total);

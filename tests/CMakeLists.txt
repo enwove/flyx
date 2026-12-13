@@ -295,8 +295,6 @@ flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
 flyx_add_unit_test(step4_plan_trace_test core/exec/step4_plan_trace_test.cpp)
 flyx_add_unit_test(step4_startup_probe e2e/step4_startup_probe.cpp)
 flyx_add_unit_test(step4_offline_optimum e2e/step4_offline_optimum.cpp)
-flyx_add_unit_test(new_planner_load_test core/exec/new_planner_load_test.cpp)
-add_dependencies(new_planner_load_test flyx-cpu_ref)
 flyx_add_unit_test(new_planner_replace_test core/exec/new_planner_replace_test.cpp)
 add_dependencies(new_planner_replace_test flyx-cpu_ref)
 if (MSVC)
@@ -306,7 +304,6 @@ flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
 add_dependencies(exec_plan_trace_test flyx-cpu_ref)
 flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
 flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
-flyx_add_unit_test(load_fit_test core/plan/load_fit_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_borrow_test core/plan/prefill_borrow_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
@@ -772,9 +769,6 @@ add_test(NAME measurement_sink COMMAND measurement_sink_test)
 add_test(NAME plan_runtime COMMAND plan_runtime_test)
 add_test(NAME step4_plan_trace COMMAND step4_plan_trace_test)
 add_test(NAME step4_offline_optimum COMMAND step4_offline_optimum)
-# Quote helper units and real unified CPU loads with request-specific widths.
-add_test(NAME new_planner_load COMMAND new_planner_load_test ${ASSETS}/tiny.flyx)
-set_tests_properties(new_planner_load PROPERTIES FIXTURES_REQUIRED assets)
 # Observe actual backend publications and reject a failed transition without retry.
 add_test(NAME new_planner_replace COMMAND new_planner_replace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
@@ -787,9 +781,6 @@ add_test(NAME request_plan COMMAND request_plan_test)
 # Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
 # and pass width the load can take, the cheapest kept (no model, no GPU).
 add_test(NAME pass_width COMMAND pass_width_test)
-# The load's cost fit where cold experts run on the CPU path: the split and pass rows a request of the context runs
-# fastest on, a short request's decode and prompt kept within the bar (no model, no GPU).
-add_test(NAME load_fit COMMAND load_fit_test)
 # The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
