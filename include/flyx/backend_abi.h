@@ -143,7 +143,8 @@ extern "C" {
  * here reserve their full max_bytes VA once and commit physical device/host pages only for the declared active spans
  * (rounded to granules), growing on demand as sequence position advances and releasing tail granules on reset/cut.
  * Objects absent from resident_spans keep whole-object [0, bytes) residency/host-backing. */
-#define FLYX_BACKEND_ABI_VERSION 115u
+/* ABI 116: session-scoped paged state and the bytes held outside a session's own plan. */
+#define FLYX_BACKEND_ABI_VERSION 116u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1834,6 +1835,9 @@ typedef struct flyx_seq flyx_seq;
 #define FLYX_PAGED_KV_LIVE 0
 #define FLYX_PAGED_KV_OFF 1
 #define FLYX_PAGED_KV_OWNER 2
+/* With a nonzero session_id each sequence binds its own state in the shared pools.
+ * LIVE/OFF/anonymous OWNER remain for unscoped backend probes only. */
+#define FLYX_PAGED_KV_SESSION FLYX_PAGED_KV_OWNER
 typedef struct {
   int32_t max_ctx;
   int32_t device_positions;
@@ -1850,6 +1854,7 @@ typedef struct {
   int32_t n_copy_host;
   const int32_t* copy_host_per_cache;
   int32_t paged_kv; /* ABI 113: FLYX_PAGED_KV_* (0: LIVE, as a layout written before the field) */
+  uint64_t session_id; /* 0 for the load template and anonymous probes, nonzero for live scoped sessions */
 } flyx_seq_layout;
 
 /* Where one of the target's K/V caches lives (ABI 113, flyx_backend_api::seq_kv_geometry); 0 is never written. */
@@ -1904,6 +1909,8 @@ typedef struct {
   int32_t paged;
   /* ABI 113: the target's K/V caches (the ABI 90 per-cache order), the entries seq_kv_geometry's homes take. */
   int32_t n_kv_home;
+  /* ABI 116: non-manifest VMM buffers at full length. Included in device, excluded from unpaged_device. */
+  uint64_t demand_device;
 } flyx_seq_size;
 
 /* FLYX_KV_AUTO's measured advice (ABI 60, prepare_strata_advice): the load's rounds as the engine timed them, for a
@@ -2354,6 +2361,7 @@ typedef struct {
   const flyx_res_piece* resident_spans;
   uint32_t n_resident_spans;
   uint32_t pad_abi115;
+  uint64_t session_id; /* session whose mutable objects this publication may replace */
 } flyx_resource_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */
@@ -2800,6 +2808,8 @@ typedef struct flyx_backend_api {
    * through this layer, a layout whose placement the backend ranks itself, a NULL m or out, n not the layer's expert
    * count, or a layer it does not know. */
   int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
+  /* Physical bytes in shared pools unavailable to this session's resource walk. */
+  int (*other_session_bytes)(flyx_bmodel* m, uint64_t session_id, uint64_t* device, uint64_t* pinned, uint64_t* pageable);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

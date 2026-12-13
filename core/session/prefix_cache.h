@@ -93,6 +93,8 @@ class PrefixCache {
   std::vector<SlotInfo> slots() const;
   // Frees every session (idle unload), its checkpoints kept in the store first.
   void clear();
+  // Free the oldest reusable prefix under physical page pressure. Never touch live work or the selected history.
+  bool release_idle_prefix(const Session* keep);
 
  private:
   struct Slot {

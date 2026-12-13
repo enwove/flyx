@@ -357,8 +357,7 @@ bool Generation::admit(bool wait) {
     bool replay_ok = true;
     // The whole prompt is reused: no pass runs, so nothing below would publish this session's plan before the replayed
     // head, the read, the prompt-end checkpoint and the first round.  The backend's bound plan is whatever the last
-    // request published, possibly another session's of another K/V geometry (a fresh FLYX_PAGED_KV_OFF session's
-    // decode layout has none of this OWNER session's K/V homes), and Engine::ensure_decode_resource_plan sees only that some
+    // request published, possibly another session's. Engine::ensure_decode_resource_plan sees only that some
     // decode plan is active.  Bind this session and settle its own decode_layout(n_) first: the allocator keys its bound
     // state by the binding's geometry and capacity, so the same session's replay again is its fast path (no publish),
     // and finish_prefill's own unified_ensure_decode_home then is too.
@@ -1980,7 +1979,7 @@ bool Generation::finish_up() {
 plan::WorkBatch Generation::unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round) const {
   // The bound geometry is the loop's (sync_session never replaces it), so the gate is the binding's own; the
   // capacity is the session's actual layout, read from the session (no backend ask on this path).
-  return unified_session_work_batch(e_->make_unified_work_batch(rows, pos_begin, is_decode_round),
+  return unified_session_work_batch(e_->make_unified_work_batch(rows, pos_begin, is_decode_round, s_->plan_session_id()),
                                     unified_loop_.bound_model().session.kv_geometry.get(), s_->capacity());
 }
 
@@ -1990,7 +1989,7 @@ bool Generation::unified_bindable() const {
 
 interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, int pos_begin) {
   interfaces::SessionBinding sb;
-  sb.session_id = 0;  // primary paged KV slot; multi-session binding enabled in CUDA paged runtime (Step 5)
+  sb.session_id = s.plan_session_id();
   sb.pos_begin = pos_begin;
   sb.kv_fp8 = (e.options().kv == FLYX_KV_FP8);
   std::optional<bool> unused_force_idx;
@@ -2021,8 +2020,8 @@ bool publish_session_decode_home(Session& s, std::string* err) {
   // work batch and engine-owned planner/allocator, so a home already active is the allocator's fast path.
   const int64_t live_pos = std::max<int64_t>({int64_t(s.state_pos()), int64_t(s.tokens().size()), 1});
   exec::UnifiedExecutionLoop loop;
-  loop.bind(e->make_unified_loop_context(), unified_session_binding(*e, s, int(live_pos)));
-  const plan::WorkBatch work = unified_session_work_batch(e->make_unified_work_batch(1, live_pos, true),
+  loop.bind(e->make_unified_loop_context(s.plan_session_id()), unified_session_binding(*e, s, int(live_pos)));
+  const plan::WorkBatch work = unified_session_work_batch(e->make_unified_work_batch(1, live_pos, true, s.plan_session_id()),
                                                           loop.bound_model().session.kv_geometry.get(), s.capacity());
   const exec::PreparedStep prep = loop.prepare_step(work);
   if (!prep.ok) {
@@ -2043,12 +2042,15 @@ bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* 
       if (err) *err = "decode home: a batch's sessions on more than one engine, or none";
       return false;
     }
-  const size_t at = exec::fused_batch_publisher(n, [&](size_t i) { return sessions[i]->paged_owner(); });
-  return publish_session_decode_home(*sessions[at], err);
+  // Each publication maps only this member's new ranges. Earlier members retain their pages.
+  std::lock_guard<std::recursive_mutex> lock(sessions[0]->engine()->resource_plan_mu());
+  for (size_t i = 0; i < n; ++i)
+    if (!publish_session_decode_home(*sessions[i], err)) return false;
+  return true;
 }
 
 void Generation::unified_bind_session(int pos_begin) {
-  unified_loop_.bind(e_->make_unified_loop_context(), unified_session_binding(*e_, *s_, pos_begin));
+  unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id()), unified_session_binding(*e_, *s_, pos_begin));
   unified_active_ = true;
   unified_prefill_pass_shape_ = {};
   unified_prefill_schedule_.clear();

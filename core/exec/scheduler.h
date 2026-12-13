@@ -232,6 +232,7 @@ class Scheduler {
   std::string model_;
   EngineOptions eo_;
   SchedulerOptions opt_;
+  int full_context_sessions_ = 0;
   int max_sessions_ = 1;  // configured active and resident ceiling; admission also leases both byte budgets
   // Set and reset by the scheduler thread (or the constructor) under unique engine_mu_; other threads hold a shared
   // lock while asking the engine for device figures or compiling a request's grammar so readers never block each other.

@@ -73,12 +73,9 @@ class Session {
   // made, a load that is not the unified manifest load, or a backend that states none (the static sizing).  Never
   // asked of the backend after the sequence is made.
   const std::shared_ptr<const interfaces::SessionKvGeometry>& kv_geometry() const { return kv_geometry_; }
-  // The FLYX_PAGED_KV_* the unified path built the session's sequences in: OWNER (the model's paged K/V slots asked
-  // for) or OFF (never the slots); LIVE: none built there yet, or the old path's.  A session once OFF stays OFF: no later
-  // build of it (attach, after a park or a move) takes the slots another session gave back.
+  // Named sessions all use FLYX_PAGED_KV_SESSION. Zero is the uninitialized layout.
   int32_t paged_kv() const { return paged_kv_; }
-  // Whether the engine counts this session's sequence as the slots' owner (Engine::note_paged_owner): an OWNER build
-  // made that bound them (plan().size.paged), until the sequence is freed.
+  // True for every session whose sequence bound any paged objects.
   bool paged_owner() const { return paged_owner_; }
 
   // ---- the same state in another layout (a request's plan, Engine::plan_move) ----------------
@@ -325,7 +322,7 @@ class Session {
   void restored(int c);
 
   inline static std::atomic<uint64_t> next_plan_session_id_{1};
-  const uint64_t plan_session_id_ = next_plan_session_id_.fetch_add(1, std::memory_order_relaxed);
+  uint64_t plan_session_id_ = next_plan_session_id_.fetch_add(1, std::memory_order_relaxed);
   Engine* e_;
   flyx_seq* seq_ = nullptr;
   int seq_rows_ = 0;  // the engine's prefill rows when seq_ was made (0: none made)

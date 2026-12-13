@@ -64,12 +64,8 @@ bool init_checked(Session& s, std::source_location at = std::source_location::cu
   return false;
 }
 
-// Rounds launched here through the backend ABI, past generate() and the Scheduler: each under the decode home its
-// session's own requests run under (publish_session_decode_home), or a batch's under the one the Scheduler publishes
-// for it (publish_batch_decode_home: the paged K/V owner's where the batch carries it), published and launched under
-// one hold of the engine's resource plan lock.  The plan the backend holds is otherwise whichever session published
-// last: another session's of another K/V geometry (an OFF session's states none of the owner's slot caches).  A
-// refused publish launches nothing: false, with why it was refused in *why where asked.
+// Direct ABI launches follow Scheduler's publication protocol. Bind each member under
+// one resource-plan lock, and launch nothing if any member's publication fails.
 bool launch_on(Engine* e, flyx_plan* p, Session& s, const flyx_gen_params* g, std::string* why = nullptr) {
   std::lock_guard<std::recursive_mutex> hold(e->resource_plan_mu());
   std::string err;
@@ -332,12 +328,10 @@ void snapshot_through_host(Engine* e, Engine* other, const std::vector<int32_t>&
 
 // Rounds of several sequences: sequences, each at the end of its own prompt, run rounds together
 // (launch_batch) with the plans given, whose drafters and widths may differ; each gets, round after round, the ring
-// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.  owner_not_first (off by
-// default, the allocation order in the else branch): the mixed-owner batch, where the batch's paged K/V owner is
-// together[1], not a member at all in the default order (alone[0] takes the slots there, so every together
-// session is OFF).
+// entries (tokens, drafts, how many accepted, position) the same rounds give it alone.
+// The second creation order exercises independent page bindings in a permuted batch.
 void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, const std::vector<size_t>& plan_of,
-                  const std::string& what, int expected_drafts = -1, bool owner_not_first = false) {
+                  const std::string& what, int expected_drafts = -1, bool permuted = false) {
   const auto* api = e->api();
   const size_t n = prompts.size();
   std::string err;
@@ -345,14 +339,16 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   std::vector<flyx_plan*> plans;
   std::vector<flyx_seq*> seqs;
   std::vector<Session*> members;
-  if (owner_not_first) {
-    // together[1] made first, before any other session on this engine: it alone takes the paged K/V slots, every
-    // other together session and every private alone reference is built OFF.  The caller establishes the unified
-    // load and no counted owner on entry; the owner flags, geometries and batch order are asserted here, never
-    // assumed.  Prompts are prepared with together[0] (OFF) last, so the rounds start from an OFF session's
-    // decode home: launch_together (publish_batch_decode_home) must switch to together[1]'s home for the batch.
+  auto pool_bytes = [&](uint64_t except = 0) {
+    uint64_t dev = 0, pinned = 0, pageable = 0;
+    check(api->other_session_bytes && api->other_session_bytes(e->bmodel(), except, &dev, &pinned, &pageable) == 0,
+          what + ": session page accounting query");
+    return dev + pinned + pageable;
+  };
+  if (permuted) {
+    // Create the second member first. Neither creation nor preparation order selects an owner.
     if (n < 2 || e->paged_owners() != 0) {
-      check(false, what + ": mixed-owner batch needs a non-first owner and no counted owner on entry");
+      check(false, what + ": permuted batch needs two sessions and no previous leases");
       return;
     }
     for (size_t i = 0; i < n; ++i) {
@@ -369,23 +365,31 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
       seqs.push_back(together[i]->seq());
       members.push_back(together[i].get());
     }
-    bool mixed = together[1]->paged_owner() && together[1]->paged_kv() == FLYX_PAGED_KV_OWNER &&
-                 together[1]->kv_geometry() && !together[1]->kv_geometry()->paged_kv_off() &&
-                 e->paged_owners() == 1;
+    std::vector<uint64_t> ids;
+    bool scoped = e->paged_owners() == int(2 * n);
     for (size_t i = 0; i < n; ++i) {
-      mixed = mixed && members[i] == together[i].get() && seqs[i] == together[i]->seq() &&
-              !alone[i]->paged_owner() && alone[i]->paged_kv() == FLYX_PAGED_KV_OFF && alone[i]->kv_geometry() &&
-              alone[i]->kv_geometry()->paged_kv_off();
-      if (i != 1)
-        mixed = mixed && !together[i]->paged_owner() && together[i]->paged_kv() == FLYX_PAGED_KV_OFF &&
-                together[i]->kv_geometry() && together[i]->kv_geometry()->paged_kv_off();
+      for (auto* session : {alone[i].get(), together[i].get()}) {
+        const auto id = session->plan_session_id();
+        scoped = scoped && id && std::find(ids.begin(), ids.end(), id) == ids.end() &&
+                 session->paged_owner() && session->kv_geometry() && !session->kv_geometry()->paged_kv_off();
+        ids.push_back(id);
+      }
     }
-    check(mixed, what + ": mixed-owner batch [OFF, OWNER, OFF]: paged_owner(), off geometries and batch order");
-    if (!mixed) return;
+    check(scoped, what + ": all members and references have distinct paged sessions");
+    if (!scoped) return;
+    check(pool_bytes() == 0, what + ": empty sessions reserve addresses without committing KV pages");
+    Engine::KvForecast next{}, full{};
+    full.pages.device_bytes = UINT64_MAX;
+    check(!e->fits_shared_kv(128, 0, {full}, &next) && e->fits_shared_kv(128, 0, {}, &next) &&
+              next.pages.device_bytes + next.pages.ram_bytes > 0 && pool_bytes() == 0,
+          what + ": admission waits on pressure and never maps its forecast");
     for (size_t i = 0; i < n; ++i) gen(*alone[i], prompts[i], 1);  // at the end of its prompt, its first token next
     gen(*together[1], prompts[1], 1);
     for (size_t i = 2; i < n; ++i) gen(*together[i], prompts[i], 1);
-    gen(*together[0], prompts[0], 1);  // OFF prepared last: the start is not the owner's decode home
+    gen(*together[0], prompts[0], 1);
+    const uint64_t all = pool_bytes();
+    for (auto id : ids)
+      check(pool_bytes(id) < all, what + ": every active session holds separate physical pages");
   } else {
     for (size_t i = 0; i < n; ++i) {
       alone.push_back(std::make_unique<Session>(e));
@@ -406,8 +410,7 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   std::string why;
   for (int r = 0; r < 6 && ok; ++r) {
     std::vector<flyx_round_result> a(n), b(n);
-    // Each round alone under its own session's decode home (the paged K/V owner's under its own), the batch under the
-    // one the Scheduler publishes for it: the plan the last generate published is another session's.
+    // Interleave independent rounds with batches so the most recent publication belongs to a different session.
     for (size_t i = 0; i < n; ++i)
       ok = ok && launch_on(e, plans[i], *alone[i], &g, &why) && api->read(alone[i]->seq(), &a[i]) == 0;
     ok = ok && launch_together(e, plans, members, gens, &why);
@@ -427,6 +430,17 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   }
   check(ok && total > 0 && same == total, what + ": each sequence gets what it gets alone (" + std::to_string(same) +
                                               " of " + std::to_string(total) + " ring entries)");
+  if (permuted) {
+    const auto remaining = pool_bytes(alone.back()->plan_session_id());
+    alone.pop_back();
+    check(remaining && pool_bytes() == remaining, what + ": retire only the departing member's pages");
+    Session fresh(e);
+    if (init_checked(fresh)) {
+      check(pool_bytes() == remaining, what + ": recycled VA has no old mappings");
+      gen(fresh, prompts.back(), 1);
+      check(pool_bytes() > remaining, what + ": recycled VA maps a new prefix");
+    }
+  }
 }
 
 using TreePlans = std::vector<std::pair<int, flyx_plan*>>;
@@ -5230,14 +5244,11 @@ int main(int argc, char** argv) {
                    pick, "rounds of several sequences, plain and each drafter");
       batch_rounds(E, {prompt, other, twice}, {pick.back(), pick.back(), pick.back()},
                    "rounds of three sequences, one plan");
-      // The same three prompts under one plain plan, the batch holding its paged owner second ([OFF, OWNER, OFF]):
-      // only on a unified CUDA load (where sessions are built OWNER/OFF at all) with the slots free again, the two
-      // batch_rounds above having returned theirs.  pick[0] is the plain (width 0) round.  Legacy and cpu_ref
-      // loads are not asked for an owner they never build.
+      // Repeat after permuting the creation and submission order of the paged sessions.
       if (backend == "cuda" && E->unified_manifest_load() && E->unified_loop_available() &&
           seq_kv_geometry_available(E->api()) && E->paged_owners() == 0 && !pick.empty() && E->widths()[pick[0]] == 0)
         batch_rounds(E, {prompt, other, twice}, {pick[0], pick[0], pick[0]},
-                     "rounds of three sequences, plain, non-first paged owner ([OFF, OWNER, OFF])", -1, true);
+                     "rounds of three sequences, plain, permuted paged sessions", -1, true);
     }
     if (k == 1 && backend == "cuda") {  // tree rounds (the reference backend has none)
       SamplingParams greedy, sampled, penalized;

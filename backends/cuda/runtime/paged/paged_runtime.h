@@ -222,6 +222,13 @@ class PagedRuntime {
   const PagePool& host_pool() const { return host_pool_; }
   PageablePool& pageable_pool() { return pageable_pool_; }
   const PageablePool& pageable_pool() const { return pageable_pool_; }
+  // Each live session owns one set of fixed VAs. Retired sets can be reused only after stream drain.
+  void attach_session(uint64_t id);
+  void detach_session(uint64_t id);
+  int session_object(uint64_t id, int template_tid) const;
+  uint64_t active_session() const { return active_session_; }
+  void other_session_bytes(uint64_t id, uint64_t& device, uint64_t& pinned, uint64_t& pageable) const;
+
   ObjectTable& objects() { return table_; }
   const ObjectTable& objects() const { return table_; }
   HostTransferEngine& transfer_engine() { return transfer_engine_; }
@@ -280,6 +287,11 @@ class PagedRuntime {
   flyx_res_vmm_cost vmm_cost_{};
 
   std::unordered_map<uint64_t, int> key_to_id_;
+  using SessionObjects = std::unordered_map<int, int>;  // template tid -> private tid
+  std::unordered_map<uint64_t, SessionObjects> sessions_;
+  std::vector<SessionObjects> idle_sessions_;
+  std::unordered_map<int, uint64_t> session_of_;
+  uint64_t active_session_ = 0;
   std::vector<int> manifest_to_table_;
   int workspace_id_ = -1;
   size_t workspace_va_bytes_ = 0;

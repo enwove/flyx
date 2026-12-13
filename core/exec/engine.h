@@ -303,11 +303,8 @@ int prefill_chunk_for(uint64_t free_bytes, const WidePrefill& wide = {}, int max
 
 namespace exec {
 
-// What each of a load's committed sessions costs, per tier, from two seq_size dry builds of the loaded layout (ABI
-// 113's flyx_seq_layout::paged_kv): `first` (B1) under FLYX_PAGED_KV_OWNER, the one sequence that can bind the model's
-// paged K/V slots (its K/V in the pool the manifest prices), `additional` (Bn) under FLYX_PAGED_KV_OFF, every other
-// one, all of its K/V in its own memory: Bn may far exceed B1.  Device bytes are those outside the paged pool
-// (plan::session_device_bill once the manifest prices the pool), the bill reserve_session leases.
+// Fixed bytes outside the shared pool, per committed session. The unified path fills both
+// positions from one dry build. Separate first/additional prices remain for legacy layouts.
 struct CommittedSessionBills {
   bool known = false;        // the backend sized both (else nothing is pending: no bill is read as 0 bytes taken)
   bool from_live = false;    // OWNER or OFF refused: both from the layout as given (FLYX_PAGED_KV_LIVE, as before)
@@ -628,7 +625,7 @@ class Engine {
   // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
   bool unified_manifest_load() const { return unified_manifest_load_; }
   bool packed_experts_at_publish() const { return packed_experts_at_publish_; }
-  exec::LoopContext make_unified_loop_context();
+  exec::LoopContext make_unified_loop_context(uint64_t session_id = 0);
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   void fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const;
@@ -790,22 +787,25 @@ class Engine {
     std::lock_guard lock(session_mu_);
     return full_session_;
   }
+  // Admission is a forecast, never a physical reservation. A running request protects only
+  // the growth beyond the pages already counted in the model's pools.
+  struct KvForecast {
+    uint64_t session_id = 0;
+    plan::PrefillBudgets pages{};
+  };
+  bool fits_shared_kv(int end, uint64_t reuse, const std::vector<KvForecast>& running, KvForecast* incoming);
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and
   // their literal AUTO switch; false with *err where it does not or the backend refuses it.
   bool session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const;
   bool reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* host, Lease* pageable, std::string* err);
-  // The Session side of the paged K/V slots' one owner: a sequence whose plan bound them (plan.size.paged) was made
-  // (live, called once seq_new_in succeeded) or freed (false, once seq_free returned), never before.  A count, not a
-  // flag: a new owner made before the old one's free is noted counts 2 for that moment; a free with none counted is
-  // ignored.  Budgets then price every pending session at Bn (exec::CommittedSessionBills).
+  // Count live sessions with paged state from successful creation through completed teardown.
   void note_paged_owner(bool live);
   int paged_owners() const { return paged_owners_.load(std::memory_order_acquire); }
   // The committed sessions and what holds them now (session_mu_ tried, never waited on: exec::SessionCounts).
   exec::SessionCounts session_counts() const;
-  // B1 and Bn at the sessions' current sizing (full_session_'s layout and sizing epoch): probed by two seq_size dry
-  // builds once per load, manifest publish or width change, cached between (known false: nothing to probe).
+  // Fixed session prices cached per layout and sizing epoch.
   exec::CommittedSessionBills committed_session_bills() const;
   void release_mapped(uint64_t bytes) { host_mapped_.fetch_sub(bytes); }
   uint64_t host_room() const { return host_ledger_.budget(); }
@@ -1602,7 +1602,7 @@ class Engine {
   };
   mutable std::mutex session_bills_mu_;
   mutable SessionBillCache session_bills_;
-  // The two dry builds (OWNER, OFF) of `layout`; false with *err where seq_size refused even the layout as given.
+  // Probe the common layout once. Capacity planning includes peak non-manifest demand once.
   bool probe_session_bills(const flyx_seq_layout& layout, exec::CommittedSessionBills* out, std::string* err,
                            bool at_capacity = false) const;
   void store_session_bills(const exec::CommittedSessionBills& bills, uint64_t epoch) const;

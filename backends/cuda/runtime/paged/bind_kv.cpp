@@ -26,13 +26,13 @@ namespace {
 constexpr int kOwnerVisit = FLYX_RES_OWNER_VISIT;
 
 // The table id of the (kind, owner, part) object, or -1 when the model published none for it.
-int find_plane(const flyx_bmodel* m, ObjectClass kind, int visit, int part) {
+int find_plane(const flyx_bmodel* m, ObjectClass kind, int visit, int part, uint64_t session_id = 0) {
   if (!m || !m->paged) return -1;
   const ObjectTable& table = m->paged->objects();
   for (size_t i = 0; i < table.size(); ++i) {
     const ObjectRecord& rec = table.get(int(i));
     if (rec.kind == kind && rec.owner_kind == kOwnerVisit && rec.owner_index == visit && rec.part == part)
-      return int(i);
+      return m->paged->session_object(session_id, int(i));
   }
   return -1;
 }
@@ -107,13 +107,13 @@ int64_t paged_kv_slots(const flyx_bmodel* m, int visit, size_t plane_row, bool f
 }
 
 PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
-                              size_t scale_row, bool ring, bool own_layout) {
+                              size_t scale_row, bool ring, bool own_layout, uint64_t session_id) {
   PagedKvPlanes out;
   if (!m || !m->paged || visit < 0 || positions <= 0) return out;
   const ObjectTable& table = m->paged->objects();
-  const int k_id = find_plane(m, ObjectClass::kv_exact, visit, 0);
+  const int k_id = find_plane(m, ObjectClass::kv_exact, visit, 0, session_id);
   if (k_id < 0) return out;  // not covered by the manifest: the old allocation path serves this visit
-  const int v_id = find_plane(m, ObjectClass::kv_exact, visit, 1);
+  const int v_id = find_plane(m, ObjectClass::kv_exact, visit, 1, session_id);
   // Each object is [data plane: slots][scale plane: slots] (scales only when fp8): slots from its logical bytes, the
   // scale plane right after the data plane; each plane holds every position the cache writes (kv_plane_fit.h).
   auto sizes = [&](int id) {
@@ -151,10 +151,10 @@ bool has_paged_kv_draft(const flyx_bmodel* m) {
   return false;
 }
 
-PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nkv, int hd, int bits, bool own_layout) {
+PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nkv, int hd, int bits, bool own_layout, uint64_t session_id) {
   PagedKvDraft out;
   if (!m || !m->paged || visit < 0 || cap <= 0 || nkv <= 0 || hd <= 0) return out;
-  const int id = find_plane(m, ObjectClass::kv_draft, visit, 0);
+  const int id = find_plane(m, ObjectClass::kv_draft, visit, 0, session_id);
   if (id < 0) return out;
   const ObjectRecord& rec = m->paged->objects().get(id);
   // The offsets are the sequence's own kv_draft_layout(cap), never the object's: the record may still state another
@@ -172,9 +172,9 @@ PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nk
   return out;
 }
 
-uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id) {
+uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id, uint64_t session_id) {
   if (!m || !m->paged || visit < 0) return nullptr;
-  const int id = find_plane(m, ObjectClass::recurrent_state, visit, 0);
+  const int id = find_plane(m, ObjectClass::recurrent_state, visit, 0, session_id);
   if (id < 0) return nullptr;
   const ObjectRecord& rec = m->paged->objects().get(id);
   if (rec.va_bytes < win_bytes || rec.logical_bytes != win_bytes)

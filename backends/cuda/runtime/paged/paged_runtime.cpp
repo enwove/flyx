@@ -2,6 +2,7 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 
 #include "backends/cuda/runtime/paged/host_copy.h"
+#include "core/interfaces/resource_manifest.h"
 #include "backends/cuda/runtime/paged/paged_home.h"
 #include "backends/cuda/runtime/paged/vmm.h"
 
@@ -1385,6 +1386,97 @@ void PagedRuntime::load_resident_contents(int tid, const uint8_t* host_src, size
                      stream));
 }
 
+// The load template describes maximum VA sizes. Clone only mutable state, never weights or
+// transient workspaces. A recycled set is empty of physical pages and has no published key.
+void PagedRuntime::attach_session(uint64_t id) {
+  if (!id || sessions_.count(id)) throw std::logic_error("invalid or duplicate paged session");
+  auto& objects = sessions_[id];
+  if (!idle_sessions_.empty()) {
+    objects = std::move(idle_sessions_.back());
+    idle_sessions_.pop_back();
+  }
+  try {
+    const size_t n = table_.size();
+    for (int i = 0; size_t(i) < n; ++i) {
+      const auto& base = table_.get(i);
+      if (!is_kv_or_state_kind(base.kind) || session_of_.count(i)) continue;
+      const auto key = interfaces::scoped_object_key(interfaces::ObjectKind(base.kind),
+          {interfaces::OwnerKind(base.owner_kind), base.owner_index}, base.part, interfaces::ObjectScope::session, id);
+      if (key_to_id_.count(key)) throw std::logic_error("duplicate scoped session key");
+      int tid;
+      if (auto it = objects.find(i); it != objects.end()) {
+        tid = it->second;
+        table_.get(tid).key = key;
+        table_.set_logical_bytes(tid, base.logical_bytes);
+      } else {
+        ObjectDesc d;
+        d.name = base.name;
+        d.kind = base.kind;
+        d.owner_kind = base.owner_kind;
+        d.owner_index = base.owner_index;
+        d.part = base.part;
+        d.key = key;
+        d.slices = base.slices;
+        d.persistent = base.persistent;
+        d.bytes = base.logical_bytes;
+        d.va_bytes = base.va_bytes;
+        tid = table_.add_object(d);
+        objects.emplace(i, tid);
+      }
+      session_of_[tid] = id;
+      key_to_id_.emplace(key, tid);
+    }
+  } catch (...) {
+    detach_session(id);
+    throw;
+  }
+}
+
+int PagedRuntime::session_object(uint64_t id, int template_tid) const {
+  if (!id) return template_tid;
+  return sessions_.at(id).at(template_tid);
+}
+
+void PagedRuntime::other_session_bytes(uint64_t id, uint64_t& device, uint64_t& pinned, uint64_t& pageable) const {
+  for (const auto& [other, objects] : sessions_) {
+    if (other == id) continue;
+    for (const auto& [base, tid] : objects) {
+      const auto& rec = table_.get(tid);
+      device += rec.mapped_bytes;
+      (rec.host_tier == HostTier::pageable ? pageable : pinned) += rec.host_mapped_bytes;
+    }
+  }
+}
+
+void PagedRuntime::detach_session(uint64_t id) {
+  auto it = sessions_.find(id);
+  if (it == sessions_.end()) return;
+  const auto forget = [&](auto& holds) {
+    holds.erase(std::remove_if(holds.begin(), holds.end(), [&](const auto& sp) {
+      const auto owner = session_of_.find(sp.object);
+      return owner != session_of_.end() && owner->second == id;
+    }), holds.end());
+  };
+  forget(fixed_resident_holds_);
+  forget(resident_holds_);
+  forget(decode_resident_specs_);
+  rebuild_resident_bytes_index();
+  for (const auto& [base, tid] : it->second) {
+    auto& rec = table_.get(tid);
+    table_.unmap_device(tid, &load_vmm_stats_);
+    table_.release_host_backing(tid, &load_vmm_stats_);
+    table_.clear_host_valid(tid);
+    host_read_tids_.erase(tid);
+    decode_resident_tids_.erase(tid);
+    kv_draft_epoch_.erase(tid);
+    key_to_id_.erase(rec.key);
+    session_of_[tid] = 0;
+  }
+  idle_sessions_.push_back(std::move(it->second));
+  sessions_.erase(it);
+  note_backing_change();
+}
+
 void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling) {
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
@@ -1605,6 +1697,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                                   "' declares compute_target=cpu with host_tier=pageable (CPU compute requires pinned slab)");
     }
     const uint64_t key = fo.key ? fo.key : fallback_key(fo);
+    if (plan->session_id && is_kv_or_state_kind(kind)) {
+      const auto found = key_to_id_.find(key);
+      if (found == key_to_id_.end() || !session_of_.count(found->second) ||
+          session_of_.at(found->second) != plan->session_id)
+        throw std::invalid_argument("missing session binding for " + std::string(fo.name ? fo.name : "KV"));
+    }
     if (!seen_keys.insert(key).second) {
       throw std::invalid_argument("paged PagedRuntime::load_plan: duplicate object key in plan");
     }
@@ -1698,6 +1796,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
 
   auto is_active = [&](int tid) -> bool {
     if (tid < 0) return false;
+    const auto owner = session_of_.find(tid);
+    if (owner != session_of_.end() && owner->second != plan->session_id) return false;
     return (active_classes_mask_ & object_class_bit(table_.get(tid).kind)) != 0;
   };
 
@@ -1858,6 +1958,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   const size_t needed_arena_bytes = active_arena_end > 0 ? size_t(plan->stream_arena_bytes) : 0;
   std::vector<StepPiece> next_resident;
   std::unordered_set<int> next_host_read_tids;
+  for (int tid : host_read_tids_)
+    if (!is_active(tid)) next_host_read_tids.insert(tid);
   std::vector<int> next_host_read_kv_tids;
   if (plan->phase == 2u) {
     has_seen_phase2_ = true;
@@ -1972,6 +2074,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           prefill_only_res.push_back(sp);
         }
       }
+      // The previous decode can belong to another session (or to the load template).
+      // Its mutable state has a dedicated VA. Packing those spans into the phase arena
+      // would allocate a second, full-capacity copy for every idle session.
+      if (plan->session_id) {
+        for (const auto& sp : decode_resident_specs_) {
+          const auto& rec = table_.get(sp.object);
+          if (rec.persistent && is_kv_or_state_kind(rec.kind)) perm_fixed.insert(sp.object);
+        }
+      }
       bool rebuild_decode_pool = !decode_resident_specs_.empty() && decode_pool_layout_.empty();
       if (!rebuild_decode_pool && !decode_resident_specs_.empty() && !next_decode_layout.empty()) {
         for (int fid : perm_fixed) {
@@ -2041,10 +2152,10 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         const auto& rec = table_.get(sp.object);
         // Demand-paged persistent KV/draft/state objects (carrying sparse resident_spans) pin on their dedicated
         // fixed VA so multi-span granule diffs and dynamic grow/trim never collide with the weight phase pool;
-        // whole-object KV without sparse spans can share the phase pool with zero VMM transitions.
+        // Only anonymous, whole-object KV can safely move with the phase pool.
         const bool keep_fixed = (session_resident_tids_.count(sp.object) != 0) || (rec.mapped_bytes > 0) ||
                                 (rec.persistent && is_kv_or_state_kind(rec.kind) &&
-                                 active_spans_by_tid.count(sp.object) != 0);
+                                 (plan->session_id || active_spans_by_tid.count(sp.object) != 0));
         if (keep_fixed) {
           next_fixed_resident.push_back(sp);
           perm_fixed.insert(sp.object);
@@ -2646,7 +2757,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         for (size_t i = 0; i < table_.size(); ++i) {
           const int tid = int(i);
           const auto& rec = table_.get(tid);
-          if (rec.external_host || rec.host_tier != HostTier::pinned) continue;
+          if (!is_active(tid) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
           if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::kv_draft) continue;
           if (next_host_read_tids.count(tid) != 0) continue;
           // Keep already-mapped pinned KV backing untouched when preserving live KV or small (<= 64 MiB/plane,
@@ -3485,6 +3596,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       (!is_load_va_phase && ws_active && saw_ws_in_arena && !saw_ws_outside_arena && workspace_id_ >= 0 &&
        needed_arena_bytes > 0);
   has_plan_ = true;
+  active_session_ = plan->session_id;
   if (!keep_resident_holds) {
     std::unordered_map<int, size_t> prev_fixed_draft_bytes;
     for (const auto& sp : fixed_resident_holds_) {

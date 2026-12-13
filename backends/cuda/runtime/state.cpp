@@ -2691,20 +2691,13 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   probe.dry = true;
   probe.pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, &probe);
-  // ObjectTable's single-sequence paged K/V and ShortConv slots (paged/slot_owner.h): claimed before the build, so the
-  // dry run and the allocation read one answer and no concurrent build binds the same slots, then settled where the
-  // sequence is registered below (it owns them when it bound any) or given back by the claim's end (a failure, a throw,
-  // a refusal); no other thread sees the sequence before then.  Declared before it: a failed one is destroyed first.  A
-  // capture-only sequence never claims (it runs no pass and is deleted without seq_free).  The layout's paged_kv (ABI
-  // 113): OFF never claims; OWNER must hold the claim, else FLYX_ERR_BUSY before anything is built (the claim's end gives
-  // nothing back: it holds none), never a build in its own memory in the slots' stead.
-  const paged::SlotRequest want = paged::slot_request(layout->paged_kv, capture_only, m->paged != nullptr);
-  paged::SlotClaim<flyx_seq> slots(m->paged_kv_owner, m->active_seqs_mu, want.wanted);
-  if (want.required && !slots.held()) {
-    fail("seq_new: FLYX_PAGED_KV_OWNER, but the paged K/V slots are held (an owner, or another build in flight)");
+  const auto want = paged::slot_request(layout->paged_kv, capture_only, m->paged != nullptr);
+  paged::SlotClaim<flyx_seq> anonymous(m->paged_kv_owner, m->active_seqs_mu, !layout->session_id && want.wanted);
+  if (!layout->session_id && want.required && !anonymous.held()) {
+    fail("seq_new: FLYX_PAGED_KV_OWNER anonymous paged K/V template is already bound");
     return FLYX_ERR_BUSY;
   }
-  const bool allow_paged_kv = slots.held();
+  const bool allow_paged_kv = layout->session_id ? want.wanted : anonymous.held();
   probe.allow_paged_kv = allow_paged_kv;
   auto s = std::make_unique<flyx_seq>();
   if (!take_method(m, layout, s.get())) return fail("seq_new: a K/V layout this backend does not read");
@@ -2713,7 +2706,14 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   s->pinned_budget = pinned_budget;
   apply_layout_boundaries(layout, s.get());
   try {
-    build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) { build_seq(m, layout->max_ctx, &seq); });
+    build_sequence(m->prefill_mu, probe, *s, [&](flyx_seq& seq) {
+      // The dry run sizes against the load template. Only a real sequence reserves private VAs.
+      if (&seq == s.get() && allow_paged_kv && layout->session_id) {
+        m->paged->attach_session(layout->session_id);
+        seq.session_id = layout->session_id;
+      }
+      build_seq(m, layout->max_ctx, &seq);
+    });
     if (m->offload && !capture_only) {
       if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
       else m->offload->on_session_open(m, s->st);
@@ -2727,6 +2727,10 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
       }
     }
   } catch (const std::exception& e) {
+    if (s->session_id) {
+      std::lock_guard lock(m->prefill_mu);
+      m->paged->detach_session(s->session_id);
+    }
     s.reset();
     // The session's page-locked memory refused (OutOfHostMemory: its arena, its pinned buffers) is FLYX_ERR_HOST_OOM:
     // a server releases a session at rest for it, or answers a request it cannot serve now (503).  Not FLYX_ERR_OOM,
@@ -2741,7 +2745,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   if (!capture_only) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
     m->active_seqs.push_back(s.get());
-    slots.settle_locked(s.get(), s->binds_paged_slots());
+    if (!layout->session_id) anonymous.settle_locked(s.get(), s->binds_paged_slots());
   }
   *out = s.release();
   return 0;
@@ -2825,15 +2829,13 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
-  // What seq_new would claim now (paged/slot_owner.h): LIVE the slots, unless an owner or a build in flight holds them;
-  // OFF never; OWNER as a build that finds them free (ABI 113, paged/kv_slot_policy.h).  The dry build only reads the
-  // slots' objects (under prefill_mu, as a publish writes them), so an owner's are safe to size against.
-  bool claimed_now = false;
-  if (m->paged && layout->paged_kv == FLYX_PAGED_KV_LIVE) {
+  // Dry quotes use the load template independently of the number of live sessions.
+  bool busy = false;
+  if (!layout->session_id && layout->paged_kv == FLYX_PAGED_KV_LIVE) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-    claimed_now = m->paged_kv_owner.claimed();
+    busy = m->paged_kv_owner.claimed();
   }
-  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, claimed_now, vmm_supported());
+  s.allow_paged_kv = paged::dry_takes_slots(layout->paged_kv, m->paged != nullptr, busy, vmm_supported());
   s.pinned_budget = kv_pinned_budget(m->opt);
   apply_layout_boundaries(layout, &s);
   size_t lazy_device = 0;
@@ -2870,6 +2872,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   const uint64_t locked = s.dry_host_bytes - std::min(s.dry_host_bytes, s.dry_pageable_bytes);
   out->pinned_short = pinned_room != UINT64_MAX && locked > pinned_room ? locked - pinned_room : 0;
   out->pinned = locked;
+  out->demand_device = s.dry_demand_bytes;
   out->unpaged_device = s.arena_dev_bytes + arena_pad + s.page_spill_vram + room + lazy_device;
   out->device_positions = std::min(s.device_positions, layout->max_ctx);
   out->strata_from = s.kv_method == FLYX_KV_STRATA ? s.strata_from : layout->max_ctx;
@@ -3550,13 +3553,15 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       return s->alloc<uint8_t>(total);
     }
     if (s->dry) {
-      s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(total));
+      const size_t mapped = vmm::round_up(total, demand_gran);
+      s->dry_bytes = size_add(s->dry_bytes, mapped);
+      s->dry_demand_bytes = size_add(s->dry_demand_bytes, mapped);
       return reinterpret_cast<void*>(uintptr_t(256));
     }
     flyx_seq::DemandBufEntry entry;
     entry.buf.reset(new VmmDemandBuf());
     void* ptr = entry.buf->reserve(/*device=*/-1, total, &const_cast<flyx_bmodel*>(m)->seq_demand_dev_bytes,
-                                   audit_name);
+                                   audit_name, m->paged ? &m->paged->device_pool() : nullptr);
     entry.elem_stride = elem_stride;
     entry.max_slots = max_slots;
     entry.group = std::max(1, group);
@@ -3749,7 +3754,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         slot_eligible
             ? paged::paged_kv_planes(m, paged_v, positions,
                                      size_t(k.nkv) * size_t(k.hd) * elem, k.fp8,
-                                     k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout)
+                                     k.fp8 ? size_t(k.nkv) * sizeof(float) : 0, b.swa_ring, own_layout, s->session_id)
             : paged::PagedKvPlanes{};
     if (planes.bound) {
       b.row = size_t(k.nkv) * k.hd * elem;
@@ -3772,7 +3777,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       }
       if (use_paged_draft && k.window == 0) {
         const paged::PagedKvDraft draft =
-            paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout);
+            paged::paged_kv_draft(m, paged_v, s->cap, k.nkv, k.hd, 2, own_layout, s->session_id);
         if (draft.bound) {
           b.paged_draft_id = draft.id;
           b.paged_draft_vq_off = draft.vq_off;
@@ -4230,7 +4235,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.r_stride = size_t(m->wide_rows) * size_t(sc.channels);
       const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * b.w_stride * sizeof(float);
       int sc_tid = -1;
-      if (uint8_t* win = s->allow_paged_kv ? paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid) : nullptr) {
+      if (uint8_t* win = s->allow_paged_kv ? paged::paged_recurrent_win(m, sconv_visit[i], win_bytes, &sc_tid, s->session_id) : nullptr) {
         b.win = reinterpret_cast<float*>(win);
         b.paged = true;
         b.paged_visit = sconv_visit[i];
@@ -4745,46 +4750,30 @@ void seq_free(flyx_seq* s) {
       it = uses ? B.hits.erase(it) : std::next(it);
     }
   }
-  // It leaves the live list, and the paged K/V slots it owns go back last (paged/slot_owner.h retire_sequence): only
-  // once its streams are idle and the direct K/V holds mapped for it (bind_kv.h) are given back.  Those holds and
-  // direct_seq are read and changed here under prefill_mu, as a prompt pass's scope, launch and load_plan map and
-  // release them; never under active_seqs_mu, which no wait runs under and which a pass takes inside prefill_mu.
-  // Given back first, a build on another thread could claim the slots, map its first pass onto the holds still in
-  // place, and lose those pages when they were released here; or zero a window a kernel of this sequence still writes.
-  // The holds go so that a calibration or scratch sequence does not pin K/V VRAM across later load probes.  A sequence
-  // that bound no slots waits for nothing here and takes no prefill_mu: nothing of it is mapped there.
-  if (s && s->m) {
+  if (s && s->m && !s->capture_only) {
     flyx_bmodel* const bm = s->m;
-    paged::retire_sequence(
-        bm->paged_kv_owner, bm->active_seqs_mu, s,
-        [&] {
-          auto& v = bm->active_seqs;
-          v.erase(std::remove(v.begin(), v.end(), s), v.end());
-        },
-        [&](bool owned) {
-          if (s->capture_only || !bm->paged || !(owned || s->binds_paged_slots())) return;
-          try {
-            for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
-                                    s->qsa_side.st, s->qsa_stage_side.st, s->ple_side.st})
-              if (st) (void)cudaStreamSynchronize(st);
-            std::lock_guard<std::mutex> plock(bm->prefill_mu);
-            if (bm->paged->direct_seq() == s) {
-              bm->paged->release_direct_kv_holds();
-              bm->paged->device_pool().trim(0);
-            }
-            if (owned && bm->paged->has_plan() && !bm->paged->executor().in_pass()) {
-              if (paged::trim_paged_kv_tail(bm, s, 0)) {
-                bm->paged->device_pool().trim(0);
-              }
-            }
-          } catch (const std::exception& e) {
-            // Let go, as the rest here (seq_free runs in destructors); holds left in place are the next owner's.
-            (void)cudaGetLastError();
-            if (bm->verbose)
-              std::fprintf(stderr, "flyx-cuda: a session freed without its direct K/V holds given back (%s)\n",
-                           e.what());
-          }
-        });
+    std::lock_guard<std::mutex> plock(bm->prefill_mu);
+    {
+      std::lock_guard<std::mutex> slock(bm->active_seqs_mu);
+      auto& v = bm->active_seqs;
+      v.erase(std::remove(v.begin(), v.end(), s), v.end());
+    }
+    if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
+      try {
+        for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
+                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_side.st})
+          if (st) CK(cudaStreamSynchronize(st));
+        if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
+        if (s->session_id) bm->paged->detach_session(s->session_id);
+        else if (s->binds_paged_slots()) paged::trim_paged_kv_tail(bm, s, 0);
+      } catch (const std::exception& e) {
+        if (bm->verbose) std::fprintf(stderr, "flyx-cuda: retiring session pages: %s\n", e.what());
+      }
+    }
+    if (!s->session_id) {
+      std::lock_guard<std::mutex> slock(bm->active_seqs_mu);
+      bm->paged_kv_owner.release(s);
+    }
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
   if (m && m->offload) m->offload->on_session_close(m, s);

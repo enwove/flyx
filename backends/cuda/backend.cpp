@@ -2422,11 +2422,17 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       CK(cudaEventSynchronize(m->prefill_ev));
     }
     const auto pub_t1 = std::chrono::steady_clock::now();
-    const bool preserve_resident_kv =
-        paged::owner_state_to_keep(m->paged_kv_owner, m->active_seqs_mu, [](const flyx_seq& owner) {
-          for (cudaStream_t st : {owner.st, owner.side.st, owner.expert_side.st, owner.gather_side.st})
-            if (st) CK(cudaStreamSynchronize(st));
-        });
+    bool preserve_resident_kv = false;
+    {
+      std::lock_guard<std::mutex> slock(m->active_seqs_mu);
+      for (const auto* seq : m->active_seqs) {
+        if (!seq || !seq->kept_state) continue;
+        if (seq->session_id != plan->session_id && m->paged->direct_seq() != seq) continue;
+        for (cudaStream_t st : {seq->st, seq->side.st, seq->expert_side.st, seq->gather_side.st})
+          if (st) CK(cudaStreamSynchronize(st));
+        preserve_resident_kv = true;
+      }
+    }
     // Before an executable plan (phase 0/1) pins resident weights into ObjectTable, ensure legacy
     // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs so legacy + paged
     // VRAM are never simultaneously live. Phase 3 reserves VAs only before load probes; phase 2 is the post-probe
@@ -2744,7 +2750,15 @@ const flyx_backend_api kApi = {
     cold_layer_caps,
     seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
     prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split, load-made 8-bit and decode-once floors
-    expert_prior_scores,        // ABI 113: the decode expert profile's blend for the planner's seed (above)
+    expert_prior_scores,
+    [](flyx_bmodel* m, uint64_t session, uint64_t* device, uint64_t* pinned, uint64_t* pageable) {
+      if (!m || !device || !pinned || !pageable) return -1;
+      std::lock_guard<std::mutex> lock(m->prefill_mu);
+      *device = m->seq_demand_dev_bytes.load(std::memory_order_relaxed);
+      *pinned = *pageable = 0;
+      if (m->paged) m->paged->other_session_bytes(session, *device, *pinned, *pageable);
+      return 0;
+    },
 };
 
 }  // namespace flyx::cuda

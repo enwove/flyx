@@ -585,6 +585,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
 
   uint32_t out_mask = req.active_classes_mask;
   flyx_resource_plan cplan = *entry->flat.c_plan();
+  cplan.session_id = mr.session_id;
   cplan.out_active_classes_mask = &out_mask;
   if (req.seed_only) cplan.phase = 4u;
 

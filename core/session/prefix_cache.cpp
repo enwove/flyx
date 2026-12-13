@@ -192,6 +192,22 @@ void PrefixCache::cache_room(uint64_t pending_host, uint64_t pending_mapped, con
   if (!restore || !store_->set_budget(budget, restore)) store_->set_budget(budget);
 }
 
+bool PrefixCache::release_idle_prefix(const Session* keep) {
+  auto victim = slots_.end();
+  for (auto it = slots_.begin(); it != slots_.end(); ++it) {
+    if (it->s.get() == keep || it->s->in_use() || it->id == reserved_) continue;
+    if (victim == slots_.end() || it->used < victim->used) victim = it;
+  }
+  if (victim == slots_.end()) return false;
+  if (store_ && store_->keeps() && victim->s->resident_tokens()) {
+    std::string why;
+    victim->s->save_to(*store_, &why, nullptr);
+  }
+  slots_.erase(victim);
+  cache_room(0);
+  return true;
+}
+
 Session* PrefixCache::acquire(const plan::SessionPlan& requested, const std::vector<int32_t>& prompt,
                               const std::vector<interfaces::MediaSpan>& media, Choice* choice, std::string* err) {
   if (held_) {  // the GPU memory held at load (hold): back for the session this request takes

@@ -159,6 +159,7 @@ struct Scheduler::Running {
   int telemetry_id = 0;    // 0: it never started running
   RequestRecord rec;
   PreparedRequest prepared;
+  Engine::KvForecast growth;
   std::unique_ptr<Generation> gen;
 };
 
@@ -205,9 +206,20 @@ bool Scheduler::load(std::string* err) {
     telemetry_->unloaded();
     return false;
   }
+  int full_context = std::min(wanted, e->sessions_that_fit());
+  if (e->api()->other_session_bytes && full_context > 1) {
+    // A capacity estimate for telemetry, not a reservation. No pages are mapped by these walks.
+    std::vector<Engine::KvForecast> full;
+    Engine::KvForecast next;
+    while (int(full.size()) < full_context &&
+           e->fits_shared_kv(e->options().max_ctx, 0, full, &next))
+      full.push_back(next);
+    full_context = int(full.size());
+  }
   {
     std::unique_lock<std::shared_mutex> lock(engine_mu_);
     max_sessions_ = wanted;
+    full_context_sessions_ = full_context;
     const bool has_v = e->has_vision();
     has_vision_.store(has_v);
     vision_adapter_ = has_v ? e->model().vision_shared() : nullptr;
@@ -215,15 +227,7 @@ bool Scheduler::load(std::string* err) {
   }
   batch_cost_.build(engine_->widths(), engine_->round_drafters(), engine_->round_ms(), engine_->lookup_widths(),
                     engine_->lookup_ms());
-  if (const int rows = engine_->budget().declined_pair_host_rows)
-    log::info("flyx: preserving the full-context GPU prefix: a second full session would move %d exact rows "
-              "before the Strata switch to host memory; --sessions 2 allows that trade", rows);
-  if (const int copies = engine_->budget().declined_pair_copies)
-    log::info("flyx: keeping the Strata copies on the GPU: a second full session would move the copies of %d more "
-              "layers to host memory, read over the bus every round past the switch; --sessions 2 allows that trade",
-              copies);
-  log::info("flyx: up to %d resident sessions, %d at full context", wanted,
-            std::min(wanted, engine_->sessions_that_fit()));
+  log::info("flyx: up to %d resident sessions, %d at full context", wanted, full_context_sessions_);
   const uint64_t credit = eo_.kv_ram < 0 ? store_.reserved() : 0;
   store_.set_budget(opt_.host_cache_bytes);
   prefix_cache_ = std::make_unique<PrefixCache>(engine_.get(), max_sessions_, &store_, credit);
@@ -338,7 +342,7 @@ void Scheduler::publish_model() {
   m.width = engine_->width();
   m.max_ctx = max_ctx();
   m.max_sessions = max_sessions_;
-  m.full_context_sessions = std::min(max_sessions_, engine_->sessions_that_fit());
+  m.full_context_sessions = full_context_sessions_;
   m.ledger_budget = engine_->ledger().budget();
   m.device_reserve = engine_->budget().device_reserve;
   m.host_keep_profile = engine_->host_keep_profile();
@@ -812,6 +816,24 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     }
     plan = max_sessions_ == 1 ? engine_->full_session() : engine_->plan_for_capacity(needed);
   }
+  if (max_sessions_ > 1 && engine_->api()->other_session_bytes) {
+    std::vector<Engine::KvForecast> active;
+    for (const auto& task : running_) {
+      auto forecast = task->growth;
+      forecast.session_id = task->session->plan_session_id();
+      active.push_back(forecast);
+    }
+    const int end = request_capacity(*engine_, gen);
+    const uint64_t reuse = history ? history->plan_session_id() : 0;
+    while (!engine_->fits_shared_kv(end, reuse, active, &r->growth)) {
+      if (prefix_cache_->release_idle_prefix(history)) continue;
+      // Admission holds no pages. Existing requests can finish and wake the queue; admit()
+      // refuses immediately when nobody can free space.
+      job->pending_ = std::make_unique<Job::Pending>(Job::Pending{std::move(r->prepared), plan});
+      job->waits_for_ = "shared KV pages for the requested context";
+      return Start::kPressure;
+    }
+  }
   Session* s = prefix_cache_->acquire(plan, gen.prompt, gen.media_spans, &choice, &err);
   if (!s) {
     publish_memory(session_slots(*prefix_cache_));
@@ -1044,21 +1066,13 @@ bool Scheduler::launch_rounds() {
     // session's prefill cannot switch the active resource plan to phase 0 mid-submission.
     std::string dec_err;
     bool dec_ok = true;
-    // The decode home published for the batch (and kept for its one-round fallback) is the paged K/V owner's where the
-    // batch carries the owner's round: an OFF session's home states none of the slots' caches (fused_batch_launch.h).
+    // Map all members before submitting any work. Earlier bindings stay live across publications.
     {
       std::lock_guard<std::recursive_mutex> rlock(engine_->resource_plan_mu());
       const auto gen_at = [&](size_t i) { return batch_ready_[b.items[i].session]; };
       const exec::FusedBatchLaunch fl = exec::launch_fused_batch(
           n,
-          [&](size_t i) {
-            const Session* s = gen_at(i)->session();
-            return s && s->paged_owner();
-          },
-          [&](size_t i, std::string* err) {
-            Generation* g = i < n ? gen_at(i) : nullptr;
-            return g ? g->ensure_decode_resource_plan(err) : engine_->ensure_decode_resource_plan(err);
-          },
+          [&](size_t i, std::string* err) { return gen_at(i)->ensure_decode_resource_plan(err); },
           [&] {
             const bool all = api->launch_batch(batch_plans_.data(), batch_seqs_.data(), batch_gens_.data(),
                                                static_cast<int32_t>(n)) == 0;

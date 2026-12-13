@@ -35,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "backends/cuda/runtime/paged/slot_owner.h"
 #include "backends/cuda/blocks.h"
 #include "backends/cuda/errors.h"
 #include "backends/cuda/kernels/kernels.cuh"
@@ -46,7 +47,6 @@
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
-#include "backends/cuda/runtime/paged/slot_owner.h"
 #include "backends/cuda/runtime/strata_profile.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
@@ -1305,10 +1305,7 @@ struct flyx_bmodel : ModelAllocations {
   // Live sessions bound to this model, drained selectively on paged weight transitions (B3: no cudaDeviceSynchronize).
   std::mutex active_seqs_mu;
   std::vector<flyx_seq*> active_seqs;
-  // The one sequence bound to ObjectTable's single-sequence kv_exact / kv_draft / recurrent_state objects, or the build
-  // claiming them (paged/slot_owner.h; guarded by active_seqs_mu). A second concurrent session cannot share those
-  // mutable buffers without aliasing the first session's KV cache and ShortConv history, so it keeps private
-  // per-sequence allocations; only the owner's passes map the objects. owner() is a built, registered sequence only.
+  // Anonymous ABI probes share template zero. Named sessions never compete for it.
   flyx::cuda::paged::SlotOwner<flyx_seq> paged_kv_owner;
   // Cached machine rates and key for plan_facts(): populated once per model so per-request calls do not re-probe.
   std::mutex plan_rates_mu;
@@ -1872,6 +1869,7 @@ struct flyx_seq {
   bool allow_paged_kv = true;
   // ABI 113: its layout's paged_kv (FLYX_PAGED_KV_*, take_method), and where alloc_state put each cache of kv[]
   // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports for the target's.
+  uint64_t session_id = 0;
   int paged_kv_mode = FLYX_PAGED_KV_LIVE;
   // The PagedRuntime::backing_epoch and highest active position [0, paged_backed_pos) at which every paged plane a
   // round of this sequence addresses was last found backed (bind_kv.h paged_round_backed); 0: not since it was built.
@@ -1880,7 +1878,7 @@ struct flyx_seq {
   int64_t paged_backed_pos = 0;
   std::vector<int8_t> kv_home;
   // Whether it bound any: its K/V planes, low-bit copy or ShortConv windows are ObjectTable's per-sequence objects,
-  // which only flyx_bmodel::paged_kv_owner's sequence binds.
+  // which are bound by session ID.
   bool binds_paged_slots() const {
     for (const flyx::cuda::KvBuf& kb : kv)
       if (kb.paged_k_id >= 0 || kb.paged_v_id >= 0 || kb.paged_draft_id >= 0) return true;
@@ -1888,7 +1886,7 @@ struct flyx_seq {
       if (sc.paged) return true;
     return false;
   }
-  size_t dry_bytes = 0, dry_host_bytes = 0;
+  size_t dry_bytes = 0, dry_host_bytes = 0, dry_demand_bytes = 0;
   size_t dry_mapped_bytes = 0;  // of dry_host_bytes: the K/V's host parts, mapped for the device only (tiered_alloc)
   size_t dry_pageable_bytes = 0;  // of dry_host_bytes: the K/V's pageable layers (pageable_alloc_raw), never pinned
   // Per-session slab arenas: sized in a dry pass so seq_new() does 1 cudaMalloc + 1 cudaHostAlloc instead of

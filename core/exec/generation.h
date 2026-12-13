@@ -421,7 +421,7 @@ class Generation {
   // Whether this request's steps run through the unified loop (the engine's, not a forced shape's or the new
   // planner's), and binding it to the session's own SessionBinding (its K/V geometry and capacity) from pos_begin.
   // Every request that reaches a pass, a replayed head or a round binds before it: the backend's bound plan may be
-  // another session's (a fresh OFF session's decode layout has none of an OWNER session's K/V homes).
+  // another session's, even when its geometry and capacity are identical.
   bool unified_bindable() const;
   void unified_bind_session(int pos_begin);
   bool unified_ensure_decode_home(std::string* err);
@@ -477,17 +477,13 @@ interfaces::SessionBinding unified_session_binding(Engine& e, const Session& s, 
 
 // Rounds a caller launches itself through the backend ABI (flyx_backend_api::launch, launch_batch), outside generate()
 // and the Scheduler: the decode resource plan they must run under, published as a Generation publishes its own before
-// each of its rounds.  The backend runs a round under whatever plan was published last, which may be another
-// session's: a FLYX_PAGED_KV_OFF session's decode layout states none of the paged K/V owner's slot caches, so the owner's
-// round under it reads K/V the plan left unmapped.  The caller holds e.resource_plan_mu() from the publish through its
-// launches (recursive: these take it too), and runs no Generation on the same engine meanwhile.
+// each of its rounds. The caller holds resource_plan_mu() from publication through launch.
 //
 //   publish_session_decode_home   `s`'s own decode home: bound to its geometry and capacity at its live position,
 //                                 through the engine's planner and allocator (a home already active publishes
 //                                 nothing), or the engine's decode plan where the session's requests do not run
 //                                 through the unified loop (Generation::unified_bindable).
-//   publish_batch_decode_home     one batch's (launch_batch): the paged K/V owner's where the batch carries it, else
-//                                 its first session's (exec::fused_batch_publisher, as Scheduler::launch_rounds).
+//   publish_batch_decode_home     map each member's ranges in order, retaining all earlier bindings.
 // false: nothing to launch under, *err says why.
 bool publish_session_decode_home(Session& s, std::string* err);
 bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* err);

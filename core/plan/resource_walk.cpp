@@ -1661,6 +1661,7 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   }
   out.header.struct_size = uint32_t(sizeof(flyx_resource_plan));
   out.header.phase = req.phase == interfaces::ManifestPhase::decode ? 1u : 0u;
+  out.header.session_id = req.session_id;
   out.header.rows = req.rows;
   out.header.pass_rows = req.pass_rows;
   out.header.sub_rows = req.sub_rows;

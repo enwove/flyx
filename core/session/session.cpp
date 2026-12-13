@@ -28,8 +28,8 @@ void Session::release_leases(const flyx_seq_size& size) {
 
 void Session::sequence_freed() {
   kv_geometry_.reset();
-  // After seq_free, never before: counted while the slots may already be free again (another session's OWNER build
-  // can take them and count itself first, so the count may pass one for a moment), never uncounted while still held.
+  // A relayout rebuilds the VAs. Never reuse a compiled plan for the preceding incarnation.
+  plan_session_id_ = next_plan_session_id_.fetch_add(1, std::memory_order_relaxed);
   if (paged_owner_) {
     paged_owner_ = false;
     e_->note_paged_owner(false);
@@ -149,7 +149,7 @@ Session::Admitted Session::admit(AdmissionPorts& ports, std::unique_lock<std::re
     a.err = std::move(why);
     return a;
   };
-  int32_t mode = owner_first ? FLYX_PAGED_KV_OWNER : FLYX_PAGED_KV_OFF;
+  int32_t mode = owner_first ? FLYX_PAGED_KV_SESSION : FLYX_PAGED_KV_OFF;
   plan::SessionPlan bill;
   KvGeometry geometry;
   std::string why;
@@ -158,6 +158,7 @@ Session::Admitted Session::admit(AdmissionPorts& ports, std::unique_lock<std::re
   a.paged_kv = mode;
   bool readmitted = false;
   if (!ports.reserve(bill, &why)) {
+    if (bill.layout.session_id) return refuse(InitFailure::kBudget, std::move(why));
     // An OFF build's own bill refused: kOffBudget at OFF's bill (a.plan), not the requested bill's concurrent loss.
     if (mode != FLYX_PAGED_KV_OWNER) return refuse(InitFailure::kOffBudget, std::move(why));
     plan::SessionPlan off;
@@ -177,7 +178,7 @@ Session::Admitted Session::admit(AdmissionPorts& ports, std::unique_lock<std::re
   admission.unlock();
   flyx_seq* seq = nullptr;
   int rc = ports.make(bill, &seq);
-  if (rc == FLYX_ERR_BUSY && mode == FLYX_PAGED_KV_OWNER && !seq && !readmitted) {
+  if (!bill.layout.session_id && rc == FLYX_ERR_BUSY && mode == FLYX_PAGED_KV_OWNER && !seq && !readmitted) {
     // The slots are held (an owner, or another build in flight) and nothing was made: the owner's lease goes back, and
     // the session is quoted and admitted once more as what it now builds, OFF (which no claim refuses).
     admission.lock();
@@ -233,6 +234,7 @@ struct Session::EngineAdmission final : AdmissionPorts {
     *bill = {};
     bill->layout = requested.layout;
     bill->layout.paged_kv = paged_kv;
+    bill->layout.session_id = s.plan_session_id();
     bill->sizing_epoch = e.session_bill_epoch_;
     flyx_seq_size size{};
     if (e.unified_manifest_load() && seq_kv_geometry_available(e.api())) {
@@ -285,11 +287,9 @@ struct Session::EngineAdmission final : AdmissionPorts {
 bool Session::init_unified(const plan::SessionPlan& requested, int rows,
                            std::unique_lock<std::recursive_mutex>& admission, std::string* err, InitFailure* failure,
                            plan::SessionPlan* refused_bill) {
-  // A session once OFF never asks for the slots again (no promotion when an owner gives them back), nor does a layout
-  // that names OFF.
-  const bool owner_first = paged_kv_ != FLYX_PAGED_KV_OFF && requested.layout.paged_kv != FLYX_PAGED_KV_OFF;
+  // Every live session owns a namespace in the model's page pool. No second quote or private fallback.
   EngineAdmission ports(*this, requested);
-  Admitted a = admit(ports, admission, owner_first);
+  Admitted a = admit(ports, admission, true);
   if (!a.seq) {
     if (failure) *failure = a.failure;
     if (refused_bill) *refused_bill = a.plan;

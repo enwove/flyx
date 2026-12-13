@@ -94,7 +94,7 @@ struct PagedKvPlanes {
 // load's reservation, a previous owner's manifest).  Its passes and rounds then refuse a live record laying the planes
 // out otherwise (rebind_step_kv_pointers, sync_paged_kv_pointers): no kernel addresses them under another layout.
 PagedKvPlanes paged_kv_planes(const flyx_bmodel* m, int visit, int64_t positions, size_t plane_row, bool fp8,
-                              size_t scale_row, bool ring, bool own_layout = false);
+                              size_t scale_row, bool ring, bool own_layout = false, uint64_t session_id = 0);
 
 struct PagedKvDraft {
   int id = -1;
@@ -116,11 +116,11 @@ bool has_paged_kv_draft(const flyx_bmodel* m);
 // own_layout (an OWNER session): bound when the VA holds cap's layout, the record's bytes unread; its activation refuses
 // a live record whose whole hold does not contain it (kv_draft_fit.h fit_kv_draft_own, kv_draft_live).
 PagedKvDraft paged_kv_draft(const flyx_bmodel* m, int visit, int64_t cap, int nkv, int hd, int bits = 2,
-                            bool own_layout = false);
+                            bool own_layout = false, uint64_t session_id = 0);
 
 // The visit's ShortConv window VA (win_bytes the backend's win allocation takes), or nullptr when the
 // visit is not covered. Throws on a size disagreement, as above. When out_id is non-null, writes the table id.
-uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id = nullptr);
+uint8_t* paged_recurrent_win(const flyx_bmodel* m, int visit, size_t win_bytes, int* out_id = nullptr, uint64_t session_id = 0);
 
 // Rebind one visit's paged K/V and ShortConv pointers on `s` to their current addresses in ObjectTable (streaming
 // arena offset during streamed prefill, fixed VA when resident). Called from PagedPassScope::begin_step.  An OWNER

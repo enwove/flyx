@@ -8261,6 +8261,40 @@ void test_demand_paged_resident_spans_and_vmm_demand_buf() {
     return flat;
   };
 
+  // Switching from decode to another session's prefill must not pack the preceding
+  // session's entire 16g VA into the shared phase arena. Only two granules per prefix.
+  {
+    PagedRuntime shared(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+    auto seed = build_plan(g, FLYX_RES_KEEP_RESIDENT, true);
+    seed.header.phase = 2u;
+    shared.load_plan(seed.c_plan());
+    const int base = shared.find_object_by_key(9901);
+    EXPECT(base >= 0);
+    if (base < 0) return;
+    shared.attach_session(1);
+    shared.attach_session(2);
+    EXPECT(shared.objects().total_mapped_device_bytes() == 0);
+    auto publish = [&](uint64_t id, unsigned phase) {
+      auto plan = build_plan(g, FLYX_RES_KEEP_RESIDENT, true);
+      plan.header.phase = phase;
+      plan.header.session_id = id;
+      plan.objects[0].key = shared.objects().get(shared.session_object(id, base)).key;
+      shared.load_plan(plan.c_plan());
+    };
+    publish(1, 1);
+    const auto first = shared.objects().get(shared.session_object(1, base)).fixed_device_ptr();
+    const uint32_t marker = 0xCAFE0123u;
+    CK(cudaMemcpy(first, &marker, sizeof(marker), cudaMemcpyHostToDevice));
+    publish(2, 0);
+    EXPECT(shared.stream_arena_mapped_bytes() == 0);
+    EXPECT(shared.objects().total_mapped_device_bytes() == 4 * g);
+    EXPECT(read_device_u32(first) == marker);
+    shared.detach_session(1);
+    EXPECT(shared.objects().total_mapped_device_bytes() == 2 * g);
+    shared.detach_session(2);
+    EXPECT(shared.objects().total_mapped_device_bytes() == 0);
+  }
+
   // 1. Multi-span resident_spans: maps only 2 granules out of 16g VA.
   const auto p1 = build_plan(g, FLYX_RES_KEEP_RESIDENT, true);
   rt.load_plan(p1.c_plan());

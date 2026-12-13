@@ -110,18 +110,16 @@ StepLists PagedPassScope::active_lists(flyx_bmodel* m, flyx_seq* seq) {
   const auto& src = m->paged->lists();
   const auto& objs = m->paged->objects();
   uint32_t mask = m->paged->active_classes_mask();
-  // ObjectTable's per-sequence objects (kv_exact, kv_draft, recurrent_state) are one sequence's
-  // (flyx_bmodel::paged_kv_owner, slot_owner.h): a pass of any other sequence -- one with its own buffers beside the
-  // owner, beside a build claiming them, or beside an owner since freed -- or of none while they are held leaves them
-  // out of the executor's lists, so it cannot pull, write back, zero or rebind the owner's backing.
-  {
-    const bool binds = seq != nullptr && seq->binds_paged_slots();
+  if (seq && seq->binds_paged_slots() && seq->session_id != m->paged->active_session())
+    throw std::logic_error("paged pass does not belong to the selected session");
+  bool map_state = seq && seq->binds_paged_slots();
+  if (!seq || !seq->session_id) {
     std::lock_guard<std::mutex> slock(m->active_seqs_mu);
-    if (!m->paged_kv_owner.pass_maps(seq, binds)) {
-      mask &= ~(object_class_bit(ObjectClass::kv_exact) | object_class_bit(ObjectClass::kv_draft) |
-                object_class_bit(ObjectClass::recurrent_state));
-    }
+    map_state = m->paged->active_session() == 0 && m->paged_kv_owner.pass_maps(seq, map_state);
   }
+  if (!map_state)
+    mask &= ~(object_class_bit(ObjectClass::kv_exact) | object_class_bit(ObjectClass::kv_draft) |
+              object_class_bit(ObjectClass::recurrent_state));
   // The visit planes this sequence's caches bind: a cache in tiers binds none, and its visit's planes, which the plan
   // still states, hold nothing of the sequence (paged_pass_keeps_visit_kv).
   std::vector<int> bound_kv;

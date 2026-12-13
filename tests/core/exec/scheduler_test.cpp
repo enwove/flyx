@@ -20,6 +20,7 @@
 #include <thread>
 #include <vector>
 
+#include "core/exec/budget.h"
 #include "core/exec/fused_batch_launch.h"
 #include "core/exec/scheduler.h"
 #include "core/os/os.h"
@@ -460,22 +461,36 @@ void check_session_budget(const char* model, EngineOptions eo) {
   eo.ctx_given = true;
   eo.speculative = false;
   eo.kv_ram = 16 * mib;
-  SchedulerOptions so;
-  so.host_cache_bytes = 0;
+  // An explicit pair cannot fit in 20 MiB. Reject it before the manifest walk instead
+  // of silently spilling the exact prefix to host or dropping a session.
+  {
+    SchedulerOptions options;
+    options.max_sessions = 2;
+    eo.vram_reserve = 4 * mib;
+    Scheduler pair(model, eo, options);
+    const bool loaded = pair.ok(&err);
+    check(!loaded && err.find("session VRAM") != std::string::npos,
+          "unified admission refuses the fixed session shortfall: " + err);
+  }
   auto run = [&](int room_mib, int requested, int sessions, int prefix, int declined_rows, const char* why,
                  int copy_host = 0, int declined_copies = 0) {
-    eo.vram_reserve = (24 - room_mib) * mib;
-    so.max_sessions = requested;
-    Scheduler sched(model, eo, so);
-    if (!sched.ok(&err)) return check(false, err);
-    const auto& b = sched.engine()->budget();
-    // The load's own count of full-context sessions (published before the session reserved at load takes its lease).
-    TelemetrySnapshot t;
-    flyx_device_stats d{};
-    bool device_ok = false;
-    sched.telemetry(&t, &d, &device_ok);
-    check(sched.max_sessions() == (requested ? requested : SchedulerOptions::kDefaultSessions) &&
-              t.model.full_context_sessions == sessions &&
+    // These tiny budgets exercise the legacy placement helper in isolation. A unified
+    // load also pays the manifest's workspace and never moves rows to admit a pair.
+    plan::KvTiers tiers;
+    tiers.ram = eo.kv_ram;
+    tiers.method = eo.kv_method == "strata" ? FLYX_KV_STRATA : FLYX_KV_AUTO;
+    tiers.vram_reserve = (24 - room_mib) * mib;
+    ResourceLedger ledger;
+    plan::Budget b;
+    int ctx = eo.max_ctx;
+    if (!plan::account(&backend, nullptr, false, false, &ctx, ctx, tiers, &ledger, &b, &err))
+      return check(false, err);
+    if (requested != 1) plan::fit_second_session(&backend, nullptr, tiers, ledger, &b, !requested);
+    check(ctx == eo.max_ctx && (requested ? requested : 2) >= sessions &&
+              ledger.available() >= sessions * b.session_bytes &&
+              b.host_budget >= sessions * b.session_host_bytes &&
+              (sessions == 2 || requested == 1 || ledger.available() < 2 * b.session_bytes ||
+               b.host_budget < 2 * b.session_host_bytes) &&
               std::min(b.layout.device_positions, eo.max_ctx) == prefix && b.layout.copy_host == copy_host &&
               b.declined_pair_host_rows == declined_rows && b.declined_pair_copies == declined_copies,
           why);
@@ -829,6 +844,8 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   auto mock = *cpu;
   mock.memory = [](flyx_bmodel*, flyx_memory_info* out) {
     *out = {kWeights, kWorkspace, kRoom, kRoom + kWeights + kWorkspace, 0};
+    // The manifest walk reuses the backing already paid for by the weight lease.
+    out->paged_device = kWeights;
     return 0;
   };
   mock.seq_size = mixed_bill;
@@ -861,6 +878,8 @@ void check_mixed_capacity(const char* model, EngineOptions eo) {
   eo.speculative = false;
   eo.vram_reserve = 0;
   eo.kv_ram = 48000000000ll;
+  // Explicit split leaves room for the manifest and a single 1M-token session.
+  eo.kv_gpu = 480000;
   Engine engine;
   if (!engine.load(model, eo, &err, 0)) return check(false, err);
   GenerateRequest rq;
@@ -1281,20 +1300,18 @@ int dv_main(const char* model, const char* backend) {
   return flyx::test::finish("scheduler_test (DV)");
 }
 
-// A fused decode batch's one publication (core/exec/fused_batch_launch.h, as Scheduler::launch_rounds runs it): the
-// paged K/V owner's decode home wherever the owner's round is in the batch (an OFF session's home states none of the
-// slots' caches), else the first item's; the batch's order kept; one publication for its one-round fallback too.  The
-// owner flags are given here (production reads Session::paged_owner); the publish, launches and failures are recorded.
+// Observe every publication and launch in scheduler order.
 struct FusedLaunchLog {
   std::vector<size_t> published;          // the items whose home was published, in call order
   std::vector<std::string> calls;         // "all", "one<i>", "ok<i>", "fail<i>", in call order
 };
-exec::FusedBatchLaunch run_fused(const std::vector<bool>& owner, FusedLaunchLog* log, bool publish_ok = true,
+exec::FusedBatchLaunch run_fused(size_t n, FusedLaunchLog* log, int refuse = -1,
                                  bool all_ok = true, const std::vector<bool>& one_ok = {}) {
   return exec::launch_fused_batch(
-      owner.size(), [&](size_t i) { return bool(owner[i]); },
+      n,
       [&](size_t i, std::string* err) {
         log->published.push_back(i);
+        const bool publish_ok = int(i) != refuse;
         if (!publish_ok) *err = "refused home " + std::to_string(i);
         return publish_ok;
       },
@@ -1312,57 +1329,20 @@ exec::FusedBatchLaunch run_fused(const std::vector<bool>& owner, FusedLaunchLog*
 
 void check_fused_batch_publisher() {
   using Calls = std::vector<std::string>;
-  {
-    FusedLaunchLog log;
-    const auto r = run_fused({false, true, false}, &log);
-    check(r.published && r.fused && r.publisher == 1 && log.published == std::vector<size_t>{1} &&
-              log.calls == Calls{"all", "ok0", "ok1", "ok2"},
-          "fused batch, OFF first: the owner's (item 1) decode home published once, the batch in its order");
-  }
-  {
-    FusedLaunchLog log;
-    const auto r = run_fused({true, false}, &log);
-    check(r.published && r.fused && r.publisher == 0 && log.published == std::vector<size_t>{0} &&
-              log.calls == Calls{"all", "ok0", "ok1"},
-          "fused batch, owner first: its own decode home published, as before");
-  }
-  {
-    FusedLaunchLog log;
-    const auto r = run_fused({false, false, false}, &log);
-    check(r.published && r.publisher == 0 && log.published == std::vector<size_t>{0} &&
-              log.calls == Calls{"all", "ok0", "ok1", "ok2"},
-          "fused batch, OFF sessions alone (the owner's round not in it): the first item's home, as before");
-  }
-  {
-    // The old load path, or the new planner: no session is a counted owner (LIVE builds), so the first item publishes,
-    // exactly as the scheduler did before; an empty batch publishes item 0, which the scheduler maps to the engine's.
-    FusedLaunchLog log, empty;
-    const auto r = run_fused({false, false}, &log);
-    const auto e = run_fused({}, &empty);
-    check(r.publisher == 0 && log.published == std::vector<size_t>{0} && e.published && e.publisher == 0 &&
-              empty.published == std::vector<size_t>{0} && empty.calls == Calls{"all"},
-          "fused batch, no owner (legacy path): the first item's home; an empty batch publishes once");
-  }
-  {
-    FusedLaunchLog log;
-    const auto r = run_fused({false, true, false}, &log, true, /*all_ok=*/false, {true, false, true});
-    check(r.published && !r.fused && r.publisher == 1 && log.published == std::vector<size_t>{1} &&
-              log.calls == Calls{"all", "one0", "ok0", "one1", "fail1", "one2", "ok2"},
-          "fused batch refused: each round alone under the owner's one published home, never published again");
-  }
-  {
-    FusedLaunchLog log;
-    const auto r = run_fused({false, true}, &log, /*publish_ok=*/false);
-    check(!r.published && !r.fused && r.publisher == 1 && r.publish_error == "refused home 1" &&
-              log.published == std::vector<size_t>{1} && log.calls.empty(),
-          "fused batch whose owner's home is refused: nothing launched, the refusal carried");
-  }
-  {
-    FusedLaunchLog log;
-    const auto r = run_fused({true}, &log, true, /*all_ok=*/false, {true});
-    check(r.published && !r.fused && log.calls == Calls{"all", "fail0"},
-          "a one-round batch the backend refuses fails alone (no second launch of the same round)");
-  }
+  FusedLaunchLog normal, refused, empty, split, single;
+  auto ok = run_fused(3, &normal);
+  check(ok.published && ok.fused && normal.published == std::vector<size_t>{0, 1, 2} &&
+            normal.calls == Calls{"all", "ok0", "ok1", "ok2"}, "all session plans before one launch");
+  auto failed = run_fused(3, &refused, 1);
+  check(!failed.published && failed.publish_error == "refused home 1" && refused.calls.empty() &&
+            refused.published == std::vector<size_t>{0, 1}, "mid-batch refusal submits no work");
+  check(!run_fused(0, &empty).published && empty.calls.empty(), "no empty batch launch");
+  auto fallback = run_fused(3, &split, -1, false, {true, false, true});
+  check(fallback.published && !fallback.fused && split.published == std::vector<size_t>{0, 1, 2} &&
+            split.calls == Calls{"all", "one0", "ok0", "one1", "fail1", "one2", "ok2"},
+        "individual launches retain all published bindings");
+  run_fused(1, &single, -1, false, {true});
+  check(single.calls == Calls{"all", "fail0"}, "a single refused launch is not repeated");
 }
 
 }  // namespace
