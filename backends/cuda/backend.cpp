@@ -1413,9 +1413,7 @@ static void advance_placement_epoch(flyx_bmodel& model) {
   model.opened_epoch.store(epoch.fetch_add(1, std::memory_order_relaxed) + 1, std::memory_order_relaxed);
 }
 
-static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out,
-                           const flyx_open_layout_options* exact,
-                           std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt) {
+static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
   struct ForgetOnFail {
     bool armed = true;
     ~ForgetOnFail() {
@@ -1452,10 +1450,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         resolved.draft_weights = interfaces::DraftWeightsMode::kAuto;
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
-#ifndef FLYX_TEST_LEGACY_BIND
-    // A public open must never create a second weight store. Only isolated backend
-    // comparison tests build the old binder into their private copy of this file.
-    if (exact || !resolved.paged_skeleton)
+    // Public opens always load through the unified paged skeleton path.
+    if (!resolved.paged_skeleton)
       return fail("CUDA requires the unified skeleton loader. Load a ModelTree through Engine::load.");
     if (resolved.gpu_layers != INT_MAX || resolved.gpu_experts != INT_MAX ||
         (opts && (opts->gpu_layers_plus_one || opts->gpu_experts_plus_one)))
@@ -1472,10 +1468,8 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
     if (resolved.expert_path == 3 || !resolved.expert_direct)
       return fail("CUDA paged weights require expert_path=mapped or expert_hybrid=1.");
-#endif
     audit::start(resolved.alloc_audit.c_str());
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
-    if (!read_weight_residency_options(exact, &resolved)) return fail("invalid exact layer residency");
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {
       auto de = std::make_shared<DraftExperts>();
@@ -1543,27 +1537,15 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
             cudaGetLastError();
             free_b = total_b = 0;
           }
-          if (resolved.paged_skeleton) {
-            uint64_t raw_weights = 0;
-            for (int w = 0; w < desc->n_weights; ++w)
-              if (desc->weights[w].t) raw_weights += desc->weights[w].t->nbytes;
-            const flyx_tensor_view* pt = desc->weights[desc->blocks[i].ple.table].t;
-            const bool file_backed = pt && pt->read_at != nullptr;
-            if (free_b > raw_weights && free_b - raw_weights >= (uint64_t(4) << 30))
-              ple_placement = FLYX_PLE_GPU;
-            else
-              ple_placement = file_backed ? FLYX_PLE_DISK : FLYX_PLE_HOST;
-          } else {
-            flyx_load_estimate estimate{};
-            flyx_dense_stream_estimate dense{};
-            const int rc = exact && free_pinned_ram_bytes
-                               ? estimate_load_layout_with_pinned_room(desc, exact, free_b, total_b,
-                                                                       *free_pinned_ram_bytes, &estimate, &dense)
-                               : exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
-                                       : estimate_load(desc, opts, free_b, total_b, &estimate);
-            if (rc != 0) return rc;
-            ple_placement = estimate.ple_placement;
-          }
+          uint64_t raw_weights = 0;
+          for (int w = 0; w < desc->n_weights; ++w)
+            if (desc->weights[w].t) raw_weights += desc->weights[w].t->nbytes;
+          const flyx_tensor_view* pt = desc->weights[desc->blocks[i].ple.table].t;
+          const bool file_backed = pt && pt->read_at != nullptr;
+          if (free_b > raw_weights && free_b - raw_weights >= (uint64_t(4) << 30))
+            ple_placement = FLYX_PLE_GPU;
+          else
+            ple_placement = file_backed ? FLYX_PLE_DISK : FLYX_PLE_HOST;
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         break;
@@ -1635,12 +1617,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         ~Reads() { m->file_reads = nullptr; }
       } reads{m.get()};
       m->file_reads = opts ? opts->file_reads : nullptr;
-#ifdef FLYX_TEST_LEGACY_BIND
-      if (!m->opt.paged_skeleton)
-        bind(m.get(), *desc, &load_times, free_pinned_ram_bytes);
-      else
-#endif
-        bind_skeleton(m.get(), *desc, free_pinned_ram_bytes);
+      bind_skeleton(m.get(), *desc);
     }
     t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
@@ -1678,7 +1655,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
       const size_t pinned_before = m->pinned_bytes.load(std::memory_order_relaxed);
       const double cache_t0 = load_clock();
       if (m->opt.expert_load_caches)
-        m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), free_pinned_ram_bytes);
+        m->offload->mapped_experts().cache_movable_pages(m.get(), size_t(quote.pinned), std::nullopt);
       else  // no pinned copies to fill or free unread: the moves' streams, which cache_movable_pages also makes
         m->offload->mapped_experts().ensure_move_streams(m.get());
       cache_pages_s = load_clock() - cache_t0;
@@ -1793,18 +1770,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
 }
 
 int open_model(const flyx_model_desc* desc, const flyx_open_options* opts, flyx_bmodel** out) {
-  return open_model_impl(desc, opts, out, nullptr);
-}
-
-int open_layout(const flyx_model_desc* desc, const flyx_open_layout_options* opts, flyx_bmodel** out) {
-  if (!opts) return fail("open_layout: missing options");
-  return open_model_impl(desc, &opts->open, out, opts);
-}
-
-int open_layout_with_pinned_room(const flyx_model_desc* desc, const flyx_open_layout_options* opts,
-                                 uint64_t free_pinned_ram_bytes, flyx_bmodel** out) {
-  if (!opts) return fail("open_layout_with_pinned_room: missing options");
-  return open_model_impl(desc, &opts->open, out, opts, free_pinned_ram_bytes);
+  return open_model_impl(desc, opts, out);
 }
 
 void close_model(flyx_bmodel* m) {
@@ -2458,15 +2424,6 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         preserve_resident_kv = true;
       }
     }
-#ifdef FLYX_TEST_LEGACY_BIND
-    // Before an executable plan (phase 0/1) pins resident weights into ObjectTable, ensure legacy
-    // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs so legacy + paged
-    // VRAM are never simultaneously live. Phase 3 reserves VAs only before load probes; phase 2 is the post-probe
-    // load publish that triggers migration.
-    if (plan->phase != 2u && plan->phase != 3u && m->paged->has_plan()) {
-      paged::migrate_paged_weights_if_needed(m);
-    }
-#endif
     // A plan handing cold experts to the CPU is checked, and the CPU workers started, before load_plan changes
     // anything bound; refused here, the bound plan stays as it was (no clearing as in the catch below).
     if (plan->phase != 3u) {
@@ -2635,14 +2592,6 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
   }
 }
 
-#ifdef FLYX_TEST_LEGACY_BIND
-static int legacy_migratable_host_bytes(flyx_bmodel* m, uint64_t* out_bytes) {
-  if (!out_bytes) return fail("legacy_migratable_host_bytes: null out_bytes");
-  *out_bytes = m ? paged::legacy_migratable_host_bytes(m) : 0;
-  return 0;
-}
-
-#endif
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {
   if (!m || !cost) return fail("measure_layer_move: missing model or output");
   *cost = {};
@@ -2793,11 +2742,7 @@ const flyx_backend_api kApi = {
     prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory, seq_bytes,
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
     pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size,
-#ifdef FLYX_TEST_LEGACY_BIND
-    trim,
-#else
     nullptr,  // The paged loader never builds optional head copies. KV pool reclamation is independent.
-#endif
     graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
@@ -2809,18 +2754,10 @@ const flyx_backend_api kApi = {
     expert_host_copy,
     router_hits,
     estimate_load_layout,
-#ifdef FLYX_TEST_LEGACY_BIND
-    open_layout,
-#else
     nullptr,  // open_layout
-#endif
     opened_expert_split,
     estimate_load_layout_with_pinned_room,
-#ifdef FLYX_TEST_LEGACY_BIND
-    open_layout_with_pinned_room,
-#else
     nullptr,  // open_layout_with_pinned_room
-#endif
     layer_residency,
     residency_abilities,
     measure_layer_move,
@@ -2835,11 +2772,7 @@ const flyx_backend_api kApi = {
     startup_measure_clocked_stages,
     expert_move_room,
     set_resource_plan,
-#ifdef FLYX_TEST_LEGACY_BIND
-    legacy_migratable_host_bytes,
-#else
     nullptr,
-#endif
     prefill_carried_workspace,
     last_pass_telemetry,
     cold_layer_caps,

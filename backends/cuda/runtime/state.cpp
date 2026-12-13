@@ -3000,12 +3000,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
                                   uint64_t(m->paged->transfer_engine().transient_bounce_bytes()))
                                : m->pinned_weight_bytes.load(std::memory_order_relaxed);
   out->paged_pageable = m->pageable_weight_bytes.load(std::memory_order_relaxed);
-#ifdef FLYX_TEST_LEGACY_BIND
-  out->reclaimable_device = paged::legacy_migratable_device_bytes(m);
-  out->reclaimable_pinned = paged::legacy_migratable_pinned_bytes(m);
-#else
   out->reclaimable_device = out->reclaimable_pinned = 0;
-#endif
   return 0;
 }
 

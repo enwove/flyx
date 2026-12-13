@@ -116,7 +116,7 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
   req.kv_fp8 = fp8;
   req.kv_draft = kv_draft;
   req.kv_geometry = std::move(geometry);
-  const flyx::interfaces::ResourceManifest manifest =
+  flyx::interfaces::ResourceManifest manifest =
       model.model_tree() ? model.generate_tree_manifest(req).manifest : model.resource_manifest(req);
   if (!manifest.refusal.empty()) {
     *why = "the model refused its manifest: " + manifest.refusal;
@@ -129,7 +129,16 @@ bool publish_reservation(const flyx_backend_api* api, const flyx::interfaces::Mo
     *why = "the model's manifest declares no kv_exact object (no slots to claim)";
     return false;
   }
-  const flyx::plan::WalkPlan wp = flyx::plan::floor_plan(manifest);
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(manifest);
+  {
+    using K = flyx::interfaces::ObjectKind;
+    for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i) {
+      const K k = manifest.objects[i].kind;
+      if (k == K::embed_weights || k == K::dense_weights || k == K::head_weights || k == K::expert_group ||
+          k == K::drafter_weights)
+        wp.keep[i] = flyx::plan::Keep::resident;
+    }
+  }
   const flyx::plan::WalkResult wr = flyx::plan::walk(manifest, wp);
   if (!wr.valid) {
     *why = std::string("walk: ") + (wr.error ? wr.error : "invalid");
@@ -152,6 +161,7 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
   flyx_open_options opts{};
   opts.max_ctx = kCtx;
   opts.kv_fp8 = fp8 ? 1 : 0;  // the target caches' format: the manifest asks the same (ManifestRequest::kv_fp8)
+  opts.options = "paged_skeleton=1";
   if (api->open(&model.desc(), &opts, &p->m) != 0 || !p->m) {
     *why = std::string("open: ") + api->last_error();
     return false;
@@ -160,6 +170,60 @@ bool open_paged(const flyx_backend_api* api, const flyx::interfaces::Model& mode
   std::shared_ptr<const flyx::interfaces::SessionKvGeometry> geometry;
   if (!flyx::query_seq_geometry(api, p->m, layout_of(FLYX_PAGED_KV_OWNER), &size, &geometry, why)) return false;
   if (!publish_reservation(api, model, p->m, geometry, kCtx, fp8, why, kv_draft)) return false;
+  // Materialize skeleton weights (phase 3 probe -> phase 2 materialize) after VA reservation so seq_new_in is unlocked
+  // and resident weights stay mapped (KV objects remain Keep::streamed with 0 device pages).
+  {
+    flyx::interfaces::ManifestRequest mreq;
+    mreq.phase = flyx::interfaces::ManifestPhase::decode;
+    mreq.rows = mreq.pass_rows = mreq.round_rows = 1;
+    mreq.context = kCtx;
+    mreq.speculation = (model.drafters() > 0);
+    mreq.kv_fp8 = fp8;
+    mreq.kv_draft = kv_draft;
+    mreq.kv_geometry = geometry;
+    flyx::interfaces::ResourceManifest man =
+        model.model_tree() ? model.generate_tree_manifest(mreq).manifest : model.resource_manifest(mreq);
+    if (!man.refusal.empty() || man.objects.empty()) {
+      *why = "materialize manifest refused: " + man.refusal;
+      return false;
+    }
+    auto wp = flyx::plan::floor_plan(man);
+    {
+      using K = flyx::interfaces::ObjectKind;
+      for (size_t i = 0; i < man.objects.size() && i < wp.keep.size(); ++i) {
+        const K k = man.objects[i].kind;
+        if (k == K::embed_weights || k == K::dense_weights || k == K::head_weights || k == K::expert_group ||
+            k == K::drafter_weights)
+          wp.keep[i] = flyx::plan::Keep::resident;
+      }
+    }
+    const auto wr = flyx::plan::walk(man, wp);
+    if (!wr.valid) {
+      *why = std::string("materialize walk: ") + (wr.error ? wr.error : "invalid");
+      return false;
+    }
+    std::vector<uint64_t> probed(man.objects.size(), 0);
+    auto flat3 = flyx::plan::flatten_resource_plan(man, wr, mreq, 0, nullptr, &wp);
+    flat3.mutable_c_plan()->phase = 3u;
+    flat3.mutable_c_plan()->out_object_bytes = probed.data();
+    if (api->set_resource_plan(p->m, flat3.c_plan()) != 0) {
+      *why = std::string("materialize phase 3: ") + api->last_error();
+      return false;
+    }
+    for (size_t i = 0; i < man.objects.size(); ++i)
+      if (probed[i] > 0) man.objects[i].bytes = probed[i];
+    for (auto& st : man.steps)
+      for (auto& u : st.uses)
+        if (u.object >= 0 && size_t(u.object) < probed.size() && probed[size_t(u.object)] > 0 && u.offset == 0)
+          u.bytes = probed[size_t(u.object)];
+    const auto wr2 = flyx::plan::walk(man, wp);
+    auto flat2 = flyx::plan::flatten_resource_plan(man, wr2, mreq, 0, nullptr, &wp);
+    flat2.mutable_c_plan()->phase = 2u;
+    if (api->set_resource_plan(p->m, flat2.c_plan()) != 0) {
+      *why = std::string("materialize phase 2: ") + api->last_error();
+      return false;
+    }
+  }
   if (!p->m->paged) {
     *why = "set_resource_plan made no paged runtime";
     return false;
@@ -744,12 +808,35 @@ bool publish_decode_resident(const flyx_backend_api* api, const flyx::interfaces
   req.kv_fp8 = true;
   req.kv_draft = false;
   req.kv_geometry = std::move(geometry);
-  const flyx::interfaces::ResourceManifest manifest =
+  flyx::interfaces::ResourceManifest manifest =
       model.model_tree() ? model.generate_tree_manifest(req).manifest : model.resource_manifest(req);
   if (!manifest.refusal.empty()) return *why = "the model refused its decode manifest: " + manifest.refusal, false;
-  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(manifest);
-  for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i)
-    if (manifest.objects[i].kind == flyx::interfaces::ObjectKind::kv_exact) wp.keep[i] = flyx::plan::Keep::resident;
+  if (m->paged) {
+    using K = flyx::interfaces::ObjectKind;
+    auto is_w = [](K k) {
+      return k == K::embed_weights || k == K::dense_weights || k == K::head_weights || k == K::expert_group ||
+             k == K::drafter_weights;
+    };
+    for (auto& obj : manifest.objects) {
+      if (!is_w(obj.kind)) continue;
+      const int tid = m->paged->find_object_by_key(obj.key);
+      if (tid >= 0) {
+        const uint64_t live_bytes = uint64_t(m->paged->objects().get(tid).logical_bytes);
+        if (live_bytes > obj.bytes) obj.bytes = live_bytes;
+      }
+    }
+    for (auto& step : manifest.steps) {
+      for (auto& u : step.uses) {
+        if (u.object >= 0 && size_t(u.object) < manifest.objects.size() &&
+            is_w(manifest.objects[size_t(u.object)].kind) && u.offset == 0) {
+          const uint64_t ob = manifest.objects[size_t(u.object)].bytes;
+          if (ob > u.bytes) u.bytes = ob;
+        }
+      }
+    }
+  }
+  flyx::plan::WalkPlan wp = flyx::plan::keep_everything(manifest);
+  wp.ownership.assign(manifest.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   const flyx::plan::WalkResult wr = flyx::plan::walk(manifest, wp);
   if (!wr.valid) return *why = std::string("decode walk: ") + (wr.error ? wr.error : "invalid"), false;
   flyx::plan::FlatResourcePlan flat = flyx::plan::flatten_resource_plan(manifest, wr, req, 0, nullptr, &wp);
@@ -1082,7 +1169,32 @@ bool publish_decode_plan_lending(const flyx_backend_api* api, const flyx::interf
   flyx::interfaces::ResourceManifest manifest =
       model.model_tree() ? model.generate_tree_manifest(req).manifest : model.resource_manifest(req);
   if (!manifest.refusal.empty()) return *why = "the model refused its decode manifest: " + manifest.refusal, false;
+  if (m->paged) {
+    using K = flyx::interfaces::ObjectKind;
+    auto is_w = [](K k) {
+      return k == K::embed_weights || k == K::dense_weights || k == K::head_weights || k == K::expert_group ||
+             k == K::drafter_weights;
+    };
+    for (auto& obj : manifest.objects) {
+      if (!is_w(obj.kind)) continue;
+      const int tid = m->paged->find_object_by_key(obj.key);
+      if (tid >= 0) {
+        const uint64_t live_bytes = uint64_t(m->paged->objects().get(tid).logical_bytes);
+        if (live_bytes > obj.bytes) obj.bytes = live_bytes;
+      }
+    }
+    for (auto& step : manifest.steps) {
+      for (auto& u : step.uses) {
+        if (u.object >= 0 && size_t(u.object) < manifest.objects.size() &&
+            is_w(manifest.objects[size_t(u.object)].kind) && u.offset == 0) {
+          const uint64_t ob = manifest.objects[size_t(u.object)].bytes;
+          if (ob > u.bytes) u.bytes = ob;
+        }
+      }
+    }
+  }
   flyx::plan::WalkPlan wp = flyx::plan::keep_everything(manifest);
+  wp.ownership.assign(manifest.objects.size(), flyx::plan::OwnershipPolicy::keep_host_for_streaming);
   using Kind = flyx::interfaces::ObjectKind;
   std::vector<char> lent_planes(manifest.objects.size(), 0);
   for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i) {

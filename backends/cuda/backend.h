@@ -2413,9 +2413,6 @@ struct Pass {
   bool reads_copy_only(const KvBuf& kb) const { return reads_copy(kb) && strata == kStrataAll; }
 };
 
-// loader/bind.cpp: blocks and the state table from the description's tables; uploads the weights.
-void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times = nullptr,
-          std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
 // Metadata-only skeleton bind (paged_skeleton=1): shapes blocks/states and binds only non-paged fixed blocks (0 target
 // weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d,
