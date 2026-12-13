@@ -334,6 +334,7 @@ class ObjectTable {
   void unmap_device(int id, VmmStats* stats = nullptr);
 
   void add_host_valid_range(int id, size_t offset, size_t bytes);
+  void clear_host_valid_range(int id, size_t offset, size_t bytes);
   void clear_host_valid(int id);
   void mark_dirty_range(int id, size_t offset, size_t bytes);
   void clear_dirty_range(int id, size_t offset, size_t bytes);

@@ -2373,6 +2373,11 @@ void ObjectTable::add_host_valid_range(int id, size_t offset, size_t bytes) {
   add_interval(rec.host_valid, offset, offset + bytes);
 }
 
+void ObjectTable::clear_host_valid_range(int id, size_t offset, size_t bytes) {
+  if (bytes == 0) return;
+  subtract_interval(get(id).host_valid, offset, offset + bytes);
+}
+
 void ObjectTable::clear_host_valid(int id) { get(id).host_valid.clear(); }
 
 void ObjectTable::mark_dirty_range(int id, size_t offset, size_t bytes) {

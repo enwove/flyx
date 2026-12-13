@@ -8015,6 +8015,56 @@ void test_direct_kv_preserve_saves_scale_plane() {
   rt.load_plan(nullptr);
 }
 
+// When snapshot_load or restore commits bytes to host_valid while a KV/ShortConv object has no device pages mapped,
+// ensure_direct_range and ensure_direct_span must replay intersecting host_valid intervals to device on the caller's
+// stream and subtract only the replayed intervals from host_valid (leaving unmapped tail planes such as FP8 scales
+// valid until their own span is mapped).
+void test_direct_kv_replays_host_valid_per_span() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  const size_t data = g, scales = g / 8;
+  flyx::plan::FlatResourcePlan flat;
+  hand_add_object(flat, "K/V visit 0 (L0) K", FLYX_RES_OBJ_KV_EXACT, /*key=*/962, 2 * g, /*resident=*/0,
+                  /*persistent=*/1);
+  hand_step(flat, {}, {}, {}, {});
+  hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/g);
+  rt.load_plan(flat.c_plan());
+  const int k = rt.find_object_by_key(962);
+  EXPECT(k >= 0);
+  if (k < 0) return;
+
+  std::vector<uint8_t> want_data(data), want_scales(scales);
+  for (size_t i = 0; i < data; ++i) want_data[i] = uint8_t((i * 31u + 13u) & 0xFFu);
+  for (size_t i = 0; i < scales; ++i) want_scales[i] = uint8_t((i * 17u + 5u) & 0xFFu);
+
+  auto& objs = rt.objects();
+  objs.ensure_host_backing_range(k, 0, data + scales);
+  std::memcpy(objs.get(k).host_ptr(), want_data.data(), data);
+  std::memcpy(objs.get(k).host_ptr() + data, want_scales.data(), scales);
+  objs.add_host_valid_range(k, 0, data);
+  objs.add_host_valid_range(k, data, scales);
+
+  cudaStream_t st = nullptr;
+  CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+  rt.ensure_direct_range(k, data, st, /*zero=*/false);
+  CK(cudaStreamSynchronize(st));
+  std::vector<uint8_t> got_data(data, 0);
+  CK(cudaMemcpy(got_data.data(), objs.get(k).device_ptr(), data, cudaMemcpyDeviceToHost));
+  EXPECT(got_data == want_data);
+  EXPECT(!objs.get(k).host_range_valid(0, data));
+  EXPECT(objs.get(k).host_range_valid(data, scales));
+
+  rt.ensure_direct_span(k, data, scales, st, /*zero=*/false);
+  CK(cudaStreamSynchronize(st));
+  std::vector<uint8_t> got_scales(scales, 0);
+  CK(cudaMemcpy(got_scales.data(), objs.get(k).device_ptr() + data, scales, cudaMemcpyDeviceToHost));
+  EXPECT(got_scales == want_scales);
+  EXPECT(objs.get(k).host_valid.empty());
+
+  CK(cudaStreamDestroy(st));
+  rt.load_plan(nullptr);
+}
+
 // Unified Disk->Final skeleton loader (paged_skeleton=1): verifies that opening a model in skeleton mode allocates
 // zero target weight GPU memory and zero legacy offload structures (no LayerRing, no MappedExperts), reports exact
 // packed object sizes via phase=3 out_object_bytes, and materializes resident/pinned/pageable objects in phase=2
@@ -9004,6 +9054,7 @@ int main() {
   run("test_batch_member_rows_size_paged_strata_scratch", test_batch_member_rows_size_paged_strata_scratch);
   run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
   run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
+  run("test_direct_kv_replays_host_valid_per_span", test_direct_kv_replays_host_valid_per_span);
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
   run("test_paged_separate_gate_up_cpu_cold_parity", test_paged_separate_gate_up_cpu_cold_parity);
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);

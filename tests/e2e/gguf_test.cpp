@@ -1242,6 +1242,11 @@ void one_file(const std::string& dir, const std::string& backend) {
 
 // Prefill tokens [from, to) of t at the sequence's position, in passes of up to `rows` rows that choose no token.
 bool prefill_span(Engine& e, Session& s, const std::vector<int32_t>& t, size_t from, size_t to, size_t rows = 64) {
+  {
+    std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+    std::string err;
+    if (!publish_session_decode_home(s, &err)) return false;
+  }
   for (size_t off = from; off < to; off += rows) {
     const int32_t n = int32_t(std::min<size_t>(rows, to - off));
     if (e.api()->prefill(e.prefill_plan(), s.seq(), t.data() + off, n, nullptr) != 0) return false;
@@ -1257,13 +1262,22 @@ bool decode_from(Engine& e, Session& s, int32_t first, size_t n, std::vector<int
   flyx_gen_params g{};
   g.top_p = 1.f;
   flyx_round_result rr{};
+  {
+    std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+    std::string err;
+    if (!publish_session_decode_home(s, &err)) return false;
+  }
   if (api->prefill(e.prefill_plan(), s.seq(), &first, 1, &g) != 0 || api->read(s.seq(), &rr) != 0 || rr.n_tokens != 1)
     return false;
   tokens->push_back(rr.tokens[0]);
   while (tokens->size() < n) {
-    if (api->launch(e.round_plan(e.widths().size() - 1), s.seq(), &g) != 0 || api->read(s.seq(), &rr) != 0 ||
-        rr.n_tokens <= 0)
-      return false;
+    {
+      std::lock_guard<std::recursive_mutex> hold(e.resource_plan_mu());
+      std::string err;
+      if (!publish_session_decode_home(s, &err)) return false;
+      if (api->launch(e.round_plan(e.widths().size() - 1), s.seq(), &g) != 0) return false;
+    }
+    if (api->read(s.seq(), &rr) != 0 || rr.n_tokens <= 0) return false;
     drafts->insert(drafts->end(), rr.drafts, rr.drafts + rr.n_drafts);
     tokens->insert(tokens->end(), rr.tokens, rr.tokens + rr.n_tokens);
   }
@@ -1776,7 +1790,9 @@ void mtp_ring(const std::string& dir, const std::string& backend, const std::vec
                           prefill_span(*plain, fresh, prompt, 0, at, 192) &&
                           decode_from(*plain, src, prompt[at], 24, &got, &got_drafts) &&
                           decode_from(*plain, fresh, prompt[at], 24, &want, &want_drafts);
-          check(ok && same_tokens(got, want), "GDN layer-major snapshot at " + std::to_string(at));
+          check(ok && same_tokens(got, want),
+                "GDN layer-major snapshot at " + std::to_string(at) +
+                    (ok ? "" : std::string(" (") + (err.empty() ? api->last_error() : err.c_str()) + ")"));
         }
         api->plan_free(layered);
       }

@@ -461,9 +461,37 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
   }
 }
 
+namespace {
+
+// Replay any committed host_valid bytes intersecting [lo, hi) onto mapped device pages on `stream`,
+// then subtract the copied intervals from host_valid so VRAM becomes authoritative for [lo, hi)
+// while leaving any still-unmapped tail ranges (such as FP8 scale planes or unmapped KV tails) intact.
+void replay_host_valid_span(ObjectTable& table, int tid, size_t lo, size_t hi, cudaStream_t stream) {
+  if (tid < 0 || hi <= lo) return;
+  const ObjectRecord& rec = table.get(tid);
+  if (!rec.has_host_backing() || rec.host_valid.empty()) return;
+  const uint8_t* host = rec.host_ptr();
+  if (!host) return;
+  std::vector<std::pair<size_t, size_t>> replayed;
+  for (const auto& [b, e] : rec.host_valid) {
+    const size_t rlo = std::max(b, lo);
+    const size_t rhi = std::min(e, hi);
+    if (rhi <= rlo) continue;
+    uint8_t* dst = table.current_device_ptr(tid, rlo, rhi - rlo);
+    (void)copy_h2d_host_aware(dst, host + rlo, rec.host_tier, rhi - rlo, stream);
+    replayed.emplace_back(rlo, rhi);
+  }
+  for (const auto& [rlo, rhi] : replayed) table.clear_host_valid_range(tid, rlo, rhi - rlo);
+}
+
+}  // namespace
+
 size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t stream, bool zero) {
   size_t& held = direct_held_end_[tid];
-  if (bytes <= held) return held;
+  if (bytes <= held) {
+    replay_host_valid_span(table_, tid, 0, bytes, stream);
+    return held;
+  }
   const ObjectRecord& rec = table_.get(tid);
   if (rec.is_pool_resident()) {
     if (bytes > rec.resident_pool_bytes) {
@@ -473,6 +501,7 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
     held = bytes;
     if (zero && was == 0 && stream)
       CK(cudaMemsetAsync(table_.current_device_base_ptr(tid), 0, bytes, stream));
+    replay_host_valid_span(table_, tid, 0, bytes, stream);
     return held;
   }
   if (bytes > rec.va_bytes)
@@ -484,6 +513,7 @@ size_t PagedRuntime::ensure_direct_range(int tid, size_t bytes, cudaStream_t str
   held = bytes;
   if (zero && was == 0 && stream)
     CK(cudaMemsetAsync(rec.device_ptr(), 0, bytes, stream));
+  replay_host_valid_span(table_, tid, 0, bytes, stream);
   return held;
 }
 
@@ -498,18 +528,25 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
     }
     size_t& held = direct_span_held_end_[{tid, offset}];
     if (held == 0) held = offset;
-    if (want_end <= held) return held;
+    if (want_end <= held) {
+      replay_host_valid_span(table_, tid, offset, want_end, stream);
+      return held;
+    }
     const size_t was = held;
     held = want_end;
     if (zero && was == offset && stream)
       CK(cudaMemsetAsync(table_.current_device_base_ptr(tid) + offset, 0, bytes, stream));
+    replay_host_valid_span(table_, tid, offset, want_end, stream);
     return held;
   }
   if (want_end > rec.va_bytes)
     throw std::out_of_range("paged K/V binding: direct span for '" + rec.name + "' exceeds its VA");
   size_t& held = direct_span_held_end_[{tid, offset}];
   if (held == 0) held = offset;
-  if (want_end <= held) return held;
+  if (want_end <= held) {
+    replay_host_valid_span(table_, tid, offset, want_end, stream);
+    return held;
+  }
   const StepPiece piece{tid, 0, want_end - held, held};
   table_.acquire_device_range(tid, piece.offset, piece.bytes);
   direct_holds_.push_back(piece);
@@ -517,6 +554,7 @@ size_t PagedRuntime::ensure_direct_span(int tid, size_t offset, size_t bytes, cu
   held = want_end;
   if (zero && was == offset && stream)
     CK(cudaMemsetAsync(rec.device_ptr() + offset, 0, bytes, stream));
+  replay_host_valid_span(table_, tid, offset, want_end, stream);
   return held;
 }
 
@@ -775,7 +813,7 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int
   }
 }
 
-bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_end, cudaStream_t /*stream*/,
+bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_end, cudaStream_t stream,
                             bool lock_prefill) {
   if (!m || !m->paged || !s) return false;
   PagedRuntime& rt = *m->paged;
@@ -799,8 +837,13 @@ bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_en
       }
       return;
     }
-    if (rt.is_resident_object(tid) && !table.device_range_resident_or_bound(tid, off, len)) {
-      if (rt.grow_resident_span(tid, off, len)) changed = true;
+    if (rt.is_resident_object(tid)) {
+      if (!table.device_range_resident_or_bound(tid, off, len) && rt.grow_resident_span(tid, off, len)) {
+        changed = true;
+      }
+      if (table.device_range_resident_or_bound(tid, off, len)) {
+        replay_host_valid_span(table, tid, off, off + len, stream);
+      }
     }
   };
   std::vector<std::pair<size_t, size_t>> spans;
@@ -1043,6 +1086,7 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
     if (tid < 0) continue;
     const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
     const bool already_backed = table.device_range_resident_or_bound(tid, off, win_bytes);
+    if (zero_sconv) rt.objects().clear_host_valid_range(tid, off, win_bytes);
     rt.ensure_direct_range(tid, off + win_bytes, stream, /*zero=*/!already_backed);
     if (zero_sconv && already_backed && stream) CK(cudaMemsetAsync(sc.win, 0, win_bytes, stream));
     any = true;
@@ -1072,7 +1116,7 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
   bool any_async = false;
   const auto t0 = std::chrono::steady_clock::now();
   try {
-    std::vector<int> reloaded_tids;
+    std::vector<std::pair<int, std::pair<size_t, size_t>>> reloaded_ranges;
     std::unordered_set<int> seen_tids;
     for (const StepPiece& piece : rt.resident_pieces()) {
       if (!seen_tids.insert(piece.object).second) continue;
@@ -1084,7 +1128,6 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
       // Only the ranges a prefill write-back committed that intersect currently mapped device pages:
       // demand-paged decode plans map active spans only, so clipping each host_valid interval against
       // mapped device granule runs avoids touching unmapped tail granules while copying every live byte.
-      bool copied_any = false;
       if (rec.is_pool_resident()) {
         const size_t cap = rec.resident_pool_bytes;
         for (const auto& [begin, end] : rec.host_valid) {
@@ -1094,7 +1137,7 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
           const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
           if (!synced) any_async = true;
           copied += hi - lo;
-          copied_any = true;
+          reloaded_ranges.push_back({piece.object, {lo, hi - lo}});
         }
       } else if (rec.granule > 0) {
         const size_t gran = rec.granule;
@@ -1119,16 +1162,16 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
             const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
             if (!synced) any_async = true;
             copied += hi - lo;
-            copied_any = true;
+            reloaded_ranges.push_back({piece.object, {lo, hi - lo}});
           }
         }
       }
-      if (copied_any) reloaded_tids.push_back(piece.object);
     }
     // Once scheduled onto `stream` (drained before any future load_plan or kernel), VRAM holds the authoritative
-    // state for these resident KV/ShortConv objects; clear host_valid so later publishes never replay stale bytes.
-    for (int tid : reloaded_tids) {
-      rt.objects().clear_host_valid(tid);
+    // state for the copied spans; subtract only those spans from host_valid so later publishes never replay stale
+    // bytes while preserving any still-unmapped tail spans for future growth.
+    for (const auto& [tid, range] : reloaded_ranges) {
+      rt.objects().clear_host_valid_range(tid, range.first, range.second);
     }
     if (async_stream && !owns_stream) {
       *async_stream = any_async ? stream : nullptr;
