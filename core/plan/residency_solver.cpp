@@ -1028,7 +1028,7 @@ MoveInCost count_move_in(const ResourceManifest& m, const WalkPlan& wp, const st
     const size_t id = size_t(o.id);
     if (id < must_be_resident.size() && must_be_resident[id] != 0) continue;  // session-permanent: never moves
     const uint8_t src = source_known ? source[id] : kMoveInUnknown;
-    if (src == kMoveInUnpriced) continue;
+    if (src == kMoveInUnpriced || src == kMoveInDisk) continue;
     if (src == kMoveInUnknown) {
       c.unknown_bytes += o.bytes;
       c.estimated = true;
@@ -2281,10 +2281,18 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
     class_states = capped_product(class_states, 2);
     member_states = capped_product(member_states, 2);
   }
-  const bool use_branch_and_bound = class_states <= kExactStateLimit;
-  // member_states <= kExactStateLimit + 1 and searched_objects < 2^32: the product cannot wrap.
-  const bool member_search = use_branch_and_bound && member_states <= kExactStateLimit &&
-                             member_states * std::max<uint64_t>(searched_objects, 1) <= kMemberWorkLimit;
+  // Each branch-and-bound leaf evaluates 1 source walk plus pricing->passes() pass walks when multi-pass.
+  // Budget total walks per depth against kExactStateLimit / kMemberWorkLimit rather than raw leaf count so
+  // narrow-chunk multi-pass splits (e.g. 512..1023 passes) never explode into 10^6+ walks; single-pass and
+  // small multi-pass domains remain exact as before.
+  const uint64_t walks_per_leaf = (pricing && pricing->passes() > 1) ? uint64_t(pricing->passes()) + 1 : 1;
+  const uint64_t exact_leaf_limit = std::max<uint64_t>(1, kExactStateLimit / walks_per_leaf);
+  const bool use_branch_and_bound = class_states <= exact_leaf_limit;
+  // member_states <= kExactStateLimit + 1 and searched_objects < 2^32: check without wrapping.
+  const uint64_t member_work =
+      (member_states > kMemberWorkLimit / walks_per_leaf) ? kMemberWorkLimit + 1 : member_states * walks_per_leaf;
+  const bool member_search = use_branch_and_bound && member_states <= exact_leaf_limit &&
+                             member_work <= kMemberWorkLimit / std::max<uint64_t>(searched_objects, 1);
 
   std::vector<int> pull_aheads =
       input.candidate_pull_ahead.empty() ? std::vector<int>{1, 2} : input.candidate_pull_ahead;
@@ -2544,6 +2552,41 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
                                                          : cur.quote ? cur.quote->error : "prefill quote missing";
             return cur;
           }
+          // Multi-pass fast-path: after Seed A's floor candidate (r=0), when every weight class fits inside
+          // device_room, test all-resident once. If it fits with zero transfer traffic, zero exposed stalls, and
+          // zero move-home, it hits the exact compute lower bound and no subset can improve on it (avoids
+          // O(classes * passes) knapsack steps on narrow-chunk prompts that easily fit VRAM).
+          EvaluatedPlan all_res_seed;
+          if (walks_per_leaf > 1 && !classes.empty() && !budget->exhausted) {
+            uint64_t total_class_bytes = 0;
+            bool overflow = false;
+            for (const auto& c : classes) {
+              const uint64_t cb = c.bytes * uint64_t(c.object_ids.size());
+              if (total_class_bytes > UINT64_MAX - cb) {
+                overflow = true;
+                break;
+              }
+              total_class_bytes += cb;
+            }
+            if (!overflow && (prune_device_bytes == 0 || total_class_bytes <= device_room)) {
+              std::vector<int> full_res(classes.size(), 0);
+              for (size_t g = 0; g < classes.size(); ++g) full_res[g] = int(classes[g].object_ids.size());
+              EvaluatedPlan trial = evaluate_residency(m, classes, meta, full_res, hold_flags, pull_ahead, stage_ahead,
+                                                       input, pricer);
+              if (trial.feasible) {
+                const double home_ms = trial.quote ? trial.quote->home_ms()
+                                                   : (trial.timing.decode_copy_back_ms + trial.timing.kv_reload_ms +
+                                                      trial.timing.transition_vmm_ms);
+                const double exp_ms =
+                    trial.quote ? trial.quote->exposed_transfer_ms : trial.timing.exposed_transfer_total_ms;
+                if (trial.meas.keys.traffic_bytes == 0 && home_ms <= kMsEps && exp_ms <= kMsEps &&
+                    (!cur.feasible || better_measure(trial.meas, cur.meas))) {
+                  return trial;
+                }
+                all_res_seed = std::move(trial);
+              }
+            }
+          }
           // Fast floor refusal when even emptying the entire streaming arena cannot fit device_bytes (one walk only:
           // a quote keeps no pass's arena, and the solved shape's budget is no pass's).
           if (!pricing && input.budgets.device_bytes > 0 &&
@@ -2705,7 +2748,9 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
 
           // Phase 1: Stall-Elimination Marginal-Gain Loop (weights and row_result holds compete on dt / dv).
           const size_t seed_walk_start = budget->walks_used;
-          const size_t kMaxSeedWalks = input.max_seed_walks > 0 ? input.max_seed_walks : 120;
+          const size_t default_seed_walks =
+              walks_per_leaf > 1 ? std::max<size_t>(size_t(16) * size_t(walks_per_leaf), 4096) : 120;
+          const size_t kMaxSeedWalks = input.max_seed_walks > 0 ? input.max_seed_walks : default_seed_walks;
           int phase1_iters = 0;
           while (cur.timing.valid && cur.timing.exposed_transfer_total_ms > kMsEps && phase1_iters < 32 &&
                  !budget->exhausted && (budget->walks_used - seed_walk_start) < kMaxSeedWalks) {
@@ -3059,6 +3104,9 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
                 res_counts[out_g] += 1;
               }
             }
+          }
+          if (all_res_seed.feasible && (!cur.feasible || better_measure(all_res_seed.meas, cur.meas))) {
+            return all_res_seed;
           }
           return cur;
         };

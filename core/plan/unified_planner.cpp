@@ -220,7 +220,8 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
   h = fnv1a_mix(h, uint64_t(st.host_tiers_fixed) | (uint64_t(st.include_lent_in_arena) << 1) |
                        (uint64_t(st.allow_layer_by_layer) << 2) | (uint64_t(req.work.allow_host_compute) << 3) |
                        (uint64_t(req.work.force_host_compute) << 4) | (uint64_t(st.home_budgets.has_value()) << 5) |
-                       (uint64_t(st.vmm_cost.has_value()) << 6) | (uint64_t(st.single_copy_experts) << 7));
+                       (uint64_t(st.vmm_cost.has_value()) << 6) | (uint64_t(st.single_copy_experts) << 7) |
+                       (uint64_t(st.weights_on_disk) << 8));
   h = fnv1a_mix(h, uint64_t(int64_t(st.max_prefill_rows)));
   h = fnv1a_mix(h, uint64_t(int64_t(st.min_shape_rows)));
   h = fnv1a_mix(h, st.held_granule_bytes);
@@ -339,8 +340,9 @@ class MoveInSource {
       : src_(st.active_weights.get()),
         active_mask_(st.active_classes_mask),
         session_resident_(&st.session_resident_keys),
-        gran_(granule_bytes) {
-    if (!src_) return;
+        gran_(granule_bytes),
+        weights_on_disk_(st.weights_on_disk) {
+    if (!src_ || weights_on_disk_) return;
     for (const auto& [k, e] : src_->resident) {
       if (!retires(k)) continue;
       all_.leave_bytes += e.bytes;
@@ -361,6 +363,8 @@ class MoveInSource {
       uint8_t& code = out[size_t(o.id)];
       if ((active_mask_ & bit) == 0) {
         code = kMoveInUnpriced;  // the runtime does not migrate this class
+      } else if (weights_on_disk_) {
+        code = kMoveInDisk;  // cold load from Disk: initial placement directly into target tier pays 0 RAM->VRAM move-in
       } else if (!src_ || (src_->known_classes_mask & bit) == 0) {
         code = kMoveInUnknown;  // never assumed resident: no fact from seeds or a previous plan's intent
       } else if (const auto it = src_->resident.find(object_key_of(o)); it != src_->resident.end()) {
@@ -385,7 +389,7 @@ class MoveInSource {
   // a resident outside the next plan when its class is migrated; session-permanent weights never leave).
   MoveInCost outside(const ResourceManifest& m) const {
     MoveInCost c;
-    if (!src_) return c;
+    if (!src_ || weights_on_disk_) return c;
     MoveInCost named;
     int named_single = 0;
     for (const ResourceObject& o : m.objects) {
@@ -430,6 +434,7 @@ class MoveInSource {
   uint32_t active_mask_ = ~0u;
   const std::unordered_set<uint64_t>* session_resident_ = nullptr;
   uint64_t gran_ = 0;
+  bool weights_on_disk_ = false;
   MoveInCost all_;  // every retirable resident of the bound layout
   int all_single_ = 0;
 };
@@ -2494,12 +2499,17 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     stay_trimmed_frac = trimmed_frac;
     return true;
   };
+  const int explicit_cap = (req.work.prefill_passes && req.work.prefill_passes->explicit_chunk > 0)
+                               ? req.work.prefill_passes->explicit_chunk
+                               : 0;
+  const int raw_max_sub = req.state.max_prefill_rows > 0 ? req.state.max_prefill_rows : 16384;
+  const int max_sub = explicit_cap > 0 ? std::min(raw_max_sub, explicit_cap) : raw_max_sub;
   {
-    const int base_stay = std::min(rows, std::max(1, std::min(256, req.state.max_prefill_rows)));
+    const int base_stay = std::min(rows, std::max(1, std::min(256, max_sub)));
     bool picked_wide_stay = false;
     if (rows > 256 && r_home.host_read_keys.empty() && r_home.off_gpu_keys.empty() &&
         req.state.budgets.device_bytes > r_home.held_peak_bytes + (512ull << 20)) {
-      const int wide_cap = std::min(rows, std::max(256, std::min(4096, req.state.max_prefill_rows)));
+      const int wide_cap = std::min(rows, std::max(base_stay, std::min(4096, max_sub)));
       for (int w_try : {wide_cap, std::min(wide_cap, 2048), std::min(wide_cap, 1024)}) {
         if (w_try <= base_stay) break;
         if (eval_stay_home(w_try, /*allow_trim=*/false)) {
@@ -2519,7 +2529,6 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     return stay_home_cand;
   }
 
-  const int max_sub = req.state.max_prefill_rows > 0 ? req.state.max_prefill_rows : 16384;
   // Scale the lower bound of candidate sub-batch widths with prompt length so 32K/128K prompts evaluate
   // realistic wide shapes (4K..32K sub-batches) instead of 1500+ step narrow manifests; fall back to a narrower
   // floor automatically if no wide shape fits VRAM/RAM budgets.
@@ -2527,7 +2536,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                          : rows >= 12288                    ? 4096
                          : rows >= 4096                     ? 2048
                                                             : std::max(1, req.state.min_shape_rows);
-  const int min_sh = std::min(rows, std::max(scaled_min, req.state.min_shape_rows));
+  const int min_sh = std::min({rows, max_sub, std::max(scaled_min, req.state.min_shape_rows)});
   auto build_cands = [&](int floor_rows) {
     std::vector<HandPlanShape> cs;
     if (rows <= floor_rows) {

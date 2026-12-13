@@ -163,6 +163,7 @@ inline constexpr uint8_t kMoveInDeviceCopy = 1;    // known resident, its host c
 inline constexpr uint8_t kMoveInDeviceOnly = 2;    // known resident under single_copy: leaving saves it whole (D2H)
 inline constexpr uint8_t kMoveInUnknown = 3;       // the snapshot does not cover its class: priced as absent
 inline constexpr uint8_t kMoveInUnpriced = 4;      // its class is not migrated (outside the active classes): no move
+inline constexpr uint8_t kMoveInDisk = 5;          // cold load from Tier::Disk: initial placement pays no RAM->VRAM move-in
 
 // The move from the bound layout into one candidate, before its first step. Weight objects only: KV, recurrent state
 // and pass objects are never missing here (their reload belongs to the walk and the return home). It holds no part of

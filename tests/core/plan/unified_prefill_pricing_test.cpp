@@ -1791,6 +1791,38 @@ void test_prefill_policy_wide_cache_keys() {
   check(p6.ok && !p6.cache_hit && planner.wide_cache_hits() == 2, "a changed seed cap misses");
 }
 
+// Tier 0 (Disk) cold load: when RuntimeStateSnapshot::weights_on_disk is true, every weight object is priced as
+// kMoveInDisk (zero RAM->VRAM move-in cost because load materializes directly Disk -> Final tier), and the wide
+// cache key isolates weights_on_disk=true from steady-state weights_on_disk=false solves.
+void test_weights_on_disk_zero_move_in_and_cache_key() {
+  Rig rig(0, 1500);
+  rig.req.state.budgets.device_bytes = 64 * kMiB;
+  rig.req.state.weights_on_disk = true;
+  UnifiedPlanner planner;
+
+  const UnifiedPlan p_disk = planner.plan(rig.req);
+  check(p_disk.ok && !p_disk.cache_hit, "weights_on_disk=true solves cleanly");
+  check(p_disk.move_in_ms == 0.0 && p_disk.move_in.ms == 0.0,
+        "weights_on_disk=true charges zero RAM->VRAM move-in cost (kMoveInDisk)");
+  check(!p_disk.resident_keys.empty(), "weights_on_disk=true still places resident weights on device");
+
+  // Switching to warm RAM (weights_on_disk=false) must miss the wide cache and price real move-in cost.
+  rig.req.state.weights_on_disk = false;
+  const UnifiedPlan p_ram = planner.plan(rig.req);
+  check(p_ram.ok && !p_ram.cache_hit && planner.wide_cache_hits() == 0,
+        "weights_on_disk=false misses the wide cache entry produced for weights_on_disk=true");
+  check(!p_ram.resident_keys.empty() && p_ram.move_in_ms > 0.0,
+        "weights_on_disk=false prices non-zero RAM->VRAM move-in cost for promoted resident weights");
+
+  // Returning to weights_on_disk=true hits the cached cold-load entry with zero move-in cost.
+  rig.req.state.weights_on_disk = true;
+  const UnifiedPlan p_disk2 = planner.plan(rig.req);
+  check(p_disk2.ok && p_disk2.cache_hit && planner.wide_cache_hits() == 1,
+        "weights_on_disk=true hits its own wide cache entry");
+  check(p_disk2.move_in_ms == 0.0 && p_disk2.move_in.ms == 0.0,
+        "cached weights_on_disk=true plan preserves zero move-in cost");
+}
+
 }  // namespace
 
 int main(int argc, char**) {
@@ -1814,5 +1846,6 @@ int main(int argc, char**) {
   test_prefill_policy_shared_budget_across_batches();
   test_prefill_policy_truncated_failure_not_proven();
   test_prefill_policy_wide_cache_keys();
+  test_weights_on_disk_zero_move_in_and_cache_key();
   return flyx::test::finish("unified_prefill_pricing_test");
 }

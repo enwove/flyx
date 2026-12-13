@@ -659,6 +659,11 @@ void test_initial_expert_placement() {
     load = plan::floor_plan(m);
     check(exec::place_initial_experts(m, pf, capacities, options, 2 * need, load) == 2,
           "two complete mappings fit exactly");
+    plan::WalkOptions packed = options;
+    packed.pack_resident_weights_in_pool = true;
+    load = plan::floor_plan(m);
+    check(exec::place_initial_experts(m, pf, capacities, packed, need, load) == 2,
+          "packed shared pool fits both 1024-byte groups inside one VMM granule");
   }
   pf.walk_plan.keep[1] = plan::Keep::streamed;
   ++src->objects[0].expert_first;

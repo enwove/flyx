@@ -101,6 +101,8 @@ struct RuntimeStateSnapshot {
   bool host_tiers_fixed = false;
   // The load delivered resident groups without host copies. Returning to decode must preserve that policy.
   bool single_copy_experts = false;
+  // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
+  bool weights_on_disk = false;
   std::unordered_set<uint64_t> fixed_host_pageable_keys;
   // Session-permanent resident weight keys (no host copy): must remain Keep::resident across every phase.
   std::unordered_set<uint64_t> session_resident_keys;
