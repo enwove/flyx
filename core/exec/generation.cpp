@@ -140,6 +140,13 @@ Generation::Progress Generation::advance(bool wait) {
   return phase_ == Phase::kDone ? Progress::kDone : busy ? Progress::kBusy : Progress::kWorked;
 }
 
+int request_kv_end(const Engine& engine, const GenerateRequest& request) {
+  const int ctx = engine.options().max_ctx;
+  const int prompt = int(std::min(request.prompt.size(), size_t(ctx)));
+  if (request.prefill_only) return prompt;
+  return prompt + std::min(ctx - prompt, output_limit(engine, request));
+}
+
 int request_capacity(const Engine& engine, const GenerateRequest& request) {
   const int ctx = engine.options().max_ctx;
   if (request.prompt.size() >= size_t(ctx)) return ctx;
@@ -2050,7 +2057,8 @@ bool publish_batch_decode_home(Session* const* sessions, size_t n, std::string* 
 }
 
 void Generation::unified_bind_session(int pos_begin) {
-  unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id()), unified_session_binding(*e_, *s_, pos_begin));
+  unified_loop_.bind(e_->make_unified_loop_context(s_->plan_session_id(), n_),
+                     unified_session_binding(*e_, *s_, pos_begin));
   unified_active_ = true;
   unified_prefill_pass_shape_ = {};
   unified_prefill_schedule_.clear();

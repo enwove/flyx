@@ -522,7 +522,11 @@ SessionPlan plan_for_capacity(const flyx_backend_api* api, flyx_bmodel* bm, cons
   SessionPlan short_plan{full.layout, {}, full.sizing_epoch};
   short_plan.layout.max_ctx = capacity;
   auto& size = short_plan.size;
+  if (api->kv_pool_usage) short_plan.layout.paged_kv = FLYX_PAGED_KV_SESSION;
   if (api->seq_size(bm, &short_plan.layout, &size) != 0) return full;
+  // Compare like-for-like leases. Full capacity already excludes shared pool pages.
+  if (api->kv_pool_usage && (size.paged || size.demand_device))
+    size.device = session_device_bill(size, true);
   if (full.layout.method == FLYX_KV_AUTO &&
       (std::min(size.strata_from, capacity) != std::min(full.size.strata_from, capacity) ||
        (capacity > full.size.strata_from && size.copies != full.size.copies))) return full;

@@ -122,9 +122,12 @@ bool asks_less_somewhere(const flyx_seq_size& off, const flyx_seq_size& owner) {
 // the paged K/V slots: the device part outside the paged pool, what such a session leases (plan::session_device_bill),
 // and the requested plan's K/V tiers (the resource plan's, which a dry build does not see).  Every other field is the
 // quote's own: its host bytes, which the leases take, and ABI 113's capacity and homes, which the transform never
-// touched.  A build in the session's own memory (OFF, or no slots) is the quote as it is: its tiers are the build's.
+// touched.  Linear demand buffers also use pool pages even when the session binds no manifest slots.
 flyx_seq_size loaded_view(flyx_seq_size quote, const flyx_seq_size& requested) {
-  if (!quote.paged) return quote;
+  if (!quote.paged) {
+    if (quote.demand_device) quote.device = plan::session_device_bill(quote, true);
+    return quote;
+  }
   if (quote.unpaged_device > 0) quote.device = quote.unpaged_device;
   quote.device_positions = requested.device_positions;
   quote.copies = requested.copies;

@@ -8361,6 +8361,44 @@ void test_demand_paged_resident_spans_and_vmm_demand_buf() {
     EXPECT(read_device_u32(static_cast<const uint8_t*>(base)) == magic);
   }
   EXPECT(tracker.load() == 0);
+
+  // A four-token index group has one pad slot. At 12 -> 13 tokens its
+  // four slots grow to five, crossing a page independently of the linear KV.
+  flyx_bmodel bm;
+  bm.paged.reset(new PagedRuntime(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false));
+  auto& pool = bm.paged->device_pool();
+  flyx_seq a, b;
+  a.session_id = 7;
+  b.session_id = 9;
+  bm.active_seqs = {&a, &b};
+  auto add_buffer = [&](flyx_seq& seq, int group, int pad) {
+    flyx_seq::DemandBufEntry d;
+    d.buf.reset(new VmmDemandBuf);
+    d.elem_stride = g / 4;
+    d.max_slots = 12;
+    d.group = group;
+    d.pad_slots = pad;
+    d.buf->reserve(-1, 3 * g, &seq.demand_live, "test shared demand", &pool);
+    seq.demand_bufs.push_back(std::move(d));
+  };
+  add_buffer(a, 4, 1);
+  add_buffer(a, 1, 0);
+  add_buffer(b, 1, 0);
+  flyx_kv_pool_usage usage{};
+  EXPECT(kv_pool_usage(&bm, a.session_id, 12, &usage) == 0);
+  EXPECT(usage.demand_target == 4 * g && usage.demand_live == 0 && pool.lent_bytes() == 0);
+  ensure_seq_demand_buffers(&a, 12, nullptr);
+  ensure_seq_demand_buffers(&b, 1, nullptr);
+  EXPECT(kv_pool_usage(&bm, a.session_id, 13, &usage) == 0);
+  EXPECT(usage.other_device == g && usage.demand_live == 4 * g && usage.demand_target == 5 * g);
+  EXPECT(pool.lent_bytes() == 5 * g);
+  ensure_seq_demand_buffers(&a, 13, nullptr);
+  EXPECT(kv_pool_usage(&bm, 0, 0, &usage) == 0 && usage.other_device == 6 * g);
+  EXPECT(shrink_seq_demand_buffers(&a, 0));
+  EXPECT(kv_pool_usage(&bm, b.session_id, 1, &usage) == 0);
+  EXPECT(usage.other_device == 0 && usage.demand_live == g && usage.demand_target == g);
+  EXPECT(shrink_seq_demand_buffers(&b, 0) && pool.lent_bytes() == 0);
+  bm.active_seqs.clear();
 }
 
 int main() {

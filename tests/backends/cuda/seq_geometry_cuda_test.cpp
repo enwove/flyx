@@ -207,6 +207,25 @@ int main(int argc, char** argv) {
         "no paged runtime: LIVE is OFF, nothing bound");
   check(own.size.paged == 0 && own.size.device == live.size.device && own.size.kv_cap == live.size.kv_cap,
         "OWNER before the objects exist: the same build, nothing bound");
+  if (vmm_supported() && !m->states.kv.empty()) {
+    // The tiny caches normally pair up for tiered storage. Give one a non-tiered
+    // head width for these dry quotes so its K and V use linear demand buffers.
+    auto& cache = m->states.kv.front();
+    const int saved_hd = cache.hd;
+    cache.hd = 512;
+    auto large = device;
+    large.max_ctx = 131072;
+    const auto full = geometry(api, m, large, FLYX_PAGED_KV_OFF);
+    large.demand_end = 127;
+    const auto short_quote = geometry(api, m, large, FLYX_PAGED_KV_OFF);
+    cache.hd = saved_hd;
+    check(full.rc == 0 && short_quote.rc == 0 &&
+              short_quote.size.demand_device > 0 && short_quote.size.demand_device < full.size.demand_device &&
+              short_quote.size.device == full.size.device &&
+              short_quote.size.unpaged_device == full.size.unpaged_device &&
+              short_quote.size.kv_cap == full.size.kv_cap,
+          "short active end reduces linear pages without changing capacity or fixed charges");
+  }
   int priced = 0;
   for (size_t i = 0; i < live.homes.size(); ++i) {
     const bool would_bind = live.homes[i] == FLYX_KV_HOME_ARENA && layers[i] == 1 && vmm_supported();

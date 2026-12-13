@@ -69,6 +69,12 @@ struct WorkBatch {
   std::optional<PrefillPassInputs> prefill_passes;
 
   int64_t post_ctx() const { return std::max<int64_t>(pos_begin + std::max(rows, 0), 1); }
+
+  // Both the manifest and linear VMM buffers must cover in-flight verification rows.
+  int64_t decode_demand_end(int64_t end) const {
+    const int64_t guard = std::max<int64_t>(2 * std::max(1 + round_width, widest_round_rows), 64);
+    return std::max<int64_t>(1, end) + guard;
+  }
 };
 
 // The shared weights one successful set_resource_plan bound resident on the device (never a seed or a plan's intent).

@@ -50,11 +50,10 @@ struct AllocationMockScope {
   bool active_ = true;
 };
 
-// The paged-owner scenario at the end of main: bills by build mode (OWNER small, OFF at a host bill no budget
-// leases), an OWNER build refused busy once an owner exists, and the owner's freeing remembered.
-bool paged_test_mode = false;    // mode bills apply (off: the plain bills above)
-bool paged_owner_huge = false;   // OWNER's bill huge too, OFF asking no less (a plain kBudget)
-bool paged_owner_made = false;
+// Scoped sessions share the pool. Any OFF quote or anonymous allocation is a regression.
+bool paged_owner_huge = false;
+int scoped_allocations = 0;
+int off_quotes = 0;
 constexpr uint64_t kHugeHost = uint64_t(1) << 60;
 
 int paged_bill(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* out) {
@@ -65,7 +64,8 @@ int paged_bill(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size* ou
   out->host = uint64_t(layout ? layout->max_ctx : 0) * host_per_position;
   out->host_mapped = out->host;
   out->paged = mode == FLYX_PAGED_KV_OWNER ? 1 : 0;
-  if (paged_test_mode && mode != FLYX_PAGED_KV_LIVE && (paged_owner_huge || mode == FLYX_PAGED_KV_OFF))
+  if (allocation_mock_armed.load() && mode == FLYX_PAGED_KV_OFF) ++off_quotes;
+  if (paged_owner_huge && mode == FLYX_PAGED_KV_SESSION)
     out->host = out->host_mapped = kHugeHost;
   return 0;
 }
@@ -78,19 +78,11 @@ int paged_geometry(flyx_bmodel* bm, const flyx_seq_layout* layout, flyx_seq_size
 }
 
 int paged_allocate(flyx_bmodel* model, const flyx_seq_layout* layout, flyx_seq** seq) {
-  // Like allocate below: load-time scratch sequences (OFF, through this delegate while the paged engine loads) must
-  // not touch the formal owner's state; only an armed formal request is busy-refused, or becomes the owner.
-  const bool formal = allocation_mock_armed.load();
-  if (formal && paged_test_mode && layout && layout->paged_kv == FLYX_PAGED_KV_OWNER && paged_owner_made)
-    return FLYX_ERR_BUSY;
-  const int rc = cpu->seq_new_in(model, layout, seq);
-  if (formal && rc == 0 && layout && layout->paged_kv == FLYX_PAGED_KV_OWNER) paged_owner_made = true;
-  return rc;
-}
-
-void paged_free(flyx_seq* seq) {
-  cpu->seq_free(seq);
-  paged_owner_made = false;
+  if (allocation_mock_armed.load()) {
+    if (!layout || !layout->session_id || layout->paged_kv != FLYX_PAGED_KV_SESSION) return -1;
+    ++scoped_allocations;
+  }
+  return cpu->seq_new_in(model, layout, seq);
 }
 
 // The geometry entry of the same adapter bill: a unified manifest load quotes a session through seq_kv_geometry,
@@ -343,16 +335,13 @@ int main(int argc, char** argv) {
           "a compatible snapshot carries the original prompt into the larger sequence");
   }
   {
-    // On the unified path with a resident paged owner, a second session builds OFF at a bill the budget cannot
-    // lease (kOffBudget, at OFF's bill): a qualified idle session serves it by reuse where the old code waited
-    // on the requested bill; with none qualified the request waits at the OFF bill with the idle session intact;
-    // an OWNER bill refused with no smaller OFF bill stays a plain kBudget (wait at the requested bill).
+    // Both sessions must use scoped page mappings. Under pressure protect active and
+    // selected histories, then release only the idle peer.
     host_per_position = 1;
     auto paged = *cpu;
     paged.seq_size = paged_bill;
     paged.seq_kv_geometry = paged_geometry;
     paged.seq_new_in = paged_allocate;
-    paged.seq_free = paged_free;
     flyx_test_delegate(&paged);
     EngineOptions opt;
     opt.backend = "test-host-kv";
@@ -361,35 +350,33 @@ int main(int argc, char** argv) {
     opt.plan_shadow = false;
     Engine paged_engine;
     if (!paged_engine.load(argv[1], opt, &err)) return 1;
-    AllocationMockScope allocation_mock;  // armed only after load: load scratch (OFF) must not become the owner
-    check(paged_engine.unified_loop_available(), "the paged-owner scenario runs on the unified path");
+    AllocationMockScope allocation_mock;
+    check(paged_engine.unified_loop_available(), "the shared KV scenario runs on the unified path");
     PrefixCache pool(&paged_engine, 2);
     const auto plan8 = paged_engine.plan_for_capacity(8);
     PrefixCache::Choice owner_choice;
     auto* owner = pool.acquire(plan8, {}, {}, &owner_choice, &err);
-    check(owner && paged_owner_made && pool.size() == 1, "the first session builds as the paged owner");
-    check(owner && !owner->kv_geometry(),
-          "the paged mock's load is no unified manifest load (no exact load): its session keeps the static sizing, "
-          "no bound K/V geometry");
-    paged_test_mode = true;
-    PrefixCache::Choice reuse_choice;
-    auto* reused = pool.acquire(plan8, {}, {}, &reuse_choice, &err);
-    check(reused == owner && !reuse_choice.pressure && pool.size() == 1,
-          "OFF over the budget reuses the qualified idle owner instead of waiting");
-    PrefixCache::Choice waiting;
-    const auto plan16 = paged_engine.plan_for_capacity(16);
-    auto* none = pool.acquire(plan16, {}, {}, &waiting, &err);
-    check(!none && waiting.pressure && waiting.need_host == kHugeHost && pool.size() == 1 &&
-              pool.slots().front().id == owner_choice.id,
-          "with no qualified idle session it waits at the OFF bill, the idle owner intact");
+    check(owner && scoped_allocations == 1 && pool.size() == 1, "first scoped session created");
+    PrefixCache::Choice second_choice;
+    auto* second = pool.acquire(plan8, {}, {}, &second_choice, &err);
+    check(owner && second && second != owner && pool.size() == 2 && scoped_allocations == 2 &&
+              owner->plan_session_id() != second->plan_session_id() && !off_quotes,
+          "the second session gets its own ID without an OFF quote");
+    if (owner && second && second != owner) {
+      second->set_in_use(true);
+      check(!pool.release_idle_prefix(owner) && pool.size() == 2, "pressure protects active and selected sessions");
+      second->set_in_use(false);
+      check(pool.release_idle_prefix(owner) && pool.size() == 1 && pool.slots().front().id == owner_choice.id,
+            "release the idle peer while keeping the incoming history");
+    }
     paged_owner_huge = true;
     PrefixCache::Choice plain;
     auto* refused = pool.acquire(plan8, {}, {}, &plain, &err);
     check(!refused && plain.pressure && plain.need_host == plan8.size.host && pool.size() == 1 &&
               pool.slots().front().id == owner_choice.id,
-          "an OWNER bill refused with no smaller OFF bill waits at the requested bill (plain kBudget)");
+          "fixed arena pressure waits without moving the selected history");
     paged_owner_huge = false;
-    paged_test_mode = false;
+    check(!off_quotes, "no private quote on a scoped session budget refusal");
     pool.clear();
     flyx_test_delegate(&delegated);
   }

@@ -1135,6 +1135,8 @@ void test_capacity_parity(const char* model) {
   GenerateRequest rq;
   rq.ignore_eos = true;
   rq.prompt.assign(820, 7);
+  check(request_kv_end(e, rq) == 868 && request_capacity(e, rq) == 5120,
+        "shared KV prices prompt plus default reply independently of the sequence tier");
   for (float temperature : {0.f, 0.85f}) {
     rq.sampling = SamplingParams{temperature, 0.9f, 16, 731};
     auto collect = [&](Session& s) {
@@ -1150,16 +1152,21 @@ void test_capacity_parity(const char* model) {
     Session standalone(&e), bounded(&e);
     const auto plan = e.plan_for_capacity(request_capacity(e, rq));
     if (!standalone.init(&err) || !bounded.init(plan, &err)) return check(false, err);
-    check(standalone.capacity() == options.max_ctx && bounded.capacity() == 5120 && plan.size.host == 0 &&
-              collect(standalone) == collect(bounded), "full and bounded cpu_ref generate identical token IDs");
+    check(standalone.capacity() == options.max_ctx && bounded.capacity() == 5120 &&
+              plan.size.host > 0 && plan.size.host < e.full_session().size.host,
+          "bounded cpu_ref bills only its smaller host allocation");
+    check(collect(standalone) == collect(bounded), "full and bounded cpu_ref generate identical token IDs");
   }
   rq.max_new_tokens = 6144 - int(rq.prompt.size());
+  check(request_kv_end(e, rq) == 6144, "KV admission leaves the physical guard to the planner");
   check(request_capacity(e, rq) == 7168, "exact half-step retains one aligned headroom allowance");
   ++rq.max_new_tokens;
   check(request_capacity(e, rq) == 9216, "one logical position over the half-step advances to the next tier");
   rq.max_new_tokens = INT32_MAX;
+  check(request_kv_end(e, rq) == options.max_ctx, "KV admission saturates before adding a large output limit");
   check(request_capacity(e, rq) == options.max_ctx, "wide prompt plus limit arithmetic saturates at model context");
   rq.prefill_only = true;
+  check(request_kv_end(e, rq) == int(rq.prompt.size()), "prewarm forecasts only the prompt");
   check(request_capacity(e, rq) == options.max_ctx, "prewarm reserves the requested follow-up envelope");
   rq.max_new_tokens = 0;
   rq.prompt.resize(4090);

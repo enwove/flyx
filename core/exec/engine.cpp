@@ -7220,30 +7220,58 @@ void debit_extra_arenas(plan::PrefillBudgets& budget, const flyx_seq_size& size,
 }
 }  // namespace
 
-bool Engine::fits_shared_kv(int end, uint64_t reuse, const std::vector<KvForecast>& running, KvForecast* incoming) {
+bool Engine::fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running,
+                            KvForecast* incoming, const plan::SessionPlan* requested) {
   *incoming = {};
-  if (!unified_manifest_load_ || !api_->other_session_bytes || !steady_decode_budgets_) return true;
+  if (!unified_manifest_load_ || !api_->kv_pool_usage || !steady_decode_budgets_) return true;
   std::lock_guard<std::recursive_mutex> lock(resource_plan_mu());
-  using Bytes = plan::PrefillBudgets;
-  auto held_except = [&](uint64_t id, Bytes& b) {
-    uint64_t pageable = 0;
-    if (api_->other_session_bytes(bm_, id, &b.device_bytes, &b.pinned_bytes, &pageable) != 0) return false;
-    b.ram_bytes = b.pinned_bytes + pageable;
-    return true;
-  };
-  Bytes all{}, held{};
-  if (!held_except(0, all) || !held_except(reuse, held)) return false;
-  // The difference between two snapshots is this member's live mapping. Never charge it twice.
+  const auto& plan_in = requested ? *requested : full_session_;
+  const bool continuing = reuse && reuse->capacity() >= plan_in.layout.max_ctx;
+  const uint64_t id = reuse ? reuse->plan_session_id() : 0;
+  auto work = make_unified_work_batch(1, 0, true);
+  work.max_ctx = continuing ? reuse->capacity() : plan_in.layout.max_ctx;
+  const int64_t demand_end = work.decode_demand_end(end);
+  flyx_kv_pool_usage all{}, current{};
+  if (api_->kv_pool_usage(bm_, 0, 0, &all) != 0) return false;
+  current = all;
+  if (id && api_->kv_pool_usage(bm_, id, demand_end, &current) != 0) return false;
+
+  interfaces::BoundModelTree bound;
+  if (continuing) {
+    bound.session.kv_geometry = reuse->kv_geometry();
+    incoming->demand_device = std::max(current.demand_live, current.demand_target);
+  } else if (work.max_ctx != full_session_.layout.max_ctx || plan_in.size.demand_device) {
+    // A short sequence can have different KV homes, index groups and arena thresholds.
+    // Quote its actual layout, at the requested end, without creating a sequence.
+    auto layout = plan_in.layout;
+    layout.paged_kv = FLYX_PAGED_KV_SESSION;
+    layout.demand_end = demand_end;
+    flyx_seq_size size{};
+    std::string why;
+    if (!query_seq_geometry(api_, bm_, layout, &size, &bound.session.kv_geometry, &why)) return false;
+    incoming->demand_device = size.demand_device;
+  } else {
+    bound.session.kv_geometry = load_kv_geometry_.get();
+  }
+  bound.session.context_cap = work.max_ctx;
+
+  plan::PrefillBudgets held{current.other_device, current.other_pinned,
+                            current.other_pinned + current.other_pageable};
+  auto add = [](uint64_t& total, uint64_t n) { total += std::min(UINT64_MAX - total, n); };
+  add(held.device_bytes, incoming->demand_device);
+  // A peer's physical pages are already in held. Only add the still-unmapped part
+  // of its forecast. Simulated peers at load have no session ID and no live pages.
   for (const auto& r : running) {
-    Bytes others{};
-    if (!held_except(r.session_id, others)) return false;
-    auto growth = [](uint64_t forecast, uint64_t total, uint64_t other) {
-      return forecast - std::min(forecast, total - std::min(total, other));
-    };
-    auto add = [](uint64_t& total, uint64_t n) { total += std::min(UINT64_MAX - total, n); };
-    add(held.device_bytes, growth(r.pages.device_bytes, all.device_bytes, others.device_bytes));
-    add(held.pinned_bytes, growth(r.pages.pinned_bytes, all.pinned_bytes, others.pinned_bytes));
-    add(held.ram_bytes, growth(r.pages.ram_bytes, all.ram_bytes, others.ram_bytes));
+    flyx_kv_pool_usage others = all;
+    if (r.session_id && api_->kv_pool_usage(bm_, r.session_id, 0, &others) != 0) return false;
+    auto difference = [](uint64_t a, uint64_t b) { return a - std::min(a, b); };
+    const uint64_t device = difference(all.other_device, others.other_device);
+    const uint64_t pinned = difference(all.other_pinned, others.other_pinned);
+    const uint64_t pageable = difference(all.other_pageable, others.other_pageable);
+    add(held.device_bytes, difference(r.pages.device_bytes, difference(device, others.demand_live)));
+    add(held.device_bytes, difference(r.demand_device, others.demand_live));
+    add(held.pinned_bytes, difference(r.pages.pinned_bytes, pinned));
+    add(held.ram_bytes, difference(r.pages.ram_bytes, pinned + pageable));
   }
   auto budget = *steady_decode_budgets_;
   debit_extra_arenas(budget, full_session_.size,
@@ -7260,10 +7288,8 @@ bool Engine::fits_shared_kv(int end, uint64_t reuse, const std::vector<KvForecas
 
   // The same sparse spans and placement choices as decode, including FP8 scales and draft copies.
   auto loop = make_unified_loop_context();
-  interfaces::BoundModelTree bound;
-  bound.session.kv_geometry = load_kv_geometry_.get();
   plan::PlanRequest request;
-  request.work = make_unified_work_batch(1, 0, true);
+  request.work = work;
   request.state = exec::snapshot_runtime_state(loop, request.work);
   request.state.budgets = budget;
   request.state.decode_budgets = budget;
@@ -15230,7 +15256,8 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const std::string& clean_b
 
   // 4. Query unpaged session size and skeleton memory to initialize Engine ledgers & budgets before phase=2.
   auto as_loaded_session = [&](flyx_seq_size sz) {
-    if (opt_.kv_gpu < 0 && sz.unpaged_device > 0) sz.device = sz.unpaged_device;
+    if (opt_.kv_gpu < 0 || (api_->kv_pool_usage && (sz.paged || sz.demand_device)))
+      sz.device = plan::session_device_bill(sz, true);
     if (sz.device_positions == INT32_MAX) sz.device_positions = opt_.max_ctx;
     return sz;
   };
@@ -17457,7 +17484,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     return what;
   };
   // Live arenas already reduce free memory. Charge only outstanding fixed arenas here.
-  // The walk prices the current session's pages and other_session_bytes covers its peers.
+  // The walk prices the current session's pages and kv_pool_usage covers its peers.
   exec::PendingSessions pending;
   if (api_->seq_size) {
     const exec::SessionCounts counts = session_counts();
@@ -18060,7 +18087,7 @@ bool Engine::unified_loop_available() const {
   return bm_ && model_ && flyx_backend_has_resource_plan(api_) && unified_manifest_ready_ && hardware_speeds_.valid();
 }
 
-exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id) {
+exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t prefill_end) {
   exec::LoopContext ctx;
   ctx.api = api_;
   ctx.bmodel = bm_;
@@ -18081,19 +18108,20 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id) {
       prefill_pass_rows_cap(backend_max_prefill_rows(), load_kv_geometry_.get().get());
   // Live memory adds the entire reusable pool back. Keep other sessions' mapped pages
   // out of that credit, including while a prefill is split into independently priced passes.
-  const auto available = [this, session_id](plan::PrefillBudgets b) {
-    if (!session_id || !api_->other_session_bytes) return b;
-    uint64_t device = 0, pinned = 0, pageable = 0;
-    if (api_->other_session_bytes(bm_, session_id, &device, &pinned, &pageable) != 0)
+  const auto available = [this, session_id](plan::PrefillBudgets b, int64_t end) {
+    if (!session_id || !api_->kv_pool_usage) return b;
+    flyx_kv_pool_usage usage{};
+    if (api_->kv_pool_usage(bm_, session_id, end, &usage) != 0)
       return plan::PrefillBudgets{1, 1, 1};
     // Zero is the solver's unlimited sentinel. An exhausted pool must still constrain a solve.
     auto deduct = [](uint64_t& room, uint64_t used) {
       if (room) room = room > used ? room - used : 1;
     };
-    deduct(b.device_bytes, device);
-    deduct(b.pinned_bytes, pinned);
-    deduct(b.ram_bytes, pinned);
-    deduct(b.ram_bytes, pageable);
+    deduct(b.device_bytes, usage.other_device);
+    deduct(b.device_bytes, std::max(usage.demand_live, usage.demand_target));
+    deduct(b.pinned_bytes, usage.other_pinned);
+    deduct(b.ram_bytes, usage.other_pinned);
+    deduct(b.ram_bytes, usage.other_pageable);
     return b;
   };
   ctx.snapshot_state = [this, snapshot_max_prefill_rows, available](const plan::WorkBatch& work) -> plan::RuntimeStateSnapshot {
@@ -18111,8 +18139,8 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id) {
     if (steady_decode_budgets_) {
       // Always provide the load-time steady decode budget for decode layout so wide prefill solves decode layout against the exact
       // decode budget (instant decode_layout_cache hit + exact transition cost) and steady decode never flaps on WDDM jitter.
-      st.decode_budgets = available(*steady_decode_budgets_);
-      if (api_->other_session_bytes)
+      st.decode_budgets = available(*steady_decode_budgets_, work.decode_demand_end(work.post_ctx()));
+      if (api_->kv_pool_usage)
         debit_extra_arenas(*st.decode_budgets, full_session_.size, ledger_.reservations("session"),
                            committed_sessions_.load(std::memory_order_acquire));
     }
@@ -18123,13 +18151,13 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id) {
       sh.rows = work.is_decode_round ? 0 : std::max(work.rows, 1);
       sh.pass_rows = sh.rows;
       plan::PrefillBudgets b;
-      if (prefill_budgets(sh, &b, nullptr)) st.budgets = available(b);
+      if (prefill_budgets(sh, &b, nullptr)) st.budgets = available(b, work.post_ctx());
     }
     return st;
   };
-  ctx.budget_for_shape = [this, available](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
+  ctx.budget_for_shape = [this, available, prefill_end](const plan::HandPlanShape& sh) -> std::optional<plan::PrefillBudgets> {
     plan::PrefillBudgets b;
-    if (prefill_budgets(sh, &b, nullptr)) return available(b);
+    if (prefill_budgets(sh, &b, nullptr)) return available(b, prefill_end);
     return std::nullopt;
   };
   ctx.build_manifest = [this](const interfaces::ManifestRequest& mr) { return build_adjusted_manifest(mr); };

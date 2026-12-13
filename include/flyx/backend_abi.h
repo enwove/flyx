@@ -144,7 +144,8 @@ extern "C" {
  * (rounded to granules), growing on demand as sequence position advances and releasing tail granules on reset/cut.
  * Objects absent from resident_spans keep whole-object [0, bytes) residency/host-backing. */
 /* ABI 116: session-scoped paged state and the bytes held outside a session's own plan. */
-#define FLYX_BACKEND_ABI_VERSION 116u
+/* ABI 117: quote linear demand for an end position and distinguish a session's pages from its peers. */
+#define FLYX_BACKEND_ABI_VERSION 117u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1855,6 +1856,7 @@ typedef struct {
   const int32_t* copy_host_per_cache;
   int32_t paged_kv; /* ABI 113: FLYX_PAGED_KV_* (0: LIVE, as a layout written before the field) */
   uint64_t session_id; /* 0 for the load template and anonymous probes, nonzero for live scoped sessions */
+  int64_t demand_end; /* seq_size only: quote demand_device at this token end (0 = full capacity). */
 } flyx_seq_layout;
 
 /* Where one of the target's K/V caches lives (ABI 113, flyx_backend_api::seq_kv_geometry); 0 is never written. */
@@ -1909,7 +1911,7 @@ typedef struct {
   int32_t paged;
   /* ABI 113: the target's K/V caches (the ABI 90 per-cache order), the entries seq_kv_geometry's homes take. */
   int32_t n_kv_home;
-  /* ABI 116: non-manifest VMM buffers at full length. Included in device, excluded from unpaged_device. */
+  /* ABI 116: non-manifest VMM buffers at demand_end. device still quotes full capacity. */
   uint64_t demand_device;
 } flyx_seq_size;
 
@@ -2377,6 +2379,14 @@ typedef struct {
   double compute_ms;
 } flyx_pass_telemetry;
 
+/* Mapped bytes unavailable to a session's manifest. Session 0 queries all live mappings.
+ * For a named session the walk accounts for its own manifest pages. Its other device
+ * buffers must be charged separately at max(demand_live, demand_target). */
+typedef struct {
+  uint64_t other_device, other_pinned, other_pageable;
+  uint64_t demand_live, demand_target;
+} flyx_kv_pool_usage;
+
 typedef struct flyx_backend_api {
   uint32_t abi_version;
   uint32_t struct_size;
@@ -2808,8 +2818,8 @@ typedef struct flyx_backend_api {
    * through this layer, a layout whose placement the backend ranks itself, a NULL m or out, n not the layer's expert
    * count, or a layer it does not know. */
   int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
-  /* Physical bytes in shared pools unavailable to this session's resource walk. */
-  int (*other_session_bytes)(flyx_bmodel* m, uint64_t session_id, uint64_t* device, uint64_t* pinned, uint64_t* pageable);
+  /* A read-only snapshot. end = 0 skips the projection. */
+  int (*kv_pool_usage)(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

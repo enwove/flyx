@@ -1105,8 +1105,6 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
-  // Device bytes currently committed by per-sequence demand-paged VMM buffers (IndexBuf / unpaged linear KvBuf).
-  std::atomic<size_t> seq_demand_dev_bytes{0};
   // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): sized by a decode publish,
   // given back before every executable publish, read with the pool above by memory() (flyx_memory_info::paged_device).
   std::atomic<size_t> pageable_stage_bytes{0};
@@ -1948,6 +1946,9 @@ struct flyx_seq {
     int pad_slots = 0;       // extra trailing slots beyond ceil(pos / group) (e.g. 1 for IndexBuf)
     bool zero_on_grow = false;
   };
+  // Declared before demand_bufs so their destructors can still debit this counter.
+  std::atomic<size_t> demand_live{0};
+  int64_t dry_demand_end = 0;
   std::vector<DemandBufEntry> demand_bufs;
   struct Mapped {
     unsigned long long va = 0, view = 0;
@@ -2595,6 +2596,7 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 // (flyx_seq::capture_only): its device arena takes one piece of physical memory where the driver maps memory.
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
+int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
 // homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes = nullptr);

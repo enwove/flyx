@@ -625,7 +625,7 @@ class Engine {
   // static sizing, even where the unified loop runs on it (the CPU reference backend's loads among them).
   bool unified_manifest_load() const { return unified_manifest_load_; }
   bool packed_experts_at_publish() const { return packed_experts_at_publish_; }
-  exec::LoopContext make_unified_loop_context(uint64_t session_id = 0);
+  exec::LoopContext make_unified_loop_context(uint64_t session_id = 0, int64_t prefill_end = 0);
   interfaces::ResourceManifest build_adjusted_manifest(const interfaces::ManifestRequest& req) const;
   void record_backend_object_bytes(const plan::FlatResourcePlan& flat, const std::vector<uint64_t>& actual_bytes);
   void fill_kv_indexer_policy(bool* kv_draft_out, std::optional<bool>* force_kv_indexed_out) const;
@@ -792,8 +792,10 @@ class Engine {
   struct KvForecast {
     uint64_t session_id = 0;
     plan::PrefillBudgets pages{};
+    uint64_t demand_device = 0;  // linear buffers outside the manifest
   };
-  bool fits_shared_kv(int end, uint64_t reuse, const std::vector<KvForecast>& running, KvForecast* incoming);
+  bool fits_shared_kv(int end, const Session* reuse, const std::vector<KvForecast>& running, KvForecast* incoming,
+                      const plan::SessionPlan* requested = nullptr);
   plan::SessionPlan plan_for_capacity(int capacity) const;
   // A session of `layout` with its bill (seq_size): another placement of the same caches for Session::relayout,
   // whose snapshots load across placements only.  So `layout` keeps the loaded sessions' method, its argument and

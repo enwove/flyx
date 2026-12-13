@@ -2751,14 +2751,7 @@ const flyx_backend_api kApi = {
     seq_kv_geometry,           // ABI 113: runtime/state.cpp, seq_size's dry build
     prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split, load-made 8-bit and decode-once floors
     expert_prior_scores,
-    [](flyx_bmodel* m, uint64_t session, uint64_t* device, uint64_t* pinned, uint64_t* pageable) {
-      if (!m || !device || !pinned || !pageable) return -1;
-      std::lock_guard<std::mutex> lock(m->prefill_mu);
-      *device = m->seq_demand_dev_bytes.load(std::memory_order_relaxed);
-      *pinned = *pageable = 0;
-      if (m->paged) m->paged->other_session_bytes(session, *device, *pinned, *pageable);
-      return 0;
-    },
+    kv_pool_usage,
 };
 
 }  // namespace flyx::cuda

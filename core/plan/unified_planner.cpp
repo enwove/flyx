@@ -769,8 +769,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   const int dec_rows = std::max(1, 1 + req.work.round_width);
   // Reserve physical KV granules through the current 4K context bucket (including in-flight speculative decode
   // headroom) so steady decode runs ~4K tokens per granule step with zero mid-bucket VMM churn or replans.
-  const int64_t growth_headroom = std::max<int64_t>(2 * std::max<int64_t>(dec_rows, req.work.widest_round_rows), 64);
-  const int64_t bucket_end = std::min<int64_t>(alloc_ctx, ctx_bucket_of(active_ctx + growth_headroom));
+  const int64_t bucket_end = std::min(alloc_ctx, ctx_bucket_of(req.work.decode_demand_end(active_ctx)));
   // The budgets the solve was given; home_b is what a candidate's residency packs against, short of the pageable
   // expert stage a first solve found its rounds need (solve_staged).
   const PrefillBudgets home_given = req.state.decode_budgets.value_or(req.state.budgets);

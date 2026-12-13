@@ -30,41 +30,59 @@ void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const n
 
 namespace flyx::cuda {
 
-void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream) {
-  if (!s || s->dry || s->demand_bufs.empty()) return;
-  const int64_t pos_end = std::max<int64_t>(active_end, 1);
-  for (auto& d : s->demand_bufs) {
-    if (!d.buf || d.elem_stride == 0 || d.max_slots <= 0) continue;
-    const int64_t slots =
-        std::min<int64_t>(d.max_slots, (pos_end + d.group - 1) / d.group + int64_t(d.pad_slots));
-    d.buf->ensure(size_t(slots) * d.elem_stride, d.zero_on_grow ? stream : nullptr);
+namespace {
+// Linear KV takes one slot per token. Grouped indexers also keep a trailing slot.
+// Dry admission, live projections and actual growth must round each buffer separately.
+size_t demand_bytes(int64_t end, size_t stride, int64_t max_slots, int group, int pad) {
+  if (end <= 0 || !stride || max_slots <= 0) return 0;
+  const int64_t slots = std::min(max_slots, (end - 1) / group + 1 + pad);
+  return size_t(slots) * stride;
+}
+
+size_t demand_bytes(const flyx_seq::DemandBufEntry& d, int64_t end) {
+  return demand_bytes(end, d.elem_stride, d.max_slots, d.group, d.pad_slots);
+}
+}  // namespace
+
+int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out) {
+  if (!m || !out || end < 0) return -1;
+  *out = {};
+  std::lock_guard<std::mutex> lock(m->prefill_mu);
+  if (m->paged)
+    m->paged->other_session_bytes(session_id, out->other_device, out->other_pinned, out->other_pageable);
+  std::lock_guard<std::mutex> sequences(m->active_seqs_mu);
+  for (const auto* seq : m->active_seqs) {
+    const size_t live = seq->demand_live.load(std::memory_order_relaxed);
+    if (!session_id || seq->session_id != session_id) {
+      out->other_device += live;
+      continue;
+    }
+    out->demand_live = live;
+    if (end > 0)
+      for (const auto& d : seq->demand_bufs)
+        out->demand_target += vmm::round_up(demand_bytes(d, end), d.buf->granule());
   }
+  return 0;
+}
+
+void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream) {
+  if (!s || s->dry) return;
+  for (auto& d : s->demand_bufs)
+    d.buf->ensure(demand_bytes(d, std::max<int64_t>(active_end, 1)), d.zero_on_grow ? stream : nullptr);
 }
 
 bool would_shrink_seq_demand_buffers(const flyx_seq* s, int64_t active_pos) {
-  if (!s || s->dry || s->demand_bufs.empty()) return false;
-  for (const auto& d : s->demand_bufs) {
-    if (!d.buf || d.elem_stride == 0 || d.max_slots <= 0) continue;
-    const int64_t keep_slots =
-        active_pos <= 0 ? 0
-                        : std::min<int64_t>(d.max_slots,
-                                            (active_pos + d.group - 1) / d.group + int64_t(d.pad_slots));
-    if (d.buf->would_shrink(size_t(keep_slots) * d.elem_stride)) return true;
-  }
+  if (!s || s->dry) return false;
+  for (const auto& d : s->demand_bufs)
+    if (d.buf->would_shrink(demand_bytes(d, active_pos))) return true;
   return false;
 }
 
 bool shrink_seq_demand_buffers(flyx_seq* s, int64_t active_pos) {
-  if (!s || s->dry || s->demand_bufs.empty()) return false;
+  if (!s || s->dry) return false;
   bool any = false;
-  for (auto& d : s->demand_bufs) {
-    if (!d.buf || d.elem_stride == 0 || d.max_slots <= 0) continue;
-    const int64_t keep_slots =
-        active_pos <= 0 ? 0
-                        : std::min<int64_t>(d.max_slots,
-                                            (active_pos + d.group - 1) / d.group + int64_t(d.pad_slots));
-    if (d.buf->shrink(size_t(keep_slots) * d.elem_stride)) any = true;
-  }
+  for (auto& d : s->demand_bufs)
+    if (d.buf->shrink(demand_bytes(d, active_pos))) any = true;
   return any;
 }
 
@@ -2829,6 +2847,7 @@ int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_
   flyx_seq s;
   if (!take_method(m, layout, &s)) return fail("a K/V layout this backend does not read");
   s.dry = true;
+  s.dry_demand_end = layout->demand_end;
   // Dry quotes use the load template independently of the number of live sessions.
   bool busy = false;
   if (!layout->session_id && layout->paged_kv == FLYX_PAGED_KV_LIVE) {
@@ -3555,12 +3574,15 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     if (s->dry) {
       const size_t mapped = vmm::round_up(total, demand_gran);
       s->dry_bytes = size_add(s->dry_bytes, mapped);
-      s->dry_demand_bytes = size_add(s->dry_demand_bytes, mapped);
+      const size_t active = s->dry_demand_end > 0
+          ? demand_bytes(s->dry_demand_end, elem_stride, max_slots, std::max(1, group), pad_slots)
+          : total;
+      s->dry_demand_bytes = size_add(s->dry_demand_bytes, vmm::round_up(active, demand_gran));
       return reinterpret_cast<void*>(uintptr_t(256));
     }
     flyx_seq::DemandBufEntry entry;
     entry.buf.reset(new VmmDemandBuf());
-    void* ptr = entry.buf->reserve(/*device=*/-1, total, &const_cast<flyx_bmodel*>(m)->seq_demand_dev_bytes,
+    void* ptr = entry.buf->reserve(/*device=*/-1, total, &s->demand_live,
                                    audit_name, m->paged ? &m->paged->device_pool() : nullptr);
     entry.elem_stride = elem_stride;
     entry.max_slots = max_slots;

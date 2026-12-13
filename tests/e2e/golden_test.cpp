@@ -340,10 +340,10 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
   std::vector<flyx_seq*> seqs;
   std::vector<Session*> members;
   auto pool_bytes = [&](uint64_t except = 0) {
-    uint64_t dev = 0, pinned = 0, pageable = 0;
-    check(api->other_session_bytes && api->other_session_bytes(e->bmodel(), except, &dev, &pinned, &pageable) == 0,
+    flyx_kv_pool_usage usage{};
+    check(api->kv_pool_usage && api->kv_pool_usage(e->bmodel(), except, 0, &usage) == 0,
           what + ": session page accounting query");
-    return dev + pinned + pageable;
+    return usage.other_device + usage.other_pinned + usage.other_pageable;
   };
   if (permuted) {
     // Create the second member first. Neither creation nor preparation order selects an owner.
@@ -379,8 +379,12 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
     if (!scoped) return;
     check(pool_bytes() == 0, what + ": empty sessions reserve addresses without committing KV pages");
     Engine::KvForecast next{}, full{};
+    full.demand_device = UINT64_MAX;
+    check(!e->fits_shared_kv(128, nullptr, {full}, &next) && pool_bytes() == 0,
+          what + ": unmapped linear growth of a running peer consumes admission budget");
+    full = {};
     full.pages.device_bytes = UINT64_MAX;
-    check(!e->fits_shared_kv(128, 0, {full}, &next) && e->fits_shared_kv(128, 0, {}, &next) &&
+    check(!e->fits_shared_kv(128, nullptr, {full}, &next) && e->fits_shared_kv(128, nullptr, {}, &next) &&
               next.pages.device_bytes + next.pages.ram_bytes > 0 && pool_bytes() == 0,
           what + ": admission waits on pressure and never maps its forecast");
     for (size_t i = 0; i < n; ++i) gen(*alone[i], prompts[i], 1);  // at the end of its prompt, its first token next
@@ -388,6 +392,8 @@ void batch_rounds(Engine* e, const std::vector<std::vector<int32_t>>& prompts, c
     for (size_t i = 2; i < n; ++i) gen(*together[i], prompts[i], 1);
     gen(*together[0], prompts[0], 1);
     const uint64_t all = pool_bytes();
+    check(e->fits_shared_kv(128, alone.front().get(), {}, &next) && pool_bytes() == all,
+          what + ": forecasting an existing prefix leaves every mapping intact");
     for (auto id : ids)
       check(pool_bytes(id) < all, what + ": every active session holds separate physical pages");
   } else {

@@ -207,12 +207,12 @@ bool Scheduler::load(std::string* err) {
     return false;
   }
   int full_context = std::min(wanted, e->sessions_that_fit());
-  if (e->api()->other_session_bytes && full_context > 1) {
+  if (e->api()->kv_pool_usage && full_context > 1) {
     // A capacity estimate for telemetry, not a reservation. No pages are mapped by these walks.
     std::vector<Engine::KvForecast> full;
     Engine::KvForecast next;
     while (int(full.size()) < full_context &&
-           e->fits_shared_kv(e->options().max_ctx, 0, full, &next))
+           e->fits_shared_kv(e->options().max_ctx, nullptr, full, &next))
       full.push_back(next);
     full_context = int(full.size());
   }
@@ -816,16 +816,17 @@ Scheduler::Start Scheduler::start(const std::shared_ptr<Job>& job, std::unique_p
     }
     plan = max_sessions_ == 1 ? engine_->full_session() : engine_->plan_for_capacity(needed);
   }
-  if (max_sessions_ > 1 && engine_->api()->other_session_bytes) {
+  if (max_sessions_ > 1 && engine_->api()->kv_pool_usage) {
     std::vector<Engine::KvForecast> active;
     for (const auto& task : running_) {
       auto forecast = task->growth;
       forecast.session_id = task->session->plan_session_id();
       active.push_back(forecast);
     }
-    const int end = request_capacity(*engine_, gen);
-    const uint64_t reuse = history ? history->plan_session_id() : 0;
-    while (!engine_->fits_shared_kv(end, reuse, active, &r->growth)) {
+    // The sequence capacity includes promotion tiers and guard rows. Only the
+    // logical end drives page demand. The planner adds its verification guard once.
+    const int end = request_kv_end(*engine_, gen);
+    while (!engine_->fits_shared_kv(end, history, active, &r->growth, &plan)) {
       if (prefix_cache_->release_idle_prefix(history)) continue;
       // Admission holds no pages. Existing requests can finish and wake the queue; admit()
       // refuses immediately when nobody can free space.
