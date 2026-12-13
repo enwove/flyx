@@ -14912,6 +14912,14 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
 #endif
 
 namespace {
+int64_t explicit_pinned_mb(const EngineOptions& opt) {
+  const auto value = interfaces::backend_opt_get(opt.backend_options, "pinned_host_mb");
+  if (value.empty()) return -1;
+  char* end = nullptr;
+  const auto mb = std::strtoll(value.c_str(), &end, 10);
+  return end && *end == '\0' && mb >= 0 ? mb : -1;
+}
+
 // Check typed options and effective backend options (environment first, last key wins).
 std::string unsupported_load_option(const EngineOptions& opt) {
   const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
@@ -15982,7 +15990,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
       for (const auto& lr : pre_decode_plan.layers) {
         default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
       }
-      for (uint64_t k : pre_decode_plan.host_read_keys) session_pinned_keys_.insert(k);
+      pre_decode_plan.update_pinned_reads(session_pinned_keys_);
       for (uint64_t k : pre_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
     }
   }
@@ -16135,12 +16143,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   load.row_results = (resource_active_classes_mask_ & (1u << uint32_t(FLYX_RES_OBJ_ROW_RESULT))) != 0;
   load.feature_taps = (resource_active_classes_mask_ & (1u << uint32_t(FLYX_RES_OBJ_FEATURE_TAP))) != 0;
   load.allow_promotion = calibrate_after_pack;
-  if (const std::string pin_mb_str = interfaces::backend_opt_get(opt_.backend_options, "pinned_host_mb");
-      !pin_mb_str.empty()) {
-    char* end = nullptr;
-    const long long mb = std::strtoll(pin_mb_str.c_str(), &end, 10);
-    if (end && *end == '\0' && mb >= 0) load.explicit_pinned_mb = int64_t(mb);
-  }
+  load.explicit_pinned_mb = explicit_pinned_mb(opt_);
   load.hand = hand_placement ? &*hand_placement : nullptr;
   session_resident_keys_.clear();
   std::optional<plan::UnifiedPlan> first_prefill;
@@ -16292,7 +16295,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
           default_resource_layers_.push_back({lr.dense_on_device, lr.resident_experts});
         }
       }
-      for (uint64_t k : load_decode_plan.host_read_keys) session_pinned_keys_.insert(k);
+      load_decode_plan.update_pinned_reads(session_pinned_keys_);
       for (uint64_t k : load_decode_plan.off_gpu_keys) decode_off_gpu_keys_.insert(k);
       plan_allocator_.seed_session_keys(session_pinned_keys_, decode_off_gpu_keys_);
     }
@@ -16813,7 +16816,7 @@ bool Engine::publish_decode_resource_plan(std::span<const LayerShape> layers, st
   }
   std::vector<uint64_t> host_read_keys;
   for (const auto& o : manifest.objects) {
-    if (wp.keep[size_t(o.id)] == plan::Keep::host_read) {
+    if (wp.keep[size_t(o.id)] == plan::Keep::host_read && !plan::pageable_host_read(wp, size_t(o.id))) {
       const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
       session_pinned_keys_.insert(k);
       host_read_keys.push_back(k);
@@ -17415,6 +17418,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     take(&in.live_paged_host_bytes, 0);
   }
   *out = plan::compute_prefill_budgets(in);
+  out->pinned_bytes = plan::pinned_budget_limit(out->pinned_bytes, explicit_pinned_mb(opt_));
   return true;
 }
 
@@ -17912,6 +17916,7 @@ exec::LoopContext Engine::make_unified_loop_context(uint64_t session_id, int64_t
     st.active_classes_mask = resource_active_classes_mask_;
     st.vmm_cost = resource_vmm_cost_;
     st.max_prefill_rows = snapshot_max_prefill_rows;
+    st.pageable_weights_only = explicit_pinned_mb(opt_) == 0;
     st.min_shape_rows = 512;
     st.allow_layer_by_layer = (api_ && api_->prefill_workspace != nullptr);
     st.include_lent_in_arena = true;

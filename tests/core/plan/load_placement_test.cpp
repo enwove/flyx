@@ -204,6 +204,16 @@ void test_decode_keys() {
   keys = plan::load_decode_keys(f.manifest, walk, nullptr);
   check(keys.pinned.size() == 1 && keys.pinned.count(hot) && keys.off_gpu == keys.pinned,
         "an explicit layout keeps the requested group on the device");
+  walk.host_tier = {FLYX_RES_HOST_NONE, FLYX_RES_HOST_PAGEABLE};
+  keys = plan::load_decode_keys(f.manifest, walk, nullptr);
+  check(keys.pinned.empty() && keys.off_gpu.count(hot), "staged host reads are off-device without requiring pins");
+  plan::UnifiedPlan decode;
+  decode.manifest = std::make_shared<ResourceManifest>(f.manifest);
+  decode.walk_plan = walk;
+  decode.host_read_keys.insert(hot);
+  f.pinned.insert(hot);
+  decode.update_pinned_reads(f.pinned);
+  check(f.pinned.empty(), "a final spill clears the preliminary decode pin");
 }
 
 void test_fixed_residents() {
@@ -320,6 +330,14 @@ void test_host_tiers() {
   r = f.solve();
   check(r.error.empty() && r.walk.host_peak_bytes <= f.input.budgets.pinned_bytes && r.spilled &&
             r.pinned.size() + r.pageable.size() == f.pinned.size(), "hard pinned cap updates the published key sets");
+  f.input.explicit_pinned_mb = 24;
+  r = f.solve();
+  check(r.error.empty() && r.walk.host_peak_bytes <= 24 * MiB && r.pageable.size() >= 6,
+        "protected decode keys cannot relax an explicit pinned limit to the larger system budget: " + r.error);
+  check(plan::load_prefill_solve_budgets(f.input, {}).pinned_bytes == 24 * MiB &&
+            plan::pinned_budget_limit(10 * MiB, 24) == 10 * MiB,
+        "the same model cap applies to unknown capacity and cannot enlarge a smaller system quote");
+  f.input.explicit_pinned_mb = -1;
   f.input.budgets.ram_bytes = 1;
   r = f.solve();
   check(r.error.find("RAM") != std::string::npos && f.pinned.size() == 12,

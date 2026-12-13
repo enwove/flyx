@@ -196,7 +196,7 @@ LoadDecodeKeys load_decode_keys(const ResourceManifest& manifest, WalkPlan walk,
   LoadDecodeKeys keys;
   for (const auto& o : manifest.objects) {
     const auto keep = walk.keep[size_t(o.id)];
-    if (keep == Keep::host_read) keys.pinned.insert(key(o));
+    if (keep == Keep::host_read && !pageable_host_read(walk, size_t(o.id))) keys.pinned.insert(key(o));
     if (weight(o.kind) && keep != Keep::resident) keys.off_gpu.insert(key(o));
   }
   return keys;
@@ -241,7 +241,14 @@ std::unordered_set<uint64_t> load_resident_keys(const LoadPlacementInput& in) {
   return keys;
 }
 
+uint64_t pinned_budget_limit(uint64_t available, int64_t explicit_mb) {
+  if (explicit_mb <= 0 || uint64_t(explicit_mb) > (UINT64_MAX >> 20)) return available;
+  const uint64_t cap = uint64_t(explicit_mb) << 20;
+  return available ? std::min(available, cap) : cap;
+}
+
 PrefillBudgets load_prefill_solve_budgets(const LoadPlacementInput& in, PrefillBudgets b) {
+  b.pinned_bytes = pinned_budget_limit(b.pinned_bytes, in.explicit_pinned_mb);
   const uint64_t mib = 1ull << 20;
   // Reserve headroom for Phase-2 runtime host pools (TransferEngine wc_ring ~256 MiB + host tables) and wider
   // post-load serving passes (stage_ring / feature_taps / row_results) before freezing host tiers at load.
@@ -479,13 +486,9 @@ void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, bool allow_pro
   // The next publication needs scratch for carried rows, tap writes or just staging rings.
   const uint64_t mib = 1ull << 20;
   const uint64_t reserve = (in.row_results ? (in.max_ctx >= 65536 ? 3584 : 2560) : in.feature_taps ? 1024 : 512) * mib;
-  uint64_t target = b.pinned_bytes
-                        ? (b.pinned_bytes > reserve ? b.pinned_bytes - reserve : b.pinned_bytes * 3 / 4)
-                        : (uint64_t(in.explicit_pinned_mb) * mib);
-  if (in.explicit_pinned_mb > 0) target = std::min(target, uint64_t(in.explicit_pinned_mb) * mib);
+  const uint64_t target = b.pinned_bytes > reserve ? b.pinned_bytes - reserve : b.pinned_bytes * 3 / 4;
   const uint64_t direct_reserve = std::max(reserve, 1536 * mib);
-  uint64_t direct = b.pinned_bytes > direct_reserve ? b.pinned_bytes - direct_reserve : target;
-  if (in.explicit_pinned_mb > 0) direct = std::min(direct, target);
+  const uint64_t direct = b.pinned_bytes > direct_reserve ? b.pinned_bytes - direct_reserve : target;
   PrefillBudgets host_budgets = b;
   host_budgets.device_bytes = 0;
   if (out.walk.host_peak_bytes <= std::min(target, direct) &&
@@ -498,8 +501,10 @@ void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, bool allow_pro
 }
 }  // namespace
 
-LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unordered_set<uint64_t>& residents,
+LoadPlacement plan_load_placement(const LoadPlacementInput& input, const std::unordered_set<uint64_t>& residents,
                                   const UnifiedPlan* first_prefill, uint64_t prefill_device_room) {
+  auto in = input;
+  in.budgets.pinned_bytes = pinned_budget_limit(in.budgets.pinned_bytes, in.explicit_pinned_mb);
   LoadPlacement out;
   out.pinned = in.pinned;
   out.plan = initial_walk(in, residents);
@@ -571,11 +576,7 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
           }
         }
       }
-      uint64_t pin_cap = in.budgets.pinned_bytes;
-      if (in.explicit_pinned_mb > 0) {
-        const uint64_t exp_cap = uint64_t(in.explicit_pinned_mb) << 20;
-        pin_cap = pin_cap ? std::min(pin_cap, exp_cap) : exp_cap;
-      }
+      const uint64_t pin_cap = in.budgets.pinned_bytes;
       projected_host_tiers =
           (in.explicit_pinned_mb == 0) || (has_src_tiers && (pin_cap == 0 || weight_pinned_bytes <= pin_cap));
       if (projected_host_tiers) {

@@ -209,6 +209,81 @@ void test_routed_split() {
   check(quote.shared_cpu_ns == 150000 && quote.shared_gpu_ns == 4000000, "quote the measured worker count");
 }
 
+void test_split_after_spill() {
+  HardwareSpeeds sp = cpu_favoured_speeds();
+  sp.cold_layer_caps.assign(kLayers, kAll);
+  for (bool force : {false, true}) {
+    for (int pin_mb : {64, 192, 256, 8192}) {
+      UnifiedPlanner planner;
+      auto req = decode_request(&sp, kTightDevice, force);
+      req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
+      const UnifiedPlan p = planner.solve_decode_layout(req, 1024, false);
+      check(p.ok && p.manifest, "decode with a constrained pinned tier");
+      if (!p.ok || !p.manifest) continue;
+      const auto& w = p.walk_plan;
+      const auto t = targets_of(p);
+      int pinned[kLayers] = {};
+      int staged = 0;
+      for (const auto& o : p.manifest->objects) {
+        if (o.kind != ObjectKind::expert_group || w.keep[o.id] != Keep::host_read) continue;
+        if (w.host_tier[o.id] == FLYX_RES_HOST_PINNED) {
+          ++pinned[o.owner.index];
+        } else {
+          ++staged;
+          check(w.compute_target[o.id] == FLYX_RES_COMPUTE_GPU_HOST_READ, "pageable groups stage for the GPU");
+        }
+      }
+      int eligible = 0;
+      for (int l = 0; l < kLayers; ++l) {
+        eligible += pinned[l];
+        const bool priced = size_t(l) < w.cold_splits.size() && w.cold_splits[l].gpu_read_ns;
+        check(priced == (!force && t.cpu[l] > 0), "only layers with automatic CPU work publish prices");
+        check(force ? t.cpu[l] == pinned[l] : t.cpu[l] <= pinned[l], "CPU targets respect final host tiers");
+      }
+      if (pin_mb == 64) check(!eligible && staged && w.cold_splits.empty(), "full spill drops every split");
+      if (pin_mb == 192 || pin_mb == 256) check(eligible && staged, "partial spill exercises both tiers");
+      if (pin_mb == 8192) check(eligible && !staged, "unconstrained baseline");
+    }
+  }
+}
+
+void test_zero_pin_limit() {
+  HardwareSpeeds sp = cpu_favoured_speeds();
+  sp.cold_layer_caps.assign(kLayers, kAll);
+  UnifiedPlanner planner;
+  auto req = decode_request(&sp, 800ull << 20, true);
+  auto baseline = planner.solve_decode_layout(req, 1024, true);
+  check(baseline.ok && !baseline.host_compute_keys.empty(), "baseline can use the CPU");
+  req.state.pageable_weights_only = true;
+  auto p = planner.solve_decode_layout(req, 1024, true);
+  check(p.ok && p.manifest && !p.host_read_keys.empty() && p.host_compute_keys.empty() &&
+            p.walk_plan.cold_splits.empty(), "zero pin limit overrides cached and forced CPU placement: " + p.error);
+  if (!p.ok || !p.manifest) return;
+  for (const auto& o : p.manifest->objects) {
+    if (o.kind == ObjectKind::expert_group && p.walk_plan.keep[o.id] == Keep::host_read)
+      check(pageable_host_read(p.walk_plan, o.id), "zero pin limit keeps all cold groups pageable");
+  }
+}
+
+void test_pageable_pricing() {
+  auto cost = [](double stage_rate, bool allow_cpu, int pin_mb) {
+    HardwareSpeeds sp = cpu_favoured_speeds();
+    sp.cold_layer_caps.assign(kLayers, kAll);
+    sp.stage_bytes_per_ms = stage_rate;
+    auto req = decode_request(&sp, kTightDevice, false);
+    req.work.allow_host_compute = allow_cpu;
+    req.state.budgets.pinned_bytes = uint64_t(pin_mb) << 20;
+    UnifiedPlanner planner;
+    const auto p = planner.solve_decode_layout(req, 1024, false);
+    check(p.ok && p.exec_ms > 0, "priced a decode round");
+    return p.exec_ms;
+  };
+  const double spilled = cost(2e6, true, 64);
+  check(spilled == cost(2e6, false, 64), "a fully staged layer cannot incur an extra CPU split charge");
+  check(spilled < cost(1e6, true, 64), "pageable slabs pay the staged transfer rate");
+  check(cost(2e6, true, 8192) == cost(1e6, true, 8192), "pinned expert groups do not pay for staging");
+}
+
 void test_planner_mixed_caps() {
   // Layer 0 eligible for everything, layer 1 executable but not exact, layer 2 nothing on the CPU.
   HardwareSpeeds sp = cpu_favoured_speeds();
@@ -376,6 +451,9 @@ void test_registry_reads_caps_first() {
 int main() {
   test_speeds_rules();
   test_routed_split();
+  test_split_after_spill();
+  test_zero_pin_limit();
+  test_pageable_pricing();
   test_planner_mixed_caps();
   test_planner_missing_caps_and_evidence();
   test_planner_all_resident();

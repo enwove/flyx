@@ -38,6 +38,9 @@ void set_load_reservation(flyx_resource_plan& result, const LoadReservation* han
 
 int64_t load_decode_context(int max_ctx);
 
+// A positive model limit can only tighten a system quote. Zero forces pageable weights separately.
+uint64_t pinned_budget_limit(uint64_t available, int64_t explicit_mb);
+
 size_t place_initial_experts(const interfaces::ResourceManifest& load, const UnifiedPlan& prefill,
                              const std::unordered_map<uint64_t, uint64_t>& capacity,
                              const WalkOptions& options, uint64_t device_room, WalkPlan& placement);

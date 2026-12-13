@@ -105,6 +105,12 @@ struct RuntimeStateSnapshot {
   bool include_lent_in_arena = true;
   uint64_t held_granule_bytes = 2ull << 20;
   bool host_tiers_fixed = false;
+  // A zero weight pin limit still leaves room for transfer rings, KV and session state.
+  bool pageable_weights_only = false;
+  bool weight_tiers_fixed() const { return host_tiers_fixed || pageable_weights_only; }
+  bool pageable_weight(uint64_t key) const {
+    return pageable_weights_only || (host_tiers_fixed && fixed_host_pageable_keys.count(key) != 0);
+  }
   // The load delivered resident groups without host copies. Returning to decode must preserve that policy.
   bool single_copy_experts = false;
   // True during initial cold load when weights reside on Tier::Disk before first materialization (zero move-in bias).
@@ -155,6 +161,8 @@ struct UnifiedPlan {
   std::vector<interfaces::ObjectLocation> object_locations;
   std::unordered_set<uint64_t> resident_keys;
   std::unordered_set<uint64_t> host_read_keys;
+  // Only direct reads require a pinned copy in other phases. A spill cancels an earlier pin.
+  void update_pinned_reads(std::unordered_set<uint64_t>& pinned) const;
   std::unordered_set<uint64_t> host_compute_keys;
   std::unordered_set<uint64_t> off_gpu_keys;
   uint64_t held_peak_bytes = 0;
@@ -362,6 +370,7 @@ class UnifiedPlanner {
     bool allow_host_compute = false;
     bool force_host_compute = false;
     bool host_tiers_fixed = false;
+    bool pageable_weights_only = false;
     bool single_copy_experts = false;
     int round_width = 0;
     int widest_round_rows = 0;  // the rounds a pageable expert stage is priced for (WorkBatch::widest_round_rows)

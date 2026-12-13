@@ -222,7 +222,7 @@ uint64_t wide_constraints_hash(const PlanRequest& req) {
                        (uint64_t(st.allow_layer_by_layer) << 2) | (uint64_t(req.work.allow_host_compute) << 3) |
                        (uint64_t(req.work.force_host_compute) << 4) | (uint64_t(st.decode_budgets.has_value()) << 5) |
                        (uint64_t(st.vmm_cost.has_value()) << 6) | (uint64_t(st.single_copy_experts) << 7) |
-                       (uint64_t(st.weights_on_disk) << 8));
+                       (uint64_t(st.weights_on_disk) << 8) | (uint64_t(st.pageable_weights_only) << 9));
   h = fnv1a_mix(h, uint64_t(int64_t(st.max_prefill_rows)));
   h = fnv1a_mix(h, uint64_t(int64_t(st.min_shape_rows)));
   h = fnv1a_mix(h, st.held_granule_bytes);
@@ -706,7 +706,8 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, uint64_t(k.kv_fp8) | (uint64_t(k.kv_draft) << 1) | (uint64_t(k.speculation) << 2) |
                        (uint64_t(k.allow_host_compute) << 3) | (uint64_t(k.force_kv_indexed_mode) << 4) |
                        (uint64_t(k.prev_kv_indexed) << 6) | (uint64_t(k.force_host_compute) << 7) |
-                       (uint64_t(k.host_tiers_fixed) << 8) | (uint64_t(k.single_copy_experts) << 9));
+                       (uint64_t(k.host_tiers_fixed) << 8) | (uint64_t(k.single_copy_experts) << 9) |
+                       (uint64_t(k.pageable_weights_only) << 10));
   h = fnv1a_mix(h, uint64_t(k.round_width));
   h = fnv1a_mix(h, uint64_t(uint32_t(k.widest_round_rows)));
   h = fnv1a_mix(h, uint64_t(k.expert_group_size));
@@ -753,6 +754,13 @@ void UnifiedPlanner::clear_cache() {
   decode_layout_cache_.clear();
   wide_cache_.clear();
   kv_geometries_.clear();
+}
+
+void UnifiedPlan::update_pinned_reads(std::unordered_set<uint64_t>& pinned) const {
+  pinned.insert(host_read_keys.begin(), host_read_keys.end());
+  if (!manifest) return;
+  for (const auto& o : manifest->objects)
+    if (pageable_host_read(walk_plan, size_t(o.id))) pinned.erase(object_key_of(o));
 }
 
 UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t post_ctx, bool use_cache) {
@@ -839,6 +847,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   ckey.allow_host_compute = req.work.allow_host_compute;
   ckey.force_host_compute = req.work.force_host_compute;
   ckey.host_tiers_fixed = req.state.host_tiers_fixed;
+  ckey.pageable_weights_only = req.state.pageable_weights_only;
   ckey.single_copy_experts = req.state.single_copy_experts;
   ckey.round_width = std::max(req.work.round_width, 0);
   ckey.widest_round_rows = std::max(req.work.widest_round_rows, 0);
@@ -1050,7 +1059,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
         locs[id] = ObjectLocation::lent;
       } else if (is_weight_kind(o.kind)) {
-        if (req.state.session_resident_keys.count(object_key_of(o)) != 0) {
+        // Only routed experts have an on-demand device stage. Other weights need a device home
+        // when the caller rules out mapped reads, before experts compete for the remaining space.
+        if ((req.state.pageable_weights_only && o.kind != ObjectKind::expert_group) ||
+            req.state.session_resident_keys.count(object_key_of(o)) != 0) {
           wp.keep[id] = Keep::resident;
           locs[id] = ObjectLocation::resident;
         } else {
@@ -1168,7 +1180,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       if (!req.state.prev_decode_resident_keys.empty()) {
         const uint64_t k = object_key_of(o);
         if (req.state.prev_decode_resident_keys.count(k) != 0) {
-          const bool is_pg = req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(k) != 0;
+          const bool is_pg = req.state.pageable_weight(k);
           const double swap_ms = double(o.bytes) / (is_pg ? h_r_pg : h_r_h2d);
           const int visits = std::max(1, phys_visit_count[o.owner.index]);
           const int topk = layer_topk_est.count(o.owner.index) ? layer_topk_est[o.owner.index] : 8;
@@ -1303,7 +1315,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           // Auto splits are opportunistic after routing. Do not evict a hot weight on the
           // assumption that a CPU handoff will pay for the resulting additional PCIe traffic.
           lc.allow_cpu_compute = false;
-          lc.force_cpu_compute = req.work.force_host_compute && dp_sp.cold_cpu_executable(p);
+          lc.force_cpu_compute = req.work.force_host_compute && !req.state.pageable_weights_only &&
+                                 dp_sp.cold_cpu_executable(p);
           if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
             lc.top_k = std::max(wit->second.moe_top_k, 1);
             lc.hidden = wit->second.moe_hidden;
@@ -1408,141 +1421,16 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Explicit requests keep the fixed take. Auto publishes coefficients only for bit-exact whole experts.
-    // The number of distinct cold experts is not known until each router finishes.
-    std::unordered_map<int, flyx_cold_split> split_costs;
-    std::unordered_map<int, double> split_extra_ms;
-    std::unordered_map<int, bool> layer_use_cpu_cold;
-    if (req.work.force_host_compute) {
-      for (const ResourceObject& o : m.objects) {
-        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer &&
-            wp.keep[size_t(o.id)] != Keep::resident && req.speeds && req.speeds->cold_cpu_executable(o.owner.index)) {
-          layer_use_cpu_cold[o.owner.index] = true;
-        }
-      }
-    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bit_exact_with_gpu &&
-               req.speeds->cpu_cold_bytes_per_ms > 0.0) {
-      std::unordered_map<int, double> layer_gpu_r1_ms;
-      std::unordered_map<int, double> layer_cpu_r1_ms;
-      std::unordered_map<int, double> layer_gpu_rn_ms;
-      std::unordered_map<int, double> layer_cpu_rn_ms;
-      const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
-      const double gemm_r1 = std::max(req.speeds->effective_flops_per_ms(1), 1.0);
-      const double gemm_rn = std::max(req.speeds->effective_flops_per_ms(dec_rows), 1.0);
-      for (size_t s = 0; s < m.steps.size(); ++s) {
-        int exp_layer = -1;
-        bool has_cold_exp = false;
-        for (const auto& u : m.steps[s].uses) {
-          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
-          const ResourceObject& o = m.objects[size_t(u.object)];
-          if (o.kind == ObjectKind::expert_group && wp.keep[size_t(u.object)] == Keep::host_read) {
-            exp_layer = o.owner.index;
-            has_cold_exp = true;
-            break;
-          }
-        }
-        if (exp_layer < 0 || !has_cold_exp || !req.speeds->cold_cpu_auto_eligible(exp_layer)) continue;
-        const StepWorkEstimate w1 = req.estimate_step_work ? req.estimate_step_work(m, int(s), 1, active_ctx)
-                                                           : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
-        const double top_k = double(std::max(w1.moe_top_k, 1));
-        double cold_b_1 = 0.0, hot_b_1 = 0.0;
-        double cold_b_n = 0.0, hot_b_n = 0.0;
-        double exp_cold_1 = 0.0, exp_cold_n = 0.0;
-        double cold_share_sum = 0.0, hot_share_sum = 0.0;
-        for (const auto& u : m.steps[s].uses) {
-          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
-          const ResourceObject& o = m.objects[size_t(u.object)];
-          if (o.kind != ObjectKind::expert_group) continue;
-          const double full_b = double(u.bytes > 0 ? u.bytes : o.bytes);
-          const int ec = std::max<int>(int(o.expert_count), 1);
-          const int tot_e = (o.owner.kind == OwnerKind::layer) ? layer_total_experts[o.owner.index] : 0;
-          const double sh = (tot_e > 0) ? (any_heat_signal ? expert_obj_share(o) : (double(ec) / double(tot_e))) : 0.0;
-          const double p_row = std::clamp((top_k * sh) / double(ec), 0.0, 1.0);
-          const double q1 = p_row;
-          const double qn = (dec_rows > 1) ? (1.0 - std::pow(1.0 - p_row, double(dec_rows))) : q1;
-          if (wp.keep[size_t(u.object)] == Keep::host_read) {
-            cold_b_1 += full_b * q1;
-            cold_b_n += full_b * qn;
-            exp_cold_1 += double(ec) * q1;
-            exp_cold_n += double(ec) * qn;
-            cold_share_sum += sh;
-          } else if (wp.keep[size_t(u.object)] == Keep::resident) {
-            hot_b_1 += full_b * q1;
-            hot_b_n += full_b * qn;
-            hot_share_sum += sh;
-          }
-        }
-        if (!(cold_b_1 > 0.0 && exp_cold_1 > 0.0)) continue;
-        const double tot_share = std::max(cold_share_sum + hot_share_sum, 1e-9);
-        const double cold_frac = std::clamp(cold_share_sum / tot_share, 0.0, 1.0);
-        const double hot_frac = 1.0 - cold_frac;
-        const double cold_routes_1 = cold_frac * top_k;
-        const double hot_routes_1 = hot_frac * top_k;
-        const double cold_flops_1 = cold_routes_1 * w1.moe_flops_per_route;
-        const double hot_flops_1 = hot_routes_1 * w1.moe_flops_per_route;
-        const double hot_gpu_1 = std::max(hot_b_1 / hbm_rate, hot_flops_1 / gemm_r1);
-        const uint64_t handoff_1 =
-            (w1.moe_hidden > 0) ? uint64_t(std::llround(2.0 * std::min(1.0, cold_routes_1) * double(w1.moe_hidden) * 2.0))
-                                : 4096ull;
-        const ColdMoeCost c1 = req.speeds->price_cold_moe_ms(
-            1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/false);
-        const double best_gpu_1 = std::min(c1.gpu_mapped_ms, c1.gpu_gather_ms);
-        auto [it, inserted] = split_costs.try_emplace(exp_layer);
-        if (inserted)
-          it->second = req.speeds->cold_split_costs(cold_b_1 / exp_cold_1, w1.moe_flops_per_route, w1.moe_hidden);
-        const auto& policy = it->second;
-        const double best_cpu_1 = HardwareSpeeds::expected_split_ms(policy, 1, int(top_k), exp_cold_1, cold_routes_1, hot_gpu_1);
-        if (dec_rows == 1) split_extra_ms[int(s)] = std::max(0.0, best_cpu_1 - hot_gpu_1);
-        layer_gpu_r1_ms[exp_layer] += best_gpu_1;
-        layer_cpu_r1_ms[exp_layer] += best_cpu_1;
-
-        if (dec_rows > 1) {
-          const double cold_routes_n = double(dec_rows) * cold_frac * top_k;
-          const double hot_routes_n = double(dec_rows) * hot_frac * top_k;
-          const double cold_flops_n = cold_routes_n * w1.moe_flops_per_route;
-          const double hot_flops_n = hot_routes_n * w1.moe_flops_per_route;
-          const double hot_gpu_n = std::max(hot_b_n / hbm_rate, hot_flops_n / gemm_rn);
-          const uint64_t handoff_n =
-              (w1.moe_hidden > 0)
-                  ? uint64_t(std::llround(2.0 * std::min(double(dec_rows), cold_routes_n) * double(w1.moe_hidden) * 2.0))
-                  : uint64_t(dec_rows) * 4096ull;
-          const ColdMoeCost cn = req.speeds->price_cold_moe_ms(
-              dec_rows, hot_gpu_n, cold_b_n, cold_flops_n, exp_cold_n, handoff_n,
-              /*allow_cpu_compute=*/false);
-          layer_gpu_rn_ms[exp_layer] += std::min(cn.gpu_mapped_ms, cn.gpu_gather_ms);
-          const double mixed = HardwareSpeeds::expected_split_ms(policy, dec_rows, int(top_k), exp_cold_n, cold_routes_n, hot_gpu_n);
-          layer_cpu_rn_ms[exp_layer] += mixed;
-          split_extra_ms[int(s)] = std::max(0.0, mixed - hot_gpu_n);
-        }
-      }
-      for (const auto& [p, gpu1] : layer_gpu_r1_ms) {
-        bool wins = (layer_cpu_r1_ms[p] < gpu1);
-        if (wins && dec_rows > 1 && layer_gpu_rn_ms.count(p)) {
-          wins = (layer_cpu_rn_ms[p] <= layer_gpu_rn_ms[p] * 1.02);
-        }
-        layer_use_cpu_cold[p] = wins;
-        if (wins) {
-          if (size_t(p) >= wp.cold_splits.size()) wp.cold_splits.resize(size_t(p) + 1);
-          wp.cold_splits[size_t(p)] = split_costs.at(p);
-        }
-      }
-    }
-
     wp.compute_target.assign(N, FLYX_RES_COMPUTE_GPU);
     wp.host_pageable.assign(N, 0);
     wp.host_tier.assign(N, int8_t(FLYX_RES_HOST_NONE));
     for (const ResourceObject& o : m.objects) {
       const size_t id = size_t(o.id);
-      if (o.kind == ObjectKind::expert_group && wp.keep[id] != Keep::resident) {
-        const auto it = layer_use_cpu_cold.find(o.owner.index);
-        const bool use_cpu = (it != layer_use_cpu_cold.end()) && it->second;
-        locs[id] = use_cpu ? ObjectLocation::host_compute : ObjectLocation::host_read;
-      }
       wp.compute_target[id] = uint8_t(interfaces::compute_target_of(locs[id]));
       if (wp.keep[id] == Keep::host_read || wp.keep[id] == Keep::streamed) {
-        wp.host_tier[id] = int8_t(FLYX_RES_HOST_PINNED);
-      } else {
-        wp.host_tier[id] = int8_t(FLYX_RES_HOST_NONE);
+        const bool pageable = req.state.pageable_weights_only && is_weight_kind(o.kind);
+        wp.host_pageable[id] = pageable;
+        wp.host_tier[id] = pageable ? FLYX_RES_HOST_PAGEABLE : FLYX_RES_HOST_PINNED;
       }
     }
 
@@ -1691,8 +1579,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           if (dres.is_pageable[size_t(c.id)]) {
             wp.host_tier[size_t(c.id)] = int8_t(FLYX_RES_HOST_PAGEABLE);
             wp.host_pageable[size_t(c.id)] = 1;
-            locs[size_t(c.id)] = ObjectLocation::host_read;
-            wp.compute_target[size_t(c.id)] = FLYX_RES_COMPUTE_GPU_HOST_READ;
             const ResourceObject& obj = m.objects[size_t(c.id)];
             if (obj.kind == ObjectKind::kv_exact && obj.owner.kind == OwnerKind::visit) {
               spilled_kv_visits.insert(obj.owner.index);
@@ -1713,6 +1599,139 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
+    // Only the final pinned groups are eligible. A tier spill can remove every CPU job in a layer.
+    const auto cpu_candidate = [&](size_t id) {
+      return wp.keep[id] == Keep::host_read && wp.host_tier[id] == FLYX_RES_HOST_PINNED;
+    };
+    // Explicit requests keep the fixed take. Auto publishes coefficients only for bit-exact whole experts.
+    // The number of distinct cold experts is not known until each router finishes.
+    std::unordered_map<int, flyx_cold_split> split_costs;
+    std::unordered_map<int, double> split_extra_ms;
+    std::unordered_map<int, bool> layer_use_cpu_cold;
+    if (req.work.force_host_compute) {
+      for (const ResourceObject& o : m.objects) {
+        if (o.kind == ObjectKind::expert_group && o.owner.kind == OwnerKind::layer &&
+            cpu_candidate(size_t(o.id)) && req.speeds && req.speeds->cold_cpu_executable(o.owner.index)) {
+          layer_use_cpu_cold[o.owner.index] = true;
+        }
+      }
+    } else if (req.work.allow_host_compute && req.speeds && req.speeds->cpu_cold_bit_exact_with_gpu &&
+               req.speeds->cpu_cold_bytes_per_ms > 0.0) {
+      std::unordered_map<int, double> layer_gpu_r1_ms;
+      std::unordered_map<int, double> layer_cpu_r1_ms;
+      std::unordered_map<int, double> layer_gpu_rn_ms;
+      std::unordered_map<int, double> layer_cpu_rn_ms;
+      const double hbm_rate = std::max(req.speeds->gpu_hbm_bytes_per_ms, 1.0);
+      const double gemm_r1 = std::max(req.speeds->effective_flops_per_ms(1), 1.0);
+      const double gemm_rn = std::max(req.speeds->effective_flops_per_ms(dec_rows), 1.0);
+      for (size_t s = 0; s < m.steps.size(); ++s) {
+        int exp_layer = -1;
+        for (const auto& u : m.steps[s].uses) {
+          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
+          const ResourceObject& o = m.objects[size_t(u.object)];
+          if (o.kind == ObjectKind::expert_group && cpu_candidate(size_t(u.object))) {
+            exp_layer = o.owner.index;
+            break;
+          }
+        }
+        if (exp_layer < 0 || !req.speeds->cold_cpu_auto_eligible(exp_layer)) continue;
+        const StepWorkEstimate w1 = req.estimate_step_work ? req.estimate_step_work(m, int(s), 1, active_ctx)
+                                                           : estimate_manifest_step_work(m, int(s), active_ctx, nullptr);
+        const double top_k = double(std::max(w1.moe_top_k, 1));
+        double cold_b_1 = 0.0, hot_b_1 = 0.0;
+        double cold_b_n = 0.0, hot_b_n = 0.0;
+        double exp_cold_1 = 0.0, exp_cold_n = 0.0;
+        double cold_share_sum = 0.0, hot_share_sum = 0.0;
+        for (const auto& u : m.steps[s].uses) {
+          if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
+          const ResourceObject& o = m.objects[size_t(u.object)];
+          if (o.kind != ObjectKind::expert_group) continue;
+          const double full_b = double(u.bytes > 0 ? u.bytes : o.bytes);
+          const int ec = std::max<int>(int(o.expert_count), 1);
+          const int tot_e = (o.owner.kind == OwnerKind::layer) ? layer_total_experts[o.owner.index] : 0;
+          const double sh = (tot_e > 0) ? (any_heat_signal ? expert_obj_share(o) : (double(ec) / double(tot_e))) : 0.0;
+          const double p_row = std::clamp((top_k * sh) / double(ec), 0.0, 1.0);
+          const double q1 = p_row;
+          const double qn = (dec_rows > 1) ? (1.0 - std::pow(1.0 - p_row, double(dec_rows))) : q1;
+          if (cpu_candidate(size_t(u.object))) {
+            cold_b_1 += full_b * q1;
+            cold_b_n += full_b * qn;
+            exp_cold_1 += double(ec) * q1;
+            exp_cold_n += double(ec) * qn;
+            cold_share_sum += sh;
+          } else if (wp.keep[size_t(u.object)] == Keep::resident || pageable_host_read(wp, size_t(u.object))) {
+            // Staged rows join the GPU work in the router. Their host transfer is charged separately below.
+            hot_b_1 += full_b * q1;
+            hot_b_n += full_b * qn;
+            hot_share_sum += sh;
+          }
+        }
+        if (!(cold_b_1 > 0.0 && exp_cold_1 > 0.0)) continue;
+        const double tot_share = std::max(cold_share_sum + hot_share_sum, 1e-9);
+        const double cold_frac = std::clamp(cold_share_sum / tot_share, 0.0, 1.0);
+        const double hot_frac = 1.0 - cold_frac;
+        const double cold_routes_1 = cold_frac * top_k;
+        const double hot_routes_1 = hot_frac * top_k;
+        const double cold_flops_1 = cold_routes_1 * w1.moe_flops_per_route;
+        const double hot_flops_1 = hot_routes_1 * w1.moe_flops_per_route;
+        const double hot_gpu_1 = std::max(hot_b_1 / hbm_rate, hot_flops_1 / gemm_r1);
+        const uint64_t handoff_1 =
+            (w1.moe_hidden > 0) ? uint64_t(std::llround(2.0 * std::min(1.0, cold_routes_1) * double(w1.moe_hidden) * 2.0))
+                                : 4096ull;
+        const ColdMoeCost c1 = req.speeds->price_cold_moe_ms(
+            1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/false);
+        const double best_gpu_1 = std::min(c1.gpu_mapped_ms, c1.gpu_gather_ms);
+        auto [it, inserted] = split_costs.try_emplace(exp_layer);
+        if (inserted)
+          it->second = req.speeds->cold_split_costs(cold_b_1 / exp_cold_1, w1.moe_flops_per_route, w1.moe_hidden);
+        const auto& policy = it->second;
+        const double best_cpu_1 = HardwareSpeeds::expected_split_ms(policy, 1, int(top_k), exp_cold_1, cold_routes_1, hot_gpu_1);
+        if (dec_rows == 1) split_extra_ms[int(s)] = std::max(0.0, best_cpu_1 - hot_gpu_1);
+        layer_gpu_r1_ms[exp_layer] += best_gpu_1;
+        layer_cpu_r1_ms[exp_layer] += best_cpu_1;
+
+        if (dec_rows > 1) {
+          const double cold_routes_n = double(dec_rows) * cold_frac * top_k;
+          const double hot_routes_n = double(dec_rows) * hot_frac * top_k;
+          const double cold_flops_n = cold_routes_n * w1.moe_flops_per_route;
+          const double hot_flops_n = hot_routes_n * w1.moe_flops_per_route;
+          const double hot_gpu_n = std::max(hot_b_n / hbm_rate, hot_flops_n / gemm_rn);
+          const uint64_t handoff_n =
+              (w1.moe_hidden > 0)
+                  ? uint64_t(std::llround(2.0 * std::min(double(dec_rows), cold_routes_n) * double(w1.moe_hidden) * 2.0))
+                  : uint64_t(dec_rows) * 4096ull;
+          const ColdMoeCost cn = req.speeds->price_cold_moe_ms(
+              dec_rows, hot_gpu_n, cold_b_n, cold_flops_n, exp_cold_n, handoff_n,
+              /*allow_cpu_compute=*/false);
+          layer_gpu_rn_ms[exp_layer] += std::min(cn.gpu_mapped_ms, cn.gpu_gather_ms);
+          const double mixed = HardwareSpeeds::expected_split_ms(policy, dec_rows, int(top_k), exp_cold_n, cold_routes_n, hot_gpu_n);
+          layer_cpu_rn_ms[exp_layer] += mixed;
+          split_extra_ms[int(s)] = std::max(0.0, mixed - hot_gpu_n);
+        }
+      }
+      for (const auto& [p, gpu1] : layer_gpu_r1_ms) {
+        bool wins = (layer_cpu_r1_ms[p] < gpu1);
+        if (wins && dec_rows > 1 && layer_gpu_rn_ms.count(p)) {
+          wins = (layer_cpu_rn_ms[p] <= layer_gpu_rn_ms[p] * 1.02);
+        }
+        layer_use_cpu_cold[p] = wins;
+        if (wins) {
+          if (size_t(p) >= wp.cold_splits.size()) wp.cold_splits.resize(size_t(p) + 1);
+          wp.cold_splits[size_t(p)] = split_costs.at(p);
+        }
+      }
+    }
+
+    for (const ResourceObject& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (o.kind != ObjectKind::expert_group || !cpu_candidate(id)) continue;
+      const auto it = layer_use_cpu_cold.find(o.owner.index);
+      if (it != layer_use_cpu_cold.end() && it->second) {
+        locs[id] = ObjectLocation::host_compute;
+        wp.compute_target[id] = FLYX_RES_COMPUTE_CPU;
+      }
+    }
+
     // When host RAM and pinned budgets comfortably hold all model weights alongside decode's non-weight host state
     // (32K-256K contexts), keep host copies for decode-resident movable weights (`keep_host_for_streaming`) instead of
     // tearing down 10+ GiB of host backing in phase=1 only to D2H-evict them back on the next prefill. Under tight
@@ -1730,7 +1749,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         // after a prefill used the device space, so repeated requests do not rebuild a full host image.
         if (req.state.single_copy_experts && o.kind == ObjectKind::expert_group) continue;
         if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
-        const bool is_pg = (req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0);
+        const bool is_pg = req.state.pageable_weight(object_key_of(o));
         wp_keep.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
         wp_keep.moves_off_device_in_other_phase[id] = 1;
         wp_keep.host_pageable[id] = is_pg ? 1 : 0;
@@ -1793,7 +1812,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         uint64_t pcie_kv_pageable_bytes = 0;
         bool step_has_pageable_kv = false;
         double cpu_cold_share = 0.0;
-        double pcie_cold_share = 0.0;
         double total_moe_share = 0.0;
         for (const auto& u : m.steps[s].uses) {
           if (u.object < 0 || size_t(u.object) >= wp.keep.size()) continue;
@@ -1843,9 +1861,15 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             } else {
               pcie_kv_pinned_bytes += b;
             }
+          } else if (kind == ObjectKind::expert_group && pageable_host_read(wp, size_t(u.object))) {
+            // CUDA copies a whole slab once per hit group, then reads it from HBM. Approximate independent
+            // routes before the router runs. Do not also charge mapped reads or remove this GPU work below.
+            const double routes = double(dec_rows) * std::max(w.moe_top_k, 1);
+            const double hit = 1.0 - std::pow(1.0 - std::clamp(obj_sh, 0.0, 1.0), routes);
+            const auto copy = req.speeds->lookup_pcie_transfer(obj.bytes, /*host_to_device=*/true, /*pinned=*/false);
+            step_sum += hit * (copy.ms + kExpertPageableLaunchMs);
           } else {
             pcie_weight_bytes += b;
-            pcie_cold_share += obj_sh;
           }
         }
         w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
@@ -2129,6 +2153,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
                                        held_granule_of(req.state)));
   // Every prefill entry below (hand plan, stay-at-home, the solver's shapes) is priced by it alike.
   const PrefillPricer pricer(req, rows, decode_plan, move_src);
+  std::unordered_set<uint64_t> decode_pins;
+  decode_plan.update_pinned_reads(decode_pins);
 
   // Step 3: Explicit hand plan override (--resource-plan-file).
   if (req.hand_plan_override) {
@@ -2153,7 +2179,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       out.error = why;
       return out;
     }
-    apply_pinned_object_keys(m, decode_plan.host_read_keys, &wp);
+    apply_pinned_object_keys(m, decode_pins, &wp);
 
     WalkOptions wopt;
     wopt.vmm = req.state.vmm_cost;
@@ -2376,10 +2402,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const uint64_t k = object_key_of(o);
       if (is_weight_kind(o.kind)) {
         const bool is_sess_res = req.state.session_resident_keys.count(k) != 0;
-        const bool is_pg =
-            !is_sess_res &&
-            ((req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(k) != 0) ||
-             home_pageable_keys.count(k) != 0);
+        const bool is_pg = !is_sess_res && (req.state.pageable_weight(k) || home_pageable_keys.count(k) != 0);
         if (is_sess_res || decode_plan.resident_keys.count(k) != 0) {
           base_swp.keep[id] = Keep::resident;
           base_swp.ownership[id] = OwnershipPolicy::single_copy;
@@ -2512,7 +2535,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
           const auto& o = sm.objects[size_t(id)];
           const uint64_t key = object_key_of(o);
           tb += o.bytes;
-          const bool is_pg = req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(key) != 0;
+          const bool is_pg = req.state.pageable_weight(key);
           if (!is_pg) {
             trial.keep[size_t(id)] = Keep::host_read;
             trial.ownership[size_t(id)] = OwnershipPolicy::single_copy;
@@ -2754,12 +2777,12 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
         if (!is_weight_kind(o.kind)) continue;
         g_w_total += o.bytes;
         if (req.state.session_resident_keys.count(k) != 0) continue;
-        if (req.state.host_tiers_fixed) {
-          if (req.state.fixed_host_pageable_keys.count(k) != 0) g_w_pageable += o.bytes;
+        if (req.state.weight_tiers_fixed()) {
+          if (req.state.pageable_weight(k)) g_w_pageable += o.bytes;
           else g_w_pinned_fixed += o.bytes;
         }
       }
-      if (!req.state.host_tiers_fixed && req.state.budgets.pinned_bytes > 0 &&
+      if (!req.state.weight_tiers_fixed() && req.state.budgets.pinned_bytes > 0 &&
           g_w_total > req.state.budgets.pinned_bytes) {
         g_w_pageable = g_w_total - req.state.budgets.pinned_bytes;
       }
@@ -2774,8 +2797,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
           if (is_weight_kind(o.kind)) {
             sw += u.bytes;
             const uint64_t k = object_key_of(o);
-            if (req.state.host_tiers_fixed && req.state.session_resident_keys.count(k) == 0 &&
-                req.state.fixed_host_pageable_keys.count(k) != 0) {
+            if (req.state.weight_tiers_fixed() && req.state.session_resident_keys.count(k) == 0 &&
+                req.state.pageable_weight(k)) {
               spg += u.bytes;
             }
           } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::kv_draft) {
@@ -2856,7 +2879,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       const double v_keep = (sb.device_bytes == 0) ? double(g_w_total) : std::max(0.0, v_budget - v_low);
       bool pinned_ok = true;
       bool ram_ok = true;
-      if (req.state.host_tiers_fixed) {
+      if (req.state.weight_tiers_fixed()) {
         const bool must_stream_pageable = (g_w_pageable > 0 && v_keep < double(g_w_pageable) * 0.95);
         // Even with stage_ahead=1 tight-RAM fallback, streaming pageable layers requires >= 1 layer in stage_buf_.
         const double stage_ring_lb = must_stream_pageable ? (double(g_max_layer_pg) * 0.90) : 0.0;
@@ -3068,7 +3091,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   sin.build_pinned_in_other_phase_mask = [&](const ResourceManifest& tm) {
     std::vector<uint8_t> mask(tm.objects.size(), 0);
     for (const auto& o : tm.objects) {
-      if (decode_plan.host_read_keys.count(object_key_of(o)) != 0) mask[size_t(o.id)] = 1;
+      if (decode_pins.count(object_key_of(o)) != 0) mask[size_t(o.id)] = 1;
     }
     return mask;
   };
@@ -3081,11 +3104,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       return mask;
     };
   }
-  if (req.state.host_tiers_fixed) {
+  if (req.state.weight_tiers_fixed()) {
     sin.build_fixed_host_pageable_mask = [&](const ResourceManifest& tm) {
       std::vector<uint8_t> mask(tm.objects.size(), 0);
       for (const auto& o : tm.objects) {
-        if (req.state.fixed_host_pageable_keys.count(object_key_of(o)) != 0) mask[size_t(o.id)] = 1;
+        if (is_weight_kind(o.kind) && req.state.pageable_weight(object_key_of(o))) mask[size_t(o.id)] = 1;
       }
       return mask;
     };
