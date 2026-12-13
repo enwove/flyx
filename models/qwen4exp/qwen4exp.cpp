@@ -909,10 +909,7 @@ void Decoder::build(const ModelFile& file, const ModelOptions& options) {
   // drafters keep the same tree with or without it, and the encoder is a fixed weight object its load path pays.
   if (vision() && !vision_own.why.empty())
     vision_note_ = "qwen4exp: the vision encoder keeps the model off the tree route: " + vision_own.why;
-  tree_route_ = (!vision() || vision_own.why.empty()) && !runs_adapter(desc()) &&
-                std::all_of(requested.begin(), requested.end(), [](Drafter k) {
-                  return k == Drafter::kDFlash2 || k == Drafter::kMtp;
-                });
+  tree_route_ = (!vision() || vision_own.why.empty()) && !runs_adapter(desc());
   if (tree_route_) {
     const auto prefill = prefill_program();
     auto round = round_program(0, 0, false);

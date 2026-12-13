@@ -452,6 +452,9 @@ class WeightBlock {
   // drafter_weights only: the drafter's prefill context step reads this part (false: only its draft round does, so
   // a prefill never pulls it).  Each drafter part is its own object (part = its index among the drafter's weights).
   bool read_by_context = true;
+  // drafter_weights only: the drafter's prefill context step reads the target's head_weights object (head.norm in
+  // plain non-HC MTP context and kv-shared MTP context), so StepKind::drafter_context adds a read of head_weights.
+  bool context_reads_target_head = false;
   // The embedding table this block's steps read as well (EmbedRead), never a copy: the generator names the embed
   // object in that step, once a step, with no bytes of its own.  head_weights: the head step (a tied head);
   // drafter_weights: the draft round (embed_read) and, for a part read_by_context, the prefill context step

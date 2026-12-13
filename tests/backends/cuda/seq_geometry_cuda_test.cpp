@@ -115,11 +115,16 @@ int main(int argc, char** argv) {
       check(api->prefill_workspace_minimum(split_m, 8192, 0, -1, &floor_bytes) == 0 &&
                 floor_bytes == prefill_max_workspace_bytes(split_m, 8192, 0),
             "split: any-kind names the layer floor");
-      for (const int32_t kind : {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_CONTEXT,
-                                 FLYX_RES_STEP_DRAFTER_ROUND}) {
+      for (const int32_t kind : {FLYX_RES_STEP_EMBED, FLYX_RES_STEP_HEAD, FLYX_RES_STEP_DRAFTER_ROUND}) {
         floor_bytes = 12345;
         check(api->prefill_workspace_minimum(split_m, 8192, 0, kind, &floor_bytes) == 0 && floor_bytes == 0,
-              "split: without hyper-connections (the tiny model) a non-layer step names no floor");
+              "split: without hyper-connections (the tiny model) non-context non-layer steps name no floor");
+      }
+      {
+        floor_bytes = 0;
+        check(api->prefill_workspace_minimum(split_m, 8192, 0, FLYX_RES_STEP_DRAFTER_CONTEXT, &floor_bytes) == 0 &&
+                  floor_bytes > 0,
+              "split: tiny model's paged non-HC MTP context names its generic split-attention floor");
       }
       check(api->prefill_workspace_minimum(split_m, 0, 0, FLYX_RES_STEP_LAYER, &floor_bytes) != 0 &&
                 api->prefill_workspace_minimum(split_m, 65, -1, FLYX_RES_STEP_LAYER, &floor_bytes) != 0 &&

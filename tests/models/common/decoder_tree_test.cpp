@@ -631,24 +631,27 @@ int main() {
               tdm.children[2].dims.top_k == 1 && tdm.children[2].dims.n_experts == 1,
           "the drafter node: the MTP layer's two parts, no state (its K/V and ring the session's), a row a step");
 
-    // An MoE body: its router, shared expert and routed experts in no part (the load's and the offload's).
+    // An MoE body: part 1 holds its two HC blocks plus its full MoE FFN weights (paged and evicted during prefill).
     Model moe;
     make(&moe, 0, false);
     const MtpFixture xm = add_mtp(&moe, true, true, false);
     const flyx_model_desc md = moe.d.view();
     const auto pbm = [&](int w) { return models::common::packed_weight_bytes(md, w); };
     const auto mparts = models::drafters::drafter_weight_parts(md, pbm);
-    check(mparts.size() == 2 && mparts[1].blocks == std::vector<int>{xm.hc_ffn, xm.hc_head} &&
-              mparts[1].bytes == hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) &&
-              mparts[0].bytes == context_bytes(md, xm),
-          "an MoE body: part 1 holds the two HC blocks alone, part 0 as with a dense MLP");
     const flyx_moe_block& mf = md.blocks[size_t(xm.mlp)].moe;
-    const uint64_t moe_bytes = pbm(mf.router) + pbm(mf.gate_up) + pbm(mf.down) + pbm(mf.shared_gate) +
+    const uint64_t moe_bytes = pbm(mf.norm.w) + pbm(mf.router) + pbm(mf.gate_up) + pbm(mf.down) + pbm(mf.shared_gate) +
                                pbm(mf.shared_up) + pbm(mf.shared_down) + pbm(mf.shared_router);
+    std::vector<int> want_p1{xm.hc_ffn, xm.mlp, xm.hc_head};
+    std::sort(want_p1.begin(), want_p1.end());
+    check(mparts.size() == 2 && mparts[1].blocks == want_p1 &&
+              mparts[1].bytes == hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) + moe_bytes &&
+              mparts[0].bytes == context_bytes(md, xm),
+          "an MoE body: part 1 holds both HC blocks and the paged MoE FFN, part 0 as with a dense MLP");
     uint64_t all_parts = 0;
     for (const auto& p : mparts) all_parts += p.bytes;
-    check(moe_bytes > 0 && all_parts == context_bytes(md, xm) + hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head),
-          "no part counts the MoE's router, shared or routed experts");
+    check(moe_bytes > 0 &&
+              all_parts == context_bytes(md, xm) + hc_bytes(md, xm.hc_ffn) + hc_bytes(md, xm.hc_head) + moe_bytes,
+          "MTP MoE parts count the full MoE FFN inside part 1");
 
     // The parts' bytes (zero when the checks above failed, so the rest fails rather than reads past the end).
     const uint64_t p0 = mparts.size() == 2 ? mparts[0].bytes : 0, p1 = mparts.size() == 2 ? mparts[1].bytes : 0;
@@ -747,26 +750,39 @@ int main() {
       unspec += o.kind == ObjectKind::drafter_weights;
     check(unspec == 0, "without speculation: no MTP part");
 
-    // No parts: a plain MTP layer (its context reads the head's norm outside the head's step), and one with a head of
-    // its own (bound with the target's).
+    // Non-HC plain MTP and MTP with its own head are both objectified into two paged drafter_weights parts.
     Model plain_mtp;
     make(&plain_mtp, 0, false);
     const MtpFixture xp = add_mtp(&plain_mtp, false, false, false);
     const flyx_model_desc pd = plain_mtp.d.view();
-    check(models::drafters::drafter_weight_parts(pd, [&](int w) { return models::common::packed_weight_bytes(pd, w); })
-                  .empty() &&
-              models::drafters::mtp_weight_parts_refusal(pd, xp.block).find("hyper-connections") != std::string::npos &&
-              tree(plain_mtp).children.size() == 3,
-          "a plain MTP layer: no part and no drafter node (" + models::drafters::mtp_weight_parts_refusal(pd, xp.block) +
-              ")");
+    const auto pparts = models::drafters::drafter_weight_parts(
+        pd, [&](int w) { return models::common::packed_weight_bytes(pd, w); });
+    check(models::drafters::mtp_weight_parts_refusal(pd, xp.block).empty() && pparts.size() == 2 &&
+              pparts[0].read_by_context && pparts[0].context_reads_target_head && !pparts[1].read_by_context &&
+              tree(plain_mtp).children.size() == 4,
+          "a plain non-HC MTP layer: two paged parts, context reads target head norm");
+    {
+      const ResourceManifest pm_non_hc = models::common::generate_tree_manifest(tree(plain_mtp), pr, opts).manifest;
+      int head_id = -1;
+      for (const auto& o : pm_non_hc.objects)
+        if (o.kind == ObjectKind::head_weights) head_id = o.id;
+      int ctx_reads_head = 0;
+      for (const auto& st : pm_non_hc.steps)
+        if (st.kind == StepKind::drafter_context)
+          for (const auto& u : st.uses) ctx_reads_head += (u.object == head_id);
+      check(head_id >= 0 && ctx_reads_head > 0, "plain non-HC MTP context step declares a read on head_weights");
+    }
     Model headed;
     make(&headed, 0, false);
     const MtpFixture xh = add_mtp(&headed, true, false, true);
     const flyx_model_desc hd = headed.d.view();
-    check(models::drafters::drafter_weight_parts(hd, [&](int w) { return models::common::packed_weight_bytes(hd, w); })
-                  .empty() &&
-              models::drafters::mtp_weight_parts_refusal(hd, xh.block).find("of its own") != std::string::npos,
-          "an MTP layer with a head of its own: no part");
+    const auto hparts = models::drafters::drafter_weight_parts(
+        hd, [&](int w) { return models::common::packed_weight_bytes(hd, w); });
+    check(models::drafters::mtp_weight_parts_refusal(hd, xh.block).empty() && hparts.size() == 2 &&
+              !hparts[0].context_reads_target_head &&
+              std::find(hparts[1].blocks.begin(), hparts[1].blocks.end(), hd.blocks[size_t(xh.block)].mtp.head) !=
+                  hparts[1].blocks.end(),
+          "an HC MTP layer with a head of its own: two paged parts with own head in part 1");
     check(!models::drafters::mtp_weight_parts_refusal(hd, xh.attn).empty(), "a block other than MTP is refused");
 
     // Beside DFlash2: its three parts, then the MTP layer's two, in block order.

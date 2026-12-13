@@ -761,11 +761,9 @@ void run_tiny(const std::string& dir, const std::string& stem) {
       check(s.model->model_tree() && !m.objects.empty() && m.refusal.empty() &&
                 !g.manifest.objects.empty() && g.manifest.refusal.empty(),
             stem + " +mtp: one tree for prefill and wide verification: " + m.refusal + g.manifest.refusal);
-      // An HC MTP layer is two drafter_weights parts (context, layer), its embedding and head the target's
-      // alone; an MTP the parts refuse stays the backend's fixed bill, with no paged duplicate.
+      // Every valid MTP layer (HC or non-HC, dense MLP or MoE) is two drafter_weights parts (context, layer),
+      // its shared target embedding and head counted once.
       const flyx_model_desc& sd = s.model->desc();
-      // Read off the description, not the refusal: Qwen4's MTP layer (mHC) has hyper-connections and the
-      // target's one embedding and head, so it is offered as parts.
       std::string mtp_refusal = "no MTP block";
       bool hc_mtp = false;
       for (int b = 0; b < sd.n_blocks; ++b)
@@ -773,15 +771,13 @@ void run_tiny(const std::string& dir, const std::string& stem) {
           mtp_refusal = models::drafters::mtp_weight_parts_refusal(sd, b);
           hc_mtp = sd.blocks[b].mtp.has_hc != 0;
         }
-      check(mtp_refusal.empty() == hc_mtp, stem + " +mtp: an HC MTP layer is offered as parts, another refused: " +
-                                               mtp_refusal);
+      check(mtp_refusal.empty(), stem + " +mtp: MTP layer is offered as paged drafter_weights parts: " + mtp_refusal);
       const auto parts = models::drafters::drafter_weight_parts(
           sd, [&](int w) { return models::common::packed_weight_bytes(sd, w); });
-      const size_t want = hc_mtp ? 2 : 0;
+      const size_t want = 2;
       check(parts.size() == want && count_kind(m, ObjectKind::drafter_weights) == int(want) &&
                 count_kind(g.manifest, ObjectKind::drafter_weights) == int(want),
-            stem + " +mtp: " + (want ? "two MTP parts, one object each" : "no paged duplicate of fixed MTP weights: " +
-                                                                               mtp_refusal));
+            stem + " +mtp: two MTP parts, one object each");
       check(count_kind(m, ObjectKind::head_weights) == 1 && count_kind(g.manifest, ObjectKind::head_weights) == 1,
             stem + " +mtp: the shared head is one object");
       if (want) {
@@ -789,7 +785,7 @@ void run_tiny(const std::string& dir, const std::string& stem) {
         for (const auto& pt : parts) part_bytes += pt.bytes;
         check(sum_kind(m, ObjectKind::drafter_weights) == part_bytes,
               stem + " +mtp: the parts' objects hold the parts' bytes");
-        // The layer part of an MoE MTP: its two HC blocks plus its MoE FFN weights (paged and evicted during prefill).
+        // The layer part of an MoE MTP: its HC blocks (when present) plus its MoE FFN weights (paged and evicted during prefill).
         for (int b = 0; parts.size() == want && b < sd.n_blocks; ++b) {
           if (sd.blocks[b].kind != FLYX_BLOCK_MTP || sd.blocks[sd.blocks[b].mtp.mlp].kind != FLYX_BLOCK_MOE) continue;
           const auto pb = [&](int w) { return models::common::packed_weight_bytes(sd, w); };
@@ -800,15 +796,16 @@ void run_tiny(const std::string& dir, const std::string& stem) {
           const flyx_moe_block& f = sd.blocks[sd.blocks[b].mtp.mlp].moe;
           uint64_t moe_b = pb(f.norm.w) + pb(f.router) + pb(f.router_bias) + pb(f.router_logit_b) + pb(f.gate_up) +
                            pb(f.gate) + pb(f.up) + pb(f.down) + pb(f.gate_b) + pb(f.up_b) + pb(f.down_b) +
-                           pb(f.post_conv) + pb(f.res_query) + pb(f.loop_ctrl_down) + pb(f.loop_ctrl_gain) +
-                           pb(f.loop_ctrl_forget);
+                           pb(f.post_conv) + pb(f.res_query);
+          if (f.loop_rank > 0) moe_b += pb(f.loop_ctrl_down) + pb(f.loop_ctrl_gain) + pb(f.loop_ctrl_forget);
           if (f.has_shared) moe_b += pb(f.shared_gate) + pb(f.shared_up) + pb(f.shared_down) + pb(f.shared_router);
           if (f.has_router_norm) moe_b += pb(f.router_norm.w) + pb(f.router_in);
           if (f.has_expert_scale) moe_b += pb(f.expert_scale);
           if (f.has_post_norm) moe_b += pb(f.post_norm.w);
           if (f.has_out_norm) moe_b += pb(f.out_norm.w) + pb(f.out_scale);
-          check(parts[1].bytes == hc(sd.blocks[b].mtp.hc_ffn) + hc(sd.blocks[b].mtp.hc_head) + moe_b,
-                stem + " +mtp: an MoE MTP's layer part holds its HC blocks and paged MoE FFN");
+          const uint64_t hc_b = hc_mtp ? hc(sd.blocks[b].mtp.hc_ffn) + hc(sd.blocks[b].mtp.hc_head) : 0;
+          check(parts[1].bytes == hc_b + moe_b,
+                stem + " +mtp: an MoE MTP's layer part holds its HC blocks (when present) and paged MoE FFN");
         }
         int round_reads = 0, context_reads = 0, context_steps = 0;
         for (const auto& st : m.steps)
@@ -962,10 +959,12 @@ void run_off_route(const std::string& dir) {
         int taps = 0;
         for (const flyx_node& n : o.model->prefill_program()) taps += n.kind == FLYX_NODE_TAP;
         const Session s = session(256, true, 1, target_caches(o.model->desc()), Homes::paged);
-        const ResourceManifest m = o.model->resource_manifest(prefill(s, 64, 32, 0));
-        check(o.model->drafters() > 0 && taps > 0 && o.model->model_tree() == nullptr && m.objects.empty() &&
-                  m.refusal.empty(),
-              "coder +dspark: a drafter's taps keep the drafter's own path: no tree, no manifest, no refusal");
+        ManifestRequest req = prefill(s, 64, 32, 0);
+        req.speculation = true;
+        const ResourceManifest m = o.model->resource_manifest(req);
+        check(o.model->drafters() > 0 && taps > 0 && o.model->model_tree() != nullptr && !m.objects.empty() &&
+                  m.refusal.empty() && count_kind(m, ObjectKind::drafter_weights) >= 2,
+              "coder +dspark: objectified on the tree route with paged drafter_weights: " + m.refusal);
       }
     }
   }
@@ -1055,7 +1054,7 @@ void run_vision(const std::string& dir) {
   for (const DrafterCase& dc : {DrafterCase{"", "", ""},
                                 DrafterCase{" +dflash2", "dflash2", "/qwen4exp_dflash2.gguf"},
                                 DrafterCase{" +mtp", "mtp", "/qwen4exp_mtp_shared.gguf"},
-                                DrafterCase{" +dspark", "dspark", "/qwen4exp_dspark.gguf", false}}) {
+                                DrafterCase{" +dspark", "dspark", "/qwen4exp_dspark.gguf", true}}) {
     const bool spec = !dc.drafter.empty();
     Opened with, without;
     ModelFile file_with, file_without;  // each open's file outlives its model (the description maps its tensors)

@@ -958,14 +958,45 @@ void Inkling2::ensure_model_tree() const {
           for (int w : {l.q, l.k, l.v, l.o, l.gate, l.up, l.down})
             if (is_q8_weight(w)) spec.extra_q8_gemm = true;
         }
+        merge_drafter_dims(sp.hidden, sp.n_heads, sp.n_kv, sp.head_dim, sp.inter, sp.block, sp.n_taps);
+        DrafterShape& dr = spec.drafter;
+        dr.stage_taps = std::max(dr.stage_taps, sp.n_taps);
+        dr.ckv_layers = std::max(dr.ckv_layers, sp.layers);
+        dr.layers += sp.layers;
+        for (int i = 0; i < sp.layers; ++i) dr.window.push_back(sp.window);
+      } else if (blk.kind == FLYX_BLOCK_EAGLE4) {
+        const auto& e = blk.eagle4;
+        spec.extra_k_max = std::max({spec.extra_k_max, 2 * e.hidden, e.n_heads * e.head_dim, e.inter,
+                                     e.n_taps * e.target_hidden, e.cand_rank});
+        merge_drafter_dims(e.hidden, e.n_heads, e.n_kv, e.head_dim, e.inter, 1, e.n_taps);
+        spec.drafter.stage_taps = std::max(spec.drafter.stage_taps, e.n_taps);
+      } else if (blk.kind == FLYX_BLOCK_MTP && drafters::mtp_weight_parts_refusal(d, b).empty()) {
+        const auto& a = d.blocks[blk.mtp.attn].attn;
+        const auto& f = d.blocks[blk.mtp.mlp];
+        const int fi = f.kind == FLYX_BLOCK_MLP ? f.mlp.inter : f.moe.inter;
+        merge_drafter_dims(a.hidden, a.n_heads, a.n_kv, a.head_dim, fi, 1, 0);
+      } else if (blk.kind == FLYX_BLOCK_KV_SHARED_MTP) {
+        const auto& g = blk.kv_shared_mtp;
+        int nh = 0, nkv = 0, hd = 0, fi = 0;
+        for (int i = 0; i < g.layers; ++i) {
+          const auto& a = d.blocks[g.first_layer + 2 * i].attn;
+          nh = std::max(nh, a.n_heads);
+          nkv = std::max(nkv, a.n_kv);
+          hd = std::max(hd, a.head_dim);
+          fi = std::max(fi, d.blocks[g.first_layer + 2 * i + 1].mlp.inter);
+        }
+        merge_drafter_dims(g.hidden, nh, nkv, hd, fi, 1, 0);
+      } else if (blk.kind == FLYX_BLOCK_DV) {
+        const auto& v = blk.dv;
+        merge_drafter_dims(v.hidden, 0, 0, 0, 0, v.slots, 0);
       }
     }
-    // The block drafters' weights, one object per drafter_weights part in the binding's order (the shared header of
-    // each drafter block, then each of its layers): sized as the shared generator sizes a decoder's drafter.
+    // All drafters' weights, one object per drafter_weights part in the binding's order.
     if (spec.drafter.present) {
       for (const drafters::DrafterWeightPart& p :
            drafters::drafter_weight_parts(d, [&d](int w) { return common::packed_weight_bytes(d, w); }))
-        spec.drafter.parts.push_back({p.name, p.bytes, p.read_by_context});
+        spec.drafter.parts.push_back(
+            {p.name, p.bytes, p.read_by_context, p.context_reads_target_head, p.draft_embed_read, p.context_embed_read});
     }
     cached_tree_ = build_inkling_model_tree(spec);
   });

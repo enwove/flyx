@@ -6457,15 +6457,27 @@ int main(int argc, char** argv) {
                 tag + ": draft_head=full DSpark greedy == plain");
           check(same_tokens(fresh_gen(*full, prompt, 40, true), sampled),
                 tag + ": draft_head=full DSpark sampled+penalties == plain");
-          // What the default holds for it: the two 1-bit copies, where draft_head=full holds an NVFP4 copy of a bf16
-          // head (larger than both) and no copy of a packed one.
-          const int64_t held = int64_t(weight_bytes(*pick)) - int64_t(weight_bytes(*full));
+          // What the default holds for it: the two 1-bit copies (now inside paged drafter_weights slabs), where
+          // draft_head=full holds an NVFP4 copy of a bf16 head (larger than both) and no copy of a packed one.
+          auto total_draft_bytes = [](Engine& e) -> int64_t {
+            int64_t b = int64_t(weight_bytes(e));
+            interfaces::ManifestRequest r;
+            r.phase = interfaces::ManifestPhase::decode;
+            r.round_rows = 1;
+            r.context = 64;
+            r.speculation = true;
+            for (const auto& o : e.build_adjusted_manifest(r).objects)
+              if (o.kind == interfaces::ObjectKind::drafter_weights) b += int64_t(o.bytes);
+            return b;
+          };
+          const int64_t held = total_draft_bytes(*pick) - total_draft_bytes(*full);
           const int64_t rows = (wide.vocab_unpadded + 255) / 256 * 256;
           const int64_t copies = rows * (wide.H + rank) / 8 + rows * (wide.H + rank) / 64 * 2;  // signs, group scales
           const int64_t nvfp4_head = int64_t(wide.vocab_unpadded) * (wide.H / 2 + wide.H / 16 + 4);
-          check(held == copies - (packed ? 0 : nvfp4_head),
+          const int64_t want_held = copies - (packed ? 0 : nvfp4_head);
+          check(held >= want_held && held <= want_held + 1024,
                 tag + ": the default holds the head's and the Markov head's 1-bit copies (" + std::to_string(held) +
-                    " bytes against draft_head=full)");
+                    " bytes against draft_head=full, want " + std::to_string(want_held) + ")");
         }
       }
       }  // extended

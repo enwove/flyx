@@ -396,6 +396,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
   // weights and each of its layers are placed, streamed and budgeted on their own, like a target layer's.
   std::vector<int> drafter_w;
   std::vector<uint8_t> drafter_w_context;  // [drafter_w]: the prefill context step reads it
+  bool any_drafter_context_part = false;
+  bool drafter_context_reads_target_head = false;
   // The target's embedding table a drafter reads (its token gather, a tied target head's pick): the widest of its
   // parts', one use a step of the one embed object.  The context step's only from parts it reads.
   EmbedRead drafter_round_embed_read = EmbedRead::none, drafter_context_embed_read = EmbedRead::none;
@@ -422,6 +424,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
       drafter_w.push_back(add_obj(w.name.empty() ? "drafter weights" : w.name, ObjectKind::drafter_weights,
                                   {OwnerKind::model, 0}, w.bytes, 1, false, int(k), dprov));
       drafter_w_context.push_back(w.read_by_context ? 1 : 0);
+      any_drafter_context_part = any_drafter_context_part || w.read_by_context;
+      drafter_context_reads_target_head = drafter_context_reads_target_head || w.context_reads_target_head;
       drafter_round_embed_read = wider_embed_read(drafter_round_embed_read, w.embed_read);
       if (w.read_by_context)
         drafter_context_embed_read = wider_embed_read(drafter_context_embed_read, w.context_embed_read);
@@ -1220,6 +1224,8 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
 
     auto emit_drafter_context_steps = [&]() {
       if (!(prefill && req.speculation && unfolded.drafter_node && !drafter_w.empty())) return;
+      if (!any_drafter_context_part && !drafter_context_reads_target_head && drafter_kv.empty() && co.taps.empty())
+        return;
       const auto& dd = unfolded.drafter_node->dims;
       const int dh = dd.hidden;
       const int dnkv = dd.n_kv;
@@ -1238,6 +1244,9 @@ GeneratedManifest generate_tree_manifest(const ModuleNode& tree, const ManifestR
           if (!drafter_w_context[k]) continue;
           const int w = drafter_w[k];
           add_use_or_cpu(st, split, {w, 0, m.objects[size_t(w)].bytes, Access::read, 0, 0, 0, 0}, true);
+        }
+        if (drafter_context_reads_target_head && head_w >= 0) {
+          add_use_or_cpu(st, split, {head_w, 0, m.objects[size_t(head_w)].bytes, Access::read, 0, 0, 0, 0}, true);
         }
         add_embed_read(st, split, drafter_context_embed_read, ctx.rows);  // an MTP context gathers its rows' tokens
         for (size_t ki = 0; ki < drafter_kv.size(); ++ki) {

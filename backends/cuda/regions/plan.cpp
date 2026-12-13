@@ -500,9 +500,7 @@ bool is_compact_moe(const MoeBlock& f) { return f.mlp < 0 && f.shared_inter == 0
 
 bool is_paged_drafter_context(const flyx_node& nd, const Block* blk) {
   if (nd.kind != FLYX_NODE_CONTEXT || !blk) return false;
-  if (std::holds_alternative<DSparkBlock>(*blk)) return true;
-  if (const auto* df = std::get_if<DFlashBlock>(blk)) return !df->dspine;
-  return false;
+  return std::holds_alternative<DSparkBlock>(*blk) || std::holds_alternative<DFlashBlock>(*blk);
 }
 
 void classify_node_workspace(const flyx_bmodel* m, const flyx_node& nd, const Block* blk, int R, int enclosing_rows,
@@ -698,9 +696,12 @@ std::vector<ProgramNode> program_nodes(const flyx_plan* p, size_t begin, size_t 
       case FLYX_NODE_COMMIT:
       case FLYX_NODE_GIVEN: o.kind = NodeKind::loop_next; break;
       case FLYX_NODE_CONTEXT:
-        // An MTP layer of drafter parts: its context reads its context part, bound by that step (its own carve stays
-        // the generic one, classify_node_workspace).
-        if (is_paged_drafter_context(nd, blk) || (wl.mtp_context_block >= 0 && nd.block == wl.mtp_context_block))
+        // Every drafter with a prefill context step opens StepKind::drafter_context so its paged parts (and target
+        // head_weights where its context reads head.norm) are bound; MTP/EAGLE-4/KV-shared MTP keep generic workspace
+        // carve in classify_node_workspace while DFlash2/DSpine/DSpark use WorkspaceOpKind::drafter_context.
+        if (is_paged_drafter_context(nd, blk) ||
+            (blk && (std::holds_alternative<Eagle4Block>(*blk) || std::holds_alternative<KvSharedMtpBlock>(*blk))) ||
+            (wl.mtp_context_block >= 0 && nd.block == wl.mtp_context_block))
           o.kind = NodeKind::drafter_context;
         break;
       default: break;

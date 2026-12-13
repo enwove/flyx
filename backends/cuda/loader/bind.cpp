@@ -940,7 +940,22 @@ DvLayer dv_layer(WeightLoader& L, const flyx_model_desc& d, const flyx_dv_layer_
   l.post_norm = norm(L, b.post_norm);
   Lin* to[] = {&l.a_qkv, &l.a_o, &l.a_gu, &l.a_down, &l.b_q, &l.b_k, &l.b_v, &l.b_o, &l.b_gate, &l.b_up, &l.b_down};
   const auto pieces = dv_adapters(L, b);
-  for (size_t i = 0; i < pieces.size(); ++i) *to[i] = Lin{carve.take(L, pieces[i])};
+  if (L.model()->slab_sink) {
+    for (size_t i = 0; i < pieces.size(); ++i) {
+      const size_t n = AdapterCarve::piece(pieces[i]);
+      bf16* p = L.model()->alloc<bf16>(n);
+      if (!L.model()->slab_sink->measure_only) {
+        size_t off = 0;
+        for (const AdapterPart& part : pieces[i]) {
+          L.put_bf16(p + off, part.w, part.rows);
+          off += part.n;
+        }
+      }
+      *to[i] = Lin{p};
+    }
+  } else {
+    for (size_t i = 0; i < pieces.size(); ++i) *to[i] = Lin{carve.take(L, pieces[i])};
+  }
   return l;
 }
 
@@ -986,9 +1001,13 @@ DvBlock dv(WeightLoader& L, const flyx_model_desc& d, const flyx_dv_block& b, co
   v.sel_a = L.vec(b.sel_a);
   v.sel_h = L.vec(b.sel_h);
   v.sel_b = L.vec(b.sel_b);
-  const std::vector<float> alpha = L.host_f32(b.sel_alpha);
-  expect(alpha.size() == 1, "the DV selector's alpha is one number");
-  v.sel_alpha = alpha[0];
+  if (L.model()->slab_sink && L.model()->slab_sink->measure_only) {
+    v.sel_alpha = 0.f;
+  } else {
+    const std::vector<float> alpha = L.host_f32(b.sel_alpha);
+    expect(alpha.size() == 1, "the DV selector's alpha is one number");
+    v.sel_alpha = alpha[0];
+  }
   expect(b.canvas >= 0 && b.canvas < int(sm.canvas.size()) && sm.canvas[size_t(b.canvas)], "DV names no canvas state");
   const flyx_state& c = d.states[b.canvas];
   expect(c.slots == b.slots && c.topk == b.topk && c.rank == b.sel_rank, "DV and its canvas differ in shape");
@@ -1669,27 +1688,31 @@ struct DrafterBlocks {
   std::vector<char> draft, mtp;  // by block index
 };
 
-// The blocks of an MTP layer's drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal and
-// drafter_weight_parts: its MTP block, HC mixes and collapse, attention, and its MLP or MoE), by block index; all
-// zero where the MTP layer gets no parts (no hyper-connections, or an embedding or head of its own beside the
-// target's).
+// The blocks of every MTP layer's drafter_weights parts (models/drafters/drafter_tree.h, drafter_weight_parts: its
+// MTP block, optional HC blocks, attention, MLP or MoE, and any dedicated embed/head not shared with the target).
 std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
   std::vector<char> out(size_t(std::max(d.n_blocks, 0)), 0);
-  int embeds = 0, heads = 0;
+  int target_embed = -1, target_head = -1;
   for (int i = 0; i < d.n_blocks; ++i) {
-    embeds += d.blocks[i].kind == FLYX_BLOCK_EMBED;
-    heads += d.blocks[i].kind == FLYX_BLOCK_HEAD;
+    if (target_embed < 0 && d.blocks[i].kind == FLYX_BLOCK_EMBED) target_embed = i;
+    if (target_head < 0 && d.blocks[i].kind == FLYX_BLOCK_HEAD) target_head = i;
   }
   auto is = [&](int j, int kind) { return j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind; };
   for (int i = 0; i < d.n_blocks; ++i) {
     const flyx_block& b = d.blocks[i];
-    if (b.kind != FLYX_BLOCK_MTP || !b.mtp.has_hc || embeds != 1 || heads != 1) continue;
+    if (b.kind != FLYX_BLOCK_MTP) continue;
     const flyx_mtp_block& t = b.mtp;
     if (!is(t.embed, FLYX_BLOCK_EMBED) || !is(t.head, FLYX_BLOCK_HEAD) || !is(t.attn, FLYX_BLOCK_ATTN) ||
-        !is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC) ||
         !(is(t.mlp, FLYX_BLOCK_MLP) || is(t.mlp, FLYX_BLOCK_MOE)))
       continue;
-    for (int j : {i, t.attn, t.hc_attn, t.hc_ffn, t.hc_head, t.mlp}) out[size_t(j)] = 1;
+    if (t.has_hc && (!is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC)))
+      continue;
+    for (int j : {i, t.attn, t.mlp}) out[size_t(j)] = 1;
+    if (t.has_hc) {
+      for (int j : {t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
+    }
+    if (t.embed != target_embed) out[size_t(t.embed)] = 1;
+    if (t.head != target_head) out[size_t(t.head)] = 1;
   }
   return out;
 }
@@ -2472,6 +2495,43 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         e.fc = shape_lin_quant(d, o, {x.fc}, dq.eagle4);
         m->eagle4_block = i;
         put_block(m, i, std::move(e));
+        break;
+      }
+      case FLYX_BLOCK_DV: {
+        const flyx_dv_block& x = b.dv;
+        DvBlock v;
+        v.hidden = x.hidden;
+        v.vocab = x.vocab;
+        v.slots = x.slots;
+        v.tree = x.tree;
+        v.tree_width = x.tree_width;
+        v.beam = x.beam;
+        v.cov = x.cov != 0;
+        v.pool_ranks = x.pool_ranks;
+        v.topk = x.topk;
+        v.res_k = x.res_k;
+        v.mask_token = x.mask_token;
+        v.causal = x.causal != 0;
+        v.fill = x.fill;
+        v.sel_temp = x.sel_temp;
+        v.sel_rank = x.sel_rank;
+        v.embed = x.embed;
+        v.head = x.head;
+        v.first_layer = x.first_layer;
+        v.n_layers = x.layers;
+        m->dv_block = i;
+        if (m->head_block < 0) m->head_block = v.head;
+        put_block(m, i, std::move(v));
+        break;
+      }
+      case FLYX_BLOCK_DV_LAYER: {
+        const flyx_dv_layer_block& x = b.dv_layer;
+        DvLayer l;
+        l.attn = x.attn;
+        l.mlp = x.mlp;
+        l.rank = x.lora[0].rank;
+        l.scale = x.lora[0].scale;
+        put_block(m, i, std::move(l));
         break;
       }
       // The vision encoder's blocks keep no state in a text session and no pass buffer past the multimodal staging
@@ -3535,6 +3595,52 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
           e.feats_offset = prev->feats_offset;
       return Block{std::move(e)};
     }
+    case FLYX_BLOCK_KV_SHARED_MTP: {
+      const auto& g = b.kv_shared_mtp;
+      KvSharedMtpBlock t;
+      t.hidden = g.hidden;
+      t.target_hidden = g.target_hidden;
+      t.vocab = g.vocab;
+      t.embed = ref(block_index, g.embed, FLYX_BLOCK_EMBED, "embedding");
+      t.head = ref(block_index, g.head, FLYX_BLOCK_HEAD, "head");
+      t.target_head = ref(block_index, g.target_head, FLYX_BLOCK_HEAD, "head");
+      t.first_layer = g.first_layer;
+      t.layers = g.layers;
+      if (g.centroids >= 0) {
+        const int V = g.vocab;
+        expect(g.n_centroids > 0 && V % g.n_centroids == 0 && g.top_k > 0 &&
+                   g.top_k <= std::min(g.n_centroids, kWalkMax) &&
+                   cluster_pick_room(g.n_centroids, g.top_k, V / g.n_centroids, ops::kMtpCands).end <=
+                       std::max(V, kDraftPickFloats),
+               "the kv-shared MTP drafter: clusters that do not split its vocabulary, or more than its pick's room");
+        t.centroids = L.lin(g.centroids);
+        t.n_centroids = g.n_centroids;
+        t.top_k = g.top_k;
+        t.token_order = m->alloc<int>(size_t(V));
+        if (!(m->slab_sink && m->slab_sink->measure_only)) {
+          const flyx_tensor_view* o = L.t(g.token_order);
+          expect(o && (o->dtype == FLYX_DT_I32 || o->dtype == FLYX_DT_I64) && WeightLoader::numel(o) == size_t(V),
+                 "the kv-shared MTP drafter: its token order is not one int32 or int64 a token");
+          std::vector<int> order(static_cast<size_t>(V));
+          for (size_t j = 0; j < order.size(); ++j) {
+            int64_t v = 0;
+            if (o->dtype == FLYX_DT_I32) v = static_cast<const int32_t*>(o->data)[j];
+            else std::memcpy(&v, static_cast<const uint8_t*>(o->data) + 8 * j, 8);
+            expect(v >= 0 && v < V,
+                   "the kv-shared MTP drafter: its token order names a token outside its vocabulary");
+            order[j] = int(v);
+          }
+          L.copy_to_dst(t.token_order, order.data(), order.size() * sizeof(int));
+        }
+      }
+      t.pre_proj = L.lin_quant(g.pre_proj, dq.mtp);
+      t.post_proj = L.lin_quant(g.post_proj, dq.mtp);
+      return Block{std::move(t)};
+    }
+    case FLYX_BLOCK_DV:
+      return Block{dv(L, d, b.dv, sm)};
+    case FLYX_BLOCK_DV_LAYER:
+      return Block{dv_layer(L, d, b.dv_layer, carve)};
     default:
       throw std::runtime_error("bind_single_block: unsupported block kind " + std::to_string(b.kind));
   }
@@ -3578,17 +3684,40 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
       if (b.moe.loop_rank > 0) { q(b.moe.loop_ctrl_down); q(b.moe.loop_ctrl_gain); q(b.moe.loop_ctrl_forget); }
       break;
     case FLYX_BLOCK_MTP: q(b.mtp.fc); break;
+    case FLYX_BLOCK_KV_SHARED_MTP:
+      q(b.kv_shared_mtp.pre_proj); q(b.kv_shared_mtp.post_proj);
+      q(b.kv_shared_mtp.centroids); q(b.kv_shared_mtp.token_order);
+      break;
+    case FLYX_BLOCK_EAGLE4:
+      q(b.eagle4.fc); q(b.eagle4.q); q(b.eagle4.k); q(b.eagle4.v); q(b.eagle4.o);
+      q(b.eagle4.gate); q(b.eagle4.up); q(b.eagle4.down);
+      q(b.eagle4.cand_down); q(b.eagle4.cand_up); q(b.eagle4.head);
+      break;
     case FLYX_BLOCK_DFLASH2: q(b.dflash2.fc); q(b.dflash2.sel_hid); q(b.dflash2.sel_pred); q(b.dflash2.sel_succ); break;
     case FLYX_BLOCK_DFLASH2_LAYER:
       q(b.dflash2_layer.q); q(b.dflash2_layer.k); q(b.dflash2_layer.v); q(b.dflash2_layer.o);
       q(b.dflash2_layer.gate); q(b.dflash2_layer.up); q(b.dflash2_layer.down);
       q(b.dflash2_layer.attn_conv_proj); q(b.dflash2_layer.mlp_conv_proj);
       break;
+    case FLYX_BLOCK_DSPINE:
+      q(b.dspine.fc); q(b.dspine.codebook); q(b.dspine.gate); q(b.dspine.pred); q(b.dspine.prev);
+      break;
+    case FLYX_BLOCK_DSPINE_LAYER:
+      q(b.dspine_layer.q); q(b.dspine_layer.k); q(b.dspine_layer.v); q(b.dspine_layer.o);
+      q(b.dspine_layer.gate); q(b.dspine_layer.up); q(b.dspine_layer.down);
+      q(b.dspine_layer.read); q(b.dspine_layer.write);
+      break;
     case FLYX_BLOCK_DSPARK: q(b.dspark.markov_w1); q(b.dspark.markov_w2); q(b.dspark.joint_proj); break;
     case FLYX_BLOCK_DSPARK_LAYER:
       q(b.dspark_layer.q); q(b.dspark_layer.k); q(b.dspark_layer.v); q(b.dspark_layer.o);
       q(b.dspark_layer.k_ctx); q(b.dspark_layer.v_ctx);
       q(b.dspark_layer.gate); q(b.dspark_layer.up); q(b.dspark_layer.down);
+      break;
+    case FLYX_BLOCK_DV:
+      q(b.dv.mask_emb); q(b.dv.res_in); q(b.dv.res_out); q(b.dv.sel_a); q(b.dv.sel_h); q(b.dv.sel_b);
+      break;
+    case FLYX_BLOCK_DV_LAYER:
+      for (int li = 0; li < FLYX_LINS; ++li) { q(b.dv_layer.lora[li].a); q(b.dv_layer.lora[li].b); }
       break;
     default: break;
   }
@@ -3728,11 +3857,52 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
     track_norm(df->norm);
     track_norm(df->k_norms);
     track(df->unit_hid);
+    track(df->dspine.codebook);
+    track_lin(df->dspine.packed);
+    track_lin(df->dspine.pv);
+    track(df->dspine.gate_bias);
+    track_lin(df->dspine.write_t);
   } else if (auto* fl = std::get_if<DFlashLayer>(&blk)) {
     for (Norm* n : {&fl->norm, &fl->post_norm, &fl->q_norm, &fl->k_norm}) track_norm(*n);
-    for (Lin* x : {&fl->w_qkv, &fl->w_o, &fl->w_gu, &fl->w_down, &fl->attn_proj, &fl->mlp_proj}) track_lin(*x);
+    for (Lin* x : {&fl->w_qkv, &fl->w_o, &fl->w_gu, &fl->w_down, &fl->attn_proj, &fl->mlp_proj, &fl->read, &fl->write})
+      track_lin(*x);
     track(fl->attn_base);
     track(fl->mlp_base);
+  } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
+    for (int t = 0; t < e->n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) track_norm(e->fc_norm[t]);
+    track_norm(e->in_norm);
+    track_norm(e->hidden_norm);
+    track_norm(e->norm);
+    track_lin(e->fc);
+    track_lin(e->cand_down);
+    track_lin(e->cand_up);
+    track(e->head);
+    track_lin(e->attn.w_in);
+    track_lin(e->attn.w_out);
+    track_norm(e->mlp.norm);
+    track_lin(e->mlp.w_gu);
+    track_lin(e->mlp.w_down);
+  } else if (auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+    track_lin(g->pre_proj);
+    track_lin(g->post_proj);
+    track_lin(g->centroids);
+    track(g->token_order);
+  } else if (auto* v = std::get_if<DvBlock>(&blk)) {
+    track_norm(v->norm);
+    track(v->mask_emb);
+    track_lin(v->res_in);
+    track_lin(v->res_out);
+    track(v->sel_a);
+    track(v->sel_h);
+    track(v->sel_b);
+    track(v->sel_ta);
+    track(v->sel_tb);
+  } else if (auto* vl = std::get_if<DvLayer>(&blk)) {
+    track_norm(vl->norm);
+    track_norm(vl->post_norm);
+    for (Lin* x : {&vl->a_qkv, &vl->a_o, &vl->a_gu, &vl->a_down, &vl->b_q, &vl->b_k, &vl->b_v, &vl->b_o, &vl->b_gate,
+                   &vl->b_up, &vl->b_down})
+      track_lin(*x);
   }
 }
 
@@ -3900,12 +4070,38 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       }
     }
   }
+  // Force EVERY in-model drafter block (MTP, KV-shared MTP, DFlash2, DSpine, DSpark, EAGLE-4, DV and all of their
+  // layer/child/dedicated-IO blocks) into paged drafter_weights: zero silent fallback to fixed VRAM.
   const std::vector<char> mtp_parts = mtp_part_blocks_of(sd);
   for (int i = 0; i < sd.n_blocks; ++i) {
-    const int k = sd.blocks[i].kind;
+    const flyx_block& b = sd.blocks[i];
+    const int k = b.kind;
     if (mtp_parts[size_t(i)] || k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_DSPARK_LAYER ||
-        k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DFLASH2_LAYER)
+        k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DFLASH2_LAYER || k == FLYX_BLOCK_DSPINE ||
+        k == FLYX_BLOCK_DSPINE_LAYER || k == FLYX_BLOCK_EAGLE4 || k == FLYX_BLOCK_DV || k == FLYX_BLOCK_DV_LAYER) {
       sk.block_is_paged[size_t(i)] = 1;
+    } else if (k == FLYX_BLOCK_KV_SHARED_MTP) {
+      const auto& g = b.kv_shared_mtp;
+      sk.block_is_paged[size_t(i)] = 1;
+      for (int j = 0; j < g.layers; ++j) {
+        sk.block_is_paged[size_t(g.first_layer + 2 * j)] = 1;
+        sk.block_is_paged[size_t(g.first_layer + 2 * j + 1)] = 1;
+      }
+      if (g.head >= 0 && g.head < sd.n_blocks && g.head != g.target_head) sk.block_is_paged[size_t(g.head)] = 1;
+    }
+  }
+  auto is_drafter_kind = [](int k) {
+    return k == FLYX_BLOCK_MTP || k == FLYX_BLOCK_KV_SHARED_MTP || k == FLYX_BLOCK_EAGLE4 ||
+           k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DFLASH2_LAYER || k == FLYX_BLOCK_DSPINE ||
+           k == FLYX_BLOCK_DSPINE_LAYER || k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_DSPARK_LAYER ||
+           k == FLYX_BLOCK_DV || k == FLYX_BLOCK_DV_LAYER;
+  };
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    if ((sk.is_draft[size_t(i)] || is_drafter_kind(sd.blocks[i].kind)) && !sk.block_is_paged[size_t(i)]) {
+      throw std::logic_error("bind_skeleton: drafter block " + std::to_string(i) + " (kind " +
+                             std::to_string(sd.blocks[i].kind) +
+                             ") is not covered by paged drafter_weights (all drafters must be objectified)");
+    }
   }
 
   // Build metadata-only shaped blocks for every block so supported(), settle_rows(), lower(), and seq_size() work.
@@ -4029,6 +4225,11 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         df->theta = b.dspine.theta;
         rope_register(df->theta, df->hd);
         fill_lin_w(df->fc, b.dspine.fc);
+        df->dspine.codebook = sent_b;
+        df->dspine.packed = Lin{sent_b};
+        df->dspine.pv = Lin{sent_b};
+        df->dspine.gate_bias = sent_f;
+        df->dspine.write_t = Lin{sent_b};
       }
       fill_lin_w(df->ctx, b.kind == FLYX_BLOCK_DFLASH2 ? b.dflash2.fc : b.dspine.fc);
     } else if (auto* dl = std::get_if<DFlashLayer>(&blk)) {
@@ -4037,6 +4238,13 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         fill_lin_w(dl->w_o, b.dflash2_layer.o);
         fill_lin_w(dl->w_gu, b.dflash2_layer.gate);
         fill_lin_w(dl->w_down, b.dflash2_layer.down);
+      } else if (b.kind == FLYX_BLOCK_DSPINE_LAYER) {
+        fill_lin_w(dl->w_qkv, b.dspine_layer.q);
+        fill_lin_w(dl->w_o, b.dspine_layer.o);
+        fill_lin_w(dl->w_gu, b.dspine_layer.gate);
+        fill_lin_w(dl->w_down, b.dspine_layer.down);
+        dl->read = Lin{sent_b};
+        dl->write = Lin{sent_b};
       }
     } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
       ds->theta = b.dspark.theta;
@@ -4049,6 +4257,48 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       fill_lin_w(dsl->w_ctx_kv, b.dspark_layer.k_ctx);
       fill_lin_w(dsl->w_gu, b.dspark_layer.gate);
       fill_lin_w(dsl->w_down, b.dspark_layer.down);
+    } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
+      const auto& eb = b.eagle4;
+      e->attn.theta = eb.theta;
+      e->attn.rot = eb.head_dim;
+      rope_register(e->attn.theta, e->attn.rot);
+      for (int t = 0; t < eb.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) e->fc_norm[t] = fill_norm(eb.fc_norm[t]);
+      e->in_norm = fill_norm(eb.in_norm);
+      e->hidden_norm = fill_norm(eb.hidden_norm);
+      e->norm = fill_norm(eb.norm);
+      e->mlp.norm = fill_norm(eb.post_norm);
+      fill_lin_w(e->fc, eb.fc);
+      fill_lin_w(e->attn.w_in, eb.q);
+      fill_lin_w(e->attn.w_out, eb.o);
+      fill_lin_w(e->mlp.w_gu, eb.gate);
+      fill_lin_w(e->mlp.w_down, eb.down);
+      fill_lin_w(e->cand_down, eb.cand_down);
+      fill_lin_w(e->cand_up, eb.cand_up);
+      e->head = sent_b;
+    } else if (auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+      const auto& gb = b.kv_shared_mtp;
+      fill_lin_w(g->pre_proj, gb.pre_proj);
+      fill_lin_w(g->post_proj, gb.post_proj);
+      if (gb.centroids >= 0) {
+        g->centroids = shape_lin(sd, m->opt, {gb.centroids});
+        fill_lin_w(g->centroids, gb.centroids);
+        g->token_order = reinterpret_cast<int*>(const_cast<uint8_t*>(kShaped));
+      }
+    } else if (auto* v = std::get_if<DvBlock>(&blk)) {
+      v->norm = fill_norm(b.dv.norm);
+      v->mask_emb = sent_b;
+      v->res_in = Lin{sent_b};
+      v->res_out = Lin{sent_b};
+      v->sel_a = sent_f;
+      v->sel_h = sent_f;
+      v->sel_b = sent_f;
+      v->sel_tables_paged = true;
+    } else if (auto* vl = std::get_if<DvLayer>(&blk)) {
+      vl->norm = fill_norm(b.dv_layer.norm);
+      vl->post_norm = fill_norm(b.dv_layer.post_norm);
+      for (Lin* x : {&vl->a_qkv, &vl->a_o, &vl->a_gu, &vl->a_down, &vl->b_q, &vl->b_k, &vl->b_v, &vl->b_o, &vl->b_gate,
+                     &vl->b_up, &vl->b_down})
+        *x = Lin{sent_b};
     }
   }
 
@@ -4097,7 +4347,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
     const flyx_block& b = sd.blocks[i];
     std::vector<AdapterPiece> pieces;
     int in[kRelLoras], out[kRelLoras];
-    if (b.kind == FLYX_BLOCK_DV_LAYER) pieces = dv_adapters(L, b.dv_layer);
+    if (b.kind == FLYX_BLOCK_DV_LAYER && !sk.block_is_paged[size_t(i)]) pieces = dv_adapters(L, b.dv_layer);
     if (b.kind == FLYX_BLOCK_ATTN) attn_dims(b.attn, in, out), pieces = block_adapters(L, b.attn.lora, 4, in, out);
     if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), pieces = block_adapters(L, b.mlp.lora, 3, in, out);
     if (b.kind == FLYX_BLOCK_GDN) gdn_dims(b.gdn, in, out), pieces = block_adapters(L, b.gdn.lora, 5, in, out);
@@ -4305,6 +4555,27 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
           mark_w(b.dspark_layer.q_norm.w); mark_w(b.dspark_layer.k_norm.w);
           mark_w(b.dspark_layer.k_ctx_norm.w); mark_w(b.dspark_layer.ctx_norm.w);
           mark_w(b.dspark_layer.ctx_mix);
+          break;
+        case FLYX_BLOCK_DSPINE:
+          mark_w(b.dspine.hidden_norm.w); mark_w(b.dspine.norm.w); mark_w(b.dspine.gate_bias);
+          break;
+        case FLYX_BLOCK_DSPINE_LAYER:
+          mark_w(b.dspine_layer.norm.w); mark_w(b.dspine_layer.post_norm.w);
+          mark_w(b.dspine_layer.q_norm.w); mark_w(b.dspine_layer.k_norm.w);
+          break;
+        case FLYX_BLOCK_EAGLE4:
+          for (int t = 0; t < b.eagle4.n_taps && t < FLYX_EAGLE4_MAX_TAPS; ++t) mark_w(b.eagle4.fc_norm[t].w);
+          mark_w(b.eagle4.in_norm.w); mark_w(b.eagle4.hidden_norm.w);
+          mark_w(b.eagle4.post_norm.w); mark_w(b.eagle4.norm.w);
+          break;
+        case FLYX_BLOCK_KV_SHARED_MTP:
+          mark_w(b.kv_shared_mtp.token_order);
+          break;
+        case FLYX_BLOCK_DV:
+          mark_w(b.dv.norm.w); mark_w(b.dv.mask_emb); mark_w(b.dv.sel_alpha);
+          break;
+        case FLYX_BLOCK_DV_LAYER:
+          mark_w(b.dv_layer.norm.w); mark_w(b.dv_layer.post_norm.w);
           break;
         default: break;
       }
@@ -5152,7 +5423,7 @@ int32_t estimate_cold_routes(const flyx_model_desc* desc, const flyx_open_option
 
 void make_dv_tables(flyx_bmodel* m, int i) {
   DvBlock& v = block<DvBlock>(m, i);
-  if (v.sel_ta) return;
+  if (v.sel_ta || v.sel_tables_paged) return;
   const size_t n = size_t(v.vocab) * size_t(v.sel_rank);
   float* t = m->alloc<float>(2 * n);  // out of GPU memory: lowering fails, and the engine has the backend trim
   dv_selector_tables(v.sel_a, v.sel_b, v.sel_rank, block<EmbedBlock>(m, v.embed).table, v.vocab, v.hidden, t, t + n,
@@ -5160,6 +5431,78 @@ void make_dv_tables(flyx_bmodel* m, int i) {
   CK(cudaDeviceSynchronize());  // before any session's stream (non-blocking) reads them
   v.sel_ta = t;
   v.sel_tb = t + n;
+}
+
+bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, bool to_device) {
+  if (!m || i < 0 || size_t(i) >= m->blocks.size() || !dst_ta || !dst_tb) return false;
+  const DvBlock& v = block<DvBlock>(m, i);
+  const EmbedBlock& E = block<EmbedBlock>(m, v.embed);
+  if (!v.sel_a || !v.sel_b || !E.table || v.vocab <= 0 || v.sel_rank <= 0 || v.hidden <= 0) return false;
+  struct DevGuard {
+    void* p = nullptr;
+    ~DevGuard() { if (p) cudaFree(p); }
+  };
+  auto is_dev = [](const void* p) {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, p) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    return attr.type == cudaMemoryTypeDevice;
+  };
+  const size_t ab_bytes = size_t(v.sel_rank) * size_t(v.hidden) * sizeof(float);
+  DevGuard a_g, b_g, e_g, ta_g, tb_g;
+  const float* da = v.sel_a;
+  const float* db = v.sel_b;
+  if (!is_dev(da)) {
+    if (cudaMalloc(&a_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+    CK(cudaMemcpy(a_g.p, da, ab_bytes, cudaMemcpyHostToDevice));
+    da = static_cast<const float*>(a_g.p);
+  }
+  if (!is_dev(db)) {
+    if (cudaMalloc(&b_g.p, ab_bytes) != cudaSuccess) { cudaGetLastError(); return false; }
+    CK(cudaMemcpy(b_g.p, db, ab_bytes, cudaMemcpyHostToDevice));
+    db = static_cast<const float*>(b_g.p);
+  }
+  const bool e_on_dev = is_dev(E.table);
+  if (e_on_dev && to_device) {
+    dv_selector_tables(da, db, v.sel_rank, E.table, v.vocab, v.hidden, dst_ta, dst_tb, nullptr);
+    CK(cudaDeviceSynchronize());
+    return true;
+  }
+  constexpr int kRun = 4096;
+  const int chunk = std::min(kRun, v.vocab);
+  if (!e_on_dev) {
+    if (cudaMalloc(&e_g.p, size_t(chunk) * size_t(v.hidden) * sizeof(bf16)) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+  }
+  if (!to_device) {
+    const size_t out_bytes = size_t(chunk) * size_t(v.sel_rank) * sizeof(float);
+    if (cudaMalloc(&ta_g.p, out_bytes) != cudaSuccess || cudaMalloc(&tb_g.p, out_bytes) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+  }
+  for (int r0 = 0; r0 < v.vocab; r0 += chunk) {
+    const int n = std::min(chunk, v.vocab - r0);
+    const bf16* de = E.table + size_t(r0) * size_t(v.hidden);
+    if (!e_on_dev) {
+      CK(cudaMemcpy(e_g.p, de, size_t(n) * size_t(v.hidden) * sizeof(bf16), cudaMemcpyHostToDevice));
+      de = static_cast<const bf16*>(e_g.p);
+    }
+    float* ota = to_device ? (dst_ta + size_t(r0) * size_t(v.sel_rank)) : static_cast<float*>(ta_g.p);
+    float* otb = to_device ? (dst_tb + size_t(r0) * size_t(v.sel_rank)) : static_cast<float*>(tb_g.p);
+    dv_selector_tables(da, db, v.sel_rank, de, n, v.hidden, ota, otb, nullptr);
+    if (!to_device) {
+      const size_t bytes = size_t(n) * size_t(v.sel_rank) * sizeof(float);
+      CK(cudaMemcpy(dst_ta + size_t(r0) * size_t(v.sel_rank), ota, bytes, cudaMemcpyDeviceToHost));
+      CK(cudaMemcpy(dst_tb + size_t(r0) * size_t(v.sel_rank), otb, bytes, cudaMemcpyDeviceToHost));
+    }
+  }
+  CK(cudaDeviceSynchronize());
+  return true;
 }
 
 void forget_f32_copies() {

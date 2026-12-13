@@ -366,6 +366,7 @@ struct DvBlock {
   int sel_rank = 0;
   float *sel_a = nullptr, *sel_h = nullptr, *sel_b = nullptr;
   float *sel_ta = nullptr, *sel_tb = nullptr;  // [vocab][sel_rank]: A E[t] and B E[t] for every token t
+  bool sel_tables_paged = false;  // true when sel_ta/sel_tb live in the paged drafter_weights slab tail
 };
 
 // Float32 vision vector/table (patch_w, pos_w, norms, biases, layer_scale), on GPU, pinned host RAM, or disk.

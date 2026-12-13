@@ -524,6 +524,9 @@ ModuleNode build_inkling_model_tree(const InklingTreeSpec& spec) {
       dw.dtype = FLYX_DT_GGML_Q8_0;
       dw.part = int(k);
       dw.read_by_context = d.parts[k].read_by_context;
+      dw.context_reads_target_head = d.parts[k].context_reads_target_head;
+      dw.embed_read = d.parts[k].draft_embed_read;
+      dw.context_embed_read = d.parts[k].context_embed_read;
       dr.weights.push_back(std::move(dw));
     }
 

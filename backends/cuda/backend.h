@@ -2424,6 +2424,7 @@ void forget_f32_copies();
 // weights), made once, when lowering a plan that drafts with them: past bind, where out of GPU memory is no refusal
 // of the model but a plan the engine lowers again once the backend has given back what it keeps for speed (trim).
 void make_dv_tables(flyx_bmodel* m, int i);
+bool build_dv_tables_into(flyx_bmodel* m, int i, float* dst_ta, float* dst_tb, bool to_device);
 
 // loader/weights.cpp
 bool want_sign_head(const HeadBlock& h, const BackendOptions& o);

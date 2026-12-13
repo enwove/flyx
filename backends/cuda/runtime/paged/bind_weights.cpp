@@ -61,6 +61,19 @@ bool is_weight_class(ObjectClass c) {
   return (kWeightClassesMask & object_class_bit(c)) != 0;
 }
 
+size_t available_pinned_room(flyx_bmodel* m, const PagedRuntime& rt) {
+  if (!m) return 0;
+  const size_t pool_free = rt.host_pool().free_bytes();
+  uint64_t room = query_pinned_budget(m->opt);
+  if (m->opt.pinned_host_mb >= 0) {
+    const uint64_t used = m->pinned_bytes.load(std::memory_order_relaxed);
+    room = room > used ? (room - used) : 0;
+  }
+  return pool_free > std::numeric_limits<size_t>::max() - size_t(room)
+             ? std::numeric_limits<size_t>::max()
+             : (pool_free + size_t(room));
+}
+
 void check_pinned_room(flyx_bmodel* m, const PagedRuntime& rt, size_t need_bytes) {
   if (!m || need_bytes == 0) return;
   const size_t pool_free = rt.host_pool().free_bytes();
@@ -301,57 +314,84 @@ struct DrafterImageProbe {
 };
 
 // The MTP layer whose weights are drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal):
-// m->mtp_block when it has hyper-connections and borrows the model's only embedding and only head; -1 otherwise (its
-// weights then stay where bind put them, as before).  The CUDA bind unpacks the same blocks (loader/bind.cpp,
-// mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step (regions/plan.cpp).
+// every valid MTP block (HC or non-HC, dense MLP or MoE, shared or own embed/head).  The CUDA bind unpacks the same
+// blocks (loader/bind.cpp, mtp_part_blocks_of), and the prefill traversal opens its context as a drafter context step.
 int mtp_part_block(const flyx_bmodel* m) {
   if (!m || m->mtp_block < 0 || size_t(m->mtp_block) >= m->blocks.size()) return -1;
   const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(m->mtp_block)]);
-  if (!t || !t->has_hc) return -1;
-  int embeds = 0, heads = 0;
-  for (const Block& b : m->blocks) {
-    embeds += std::holds_alternative<EmbedBlock>(b);
-    heads += std::holds_alternative<HeadBlock>(b);
-  }
-  if (embeds != 1 || heads != 1) return -1;
-  auto is_hc = [&](int j) { return j >= 0 && size_t(j) < m->blocks.size() && std::holds_alternative<HcBlock>(m->blocks[size_t(j)]); };
-  if (!is_hc(t->hc_attn) || !is_hc(t->hc_ffn) || !is_hc(t->hc_head) || t->attn < 0 ||
-      size_t(t->attn) >= m->blocks.size() || !std::holds_alternative<AttnBlock>(m->blocks[size_t(t->attn)]))
+  if (!t) return -1;
+  auto is_hc = [&](int j) {
+    return j >= 0 && size_t(j) < m->blocks.size() && std::holds_alternative<HcBlock>(m->blocks[size_t(j)]);
+  };
+  if (t->has_hc && (!is_hc(t->hc_attn) || !is_hc(t->hc_ffn) || !is_hc(t->hc_head))) return -1;
+  if (t->attn < 0 || size_t(t->attn) >= m->blocks.size() || !std::holds_alternative<AttnBlock>(m->blocks[size_t(t->attn)]))
+    return -1;
+  if (t->mlp < 0 || size_t(t->mlp) >= m->blocks.size() ||
+      (!std::holds_alternative<MlpBlock>(m->blocks[size_t(t->mlp)]) &&
+       !std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)])))
     return -1;
   return m->mtp_block;
 }
 
 // The blocks of each drafter_weights part, in the models' binding order (models/drafters/drafter_tree.h,
-// drafter_weight_parts): the paged drafters (DSpark, DFlash2, not DSpine; the MTP layer of mtp_part_block) in block
-// order, each one's own block (its shared weights) first and then each of its layer blocks; the MTP layer's context
-// part (its block, HC attention mix and attention) and then its layer part (its HC FFN mix, its MLP when dense, its HC
-// head collapse).  Part k of the manifest is entry k.
+// drafter_weight_parts): every drafter family (MTP, KV-shared MTP, EAGLE-4, DFlash2, DSpine, DSpark, DV) in block
+// order, each one's own header/context part first and then its layer parts.  Part k of the manifest is entry k.
 std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
+  int target_embed = -1, target_head = -1;
+  for (int j = 0; j < int(m->blocks.size()); ++j) {
+    if (target_embed < 0 && std::holds_alternative<EmbedBlock>(m->blocks[size_t(j)])) target_embed = j;
+    if (target_head < 0 && std::holds_alternative<HeadBlock>(m->blocks[size_t(j)])) target_head = j;
+  }
   std::vector<int> heads;
   if (m->dspark_block >= 0) heads.push_back(m->dspark_block);
-  if (m->dflash_block >= 0 && !std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]).dspine)
-    heads.push_back(m->dflash_block);
+  if (m->dflash_block >= 0) heads.push_back(m->dflash_block);
   if (const int mtp = mtp_part_block(m); mtp >= 0) heads.push_back(mtp);
+  if (m->kv_shared_mtp_block >= 0) heads.push_back(m->kv_shared_mtp_block);
+  if (m->eagle4_block >= 0) heads.push_back(m->eagle4_block);
+  if (m->dv_block >= 0) heads.push_back(m->dv_block);
   std::sort(heads.begin(), heads.end());
   std::vector<std::vector<int>> out;
   for (int h : heads) {
     if (const auto* t = std::get_if<MtpBlock>(&m->blocks[size_t(h)])) {
-      std::vector<int> context{h, t->hc_attn, t->attn}, layer{t->hc_ffn, t->hc_head};
-      if (std::holds_alternative<MlpBlock>(m->blocks[size_t(t->mlp)]) ||
-          std::holds_alternative<MoeBlock>(m->blocks[size_t(t->mlp)]))
-        layer.push_back(t->mlp);
+      const bool own_embed = (t->embed >= 0 && t->embed != target_embed);
+      const bool own_head = (t->head >= 0 && t->head != target_head);
+      std::vector<int> context{h, t->attn};
+      std::vector<int> layer{t->mlp};
+      if (t->has_hc) {
+        context.push_back(t->hc_attn);
+        layer.push_back(t->hc_ffn);
+        layer.push_back(t->hc_head);
+      }
+      if (own_embed) context.push_back(t->embed);
+      if (own_head) {
+        if (t->has_hc) layer.push_back(t->head);
+        else context.push_back(t->head);
+      }
       std::sort(context.begin(), context.end());
       std::sort(layer.begin(), layer.end());
       out.push_back(std::move(context));
       out.push_back(std::move(layer));
       continue;
     }
+    if (const auto* g = std::get_if<KvSharedMtpBlock>(&m->blocks[size_t(h)])) {
+      std::vector<int> hdr{h};
+      if (g->head >= 0 && g->head != g->target_head) hdr.push_back(g->head);
+      std::sort(hdr.begin(), hdr.end());
+      out.push_back(std::move(hdr));
+      for (int j = 0; j < g->layers; ++j) out.push_back({g->first_layer + 2 * j, g->first_layer + 2 * j + 1});
+      continue;
+    }
+    if (std::holds_alternative<Eagle4Block>(m->blocks[size_t(h)])) {
+      out.push_back({h});
+      continue;
+    }
     out.push_back({h});
     if (const auto* ds = std::get_if<DSparkBlock>(&m->blocks[size_t(h)])) {
       for (int j = 0; j < ds->layers(); ++j) out.push_back({ds->first_layer + j});
-    } else {
-      const auto& df = std::get<DFlashBlock>(m->blocks[size_t(h)]);
-      for (int j = 0; j < df.layers(); ++j) out.push_back({df.first_layer + j});
+    } else if (const auto* df = std::get_if<DFlashBlock>(&m->blocks[size_t(h)])) {
+      for (int j = 0; j < df->layers(); ++j) out.push_back({df->first_layer + j});
+    } else if (const auto* v = std::get_if<DvBlock>(&m->blocks[size_t(h)])) {
+      for (int j = 0; j < v->n_layers; ++j) out.push_back({v->first_layer + j});
     }
   }
   return out;
@@ -362,12 +402,25 @@ std::vector<std::vector<int>> drafter_part_blocks(const flyx_bmodel* m) {
 int paged_sign_head_drafter_part(const flyx_bmodel* m, const std::vector<std::vector<int>>& part_blocks) {
   if (!m || part_blocks.empty() || m->opt.draft_weights == interfaces::DraftWeightsMode::kExact) return -1;
   for (size_t k = 0; k < part_blocks.size(); ++k) {
+    bool has_context_header = false;
+    bool has_decode_only = false;
     for (int bi : part_blocks[k]) {
       if (bi < 0 || size_t(bi) >= m->blocks.size()) continue;
       const Block& blk = m->blocks[size_t(bi)];
-      if (std::holds_alternative<DFlashLayer>(blk)) return int(k);
-      if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) return int(k);
+      if (std::holds_alternative<MtpBlock>(blk) || std::holds_alternative<DFlashBlock>(blk) ||
+          std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<Eagle4Block>(blk)) {
+        has_context_header = true;
+      }
+      if (std::holds_alternative<DFlashLayer>(blk) || std::holds_alternative<KvSharedMtpBlock>(blk) ||
+          std::holds_alternative<DvBlock>(blk) || std::holds_alternative<MlpBlock>(blk) ||
+          std::holds_alternative<MoeBlock>(blk)) {
+        has_decode_only = true;
+      }
+      if (const auto* hc = std::get_if<HcBlock>(&blk); hc && hc->phase == FLYX_HC_COLLAPSE) {
+        has_decode_only = true;
+      }
     }
+    if (has_decode_only && !has_context_header) return int(k);
   }
   return 0;
 }
@@ -387,9 +440,13 @@ PagedSignHeadPlan plan_paged_sign_heads(const flyx_bmodel* m) {
       out.head_ids.push_back(hid);
   };
   if (const int mtp = mtp_part_block(m); mtp >= 0) add_head(std::get<MtpBlock>(m->blocks[size_t(mtp)]).head);
+  if (m->kv_shared_mtp_block >= 0) {
+    const auto& g = std::get<KvSharedMtpBlock>(m->blocks[size_t(m->kv_shared_mtp_block)]);
+    if (!g.n_centroids) add_head(g.head);
+  }
   if (m->dflash_block >= 0) {
     const auto& df = std::get<DFlashBlock>(m->blocks[size_t(m->dflash_block)]);
-    if (!df.dspine) add_head(df.head);
+    add_head(df.head);
   }
   if (m->dspark_block >= 0) {
     const auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
@@ -433,6 +490,17 @@ size_t advance_paged_sign_head_tail(const flyx_bmodel* m, size_t base_cursor, co
   return cursor;
 }
 
+size_t advance_paged_dv_tables_tail(const flyx_bmodel* m, size_t base_cursor) {
+  if (!m || m->dv_block < 0 || size_t(m->dv_block) >= m->blocks.size()) return base_cursor;
+  const auto* v = std::get_if<DvBlock>(&m->blocks[size_t(m->dv_block)]);
+  if (!v || v->vocab <= 0 || v->sel_rank <= 0) return base_cursor;
+  auto align256 = [](size_t x) -> size_t { return (x + 255) & ~size_t(255); };
+  const size_t one_bytes = size_t(v->vocab) * size_t(v->sel_rank) * sizeof(float);
+  size_t cursor = align256(base_cursor) + one_bytes;
+  cursor = align256(cursor) + one_bytes;
+  return cursor;
+}
+
 // Every device allocation of each drafter part (drafter_part_blocks' order), excluding post-bind optional draft-head
 // copies such as markov_coarse, which stay separately trimmable via trim_draft_heads.  A part's planes are packed
 // back to back at 256-byte offsets in its own object.  An allocation two parts would both point at cannot move with
@@ -442,6 +510,8 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
   const std::vector<std::vector<int>> part_blocks = drafter_part_blocks(m);
   std::vector<DrafterImageProbe> parts(part_blocks.size());
   std::unordered_map<const void*, int> part_of;  // allocation -> the part that holds it
+  const int mtp_b = mtp_part_block(m);
+  const MtpBlock* mtp_ptr = mtp_b >= 0 ? std::get_if<MtpBlock>(&m->blocks[size_t(mtp_b)]) : nullptr;
   for (size_t k = 0; k < part_blocks.size(); ++k) {
     DrafterImageProbe& out = parts[k];
     std::unordered_map<const void*, size_t> off_of;
@@ -488,27 +558,26 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       for (BlockMat& bm : lin.blk) track_bmat(bm);
     };
 
-    // An MTP part holds the MTP block or its HC blocks (a block drafter's part never holds either).
-    own_only = std::any_of(part_blocks[k].begin(), part_blocks[k].end(), [&](int j) {
-      return std::holds_alternative<MtpBlock>(m->blocks[size_t(j)]) ||
-             std::holds_alternative<HcBlock>(m->blocks[size_t(j)]);
+    own_only = mtp_ptr != nullptr && std::any_of(part_blocks[k].begin(), part_blocks[k].end(), [&](int j) {
+      return j == mtp_b || j == mtp_ptr->attn || j == mtp_ptr->mlp ||
+             (mtp_ptr->has_hc && (j == mtp_ptr->hc_attn || j == mtp_ptr->hc_ffn || j == mtp_ptr->hc_head));
     });
     for (const int block_index : part_blocks[k]) {
     bi = block_index;
     out.blocks.push_back(bi);
     Block& blk = m->blocks[size_t(bi)];
-    if (auto* t = own_only ? std::get_if<MtpBlock>(&blk) : nullptr) {
+    if (auto* t = std::get_if<MtpBlock>(&blk)) {
       track_norm(t->norm_emb);
       track_norm(t->norm_hidden);
       track_norm(t->norm);
       track_lin(t->fc);
-    } else if (auto* h = own_only ? std::get_if<HcBlock>(&blk) : nullptr) {
+    } else if (auto* h = std::get_if<HcBlock>(&blk)) {
       track_norm(h->norm);
       track_lin(h->down);
       track_lin(h->up);
       track_lin(h->inject);
       track_lin(h->down_inject);
-    } else if (auto* a = own_only ? std::get_if<AttnBlock>(&blk) : nullptr) {
+    } else if (auto* a = std::get_if<AttnBlock>(&blk)) {
       // Its rotary factors (rope) are never its own planes here: a table bind may share between attention blocks.
       track_norm(a->norm);
       track_norm(a->q_norm);
@@ -522,7 +591,7 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       track_ptr(a->qkv_b, [a](uint8_t* p) { a->qkv_b = reinterpret_cast<float*>(p); });
       track_ptr(a->o_b, [a](uint8_t* p) { a->o_b = reinterpret_cast<float*>(p); });
       track_ptr(a->sinks, [a](uint8_t* p) { a->sinks = reinterpret_cast<float*>(p); });
-    } else if (auto* f = own_only ? std::get_if<MlpBlock>(&blk) : nullptr) {
+    } else if (auto* f = std::get_if<MlpBlock>(&blk)) {
       track_norm(f->norm);
       track_norm(f->post_norm);
       track_norm(f->pl_norm);
@@ -531,7 +600,7 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       track_lin(f->w_pl_gate);
       track_lin(f->w_pl_proj);
       track_ptr(f->out_scale, [f](uint8_t* p) { f->out_scale = reinterpret_cast<const float*>(p); });
-    } else if (auto* f = own_only ? std::get_if<MoeBlock>(&blk) : nullptr) {
+    } else if (auto* f = std::get_if<MoeBlock>(&blk)) {
       auto track_expert = [&](ExpertMat& em) {
         track_ptr(em.w, [&em](uint8_t* p) { em.w = reinterpret_cast<const bf16*>(p); });
         track_ptr(em.q, [&em](uint8_t* p) { em.q = p; });
@@ -560,6 +629,14 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       track_expert(f->gate_up);
       track_expert(f->up);
       track_expert(f->down);
+    } else if (auto* eb = std::get_if<EmbedBlock>(&blk)) {
+      track_ptr(eb->table, [eb](uint8_t* p) { eb->table = reinterpret_cast<bf16*>(p); });
+      track_bmat(eb->blk);
+      track_norm(eb->norm);
+    } else if (auto* hb = std::get_if<HeadBlock>(&blk)) {
+      track_norm(hb->norm);
+      track_ptr(hb->w, [hb](uint8_t* p) { hb->w = reinterpret_cast<bf16*>(p); });
+      track_bmat(hb->wb);
     } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
       track_norm(ds->tok_norm);
       track_norm(ds->norm);
@@ -602,6 +679,18 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       track_norm(df->norm);
       track_norm(df->k_norms);
       track_ptr(df->unit_hid, [df](uint8_t* p) { df->unit_hid = reinterpret_cast<float*>(p); });
+      track_ptr(df->dspine.codebook, [df](uint8_t* p) { df->dspine.codebook = reinterpret_cast<bf16*>(p); });
+      track_lin(df->dspine.packed);
+      if (df->dspine.pv.w && df->dspine.packed.w) {
+        if (auto pit = off_of.find(df->dspine.packed.w); pit != off_of.end()) {
+          const size_t delta = size_t(reinterpret_cast<const uint8_t*>(df->dspine.pv.w) -
+                                      reinterpret_cast<const uint8_t*>(df->dspine.packed.w));
+          out.fixups.push_back(
+              {pit->second + delta, [df](uint8_t* p) { df->dspine.pv.w = reinterpret_cast<bf16*>(p); }});
+        }
+      }
+      track_ptr(df->dspine.gate_bias, [df](uint8_t* p) { df->dspine.gate_bias = reinterpret_cast<float*>(p); });
+      track_lin(df->dspine.write_t);
     } else if (auto* fl = std::get_if<DFlashLayer>(&blk)) {
       track_norm(fl->norm);
       track_norm(fl->post_norm);
@@ -613,11 +702,57 @@ std::vector<DrafterImageProbe> probe_drafter_parts(flyx_bmodel* m) {
       track_lin(fl->w_down);
       track_lin(fl->attn_proj);
       track_lin(fl->mlp_proj);
+      track_lin(fl->read);
+      track_lin(fl->write);
       track_ptr(fl->attn_base, [fl](uint8_t* p) { fl->attn_base = reinterpret_cast<float*>(p); });
       track_ptr(fl->mlp_base, [fl](uint8_t* p) { fl->mlp_base = reinterpret_cast<float*>(p); });
+    } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
+      for (int ti = 0; ti < e->n_taps && ti < FLYX_EAGLE4_MAX_TAPS; ++ti) track_norm(e->fc_norm[ti]);
+      track_norm(e->in_norm);
+      track_norm(e->hidden_norm);
+      track_norm(e->norm);
+      track_lin(e->fc);
+      track_lin(e->cand_down);
+      track_lin(e->cand_up);
+      track_ptr(e->head, [e](uint8_t* p) { e->head = reinterpret_cast<bf16*>(p); });
+      track_lin(e->attn.w_in);
+      track_lin(e->attn.w_out);
+      track_norm(e->mlp.norm);
+      track_lin(e->mlp.w_gu);
+      track_lin(e->mlp.w_down);
+    } else if (auto* g = std::get_if<KvSharedMtpBlock>(&blk)) {
+      track_lin(g->pre_proj);
+      track_lin(g->post_proj);
+      track_lin(g->centroids);
+      track_ptr(g->token_order, [g](uint8_t* p) { g->token_order = reinterpret_cast<int*>(p); });
+    } else if (auto* v = std::get_if<DvBlock>(&blk)) {
+      track_norm(v->norm);
+      track_ptr(v->mask_emb, [v](uint8_t* p) { v->mask_emb = reinterpret_cast<bf16*>(p); });
+      track_lin(v->res_in);
+      track_lin(v->res_out);
+      track_ptr(v->sel_a, [v](uint8_t* p) { v->sel_a = reinterpret_cast<float*>(p); });
+      track_ptr(v->sel_h, [v](uint8_t* p) { v->sel_h = reinterpret_cast<float*>(p); });
+      track_ptr(v->sel_b, [v](uint8_t* p) { v->sel_b = reinterpret_cast<float*>(p); });
+      track_ptr(v->sel_ta, [v](uint8_t* p) { v->sel_ta = reinterpret_cast<float*>(p); });
+      if (v->sel_tb) {
+        if (v->sel_ta && off_of.count(v->sel_ta) && !m->allocs.count(v->sel_tb)) {
+          const size_t delta = size_t(reinterpret_cast<const uint8_t*>(v->sel_tb) -
+                                      reinterpret_cast<const uint8_t*>(v->sel_ta));
+          out.fixups.push_back(
+              {off_of[v->sel_ta] + delta, [v](uint8_t* p) { v->sel_tb = reinterpret_cast<float*>(p); }});
+        } else {
+          track_ptr(v->sel_tb, [v](uint8_t* p) { v->sel_tb = reinterpret_cast<float*>(p); });
+        }
+      }
+    } else if (auto* vl = std::get_if<DvLayer>(&blk)) {
+      track_norm(vl->norm);
+      track_norm(vl->post_norm);
+      for (Lin* x : {&vl->a_qkv, &vl->a_o, &vl->a_gu, &vl->a_down, &vl->b_q, &vl->b_k, &vl->b_v, &vl->b_o, &vl->b_gate,
+                     &vl->b_up, &vl->b_down})
+        track_lin(*x);
     } else {
       throw std::logic_error("paged bind_weights: drafter part block " + std::to_string(bi) +
-                             " is not a DSpark or DFlash2 block or layer, nor an MTP layer's");
+                             " is not a recognized drafter block");
     }
     }
   }
@@ -3103,7 +3238,11 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
           obj.fixups = std::move(probe.fixups);
           st.resident_populated[drafter_tid] = slab_bytes;
         } else {
-          const HostTier tier = rec.host_pageable ? HostTier::pageable : HostTier::pinned;
+          HostTier tier = rec.host_pageable ? HostTier::pageable : HostTier::pinned;
+          if (tier == HostTier::pinned &&
+              vmm::round_up(slab_bytes, st.host_granule) > available_pinned_room(m, rt)) {
+            tier = HostTier::pageable;
+          }
           if (tier == HostTier::pinned) {
             check_pinned_room(m, rt, vmm::round_up(slab_bytes, st.host_granule));
           }
@@ -3424,16 +3563,24 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<std::pair<int, size_t>> dense_pinned_batch, dense_pageable_batch;
+    const size_t avail_pinned = available_pinned_room(m, rt);
     size_t total_dense_pinned = 0;
-    for (const PendingDense& pd : dense_list) {
+    for (PendingDense& pd : dense_list) {
       if (pd.slab_bytes == 0) continue;
       if (pd.is_device) {
         rt.pin_resident_object(pd.tid, pd.slab_bytes);
       } else if (pd.is_pageable) {
         dense_pageable_batch.push_back({pd.tid, pd.slab_bytes});
       } else {
-        dense_pinned_batch.push_back({pd.tid, pd.slab_bytes});
-        total_dense_pinned += vmm::round_up(pd.slab_bytes, size_t(256));
+        const size_t aligned = vmm::round_up(pd.slab_bytes, size_t(256));
+        if (vmm::round_up(total_dense_pinned + aligned, st.host_granule) > avail_pinned) {
+          pd.is_pageable = true;
+          pd.is_pinned = false;
+          dense_pageable_batch.push_back({pd.tid, pd.slab_bytes});
+        } else {
+          dense_pinned_batch.push_back({pd.tid, pd.slab_bytes});
+          total_dense_pinned += aligned;
+        }
       }
     }
     if (total_dense_pinned > 0) check_pinned_room(m, rt, vmm::round_up(total_dense_pinned, st.host_granule));
@@ -3581,6 +3728,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   // 5. Materialize dense/embed/head/drafter objects directly Disk -> Final Slab.
   std::vector<std::pair<int, size_t>> device_packed_tids;
   std::unordered_map<int, int> embed_block_by_weight;  // table weight index -> materialized FLYX_BLOCK_EMBED block
+  std::unordered_map<int, int> tied_head_to_embed;     // tied FLYX_BLOCK_HEAD block -> backing FLYX_BLOCK_EMBED block
+  std::unordered_map<int, bool> block_gpu_ok;          // block -> backing slab is GPU-accessible
   int embed_blocks_materialized = 0;
   const uint8_t* embed_slab_base = nullptr;
   size_t embed_slab_bytes = 0;
@@ -3620,6 +3769,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
       obj.layer_index = pd.layer_index;
       obj.weight_layers = pd.wls;
       obj.blocks = pd.blocks;
+      const bool pd_gpu_ok = pd.is_device || tbl.get(pd.tid).is_host_gpu_accessible();
 
       for (int bi : pd.blocks) {
         std::shared_ptr<const PagedExpertLayer> def;
@@ -3631,34 +3781,42 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
             sd.blocks[bi].kind == FLYX_BLOCK_PLE ? std::get_if<PleBlock>(&m->blocks[size_t(bi)]) : nullptr;
         const EmbedBlock* tied_src = nullptr;
         int matched_embed_w = -1;
+        int matched_embed_bi = -1;
         if (sd.blocks[bi].kind == FLYX_BLOCK_HEAD) {
           if (auto eit = embed_block_by_weight.find(sd.blocks[bi].head.w); eit != embed_block_by_weight.end()) {
             tied_src = std::get_if<EmbedBlock>(&m->blocks[size_t(eit->second)]);
-            if (tied_src) matched_embed_w = eit->first;
+            if (tied_src) {
+              matched_embed_w = eit->first;
+              matched_embed_bi = eit->second;
+            }
           }
         }
         Block bound = bind_single_block(L, sd, bi, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(bi)] != 0, def,
                                         tied_src, matched_embed_w, existing_ple);
         m->blocks[size_t(bi)] = std::move(bound);
+        block_gpu_ok[bi] = pd_gpu_ok;
         if (sd.blocks[bi].kind == FLYX_BLOCK_EMBED) {
           embed_block_by_weight.emplace(sd.blocks[bi].embed.table, bi);
           ++embed_blocks_materialized;
-          embed_slab_base = dst;
-          embed_slab_bytes = pd.slab_bytes;
-          embed_gpu_ok = pd.is_device || tbl.get(pd.tid).is_host_gpu_accessible();
+          if (pd.kind == ObjectClass::embed_weights) {
+            embed_slab_base = dst;
+            embed_slab_bytes = pd.slab_bytes;
+            embed_gpu_ok = pd_gpu_ok;
+          }
           if (st.embed_block < 0) st.embed_block = bi;
         }
         if (sd.blocks[bi].kind == FLYX_BLOCK_HEAD) {
-          head_gpu_ok = pd.is_device || tbl.get(pd.tid).is_host_gpu_accessible();
+          if (pd.kind == ObjectClass::head_weights) head_gpu_ok = pd_gpu_ok;
           if (matched_embed_w >= 0 && embed_slab_base && st.embed_obj_idx >= 0) {
-            head_is_tied = true;
+            tied_head_to_embed[bi] = matched_embed_bi;
+            if (pd.kind == ObjectClass::head_weights) head_is_tied = true;
             ++tied_heads;
             collect_block_slab_fixups(m->blocks[size_t(bi)], embed_slab_base, embed_slab_bytes,
                                       &st.dense_objs[size_t(st.embed_obj_idx)].fixups);
           }
         }
         if (sd.blocks[bi].kind == FLYX_BLOCK_DSPARK) {
-          dspark_gpu_ok = pd.is_device || tbl.get(pd.tid).is_host_gpu_accessible();
+          dspark_gpu_ok = pd_gpu_ok;
         }
         if (dst && pd.slab_bytes > 0) collect_block_slab_fixups(m->blocks[size_t(bi)], dst, pd.slab_bytes, &obj.fixups);
       }
@@ -3692,13 +3850,19 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         if (sd.blocks[bi].kind != FLYX_BLOCK_HEAD) continue;
         const EmbedBlock* tied_src = nullptr;
         int matched_embed_w = -1;
+        int matched_embed_bi = -1;
         if (auto eit = embed_block_by_weight.find(sd.blocks[bi].head.w); eit != embed_block_by_weight.end()) {
           tied_src = std::get_if<EmbedBlock>(&m->blocks[size_t(eit->second)]);
-          if (tied_src) matched_embed_w = eit->first;
+          if (tied_src) {
+            matched_embed_w = eit->first;
+            matched_embed_bi = eit->second;
+          }
         }
         Block bound = bind_single_block(L, sd, bi, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(bi)] != 0, nullptr,
                                         tied_src, matched_embed_w, nullptr);
         m->blocks[size_t(bi)] = std::move(bound);
+        if (matched_embed_bi >= 0) tied_head_to_embed[bi] = matched_embed_bi;
+        block_gpu_ok[bi] = embed_gpu_ok;
         head_is_tied = true;
         head_gpu_ok = embed_gpu_ok;
         ++tied_heads;
@@ -3861,7 +4025,49 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const LoadTimes lt = L.times();
   L.finish();
 
-  if (head_gpu_ok && (!head_is_tied || embed_gpu_ok) && dspark_gpu_ok) {
+  if (m->dv_block >= 0) {
+    // Precompute DV selector token tables (sel_ta, sel_tb) directly into DV header drafter_weights tail so they move
+    // with the drafter slab instead of allocating fixed VRAM.
+    auto& v = std::get<DvBlock>(m->blocks[size_t(m->dv_block)]);
+    DenseObject* dv_obj = nullptr;
+    if (auto it = st.block_to_dense.find(m->dv_block); it != st.block_to_dense.end())
+      dv_obj = &st.dense_objs[it->second];
+    if (dv_obj && v.vocab > 0 && v.sel_rank > 0) {
+      const auto& rec = tbl.get(dv_obj->tid);
+      const bool on_device = rt.is_session_resident_object(dv_obj->tid);
+      uint8_t* const base =
+          on_device ? const_cast<uint8_t*>(rt.resident_device_ptr(dv_obj->tid)) : rec.host_ptr();
+      const size_t slab_bytes = rec.logical_bytes;
+      const size_t needed_end = advance_paged_dv_tables_tail(m, dv_obj->packed_bytes);
+      if (base && needed_end <= slab_bytes) {
+        auto align256 = [](size_t x) -> size_t { return (x + 255) & ~size_t(255); };
+        const size_t one_bytes = size_t(v.vocab) * size_t(v.sel_rank) * sizeof(float);
+        const size_t ta_off = align256(dv_obj->packed_bytes);
+        const size_t tb_off = align256(ta_off + one_bytes);
+        if (build_dv_tables_into(m, m->dv_block, reinterpret_cast<float*>(base + ta_off),
+                                 reinterpret_cast<float*>(base + tb_off), on_device)) {
+          v.sel_ta = reinterpret_cast<float*>(base + ta_off);
+          v.sel_tb = reinterpret_cast<float*>(base + tb_off);
+          v.sel_tables_paged = true;
+          DvBlock* vp = &v;
+          dv_obj->fixups.push_back({ta_off, [vp](uint8_t* p) { vp->sel_ta = reinterpret_cast<float*>(p); }});
+          dv_obj->fixups.push_back({tb_off, [vp](uint8_t* p) { vp->sel_tb = reinterpret_cast<float*>(p); }});
+          dv_obj->packed_bytes = tb_off + one_bytes;
+          dense_bytes_total += 2 * one_bytes;
+        }
+      }
+    }
+  }
+
+  auto head_weight_gpu_ok = [&](int hid) -> bool {
+    if (auto tit = tied_head_to_embed.find(hid); tit != tied_head_to_embed.end()) {
+      auto eit = block_gpu_ok.find(tit->second);
+      return eit != block_gpu_ok.end() && eit->second;
+    }
+    auto hit = block_gpu_ok.find(hid);
+    return hit != block_gpu_ok.end() && hit->second;
+  };
+  {
     // Place 1-bit SignHead draft copies into the designated paged drafter_weights object's reserved tail so prefill
     // can evict them with decode-only drafter weights instead of holding ~80 MiB of fixed VRAM.
     const auto part_blocks = drafter_part_blocks(m);
@@ -3886,6 +4092,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
           auto align256 = [](size_t v) -> size_t { return (v + 255) & ~size_t(255); };
           size_t cursor = target_obj->packed_bytes;
           for (int hid : sh_plan.head_ids) {
+            if (!head_weight_gpu_ok(hid)) continue;
             auto& h = std::get<HeadBlock>(m->blocks[size_t(hid)]);
             const auto [b_bytes, s_bytes] = sign_head_plane_bytes(h.vocab, h.hidden);
             const size_t bits_off = align256(cursor);
@@ -3906,7 +4113,7 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
               dense_bytes_total += b_bytes + s_bytes;
             }
           }
-          if (sh_plan.dspark_markov && m->dspark_block >= 0) {
+          if (sh_plan.dspark_markov && dspark_gpu_ok && m->dspark_block >= 0) {
             auto& ds = std::get<DSparkBlock>(m->blocks[size_t(m->dspark_block)]);
             const auto& h = std::get<HeadBlock>(m->blocks[size_t(ds.head)]);
             const BlockMat* packed =
@@ -3935,7 +4142,16 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         }
       }
     }
-    make_draft_weights(m);
+    bool all_draft_heads_gpu_ok = head_gpu_ok && (!head_is_tied || embed_gpu_ok) && dspark_gpu_ok;
+    if (m->kv_shared_mtp_block >= 0) {
+      const auto& g = std::get<KvSharedMtpBlock>(m->blocks[size_t(m->kv_shared_mtp_block)]);
+      if (!g.n_centroids && !head_weight_gpu_ok(g.head)) all_draft_heads_gpu_ok = false;
+    }
+    if (m->mtp_block >= 0) {
+      const auto& t = std::get<MtpBlock>(m->blocks[size_t(m->mtp_block)]);
+      if (!head_weight_gpu_ok(t.head)) all_draft_heads_gpu_ok = false;
+    }
+    if (all_draft_heads_gpu_ok) make_draft_weights(m);
   }
 
   st.migrated = true;
@@ -4100,7 +4316,11 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
           if (sh_part >= 0) sh_plan = plan_paged_sign_heads(m);
         }
         if (fo.part >= 0 && size_t(fo.part) < drafter_parts.size()) {
-          uint64_t bytes = measure_blocks(drafter_parts[size_t(fo.part)], false);
+          const auto& pblks = drafter_parts[size_t(fo.part)];
+          uint64_t bytes = measure_blocks(pblks, false);
+          if (m->dv_block >= 0 && std::find(pblks.begin(), pblks.end(), m->dv_block) != pblks.end()) {
+            bytes = advance_paged_dv_tables_tail(m, size_t(bytes));
+          }
           if (fo.part == sh_part && (!sh_plan.head_ids.empty() || sh_plan.dspark_markov)) {
             bytes = advance_paged_sign_head_tail(m, size_t(bytes), sh_plan);
           }
@@ -4451,7 +4671,8 @@ void bind_paged_weights(flyx_bmodel* m) {
       const auto& rec = tbl.get(obj.tid);
       const bool resident = is_object_resident(rt, obj.tid);
       const bool streamed = !resident && is_streamed(obj.tid);
-      if (!resident && !streamed && !rec.is_host_gpu_accessible()) {
+      const bool host_read = !resident && !streamed && rt.is_host_read_object(obj.tid);
+      if (host_read && !rec.is_host_gpu_accessible()) {
         if (!rec.has_host_backing()) {
           throw std::logic_error("paged bind_weights: object " + rec.name +
                                  " has no host copy and cannot re-tier to pinned host");
@@ -4472,9 +4693,10 @@ void bind_paged_weights(flyx_bmodel* m) {
         const auto& rec = tbl.get(ge.tid);
         const bool resident = is_object_resident(rt, ge.tid);
         const bool streamed = !resident && is_streamed(ge.tid);
+        const bool host_read = !resident && !streamed && rt.is_host_read_object(ge.tid);
         // Skip promoting expert_groups that the incoming plan explicitly placed in PageablePool (768K-1M decode);
         // they execute via bit-exact on-demand pageable gather (`stage_pageable_decode_experts`).
-        if (!resident && !streamed && !rec.is_host_gpu_accessible() && rec.planned_host_pageable != 1) {
+        if (host_read && !rec.is_host_gpu_accessible() && rec.planned_host_pageable != 1) {
           if (!rec.has_host_backing()) {
             throw std::logic_error("paged bind_weights: expert_group " + rec.name +
                                    " has no host copy and cannot re-tier to pinned host");
@@ -4575,12 +4797,14 @@ void bind_paged_weights(flyx_bmodel* m) {
       target_base = tbl.current_device_base_ptr(obj.tid);
     } else if (streamed) {
       target_base = rec.fixed_device_ptr();
-    } else {
+    } else if (rt.is_host_read_object(obj.tid)) {
       if (!st.from_test && !gpu_acc && !lists.steps.empty()) {
         throw std::logic_error("paged bind_weights: host_read " + rec.name +
                                " is not in GPU-accessible pinned memory");
       }
-      // host_read (or phase-2 reservation before decode plan): point at GPU-accessible host backing if available.
+      target_base = gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr();
+    } else {
+      // Unused in this phase (e.g., decode-only drafter part during prefill/load, or phase-2 reservation).
       target_base = gpu_acc ? rec.host_ptr() : rec.fixed_device_ptr();
     }
     obj.currently_resident = resident;
@@ -4625,13 +4849,13 @@ void bind_paged_weights(flyx_bmodel* m) {
       const auto& rec = tbl.get(ge.tid);
       const bool resident = populate_if_resident(ge.tid, ge.host_ptr, ge.gpu_accessible);
       const bool streamed = !resident && is_streamed(ge.tid);
-      const bool host_read = !resident && !streamed;
+      const bool host_read = !resident && !streamed && (st.from_test || rt.is_host_read_object(ge.tid));
       uint8_t* base = nullptr;
       if (resident) {
         base = tbl.current_device_base_ptr(ge.tid);
       } else if (streamed) {
         base = rec.fixed_device_ptr();
-      } else {
+      } else if (host_read) {
         if (!ge.gpu_accessible && !lists.steps.empty()) {
           if (rec.planned_host_pageable == 1 && rec.has_host_backing()) {
             any_pageable_cold_in_layer = true;
@@ -4645,6 +4869,8 @@ void bind_paged_weights(flyx_bmodel* m) {
         } else {
           base = ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
         }
+      } else {
+        base = ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
       }
       cur_bases[size_t(gi)] = base;
       cur_hosts[size_t(gi)] = ge.host_ptr;

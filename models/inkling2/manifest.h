@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 
 namespace flyx::models::inkling2 {
@@ -48,6 +49,9 @@ struct DrafterPartShape {
   std::string name;
   uint64_t bytes = 0;
   bool read_by_context = true;  // the prefill context step reads it (the draft round reads every part)
+  bool context_reads_target_head = false;
+  interfaces::EmbedRead draft_embed_read = interfaces::EmbedRead::none;
+  interfaces::EmbedRead context_embed_read = interfaces::EmbedRead::none;
 };
 
 struct DrafterShape {

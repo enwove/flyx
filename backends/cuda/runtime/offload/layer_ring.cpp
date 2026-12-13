@@ -21,9 +21,27 @@ std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<co
   auto target_hc = [&](int j, int phase) {
     return j >= 0 && !draft[size_t(j)] && desc.blocks[j].kind == FLYX_BLOCK_HC && desc.blocks[j].hc.phase == phase;
   };
+  std::vector<bool> drafter_own_io(size_t(desc.n_blocks), false);
+  int first_embed = -1, first_head = -1;
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    if (first_embed < 0 && desc.blocks[i].kind == FLYX_BLOCK_EMBED) first_embed = i;
+    if (first_head < 0 && desc.blocks[i].kind == FLYX_BLOCK_HEAD) first_head = i;
+  }
+  for (int i = 0; i < desc.n_blocks; ++i) {
+    const auto& b = desc.blocks[i];
+    if (b.kind == FLYX_BLOCK_KV_SHARED_MTP && b.kv_shared_mtp.head >= 0 && b.kv_shared_mtp.head < desc.n_blocks &&
+        b.kv_shared_mtp.head != b.kv_shared_mtp.target_head) {
+      drafter_own_io[size_t(b.kv_shared_mtp.head)] = true;
+    } else if (b.kind == FLYX_BLOCK_MTP) {
+      if (b.mtp.embed >= 0 && b.mtp.embed < desc.n_blocks && b.mtp.embed != first_embed)
+        drafter_own_io[size_t(b.mtp.embed)] = true;
+      if (b.mtp.head >= 0 && b.mtp.head < desc.n_blocks && b.mtp.head != first_head)
+        drafter_own_io[size_t(b.mtp.head)] = true;
+    }
+  }
   bool awaiting_ffn = false;
   for (int i = 0; i < desc.n_blocks; ++i) {
-    if (draft[size_t(i)] || beside[size_t(i)]) continue;
+    if (draft[size_t(i)] || beside[size_t(i)] || drafter_own_io[size_t(i)]) continue;
     const auto& b = desc.blocks[i];
     if (b.kind == FLYX_BLOCK_EMBED) {
       layers.front().blocks.push_back(i);

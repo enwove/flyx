@@ -376,10 +376,14 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
       if (err) *err = "qwen4 trunk: " + rd.error();
       return false;
     }
-    // A context step's workspace follows the same movable MTP parts for all readers of this description.
-    for (int b = 0; b < d.n_blocks; ++b)
-      if (d.blocks[b].kind == FLYX_BLOCK_MTP && drafters::mtp_weight_parts_refusal(d, b).empty())
+    // A context step's workspace follows the generic carve for MTP, KV-shared MTP, and EAGLE-4 drafters.
+    for (int b = 0; b < d.n_blocks; ++b) {
+      const int k = d.blocks[b].kind;
+      if ((k == FLYX_BLOCK_MTP && drafters::mtp_weight_parts_refusal(d, b).empty()) ||
+          k == FLYX_BLOCK_KV_SHARED_MTP || k == FLYX_BLOCK_EAGLE4) {
         t.mtp_parts = true;
+      }
+    }
     t.unclaimed_weights = rd.unclaimed();
     *out = std::move(t);
     return true;

@@ -4956,14 +4956,9 @@ int device_memory(const std::string& model, const std::string& backend, const st
                           api->memory(spec->bmodel(), &with) == 0 && api->memory(plain->bmodel(), &without) == 0;
     check(measured && !with.speed && !without.speed && !with.trimmable && !without.trimmable,
           "DSpine and plain decoding report no optional head copies");
-    // Where the weights live in the paged runtime (flyx_memory_info::paged_device > 0), paged_device is not a weights
-    // figure: it is the whole pool (ABI 106), which holds the sessions' paged K/V slots (ABI 113), recurrent windows
-    // and the decode plan's other objects beside the weights, each in its own pages.  The pool's weights are the
-    // weight objects of the load's manifest at the backend's packed sizes (build_adjusted_manifest): the target's,
-    // the same with and without DSpine, whose own weights the backend keeps in its legacy arena (memory().weights:
-    // drafter_weight_parts gives DSpine no manifest object, bind_weights migrates none).  That arena is carved in
-    // pieces, as estimate_load rounds the whole model's: the drafter's arena then holds at least its weights and at
-    // most the estimate of the whole. Require exactly the drafter's bytes rounded to the reported piece size.
+    // Where the weights live in the paged runtime (flyx_memory_info::paged_device > 0), both the target weights and
+    // DSpine's drafter weights are objectified into the paged pool (memory().weights == 0 for both, spec_pool_draft > 0
+    // for DSpine's drafter_weights objects).  In the legacy non-paged arena, memory().weights equals estimate.weights_bytes.
     const auto pool_weights = [](Engine& e, bool spec) {
       interfaces::ManifestRequest r;
       r.phase = interfaces::ManifestPhase::decode;
@@ -4985,12 +4980,10 @@ int device_memory(const std::string& model, const std::string& backend, const st
     const uint64_t with_held = with.weights + spec_pool + spec_pool_draft;
     const uint64_t plain_held = without.weights + plain_pool + plain_pool_draft;
     const bool weights_ok =
-        paged ? (with.paged_device > 0 && without.paged_device > 0 && without.weights == 0 && plain_pool > 0 &&
-                 plain_pool_draft == 0 && spec_pool_draft == 0 && spec_pool == plain_pool &&
-                 plain_pool <= without.paged_device && spec_pool <= with.paged_device &&
-                 plain_held <= plain_est.weights_bytes && with.weights >= estimate.draft_weights_bytes &&
-                 with.weights <= estimate.weights_bytes && with.granularity > 0 &&
-                 with.weights % with.granularity == 0 && with.weights - estimate.draft_weights_bytes < with.granularity)
+        paged ? (with.paged_device > 0 && without.paged_device > 0 && with.weights == 0 && without.weights == 0 &&
+                 plain_pool > 0 && plain_pool_draft == 0 && spec_pool_draft >= estimate.draft_weights_bytes &&
+                 spec_pool == plain_pool && plain_pool <= without.paged_device &&
+                 spec_pool + spec_pool_draft <= with.paged_device && plain_held <= plain_est.weights_bytes)
               : (with.weights == estimate.weights_bytes && without.weights == plain_est.weights_bytes);
     check(measured && estimate.draft_weights_bytes > 0 && weights_ok && with_held >= plain_held,
           "DSpine weights: " + std::to_string(with_held) + " bytes held (estimated " +

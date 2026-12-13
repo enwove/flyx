@@ -1426,8 +1426,7 @@ bool hc_phase_in_step(const flyx_bmodel* m, int phase) {
 // A drafter whose context runs as a paged prefill step (regions/plan.cpp is_paged_drafter_context).
 bool has_paged_drafter_context(const flyx_bmodel* m) {
   for (const Block& blk : m->blocks) {
-    if (std::holds_alternative<DSparkBlock>(blk)) return true;
-    if (const auto* d = std::get_if<DFlashBlock>(&blk); d && !d->dspine) return true;
+    if (std::holds_alternative<DSparkBlock>(blk) || std::holds_alternative<DFlashBlock>(blk)) return true;
   }
   return false;
 }
@@ -1489,8 +1488,9 @@ int prefill_workspace_minimum(flyx_bmodel* m, int32_t rows, int32_t enclosing_ro
       floor_bytes = std::max<uint64_t>(
           floor_bytes, carve_prefill_workspace(m, rows, enclosing_rows, WorkspaceOpKind::drafter_context, false,
                                                false, 0, nullptr, nullptr));
-    // An MTP layer of drafter parts runs its context in that step on the generic carve (classify_node_workspace).
-    if ((any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) && paged::paged_mtp_part_block(m) >= 0)
+    // MTP and EAGLE-4 drafters run their context in StepKind::drafter_context on the generic carve (classify_node_workspace).
+    if ((any || step_kind == FLYX_RES_STEP_DRAFTER_CONTEXT) &&
+        (paged::paged_mtp_part_block(m) >= 0 || m->eagle4_block >= 0))
       floor_bytes = std::max(floor_bytes, generic());
   }
   *out_bytes = floor_bytes;
