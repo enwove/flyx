@@ -3298,6 +3298,48 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   // binary16 pairs add no biases (moe.cu launch_weighted_sum).
   MoeScratch msc16;
   msc = moe_pairs16_view(f, msc, ps.round, R, L, msc16);
+  bool shared_body_done = false;
+  auto run_shared_body = [&](bool resume_moe_probe) {
+    if (!f.shared_inter || shared_body_done) return;
+    shared_body_done = true;
+    probe_stage(ps, "moe_shared", st);
+    const int I_shared = f.shared_inter;
+    if (fused) {
+      const bool sh_staged = staged_ok && x_staged_lin && router_kept_scratch &&
+                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L);
+      if (sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
+          gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L)) {
+        const RoundGlu glu{rv.b.proj, 2 * I_shared, I_shared};
+        Launch gu = L;
+        gu.glu = &glu;
+        gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, gu);
+        const Scratch act_q8 = glu_inputs(*L.scratch);
+        Launch down = L;
+        down.scratch = &act_q8;
+        gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
+      } else {
+        if (sh_staged) gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
+        else gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
+        if (can_stage_lin(f.shared_down, I_shared, R, L) && I_shared % 64 == 0) {
+          swiglu_split(rv.b.proj, 2 * I_shared, I_shared, R, L, f.shared_down.q8_inputs());
+          gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
+        } else {
+          swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
+          gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
+        }
+      }
+    } else {
+      gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
+      swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
+      gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
+    }
+    if (resume_moe_probe) probe_stage(ps, "moe_gpu", st);
+  };
+  const bool can_overlap_shared =
+      f.shared_inter > 0 && ps.round && !f.post_conv && !mlp_y && !f.lora &&
+      rv.b.post_raw && rv.b.proj && rv.b.act &&
+      rv.b.post_raw != rv.b.moe_act && rv.b.proj != rv.b.moe_act && rv.b.act != rv.b.moe_act &&
+      rv.b.post_raw != rv.b.moe_gu && rv.b.proj != rv.b.moe_gu && rv.b.act != rv.b.moe_gu;
   probe_stage(ps, "moe_gpu", st);
   if (ps.probe_routes)
     CK(cudaMemcpyAsync(rv.b.moe_idx, ps.probe_routes, size_t(R) * K * sizeof(int), cudaMemcpyDeviceToDevice, st));
@@ -3469,6 +3511,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, ids, rv.b.moe_act, I, M, st, moe_situ_exact(L, R, f.gate_up));
         moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L,
                               nullptr, 0, {BankRange{0, E, &dn_staged}, true}, false);
+        if (can_overlap_shared) run_shared_body(true);
         CK(cudaStreamWaitEvent(st, gs.join, 0));
         moe_bank_down(rv.b.moe_act, I, down_copies, ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr, 0,
                       {BankRange{E, M, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
@@ -3489,13 +3532,17 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           const int grouped = moe_bank_gate_up_grouped(moe_in, H, f.gate_up, gt_gu, gate_ids, R, K, I, H, f.act, fused,
                                                        fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L,
                                                        q8_in || hybrid_q8, nullptr, every);
-          if (!hybrid_down) hybrid_land(ps, f, *msc, fused, nullptr);
+          if (!hybrid_down) {
+            if (can_overlap_shared) run_shared_body(true);
+            hybrid_land(ps, f, *msc, fused, nullptr);
+          }
           if (!fused)
             moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
                          moe_situ_exact(L, R, f.gate_up));
           if (hybrid_down) {
             moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false,
                                   msc, L, nullptr, grouped, {every, true}, false);
+            if (can_overlap_shared) run_shared_body(true);
             hybrid_land_down(ps, f, *msc);
             moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
           } else {
@@ -3536,13 +3583,19 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       if (sep_fuse) {
         grouped = moe_bank_gate_up(moe_in, H, f.gate_up, gate_ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L,
                                    gu_q8_ready, nullptr, every, nullptr, &f.up, &gt_gu, &gt_up);
-        if (!hybrid_down) hybrid_land(ps, f, *msc, true, nullptr);
+        if (!hybrid_down) {
+          if (can_overlap_shared) run_shared_body(true);
+          hybrid_land(ps, f, *msc, true, nullptr);
+        }
       } else {
         const int g_gu = moe_bank_gate_up(moe_in, H, f.gate_up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I,
                                           msc, L, gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_gu);
         grouped = moe_bank_gate_up(moe_in, H, f.up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I, msc, L,
                                    gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_up, nullptr, g_gu);
-        if (!hybrid_down) hybrid_land(ps, f, *msc, false, nullptr);
+        if (!hybrid_down) {
+          if (can_overlap_shared) run_shared_body(true);
+          hybrid_land(ps, f, *msc, false, nullptr);
+        }
         moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
                      moe_situ_exact(L, R, f.gate_up));
       }
@@ -3554,6 +3607,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
           moe_bank_down(rv.b.moe_act, I, f.down, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr,
                         grouped, {every, true}, nullptr, /*q8_ready=*/false, &gt_dn);
         }
+        if (can_overlap_shared) run_shared_body(true);
         hybrid_land_down(ps, f, *msc);
         moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
       } else {
@@ -3917,37 +3971,8 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     norm_add(residual, H, mlp_y, H, f.out_norm.w, f.out_norm.offset, f.out_norm.eps, f.out_scale, R, H, st);
   }
   if (f.shared_inter) {
+    run_shared_body(false);
     probe_stage(ps, "moe_shared", st);
-    const int I_shared = f.shared_inter;
-    if (fused) {
-      const bool sh_staged = staged_ok && x_staged_lin && router_kept_scratch &&
-                             x_staged_lin_q8 == f.shared_gu.q8_inputs() && can_stage_lin(f.shared_gu, H, R, L);
-      if (sh_staged && R <= 16 && f.shared_gu.packed() && f.shared_down.q8_inputs() &&
-          gemm_blocks_round_glu_takes(f.shared_gu.blk.data(), int(f.shared_gu.blk.size()), R, I_shared, L)) {
-        const RoundGlu glu{rv.b.proj, 2 * I_shared, I_shared};
-        Launch gu = L;
-        gu.glu = &glu;
-        gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, gu);
-        const Scratch act_q8 = glu_inputs(*L.scratch);
-        Launch down = L;
-        down.scratch = &act_q8;
-        gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, down);
-      } else {
-        if (sh_staged) gemm_presplit(f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
-        else gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
-        if (can_stage_lin(f.shared_down, I_shared, R, L) && I_shared % 64 == 0) {
-          swiglu_split(rv.b.proj, 2 * I_shared, I_shared, R, L, f.shared_down.q8_inputs());
-          gemm_presplit(f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
-        } else {
-          swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
-          gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
-        }
-      }
-    } else {
-      gemm(moe_in, H, f.shared_gu, 2 * I_shared, H, rv.b.proj, 2 * I_shared, R, false, L);
-      swiglu(rv.b.proj, 2 * I_shared, I_shared, rv.b.act, I_shared, R, st);
-      gemm(rv.b.act, I_shared, f.shared_down, H, I_shared, rv.b.post_raw, H, R, false, L);
-    }
     shared_expert_add(rv.b.x, moe_in, f.shared_router, rv.b.post_raw, R, H, st, zero_copy_body ? down_out : nullptr,
                       &L);
   }
