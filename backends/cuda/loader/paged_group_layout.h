@@ -15,7 +15,7 @@
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/loader/loader.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
-#include "backends/cuda/runtime/offload/mapped_experts.h"
+#include "backends/cuda/loader/expert_planes.h"
 
 namespace flyx::cuda {
 
@@ -100,7 +100,7 @@ inline void check_group_projection(const PagedExpertProjection& p, const char* w
 // false: they are a priced runtime choice of the opened layer (MappedExpertPair::gather_for), not its layout.
 // Refused, as WeightLoader::expert_into refuses to pack them: bf16 rows, E8M0 exponent planes, a group of no experts
 // or of more than the layer has.
-inline ExpertAddressSpace::PagedGroupLayout paged_group_layout(const PagedExpertLayer& layer, int group_experts) {
+inline PagedGroupLayout paged_group_layout(const PagedExpertLayer& layer, int group_experts) {
   if (group_experts <= 0 || group_experts > layer.gate_up.experts)
     throw std::invalid_argument("paged expert group of " + std::to_string(group_experts) + " experts of a layer of " +
                                 std::to_string(layer.gate_up.experts));
@@ -111,7 +111,7 @@ inline ExpertAddressSpace::PagedGroupLayout paged_group_layout(const PagedExpert
   auto group_template = [group_experts](const PagedExpertProjection& p) {
     return expert_mat_at(p.layout, p.dtype, p.activations, group_experts, p.rows);
   };
-  ExpertAddressSpace::PagedGroupLayout lo;
+  PagedGroupLayout lo;
   lo.described = true;
   lo.gu_template = group_template(layer.gate_up);
   lo.gu_planes = expert_mat_planes(layer.gate_up.layout);
@@ -145,7 +145,7 @@ inline ExpertAddressSpace::PagedGroupLayout paged_group_layout(const PagedExpert
 }
 
 // The same from the model description: the layer bind makes of MoE block `f` (paged_expert_layer).
-inline ExpertAddressSpace::PagedGroupLayout paged_group_layout(const flyx_weight* weights, int n_weights,
+inline PagedGroupLayout paged_group_layout(const flyx_weight* weights, int n_weights,
                                                                const flyx_moe_block& f, bool packed_blocks,
                                                                int group_experts) {
   return paged_group_layout(paged_expert_layer(weights, n_weights, f, packed_blocks), group_experts);

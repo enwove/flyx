@@ -12,6 +12,7 @@
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
@@ -1175,9 +1176,21 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan)
   }
 }
 
-MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan,
-             AdapterCarve& carve, const flyx_model_desc& d,
-             std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
+// A fixed projection packs all experts. A paged projection describes its planes until materialization.
+// Only the old binder supplies partial residency or a pre-existing mapping.
+struct MoePacking {
+  std::span<const int> resident;
+  std::span<const size_t> strides;
+  bool mapped = false;
+  bool movable = false;
+  bool pin_archive = true;
+};
+
+MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, AdapterCarve& carve,
+             const flyx_model_desc& d, std::shared_ptr<const PagedExpertLayer> deferred = nullptr,
+             MoePacking pack = {}) {
+  auto resident = [&](int w) { return pack.resident.empty() ? b.n_experts : pack.resident[size_t(w)]; };
+  auto stride = [&](int w) { return pack.strides.empty() ? size_t(0) : pack.strides[size_t(w)]; };
   MoeBlock f;
   f.hidden = b.hidden;
   f.inter = b.inter;
@@ -1202,8 +1215,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
          "an MoE block names its gate and up fused or apart, one way");
   const bool slab = L.model()->slab_sink != nullptr;
   const bool measure_only = slab && L.model()->slab_sink->measure_only;
-  const bool mapped =
-      !slab && !plan.mapped_experts.empty() && plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
+  const bool mapped = pack.mapped;
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   // Gate and up apart with per-expert scales of their own (GGML's NVFP4 experts), stacked into one GEMM: under
   // gate's, each expert's routed weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
@@ -1266,7 +1278,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   };
   f.separate_gate_up = b.separate_gate_up != 0;
   const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  if (mapped && !plan.movable_experts.empty() && plan.movable_experts[gate]) {
+  if (mapped && pack.movable) {
     auto& pages = L.model()->offload->mapped_experts();
     pages.describe_move_step(gate, b.expert_residency_step);
     pages.describe_move_step(b.down, b.expert_residency_step);
@@ -1276,7 +1288,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     // expert_pack=publish (deferred_moe_layer) or paged_skeleton (SlabSink): the matrices expert_mat would make,
     // holding nothing; their weights noted as the block's (t(): asked, and trimmed from the working set as read ones
     // are, though none is read here).
-    if (!slab) expect(mapped && plan.movable_experts[gate], "a deferred MoE layer off movable mapped pages");
+    if (!slab) expect(mapped && pack.movable, "a deferred MoE layer off movable mapped pages");
     if (f.separate_gate_up)
       expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU),
              "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -1291,36 +1303,35 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
-    const int hot = plan.hot[b.gate];
-    if (hot < b.n_experts && (plan.hot[b.up] != hot || plan.hot[b.down] != hot))
+    const int hot = resident(b.gate);
+    if (hot < b.n_experts && (resident(b.up) != hot || resident(b.down) != hot))
       throw std::logic_error("separately stored gate, up and down must share one expert split");
-    f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, !plan.cold.bounce, plan.layer_max_stride[size_t(b.gate)]);
-    f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, !plan.cold.bounce, plan.layer_max_stride[size_t(b.up)]);
-    f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, !plan.cold.bounce, plan.layer_max_stride[size_t(b.down)]);
+    f.gate_up = L.expert_mat(b.gate, hot, mapped, f.cold_gu, pack.pin_archive, stride(b.gate));
+    f.up = L.expert_mat(b.up, hot, mapped, f.cold_up, pack.pin_archive, stride(b.up));
+    f.down = L.expert_mat(b.down, hot, mapped, f.cold_down, pack.pin_archive, stride(b.down));
     biases(b.gate);
   } else if (b.gate_up >= 0) {
-    f.gate_up = L.expert_mat(b.gate_up, plan.hot[b.gate_up], mapped, f.cold_gu, !plan.cold.bounce,
-                             plan.layer_max_stride[size_t(b.gate_up)]);
-    f.down = L.expert_mat(b.down, plan.hot[b.down], mapped, f.cold_down, !plan.cold.bounce,
-                          plan.layer_max_stride[size_t(b.down)]);
+    f.gate_up = L.expert_mat(b.gate_up, resident(b.gate_up), mapped, f.cold_gu, pack.pin_archive,
+                             stride(b.gate_up));
+    f.down = L.expert_mat(b.down, resident(b.down), mapped, f.cold_down, pack.pin_archive,
+                          stride(b.down));
     biases(b.gate_up);
   } else {
     // Gate and up stored apart, stacked here as one gate|up matrix (the gate naming its planes): its cold experts take
     // mapped pages as a stored gate|up's do; off the mapped path the layer stays whole on the device
     // (LoadLayout::kept_whole: the CPU path computes no stack made at load).
-    const int hot = plan.hot[b.gate];
-    if (hot < b.n_experts && (!mapped || plan.hot[b.up] != hot || plan.hot[b.down] != hot))
+    const int hot = resident(b.gate);
+    if (hot < b.n_experts && (!mapped || resident(b.up) != hot || resident(b.down) != hot))
       throw std::logic_error("gate and up stacked at load take cold experts only on mapped pages, all at one split");
     // Their per-expert scales may differ: the stack takes gate's (first_scales), the routed weights up's over them
     // (up_over_gate above).
     std::shared_ptr<ColdMatrix> gate_cold, down_cold;
-    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, mapped, gate_cold, !plan.cold.bounce,
-                             plan.layer_max_stride[size_t(b.gate)], true);
-    f.down = L.expert_mat(b.down, hot, mapped, down_cold, !plan.cold.bounce,
-                          plan.layer_max_stride[size_t(b.down)]);
+    f.gate_up = L.expert_mat(std::vector<int>{b.gate, b.up}, hot, mapped, gate_cold, pack.pin_archive,
+                             stride(b.gate), true);
+    f.down = L.expert_mat(b.down, hot, mapped, down_cold, pack.pin_archive,
+                          stride(b.down));
     biases(b.gate);
   }
-  if (!slab && !plan.mapped_experts.empty()) bind_mapped_moe(L, b, plan, &f, deferred);
   // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
   // stored in native planes. Their first call may be inside adaptive graph capture, where
   // the table upload is forbidden. Deferred projections have no data pointers until publish.
@@ -1424,6 +1435,17 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   // nor stacks gate and up under gate's scale (up_over_gate): up's delta would come out times up's over gate's
   expect(!f.lora || up_over_gate.empty(), "an MoE layer with adapters whose gate and up have scales apart");
   return f;
+}
+
+MoeBlock legacy_moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan,
+                    AdapterCarve& carve, const flyx_model_desc& d,
+                    std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
+  const size_t gate = size_t(b.gate_up >= 0 ? b.gate_up : b.gate);
+  const bool mapped = !L.model()->slab_sink && gate < plan.mapped_experts.size() && plan.mapped_experts[gate];
+  const bool movable = gate < plan.movable_experts.size() && plan.movable_experts[gate];
+  auto block = moe(L, b, sm, carve, d, deferred, {plan.hot, plan.layer_max_stride, mapped, movable, !plan.cold.bounce});
+  if (mapped) bind_mapped_moe(L, b, plan, &block, std::move(deferred));
+  return block;
 }
 
 // A DSpark layer; its linears stream-quantized to `dq` as DFlash2's are (a file in GGML blocks keeps them unless
@@ -3063,7 +3085,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       }
       case FLYX_BLOCK_REL_ATTN: put_block(m, i, rel_attn(layers, b.rel_attn, sm, carve)); break;
       case FLYX_BLOCK_MOE:
-        put_block(m, i, moe(layers, b.moe, sm, offload, carve, d, deferred_moe[size_t(i)]));
+        put_block(m, i, legacy_moe(layers, b.moe, sm, offload, carve, d, deferred_moe[size_t(i)]));
         break;
       case FLYX_BLOCK_DV: {
         const int e = ref(i, b.dv.embed, FLYX_BLOCK_EMBED, "embedding");
@@ -3176,7 +3198,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
     switch (b.kind) {
       case FLYX_BLOCK_ATTN: put_block(m, i, attention(L, b.attn, sm, carve, q.mtp)); break;
       case FLYX_BLOCK_MLP: put_block(m, i, mlp(L, b.mlp, carve, q.mtp)); break;
-      case FLYX_BLOCK_MOE: put_block(m, i, moe(L, b.moe, sm, offload, carve, d)); break;  // the plan's, as the target's
+      case FLYX_BLOCK_MOE: put_block(m, i, legacy_moe(L, b.moe, sm, offload, carve, d)); break;  // the plan's, as the target's
       case FLYX_BLOCK_HC: put_block(m, i, bind_hc(L, b.hc, hc_dq)); break;
       case FLYX_BLOCK_MTP: {
         MtpBlock t;
@@ -3530,15 +3552,7 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
     case FLYX_BLOCK_REL_ATTN:
       return Block{rel_attn(L, b.rel_attn, sm, carve)};
     case FLYX_BLOCK_MOE: {
-      LoadLayout plan{};
-      if (!deferred) {
-        const size_t nw = size_t(std::max(0, d.n_weights));
-        plan.mapped_experts.assign(nw, 0);
-        plan.movable_experts.assign(nw, 0);
-        plan.layer_max_stride.assign(nw, 0);
-        plan.hot.assign(nw, b.moe.n_experts);
-      }
-      return Block{moe(L, b.moe, sm, plan, carve, d, deferred)};
+      return Block{moe(L, b.moe, sm, carve, d, deferred)};
     }
     case FLYX_BLOCK_MTP: {
       MtpBlock t;
@@ -3724,7 +3738,7 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
 }
 
 void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab_bytes,
-                               std::vector<LayerRing::PagedFixup>* out_fixups) {
+                               std::vector<PagedFixup>* out_fixups) {
   if (!slab_base || slab_bytes == 0 || !out_fixups) return;
   auto track = [&](auto& ptr) {
     if (!ptr) return;
@@ -4431,20 +4445,12 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   }
 
   // 2. Non-paged fixed blocks (MTP MoE, Vision*, DSpine, EAGLE4, DV, KV_SHARED_MTP, PerLayerInput, non-packable MoE).
-  LoadLayout fixed_moe_plan{};
-  fixed_moe_plan.mapped_experts.assign(size_t(std::max(0, sd.n_weights)), 0);
-  fixed_moe_plan.movable_experts.assign(size_t(std::max(0, sd.n_weights)), 0);
-  fixed_moe_plan.layer_max_stride.assign(size_t(std::max(0, sd.n_weights)), 0);
-  fixed_moe_plan.hot.assign(size_t(std::max(0, sd.n_weights)), INT_MAX);
   for (int i = 0; i < sd.n_blocks; ++i) {
     if (sk.block_is_paged[size_t(i)]) continue;
     const flyx_block& b = sd.blocks[i];
     switch (b.kind) {
       case FLYX_BLOCK_MOE: {
-        const int E = b.moe.n_experts;
-        for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
-          if (w >= 0 && w < sd.n_weights) fixed_moe_plan.hot[size_t(w)] = E;
-        put_block(m, i, moe(L, b.moe, sk.sm, fixed_moe_plan, *carve_sp, sd));
+        put_block(m, i, moe(L, b.moe, sk.sm, *carve_sp, sd));
         break;
       }
       case FLYX_BLOCK_VISION_STEM: put_block(m, i, vision_stem(L, b.vision_stem)); break;

@@ -27,7 +27,7 @@
 
 namespace flyx::cuda {
 
-// One projection's planes inside each group's object (ExpertAddressSpace::PagedGroupLayout's offsets and strides).
+// One projection's planes inside each group's object (PagedGroupLayout's offsets and strides).
 struct PagedProjectionPlanes {
   size_t data_off = 0, scales_off = 0, rs_off = 0;
   size_t data_stride = 0, scales_stride = 0;

@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/paged/staging_ring.h"
 
 namespace flyx::cuda {
 // Submit both D2H reads before resident GEMMs. WDDM can buffer commands until the stream is queried.

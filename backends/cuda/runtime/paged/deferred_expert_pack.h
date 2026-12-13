@@ -14,7 +14,7 @@
 
 #include "backends/cuda/loader/expert_destination.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
-#include "backends/cuda/runtime/offload/paged_group_offsets.h"
+#include "backends/cuda/runtime/paged/paged_group_offsets.h"
 
 namespace flyx::cuda::paged {
 

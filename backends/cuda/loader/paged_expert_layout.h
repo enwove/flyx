@@ -13,7 +13,7 @@
 #include <vector>
 
 #include "backends/cuda/loader/layout.h"
-#include "backends/cuda/runtime/offload/paged_group_offsets.h"
+#include "backends/cuda/runtime/paged/paged_group_offsets.h"
 #include "flyx/backend_abi.h"
 
 namespace flyx::cuda {

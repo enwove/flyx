@@ -6,7 +6,7 @@
 // below) on every shape; paged_expert_layer: the same geometry from a model description alone, for NVFP4, GGML blocks,
 // bf16 rows, stacks and separate ups, per-expert scales and a layer's partial last group (the CUDA paged test compares
 // it with an opened layer's describe_paged_group).
-#include "backends/cuda/runtime/offload/paged_group_offsets.h"
+#include "backends/cuda/runtime/paged/paged_group_offsets.h"
 
 #include <cstdint>
 #include <cstring>

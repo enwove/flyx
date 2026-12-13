@@ -17,7 +17,7 @@
 #include "backends/cuda/loader/file_reads.h"
 #include "backends/cuda/loader/layout.h"
 #include "backends/cuda/loader/paged_expert_layout.h"
-#include "backends/cuda/runtime/offload/layer_ring.h"
+#include "backends/cuda/loader/weight_layout.h"
 #include "backends/cuda/runtime/working_set.h"
 #include <deque>
 #include <set>
@@ -353,6 +353,6 @@ void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int bloc
 // Collect every relocatable weight pointer inside `blk` that lies within `[slab_base, slab_base + slab_bytes)`
 // as `{offset_from_base, setter}` fixups for PagedWeightsState.
 void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab_bytes,
-                               std::vector<LayerRing::PagedFixup>* out_fixups);
+                               std::vector<PagedFixup>* out_fixups);
 
 }  // namespace flyx::cuda

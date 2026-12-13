@@ -101,7 +101,7 @@ struct DenseObject {
   int layer_index = -1;              // physical layer index for dense_weights (-1 for embed/head)
   std::vector<int> weight_layers;    // all indices in LayerRing::weight_layers() sharing this physical layer
   std::vector<int> blocks;
-  std::vector<LayerRing::PagedFixup> fixups;
+  std::vector<PagedFixup> fixups;
   size_t packed_bytes = 0;
   uint8_t* baseline_base = nullptr;  // fixed-VA / host_read baseline set by bind_paged_weights
   uint8_t* last_bound_base = nullptr;
@@ -114,7 +114,7 @@ struct ExpertGroupEntry {
   int part = 0;
   int first_expert = 0;
   int count = 0;
-  ExpertAddressSpace::PagedGroupLayout layout;
+  PagedGroupLayout layout;
   uint8_t* host_ptr = nullptr;  // cached mirror of ObjectTable::get(tid).host_ptr() (unified host_pool_/pageable_pool_)
   size_t packed_bytes = 0;
   size_t slab_bytes = 0;
@@ -129,7 +129,7 @@ struct ExpertLayer {
   int top_k = 0;
   int group_experts = 0;
   bool biased = false;
-  ExpertAddressSpace::PagedGroupLayout layout;
+  PagedGroupLayout layout;
   std::vector<ExpertGroupEntry> groups;
   static constexpr int kDevBasesSlots = 8;  // pinned host ring for zero-stall async dev_bases updates on compute stream
   const uint8_t** dev_bases = nullptr;   // device [n_groups]
@@ -197,7 +197,7 @@ struct ExpertLayer {
 // paged_group_layout's from the model description): gate|up (or a separately stored gate), down, and a separately
 // stored up on planes of its own (else none).  Every binding of a group (publish, a step's rebind, restore) goes
 // through here, so the up moves with its object like gate and down.
-void bind_paged_group_mats(PagedExpertGroup& pg, const ExpertAddressSpace::PagedGroupLayout& lo, uint8_t* base,
+void bind_paged_group_mats(PagedExpertGroup& pg, const PagedGroupLayout& lo, uint8_t* base,
                            int count) {
   lo.bind(pg, base, count);
 }
@@ -309,7 +309,7 @@ struct DrafterPlaneCopy {
 struct DrafterImageProbe {
   std::vector<int> blocks;
   std::vector<DrafterPlaneCopy> planes;
-  std::vector<LayerRing::PagedFixup> fixups;
+  std::vector<PagedFixup> fixups;
   size_t total_bytes = 0;
 };
 
@@ -2129,7 +2129,7 @@ namespace {
 
 // A group layout's offsets as paged_group_offsets gives them (deferred_layer_destinations checks them against the
 // layer's description).
-PagedGroupOffsets group_offsets(const ExpertAddressSpace::PagedGroupLayout& lo) {
+PagedGroupOffsets group_offsets(const PagedGroupLayout& lo) {
   PagedGroupOffsets o;
   o.gu_data = lo.gu_data_off;
   o.gu_scales = lo.gu_scales_off;
@@ -2814,7 +2814,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         const auto& rec = tbl.get(tid);
         const int first_exp = int(rec.expert_first);
         const int count = int(rec.expert_count);
-        const ExpertAddressSpace::PagedGroupLayout lo =
+        const PagedGroupLayout lo =
             (pe.el.group_experts > 0 && count == pe.el.group_experts)
                 ? pe.el.layout
                 : mapped_exp.describe_paged_group(*pe.old_pair, count);

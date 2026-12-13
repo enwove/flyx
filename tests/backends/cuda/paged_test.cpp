@@ -8,7 +8,7 @@
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/mapped_experts.h"
-#include "backends/cuda/runtime/offload/paged_group_offsets.h"
+#include "backends/cuda/runtime/paged/paged_group_offsets.h"
 #include "backends/cuda/runtime/paged/bind_kv.h"
 #include "backends/cuda/runtime/paged/bind_rows.h"
 #include "backends/cuda/runtime/paged/bind_weights.h"
@@ -2249,8 +2249,8 @@ bool described_like(const ExpertMat& d, const ExpertMatPlanes& planes, const Exp
 // describe_paged_group's on the opened layer: every stride, offset and flag, the templates' fields, and the matrices
 // bind_paged_group_mats makes of both at one real object base (a host buffer of the group's bytes), field by field,
 // each plane at base + its offset.  The gather flags are the opened layer's priced choice, not layout.
-void expect_described_template(const ExpertAddressSpace::PagedGroupLayout& lo, const PagedExpertLayer& layer, int G) {
-  const ExpertAddressSpace::PagedGroupLayout d = paged_group_layout(layer, G);
+void expect_described_template(const PagedGroupLayout& lo, const PagedExpertLayer& layer, int G) {
+  const PagedGroupLayout d = paged_group_layout(layer, G);
   EXPECT(d.described && !lo.described);
   EXPECT(d.separate == lo.separate && d.biased == lo.biased && d.has_rs == lo.has_rs && d.group_bytes == lo.group_bytes);
   EXPECT(d.gu_data_stride == lo.gu_data_stride && d.gu_scales_stride == lo.gu_scales_stride &&
@@ -2317,7 +2317,7 @@ void expect_described_groups(const flyx_model_desc& d, flyx_bmodel* m) {
       return t.n_experts == G && t.N == want.rows && (!t.blk.data || t.blk.rows == G * want.rows);
     };
     for (int G = 1; G <= layer.gate_up.experts; ++G) {
-      const ExpertAddressSpace::PagedGroupLayout lo = space.describe_paged_group(pair, G);
+      const PagedGroupLayout lo = space.describe_paged_group(pair, G);
       const PagedGroupGeometry g = layer.group(G);
       const PagedGroupOffsets& o = g.offsets;
       EXPECT(lo.separate == g.separate && lo.biased == layer.biased);
@@ -3827,7 +3827,7 @@ void test_real_model_separate_gate_up_expert_groups() {
          m->offload->maps_experts());
   if (!moe.mapped || !moe.mapped->separate) return;
   auto& space = m->offload->mapped_experts();
-  using Layout = ExpertAddressSpace::PagedGroupLayout;
+  using Layout = PagedGroupLayout;
   const Layout lo = space.describe_paged_group(*moe.mapped, G);
   expect_described_groups(d, m);  // IQ4_XS gate and up run apart, Q4_K down
 

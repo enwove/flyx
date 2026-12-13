@@ -1,7 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/loader/weight_layout.h"
+#include "backends/cuda/runtime/paged/staging_ring.h"
 #include "backends/cuda/runtime/offload/weight_pages.h"
 
 #include <deque>
@@ -9,13 +10,6 @@
 namespace flyx::cuda {
 
 class WeightLoader;
-
-// Describes staged nodes independently of model architecture or execution width.
-struct WeightLayer {
-  flyx_weight_kind kind;
-  std::vector<int> blocks;
-};
-std::vector<WeightLayer> weight_layers(const flyx_model_desc& desc, std::span<const char> draft);
 
 // A target attention or GDN mixer starts a dense layer. Its MLP and preceding HC mixes use the same residency policy.
 // Companions can refer to their internal blocks directly, so those blocks always stay resident.  Names no block where
@@ -115,10 +109,6 @@ struct LayerRing {
 
   // Paged Class 3 migration hooks: extract packed dense/embed/head planes + fixups from LayerRing bands
   // and immediately destroy the old bands and staging ring so paged objects are the sole backing.
-  struct PagedFixup {
-    size_t offset = 0;
-    std::function<void(uint8_t*)> set;
-  };
   struct PagedImageCopy {
     std::vector<PagedFixup> fixups;
     size_t total_bytes = 0;

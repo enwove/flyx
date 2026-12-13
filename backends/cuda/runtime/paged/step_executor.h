@@ -3,7 +3,7 @@
 // policy decisions of its own.
 #pragma once
 
-#include "backends/cuda/runtime/offload/staging_ring.h"
+#include "backends/cuda/runtime/paged/staging_ring.h"
 #include "backends/cuda/runtime/paged/host_transfer_engine.h"
 #include "backends/cuda/runtime/paged/object_table.h"
 

@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "backends/cuda/runtime/checked_size.h"
-#include "backends/cuda/runtime/offload/paged_group_offsets.h"
+#include "backends/cuda/runtime/paged/paged_group_offsets.h"
 
 namespace flyx::cuda {
 
