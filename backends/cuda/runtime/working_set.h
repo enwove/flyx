@@ -40,6 +40,12 @@ struct WorkingSetFloorResult {
 };
 WorkingSetFloorResult set_working_set_floor(size_t min_bytes);
 
+// Maximum bytes of private pageable weight slabs safe to VirtualLock given the machine's current
+// physical memory sample and remaining unallocated pinned-pool demand. Leaves OS, WDDM
+// (dxgmms2.sys), and runtime pinned allocations generous free physical RAM so VirtualLock never
+// starves MmResidentAvailablePages.
+size_t pageable_ws_lock_budget(size_t pageable_total, const ProcessMemorySample& pm, size_t rem_pinned_need) noexcept;
+
 // Locks/unlocks a private pageable range into the process working set (Windows VirtualLock/VirtualUnlock; does NOT
 // consume WDDM GPU pinned quota). Returns false if the OS denies the lock; callers fall back to prefetch_host_range.
 bool lock_working_set_range(void* p, size_t bytes);

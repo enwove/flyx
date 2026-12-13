@@ -1884,10 +1884,23 @@ void ObjectTable::release_host_granule_range(int id, size_t offset, size_t bytes
 size_t ObjectTable::lock_pageable_working_set(size_t lock_budget, WorkingSetFloorResult* out_floor) {
   if (out_floor) *out_floor = {};
   if (lock_budget == 0) return 0;
-  const ProcessMemorySample pm = sample_process_memory();
-  const size_t floor_target = std::max(size_t(pm.working_set_bytes), lock_budget) + (size_t(256) << 20);
+  size_t already_locked = 0;
+  for (const auto& rec : objects_) {
+    if (!rec.active || rec.pageable_ws_locked.empty()) continue;
+    const size_t gran = pageable_pool_->granule();
+    for (uint8_t b : rec.pageable_ws_locked)
+      if (b) already_locked += gran;
+  }
+  for (const auto& seg : pageable_arena_) {
+    for (uint8_t b : seg.pageable_ws_locked)
+      if (b) already_locked += seg.granule;
+  }
+  // Size the soft working-set minimum to cover only VirtualLock'd pageable weight slabs plus slack;
+  // never pass pm.working_set_bytes (which includes mapped CUDA pinned host memory and file views).
+  const size_t floor_target = already_locked + lock_budget + (size_t(256) << 20);
   const WorkingSetFloorResult fl = set_working_set_floor(floor_target);
   if (out_floor) *out_floor = fl;
+  if (!fl.ok) return 0;
 
   size_t locked = 0;
   auto lock_runs = [&](uint8_t* base, const std::vector<uint8_t>& committed, std::vector<uint8_t>& ws_locked,

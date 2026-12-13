@@ -3292,16 +3292,9 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   WorkingSetFloorResult ws_floor{};
   size_t ws_locked_total = 0;
   if (pageable_total > 0) {
-    const ProcessMemorySample pm = sample_process_memory();
-    const size_t cur_ws = size_t(pm.working_set_bytes);
-    const size_t avail_phys = size_t(pm.avail_phys_bytes);
     const size_t rem_pinned_need =
         rt.reserved_host_pool_bytes() > pinned_total ? (rt.reserved_host_pool_bytes() - pinned_total) : 0;
-    const size_t pinned_headroom_needed = rem_pinned_need + (size_t(1) << 30);
-    const size_t lock_budget =
-        (cur_ws + avail_phys > pinned_headroom_needed)
-            ? std::min(pageable_total, cur_ws + avail_phys - pinned_headroom_needed)
-            : 0;
+    const size_t lock_budget = pageable_ws_lock_budget(pageable_total, sample_process_memory(), rem_pinned_need);
     if (lock_budget > 0) {
       ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     }
@@ -4160,16 +4153,9 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   WorkingSetFloorResult ws_floor{};
   size_t ws_locked_total = 0;
   if (pageable_total > 0) {
-    const ProcessMemorySample pm = sample_process_memory();
-    const size_t cur_ws = size_t(pm.working_set_bytes);
-    const size_t avail_phys = size_t(pm.avail_phys_bytes);
     const size_t rem_pinned_need =
         rt.reserved_host_pool_bytes() > pinned_total ? (rt.reserved_host_pool_bytes() - pinned_total) : 0;
-    const size_t pinned_headroom_needed = rem_pinned_need + (size_t(1) << 30);
-    const size_t lock_budget =
-        (cur_ws + avail_phys > pinned_headroom_needed)
-            ? std::min(pageable_total, cur_ws + avail_phys - pinned_headroom_needed)
-            : 0;
+    const size_t lock_budget = pageable_ws_lock_budget(pageable_total, sample_process_memory(), rem_pinned_need);
     if (lock_budget > 0) ws_locked_total = tbl.lock_pageable_working_set(lock_budget, &ws_floor);
     rt.transfer_engine().ensure_wc_ring();
     rt.transfer_engine().ensure_workers();

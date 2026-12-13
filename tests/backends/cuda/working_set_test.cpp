@@ -143,9 +143,64 @@ void test_mapping(const std::filesystem::path& path) {
 #endif
 }
 
+void test_pageable_ws_lock_budget() {
+  using flyx::cuda::ProcessMemorySample;
+  using flyx::cuda::pageable_ws_lock_budget;
+  constexpr size_t kGiB = size_t(1) << 30;
+  constexpr size_t kMiB = size_t(1) << 20;
+
+  // Tight 32 GiB Windows machine: 16 GiB working set already holds pinned + pageable weights,
+  // leaving only 1.4 GiB avail_phys. Must return 0 (never add working_set_bytes to avail_phys).
+  {
+    ProcessMemorySample pm{};
+    pm.total_phys_bytes = 32 * kGiB;
+    pm.working_set_bytes = 16 * kGiB;
+    pm.avail_phys_bytes = 1400 * kMiB;
+    check(pageable_ws_lock_budget(6 * kGiB, pm, 0) == 0,
+          "tight RAM refuses VirtualLock even when working_set_bytes is large");
+  }
+  // 32 GiB machine right at the 4.5 GiB reserve boundary (max(2 GiB, 32/8=4 GiB) + 512 MiB).
+  {
+    ProcessMemorySample pm{};
+    pm.total_phys_bytes = 32 * kGiB;
+    pm.working_set_bytes = 16 * kGiB;
+    pm.avail_phys_bytes = 4 * kGiB + 512 * kMiB;
+    check(pageable_ws_lock_budget(6 * kGiB, pm, 0) == 0, "at exact reserve boundary budget is 0");
+    pm.avail_phys_bytes += 1 * kGiB;
+    check(pageable_ws_lock_budget(6 * kGiB, pm, 0) == 1 * kGiB,
+          "partial headroom above reserve locks only the excess");
+    check(pageable_ws_lock_budget(6 * kGiB, pm, 1 * kGiB) == 0,
+          "remaining reserved pinned pool demand reduces lock budget");
+  }
+  // Spacious 64 GiB machine: 32 GiB avail_phys easily covers 8.5 GiB reserve + 6 GiB pageable.
+  {
+    ProcessMemorySample pm{};
+    pm.total_phys_bytes = 64 * kGiB;
+    pm.working_set_bytes = 18 * kGiB;
+    pm.avail_phys_bytes = 32 * kGiB;
+    check(pageable_ws_lock_budget(6 * kGiB, pm, 2 * kGiB) == 6 * kGiB,
+          "ample free RAM permits locking full pageable slab");
+  }
+  // Zero pageable or zero avail_phys always returns 0.
+  {
+    ProcessMemorySample pm{};
+    pm.total_phys_bytes = 32 * kGiB;
+    pm.avail_phys_bytes = 20 * kGiB;
+    check(pageable_ws_lock_budget(0, pm, 0) == 0, "zero pageable returns 0");
+    pm.avail_phys_bytes = 0;
+    check(pageable_ws_lock_budget(1 * kGiB, pm, 0) == 0, "zero avail_phys returns 0");
+  }
+#if defined(_WIN32)
+  // Soft working-set floor never enables HARDWS_MIN_ENABLE (which double-charges WDDM physical quota).
+  const auto fl = flyx::cuda::set_working_set_floor(64 * kMiB);
+  check(!fl.hard_min, "set_working_set_floor never sets HARDWS_MIN_ENABLE");
+#endif
+}
+
 }  // namespace
 
 int main() {
+  test_pageable_ws_lock_budget();
   const auto path =
       std::filesystem::temp_directory_path() / ("flyx-working-set-" + std::to_string(flyx::os::process_id()) + ".bin");
   test_mapping(path);
