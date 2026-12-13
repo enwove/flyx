@@ -21,6 +21,8 @@
 #include "backends/cuda/runtime/offload/mapped_experts.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
+#include "core/interfaces/options.h"
+#include "core/interfaces/paged_expert_options.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1458,6 +1460,16 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     if (resolved.gpu_layers != INT_MAX || resolved.gpu_experts != INT_MAX ||
         (opts && (opts->gpu_layers_plus_one || opts->gpu_experts_plus_one)))
       return fail("CUDA residency caps are retired. Use a resource plan through Engine::load.");
+    const std::string_view options = opts && opts->options ? opts->options : "";
+    for (const auto* key : interfaces::kRetiredExpertOptions)
+      if (!interfaces::backend_opt_get(options, key).empty())
+        return fail(std::string("CUDA option ") + key + interfaces::kRetiredExpertAdvice);
+    if (resolved.expert_hybrid > 2)
+      return fail("CUDA expert_hybrid expects 0, 1 or 2. Remove it for automatic scheduling.");
+    const auto path = interfaces::backend_opt_get(options, "expert_path");
+    if (resolved.expert_hybrid_given && ((path == "hybrid" && !resolved.expert_hybrid) ||
+                                        (path == "mapped" && resolved.expert_hybrid)))
+      return fail("CUDA expert_path and expert_hybrid conflict. Set only one.");
     if (resolved.expert_path == 3 || !resolved.expert_direct)
       return fail("CUDA paged weights require expert_path=mapped or expert_hybrid=1.");
 #endif

@@ -39,6 +39,7 @@
 #include "core/exec/post_open_quotes.h"
 #include "core/interfaces/atomic_file.h"
 #include "core/interfaces/options.h"
+#include "core/interfaces/paged_expert_options.h"
 #include "core/modelfile/load_reads.h"
 #include "core/os/env.h"
 #include "core/os/log.h"
@@ -14920,7 +14921,15 @@ std::string unsupported_load_option(const EngineOptions& opt) {
     return "--gpu-layers (gpu_layers) is retired. Remove the cap or specify dense weights in --resource-plan-file.";
   if (opt.gpu_experts >= 0 || !value("gpu_experts").empty())
     return "--gpu-experts (gpu_experts) is retired. Remove the cap or specify expert groups in --resource-plan-file.";
-  if (value("expert_path") == "cpu")
+  for (const auto* key : interfaces::kRetiredExpertOptions)
+    if (!value(key).empty()) return std::string(key) + interfaces::kRetiredExpertAdvice;
+  const auto hybrid = value("expert_hybrid");
+  const auto path = value("expert_path");
+  if (!hybrid.empty() && hybrid != "0" && hybrid != "1" && hybrid != "2")
+    return "expert_hybrid expects 0 (GPU), 1 or 2 (hybrid). Remove it for automatic scheduling.";
+  if ((path == "hybrid" && hybrid == "0") || (path == "mapped" && (hybrid == "1" || hybrid == "2")))
+    return "expert_path and expert_hybrid conflict. Set only one to choose GPU or hybrid computation.";
+  if (path == "cpu")
     return "expert_path=cpu is unavailable with paged weights. Use expert_path=mapped or expert_hybrid=1.";
   if (value("expert_direct") == "0")
     return "expert_direct=0 requires the retired loader. Remove it or use expert_path=mapped.";

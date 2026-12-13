@@ -95,7 +95,9 @@ int main(int argc, char** argv) {
     check(!host->open_layout && !host->open_layout_with_pinned_room, "CUDA exposes no legacy open hooks");
     flyx_model_desc desc{};
     for (const char* options : {"", "paged_skeleton=0", "paged_skeleton=1,gpu_layers=1",
-                                "paged_skeleton=1,expert_path=cpu"}) {
+                                "paged_skeleton=1,expert_path=cpu", "paged_skeleton=1,expert_hybrid_share=0",
+                                "paged_skeleton=1,expert_hybrid=3", "paged_skeleton=1,expert_hybrid_cache=0",
+                                "paged_skeleton=1,expert_hybrid=1,expert_path=mapped"}) {
       flyx_open_options oo{};
       oo.options = options;
       flyx_bmodel* m = nullptr;
@@ -205,6 +207,15 @@ int main(int argc, char** argv) {
   if (without_tree) reject(argv[2], o, "ModelTree");
   for (const char* opt : {"gpu_layers=0", "gpu_experts=1", "expert_direct=0", "expert_profile=auto",
                           "cost_fit=on", "cost_switch=on", "cost_fit_long=1", "expert_path=cpu",
+                          "expert_hybrid_share=-3", "expert_hybrid_share=-2", "expert_hybrid_share=-1",
+                          "expert_hybrid_share=0", "expert_hybrid_share=50", "expert_hybrid_share=100",
+                          "expert_hybrid_mode=fixed", "expert_hybrid_cache=0", "expert_hybrid=3",
+                          "expert_hybrid=0,expert_path=hybrid", "expert_path=mapped,expert_hybrid=2",
+                          "expert_split_strict=1", "expert_cpu_order=gpu", "expert_cpu_planes=1",
+                          "expert_cpu_profile=1", "expert_cpu_pool=0", "expert_cpu_handoff=0",
+                          "expert_cpu_driver=1", "expert_mapped_output=1", "expert_ticket=0",
+                          "expert_adapt=1", "expert_relocate_batch=0", "expert_load_order=0", "expert_load_caches=1",
+                          "expert_bank_experts=2", "expert_probe_rounds=8",
                           "expert_pack=legacy", "paged_skeleton=0", "prefill_layer_major=1"}) {
     auto options = o;
     options.backend_options = opt;
