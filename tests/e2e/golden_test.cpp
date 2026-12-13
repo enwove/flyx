@@ -5935,10 +5935,11 @@ int main(int argc, char** argv) {
       check(e.plan_shadow() == nullptr, label + ": zero legacy plan_shadow");
       check(!e.new_planner_active(), label + ": zero legacy new_planner");
       check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
-      uint64_t mig = 1;
-      const bool ok_mig = e.api()->legacy_migratable_host_bytes &&
-                          e.api()->legacy_migratable_host_bytes(e.bmodel(), &mig) == 0 && mig == 0;
-      check(ok_mig, label + ": zero legacy offload buffers");
+      check(!e.api()->legacy_migratable_host_bytes, label + ": no legacy migration callback");
+      flyx_memory_info mi{};
+      check(e.api()->memory && e.api()->memory(e.bmodel(), &mi) == 0 && !mi.reclaimable_device &&
+                !mi.reclaimable_pinned,
+            label + ": zero legacy migration credits");
     };
     check_zero_legacy(*plain, "zero-legacy guard (plain)");
     if (spec) check_zero_legacy(*spec, "zero-legacy guard (spec)");

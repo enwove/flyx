@@ -1874,12 +1874,14 @@ int startup_measure_graph_capture(flyx_bmodel* m, int32_t repeats, flyx_startup_
     for (int rep = 0; rep < n; ++rep) {
       flyx_seq* seq = nullptr;
       int rc = seq_new(m, probe_ctx, &seq);
+#ifdef FLYX_TEST_LEGACY_BIND
       if (rc == FLYX_ERR_HOST_OOM && !seq && !m->skeleton_mode && m->offload && m->offload->maps_experts()) {
         // Prior residency-ladder probes may have populated host caches for experts that are now back resident on GPU,
         // exhausting Windows' page-locked room before seq_new's tiny checkpoint allocation. Release only those idle caches.
         m->offload->mapped_experts().release_resident_host_caches(m);
         rc = seq_new(m, probe_ctx, &seq);
       }
+#endif
       if (rc == FLYX_ERR_OOM || !seq) {
         out->vram_skipped = 1;
         copy_err(out->error, g_error.empty() ? "seq_new_in OOM for graph capture probe" : g_error);

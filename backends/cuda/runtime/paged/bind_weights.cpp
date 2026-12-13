@@ -218,6 +218,7 @@ void bind_paged_layer_mats(MoeBlock& moe, int n_experts) {
   if (moe.separate_gate_up) whole(moe.up, g0.up);
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 // A mapped layer stores its gate and up apart (MappedExpertPair::separate).
 bool maps_separate_experts(const flyx_bmodel* m) {
   if (!m->offload || !m->offload->maps_experts()) return false;
@@ -237,6 +238,7 @@ bool declares_expert_groups(const ObjectTable& tbl) {
   return false;
 }
 
+#endif
 bool is_object_resident(const PagedRuntime& rt, int tid) {
   return rt.is_resident_object(tid);
 }
@@ -966,6 +968,7 @@ KeptEmbedProbe probe_kept_embed(flyx_bmodel* m, std::span<const int> blocks) {
   return out;
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 // A dense, embedding or head object's packed image over its weight layers' blocks: what the layer ring holds of them
 // at [0, ring.total_bytes), then the planes a drafter kept out of the ring, at [kept_base, total):
 //   - the head object's: the standalone HeadBlock allocations a head kept out of the ring (a drafter's `keep(head)`,
@@ -999,6 +1002,7 @@ ObjectImage probe_object_image(flyx_bmodel* m, const LayerRing& ring, ObjectClas
   return out;
 }
 
+#endif
 // Whether a drafter block reads embedding block `embed` (its `embed` names it), and whether in its prefill context too
 // (mtp_context, eagle4_context and dv_context gather its rows; the others read it in draft rounds only).
 struct EmbedDrafterReaders {
@@ -2163,6 +2167,7 @@ void refuse_streamed_in_place_embed(const PagedRuntime& rt, const std::unordered
       "allocations of its own on the paged path, as it does a kept head");
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   const auto migrate_t0 = std::chrono::steady_clock::now();
   PagedRuntime& rt = *m->paged;
@@ -3332,6 +3337,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
   if (any_deferred) m->clear_deferred_expert_weights();
 }
 
+#endif
 void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const auto mat_t0 = std::chrono::steady_clock::now();
   if (!m || !m->skeleton || !m->paged)
@@ -4335,6 +4341,7 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
     return;
   }
 
+#ifdef FLYX_TEST_LEGACY_BIND
   if (!m->offload || !m->offload->layers() || m->offload->layers()->weight_layers().empty()) return;
   auto* ring = m->offload->layers();
   const auto& wlayers = ring->weight_layers();
@@ -4430,8 +4437,10 @@ void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* obj
       }
     }
   }
+#endif
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 void migrate_paged_weights_if_needed(flyx_bmodel* m) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
@@ -4459,6 +4468,7 @@ void migrate_paged_weights_if_needed(flyx_bmodel* m) {
   }
 }
 
+#endif
 void bind_paged_weights(flyx_bmodel* m) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
@@ -4475,6 +4485,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   }
   if (!any_weight_obj) return;
 
+#ifdef FLYX_TEST_LEGACY_BIND
   // Non-offloaded models (e.g. tiny all-VRAM golden_test models carved in DeviceArena without LayerRing)
   // keep their arena weights and mask weight classes off in PagedRuntime. Synthetic test bindings (from_test)
   // deliberately construct paged_weights without a LayerRing.
@@ -4486,6 +4497,7 @@ void bind_paged_weights(flyx_bmodel* m) {
     return;
   }
 
+#endif
   // Phase 3 (early load VA reservation + VMM cost probe) populates ObjectTable fixed VAs only: defer
   // weight migration until phase 2 (final load publish after startup probes/layer-move measurements) or
   // an executable plan (phase 0/1) so load calibration rounds and measure_layer_move still see WeightPages.
@@ -4497,7 +4509,11 @@ void bind_paged_weights(flyx_bmodel* m) {
   PagedWeightsState& st = *m->paged_weights;
   if (!st.migrated) {
     if (m->skeleton) materialize_from_disk(m, st);
+#ifdef FLYX_TEST_LEGACY_BIND
     else migrate_weights(m, st);
+#else
+    else throw std::logic_error("paged weights require a skeleton for initial materialization");
+#endif
   }
   // Finish any in-flight tail-of-pass decode preload jobs and commit their populated tids before checking
   // resident_populated / copying any remaining non-overlapped decode-resident weights.
@@ -5452,6 +5468,7 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
   }
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 template <class LayerRingFn, class ExpertsFn>
 uint64_t sum_legacy_migratable(const flyx_bmodel* m, LayerRingFn&& layer_fn, ExpertsFn&& expert_fn) {
   if (!m || has_paged_weights(m) || !m->offload || !m->offload->layers() ||
@@ -5487,6 +5504,7 @@ uint64_t legacy_migratable_pinned_bytes(const flyx_bmodel* m) {
       [](const ExpertAddressSpace& ex) { return ex.paged_migratable_pinned_bytes(); });
 }
 
+#endif
 bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* plan) {
   if (!has_paged_weights(m) || !m->paged) return false;
   if (!plan) return true;

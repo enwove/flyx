@@ -49,6 +49,7 @@ int main(int argc, char** argv) {
     check(false, err);
     return test::finish("unified_load");
   }
+  if (cuda) check(!host->legacy_migratable_host_bytes, "production CUDA must not credit retired weight migration");
   // The backend layout and both planner phases must use the same effective KV settings.
   {
     auto e = std::make_unique<Engine>();

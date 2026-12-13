@@ -1018,7 +1018,7 @@ if(TARGET flyx-cuda)
   set_tests_properties(gpu_preflight PROPERTIES FIXTURES_SETUP gpu_preflight SKIP_RETURN_CODE 77)
   add_executable(cuda_loader_test backends/cuda/loader_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
-  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
+  target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_legacy_test flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
   add_dependencies(unified_load_test flyx-cuda)
   flyx_register_test(cuda_unified_load unified_load_test --cuda ${ASSETS}/tiny.flyx)
@@ -1043,23 +1043,23 @@ if(TARGET flyx-cuda)
   # at its ceiling, no capture, the plan left to the first count after the pack; sequences, rounds and passes refused.
   add_executable(cuda_graph_pending_test backends/cuda/graph_pending_test.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(cuda_graph_pending_test PRIVATE flyx_cuda_host flyx_core)
+  target_link_libraries(cuda_graph_pending_test PRIVATE flyx_cuda_legacy_test flyx_core)
   flyx_register_test(cuda_graph_pending cuda_graph_pending_test)
   # Paged VMM pool, fixed-VA object table, and walk-driven step executor.
   add_executable(paged_test backends/cuda/paged_test.cpp backends/cuda/paged_test.cu
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(paged_test PRIVATE flyx_cuda_host flyx_core)
+  target_link_libraries(paged_test PRIVATE flyx_cuda_legacy_test flyx_core)
   set_target_properties(paged_test PROPERTIES CUDA_ARCHITECTURES "${FLYX_CUDA_ARCHS}")
   flyx_register_test(cuda_paged paged_test)
   # The per-sequence paged slots' one owner on a real PagedRuntime: which passes map them.
   add_executable(slot_owner_cuda_test backends/cuda/slot_owner_cuda_test.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_host flyx_core)
+  target_link_libraries(slot_owner_cuda_test PRIVATE flyx_cuda_legacy_test flyx_core)
   flyx_register_test(cuda_slot_owner slot_owner_cuda_test)
   # ABI 113 on the tiny model: seq_kv_geometry against the real build, paged_kv modes, FLYX_ERR_BUSY.
   add_executable(cuda_seq_geometry_test backends/cuda/seq_geometry_cuda_test.cpp
                  ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_host flyx_core)
+  target_link_libraries(cuda_seq_geometry_test PRIVATE flyx_cuda_legacy_test flyx_core)
   flyx_register_test(cuda_seq_geometry cuda_seq_geometry_test ${ASSETS}/tiny.flyx)
   set_tests_properties(cuda_seq_geometry PROPERTIES FIXTURES_REQUIRED assets)
   # ABI 113's claims raced: seq_new_in from threads one barrier releases, on the tiny model with its own manifest
@@ -1069,7 +1069,7 @@ if(TARGET flyx-cuda)
   # The second file, the tiny Inkling-2 inkling2_cpu_ref writes, has ShortConv layers: an OWNER's rewind under an OFF
   # session's plan (its windows folded in their host copies) is tested on it.
   add_executable(cuda_seq_claim_test backends/cuda/seq_claim_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
-  target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_host flyx_core Threads::Threads)
+  target_link_libraries(cuda_seq_claim_test PRIVATE flyx_cuda_legacy_test flyx_core Threads::Threads)
   flyx_register_test(cuda_seq_claim cuda_seq_claim_test ${ASSETS}/tiny.flyx
                      ${CMAKE_BINARY_DIR}/inkling2_assets/cpu_ref/tiny_inkling2_bf16.gguf)
   set_tests_properties(cuda_seq_claim PROPERTIES FIXTURES_REQUIRED "assets;inkling2_models" SKIP_RETURN_CODE 77
@@ -1079,13 +1079,7 @@ if(TARGET flyx-cuda)
   # vision_room against encode_vision's allocations on the tiny VLM, the device's free memory set (the same hooks).
   add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
-  target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_host flyx_core)
-  # These standalone ABI fixtures compile their own backend.cpp to compare against the retired binder.
-  # Never enable this on the module, static backend, engine or end-to-end tests.
-  foreach(t cuda_loader_test cuda_graph_pending_test paged_test slot_owner_cuda_test cuda_seq_geometry_test
-            cuda_seq_claim_test cuda_vision_room_test)
-    target_compile_definitions(${t} PRIVATE FLYX_TEST_LEGACY_BIND)
-  endforeach()
+  target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_legacy_test flyx_core)
   flyx_register_test(cuda_vision_room cuda_vision_room_test)
   set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)

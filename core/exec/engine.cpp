@@ -17219,9 +17219,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   in.device_granularity_bytes = mi.granularity;
   in.gpu_memory_paged = os::gpu_memory_paged();
   in.live_paged_pool_device_bytes = mi.paged_device;
-  in.reclaimable_device_bytes = mi.reclaimable_device;
   in.live_paged_pinned_bytes = mi.paged_pinned;
-  in.reclaimable_pinned_bytes = mi.reclaimable_pinned;
   in.live_paged_host_bytes = mi.paged_pinned + mi.paged_pageable;
 
   in.pending_unpaged_session_device_bytes = pending.device;
@@ -17326,7 +17324,10 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     }
   }
   in.ram_available_bytes = os::system_memory().available;
+  // Only a backend performing legacy weight migration can release those three allocations.
   if (api_->legacy_migratable_host_bytes) {
+    in.reclaimable_device_bytes = mi.reclaimable_device;
+    in.reclaimable_pinned_bytes = mi.reclaimable_pinned;
     (void)api_->legacy_migratable_host_bytes(bm_, &in.legacy_freed_host_bytes);
   }
   // The pending sessions' pageable host bytes off the RAM pool compute_prefill_budgets sums (the available figure, then
@@ -17339,7 +17340,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       rest -= t;
     };
     take(&in.ram_available_bytes, 1);
-    take(&in.legacy_freed_host_bytes, 0);
+    if (api_->legacy_migratable_host_bytes) take(&in.legacy_freed_host_bytes, 0);
     take(&in.live_paged_host_bytes, 0);
   }
   *out = plan::compute_prefill_budgets(in);

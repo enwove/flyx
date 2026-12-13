@@ -1095,6 +1095,7 @@ RelAttnBlock rel_attn(WeightLoader& L, const flyx_rel_attn_block& b, const State
   return a;
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 void bind_mapped_moe(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan, MoeBlock* block,
                      std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
   // Gate and up apart (gate_up -1): run apart (separate_gate_up) or stacked at load (gpt-oss's), the gate naming the
@@ -1177,6 +1178,7 @@ void moe_ahead(WeightLoader& L, const flyx_moe_block& b, const LoadLayout& plan)
   }
 }
 
+#endif
 // A fixed projection packs all experts. A paged projection describes its planes until materialization.
 // Only the old binder supplies partial residency or a pre-existing mapping.
 struct MoePacking {
@@ -1438,6 +1440,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
   return f;
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 MoeBlock legacy_moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const LoadLayout& plan,
                     AdapterCarve& carve, const flyx_model_desc& d,
                     std::shared_ptr<const PagedExpertLayer> deferred = nullptr) {
@@ -1449,6 +1452,7 @@ MoeBlock legacy_moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm
   return block;
 }
 
+#endif
 // A DSpark layer; its linears stream-quantized to `dq` as DFlash2's are (a file in GGML blocks keeps them unless
 // nvfp4 is asked for and smaller).  Its block's Markov head and joint projection stay as stored: the head's 1-bit
 // copy is made of them (make_draft_weights).
@@ -2723,6 +2727,7 @@ DraftQuant resolve_hc_quant(const flyx_model_desc& d, const std::vector<char>& d
                                        : TargetQuant::kFloat);
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optional<uint64_t> free_pinned_ram_bytes) {
   m->hidden = d.hidden;
   m->vocab = d.vocab;
@@ -3469,6 +3474,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
   }
 }
 
+#endif
 void SkeletonDataDeleter::operator()(SkeletonData* p) const noexcept { delete p; }
 
 Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,

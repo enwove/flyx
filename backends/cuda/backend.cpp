@@ -2446,6 +2446,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         preserve_resident_kv = true;
       }
     }
+#ifdef FLYX_TEST_LEGACY_BIND
     // Before an executable plan (phase 0/1) pins resident weights into ObjectTable, ensure legacy
     // WeightPages/LayerRing weights have been migrated out of VRAM into packed host slabs so legacy + paged
     // VRAM are never simultaneously live. Phase 3 reserves VAs only before load probes; phase 2 is the post-probe
@@ -2453,6 +2454,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     if (plan->phase != 2u && plan->phase != 3u && m->paged->has_plan()) {
       paged::migrate_paged_weights_if_needed(m);
     }
+#endif
     // A plan handing cold experts to the CPU is checked, and the CPU workers started, before load_plan changes
     // anything bound; refused here, the bound plan stays as it was (no clearing as in the catch below).
     if (plan->phase != 3u) {
@@ -2621,12 +2623,14 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
   }
 }
 
+#ifdef FLYX_TEST_LEGACY_BIND
 static int legacy_migratable_host_bytes(flyx_bmodel* m, uint64_t* out_bytes) {
   if (!out_bytes) return fail("legacy_migratable_host_bytes: null out_bytes");
   *out_bytes = m ? paged::legacy_migratable_host_bytes(m) : 0;
   return 0;
 }
 
+#endif
 int measure_layer_move(flyx_bmodel* m, uint32_t layer, flyx_layer_residency_cost* cost) try {
   if (!m || !cost) return fail("measure_layer_move: missing model or output");
   *cost = {};
@@ -2818,7 +2822,11 @@ const flyx_backend_api kApi = {
     startup_measure_clocked_stages,
     expert_move_room,
     set_resource_plan,
+#ifdef FLYX_TEST_LEGACY_BIND
     legacy_migratable_host_bytes,
+#else
+    nullptr,
+#endif
     prefill_carried_workspace,
     last_pass_telemetry,
     cold_layer_caps,
