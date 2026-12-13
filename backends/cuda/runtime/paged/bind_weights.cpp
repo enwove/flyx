@@ -1254,26 +1254,11 @@ int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds)
     return rounds == kNvfp4RoundsQ8 ? FLYX_DT_GGML_NVFP4 : rounds == kNvfp4RoundsVec ? FLYX_DT_NVFP4 : 0;
   return 0;
 }
-ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState& st, size_t li,
-                                   HybridScratchShape* scratch = nullptr, int* max_K = nullptr, int* max_N = nullptr) {
+ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& moe, const PagedGroupLayout& lo,
+                                        HybridScratchShape* scratch, int* max_K, int* max_N) {
   ColdCpuLayerFit fit;
-  if (!m || !m->cpu_dispatch()) {
-    fit.why = "no CPU dispatcher";
-    return fit;
-  }
-  if (li >= st.expert_layers.size() || int(li) >= kHybridSlots / 2) {
-    fit.why = "past the CPU workers' layer slots";
-    return fit;
-  }
-  const auto& el = st.expert_layers[li];
-  if (el.moe_blocks.empty() || el.group_experts <= 0) {
-    fit.why = "no paged expert groups";
-    return fit;
-  }
   const int rounds = nvfp4_rounds_of(m->opt.kernels);
-  const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-  const auto& lo = el.layout;
   const auto gu = lo.described ? lo.gu_planes : ExpertMatPlanes::of(lo.gu_template);
   const auto dn = lo.described ? lo.dn_planes : ExpertMatPlanes::of(lo.dn_template);
   const int gu_dt = cold_cpu_mat_dtype(lo.gu_template, gu, rounds);
@@ -1292,7 +1277,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
   }
   fit.gate_up = true;
   if (max_K) *max_K = std::max(*max_K, moe.hidden);
-  if (max_N) *max_N = std::max(*max_N, el.layout.gu_template.N);
+  if (max_N) *max_N = std::max(*max_N, lo.gu_template.N);
   if (scratch) {
     scratch->max_K = std::max(scratch->max_K, moe.hidden);
     if (cold_split_f32_input(gu_dt)) {
@@ -1312,7 +1297,7 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
       (dn_nvfp4 || (dn.blk_data && lo.dn_template.blk.q8)) && dn_align > 0 &&
       (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
     fit.whole = true;
-    if (max_N) *max_N = std::max(*max_N, el.layout.dn_template.N);
+    if (max_N) *max_N = std::max(*max_N, lo.dn_template.N);
     if (scratch) {
       scratch->max_down_I = std::max(scratch->max_down_I, moe.inter);
       if (dn_dt != FLYX_DT_GGML_Q8_0 && dn_dt != FLYX_DT_GGML_NVFP4) {
@@ -1321,6 +1306,26 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
     }
   }
   return fit;
+}
+
+ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState& st, size_t li,
+                                   HybridScratchShape* scratch = nullptr, int* max_K = nullptr, int* max_N = nullptr) {
+  ColdCpuLayerFit fit;
+  if (!m || !m->cpu_dispatch()) {
+    fit.why = "no CPU dispatcher";
+    return fit;
+  }
+  if (li >= st.expert_layers.size() || int(li) >= kHybridSlots / 2) {
+    fit.why = "past the CPU workers' layer slots";
+    return fit;
+  }
+  const auto& el = st.expert_layers[li];
+  if (el.moe_blocks.empty() || el.group_experts <= 0) {
+    fit.why = "no paged expert groups";
+    return fit;
+  }
+  const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+  return cold_cpu_projection_fit(m, moe, el.layout, scratch, max_K, max_N);
 }
 
 // The paged CPU cold-expert workers and their scratch, built once for every layer cold_cpu_layer_fit admits.  True
@@ -4137,13 +4142,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
 
   st.migrated = true;
   st.from_skeleton = true;
-  // Sessions can be sized and created before the first plan that uses CPU workers.
-  if (m->cpu_execution) {
-    int k = 0, n = 0;
-    for (size_t li = 0; li < st.expert_layers.size(); ++li)
-      (void)cold_cpu_layer_fit(m, st, li, nullptr, &k, &n);
-    m->cpu_execution->set_mailbox_shape(k, n);
-  }
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   if (m->release_draft_blocks) {
     m->release_draft_blocks();
@@ -4191,6 +4189,19 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
 }
 
 }  // namespace
+
+void size_cpu_mailbox(flyx_bmodel* m) {
+  // The first session quote precedes weight placement and worker startup. One expert
+  // gives the same projection widths as a whole group, without reading the weights.
+  int k = 0, n = 0;
+  for (const auto& block : m->blocks) {
+    const auto* moe = std::get_if<MoeBlock>(&block);
+    if (!moe || !moe->described_experts || moe->described_experts->separate) continue;
+    const auto layout = paged_group_layout(*moe->described_experts, 1);
+    (void)cold_cpu_projection_fit(m, *moe, layout, nullptr, &k, &n);
+  }
+  m->cpu_execution->set_mailbox_shape(k, n);
+}
 
 void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects) {
   if (!m || !objects || objects->empty()) return;

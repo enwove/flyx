@@ -8027,6 +8027,9 @@ void test_paged_skeleton_materialize_and_parity() {
   }
   std::vector<uint16_t> router_data(size_t(E) * H, 0x3C00u);
   std::vector<uint16_t> tok_data(size_t(V) * H, 0x3C00u);
+  // Give the tied head distinct rows while keeping token zero as the greedy input across rounds.
+  for (int v = 1; v < V; ++v)
+    for (int h = v; h < H; h += 16) tok_data[size_t(v) * H + h] = 0;
   std::vector<float> norm_data(H, 1.f);
 
   flyx_tensor_view views[] = {
@@ -8094,6 +8097,7 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(ms->skeleton != nullptr);
   EXPECT(ms->skeleton_mode);
   EXPECT(!ms->offload && ms->cpu_execution);
+  EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   EXPECT(ms->bytes == 0);
   uint64_t mig_bytes = 123;
   EXPECT(api->legacy_migratable_host_bytes && api->legacy_migratable_host_bytes(ms, &mig_bytes) == 0 && mig_bytes == 0);
@@ -8196,6 +8200,7 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(api->set_resource_plan(ms, flat_p2_sk.c_plan()) == 0);
   EXPECT(ms->skeleton == nullptr);
   EXPECT(!ms->offload && ms->cpu_execution);
+  EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
   EXPECT(ms->paged_weights != nullptr);
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_groups.size() == static_cast<size_t>(E));
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).mapped == nullptr);
@@ -8281,6 +8286,7 @@ void test_paged_skeleton_materialize_and_parity() {
   };
   publish(false);
   const auto reference = run(a.get(), 0);
+  EXPECT(reference[0] > reference[1]);
   publish(true);
   EXPECT(run(b.get(), 1) == reference);
   EXPECT(run(a.get(), 1) == reference);
@@ -8290,7 +8296,6 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(run(b.get(), 1) == reference);
   publish(true);
   EXPECT(run(b.get(), 2) == reference);
-
 }
 
 // ABI 115 demand-paged multi-span resident_spans on PagedRuntime + unpaged VmmDemandBuf:

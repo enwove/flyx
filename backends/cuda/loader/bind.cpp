@@ -12,6 +12,7 @@
 #include "backends/cuda/loader/ple_budget.h"
 #include "backends/cuda/regions/layers.h"
 #include "backends/cuda/runtime/commit_room.h"
+#include "backends/cuda/runtime/paged/bind_weights.h"
 #include "backends/cuda/runtime/offload/layer_ring.h"
 #include "backends/cuda/runtime/offload/load_layout.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -4598,7 +4599,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   m->packing = false;
   L.finish();
 
-  if (any_moe_block) m->cpu_execution = std::make_unique<CpuExecution>();
+  if (any_moe_block) {
+    m->cpu_execution = std::make_unique<CpuExecution>();
+    paged::size_cpu_mailbox(m);
+  }
   m->layer_major_model_refusal = layer_major_refusal(sd);
   m->can_place_dense_layers = !sk.phys_wls.empty();
   m->can_place_embed = sk.embed_wl >= 0;

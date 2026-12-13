@@ -22,6 +22,8 @@ namespace flyx::cuda::paged {
 
 struct StepLists;
 
+void size_cpu_mailbox(flyx_bmodel* m);
+
 // Read-only load-time probe (ABI 109): raises each weight object's bytes/max_bytes to at least its actual
 // backend-packed byte size (e.g. GGML K-quant/IQ repacking or blocks=bf16) before VA reservation and migration.
 void probe_packed_weight_bytes(flyx_bmodel* m, std::vector<flyx_res_object>* objects);
