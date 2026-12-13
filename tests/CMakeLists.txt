@@ -581,6 +581,8 @@ flyx_add_py_test(cli_utf8_paths ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/utf8_p
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(kv_method_flags ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/kv_method.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
+flyx_add_py_test(cli_solve_plan ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/solve_plan_test.py
+                 ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(cli_usage ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/usage.py
                  ARGS $<TARGET_FILE:flyx-cli> ${ASSETS}/tiny.flyx FIXTURES assets)
 flyx_add_py_test(cli_pack ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-cli/pack_cli.py

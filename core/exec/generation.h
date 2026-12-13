@@ -186,6 +186,8 @@ class Generation {
   // generation is destroyed.
   Generation(Session* s, const GenerateRequest& req, TextSink sink);
   ~Generation();
+  // Fresh text prompt, no checkpoints. Solve through the same pass split as prefill without launching it.
+  static exec::PreparedStep preview_prefill(Engine& engine, int rows, exec::PrefillPreview& preview);
   Generation(const Generation&) = delete;
   Generation& operator=(const Generation&) = delete;
 
@@ -431,6 +433,7 @@ class Generation {
   bool unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out);
   // What decides where the remaining prompt's passes end, besides the solved shape (the unified prefill's split).
   plan::PrefillPassInputs unified_prefill_inputs(int align) const;
+  exec::PreparedStep plan_remaining_prefill(int align, exec::PrefillPreview* preview = nullptr);
   void unified_record_prefill_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   void unified_record_decode_metrics(int rows, int64_t pos_begin, double elapsed_ms);
   bool step4_prefill_moved_ = false;

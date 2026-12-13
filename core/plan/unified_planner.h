@@ -268,7 +268,9 @@ struct PlanRequest {
   std::vector<HandPlanShape> candidate_shapes;   // optional explicit candidate shapes
   std::string model_name;
   DecodeLayoutAmortization amortization;  // decode layout's payback horizons (decode rounds)
-  PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets (value semantics, tail)
+  PrefillSearchPolicy prefill_policy;  // automatic wide solver search domain/budgets
+  // Optional diagnostics for this call only. Never part of a cached plan.
+  std::vector<ShapeCandidateSummary>* evaluated_shapes = nullptr;
 };
 
 // Deterministic 64-bit hash of a WalkPlan + shape + active_classes_mask (+ kv_indexed) for fast cache lookup.

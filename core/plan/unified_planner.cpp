@@ -2284,6 +2284,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
   // Stored only where a later hit can be checked like a solve: the winner's shape and every pass shape of its quote
   // have a budget to compare against, and its passes follow from the key alone (passes_fixed_by_inputs).
   auto store_wide_cache = [&](const UnifiedPlan& p, uint64_t priv_ram, const PrefillQuote& q) {
+    // A constrained search cannot supply the winner for an unconstrained request.
+    if (!req.candidate_shapes.empty()) return;
     const std::optional<PrefillBudgets> solved_b = shape_budgets(req, p.shape);
     if (!solved_b || q.passes.empty() || !passes_fixed_by_inputs(req.work, p.shape)) return;
     std::vector<WidePassFit> fits;
@@ -3139,6 +3141,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     }
     sin.candidate_shapes = batch_shapes;
     ResidencySolverResult result = solve_prefill_residency(sin);
+    if (auto* trace = req.evaluated_shapes)
+      trace->insert(trace->end(), result.evaluated_shapes.begin(), result.evaluated_shapes.end());
     solver_any_batch_ran = true;
     solver_walks_spent += result.walks_evaluated;
     if (result.budget_exhausted) solver_search_truncated = true;
@@ -3261,6 +3265,8 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       probe.candidate_stage_ahead = {deeper->stage_ahead};
       probe.max_walks = solver_walks_spent;
       ResidencySolverResult deep = solve_prefill_residency(probe);
+      if (auto* trace = req.evaluated_shapes)
+        trace->insert(trace->end(), deep.evaluated_shapes.begin(), deep.evaluated_shapes.end());
       depth_probe_pull = deeper->pull_ahead;
       depth_probe_stage = deeper->stage_ahead;
       depth_probe_walks = deep.walks_evaluated;
@@ -3293,17 +3299,17 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     // stay-at-decode-layout fallback up to 4096 rows (allowing minimal weight trimming) so prefill runs a few wide passes
     // instead of dozens of 256-row passes.
     if (rows > 256 && req.candidate_shapes.empty()) {
-      const int wide_cap = std::min(rows, std::max(256, std::min(4096, req.state.max_prefill_rows)));
+      const int wide_cap = std::min({rows, 4096, max_sub});
       for (int w_try : {wide_cap, std::min(wide_cap, 2048), std::min(wide_cap, 1024)}) {
         if (w_try <= 256) break;
         if (eval_stay_home(w_try, /*allow_trim=*/true)) break;
       }
       if (!stay_home_cand.ok) {
-        const int base_stay = std::min(rows, std::max(1, std::min(256, req.state.max_prefill_rows)));
+        const int base_stay = std::min({rows, 256, max_sub});
         eval_stay_home(base_stay, /*allow_trim=*/true);
       }
     }
-    if (stay_home_cand.ok) {
+    if (stay_home_cand.ok && req.candidate_shapes.empty()) {
       stamp_solver_stats(stay_home_cand, /*target_exact=*/false);  // a stay winner is never solver-exact
       store_wide_cache(stay_home_cand, stay_home_cand.walk_result.host_peak_bytes + stay_home_cand.walk_result.pageable_bytes,
                        stay_quote);

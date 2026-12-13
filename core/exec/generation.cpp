@@ -2164,15 +2164,43 @@ plan::PrefillPassInputs Generation::unified_prefill_inputs(int align) const {
   return in;
 }
 
-bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
-  const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
-  auto live_epoch = [alloc] { return alloc ? alloc->epoch() : uint64_t(0); };
+exec::PreparedStep Generation::preview_prefill(Engine& engine, int rows, exec::PrefillPreview& preview) {
+  exec::PreparedStep rejected;
+  rejected.failure = exec::PrepareFailure::rejected;
+  if (rows <= 0 || rows > engine.options().max_ctx) {
+    rejected.error = "prefill rows outside the loaded context";
+    return rejected;
+  }
+  if (!engine.unified_loop_available()) {
+    rejected.error = "solve-plan requires the unified execution loop";
+    return rejected;
+  }
+  Session session(&engine);
+  if (!session.init(&rejected.error)) return rejected;
+  GenerateRequest request;
+  Generation gen(&session, request, {});
+  gen.n_ = rows;
+  gen.fresh_ = gen.fresh_passes();
+  std::lock_guard<std::recursive_mutex> lock(engine.resource_plan_mu());
+  gen.unified_bind_session(0);
+  return gen.plan_remaining_prefill(engine.prefill_align(), &preview);
+}
+
+exec::PreparedStep Generation::plan_remaining_prefill(int align, exec::PrefillPreview* preview) {
   // seq_limits, read only where a pass needs them (a pass wider than the base pass, a cut the backend may keep), at
   // most once a solve: the split keeps them for its later passes.
   const plan::PrefillPassLimitsReader read_limits = [this] {
     const flyx_seq_limits lim = e_->pass_limits(*s_);
     return plan::PrefillPassLimits{lim.max_rows, lim.max_snap_lag};
   };
+  plan::WorkBatch work = unified_work_batch(std::max(1, n_ - pos_), pos_, false);
+  work.prefill_passes = unified_prefill_inputs(align);
+  return unified_loop_.prepare_step(work, read_limits, preview);
+}
+
+bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* crossed_out, flyx_plan** handle_out) {
+  const exec::PlanAllocator* alloc = unified_loop_.context().allocator;
+  auto live_epoch = [alloc] { return alloc ? alloc->epoch() : uint64_t(0); };
   plan::PrefillPassSchedule& sched = unified_prefill_schedule_;
 
   // Records the bound state's epoch and lowers the pass's prefill plan with the shape it was bound with.
@@ -2219,8 +2247,6 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
     // the whole cover first: a first pass narrower than the plan's (a cut, the backend's limit or --prefill-chunk)
     // is bound alone, never the plan's width first and the pass's again.
     const int remaining = std::max(1, n_ - pos_);
-    plan::WorkBatch work = unified_work_batch(remaining, pos_, false);
-    work.prefill_passes = unified_prefill_inputs(align);
     // Verbose only, and only this generation's first prefill solve (unified_prefill_plan_ still unset): the planner's
     // home-cache counters around the call, so the log below can say whether the decode layout seeded at load was hit. This
     // runs in the caller's resource_plan_mu_ critical section, as every solve does, so the plain counters cannot
@@ -2229,7 +2255,7 @@ bool Generation::unified_prepare_prefill_pass(int align, int* end_out, int* cros
         (e_->options().verbose && !unified_prefill_plan_.ok) ? unified_loop_.context().planner : nullptr;
     const uint64_t home_hits_before = home_planner ? home_planner->decode_layout_cache_hits() : 0;
     const uint64_t home_misses_before = home_planner ? home_planner->decode_layout_cache_misses() : 0;
-    const exec::PreparedStep prep = unified_loop_.prepare_step(work, read_limits);
+    const exec::PreparedStep prep = plan_remaining_prefill(align);
     result_.plan_ms += prep.plan_ms;
     if (!prep.ok) {
       // Only a narrowed first pass's bind refused before the backend is solved again (once, the whole remaining

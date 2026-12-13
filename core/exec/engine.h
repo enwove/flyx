@@ -650,12 +650,6 @@ class Engine {
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
-  // Solves the fastest feasible prefill residency + shape plan for `rows` tokens at context `ctx_len` using
-  // `prefill_budgets()` and the Engine's live SpeedTable / VmmCostModel / decode phase masks.
-  bool solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, const std::string& plan_name,
-                          plan::ResidencySolverResult* out, std::string* err = nullptr,
-                          double stage_bytes_per_ms = 0.0,
-                          std::span<const plan::HandPlanShape> candidate_shapes = {}) const;
   // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
   std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
   // Captures submission-time pass identity/epoch before prefill runs and

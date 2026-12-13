@@ -382,6 +382,12 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
 
   int prefill_steps = 0;
   int decode_steps = 0;
+  // Preview the exact initial work. The first real prepare must still publish the layout.
+  PrefillPreview preview;
+  const auto dry = loop.prepare_step(init, {}, &preview);
+  CHECK(dry.ok && !dry.allocated.ok);
+  CHECK(mock_bm.set_plan_calls == 0);
+  planner.clear_cache();  // require an independent solve when comparing the real step
   int set_plans_after_first_decode = 0;
   std::string err;
 
@@ -392,6 +398,9 @@ void test_unified_loop_prefill_to_steady_decode_no_horizon() {
         res.ok = prep.ok;
         if (!w.is_decode_round) {
           ++prefill_steps;
+          CHECK(prep.plan.layout_hash == dry.plan.layout_hash);
+          CHECK(prep.plan.walk_plan.keep == dry.plan.walk_plan.keep);
+          CHECK(prep.plan.total_cost_ms == dry.plan.total_cost_ms);
           CHECK(prep.plan.phase == 0);
           CHECK(prep.plan.exec_ms > 0.0);
           CHECK(prep.plan.move_to_decode_ms >= 0.0);

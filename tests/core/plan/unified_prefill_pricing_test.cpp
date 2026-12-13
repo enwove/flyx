@@ -624,6 +624,8 @@ void test_manual_and_solved_same_decisions_same_price() {
   }
   const HandPlan hp = rules_of(a);
   rig.req.candidate_shapes.clear();
+  const UnifiedPlan automatic = planner.plan(rig.req);
+  check(automatic.ok && !automatic.cache_hit, "a constrained preview cannot seed the automatic plan cache");
   rig.req.hand_plan_override = &hp;
   const UnifiedPlan m = planner.plan(rig.req);
   check(m.ok, "the manual plan of the solved decisions plans");
@@ -1837,7 +1839,7 @@ void test_weights_on_disk_zero_move_in_and_cache_key() {
 void test_native_kv_indexer_qsa_unification_and_demand_paging() {
   constexpr int64_t kCap1M = 1048576;
   constexpr uint64_t kPlaneRow = 1024;  // 1 KiB/tok per plane -> 1 GiB/plane at 1M, 36 MiB/plane at 36K bucket
-  auto qsa_manifest = [](const ManifestRequest& mr) {
+  auto qsa_manifest = [=](const ManifestRequest& mr) {
     ResourceManifest m;
     m.visits = 2;
     const int rows = std::max(1, mr.rows);

@@ -97,7 +97,8 @@ void UnifiedExecutionLoop::bind(const LoopContext& ctx, const interfaces::Sessio
 }
 
 PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
-                                                const plan::PrefillPassLimitsReader& read_limits) {
+                                                const plan::PrefillPassLimitsReader& read_limits,
+                                                PrefillPreview* preview) {
   PreparedStep out;
   if (!bound()) {
     out.error = "UnifiedExecutionLoop::prepare_step: loop is not bound";
@@ -143,6 +144,26 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
   preq.hand_plan_override = work.is_decode_round ? nullptr : ctx_.hand_plan_override;
   preq.model_name = ctx_.model_name;
 
+  if (preview) {
+    preview->evaluated_shapes.clear();
+    preq.evaluated_shapes = &preview->evaluated_shapes;
+    preq.candidate_shapes = preview->candidates;
+    for (const auto& shape : preq.candidate_shapes) {
+      if (!state.allow_layer_by_layer && shape.order == interfaces::ManifestOrder::layer_by_layer) {
+        out.error = "backend does not support layer-by-layer prefill";
+        out.failure = PrepareFailure::rejected;
+        return out;
+      }
+    }
+    int& cap = preq.state.max_prefill_rows;
+    if (preview->max_sub_rows > 0 && (cap <= 0 || cap > preview->max_sub_rows)) cap = preview->max_sub_rows;
+    if (preq.hand_plan_override && (!preq.candidate_shapes.empty() || preview->max_sub_rows > 0)) {
+      out.error = "cannot combine a resource plan file with solve-plan shape constraints";
+      out.failure = PrepareFailure::rejected;
+      return out;
+    }
+  }
+
   const double t_plan0 = os::now_ms();
   out.plan = ctx_.planner->plan(preq);
   out.plan_ms = std::max(0.0, os::now_ms() - t_plan0);
@@ -186,6 +207,10 @@ PreparedStep UnifiedExecutionLoop::prepare_step(const plan::WorkBatch& work,
     out.passes = std::move(split);
   }
   out.bound_shape = bind_plan->shape;
+  if (preview) {
+    out.ok = true;
+    return out;
+  }
 
   // Stage 3: PlanAllocator — resident delta migration + cached walk/StreamArena compilation (0 VMM in-pass).
   const AllocateRequest areq = allocate_request(ctx_, &bound_model_, bind_plan, *bind_work, state, build_manifest);

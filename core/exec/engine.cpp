@@ -17767,6 +17767,7 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
   return true;
 }
 
+#if 0  // Retired standalone CLI solver. Remove with the inactive loaders.
 bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, const std::string& plan_name,
                                  plan::ResidencySolverResult* out, std::string* err,
                                  double stage_bytes_per_ms,
@@ -18102,6 +18103,7 @@ bool Engine::solve_prefill_plan(int rows, int64_t ctx_len, int max_sub_rows, con
   if (!plan::check_hand_plan_fit(out->walk_result, win_m, win_budgets, err)) return false;
   return true;
 }
+#endif
 
 void Engine::clear_unified_runtime() {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);

@@ -943,18 +943,6 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
   return eval_wp(all_pg);
 }
 
-// The plan file of a solved walk plan: hand_plan_rules_from_walk's rules (every decision a file states, exact by kind,
-// layer, visit and part) under the request's name and model and the solved shape.  False (*err) when the plan holds
-// a decision no file can state.
-bool build_hand_plan_from_walk(const ResourceManifest& m, const WalkPlan& wp, const ResidencySolverInput& input,
-                               const HandPlanShape& shape, HandPlan* hp, std::string* err) {
-  if (!hand_plan_rules_from_walk(m, wp, hp, err)) return false;
-  hp->name = input.plan_name;
-  hp->model = input.model_name;
-  hp->shape = shape;
-  return true;
-}
-
 // Writes the solved plan as a plan file (out->hand_plan, out->plan_json) and reads the text back once: it must parse,
 // name the solved shape and rebuild on `m` every decision a file states (same_hand_plan_decisions).  Runs once for
 // the plan a solve returns, never per candidate.  A decision no file can state, or text that reads back as another
@@ -967,32 +955,15 @@ void emit_hand_plan(const ResourceManifest& m, const ResidencySolverInput& input
     out->error = "solve_prefill_residency: the solved plan cannot be written as a plan file: " + why;
     out->plan_json.clear();
   };
-  HandPlan hp;
-  std::string why;
-  if (!build_hand_plan_from_walk(m, out->walk_plan, input, shape, &hp, &why)) return refuse(why);
   std::ostringstream desc;
   desc << "Solved by " << out->search_method << ": held VRAM " << (double(out->held_vram_bytes) / double(1ull << 20))
        << " MiB, pinned peak " << (double(out->pinned_peak_bytes) / double(1ull << 20)) << " MiB, private host RAM "
        << (double(out->private_host_ram_bytes) / double(1ull << 20)) << " MiB, priced pass " << out->timing.pass_ms
        << " ms, decode_copy " << out->timing.decode_copy_back_ms << " ms, kv_reload " << out->timing.kv_reload_ms
        << " ms, trans_vmm " << out->timing.transition_vmm_ms << " ms, TTFT " << out->timing.ttft_ms << " ms";
-  std::string json;
-  try {
-    json = format_hand_plan_json(hp, desc.str());
-  } catch (const std::exception& e) {
-    return refuse(std::string("its JSON cannot be written (") + e.what() + ")");
-  }
-  HandPlan back;
-  WalkPlan rebuilt;
-  if (!parse_hand_plan_json(json, &back, &why)) return refuse("the written JSON does not parse back: " + why);
-  if (!check_hand_plan_shape(back, hand_plan_request(hp, interfaces::ManifestRequest{}), &why))
-    return refuse("the written shape reads back as another: " + why);
-  if (!build_hand_plan_walk(back, m, &rebuilt, &why))
-    return refuse("the written rules do not build on the solved manifest: " + why);
-  if (!same_hand_plan_decisions(m, out->walk_plan, rebuilt, &why))
-    return refuse("the written file reads back as another plan: " + why);
-  out->hand_plan = std::move(hp);
-  out->plan_json = std::move(json);
+  std::string why;
+  if (!export_hand_plan(m, out->walk_plan, shape, input.plan_name, input.model_name, desc.str(),
+                        &out->hand_plan, &out->plan_json, &why)) refuse(why);
 }
 
 const char* keep_word(Keep k) {
@@ -2049,6 +2020,39 @@ PassTiming price_walk_pass(const ResourceManifest& manifest, const WalkPlan& pla
   out.total_ms = out.ttft_ms;
   out.valid = true;
   return out;
+}
+
+bool export_hand_plan(const ResourceManifest& m, const WalkPlan& walk, const HandPlanShape& shape,
+                      const std::string& name, const std::string& model, const std::string& description,
+                      HandPlan* plan, std::string* text, std::string* err) {
+  auto refuse = [err](const std::string& reason) {
+    if (err) *err = reason;
+    return false;
+  };
+  HandPlan hp;
+  std::string why;
+  if (!hand_plan_rules_from_walk(m, walk, &hp, &why)) return refuse(why);
+  hp.name = name;
+  hp.model = model;
+  hp.shape = shape;
+  std::string json;
+  try {
+    json = format_hand_plan_json(hp, description);
+  } catch (const std::exception& e) {
+    return refuse(std::string("its JSON cannot be written (") + e.what() + ")");
+  }
+  HandPlan back;
+  WalkPlan rebuilt;
+  if (!parse_hand_plan_json(json, &back, &why)) return refuse("the written JSON does not parse back: " + why);
+  if (!check_hand_plan_shape(back, hand_plan_request(hp, interfaces::ManifestRequest{}), &why))
+    return refuse("the written shape reads back as another: " + why);
+  if (!build_hand_plan_walk(back, m, &rebuilt, &why))
+    return refuse("the written rules do not build on the solved manifest: " + why);
+  if (!same_hand_plan_decisions(m, walk, rebuilt, &why))
+    return refuse("the written file reads back as another plan: " + why);
+  *plan = std::move(hp);
+  *text = std::move(json);
+  return true;
 }
 
 std::string format_hand_plan_json(const HandPlan& plan, const std::string& description) {

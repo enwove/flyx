@@ -58,6 +58,13 @@ struct LoopContext {
 // keys) plus every allocator-owned field (PlanAllocator::fill_snapshot), each written once.
 plan::RuntimeStateSnapshot snapshot_runtime_state(const LoopContext& ctx, const plan::WorkBatch& work);
 
+// Diagnostic constraints apply only to this solve. An empty preview uses the production search.
+struct PrefillPreview {
+  int max_sub_rows = 0;
+  std::vector<plan::HandPlanShape> candidates;
+  std::vector<plan::ShapeCandidateSummary> evaluated_shapes;
+};
+
 struct PreparedStep {
   bool ok = false;
   // Why it failed: rejected (planner found no plan, or the allocator refused before touching the backend) or
@@ -105,7 +112,9 @@ class UnifiedExecutionLoop {
   // A prompt's work (work.prefill_passes) binds the real first pass of the solve's split, checked whole before
   // anything binds; `read_limits` is called at most once, before the solve and only where a split may need seq_limits,
   // and the solve and the bind both use what it returned (work.prefill_passes->limits); never on a decode round.
-  PreparedStep prepare_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits = {});
+  // A preview stops after checking the split, before any allocator publication or execution.
+  PreparedStep prepare_step(const plan::WorkBatch& work, const plan::PrefillPassLimitsReader& read_limits = {},
+                            PrefillPreview* preview = nullptr);
 
   // Stage 3 only: reuse a previously solved UnifiedPlan (e.g. subsequent chunks of an already-planned multi-pass
   // prefill), compiling walk/StreamArena for `work`'s exact chunk width and `pos_begin` without re-solving shapes.

@@ -111,6 +111,18 @@ the run. Growing KV and ShortConv state therefore never ask the host for rows th
 
 ## Plans a solve writes
 
+`flyx solve-plan MODEL --rows 4096 --out prefill.json` previews the first prefill of a fresh session.
+It loads the model and initializes one session, then runs the same planner and pass split as generation.
+It stops before publishing the selected prefill layout or executing prompt tokens. Omit `--out` to write
+JSON to stdout. Use `--resource-plan-file prefill.json` with the same model, options and prompt length to
+replay the placement. A live server can choose a different plan when it reuses a prefix or shares KV pages
+with other sessions.
+
+The default search follows the backend's row limits. Use `--max-sub-rows` to cap the width, or
+`--solve-order pbp|lbl`, `--solve-pass-rows` and `--solve-sub-rows` to test a particular split.
+An infeasible explicit split fails. A diagnostic search never replaces the automatic winner in cache.
+The summary includes the estimated time to move weights in, run the passes and return to decode.
+
 `solve_prefill_residency` (with `emit_hand_plan_json`) writes its winner as a plan file and reads it back before
 it returns it. The file has to hold every decision the solve made: keep for each object; ownership; hold for
 streamed objects; host tier for every object except a single-copy resident; and `pull_ahead` and `stage_ahead`

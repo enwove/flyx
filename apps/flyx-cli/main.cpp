@@ -42,6 +42,7 @@
 #include "apps/flyx-cli/pack.h"
 #include "apps/flyx-cli/shape_flags.h"
 #include "core/exec/engine.h"
+#include "core/exec/generation.h"
 #include "core/exec/request.h"
 #include "core/exec/telemetry.h"
 #include "core/hub/hub.h"
@@ -81,7 +82,7 @@ struct Args {
   std::vector<std::string> command;  // the command line, for a prompt set's record
   std::string out_file;       // solve-plan --out FILE
   int solve_rows = 32768;     // solve-plan --rows N
-  int solve_max_sub_rows = 16384; // solve-plan --max-sub-rows N
+  int solve_max_sub_rows = 0; // solve-plan --max-sub-rows N
   int solve_pass_rows = 0;    // solve-plan --solve-pass-rows N (optional single-shape filter)
   int solve_sub_rows = 0;     // solve-plan --solve-sub-rows N
   std::string solve_order;    // solve-plan --solve-order lbl|pbp
@@ -101,6 +102,10 @@ constexpr int kPromptSetMaxNew = 512;
 [[noreturn]] void usage(bool asked = false) {
   std::fprintf(asked ? stdout : stderr,
                "usage: flyx {run|chat|bench|tokenize|template} MODEL [options]\n"
+               "       flyx solve-plan MODEL [--rows N] [--out FILE] [--plan-name NAME]\n"
+               "                       Preview a fresh prefill with the runtime planner and export its JSON plan.\n"
+               "                       Optional constraints: --max-sub-rows N, --solve-order lbl|pbp,\n"
+               "                       --solve-pass-rows N, --solve-sub-rows N.\n"
                "       flyx serve [MODEL] [options]   (the HTTP API; flyx serve --help lists its options)\n"
                "       flyx --version\n"
                "  MODEL                a .gguf or .flyx file, or a Hugging Face name (org/name:QUANT), fetched into\n"
@@ -581,7 +586,7 @@ std::vector<std::filesystem::path> files_read(const Args& a) {
 
 // Check output paths before truncating any file, including aliases of an input.
 bool writes_no_input(const Args& a) {
-  const std::string out = a.cmd == "bench" ? a.json_file : a.cmd == "run" ? a.rounds : "";
+  const std::string out = a.cmd == "bench" ? a.json_file : a.cmd == "run" ? a.rounds : a.out_file;
   if (out.empty() && a.shape_facts_file.empty()) return true;
   if (!out.empty() && !a.shape_facts_file.empty()) {
     const auto record = os::to_path(out), facts = os::to_path(a.shape_facts_file);
@@ -1119,20 +1124,8 @@ int cmd_solve_plan(const Args& a) {
     std::fprintf(stderr, "error: --rows exceeds the loaded context of %d tokens\n", e->options().max_ctx);
     return 1;
   }
-  plan::PrefillBudgets b;
-  std::string err;
-  plan::HandPlanShape shape;
-  shape.rows = a.solve_rows;
-  shape.order = interfaces::ManifestOrder::layer_by_layer;
-  shape.sub_rows = std::min(a.solve_max_sub_rows > 0 ? a.solve_max_sub_rows : a.solve_rows, a.solve_rows);
-  if (!e->prefill_budgets(shape, &b, &err)) {
-    std::fprintf(stderr, "error: prefill_budgets: %s\n", err.c_str());
-    return 1;
-  }
-  std::fprintf(stderr, "runtime prefill budgets: device %.1f MiB, pinned %.1f MiB, ram %.1f MiB\n",
-               double(b.device_bytes) / double(1ull << 20), double(b.pinned_bytes) / double(1ull << 20),
-               double(b.ram_bytes) / double(1ull << 20));
-  std::vector<plan::HandPlanShape> forced_cands;
+  exec::PrefillPreview preview;
+  preview.max_sub_rows = a.solve_max_sub_rows;
   if (a.solve_pass_rows > 0 || a.solve_sub_rows > 0 || !a.solve_order.empty()) {
     plan::HandPlanShape sh;
     sh.rows = a.solve_rows;
@@ -1142,22 +1135,21 @@ int cmd_solve_plan(const Args& a) {
                         (a.solve_order.empty() && a.solve_sub_rows > 0 && a.solve_sub_rows < pr);
     sh.order = is_lbl ? interfaces::ManifestOrder::layer_by_layer : interfaces::ManifestOrder::pass_by_pass;
     sh.sub_rows = is_lbl ? (a.solve_sub_rows > 0 ? a.solve_sub_rows : pr) : 0;
-    forced_cands.push_back(sh);
+    if (pr > sh.rows || sh.sub_rows > pr || (!is_lbl && a.solve_sub_rows > 0) ||
+        (preview.max_sub_rows > 0 && (is_lbl ? sh.sub_rows : pr) > preview.max_sub_rows)) {
+      std::fprintf(stderr, "error: incompatible solve-plan pass, order or sub-row constraints\n");
+      return 1;
+    }
+    preview.candidates.push_back(sh);
   }
-  plan::ResidencySolverResult solved;
-  if (!e->solve_prefill_plan(a.solve_rows, e->options().max_ctx, a.solve_max_sub_rows, a.solve_plan_name,
-                              &solved, &err, 0.0, forced_cands)) {
-    std::fprintf(stderr, "error: solve_prefill_plan: %s\n", err.c_str());
-    return 1;
-  }
-  if (!solved.evaluated_shapes.empty()) {
-    std::fprintf(stderr, "solve candidate shapes (%zu):\n", solved.evaluated_shapes.size());
-    for (const auto& cs : solved.evaluated_shapes) {
+  const auto step = Generation::preview_prefill(*e, a.solve_rows, preview);
+  const auto& solved = step.plan;
+  if (!preview.evaluated_shapes.empty()) {
+    std::fprintf(stderr, "solve candidate shapes (%zu):\n", preview.evaluated_shapes.size());
+    for (const auto& cs : preview.evaluated_shapes) {
       const int c_pr = cs.shape.pass_rows > 0 ? cs.shape.pass_rows : cs.shape.rows;
       const char* c_ord = cs.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp";
       if (cs.feasible) {
-        const uint64_t total_weights = 0;  // printed per-category below
-        (void)total_weights;
         std::fprintf(
             stderr,
             "  cand pass_rows=%d order=%s sub_rows=%d pull=%d stage=%d | ttft=%.1f pass=%.1f comp=%.1f exp=%.1f "
@@ -1175,37 +1167,40 @@ int cmd_solve_plan(const Args& a) {
       }
     }
   }
+  if (!step.ok || !solved.manifest) {
+    std::fprintf(stderr, "error: solve-plan: %s\n", step.error.empty() ? "no manifest" : step.error.c_str());
+    return 1;
+  }
+  const auto& sh = solved.shape;
+  const int pass = sh.pass_rows > 0 ? sh.pass_rows : sh.rows;
+  const auto& walk = solved.walk_result;
   std::fprintf(stderr,
                "solved plan: pass_rows=%d order=%s sub_rows=%d pull_ahead=%d stage_ahead=%d | "
-               "ttft=%.1f ms (pass=%.1f comp=%.1f exp=%.1f vmm=%.1f | dec_cb=%.1f kv_reload=%.1f trans_vmm=%.1f) | "
-               "dec_only=%.1f MiB tail_ovlp=%.1f MiB non_ovlp=(pin=%.1f, pg=%.1f) MiB kv_reload=%.1f MiB | "
-               "held=%.1f MiB res=%.1f MiB pinned=%.1f MiB pg=%.1f MiB privRAM=%.1f MiB\n",
-               solved.hand_plan.shape.pass_rows > 0 ? solved.hand_plan.shape.pass_rows : solved.hand_plan.shape.rows,
-               solved.hand_plan.shape.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp",
-               solved.hand_plan.shape.sub_rows, solved.hand_plan.pull_ahead, solved.hand_plan.stage_ahead,
-               solved.timing.ttft_ms, solved.timing.pass_ms, solved.timing.compute_total_ms,
-               solved.timing.exposed_transfer_total_ms, solved.timing.vmm_pass_total_ms,
-               solved.timing.decode_copy_back_ms, solved.timing.kv_reload_ms, solved.timing.transition_vmm_ms,
-               double(solved.timing.decode_only_weight_bytes) / double(1ull << 20),
-               double(solved.timing.tail_overlapped_decode_bytes) / double(1ull << 20),
-               double(solved.timing.non_overlappable_pinned_bytes) / double(1ull << 20),
-               double(solved.timing.non_overlappable_pageable_bytes) / double(1ull << 20),
-               double(solved.timing.kv_reload_bytes) / double(1ull << 20),
-               double(solved.held_vram_bytes) / double(1ull << 20),
-               double(solved.resident_weight_bytes) / double(1ull << 20),
-               double(solved.pinned_peak_bytes) / double(1ull << 20),
-               double(solved.walk_result.private_pageable_bytes) / double(1ull << 20),
-               double(solved.private_host_ram_bytes) / double(1ull << 20));
+               "ttft=%.1f ms (move_in=%.1f pass=%.1f return_to_decode=%.1f) | "
+               "held=%.1f MiB pinned=%.1f MiB private_pageable=%.1f MiB\n",
+               pass, sh.order == interfaces::ManifestOrder::layer_by_layer ? "lbl" : "pbp", sh.sub_rows,
+               solved.walk_plan.pull_ahead, solved.walk_plan.stage_ahead, solved.total_cost_ms, solved.move_in_ms,
+               solved.exec_ms, solved.move_to_decode_ms, double(solved.held_peak_bytes) / (1 << 20),
+               double(walk.host_peak_bytes) / (1 << 20), double(walk.private_pageable_bytes) / (1 << 20));
+  const auto name = a.solve_plan_name.empty() ? "solved-" + std::to_string(sh.rows) : a.solve_plan_name;
+  plan::HandPlan hand;
+  std::string json, err;
+  if (!plan::export_hand_plan(*solved.manifest, solved.walk_plan, sh, name, e->model_file().arch(),
+                              "Unified prefill plan for a fresh session", &hand, &json, &err)) {
+    std::fprintf(stderr, "error: cannot export unified plan: %s\n", err.c_str());
+    return 1;
+  }
   if (!a.out_file.empty()) {
     std::ofstream ofs(os::to_path(a.out_file), std::ios::binary);
-    ofs << solved.plan_json;
+    ofs << json;
+    ofs.close();
     if (!ofs) {
       std::fprintf(stderr, "error: cannot write %s\n", a.out_file.c_str());
       return 1;
     }
     std::fprintf(stderr, "wrote solved plan JSON to %s\n", a.out_file.c_str());
   } else {
-    print(solved.plan_json);
+    print(json);
   }
   return 0;
 }
