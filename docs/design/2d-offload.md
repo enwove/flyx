@@ -1,5 +1,8 @@
 # 2D offload: speed-table placement
 
+> This document records the earlier speed-table design. See [unified loading and request planning](weight-offload.md)
+> for the current runtime and CLI.
+
 Status: final, owner-approved 2026-12-05. This revision supersedes every
 earlier revision of this document: the selector is speed-table based from end
 to end, following the owner's confirmed `speed-table.md` v3 design note with

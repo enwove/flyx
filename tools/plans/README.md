@@ -3,9 +3,8 @@
 A plan file (`core/plan/hand_plan.h`) is the owner's execution plan for a resource walk: the shape one
 request runs as, for each object of the model's resource manifest whether it is resident, streamed, lent or
 read in place, and how many steps ahead to pull. `core/plan/resource_walk.*` turns it into per-step pull,
-release and write-back lists; the executor only follows them. There is no automatic planner behind a plan
-file: every placement below is the writer's, and a plan that does not fit is refused, never quietly replaced
-by `floor_plan()`.
+release and write-back lists; the executor only follows them. An explicit plan that does not fit is refused.
+Without a plan file the runtime selects placement automatically.
 
 ## Schema
 
@@ -100,8 +99,7 @@ A refusal names the peak step, what is live there (by kind and by placement), th
 shortfall. At each prefill publish, the request's actual shape must be the plan's shape
 (`check_hand_plan_shape`); a mismatch — like any refused publish (invalid walk, backend-rejected plan) —
 fails the request with that reason (review finding F-12: `publish_prefill_resource_plan` returns the
-refusal to `generation.cpp`, which fails the request instead of running on stale lists). No silent
-fallback: without `--resource-plan-file`, the engine uses `floor_plan()` exactly as before.
+refusal to `generation.cpp`, which fails the request instead of running on stale lists). An explicit plan failure never triggers automatic replanning.
 
 Read-after-write pulls: a streamed run pulls only the part of its read union that was host-valid before
 the run started (ranges an earlier run pulled or wrote back, plus `[read_begin, first_write_begin)`), and

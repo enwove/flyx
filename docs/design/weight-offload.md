@@ -1,4 +1,71 @@
-# Host-resident weights
+# Weight placement and context capacity
+
+`Engine::load` resolves the files, options and model description and calls `load_unified`.
+CUDA requires a `ModelTree`. Missing trees and unsupported placement options fail before any legacy
+bind can run. The selected drafters participate in the model's resource budget. The loader cannot
+substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
+selects another device. See the [load options](../server.md) for the supported choices.
+
+## What happens at load
+
+1. Open the backend skeleton and obtain its row limits. Reserve virtual addresses and measure packed
+   object sizes (phase 3). This step does not read the weight payload into its final placement.
+2. Budget device and host memory for weights, workspace and session state. An explicit `--ctx N`
+   must fit. With no length or `--ctx max`, find the largest feasible context for one active session,
+   bounded by the training length when known and the engine limit of 16,777,216 tokens. The search
+   uses the session layout and memory budgets before the weight sweep.
+3. Solve initial placement for `--load-prefill-rows` (default 4096, subject to backend limits).
+   The backend can use the file-read interface during the weight sweep (phase 2). The resulting
+   layout supplies the starting point for prefill (phase 0) and decode (phase 1).
+
+On CUDA, sessions have distinct virtual addresses. Physical KV pages come from shared device and host
+pools as the prefixes grow. `--sessions` limits the number of resident sessions. It does not multiply
+the KV budget by the context length. Admission accounts for the prompt and the requested reply, can
+release idle prefixes and can queue work behind running requests. Two sessions may each be within
+`--ctx` and still exceed the pool together.
+
+## Per-request plans
+
+The automatic prefill planner considers the uncached rows, pass limits and available memory. It prices
+the moves into prefill, the passes themselves and the return to decode. The default session starts
+with a base width of up to 256 rows, subject to context, backend limits and alignment.
+`--prefill-chunk` sets a pass width independently of the initial placement hint.
+
+```sh
+flyx solve-plan MODEL --rows 4096 --out prefill.json
+```
+
+This previews a fresh session using the runtime planner. It stops before publishing the request plan
+or executing prompt tokens. To replay it, pass `--resource-plan-file prefill.json` with the same model,
+options and prompt shape. The engine checks the plan against the memory budgets and the actual
+request shape. An incompatible plan fails. Prefix reuse and other active sessions can change the
+automatic choice on a server. See [plan files](../../tools/plans/README.md) for the schema and split controls.
+
+## Routed experts
+
+With `expert_path=mapped`, the GPU can read host-resident expert weights. On supported models,
+`expert_hybrid=1` allows hybrid execution. The unified loader rejects `expert_path=cpu` and the old
+`--gpu-experts` count. Use automatic placement or specify expert groups in a prefill plan.
+
+## Dense layer streaming
+
+A plan can keep dense weights resident or stream them for the steps that need them. A streamed
+object still needs device space during use. The plan must fit at peak occupancy, including workspace
+and prefetched objects. Use dense-weight rules in a plan for explicit placement. `--gpu-layers` is retired.
+
+## Disk caches
+
+The runtime can reuse measurements and planner data across loads. `FLYX_STRATA_PROFILE_DIR` selects
+the profile directory. The automatic planner uses its `plan_cache` subdirectory. A saved prefill plan
+is a separate, explicit input. A cache hit cannot override the request's shape and budget checks.
+
+## Earlier loader
+
+<details>
+<summary>Historical placement rules, cache formats and prefill loans</summary>
+
+The following notes explain the earlier loader and the measurements below. They describe retired
+options and retry policies. For current commands use the [CLI reference](../server.md).
 
 The binder and the memory estimator use the same offload plan, and the estimator sizes runtime workspace against post-weight free VRAM (`free_vram - weights_bytes`) so pre-open row width matches bind time. The model owns the placement, transfer streams and staging slots through `OffloadRuntime`. A sequence owns its round graphs. The elastic fitter accounts separately for resident weights, device workspace, pinned host memory and pageable archives. Its host room leaves out `--ram-reserve`, the host reservation and, once an attempt's weights have opened, the host memory a session keeps whatever the split (its checkpoints, with its K/V on the GPU, at the shortest context the load accepts). A retry that would move so many weights off the GPU that the session finds no host memory therefore takes a split with more resident instead, or fails at the fit with an error naming host memory. For models whose K/V stays on the GPU (detected by per-token session growth rather than fixed metadata), an explicit `--ctx N` whose minimum-row VRAM need still exceeds maximal offloading beyond arena-rounding and cached-extra slack fails before opening weights, reporting the missing VRAM (or host memory when host RAM blocks offloading) and the maximum supported context; under `--ctx max`, the fitter targets the longest context feasible with weight offloading (up to the model's trained max) so `--ctx max` is never shorter than a succeeding explicit `--ctx N`, while default CLI context keeps weights resident when they fit. For tiered-K/V models where host RAM caps an explicit `--ctx N`, the load releases cached file pages once and fails fast naming host memory and the maximum supported context instead of retrying VRAM splits or offloading weights into full host RAM. With `--kv-method auto`, the switch the open locks (the exact target K/V beside the plain weights and runtime) is priced at the split the target's own fit keeps, not at every weight resident: an offloaded model's switch would otherwise be 0, and every context, a short one too, would be read through the low-bit copy. Plain decoding and a drafter's load price it alike, from the target alone.
 
@@ -43,7 +110,7 @@ The load probe requires at least 1,024 observed decode pairs to form the logged 
 
 Load width pricing uses CUDA’s median of three bulk pinned host-to-device copies (64 MiB, with a 16 MiB fallback). Request and loan pricing prefer the fastest of three copies at those sizes, with the load probe as a fallback. The preferred rate is cached for the process by GPU UUID, PCI slot and driver. The expert-path chooser has a separate machine-keyed best-of-five bulk measurement. These rates are normalized to bytes per millisecond for the core planners. QSA's scattered fetch probe measures the cache's group-access pattern (median of five launches) separately and adds the fetch geometry to that link identity. The cached bulk and scattered probes measure on the backend's selected device and restore the caller's current device.
 
-### Per-request plans
+### Legacy per-request plans
 
 A server at a long context serves short requests too, and they run fastest on the most experts. So at each request's boundary the engine can move to the residency and session placement that request runs fastest on (`core/exec/request_plans.cpp`, `core/plan/request_plan.h`).
 
@@ -113,7 +180,7 @@ When cold MoE experts are mapped in host memory, every prefill pass reads nearly
 
 A loan return tries up to three non-OOM failures at one expert count. OOM allows backoff to fewer resident experts. If the split becomes unknown the engine disables request planning. The load probe tries its original split up to three times and reports failure to the loader if restoration fails.
 
-## Routed experts
+### Legacy routed experts
 
 When a model supports layer-major prefill (`prefill_layer_major`), a staged MoE node holds each of its expert
 projections across that node's sub-passes. Separate gate, up and down projections have distinct staging slots on
@@ -181,7 +248,7 @@ The quant in a GGUF filename describes the bundle. The two local Inkling files u
 
 The dense Qwen3.8-27B-UD-IQ3_XXS GGUF uses the Qwen3.5 architecture. Its 64 target layers mix gated delta net and attention blocks. The planner counts the target mixers separately from the MTP companion. The transfer unit uses the physical CUDA bytes of each projection after binding. For example, a stack of different packed types retains one typed run per group of adjacent matrices with the same type. A stack of several formats is held as `WeightLoader::lin_stack` holds it, in the format of most of its weights: its other members are a Q8_0 run beside packed ones, NVFP4 planes beside NVFP4, or the whole stack in BF16. The plan sizes the streamed image the same way.
 
-## Dense layer streaming
+### Legacy dense layer streaming
 
 The loader preserves the CUDA projection layout, including packed codes, scales, column dimensions and row permutations. Streamed projections are assembled at load, archived in page-locked RAM and released from VRAM before the next block. Each attention or GDN mixer, MLP and hyper-connection mix has its own transfer unit. A QSA indexer's query and key projections share the attention unit. The load plan counts those projections and the hyper-connection matrices in the host archive and staging slots. The output hyper-connection collapse and MTP weights stay resident. Two VRAM slots are sized for the largest unit assigned to each slot. Norms, small vectors, embeddings, output head and recurrent state follow the regular backend placement policy. The copy stream waits on a slot's last compute event, copies the next weight image and records readiness. The compute stream waits for readiness and returns the slot after its last use. This permits copy of the next block while the current block computes. Every prefill row or verification row in a pass reuses that transfer.
 
@@ -191,7 +258,7 @@ Layer streaming is not offered for every description (`stream_refusal`, by what 
 
 Together with the cold-expert rule under [Mapped GPU execution](#routed-experts), every Gemma 4 model therefore loads with all of its layers and experts on the device (E2B's and E4B's per-layer input table is a token table, placed as an untied embedding is, `token_table_on_host`: in page-locked host memory under `embed=host`, which `embed=auto` resolves to where under 32 GB of GPU memory are left after the weights, a pass gathering its tokens' rows from there): one that does not fit fails with the usual out-of-memory message (or keeps the layers whole where a split was asked for), and none computes on an offload path it was never run on. Its K/V stays on the device as well: a sliding layer's ring is never in tiers, a global layer's heads of 512 are wider than a cache in tiers takes (`kv_storage::tier_candidate`, the one rule the backend places a cache by and the core's joint fit and shadow planner price it by), and a cache read through proportional rotary takes no low-bit copy (`strata_takes`).
 
-## Disk caches
+### Legacy disk caches
 
 Offload and load-time measurements use several directories under the per-user flyx cache root (`%LOCALAPPDATA%\flyx\` on Windows, `$XDG_CACHE_HOME/flyx/` or `~/.cache/flyx/` elsewhere). Fresh measurements or learned routing can select another expert path, split or exact-to-Strata switch. Tokens stay invariant when the underlying arithmetic stays invariant. See [Routed experts](#routed-experts) and [the numerics contract](numerics.md).
 
@@ -226,6 +293,8 @@ A loan record is limited to 64 KiB and 64 measurement entries. Row counts run fr
 
 **Cold measurements.** Use `strata_profile=nocache` for fresh Strata switch, session-room, pass-compute, host-reserve, residency seed and loan-pass measurements and fresh in-memory prompt-mixture learning. `strata_profile=off` bypasses the same disk records and skips the Strata switch probe. The last `strata_profile` token wins. For a cold load across the full inventory, also set `FLYX_STRATA_PROFILE_DIR=off` for cost-fit picks, `expert_profile=0` for saved expert routing, `expert_path_cache=0` for expert-path and DDR files, and `expert_hybrid_cache=0` for hybrid tables. Start a fresh process to clear in-memory rates, including the QSA fetch probe’s process-local cache.
 
+</details>
+
 ## Architectural references
 
 Basalt's Inkling-2 documentation describes profile-guided placement, dynamic changes as KV grows, and staging experts on GPU for prefill. Its distributed v0.5.7 profile ranks 24 physical layers of 128 experts. Its pool groups routed rows by expert and selects AVX2 or AVX-512 row kernels by format and CPU capability. The GPU checks a per-visit completion ticket. The local runtime log reported seven workers and 1,354 of 3,072 experts in RAM for that pack. [Basalt Inkling-2 placement](https://github.com/jesdga95/basalt/blob/v0.5.7/docs/models/inkling2.md) [CPU row kernels](https://github.com/jesdga95/basalt/blob/v0.5.7/src/kernels/cpu/native_expert.cpp)
@@ -233,6 +302,8 @@ Basalt's Inkling-2 documentation describes profile-guided placement, dynamic cha
 Strata's Inkling hybrid dispatcher uses host-visible doorbells, CPU SIMD kernels and a persistent worker pool. It tracks decaying expert hit counts for promotion and can switch prefill to double-buffered DMA feeding GPU GEMMs. On Windows it can store weights in pageable RAM and copy through a small pinned buffer when pinning the arena would exceed its budget. Flyx retains a CUDA event as the bounded-poll fallback and uses stream-ordered events to protect shared staging storage. [Strata hybrid dispatcher](https://github.com/Niko1221/Strata/blob/c234774038d1c9249cb33637d27b895d47b39786/engine/src/inkling2/cuda/ink_hybrid.cuh) [CUDA host programming](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-host-programming.html)
 
 ## Measurements
+
+These results were recorded with the earlier loader. Its command lines include retired options.
 
 `cuda_bench h2d` measures the pinned H2D ceiling with 4, 32 and 256 MiB transfers. Verbose streaming runs report DMA bandwidth during sampled copies, separately for prefill and rounds. Device timestamps exclude the wait for a free slot. For plain decode, multiply the logged streamed bytes per full pass by steady-state passes per second to obtain effective streaming bandwidth. For multirow prefill use the actual number of passes, including the final short pass. Compare on the same prompt, context, GPU, driver, clocks and build. Verbose hybrid runs report the wall time from enqueuing the route copies to observing their event per layer visit, including GPU work ahead of the copies.
 
