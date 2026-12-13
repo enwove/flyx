@@ -43,13 +43,9 @@ struct PlanShadowTableAccess;
 
 namespace flyx::plan {
 
-// FLYX_USE_NEW_PLANNER: default OFF. When unset/off the engine runs the old
-// load path unchanged; when 1/true/on the load chooses placement via
-// decode_layout/OffloadPlanner, and exercises execution through apply_candidate.
-inline bool use_new_planner() {
-  const auto v = os::env_bool(env::kUseNewPlanner);
-  return v.value_or(false);
-}
+// Track A is retired. Changing the environment after load must never switch
+// a live engine's scheduler or generation to a different planner.
+inline constexpr bool use_new_planner() { return false; }
 
 // Where a cell lives. Pinned RAM is page-locked host memory the GPU reads
 // over the bus (same bits, slower past the device part); pageable RAM is the

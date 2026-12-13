@@ -721,6 +721,31 @@ std::unique_ptr<Engine> make(const std::string& path, const std::string& backend
   return e;
 }
 
+// Exercise streamed prefill with the production loader. Decode returns to the solved layout.
+std::unique_ptr<Engine> streamed_prefill(const std::string& model, EngineOptions opt, bool keep_first) {
+  const auto path = std::filesystem::temp_directory_path() /
+                    ("flyx-streamed-" + std::to_string(os::process_id()) + ".json");
+  json rules = json::array({{{"kind", "dense_weights"}, {"keep", "streamed"}}});
+  if (keep_first) rules.push_back({{"kind", "dense_weights"}, {"layers", {0}}, {"keep", "resident"}});
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out << json{{"shape", {{"rows", opt.prefill_chunk}, {"order", "pass_by_pass"}}},
+                {"default_keep", "resident"}, {"rules", rules}};
+  }
+  opt.resource_plan_file = path.string();
+  auto e = std::make_unique<Engine>();
+  std::string err;
+  const bool ok = e->load(model, opt, &err);
+  std::error_code ec;
+  std::filesystem::remove(path, ec);
+  if (!ok) {
+    std::fprintf(stderr, "streamed prefill load failed: %s\n", err.c_str());
+    std::exit(1);
+  }
+  check(e->unified_loop_available(), "streamed prefill uses unified execution");
+  return e;
+}
+
 void prefill_only_checks(Engine* e, const std::vector<int32_t>& base) {
   const int align = e->prefill_align();
   const int boundary = (64 + align - 1) / align * align;
@@ -1315,6 +1340,30 @@ void dv_chat_checkpoint(const std::string& model, const std::string& backend, co
             ": plain decoding's tokens, the fresh prefill's first token first");
 }
 
+// Mixed golden suites also exercise targets without a ModelTree. Check the refusal until the
+// target supplies a tree, then run its normal token and draft comparisons automatically.
+bool check_cuda_tree_refusal(const std::string& path, const std::string& backend) {
+  if (backend != "cuda") return false;
+  ModelFile file;
+  std::string err;
+  interfaces::ModelOptions mo;
+  mo.speculative = false;
+  mo.drafter = "none";
+  if (!file.open(path, &err)) return false;
+  auto model = interfaces::open_model(file, mo, &err);
+  if (!model || model->model_tree()) return false;
+  EngineOptions o;
+  o.backend = backend;
+  o.max_ctx = 512;
+  o.speculative = false;
+  o.drafter = "none";
+  auto e = std::make_unique<Engine>();
+  const bool loaded = e->load(path, o, &err);
+  check(!loaded && !e->bmodel() && err.find("requires a ModelTree") != std::string::npos,
+        "CUDA refuses a target without a ModelTree: " + err);
+  return true;
+}
+
 // The tiny Qwen3 (models/llama) with its DSpine drafter from its exact weights, drafting 15 a round: transformers'
 // tokens, and its drafts round for round the reference drafter's from transformers' own hidden states at its taps
 // (golden_qwen3_dspine.json): its taps and context on an architecture the reference has no model of.
@@ -1325,7 +1374,9 @@ void dspine_qwen3_checks(const std::string& dir, const std::string& backend) {
     return;
   }
   const json g = json::parse(f);
-  auto e = make(dir + "/tiny_qwen3_dspine.flyx", backend, true, "dspine", false, "draft_weights=exact", false, 512, 15);
+  const auto path = dir + "/tiny_qwen3_dspine.flyx";
+  if (check_cuda_tree_refusal(path, backend)) return;
+  auto e = make(path, backend, true, "dspine", false, "draft_weights=exact", false, 512, 15);
   bool tokens = true;
   int same = 0, total = 0;
   for (const auto& c : g["cases"]) {
@@ -1459,6 +1510,7 @@ void dspark_checks(const std::string& dir, const std::string& backend) {
 
   // The tiny Qwen3 (models/llama) with a DSpark drafter file beside it: its taps, context and rounds.
   const std::string qwen3 = dir + "/tiny_qwen3.flyx", drafter = dir + "/tiny_dspark_qwen3.flyx";
+  if (check_cuda_tree_refusal(qwen3, backend)) return;
   auto plain = make(qwen3, backend, false);
   EngineOptions o;
   o.backend = backend;
@@ -4105,8 +4157,9 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
     Session resident(plain.get());
     init_checked(resident);
     const auto expected = gen(resident, prompt, 12).tokens;
-    for (const char* cap : {"gpu_layers=0", "gpu_layers=1"}) {
-      auto streamed = make(model, backend, false, "none", false, cap);
+    for (bool keep_first : {false, true}) {
+      const char* cap = keep_first ? "stream after first layer" : "stream all layers";
+      auto streamed = streamed_prefill(model, plain->options(), keep_first);
       Session session(streamed.get());
       init_checked(session);
       check(gen(session, prompt, 12).tokens == expected, std::string(cap) + " preserves greedy tokens");
@@ -4114,14 +4167,15 @@ int plain_only(const json& g, const std::string& model, const std::string& backe
       batch_rounds(streamed.get(), {prompt, other}, {0, 0},
                    std::string(cap) + " interleaves streamed rounds from two sessions");
     }
-    // A streamed layer beside K/V in host memory (none of it on the GPU): a split round's attentions stage that K/V in
-    // their own stream, so its spans capture as graphs (such a session ran every round eagerly before).
-    auto tiered = make(model, backend, false, "none", false, "gpu_layers=1", false, 512, kReferenceWidth, false, 0);
+    EngineOptions tiered_options = plain->options();
+    tiered_options.kv_gpu = 0;
+    tiered_options.kv_ram = 1'000'000'000;
+    auto tiered = streamed_prefill(model, tiered_options, true);
     Session session(tiered.get());
     init_checked(session);
     const bool same = gen(session, prompt, 12).tokens == expected;
     const flyx_graph_stats gs = graph_stats(tiered.get(), session);
-    check(same && gs.from_graph > 0, "gpu_layers=1 beside K/V in host memory: greedy tokens from split round graphs (" +
+    check(same && gs.from_graph > 0, "streamed prefill beside host K/V: greedy tokens from round graphs (" +
                                          std::to_string(gs.from_graph) + " from a graph, " +
                                          std::to_string(gs.without_graph) + " without)");
   }
@@ -5024,9 +5078,8 @@ int main(int argc, char** argv) {
   auto plain8 = make(model, backend, false, g_block, true);
   auto spec8 = make(model, backend, true, g_block, true);
   auto mtp8 = make(model, backend, true, "mtp", true);
-  // Target layers past the first streamed through VRAM (gpu_layers=1) beside this drafter: no reference rounds, but
-  // its drafting must still give plain decoding's tokens, its oracle runs too (the drafter's own weights stay put).
-  auto streamed = backend == "cuda" ? make(model, backend, true, g_block, false, "gpu_layers=1") : nullptr;
+  // Stream target layers past the first beside this drafter, including its oracle runs.
+  auto streamed = backend == "cuda" ? streamed_prefill(model, spec->options(), true) : nullptr;
   std::printf("backend %s, drafts per round %d\n", spec->backend_name().c_str(), spec->width());
   // Without a drafter whose state follows its own rounds only, the rounds are timed once at load at the prompt's
   // context, a round costing the same at any context: no second timing however long the context
@@ -5078,7 +5131,7 @@ int main(int argc, char** argv) {
       const auto oracle = c["oracle"].get<std::vector<int32_t>>();
       streamed->api()->set_oracle(sto.seq(), oracle.data(), static_cast<int32_t>(oracle.size()));
       check(gen(st, prompt, N).tokens == want && gen(sto, prompt, N).tokens == want,
-            g_block + " beside streamed layers (gpu_layers=1), oracle drafts too: the reference's tokens");
+            g_block + " beside streamed prefill layers, oracle drafts too: the reference's tokens");
     }
 
     Session ss(spec.get());

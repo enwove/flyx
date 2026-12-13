@@ -1400,24 +1400,7 @@ class Engine {
   // workspace) and the page-locked cap now beside what the process held before this load opened.  *why: what does not
   // hold, or with -v what does.
   bool plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const;
-  // The target-only QSA probe also returns the expert arithmetic of the load it kept.
-  bool load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                            std::optional<ExpertArithmetic>* expert_fit);
-  // joint_lowered_: the joint fit kept fewer experts than the weights' fit (retry without the joint fit on failure).
-  bool load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                 bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit);
-  // Step A straight-line new-planner load behind FLYX_USE_NEW_PLANNER.
-  // Called unconditionally from load_impl when the flag is on (never falls back
-  // to the legacy reopen loop). Quotes the whole feasible set once, builds
-  // PlanTable & picks via pick_offload_plan over SpeedTable measurements,
-  // enforces L4 admission, opens once, and checks readiness second; fails cleanly
-  // with fit_refusal_reason on any miss (zero reopen, zero old-cache reads).
-  bool load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
-                             const std::vector<std::string>& later_drafters,
-                             const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                             int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
-                             std::string* err);
-  // First-principles unified load for models exposing a ModelTree on CUDA:
+  // Sole load path after file and model discovery. Host weights are ready at open. CUDA
   // opens a metadata-only backend skeleton (paged_skeleton=1, zero target weight I/O, zero LayerRing/MappedExperts),
   // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
   // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
@@ -1425,7 +1408,7 @@ class Engine {
   bool load_unified(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                     const std::vector<std::string>& later_drafters,
                     const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                    int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
+                    int dw_abi, bool requested_trees, bool ahead_started,
                     std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).

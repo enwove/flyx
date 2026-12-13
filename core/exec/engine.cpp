@@ -2215,10 +2215,7 @@ void Engine::log_memory_plan(int asked_ctx) const {
   if (opt_.verbose) log::info("flyx: memory: %s", memory_report().c_str());
 }
 
-bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
-  return load_with_expert_fit(path, opt, err, session_limit, nullptr);
-}
-
+#if 0  // Retired fitter retries. Keep with the inactive loaders until their removal.
 bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
                                   std::optional<ExpertArithmetic>* expert_fit) {
   PlainLoad plain_load;
@@ -2250,6 +2247,8 @@ bool Engine::load_with_expert_fit(const std::string& path, const EngineOptions& 
   // fail the same way before falling back.
   return load_impl(path, again, err, session_limit, /*warn_deprecated=*/false, plain_load, expert_fit);
 }
+#endif
+
 
 // Where this drafter-free load's answer holds (PlainProbeRecord).  The answer is the QSA store's rounding (qsa_rounds)
 // and the experts' arithmetic; a drafted load copies the count only with the CPU's arithmetic, whose record is never
@@ -2462,14 +2461,17 @@ void Engine::measure_link_rate() {
   }
 }
 
-bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit,
-                       bool warn_deprecated, PlainLoad& plain_load, std::optional<ExpertArithmetic>* expert_fit) {
-  // Invalidate opt-in wall samples on every load attempt, retry, and reopen
-  // so no sample from a previous backend open can survive.
+bool Engine::load(const std::string& path, const EngineOptions& opt, std::string* err, int session_limit) {
+  // Release plans against the backend that created them, even after a failed load.
+  clear_unified_runtime();
+  unified_manifest_load_ = false;
+  packed_experts_at_publish_ = false;
+  resource_plan_bm_ = nullptr;
+  active_resource_phase_ = -1;
+  resource_vmm_cost_.reset();
+  load_kv_geometry_.clear();
+  hand_plan_.reset();
   invalidate_new_planner_wall_quotes();
-  // A model a failed load left open (its exits after the open: the session's bill, host memory, its size), which
-  // load()'s retry without the joint fit comes back with: closed before this load opens another, else both would hold
-  // the device and pinned memory, and this load's fit would count what the first holds.
   auto close_attempt = [&] {
     step4_clear_plan_cache();
     plan::free_plans(api_, &plans_);
@@ -2518,15 +2520,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   host_keep_measured_.store(false);
   host_keep_session_pending_ = false;
   host_keep_profile_.exec_working_set = plan::sample_exec_working_set(os::host_memory());
-  // The load's steps, for its report (verbose): file, tokenizer and chat, backend, model, open, plans, rounds, memory.
-  double t[7] = {os::now_ms()};
   if (!file_.open(path, err, opt_.allow_path, opt_.shards)) return false;
   std::vector<std::string> later_drafters;  // the file's other recommended drafters (tried: the drafter loop below)
   const bool recommended = apply_recommended(file_.header(), &opt_, &later_drafters);
-  const std::string first_drafter = opt_.drafter;  // the file's first recommended drafter, when it recommends one
-  std::string listed = first_drafter;  // the list as the file gives it ("dflash2+mtp"), for the load's report
-  for (const std::string& d : later_drafters) listed += "+" + d;
-  const bool a_list = !later_drafters.empty();
   for (const std::string& f : opt_.drafter_files)
     if (!file_.add(f, err, opt_.allow_path, ModelFile::CompanionRole::Drafter)) return false;
   if (!opt_.lora_file.empty() && !file_.add(opt_.lora_file, err, opt_.allow_path, ModelFile::CompanionRole::Lora))
@@ -2556,7 +2552,6 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   const auto* ple = interfaces::ple_table(file_);
   ReadAhead ahead;
   if (!ple) ahead.start(file_);
-  t[1] = os::now_ms();
   if (!tok_.load(file_, err)) return false;
   // Chat: a file without a usable template still runs raw prompts; a template
   // the caller gave must work.
@@ -2574,12 +2569,9 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
                    *rule, tok_.n_tokens(), [&tok = tok_](int32_t id) -> std::string_view { return tok.token_bytes(id); })
              : nullptr;
   }
-  t[2] = os::now_ms();
   // The device first: the inputs NVFP4 weights take depend on it.
   if (!load_backend(err)) return false;
-  t[3] = os::now_ms();
 
-  const int initial_max_ctx = opt_.max_ctx;
   const std::string initial_backend_opts = opt_.backend_options;
   const std::string req_dw_raw = interfaces::backend_opt_get(initial_backend_opts, "draft_weights");
   interfaces::DraftWeightsMode req_dw = interfaces::DraftWeightsMode::kAuto;
@@ -2657,45 +2649,10 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
   }
   model_max_new_ = file_.max_new_tokens();
 
-  // Straight-line unified load: taken automatically for every model declaring a ModelTree / resource manifest
-  // when the backend supports set_resource_plan + exact movable open (no FLYX_USE_NEW_PLANNER env var needed,
-  // no legacy reopen ladder, no Track-A 25-curve startup probe). Explicit legacy scalar expert-cap / legacy
-  // expert_profile / legacy CPU-pool flags stay on the legacy loader until PR B deletes the old path.
-  const std::string opt_expert_profile = interfaces::backend_opt_get(clean_backend_opts, "expert_profile");
-  const bool legacy_expert_override =
-      opt_.gpu_experts >= 0 ||
-      !interfaces::backend_opt_get(clean_backend_opts, "gpu_experts").empty() ||
-      interfaces::backend_opt_get(clean_backend_opts, "expert_direct") == "0" ||
-      interfaces::backend_opt_get(clean_backend_opts, "expert_path") == "cpu" ||
-      (!opt_expert_profile.empty() && opt_expert_profile != "0");
-  const bool bind_manifest_geometry = !plan::use_new_planner() && flyx_backend_has_resource_plan(api_) &&
-                                      flyx_backend_has_exact_load(api_) && model_ && model_->model_tree() != nullptr;
-  unified_manifest_load_ = bind_manifest_geometry && !legacy_expert_override;
-  packed_experts_at_publish_ = false;
-  if (!unified_manifest_load_ && interfaces::backend_opt_get(clean_backend_opts, "expert_pack") == "publish") {
-    if (err) *err = "expert_pack=publish requires automatic resource planning and a model tree";
-    return false;
-  }
-  load_kv_geometry_.clear();
-  // First-principles unified load (ModelTree + CUDA metadata skeleton + single-pass Disk -> final slabs):
-  // completely bypasses load_with_new_planner, MemoryTable, LayerRing, MappedExperts, and legacy reopen ladders.
-  const bool use_unified_skeleton =
-      unified_manifest_load_ && backend_name_ == "cuda" && !new_planner_speed_injected_ &&
-      opt_.gpu_layers < 0 && interfaces::backend_opt_get(clean_backend_opts, "gpu_layers").empty() &&
-      interfaces::backend_opt_get(clean_backend_opts, "expert_pack") != "legacy" &&
-      interfaces::backend_opt_get(clean_backend_opts, "paged_skeleton") != "0";
-  if (use_unified_skeleton) {
-    return load_unified(tiers, mo, later_drafters, clean_backend_opts,
-                        to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                        to_abi_draft_weights(cur_dw), session_limit, requested_trees, ahead.started(), err);
-  }
-  if (plan::use_new_planner() || unified_manifest_load_) {
-    return load_with_new_planner(tiers, mo, later_drafters, clean_backend_opts,
-                                 to_abi_vision_device(vdev), to_abi_vision_quant(vquant),
-                                 to_abi_draft_weights(cur_dw), session_limit, requested_trees, ahead.started(),
-                                 err);
-  }
+  return load_unified(tiers, mo, later_drafters, clean_backend_opts, to_abi_vision_device(vdev),
+                      to_abi_vision_quant(vquant), to_abi_draft_weights(cur_dw), requested_trees, ahead.started(), err);
 
+#if 0  // Retired fitter. No option, probe or failure can enter this code.
   const bool orig_has_vision = model_->vision() != nullptr;
   const std::string orig_drafters_str = model_drafters_str(*model_);
   const bool gpu_paged = os::gpu_memory_paged();
@@ -7254,6 +7211,7 @@ bool Engine::load_impl(const std::string& path, const EngineOptions& opt, std::s
     *expert_fit = opened_expert_fit;
   }
   return true;
+#endif
 }
 
 std::string Engine::round_name(size_t i) const {
@@ -10366,6 +10324,7 @@ bool unified_load_reads_offered(int load_reads, bool unbuffered, bool ahead_star
   return need > available_bytes;
 }
 
+#if 0  // Retired Track A loader.
 bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                                    const std::vector<std::string>& later_drafters,
                                    const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
@@ -14815,10 +14774,48 @@ bool Engine::load_with_new_planner(const plan::KvTiers& tiers, const interfaces:
   return true;
 }
 
+#endif
+
+namespace {
+// Check typed options and effective backend options (environment first, last key wins).
+std::string unsupported_load_option(const EngineOptions& opt) {
+  const auto value = [&](const char* key) { return interfaces::backend_opt_get(opt.backend_options, key); };
+  if (os::env_bool(env::kUseNewPlanner).value_or(false))
+    return "FLYX_USE_NEW_PLANNER=1 selected the retired Track A loader. Unset it to use unified planning.";
+  if (opt.gpu_layers >= 0 || !value("gpu_layers").empty())
+    return "--gpu-layers (gpu_layers) is retired. Remove the cap or specify dense weights in --resource-plan-file.";
+  if (opt.gpu_experts >= 0 || !value("gpu_experts").empty())
+    return "--gpu-experts (gpu_experts) is retired. Remove the cap or specify expert groups in --resource-plan-file.";
+  if (value("expert_path") == "cpu")
+    return "expert_path=cpu is unavailable with paged weights. Use expert_path=mapped or expert_hybrid=1.";
+  if (value("expert_direct") == "0")
+    return "expert_direct=0 requires the retired loader. Remove it or use expert_path=mapped.";
+  if (const auto v = value("expert_profile"); !v.empty() && v != "0")
+    return "expert_profile requires the retired loader. Remove it to use the unified planner's expert heat.";
+  if (const auto v = value("expert_pack"); !v.empty() && v != "publish")
+    return "expert_pack requires publish with unified loading. Remove the option or use expert_pack=publish.";
+  if (const auto v = value("paged_skeleton"); !v.empty() && v != "1")
+    return "paged_skeleton cannot be disabled. Remove the option or use paged_skeleton=1.";
+  if (const auto v = value("prefill_layer_major"); !v.empty() && v != "0")
+    return "prefill_layer_major overrides unified execution. Use --resource-plan-file to specify the pass order.";
+  if (opt.plan_live || !opt.plan_calibration.empty())
+    return "FLYX_PLAN=live and FLYX_PLAN_CALIBRATION require the retired planner. Unset them to use unified planning.";
+  if (!value("cost_fit").empty() || !value("cost_fit_long").empty() || !value("cost_switch").empty())
+    return "cost_fit, cost_fit_long and cost_switch require the retired fitter. Remove them to use unified planning.";
+  if (opt.joint_fit == "on" || !value("joint_fit").empty())
+    return "--joint-fit on and backend option joint_fit require the retired fitter. Remove them to use unified planning.";
+  if (opt.plan_switch == "off" || !value("plan_switch").empty())
+    return "--plan-switch off and backend option plan_switch are retired. Use --resource-plan-file for fixed prefill placement.";
+  if (!opt.plan_trace_path.empty())
+    return "--plan-trace requires the retired planner. Use flyx solve-plan -v to inspect placement.";
+  return {};
+}
+}  // namespace
+
 bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
                           const std::vector<std::string>& later_drafters,
                           const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
-                          int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
+                          int dw_abi, bool requested_trees, bool ahead_started,
                           std::string* err) {
   const double t_load0 = os::now_ms();
   new_planner_ = {};
@@ -14832,11 +14829,6 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   active_draft_weights_.clear();
   pre_load_ram_available_ = os::host_memory().available;
 
-  auto emit_trace_refusal = [&](const std::string& reason) {
-    if (!opt_.plan_trace_path.empty()) {
-      trace_append_line(opt_.plan_trace_path, plan::format_load_refusal_trace(reason));
-    }
-  };
   auto teardown_open = [&]() {
     active_draft_weights_.clear();
     clear_unified_runtime();
@@ -14857,7 +14849,6 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
     host_pageable_budget_ = 0;
   };
   auto fail_load = [&](const std::string& r) {
-    emit_trace_refusal(r);
     teardown_open();
     if (err) *err = r;
     return false;
@@ -14873,6 +14864,14 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
     }
   }
 
+  if (const auto why = unsupported_load_option(opt_); !why.empty()) return fail_load(why);
+  const bool cuda = backend_name_ == "cuda";
+  if (cuda && (!flyx_backend_has_resource_plan(api_) || !api_->seq_kv_geometry))
+    return fail_load("unified CUDA loading requires set_resource_plan and seq_kv_geometry. Use a matching CUDA backend.");
+  // Only device slots need a bound VA geometry. Host caches have exactly max_ctx entries and
+  // no device round headroom. The reference backend validates the same manifests with static sizes.
+  unified_manifest_load_ = cuda;
+
   const int target_ctx =
       opt_.ctx_max ? (model_->trained_ctx() > 0 ? model_->trained_ctx() : kCtxMaxUnnamed) : opt_.max_ctx;
   if (target_ctx <= 0) {
@@ -14880,7 +14879,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   }
   opt_.max_ctx = target_ctx;
 
-  // Resolve default KV cache precision identically to load_impl / load_with_new_planner.
+  // Resolve the cache precision once, before opening the model.
   {
     uint64_t weights = 0;
     for (int i = 0; i < model_->desc().n_weights; ++i)
@@ -14892,64 +14891,58 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   }
 
   const auto* ple = interfaces::ple_table(file_);
-  auto make_skeleton_open_opts = [&](std::string* opts_storage) {
-    flyx_open_options oo = new_planner_build_open_opts(
-        /*gpu_layers=*/-1, /*gpu_experts=*/-1, target_ctx, interfaces::ColdExpertPath::gpu_reads_ram,
-        interfaces::PrefillOrder::pass_by_pass, tiers, vdev_abi, vquant_abi, dw_abi, clean_backend_opts,
-        opts_storage);
-    if (ple && oo.ple_placement == FLYX_PLE_AUTO)
-      oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
-    std::string combined = oo.options ? oo.options : "";
-    combined = interfaces::backend_opt_strip(combined, "expert_pack");
-    combined = interfaces::backend_opt_strip(combined, "paged_skeleton");
-    combined = combined.empty() ? std::string("paged_skeleton=1") : (combined + ",paged_skeleton=1");
-    *opts_storage = std::move(combined);
-    oo.options = opts_storage->c_str();
-    oo.file_reads = nullptr;
-    return oo;
-  };
-
-  // 1. Open metadata-only skeleton handle (0 target weight I/O, 0 LayerRing, 0 MappedExperts).
-  std::string open_opts_storage;
-  flyx_open_options open_oo = make_skeleton_open_opts(&open_opts_storage);
-  const double t_skel0 = os::now_ms();
-  int open_rc = api_->open(&model_->desc(), &open_oo, &bm_);
-  std::string last_open_error;
-  if (open_rc != 0) {
-    last_open_error = (api_->last_error && api_->last_error()) ? api_->last_error() : "backend skeleton open failed";
-    if (opt_.elastic_load) {
-      size_t next_drafter_idx = 0;
-      bool tried_none = (model_->drafters() == 0);
-      while (open_rc != 0) {
-        std::unique_ptr<interfaces::Model> cand;
-        std::string next_drafter;
-        while (!cand && next_drafter_idx < later_drafters.size()) {
-          interfaces::ModelOptions next_mo = base_mo;
-          next_mo.drafter = later_drafters[next_drafter_idx++];
-          std::string why;
-          if ((cand = interfaces::open_model(file_, next_mo, &why))) next_drafter = next_mo.drafter;
-        }
-        if (!cand && !tried_none && model_->drafters() > 0) {
-          tried_none = true;
-          interfaces::ModelOptions none_mo = base_mo;
-          none_mo.drafter = "none";
-          std::string why;
-          if ((cand = interfaces::open_model(file_, none_mo, &why))) next_drafter = "none";
-        }
-        if (!cand || !cand->model_tree()) break;
-        model_ = std::move(cand);
-        opt_.drafter = next_drafter;
-        open_oo = make_skeleton_open_opts(&open_opts_storage);
-        open_rc = api_->open(&model_->desc(), &open_oo, &bm_);
-        if (open_rc != 0) {
-          last_open_error =
-              (api_->last_error && api_->last_error()) ? api_->last_error() : "backend skeleton open failed";
-        }
-      }
-    }
+  // Keep the option string alive through all open attempts and force the same CUDA binding on each.
+  std::string open_text = clean_backend_opts;
+  if (cuda) {
+    open_text = interfaces::backend_opt_strip(open_text, "expert_pack");
+    open_text = interfaces::backend_opt_set(open_text, "paged_skeleton", "1");
+    // Paged plans choose CPU work per expert group, independently of the legacy open-time split.
+    if (interfaces::backend_opt_get(open_text, "expert_path").empty() &&
+        interfaces::backend_opt_get(open_text, "expert_hybrid").empty())
+      open_text += ",expert_path=mapped,expert_hybrid=0";
   }
-  if (open_rc != 0 || !bm_) {
-    return fail_load(last_open_error.empty() ? "backend skeleton open failed" : last_open_error);
+  flyx_open_options open_oo{};
+  open_oo.options = open_text.c_str();
+  open_oo.max_ctx = target_ctx;
+  open_oo.verbose = opt_.verbose;
+  open_oo.ple_placement = opt_.ple_placement;
+  open_oo.ple_hot_bytes = opt_.ple_hot_bytes;
+  open_oo.ple_host_room = plan::ResidencyFitter::ple_host_room(
+      os::host_memory(), opt_.host_reserved, opt_.ram_reserve, host_keep_profile_);
+  if (ple && open_oo.ple_placement == FLYX_PLE_AUTO)
+    open_oo.ple_placement = ple->read_at ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+  open_oo.lock_auto_from = tiers.method == FLYX_KV_AUTO;
+  open_oo.auto_from = opt_.kv_gpu >= 0 && opt_.kv_ram != 0 ? opt_.kv_gpu : INT32_MAX;
+  open_oo.kv_fp8 = opt_.kv == FLYX_KV_FP8;
+  open_oo.vision_device = vdev_abi;
+  open_oo.vision_quant = vquant_abi;
+  open_oo.draft_weights = dw_abi;
+  const double t_skel0 = os::now_ms();
+  size_t next = 0;
+  for (;;) {
+    if (cuda && !model_->model_tree())
+      return fail_load("unified CUDA loading requires a ModelTree for " + file_.arch() +
+                       ". Use --backend cpu_ref for reference execution.");
+    open_oo.round_rows = plan::expected_round_rows(*model_, opt_.speculative, opt_.width, opt_.adaptive);
+    if (api_->open(&model_->desc(), &open_oo, &bm_) == 0) {
+      if (!bm_) return fail_load("unified backend open returned no model");
+      break;
+    }
+    const char* message = api_->last_error ? api_->last_error() : nullptr;
+    const std::string why = message && *message ? message : "unified backend open failed";
+    if (!opt_.elastic_load || !model_->drafters() || bm_) return fail_load(why);
+    // Only change the drafter, never the loader or the placement policy.
+    std::unique_ptr<interfaces::Model> candidate;
+    interfaces::ModelOptions mo = base_mo;
+    while (!candidate && next <= later_drafters.size()) {
+      mo.drafter = next < later_drafters.size() ? later_drafters[next] : "none";
+      ++next;
+      std::string ignored;
+      candidate = interfaces::open_model(file_, mo, &ignored);
+    }
+    if (!candidate) return fail_load(why);
+    model_ = std::move(candidate);
+    opt_.drafter = mo.drafter;
   }
   const double t_skel_ms = os::now_ms() - t_skel0;
   cached_prefill_launch_bm_ = nullptr;
@@ -14959,7 +14952,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
     if (const char* dw = api_->draft_weights(bm_); dw && *dw) active_draft_weights_ = dw;
   }
 
-  // Validate prefill width & alignment against the opened skeleton handle.
+  // Validate prefill width and alignment against the open handle.
   const int actual_align = std::max(1, int(api_->prefill_align(bm_)));
   if (opt_.prefill_chunk > 0) {
     std::string width_why;
@@ -14980,7 +14973,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   opt_.draft_trees = requested_trees || (!opt_.draft_trees_given && opt_.speculative &&
                                          model_->draft_trees_by_default() && tiers.method != FLYX_KV_STRATA);
 
-  // 2. Lower execution plans on the skeleton handle.
+  // 2. Lower execution plans on the open handle.
   {
     std::string lower_err;
     if (!lower_plans_explicit(api_, bm_, *model_, prefill_chunk_, opt_.width, opt_.lookup && opt_.speculative,
@@ -15046,7 +15039,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   flyx_seq_size real_loaded_size{};
   if (!api_->seq_size || api_->seq_size(bm_, &loaded_layout, &real_loaded_size) != 0) {
     const char* le = api_->last_error ? api_->last_error() : nullptr;
-    return fail_load((le && *le) ? std::string(le) : "seq_size failed after skeleton open");
+    return fail_load((le && *le) ? std::string(le) : "seq_size failed after unified open");
   }
   real_loaded_size = as_loaded_session(real_loaded_size);
 
@@ -15055,7 +15048,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   if (api_->memory) {
     if (api_->memory(bm_, &post_lower_mi) != 0) {
       const char* le = api_->last_error ? api_->last_error() : nullptr;
-      return fail_load((le && *le) ? std::string(le) : "memory() failed after skeleton open");
+      return fail_load((le && *le) ? std::string(le) : "memory() failed after unified open");
     }
     have_post_lower_mi = true;
   }
@@ -15101,7 +15094,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   budget_.host_pageable_budget = host_pageable_budget_;
   wanted_ctx_ = opt_.max_ctx;
   loaded_open_ = open_oo;
-  loaded_open_text_ = clean_backend_opts;
+  loaded_open_text_ = open_text;
   loaded_open_.options = nullptr;
   {
     flyx_open_options opened = loaded_open_;
@@ -15124,11 +15117,17 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   //    sequential disk sweep directly into final VRAM/Pinned/Pageable slabs (phase=2), seed RoundCosts,
   //    and publish phase=0.
   has_full_width_sample_ = false;
-  packed_experts_at_publish_ = true;
+  packed_experts_at_publish_ = cuda;
   round_ms_.clear();
   round_timed_.clear();
+  // A host backend already has all its weights. Time its actual rounds without a device packing pass.
+  if (!cuda) {
+    std::string why;
+    if (!time_load_rounds(&why)) return fail_load(why);
+    has_full_width_sample_ = true;
+  }
   std::unique_ptr<LoadReads> pack_reads;
-  {
+  if (cuda) {
     const bool unbuffered = os::load_reads_unbuffered();
     uint64_t copied = 0;
     if (opt_.load_reads == 0 && unbuffered && !ahead_started) {
@@ -15146,7 +15145,7 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
   std::string pub_err;
   const bool published = publish_load_resource_manifest(
       &pub_err, /*publish_initial_decode=*/opt_.resource_plan_file.empty() && !forced_.active,
-      /*calibrate_after_pack=*/true, pack_reads ? pack_reads->abi() : nullptr);
+      /*calibrate_after_pack=*/cuda, pack_reads ? pack_reads->abi() : nullptr);
   if (pack_reads) {
     load_reads_ = pack_reads->record();
     const LoadReads::Report& r = load_reads_.report;
@@ -15158,6 +15157,8 @@ bool Engine::load_unified(const plan::KvTiers& tiers, const interfaces::ModelOpt
     return fail_load(pub_err.empty() ? (resource_plan_error_.empty() ? "unified load publish failed" : resource_plan_error_)
                                      : pub_err);
   }
+  if (cuda && !unified_loop_available())
+    return fail_load("unified CUDA load did not establish an executable resource plan");
   if (!has_full_width_sample_) {
     return fail_load(resource_plan_error_.empty() ? "unified load did not initialize round costs"
                                                   : resource_plan_error_);
@@ -15437,11 +15438,8 @@ bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
     log::warn("flyx: load VA reservation walk failed: %s", resource_plan_error_.c_str());
-    if (!opt_.resource_plan_file.empty()) {
-      if (err) *err = std::string("load VA reservation walk failed: ") + resource_plan_error_;
-      return false;
-    }
-    return true;
+    if (err) *err = "load VA reservation walk failed: " + resource_plan_error_;
+    return false;
   }
 
   plan::FlatResourcePlan flat =
@@ -15458,11 +15456,8 @@ bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     log::warn("flyx: set_resource_plan (VA reserve): %s", resource_plan_error_.c_str());
-    if (!opt_.resource_plan_file.empty()) {
-      if (err) *err = std::string("set_resource_plan (VA reserve): ") + resource_plan_error_;
-      return false;
-    }
-    return true;
+    if (err) *err = "set_resource_plan (VA reserve): " + resource_plan_error_;
+    return false;
   }
   record_backend_object_bytes(flat, actual_obj_bytes);
   resource_active_classes_mask_ = active_mask;
@@ -15967,13 +15962,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // dense_weights) directly in fixed-VA VRAM with ZERO host copy (session_resident_no_host) whenever their total
     // granule-rounded footprint fits comfortably inside <= 25% of VRAM (saving ~0.8-1.3 GiB of host & pinned RAM
     // with minimal 2 MiB granule rounding and 0 dense-weight H2D streaming on every prefill pass).
-    const bool legacy_override_load =
-        opt_.gpu_experts >= 0 || !interfaces::backend_opt_get(opt_.backend_options, "gpu_experts").empty() ||
-        interfaces::backend_opt_get(opt_.backend_options, "expert_path") == "cpu";
     const int load_budget_rows = target_rows > 0 ? std::min(target_rows, max_prefill) : max_prefill;
     plan::PrefillBudgets pre_load_budgets;
     const bool have_pre_budgets =
-        (api_->prefill_workspace != nullptr) && !legacy_override_load && !plan::use_new_planner() &&
+        (api_->prefill_workspace != nullptr) &&
         prefill_budgets(plan::HandPlanShape{load_budget_rows, interfaces::ManifestOrder::pass_by_pass, 0, 0},
                         &pre_load_budgets, nullptr) &&
         pre_load_budgets.device_bytes > 0;
@@ -16084,11 +16076,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   if (!wr.valid) {
     resource_plan_error_ = wr.error ? wr.error : "invalid resource walk";
     log::warn("flyx: load resource walk failed: %s", resource_plan_error_.c_str());
-    if (hand_plan_) {  // F-12: with a plan file, a refused load publish fails the load, never stale lists
-      if (err) *err = std::string("load resource walk failed: ") + resource_plan_error_;
-      return false;
-    }
-    return true;
+    if (err) *err = "load resource walk failed: " + resource_plan_error_;
+    return false;
   }
   if (!hand_plan_) {
     // Check floor_plan fit BEFORE publishing phase=2. If all-pinned floor_plan exceeds pinned budget (e.g. a 16+ GiB
@@ -16266,13 +16255,13 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                         double(load_budgets.pinned_bytes) / double(1ull << 20));
             }
           } else {
-            log::warn("flyx: load floor_plan exceeds budgets (%s); deferring weight migration", fit_why.c_str());
-            return true;
+            if (err) *err = "initial load placement exceeds budgets: " + fit_why;
+            return false;
           }
         }
       } else {
-        log::warn("flyx: load floor_plan exceeds budgets (%s); deferring weight migration", fit_why.c_str());
-        return true;
+        if (err) *err = "initial load placement exceeds budgets: " + fit_why;
+        return false;
       }
     }
   }
@@ -16302,11 +16291,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     const char* berr = api_->last_error ? api_->last_error() : "set_resource_plan failed";
     resource_plan_error_ = berr ? berr : "set_resource_plan failed";
     log::warn("flyx: set_resource_plan (load): %s", resource_plan_error_.c_str());
-    if (hand_plan_) {  // F-12, as the walk failure above
-      if (err) *err = std::string("set_resource_plan (load): ") + resource_plan_error_;
-      return false;
-    }
-    return true;
+    if (err) *err = "set_resource_plan (load): " + resource_plan_error_;
+    return false;
   }
   record_backend_object_bytes(flat, actual_obj_bytes);
   resource_active_classes_mask_ = active_mask;
@@ -16413,6 +16399,10 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
                 double(solve_budget > load_decode_plan.held_peak_bytes ? solve_budget - load_decode_plan.held_peak_bytes : 0) /
                     double(1ull << 20));
     }
+  }
+  if (calibrate_after_pack && (!unified_loop_available() || !load_decode_plan.ok)) {
+    if (err) *err = load_decode_plan.error.empty() ? "unified decode layout unavailable" : load_decode_plan.error;
+    return false;
   }
   if (can_seed_rounds) {
     if (!seed_unified_round_costs(load_decode_plan, manifest, err)) return false;
@@ -16524,9 +16514,6 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
 
     bool loaded_into_prefill = false;
-    const bool legacy_override =
-        opt_.gpu_experts >= 0 || !interfaces::backend_opt_get(opt_.backend_options, "gpu_experts").empty() ||
-        interfaces::backend_opt_get(opt_.backend_options, "expert_path") == "cpu";
     bool enough_pinned_for_load_prefill = true;
     if (api_->host_pinned) {
       uint64_t pin_use = 0, pin_cap = 0;
@@ -16535,7 +16522,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         if (pin_left < (1024ull << 20)) enough_pinned_for_load_prefill = false;
       }
     }
-    if (unified_loop_available() && !legacy_override && !plan::use_new_planner() && enough_pinned_for_load_prefill) {
+    if (unified_loop_available() && enough_pinned_for_load_prefill) {
       // Solve the initial prefill plan BEFORE phase=4 dev_pool_.prewarm() allocates unmapped VMM handles
       // (which decrease cudaMemGetInfo free ahead of Windows WDDM DXGI commit and would skew wddm_budget_reserve).
       const plan::WorkBatch pf_work =
@@ -17867,8 +17854,6 @@ void Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
 }
 
 bool Engine::unified_loop_available() const {
-  const std::string lm = interfaces::backend_opt_get(opt_.backend_options, "prefill_layer_major");
-  if (!lm.empty() && lm != "0") return false;
   return bm_ && model_ && flyx_backend_has_resource_plan(api_) && unified_manifest_ready_ && hardware_speeds_.valid();
 }
 

@@ -288,6 +288,8 @@ flyx_add_unit_test(plan_allocator_facts_test core/exec/plan_allocator_facts_test
 flyx_add_unit_test(load_bind_budget_test core/exec/load_bind_budget_test.cpp)
 flyx_add_unit_test(prefill_pass_bind_test core/exec/prefill_pass_bind_test.cpp)
 flyx_add_unit_test(load_manifests_test core/exec/load_manifests_test.cpp)
+flyx_add_unit_test(unified_load_test core/exec/unified_load_test.cpp)
+add_dependencies(unified_load_test flyx-cpu_ref)
 flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
 flyx_add_unit_test(step4_plan_trace_test core/exec/step4_plan_trace_test.cpp)
 flyx_add_unit_test(step4_startup_probe e2e/step4_startup_probe.cpp)
@@ -762,6 +764,8 @@ add_test(NAME prefill_pass_bind COMMAND prefill_pass_bind_test)
 # The load's manifests: a tree's required prefill/decode refused or empty fails with its reason, layer-by-layer is
 # optional, a one-row round without a drafter, the wide round kept (pure CPU, no CUDA).
 add_test(NAME load_manifests COMMAND load_manifests_test)
+add_test(NAME unified_load COMMAND unified_load_test ${ASSETS}/tiny.flyx ${ASSETS}/tiny_qwen3.flyx)
+set_tests_properties(unified_load PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME startup_measurement COMMAND startup_measurement_test)
 add_test(NAME measurement_sink COMMAND measurement_sink_test)
 add_test(NAME plan_runtime COMMAND plan_runtime_test)
@@ -1010,6 +1014,8 @@ if(TARGET flyx-cuda)
   target_compile_definitions(cuda_loader_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_loader_test PRIVATE flyx_cuda_host flyx_core)
   flyx_register_test(cuda_loader cuda_loader_test)
+  add_dependencies(unified_load_test flyx-cuda)
+  flyx_register_test(cuda_unified_load unified_load_test --cuda)
   # A session's host arena in registered pages (the driver's mapped allocation refused), read by kernels in place: every
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
@@ -1064,6 +1070,12 @@ if(TARGET flyx-cuda)
   add_executable(cuda_vision_room_test backends/cuda/vision_room_test.cpp ${CMAKE_SOURCE_DIR}/backends/cuda/backend.cpp)
   target_compile_definitions(cuda_vision_room_test PRIVATE FLYX_TEST_DEVICE_ALLOC)
   target_link_libraries(cuda_vision_room_test PRIVATE flyx_cuda_host flyx_core)
+  # These standalone ABI fixtures compile their own backend.cpp to compare against the retired binder.
+  # Never enable this on the module, static backend, engine or end-to-end tests.
+  foreach(t cuda_loader_test cuda_graph_pending_test paged_test slot_owner_cuda_test cuda_seq_geometry_test
+            cuda_seq_claim_test cuda_vision_room_test)
+    target_compile_definitions(${t} PRIVATE FLYX_TEST_LEGACY_BIND)
+  endforeach()
   flyx_register_test(cuda_vision_room cuda_vision_room_test)
   set_tests_properties(cuda_vision_room PROPERTIES SKIP_RETURN_CODE 77)
   flyx_register_test(cuda_stream_qwen4_bind cuda_loader_test stream-qwen4 ${qwen4exp_assets}/qwen4_27b.gguf)

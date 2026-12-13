@@ -1450,6 +1450,17 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         resolved.draft_weights = interfaces::DraftWeightsMode::kAuto;
     }
     if (!resolve_options(opts ? opts->options : nullptr, &resolved, &err)) return fail("options: " + err);
+#ifndef FLYX_TEST_LEGACY_BIND
+    // A public open must never create a second weight store. Only isolated backend
+    // comparison tests build the old binder into their private copy of this file.
+    if (exact || !resolved.paged_skeleton)
+      return fail("CUDA requires the unified skeleton loader. Load a ModelTree through Engine::load.");
+    if (resolved.gpu_layers != INT_MAX || resolved.gpu_experts != INT_MAX ||
+        (opts && (opts->gpu_layers_plus_one || opts->gpu_experts_plus_one)))
+      return fail("CUDA residency caps are retired. Use a resource plan through Engine::load.");
+    if (resolved.expert_path == 3 || !resolved.expert_direct)
+      return fail("CUDA paged weights require expert_path=mapped or expert_hybrid=1.");
+#endif
     audit::start(resolved.alloc_audit.c_str());
     if (!apply_weight_caps(opts, &resolved)) return fail("GPU residency cap exceeds INT_MAX");
     if (!read_weight_residency_options(exact, &resolved)) return fail("invalid exact layer residency");
@@ -1612,10 +1623,12 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         ~Reads() { m->file_reads = nullptr; }
       } reads{m.get()};
       m->file_reads = opts ? opts->file_reads : nullptr;
-      if (m->opt.paged_skeleton)
-        bind_skeleton(m.get(), *desc, free_pinned_ram_bytes);
-      else
+#ifdef FLYX_TEST_LEGACY_BIND
+      if (!m->opt.paged_skeleton)
         bind(m.get(), *desc, &load_times, free_pinned_ram_bytes);
+      else
+#endif
+        bind_skeleton(m.get(), *desc, free_pinned_ram_bytes);
     }
     t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
@@ -2695,10 +2708,18 @@ const flyx_backend_api kApi = {
     expert_host_copy,
     router_hits,
     estimate_load_layout,
+#ifdef FLYX_TEST_LEGACY_BIND
     open_layout,
+#else
+    nullptr,  // open_layout
+#endif
     opened_expert_split,
     estimate_load_layout_with_pinned_room,
+#ifdef FLYX_TEST_LEGACY_BIND
     open_layout_with_pinned_room,
+#else
+    nullptr,  // open_layout_with_pinned_room
+#endif
     layer_residency,
     residency_abilities,
     measure_layer_move,

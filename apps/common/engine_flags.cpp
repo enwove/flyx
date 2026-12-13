@@ -244,10 +244,9 @@ std::string engine_flags_help(int ctx) {
          "                       the first GPU CUDA lists: CUDA_VISIBLE_DEVICES=N in the environment makes that GPU N\n"
          "  --ple PLACE          n-gram table placement: auto, gpu, host, disk or hybrid\n"
          "  --ple-hot-mb N       maximum RAM for cached n-gram rows, in MiB (default 64)\n"
-         "  --gpu-layers N       keep N dense layers on GPU and stream later layers through VRAM\n"
-         "  --gpu-experts N      keep up to N routed experts per layer on GPU (default: fit to VRAM)\n"
-         "  --joint-fit M        joint fit of expert residency and K/V at load: auto (default: off), on or off\n"
-         "  --plan-switch M      per-request residency and K/V placement switching: auto (default: on), on or off\n"
+         "  --gpu-layers N, --gpu-experts N  retired. Use --resource-plan-file for explicit prefill placement\n"
+         "  --joint-fit M        auto or off (the old joint fitter is retired)\n"
+         "  --plan-switch M      auto or on (unified planning is always active)\n"
          "  --backend-opt K=V    a backend option (repeatable; also FLYX_BACKEND_OPTIONS=K=V,...)\n"
          "  --no-spec            plain decoding, ignore the drafter\n"
          "  --no-lookup          no rounds drafted from the text itself where it repeats\n"
@@ -299,12 +298,11 @@ std::string engine_flags_help(int ctx) {
          "                       nvfp4/bf16 or nvfp4 (NVFP4 weights' NVFP4 prefill whatever the file says),\n"
          "                       exact (every format's own rounding everywhere); default: as the file has it\n"
          "  --chat-template F    a Jinja chat template file instead of the model's\n"
-          "  --plan-trace F       JSONL plan trace file for planner decisions (startup, prices built, decode_layout,\n"
-          "                       load admission, opened placement, and per-unit picks); off by default (zero overhead)\n"
+          "  --plan-trace F       retired. Inspect placement with flyx solve-plan -v\n"
           "  --resource-plan-file F hand-written JSON plan (tools/plans/README.md): the shape, per-object placement\n"
           "                       and pull-ahead the resource walk runs; validated against the manifest and the\n"
           "                       device/pinned budgets at load, and refused if the request runs another shape;\n"
-          "                       default is floor placement (--resource-plan is the same flag)\n";
+          "                       default is automatic placement (--resource-plan is the same flag)\n";
 }
 
 }  // namespace flyx::apps
