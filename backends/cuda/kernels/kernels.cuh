@@ -2913,8 +2913,10 @@ struct HybridPublish {
   const uint8_t* const* paged_group_hosts = nullptr;
   int paged_group_experts = 0;
   int paged_gu_has_rs = 0;
+  int paged_up_has_rs = 0;
   int paged_dn_has_rs = 0;
   size_t paged_gu_data_off = 0, paged_gu_scales_off = 0, paged_gu_rs_off = 0;
+  size_t paged_up_data_off = 0, paged_up_scales_off = 0, paged_up_rs_off = 0;
   size_t paged_dn_data_off = 0, paged_dn_scales_off = 0, paged_dn_rs_off = 0;
   HybridMailbox* box = nullptr;       // the sequence's mailbox (mapped host memory)
   uint32_t box_K = 0, box_N = 0;      // the widest layer it takes
@@ -2960,6 +2962,7 @@ struct HybridFinish {
   bf16* act_bf16 = nullptr;
   // Optional paged Class 4 expert_group table (group_base != nullptr: late GPU fallback resolves per-group pointers).
   ExpertGroupTable gt{};
+  ExpertGroupTable gt_up{};
 };
 // pairs: a bound on the visit's CPU pairs (its grid's).  Only the types the pool takes (cold_split_dot_type); NVFP4
 // takes the vector kernel's products (k_moe_nvfp4_vec), whose rounds the CPU reproduces.

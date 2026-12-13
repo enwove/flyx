@@ -97,9 +97,18 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
         box->job[job].payload = uint64_t(uintptr_t(base + a.paged_gu_data_off + size_t(in_g) * a.expert_payload));
         box->job[job].scales = uint64_t(uintptr_t(base + a.paged_gu_scales_off + size_t(in_g) * a.expert_scales));
         box->job[job].gain = a.paged_gu_has_rs ? reinterpret_cast<const float*>(base + a.paged_gu_rs_off)[in_g] : 1.f;
-        box->job[job].up_payload = 0;
-        box->job[job].up_scales = 0;
-        box->job[job].up_gain = 1.f;
+        if (a.up_dtype) {
+          box->job[job].up_payload =
+              uint64_t(uintptr_t(base + a.paged_up_data_off + size_t(in_g) * a.up_expert_payload));
+          box->job[job].up_scales =
+              uint64_t(uintptr_t(base + a.paged_up_scales_off + size_t(in_g) * a.up_expert_scales));
+          box->job[job].up_gain =
+              a.paged_up_has_rs ? reinterpret_cast<const float*>(base + a.paged_up_rs_off)[in_g] : 1.f;
+        } else {
+          box->job[job].up_payload = 0;
+          box->job[job].up_scales = 0;
+          box->job[job].up_gain = 1.f;
+        }
         if (a.down_dtype) {
           box->job[job].down_payload =
               uint64_t(uintptr_t(base + a.paged_dn_data_off + size_t(in_g) * a.down_expert_payload));

@@ -1381,13 +1381,21 @@ bool Engine::time_bound_load_rounds(std::string* err) {
 }
 
 void Engine::refresh_cold_layer_caps() {
-  if (!api_ || !api_->cold_layer_caps || !bm_) return;
-  uint32_t n = 0;
-  if (api_->cold_layer_caps(bm_, nullptr, 0, &n) == 0 && n > 0) {
-    std::vector<uint32_t> caps(n, 0u);
-    uint32_t again = 0;
-    if (api_->cold_layer_caps(bm_, caps.data(), n, &again) == 0 && again == n) {
-      hardware_speeds_.cold_layer_caps = std::move(caps);
+  if (!api_ || !bm_) return;
+  if (api_->cold_layer_caps) {
+    uint32_t n = 0;
+    if (api_->cold_layer_caps(bm_, nullptr, 0, &n) == 0 && n > 0) {
+      std::vector<uint32_t> caps(n, 0u);
+      uint32_t again = 0;
+      if (api_->cold_layer_caps(bm_, caps.data(), n, &again) == 0 && again == n) {
+        hardware_speeds_.cold_layer_caps = std::move(caps);
+      }
+    }
+  }
+  if (api_->plan_facts) {
+    flyx_plan_facts pf{};
+    if (api_->plan_facts(bm_, &pf) == 0) {
+      hardware_speeds_.cpu_cold_bit_exact_with_gpu = (pf.cpu_gpu_order != 0 && pf.exact_situ != 0);
     }
   }
 }

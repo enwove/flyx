@@ -8098,6 +8098,12 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(ms->skeleton_mode);
   EXPECT(!ms->offload && ms->cpu_execution);
   EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
+  // Skeleton plan_facts must already report bit-exact CPU order from described_experts metadata before Phase 2.
+  {
+    flyx_plan_facts pf{};
+    EXPECT(api->plan_facts && api->plan_facts(ms, &pf) == 0);
+    EXPECT(pf.exact_situ != 0 && pf.cpu_gpu_order != 0);
+  }
   EXPECT(ms->bytes == 0);
   uint64_t mig_bytes = 123;
   EXPECT(api->legacy_migratable_host_bytes && api->legacy_migratable_host_bytes(ms, &mig_bytes) == 0 && mig_bytes == 0);
@@ -8205,6 +8211,15 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_groups.size() == static_cast<size_t>(E));
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).mapped == nullptr);
   for (size_t i = 0; i < man.objects.size(); ++i) EXPECT(post_sk[i] == probed_sk[i]);
+  {
+    flyx_plan_facts pf{};
+    EXPECT(api->plan_facts && api->plan_facts(ms, &pf) == 0);
+    EXPECT(pf.exact_situ != 0 && pf.cpu_gpu_order != 0);
+    uint32_t caps[4] = {}, n_caps = 0;
+    EXPECT(api->cold_layer_caps && api->cold_layer_caps(ms, caps, 4, &n_caps) == 0 && n_caps == 1);
+    const uint32_t want_bits = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
+    EXPECT((caps[0] & want_bits) == want_bits);
+  }
 
   auto flat_p2_lg = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
   flat_p2_lg.mutable_c_plan()->phase = 2u;
@@ -8296,6 +8311,263 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(run(b.get(), 1) == reference);
   publish(true);
   EXPECT(run(b.get(), 2) == reference);
+}
+
+// Paged separate gate/up (e.g. Qwen4) CPU cold experts: verifies skeleton mailbox sizing and plan_facts cpu_gpu_order,
+// Phase 2 materialization with mixed resident/pinned/pageable tiers, bit-exact R=1 and R=2 decode parity against the
+// GPU path, and bit-exact late GPU fallback through ExpertGroupTable gt_up.
+void test_paged_separate_gate_up_cpu_cold_parity() {
+  constexpr int H = 512, I = 512, E = 4, V = 16;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gate_data(size_t(E) * I * gu_row);
+  std::vector<uint8_t> up_data(size_t(E) * I * gu_row);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row);
+  for (size_t i = 0; i < gate_data.size(); ++i) gate_data[i] = uint8_t(1 + (i * 13 + i / 509) % 63);
+  for (size_t i = 0; i < up_data.size(); ++i) up_data[i] = uint8_t(1 + (i * 29 + i / 401) % 63);
+  for (size_t i = 0; i < dn_data.size(); ++i) dn_data[i] = uint8_t(1 + (i * 17 + i / 613) % 63);
+  std::vector<float> gate_sc(static_cast<size_t>(E)), up_sc(static_cast<size_t>(E)), dn_sc(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    gate_sc[size_t(e)] = 0.05f + 0.01f * float(e);
+    up_sc[size_t(e)] = 0.06f + 0.015f * float(e);
+    dn_sc[size_t(e)] = 0.04f + 0.02f * float(e);
+  }
+  std::vector<uint16_t> router_data(size_t(E) * H, 0x3C00u);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0x3C00u);
+  for (int v = 1; v < V; ++v)
+    for (int h = v; h < H; h += 16) tok_data[size_t(v) * H + h] = 0;
+  std::vector<float> norm_data(H, 1.f);
+
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, gate_data.data(), gate_data.size()},
+      {"up", FLYX_DT_GGML_NVFP4, 3, {E, I, H}, up_data.data(), up_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, router_data.data(), router_data.size() * 2},
+      {"gate.scale", FLYX_DT_F32, 1, {E}, gate_sc.data(), gate_sc.size() * 4},
+      {"up.scale", FLYX_DT_F32, 1, {E}, up_sc.data(), up_sc.size() * 4},
+      {"down.scale", FLYX_DT_F32, 1, {E}, dn_sc.data(), dn_sc.size() * 4},
+  };
+  flyx_weight weights[] = {
+      {&views[0]},
+      {&views[1]},
+      {&views[2], nullptr, &views[6]},
+      {&views[3], nullptr, &views[7]},
+      {&views[4], nullptr, &views[8]},
+      {&views[5]},
+  };
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = E;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = -1;
+  blocks[1].moe.separate_gate_up = 1;
+  blocks[1].moe.gate = 2;
+  blocks[1].moe.up = 3;
+  blocks[1].moe.down = 4;
+  blocks[1].moe.router = 5;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 6;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct CloseGuard {
+    const flyx_backend_api* api = nullptr;
+    flyx_bmodel* m = nullptr;
+    ~CloseGuard() {
+      if (m) api->close(m);
+    }
+  };
+  flyx_open_options sk_opts{};
+  sk_opts.options = "paged_skeleton=1,head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
+  CloseGuard sk_g{api, nullptr};
+  EXPECT(api->open(&d, &sk_opts, &sk_g.m) == 0 && sk_g.m != nullptr);
+  if (!sk_g.m) return;
+  flyx_bmodel* ms = sk_g.m;
+  EXPECT(ms->skeleton != nullptr && ms->skeleton_mode);
+  EXPECT(ms->cpu_execution && ms->cpu_execution->max_k() == H && ms->cpu_execution->max_n() == 2 * I);
+  {
+    flyx_plan_facts pf{};
+    EXPECT(api->plan_facts && api->plan_facts(ms, &pf) == 0);
+    EXPECT(pf.exact_situ != 0 && pf.cpu_gpu_order != 0);
+  }
+
+  using namespace flyx::interfaces;
+  const PagedExpertLayer pel = paged_expert_layer(d.weights, d.n_weights, blocks[1].moe, /*packed_blocks=*/true);
+  const uint64_t grp_bytes = pel.group(1).offsets.bytes;
+  const uint64_t tok_bytes = std::max<uint64_t>(256ull << 10, tok_data.size() * 2);
+  const uint64_t dense_bytes = std::max<uint64_t>(256ull << 10, router_data.size() * 2 + norm_data.size() * 4);
+  const uint64_t head_bytes = std::max<uint64_t>(256ull << 10, norm_data.size() * 4);
+  ResourceManifest man;
+  auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes, int part = 0,
+                     int first = 0, int count = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.part = part;
+    o.bytes = bytes;
+    o.expert_first = uint32_t(first);
+    o.expert_count = uint32_t(count);
+    return man.add_object(o);
+  };
+  const int emb_oid = add_obj("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+  const int head_oid = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 1, head_bytes);
+  const int dense_oid = add_obj("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0, dense_bytes);
+  int exp_oids[E];
+  const char* exp_names[E] = {"L0.exp0", "L0.exp1", "L0.exp2", "L0.exp3"};
+  for (int e = 0; e < E; ++e)
+    exp_oids[e] = add_obj(exp_names[e], ObjectKind::expert_group, OwnerKind::layer, 0, grp_bytes, e, e, 1);
+
+  ResourceStep s0, s1, s2;
+  s0.kind = StepKind::embed;
+  s0.name = "embed";
+  s0.uses.push_back({emb_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+  s1.kind = StepKind::layer;
+  s1.name = "L0";
+  s1.visit = 0;
+  s1.physical_layer = 0;
+  s1.uses.push_back({dense_oid, 0, dense_bytes, Access::read, 0, 0, 0, 0});
+  for (int e = 0; e < E; ++e) s1.uses.push_back({exp_oids[e], 0, grp_bytes, Access::read, 0, 0, 0, 0});
+  s2.kind = StepKind::head;
+  s2.name = "head";
+  s2.uses.push_back({head_oid, 0, head_bytes, Access::read, 0, 0, 0, 0});
+  man.steps = {s0, s1, s2};
+
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+  wp.keep[size_t(emb_oid)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(dense_oid)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(head_oid)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(exp_oids[0])] = flyx::plan::Keep::resident;
+  wp.keep[size_t(exp_oids[1])] = flyx::plan::Keep::resident;
+  wp.host_pageable.assign(man.objects.size(), 0);
+  wp.host_pageable[size_t(exp_oids[3])] = 1;
+  const auto wr = flyx::plan::walk(man, wp);
+  EXPECT(wr.valid);
+  const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+  EXPECT(arena.valid);
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 4;
+
+  auto flat_p2 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  flat_p2.mutable_c_plan()->phase = 2u;
+  EXPECT(api->set_resource_plan(ms, flat_p2.c_plan()) == 0);
+  {
+    uint32_t caps[4] = {}, n_caps = 0;
+    EXPECT(api->cold_layer_caps && api->cold_layer_caps(ms, caps, 4, &n_caps) == 0 && n_caps == 1);
+    const uint32_t want_bits = FLYX_COLD_CAP_CPU_GATE_UP | FLYX_COLD_CAP_CPU_WHOLE | FLYX_COLD_CAP_CPU_EXACT;
+    EXPECT((caps[0] & want_bits) == want_bits);
+  }
+
+  auto ok = [&](int rc) {
+    if (rc) throw std::runtime_error(api->last_error());
+  };
+  const flyx_node nodes1[] = {{FLYX_NODE_RUN, 0}, {FLYX_NODE_RUN, 1}, {FLYX_NODE_RUN, 2},
+                              {FLYX_NODE_ACCEPT, -1}, {FLYX_NODE_COMMIT, -1}};
+  const flyx_node nodes2[] = {{FLYX_NODE_GIVEN, 0}, {FLYX_NODE_RUN, 0}, {FLYX_NODE_RUN, 1},
+                              {FLYX_NODE_RUN, 2},   {FLYX_NODE_ACCEPT, -1}, {FLYX_NODE_COMMIT, -1}};
+  const flyx_program prog1{FLYX_PHASE_ROUND, 0, 1, 5, nodes1};
+  const flyx_program prog2{FLYX_PHASE_ROUND, 0, 2, 6, nodes2};
+  flyx_plan *raw1 = nullptr, *raw2 = nullptr;
+  ok(api->lower(ms, &prog1, &raw1));
+  ok(api->lower(ms, &prog2, &raw2));
+  std::unique_ptr<flyx_plan, decltype(api->plan_free)> rd1(raw1, api->plan_free);
+  std::unique_ptr<flyx_plan, decltype(api->plan_free)> rd2(raw2, api->plan_free);
+
+  auto session = [&] {
+    flyx_seq* seq = nullptr;
+    ok(api->seq_new(ms, 32, &seq));
+    return std::unique_ptr<flyx_seq, decltype(api->seq_free)>(seq, api->seq_free);
+  };
+  auto s_gpu = session(), s_cpu = session();
+
+  req.phase = ManifestPhase::decode;
+  req.rows = req.pass_rows = 1;
+  for (int e : {2, 3}) wp.keep[size_t(exp_oids[e])] = flyx::plan::Keep::host_read;
+  auto publish = [&](bool cpu) {
+    wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
+    wp.compute_target[size_t(exp_oids[2])] = cpu ? FLYX_RES_COMPUTE_CPU : FLYX_RES_COMPUTE_GPU_HOST_READ;
+    wp.compute_target[size_t(exp_oids[3])] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+    auto walk = flyx::plan::walk(man, wp);
+    EXPECT(walk.valid);
+    auto plan = flyx::plan::flatten_resource_plan(man, walk, req, 0, nullptr, &wp);
+    plan.mutable_c_plan()->phase = 1;
+    ok(api->set_resource_plan(ms, plan.c_plan()));
+    const auto& moe = std::get<MoeBlock>(ms->blocks[1]);
+    EXPECT(moe.separate_gate_up && moe.paged_any_cpu_compute == cpu && moe.paged_any_pageable_cold);
+    if (cpu) EXPECT(moe.paged_hybrid_ready && moe.paged_hybrid_down);
+  };
+
+  auto run1 = [&](flyx_seq* seq, uint32_t want_handed, uint32_t want_late) {
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 16;
+    flyx_round_result result{};
+    ok(api->launch(rd1.get(), seq, &gen));
+    ok(api->read(seq, &result));
+    HybridVisit visit{};
+    CK(cudaMemcpy(&visit, seq->own.hybrid_visit, sizeof(visit), cudaMemcpyDeviceToHost));
+    EXPECT(visit.handed == want_handed);
+    EXPECT(visit.landed_late == want_late);
+    std::vector<float> logits(V);
+    ok(api->logits(seq, 0, logits.data()));
+    return logits;
+  };
+
+  auto run2 = [&](flyx_seq* seq, int32_t drafts_at, uint32_t want_handed, uint32_t want_late) {
+    const int32_t draft_tok = 1;
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 16;
+    gen.drafts = &draft_tok;
+    gen.n_drafts = 1;
+    gen.drafts_at = drafts_at;
+    flyx_round_result result{};
+    ok(api->launch(rd2.get(), seq, &gen));
+    ok(api->read(seq, &result));
+    HybridVisit visit{};
+    CK(cudaMemcpy(&visit, seq->own.hybrid_visit, sizeof(visit), cudaMemcpyDeviceToHost));
+    EXPECT(visit.handed == want_handed);
+    EXPECT(visit.landed_late == want_late);
+    std::vector<float> logits(2 * V);
+    ok(api->logits(seq, 0, logits.data()));
+    ok(api->logits(seq, 1, logits.data() + V));
+    return logits;
+  };
+
+  // R=1 GPU reference vs CPU whole-expert parity.
+  publish(false);
+  const auto ref_r1 = run1(s_gpu.get(), 0, 0);
+  const auto ref_r2 = run2(s_gpu.get(), 1, 0, 0);
+  publish(true);
+  EXPECT(run1(s_cpu.get(), 1, 0) == ref_r1);
+  // R=2 (grouped BankRange{0, E}) CPU whole-expert parity.
+  EXPECT(run2(s_cpu.get(), 1, 2, 0) == ref_r2);
+  // Forced late/refused GPU fallback through ExpertGroupTable gt_up: must match GPU reference bit-for-bit.
+  auto s_late = session();
+  ms->cpu_workers()->quiesce();
+  const auto late_r1 = run1(s_late.get(), 1, 1);
+  ms->cpu_workers()->resume();
+  EXPECT(late_r1 == ref_r1);
 }
 
 // ABI 115 demand-paged multi-span resident_spans on PagedRuntime + unpaged VmmDemandBuf:
@@ -8560,6 +8832,7 @@ int main() {
   run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
   run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
+  run("test_paged_separate_gate_up_cpu_cold_parity", test_paged_separate_gate_up_cpu_cold_parity);
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);

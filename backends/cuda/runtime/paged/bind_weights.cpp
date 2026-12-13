@@ -1271,35 +1271,57 @@ ColdCpuLayerFit cold_cpu_projection_fit(const flyx_bmodel* m, const MoeBlock& mo
     fit.why = "its activation is neither SwiGLU nor SiTU without a bias";
     return fit;
   }
-  if (moe.separate_gate_up) {
-    fit.why = "its gate and up are stored apart";
-    return fit;
-  }
   if (!cold_split_dot_type(gu_dt) || align <= 0 || (moe.hidden % align) != 0 || moe.hidden > kColdSplitMaxK) {
     fit.why = "its gate|up dtype or hidden width has no CPU dot";
     return fit;
   }
-  fit.gate_up = true;
-  if (max_K) *max_K = std::max(*max_K, moe.hidden);
-  if (max_N) *max_N = std::max(*max_N, lo.gu_template.N);
-  if (scratch) {
-    scratch->max_K = std::max(scratch->max_K, moe.hidden);
+  int up_dt = 0;
+  if (moe.separate_gate_up) {
+    if (!lo.separate || lo.gu_template.N != moe.inter || lo.up_template.N != moe.inter) {
+      fit.why = "its separate gate and up layout does not match inter width";
+      return fit;
+    }
+    const auto up = lo.described ? lo.up_planes : ExpertMatPlanes::of(lo.up_template);
+    up_dt = cold_cpu_mat_dtype(lo.up_template, up, rounds);
+    const int up_align = cold_split_block_align(up_dt);
+    if (!cold_split_dot_type(up_dt) || up_align <= 0 || (moe.hidden % up_align) != 0 ||
+        cold_split_f32_input(up_dt) != cold_split_f32_input(gu_dt)) {
+      fit.why = "its separate up dtype has no matching CPU dot";
+      return fit;
+    }
+    // Paged separate rounds run through ExpertGroupTable Q8 dp4a kernels (sep_table): refuse float32-input vec mode.
     if (cold_split_f32_input(gu_dt)) {
-      scratch->need_f32 = true;
-    } else {
-      scratch->need_q8 = true;
-      if (gu_dt == FLYX_DT_GGML_Q4_K) scratch->need_f32 = true;
+      fit.why = "its separate gate and up require 8-bit round staging";
+      return fit;
     }
-    if (gu_dt != FLYX_DT_GGML_Q8_0 && gu_dt != FLYX_DT_GGML_NVFP4) {
-      scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
-    }
+  }
+  fit.gate_up = true;
+  const int gu_N = moe.separate_gate_up ? 2 * lo.gu_template.N : lo.gu_template.N;
+  if (max_K) *max_K = std::max(*max_K, moe.hidden);
+  if (max_N) *max_N = std::max(*max_N, gu_N);
+  if (scratch) {
+    auto track_gu = [&](int dt) {
+      if (cold_split_f32_input(dt)) {
+        scratch->need_f32 = true;
+      } else {
+        scratch->need_q8 = true;
+        if (dt == FLYX_DT_GGML_Q4_K) scratch->need_f32 = true;
+      }
+      if (dt != FLYX_DT_GGML_Q8_0 && dt != FLYX_DT_GGML_NVFP4) {
+        scratch->worker_K = std::max(scratch->worker_K, moe.hidden);
+      }
+    };
+    scratch->max_K = std::max(scratch->max_K, moe.hidden);
+    track_gu(gu_dt);
+    if (moe.separate_gate_up) track_gu(up_dt);
   }
   const int dn_dt = cold_cpu_mat_dtype(lo.dn_template, dn, rounds);
   const int dn_align = cold_split_block_align(dn_dt);
   const bool dn_nvfp4 = !dn.blk_data && dn.q && dn.s && rounds == kNvfp4RoundsQ8;
-  if (!moe.down_b && !cold_split_f32_input(gu_dt) && cold_hybrid_down_type(dn_dt) &&
-      (dn_nvfp4 || (dn.blk_data && lo.dn_template.blk.q8)) && dn_align > 0 &&
-      (moe.inter % dn_align) == 0 && moe.inter <= kColdSplitMaxK) {
+  if (!moe.down_b && !cold_split_f32_input(gu_dt) && (!moe.separate_gate_up || up_dt == gu_dt) &&
+      gu_N == 2 * moe.inter && moe.inter > 0 && cold_hybrid_down_type(dn_dt) &&
+      (dn_nvfp4 || (dn.blk_data && lo.dn_template.blk.q8)) && dn_align > 0 && (moe.inter % dn_align) == 0 &&
+      moe.inter <= kColdSplitMaxK) {
     fit.whole = true;
     if (max_N) *max_N = std::max(*max_N, lo.dn_template.N);
     if (scratch) {
@@ -3016,7 +3038,7 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         moe.paged_hybrid_down = hdown;
         // The paged hybrid computes a gate|up matrix's experts (ensure_paged_hybrid_pool): a separately stored up's
         // layer keeps every expert on the GPU.
-        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0 && !moe.separate_gate_up;
+        moe.paged_hybrid_ready = had_hybrid && pe.el.group_experts > 0;
         moe.paged_groups.resize(size_t(n_groups));
       }
       st.phys_to_expert[pe.el.physical_layer] = st.expert_layers.size();
@@ -4188,7 +4210,7 @@ void size_cpu_mailbox(flyx_bmodel* m) {
   int k = 0, n = 0;
   for (const auto& block : m->blocks) {
     const auto* moe = std::get_if<MoeBlock>(&block);
-    if (!moe || !moe->described_experts || moe->described_experts->separate) continue;
+    if (!moe || !moe->described_experts) continue;
     const auto layout = paged_group_layout(*moe->described_experts, 1);
     (void)cold_cpu_projection_fit(m, *moe, layout, nullptr, &k, &n);
   }
@@ -5353,13 +5375,37 @@ PagedSeparateLayer paged_separate_layer(const MoeBlock& moe) {
 }
 
 bool moe_cold_cpu_bit_exact(const MoeBlock& moe, int rounds) {
-  auto mat_bit_exact = [rounds](const ExpertMat& mat) -> bool {
-    if (mat.packed()) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
-    return mat.q && mat.s && rounds == kNvfp4RoundsQ8;
+  auto mat_bit_exact = [rounds](const ExpertMat& mat, ExpertMatPlanes planes) -> bool {
+    if (planes.blk_data) return mat.blk.q8 && mat.blk.dtype == FLYX_DT_GGML_Q8_0;
+    return planes.q && planes.s && rounds == kNvfp4RoundsQ8;
   };
   const bool base_act = (moe.act.kind == FLYX_MOE_SWIGLU || moe.act.kind == FLYX_MOE_SITU);
-  return base_act && !moe.act.bias && !moe.separate_gate_up && !moe.down_b && mat_bit_exact(moe.gate_up) &&
-         mat_bit_exact(moe.down);
+  if (!base_act || moe.act.bias || moe.down_b) return false;
+  if (moe.described_experts) {
+    const PagedExpertLayer& dl = *moe.described_experts;
+    auto proj_exact = [&](const PagedExpertProjection& p) -> bool {
+      return mat_bit_exact(expert_mat_at(p.layout, p.dtype, p.activations, 1, p.rows), expert_mat_planes(p.layout));
+    };
+    if (!proj_exact(dl.gate_up) || !proj_exact(dl.down)) return false;
+    if (moe.separate_gate_up) {
+      if (!dl.separate || !proj_exact(dl.up)) return false;
+      // Whole-expert late fallback (hybrid_land_down) dispatches one template kernel for gate and up.
+      if (dl.gate_up.layout.format != dl.up.layout.format ||
+          (dl.gate_up.layout.format == ExpertLayout::ggml_blocks && dl.gate_up.dtype != dl.up.dtype))
+        return false;
+    }
+    return true;
+  }
+  if (!mat_bit_exact(moe.gate_up, ExpertMatPlanes::of(moe.gate_up)) ||
+      !mat_bit_exact(moe.down, ExpertMatPlanes::of(moe.down)))
+    return false;
+  if (moe.separate_gate_up) {
+    if (!mat_bit_exact(moe.up, ExpertMatPlanes::of(moe.up))) return false;
+    if (moe.gate_up.packed() != moe.up.packed() ||
+        (moe.gate_up.packed() && moe.gate_up.blk.dtype != moe.up.blk.dtype))
+      return false;
+  }
+  return true;
 }
 
 int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {

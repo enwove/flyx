@@ -2877,7 +2877,7 @@ static bool hybrid_round(const Pass& ps, const MoeBlock& f, const MoeScratch* ms
            hybrid_takes_any(m->hybrid_take_for(ps.rows), std::min(ps.rows * f.top_k, f.n_experts));
   }
   if (!f.paged_groups.empty() && f.paged_any_cpu_compute && f.paged_hybrid_ready && !f.paged_all_resident &&
-      f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev && !f.separate_gate_up) {
+      f.paged_group_experts > 0 && f.paged_group_hosts_dev && f.paged_cpu_ok_dev) {
     if (!cold_plan.hand_to_hybrid) return false;
     const int cls = ps.rows >= kHybridTakeWideRows;
     const bool pays = !f.paged_hybrid_pays || f.paged_hybrid_pays[cls].load(std::memory_order_relaxed);
@@ -2892,7 +2892,7 @@ static bool hybrid_down_round(const Pass& ps, const MoeBlock& f, const MoeScratc
   const bool mapped_down = cold_plan.hand_to_hybrid && f.mapped && f.mapped->hybrid_down && f.mapped->cpu_ok_down;
   const bool paged_down = cold_plan.hand_to_hybrid && !f.paged_groups.empty() && f.paged_any_cpu_compute &&
                           f.paged_hybrid_ready && f.paged_hybrid_down && f.paged_group_experts > 0 &&
-                          f.paged_group_hosts_dev && f.paged_cpu_ok_dev && !f.separate_gate_up;
+                          f.paged_group_hosts_dev && f.paged_cpu_ok_dev;
   return (mapped_down || paged_down) && !f.down_b &&
          ((ps.hybrid_down >> int(ps.rows >= kHybridTakeWideRows)) & 1) &&
          hybrid_q8_rows(ps, f.gate_up) && msc && msc->down_buf && msc->q8_a &&
@@ -2950,6 +2950,16 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
     a.paged_gu_rs_off = f.paged_gu_rs_off;
     a.expert_payload = f.paged_gu_data_stride;
     a.expert_scales = f.paged_gu_scales_stride;
+    if (f.separate_gate_up) {
+      const ExpertMat& u = f.up;
+      a.up_dtype = hybrid_dtype(ps, u);
+      a.paged_up_has_rs = int(f.paged_has_rs && u.rs != nullptr);
+      a.paged_up_data_off = f.paged_up_data_off;
+      a.paged_up_scales_off = f.paged_up_scales_off;
+      a.paged_up_rs_off = f.paged_up_rs_off;
+      a.up_expert_payload = f.paged_up_data_stride;
+      a.up_expert_scales = f.paged_up_scales_stride;
+    }
     if (with_down) {
       const ExpertMat& d = f.down;
       a.down_dtype = hybrid_dtype(ps, d);
@@ -3051,8 +3061,17 @@ static void hybrid_land(const Pass& ps, const MoeBlock& f, const MoeScratch& sc,
     a.ld_out = ld_out;
     a.act_bf16 = bf16_out;
     if (!f.paged_groups.empty() && f.paged_group_bases_dev && f.paged_group_experts > 0) {
-      a.gt = {f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off, f.paged_gu_rs_off,
-              f.paged_group_experts,   int(f.paged_has_rs && w.rs != nullptr)};
+      const bool is_up = f.separate_gate_up && &w == &f.up;
+      a.gt = {f.paged_group_bases_dev,
+              is_up ? f.paged_up_data_off : f.paged_gu_data_off,
+              is_up ? f.paged_up_scales_off : f.paged_gu_scales_off,
+              is_up ? f.paged_up_rs_off : f.paged_gu_rs_off,
+              f.paged_group_experts,
+              int(f.paged_has_rs && w.rs != nullptr)};
+      if (up) {
+        a.gt_up = {f.paged_group_bases_dev, f.paged_up_data_off, f.paged_up_scales_off, f.paged_up_rs_off,
+                   f.paged_group_experts,   int(f.paged_has_rs && up->rs != nullptr)};
+      }
     }
     hybrid_finish(a, dtype, fuse, pairs, rv.L.st);
   };
@@ -3108,6 +3127,10 @@ static void hybrid_land_down(const Pass& ps, const MoeBlock& f, const MoeScratch
     if (!f.paged_groups.empty() && f.paged_group_bases_dev && f.paged_group_experts > 0) {
       a.gt = {f.paged_group_bases_dev, f.paged_gu_data_off, f.paged_gu_scales_off, f.paged_gu_rs_off,
               f.paged_group_experts,   int(f.paged_has_rs && g.rs != nullptr)};
+      if (f.separate_gate_up) {
+        a.gt_up = {f.paged_group_bases_dev, f.paged_up_data_off, f.paged_up_scales_off, f.paged_up_rs_off,
+                   f.paged_group_experts,   int(f.paged_has_rs && f.up.rs != nullptr)};
+      }
     }
     hybrid_finish(a, dtype, true, pairs, rv.L.st);
   }
@@ -3494,6 +3517,10 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     };
     const bool use_grouped_dp4a = gu_dp4a && dn_dp4a;
     const bool use_grouped_nvfp4 = gu_nvfp4 && dn_nvfp4;
+    const bool sep_hybrid =
+        f.separate_gate_up && ps.round && !f.lora && tables && sep_table(f.gate_up, R) && sep_table(f.up, R) &&
+        moe_round_q8(f.gate_up, R, K, H, msc, L) && moe_round_q8(f.up, R, K, H, msc, L) && (dn_dp4a || dn_blocks) &&
+        hybrid_round(ps, f, msc, cold_plan);
     // A separately stored gate, up and down gather a round's cold experts as gate|up does below, where the load-time
     // probe measured it paying for this layout and the flags enabled it for this layer (update_paged_gather_flags),
     // on the shapes paged_separate_gather_refusal admits and a scratch holding all three projections' copies; any
@@ -3647,6 +3674,46 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                          moe_situ_exact(L, R, f.gate_up));
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
                                 moe_sum_adds(f), msc, L, nullptr, grouped, {BankRange{}, false}, false);
+        }
+      }
+    } else if (sep_hybrid) {
+      const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
+                          (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) &&
+                          (!moe_q8_mins(f.up) || x_staged_moe_mins);
+      const bool q8_in = round_q8 || pre_q8;
+      const bool hybrid_q8 = hybrid_q8_rows(ps, f.gate_up);
+      const bool hybrid_down = hybrid_down_round(ps, f, msc, cold_plan);
+      const bool need_mins = moe_q8_mins(f.gate_up) || moe_q8_mins(f.up);
+      const bool mins_ready = round_q8 || (pre_q8 && x_staged_moe_mins);
+      if (hybrid_q8 && (!q8_in || (need_mins && !mins_ready)))
+        moe_stage_q8(moe_in, H, H, R, *msc, need_mins, st);
+      const int* gate_ids = hybrid_ring(ps, f, *msc, rv.b.moe_idx, nullptr, nullptr, hybrid_down);
+      const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
+      const bool gu_q8_ready = q8_in || hybrid_q8;
+      moe_bank_gate_up(moe_in, H, f.gate_up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L,
+                       gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_gu);
+      const int grouped = moe_bank_gate_up(moe_in, H, f.up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I,
+                                           msc, L, gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_up);
+      if (!hybrid_down) hybrid_land(ps, f, *msc, false, nullptr);
+      moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
+                   moe_situ_exact(L, R, f.gate_up));
+      if (hybrid_down) {
+        if (dn_dp4a) {
+          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false,
+                                msc, L, nullptr, grouped, {every, true}, false);
+        } else {
+          moe_bank_down(rv.b.moe_act, I, f.down, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false, msc, L, nullptr,
+                        grouped, {every, true}, nullptr, /*q8_ready=*/false, &gt_dn);
+        }
+        hybrid_land_down(ps, f, *msc);
+        moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
+      } else {
+        if (dn_dp4a) {
+          moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H,
+                                moe_sum_adds(f), msc, L, nullptr, 0, {BankRange{}, false}, false);
+        } else {
+          moe_bank_down(rv.b.moe_act, I, f.down, rv.b.moe_idx, rv.b.moe_w, R, K, H, I, down_out, H, moe_sum_adds(f),
+                        msc, L, nullptr, 0, {BankRange{}, false}, nullptr, /*q8_ready=*/false, &gt_dn);
         }
       }
     } else if (use_grouped_nvfp4) {

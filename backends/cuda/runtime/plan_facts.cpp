@@ -50,16 +50,26 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
     out->exact_situ = m->opt.kernels.moe_situ == kSituExact;
     // Split-plane CPU cold kernels (cold_q8.cpp) reproduce GPU k_moe_blocks_q8_dp4a bit-for-bit (0 ULP, 32-stream
     // warp xor-tree) for NVFP4 (under kNvfp4RoundsQ8) and Q8_0 (q8) experts. Report cpu_gpu_order=true only when
-    // every MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases.
-    // The per-block rule is cold_layer_caps' CPU_EXACT bit's (ABI 112), so the global and per-layer evidence agree.
+    // every target MoE block in the model uses one of those bit-exact dtypes with exact SiTU/SwiGLU and no biases
+    // (draft-only MTP MoE blocks stay resident as drafter_weights and never run on the cold CPU path, matching
+    // nvfp4_expert_file). The per-block rule is cold_layer_caps' CPU_EXACT bit's (ABI 112), so global and per-layer
+    // evidence agree.
+    std::vector<uint8_t> draft_moe(m->blocks.size(), 0);
+    for (const auto& b : m->blocks) {
+      if (const auto* mtp = std::get_if<MtpBlock>(&b);
+          mtp && mtp->mlp >= 0 && size_t(mtp->mlp) < m->blocks.size() &&
+          std::holds_alternative<MoeBlock>(m->blocks[size_t(mtp->mlp)])) {
+        draft_moe[size_t(mtp->mlp)] = 1;
+      }
+    }
     bool all_moe_bit_exact = false;
     bool any_moe = false;
     if (out->exact_situ) {
       all_moe_bit_exact = true;
-      for (const auto& b : m->blocks) {
-        if (!std::holds_alternative<MoeBlock>(b)) continue;
+      for (size_t bi = 0; bi < m->blocks.size(); ++bi) {
+        if (draft_moe[bi] || !std::holds_alternative<MoeBlock>(m->blocks[bi])) continue;
         any_moe = true;
-        if (!paged::moe_cold_cpu_bit_exact(std::get<MoeBlock>(b), out->rounds)) {
+        if (!paged::moe_cold_cpu_bit_exact(std::get<MoeBlock>(m->blocks[bi]), out->rounds)) {
           all_moe_bit_exact = false;
           break;
         }

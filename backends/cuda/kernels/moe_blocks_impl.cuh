@@ -2106,6 +2106,9 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
   const uint8_t* W = a.W;
   const uint16_t* D = a.D;
   const float* RS = a.RS;
+  const uint8_t* W_up = a.W_up;
+  const uint16_t* D_up = a.D_up;
+  const float* RS_up = a.RS_up;
   int local_slot = slot;
   if (a.gt.group_base && a.gt.group_experts > 0) {
     const int g = slot / a.gt.group_experts;
@@ -2114,8 +2117,14 @@ __global__ void __launch_bounds__(32 * kMoeDp4aWarps) k_hybrid_finish(Tables T, 
     W = base + a.gt.data_off;
     D = reinterpret_cast<const uint16_t*>(base + a.gt.scales_off);
     RS = a.gt.has_rs ? reinterpret_cast<const float*>(base + a.gt.rs_off) : nullptr;
+    if (a.gt_up.group_base && a.gt_up.group_experts > 0) {
+      const uint8_t* base_up = a.gt_up.group_base[g];
+      W_up = base_up + a.gt_up.data_off;
+      D_up = reinterpret_cast<const uint16_t*>(base_up + a.gt_up.scales_off);
+      RS_up = a.gt_up.has_rs ? reinterpret_cast<const float*>(base_up + a.gt_up.rs_off) : nullptr;
+    }
   }
-  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, a.W_up, a.D_up, a.RS_up,
+  moe_dp4a_tile<F, FUSE_ACT, 1, 1, 1>(T, local, a.q8_a, a.q8_d, a.q8_s, W, D, RS, W_up, D_up, RS_up,
                                       a.N, a.I, a.K, local_slot, 1, s_pid, s_rid, a.situ_beta, a.situ_linear_beta,
                                       a.out, a.ld_out, a.act_bf16, a.exact_situ, MoeAct{});
 }
