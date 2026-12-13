@@ -8763,6 +8763,88 @@ void test_demand_paged_resident_spans_and_vmm_demand_buf() {
   bm.active_seqs.clear();
 }
 
+// Regression: retiring a fixed-VA weight object that already holds a valid host copy must clear
+// runtime_populated_ so a later resident publish repopulates its newly mapped device granules instead
+// of trusting uninitialized/reused granules from dev_pool_.
+static void test_fixed_va_retire_clears_runtime_populated() {
+  using namespace flyx::cuda::paged;
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t bytes = 256u << 10;
+  constexpr uint64_t kWeightKey = 9951ull;
+
+  auto make_plan = [&](bool resident, uint32_t phase) {
+    ResourceManifest m;
+    ResourceObject o;
+    o.id = 0;
+    o.key = kWeightKey;
+    o.name = "L0 dense";
+    o.kind = ObjectKind::dense_weights;
+    o.owner = {OwnerKind::layer, 0};
+    o.bytes = bytes;
+    m.objects.push_back(o);
+    ResourceStep s;
+    s.kind = StepKind::layer;
+    s.visit = 0;
+    s.physical_layer = 0;
+    StepUse u;
+    u.object = 0;
+    u.bytes = bytes;
+    u.access = Access::read;
+    s.uses.push_back(u);
+    m.steps.push_back(s);
+
+    WalkPlan wp = floor_plan(m);
+    wp.keep[0] = resident ? Keep::resident : Keep::streamed;
+    WalkOptions wopt;
+    wopt.held_granule_bytes = rt.device_pool().granule();
+    wopt.stream_arena_kind_mask = 0;
+    wopt.include_workspace_in_arena = false;
+    wopt.pack_resident_weights_in_pool = false;
+    const WalkResult wr = walk(m, wp, wopt);
+    EXPECT(wr.valid);
+    ManifestRequest req;
+    req.phase = phase == 1u ? ManifestPhase::decode : ManifestPhase::prefill;
+    req.rows = phase == 1u ? 1 : 64;
+    req.pass_rows = req.rows;
+    req.context = 512;
+    return flatten_resource_plan(m, wr, req, 0, nullptr, &wp, nullptr);
+  };
+
+  // 1. First resident publish on fixed VA with valid host backing (phase 0 without stream arena stays fixed-VA).
+  const FlatResourcePlan p_res = make_plan(/*resident=*/true, /*phase=*/0u);
+  const FlatResourcePlan p_str = make_plan(/*resident=*/false, /*phase=*/0u);
+  rt.load_plan(p_res.c_plan());
+  const int tid = rt.find_object_by_key(kWeightKey);
+  EXPECT(tid >= 0);
+  if (tid < 0) return;
+  EXPECT(rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid));
+  rt.objects().ensure_host_backing(tid, bytes, HostTier::pinned);
+  rt.objects().add_host_valid_range(tid, 0, bytes);
+  rt.mark_runtime_populated(tid, bytes);
+  EXPECT(rt.is_runtime_populated(tid, bytes));
+
+  // 2. Retire to streamed when host backing is already valid (skips D2H save path).
+  rt.load_plan(p_str.c_plan());
+  EXPECT(!rt.is_resident_object(tid));
+  EXPECT(!rt.is_runtime_populated(tid, bytes));
+
+  // 3. Re-acquire residency on fresh device granules: must NOT claim already populated!
+  rt.load_plan(p_res.c_plan());
+  EXPECT(rt.is_resident_object(tid) && !rt.is_pool_resident_object(tid));
+  EXPECT(!rt.is_runtime_populated(tid, bytes));
+
+  // 4. Direct unpin_resident_object must also clear runtime_populated_.
+  rt.mark_runtime_populated(tid, bytes);
+  EXPECT(rt.is_runtime_populated(tid, bytes));
+  rt.unpin_resident_object(tid);
+  EXPECT(!rt.is_resident_object(tid));
+  EXPECT(!rt.is_runtime_populated(tid, bytes));
+  rt.load_plan(nullptr);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8856,6 +8938,7 @@ int main() {
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
   run("test_paged_separate_gate_up_cpu_cold_parity", test_paged_separate_gate_up_cpu_cold_parity);
   run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
+  run("test_fixed_va_retire_clears_runtime_populated", test_fixed_va_retire_clears_runtime_populated);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

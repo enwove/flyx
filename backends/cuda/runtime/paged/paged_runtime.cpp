@@ -381,6 +381,7 @@ void PagedRuntime::unpin_resident_object(int tid) {
   for (const StepPiece& p : to_rel) {
     if (p.bytes > 0) table_.release_device_range(p.object, p.offset, p.bytes, &load_vmm_stats_);
   }
+  runtime_populated_.erase(tid);
 }
 
 bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
@@ -506,6 +507,7 @@ bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pa
   for (const auto& [lo, len] : release_runs) {
     table_.release_device_range(tid, lo, len, &load_vmm_stats_);
   }
+  runtime_populated_.erase(tid);
   std::vector<StepPiece> kept;
   for (size_t g = 0; g < n_gran;) {
     if (!(old_g[g] && keep_g[g])) {
@@ -1155,6 +1157,7 @@ PagedRuntime::SeesawTransitionStats PagedRuntime::execute_seesaw_transition(cons
                            d2h_stream_));
         CK(cudaStreamSynchronize(d2h_stream_));
         table_.release_device_range(dm.tid, off, d_chunk, &load_vmm_stats_);
+        runtime_populated_.erase(dm.tid);
       }
       if (h_chunk > 0) {
         table_.acquire_device_range(hm.tid, off, h_chunk, &load_vmm_stats_);
@@ -3029,10 +3032,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     try {
       for (const auto& old : to_retire) {
         table_.release_device_range(old.object, old.offset, old.bytes, &load_vmm_stats_);
+        runtime_populated_.erase(old.object);
         retired_before.push_back(old);
       }
       for (const auto& shrink : to_shrink) {
         table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, &load_vmm_stats_);
+        runtime_populated_.erase(shrink.object);
         shrunk_before.push_back(shrink);
       }
       table_.clear_all_resident_pool_bindings();
@@ -3542,6 +3547,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
         try {
           table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+          runtime_populated_.erase(it->object);
         } catch (...) {
         }
       }
