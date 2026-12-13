@@ -1303,6 +1303,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     if (f.separate_gate_up) f.up = describe(deferred->up);
     f.down = describe(deferred->down);
     if (slab) f.described_experts = deferred;
+    biases(gate);  // in the block's own memory, in expert order (a deferred layer maps no pages): gpt-oss's
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -4063,9 +4064,13 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
           try {
             auto layer = std::make_shared<PagedExpertLayer>(
                 paged_expert_layer(sd.weights, sd.n_weights, b.moe, m->opt.packed_blocks));
-            layer->group(1);
+            layer->group(1);  // the geometry's refusals: what a group cannot hold
             layer->group(b.moe.n_experts);
-            bool ok = !layer->biased && !layer->stacked;
+            // expert_into packs NVFP4 and GGML blocks without E8M0 exponent planes.  Gate and up stored apart
+            // (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert
+            // biases stay with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's
+            // paged groups).
+            bool ok = true;
             for (const PagedExpertProjection* pr :
                  {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
               if (pr->layout.format != ExpertLayout::nvfp4 && pr->layout.format != ExpertLayout::ggml_blocks) ok = false;
