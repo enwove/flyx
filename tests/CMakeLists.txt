@@ -288,6 +288,7 @@ flyx_add_unit_test(plan_allocator_facts_test core/exec/plan_allocator_facts_test
 flyx_add_unit_test(load_bind_budget_test core/exec/load_bind_budget_test.cpp)
 flyx_add_unit_test(prefill_pass_bind_test core/exec/prefill_pass_bind_test.cpp)
 flyx_add_unit_test(load_manifests_test core/exec/load_manifests_test.cpp)
+flyx_add_unit_test(load_placement_test core/plan/load_placement_test.cpp)
 flyx_add_unit_test(unified_load_test core/exec/unified_load_test.cpp)
 add_dependencies(unified_load_test flyx-cpu_ref)
 flyx_add_unit_test(plan_runtime_test core/exec/plan_runtime_test.cpp)
@@ -767,6 +768,7 @@ add_test(NAME prefill_pass_bind COMMAND prefill_pass_bind_test)
 # The load's manifests: a tree's required prefill/decode refused or empty fails with its reason, layer-by-layer is
 # optional, a one-row round without a drafter, the wide round kept (pure CPU, no CUDA).
 add_test(NAME load_manifests COMMAND load_manifests_test)
+add_test(NAME load_placement COMMAND load_placement_test)
 add_test(NAME unified_load COMMAND unified_load_test ${ASSETS}/tiny.flyx ${ASSETS}/tiny_qwen3.flyx)
 set_tests_properties(unified_load PROPERTIES FIXTURES_REQUIRED assets)
 add_test(NAME startup_measurement COMMAND startup_measurement_test)

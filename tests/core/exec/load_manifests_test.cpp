@@ -26,7 +26,6 @@
 #include <utility>
 #include <vector>
 
-#include "core/exec/load_expert_placement.h"
 #include "core/exec/load_manifests.h"
 #include "core/exec/load_weight_view.h"
 #include "core/interfaces/model_tree.h"
@@ -593,92 +592,6 @@ void test_workspace_minimum_layer_by_layer_enclosing() {
   }
 }
 
-void test_initial_expert_placement() {
-  check(exec::load_prefill_rows(0, 8192, 38) == 38 && exec::load_prefill_rows(0, 16, 38) == 16,
-        "keep the calibration width within the pass limit before a prompt is known");
-  check(exec::load_prefill_rows(512, 8192, 38) == 512 && exec::load_prefill_rows(512, 256, 38) == 256,
-        "a requested prefill chunk still takes precedence within the pass limit");
-  check(exec::load_prefill_rows(0, 32768, 0) == 16384 && exec::load_prefill_rows(0, 128, 0) == 128,
-        "loads without a calibration pass keep the default prefill width");
-  ResourceManifest m;
-  auto group = [](int part) {
-    interfaces::ResourceObject o;
-    o.name = "group " + std::to_string(part);
-    o.kind = ObjectKind::expert_group;
-    o.owner = {OwnerKind::layer, 0};
-    o.part = part;
-    o.bytes = 1024;
-    o.expert_first = 4 * part;
-    o.expert_count = 4;
-    return o;
-  };
-  m.add_object(group(0));
-  m.add_object(group(1));
-  auto st = ws_step(StepKind::layer, 16, 0, 0, 0, 0, {{"layer", 512}});
-  st.uses = {{0, 0, 1024, Access::read}, {1, 0, 1024, Access::read}};
-  m.steps.push_back(st);
-
-  // The prefill refers to the same physical groups in reverse order.
-  auto src = std::make_shared<ResourceManifest>();
-  src->add_object(group(1));
-  src->add_object(group(0));
-  plan::UnifiedPlan pf;
-  pf.ok = true;
-  pf.manifest = src;
-  pf.walk_plan.keep = {plan::Keep::resident, plan::Keep::streamed};
-  const auto key = m.objects[1].key;
-  std::unordered_map<uint64_t, uint64_t> capacities{{key, 1024}};
-  plan::WalkOptions options{};
-  auto run = [&](uint64_t bytes) {
-    auto load = plan::floor_plan(m);
-    const auto old = load;
-    const auto n = exec::place_initial_experts(m, pf, capacities, options, bytes, load);
-    if (!n) {
-      check(load.keep == old.keep && load.ownership == old.ownership, "declined placement retains the load plan");
-      return uint64_t(0);
-    }
-    check(n == 1 && load.keep[0] == old.keep[0] && load.keep[1] == plan::Keep::resident &&
-              load.ownership[1] == plan::OwnershipPolicy::single_copy,
-          "only the prefill's resident group goes directly to the device");
-    const auto wr = plan::walk(m, load, options);
-    check(wr.valid && wr.held_peak_bytes >= options.held_granule_bytes && wr.host_peak_bytes == 1024,
-          "the load charges a whole device granule and only the other group on the host");
-    // The step workspace and the other group's streaming arena are VA reservations only at load.
-    check(wr.held_peak_bytes > options.held_granule_bytes, "serving the full pass needs more than packing it");
-    return options.held_granule_bytes;
-  };
-  const uint64_t need = run(UINT64_MAX);
-  check(need > 0 && run(need) == need && !run(need - 1), "recheck the exact device budget before committing");
-  pf.walk_plan.keep[1] = plan::Keep::resident;
-  capacities[m.objects[0].key] = 1024;
-  {
-    auto load = plan::floor_plan(m);
-    const auto n = exec::place_initial_experts(m, pf, capacities, options, 2 * need - 1, load);
-    check(n == 1 && load.keep[0] == plan::Keep::resident && load.keep[1] != plan::Keep::resident,
-          "one byte short for two standalone mappings still places the first whole group");
-    load = plan::floor_plan(m);
-    check(exec::place_initial_experts(m, pf, capacities, options, 2 * need, load) == 2,
-          "two complete mappings fit exactly");
-    plan::WalkOptions packed = options;
-    packed.pack_resident_weights_in_pool = true;
-    load = plan::floor_plan(m);
-    check(exec::place_initial_experts(m, pf, capacities, packed, need, load) == 2,
-          "packed shared pool fits both 1024-byte groups inside one VMM granule");
-  }
-  pf.walk_plan.keep[1] = plan::Keep::streamed;
-  ++src->objects[0].expert_first;
-  check(!run(UINT64_MAX), "same key, different range cannot be projected");
-  --src->objects[0].expert_first;
-  capacities[key]++;
-  check(!run(UINT64_MAX), "a larger packed capacity may not use the smaller placement");
-  capacities[key]--;
-  pf.phase = 1;
-  check(!run(UINT64_MAX), "no decode layout in place of a prefill");
-  pf.phase = 0;
-  pf.ok = false;
-  check(!run(UINT64_MAX), "a refused prefill leaves the capacity-only load unchanged");
-}
-
 void test_workspace_minimum_walk_budget_short_one_byte() {
   ResourceManifest m;
   interfaces::ResourceObject o;
@@ -765,7 +678,6 @@ int main() {
   check(!exec::draft_needs_q8_workspace("nvfp4", "q8") && !exec::draft_needs_q8_workspace("exact", "Q8") &&
             !exec::draft_needs_q8_workspace("", "auto") && !exec::draft_needs_q8_workspace("", "unrecognized"),
         "a changed draft precision after refit supersedes the original request");
-  test_initial_expert_placement();
   test_tree_prefill_refused_or_empty(tree);
   test_tree_decode_refused(tree);
   test_optional_layer_by_layer_refused(tree);

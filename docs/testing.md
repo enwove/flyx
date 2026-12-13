@@ -151,7 +151,7 @@ tiny model fixtures. The historical test names `elastic_load` and `new_planner_l
 so existing test filters keep working. Neither test enables a second loading path.
 
 ```sh
-ctest --preset dev --output-on-failure -R '^(unified_load|cuda_unified_load|elastic_load|elastic_load_cuda|new_planner_load|new_planner_replace|plan_shadow_json|exec_plan_trace|request_plans|pass_widths|qsa_load_plans|generation_edges|cli_solve_plan|unified_prefill_pricing|unified_execution_loop|paged_admission|committed_sessions|session_host_budget|speed_copies|cuda_speed_copies)$'
+ctest --preset dev --output-on-failure -R '^(load_placement|unified_load|cuda_unified_load|elastic_load|elastic_load_cuda|new_planner_load|new_planner_replace|plan_shadow_json|exec_plan_trace|request_plans|pass_widths|qsa_load_plans|generation_edges|cli_solve_plan|unified_prefill_pricing|unified_execution_loop|paged_admission|committed_sessions|session_host_budget|speed_copies|cuda_speed_copies)$'
 ```
 
 | Test(s) | Scope |
@@ -174,7 +174,8 @@ ctest --preset dev --output-on-failure -R '^(unified_load|cuda_unified_load|elas
 | `moe_pairs16` | Whether a prompt pass's MoE layer sums binary16 down pairs and in which down format the kernel predicate is asked (`backends/cuda/runtime/moe_pairs16.h`): option on, a prompt pass of more than 16 rows, no down biases, the resident experts' format else the cold one's; shared by the pass and the startup probe's `moe_merge`, so the probe times the sum the pass runs. |
 | `probe_routes` | The startup probe's routes for a mapped layer's MoE (`backends/cuda/runtime/probe_routes.h`, `bypass_cold_cpu = 1`): every pair names an expert that is on the device, spread over all of them, none when no expert is resident, so the measured `moe_gpu` series never reads cold pages over the host link. |
 | `copy_calendar` | The copy ring's calendar (`copy_calendar`, on by default, `backends/cuda/runtime/copy_calendar.h`): four fixed buffers' bytes as one ring of positions, chunks placed first-in first-out in read order, each item of a pass's stage order waiting for the last earlier one that wrote what it writes, the lane starting items strictly in read order; against a brute-force ring over random passes (no held item overwritten, no deadlock) and on the RTX 5070 Ti's 1M layout at 300K and 900K (more chunks in flight than four buffers), and the DMA cap's pieces. |
-| `unified_load`, `cuda_unified_load` | Automatic and exact context limits, early option refusal, backend failure cleanup and file-read tickets during weight packing. |
+| `load_placement` | Phase 2 weight placement, expert heat, manual plans, device granularity and pinned and pageable memory limits. |
+| `unified_load`, `cuda_unified_load` | KV precision and switch settings, automatic and exact context limits, early option refusal, backend failure cleanup and file-read tickets during weight packing. |
 | `elastic_load`, `elastic_load_cuda` | Verify fixed context and drafter selection, greedy and seeded parity with MTP, and a single failed open when the selected DFlash2 cannot fit. |
 | `new_planner_load`, `exec_plan_trace`, `cli_solve_plan` | Check retired options and recovery, pass-width overrides, startup measurement round trips and the fresh-session plan preview. |
 | `new_planner_replace`, `plan_shadow_json` | Verify that a failed prefill or decode publication stops the request without retry, and that the retired comparison stays absent from telemetry. |

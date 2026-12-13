@@ -217,6 +217,7 @@ add_library(flyx_core STATIC
   core/plan/stream_arena.cpp
   core/plan/expert_heat.cpp
   core/plan/unified_planner.cpp
+  core/plan/load_placement.cpp
   core/plan/series_bound.cpp
   core/plan/split_passes.cpp
   core/plan/prefill_passes.cpp

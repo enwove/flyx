@@ -18,6 +18,13 @@ selects another device. See the [load options](../server.md) for the supported c
    The backend can use the file-read interface during the weight sweep (phase 2). The resulting
    layout supplies the starting point for prefill (phase 0) and decode (phase 1).
 
+For phase 2, the engine supplies measured capacities, budgets and the decode layout to
+`core/plan/load_placement.cpp`. The planner matches weights across manifests by stable key. It can
+place whole expert groups on the device before the first prefill. Under pinned memory pressure it
+can move more hot groups to the device or use pageable memory for streamed weights. Automatic
+placement checks the resulting memory budgets before the backend receives the plan. A manual plan
+keeps its validated placement.
+
 After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
 once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`
 gives the session and planner the same four-bit index. With `auto`, the last explicit `strata_from` or
