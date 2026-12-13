@@ -942,7 +942,7 @@ add_test(NAME pass_widths COMMAND elastic_load_test --widths ${qwen4exp_assets}/
 set_tests_properties(pass_widths PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
 add_test(NAME qsa_load_plans COMMAND elastic_load_test --qsa ${qwen4exp_assets}/qwen4_moe.gguf)
 set_tests_properties(qsa_load_plans PROPERTIES FIXTURES_REQUIRED qwen4exp_models)
-# The K/V of the context asked for before the copies the backend keeps only for speed (flyx_memory_info::speed).
+# Legacy speed-copy counters cannot increase the context budget or trigger a trim.
 flyx_register_test(speed_copies speed_copies_test ${ASSETS}/tiny.flyx)
 # The C API: a chat request with the file's template, and with the one the load options give.
 add_test(NAME capi COMMAND capi_test ${ASSETS}/tiny.flyx cpu_ref)
@@ -1020,6 +1020,9 @@ if(TARGET flyx-cuda)
   flyx_register_test(cuda_loader cuda_loader_test)
   add_dependencies(unified_load_test flyx-cuda)
   flyx_register_test(cuda_unified_load unified_load_test --cuda)
+  add_dependencies(speed_copies_test flyx-cuda)
+  flyx_register_test(cuda_speed_copies speed_copies_test ${ASSETS}/tiny.flyx cuda)
+  set_tests_properties(cuda_speed_copies PROPERTIES FIXTURES_REQUIRED assets)
   # A session's host arena in registered pages (the driver's mapped allocation refused), read by kernels in place: every
   # position and copy of the tiny model's session in host memory, the tokens of the driver's allocation.
   flyx_register_test(cuda_host_arena_hosted cuda_loader_test host-arena-hosted ${ASSETS}/tiny.flyx)
@@ -1372,7 +1375,7 @@ if(TARGET flyx-cuda)
   set_property(TEST cuda_ops_gemm cuda_ops_blocks cuda_ops_attention cuda_ops_models cuda_ops_gpt_oss cuda_ops_hybrid
                     golden_cuda_pdl golden_cuda_qwen3 golden_cuda_qwen3_unfused golden_cuda_llama
                     golden_cuda_llama_nvfp4 golden_cuda_quant_q4_k inkling2_cuda_core inkling2_cuda_strata
-                    cuda_loader elastic_load_cuda vision residual_decision cuda_cpu_profile_identity
+                    cuda_loader cuda_speed_copies elastic_load_cuda vision residual_decision cuda_cpu_profile_identity
                     APPEND PROPERTY LABELS smoke)
 endif()
 flyx_finish_test_labels()

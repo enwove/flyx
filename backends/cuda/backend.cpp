@@ -2758,7 +2758,13 @@ const flyx_backend_api kApi = {
     probe, open_model, close_model, lower, plan_free, seq_new, seq_free,
     prefill, launch, read_result, rewind, checkpoint, restore, set_oracle, last_error, memory, seq_bytes,
     prefill_align, device_stats, ready, set_reply, snapshot_bytes, snapshot_save, snapshot_load, launch_batch,
-    pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size, trim, graph_stats, prefill_snapshot,
+    pinned_alloc, pinned_free, read_logits, seq_new_in, seq_size,
+#ifdef FLYX_TEST_LEGACY_BIND
+    trim,
+#else
+    nullptr,  // The paged loader never builds optional head copies. KV pool reclamation is independent.
+#endif
+    graph_stats, prefill_snapshot,
     encode_vision, prefill_ex, estimate_load, draft_weights_active, replay_head, prepare_strata_advice,
     request_boundary, set_expert_residency, measure_link_rate, plan_facts, plan_apply, prefill_rows_like,
     expert_cold_routes, host_copy_rate, estimate_cold_routes, measure_attention, qsa_fetch_rate, seq_limits,

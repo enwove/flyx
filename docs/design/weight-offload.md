@@ -24,6 +24,13 @@ the KV budget by the context length. Admission accounts for the prompt and the r
 release idle prefixes and can queue work behind running requests. Two sessions may each be within
 `--ctx` and still exceed the pool together.
 
+## Output-head memory
+
+The unified CUDA loader keeps the output projection in its planned layout. It creates no extra W12
+or certified FP8 head copies. The legacy Speed Copies policy is retired. Capacity checks use the
+available memory without crediting `flyx_memory_info::speed` or `trimmable`. Production CUDA leaves
+the optional `trim` callback null. The shared KV pools still reclaim idle pages independently.
+
 ## Per-request plans
 
 The automatic prefill planner considers the uncached rows, pass limits and available memory. It prices

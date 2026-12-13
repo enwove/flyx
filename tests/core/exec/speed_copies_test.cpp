@@ -1,14 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// The K/V of the context asked for before the copies a backend keeps only for speed (Engine::plan_memory,
-// flyx_memory_info::speed, ABI 54): where a session of that context fits on the GPU without them, the load gives them
-// back, a step at a time, rather than put its positions past what fits beside them in host memory; where it would not
-// fit without them either, or --kv-gpu limits the GPU's part, the copies stay.  The CPU backend runs the tiny model;
-// its adapter reports a GPU of 8 GiB whose room after the weights the test sets, a session's bytes by its positions
-// on it, and the copies trim() gives back.
+// Unified loading budgets real free memory. The retired output-head copies cannot fund a session.
 #include <algorithm>
 #include <cstdio>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -30,32 +24,22 @@ constexpr uint64_t kMiB = 1ull << 20;
 constexpr uint64_t kTotal = 8ull << 30, kWeights = 1ull << 30, kFixed = 16 * kMiB, kRow = 64 * 1024;
 constexpr int kCtx = 8192;
 
-const flyx_backend_api* g_cpu = nullptr;
-uint64_t g_room = 0;                // the sessions' room beside the weights and every copy
-std::vector<uint64_t> g_copies;     // the copies kept for speed, in the order trim() gives them back
-uint64_t g_freed = 0;
+uint64_t g_room = 0;
 int g_trims = 0;
 
-uint64_t speed() { return std::accumulate(g_copies.begin(), g_copies.end(), uint64_t(0)); }
-
+// An older backend can still report optional copies and expose the ABI callback.
 int fake_memory(flyx_bmodel*, flyx_memory_info* out) {
   *out = {};
-  out->weights = kWeights + speed();
+  out->speed = out->trimmable = 640 * kMiB;
+  out->weights = kWeights + out->speed;
   out->total = kTotal;
-  out->free = plan::device_reserve(kTotal, os::gpu_memory_paged()) + g_room + g_freed;
-  out->speed = speed();
+  out->free = plan::device_reserve(kTotal, os::gpu_memory_paged()) + g_room;
   return 0;
 }
 
-uint64_t fake_trim(flyx_bmodel*, uint64_t bytes) {
-  uint64_t freed = 0;
-  while (!g_copies.empty() && freed < bytes) {
-    freed += g_copies.front();
-    g_copies.erase(g_copies.begin());
-  }
-  g_freed += freed;
-  g_trims += freed > 0;
-  return freed;
+uint64_t fake_trim(flyx_bmodel*, uint64_t) {
+  ++g_trims;
+  return 0;
 }
 
 // A position on the GPU takes a row; one in host memory a quarter of one on the GPU (its staging) and a row there.
@@ -70,38 +54,9 @@ int fake_size(flyx_bmodel*, const flyx_seq_layout* l, flyx_seq_size* out) {
   return 0;
 }
 
-struct Loaded {
-  bool ok = false;
-  int device_positions = 0, ctx = 0, trims = 0;
-  uint64_t speed_left = 0;
+std::vector<int32_t> decode(Engine& e) {
   std::vector<int32_t> tokens;
-};
-
-Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copies, int kv_gpu = -1) {
-  g_room = room;
-  g_copies = std::move(copies);
-  g_freed = 0;
-  g_trims = 0;
-  EngineOptions o;
-  o.backend = "test-host-kv";
-  o.max_ctx = kCtx;
-  o.ctx_given = true;
-  o.speculative = false;
-  o.kv_method = "exact";
-  o.kv_gpu = kv_gpu;
-  o.kv_ram = int64_t(2) << 30;
-  Loaded r;
-  Engine e;
   std::string err;
-  if (!e.load(model, o, &err)) {
-    std::fprintf(stderr, "load: %s\n", err.c_str());
-    return r;
-  }
-  r.ok = true;
-  r.device_positions = std::min(e.kv_layout().device_positions, e.kv_layout().max_ctx);
-  r.ctx = e.kv_layout().max_ctx;
-  r.trims = g_trims;
-  r.speed_left = speed();
   Session s(&e);
   GenerateRequest rq;
   rq.prompt = e.tokenizer().encode("The quick brown fox");
@@ -109,72 +64,87 @@ Loaded load(const std::string& model, uint64_t room, std::vector<uint64_t> copie
   rq.ignore_eos = true;
   GenerateResult res;
   TextSink sink = [&](std::string_view, const int32_t* t, int n) {
-    r.tokens.insert(r.tokens.end(), t, t + n);
+    tokens.insert(tokens.end(), t, t + n);
     return true;
   };
-  if (!s.init(&err) || generate(s, rq, sink, &res, &err) != 0) std::fprintf(stderr, "generate: %s\n", err.c_str());
-  return r;
+  const bool ok = s.init(&err) && generate(s, rq, sink, &res, &err) == 0;
+  check(ok && tokens.size() == 8, "decode eight tokens: " + err);
+  return tokens;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
-  flyx::test::print_passes = true;
-  if (argc < 2) {
-    std::fprintf(stderr, "usage: speed_copies_test TINY_MODEL.flyx\n");
-    return 2;
+void cuda_heads(const std::string& model) {
+  EngineOptions o;
+  o.backend = "cuda";
+  o.max_ctx = 128;
+  o.ctx_given = true;
+  o.speculative = false;
+  std::vector<int32_t> baseline;
+  for (const char* opts : {"head_w12=0,head_cert=0", "head_w12=1,head_cert=1"}) {
+    o.backend_options = opts;
+    Engine e;
+    std::string err;
+    if (!e.load(model, o, &err)) return check(false, "CUDA load: " + err);
+    check(!e.api()->trim, "production CUDA exposes no legacy head trim hook");
+    auto check_heads = [&] {
+      flyx_memory_info info{};
+      check(e.api()->memory(e.bmodel(), &info) == 0 && !info.speed && !info.trimmable,
+            std::string("no optional head copies with ") + opts);
+    };
+    check_heads();
+    const auto tokens = decode(e);
+    check_heads();
+    if (baseline.empty()) baseline = tokens;
+    else check(tokens == baseline, "legacy head flags preserve tokens");
   }
-  EngineOptions probe;
-  probe.backend = "cpu_ref";
+}
+
+void budget_without_trim(const std::string& model) {
+  EngineOptions o;
+  o.backend = "cpu_ref";
   std::unique_ptr<os::DynLib> lib;
+  const flyx_backend_api* cpu = nullptr;
   flyx_device_info info{};
   std::string err;
-  if (!open_backend(probe, &lib, &g_cpu, &info, &err)) {
-    std::fprintf(stderr, "cannot open cpu_ref: %s\n", err.c_str());
-    return 1;
-  }
-  flyx_backend_api delegated = *g_cpu;
+  if (!open_backend(o, &lib, &cpu, &info, &err)) return check(false, err);
+  flyx_backend_api delegated = *cpu;
   delegated.memory = fake_memory;
   delegated.trim = fake_trim;
   delegated.seq_size = fake_size;
   flyx_test_delegate(&delegated);
-  const std::string model = argv[1];
-  const uint64_t whole = kFixed + kCtx * kRow;  // 528 MiB
+  o.backend = "test-host-kv";
+  o.max_ctx = kCtx;
+  o.ctx_given = true;
+  o.speculative = false;
+  o.kv_method = "exact";
+  o.kv_ram = int64_t(2) << 30;
+  Engine e;
+  // 528 MiB required, 300 MiB free. A reported 640 MiB of copies cannot close this gap.
+  g_room = 300 * kMiB;
+  const bool loaded = e.load(model, o, &err);
+  check(!loaded && !e.bmodel() && err.find("--ctx 8192") != std::string::npos &&
+            err.find("session VRAM") != std::string::npos, "reject the shortfall without shrinking: " + err);
+  check(g_trims == 0, "capacity checking does not invoke the legacy trim hook");
 
-  // Beside the copy 300 MiB: 3072 positions on the GPU; without it 940 MiB, all of them.
-  const Loaded given = load(model, 300 * kMiB, {640 * kMiB});
-  check(given.ok && given.device_positions == kCtx && given.ctx == kCtx && given.trims == 1 && given.speed_left == 0,
-        "a copy in the way of the context's K/V is given back: " + std::to_string(given.device_positions) +
-            " positions on the GPU, " + std::to_string(given.trims) + " trims");
-  check(given.tokens.size() == 8, "and the engine decodes after it");
+  // Include room for the initial placement and workspace alongside the full session.
+  g_room = kFixed + kCtx * kRow + 256 * kMiB;
+  if (!e.load(model, o, &err)) return check(false, "load with enough room: " + err);
+  check(e.kv_layout().max_ctx == kCtx && e.kv_layout().device_positions >= kCtx, "full device context");
+  const auto baseline = decode(e);
 
-  // The first of two copies makes room: the second stays.
-  const Loaded first = load(model, 300 * kMiB, {300 * kMiB, 340 * kMiB});
-  check(first.ok && first.device_positions == kCtx && first.trims == 1 && first.speed_left == 340 * kMiB,
-        "a step at a time: the copy that makes room goes, the next one stays (" +
-            std::to_string(first.speed_left / kMiB) + " MiB left)");
+  g_room = 384 * kMiB;
+  o.kv_gpu = 2048;
+  Engine limited;
+  if (!limited.load(model, o, &err)) return check(false, "load with explicit KV split: " + err);
+  check(limited.kv_layout().max_ctx == kCtx && limited.kv_layout().device_positions == o.kv_gpu,
+        "respect the explicit GPU limit");
+  check(decode(limited) == baseline, "same tokens at both placements");
+  check(g_trims == 0, "neither placement depends on the legacy trim hook");
+}
+}  // namespace
 
-  // The whole session fits beside the copy: it stays.
-  const Loaded beside = load(model, whole + 8 * kMiB, {640 * kMiB});
-  check(beside.ok && beside.device_positions == kCtx && beside.trims == 0 && beside.speed_left == 640 * kMiB,
-        "a copy beside the whole context stays");
-
-  // Without the copy the context would not fit the GPU either: the copy stays, the K/V in tiers as before.
-  const Loaded tiers = load(model, 300 * kMiB, {100 * kMiB});
-  check(tiers.ok && tiers.device_positions == 3072 && tiers.trims == 0 && tiers.speed_left == 100 * kMiB,
-        "a copy whose bytes would not bring the context on the GPU stays: " +
-            std::to_string(tiers.device_positions) + " positions there");
-
-  // --kv-gpu: the GPU's part is the user's; the copy stays.
-  const Loaded limited = load(model, 300 * kMiB, {640 * kMiB}, 2048);
-  check(limited.ok && limited.device_positions == 2048 && limited.trims == 0,
-        "with --kv-gpu the copy stays: " + std::to_string(limited.device_positions) + " positions on the GPU");
-
-  // Not even the K/V in tiers fits beside the copy (as before ABI 54): it goes, and the context is on the GPU.
-  const Loaded none = load(model, 100 * kMiB, {640 * kMiB});
-  check(none.ok && none.device_positions == kCtx && none.trims == 1, "a copy no session fits beside goes, as before");
-
-  // Same tokens whether the copy went or stayed (the copies only run faster; here the CPU backend has none).
-  check(given.tokens == beside.tokens && given.tokens == tiers.tokens, "the same tokens either way");
+int main(int argc, char** argv) {
+  if (argc == 2) budget_without_trim(argv[1]);
+  else if (argc == 3 && std::string_view(argv[2]) == "cuda") cuda_heads(argv[1]);
+  else return 2;
   return flyx::test::finish("speed_copies_test");
 }

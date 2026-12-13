@@ -1763,13 +1763,10 @@ typedef struct {
    * the process is over that budget: free - reserve_floor is then the (negative) room, which releasing n backed
    * device bytes raises by n. */
   uint64_t reserve_floor;
-  /* Of `weights`, what trim() gives back before anything drafts read: copies only the target's own rounds read, to
-   * run faster (ABI 54).  The engine gives them back rather than put K/V of the context it was asked for in host
-   * memory, where without them that context's K/V fits on the device.  0: none. */
+  /* Deprecated Speed Copies counters, retained for ABI compatibility. Of `weights`, `speed` (ABI 54)
+   * reports optional target-head copies and `trimmable` (ABI 66) also includes optional draft-head
+   * copies. Unified loading does not credit these bytes toward session capacity. */
   uint64_t speed;
-  /* Of `weights`, all optional copies trim() can release (ABI 66): `speed` (steps 1-2: target head copies) plus
-   * draft-head copies (steps 3-4: NVFP4 draft head and 1-bit SignHead copies).  0: unknown or none (callers fall
-   * back to `speed`). */
   uint64_t trimmable;
   /* Device memory allocation piece granularity in bytes (ABI 66, e.g. VMM piece size): small session-room variations
    * attributable to allocator rounding scale with this granularity rather than a hardcoded constant.  0: unknown. */
@@ -2503,11 +2500,8 @@ typedef struct flyx_backend_api {
    * of OWNER returns FLYX_ERR_BUSY while they are held; seq_size prices OWNER as if they were free. */
   int (*seq_new_in)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
   int (*seq_size)(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
-  /* Give back device memory taken only to run faster, never anything that
-   * changes a result (a second copy of a weight in a faster layout): `bytes` or
-   * more if there is that much (ABI 34).  Returns the bytes freed, 0 when there
-   * is nothing to give.  Plans lowered before may use what was freed: the engine
-   * frees them and lowers again.  NULL: nothing to give. */
+  /* Deprecated (ABI 34). Legacy backends could release optional weight copies and return the bytes
+   * freed. Unified CUDA leaves this NULL. Paged KV reclamation is independent of this callback. */
   uint64_t (*trim)(flyx_bmodel* m, uint64_t bytes);
   /* A sequence's round graphs (ABI 35, flyx_graph_stats); NULL, or non-zero: the backend keeps none. */
   int (*graph_stats)(flyx_seq* s, flyx_graph_stats* out);
