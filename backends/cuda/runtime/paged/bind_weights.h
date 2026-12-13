@@ -75,7 +75,8 @@ int read_paged_router_hits(const flyx_bmodel* m, const MoeBlock* moe, uint64_t* 
                            uint64_t* per_expert, int32_t n_per_expert);
 
 // The decode expert profile's key (ExpertAddressSpace's histogram: gate|up or gate, and down weights) of the migrated
-// paged layer holding block `block_index`, whose MoeBlock no longer names its mapped pair; false if none.
+// paged layer holding block `block_index`, whose MoeBlock no longer names its mapped pair, or of a skeleton load's
+// layer before its planes are paged; false if none.
 bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pair<int, int>* out);
 // A request's start (begin) or end on `seq`'s stream, for the decode expert profile once the weights are paged: the
 // routes the requests' rounds decoded between the first open request's start and the last one's end, merged into the

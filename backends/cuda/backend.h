@@ -1162,6 +1162,15 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;  // legacy binder only
   std::unique_ptr<flyx::cuda::CpuExecution> cpu_execution;
+  // A skeleton load's decode expert profile (bind_skeleton): it describes the paged expert layers and reads and merges
+  // the profile file alone, no planes and no placement of its own (the paged runtime places).  Shared, so the header
+  // needs no complete ExpertAddressSpace (mapped_experts.h includes this one).
+  std::shared_ptr<flyx::cuda::ExpertAddressSpace> skeleton_profile;
+  // This machine's decode expert profile (expert_prior_scores, paged::profile_request_boundary): a mapped load's
+  // expert address space, else a skeleton load's own; null without either.
+  flyx::cuda::ExpertAddressSpace* expert_profile() const {
+    return offload && offload->maps_experts() ? &offload->mapped_experts() : skeleton_profile.get();
+  }
   flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
     return cpu_execution ? &cpu_execution->dispatch : offload ? &offload->cold_executor() : nullptr;
   }
@@ -2613,6 +2622,10 @@ int seq_new_in(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq** out);
 int seq_new_capture(flyx_bmodel* m, int32_t max_ctx, flyx_seq** out);
 int seq_size(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out);
 int kv_pool_usage(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
+// Whether FLYX_KV_AUTO keeps a low-bit copy for the model: strata's kernels take every attention block that reads a
+// cache in tiers (none with sinks or rotary of its own; the shapes strata_supported names).  Where not, auto's
+// sequences read every position exactly whatever the switch asked (flyx_load_estimate::strata_copy).
+bool auto_keeps_copy(const flyx_bmodel* m);
 // homes (ABI 113, seq_kv_geometry): the target's caches' FLYX_KV_HOME_*, in the ABI 90 per-cache order.
 int seq_size_with_reuse(flyx_bmodel* m, const flyx_seq_layout* layout, flyx_seq_size* out, size_t* gather_pool,
                         size_t* gather_lse, std::vector<int8_t>* homes = nullptr);

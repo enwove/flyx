@@ -2717,14 +2717,15 @@ int router_hits(flyx_bmodel* m, int32_t layer, uint64_t* out_distinct, uint64_t*
 }
 
 // ABI 113 (appended): the decode expert profile's blend for a target layer, router_hits' addressing.  Host only: the
-// file was read at open (ExpertAddressSpace::load_profile); the layer's key is its mapped pair's, or once its planes
-// are paged the one the migration kept (paged::paged_layer_profile_weights).
+// file was read at open (ExpertAddressSpace::load_profile, a skeleton load's bind_skeleton); the layer's key is its
+// mapped pair's, or once its planes are paged (or a skeleton load describes them) the one the binding keeps
+// (paged::paged_layer_profile_weights).
 int expert_prior_scores(flyx_bmodel* m, int32_t layer, double* out, int32_t n) {
   if (!m || !out || layer < 0 || n <= 0) return -1;
   try {
     std::shared_lock lock(m->residency_mu);
-    OffloadRuntime* o = m->offload.get();
-    if (!o || !o->maps_experts()) return -1;
+    ExpertAddressSpace* profile = m->expert_profile();
+    if (!profile) return -1;
     const std::vector<std::vector<int>> target_layers = collect_target_layers(m);
     if (layer >= int(target_layers.size())) return -1;
     const MoeBlock* moe = nullptr;
@@ -2740,7 +2741,7 @@ int expert_prior_scores(flyx_bmodel* m, int32_t layer, double* out, int32_t n) {
     std::pair<int, int> weights;
     if (moe->mapped) weights = moe->mapped->weights;
     else if (!paged::paged_layer_profile_weights(m, block, &weights)) return -1;
-    return o->mapped_experts().profile_scores(weights, out, size_t(n)) ? 0 : -1;
+    return profile->profile_scores(weights, out, size_t(n)) ? 0 : -1;
   } catch (...) {
     return -1;
   }

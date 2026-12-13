@@ -1303,6 +1303,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, Adapt
     if (f.separate_gate_up) f.up = describe(deferred->up);
     f.down = describe(deferred->down);
     if (slab) f.described_experts = deferred;
+    biases(gate);  // in the block's own memory, in expert order (a deferred layer maps no pages): gpt-oss's
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -2579,6 +2580,7 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
 struct RuntimeShape {
   uint64_t session = 0, session_row = 0, prefill_fixed = 0, prefill_row = 0;
   size_t gather_pool = 0, gather_lse = 0;
+  bool strata_copy = false;  // FLYX_KV_AUTO keeps a low-bit copy (auto_keeps_copy)
 };
 
 // The shape model's least session at opts->max_ctx beside 256-row passes and its growth a row past them (a session's
@@ -2625,6 +2627,7 @@ std::optional<RuntimeShape> shape_runtime(const flyx_model_desc& d, BackendOptio
   r.session_row = *at_wide > *at_narrow ? (*at_wide - *at_narrow) / 768 : 0;
   r.gather_pool = gather_pool;
   r.gather_lse = gather_lse;
+  r.strata_copy = auto_keeps_copy(&m);
   prefill_rows_quote(&m, &r.prefill_fixed, &r.prefill_row);
   return r;
 } catch (const std::exception&) {
@@ -3948,6 +3951,34 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   return most;
 }
 
+// This machine's decode expert profile for a skeleton load's paged expert layers (flyx_bmodel::expert_profile):
+// described as a mapped load describes its layers (bind_mapped_moe: the same views, keys and order, so the same file
+// where it maps them all), read for the planner's seed (expert_prior_scores) and merged at the paged runtime's request
+// boundaries (paged::profile_request_boundary).  Without it the planner places a skeleton load's experts by the model's
+// prior alone, and no request adds to the file.
+static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, const SkeletonData& sk) {
+  if (sk.expert_layers.empty()) return;
+  m->skeleton_profile = std::make_shared<ExpertAddressSpace>();
+  ExpertAddressSpace& profile = *m->skeleton_profile;
+  auto t = [&](int w) { return w >= 0 && w < d.n_weights ? d.weights[w].t : nullptr; };
+  for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
+    if (!sk.expert_layers.count(int(p))) continue;
+    const flyx_moe_block* moe = nullptr;
+    for (int wl : sk.phys_wls[p]) {
+      for (int bi : sk.weight_layers[size_t(wl)].blocks)
+        if (!moe && sk.blocks[size_t(bi)].kind == FLYX_BLOCK_MOE) moe = &sk.blocks[size_t(bi)].moe;
+    }
+    if (!moe) continue;
+    const flyx_moe_block& b = *moe;
+    const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
+    const std::array views{t(b.router), b.router_bias >= 0 ? t(b.router_bias) : nullptr, t(gate), t(b.down)};
+    profile.describe_layer(m, gate, b.down, /*resident=*/0, size_t(b.n_experts), views,
+                           b.separate_gate_up ? b.up : -1, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
+  }
+  profile.set_movable(true);  // the planner ranks: load_profile reads the file's blend for it alone
+  profile.load_profile();
+}
+
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_pinned_ram_bytes) {
   (void)free_pinned_ram_bytes;
   m->hidden = d.hidden;
@@ -4061,9 +4092,13 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
           try {
             auto layer = std::make_shared<PagedExpertLayer>(
                 paged_expert_layer(sd.weights, sd.n_weights, b.moe, m->opt.packed_blocks));
-            layer->group(1);
+            layer->group(1);  // the geometry's refusals: what a group cannot hold
             layer->group(b.moe.n_experts);
-            bool ok = !layer->biased && !layer->stacked;
+            // expert_into packs NVFP4 and GGML blocks without E8M0 exponent planes.  Gate and up stored apart
+            // (gpt-oss's) are stacked expert by expert as they are read (expert_into's parts), and a layer's expert
+            // biases stay with its MoE block in model memory, in expert order, read by the routed expert (moe_layer's
+            // paged groups).
+            bool ok = true;
             for (const PagedExpertProjection* pr :
                  {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
               if (pr->layout.format != ExpertLayout::nvfp4 && pr->layout.format != ExpertLayout::ggml_blocks) ok = false;
@@ -4608,6 +4643,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   if (any_moe_block) {
     m->cpu_execution = std::make_unique<CpuExecution>();
     paged::size_cpu_mailbox(m);
+    describe_skeleton_profile(m, d, sk);
   }
   m->layer_major_model_refusal = layer_major_refusal(sd);
   m->can_place_dense_layers = !sk.phys_wls.empty();
@@ -5298,8 +5334,10 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
       cudaGetLastError();
     }
   }
+  out->strata_copy = -1;
   if (const auto r = shape_runtime(*desc, bo, opts, out->ple_placement ? out->ple_placement : FLYX_PLE_GPU, q, hc_dq,
                                    is_mtp_blk, free_after_weights)) {
+    out->strata_copy = r->strata_copy ? 1 : 0;
     out->session_bytes = r->session;
     out->session_row_bytes = r->session_row;
     out->prefill_fixed_bytes = r->prefill_fixed;

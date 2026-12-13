@@ -3,8 +3,12 @@
 //  * layers in the order the caller gives (not the blocks'), each mixer by its kind, then its MLP; the embedding first,
 //    the paged drafter before the head; ids in visiting order, the drafter's taken whether or not one is there;
 //  * weights as a backend packs them (each tensor 256-aligned, a norm as float32, two pads), an adapter's added;
-//  * K/V: a global attention layer's exact and 2-bit draft, a window layer's exact alone, a drafter layer's exact
-//    without FP8 at its window;
+//  * K/V: a global attention layer's exact and 2-bit draft, a window layer's exact alone (binary16), a drafter
+//    layer's exact without FP8 at its window; none of the paged runtime's drafts where the model's sessions keep
+//    their own copy (DecoderTreeSpec::paged_copy false: the Llama family's, gpt-oss's);
+//  * routed experts (gpt-oss's: separate gate and up, biases): the layer's own weights and one expert group a
+//    expert, their bytes the banks'; the workspace widened by the routed pairs;
+//  * an adapter of rank 4 sized as the backend pads it, to 8;
 //  * one workspace every layer shares, widened by an adapter, a drafter and force_q8; the head's on a prompt's last
 //    row, a round's every row;
 //  * through the manifest generator: a prompt's tail chunk after 64K positions and a drafted round keep the tree's
@@ -115,6 +119,49 @@ int mlp(Desc& d) {
   return d.add(b);
 }
 
+// The embedding and a head tied to its table.
+void add_pass(Model* m) {
+  Desc& d = m->d;
+  flyx_block e{};
+  e.kind = FLYX_BLOCK_EMBED;
+  e.embed.hidden = H, e.embed.vocab = V, e.embed.table = d.w({V, H}), e.embed.norm = kNoNorm;
+  const int embed = d.add(e);
+  flyx_block h{};
+  h.kind = FLYX_BLOCK_HEAD;
+  h.head.hidden = H, h.head.vocab = V, h.head.vocab_out = V, h.head.norm = d.norm(H), h.head.w = e.embed.table;
+  const int head = d.add(h);
+  m->pass = {embed, head, 2ull * V * H, 2ull * V * H, true};
+}
+
+// gpt-oss's routed experts: separate gate and up banks, the router's logit biases and the experts' biases.
+constexpr int kOssExperts = 8, kOssTopK = 2;
+int oss_moe(Desc& d) {
+  flyx_block b{};
+  b.kind = FLYX_BLOCK_MOE;
+  flyx_moe_block& m = b.moe;
+  m.hidden = H, m.inter = I, m.n_experts = kOssExperts, m.top_k = kOssTopK, m.norm = d.norm(H);
+  m.router = d.w({kOssExperts, H}), m.router_logit_b = d.w({kOssExperts}), m.router_bias = -1;
+  m.gate_up = -1, m.gate = d.w({kOssExperts, I, H}), m.up = d.w({kOssExperts, I, H});
+  m.down = d.w({kOssExperts, H, I});
+  m.gate_b = d.w({kOssExperts, I}), m.up_b = d.w({kOssExperts, I}), m.down_b = d.w({kOssExperts, H});
+  m.post_conv = m.res_query = m.sconv = -1;
+  m.loop_ctrl_down = m.loop_ctrl_gain = m.loop_ctrl_forget = -1;
+  m.shared_gate = m.shared_up = m.shared_down = m.shared_router = -1;
+  return d.add(b);
+}
+
+// gpt-oss's layers: attention with sinks over a 128 window, then global, each before routed experts (or, `dense`, an
+// MLP in their place).
+void make_oss(Model* m, bool dense) {
+  Desc& d = m->d;
+  const int window = attention(d, 128);
+  m->global_attn = attention(d, 0);
+  for (int b : {window, m->global_attn}) d.blocks[size_t(b)].attn.sinks = d.w({kHeads});
+  m->mixers = {window, m->global_attn};
+  m->ffns = dense ? std::vector<int>{mlp(d), mlp(d)} : std::vector<int>{oss_moe(d), oss_moe(d)};
+  add_pass(m);
+}
+
 // Four layers (GDN, attention, GDN, attention over a 128 window) whose blocks are made in another order, a tied head,
 // and where asked an adapter of `lora_rank` on the global attention's q and a two-layer DFlash2 drafter tapping four
 // layers (its taps wider than any layer's input).
@@ -125,15 +172,8 @@ void make(Model* m, int lora_rank, bool drafter) {
   m->global_attn = attention(d, 0);
   m->mixers = {gdn(d), m->global_attn, g1, window};
   m->ffns = {f3, f2, f1, f0};
-  flyx_block e{};
-  e.kind = FLYX_BLOCK_EMBED;
-  e.embed.hidden = H, e.embed.vocab = V, e.embed.table = d.w({V, H}), e.embed.norm = kNoNorm;
-  const int embed = d.add(e);
-  flyx_block h{};
-  h.kind = FLYX_BLOCK_HEAD;
-  h.head.hidden = H, h.head.vocab = V, h.head.vocab_out = V, h.head.norm = d.norm(H), h.head.w = e.embed.table;
-  const int head = d.add(h);
-  m->pass = {embed, head, 2ull * V * H, 2ull * V * H, true};
+  add_pass(m);
+  const int embed = m->pass.embed_block, head = m->pass.head_block;
   if (lora_rank > 0) {
     const int a = d.w({lora_rank, H}), b = d.w({2 * kHeads * kHd, lora_rank});
     d.blocks[size_t(m->global_attn)].attn.lora[FLYX_LIN_Q] = {a, b, lora_rank, 1.0f};
@@ -250,9 +290,13 @@ MtpFixture add_mtp(Model* m, bool hc, bool moe, bool own_head) {
   return out;
 }
 
-ModuleNode tree(const Model& m, bool force_q8 = false) {
-  return models::common::build_decoder_tree(
-      m.d.view(), {.name = "decoder", .mixers = m.mixers, .ffns = m.ffns, .pass = m.pass, .force_q8 = force_q8});
+ModuleNode tree(const Model& m, bool force_q8 = false, bool paged_copy = true) {
+  return models::common::build_decoder_tree(m.d.view(), {.name = "decoder",
+                                                         .mixers = m.mixers,
+                                                         .ffns = m.ffns,
+                                                         .pass = m.pass,
+                                                         .force_q8 = force_q8,
+                                                         .paged_copy = paged_copy});
 }
 
 uint64_t ws(const ModuleNode& n, int rows, bool prefill) { return n.scratch_fn(rows, prefill).at(0).bytes; }
@@ -1068,6 +1112,70 @@ int main() {
       }
       check(context_steps > 0 && context_ok, at + "each prompt context step gathers its rows' tokens, once");
     }
+  }
+
+  // An adapter of rank 4 (the Hub has ranks 1 to 4) takes the workspace of the rank 8 the backend pads it to.
+  {
+    Model lora4;
+    make(&lora4, 4, false);
+    const ModuleNode t4 = tree(lora4);
+    for (int rows : {1, 64, 4096})
+      check(ws(t4.children[1].children[0].children[0], rows, true) ==
+                ws(tl.children[1].children[0].children[0], rows, true),
+            "a rank-4 adapter's workspace: a rank-8 one's, at " + std::to_string(rows) + " rows");
+  }
+
+  // gpt-oss's layers: sinks, a window, routed experts with biases.
+  {
+    Model oss, oss_dense;
+    make_oss(&oss, false);
+    make_oss(&oss_dense, true);
+    const ModuleNode to = tree(oss, false, /*paged_copy=*/false), tod = tree(oss_dense, false, false);
+    const flyx_model_desc od = oss.d.view();
+    const auto& ol = to.children[1].children;
+    check(ol.size() == 2 && ol[0].children.size() == 2 && ol[1].children[1].kind == ModuleKind::moe,
+          "routed experts: the layer's FFN node");
+    const auto& win = ol[0].children[0].states;
+    const KvCache& win_kv = std::get<KvCache>(win.at(0).data);
+    check(win.size() == 1 && !win_kv.allow_fp8 && win_kv.window == 128, "a window's K/V: binary16, at its window");
+    check(ol[1].children[0].states.size() == 1 && ol[1].children[0].states[0].object_kind == ObjectKind::kv_exact,
+          "global attention where the sessions keep their own copy: exact K/V, no paged draft");
+    const ModuleNode with_copy = tree(oss);
+    check(with_copy.children[1].children[1].children[0].states.size() == 2 &&
+              with_copy.children[1].children[1].children[0].states[1].object_kind == ObjectKind::kv_draft,
+          "the same layer where the model states the paged copy: exact K/V and the 2-bit draft");
+    const ModuleNode& experts = ol[1].children[1];
+    const flyx_moe_block& mb = od.blocks[size_t(oss.ffns[1])].moe;
+    uint64_t own = 0;
+    for (int wi : {mb.norm.w, mb.router, mb.router_logit_b, mb.gate_b, mb.up_b, mb.down_b})
+      own += models::common::packed_weight_bytes(od, wi);
+    check(experts.weights.size() == 1 && experts.weights[0].kind == ObjectKind::dense_weights &&
+              experts.weights[0].bytes == own,
+          "routed experts: the layer's own weights packed, the experts' biases with them");
+    const uint64_t banks = 3ull * 2 * kOssExperts * I * H;  // gate, up and down, bf16
+    uint64_t groups = 0;
+    bool one_each = experts.children.size() == size_t(kOssExperts);
+    for (const auto& e : experts.children) {
+      one_each = one_each && e.kind == ModuleKind::expert && e.weights.size() == 1 &&
+                 e.weights[0].kind == ObjectKind::expert_group && e.weights[0].top_k == kOssTopK;
+      groups += e.weights.empty() ? 0 : e.weights[0].bytes;
+    }
+    check(one_each && groups == banks, "an expert group an expert, their bytes the gate, up and down banks'");
+    check(ws(ol[1].children[1], 4096, true) == ws(ol[0].children[0], 4096, true) &&
+              ws(ol[1].children[1], 4096, true) > ws(tod.children[1].children[1].children[1], 4096, true),
+          "the routed pairs widen the workspace every layer shares");
+  }
+  {
+    Model looped;
+    make_oss(&looped, false);
+    looped.d.blocks[size_t(looped.ffns[0])].moe.loop_rank = 4;
+    bool threw = false;
+    try {
+      tree(looped);
+    } catch (const std::invalid_argument&) {
+      threw = true;
+    }
+    check(threw, "routed experts with parts the tree does not size (a loop's) are refused");
   }
 
   // What the builder refuses.

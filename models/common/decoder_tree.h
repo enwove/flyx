@@ -1,11 +1,13 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // The ModelTree (core/interfaces/model_tree.h) of a decoder whose layers are a mixer (attention or a gated delta net)
-// then a dense MLP, read from the blocks the model built: each layer's weights as a backend packs them, its K/V, one
-// workspace every layer shares, the head's own, and the paged block drafters' node (models/drafters/drafter_tree.h).
-// The architecture says only which blocks run in which order; the tree follows from the blocks themselves.
+// then an FFN (a dense MLP or routed experts), read from the blocks the model built: each layer's weights as a backend
+// packs them, its K/V, one workspace every layer shares, the head's own, and the paged block drafters' node
+// (models/drafters/drafter_tree.h).  The architecture says only which blocks run in which order; the tree follows from
+// the blocks themselves.  Qwen3.5, the Llama family and gpt-oss build theirs here.
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <span>
 #include <string>
 
@@ -23,12 +25,38 @@ uint64_t packed_lora_bytes(const flyx_model_desc& d, const flyx_lora& l);
 struct DecoderTreeSpec {
   std::string name;                  // the root node's
   std::span<const int> mixers;       // layer i's attention or GDN block, in execution order
-  std::span<const int> ffns;         // layer i's MLP block
+  std::span<const int> ffns;         // layer i's MLP or MoE block
   interfaces::ModelPassLayers pass;  // the embedding and head blocks and their bytes (Model::pass_layers)
   bool force_q8 = false;             // workspaces sized for 8-bit inputs whatever the weights' formats
+  // Whether a global attention layer states the paged runtime's low-bit copy (ObjectClass::kv_draft, which strata
+  // reads past FLYX_KV_AUTO's switch, rebuilt from the stored K/V).  false: each session keeps its own, which each
+  // round writes from the K/V before rounding (k_attn_prep), as the legacy load does.  A copy rebuilt from the stored
+  // K/V gives other codes for a plain attention's rows, so an OWNER session would decode otherwise than a private one
+  // past the switch: the Llama family and gpt-oss keep their own.
+  bool paged_copy = true;
 };
 
 // Throws std::invalid_argument where mixers and ffns differ in length or name a block of another kind.
 interfaces::ModuleNode build_decoder_tree(const flyx_model_desc& d, const DecoderTreeSpec& spec);
+
+// A model's tree, built once (and once more with 8-bit inputs when a manifest asks for force_q8_workspace), and its
+// manifests, whose prefill runs the drafters' contexts before the head as these models' prefill programs do.  `spec`
+// names the model's own blocks, the same at every call.  A manifest is stated for a request bound to a session's K/V
+// geometry only: each session owns the paged slots its own layout lays out, a sliding window's ring or an FP8 cache's
+// scale plane among them, which no static sizing matches.  An unbound request (the legacy loader's, before its fit
+// settles a session) is refused, as qwen4exp's tree refuses one; the load's weight view (target_weights_only), which
+// states no K/V, is not.
+class DecoderTree {
+ public:
+  const interfaces::ModuleNode* tree(const flyx_model_desc& d, const DecoderTreeSpec& spec) const;
+  interfaces::GeneratedManifest manifest(const flyx_model_desc& d, const DecoderTreeSpec& spec,
+                                         const interfaces::ManifestRequest& request,
+                                         const interfaces::ManifestGenOptions& opts,
+                                         const interfaces::TreePlacementSpec* placement) const;
+
+ private:
+  mutable std::once_flag once_, q8_once_;
+  mutable interfaces::ModuleNode tree_, q8_tree_;
+};
 
 }  // namespace flyx::models::common

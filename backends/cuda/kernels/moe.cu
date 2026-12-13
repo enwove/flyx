@@ -3220,8 +3220,10 @@ void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int r
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st, bool fast, const __half* pairs16) {
-  const bool vec4 = fast && top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 &&
+                   bool accumulate, cudaStream_t st, bool fast, const __half* pairs16, const int* eidx,
+                   const float* bias) {
+  if (bias && (pairs16 || !eidx)) throw std::logic_error("moe_sum_slots: down biases need float32 slots and experts");
+  const bool vec4 = !bias && fast && top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 &&
                     (reinterpret_cast<uintptr_t>(pairs16 ? static_cast<const void*>(pairs16) : slots) &
                      (pairs16 ? 7u : 15u)) == 0 &&
                     (reinterpret_cast<uintptr_t>(out) & 15u) == 0;
@@ -3235,10 +3237,10 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
       kernel<<<dim3(ceil_div(H4, 256), count), 256, 0, st>>>(src, weights + first, top_k, H4,
                                                              out + size_t(at) * hidden, H4, int(accumulate));
     } else {
-      auto kernel = pairs16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
+      auto kernel = bias ? weighted_sum_kernel(bias) : pairs16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
       kernel<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(src, weights + first, top_k, hidden,
                                                                  out + size_t(at) * hidden, hidden, int(accumulate),
-                                                                 nullptr, nullptr);
+                                                                 bias ? eidx + first : nullptr, bias);
     }
     at += count;
   }
@@ -3892,7 +3894,9 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
   if (W_meta.N != 2 * I)
     throw std::logic_error("moe_bank_gate_up_grouped: requires packed gate|up (N == 2*I)");
   if (bank.first > 0) throw std::logic_error("moe_bank_gate_up_grouped: bank.first must be <= 0");
-  if (mact.bias) throw std::logic_error("moe_bank_gate_up_grouped: expert biases unsupported");
+  // gate|up biases by the layer's experts: the ids of a bank of all of them (a gather's copies are slots)
+  if (mact.bias && bank.first >= 0)
+    throw std::logic_error("moe_bank_gate_up_grouped: gate|up biases on an expert bank");
   const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
   check_bank(bank, W, rows, top_k, sc, L);
   blocks_init();
@@ -3917,9 +3921,11 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
 void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                            const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
                            bool accumulate, const MoeScratch* sc, const Launch& L, const bf16* act_bf16, int grouped,
-                           BankDispatch dispatch, bool q8_ready) {
+                           BankDispatch dispatch, bool q8_ready, const float* bias) {
   if (!gt.group_base || gt.group_experts <= 0)
     throw std::logic_error("moe_bank_down_grouped: missing ExpertGroupTable");
+  if (bias && (dispatch.range.first >= 0 || dispatch.defer_reduce))
+    throw std::logic_error("moe_bank_down_grouped: down biases on an expert bank or a deferred reduction");
   if (dispatch.range.first > 0) throw std::logic_error("moe_bank_down_grouped: bank.first must be <= 0");
   if (act_bf16) throw std::logic_error("moe_bank_down_grouped: bf16 activations unsupported on dp4a path");
   const ExpertMat W = (!W_meta.packed() && W_meta.q) ? nvfp4_q8_view(W_meta) : W_meta;
@@ -3940,10 +3946,10 @@ void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta
   }
   const bool wrote_buf =
       ops->down(act, ld_act, W, eidx, ew, rows, top_k, H, K, out, ld_out, accumulate, sc, mt, 0, dp4a, L,
-                dispatch.range, nullptr, &gt);
+                dispatch.range, bias, &gt);
   if (wrote_buf && !dispatch.defer_reduce)
     launch_weighted_sum(sc->down_buf, ew, rows, top_k, H, out, ld_out, accumulate, L, packed_pdl(L), nullptr, eidx,
-                        nullptr);
+                        bias);
 }
 
 bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,

@@ -146,7 +146,9 @@ extern "C" {
 /* ABI 116: session-scoped paged state and the bytes held outside a session's own plan. */
 /* ABI 117: quote linear demand for an end position and distinguish a session's pages from its peers. */
 /* ABI 118: optional per-layer cold expert costs for post-routing work assignment. */
-#define FLYX_BACKEND_ABI_VERSION 118u
+/* ABI 119: flyx_load_estimate::strata_copy (the former wide_prefill_pad): whether FLYX_KV_AUTO keeps a low-bit copy
+ * for the model, so a quote made before the open places the switch the open will. */
+#define FLYX_BACKEND_ABI_VERSION 119u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1671,7 +1673,12 @@ typedef struct {
    * prefill_chunk_for) that this backend's kernels run faster on this model and device under these options:
    * wide_prefill_rows rows, where the weights leave the device wide_prefill_free bytes or more (rows 0: none; CUDA:
    * the GPU's tuning table, backends/cuda/variants).  The same bits at any pass length (numerics.md: K). */
-  int32_t wide_prefill_rows, wide_prefill_pad;
+  int32_t wide_prefill_rows;
+  /* ABI 119: 1 where FLYX_KV_AUTO keeps a low-bit copy for this model (the copy's kernels take every attention block
+   * that reads a cache in tiers; CUDA: none with sinks or rotary of its own, and the shapes its kernels are built
+   * for), 0 where auto's sequences read every position exactly whatever switch the layout asks, -1 where not sized
+   * (session_bytes 0). */
+  int32_t strata_copy;
   uint64_t wide_prefill_free;
 } flyx_load_estimate;
 

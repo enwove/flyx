@@ -13,6 +13,8 @@
 #include <stdexcept>
 #include <thread>
 
+#include "backends/cuda/kernels/block_layout.h"
+#include "backends/cuda/kernels/expert_groups.h"
 #include "ops/activation/ref.h"
 #include "ops/attention/ref.h"
 #include "ops/dtype/ggml.h"
@@ -689,6 +691,104 @@ void moe_tiles_case(int E, int top_k, int H, int I, int R, In in, int tile) {
                   static_cast<void*>(d_ew), static_cast<void*>(d_eidx), static_cast<void*>(d_act),
                   static_cast<void*>(d_y), static_cast<void*>(d_act1), static_cast<void*>(d_y1),
                   static_cast<void*>(d_gu), static_cast<void*>(d_act2), static_cast<void*>(d_y2)})
+    CK(cudaFree(p));
+  free_scratch(msc);
+  free_experts(w_gu);
+  free_experts(w_dn);
+}
+
+// A paged layer's experts as its rounds read them (layers.cpp moe_layer's paged groups): groups of G experts, the
+// first dev_groups in device memory and the others read in place from mapped host memory, through an
+// ExpertGroupTable.  The grouped dp4a GEMMs read the experts' biases by the layer's expert ids (the gate|up ones in
+// the activation, fused in the GEMM or by moe_act_rows after it; the down ones in the weighted sum), and give the
+// bits of the unified GEMMs over the same experts in one matrix (numerics.md R), at 1, 4 and 16 rows.
+void grouped_case(int E, int top_k, int H, int I, int G, int dev_groups) {
+  seed("gpt_oss_grouped", E, top_k, H, I, G, dev_groups);
+  const BlockType& bt = block_type(FLYX_DT_GGML_MXFP4);
+  const ExpertMat w_gu = expert_mat(E, 2 * I, H, random_blocks(bt, size_t(E) * 2 * I * (H / 32)), In::q8);
+  const ExpertMat w_dn = expert_mat(E, H, I, random_blocks(bt, size_t(E) * H * (I / 32)), In::q8);
+  const int R = FLYX_MAX_ROWS;
+  const Vec x = randv(size_t(R) * H, 0.02);
+  const Vec gu_b = randv(size_t(E) * 2 * I, 1.0), dn_b = randv(size_t(E) * H, 1.0);
+  const Vec logits = randv(size_t(R) * E, 1.0);
+  std::vector<int> eidx(size_t(R) * top_k);
+  Vec ew(size_t(R) * top_k);
+  for (int r = 0; r < R; ++r)
+    ops::moe_route(&logits[size_t(r) * E], nullptr, E, top_k, false, true, 0.0, 1.0, &eidx[size_t(r) * top_k],
+                   &ew[size_t(r) * top_k]);
+  float *d_x = up(x), *d_gub = up(gu_b), *d_dnb = up(dn_b), *d_ew = up(ew);
+  int* d_eidx = dev<int>(eidx.size());
+  CK(cudaMemcpy(d_eidx, eidx.data(), eidx.size() * sizeof(int), cudaMemcpyHostToDevice));
+  // A group: each projection's codes, then its scales, G experts each (an expert's planes as the matrix holds them)
+  const BlockLayout l = blocks_layout(FLYX_DT_GGML_MXFP4);
+  const size_t gu_d = size_t(2 * I) * H / l.values * l.stride, gu_s = size_t(2 * I) * H / l.values * l.scales * 2;
+  const size_t dn_d = size_t(H) * I / l.values * l.stride, dn_s = size_t(H) * I / l.values * l.scales * 2;
+  auto align256 = [](size_t v) { return (v + 255) / 256 * 256; };
+  const size_t gu_data = 0, gu_scales = align256(G * gu_d), dn_data = align256(gu_scales + G * gu_s);
+  const size_t dn_scales = align256(dn_data + G * dn_d), group_bytes = align256(dn_scales + G * dn_s);
+  const int n_groups = E / G;
+  std::vector<uint8_t*> groups(size_t(n_groups), nullptr);
+  std::vector<const uint8_t*> bases(size_t(n_groups), nullptr);
+  for (int g = 0; g < n_groups; ++g) {
+    const bool host = g >= dev_groups;
+    uint8_t*& p = groups[size_t(g)];
+    if (host) {
+      CK(cudaHostAlloc(reinterpret_cast<void**>(&p), group_bytes, cudaHostAllocMapped));
+      void* mapped = nullptr;
+      CK(cudaHostGetDevicePointer(&mapped, p, 0));
+      bases[size_t(g)] = static_cast<const uint8_t*>(mapped);
+    } else {
+      p = dev<uint8_t>(group_bytes);
+      bases[size_t(g)] = p;
+    }
+    const cudaMemcpyKind kind = host ? cudaMemcpyDeviceToHost : cudaMemcpyDeviceToDevice;
+    const size_t e0 = size_t(g) * G;
+    auto put = [&](size_t at, const void* plane, size_t stride) {
+      CK(cudaMemcpy(p + at, static_cast<const uint8_t*>(plane) + e0 * stride, G * stride, kind));
+    };
+    put(gu_data, w_gu.blk.data, gu_d);
+    put(gu_scales, w_gu.blk.scales, gu_s);
+    put(dn_data, w_dn.blk.data, dn_d);
+    put(dn_scales, w_dn.blk.scales, dn_s);
+  }
+  const uint8_t** d_bases = dev<const uint8_t*>(size_t(n_groups));
+  CK(cudaMemcpy(d_bases, bases.data(), size_t(n_groups) * sizeof(uint8_t*), cudaMemcpyHostToDevice));
+  const ExpertGroupTable gu_gt{d_bases, gu_data, gu_scales, 0, G, 0}, dn_gt{d_bases, dn_data, dn_scales, 0, G, 0};
+  MoeScratch msc = gpt_oss_scratch(R, top_k, E, H, I);
+  const MoeAct act{FLYX_MOE_SWIGLU_OAI, 1.702f, 7.f, d_gub};
+  for (int rows : {1, 4, 16}) {
+    const size_t M = size_t(rows) * top_k;
+    float *raw_ref = dev<float>(M * 2 * I), *raw_grp = dev<float>(M * 2 * I);
+    float *act_ref = dev<float>(M * I), *act_grp = dev<float>(M * I), *act_ref2 = dev<float>(M * I),
+          *act_grp2 = dev<float>(M * I);
+    float *y_ref = dev<float>(size_t(rows) * H), *y_grp = dev<float>(size_t(rows) * H);
+    moe_gate_up(d_x, H, w_gu, d_eidx, rows, top_k, I, H, act, false, raw_ref, 2 * I, &msc, TL);
+    moe_bank_gate_up_grouped(d_x, H, w_gu, gu_gt, d_eidx, rows, top_k, I, H, act, false, raw_grp, 2 * I, &msc, TL);
+    moe_act_rows(raw_ref, 2 * I, I, act, d_eidx, act_ref2, I, int(M), 0);
+    moe_act_rows(raw_grp, 2 * I, I, act, d_eidx, act_grp2, I, int(M), 0);
+    const int g_ref = moe_gate_up(d_x, H, w_gu, d_eidx, rows, top_k, I, H, act, true, act_ref, I, &msc, TL);
+    const int g_grp =
+        moe_bank_gate_up_grouped(d_x, H, w_gu, gu_gt, d_eidx, rows, top_k, I, H, act, true, act_grp, I, &msc, TL);
+    moe_down(act_ref, I, w_dn, d_eidx, d_ew, rows, top_k, H, I, y_ref, H, false, &msc, TL, nullptr, g_ref, d_dnb);
+    moe_bank_down_grouped(act_grp, I, w_dn, dn_gt, d_eidx, d_ew, rows, top_k, H, I, y_grp, H, false, &msc, TL, nullptr,
+                          g_grp, {}, false, d_dnb);
+    const std::string tag = "E " + std::to_string(E) + " k " + std::to_string(top_k) + " H " + std::to_string(H) +
+                            " I " + std::to_string(I) + " G " + std::to_string(G) + " R " + std::to_string(rows);
+    expect_bits("grouped gate|up sums == unified " + tag, raw_grp, raw_ref, M * 2 * I);
+    expect_bits("grouped activation after them == unified " + tag, act_grp2, act_ref2, M * I);
+    expect_bits("grouped fused activation == unified " + tag, act_grp, act_ref, M * I);
+    expect_bits("grouped output (down biases) == unified " + tag, y_grp, y_ref, size_t(rows) * H);
+    for (void* q : {static_cast<void*>(raw_ref), static_cast<void*>(raw_grp), static_cast<void*>(act_ref),
+                    static_cast<void*>(act_grp), static_cast<void*>(act_ref2), static_cast<void*>(act_grp2),
+                    static_cast<void*>(y_ref), static_cast<void*>(y_grp)})
+      CK(cudaFree(q));
+  }
+  for (int g = 0; g < n_groups; ++g) {
+    if (g >= dev_groups) CK(cudaFreeHost(groups[size_t(g)]));
+    else CK(cudaFree(groups[size_t(g)]));
+  }
+  for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_gub), static_cast<void*>(d_dnb),
+                  static_cast<void*>(d_ew), static_cast<void*>(d_eidx), static_cast<void*>(d_bases)})
     CK(cudaFree(p));
   free_scratch(msc);
   free_experts(w_gu);
@@ -1844,6 +1944,12 @@ void test_gpt_oss() {
       moe_case(5, 2, 128, 160, 260, in, true);
       moe_case(33, 4, 128, 160, 388, in, true);
     }
+  }
+  // A paged layer's experts in groups (one an expert, as the paged runtime packs them, and four), half of them read
+  // in place from host memory: gpt-oss-20b's shapes and small ones
+  for (int G : {1, 4}) {
+    grouped_case(8, 2, 64, 96, G, 8 / G / 2);
+    grouped_case(32, 4, 2880, 2880, G, 32 / G / 2);
   }
   // NVFP4 experts (a GGML NVFP4 file's): spans of 128 in the gate|up GEMM and of 64 in the down GEMM, then the other
   // way (FP4 inputs in the one GEMM of K % 128 == 0)

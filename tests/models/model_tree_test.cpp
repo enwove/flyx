@@ -1594,6 +1594,58 @@ void test_shared_embed_reads() {
   check(named == 2, "shared embed, no speculation: the embedding and the tied head alone");
 }
 
+// Routed MoE blocks in the generic workspace (gpt-oss-20b's shapes: hidden 2880, 32 experts of 2880, top 4): the parts
+// backends/cuda/runtime/state.cpp's generic carve takes for them, each 256-aligned.
+void test_generic_moe_workspace() {
+  constexpr int H = 2880, E = 32, K = 4, I = 2880;
+  // The compacted tasks' room: a task a pair, or the two bf16 classes' caps where they exceed it (many experts, few
+  // pairs: 200 pairs over 256 experts, 206 tasks of 32 rows and 2 of 128).
+  check(op_sizing::moe_task_room_bound(4096, E) == 4096, "MoE task room: a task a pair");
+  check(op_sizing::moe_task_room_bound(200, 256) == 208, "MoE task room: the bf16 passes' two classes past the pairs");
+
+  // The stage: MXFP4 experts take a whole pass's rows; with 8-bit or MXFP8 inputs no bf16 view, with bf16 inputs one.
+  const int R = 4096;
+  const uint64_t row_elems = uint64_t(K) * I;
+  op_sizing::MoeStageFormats mxfp4{};
+  mxfp4.mxfp4_only = mxfp4.pass_view = true;
+  check(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4) == op_sizing::moe_q8_stage_bytes(R * row_elems),
+        "MXFP4 experts' stage: a pass's 8-bit rows");
+  op_sizing::MoeStageFormats mxfp4_bf16 = mxfp4;
+  mxfp4_bf16.bf16_inputs = true;
+  check(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4_bf16) == R * row_elems * 2,
+        "MXFP4 experts with bf16 inputs: a pass's bf16 rows, larger than its 8-bit ones");
+  op_sizing::MoeStageFormats blocks{};  // GGML block experts: the bf16 view keeps chunks of 256 rows
+  check(op_sizing::generic_moe_stage_bytes(R, H, K, I, blocks) ==
+            std::max(256 * row_elems * 2, op_sizing::moe_q8_stage_bytes(R * row_elems)),
+        "GGML block experts' stage: 256 bf16 rows, a pass's 8-bit rows");
+
+  op_sizing::GenericWorkspaceDims dense{};
+  dense.hidden = H;
+  dense.k_max = 2 * H;
+  dense.proj = 64 * 64 + 2 * 8 * 64;
+  dense.act = dense.q = 64 * 64;
+  dense.n_heads = 64;
+  dense.head_dim = 64;
+  dense.q8_parts = true;
+  dense.has_global_attn = true;
+  op_sizing::GenericWorkspaceDims moe = dense;
+  moe.moe_experts = E;
+  moe.moe_topk = K;
+  moe.moe_inter = I;
+  moe.moe_stage = mxfp4;
+  const auto a = [](uint64_t b) { return op_sizing::align_up(b, op_sizing::kBufferAlignBytes); };
+  const uint64_t pairs = uint64_t(R) * K;
+  const uint64_t parts = a(R * uint64_t(H) * 4) + a(pairs * 4) + a(pairs * 4) + a(pairs * std::max(2 * I, H) * 4) +
+                         a(pairs * I * 4) + a(pairs * 4) + a(op_sizing::moe_task_room_bound(int(pairs), E) * 12) +
+                         a(op_sizing::kMoeTaskClasses * 4) + a(op_sizing::generic_moe_stage_bytes(R, H, K, I, mxfp4));
+  check(op_sizing::generic_workspace_bytes(R, moe, true) == op_sizing::generic_workspace_bytes(R, dense, true) + parts,
+        "generic workspace: a MoE model's experts' rows, ids, weights, pairs, tasks and stage on top of the layer's");
+  moe.moe_lora = true;
+  check(op_sizing::generic_workspace_bytes(R, moe, true) ==
+            op_sizing::generic_workspace_bytes(R, dense, true) + parts + a(pairs * 4),
+        "generic workspace: expert adapters' ids");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1607,6 +1659,7 @@ int main(int argc, char** argv) {
   test_mode_b_and_group1_synthetic(plans_dir);
   test_generic_hybrid_gdn_attn_tree_and_op_sizing();
   test_shared_embed_reads();
+  test_generic_moe_workspace();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

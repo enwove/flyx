@@ -29,7 +29,9 @@ void gather_copy_grouped(GroupedGatherPlanes planes, const int* ids, const int* 
 // Whether moe_bank_gate_up_grouped / moe_bank_down_grouped handle this layer & row count in a single dp4a launch.
 bool moe_grouped_dp4a_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc, const Launch& L);
 
-// Single-launch grouped-expert dp4a GEMMs for decode rounds (bit-identical to unified ExpertMat dp4a).
+// Single-launch grouped-expert dp4a GEMMs for decode rounds (bit-identical to unified ExpertMat dp4a).  The experts'
+// biases (gpt-oss's: the gate|up ones in mact, the down ones in bias [E, H]) are read by the layer's expert ids, so
+// only a call over all the experts takes them (no bank, no gathered copies, no deferred reduction).
 int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                              const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact, bool fuse_act,
                              float* out, int ld_out, const MoeScratch* sc, const Launch& L, bool q8_ready = false,
@@ -38,7 +40,8 @@ int moe_bank_gate_up_grouped(const float* x, int ldx, const ExpertMat& W_meta, c
 void moe_bank_down_grouped(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                            const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out, int ld_out,
                            bool accumulate, const MoeScratch* sc, const Launch& L, const bf16* act_bf16 = nullptr,
-                           int grouped = 0, BankDispatch dispatch = {}, bool q8_ready = false);
+                           int grouped = 0, BankDispatch dispatch = {}, bool q8_ready = false,
+                           const float* bias = nullptr);
 
 // Single-launch grouped-expert W4A4 prefill GEMM (sm_120a, moe_nvfp4=2; bit-identical to unified moe_w4a4).
 void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_rows, const ExpertMat& W,
