@@ -495,27 +495,31 @@ class Engine {
   int generations() const { return generations_.load(); }
   uint64_t generation_epoch() const { return generation_epoch_.load(); }
   std::string round_name(size_t i) const;
+  int current_resource_phase() const {
+    const int alloc_phase = plan_allocator_.active_phase();
+    return alloc_phase >= 0 ? alloc_phase : active_resource_phase_;
+  }
   flyx_plan* round_plan(size_t i) const {
-    if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
     return plans_.rounds[i];
   }
   // Rounds whose drafts the engine gives (EngineOptions::lookup): no drafter runs.
   const std::vector<int>& lookup_widths() const { return plans_.given_widths; }
   const std::vector<double>& lookup_ms() const { return lookup_ms_; }
   flyx_plan* lookup_plan(size_t i) const {
-    if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
     return plans_.given[i];
   }
   // Rounds that verify a tree of given drafts (gen.parents), where the backend has them; empty: none.
   const std::vector<int>& tree_widths() const { return plans_.tree_widths; }
   flyx_plan* tree_plan(size_t i) const {
-    if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+    if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
     return plans_.trees[i];
   }
   // Optional intra-round adaptive stopping plan per drafter (null if unavailable).
   flyx_plan* adaptive_plan(int d) const {
     if (d >= 0 && size_t(d) < plans_.adaptive.size() && plans_.adaptive[size_t(d)]) {
-      if (active_resource_phase_ == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
+      if (current_resource_phase() == 0) (void)const_cast<Engine*>(this)->ensure_decode_resource_plan(nullptr);
       return plans_.adaptive[size_t(d)];
     }
     return nullptr;
@@ -1403,6 +1407,16 @@ class Engine {
                              const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                              int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
                              std::string* err);
+  // First-principles unified load for models exposing a ModelTree on CUDA:
+  // opens a metadata-only backend skeleton (paged_skeleton=1, zero target weight I/O, zero LayerRing/MappedExperts),
+  // reserves VAs + probes exact packed object bytes (phase=3), probes hardware speeds, solves the initial prefill
+  // placement from Tier::Disk via UnifiedPlanner, materializes all weights in a single sequential file sweep directly
+  // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
+  bool load_unified(const plan::KvTiers& tiers, const interfaces::ModelOptions& base_mo,
+                    const std::vector<std::string>& later_drafters,
+                    const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
+                    int dw_abi, int session_limit, bool requested_trees, bool ahead_started,
+                    std::string* err);
   // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
   // plans' seed of a move's state (setup_request_plans).
   spec::ScratchTimes calib_times_;
@@ -1413,6 +1427,11 @@ class Engine {
   // one place round_ms_, round_timed_, round_ms_per_token_ and costs_chosen_ are set, for both load paths.
   bool time_load_rounds(std::string* err, const spec::CalibrationBindings* bindings = nullptr);
   bool time_bound_load_rounds(std::string* err);
+  // Seeds RoundCosts directly from ExactStepWorkModel + HardwareSpeeds + solved R_home layout (<1 ms, zero dummy
+  // calibration passes); RoundCosts::observe() refines every round's exact latency online during real generation.
+  bool seed_unified_round_costs(const plan::UnifiedPlan& r_home, const interfaces::ResourceManifest& manifest,
+                                std::string* err);
+  void refresh_cold_layer_caps();
   bool layer_major_passes(std::string* err);  // after the elastic fit: prefill_rows_like
   bool round_refused(int rc, std::string* err);
   size_t plain_round() const;  // plain decoding's round among plans_.rounds (SIZE_MAX: none)

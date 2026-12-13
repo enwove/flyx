@@ -258,7 +258,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       ks({f->hidden, f->inter, f->lora.rank});
     } else if (const auto* r = std::get_if<RelAttnBlock>(&blk)) {
       has_rel_attn = true;
-      if (!m->opt.layer_residency.empty() && r->post_conv)
+      if ((m->skeleton_mode || !m->opt.layer_residency.empty()) && r->post_conv)
         n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(r->hidden) * r->conv);
       const int q_dim = r->nh * r->hd, kv_dim = r->nkv * r->hd;
       n.proj = std::max({n.proj, 2 * q_dim + r->nh * r->d_rel, kv_dim, r->nh});
@@ -277,7 +277,7 @@ RowNeeds row_needs(const flyx_bmodel* m) {
       lora_part(3, r->lora.rank, r->hidden, q_dim);
       ks({r->hidden, q_dim, 2 * r->hidden, r->loop_rank, r->lora.rank});
     } else if (const auto* e = std::get_if<MoeBlock>(&blk)) {
-      if (!m->opt.layer_residency.empty() && e->post_conv)
+      if ((m->skeleton_mode || !m->opt.layer_residency.empty()) && e->post_conv)
         n.pending_post_conv_weights = std::max(n.pending_post_conv_weights, size_t(e->hidden) * e->conv);
       n.proj = std::max({n.proj, e->n_experts, 2 * e->shared_inter});
       n.act = std::max(n.act, e->shared_inter);
@@ -597,7 +597,7 @@ void alloc_rows(const flyx_bmodel* m, int R, bool prefill, RowBufs* b, Alloc&& a
     b->moe_w = f(size_t(R) * n.moe_topk);
     if (b->gather_rows > 0) {
       const int pairs = b->gather_rows * n.moe_topk;
-      b->gather_buf_bytes = m->offload->mapped_experts().gather_bytes(pairs);
+      b->gather_buf_bytes = paged_gather_bytes(m, pairs);
       b->gather_ids = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
       b->gather_slot = static_cast<int*>(alloc(size_t(pairs) * sizeof(int)));
     }
@@ -2626,7 +2626,7 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
   if (device_lost()) return fail_device_lost();
   // Every sequence, a capture-only one (count_round_graphs) too: its rounds would visit MoE layers that hold no planes
   // yet.  seq_size prices the plans no session counted at their ceiling until the pack (graphs.cpp), never asking.
-  if (!m->deferred_expert_weights.empty())
+  if (!m->deferred_expert_weights.empty() || m->skeleton != nullptr)
     return fail("seq_new: publish the load resource plan to pack expert weights before opening a sequence");
   // Sample the WDDM pinned budget once so dry-run sizing and real allocation choose the identical hybrid split.
   const uint64_t pinned_budget = kv_pinned_budget(m->opt);
@@ -2884,7 +2884,7 @@ int memory(flyx_bmodel* m, flyx_memory_info* out) {
   out->reserve_floor = device_reserve_floor();
   // Query live WDDM local-segment headroom whenever WDDM budget or paged residency/Pool is active so temporary
   // prefill allocations and the solver share the exact same live DXGI limit.
-  if (m->opt.wddm_budget || !m->opt.layer_residency.empty() || m->paged)
+  if (m->opt.wddm_budget || m->skeleton_mode || !m->opt.layer_residency.empty() || m->paged)
     out->reserve_floor = wddm_budget_reserve(fr, out->reserve_floor);
   out->speed = head_speed_bytes(m);
   out->trimmable = out->speed + draft_speed_bytes(m);
@@ -4262,7 +4262,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
       create_side(&s->expert_side);
       CK(create_event_flags(&s->expert_read, cudaEventDisableTiming));
     }
-    if (m->offload && m->offload->maps_experts()) {
+    if ((m->offload && m->offload->maps_experts()) || paged_gather_bytes(m, 1) > 0) {
       create_side(&s->gather_side);
       CK(create_event_flags(&s->gather_gate, cudaEventDisableTiming));
     }
@@ -4317,10 +4317,11 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   // and the paged fits check repeats it per layer at its own pair count.
   if (s->own.gather_rows < 0) {
     int g_rows = 0;
-    if (m->offload && m->offload->maps_experts() && m->opt.expert_gather &&
-        m->offload->mapped_experts().gather_bytes(1)) {
-      const int planned = m->offload->mapped_experts().planned_rows();
-      if (paged::has_paged_weights(m)) {
+    if (m->opt.expert_gather && paged_gather_bytes(m, 1) > 0) {
+      const int planned = (m->offload && m->offload->maps_experts())
+                              ? m->offload->mapped_experts().planned_rows()
+                              : std::min(FLYX_MAX_ROWS, std::max(1, m->round_rows));
+      if (paged::has_paged_weights(m) || m->skeleton_mode) {
         g_rows = paged::max_paged_gather_rows(m, planned);
       } else {
         bool any_r1 = false, any_multi = false;

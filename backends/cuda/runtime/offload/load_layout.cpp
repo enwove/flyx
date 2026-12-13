@@ -356,7 +356,7 @@ std::vector<int> mapped_cold_split(int experts, int routed, size_t layers, int g
 }
 
 // The planner and the bound model share the topology check.
-static const char* layer_major_refusal(const flyx_model_desc& d) {
+const char* layer_major_refusal(const flyx_model_desc& d) {
   auto adapted = [](const auto& linears) {
     return std::any_of(std::begin(linears), std::end(linears), [](const flyx_lora& lora) { return lora.rank > 0; });
   };

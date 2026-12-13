@@ -8006,6 +8006,229 @@ void test_direct_kv_preserve_saves_scale_plane() {
   rt.load_plan(nullptr);
 }
 
+// Unified Disk->Final skeleton loader (paged_skeleton=1): verifies that opening a model in skeleton mode allocates
+// zero target weight GPU memory and zero legacy offload structures (no LayerRing, no MappedExperts), reports exact
+// packed object sizes via phase=3 out_object_bytes, and materializes resident/pinned/pageable objects in phase=2
+// bit-for-bit identical to the legacy open_layout + migrate_weights path.
+void test_paged_skeleton_materialize_and_parity() {
+  constexpr int H = 2048, I = 2048, E = 4, V = 16;
+  const size_t gu_row = size_t(H) / 64 * 36;
+  const size_t dn_row = size_t(I) / 64 * 36;
+  std::vector<uint8_t> gu_data(size_t(E) * 2 * I * gu_row);
+  std::vector<uint8_t> dn_data(size_t(E) * H * dn_row);
+  for (size_t i = 0; i < gu_data.size(); ++i) gu_data[i] = uint8_t(1 + (i * 13 + i / 509) % 63);
+  for (size_t i = 0; i < dn_data.size(); ++i) dn_data[i] = uint8_t(1 + (i * 17 + i / 613) % 63);
+  std::vector<float> gu_sc(static_cast<size_t>(E));
+  std::vector<float> dn_sc(static_cast<size_t>(E));
+  for (int e = 0; e < E; ++e) {
+    gu_sc[size_t(e)] = 0.05f + 0.01f * float(e);
+    dn_sc[size_t(e)] = 0.04f + 0.02f * float(e);
+  }
+  std::vector<uint16_t> router_data(size_t(E) * H, 0x3C00u);
+  std::vector<uint16_t> tok_data(size_t(V) * H, 0x3C00u);
+  std::vector<float> norm_data(H, 1.f);
+
+  flyx_tensor_view views[] = {
+      {"tok", FLYX_DT_BF16, 2, {V, H}, tok_data.data(), tok_data.size() * 2},
+      {"norm", FLYX_DT_F32, 1, {H}, norm_data.data(), norm_data.size() * 4},
+      {"gate_up", FLYX_DT_GGML_NVFP4, 3, {E, 2 * I, H}, gu_data.data(), gu_data.size()},
+      {"down", FLYX_DT_GGML_NVFP4, 3, {E, H, I}, dn_data.data(), dn_data.size()},
+      {"router", FLYX_DT_BF16, 2, {E, H}, router_data.data(), router_data.size() * 2},
+      {"gate_up.scale", FLYX_DT_F32, 1, {E}, gu_sc.data(), gu_sc.size() * 4},
+      {"down.scale", FLYX_DT_F32, 1, {E}, dn_sc.data(), dn_sc.size() * 4},
+  };
+  flyx_weight weights[] = {
+      {&views[0]}, {&views[1]}, {&views[2], nullptr, &views[5]}, {&views[3], nullptr, &views[6]}, {&views[4]},
+  };
+  flyx_block blocks[3]{};
+  blocks[0].kind = FLYX_BLOCK_EMBED;
+  blocks[0].embed = {H, V, 0, 0, {-1, 0, 0.0, 1e-6}};
+  blocks[1].kind = FLYX_BLOCK_MOE;
+  blocks[1].moe.hidden = H;
+  blocks[1].moe.inter = I;
+  blocks[1].moe.n_experts = E;
+  blocks[1].moe.top_k = 1;
+  blocks[1].moe.gating = 1;
+  blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
+  blocks[1].moe.gate_up = 2;
+  blocks[1].moe.down = 3;
+  blocks[1].moe.router = 4;
+  blocks[1].moe.router_bias = -1;
+  blocks[1].moe.gate = blocks[1].moe.up = -1;
+  blocks[1].moe.gate_b = blocks[1].moe.up_b = blocks[1].moe.down_b = blocks[1].moe.router_logit_b = -1;
+  blocks[1].moe.post_conv = blocks[1].moe.res_query = blocks[1].moe.sconv = -1;
+  blocks[1].moe.loop_ctrl_down = blocks[1].moe.loop_ctrl_gain = blocks[1].moe.loop_ctrl_forget = -1;
+  blocks[2].kind = FLYX_BLOCK_HEAD;
+  blocks[2].head = {H, V, {1, 0, 0.0, 1e-6}, 0, V, 0.f, 0};
+
+  flyx_model_desc d{};
+  d.vocab = V;
+  d.hidden = H;
+  d.weights = weights;
+  d.n_weights = 5;
+  d.blocks = blocks;
+  d.n_blocks = 3;
+
+  const flyx_backend_api* api = flyx_backend_get_api();
+  struct CloseGuard {
+    const flyx_backend_api* api = nullptr;
+    flyx_bmodel* m = nullptr;
+    ~CloseGuard() {
+      if (m) api->close(m);
+    }
+  };
+
+  // 1. Open in skeleton mode: 0 target GPU weight bytes, 0 LayerRing, 0 MappedExperts.
+  flyx_open_options sk_opts{};
+  sk_opts.options = "paged_skeleton=1,head_cert=0";
+  CloseGuard sk_g{api, nullptr};
+  const int sk_rc = api->open(&d, &sk_opts, &sk_g.m);
+  if (sk_rc != 0 || !sk_g.m) {
+    std::fprintf(stderr, "paged_skeleton open failed rc=%d err=%s\n", sk_rc,
+                 api->last_error ? api->last_error() : "(null)");
+  }
+  EXPECT(sk_rc == 0 && sk_g.m != nullptr);
+  if (!sk_g.m) return;
+  flyx_bmodel* ms = sk_g.m;
+  EXPECT(ms->skeleton != nullptr);
+  EXPECT(ms->skeleton_mode);
+  EXPECT(!ms->offload || (!ms->offload->layers() && !ms->offload->experts()));
+  EXPECT(ms->bytes == 0);
+  uint64_t mig_bytes = 123;
+  EXPECT(api->legacy_migratable_host_bytes && api->legacy_migratable_host_bytes(ms, &mig_bytes) == 0 && mig_bytes == 0);
+
+  // 2. Open reference legacy model with open_layout.
+  const flyx_layer_residency init_layout[3] = {{1, 0}, {1, E}, {1, 0}};
+  flyx_open_layout_options lg_opts{};
+  lg_opts.open.options = "head_cert=0";
+  lg_opts.layer_residency = init_layout;
+  lg_opts.n_layer_residency = 3;
+  CloseGuard lg_g{api, nullptr};
+  const int lg_rc = api->open_layout ? api->open_layout(&d, &lg_opts, &lg_g.m) : -1;
+  if (lg_rc != 0 || !lg_g.m) {
+    std::fprintf(stderr, "legacy open_layout failed rc=%d err=%s\n", lg_rc,
+                 api->last_error ? api->last_error() : "(null)");
+  }
+  EXPECT(lg_rc == 0 && lg_g.m != nullptr);
+  if (!lg_g.m) return;
+  flyx_bmodel* ml = lg_g.m;
+
+  // Build identical ResourceManifest over embed, dense L0, 4 single-expert groups (mix of resident/pinned/pageable),
+  // and tied head.
+  using namespace flyx::interfaces;
+  const PagedExpertLayer pel = paged_expert_layer(d.weights, d.n_weights, blocks[1].moe, /*packed_blocks=*/true);
+  const uint64_t grp_bytes = pel.group(1).offsets.bytes;
+  const uint64_t tok_bytes = std::max<uint64_t>(256ull << 10, tok_data.size() * 2);
+  const uint64_t dense_bytes = std::max<uint64_t>(256ull << 10, router_data.size() * 2 + norm_data.size() * 4);
+  const uint64_t head_bytes = std::max<uint64_t>(256ull << 10, norm_data.size() * 4);
+
+  ResourceManifest man;
+  auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, uint64_t bytes, int part = 0,
+                     int first = 0, int count = 0) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.part = part;
+    o.bytes = bytes;
+    o.expert_first = uint32_t(first);
+    o.expert_count = uint32_t(count);
+    return man.add_object(o);
+  };
+  const int emb_oid = add_obj("embed", ObjectKind::embed_weights, OwnerKind::model, 0, tok_bytes);
+  const int head_oid = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 1, head_bytes);
+  const int dense_oid = add_obj("L0.dense", ObjectKind::dense_weights, OwnerKind::layer, 0, dense_bytes);
+  int exp_oids[E];
+  const char* exp_names[E] = {"L0.exp0", "L0.exp1", "L0.exp2", "L0.exp3"};
+  for (int e = 0; e < E; ++e)
+    exp_oids[e] = add_obj(exp_names[e], ObjectKind::expert_group, OwnerKind::layer, 0, grp_bytes, e, e, 1);
+
+  ResourceStep s0, s1, s2;
+  s0.kind = StepKind::embed;
+  s0.name = "embed";
+  s0.uses.push_back({emb_oid, 0, tok_bytes, Access::read, 0, 0, 0, 0});
+  s1.kind = StepKind::layer;
+  s1.name = "L0";
+  s1.visit = 0;
+  s1.physical_layer = 0;
+  s1.uses.push_back({dense_oid, 0, dense_bytes, Access::read, 0, 0, 0, 0});
+  for (int e = 0; e < E; ++e) s1.uses.push_back({exp_oids[e], 0, grp_bytes, Access::read, 0, 0, 0, 0});
+  s2.kind = StepKind::head;
+  s2.name = "head";
+  s2.uses.push_back({head_oid, 0, head_bytes, Access::read, 0, 0, 0, 0});
+  man.steps = {s0, s1, s2};
+
+  // Mix all 3 tiers: exp0 & exp1 resident on GPU, exp2 pinned host, exp3 pageable host; embed/dense/head resident.
+  flyx::plan::WalkPlan wp = flyx::plan::floor_plan(man);
+  wp.keep[size_t(emb_oid)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(dense_oid)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(head_oid)] = flyx::plan::Keep::resident;
+  wp.keep[size_t(exp_oids[0])] = flyx::plan::Keep::resident;
+  wp.keep[size_t(exp_oids[1])] = flyx::plan::Keep::resident;
+  wp.host_pageable.assign(man.objects.size(), 0);
+  wp.host_pageable[size_t(exp_oids[3])] = 1;
+  const auto wr = flyx::plan::walk(man, wp);
+  EXPECT(wr.valid);
+  const auto arena = flyx::plan::plan_stream_arena(man, wp, wr);
+  EXPECT(arena.valid);
+  ManifestRequest req{};
+  req.phase = ManifestPhase::prefill;
+  req.rows = 4;
+  req.pass_rows = 4;
+
+  // 3. Phase 3 on skeleton: VA reserve + exact packed bytes probe without materializing weights.
+  auto flat_p3 = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  std::vector<uint64_t> probed_sk(man.objects.size(), 0);
+  flat_p3.mutable_c_plan()->phase = 3u;
+  flat_p3.mutable_c_plan()->out_object_bytes = probed_sk.data();
+  EXPECT(api->set_resource_plan(ms, flat_p3.c_plan()) == 0);
+  EXPECT(ms->skeleton != nullptr);  // still unmaterialized after phase=3
+  EXPECT(probed_sk[size_t(emb_oid)] >= tok_data.size() * 2);
+  EXPECT(probed_sk[size_t(dense_oid)] > 0);
+  for (int e = 0; e < E; ++e) EXPECT(probed_sk[size_t(exp_oids[e])] == grp_bytes);
+
+  // 4. Phase 2 on both skeleton (Disk->Final materialize) and legacy (migrate_weights).
+  auto flat_p2_sk = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  std::vector<uint64_t> post_sk(man.objects.size(), 0);
+  flat_p2_sk.mutable_c_plan()->phase = 2u;
+  flat_p2_sk.mutable_c_plan()->out_object_bytes = post_sk.data();
+  EXPECT(api->set_resource_plan(ms, flat_p2_sk.c_plan()) == 0);
+  EXPECT(ms->skeleton == nullptr);
+  EXPECT(!ms->offload || (!ms->offload->layers() && !ms->offload->experts()));
+  EXPECT(ms->paged_weights != nullptr);
+  EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_groups.size() == static_cast<size_t>(E));
+  EXPECT(std::get<MoeBlock>(ms->blocks[1]).mapped == nullptr);
+  for (size_t i = 0; i < man.objects.size(); ++i) EXPECT(post_sk[i] == probed_sk[i]);
+
+  auto flat_p2_lg = flyx::plan::flatten_resource_plan(man, wr, req, 0, nullptr, &wp, &arena);
+  flat_p2_lg.mutable_c_plan()->phase = 2u;
+  EXPECT(api->set_resource_plan(ml, flat_p2_lg.c_plan()) == 0);
+
+  // 5. Verify byte-for-byte parity on every expert group (resident GPU + pinned host + pageable host).
+  auto read_obj = [](flyx_bmodel* m, uint64_t key, uint64_t bytes) -> std::vector<uint8_t> {
+    std::vector<uint8_t> out(size_t(bytes), 0);
+    const int tid = m->paged->find_object_by_key(key);
+    EXPECT(tid >= 0);
+    if (tid < 0) return out;
+    const ObjectRecord& rec = m->paged->objects().get(tid);
+    if (m->paged->is_resident_object(tid)) {
+      const uint8_t* dev = m->paged->resident_device_ptr(tid);
+      EXPECT(dev != nullptr);
+      if (dev) CK(cudaMemcpy(out.data(), dev, size_t(bytes), cudaMemcpyDeviceToHost));
+    } else {
+      EXPECT(rec.host_ptr() != nullptr);
+      if (rec.host_ptr()) std::memcpy(out.data(), rec.host_ptr(), size_t(bytes));
+    }
+    return out;
+  };
+  for (int e = 0; e < E; ++e) {
+    const uint64_t key = man.objects[size_t(exp_oids[e])].key;
+    const std::vector<uint8_t> sk_bytes = read_obj(ms, key, grp_bytes);
+    const std::vector<uint8_t> lg_bytes = read_obj(ml, key, grp_bytes);
+    EXPECT(sk_bytes == lg_bytes);
+  }
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8096,6 +8319,7 @@ int main() {
   run("test_batch_member_rows_size_paged_strata_scratch", test_batch_member_rows_size_paged_strata_scratch);
   run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
   run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
+  run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

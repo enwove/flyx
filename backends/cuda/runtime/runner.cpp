@@ -811,7 +811,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
 int request_boundary(flyx_seq* s, int32_t begin) {
   if (!s) return begin == 2 ? 1 : 0;
   std::unique_lock residency(s->m->residency_mu, std::defer_lock);
-  const bool exact = !s->m->opt.layer_residency.empty();
+  const bool exact = s->m->skeleton_mode || !s->m->opt.layer_residency.empty();
   if (exact) residency.lock();
   if (begin == 2) {  // the sole open request's prefill quiescence barrier (ABI 75): it moves and bills nothing itself
     if (exact) {

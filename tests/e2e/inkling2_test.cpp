@@ -5454,6 +5454,17 @@ int main(int argc, char** argv) {
         o.kv_method = c.method;
         o.backend_opts = c.opts;
         auto plain = load_engine(c.target->string(), backend, o);
+        if (backend == "cuda") {
+          const std::string tag(c.tag);
+          check(plain->unified_manifest_load() && plain->unified_loop_available(),
+                "inkling2 zero-legacy guard (" + tag + " plain): unified load & loop");
+          check(plain->plan_shadow() == nullptr && !plain->new_planner_active() && !plain->forced_shape_active(),
+                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy shadow/planner/forced_shape");
+          uint64_t mig = 1;
+          check(plain->api()->legacy_migratable_host_bytes &&
+                    plain->api()->legacy_migratable_host_bytes(plain->bmodel(), &mig) == 0 && mig == 0,
+                "inkling2 zero-legacy guard (" + tag + " plain): zero legacy offload buffers");
+        }
         // Passes of 32 rows, where some restarts have no passes longer than a round's rows: the first case only.
         LoadOpts small_o = o;
         small_o.prefill_chunk = 32;
@@ -5462,6 +5473,15 @@ int main(int argc, char** argv) {
         o.drafter = "dspark";
         o.drafter_files = {c.drafter->string()};
         auto drafted = load_engine(c.target->string(), backend, o);
+        if (backend == "cuda") {
+          const std::string tag(c.tag);
+          check(drafted->unified_manifest_load() && drafted->unified_loop_available(),
+                "inkling2 zero-legacy guard (" + tag + " dspark): unified load & loop");
+          uint64_t mig = 1;
+          check(drafted->api()->legacy_migratable_host_bytes &&
+                    drafted->api()->legacy_migratable_host_bytes(drafted->bmodel(), &mig) == 0 && mig == 0,
+                "inkling2 zero-legacy guard (" + tag + " dspark): zero legacy offload buffers");
+        }
         test_extended_prompt(*plain, drafted.get(), backend + " " + c.tag, 200, 700, 24);
         test_round_tails(*plain, small.get(), backend + " " + c.tag, 24);
       }

@@ -117,7 +117,8 @@ bool is_drafter_only_head(const flyx_bmodel* m, size_t idx) {
 bool movable_head(const flyx_bmodel* m, size_t idx) {
   // A movable head keeps its canonical projection. The optional certified
   // and lossless copies have different storage and independent trim hooks.
-  return !m->opt.layer_residency.empty() && m->offload && m->offload->layers()->movable(idx);
+  return m->skeleton_mode ||
+         (!m->opt.layer_residency.empty() && m->offload && m->offload->layers() && m->offload->layers()->movable(idx));
 }
 }  // namespace
 
@@ -498,6 +499,60 @@ void WeightLoader::finish_stream_block(bool private_vectors) {
   }
 }
 
+void WeightLoader::clear_dense_cache() {
+  dense_.lins.clear();
+  dense_.mats.clear();
+  dense_.packs.clear();
+  dense_.vecs.clear();
+  dense_.round_weights.clear();
+}
+
+void WeightLoader::copy_to_dst(void* dst, const void* src, size_t bytes) {
+  if (bytes == 0 || (m_->slab_sink && m_->slab_sink->measure_only)) return;
+  if (m_->slab_sink && !m_->slab_sink->device) {
+    std::memcpy(dst, src, bytes);
+    return;
+  }
+  CK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
+}
+
+void WeightLoader::tensor_ahead(int w, bool to_host) {
+  if (!reads_.active() || w < 0 || w >= n_weights_) return;
+  const flyx_tensor_view* v = weights_[w].t;
+  if (!v || !v->data || v->nbytes == 0) return;
+  if (v->ndim == 2 && m_->opt.packed_blocks && blocks_supported(v->dtype, int(v->shape[1]))) {
+    const BlockLayout l = blocks_layout(v->dtype);
+    const size_t rows = size_t(v->shape[0]);
+    const size_t per_row = size_t(v->shape[1]) / size_t(l.values);
+    const size_t file_row = per_row * size_t(l.bytes);
+    const size_t row_bytes = per_row * size_t(l.stride);
+    const size_t scale_bytes = per_row * size_t(l.scales) * sizeof(uint16_t);
+    const size_t chunk = to_host
+                             ? std::max<size_t>(1, LoadStaging::kBytes / std::max<size_t>(1, file_row))
+                             : std::max<size_t>(1, (LoadStaging::kBytes - 16) / std::max<size_t>(1, row_bytes + scale_bytes));
+    const auto* file = static_cast<const uint8_t*>(v->data);
+    for (size_t r0 = 0; r0 < rows; r0 += chunk)
+      reads_.ahead(file, file + r0 * file_row, std::min(chunk, rows - r0) * file_row);
+    return;
+  }
+  if (v->dtype == FLYX_DT_BF16 && scale_of(w) == 1.0 && v->nbytes >= (size_t(1) << 20)) {
+    const auto* in = static_cast<const uint8_t*>(v->data);
+    for (size_t off = 0; off < v->nbytes; off += LoadStaging::kBytes)
+      reads_.ahead(in, in + off, std::min<size_t>(LoadStaging::kBytes, size_t(v->nbytes) - off));
+    return;
+  }
+  if (v->dtype == FLYX_DT_NVFP4 && v->nbytes >= (size_t(1) << 20)) {
+    const auto* in = static_cast<const uint8_t*>(v->data);
+    for (size_t off = 0; off < v->nbytes; off += LoadStaging::kBytes)
+      reads_.ahead(in, in + off, std::min<size_t>(LoadStaging::kBytes, size_t(v->nbytes) - off));
+    if (const auto* sc = weights_[w].scale; sc && sc->data && sc->nbytes >= (size_t(1) << 20)) {
+      const auto* sin = static_cast<const uint8_t*>(sc->data);
+      for (size_t off = 0; off < sc->nbytes; off += LoadStaging::kBytes)
+        reads_.ahead(sin, sin + off, std::min<size_t>(LoadStaging::kBytes, size_t(sc->nbytes) - off));
+    }
+  }
+}
+
 void WeightLoader::finish() {
   reads_.clear();  // reads queued ahead and never taken
   if (!mixed_.empty() && m_->verbose)
@@ -565,7 +620,31 @@ double WeightLoader::scale_of(int w) const {
 }
 
 void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
-  if (bytes == 0) return;
+  if (bytes == 0 || (m_->slab_sink && m_->slab_sink->measure_only)) return;
+  if (m_->slab_sink && !m_->slab_sink->device) {
+    if (bytes < (size_t(1) << 20)) {
+      std::memcpy(dst, src, bytes);
+      return;
+    }
+    const auto* in = static_cast<const uint8_t*>(src);
+    auto* out = static_cast<uint8_t*>(dst);
+    constexpr size_t kStripe = size_t(1) << 20;
+    const size_t piece_bytes = reads_.active() ? LoadStaging::kBytes : bytes;
+    for (size_t off = 0; off < bytes; off += piece_bytes)
+      reads_.ahead(in, in + off, std::min(piece_bytes, bytes - off));
+    for (size_t off = 0; off < bytes; off += piece_bytes) {
+      const size_t n = std::min(piece_bytes, bytes - off);
+      auto piece = reads_.get(in + off, n);
+      const uint8_t* from = piece.data();
+      const size_t stripes = (n + kStripe - 1) / kStripe;
+      parallel_rows(stripes, [&](size_t a, size_t e) {
+        const size_t p0 = a * kStripe;
+        const size_t p1 = std::min(n, e * kStripe);
+        std::memcpy(out + off + p0, from + p0, p1 - p0);
+      });
+    }
+    return;
+  }
   if (bytes < (size_t(1) << 20)) {
     CK(cudaMemcpy(dst, src, bytes, cudaMemcpyHostToDevice));
     return;
@@ -598,7 +677,8 @@ void WeightLoader::upload_staged(void* dst, const void* src, size_t bytes) {
 void WeightLoader::put_bf16(bf16* dst, int w, const RowOrder& order, bool host) {
   const auto* v = t(w);
   const size_t n = numel(v);
-  if (n == 0) return;
+  if (n == 0 || (m_->slab_sink && m_->slab_sink->measure_only)) return;
+  host = host || (m_->slab_sink && !m_->slab_sink->device);
   const size_t bytes = n * sizeof(uint16_t);
   const double g = scale_of(w);
   if (v->dtype == FLYX_DT_BF16 && !order && g == 1) {
@@ -786,7 +866,8 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
         blocks_init();
         auto* payload = m_->alloc<uint8_t>(n * size_t(K0));
         auto* scales = m_->alloc<uint16_t>(n * size_t(K0) / 32);
-        quantize_rows(run, run_orders, DraftQuant::kQ8, payload, scales, nullptr, nullptr, nullptr);
+        if (!(m_->slab_sink && m_->slab_sink->measure_only))
+          quantize_rows(run, run_orders, DraftQuant::kQ8, payload, scales, nullptr, nullptr, nullptr);
         L.blk.push_back(BlockMat{payload, scales, FLYX_DT_GGML_Q8_0, int(n), q8});
       }
       rows += L.blk.back().rows;
@@ -819,6 +900,12 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
   L.q = m_->alloc<uint8_t>(rows * K / 2);
   L.s = m_->alloc<uint8_t>(rows * K / 16);
   L.rs = m_->alloc<float>(rows);
+  if (m_->slab_sink && m_->slab_sink->measure_only) {
+    if (rows_out) *rows_out = int(rows);
+    if (!any_order) dense_.lins[ws] = L;
+    return L;
+  }
+  const bool to_host = (m_->slab_sink && !m_->slab_sink->device);
   size_t r0 = 0;
   for (size_t i = 0; i < ws.size(); ++i) {
     const int w = ws[i];
@@ -831,13 +918,19 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
     }
     if (t(w)->dtype == FLYX_DT_GGML_NVFP4) {  // repacked on the host: in the row order the kernels want
       if (K % 64) throw std::runtime_error(std::string(t(w)->name) + ": GGML NVFP4 K must be a multiple of 64");
-      std::vector<uint8_t> q(nr * K / 2), sc(nr * K / 16);
-      ggml_nvfp4_planes_with(t(w), order, q.data(), sc.data(),
-                             [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
-      upload_staged(L.q + r0 * K / 2, q.data(), q.size());
-      upload_staged(L.s + r0 * K / 16, sc.data(), sc.size());
-      std::vector<float> one(nr, static_cast<float>(scale_of(w)));
-      CK(cudaMemcpy(L.rs + r0, one.data(), nr * 4, cudaMemcpyHostToDevice));
+      if (to_host) {
+        ggml_nvfp4_planes_with(t(w), order, L.q + r0 * K / 2, L.s + r0 * K / 16,
+                               [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
+        std::fill_n(L.rs + r0, nr, static_cast<float>(scale_of(w)));
+      } else {
+        std::vector<uint8_t> q(nr * K / 2), sc(nr * K / 16);
+        ggml_nvfp4_planes_with(t(w), order, q.data(), sc.data(),
+                               [&](size_t n, const auto& fn) { parallel_rows(n, fn); });
+        upload_staged(L.q + r0 * K / 2, q.data(), q.size());
+        upload_staged(L.s + r0 * K / 16, sc.data(), sc.size());
+        std::vector<float> one(nr, static_cast<float>(scale_of(w)));
+        CK(cudaMemcpy(L.rs + r0, one.data(), nr * 4, cudaMemcpyHostToDevice));
+      }
       r0 += nr;
       continue;
     }
@@ -848,8 +941,12 @@ Lin WeightLoader::lin_stack(const std::vector<int>& ws, int* rows_out, const std
       throw std::runtime_error(std::string(t(w)->name) + ": bad NVFP4 scales");
     upload_staged(L.q + r0 * K / 2, t(w)->data, nr * K / 2);
     upload_staged(L.s + r0 * K / 16, sc->data, nr * K / 16);
-    std::vector<float> g(nr, static_cast<const float*>(s2->data)[0]);
-    CK(cudaMemcpy(L.rs + r0, g.data(), nr * 4, cudaMemcpyHostToDevice));
+    if (to_host) {
+      std::fill_n(L.rs + r0, nr, static_cast<const float*>(s2->data)[0]);
+    } else {
+      std::vector<float> g(nr, static_cast<const float*>(s2->data)[0]);
+      CK(cudaMemcpy(L.rs + r0, g.data(), nr * 4, cudaMemcpyHostToDevice));
+    }
     r0 += nr;
   }
   if (rows_out) *rows_out = int(rows);
@@ -1259,11 +1356,15 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   return experts_[ws] = em;
 }
 
+void WeightLoader::sync_staging() {
+  if (staging_) CK(cudaStreamSynchronize(staging_->st));
+}
+
 // The packed experts of ws (expert_mat's stack, every expert of the layer) laid in the group objects of `dest` in
-// logical order: the same packing and file reads as expert_mat (pack_expert_chunks), each staging slot's rows copied
-// to the groups that hold them (host: memcpy; device: H2D on the staging stream), the per-expert scales after; no
-// whole-layer plane, no cold copy, nothing kept in experts_.  Device copies are complete when it returns.
-void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales) {
+// logical order: host groups are packed directly into their destination slabs inside the worker pool (zero staging
+// copy, parallel first-touch); device groups pack into LoadStaging and copy asynchronously on the staging stream.
+void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestination& dest, bool first_scales,
+                               bool sync_device) {
   if (ws.empty()) throw std::invalid_argument("expert_into: no expert weights");
   const int w = ws.front();
   const auto* v = t(w);
@@ -1287,39 +1388,179 @@ void WeightLoader::expert_into(const std::vector<int>& ws, const ExpertDestinati
   const size_t all = size_t(v->shape[0]);
   // Every expert, in the file's order: the chunks and file ranges of expert_ahead(ws, all, false).
   const ExpertCopy copy = expert_copy(ws, int(all), false);
-  const size_t N = copy.N;
+  const size_t N = copy.N, K = copy.K, file_row = copy.file_row;
   layout.rows = all * N;
   if (!copy.chunk || !copy.order.empty() || copy.rows != layout.rows)
     throw std::logic_error(std::string(v->name) + ": the expert copy's rows differ from the layout's");
   const size_t q_row = layout.payload_row, s_row = layout.scales_row;
   check_expert_destination(dest, all, size_mul(N, q_row), size_mul(N, s_row), layout.expert_scales != 0, v->name);
-  if (layout.format == ExpertLayout::ggml_blocks) blocks_init();
-  bool device = false;
-  for (const ExpertGroupTarget& g : dest.groups) device = device || g.device;
-  auto put = [](const ExpertGroupTarget& g, uint8_t* dst, const void* src, size_t bytes, cudaStream_t st) {
-    if (!bytes) return;
-    if (g.device) CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st));
-    else std::memcpy(dst, src, bytes);
-  };
-  pack_expert_chunks(ws, copy, layout, part_rows, part_views,
-                     [&](size_t r0, size_t nr, const uint8_t* hp, const uint8_t* hs, const uint8_t*, cudaStream_t st) {
-                       for_each_group_run(dest, N, r0, nr,
-                                          [&](const ExpertGroupTarget& g, size_t at, size_t from, size_t rows) {
-                                            put(g, g.base + g.data_off + at * q_row, hp + from * q_row,
-                                                rows * q_row, st);
-                                            if (s_row)
-                                              put(g, g.base + g.scales_off + at * s_row, hs + from * s_row,
-                                                  rows * s_row, st);
-                                          });
-                     });
-  // A float32 scale an expert, as upload_expert_scales gives the whole-layer plane (1 where the file has none).
-  std::vector<float> gains;
-  if (layout.expert_scales) {
-    gains = expert_scales(w);
-    for (const ExpertGroupTarget& g : dest.groups)
-      put(g, g.base + g.rs_off, gains.data() + g.first_expert, size_t(g.count) * sizeof(float), staging_->st);
+  const bool is_nvfp4 = (layout.format == ExpertLayout::nvfp4);
+  if (!is_nvfp4 && layout.format != ExpertLayout::ggml_blocks)
+    throw std::logic_error("expert_into: an unpacked layout");
+  size_t per_row = 0;
+  size_t row_scales = 0;
+  int dtype = v->dtype;
+  if (is_nvfp4) {
+    per_row = K / 64;
+  } else {
+    blocks_init();
+    const BlockLayout bl = blocks_layout(dtype);
+    per_row = K / size_t(bl.values);
+    row_scales = s_row / sizeof(uint16_t);
   }
-  if (device) CK(cudaStreamSynchronize(staging_->st));
+  bool any_device_total = false;
+  for (const ExpertGroupTarget& g : dest.groups) any_device_total = any_device_total || g.device;
+
+  struct ChunkReads {
+    std::vector<FileReads::Range> pieces;
+    std::vector<const uint8_t*> at;
+    std::vector<size_t> first;
+  };
+  auto chunk_reads = [&](size_t r0, size_t nr) {
+    ChunkReads c;
+    if (!copy.reads()) return c;
+    for (size_t p = 0; p < std::max<size_t>(1, copy.parts.size()); ++p) {
+      const auto [first, n] = copy.parts.empty() ? std::pair{r0, nr} : copy.part_run(p, r0, r0 + nr);
+      const uint8_t* file = copy.parts.empty() ? copy.file : copy.parts[p].file;
+      c.pieces.push_back(reads_.get(file + first * file_row, n * file_row));
+      c.first.push_back(first);
+    }
+    for (auto& piece : c.pieces) c.at.push_back(piece.data());
+    return c;
+  };
+  auto file_at = [&](const ChunkReads& c, size_t r) -> const uint8_t* {
+    size_t row = 0;
+    const size_t i = expert_stack_source(copy.order, N, part_rows, r, &row);
+    if (!c.at.empty()) return c.at[i] + (row - c.first[i]) * file_row;
+    return static_cast<const uint8_t*>(part_views[i]->data) + row * file_row;
+  };
+
+  struct Run {
+    const ExpertGroupTarget* g = nullptr;
+    size_t at = 0;
+    size_t from = 0;
+    size_t rows = 0;
+    size_t dev_from = 0;
+  };
+  std::vector<Run> runs;
+  const size_t total_rows = layout.rows;
+  times_.file_bytes += total_rows * file_row;
+  queue_expert_reads(copy);
+
+  for (size_t r0 = 0; r0 < total_rows; r0 += copy.chunk) {
+    const size_t nr = copy.rows_at(r0);
+    runs.clear();
+    size_t dev_rows = 0;
+    for_each_group_run(dest, N, r0, nr, [&](const ExpertGroupTarget& g, size_t at, size_t from, size_t rows) {
+      Run run{&g, at, from, rows, dev_rows};
+      if (g.device) dev_rows += rows;
+      runs.push_back(run);
+    });
+
+    int slot_idx = -1;
+    uint8_t* hq = nullptr;
+    uint8_t* hs = nullptr;
+    const double t0 = load_clock();
+    if (dev_rows > 0) {
+      if (!staging_) staging_ = std::make_unique<LoadStaging>();
+      LoadStaging& S = *staging_;
+      slot_idx = S.next;
+      S.next ^= 1;
+      CK(cudaEventSynchronize(S.slots[slot_idx].done));
+      hq = S.slots[slot_idx].buf;
+      hs = hq + (dev_rows * q_row + 15) / 16 * 16;
+    }
+    const double t1 = load_clock();
+    const ChunkReads src = chunk_reads(r0, nr);
+    const double t2 = load_clock();
+
+    // Single-weight projections in identity order have contiguous rows across the entire chunk: pack each sub-run
+    // in one call with zero per-row division or index lookup.
+    const uint8_t* flat_in = nullptr;
+    if (ws.size() == 1) {
+      flat_in = !src.at.empty() ? src.at[0] : (static_cast<const uint8_t*>(part_views[0]->data) + r0 * file_row);
+    }
+
+    parallel_rows(nr, [&](size_t a, size_t e) {
+      auto it = std::upper_bound(runs.begin(), runs.end(), a,
+                                 [](size_t pos, const Run& run) { return pos < run.from + run.rows; });
+      for (; it != runs.end() && it->from < e; ++it) {
+        const size_t lo = std::max(a, it->from);
+        const size_t hi = std::min(e, it->from + it->rows);
+        if (hi <= lo) continue;
+        const size_t n_sub = hi - lo;
+        const size_t delta = lo - it->from;
+        uint8_t* dq = nullptr;
+        uint8_t* ds = nullptr;
+        if (it->g->device) {
+          const size_t d_row = it->dev_from + delta;
+          dq = hq + d_row * q_row;
+          if (s_row) ds = hs + d_row * s_row;
+        } else {
+          const size_t g_row = it->at + delta;
+          dq = it->g->base + it->g->data_off + g_row * q_row;
+          if (s_row) ds = it->g->base + it->g->scales_off + g_row * s_row;
+        }
+        if (is_nvfp4) {
+          if (flat_in) {
+            pack_expert_nvfp4(flat_in + lo * file_row, n_sub * per_row, dq, ds);
+          } else {
+            for (size_t r = 0; r < n_sub; ++r) {
+              pack_expert_nvfp4(file_at(src, r0 + lo + r), per_row, dq + r * q_row, ds + r * s_row);
+            }
+          }
+        } else {
+          auto* ds16 = reinterpret_cast<uint16_t*>(ds);
+          if (flat_in) {
+            blocks_pack(dtype, flat_in + lo * file_row, n_sub * per_row, dq, ds16);
+          } else {
+            for (size_t r = 0; r < n_sub; ++r) {
+              blocks_pack(dtype, file_at(src, r0 + lo + r), per_row, dq + r * q_row,
+                          ds16 ? ds16 + r * row_scales : nullptr);
+            }
+          }
+        }
+      }
+    });
+
+    if (dev_rows > 0) {
+      LoadStaging& S = *staging_;
+      for (const Run& run : runs) {
+        if (!run.g->device) continue;
+        CK(cudaMemcpyAsync(run.g->base + run.g->data_off + run.at * q_row, hq + run.dev_from * q_row,
+                           run.rows * q_row, cudaMemcpyHostToDevice, S.st));
+        if (s_row) {
+          CK(cudaMemcpyAsync(run.g->base + run.g->scales_off + run.at * s_row, hs + run.dev_from * s_row,
+                             run.rows * s_row, cudaMemcpyHostToDevice, S.st));
+        }
+      }
+      CK(cudaEventRecord(S.slots[slot_idx].done, S.st));
+    }
+    times_.copy_s += t1 - t0;
+    times_.read_s += t2 - t1;
+    times_.pack_s += load_clock() - t2;
+  }
+
+  // A float32 scale an expert, as upload_expert_scales gives the whole-layer plane (1 where the file has none).
+  if (layout.expert_scales) {
+    const std::vector<float> gains = expert_scales(w);
+    const float* dev_gains = nullptr;
+    if (any_device_total) {
+      if (!staging_) staging_ = std::make_unique<LoadStaging>();
+      dev_gains = staging_->stage_gains(gains.data(), gains.size());
+    }
+    for (const ExpertGroupTarget& g : dest.groups) {
+      const size_t bytes = size_t(g.count) * sizeof(float);
+      if (!bytes) continue;
+      if (g.device) {
+        CK(cudaMemcpyAsync(g.base + g.rs_off, dev_gains + g.first_expert, bytes, cudaMemcpyHostToDevice,
+                           staging_->st));
+      } else {
+        std::memcpy(g.base + g.rs_off, gains.data() + g.first_expert, bytes);
+      }
+    }
+  }
+  if (any_device_total && sync_device && staging_) CK(cudaStreamSynchronize(staging_->st));
 }
 
 PackedQuantScratch::~PackedQuantScratch() {
@@ -1373,6 +1614,8 @@ Lin WeightLoader::pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out,
   L.q = m_->alloc<uint8_t>(rows * K / 2);
   L.s = m_->alloc<uint8_t>(rows * K / 16);
   L.rs = m_->alloc<float>(rows);
+  if (m_->slab_sink && m_->slab_sink->measure_only) return L;
+  const bool to_host = (m_->slab_sink && !m_->slab_sink->device);
 
   // Stream each tensor in bounded row chunks (~16 MiB float32 staging) directly into NVFP4 without
   // touching the packed weight cache or allocating full-matrix packed buffers alongside the output.
@@ -1381,6 +1624,7 @@ Lin WeightLoader::pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out,
   cudaStream_t st = staging_->st;
   const size_t kRun = std::max<size_t>(1, std::min<size_t>(1024, (size_t(16) << 20) / (K * sizeof(float))));
   packed_scratch_->ensure(kRun, max_row_bytes, max_row_scales, K, st);
+  if (to_host) staging_->ensure_quant_host_out(kRun * K / 2, kRun * K / 16, kRun);
   int* dids = packed_scratch_->dids;
   uint8_t* d_data = packed_scratch_->d_data;
   uint16_t* d_scales = packed_scratch_->d_scales;
@@ -1423,7 +1667,14 @@ Lin WeightLoader::pack_quantize_nvfp4(const std::vector<int>& ws, int* rows_out,
       const BlockMat chunk_bm{d_data, d_scales, dtype, int(n), false};
       embed_blocks(dids, chunk_bm, int(K), f32, int(n), st);
       rows_to_bf16(f32, int(K), int(n), int(K), b16, st);
-      quantize_nvfp4(b16, int(n), int(K), L.q + dst_row * K / 2, L.s + dst_row * K / 16, L.rs + dst_row, st);
+      if (to_host) {
+        quantize_nvfp4(b16, int(n), int(K), staging_->d_qout_data, staging_->d_qout_scales, staging_->d_qout_rs, st);
+        CK(cudaMemcpyAsync(L.q + dst_row * K / 2, staging_->d_qout_data, n * K / 2, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(L.s + dst_row * K / 16, staging_->d_qout_scales, n * K / 16, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(L.rs + dst_row, staging_->d_qout_rs, n * sizeof(float), cudaMemcpyDeviceToHost, st));
+      } else {
+        quantize_nvfp4(b16, int(n), int(K), L.q + dst_row * K / 2, L.s + dst_row * K / 16, L.rs + dst_row, st);
+      }
       CK(cudaStreamSynchronize(st));
       dst_row += n;
     }
@@ -1500,13 +1751,16 @@ Lin WeightLoader::lin_stack_quant(const std::vector<int>& ws, DraftQuant q, int*
     L.blk = {BlockMat{q8_payload, q8_scales, FLYX_DT_GGML_Q8_0, int(rows), true}};
   }
 
-  quantize_rows(ws, orders, q, q8_payload, q8_scales, L.q, L.s, L.rs);
+  if (!(m_->slab_sink && m_->slab_sink->measure_only))
+    quantize_rows(ws, orders, q, q8_payload, q8_scales, L.q, L.s, L.rs);
   if (rows_out) *rows_out = int(rows);
   return L;
 }
 
 void WeightLoader::quantize_rows(const std::vector<int>& ws, const std::vector<RowOrder>& orders, DraftQuant q,
                                  uint8_t* q8_payload, uint16_t* q8_scales, uint8_t* fq, uint8_t* fs, float* frs) {
+  if (m_->slab_sink && m_->slab_sink->measure_only) return;
+  const bool to_host = (m_->slab_sink && !m_->slab_sink->device);
   const size_t K = size_t(t(ws[0])->shape[1]);
   const size_t row_bytes = quant_row_bytes(K, t(ws[0])->name);
   if (!staging_) staging_ = std::make_unique<LoadStaging>();
@@ -1514,6 +1768,10 @@ void WeightLoader::quantize_rows(const std::vector<int>& ws, const std::vector<R
   S.ensure_quant_staging(row_bytes);
   const size_t stage_cap = std::min(LoadStaging::kBytes, S.d_quant_bytes);
   const size_t chunk = stage_cap / row_bytes;
+  if (to_host) {
+    if (q == DraftQuant::kNvfp4) S.ensure_quant_host_out(chunk * K / 2, chunk * K / 16, chunk);
+    else S.ensure_quant_host_out(chunk * K, chunk * (K / 32) * sizeof(uint16_t), 0);
+  }
   constexpr size_t kStripe = size_t(1) << 20;
 
   size_t r_out = 0;
@@ -1555,7 +1813,21 @@ void WeightLoader::quantize_rows(const std::vector<int>& ws, const std::vector<R
         });
       }
       CK(cudaMemcpyAsync(S.d_quant[b], hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
-      if (q == DraftQuant::kNvfp4) {
+      if (to_host) {
+        if (q == DraftQuant::kNvfp4) {
+          quantize_nvfp4(S.d_quant[b], int(nr), int(K), S.d_qout_data, S.d_qout_scales, S.d_qout_rs, S.st);
+          CK(cudaMemcpyAsync(fq + (r_out + r0) * K / 2, S.d_qout_data, nr * K / 2, cudaMemcpyDeviceToHost, S.st));
+          CK(cudaMemcpyAsync(fs + (r_out + r0) * K / 16, S.d_qout_scales, nr * K / 16, cudaMemcpyDeviceToHost, S.st));
+          CK(cudaMemcpyAsync(frs + (r_out + r0), S.d_qout_rs, nr * sizeof(float), cudaMemcpyDeviceToHost, S.st));
+        } else {
+          quantize_q8_0(S.d_quant[b], int(nr), int(K), S.d_qout_data,
+                        reinterpret_cast<uint16_t*>(S.d_qout_scales), S.st);
+          CK(cudaMemcpyAsync(q8_payload + (r_out + r0) * K, S.d_qout_data, nr * K, cudaMemcpyDeviceToHost, S.st));
+          CK(cudaMemcpyAsync(q8_scales + (r_out + r0) * (K / 32), S.d_qout_scales,
+                             nr * (K / 32) * sizeof(uint16_t), cudaMemcpyDeviceToHost, S.st));
+        }
+        CK(cudaStreamSynchronize(S.st));
+      } else if (q == DraftQuant::kNvfp4) {
         quantize_nvfp4(S.d_quant[b], int(nr), int(K), fq + (r_out + r0) * K / 2, fs + (r_out + r0) * K / 16,
                        frs + (r_out + r0), S.st);
       } else {
@@ -1586,6 +1858,12 @@ RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
   const auto* v = t(w);
   if (v->ndim != 2) throw std::runtime_error(std::string(v->name) + ": not a matrix");
   const size_t n = numel(v);
+  if (m_->slab_sink && m_->slab_sink->measure_only) {
+    // Upper bound without reading tensor data (round_weight stores float32 unless all values are exact bf16).
+    RoundWeight weight;
+    weight.f32 = m_->alloc<float>(n);
+    return dense_.round_weights[w] = weight;
+  }
   std::vector<float> decoded;
   const void* values = v->data;
   if (v->dtype != FLYX_DT_F32) {
@@ -1596,7 +1874,7 @@ RoundWeight WeightLoader::round_weight(int w, const bf16* prefill) {
   bool has_nan = false;
   if (!all_exact_bf16(values, n, &has_nan)) {
     float* p = m_->alloc<float>(n);
-    CK(cudaMemcpy(p, values, n * sizeof(float), cudaMemcpyHostToDevice));
+    copy_to_dst(p, values, n * sizeof(float));
     weight.f32 = p;
   } else if (prefill && !has_nan) {
     weight.b16 = prefill;
@@ -1621,10 +1899,16 @@ Lin WeightLoader::lin_f32(int w) {
 
 float* WeightLoader::vec(int w) {
   if (auto it = dense_.vecs.find(w); it != dense_.vecs.end()) return it->second;
+  if (m_->slab_sink && m_->slab_sink->measure_only) return dense_.vecs[w] = m_->alloc<float>(numel(t(w)));
   return dense_.vecs[w] = put(host_f32(w));
 }
 
 float* WeightLoader::vecs(const std::vector<int>& ws) {
+  if (m_->slab_sink && m_->slab_sink->measure_only) {
+    size_t total = 0;
+    for (int w : ws) total += numel(t(w));
+    return m_->alloc<float>(total);
+  }
   std::vector<float> all;
   for (int w : ws) {
     auto h = host_f32(w);
@@ -1635,7 +1919,7 @@ float* WeightLoader::vecs(const std::vector<int>& ws) {
 
 float* WeightLoader::put(const std::vector<float>& values) {
   float* p = m_->alloc<float>(values.size());
-  CK(cudaMemcpy(p, values.data(), values.size() * 4, cudaMemcpyHostToDevice));
+  copy_to_dst(p, values.data(), values.size() * 4);
   return p;
 }
 
@@ -2000,12 +2284,14 @@ BlockMat WeightLoader::pack_run(const std::vector<int>& ws, const std::vector<Ro
   for (int w : ws)
     if (weights_[w].activations != weights_[ws[0]].activations)
       throw std::runtime_error(std::string(t(w)->name) + ": a run of packed tensors differs in how it rounds inputs");
-  auto* data = host ? m_->host_alloc<uint8_t>(total * row_bytes) : m_->alloc<uint8_t>(total * row_bytes);
-  auto* scales = host ? m_->host_alloc<uint16_t>(total * row_scales) : m_->alloc<uint16_t>(total * row_scales);
+  const bool use_slab = (m_->slab_sink != nullptr);
+  const bool to_host = host || (use_slab && !m_->slab_sink->device);
+  auto* data = (host && !use_slab) ? m_->host_alloc<uint8_t>(total * row_bytes) : m_->alloc<uint8_t>(total * row_bytes);
+  auto* scales = (host && !use_slab) ? m_->host_alloc<uint16_t>(total * row_scales) : m_->alloc<uint16_t>(total * row_scales);
   size_t r_first = 0;
   for (size_t i = 0; i < ws.size(); ++i) {
     pack_rows(ws[i], i < orders.size() ? orders[i] : RowOrder{}, data + r_first * row_bytes,
-              scales + r_first * row_scales, host);
+              scales + r_first * row_scales, to_host);
     r_first += size_t(t(ws[i])->shape[0]);
   }
   return block_mat(data, scales, first->dtype, int(total), weights_[ws[0]].activations);
@@ -2031,10 +2317,50 @@ LoadStaging::LoadStaging() {
 
 LoadStaging::~LoadStaging() {
   if (st) cudaStreamSynchronize(st);
+  if (gains_buf) cudaFreeHost(gains_buf);
+  if (d_qout_data) cudaFree(d_qout_data);
+  if (d_qout_scales) cudaFree(d_qout_scales);
+  if (d_qout_rs) cudaFree(d_qout_rs);
   for (int i = 0; i < 2; ++i) {
     if (d_quant[i]) cudaFree(d_quant[i]);
   }
   if (st) cudaStreamDestroy(st);
+}
+
+void LoadStaging::ensure_quant_host_out(size_t data_bytes, size_t scales_bytes, size_t rs_elems) {
+  auto grow = [&](auto*& ptr, size_t& cap, size_t need) {
+    if (need <= cap) return;
+    if (st) CK(cudaStreamSynchronize(st));
+    if (ptr) {
+      cudaFree(ptr);
+      ptr = nullptr;
+      cap = 0;
+    }
+    ptr = static_cast<std::remove_reference_t<decltype(ptr)>>(device_malloc(need * sizeof(*ptr)));
+    cap = need;
+  };
+  grow(d_qout_data, d_qout_data_cap, data_bytes);
+  grow(d_qout_scales, d_qout_scales_cap, scales_bytes);
+  grow(d_qout_rs, d_qout_rs_cap, rs_elems);
+}
+
+const float* LoadStaging::stage_gains(const float* src, size_t count) {
+  if (count == 0) return nullptr;
+  if (!gains_buf || count > gains_cap) {
+    if (st) CK(cudaStreamSynchronize(st));
+    if (gains_buf) cudaFreeHost(gains_buf);
+    gains_buf = nullptr;
+    gains_cap = std::max<size_t>(size_t(65536), count);
+    gains_off = 0;
+    CK(cudaHostAlloc(&gains_buf, gains_cap * sizeof(float), cudaHostAllocDefault));
+  } else if (gains_off + count > gains_cap) {
+    if (st) CK(cudaStreamSynchronize(st));
+    gains_off = 0;
+  }
+  float* dst = gains_buf + gains_off;
+  std::memcpy(dst, src, count * sizeof(float));
+  gains_off += count;
+  return dst;
 }
 
 void LoadStaging::ensure_quant_staging(size_t min_bytes) {
@@ -2072,6 +2398,7 @@ void LoadStaging::ensure_quant_staging(size_t min_bytes) {
 // staging buffer whose copy to the device runs while the next buffer is laid out.
 void WeightLoader::pack_rows(int w, const RowOrder& order, uint8_t* data, uint16_t* scales, bool host) {
   const auto* v = t(w);
+  if (m_->slab_sink && m_->slab_sink->measure_only) return;
   const BlockLayout l = blocks_layout(v->dtype);
   const size_t rows = size_t(v->shape[0]), per_row = size_t(v->shape[1]) / size_t(l.values);
   const size_t row_bytes = per_row * size_t(l.stride), row_scales = per_row * size_t(l.scales);

@@ -906,6 +906,7 @@ const std::vector<OptionSpec>& option_specs() {
       flag_opt("copy_calendar", &BackendOptions::copy_calendar),
       flag_opt("strata_copy_timing", &BackendOptions::strata_copy_timing),
       flag_opt("wddm_budget", &BackendOptions::wddm_budget),
+      flag_opt("paged_skeleton", &BackendOptions::paged_skeleton),
       whole_opt("copy_lead", &BackendOptions::copy_lead),
       whole_opt("copy_dma_us", &BackendOptions::copy_dma_us),
       whole_opt("ple_io_depth", &BackendOptions::ple_io_depth),
@@ -1455,8 +1456,18 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     // Draft-only experts held in fewer bits: everything below (the estimate, the plan, bind) reads their new views.
     try {
       auto de = std::make_shared<DraftExperts>();
+      BackendOptions de_opt = resolved;
+      if (resolved.paged_skeleton && resolved.draft_experts < 0) {
+        uint64_t raw_weights = 0;
+        for (int i = 0; i < desc->n_weights; ++i)
+          if (desc->weights[i].t) raw_weights += desc->weights[i].t->nbytes;
+        size_t free_b = 0, total_b = 0;
+        const bool ok_mem = gpu_memory(&free_b, &total_b);
+        cudaGetLastError();
+        if (ok_mem && (raw_weights >= free_b || free_b - raw_weights < (uint64_t(2) << 30))) de_opt.gpu_experts = 0;
+      }
       const double t0 = load_clock();
-      if (draft_experts(*desc, resolved, true, de.get())) {
+      if (draft_experts(*desc, de_opt, true, de.get())) {
         desc = &de->desc;
         if (opts && opts->verbose)
           std::fprintf(stderr,
@@ -1509,15 +1520,27 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
             cudaGetLastError();
             free_b = total_b = 0;
           }
-          flyx_load_estimate estimate{};
-          flyx_dense_stream_estimate dense{};
-          const int rc = exact && free_pinned_ram_bytes
-                             ? estimate_load_layout_with_pinned_room(desc, exact, free_b, total_b,
-                                                                     *free_pinned_ram_bytes, &estimate, &dense)
-                             : exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
-                                     : estimate_load(desc, opts, free_b, total_b, &estimate);
-          if (rc != 0) return rc;
-          ple_placement = estimate.ple_placement;
+          if (resolved.paged_skeleton) {
+            uint64_t raw_weights = 0;
+            for (int w = 0; w < desc->n_weights; ++w)
+              if (desc->weights[w].t) raw_weights += desc->weights[w].t->nbytes;
+            const flyx_tensor_view* pt = desc->weights[desc->blocks[i].ple.table].t;
+            const bool file_backed = pt && pt->read_at != nullptr;
+            if (free_b > raw_weights && free_b - raw_weights >= (uint64_t(4) << 30))
+              ple_placement = FLYX_PLE_GPU;
+            else
+              ple_placement = file_backed ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+          } else {
+            flyx_load_estimate estimate{};
+            flyx_dense_stream_estimate dense{};
+            const int rc = exact && free_pinned_ram_bytes
+                               ? estimate_load_layout_with_pinned_room(desc, exact, free_b, total_b,
+                                                                       *free_pinned_ram_bytes, &estimate, &dense)
+                               : exact ? estimate_load_layout(desc, exact, free_b, total_b, &estimate, &dense)
+                                       : estimate_load(desc, opts, free_b, total_b, &estimate);
+            if (rc != 0) return rc;
+            ple_placement = estimate.ple_placement;
+          }
         }
         ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         break;
@@ -1589,7 +1612,10 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
         ~Reads() { m->file_reads = nullptr; }
       } reads{m.get()};
       m->file_reads = opts ? opts->file_reads : nullptr;
-      bind(m.get(), *desc, &load_times, free_pinned_ram_bytes);
+      if (m->opt.paged_skeleton)
+        bind_skeleton(m.get(), *desc, free_pinned_ram_bytes);
+      else
+        bind(m.get(), *desc, &load_times, free_pinned_ram_bytes);
     }
     t[2] = load_clock();
     if (m->verbose)  // the bf16 residual (residual16): a stack of W4A4 residual adds and no adapters
@@ -1598,19 +1624,21 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     std::string why;
     for (const Block& b : m->blocks)
       if (!supported(m.get(), b, &why)) return fail(why);
-    make_draft_weights(m.get());
+    if (!m->skeleton_mode) make_draft_weights(m.get());
     t[3] = load_clock();
     settle_rows(m.get(), *desc);
     init_qsa_stage_shape(m.get());
     // The buffers rounds need, before the copies of the head kept only for speed: those take what room is left
     // (device_malloc) and go without where none is.
     if (!m->offload || m->offload->allows_batched_rounds() ||
-        (!m->opt.layer_residency.empty() && !m->offload->experts()))
+        ((m->skeleton_mode || !m->opt.layer_residency.empty()) && !m->offload->experts()))
       alloc_batch(m.get());  // a different residency can enable batching on this same model
     CK(create_event_flags(&m->prefill_ev, cudaEventDisableTiming));
     t[4] = load_clock();
-    make_head_fp8(m.get());
-    make_head_w12(m.get());
+    if (!m->skeleton_mode) {
+      make_head_fp8(m.get());
+      make_head_w12(m.get());
+    }
     CK(cudaDeviceSynchronize());
     const double head_done = load_clock();
     double seq_size_s = 0.0, cache_pages_s = 0.0;
@@ -2030,8 +2058,10 @@ int layer_ready(flyx_bmodel* m, int32_t layer) {
     } else if (const auto* mlp = std::get_if<MlpBlock>(&blk)) {
       if (!lin_ready(mlp->w_gu) || !lin_ready(mlp->w_down)) return 0;
     } else if (const auto* moe = std::get_if<MoeBlock>(&blk)) {
-      const bool gu_ok = exp_ready(moe->gate_up) || moe->mapped != nullptr || moe->cold_gu != nullptr;
-      const bool dn_ok = exp_ready(moe->down) || moe->mapped != nullptr || moe->cold_down != nullptr;
+      const bool gu_ok = exp_ready(moe->gate_up) || moe->mapped != nullptr || moe->cold_gu != nullptr ||
+                         !moe->paged_groups.empty() || moe->described_experts != nullptr;
+      const bool dn_ok = exp_ready(moe->down) || moe->mapped != nullptr || moe->cold_down != nullptr ||
+                         !moe->paged_groups.empty() || moe->described_experts != nullptr;
       if (!lin_ready(moe->router) || !gu_ok || !dn_ok) return 0;
     }
   }
@@ -2074,6 +2104,9 @@ int opened_expert_split(flyx_bmodel* m, int32_t* out, uint32_t count) {
       if (!moe) continue;
       if (moe->mapped && moe->mapped->deferred && moe->paged_groups.empty()) {
         out[l] = moe->mapped->deferred_resident;
+        pending = true;
+      } else if (m->skeleton_mode && moe->described_experts && moe->paged_groups.empty()) {
+        out[l] = 0;
         pending = true;
       } else {
         out[l] = observed_moe_experts(m, *moe);
@@ -2209,6 +2242,13 @@ int residency_abilities(flyx_bmodel* m, flyx_residency_abilities* out) {
       out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] =
           m->offload->maps_experts() && m->offload->mapped_experts().allows_exact_moves();
     }
+  } else if (m->skeleton_mode && !m->residency_failed && paged::has_paged_weights(m)) {
+    const auto cur = paged::read_paged_weight_residency(m);
+    out->layer_count = uint32_t(cur.size());
+    out->can_move_at_runtime[FLYX_WEIGHT_EMBED] = m->can_place_embed;
+    out->can_move_at_runtime[FLYX_WEIGHT_DENSE_LAYER] = m->can_place_dense_layers;
+    out->can_move_at_runtime[FLYX_WEIGHT_HEAD] = true;
+    out->can_move_at_runtime[FLYX_WEIGHT_ROUTED_EXPERT] = m->can_place_experts;
   }
   return 0;
 }
@@ -2237,7 +2277,15 @@ int layer_residency(flyx_bmodel* m, const flyx_layer_residency* target, uint32_t
   if (device_lost()) return fail_device_lost();
   std::unique_lock lock(m->residency_mu);
   auto* ring = movable_layers(m);
-  if (!ring) return 2;
+  if (!ring) {
+    if (!target && m->skeleton_mode && paged::has_paged_weights(m)) {
+      const auto current = paged::read_paged_weight_residency(m);
+      if (count != current.size()) return fail("layer_residency: wrong layer count");
+      std::copy(current.begin(), current.end(), observed);
+      return 0;
+    }
+    return 2;
+  }
   if (m->residency_failed) return fail("layer_residency: previous driver failure quarantined this model");
   const auto& layers = ring->weight_layers();
   if (count != layers.size()) return fail("layer_residency: wrong layer count");

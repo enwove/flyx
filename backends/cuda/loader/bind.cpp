@@ -96,11 +96,7 @@ void say_whole(const std::string& text) {
   if (said.insert(text).second) std::fprintf(stderr, "flyx-cuda: %s\n", text.c_str());
 }
 
-// The state indices of the description -> this backend's tables.
-struct StateMap {
-  std::vector<int> kv, gdn, sconv, index;  // per description state: index in StateTable::kv / ::gdn / ::sconv, else -1
-  std::vector<bool> ring, canvas;
-};
+// StateMap is declared in loader.h.
 
 StateMap bind_states(flyx_bmodel* m, const flyx_model_desc& d) {
   StateMap sm;
@@ -316,6 +312,13 @@ struct AdapterCarve {
     if (const Key k = key(parts); k.empty() || sized.insert(k).second) left += piece(parts);
   }
   bf16* take(WeightLoader& L, const AdapterPiece& parts) {
+    if (L.model()->slab_sink && L.model()->slab_sink->measure_only) return nullptr;
+    struct SuspendSlab {
+      flyx_bmodel* m;
+      SlabSink* saved;
+      explicit SuspendSlab(flyx_bmodel* model) : m(model), saved(model->slab_sink) { m->slab_sink = nullptr; }
+      ~SuspendSlab() { m->slab_sink = saved; }
+    } suspend_slab(L.model());
     const Key k = key(parts);
     if (const auto it = taken.find(k); !k.empty() && it != taken.end()) return it->second;
     const size_t n = piece(parts);
@@ -491,10 +494,12 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
     expect(b.rot_dim > 0 && b.rot_dim <= b.head_dim && b.rot_dim % 2 == 0 && b.mrope_section[0] == 0 &&
                b.mrope_section[1] == 0 && b.mrope_section[2] == 0 && !a.yarn.active(),
            "proportional rotary over more dims than the head's, with 3D sections or with YaRN");
-    std::vector<double> inv(size_t(b.head_dim / 2));
-    flyx::ops::proportional_inv_freq(b.theta, b.head_dim, b.rot_dim, inv.data());
-    double* tab = L.model()->alloc<double>(inv.size());
-    CK(cudaMemcpy(tab, inv.data(), inv.size() * sizeof(double), cudaMemcpyHostToDevice));
+    double* tab = L.model()->alloc<double>(size_t(b.head_dim / 2));
+    if (!(L.model()->slab_sink && L.model()->slab_sink->measure_only)) {
+      std::vector<double> inv(size_t(b.head_dim / 2));
+      flyx::ops::proportional_inv_freq(b.theta, b.head_dim, b.rot_dim, inv.data());
+      L.copy_to_dst(tab, inv.data(), inv.size() * sizeof(double));
+    }
     a.rope = tab;
     a.rot = b.head_dim;  // attn_prep turns the whole head's pairs, by the table
   } else {
@@ -556,14 +561,18 @@ AttnBlock attention(WeightLoader& L, const flyx_attn_block& b, const StateMap& s
   expect((b.q_b >= 0) == (b.k_b >= 0) && (b.k_b >= 0) == (b.v_b >= 0) && (b.q_b < 0 || !a.gate),
          "an attention block's q, k and v biases: all three or none, never with an output gate");
   if (b.q_b >= 0) {  // stacked as w_in's rows
-    std::vector<float> qkv;
-    for (int w : {b.q_b, b.k_b, b.v_b}) {
-      const std::vector<float> v = L.host_f32(w);
-      qkv.insert(qkv.end(), v.begin(), v.end());
+    if (L.model()->slab_sink && L.model()->slab_sink->measure_only) {
+      a.qkv_b = L.model()->alloc<float>(size_t(a.n_in()));
+    } else {
+      std::vector<float> qkv;
+      for (int w : {b.q_b, b.k_b, b.v_b}) {
+        const std::vector<float> v = L.host_f32(w);
+        qkv.insert(qkv.end(), v.begin(), v.end());
+      }
+      expect(int(qkv.size()) == a.n_in(), "an attention block's q|k|v biases do not match its rows");
+      a.qkv_b = L.model()->alloc<float>(qkv.size());
+      L.copy_to_dst(a.qkv_b, qkv.data(), qkv.size() * sizeof(float));
     }
-    expect(int(qkv.size()) == a.n_in(), "an attention block's q|k|v biases do not match its rows");
-    a.qkv_b = L.model()->alloc<float>(qkv.size());
-    CK(cudaMemcpy(a.qkv_b, qkv.data(), qkv.size() * sizeof(float), cudaMemcpyHostToDevice));
   }
   if (b.o_b >= 0) a.o_b = L.vec(b.o_b);
   if (b.sinks >= 0) {
@@ -619,12 +628,16 @@ GdnBlock gdn(WeightLoader& L, const flyx_gdn_block& b, const StateMap& sm, Adapt
   g.w_out = L.lin(b.out);
   g.conv_w = L.vec(b.conv_w);
   if (b.decay == FLYX_GDN_DECAY_NEG_EXP) {  // the kernels take A_log: the file has -exp(A_log)
-    std::vector<float> a = L.host_f32(b.A_log);
-    for (float& v : a) {
-      expect(v < 0.f && std::isfinite(v), "GDN decay -exp(A_log) must be negative");
-      v = float(std::log(-double(v)));
+    if (L.model()->slab_sink && L.model()->slab_sink->measure_only) {
+      g.A_log = L.model()->alloc<float>(WeightLoader::numel(L.t(b.A_log)));
+    } else {
+      std::vector<float> a = L.host_f32(b.A_log);
+      for (float& v : a) {
+        expect(v < 0.f && std::isfinite(v), "GDN decay -exp(A_log) must be negative");
+        v = float(std::log(-double(v)));
+      }
+      g.A_log = L.put(a);
     }
-    g.A_log = L.put(a);
   } else {
     g.A_log = L.vec(b.A_log);
   }
@@ -858,13 +871,16 @@ DFlashLayer dspine_layer(WeightLoader& L, const flyx_dspine_layer_block& b, Draf
 
 // A [rows, cols] matrix transposed, [cols, rows] bf16 on the device (from bf16 values: no rounding).
 bf16* transposed(WeightLoader& L, int w, int rows, int cols) {
+  if (L.model()->slab_sink && L.model()->slab_sink->measure_only) {
+    return L.model()->alloc<bf16>(size_t(rows) * size_t(cols));
+  }
   const std::vector<float> f = L.host_f32(w);
   expect(f.size() == size_t(rows) * size_t(cols), "a matrix to transpose of another size");
   std::vector<uint16_t> t(f.size());
   for (int r = 0; r < rows; ++r)
     for (int c = 0; c < cols; ++c) t[size_t(c) * rows + r] = float_to_bf16(f[size_t(r) * cols + c]);  // exact
   bf16* out = L.model()->alloc<bf16>(t.size());
-  CK(cudaMemcpy(out, t.data(), t.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+  L.copy_to_dst(out, t.data(), t.size() * sizeof(uint16_t));
   return out;
 }
 
@@ -1165,7 +1181,10 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   if (b.router_logit_b >= 0) f.router_logit_b = L.vec(b.router_logit_b);
   expect((b.gate_up >= 0) != (b.gate >= 0) && (b.gate >= 0) == (b.up >= 0),
          "an MoE block names its gate and up fused or apart, one way");
-  const bool mapped = plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
+  const bool slab = L.model()->slab_sink != nullptr;
+  const bool measure_only = slab && L.model()->slab_sink->measure_only;
+  const bool mapped =
+      !slab && !plan.mapped_experts.empty() && plan.mapped_experts[size_t(b.gate_up >= 0 ? b.gate_up : b.gate)];
   const size_t E = size_t(b.n_experts), I = size_t(b.inter), H = size_t(b.hidden);
   // Gate and up apart with per-expert scales of their own (GGML's NVFP4 experts), stacked into one GEMM: under
   // gate's, each expert's routed weight times up's over gate's, as SiLU(gate) up and GELU(gate) up are linear in up.
@@ -1186,12 +1205,14 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   std::vector<float> gu_b;  // an expert's gate then up biases, as its fused rows
   if (b.gate_b >= 0 || b.up_b >= 0) {
     expect(b.gate_up < 0, "biases on an MoE block's fused gate|up");
-    gu_b.assign(E * 2 * I, 0.f);
-    for (auto [w, off] : {std::pair{b.gate_b, size_t(0)}, {b.up_b, I}}) {
-      if (w < 0) continue;
-      const std::vector<float> v = L.host_f32(w);
-      expect(v.size() == E * I, "an MoE block's gate or up biases are not [E, I]");
-      for (size_t e = 0; e < E; ++e) std::copy_n(v.data() + e * I, I, gu_b.data() + e * 2 * I + off);
+    if (!measure_only) {
+      gu_b.assign(E * 2 * I, 0.f);
+      for (auto [w, off] : {std::pair{b.gate_b, size_t(0)}, {b.up_b, I}}) {
+        if (w < 0) continue;
+        const std::vector<float> v = L.host_f32(w);
+        expect(v.size() == E * I, "an MoE block's gate or up biases are not [E, I]");
+        for (size_t e = 0; e < E; ++e) std::copy_n(v.data() + e * I, I, gu_b.data() + e * 2 * I + off);
+      }
     }
   }
   if (b.down_b >= 0) {
@@ -1215,24 +1236,28 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
         for (size_t slot = 0; slot < E; ++slot)
           std::copy_n(v.data() + size_t(order[slot]) * row, row, placed.data() + slot * row);
       }
-      CK(cudaMemcpy(rows, placed.empty() ? v.data() : placed.data(), bytes, cudaMemcpyHostToDevice));
+      L.copy_to_dst(rows, placed.empty() ? v.data() : placed.data(), bytes);
       return rows;
     };
-    if (!gu_b.empty()) f.act.bias = mapped ? beside(gu_b, gate_rows) : L.put(gu_b);
+    if (b.gate_b >= 0 || b.up_b >= 0) {
+      if (measure_only) f.act.bias = L.model()->alloc<float>(E * 2 * I);
+      else if (!gu_b.empty()) f.act.bias = mapped ? beside(gu_b, gate_rows) : L.put(gu_b);
+    }
     if (b.down_b >= 0) f.down_b = mapped ? beside(L.host_f32(b.down_b), b.down) : L.vec(b.down_b);
   };
   f.separate_gate_up = b.separate_gate_up != 0;
   const int gate = b.gate_up >= 0 ? b.gate_up : b.gate;
-  if (mapped && plan.movable_experts[gate]) {
+  if (mapped && !plan.movable_experts.empty() && plan.movable_experts[gate]) {
     auto& pages = L.model()->offload->mapped_experts();
     pages.describe_move_step(gate, b.expert_residency_step);
     pages.describe_move_step(b.down, b.expert_residency_step);
     if (f.separate_gate_up) pages.describe_move_step(b.up, b.expert_residency_step);
   }
   if (deferred) {
-    // expert_pack=publish (deferred_moe_layer): the matrices expert_mat would make, holding nothing; their weights
-    // noted as the block's (t(): asked, and trimmed from the working set as read ones are, though none is read here).
-    expect(mapped && plan.movable_experts[gate], "a deferred MoE layer off movable mapped pages");
+    // expert_pack=publish (deferred_moe_layer) or paged_skeleton (SlabSink): the matrices expert_mat would make,
+    // holding nothing; their weights noted as the block's (t(): asked, and trimmed from the working set as read ones
+    // are, though none is read here).
+    if (!slab) expect(mapped && plan.movable_experts[gate], "a deferred MoE layer off movable mapped pages");
     if (f.separate_gate_up)
       expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU),
              "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -1243,6 +1268,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
     f.gate_up = describe(deferred->gate_up);
     if (f.separate_gate_up) f.up = describe(deferred->up);
     f.down = describe(deferred->down);
+    if (slab) f.described_experts = deferred;
   } else if (f.separate_gate_up) {
     expect(b.gate >= 0 && (b.act == FLYX_MOE_SWIGLU || b.act == FLYX_MOE_SITU) && b.gate_b < 0 && b.up_b < 0,
            "an MoE block's separately run gate and up: SwiGLU or SiTU without biases");
@@ -1275,7 +1301,7 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
                           plan.layer_max_stride[size_t(b.down)]);
     biases(b.gate);
   }
-  bind_mapped_moe(L, b, plan, &f, deferred);
+  if (!slab && !plan.mapped_experts.empty()) bind_mapped_moe(L, b, plan, &f, deferred);
   // NVFP4 rounds on Q8 inputs use the block kernels even when every weight in the file is
   // stored in native planes. Their first call may be inside adaptive graph capture, where
   // the table upload is forbidden. Deferred projections have no data pointers until publish.
@@ -1341,31 +1367,37 @@ MoeBlock moe(WeightLoader& L, const flyx_moe_block& b, const StateMap& sm, const
   }
   if (b.has_router_norm) {  // its norm's weight, its scale and router_mul in one weight of the router's norm
     expect(b.router_norm.w >= 0 || b.router_norm.offset == 0.0, "a weightless router norm with an offset");
-    std::vector<float> w(H, 1.f);
-    if (b.router_norm.w >= 0) {
-      const std::vector<float> v = L.host_f32(b.router_norm.w);
-      expect(v.size() == H, "an MoE block's router norm is not [H]");
-      for (size_t c = 0; c < H; ++c) w[c] = float(b.router_norm.offset) + v[c];
-    }
-    if (b.router_in >= 0) {
-      const std::vector<float> v = L.host_f32(b.router_in);
-      expect(v.size() == H, "an MoE block's router scale is not [H]");
-      for (size_t c = 0; c < H; ++c) w[c] *= v[c];
-    }
-    if (b.router_mul != 0.f)
-      for (float& x : w) x *= b.router_mul;
     f.router_in = L.model()->alloc<float>(H);
-    CK(cudaMemcpy(f.router_in, w.data(), H * sizeof(float), cudaMemcpyHostToDevice));
+    if (!measure_only) {
+      std::vector<float> w(H, 1.f);
+      if (b.router_norm.w >= 0) {
+        const std::vector<float> v = L.host_f32(b.router_norm.w);
+        expect(v.size() == H, "an MoE block's router norm is not [H]");
+        for (size_t c = 0; c < H; ++c) w[c] = float(b.router_norm.offset) + v[c];
+      }
+      if (b.router_in >= 0) {
+        const std::vector<float> v = L.host_f32(b.router_in);
+        expect(v.size() == H, "an MoE block's router scale is not [H]");
+        for (size_t c = 0; c < H; ++c) w[c] *= v[c];
+      }
+      if (b.router_mul != 0.f)
+        for (float& x : w) x *= b.router_mul;
+      L.copy_to_dst(f.router_in, w.data(), H * sizeof(float));
+    }
     f.router_eps = float(b.router_norm.eps);
   }
   if (b.has_expert_scale || !up_over_gate.empty()) {
-    std::vector<float> s(E, 1.f);
-    if (b.has_expert_scale) {
-      s = L.host_f32(b.expert_scale);
-      expect(s.size() == E, "an MoE block's expert scales are not [E]");
+    if (measure_only) {
+      f.expert_scale = L.model()->alloc<float>(E);
+    } else {
+      std::vector<float> s(E, 1.f);
+      if (b.has_expert_scale) {
+        s = L.host_f32(b.expert_scale);
+        expect(s.size() == E, "an MoE block's expert scales are not [E]");
+      }
+      for (size_t e = 0; e < up_over_gate.size(); ++e) s[e] *= up_over_gate[e];
+      f.expert_scale = L.put(s);
     }
-    for (size_t e = 0; e < up_over_gate.size(); ++e) s[e] *= up_over_gate[e];
-    f.expert_scale = L.put(s);
   }
   f.lora = moe_lora(L, b, carve);
   // Its adapters read the gate|up rows the GPU's expert GEMMs write: the CPU computes none of its experts
@@ -1776,11 +1808,7 @@ TargetQuant target_quant(const flyx_model_desc& d, const std::vector<char>& is_d
   return result;
 }
 
-// Each block family chooses its own precision beside a floating target. A packed target sets the precision
-// for all block drafters; an explicit draft_weights option overrides AUTO for every drafter, including MTP.
-struct DraftQuants {
-  DraftQuant mtp, dflash, dspine, dspark, eagle4;
-};
+// DraftQuants is declared in loader.h.
 
 // Under draft_weights=auto a sequential drafter with a width of its own (a kv-shared MTP block's hidden, beside its
 // target's) keeps its float linears as stored, beside any target, where it is this wide or narrower; a wider one
@@ -3212,7 +3240,7 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
             order[j] = int(v);
           }
           t.token_order = m->alloc<int>(order.size());
-          CK(cudaMemcpy(t.token_order, order.data(), order.size() * sizeof(int), cudaMemcpyHostToDevice));
+          L.copy_to_dst(t.token_order, order.data(), order.size() * sizeof(int));
         }
         expect(g.target_hidden == d.hidden && d.blocks[t.head].head.hidden == g.hidden &&
                    d.blocks[t.head].head.vocab == g.vocab,
@@ -3357,6 +3385,934 @@ void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times, std::optio
       times->file_bytes += streaming->times().file_bytes;
     }
   }
+}
+
+void SkeletonDataDeleter::operator()(SkeletonData* p) const noexcept { delete p; }
+
+Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_index, const StateMap& sm,
+                        const DraftQuants& dq, DraftQuant hc_dq, bool is_draft,
+                        const std::shared_ptr<const PagedExpertLayer>& deferred,
+                        const EmbedBlock* tied_embed_src, int tied_embed_weight,
+                        const PleBlock* existing_ple) {
+  flyx_bmodel* m = L.model();
+  const flyx_block& b = d.blocks[block_index];
+  AdapterCarve dummy_carve;
+  AdapterCarve& carve = (m->skeleton && m->skeleton->adapter_carve)
+                            ? *static_cast<AdapterCarve*>(m->skeleton->adapter_carve.get())
+                            : dummy_carve;
+  auto ref = [&](int owner, int j, int kind, const char* what) {
+    expect(j >= 0 && j < d.n_blocks && d.blocks[j].kind == kind,
+           "block " + std::to_string(owner) + " names no " + what + " block");
+    return j;
+  };
+  switch (b.kind) {
+    case FLYX_BLOCK_EMBED: {
+      EmbedBlock e;
+      e.hidden = b.embed.hidden;
+      e.vocab = b.embed.vocab;
+      e.has_norm = b.embed.has_norm != 0;
+      if (e.has_norm) e.norm = norm(L, b.embed.norm);
+      if (b.embed.scale > 0.f) e.scale = b.embed.scale;
+      expect(e.scale == 1.f || !e.has_norm, "an embedding scaled and normed");
+      e.host = false;
+      place_token_table(L, d, b.embed.table, e, "the embedding", /*movable=*/true);
+      return Block{std::move(e)};
+    }
+    case FLYX_BLOCK_HEAD: {
+      HeadBlock h;
+      h.hidden = b.head.hidden;
+      bool drafters_own = false;
+      for (int j = 0; j < d.n_blocks && !drafters_own; ++j)
+        drafters_own = d.blocks[j].kind == FLYX_BLOCK_KV_SHARED_MTP && d.blocks[j].kv_shared_mtp.head == block_index &&
+                       d.blocks[j].kv_shared_mtp.target_head != block_index;
+      expect(h.hidden == m->hidden || drafters_own, "head hidden width does not match model hidden width");
+      h.vocab = b.head.vocab_out > 0 ? b.head.vocab_out : b.head.vocab;
+      h.softcap = b.head.softcap;
+      h.norm = head_norm(L, b.head.norm);
+      if (tied_embed_src && tied_embed_weight >= 0 && b.head.w == tied_embed_weight) {
+        h.w = tied_embed_src->table;
+        h.wb = tied_embed_src->blk;
+        if (h.wb.data) h.wb.rows = h.vocab;
+      } else if (L.packable(b.head.w)) {
+        h.wb = L.pack(b.head.w);
+        h.wb.rows = h.vocab;
+      } else {
+        h.w = L.mat(b.head.w);
+      }
+      const int in = b.head.hidden, out = b.head.vocab;
+      h.lora = block_lora(L, &b.head.lora, 1, &in, &out, carve);
+      return Block{std::move(h)};
+    }
+    case FLYX_BLOCK_PLE: {
+      PleBlock p = existing_ple ? *existing_ple : PleBlock{};
+      if (!existing_ple) {
+        p.dims = b.ple;
+        p.state = state_of(sm.sconv, b.ple.state, "PLE");
+      }
+      p.key = L.lin(b.ple.key);
+      p.value = L.lin(b.ple.value);
+      p.nk = norm(L, b.ple.norm_key);
+      p.nq = norm(L, b.ple.norm_query);
+      p.nc = norm(L, b.ple.norm_conv);
+      p.conv = L.vec(b.ple.conv_w);
+      return Block{std::move(p)};
+    }
+    case FLYX_BLOCK_HC:
+      return Block{bind_hc(L, b.hc, hc_dq)};
+    case FLYX_BLOCK_ATTN: {
+      auto a = attention(L, b.attn, sm, carve, is_draft ? dq.mtp : DraftQuant::kNone);
+      if (!is_draft) m->states.kv.at(size_t(a.kv)).sparse = a.index_state >= 0;
+      return Block{std::move(a)};
+    }
+    case FLYX_BLOCK_GDN:
+      return Block{gdn(L, b.gdn, sm, carve)};
+    case FLYX_BLOCK_MLP:
+      return Block{mlp(L, b.mlp, carve, is_draft ? dq.mtp : DraftQuant::kNone, &d)};
+    case FLYX_BLOCK_REL_ATTN:
+      return Block{rel_attn(L, b.rel_attn, sm, carve)};
+    case FLYX_BLOCK_MOE: {
+      LoadLayout empty_plan{};
+      return Block{moe(L, b.moe, sm, empty_plan, carve, d, deferred)};
+    }
+    case FLYX_BLOCK_MTP: {
+      MtpBlock t;
+      t.embed = ref(block_index, b.mtp.embed, FLYX_BLOCK_EMBED, "embedding");
+      t.head = ref(block_index, b.mtp.head, FLYX_BLOCK_HEAD, "head");
+      t.attn = ref(block_index, b.mtp.attn, FLYX_BLOCK_ATTN, "attention");
+      expect(b.mtp.mlp >= 0 && b.mtp.mlp < d.n_blocks &&
+                 (d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MLP || d.blocks[b.mtp.mlp].kind == FLYX_BLOCK_MOE),
+             "block " + std::to_string(block_index) + " names no MLP or MoE block");
+      t.mlp = b.mtp.mlp;
+      if (b.mtp.has_hc) {
+        t.has_hc = true;
+        t.hc_attn = ref(block_index, b.mtp.hc_attn, FLYX_BLOCK_HC, "HC attn");
+        t.hc_ffn = ref(block_index, b.mtp.hc_ffn, FLYX_BLOCK_HC, "HC ffn");
+        t.hc_head = ref(block_index, b.mtp.hc_head, FLYX_BLOCK_HC, "HC head");
+      }
+      t.norm_emb = norm(L, b.mtp.norm_emb);
+      t.norm_hidden = norm(L, b.mtp.norm_hidden);
+      t.norm = b.mtp.norm.w >= 0 ? norm(L, b.mtp.norm) : Norm{nullptr, 0.f, float(b.mtp.norm.eps)};
+      t.fc = L.lin_quant(b.mtp.fc, dq.mtp);
+      return Block{std::move(t)};
+    }
+    case FLYX_BLOCK_DFLASH2: {
+      DFlashBlock f = dflash(L, d, b.dflash2, sm, dq.dflash);
+      if (size_t(block_index) < m->blocks.size())
+        if (const auto* prev = std::get_if<DFlashBlock>(&m->blocks[size_t(block_index)]))
+          f.feats_offset = prev->feats_offset;
+      return Block{std::move(f)};
+    }
+    case FLYX_BLOCK_DFLASH2_LAYER:
+      return Block{dflash_layer(L, b.dflash2_layer, dq.dflash)};
+    case FLYX_BLOCK_DSPARK: {
+      DSparkBlock f = dspark(L, d, b.dspark, sm);
+      if (size_t(block_index) < m->blocks.size())
+        if (const auto* prev = std::get_if<DSparkBlock>(&m->blocks[size_t(block_index)]))
+          f.feats_offset = prev->feats_offset;
+      return Block{std::move(f)};
+    }
+    case FLYX_BLOCK_DSPARK_LAYER:
+      return Block{dspark_layer(L, b.dspark_layer, sm, dq.dspark)};
+    case FLYX_BLOCK_DSPINE: {
+      DFlashBlock f = dspine(L, d, b.dspine, sm, dq.dspine);
+      if (size_t(block_index) < m->blocks.size())
+        if (const auto* prev = std::get_if<DFlashBlock>(&m->blocks[size_t(block_index)]))
+          f.feats_offset = prev->feats_offset;
+      return Block{std::move(f)};
+    }
+    case FLYX_BLOCK_DSPINE_LAYER:
+      return Block{dspine_layer(L, b.dspine_layer, dq.dspine)};
+    case FLYX_BLOCK_EAGLE4: {
+      Eagle4Block e = eagle4(L, d, b.eagle4, sm, dq.eagle4);
+      if (size_t(block_index) < m->blocks.size())
+        if (const auto* prev = std::get_if<Eagle4Block>(&m->blocks[size_t(block_index)]))
+          e.feats_offset = prev->feats_offset;
+      return Block{std::move(e)};
+    }
+    default:
+      throw std::runtime_error("bind_single_block: unsupported block kind " + std::to_string(b.kind));
+  }
+}
+
+void queue_block_dense_reads(WeightLoader& L, const flyx_model_desc& d, int block_index, bool to_host) {
+  if (!L.reads_file() || block_index < 0 || block_index >= d.n_blocks) return;
+  const flyx_block& b = d.blocks[block_index];
+  auto q = [&](int w) {
+    if (w >= 0) L.tensor_ahead(w, to_host);
+  };
+  switch (b.kind) {
+    case FLYX_BLOCK_EMBED: q(b.embed.table); break;
+    case FLYX_BLOCK_HEAD: q(b.head.w); break;
+    case FLYX_BLOCK_PLE: q(b.ple.key); q(b.ple.value); break;
+    case FLYX_BLOCK_HC:
+      if (b.hc.phase == FLYX_HC_MIX || b.hc.phase == FLYX_HC_COLLAPSE) {
+        q(b.hc.down);
+        if (b.hc.phase == FLYX_HC_MIX) q(b.hc.inject);
+        q(b.hc.up);
+      }
+      break;
+    case FLYX_BLOCK_ATTN:
+      q(b.attn.q); q(b.attn.k); q(b.attn.v); q(b.attn.o);
+      if (b.attn.has_indexer) { q(b.attn.index_q); q(b.attn.index_k); }
+      break;
+    case FLYX_BLOCK_GDN:
+      q(b.gdn.qkv); q(b.gdn.z); q(b.gdn.b); q(b.gdn.a); q(b.gdn.out);
+      break;
+    case FLYX_BLOCK_MLP:
+      q(b.mlp.gate); q(b.mlp.up); q(b.mlp.down);
+      if (b.mlp.has_per_layer) { q(b.mlp.per_layer_gate); q(b.mlp.per_layer_proj); }
+      break;
+    case FLYX_BLOCK_REL_ATTN:
+      q(b.rel_attn.q); q(b.rel_attn.gate); q(b.rel_attn.rel);
+      q(b.rel_attn.k); q(b.rel_attn.v); q(b.rel_attn.o);
+      break;
+    case FLYX_BLOCK_MOE:
+      q(b.moe.router);
+      if (b.moe.has_shared) { q(b.moe.shared_gate); q(b.moe.shared_up); q(b.moe.shared_down); }
+      if (b.moe.loop_rank > 0) { q(b.moe.loop_ctrl_down); q(b.moe.loop_ctrl_gain); q(b.moe.loop_ctrl_forget); }
+      break;
+    case FLYX_BLOCK_MTP: q(b.mtp.fc); break;
+    case FLYX_BLOCK_DFLASH2: q(b.dflash2.fc); q(b.dflash2.sel_hid); q(b.dflash2.sel_pred); q(b.dflash2.sel_succ); break;
+    case FLYX_BLOCK_DFLASH2_LAYER:
+      q(b.dflash2_layer.q); q(b.dflash2_layer.k); q(b.dflash2_layer.v); q(b.dflash2_layer.o);
+      q(b.dflash2_layer.gate); q(b.dflash2_layer.up); q(b.dflash2_layer.down);
+      q(b.dflash2_layer.attn_conv_proj); q(b.dflash2_layer.mlp_conv_proj);
+      break;
+    case FLYX_BLOCK_DSPARK: q(b.dspark.markov_w1); q(b.dspark.markov_w2); q(b.dspark.joint_proj); break;
+    case FLYX_BLOCK_DSPARK_LAYER:
+      q(b.dspark_layer.q); q(b.dspark_layer.k); q(b.dspark_layer.v); q(b.dspark_layer.o);
+      q(b.dspark_layer.k_ctx); q(b.dspark_layer.v_ctx);
+      q(b.dspark_layer.gate); q(b.dspark_layer.up); q(b.dspark_layer.down);
+      break;
+    default: break;
+  }
+}
+
+void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab_bytes,
+                               std::vector<LayerRing::PagedFixup>* out_fixups) {
+  if (!slab_base || slab_bytes == 0 || !out_fixups) return;
+  auto track = [&](auto& ptr) {
+    if (!ptr) return;
+    const auto* p = reinterpret_cast<const uint8_t*>(ptr);
+    if (p < slab_base || p >= slab_base + slab_bytes) return;
+    const size_t off = size_t(p - slab_base);
+    out_fixups->push_back({off, [field = &ptr](uint8_t* addr) {
+      using Pointer = std::remove_reference_t<decltype(*field)>;
+      *field = reinterpret_cast<Pointer>(addr);
+    }});
+  };
+  auto track_norm = [&](Norm& n) { track(n.w); };
+  auto track_bmat = [&](BlockMat& bm) { track(bm.data); track(bm.scales); track(bm.e8); };
+  auto track_round = [&](RoundWeight& r) { track(r.b16); track(r.f32); };
+  auto track_lin = [&](Lin& l) {
+    track(l.w);
+    track(l.q);
+    track(l.s);
+    track(l.rs);
+    for (BlockMat& bm : l.blk) track_bmat(bm);
+    track_round(l.round);
+  };
+  auto track_loop = [&](LoopWeights& w) {
+    for (Lin* l : {&w.down, &w.gain, &w.forget, &w.gain_forget}) track_lin(*l);
+  };
+  if (auto* a = std::get_if<AttnBlock>(&blk)) {
+    track_lin(a->w_in);
+    track_lin(a->w_out);
+    track_lin(a->index_in);
+    for (Norm* n : {&a->norm, &a->q_norm, &a->k_norm, &a->index_q_norm, &a->index_k_norm, &a->post_norm})
+      track_norm(*n);
+    track(a->qkv_b);
+    track(a->o_b);
+    track(a->sinks);
+    track(a->rope);
+  } else if (auto* g = std::get_if<GdnBlock>(&blk)) {
+    track_lin(g->w_in);
+    track_lin(g->w_out);
+    track_norm(g->norm);
+    track_norm(g->gated);
+    track(g->conv_w);
+    track(g->A_log);
+    track(g->dt_bias);
+  } else if (auto* hc = std::get_if<HcBlock>(&blk)) {
+    track_lin(hc->down_inject);
+    track_lin(hc->down);
+    track_lin(hc->inject);
+    track_lin(hc->up);
+    track_norm(hc->norm);
+  } else if (auto* f = std::get_if<MlpBlock>(&blk)) {
+    track_lin(f->w_gu);
+    track_lin(f->w_down);
+    track_lin(f->w_pl_gate);
+    track_lin(f->w_pl_proj);
+    track_norm(f->norm);
+    track_norm(f->post_norm);
+    track_norm(f->pl_norm);
+    track(f->out_scale);
+  } else if (auto* r = std::get_if<RelAttnBlock>(&blk)) {
+    for (Lin* l : {&r->w_qgr, &r->w_q, &r->w_gate, &r->w_rel, &r->w_k, &r->w_v, &r->w_o, &r->w_sink,
+                   &r->w_k_conv_proj, &r->w_v_conv_proj})
+      track_lin(*l);
+    for (Norm* n : {&r->q_norm_in, &r->k_norm_in, &r->v_norm_in}) track_norm(*n);
+    for (auto& w : r->loop_ctrl) track_loop(w);
+    for (float** p : {&r->rel_bias, &r->q_clip_w, &r->rel_clip_w, &r->k_conv, &r->v_conv, &r->post_conv,
+                      &r->res_query, &r->loop_msg_query})
+      track(*p);
+  } else if (auto* f = std::get_if<MoeBlock>(&blk)) {
+    for (Lin* l : {&f->shared_gu, &f->shared_down, &f->router}) track_lin(*l);
+    for (Norm* n : {&f->norm, &f->post_norm, &f->out_norm}) track_norm(*n);
+    track_loop(f->loop_ctrl);
+    for (float** p : {&f->shared_router, &f->router_logit_b, &f->router_bias, &f->post_conv, &f->res_query,
+                      &f->router_in, &f->expert_scale})
+      track(*p);
+    track(f->out_scale);
+  } else if (auto* e = std::get_if<EmbedBlock>(&blk)) {
+    track(e->table);
+    track_bmat(e->blk);
+    track_norm(e->norm);
+  } else if (auto* h = std::get_if<HeadBlock>(&blk)) {
+    track(h->w);
+    track_bmat(h->wb);
+    track_norm(h->norm);
+  } else if (auto* p = std::get_if<PleBlock>(&blk)) {
+    track_lin(p->key);
+    track_lin(p->value);
+    for (Norm* n : {&p->nk, &p->nq, &p->nc}) track_norm(*n);
+    track(p->conv);
+  } else if (auto* t = std::get_if<MtpBlock>(&blk)) {
+    track_norm(t->norm_emb);
+    track_norm(t->norm_hidden);
+    track_norm(t->norm);
+    track_lin(t->fc);
+  } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
+    track_norm(ds->tok_norm);
+    track_norm(ds->norm);
+    track_norm(ds->markov_ctx_norm);
+    track(ds->mask_embd);
+    track(ds->markov_ctx_mix);
+    track(ds->markov_w1);
+    track_bmat(ds->markov_w1_blk);
+    track_lin(ds->markov_w2);
+    track(ds->markov_w2_b);
+    track_lin(ds->joint_proj);
+    track(ds->joint_proj_b);
+  } else if (auto* l = std::get_if<DSparkLayer>(&blk)) {
+    for (Norm* n : {&l->norm, &l->post_norm, &l->q_norm, &l->k_norm, &l->k_ctx_norm, &l->ctx_norm}) track_norm(*n);
+    for (Lin* x : {&l->w_qkv, &l->w_q, &l->w_k, &l->w_v, &l->w_o, &l->w_ctx_kv, &l->w_k_ctx, &l->w_v_ctx,
+                   &l->w_gu, &l->w_gate, &l->w_up, &l->w_down})
+      track_lin(*x);
+    track(l->ctx_mix);
+  } else if (auto* df = std::get_if<DFlashBlock>(&blk)) {
+    track_lin(df->fc);
+    track_lin(df->ctx);
+    track_lin(df->sel_hid);
+    track(df->sel_pred);
+    track(df->sel_succ);
+    track_norm(df->hidden_norm);
+    track_norm(df->norm);
+    track_norm(df->k_norms);
+    track(df->unit_hid);
+  } else if (auto* fl = std::get_if<DFlashLayer>(&blk)) {
+    for (Norm* n : {&fl->norm, &fl->post_norm, &fl->q_norm, &fl->k_norm}) track_norm(*n);
+    for (Lin* x : {&fl->w_qkv, &fl->w_o, &fl->w_gu, &fl->w_down, &fl->attn_proj, &fl->mlp_proj}) track_lin(*x);
+    track(fl->attn_base);
+    track(fl->mlp_base);
+  }
+}
+
+size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
+  if (!m || pairs <= 0) return 0;
+  if (m->offload && m->offload->maps_experts()) return m->offload->mapped_experts().gather_bytes(pairs);
+  size_t most = 0;
+  auto proj_bytes = [&](const PagedExpertProjection& p) -> size_t {
+    if (p.experts <= 0) return 0;
+    const size_t e = size_t(p.experts);
+    return checkpoint_align(size_mul(size_t(pairs), p.layout.payload_bytes() / e)) +
+           checkpoint_align(size_mul(size_t(pairs), p.layout.scale_bytes() / e)) +
+           checkpoint_align(size_mul(size_t(pairs), p.layout.e8_bytes() / e)) + size_t(pairs) * sizeof(float);
+  };
+  for (const Block& blk : m->blocks) {
+    const auto* moe = std::get_if<MoeBlock>(&blk);
+    if (!moe || !moe->described_experts || moe->described_experts->biased) continue;
+    const PagedExpertLayer& dl = *moe->described_experts;
+    most = std::max({most, proj_bytes(dl.gate_up), proj_bytes(dl.down)});
+    if (dl.separate) most = std::max(most, proj_bytes(dl.up));
+  }
+  return most;
+}
+
+void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_pinned_ram_bytes) {
+  (void)free_pinned_ram_bytes;
+  m->hidden = d.hidden;
+  m->vocab = d.vocab;
+  m->blocks.resize(size_t(d.n_blocks));
+
+  auto sk_ptr = std::unique_ptr<SkeletonData, SkeletonDataDeleter>(new SkeletonData());
+  SkeletonData& sk = *sk_ptr;
+  auto copy_view = [&](const flyx_tensor_view* v) -> const flyx_tensor_view* {
+    if (!v) return nullptr;
+    auto& [view, name] = sk.views.emplace_back(*v, v->name ? std::string(v->name) : std::string());
+    if (v->name) view.name = name.c_str();
+    return &view;
+  };
+  sk.weights.resize(size_t(std::max(0, d.n_weights)));
+  for (int w = 0; w < d.n_weights; ++w) {
+    const flyx_weight& from = d.weights[w];
+    flyx_weight& to = sk.weights[size_t(w)];
+    to = from;
+    to.t = copy_view(from.t);
+    to.scale = copy_view(from.scale);
+    to.scale2 = copy_view(from.scale2);
+  }
+  sk.blocks.assign(d.blocks, d.blocks + d.n_blocks);
+  sk.states.assign(d.states, d.states + d.n_states);
+  sk.desc = d;
+  sk.desc.weights = sk.weights.data();
+  sk.desc.blocks = sk.blocks.data();
+  sk.desc.states = sk.states.data();
+
+  const flyx_model_desc& sd = sk.desc;
+  sk.sm = bind_states(m, sd);
+  const DrafterBlocks db = drafter_blocks(sd);
+  sk.is_draft = db.draft;
+  sk.is_mtp = db.mtp;
+  const TargetQuant tq = target_quant(sd, sk.is_draft, m->opt.packed_blocks);
+  sk.dq = resolve_draft_quant(sd, m->opt.draft_weights, tq);
+  sk.hc_dq = resolve_hc_quant(m->opt, tq);
+
+  sk.weight_layers = weight_layers(sd, sk.is_draft);
+  std::vector<int> dense_wl;
+  for (size_t i = 0; i < sk.weight_layers.size(); ++i) {
+    if (sk.weight_layers[i].kind == FLYX_WEIGHT_EMBED) sk.embed_wl = int(i);
+    else if (sk.weight_layers[i].kind == FLYX_WEIGHT_HEAD) sk.head_wl = int(i);
+    else if (sk.weight_layers[i].kind == FLYX_WEIGHT_DENSE_LAYER) dense_wl.push_back(int(i));
+  }
+  std::unordered_map<uint64_t, int> phys_key_map;
+  for (int wl : dense_wl) {
+    uint64_t key = 0;
+    for (int bi : sk.weight_layers[size_t(wl)].blocks) {
+      const flyx_block& b = sd.blocks[bi];
+      if (b.kind == FLYX_BLOCK_MOE) {
+        const int gate = b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate;
+        key = (uint64_t(1u) << 61) | (uint64_t(uint32_t(gate)) << 32) | uint64_t(uint32_t(b.moe.down));
+        break;
+      }
+    }
+    if (!key) {
+      for (int bi : sk.weight_layers[size_t(wl)].blocks) {
+        const flyx_block& b = sd.blocks[bi];
+        if (b.kind == FLYX_BLOCK_ATTN && b.attn.q >= 0) {
+          key = (uint64_t(2u) << 61) | uint64_t(uint32_t(b.attn.q));
+          break;
+        }
+        if (b.kind == FLYX_BLOCK_GDN && b.gdn.qkv >= 0) {
+          key = (uint64_t(3u) << 61) | uint64_t(uint32_t(b.gdn.qkv));
+          break;
+        }
+        if (b.kind == FLYX_BLOCK_REL_ATTN && b.rel_attn.q >= 0) {
+          key = (uint64_t(4u) << 61) | uint64_t(uint32_t(b.rel_attn.q));
+          break;
+        }
+        if (b.kind == FLYX_BLOCK_MLP && b.mlp.gate >= 0) {
+          key = (uint64_t(5u) << 61) | uint64_t(uint32_t(b.mlp.gate));
+          break;
+        }
+      }
+    }
+    if (key) {
+      auto it = phys_key_map.find(key);
+      if (it != phys_key_map.end()) {
+        sk.phys_wls[size_t(it->second)].push_back(wl);
+        continue;
+      }
+      const int p = int(sk.phys_wls.size());
+      phys_key_map.emplace(key, p);
+      sk.phys_wls.push_back({wl});
+    } else {
+      sk.phys_wls.push_back({wl});
+    }
+  }
+
+  // Classify which blocks belong to paged weight objects vs fixed (bound in skeleton).
+  sk.block_is_paged.assign(size_t(sd.n_blocks), 0);
+  if (sk.embed_wl >= 0)
+    for (int bi : sk.weight_layers[size_t(sk.embed_wl)].blocks) sk.block_is_paged[size_t(bi)] = 1;
+  if (sk.head_wl >= 0)
+    for (int bi : sk.weight_layers[size_t(sk.head_wl)].blocks) sk.block_is_paged[size_t(bi)] = 1;
+  bool any_moe_block = false;
+  for (int i = 0; i < sd.n_blocks; ++i)
+    if (sd.blocks[i].kind == FLYX_BLOCK_MOE) any_moe_block = true;
+
+  for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
+    bool packable_moe_checked = false;
+    bool packable_moe_ok = true;
+    for (int wl : sk.phys_wls[p]) {
+      for (int bi : sk.weight_layers[size_t(wl)].blocks) {
+        const flyx_block& b = sd.blocks[bi];
+        if (b.kind == FLYX_BLOCK_MOE && !packable_moe_checked) {
+          packable_moe_checked = true;
+          try {
+            auto layer = std::make_shared<PagedExpertLayer>(
+                paged_expert_layer(sd.weights, sd.n_weights, b.moe, m->opt.packed_blocks));
+            layer->group(1);
+            layer->group(b.moe.n_experts);
+            bool ok = !layer->biased && !layer->stacked;
+            for (const PagedExpertProjection* pr :
+                 {&layer->gate_up, &layer->down, layer->separate ? &layer->up : &layer->down}) {
+              if (pr->layout.format != ExpertLayout::nvfp4 && pr->layout.format != ExpertLayout::ggml_blocks) ok = false;
+              if (pr->shape.e8) ok = false;
+            }
+            if (ok) {
+              sk.expert_layers[int(p)] = std::move(layer);
+              const int gate = b.moe.gate_up >= 0 ? b.moe.gate_up : b.moe.gate;
+              sk.expert_weight_keys[int(p)] = {gate, b.moe.down};
+              if (b.moe.expert_prior && b.moe.n_experts > 0) {
+                sk.expert_priors[int(p)].assign(b.moe.expert_prior, b.moe.expert_prior + b.moe.n_experts);
+              }
+            } else {
+              packable_moe_ok = false;
+            }
+          } catch (const std::exception&) {
+            packable_moe_ok = false;
+          }
+        }
+        if (b.kind == FLYX_BLOCK_MOE && !packable_moe_ok) {
+          sk.block_is_paged[size_t(bi)] = 0;  // e.g. bf16_rows MoE in tiny golden_test: bind fixed on GPU
+        } else {
+          sk.block_is_paged[size_t(bi)] = 1;
+        }
+      }
+    }
+  }
+  const std::vector<char> mtp_parts = mtp_part_blocks_of(sd);
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    const int k = sd.blocks[i].kind;
+    if (mtp_parts[size_t(i)] || k == FLYX_BLOCK_DSPARK || k == FLYX_BLOCK_DSPARK_LAYER ||
+        k == FLYX_BLOCK_DFLASH2 || k == FLYX_BLOCK_DFLASH2_LAYER)
+      sk.block_is_paged[size_t(i)] = 1;
+  }
+
+  // Build metadata-only shaped blocks for every block so supported(), settle_rows(), lower(), and seq_size() work.
+  shape_blocks(m, sd, sk.sm, sk.dq, sk.hc_dq, sk.is_mtp);
+  auto* const sent_f = reinterpret_cast<float*>(const_cast<uint8_t*>(kShaped));
+  auto* const sent_b = reinterpret_cast<bf16*>(const_cast<uint8_t*>(kShaped));
+  auto fill_lin_w = [&](Lin& l, int w) {
+    if (w >= 0 && !l.q && l.blk.empty()) l.w = sent_b;
+  };
+  auto fill_norm = [&](const flyx_norm& n) -> Norm {
+    return n.w >= 0 ? Norm{sent_f, float(n.offset), float(n.eps)} : Norm{nullptr, float(n.offset), float(n.eps)};
+  };
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    const flyx_block& b = sd.blocks[i];
+    Block& blk = m->blocks[size_t(i)];
+    if (auto* e = std::get_if<EmbedBlock>(&blk)) {
+      e->has_norm = b.embed.has_norm != 0;
+      if (e->has_norm) e->norm = fill_norm(b.embed.norm);
+      if (b.embed.scale > 0.f) e->scale = b.embed.scale;
+      const auto* tv = sd.weights[b.embed.table].t;
+      if (m->opt.packed_blocks && tv && tv->ndim == 2 && blocks_supported(tv->dtype, int(tv->shape[1]))) {
+        e->blk = block_mat(kShaped, reinterpret_cast<const uint16_t*>(kShaped), tv->dtype, e->vocab,
+                           sd.weights[b.embed.table].activations);
+      } else {
+        e->table = sent_b;
+      }
+    } else if (auto* h = std::get_if<HeadBlock>(&blk)) {
+      if (b.head.norm.w >= 0) h->norm = fill_norm(b.head.norm);
+      if (!h->wb.data) h->w = sent_b;
+    } else if (auto* a = std::get_if<AttnBlock>(&blk)) {
+      const flyx_attn_block& x = b.attn;
+      a->theta = x.theta;
+      a->mrope_section[0] = x.mrope_section[0];
+      a->mrope_section[1] = x.mrope_section[1];
+      a->mrope_section[2] = x.mrope_section[2];
+      a->mrope_interleaved = x.mrope_interleaved;
+      a->yarn = RopeYaRN::from(x.yarn);
+      a->scale = x.scale > 0.f ? x.scale : 1.f / std::sqrt(float(x.head_dim));
+      if (x.rope_kind == FLYX_ROPE_PROPORTIONAL) a->rot = x.head_dim;
+      else rope_register(a->theta, a->rot, a->yarn);
+      if (x.v_norm) a->v_eps = float(x.k_norm.eps);
+      if (!a->body_only) a->norm = fill_norm(x.norm);
+      a->q_norm = fill_norm(x.q_norm);
+      a->k_norm = fill_norm(x.k_norm);
+      if (x.has_post_norm) a->post_norm = fill_norm(x.post_norm);
+      if (x.q_b >= 0) a->qkv_b = sent_f;
+      if (x.o_b >= 0) a->o_b = sent_f;
+      fill_lin_w(a->w_in, x.q);
+      fill_lin_w(a->w_out, x.o);
+    } else if (auto* g = std::get_if<GdnBlock>(&blk)) {
+      if (!g->body_only) g->norm = fill_norm(b.gdn.norm);
+      g->gated = fill_norm(b.gdn.out_norm);
+      fill_lin_w(g->w_in, b.gdn.qkv);
+      fill_lin_w(g->w_out, b.gdn.out);
+    } else if (auto* f = std::get_if<MlpBlock>(&blk)) {
+      f->act = b.mlp.act;
+      if (!f->body_only) f->norm = fill_norm(b.mlp.norm);
+      if (b.mlp.has_post_norm) f->post_norm = fill_norm(b.mlp.post_norm);
+      if (b.mlp.has_out_scale) f->out_scale = sent_f;
+      fill_lin_w(f->w_gu, b.mlp.gate);
+      fill_lin_w(f->w_down, b.mlp.down);
+    } else if (auto* r = std::get_if<RelAttnBlock>(&blk)) {
+      const flyx_rel_attn_block& x = b.rel_attn;
+      r->log_scale_floor = x.log_scale_floor;
+      r->qk_clip = x.qk_clip;
+      r->rel_clip = x.rel_clip;
+      r->log_scale_alpha = x.log_scale_alpha;
+      r->eps = x.eps;
+      r->post_conv = x.post_conv >= 0 ? sent_f : nullptr;
+      r->res_query = x.res_query >= 0 ? sent_f : nullptr;
+      r->loop_msg_query = x.loop_msg_query >= 0 ? sent_f : nullptr;
+      r->w_k = shape_lin(sd, m->opt, {x.k}); fill_lin_w(r->w_k, x.k);
+      r->w_v = shape_lin(sd, m->opt, {x.v}); fill_lin_w(r->w_v, x.v);
+      r->w_o = shape_lin(sd, m->opt, {x.o}); fill_lin_w(r->w_o, x.o);
+      r->w_q = shape_lin(sd, m->opt, {x.q}); fill_lin_w(r->w_q, x.q);
+    } else if (auto* f = std::get_if<MoeBlock>(&blk)) {
+      const flyx_moe_block& x = b.moe;
+      f->gating_sigmoid = x.gating != 0;
+      f->norm_weights = x.norm_weights != 0;
+      f->route_scale = x.route_scale;
+      f->norm_eps = x.norm_eps;
+      const bool oai = x.act == FLYX_MOE_SWIGLU_OAI;
+      f->act = MoeAct{x.act, oai ? x.act_alpha : x.situ_beta, oai ? x.act_limit : x.situ_linear_beta, nullptr};
+      if (x.post_conv >= 0) f->post_conv = sent_f;
+      if (x.res_query >= 0) f->res_query = sent_f;
+      if (x.has_post_norm) f->post_norm = fill_norm(x.post_norm);
+      if (x.has_out_norm) f->out_norm = fill_norm(x.out_norm);
+      f->router = shape_lin(sd, m->opt, {x.router}); fill_lin_w(f->router, x.router);
+      if (x.has_shared) {
+        fill_lin_w(f->shared_gu, x.shared_gate);
+        fill_lin_w(f->shared_down, x.shared_down);
+      }
+      // Attach described_experts for packable target layers.
+      for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
+        auto it = sk.expert_layers.find(int(p));
+        if (it == sk.expert_layers.end()) continue;
+        for (int wl : sk.phys_wls[p]) {
+          for (int wbi : sk.weight_layers[size_t(wl)].blocks) {
+            if (wbi == i) {
+              f->described_experts = it->second;
+              break;
+            }
+          }
+        }
+      }
+    } else if (auto* t = std::get_if<MtpBlock>(&blk)) {
+      t->norm_emb = fill_norm(b.mtp.norm_emb);
+      t->norm_hidden = fill_norm(b.mtp.norm_hidden);
+      t->norm = fill_norm(b.mtp.norm);
+      fill_lin_w(t->fc, b.mtp.fc);
+    } else if (auto* df = std::get_if<DFlashBlock>(&blk)) {
+      if (b.kind == FLYX_BLOCK_DFLASH2) {
+        df->theta = b.dflash2.theta;
+        df->softcap = b.dflash2.softcap;
+        df->softcap_mode = b.dflash2.softcap_mode;
+        rope_register(df->theta, df->hd);
+        if (b.dflash2.sel_rank > 0 && b.dflash2.sel_hid < 0) df->unit_hid = sent_f;
+        fill_lin_w(df->fc, b.dflash2.fc);
+        fill_lin_w(df->sel_hid, b.dflash2.sel_hid);
+      } else {
+        df->theta = b.dspine.theta;
+        rope_register(df->theta, df->hd);
+        fill_lin_w(df->fc, b.dspine.fc);
+      }
+      fill_lin_w(df->ctx, b.kind == FLYX_BLOCK_DFLASH2 ? b.dflash2.fc : b.dspine.fc);
+    } else if (auto* dl = std::get_if<DFlashLayer>(&blk)) {
+      if (b.kind == FLYX_BLOCK_DFLASH2_LAYER) {
+        fill_lin_w(dl->w_qkv, b.dflash2_layer.q);
+        fill_lin_w(dl->w_o, b.dflash2_layer.o);
+        fill_lin_w(dl->w_gu, b.dflash2_layer.gate);
+        fill_lin_w(dl->w_down, b.dflash2_layer.down);
+      }
+    } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
+      ds->theta = b.dspark.theta;
+      ds->softcap = b.dspark.softcap;
+      rope_register(ds->theta, ds->hd);
+    } else if (auto* dsl = std::get_if<DSparkLayer>(&blk)) {
+      fill_lin_w(dsl->w_qkv, b.dspark_layer.q);
+      fill_lin_w(dsl->w_o, b.dspark_layer.o);
+      fill_lin_w(dsl->w_ctx_kv, b.dspark_layer.k_ctx);
+      fill_lin_w(dsl->w_gu, b.dspark_layer.gate);
+      fill_lin_w(dsl->w_down, b.dspark_layer.down);
+    }
+  }
+
+  // Initialize GGML block lookup tables before any graph capture if needed.
+  if (m->opt.packed_blocks || nvfp4_rounds_of(m->opt.kernels) == kNvfp4RoundsQ8) blocks_init();
+
+  // Assign disjoint per-row tap offsets (same loop as bind()).
+  int64_t tap_off = 0;
+  for (Block& blk : m->blocks) {
+    if (auto* df = std::get_if<DFlashBlock>(&blk)) {
+      df->feats_offset = int(tap_off);
+      tap_off += int64_t(df->n_taps) * df->target_hidden;
+    } else if (auto* ds = std::get_if<DSparkBlock>(&blk)) {
+      ds->feats_offset = int(tap_off);
+      tap_off += int64_t(ds->n_taps) * m->hidden;
+    } else if (auto* e = std::get_if<Eagle4Block>(&blk)) {
+      e->feats_offset = int(tap_off);
+      tap_off += int64_t(e->n_taps) * e->target_hidden;
+    }
+  }
+
+  // Record active_draft_weights from shaped drafter linears.
+  const std::string mtp_held = held_precision(drafter_lins(m, m->mtp_block));
+  const std::string dflash_held = held_precision(drafter_lins(m, m->dflash_block));
+  const std::string dspark_held = held_precision(drafter_lins(m, m->dspark_block));
+  const std::string eagle4_held = held_precision(drafter_lins(m, m->eagle4_block));
+  const std::string kv_shared_mtp_held = held_precision(drafter_lins(m, m->kv_shared_mtp_block));
+  if (m->kv_shared_mtp_block >= 0) m->active_draft_weights = kv_shared_mtp_held;
+  else if (m->eagle4_block >= 0) m->active_draft_weights = eagle4_held;
+  else if (m->dflash_block >= 0) m->active_draft_weights = dflash_held;
+  else if (m->dspark_block >= 0) m->active_draft_weights = dspark_held;
+  else if (m->mtp_block >= 0) m->active_draft_weights = mtp_held;
+  else if (m->dv_block >= 0) m->active_draft_weights = "exact";
+
+  // Bind fixed (non-paged) weights and stores immediately so free VRAM is exact before solving plan_0.
+  WeightLoader L(m, sd);
+  struct PackingGuard {
+    flyx_bmodel* m;
+    ~PackingGuard() { m->packing = false; }
+  } packing_guard{m};
+  m->packing = true;
+
+  // Allocate AdapterCarve if any block has LoRA adapters.
+  auto carve_sp = std::make_shared<AdapterCarve>();
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    const flyx_block& b = sd.blocks[i];
+    std::vector<AdapterPiece> pieces;
+    int in[kRelLoras], out[kRelLoras];
+    if (b.kind == FLYX_BLOCK_DV_LAYER) pieces = dv_adapters(L, b.dv_layer);
+    if (b.kind == FLYX_BLOCK_ATTN) attn_dims(b.attn, in, out), pieces = block_adapters(L, b.attn.lora, 4, in, out);
+    if (b.kind == FLYX_BLOCK_MLP) mlp_dims(b.mlp, in, out), pieces = block_adapters(L, b.mlp.lora, 3, in, out);
+    if (b.kind == FLYX_BLOCK_GDN) gdn_dims(b.gdn, in, out), pieces = block_adapters(L, b.gdn.lora, 5, in, out);
+    if (b.kind == FLYX_BLOCK_REL_ATTN)
+      rel_dims(b.rel_attn, in, out), pieces = block_adapters(L, rel_lora_order(b.rel_attn).data(), kRelLoras, in, out);
+    if (b.kind == FLYX_BLOCK_MOE) pieces = moe_adapters(b.moe);
+    if (b.kind == FLYX_BLOCK_HEAD) {
+      in[0] = b.head.hidden, out[0] = b.head.vocab;
+      pieces = block_adapters(L, &b.head.lora, 1, in, out);
+    }
+    for (const auto& p : pieces) carve_sp->size(p);
+  }
+  if (carve_sp->left) {
+    carve_sp->next = m->alloc<bf16>(carve_sp->left);
+    sk.adapter_carve = carve_sp;
+  }
+
+  // 1. PLE fixed stores (table on GPU/pinned/disk + small hash constants on GPU).
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    if (sd.blocks[i].kind != FLYX_BLOCK_PLE) continue;
+    const flyx_ple_block& pb = sd.blocks[i].ple;
+    auto& p = std::get<PleBlock>(m->blocks[size_t(i)]);
+    p.dims = pb;
+    p.state = state_of(sk.sm.sconv, pb.state, "PLE");
+    const auto& t = *L.t(pb.table);
+    p.dtype = t.dtype;
+    p.scale = t.dtype == FLYX_DT_F8E4M3 ? float(L.scale_of(pb.table)) : 1.f;
+    p.stride = size_t(t.nbytes / std::max<int64_t>(1, t.shape[0]));
+    auto upload = [&](const uint64_t* src, int count) {
+      auto* dst = m->alloc<uint64_t>(size_t(count));
+      L.upload_staged(dst, src, size_t(count) * sizeof(uint64_t));
+      return dst;
+    };
+    p.dims.multipliers = upload(pb.multipliers, pb.ngram);
+    p.dims.moduli = upload(pb.moduli, p.heads());
+    p.dims.offsets = upload(pb.offsets, p.heads());
+    p.table = nullptr;
+    p.store.reset();
+    if (m->ple_placement == FLYX_PLE_GPU) {
+      auto* data = m->alloc<uint8_t>(t.nbytes);
+      L.upload_staged(data, t.data, t.nbytes);
+      p.table = data;
+    } else {
+      int placement = m->ple_placement;
+      if (placement == FLYX_PLE_HOST) {
+        const uint64_t pinned_room = ple_pinned_room(query_pinned_budget(m->opt), 0, 0);
+        if (t.nbytes <= pinned_room && ensure_commit_headroom(size_t(t.nbytes))) {
+          void* host = nullptr;
+          if (cudaHostAlloc(&host, t.nbytes, cudaHostAllocMapped) == cudaSuccess) {
+            m->host_allocs.push_back(host);
+            void* mapped = nullptr;
+            CK(cudaHostGetDevicePointer(&mapped, host, 0));
+            std::memcpy(host, t.data, t.nbytes);
+            p.table = static_cast<uint8_t*>(mapped);
+            m->host_bytes += t.nbytes;
+            m->pinned_bytes += t.nbytes;
+          } else {
+            cudaGetLastError();
+          }
+        }
+      }
+      if (!p.table) {
+        if ((placement == FLYX_PLE_HOST || placement == FLYX_PLE_AUTO) && m->ple_auto)
+          placement = interfaces::host_ple_placement(t.nbytes, t.read_at != nullptr, UINT64_MAX, m->ple_hot_bytes, 0);
+        backends::PackedRows::Options io;
+        io.io_depth = ple_io_depth(pb, p.stride, m->opt);
+        io.io_threads = std::min(io.io_threads, io.io_depth);
+        p.store = std::make_shared<backends::PackedRows>(t, placement, m->ple_hot_bytes, 0, io);
+        m->ple_stores.push_back(p.store);
+        m->host_bytes += p.store->storage_bytes();
+      }
+      if (m->verbose) {
+        const char* where = p.table                         ? "pinned host memory, its rows read in place"
+                            : placement == FLYX_PLE_HOST    ? "a pageable copy in host memory"
+                            : placement == FLYX_PLE_HYBRID ? "its file, rows read on demand through a row cache"
+                                                            : "its file, rows read on demand";
+        std::fprintf(stderr, "flyx-cuda: n-gram table %.2f GB in %s (%.2f GB of host memory)\n",
+                     double(t.nbytes) / 1e9, where, double(p.table ? t.nbytes : p.store->storage_bytes()) / 1e9);
+      }
+    }
+  }
+
+  // 2. Non-paged fixed blocks (MTP MoE, Vision*, DSpine, EAGLE4, DV, KV_SHARED_MTP, PerLayerInput, non-packable MoE).
+  LoadLayout fixed_moe_plan{};
+  fixed_moe_plan.mapped_experts.assign(size_t(std::max(0, sd.n_weights)), 0);
+  fixed_moe_plan.movable_experts.assign(size_t(std::max(0, sd.n_weights)), 0);
+  fixed_moe_plan.layer_max_stride.assign(size_t(std::max(0, sd.n_weights)), 0);
+  fixed_moe_plan.hot.assign(size_t(std::max(0, sd.n_weights)), INT_MAX);
+  for (int i = 0; i < sd.n_blocks; ++i) {
+    if (sk.block_is_paged[size_t(i)]) continue;
+    const flyx_block& b = sd.blocks[i];
+    switch (b.kind) {
+      case FLYX_BLOCK_MOE: {
+        const int E = b.moe.n_experts;
+        for (int w : {b.moe.gate_up, b.moe.gate, b.moe.up, b.moe.down})
+          if (w >= 0 && w < sd.n_weights) fixed_moe_plan.hot[size_t(w)] = E;
+        put_block(m, i, moe(L, b.moe, sk.sm, fixed_moe_plan, *carve_sp, sd));
+        break;
+      }
+      case FLYX_BLOCK_VISION_STEM: put_block(m, i, vision_stem(L, b.vision_stem)); break;
+      case FLYX_BLOCK_VIT_ATTN: put_block(m, i, vit_attn(L, b.vit_attn)); break;
+      case FLYX_BLOCK_VIT_MLP: put_block(m, i, vit_mlp(L, b.vit_mlp)); break;
+      case FLYX_BLOCK_VISION_MERGE: put_block(m, i, vision_merge(L, b.vision_merge)); break;
+      case FLYX_BLOCK_PER_LAYER_INPUT: {
+        const auto& q = b.per_layer_input;
+        PerLayerInputBlock p;
+        p.layers = q.layers;
+        p.dim = q.dim;
+        p.table.hidden = q.layers * q.dim;
+        p.table.vocab = q.vocab;
+        place_token_table(L, sd, q.table, p.table, "the per-layer input table");
+        p.w_proj = L.lin(q.proj);
+        p.norm = norm(L, q.norm);
+        p.table_scale = q.table_scale;
+        p.proj_scale = q.proj_scale;
+        p.mix = q.mix;
+        put_block(m, i, std::move(p));
+        break;
+      }
+      case FLYX_BLOCK_DSPINE: {
+        DFlashBlock f = dspine(L, sd, b.dspine, sk.sm, sk.dq.dspine);
+        if (const auto* prev = std::get_if<DFlashBlock>(&m->blocks[size_t(i)])) f.feats_offset = prev->feats_offset;
+        put_block(m, i, std::move(f));
+        break;
+      }
+      case FLYX_BLOCK_DSPINE_LAYER: put_block(m, i, dspine_layer(L, b.dspine_layer, sk.dq.dspine)); break;
+      case FLYX_BLOCK_EAGLE4: {
+        Eagle4Block e = eagle4(L, sd, b.eagle4, sk.sm, sk.dq.eagle4);
+        if (const auto* prev = std::get_if<Eagle4Block>(&m->blocks[size_t(i)])) e.feats_offset = prev->feats_offset;
+        put_block(m, i, std::move(e));
+        break;
+      }
+      case FLYX_BLOCK_DV: put_block(m, i, dv(L, sd, b.dv, sk.sm)); break;
+      case FLYX_BLOCK_DV_LAYER: put_block(m, i, dv_layer(L, sd, b.dv_layer, *carve_sp)); break;
+      default:
+        // Any remaining non-paged block (e.g. non-paged ATTN/MLP/HC of an unpaged MTP) bound directly.
+        m->blocks[size_t(i)] = bind_single_block(L, sd, i, sk.sm, sk.dq, sk.hc_dq, sk.is_draft[size_t(i)] != 0,
+                                                 nullptr, nullptr, -1, nullptr);
+        break;
+    }
+    L.trim_read();
+  }
+
+  // 3. Unowned 1D [hidden] vectors referenced by FLYX_NODE_RES_MIX (e.g. Inkling-2 output_res_query).
+  //    Determine owned weights via a zero-I/O measure_only dry pass over paged blocks.
+  {
+    std::vector<char> owned(size_t(std::max(0, sd.n_weights)), 0);
+    auto mark_w = [&](int w) {
+      if (w >= 0 && w < sd.n_weights) owned[size_t(w)] = 1;
+    };
+    for (int i = 0; i < sd.n_blocks; ++i) {
+      const flyx_block& b = sd.blocks[i];
+      switch (b.kind) {
+        case FLYX_BLOCK_EMBED: mark_w(b.embed.table); mark_w(b.embed.norm.w); break;
+        case FLYX_BLOCK_HEAD: mark_w(b.head.w); mark_w(b.head.norm.w); break;
+        case FLYX_BLOCK_PLE:
+          mark_w(b.ple.table); mark_w(b.ple.key); mark_w(b.ple.value);
+          mark_w(b.ple.norm_key.w); mark_w(b.ple.norm_query.w); mark_w(b.ple.norm_conv.w); mark_w(b.ple.conv_w);
+          break;
+        case FLYX_BLOCK_HC:
+          mark_w(b.hc.norm.w); mark_w(b.hc.down); mark_w(b.hc.inject); mark_w(b.hc.up);
+          break;
+        case FLYX_BLOCK_ATTN:
+          mark_w(b.attn.norm.w); mark_w(b.attn.q_norm.w); mark_w(b.attn.k_norm.w); mark_w(b.attn.post_norm.w);
+          mark_w(b.attn.q_b); mark_w(b.attn.k_b); mark_w(b.attn.v_b); mark_w(b.attn.o_b); mark_w(b.attn.sinks);
+          if (b.attn.has_indexer) { mark_w(b.attn.index_q_norm.w); mark_w(b.attn.index_k_norm.w); }
+          break;
+        case FLYX_BLOCK_GDN:
+          mark_w(b.gdn.norm.w); mark_w(b.gdn.out_norm.w); mark_w(b.gdn.conv_w); mark_w(b.gdn.A_log); mark_w(b.gdn.dt_bias);
+          break;
+        case FLYX_BLOCK_MLP:
+          mark_w(b.mlp.norm.w); mark_w(b.mlp.post_norm.w); mark_w(b.mlp.out_scale);
+          if (b.mlp.has_per_layer) mark_w(b.mlp.per_layer_norm.w);
+          break;
+        case FLYX_BLOCK_REL_ATTN:
+          mark_w(b.rel_attn.q_norm_in.w); mark_w(b.rel_attn.k_norm_in.w); mark_w(b.rel_attn.v_norm_in.w);
+          mark_w(b.rel_attn.rel_bias); mark_w(b.rel_attn.q_clip_w); mark_w(b.rel_attn.rel_clip_w);
+          mark_w(b.rel_attn.k_conv); mark_w(b.rel_attn.v_conv); mark_w(b.rel_attn.post_conv);
+          mark_w(b.rel_attn.res_query); mark_w(b.rel_attn.loop_msg_query);
+          break;
+        case FLYX_BLOCK_MOE:
+          mark_w(b.moe.norm.w); mark_w(b.moe.post_norm.w); mark_w(b.moe.out_norm.w);
+          mark_w(b.moe.router_bias); mark_w(b.moe.router_logit_b); mark_w(b.moe.shared_router);
+          mark_w(b.moe.post_conv); mark_w(b.moe.res_query); mark_w(b.moe.out_scale);
+          mark_w(b.moe.router_norm.w); mark_w(b.moe.router_in); mark_w(b.moe.expert_scale);
+          break;
+        case FLYX_BLOCK_MTP:
+          mark_w(b.mtp.norm_emb.w); mark_w(b.mtp.norm_hidden.w); mark_w(b.mtp.norm.w);
+          break;
+        case FLYX_BLOCK_DFLASH2:
+          mark_w(b.dflash2.hidden_norm.w); mark_w(b.dflash2.norm.w);
+          break;
+        case FLYX_BLOCK_DFLASH2_LAYER:
+          mark_w(b.dflash2_layer.norm.w); mark_w(b.dflash2_layer.post_norm.w);
+          mark_w(b.dflash2_layer.q_norm.w); mark_w(b.dflash2_layer.k_norm.w);
+          mark_w(b.dflash2_layer.attn_conv_base); mark_w(b.dflash2_layer.mlp_conv_base);
+          break;
+        case FLYX_BLOCK_DSPARK:
+          mark_w(b.dspark.tok_norm.w); mark_w(b.dspark.norm.w); mark_w(b.dspark.markov_ctx_norm.w);
+          mark_w(b.dspark.mask_embd); mark_w(b.dspark.markov_ctx_mix);
+          mark_w(b.dspark.markov_w2_b); mark_w(b.dspark.joint_proj_b);
+          break;
+        case FLYX_BLOCK_DSPARK_LAYER:
+          mark_w(b.dspark_layer.norm.w); mark_w(b.dspark_layer.post_norm.w);
+          mark_w(b.dspark_layer.q_norm.w); mark_w(b.dspark_layer.k_norm.w);
+          mark_w(b.dspark_layer.k_ctx_norm.w); mark_w(b.dspark_layer.ctx_norm.w);
+          mark_w(b.dspark_layer.ctx_mix);
+          break;
+        default: break;
+      }
+    }
+    for (int w = 0; w < sd.n_weights; ++w) {
+      const flyx_tensor_view* v = sd.weights[w].t;
+      if (v && v->ndim == 1 && v->shape[0] == sd.hidden && WeightLoader::numbers(v) && !L.asked(w) &&
+          !owned[size_t(w)])
+        m->vec_weights[w] = L.vec(w);
+    }
+  }
+
+  m->vision_disk.flush_clean();
+  m->packing = false;
+  L.finish();
+
+  if (any_moe_block) {
+    m->offload = std::make_unique<OffloadRuntime>();
+    m->offload->init_cold_executor(m);
+  }
+  m->layer_major_model_refusal = layer_major_refusal(sd);
+  m->can_place_dense_layers = !sk.phys_wls.empty();
+  m->can_place_embed = sk.embed_wl >= 0;
+  m->can_place_experts = !sk.expert_layers.empty();
+  m->skeleton_mode = true;
+  m->skeleton = std::move(sk_ptr);
 }
 
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,

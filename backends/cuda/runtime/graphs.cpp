@@ -313,7 +313,7 @@ void count_round_graphs(flyx_bmodel* m) {
 // captures the real graphs, and load checks the committed session budget again with those counts.
 constexpr size_t kPendingNodeKernels = 16, kPendingNodeForks = 2, kPendingNodeCopies = 1, kPendingGraphOthers = 4;
 
-bool experts_pending(const flyx_bmodel* m) { return !m->deferred_expert_weights.empty(); }
+bool experts_pending(const flyx_bmodel* m) { return !m->deferred_expert_weights.empty() || m->skeleton != nullptr; }
 
 size_t pending_round_graph_bytes(const flyx_bmodel* m, const flyx_plan* p, const PlanGraph& g) {
   const GraphPrices price = m->graph_prices.kernel ? m->graph_prices : graph_prices(0);

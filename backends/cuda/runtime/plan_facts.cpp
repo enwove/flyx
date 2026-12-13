@@ -30,7 +30,7 @@ int plan_facts(flyx_bmodel* m, flyx_plan_facts* out) {
   OffloadRuntime* o = m->offload.get();
   const bool legacy_offload = o && (o->maps_experts() || o->experts());
   bool has_paged_moe = false;
-  if (m->paged) {
+  if (m->paged || m->skeleton_mode) {
     for (const auto& b : m->blocks) {
       if (std::holds_alternative<MoeBlock>(b)) {
         has_paged_moe = true;

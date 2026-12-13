@@ -4649,7 +4649,7 @@ std::optional<int> Engine::open_request(Session& s, int from, int to, bool wait,
     }
     if (settle != SettleAttempt::kApplied) return std::nullopt;
   }
-  if (hand_plan_ && !forced_shape_active()) {
+  if (hand_plan_ && !forced_shape_active() && !unified_loop_available()) {
     const int eff_pass =
         (hand_plan_->shape.pass_rows > 0 && hand_plan_->shape.pass_rows < hand_plan_->shape.rows)
             ? hand_plan_->shape.pass_rows

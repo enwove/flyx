@@ -5866,5 +5866,59 @@ int main(int argc, char** argv) {
                    kWidth);
     }
   }
+  if (backend == "cuda" && plain->model().model_tree() != nullptr) {
+    // Hard zero-legacy-path guard for onboarded tree architectures (PR A invariant):
+    // unified skeleton load + unified execution loop + zero legacy shadow/new_planner/offload buffers.
+    auto check_zero_legacy = [&](const Engine& e, const std::string& label) {
+      check(e.unified_manifest_load(), label + ": took unified manifest load");
+      check(e.unified_loop_available(), label + ": runs unified execution loop");
+      check(e.plan_shadow() == nullptr, label + ": zero legacy plan_shadow");
+      check(!e.new_planner_active(), label + ": zero legacy new_planner");
+      check(!e.forced_shape_active(), label + ": zero legacy ForcedShape");
+      uint64_t mig = 1;
+      const bool ok_mig = e.api()->legacy_migratable_host_bytes &&
+                          e.api()->legacy_migratable_host_bytes(e.bmodel(), &mig) == 0 && mig == 0;
+      check(ok_mig, label + ": zero legacy offload buffers");
+    };
+    check_zero_legacy(*plain, "zero-legacy guard (plain)");
+    if (spec) check_zero_legacy(*spec, "zero-legacy guard (spec)");
+
+    // Unified --resource-plan-file (hand plan) guard: must route through UnifiedPlanner + PlanAllocator
+    // without activating legacy ForcedShape and must reproduce plain greedy tokens bit-for-bit.
+    if (!g["cases"].empty()) {
+      const auto& c0 = g["cases"][0];
+      const auto prompt = c0["prompt"].get<std::vector<int32_t>>();
+      const auto want = c0["tokens"].get<std::vector<int32_t>>();
+      const auto hp_path = std::filesystem::path(dir) /
+                           ("hand_plan_guard_" + (variant.empty() ? "default" : variant) + "_" +
+                            std::to_string(std::hash<std::string>{}(model)) + ".json");
+      {
+        std::ofstream f(hp_path, std::ios::binary | std::ios::trunc);
+        f << R"({"shape":{"rows":32,"order":"pass_by_pass","pass_rows":32},"default_keep":"resident","rules":[]})";
+      }
+      EngineOptions hp_opt;
+      hp_opt.backend = backend;
+      hp_opt.backend_options = plain->options().backend_options;
+      hp_opt.speculative = false;
+      hp_opt.drafter = "none";
+      hp_opt.max_ctx = 512;
+      hp_opt.prefill_chunk = 32;
+      hp_opt.resource_plan_file = hp_path.string();
+      Engine hp_eng;
+      std::string hp_err;
+      const bool hp_loaded = hp_eng.load(model, hp_opt, &hp_err);
+      std::error_code ec;
+      std::filesystem::remove(hp_path, ec);
+      check(hp_loaded, "zero-legacy guard (hand plan load): " + hp_err);
+      if (hp_loaded) {
+        check_zero_legacy(hp_eng, "zero-legacy guard (hand plan pre-gen)");
+        Session hs(&hp_eng);
+        init_checked(hs);
+        const auto got = gen(hs, prompt, static_cast<int>(want.size())).tokens;
+        check(got == want, "zero-legacy guard (hand plan): greedy tokens == plain reference");
+        check_zero_legacy(hp_eng, "zero-legacy guard (hand plan post-gen)");
+      }
+    }
+  }
   return flyx::test::finish("golden_test");
 }

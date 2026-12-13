@@ -277,6 +277,9 @@ struct BackendOptions {
   // plan that migrates weights (phase 2) packs them from the file (flyx_bmodel::deferred_expert_weights).  Every other
   // layer loads as with legacy (false), the default.
   bool expert_pack_publish = false;
+  // paged_skeleton=1: metadata-only open (0 target weight I/O, 0 LayerRing, 0 MappedExperts); the first phase-2
+  // set_resource_plan materializes all paged weights directly from Tier::Disk into final VRAM/Pinned/Pageable slabs.
+  bool paged_skeleton = false;
   int expert_prefill_min = -1;  // minimum prompt rows for streamed GPU experts, zero uses the CPU path
   int expert_threads = 0;  // maximum CPU workers including the submitting thread, zero uses the default
   // Layer-major prompt passes (LayerMajor): a pass of more rows runs each node of the plan over sub-passes of up to
@@ -1053,6 +1056,34 @@ struct SparseKvFetcherDeleter {
   void operator()(SparseKvFetcher* p) const noexcept;
 };
 }  // namespace paged
+
+// Direct-to-slab bump allocator attached to flyx_bmodel during dry-run sizing (measure_only=true) or single-pass
+// Disk->Final materialization (device=true for VRAM, device=false for Pinned/Pageable host slabs).
+struct SlabSink {
+  uint8_t* base = nullptr;
+  size_t capacity = 0;
+  size_t cursor = 0;
+  bool device = false;
+  bool measure_only = false;
+  void* carve(size_t bytes) {
+    if (bytes == 0) return nullptr;
+    const size_t aligned = (cursor + 255) & ~size_t(255);
+    const size_t end = size_add(aligned, bytes);
+    if (!measure_only && end > capacity) {
+      throw std::out_of_range("SlabSink overflow: need " + std::to_string(end) + " > cap " +
+                              std::to_string(capacity));
+    }
+    cursor = end;
+    if (measure_only) {
+      return reinterpret_cast<void*>(uintptr_t(0x10000) + aligned);
+    }
+    return base + aligned;
+  }
+};
+struct SkeletonData;
+struct SkeletonDataDeleter {
+  void operator()(SkeletonData* p) const noexcept;
+};
 }  // namespace flyx::cuda
 
 // Device and pinned allocations outlive all model-owned DMA streams and graph handles.
@@ -1128,6 +1159,9 @@ struct flyx_bmodel : ModelAllocations {
   // Declared before paged_weights so ~PagedWeightsState joins tail_thread before ~PagedRuntime destroys transfer_engine_.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;
+  flyx::cuda::SlabSink* slab_sink = nullptr;
+  bool skeleton_mode = false;
+  std::unique_ptr<flyx::cuda::SkeletonData, flyx::cuda::SkeletonDataDeleter> skeleton;
   bool paged_any_pageable_decode = false;  // true when active decode plan has >= 1 PageablePool cold expert_group
   bool allows_graphs() const { return opt.graphs && (!offload || offload->allows_graphs()); }
   size_t vision_dev_bytes = 0, vision_host_bytes = 0, vision_disk_bytes = 0;
@@ -1301,6 +1335,9 @@ struct flyx_bmodel : ModelAllocations {
   template <class T>
   T* alloc(size_t n, const std::source_location& where = std::source_location::current()) {
     const size_t amount = flyx::cuda::size_mul(n, sizeof(T));
+    if (slab_sink) {
+      return static_cast<T*>(slab_sink->carve(amount));
+    }
     if (packing && amount) {
       const size_t before = arena.pieces.mapped;
       void* p = nullptr;
@@ -2335,6 +2372,12 @@ struct Pass {
 // loader/bind.cpp: blocks and the state table from the description's tables; uploads the weights.
 void bind(flyx_bmodel* m, const flyx_model_desc& d, LoadTimes* times = nullptr,
           std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
+// Metadata-only skeleton bind (paged_skeleton=1): shapes blocks/states and binds only non-paged fixed blocks (0 target
+// weight I/O, 0 LayerRing, 0 MappedExperts); paged weight objects are materialized directly from disk at phase=2.
+void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d,
+                   std::optional<uint64_t> free_pinned_ram_bytes = std::nullopt);
+// Maximum gather bounce bytes across mapped or paged MoE layers (works with or without legacy MappedExperts).
+size_t paged_gather_bytes(const flyx_bmodel* m, int pairs);
 // Resolve placement from the representation the loader uploads. Optionally report resident bytes and vision weights.
 int resolve_vision_device(const flyx_model_desc& desc, const BackendOptions& opt, uint64_t free_vram,
                           uint64_t* resident_bytes, std::vector<char>* vision_weights = nullptr);

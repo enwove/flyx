@@ -193,6 +193,16 @@ void fixture(const std::string& stem, bool parent, const std::string& backend, b
     Engine engine;
     std::string err;
     require(engine.load(file.empty() ? stem + ".gguf" : file, opt, &err), err);
+    if (backend == "cuda" && engine.model().model_tree() != nullptr) {
+      check(engine.unified_manifest_load() && engine.unified_loop_available(),
+            "qwen4exp zero-legacy guard: unified load & loop");
+      check(engine.plan_shadow() == nullptr && !engine.new_planner_active() && !engine.forced_shape_active(),
+            "qwen4exp zero-legacy guard: zero legacy shadow/planner/forced_shape");
+      uint64_t mig = 1;
+      check(engine.api()->legacy_migratable_host_bytes &&
+                engine.api()->legacy_migratable_host_bytes(engine.bmodel(), &mig) == 0 && mig == 0,
+            "qwen4exp zero-legacy guard: zero legacy offload buffers");
+    }
     const auto& desc = engine.model().desc();
     const auto states_of = [&](int kind) {
       return std::count_if(desc.states, desc.states + desc.n_states, [kind](const flyx_state& s) { return s.kind == kind; });
