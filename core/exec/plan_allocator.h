@@ -115,6 +115,12 @@ class PlanAllocator {
   void seed_host_pageable_keys(const std::unordered_set<uint64_t>& pageable_keys,
                                bool single_copy_experts = false);
 
+  // Record the shared weights physically bound resident on device by a successful phase-2 unified materialize
+  // publish so subsequent solves (such as load default prefill) price true kMoveInDeviceOnly / D2H costs instead of
+  // treating already-packed single-copy experts as kMoveInUnknown.
+  void seed_bound_weights(const interfaces::ResourceManifest& manifest, const plan::FlatResourcePlan& flat,
+                          uint32_t active_classes_mask, const std::vector<uint64_t>* actual_obj_bytes = nullptr);
+
   // The single producer of every allocator-owned RuntimeStateSnapshot field (active phase/layout/layers, host tiers,
   // previous decode keys, active_weights). active_weights is shared, never copied.  include_prefill_facts: also copy
   // the session's pinned and other-phase off-GPU keys (the HostTierFacts prepare projects a pass with) by value, for a

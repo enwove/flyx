@@ -276,7 +276,7 @@ class ExpertOrder {
 // Under pinned pressure, promote hot groups to single-copy device storage first.
 // Quote the largest packed size across phases and leave space for the first pass's arena.
 void promote_groups(const LoadPlacementInput& in, const ExpertOrder& order, uint64_t pin_target,
-                    uint64_t arena, LoadPlacement& out) {
+                    uint64_t arena, LoadPlacement& out, std::unordered_set<uint64_t>* promoted_keys) {
   WalkOptions packed = in.options;
   packed.pack_resident_weights_in_pool = true;
   const uint64_t gran = packed.vmm ? packed.vmm->granule_bytes : packed.held_granule_bytes;
@@ -328,6 +328,14 @@ void promote_groups(const LoadPlacementInput& in, const ExpertOrder& order, uint
   out.plan = std::move(trial);
   out.walk = std::move(checked);
   out.promoted = promoted;
+  if (promoted_keys) {
+    for (int id : candidates) {
+      if (out.plan.keep[size_t(id)] == Keep::resident && size_t(id) < out.plan.ownership.size() &&
+          out.plan.ownership[size_t(id)] == OwnershipPolicy::single_copy) {
+        promoted_keys->insert(key(in.manifest.objects[size_t(id)]));
+      }
+    }
+  }
 }
 
 // Find the largest prefix of the priority order that can stay pinned. The target
@@ -362,7 +370,7 @@ bool spill_weights(const LoadPlacementInput& in, const ExpertOrder& order, uint6
   };
   size_t lo = 0, hi = priority.size();
   if (!fits(0, target)) {
-    target = in.budgets.pinned_bytes;
+    target = in.budgets.pinned_bytes ? in.budgets.pinned_bytes : target;
     if (fits(0, target)) {
       hi = 0;
     } else {
@@ -385,20 +393,43 @@ bool spill_weights(const LoadPlacementInput& in, const ExpertOrder& order, uint6
   return true;
 }
 
-void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, LoadPlacement& out) {
+void fit_host_tiers(const LoadPlacementInput& in, uint64_t arena, LoadPlacement& out,
+                    std::unordered_set<uint64_t>* promoted_keys) {
+  if (in.explicit_pinned_mb == 0) {
+    out.plan.host_pageable.resize(in.manifest.objects.size(), 0);
+    size_t spilled = 0;
+    for (const auto& o : in.manifest.objects) {
+      if (!weight(o.kind) || !o.bytes || out.plan.keep[size_t(o.id)] == Keep::resident) continue;
+      out.plan.host_pageable[size_t(o.id)] = 1;
+      out.pinned.erase(key(o));
+      ++spilled;
+    }
+    if (spilled > 0) {
+      auto checked = walk(in.manifest, out.plan, in.options);
+      if (checked.valid) {
+        out.walk = std::move(checked);
+        out.spilled = spilled;
+      }
+    }
+    return;
+  }
   const auto& b = in.budgets;
-  if (!b.pinned_bytes) return;
+  if (!b.pinned_bytes && in.explicit_pinned_mb < 0) return;
   // The next publication needs scratch for carried rows, tap writes or just staging rings.
   const uint64_t mib = 1ull << 20;
   const uint64_t reserve = (in.row_results ? (in.max_ctx >= 65536 ? 3584 : 2560) : in.feature_taps ? 1024 : 512) * mib;
-  const uint64_t target = b.pinned_bytes > reserve ? b.pinned_bytes - reserve : b.pinned_bytes * 3 / 4;
+  uint64_t target = b.pinned_bytes
+                        ? (b.pinned_bytes > reserve ? b.pinned_bytes - reserve : b.pinned_bytes * 3 / 4)
+                        : (uint64_t(in.explicit_pinned_mb) * mib);
+  if (in.explicit_pinned_mb > 0) target = std::min(target, uint64_t(in.explicit_pinned_mb) * mib);
   const uint64_t direct_reserve = std::max(reserve, 1536 * mib);
-  const uint64_t direct = b.pinned_bytes > direct_reserve ? b.pinned_bytes - direct_reserve : target;
+  uint64_t direct = b.pinned_bytes > direct_reserve ? b.pinned_bytes - direct_reserve : target;
+  if (in.explicit_pinned_mb > 0) direct = std::min(direct, target);
   if (out.walk.host_peak_bytes <= std::min(target, direct) &&
       check_hand_plan_fit(out.walk, in.manifest, b, nullptr)) return;
   const ExpertOrder order(in);
   if (in.allow_promotion && b.device_bytes && out.walk.host_peak_bytes > direct)
-    promote_groups(in, order, direct, arena, out);
+    promote_groups(in, order, direct, arena, out, promoted_keys);
   if (out.walk.host_peak_bytes > target || !check_hand_plan_fit(out.walk, in.manifest, b, nullptr))
     spill_weights(in, order, target, out);
 }
@@ -423,8 +454,9 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
     return out;
   }
   // The manual shape was validated against its own budgets before projection.
+  std::unordered_set<uint64_t> promoted_keys;
   if (!in.hand) {
-    fit_host_tiers(in, arena, out);
+    fit_host_tiers(in, arena, out, &promoted_keys);
     std::string why;
     if (!check_hand_plan_fit(out.walk, in.manifest, in.budgets, &why)) {
       out.error = "initial load placement exceeds budgets: " + why;
@@ -439,6 +471,9 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
         id < out.plan.ownership.size() && out.plan.ownership[id] == OwnershipPolicy::single_copy)
       out.single_copy_experts = true;
   }
+  // Direct-to-GPU single_copy expert groups were promoted under pinned pressure; if wide prefill later retires any
+  // of them off GPU to stream them, their temporary spill home must be HostTier::pageable (staged via stage_ring).
+  for (uint64_t k : promoted_keys) out.pageable.insert(k);
   return out;
 }
 

@@ -2541,7 +2541,24 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         phase0_pool_ceiling = (fr_before + cur_pool > phase0_need_outside) ? (fr_before + cur_pool - phase0_need_outside) : 0;
       }
     }
-    m->paged->load_plan(&effective_plan, preserve_resident_kv, phase0_pool_ceiling);
+    size_t live_pinned_ceiling = std::numeric_limits<size_t>::max();
+    if (plan->phase == 0u || plan->phase == 1u) {
+      uint64_t pin_use = 0, pin_cap = 0;
+      if (host_pinned(&pin_use, &pin_cap) == 0 && pin_cap > 0) {
+        const size_t gran = vmm_supported() ? vmm_granularity() : size_t(1);
+        // Reserve 256 MiB below live OS pinned headroom for stage_ring / bounce allocations outside host_pool_
+        // so retiring single-copy weights spill cleanly to PageablePool instead of tripping WDDM pinned OOM.
+        const uint64_t pin_margin = uint64_t(256) << 20;
+        const uint64_t pin_room = pin_cap > pin_use + pin_margin ? (pin_cap - pin_use - pin_margin) : 0;
+        const size_t cur_host_created = m->paged->host_pool().created_bytes();
+        const size_t pool_ceiling =
+            cur_host_created > std::numeric_limits<size_t>::max() - size_t(pin_room)
+                ? std::numeric_limits<size_t>::max()
+                : (cur_host_created + size_t(pin_room));
+        live_pinned_ceiling = (pool_ceiling / gran) * gran;
+      }
+    }
+    m->paged->load_plan(&effective_plan, preserve_resident_kv, phase0_pool_ceiling, live_pinned_ceiling);
     const uintptr_t arena_va_after = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     if (arena_va_before != 0 && arena_va_after != arena_va_before) {
       // Shared phase pool VA relocated on growth: invalidate any captured decode graphs holding the old base.

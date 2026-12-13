@@ -201,8 +201,14 @@ void test_host_tiers() {
   f.input.allow_promotion = true;
   r = f.solve();
   check(r.error.empty() && r.promoted && r.single_copy_experts && r.plan.keep.back() == plan::Keep::resident &&
-            r.plan.keep.front() != plan::Keep::resident, "promote hot groups without moving pinned reads: " + r.error);
+            r.plan.keep.front() != plan::Keep::resident && r.pageable.count(last),
+        "promote hot groups without moving pinned reads and spill promoted single_copy groups to pageable: " + r.error);
   f.input.allow_promotion = false;
+  f.input.explicit_pinned_mb = 0;
+  r = f.solve();
+  check(r.error.empty() && r.spilled == 12 && r.pageable.size() == 12 && r.pinned.empty(),
+        "explicit pinned_host_mb=0 spills all non-resident weights to pageable: " + r.error);
+  f.input.explicit_pinned_mb = -1;
   for (const auto& o : f.manifest.objects) f.pinned.insert(o.key);
   r = f.solve();
   check(r.error.empty() && r.walk.host_peak_bytes <= f.input.budgets.pinned_bytes && r.spilled &&

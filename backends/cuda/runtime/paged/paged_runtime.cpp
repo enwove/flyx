@@ -1477,7 +1477,8 @@ void PagedRuntime::detach_session(uint64_t id) {
   note_backing_change();
 }
 
-void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling) {
+void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
+                             size_t live_pinned_ceiling) {
   if (executor_.in_pass()) {
     throw std::logic_error("paged PagedRuntime::load_plan: cannot replace plan while a pass is active");
   }
@@ -2783,12 +2784,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       const auto t_ret0 = vmm::Clock::now();
       // Pre-allocate host arena slices in two contiguous batches (pinned + pageable) for retiring single-copy
       // expert_group weights so Windows WDDM executes O(segments) cuMemSetAccess calls instead of one per expert.
+      const size_t eff_host_cap = std::min(host_pool_.cap_bytes(), live_pinned_ceiling);
       std::unordered_map<int, HostTier> batched_retire_tier;
       {
         std::vector<std::pair<int, size_t>> pinned_batch;
         std::vector<std::pair<int, size_t>> pageable_batch;
-        size_t est_pinned_lent = active_host_lent_bytes();
-        const size_t host_cap = host_pool_.cap_bytes();
+        const size_t est_pinned_base = active_host_lent_bytes();
+        size_t batch_pinned_raw = 0;
         for (const auto& old : retired_from_residency) {
           if (old.offset != 0 || old.bytes == 0) continue;
           const ObjectRecord& rec = table_.get(old.object);
@@ -2809,13 +2811,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             if (pit != prev_pool_by_tid.end() && old.bytes <= pit->second.bytes) continue;  // deferred to wave_evict
           }
           const size_t aligned = vmm::round_up(std::max<size_t>(rec.logical_bytes, old.bytes), size_t(256));
-          if (t == HostTier::pinned && host_cap < std::numeric_limits<size_t>::max() &&
-              est_pinned_lent + vmm::round_up(aligned, gran) > host_cap) {
+          if (t == HostTier::pinned && eff_host_cap < std::numeric_limits<size_t>::max() &&
+              est_pinned_base + vmm::round_up(batch_pinned_raw + aligned, gran) > eff_host_cap) {
             t = HostTier::pageable;
           }
           if (t == HostTier::pinned) {
             pinned_batch.emplace_back(old.object, old.bytes);
-            est_pinned_lent += aligned;
+            batch_pinned_raw += aligned;
           } else {
             pageable_batch.emplace_back(old.object, old.bytes);
           }
@@ -2873,8 +2875,8 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         // resident weights' pinned granules), land retiring single-copy weights in PageablePool first; Step C will
         // retier any planned-pinned host_read weights into the exact pinned granules freed by incoming H2D moves.
         if (single_copy_weight && !rec.has_host_backing() && target_tier == HostTier::pinned &&
-            host_pool_.cap_bytes() < std::numeric_limits<size_t>::max() &&
-            active_host_lent_bytes() + vmm::round_up(old.bytes, gran) > host_pool_.cap_bytes()) {
+            eff_host_cap < std::numeric_limits<size_t>::max() &&
+            active_host_lent_bytes() + vmm::round_up(old.bytes, gran) > eff_host_cap) {
           target_tier = HostTier::pageable;
         }
         // A fixed-VA demand-paged KV/recurrent object's granules hold every token decode rounds wrote inside those
@@ -3338,8 +3340,9 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             bool any_d2h = false;
             for (const auto& ev : cur_evicts) {
               HostTier dst_tier = HostTier::pinned;
-              if (host_pool_.cap_bytes() < std::numeric_limits<size_t>::max() &&
-                  active_host_lent_bytes() + vmm::round_up(ev.bytes, gran) > host_pool_.cap_bytes()) {
+              const size_t wave_host_cap = std::min(host_pool_.cap_bytes(), live_pinned_ceiling);
+              if (wave_host_cap < std::numeric_limits<size_t>::max() &&
+                  active_host_lent_bytes() + vmm::round_up(ev.bytes, gran) > wave_host_cap) {
                 dst_tier = HostTier::pageable;
               }
               table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &load_vmm_stats_);
@@ -3838,27 +3841,34 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
               demote_ids.push_back(tid);
             }
           }
+          auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
+            std::vector<HostTransferEngine::CopySpan> tmp(count);
+            for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
+            transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
+          };
+          if (!demote_ids.empty()) {
+            table_.retier_host_backing_batch(demote_ids, HostTier::pageable, &load_vmm_stats_, batch_copy);
+          }
           std::vector<int> promote_ids;
+          const size_t eff_promote_cap = std::min(host_pool_.cap_bytes(), live_pinned_ceiling);
+          const size_t promote_base_lent = active_host_lent_bytes();
+          size_t promote_raw = 0;
           for (int tid : host_read_tids_) {
             if (cur_res_tids.count(tid) != 0) continue;
             const auto& rec = table_.get(tid);
             if (!is_weight_class(rec.kind) || rec.external_host) continue;
             if (rec.host_tier == HostTier::pageable && rec.planned_host_pageable == 0) {
+              const size_t aligned = vmm::round_up(rec.logical_bytes, size_t(256));
+              if (rec.kind == ObjectClass::expert_group && eff_promote_cap < std::numeric_limits<size_t>::max() &&
+                  promote_base_lent + vmm::round_up(promote_raw + aligned, gran) > eff_promote_cap) {
+                continue;
+              }
+              promote_raw += aligned;
               promote_ids.push_back(tid);
             }
           }
-          if (!demote_ids.empty() || !promote_ids.empty()) {
-            auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
-              std::vector<HostTransferEngine::CopySpan> tmp(count);
-              for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
-              transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
-            };
-            if (!demote_ids.empty()) {
-              table_.retier_host_backing_batch(demote_ids, HostTier::pageable, &load_vmm_stats_, batch_copy);
-            }
-            if (!promote_ids.empty()) {
-              table_.retier_host_backing_batch(promote_ids, HostTier::pinned, &load_vmm_stats_, batch_copy);
-            }
+          if (!promote_ids.empty()) {
+            table_.retier_host_backing_batch(promote_ids, HostTier::pinned, &load_vmm_stats_, batch_copy);
           }
           last_load_diag_.retier_ms += vmm::elapsed_ms(t_rt0);
         }

@@ -53,6 +53,7 @@ struct LoadPlacementInput {
   bool row_results = false;
   bool feature_taps = false;
   bool allow_promotion = false;
+  int64_t explicit_pinned_mb = -1;
   const HandLoadPlacement* hand = nullptr;
 };
 

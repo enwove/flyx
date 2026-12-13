@@ -2019,6 +2019,7 @@ bool publish_session_decode_home(Session& s, std::string* err) {
     return false;
   }
   std::lock_guard<std::recursive_mutex> rlock(e->resource_plan_mu());
+  if (e->generations() <= 1) e->release_unified_prefill_plans();
   // Generation::unified_bindable: a session whose requests run elsewhere launches under the engine's decode plan.
   if (!e->unified_loop_available() || e->owns_forced_shape(s) || plan::use_new_planner())
     return e->ensure_decode_resource_plan(err);
@@ -2071,6 +2072,7 @@ void Generation::unified_bind_session(int pos_begin) {
 bool Generation::unified_ensure_decode_home(std::string* err) {
   if (!unified_active_) return true;
   std::lock_guard<std::recursive_mutex> rlock(e_->resource_plan_mu());
+  if (e_->generations() <= 1) e_->release_unified_prefill_plans();
   const int64_t live_pos =
       std::max<int64_t>({int64_t(pos_), int64_t(s_->state_pos()), int64_t(s_->tokens().size()), 1});
   const plan::WorkBatch dec_work = unified_work_batch(1, live_pos, true);

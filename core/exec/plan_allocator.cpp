@@ -305,6 +305,27 @@ void PlanAllocator::seed_host_pageable_keys(const std::unordered_set<uint64_t>& 
   mark_inputs_changed();
 }
 
+void PlanAllocator::seed_bound_weights(const interfaces::ResourceManifest& manifest,
+                                       const plan::FlatResourcePlan& flat, uint32_t active_classes_mask,
+                                       const std::vector<uint64_t>* actual_obj_bytes) {
+  auto w = bound_weights(manifest, flat);
+  if (w && actual_obj_bytes && actual_obj_bytes->size() == flat.objects.size()) {
+    auto adjusted = std::make_shared<plan::ActiveWeightLayout>(*w);
+    for (size_t i = 0; i < flat.objects.size(); ++i) {
+      const flyx_res_object& fo = flat.objects[i];
+      if (fo.resident == 0 || (adjusted->known_classes_mask & kind_bit(fo.kind)) == 0) continue;
+      if ((*actual_obj_bytes)[i] > 0) {
+        adjusted->resident[fo.key].bytes = (*actual_obj_bytes)[i];
+      }
+    }
+    w = std::move(adjusted);
+  }
+  active_weights_ = restrict_weights(w, flat, active_classes_mask);
+  if (active_weights_ && (active_weights_->known_classes_mask & ~active_classes_mask) != 0) {
+    active_weights_.reset();
+  }
+}
+
 void PlanAllocator::fill_snapshot(plan::RuntimeStateSnapshot* st, bool include_prefill_facts) const {
   if (!st) return;
   // Copies, not pointers: a publish swaps these sets (prepare's commit), so a snapshot that pointed at them would see

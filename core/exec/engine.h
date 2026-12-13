@@ -637,6 +637,7 @@ class Engine {
   plan::WorkBatch make_unified_work_batch(int rows, int64_t pos_begin, bool is_decode_round,
                                           uint64_t session_id = 0) const;
   flyx_plan* acquire_unified_prefill_plan(const plan::HandPlanShape& shape, std::string* err = nullptr);
+  void release_unified_prefill_plans();
   const plan::HardwareSpeeds& hardware_speeds() const { return hardware_speeds_; }
   const plan::ExactStepWorkModel* step_work_model() const { return step_work_model_.get(); }
   const plan::ExpertHeatTable& expert_heat() const { return expert_heat_; }

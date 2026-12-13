@@ -16095,6 +16095,12 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   load.row_results = (resource_active_classes_mask_ & (1u << uint32_t(FLYX_RES_OBJ_ROW_RESULT))) != 0;
   load.feature_taps = (resource_active_classes_mask_ & (1u << uint32_t(FLYX_RES_OBJ_FEATURE_TAP))) != 0;
   load.allow_promotion = calibrate_after_pack;
+  if (const std::string pin_mb_str = interfaces::backend_opt_get(opt_.backend_options, "pinned_host_mb");
+      !pin_mb_str.empty()) {
+    char* end = nullptr;
+    const long long mb = std::strtoll(pin_mb_str.c_str(), &end, 10);
+    if (end && *end == '\0' && mb >= 0) load.explicit_pinned_mb = int64_t(mb);
+  }
   load.hand = hand_placement ? &*hand_placement : nullptr;
   session_resident_keys_.clear();
   std::optional<plan::UnifiedPlan> first_prefill;
@@ -16184,6 +16190,9 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan_allocator_.clear();
   session_pinned_keys_ = std::move(placement.pinned);
   plan_allocator_.seed_host_pageable_keys(placement.pageable, calibrate_after_pack && placement.single_copy_experts);
+  if (calibrate_after_pack) {
+    plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &actual_obj_bytes);
+  }
   unified_manifest_ready_ = true;
   // The published plan made the paged K/V slots an OWNER build binds: B1 is priced again (before it, OWNER built as
   // LIVE does where there are no slots, at Bn).
@@ -16772,6 +16781,7 @@ void Engine::note_resource_phase(int phase) {
 bool Engine::ensure_decode_resource_plan(std::string* err) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
+  if (generations() <= 1) release_unified_prefill_plans();
   if (unified_loop_available() && !plan::use_new_planner()) {
     if (plan_allocator_.active_phase() == 1) {
       active_resource_phase_ = 1;
@@ -18019,6 +18029,18 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
     if (qfn(bm_, &prog, &ws_q, &cpr) == 0) unified_prefill_plan_ws_bytes_ = ws_q;
   }
   return lowered;
+}
+
+void Engine::release_unified_prefill_plans() {
+  std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
+  if (unified_prefill_plans_.empty()) return;
+  if (api_) {
+    for (auto& [k, p] : unified_prefill_plans_) {
+      if (p) api_->plan_free(p);
+    }
+  }
+  unified_prefill_plans_.clear();
+  unified_prefill_plan_ws_bytes_ = 0;
 }
 
 }  // namespace flyx
