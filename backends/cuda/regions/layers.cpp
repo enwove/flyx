@@ -3757,6 +3757,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                            rv.b.moe_gu, 2 * I, st);
         };
         int grouped_blocks = 0;
+        bool act_after = !fused && !f.separate_gate_up;
         if (f.separate_gate_up) {
           // Separately stored gate and up (each group's object holds planes of both): a GEMM each into its half of
           // [rows, top_k, 2 I], then the activation, as a mapped layer's unfused separate path (moe_gate_up twice,
@@ -3802,14 +3803,21 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                                fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr, BankRange{}, nullptr, nullptr,
                                &gt_gu);
         } else {
+          // A bank's ids are its slots, not the experts its biases are indexed by: a layer's gate|up biases (gpt-oss's)
+          // go on with the activation after the banks (moe_act_rows reads the routed experts), the banks taking none.
+          MoeAct bank_act = f.act;
+          bank_act.bias = nullptr;
+          const bool fuse_bank = fused && !f.act.bias;
+          act_after = !fuse_bank;
           MoeStaged gu_staged = MoeStaged::none;
           for (const auto& g : f.paged_groups) {
             const BankRange bank{g.first_expert, g.count, &gu_staged};
-            moe_bank_gate_up(in_s, H, g.gate_up, idx_s, rc, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
-                             fused ? I : 2 * I, msc, L, /*q8_ready=*/false, nullptr, bank);
+            moe_bank_gate_up(in_s, H, g.gate_up, idx_s, rc, K, I, H, bank_act, fuse_bank,
+                             fuse_bank ? rv.b.moe_act : rv.b.moe_gu, fuse_bank ? I : 2 * I, msc, L,
+                             /*q8_ready=*/false, nullptr, bank);
           }
         }
-        if (!fused && !f.separate_gate_up) {
+        if (act_after) {
           adapt_gate_up_s();
           moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
                        moe_situ_exact(L, R, f.gate_up));
@@ -3831,7 +3839,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
             moe_bank_down(rv.b.moe_act, I, g.down, idx_s, w_s, rc, K, H, I, out_s, H, /*accumulate=*/false, msc, L,
                           nullptr, 0, {bank, /*defer_reduce=*/true});
           }
-          moe_sum_slots(msc->down_buf, w_s, rc, K, H, out_s, moe_sum_adds(f), st, /*fast=*/true, msc->down16);
+          // and its down biases with the weighted sum, by the pairs' experts (a deferred bank adds none)
+          moe_sum_slots(msc->down_buf, w_s, rc, K, H, out_s, moe_sum_adds(f), st, /*fast=*/true, msc->down16, idx_s,
+                        f.down_b);
         }
         if (f.lora) {
           moe_lora_down(rv.b.moe_act, I, lora_ids_s, w_s, rc, K, f.lora.a_out, I, f.lora.rank, rv.b.lora, ldu, st);

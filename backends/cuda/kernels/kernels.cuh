@@ -2807,8 +2807,11 @@ void moe_bf16_pass(bool is_down, const bf16* xa, const ExpertMat& W, int N, int 
 // q8_ready: sc->q8_a/q8_d/q8_s already holds the staged 8-bit activations (e.g. from swiglu_moe_q8).
 // Reduce unweighted GPU and CPU slots in the router's original order.
 // pairs16 (a prompt pass's MoeScratch::down16): the slots in binary16 there instead, the same FMAs on their values.
+// bias [E, H] (null: none): the experts' down biases, added by eidx (the pairs' experts, not a bank's slots) on float32
+// slots with the weighted sum's BIAS instance, the one moe_down takes on a layer with down biases.
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st, bool fast = false, const __half* pairs16 = nullptr);
+                   bool accumulate, cudaStream_t st, bool fast = false, const __half* pairs16 = nullptr,
+                   const int* eidx = nullptr, const float* bias = nullptr);
 // Option moe_pairs_f16: whether every expert kernel a prompt pass of pass_rows rows takes for down projections of this
 // format writes its pairs in binary16 (NVFP4 experts on NVFP4 inputs, moe_nvfp4=2's W4A4 kernel; Q8_0 experts on
 // moe_q8_fast's prompt kernel).  nvfp4: NVFP4 weights; else packed blocks of blk_dtype (blk_q8: 8-bit inputs).

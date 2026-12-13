@@ -3220,8 +3220,10 @@ void moe_sum_mapped(const float* slots, const float* cold, const int* ids, int r
 }
 
 void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k, int hidden, float* out,
-                   bool accumulate, cudaStream_t st, bool fast, const __half* pairs16) {
-  const bool vec4 = fast && top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 &&
+                   bool accumulate, cudaStream_t st, bool fast, const __half* pairs16, const int* eidx,
+                   const float* bias) {
+  if (bias && (pairs16 || !eidx)) throw std::logic_error("moe_sum_slots: down biases need float32 slots and experts");
+  const bool vec4 = !bias && fast && top_k <= kMoeRouteMaxTopK && (hidden & 3) == 0 &&
                     (reinterpret_cast<uintptr_t>(pairs16 ? static_cast<const void*>(pairs16) : slots) &
                      (pairs16 ? 7u : 15u)) == 0 &&
                     (reinterpret_cast<uintptr_t>(out) & 15u) == 0;
@@ -3235,10 +3237,10 @@ void moe_sum_slots(const float* slots, const float* weights, int rows, int top_k
       kernel<<<dim3(ceil_div(H4, 256), count), 256, 0, st>>>(src, weights + first, top_k, H4,
                                                              out + size_t(at) * hidden, H4, int(accumulate));
     } else {
-      auto kernel = pairs16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
+      auto kernel = bias ? weighted_sum_kernel(bias) : pairs16 ? k_moe_weighted_sum<true> : k_moe_weighted_sum<false>;
       kernel<<<dim3(ceil_div(hidden, 256), count), 256, 0, st>>>(src, weights + first, top_k, hidden,
                                                                  out + size_t(at) * hidden, hidden, int(accumulate),
-                                                                 nullptr, nullptr);
+                                                                 bias ? eidx + first : nullptr, bias);
     }
     at += count;
   }
