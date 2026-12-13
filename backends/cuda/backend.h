@@ -44,6 +44,7 @@
 #include "backends/cuda/runtime/alloc_audit.h"
 #include "backends/cuda/runtime/checked_size.h"
 #include "backends/cuda/runtime/copy_calendar.h"
+#include "backends/cuda/runtime/cpu_execution.h"
 #include "backends/cuda/runtime/offload/offload_runtime.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
@@ -1159,7 +1160,17 @@ struct flyx_bmodel : ModelAllocations {
   }
   explicit flyx_bmodel(flyx::cuda::BackendOptions options = {}) : opt(std::move(options)) {}
   flyx::cuda::DdrEnvelope ddr;
-  std::unique_ptr<flyx::cuda::OffloadRuntime> offload;
+  std::unique_ptr<flyx::cuda::OffloadRuntime> offload;  // legacy binder only
+  std::unique_ptr<flyx::cuda::CpuExecution> cpu_execution;
+  flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
+    return cpu_execution ? &cpu_execution->dispatch : offload ? &offload->cold_executor() : nullptr;
+  }
+  flyx::cuda::HybridPool* cpu_workers() const {
+    return cpu_execution ? cpu_execution->workers() : offload ? offload->hybrid() : nullptr;
+  }
+  bool hybrid_down() const {
+    return cpu_execution ? cpu_execution->has_down() : offload && offload->has_hybrid_down();
+  }
   // Declared before paged_weights so ~PagedWeightsState joins tail_thread before ~PagedRuntime destroys transfer_engine_.
   std::unique_ptr<flyx::cuda::paged::PagedRuntime, flyx::cuda::paged::PagedRuntimeDeleter> paged;
   std::unique_ptr<flyx::cuda::paged::PagedWeightsState, flyx::cuda::paged::PagedWeightsDeleter> paged_weights;

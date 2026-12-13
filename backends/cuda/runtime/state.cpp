@@ -1965,7 +1965,7 @@ int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_
   // tokens' rows alone.  Other models' kernels change with the rows too (the tuning tables' GEMM tiles past 128 rows;
   // at 512 the GEMMs' of NVFP4 inputs and, over FP8 caches, the grouped flash kernel's), but their first prompt gains 0
   // to 3 ms for seconds of load (Qwen3.8-27B UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
-  if (!m || !out || n_out < 1 || longest < 1 || align < 1 || !m->need.moe_mxfp4 || m->offload ||
+  if (!m || !out || n_out < 1 || longest < 1 || align < 1 || !m->need.moe_mxfp4 || m->cpu_dispatch() ||
       !lazy_module_loading())
     return 0;
   longest = std::min(longest, m->prefill_launch_rows);
@@ -2734,7 +2734,9 @@ int new_seq(flyx_bmodel* m, const flyx_seq_layout* layout, bool capture_only, fl
       }
       build_seq(m, layout->max_ctx, &seq);
     });
-    if (m->offload && !capture_only) {
+    if (m->cpu_execution && !capture_only) {
+      if (auto* pool = m->cpu_workers(); pool && s->own.hybrid_box) pool->add(s->own.hybrid_box);
+    } else if (m->offload && !capture_only) {
       if (m->opt.bus_bill) s->open_maintenance = BusBill::open_session(m, s.get());
       else m->offload->on_session_open(m, s->st);
       try {
@@ -4372,6 +4374,28 @@ void alloc_dv(const flyx_bmodel* m, const DvBlock& v, flyx_seq* s) {
   d.scratch = scratch_carve(s->alloc<unsigned char>(bytes), bytes, v.slots, k_max, n.q8, false);
 }
 
+static HybridMailbox* allocate_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
+  const int k = m->cpu_execution ? m->cpu_execution->max_k() : m->offload->hybrid_K();
+  const int n = m->cpu_execution ? m->cpu_execution->max_n() : m->offload->hybrid_N();
+  HybridMailbox layout{};
+  const size_t bytes = hybrid_mailbox_layout(k, n, &layout);
+  auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
+  if (s->dry) return nullptr;
+  void* device = nullptr;
+  CK(cudaHostGetDevicePointer(&device, box, 0));
+  if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
+  box->x_at = layout.x_at;
+  box->dx_at = layout.dx_at;
+  box->ds_at = layout.ds_at;
+  box->out_at = layout.out_at;
+  box->ld_out = layout.ld_out;
+  box->rows = layout.rows;
+  box->K_max = layout.K_max;
+  box->N_max = layout.N_max;
+  box->doorbell = box->ticket = 0;
+  return box;
+}
+
 void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
   const audit::Scope audit_scope("session", "session arena");
   const RowNeeds& n = m->need;
@@ -4411,7 +4435,7 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
     }
     if (dv) CK(create_stream_flags(&s->dv.body, cudaStreamNonBlocking));
     s->dv.skip_noop = m->opt.dv_conditional;
-    const bool time_hybrid = m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() &&
+    const bool time_hybrid = m->opt.expert_hybrid_share == -3 && m->cpu_workers() &&
                              !m->ddr.points.empty();
     if (time_hybrid) s->hybrid_timing = std::make_unique<flyx_seq::TimedHybridRound[]>(kRing);
     for (auto& e : s->ev) CK(create_event_flags(&e, time_hybrid ? cudaEventDefault : cudaEventDisableTiming));
@@ -4494,29 +4518,16 @@ void build_seq(flyx_bmodel* m, int32_t max_ctx, flyx_seq* s) {
 
   // Reserve the tiny (< 2 KiB) device-side hybrid records in seq_bytes whenever MoE offload is active so a later
   // prefill -> decode phase switch that lazily activates the hybrid worker pool never allocates VRAM outside seq_bytes.
-  if (m->offload && m->need.moe_topk > 0) {
+  if (m->cpu_dispatch() && m->need.moe_topk > 0) {
     s->own.hybrid_visit = s->alloc<HybridVisit>(1);
     const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
     s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
     s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
     if (!s->dry) CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
   }
-  if (m->offload && m->offload->hybrid() && m->need.moe_topk > 0) {
-    // The hybrid cold experts' mailbox (mapped host memory, counted with the session's host bytes).
-    HybridMailbox layout{};
-    const size_t bytes = hybrid_mailbox_layout(m->offload->hybrid_K(), m->offload->hybrid_N(), &layout);
-    auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
-    if (!s->dry) {
-      void* device = nullptr;
-      CK(cudaHostGetDevicePointer(&device, box, 0));
-      if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
-      box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
-      box->ld_out = layout.ld_out;
-      box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
-      box->doorbell = box->ticket = 0;
-      s->own.hybrid_box = box;
-    }
-  }
+  // Charge the mapped mailbox to the host arena even if a later plan first enables CPU work.
+  if (m->need.moe_topk > 0 && (m->cpu_workers() || (s->dry && m->cpu_execution && m->cpu_execution->max_k() > 0)))
+    s->own.hybrid_box = allocate_hybrid_box(m, s);
   s->drafts = s->alloc<int>(size_t(m->wide_rows));
   s->P_shift = s->alloc<DevParams>(1);
   const int head_rows = std::max({FLYX_MAX_ROWS, d ? d->block : 1, ds ? ds->block : 1});
@@ -4810,33 +4821,19 @@ void seq_free(flyx_seq* s) {
     }
   }
   auto* m = s && !s->capture_only ? s->m : nullptr;
-  if (m && m->offload) m->offload->on_session_close(m, s);
+  if (m && m->cpu_execution) detach_cpu_session(m, s);
+  else if (m && m->offload) m->offload->on_session_close(m, s);
   delete s;
 }
 
 void ensure_seq_hybrid_box(flyx_bmodel* m, flyx_seq* s) {
-  if (!m || !s || s->dry || s->own.hybrid_box) return;
-  if (!m->offload || !m->offload->hybrid() || m->need.moe_topk <= 0) return;
-  const int hk = m->offload->hybrid_K();
-  const int hn = m->offload->hybrid_N();
-  if (hk <= 0 || hn <= 0) return;
-  HybridMailbox layout{};
-  const size_t bytes = hybrid_mailbox_layout(hk, hn, &layout);
-  auto* box = reinterpret_cast<HybridMailbox*>(s->host_alloc<uint8_t>(bytes));
-  if (!s->own.hybrid_visit) s->own.hybrid_visit = s->alloc<HybridVisit>(1);
-  const int pairs = FLYX_MAX_ROWS * m->need.moe_topk;
-  if (!s->own.hybrid_ids) s->own.hybrid_ids = s->alloc<int>(size_t(pairs));
-  if (!s->own.hybrid_copy) s->own.hybrid_copy = s->alloc<int>(size_t(pairs));
-  void* device = nullptr;
-  CK(cudaHostGetDevicePointer(&device, box, 0));
-  if (device != box) throw std::runtime_error("hybrid cold experts: mapped host memory at another device address");
-  box->x_at = layout.x_at, box->dx_at = layout.dx_at, box->ds_at = layout.ds_at, box->out_at = layout.out_at,
-  box->ld_out = layout.ld_out;
-  box->rows = layout.rows, box->K_max = layout.K_max, box->N_max = layout.N_max;
-  box->doorbell = box->ticket = 0;
-  CK(cudaMemset(s->own.hybrid_visit, 0, sizeof(HybridVisit)));
+  if (!m || !s || s->dry || s->own.hybrid_box || !m->cpu_workers() || m->need.moe_topk <= 0) return;
+  // build_seq charged the device records even if the first CPU work arrived on a later plan.
+  if (!s->own.hybrid_visit || !s->own.hybrid_ids || !s->own.hybrid_copy)
+    throw std::logic_error("missing per-session CPU work buffers");
+  auto* box = allocate_hybrid_box(m, s);
+  m->cpu_workers()->add(box);
   s->own.hybrid_box = box;
-  m->offload->hybrid()->add(s->own.hybrid_box);
 }
 
 void alloc_batch(flyx_bmodel* m) {

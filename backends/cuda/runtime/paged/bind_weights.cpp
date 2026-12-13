@@ -1127,12 +1127,7 @@ struct PagedWeightsState {
   std::vector<int> tail_pinned_tids;
   flyx_bmodel* tail_owner = nullptr;
   flyx_bmodel* owner_model = nullptr;
-  HybridPool* hybrid_pool = nullptr;
-  std::unique_ptr<HybridPool> owned_hybrid_pool;
-  uint8_t* owned_hybrid_share = nullptr;
-  bool owned_hybrid_down = false;
-  int owned_hybrid_K = 0;
-  int owned_hybrid_N = 0;
+  HybridPool* workers() const { return owner_model ? owner_model->cpu_workers() : nullptr; }
   // prepare_cpu_cold_experts started the workers before load_plan: the next bind registers the host slabs load_plan
   // left them to read.
   bool hybrid_planes_pending = false;
@@ -1182,20 +1177,10 @@ struct PagedWeightsState {
 
   ~PagedWeightsState() {
     stop_tail_worker();
-    if (hybrid_pool) {
-      hybrid_pool->quiesce();
-      hybrid_pool->clear_planes();
-    }
-    if (owned_hybrid_pool) {
-      if (owner_model && owner_model->offload) {
-        owner_model->offload->set_paged_hybrid(nullptr, false, 0, 0);
-      }
-      owned_hybrid_pool.reset();
-      hybrid_pool = nullptr;
-    }
-    if (owned_hybrid_share) {
-      (void)cudaFreeHost(owned_hybrid_share);
-      owned_hybrid_share = nullptr;
+    if (auto* pool = workers()) {
+      pool->quiesce();
+      pool->clear_planes();
+      if (owner_model->cpu_execution) owner_model->cpu_execution->stop();
     }
     if (pageable_decode_buf) {
       (void)cudaFree(pageable_decode_buf);
@@ -1247,10 +1232,10 @@ void hold_pageable_stage(flyx_bmodel* m, PagedWeightsState& st, size_t bytes) {
 }
 
 void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) {
-  if (!st.hybrid_pool) return;
-  st.hybrid_pool->clear_planes();
+  if (!st.workers()) return;
+  st.workers()->clear_planes();
   tbl.for_each_readable_expert_host_run([&](const uint8_t* base, size_t bytes) {
-    if (base && bytes > 0) st.hybrid_pool->register_readable_slab(base, bytes);
+    if (base && bytes > 0) st.workers()->register_readable_slab(base, bytes);
   });
 }
 
@@ -1272,8 +1257,8 @@ int cold_cpu_mat_dtype(const ExpertMat& mat, ExpertMatPlanes planes, int rounds)
 ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState& st, size_t li,
                                    HybridScratchShape* scratch = nullptr, int* max_K = nullptr, int* max_N = nullptr) {
   ColdCpuLayerFit fit;
-  if (!m || !m->offload) {
-    fit.why = "the model offloads nothing";
+  if (!m || !m->cpu_dispatch()) {
+    fit.why = "no CPU dispatcher";
     return fit;
   }
   if (li >= st.expert_layers.size() || int(li) >= kHybridSlots / 2) {
@@ -1342,8 +1327,8 @@ ColdCpuLayerFit cold_cpu_layer_fit(const flyx_bmodel* m, const PagedWeightsState
 // once a pool is attached (this call's or an earlier one's).  False, with *why, where no layer is admitted or the
 // workers or their scratch cannot start: then nothing on `st` or the model changes.
 bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string* why = nullptr) {
-  if (st.hybrid_pool) return true;
-  if (!m || !m->offload || st.expert_layers.empty()) {
+  if (st.workers()) return true;
+  if (!m || !m->cpu_dispatch() || st.expert_layers.empty()) {
     if (why) *why = "no paged expert layer is bound";
     return false;
   }
@@ -1373,8 +1358,9 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
                                                  : CpuIsa::scalar;
   const int threads =
       m->opt.expert_hybrid_threads > 0 ? m->opt.expert_hybrid_threads : hybrid_pool_threads(m->opt);
+  std::unique_ptr<HybridPool> pool;
   try {
-    st.owned_hybrid_pool = std::make_unique<HybridPool>(threads, isa);
+    pool = std::make_unique<HybridPool>(threads, isa);
   } catch (const std::exception& e) {
     if (m->verbose) {
       std::fprintf(stderr, "flyx-cuda: paged object-level CPU cold experts could not start (%s)\n", e.what());
@@ -1382,30 +1368,25 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     if (why) *why = std::string("the CPU workers could not start (") + e.what() + ")";
     return false;
   }
-  if (!st.owned_hybrid_pool->reserve_scratch(scratch_shape)) {
-    st.owned_hybrid_pool.reset();
+  if (!pool->reserve_scratch(scratch_shape)) {
     if (why) *why = "the CPU workers' scratch could not be reserved";
     return false;
   }
   st.owner_model = m;
-  if (any_down && !st.owned_hybrid_pool->reserve_whole(scratch_shape.max_down_I)) {
+  if (any_down && !pool->reserve_whole(scratch_shape.max_down_I)) {
     any_down = false;
     std::fill(layer_down.begin(), layer_down.end(), uint8_t(0));
   }
   // Deterministic paged CPU cold-expert execution: never run timing-dependent HybridPool::tune() (which varies
   // CPU/GPU split by wall-clock race and violates Gate 4 determinism across runs and batch widths). Pass share=nullptr
   // so k_hybrid_publish takes 100% of cpu_ok experts deterministically up to kHybridMaxJobs.
-  st.owned_hybrid_share = nullptr;
-  st.owned_hybrid_down = any_down;
-  st.owned_hybrid_K = max_K;
-  st.owned_hybrid_N = max_N;
-  st.hybrid_pool = st.owned_hybrid_pool.get();
   if (any_down) {
-    st.owned_hybrid_pool->set_mode(1, true);
-    st.owned_hybrid_pool->set_mode(kHybridTakeWideRows, true);
+    pool->set_mode(1, true);
+    pool->set_mode(kHybridTakeWideRows, true);
   }
+  if (!m->cpu_execution) m->cpu_execution = std::make_unique<CpuExecution>();
+  m->cpu_execution->attach(std::move(pool), any_down, max_K, max_N);
   if (m->paged) sync_hybrid_planes_quiesced(st, m->paged->objects());
-  m->offload->set_paged_hybrid(st.owned_hybrid_pool.get(), any_down, max_K, max_N);
 
   const HybridTake full_take = hybrid_share_take(1000);
   for (size_t li = 0; li < st.expert_layers.size(); ++li) {
@@ -1425,7 +1406,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
     std::fprintf(stderr,
                  "flyx-cuda: paged object-level CPU cold experts active: %d workers (isa=%d), %d/%zu layers "
                  "(whole_pair=%d)\n",
-                 st.owned_hybrid_pool->threads(), int(isa), eligible, st.expert_layers.size(), int(any_down));
+                 m->cpu_workers()->threads(), int(isa), eligible, st.expert_layers.size(), int(any_down));
   }
   return true;
 }
@@ -2617,10 +2598,10 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
     auto& mapped_exp = m->offload->mapped_experts();
     st.r1_gather_overhead = mapped_exp.r1_gather_overhead();
     st.r1_gather_save_per_cold = mapped_exp.r1_gather_save_per_cold();
-    st.hybrid_pool = m->offload->hybrid();
-    if (st.hybrid_pool) {
-      st.hybrid_pool->quiesce();
-      st.hybrid_pool->clear_planes();
+    st.owner_model = m;
+    if (st.workers()) {
+      st.workers()->quiesce();
+      st.workers()->clear_planes();
     }
     struct PendingExpert {
       int p = -1;
@@ -3190,9 +3171,9 @@ void migrate_weights(flyx_bmodel* m, PagedWeightsState& st) {
         sample_peak_host();
       }
     }
-    if (st.hybrid_pool) {
+    if (st.workers()) {
       sync_hybrid_planes_quiesced(st, tbl);
-      st.hybrid_pool->resume();
+      st.workers()->resume();
     }
   }
 
@@ -4156,6 +4137,13 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
 
   st.migrated = true;
   st.from_skeleton = true;
+  // Sessions can be sized and created before the first plan that uses CPU workers.
+  if (m->cpu_execution) {
+    int k = 0, n = 0;
+    for (size_t li = 0; li < st.expert_layers.size(); ++li)
+      (void)cold_cpu_layer_fit(m, st, li, nullptr, &k, &n);
+    m->cpu_execution->set_mailbox_shape(k, n);
+  }
   m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   if (m->release_draft_blocks) {
     m->release_draft_blocks();
@@ -4728,10 +4716,10 @@ void bind_paged_weights(flyx_bmodel* m) {
     }
     if (st.last_retier_moves > 0) {
       m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
-      if (st.hybrid_pool) {
-        st.hybrid_pool->quiesce();
+      if (st.workers()) {
+        st.workers()->quiesce();
         sync_hybrid_planes_quiesced(st, tbl);
-        st.hybrid_pool->resume();
+        st.workers()->resume();
       }
       const auto retier_t1 = std::chrono::steady_clock::now();
       st.last_retier_ms = std::chrono::duration<double, std::milli>(retier_t1 - retier_t0).count();
@@ -4818,10 +4806,10 @@ void bind_paged_weights(flyx_bmodel* m) {
 
   // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for
   //    CPU cold experts were prepared, or the plan refused, by prepare_cpu_cold_experts before load_plan.
-  if (st.hybrid_planes_pending && st.hybrid_pool) {
-    st.hybrid_pool->quiesce();
+  if (st.hybrid_planes_pending && st.workers()) {
+    st.workers()->quiesce();
     sync_hybrid_planes_quiesced(st, tbl);
-    st.hybrid_pool->resume();
+    st.workers()->resume();
   }
   st.hybrid_planes_pending = false;
   bool any_pageable_decode_model = false;
@@ -4873,7 +4861,7 @@ void bind_paged_weights(flyx_bmodel* m) {
         base = ge.gpu_accessible ? rec.host_ptr() : rec.fixed_device_ptr();
       }
       cur_bases[size_t(gi)] = base;
-      cur_hosts[size_t(gi)] = ge.host_ptr;
+      cur_hosts[size_t(gi)] = ge.gpu_accessible ? ge.host_ptr : nullptr;
 
       auto& pg = new_groups[size_t(gi)];
       pg.first_expert = ge.first_expert;
@@ -4928,11 +4916,11 @@ void bind_paged_weights(flyx_bmodel* m) {
         moe.paged_any_pageable_cold = any_pageable_cold_in_layer;
         any_ptr_changed = true;
       }
-      if (m->offload && !moe.mapped && !moe.cold_gu) {
-        ColdWorkExecutor& cexec = m->offload->cold_executor();
+      if (m->cpu_dispatch() && !moe.mapped && !moe.cold_gu) {
+        ColdWorkExecutor& cexec = *m->cpu_dispatch();
         ColdLayerMechanics mech = cexec.layer_mechanics(&moe);
         mech.has_mapped_pages = true;
-        mech.has_hybrid_pool = moe.paged_hybrid_ready && m->offload->hybrid() != nullptr;
+        mech.has_hybrid_pool = moe.paged_hybrid_ready && m->cpu_workers() != nullptr;
         cexec.bind_layer_mechanics(&moe, mech);
         if (moe.paged_hybrid_ready && moe.paged_hybrid_index >= 0) {
           cexec.bind_layer_hybrid_index(&moe, moe.paged_hybrid_index);
@@ -5035,7 +5023,7 @@ void bind_paged_weights(flyx_bmodel* m) {
   // already-populated high-zone decode experts so Request 0's phase=0 -> phase=1 transition never pays ~30 ms of
   // probe + thread-pool creation latency inside prefill wall-clock.
   if (!st.from_test && !initial_high_zone_ptrs.empty() && !st.expert_layers.empty()) {
-    if (!st.hybrid_pool) {
+    if (!st.workers()) {
       std::unordered_set<int> decode_res_tids;
       for (const auto& dp : rt.last_decode_resident_holds()) decode_res_tids.insert(dp.object);
       bool any_decode_cold_cpu = false;
@@ -5088,10 +5076,10 @@ void bind_paged_weights(flyx_bmodel* m) {
     any_host_changed = true;
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   }
-  if (any_host_changed && st.hybrid_pool) {
-    st.hybrid_pool->quiesce();
+  if (any_host_changed && st.workers()) {
+    st.workers()->quiesce();
     sync_hybrid_planes_quiesced(st, tbl);
-    st.hybrid_pool->resume();
+    st.workers()->resume();
   }
   // Always keep m->pinned_weight_bytes and paged_any_pageable_decode in sync with active ObjectTable state.
   if (!st.from_test) {
@@ -5388,11 +5376,11 @@ int read_cold_layer_caps(const flyx_bmodel* m, uint32_t* out_caps, uint32_t capa
     }
     uint32_t bits = 0;
     // The binder gives every paged expert layer in-place host reads (ColdLayerMechanics::has_mapped_pages).
-    if (m->offload && unmapped && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
+    if (m->cpu_dispatch() && unmapped && el.group_experts > 0 && !el.groups.empty()) bits |= FLYX_COLD_CAP_GPU_MAPPED;
     // Workers already attached decide what they serve; before any, the rule they will be built by.
     const ColdCpuLayerFit fit = cold_cpu_layer_fit(m, *st, li);
-    const bool gate_up = fit.gate_up && (!st->hybrid_pool || ready);
-    const bool whole = gate_up && (st->hybrid_pool ? down : fit.whole);
+    const bool gate_up = fit.gate_up && (!st->workers() || ready);
+    const bool whole = gate_up && (st->workers() ? down : fit.whole);
     if (gate_up) bits |= FLYX_COLD_CAP_CPU_GATE_UP;
     if (whole) bits |= FLYX_COLD_CAP_CPU_WHOLE;
     if (gate_up && exact) bits |= FLYX_COLD_CAP_CPU_EXACT;
@@ -5437,7 +5425,7 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
                                fit.why);
     }
   }
-  const bool started = !st->hybrid_pool;
+  const bool started = !st->workers();
   std::string why;
   if (!ensure_paged_hybrid_pool(m, *st, &why)) {
     throw std::runtime_error("the plan hands cold experts to the CPU, but " + why);

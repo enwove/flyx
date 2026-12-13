@@ -3364,7 +3364,7 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     mlp_body(const_cast<float*>(cur), block<MlpBlock>(s->m, f.mlp), R, rv.b.h, rv.b.proj, rv.ld_proj, rv.b.act,
              rv.ld_act, L, fused, false, mlp_y);
   const bool partial_probe_k = (ps.moe_probe_k > 0 && ps.moe_probe_k < f.top_k);
-  const auto* moe_offload = ps.s->m->offload.get();
+  const auto* cpu = ps.s->m->cpu_dispatch();
   // A probe can hold GPU projections even below the serving staging threshold
   // when every expert is cold. Dispatch the held operands, with the probe's exact R rows.
   const bool held_probe = f.mapped && ps.probe_routes && ps.sub >= 0;
@@ -3375,13 +3375,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
   const ColdWorkPlan cold_plan =
       ps.bypass_cold_cpu
           ? ColdWorkPlan{true, false, false, 0, false, true, nullptr}
-          : (moe_offload ? moe_offload->cold_executor().plan_work(cold_item)
+          : (cpu ? cpu->plan_work(cold_item)
                          : ColdWorkPlan{true, true, true, 255, can_mapped_prefill, true, nullptr});
   if (!cold_plan.supported)
     throw std::runtime_error(std::string("cold_work_executor: ") +
                              (cold_plan.refusal ? cold_plan.refusal : "unsupported cold work"));
-  if (!ps.bypass_cold_cpu && !moe_offload && (f.mapped || f.cold_gu))
-    throw std::runtime_error("cold_work_executor: cold experts require OffloadRuntime");
+  if (!ps.bypass_cold_cpu && !cpu && (f.mapped || f.cold_gu))
+    throw std::runtime_error("cold_work_executor: cold experts require a CPU dispatcher");
   const bool mapped_prefill =
       !ps.bypass_cold_cpu && can_mapped_prefill && cold_plan.read_mapped_pages && cold_plan.stage_mapped_prefill;
   const bool beside = !ps.bypass_cold_cpu && can_beside && cold_plan.read_mapped_pages;
@@ -3610,7 +3610,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                       {BankRange{E, M, &dn_staged}, true}, nullptr, /*q8_ready=*/true);
         moe_sum_slots(msc->down_buf, rv.b.moe_w, R, K, H, down_out, moe_sum_adds(f), st);
       } else {
-        const bool hybrid = !f.lora && !f.paged_any_pageable_cold && hybrid_round(ps, f, msc, cold_plan);
+        // The pageable stage patches only the GPU base table. The CPU uses the independent
+        // host table and per-expert cpu_ok mask, which excludes every staged group.
+        const bool hybrid = !f.lora && hybrid_round(ps, f, msc, cold_plan);
         const bool hybrid_q8 = hybrid && hybrid_q8_rows(ps, f.gate_up);
         const bool hybrid_down = hybrid && hybrid_down_round(ps, f, msc, cold_plan);
         if (hybrid) {
@@ -3964,9 +3966,9 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
     // mapped pages, never staged for a prompt pass, gathered beside or computed by the CPU (cpu_refusal)
     if (f.cold_gu) throw std::logic_error("an MoE layer with adapters whose cold experts the CPU computes");
     run_gpu_moe(cold_plan);
-  } else if (moe_offload) {
+  } else if (cpu) {
     std::string dispatch_err;
-    if (!moe_offload->cold_executor().dispatch(
+    if (!cpu->dispatch(
             cold_item, f.mapped != nullptr, f.cold_gu != nullptr, can_mapped_prefill, can_beside,
             [&] { f.mapped->owner->prefill(ps, f, msc, down_out, moe_sum_adds(f), fused); },
             [&] { hybrid_experts(ps, f, msc, down_out, moe_sum_adds(f), fused); },

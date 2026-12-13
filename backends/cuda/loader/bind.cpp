@@ -4598,10 +4598,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   m->packing = false;
   L.finish();
 
-  if (any_moe_block) {
-    m->offload = std::make_unique<OffloadRuntime>();
-    m->offload->init_cold_executor(m);
-  }
+  if (any_moe_block) m->cpu_execution = std::make_unique<CpuExecution>();
   m->layer_major_model_refusal = layer_major_refusal(sd);
   m->can_place_dense_layers = !sk.phys_wls.empty();
   m->can_place_embed = sk.embed_wl >= 0;

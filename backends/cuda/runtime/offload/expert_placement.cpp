@@ -256,39 +256,10 @@ void OffloadRuntime::report_first_decode_routes(int rounds) {
 
 uint64_t OffloadRuntime::gather_gen() const { return mapped_ ? mapped_->gather_gen() : 0; }
 
-HybridPool* OffloadRuntime::hybrid() const {
-  return paged_hybrid_ ? paged_hybrid_ : (mapped_ ? mapped_->hybrid() : nullptr);
-}
-
-bool OffloadRuntime::has_hybrid_down() const {
-  return paged_hybrid_ ? paged_hybrid_down_ : (mapped_ && mapped_->has_hybrid_down());
-}
-
-bool OffloadRuntime::has_dynamic_hybrid_down() const {
-  // Deterministic paged hybrid locks whole-pair mode permanently and never toggles between gate|up-only and whole-pair
-  // CUDA graphs at runtime; only legacy mapped HybridTuner needs room for both graphs simultaneously.
-  return !paged_hybrid_ && mapped_ && mapped_->has_hybrid_down();
-}
-
-int OffloadRuntime::hybrid_K() const {
-  return paged_hybrid_ ? paged_hybrid_K_ : (mapped_ ? mapped_->hybrid_K() : 0);
-}
-
-int OffloadRuntime::hybrid_N() const {
-  return paged_hybrid_ ? paged_hybrid_N_ : (mapped_ ? mapped_->hybrid_N() : 0);
-}
-
-void OffloadRuntime::set_paged_hybrid(HybridPool* pool, bool has_down, int hybrid_K, int hybrid_N) {
-  paged_hybrid_ = pool;
-  paged_hybrid_down_ = pool && has_down;
-  paged_hybrid_K_ = pool ? hybrid_K : 0;
-  paged_hybrid_N_ = pool ? hybrid_N : 0;
-  cold_executor_.bind_hybrid_pool(pool);
-}
-
-void OffloadRuntime::hybrid_wake(bool hands_off) const {
-  if (auto* pool = hybrid()) pool->wake(hands_off);
-}
+HybridPool* OffloadRuntime::hybrid() const { return mapped_ ? mapped_->hybrid() : nullptr; }
+bool OffloadRuntime::has_hybrid_down() const { return mapped_ && mapped_->has_hybrid_down(); }
+int OffloadRuntime::hybrid_K() const { return mapped_ ? mapped_->hybrid_K() : 0; }
+int OffloadRuntime::hybrid_N() const { return mapped_ ? mapped_->hybrid_N() : 0; }
 
 bool OffloadRuntime::request_boundary(int begin, cudaStream_t stream) {
   const bool applied = mapped_ ? mapped_->request_boundary(begin, stream) : begin != 2;
@@ -466,36 +437,7 @@ void OffloadRuntime::maintain_locked(flyx_bmodel* m, ColdWorkspace& ws) {
 }
 
 void OffloadRuntime::on_session_close(flyx_bmodel* m, const flyx_seq* sequence) {
-  if (auto* pool = hybrid(); pool && sequence && sequence->own.hybrid_box) {
-    pool->remove(sequence->own.hybrid_box);
-    HybridVisit v{};
-    const bool read =
-        m && m->verbose && cudaMemcpy(&v, sequence->own.hybrid_visit, sizeof(v), cudaMemcpyDeviceToHost) == cudaSuccess;
-    if (read) {
-      const auto t = pool->tune_stats();
-      std::fprintf(stderr,
-                   "flyx-cuda: hybrid cold experts: a session's layer visits handed the CPU %u times, %u of them "
-                   "computed by the GPU (late or refused); the online take: %llu answers measured, %llu late, %llu "
-                   "slow, raised %llu, lowered %llu, %llu probes, share %d%% to %d%%; cap %d%% (lowest %d%%), %llu "
-                   "trials, %llu moved\n",
-                   v.handed, v.landed_late, (unsigned long long)t.visits, (unsigned long long)t.late,
-                   (unsigned long long)t.slow, (unsigned long long)t.raised, (unsigned long long)t.lowered,
-                   (unsigned long long)t.probes, t.low > t.high ? 0 : (t.low * 100 + 127) / 255,
-                   (t.high * 100 + 127) / 255, (t.cap * 100 + 127) / 255, (t.cap_low * 100 + 127) / 255,
-                   (unsigned long long)t.trials, (unsigned long long)t.moves);
-    }
-    if (m && m->verbose && pool->timed()) {
-      const auto t = pool->tune_stats();
-      std::fprintf(stderr,
-                   "flyx-cuda: hybrid per token: %llu rounds plain (%.3f s), %llu probes from zero, %llu trials, "
-                   "%llu moved, cap %d%%; the trials spent %.3f ms of their budget; mode %s, %llu mode trials, "
-                   "%llu moved, the last %d pairs, the other mode %+.2f%% (t %.1f)\n",
-                   (unsigned long long)t.plain_rounds, t.plain_ns * 1e-9, (unsigned long long)t.zero_probes,
-                   (unsigned long long)t.trials, (unsigned long long)t.moves, (t.cap * 100 + 127) / 255,
-                   t.explore_ns * 1e-6, t.whole ? "whole pairs" : "gate|up", (unsigned long long)t.mode_trials,
-                   (unsigned long long)t.mode_moves, t.mode_pairs, 100 * t.mode_effect, t.mode_t);
-    }
-  }
+  detach_cpu_session(m, sequence);
   if (mapped_) mapped_->close(sequence);
   if (!cold_) return;
   auto& ws = *cold_;

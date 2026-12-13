@@ -134,7 +134,7 @@ int plan_apply(flyx_bmodel* m, const flyx_cold_plan* plan, flyx_cold_state* out)
   *out = {};
   out->hybrid_cap = out->hybrid_ceiling = -1;
   const OffloadRuntime* o = m->offload.get();
-  HybridPool* pool = o ? o->hybrid() : nullptr;
+  HybridPool* pool = m->cpu_workers();
   try {
     if (plan) {
       if (plan->hybrid_mode < -1) return fail("plan_apply: hybrid_mode must be -1 (keep), 0, 1, or 2");

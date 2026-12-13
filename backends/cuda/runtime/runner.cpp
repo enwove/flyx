@@ -1918,11 +1918,11 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
   copy_for(s, ps.strata, rows, r->prefix, true, prefill_locked);
   r->key = std::make_pair(p, (ps.cert ? 1 : 0) | (ps.pen ? 2 : 0) | (ps.relaxed ? 4 : 0) | (ps.strata << 3));
   if (r->flat >= 0) r->key.second |= (r->flat + 1) << 10;
-  if (s->m->offload && s->m->offload->hybrid()) {
+  if (s->m->cpu_workers()) {
     ensure_seq_hybrid_box(s->m, s);
     r->ps.v.b.hybrid_box = s->own.hybrid_box;
   }
-  if (const HybridPool* pool = s->m->offload ? s->m->offload->hybrid() : nullptr) {
+  if (const HybridPool* pool = s->m->cpu_workers()) {
     // One revision read per row class so a round's graph key, wake and timing arm always agree:
     // bit 0 = plain (per-token hybrid at zero), bit 1 = whole-pair (gate|up + exact SiTU + down).
     r->hybrid_arm[0] = pool->revision(1);
@@ -1933,7 +1933,7 @@ void shape_round(RoundPass* r, flyx_seq* s, bool prefill_locked) {
                                 int(HybridPool::plain_arm(r->hybrid_arm[1])) << 1);
       r->key.second |= int(ps.hybrid_plain & classes) << 6;
     }
-    if (s->m->offload->has_hybrid_down()) {
+    if (s->m->hybrid_down()) {
       ps.hybrid_down = uint8_t((int(HybridPool::down_arm(r->hybrid_arm[0])) |
                                 int(HybridPool::down_arm(r->hybrid_arm[1])) << 1) &
                                ~int(ps.hybrid_plain));
@@ -2204,7 +2204,7 @@ GraphSize round_graph_size(flyx_plan* p, flyx_seq* s) {
   const flyx_gen_params greedy{};
   RoundPass r = round_pass(p, s, &greedy);
   r.ps.hybrid_plain = 0;  // the hybrid's graph: the larger of the per-token hybrid's two (graph_keep)
-  if (s->m->offload && s->m->offload->has_hybrid_down()) r.ps.hybrid_down = 3;
+  if (s->m->hybrid_down()) r.ps.hybrid_down = 3;
 #if CUDART_VERSION >= 12040
   if (stops_on_device(s, p)) {
     Captured c;
@@ -2360,9 +2360,10 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
     // take (an adaptive round's verify on the device takes either) gives them nothing to watch for.
     auto wake = [&] {
-      if (!s->m->offload) return;
+      auto* pool = s->m->cpu_workers();
+      if (!pool) return;
       const int classes = p->adaptive() && r.flat < 0 ? 3 : 1 << row_class;
-      s->m->offload->hybrid_wake((ps.hybrid_plain & classes) != classes);
+      pool->wake((ps.hybrid_plain & classes) != classes);
     };
     wake();
     const auto& key = r.key;
@@ -2489,7 +2490,7 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
       // The per-token hybrid prices its probes from zero by what their graph costs to capture.
       const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
                                                                             capture_start).count();
-      s->m->offload->hybrid()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
+      s->m->cpu_workers()->captured(ps.rows, int64_t(ns), (ps.hybrid_plain >> row_class) & 1);
     }
     if (it == s->graph.end() && p->adaptive() && r.flat < 0) {
       // Eagerly, with nothing to stop it on the device: flat at its policy's checkpoint, shaped for those rows before
@@ -2662,7 +2663,7 @@ int startup_measure_pass_work(flyx_bmodel* m, const flyx_startup_stage_req& req,
     const bool dispatch = req.force_round == FLYX_STARTUP_ROUND_DISPATCH;
     const bool full_graph = req.force_round == interfaces::startup_decode_graph;
     if (full_graph && (req.rows != 1 || req.context_pos < 0 ||
-                       req.context_pos > INT32_MAX - FLYX_MAX_ROWS || !m->allows_graphs() || m->offload ||
+                       req.context_pos > INT32_MAX - FLYX_MAX_ROWS || !m->allows_graphs() || m->cpu_dispatch() ||
                        m->has_certified_head))
       return fail("startup decode graph: requires a resident plain graph");
     const bool round = dispatch || full_graph || req.force_round == FLYX_STARTUP_ROUND_TAIL ||
@@ -3193,7 +3194,7 @@ int read_result(flyx_seq* s, flyx_round_result* out) {
         if ((actual >= kHybridTakeWideRows) == (rows >= kHybridTakeWideRows)) {
           float ms = 0;
           CK(cudaEventElapsedTime(&ms, timed.begin, s->ev[seq % kRing]));
-          s->m->offload->hybrid()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
+          s->m->cpu_workers()->completed(rows, out->n_tokens, int64_t(double(ms) * 1e6), timed.revision);
         }
       }
     }

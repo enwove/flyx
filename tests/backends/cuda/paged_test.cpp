@@ -8048,7 +8048,7 @@ void test_paged_skeleton_materialize_and_parity() {
   blocks[1].moe.hidden = H;
   blocks[1].moe.inter = I;
   blocks[1].moe.n_experts = E;
-  blocks[1].moe.top_k = 1;
+  blocks[1].moe.top_k = E;  // Every round routes to resident, pinned and pageable weights.
   blocks[1].moe.gating = 1;
   blocks[1].moe.norm = {1, 0, 0.0, 1e-6};
   blocks[1].moe.gate_up = 2;
@@ -8081,7 +8081,7 @@ void test_paged_skeleton_materialize_and_parity() {
 
   // 1. Open in skeleton mode: 0 target GPU weight bytes, 0 LayerRing, 0 MappedExperts.
   flyx_open_options sk_opts{};
-  sk_opts.options = "paged_skeleton=1,head_cert=0";
+  sk_opts.options = "paged_skeleton=1,head_cert=0,moe_nvfp4_rounds=q8,moe_situ=exact,expert_hybrid_wait_us=200000";
   CloseGuard sk_g{api, nullptr};
   const int sk_rc = api->open(&d, &sk_opts, &sk_g.m);
   if (sk_rc != 0 || !sk_g.m) {
@@ -8093,7 +8093,7 @@ void test_paged_skeleton_materialize_and_parity() {
   flyx_bmodel* ms = sk_g.m;
   EXPECT(ms->skeleton != nullptr);
   EXPECT(ms->skeleton_mode);
-  EXPECT(!ms->offload || (!ms->offload->layers() && !ms->offload->experts()));
+  EXPECT(!ms->offload && ms->cpu_execution);
   EXPECT(ms->bytes == 0);
   uint64_t mig_bytes = 123;
   EXPECT(api->legacy_migratable_host_bytes && api->legacy_migratable_host_bytes(ms, &mig_bytes) == 0 && mig_bytes == 0);
@@ -8195,7 +8195,7 @@ void test_paged_skeleton_materialize_and_parity() {
   flat_p2_sk.mutable_c_plan()->out_object_bytes = post_sk.data();
   EXPECT(api->set_resource_plan(ms, flat_p2_sk.c_plan()) == 0);
   EXPECT(ms->skeleton == nullptr);
-  EXPECT(!ms->offload || (!ms->offload->layers() && !ms->offload->experts()));
+  EXPECT(!ms->offload && ms->cpu_execution);
   EXPECT(ms->paged_weights != nullptr);
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).paged_groups.size() == static_cast<size_t>(E));
   EXPECT(std::get<MoeBlock>(ms->blocks[1]).mapped == nullptr);
@@ -8228,6 +8228,69 @@ void test_paged_skeleton_materialize_and_parity() {
     const std::vector<uint8_t> lg_bytes = read_obj(ml, key, grp_bytes);
     EXPECT(sk_bytes == lg_bytes);
   }
+  // Two sessions predate the first CPU plan. A pageable group stages through the GPU table
+  // while a different group in the same layer is handed to the CPU via the session mailbox.
+  auto ok = [&](int rc) {
+    if (rc) throw std::runtime_error(api->last_error());
+  };
+  const flyx_node nodes[] = {{FLYX_NODE_RUN, 0}, {FLYX_NODE_RUN, 1}, {FLYX_NODE_RUN, 2},
+                             {FLYX_NODE_ACCEPT, -1}, {FLYX_NODE_COMMIT, -1}};
+  const flyx_program round{FLYX_PHASE_ROUND, 0, 1, 5, nodes};
+  flyx_plan* raw = nullptr;
+  ok(api->lower(ms, &round, &raw));
+  std::unique_ptr<flyx_plan, decltype(api->plan_free)> rd(raw, api->plan_free);
+  auto session = [&] {
+    flyx_seq* seq = nullptr;
+    ok(api->seq_new(ms, 32, &seq));
+    return std::unique_ptr<flyx_seq, decltype(api->seq_free)>(seq, api->seq_free);
+  };
+  auto a = session(), b = session();
+  EXPECT(!ms->cpu_workers() && !a->own.hybrid_box && !b->own.hybrid_box);
+  req.phase = ManifestPhase::decode;
+  req.rows = req.pass_rows = 1;
+  for (int e : {2, 3}) wp.keep[exp_oids[e]] = flyx::plan::Keep::host_read;
+  auto publish = [&](bool cpu) {
+    wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
+    wp.compute_target[exp_oids[2]] = cpu ? FLYX_RES_COMPUTE_CPU : FLYX_RES_COMPUTE_GPU_HOST_READ;
+    wp.compute_target[exp_oids[3]] = FLYX_RES_COMPUTE_GPU_HOST_READ;
+    auto walk = flyx::plan::walk(man, wp);
+    EXPECT(walk.valid);
+    auto plan = flyx::plan::flatten_resource_plan(man, walk, req, 0, nullptr, &wp);
+    plan.mutable_c_plan()->phase = 1;
+    ok(api->set_resource_plan(ms, plan.c_plan()));
+    const auto& moe = std::get<MoeBlock>(ms->blocks[1]);
+    EXPECT(moe.paged_any_cpu_compute == cpu && moe.paged_any_pageable_cold);
+    uint8_t mask[E]{};
+    CK(cudaMemcpy(mask, moe.paged_cpu_ok_dev, sizeof(mask), cudaMemcpyDeviceToHost));
+    for (int e = 0; e < E; ++e) EXPECT(mask[e] == (cpu && e == 2));
+  };
+  auto run = [&](flyx_seq* seq, uint32_t handed) {
+    flyx_gen_params gen{};
+    gen.top_p = 1.f;
+    gen.limit = 16;
+    flyx_round_result result{};
+    ok(api->launch(rd.get(), seq, &gen));
+    ok(api->read(seq, &result));
+    HybridVisit visit{};
+    CK(cudaMemcpy(&visit, seq->own.hybrid_visit, sizeof(visit), cudaMemcpyDeviceToHost));
+    EXPECT(visit.handed == handed);
+    EXPECT(visit.landed_late == 0);
+    std::vector<float> logits(V);
+    ok(api->logits(seq, 0, logits.data()));
+    return logits;
+  };
+  publish(false);
+  const auto reference = run(a.get(), 0);
+  publish(true);
+  EXPECT(run(b.get(), 1) == reference);
+  EXPECT(run(a.get(), 1) == reference);
+  EXPECT(a->own.hybrid_box && b->own.hybrid_box && a->own.hybrid_box != b->own.hybrid_box);
+  a.reset();
+  publish(false);
+  EXPECT(run(b.get(), 1) == reference);
+  publish(true);
+  EXPECT(run(b.get(), 2) == reference);
+
 }
 
 // ABI 115 demand-paged multi-span resident_spans on PagedRuntime + unpaged VmmDemandBuf:

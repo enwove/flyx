@@ -419,9 +419,9 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     }
     // Keep room for the round's plain graph (when per-token timed) and both gate|up-only and whole-pair graphs
     // (when dynamic hybrid tuning can switch modes) beside each other without evicting during mode switches.
-    const bool hybrid_down = m->offload && m->offload->has_dynamic_hybrid_down();
+    const bool hybrid_down = m->offload && m->offload->has_hybrid_down();
     const bool hybrid_timed =
-        m->opt.expert_hybrid_share == -3 && m->offload && m->offload->hybrid() && !m->ddr.points.empty();
+        m->opt.expert_hybrid_share == -3 && m->cpu_workers() && !m->ddr.points.empty();
     room += (1 + size_t(hybrid_timed) + size_t(hybrid_down)) * round;
     most = std::max(most, round);
   }
