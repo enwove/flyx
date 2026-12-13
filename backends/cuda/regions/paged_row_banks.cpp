@@ -79,7 +79,8 @@ void rebind_step_row_pointers(const flyx_bmodel* m, int step_kind, int visit, st
   PagedRowState* pr = res->paged_rows;
 
   if (step_kind == FLYX_RES_STEP_EMBED) {
-    if (hidden_ids.empty() || hidden_ids[0] < 0) {
+    if (hidden_ids.empty()) return;
+    if (hidden_ids[0] < 0) {
       throw std::logic_error("paged_row_banks: missing hidden[0] object for embed step");
     }
     pr->x_cur_obj = hidden_ids[0];
@@ -95,6 +96,7 @@ void rebind_step_row_pointers(const flyx_bmodel* m, int step_kind, int visit, st
   }
 
   if (step_kind == FLYX_RES_STEP_LAYER) {
+    if (hidden_ids.empty()) return;
     if (visit < 0 || size_t(visit + 1) >= hidden_ids.size()) {
       throw std::out_of_range("paged_row_banks: visit " + std::to_string(visit) + " out of hidden_ids range (" +
                               std::to_string(hidden_ids.size()) + ")");
@@ -132,6 +134,7 @@ void rebind_step_row_pointers(const flyx_bmodel* m, int step_kind, int visit, st
   }
 
   if (step_kind == FLYX_RES_STEP_HEAD) {
+    if (hidden_ids.empty()) return;
     float* x_in = paged::resolve_live_row_ptr(objs, pr->x_cur_obj, slice_offset_bytes, slice_bytes, "head input x_cur");
     res->x_cur = x_in;
     if (bufs) bufs->x = x_in;
@@ -160,8 +163,10 @@ void restore_fixed_row_pointers(const flyx_bmodel* m, ResState* res, size_t slic
   if (!m || !m->paged || !res || !res->paged_rows) return;
   const paged::ObjectTable& objs = m->paged->objects();
   PagedRowState* pr = res->paged_rows;
-  res->x_cur = paged::fixed_row_ptr(objs, pr->x_cur_obj, slice_offset_bytes);
-  if (bufs) bufs->x = res->x_cur;
+  if (pr->x_cur_obj >= 0) {
+    res->x_cur = paged::fixed_row_ptr(objs, pr->x_cur_obj, slice_offset_bytes);
+    if (bufs) bufs->x = res->x_cur;
+  }
   pr->visit_out = paged::fixed_row_ptr(objs, pr->visit_out_obj, slice_offset_bytes);
   pr->loop_bank_out = paged::fixed_row_ptr(objs, pr->loop_bank_out_obj, slice_offset_bytes);
   pr->res_ptrs = {};
@@ -222,7 +227,7 @@ void PagedRowPassScope::set_tap_program(const flyx_plan* p) {
   total_manifest_taps_ = 0;
   if (!p) return;
   int moe_done = 0;
-  std::vector<std::pair<int, bool>> unique_taps;
+  std::vector<std::pair<int, int>> unique_taps;
   for (size_t i = 0; i < p->nodes.size(); ++i) {
     const flyx_node& nd = p->nodes[i];
     const Block* blk = p->block[i];
@@ -230,7 +235,7 @@ void PagedRowPassScope::set_tap_program(const flyx_plan* p) {
         (std::holds_alternative<MoeBlock>(*blk) || std::holds_alternative<MlpBlock>(*blk)))
       ++moe_done;
     if (nd.kind != FLYX_NODE_TAP) continue;
-    const std::pair<int, bool> key{moe_done, (nd.arg1 & FLYX_TAP_NORMED) != 0};
+    const std::pair<int, int> key{moe_done, nd.arg1};
     int manifest_idx = -1;
     for (size_t t = 0; t < unique_taps.size(); ++t) {
       if (unique_taps[t] == key) {
@@ -257,7 +262,9 @@ PagedRowPassScope::~PagedRowPassScope() { restore_and_release(); }
 
 void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, const int* slice_rows, int count) {
   if (!m_ || !pass_ || !pass_->active() || !states || !slice_first_rows || !slice_rows || count <= 0) return;
-  if (!paged::has_paged_row_results(m_)) {
+  const bool want_rows = paged::has_paged_row_results(m_);
+  const bool want_taps = paged::has_paged_feature_taps(m_) && total_manifest_taps_ > 0;
+  if (!want_rows) {
     // S1: prefill carried row-bank slabs (res_bank, prelude_*, loop_bank*) are deleted; a model with banks
     // cannot run prefill without active Class 5 row_result objects in ObjectTable.
     if (m_->need.max_bank > 0) {
@@ -265,43 +272,44 @@ void PagedRowPassScope::attach(ResState* states, const int* slice_first_rows, co
           "PagedRowPassScope::attach: model requires AttnRes/loop banks (max_bank > 0), but Class 5 paged "
           "row_result objects are not active in ObjectTable");
     }
-    return;
+    if (!want_taps) return;
   }
   // S4: resolve hidden objects for the published plan's actual chunk (part == chunk * 2); chunk 0 on direct passes.
   const int chunk = pass_->plan_active() ? pass_->plan_chunk() : 0;
-  if (!resolve_attn_res_hidden_objects(m_, chunk, &hidden_ids_)) {
-    if (m_->need.max_bank > 0) {
-      throw std::logic_error(
-          "PagedRowPassScope::attach: model requires AttnRes/loop banks (max_bank > 0), but "
-          "resolve_attn_res_hidden_objects failed for chunk " +
-          std::to_string(chunk));
+  if (want_rows) {
+    if (!resolve_attn_res_hidden_objects(m_, chunk, &hidden_ids_)) {
+      if (m_->need.max_bank > 0) {
+        throw std::logic_error(
+            "PagedRowPassScope::attach: model requires AttnRes/loop banks (max_bank > 0), but "
+            "resolve_attn_res_hidden_objects failed for chunk " +
+            std::to_string(chunk));
+      }
+      if (!want_taps) return;
     }
-    return;
   }
   resolved_chunk_ = chunk;
-  pass_->set_strict_steps(true);
+  if (!hidden_ids_.empty()) pass_->set_strict_steps(true);
   tap_ids_.clear();
   active_step_is_drafter_ctx_ = false;
-  if (paged::has_paged_feature_taps(m_)) {
+  if (want_taps) {
     const int expected_taps = total_manifest_taps_;
-    if (expected_taps > 0) {
-      tap_ids_.assign(size_t(expected_taps), -1);
-      const auto& objs = m_->paged->objects();
-      const int part_lo = chunk * expected_taps;
-      const int part_hi = part_lo + expected_taps;
-      for (size_t id = 0; id < objs.size(); ++id) {
-        const auto& rec = objs.get(int(id));
-        if (!rec.active || rec.kind != paged::ObjectClass::feature_tap) continue;
-        if (rec.part >= part_lo && rec.part < part_hi) tap_ids_[size_t(rec.part - part_lo)] = int(id);
-      }
-      for (int t = 0; t < expected_taps; ++t) {
-        if (tap_ids_[size_t(t)] < 0) {
-          throw std::logic_error("PagedRowPassScope::attach: missing feature_tap slot " + std::to_string(t) +
-                                 " for chunk " + std::to_string(chunk));
-        }
+    tap_ids_.assign(size_t(expected_taps), -1);
+    const auto& objs = m_->paged->objects();
+    const int part_lo = chunk * expected_taps;
+    const int part_hi = part_lo + expected_taps;
+    for (size_t id = 0; id < objs.size(); ++id) {
+      const auto& rec = objs.get(int(id));
+      if (!rec.active || rec.kind != paged::ObjectClass::feature_tap) continue;
+      if (rec.part >= part_lo && rec.part < part_hi) tap_ids_[size_t(rec.part - part_lo)] = int(id);
+    }
+    for (int t = 0; t < expected_taps; ++t) {
+      if (tap_ids_[size_t(t)] < 0) {
+        throw std::logic_error("PagedRowPassScope::attach: missing feature_tap slot " + std::to_string(t) +
+                               " for chunk " + std::to_string(chunk));
       }
     }
   }
+  if (hidden_ids_.empty() && tap_ids_.empty()) return;
 
   const size_t row_bytes = size_t(m_->hidden) * sizeof(float);
   row_states_.assign(size_t(count), PagedRowState{});
@@ -339,10 +347,10 @@ void PagedRowPassScope::ensure_direct_slice(int slice, int tid) {
 }
 
 void PagedRowPassScope::bind_step(int kind, int visit, int slice, bool need_loop, Pass* p) {
-  if (!rows_active() || !p || !p->res || slice < 0 || size_t(slice) >= row_states_.size()) return;
+  if ((!rows_active() && !taps_active()) || !p || !p->res || slice < 0 || size_t(slice) >= row_states_.size()) return;
   active_step_is_drafter_ctx_ = (kind == FLYX_RES_STEP_DRAFTER_CONTEXT || kind == FLYX_RES_STEP_DRAFTER_ROUND);
   if (pass_->plan_active()) {
-    // S4: verify the active step's chunk matches the hidden_ids_ chunk resolved at attach().
+    // S4: verify the active step's chunk matches the resolved object chunk from attach().
     const int step_chunk = pass_->active_step_chunk();
     if (step_chunk != resolved_chunk_) {
       throw std::logic_error("PagedRowPassScope::bind_step: active step chunk " + std::to_string(step_chunk) +
@@ -351,24 +359,27 @@ void PagedRowPassScope::bind_step(int kind, int visit, int slice, bool need_loop
   } else {
     // B1: lazily acquire ONLY the slice ranges this step will read or write on its fixed VA.
     const PagedRowState& pr = row_states_[size_t(slice)];
-    if (kind == FLYX_RES_STEP_EMBED) {
-      if (!hidden_ids_.empty()) ensure_direct_slice(slice, hidden_ids_[0]);
-    } else if (kind == FLYX_RES_STEP_LAYER) {
-      ensure_direct_slice(slice, pr.x_cur_obj);
-      if (visit >= 0 && size_t(visit + 1) < hidden_ids_.size()) {
-        ensure_direct_slice(slice, hidden_ids_[size_t(visit + 1)]);
-      }
-      for (int k = 0; k < p->res->res_n && k < kPagedBankMaxStates; ++k) ensure_direct_slice(slice, pr.res_objs[k]);
-      if (need_loop) {
-        ensure_direct_slice(slice, pr.loop_bank_out_obj);
-        for (int k = 0; k < p->res->loop_n && k < kPagedBankMaxStates; ++k) {
-          ensure_direct_slice(slice, pr.loop_objs[k]);
+    if (rows_active()) {
+      if (kind == FLYX_RES_STEP_EMBED) {
+        if (!hidden_ids_.empty()) ensure_direct_slice(slice, hidden_ids_[0]);
+      } else if (kind == FLYX_RES_STEP_LAYER) {
+        ensure_direct_slice(slice, pr.x_cur_obj);
+        if (visit >= 0 && size_t(visit + 1) < hidden_ids_.size()) {
+          ensure_direct_slice(slice, hidden_ids_[size_t(visit + 1)]);
         }
+        for (int k = 0; k < p->res->res_n && k < kPagedBankMaxStates; ++k) ensure_direct_slice(slice, pr.res_objs[k]);
+        if (need_loop) {
+          ensure_direct_slice(slice, pr.loop_bank_out_obj);
+          for (int k = 0; k < p->res->loop_n && k < kPagedBankMaxStates; ++k) {
+            ensure_direct_slice(slice, pr.loop_objs[k]);
+          }
+        }
+      } else if (kind == FLYX_RES_STEP_HEAD) {
+        ensure_direct_slice(slice, pr.x_cur_obj);
+        for (int k = 0; k < p->res->res_n && k < kPagedBankMaxStates; ++k) ensure_direct_slice(slice, pr.res_objs[k]);
       }
-    } else if (kind == FLYX_RES_STEP_HEAD) {
-      ensure_direct_slice(slice, pr.x_cur_obj);
-      for (int k = 0; k < p->res->res_n && k < kPagedBankMaxStates; ++k) ensure_direct_slice(slice, pr.res_objs[k]);
-    } else if (kind == FLYX_RES_STEP_DRAFTER_CONTEXT || kind == FLYX_RES_STEP_DRAFTER_ROUND) {
+    }
+    if (kind == FLYX_RES_STEP_DRAFTER_CONTEXT || kind == FLYX_RES_STEP_DRAFTER_ROUND) {
       for (int tid : tap_ids_) ensure_direct_slice(slice, tid);
     }
   }
@@ -377,7 +388,7 @@ void PagedRowPassScope::bind_step(int kind, int visit, int slice, bool need_loop
 }
 
 void PagedRowPassScope::on_step_end(int slice) {
-  if (!rows_active() || !pass_) return;
+  if ((!rows_active() && !taps_active()) || !pass_) return;
   if (active_step_is_drafter_ctx_ && slice >= 0 && size_t(slice) < row_states_.size()) {
     row_states_[size_t(slice)].taps_consumed = true;
     active_step_is_drafter_ctx_ = false;

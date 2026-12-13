@@ -1670,9 +1670,9 @@ struct DrafterBlocks {
 };
 
 // The blocks of an MTP layer's drafter_weights parts (models/drafters/drafter_tree.h, mtp_weight_parts_refusal and
-// drafter_weight_parts: its MTP block, HC mixes and collapse, attention, and its MLP when that is dense), by block
-// index; all zero where the MTP layer gets no parts (no hyper-connections, or an embedding or head of its own beside
-// the target's).  An MTP MoE block is none of them: its router, shared expert and experts stay the load's.
+// drafter_weight_parts: its MTP block, HC mixes and collapse, attention, and its MLP or MoE), by block index; all
+// zero where the MTP layer gets no parts (no hyper-connections, or an embedding or head of its own beside the
+// target's).
 std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
   std::vector<char> out(size_t(std::max(d.n_blocks, 0)), 0);
   int embeds = 0, heads = 0;
@@ -1689,8 +1689,7 @@ std::vector<char> mtp_part_blocks_of(const flyx_model_desc& d) {
         !is(t.hc_attn, FLYX_BLOCK_HC) || !is(t.hc_ffn, FLYX_BLOCK_HC) || !is(t.hc_head, FLYX_BLOCK_HC) ||
         !(is(t.mlp, FLYX_BLOCK_MLP) || is(t.mlp, FLYX_BLOCK_MOE)))
       continue;
-    for (int j : {i, t.attn, t.hc_attn, t.hc_ffn, t.hc_head}) out[size_t(j)] = 1;
-    if (is(t.mlp, FLYX_BLOCK_MLP)) out[size_t(t.mlp)] = 1;
+    for (int j : {i, t.attn, t.hc_attn, t.hc_ffn, t.hc_head, t.mlp}) out[size_t(j)] = 1;
   }
   return out;
 }
@@ -3471,8 +3470,15 @@ Block bind_single_block(WeightLoader& L, const flyx_model_desc& d, int block_ind
     case FLYX_BLOCK_REL_ATTN:
       return Block{rel_attn(L, b.rel_attn, sm, carve)};
     case FLYX_BLOCK_MOE: {
-      LoadLayout empty_plan{};
-      return Block{moe(L, b.moe, sm, empty_plan, carve, d, deferred)};
+      LoadLayout plan{};
+      if (!deferred) {
+        const size_t nw = size_t(std::max(0, d.n_weights));
+        plan.mapped_experts.assign(nw, 0);
+        plan.movable_experts.assign(nw, 0);
+        plan.layer_max_stride.assign(nw, 0);
+        plan.hot.assign(nw, b.moe.n_experts);
+      }
+      return Block{moe(L, b.moe, sm, plan, carve, d, deferred)};
     }
     case FLYX_BLOCK_MTP: {
       MtpBlock t;
@@ -3658,13 +3664,24 @@ void collect_block_slab_fixups(Block& blk, const uint8_t* slab_base, size_t slab
                       &r->res_query, &r->loop_msg_query})
       track(*p);
   } else if (auto* f = std::get_if<MoeBlock>(&blk)) {
+    auto track_expert = [&](ExpertMat& em) {
+      track(em.w);
+      track(em.q);
+      track(em.s);
+      track(em.rs);
+      track_bmat(em.blk);
+    };
     for (Lin* l : {&f->shared_gu, &f->shared_down, &f->router}) track_lin(*l);
     for (Norm* n : {&f->norm, &f->post_norm, &f->out_norm}) track_norm(*n);
     track_loop(f->loop_ctrl);
     for (float** p : {&f->shared_router, &f->router_logit_b, &f->router_bias, &f->post_conv, &f->res_query,
-                      &f->router_in, &f->expert_scale})
+                      &f->router_in, &f->expert_scale, &f->down_b})
       track(*p);
+    track(f->act.bias);
     track(f->out_scale);
+    track_expert(f->gate_up);
+    track_expert(f->up);
+    track_expert(f->down);
   } else if (auto* e = std::get_if<EmbedBlock>(&blk)) {
     track(e->table);
     track_bmat(e->blk);
@@ -4025,6 +4042,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       ds->theta = b.dspark.theta;
       ds->softcap = b.dspark.softcap;
       rope_register(ds->theta, ds->hd);
+      fill_lin_w(ds->markov_w2, b.dspark.markov_w2);
     } else if (auto* dsl = std::get_if<DSparkLayer>(&blk)) {
       fill_lin_w(dsl->w_qkv, b.dspark_layer.q);
       fill_lin_w(dsl->w_o, b.dspark_layer.o);

@@ -967,7 +967,7 @@ std::string load_options_key(EngineOptions o) {
   k << "|lora " << sanitize_key_field(o.lora_file) << "|mmproj " << sanitize_key_field(o.mmproj_file) << "|quality "
     << o.prefer_quality << "|vision " << o.vision << " " << sanitize_key_field(o.vision_device) << " "
     << sanitize_key_field(o.vision_quant) << " " << o.vision_max_tokens << "|ple " << o.ple_placement << " "
-    << o.ple_hot_bytes << "|prefill " << o.prefill_chunk << "|kv " << o.kv << " " << o.kv_gpu << " " << o.kv_ram << " "
+    << o.ple_hot_bytes << "|prefill " << o.prefill_chunk << " " << o.load_prefill_rows << "|kv " << o.kv << " " << o.kv_gpu << " " << o.kv_ram << " "
     << sanitize_key_field(o.kv_method) << " " << o.kv_copy_gpu << "|reserve " << o.host_reserved << " "
     << o.vram_reserve << " " << o.ram_reserve << "|split " << o.gpu_experts << " " << o.gpu_layers << "|joint "
     << sanitize_key_field(o.joint_fit) << "|plans " << sanitize_key_field(o.plan_switch) << " " << o.plan_shadow << " "
@@ -16141,14 +16141,21 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   const auto first =
       spec::calibration_start((calibrate_after_pack && !can_seed_rounds) ? int(calibration_prompt().size()) : 0,
                               prefill_chunk_);
+  const int align = std::max(prefill_align_, 1);
+  const int default_load_rows = std::min(max_prefill, kAutoMaxPrefillRows);
+  const int explicit_load_rows =
+      opt_.load_prefill_rows > 0
+          ? std::max(align, (std::min(opt_.load_prefill_rows, max_prefill) / align) * align)
+          : 0;
   const int load_prefill_cap =
-      can_seed_rounds ? std::min(max_prefill, prefill_chunk_ > 0 ? prefill_chunk_ : 256) : max_prefill;
+      explicit_load_rows > 0 ? explicit_load_rows : (can_seed_rounds ? default_load_rows : max_prefill);
   const int aligned_explicit_chunk = opt_.prefill_chunk > 0 ? prefill_chunk_ : 0;
   const int target_rows = exec::load_prefill_rows(aligned_explicit_chunk, load_prefill_cap, first.rows);
 
   plan::WalkOptions wopt;
   wopt.vmm = resource_vmm_cost_;
   plan::WalkPlan load_wp = plan::floor_plan(manifest);
+  uint64_t initial_stream_arena = 0;
   session_resident_keys_.clear();
   if (!hand_plan_) {
     // Session KV caches and recurrent states that reside on GPU (not offloaded to host RAM) never occupy host pinned
@@ -16243,6 +16250,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
         const auto& room = have_first_budget ? first_budgets : pre_load_budgets;
         plan::WalkOptions place_wopt = wopt;
         place_wopt.pack_resident_weights_in_pool = true;
+        if (initial.ok) initial_stream_arena = initial.walk_result.stream_arena_bytes;
         const size_t groups = exec::place_initial_experts(manifest, initial, max_obj_bytes, place_wopt,
                                                          room.device_bytes, load_wp);
         if (opt_.verbose) {
@@ -16305,16 +16313,128 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     const bool have_load_budgets = prefill_budgets(
         plan::HandPlanShape{load_budget_rows, interfaces::ManifestOrder::pass_by_pass, 0, 0}, &load_budgets, &fit_why);
     // Reserve pinned headroom for phase=0 host_scratch_arena_ and pageable stage_ring (cudaHostAlloc(&stage_buf_)):
-    // 2.5 GiB at <=32K context, 3.5 GiB at >=64K context (where wide 32K-128K row_result scratch + stage ring need
-    // ~3.5-4 GiB). When keeping all session_pinned_keys_ (decode host_read cold experts) already exceeds
-    // load_pin_target, spill all non-session weights without binary-searching back up so we preserve maximum pinned
-    // headroom while keeping 100% of session_pinned_keys_ pinned (zero B2 re-tiering at 256K-384K).
-    const uint64_t load_pinned_headroom = (opt_.max_ctx >= 65536) ? (3584ull << 20) : (2560ull << 20);
+    // row_result models (e.g. AttnRes/loop) need 2.5 GiB at <=32K or 3.5 GiB at >=64K for carried row_result scratch;
+    // linear-residual models with paged feature_tap (DFlash2) need 1 GiB for tap write-backs; linear-residual models
+    // without taps (plain/MTP) need only 512 MiB for stage rings.
+    const bool row_results_active =
+        (resource_active_classes_mask_ & (1u << uint32_t(FLYX_RES_OBJ_ROW_RESULT))) != 0u;
+    const bool feature_taps_active =
+        (resource_active_classes_mask_ & (1u << uint32_t(FLYX_RES_OBJ_FEATURE_TAP))) != 0u;
+    const uint64_t load_pinned_headroom =
+        row_results_active    ? ((opt_.max_ctx >= 65536) ? (3584ull << 20) : (2560ull << 20))
+        : feature_taps_active ? (1024ull << 20)
+                              : (512ull << 20);
     const uint64_t load_pin_target =
         (have_load_budgets && load_budgets.pinned_bytes > 0)
             ? (load_budgets.pinned_bytes > load_pinned_headroom ? (load_budgets.pinned_bytes - load_pinned_headroom)
                                                                 : (load_budgets.pinned_bytes * 3u / 4u))
             : 0;
+    // Before spilling any weight object to permanent pageable host slabs (or exhausting pinned headroom below what
+    // the post-materialize default prefill publish needs), place hottest decode-eligible expert groups directly into
+    // unused device VRAM as single_copy. Wide load-prefill plans (e.g. 4096 rows) can leave gigabytes of VRAM idle
+    // while overflowing a 13-14 GiB host pinned budget; packing the overflow into unused VRAM avoids both pageable
+    // spill and extra host->device copies at the first decode/wide-prefill transition.
+    const uint64_t direct_gpu_pin_headroom = std::max<uint64_t>(load_pinned_headroom, 1536ull << 20);
+    const uint64_t direct_gpu_pin_target =
+        (have_load_budgets && load_budgets.pinned_bytes > direct_gpu_pin_headroom)
+            ? (load_budgets.pinned_bytes - direct_gpu_pin_headroom)
+            : load_pin_target;
+    if (calibrate_after_pack && have_load_budgets && load_budgets.pinned_bytes > 0 && load_budgets.device_bytes > 0 &&
+        wr.host_peak_bytes > direct_gpu_pin_target) {
+      plan::WalkOptions place_wopt = wopt;
+      place_wopt.pack_resident_weights_in_pool = true;
+      const uint64_t gran = place_wopt.vmm ? place_wopt.vmm->granule_bytes : place_wopt.held_granule_bytes;
+      interfaces::ResourceManifest reservation;
+      reservation.objects = manifest.objects;
+      for (auto& o : reservation.objects) {
+        const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+        if (const auto it = max_obj_bytes.find(k); it != max_obj_bytes.end()) o.bytes = std::max(o.bytes, it->second);
+      }
+      const plan::WalkResult fixed = plan::walk(reservation, load_wp, place_wopt);
+      const uint64_t transient_arena = (initial_stream_arena + 255ull) & ~255ull;
+      const uint64_t transient_arena_g = gran > 0 ? (((transient_arena + gran - 1) / gran) * gran) : transient_arena;
+      const uint64_t avail_device =
+          (gran > 0 && fixed.valid && load_budgets.device_bytes > fixed.held_peak_bytes + transient_arena_g + gran)
+              ? (load_budgets.device_bytes - fixed.held_peak_bytes - transient_arena_g - gran)
+              : 0;
+      if (avail_device > 0) {
+        std::unordered_map<int, int> phys_visits;
+        for (const auto& st : manifest.steps) {
+          for (const auto& u : st.uses) {
+            if (u.object < 0 || size_t(u.object) >= manifest.objects.size()) continue;
+            const auto& o = manifest.objects[size_t(u.object)];
+            if (o.owner.kind == interfaces::OwnerKind::layer && o.kind == interfaces::ObjectKind::dense_weights) {
+              phys_visits[o.owner.index] += 1;
+            }
+          }
+        }
+        std::vector<int> promo;
+        for (const auto& o : manifest.objects) {
+          if (o.kind != interfaces::ObjectKind::expert_group || o.bytes == 0 || o.expert_count == 0) continue;
+          if (load_wp.keep[size_t(o.id)] == plan::Keep::resident) continue;
+          const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
+          if (session_pinned_keys_.count(k) != 0) continue;
+          const auto cap = max_obj_bytes.find(k);
+          if (cap == max_obj_bytes.end() || cap->second != o.bytes) continue;
+          promo.push_back(o.id);
+        }
+        std::sort(promo.begin(), promo.end(), [&](int a, int b) {
+          const auto& oa = manifest.objects[size_t(a)];
+          const auto& ob = manifest.objects[size_t(b)];
+          const int va = std::max(1, phys_visits[oa.owner.index]);
+          const int vb = std::max(1, phys_visits[ob.owner.index]);
+          const int ea_tot = phys_expert_count_[oa.owner.index];
+          const int eb_tot = phys_expert_count_[ob.owner.index];
+          const double ha = expert_heat_.heat_share(oa.owner.index, int(oa.expert_first), int(oa.expert_count), ea_tot);
+          const double hb = expert_heat_.heat_share(ob.owner.index, int(ob.expert_first), int(ob.expert_count), eb_tot);
+          const double da = double(va) * ha * double(1ull << 30) / double(std::max<uint64_t>(oa.bytes, 1));
+          const double db = double(vb) * hb * double(1ull << 30) / double(std::max<uint64_t>(ob.bytes, 1));
+          if (std::fabs(da - db) > 1e-9 * std::max({1.0, da, db})) return da > db;  // hottest experts direct to GPU first
+          if (oa.expert_first != ob.expert_first) return oa.expert_first < ob.expert_first;
+          if (oa.owner.index != ob.owner.index) return oa.owner.index < ob.owner.index;
+          return a < b;
+        });
+        plan::WalkPlan trial = load_wp;
+        if (trial.ownership.empty()) {
+          trial.ownership.assign(manifest.objects.size(), plan::OwnershipPolicy::keep_host_for_streaming);
+        }
+        const uint64_t need_relief = (wr.host_peak_bytes - direct_gpu_pin_target) + (16ull << 20);
+        uint64_t relieved = 0;
+        uint64_t added_pool = 0;
+        size_t promoted = 0;
+        for (int id : promo) {
+          if (relieved >= need_relief) break;
+          const auto& o = manifest.objects[size_t(id)];
+          const uint64_t aligned = (o.bytes + 255ull) & ~255ull;
+          const uint64_t next_pool = added_pool + aligned;
+          const uint64_t next_held = ((next_pool + gran - 1) / gran) * gran;
+          if (next_held > avail_device) continue;
+          added_pool = next_pool;
+          relieved += o.bytes;
+          trial.keep[size_t(id)] = plan::Keep::resident;
+          trial.ownership[size_t(id)] = plan::OwnershipPolicy::single_copy;
+          ++promoted;
+        }
+        if (promoted > 0) {
+          const plan::WalkResult res_chk = plan::walk(reservation, trial, place_wopt);
+          const plan::WalkResult twr = plan::walk(manifest, trial, wopt);
+          if (res_chk.valid && res_chk.held_peak_bytes + transient_arena <= load_budgets.device_bytes && twr.valid &&
+              twr.host_peak_bytes < wr.host_peak_bytes) {
+            if (opt_.verbose) {
+              log::info("flyx: load phase=2 promoted %zu hot expert groups direct to device to preserve pinned "
+                        "headroom (pinned %.1f -> %.1f / %.1f MiB, dev held %.1f / %.1f MiB)",
+                        promoted, double(wr.host_peak_bytes) / double(1ull << 20),
+                        double(twr.host_peak_bytes) / double(1ull << 20),
+                        double(load_budgets.pinned_bytes) / double(1ull << 20),
+                        double(res_chk.held_peak_bytes) / double(1ull << 20),
+                        double(load_budgets.device_bytes) / double(1ull << 20));
+            }
+            load_wp = std::move(trial);
+            wr = std::move(twr);
+          }
+        }
+      }
+    }
     const bool exceeds_pinned_target =
         have_load_budgets && load_budgets.pinned_bytes > 0 && wr.host_peak_bytes > load_pin_target;
     if (have_load_budgets &&
@@ -18040,7 +18160,9 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
     old_bytes[i] = o.bytes;
     const uint64_t k = o.key ? o.key : interfaces::default_object_key(o.kind, o.owner, o.part);
     auto it = backend_weight_bytes_by_key_.find(k);
-    if (it != backend_weight_bytes_by_key_.end() && it->second > o.bytes) {
+    const bool exact = (o.kind == interfaces::ObjectKind::drafter_weights);
+    if (it != backend_weight_bytes_by_key_.end() &&
+        (exact ? (it->second > 0 && it->second != o.bytes) : (it->second > o.bytes))) {
       o.bytes = it->second;
       any_changed = true;
     }
@@ -18051,7 +18173,7 @@ interfaces::ResourceManifest Engine::build_adjusted_manifest(const interfaces::M
       if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
       const uint64_t ob = old_bytes[size_t(u.object)];
       const uint64_t nb = m.objects[size_t(u.object)].bytes;
-      if (nb <= ob) continue;
+      if (nb == ob) continue;
       if (ob == 0 || u.bytes == ob) {
         u.bytes = nb;
       } else if (u.bytes > 0) {
@@ -18075,11 +18197,14 @@ void Engine::record_backend_object_bytes(const plan::FlatResourcePlan& flat,
   const size_t n = std::min(flat.objects.size(), actual_bytes.size());
   for (size_t i = 0; i < n; ++i) {
     const auto& fo = flat.objects[i];
-    if (actual_bytes[i] <= fo.bytes) continue;
+    if (actual_bytes[i] == 0) continue;
+    const bool exact = (fo.kind == FLYX_RES_OBJ_DRAFTER_WEIGHTS);
+    if (!exact && actual_bytes[i] <= fo.bytes) continue;
+    if (exact && actual_bytes[i] == fo.bytes) continue;
     const uint64_t k = fo.key;
     if (k == 0) continue;
     uint64_t& slot = backend_weight_bytes_by_key_[k];
-    if (actual_bytes[i] > slot) slot = actual_bytes[i];
+    if (exact || actual_bytes[i] > slot) slot = actual_bytes[i];
   }
 }
 

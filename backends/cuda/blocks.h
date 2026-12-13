@@ -225,6 +225,7 @@ struct HeadBlock {
   W12 w12;                     // a lossless 12-bit copy the target's logits read (1..16 rows); hi null: none
   int w12_escapes = 0;         // its escape list's length as allocated (what trim() gives back)
   SignHead coarse;             // drafts' 1-bit copy (draft_pick); bits null: none
+  bool coarse_paged = false;   // true when coarse lives inside a paged drafter_weights object (not m->alloc)
   float* cert = nullptr;       // head_cert_coef: bound coefficients followed by e4m3 weight norms, each [vocab]
   Adapters lora;               // its own adapter (ABI 92): a_out [rank, hidden], b[0] [vocab rows, rank]; no e4m3 copy
 };
@@ -632,6 +633,7 @@ struct DSparkBlock {
   BlockMat markov_w1_blk{};         // packed GGML blocks for markov_w1 (data null: bf16)
   Lin markov_w2;                    // [vocab_out, markov_rank]
   SignHead markov_coarse;           // its 1-bit copy, read beside the head's (HeadBlock::coarse); bits null: none
+  bool markov_coarse_paged = false; // true when markov_coarse lives inside a paged drafter_weights object
   float* markov_w2_b = nullptr;     // [vocab_out] (nullable)
   Lin joint_proj;                   // [3 * markov_rank, 2 * hidden + 2 * markov_rank]
   float* joint_proj_b = nullptr;    // [3 * markov_rank]

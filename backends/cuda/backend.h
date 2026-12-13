@@ -1286,6 +1286,7 @@ struct flyx_bmodel : ModelAllocations {
   const flyx::cuda::BackendOptions opt;  // open()'s options; opt.kernels is what every launch for this model consults
   std::string active_draft_weights;  // effective drafter precision ("nvfp4", "q8", "exact", or "" when none)
   std::shared_ptr<const void> draft_experts;  // the requantized draft-only experts' views (draft_experts.h)
+  std::function<void()> release_draft_blocks; // releases requantized draft-only blocks once materialize finishes
   std::unique_ptr<flyx::cuda::BatchRounds> batch;  // rounds of several sequences
   // Round graphs: every round plan lowered (plan_free forgets it) and its graph's size, counted when a
   // session's room for graphs is first asked after it was lowered (graph_room, which seq_bytes counts).
@@ -2425,6 +2426,9 @@ void forget_f32_copies();
 void make_dv_tables(flyx_bmodel* m, int i);
 
 // loader/weights.cpp
+bool want_sign_head(const HeadBlock& h, const BackendOptions& o);
+bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, uint32_t* dst_bits,
+                          bf16* dst_scales, bool to_device, const char* what);
 void make_draft_weights(flyx_bmodel* m);
 void make_head_fp8(flyx_bmodel* m);
 void make_head_w12(flyx_bmodel* m);

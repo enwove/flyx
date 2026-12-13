@@ -142,6 +142,9 @@ struct EngineOptions {
   // 0: by the device memory the weights leave, and the wider passes the backend names for the model and device
   // (prefill_chunk_for).
   int prefill_chunk = 0;
+  // Prompt rows used to solve initial weight placement at load time (0: default 4096 on unified skeleton load,
+  // independent of prefill_chunk so session ring capacities stay compact).
+  int load_prefill_rows = 0;
   // Target K/V cache: FLYX_KV_FP8 (e4m3, a scale per position and head: half the memory and the attention reads, the
   // next-token distributions as close to binary16's as the 8-bit inputs of the weights already make them),
   // FLYX_KV_16 (binary16, llama.cpp's), or FLYX_KV_DEFAULT: binary16 where the device has room for it (Engine::load:

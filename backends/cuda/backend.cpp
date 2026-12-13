@@ -1729,10 +1729,23 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
   // host bytes count) and reads none of them later: their heap copy goes, so the model holds no host memory the
   // estimate leaves out.
   if (draft_blocks) {
-    const uint64_t freed = draft_blocks->release_blocks();
-    if (m->verbose)
-      std::fprintf(stderr, "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after bind\n",
-                   double(freed) / (1 << 20));
+    if (m->skeleton) {
+      // Paged skeleton defers MTP MoE materialization to phase=2; keep requantized blocks alive until materialize.
+      DraftExperts* db = draft_blocks;
+      const bool verbose = m->verbose != 0;
+      m->release_draft_blocks = [db, verbose]() {
+        const uint64_t freed = db->release_blocks();
+        if (verbose)
+          std::fprintf(stderr,
+                       "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after materialize\n",
+                       double(freed) / (1 << 20));
+      };
+    } else {
+      const uint64_t freed = draft_blocks->release_blocks();
+      if (m->verbose)
+        std::fprintf(stderr, "flyx-cuda: draft-only experts: %.0f MiB of re-quantized blocks released after bind\n",
+                     double(freed) / (1 << 20));
+    }
   }
   if (m->verbose) {
     std::fprintf(stderr, "flyx-cuda: weights %.2f GB on the GPU", m->bytes / 1e9);
@@ -2455,11 +2468,49 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     const paged::VmmStats vmm_before = m->paged->load_vmm_stats();
     const uintptr_t arena_va_before = reinterpret_cast<uintptr_t>(m->paged->objects().stream_arena_ptr());
     std::vector<flyx_res_object> probed_objects;
+    std::vector<flyx_res_piece> probed_pieces;
+    std::vector<flyx_res_piece> probed_pull_before;
+    std::vector<flyx_res_piece> probed_stage_before;
+    std::vector<flyx_res_piece> probed_resident_spans;
     flyx_resource_plan effective_plan = *plan;
     if ((plan->phase == 2u || plan->phase == 3u) && plan->objects && plan->n_objects > 0) {
       probed_objects.assign(plan->objects, plan->objects + plan->n_objects);
       paged::probe_packed_weight_bytes(m, &probed_objects);
       effective_plan.objects = probed_objects.data();
+      std::unordered_map<int32_t, uint64_t> shrunk_bytes;
+      for (uint32_t i = 0; i < plan->n_objects; ++i) {
+        if (probed_objects[i].bytes < plan->objects[i].bytes) {
+          shrunk_bytes.emplace(probed_objects[i].id, probed_objects[i].bytes);
+        }
+      }
+      if (!shrunk_bytes.empty()) {
+        // Only clamp pieces when probe shrank an object's VA below the pre-probe estimate (e.g., Q8_0/Q4_K
+        // drafter weights). Never expand piece bytes inside an already-packed stream_arena layout.
+        auto clamp_pieces = [&](const flyx_res_piece* src, uint32_t n, std::vector<flyx_res_piece>& dst,
+                                const flyx_res_piece*& out_ptr) {
+          if (!src || n == 0) return;
+          dst.assign(src, src + n);
+          for (flyx_res_piece& fp : dst) {
+            const auto it = shrunk_bytes.find(fp.object);
+            if (it == shrunk_bytes.end()) continue;
+            const uint64_t new_b = it->second;
+            if (fp.offset >= new_b) {
+              fp.offset = 0;
+              fp.bytes = 0;
+            } else if (fp.bytes > new_b - fp.offset) {
+              fp.bytes = new_b - fp.offset;
+            }
+          }
+          out_ptr = dst.data();
+        };
+        clamp_pieces(plan->pieces, plan->n_pieces, probed_pieces, effective_plan.pieces);
+        clamp_pieces(plan->pull_before_first, plan->n_pull_before_first, probed_pull_before,
+                     effective_plan.pull_before_first);
+        clamp_pieces(plan->stage_before_first, plan->n_stage_before_first, probed_stage_before,
+                     effective_plan.stage_before_first);
+        clamp_pieces(plan->resident_spans, plan->n_resident_spans, probed_resident_spans,
+                     effective_plan.resident_spans);
+      }
     }
     // On prefill (phase 0), bound speculative decode high-zone retention to live VRAM headroom so wide prefill passes
     // that intentionally shed resident experts actually release enough VRAM for carried prefill buffers (hc_wide/norm).
@@ -2485,7 +2536,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         // phase0_pool_ceiling leaves enough physical free VRAM for ShapeExecutor::lower_prefill's workspace check.
         const size_t core_res_floor = (std::max<size_t>(size_t(384) << 20, tot_before / 40) + gran - 1) / gran * gran;
         reserve = std::max(reserve, core_res_floor);
-        phase0_need_outside = reserve + carried_ws + (size_t(128) << 20);
+        phase0_need_outside = reserve + carried_ws + (size_t(256) << 20);
         const size_t cur_pool = m->paged->device_pool().created_bytes();
         phase0_pool_ceiling = (fr_before + cur_pool > phase0_need_outside) ? (fr_before + cur_pool - phase0_need_outside) : 0;
       }

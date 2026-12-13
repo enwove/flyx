@@ -151,6 +151,17 @@ std::vector<DrafterWeightPart> drafter_weight_parts(const flyx_model_desc& d,
         if (f.has_post_norm) l.bytes += norm(f.post_norm);
         if (f.has_out_scale) l.bytes += bytes(f.out_scale);
         if (f.has_per_layer) l.bytes += sum({f.per_layer_gate, f.per_layer_proj}) + norm(f.per_layer_norm);
+      } else if (d.blocks[m.mlp].kind == FLYX_BLOCK_MOE) {
+        const flyx_moe_block& f = d.blocks[m.mlp].moe;
+        l.blocks.push_back(m.mlp);
+        l.bytes += norm(f.norm) +
+                   sum({f.router, f.router_bias, f.router_logit_b, f.gate_up, f.gate, f.up, f.down, f.gate_b, f.up_b,
+                        f.down_b, f.post_conv, f.res_query, f.loop_ctrl_down, f.loop_ctrl_gain, f.loop_ctrl_forget});
+        if (f.has_shared) l.bytes += sum({f.shared_gate, f.shared_up, f.shared_down, f.shared_router});
+        if (f.has_router_norm) l.bytes += norm(f.router_norm) + bytes(f.router_in);
+        if (f.has_expert_scale) l.bytes += bytes(f.expert_scale);
+        if (f.has_post_norm) l.bytes += norm(f.post_norm);
+        if (f.has_out_norm) l.bytes += norm(f.out_norm) + bytes(f.out_scale);
       }
       std::sort(l.blocks.begin(), l.blocks.end());
       l.block = l.blocks.front();

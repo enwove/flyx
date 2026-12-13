@@ -2318,18 +2318,15 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     };
     for (const auto& p : next_fixed_resident) sim_add(p);
     // Clamp speculative other-phase pool growth to device cap (and any live phase-0 headroom ceiling leaving room for
-    // carried prefill buffers outside the paged pool) so wide prefill shrinks the high-zone tail instead of OOMing.
+    // carried prefill buffers outside the paged pool) against the FULL simulated non-arena peak across steps
+    // (including pull_before_first and per-step lent/KV allocations), so wide prefill trims the high-zone tail cleanly.
     const size_t dev_cap = dev_pool_.cap_bytes();
     const size_t eff_dev_cap = (plan->phase == 0u) ? std::min(dev_cap, phase0_pool_ceiling) : dev_cap;
-    arena_mapped_target = desired_pool_need;
-    if (eff_dev_cap < std::numeric_limits<size_t>::max() && cur_dev_bytes + arena_mapped_target > eff_dev_cap) {
-      const size_t avail = eff_dev_cap > cur_dev_bytes ? ((eff_dev_cap - cur_dev_bytes) / gran) * gran : 0;
-      arena_mapped_target = std::max(min_pool_need, avail);
-    }
+    size_t peak_non_arena_dev = 0;
     auto consider_peak = [&](int step, size_t ws_bytes) {
-      const size_t total = cur_dev_bytes + arena_mapped_target + ws_bytes;
-      if (total > peak_dev_bytes) {
-        peak_dev_bytes = total;
+      const size_t total = cur_dev_bytes + ws_bytes;
+      if (total > peak_non_arena_dev) {
+        peak_non_arena_dev = total;
         peak_step = step;
       }
     };
@@ -2476,6 +2473,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
         }
       }
     }
+    arena_mapped_target = desired_pool_need;
+    if (eff_dev_cap < std::numeric_limits<size_t>::max() && peak_non_arena_dev + arena_mapped_target > eff_dev_cap) {
+      const size_t avail = eff_dev_cap > peak_non_arena_dev ? ((eff_dev_cap - peak_non_arena_dev) / gran) * gran : 0;
+      arena_mapped_target = std::max(min_pool_need, avail);
+    }
+    peak_dev_bytes = peak_non_arena_dev + arena_mapped_target;
     // The pinned staging ring (StepExecutor allocates directly via cudaHostAlloc, so it adds to the cap check
     // without prewarming host_pool_ to avoid double-reserving pinned RAM).
     const size_t stage_ring_bytes = compute_stage_ring_bytes(next_lists);

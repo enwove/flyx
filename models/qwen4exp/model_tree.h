@@ -104,6 +104,12 @@ struct Qwen4Trunk {
   bool q8_inputs = false;          // some trunk weight takes 8-bit inputs (FLYX_ACT_Q8 / MXFP8_Q8)
   int program_taps = 0, program_contexts = 0;  // TAP / CONTEXT nodes the program holds (no-spec: none)
   bool has_post_norm_tap = false;              // FLYX_NODE_TAP with FLYX_TAP_NORMED inside the head span
+  // Unique feature taps in program order: after_visits (0 = embed, v + 1 = visit v, layers.size() = head), normed.
+  struct ProgramTap {
+    int after_visits = 0;
+    bool normed = false;
+  };
+  std::vector<ProgramTap> taps;
   // The description's states (flyx_model_desc::states, by index), as read: the fixed objects' floors are theirs.
   std::vector<flyx_state> states;
   // Set by read_qwen4_round: the no-spec round program runs this trunk's blocks, the head on every row, ACCEPT of

@@ -386,12 +386,14 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
   };
 
   std::vector<flyx_node> runs;
+  std::vector<std::pair<size_t, int>> raw_taps;  // (runs.size() before TAP, arg1)
   for (const flyx_node& n : program) {
     if (n.kind == FLYX_NODE_RUN) {
       if (n.block < 0 || n.block >= d.n_blocks) return done(rd.fail("RUN of a block outside the description"));
       runs.push_back(n);
     } else if (n.kind == FLYX_NODE_TAP) {
       ++t.program_taps;
+      raw_taps.push_back({runs.size(), n.arg1});
       if ((n.arg1 & FLYX_TAP_NORMED) != 0) t.has_post_norm_tap = true;
     } else if (n.kind == FLYX_NODE_CONTEXT) {
       ++t.program_contexts;
@@ -436,7 +438,9 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
     return h.down < 0 && h.up < 0 && h.inject < 0 && h.norm.w < 0;
   };
 
+  std::vector<size_t> layer_open_run;
   while (i < runs.size() && kind(i) != FLYX_BLOCK_HEAD && !is_hc(d, block(i), FLYX_HC_COLLAPSE)) {
+    layer_open_run.push_back(i);
     TrunkLayer L;
     L.layer = int(t.layers.size());
     const std::string at = "layer " + std::to_string(L.layer);
@@ -615,6 +619,16 @@ bool read_qwen4_trunk(const flyx_model_desc& d, std::span<const flyx_node> progr
     if (!t.head_tied) rd.claim(h.w, &t.head_weights, &t.head_bytes, "head");
     t.head_dtype = rd.dtype(h.w);
   }
+  for (const auto& [run_pos, arg1] : raw_taps) {
+    const bool normed = (arg1 & FLYX_TAP_NORMED) != 0;
+    const int after_visits =
+        normed ? int(t.layers.size())
+               : int(std::lower_bound(layer_open_run.begin(), layer_open_run.end(), run_pos) - layer_open_run.begin());
+    const bool seen = std::any_of(t.taps.begin(), t.taps.end(), [&](const Qwen4Trunk::ProgramTap& x) {
+      return x.after_visits == after_visits && x.normed == normed;
+    });
+    if (!seen) t.taps.push_back({after_visits, normed});
+  }
   return done(true);
 }
 
@@ -729,9 +743,11 @@ ModuleNode build_qwen4_model_tree(const Qwen4Trunk& t, const flyx_model_desc* de
   if (desc && t.has_drafter) {
     ModuleNode dr;
     if (drafters::paged_drafter_node(*desc, workspace_dims(needs), t.vocab, t.embed_dtype, b, &dr)) {
-      if (t.has_post_norm_tap) {
-        dr.inputs.push_back({"post_norm_tap", interfaces::HiddenVector{t.hidden, FLYX_DT_F32}, ObjectKind::feature_tap,
-                             false, int(t.layers.size()) * 2 + 1});
+      for (size_t ti = 0; ti < t.taps.size(); ++ti) {
+        const auto& tap = t.taps[ti];
+        const std::string name = tap.normed ? "post_norm_tap" : ("tap_" + std::to_string(ti));
+        dr.inputs.push_back({name, interfaces::HiddenVector{t.hidden, FLYX_DT_F32}, ObjectKind::feature_tap, false,
+                             tap.after_visits * 2 + (tap.normed ? 1 : 0)});
       }
       root.children.push_back(std::move(dr));
     }

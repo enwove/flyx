@@ -259,11 +259,11 @@ uint64_t trim(flyx_bmodel* m, uint64_t bytes) {
     if (before - m->bytes >= bytes) return before - m->bytes;
     const size_t pre_coarse = m->bytes;
     heads([&](HeadBlock& h) {
-      if (h.coarse.bits || h.coarse.scales) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
+      if (!h.coarse_paged && (h.coarse.bits || h.coarse.scales)) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
     });
     if (m->dspark_block >= 0) {  // read only beside the head's, and made only of a Markov head of the head's rows
       auto& d = block<DSparkBlock>(m, m->dspark_block);
-      if (d.markov_coarse.bits || d.markov_coarse.scales)
+      if (!d.markov_coarse_paged && (d.markov_coarse.bits || d.markov_coarse.scales))
         release_sign_head(m, &d.markov_coarse, block<HeadBlock>(m, d.head).vocab, d.markov_rank);
     }
     if (m->verbose && pre_coarse != m->bytes)
@@ -297,13 +297,80 @@ uint64_t draft_speed_bytes(const flyx_bmodel* m) {
         const size_t VH = size_t(h->vocab) * size_t(h->hidden);
         n += VH / 2 + VH / 16 + size_t(h->vocab) * sizeof(float);
       }
-      n += sign_head_held_bytes(h->coarse, h->vocab, h->hidden);
+      if (!h->coarse_paged) n += sign_head_held_bytes(h->coarse, h->vocab, h->hidden);
     }
   if (m->dspark_block >= 0) {
     const auto& d = block<DSparkBlock>(m, m->dspark_block);
-    n += sign_head_held_bytes(d.markov_coarse, block<HeadBlock>(m, d.head).vocab, d.markov_rank);
+    if (!d.markov_coarse_paged)
+      n += sign_head_held_bytes(d.markov_coarse, block<HeadBlock>(m, d.head).vocab, d.markov_rank);
   }
   return n;
+}
+
+// Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
+// groups of 128 values and kDraftPickFloats tokens or more, packed or at most 4096 wide.
+bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
+  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
+         (h.wb.data || h.hidden <= 4096);
+}
+
+// Compute a 1-bit SignHead for either a bf16 matrix (w) or a packed GGML BlockMat (wb) into pre-allocated dst_bits /
+// dst_scales (in device memory when to_device is true, else host memory via temporary GPU staging).
+bool build_sign_head_into(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N, int K, uint32_t* dst_bits,
+                          bf16* dst_scales, bool to_device, const char* what) {
+  if ((!w && !(wb && wb->data)) || N < kDraftPickFloats || K % 128 != 0 || !dst_bits || !dst_scales) return false;
+  const size_t tiled = size_t(N + 255) / 256 * 256;  // whole tiles of 256 rows
+  const size_t bits_bytes = tiled * size_t(K) / 32 * sizeof(uint32_t);
+  const size_t scales_bytes = tiled * size_t(K) / 64 * sizeof(bf16);
+  struct DeviceGuard {
+    void* p = nullptr;
+    ~DeviceGuard() {
+      if (p) cudaFree(p);
+    }
+  } tmp_bits_g, tmp_scales_g;
+  SignHead dev_out{dst_bits, dst_scales};
+  if (!to_device) {
+    if (cudaMalloc(&tmp_bits_g.p, bits_bytes) != cudaSuccess ||
+        cudaMalloc(&tmp_scales_g.p, scales_bytes) != cudaSuccess) {
+      cudaGetLastError();
+      if (m->verbose)
+        std::fprintf(stderr, "flyx-cuda: no room to build 1-bit %s (%.0f MiB); reading full matrix\n", what,
+                     double(bits_bytes + scales_bytes) / 1048576.0);
+      return false;
+    }
+    dev_out.bits = static_cast<uint32_t*>(tmp_bits_g.p);
+    dev_out.scales = static_cast<bf16*>(tmp_scales_g.p);
+  }
+  if (w) {
+    make_sign_head(w, N, K, &dev_out, 0);
+  } else {
+    constexpr int kRun = 1024;
+    std::vector<int> ids(kRun);
+    DeviceGuard dids_g, rows_g;
+    if (cudaMalloc(&dids_g.p, sizeof(int) * kRun) != cudaSuccess ||
+        cudaMalloc(&rows_g.p, sizeof(float) * size_t(kRun) * size_t(K)) != cudaSuccess) {
+      cudaGetLastError();
+      return false;
+    }
+    int* dids = static_cast<int*>(dids_g.p);
+    float* rows = static_cast<float*>(rows_g.p);
+    for (int n0 = 0; n0 < N; n0 += kRun) {  // the default stream throughout: each run after the last
+      const int n = std::min(kRun, N - n0);
+      for (int i = 0; i < n; ++i) ids[size_t(i)] = n0 + i;
+      CK(cudaMemcpy(dids, ids.data(), sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
+      embed_blocks(dids, *wb, K, rows, n, 0);
+      make_sign_head_rows(rows, n0, n, K, &dev_out, 0);
+    }
+  }
+  if (!to_device) {
+    CK(cudaMemcpy(dst_bits, dev_out.bits, bits_bytes, cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(dst_scales, dev_out.scales, scales_bytes, cudaMemcpyDeviceToHost));
+  }
+  CK(cudaDeviceSynchronize());
+  if (m->verbose)
+    std::fprintf(stderr, "flyx-cuda: 1-bit %s (%.1f MB) for two-stage draft screening\n", what,
+                 sign_head_bytes(N, K) / 1e6);
+  return true;
 }
 
 namespace {
@@ -324,45 +391,11 @@ bool make_sign_head_for(flyx_bmodel* m, const bf16* w, const BlockMat* wb, int N
                    sign_head_bytes(N, K) / 1048576.0, e.what());
     return false;
   }
-  if (w) {
-    make_sign_head(w, N, K, out, 0);
-  } else {
-    constexpr int kRun = 1024;
-    std::vector<int> ids(kRun);
-    struct DeviceGuard {
-      void* p = nullptr;
-      ~DeviceGuard() {
-        if (p) cudaFree(p);
-      }
-    } dids_g, rows_g;
-    if (cudaMalloc(&dids_g.p, sizeof(int) * kRun) != cudaSuccess ||
-        cudaMalloc(&rows_g.p, sizeof(float) * size_t(kRun) * size_t(K)) != cudaSuccess) {
-      cudaGetLastError();
-      release_sign_head(m, out, N, K);
-      return false;
-    }
-    int* dids = static_cast<int*>(dids_g.p);
-    float* rows = static_cast<float*>(rows_g.p);
-    for (int n0 = 0; n0 < N; n0 += kRun) {  // the default stream throughout: each run after the last
-      const int n = std::min(kRun, N - n0);
-      for (int i = 0; i < n; ++i) ids[size_t(i)] = n0 + i;
-      CK(cudaMemcpy(dids, ids.data(), sizeof(int) * size_t(n), cudaMemcpyHostToDevice));
-      embed_blocks(dids, *wb, K, rows, n, 0);
-      make_sign_head_rows(rows, n0, n, K, out, 0);
-    }
+  if (!build_sign_head_into(m, w, wb, N, K, out->bits, out->scales, /*to_device=*/true, what)) {
+    release_sign_head(m, out, N, K);
+    return false;
   }
-  CK(cudaDeviceSynchronize());
-  if (m->verbose)
-    std::fprintf(stderr, "flyx-cuda: 1-bit %s (%.1f MB) for two-stage draft screening\n", what,
-                 sign_head_bytes(N, K) / 1e6);
   return true;
-}
-
-// Whether drafts pick their candidates from a 1-bit copy of head h (draft_pick, draft_head=pick): a head of whole
-// groups of 128 values and kDraftPickFloats tokens or more, packed or at most 4096 wide.
-bool want_sign_head(const HeadBlock& h, const BackendOptions& o) {
-  return !o.full_draft_head && (h.w || h.wb.data) && h.hidden % 128 == 0 && h.vocab >= kDraftPickFloats &&
-         (h.wb.data || h.hidden <= 4096);
 }
 
 }  // namespace
@@ -376,7 +409,7 @@ void make_draft_weights(flyx_bmodel* m) {
   if (m->kv_shared_mtp_block >= 0) {
     const auto& g = block<KvSharedMtpBlock>(m, m->kv_shared_mtp_block);
     auto& h = block<HeadBlock>(m, g.head);
-    if (!g.n_centroids && want_sign_head(h, m->opt))
+    if (!g.n_centroids && !h.coarse_paged && !h.coarse.bits && want_sign_head(h, m->opt))
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
                          "kv-shared mtp head");
   }
@@ -392,6 +425,7 @@ void make_draft_weights(flyx_bmodel* m) {
 
   for (int hid : head_ids) {
     auto& h = block<HeadBlock>(m, hid);
+    if (h.coarse_paged || h.coarse.bits) continue;
     if (want_sign_head(h, m->opt)) {
       make_sign_head_for(m, h.wb.data ? nullptr : h.w, h.wb.data ? &h.wb : nullptr, h.vocab, h.hidden, &h.coarse,
                          "draft head");
@@ -418,16 +452,18 @@ void make_draft_weights(flyx_bmodel* m) {
   // one.  Without it DSpark reads both heads whole, and a copy of the target head no other drafter reads goes back.
   if (m->dspark_block >= 0) {
     auto& d = block<DSparkBlock>(m, m->dspark_block);
-    auto& h = block<HeadBlock>(m, d.head);
-    const BlockMat* packed = d.markov_w2.packed() && d.markov_w2.blk.size() == 1 ? &d.markov_w2.blk[0] : nullptr;
-    const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
-    const bool made = h.coarse.bits && same_rows &&
-                      make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank, &d.markov_coarse,
-                                         "DSpark Markov head");
-    const bool other_uses_h =
-        (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == d.head) ||
-        (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == d.head);
-    if (!made && !other_uses_h) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
+    if (!d.markov_coarse_paged && !d.markov_coarse.bits) {
+      auto& h = block<HeadBlock>(m, d.head);
+      const BlockMat* packed = d.markov_w2.packed() && d.markov_w2.blk.size() == 1 ? &d.markov_w2.blk[0] : nullptr;
+      const bool same_rows = (d.vocab_out > 0 ? d.vocab_out : h.vocab) == h.vocab;
+      const bool made = h.coarse.bits && same_rows &&
+                        make_sign_head_for(m, d.markov_w2.w, packed, h.vocab, d.markov_rank, &d.markov_coarse,
+                                           "DSpark Markov head");
+      const bool other_uses_h =
+          (m->mtp_block >= 0 && block<MtpBlock>(m, m->mtp_block).head == d.head) ||
+          (m->dflash_block >= 0 && block<DFlashBlock>(m, m->dflash_block).head == d.head);
+      if (!made && !other_uses_h && !h.coarse_paged) release_sign_head(m, &h.coarse, h.vocab, h.hidden);
+    }
   }
 }
 
@@ -505,6 +541,7 @@ void WeightLoader::clear_dense_cache() {
   dense_.packs.clear();
   dense_.vecs.clear();
   dense_.round_weights.clear();
+  experts_.clear();
 }
 
 void WeightLoader::copy_to_dst(void* dst, const void* src, size_t bytes) {
@@ -1257,14 +1294,19 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   em.N = int(N);
   if (!E) return experts_[ws] = em;
 
+  const bool slab = m_->slab_sink != nullptr;
+  const bool measure_only = slab && m_->slab_sink->measure_only;
+  const bool host_slab = slab && !m_->slab_sink->device;
+
   // Optional per-expert F32 scale tensor (present on GGML NVFP4 and on requantized MoE experts in Unsloth GGUFs).
   auto upload_expert_scales = [&]() -> float* {
     if (!layout.expert_scales) return nullptr;
     float* rs_dev = plane.operator()<float>(layout.expert_scales);
+    if (measure_only) return rs_dev;
     const std::vector<float> stored = expert_scales(w);
     std::vector<float> rs_host(E);  // slot i's expert's (the load's order, where it has one)
     for (size_t i = 0; i < E; ++i) rs_host[i] = stored[order.empty() ? i : size_t(order[i])];
-    CK(cudaMemcpy(rs_dev, rs_host.data(), E * sizeof(float), cudaMemcpyHostToDevice));
+    copy_to_dst(rs_dev, rs_host.data(), E * sizeof(float));
     return rs_dev;
   };
 
@@ -1272,39 +1314,56 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
     const size_t q_row = layout.payload_row, s_row = layout.scales_row;
     uint8_t* q_dev = plane.operator()<uint8_t>(layout.payload_bytes());
     uint8_t* s_dev = plane.operator()<uint8_t>(layout.scale_bytes());
-    pack_expert_chunks(ws, copy, layout, part_rows, part_views,
-                       [&](size_t r0, size_t nr, const uint8_t* hq, const uint8_t* hs, const uint8_t*,
-                           cudaStream_t st) {
-                         CK(cudaMemcpyAsync(q_dev + r0 * q_row, hq, nr * q_row, cudaMemcpyHostToDevice, st));
-                         CK(cudaMemcpyAsync(s_dev + r0 * s_row, hs, nr * s_row, cudaMemcpyHostToDevice, st));
-                       });
+    if (!measure_only) {
+      pack_expert_chunks(ws, copy, layout, part_rows, part_views,
+                         [&](size_t r0, size_t nr, const uint8_t* hq, const uint8_t* hs, const uint8_t*,
+                             cudaStream_t st) {
+                           if (host_slab) {
+                             std::memcpy(q_dev + r0 * q_row, hq, nr * q_row);
+                             std::memcpy(s_dev + r0 * s_row, hs, nr * s_row);
+                           } else {
+                             CK(cudaMemcpyAsync(q_dev + r0 * q_row, hq, nr * q_row, cudaMemcpyHostToDevice, st));
+                             CK(cudaMemcpyAsync(s_dev + r0 * s_row, hs, nr * s_row, cudaMemcpyHostToDevice, st));
+                           }
+                         });
+    }
     auto* gains = upload_expert_scales();
     em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N), {q_dev, s_dev, nullptr, gains});
     if (cold) cold->resident = {q_dev, s_dev, gains};
+    if (measure_only) return em;
     return experts_[ws] = em;
   }
 
   if (layout.format == ExpertLayout::ggml_blocks) {
-    blocks_init();
+    if (!measure_only) blocks_init();
     const size_t row_bytes = layout.payload_row, row_scales = layout.scales_row / sizeof(uint16_t);
     const size_t e8_row = layout.e8_row;
     uint8_t* data = plane.operator()<uint8_t>(layout.payload_bytes());
     uint16_t* scales = row_scales ? plane.operator()<uint16_t>(layout.scale_bytes() / sizeof(uint16_t)) : nullptr;
     uint8_t* e8 = e8_row ? plane.operator()<uint8_t>(layout.e8_bytes()) : nullptr;
     const size_t scale_bytes = row_scales * sizeof(uint16_t);
-    pack_expert_chunks(ws, copy, layout, part_rows, part_views,
-                       [&](size_t r0, size_t nr, const uint8_t* hp, const uint8_t* hs, const uint8_t* he,
-                           cudaStream_t st) {
-                         CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, st));
-                         if (scales)
-                           CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes, cudaMemcpyHostToDevice,
-                                              st));
-                         if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, st));
-                       });
+    if (!measure_only) {
+      pack_expert_chunks(ws, copy, layout, part_rows, part_views,
+                         [&](size_t r0, size_t nr, const uint8_t* hp, const uint8_t* hs, const uint8_t* he,
+                             cudaStream_t st) {
+                           if (host_slab) {
+                             std::memcpy(data + r0 * row_bytes, hp, nr * row_bytes);
+                             if (scales) std::memcpy(scales + r0 * row_scales, hs, nr * scale_bytes);
+                             if (e8) std::memcpy(e8 + r0 * e8_row, he, nr * e8_row);
+                           } else {
+                             CK(cudaMemcpyAsync(data + r0 * row_bytes, hp, nr * row_bytes, cudaMemcpyHostToDevice, st));
+                             if (scales)
+                               CK(cudaMemcpyAsync(scales + r0 * row_scales, hs, nr * scale_bytes,
+                                                  cudaMemcpyHostToDevice, st));
+                             if (e8) CK(cudaMemcpyAsync(e8 + r0 * e8_row, he, nr * e8_row, cudaMemcpyHostToDevice, st));
+                           }
+                         });
+    }
     auto* gains = upload_expert_scales();
     em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
                        {data, reinterpret_cast<const uint8_t*>(scales), e8, gains});
     if (cold) cold->resident = {data, scales, gains};
+    if (measure_only) return em;
     return experts_[ws] = em;
   }
 
@@ -1312,40 +1371,46 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   if (!numbers(v)) throw std::runtime_error(std::string(v->name) + ": unsupported expert dtype");
   const size_t bytes = layout.payload_bytes();
   bf16* dst = plane.operator()<bf16>(bytes / sizeof(bf16));
-  if (v->dtype == FLYX_DT_BF16 && ws.size() == 1 && order.empty()) {
-    upload_staged(dst, v->data, bytes);
-  } else {
-    const size_t row_bytes = K * sizeof(uint16_t);
-    auto conv_rows = [&](size_t r0, size_t count, uint16_t* out) {
-      for (size_t i = 0; i < count; ++i) {
-        size_t row = 0;
-        const auto* u = part_views[expert_stack_source(order, N, part_rows, r0 + i, &row)];
-        const size_t from = row * K;
-        if (v->dtype == FLYX_DT_BF16) {
-          std::memcpy(out + i * K, static_cast<const uint8_t*>(u->data) + from * sizeof(uint16_t), row_bytes);
-          continue;
-        }
-        for (size_t k = 0; k < K; ++k)
-          out[i * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(u, from + k)));
-      }
-    };
-    if (bytes < (size_t(1) << 20)) {
-      std::vector<uint16_t> h(total_rows * K);
-      parallel_rows(total_rows, [&](size_t a, size_t e) { conv_rows(a, e - a, h.data() + a * K); });
-      CK(cudaMemcpy(dst, h.data(), bytes, cudaMemcpyHostToDevice));
+  if (!measure_only) {
+    if (v->dtype == FLYX_DT_BF16 && ws.size() == 1 && order.empty()) {
+      if (host_slab) std::memcpy(dst, v->data, bytes);
+      else upload_staged(dst, v->data, bytes);
     } else {
-      if (!staging_) staging_ = std::make_unique<LoadStaging>();
-      LoadStaging& S = *staging_;
-      const size_t chunk = std::max<size_t>(1, LoadStaging::kBytes / row_bytes);
-      for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
-        const size_t nr = std::min(chunk, total_rows - r0);
-        const int b = S.next;
-        S.next ^= 1;
-        CK(cudaEventSynchronize(S.slots[b].done));
-        auto* hp = reinterpret_cast<uint16_t*>(S.slots[b].buf);
-        parallel_rows(nr, [&](size_t a, size_t e) { conv_rows(r0 + a, e - a, hp + a * K); });
-        CK(cudaMemcpyAsync(dst + r0 * K, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
-        CK(cudaEventRecord(S.slots[b].done, S.st));
+      const size_t row_bytes = K * sizeof(uint16_t);
+      auto conv_rows = [&](size_t r0, size_t count, uint16_t* out) {
+        for (size_t i = 0; i < count; ++i) {
+          size_t row = 0;
+          const auto* u = part_views[expert_stack_source(order, N, part_rows, r0 + i, &row)];
+          const size_t from = row * K;
+          if (v->dtype == FLYX_DT_BF16) {
+            std::memcpy(out + i * K, static_cast<const uint8_t*>(u->data) + from * sizeof(uint16_t), row_bytes);
+            continue;
+          }
+          for (size_t k = 0; k < K; ++k)
+            out[i * K + k] = float_to_bf16(static_cast<float>(flyx::ops::load(u, from + k)));
+        }
+      };
+      if (host_slab) {
+        parallel_rows(total_rows,
+                      [&](size_t a, size_t e) { conv_rows(a, e - a, reinterpret_cast<uint16_t*>(dst) + a * K); });
+      } else if (bytes < (size_t(1) << 20)) {
+        std::vector<uint16_t> h(total_rows * K);
+        parallel_rows(total_rows, [&](size_t a, size_t e) { conv_rows(a, e - a, h.data() + a * K); });
+        CK(cudaMemcpy(dst, h.data(), bytes, cudaMemcpyHostToDevice));
+      } else {
+        if (!staging_) staging_ = std::make_unique<LoadStaging>();
+        LoadStaging& S = *staging_;
+        const size_t chunk = std::max<size_t>(1, LoadStaging::kBytes / row_bytes);
+        for (size_t r0 = 0; r0 < total_rows; r0 += chunk) {
+          const size_t nr = std::min(chunk, total_rows - r0);
+          const int b = S.next;
+          S.next ^= 1;
+          CK(cudaEventSynchronize(S.slots[b].done));
+          auto* hp = reinterpret_cast<uint16_t*>(S.slots[b].buf);
+          parallel_rows(nr, [&](size_t a, size_t e) { conv_rows(r0 + a, e - a, hp + a * K); });
+          CK(cudaMemcpyAsync(dst + r0 * K, hp, nr * row_bytes, cudaMemcpyHostToDevice, S.st));
+          CK(cudaEventRecord(S.slots[b].done, S.st));
+        }
       }
     }
   }
@@ -1353,6 +1418,7 @@ ExpertMat WeightLoader::expert_mat(const std::vector<int>& ws, int hot, bool map
   em = expert_mat_at(layout, v->dtype, weights_[w].activations, int(E), int(N),
                      {reinterpret_cast<const uint8_t*>(dst), nullptr, nullptr, gains});
   if (cold) cold->resident = {dst, nullptr, gains};
+  if (measure_only) return em;
   return experts_[ws] = em;
 }
 

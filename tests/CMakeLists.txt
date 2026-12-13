@@ -424,7 +424,7 @@ target_sources(sampling_defaults_test PRIVATE ${CMAKE_SOURCE_DIR}/apps/common/sa
 flyx_register_test(sampling_defaults sampling_defaults_test)
 
 add_executable(numbers_test apps/common/numbers_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp)
-target_include_directories(numbers_test PRIVATE ${CMAKE_SOURCE_DIR})
+target_include_directories(numbers_test PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/include)
 add_executable(model_source_test apps/common/model_source_test.cpp ${CMAKE_SOURCE_DIR}/apps/common/model_source.cpp
                ${CMAKE_SOURCE_DIR}/apps/common/engine_flags.cpp ${CMAKE_SOURCE_DIR}/apps/common/numbers.cpp
                ${CMAKE_SOURCE_DIR}/apps/common/sampling_defaults.cpp)

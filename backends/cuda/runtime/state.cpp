@@ -1524,9 +1524,11 @@ void paged::ensure_runtime(flyx_bmodel* m) {
   uint32_t classes = paged::kActivePagedClasses;
   if (m->need.max_bank == 0) {
     // Linear-residual models update one carried hidden buffer in place (no AttnRes/loop residual banks),
-    // so row_result / feature_tap objects do not need streaming-arena VRAM or host write-backs.
-    classes &= ~(paged::object_class_bit(paged::ObjectClass::row_result) |
-                 paged::object_class_bit(paged::ObjectClass::feature_tap));
+    // so row_result objects do not need streaming-arena VRAM or host write-backs.
+    classes &= ~paged::object_class_bit(paged::ObjectClass::row_result);
+  }
+  if (m->need.feats == 0) {
+    classes &= ~paged::object_class_bit(paged::ObjectClass::feature_tap);
   }
   m->paged.reset(new paged::PagedRuntime(/*device=*/-1, classes, std::move(on_dev),
                                          std::move(on_host), /*register_audit=*/true, std::move(on_pageable)));
@@ -3988,11 +3990,21 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
       b.bits = m->opt.kernels.mtp_copy;
       b.words = strata_words(k.hd, b.bits);
       b.grid = m->opt.kernels.strata_grid;
-      const size_t qn = size_t(strata_positions(s->cap)) * k.nkv * b.words;
-      b.kq = s->alloc<uint32_t>(qn);
-      b.vq = s->alloc<uint32_t>(qn);
-      b.kqs = s->alloc<__half2>(size_t(s->cap) * k.nkv);
-      b.vqs = s->alloc<__half2>(size_t(s->cap) * k.nkv);
+      const int64_t q_tiles = strata_positions(s->cap) / 32;
+      const size_t q_tile_bytes = size_t(32) * size_t(k.nkv) * size_t(b.words) * sizeof(uint32_t);
+      const size_t qs_row_bytes = size_t(k.nkv) * sizeof(__half2);
+      b.kq = static_cast<uint32_t*>(
+          alloc_demand_dev(q_tile_bytes, q_tiles, /*group=*/32, /*pad_slots=*/1, /*zero_on_grow=*/true,
+                           "mtp strata K"));
+      b.vq = static_cast<uint32_t*>(
+          alloc_demand_dev(q_tile_bytes, q_tiles, /*group=*/32, /*pad_slots=*/1, /*zero_on_grow=*/true,
+                           "mtp strata V"));
+      b.kqs = static_cast<__half2*>(
+          alloc_demand_dev(qs_row_bytes, s->cap, /*group=*/1, /*pad_slots=*/32, /*zero_on_grow=*/true,
+                           "mtp strata K scales"));
+      b.vqs = static_cast<__half2*>(
+          alloc_demand_dev(qs_row_bytes, s->cap, /*group=*/1, /*pad_slots=*/32, /*zero_on_grow=*/true,
+                           "mtp strata V scales"));
       s->P_window = s->alloc<DevParams>(1);
       StrataScratch& st = s->mtp_strata;  // the last `window` positions' pairs, and none other (the ring has no others)
       st.how.denom = 1 << 20;
