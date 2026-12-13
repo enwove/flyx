@@ -867,6 +867,109 @@ void test_stay_trim_pinned_limit() {
         "the trimmed plan stays within both limits");
   check(p.host_read_keys.size() == 1 && p.walk_result.host_peak_bytes == 8 * kMiB,
         "only one expert moves, even though the largest trim would exceed the pinned budget");
+
+  // When trimmed resident experts have fixed pageable host tiers, stay-at-home demotes them to Keep::streamed
+  // and must also switch ownership from single_copy to keep_host_for_streaming so export_hand_plan succeeds.
+  // With 4 layers (each 1 dense 4 MiB + 1 pageable expert 8 MiB = 56 MiB total weights + 8 MiB KV = 64 MiB),
+  // a 60 MiB device budget trims 3 pageable experts (24 MiB resident -> 16 MiB pull_ahead=1 stream arena = -8 MiB).
+  auto make_4l = [](const ManifestRequest& mr) {
+    const int rows = std::max(1, mr.pass_rows > 0 ? mr.pass_rows : mr.rows);
+    const int64_t ctx = std::max<int64_t>(1, mr.context > 0 ? mr.context : rows);
+    ResourceManifest m;
+    auto add = [&](const char* name, ObjectKind kind, interfaces::ObjectOwner owner, uint64_t bytes, int part = 0) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = owner;
+      o.part = part;
+      o.scope = interfaces::default_object_scope(kind);
+      o.session_id = o.scope == interfaces::ObjectScope::session ? mr.session_id : 0;
+      o.bytes = bytes;
+      o.persistent = kind == ObjectKind::kv_exact;
+      if (kind == ObjectKind::expert_group) {
+        o.expert_first = uint32_t(part);
+        o.expert_count = 1;
+      }
+      return m.add_object(std::move(o));
+    };
+    const int emb = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 4 * kMiB);
+    int dn[4], ex[4], kv[4];
+    for (int l = 0; l < 4; ++l) {
+      dn[l] = add("dense", ObjectKind::dense_weights, {OwnerKind::layer, l}, 4 * kMiB);
+      ex[l] = add("exp", ObjectKind::expert_group, {OwnerKind::layer, l}, 8 * kMiB, 0);
+      kv[l] = add("kv", ObjectKind::kv_exact, {OwnerKind::visit, l}, uint64_t(ctx) * kKvRow);
+    }
+    const int hd = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 4 * kMiB);
+    ResourceStep se;
+    se.kind = StepKind::embed;
+    se.name = "embed";
+    se.rows = rows;
+    se.phase = mr.phase;
+    se.uses.push_back(StepUse{emb, 0, 4 * kMiB, Access::read});
+    m.steps.push_back(se);
+    for (int l = 0; l < 4; ++l) {
+      ResourceStep sl;
+      sl.kind = StepKind::layer;
+      sl.name = "L" + std::to_string(l);
+      sl.visit = l;
+      sl.physical_layer = l;
+      sl.rows = rows;
+      sl.phase = mr.phase;
+      sl.uses.push_back(StepUse{dn[l], 0, 4 * kMiB, Access::read});
+      sl.uses.push_back(StepUse{ex[l], 0, 8 * kMiB, Access::read});
+      sl.uses.push_back(StepUse{kv[l], 0, uint64_t(rows) * kKvRow, Access::write, uint64_t(rows) * kKvRow});
+      m.steps.push_back(sl);
+    }
+    ResourceStep sh;
+    sh.kind = StepKind::head;
+    sh.name = "head";
+    sh.rows = 1;
+    sh.phase = mr.phase;
+    sh.uses.push_back(StepUse{hd, 0, 4 * kMiB, Access::read});
+    m.steps.push_back(sh);
+    return m;
+  };
+  PlanRequest pg_req;
+  HardwareSpeeds pg_speeds = test_speeds();
+  pg_req.speeds = &pg_speeds;
+  pg_req.work.rows = 38;
+  pg_req.work.max_ctx = 1024;
+  pg_req.work.expert_group_size = 1;
+  pg_req.build_manifest = make_4l;
+  pg_req.estimate_step_work = work;
+  pg_req.state.decode_budgets = ample();
+  pg_req.state.budgets = ample();
+  pg_req.state.budgets.device_bytes = 60 * kMiB;  // 56 MiB weights + 8 MiB KV = 64 MiB -> must trim 3 pageable experts
+  pg_req.state.budgets.pinned_bytes = 64 * kMiB;
+  pg_req.state.host_tiers_fixed = true;
+  const ResourceManifest probe4 = make_4l(ManifestRequest{});
+  for (const ResourceObject& o : probe4.objects) {
+    if (o.kind == ObjectKind::expert_group) pg_req.state.fixed_host_pageable_keys.insert(o.key);
+    else if (o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::embed_weights ||
+             o.kind == ObjectKind::head_weights)
+      pg_req.state.session_resident_keys.insert(o.key);
+  }
+  const auto pg = UnifiedPlanner().plan(pg_req);
+  check(pg.ok && pg.manifest != nullptr, "pageable stay-trim plans cleanly: " + pg.error);
+  if (pg.ok && pg.manifest) {
+    bool saw_streamed_exp = false, bad_ownership = false;
+    for (const ResourceObject& o : pg.manifest->objects) {
+      if (o.kind != ObjectKind::expert_group) continue;
+      const size_t id = size_t(o.id);
+      if (pg.walk_plan.keep[id] == Keep::streamed) {
+        saw_streamed_exp = true;
+        if (id < pg.walk_plan.ownership.size() && pg.walk_plan.ownership[id] == OwnershipPolicy::single_copy)
+          bad_ownership = true;
+      }
+    }
+    check(saw_streamed_exp && !bad_ownership,
+          "pageable stay-trimmed expert is Keep::streamed with keep_host_for_streaming ownership");
+    HandPlan exp_hp;
+    std::string exp_json, exp_err;
+    check(export_hand_plan(*pg.manifest, pg.walk_plan, pg.shape, "pg-trim", "toy", "trim test", &exp_hp, &exp_json,
+                           &exp_err),
+          "pageable stay-trimmed plan exports cleanly via export_hand_plan: " + exp_err);
+  }
 }
 
 // A manual plan whose rules state ownership carries its manifest: the bind (and its quote) still complete moves_off of

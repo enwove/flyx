@@ -65,6 +65,7 @@ struct HandPlan {
                        // the executor waits on a pull_ahead + 1 event ring indexed by issuing step
   Keep default_keep = Keep::streamed;
   int stage_ahead = 0;  // steps before the pull issue to stage pageable pieces (0 = pull_ahead)
+  int expert_group_size = 0;  // experts per expert_group object (0 = unspecified; legacy files default to 8)
   std::vector<HandPlanRule> rules;
 };
 

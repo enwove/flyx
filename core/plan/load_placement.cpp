@@ -227,7 +227,14 @@ WalkPlan initial_walk(const LoadPlacementInput& in, const std::unordered_set<uin
       const auto k = key(o);
       if (auto it = hand.pageable.find(k); it != hand.pageable.end()) plan.host_pageable[id] = it->second;
       if (in.decode_off_gpu.count(k)) plan.moves_off_device_in_other_phase[id] = 1;
-      if (weight(o.kind) && hand.resident.count(k)) plan.keep[id] = Keep::resident;
+      if (weight(o.kind) && hand.resident.count(k)) {
+        plan.keep[id] = Keep::resident;
+        if (o.kind == ObjectKind::expert_group) {
+          if (plan.ownership.empty())
+            plan.ownership.assign(m.objects.size(), OwnershipPolicy::keep_host_for_streaming);
+          plan.ownership[id] = OwnershipPolicy::single_copy;
+        }
+      }
     }
     if (!hand.pageable.empty()) apply_pinned_object_keys(m, in.pinned, &plan);
     return plan;
@@ -536,7 +543,9 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& in, const std::unord
       }
     }
   }
-  out.walk = walk(in.manifest, out.plan, in.options);
+  WalkOptions walk_opts = in.options;
+  if (in.hand) walk_opts.pack_resident_weights_in_pool = true;
+  out.walk = walk(in.manifest, out.plan, walk_opts);
   if (!out.walk.valid) {
     out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid resource walk");
     return out;

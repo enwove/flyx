@@ -1040,12 +1040,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           draft_ids.push_back(o.id);
         } else {
           wp.keep[id] = Keep::lent;
+          wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
           locs[id] = ObjectLocation::lent;
         }
       } else if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state ||
                  o.kind == ObjectKind::row_result || o.kind == ObjectKind::feature_tap ||
                  o.kind == ObjectKind::staging || o.kind == ObjectKind::kv_draft) {
         wp.keep[id] = Keep::lent;
+        wp.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
         locs[id] = ObjectLocation::lent;
       } else if (is_weight_kind(o.kind)) {
         if (req.state.session_resident_keys.count(object_key_of(o)) != 0) {
@@ -2161,6 +2163,7 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
     wopt.stream_arena_kind_mask = req.state.active_classes_mask;
     wopt.include_workspace_in_arena = true;
     wopt.include_lent_in_arena = req.state.include_lent_in_arena;
+    wopt.pack_resident_weights_in_pool = true;
     WalkResult wr = walk(m, wp, wopt);
     if (!wr.valid) {
       out.error = wr.error ? wr.error : "hand plan walk failed";
@@ -2512,9 +2515,11 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
           const bool is_pg = req.state.host_tiers_fixed && req.state.fixed_host_pageable_keys.count(key) != 0;
           if (!is_pg) {
             trial.keep[size_t(id)] = Keep::host_read;
+            trial.ownership[size_t(id)] = OwnershipPolicy::single_copy;
             trial.host_pageable[size_t(id)] = 0;
           } else {
             trial.keep[size_t(id)] = Keep::streamed;
+            trial.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
             trial.host_pageable[size_t(id)] = 1;
             any_pg = true;
           }

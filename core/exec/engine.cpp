@@ -15609,6 +15609,16 @@ bool Engine::refresh_load_kv_geometry(const flyx_seq_layout* layout, std::string
 }
 
 bool Engine::reserve_load_resource_vas(std::string* err, int ctx_override, const flyx_seq_layout* layout) {
+  if (!opt_.resource_plan_file.empty() && !hand_plan_) {
+    plan::HandPlan hand_plan;
+    std::string why;
+    if (!plan::load_hand_plan_file(opt_.resource_plan_file, &hand_plan, &why)) {
+      resource_plan_error_ = why;
+      if (err) *err = why;
+      return false;
+    }
+    hand_plan_ = std::move(hand_plan);
+  }
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_)) return true;
   if (bm_ == resource_plan_bm_ && active_resource_phase_ >= 0) return true;
 
@@ -15980,6 +15990,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   // budgets the engine already knows.
   uint64_t hand_plan_host_peak = 0;
   uint64_t hand_plan_stream_arena = 0;
+  uint64_t hand_plan_held_peak = 0;
   std::optional<plan::HandLoadPlacement> hand_placement;
   if (hand_plan_) {
     const interfaces::ResourceManifest check_m =
@@ -16020,6 +16031,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     detail.stream_arena_kind_mask = resource_active_classes_mask_;
     detail.include_workspace_in_arena = true;
     detail.include_lent_in_arena = true;
+    detail.pack_resident_weights_in_pool = true;
     const plan::WalkResult check_wr = plan::walk(check_m, wp, detail);
     if (!check_wr.valid) {
       why = std::string("hand plan walk failed: ") + (check_wr.error ? check_wr.error : "invalid manifest");
@@ -16036,6 +16048,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     }
     hand_plan_host_peak = check_wr.host_peak_bytes;
     hand_plan_stream_arena = check_wr.stream_arena_bytes;
+    hand_plan_held_peak = check_wr.held_peak_bytes;
     if (opt_.verbose) {
       log::info(
           "flyx: hand plan '%s' validated: held peak %.1f MiB (step %d, arena %.1f MiB, waste %.1f MiB), "
@@ -16185,10 +16198,11 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   flat.mutable_c_plan()->phase = 2u;  // Materialize the planned weight layout.
   if (hand_plan_) {
     // Use the validated hand plan's exact pinned peak (never the unoptimized floor_plan's ~18 GiB peak),
-    // and reserve stream_arena VA for the full multi-chunk peak so later passes grow in-place without relocating.
+    // and reserve stream_arena VA for both the streaming arena and packed first-pack pool-resident experts.
     flat.mutable_c_plan()->host_peak_bytes = hand_plan_host_peak;
-    if (hand_plan_stream_arena > flat.c_plan()->stream_arena_bytes) {
-      flat.mutable_c_plan()->stream_arena_bytes = hand_plan_stream_arena;
+    const uint64_t va_hint = std::max({hand_plan_stream_arena, hand_plan_held_peak, pre_decode_held_peak});
+    if (va_hint > flat.c_plan()->stream_arena_bytes) {
+      flat.mutable_c_plan()->stream_arena_bytes = va_hint;
     }
   } else if (first_prefill && first_prefill->ok && first_prefill->phase == 0) {
     // Mirror the hand-plan contract: Phase 2 uses the solved target prefill layout's own pinned peak and reserves
@@ -17976,7 +17990,8 @@ int Engine::unified_decode_round_width() const {
 }
 
 int Engine::default_expert_group_size() const {
-  if (!opt_.resource_plan_file.empty() || hand_plan_) return 8;
+  if (hand_plan_) return hand_plan_->expert_group_size > 0 ? hand_plan_->expert_group_size : 8;
+  if (!opt_.resource_plan_file.empty()) return 8;
   return (model_ && model_->model_tree()) ? 1 : 8;
 }
 

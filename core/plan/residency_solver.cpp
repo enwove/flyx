@@ -2035,6 +2035,13 @@ bool export_hand_plan(const ResourceManifest& m, const WalkPlan& walk, const Han
   hp.name = name;
   hp.model = model;
   hp.shape = shape;
+  int group_size = 0;
+  for (const auto& o : m.objects) {
+    if (o.kind == interfaces::ObjectKind::expert_group && o.expert_count > 0) {
+      group_size = std::max(group_size, int(o.expert_count));
+    }
+  }
+  hp.expert_group_size = group_size;
   std::string json;
   try {
     json = format_hand_plan_json(hp, description);
@@ -2044,6 +2051,8 @@ bool export_hand_plan(const ResourceManifest& m, const WalkPlan& walk, const Han
   HandPlan back;
   WalkPlan rebuilt;
   if (!parse_hand_plan_json(json, &back, &why)) return refuse("the written JSON does not parse back: " + why);
+  if (back.expert_group_size != hp.expert_group_size)
+    return refuse("the written expert_group_size does not read back identically");
   if (!check_hand_plan_shape(back, hand_plan_request(hp, interfaces::ManifestRequest{}), &why))
     return refuse("the written shape reads back as another: " + why);
   if (!build_hand_plan_walk(back, m, &rebuilt, &why))
@@ -2074,6 +2083,7 @@ std::string format_hand_plan_json(const HandPlan& plan, const std::string& descr
   j["shape"] = std::move(shape);
   j["pull_ahead"] = plan.pull_ahead;
   if (plan.stage_ahead > 0) j["stage_ahead"] = plan.stage_ahead;
+  if (plan.expert_group_size > 0) j["expert_group_size"] = plan.expert_group_size;
   j["default_keep"] = keep_word(plan.default_keep);
 
   nlohmann::json rules = nlohmann::json::array();

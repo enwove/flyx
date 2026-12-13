@@ -1392,6 +1392,65 @@ void manual_projection_restores_session_facts() {
         "manual projection: the single_copy walk charges no other-phase host copy");
 }
 
+void expert_group_size_round_trip() {
+  using interfaces::StepKind;
+  // 1. MoE manifest with expert_group_size = 1 exports and round-trips expert_group_size = 1.
+  ResourceManifest moe;
+  for (int e = 0; e < 4; ++e) {
+    ResourceObject o;
+    o.id = e;
+    o.kind = ObjectKind::expert_group;
+    o.owner = {OwnerKind::layer, 0};
+    o.part = e;
+    o.bytes = 1024;
+    o.expert_first = uint32_t(e);
+    o.expert_count = 1;
+    moe.add_object(o);
+  }
+  ResourceStep s;
+  s.kind = StepKind::layer;
+  s.name = "L0";
+  s.visit = 0;
+  s.physical_layer = 0;
+  for (int e = 0; e < 4; ++e) s.uses.push_back({e, 0, 1024, Access::read, 0, 0, 0, 0});
+  moe.steps.push_back(s);
+  plan::WalkPlan wp = plan::floor_plan(moe);
+  wp.keep[0] = Keep::resident;
+  plan::HandPlanShape sh{64, ManifestOrder::pass_by_pass, 0, 64};
+  HandPlan exported;
+  std::string json, err;
+  check(plan::export_hand_plan(moe, wp, sh, "g1", "test_moe", "g1 test", &exported, &json, &err),
+        "export_hand_plan G=1 succeeds: " + err);
+  check(exported.expert_group_size == 1, "exported expert_group_size == 1");
+  check(json.find("\"expert_group_size\": 1") != std::string::npos, "JSON writes expert_group_size: 1");
+  HandPlan parsed;
+  check(plan::parse_hand_plan_json(json, &parsed, &err) && parsed.expert_group_size == 1,
+        "parsed expert_group_size == 1: " + err);
+
+  // 2. Dense manifest (no expert_group objects) omits expert_group_size (0).
+  ResourceManifest dense;
+  const int d0 = add(dense, "dense0", ObjectKind::dense_weights, OwnerKind::layer, 0, 1024);
+  ResourceStep ds;
+  ds.kind = StepKind::layer;
+  ds.name = "L0";
+  ds.visit = 0;
+  ds.physical_layer = 0;
+  ds.uses.push_back({d0, 0, 1024, Access::read, 0, 0, 0, 0});
+  dense.steps.push_back(ds);
+  plan::WalkPlan dwp = plan::floor_plan(dense);
+  HandPlan dexp;
+  std::string djson;
+  check(plan::export_hand_plan(dense, dwp, sh, "dense", "test_dense", "dense test", &dexp, &djson, &err),
+        "export_hand_plan dense succeeds: " + err);
+  check(dexp.expert_group_size == 0 && djson.find("expert_group_size") == std::string::npos,
+        "dense plan omits expert_group_size");
+
+  // 3. Invalid expert_group_size (0 or negative) is refused cleanly.
+  HandPlan bad;
+  check(!plan::parse_hand_plan_json(R"({"shape":{"rows":16},"expert_group_size":0,"rules":[]})", &bad, &err),
+        "expert_group_size=0 refused");
+}
+
 int main(int argc, char** argv) {
   const std::string plans_dir = argc > 1 ? argv[1] : "tools/plans";
   parse_rules_and_precedence();
@@ -1406,5 +1465,6 @@ int main(int argc, char** argv) {
   rules_from_walk_states_exactly_and_refuses();
   solve_round_trip_keeps_kv_and_ownership();
   solve_refuses_a_plan_no_file_can_state();
+  expert_group_size_round_trip();
   return test::finish("hand_plan_test");
 }

@@ -305,6 +305,22 @@ void test_manual_projection() {
             r.plan.keep[0] == plan::Keep::resident && r.plan.keep[1] != plan::Keep::resident &&
             !r.plan.host_pageable[1] && r.plan.moves_off_device_in_other_phase[1] &&
             r.plan.pull_ahead == 3 && r.plan.stage_ahead == 2, "manual load uses stable keys and decode facts: " + r.error);
+
+  // Resident expert_group objects from a hand plan must mark single_copy so Phase 2 packs them 256B-aligned
+  // into the shared phase pool instead of mapping thousands of individual 2 MiB fixed-VA objects.
+  Fixture fexp;
+  const auto e0 = fexp.add(ObjectKind::expert_group, MiB);
+  const auto e1 = fexp.add(ObjectKind::expert_group, MiB);
+  auto ewp = plan::floor_plan(fexp.manifest);
+  ewp.keep.assign(2, plan::Keep::resident);
+  const auto ehand = plan::hand_load_placement(fexp.manifest, ewp, true, fexp.off_gpu);
+  fexp.input.hand = &ehand;
+  const auto er = fexp.solve();
+  check(er.error.empty() && er.single_copy_experts && er.plan.ownership.size() == 2 &&
+            er.plan.ownership[0] == plan::OwnershipPolicy::single_copy &&
+            er.plan.ownership[1] == plan::OwnershipPolicy::single_copy &&
+            er.walk.held_peak_bytes <= 2 * MiB && ehand.resident.count(e0) && ehand.resident.count(e1),
+        "manual load packs resident expert_groups as single_copy inside shared pool: " + er.error);
 }
 }  // namespace
 

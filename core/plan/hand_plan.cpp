@@ -223,9 +223,9 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
   }
   if (!j.is_object()) return fail(err, "hand plan root must be a JSON object");
 
-  static const char* const kTopKeys[] = {"name",    "model",      "description", "comment",    "shape",
-                                         "pull_ahead", "ring_visits", "stage_ahead", "default_keep", "default",
-                                         "rules"};
+  static const char* const kTopKeys[] = {"name",         "model",       "description", "comment",
+                                         "shape",        "pull_ahead",  "ring_visits", "stage_ahead",
+                                         "default_keep", "default",     "expert_group_size", "rules"};
   for (const auto& [k, v] : j.items()) {
     bool known = false;
     for (const char* key : kTopKeys) known |= k == key;
@@ -294,6 +294,7 @@ bool parse_hand_plan_json(const std::string& text, HandPlan* out, std::string* e
                          std::to_string(ring_visits) + ") disagree: pull_ahead is ring_visits - 1");
   out->pull_ahead = pull_ahead != 0 ? pull_ahead : (ring_visits != 0 ? ring_visits - 1 : 1);
   if (!int_field(j, "stage_ahead", 0, 1000000, &out->stage_ahead, err, "hand plan")) return false;
+  if (!int_field(j, "expert_group_size", 1, 1000000, &out->expert_group_size, err, "hand plan")) return false;
   // Deeper pull-ahead is fine: the executor waits on a ring of pull_ahead + 1 event slots, indexed by the step
   // that issued each pull. (The runtime still refuses a depth beyond the step count at load.)
 
