@@ -35,7 +35,7 @@ void migrate_paged_weights_if_needed(flyx_bmodel* m);
 
 #endif
 // Called right after PagedRuntime::load_plan(plan).
-void bind_paged_weights(flyx_bmodel* m);
+void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan = nullptr);
 
 #ifdef FLYX_TEST_LEGACY_BIND
 // Legacy weight bytes currently held on `m` that migrate_weights() frees (0 once migrated or unoffloaded).

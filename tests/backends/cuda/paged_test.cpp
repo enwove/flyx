@@ -8269,7 +8269,15 @@ void test_paged_skeleton_materialize_and_parity() {
   req.phase = ManifestPhase::decode;
   req.rows = req.pass_rows = 1;
   for (int e : {2, 3}) wp.keep[exp_oids[e]] = flyx::plan::Keep::host_read;
-  auto publish = [&](bool cpu) {
+  auto publish = [&](bool cpu, bool prefer_gpu = false) {
+    wp.cold_splits.clear();
+    if (prefer_gpu) {
+      wp.cold_splits.resize(size_t(man.objects[exp_oids[2]].owner.index) + 1);
+      auto& cost = wp.cold_splits.back();
+      cost.gpu_read_ns = 100;
+      cost.cpu_read_ns = 1000000;
+      cost.resident_ns = 10;
+    }
     wp.compute_target.assign(man.objects.size(), FLYX_RES_COMPUTE_GPU);
     wp.compute_target[exp_oids[2]] = cpu ? FLYX_RES_COMPUTE_CPU : FLYX_RES_COMPUTE_GPU_HOST_READ;
     wp.compute_target[exp_oids[3]] = FLYX_RES_COMPUTE_GPU_HOST_READ;
@@ -8280,6 +8288,7 @@ void test_paged_skeleton_materialize_and_parity() {
     ok(api->set_resource_plan(ms, plan.c_plan()));
     const auto& moe = std::get<MoeBlock>(ms->blocks[1]);
     EXPECT(moe.paged_any_cpu_compute == cpu && moe.paged_any_pageable_cold);
+    EXPECT((moe.paged_split.gpu_read_ns != 0) == prefer_gpu);
     uint8_t mask[E]{};
     CK(cudaMemcpy(mask, moe.paged_cpu_ok_dev, sizeof(mask), cudaMemcpyDeviceToHost));
     for (int e = 0; e < E; ++e) EXPECT(mask[e] == (cpu && e == 2));
@@ -8311,6 +8320,11 @@ void test_paged_skeleton_materialize_and_parity() {
   EXPECT(run(b.get(), 1) == reference);
   publish(true);
   EXPECT(run(b.get(), 2) == reference);
+  // Only costs change. Replay must see the new policy even with unchanged addresses and CPU eligibility.
+  publish(true, true);
+  EXPECT(run(b.get(), 2) == reference);
+  publish(true);
+  EXPECT(run(b.get(), 3) == reference);
 }
 
 // Paged separate gate/up (e.g. Qwen4) CPU cold experts: verifies skeleton mailbox sizing and plan_facts cpu_gpu_order,

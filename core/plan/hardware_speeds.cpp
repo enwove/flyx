@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 
 #include "flyx/backend_abi.h"
+#include "flyx/cold_split.h"
 
 namespace flyx::plan {
 namespace {
@@ -177,6 +179,57 @@ double HardwareSpeeds::price_host_read_ms(uint64_t read_in_place_bytes) const {
   const double rate = mapped_read_bytes_per_ms();
   if (!(rate > 0.0)) return 0.0;
   return double(read_in_place_bytes) / rate;
+}
+
+flyx_cold_split HardwareSpeeds::cold_split_costs(double bytes, double flops, int hidden) const {
+  flyx_cold_split out{};
+  const double gpu = host_read_bytes_per_ms > 0 ? host_read_bytes_per_ms : mapped_read_bytes_per_ms();
+  if (!(bytes > 0 && gpu > 0 && cpu_cold_bytes_per_ms > 0)) return out;
+  auto ns = [](double ms) { return uint32_t(std::clamp(std::round(ms * 1e6), 0.0, double(UINT32_MAX))); };
+  out.gpu_read_ns = ns(bytes / gpu);
+  out.cpu_read_ns = ns(bytes / cpu_cold_bytes_per_ms);
+  out.resident_ns = ns(bytes / std::max(1.0, gpu_hbm_bytes_per_ms));
+  out.gpu_route_ns = ns(flops / std::max(1.0, effective_flops_per_ms(1)));
+  if (cpu_cold_flops_per_ms > 0) out.cpu_route_ns = ns(flops / cpu_cold_flops_per_ms);
+  out.wake_ns = ns(std::max(0.045, gpu_launch_overhead_ms * 3));
+  out.serial_ns = ns(std::max(0.035, gpu_launch_overhead_ms * 5));
+  out.row_transfer_ns = ns((hidden > 0 ? 4.0 * hidden : 4096.0) / std::max(1.0, pcie_h2d_bytes_per_ms));
+  // A plan cannot change the worker count of an already running model. Price only its nearest measured point.
+  int nearest = std::numeric_limits<int>::max();
+  for (const auto& pt : ddr_contention_curve) {
+    if (pt.cpu_threads <= 0 || !(pt.gpu_read_bytes_per_ms > 0 && pt.cpu_read_bytes_per_ms > 0)) continue;
+    const int delta = std::abs(pt.cpu_threads - cold_worker_threads);
+    if (delta >= nearest) continue;
+    nearest = delta;
+    out.shared_gpu_ns = ns(bytes / std::min(gpu, pt.gpu_read_bytes_per_ms));
+    out.shared_cpu_ns = ns(bytes / std::min(cpu_cold_bytes_per_ms, pt.cpu_read_bytes_per_ms));
+  }
+  return out;
+}
+
+// Price the same integer choices as the device. Before routing we know only means. Distribute
+// repeated rows evenly for this estimate; the device uses the actual sorted histogram instead.
+double HardwareSpeeds::expected_split_ms(const flyx_cold_split& p, int rows, int top_k, double mean, double routes, double hot_ms) {
+  const int total = rows * top_k;
+  if (!(mean > 0) || !p.gpu_read_ns || !p.cpu_read_ns) return std::numeric_limits<double>::infinity();
+  const auto price = [&](int n) {
+    if (!n) return hot_ms + p.serial_ns * 1e-6;
+    const int pairs = std::clamp(int(std::lround(n * routes / mean)), n, std::min(total, rows * n));
+    const int hot_pairs = total - pairs;
+    const int hot = std::min(hot_pairs, int(std::lround(hot_ms * 1e6 / std::max(1u, p.resident_ns))));
+    int jobs[8]{};
+    const int cap = std::min(n, 8);
+    for (int j = 0; j < cap; ++j) jobs[j] = pairs / n + (j >= n - pairs % n);
+    const int k = cold_split::choose(p, rows, hot, hot_pairs, n, pairs, jobs, cap);
+    const int taken = std::accumulate(jobs, jobs + k, 0);
+    // A published policy still launches the handoff kernels when this visit stays entirely on the GPU.
+    return (cold_split::cost(p, rows, hot, hot_pairs, n, pairs, k, taken) + (k ? 0 : p.serial_ns)) * 1e-6;
+  };
+  // Interpolate the two adjacent integer counts. A clipped Poisson tail would
+  // underprice the GPU even when every route is cold and zero jobs go to the CPU.
+  const double bounded = std::min(mean, double(total));
+  const int lo = int(bounded);
+  return lo == bounded ? price(lo) : std::lerp(price(lo), price(lo + 1), bounded - lo);
 }
 
 double HardwareSpeeds::price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes,

@@ -2569,7 +2569,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     const paged::VmmStats vmm_after = m->paged->load_vmm_stats();
     const auto pub_t2 = std::chrono::steady_clock::now();
     if (plan->phase != 3u) {
-      paged::bind_active_class_objects(m);
+      paged::bind_active_class_objects(m, &effective_plan);
     }
     if (plan->out_object_bytes && !probed_objects.empty()) {
       for (uint32_t i = 0; i < plan->n_objects; ++i) {

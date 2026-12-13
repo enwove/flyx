@@ -35,10 +35,10 @@ void ensure_runtime(flyx_bmodel* m);
 // Called by set_resource_plan right after PagedRuntime::load_plan(plan). Sequence allocations bind
 // their fixed VAs at sequence creation (bind_kv.h paged_kv_planes / paged_recurrent_win); this hook
 // fills a decode plan's resident pins from the host write-backs, binds weight planes, and prepares row bindings.
-inline void bind_active_class_objects(flyx_bmodel* m) {
+inline void bind_active_class_objects(flyx_bmodel* m, const flyx_resource_plan* plan) {
   cudaStream_t kv_stream = nullptr;
   bind_paged_kv(m, &kv_stream);
-  bind_paged_weights(m);
+  bind_paged_weights(m, plan);
   if (kv_stream) CK(cudaStreamSynchronize(kv_stream));
   bind_paged_rows(m);
 }

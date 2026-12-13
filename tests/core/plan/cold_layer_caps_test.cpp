@@ -20,6 +20,7 @@
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/unified_planner.h"
 #include "flyx/backend_abi.h"
+#include "flyx/cold_split.h"
 #include "tests/common/check.h"
 
 using namespace flyx;
@@ -180,6 +181,34 @@ void test_speeds_rules() {
         "without the global Gate 4 evidence a layer's exact bit does not allow automatic CPU");
 }
 
+void test_routed_split() {
+  // The CPU is slower per route. It wins only by hiding a small prefix behind GPU work.
+  const flyx_cold_split p{100, 130, 110, 140, 10, 1, 110, 15, 1, 10};
+  const int spread[] = {1, 1, 1, 1, 1, 1, 1, 1};
+  const int heavy[] = {4, 4, 4, 4};
+  const int skewed[] = {1, 1, 3, 3};
+  const int even[] = {2, 2, 2, 2};
+  check(cold_split::choose(p, 1, 0, 0, 8, 8, spread, 8) == 3, "one row: take the cheapest prefix");
+  check(cold_split::choose(p, 4, 0, 0, 4, 16, heavy, 4) == 0, "repeated experts stay on GPU");
+  check(cold_split::choose(p, 4, 0, 0, 4, 8, skewed, 4) == 2, "skewed routes let CPU take two light experts");
+  check(cold_split::choose(p, 4, 0, 0, 4, 8, even, 4) == 1, "same distinct count and pairs but even routes");
+  // One shared read takes 200 ns and two trailing solo reads take another 200 ns.
+  flyx_cold_split ddr{100, 100, 200, 200, 100, 0, 0, 0, 0, 0};
+  check(cold_split::cost(ddr, 1, 0, 0, 4, 4, 1, 1) == 400, "GPU recovers solo bandwidth");
+  check(cold_split::cost(ddr, 1, 0, 0, 4, 4, 3, 3) == 400, "CPU recovers solo bandwidth");
+  check(cold_split::cost(ddr, 1, 1, 1, 2, 2, 1, 1) == 200, "CPU finishes before GPU host reads");
+  ddr.wake_ns = 100;
+  check(cold_split::cost(ddr, 1, 0, 0, 2, 2, 1, 1) == 200, "GPU finishes before CPU wakes");
+  auto missing = p;
+  missing.shared_gpu_ns = 0;
+  check(cold_split::choose(missing, 1, 0, 0, 8, 8, spread, 8) == 0, "no speculative concurrency without a sample");
+  HardwareSpeeds sp = cpu_favoured_speeds();
+  sp.cold_worker_threads = 4;
+  sp.ddr_contention_curve = {{1, 1e6, 25e6}, {4, 1.5e6, 40e6}};
+  const auto quote = sp.cold_split_costs(6000000, 1000000, 1024);
+  check(quote.shared_cpu_ns == 150000 && quote.shared_gpu_ns == 4000000, "quote the measured worker count");
+}
+
 void test_planner_mixed_caps() {
   // Layer 0 eligible for everything, layer 1 executable but not exact, layer 2 nothing on the CPU.
   HardwareSpeeds sp = cpu_favoured_speeds();
@@ -198,6 +227,16 @@ void test_planner_mixed_caps() {
     UnifiedPlanner planner;
     const UnifiedPlan p = planner.solve_decode_layout(decode_request(&sp, kTightDevice, /*force=*/false), 1024, false);
     check(p.ok, "automatic, mixed caps: a plan");
+    const auto& policy = p.walk_plan.cold_splits;
+    check(!policy.empty() && policy[0].gpu_read_ns, "auto publishes a priced policy");
+    WalkPlan changed = p.walk_plan;
+    changed.cold_splits.clear();
+    if (p.manifest) {
+      const auto hash = [&](const WalkPlan& w) {
+        return compute_plan_layout_hash(*p.manifest, w, p.shape, p.phase, ~0u, p.kv_indexed);
+      };
+      check(hash(changed) != hash(p.walk_plan), "a changed split invalidates a cached resource plan");
+    }
     const LayerTargets t = targets_of(p);
     check(t.cold[0] > 0 && t.cpu[0] == t.cold[0], "automatic: the eligible layer's cold groups on the CPU");
     check(t.cpu[1] == 0, "automatic: not a layer without the exact bit");
@@ -336,6 +375,7 @@ void test_registry_reads_caps_first() {
 
 int main() {
   test_speeds_rules();
+  test_routed_split();
   test_planner_mixed_caps();
   test_planner_missing_caps_and_evidence();
   test_planner_all_resident();

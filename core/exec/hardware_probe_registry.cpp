@@ -314,6 +314,7 @@ bool HardwareProbeRegistry::populate(const HardwareProbeRequest& req, plan::Hard
       }
       if (pf.gather_overhead_ms > 0.0) out->gather_overhead_ms = pf.gather_overhead_ms;
       if (pf.gather_save_per_cold_ms > 0.0) out->gather_save_per_cold_ms = pf.gather_save_per_cold_ms;
+      out->cold_worker_threads = pf.cold_worker_threads;
       if (pf.n_ddr > 0) {
         const int n = std::min<int>(pf.n_ddr, FLYX_MAX_DDR_POINTS);
         out->ddr_contention_curve.reserve(size_t(n));

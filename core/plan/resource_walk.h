@@ -56,6 +56,7 @@ struct WalkPlan {
   std::vector<uint8_t> compute_target;         // per object id (empty: derive from keep): flyx_res_compute_target
   std::vector<OwnershipPolicy> ownership;      // per object id (empty: legacy keep_host behavior)
   std::vector<int8_t> host_tier;               // per object id (empty: derive from keep/ownership/host_pageable): flyx_res_host_tier
+  std::vector<flyx_cold_split> cold_splits;  // physical layer, independent of manifest object numbering
 };
 
 // Every object on the card for the whole walk; used where a manifest is checked against a backend that keeps all.
@@ -224,6 +225,7 @@ struct FlatResourcePlan {
   std::vector<flyx_res_piece> pieces;
   std::vector<flyx_res_piece> stage_before_first;
   std::vector<flyx_res_piece> resident_spans;
+  std::vector<flyx_cold_split> cold_splits;
   flyx_resource_plan header{};
 
   FlatResourcePlan() = default;
@@ -235,6 +237,7 @@ struct FlatResourcePlan {
         pieces(o.pieces),
         stage_before_first(o.stage_before_first),
         resident_spans(o.resident_spans),
+        cold_splits(o.cold_splits),
         header(o.header) {
     rebind_pointers();
   }
@@ -246,6 +249,7 @@ struct FlatResourcePlan {
         pieces(std::move(o.pieces)),
         stage_before_first(std::move(o.stage_before_first)),
         resident_spans(std::move(o.resident_spans)),
+        cold_splits(std::move(o.cold_splits)),
         header(o.header) {
     rebind_pointers();
   }
@@ -258,6 +262,7 @@ struct FlatResourcePlan {
     pieces = o.pieces;
     stage_before_first = o.stage_before_first;
     resident_spans = o.resident_spans;
+    cold_splits = o.cold_splits;
     header = o.header;
     rebind_pointers();
     return *this;
@@ -271,6 +276,7 @@ struct FlatResourcePlan {
     pieces = std::move(o.pieces);
     stage_before_first = std::move(o.stage_before_first);
     resident_spans = std::move(o.resident_spans);
+    cold_splits = std::move(o.cold_splits);
     header = o.header;
     rebind_pointers();
     return *this;
@@ -290,6 +296,8 @@ struct FlatResourcePlan {
     header.n_stage_before_first = uint32_t(stage_before_first.size());
     header.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
     header.n_resident_spans = uint32_t(resident_spans.size());
+    header.cold_splits = cold_splits.empty() ? nullptr : cold_splits.data();
+    header.n_cold_splits = uint32_t(cold_splits.size());
   }
 
   const flyx_resource_plan* c_plan() const { return &header; }

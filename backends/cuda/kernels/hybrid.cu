@@ -3,6 +3,7 @@
 // gate|up to the CPU through the sequence's mailbox (hybrid_publish), its own gate|up GEMMs leave those pairs out, and
 // before SiTU it takes the CPU's raw sums or, where they did not come in time, computes the same ones itself
 // (hybrid_wait, then the block type's hybrid finish in moe_blocks_impl.cuh).
+#include "flyx/cold_split.h"
 #include <algorithm>
 #include <stdexcept>
 
@@ -58,7 +59,7 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
     s_take = take;
   }
   __syncthreads();
-  const int take = s_take;
+  int take = s_take;
   for (int p = t; p < M; p += blockDim.x) {
     int rank = -1;
     if (take && candidate(p)) {
@@ -72,6 +73,16 @@ __global__ void __launch_bounds__(kPublishThreads) k_hybrid_publish(HybridPublis
   __syncthreads();
   if (t < M && s_rank[t] >= 0) s_job_rows[s_rank[t]] = s_rows[t];
   __syncthreads();
+  if (a.split.gpu_read_ns && take) {
+    const int distinct = __syncthreads_count(t < M && s_first[t] == t);
+    const int cold_pairs = __syncthreads_count(t < M && unsigned(s_slot[t]) < unsigned(a.experts) && a.cpu_ok[s_slot[t]]);
+    if (t == 0)
+      s_take = cold_split::choose(a.split, a.rows, distinct - n, M - cold_pairs, n, cold_pairs, s_job_rows, take);
+    __syncthreads();
+    take = s_take;
+    if (t < M && s_rank[t] >= take) s_rank[t] = -1;
+    __syncthreads();
+  }
   if (t == 0) {
     s_offset[0] = 0;
     for (int j = 0; j < take; ++j) s_offset[j + 1] = s_offset[j] + s_job_rows[j];

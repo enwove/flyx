@@ -1669,25 +1669,15 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   out.header.peak_bytes = walk_result.peak_bytes;
   out.header.pull_ahead = walk_plan ? walk_plan->pull_ahead : 0;
   out.header.max_workspace_bytes = max_ws;
-  out.header.objects = out.objects.empty() ? nullptr : out.objects.data();
-  out.header.n_objects = uint32_t(out.objects.size());
-  out.header.steps = out.steps.empty() ? nullptr : out.steps.data();
-  out.header.n_steps = uint32_t(out.steps.size());
-  out.header.pull_before_first = out.pull_before_first.empty() ? nullptr : out.pull_before_first.data();
-  out.header.n_pull_before_first = uint32_t(out.pull_before_first.size());
-  out.header.pieces = out.pieces.empty() ? nullptr : out.pieces.data();
-  out.header.n_pieces = uint32_t(out.pieces.size());
   out.header.out_vmm_cost = nullptr;
   for (const auto& p : walk_result.stage_before_first) {
     out.stage_before_first.push_back(make_plain_piece(p));
   }
-  out.header.stage_before_first = out.stage_before_first.empty() ? nullptr : out.stage_before_first.data();
-  out.header.n_stage_before_first = uint32_t(out.stage_before_first.size());
   for (const auto& p : walk_result.resident_spans) {
     out.resident_spans.push_back(make_plain_piece(p));
   }
-  out.header.resident_spans = out.resident_spans.empty() ? nullptr : out.resident_spans.data();
-  out.header.n_resident_spans = uint32_t(out.resident_spans.size());
+  out.cold_splits = wp.cold_splits;
+  out.rebind_pointers();
   out.header.pad_abi115 = 0;
   out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
   out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;

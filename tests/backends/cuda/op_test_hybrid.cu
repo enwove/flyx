@@ -1122,7 +1122,7 @@ void hybrid_long_round_case() {
 
 // Whole-expert hybrid round (gate|up + exact SiTU + q8 + down) against the GPU's exact-SiTU round: bit-identical
 // down_buf and weighted sum both when the CPU answers in time and when the wait runs out and the GPU falls back.
-void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shape) {
+void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shape, bool sweep = false) {
   const int E = shape.E, top_k = shape.top_k, K = shape.K, I = shape.I, N = 2 * I, H = K;
   const int M = R * top_k;
   seed("hybrid_whole_expert", dtype, R, int(late), K, I);
@@ -1249,66 +1249,134 @@ void hybrid_whole_expert_case(int dtype, int R, bool late, HybridRoundShape shap
   pub.box_N = box->N_max;
   pub.visit = visit;
   pub.ids_out = ids_out;
-  hybrid_publish(pub, TL.st);
+  // Use the same seeded routes and matrices for every candidate, including the plain GPU control.
+  auto run = [&] {
+    hybrid_publish(pub, TL.st);
 
-  const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
-  const int grouped =
-      moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc,
-                       paired, true, nullptr, every);
-  moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
-                {every, true});
-  hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
-  const int pairs = std::min(M, kHybridMaxJobs * R);
-  {
-    const ExpertMat blocks = nvfp4_q8_view(gate.w);
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.q8_a = box->x();
-    fin.q8_d = box->dx();
-    fin.q8_s = box->ds();
-    fin.W = blocks.blk.data;
-    fin.D = blocks.blk.scales;
-    fin.RS = rs_g;
-    fin.N = N;
-    fin.I = I;
-    fin.K = K;
-    fin.top_k = top_k;
-    fin.situ_beta = beta;
-    fin.situ_linear_beta = lb;
-    fin.exact_situ = true;
-    fin.only_if_late = true;
-    fin.out = act;
-    fin.ld_out = I;
-    hybrid_finish(fin, dtype, true, pairs, TL.st);
+    const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
+    const int grouped =
+        moe_bank_gate_up(x, K, gate.w, ids_out, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc,
+                         paired, true, nullptr, every);
+    moe_bank_down(act, I, down.w, ids_out, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired, nullptr, grouped,
+                  {every, true});
+    hybrid_wait(box, visit, late ? 10 : 500000, TL.st);
+    const int pairs = std::min(M, kHybridMaxJobs * R);
+    {
+      const ExpertMat blocks = nvfp4_q8_view(gate.w);
+      HybridFinish fin;
+      fin.box = box;
+      fin.visit = visit;
+      fin.q8_a = box->x();
+      fin.q8_d = box->dx();
+      fin.q8_s = box->ds();
+      fin.W = blocks.blk.data;
+      fin.D = blocks.blk.scales;
+      fin.RS = rs_g;
+      fin.N = N;
+      fin.I = I;
+      fin.K = K;
+      fin.top_k = top_k;
+      fin.situ_beta = beta;
+      fin.situ_linear_beta = lb;
+      fin.exact_situ = true;
+      fin.only_if_late = true;
+      fin.out = act;
+      fin.ld_out = I;
+      hybrid_finish(fin, dtype, true, pairs, TL.st);
+    }
+    hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
+    {
+      const ExpertMat blocks = nvfp4_q8_view(down.w);
+      HybridFinish fin;
+      fin.box = box;
+      fin.visit = visit;
+      fin.q8_a = sc.q8_a;
+      fin.q8_d = sc.q8_d;
+      fin.q8_s = sc.q8_s;
+      fin.W = blocks.blk.data;
+      fin.D = blocks.blk.scales;
+      fin.RS = rs_d;
+      fin.N = H;
+      fin.I = H;
+      fin.K = I;
+      fin.top_k = top_k;
+      fin.out = sc.down_buf;
+      fin.ld_out = H;
+      hybrid_finish_down(fin, dtype, pairs, TL.st);
+    }
+    moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
+  };
+  const bool adaptive = !late && dtype == FLYX_DT_GGML_Q8_0;
+  if (adaptive) {
+    pub.take = hybrid_share_take(1000);
+    // Rounded Q8_0 replay fixture (ns), independent of live clocks. Exercise strong asymmetric DDR contention.
+    pub.split = {158000, 180000, 495000, 181000, 11000, 2000, 71000, 45000, 170, 35000};
   }
-  hybrid_stage_q8_late(visit, act, I, I, sc, pairs, TL.st, moe_q8_mins(down.w));
-  {
-    const ExpertMat blocks = nvfp4_q8_view(down.w);
-    HybridFinish fin;
-    fin.box = box;
-    fin.visit = visit;
-    fin.q8_a = sc.q8_a;
-    fin.q8_d = sc.q8_d;
-    fin.q8_s = sc.q8_s;
-    fin.W = blocks.blk.data;
-    fin.D = blocks.blk.scales;
-    fin.RS = rs_d;
-    fin.N = H;
-    fin.I = H;
-    fin.K = I;
-    fin.top_k = top_k;
-    fin.out = sc.down_buf;
-    fin.ld_out = H;
-    hybrid_finish_down(fin, dtype, pairs, TL.st);
+  if (sweep) {
+    const auto policy = pub.split;
+    for (int k = 0; k <= kHybridMaxJobs + 1; ++k) {
+      pub.split = k > kHybridMaxJobs ? policy : flyx_cold_split{};
+      for (int j = 0; j < kHybridTakeEntries; ++j) pub.take.k[j] = uint8_t(std::min({j, k, kHybridMaxJobs}));
+      std::vector<double> samples;
+      for (int rep = -3; rep < 21; ++rep) {
+        auto start = std::chrono::steady_clock::now();
+        moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
+        if (k == 0) {
+          moe_gate_up(x, K, gate.w, eidx, R, top_k, I, K, MoeAct{FLYX_MOE_SITU, beta, lb}, true, act, I, &sc,
+                      paired, true);
+          moe_down(act, I, down.w, eidx, ew, R, top_k, H, I, got_out_d, H, false, &sc, paired);
+        } else {
+          run();
+        }
+        CK(cudaDeviceSynchronize());
+        if (rep >= 0)
+          samples.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+      }
+      std::sort(samples.begin(), samples.end());
+      const auto v = fetch(visit, 1)[0];
+      std::printf("split R=%d %s k=%d pairs=%d median_us=%.1f late_total=%u\n", R,
+                  k > kHybridMaxJobs ? "adaptive" : "fixed", v.count ? box->jobs : 0, v.count, samples[10], v.landed_late);
+    }
+    moe_stage_q8(x, K, K, R, sc, moe_q8_mins(gate.w), TL.st);
   }
-  moe_sum_slots(sc.down_buf, ew, R, top_k, H, got_out_d, false, TL.st);
+  run();
   CK(cudaDeviceSynchronize());
 
   const auto got_slots = fetch(sc.down_buf, size_t(M) * H);
   const auto got_out = fetch(got_out_d, size_t(R) * H);
   const auto got_ids = fetch(ids_out, ids.size());
   const auto got_visit = fetch(visit, 1)[0];
+  if (adaptive) {
+    std::vector<int> unique;
+    for (int e : ids)
+      if (std::find(unique.begin(), unique.end(), e) == unique.end()) unique.push_back(e);
+    const auto count = [&](int e) { return int(std::count(ids.begin(), ids.end(), e)); };
+    std::stable_sort(unique.begin(), unique.end(), [&](int a, int b) { return count(a) < count(b); });
+    int best_k = 0, best_pairs = 0, pairs = 0;
+    const int n = int(unique.size());
+    int best = n * 158000;
+    for (int k = 1; k <= std::min(n, kHybridMaxJobs); ++k) {
+      pairs += count(unique[k - 1]);
+      // Independent continuous-time reference. Subtract work at the shared rates, then
+      // finish at the solo rates. All experts in this fixture live in host memory.
+      const int wake = 45000 + 170 * std::min(pairs, R);
+      const double left = std::max(0., double(n - k) - wake / 158000.);
+      const double overlap = std::min(left * 495000., k * 181000.);
+      const double cpu = wake + std::max(overlap + (k - overlap / 181000.) * 180000., pairs * 71000.);
+      const double gpu = std::max((n - k) * 158000. + overlap * (1. - 158000. / 495000.), (M - pairs) * 2000.);
+      const int elapsed = int(std::round(std::max(cpu, gpu))) + 35000;
+      if (elapsed < best) {
+        best = elapsed;
+        best_k = k;
+        best_pairs = pairs;
+      }
+    }
+    bool match = got_visit.count == best_pairs && box->jobs == best_k;
+    for (int p = 0; p < M; ++p)
+      match &= (got_ids[p] < 0) == (std::find(unique.begin(), unique.end(), ids[p]) - unique.begin() < best_k);
+    check(match, "routed split matches exhaustive CPU oracle R=" + std::to_string(R) +
+                     " take=" + std::to_string(best_k) + " pairs=" + std::to_string(best_pairs));
+  }
   if (!late) pool.remove(box);
 
   const bool takes = pool_takes_gate_up(dtype, K) && pool_takes_down(dtype, I);
@@ -2296,6 +2364,11 @@ void cold_driver_case() {
   CK(cudaStreamDestroy(st));
   CK(cudaFreeHost(ticket));
   CK(cudaFreeHost(published));
+}
+
+void sweep_hybrid_split() {
+  for (int rows : {1, 4, 8})
+    hybrid_whole_expert_case(FLYX_DT_GGML_Q8_0, rows, false, HybridRoundShape{16, 8, 2304, 1152}, true);
 }
 
 void test_hybrid_gate_up() {

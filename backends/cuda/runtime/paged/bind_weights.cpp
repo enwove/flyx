@@ -1410,7 +1410,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
   }
   // Deterministic paged CPU cold-expert execution: never run timing-dependent HybridPool::tune() (which varies
   // CPU/GPU split by wall-clock race and violates Gate 4 determinism across runs and batch widths). Pass share=nullptr
-  // so k_hybrid_publish takes 100% of cpu_ok experts deterministically up to kHybridMaxJobs.
+  // so the fixed take is the cap. The routed policy can reduce it using this visit's actual row counts.
   if (any_down) {
     pool->set_mode(1, true);
     pool->set_mode(kHybridTakeWideRows, true);
@@ -4477,7 +4477,13 @@ void migrate_paged_weights_if_needed(flyx_bmodel* m) {
 }
 
 #endif
-void bind_paged_weights(flyx_bmodel* m) {
+static flyx_cold_split split_for(const flyx_resource_plan* plan, int physical_layer) {
+  if (plan && plan->cold_splits && uint32_t(physical_layer) < plan->n_cold_splits)
+    return plan->cold_splits[physical_layer];
+  return {};
+}
+
+void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
   if (!m || !m->paged || !m->paged->has_plan()) return;
   PagedRuntime& rt = *m->paged;
   ObjectTable& tbl = rt.objects();
@@ -4648,6 +4654,7 @@ void bind_paged_weights(flyx_bmodel* m) {
 
   bool any_copy = false;
   bool any_ptr_changed = false;
+  bool split_changed = false;
   size_t resident_copied_bytes = 0;
   size_t resident_pageable_bytes = 0;
   struct PendingPageableCopy {
@@ -4939,6 +4946,15 @@ void bind_paged_weights(flyx_bmodel* m) {
                                " has CPU cold experts but no CPU workers for them");
       }
       const bool effective_cpu = any_cpu_in_layer && !want_all_res;
+      // The graph captures these coefficients by value. Keep them across prefill; a changed
+      // decode policy must invalidate the graph even when every weight address stays put.
+      if (rt.plan_phase() == 1u) {
+        const auto next = effective_cpu ? split_for(plan, el.physical_layer) : flyx_cold_split{};
+        if (std::memcmp(&moe.paged_split, &next, sizeof(next)) != 0) {
+          moe.paged_split = next;
+          split_changed = true;
+        }
+      }
       if (moe.paged_all_resident != want_all_res) {
         moe.paged_all_resident = want_all_res;
         any_ptr_changed = true;
@@ -5203,7 +5219,7 @@ void bind_paged_weights(flyx_bmodel* m) {
       }
       cur_exp_gather.push_back(gbits);
     }
-    const bool decode_sig_changed = !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
+    const bool decode_sig_changed = split_changed || !st.has_decode_sig || cur_dense_sig != st.last_decode_dense_bases ||
                                     cur_exp_bases != st.last_decode_expert_bases ||
                                     cur_exp_res != st.last_decode_expert_resident ||
                                     cur_exp_cpu != st.last_decode_expert_cpu_ok ||
@@ -5484,6 +5500,8 @@ void prepare_cpu_cold_experts(flyx_bmodel* m, const flyx_resource_plan* plan) {
                                fit.why);
     }
   }
+  if (m->verbose && plan->n_cold_splits)
+    std::fprintf(stderr, "flyx-cuda: routed CPU split for %zu cold layers (phase %u)\n", layers.size(), plan->phase);
   const bool started = !st->workers();
   std::string why;
   if (!ensure_paged_hybrid_pool(m, *st, &why)) {
@@ -5590,6 +5608,11 @@ bool plan_changes_paged_weights(const flyx_bmodel* m, const flyx_resource_plan* 
     if (will_base != obj.last_bound_base) return true;
   }
   for (const auto& el : st.expert_layers) {
+    if (plan->phase == 1u && !el.moe_blocks.empty()) {
+      const auto& moe = std::get<MoeBlock>(m->blocks[size_t(el.moe_blocks.front())]);
+      const auto next = split_for(plan, el.physical_layer);
+      if (std::memcmp(&moe.paged_split, &next, sizeof(next))) return true;
+    }
     const int n_groups = int(el.groups.size());
     if (int(el.last_bases.size()) != n_groups) return true;
     for (int gi = 0; gi < n_groups; ++gi) {

@@ -145,7 +145,8 @@ extern "C" {
  * Objects absent from resident_spans keep whole-object [0, bytes) residency/host-backing. */
 /* ABI 116: session-scoped paged state and the bytes held outside a session's own plan. */
 /* ABI 117: quote linear demand for an end position and distinguish a session's pages from its peers. */
-#define FLYX_BACKEND_ABI_VERSION 117u
+/* ABI 118: optional per-layer cold expert costs for post-routing work assignment. */
+#define FLYX_BACKEND_ABI_VERSION 118u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -1430,6 +1431,7 @@ typedef struct {
   double host_read_measured;      /* measured in-place kernel host-read rate (bytes/s, 0 if unmeasured) */
   double gather_overhead_ms;      /* measured side-stream cold-expert gather fixed overhead (ms) */
   double gather_save_per_cold_ms; /* measured side-stream gather saving per cold expert (ms) */
+  int32_t cold_worker_threads; /* ABI 118: worker count used to select a concurrent DDR measurement */
 } flyx_plan_facts;
 
 /* ABI 68: a cold-expert plan applied to a loaded model between requests (plan_apply), only what the loaded
@@ -2316,6 +2318,14 @@ typedef struct {
   double access_ms_per_granule;
 } flyx_res_vmm_cost;
 
+/* ABI 118. Nanoseconds per distinct expert (memory) or per routed row (compute).
+ * Zero gpu_read_ns keeps the explicit fixed policy. Shared rates include DDR contention. */
+typedef struct {
+  uint32_t gpu_read_ns, cpu_read_ns, shared_gpu_ns, shared_cpu_ns;
+  uint32_t resident_ns, gpu_route_ns, cpu_route_ns;
+  uint32_t wake_ns, row_transfer_ns, serial_ns;
+} flyx_cold_split;
+
 typedef struct {
   uint32_t struct_size;
   uint32_t phase;  /* 0 = prefill, 1 = decode, 2 = load VA reservation + weight migration, 3 = early VA reservation only, 4 = decode prewarm + resident-hold seed */
@@ -2361,6 +2371,8 @@ typedef struct {
   uint32_t n_resident_spans;
   uint32_t pad_abi115;
   uint64_t session_id; /* session whose mutable objects this publication may replace */
+  const flyx_cold_split* cold_splits; /* ABI 118: indexed by physical layer, borrowed during set_resource_plan */
+  uint32_t n_cold_splits;
 } flyx_resource_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */

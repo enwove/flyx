@@ -597,6 +597,7 @@ struct MoeBlock {
   bool paged_all_resident = false;
   // Paged hybrid cold-expert state preserved from MappedExpertPair/HybridPool before legacy plane release.
   const uint8_t* paged_cpu_ok_dev = nullptr;       // device [n_experts] 0/1: off-GPU & pinned host_ptr readable by CPU
+  flyx_cold_split paged_split{};
   HybridTake paged_hybrid_take[2]{};               // [0] narrow (< kHybridTakeWideRows), [1] wide
   const std::atomic<bool>* paged_hybrid_pays = nullptr;
   const volatile uint8_t* paged_hybrid_share = nullptr;

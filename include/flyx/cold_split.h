@@ -1,0 +1,67 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "flyx/backend_abi.h"
+
+namespace flyx::cold_split {
+
+#ifdef __CUDACC__
+#define FLYX_SPLIT_HD __host__ __device__
+#else
+#define FLYX_SPLIT_HD
+#endif
+
+// Shared by the planner and the router. Integer ns keep the choice independent of contraction
+// and rounding modes. A distinct expert reads its weights once, but computes every routed row.
+FLYX_SPLIT_HD inline uint64_t longer(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+// Convert a duration at one rate to the same work at another. Split the product for large quotes.
+FLYX_SPLIT_HD inline uint64_t scaled(uint64_t duration, uint32_t to, uint32_t from) {
+  if (duration <= UINT32_MAX) return duration * to / from;
+  return duration / from * to + (duration % from) * to / from;
+}
+
+FLYX_SPLIT_HD inline uint64_t cost(const flyx_cold_split& p, int rows, int hot, int hot_pairs, int cold,
+                                   int cold_pairs, int take, int taken_pairs) {
+  const uint64_t gpu_start = longer(uint64_t(hot) * p.resident_ns, uint64_t(hot_pairs) * p.gpu_route_ns);
+  const uint64_t gpu_compute = uint64_t(cold_pairs - taken_pairs) * p.gpu_route_ns;
+  uint64_t gpu_read = uint64_t(cold - take) * p.gpu_read_ns;
+  if (!take) return gpu_start + longer(gpu_read, gpu_compute);
+  const int inputs = taken_pairs < rows ? taken_pairs : rows;
+  const uint64_t cpu_start = p.wake_ns + uint64_t(inputs) * p.row_transfer_ns;
+  uint64_t cpu_read = uint64_t(take) * p.cpu_read_ns;
+  // The earlier reader runs solo until the other starts. After either finishes, the
+  // remaining reader recovers its solo rate, even when a wide batch keeps computing.
+  const uint64_t start = longer(gpu_start, cpu_start);
+  if (gpu_start + gpu_read > start && cpu_start + cpu_read > start && p.shared_gpu_ns && p.shared_cpu_ns) {
+    const uint64_t g = scaled(gpu_start + gpu_read - start, p.shared_gpu_ns, p.gpu_read_ns);
+    const uint64_t c = scaled(cpu_start + cpu_read - start, p.shared_cpu_ns, p.cpu_read_ns);
+    const uint64_t overlap = g < c ? g : c;
+    gpu_read += overlap - scaled(overlap, p.gpu_read_ns, p.shared_gpu_ns);
+    cpu_read += overlap - scaled(overlap, p.cpu_read_ns, p.shared_cpu_ns);
+  }
+  const uint64_t gpu = gpu_start + longer(gpu_read, gpu_compute);
+  const uint64_t cpu = cpu_start + longer(cpu_read, uint64_t(taken_pairs) * p.cpu_route_ns);
+  return longer(gpu, cpu) + p.serial_ns;
+}
+
+// Prefixes are in ascending row count, breaking ties by route order. Keep the GPU on ties.
+// Without a concurrent DDR sample there is no evidence for an interior split.
+FLYX_SPLIT_HD inline int choose(const flyx_cold_split& p, int rows, int hot, int hot_pairs, int cold,
+                                int cold_pairs, const int* job_rows, int limit) {
+  int winner = 0, pairs = 0;
+  uint64_t best = cost(p, rows, hot, hot_pairs, cold, cold_pairs, 0, 0);
+  for (int k = 1; k <= limit; ++k) {
+    pairs += job_rows[k - 1];
+    if (k < cold && (!p.shared_gpu_ns || !p.shared_cpu_ns)) continue;
+    const uint64_t t = cost(p, rows, hot, hot_pairs, cold, cold_pairs, k, pairs);
+    if (t < best) {
+      best = t;
+      winner = k;
+    }
+  }
+  return winner;
+}
+#undef FLYX_SPLIT_HD
+
+}  // namespace flyx::cold_split

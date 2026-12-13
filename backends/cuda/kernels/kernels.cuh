@@ -2881,6 +2881,7 @@ struct HybridPublish {
   const int* copies = nullptr;  // gather_plan's copy slots (null: no gather)
   int rows = 0, top_k = 0, experts = 0;
   const uint8_t* cpu_ok = nullptr;  // [experts] by slot: the CPU can read the expert's gate|up pages
+  flyx_cold_split split{};  // optional post-routing policy, by value for graph capture
   HybridTake take;  // how many of a visit's candidates the CPU takes, by their count
   // The online bias (mapped host memory the CPU's pool tunes, HybridPool::tune; null: none) and this layer's and row
   // class's slot in it: added to the table's take, the sum clamped to [0, the candidates, kHybridMaxJobs].

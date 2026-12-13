@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "core/interfaces/hardware_metrics.h"
+#include "flyx/backend_abi.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/residency_solver.h"
@@ -138,6 +139,7 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   double pcie_mapped_bytes_per_ms = 0.0;    // GPU zero-copy kernel mapped-host read rate (link_mapped / host_read_measured)
   double cpu_cold_bytes_per_ms = 0.0;       // CPU cold-expert R=1 effective bandwidth for active rounds mode (bytes/ms)
   double cpu_cold_flops_per_ms = 0.0;       // CPU cold-expert multi-row compute ceiling for active rounds mode (FLOP/ms)
+  int cold_worker_threads = 0;
   double gather_overhead_ms = 0.0;          // Measured side-stream cold-expert gather fixed overhead (ms)
   double gather_save_per_cold_ms = 0.0;     // Measured side-stream gather saving per cold expert (ms)
   std::vector<interfaces::DdrContentionPoint> ddr_contention_curve;  // Shared host DDR contention envelope
@@ -224,6 +226,9 @@ class HardwareSpeeds final : public interfaces::SpeedTableView {
   double price_host_read_ms(uint64_t read_in_place_bytes) const;
 
   // Price parallel GPU + CPU host_compute split for a step with cold experts on CPU (BW + FLOP ceiling + handoff).
+  static double expected_split_ms(const flyx_cold_split& p, int rows, int top_k, double mean, double routes,
+                                  double hot_ms);
+  flyx_cold_split cold_split_costs(double expert_bytes, double route_flops, int hidden) const;
   double price_host_compute_ms(uint64_t cold_weight_bytes, uint64_t row_handoff_bytes, double cold_flops = 0.0) const;
 
   // Multi-strategy cold-expert roofline comparing B1 (GPU mapped), B2 (GPU gather), A (CPU overlap), and

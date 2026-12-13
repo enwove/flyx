@@ -2923,6 +2923,7 @@ static const int* hybrid_ring(const Pass& ps, const MoeBlock& f, const MoeScratc
     const int cls = ps.rows >= kHybridTakeWideRows;
     a.cpu_ok = f.paged_cpu_ok_dev;
     a.take = f.paged_hybrid_take[cls];
+    a.split = f.paged_split;
     a.share = f.paged_hybrid_share;
     a.slot = 2 * f.paged_hybrid_index + cls;
   } else {

@@ -280,6 +280,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "inkling2_shortconv") == 0) filtered_test = test_inkling2_shortconv;
     if (std::strcmp(argv[2], "moe_prompt_fast") == 0) filtered_test = test_moe_prompt_fast;
     if (std::strcmp(argv[2], "separate_gate_up") == 0) filtered_test = test_moe_separate_gate_up;
+    if (std::strcmp(argv[2], "hybrid_split") == 0) filtered_test = sweep_hybrid_split;
     if (std::strcmp(argv[2], "hybrid_gate_up") == 0) filtered_test = test_hybrid_gate_up;
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
@@ -301,7 +302,7 @@ int main(int argc, char** argv) {
                  "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
                  "[--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|qsa|blocks|hc|gpt_oss|gemma4|moe_lora|prefill_shapes]\n");
+                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|gpt_oss|gemma4|moe_lora|prefill_shapes]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

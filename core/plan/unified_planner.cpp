@@ -6,6 +6,7 @@
 #include "core/plan/walk_projection.h"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <map>
@@ -666,6 +667,8 @@ uint64_t compute_plan_layout_hash(const ResourceManifest& manifest, const WalkPl
   h = fnv1a_mix(h, uint64_t(shape.sub_rows));
   h = fnv1a_mix(h, uint64_t(wp.pull_ahead));
   h = fnv1a_mix(h, uint64_t(wp.stage_ahead));
+  for (const auto& split : wp.cold_splits)
+    for (uint32_t v : std::bit_cast<std::array<uint32_t, 10>>(split)) h = fnv1a_mix(h, v);
   for (size_t i = 0; i < manifest.objects.size() && i < wp.keep.size(); ++i) {
     h = fnv1a_mix(h, object_key_of(manifest.objects[i]));
     h = fnv1a_mix(h, uint64_t(wp.keep[i]));
@@ -687,6 +690,7 @@ size_t UnifiedPlanner::DecodeLayoutCacheKeyHash::operator()(const DecodeLayoutCa
   h = fnv1a_mix(h, k.ram_budget);
   h = fnv1a_mix(h, uint64_t(k.has_speeds) | (uint64_t(k.speeds_valid) << 1) | (uint64_t(k.cpu_backend) << 2) |
                        (uint64_t(k.cpu_cold_bit_exact) << 3));
+  h = fnv1a_mix(h, uint64_t(k.cold_worker_threads));
   h = fnv1a_mix(h, k.speeds_version);
   for (int32_t b : k.rates) h = fnv1a_mix(h, uint64_t(uint32_t(b)));
   h = fnv1a_mix(h, k.speeds_vmm_granule);
@@ -817,6 +821,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     ckey.speeds_valid = sp.valid();
     ckey.cpu_backend = sp.is_cpu_backend;
     ckey.cpu_cold_bit_exact = sp.cpu_cold_bit_exact_with_gpu;
+    ckey.cold_worker_threads = sp.cold_worker_threads;
     ckey.speeds_version = req.speeds ? sp.version : 0;
     ckey.speeds_vmm_granule = sp_vmm.granule_bytes;
     ckey.held_granule = held_granule_of(req.state);
@@ -1293,9 +1298,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           MoeLayerCurveInput lc;
           lc.physical_layer = p;
           lc.visits = std::max(1, phys_visit_count[p]);
-          // ABI 112 per-layer caps: forced CPU only where the CPU can run the layer, automatic only where it also runs
-          // whole pairs bit-exact with the GPU (no caps: neither), the same rule the compute targets below follow.
-          lc.allow_cpu_compute = req.work.allow_host_compute && dp_sp.cold_cpu_auto_eligible(p);
+          // Auto splits are opportunistic after routing. Do not evict a hot weight on the
+          // assumption that a CPU handoff will pay for the resulting additional PCIe traffic.
+          lc.allow_cpu_compute = false;
           lc.force_cpu_compute = req.work.force_host_compute && dp_sp.cold_cpu_executable(p);
           if (auto wit = layer_work_meta.find(p); wit != layer_work_meta.end()) {
             lc.top_k = std::max(wit->second.moe_top_k, 1);
@@ -1401,13 +1406,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
 
-    // Decide cold expert execution target per physical layer using the multi-strategy cold-expert roofline (P5/P6):
-    // compares GPU zero-copy mapped read (B1), GPU side-stream Gather (B2), post-router CPU overlap (A, bounded by
-    // BOTH CPU DRAM bandwidth and CPU SIMD FLOP ceiling + mailbox handoff/wake floor), and M4 hybrid DDR-contention
-    // split (C). Gate 4 invariance: auto selection requires speeds->cpu_cold_bit_exact_with_gpu AND winning at R=1
-    // without regressing at dec_rows, never comparing raw DMA against solo R=1 CPU throughput.  Each layer is also
-    // held to the backend's ABI 112 caps: a forced choice takes only layers the CPU can run (the rest stay on the GPU
-    // path, never a guess), an automatic one only layers whose whole pairs run there bit-exact with the GPU.
+    // Explicit requests keep the fixed take. Auto publishes coefficients only for bit-exact whole experts.
+    // The number of distinct cold experts is not known until each router finishes.
+    std::unordered_map<int, flyx_cold_split> split_costs;
+    std::unordered_map<int, double> split_extra_ms;
     std::unordered_map<int, bool> layer_use_cpu_cold;
     if (req.work.force_host_compute) {
       for (const ResourceObject& o : m.objects) {
@@ -1468,7 +1470,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             hot_share_sum += sh;
           }
         }
-        if (!(cold_b_1 > 0.0)) continue;
+        if (!(cold_b_1 > 0.0 && exp_cold_1 > 0.0)) continue;
         const double tot_share = std::max(cold_share_sum + hot_share_sum, 1e-9);
         const double cold_frac = std::clamp(cold_share_sum / tot_share, 0.0, 1.0);
         const double hot_frac = 1.0 - cold_frac;
@@ -1481,11 +1483,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             (w1.moe_hidden > 0) ? uint64_t(std::llround(2.0 * std::min(1.0, cold_routes_1) * double(w1.moe_hidden) * 2.0))
                                 : 4096ull;
         const ColdMoeCost c1 = req.speeds->price_cold_moe_ms(
-            1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/true);
+            1, hot_gpu_1, cold_b_1, cold_flops_1, exp_cold_1, handoff_1, /*allow_cpu_compute=*/false);
         const double best_gpu_1 = std::min(c1.gpu_mapped_ms, c1.gpu_gather_ms);
-        // Paged ComputeTarget::cpu hands 100% of the layer's cold experts to HybridPool (Strategy A: cpu_overlap_ms),
-        // not a concurrent 50/50 DDR split (Strategy C). Price the strategy actually executed.
-        const double best_cpu_1 = c1.cpu_overlap_ms;
+        auto [it, inserted] = split_costs.try_emplace(exp_layer);
+        if (inserted)
+          it->second = req.speeds->cold_split_costs(cold_b_1 / exp_cold_1, w1.moe_flops_per_route, w1.moe_hidden);
+        const auto& policy = it->second;
+        const double best_cpu_1 = HardwareSpeeds::expected_split_ms(policy, 1, int(top_k), exp_cold_1, cold_routes_1, hot_gpu_1);
+        if (dec_rows == 1) split_extra_ms[int(s)] = std::max(0.0, best_cpu_1 - hot_gpu_1);
         layer_gpu_r1_ms[exp_layer] += best_gpu_1;
         layer_cpu_r1_ms[exp_layer] += best_cpu_1;
 
@@ -1501,9 +1506,11 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
                   : uint64_t(dec_rows) * 4096ull;
           const ColdMoeCost cn = req.speeds->price_cold_moe_ms(
               dec_rows, hot_gpu_n, cold_b_n, cold_flops_n, exp_cold_n, handoff_n,
-              /*allow_cpu_compute=*/true);
+              /*allow_cpu_compute=*/false);
           layer_gpu_rn_ms[exp_layer] += std::min(cn.gpu_mapped_ms, cn.gpu_gather_ms);
-          layer_cpu_rn_ms[exp_layer] += cn.cpu_overlap_ms;
+          const double mixed = HardwareSpeeds::expected_split_ms(policy, dec_rows, int(top_k), exp_cold_n, cold_routes_n, hot_gpu_n);
+          layer_cpu_rn_ms[exp_layer] += mixed;
+          split_extra_ms[int(s)] = std::max(0.0, mixed - hot_gpu_n);
         }
       }
       for (const auto& [p, gpu1] : layer_gpu_r1_ms) {
@@ -1512,6 +1519,10 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           wins = (layer_cpu_rn_ms[p] <= layer_gpu_rn_ms[p] * 1.02);
         }
         layer_use_cpu_cold[p] = wins;
+        if (wins) {
+          if (size_t(p) >= wp.cold_splits.size()) wp.cold_splits.resize(size_t(p) + 1);
+          wp.cold_splits[size_t(p)] = split_costs.at(p);
+        }
       }
     }
 
@@ -1838,7 +1849,9 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         w.weight_read_bytes = std::max(0.0, w.weight_read_bytes - double(cpu_cold_bytes + pcie_weight_bytes));
         w.kv_read_bytes = std::max(0.0, w.kv_read_bytes - double(pcie_kv_pinned_bytes + pcie_kv_pageable_bytes));
         if (cpu_cold_bytes > 0) {
-          w.cold_weight_bytes += double(cpu_cold_bytes);
+          // The adaptive quote already includes GPU reads of untaken candidates and the overlapping CPU branch.
+          if (auto it = split_extra_ms.find(int(s)); it != split_extra_ms.end()) step_sum += it->second;
+          else w.cold_weight_bytes += double(cpu_cold_bytes);
           const double cold_frac = (total_moe_share > 0.0) ? std::clamp(cpu_cold_share / total_moe_share, 0.0, 1.0) : 0.0;
           const double cold_routes = double(dec_rows) * double(std::max(w.moe_top_k, 1)) * cold_frac;
           const double cold_flops = cold_routes * w.moe_flops_per_route;

@@ -1,6 +1,8 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/walk_projection.h"
 
+#include <cstring>
+
 #include <unordered_map>
 #include <vector>
 
@@ -300,6 +302,9 @@ WalkOptions pass_walk_options(const PassWalkContract& c) {
 }
 
 bool same_walk_plan(const WalkPlan& a, const WalkPlan& b) {
+  if (a.cold_splits.size() != b.cold_splits.size()) return false;
+  if (!a.cold_splits.empty() && std::memcmp(a.cold_splits.data(), b.cold_splits.data(),
+                                            a.cold_splits.size() * sizeof(flyx_cold_split))) return false;
   return a.pull_ahead == b.pull_ahead && a.stage_ahead == b.stage_ahead && a.keep == b.keep &&
          a.hold_between_uses == b.hold_between_uses && a.host_pageable == b.host_pageable &&
          a.host_file_backed == b.host_file_backed &&
@@ -360,6 +365,7 @@ PassProjection project_pass_walk_plan(const WalkSource& src, const ResourceManif
       }
     }
   }
+  out.wp.cold_splits = sw.cold_splits;
   out.wp.pull_ahead = sw.pull_ahead;
   out.wp.stage_ahead = sw.stage_ahead;
 

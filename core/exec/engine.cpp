@@ -1388,6 +1388,7 @@ void Engine::refresh_cold_layer_caps() {
       std::vector<uint32_t> caps(n, 0u);
       uint32_t again = 0;
       if (api_->cold_layer_caps(bm_, caps.data(), n, &again) == 0 && again == n) {
+        if (hardware_speeds_.cold_layer_caps != caps) ++hardware_speeds_.version;
         hardware_speeds_.cold_layer_caps = std::move(caps);
       }
     }
@@ -16277,6 +16278,18 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
     // temporary Exact KV in VRAM or re-tiering weights on the first request.
     const int64_t load_home_ctx = plan::load_decode_context(opt_.max_ctx);
     load_decode_plan = unified_planner_.solve_decode_layout(hreq, /*post_ctx=*/load_home_ctx);
+    if (opt_.verbose && !hardware_speeds_.cold_layer_caps.empty()) {
+      int eligible = 0, exact = 0, whole = 0;
+      for (int layer = 0; layer < int(hardware_speeds_.cold_layer_caps.size()); ++layer) {
+        const auto caps = hardware_speeds_.cold_layer_caps[size_t(layer)];
+        exact += (caps & FLYX_COLD_CAP_CPU_EXACT) != 0;
+        whole += (caps & FLYX_COLD_CAP_CPU_WHOLE) != 0;
+        eligible += hardware_speeds_.cold_cpu_auto_eligible(layer);
+      }
+      log::info("flyx: cold expert policy: CPU allowed=%d forced=%d exact=%d whole=%d auto_eligible=%d, %zu CPU candidate groups",
+                int(load_dec_work.allow_host_compute), int(load_dec_work.force_host_compute), exact, whole, eligible,
+                load_decode_plan.host_compute_keys.size());
+    }
     if (load_decode_plan.ok) {
       if ((default_resource_layers_.empty() || pre_decode_layout_solved) && !load_decode_plan.layers.empty()) {
         default_resource_layers_.clear();
