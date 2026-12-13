@@ -3951,6 +3951,34 @@ size_t paged_gather_bytes(const flyx_bmodel* m, int pairs) {
   return most;
 }
 
+// This machine's decode expert profile for a skeleton load's paged expert layers (flyx_bmodel::expert_profile):
+// described as a mapped load describes its layers (bind_mapped_moe: the same views, keys and order, so the same file
+// where it maps them all), read for the planner's seed (expert_prior_scores) and merged at the paged runtime's request
+// boundaries (paged::profile_request_boundary).  Without it the planner places a skeleton load's experts by the model's
+// prior alone, and no request adds to the file.
+static void describe_skeleton_profile(flyx_bmodel* m, const flyx_model_desc& d, const SkeletonData& sk) {
+  if (sk.expert_layers.empty()) return;
+  m->skeleton_profile = std::make_shared<ExpertAddressSpace>();
+  ExpertAddressSpace& profile = *m->skeleton_profile;
+  auto t = [&](int w) { return w >= 0 && w < d.n_weights ? d.weights[w].t : nullptr; };
+  for (size_t p = 0; p < sk.phys_wls.size(); ++p) {
+    if (!sk.expert_layers.count(int(p))) continue;
+    const flyx_moe_block* moe = nullptr;
+    for (int wl : sk.phys_wls[p]) {
+      for (int bi : sk.weight_layers[size_t(wl)].blocks)
+        if (!moe && sk.blocks[size_t(bi)].kind == FLYX_BLOCK_MOE) moe = &sk.blocks[size_t(bi)].moe;
+    }
+    if (!moe) continue;
+    const flyx_moe_block& b = *moe;
+    const int gate = b.gate_up < 0 ? b.gate : b.gate_up;
+    const std::array views{t(b.router), b.router_bias >= 0 ? t(b.router_bias) : nullptr, t(gate), t(b.down)};
+    profile.describe_layer(m, gate, b.down, /*resident=*/0, size_t(b.n_experts), views,
+                           b.separate_gate_up ? b.up : -1, b.gate_up < 0 ? t(b.up) : nullptr, b.expert_prior);
+  }
+  profile.set_movable(true);  // the planner ranks: load_profile reads the file's blend for it alone
+  profile.load_profile();
+}
+
 void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint64_t> free_pinned_ram_bytes) {
   (void)free_pinned_ram_bytes;
   m->hidden = d.hidden;
@@ -4615,6 +4643,7 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
   if (any_moe_block) {
     m->cpu_execution = std::make_unique<CpuExecution>();
     paged::size_cpu_mailbox(m);
+    describe_skeleton_profile(m, d, sk);
   }
   m->layer_major_model_refusal = layer_major_refusal(sd);
   m->can_place_dense_layers = !sk.phys_wls.empty();

@@ -6736,14 +6736,29 @@ void install_paged_weight_bindings_for_test(flyx_bmodel* m,
 }
 
 bool paged_layer_profile_weights(const flyx_bmodel* m, int block_index, std::pair<int, int>* out) {
-  if (!m || !m->paged_weights || !out) return false;
-  const PagedWeightsState& st = *m->paged_weights;
-  for (const auto& el : st.expert_layers) {
-    if (std::find(el.moe_blocks.begin(), el.moe_blocks.end(), block_index) == el.moe_blocks.end()) continue;
-    const auto it = st.profile.weights_by_phys.find(el.physical_layer);
-    if (it == st.profile.weights_by_phys.end()) return false;
-    *out = it->second;
-    return true;
+  if (!m || !out) return false;
+  if (m->paged_weights) {
+    const PagedWeightsState& st = *m->paged_weights;
+    for (const auto& el : st.expert_layers) {
+      if (std::find(el.moe_blocks.begin(), el.moe_blocks.end(), block_index) == el.moe_blocks.end()) continue;
+      const auto it = st.profile.weights_by_phys.find(el.physical_layer);
+      if (it == st.profile.weights_by_phys.end()) return false;
+      *out = it->second;
+      return true;
+    }
+  }
+  // A skeleton load before its planes are paged (the planner's seed, read at the load's resource manifest): the key
+  // bind_skeleton gave the block's physical layer, which the binding keeps (weights_by_phys above).
+  if (const SkeletonData* sk = m->skeleton.get()) {
+    for (size_t p = 0; p < sk->phys_wls.size(); ++p)
+      for (int wl : sk->phys_wls[p])
+        for (int bi : sk->weight_layers[size_t(wl)].blocks) {
+          if (bi != block_index) continue;
+          const auto it = sk->expert_weight_keys.find(int(p));
+          if (it == sk->expert_weight_keys.end()) return false;
+          *out = it->second;
+          return true;
+        }
   }
   return false;
 }
@@ -6798,8 +6813,9 @@ bool read_decode_halves(PagedWeightsState& st, cudaStream_t stream, std::vector<
 // recorded at all.  The counters are cumulative (never cleared after the migration), so the window is their
 // difference; ExpertAddressSpace's merge (save_profile) writes it into the same v2 file the legacy placement keeps.
 void profile_request_boundary(flyx_bmodel* m, const void* seq, cudaStream_t stream, bool begin) noexcept {
-  if (!seq || !has_paged_weights(m) || !m->offload || !m->offload->maps_experts()) return;
-  ExpertAddressSpace& mapped_exp = m->offload->mapped_experts();
+  ExpertAddressSpace* profile = m ? m->expert_profile() : nullptr;
+  if (!seq || !has_paged_weights(m) || !profile) return;
+  ExpertAddressSpace& mapped_exp = *profile;  // a skeleton load's has no mapped layers
   if (!mapped_exp.profile_recording()) return;
   PagedWeightsState& st = *m->paged_weights;
   PagedProfileRecorder& rec = st.profile;

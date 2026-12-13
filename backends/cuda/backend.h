@@ -1162,6 +1162,15 @@ struct flyx_bmodel : ModelAllocations {
   flyx::cuda::DdrEnvelope ddr;
   std::unique_ptr<flyx::cuda::OffloadRuntime> offload;  // legacy binder only
   std::unique_ptr<flyx::cuda::CpuExecution> cpu_execution;
+  // A skeleton load's decode expert profile (bind_skeleton): it describes the paged expert layers and reads and merges
+  // the profile file alone, no planes and no placement of its own (the paged runtime places).  Shared, so the header
+  // needs no complete ExpertAddressSpace (mapped_experts.h includes this one).
+  std::shared_ptr<flyx::cuda::ExpertAddressSpace> skeleton_profile;
+  // This machine's decode expert profile (expert_prior_scores, paged::profile_request_boundary): a mapped load's
+  // expert address space, else a skeleton load's own; null without either.
+  flyx::cuda::ExpertAddressSpace* expert_profile() const {
+    return offload && offload->maps_experts() ? &offload->mapped_experts() : skeleton_profile.get();
+  }
   flyx::cuda::ColdWorkExecutor* cpu_dispatch() const {
     return cpu_execution ? &cpu_execution->dispatch : offload ? &offload->cold_executor() : nullptr;
   }
