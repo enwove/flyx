@@ -10,7 +10,32 @@
 namespace flyx::plan {
 
 // The calibration pass can have a smaller arena than a serving request.
-int load_prefill_rows(int explicit_rows, int max_prefill, int calibration_rows);
+struct LoadPrefillRows {
+  int explicit_chunk;
+  int max_prefill;
+  int calibration_rows;
+  int requested_limit = 0;
+  int alignment = 1;
+  int seed_limit = 0;
+};
+int load_prefill_rows(LoadPrefillRows rows);
+
+enum class InitialPrefill { skip, place, retain };
+InitialPrefill initial_prefill(const UnifiedPlan& candidate, bool timing, int target_rows, uint64_t decode_estimate);
+
+bool fits_decode_pool(const UnifiedPlan& prefill, uint64_t decode_peak);
+enum class LoadPrefillAction { decode, solve, reuse };
+LoadPrefillAction load_prefill_action(const UnifiedPlan* retained, bool bytes_changed, uint64_t decode_peak,
+                                      uint64_t pin_use, uint64_t pin_cap);
+
+struct LoadReservation {
+  uint64_t host_peak_bytes;
+  uint64_t stream_arena_bytes;
+  uint64_t held_peak_bytes;
+};
+void set_load_reservation(flyx_resource_plan& result, const LoadReservation* hand,
+                          const UnifiedPlan* initial, uint64_t decode_estimate);
+
 int64_t load_decode_context(int max_ctx);
 
 size_t place_initial_experts(const interfaces::ResourceManifest& load, const UnifiedPlan& prefill,

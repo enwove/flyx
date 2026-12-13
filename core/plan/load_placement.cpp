@@ -14,9 +14,50 @@ int64_t load_decode_context(int max_ctx) { return max_ctx >= 65536 ? 16384 : 1; 
 
 // After packing, retain the width just exercised by calibration until the first real prompt
 // supplies its own size. Reserving a maximum-width arena here can evict the new device groups.
-int load_prefill_rows(int explicit_rows, int max_prefill, int calibration_rows) {
-  const int automatic = calibration_rows > 0 ? calibration_rows : 16384;
-  return std::min(max_prefill, explicit_rows > 0 ? explicit_rows : automatic);
+int load_prefill_rows(LoadPrefillRows rows) {
+  const int align = std::max(rows.alignment, 1);
+  int cap = rows.max_prefill;
+  if (rows.requested_limit > 0)
+    cap = std::max(align, (std::min(rows.requested_limit, cap) / align) * align);
+  else if (rows.seed_limit > 0)
+    cap = std::min(rows.seed_limit, cap);
+  const int automatic = rows.calibration_rows > 0 ? rows.calibration_rows : 16384;
+  return std::min(cap, rows.explicit_chunk > 0 ? rows.explicit_chunk : automatic);
+}
+
+bool fits_decode_pool(const UnifiedPlan& prefill, uint64_t decode_peak) {
+  return prefill.ok && prefill.phase == 0 && prefill.held_peak_bytes <= decode_peak;
+}
+
+InitialPrefill initial_prefill(const UnifiedPlan& candidate, bool timing, int target_rows, uint64_t decode_estimate) {
+  // Before packing, zero means the estimate is unknown. After packing even a zero ceiling is binding.
+  if (!candidate.ok || candidate.phase != 0) return InitialPrefill::skip;
+  if (timing) return InitialPrefill::place;
+  if (decode_estimate && candidate.held_peak_bytes > decode_estimate) return InitialPrefill::skip;
+  return candidate.shape.rows == target_rows ? InitialPrefill::retain : InitialPrefill::place;
+}
+
+LoadPrefillAction load_prefill_action(const UnifiedPlan* retained, bool bytes_changed, uint64_t decode_peak,
+                                      uint64_t pin_use, uint64_t pin_cap) {
+  if (retained && !bytes_changed && fits_decode_pool(*retained, decode_peak)) return LoadPrefillAction::reuse;
+  constexpr uint64_t kSolveHeadroom = 1ull << 30;
+  if (pin_cap && pin_cap - std::min(pin_cap, pin_use) < kSolveHeadroom) return LoadPrefillAction::decode;
+  return LoadPrefillAction::solve;
+}
+
+void set_load_reservation(flyx_resource_plan& result, const LoadReservation* hand,
+                          const UnifiedPlan* initial, uint64_t decode_estimate) {
+  result.phase = 2u;
+  // The shared VA range covers both streaming and packed residents. Reserving VA does not map device pages.
+  if (hand) {
+    result.host_peak_bytes = hand->host_peak_bytes;
+    result.stream_arena_bytes = std::max({result.stream_arena_bytes, hand->stream_arena_bytes,
+                                         hand->held_peak_bytes, decode_estimate});
+  } else if (initial && initial->ok && initial->phase == 0) {
+    const auto& walk = initial->walk_result;
+    if (walk.valid && walk.host_peak_bytes) result.host_peak_bytes = walk.host_peak_bytes;
+    result.stream_arena_bytes = std::max({result.stream_arena_bytes, walk.stream_arena_bytes, decode_estimate});
+  }
 }
 
 // The first prefill and the load manifest can have different orders and different object IDs.

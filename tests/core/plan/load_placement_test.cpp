@@ -11,12 +11,54 @@ using interfaces::ResourceManifest;
 
 namespace {
 
+void test_load_prefill_policy() {
+  using plan::InitialPrefill;
+  using plan::LoadPrefillAction;
+  check(plan::load_prefill_rows({0, 8192, 0, 0, 128, 4096}) == 4096 &&
+            plan::load_prefill_rows({0, 8192, 0, 6010, 128, 4096}) == 5888,
+        "an aligned explicit load limit overrides the seeded width");
+  plan::UnifiedPlan p;
+  p.ok = true;
+  p.phase = 0;
+  p.shape.rows = 512;
+  p.held_peak_bytes = 64;
+  check(plan::initial_prefill(p, true, 512, 32) == InitialPrefill::place, "timing only seeds placement");
+  check(plan::initial_prefill(p, false, 512, 32) == InitialPrefill::skip, "target exceeds estimated pool");
+  check(plan::initial_prefill(p, false, 1024, 64) == InitialPrefill::place, "wrong width cannot be reused");
+  check(plan::initial_prefill(p, false, 512, 0) == InitialPrefill::retain && !plan::fits_decode_pool(p, 0),
+        "a missing estimate differs from a measured zero");
+  constexpr uint64_t gib = 1ull << 30;
+  check(plan::load_prefill_action(&p, false, 64, gib, gib) == LoadPrefillAction::reuse,
+        "an exact fit needs no headroom to solve again");
+  check(plan::load_prefill_action(&p, true, 64, 0, gib) == LoadPrefillAction::solve &&
+            plan::load_prefill_action(&p, false, 63, 0, 0) == LoadPrefillAction::solve,
+        "changed sizes or a smaller pool require a new solve");
+  check(plan::load_prefill_action(nullptr, false, 64, gib + 1, gib) == LoadPrefillAction::decode &&
+            plan::load_prefill_action(&p, true, 64, 1, gib) == LoadPrefillAction::decode,
+        "insufficient pinned headroom keeps decode even when usage exceeds the cap");
+  flyx_resource_plan flat{};
+  flat.host_peak_bytes = 100;
+  flat.stream_arena_bytes = 16;
+  p.walk_result.valid = true;
+  p.walk_result.host_peak_bytes = 32;
+  p.walk_result.stream_arena_bytes = 48;
+  plan::set_load_reservation(flat, nullptr, &p, 64);
+  check(flat.phase == 2 && flat.host_peak_bytes == 32 && flat.stream_arena_bytes == 64,
+        "reserve the prefill pinned peak and cover the decode pool in VA");
+  const plan::LoadReservation hand{0, 12, 128};
+  plan::set_load_reservation(flat, &hand, &p, 64);
+  check(!flat.host_peak_bytes && flat.stream_arena_bytes == 128, "hand plan overrides even with zero pinned bytes");
+  p.phase = 1;
+  check(plan::initial_prefill(p, true, 512, 0) == InitialPrefill::skip && !plan::fits_decode_pool(p, 64),
+        "decode cannot serve as prefill");
+}
+
 void test_initial_expert_placement() {
-  check(plan::load_prefill_rows(0, 8192, 38) == 38 && plan::load_prefill_rows(0, 16, 38) == 16,
+  check(plan::load_prefill_rows({0, 8192, 38}) == 38 && plan::load_prefill_rows({0, 16, 38}) == 16,
         "keep the calibration width within the pass limit before a prompt is known");
-  check(plan::load_prefill_rows(512, 8192, 38) == 512 && plan::load_prefill_rows(512, 256, 38) == 256,
+  check(plan::load_prefill_rows({512, 8192, 38}) == 512 && plan::load_prefill_rows({512, 256, 38}) == 256,
         "a requested prefill chunk still takes precedence within the pass limit");
-  check(plan::load_prefill_rows(0, 32768, 0) == 16384 && plan::load_prefill_rows(0, 128, 0) == 128,
+  check(plan::load_prefill_rows({0, 32768, 0}) == 16384 && plan::load_prefill_rows({0, 128, 0}) == 128,
         "loads without a calibration pass keep the default prefill width");
   ResourceManifest m;
   auto group = [](int part) {
@@ -325,6 +367,7 @@ void test_manual_projection() {
 }  // namespace
 
 int main() {
+  test_load_prefill_policy();
   test_initial_expert_placement();
   test_decode_keys();
   test_fixed_residents();
