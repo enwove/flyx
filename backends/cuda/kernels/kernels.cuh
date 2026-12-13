@@ -3009,7 +3009,8 @@ bool moe_grouped_blocks_takes(const ExpertMat& W_meta, int rows, int top_k, int 
 int moe_bank_gate_up(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                      const MoeAct& act, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
                      bool q8_ready, bf16* act_bf16, BankRange bank, uint8_t* act8 = nullptr,
-                     const ExpertMat* W_up = nullptr, const ExpertGroupTable* gt = nullptr);
+                     const ExpertMat* W_up = nullptr, const ExpertGroupTable* gt = nullptr,
+                     const ExpertGroupTable* gt_up = nullptr, int grouped_in = 0);
 void moe_bank_down(const float* act, int ld_act, const ExpertMat& W, const int* eidx, const float* ew, int rows,
                    int top_k, int H, int K, float* out, int ld_out, bool accumulate, const MoeScratch* sc,
                    const Launch& L, const bf16* act_bf16, int grouped, BankDispatch dispatch,

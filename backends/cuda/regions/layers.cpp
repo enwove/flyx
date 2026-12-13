@@ -3523,13 +3523,25 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
       const int* gate_ids = hybrid_ring(ps, f, *msc, rv.b.moe_idx, nullptr, nullptr, hybrid_down);
       const BankRange every = R > 1 ? BankRange{0, E} : BankRange{};
       const bool gu_q8_ready = q8_in || hybrid_q8;
-      moe_bank_gate_up(moe_in, H, f.gate_up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I, msc, L,
-                       gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_gu);
-      const int grouped = moe_bank_gate_up(moe_in, H, f.up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I,
-                                           msc, L, gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_up);
-      if (!hybrid_down) hybrid_land(ps, f, *msc, false, nullptr);
-      moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
-                   moe_situ_exact(L, R, f.gate_up));
+      const bool same_q8_fmt = f.gate_up.packed() == f.up.packed() &&
+                               (f.gate_up.packed() ? f.gate_up.blk.dtype == f.up.blk.dtype
+                                                   : (f.gate_up.q && f.up.q));
+      const bool sep_fuse = fused && hybrid_q8 && same_q8_fmt && f.gate_up.N == I && f.up.N == I &&
+                            R <= FLYX_MAX_ROWS && moe_act_base(f.act);
+      int grouped = 0;
+      if (sep_fuse) {
+        grouped = moe_bank_gate_up(moe_in, H, f.gate_up, gate_ids, R, K, I, H, f.act, true, rv.b.moe_act, I, msc, L,
+                                   gu_q8_ready, nullptr, every, nullptr, &f.up, &gt_gu, &gt_up);
+        if (!hybrid_down) hybrid_land(ps, f, *msc, true, nullptr);
+      } else {
+        const int g_gu = moe_bank_gate_up(moe_in, H, f.gate_up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu, 2 * I,
+                                          msc, L, gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_gu);
+        grouped = moe_bank_gate_up(moe_in, H, f.up, gate_ids, R, K, I, H, f.act, false, rv.b.moe_gu + I, 2 * I, msc, L,
+                                   gu_q8_ready, nullptr, every, nullptr, nullptr, &gt_up, nullptr, g_gu);
+        if (!hybrid_down) hybrid_land(ps, f, *msc, false, nullptr);
+        moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, rv.b.moe_idx, rv.b.moe_act, I, R * K, st,
+                     moe_situ_exact(L, R, f.gate_up));
+      }
       if (hybrid_down) {
         if (dn_dp4a) {
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, gate_ids, rv.b.moe_w, R, K, H, I, down_out, H, false,
@@ -3589,46 +3601,93 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
                            rv.b.moe_gu, 2 * I, st);
         };
         int grouped_blocks = 0;
+        bool down_q8_ready = false;
         bool act_after = !fused && !f.separate_gate_up;
         if (f.separate_gate_up) {
-          // Separately stored gate and up (each group's object holds planes of both): a GEMM each into its half of
-          // [rows, top_k, 2 I], then the activation, as a mapped layer's unfused separate path (moe_gate_up twice,
-          // moe_act_rows).  Never the up as the second half of a gate|up matrix, never the gate|up grouped kernels.
-          auto project = [&](const ExpertMat& w, const ExpertGroupTable& gt, bool up) {
-            float* half = rv.b.moe_gu + (up ? I : 0);
-            if (sep_table(w, rc)) {
-              moe_bank_gate_up(in_s, H, w, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L, /*q8_ready=*/false,
-                               nullptr, BankRange{}, nullptr, nullptr, &gt);
-              return;
+          // Separately stored gate and up (each group's object holds planes of both):
+          //   - Fused dp4a rounds via gt_up (1 launch instead of 3, bit-identical to unfused + moe_act_rows).
+          //   - Grouped NVFP4 prefill/rounds via gt_gu/gt_up (1 fused BF16-MMA launch, or 2 grouped W4A4/unfused
+          //     launches sharing staged inputs and grouped tasks, instead of the per-group E-launch loop).
+          //   - Separate packed GGML prefill/unfused: share MoeStaged and grouped tasks across gate -> up -> down,
+          //     and fuse SwiGLU + down Q8 staging (swiglu_moe_q8) when eligible.
+          const bool same_q8_fmt = f.gate_up.packed() == f.up.packed() &&
+                                   (f.gate_up.packed() ? f.gate_up.blk.dtype == f.up.blk.dtype
+                                                       : (f.gate_up.q && f.up.q));
+          const bool whole_slice = r0 == 0 && rc == R;
+          const bool pre_q8 = whole_slice && staged_ok && ps.round && x_staged_moe_q8 &&
+                              (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) &&
+                              (!moe_q8_mins(f.up) || x_staged_moe_mins);
+          const bool q8_in = (whole_slice && round_q8) || pre_q8;
+          const bool exact_situ = moe_situ_exact(L, R, f.gate_up);
+          const bool sep_fuse = fused && ps.round && !f.lora && same_q8_fmt && f.gate_up.N == I && f.up.N == I &&
+                                rc <= FLYX_MAX_ROWS && moe_act_base(f.act) && sep_table(f.gate_up, rc) &&
+                                sep_table(f.up, rc) && moe_round_q8(f.gate_up, rc, K, H, msc, L) &&
+                                moe_round_q8(f.up, rc, K, H, msc, L);
+          const bool sep_nvfp4 = !sep_fuse && !biased && !f.lora && tables &&
+                                 moe_grouped_nvfp4_takes(f.gate_up, rc, K, H, msc, L) &&
+                                 moe_grouped_nvfp4_takes(f.up, rc, K, H, msc, L);
+          if (sep_fuse) {
+            grouped_blocks = moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, true, rv.b.moe_act, I, msc,
+                                              L, q8_in, nullptr, BankRange{}, nullptr, &f.up, &gt_gu, &gt_up);
+          } else if (sep_nvfp4) {
+            const bool sep_nvfp4_fuse = fused && f.gate_up.N == I && f.up.N == I &&
+                                        !moe_grouped_nvfp4_uses_a4(f.gate_up, rc, K, H, msc, L);
+            if (sep_nvfp4_fuse) {
+              grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
+                                                              true, rv.b.moe_act, I, msc, L, &gt_up);
+            } else {
+              MoeStaged nv_staged = MoeStaged::none;
+              const int g_gu = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act,
+                                                              false, rv.b.moe_gu, 2 * I, msc, L, nullptr, &nv_staged, 0);
+              grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.up, gt_up, idx_s, rc, K, I, H, f.act, false,
+                                                              rv.b.moe_gu + I, 2 * I, msc, L, nullptr, &nv_staged, g_gu);
+              moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st, exact_situ);
             }
-            // The per-group loop reads the pointers of the last rebind, which a round may not see: a captured round of
-            // a table type keeps its graph across base swaps (bind_weights layer_indirected), and a round's pageable
-            // groups are staged into the table alone (stage_pageable_decode_experts).  Such rounds refuse.
-            if (ps.round && tables && !biased &&
-                ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
-                 (paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
-              throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
-                                     "read their group tables (MoE scratch or kernel without them)");
-            MoeStaged staged = MoeStaged::none;
-            for (const auto& g : f.paged_groups) {
-              moe_bank_gate_up(in_s, H, up ? g.up : g.gate_up, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L,
-                               /*q8_ready=*/false, nullptr, BankRange{g.first_expert, g.count, &staged});
+          } else {
+            MoeStaged sep_staged = MoeStaged::none;
+            auto project = [&](const ExpertMat& w, const ExpertGroupTable& gt, bool up) {
+              float* half = rv.b.moe_gu + (up ? I : 0);
+              if (sep_table(w, rc)) {
+                const bool w_q8_ready = q8_in && moe_round_q8(w, rc, K, H, msc, L);
+                grouped_blocks = moe_bank_gate_up(in_s, H, w, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L,
+                                                  w_q8_ready, nullptr, BankRange{-1, 0, &sep_staged}, nullptr, nullptr,
+                                                  &gt, nullptr, grouped_blocks);
+                return;
+              }
+              // The per-group loop reads the pointers of the last rebind, which a round may not see: a captured round of
+              // a table type keeps its graph across base swaps (bind_weights layer_indirected), and a round's pageable
+              // groups are staged into the table alone (stage_pageable_decode_experts).  Such rounds refuse.
+              if (ps.round && tables && !biased &&
+                  ((f.paged_any_pageable_cold && !f.paged_all_resident) ||
+                   (paged_separate_table_type(f.gate_up) && paged_separate_table_type(f.up))))
+                throw std::logic_error("paged expert_group: a round of separately stored gate/up experts that cannot "
+                                       "read their group tables (MoE scratch or kernel without them)");
+              grouped_blocks = 0;
+              for (const auto& g : f.paged_groups) {
+                moe_bank_gate_up(in_s, H, up ? g.up : g.gate_up, idx_s, rc, K, I, H, f.act, false, half, 2 * I, msc, L,
+                                 /*q8_ready=*/false, nullptr, BankRange{g.first_expert, g.count, &sep_staged});
+              }
+            };
+            project(f.gate_up, gt_gu, false);
+            project(f.up, gt_up, true);
+            adapt_gate_up_s();
+            if (fused && !f.lora && !exact_situ && f.act.kind == FLYX_MOE_SWIGLU && !f.act.bias &&
+                (dn_dp4a || dn_blocks) && moe_round_q8_down(f.down, rc, K, I, msc, L)) {
+              swiglu_moe_q8(rv.b.moe_gu, 2 * I, I, rc * K, *msc, moe_q8_mins(f.down), st);
+              down_q8_ready = true;
+            } else {
+              moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st, exact_situ);
             }
-          };
-          project(f.gate_up, gt_gu, false);
-          project(f.up, gt_up, true);
-          adapt_gate_up_s();
-          moe_act_rows(rv.b.moe_gu, 2 * I, I, f.act, idx_s, rv.b.moe_act, I, rc * K, st,
-                       moe_situ_exact(L, R, f.gate_up));
+          }
         } else if (gu_dp4a) {
           const bool pre_q8 = staged_ok && ps.round && x_staged_moe_q8 &&
                               (!moe_q8_mins(f.gate_up) || x_staged_moe_mins) && moe_round_q8(f.gate_up, rc, K, H, msc, L);
-          moe_bank_gate_up_grouped(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
-                                   fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L, round_q8 || pre_q8,
-                                   nullptr, BankRange{});
+          grouped_blocks = moe_bank_gate_up_grouped(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
+                                                    fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L,
+                                                    round_q8 || pre_q8, nullptr, BankRange{});
         } else if (gu_nvfp4) {
-          moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
-                                         fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
+          grouped_blocks = moe_bank_gate_up_grouped_nvfp4(in_s, H, f.gate_up, gt_gu, idx_s, rc, K, I, H, f.act, fused,
+                                                          fused ? rv.b.moe_act : rv.b.moe_gu, fused ? I : 2 * I, msc, L);
         } else if (gu_blocks) {
           grouped_blocks =
               moe_bank_gate_up(in_s, H, f.gate_up, idx_s, rc, K, I, H, f.act, fused, fused ? rv.b.moe_act : rv.b.moe_gu,
@@ -3656,14 +3715,13 @@ void moe_layer(const Pass& ps, const MoeBlock& f, bool fused) {
         }
         if (dn_dp4a) {
           moe_bank_down_grouped(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc,
-                                L, nullptr, /*grouped=*/0, {BankRange{}, false}, false, f.down_b);
+                                L, nullptr, grouped_blocks, {BankRange{}, false}, down_q8_ready, f.down_b);
         } else if (dn_nvfp4) {
           moe_bank_down_grouped_nvfp4(rv.b.moe_act, I, f.down, gt_dn, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f),
-                                      msc, L, /*grouped=*/0);
+                                      msc, L, grouped_blocks);
         } else if (dn_blocks) {
           moe_bank_down(rv.b.moe_act, I, f.down, idx_s, w_s, rc, K, H, I, out_s, H, moe_sum_adds(f), msc, L, nullptr,
-                        gu_blocks ? grouped_blocks : 0, {BankRange{}, /*defer_reduce=*/false}, nullptr,
-                        /*q8_ready=*/false, &gt_dn);
+                        grouped_blocks, {BankRange{}, /*defer_reduce=*/false}, nullptr, down_q8_ready, &gt_dn);
         } else {
           MoeStaged dn_staged = MoeStaged::none;
           for (const auto& g : f.paged_groups) {

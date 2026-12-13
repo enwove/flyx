@@ -154,19 +154,30 @@ inline const char* paged_separate_gather_refusal(const PagedSeparateLayer& l, in
 }
 
 // The direct round: moe_layer's paged round of a separately stored layer on the shapes paged_separate_gather_refusal
-// admits (sep_table for gate and up, dn_dp4a for down), launch for launch.
-inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSeparateRound& r) {
+// admits (sep_table for gate and up, dn_dp4a for down).  With fuse=true (matching moe_layer's fused decode round),
+// same-dtype gate and up run in one fused dp4a launch via gt_up; fuse=false keeps unfused gate/up writes into r.gu.
+inline void run_paged_separate_direct(const PagedSeparateLayer& l, const PagedSeparateRound& r, bool fuse = false) {
   using namespace paged_separate_detail;
   const int H = l.hidden, I = l.inter, K = l.top_k, R = r.rows;
   const ExpertGroupTable gt_gate = table(l, l.gate_planes), gt_up = table(l, l.up_planes),
                          gt_dn = table(l, l.down_planes);
-  moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, false, r.gu, 2 * I, r.sc, r.L, /*q8_ready=*/false,
-                   nullptr, BankRange{}, nullptr, nullptr, &gt_gate);
-  moe_bank_gate_up(r.x, H, l.up, r.ids, R, K, I, H, l.act, false, r.gu + I, 2 * I, r.sc, r.L, /*q8_ready=*/false,
-                   nullptr, BankRange{}, nullptr, nullptr, &gt_up);
-  moe_act_rows(r.gu, 2 * I, I, l.act, r.ids, r.act, I, R * K, r.L.st, r.exact_situ);
+  const bool same_q8_fmt = l.gate.packed() == l.up.packed() &&
+                           (l.gate.packed() ? l.gate.blk.dtype == l.up.blk.dtype : (l.gate.q && l.up.q));
+  int grouped = 0;
+  if (fuse && same_q8_fmt && l.gate.N == I && l.up.N == I && R <= FLYX_MAX_ROWS && moe_act_base(l.act)) {
+    grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, true, r.act, I, r.sc, r.L, /*q8_ready=*/false,
+                               nullptr, BankRange{}, nullptr, &l.up, &gt_gate, &gt_up);
+  } else {
+    MoeStaged x_staged = MoeStaged::none;
+    grouped = moe_bank_gate_up(r.x, H, l.gate, r.ids, R, K, I, H, l.act, false, r.gu, 2 * I, r.sc, r.L,
+                               /*q8_ready=*/false, nullptr, BankRange{-1, 0, &x_staged}, nullptr, nullptr, &gt_gate);
+    grouped = moe_bank_gate_up(r.x, H, l.up, r.ids, R, K, I, H, l.act, false, r.gu + I, 2 * I, r.sc, r.L,
+                               /*q8_ready=*/false, nullptr, BankRange{-1, 0, &x_staged}, nullptr, nullptr, &gt_up,
+                               nullptr, grouped);
+    moe_act_rows(r.gu, 2 * I, I, l.act, r.ids, r.act, I, R * K, r.L.st, r.exact_situ);
+  }
   moe_bank_down_grouped(r.act, I, l.down, gt_dn, r.ids, r.weights, R, K, H, I, r.out, H, r.accumulate, r.sc, r.L,
-                        nullptr, /*grouped=*/0, {BankRange{}, false}, false);
+                        nullptr, grouped, {BankRange{}, false}, false);
 }
 
 // The gathered round.  The caller has checked paged_separate_gather_refusal (null) and that the scratch holds

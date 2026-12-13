@@ -54,9 +54,15 @@ void moe_w4a4_grouped(bool paired, bool is_down, const uint8_t* planes, int a_ro
 bool moe_grouped_nvfp4_takes(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
                              const Launch& L);
 
+// Whether moe_bank_gate_up_grouped_nvfp4 would select the W4A4 prompt kernel (sm_120a, moe_nvfp4=2) for this shape.
+bool moe_grouped_nvfp4_uses_a4(const ExpertMat& W_meta, int rows, int top_k, int K, const MoeScratch* sc,
+                               const Launch& L);
+
 int moe_bank_gate_up_grouped_nvfp4(const float* x, int ldx, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                    const int* eidx, int rows, int top_k, int I, int K, const MoeAct& mact,
-                                   bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L);
+                                   bool fuse_act, float* out, int ld_out, const MoeScratch* sc, const Launch& L,
+                                   const ExpertGroupTable* gt_up = nullptr, MoeStaged* staged = nullptr,
+                                   int grouped_in = 0);
 
 void moe_bank_down_grouped_nvfp4(const float* act, int ld_act, const ExpertMat& W_meta, const ExpertGroupTable& gt,
                                  const int* eidx, const float* ew, int rows, int top_k, int H, int K, float* out,

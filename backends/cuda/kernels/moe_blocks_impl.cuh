@@ -283,6 +283,36 @@ __device__ __forceinline__ void resolve_expert_group(const ExpertGroupTable& gt,
     if (mact.bias) mact.bias += size_t(layer_e - e) * 2 * I;
   }
 }
+template <bool MACT, bool FUSE_ACT>
+__device__ __forceinline__ void resolve_expert_group_gu(const ExpertGroupTable& gt, const ExpertGroupTable& gt_up,
+                                                        int& e, const uint8_t* __restrict__& W,
+                                                        const uint16_t* __restrict__& D, const float* __restrict__& RS,
+                                                        const uint8_t* __restrict__& W_up,
+                                                        const uint16_t* __restrict__& D_up,
+                                                        const float* __restrict__& RS_up, MoeAct& mact, int I) {
+  if (gt.group_base) {
+    const int layer_e = e;
+    const int g = e / gt.group_experts;
+    const uint8_t* gb = gt.group_base[g];
+    W = gb + gt.data_off;
+    D = reinterpret_cast<const uint16_t*>(gb + gt.scales_off);
+    RS = gt.has_rs ? reinterpret_cast<const float*>(gb + gt.rs_off) : nullptr;
+    if constexpr (FUSE_ACT) {
+      if (gt_up.group_base) {
+        const uint8_t* gb_up = (gt_up.group_base == gt.group_base && gt_up.group_experts == gt.group_experts)
+                                   ? gb
+                                   : gt_up.group_base[e / gt_up.group_experts];
+        W_up = gb_up + gt_up.data_off;
+        D_up = reinterpret_cast<const uint16_t*>(gb_up + gt_up.scales_off);
+        RS_up = gt_up.has_rs ? reinterpret_cast<const float*>(gb_up + gt_up.rs_off) : nullptr;
+      }
+    }
+    e -= g * gt.group_experts;
+    if constexpr (MACT) {
+      if (mact.bias) mact.bias += size_t(layer_e - e) * 2 * I;
+    }
+  }
+}
 
 struct EmptyLocal {};
 
@@ -298,7 +328,8 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
                          const int* __restrict__ eidx, const MoeTask* __restrict__ tasks,
                          const int* __restrict__ n_tasks, const int* __restrict__ pairs, int top_k, float situ_beta,
                          float situ_linear_beta, float* __restrict__ out, int ld_out, bf16* __restrict__ act_bf16,
-                         int exact_situ, int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt) {
+                         int exact_situ, int bank_first, int bank_count, MoeAct mact, ExpertGroupTable gt,
+                         ExpertGroupTable gt_up) {
   static_assert(!MACT || (FUSE_ACT && !IS_DOWN));
 #if defined(__CUDA_ARCH__) && !FLYX_TUNE_CANDIDATES
   if constexpr (!moe_dp4a_kernel_active<F, CFG, FUSE_ACT, IS_DOWN, DIRECT_R1>(__CUDA_ARCH__ / 10)) {
@@ -324,14 +355,14 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
       nb = 1;
       pids[0] = by;
       rids[0] = IS_DOWN ? by : 0;
-      resolve_expert_group<MACT>(gt, e, W, D, RS, mact, I_or_H);
+      resolve_expert_group_gu<MACT, FUSE_ACT>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I_or_H);
     } else {
       const int tid_y = int(blockIdx.x);
       if (tid_y >= *n_tasks) return;
       const MoeTask tk = tasks[tid_y];
       e = tk.expert;
       nb = tk.nb;
-      resolve_expert_group<MACT>(gt, e, W, D, RS, mact, I_or_H);
+      resolve_expert_group_gu<MACT, FUSE_ACT>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I_or_H);
       if (nb == 1) {
         const int pid = __ldg(pairs + tk.p0);
         pids[0] = pid;
@@ -387,7 +418,7 @@ __global__ void __launch_bounds__(32 * (kNoLocalTable<F> && DIRECT_R1 ? 4 : kMoe
     if constexpr (UnitLocalType<F>::custom || EXPLICIT_CONFIG) F::unit_tables(T, local);
     else F::tables(T, local);
     __syncthreads();  // the block's rows (s_pids, s_rids), and its tables
-    resolve_expert_group<MACT>(gt, e, W, D, RS, mact, I_or_H);
+    resolve_expert_group_gu<MACT, FUSE_ACT>(gt, gt_up, e, W, D, RS, W_up, D_up, RS_up, mact, I_or_H);
 
     if constexpr (EXPLICIT_CONFIG && !DIRECT_R1) {
       if (nb == 1) {
@@ -1876,7 +1907,8 @@ template <class F, bool FUSE_ACT, bool IS_DOWN, bool MACT = false>
 void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, int K, const int* eidx, int rows,
                     int top_k, MoeAct mact, float* out, int ld_out, const MoeScratch* sc, int max_tiles,
                     const Launch& L, bf16* act_bf16, bool exact_situ = false, BankRange bank = {},
-                    const ExpertMat* W_up = nullptr, const ExpertGroupTable* gt = nullptr) {
+                    const ExpertMat* W_up = nullptr, const ExpertGroupTable* gt = nullptr,
+                    const ExpertGroupTable* gt_up = nullptr) {
   const int N_exp = IS_DOWN ? I_or_H : W.N;
   const int N_work = FUSE_ACT ? I_or_H : N_exp;
   const uint8_t* w_up_d = W_up ? W_up->blk.data : nullptr;
@@ -1885,6 +1917,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
   const int bank_first = bank.first >= 0 ? bank.first : 0;
   const int bank_count = bank.first >= 0 ? bank.count : 0;
   const ExpertGroupTable gt_val = gt ? *gt : ExpertGroupTable{};
+  const ExpertGroupTable gt_up_val = gt_up ? *gt_up : ExpertGroupTable{};
   auto run = [&](auto tile, auto direct) {
     constexpr bool DIRECT_R1 = decltype(direct)::value;
     constexpr int CFG = decltype(tile)::cfg;
@@ -1903,7 +1936,7 @@ void launch_dp4a_q8(int cfg, const Tables& T, const ExpertMat& W, int I_or_H, in
                        dim3(32 * WARPS), L, T, sc->q8_a, sc->q8_d, sc->q8_s, W.blk.data, W.blk.scales, W.rs,
                        w_up_d, d_up_d, rs_up_d, N_exp, I_or_H, K, eidx, sc->tasks, sc->n_tasks, sc->pairs, top_k,
                        moe_blocks_beta(mact), moe_situ_linear_beta(mact), out, ld_out, act_bf16, int(exact_situ),
-                       bank_first, bank_count, mact, gt_val);
+                       bank_first, bank_count, mact, gt_val, gt_up_val);
       return true;
     } else {
       return false;
@@ -1938,7 +1971,7 @@ template <class F>
 void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx, int rows, int top_k, int I, int K,
                    MoeAct mact, bool fuse_act, float* out, int ld_out, const MoeScratch* sc, int max_tiles, int mma,
                    int dp4a, const Launch& L, bf16* act_bf16, bool exact_situ, BankRange bank,
-                   const ExpertMat* W_up, const ExpertGroupTable* gt) {
+                   const ExpertMat* W_up, const ExpertGroupTable* gt, const ExpertGroupTable* gt_up) {
   cudaStream_t st = L.st;
   const Tables T = block_tables();
   const int N_work = fuse_act ? I : W.N;
@@ -1979,7 +2012,7 @@ void moe_blocks_gu(const float* x, int ldx, const ExpertMat& W, const int* eidx,
     } else if (fuse_act) {
       moe_blocks_own<F>(own, "moe_gate_up", [&](auto o) {
         launch_dp4a_q8<F, true, false, o.value>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles,
-                                                L, act_bf16, exact_situ, bank, W_up, gt);
+                                                L, act_bf16, exact_situ, bank, W_up, gt, gt_up);
       });
     } else {
       launch_dp4a_q8<F, false, false>(dp4a, T, W, I, K, eidx, rows, top_k, mact, out, ld_out, sc, max_tiles, L,
