@@ -3741,8 +3741,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
   const uint8_t* embed_slab_base = nullptr;
   size_t embed_slab_bytes = 0;
   bool embed_gpu_ok = false;
-  bool head_gpu_ok = false;
-  bool head_is_tied = false;
   bool dspark_gpu_ok = true;
   int tied_heads = 0;
   size_t dense_bytes_total = 0;
@@ -3813,10 +3811,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
           if (st.embed_block < 0) st.embed_block = bi;
         }
         if (sd.blocks[bi].kind == FLYX_BLOCK_HEAD) {
-          if (pd.kind == ObjectClass::head_weights) head_gpu_ok = pd_gpu_ok;
           if (matched_embed_w >= 0 && embed_slab_base && st.embed_obj_idx >= 0) {
             tied_head_to_embed[bi] = matched_embed_bi;
-            if (pd.kind == ObjectClass::head_weights) head_is_tied = true;
             ++tied_heads;
             collect_block_slab_fixups(m->blocks[size_t(bi)], embed_slab_base, embed_slab_bytes,
                                       &st.dense_objs[size_t(st.embed_obj_idx)].fixups);
@@ -3870,8 +3866,6 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         m->blocks[size_t(bi)] = std::move(bound);
         if (matched_embed_bi >= 0) tied_head_to_embed[bi] = matched_embed_bi;
         block_gpu_ok[bi] = embed_gpu_ok;
-        head_is_tied = true;
-        head_gpu_ok = embed_gpu_ok;
         ++tied_heads;
         collect_block_slab_fixups(m->blocks[size_t(bi)], embed_slab_base, embed_slab_bytes,
                                   &st.dense_objs[size_t(st.embed_obj_idx)].fixups);
@@ -4149,16 +4143,8 @@ void materialize_from_disk(flyx_bmodel* m, PagedWeightsState& st) {
         }
       }
     }
-    bool all_draft_heads_gpu_ok = head_gpu_ok && (!head_is_tied || embed_gpu_ok) && dspark_gpu_ok;
-    if (m->kv_shared_mtp_block >= 0) {
-      const auto& g = std::get<KvSharedMtpBlock>(m->blocks[size_t(m->kv_shared_mtp_block)]);
-      if (!g.n_centroids && !head_weight_gpu_ok(g.head)) all_draft_heads_gpu_ok = false;
-    }
-    if (m->mtp_block >= 0) {
-      const auto& t = std::get<MtpBlock>(m->blocks[size_t(m->mtp_block)]);
-      if (!head_weight_gpu_ok(t.head)) all_draft_heads_gpu_ok = false;
-    }
-    if (all_draft_heads_gpu_ok) make_draft_weights(m);
+    // Unified paged loads never allocate unpaged legacy optional head copies (h.draft / h.coarse):
+    // 1-bit SignHead screening tables live inside the paged drafter_weights tail built above.
   }
 
   st.migrated = true;
