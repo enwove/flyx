@@ -5123,9 +5123,7 @@ void test_lora(const std::filesystem::path& dir, const TinySpec& base, const std
   check(same_tokens(got, want), "cuda --lora greedy == float64 cpu_ref --lora");
   check(same_tokens(fresh_gen(*cu, prompt, 24, true), want_sampled),
         "cuda --lora sampled+penalties == float64 cpu_ref --lora");
-  for (const char* opts : {"fusion=0", "graphs=0", "gpu_experts=2,expert_cpu_kernels=0", "gpu_experts=0",
-                           "gpu_experts=2,fusion=0", "gpu_experts=2,expert_prefill_min=2",
-                           "expert_path=cpu,gpu_experts=2"}) {
+  for (const char* opts : {"fusion=0", "graphs=0"}) {
     auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = opts, .lora = lora});
     check(same_tokens(fresh_gen(*e, prompt, 24), got), std::string("cuda --lora, ") + opts + ": the same tokens");
   }
@@ -5816,19 +5814,8 @@ int main(int argc, char** argv) {
       check(std::string(cu_dspark->drafter()) == "dspark", "cuda loaded DSpark companion drafter");
 
       const auto cu_greedy = fresh_gen(*cu_plain, prompt, 24, false);
-      // Mapped splits (auto takes the mapped path on this BF16 file): the same bits at every placement, whatever
-      // the CPU-path-only options say (expert_cpu_kernels, expert_prefill_min); the CPU path's own arithmetic is
-      // bounded by test_fused_rounds instead.
-      for (const auto* cap : {"gpu_experts=2,expert_cpu_kernels=0", "gpu_experts=0,expert_cpu_kernels=0",
-                              "gpu_experts=2,fusion=0,expert_cpu_kernels=0",
-                              "gpu_experts=0,expert_prefill_min=2,expert_cpu_kernels=0"}) {
-        auto split = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32, .backend_opts = cap});
-        check(same_tokens(fresh_gen(*split, prompt, 24, false), cu_greedy),
-              std::string("mapped split matches resident greedy tokens: ") + cap);
-      }
       {
-        auto e = load_engine(bf16_gguf.string(), "cuda",
-                             {.prefill_chunk = 32, .backend_opts = "gpu_experts=2,expert_prefill_min=2"});
+        auto e = load_engine(bf16_gguf.string(), "cuda", {.prefill_chunk = 32});
         std::string error;
         {
           Session a(e.get()), b(e.get());
@@ -6070,6 +6057,7 @@ int main(int argc, char** argv) {
           Session s(e.get());
           std::string err;
           if (!s.init(&err)) throw std::runtime_error(err);
+          if (!e->ensure_decode_resource_plan(&err, &s)) throw std::runtime_error(err);
           flyx_round_result rr{};
           std::vector<int32_t> got;
           auto round = [&] {

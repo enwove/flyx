@@ -6,10 +6,10 @@ bind can run. The selected drafters participate in the model's resource budget. 
 substitute another drafter to make a plan fit. Vision weights default to disk unless the caller
 selects another device. See the [load options](../server.md) for the supported choices.
 
-The production CUDA module and static backend exclude the old binder, weight migration, migration
-credits and the startup retry that changed mapped experts after a host allocation failure. Only
-standalone compatibility tests link `flyx_cuda_legacy_test`. Remove that target and the guarded
-`FLYX_TEST_LEGACY_BIND` code when retiring those fixtures in PR B.
+The CUDA backend runs exclusively through the unified paged weight and execution runtime
+(`PagedRuntime` and `CpuExecution`); the retired legacy binder, `OffloadRuntime`, `LayerRing`,
+`MappedExperts`, `WeightPages`, `SplitRound`, and `FLYX_TEST_LEGACY_BIND` test fixtures have been
+removed.
 
 ## What happens at load
 

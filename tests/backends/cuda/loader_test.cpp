@@ -6601,7 +6601,7 @@ void probe_fatal_cuda_error_routing() {
 
   const flyx_backend_api* api = flyx_backend_get_api();
   flyx_open_options opts{};
-  opts.options = "paged_skeleton=1,head_cert=0,expert_path_cache=none,expert_threads=7,expert_cpu_planes=0";
+  opts.options = "paged_skeleton=1,head_cert=0,expert_path_cache=none,expert_threads=7";
   flyx_bmodel* m = nullptr;
   require(api->open(&d, &opts, &m) == 0 && m != nullptr, "open tiny skeleton model for plan_facts fatal test");
   struct CloseGuard {
