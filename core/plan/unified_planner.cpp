@@ -766,13 +766,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   }
   const int64_t alloc_ctx = std::max<int64_t>({post_ctx, req.work.max_ctx, 1});
   const int64_t active_ctx = std::clamp<int64_t>(std::max<int64_t>(post_ctx, 1), 1, alloc_ctx);
+  const int dec_rows = std::max(1, 1 + req.work.round_width);
+  // Reserve physical KV granules through the current 4K context bucket (including in-flight speculative decode
+  // headroom) so steady decode runs ~4K tokens per granule step with zero mid-bucket VMM churn or replans.
+  const int64_t growth_headroom = std::max<int64_t>(2 * std::max<int64_t>(dec_rows, req.work.widest_round_rows), 64);
+  const int64_t bucket_end = std::min<int64_t>(alloc_ctx, ctx_bucket_of(active_ctx + growth_headroom));
   // The budgets the solve was given; home_b is what a candidate's residency packs against, short of the pageable
   // expert stage a first solve found its rounds need (solve_staged).
   const PrefillBudgets home_given = req.state.decode_budgets.value_or(req.state.budgets);
   PrefillBudgets home_b = home_given;
   const uint8_t force_mode = req.work.force_kv_indexed.has_value() ? (*req.work.force_kv_indexed ? 2u : 1u) : 0u;
   DecodeLayoutCacheKey ckey;
-  ckey.ctx_bucket = ctx_bucket_of(active_ctx);
+  ckey.ctx_bucket = bucket_end;
   ckey.max_ctx = alloc_ctx;
   ckey.device_budget = home_b.device_bytes;
   ckey.pinned_budget = home_b.pinned_bytes;
@@ -856,7 +861,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     ++decode_layout_cache_misses_;
   }
 
-  const int dec_rows = std::max(1, 1 + req.work.round_width);
   WalkOptions wopt;
   wopt.vmm = req.state.vmm_cost;
   wopt.held_granule_bytes =
@@ -896,18 +900,23 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     UnifiedPlan plan;
     bool any_kv_demoted = false;
     bool any_draft_demoted = false;
+    bool has_native_indexer = false;
+    bool native_kv_on_host = false;
+    bool prev_native_kv_on_host = false;
     int global_indexed_visits = 0;
+    int native_indexed_visits = 0;
     uint64_t global_kv_bytes = 0;
     uint64_t global_draft_bytes = 0;
     uint64_t global_kv_active_read_bytes = 0;
     SteadyKnapsackResult dp_result;
   };
 
-  auto solve_candidate = [&](bool use_indexed) -> SteadyCandidate {
+  auto solve_candidate = [&](bool use_indexed, bool native_kv_host) -> SteadyCandidate {
     SteadyCandidate cand;
+    cand.native_kv_on_host = native_kv_host;
     ManifestRequest dec_req = make_manifest_request(req, dec_rows, /*is_decode=*/true, ManifestOrder::pass_by_pass, 0,
                                                     dec_rows, alloc_ctx, use_indexed);
-    dec_req.pos_begin = (active_ctx < alloc_ctx) ? std::max<int64_t>(active_ctx - dec_rows, 1)
+    dec_req.pos_begin = (bucket_end < alloc_ctx) ? std::max<int64_t>(bucket_end - dec_rows, 1)
                                                  : std::max<int64_t>(alloc_ctx - dec_rows, 0);
     const auto m_ptr = std::make_shared<ResourceManifest>(req.build_manifest(dec_req));
     const ResourceManifest& m = *m_ptr;
@@ -918,12 +927,28 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       return cand;
     }
 
-    // Identify global visits that declare a KV indexer (`ObjectKind::kv_draft`) purely from the manifest.
+    // Identify global visits that declare a KV indexer purely from the manifest:
+    //  - Strata low-bit draft indexer (`ObjectKind::kv_draft` objects, switched by `use_indexed`)
+    //  - Native model indexer (e.g. QSA `KvIndexerSpec::native` on `ResourceStep::kv_indexer`, always on in math,
+    //    whose `kv_exact` placement VRAM vs pinned zero-copy `host_read` is chosen by `native_kv_host`).
     std::unordered_set<int> indexed_visits;
     for (const ResourceObject& o : m.objects) {
       if (o.kind == ObjectKind::kv_draft && o.owner.kind == OwnerKind::visit && o.bytes > 0) {
         indexed_visits.insert(o.owner.index);
       }
+    }
+    std::unordered_set<int> paged_kv_visits;
+    for (const ResourceObject& o : m.objects) {
+      if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit && o.bytes > 0) {
+        paged_kv_visits.insert(o.owner.index);
+      }
+    }
+    std::unordered_set<int> native_visits;
+    for (const auto& st : m.steps) {
+      if (st.kind != interfaces::StepKind::layer || st.visit < 0) continue;
+      if (paged_kv_visits.count(st.visit) == 0 || indexed_visits.count(st.visit) != 0) continue;
+      const interfaces::KvIndexerSpec* nidx = m.kv_indexer_of(st);
+      if (nidx && nidx->native && nidx->valid()) native_visits.insert(st.visit);
     }
     bool any_draft_step_use = false;
     if (use_indexed) {
@@ -943,6 +968,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       }
     }
     cand.global_indexed_visits = int(indexed_visits.size());
+    cand.native_indexed_visits = int(native_visits.size());
+    cand.has_native_indexer = !native_visits.empty();
 
     // Count visits per physical layer so looped layers (visited 3x per round on Inkling) get higher priority per VRAM
     // byte when packing 2D expert groups onto GPU.
@@ -963,12 +990,15 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // Base steady decode placement (P11/P12):
     //   - graph -> resident; non-visit scratch/rows/taps -> lent
     //   - Exact mode: visit kv_exact & recurrent_state -> resident; kv_draft -> lent
-    //   - Indexed mode: kv_draft & sliding-window kv_exact & recurrent_state -> resident; global kv_exact -> host_read
+    //   - Indexed mode (Strata): kv_draft & sliding-window kv_exact & recurrent_state -> resident; global kv_exact -> host_read
+    //   - Native indexer host mode (QSA): native-indexed visit kv_exact -> pinned host_read (0 VRAM, sparse PCIe read)
     //   - ALL movable weights (dense, head, drafter, embed, MoE experts) start at host_read (unless session_resident)
     //     and compete uniformly inside the Multiple-Choice Knapsack DP!
+    const uint64_t kv_gran = wopt.vmm && wopt.vmm->granule_bytes > 0 ? wopt.vmm->granule_bytes : wopt.held_granule_bytes;
     std::map<int, std::vector<int>> exact_global_kv_by_visit;
     std::map<int, std::vector<int>> indexed_global_kv_by_visit;
     std::vector<int> draft_ids;
+    bool saw_prev_native_res = false;
     for (const ResourceObject& o : m.objects) {
       const size_t id = size_t(o.id);
       if (o.kind == ObjectKind::graph) {
@@ -978,11 +1008,20 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         wp.keep[id] = Keep::resident;
         locs[id] = ObjectLocation::resident;
       } else if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit) {
-        const bool is_indexed_visit = indexed_visits.count(o.owner.index) != 0;
-        if (is_indexed_visit) cand.global_kv_bytes += o.bytes;
-        if (use_indexed && is_indexed_visit) {
+        const bool is_strata_visit = indexed_visits.count(o.owner.index) != 0;
+        const bool is_native_visit = native_visits.count(o.owner.index) != 0;
+        const bool is_indexed_visit = is_strata_visit || is_native_visit;
+        if (is_indexed_visit) cand.global_kv_bytes += active_state_committed_bytes(m, o.id, kv_gran);
+        if (is_native_visit && req.state.prev_decode_resident_keys.count(object_key_of(o)) != 0) {
+          saw_prev_native_res = true;
+        }
+        if ((use_indexed && is_strata_visit) || (native_kv_host && is_native_visit)) {
           wp.keep[id] = Keep::host_read;
           locs[id] = ObjectLocation::host_read;
+          if (is_native_visit) {
+            // Native QSA kernels dereference KvRef directly via mapped pinned host pointers (no page_ctx gather).
+            wp.host_tier[id] = int8_t(FLYX_RES_HOST_PINNED);
+          }
           indexed_global_kv_by_visit[o.owner.index].push_back(o.id);
         } else {
           wp.keep[id] = Keep::resident;
@@ -990,7 +1029,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
           if (is_indexed_visit) exact_global_kv_by_visit[o.owner.index].push_back(o.id);
         }
       } else if (o.kind == ObjectKind::kv_draft && o.owner.kind == OwnerKind::visit) {
-        cand.global_draft_bytes += o.bytes;
+        cand.global_draft_bytes += active_state_committed_bytes(m, o.id, kv_gran);
         if (use_indexed) {
           wp.keep[id] = Keep::resident;
           locs[id] = ObjectLocation::resident;
@@ -1014,12 +1053,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
       }
     }
+    cand.prev_native_kv_on_host =
+        cand.has_native_indexer && !req.state.prev_decode_resident_keys.empty() && !saw_prev_native_res;
     for (const auto& st : m.steps) {
       for (const auto& u : st.uses) {
         if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
         const ResourceObject& o = m.objects[size_t(u.object)];
         if (o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
-            indexed_visits.count(o.owner.index) != 0) {
+            (indexed_visits.count(o.owner.index) != 0 || native_visits.count(o.owner.index) != 0)) {
           cand.global_kv_active_read_bytes += (u.read_in_place_bytes > 0 ? u.read_in_place_bytes : u.bytes);
         }
       }
@@ -1534,7 +1575,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         const double plane_b_per_tok = double(o.bytes) / double(std::max<int64_t>(kv_cap_tokens, 1));
         const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
         const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
-        const double granules = double(HostTierAllocator::round_up_granule(o.bytes, gran_host) / gran_host);
+        const uint64_t kv_active_bytes = active_state_committed_bytes(m, o.id, gran_host);
+        const double granules = double(HostTierAllocator::round_up_granule(kv_active_bytes, gran_host) / gran_host);
         const double pin_amort_ms = (granules * vmm_cycle_ms_per_g) / kv_pin_rounds;
         if (raw_benefit_ms <= pin_amort_ms) {
           pageable_kv_visits.insert(o.owner.index);
@@ -1604,17 +1646,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             dreq.candidates.push_back(c);
           } else if (use_indexed && o.kind == ObjectKind::kv_exact && o.owner.kind == OwnerKind::visit &&
                      indexed_visits.count(o.owner.index) != 0) {
-            candidate_host_logical += o.bytes;
+            const uint64_t kv_active_bytes = active_state_committed_bytes(m, o.id, dreq.granule_bytes);
+            candidate_host_logical += kv_active_bytes;
             const double plane_b_per_tok = double(o.bytes) / double(std::max<int64_t>(kv_cap_tokens, 1));
             const double sel_bytes = double(sel_tokens_one) * plane_b_per_tok * double(dec_rows);
             const double raw_benefit_ms = sel_bytes / r_stage_host + kKvHostGatherCallbackMs;
-            const double granules = double(HostTierAllocator::round_up_granule(o.bytes, gran_host) / gran_host);
+            const double granules = double(HostTierAllocator::round_up_granule(kv_active_bytes, gran_host) / gran_host);
             const double pin_amort_ms =
                 (vmm_cycle_ms_per_g > 0.0) ? ((granules * vmm_cycle_ms_per_g) / kv_pin_rounds) : 0.0;
             HostTierCandidate c;
             c.id = o.id;
-            c.logical_bytes = o.bytes;
-            c.aligned_granule_bytes = HostTierAllocator::round_up_granule(o.bytes, dreq.granule_bytes);
+            c.logical_bytes = kv_active_bytes;
+            c.aligned_granule_bytes = HostTierAllocator::round_up_granule(kv_active_bytes, dreq.granule_bytes);
             c.access_bytes_per_pass = uint64_t(std::llround(sel_bytes));
             c.pinned_benefit_ms = std::max(1e-9, raw_benefit_ms - pin_amort_ms);
             c.arena_group = -1;  // contiguous KV plane (outside per-layer packed expert arenas)
@@ -1767,6 +1810,16 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
             const double plane_b_per_tok = double(obj.bytes) / double(kv_cap_tokens);
             b = std::min<uint64_t>(
                 obj.bytes, uint64_t(std::llround(double(sel_tokens_one) * plane_b_per_tok * double(dec_rows))));
+          } else if (kind == ObjectKind::kv_exact && obj.owner.kind == OwnerKind::visit &&
+                     native_visits.count(obj.owner.index) != 0 && kv_cap_tokens > 0) {
+            // Native indexer (e.g. QSA) always selects sparse top-K tokens at active_ctx even when the physical
+            // demand-paged span extends to bucket_end.
+            const interfaces::KvIndexerSpec* nidx = m.kv_indexer_of(m.steps[s]);
+            if (nidx && nidx->native && nidx->valid()) {
+              const int64_t read_toks = std::min<int64_t>(active_ctx, nidx->rows_read_tokens(active_ctx, dec_rows));
+              const double plane_b_per_tok = double(obj.bytes) / double(kv_cap_tokens);
+              b = std::min<uint64_t>(u.bytes, uint64_t(std::llround(double(read_toks) * plane_b_per_tok)));
+            }
           }
           if (locs[size_t(u.object)] == ObjectLocation::host_compute) {
             cpu_cold_bytes += b;
@@ -1846,7 +1899,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
   // grows (the most any solve asked), each solve packs less, and a candidate whose pool fits but not with its stage
   // after the last is refused rather than admitted past the budget.  A pool past the budget on its own is the solve's
   // as before (the stage does not decide it); nothing changes for a plan with no pageable group or no device limit.
-  auto solve_staged = [&](bool use_indexed) -> SteadyCandidate {
+  auto solve_staged = [&](bool use_indexed, bool native_kv_host = false) -> SteadyCandidate {
     constexpr int kStageSolves = 4;
     const uint64_t budget = home_given.device_bytes;
     const auto stage_of = [](const SteadyCandidate& c) { return c.plan.walk_result.pageable_stage_bytes; };
@@ -1855,14 +1908,14 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       return c.plan.ok && stage_of(c) > 0 && walk_device_need(c.plan.walk_result) > budget;
     };
     home_b = home_given;
-    SteadyCandidate c = solve_candidate(use_indexed);
+    SteadyCandidate c = solve_candidate(use_indexed, native_kv_host);
     if (unlimited_vram) return c;
     uint64_t reserve = 0;
     for (int i = 1; i < kStageSolves && over(c); ++i) {
       reserve = std::max(reserve, stage_of(c));
       if (reserve >= budget) break;
       home_b.device_bytes = budget - reserve;
-      SteadyCandidate again = solve_candidate(use_indexed);
+      SteadyCandidate again = solve_candidate(use_indexed, native_kv_host);
       home_b = home_given;
       if (!again.plan.ok) break;  // keep the last solve that placed the layout
       c = std::move(again);
@@ -1902,11 +1955,18 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     winner = solve_staged(/*use_indexed=*/true);
     if (!winner.plan.ok) winner = solve_staged(/*use_indexed=*/false);
   } else {
-    SteadyCandidate exact = solve_staged(/*use_indexed=*/false);
+    SteadyCandidate exact = solve_staged(/*use_indexed=*/false, /*native_kv_host=*/false);
+    auto indexed_fits_host = [&](const UnifiedPlan& p) {
+      if (!p.ok) return false;
+      if (home_b.pinned_bytes > 0 && p.walk_result.host_peak_bytes > home_b.pinned_bytes) return false;
+      const uint64_t ram = p.walk_result.host_peak_bytes + p.walk_result.private_pageable_bytes;
+      if (home_b.ram_bytes > 0 && ram > home_b.ram_bytes) return false;
+      return true;
+    };
     // Dual Shadow Price lambda(V) trigger (zero magic thresholds, fully indexer-agnostic via KvIndexerSpec):
     // Evaluate Indexed whenever Exact failed/spilled KV, Indexed is already active, or the VRAM freed by switching
-    // global KV to compressed draft (valued at the DP dual shadow price lambda(V)!) plus HBM KV scan time exceeds
-    // the KV indexer's fixed scan floor.
+    // global KV to compressed draft (or pinned zero-copy for native QSA indexers) valued at DP dual shadow price
+    // lambda(V) plus HBM KV scan time exceeds the KV indexer's fixed scan floor.
     const uint64_t kv_vram_freed =
         (exact.global_kv_bytes > exact.global_draft_bytes) ? (exact.global_kv_bytes - exact.global_draft_bytes) : 0ull;
     const double shadow_vram_gain_ms =
@@ -1930,21 +1990,45 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     // overflows VRAM. At >= min_quality_ctx (or when Exact spills KV), DP dual shadow price lambda(V) + HBM KV
     // read cost vs indexer scan floor drives Indexed evaluation cleanly for any KV indexing scheme!
     const int64_t min_quality_ctx = std::max<int64_t>(top_idx_spec.min_quality_ctx, 0);
-    const bool eval_indexed =
+    const bool eval_strata =
         can_indexed && (!exact.plan.ok || exact.any_kv_demoted || req.state.active_kv_indexed ||
                         (active_ctx >= min_quality_ctx &&
                          (shadow_vram_gain_ms + exact_kv_hbm_ms > index_scan_floor_ms)));
-    if (!eval_indexed) {
+    const bool eval_native_host =
+        !paged_kv_off && !force_exact && !eval_strata && exact.has_native_indexer &&
+        (!exact.plan.ok || exact.any_kv_demoted || exact.prev_native_kv_on_host || shadow_vram_gain_ms > 0.0);
+    if (!eval_strata && !eval_native_host) {
       winner = std::move(exact);
+    } else if (eval_native_host) {
+      SteadyCandidate hosted = solve_staged(/*use_indexed=*/false, /*native_kv_host=*/true);
+      if (!exact.plan.ok && hosted.plan.ok && indexed_fits_host(hosted.plan)) {
+        winner = std::move(hosted);
+      } else if (!hosted.plan.ok || !indexed_fits_host(hosted.plan)) {
+        winner = std::move(exact);
+      } else if (exact.any_kv_demoted) {
+        winner = std::move(hosted);
+      } else if (req.speeds && req.speeds->valid() && exact.plan.exec_ms > 0.0 && hosted.plan.exec_ms > 0.0) {
+        bool pick_hosted = (hosted.plan.exec_ms < exact.plan.exec_ms);
+        if (req.state.active_phase == 1 && pick_hosted != exact.prev_native_kv_on_host) {
+          const uint64_t live_kv_bytes = kv_vram_freed;
+          const uint64_t gran =
+              (req.speeds->vmm && req.speeds->vmm->granule_bytes > 0) ? req.speeds->vmm->granule_bytes : (2ull << 20);
+          TransitionBytes tr{};
+          tr.h2d_pinned_bytes = live_kv_bytes;
+          tr.d2h_bytes = live_kv_bytes;
+          tr.vmm_granules = (live_kv_bytes > 0 && gran > 0) ? ((live_kv_bytes + gran - 1) / gran) : 0;
+          const double switch_ms = req.speeds->price_transition_ms(tr);
+          const double gain_per_round_ms = std::fabs(exact.plan.exec_ms - hosted.plan.exec_ms);
+          if (gain_per_round_ms * double(amort.kv_switch_rounds) <= switch_ms) {
+            pick_hosted = exact.prev_native_kv_on_host;
+          }
+        }
+        winner = pick_hosted ? std::move(hosted) : std::move(exact);
+      } else {
+        winner = std::move(exact);
+      }
     } else {
-      SteadyCandidate indexed = solve_staged(/*use_indexed=*/true);
-      auto indexed_fits_host = [&](const UnifiedPlan& p) {
-        if (!p.ok) return false;
-        if (home_b.pinned_bytes > 0 && p.walk_result.host_peak_bytes > home_b.pinned_bytes) return false;
-        const uint64_t ram = p.walk_result.host_peak_bytes + p.walk_result.private_pageable_bytes;
-        if (home_b.ram_bytes > 0 && ram > home_b.ram_bytes) return false;
-        return true;
-      };
+      SteadyCandidate indexed = solve_staged(/*use_indexed=*/true, /*native_kv_host=*/false);
       if (!exact.plan.ok && indexed.plan.ok) {
         winner = std::move(indexed);
       } else if (!indexed.plan.ok || (!exact.any_kv_demoted && !indexed_fits_host(indexed.plan))) {
@@ -2639,11 +2723,13 @@ UnifiedPlan UnifiedPlanner::plan(const PlanRequest& req) {
       g_act_slope = std::max(0.0, (act_hi - act_lo) / dr);
       g_act_base = std::max(0.0, act_lo - g_act_slope * double(r_lo));
 
+      const uint64_t rank_gran = held_granule_of(req.state);
       for (const auto& o : m_hi.objects) {
         const uint64_t k = object_key_of(o);
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          g_kv_all_bytes += o.bytes;
-          if (decode_plan.resident_keys.count(k) == 0) g_kv_non_res_bytes += o.bytes;
+          const uint64_t kv_b = active_state_committed_bytes(m_hi, o.id, rank_gran);
+          g_kv_all_bytes += kv_b;
+          if (decode_plan.resident_keys.count(k) == 0) g_kv_non_res_bytes += kv_b;
           continue;
         }
         if (!is_weight_kind(o.kind)) continue;

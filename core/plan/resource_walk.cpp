@@ -417,24 +417,6 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
     return !plan.host_pageable.empty() && plan.host_pageable[id] != 0;
   };
-  for (const ResourceObject& o : m.objects) {
-    if (plan.keep[size_t(o.id)] == Keep::resident) {
-      r.resident_bytes += o.bytes;
-      for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, o.bytes);
-      // True single-copy ownership: a Keep::resident object with OwnershipPolicy::single_copy occupies 0 bytes in
-      // host RAM during this phase (moved back to host via D2H only on phase-boundary eviction). Legacy double-copy
-      // plans without OwnershipPolicy::single_copy still charge moves_off_device_in_other_phase.
-      const bool single_copy =
-          !plan.ownership.empty() && plan.ownership[size_t(o.id)] == OwnershipPolicy::single_copy;
-      if (!single_copy && !plan.moves_off_device_in_other_phase.empty() &&
-          plan.moves_off_device_in_other_phase[size_t(o.id)] != 0) {
-        needs_host[size_t(o.id)] = 1;
-        r.other_phase_host_bytes += o.bytes;
-      }
-    } else if (plan.keep[size_t(o.id)] == Keep::host_read) {
-      needs_host[size_t(o.id)] = 1;
-    }
-  }
 
   using Interval = std::pair<uint64_t, uint64_t>;  // [begin, end)
   const auto merge_into = [](std::vector<Interval>& xs, uint64_t begin, uint64_t end) {
@@ -450,6 +432,88 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
     xs = std::move(merged);
   };
+  auto granule_union_bytes = [&](const std::vector<Interval>& ivs, uint64_t g, uint64_t cap) -> uint64_t {
+    uint64_t touched = 0;
+    if (g > 0 && cap >= g) {
+      std::vector<Interval> g_ivs;
+      for (const Interval& iv : ivs) {
+        if (iv.second <= iv.first) continue;
+        const uint64_t glo = (iv.first / g) * g;
+        const uint64_t ghi = ((iv.second + g - 1) / g) * g;
+        merge_into(g_ivs, glo, ghi);
+      }
+      for (const Interval& iv : g_ivs) touched += iv.second - iv.first;
+    } else {
+      for (const Interval& iv : ivs) touched += iv.second - iv.first;
+    }
+    return std::min(cap, touched);
+  };
+
+  // Persistent non-weight state objects (kv_exact, kv_draft, recurrent_state) reserve full kv_cap VA but commit
+  // physical device/host granules only for the active byte spans touched by manifest steps.
+  std::vector<std::vector<Interval>> active_state_ivs(m.objects.size());
+  std::vector<uint8_t> active_state_partial(m.objects.size(), 0);
+  auto collect_piece_uses = [&](int oid, const std::vector<PieceUse>& uses) {
+    const uint64_t cap = m.objects[size_t(oid)].bytes;
+    auto& dst = active_state_ivs[size_t(oid)];
+    for (const PieceUse& pu : uses) {
+      if (!pu.sub_ranges.empty()) {
+        for (const SubUseRange& sr : pu.sub_ranges) {
+          if (sr.r_end > sr.r_begin) merge_into(dst, sr.r_begin, std::min(sr.r_end, cap));
+          if (sr.has_write && sr.w_end > sr.w_begin) merge_into(dst, sr.w_begin, std::min(sr.w_end, cap));
+        }
+      } else {
+        if (pu.read_end > pu.read_begin) merge_into(dst, pu.read_begin, std::min(pu.read_end, cap));
+        if (pu.has_write && pu.write_end > pu.write_begin) merge_into(dst, pu.write_begin, std::min(pu.write_end, cap));
+      }
+    }
+  };
+  for (const ResourceObject& o : m.objects) {
+    if (!o.persistent || is_weight_kind(o.kind) || o.bytes == 0) continue;
+    if (!slice0_pieces[size_t(o.id)].empty()) collect_piece_uses(o.id, slice0_pieces[size_t(o.id)]);
+    if (!extra_pieces.empty()) {
+      for (auto it = extra_pieces.lower_bound({o.id, 1}); it != extra_pieces.end() && it->first.first == o.id; ++it) {
+        collect_piece_uses(o.id, it->second);
+      }
+    }
+    const auto& ivs = active_state_ivs[size_t(o.id)];
+    if (!ivs.empty() && !(ivs.size() == 1 && ivs[0].first == 0 && ivs[0].second >= o.bytes)) {
+      active_state_partial[size_t(o.id)] = 1;
+    }
+  }
+
+  for (const ResourceObject& o : m.objects) {
+    const size_t id = size_t(o.id);
+    if (plan.keep[id] == Keep::resident) {
+      uint64_t res_b = o.bytes;
+      if (active_state_partial[id]) {
+        res_b = 0;
+        for (const Interval& iv : active_state_ivs[id]) {
+          res_b += iv.second - iv.first;
+          r.resident_spans.push_back({o.id, 0, iv.second - iv.first, iv.first});
+        }
+      }
+      r.resident_bytes += res_b;
+      for (size_t s = 0; s < n; ++s) item(int(s), o.id, 0, Keep::resident, false, res_b);
+      // True single-copy ownership: a Keep::resident object with OwnershipPolicy::single_copy occupies 0 bytes in
+      // host RAM during this phase (moved back to host via D2H only on phase-boundary eviction). Legacy double-copy
+      // plans without OwnershipPolicy::single_copy still charge moves_off_device_in_other_phase.
+      const bool single_copy =
+          !plan.ownership.empty() && plan.ownership[id] == OwnershipPolicy::single_copy;
+      if (!single_copy && !plan.moves_off_device_in_other_phase.empty() &&
+          plan.moves_off_device_in_other_phase[id] != 0) {
+        needs_host[id] = 1;
+        r.other_phase_host_bytes += res_b;
+      }
+    } else if (plan.keep[id] == Keep::host_read) {
+      needs_host[id] = 1;
+      if (active_state_partial[id]) {
+        for (const Interval& iv : active_state_ivs[id]) {
+          r.resident_spans.push_back({o.id, 0, iv.second - iv.first, iv.first});
+        }
+      }
+    }
+  }
   std::vector<std::vector<Interval>> host_touched_intervals(m.objects.size());
 
   auto process_piece = [&](std::pair<int, int> key, const std::vector<PieceUse>& uses) {
@@ -973,26 +1037,16 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     const uint64_t host_gran = options.vmm.has_value() ? options.vmm->granule_bytes : options.held_granule_bytes;
     for (const ResourceObject& o : m.objects) {
       if (!needs_host[size_t(o.id)] || o.bytes == 0 || n == 0) continue;
-      // Persistent streamed objects (e.g. 1M FP8 kv_exact during a 16K prefill) only commit the sparse host
-      // granules actually pulled or written back (matching ObjectTable::ensure_host_backing_range), rather than
-      // full max_ctx VA capacity. Weights, Keep::host_read objects, and non-persistent buffers keep full o.bytes.
+      // Persistent state objects (e.g. 262K/1M kv_exact or kv_draft during a 32K prefill/decode) only commit
+      // the sparse host granules actually touched (matching ObjectTable::ensure_host_backing_range) across ALL
+      // placements (streamed, host_read, and resident host mirrors), rather than full max_ctx VA capacity.
       uint64_t obj_host_bytes = o.bytes;
-      if (plan.keep[size_t(o.id)] == Keep::streamed && o.persistent && !is_weight_kind(o.kind) &&
-          !host_touched_intervals[size_t(o.id)].empty()) {
-        uint64_t touched = 0;
-        if (host_gran > 0 && o.bytes >= host_gran) {
-          std::vector<Interval> g_ivs;
-          for (const Interval& iv : host_touched_intervals[size_t(o.id)]) {
-            if (iv.second <= iv.first) continue;
-            const uint64_t glo = (iv.first / host_gran) * host_gran;
-            const uint64_t ghi = ((iv.second + host_gran - 1) / host_gran) * host_gran;
-            merge_into(g_ivs, glo, ghi);
-          }
-          for (const Interval& iv : g_ivs) touched += iv.second - iv.first;
-        } else {
-          for (const Interval& iv : host_touched_intervals[size_t(o.id)]) touched += iv.second - iv.first;
+      if (o.persistent && !is_weight_kind(o.kind)) {
+        if (plan.keep[size_t(o.id)] == Keep::streamed && !host_touched_intervals[size_t(o.id)].empty()) {
+          obj_host_bytes = granule_union_bytes(host_touched_intervals[size_t(o.id)], host_gran, o.bytes);
+        } else if (active_state_partial[size_t(o.id)]) {
+          obj_host_bytes = granule_union_bytes(active_state_ivs[size_t(o.id)], host_gran, o.bytes);
         }
-        obj_host_bytes = std::min(o.bytes, touched);
       }
       r.host_bytes_ever_needed += obj_host_bytes;
       const bool pageable = is_obj_pageable(size_t(o.id));
@@ -1159,6 +1213,10 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     if (plan.keep[size_t(o.id)] == Keep::resident && o.bytes > 0) {
       if (is_packed_pool_weight(o)) {
         packed_res_weights_bytes = ((packed_res_weights_bytes + 255ull) & ~255ull) + o.bytes;
+      } else if (active_state_partial[size_t(o.id)]) {
+        for (const Interval& iv : active_state_ivs[size_t(o.id)]) {
+          held_add(o.id, iv.first, iv.second - iv.first);
+        }
       } else {
         held_add(o.id, 0, o.bytes);
       }
@@ -1323,6 +1381,68 @@ WalkResult walk(const ResourceManifest& m, const WalkPlan& plan, const WalkOptio
     }
   }
   return r;
+}
+
+std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const ResourceManifest& manifest, int obj_id) {
+  if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return {};
+  const ResourceObject& o = manifest.objects[size_t(obj_id)];
+  const bool is_w = o.kind == ObjectKind::dense_weights || o.kind == ObjectKind::expert_group ||
+                    o.kind == ObjectKind::embed_weights || o.kind == ObjectKind::head_weights ||
+                    o.kind == ObjectKind::drafter_weights;
+  if (!o.persistent || is_w || o.bytes == 0) return {};
+  std::vector<std::pair<uint64_t, uint64_t>> raw;
+  for (const auto& st : manifest.steps) {
+    for (const auto& u : st.uses) {
+      if (u.object != obj_id) continue;
+      if (u.bytes > 0 && u.offset < o.bytes) {
+        raw.push_back({u.offset, std::min(o.bytes, u.offset + u.bytes)});
+      }
+      if (writes(uint8_t(u.access))) {
+        const uint64_t wb = u.write_bytes ? u.write_bytes : u.bytes;
+        const uint64_t wo = (u.write_bytes == 0 && u.write_offset == 0) ? u.offset : u.write_offset;
+        if (wb > 0 && wo < o.bytes) {
+          raw.push_back({wo, std::min(o.bytes, wo + wb)});
+        }
+      }
+    }
+  }
+  if (raw.empty()) return {};
+  std::sort(raw.begin(), raw.end());
+  std::vector<std::pair<uint64_t, uint64_t>> merged;
+  for (const auto& iv : raw) {
+    if (iv.second <= iv.first) continue;
+    if (!merged.empty() && iv.first <= merged.back().second) {
+      merged.back().second = std::max(merged.back().second, iv.second);
+    } else {
+      merged.push_back(iv);
+    }
+  }
+  return merged;
+}
+
+uint64_t active_state_committed_bytes(const ResourceManifest& manifest, int obj_id, uint64_t granule_bytes) {
+  if (obj_id < 0 || size_t(obj_id) >= manifest.objects.size()) return 0;
+  const ResourceObject& o = manifest.objects[size_t(obj_id)];
+  const auto ivs = active_state_intervals(manifest, obj_id);
+  if (ivs.empty()) return o.bytes;
+  if (granule_bytes == 0 || o.bytes < granule_bytes) {
+    uint64_t sum = 0;
+    for (const auto& iv : ivs) sum += iv.second - iv.first;
+    return std::min(o.bytes, sum);
+  }
+  std::vector<std::pair<uint64_t, uint64_t>> g_ivs;
+  for (const auto& iv : ivs) {
+    const uint64_t glo = (iv.first / granule_bytes) * granule_bytes;
+    const uint64_t ghi = ((iv.second + granule_bytes - 1) / granule_bytes) * granule_bytes;
+    if (!g_ivs.empty() && glo <= g_ivs.back().second) {
+      g_ivs.back().second = std::max(g_ivs.back().second, ghi);
+    } else {
+      g_ivs.push_back({glo, ghi});
+    }
+  }
+  uint64_t sum = 0;
+  for (const auto& iv : g_ivs) sum += iv.second - iv.first;
+  return std::min(o.bytes, sum);
 }
 
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
@@ -1562,6 +1682,12 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
   }
   out.header.stage_before_first = out.stage_before_first.empty() ? nullptr : out.stage_before_first.data();
   out.header.n_stage_before_first = uint32_t(out.stage_before_first.size());
+  for (const auto& p : walk_result.resident_spans) {
+    out.resident_spans.push_back(make_plain_piece(p));
+  }
+  out.header.resident_spans = out.resident_spans.empty() ? nullptr : out.resident_spans.data();
+  out.header.n_resident_spans = uint32_t(out.resident_spans.size());
+  out.header.pad_abi115 = 0;
   out.header.stage_ahead = walk_plan ? walk_plan->stage_ahead : 0;
   out.header.stream_arena_bytes = (arena && arena->valid) ? arena->arena_bytes : 0;
   out.header.stream_arena_align = (arena && arena->valid) ? arena->alignment_bytes : kStreamArenaAlignBytes;
@@ -1647,9 +1773,23 @@ uint64_t simulate_flat_plan_held_peak(const flyx_resource_plan& plan, uint32_t a
     }
   };
 
+  std::unordered_map<int32_t, std::vector<flyx_res_piece>> res_spans_by_obj;
+  if (plan.resident_spans && plan.n_resident_spans > 0) {
+    for (uint32_t i = 0; i < plan.n_resident_spans; ++i) {
+      const auto& sp = plan.resident_spans[i];
+      if (sp.bytes > 0) res_spans_by_obj[sp.object].push_back(sp);
+    }
+  }
   for (uint32_t i = 0; i < plan.n_objects; ++i) {
     const auto& fo = plan.objects[i];
-    if (fo.resident != 0 && fo.bytes > 0) sim_add(int32_t(i), 0, fo.bytes, FLYX_RES_NO_ARENA_OFFSET, true);
+    if (fo.resident != 0 && fo.bytes > 0) {
+      const auto it = res_spans_by_obj.find(int32_t(i));
+      if (it != res_spans_by_obj.end()) {
+        for (const auto& sp : it->second) sim_add(int32_t(i), sp.offset, sp.bytes, FLYX_RES_NO_ARENA_OFFSET, true);
+      } else {
+        sim_add(int32_t(i), 0, fo.bytes, FLYX_RES_NO_ARENA_OFFSET, true);
+      }
+    }
   }
   for (uint32_t i = 0; i < plan.n_pull_before_first; ++i) {
     const auto& p = plan.pull_before_first[i];

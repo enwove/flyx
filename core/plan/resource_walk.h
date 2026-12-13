@@ -164,6 +164,9 @@ struct WalkResult {
   std::vector<StepWalk> steps;
   std::vector<Piece> pull_before_first;  // the first step's pieces: nothing runs before them
   std::vector<Piece> stage_before_first;  // pageable pieces to stage before the first pull (same timing as pull_before_first)
+  // Sparse active byte spans for Keep::resident and Keep::host_read persistent state objects (kv_exact, kv_draft,
+  // recurrent_state) whose step uses cover a strict subset of [0, o.bytes). Empty for whole-object pins.
+  std::vector<Piece> resident_spans;
   double stage_ms_total = 0.0;
   uint64_t stage_ring_bytes = 0;  // pinned staging ring capacity covering peak live staged pieces and wrap; in pinned peak
   uint64_t pageable_bytes = 0;          // whole-object bytes whose host copies live in pageable RAM (total logical bytes)
@@ -203,6 +206,15 @@ struct WalkResult {
 
 WalkResult walk(const interfaces::ResourceManifest& manifest, const WalkPlan& plan, const WalkOptions& options = {});
 
+// Sorted, merged union of read/write byte intervals touched by manifest.steps for object `obj_id` (clamped to
+// [0, o.bytes)). Empty when the object is not persistent non-weight state or has no uses in manifest.steps.
+std::vector<std::pair<uint64_t, uint64_t>> active_state_intervals(const interfaces::ResourceManifest& manifest,
+                                                                  int obj_id);
+
+// Granule-rounded physical byte footprint of a persistent state object's active step-use intervals (clamped to
+// o.bytes); returns o.bytes when the object is a weight, non-persistent, or has no step uses.
+uint64_t active_state_committed_bytes(const interfaces::ResourceManifest& manifest, int obj_id, uint64_t granule_bytes);
+
 // Owning flat C-ABI representation of a manifest + walk result for flyx_backend_api::set_resource_plan (ABI 100).
 struct FlatResourcePlan {
   std::vector<std::string> names;
@@ -211,6 +223,7 @@ struct FlatResourcePlan {
   std::vector<flyx_res_piece> pull_before_first;
   std::vector<flyx_res_piece> pieces;
   std::vector<flyx_res_piece> stage_before_first;
+  std::vector<flyx_res_piece> resident_spans;
   flyx_resource_plan header{};
 
   FlatResourcePlan() = default;
@@ -221,6 +234,7 @@ struct FlatResourcePlan {
         pull_before_first(o.pull_before_first),
         pieces(o.pieces),
         stage_before_first(o.stage_before_first),
+        resident_spans(o.resident_spans),
         header(o.header) {
     rebind_pointers();
   }
@@ -231,6 +245,7 @@ struct FlatResourcePlan {
         pull_before_first(std::move(o.pull_before_first)),
         pieces(std::move(o.pieces)),
         stage_before_first(std::move(o.stage_before_first)),
+        resident_spans(std::move(o.resident_spans)),
         header(o.header) {
     rebind_pointers();
   }
@@ -242,6 +257,7 @@ struct FlatResourcePlan {
     pull_before_first = o.pull_before_first;
     pieces = o.pieces;
     stage_before_first = o.stage_before_first;
+    resident_spans = o.resident_spans;
     header = o.header;
     rebind_pointers();
     return *this;
@@ -254,6 +270,7 @@ struct FlatResourcePlan {
     pull_before_first = std::move(o.pull_before_first);
     pieces = std::move(o.pieces);
     stage_before_first = std::move(o.stage_before_first);
+    resident_spans = std::move(o.resident_spans);
     header = o.header;
     rebind_pointers();
     return *this;
@@ -271,6 +288,8 @@ struct FlatResourcePlan {
     header.n_pieces = uint32_t(pieces.size());
     header.stage_before_first = stage_before_first.empty() ? nullptr : stage_before_first.data();
     header.n_stage_before_first = uint32_t(stage_before_first.size());
+    header.resident_spans = resident_spans.empty() ? nullptr : resident_spans.data();
+    header.n_resident_spans = uint32_t(resident_spans.size());
   }
 
   const flyx_resource_plan* c_plan() const { return &header; }

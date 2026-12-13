@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/paged/paged_runtime.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/runtime/vmm_demand.h"
 #include "core/interfaces/op_sizing.h"
 #include "flyx/gemm_tables.inc"
 #include "flyx/kv_storage.h"
@@ -25,7 +26,47 @@
 #include <algorithm>
 #include <cmath>
 
+void flyx_seq::DemandBufDeleter::operator()(flyx::cuda::VmmDemandBuf* p) const noexcept { delete p; }
+
 namespace flyx::cuda {
+
+void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream) {
+  if (!s || s->dry || s->demand_bufs.empty()) return;
+  const int64_t pos_end = std::max<int64_t>(active_end, 1);
+  for (auto& d : s->demand_bufs) {
+    if (!d.buf || d.elem_stride == 0 || d.max_slots <= 0) continue;
+    const int64_t slots =
+        std::min<int64_t>(d.max_slots, (pos_end + d.group - 1) / d.group + int64_t(d.pad_slots));
+    d.buf->ensure(size_t(slots) * d.elem_stride, d.zero_on_grow ? stream : nullptr);
+  }
+}
+
+bool would_shrink_seq_demand_buffers(const flyx_seq* s, int64_t active_pos) {
+  if (!s || s->dry || s->demand_bufs.empty()) return false;
+  for (const auto& d : s->demand_bufs) {
+    if (!d.buf || d.elem_stride == 0 || d.max_slots <= 0) continue;
+    const int64_t keep_slots =
+        active_pos <= 0 ? 0
+                        : std::min<int64_t>(d.max_slots,
+                                            (active_pos + d.group - 1) / d.group + int64_t(d.pad_slots));
+    if (d.buf->would_shrink(size_t(keep_slots) * d.elem_stride)) return true;
+  }
+  return false;
+}
+
+bool shrink_seq_demand_buffers(flyx_seq* s, int64_t active_pos) {
+  if (!s || s->dry || s->demand_bufs.empty()) return false;
+  bool any = false;
+  for (auto& d : s->demand_bufs) {
+    if (!d.buf || d.elem_stride == 0 || d.max_slots <= 0) continue;
+    const int64_t keep_slots =
+        active_pos <= 0 ? 0
+                        : std::min<int64_t>(d.max_slots,
+                                            (active_pos + d.group - 1) / d.group + int64_t(d.pad_slots));
+    if (d.buf->shrink(size_t(keep_slots) * d.elem_stride)) any = true;
+  }
+  return any;
+}
 
 namespace {
 // A bound MoE block of MXFP4 pass experts (mxfp4_pass_moe as bind leaves it): gpt-oss's clamped SwiGLU, gate|up (one
@@ -2137,6 +2178,17 @@ bool qsa_hosted(const flyx_bmodel* m, const flyx_seq* s, const QsaShape& q, int 
   return m->opt.qsa_host == 1 || (dp >= 0 && dp < s->max_ctx);
 }
 
+// In auto mode (qsa_host != 1), a single-layer target QSA cache covered by paged ObjectTable kv_exact objects
+// stays on paged KV slots so UnifiedPlanner places it in Keep::resident or pinned Keep::host_read with demand paging,
+// avoiding the legacy upfront full-cap QsaCache host allocation. Explicit qsa_host=1 keeps the legacy QsaCache path.
+bool qsa_uses_paged(const flyx_bmodel* m, const flyx_seq* s, int kv_idx, int paged_v) {
+  if (!m || !s || !s->allow_paged_kv || m->opt.qsa_host == 1 || !m->paged) return false;
+  if (kv_idx < 0 || size_t(kv_idx) >= m->states.kv.size() || paged_v < 0) return false;
+  const KvSpec& k = m->states.kv[size_t(kv_idx)];
+  if (k.draft || k.layers != 1) return false;
+  return paged::has_paged_kv_visit(m, paged_v);
+}
+
 // Whether strata attention's kernels take every attention block that reads a cache in tiers, at `bits` bits (none
 // with sinks, which the low-bit copy's kernels do not take, nor with rotary factors of its own, AttnBlock::rope:
 // proportional rotary, behind which no low-bit copy has been read).
@@ -3178,7 +3230,8 @@ size_t checkpoint_slot_bytes(const flyx_bmodel* m, const flyx_seq* s) {
       // sequence's scalar (the least of the tiered caches' parts), which can leave a hosted QSA cache's window out
       // (ensure_checkpoint_slot then refuses the checkpoint) or count one kept on the device.
       const int dp = paged::cache_device_positions(s->device_positions_per_cache, ord_i, s->device_positions, s->cap);
-      if (qsa_hosted(m, s, qs, dp) && qsa_store_packed(mode)) {
+      const int v_idx = ckpt_kv_visit[i] >= 0 ? ckpt_kv_visit[i] : ord_i;
+      if (!qsa_uses_paged(m, s, int(i), v_idx) && qsa_hosted(m, s, qs, dp) && qsa_store_packed(mode)) {
         const size_t heads = size_mul(size_t(qs.keep * qs.group), size_t(k.nkv));
         add(size_mul(size_mul(heads, size_t(k.hd)), k.fp8 ? 1 : sizeof(kv16)), 2);
         if (k.fp8) add(size_mul(heads, sizeof(float)), 2);
@@ -3399,7 +3452,9 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         const int kv_idx = kv;
         const QsaShape qs = k.sparse ? qsa_shape(m, kv_idx) : QsaShape{};
         ++kv;
-        if (qsa_hosted(m, s, qs, cache_dev_pos[size_t(kv_idx)])) {
+        const int paged_v_i =
+            kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
+        if (!qsa_uses_paged(m, s, kv_idx, paged_v_i) && qsa_hosted(m, s, qs, cache_dev_pos[size_t(kv_idx)])) {
           // The home below allocates exactly these parts (qsa_home_bytes): its own ledger, never a pageable tier.
           const int store = qsa_store_resolve(m->opt.qsa_host_store, k.hd, k.fp8);
           prio1_base += paged::qsa_home_bytes(s->cap, qsa_host_k_row(store, k.nkv, k.hd, k.fp8),
@@ -3487,6 +3542,29 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     }
   if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
   s->ring_snap_cap = std::max(s->pass_cap, m->prefill_launch_rows);
+  const size_t demand_gran = vmm_supported() ? vmm_granularity() : 0;
+  auto alloc_demand_dev = [&](size_t elem_stride, int64_t max_slots, int group, int pad_slots,
+                              bool zero_on_grow, const char* audit_name) -> void* {
+    const size_t total = size_mul(size_t(max_slots), elem_stride);
+    if (!vmm_supported() || s->capture_only || demand_gran == 0 || total <= demand_gran) {
+      return s->alloc<uint8_t>(total);
+    }
+    if (s->dry) {
+      s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(total));
+      return reinterpret_cast<void*>(uintptr_t(256));
+    }
+    flyx_seq::DemandBufEntry entry;
+    entry.buf.reset(new VmmDemandBuf());
+    void* ptr = entry.buf->reserve(/*device=*/-1, total, &const_cast<flyx_bmodel*>(m)->seq_demand_dev_bytes,
+                                   audit_name);
+    entry.elem_stride = elem_stride;
+    entry.max_slots = max_slots;
+    entry.group = std::max(1, group);
+    entry.pad_slots = pad_slots;
+    entry.zero_on_grow = zero_on_grow;
+    s->demand_bufs.push_back(std::move(entry));
+    return ptr;
+  };
   const int index_prec = m->opt.kernels.index_prec;
   for (const IndexSpec& ix : m->states.index) {
     IndexBuf ib;
@@ -3502,12 +3580,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // A snapshot must still be able to read the start of its incomplete group after a temporary pass ends.
     if (ib.group > 1) s->ring_snap_cap = std::min(s->ring_snap_cap, ib.raw_ring - (ib.group - 1));
     if (ib.prec == kIndexFp8) {
-      ib.groups = s->alloc<uint8_t>(size_t(ib.max_groups) * ib.dim);
-      ib.group_scales = s->alloc<float>(size_t(ib.max_groups));
+      ib.groups = alloc_demand_dev(size_t(ib.dim), ib.max_groups, ib.group, /*pad_slots=*/1,
+                                   /*zero_on_grow=*/true, "qsa index groups");
+      ib.group_scales = static_cast<float*>(
+          alloc_demand_dev(sizeof(float), ib.max_groups, ib.group, /*pad_slots=*/1,
+                           /*zero_on_grow=*/true, "qsa index scales"));
     } else if (ib.prec == kIndexFp16) {
-      ib.groups = s->alloc<kv16>(size_t(ib.max_groups) * ib.dim);
+      ib.groups = alloc_demand_dev(size_t(ib.dim) * sizeof(kv16), ib.max_groups, ib.group, /*pad_slots=*/1,
+                                   /*zero_on_grow=*/true, "qsa index groups");
     } else {
-      ib.groups = s->alloc<float>(size_t(ib.max_groups) * ib.dim);
+      ib.groups = alloc_demand_dev(size_t(ib.dim) * sizeof(float), ib.max_groups, ib.group, /*pad_slots=*/1,
+                                   /*zero_on_grow=*/true, "qsa index groups");
     }
     ib.raw = s->alloc<float>(size_t(ib.raw_ring) * (ib.dim + 3));
     s->index_bufs.push_back(ib);
@@ -3612,7 +3695,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     const int kv_idx = int(s->kv.size());
     const int cache_dp = cache_dev_pos[size_t(kv_idx)];
     const QsaShape qs = k.sparse ? qsa_shape(m, kv_idx) : QsaShape{};
-    const bool qsa = qsa_hosted(m, s, qs, cache_dp);
+    const int paged_v = kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
+    const bool qsa = !qsa_uses_paged(m, s, kv_idx, paged_v) && qsa_hosted(m, s, qs, cache_dp);
     if (qsa) {
       QsaCache& c = b.qsa;
       c.group = qs.group;
@@ -3654,7 +3738,6 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
     // Class 2 (paged K/V): a target visit's planes are ObjectTable objects (bind_kv.h); the cache's
     // pointers are their fixed VAs and the walk's lists map them per step. A cache the manifest does
     // not cover (a drafter's, a QSA cache's cells, a strata copy's host tiers) keeps its allocation.
-    const int paged_v = kv_visit[size_t(kv_idx)] >= 0 ? kv_visit[size_t(kv_idx)] : target_ord_of[size_t(kv_idx)];
     // slot_eligible: the one rule whether the cache binds the slots' planes, which seq_kv_geometry reports (kv_home).
     const bool slot_eligible = s->allow_paged_kv && !qsa && !mtp.on && !k.draft && k.layers == 1 &&
                                !(tiered_cache(m, k) && (strata || (cache_dp >= 0 && cache_dp < s->cap)));
@@ -3782,8 +3865,18 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         }
       }
     } else {
-      b.k = s->alloc<uint8_t>(n * elem);
-      b.v = s->alloc<uint8_t>(n * elem);
+      const bool linear_demand =
+          (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa && s->dv.s0 < 0);
+      const size_t plane_row = size_t(k.nkv) * size_t(k.hd) * elem;
+      if (linear_demand) {
+        b.k = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/0, /*zero_on_grow=*/false,
+                               "linear kv K");
+        b.v = alloc_demand_dev(plane_row, positions, /*group=*/1, /*pad_slots=*/0, /*zero_on_grow=*/false,
+                               "linear kv V");
+      } else {
+        b.k = s->alloc<uint8_t>(n * elem);
+        b.v = s->alloc<uint8_t>(n * elem);
+      }
     }
     b.nkv = k.nkv;
     if (k.fp8 && b.pageable) {  // GPU scales for [0, device_positions) + tail ring; [device_positions, cap) in pageable RAM
@@ -3807,8 +3900,17 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
         s->dry_bytes = size_add(s->dry_bytes, checkpoint_align(scale_bytes));
       }
     } else if (k.fp8) {
-      b.ks = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
-      b.vs = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
+      const bool linear_demand =
+          (k.layers == 1 && positions == s->cap && !b.swa_ring && !b.ring && !qsa && s->dv.s0 < 0);
+      if (linear_demand) {
+        b.ks = static_cast<float*>(alloc_demand_dev(size_t(k.nkv) * sizeof(float), positions, /*group=*/1,
+                                                    /*pad_slots=*/0, /*zero_on_grow=*/false, "linear kv K scales"));
+        b.vs = static_cast<float*>(alloc_demand_dev(size_t(k.nkv) * sizeof(float), positions, /*group=*/1,
+                                                    /*pad_slots=*/0, /*zero_on_grow=*/false, "linear kv V scales"));
+      } else {
+        b.ks = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
+        b.vs = s->alloc<float>(size_t(k.layers) * positions * k.nkv);
+      }
     }
     if (qsa) {  // every position in host memory, and the cache's bookkeeping (qsa_cache.cu)
       QsaCache& c = b.qsa;
@@ -4669,6 +4771,11 @@ void seq_free(flyx_seq* s) {
             if (bm->paged->direct_seq() == s) {
               bm->paged->release_direct_kv_holds();
               bm->paged->device_pool().trim(0);
+            }
+            if (owned && bm->paged->has_plan() && !bm->paged->executor().in_pass()) {
+              if (paged::trim_paged_kv_tail(bm, s, 0)) {
+                bm->paged->device_pool().trim(0);
+              }
             }
           } catch (const std::exception& e) {
             // Let go, as the rest here (seq_free runs in destructors); holds left in place are the next owner's.

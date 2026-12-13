@@ -850,7 +850,9 @@ void test_stay_carries_manifest() {
 void test_stay_trim_pinned_limit() {
   Rig rig(0, 38);
   rig.req.state.decode_budgets = ample();
-  rig.req.state.budgets.device_bytes = 78 * kMiB;
+  // 48 MiB weights + 4 MiB demand-paged active KV (2 visits x 2 MiB granule for 38 tokens) = 52 MiB > 50 MiB,
+  // so evicting 1 expert (8 MiB) fits both device (44 MiB <= 50 MiB) and pinned (8 MiB <= 12 MiB) budgets.
+  rig.req.state.budgets.device_bytes = 50 * kMiB;
   rig.req.state.budgets.pinned_bytes = 12 * kMiB;
   const auto p = UnifiedPlanner().plan(rig.req);
   check(p.ok, "a small trim fits both device and pinned budgets");
@@ -1827,6 +1829,158 @@ void test_weights_on_disk_zero_move_in_and_cache_key() {
         "cached weights_on_disk=true plan preserves zero move-in cost");
 }
 
+// Native KvIndexerSpec (QSA) unification + demand-paged active KV sizing in solve_decode_layout:
+// 1) A 1M-capacity native-indexed model at active_ctx=32K bills only active bucket KV (~36K tokens), not 1M.
+// 2) Under tight VRAM where hot MoE experts yield higher ms/byte than keeping sparse QSA KV in VRAM, the
+//    planner places native QSA kv_exact in pinned Keep::host_read (NEVER pageable even under tight pinned budget).
+// 3) Under ample VRAM, native QSA kv_exact stays Keep::resident.
+void test_native_kv_indexer_qsa_unification_and_demand_paging() {
+  constexpr int64_t kCap1M = 1048576;
+  constexpr uint64_t kPlaneRow = 1024;  // 1 KiB/tok per plane -> 1 GiB/plane at 1M, 36 MiB/plane at 36K bucket
+  auto qsa_manifest = [](const ManifestRequest& mr) {
+    ResourceManifest m;
+    m.visits = 2;
+    const int rows = std::max(1, mr.rows);
+    const int64_t pos = std::max<int64_t>(mr.pos_begin, 0);
+    const int64_t active = std::min<int64_t>(kCap1M, std::max<int64_t>(pos + rows, 1));
+    auto add = [&](const char* name, ObjectKind kind, interfaces::ObjectOwner owner, uint64_t bytes, int part = 0,
+                   double heat = 0.0) {
+      ResourceObject o;
+      o.name = name;
+      o.kind = kind;
+      o.owner = owner;
+      o.part = part;
+      o.scope = interfaces::default_object_scope(kind);
+      o.session_id = o.scope == interfaces::ObjectScope::session ? mr.session_id : 0;
+      o.bytes = bytes;
+      o.persistent = (kind == ObjectKind::kv_exact);
+      if (kind == ObjectKind::expert_group) {
+        o.expert_first = uint32_t(part);
+        o.expert_count = 1;
+        o.prior_heat = heat;
+      }
+      return m.add_object(std::move(o));
+    };
+    const int embed = add("embed", ObjectKind::embed_weights, {OwnerKind::model, 0}, 4 * kMiB);
+    const int head = add("head", ObjectKind::head_weights, {OwnerKind::model, 0}, 4 * kMiB);
+    int dense[2], exp[2][4], kv_k[2], kv_v[2];
+    for (int l = 0; l < 2; ++l) {
+      dense[l] = add("dense", ObjectKind::dense_weights, {OwnerKind::layer, l}, 4 * kMiB);
+      for (int e = 0; e < 4; ++e) {
+        exp[l][e] = add("exp", ObjectKind::expert_group, {OwnerKind::layer, l}, 32 * kMiB, e, 1.0);
+      }
+      kv_k[l] = add("kv_k", ObjectKind::kv_exact, {OwnerKind::visit, l}, uint64_t(kCap1M) * kPlaneRow, 0);
+      kv_v[l] = add("kv_v", ObjectKind::kv_exact, {OwnerKind::visit, l}, uint64_t(kCap1M) * kPlaneRow, 1);
+    }
+    ResourceStep se;
+    se.kind = StepKind::embed;
+    se.name = "embed";
+    se.rows = rows;
+    se.uses.push_back(StepUse{embed, 0, 4 * kMiB, Access::read});
+    m.steps.push_back(std::move(se));
+    interfaces::KvIndexerSpec qsa_idx;
+    qsa_idx.name = "qsa-test";
+    qsa_idx.bits_per_elem = 0;
+    qsa_idx.block_tokens = 4;
+    qsa_idx.keep_blocks = 64;  // sparse read: only 256 tokens/round (256 KiB/plane) vs 36 MiB active KV!
+    qsa_idx.native = true;
+    const int qsa_idx_id = int(m.kv_indexers.size());
+    m.kv_indexers.push_back(qsa_idx);
+    for (int l = 0; l < 2; ++l) {
+      ResourceStep sl;
+      sl.kind = StepKind::layer;
+      sl.name = "layer";
+      sl.visit = sl.physical_layer = l;
+      sl.rows = rows;
+      sl.uses.push_back(StepUse{dense[l], 0, 4 * kMiB, Access::read});
+      for (int e = 0; e < 4; ++e) sl.uses.push_back(StepUse{exp[l][e], 0, 32 * kMiB, Access::read});
+      sl.kv_indexer = qsa_idx_id;
+      const uint64_t sparse_read = uint64_t(qsa_idx.rows_read_tokens(active, rows)) * kPlaneRow;
+      StepUse uk{kv_k[l], 0, uint64_t(active) * kPlaneRow, Access::read_write, uint64_t(rows) * kPlaneRow, 0, 0,
+                 uint64_t(pos) * kPlaneRow};
+      uk.read_in_place_bytes = sparse_read;
+      StepUse uv{kv_v[l], 0, uint64_t(active) * kPlaneRow, Access::read_write, uint64_t(rows) * kPlaneRow, 0, 0,
+                 uint64_t(pos) * kPlaneRow};
+      uv.read_in_place_bytes = sparse_read;
+      sl.uses.push_back(uk);
+      sl.uses.push_back(uv);
+      m.steps.push_back(std::move(sl));
+    }
+    ResourceStep sh;
+    sh.kind = StepKind::head;
+    sh.name = "head";
+    sh.rows = 1;
+    sh.uses.push_back(StepUse{head, 0, 4 * kMiB, Access::read});
+    m.steps.push_back(std::move(sh));
+    return m;
+  };
+
+  HardwareSpeeds hw = test_speeds();
+  hw.host_read_bytes_per_ms = double(50 * kMiB);
+  hw.pcie_mapped_bytes_per_ms = double(50 * kMiB);
+  hw.pcie_h2d_bytes_per_ms = double(50 * kMiB);
+  hw.pcie_d2h_bytes_per_ms = double(50 * kMiB);
+  hw.gpu_hbm_bytes_per_ms = double(800 * kMiB);
+
+  PlanRequest req;
+  req.speeds = &hw;
+  req.build_manifest = qsa_manifest;
+  req.estimate_step_work = [](const ResourceManifest& m, int s, int rows, int64_t) {
+    StepWorkEstimate w;
+    w.launch_count = 1;
+    w.moe_top_k = 2;
+    w.compute_flops = double(rows) * 1e4;
+    (void)m;
+    (void)s;
+    return w;
+  };
+  req.work.rows = 1;
+  req.work.max_ctx = kCap1M;
+  req.work.is_decode_round = true;
+  req.work.session_id = kSession;
+  req.state.budgets.pinned_bytes = 512 * kMiB;
+  req.state.budgets.ram_bytes = 2048 * kMiB;
+  req.state.host_tiers_fixed = true;
+
+  // Tight VRAM = 280 MiB: total weights = 16 MiB dense/embed/head + 256 MiB experts = 272 MiB.
+  // Active KV at 32K (bucket 36K) = 4 planes * 36 MiB = 144 MiB (whereas full 1M KV would be 4,096 MiB!).
+  // Moving sparse QSA KV (only 1 MiB/round PCIe read) to pinned host_read fits ALL 8 hot experts (256 MiB) in VRAM!
+  req.state.budgets.device_bytes = 280 * kMiB;
+  UnifiedPlanner planner;
+  const UnifiedPlan p_tight = planner.solve_decode_layout(req, 32768);
+  check(p_tight.ok, "1M-cap QSA model plans cleanly at 32K active context under 280 MiB VRAM");
+  if (p_tight.ok && p_tight.manifest) {
+    int kv_host_pinned = 0, kv_pageable = 0, kv_res = 0;
+    for (const ResourceObject& o : p_tight.manifest->objects) {
+      if (o.kind != ObjectKind::kv_exact) continue;
+      const size_t id = size_t(o.id);
+      if (p_tight.walk_plan.keep[id] == Keep::host_read) {
+        if (id < p_tight.walk_plan.host_pageable.size() && p_tight.walk_plan.host_pageable[id]) ++kv_pageable;
+        else ++kv_host_pinned;
+      } else if (p_tight.walk_plan.keep[id] == Keep::resident) {
+        ++kv_res;
+      }
+    }
+    check(kv_host_pinned == 4 && kv_pageable == 0 && kv_res == 0,
+          "tight VRAM places all 4 native QSA kv_exact planes in pinned host_read (never pageable)");
+    check(p_tight.walk_result.host_peak_by_kind[size_t(ObjectKind::kv_exact)] < 200 * kMiB,
+          "pinned host_read QSA KV bills demand-paged 36K active bytes (~144 MiB), not 4 GiB 1M capacity");
+  }
+
+  // Ample VRAM = 1024 MiB: all weights (272 MiB) + active QSA KV (144 MiB) fit comfortably -> QSA KV stays resident.
+  req.state.budgets.device_bytes = 1024 * kMiB;
+  const UnifiedPlan p_ample = planner.solve_decode_layout(req, 32768);
+  check(p_ample.ok, "1M-cap QSA model plans cleanly under 1024 MiB VRAM");
+  if (p_ample.ok && p_ample.manifest) {
+    int kv_res = 0;
+    for (const ResourceObject& o : p_ample.manifest->objects) {
+      if (o.kind == ObjectKind::kv_exact && p_ample.walk_plan.keep[size_t(o.id)] == Keep::resident) ++kv_res;
+    }
+    check(kv_res == 4 && p_ample.held_peak_bytes < 512 * kMiB,
+          "ample VRAM keeps native QSA kv_exact resident with demand-paged active peak (< 512 MiB, not 4 GiB)");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char**) {
@@ -1851,5 +2005,6 @@ int main(int argc, char**) {
   test_prefill_policy_truncated_failure_not_proven();
   test_prefill_policy_wide_cache_keys();
   test_weights_on_disk_zero_move_in_and_cache_key();
+  test_native_kv_indexer_qsa_unification_and_demand_paging();
   return flyx::test::finish("unified_prefill_pricing_test");
 }

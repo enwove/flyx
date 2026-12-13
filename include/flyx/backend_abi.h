@@ -138,7 +138,12 @@ extern "C" {
 /* ABI 114: flyx_resource_plan::file_reads (appended): on a phase-2 publish alone, and for that call alone, the core's
  * reads of the model file (flyx_file_reads, ABI 84) the open was given, for the experts an expert_pack=publish open
  * deferred and this publish packs into their expert_group objects. */
-#define FLYX_BACKEND_ABI_VERSION 114u
+/* ABI 115: flyx_resource_plan::resident_spans / n_resident_spans (appended): sparse active byte ranges for
+ * Keep::resident and Keep::host_read persistent state objects (kv_exact, kv_draft, recurrent_state). Objects named
+ * here reserve their full max_bytes VA once and commit physical device/host pages only for the declared active spans
+ * (rounded to granules), growing on demand as sequence position advances and releasing tail granules on reset/cut.
+ * Objects absent from resident_spans keep whole-object [0, bytes) residency/host-backing. */
+#define FLYX_BACKEND_ABI_VERSION 115u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
 #if defined(_WIN32)
@@ -2343,6 +2348,12 @@ typedef struct {
    * Valid only while set_resource_plan runs: every ticket begun is ended before it returns, refused or not, and the
    * backend keeps neither the pointer nor a ticket past it.  The ABI 84 rules otherwise. */
   const flyx_file_reads* file_reads;
+  /* ABI 115: optional sparse active byte ranges for Keep::resident and Keep::host_read persistent state objects.
+   * When an object has one or more entries here, the backend maps/commits only those byte ranges (granule-rounded)
+   * onto its full max_bytes VA reservation instead of the whole [0, bytes) capacity. NULL/0 keeps whole-object. */
+  const flyx_res_piece* resident_spans;
+  uint32_t n_resident_spans;
+  uint32_t pad_abi115;
 } flyx_resource_plan;
 
 /* ABI 111: separated GPU compute, H2D/D2H copy, and CPU stage telemetry from the last paged pass. */

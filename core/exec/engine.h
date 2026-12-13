@@ -1820,6 +1820,7 @@ class Engine {
   plan::UnifiedPlanner unified_planner_;
   exec::PlanAllocator plan_allocator_;
   std::map<std::tuple<int, int, int>, flyx_plan*> unified_prefill_plans_;
+  uint64_t unified_prefill_plan_ws_bytes_ = 0;
   std::optional<plan::PrefillBudgets> steady_decode_budgets_;
   bool unified_manifest_ready_ = false;
   // The tree's prefill and decode manifests use the primary session's K/V geometry, including when an

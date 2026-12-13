@@ -191,6 +191,7 @@ struct ObjectRecord {
   bool has_host_copy() const { return !host_valid.empty() && host_ptr() != nullptr; }
   bool is_dirty() const { return !dirty_ranges.empty(); }
 
+  bool host_range_backed(size_t offset, size_t bytes) const;
   bool host_range_valid(size_t offset, size_t bytes) const;
   bool device_range_mapped(size_t offset, size_t bytes) const;
   bool has_dirty_in(size_t offset, size_t bytes) const;

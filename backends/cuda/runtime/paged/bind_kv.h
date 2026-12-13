@@ -64,6 +64,9 @@ bool paged_window_host_foldable(const flyx_bmodel* m, int tid, const void* win, 
 void paged_fold_host_window(const flyx_bmodel* m, int tid, size_t slot_floats, int in_slot, int out_slot, int channels,
                             int conv, int rows, const float* replay, cudaStream_t stream);
 
+// True when ObjectTable holds both K and V ObjectClass::kv_exact objects for `visit`.
+bool has_paged_kv_visit(const flyx_bmodel* m, int visit);
+
 // The visit's K/V object slot count (logical bytes / bytes a slot), or -1 when the visit is not
 // covered. A window cache's ring is sized by this count, not by the backend's sequence-width
 // formula: the manifest's ring is the layout the walk maps, so the kernels' slot_of must walk it
@@ -152,15 +155,26 @@ bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes
 // the plan neither maps nor reads from host (an OWNER's planes under a plan published for another session) is refused
 // with *why naming it, where the round would address unmapped VA (cudaErrorIllegalAddress, the context lost).
 // Reads table state only: no stream work, no synchronization, nothing changed but the sequence's remembered epoch
-// (a positive answer is kept per PagedRuntime::backing_epoch, so a launch pays one load once its plan is checked).
+// and backed position (a positive answer is kept per PagedRuntime::backing_epoch and active_end <= paged_backed_pos,
+// so a launch pays two comparisons once its plan is checked).
 // Never throws.  The caller holds residency_mu shared.
-bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why) noexcept;
+bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int rows = 1) noexcept;
 
-// Map (and hold) the ranges a bound sequence's caches touch, for a pass that runs without a matching
-// published plan (load calibration's scratch sequence: its prefill passes and rounds run directly on
-// the fixed VAs). Ranges grow to the sequence's cache sizes and stay held until the next load_plan
-// releases them; a recurrent window is zeroed when first mapped. Returns true when any range is held.
-bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream);
+// Demand-page active granules for [0, active_end) on any resident or host_read paged K/V / draft / ShortConv objects
+// owned by `s`. O(1) lock-free no-op when already backed for `active_end` under the current backing_epoch.
+// Returns true if any new device or host granules were mapped.
+bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_end, cudaStream_t stream,
+                            bool lock_prefill = false);
+
+// After the caller has synchronized every GPU stream touching `s` (reset, rewind, restore, seq_free), unmap any
+// resident or host tail granules strictly past `max(active_pos, 1)` slots (preserving granule 0 on active objects).
+bool trim_paged_kv_tail(const flyx_bmodel* m, flyx_seq* s, int64_t active_pos);
+
+// Map (and hold) the active ranges [0, active_end) a bound sequence's caches touch, for a pass that runs without a
+// matching published plan (load calibration's scratch sequence: its prefill passes and rounds run directly on
+// the fixed VAs). Ranges grow on demand and stay held until the next load_plan releases them; a recurrent window is
+// zeroed when first mapped. Returns true when any range is held.
+bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream, int64_t active_end = -1);
 
 // Called after every load_plan (class_bindings.h). A decode plan (phase 1) pins the visit K/V planes
 // and ShortConv windows resident whole; this fills the pinned ranges from the host ranges the prefill

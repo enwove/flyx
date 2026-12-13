@@ -61,6 +61,13 @@ class PagedRuntime {
   bool is_session_resident_object(int tid) const;
   void pin_resident_object(int tid, size_t bytes);
   void unpin_resident_object(int tid);
+  // Demand-paging helpers for fixed-VA persistent objects (kv_exact, kv_draft, recurrent_state):
+  // - grow_resident_span: maps any unmapped granules covering [offset, offset + bytes) into an already-resident
+  //   fixed-VA object (no-op fast path when already mapped; returns true if any granules were mapped).
+  // - trim_resident_object_spans: after the caller has drained all GPU streams touching `tid`, releases every
+  //   mapped granule of `tid` outside `keep_spans` (returns true if any granules were unmapped).
+  bool grow_resident_span(int tid, size_t offset, size_t bytes);
+  bool trim_resident_object_spans(int tid, const std::vector<std::pair<size_t, size_t>>& keep_spans);
 
   // First pack into the shared phase pool. A phase-2 plan's resident single_copy expert_group (release_source_on_move)
   // that has no bytes anywhere yet (no host backing, no fixed-VA pages, no pool slot) is a first-pack candidate, not
@@ -255,7 +262,8 @@ class PagedRuntime {
                                 size_t* out_end_bytes,
                                 const std::unordered_map<int, PoolSlot>* prev_layout = nullptr,
                                 size_t base_offset = 0,
-                                size_t ceiling_hint = 0) const;
+                                size_t ceiling_hint = 0,
+                                size_t soft_ceiling_cap = std::numeric_limits<size_t>::max()) const;
 
   PagePool dev_pool_;
   PagePool host_pool_;

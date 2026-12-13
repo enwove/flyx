@@ -1896,7 +1896,10 @@ bool Generation::round(bool wait, bool* busy) {
   if (launching_ && next_disk_stage_ && s_->state_pos() >= next_disk_stage_) stage_due_ = true;
   if (unified_active_ && launching_) {
     const int64_t live_pos = std::max<int64_t>(int64_t(s_->state_pos()), int64_t(s_->tokens().size()));
-    if (unified_decode_ctx_bucket_ > 0 && unified_ctx_bucket(live_pos) != unified_decode_ctx_bucket_) {
+    const int64_t headroom = std::max<int64_t>(2 * FLYX_MAX_WIDE_ROWS, 64);
+    const int64_t cap_ctx = std::max<int64_t>(e_->options().max_ctx, 1);
+    const int64_t next_bucket = std::min(cap_ctx, unified_ctx_bucket(live_pos + headroom));
+    if (unified_decode_ctx_bucket_ > 0 && next_bucket != unified_decode_ctx_bucket_) {
       unified_replan_due_ = true;
     } else if (!batched_ && !unified_replan_due_ && emitted_ >= unified_next_heat_check_tok_) {
       unified_next_heat_check_tok_ = emitted_ + std::clamp((emitted_ * 2) / 5, 64, 256);
@@ -2069,7 +2072,9 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   }
   e_->note_resource_phase(prep.allocated.phase);
   unified_decode_bucket_pos_ = live_pos;
-  unified_decode_ctx_bucket_ = unified_ctx_bucket(live_pos);
+  const int64_t headroom = std::max<int64_t>(2 * FLYX_MAX_WIDE_ROWS, 64);
+  const int64_t cap_ctx = std::max<int64_t>(e_->options().max_ctx, 1);
+  unified_decode_ctx_bucket_ = std::min(cap_ctx, unified_ctx_bucket(live_pos + headroom));
   unified_replan_due_ = false;
   if (e_->options().verbose && !prep.allocated.already_active) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;

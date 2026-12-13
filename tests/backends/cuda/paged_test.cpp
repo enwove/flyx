@@ -18,6 +18,7 @@
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
 #include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "backends/cuda/runtime/vmm_demand.h"
 #include "backends/cuda/runtime/paged/pass_hooks.h"
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
@@ -8229,6 +8230,105 @@ void test_paged_skeleton_materialize_and_parity() {
   }
 }
 
+// ABI 115 demand-paged multi-span resident_spans on PagedRuntime + unpaged VmmDemandBuf:
+// 1) Loading a 16g kv_exact with resident_spans {[0, 1g), [12g, 12g + 512 KiB)} maps only 2g (leaving the 11g gap
+//    unmapped), preserves contents across span growth with 1-granule delta VMM (0 unmaps), supports grow_resident_span
+//    and trim_resident_object_spans, and backs only active spans under Keep::host_read.
+// 2) VmmDemandBuf reserves VA with 0 physical VRAM, grows prefix granules preserving contents, shrinks tail granules,
+//    and returns its atomic tracker to 0 on release.
+void test_demand_paged_resident_spans_and_vmm_demand_buf() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  const size_t scale_off = 12 * g;
+  const size_t scale_len = 512ull << 10;
+
+  auto build_plan = [&](size_t data_len, int keep, bool set_spans) {
+    flyx::plan::FlatResourcePlan flat;
+    hand_add_object(flat, "K/V demand K", FLYX_RES_OBJ_KV_EXACT, /*key=*/9901, 16 * g,
+                    /*resident=*/keep == FLYX_RES_KEEP_RESIDENT ? 1 : 0, /*persistent=*/1);
+    flat.objects[0].keep = uint8_t(keep);
+    if (keep == FLYX_RES_KEEP_HOST_READ) {
+      flat.objects[0].host_tier = uint8_t(FLYX_RES_HOST_PINNED);
+    }
+    if (set_spans) {
+      flat.resident_spans.push_back(flyx_res_piece{0, 0, uint64_t(data_len), 0, 0});
+      flat.resident_spans.push_back(flyx_res_piece{0, 0, uint64_t(scale_len), uint64_t(scale_off), 0});
+    }
+    hand_step(flat, {}, {}, {}, {});
+    hand_finish(flat, /*pull_ahead=*/1, /*max_workspace=*/0, /*stream_arena_bytes=*/0);
+    flat.header.phase = 1u;
+    flat.rebind_pointers();
+    return flat;
+  };
+
+  // 1. Multi-span resident_spans: maps only 2 granules out of 16g VA.
+  const auto p1 = build_plan(g, FLYX_RES_KEEP_RESIDENT, true);
+  rt.load_plan(p1.c_plan());
+  const int tid = rt.find_object_by_key(9901);
+  EXPECT(tid >= 0);
+  if (tid < 0) return;
+  const ObjectRecord& rec = rt.objects().get(tid);
+  EXPECT(rt.is_resident_object(tid));
+  EXPECT(!rt.is_pool_resident_object(tid));
+  EXPECT(rec.device_range_mapped(0, g));
+  EXPECT(!rec.device_range_mapped(g, g));
+  EXPECT(rec.device_range_mapped(scale_off, scale_len));
+  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
+
+  const uint32_t s_data = 0xCAFE1111u, s_scale = 0xBEEF2222u;
+  CK(cudaMemcpy(rec.fixed_device_ptr(), &s_data, sizeof(s_data), cudaMemcpyHostToDevice));
+  CK(cudaMemcpy(rec.fixed_device_ptr() + scale_off, &s_scale, sizeof(s_scale), cudaMemcpyHostToDevice));
+
+  // 2. Plan reload growing data span from 1g -> 2g maps exactly 1 new granule (0 unmaps) and keeps sentinels intact.
+  rt.reset_load_vmm_stats();
+  const auto p2 = build_plan(2 * g, FLYX_RES_KEEP_RESIDENT, true);
+  rt.load_plan(p2.c_plan());
+  EXPECT(rt.load_vmm_stats().map_granules == 1 && rt.load_vmm_stats().unmap_granules == 0);
+  EXPECT(rt.objects().total_mapped_device_bytes() == 3 * g);
+  EXPECT(read_device_u32(rec.fixed_device_ptr()) == s_data);
+  EXPECT(read_device_u32(rec.fixed_device_ptr() + scale_off) == s_scale);
+
+  // 3. Dynamic grow_resident_span (2g -> 3g) and trim_resident_object_spans (back to 1g + scale).
+  EXPECT(rt.grow_resident_span(tid, 0, 3 * g));
+  EXPECT(!rt.grow_resident_span(tid, 0, 3 * g));  // idempotent O(1) no-op
+  EXPECT(rt.objects().total_mapped_device_bytes() == 4 * g);
+  EXPECT(rt.trim_resident_object_spans(tid, {{0, g}, {scale_off, scale_len}}));
+  EXPECT(rt.objects().total_mapped_device_bytes() == 2 * g);
+  EXPECT(rec.device_range_mapped(0, g) && !rec.device_range_mapped(g, g) &&
+         rec.device_range_mapped(scale_off, scale_len));
+  EXPECT(read_device_u32(rec.fixed_device_ptr()) == s_data);
+  EXPECT(read_device_u32(rec.fixed_device_ptr() + scale_off) == s_scale);
+
+  // 4. Demand-paged Keep::host_read backs only active spans in pinned host RAM (2g, not 16g).
+  const auto p_hr = build_plan(g, FLYX_RES_KEEP_HOST_READ, true);
+  rt.load_plan(p_hr.c_plan());
+  EXPECT(rt.is_host_read_object(tid) && !rt.is_resident_object(tid));
+  EXPECT(rec.host_range_backed(0, g) && !rec.host_range_backed(g, g) &&
+         rec.host_range_backed(scale_off, scale_len));
+  EXPECT(rec.host_mapped_bytes == 2 * g);
+  rt.load_plan(nullptr);
+
+  // 5. VmmDemandBuf lifecycle: reserve (0 physical), ensure, content preservation across grow, shrink, release.
+  std::atomic<size_t> tracker{0};
+  {
+    flyx::cuda::VmmDemandBuf db;
+    void* base = db.reserve(/*device=*/-1, 6 * g, &tracker, "test demand");
+    EXPECT(base != nullptr && db.mapped_bytes() == 0 && tracker.load() == 0);
+    EXPECT(db.ensure(g / 2));
+    EXPECT(!db.ensure(g));  // already covered by granule 0
+    EXPECT(db.mapped_bytes() == g && tracker.load() == g);
+    const uint32_t magic = 0x5A5A9C9Cu;
+    CK(cudaMemcpy(base, &magic, sizeof(magic), cudaMemcpyHostToDevice));
+    EXPECT(db.ensure(3 * g));
+    EXPECT(db.mapped_bytes() == 3 * g && tracker.load() == 3 * g);
+    EXPECT(read_device_u32(static_cast<const uint8_t*>(base)) == magic);
+    EXPECT(db.would_shrink(g) && db.shrink(g));
+    EXPECT(db.mapped_bytes() == g && tracker.load() == g);
+    EXPECT(read_device_u32(static_cast<const uint8_t*>(base)) == magic);
+  }
+  EXPECT(tracker.load() == 0);
+}
+
 int main() {
   int count = 0;
   if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) {
@@ -8320,6 +8420,7 @@ int main() {
   run("test_direct_pass_refuses_streamed_weights", test_direct_pass_refuses_streamed_weights);
   run("test_direct_kv_preserve_saves_scale_plane", test_direct_kv_preserve_saves_scale_plane);
   run("test_paged_skeleton_materialize_and_parity", test_paged_skeleton_materialize_and_parity);
+  run("test_demand_paged_resident_spans_and_vmm_demand_buf", test_demand_paged_resident_spans_and_vmm_demand_buf);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);
     return 1;

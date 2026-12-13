@@ -164,9 +164,23 @@ interfaces::ManifestRequest manifest_request(const AllocateRequest& req, const p
     // sizing in its place.
     if (req.bound_model) mr.kv_geometry = req.bound_model->session.kv_geometry;
   }
-  // A decode manifest is built at position 0 (its round reads every visit's K/V whole).
-  mr.pos_begin = decode ? 0 : pos0;
-  mr.context = ctx;
+  if (decode && p.manifest && p.manifest_req.phase == interfaces::ManifestPhase::decode) {
+    // Reuse the decode planner's active-bucket position so demand-paged resident_spans match and manifest_req_matches hits.
+    mr.pos_begin = p.manifest_req.pos_begin;
+    mr.context = std::max(ctx, p.manifest_req.context);
+  } else if (decode) {
+    const int dec_rows = std::max(1, 1 + req.work.round_width);
+    const int64_t growth = std::max<int64_t>(2 * std::max<int64_t>(dec_rows, req.work.widest_round_rows), 64);
+    const int64_t active = std::clamp<int64_t>(std::max<int64_t>(pos0, 1), 1, ctx);
+    const int64_t b = (active + growth <= 4096) ? 4096 : (((active + growth + 4095) / 4096) * 4096);
+    const int64_t bucket_end = std::min<int64_t>(ctx, b);
+    mr.pos_begin = (bucket_end < ctx) ? std::max<int64_t>(bucket_end - dec_rows, 1)
+                                      : std::max<int64_t>(ctx - dec_rows, 0);
+    mr.context = ctx;
+  } else {
+    mr.pos_begin = pos0;
+    mr.context = ctx;
+  }
   mr.kv_indexed = kv_indexed;
   return mr;
 }
@@ -507,7 +521,7 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
     // solved against the steady decode budgets, and a steady round must not query).
     compiled.recheck_peaks = p.phase == 0 || !planners_walk;
     compiled.peaks = peak_fields(wr);
-    compiled.pos_invariant = true;
+    compiled.pos_invariant = wr.resident_spans.empty();
     for (const auto& o : manifest.objects) {
       const size_t id = size_t(o.id);
       if (id < wp.keep.size() && wp.keep[id] == plan::Keep::host_read) {

@@ -165,7 +165,11 @@ void PagedRuntime::set_resident_bytes_index(int tid, size_t bytes) {
 void PagedRuntime::rebuild_resident_bytes_index() {
   resident_bytes_by_tid_.assign(table_.size(), 0);
   for (const auto& piece : resident_holds_) {
-    if (piece.object >= 0 && piece.bytes > 0) set_resident_bytes_index(piece.object, piece.bytes);
+    if (piece.object >= 0 && piece.bytes > 0) {
+      const size_t idx = size_t(piece.object);
+      if (idx >= resident_bytes_by_tid_.size()) resident_bytes_by_tid_.resize(idx + 1, 0);
+      resident_bytes_by_tid_[idx] += piece.bytes;
+    }
   }
 }
 
@@ -175,7 +179,8 @@ void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
                                             size_t* out_end_bytes,
                                             const std::unordered_map<int, PoolSlot>* prev_layout,
                                             size_t base_offset,
-                                            size_t ceiling_hint) const {
+                                            size_t ceiling_hint,
+                                            size_t soft_ceiling_cap) const {
   size_t min_expert_bytes = std::numeric_limits<size_t>::max();
   size_t max_expert_bytes = 0;
   for (const auto& sp : specs) {
@@ -217,13 +222,16 @@ void PagedRuntime::build_decode_pool_layout(const std::vector<StepPiece>& specs,
   params.base_offset = base_offset;
   params.granule_bytes = std::max<size_t>(dev_pool_.granule(), 256u);
   params.ceiling_hint = ceiling_hint;
+  size_t cap_ceiling = soft_ceiling_cap;
   if (dev_pool_.cap_bytes() < std::numeric_limits<size_t>::max()) {
     const size_t total_mapped = table_.total_mapped_device_bytes();
     const size_t arena_mapped = table_.stream_arena_mapped_bytes();
     const size_t non_arena_dev = total_mapped > arena_mapped ? (total_mapped - arena_mapped) : 0;
-    params.max_soft_ceiling =
+    const size_t dev_arena_cap =
         (dev_pool_.cap_bytes() >= non_arena_dev) ? (dev_pool_.cap_bytes() - non_arena_dev) : 0;
+    cap_ceiling = std::min(cap_ceiling, dev_arena_cap);
   }
+  params.max_soft_ceiling = cap_ceiling;
   (void)SharedPoolAllocator::solve(items, prev_layout, params, out_layout, out_end_bytes);
 }
 
@@ -348,26 +356,184 @@ void PagedRuntime::pin_resident_object(int tid, size_t bytes) {
 
 void PagedRuntime::unpin_resident_object(int tid) {
   note_backing_change();
-  for (auto it = resident_holds_.begin(); it != resident_holds_.end(); ++it) {
-    if (it->object == tid) {
-      resident_holds_.erase(it);
-      break;
-    }
-  }
+  resident_holds_.erase(
+      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
+                     [tid](const StepPiece& p) { return p.object == tid; }),
+      resident_holds_.end());
   set_resident_bytes_index(tid, 0);
   if (table_.get(tid).is_pool_resident()) {
     table_.unbind_resident_pool_range(tid);
     erase_pool_valid_tid(tid);
     return;
   }
-  for (auto it = fixed_resident_holds_.begin(); it != fixed_resident_holds_.end(); ++it) {
-    if (it->object == tid) {
-      const StepPiece p = *it;
-      fixed_resident_holds_.erase(it);
-      if (p.bytes > 0) table_.release_device_range(p.object, p.offset, p.bytes, &load_vmm_stats_);
-      return;
+  std::vector<StepPiece> to_rel;
+  fixed_resident_holds_.erase(
+      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
+                     [&](const StepPiece& p) {
+                       if (p.object == tid) {
+                         to_rel.push_back(p);
+                         return true;
+                       }
+                       return false;
+                     }),
+      fixed_resident_holds_.end());
+  for (const StepPiece& p : to_rel) {
+    if (p.bytes > 0) table_.release_device_range(p.object, p.offset, p.bytes, &load_vmm_stats_);
+  }
+}
+
+bool PagedRuntime::grow_resident_span(int tid, size_t offset, size_t bytes) {
+  if (tid < 0 || bytes == 0 || size_t(tid) >= table_.size()) return false;
+  const ObjectRecord& rec = table_.get(tid);
+  if (rec.is_pool_resident() || rec.map_mode == DeviceMapMode::whole_prefix) return false;
+  const size_t gran = dev_pool_.granule();
+  if (gran == 0 || offset >= rec.va_bytes) return false;
+  const size_t end = std::min(offset + bytes, rec.va_bytes);
+  if (end <= offset) return false;
+  const size_t g0 = offset / gran;
+  const size_t g1 = (end + gran - 1) / gran;
+
+  // Collect granules already held by fixed_resident_holds_ for this object.
+  std::vector<uint8_t> held(std::max(g1, rec.va_bytes / gran + 1), 0);
+  for (const auto& sp : fixed_resident_holds_) {
+    if (sp.object != tid || sp.bytes == 0) continue;
+    const size_t s0 = sp.offset / gran;
+    const size_t s1 = (sp.offset + sp.bytes + gran - 1) / gran;
+    for (size_t g = s0; g < s1 && g < held.size(); ++g) held[g] = 1;
+  }
+  std::vector<std::pair<size_t, size_t>> missing_runs;
+  size_t g = g0;
+  while (g < g1) {
+    if (held[g]) {
+      ++g;
+      continue;
+    }
+    const size_t r0 = g;
+    while (g < g1 && !held[g]) ++g;
+    const size_t lo = r0 * gran;
+    const size_t hi = std::min(g * gran, rec.va_bytes);
+    if (hi > lo) missing_runs.emplace_back(lo, hi - lo);
+  }
+  if (missing_runs.empty()) return false;
+
+  std::vector<std::pair<size_t, size_t>> acquired;
+  try {
+    for (const auto& [lo, len] : missing_runs) {
+      table_.acquire_device_range(tid, lo, len, &load_vmm_stats_);
+      acquired.emplace_back(lo, len);
+    }
+  } catch (...) {
+    for (auto it = acquired.rbegin(); it != acquired.rend(); ++it) {
+      try {
+        table_.release_device_range(tid, it->first, it->second, nullptr);
+      } catch (...) {
+      }
+    }
+    throw;
+  }
+
+  for (size_t gg = g0; gg < g1 && gg < held.size(); ++gg) held[gg] = 1;
+  std::vector<StepPiece> merged;
+  for (size_t idx = 0; idx < held.size();) {
+    if (!held[idx]) {
+      ++idx;
+      continue;
+    }
+    const size_t r0 = idx;
+    while (idx < held.size() && held[idx]) ++idx;
+    const size_t lo = r0 * gran;
+    const size_t hi = std::min(idx * gran, rec.va_bytes);
+    if (hi > lo) merged.push_back({tid, 0, hi - lo, lo});
+  }
+  fixed_resident_holds_.erase(
+      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
+                     [tid](const StepPiece& p) { return p.object == tid; }),
+      fixed_resident_holds_.end());
+  resident_holds_.erase(
+      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
+                     [tid](const StepPiece& p) { return p.object == tid; }),
+      resident_holds_.end());
+  for (const StepPiece& p : merged) {
+    fixed_resident_holds_.push_back(p);
+    resident_holds_.push_back(p);
+  }
+  rebuild_resident_bytes_index();
+  note_backing_change();
+  return true;
+}
+
+bool PagedRuntime::trim_resident_object_spans(int tid, const std::vector<std::pair<size_t, size_t>>& keep_spans) {
+  if (tid < 0 || size_t(tid) >= table_.size()) return false;
+  const ObjectRecord& rec = table_.get(tid);
+  if (rec.is_pool_resident() || rec.map_mode == DeviceMapMode::whole_prefix) return false;
+  const size_t gran = dev_pool_.granule();
+  if (gran == 0 || rec.va_bytes == 0) return false;
+  const size_t n_gran = (rec.va_bytes + gran - 1) / gran;
+  std::vector<uint8_t> old_g(n_gran, 0), keep_g(n_gran, 0);
+  bool any_old = false;
+  for (const auto& sp : fixed_resident_holds_) {
+    if (sp.object != tid || sp.bytes == 0) continue;
+    const size_t s0 = sp.offset / gran;
+    const size_t s1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
+    for (size_t g = s0; g < s1; ++g) {
+      old_g[g] = 1;
+      any_old = true;
     }
   }
+  if (!any_old) return false;
+  for (const auto& [lo, len] : keep_spans) {
+    if (len == 0 || lo >= rec.va_bytes) continue;
+    const size_t hi = std::min(lo + len, rec.va_bytes);
+    const size_t s0 = lo / gran;
+    const size_t s1 = std::min(n_gran, (hi + gran - 1) / gran);
+    for (size_t g = s0; g < s1; ++g) keep_g[g] = 1;
+  }
+  std::vector<std::pair<size_t, size_t>> release_runs;
+  for (size_t g = 0; g < n_gran;) {
+    if (!(old_g[g] && !keep_g[g])) {
+      ++g;
+      continue;
+    }
+    const size_t r0 = g;
+    while (g < n_gran && old_g[g] && !keep_g[g]) ++g;
+    const size_t lo = r0 * gran;
+    const size_t hi = std::min(g * gran, rec.va_bytes);
+    if (hi > lo) release_runs.emplace_back(lo, hi - lo);
+  }
+  if (release_runs.empty()) return false;
+  note_backing_change();
+  for (const auto& [lo, len] : release_runs) {
+    table_.release_device_range(tid, lo, len, &load_vmm_stats_);
+  }
+  std::vector<StepPiece> kept;
+  for (size_t g = 0; g < n_gran;) {
+    if (!(old_g[g] && keep_g[g])) {
+      ++g;
+      continue;
+    }
+    const size_t r0 = g;
+    while (g < n_gran && old_g[g] && keep_g[g]) ++g;
+    const size_t lo = r0 * gran;
+    const size_t hi = std::min(g * gran, rec.va_bytes);
+    if (hi > lo) kept.push_back({tid, 0, hi - lo, lo});
+  }
+  fixed_resident_holds_.erase(
+      std::remove_if(fixed_resident_holds_.begin(), fixed_resident_holds_.end(),
+                     [tid](const StepPiece& p) { return p.object == tid; }),
+      fixed_resident_holds_.end());
+  resident_holds_.erase(
+      std::remove_if(resident_holds_.begin(), resident_holds_.end(),
+                     [tid](const StepPiece& p) { return p.object == tid; }),
+      resident_holds_.end());
+  for (const StepPiece& p : kept) {
+    fixed_resident_holds_.push_back(p);
+    resident_holds_.push_back(p);
+  }
+  rebuild_resident_bytes_index();
+  if (rec.kind == ObjectClass::kv_draft) {
+    kv_draft_epoch_[tid] = next_kv_draft_epoch_++;
+  }
+  return true;
 }
 
 void PagedRuntime::adopt_first_pack_candidate(int tid) {
@@ -1720,6 +1886,26 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   } else if (!is_load_va_phase) {
     adopt_first_pack_candidates();  // undecided by any weight binding: the fixed-VA session residency they had
   }
+  // ABI 115: translate optional sparse active spans for Keep::resident / Keep::host_read persistent state objects.
+  std::unordered_map<int, std::vector<StepPiece>> active_spans_by_tid;
+  if (!keep_resident_holds && plan->resident_spans && plan->n_resident_spans > 0) {
+    for (uint32_t i = 0; i < plan->n_resident_spans; ++i) {
+      const flyx_res_piece& fp = plan->resident_spans[i];
+      if (fp.bytes == 0) continue;
+      if (fp.object < 0 || size_t(fp.object) >= next_manifest_to_table.size() ||
+          next_manifest_to_table[size_t(fp.object)] < 0) {
+        throw std::out_of_range("paged PagedRuntime::load_plan: resident_span references invalid object id " +
+                                std::to_string(fp.object));
+      }
+      const int tid = next_manifest_to_table[size_t(fp.object)];
+      const auto& rec = table_.get(tid);
+      if (fp.offset > rec.va_bytes || fp.bytes > rec.va_bytes - fp.offset) {
+        throw std::out_of_range("paged PagedRuntime::load_plan: resident_span range exceeds reserved VA for " +
+                                rec.name);
+      }
+      active_spans_by_tid[tid].push_back({tid, fp.slice, size_t(fp.bytes), size_t(fp.offset)});
+    }
+  }
   if (!keep_resident_holds) {
     for (uint32_t i = 0; i < plan->n_objects; ++i) {
       const flyx_res_object& fo = plan->objects[i];
@@ -1729,7 +1915,12 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                             : next_manifest_to_table[i];
       if (tid < 0 || !is_active(tid)) continue;
       if (fo.resident != 0) {
-        next_resident.push_back({tid, 0, size_t(fo.bytes), 0});
+        const auto sit = active_spans_by_tid.find(tid);
+        if (sit != active_spans_by_tid.end() && !sit->second.empty()) {
+          for (const StepPiece& sp : sit->second) next_resident.push_back(sp);
+        } else {
+          next_resident.push_back({tid, 0, size_t(fo.bytes), 0});
+        }
       } else if (fo.keep == FLYX_RES_KEEP_HOST_READ) {
         next_host_read_tids.insert(tid);
         if (is_kv_or_state_kind(table_.get(tid).kind)) {
@@ -1807,9 +1998,37 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             prev_phase0_hint[int(i)] = PoolSlot{int(i), rec.resident_pool_offset, rec.resident_pool_bytes};
           }
         }
+        size_t phase0_ceiling_hint = next_decode_pool_end;
+        size_t phase0_soft_cap = std::numeric_limits<size_t>::max();
+        if (phase0_pool_ceiling < std::numeric_limits<size_t>::max()) {
+          size_t fixed_dev = 0;
+          std::unordered_map<int, std::vector<uint8_t>> fg;
+          for (const auto& sp : next_fixed_resident) {
+            if (sp.bytes == 0 || !is_active(sp.object)) continue;
+            const size_t g0 = sp.offset / gran;
+            const size_t g1 = (sp.offset + sp.bytes + gran - 1) / gran;
+            auto& bits = fg[sp.object];
+            if (bits.size() < g1) bits.resize(g1, 0);
+            for (size_t g = g0; g < g1; ++g) {
+              if (!bits[g]) {
+                bits[g] = 1;
+                fixed_dev += gran;
+              }
+            }
+          }
+          const size_t avail_arena =
+              phase0_pool_ceiling > fixed_dev ? ((phase0_pool_ceiling - fixed_dev) / gran) * gran : 0;
+          if (avail_arena >= needed_arena_bytes) {
+            phase0_ceiling_hint = std::min(phase0_ceiling_hint, avail_arena);
+            phase0_soft_cap = avail_arena;
+          } else {
+            phase0_ceiling_hint = 0;
+            phase0_soft_cap = needed_arena_bytes;
+          }
+        }
         std::unordered_map<int, PoolSlot> phase0_layout;
         build_decode_pool_layout(prefill_only_res, perm_fixed, &phase0_layout, &prefill_end, &prev_phase0_hint,
-                                 needed_arena_bytes, next_decode_pool_end);
+                                 needed_arena_bytes, phase0_ceiling_hint, phase0_soft_cap);
         next_pool_slots.reserve(phase0_layout.size());
         for (const auto& [tid, slot] : phase0_layout) next_pool_slots.push_back(slot);
         std::sort(next_pool_slots.begin(), next_pool_slots.end(),
@@ -1819,8 +2038,13 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     } else if (plan->phase == 1u) {
       std::unordered_set<int> perm_fixed = session_resident_tids_;
       for (const auto& sp : next_resident) {
-        const bool keep_fixed =
-            (session_resident_tids_.count(sp.object) != 0) || (table_.get(sp.object).mapped_bytes > 0);
+        const auto& rec = table_.get(sp.object);
+        // Demand-paged persistent KV/draft/state objects (carrying sparse resident_spans) pin on their dedicated
+        // fixed VA so multi-span granule diffs and dynamic grow/trim never collide with the weight phase pool;
+        // whole-object KV without sparse spans can share the phase pool with zero VMM transitions.
+        const bool keep_fixed = (session_resident_tids_.count(sp.object) != 0) || (rec.mapped_bytes > 0) ||
+                                (rec.persistent && is_kv_or_state_kind(rec.kind) &&
+                                 active_spans_by_tid.count(sp.object) != 0);
         if (keep_fixed) {
           next_fixed_resident.push_back(sp);
           perm_fixed.insert(sp.object);
@@ -2036,14 +2260,24 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     for (int tid : next_host_read_kv_tids) {
       const auto& rec = table_.get(tid);
       if (!rec.external_host && rec.logical_bytes > 0) {
-        const size_t g1 = (rec.logical_bytes + gran - 1) / gran;
         const bool dst_pageable = (rec.planned_host_pageable == 1);
-        if (dst_pageable) {
-          (void)add_sparse_granules(pageable_gran_by_obj, pageable_live_by_obj, tid, 0, g1, pageable_total);
+        const auto sit = active_spans_by_tid.find(tid);
+        auto add_hr_range = [&](size_t lo, size_t hi) {
+          if (hi <= lo) return;
+          const size_t g0 = lo / gran;
+          const size_t g1 = (hi + gran - 1) / gran;
+          if (dst_pageable) {
+            (void)add_sparse_granules(pageable_gran_by_obj, pageable_live_by_obj, tid, g0, g1, pageable_total);
+          } else {
+            any_pinned_host_read_kv = true;
+            pers_host_total += add_sparse_granules(host_gran_by_obj, host_live_by_obj, tid, g0, g1, host_total);
+            add_pers_wb_range(tid, lo, hi);
+          }
+        };
+        if (sit != active_spans_by_tid.end() && !sit->second.empty()) {
+          for (const StepPiece& sp : sit->second) add_hr_range(sp.offset, sp.offset + sp.bytes);
         } else {
-          any_pinned_host_read_kv = true;
-          pers_host_total += add_sparse_granules(host_gran_by_obj, host_live_by_obj, tid, 0, g1, host_total);
-          add_pers_wb_range(tid, 0, rec.logical_bytes);
+          add_hr_range(0, rec.logical_bytes);
         }
       }
     }
@@ -2184,59 +2418,120 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
   std::vector<StepPiece> planned_resident_holds;
   std::vector<PoolSlot> inplace_valid_pool_slots;
   std::vector<std::pair<size_t, size_t>> inplace_scratch_ranges;
+  std::unordered_set<int> retired_fixed_tids;
   if (!keep_resident_holds) {
-    auto granule_end = [&](size_t bytes) { return vmm::round_up(bytes, gran); };
     std::vector<StepPiece> to_acquire;
     std::vector<StepPiece> to_retire;
     std::vector<PendingShrink> to_shrink;
-    std::vector<char> old_fixed_used(fixed_resident_holds_.size(), 0);
-    for (const auto& piece : next_fixed_resident) {
-      int old_idx = -1;
-      for (size_t i = 0; i < fixed_resident_holds_.size(); ++i) {
-        if (!old_fixed_used[i] && fixed_resident_holds_[i].object == piece.object) {
-          old_idx = int(i);
-          break;
+
+    // Exact per-object granule set diff between old fixed_resident_holds_ and next_fixed_resident:
+    // supports multi-span demand-paged objects (e.g. FP8 data+scale or 4-plane kv_draft), avoids
+    // redundant unmap/remap of retained granules, and keeps every granule refcounted exactly once.
+    auto merge_granule_disjoint = [&](int tid, std::vector<StepPiece>& spans) {
+      if (spans.size() <= 1) return;
+      std::sort(spans.begin(), spans.end(), [](const StepPiece& a, const StepPiece& b) {
+        return a.offset != b.offset ? a.offset < b.offset : a.bytes < b.bytes;
+      });
+      std::vector<StepPiece> out;
+      for (const StepPiece& sp : spans) {
+        if (sp.bytes == 0) continue;
+        if (!out.empty()) {
+          const size_t prev_g1 = (out.back().offset + out.back().bytes + gran - 1) / gran;
+          const size_t cur_g0 = sp.offset / gran;
+          if (cur_g0 < prev_g1) {
+            const size_t end = std::max(out.back().offset + out.back().bytes, sp.offset + sp.bytes);
+            out.back().bytes = end - out.back().offset;
+            continue;
+          }
         }
+        out.push_back(sp);
       }
-      if (old_idx < 0) {
-        if (table_.get(piece.object).map_mode == DeviceMapMode::whole_prefix) {
-          throw std::logic_error("paged PagedRuntime::load_plan: cannot pin object '" + table_.get(piece.object).name +
-                                 "' while mapped in whole_prefix mode");
-        }
-        to_acquire.push_back(piece);
-        planned_fixed_holds.push_back(piece);
-        continue;
-      }
-      old_fixed_used[size_t(old_idx)] = 1;
-      const StepPiece old_piece = fixed_resident_holds_[size_t(old_idx)];
-      planned_fixed_holds.push_back(piece);
-      if (old_piece.offset != 0) {
-        to_retire.push_back(old_piece);
-        to_acquire.push_back(piece);
-      } else if (piece.bytes > old_piece.bytes) {
-        const size_t d0 = granule_end(old_piece.bytes);
-        const size_t d1 = granule_end(piece.bytes);
-        if (d1 > d0) to_acquire.push_back({piece.object, 0, d1 - d0, d0});
-      } else if (piece.bytes < old_piece.bytes) {
-        const size_t d0 = granule_end(piece.bytes);
-        const size_t d1 = granule_end(old_piece.bytes);
-        if (d1 > d0) to_shrink.push_back({piece.object, d0, d1 - d0, old_piece});
+      spans = std::move(out);
+      (void)tid;
+    };
+
+    std::unordered_map<int, std::vector<StepPiece>> old_fixed_by_tid;
+    for (const auto& sp : fixed_resident_holds_) {
+      if (sp.object < 0 || sp.bytes == 0) continue;
+      if (!is_active(sp.object)) {
+        planned_fixed_holds.push_back(sp);  // unmigrated class: leave its pin alone (M-8)
+      } else {
+        old_fixed_by_tid[sp.object].push_back(sp);
       }
     }
-    for (size_t i = 0; i < fixed_resident_holds_.size(); ++i) {
-      if (old_fixed_used[i]) continue;
-      if (!is_active(fixed_resident_holds_[i].object)) {
-        planned_fixed_holds.push_back(fixed_resident_holds_[i]);  // unmigrated class: leave its pin alone (M-8)
-      } else {
-        to_retire.push_back(fixed_resident_holds_[i]);
+    std::unordered_map<int, std::vector<StepPiece>> new_fixed_by_tid;
+    for (const auto& sp : next_fixed_resident) {
+      if (sp.object < 0 || sp.bytes == 0) continue;
+      if (table_.get(sp.object).map_mode == DeviceMapMode::whole_prefix) {
+        throw std::logic_error("paged PagedRuntime::load_plan: cannot pin object '" + table_.get(sp.object).name +
+                               "' while mapped in whole_prefix mode");
+      }
+      new_fixed_by_tid[sp.object].push_back(sp);
+    }
+    std::unordered_set<int> all_fixed_tids;
+    for (const auto& [tid, _] : old_fixed_by_tid) all_fixed_tids.insert(tid);
+    for (const auto& [tid, _] : new_fixed_by_tid) all_fixed_tids.insert(tid);
+
+    for (int tid : all_fixed_tids) {
+      const size_t va_b = table_.get(tid).va_bytes;
+      const size_t n_gran = (va_b + gran - 1) / gran;
+      std::vector<uint8_t> old_g(n_gran, 0), new_g(n_gran, 0);
+      auto oit = old_fixed_by_tid.find(tid);
+      if (oit != old_fixed_by_tid.end()) {
+        for (const auto& sp : oit->second) {
+          const size_t g0 = sp.offset / gran;
+          const size_t g1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
+          for (size_t g = g0; g < g1; ++g) old_g[g] = 1;
+        }
+      }
+      auto nit = new_fixed_by_tid.find(tid);
+      if (nit != new_fixed_by_tid.end()) {
+        merge_granule_disjoint(tid, nit->second);
+        for (const auto& sp : nit->second) {
+          planned_fixed_holds.push_back(sp);
+          const size_t g0 = sp.offset / gran;
+          const size_t g1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
+          for (size_t g = g0; g < g1; ++g) new_g[g] = 1;
+        }
+      }
+      for (size_t g = 0; g < n_gran;) {
+        if (!(old_g[g] && !new_g[g])) {
+          ++g;
+          continue;
+        }
+        const size_t r0 = g;
+        while (g < n_gran && old_g[g] && !new_g[g]) ++g;
+        const size_t lo = r0 * gran;
+        const size_t hi = std::min(g * gran, va_b);
+        if (hi > lo) {
+          to_retire.push_back({tid, 0, hi - lo, lo});
+          retired_fixed_tids.insert(tid);
+        }
+      }
+      for (size_t g = 0; g < n_gran;) {
+        if (!(new_g[g] && !old_g[g])) {
+          ++g;
+          continue;
+        }
+        const size_t r0 = g;
+        while (g < n_gran && new_g[g] && !old_g[g]) ++g;
+        const size_t lo = r0 * gran;
+        const size_t hi = std::min(g * gran, va_b);
+        if (hi > lo) to_acquire.push_back({tid, 0, hi - lo, lo});
       }
     }
 
-    // Build planned_resident_holds = next_resident + any preserved unmigrated-class holds (M-8).
-    planned_resident_holds = next_resident;
+    // Build planned_resident_holds = granule-disjoint fixed holds + pool-resident holds + preserved unmigrated holds.
+    planned_resident_holds.clear();
+    for (const auto& sp : planned_fixed_holds) {
+      if (is_active(sp.object)) planned_resident_holds.push_back(sp);
+    }
+    for (const auto& slot : next_pool_slots) {
+      planned_resident_holds.push_back({slot.tid, 0, slot.bytes, 0});
+    }
     std::unordered_set<int> next_res_tids;
-    next_res_tids.reserve(next_resident.size());
-    for (const auto& p : next_resident) next_res_tids.insert(p.object);
+    next_res_tids.reserve(planned_resident_holds.size());
+    for (const auto& p : planned_resident_holds) next_res_tids.insert(p.object);
     std::vector<StepPiece> retired_from_residency;
     for (const auto& old : resident_holds_) {
       if (next_res_tids.count(old.object) != 0) continue;
@@ -2468,9 +2763,18 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
             active_host_lent_bytes() + vmm::round_up(old.bytes, gran) > host_pool_.cap_bytes()) {
           target_tier = HostTier::pageable;
         }
+        // A fixed-VA demand-paged KV/recurrent object's granules hold every token decode rounds wrote inside those
+        // mapped granules (even past the original plan span's byte end within the same 2 MiB granule). Clamp saves
+        // to the full mapped granule span [mapped_lo, mapped_hi) so retiring or switching to a continuation prefill
+        // never drops tokens written inside an already-mapped granule.
+        const bool fixed_kv_gran = !rec.is_pool_resident() && is_kv_or_state_kind(rec.kind) && gran > 0;
+        const size_t mapped_lo = fixed_kv_gran ? (old.offset / gran) * gran : old.offset;
+        const size_t mapped_hi =
+            fixed_kv_gran ? std::min(rec.va_bytes, ((old.offset + old.bytes + gran - 1) / gran) * gran)
+                          : (old.offset + old.bytes);
         auto save_span = [&](size_t lo, size_t hi) {
-          const size_t clamped_lo = std::max(lo, old.offset);
-          const size_t clamped_hi = std::min(hi, old.offset + old.bytes);
+          const size_t clamped_lo = std::max(lo, mapped_lo);
+          const size_t clamped_hi = std::min(hi, mapped_hi);
           if (clamped_hi <= clamped_lo) return;
           const size_t len = clamped_hi - clamped_lo;
           if (!table_.device_range_resident_or_bound(old.object, clamped_lo, len)) return;
@@ -2494,11 +2798,43 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           table_.add_host_valid_range(old.object, clamped_lo, len);
         };
         if (save_whole) {
-          save_span(old.offset, old.offset + old.bytes);
+          save_span(mapped_lo, mapped_hi);
         } else {
           for (const auto& [lo, hi] : it->second) save_span(lo, hi);
         }
         runtime_populated_.erase(old.object);
+      }
+      // Also preserve any retiring tail granules of a persistent KV/recurrent object that stays partially resident.
+      if (preserve_resident_kv) {
+        for (const auto& sp : to_retire) {
+          if (next_res_tids.count(sp.object) == 0 || sp.bytes == 0) continue;
+          const ObjectRecord& rec = table_.get(sp.object);
+          if (!rec.persistent || (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state))
+            continue;
+          if (!table_.device_range_resident_or_bound(sp.object, sp.offset, sp.bytes)) continue;
+          const HostTier target_tier =
+              rec.planned_host_pageable == 1 ? HostTier::pageable
+                                             : (rec.planned_host_pageable == 0
+                                                    ? HostTier::pinned
+                                                    : (rec.host_pageable ? HostTier::pageable : HostTier::pinned));
+          if (rec.has_host_backing() && !rec.external_host && rec.host_tier != target_tier) {
+            table_.retier_host_backing(sp.object, target_tier, &load_vmm_stats_);
+          }
+          table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, target_tier, &load_vmm_stats_);
+          ensure_transition_streams();
+          const auto& drec = table_.get(sp.object);
+          if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
+            d2h_bounce = transfer_engine_.acquire_d2h_cached_bounce(size_t(16) << 20, &d2h_bounce_cap,
+                                                                    dev_pool_.granule(),
+                                                                    [this] { trim_host_pool_reclaiming(0); });
+          }
+          const bool synced =
+              copy_d2h_host_aware(drec.host_ptr() + sp.offset, drec.host_tier,
+                                  table_.current_device_ptr(sp.object, sp.offset, sp.bytes), sp.bytes, d2h_stream_,
+                                  d2h_bounce, d2h_bounce_cap);
+          if (!synced) any_d2h_async = true;
+          table_.add_host_valid_range(sp.object, sp.offset, sp.bytes);
+        }
       }
       if (any_d2h_async && d2h_stream_) {
         CK(cudaStreamSynchronize(d2h_stream_));
@@ -3153,7 +3489,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     std::unordered_map<int, size_t> prev_fixed_draft_bytes;
     for (const auto& sp : fixed_resident_holds_) {
       if (sp.object >= 0 && table_.get(sp.object).kind == ObjectClass::kv_draft) {
-        prev_fixed_draft_bytes[sp.object] = sp.bytes;
+        prev_fixed_draft_bytes[sp.object] += sp.bytes;
       }
     }
     const auto prev_host_read_tids = std::move(host_read_tids_);
@@ -3246,7 +3582,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
     std::unordered_map<int, size_t> cur_fixed_draft_bytes;
     for (const auto& sp : fixed_resident_holds_) {
       if (sp.object >= 0 && table_.get(sp.object).kind == ObjectClass::kv_draft) {
-        cur_fixed_draft_bytes[sp.object] = sp.bytes;
+        cur_fixed_draft_bytes[sp.object] += sp.bytes;
       }
     }
     for (size_t i = 0; i < table_.size(); ++i) {
@@ -3255,7 +3591,7 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
       if (rec.kind != ObjectClass::kv_draft) continue;
       const bool kept_fixed =
           cur_fixed_draft_bytes.count(tid) != 0 && prev_fixed_draft_bytes.count(tid) != 0 &&
-          cur_fixed_draft_bytes[tid] == prev_fixed_draft_bytes[tid];
+          retired_fixed_tids.count(tid) == 0 && cur_fixed_draft_bytes[tid] >= prev_fixed_draft_bytes[tid];
       const bool kept_pool = rec.is_pool_resident() && pool_valid_contents_.count(tid) != 0;
       const bool kept_host = host_read_tids_.count(tid) != 0 && prev_host_read_tids.count(tid) != 0;
       if (!kept_fixed && !kept_pool && !kept_host) {
@@ -3480,18 +3816,39 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
           trim_host_pool_reclaiming(keep_idle, &load_vmm_stats_);
         }
       }
-      // Ensure full host backing in the planned tier (Pinned for zero-copy PCIe or Pageable for SparseKvFetcher
-      // tail-ring + bounce gather) for every Keep::host_read KV/draft/state object, and mark exact KV host-valid so
-      // continuation prefills pull newly decoded tokens seamlessly.
+      // Ensure active host backing in the planned tier (Pinned for zero-copy PCIe or Pageable for SparseKvFetcher
+      // tail-ring + bounce gather) for every Keep::host_read KV/draft/state object, committing only declared
+      // active spans (ABI 115) instead of full kv_cap capacity.
       for (int tid : next_host_read_kv_tids) {
         const auto& rec = table_.get(tid);
         if (!rec.external_host && rec.logical_bytes > 0) {
           const HostTier dst_tier = (rec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+          const auto sit = active_spans_by_tid.find(tid);
+          const bool has_sparse = (sit != active_spans_by_tid.end() && !sit->second.empty());
           try {
-            if (rec.host_tier != HostTier::none && rec.host_tier != dst_tier) {
+            if (has_sparse && !preserve_resident_kv && rec.has_host_backing()) {
+              size_t want_gran = 0;
+              for (const StepPiece& sp : sit->second) want_gran += vmm::round_up(sp.bytes, gran);
+              if (rec.host_mapped_bytes > want_gran + gran) {
+                table_.release_host_backing(tid, &load_vmm_stats_);
+              }
+            }
+            if (table_.get(tid).host_tier != HostTier::none && table_.get(tid).host_tier != dst_tier) {
               table_.retier_host_backing(tid, dst_tier, &load_vmm_stats_);
             }
-            table_.ensure_host_backing_range(tid, 0, rec.logical_bytes, dst_tier, &load_vmm_stats_);
+            if (has_sparse) {
+              for (const StepPiece& sp : sit->second) {
+                table_.ensure_host_backing_range(tid, sp.offset, sp.bytes, dst_tier, &load_vmm_stats_);
+                if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+                  table_.add_host_valid_range(tid, sp.offset, sp.bytes);
+                }
+              }
+            } else {
+              table_.ensure_host_backing_range(tid, 0, rec.logical_bytes, dst_tier, &load_vmm_stats_);
+              if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+                table_.add_host_valid_range(tid, 0, rec.logical_bytes);
+              }
+            }
           } catch (const std::exception& e) {
             throw std::runtime_error(std::string(e.what()) + " [host_read_kv=" + rec.name +
                                      " tier=" + (dst_tier == HostTier::pageable ? "pageable" : "pinned") +
@@ -3500,9 +3857,6 @@ void PagedRuntime::load_plan(const flyx_resource_plan* plan, bool preserve_resid
                                      " host_created=" + std::to_string(host_pool_.created_bytes() >> 20) + "MiB" +
                                      " w_pin=" + std::to_string(table_.weight_pinned_host_bytes() >> 20) + "MiB" +
                                      " w_pg=" + std::to_string(table_.weight_pageable_host_bytes() >> 20) + "MiB]");
-          }
-          if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
-            table_.add_host_valid_range(tid, 0, rec.logical_bytes);
           }
         }
       }

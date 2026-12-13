@@ -524,14 +524,15 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
     }
   }
   // Keep session KV and recurrent states resident on GPU during prefill when decode also keeps them resident
-  // and VRAM comfortably fits them (eliminates phantom 4-8 GiB host pinned/RAM charges at 256K-512K contexts
+  // and VRAM comfortably fits their active demand-paged footprint (eliminates phantom host pinned/RAM charges
   // and avoids redundant KV D2H/H2D round-trips).
+  const uint64_t kv_gran = base_wopt.vmm ? base_wopt.vmm->granule_bytes : base_wopt.held_granule_bytes;
   if (input.decode_resident_in_other_phase.size() == m.objects.size()) {
     uint64_t kv_res_bytes = 0;
     for (const auto& o : m.objects) {
       if ((o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) &&
           input.decode_resident_in_other_phase[size_t(o.id)] != 0) {
-        kv_res_bytes += o.bytes;
+        kv_res_bytes += active_state_committed_bytes(m, o.id, kv_gran);
       }
     }
     if (kv_res_bytes > 0 &&
@@ -720,7 +721,7 @@ EvaluatedPlan evaluate_residency(const ResourceManifest& m, const std::vector<Eq
       bool all_kv_decode_resident = !input.decode_resident_in_other_phase.empty();
       for (const auto& o : m.objects) {
         if (o.kind == ObjectKind::kv_exact || o.kind == ObjectKind::recurrent_state) {
-          all_kv_bytes += o.bytes;
+          all_kv_bytes += active_state_committed_bytes(m, o.id, kv_gran);
           if (wp.keep[size_t(o.id)] != Keep::resident && o.bytes > 0) any_non_res_kv = true;
           if (o.kind == ObjectKind::kv_exact && o.bytes > 0 && !input.decode_resident_in_other_phase.empty() &&
               (size_t(o.id) >= input.decode_resident_in_other_phase.size() ||

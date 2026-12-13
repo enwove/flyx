@@ -13,8 +13,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace flyx::cuda::paged {
 namespace {
@@ -85,6 +89,11 @@ void require_own_draft(const ObjectTable& table, const KvBuf& kb) {
 }
 
 }  // namespace
+
+bool has_paged_kv_visit(const flyx_bmodel* m, int visit) {
+  if (!m || !m->paged || visit < 0) return false;
+  return find_plane(m, ObjectClass::kv_exact, visit, 0) >= 0 && find_plane(m, ObjectClass::kv_exact, visit, 1) >= 0;
+}
 
 int64_t paged_kv_slots(const flyx_bmodel* m, int visit, size_t plane_row, bool fp8, size_t scale_row) {
   if (!m || !m->paged || visit < 0) return -1;
@@ -199,7 +208,9 @@ void rebind_step_kv_pointers(const flyx_bmodel* m, flyx_seq* s, int visit) {
       const ObjectRecord& drec = table.get(kb.paged_draft_id);
       const bool d_host = rt.is_host_read_object(kb.paged_draft_id);
       const bool d_dev =
-          drec.logical_bytes > 0 && table.device_range_resident_or_bound(kb.paged_draft_id, 0, drec.logical_bytes);
+          drec.logical_bytes > 0 &&
+          (rt.is_resident_object(kb.paged_draft_id) ||
+           table.device_range_resident_or_bound(kb.paged_draft_id, 0, drec.logical_bytes));
       if (d_host || d_dev) {
         if (own) require_own_draft(table, kb);
         uint8_t* dbase = d_host ? drec.host_ptr() : table.current_device_base_ptr(kb.paged_draft_id);
@@ -335,6 +346,11 @@ void sync_paged_kv_pointers(const flyx_bmodel* m, flyx_seq* s, bool materialize_
     if (use_pageable_staged) {
       any_pageable_staged = true;
       continue;  // SparseKvFetcher::sync_bindings owns k/v/ks/vs tail ring + k_page/v_page + page_ctx
+    }
+    if (kb.paged_draft_id < 0 &&
+        SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged) {
+      throw std::logic_error("paged K/V binding: pageable host_read is not supported for exact/QSA layer " +
+                             std::to_string(ki) + " without a paged kv_draft indexer");
     }
     if (s->sparse_kv_fetcher && s->sparse_kv_fetcher->unbind_layer(s, int(ki))) {
       any_ptr_changed = true;
@@ -587,12 +603,92 @@ bool paged_range_unmapped(const flyx_bmodel* m, const uint8_t* ptr, size_t bytes
   return id >= 0 && !paged_range_mapped(m, ptr, bytes);
 }
 
-bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why) noexcept {
+namespace {
+
+void append_kv_active_spans(const KvBuf& kb, int64_t active_slots, int dv_s0, size_t scale_off,
+                            std::vector<std::pair<size_t, size_t>>& out) {
+  out.clear();
+  if (active_slots <= 0 || kb.row == 0) return;
+  const size_t slots = size_t(active_slots);
+  out.push_back({0, slots * kb.row});
+  const size_t srow = size_t(std::max(kb.nkv, 0)) * sizeof(float);
+  if (scale_off > 0 && srow > 0) {
+    out.push_back({scale_off, slots * srow});
+  }
+  if (dv_s0 >= 0 && kb.ring == 0 && dv_s0 < kb.cap) {
+    const size_t dv_off = size_t(dv_s0) * kb.row;
+    const size_t dv_len = size_t(kb.cap - dv_s0) * kb.row;
+    if (dv_len > 0) out.push_back({dv_off, dv_len});
+    if (scale_off > 0 && srow > 0) {
+      out.push_back({scale_off + size_t(dv_s0) * srow, size_t(kb.cap - dv_s0) * srow});
+    }
+  }
+}
+
+void append_draft_active_spans(const KvBuf& kb, int64_t active_slots, std::vector<std::pair<size_t, size_t>>& out) {
+  out.clear();
+  if (active_slots <= 0 || kb.nkv <= 0 || kb.words <= 0) return;
+  const size_t q_bytes = size_t(strata_span(int(active_slots))) * size_t(kb.nkv) * size_t(kb.words) * sizeof(uint32_t);
+  const size_t s_bytes = size_t(active_slots) * size_t(kb.nkv) * sizeof(__half2);
+  if (q_bytes > 0) {
+    out.push_back({0, q_bytes});
+    out.push_back({kb.paged_draft_vq_off, q_bytes});
+  }
+  if (s_bytes > 0) {
+    out.push_back({kb.paged_draft_kqs_off, s_bytes});
+    out.push_back({kb.paged_draft_vqs_off, s_bytes});
+  }
+}
+
+bool trim_host_outside_spans(ObjectTable& table, int tid, const std::vector<std::pair<size_t, size_t>>& keep_spans,
+                             bool release_whole_if_unpinned, bool keep_pinned) {
+  const ObjectRecord& rec = table.get(tid);
+  if (!rec.has_host_backing() || rec.external_host || rec.host_arena_ptr || rec.tier_arena_ptr) return false;
+  if (release_whole_if_unpinned && !keep_pinned) {
+    table.release_host_backing(tid);
+    return true;
+  }
+  const size_t gran = rec.granule;
+  if (gran == 0 || rec.va_bytes == 0) return false;
+  const size_t total_g = rec.va_bytes / gran;
+  std::vector<uint8_t> keep_g(total_g, 0);
+  for (const auto& [off, bytes] : keep_spans) {
+    if (bytes == 0 || off >= rec.va_bytes) continue;
+    const size_t end = std::min(rec.va_bytes, off + bytes);
+    const size_t first_g = off / gran;
+    const size_t end_g = std::min(total_g, (end + gran - 1) / gran);
+    for (size_t g = first_g; g < end_g; ++g) keep_g[g] = 1;
+  }
+  const auto is_backed = [&](size_t g) -> bool {
+    if (rec.host_tier == HostTier::pageable) return g < rec.pageable_granules.size() && rec.pageable_granules[g] != 0;
+    return g < rec.host_granules.size() && rec.host_granules[g] != 0;
+  };
+  bool any = false;
+  size_t g = 0;
+  while (g < total_g) {
+    if (keep_g[g] || !is_backed(g)) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    while (g < total_g && !keep_g[g] && is_backed(g)) ++g;
+    table.release_host_granule_range(tid, run_start * gran, (g - run_start) * gran);
+    any = true;
+  }
+  return any;
+}
+
+}  // namespace
+
+bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why, int rows) noexcept {
   if (!m || !m->paged || !s) return true;
   try {
     const PagedRuntime& rt = *m->paged;
     const uint64_t epoch = rt.backing_epoch();  // read first: a change during the check leaves it unremembered
-    if (s->paged_backed_epoch == epoch) return true;
+    const int64_t active_end = std::min<int64_t>(
+        std::max<int64_t>(s->cap, 1),
+        std::max<int64_t>(int64_t(s->position) + int64_t(s->in_flight_rows()) + std::max(rows, 1), 1));
+    if (s->paged_backed_epoch == epoch && active_end <= s->paged_backed_pos) return true;
     const ObjectTable& table = rt.objects();
     const bool own = own_layout_of(s);
     const auto mode = [&]() -> const char* {
@@ -607,9 +703,16 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why) noe
       if (why) *why = "paged K/V binding: a round of this " + std::string(mode()) + " sequence " + what;
       return false;
     };
-    // What a kernel reads through the pointer sync_paged_kv_pointers gives: host_read's host pages, else device pages.
-    const auto backed = [&](int id, size_t off, size_t bytes) {
-      return rt.is_host_read_object(id) || table.device_range_resident_or_bound(id, off, bytes);
+    // What a kernel reads through the pointer sync_paged_kv_pointers gives: pinned host_read's host pages, else
+    // mapped device pages (pageable host_read is only legal for Strata layers handled by SparseKvFetcher).
+    const auto backed = [&](int id, size_t off, size_t bytes, bool allow_pageable) {
+      if (bytes == 0) return true;
+      if (rt.is_host_read_object(id)) {
+        const ObjectRecord& rec = table.get(id);
+        if (!allow_pageable && rec.host_tier == HostTier::pageable) return false;
+        return rec.host_range_backed(off, bytes);
+      }
+      return table.device_range_resident_or_bound(id, off, bytes);
     };
     const auto unbacked = [&](int id, size_t off, size_t bytes) {
       return refuse("addresses '" + table.get(id).name + "' [" + std::to_string(off) + ", " +
@@ -617,6 +720,7 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why) noe
                     ") neither maps on the device nor reads from host memory: refused before any of its work (an "
                     "OWNER's rounds wait for a plan stating its planes to be published)");
     };
+    std::vector<std::pair<size_t, size_t>> spans;
     for (const KvBuf& kb : s->kv) {
       if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
       const auto active = [&](int id) { return rt.is_resident_object(id) || rt.is_host_read_object(id); };
@@ -628,27 +732,39 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why) noe
       } catch (const std::exception& e) {
         return refuse(std::string("is laid out otherwise by the live plan: ") + e.what());
       }
-      // A packed copy's pageable tiers: SparseKvFetcher binds k/v/ks/vs to its own staging (sync_bindings).
-      if (kb.paged_draft_id >= 0 && active(kb.paged_draft_id) &&
-          SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged)
-        continue;
-      const size_t slots = size_t(std::max(kb.ring > 0 ? kb.ring : kb.cap, 0));
-      const size_t plane = slots * kb.row, scales = slots * size_t(std::max(kb.nkv, 0)) * sizeof(float);
+      const int64_t active_slots =
+          kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end);
+      bool pageable_staged = false;
+      if (kb.paged_draft_id >= 0 && active(kb.paged_draft_id)) {
+        append_draft_active_spans(kb, std::min<int64_t>(std::max<int64_t>(kb.cap, 1), active_end), spans);
+        for (const auto& [off, len] : spans) {
+          if (!backed(kb.paged_draft_id, off, len, /*allow_pageable=*/false))
+            return unbacked(kb.paged_draft_id, off, len);
+        }
+        // A packed copy's pageable tiers: SparseKvFetcher binds k/v/ks/vs to its own staging (sync_bindings),
+        // reading cold exact positions from pageable host backing.
+        pageable_staged =
+            SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged;
+      }
       const struct {
         int id;
         size_t scale_off;
       } planes[] = {{kb.paged_k_id, kb.paged_k_scale_off}, {kb.paged_v_id, kb.paged_v_scale_off}};
       for (const auto& p : planes) {
-        if (!backed(p.id, 0, plane)) return unbacked(p.id, 0, plane);
-        if (p.scale_off > 0 && !backed(p.id, p.scale_off, scales)) return unbacked(p.id, p.scale_off, scales);
+        append_kv_active_spans(kb, active_slots, s->dv.s0, p.scale_off, spans);
+        for (const auto& [off, len] : spans) {
+          if (!backed(p.id, off, len, /*allow_pageable=*/pageable_staged)) return unbacked(p.id, off, len);
+        }
       }
     }
     for (const ShortConvBuf& sc : s->sconv) {
       if (!sc.paged || sc.paged_obj_id < 0) continue;
       const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
-      if (!backed(sc.paged_obj_id, 0, win_bytes)) return unbacked(sc.paged_obj_id, 0, win_bytes);
+      if (!backed(sc.paged_obj_id, 0, win_bytes, /*allow_pageable=*/false))
+        return unbacked(sc.paged_obj_id, 0, win_bytes);
     }
     s->paged_backed_epoch = epoch;
+    s->paged_backed_pos = active_end;
     return true;
   } catch (...) {
     try {
@@ -657,6 +773,110 @@ bool paged_round_backed(const flyx_bmodel* m, flyx_seq* s, std::string* why) noe
     }
     return false;
   }
+}
+
+bool ensure_active_paged_kv(const flyx_bmodel* m, flyx_seq* s, int64_t active_end, cudaStream_t /*stream*/,
+                            bool lock_prefill) {
+  if (!m || !m->paged || !s) return false;
+  PagedRuntime& rt = *m->paged;
+  const int64_t target_end = std::min<int64_t>(std::max<int64_t>(s->cap, 1), std::max<int64_t>(active_end, 1));
+  if (s->paged_backed_epoch == rt.backing_epoch() && target_end <= s->paged_backed_pos) return false;
+  std::unique_lock<std::mutex> plock(const_cast<flyx_bmodel*>(m)->prefill_mu, std::defer_lock);
+  if (lock_prefill) plock.lock();
+  if (s->paged_backed_epoch == rt.backing_epoch() && target_end <= s->paged_backed_pos) return false;
+  if (rt.executor().in_pass()) return false;
+  ObjectTable& table = rt.objects();
+  bool changed = false;
+  auto ensure_span = [&](int tid, size_t off, size_t len, bool allow_pageable) {
+    if (tid < 0 || len == 0) return;
+    if (rt.is_host_read_object(tid)) {
+      const ObjectRecord& rec = table.get(tid);
+      if (!allow_pageable && rec.host_tier == HostTier::pageable) return;
+      if (!rec.host_range_backed(off, len)) {
+        table.ensure_host_backing_range(tid, off, len);
+        table.add_host_valid_range(tid, off, len);
+        changed = true;
+      }
+      return;
+    }
+    if (rt.is_resident_object(tid) && !table.device_range_resident_or_bound(tid, off, len)) {
+      if (rt.grow_resident_span(tid, off, len)) changed = true;
+    }
+  };
+  std::vector<std::pair<size_t, size_t>> spans;
+  for (const KvBuf& kb : s->kv) {
+    if (kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    const bool draft_active =
+        kb.paged_draft_id >= 0 && (rt.is_resident_object(kb.paged_draft_id) || rt.is_host_read_object(kb.paged_draft_id));
+    if (draft_active) {
+      append_draft_active_spans(kb, std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end), spans);
+      for (const auto& [off, len] : spans) ensure_span(kb.paged_draft_id, off, len, /*allow_pageable=*/false);
+    }
+    const bool pageable_staged =
+        draft_active && SparseKvFetcher::classify(rt, kb) == flyx::interfaces::SparseKvTier::pageable_staged;
+    const int64_t active_slots =
+        kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(kb.cap, 1), target_end);
+    append_kv_active_spans(kb, active_slots, s->dv.s0, kb.paged_k_scale_off, spans);
+    for (const auto& [off, len] : spans) ensure_span(kb.paged_k_id, off, len, pageable_staged);
+    append_kv_active_spans(kb, active_slots, s->dv.s0, kb.paged_v_scale_off, spans);
+    for (const auto& [off, len] : spans) ensure_span(kb.paged_v_id, off, len, pageable_staged);
+  }
+  for (const ShortConvBuf& sc : s->sconv) {
+    if (!sc.paged || sc.paged_obj_id < 0) continue;
+    const size_t win_bytes = size_t(FLYX_ROUND_SLOTS) * sc.w_stride * sizeof(float);
+    ensure_span(sc.paged_obj_id, 0, win_bytes, /*allow_pageable=*/false);
+  }
+  return changed;
+}
+
+bool trim_paged_kv_tail(const flyx_bmodel* m, flyx_seq* s, int64_t active_pos) {
+  if (!m || !m->paged || !s) return false;
+  PagedRuntime& rt = *m->paged;
+  if (rt.executor().in_pass()) return false;
+  ObjectTable& table = rt.objects();
+  const int64_t keep_slots = std::max<int64_t>(active_pos, 1);
+  const bool reset_zero = (active_pos <= 0);
+  bool changed = false;
+  std::vector<std::pair<size_t, size_t>> keep;
+  for (const KvBuf& kb : s->kv) {
+    if (kb.ring > 0 || kb.paged_k_id < 0 || kb.paged_v_id < 0) continue;
+    const int64_t clamped_slots = std::min<int64_t>(std::max<int64_t>(kb.cap, 1), keep_slots);
+    const struct {
+      int id;
+      size_t scale_off;
+    } planes[] = {{kb.paged_k_id, kb.paged_k_scale_off}, {kb.paged_v_id, kb.paged_v_scale_off}};
+    for (const auto& p : planes) {
+      append_kv_active_spans(kb, clamped_slots, s->dv.s0, p.scale_off, keep);
+      if (rt.is_resident_object(p.id)) {
+        if (rt.trim_resident_object_spans(p.id, keep)) changed = true;
+      }
+      const bool is_hr = rt.is_host_read_object(p.id);
+      if (reset_zero || is_hr) {
+        if (trim_host_outside_spans(table, p.id, keep, /*release_whole_if_unpinned=*/reset_zero,
+                                    /*keep_pinned=*/is_hr)) {
+          changed = true;
+        }
+      }
+    }
+    if (kb.paged_draft_id >= 0) {
+      append_draft_active_spans(kb, clamped_slots, keep);
+      if (rt.is_resident_object(kb.paged_draft_id)) {
+        if (rt.trim_resident_object_spans(kb.paged_draft_id, keep)) changed = true;
+      }
+      const bool is_hr = rt.is_host_read_object(kb.paged_draft_id);
+      if (reset_zero || is_hr) {
+        if (trim_host_outside_spans(table, kb.paged_draft_id, keep, /*release_whole_if_unpinned=*/reset_zero,
+                                    /*keep_pinned=*/is_hr)) {
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) {
+    s->paged_backed_epoch = 0;
+    s->paged_backed_pos = 0;
+  }
+  return changed;
 }
 
 PagedHome paged_range_home(const flyx_bmodel* m, int tid, size_t offset, size_t bytes) {
@@ -763,7 +983,7 @@ void paged_fold_host_window(const flyx_bmodel* m, int tid, size_t slot_floats, i
                        cudaMemcpyDeviceToHost, stream));
 }
 
-bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream) {
+bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream_t stream, int64_t active_end) {
   if (!m || !m->paged || !s) return false;
   PagedRuntime& rt = *m->paged;
   const ObjectTable& table = rt.objects();
@@ -773,9 +993,15 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
   // a sequence continuing past position 0 (e.g., a direct tail pass after plan-active passes on resident
   // recurrent_state objects) must preserve its already-backed ShortConv windows.
   const bool zero_sconv = (s->position == 0);
+  const int64_t default_end =
+      std::max<int64_t>(int64_t(s->position) + int64_t(s->in_flight_rows()) +
+                            std::max<int64_t>(s->pass_cap, FLYX_MAX_WIDE_ROWS),
+                        1);
+  const int64_t want_end =
+      std::min<int64_t>(std::max<int64_t>(s->cap, 1), active_end > 0 ? active_end : default_end);
   bool any = false;
   for (const KvBuf& kb : s->kv) {
-    const int64_t positions = kb.ring > 0 ? kb.ring : s->cap;
+    const int64_t positions = kb.ring > 0 ? int64_t(kb.ring) : std::min<int64_t>(std::max<int64_t>(s->cap, 1), want_end);
     if (positions <= 0 || kb.row == 0) continue;
     const size_t plane_need = size_t(positions) * kb.row;
     const size_t scale_need = size_t(positions) * size_t(kb.nkv) * sizeof(float);
@@ -789,6 +1015,25 @@ bool ensure_direct_kv_mapped(const flyx_bmodel* m, const flyx_seq* s, cudaStream
       if (tid < 0 || plane.need == 0) continue;
       rt.ensure_direct_span(tid, off, plane.need, stream, /*zero=*/false);
       any = true;
+    }
+    if (s->dv.s0 >= 0 && kb.ring == 0 && s->dv.s0 < s->cap) {
+      const size_t dv_off = size_t(s->dv.s0) * kb.row;
+      const size_t dv_need = size_t(s->cap - s->dv.s0) * kb.row;
+      const size_t dv_soff = size_t(s->dv.s0) * size_t(kb.nkv) * sizeof(float);
+      const size_t dv_sneed = size_t(s->cap - s->dv.s0) * size_t(kb.nkv) * sizeof(float);
+      const struct {
+        const void* ptr;
+        size_t extra_off;
+        size_t need;
+      } dv_planes[] = {{kb.k, dv_off, dv_need}, {kb.v, dv_off, dv_need},
+                       {kb.ks, dv_soff, dv_sneed}, {kb.vs, dv_soff, dv_sneed}};
+      for (const auto& plane : dv_planes) {
+        size_t base_off = 0;
+        const int tid = find_containing(table, plane.ptr, &base_off);
+        if (tid < 0 || plane.need == 0) continue;
+        rt.ensure_direct_span(tid, base_off + plane.extra_off, plane.need, stream, /*zero=*/false);
+        any = true;
+      }
     }
   }
   for (const ShortConvBuf& sc : s->sconv) {
@@ -828,27 +1073,55 @@ void bind_paged_kv(const flyx_bmodel* m, cudaStream_t* async_stream) {
   const auto t0 = std::chrono::steady_clock::now();
   try {
     std::vector<int> reloaded_tids;
+    std::unordered_set<int> seen_tids;
     for (const StepPiece& piece : rt.resident_pieces()) {
+      if (!seen_tids.insert(piece.object).second) continue;
       const ObjectRecord& rec = rt.objects().get(piece.object);
       if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;
       if (!rec.has_host_backing() || rec.host_valid.empty()) continue;
       const uint8_t* host = rec.host_ptr();
       if (!host) continue;
-      // Only the ranges a prefill write-back committed: positions the decode rounds since wrote (and
-      // ranges never written) keep whatever the pinned pages already hold. The whole committed range
-      // copies (clamped to the VA reservation, which the pin's granule rounding covers): a decode
-      // plan's logical bytes can be smaller than the prefill layout's extent (its slots come from
-      // the decode context), and truncating to them would cut the scale planes' tail.
-      const size_t cap = rec.is_pool_resident() ? rec.resident_pool_bytes : rec.va_bytes;
+      // Only the ranges a prefill write-back committed that intersect currently mapped device pages:
+      // demand-paged decode plans map active spans only, so clipping each host_valid interval against
+      // mapped device granule runs avoids touching unmapped tail granules while copying every live byte.
       bool copied_any = false;
-      for (const auto& [begin, end] : rec.host_valid) {
-        const size_t lo = begin, hi = end < cap ? end : cap;
-        if (hi <= lo) continue;
-        uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
-        const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
-        if (!synced) any_async = true;
-        copied += hi - lo;
-        copied_any = true;
+      if (rec.is_pool_resident()) {
+        const size_t cap = rec.resident_pool_bytes;
+        for (const auto& [begin, end] : rec.host_valid) {
+          const size_t lo = begin, hi = end < cap ? end : cap;
+          if (hi <= lo) continue;
+          uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
+          const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
+          if (!synced) any_async = true;
+          copied += hi - lo;
+          copied_any = true;
+        }
+      } else if (rec.granule > 0) {
+        const size_t gran = rec.granule;
+        const size_t cap = rec.va_bytes;
+        for (const auto& [begin, end] : rec.host_valid) {
+          const size_t r_lo = begin, r_hi = end < cap ? end : cap;
+          if (r_hi <= r_lo) continue;
+          const size_t first_g = r_lo / gran;
+          const size_t end_g = std::min((r_hi + gran - 1) / gran, rec.device_granules.size());
+          size_t g = first_g;
+          while (g < end_g) {
+            if (!rec.device_granules[g]) {
+              ++g;
+              continue;
+            }
+            const size_t run_start = g;
+            while (g < end_g && rec.device_granules[g]) ++g;
+            const size_t lo = std::max(r_lo, run_start * gran);
+            const size_t hi = std::min(r_hi, g * gran);
+            if (hi <= lo) continue;
+            uint8_t* dst = rt.objects().current_device_ptr(piece.object, lo, hi - lo);
+            const bool synced = copy_h2d_host_aware(dst, host + lo, rec.host_tier, hi - lo, stream);
+            if (!synced) any_async = true;
+            copied += hi - lo;
+            copied_any = true;
+          }
+        }
       }
       if (copied_any) reloaded_tids.push_back(piece.object);
     }

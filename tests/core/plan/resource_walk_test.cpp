@@ -1663,5 +1663,44 @@ int main() {
       check(!plan::validate_stream_arena(m, wp, wr, shifted), "a misaligned scale plane inside a gap is rejected");
     }
   }
+  {
+    // ABI 115 demand-paged persistent state: a 1M-capacity FP8 kv_exact object (512 MiB data + 16 MiB scale)
+    // whose active step uses touch only [0, 16 MiB) data and [512 MiB, 512.5 MiB) scale bills ONLY the active
+    // granules (18 MiB) under BOTH Keep::resident and Keep::host_read, emits 2 disjoint resident_spans, and
+    // matches simulate_flat_plan_held_peak byte-for-byte.
+    ResourceManifest m;
+    const uint64_t g = 2ull << 20;
+    const uint64_t scale_base = 256ull * g;  // 512 MiB
+    const uint64_t kv_cap = scale_base + 8ull * g;  // 528 MiB
+    const int kv = add(m, "kv_demand", ObjectKind::kv_exact, OwnerKind::visit, 0, kv_cap, 1, true);
+    const uint64_t data_act = 16ull << 20;
+    const uint64_t scale_act = 512ull << 10;
+    m.steps.push_back(step("decode_v0", 0,
+                           {StepUse{kv, 0, data_act, Access::read_write, 4096, 0, 0, data_act - 4096},
+                            StepUse{kv, 0, scale_act, Access::read_write, 16, 0, scale_base, scale_base + scale_act - 16}}));
+    plan::WalkOptions opt;
+    opt.held_granule_bytes = g;
+
+    plan::WalkPlan wp_res = plan::keep_everything(m, plan::Keep::resident);
+    const auto wr_res = plan::walk(m, wp_res, opt);
+    check(wr_res.valid && wr_res.resident_bytes == data_act + scale_act && wr_res.held_peak_bytes == 18ull << 20 &&
+              wr_res.resident_spans.size() == 2 && wr_res.resident_spans[0].offset == 0 &&
+              wr_res.resident_spans[0].bytes == data_act && wr_res.resident_spans[1].offset == scale_base &&
+              wr_res.resident_spans[1].bytes == scale_act,
+          "demand-paged Keep::resident FP8 kv_exact bills only active granules (18 MiB) and emits 2 resident_spans");
+    interfaces::ManifestRequest req;
+    req.rows = 1;
+    req.phase = interfaces::ManifestPhase::decode;
+    const auto flat = plan::flatten_resource_plan(m, wr_res, req, 1, nullptr, &wp_res);
+    const uint64_t sim_peak = plan::simulate_flat_plan_held_peak(*flat.c_plan(), ~0u, g);
+    check(flat.header.n_resident_spans == 2 && sim_peak == 18ull << 20,
+          "flattened ABI 115 plan carries 2 resident_spans and simulates exact 18 MiB held peak");
+
+    plan::WalkPlan wp_hr = plan::keep_everything(m, plan::Keep::host_read);
+    const auto wr_hr = plan::walk(m, wp_hr, opt);
+    check(wr_hr.valid && wr_hr.resident_bytes == 0 && wr_hr.host_peak_bytes == 18ull << 20 &&
+              wr_hr.resident_spans.size() == 2,
+          "demand-paged Keep::host_read FP8 kv_exact bills only active pinned host granules (18 MiB)");
+  }
   return test::finish("resource_walk_test");
 }

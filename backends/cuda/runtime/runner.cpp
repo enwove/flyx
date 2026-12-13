@@ -381,6 +381,8 @@ void forget_canvas(flyx_seq* s, cudaStream_t st) {
 }
 
 // Empty recurrent state; the positional state (K/V caches, the hidden ring) needs no reset.
+// Never shrink positional demand buffers or paged K/V here: rewind(pos > 0) falls back to reset_state before the
+// caller restores a local checkpoint whose linear K/V in [0, ck.pos) must survive.
 void reset_state(flyx_seq* s, int anchor) {
   sync_stream(s);
   if (s->m->offload) s->m->offload->reset_cold_driver(s);
@@ -602,6 +604,19 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     if (p->pass_by_pass && !p->owned_prefill_alloc && m->layer_major.sub_rows > 0 && n > m->layer_major.sub_rows)
       return fail("prefill: the shared buffers are laid out for smaller sub-passes");
     s->kept_state = true;  // the pass writes the slots from here on, whatever becomes of it
+    const int64_t prefill_end = int64_t(s->position) + int64_t(n);
+    if (would_shrink_seq_demand_buffers(s, prefill_end)) {
+      sync_stream(s);
+      shrink_seq_demand_buffers(s, prefill_end);
+    }
+    ensure_seq_demand_buffers(s, prefill_end, s->st);
+    if (m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+      if (s->position == 0 && !m->paged->executor().in_pass()) {
+        sync_stream(s);
+        paged::trim_paged_kv_tail(m, s, prefill_end);
+      }
+      paged::ensure_active_paged_kv(m, s, prefill_end, s->st, /*lock_prefill=*/false);
+    }
     RowBufs* bufs = p->owned_prefill_alloc ? &p->owned_prefill_bufs : &m->prefill_bufs;
     if (!p->owned_prefill_alloc) {
       save_prefill_owner(m);
@@ -2270,9 +2285,9 @@ static int validate_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
 // A round whose paged planes the live plan backs with neither device pages nor host reads (paged::paged_round_backed: an
 // OWNER's planes under a plan published for another session) would address unmapped VA and lose the context: refused
 // before submit_round changes anything of the sequence or queues any work.  Kept per plan publish (backing_epoch).
-static int refuse_unbacked_round(flyx_seq* s, const char* what) {
+static int refuse_unbacked_round(flyx_seq* s, const char* what, int rows = 1) {
   std::string why;
-  if (paged::paged_round_backed(s->m, s, &why)) return 0;
+  if (paged::paged_round_backed(s->m, s, &why, rows)) return 0;
   return guarded([&] { return fail(std::string(what) + ": " + why); });
 }
 
@@ -2284,6 +2299,8 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
   s->snap_pos = -1;  // rounds write the round slots
   return guarded([&] {
     s->kept_state = true;  // the round writes rows from its position on, before read_result moves the position
+    const int64_t est_round_end =
+        int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(std::max(p->width + 1, 1));
     // Load-time phase-2 startup probes (round_dispatch, graph_capture) can launch a decode round
     // on a fresh scratch sequence without a preceding prefill pass. Ensure direct KV/ShortConv
     // holds are mapped before the round touches their fixed VAs; seq_free releases them on exit.
@@ -2293,8 +2310,9 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
         // here with no other mapping, and the holds are the model's (PagedRuntime), not this sequence's.  No caller
         // holds prefill_mu here (launch released its own; the batch takes it later, after the expert page lock).
         std::lock_guard<std::mutex> plock(s->m->prefill_mu);
-        paged::ensure_direct_kv_mapped(s->m, s, s->st);
+        paged::ensure_direct_kv_mapped(s->m, s, s->st, est_round_end);
       } else if (s->m->paged->plan_phase() == 1u) {
+        paged::ensure_active_paged_kv(s->m, s, est_round_end, s->st, /*lock_prefill=*/true);
         paged::sync_paged_kv_pointers(s->m, s, /*materialize_draft=*/true, p->width + 1);
         if (s->position == 0 && s->pending.empty()) {
           for (const ShortConvBuf& sc : s->sconv) {
@@ -2332,6 +2350,11 @@ static int submit_round(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, boo
     RoundPass r = round_pass(p, s, g, shared, !device_stops);
     if (audit) r.ps.audit = s->bus_bill.get();
     const Pass& ps = r.ps;
+    const int64_t exact_round_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(ps.rows);
+    ensure_seq_demand_buffers(s, exact_round_end, s->st);
+    if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+      paged::ensure_active_paged_kv(s->m, s, exact_round_end, s->st, /*lock_prefill=*/!shared);
+    }
     flyx::cuda::audit::step("round", 0, ps.rows);
     int row_class = ps.rows >= kHybridTakeWideRows;
     // Its MoE layers may ring the CPU's workers; a round the per-token hybrid runs plain in every row class it can
@@ -2533,15 +2556,28 @@ int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g) {
   // calibration/startup-probe sequences that launch a decode round directly (e.g. startup_measure_graph_capture,
   // round_dispatch) have ObjectTable-bound KV/ShortConv fixed VAs with no physical pages yet: map them directly
   // for the probe sequence (released on seq_free).
+  const int round_rows = std::max(p->width + 1, 1);
+  const int64_t active_end = int64_t(s->position) + int64_t(s->in_flight_rows()) + int64_t(round_rows);
   if (s->m->paged && (s->m->paged->plan_phase() == 2u || s->m->paged->plan_phase() == 3u)) {
     try {
       std::lock_guard<std::mutex> plock(s->m->prefill_mu);
-      paged::ensure_direct_kv_mapped(s->m, s, s->st);
+      paged::ensure_direct_kv_mapped(s->m, s, s->st, active_end);
+    } catch (const std::exception& e) {
+      return fail_exception(e, "launch: ");
+    }
+  } else if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+    try {
+      paged::ensure_active_paged_kv(s->m, s, active_end, s->st, /*lock_prefill=*/true);
     } catch (const std::exception& e) {
       return fail_exception(e, "launch: ");
     }
   }
-  if (const int rc = refuse_unbacked_round(s, "launch")) return rc;
+  try {
+    ensure_seq_demand_buffers(s, active_end, s->st);
+  } catch (const std::exception& e) {
+    return fail_exception(e, "launch: ");
+  }
+  if (const int rc = refuse_unbacked_round(s, "launch", round_rows)) return rc;
   return submit_round(p, s, g);
 }
 
@@ -2919,8 +2955,18 @@ int launch_batch(flyx_plan* const* plans, flyx_seq* const* seqs, const flyx_gen_
     if (m->offload && m->offload->cold_error_pending(seqs[i]))
       return fail("launch_batch: a sequence whose cold experts failed");
     if (const int rc = validate_round(plans[i], seqs[i], gens[i])) return rc;
+    const int r_rows = std::max(plans[i]->width + 1, 1);
+    const int64_t r_end = int64_t(seqs[i]->position) + int64_t(seqs[i]->in_flight_rows()) + int64_t(r_rows);
+    if (const int rc = guarded([&] {
+          if (!maps_direct && m->paged && m->paged->has_plan() && m->paged->plan_phase() == 1u) {
+            paged::ensure_active_paged_kv(m, seqs[i], r_end, seqs[i]->st, /*lock_prefill=*/true);
+          }
+          ensure_seq_demand_buffers(seqs[i], r_end, seqs[i]->st);
+          return 0;
+        }))
+      return rc;
     // Every member's planes backed before the first member's round (or sync) goes out.
-    return maps_direct ? 0 : refuse_unbacked_round(seqs[i], "launch_batch");
+    return maps_direct ? 0 : refuse_unbacked_round(seqs[i], "launch_batch", r_rows);
   };
   if (serial)
     return launch_serial_batch(
@@ -3250,6 +3296,11 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
     if (s->state_unknown()) {
       for (auto& ck : s->ckp) ck.valid = false;
       reset_state(s, anchor);
+      shrink_seq_demand_buffers(s, 0);
+      if (s->m->paged && s->m->paged->has_plan() && !s->m->paged->executor().in_pass()) {
+        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        paged::trim_paged_kv_tail(s->m, s, 0);
+      }
       return int(pos == 0);
     }
     if (pos > s->position) return fail("cannot rewind forward");
@@ -3340,9 +3391,25 @@ int rewind(flyx_seq* s, int32_t pos, int32_t anchor) {
       s->rope_delta = mt.rope_delta;
       s->prev_pos3d_at = -1;
       if (pos < s->head_pos) s->head_pos = -1;
+      const int prev_pos = s->position;
       s->qsa_resync(s->position, pos, pos);
       set_params(s, pos, anchor, r + 1);
       s->reload_page_ring(pos);
+      int64_t keep_hi = pos;
+      for (const auto& ck : s->ckp) {
+        if (ck.valid && ck.pos > keep_hi) keep_hi = ck.pos;
+      }
+      const bool shrink_demand = would_shrink_seq_demand_buffers(s, keep_hi);
+      const bool shrink_paged = (prev_pos - keep_hi >= 4096) && s->m->paged && s->m->paged->has_plan() &&
+                                !s->m->paged->executor().in_pass();
+      if (shrink_demand || shrink_paged) {
+        sync_stream(s);
+        if (shrink_demand) shrink_seq_demand_buffers(s, keep_hi);
+        if (shrink_paged) {
+          std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+          paged::trim_paged_kv_tail(s->m, s, keep_hi);
+        }
+      }
       CK(cudaGetLastError());
       return 1;
     }
@@ -3422,6 +3489,11 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
     if (failed && (s->dring.slots() || s->ckp[c].pos > s->position))
       return fail("restore after a failed call: a whole snapshot or a rewind to zero recovers its state");
     s->kept_state = true;  // the checkpoint's state goes onto the slots before set_params settles the position
+    const int prev_pos = s->position;
+    ensure_seq_demand_buffers(s, s->ckp[c].pos, s->st);
+    if (s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+      paged::ensure_active_paged_kv(s->m, s, s->ckp[c].pos, s->st, /*lock_prefill=*/true);
+    }
     // Flush any uncommitted round rows to host memory and drop stale cached groups before restoring the
     // checkpoint's exact-window ring slots.
     s->qsa_resync(s->position, s->ckp[c].pos, s->ckp[c].pos);
@@ -3441,6 +3513,21 @@ int restore(flyx_seq* s, int32_t c, int32_t anchor) {
         if (ck.pos > s->position) ck.valid = false;
       s->ple_failed.store(false, std::memory_order_release);
       s->unread_dropped = false;
+    }
+    int64_t keep_hi = s->position;
+    for (const auto& ck : s->ckp) {
+      if (ck.valid && ck.pos > keep_hi) keep_hi = ck.pos;
+    }
+    const bool shrink_demand = would_shrink_seq_demand_buffers(s, keep_hi);
+    const bool shrink_paged = (prev_pos - keep_hi >= 4096) && s->m->paged && s->m->paged->has_plan() &&
+                              !s->m->paged->executor().in_pass();
+    if (shrink_demand || shrink_paged) {
+      sync_stream(s);
+      if (shrink_demand) shrink_seq_demand_buffers(s, keep_hi);
+      if (shrink_paged) {
+        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        paged::trim_paged_kv_tail(s->m, s, keep_hi);
+      }
     }
     return s->position;
   });
@@ -3935,6 +4022,10 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     return fail(err);
   return guarded([&] {
     check_idle(s, h.begin == 0);
+    const int prev_pos = s->position;
+    if (h.pos > 0 && s->m->paged && s->m->paged->has_plan() && s->m->paged->plan_phase() == 1u) {
+      paged::ensure_active_paged_kv(s->m, s, h.pos, s->st, /*lock_prefill=*/true);
+    }
     {
       // Before any state or byte changes: every range the load writes through a pointer has device pages (a paged
       // object's range without them, not routed below, refuses the load and leaves the sequence as it was).
@@ -3998,6 +4089,7 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
       s->qsa_resync(s->position, h.begin, INT_MAX);
       sync_stream(s);
     }
+    if (h.pos > 0) ensure_seq_demand_buffers(s, h.pos, s->st);
     snapshot_parts(s, -1, h.begin, h.pos, h.flags, host, false);
     s->qsa_resync(h.begin, h.pos, h.begin);
     s->reload_page_ring(h.pos);
@@ -4021,6 +4113,16 @@ int snapshot_load(flyx_seq* s, const flyx_host_pieces* src, uint64_t bytes, int3
     }
     s->dring.loaded(h.pos);
     sync_stream(s);  // the bytes are the caller's
+    if (h.begin == 0) {
+      if (would_shrink_seq_demand_buffers(s, h.pos)) {
+        shrink_seq_demand_buffers(s, h.pos);
+      }
+      if ((h.pos == 0 || prev_pos - h.pos >= 4096) && s->m->paged && s->m->paged->has_plan() &&
+          !s->m->paged->executor().in_pass()) {
+        std::lock_guard<std::mutex> plock(const_cast<flyx_bmodel*>(s->m)->prefill_mu);
+        paged::trim_paged_kv_tail(s->m, s, h.pos);
+      }
+    }
     if (s->ple_failed.exchange(false) || std::exchange(s->unread_dropped, false)) {
       for (auto& ck : s->ckp) ck.valid = false;
     }

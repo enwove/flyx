@@ -1056,6 +1056,10 @@ struct SparseKvFetcherDeleter {
   void operator()(SparseKvFetcher* p) const noexcept;
 };
 }  // namespace paged
+class VmmDemandBuf;
+void ensure_seq_demand_buffers(flyx_seq* s, int64_t active_end, cudaStream_t stream);
+bool would_shrink_seq_demand_buffers(const flyx_seq* s, int64_t active_pos);
+bool shrink_seq_demand_buffers(flyx_seq* s, int64_t active_pos);
 
 // Direct-to-slab bump allocator attached to flyx_bmodel during dry-run sizing (measure_only=true) or single-pass
 // Disk->Final materialization (device=true for VRAM, device=false for Pinned/Pageable host slabs).
@@ -1101,6 +1105,8 @@ struct ModelAllocations {
   std::atomic<size_t> pinned_bytes{0};
   // Device bytes held by the model's paged VRAM PagePool (updated by PagePool's accounting callback).
   std::atomic<size_t> paged_dev_bytes{0};
+  // Device bytes currently committed by per-sequence demand-paged VMM buffers (IndexBuf / unpaged linear KvBuf).
+  std::atomic<size_t> seq_demand_dev_bytes{0};
   // Device bytes of the paged decode rounds' pageable expert stage (paged/pageable_stage.h): sized by a decode publish,
   // given back before every executable publish, read with the pool above by memory() (flyx_memory_info::paged_device).
   std::atomic<size_t> pageable_stage_bytes{0};
@@ -1835,6 +1841,7 @@ struct flyx_seq {
     if (page_pinned_host) cudaFreeHost(page_pinned_host);
     if (paged_strata_buf) cudaFree(paged_strata_buf);
     sparse_kv_fetcher.reset();
+    demand_bufs.clear();
     release_mapped();
     for (auto e : stage_ready)
       if (e) cudaEventDestroy(e);
@@ -1866,9 +1873,11 @@ struct flyx_seq {
   // ABI 113: its layout's paged_kv (FLYX_PAGED_KV_*, take_method), and where alloc_state put each cache of kv[]
   // (FLYX_KV_HOME_*, paged/kv_slot_policy.h kv_home), which seq_kv_geometry reports for the target's.
   int paged_kv_mode = FLYX_PAGED_KV_LIVE;
-  // The PagedRuntime::backing_epoch at which every paged plane a round of this sequence addresses was last found backed
-  // (bind_kv.h paged_round_backed); 0: not since it was built.  Only a positive check is remembered.
+  // The PagedRuntime::backing_epoch and highest active position [0, paged_backed_pos) at which every paged plane a
+  // round of this sequence addresses was last found backed (bind_kv.h paged_round_backed); 0: not since it was built.
+  // Only a positive check is remembered.
   uint64_t paged_backed_epoch = 0;
+  int64_t paged_backed_pos = 0;
   std::vector<int8_t> kv_home;
   // Whether it bound any: its K/V planes, low-bit copy or ShortConv windows are ObjectTable's per-sequence objects,
   // which only flyx_bmodel::paged_kv_owner's sequence binds.
@@ -1927,6 +1936,21 @@ struct flyx_seq {
   size_t paged_strata_buf_bytes = 0;
   int paged_strata_nh = 0, paged_strata_nkv = 0, paged_strata_hd = 0, paged_strata_g_hd = 0;
   std::unique_ptr<flyx::cuda::paged::SparseKvFetcher, flyx::cuda::paged::SparseKvFetcherDeleter> sparse_kv_fetcher;
+  // Per-sequence demand-paged VMM buffers for kv_cap-scaled unpaged device state (QSA IndexBuf::groups /
+  // group_scales, plain-arena linear KvBuf planes > 1 VMM granule): VA reserved once at seq_new, committed on
+  // demand as position grows and tail-unmapped on reset/rewind/restore/teardown.
+  struct DemandBufDeleter {
+    void operator()(flyx::cuda::VmmDemandBuf* p) const noexcept;
+  };
+  struct DemandBufEntry {
+    std::unique_ptr<flyx::cuda::VmmDemandBuf, DemandBufDeleter> buf;
+    size_t elem_stride = 0;  // bytes per logical slot
+    int64_t max_slots = 0;   // maximum logical slots covered by the reserved VA
+    int group = 1;           // position divisor (1 for linear KvBuf, ib.group for IndexBuf)
+    int pad_slots = 0;       // extra trailing slots beyond ceil(pos / group) (e.g. 1 for IndexBuf)
+    bool zero_on_grow = false;
+  };
+  std::vector<DemandBufEntry> demand_bufs;
   struct Mapped {
     unsigned long long va = 0, view = 0;
     size_t dev = 0, bytes = 0, va_bytes = 0, stage = 0;  // stage: the view's bytes past dev, its staging's

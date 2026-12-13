@@ -108,35 +108,35 @@ const char* object_class_scope(ObjectClass kind) {
   return "other";
 }
 
-bool ObjectRecord::host_range_valid(size_t offset, size_t bytes) const {
+bool ObjectRecord::host_range_backed(size_t offset, size_t bytes) const {
   if (bytes == 0) return true;
   if (!host_ptr()) return false;
   if (offset > va_bytes || bytes > va_bytes - offset) return false;
   // The bound external buffer's length is a hard bound: bytes past it are not in this allocation at all.
-  if (external_host && external_host_bytes > 0 && offset + bytes > external_host_bytes) return false;
-  if (!contains_interval(host_valid, offset, offset + bytes)) return false;
-  if (host_arena_ptr) {
-    return offset + bytes <= host_arena_bytes;
-  }
-  if (tier_arena_ptr) {
-    return offset + bytes <= tier_arena_bytes;
-  }
-  if (!external_host) {
-    const size_t first_g = offset / granule;
-    const size_t end_g = (offset + bytes + granule - 1) / granule;
-    if (host_tier == HostTier::pageable) {
-      if (end_g > pageable_granules.size()) return false;
-      for (size_t g = first_g; g < end_g; ++g) {
-        if (!pageable_granules[g]) return false;
-      }
-    } else {
-      if (end_g > host_granules.size()) return false;
-      for (size_t g = first_g; g < end_g; ++g) {
-        if (!host_granules[g]) return false;
-      }
+  if (external_host) return external_host_bytes == 0 || offset + bytes <= external_host_bytes;
+  if (host_arena_ptr) return offset + bytes <= host_arena_bytes;
+  if (tier_arena_ptr) return offset + bytes <= tier_arena_bytes;
+  if (granule == 0 || host_tier == HostTier::none) return false;
+  const size_t first_g = offset / granule;
+  const size_t end_g = (offset + bytes + granule - 1) / granule;
+  if (host_tier == HostTier::pageable) {
+    if (end_g > pageable_granules.size()) return false;
+    for (size_t g = first_g; g < end_g; ++g) {
+      if (!pageable_granules[g]) return false;
+    }
+  } else {
+    if (end_g > host_granules.size()) return false;
+    for (size_t g = first_g; g < end_g; ++g) {
+      if (!host_granules[g]) return false;
     }
   }
   return true;
+}
+
+bool ObjectRecord::host_range_valid(size_t offset, size_t bytes) const {
+  if (bytes == 0) return true;
+  if (!host_range_backed(offset, bytes)) return false;
+  return contains_interval(host_valid, offset, offset + bytes);
 }
 
 bool ObjectRecord::device_range_mapped(size_t offset, size_t bytes) const {

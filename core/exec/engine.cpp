@@ -17376,17 +17376,35 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
       }
       return false;
     }
-    in.pending_prefill_carried_device_bytes = ws_bytes;
-    // Under WDDM / paged GPU memory, phase=0 VMM remapping and desktop compositor fluctuations can consume
-    // 16-64 MiB of physical VRAM between prefill_budgets() and prefill_workspace allocation; reserve 128 MiB
-    // headroom so exact-packed prefill plans never trip the reserve_floor on a 2 MiB workspace grow. The
-    // fluctuation sits between the budget and the allocation, so it is kept whatever the reserve's source.
-    if (in.gpu_memory_paged || mi.reserve_floor > 0) {
-      // Saturating, like the steady pad above: a wrapped sum would read as a small carried workspace.
-      in.pending_prefill_carried_device_bytes =
-          in.pending_prefill_carried_device_bytes > UINT64_MAX - (128ull << 20)
-              ? UINT64_MAX
-              : in.pending_prefill_carried_device_bytes + (128ull << 20);
+    const std::string lm = interfaces::backend_opt_get(opt_.backend_options, "prefill_layer_major");
+    const bool perm_is_layer_major = !lm.empty() && lm != "0";
+    const bool fits_perm =
+        ord == interfaces::PrefillOrder::pass_by_pass && !perm_is_layer_major && pass_rows <= prefill_chunk_ &&
+        plans_.prefill != nullptr;
+    const int eff_sub_rows =
+        (ord == interfaces::PrefillOrder::layer_by_layer && sub_rows > 0 && sub_rows < pass_rows) ? sub_rows : 0;
+    const std::tuple<int, int, int> plan_key{pass_rows, int(ord), eff_sub_rows};
+    const bool already_lowered =
+        fits_perm || (unified_prefill_plans_.find(plan_key) != unified_prefill_plans_.end());
+    if (already_lowered) {
+      // The carried workspace for this exact prefill shape is already live in VRAM (already deducted from mi.free);
+      // do not subtract its quote a second time on subsequent passes of a multi-pass prefill.
+      in.pending_prefill_carried_device_bytes = 0;
+    } else {
+      // Lowering a new temporary prefill plan releases any previously cached temporary plan first.
+      const uint64_t prev_ws = unified_prefill_plans_.empty() ? 0 : unified_prefill_plan_ws_bytes_;
+      in.pending_prefill_carried_device_bytes = ws_bytes > prev_ws ? (ws_bytes - prev_ws) : 0;
+      // Under WDDM / paged GPU memory, phase=0 VMM remapping and desktop compositor fluctuations can consume
+      // 16-64 MiB of physical VRAM between prefill_budgets() and prefill_workspace allocation; reserve 128 MiB
+      // headroom so exact-packed prefill plans never trip the reserve_floor on a 2 MiB workspace grow. The
+      // fluctuation sits between the budget and the allocation, so it is kept whatever the reserve's source.
+      if (in.gpu_memory_paged || mi.reserve_floor > 0) {
+        // Saturating, like the steady pad above: a wrapped sum would read as a small carried workspace.
+        in.pending_prefill_carried_device_bytes =
+            in.pending_prefill_carried_device_bytes > UINT64_MAX - (128ull << 20)
+                ? UINT64_MAX
+                : in.pending_prefill_carried_device_bytes + (128ull << 20);
+      }
     }
   }
 
@@ -17762,6 +17780,7 @@ void Engine::clear_unified_runtime() {
     }
   }
   unified_prefill_plans_.clear();
+  unified_prefill_plan_ws_bytes_ = 0;
   steady_decode_budgets_.reset();
   expert_heat_.clear();
   phys_to_first_visit_.clear();
@@ -18128,6 +18147,7 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
       if (p) api_->plan_free(p);
     }
     unified_prefill_plans_.clear();
+    unified_prefill_plan_ws_bytes_ = 0;
   }
   ForcedShape fs;
   fs.width = width;
@@ -18138,6 +18158,22 @@ flyx_plan* Engine::acquire_unified_prefill_plan(const plan::HandPlanShape& shape
     return nullptr;
   }
   unified_prefill_plans_[key] = lowered;
+  unified_prefill_plan_ws_bytes_ = 0;
+  if ((api_->prefill_carried_workspace || api_->prefill_workspace) && model_) {
+    if (shape_nodes_.empty()) shape_nodes_ = model_->prefill_program();
+    flyx_program prog{};
+    prog.phase = FLYX_PHASE_PREFILL;
+    prog.nodes = shape_nodes_.data();
+    prog.n_nodes = uint32_t(shape_nodes_.size());
+    prog.max_rows = width;
+    prog.temporary = 1;
+    prog.order = order == interfaces::PrefillOrder::layer_by_layer ? FLYX_PROGRAM_ORDER_LAYER_BY_LAYER
+                                                                   : FLYX_PROGRAM_ORDER_PASS_BY_PASS;
+    prog.sub_rows = sub_rows > 0 ? sub_rows : (order == interfaces::PrefillOrder::layer_by_layer ? width : 0);
+    uint64_t ws_q = 0, cpr = 0;
+    const auto qfn = api_->prefill_carried_workspace ? api_->prefill_carried_workspace : api_->prefill_workspace;
+    if (qfn(bm_, &prog, &ws_q, &cpr) == 0) unified_prefill_plan_ws_bytes_ = ws_q;
+  }
   return lowered;
 }
 

@@ -2475,6 +2475,10 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
         size_t reserve = device_reserve_floor();
         if (m->opt.wddm_budget || m->skeleton_mode || !m->opt.layer_residency.empty() || m->paged)
           reserve = wddm_budget_reserve(fr_before, reserve);
+        // Match core's paged_prefill_device_reserve floor (max(384 MiB, 2.5% of total VRAM) on paged GPUs) so
+        // phase0_pool_ceiling leaves enough physical free VRAM for ShapeExecutor::lower_prefill's workspace check.
+        const size_t core_res_floor = (std::max<size_t>(size_t(384) << 20, tot_before / 40) + gran - 1) / gran * gran;
+        reserve = std::max(reserve, core_res_floor);
         phase0_need_outside = reserve + carried_ws + (size_t(128) << 20);
         const size_t cur_pool = m->paged->device_pool().created_bytes();
         phase0_pool_ceiling = (fr_before + cur_pool > phase0_need_outside) ? (fr_before + cur_pool - phase0_need_outside) : 0;

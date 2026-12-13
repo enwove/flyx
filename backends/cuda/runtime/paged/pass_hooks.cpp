@@ -276,7 +276,7 @@ PagedPassScope::PagedPassScope(PassAdmission a, cudaStream_t st, bool release_on
     // KV/ShortConv pointers to ObjectTable's active backing (shared pool if pool-resident, fixed VA otherwise)
     // before mapping any unmapped ranges directly (bind_kv.h).
     sync_paged_kv_pointers(m_, seq_);
-    direct_kv_ = ensure_direct_kv_mapped(m_, seq_, st_);
+    direct_kv_ = ensure_direct_kv_mapped(m_, seq_, st_, int64_t(seq_->position) + int64_t(pass_rows_));
   }
 }
 
