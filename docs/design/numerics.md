@@ -124,6 +124,11 @@ Sliding-window DFlash2 context K/V is binary16 even for a single drafter layer b
 
 ### NVFP4 offload choices
 
+The [unified loader](weight-offload.md#routed-experts) only enables automatic CPU routing for
+layers with evidence of bit-exact whole-expert execution. It rejects `expert_path=cpu`,
+`expert_cpu_order`, `expert_cpu_planes` and `expert_split_strict`. The comparisons below
+record the earlier loader and its arithmetic for the legacy test fixtures.
+
 Three options set how NVFP4 expert offload computes, each its own arithmetic contract (`ExpertChoice` in
 `backends/cuda/runtime/offload/expert_path.h` names one combination, `expert_choice_options` the options that pin it).
 By default (`auto`, `resolve_nvfp4_decode` at load) an NVFP4 expert file, one whose routed experts are all GGUF NVFP4

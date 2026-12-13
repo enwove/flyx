@@ -30,6 +30,14 @@ can move more hot groups to the device or use pageable memory for streamed weigh
 placement checks the resulting memory budgets before the backend receives the plan. A manual plan
 keeps its validated placement.
 
+Before packing, a calibration plan can guide the first weight sweep. Only a plan for the
+requested width can be reused after packing, and only when object sizes still match and its
+peak fits the measured decode pool. Otherwise the planner solves again if pinned memory
+allows, or starts in decode. The shared virtual address range can cover both phases without
+mapping all of it. A positive `pinned_host_mb` limits both solves and the weight sweep, even
+when high-priority decode weights must move to pageable RAM. Zero selects pageable storage
+for nonresident weights. Session checkpoints and transfer buffers still require pinned memory.
+
 After applying model defaults, loading resolves the KV method, precision, switch and refinement settings
 once. The session layout and both planner phases use this configuration. For example, `--kv-method strata:4`
 gives the session and planner the same four-bit index. With `auto`, the last explicit `strata_from` or
@@ -67,9 +75,54 @@ automatic choice on a server. See [plan files](../../tools/plans/README.md) for 
 
 ## Routed experts
 
-With `expert_path=mapped`, the GPU can read host-resident expert weights. On supported models,
-`expert_hybrid=1` allows hybrid execution. The unified loader rejects `expert_path=cpu` and the old
-`--gpu-experts` count. Use automatic placement or specify expert groups in a prefill plan.
+Leave the expert options unset for automatic routing. Use `expert_path=mapped` or
+`expert_hybrid=0` for GPU-only execution. On supported layers `expert_path=hybrid` or
+`expert_hybrid=1` / `2` requests CPU work for eligible pinned groups. Conflicting choices
+fail at load. Use a prefill plan to control placement. The legacy CPU-only path, fixed
+share, mode and take-cache options are retired. See [backend options](../server.md).
+
+**Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
+Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host
+budget includes the mailbox before the first CPU plan. KV pages hold token history independently.
+For mixed placements, the CPU can take eligible pinned groups while the GPU processes resident
+groups and groups staged from pageable RAM. Only the GPU address table receives staging pointers.
+A session unregisters its mailbox before freeing its buffers.
+
+**Automatic paged decode.** The planner assigns device and host tiers before it prices CPU work.
+Pageable expert groups pay for a staged transfer of the whole group when hit, even when several
+verification rows hit it. They keep their GPU compute cost. A layer with no eligible pinned
+groups publishes no CPU policy. The planner checks which layers can
+run whole experts on the CPU with identical GPU results. For each eligible layer it estimates
+one-row and verification costs using expected distinct experts and routed rows. A policy must
+beat the GPU for one row and stay within 2% of the GPU for the planned verification width.
+The plan carries integer nanosecond costs for weight reads, computation per route, transfer and
+handoff. Concurrent host reads use the measured DDR sample nearest the worker count.
+
+After routing, the GPU groups rows by expert and ranks eligible jobs by increasing row count,
+breaking ties by first occurrence. It compares taking zero through eight jobs from the front of
+that list, bounded by availability. Each candidate pays for one weight read per distinct expert
+and compute per routed pair. Only the overlapping reads use the shared DDR rates. Once one reader finishes, the other
+recovers its solo rate. The slower branch plus handoff determines the choice. Ties favor
+fewer CPU jobs. Without concurrent bandwidth data the router skips partial splits. One expert's
+rows always stay together. The calculation runs inside the existing publish kernel during graph
+replay. Explicit CPU plans keep their fixed take.
+
+Run `cuda_op_test --filter hybrid_split` to compare each fixed job count with the routed choice
+on identical Q8_0 inputs at one, four and eight rows. The test supplies fixed cost coefficients
+and checks the predicted minimum independently. The timing sweep reports medians without
+making correctness depend on clock speed or OS scheduling.
+
+For an end-to-end check on a 16 GiB CUDA device, run the following with Inkling-2-Mini
+NVFP4 and its DSpark file. Adjust `--reserve` on other machines to leave enough cold experts
+for both host tiers. This is a coverage test. It requires observed CPU handoffs in the mixed
+runs and identical greedy token IDs in all seven configurations. The optional long sweep
+uses three distinct synthetic prompts per length in one session with prefix reuse disabled.
+
+```sh
+python tests/e2e/check_paged_experts.py --flyx build/bin/flyx \
+  --model Inkling-2-Mini-NVFP4.gguf --dspark dspark-Inkling-2-Mini-Q8_0.gguf \
+  --reserve 6 --out-dir runs/paged-experts --long
+```
 
 ## Dense layer streaming
 
@@ -243,34 +296,6 @@ The 75% CPU auto-path ceiling is a conservative admission margin on top of the l
 The archive’s approximately 128 MiB bank target is a staging default. CPU worker tasks use 32 gate/SiTU columns (64 weight rows) or 64 down rows per task, about 80 KiB of NVFP4 weights per task at the Inkling shape. The DDR probe uses a 128 MiB mapped input for GPU reads and 1 GiB for CPU reads. The CPU workers check for completion and publish progress every 64 KiB. The GPU trial targets 25 ms and caps the number of passes at 128. These sizes describe the current implementation.
 
 The hybrid CPU gate/up path supports K up to 32,768. A handoff outside that limit runs on the GPU. The CPU cold-dot path has stack scratch for 128 groups of 32 inputs per row (K up to 4,096), with heap scratch for wider rows. The CUDA Q8_0 TMA capability table covers device ordinals 0–63. Higher ordinals use the non-TMA kernels.
-
-**Paged CPU work.** The model owns one `CpuExecution` and shares its workers across sessions.
-Each session owns its mapped mailbox for inputs, jobs, results and completion tickets. Its host
-budget includes the mailbox before the first CPU plan. KV pages hold token history independently.
-For mixed placements, the CPU can take eligible pinned groups while the GPU processes resident
-groups and groups staged from pageable RAM. Only the GPU address table receives staging pointers.
-A session unregisters its mailbox before freeing its buffers.
-
-**Automatic paged decode.** The planner chooses residency first. It then checks which layers can
-run whole experts on the CPU with identical GPU results. For each eligible layer it estimates
-one-row and verification costs using expected distinct experts and routed rows. A policy must
-beat the GPU for one row and stay within 2% of the GPU for the planned verification width.
-The plan carries integer nanosecond costs for weight reads, computation per route, transfer and
-handoff. Concurrent host reads use the measured DDR sample nearest the worker count.
-
-After routing, the GPU groups rows by expert and ranks eligible jobs by increasing row count,
-breaking ties by first occurrence. It compares taking zero through eight jobs from the front of
-that list, bounded by availability. Each candidate pays for one weight read per distinct expert
-and compute per routed pair. Only the overlapping reads use the shared DDR rates. Once one reader finishes, the other
-recovers its solo rate. The slower branch plus handoff determines the choice. Ties favor
-fewer CPU jobs. Without concurrent bandwidth data the router skips partial splits. One expert's
-rows always stay together. The calculation runs inside the existing publish kernel during graph
-replay. Explicit CPU plans keep their fixed take.
-
-Run `cuda_op_test --filter hybrid_split` to compare each fixed job count with the routed choice
-on identical Q8_0 inputs at one, four and eight rows. The test supplies fixed cost coefficients
-and checks the predicted minimum independently. The timing sweep reports medians without
-making correctness depend on clock speed or OS scheduling.
 
 **Hybrid cold experts.** With `expert_hybrid=1` (off by default), `ColdWorkExecutor` populates per-layer policies at load and routes cold MoE rounds through `ColdWorkExecutor::plan_work(...)` and `HybridPool` for all 9 supported hybrid block types (`IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `Q4_K`, `Q8_0`, `GGML_NVFP4` under `q8` rounds, and `NVFP4` under `moe_nvfp4_rounds=vec`) in aligned whole blocks (`32`, `64`, or `256`). `HybridPool` executes `Q8_0` and `GGML_NVFP4` directly on staged 8-bit mailbox inputs via fast AVX2/AVX-512/VNNI integer SIMD (`cold_split_q8_project`, zero float32 dequantize), `IQ*` via integer `ColdQ8` SIMD, `Q4_K` zero-copy, and `NVFP4` via float32 vector SIMD (Gate 4: KL-close across placements and paths). With `expert_hybrid=2`, whole-expert `down` supports `GGML_NVFP4`, `Q8_0`, `Q4_K`, and `IQ3_XXS` regardless of `moe_situ` mode.
 
