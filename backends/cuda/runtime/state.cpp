@@ -1953,19 +1953,38 @@ void prefill_rows_quote(const flyx_bmodel* m, uint64_t* out_fixed, uint64_t* out
       [&](int w) -> uint64_t { return uint64_t(prefill_rows_bytes(m, w)); }, out_fixed, out_row);
 }
 
+namespace {
+// Whether a prefill pass moves weights over the link, or hands experts to the CPU, before it computes.  Where the paged
+// runtime holds the weights (a skeleton load's: every MoE skeleton has CPU workers, which serve host-tier experts
+// alone), the live plan says: a weight object it leaves off the device.  Elsewhere any CPU dispatch does (the offload
+// runtime's streamed layers, cold experts on the CPU or on mapped pages).  An embedding table in host memory is no
+// such weight (a pass gathers its tokens' rows alone).
+bool passes_move_weights(const flyx_bmodel* m) {
+  if (!m->skeleton_mode || !m->paged || !m->paged->has_plan()) return m->cpu_dispatch() != nullptr;
+  const auto& table = m->paged->objects();
+  for (size_t i = 0; i < table.size(); ++i) {
+    const auto& rec = table.get(int(i));
+    using paged::ObjectClass;
+    const bool weight = rec.kind == ObjectClass::dense_weights || rec.kind == ObjectClass::expert_group ||
+                        rec.kind == ObjectClass::head_weights || rec.kind == ObjectClass::drafter_weights;
+    if (rec.active && weight && !m->paged->is_resident_object(int(i))) return true;
+  }
+  return false;
+}
+}  // namespace
+
 int32_t warm_prefill_rows(flyx_bmodel* m, int32_t longest, int32_t align, int32_t prefilled, int32_t* out,
                           int32_t n_out) {
   // The MXFP4 expert pass kernels' tiles change with the rows an expert gets, and CUDA loads a kernel's module on its
   // first launch (gpt-oss-20b on an RTX PRO 6000: 106.6 ms for its first pass of more than 384 rows, 32.5 ms once
   // loaded): passes of 256 rows, then twice as many up to the longest, past the rows already prefilled.  None where
   // the driver loaded every module with the context (CUDA_MODULE_LOADING=EAGER: lazy_module_loading), a first launch
-  // then waiting for none.  None where a pass moves weights over the link first (OffloadRuntime: streamed layers, cold
-  // experts on the CPU or on mapped pages; seconds a pass for gpt-oss-120b's experts beside a 32 GB GPU, for tens of ms
-  // of a first prompt's); an embedding table in host memory (embed=host) is no such weight, a pass gathering its
-  // tokens' rows alone.  Other models' kernels change with the rows too (the tuning tables' GEMM tiles past 128 rows;
-  // at 512 the GEMMs' of NVFP4 inputs and, over FP8 caches, the grouped flash kernel's), but their first prompt gains 0
-  // to 3 ms for seconds of load (Qwen3.8-27B UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
-  if (!m || !out || n_out < 1 || longest < 1 || align < 1 || !m->need.moe_mxfp4 || m->cpu_dispatch() ||
+  // then waiting for none.  None where a pass moves weights over the link first (passes_move_weights: seconds a pass
+  // for gpt-oss-120b's experts beside a 32 GB GPU, for tens of ms of a first prompt's).  Other models' kernels change
+  // with the rows too (the tuning tables' GEMM tiles past 128 rows; at 512 the GEMMs' of NVFP4 inputs and, over FP8
+  // caches, the grouped flash kernel's), but their first prompt gains 0 to 3 ms for seconds of load (Qwen3.8-27B
+  // UD-IQ3_XXS: 3.6 s on an RTX PRO 6000, 12.3 s on an A100 80GB).
+  if (!m || !out || n_out < 1 || longest < 1 || align < 1 || !m->need.moe_mxfp4 || passes_move_weights(m) ||
       !lazy_module_loading())
     return 0;
   longest = std::min(longest, m->prefill_launch_rows);
