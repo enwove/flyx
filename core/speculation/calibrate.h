@@ -105,7 +105,7 @@ int warm_rounds(const flyx_backend_api* api, flyx_bmodel* bm, flyx_plan* prefill
                 ScratchTimes* times = nullptr, const flyx_seq_layout* layout = nullptr,
                 const CalibrationBindings* bindings = nullptr);
 
-// What the scratch sequence times at the end for the request plans (Engine::setup_request_plans); 0: not timed.
+// What the scratch sequence times at the end, where the caller asks; 0: not timed.
 struct ScratchTimes {
   uint64_t state_bytes = 0;  // the prompt's state, a checkpoint's snapshot ...
   double state_ms = 0;       // ... to host memory and back (pieces allocated, saved, loaded): a relayout's state

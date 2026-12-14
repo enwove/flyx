@@ -41,8 +41,6 @@ struct JointCandidate {
 // - kJointMinContext: shortest reference conversation length (matches the 4K minimum session tier / AUTO's exact floor).
 // - kJointGain / kJointTie: dimensionless hysteresis and tie margins so noisy pre-request estimates do not give up
 //   resident experts for marginal predicted savings.
-// Once requests run, per-request plans (core/plan/request_plan.h) replace this static model with actual prompt/reply
-// spans and online-fitted round costs (fit_rounds, SwitchPolicy).
 inline constexpr int kJointMinContext = 4096;
 inline constexpr double kJointTie = 0.005;  // within 0.5% of least bytes: prefer the candidate with more experts
 inline constexpr double kJointGain = 0.10;  // lower experts below elastic max only for >= 10% fewer link bytes

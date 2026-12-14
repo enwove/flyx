@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "core/exec/backend_abilities_adapter.h"
-#include "core/plan/offload_planner.h"
 #include "core/exec/budget.h"
 #include "core/exec/generation.h"
 #include "core/exec/unified_session_capacity.h"
@@ -43,23 +42,14 @@
 #include "core/os/log.h"
 #include "core/os/os.h"
 #include "core/os/path.h"
-#include "core/plan/baked_state.h"
 #include "core/plan/budget.h"
 #include "core/plan/joint_fit.h"
-#include "core/plan/memory_table.h"
-#include "core/plan/move_cost.h"
-#include "core/plan/offload_plan.h"
 #include "core/plan/pageable_stage.h"
-#include "core/plan/pass_pricer.h"
 #include "core/plan/pass_width.h"
-#include "core/plan/plan_prices.h"
-#include "core/plan/plan_trace.h"
-#include "core/plan/residency.h"
 #include "core/plan/residency_fitter.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/split_passes.h"
 #include "core/plan/stream_arena.h"
-#include "core/plan/time_source.h"
 #include "core/plan/walk_projection.h"
 #include "core/resources/core_ledger.h"
 #include "core/speculation/calibrate.h"
@@ -263,11 +253,6 @@ Engine::~Engine() {
       api_->plan_free(forced_.plan);
       forced_.plan = nullptr;
     }
-    if (borrow_.wide_plan) {
-      api_->plan_free(borrow_.wide_plan);
-      borrow_.wide_plan = nullptr;
-    }
-    borrow_.workspace_lease.release();
     plan::free_plans(api_, &plans_);
     if (bm_) {
       clear_model_placement(); api_->close(bm_);
@@ -935,7 +920,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
     if (!plans_.given.empty()) groups.push_back({&plans_.given, &given_labels, "lookup round", &lookup_ms_});
     if (const int rc = spec::time_rounds(api_, bm_, plans_.prefill, prefill_chunk_, prompt, groups, opt_.verbose,
                                          plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_, nullptr,
-                                         &calib_times_, bindings))
+                                         nullptr, bindings))
       return round_refused(rc, err);
     round_ms_at_ = static_cast<int>(prompt.size());
     // And after a longer context: a round's attention reads every key, the more the more rows it has (DV's 32 verify
@@ -985,7 +970,7 @@ bool Engine::time_load_rounds(std::string* err, const spec::CalibrationBindings*
     }
   } else if (const int rc = spec::warm_rounds(api_, bm_, plans_.prefill, prefill_chunk_, plans_.rounds, prompt,
                                               plain_round(), scratch_keep_, &scratch_short_, &calib_pass_ms_,
-                                              &calib_times_, nullptr, bindings)) {
+                                              nullptr, nullptr, bindings)) {
     return round_refused(rc, err);
   }
   // A round can find the device's context failed with no status saying so here: the timings at a longer context
@@ -1162,9 +1147,11 @@ bool Engine::load(const std::string& path, const EngineOptions& opt, std::string
     host_pageable_budget_ = 0;
   };
   if (api_) close_attempt();
-  borrow_.tainted = false;
-  borrow_.isolated_reason.clear();
-  borrow_.isolated.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(shape_mu_);
+    residency_isolated_reason_.clear();
+    residency_isolated_.store(false, std::memory_order_release);
+  }
   opt_ = opt;
   // The sessions this load commits to (N = max(1, the limit)): every budget from here prices them (prefill_budgets, the
   // end of the unified load); a closed model's bills go with it.
@@ -1485,105 +1472,6 @@ plan::SessionPlan Engine::plan_for_capacity(int capacity) const {
   return shorter;
 }
 
-void Engine::setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                                 const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit) {
-  {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    dyn_ = DynamicPlans{};
-    plan_weights_.clear();
-  }
-  auto off = [&](const char* why) {
-    dyn_.off_why = why;
-    if (opt_.verbose) log::info("flyx: per-request plans off: %s", why);
-  };
-  if (!requested) return off("--plan-switch off");
-  if (!api_->set_expert_residency || !api_->estimate_load) return off("the backend moves no expert residency");
-  if (!fit_experts) return off("--gpu-experts gives the split");
-  if (opt_.kv_gpu >= 0 || opt_.kv_copy_gpu >= 0) return off("--kv-gpu or --kv-copy-gpu gives the K/V's placement");
-  dyn_.open = estimate;
-  dyn_.open_text = estimate.options;
-  dyn_.open.options = dyn_.open_text.c_str();
-  dyn_.estimate_free = device_.mem_free;
-  dyn_.estimate_total = device_.mem_total;
-  flyx_open_options o = dyn_.open;
-  flyx_load_estimate est{}, whole{};
-  if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &est) != 0 ||
-      est.experts_per_layer <= 0)
-    return off("the model has no expert axis");
-  if (est.cpu_experts) return off("cold experts on the CPU: the split changes the tokens");
-  // The CPU path keeps its cold experts in its own slots and host copies; the backend moves mapped experts' residency
-  // alone (set_expert_residency), so a plan there would park the session only to be refused.  Under q8x the CPU path
-  // gives the GPU's bits at every split, so the estimate's cpu_experts does not say it is loaded: the backend's facts
-  // do.
-  if (flyx_plan_facts facts{}; api_->plan_facts && api_->plan_facts(bm_, &facts) == 0 && facts.path == 3)
-    return off("cold experts on the CPU path: the backend moves mapped experts' residency alone");
-  o.gpu_experts_plus_one = flyx_encode_cap(-1);
-  if (api_->estimate_load(&model_->desc(), &o, dyn_.estimate_free, dyn_.estimate_total, &whole) != 0) whole = est;
-  dyn_.shape = joint_shape(*model_, est, budget_.layout.method, budget_.layout.method_arg, opt_.kv == FLYX_KV_FP8,
-                           opened.options);
-  if (dyn_.shape.moe_visits == 0 || dyn_.shape.experts <= 0) return off("no routed experts a round reads");
-  dyn_.prefill_fixed_bytes = est.prefill_fixed_bytes;
-  dyn_.prefill_row_bytes = est.prefill_row_bytes;
-  dyn_.session_row_bytes = est.session_row_bytes;
-  dyn_.tiers = tiers;
-  dyn_.experts = dyn_.load_experts = resident_experts >= 0 ? resident_experts : est.experts_per_layer;
-  dyn_.high = std::min(dyn_.shape.experts, std::max(whole.experts_per_layer, dyn_.experts));
-  dyn_.base_rows = prefill_base();
-  // As many full-context sessions as the load plans (--sessions N, else kOffloadDefaultSessions, at most what the
-  // sessions' room holds), each at the load's placement: admission sizes a new or grown session by it.
-  dyn_.planned = session_limit > 0 ? session_limit : kOffloadDefaultSessions;
-  auto cap_sessions = [&](uint64_t bytes, uint64_t room) {
-    if (bytes) dyn_.planned = int(std::min<uint64_t>(uint64_t(dyn_.planned), room / bytes));
-  };
-  const auto& one = full_session_.size;
-  if (ledger_.budget()) cap_sessions(one.device, budget_.sessions_room);
-  cap_sessions(one.host, host_room());
-  cap_sessions(one.host - one.host_mapped, host_pageable_budget_);
-  // Whether this load's residency moves at all, asked only (-1: nothing moves): a load that maps no expert (every
-  // expert resident, the default where the model fits; residency changes off) refuses every move, each one after its
-  // session's whole state went to host memory and back (plan_move).
-  flyx_residency_cost probe{};
-  if (const int rc = api_->set_expert_residency(bm_, -1, &probe); rc != 0)
-    return off(rc == 2 ? "the load maps no expert whose residency moves (every expert resident, or residency changes "
-                         "off)"
-                       : "the backend refused a residency change at load");
-  // The load's figures the residency changes are set from (plan_follow_weights), taken before the seed moves anything.
-  flyx_memory_info held{};
-  api_->memory(bm_, &held);
-  dyn_.weights_at_load = held.weights;
-  note_weight_bytes(dyn_.experts, held.weights);
-  dyn_.lease_at_load = budget_.weights.bytes();
-  dyn_.workspace_at_load = budget_.workspace.bytes();
-  dyn_.room_at_load = budget_.sessions_room;
-  dyn_.host_at_load = host_ledger_.budget();  // --kv-ram 0: the host's spare memory, not budget_.host_budget (0)
-  dyn_.host_pageable_at_load = host_pageable_budget_;
-  dyn_.widths = opt_.prefill_chunk <= 0 && !layer_major_widened_ && budget_.workspace.bytes() > 0;
-  if (!workspace_at_.count(prefill_chunk_)) workspace_at_[prefill_chunk_] = held.workspace;
-  plan_refresh_routes();
-  // The residency seed's step: past one device piece (flyx_memory_info::granularity) in every expert plane.  A plane's
-  // pages move by whole pieces, so a step of fewer experts than a piece holds of the plane an expert takes least of
-  // moves none of that plane's pages (Flash-Next's 512 experts a layer: a 2 MiB piece holds several of a plane), and
-  // the seed timed a call's fixed cost against no bytes.  1 where the backend reports no granularity or the model no
-  // expert planes.
-  int seed_step = 1;
-  if (const uint64_t stride = expert_plane_stride(*model_); held.granularity > 0 && stride > 0)
-    seed_step = int(std::min<uint64_t>(uint64_t(std::max(1, dyn_.shape.experts)), (held.granularity + stride - 1) / stride));
-  std::string seed_err;
-  if (!plan_seed_link(seed_step, held.granularity, opened, &seed_err)) return off(seed_err.c_str());
-  dyn_.on = true;
-  if (opt_.verbose) {
-    const double rate_gb_s =
-        (dyn_.link.bytes_per_ms > 0 ? dyn_.link.bytes_per_ms : plan::kDefaultLinkBytesPerMs) / 1e6;
-    log::info("flyx: per-request plans on: %d of %d experts a layer resident, at most %d, link %.1f GB/s%s "
-              "(policy: %.0f%% of a request and %.0fx the switch over %d requests); a plan leaves %d full-context "
-              "sessions %.2f GB, each %.1f KB more a pass row",
-              dyn_.experts, dyn_.shape.experts, dyn_.high, rate_gb_s,
-              dyn_.link.bytes_per_ms > 0 ? "" : " fallback", dyn_.policy.min_gain * 100, dyn_.policy.cost_factor,
-              dyn_.policy.horizon, dyn_.planned, double(dyn_.planned) * double(one.device) / 1e9,
-              dyn_.session_row_bytes / 1e3);
-  }
-}
-
 bool Engine::session_plan(const flyx_seq_layout& layout, plan::SessionPlan* out, std::string* err) const {
   std::lock_guard lock(session_mu_);
   const flyx_seq_layout& loaded = full_session_.layout;
@@ -1616,16 +1504,7 @@ bool Engine::reserve_session(const plan::SessionPlan& plan, Lease* gpu, Lease* h
     *err = "not enough host memory for another session's K/V and checkpoints (--kv-ram)";
     return false;
   }
-  // Keep the return space for an outstanding borrow outside the next session's budget.
-  const uint64_t fence = borrow_return_due() ? borrow_.return_fence_bytes.load(std::memory_order_acquire) : 0;
   const uint64_t session_dev_bill = plan::session_device_bill(plan.size, unified_manifest_ready_);
-  if (fence > 0) {
-    const uint64_t avail = ledger_.available();
-    if (session_dev_bill > avail - std::min(fence, avail)) {
-      if (err) *err = "not enough GPU memory for another session: return space fenced for a due borrow return";
-      return false;
-    }
-  }
   Lease device = ledger_.reserve("session", owner, session_dev_bill, err);
   if (!device) {
     *err = "not enough GPU memory for another session: " + *err;
@@ -1718,7 +1597,7 @@ void Engine::note_paged_owner(bool live) {
 exec::SessionCounts Engine::session_counts() const {
   exec::SessionCounts c;
   // Tried for a moment, never waited on: prefill_budgets runs under resource_plan_mu_, which session_mu_'s holders take
-  // (the forced shape's publish under borrow_mu_ then session_mu_).  A holder that keeps it past the moment (a plan
+  // (the forced shape's publish under shape_mu_ then session_mu_).  A holder that keeps it past the moment (a plan
   // move on another thread) leaves the counts unlocked: nothing then counts as made.
   std::unique_lock<std::recursive_mutex> admission(session_mu_, std::try_to_lock);
   const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(2);
@@ -2101,17 +1980,10 @@ std::vector<int32_t> Engine::probe_pass_tokens(int n) const {
 
 void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
   if (prompt_tokens <= 0 || !std::isfinite(prefill_ms) || prefill_ms <= 0 || prefill_chunk_ <= 0) return;
-  int active_experts = -1;
-  {
-    std::lock_guard<std::mutex> plan_lock(plan_mu_);
-    active_experts = dyn_.experts;
-  }
   std::lock_guard<std::mutex> lock(pass_compute_mu_);
   if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
       pass_compute_cached_.empty())
     return;
-  // Per-request residency moves change cold-expert link traffic away from pass_compute_experts_.
-  if (active_experts >= 0 && active_experts != pass_compute_experts_) return;
   // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
   // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
   // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
@@ -2888,14 +2760,9 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
   }
   {
     std::lock_guard<std::mutex> lock(plan_mu_);
-    dyn_ = DynamicPlans{};
-    dyn_.on = false;
-    dyn_.off_why = "unified paged resource planner";
-    dyn_.tiers = tiers;
-    dyn_.base_rows = prefill_chunk_;
-    dyn_.room_at_load = budget_.sessions_room;
-    dyn_.host_at_load = host_ledger_.budget();
-    dyn_.host_pageable_at_load = host_pageable_budget_;
+    plan_off_why_ = "unified paged resource planner";
+    load_pass_rows_ = prefill_chunk_;
+    room_at_load_ = budget_.sessions_room;
   }
 
   // 5. Probe hardware speeds, solve initial prefill layout from Tier::Disk, materialize all weights in one
@@ -3027,7 +2894,7 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
       budget_.sessions_room = ledger_.available();
       {
         std::lock_guard<std::mutex> lock(plan_mu_);
-        dyn_.room_at_load = budget_.sessions_room;
+        room_at_load_ = budget_.sessions_room;
       }
       if (opt_.verbose) {
         const auto mib = [](uint64_t bytes) { return double(bytes) / double(1ull << 20); };
@@ -3039,24 +2906,6 @@ bool Engine::load_unified(const std::string& clean_backend_opts, int vdev_abi, i
     }
   }
   return true;
-}
-
-void Engine::append_prefill_workspaces(plan::PlanFacts& facts, int width) const {
-  if (width < 1 || width > opt_.max_ctx) return;
-  const auto executor = shape_executor();
-  using Order = interfaces::PrefillOrder;
-  auto add = [&](Order order, int sub_rows) {
-    PrefillWorkspaceQuote quote;
-    if (executor.prefill_workspace(width, order, sub_rows, &quote, nullptr)) {
-      facts.memory.workspaces.push_back({width, order, quote.device_bytes, sub_rows, quote.carried_bytes_per_row});
-    }
-  };
-  add(Order::pass_by_pass, width);
-  std::vector<int> sub_rows;
-  for (int64_t rows = 256; rows < width; rows *= 2) sub_rows.push_back(int(rows));
-  for (const int rows : executor.legal_sub_rows(width, sub_rows)) {
-    if (rows < width) add(Order::layer_by_layer, rows);
-  }
 }
 
 namespace {
@@ -4696,8 +4545,8 @@ bool Engine::publish_prefill_resource_plan_for_shape(
   return true;
 }
 
-bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin,
-                                           const plan::OffloadPlan* planned, std::string* err, int request_rows) {
+bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, std::string* err,
+                                           int request_rows) {
   std::lock_guard<std::recursive_mutex> rlock(resource_plan_mu_);
   if (!bm_ || !model_ || !flyx_backend_has_resource_plan(api_) || rows <= 0) return true;
   if (!hand_plan_ && !resource_plan_error_.empty() &&
@@ -4706,12 +4555,8 @@ bool Engine::publish_prefill_resource_plan(const Session& s, int rows, int64_t p
   interfaces::PrefillOrder order = interfaces::PrefillOrder::pass_by_pass;
   int sub_rows = 0;
   std::vector<LayerShape> layers;
-  if (planned) {
-    order = planned->order;
-    sub_rows = planned->sub_rows;
-    for (const auto& l : planned->layers) layers.push_back({l.dense_on_device, l.resident_experts});
-  } else if (owns_forced_shape(s)) {
-    std::lock_guard<std::mutex> lock(borrow_mu_);
+  if (owns_forced_shape(s)) {
+    std::lock_guard<std::mutex> lock(shape_mu_);
     order = forced_.shape.order;
     sub_rows = forced_.shape.sub_rows;
     layers = forced_.shape.layers;

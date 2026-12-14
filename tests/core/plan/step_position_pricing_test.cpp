@@ -1,11 +1,10 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Step pricing reads the absolute positions a manifest states (ResourceStep::pos_begin / phase; OFFLOAD_REFACTOR R3):
-//   * both speed paths, build_step_speeds_from_hardware (HardwareSpeeds) and extract_prefill_step_speeds
-//     (SpeedTable), hand each stated prefill step its own position: two chunks x two 4096-row slices read
-//     [0, 4096, 8192, 12288] fresh and [65536, 69632, 73728, 77824] after 64K, every visit of a slice alike, and the
-//     two paths agree step by step (uneven chunks and slices too);
-//   * a manifest that states no position keeps each path's former estimate ([0, 0, 8192, 8192] and
-//     [0, 4096, 8192, 12288]), and a stated decode step keeps the caller's context, never the manifest's capacity;
+//   * build_step_speeds_from_hardware (HardwareSpeeds) hands each stated prefill step its own position: two chunks x
+//     two 4096-row slices read [0, 4096, 8192, 12288] fresh and [65536, 69632, 73728, 77824] after 64K, every visit
+//     of a slice alike (uneven chunks and slices too);
+//   * a manifest that states no position keeps the former estimate ([0, 0, 8192, 8192]), and a stated decode step
+//     keeps the caller's context, never the manifest's capacity;
 //   * an 8-row stated prefill step is priced as prefill (attention over pos + rows/2, one row of logits) by both
 //     estimators, while an 8-row decode step and an unstated 8-row step keep the decode pricing.
 // CPU only, synthetic inputs.
@@ -20,7 +19,6 @@
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/residency_solver.h"
-#include "core/plan/speed_table.h"
 #include "core/plan/step_work.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
@@ -111,44 +109,6 @@ std::vector<int64_t> hardware_path_positions(const ResourceManifest& m) {
   return got;
 }
 
-plan::SpeedTable pcie_only_table() {
-  plan::SpeedTable t;
-  for (auto dev : {interfaces::WorkStage::Device::pcie_h2d, interfaces::WorkStage::Device::pcie_d2h}) {
-    plan::MeasurementSeries s;
-    s.varies = plan::MeasurementSeries::Varies::bytes;
-    s.batch = plan::BatchKind::single;
-    s.device = dev;
-    s.host_memory_class = plan::HostMemoryClass::pinned;
-    for (double bytes : {1.0e6, 1.0e10}) {
-      plan::MeasurementSeries::Point p;
-      p.work = bytes;
-      p.bytes = bytes;
-      p.min_ms = p.max_ms = 0.01 + bytes / 25.0e6;
-      p.sample_count = 3;
-      s.points.push_back(p);
-    }
-    std::string diag;
-    check(plan::insert_measurement_series(t, s, &diag), "install a PCIe series: " + diag);
-  }
-  return t;
-}
-
-std::vector<int64_t> speed_table_path_positions(const ResourceManifest& m) {
-  static const plan::SpeedTable table = pcie_only_table();
-  std::vector<int64_t> got(m.steps.size(), -2);
-  const plan::StepWorkFn step_work = [&](int s, int, int ctx_pos) -> std::optional<interfaces::LayerWork> {
-    got[size_t(s)] = ctx_pos;
-    interfaces::LayerWork lw;
-    lw.valid = true;  // no GPU stage: the step prices at 0 ms, only its position matters here
-    return lw;
-  };
-  plan::PrefillStepSpeeds out;
-  std::string err;
-  const bool ok = plan::extract_prefill_step_speeds(m, table, step_work, 25.0e6, std::nullopt, &out, &err);
-  check(ok, "the SpeedTable path prices the manifest (" + err + ")");
-  return got;
-}
-
 std::vector<int64_t> stated_positions(const ResourceManifest& m) {
   std::vector<int64_t> out;
   for (const auto& st : m.steps) out.push_back(st.pos_begin);
@@ -161,14 +121,11 @@ void test_r3_two_chunks_two_slices() {
     const std::vector<int64_t> want = {base, base + 4096, base + 8192, base + 12288};
     const std::string tag = base == 0 ? "fresh 2x2" : "64K continuation 2x2";
     check(hardware_path_positions(m) == want, tag + ": the HardwareSpeeds path reads [b, b+4096, b+8192, b+12288]");
-    check(speed_table_path_positions(m) == want, tag + ": the SpeedTable path reads [b, b+4096, b+8192, b+12288]");
   }
-  // Unstated (a hand-built manifest): each path keeps its former estimate, relative to the request.
+  // Unstated (a hand-built manifest): the path keeps its former estimate, relative to the request.
   const ResourceManifest legacy = r3_manifest(0, /*stated=*/false);
   check(hardware_path_positions(legacy) == std::vector<int64_t>{0, 0, 8192, 8192},
         "unstated 2x2: the HardwareSpeeds path keeps its chunk starts");
-  check(speed_table_path_positions(legacy) == std::vector<int64_t>{0, 4096, 8192, 12288},
-        "unstated 2x2: the SpeedTable path keeps its summed slice starts");
 }
 
 void test_visits_do_not_accumulate() {
@@ -184,9 +141,7 @@ void test_visits_do_not_accumulate() {
   const ResourceManifest m = make_manifest(specs, 3);
   const std::vector<int64_t> want = stated_positions(m);
   const std::vector<int64_t> hw = hardware_path_positions(m);
-  const std::vector<int64_t> tab = speed_table_path_positions(m);
   check(hw == want, "multi-visit: the HardwareSpeeds path gives each visit of a slice the slice's position");
-  check(tab == want, "multi-visit: the SpeedTable path gives each visit of a slice the slice's position");
 }
 
 void test_paths_agree_uneven() {
@@ -207,7 +162,6 @@ void test_paths_agree_uneven() {
   const ResourceManifest m = make_manifest(specs, 2);
   const std::vector<int64_t> want = stated_positions(m);
   check(hardware_path_positions(m) == want, "uneven: the HardwareSpeeds path reads every stated position");
-  check(speed_table_path_positions(m) == want, "uneven: the SpeedTable path reads every stated position");
   check(m.steps.back().pos_begin == 777 + 10000 && m.steps.back().rows == 8,
         "uneven: the 8-row tail starts where the earlier rows end");
 }
@@ -217,7 +171,6 @@ void test_decode_keeps_callers_context() {
   const int64_t capacity_pos = 131072 - 8;
   const ResourceManifest m = make_manifest({{StepKind::layer, 0, 0, 0, 8, capacity_pos, ManifestPhase::decode}}, 1);
   check(hardware_path_positions(m) == std::vector<int64_t>{0}, "decode: the HardwareSpeeds path keeps its own start");
-  check(speed_table_path_positions(m) == std::vector<int64_t>{0}, "decode: the SpeedTable path keeps its own start");
   check(plan::step_pricing_position(m.steps[0], 5000) == 5000, "decode: the caller's live context is kept");
   check(!plan::step_prices_as_prefill(m.steps[0], 8), "decode: an 8-row round prices as decode");
 }

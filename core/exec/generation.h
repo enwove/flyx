@@ -156,8 +156,8 @@ struct GenerateResult {
   // Its prompt's images: what the GPU's memory left them (Engine::encode_image), which a reply whose image was
   // capped gives in its usage (PreparedRequest::images; the scheduler sets it as the request finishes).
   ImageRows images;
-  // The plan it ran on (Engine::plan_facts: the epoch, resident experts, the session's layout) and what its boundary
-  // decided (Engine::plan_boundary: kept, why, or moved from and to).
+  // The plan it ran on (Engine::plan_facts: the epoch, resident experts, the session's layout) and a note on it (a
+  // forced shape's, or why its open was refused).
   Engine::PlanFacts plan;
   std::string plan_note;
   std::string parked;                     // checkpoints kept when this request displaced a conversation
@@ -337,7 +337,6 @@ class Generation {
   bool end_keep_ = false;          // the last pass crossed keep_, or keep_ is the prompt's end: the checkpoint after
                                    // the first token is the kept one
   bool replayed_first_ = false;    // prompt was reused whole; first token came from replay_head instead of prefill
-  bool prefill_borrowed_ = false;    // this generation used a temporary wide prefill borrow
   // Bench per-request forced width (GenerateRequest::prefill_chunk_override): saved load width and whether the
   // single forced-width path (Engine::apply_per_request_prefill_chunk) was applied; restored in finish_up/fail
   // so nothing leaks to the next request.

@@ -27,7 +27,6 @@
 #include <vector>
 
 #include "core/exec/load_manifests.h"
-#include "core/exec/load_weight_view.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/resource_manifest.h"
 #include "core/plan/hand_plan.h"
@@ -127,7 +126,7 @@ ManifestRequest primary_request(int rows, bool speculation) {
   return r;
 }
 
-void test_load_weight_view() {
+void test_target_weight_view() {
   auto tree = build_tree();
   auto& body = tree.children[1];
   body.kind = ModuleKind::loop;
@@ -145,11 +144,6 @@ void test_load_weight_view() {
   local.allow_fp8 = false;
   local.window = 32;
 
-  std::vector<exec::LoadLayerMeta> layers;
-  std::vector<plan::MemoryEntry> cells;
-  int widest = -1;
-  std::string why;
-  constexpr auto loc = plan::MemoryLocation::pinned_ram;
   ManifestRequest req;
   req.kv_fp8 = true;
   req.speculation = true;
@@ -157,10 +151,10 @@ void test_load_weight_view() {
   interfaces::ManifestGenOptions options;
   options.target_weights_only = true;
   const auto weights = models::common::generate_tree_manifest(tree, req, options);
-  const bool ok = exec::project_load_weights(weights, loc, layers, widest, cells, &why);
-  check(ok, "weight view accepts the target tree: " + why);
-  check(widest == 3 && layers.size() == 4 && cells.size() == 10, "two visits per layer, no embed/head/drafter");
-  if (!ok || layers.size() != 4 || cells.size() != 10) return;
+  const auto& visits = weights.target_visits;
+  check(weights.manifest.refusal.empty() && visits.size() == 4 && weights.manifest.visits == 4,
+        "the load's weight view: two visits per layer, no embed/head/drafter: " + weights.manifest.refusal);
+  if (visits.size() != 4) return;
   const auto m = models::common::generate_tree_manifest(tree, primary_request(8, false)).manifest;
   check(m.refusal.empty(), "weight view reference manifest: " + m.refusal);
   uint64_t dense[2]{}, experts[2]{};
@@ -171,37 +165,33 @@ void test_load_weight_view() {
   }
   check(experts[0] == 100 && experts[1] == 0 && dense[0] == (5ull << 20) && dense[1] == dense[0],
         "manifest owns the physical weights once");
+  // The unbound view: one object per expert (groups of 1, whatever the request's group), in order, the packed
+  // remainder kept per expert.
+  uint64_t load_dense[2]{}, load_experts[2]{};
+  std::vector<uint64_t> expert_bytes;
+  for (const auto& o : weights.manifest.objects) {
+    if (o.owner.kind != OwnerKind::layer || o.owner.index < 0 || o.owner.index >= 2) continue;
+    if (o.kind == ObjectKind::dense_weights) load_dense[o.owner.index] += o.bytes;
+    if (o.kind != ObjectKind::expert_group) continue;
+    load_experts[o.owner.index] += o.bytes;
+    check(o.owner.index == 0 && o.expert_first == expert_bytes.size() && o.expert_count == 1,
+          "one ordered object per expert");
+    expert_bytes.push_back(o.bytes);
+  }
+  check(expert_bytes == std::vector<uint64_t>{34, 33, 33}, "packed remainder preserved per expert");
   for (int v = 0; v < 4; ++v) {
-    const auto& layer = layers[v];
+    const auto& visit = visits[size_t(v)];
     const bool routed = v % 2 == 0;
-    check(layer.has_kv && layer.kv_bytes_per_pos == (routed ? 272 : 512) && layer.kv_window == (routed ? 0 : 32) &&
-              layer.kv_token_budget == (routed ? 12 : 0), "per-cache precision, window and native group budget");
-    check(layer.expert_owner == (routed ? 0 : -1) && layer.per_expert_bytes == (routed ? 34 : 0) &&
-              layer.n_experts == (routed ? 3 : 0), "repeated visits share the first expert table");
-    uint64_t d = 0, e = 0;
-    for (const auto& cell : cells) {
-      if (cell.layer != v) continue;
-      check(cell.location == loc && cell.drafter_id < 0, "target cells start at the requested location");
-      if (cell.kind == plan::MemoryEntry::Kind::whole_layer) {
-        d += cell.bytes;
-      } else {
-        check(cell.kind == plan::MemoryEntry::Kind::moe_expert && cell.bytes == (cell.expert ? 33 : 34),
-              "packed remainder preserved per expert");
-        e += cell.bytes;
-      }
-    }
-    check(d == dense[v % 2] && e == experts[v % 2] && d == layer.dense_bytes, "visit matches its physical objects");
+    check(visit.physical_layer == v % 2, "repeated visits name their physical layer");
+    check(visit.kv_row_bytes == (routed ? 272u : 512u) && visit.window == (routed ? 0 : 32) &&
+              visit.index_budget == (routed ? 12 : 0), "per-cache precision, window and native group budget");
+    check(visit.experts == (routed ? 3 : 0) && visit.top_k == (routed ? 2 : 0), "routed visits carry the table");
+    check(load_dense[v % 2] == dense[v % 2] && load_experts[v % 2] == experts[v % 2],
+          "visit matches its physical objects");
   }
   check(weights.manifest.steps.empty() && weights.manifest.objects.size() == 7 &&
             weights.provenance.size() == weights.manifest.objects.size(),
         "unbound physical objects only, no session or drafter state");
-  moe.children[1].expert_index = 2;
-  widest = -1;
-  req.kv_fp8 = false;
-  const auto bad = models::common::generate_tree_manifest(tree, req, options);
-  check(!exec::project_load_weights(bad, loc, layers, widest, cells, &why) && !why.empty() &&
-            widest == -1 && layers.size() == 4 && layers[0].kv_bytes_per_pos == 272 && cells.size() == 10,
-        "unordered leaf refuses without replacing the prior view");
 }
 
 ResourceManifest refused(const std::string& why) {
@@ -671,7 +661,7 @@ void test_workspace_minimum_carry_overflow_is_atomic() {
 
 int main() {
   const ModuleNode tree = build_tree();
-  test_load_weight_view();
+  test_target_weight_view();
   check(exec::draft_needs_q8_workspace("", "Q8_0") && exec::draft_needs_q8_workspace("", "Q8") &&
             exec::draft_needs_q8_workspace("q8", "auto") && exec::draft_needs_q8_workspace("auto", "q8_0"),
         "drafter workspace follows the loader's Q8 aliases and its active precision");

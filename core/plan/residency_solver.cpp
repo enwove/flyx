@@ -22,7 +22,6 @@
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/prefill_pricing.h"
 #include "core/plan/series_bound.h"
-#include "core/plan/time_source.h"
 
 namespace flyx::plan {
 namespace {
@@ -878,180 +877,6 @@ bool matches_stage_scope(const LogicalMeasurementSeries& ls, const WorkStage& st
   if (ls.kernel == stage.kernel) return true;
   if (allow_l2_suffix && ls.kernel == stage.kernel + "_l2") return true;
   return false;
-}
-
-bool extract_prefill_step_speeds(const ResourceManifest& manifest, const SpeedTable& speed, const StepWorkFn& step_work,
-                                 double stage_bytes_per_ms, const std::optional<VmmCostModel>& vmm,
-                                 PrefillStepSpeeds* out, std::string* err) {
-  auto fail = [&](const std::string& msg) {
-    if (err) *err = msg;
-    return false;
-  };
-  if (!out) return fail("extract_prefill_step_speeds: null output");
-  if (!step_work) return fail("extract_prefill_step_speeds: missing step_work callback");
-  if (stage_bytes_per_ms < 0.0 || !std::isfinite(stage_bytes_per_ms))
-    return fail("extract_prefill_step_speeds: stage_bytes_per_ms must be non-negative finite");
-  if (vmm.has_value() && !vmm->valid()) return fail("extract_prefill_step_speeds: invalid VmmCostModel");
-
-  TimeSource ts(speed, BatchKind::single);
-  constexpr double kProbeBytes = 512.0 * 1024.0 * 1024.0;  // 512 MiB layer-scale probe
-  const TransferBound h2d = ts.pcie_transfer_ms(WorkStage::Device::pcie_h2d, HostMemoryClass::pinned, kProbeBytes);
-  if (!h2d.ok || !(h2d.ms > 0.0))
-    return fail("extract_prefill_step_speeds: unmeasured pinned PCIe H2D rate: " + h2d.missing);
-  const TransferBound d2h = ts.pcie_transfer_ms(WorkStage::Device::pcie_d2h, HostMemoryClass::pinned, kProbeBytes);
-  if (!d2h.ok || !(d2h.ms > 0.0))
-    return fail("extract_prefill_step_speeds: unmeasured pinned PCIe D2H rate: " + d2h.missing);
-
-  // Largest fixed_rows measured for Varies::context_length series (e.g., 16384 when pricing 32768/65536 rows):
-  // causal/windowed attention work over [ctx_pos, ctx_pos + R) is additive across sub-chunks of size <= max_ctx_rows.
-  int max_ctx_rows = 0;
-  for (const auto& ls : ts.index()) {
-    if (ls.varies == MeasurementSeries::Varies::context_length && !ls.healthy_indices.empty()) {
-      max_ctx_rows = std::max(max_ctx_rows, ls.fixed_rows);
-    }
-  }
-
-  // A manifest that states no position: starts per (chunk, slice) summed from the request's first row.
-  std::map<std::pair<int, int>, int> slice_rows;
-  for (const auto& st : manifest.steps) {
-    if (st.rows <= 0) continue;
-    const std::pair<int, int> key{st.chunk, st.slice};
-    auto it = slice_rows.find(key);
-    if (it == slice_rows.end() || st.kind == interfaces::StepKind::layer) {
-      slice_rows[key] = st.rows;
-    }
-  }
-  std::map<std::pair<int, int>, int> slice_ctx_pos;
-  int running_pos = 0;
-  for (const auto& [key, r] : slice_rows) {
-    slice_ctx_pos[key] = running_pos;
-    running_pos += r;
-  }
-
-  auto try_extrapolate_stage = [&](const WorkStage& stage, double axis, int q_rows,
-                                   bool* is_ctx_extrap) -> std::optional<double> {
-    // 1. Exact fixed_rows Varies::context_length series with axis > max_measured_work (e.g. ctx > 33280).
-    for (const auto& ls : ts.index()) {
-      if (ls.varies != MeasurementSeries::Varies::context_length) continue;
-      if (ls.fixed_rows != q_rows) continue;
-      if (!matches_stage_scope(ls, stage, /*cpu_threads=*/1, /*allow_l2_suffix=*/false)) continue;
-      if (auto ms = extrapolate_series_above(ls, axis)) {
-        if (is_ctx_extrap) *is_ctx_extrap = true;
-        return ms;
-      }
-    }
-    // 2. Varies::rows series (GEMMs, router, embed) with axis > max_measured_work (e.g. rows > 16384).
-    for (bool allow_l2 : {false, true}) {
-      for (const auto& ls : ts.index()) {
-        if (ls.varies != MeasurementSeries::Varies::rows) continue;
-        if (!matches_stage_scope(ls, stage, /*cpu_threads=*/1, allow_l2)) continue;
-        if (auto ms = extrapolate_series_above(ls, axis)) {
-          if (is_ctx_extrap) *is_ctx_extrap = false;
-          return ms;
-        }
-      }
-    }
-    return std::nullopt;
-  };
-
-  PrefillStepSpeeds res;
-  res.pcie_h2d_bytes_per_ms = kProbeBytes / h2d.ms;
-  res.pcie_d2h_bytes_per_ms = kProbeBytes / d2h.ms;
-  res.stage_bytes_per_ms = stage_bytes_per_ms;
-  res.vmm = vmm;
-  res.step_compute_ms.assign(manifest.steps.size(), 0.0);
-
-  for (size_t s = 0; s < manifest.steps.size(); ++s) {
-    const auto& st = manifest.steps[s];
-    const int rows = std::max(st.rows, 1);
-    const auto pos_it = slice_ctx_pos.find({st.chunk, st.slice});
-    const int ctx_pos = int(std::min<int64_t>(
-        step_pricing_position(st, (pos_it != slice_ctx_pos.end()) ? pos_it->second : (st.slice * rows)),
-        std::numeric_limits<int>::max()));
-    const auto lw = step_work(int(s), rows, ctx_pos);
-    if (!lw.has_value() || !lw->valid) {
-      return fail("extract_prefill_step_speeds: step_work failed for step " + std::to_string(s) + " ('" + st.name +
-                  "'): " + (lw.has_value() ? lw->error : "no LayerWork returned"));
-    }
-    double step_ms = 0.0;
-    for (const WorkStage& stage : lw->stages) {
-      if (stage.device != WorkStage::Device::gpu) continue;
-      if (stage.stage_id == "kv_writeback" && stage.kernel.empty() && !(stage.flops > 0.0)) {
-        // GPU KV writeback occurs inline inside the preceding mixer/attention write.
-        continue;
-      }
-      const double axis = stage_work(stage);
-      if (!(axis > 0.0)) continue;
-      const int q_rows = stage.measurement_rows > 0 ? stage.measurement_rows : rows;
-      StageBound sb = ts.stage_ms(stage, axis, /*cpu_threads=*/1, q_rows, ctx_pos, ctx_pos + q_rows,
-                                  /*collect_basis=*/false);
-      if (sb.ok) {
-        if (sb.seg_tag == 1)
-          ++res.stats.exact_stages;
-        else
-          ++res.stats.interpolated_stages;
-        step_ms += sb.ms;
-        continue;
-      }
-
-      bool is_ctx_extrap = false;
-      if (auto ext = try_extrapolate_stage(stage, axis, q_rows, &is_ctx_extrap)) {
-        if (is_ctx_extrap)
-          ++res.stats.extrapolated_ctx_stages;
-        else
-          ++res.stats.extrapolated_rows_stages;
-        step_ms += *ext;
-        continue;
-      }
-
-      if (max_ctx_rows > 0 && q_rows > max_ctx_rows) {
-        // Causal/windowed attention split across measured fixed_rows sub-chunks (with affine ctx continuation above
-        // the highest measured context_pos when ctx_pos + q_rows exceeds the SpeedTable's context grid).
-        double split_ms = 0.0;
-        bool split_ok = true;
-        int done = 0;
-        while (done < q_rows && split_ok) {
-          const int chunk_r = std::min(max_ctx_rows, q_rows - done);
-          const int sub_ctx = ctx_pos + done;
-          const auto sub_lw = step_work(int(s), chunk_r, sub_ctx);
-          if (!sub_lw.has_value() || !sub_lw->valid) {
-            split_ok = false;
-            break;
-          }
-          bool matched = false;
-          for (const WorkStage& sub_st : sub_lw->stages) {
-            if (sub_st.stage_id != stage.stage_id || sub_st.device != WorkStage::Device::gpu) continue;
-            const double sub_axis = stage_work(sub_st);
-            const StageBound sub_sb = ts.stage_ms(sub_st, sub_axis, /*cpu_threads=*/1, chunk_r, sub_ctx,
-                                                  sub_ctx + chunk_r, /*collect_basis=*/false);
-            if (sub_sb.ok) {
-              split_ms += sub_sb.ms;
-              matched = true;
-            } else if (auto sub_ext = try_extrapolate_stage(sub_st, sub_axis, chunk_r, nullptr)) {
-              split_ms += *sub_ext;
-              matched = true;
-            } else {
-              split_ok = false;
-            }
-            break;
-          }
-          if (!matched) split_ok = false;
-          done += chunk_r;
-        }
-        if (split_ok) {
-          ++res.stats.extrapolated_attn_split_stages;
-          step_ms += split_ms;
-          continue;
-        }
-      }
-      return fail("extract_prefill_step_speeds: step " + std::to_string(s) + " ('" + st.name + "') stage '" +
-                  stage.stage_id + "' unmeasured: " + sb.missing);
-    }
-    res.step_compute_ms[s] = step_ms;
-  }
-
-  *out = std::move(res);
-  return true;
 }
 
 namespace {
@@ -2110,7 +1935,6 @@ ResidencySolverResult solve_single_shape(const ResidencySolverInput& input, cons
       return fail(std::string("solve_prefill_residency: ") + name + " size does not match manifest objects");
     }
   }
-  out.speed_stats = input.speeds.stats;
 
   const auto meta = analyze_weight_objects(m);
   std::vector<int> weights;
@@ -2579,7 +2403,6 @@ ResidencySolverResult solve_prefill_residency(const ResidencySolverInput& input)
       summaries.push_back(std::move(sum));
       continue;
     }
-    sum.speed_stats = sp.stats;
 
     ResidencySolverInput sub = input;
     sub.build_manifest = {};

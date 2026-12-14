@@ -1,5 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// A request's plan (core/plan/request_plan.h) on Inkling-2-Mini NVFP4's shape (joint_fit_test's): 128 experts a layer,
+// A request's link time on a plan (core/plan/request_plan.h) on Inkling-2-Mini NVFP4's shape (joint_fit_test's): 128 experts a layer,
 // eight a token, 48 MoE visits, 4.9 MB an expert a visit, a 2-bit copy of 576 B a position in each of 8 states,
 // 16,896 B of exact K/V a position.  The plans are an RTX 5070 Ti's at 1M: the elastic fit's (105 experts, every
 // copy in host memory, 4,096 positions, the switch at 1,022) and the joint fit's (67 experts, every copy on the GPU,
@@ -71,20 +71,13 @@ int main() {
     const double exact = plan::round_link_bytes(shape, 1, {105, 4096, 0, 1 << 30}, 10000);
     check(near(exact - cold, (10000.0 - 4096) * 16896), "exact attention reads the positions past the device's part");
   }
-  {  // a reply of unknown length: a plan is a candidate only where no round of it, at any length, reads more
+  {  // Fewer exact positions on the device, the rest through a copy past 8,192: each end reads no more (below 2,048
+     // neither reads a position; at 1M the copy is cheaper than exact attention).
     const int begin = 1000, end = 1048576;
-    check(!plan::decode_no_slower(shape, 1, kElastic, {80, 4096, 8, 1022}, begin, end) &&
-              plan::decode_no_slower(shape, 1, kElastic, kElastic, begin, end) &&
-              plan::decode_no_slower(shape, 1, kElastic, {110, 4096, 8, 1022}, begin, end),
-          "fewer experts where they are: every round slower; the same or more experts: none");
-    // Fewer exact positions on the device, the rest through a copy past 8,192: each end reads no more (below 2,048
-    // neither reads a position; at 1M the copy is cheaper than exact attention), between them the positions 2,048 to
-    // 4,096 are read over the link where the plan as it is has them on the device.
     const plan::PlanPoint exact{105, 4096, 0, 1 << 30}, through_copy{105, 2048, 1, 8192};
     check(plan::round_link_bytes(shape, 1, through_copy, begin) <= plan::round_link_bytes(shape, 1, exact, begin) &&
-              plan::round_link_bytes(shape, 1, through_copy, end) < plan::round_link_bytes(shape, 1, exact, end) &&
-              !plan::decode_no_slower(shape, 1, exact, through_copy, begin, end),
-          "rounds slower between the ends alone: slower");
+              plan::round_link_bytes(shape, 1, through_copy, end) < plan::round_link_bytes(shape, 1, exact, end),
+          "a copy past the switch: no more at either end");
   }
   {  // QSA layers (qsa_bytes of kv_bytes): their positions past the device's part are not read whole each round, the
      // layout's cache reads (qsa_round) are, once the round is past the device's part
@@ -150,44 +143,8 @@ int main() {
     check(sj.prefill_ms == j.prefill_ms && sj.decode_ms < j.decode_ms / 3,
           "routes that favour the resident experts: fewer cold reads a round, the passes' alike");
   }
-  {  // the rounds' costs fitted to measured rounds: x8 (PCIe 5.0 x8), NVFP4 beside DSpark, priced at 16 GB/s
-    const plan::RoundFit none = plan::fit_rounds(nullptr, 0);
-    check(none.cold == 1 && none.other == 1 && none.compute_ms == 0, "no samples: the reads as priced");
-    // 84 experts at 3K: 50 ms against 147 ms of cold reads; 54 at 524K: 95 ms against 247 + 19; 86 at 524K: 121 ms
-    // against 140 + 151 (the copies' scans).
-    const plan::RoundSample x8[] = {{50, 147, 1}, {95, 247.5, 19}, {121, 140.5, 151}};
-    const plan::RoundFit f = plan::fit_rounds(x8, 3);
-    check(f.cold > 0.15 && f.cold < 0.45 && f.other > 0.3 && f.other < 0.8,
-          "x8: the cold reads and the copies' scans both cheaper than 16 GB/s prices them (cold " +
-              std::to_string(f.cold) + ", other " + std::to_string(f.other) + ", compute " + std::to_string(f.compute_ms) +
-              " ms)");
-    // One sample past the switch: its scans' cost, the cold reads' near their price.  Never the cold cost at its floor
-    // because 16 GB/s overprices the scans (the remainder below 0 the previous fit made of it).
-    const plan::RoundSample far[] = {{118, 21, 151}};
-    const plan::RoundFit g = plan::fit_rounds(far, 1);
-    check(g.cold > 0.5 && g.other < 1, "one round past the switch: the scans cheaper, the cold reads near their price (cold " +
-                                           std::to_string(g.cold) + ", other " + std::to_string(g.other) + ")");
-    // a few experts resident, a round's scattered cold reads under the link's rate (Q2_K_XL with 8 GB free: about 6x)
-    const plan::RoundSample slow[] = {{120, 20, 0}, {240, 40, 0}, {180, 30, 0}};
-    const plan::RoundFit h = plan::fit_rounds(slow, 3);
-    check(h.cold > 4 && h.cold <= 6.01, "cold reads at a sixth of the link's rate: about 6 (" + std::to_string(h.cold) + ")");
-    const plan::RoundSample wild[] = {{1e6, 1, 0}, {2e6, 2, 0}};
-    check(plan::fit_rounds(wild, 2).cold == plan::kColdMost, "bounded above");
-    // Rounds at one split read the same priced bytes: their remainder cannot be told from compute, so the reads keep
-    // their prices (Inkling-2-Mini NVFP4 at 4K: 9.0 ms rounds beside 1.2 ms of priced cold reads, the backend's reads
-    // in place within 8% of the copy rate; the ridges made 3.2x of it).
-    const plan::RoundSample one_split[] = {{9.01, 1.22, 0}, {8.52, 1.22, 0}, {8.81, 1.22, 0}};
-    for (int n : {1, 3}) {
-      const plan::RoundFit o = plan::fit_rounds(one_split, n);
-      check(o.cold == 1 && o.other == 1 && o.compute_ms > 7.2 && o.compute_ms < 7.8,
-            "rounds at one split (" + std::to_string(n) + "): the reads at their price, the rest compute (cold " +
-                std::to_string(o.cold) + ", compute " + std::to_string(o.compute_ms) + " ms)");
-    }
-    // ... and rounds at a second split teach it, as before: the reads twice their price.
-    const plan::RoundSample two_splits[] = {{9.0, 1.0, 0}, {11.0, 2.0, 0}, {9.1, 1.0, 0}, {10.9, 2.0, 0}};
-    const plan::RoundFit t = plan::fit_rounds(two_splits, 4);
-    check(t.cold > 1.3, "rounds at two splits teach the cold cost (" + std::to_string(t.cold) + ")");
-    // with the cost fitted, fewer experts cost a 4K request's decode six times what the bytes alone say
+  {  // a measured cold cost (LinkModel::cold_cost):
+    // fewer experts cost a 4K request's decode six times what the bytes alone say
     plan::LinkModel costly = link;
     costly.cold_cost = 6;
     const double priced = plan::request_cost(shape, kJoint, span(3757, 512), link).decode_ms -
@@ -197,101 +154,6 @@ int main() {
     check(priced > 0 && std::fabs(fitted / priced - 6) < 0.25,  // the hosted copies' scans are not cold reads
           "a cold cost of 6: the decode 67 experts lose against 105 six times the bytes' (" +
               std::to_string(fitted / priced) + ")");
-  }
-  {  // the switch rule
-    plan::SwitchPolicy policy;
-    const uint64_t pages = uint64_t(38) * 123 * 1000 * 1000;  // 38 experts a layer, 4.68 GB
-    const auto longer = plan::judge_switch(shape, kElastic, kJoint, span(524288, 4096), pages, 0, link, policy, false);
-    check(longer.go, "a long document with a long answer: to the joint plan (" + longer.why + ")");
-    // Back to the elastic plan for a short request: as the recent requests say.  After short ones it pays; after long
-    // documents (each gaining on the joint plan) it does not.
-    const plan::RequestSpan shorts[] = {span(2884, 256), span(3100, 300), span(2500, 200)};
-    const plan::RequestSpan longs[] = {span(524288, 4096), span(2884, 256), span(524288, 4096)};
-    const double after_shorts = plan::expected_gain(shape, kJoint, kElastic, shorts, 3, link, policy.ewma);
-    const double after_longs = plan::expected_gain(shape, kJoint, kElastic, longs, 3, link, policy.ewma);
-    check(after_shorts > 0 && after_longs < 0, "a request like the recent ones gains on the elastic plan after short "
-                                               "ones, loses after long documents");
-    const auto back = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), pages, after_shorts, link, policy,
-                                         false);
-    const auto stay = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), pages, after_longs, link, policy,
-                                         false);
-    check(back.go && !stay.go, "a short request goes back after short ones (" + back.why + "), not between long "
-                               "documents (" + stay.why + ")");
-    const auto follow_up = plan::judge_switch(shape, kJoint, kElastic, span(524400, 256, 524288), pages, after_shorts,
-                                              link, policy, false);
-    check(!follow_up.go, "a document's follow-up stays on the joint plan (" + follow_up.why + ")");
-    // A follow-up on the elastic plan after a fresh document: the document's own prefill would lose much on the joint
-    // plan, but a request like it moves back at its boundary, for a switch's time: each later one loses that at most.
-    const plan::RequestSpan doc_then_shorts[] = {span(524288, 256), span(2884, 256), span(2884, 256)};
-    const double uncapped = plan::expected_gain(shape, kElastic, kJoint, doc_then_shorts, 3, link, policy.ewma);
-    const double back_ms = plan::switch_ms(pages, link, plan::PageWay::shrink);
-    const double capped = plan::expected_gain(shape, kElastic, kJoint, doc_then_shorts, 3, link, policy.ewma, back_ms);
-    check(uncapped < -10 * back_ms && capped >= -back_ms && capped < 0,
-          "later requests' losses capped at the switch back (" + std::to_string(uncapped) + " ms uncapped, " +
-              std::to_string(capped) + " ms capped)");
-    {  // A move that took longer than its price scales the next ones' (LinkModel::switch_scale, the most measured).
-      plan::LinkModel scaled = link;
-      scaled.switch_scale = 2.8;
-      check(std::abs(plan::switch_ms(pages, scaled, plan::PageWay::shrink) -
-                     2.8 * plan::switch_ms(pages, link, plan::PageWay::shrink)) < 1e-6 &&
-                plan::switch_ms(pages, link, plan::PageWay::shrink) == back_ms,
-            "a move's price scaled by the most a move took against it");
-    }
-    plan::LinkModel measured = link;  // a switch's remaps as measured on the mapped path: 1.5 s besides its copies
-    measured.grow.fixed_ms = 1500;
-    const auto fewer = plan::judge_switch(shape, kJoint, kElastic, span(2884, 16), pages, 0, measured, policy, false);
-    check(!fewer.go && fewer.gain_ms > 0,
-          "a 16-token reply alone does not pay for a 1.8 s switch (" + fewer.why + ")");
-    // the margin: just above 3x the switch's time over the horizon goes, just below it does not; a reversal needs twice
-    plan::LinkModel exact = link;
-    exact.grow.fixed_ms = 0;
-    const double over = back.gain_ms + (policy.horizon - 1) * after_shorts;
-    const uint64_t at_margin = uint64_t(over / policy.cost_factor * plan::kDefaultLinkBytesPerMs);
-    auto judge = [&](uint64_t bytes, bool reverses, const plan::SwitchPolicy& p) {
-      return plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), bytes, after_shorts, exact, p, reverses);
-    };
-    check(judge(at_margin - at_margin / 100, false, policy).go && !judge(at_margin + at_margin / 100, false, policy).go,
-          "the gain over the horizon against 3x the switch's time decides");
-    check(!judge(at_margin * 2 / 3, true, policy).go && judge(at_margin * 2 / 5, true, policy).go,
-          "a switch back soon after another needs twice the margin");
-    plan::SwitchPolicy guarded = policy;
-    guarded.ttft_guard = 0.05;
-    const auto g = judge(at_margin / 4, false, guarded);
-    check(!g.go, "the TTFT guard: no switch longer than 5% of the request's prefill (" + g.why + ")");
-    check(!plan::judge_switch(shape, kElastic, kElastic, span(2884, 256), 0, 0, exact, policy, false).go,
-          "the same plan: nothing to gain");
-    // A move's price: its pages at the rate and fixed time scaled by the most a move took against them; its state out
-    // and back at the state's own rate, which the scale leaves alone (a long state's legs are not a page's overrun).
-    {
-      plan::LinkModel m = link;
-      m.grow = {4e6, 50};    // 4 GB/s
-      m.shrink = {8e6, 25};  // another way's price: what a grow costs is the grow's
-      m.state_bytes_per_ms = 1e6;   // 1 GB/s out and back
-      const uint64_t gb = 1000000000ull;
-      const double plain = plan::switch_ms(gb, m, plan::PageWay::grow), with_state = plan::switch_ms(gb, m, plan::PageWay::grow, 2 * gb);
-      m.switch_scale = 4;
-      const double scaled = plan::switch_ms(gb, m, plan::PageWay::grow), scaled_state = plan::switch_ms(gb, m, plan::PageWay::grow, 2 * gb);
-      check(std::abs(plain - 300) < 1e-6 && std::abs(with_state - plain - 4000) < 1e-6 &&
-                std::abs(scaled - 1200) < 1e-6 && std::abs(scaled_state - scaled - 4000) < 1e-6,
-            "a move's price: pages scaled by the worst overrun, the state at its own rate (" +
-                std::to_string(plain) + ", " + std::to_string(with_state) + ", " + std::to_string(scaled) + ", " +
-                std::to_string(scaled_state) + " ms)");
-      m.switch_scale = 1;
-      m.relayout_ms = 100;  // the rest of a move, unscaled, beside the pages and the state
-      check(std::abs(plan::switch_ms(gb, m, plan::PageWay::grow) - 400) < 1e-6 && std::abs(plan::switch_ms(0, m, plan::PageWay::grow) - 150) < 1e-6,
-            "a move's relayout time added once, unscaled (" + std::to_string(plan::switch_ms(gb, m, plan::PageWay::grow)) + " ms)");
-      m.relayout_ms = 0;
-      const auto light = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
-                                            policy, false);
-      const auto heavy = plan::judge_switch(shape, kJoint, kElastic, span(2884, 256), gb / 100, after_shorts, m,
-                                            policy, false, 20 * gb);
-      check(heavy.cost_ms > light.cost_ms + 39000 && !heavy.go,
-            "the judge prices the state's legs: a 20 GB state's move does not pay for a short request (" + heavy.why +
-                ")");
-    }
-    const auto again = plan::judge_switch(shape, kElastic, kJoint, span(524288, 4096), pages, 0, link, policy, false);
-    check(again.go == longer.go && again.gain_ms == longer.gain_ms && again.why == longer.why,
-          "equal inputs, the same verdict");
   }
   {  // The prefill passes' width (PlanPoint::rows): a pass reads every cold expert once, so a prompt's new rows
      // prefill in fewer passes, each a little more cold, on fewer experts at a wider width (an RTX 5070 Ti at 32K:

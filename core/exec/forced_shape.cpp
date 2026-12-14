@@ -33,7 +33,7 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
     }
     return false;
   }
-  auto locks = acquire_borrow_session_locks(true);
+  auto locks = acquire_shape_session_locks(true);
   if (forced_.owner.load() != nullptr) {
     if (err) *err = "a forced request is running";
     return false;
@@ -72,7 +72,7 @@ bool Engine::set_forced_shape(const ForcedShape& shape, std::string* err) {
 }
 
 void Engine::clear_forced_shape() {
-  auto locks = acquire_borrow_session_locks(true);
+  auto locks = acquire_shape_session_locks(true);
   forced_.active.store(false, std::memory_order_release);
   if (forced_.owner.load() != nullptr) return;  // its request's end clears the rest
   if (forced_.cached_plan) {
@@ -92,7 +92,7 @@ void Engine::clear_forced_shape() {
 }
 
 Engine::ForcedShapeReport Engine::forced_shape_report() const {
-  std::lock_guard<std::mutex> lock(borrow_mu_);
+  std::lock_guard<std::mutex> lock(shape_mu_);
   ForcedShapeReport r = forced_.report;
   uint64_t captures = 0;
   double seconds = 0;
@@ -238,8 +238,8 @@ bool Engine::settle_forced_return_locked(std::string* note, uint64_t session_id,
 }
 
 bool Engine::end_forced_shape(Session& s, bool inside_request) {
-  if (!owns_forced_shape(s)) return true;
-  auto locks = acquire_borrow_session_locks(true);
+  if (!owns_forced_shape(s)) return !residency_isolated_.load(std::memory_order_acquire);
+  auto locks = acquire_shape_session_locks(true);
   // Drain the prefill's submitted work before anything is freed or moved.
   if (s.seq() && api_->ready) {
     while (api_->ready(s.seq()) == 0) os::sleep_us(50);
@@ -288,128 +288,7 @@ bool Engine::end_forced_shape(Session& s, bool inside_request) {
   }
   note_forced_memory(3);
   forced_.owner.store(nullptr, std::memory_order_release);
-  return ok;
-}
-
-bool Engine::begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx_plan** handle,
-                                  ShapeMoveReport* moved, std::string* err) {
-  auto locks = acquire_borrow_session_locks(true);
-  const auto executor = shape_executor();
-  ResidencyFacts facts;
-  if (!executor.residency_facts(&facts, err)) return false;
-  if (!facts.available || facts.current.size() != plan.layers.size() || planned_shape_owner_) {
-    *err = "the selected plan does not match the open model's residency";
-    return false;
-  }
-  if (!api_->request_boundary || api_->request_boundary(s.seq(), 2) != 0) {
-    *err = "the selected plan requires exclusive access to shared model weights";
-    return false;
-  }
-  ForcedShape shape;
-  shape.width = plan.rows_per_pass;
-  shape.order = plan.order;
-  shape.sub_rows = plan.sub_rows;
-  shape.decode = DecodeLayout::planner_choice;
-  for (const auto& layer : plan.layers) shape.layers.push_back({layer.dense_on_device, layer.resident_experts});
-  if (!executor.check(shape, facts, err)) return false;
-  const uint64_t sid = s.plan_session_id();
-  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
-  const int64_t sess_cap = s.capacity();
-  if (has_paged_resource_plan()) {
-    const double mt0 = os::now_ms();
-    if (!publish_prefill_resource_plan_for_shape(shape.width, shape.order, shape.sub_rows, shape.layers, err,
-                                                 /*pos_begin=*/0, /*request_rows=*/0, sid, kv_geom, sess_cap))
-      return false;
-    moved->wall_ms = os::now_ms() - mt0;
-    moved->call_ms = moved->wall_ms;
-    moved->moved = true;
-  } else if (!executor.apply_residency(shape.layers, moved, err)) {
-    return false;
-  }
-  if (!executor.lower_prefill(shape, true, handle, err)) {
-    ShapeMoveReport back;
-    std::string restoration;
-    if (has_paged_resource_plan()) {
-      if (!publish_decode_resource_plan(facts.current, &restoration, /*seed_only=*/false, sid, kv_geom, sess_cap)) {
-        *err += "; restoring the initial decode resource plan failed: " + restoration;
-      }
-    } else if (moved->moved && !executor.apply_residency(facts.current, &back, &restoration)) {
-      *err += "; restoring the initial residency failed: " + restoration;
-      isolate_plan_residency(*err);
-    }
-    return false;
-  }
-  planned_shape_return_ = std::move(facts.current);
-  planned_shape_owner_ = &s;
-  return true;
-}
-
-bool Engine::end_planned_shape(Session& s, flyx_plan* handle, std::span<const plan::LayerPlan> decode_layers,
-                                ShapeMoveReport* moved, std::string* err) {
-  auto locks = acquire_borrow_session_locks(true);
-  if (planned_shape_owner_ != &s) return true;
-  if (s.seq() && api_->ready) {
-    while (api_->ready(s.seq()) == 0) os::sleep_us(50);
-  }
-  if (handle) api_->plan_free(handle);
-  std::vector<LayerShape> decode;
-  for (const auto& layer : decode_layers) decode.push_back({layer.dense_on_device, layer.resident_experts});
-  const auto& target = decode.empty() ? planned_shape_return_ : decode;
-  const auto executor = shape_executor();
-  const uint64_t sid = s.plan_session_id();
-  const auto kv_geom = unified_manifest_load_ ? s.kv_geometry() : nullptr;
-  const int64_t sess_cap = s.capacity();
-  auto apply = [&] {
-    if (has_paged_resource_plan()) {
-      const double t0 = os::now_ms();
-      if (!publish_decode_resource_plan(target, err, /*seed_only=*/false, sid, kv_geom, sess_cap)) return false;
-      moved->wall_ms = os::now_ms() - t0;
-      moved->call_ms = moved->wall_ms;
-      moved->moved = true;
-      return true;
-    }
-    if (handle || !decode.empty()) return executor.apply_residency(target, moved, err);
-    // A decode layout can be a VRAM-filling repartition. At the response boundary
-    // there is no prefill workspace left to make room for simultaneous old and new pages.
-    ResidencyFacts live;
-    if (!executor.residency_facts(&live, err)) return false;
-    if (!live.available || live.current.size() != target.size())
-      return executor.apply_residency(target, moved, err);
-    auto release = live.current;
-    bool grow = false;
-    for (size_t l = 0; l < release.size(); ++l) {
-      auto& before = release[l];
-      const auto& after = target[l];
-      if (before.dense_on_device != after.dense_on_device)
-        return executor.apply_residency(target, moved, err);
-      grow |= before.resident_experts < after.resident_experts;
-      before.resident_experts = std::min(before.resident_experts, after.resident_experts);
-    }
-    if (!grow || release == live.current) return executor.apply_residency(target, moved, err);
-    ShapeMoveReport evict;
-    if (!executor.apply_residency(release, &evict, err) || !executor.apply_residency(target, moved, err))
-      return false;
-    for (int kind = 0; kind < FLYX_WEIGHT_KINDS; ++kind) {
-      moved->to_host[kind].bytes += evict.to_host[kind].bytes;
-      moved->to_host[kind].backing_bytes += evict.to_host[kind].backing_bytes;
-      moved->to_host[kind].ms += evict.to_host[kind].ms;
-    }
-    moved->wall_ms += evict.wall_ms;
-    moved->call_ms += evict.call_ms;
-    moved->expert_layers_changed += evict.expert_layers_changed;
-    moved->moved |= evict.moved;
-    return true;
-  };
-  const bool restored = api_->request_boundary && api_->request_boundary(s.seq(), 2) == 0 && apply();
-  if (decode.empty() || !restored) {
-    planned_shape_return_.clear();
-    planned_shape_owner_ = nullptr;
-  }
-  if (!restored) {
-    if (err->empty()) *err = "the backend refused the residency barrier before decode";
-    isolate_plan_residency(*err);
-  }
-  return restored;
+  return ok && !residency_isolated_.load(std::memory_order_acquire);
 }
 
 }  // namespace flyx

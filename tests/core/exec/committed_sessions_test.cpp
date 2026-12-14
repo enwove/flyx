@@ -252,10 +252,10 @@ void check_engine_counts() {
   c = e->session_counts();
   check(c.leased == 2 && c.paged_owners == 1 && c.admission_locked, "two session leases (weights apart), one owner");
   check(exec::sessions_in_live_free(c) == 2, "two leases, none in flight: two made");
-  // session_mu_ held on another thread (as a plan move holds it): the counts are read without it, none made.
+  // session_mu_ held on another thread (as a forced shape holds it): the counts are read without it, none made.
   std::promise<void> held, done;
   std::thread holder([&] {
-    auto locks = e->acquire_borrow_session_locks(true);
+    auto locks = e->acquire_shape_session_locks(true);
     held.set_value();
     done.get_future().wait();
   });

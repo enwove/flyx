@@ -1,7 +1,7 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 // Probe-lite: fast load-time hardware speed anchor measurement for HardwareSpeeds (core/plan/hardware_speeds.h).
 //
-// Replaces the 3.7k-line Track-A startup_measurement stack: probes only physical hardware rates (PCIe H2D/D2H,
+// Probes only physical hardware rates (PCIe H2D/D2H,
 // CPU pageable->pinned staging, GPU direct host_read, CPU cold-expert throughput, and effective GPU bandwidth/FLOP/s
 // anchored on the model's real timed calibration rounds) in well under a second, then lets online async
 // ExecutionMetrics refine the table while serving.

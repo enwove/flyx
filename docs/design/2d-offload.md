@@ -1,7 +1,8 @@
 # 2D offload: speed-table placement
 
 > This document records the earlier speed-table design. See [unified loading and request planning](weight-offload.md)
-> for the current runtime and CLI.
+> for the current runtime and CLI. Its implementation (the L2 memory table, L3 pricing, L4 apply, the prefill borrow and
+> the startup measurement) has been removed from the tree; the file and symbol names below are the code as it was.
 
 Status: final, owner-approved 2026-12-05. This revision supersedes every
 earlier revision of this document: the selector is speed-table based from end

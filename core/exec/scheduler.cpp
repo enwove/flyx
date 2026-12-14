@@ -616,12 +616,9 @@ void Scheduler::loop() {
     if (!stop_ && (admit_due_ || os::now_ms() - admitted_at_ > 1000)) admit(lock);
     if (running_.empty()) continue;
 
-    const bool borrow_was_active = engine_ && engine_->prefill_borrow_active();
     lock.unlock();
     advance_all();
     lock.lock();
-    // A borrow just ended: a job that waited for its memory is admitted now, not at the next second's look.
-    if (borrow_was_active && engine_ && !engine_->prefill_borrow_active() && !queue_.empty()) admit_due_ = true;
     std::vector<std::unique_ptr<Running>> over;
     for (size_t i = 0; i < running_.size();) {
       if (running_[i]->gen->done()) {
@@ -696,10 +693,6 @@ void Scheduler::admit(std::unique_lock<std::mutex>& lock) {
     std::unique_ptr<Running> r;
     const Start how = start(job, &r);
     lock.lock();
-    // A generation's prefill borrow holds expert pages and a wide workspace: a job that can run, or one that waits for
-    // memory, asks it to end the borrow at its next pass boundary (a job that waits for a busy session does not).
-    if ((how == Start::kRunning || how == Start::kPressure) && engine_ && engine_->prefill_borrow_active())
-      engine_->request_borrow_yield();
     if (how == Start::kPressure && running_.empty()) {
       // No request runs, so none will free memory: the sessions at rest were counted as its room
       // (PrefixCache::acquire) and still the device or host memory is short.  Refused now, not left to its time
@@ -948,22 +941,7 @@ bool Scheduler::launch_rounds() {
   }
   if (idx == 0) return false;
   batch_cands_.resize(idx);
-  plan::NoPlanReason batch_refusal = plan::NoPlanReason::none;
-  const auto batches = plan_batches(batch_cost_, batch_cands_, &batch_pick_scratch_, &batch_refusal);
-  if (batch_refusal != plan::NoPlanReason::none) {
-    std::string detail = plan::no_plan_reason_name(batch_refusal);
-    for (const auto& ev : batch_pick_scratch_.evaluated) {
-      if (!ev.ok && !ev.missing.empty()) {
-        detail += ": " + ev.missing;
-        break;
-      }
-    }
-    log::error("flyx: fused batch plan refused: %s", detail.c_str());
-    for (Generation* g : batch_ready_) {
-      if (g) g->launch_failed("fused batch plan refused: " + detail);
-    }
-    return false;
-  }
+  const auto batches = plan_batches(batch_cost_, batch_cands_);
   const auto* api = engine_->api();
   for (const auto& b : batches) {
     const size_t n = b.items.size();

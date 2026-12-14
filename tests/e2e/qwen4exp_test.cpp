@@ -27,7 +27,6 @@
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
 #include "core/plan/joint_fit.h"
-#include "core/plan/memory_table.h"
 #include "core/plan/prefill_passes.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
@@ -1520,7 +1519,7 @@ std::vector<float> trace_of(const std::string& file, const std::vector<std::stri
   flyx_gen_params gen{};
   for (size_t i = 0; i < prompt.size(); ++i) {
     flyx_round_result result{};
-    if (!plan.empty() && !engine.publish_prefill_resource_plan(session, 1, int(i), nullptr, &error))
+    if (!plan.empty() && !engine.publish_prefill_resource_plan(session, 1, int(i), &error))
       throw std::runtime_error(error);
     if (api->prefill(engine.prefill_plan(), session.seq(), &prompt[i], 1, &gen))
       throw std::runtime_error(file + " " + extra + " trace: " + api->last_error());

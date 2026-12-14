@@ -208,8 +208,7 @@ PassList split_passes(const WorkKey& key, const OffloadPlan& plan, const PassRul
 void split_passes_into(const WorkKey& key, const OffloadPlan& plan, const PassRules& rules,
                        std::vector<PassShape>& out, SessionKvState session_kv = {});
 
-// Zero-allocation compressed run splitter shared by PlanPrices lookup and
-// executor (Section 5). Produces O(1) runs for contiguous full-width segments
+// Zero-allocation compressed run splitter (Section 5). Produces O(1) runs for contiguous full-width segments
 // plus irregular head/tail/cut/balanced fragments, mathematically identical to
 // expanding next_prefill_pass step by step.
 void split_passes_compressed_into(const WorkKey& key, int plan_width, const SplitInput& input,

@@ -923,7 +923,6 @@ bool build_step_speeds_from_hardware(const interfaces::ResourceManifest& manifes
                                        : estimate_manifest_step_work(manifest, int(s), ctx_pos, nullptr);
     out->step_parts.push_back(speeds.step_compute_parts(w, r));
     out->step_compute_ms[s] = out->step_parts.back().priced_ms;  // == price_step_compute_ms(w, r)
-    ++out->stats.exact_stages;
     if (!append_step_hbm_credits(manifest, st, w, s, &order, out, err)) return false;
   }
   return true;

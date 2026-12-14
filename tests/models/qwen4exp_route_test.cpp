@@ -39,7 +39,6 @@
 #include <tuple>
 #include <vector>
 
-#include "core/exec/load_weight_view.h"
 #include "core/interfaces/model.h"
 #include "core/interfaces/model_tree.h"
 #include "core/interfaces/op_sizing.h"
@@ -504,18 +503,16 @@ Opened open_route(const std::string& name, const ModelFile& file, const interfac
 // Opening precedes the session. Check both cache formats against the independent block reader,
 // then regroup the experts in the published manifest without changing their physical byte total.
 void check_open_view(const std::string& name, const Opened& o, int64_t ctx, bool fp8) {
-  std::vector<exec::LoadLayerMeta> layers;
-  std::vector<plan::MemoryEntry> entries;
-  int widest = 0;
-  std::string error;
   ManifestRequest req;
   req.kv_fp8 = fp8;
   ManifestGenOptions opts;
   opts.target_weights_only = true;
   const auto weights = o.model->generate_tree_manifest(req, opts);
-  const bool ok = exec::project_load_weights(weights, plan::MemoryLocation::gpu, layers, widest, entries, &error);
-  check(ok && layers.size() == o.trunk.layers.size(), name + ": load visits match trunk: " + error);
-  if (!ok || layers.size() != o.trunk.layers.size()) return;
+  const auto& visits = weights.target_visits;
+  const size_t n = o.trunk.layers.size();
+  check(weights.manifest.refusal.empty() && visits.size() == n && weights.manifest.visits == int(n),
+        name + ": load visits match trunk: " + weights.manifest.refusal);
+  if (!weights.manifest.refusal.empty() || visits.size() != n) return;
   const auto s = session(ctx, fp8, 8, o.caches, Homes::paged);
   const auto m = route(name, o, round_at(s, 1)).manifest;
   for (const auto* view : {&weights.manifest, &m}) {
@@ -527,31 +524,35 @@ void check_open_view(const std::string& name, const Opened& o, int64_t ctx, bool
     check(embed == o.trunk.embed_bytes && head == o.trunk.head_bytes + o.trunk.output_hc_bytes,
           name + ": both load and decode own all embedding and head projections");
   }
-  std::vector<uint64_t> dense(layers.size()), experts(layers.size()), routed(layers.size());
+  // Per physical layer: the load's unbound weights and the decode round's regrouped objects.
+  std::vector<uint64_t> dense(n), experts(n), load_dense(n), load_experts(n);
   for (const auto& obj : m.objects) {
-    if (obj.owner.kind != OwnerKind::layer || size_t(obj.owner.index) >= layers.size()) continue;
+    if (obj.owner.kind != OwnerKind::layer || size_t(obj.owner.index) >= n) continue;
     if (obj.kind == ObjectKind::dense_weights) dense[obj.owner.index] += obj.bytes;
     if (obj.kind == ObjectKind::expert_group) experts[obj.owner.index] += obj.bytes;
   }
-  for (const auto& cell : entries) {
-    if (cell.kind == plan::MemoryEntry::Kind::moe_expert) routed.at(cell.layer) += cell.bytes;
+  for (const auto& obj : weights.manifest.objects) {
+    if (obj.kind != ObjectKind::dense_weights && obj.kind != ObjectKind::expert_group) continue;
+    check(obj.owner.kind == OwnerKind::layer && obj.owner.index >= 0 && size_t(obj.owner.index) < n,
+          name + ": every load weight has its physical layer");
+    if (obj.owner.kind != OwnerKind::layer || obj.owner.index < 0 || size_t(obj.owner.index) >= n) continue;
+    if (obj.kind == ObjectKind::dense_weights) load_dense[obj.owner.index] += obj.bytes;
+    if (obj.kind == ObjectKind::expert_group) load_experts[obj.owner.index] += obj.bytes;
   }
-  int max_e = 0;
-  for (size_t i = 0; i < layers.size(); ++i) {
-    const auto& meta = layers[i];
+  for (size_t i = 0; i < n; ++i) {
+    const auto& visit = visits[i];
     const auto& l = o.trunk.layers[i];
     const std::string at = name + ": open layer " + std::to_string(i);
-    check(meta.dense_bytes == l.dense_bytes() && meta.dense_bytes == dense[i],
+    check(visit.physical_layer == int(i), at + " visits its own physical layer");
+    check(load_dense[i] == l.dense_bytes() && dense[i] == l.dense_bytes(),
           at + " HC, PLE, mixer, index and feed-forward weights");
-    check(meta.n_experts == l.n_experts && meta.top_k == l.top_k && routed[i] == experts[i] &&
-              routed[i] == l.expert_bytes, at + " expert cells match regrouped objects");
+    check(visit.experts == l.n_experts && visit.top_k == l.top_k && load_experts[i] == experts[i] &&
+              load_experts[i] == l.expert_bytes, at + " expert bytes match regrouped objects");
     const bool narrow = fp8 && !l.window;
     const uint64_t bytes = l.attention ? 2ull * l.n_kv * (l.head_dim * (narrow ? 1 : 2) + (narrow ? 4 : 0)) : 0;
-    check(meta.has_kv == l.attention && meta.kv_bytes_per_pos == bytes && meta.kv_window == l.window &&
-              meta.kv_token_budget == l.index_budget, at + " actual K/V row and index budget");
-    max_e = std::max(max_e, l.n_experts);
+    check((visit.kv_row_bytes != 0) == l.attention && visit.kv_row_bytes == bytes && visit.window == l.window &&
+              visit.index_budget == l.index_budget, at + " actual K/V row and index budget");
   }
-  check(widest == max_e, name + ": widest expert layer");
 }
 
 // The route's checks on one open (no drafter, no vision encoder).  hosted_ring: the rows_cap of the sessions that

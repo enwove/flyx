@@ -93,13 +93,11 @@ bool Session::init(const plan::SessionPlan& requested, std::string* err, InitFai
     ~PendingAllocation() { --count; }
   } pending(e_->session_allocations_);
   admission_lock.unlock();
-  const double made_from = os::now_ms();
   if (const int rc = e_->api()->seq_new_in(e_->bmodel(), &plan.layout, &seq_); rc != 0) {
     release_leases(plan.size);
     if (refused_bill) *refused_bill = plan;
     return refused(build_refusal(rc, failure));
   }
-  e_->note_sequence_made(os::now_ms() - made_from);
   if (hk_before) e_->observe_session_alloc(plan, *hk_before);
   plan_ = plan;
   seq_rows_ = rows;
@@ -269,7 +267,6 @@ struct Session::EngineAdmission final : AdmissionPorts {
     landed();
   }
   int make(const plan::SessionPlan& bill, flyx_seq** out) override {
-    const double made_from = os::now_ms();
     const int rc = e.api()->seq_new_in(e.bmodel(), &bill.layout, out);
     if (rc == 0) {
       // The slots' owner is counted once its build is made and before it stops counting in flight, so that no budget
@@ -279,7 +276,6 @@ struct Session::EngineAdmission final : AdmissionPorts {
         e.note_paged_owner(true);
       }
       landed();
-      e.note_sequence_made(os::now_ms() - made_from);
       if (host_keep_before) e.observe_session_alloc(bill, *host_keep_before);
     }
     host_keep_before.reset();

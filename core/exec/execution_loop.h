@@ -23,7 +23,7 @@
 #include <optional>
 #include <string>
 
-#include "core/exec/measurement_sink.h"
+#include "core/exec/decode_cadence.h"
 #include "core/exec/plan_allocator.h"
 #include "core/interfaces/model.h"
 #include "core/plan/expert_heat.h"

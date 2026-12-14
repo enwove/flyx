@@ -62,9 +62,8 @@ enum class BytesCountedBy { backend_formula = 0, measurement = 1, estimate = 2,
 
 // Routing statistics: the rows each expert of each layer serves in one pass.
 // Separate from SpeedTable (it is not a time): sampled from router output,
-// or the section-6 physical upper bound (bound_rows_per_expert in
-// core/plan/expert_touch.h: D distinct non-resident experts share T routed
-// rows) where no sample exists yet. A proven physical or two-rule bound tags
+// or the section-6 physical upper bound (D distinct non-resident experts
+// share T routed rows) where no sample exists yet. A proven physical or two-rule bound tags
 // bound and prices AND authorizes execution; only a guess tags estimate.
 struct ExpertRowCounts {
   // rows_per_expert[layer][expert]: the rows that expert serves in one pass.
@@ -262,8 +261,8 @@ struct LayerWorkInput {
   // Optional scalar MoE routing summary (Section 6: E[D] and E[T]) for pricing:
   // when engaged, build_layer_work_into computes the exact same MoE stages and
   // formulas directly from scalar (hot/cold distinct & routed rows) without
-  // building per-expert vectors or CpuWorkItem lists (residency index sets are
-  // validated once when BakedState is built). Executor paths leave this empty
+  // building per-expert vectors or CpuWorkItem lists (the caller validates the
+  // resident counts). Executor paths leave this empty
   // and build full per-expert CpuWorkItem lists from the same layer_work code.
   struct ScalarExpertSummary {
     int resident_count = 0;

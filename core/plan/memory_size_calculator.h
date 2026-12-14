@@ -1,6 +1,5 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
-// L2 byte model (2D offload): the MemoryTable's byte truth (docs/design/2d-offload.md
-// section 2 names it MemorySizeCalculator).
+// The joint fit's byte model (core/plan/joint_fit.h, core/plan/request_plan.h).
 //
 // What lives here: the pure byte-model shape (MoE visits, expert bytes,
 // low-bit copies, exact K/V, QSA arenas, routing profile, tiered rows).

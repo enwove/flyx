@@ -154,7 +154,7 @@ int add_stage(interfaces::LayerWork& out, const interfaces::LayerWorkInput& in, 
   const int idx = int(out.stages.size());
   if (stage_pool && !stage_pool->empty()) {
     // Match CPU stages with cpu_items-reserved pool entries and keep non-CPU
-    // stages from consuming those slots, so PassPricerScratch only needs
+    // stages from consuming those slots, so a pricing scratch only needs
     // cpu_items capacity on O(passes * layers) stages instead of every stage.
     size_t pick = stage_pool->size() - 1;
     const bool want_cpu = (dev == WorkStage::Device::cpu);
@@ -1128,7 +1128,7 @@ int work_moe_ffn(WorkContext& ctx, int dep) {
   const int EI = dims.expert_inter > 0 ? dims.expert_inter : dims.inter;
   const double wb = elem_bytes(in.shape.weight_dtype);
   // Validated by build_layer_work: either scalar MoE summary (Section 6 E[D]/E[T]
-  // pricing path, residency validated once at BakedState build) or explicit
+  // pricing path, resident counts validated by the caller) or explicit
   // per-expert routing + disjoint residency (executor path building CpuWorkItem).
   const double router_params = double(H) * double(E);
   const double router_bytes = resolved_or(dims.moe_router_bytes, router_params * wb);
@@ -1493,7 +1493,7 @@ void build_layer_work_into(const interfaces::LayerWorkInput& in, const interface
     }
   }
   // MoE routing is required and tagged: either scalar (E[D], E[T]) pricing
-  // summary (with resident counts validated once at BakedState build) or
+  // summary (resident counts validated by the caller) or
   // explicit per-expert routing + disjoint residency for executor CpuWorkItems.
   if (moe) {
     if (in.scalar_experts.has_value()) {

@@ -16,10 +16,8 @@
 #include <unordered_set>
 #include <vector>
 
-#include "core/exec/apply_candidate.h"
 #include "core/exec/execution_loop.h"
 #include "core/exec/hardware_probe_registry.h"
-#include "core/exec/load_weight_view.h"
 #include "core/exec/plan_allocator.h"
 #include "core/exec/probe_lite.h"
 #include "core/exec/seq_geometry.h"
@@ -34,11 +32,7 @@
 #include "core/plan/expert_heat.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pass_width.h"
-#include "core/plan/plan_prices.h"
 #include "core/plan/plans.h"
-#include "core/plan/prefill_borrow.h"
-#include "core/plan/request_plan.h"
-#include "core/plan/residency.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
 #include "core/plan/step_work.h"
@@ -78,8 +72,7 @@ inline constexpr int kDefaultSessions = 8;
 // resident experts for per-request plans): two active conversations fit while giving spare VRAM to prompt speed.
 inline constexpr int kOffloadDefaultSessions = 2;
 // Upper bound on automatic and widened prefill passes (same ceiling as prefill_chunk_for), but for the automatic passes
-// of a model the backend names wider ones for (WidePrefill); widened passes stop here for every model (a prefill borrow's
-// wider passes run on a temporary plan of their own: core/plan/prefill_borrow.h).
+// of a model the backend names wider ones for (WidePrefill); widened passes stop here for every model.
 inline constexpr int kAutoMaxPrefillRows = 4096;
 // Step divisor when a widened prefill pass is refused by the exact workspace/session bill: retry a quarter narrower
 // (rounded down to whole base passes, at least one base pass), so intermediate widths such as 3,072 are checked
@@ -236,9 +229,7 @@ struct EngineOptions {
   // Optional authorization predicate evaluated BEFORE opening or inspecting derived files (split GGUF shards,
   // PEFT adapter files, drafter directory configs/safetensors). Empty: unrestricted.
   PathAllowFn allow_path;
-  // Plan trace (offload-plan.md Section 8): JSONL trace file for planner decisions (startup measurement,
-  // choose_residency, admission/refusal, opened-placement verification, PlanPrices build/lookup, units, P7 moves).
-  // Empty (default OFF, zero overhead).
+  // Retired plan trace (--plan-trace): a non-empty path refuses the load (flyx solve-plan -v shows placement).
   std::string plan_trace_path;
   // Hand-written JSON plan file (--resource-plan-file FILE, tools/plans/README.md): the shape, per-object
   // placement and pull-ahead the resource walk runs. Empty: floor_plan(). A file that does not fit, or whose
@@ -552,10 +543,8 @@ class Engine {
   // window rings how far a pass runs past the snapshot it keeps); INT32_MAX each where the backend reports none, the
   // session's own passes (Session::pass_rows) each where it fails to.
   flyx_seq_limits pass_limits(Session& s) const;
-  // Temporary prefill expert borrow (core/plan/prefill_borrow.h, core/exec/request_plans.cpp): while a sole generation
-  // prefills, temporarily borrow cold resident experts to widen passes and return them before decode or between passes
-  // if another request arrives.  The borrow is the session's whose generation took it: only that session's passes run
-  // on its wide plan, and only its generation ends it.  Other sessions see the load's plan and pass width.
+  // The prefill plan, pass width and pass ends `s` runs: a forced shape's for the session whose request runs it
+  // (set_forced_shape), else the load's plan at the session's own pass rows.
   flyx_plan* active_prefill_plan(const Session& s) const;
   int active_prefill_chunk(const Session& s) const;
   int active_prefill_end(const Session& s, int pos, int tokens, int next_cut) const;
@@ -581,8 +570,8 @@ class Engine {
   // this shape, the walk is invalid, or set_resource_plan rejects it — the caller must fail the request with
   // that reason rather than run on stale lists.  True when nothing was published because no backend hook or
   // manifest applies (the pass runs as it always did).
-  bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, const plan::OffloadPlan* planned,
-                                     std::string* err = nullptr, int request_rows = 0);
+  bool publish_prefill_resource_plan(const Session& s, int rows, int64_t pos_begin, std::string* err = nullptr,
+                                     int request_rows = 0);
   bool publish_prefill_resource_plan_for_shape(
       int width, interfaces::PrefillOrder order, int sub_rows, std::span<const LayerShape> layers,
       std::string* err = nullptr, int64_t pos_begin = 0, int request_rows = 0, uint64_t session_id = 0,
@@ -627,50 +616,14 @@ class Engine {
   // Single source of truth for real load-time prefill budgets (device held VRAM, pinned peak, private RAM),
   // shared between load-time hand-plan validation and the prefill residency solver.
   bool prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudgets* out, std::string* err = nullptr) const;
-  // Admit a prepared request, optionally taking a borrow. No result means the caller should retry admission.
-  std::optional<int> open_request(Session& s, int from, int to, bool wait, bool* borrowed, std::string* note);
-  // Ends `s`'s borrow (nothing for any other session's): frees the wide plan and returns the borrowed experts.  Inside its
-  // request that takes the prefill barrier (request_boundary(seq, 2)); where the backend refuses it (another request
-  // open), the experts stay borrowed and settle_borrow_return() finishes the return later.
-  // Returns false if L4 transitions to isolated (torn split quarantined); true otherwise.
-  bool end_prefill_borrow(Session& s, bool inside_request);
-  // A return end_prefill_borrow could not make: made now if no request is open (after a request_boundary(seq, 0)).
-  // Returns false if L4 transitions to isolated; true otherwise.
-  bool settle_borrow_return();
-  bool prefill_borrow_active() const { return borrow_.active.load(std::memory_order_acquire); }
-  bool borrow_return_due() const {
-    return !borrow_.active.load(std::memory_order_acquire) &&
-           borrow_.return_fence_bytes.load(std::memory_order_acquire) > 0;
-  }
-  bool borrow_isolated(std::string* reason = nullptr) const;
-  // What a borrow is priced from (telemetry and tests): the link's and residency changes' measured prices, and the
-  // temporary workspace's fitted lines.
-  plan::LinkModel borrow_link() const {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    return dyn_.link;
-  }
-  plan::WorkspaceCost borrow_workspace_cost() const {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    return dyn_.workspace;
-  }
-  plan::PassTimes borrow_pass_times() const {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    return dyn_.pass_times;
-  }
-  std::optional<uint64_t> measured_weight_bytes(int experts) const {
-    std::lock_guard<std::mutex> lock(plan_mu_);
-    if (const auto it = dyn_.measured_weights.find(experts); it != dyn_.measured_weights.end()) return it->second;
-    return std::nullopt;
-  }
-  // A request's first prompt pass from position 0, `rows` rows the whole width its plan takes, timed from its
-  // submission until the device finished it (`ms`): a sample of that width's pass time at the split the device holds
-  // now (plan::PassTimes; the borrows' price follows the recent ones beside the load's, their lower median).
-  void note_pass_time(int rows, double ms);
-  // A session's sequence made in `ms` (Session::init): a move that places the session anew frees its sequence and
-  // makes it again, so until a move's own rest is measured (plan_move), its relayout_ms is the newest sequence's time.
-  void note_sequence_made(double ms);
-  bool can_time_borrow_pass(const Session& s, int rows) const;
-  bool owns_prefill_borrow(const Session& s) const { return borrow_.owner.load(std::memory_order_acquire) == &s; }
+  // Admits a prepared request on `s`: opens its request boundary, a forced shape's residency moved first
+  // (set_forced_shape).  No result means the caller should retry admission.
+  std::optional<int> open_request(Session& s, bool wait, std::string* note);
+  // Settles a forced shape's return to the default residency that its request could not make (another request was
+  // open), now that none is.  False once the residency is isolated (residency_isolated).
+  bool settle_forced_return();
+  // A forced shape's residency move that could not be undone left the split torn: no prefill or decode runs on it.
+  bool residency_isolated(std::string* reason = nullptr) const;
 
   // ---- Executor: a request forced to a 2D shape (core/exec/shape_executor.h, core/exec/forced_shape.cpp) ----
   //
@@ -705,21 +658,9 @@ class Engine {
   // The executor over the loaded model's prefill program, and the facts the planner reads through it (valid until
   // the engine is destroyed).
   ShapeExecutor shape_executor() const;
-  bool begin_planned_shape(Session& s, const plan::OffloadPlan& plan, flyx_plan** handle,
-                           ShapeMoveReport* moved, std::string* err);
-  bool end_planned_shape(Session& s, flyx_plan* handle, std::span<const plan::LayerPlan> decode_layers,
-                         ShapeMoveReport* moved, std::string* err);
-  // Ends a request's forced shape: frees its plan, then moves back where its decode layout says (end_prefill_borrow
-  // does this for every exit of a generation).  False if the return was refused or torn.
-  bool end_forced_shape(Session& s, bool inside_request);  // Another session's generation holds a borrow: a request starting on `s` asks it to yield and waits for its next pass boundary.
-  bool borrow_held_elsewhere(const Session& s) const {
-    const Session* owner = borrow_.owner.load(std::memory_order_acquire);
-    return owner && owner != &s;
-  }
-  void request_borrow_yield() { borrow_.yield_requested.store(true, std::memory_order_release); }
-  bool borrow_yield_due(const Session& s) const {
-    return owns_prefill_borrow(s) && borrow_.yield_requested.load(std::memory_order_acquire);
-  }
+  // Ends a request's forced shape: frees its plan, then moves back where its decode layout says (every exit of a
+  // generation calls it).  False if the return was refused or torn, or the residency is isolated.
+  bool end_forced_shape(Session& s, bool inside_request);
   bool roomy() const { return roomy_; }  // at least 32 GB free after the text target weights
   // auto_max_prefill_rows, at most device_.max_prefill_rows where the backend caps rows
   int max_auto_prefill_rows() const;
@@ -798,11 +739,10 @@ class Engine {
   void observe_session_alloc(const plan::SessionPlan& plan, const os::HostMemory& before);
   void observe_first_request(uint64_t snapshot_reserved = 0);
   std::string memory_report() const;
-  // ---- a request's plan (core/plan/request_plan.h; core/exec/request_plans.cpp) -------------
-  // At each request's boundary the engine can move to the expert residency and session placement the request's
-  // expected length runs fastest on (the load's joint fit, per request): fewer experts and the session's low-bit
-  // copies on the GPU for a long document, the most experts for short requests.  Only on mapped experts, whose
-  // placement changes no token, with no explicit --gpu-experts or K/V tiers, and only while one generation runs.
+  // ---- a request's plan (core/exec/request_plans.cpp) -------------
+  // The per-request plan switch is retired: every load keeps its unified plan, so a request's facts carry epoch 0 and
+  // no expert split of their own (-1), and no plan changes are recorded.  The facts and the empty change list stay
+  // for the CLI's and server's records.
   // What a request ran on: the plan's epoch, resident experts a layer (-1: no expert axis) and its session's layout.
   struct PlanFacts {
     uint64_t epoch = 0;
@@ -823,342 +763,53 @@ class Engine {
     uint64_t bytes = 0;
     uint32_t pages = 0;
   };
-  // The plan a request would run on, without moving anything (the planner's estimate-only interface).
-  struct PlanQuery {
-    int prompt = 0;           // the request's prompt tokens
-    int reused = 0;           // of them, already in its session's state
-    int expected_length = 0;  // its expected end position (prompt and reply); 0: the recorded replies', else unbounded
-    enum class Drafter { kOn, kOff, kReleased } drafter = Drafter::kOn;
-    bool cpu_path = false;    // cold experts computed on the CPU: the split changes tokens, so no switching
-    int session_rows = 0;     // the rows a pass of its session's sequence holds (Session::seq_rows; 0: the engine's)
-    int borrow_base_rows = 0, borrow_max_rows = 0;  // the session's pass width and backend limit, when a borrow can run
-  };
-  struct PlanEstimate {
-    bool ok = false;           // false: why
-    std::string why;
-    int experts = -1;          // resident experts a layer
-    int rows = 0;              // the rows a prefill pass takes at most (whole passes of the load's joined)
-    int copies_gpu = 0, copies_host = 0;
-    int device_positions = 0, strata_from = 0;
-    double qsa_round = 0;      // a round's reads into its QSA caches (flyx_seq_size::qsa_round_bytes)
-    double qsa_prompt = 0;     // a prompt row's (flyx_seq_size::qsa_prompt_bytes)
-    uint64_t room_left = 0;    // device bytes the session leaves free
-    bool gate4 = false;        // every plan gives the same tokens (mapped experts), drafted or not
-    uint64_t link_bytes = 0;   // the switch's: expert pages and the session's state, out and back
-    uint64_t state_bytes = 0;  // of them, the session's state once (the host memory its snapshot takes meanwhile)
-    int graph_rebuilds = 0;    // the session's round graphs captured again (a new sequence)
-    // The session stays as it is (its placement the same, its sequence holding the passes' rows): residency and
-    // passes move alone, its state not copied (plan_move).
-    bool in_place = false;
-    double request_ms = 0;     // the request's predicted link time on it
-    plan::RequestCost current_cost, candidate_cost;  // the current request's costs for the switch policy
-    int borrow_rows = 0, borrow_experts = 0;  // a temporary borrow beat the permanent plans
-    double switch_ms = 0;      // the switch's predicted time (a width change's with it)
-    // The most a later request loses on this plan: a move back (switch_ms), or without bound where none exists (a
-    // continued state cannot come back from wider passes: plan_estimate).
-    double back_ms = 0;
-    // What each request after this one gains there as the recorded ones say, an EWMA (plan::expected_gain; 0 with
-    // none recorded), each priced as this one is (the timed prompt passes where they reach), its loss at most back_ms.
-    double later_ms = 0;
-    bool switch_pays = false;  // the rule would move there (judge_switch)
-    plan::SessionPlan session; // the session's plan there
-    plan::RequestSpan span;    // the request it priced
-    // No reply length known (no max_tokens, none recorded): span ends at the prompt, and no plan whose rounds run
-    // slower than the current one's is taken, by the estimate or by a move stepping down from it (plan_move).
-    bool reply_unbounded = false;
-  };
-  bool plan_dynamic() const {
-    std::lock_guard lock(plan_mu_);
-    return dyn_.on;
-  }
+  bool plan_dynamic() const { return false; }
+  // Why the per-request plans are off (empty before a load).
   std::string plan_dynamic_off() const {
     std::lock_guard lock(plan_mu_);
-    return dyn_.off_why;
+    return plan_off_why_;
   }
   double link_bytes_per_ms() const { return link_bytes_per_ms_; }
-  uint64_t plan_epoch() const;
-  std::vector<PlanChange> plan_changes() const;  // the recent ones, oldest first
+  uint64_t plan_epoch() const { return 0; }
+  std::vector<PlanChange> plan_changes() const { return {}; }
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
-  PlanEstimate plan_estimate(const PlanQuery& q, const plan::SessionPlan& session) const;
-  // Whether a request plan of `experts` a layer and `rows`-row prefill passes fits the device for `session` (holding
-  // its lease) beside the full-context sessions the load planned: the test a plan_estimate candidate takes, the session
-  // placed anew in the room left, or kept in its placement where `same_place` (a candidate at other rows).
-  bool plan_fits(const plan::SessionPlan& session, int experts, int rows, bool same_place = false) const;
-  // Whether a request plan of `to` (a split, pass rows and the session's placement there) is one a move was undone
-  // for, with the engine and `session` where they were then (plan_estimate passes it over, at the split it is at as at
-  // any other).
-  bool plan_refused(const plan::SessionPlan& session, const plan::PlanPoint& to) const;
-  // At a request's boundary (Generation::start, after its prefix is reused and before its first pass, while it is the
-  // only generation): the plan for it, moved to where it pays.  True where the session's state moved (to prepare it
-  // again); *note says what was decided.
-  bool plan_boundary(Session& s, const GenerateRequest& req, int reused, std::string* note);
-  // Moves `s` and the residency to `target` (plan_estimate's) now, as plan_boundary does once it decides: only while
-  // it is the only generation and its request boundary is not open.  `next`: the prompt about to run.  True where the
-  // session's state moved (prepare it again; *out the change, recorded, with its measured time and bytes); false where
-  // nothing moved (out->why).
-  bool plan_move(Session& s, const PlanEstimate& target, const std::vector<int32_t>& next, const std::string& why,
-                 PlanChange* out);
-  // After a request: what it was and what it cost, for the next boundaries' expectations.
-  void plan_observe(const PlanFacts& ran, int reused, int prompt, int output, const flyx_usage& usage);
-  // A change made at the current request's boundary besides the layout (the planner's cold-path plan, type "cold"),
-  // recorded with the layout's: the layout first, then the rest, one epoch increment for the boundary however many
-  // change.  Returns the epoch it records under.
-  uint64_t plan_record(PlanChange change);
   // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
   // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
   void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
-  // Borrow-then-session lock acquisition shared by open_request,
-  // end_prefill_borrow, and settle_borrow_return (rule 5). Public so the
-  // deterministic lock-order test pins the acquisition order: borrow
-  // (borrow_mu_), then session (session_mu_). Acquisition order is recorded
-  // into bounded thread-local storage (two slots, overwritten per call):
-  // no allocation, no timing. open_request, end_prefill_borrow, and
-  // settle_borrow_return all take locks only through here.
-  struct BorrowSessionLocks {
-    std::unique_lock<std::mutex> borrow;
+  // The forced shape's lock, then admission's (session_mu_): the order open_request, end_forced_shape and
+  // settle_forced_return take them in.  Public so tests can hold admission as a shape move does.
+  struct ShapeSessionLocks {
+    std::unique_lock<std::mutex> shape;
     std::unique_lock<std::recursive_mutex> session;
   };
-  BorrowSessionLocks acquire_borrow_session_locks(bool wait);
-  static constexpr int kLockOrderDepth = 2;
-  static thread_local const char* lock_order_log_[kLockOrderDepth];
-  static thread_local int lock_order_count_;
-  // Test hook: the lock acquisition order recorded by the last
-  // acquire_borrow_session_locks on this thread.
-  static std::vector<std::string> recorded_lock_order_for_test();
-  void set_hand_plan_for_test(const plan::HandPlan& hp) { hand_plan_ = hp; }
+  ShapeSessionLocks acquire_shape_session_locks(bool wait);
 
  private:
-  // The per-request plans' state (request_plans.cpp).
-  struct DynamicPlans {
-    bool on = false;
-    std::string off_why;       // why they are off (plan_dynamic_off)
-    plan::KvTiers tiers;       // the load's
-    plan::MemorySizeCalculator shape;    // the target's
-    int experts = -1;          // resident experts a layer now
-    int load_experts = -1;     // ... at load
-    int high = 0;              // the most a split may take (the estimate's whole fit)
-    // Prefill passes: the load's own rows (the passes a request's join whole, so their bits are the load's), and the
-    // full-context sessions the room a wider pass takes leaves (the load's widening keeps as many: widen_prefill),
-    // with the device room they take at the load's placement; widths: whether a request's plan may change them (no
-    // --prefill-chunk).
-    int base_rows = 0, planned = 2;
-    // At load: the weights memory() reported, the weights' lease, the sessions' room and the K/V's host budget.  A
-    // residency change sets the lease, the room and the host budget from these and the weights the device holds then
-    // (plan_follow_weights), never step by step: a step refused or undone left them apart from what the device held
-    // (an undone grow, its lease refused, left the lease the whole grow short; the host budget, raised by nothing past
-    // the load's and lowered in full, lost every undone grow for good).
-    uint64_t weights_at_load = 0, lease_at_load = 0, workspace_at_load = 0, room_at_load = 0;
-    uint64_t host_at_load = 0, host_pageable_at_load = 0;
-    // The most device bytes a residency change towards more experts took beyond the estimate's difference (pages are
-    // placed a plane at a time: about 54 MB for one expert a layer more on Q2_K_XL, 71 MB for sixteen), measured on
-    // the load's seed and on every move since: a plan that takes room prices it too (plan_candidate), so a move in
-    // place does not run the device short part way.
-    uint64_t overshoot = 0;
-    std::map<int, uint64_t> measured_weights;  // live device weight bytes at splits the backend reached
-    bool widths = false;
-    flyx_open_options open{};  // the load's open options, for estimates at other splits
-    std::string open_text;     // their backend options
-    uint64_t estimate_free = 0, estimate_total = 0;
-    uint64_t prefill_fixed_bytes = 0, prefill_row_bytes = 0;  // from estimate_load, for temporary borrow workspaces
-    // A session's device bytes for each row its passes hold more (estimate_load's session_row_bytes: its window rings
-    // and stagings hold a pass's rows). seq_size sizes a sequence at the passes lowered now.
-    uint64_t session_row_bytes = 0;
-    plan::LinkModel link;
-    // Prompt passes timed from position 0 (time_borrow_passes at load, then each fresh prompt's first: note_pass_time).
-    plan::PassTimes pass_times;
-    double streamed_bytes = 0;  // per-pass streamed dense-layer bytes when dense layers are offloaded
-    // A prefill borrow's temporary workspace: its lowering and its free, each a line in its bytes through the load's
-    // timed temporary plans (time_borrow_passes) and the recent borrows' own (bytes, ms); the bytes each width's took.
-    plan::WorkspaceCost workspace;
-    std::map<int, uint64_t> borrow_ws_at;
-    std::vector<std::pair<double, double>> ws_alloc_load, ws_free_load;
-    std::deque<std::pair<double, double>> ws_alloc_recent, ws_free_recent;
-    plan::SwitchPolicy policy;
-    std::deque<plan::RequestSpan> recent;  // newest first
-    std::deque<plan::RoundSample> rounds;  // the recent requests' decode, newest first (plan::fit_rounds)
-    // The recent moves' measurements the price follows (link.switch_scale, link.relayout_ms and
-    // link.state_bytes_per_ms, their lower medians): each page move's residency time over its pages' price (the seed's
-    // own, 1, first), each move's time beside its residency and state (the first move's apart: it may carry a first
-    // capture, counted only until another), and each move's state transfer rate (bytes each way per ms, seeded from
-    // load calibration when available).
-    std::deque<double> scale_samples{1.0}, relayout_samples, state_rate_samples;
-    double first_relayout_ms = -1;
-    double output_ewma = 0;    // a reply's tokens (0: none seen)
-    double tokens_per_round = 1;
-    double rows = 1;           // a decode round's rows (1 + drafts verified)
-    uint64_t epoch = 0;
-    std::deque<PlanChange> changes;
-    int since_switch = 1 << 20;  // requests since the last switch
-    uint64_t boundary = 0, epoch_boundary = 0;  // request boundaries so far, and the one the epoch last moved at
-    int last_direction = 0;      // the last switch's: +1 towards more experts, -1 fewer
-    // Moves undone (plan_move): the split, passes and placement they went for (the estimate's), and where the engine
-    // and the session were then (their split, passes and placement, the device memory free).  A plan does not choose
-    // one again while those are the same (plan_estimate): it would cost the move both ways again for nothing.
-    struct Refused {
-      int experts = -1, rows = 0, to_positions = 0, to_hosted = 0;
-      int from_experts = -1, from_rows = 0, positions = 0, hosted = 0;
-      uint64_t available = 0;
-      // Short of room part way: a move up, the device's (no split as large either, at any width); a move down, the
-      // host's (no split as small either while the sessions hold no less host memory than `sessions_host`).
-      bool short_of_room = false;
-      uint64_t sessions_host = 0;  // the sessions' host leases when it was undone
-    };
-    std::deque<Refused> refused;  // newest first, a few
-  };
-  // A prefill borrow: the wide plan and the experts borrowed for it, the session's whose generation took it (owner).
-  // borrow_mu_ guards the fields that are not atomic against another thread's begin, end or settle; only the owner's
-  // thread reads the wide plan, and only it (or the engine's destructor) frees it.
-  //
-  // Track D: every placement change (borrow, return, settle) runs through L4
-  // apply_candidate / settle_return, which admit or refuse atomically and end
-  // in exactly one of applied / rejected / return_later / isolated. Lock order
-  // is borrow (borrow_mu_), then session (session_mu_): see
-  // acquire_borrow_session_locks, whose order the deterministic lock-order
-  // test pins. Return-page memory stays reserved through return_fence_bytes
-  // (the L2-quoted return space, enforced on session admission while due),
-  // never through a scope-guard lease.
-  struct PrefillBorrow {
-    std::atomic<const Session*> owner{nullptr};
-    std::atomic<bool> active{false};
-    flyx_plan* wide_plan = nullptr;
-    int wide_chunk = 0;
-    int base_experts = -1;     // the split the borrow returns to
-    int current_experts = -1;  // the split borrowed right now
-    uint64_t borrow_bytes = 0;
-    uint64_t ws_bytes = 0;
-    uint64_t base_weights = 0;      // device weights before the borrow (settle verify_new target)
-    uint64_t borrowed_weights = 0;  // device weights while borrowed (settle verify_old)
-    Lease workspace_lease;     // the wide plan's workspace admission: released at end even when the return defers
-    // L2-quoted return space, held out of session admission while the return
-    // is due. Atomic so session admission (reserve_session, which must never
-    // take borrow_mu_ under session_mu_) can enforce the fence race-free.
-    std::atomic<uint64_t> return_fence_bytes{0};
-    // The applied borrow's L2 bill (prior placement id, return fence) and exact
-    // source layout: the settle re-quote binds this recorded split and layout,
-    // never a re-derived one or an incoming session's layout.
-    std::optional<plan::MemoryNeeded::CandidateQuote> applied_borrow;
-    std::optional<flyx_seq_layout> applied_source_layout;
-    std::vector<int32_t> applied_source_kv_dev_pos;
-    std::vector<int32_t> applied_source_kv_copy_host;
-    int applied_base_rows = 0;
-    std::atomic<bool> yield_requested{false};
-    // A torn (unverifiable) move quarantined the residency split: no further
-    // borrow, prefill, or decode runs on the torn state.
-    bool tainted = false;
-    std::atomic<bool> isolated{false};
-    std::string isolated_reason;
-  };
-  enum class BorrowAttempt { kApplied, kNotApplied, kIsolated };
-  enum class SettleAttempt { kApplied, kDeferred, kIsolated };
-  // Back to `base` from `from` experts a layer. Track D routes every borrow and
-  // return placement change through L4 (apply_candidate / settle_return),
-  // which end in exactly one of applied / rejected / return_later / isolated;
-  // the old direct-residency retry ladder (return_lent_experts) is deleted.
-  // L4's move callback reports the backend's own rc (0 moved, 1/2 retryable
-  // refusal, other torn), and the Engine's per-candidate loop below takes the
-  // next candidate on OOM. Holds the borrow and session admission locks.
-  // The quote a borrow attempt bills (fresh table, explicit source layout),
-  // and the L4 backend wiring a borrow or return move runs on.
-  plan::MemoryTable::ObservedCandidateSizing observe_borrow_candidate_sizing(
-      const plan::QuoteRequest& qr, int anchor_experts, bool zero_workspace) const;
-  std::optional<plan::MemoryTable> make_borrow_table(const plan::QuoteRequest& qr, int anchor_experts,
-                                                   bool zero_workspace, std::string* err);
-  SettleAttempt settle_borrow_via_l4_locked(bool another_request_open, int rows, std::string* note);
-  // L2 identity helpers for borrow quotes (identity only: the table computes
-  // the real bills from live backend quotes; the engine binds these exact
-  // strings as prior/current across borrow and settle).
-  int borrow_weight_layers() const;
-  std::string base_split_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const;
-  std::string borrowed_split_id(int layers, int experts, const flyx_seq_layout& layout, int rows) const;
-  // Live machine room for borrow quotes and L4 snapshots (device free plus
-  // split host budgets, same math the table backend serves).
-  std::optional<plan::MemoryTable::AvailableMemory> borrow_live_room() const;
-  // Estimated {device, host} weight bytes at `experts`, adjusted for observed
-  // shrink shortfalls: the single source the borrow prices and the L2 move
-  // bill use (both backend-estimate-derived, never core-summed).
-  std::function<std::optional<std::pair<uint64_t, uint64_t>>(int)> borrow_weights_fn(int base_experts) const;
-  // Whether a borrow return is still due: the borrow ended with pages out.
-  // Derived from atomics only (never a separate flag): no active borrow and
-  // a positive fenced return. reserve_session enforces the fence without
-  // taking borrow_mu_, so no lock-order inversion is possible here.
-  // A residency change from `from` to `to` experts that took the backend `ms`: a sample of the link's switch_scale
-  // against its pages' price (the estimates' difference, the way's rate and fixed time), as a request plan's move.
-  void note_page_price(int from, int to, double ms);
-  void note_page_price_locked(uint64_t planned, double ms, plan::PageWay way);  // under plan_mu_
-  // Times prompt passes at load, before any session, as a borrow runs them (plan::PassTimes): the load's pass, then twice
-  // as wide on temporary plans, borrowing what each needs, through the widths request plans take and on while a row
-  // gets cheaper; their lowerings and frees are the workspace's first cost points.  Without them no borrow is priced.
-  // False where the borrowed pages did not come back to the load's split.
-  bool time_borrow_passes(const flyx_open_options& opened);
-  BorrowAttempt begin_prefill_borrow_locked(Session& s, int from, int to, std::string* note);
-  plan::BorrowRequest prefill_borrow_request(const plan::SessionPlan& session, int from, int to, int base_rows,
-                                        int max_rows, plan::PassTimes* pass_times) const;
-  void note_weight_bytes(int experts, uint64_t bytes);
-  bool plan_verify_residency(int experts, const flyx_memory_info& observed, int anchor_experts,
-                             const flyx_memory_info& anchor, std::string* why = nullptr) const;
-  bool plan_verify_residency_weights(int experts, uint64_t observed, int anchor_experts, uint64_t anchor,
-                                     uint64_t granularity, bool reported = false) const;
+  // A forced shape's move that could not be undone: the residency split is torn (residency_isolated).
   void isolate_plan_residency(std::string reason);
-  uint64_t shrink_bytes(int from, int to, uint64_t estimate) const;
-  uint64_t prefill_borrow_host_room() const;
-  // The text timed prompt passes read (the pass compute probe's and time_borrow_passes'), its tokens repeated to `n`.
+  // The text timed prompt passes read (the pass compute probe's), its tokens repeated to `n`.
   std::vector<int32_t> probe_pass_tokens(int n) const;
-  void note_workspace(double bytes, double alloc_ms, double free_ms);  // < 0: not timed; refits, takes plan_mu_
-  uint64_t borrow_workspace_at(int rows) const;
-  // A split's weights on the device and the host bytes its offloaded weights take (the backend's estimate; cached).
-  // Only differences between two splits are read, as what a residency change moves (memory()'s weights): the load's
-  // runtime floor (min_runtime_bytes) is no part of it, since a running load's runtime does not follow its weights.
-  std::optional<std::pair<uint64_t, uint64_t>> plan_weights_at(int experts) const;
-  // The weights' lease, the sessions' room and the K/V's host budget where the device holds `weights` (memory()), from
-  // the load's: the lease records what the device holds even past the budget (false, *why: the budget did not hold
-  // it); the host budget gives the pinned pages the experts left on the host theirs, never more than the load's.
-  bool plan_follow_weights(uint64_t weights, std::string* why);
+  // The sessions' room after the shared workspace changed with the prefill passes (set_pass_rows): the room at load
+  // less the weights' and the workspace's leases.
   void plan_update_session_room();
-  // `target` is not chosen again from where the engine is (`from_experts`, `from_rows`) and `session` is (plan_refused).
-  void plan_remember_refused(const PlanEstimate& target, int from_experts, int from_rows,
-                             const plan::SessionPlan& session, bool short_of_room = false);
-  void setup_request_plans(const plan::KvTiers& tiers, int resident_experts, bool fit_experts, bool requested,
-                           const flyx_open_options& estimate, const flyx_open_options& opened, int session_limit);
-  // The engine's plan for a request with `span` on `session`, by the estimates (no move): the plan point and the
-  // session's plan there; false where none fits.
-  // own_held: the session's leases are still held (its own room counts as free for it). keep: keep its placement.
-  // A kept sequence keeps its bill too. A replacement at the active width is sized again. sized_rows: the pass rows
-  // session.size was taken at (0: the passes lowered now); a sequence for wider passes takes their rows' growth.
-  bool plan_candidate(const plan::SessionPlan& session, bool own_held, int experts, int rows, plan::PlanPoint* point,
-                      plan::SessionPlan* placed, uint64_t* room_left, bool keep = false, bool reallocate = false,
-                      int sized_rows = 0) const;
-  // The shared workspace with prefill passes of `rows` rows: as measured at that width (workspace_at_), else on the
-  // line through the two nearest measured ones (through 0 and the one where only one is: the buffers grow with the
-  // rows).
-  uint64_t workspace_at(int rows) const;
   // Prefill passes of `rows` rows from now on (whole passes of the load's joined: the same bits), the shared buffers
   // and the workspace's lease following: lowered wider first (the buffers grow), or after the wider plan went (they
   // shrink, over VMM).  Only while no request runs (a request's plan, plan_move).  False with *err: the passes as
   // they were.
   bool set_pass_rows(int rows, std::string* err);
   std::map<int, uint64_t> workspace_at_;  // the workspace measured with prefill passes of so many rows
-  // The widths a request's plan prices a prefill pass at: the load's rows and their doublings up to 4,096 and the
-  // context, and the current width.
-  std::vector<int> plan_widths() const;
-  plan::PlanPoint plan_point(const plan::SessionPlan& session, int experts) const;
-  // The backend's cold routes a token at every split (expert_cold_routes, ABI 71) into dyn_.shape, where it reports
-  // them: the placement's routing profile moves with the requests.
-  void plan_refresh_routes();
-  // The request plans' link at load, measured: the backend's copy rate (host_copy_rate, ABI 71, else link_rate) for the
-  // reads it prices, a step of `seed_step` experts a layer's residency down and back (set_expert_residency) for a
-  // move's rate and fixed time each way, and the passes and temporary plans a prefill borrow runs (time_borrow_passes).
-  // False (*err) if the residency seed failed to return to the load's split.
-  bool plan_seed_link(int seed_step, uint64_t granularity, const flyx_open_options& opened, std::string* err);
-  std::string plan_text(const plan::PlanPoint& p) const;
-  mutable std::mutex plan_mu_;  // dyn_'s history and records; the moves themselves run on the generation's thread
-  mutable std::map<int, std::pair<uint64_t, uint64_t>> plan_weights_;
-  DynamicPlans dyn_;
-  PrefillBorrow borrow_;
-  mutable std::mutex borrow_mu_;
+  mutable std::mutex plan_mu_;  // plan_off_why_, load_pass_rows_ and room_at_load_
+  std::string plan_off_why_;    // why the per-request plans are off (plan_dynamic_off)
+  int load_pass_rows_ = 0;      // the prefill passes' rows the load lowered (set_pass_rows' base grid)
+  uint64_t room_at_load_ = 0;   // the sessions' room at load (plan_update_session_room)
+  // A forced shape's torn move (isolate_plan_residency): no further prefill or decode runs on the torn split.
+  std::atomic<bool> residency_isolated_{false};
+  std::string residency_isolated_reason_;  // guarded by shape_mu_
+  mutable std::mutex shape_mu_;
 
   // The request forced to a shape (set_forced_shape): the shape, the session whose request runs it, its plan and the
-  // residency to return to.  Guarded by borrow_mu_ like the borrow it stands beside; owner and active are atomic.
+  // residency to return to.  Guarded by shape_mu_; owner and active are atomic.
   struct ForcedShapeState {
     std::atomic<bool> active{false};
     std::atomic<const Session*> owner{nullptr};
@@ -1181,16 +832,12 @@ class Engine {
   };
   ForcedShapeState forced_;
   mutable std::vector<flyx_node> shape_nodes_;
-  // The forced shape's open and return, under borrow_mu_ then session_mu_ (open_request's locks).
+  // The forced shape's open and return, under shape_mu_ then session_mu_ (open_request's locks).
   std::optional<int> begin_forced_shape_locked(Session& s, std::string* note);
   bool settle_forced_return_locked(std::string* note, uint64_t session_id = 0,
                                    std::shared_ptr<const interfaces::SessionKvGeometry> kv_geometry = nullptr,
                                    int64_t session_capacity = 0);
   void note_forced_memory(int point);
-  // The per-layer residency a movable open binds for the placement `oo`'s scalar caps name (engine.cpp).
-  void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
-  Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
-  std::vector<LayerShape> planned_shape_return_;
   // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
   // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
   // keeps in host memory, else 0.
@@ -1208,9 +855,6 @@ class Engine {
   // into their final VRAM/Pinned/Pageable slabs (phase=2), seeds RoundCosts from equations, and publishes phase=0.
   bool load_unified(const std::string& clean_backend_opts, int vdev_abi, int vquant_abi,
                     int dw_abi, bool ahead_started, std::string* err);
-  // What the calibration's scratch sequence timed at its end (a state through host memory and back): the request
-  // plans' seed of a move's state (setup_request_plans).
-  spec::ScratchTimes calib_times_;
   bool joint_lowered_ = false;
   bool load_backend(std::string* err);
   // Times every round plan on the lowered plans (spec::time_rounds) and seeds the chooser's costs (RoundCosts): the
@@ -1359,7 +1003,7 @@ class Engine {
   ResourceLedger pageable_ledger_;  // the pageable subset of each host lease
   uint64_t host_pageable_budget_ = 0;
   friend class Session;
-  // Serializes session sizing and reservation with replanning and borrow transfers. A permanent move can
+  // Serializes session sizing and reservation with replanning and forced-shape moves. A move can
   // reenter it to attach the replacement sequence. Pending allocations keep their width after reserving.
   mutable std::recursive_mutex session_mu_;
   std::atomic<int> session_allocations_{0};
@@ -1487,8 +1131,5 @@ class Engine {
 void register_builtin_backend(const char* name, flyx_backend_entry_fn entry);
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail);
-
-uint64_t estimate_borrow_cold_expert_bytes(const flyx_model_desc& d, int gpu_experts_per_layer,
-                                          uint64_t offload_total);
 
 }  // namespace flyx

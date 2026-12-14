@@ -2,7 +2,7 @@
 // Prefill residency solver over a model's resource manifest and walk (core/plan/resource_walk.h).
 //
 // Given a manifest, real memory budgets (held VRAM, pinned host RAM, available private host RAM), measured speeds
-// (per-step GPU compute time from SpeedTable, measured pinned PCIe H2D/D2H rates, measured CPU pageable->pinned
+// (per-step GPU compute time, measured pinned PCIe H2D/D2H rates, measured CPU pageable->pinned
 // staging rate, optional VMM cost model), and which objects another session phase (e.g. decode layout) moves off the
 // GPU, solves per weight object:
 //   - resident for the pass vs streamed;
@@ -40,18 +40,9 @@
 
 namespace flyx::plan {
 
-// Counts how each GPU stage in extract_prefill_step_speeds was priced from SpeedTable.
-struct SpeedExtractionStats {
-  int exact_stages = 0;               // exact measured point in SpeedTable
-  int interpolated_stages = 0;        // bracketed two-rule bound between measured points
-  int extrapolated_rows_stages = 0;   // roofline affine continuation above max measured rows
-  int extrapolated_ctx_stages = 0;    // affine continuation above max measured context_pos
-  int extrapolated_attn_split_stages = 0;  // causal split across max_ctx_rows (with affine ctx if needed)
-};
-
 // Measured hardware speeds used to price one walk pass.
 struct PrefillStepSpeeds {
-  std::vector<double> step_compute_ms;   // GPU compute time per manifest step (from SpeedTable)
+  std::vector<double> step_compute_ms;   // GPU compute time per manifest step
   double pcie_h2d_bytes_per_ms = 0.0;    // measured pinned PCIe H2D rate (B/ms)
   double pcie_d2h_bytes_per_ms = 0.0;    // measured pinned PCIe D2H rate (B/ms)
   double stage_bytes_per_ms = 0.0;       // measured CPU pageable->pinned staging rate (B/ms)
@@ -66,10 +57,9 @@ struct PrefillStepSpeeds {
   // host-to-device link beside the H2D pulls, capped together at the faster of the two single-path rates.
   double pcie_mapped_bytes_per_ms = 0.0;
   std::optional<VmmCostModel> vmm;       // optional measured per-granule VMM costs (PagedRuntime::probe_vmm_cost)
-  SpeedExtractionStats stats;
 
   // ---- The roofline behind step_compute_ms, so an in-place read leaves device memory (build_step_speeds_from_hardware
-  // fills these; a hand-filled or SpeedTable step_compute_ms has none and is priced as given) ----
+  // fills these; a hand-filled step_compute_ms has none and is priced as given) ----
   // One step's price in the terms HardwareSpeeds::price_step_compute_ms combines: attention (its FLOPs against its K/V
   // read), then the GPU GEMM (its FLOPs against weight + activation reads) beside any CPU cold experts, then the launch
   // floor.  price_ms(0, 0) is that price; price_ms(w, kv) reads w fewer weight bytes and kv fewer K/V bytes from device
@@ -125,16 +115,6 @@ struct PrefillStepSpeeds {
   // been priced at: hosted_fetch_ms).
   double hosted_read_bytes_per_ms = 0.0;
 };
-
-// Caller-supplied model work callback for one step at (rows, context_pos); keeps core/plan independent of models/.
-using StepWorkFn = std::function<std::optional<interfaces::LayerWork>(int step_index, int rows, int context_pos)>;
-
-// Populates PrefillStepSpeeds from a measured SpeedTable (via TimeSource) and a model's layer_work callback.
-// Returns false with an error naming any unmeasured scope.
-bool extract_prefill_step_speeds(const interfaces::ResourceManifest& manifest, const SpeedTable& speed,
-                                 const StepWorkFn& step_work, double stage_bytes_per_ms,
-                                 const std::optional<VmmCostModel>& vmm, PrefillStepSpeeds* out,
-                                 std::string* err = nullptr);
 
 // Priced timeline and breakdown for one step of the walk.
 struct StepTiming {
@@ -343,7 +323,6 @@ struct ShapeCandidateSummary {
   uint64_t row_result_pinned_peak_bytes = 0;
   size_t walks_evaluated = 0;
   bool budget_exhausted = false;  // this shape's search stopped early on ResidencySolverInput::max_walks
-  SpeedExtractionStats speed_stats;
 };
 
 // Generates the default power-of-2 candidate shapes (pass_rows x sub_rows) from request_rows down to min_rows,
@@ -493,7 +472,6 @@ struct ResidencySolverResult {
   int spilled_row_result_objects = 0;
   uint64_t row_result_pinned_peak_bytes = 0;
   size_t walks_evaluated = 0;
-  SpeedExtractionStats speed_stats;
   std::vector<ShapeCandidateSummary> evaluated_shapes;
   // With build_prefill_pricing: the winner's quote over the work's passes, its `first` cleared (no manifest, projection
   // or walk: the caller binds walk_plan, its source decisions, over each pass). walk_plan and walk_result stay the

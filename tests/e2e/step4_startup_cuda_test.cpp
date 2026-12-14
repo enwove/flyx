@@ -10,7 +10,6 @@
 
 #include "backends/cuda/variants/gdn_tuning.h"
 #include "core/exec/engine.h"
-#include "core/exec/startup_measurement.h"
 #include "flyx/backend_abi.h"
 #include "tests/common/check.h"
 

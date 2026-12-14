@@ -151,7 +151,7 @@ tiny model fixtures. The historical test names `elastic_load` and `new_planner_l
 so existing test filters keep working. Neither test enables a second loading path.
 
 ```sh
-ctest --preset dev --output-on-failure -R '^(load_placement|unified_load|cuda_unified_load|elastic_load|elastic_load_cuda|new_planner_load|new_planner_replace|plan_shadow_json|exec_plan_trace|request_plans|pass_widths|qsa_load_plans|generation_edges|cli_solve_plan|unified_prefill_pricing|unified_execution_loop|paged_admission|committed_sessions|session_host_budget|speed_copies|cuda_speed_copies)$'
+ctest --preset dev --output-on-failure -R '^(load_placement|unified_load|cuda_unified_load|elastic_load|elastic_load_cuda|new_planner_load|new_planner_replace|exec_plan_trace|request_plans|pass_widths|qsa_load_plans|generation_edges|cli_solve_plan|unified_prefill_pricing|unified_execution_loop|paged_admission|committed_sessions|session_host_budget|speed_copies|cuda_speed_copies)$'
 ```
 
 | Test(s) | Scope |
@@ -177,8 +177,8 @@ ctest --preset dev --output-on-failure -R '^(load_placement|unified_load|cuda_un
 | `load_placement` | Phase 2 weight placement, expert heat, manual plans, device granularity and pinned and pageable memory limits. |
 | `unified_load`, `cuda_unified_load` | KV precision and switch settings, automatic and exact context limits, early option refusal, backend failure cleanup and file-read tickets during weight packing. |
 | `elastic_load`, `elastic_load_cuda` | Verify fixed context and drafter selection, greedy and seeded parity with MTP, and a single failed open when the selected DFlash2 cannot fit. |
-| `exec_plan_trace`, `cli_solve_plan` | Check retired options and recovery, pass-width overrides, startup measurement round trips and the fresh-session plan preview. |
-| `new_planner_replace`, `plan_shadow_json` | Verify failure propagation on prefill and decode publication and the historical chooser record format. The comparison harness links only into tests. Current CLI and HTTP tests cover the empty compatibility fields. |
+| `exec_plan_trace`, `cli_solve_plan` | Check retired options and recovery, pass-width overrides and the fresh-session plan preview. |
+| `new_planner_replace` | Verify failure propagation on prefill and decode publication. Current CLI and HTTP tests cover the empty compatibility fields. |
 | `request_plans`, `pass_widths`, `qsa_load_plans` | Exercise tiny MoE and QSA models with alternating prompt lengths, two widths and fixed-seed sampling. Check MoE prefill splits and QSA indexer storage. |
 | `unified_prefill_pricing`, `unified_execution_loop`, `generation_edges` | Check prefill costs and execution, including asynchronous completion without submitting a pass twice. |
 | `paged_admission`, `committed_sessions`, `session_host_budget` | Check admission and memory accounting with concurrent sessions and shared KV capacity. |

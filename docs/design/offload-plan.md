@@ -1,7 +1,9 @@
 # OffloadPlan design: one rule from rows to plan to execution
 
 > This document records the earlier planner design. For the active loader and supported options,
-> see [unified loading and request planning](weight-offload.md). Enabling `FLYX_USE_NEW_PLANNER` is an error.
+> see [unified loading and request planning](weight-offload.md). Enabling `FLYX_USE_NEW_PLANNER` is an error. The
+> files and symbols this document names (`PlanPrices`, `PassPricer`, `MeasurementSink` and the rest) have been removed
+> from the tree; they are the code as it was.
 
 Owner-directed design (2026-12-05; revised 2026-12-06: lookup key, pass splitting, graph capture, KV, R0 per committed token, expert counts, name clash, refusal-capable lookup, router counts that price without bounding, tableless fused decode pricing from real per-request geometry, and Section 5 fifth revision: `PlanPrices` with no 2D table, `SplitInput`, executor-model fixes `a-e`, interned programs, certified affine pieces & residue-indexed prefix sums, exact lower-bound pruning, strict two-rule non-extrapolation, and per-segment 2-point startup measurement). [Section 15 of 2d-offload.md](2d-offload.md#15-owner-approved-planner-interface-contract-2026-12-05) stays the outer contract; this document fills in the types, functions, and algorithms.
 
