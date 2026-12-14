@@ -1347,53 +1347,14 @@ class Engine {
   void append_prefill_workspaces(plan::PlanFacts& facts, int width) const;
   Session* planned_shape_owner_ = nullptr;  // guarded by borrow-then-session locks
   std::vector<LayerShape> planned_shape_return_;
-  struct ExpertArithmetic {
-    int experts;
-    bool cpu_arithmetic;
-    bool matches(const ExpertArithmetic& other) const {
-      return cpu_arithmetic == other.cpu_arithmetic && (!cpu_arithmetic || experts == other.experts);
-    }
-  };
-  // The free GPU and host memory a loaded drafter-free load's answer holds at (engine.cpp's PlainProbeRecord), from its
-  // own placement; ram_now: the available host memory the caller measured before the load.  pin_need: the page-locked
-  // memory that load takes beside what the process held before it opened (its own pins and its session's), which the
-  // process's cap must leave room for (flyx_backend_api::host_pinned); 0 where nothing capped it.  runtime: the GPU
-  // memory that load held past its weights and workspace (the device's free memory and the process's, less the free
-  // figure the GPU bounds are on), so that another load's figures give plain decoding's; UINT64_MAX: not known.
-  struct MemoryBounds {
-    uint64_t vram_lo = 0, vram_hi = 0, ram_lo = 0, ram_hi = 0, pin_need = 0, runtime = UINT64_MAX;
-  };
-  struct PlainLoad {
-    bool probed = false, rounded_qsa = false;
-    std::optional<ExpertArithmetic> experts;
-    // The answer came from an earlier load's record (cache_dir, cache_key), not from a drafter-free load this time;
-    // no_cache: load the target alone whatever the records hold (a load that took a record and failed).
-    bool cached = false, no_cache = false;
-    std::string cache_dir, cache_key;
-    // The drafter-free load's answer as its record holds it, kept once the load it was taken for opens (a load that
-    // fails leaves no record to fail with again).
-    std::string record;
-    // A cached answer's bounds, and the page-locked memory the process held before this load opened: checked again
-    // once the drafted load has opened (Engine::plain_record_holds_open).
-    MemoryBounds bounds;
-    uint64_t pinned_before = 0;
-  };
-  // pinned_before: the page-locked memory the process held before the load opened (host_pinned's usage).
-  MemoryBounds plain_probe_bounds(uint64_t ram_now, int session_limit, uint64_t pinned_before) const;
   // What qsa_auto_rounded_sink_ holds for a load of `target` opened with `opened` (its K/V precision among them) and
   // `backend_options` at context `ctx`: the first QSA sink where the backend's automatic store rounds the positions it
-  // keeps in host memory, else 0.  Both load paths ask it: the legacy load of its drafter-free target before plain
-  // decoding's probe, the unified load of the model it finally opened.
+  // keeps in host memory, else 0.
   int qsa_auto_rounding_sink(const flyx_model_desc& target, flyx_open_options opened,
                              const std::string& backend_options, int ctx) const;
   // The process's page-locked memory and its cap (flyx_backend_api::host_pinned; cap 0: nothing caps it).  false: not
   // known (the backend failed to tell).
   bool host_pinned(uint64_t* usage, uint64_t* cap) const;
-  // Whether a cached answer still holds at the memory this opened load measures: the free GPU memory plain decoding's
-  // load would place at now (the device's free memory and the process's, less what that load held past its weights and
-  // workspace) and the page-locked cap now beside what the process held before this load opened.  *why: what does not
-  // hold, or with -v what does.
-  bool plain_record_holds_open(const PlainLoad& plain_load, std::string* why) const;
   void initialize_load_prices();
   bool fit_load_context(const flyx_memory_info& memory, std::string* err);
   // Sole load path after file and model discovery. Host weights are ready at open. CUDA
