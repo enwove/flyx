@@ -58,8 +58,7 @@ std::vector<TextSpan> clip_literal(const std::vector<TextSpan>& lit, size_t begi
   return out;
 }
 
-void append_media_embeds(const vision::CachedVision& cv, int32_t token_pos, const interfaces::ImageInput& img,
-                         GenerateRequest* gen) {
+interfaces::MediaSpan media_span(const vision::CachedVision& cv, int32_t token_pos, const interfaces::ImageInput& img) {
   interfaces::MediaSpan span;
   span.token_pos = token_pos;
   span.n_tokens = static_cast<int32_t>(cv.tokens.size());
@@ -67,7 +66,12 @@ void append_media_embeds(const vision::CachedVision& cv, int32_t token_pos, cons
   for (int i = 0; i < 3 && size_t(i) < cv.grid_thw.size(); ++i) span.grid_thw[i] = cv.grid_thw[size_t(i)];
   span.n_embeds = cv.n_embeds;
   span.embed_offsets = cv.embed_offsets;
-  gen->media_spans.push_back(std::move(span));
+  return span;
+}
+
+void append_media_embeds(const vision::CachedVision& cv, int32_t token_pos, const interfaces::ImageInput& img,
+                         GenerateRequest* gen) {
+  gen->media_spans.push_back(media_span(cv, token_pos, img));
   gen->prompt_embeds.insert(gen->prompt_embeds.end(), cv.embeds.begin(), cv.embeds.end());
   if (cv.embed_offsets.empty()) {
     for (int32_t j = 0; j < cv.n_embeds; ++j) gen->prompt_embed_rows.push_back(token_pos + j);
@@ -84,29 +88,65 @@ bool prepare_multimodal_prompt(Engine& e, const Session& s, const RenderedChat& 
     return false;
   }
   const size_t n_imgs = rc.images.size();
-  std::vector<std::shared_ptr<const vision::CachedVision>> encoded(n_imgs);
-  for (size_t i = 0; i < n_imgs; ++i) {
-    if (!rc.images[i].image) {
+  for (const auto& ri : rc.images)
+    if (!ri.image) {
       out->invalid = true;
       *err = "missing image data in multimodal message";
       return false;
     }
-    const int budget = e.image_token_budget(rc.images[i].image->detail, n_imgs);
-    bool client_err = true;
-    if (!e.encode_image(*rc.images[i].image, budget, &encoded[i], err, &client_err)) {
-      out->invalid = client_err;
-      return false;
-    }
-    ImageRows& im = out->images;
-    ++im.images;
-    im.rows += encoded[i]->n_embeds;
-    im.full_rows += std::max(encoded[i]->full_embeds, encoded[i]->n_embeds);
-    im.capped += encoded[i]->n_embeds < encoded[i]->full_embeds;
+  std::vector<int> budgets(n_imgs);
+  for (size_t i = 0; i < n_imgs; ++i) budgets[i] = e.image_token_budget(rc.images[i].image->detail, n_imgs);
+
+  // An image the session's state holds (its history's, as far as the state reaches; the same bytes and detail) is not
+  // encoded: it stands in the prompt as the history has it (its tokens, rows and grid), its embeddings encoded only
+  // where a prefill reaches it (GenerateRequest::held_images, Generation).  So a conversation whose images outgrow the
+  // vision cache is not encoded again at every turn, whatever its template renders.
+  const auto& himgs = s.history_images();
+  const auto& hmed = s.history_media();
+  const auto& htok = s.history();
+  size_t in_state = 0;
+  if (himgs.size() == hmed.size()) {
+    const size_t live = s.common_prefix(htok, &hmed);
+    while (in_state < hmed.size() && size_t(hmed[in_state].token_pos) + size_t(hmed[in_state].n_tokens) <= live)
+      ++in_state;
   }
+  std::vector<std::shared_ptr<const vision::CachedVision>> encoded(n_imgs);
+  std::vector<bool> held(n_imgs, false);
+  for (size_t i = 0; i < n_imgs; ++i) {
+    const interfaces::ImageInput& img = *rc.images[i].image;
+    for (size_t k = 0; k < in_state; ++k) {
+      if (!himgs[k].image || himgs[k].image->sha256 != img.sha256 || himgs[k].image->detail != img.detail) continue;
+      const auto& ms = hmed[k];
+      auto cv = std::make_shared<vision::CachedVision>();
+      cv->tokens.assign(htok.begin() + ms.token_pos, htok.begin() + ms.token_pos + ms.n_tokens);
+      cv->embed_offsets = ms.embed_offsets;
+      cv->n_embeds = ms.n_embeds;
+      cv->full_embeds = e.image_full_embeds(img, budgets[i], ms.n_embeds);
+      cv->grid_thw.assign(ms.grid_thw, ms.grid_thw + 3);
+      encoded[i] = std::move(cv);
+      held[i] = true;
+      break;
+    }
+  }
+  auto encode = [&](size_t i) {
+    bool client_err = true;
+    held[i] = false;
+    if (e.encode_image(*rc.images[i].image, budgets[i], &encoded[i], err, &client_err)) return true;
+    out->invalid = client_err;
+    return false;
+  };
+  for (size_t i = 0; i < n_imgs; ++i)
+    if (!held[i] && !encode(i)) return false;
 
   GenerateRequest& gen = out->gen;
   const Tokenizer& tok = e.tokenizer();
   std::vector<ByteTokSeg> segs;
+  auto add_image = [&](size_t i, int32_t token_pos) {
+    const auto& ri = rc.images[i];
+    if (!held[i]) return append_media_embeds(*encoded[i], token_pos, *ri.image, &gen);
+    gen.media_spans.push_back(media_span(*encoded[i], token_pos, *ri.image));
+    gen.held_images.push_back({gen.media_spans.size() - 1, ri.image, budgets[i]});
+  };
 
   bool exact_offsets = true;
   for (const auto& ri : rc.images)
@@ -114,115 +154,145 @@ bool prepare_multimodal_prompt(Engine& e, const Session& s, const RenderedChat& 
         ri.byte_end > rc.text.size())
       exact_offsets = false;
 
-  if (exact_offsets) {
-    // Reuse session history tokens when rc continues history_text_ with matching leading images.
-    size_t start_byte = 0;
-    size_t start_img = 0;
-    const auto& htext = s.history_text();
-    const auto& himgs = s.history_images();
-    const auto& hmed = s.history_media();
-    bool reuse_history = !htext.empty() && rc.text.size() >= htext.size() &&
-                         rc.text.compare(0, htext.size(), htext) == 0 && himgs.size() <= n_imgs &&
-                         hmed.size() == himgs.size() &&
-                         (himgs.size() == n_imgs || rc.images[himgs.size()].byte_offset >= htext.size());
-    for (size_t k = 0; reuse_history && k < himgs.size(); ++k) {
-      const auto &ha = himgs[k], &rb = rc.images[k];
-      if (!ha.image || !rb.image || ha.byte_offset != rb.byte_offset || ha.byte_end != rb.byte_end ||
-          ha.image->sha256 != rb.image->sha256 || ha.image->detail != rb.image->detail ||
-          hmed[k].n_tokens != static_cast<int32_t>(encoded[k]->tokens.size()) ||
-          hmed[k].n_embeds != encoded[k]->n_embeds)
-        reuse_history = false;
-    }
-    if (reuse_history) {
-      gen.prompt = s.history();
-      out->tokenized = "history kept its tokens";
-      size_t bcur = 0;
-      int32_t tcur = 0;
-      for (size_t k = 0; k < himgs.size(); ++k) {
-        const auto& ri = rc.images[k];
-        const auto& ms = hmed[k];
-        if (ri.byte_offset > bcur || ms.token_pos > tcur)
-          segs.push_back({bcur, ri.byte_offset, tcur, ms.token_pos, false});
-        segs.push_back({ri.byte_offset, ri.byte_end, ms.token_pos, ms.token_pos + ms.n_tokens, true});
-        append_media_embeds(*encoded[k], ms.token_pos, *ri.image, &gen);
-        bcur = ri.byte_end;
-        tcur = ms.token_pos + ms.n_tokens;
+  // The prompt with the images as they stand: a held image the session's state does not hold in its place in this
+  // prompt (text before it that changed) is encoded, and the prompt built again, so that a prefill reaches a held
+  // image only where the state is gone after this.
+  auto build = [&]() -> bool {
+    gen.prompt.clear();
+    gen.media_spans.clear();
+    gen.prompt_embeds.clear();
+    gen.prompt_embed_rows.clear();
+    gen.held_images.clear();
+    segs.clear();
+    out->tokenized.clear();
+    if (exact_offsets) {
+      // Reuse session history tokens when rc continues history_text_ with matching leading images.
+      size_t start_byte = 0;
+      size_t start_img = 0;
+      const auto& htext = s.history_text();
+      bool reuse_history = !htext.empty() && rc.text.size() >= htext.size() &&
+                           rc.text.compare(0, htext.size(), htext) == 0 && himgs.size() <= n_imgs &&
+                           hmed.size() == himgs.size() &&
+                           (himgs.size() == n_imgs || rc.images[himgs.size()].byte_offset >= htext.size());
+      for (size_t k = 0; reuse_history && k < himgs.size(); ++k) {
+        const auto &ha = himgs[k], &rb = rc.images[k];
+        if (!ha.image || !rb.image || ha.byte_offset != rb.byte_offset || ha.byte_end != rb.byte_end ||
+            ha.image->sha256 != rb.image->sha256 || ha.image->detail != rb.image->detail ||
+            hmed[k].n_tokens != static_cast<int32_t>(encoded[k]->tokens.size()) ||
+            hmed[k].n_embeds != encoded[k]->n_embeds)
+          reuse_history = false;
       }
-      const int32_t hist_toks = static_cast<int32_t>(gen.prompt.size());
-      if (htext.size() > bcur || hist_toks > tcur) segs.push_back({bcur, htext.size(), tcur, hist_toks, false});
-      start_byte = htext.size();
-      start_img = himgs.size();
-    } else if (!htext.empty()) {
-      out->tokenized = "history text changed: re-encoded";
-    }
+      if (reuse_history) {
+        gen.prompt = s.history();
+        out->tokenized = "history kept its tokens";
+        size_t bcur = 0;
+        int32_t tcur = 0;
+        for (size_t k = 0; k < himgs.size(); ++k) {
+          const auto& ri = rc.images[k];
+          const auto& ms = hmed[k];
+          if (ri.byte_offset > bcur || ms.token_pos > tcur)
+            segs.push_back({bcur, ri.byte_offset, tcur, ms.token_pos, false});
+          segs.push_back({ri.byte_offset, ri.byte_end, ms.token_pos, ms.token_pos + ms.n_tokens, true});
+          add_image(k, ms.token_pos);
+          bcur = ri.byte_end;
+          tcur = ms.token_pos + ms.n_tokens;
+        }
+        const int32_t hist_toks = static_cast<int32_t>(gen.prompt.size());
+        if (htext.size() > bcur || hist_toks > tcur) segs.push_back({bcur, htext.size(), tcur, hist_toks, false});
+        start_byte = htext.size();
+        start_img = himgs.size();
+      } else if (!htext.empty()) {
+        out->tokenized = "history text changed: re-encoded";
+      }
 
-    size_t bcur = start_byte;
-    for (size_t k = start_img; k < n_imgs; ++k) {
-      const auto& ri = rc.images[k];
-      if (ri.byte_offset < bcur) {
+      size_t bcur = start_byte;
+      for (size_t k = start_img; k < n_imgs; ++k) {
+        const auto& ri = rc.images[k];
+        if (ri.byte_offset < bcur) {
+          out->invalid = true;
+          *err = "overlapping image placeholder offsets";
+          return false;
+        }
+        if (ri.byte_offset > bcur) {
+          const int32_t t0 = static_cast<int32_t>(gen.prompt.size());
+          const auto lit = clip_literal(rc.literal, bcur, ri.byte_offset);
+          auto ids = tok.encode(std::string_view(rc.text).substr(bcur, ri.byte_offset - bcur), &lit);
+          gen.prompt.insert(gen.prompt.end(), ids.begin(), ids.end());
+          segs.push_back({bcur, ri.byte_offset, t0, static_cast<int32_t>(gen.prompt.size()), false});
+        }
+        const int32_t t0 = static_cast<int32_t>(gen.prompt.size());
+        gen.prompt.insert(gen.prompt.end(), encoded[k]->tokens.begin(), encoded[k]->tokens.end());
+        const int32_t t1 = static_cast<int32_t>(gen.prompt.size());
+        segs.push_back({ri.byte_offset, ri.byte_end, t0, t1, true});
+        add_image(k, t0);
+        bcur = ri.byte_end;
+      }
+      if (bcur < rc.text.size()) {
+        const int32_t t0 = static_cast<int32_t>(gen.prompt.size());
+        const auto lit = clip_literal(rc.literal, bcur, rc.text.size());
+        auto ids = tok.encode(std::string_view(rc.text).substr(bcur), &lit);
+        gen.prompt.insert(gen.prompt.end(), ids.begin(), ids.end());
+        segs.push_back({bcur, rc.text.size(), t0, static_cast<int32_t>(gen.prompt.size()), false});
+      }
+    } else {
+      // Non-native Jinja template fallback: match occurrences of the adapter's literal placeholder token ID.
+      const int32_t ph = e.model().vision()->placeholder_token();
+      const auto base = tok.encode(rc.text, &rc.literal);
+      size_t found = 0;
+      for (int32_t id : base)
+        if (id == ph) ++found;
+      if (found != n_imgs) {
         out->invalid = true;
-        *err = "overlapping image placeholder offsets";
+        *err = "chat template emitted " + std::to_string(found) + " image placeholders for " + std::to_string(n_imgs) +
+               " images";
         return false;
       }
-      if (ri.byte_offset > bcur) {
-        const int32_t t0 = static_cast<int32_t>(gen.prompt.size());
-        const auto lit = clip_literal(rc.literal, bcur, ri.byte_offset);
-        auto ids = tok.encode(std::string_view(rc.text).substr(bcur, ri.byte_offset - bcur), &lit);
-        gen.prompt.insert(gen.prompt.end(), ids.begin(), ids.end());
-        segs.push_back({bcur, ri.byte_offset, t0, static_cast<int32_t>(gen.prompt.size()), false});
+      size_t bcur = 0;
+      size_t img_i = 0;
+      int32_t seg_t0 = 0;
+      size_t seg_b0 = 0;
+      for (int32_t id : base) {
+        const size_t tb = tok.token_bytes(id).size();
+        if (id == ph) {
+          const int32_t cur_t = static_cast<int32_t>(gen.prompt.size());
+          if (cur_t > seg_t0 || bcur > seg_b0) segs.push_back({seg_b0, bcur, seg_t0, cur_t, false});
+          const auto& cv = *encoded[img_i];
+          gen.prompt.insert(gen.prompt.end(), cv.tokens.begin(), cv.tokens.end());
+          const int32_t end_t = static_cast<int32_t>(gen.prompt.size());
+          segs.push_back({bcur, bcur + tb, cur_t, end_t, true});
+          add_image(img_i, cur_t);
+          ++img_i;
+          bcur += tb;
+          seg_b0 = bcur;
+          seg_t0 = end_t;
+        } else {
+          gen.prompt.push_back(id);
+          bcur += tb;
+        }
       }
-      const int32_t t0 = static_cast<int32_t>(gen.prompt.size());
-      gen.prompt.insert(gen.prompt.end(), encoded[k]->tokens.begin(), encoded[k]->tokens.end());
-      const int32_t t1 = static_cast<int32_t>(gen.prompt.size());
-      segs.push_back({ri.byte_offset, ri.byte_end, t0, t1, true});
-      append_media_embeds(*encoded[k], t0, *ri.image, &gen);
-      bcur = ri.byte_end;
+      if (static_cast<int32_t>(gen.prompt.size()) > seg_t0 || bcur > seg_b0)
+        segs.push_back({seg_b0, bcur, seg_t0, static_cast<int32_t>(gen.prompt.size()), false});
     }
-    if (bcur < rc.text.size()) {
-      const int32_t t0 = static_cast<int32_t>(gen.prompt.size());
-      const auto lit = clip_literal(rc.literal, bcur, rc.text.size());
-      auto ids = tok.encode(std::string_view(rc.text).substr(bcur), &lit);
-      gen.prompt.insert(gen.prompt.end(), ids.begin(), ids.end());
-      segs.push_back({bcur, rc.text.size(), t0, static_cast<int32_t>(gen.prompt.size()), false});
+    return true;
+  };
+  for (;;) {
+    if (!build()) return false;
+    const size_t reach = s.common_prefix(gen.prompt, &gen.media_spans);
+    bool again = false;
+    for (const auto& h : gen.held_images) {
+      const auto& ms = gen.media_spans[h.span];  // the spans follow the images: its index is the image's
+      if (size_t(ms.token_pos) + size_t(ms.n_tokens) <= reach) continue;
+      if (!encode(h.span)) return false;
+      again = true;
     }
-  } else {
-    // Non-native Jinja template fallback: match occurrences of the adapter's literal placeholder token ID.
-    const int32_t ph = e.model().vision()->placeholder_token();
-    const auto base = tok.encode(rc.text, &rc.literal);
-    size_t found = 0;
-    for (int32_t id : base)
-      if (id == ph) ++found;
-    if (found != n_imgs) {
-      out->invalid = true;
-      *err = "chat template emitted " + std::to_string(found) + " image placeholders for " + std::to_string(n_imgs) +
-             " images";
-      return false;
-    }
-    size_t bcur = 0;
-    size_t img_i = 0;
-    int32_t seg_t0 = 0;
-    size_t seg_b0 = 0;
-    for (int32_t id : base) {
-      const size_t tb = tok.token_bytes(id).size();
-      if (id == ph) {
-        const int32_t cur_t = static_cast<int32_t>(gen.prompt.size());
-        if (cur_t > seg_t0 || bcur > seg_b0) segs.push_back({seg_b0, bcur, seg_t0, cur_t, false});
-        const auto& cv = *encoded[img_i];
-        gen.prompt.insert(gen.prompt.end(), cv.tokens.begin(), cv.tokens.end());
-        const int32_t end_t = static_cast<int32_t>(gen.prompt.size());
-        segs.push_back({bcur, bcur + tb, cur_t, end_t, true});
-        append_media_embeds(cv, cur_t, *rc.images[img_i].image, &gen);
-        ++img_i;
-        bcur += tb;
-        seg_b0 = bcur;
-        seg_t0 = end_t;
-      } else {
-        gen.prompt.push_back(id);
-        bcur += tb;
-      }
-    }
-    if (static_cast<int32_t>(gen.prompt.size()) > seg_t0 || bcur > seg_b0)
-      segs.push_back({seg_b0, bcur, seg_t0, static_cast<int32_t>(gen.prompt.size()), false});
+    if (!again) break;
+  }
+  ImageRows& im = out->images;
+  for (const auto& cv : encoded) {
+    ++im.images;
+    im.rows += cv->n_embeds;
+    im.full_rows += std::max(cv->full_embeds, cv->n_embeds);
+    im.capped += cv->n_embeds < cv->full_embeds;
   }
 
   gen.checkpoints = map_byte_offsets(tok, gen.prompt, segs, rc.boundaries);
