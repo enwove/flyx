@@ -3303,7 +3303,7 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
   // What the pinned split books for the gather's head once a layer goes pageable: the head the page buffers below lay
   // out (page_gather_layout at the same misses: s->strata.sel_stride is page_how's groups at s->cap), each part
   // 256-aligned and the miss count's word in it.  page_bounce_est packs the parts (up to ~1 KiB less) and stays the
-  // eligibility gate above, the count core/plan/joint_fit.cpp gates by.
+  // eligibility gate above.
   const uint64_t page_bounce_pinned =
       paged::page_gather_layout(size_t(FLYX_MAX_ROWS) * size_t(std::max(1, nkv_most)) * size_t(page_sel_stride),
                                 hd_most, elem_most)

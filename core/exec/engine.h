@@ -30,8 +30,6 @@
 #include "core/modelfile/modelfile.h"
 #include "core/plan/budget.h"
 #include "core/plan/expert_heat.h"
-#include "core/plan/joint_fit.h"
-#include "core/plan/pass_width.h"
 #include "core/plan/plans.h"
 #include "core/plan/hand_plan.h"
 #include "core/plan/hardware_speeds.h"
@@ -167,7 +165,7 @@ struct EngineOptions {
   int gpu_experts = -1;  // resident routed experts per layer (-1: elastic placement)
   int gpu_layers = -1;   // resident target layers (-1: elastic placement)
   // Whether an elastic load fits expert residency and session K/V together ("auto", "on", "off"; empty = "auto").
-  // "auto" and "off" keep the elastic fit's split (and AUTO's switch); "on" runs core/plan/joint_fit.h.
+  // "auto" and "off" keep the elastic fit's split (and AUTO's switch); "on" asks for the retired joint fit and is refused.
   std::string joint_fit;
   // Per-request expert residency and session-placement switching ("auto", "on", "off"; empty = "auto").
   // "auto" and "on" switch at request boundaries where applicable; "off" keeps the load's plan throughout.
@@ -219,7 +217,7 @@ struct EngineOptions {
   bool warm_prefill_given = false;
   // Reject retired live planning and calibration requests before opening the model.
   bool plan_live = false;
-  std::string plan_calibration;  // a per-machine calibration file (core/plan/chooser.h); "" none
+  std::string plan_calibration;  // a per-machine calibration file of the retired chooser; "" none
   // Prompt passes widen into the room the load leaves for the CPU cold-expert path too, not only mapped experts.
   bool wide_prefill_cpu = false;
   // FLYX_LOAD_READS: the core reads the model file for the backend's open past the file cache (LoadReads) where the
@@ -783,9 +781,6 @@ class Engine {
   uint64_t plan_epoch() const { return 0; }
   std::vector<PlanChange> plan_changes() const { return {}; }
   PlanFacts plan_facts(const plan::SessionPlan& session) const;
-  // Compares a clean non-host-K/V prompt within the probed depth range against a disk-cached pass-compute curve,
-  // invalidating the cache file after consecutive large same-direction divergences so the next load re-measures.
-  void observe_prefill_compute(int prompt_tokens, double prefill_ms);
 
   // The forced shape's lock, then admission's (session_mu_): the order open_request, end_forced_shape and
   // settle_forced_return take them in.  Public so tests can hold admission as a shape move does.
@@ -942,18 +937,6 @@ class Engine {
   bool link_rate_probed_ = false;
   uint64_t refit_vram_paid_ = 0;    // total persistent VRAM charged across Attempt 1 open+lower+probe (pre-open credit)
   uint64_t measure_vram_paid_ = 0;  // persistent VRAM charged specifically by probe prefill() calls (post-open credit)
-  // Cached pass-compute curve metadata for runtime staleness detection (self-heals noisy/stale records).
-  std::mutex pass_compute_mu_;
-  bool pass_compute_from_cache_ = false;
-  std::string pass_compute_cache_dir_;
-  std::string pass_compute_cache_key_;
-  plan::PassCompute pass_compute_cached_;
-  plan::MemorySizeCalculator pass_compute_shape_;
-  int pass_compute_experts_ = 0;
-  double pass_compute_streamed_bytes_ = 0;
-  double pass_compute_rate_ = 0;
-  int pass_compute_stale_streak_ = 0;
-  int pass_compute_stale_dir_ = 0;
   void clear_model_placement() {
     resource_plan_bm_ = nullptr;
     active_resource_phase_ = -1;

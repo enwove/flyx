@@ -9,9 +9,11 @@
 #include <type_traits>
 
 #include "core/plan/budget.h"
-#include "core/plan/chooser.h"
 
 namespace flyx::plan {
+
+// flyx_load_estimate::cold_path: where the cold experts' arithmetic runs.
+enum ColdPath : int { kNoPath = 0, kMapped = 1, kHybrid = 2, kCpuPath = 3 };
 
 // Prefer changing a single axis. Probe each legal cap because changing a staging bank's size can increase VRAM.
 class ResidencyFitter {

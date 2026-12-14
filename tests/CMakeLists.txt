@@ -239,16 +239,10 @@ flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
 flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
 flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
-# Only the chooser test needs the retired comparison harness.
-add_library(flyx_test_plan_shadow STATIC core/exec/plan_shadow.cpp)
-target_link_libraries(flyx_test_plan_shadow PRIVATE flyx_core)
 flyx_add_unit_test(budget_test core/plan/budget_test.cpp)
 # The room the end of a unified load leaves its committed sessions, and the device ledger set from it (no model).
 flyx_add_unit_test(session_room_test core/plan/session_room_test.cpp)
 flyx_register_test(session_room session_room_test)
-flyx_add_unit_test(plan_chooser_test core/plan/chooser_test.cpp flyx_test_plan_shadow)
-flyx_add_unit_test(joint_fit_test core/plan/joint_fit_test.cpp)
-flyx_add_unit_test(memory_size_calculator_test core/plan/memory_size_calculator_test.cpp)
 flyx_add_unit_test(work_key_test core/plan/work_key_test.cpp)
 flyx_add_unit_test(split_passes_test core/plan/split_passes_test.cpp)
 flyx_add_unit_test(prefill_passes_test core/plan/prefill_passes_test.cpp)
@@ -288,8 +282,6 @@ if (MSVC)
 endif()
 flyx_add_unit_test(exec_plan_trace_test core/exec/plan_trace_test.cpp)
 add_dependencies(exec_plan_trace_test flyx-cpu_ref)
-flyx_add_unit_test(request_plan_test core/plan/request_plan_test.cpp)
-flyx_add_unit_test(pass_width_test core/plan/pass_width_test.cpp)
 flyx_add_unit_test(file_fit_test core/plan/file_fit_test.cpp)
 flyx_add_unit_test(prefill_chunk_test core/exec/prefill_chunk_test.cpp)
 flyx_add_unit_test(bench_per_request_width_test core/exec/bench_per_request_width_test.cpp)
@@ -693,13 +685,6 @@ add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).
 add_test(NAME memory_budget COMMAND budget_test)
-# The per-request plan chooser's cost model: candidates' rounds and whole requests on their own layouts (no model).
-add_test(NAME plan_chooser COMMAND plan_chooser_test ${CMAKE_SOURCE_DIR}/tests/core/plan/calibration_corpus.txt)
-# The load's joint fit of expert residency and the session's K/V: copies kept on the GPU where they save the rounds
-# more link bytes than the experts they displace (no model, no GPU).
-add_test(NAME joint_fit COMMAND joint_fit_test)
-# L2 byte model: MemorySizeCalculator byte truth (pure CPU, no CUDA).
-add_test(NAME memory_size_calculator COMMAND memory_size_calculator_test)
 # Work key and pass splitting (pure CPU, no CUDA).
 add_test(NAME work_key COMMAND work_key_test)
 add_test(NAME split_passes COMMAND split_passes_test)
@@ -743,12 +728,6 @@ set_tests_properties(new_planner_replace PROPERTIES FIXTURES_REQUIRED assets)
 # Retired trace refusal and fresh-session preview.
 add_test(NAME exec_plan_trace COMMAND exec_plan_trace_test ${ASSETS}/tiny.flyx)
 set_tests_properties(exec_plan_trace PROPERTIES FIXTURES_REQUIRED assets)
-# A request's plan: a request priced on two plans by its prefill passes' and decode rounds' link bytes, and the rule
-# that moves to the faster one where it pays for the move (no model, no GPU).
-add_test(NAME request_plan COMMAND request_plan_test)
-# Prefill passes against resident experts: the reference requests (a turn's fresh prompt and reply) priced on each split
-# and pass width the load can take, the cheapest kept (no model, no GPU).
-add_test(NAME pass_width COMMAND pass_width_test)
 # The model library's fit for a file not yet fetched: Qwen4-35B-A3B's real split files (its n-gram table found by its
 # file's header, kept in host memory or mapped from the disk; the weights past the GPU in host memory) on 16 GB cards
 # with 32 and 64 GB of RAM (no model, no GPU).
@@ -834,7 +813,6 @@ flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMA
 flyx_add_py_test(numerics ${CMAKE_SOURCE_DIR}/tools/check_numerics.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(docs ${CMAKE_SOURCE_DIR}/tools/check_docs.py ARGS ${CMAKE_SOURCE_DIR})
 flyx_add_py_test(check_glibc ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_glibc_test.py LABELS tools smoke)
-flyx_add_py_test(plan_calibrate ${CMAKE_CURRENT_SOURCE_DIR}/tools/plan_calibrate_test.py LABELS tools smoke)
 # tools/check_ptx.py's scan on PTX the test writes (a read no path has written found, the reads some path has written
 # not) and its PTX commands from a build tree's compile command: no toolkit.  The scan of a build is docs/testing.md's.
 flyx_add_py_test(check_ptx ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_ptx_test.py LABELS tools smoke)

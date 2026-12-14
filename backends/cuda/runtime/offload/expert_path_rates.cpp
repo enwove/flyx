@@ -819,7 +819,7 @@ int legacy_cpu_threads(const BackendOptions& o) {
   return o.expert_cpu_pool ? cpu_static_threads(o.cpu_quota_milli) : int(row_pool_threads(o));
 }
 
-// Stable v3 identity format for plan calibrations (core/plan/chooser.h), unchanged by rates cache schema bumps
+// Stable v3 identity format, unchanged by rates cache schema bumps
 // or the execution pool's thread clamp on explicit expert_threads > 64.
 std::string path_machine_v3(const BackendOptions& o) {
   std::string s = path_machine_prefix(o);

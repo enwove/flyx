@@ -44,9 +44,7 @@
 #include "core/os/path.h"
 #include "core/plan/budget.h"
 #include "core/plan/decode_round_cost.h"
-#include "core/plan/joint_fit.h"
 #include "core/plan/pageable_stage.h"
-#include "core/plan/pass_width.h"
 #include "core/plan/residency_fitter.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/split_passes.h"
@@ -294,18 +292,6 @@ void apply_environment(EngineOptions* o) {
 
 namespace {
 
-constexpr int kPassComputeStaleStreak = 3;
-constexpr double kPassComputeStaleMinMs = 25.0;
-constexpr double kPassComputeStaleRelDiff = 0.40;
-
-std::string pass_compute_path(const std::string& dir, const std::string& key) {
-  uint64_t h = 1469598103934665603ull;  // FNV-1a
-  for (const char c : key) h = (h ^ uint8_t(c)) * 1099511628211ull;
-  char name[48];
-  std::snprintf(name, sizeof(name), "/pass-compute-%016llx.txt", static_cast<unsigned long long>(h));
-  return dir + name;
-}
-
 int first_qsa_sink(const flyx_model_desc& d) {
   int sink = INT32_MAX;
   for (int i = 0; i < d.n_blocks; ++i) {
@@ -317,34 +303,6 @@ int first_qsa_sink(const flyx_model_desc& d) {
     sink = std::min(sink, (a.token_budget / a.group_size + 1) * a.group_size);
   }
   return sink == INT32_MAX ? 0 : sink;
-}
-
-// What the joint fit reads of a model (core/plan/joint_fit.h): its decode round's MoE visits (looped layers count each
-// visit), their routed experts and an expert's mean bytes over them, the low-bit copy's bytes a position and state
-// (none for exact K/V), its full-attention states and the estimate's exact K/V bytes a position, of them the QSA
-// layers' (their K/V `kv_fp8` or binary16, and their index keys).  `kv_fp8` has no default: a call that left it out
-// priced FP8 K/V's QSA layers as binary16 (#140's cost_fit, before 00744d73).
-plan::MemorySizeCalculator joint_shape(const interfaces::Model& model, const flyx_load_estimate& est, int method, int bits,
-                             bool kv_fp8, std::string_view options) {
-  const flyx_model_desc& d = model.desc();
-  plan::MemorySizeCalculator s = plan::joint_cache_shape(d, est, method, bits, kv_fp8, options);
-  double experts = 0;
-  for (const flyx_node& n : model.round_program(0, -1, false)) {
-    if (n.block < 0 || n.block >= d.n_blocks) continue;
-    if (d.blocks[n.block].kind == FLYX_BLOCK_MOE) {
-      const flyx_moe_block& f = d.blocks[n.block].moe;
-      if (f.n_experts <= 0) continue;
-      double bytes = 0;
-      for (int w : {f.gate_up, f.down, f.gate_up < 0 ? f.gate : -1, f.gate_up < 0 ? f.up : -1})
-        if (w >= 0 && w < d.n_weights && d.weights[w].t) bytes += double(d.weights[w].t->nbytes);
-      ++s.moe_visits;
-      s.topk = f.top_k;
-      s.experts = std::max(s.experts, f.n_experts);
-      experts += bytes / f.n_experts;
-    }
-  }
-  if (s.moe_visits) s.expert_bytes = experts / s.moe_visits;
-  return s;
 }
 
 // The fewest bytes one expert takes in any expert plane the target's rounds read (a routed expert tensor's bytes over
@@ -1029,9 +987,8 @@ void Engine::measure_link_rate() {
     log::info("flyx: host-to-device link rate %.1f GB/s (measured in %.1f ms)", link_bytes_per_ms_ / 1e6,
               os::now_ms() - t0);
   } else {
-    log::info("flyx: host-to-device link rate unavailable (%s, %.1f ms); falling back to %.1f GB/s",
-              api_->last_error() ? api_->last_error() : "failed", os::now_ms() - t0,
-              plan::kDefaultLinkBytesPerMs / 1e6);
+    log::info("flyx: host-to-device link rate unavailable (%s, %.1f ms)",
+              api_->last_error() ? api_->last_error() : "failed", os::now_ms() - t0);
   }
 }
 
@@ -1887,65 +1844,6 @@ std::vector<int32_t> Engine::probe_pass_tokens(int n) const {
   while (int(tokens.size()) < n) tokens.insert(tokens.end(), seed.begin(), seed.end());
   tokens.resize(size_t(std::max(0, n)));
   return tokens;
-}
-
-void Engine::observe_prefill_compute(int prompt_tokens, double prefill_ms) {
-  if (prompt_tokens <= 0 || !std::isfinite(prefill_ms) || prefill_ms <= 0 || prefill_chunk_ <= 0) return;
-  std::lock_guard<std::mutex> lock(pass_compute_mu_);
-  if (!pass_compute_from_cache_ || pass_compute_cache_dir_.empty() || pass_compute_cache_key_.empty() ||
-      pass_compute_cached_.empty())
-    return;
-  // Only compare prompts within the depth range the load-time probe itself measured at pos = 0:
-  // shorter prompts are dominated by fixed overhead, while longer prompts accumulate quadratic
-  // attention past the probe's single-pass depth and would falsely invalidate a valid curve.
-  const int min_probed = pass_compute_cached_.points.front().rows;
-  const int max_probed = pass_compute_cached_.points.back().rows;
-  if (prompt_tokens < min_probed || prompt_tokens > max_probed) return;
-  const int width = prefill_chunk_;
-  const int full_passes = prompt_tokens / width;
-  const int rem = prompt_tokens % width;
-  double expected_ms = 0;
-  bool any_clamped_zero = false;
-  auto pass_ms = [&](int rows) {
-    const double compute_ms = pass_compute_cached_.at(rows);
-    if (compute_ms <= 0) any_clamped_zero = true;
-    const double link_bytes =
-        plan::round_cold_bytes(pass_compute_shape_, rows, pass_compute_experts_) + pass_compute_streamed_bytes_;
-    return compute_ms + link_bytes / pass_compute_rate_;
-  };
-  if (full_passes > 0) expected_ms += double(full_passes) * pass_ms(width);
-  if (rem > 0) expected_ms += pass_ms(rem);
-  if (!std::isfinite(expected_ms) || expected_ms <= 0) return;
-  const double diff = prefill_ms - expected_ms;
-  const double thresh = std::max(kPassComputeStaleMinMs, kPassComputeStaleRelDiff * std::max(prefill_ms, expected_ms));
-  if (std::abs(diff) <= thresh) {
-    pass_compute_stale_streak_ = 0;
-    pass_compute_stale_dir_ = 0;
-    return;
-  }
-  // When cached compute was clamped to 0 ms (hidden behind overlapped DMA), a faster actual prefill
-  // reflects DMA overlap rather than a stale compute curve; still allow upward invalidation.
-  if (diff < 0 && any_clamped_zero) {
-    pass_compute_stale_streak_ = 0;
-    pass_compute_stale_dir_ = 0;
-    return;
-  }
-  const int dir = diff > 0 ? 1 : -1;
-  if (dir == pass_compute_stale_dir_) {
-    ++pass_compute_stale_streak_;
-  } else {
-    pass_compute_stale_dir_ = dir;
-    pass_compute_stale_streak_ = 1;
-  }
-  if (pass_compute_stale_streak_ >= kPassComputeStaleStreak) {
-    std::error_code ec;
-    std::filesystem::remove(os::to_path(pass_compute_path(pass_compute_cache_dir_, pass_compute_cache_key_)), ec);
-    log::info("flyx: invalidated stale pass-compute cache after %d prompts (expected %.0f ms, actual %.0f ms)",
-              pass_compute_stale_streak_, expected_ms, prefill_ms);
-    pass_compute_from_cache_ = false;
-    pass_compute_stale_streak_ = 0;
-    pass_compute_stale_dir_ = 0;
-  }
 }
 
 std::string fit_refusal_reason(const std::string& resource, const std::string& detail) {

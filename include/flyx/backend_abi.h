@@ -1430,7 +1430,7 @@ typedef struct {
   flyx_bus_interval copy_transitions, reference_transitions; /* one-time K/V staging inside decode */
 } flyx_bus_bill;
 
-/* The per-request plan chooser's figures from the backend (ABI 67; core/plan/chooser.h): which cold-expert
+/* The loaded plan's figures from the backend (ABI 67): which cold-expert
  * arithmetic the loaded model runs, the machine's rates for every candidate choice, and counters of what the loaded
  * choice did.  Rates in bytes/s, 0 where not measured; counters accumulate from the load (the engine takes their
  * differences over a request). */
@@ -2639,8 +2639,7 @@ typedef struct flyx_backend_api {
   /* ABI 65: optional.  Measure the device's pinned host-to-device staging transfer rate in bytes per millisecond
    * along the copy path prefill uses (CUDA: portable page-locked 64 MiB buffer with 16 MiB fallback, one warmup copy
    * plus the median of three event-timed async copies).  Returns 0 with *bytes_per_ms > 0 on success, non-zero on
-   * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref), in
-   * which case the planner falls back to kDefaultLinkBytesPerMs. */
+   * failure (leaves no persistent allocations).  NULL when the backend has no host-to-device bus (e.g. cpu_ref). */
   int (*link_rate)(double* bytes_per_ms);
   /* ABI 67: the plan chooser's figures (flyx_plan_facts) of a loaded model; 0 on success.  NULL: the backend has no
    * cold-expert choice to report. */

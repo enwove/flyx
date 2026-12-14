@@ -632,7 +632,7 @@ void sparse_qsa_shape_is_the_spec() {
 
 // The pinned split's quote for the page gather's head is the head the page buffers lay out (page_gather_layout's
 // drains_at at the same misses), never kv_storage::pageable_gather_bytes, which packs the parts (no alignment, no count
-// word) and stays the eligibility gate (kPageableBounceLimit, as core/plan/joint_fit.cpp gates).
+// word) and stays the eligibility gate (kPageableBounceLimit).
 void sparse_page_bounce_quote() {
   namespace kvs = flyx::kv_storage;
   for (const int nkv : {1, 4, 8})

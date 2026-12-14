@@ -26,7 +26,6 @@
 #include "core/interfaces/op_sizing.h"
 #include "core/modelfile/readers.h"
 #include "core/os/os.h"
-#include "core/plan/joint_fit.h"
 #include "core/plan/prefill_passes.h"
 #include "core/exec/plans.h"
 #include "core/plan/plans.h"
@@ -2193,77 +2192,6 @@ void test_qwen4_batch(const std::string& dir, const std::string& backend, bool f
   }
 }
 
-// Compare the pre-open layout charges with the allocator on the opened model.
-void test_joint_cache_bills(const flyx_backend_api* api, const flyx_model_desc& desc, int wide, bool mixed = false) {
-  const auto opt = [wide](const char* host, const char* store) {
-    return "wide=" + std::to_string(wide) + ",pageable_kv=off,qsa_stage=0,qsa_host=" + host + ",qsa_host_store=" + store;
-  };
-  const auto open = [&](const std::string& options, flyx_load_estimate* est) {
-    flyx_open_options oo{};
-    oo.max_ctx = 128;
-    const auto skeleton = "paged_skeleton=1," + options;
-    oo.options = skeleton.c_str();
-    if (est) require(api->estimate_load(&desc, &oo, 0, 0, est) == 0, api->last_error());
-    flyx_bmodel* model = nullptr;
-    require(api->open(&desc, &oo, &model) == 0, api->last_error());
-    return std::unique_ptr<flyx_bmodel, decltype(api->close)>(model, api->close);
-  };
-  const auto size = [&](flyx_bmodel* model, const flyx_seq_layout& layout) {
-    flyx_seq_size s{};
-    require(api->seq_size(model, &layout, &s) == 0, api->last_error());
-    return s;
-  };
-  const auto resident = open(opt("0", "exact"), nullptr);
-  for (const char* host : {"0", "1", "auto"}) {
-    for (const char* store : {"exact", "q4_0"}) {
-      if (mixed && (std::string_view(host) != "0" || std::string_view(store) != "exact")) continue;
-      const auto options = opt(host, store);
-      flyx_load_estimate est{};
-      const auto model = open(options, &est);
-      for (int method : {FLYX_KV_READ_ALL, FLYX_KV_STRATA}) {
-        const int bits = method == FLYX_KV_STRATA ? 2 : 0;
-        const auto shape = plan::joint_cache_shape(desc, est, method, bits, false, options);
-        if (!mixed) require(shape.qsa_sink() == 12, "the host bill fixture has a 12-position QSA sink");
-        for (int ctx : {11, 12, 13, 128}) {
-          for (int device : {0, ctx}) {
-            if (mixed && (ctx != 128 || device != 0)) continue;
-            const flyx_seq_layout probe{ctx, device, method, bits, INT32_MAX};
-            const int copies = size(model.get(), probe).copies;
-            if (mixed && method == FLYX_KV_STRATA)
-              require(copies == 2, "only the two dense caches in the mixed fixture have Strata copies");
-            for (int cap : {0, 1}) {
-              plan::JointRequest req;
-              req.ctx = ctx;
-              req.room = UINT64_MAX;
-              req.max_positions = device;
-              req.max_device_copies = cap;
-              const auto candidate = plan::joint_candidate(shape, req, 0, {});
-              auto layout = probe;
-              layout.copy_host = std::max(0, copies - cap);
-              const auto actual = size(model.get(), layout);
-              const auto base = size(resident.get(), {ctx, device, FLYX_KV_READ_ALL});
-              const auto bill = plan::joint_host_bill(shape, est, ctx, candidate);
-              const std::string name = options + ", context " + std::to_string(ctx) + ", device " +
-                  std::to_string(device) + ", method " + std::to_string(method) + ", copy cap " + std::to_string(cap);
-              check(candidate.fits && candidate.copies_gpu + candidate.copies_host == copies &&
-                        candidate.copies_host == layout.copy_host,
-                    name + ": pre-open copy count agrees with CUDA");
-              // Remove mapped K/V and the fixed checkpoints and buffers. With every copy hosted, there is no
-              // optional host backing for a resident copy that overlaps the prefill slab or the staging pool.
-              if (!mixed || cap == 0) {
-                const auto extra = int64_t(actual.host - actual.host_mapped) - int64_t(base.host - base.host_mapped);
-                check(extra == int64_t(bill.qsa + bill.copies),
-                      name + ": host storage pre-open " + std::to_string(bill.qsa + bill.copies) +
-                          " bytes, CUDA " + std::to_string(extra));
-              }
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
 void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   const std::string moe = dir + "/qwen4_moe.gguf";
   auto opt = base_opts("cuda", fused);
@@ -2274,7 +2202,6 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   opt.backend_options += ",qsa_window=4";
   Engine plain;
   load_or_throw(plain, moe, opt, "QSA: binary16 with automatic hosting and a device split");
-  for (int wide : {0, 1}) test_joint_cache_bills(plain.api(), plain.model().desc(), wide);
   // The fixture's split: --kv-gpu 6144 of --max-ctx 8192 positions on the device, the rest read from host memory.
   // A layout may give the split as one count or per cache; the fewest device positions of any cache is the split.
   const int kv_gpu = opt.kv_gpu, max_ctx = opt.max_ctx, within_split = 5120, past_split = 7168;
@@ -2498,7 +2425,6 @@ void test_qsa_layout_and_lag(const std::string& dir, bool fused) {
   mixed.n_states = int(states.size());
   mixed.blocks = mixed_blocks.data();
   mixed.n_blocks = int(mixed_blocks.size());
-  for (int wide : {0, 1}) test_joint_cache_bills(api, mixed, wide, true);
   auto size = [&](const std::string& options) {
     flyx_open_options open{};
     open.max_ctx = 32768;
