@@ -3,14 +3,23 @@
 // Works identically for step-wise drafters (MTP, EAGLE-4, DSpark Markov head) via stop_decide_step and parallel block
 // drafters (DFlash2) via stop_decide_block, using only drafter-agnostic (prob, margin) and core/speculation/'s
 // flyx_stop_policy.  A step that stops verifies what has been drafted, or, where the round's program allows it
-// (earlier_prefix: flyx_program::earlier_checkpoints, the model's word that a draft step costs little beside a verify
-// row), the prefix that pays: the policy's costs are whole rounds', so two checkpoints differ by their draft steps
-// too, which a stop has already paid.
+// (earlier_prefix: FLYX_STOP_STEP_EARLIER, the model's word that a draft step costs little beside a verify row), the
+// prefix that pays: the policy's costs are whole rounds', so two checkpoints differ by their draft steps too, which a
+// stop has already paid.
 #include "backends/cuda/kernels/common/device.cuh"
 #include "backends/cuda/kernels/kernels.cuh"
 
 namespace flyx::cuda {
 namespace {
+
+#if CUDART_VERSION >= 12040
+// Verify branch b on: its conditional, and its second part's where the round's pass runs in two (StopCondHandles).
+__device__ inline void verify_branch(const StopCondHandles& h, int b) {
+  if (b < 0 || b >= FLYX_MAX_STOP_BUCKETS || !h.h[b]) return;
+  cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h.h[b]), 1u);
+  if (h.tail[b]) cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h.tail[b]), 1u);
+}
+#endif
 
 __device__ inline float d_stop_draft_prob(float prob, float margin, int pos, const flyx_stop_policy& pol) {
   if (prob <= 0.f) return pol.p_pos[pos < FLYX_MAX_ROWS ? pos : FLYX_MAX_ROWS - 1];
@@ -84,8 +93,8 @@ __global__ void k_stop_decide_step(const float* __restrict__ prob, const float* 
 #if CUDART_VERSION >= 12040
   if (cont) {
     if (h_next_draft) cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h_next_draft), 1u);
-  } else if (best >= 0 && best < FLYX_MAX_STOP_BUCKETS && h_ver.h[best]) {
-    cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h_ver.h[best]), 1u);
+  } else {
+    verify_branch(h_ver, best);
   }
 #else
   (void)h_next_draft;
@@ -134,8 +143,7 @@ __global__ void k_stop_decide_block(const float* __restrict__ prob, const float*
   state->decision = best;
   state->verify_bucket = best;
 #if CUDART_VERSION >= 12040
-  if (best >= 0 && best < FLYX_MAX_STOP_BUCKETS && h_ver.h[best])
-    cudaGraphSetConditional(static_cast<cudaGraphConditionalHandle>(h_ver.h[best]), 1u);
+  verify_branch(h_ver, best);
 #else
   (void)h_ver;
 #endif

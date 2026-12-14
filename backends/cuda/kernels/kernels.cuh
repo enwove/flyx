@@ -2253,8 +2253,11 @@ struct DevStopState {
   int32_t decision;
   int32_t verify_bucket;
 };
+// h[j]: verify branch j's conditional (0: none).  tail[j]: the same branch's second part where the round's target pass
+// runs in two parts (adaptive_graph.cpp: around a PLE block whose rows are read between them), set with h[j].
 struct StopCondHandles {
   unsigned long long h[FLYX_MAX_STOP_BUCKETS];
+  unsigned long long tail[FLYX_MAX_STOP_BUCKETS];
 };
 void stop_decide_step(const float* prob, const float* margin, const flyx_stop_policy* pol, DevStopState* state,
                       int bucket, int cur_w, unsigned long long h_next_draft, StopCondHandles h_ver,

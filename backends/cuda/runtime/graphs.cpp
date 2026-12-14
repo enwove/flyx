@@ -375,10 +375,10 @@ size_t graph_keep(const flyx_seq& s, bool count) {
     return g.counted ? g.bytes : pending ? pending_round_graph_bytes(m, plan, g) : 0;
   };
   // An adaptive plan's graph is its conditional graph, held only where the session's rounds may stop on the device
-  // (runner.cpp stops_on_device; auto spill: while no layer is pageable); elsewhere the core runs fixed widths in its
-  // place (seq_stops_on_device) and the plan holds no graph.
+  // (adaptive_graph::can_stop, a PLE store off the device included; auto spill: while no layer is pageable); elsewhere
+  // the core runs fixed widths in its place (seq_stops_on_device) and the plan holds no graph.
   const bool may_stop_on_device = s.graphs && !s.stop_graph_failed && (s.page_layers.empty() || s.page_spill_auto) &&
-                                  s.ple_prefetch.empty() && !m->paged_any_pageable_decode;
+                                  !m->paged_any_pageable_decode;
   // When a drafter has an on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans for the
   // same drafter within that width are subsumed (if a session's rounds stop stopping on the device, make_room evicts
   // the adaptive graph).

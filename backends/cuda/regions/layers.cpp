@@ -2515,6 +2515,8 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   if (b.table) {
     ple_hash(b.dims, window, buf.tokens, buf.ple_ids, R, s->P, tree, st);
     ple_decode(b.table, b.stride, b.dtype, D, buf.ple_ids, R * heads, buf.ple_embed, st, b.scale);
+  } else if (ps.ple_preloaded) {
+    s->ple_prefetch.decode_preloaded(ps, b);
   } else if (ps.round) {
     s->ple_prefetch.materialize_round(ps, b);
   } else {
@@ -2527,7 +2529,9 @@ void ple_layer(const Pass& ps, const PleBlock& b) {
   ple_gates(buf.act, buf.hc_norm, buf.h, H, C, R, buf.proj, st);
   hc_rmsnorm(buf.proj, W, b.nc.w, b.nc.offset, b.nc.eps, buf.ple_input, W + 1, R, C, H, st);
   const int snap = !ps.round && s->pass_snap >= 0 ? kSlotExplicit + s->snap_slot : -1;
-  const int next = !ps.round ? kSlotCur : ps.width() == 0 ? kSlotNext : -1;
+  // As every state's: a plain round writes the next window in the pass, a round with drafts at commit (an adaptive
+  // round's verify of its anchor's row alone, checkpoint 0, included).
+  const int next = !ps.round ? kSlotCur : ps.p->width == 0 ? kSlotNext : -1;
   ple_convolve(b.dims, window, b.conv, buf.proj, buf.ple_input, buf.hc_wide, buf.tokens, R, s->P, tree, ps.round, next,
                snap, s->pass_snap - s->position, st);
 }

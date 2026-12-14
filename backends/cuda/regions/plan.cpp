@@ -824,8 +824,14 @@ const paged::StepNeed& take_need(const PrefillSteps& steps, size_t* cursor, cons
   return need;
 }
 
-void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
+// carry: a part of a round split around node `end` (head: resume false) or `begin` (tail: resume true); see
+// forward_target_head.  Null: a pass of its own.
+void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix, ResState* carry = nullptr,
+                   bool resume = false) {
   auto* s = ps.s;
+  const bool head = carry && !resume;
+  if (carry && (!ps.round || (head && end >= ps.p->nodes.size())))
+    throw std::logic_error("cuda: a split pass is a round's, split before one of its nodes");
   cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
   cudaStreamIsCapturing(s->st, &cs);
   const bool prof = s->profile && cs == cudaStreamCaptureStatusNone && begin == 0;
@@ -915,9 +921,15 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     }
   }
   s->qsa_stage_begin(std::move(qsa_staged), ps.v.L.st);
+  // A split round's parts, and a round whose PLE rows are read already, begin no PLE reads (its graph's root read them:
+  // PlePrefetcher::fetch_decided); a tail resumes the state its head left.
   ResState res_state{};
-  res_state.x_cur = ps.v.b.x;
-  res_state.ple_fetch = ps.round && !s->ple_prefetch.empty();
+  if (carry && resume) {
+    res_state = *carry;
+  } else {
+    res_state.x_cur = ps.v.b.x;
+    res_state.ple_fetch = ps.round && !s->ple_prefetch.empty() && !carry && !ps.ple_preloaded;
+  }
   Pass cur = ps;
   cur.res = &res_state;
   const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
@@ -940,6 +952,32 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     row_scope.on_step_end(0);
     step_open = false;
   };
+  // Ahead of node i: the deferred work no node of its kind takes, flushed (a split round's head ends so before the
+  // tail's first node).
+  auto before_node = [&](size_t i) {
+    const flyx_node& nd = ps.p->nodes[i];
+    const Block* blk = ps.p->block[i];
+    const bool takes_pending =
+        nd.kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+    if (!takes_pending) flush_pending_post_conv(cur, true);
+    const bool takes_hc_scatter =
+        nd.kind == FLYX_NODE_RUN && blk && ps.p->impl[i] != &kGeneric &&
+        std::holds_alternative<HcBlock>(*blk) &&
+        (std::get<HcBlock>(*blk).phase == FLYX_HC_MIX || std::get<HcBlock>(*blk).phase == FLYX_HC_COLLAPSE);
+    if (!takes_hc_scatter) flush_pending_hc_scatter(cur);
+    const bool takes_staged_x =
+        nd.kind == FLYX_NODE_RUN && blk &&
+        (std::holds_alternative<GdnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
+         std::holds_alternative<MlpBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
+    if (!takes_staged_x) {
+      res_state.x_staged = false;
+      res_state.x_staged_moe_q8 = false;
+    }
+  };
+  // The node after the last a split round's part runs is the other part's: what a node reads of the next one (its
+  // fusions and warm-ups) is the whole round's.
+  const size_t look_end = carry ? ps.p->nodes.size() : end;
   for (size_t i = begin; i < end; ++i) {
     const flyx_node& nd = ps.p->nodes[i];
     const Block* blk = ps.p->block[i];
@@ -984,25 +1022,9 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     }
     if (audit::on())
       if (const char* kind = audit_step_kind(nd, blk)) audit::step(kind, nd.block, ps.rows);
-    const bool takes_pending =
-        nd.kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<RelAttnBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
-    if (!takes_pending) flush_pending_post_conv(cur, true);
-    const bool takes_hc_scatter =
-        nd.kind == FLYX_NODE_RUN && blk && ps.p->impl[i] != &kGeneric &&
-        std::holds_alternative<HcBlock>(*blk) &&
-        (std::get<HcBlock>(*blk).phase == FLYX_HC_MIX || std::get<HcBlock>(*blk).phase == FLYX_HC_COLLAPSE);
-    if (!takes_hc_scatter) flush_pending_hc_scatter(cur);
-    const bool takes_staged_x =
-        nd.kind == FLYX_NODE_RUN && blk &&
-        (std::holds_alternative<GdnBlock>(*blk) || std::holds_alternative<AttnBlock>(*blk) ||
-         std::holds_alternative<MlpBlock>(*blk) || std::holds_alternative<MoeBlock>(*blk));
-    if (!takes_staged_x) {
-      res_state.x_staged = false;
-      res_state.x_staged_moe_q8 = false;
-    }
+    before_node(i);
     // (a skipped node reads none of what this one would leave for it)
-    const bool next_is_run = i + 1 < end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
+    const bool next_is_run = i + 1 < look_end && ps.p->nodes[i + 1].kind == FLYX_NODE_RUN &&
                              ps.p->block[i + 1] != nullptr && !skipped(i + 1);
     const bool next_streamed =
         next_is_run && paged::has_paged_weights(s->m) &&
@@ -1027,12 +1049,19 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
+  if (head) before_node(end);  // the pass's state as the loop leaves it before the tail's first node
   if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
   s->qsa_stage_end(ps.v.L.st);
   s->stage_end(ps.v.L.st);
+  if (head) {
+    // The tail's own row scope binds its banks: a head holding paged rows' state would hand it a dead scope's.
+    if (res_state.paged_rows) throw std::logic_error("cuda: a split round with paged row banks");
+    *carry = res_state;
+    carry->expert_work = false;  // joined above: the tail's capture forks the expert stream again where it warms
+  }
   if (next != visits.end()) ps.audit->charge(s, next->kind, next->represents);
   // replay_head's pre-head vector: none from a pass that skipped blocks, whose last row is not the head's input
   if (skipped_any) s->head_captured = false;
@@ -1276,13 +1305,14 @@ void forward_target(const Pass& ps, int copy_prefix) {
   forward_nodes(ps, target_start(ps.p), ps.p->nodes.size(), copy_prefix);
 }
 
-bool sequential_draft(const flyx_plan* p) {
-  for (size_t i = 0; i < p->nodes.size(); ++i)
-    if (p->nodes[i].kind == FLYX_NODE_DRAFT && p->block[i])
-      return std::holds_alternative<MtpBlock>(*p->block[i]) || std::holds_alternative<DSparkBlock>(*p->block[i]) ||
-             std::holds_alternative<Eagle4Block>(*p->block[i]) ||
-             std::holds_alternative<KvSharedMtpBlock>(*p->block[i]);
-  return false;
+void forward_target_head(const Pass& ps, size_t split, int copy_prefix, ResState* carry) {
+  if (!carry || split <= target_start(ps.p)) throw std::logic_error("cuda: a split round's head runs no node");
+  forward_nodes(ps, target_start(ps.p), split, copy_prefix, carry, false);
+}
+
+void forward_target_tail(const Pass& ps, size_t split, int copy_prefix, const ResState& carry) {
+  ResState state = carry;
+  forward_nodes(ps, split, ps.p->nodes.size(), copy_prefix, &state, true);
 }
 
 void draft_step_range(const Pass& ps, int start, int end) {
@@ -1768,6 +1798,8 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
   if (prog->phase == FLYX_PHASE_ROUND &&
       std::count_if(p->nodes.begin(), p->nodes.end(), [](const flyx_node& n) { return n.kind == FLYX_NODE_ACCEPT; }) != 1)
     return fail("lower: a round has exactly one accept node");
+  if (prog->n_checkpoints <= 0 && prog->stop_mode != FLYX_STOP_NONE)
+    return fail("lower: a stop mode (" + std::to_string(prog->stop_mode) + ") without adaptive checkpoints");
   if (prog->n_checkpoints > 0) {
 #if CUDART_VERSION < 12040
     return fail("lower: adaptive stopping plans need CUDA 12.4+");
@@ -1776,15 +1808,21 @@ int lower(flyx_bmodel* m, const flyx_program* prog, flyx_plan** out) {
     if (prog->phase != FLYX_PHASE_ROUND || !p->has_draft || p->tree || !prog->checkpoints ||
         prog->n_checkpoints < 2 || prog->n_checkpoints > FLYX_MAX_STOP_BUCKETS || prog->width >= FLYX_MAX_ROWS)
       return fail("lower: invalid adaptive stopping checkpoints");
+    const int mode = prog->stop_mode;
+    if (mode != FLYX_STOP_BLOCK && mode != FLYX_STOP_STEP && mode != FLYX_STOP_STEP_EARLIER)
+      return fail("lower: adaptive checkpoints without a stop mode (" + std::to_string(mode) + ")");
+    // A block drafted whole may verify none of it (checkpoint 0: the anchor's row alone); a step drafts at least one.
+    const int least = mode == FLYX_STOP_BLOCK ? 0 : 1;
     for (int i = 0; i < prog->n_checkpoints; ++i) {
       const int c = prog->checkpoints[i];
-      if (c < 1 || c > prog->width || (i > 0 && c <= prog->checkpoints[i - 1]))
-        return fail("lower: adaptive checkpoints must be strictly increasing within [1, width]");
+      if (c < least || c > prog->width || (i > 0 && c <= prog->checkpoints[i - 1]))
+        return fail("lower: adaptive checkpoints must be strictly increasing within [" + std::to_string(least) +
+                    ", width]");
     }
     if (prog->checkpoints[prog->n_checkpoints - 1] != prog->width)
       return fail("lower: last adaptive checkpoint must equal plan width");
     p->checkpoints.assign(prog->checkpoints, prog->checkpoints + prog->n_checkpoints);
-    p->earlier_checkpoints = prog->earlier_checkpoints != 0;
+    p->stop_mode = static_cast<flyx_stop_mode>(mode);
 #endif
   }
   if (!p->tree) p->tree_kv.clear();

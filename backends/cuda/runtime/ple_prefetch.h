@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <vector>
 
@@ -13,6 +14,7 @@
 
 struct flyx_seq;
 struct flyx_bmodel;
+struct flyx_plan;
 
 namespace flyx::cuda {
 
@@ -43,6 +45,12 @@ static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first
 // A round (begin_round at the embedding, materialize_round at the block, end_pass at the pass's end) hashes its rows on
 // the device and reads them on a side stream through host functions, a capture of the round included: the read runs
 // beside the layers before the block, the round's stream waits for the rows only at the block.
+//
+// An adaptive round's graph (adaptive_graph.cpp), whose device picks the rows it verifies, reads them in its root, not
+// in a verify branch (a conditional body holds no host function): after its drafting and stop decision, hash_widest
+// hashes the widest branch's rows; fetch_decided, a branch of the root beside the target's nodes before the first PLE
+// block, copies the ids to the host, reads the decided branch's rows there and copies them to the device; that
+// branch's PLE blocks decode them (decode_preloaded).
 class PlePrefetcher {
  public:
   PlePrefetcher() = default;
@@ -79,6 +87,16 @@ class PlePrefetcher {
   // The round's stream waits for every read the pass began and did not use (a capture must end joined).
   void end_pass(const Pass& ps);
 
+  // An adaptive round's graph: the ids of its first `rows` rows (ps.v.b.tokens built) of every lane, on ps.v.L.st.
+  void hash_widest(const Pass& ps, int rows);
+  // Queued on st, in a capture of the round graph's root: the decided branch (*bucket_dev, an index of p's
+  // checkpoints, as stop_decide wrote it) and the ids of `rows` rows to the host, the branch's checkpoint + 1 rows of
+  // every lane read there into its first slot (a host function), and `rows` rows of the slot to the device.  A read
+  // that fails sets the session's latch and leaves the slot as it was.
+  void fetch_decided(const flyx_plan* p, const int32_t* bucket_dev, int rows, cudaStream_t st);
+  // The rows fetch_decided read for block b into ps.v.b.ple_embed (ps.rows of them): kernels only.
+  void decode_preloaded(const Pass& ps, const PleBlock& b);
+
   // A round's read for a host function on the side stream (a capture keeps its address): `count` ids into `packed`.
   struct Op {
     backends::PackedRows* store = nullptr;
@@ -86,6 +104,17 @@ class PlePrefetcher {
     uint8_t* packed = nullptr;
     size_t count = 0;
     backends::PackedRows::AsyncBatch* pending = nullptr;
+    std::atomic<bool>* failed = nullptr;
+  };
+  // fetch_decided's host function (a captured graph keeps its address): the rows of the branch *bucket decided, by
+  // rows[*bucket] rows of `heads` ids each, from `ids` into `packed`.
+  struct DecidedOp {
+    backends::PackedRows* store = nullptr;
+    const int32_t* ids = nullptr;
+    uint8_t* packed = nullptr;
+    size_t heads = 0;
+    const int32_t* bucket = nullptr;
+    std::vector<int32_t> rows;
     std::atomic<bool>* failed = nullptr;
   };
 
@@ -127,6 +156,10 @@ class PlePrefetcher {
   void stream_rows(const Pass& ps, Lane& lane, const PleBlock& b);
 
   std::vector<std::unique_ptr<Lane>> lanes_;  // stable addresses: the ops point into them
+  // fetch_decided's ops, one a lane and checkpoint list (a recapture finds its own): the graphs captured with them keep
+  // their addresses, so they stay until release.
+  std::deque<DecidedOp> decided_ops_;
+  int32_t* decided_bucket_ = nullptr;  // page-locked: the decided branch, copied from the device
   flyx_seq* s_ = nullptr;
   std::atomic<bool>* failed_ = nullptr;
   bool allocated_ = false;
