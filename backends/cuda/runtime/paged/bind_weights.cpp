@@ -2720,7 +2720,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
     const bool streamed = !resident && is_streamed(obj.tid);
     const uint8_t* hptr = (st.from_test || rec.has_host_backing()) ? rec.host_ptr() : nullptr;
     if (!hptr) {
-      if (!resident && !lists.steps.empty()) {
+      if (!resident && !lists.steps.empty() && !(streamed && rt.is_high_zone_vram_valid(obj.tid, rec.logical_bytes))) {
         throw std::logic_error("paged bind_weights: object " + rec.name +
                                " is session-resident with no host copy and cannot move off GPU");
       }
@@ -2738,7 +2738,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
       const bool resident = is_object_resident(rt, ge.tid);
       const bool streamed = !resident && is_streamed(ge.tid);
       if (!ge.host_ptr) {
-        if (!resident && !lists.steps.empty()) {
+        if (!resident && !lists.steps.empty() && !(streamed && rt.is_high_zone_vram_valid(ge.tid, rec.logical_bytes))) {
           throw std::logic_error("paged bind_weights: expert_group " + rec.name +
                                  " is session-resident with no host copy and cannot move off GPU");
         }

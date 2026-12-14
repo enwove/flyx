@@ -92,54 +92,6 @@ class PagedRuntime {
   // A group place_first_pack_in_pool placed (whatever its residency now): never session-resident at a later phase 2.
   bool is_first_pack_pool_object(int tid) const { return first_pack_pool_tids_.count(tid) != 0; }
 
-  // --- M2: Symmetric single-copy move primitives & deadlock-free full-duplex PhaseTransitionExecutor ---
-  // Move a resident/mapped device object back to host (`dst_tier` = pinned or pageable), syncing D2H before
-  // releasing device backing and marking the object host-valid. Refuses if StepExecutor::in_pass().
-  void move_device_to_host(int tid, HostTier dst_tier, cudaStream_t d2h_stream = nullptr,
-                           uint8_t* bounce_pinned = nullptr, size_t bounce_bytes = 0);
-
-  // Move a host-backed object into device residency (fixed VA when target_pool_offset == kNoPoolOffset, else shared
-  // phase pool). When `release_host` is true (single_copy policy), synchronizes H2D and immediately returns host
-  // granules back to host_pool_ / pageable_pool_. Refuses if StepExecutor::in_pass().
-  void move_host_to_device(int tid, bool release_host, cudaStream_t h2d_stream = nullptr,
-                           uint8_t* bounce_pinned = nullptr, size_t bounce_bytes = 0,
-                           size_t target_pool_offset = ObjectRecord::kNoPoolOffset);
-
-  struct SeesawD2hMove {
-    int tid = -1;
-    HostTier dst_tier = HostTier::pinned;
-  };
-  struct SeesawH2dMove {
-    int tid = -1;
-    bool release_host = true;
-    size_t pool_offset = ObjectRecord::kNoPoolOffset;
-  };
-  struct SeesawRetierMove {
-    int tid = -1;
-    HostTier dst_tier = HostTier::pinned;
-  };
-  struct SeesawTransitionSpec {
-    std::vector<int> q_shrink;
-    std::vector<SeesawD2hMove> q_d2h;
-    std::vector<SeesawH2dMove> q_h2d;
-    std::vector<SeesawRetierMove> q_retier;
-    size_t bounce_bytes_override = 0;  // 0 = reuse idle stage_buf_ or 64 MiB pinned bounce
-  };
-  struct SeesawTransitionStats {
-    size_t h2d_moves = 0;
-    size_t d2h_moves = 0;
-    size_t retier_moves = 0;
-    size_t bounce_breaks = 0;
-    uint64_t h2d_bytes = 0;
-    uint64_t d2h_bytes = 0;
-    double wall_ms = 0.0;
-  };
-  // Three-step deadlock-free phase transition executor:
-  //   1) Q_shrink (zero-copy discards),
-  //   2) full-duplex paired Q_d2h (d2h_stream_) + Q_h2d (h2d_stream_) with O(1) bounce deadlock breaker,
-  //   3) Q_retier (pinned->pageable first, then pageable->pinned).
-  SeesawTransitionStats execute_seesaw_transition(const SeesawTransitionSpec& spec);
-
   cudaStream_t d2h_stream() const { return d2h_stream_; }
 
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
@@ -149,6 +101,7 @@ class PagedRuntime {
   bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
   bool is_pool_resident_object(int tid) const;
   bool is_pool_contents_valid(int tid, size_t bytes) const;
+  bool is_high_zone_vram_valid(int tid, size_t bytes) const;
   void mark_pool_contents_valid(int tid, size_t offset, size_t bytes);
   bool is_runtime_populated(int tid, size_t bytes) const;
   void mark_runtime_populated(int tid, size_t bytes);
@@ -201,8 +154,10 @@ class PagedRuntime {
     size_t retire_count = 0;
     size_t reloc_count = 0;
     size_t stepc_count = 0;
+    size_t high_zone_surviving_count = 0;
     uint64_t reloc_bytes = 0;
     uint64_t stepc_bytes = 0;
+    uint64_t high_zone_surviving_bytes = 0;
   };
   const LoadDiag& last_load_diag() const { return last_load_diag_; }
   const VmmStats& load_vmm_stats() const { return load_vmm_stats_; }
@@ -333,6 +288,8 @@ class PagedRuntime {
   std::map<size_t, PoolSlot> pool_valid_spans_;             // pairwise-disjoint offset index for pool_valid_contents_
   void clear_pool_valid_contents() noexcept;
   void erase_pool_valid_tid(int tid) noexcept;
+  std::unordered_map<int, PoolSlot>::iterator erase_pool_valid_it(
+      std::unordered_map<int, PoolSlot>::iterator it) noexcept;
   std::unordered_map<int, size_t> runtime_populated_;       // fixed-VA objects populated in VRAM by load_plan / single-copy move
   std::vector<StepPiece> direct_holds_;                 // ranges acquired by ensure_direct_range, in order
   std::unordered_map<int, size_t> direct_held_end_;     // object id -> mapped end held directly at offset 0

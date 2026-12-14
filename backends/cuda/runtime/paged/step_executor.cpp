@@ -1003,7 +1003,13 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       throw std::out_of_range("paged StepExecutor::issue_pull: range exceeds VA for " + rec.name);
     }
     if (p.bytes == 0) continue;
-    if (!host_range_valid_or_pending_wb(p.object, p.offset, p.bytes)) {
+    const HighZoneSource* hz = !rec.has_host_backing() ? find_high_zone_source(p.object) : nullptr;
+    if (hz) {
+      if (p.offset > hz->bytes || p.bytes > hz->bytes - p.offset ||
+          hz->offset > arena_mapped || p.offset + p.bytes > arena_mapped - hz->offset) {
+        throw std::out_of_range("paged StepExecutor::issue_pull: high-zone VRAM range exceeds arena for " + rec.name);
+      }
+    } else if (!host_range_valid_or_pending_wb(p.object, p.offset, p.bytes)) {
       throw std::logic_error("paged StepExecutor::issue_pull: no valid host copy for " + rec.name + " [" +
                              std::to_string(p.offset) + ", " + std::to_string(p.offset + p.bytes) + ")");
     }
@@ -1016,6 +1022,11 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       throw std::out_of_range("paged StepExecutor::issue_pull: arena range [" + std::to_string(p.arena_offset) + ", " +
                               std::to_string(p.arena_offset + p.bytes) + ") exceeds mapped streaming arena (" +
                               std::to_string(arena_mapped) + " B) for " + rec.name);
+    }
+    if (hz && p.arena_offset < hz->offset + p.offset + p.bytes &&
+        hz->offset + p.offset < p.arena_offset + p.bytes) {
+      throw std::logic_error("paged StepExecutor::issue_pull: high-zone source overlaps destination arena slot for " +
+                             rec.name);
     }
   }
 
@@ -1045,7 +1056,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
   for (const auto& p : pieces) {
     if (p.bytes == 0) continue;
     const auto& rec = table_.get(p.object);
-    if (!rec.host_ptr()) {
+    if (!rec.host_ptr() && !find_high_zone_source(p.object)) {
       throw std::logic_error("paged StepExecutor::issue_pull: object " + rec.name + " has no host copy");
     }
   }
@@ -1053,6 +1064,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
     const StepPiece* piece = nullptr;
     const uint8_t* src = nullptr;
     bool staged = false;
+    bool is_d2d = false;
   };
   std::vector<ResolvedPull> resolved;
   resolved.reserve(bound.size());
@@ -1126,41 +1138,52 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
       CK(cudaEventRecord(h2d_span->start, copy_stream_));
       h2d_span_started = true;
     }
+    // Group H2D before D2D (all arena destinations in one batch are disjoint) so WDDM avoids alternating Copy Engine
+    // directions per expert when high-zone VRAM and pinned host experts interleave by expert id.
+    std::stable_partition(resolved.begin(), resolved.end(), [](const ResolvedPull& r) { return !r.is_d2d; });
     size_t i = 0;
     while (i < resolved.size()) {
       const StepPiece& first = *resolved[i].piece;
       const uint8_t* run_src = resolved[i].src;
+      const bool run_d2d = resolved[i].is_d2d;
       const size_t run_arena_off = first.arena_offset;
       size_t run_bytes = first.bytes;
       size_t run_pieces = 1;
       size_t j = i + 1;
-      // Coalesce consecutive members sharing a copy_group >= 0 whose host sources and arena offsets are back-to-back
-      // inside the same underlying CUDA host allocation (WDDM refuses a memcpy spanning distinct cudaHostAlloc blocks).
-      if (first.copy_group >= 0) {
+      // Coalesce consecutive members sharing a copy_group >= 0 whose sources and arena offsets are back-to-back
+      // inside the same underlying allocation (WDDM refuses an H2D spanning distinct cudaHostAlloc blocks; D2D
+      // runs live inside the single stream_arena_va_ reservation).
+      if (first.copy_group >= 0 || run_d2d) {
         while (j < resolved.size()) {
+          if (resolved[j].is_d2d != run_d2d) break;
           const StepPiece& next = *resolved[j].piece;
-          if (next.copy_group != first.copy_group) break;
+          if (!run_d2d && next.copy_group != first.copy_group) break;
           if (next.arena_offset != run_arena_off + run_bytes) break;
           if (resolved[j].src != run_src + run_bytes) break;
-          if (!same_host_alloc(resolved[j - 1], resolved[j])) break;
+          if (!run_d2d && !same_host_alloc(resolved[j - 1], resolved[j])) break;
           run_bytes += next.bytes;
           ++run_pieces;
           ++j;
         }
       }
       const cudaError_t ce =
-          cudaMemcpyAsync(arena_base + run_arena_off, run_src, run_bytes, cudaMemcpyHostToDevice, copy_stream_);
+          cudaMemcpyAsync(arena_base + run_arena_off, run_src, run_bytes,
+                          run_d2d ? cudaMemcpyDeviceToDevice : cudaMemcpyHostToDevice, copy_stream_);
       if (ce != cudaSuccess) {
         throw std::runtime_error("paged StepExecutor::issue_pull: cudaMemcpyAsync(dst=" +
                                  std::to_string(uintptr_t(arena_base + run_arena_off)) + ", src=" +
                                  std::to_string(uintptr_t(run_src)) + ", bytes=" + std::to_string(run_bytes) +
-                                 ", pieces=" + std::to_string(run_pieces) + ", obj=" +
-                                 table_.get(first.object).name + "): " + cudaGetErrorString(ce));
+                                 ", d2d=" + std::to_string(int(run_d2d)) + ", pieces=" + std::to_string(run_pieces) +
+                                 ", obj=" + table_.get(first.object).name + "): " + cudaGetErrorString(ce));
       }
-      stats_.h2d_bytes += run_bytes;
+      if (run_d2d) {
+        stats_.d2d_bytes += run_bytes;
+      } else {
+        stats_.h2d_bytes += run_bytes;
+        trace_h2d_bytes += run_bytes;
+      }
       stats_.pull_pieces += run_pieces;
       ++stats_.pull_ops;
-      trace_h2d_bytes += run_bytes;
       trace_h2d_pieces += run_pieces;
       ++trace_h2d_ops;
       i = j;
@@ -1185,6 +1208,12 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
   try {
     for (const auto& p : bound) {
       const auto& rec = table_.get(p.object);
+      if (!rec.has_host_backing()) {
+        if (const HighZoneSource* hz = find_high_zone_source(p.object)) {
+          resolved.push_back({&p, arena_base + hz->offset + p.offset, /*staged=*/false, /*is_d2d=*/true});
+          continue;
+        }
+      }
       const uint8_t* src_ptr = rec.host_ptr() + p.offset;
       bool from_stage = false;
       auto find_in_pending = [&]() -> bool {
@@ -1262,7 +1291,7 @@ void StepExecutor::issue_pull_timed(const std::vector<StepPiece>& pieces, cudaEv
                                std::to_string(p.offset + p.bytes) +
                                ") has no matching staged piece (refusing direct pull from pageable memory)");
       }
-      resolved.push_back({&p, src_ptr, from_stage});
+      resolved.push_back({&p, src_ptr, from_stage, /*is_d2d=*/false});
     }
 
     emit_resolved_h2d();
@@ -2265,6 +2294,7 @@ void StepExecutor::finish_pass() {
   {
     StepExecStats delta{};
     delta.h2d_bytes = stats_.h2d_bytes - pass_start_stats_.h2d_bytes;
+    delta.d2d_bytes = stats_.d2d_bytes - pass_start_stats_.d2d_bytes;
     delta.d2h_bytes = stats_.d2h_bytes - pass_start_stats_.d2h_bytes;
     delta.stage_bytes = stats_.stage_bytes - pass_start_stats_.stage_bytes;
     delta.h2d_ms = std::max(0.0, stats_.h2d_ms - pass_start_stats_.h2d_ms);
