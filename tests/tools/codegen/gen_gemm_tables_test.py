@@ -99,6 +99,22 @@ if text:
     check(own[0].startswith("{0, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and own[1:] == defaults,
           "the exact-width exception precedes all defaults in their original order")
 
+# Keep the architecture fallback, including its own type exceptions, after an exact-shape override.
+child = 'sku = "c"\ninherit = "b"\n[rules]\nblocks_round = [' + override + ', { inherit = true }]\n'
+text, err = generate({"a": OWN, "b": INHERITS, "c": child})
+check(text is not None, "an exact round override through an intermediate SKU", err)
+if text:
+    rows = entries(text, "kBlocksRound")
+    parent = [r.replace("{0,", "{2,", 1) for r in rows if r.startswith("{0,")]
+    own = [r for r in rows if r.startswith("{2,")]
+    check(own[0].startswith("{2, FLYX_DT_GGML_IQ3_S, 4, 4, 5119, 5120,") and own[1:] == parent,
+          "every other shape keeps the parent table in order")
+for invalid in [child.replace('inherit = "b"', ''), child.replace("inherit = true", "inherit = false"),
+                child.replace(override, '{ rows = [1, 1], columns = 1, ahead = 0 }'),
+                child.replace('inherit = "b"', 'inherit = "c"')]:
+    _, err = generate({"a": OWN, "b": INHERITS, "c": invalid})
+    check(err is not None, "reject ambiguous or missing inherited round rules", invalid)
+
 FLASH = """
 [[flash_gqa]]
 fp8 = true

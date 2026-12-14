@@ -1,0 +1,17 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+# Qwen3.5-4B Q4_K_M, driver 580.82.09, 175 W. Commands and verification in bench/ab/gguf_tables.md.
+sku = "rtx3060ti"
+devices = ["NVIDIA GeForce RTX 3060 Ti"]
+inherit = "rtx3080"
+
+[rules]
+blocks_round = [
+  { types = ["Q4_K"], rows = [1, 1], n_min = 1023, n_max = 1024, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 2559, n_max = 2560, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 4095, n_max = 4096, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 8191, n_max = 8192, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 9215, n_max = 9216, columns = 2, ahead = 0 },
+  { types = ["Q5_K"], rows = [1, 1], n_min = 2559, n_max = 2560, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q6_K"], rows = [1, 1], n_min = 1023, n_max = 1024, kernel = 2, columns = 2, ahead = 0 },
+  { inherit = true },
+]

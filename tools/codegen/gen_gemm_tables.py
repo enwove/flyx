@@ -24,6 +24,8 @@ lookup takes the rules of a family from the GPU's table, else from the nearest
 table it inherits that has them, else the defaults: a family's rules come whole
 from one place. A GPU's blocks_round list can end with `{ defaults = true }`
 to append the default round rules after its measured type-specific exceptions.
+Use `{ inherit = true }` instead to append the parent's round rules, including
+its measured exceptions, when that GPU would otherwise be the fallback.
 A GPU's blocks_q8 list can be another table's with rules of its own for some
 block types: ``blocks_q8_of = "rtx5090"`` beside it takes that table's list (its
 own, else as it inherits it, else the defaults') with each list of types the GPU
@@ -1359,6 +1361,28 @@ def emit(c: Compiled, skus, rules, families, archs=(), flash_gqa=(), strata_plac
     return "\n".join(out) + "\n"
 
 
+def inherited_rounds(sku: str, by_sku: dict, where: str) -> list:
+    """Prepend measured exceptions to the parent GPU's ordered list, preserving every unmeasured shape."""
+    seen, result = set(), []
+    while sku:
+        if sku in seen:
+            raise SystemExit(f"{where}: blocks_round inheritance goes round at {sku!r}")
+        if sku not in by_sku:
+            raise SystemExit(f"{where}: inherits unknown sku {sku!r}")
+        seen.add(sku)
+        _, table = by_sku[sku]
+        rules = table.get("rules", {}).get("blocks_round")
+        if rules is not None:
+            if not any("inherit" in r for r in rules):
+                return result + rules
+            if (set(rules[-1]) != {"inherit"} or rules[-1]["inherit"] is not True or
+                    any("inherit" in r or not r.get("types") for r in rules[:-1])):
+                raise SystemExit(f"{where}: {{ inherit = true }} must end type-specific blocks_round rules")
+            result.extend(rules[:-1])
+        sku = table.get("inherit")
+    raise SystemExit(f"{where}: blocks_round needs a parent with round rules, or use {{ defaults = true }}")
+
+
 def q8_list(sku: str, by_sku: dict, defaults: list, where: str, seen=()) -> list:
     """The blocks_q8 list a GPU of table `sku` takes, as written: its own (composed with blocks_q8_of's), else its
     parent's, else the defaults'."""
@@ -1447,6 +1471,8 @@ def main(argv=None) -> int:
         blocks_decode_once += blocks_decode_once_rules(path, t, sid)
         strata_placement += strata_placement_rules(path, t, sid)
         rules_d, where = t.get("rules", {}), f"{path} [rules]"
+        if any("inherit" in rule for rule in rules_d.get("blocks_round", ())):
+            rules_d = dict(rules_d, blocks_round=inherited_rounds(t["sku"], by_sku, where))
         if "blocks_q8_of" in rules_d:
             rules_d, of = dict(rules_d), rules_d["blocks_q8_of"]
             del rules_d["blocks_q8_of"]
