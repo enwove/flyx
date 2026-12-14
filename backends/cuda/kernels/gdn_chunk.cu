@@ -12,8 +12,9 @@
 //   O       = G (Q S^T) + A U,  A[t][s] = exp(gamma_t - gamma_s) (q_t . k_s), s <= t
 //   S'      = G_last S + (f U)^T K,  f_t = exp(gamma_last - gamma_t)
 // k_gdn_chunk_tri computes T and A for every (chunk, head) at once (one block
-// per key head and chunk); k_gdn_chunk_scan walks the chunks of one head and
-// block of value columns.
+// per key head and chunk) and writes them in bf16 (the exact rounding the scan's
+// products take); k_gdn_chunk_scan walks the chunks of one head and block of
+// value columns.
 //
 // Precision (as vLLM's and SGLang's chunked kernels, FLA's chunk_gated_delta_rule):
 // every product's inputs rounded to bf16, the sums in float32; T is solved in
@@ -54,9 +55,11 @@ struct SwizTile {
 
 __device__ __forceinline__ int sw_q(int r, int c) { return c ^ ((r & 7) << 2); }
 
-// The tri kernel's outputs, per (chunk, value head): T and A (float32 [32][32]), gamma and beta (float32 [32]).
+// The tri kernel's outputs, per (chunk, value head): T and A ([32][32], each value rounded to bf16 as the scan's
+// products take it), gamma and beta (float32 [32]).
 struct ChunkScratch {
-  float *T, *A, *gam, *beta;
+  bf16 *T, *A;
+  float *gam, *beta;
 };
 
 // A matrix in shared memory in bf16 (each value rounded to nearest), the products' operands.
@@ -246,15 +249,21 @@ __global__ void __launch_bounds__(128) k_gdn_chunk_tri(GdnBufs bufs, int rows, i
     __syncthreads();
     if (warp == 0) chunk_cumsum(sg, lane);
     __syncthreads();
-    float* A = cs.A + at * kChunk * kChunk;
+    bf16* A = cs.A + at * kChunk * kChunk;
 #pragma unroll
     for (int n = 0; n < 2; ++n)
 #pragma unroll
-      for (int e = 0; e < 4; ++e) {
-        const int t = pr + g + 8 * (e >> 1), s = pc + 8 * n + 2 * tq + (e & 1);
-        const float dts = expf(sg[t] - sg[s]);  // used where s <= t: <= 1
-        u.m.l[t][s] = s < t ? sb[t] * dts * kk[n][e] : 0.f;
-        A[t * kChunk + s] = s <= t ? dts * qk[n][e] : 0.f;
+      for (int e = 0; e < 4; e += 2) {  // (t, s) and (t, s + 1), s even: one bf16 pair
+        float av[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int t = pr + g + 8 * (e >> 1), s = pc + 8 * n + 2 * tq + i;
+          const float dts = expf(sg[t] - sg[s]);  // used where s <= t: <= 1
+          u.m.l[t][s] = s < t ? sb[t] * dts * kk[n][e + i] : 0.f;
+          av[i] = s <= t ? dts * qk[n][e + i] : 0.f;
+        }
+        const int t = pr + g + 8 * (e >> 1), s = pc + 8 * n + 2 * tq;
+        *reinterpret_cast<uint32_t*>(A + t * kChunk + s) = pack_bf16(av[0], av[1]);
       }
     __syncthreads();
     // T = (I + L)^-1.  The diagonal blocks (warp b block b), by forward
@@ -295,8 +304,11 @@ __global__ void __launch_bounds__(128) k_gdn_chunk_tri(GdnBufs bufs, int rows, i
       u.m.t[16 + i][j] = -y;
     }
     __syncthreads();
-    float* T = cs.T + at * kChunk * kChunk;
-    for (int idx = tid; idx < kChunk * kChunk; idx += 128) T[idx] = u.m.t[idx / kChunk][idx % kChunk];
+    bf16* T = cs.T + at * kChunk * kChunk;
+    for (int idx = tid; idx < kChunk * kChunk / 2; idx += 128) {
+      const int t = idx / (kChunk / 2), s2 = 2 * (idx % (kChunk / 2));
+      *reinterpret_cast<uint32_t*>(T + t * kChunk + s2) = pack_bf16(u.m.t[t][s2], u.m.t[t][s2 + 1]);
+    }
     if (tid < kChunk) {
       cs.gam[at * kChunk + tid] = sg[tid];
       cs.beta[at * kChunk + tid] = sb[tid];
@@ -358,11 +370,11 @@ __global__ void __launch_bounds__(32 * kScanWarps, 2) k_gdn_chunk_scan(float* S,
   // A chunk's inputs (K, T, A, gamma, beta, V) do not depend on the chunk before: the next chunk's are read into
   // registers while this one computes, so their latency leaves the chain of chunks (only the state carries over).
   // The same values staged the same way: the same bits.
-  constexpr int KQ = kChunk * kDK / 4 / NT, TQ = kChunk * kChunk / 2 / NT;  // a thread's float4s of K, float2s of T
+  constexpr int KQ = kChunk * kDK / 4 / NT, TQ = kChunk * kChunk / 2 / NT;  // a thread's float4s of K, bf16 pairs of T
   static_assert(KQ * NT == kChunk * kDK / 4 && TQ * NT == kChunk * kChunk / 2, "the chunk's inputs over the threads");
   struct Ahead {
     float4 k[KQ];
-    float2 t[TQ], a[TQ];
+    uint32_t t[TQ], a[TQ];  // bf16 pairs, the tri kernel's (as put2 would round them)
     float gam, beta, vv[2][4];
   };
   auto fetch_kt = [&](int c, Ahead& f) {
@@ -378,8 +390,8 @@ __global__ void __launch_bounds__(32 * kScanWarps, 2) k_gdn_chunk_scan(float* S,
 #pragma unroll
     for (int q = 0; q < TQ; ++q) {
       const int idx = tid + q * NT, t = idx / (kChunk / 2), s2 = 2 * (idx % (kChunk / 2));
-      f.t[q] = *reinterpret_cast<const float2*>(cs.T + at * kChunk * kChunk + t * kChunk + s2);
-      f.a[q] = *reinterpret_cast<const float2*>(cs.A + at * kChunk * kChunk + t * kChunk + s2);
+      f.t[q] = *reinterpret_cast<const uint32_t*>(cs.T + at * kChunk * kChunk + t * kChunk + s2);
+      f.a[q] = *reinterpret_cast<const uint32_t*>(cs.A + at * kChunk * kChunk + t * kChunk + s2);
     }
     if (tid < kChunk) f.gam = cs.gam[at * kChunk + tid], f.beta = cs.beta[at * kChunk + tid];
   };
@@ -422,8 +434,8 @@ __global__ void __launch_bounds__(32 * kScanWarps, 2) k_gdn_chunk_scan(float* S,
 #pragma unroll
     for (int q = 0; q < TQ; ++q) {
       const int idx = tid + q * NT, t = idx / (kChunk / 2), s2 = 2 * (idx % (kChunk / 2));
-      sm.t.put2(t, s2, cur.t[q].x, cur.t[q].y);
-      sm.a.put2(t, s2, cur.a[q].x, cur.a[q].y);
+      *reinterpret_cast<uint32_t*>(&sm.t.v[t][sm.t.sw(t, s2)]) = cur.t[q];
+      *reinterpret_cast<uint32_t*>(&sm.a.v[t][sm.a.sw(t, s2)]) = cur.a[q];
     }
     if (tid < kChunk) sm.gam[tid] = cur.gam, sm.beta[tid] = cur.beta;
 #pragma unroll
@@ -527,15 +539,18 @@ bool gdn_chunk(float* S, size_t s_stride, int sel, GdnBufs bufs, const DevParams
     return false;
   if (rows > bufs.rows_cap) return false;
   const int off = pos0 % kChunk, chunks = (off + rows + kChunk - 1) / kChunk;
-  // The intermediates go into [0, bufs.o_v()) (sized for max_chunks of this prefill buffer).
-  auto need = [&](int nc) { return size_t(nc) * d.nv * (2 * kChunk * kChunk + 2 * kChunk) * sizeof(float); };
+  // The intermediates go into [0, bufs.o_v()) (sized for max_chunks of this prefill buffer): T and A in bf16, gamma
+  // and beta in float32, the floats after the bf16s 16-byte aligned (2 kChunk^2 bf16s a chunk and head).
+  auto need = [&](int nc) {
+    return size_t(nc) * d.nv * (2 * kChunk * kChunk * sizeof(bf16) + 2 * kChunk * sizeof(float));
+  };
   if (need((kChunk - 1 + bufs.rows_cap + kChunk - 1) / kChunk) > bufs.o_v() * sizeof(float))
     return false;
   const size_t ph = size_t(chunks) * d.nv;
   ChunkScratch cs;
-  cs.T = bufs.base;
+  cs.T = reinterpret_cast<bf16*>(bufs.base);
   cs.A = cs.T + ph * kChunk * kChunk;
-  cs.gam = cs.A + ph * kChunk * kChunk;
+  cs.gam = reinterpret_cast<float*>(cs.A + ph * kChunk * kChunk);
   cs.beta = cs.gam + ph * kChunk;
   k_gdn_chunk_tri<<<dim3(chunks, d.nk), 128, 0, st>>>(bufs, rows, off, cs);
   static const bool smem_ok = set_dynamic_smem(k_gdn_chunk_scan, sizeof(ScanSmem), true);
