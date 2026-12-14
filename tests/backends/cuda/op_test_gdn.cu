@@ -407,7 +407,7 @@ void test_sparse_index_wide(bool fp8, bool rotary, bool yarn) {
 // <= -2 in the session's spill cells `far`, -1 and the rows' own positions in the ring, below sink in place): bit for
 // bit as every position in place (no group_to_slot), cached and spilled groups in the same rows, binary16 and FP8 K/V,
 // the split-K kernel (R = 1, 3; 20 in two launches) and the wide pass's tensor cores (R = 3, 20), G = 8 (16 / 2 x 256)
-// and G = 12 (12 / 1 x 256).
+// and G = 12 (12 / 1 x 256); the tensor cores' column split at G = 4 (8 / 2 x 256) and G = 2 (4 / 2 x 128) too.
 void test_sparse_index_indirection() {
   std::printf("sparse index indirection (group_to_slot: slots, spill cells, ring)\n");
   constexpr int D = 128, Q = 4, G = 4, keep = 8, sink = (keep + 1) * G, window = 2 * G;
@@ -421,6 +421,7 @@ void test_sparse_index_indirection() {
       {16, 2, 256, 130, 1, false}, {16, 2, 256, 128, 3, false}, {16, 2, 256, 128, 20, false},
       {16, 2, 256, 130, 3, true},  {16, 2, 256, 128, 20, true}, {12, 1, 256, 130, 1, false},
       {12, 1, 256, 128, 3, false}, {12, 1, 256, 130, 3, true},  {12, 1, 256, 128, 20, true},
+      {8, 2, 256, 128, 20, true},  {4, 2, 128, 130, 3, true},
   };
   for (const Case& c : cases)
     for (bool fp8 : {false, true}) {
@@ -460,8 +461,10 @@ void test_sparse_index_indirection() {
     }
 }
 
-// Wide prefill TC (k_score_groups_tc + k_qsa_attend_prefill_tc) against float64 ref, Contract K chunk invariance, and
-// Gate 4 decode row-count invariance (R=8 vs R=1 bit-identical).
+// Wide prefill TC (k_score_groups_tc + k_qsa_attend_prefill_tc / _cols) against float64 ref, Contract K chunk
+// invariance, and Gate 4 decode row-count invariance (R=8 vs R=1 bit-identical).  Shapes: G = 1, 2, 4, 6, 8 (the column
+// split at HD 128 and 256, the split-tile kernel at HD 64), 12 and 40 (one and five blocks a KV head), with and without
+// a gate, the gate's rows wider than nh * hd.
 void test_sparse_index_prefill_tc() {
   std::printf("sparse index prefill TC & Gate 4\n");
   constexpr int D = 128, Q = 4, G = 4, keep = 16, rot = 64, base = 512 + 2, R = 48;
@@ -472,30 +475,41 @@ void test_sparse_index_prefill_tc() {
   struct Shape {
     int nh, nkv, hd;
     bool fp8;
+    bool gated = true;
+    int ld_pad = 0;  // the gate's row stride past nh * hd
   };
   const Shape shapes[] = {
       {16, 2, 256, false},
       {16, 2, 256, true},
       {16, 2, 128, false},
       {12, 1, 256, true},
+      {8, 2, 256, false, false},
+      {8, 2, 256, true, true, 2 * 256},
+      {12, 2, 256, true},
+      {2, 2, 128, false, true, 128},
+      {4, 2, 128, true, false},
+      {16, 2, 64, false},
+      {40, 1, 64, true},
   };
   for (const Shape& s : shapes) {
-    seed("sparse index prefill tc", s.nh, s.nkv, s.hd, s.fp8);
-    const int positions = base + R, max_groups = positions / G + 2;
+    seed("sparse index prefill tc", s.nh, s.nkv, s.hd, s.fp8, s.gated, s.ld_pad);
+    const int positions = base + R, max_groups = positions / G + 2, ld = s.nh * s.hd + s.ld_pad;
     std::vector<float> raw_keys = as_f32(randv(size_t(base) * D));
     Vec packed = randv(size_t(R) * (Q + 1) * D);
     for (double& x : packed) x = double(float(x));
-    const Vec q = randv(size_t(R) * s.nh * s.hd), gate = randv(size_t(R) * s.nh * s.hd);
+    const Vec q = randv(size_t(R) * s.nh * s.hd), gate = randv(size_t(R) * ld);
     const TestKv tkv = make_test_kv(positions, s.nkv, s.hd, s.fp8);
     IndexCache cache = make_index_cache(max_groups, 512, D, kIndexFp32);
     upload_index_prefix(ix, cache, raw_keys, base);
+    auto gate_rows = [&](float* g, int row) { return g ? g + size_t(row) * ld : nullptr; };
+    auto up_gate = [&]() { return s.gated ? up(gate) : nullptr; };
 
     float* out_tc = dev<float>(size_t(R) * s.nh * s.hd);
     float* scores = dev<float>(size_t(kIndexTile) * max_groups);
     int* selected = dev<int>(size_t(kIndexTile) * keep);
     float* part = dev<float>(size_t(kIndexTile) * s.nh * kQsaDecodeSplits * (s.hd + 2));
-    indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up(gate),
-                      s.nh * s.hd, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+    indexed_attention(ix, up(packed), cache, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd, up_gate(),
+                      ld, out_tc, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
     const Vec got_tc = down(out_tc, size_t(R) * s.nh * s.hd);
 
     // Contract K: split R=48 into 16 + 32 on a fresh cache -> bit-identical output.
@@ -503,15 +517,16 @@ void test_sparse_index_prefill_tc() {
     upload_index_prefix(ix, cache_split, raw_keys, base);
     float* out_split = dev<float>(size_t(R) * s.nh * s.hd);
     float* d_packed2 = up(packed);
-    float *dq2 = up(q), *dg2 = up(gate);
+    float *dq2 = up(q), *dg2 = up_gate();
     indexed_attention(ix, d_packed2, cache_split, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
-                      s.nh * s.hd, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
+                      ld, out_split, 16, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, true);
     indexed_attention(ix, d_packed2 + size_t(16) * (Q + 1) * D, cache_split, scores, max_groups, selected,
-                      dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, dg2 + size_t(16) * s.nh * s.hd,
-                      s.nh * s.hd, out_split + size_t(16) * s.nh * s.hd, R - 16, params(base + 16), nullptr, 0,
-                      kIndexTile, part, kQsaDecodeSplits, true);
+                      dq2 + size_t(16) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, 16), ld,
+                      out_split + size_t(16) * s.nh * s.hd, R - 16, params(base + 16), nullptr, 0, kIndexTile, part,
+                      kQsaDecodeSplits, true);
     const std::string tag = std::to_string(s.nh) + "/" + std::to_string(s.nkv) + " hd=" + std::to_string(s.hd) +
-                            (s.fp8 ? " FP8" : " FP16");
+                            (s.fp8 ? " FP8" : " FP16") + (s.gated ? "" : " no gate") +
+                            (s.ld_pad ? " ld=" + std::to_string(ld) : "");
     expect("prefill TC chunk split 16+32 (" + tag + ")", down(out_split, size_t(R) * s.nh * s.hd), got_tc, 0);
 
     // Float64 reference on exact FP32 path for first 4 and last 4 rows (full R=48 checked against FP32 decode path too).
@@ -519,8 +534,7 @@ void test_sparse_index_prefill_tc() {
     upload_index_prefix(ix, cache_f32, raw_keys, base);
     float* out_f32 = dev<float>(size_t(R) * s.nh * s.hd);
     indexed_attention(ix, up(packed), cache_f32, scores, max_groups, selected, up(q), tkv.ref, s.nh, s.nkv, s.hd,
-                      up(gate), s.nh * s.hd, out_f32, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits,
-                      false);
+                      up_gate(), ld, out_f32, R, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
     expect("prefill TC vs exact FP32 (" + tag + ")", got_tc, down(out_f32, size_t(R) * s.nh * s.hd), 3e-3);
 
     // Gate 4: decode path (prefill_tc=false) R=8 at once vs R=1 one by one -> bit-identical.
@@ -530,13 +544,13 @@ void test_sparse_index_prefill_tc() {
     upload_index_prefix(ix, c_batch, raw_keys, base);
     upload_index_prefix(ix, c_one, raw_keys, base);
     float *out_b = dev<float>(size_t(RD) * s.nh * s.hd), *out_1 = dev<float>(size_t(RD) * s.nh * s.hd);
-    indexed_attention(ix, up(packed), c_batch, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2,
-                      s.nh * s.hd, out_b, RD, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
+    indexed_attention(ix, up(packed), c_batch, scores, max_groups, selected, dq2, tkv.ref, s.nh, s.nkv, s.hd, dg2, ld,
+                      out_b, RD, params(base), nullptr, 0, kIndexTile, part, kQsaDecodeSplits, false);
     float* dp1 = up(packed);
     for (int r = 0; r < RD; ++r) {
       indexed_attention(ix, dp1 + size_t(r) * (Q + 1) * D, c_one, scores, max_groups, selected,
-                        dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, dg2 + size_t(r) * s.nh * s.hd,
-                        s.nh * s.hd, out_1 + size_t(r) * s.nh * s.hd, 1, params(base + r), nullptr, 0, kIndexTile, part,
+                        dq2 + size_t(r) * s.nh * s.hd, tkv.ref, s.nh, s.nkv, s.hd, gate_rows(dg2, r), ld,
+                        out_1 + size_t(r) * s.nh * s.hd, 1, params(base + r), nullptr, 0, kIndexTile, part,
                         kQsaDecodeSplits, false);
     }
     expect("Gate 4 decode R=8 vs R=1 (" + tag + ")", down(out_b, size_t(RD) * s.nh * s.hd),
