@@ -1404,6 +1404,85 @@ void ObjectTable::ensure_host_backing_batch(const std::vector<std::pair<int, siz
   place_contiguous_chunk(new_seg_idx, 0, remaining, rem_aligned);
 }
 
+void ObjectTable::map_host_granule_slots(ObjectRecord& rec, const std::vector<size_t>& slots, VmmStats* stats) {
+  if (slots.empty()) return;
+  const size_t gran = host_pool_.granule();
+  if (!rec.host_va) rec.host_va = vmm::reserve(rec.va_bytes);
+  std::vector<uint64_t> fresh;
+  acquire_host_granules_reclaiming(slots.size(), &fresh, stats);
+  const auto& api = vmm::driver();
+  const int dev = host_pool_.device();
+  std::vector<size_t> mapped;
+  mapped.reserve(slots.size());
+  try {
+    size_t i = 0;
+    while (i < slots.size()) {
+      const size_t run_start = slots[i];
+      size_t run_g = 0;
+      while (i < slots.size() && slots[i] == run_start + run_g) {
+        const size_t g = slots[i];
+        const auto t0 = vmm::Clock::now();
+        vmm::check(api.map(rec.host_va + g * gran, gran, 0, fresh[i], 0), "mapping pinned host backing");
+        if (stats) {
+          stats->map_calls += 1;
+          stats->map_granules += 1;
+          stats->map_ms += vmm::elapsed_ms(t0);
+        }
+        rec.host_granules[g] = fresh[i];
+        mapped.push_back(g);
+        ++run_g;
+        ++i;
+      }
+      const auto t0 = vmm::Clock::now();
+      vmm::access(rec.host_va + run_start * gran, run_g * gran, dev, /*cpu=*/true);
+      if (stats) {
+        stats->access_calls += 1;
+        stats->access_granules += run_g;
+        stats->access_ms += vmm::elapsed_ms(t0);
+      }
+    }
+  } catch (...) {
+    for (size_t slot : mapped) {
+      (void)api.unmap(rec.host_va + slot * gran, gran);
+      rec.host_granules[slot] = 0;
+    }
+    host_pool_.give_back(fresh);
+    throw;
+  }
+  rec.host_mapped_bytes += slots.size() * gran;
+}
+
+void ObjectTable::unmap_all_host_granules(ObjectRecord& rec, VmmStats* stats) {
+  if (!rec.host_va || rec.host_mapped_bytes == 0) return;
+  const auto& api = vmm::driver();
+  const size_t gran = host_pool_.granule();
+  size_t g = 0;
+  while (g < rec.host_granules.size()) {
+    if (!rec.host_granules[g]) {
+      ++g;
+      continue;
+    }
+    const size_t run_start = g;
+    std::vector<uint64_t> run_ret;
+    while (g < rec.host_granules.size() && rec.host_granules[g]) {
+      run_ret.push_back(rec.host_granules[g]);
+      rec.host_granules[g] = 0;
+      ++g;
+    }
+    const size_t run_granules = g - run_start;
+    const auto t0 = vmm::Clock::now();
+    vmm::check(api.unmap(rec.host_va + run_start * gran, run_granules * gran), "unmapping pinned host backing");
+    if (stats) {
+      stats->unmap_calls += 1;
+      stats->unmap_granules += run_granules;
+      stats->unmap_ms += vmm::elapsed_ms(t0);
+    }
+    rec.host_mapped_bytes -= run_granules * gran;
+    // Return this run's handles now, not after the loop, so a throwing unmap cannot strand them.
+    host_pool_.give_back(run_ret);
+  }
+}
+
 void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes, HostTier tier, VmmStats* stats) {
   auto& rec = get(id);
   if (bytes == 0) return;
@@ -1487,67 +1566,11 @@ void ObjectTable::ensure_host_backing_range(int id, size_t offset, size_t bytes,
   const size_t first_g = offset / gran;
   const size_t end_g = (offset + bytes + gran - 1) / gran;
 
-  size_t need_granules = 0;
+  std::vector<size_t> need_slots;
   for (size_t g = first_g; g < end_g; ++g) {
-    if (!rec.host_granules[g]) ++need_granules;
+    if (!rec.host_granules[g]) need_slots.push_back(g);
   }
-  if (need_granules == 0) {
-    rec.host_tier = HostTier::pinned;
-    rec.host_pageable = false;
-    return;
-  }
-
-  if (!rec.host_va) rec.host_va = vmm::reserve(rec.va_bytes);
-
-  std::vector<uint64_t> fresh;
-  acquire_host_granules_reclaiming(need_granules, &fresh, stats);
-
-  const auto& api = vmm::driver();
-  const int dev = host_pool_.device();
-  std::vector<size_t> mapped_slots;
-  mapped_slots.reserve(need_granules);
-
-  try {
-    size_t f_idx = 0;
-    size_t g = first_g;
-    while (g < end_g) {
-      if (rec.host_granules[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      while (g < end_g && !rec.host_granules[g]) {
-        const uint64_t h = fresh[f_idx++];
-        const auto t0 = vmm::Clock::now();
-        vmm::check(api.map(rec.host_va + g * gran, gran, 0, h, 0), "mapping pinned host backing");
-        if (stats) {
-          stats->map_calls += 1;
-          stats->map_granules += 1;
-          stats->map_ms += vmm::elapsed_ms(t0);
-        }
-        rec.host_granules[g] = h;
-        mapped_slots.push_back(g);
-        ++g;
-      }
-      const size_t run_granules = g - run_start;
-      const auto t0 = vmm::Clock::now();
-      vmm::access(rec.host_va + run_start * gran, run_granules * gran, dev, /*cpu=*/true);
-      if (stats) {
-        stats->access_calls += 1;
-        stats->access_granules += run_granules;
-        stats->access_ms += vmm::elapsed_ms(t0);
-      }
-    }
-  } catch (...) {
-    for (size_t slot : mapped_slots) {
-      api.unmap(rec.host_va + slot * gran, gran);
-      rec.host_granules[slot] = 0;
-    }
-    host_pool_.give_back(fresh);
-    throw;
-  }
-
-  rec.host_mapped_bytes += need_granules * gran;
+  map_host_granule_slots(rec, need_slots, stats);
   rec.host_tier = HostTier::pinned;
   rec.host_pageable = false;
 }
@@ -1644,39 +1667,7 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
     }
     std::sort(need_slots.begin(), need_slots.end());
     need_slots.erase(std::unique(need_slots.begin(), need_slots.end()), need_slots.end());
-    if (!need_slots.empty()) {
-      if (!rec.host_va) rec.host_va = vmm::reserve(rec.va_bytes);
-      std::vector<uint64_t> fresh;
-      acquire_host_granules_reclaiming(need_slots.size(), &fresh, stats);
-      const auto& api = vmm::driver();
-      const int dev = host_pool_.device();
-      std::vector<size_t> mapped;
-      mapped.reserve(need_slots.size());
-      try {
-        size_t i = 0;
-        while (i < need_slots.size()) {
-          const size_t run_start = need_slots[i];
-          size_t run_g = 0;
-          while (i < need_slots.size() && need_slots[i] == run_start + run_g) {
-            const size_t g = need_slots[i];
-            vmm::check(api.map(rec.host_va + g * gran, gran, 0, fresh[i], 0), "mapping pinned host backing (retier)");
-            rec.host_granules[g] = fresh[i];
-            mapped.push_back(g);
-            ++run_g;
-            ++i;
-          }
-          vmm::access(rec.host_va + run_start * gran, run_g * gran, dev, /*cpu=*/true);
-        }
-      } catch (...) {
-        for (size_t slot : mapped) {
-          (void)api.unmap(rec.host_va + slot * gran, gran);
-          rec.host_granules[slot] = 0;
-        }
-        host_pool_.give_back(fresh);
-        throw;
-      }
-      rec.host_mapped_bytes += need_slots.size() * gran;
-    }
+    map_host_granule_slots(rec, need_slots, stats);
     uint8_t* const dst_ptr = reinterpret_cast<uint8_t*>(rec.host_va);
     for (const auto& [lo, hi] : saved_valid) {
       if (hi > lo) do_copy(dst_ptr + lo, old_ptr + lo, hi - lo);
@@ -1708,27 +1699,8 @@ void ObjectTable::retier_host_backing(int id, HostTier dst_tier, VmmStats* stats
       rec.host_arena_ptr = nullptr;
       rec.host_arena_off = 0;
       rec.host_arena_bytes = 0;
-    } else if (rec.host_va && rec.host_mapped_bytes > 0) {
-      const auto& api = vmm::driver();
-      const size_t gran = host_pool_.granule();
-      size_t g = 0;
-      while (g < rec.host_granules.size()) {
-        if (!rec.host_granules[g]) {
-          ++g;
-          continue;
-        }
-        const size_t run_start = g;
-        std::vector<uint64_t> run_ret;
-        while (g < rec.host_granules.size() && rec.host_granules[g]) {
-          run_ret.push_back(rec.host_granules[g]);
-          rec.host_granules[g] = 0;
-          ++g;
-        }
-        const size_t run_g = g - run_start;
-        vmm::check(api.unmap(rec.host_va + run_start * gran, run_g * gran), "unmapping pinned host backing (retier)");
-        rec.host_mapped_bytes -= run_g * gran;
-        host_pool_.give_back(run_ret);
-      }
+    } else {
+      unmap_all_host_granules(rec, stats);
     }
     rec.host_tier = HostTier::pageable;
     rec.host_pageable = true;
@@ -1865,35 +1837,7 @@ void ObjectTable::release_host_backing(int id, VmmStats* stats) {
   if (rec.pageable_committed_bytes > 0) {
     release_pageable_backing(rec);
   }
-  if (rec.host_va && rec.host_mapped_bytes > 0) {
-    const auto& api = vmm::driver();
-    const size_t gran = host_pool_.granule();
-    size_t g = 0;
-    while (g < rec.host_granules.size()) {
-      if (!rec.host_granules[g]) {
-        ++g;
-        continue;
-      }
-      const size_t run_start = g;
-      std::vector<uint64_t> run_ret;
-      while (g < rec.host_granules.size() && rec.host_granules[g]) {
-        run_ret.push_back(rec.host_granules[g]);
-        rec.host_granules[g] = 0;
-        ++g;
-      }
-      const size_t run_granules = g - run_start;
-      const auto t0 = vmm::Clock::now();
-      vmm::check(api.unmap(rec.host_va + run_start * gran, run_granules * gran), "unmapping pinned host backing");
-      if (stats) {
-        stats->unmap_calls += 1;
-        stats->unmap_granules += run_granules;
-        stats->unmap_ms += vmm::elapsed_ms(t0);
-      }
-      rec.host_mapped_bytes -= run_granules * gran;
-      // Return this run's handles now, not after the loop, so a throwing unmap cannot strand them.
-      host_pool_.give_back(run_ret);
-    }
-  }
+  unmap_all_host_granules(rec, stats);
   rec.host_tier = HostTier::none;
   rec.host_valid.clear();
 }
@@ -2131,9 +2075,11 @@ void ObjectTable::ensure_host_scratch_arena(size_t target_bytes, VmmStats* stats
       throw std::logic_error("paged ObjectTable::ensure_host_scratch_arena: cannot grow VA while slices are live");
     }
     release_host_scratch_arena(stats);
-    host_scratch_va_ = vmm::reserve(want);
-    host_scratch_va_bytes_ = want;
-    host_scratch_granules_.assign(want / gran, 0);
+    // Reserve generous VA (0 physical RAM) so prompt-width growth (4K -> 16K -> 32K) maps only delta granules.
+    const size_t reserve_va = vmm::round_up(std::max<size_t>(want, size_t(512) << 20), gran);
+    host_scratch_va_ = vmm::reserve(reserve_va);
+    host_scratch_va_bytes_ = reserve_va;
+    host_scratch_granules_.assign(reserve_va / gran, 0);
   }
   const size_t old_g = host_scratch_mapped_bytes_ / gran;
   const size_t new_g = want / gran;

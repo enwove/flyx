@@ -31,12 +31,6 @@ bool has_paged_feature_taps(const flyx_bmodel* m) {
   return false;
 }
 
-void bind_paged_rows(flyx_bmodel* /*m*/) {
-  // Row results are transient activations produced during a prefill pass (no load-time contents to copy into
-  // resident pins; PagedRuntime already maps/pins any Keep::resident row_result objects at load_plan, and
-  // regions/paged_row_banks.cpp resolves resident fixed VAs and streamed arena addresses at every step).
-}
-
 float* resolve_live_row_ptr(const ObjectTable& objs, int tid, size_t slice_offset_bytes, size_t slice_bytes,
                             const char* role) {
   if (tid < 0) {
