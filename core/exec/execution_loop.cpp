@@ -56,6 +56,12 @@ AllocateRequest allocate_request(const LoopContext& ctx, const interfaces::Bound
   areq.include_lent_in_arena = state.include_lent_in_arena;
   areq.build_manifest = std::move(build);
   areq.budget_for_shape = ctx.budget_for_shape;
+  // Decode (phase 1) skips budget_for_shape on the steady path, so forward the steady decode ceiling to trim any
+  // transient phase-0 pool growth back to steady budget. Prefill (phase 0) queries budget_for_shape for its exact
+  // winning pass shape instead of using the full-prompt pass-by-pass snapshot budget.
+  if (plan && plan->phase == 1 && state.budgets.device_bytes > 0) {
+    areq.device_budget_ceiling_bytes = state.budgets.device_bytes;
+  }
   return areq;
 }
 

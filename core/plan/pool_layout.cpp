@@ -288,7 +288,8 @@ PoolLayout update_pool_layout(const ResourceManifest& m, const PoolLayoutRequest
 }
 
 PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLayoutRequest& req, uint64_t arena_bytes,
-                                        const PoolLayout* decode_layout) {
+                                        const PoolLayout* decode_layout, uint64_t ceiling_bytes,
+                                        uint64_t hard_ceiling_bytes) {
   PoolLayout out;
   std::vector<PackEntry> entries;
   if (std::string err = collect_entries(m, req, &out.fixed_objects, &entries); !err.empty()) return refused(err);
@@ -296,25 +297,30 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
 
   const uint64_t align = req.alignment;
   const uint64_t floor = align_up(arena_bytes, align);
-  std::vector<PoolSlotLayout> placed;
-  std::vector<PackEntry> to_place;
-  placed.reserve(entries.size());
+  const uint64_t eff_hard = hard_ceiling_bytes;
+  std::vector<PoolSlotLayout> stationary;
+  std::vector<PackEntry> displaced;
+  stationary.reserve(entries.size());
   for (const PackEntry& e : entries) {
     const uint64_t bytes = m.objects[size_t(e.id)].bytes;
     if (decode_layout && decode_layout->valid) {
       if (const PoolSlotLayout* s = decode_layout->find(e.id);
-          s && s->bytes == bytes && s->offset >= floor && (s->offset % align) == 0) {
-        placed.push_back({e.id, s->offset, bytes, s->dual_copy});
+          s && s->bytes == bytes && s->offset >= floor && (s->offset % align) == 0 &&
+          (eff_hard == 0 || s->offset + bytes <= eff_hard)) {
+        stationary.push_back({e.id, s->offset, bytes, s->dual_copy});
         continue;
       }
     }
-    to_place.push_back(e);
+    displaced.push_back(e);
   }
+  std::sort(stationary.begin(), stationary.end(),
+            [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
 
-  auto build_occ = [&](bool include_decode) {
+  std::vector<PoolSlotLayout> placed = stationary;
+  auto build_occ = [&](const std::vector<PoolSlotLayout>& cur, bool include_decode) {
     std::vector<std::pair<uint64_t, uint64_t>> occ;
-    occ.reserve(placed.size() + (include_decode && decode_layout ? decode_layout->slots.size() : 0));
-    for (const PoolSlotLayout& s : placed) occ.push_back({s.offset, s.offset + s.bytes});
+    occ.reserve(cur.size() + (include_decode && decode_layout ? decode_layout->slots.size() : 0));
+    for (const PoolSlotLayout& s : cur) occ.push_back({s.offset, s.offset + s.bytes});
     if (include_decode && decode_layout && decode_layout->valid) {
       for (const PoolSlotLayout& s : decode_layout->slots) {
         if (s.offset + s.bytes > floor) occ.push_back({s.offset, s.offset + s.bytes});
@@ -333,13 +339,13 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
   };
 
   const uint64_t dec_end = (decode_layout && decode_layout->valid) ? decode_layout->end_bytes : 0;
-  for (const PackEntry& e : to_place) {
+  for (const PackEntry& e : displaced) {
     const uint64_t bytes = m.objects[size_t(e.id)].bytes;
     uint64_t chosen = UINT64_MAX;
     // Prefer a free gap in [floor, dec_end) disjoint from surviving decode slots so prefill never unnecessarily
     // clobbers a warm decode weight without growing the pool past dec_end.
     if (dec_end > floor) {
-      const auto avoid_gaps = free_gaps(build_occ(/*include_decode=*/true), floor, dec_end, align);
+      const auto avoid_gaps = free_gaps(build_occ(placed, /*include_decode=*/true), floor, dec_end, align);
       for (const auto& [lo, hi] : avoid_gaps) {
         if (hi - lo >= bytes) {
           chosen = lo;
@@ -348,7 +354,7 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
       }
     }
     if (chosen == UINT64_MAX) {
-      const auto occ = build_occ(/*include_decode=*/false);
+      const auto occ = build_occ(placed, /*include_decode=*/false);
       uint64_t cursor = floor;
       for (const auto& [lo, hi] : occ) {
         if (hi <= cursor) continue;
@@ -363,8 +369,126 @@ PoolLayout build_prefill_resident_slots(const ResourceManifest& m, const PoolLay
 
   std::sort(placed.begin(), placed.end(),
             [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
+  uint64_t end_b = placed.empty() ? 0 : (placed.back().offset + placed.back().bytes);
+
+  // If appending a large displaced object (e.g., head on a short prompt) overflowed `ceiling_bytes`, slide the
+  // minimum lowest stationary prefix above `floor` into interior holes inside [floor, ceiling) via largest-first
+  // best-fit, stepping up slightly within `eff_hard` if a sub-slot fragmentation sliver blocks an exact fit.
+  if (ceiling_bytes > 0 && end_b > ceiling_bytes) {
+    auto try_fit_ceiling = [&](const std::vector<PoolSlotLayout>& kept_slots, std::vector<int> ids, uint64_t ceil,
+                               std::vector<PoolSlotLayout>* merged_out) -> bool {
+      auto gaps = free_gaps(build_occ(kept_slots, /*include_decode=*/false), floor, ceil, align);
+      std::sort(ids.begin(), ids.end(), [&](int a, int b) {
+        const uint64_t ba = m.objects[size_t(a)].bytes, bb = m.objects[size_t(b)].bytes;
+        return ba != bb ? ba > bb : a < b;
+      });
+      std::vector<PoolSlotLayout> added;
+      added.reserve(ids.size());
+      for (int id : ids) {
+        const uint64_t bytes = m.objects[size_t(id)].bytes;
+        size_t best = gaps.size();
+        uint64_t best_len = UINT64_MAX;
+        for (size_t gi = 0; gi < gaps.size(); ++gi) {
+          const uint64_t len = gaps[gi].second - gaps[gi].first;
+          if (len >= bytes && len < best_len) {
+            best = gi;
+            best_len = len;
+          }
+        }
+        if (best == gaps.size()) return false;
+        const uint64_t off = gaps[best].first;
+        added.push_back({id, off, bytes, false});
+        const uint64_t next_lo = align_up(off + bytes, align);
+        if (next_lo < gaps[best].second) gaps[best].first = next_lo;
+        else gaps.erase(gaps.begin() + ptrdiff_t(best));
+      }
+      merged_out->clear();
+      merged_out->reserve(kept_slots.size() + added.size());
+      merged_out->insert(merged_out->end(), kept_slots.begin(), kept_slots.end());
+      merged_out->insert(merged_out->end(), added.begin(), added.end());
+      std::sort(merged_out->begin(), merged_out->end(),
+                [](const PoolSlotLayout& a, const PoolSlotLayout& b) { return a.offset < b.offset; });
+      return true;
+    };
+
+    auto try_slide_under = [&](uint64_t ceil, std::vector<PoolSlotLayout>* out_slots) -> bool {
+      std::vector<int> to_fit;
+      to_fit.reserve(displaced.size() + 64);
+      uint64_t front_need = 0;
+      for (const PackEntry& e : displaced) {
+        to_fit.push_back(e.id);
+        front_need += align_up(m.objects[size_t(e.id)].bytes, align);
+      }
+      if (try_fit_ceiling(stationary, to_fit, ceil, out_slots)) return true;
+      if (stationary.empty()) return false;
+      // Slide lowest stationary slots past [floor, floor + front_need) so displaced large weights (e.g., drafter +
+      // head on short prompts) open a contiguous front span while displaced small experts settle into interior holes.
+      constexpr uint64_t kLargeNonExpertBytes = uint64_t(4) << 20;
+      constexpr uint64_t kLargeAnyBytes = uint64_t(16) << 20;
+      size_t drop_n = 0;
+      while (drop_n < stationary.size() && stationary[drop_n].offset < floor + front_need) {
+        const int sid = stationary[drop_n].object_id;
+        const ResourceObject& so = m.objects[size_t(sid)];
+        const uint64_t sb = align_up(so.bytes, align);
+        to_fit.push_back(sid);
+        if (sb >= kLargeAnyBytes || (so.kind != ObjectKind::expert_group && sb >= kLargeNonExpertBytes)) {
+          front_need += sb;
+        }
+        ++drop_n;
+      }
+      if (drop_n == 0) return false;
+      std::vector<PoolSlotLayout> tail_kept(stationary.begin() + ptrdiff_t(drop_n), stationary.end());
+      if (try_fit_ceiling(tail_kept, to_fit, ceil, out_slots)) return true;
+      // If interior holes still straddle slightly, slide up to 32 additional lowest stationary slots.
+      for (size_t extra = 0; extra < 32 && drop_n < stationary.size(); ++extra, ++drop_n) {
+        to_fit.push_back(stationary[drop_n].object_id);
+        tail_kept.assign(stationary.begin() + ptrdiff_t(drop_n + 1), stationary.end());
+        if (try_fit_ceiling(tail_kept, to_fit, ceil, out_slots)) return true;
+      }
+      return false;
+    };
+
+    std::vector<uint64_t> cand_ceils;
+    auto push_ceil = [&](uint64_t c) {
+      if (eff_hard > 0 && c > eff_hard) c = eff_hard;
+      if (c > 0 && (cand_ceils.empty() || c > cand_ceils.back())) cand_ceils.push_back(c);
+    };
+    push_ceil(ceiling_bytes);
+    for (uint64_t pad : {uint64_t(4) << 20, uint64_t(16) << 20, uint64_t(64) << 20}) {
+      if (ceiling_bytes <= UINT64_MAX - pad) push_ceil(ceiling_bytes + pad);
+    }
+    if (eff_hard > 0) push_ceil(eff_hard);
+
+    std::vector<PoolSlotLayout> fitted;
+    for (uint64_t cand : cand_ceils) {
+      if (try_slide_under(cand, &fitted)) {
+        placed = std::move(fitted);
+        end_b = placed.empty() ? 0 : (placed.back().offset + placed.back().bytes);
+        break;
+      }
+    }
+  }
+
+  // Only perform a full dense watermark repack when the layout still violates the hard VRAM ceiling.
+  if (eff_hard > 0 && end_b > eff_hard) {
+    std::vector<PoolSlotLayout> dense;
+    dense.reserve(entries.size());
+    uint64_t cursor = floor;
+    for (const PackEntry& e : entries) {
+      const uint64_t bytes = m.objects[size_t(e.id)].bytes;
+      const uint64_t off = align_up(cursor, align);
+      if (off < cursor || off + bytes < off) return refused("the prefill pool layout overflows 64-bit offsets");
+      dense.push_back({e.id, off, bytes, false});
+      cursor = off + bytes;
+    }
+    if (cursor < end_b) {
+      placed = std::move(dense);
+      end_b = cursor;
+    }
+  }
+
   out.slots = std::move(placed);
-  out.end_bytes = out.slots.empty() ? 0 : (out.slots.back().offset + out.slots.back().bytes);
+  out.end_bytes = end_b;
   return out;
 }
 

@@ -657,11 +657,11 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
       }
     }
     plan::PoolLayout active_pool_layout;
+    const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
+    const uint64_t prev_end = std::max(cur_decode_layout.end_bytes, decode_pool_end_bytes_);
+    const uint64_t prev_ceil = prev_end > 0 ? (((prev_end + gran - 1) / gran) * gran) : 0;
+    const uint64_t pack_ceil = packable_sum > 0 ? (((packable_sum + gran - 1) / gran) * gran) : 0;
     if (p.phase == 1) {
-      const uint64_t gran = ckey.granule_bytes > 0 ? ckey.granule_bytes : (2ull << 20);
-      const uint64_t prev_end = std::max(cur_decode_layout.end_bytes, decode_pool_end_bytes_);
-      const uint64_t prev_ceil = prev_end > 0 ? (((prev_end + gran - 1) / gran) * gran) : 0;
-      const uint64_t pack_ceil = packable_sum > 0 ? (((packable_sum + gran - 1) / gran) * gran) : 0;
       active_pool_layout = cur_decode_layout.slots.empty()
                                ? plan::build_pool_layout(manifest, lreq)
                                : plan::update_pool_layout(manifest, lreq, &cur_decode_layout,
@@ -683,8 +683,36 @@ PreparedExecution PlanAllocator::prepare(const AllocateRequest& req) {
         }
       }
     } else {
+      const uint64_t floor_aligned =
+          (arena_plan.arena_bytes + plan::kPoolSlotAlignment - 1) & ~(plan::kPoolSlotAlignment - 1);
+      const uint64_t min_prefill_ceil =
+          ((floor_aligned + packable_sum + gran - 1) / gran) * gran;
+      uint64_t soft_ceil = std::max(prev_ceil, min_prefill_ceil);
+      uint64_t hard_ceil = soft_ceil;
+      uint64_t dev_cap = (prefetched_budget && prefetched_budget->device_bytes > 0) ? prefetched_budget->device_bytes : 0;
+      if (dev_cap == 0 && req.device_budget_ceiling_bytes > 0) {
+        dev_cap = req.device_budget_ceiling_bytes;
+      }
+      if (dev_cap > 0) {
+        // prefetched_budget->device_bytes already deducts session KV/state pool demand via kv_pool_usage; only
+        // subtract non-KV fixed-VA objects. Never pull hard_ceil below soft_ceil (>= prev_ceil): [0, prev_ceil)
+        // is already mapped for decode, and pulling top-of-pool weights down into retired prefill slots saves 0
+        // pool bytes while clobbering async-eviction slots and adding round-trip relocations.
+        uint64_t non_kv_fixed_sum = 0;
+        for (const auto& o : manifest.objects) {
+          const size_t id = size_t(o.id);
+          if (id < lreq.fixed_va.size() && lreq.fixed_va[id] != 0 && o.bytes > 0 &&
+              !plan::pool_layout_fixed_kind(o.kind)) {
+            non_kv_fixed_sum += ((o.bytes + gran - 1) / gran) * gran;
+          }
+        }
+        const uint64_t avail_pool =
+            (dev_cap > non_kv_fixed_sum) ? (((dev_cap - non_kv_fixed_sum) / gran) * gran) : 0;
+        hard_ceil = std::max(soft_ceil, avail_pool);
+      }
       active_pool_layout = plan::build_prefill_resident_slots(
-          manifest, lreq, arena_plan.arena_bytes, cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout);
+          manifest, lreq, arena_plan.arena_bytes, cur_decode_layout.slots.empty() ? nullptr : &cur_decode_layout,
+          soft_ceil, hard_ceil);
     }
     if (!active_pool_layout.valid) {
       out.failure = PrepareFailure::rejected;
