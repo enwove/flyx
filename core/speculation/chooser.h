@@ -279,7 +279,10 @@ class RoundChooser {
   class Priced final : public RoundCostModel {
    public:
     double cost(size_t round, int context) const override;
-    bool learned(size_t round) const override { return !engine || engine->learned(round); }
+    // A drafter's chains within its device-side adaptive stopper's reach run inside the adaptive round graph and
+    // teach the stopper their bucket costs online, so the controller need not force fixed-width wider_probe rounds
+    // (which would capture extra fixed CUDA graphs) for them while adaptive stopping is active.
+    bool learned(size_t round) const override;
     double unscaled(size_t round, int context) const;  // the engine's (or the load's) cost
     const RoundCostModel* engine = nullptr;           // null: the load's timings below
     const std::vector<double>* load = nullptr;
@@ -287,6 +290,7 @@ class RoundChooser {
     int at = 0;
     const std::vector<int>* drafters = nullptr;
     const std::vector<int>* trunks = nullptr;
+    const RoundChooser* owner = nullptr;
     std::vector<double> scale;  // per drafter
   };
   Priced priced_;

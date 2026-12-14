@@ -32,6 +32,7 @@ void RoundChooser::configure(const std::vector<int>* widths, const std::vector<i
   priced_.at = cost_at;
   priced_.drafters = drafters;
   priced_.trunks = trunks;
+  priced_.owner = this;
   priced_.scale.assign(size_t(n_drafters), 1.0);
   ratio_sum_.assign(size_t(n_drafters), 0.0);
   ratio_n_.assign(size_t(n_drafters), 0.0);
@@ -167,6 +168,18 @@ double RoundChooser::Priced::cost(size_t round, int context) const {
   const int d = (*drafters)[round];
   const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
   return unscaled(round, context) * (chain && size_t(d) < scale.size() ? scale[size_t(d)] : 1.0);
+}
+
+bool RoundChooser::Priced::learned(size_t round) const {
+  if (!engine || engine->learned(round)) return true;
+  if (owner && owner->adaptive_on_ && drafters && owner->widths_ && round < drafters->size() &&
+      round < owner->widths_->size()) {
+    const int d = (*drafters)[round];
+    const bool chain = d >= 0 && !(trunks && (*trunks)[round] != 0);
+    if (chain && owner->adaptive_for(d) && (*owner->widths_)[round] <= owner->stoppers_[size_t(d)].max_width())
+      return true;
+  }
+  return false;
 }
 
 bool RoundChooser::looks_up(size_t context) const {

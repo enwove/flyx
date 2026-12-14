@@ -1628,5 +1628,68 @@ int main() {
           "a block drafter's adaptive round measures a fixed plan only at its full width");
   }
 
+  // While a drafter's device-side adaptive stopper is active, unlearned wider chains within its reach
+  // (<= max_width()) do not trigger forced fixed-width wider_probe rounds (which would drop out of the adaptive
+  // CUDA graph and capture extra fixed graphs); once device stopping is off, wider_probe still runs as before,
+  // and chains wider than max_width() remain eligible for wider_probe.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7, 15};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0, 0};
+    // Steep unlearned prior so controller prefers w=1 initially, while w=2..7 stay unlearned in RoundCosts.
+    const std::vector<double> costs = {6.0, 7.5, 13.0, 18.0, 28.0, 38.0, 78.0};
+    const std::vector<int> lk_widths = {};
+    const std::vector<std::vector<int>> cps = {{0, 1, 2, 3, 5, 7}};
+    const std::vector<int> narrower = {-1, -1, 1, 2, 3, 4, 5};
+    RoundCosts engine;
+    engine.reset(costs, nullptr, 64, &narrower);
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine);
+    rc.begin(false, true, true);
+    std::vector<int32_t> text = range(1, 4096);
+    int non_adaptive = 0;
+    for (int i = 0; i < 60; ++i) {
+      const RoundChoice r = rc.next(text, 0);
+      if (!r.adaptive) ++non_adaptive;
+      text.push_back(7);
+      text.push_back(8);
+      // Simulate block drafter stopping at checkpoint 1 (never teaches RoundCosts::learned for w=2..7).
+      rc.result(r, true, 1, text, 0, true, 0, r.adaptive ? 1 : -1, nullptr, nullptr, 8.0, false);
+    }
+    check(non_adaptive == 0, "adaptive active: no forced fixed wider_probe rounds within stopper reach (" +
+                                 std::to_string(non_adaptive) + " non-adaptive of 60)");
+    // Disabling device stopping re-enables wider_probe for unlearned fixed widths.
+    rc.stops_on_device(0, false);
+    bool probed_w2 = false;
+    for (int i = 0; i < 32; ++i) {
+      const RoundChoice r = rc.next(text, 0);
+      if (!r.adaptive && r.width == 2) probed_w2 = true;
+      text.push_back(7);
+      text.push_back(8);
+      rc.result(r, true, std::min(1, r.width), text, 0, true);
+    }
+    check(probed_w2, "stops_on_device(false): wider_probe still probes unlearned wider fixed chain (w=2)");
+
+    // Widths past max_width() (w=15 > 7) still trigger wider_probe when best is w=7 with high acceptance.
+    // Alternate acc=7 (even rounds: tests & accepts pos 6, advancing rounds_[0][6]) and acc=4 (odd rounds: resets
+    // run_drafter_ to -1), so any w=15 choice on an even round comes strictly from wider_probe, not run widening.
+    const std::vector<double> flat_costs = {6.0, 7.0, 8.0, 9.0, 10.5, 11.5, 40.0};
+    RoundCosts engine2;
+    engine2.reset(flat_costs, nullptr, 64, &narrower);
+    RoundChooser rc2;
+    rc2.configure(&widths, &drafters, &flat_costs, &lk_widths, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine2);
+    rc2.begin(false, true, true);
+    std::vector<int32_t> text2 = range(1, 4096);
+    bool probed_w15 = false;
+    for (int i = 0; i < 40; ++i) {
+      const RoundChoice r = rc2.next(text2, 0);
+      if (i % 2 == 0 && !r.adaptive && r.width == 15) probed_w15 = true;
+      const int use_acc = (i % 2 == 0) ? 7 : 4;
+      for (int t = 0; t <= use_acc; ++t) text2.push_back(7);
+      rc2.result(r, true, std::min(use_acc, r.width), text2, 0, true, 0, r.adaptive ? 7 : -1, nullptr, nullptr, 11.5,
+                 false);
+    }
+    check(probed_w15, "widths past stopper max_width() (w=15 > 7) remain eligible for wider_probe");
+  }
+
   return flyx::test::finish("chooser_test");
 }
