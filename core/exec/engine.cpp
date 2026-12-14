@@ -43,6 +43,7 @@
 #include "core/os/os.h"
 #include "core/os/path.h"
 #include "core/plan/budget.h"
+#include "core/plan/decode_round_cost.h"
 #include "core/plan/joint_fit.h"
 #include "core/plan/pageable_stage.h"
 #include "core/plan/pass_width.h"
@@ -732,79 +733,29 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
     }
   }
 
-  // Per-physical-layer residency summary from solved decode layout (index 0 = embed, 1..L = layers, L+1 = head).
-  const auto layer_info = [&](int phys_layer, bool* dense_gpu, int* res_experts, bool* cold_cpu) {
-    *dense_gpu = true;
-    *res_experts = 0;
-    *cold_cpu = false;
-    const size_t idx = size_t(phys_layer + 1);
-    if (decode_plan.ok && phys_layer >= 0 && idx < decode_plan.layers.size()) {
-      *dense_gpu = decode_plan.layers[idx].dense_on_device;
-      *res_experts = decode_plan.layers[idx].resident_experts;
-      *cold_cpu = decode_plan.layers[idx].cold_on_cpu;
-    } else if (phys_layer >= 0 && idx < default_resource_layers_.size()) {
-      *dense_gpu = default_resource_layers_[idx].dense_on_device;
-      *res_experts = default_resource_layers_[idx].resident_experts;
-    }
-  };
-
+  // The target's share of a round: the decode placement's layers priced as the planner prices them
+  // (plan::price_decode_round: heat-skewed distinct expert reads, the CPU/GPU split's overlap, native sparse K/V).
+  // Without a restarting drafter (can_seed_rounds excludes restarting drafters), round_ms_per_token_ stays 0.0 to
+  // match time_load_rounds()'s contract; RoundCosts::observe() learns any context growth online.
   const double hbm_bpms = std::max(hardware_speeds_.gpu_hbm_bytes_per_ms, 50.0e6);
-  const double mapped_bpms = std::max(hardware_speeds_.mapped_read_bytes_per_ms(), 1.0e6);
-  const double cpu_bpms = std::max(hardware_speeds_.cpu_cold_bytes_per_ms, mapped_bpms);
   const double launch_ms = std::max(hardware_speeds_.gpu_launch_overhead_ms, 0.002);
-
-  double active_dec_1 = 0.0, flops_per_row = 0.0;
-  if (step_work_model_) step_work_model_->model_summary(&active_dec_1, &flops_per_row, nullptr);
-  const double kv_64 = step_work_model_ ? step_work_model_->decode_kv_read_bytes(64) : 0.0;
-  const double kv_1064 = step_work_model_ ? step_work_model_->decode_kv_read_bytes(1064) : 0.0;
-  const double kv_per_tok_bytes = std::max(0.0, (kv_1064 - kv_64) / 1000.0);
-
-  auto predict_target_ms = [&](int verify_rows) -> double {
+  plan::DecodeRoundModel round_model;
+  round_model.manifest = decode_plan.manifest ? decode_plan.manifest.get() : &manifest;
+  if (decode_plan.ok && round_model.manifest == decode_plan.manifest.get()) {
+    round_model.walk = &decode_plan.walk_plan;
+    round_model.locations = &decode_plan.object_locations;
+  }
+  if (step_work_model_) round_model.estimate = step_work_model_->make_planner_callback();
+  round_model.heat = &expert_heat_;
+  round_model.speeds = &hardware_speeds_;
+  std::map<int, double> target_prices;  // by verified rows
+  const auto target = [&](int verify_rows) -> double {
     const int r = std::max(1, verify_rows);
-    double hbm_bytes = kv_64;
-    double cold_ms = 0.0;
-    double flops = 0.0;
-    int launches = 2;  // embed + head
-    if (step_work_model_ && !step_work_model_->visits().empty()) {
-      for (const auto& g : step_work_model_->visits()) {
-        bool dense_gpu = true;
-        int res_exp = g.moe_n_experts;
-        bool cold_cpu = false;
-        layer_info(g.physical_layer, &dense_gpu, &res_exp, &cold_cpu);
-        launches += std::max(1, g.dense_launches);
-        flops += double(r) * (g.dense_flops_per_row + g.moe_router_and_shared_flops_per_row);
-        if (dense_gpu) {
-          hbm_bytes += g.dense_weight_bytes + g.moe_router_and_shared_bytes;
-        } else {
-          cold_ms += (g.dense_weight_bytes + g.moe_router_and_shared_bytes) / mapped_bpms;
-        }
-        if (g.has_moe && g.moe_n_experts > 0) {
-          const int clamped_res = std::clamp(res_exp, 0, g.moe_n_experts);
-          const double touch_share =
-              interfaces::op_sizing::expected_expert_touch_share(r, g.moe_top_k, g.moe_n_experts);
-          const double touched_bytes = g.moe_total_weight_bytes * touch_share;
-          const double res_frac = double(clamped_res) / double(g.moe_n_experts);
-          hbm_bytes += touched_bytes * res_frac;
-          const double cold_bytes = touched_bytes * (1.0 - res_frac);
-          if (cold_bytes > 0.0) {
-            const double cold_rate = cold_cpu ? std::max(mapped_bpms, cpu_bpms) : mapped_bpms;
-            cold_ms += cold_bytes / cold_rate;
-          }
-          flops += double(r) * double(g.moe_top_k) * g.moe_flops_per_route;
-          launches += 4;
-        }
-      }
-      // Head weights read once per round (active_dec_1 already includes head; approximate head from manifest).
-      for (const auto& o : manifest.objects) {
-        if (o.kind == interfaces::ObjectKind::head_weights) hbm_bytes += double(o.bytes);
-      }
-    } else {
-      hbm_bytes += active_dec_1;
-      flops += double(r) * flops_per_row;
-    }
-    const double eff_flops = std::max(hardware_speeds_.effective_flops_per_ms(r), 1.0e9);
-    const double gpu_ms = std::max(hbm_bytes / hbm_bpms, flops / eff_flops);
-    return std::max(0.05, gpu_ms + cold_ms + double(launches) * launch_ms);
+    if (const auto it = target_prices.find(r); it != target_prices.end()) return it->second;
+    double ms = 0.05;
+    const plan::DecodeRoundPrice near = plan::price_decode_round(round_model, r, round_ms_at_);
+    if (near.ok) ms = std::max(0.05, near.ms);
+    return target_prices.emplace(r, ms).first->second;
   };
 
   auto predict_draft_ms = [&](int drafter_idx, int width) -> double {
@@ -816,24 +767,15 @@ bool Engine::seed_unified_round_costs(const plan::UnifiedPlan& decode_plan, cons
     return seq ? double(width) * step_ms : (step_ms * (1.0 + 0.04 * double(width)));
   };
 
-  bool restarting = false;
-  for (size_t i = 0; i < n_plans; ++i)
-    restarting = restarting || (plans_.drafters[i] >= 0 && plans_.widths[i] == 0);
   for (size_t i = 0; i < n_plans; ++i) {
     const int w = plans_.widths[i];
-    const int d = plans_.drafters[i];
-    const int verify_rows = std::max(1, w + 1);
-    const double ms = predict_target_ms(verify_rows) + predict_draft_ms(d, w);
-    round_ms_[i] = std::max(0.05, ms);
+    round_ms_[i] = std::max(0.05, target(w + 1) + predict_draft_ms(plans_.drafters[i], w));
     round_timed_[i] = true;
-    round_ms_per_token_[i] =
-        restarting ? (kv_per_tok_bytes / hbm_bpms) * (1.0 + 0.15 * double(std::max(0, verify_rows - 1))) : 0.0;
   }
 
   lookup_ms_.assign(plans_.given_widths.size(), 0.0);
   for (size_t k = 0; k < plans_.given_widths.size(); ++k) {
-    const int verify_rows = std::max(1, plans_.given_widths[k] + 1);
-    lookup_ms_[k] = std::max(0.05, predict_target_ms(verify_rows));
+    lookup_ms_[k] = target(plans_.given_widths[k] + 1);
     if (k > 0 && lookup_ms_[k] <= lookup_ms_[k - 1]) lookup_ms_[k] = lookup_ms_[k - 1] + 0.05;
   }
 

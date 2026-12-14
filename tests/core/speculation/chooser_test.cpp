@@ -20,6 +20,7 @@
 
 #include "core/speculation/batch_schedule.h"
 #include "core/speculation/chooser.h"
+#include "core/speculation/round_costs.h"
 #include "nlohmann/json.hpp"
 #include "tests/common/check.h"
 
@@ -1447,6 +1448,101 @@ int main() {
     const int pays = run(3, 3, 28.0, 400, 300, &late, &fixed);
     check(pays == 400, "adaptive rounds of 4 tokens in 28 ms (priced at 22.8): the adaptive round every round (" +
                            std::to_string(pays) + " of 400)");
+  }
+
+  // A session whose device cannot stop a drafter's adaptive round (seq_stops_on_device 0: a PLE store's host calls,
+  // pageable K/V, no graphs): no adaptive round is chosen or offered, the controller's fixed widths run in its place;
+  // told it can again, the adaptive round comes back.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0};
+    const std::vector<double> costs = {10.0, 10.5, 11.0, 12.0};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 3, 7}};
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+    rc.begin(false, true, true);
+    check(rc.next({}, 0).adaptive, "stops on the device: the adaptive round");
+    rc.stops_on_device(0, false);
+    bool any_adaptive = false, drafted = false;
+    std::vector<int32_t> text = range(1, 64);
+    for (int i = 0; i < 40; ++i) {
+      std::vector<RoundCandidate> cands;
+      rc.candidates(text, 0, &cands);
+      for (const RoundCandidate& c : cands) any_adaptive = any_adaptive || c.choice.adaptive;
+      const RoundChoice r = rc.next(text, 0);
+      any_adaptive = any_adaptive || r.adaptive;
+      drafted = drafted || (r.drafter == 0 && r.width > 0);
+      for (int t = 0; t <= r.width; ++t) text.push_back(7);
+      rc.result(r, true, r.width, text, 0, true);
+    }
+    check(!any_adaptive && drafted, "cannot stop on the device: fixed widths only, the drafter's among them");
+    rc.stops_on_device(0, true);
+    check(rc.next(text, 0).adaptive, "  told it can again: the adaptive round");
+  }
+
+  // The stopper prices its checkpoints at the engine's live costs (RoundCosts at the round's context), keeping what
+  // it learned; the stopper is fed a round's real time.
+  {
+    const std::vector<int> widths = {0, 1, 3, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0};
+    const std::vector<double> costs = {10.0, 10.5, 11.0, 12.0};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 3, 7}};
+    const std::vector<int> narrower = {-1, -1, 1, 2};
+    RoundCosts engine;
+    engine.reset(costs, nullptr, 64, &narrower);
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps, nullptr, 64, nullptr, &engine);
+    rc.begin(false, true, true);
+    const flyx_stop_policy before = *rc.stop_policy(0);
+    for (int k = 0; k < 60; ++k) {
+      engine.observe(0, 64, 8.0);
+      engine.observe(2, 64, 20.0);
+    }
+    const flyx_stop_policy* live = rc.stop_policy_at(0, 64);
+    check(live && std::fabs(live->costs[1] - float(engine.cost(2, 64))) < 1e-3f &&
+              std::fabs(live->costs[2] - float(engine.cost(3, 64))) < 1e-3f,
+          "stop_policy_at: the checkpoints at the engine's learned costs (" + std::to_string(live->costs[1]) + " ms " +
+              "for 3 drafts, " + std::to_string(engine.cost(2, 64)) + " learned)");
+    check(std::memcmp(before.p_pos, live->p_pos, sizeof before.p_pos) == 0 && before.lambda == live->lambda &&
+              before.w_bias == live->w_bias,
+          "  what the stopper learned kept");
+    const RoundChoice ad = rc.next(range(1, 64), 0);
+    const float lam = rc.stop_policy(0)->lambda;
+    rc.result(ad, true, 3, range(1, 68), 0, true, 0, 3, nullptr, nullptr, 25.0, true);
+    check(ad.adaptive && std::fabs(rc.stop_policy(0)->lambda - (0.9f * lam + 0.1f * float(4.0 / 25.0))) < 1e-6f,
+          "  an adaptive round's real time (25 ms) moves its lambda");
+  }
+
+  // An adaptive round whose time taught the engine's costs (costs_learned: a sequential drafter's, or a full-width
+  // parallel round) does not also scale the chooser's prices (Priced): counted once.  The costs of the Priced case
+  // above, rounds at 29 ms by the clock where the load priced them at 16.4: with the time already the engine's, the
+  // adaptive round every round, as with rounds the clock does not time.
+  {
+    const std::vector<int> widths = {0, 1, 2, 3, 5, 7};
+    const std::vector<int> drafters = {-1, 0, 0, 0, 0, 0};
+    const std::vector<double> costs = {12.7, 16.4, 20.3, 22.8, 29.3, 35.3};
+    const std::vector<int> lk = {};
+    const std::vector<std::vector<int>> cps = {{1, 2, 3, 5, 7}};
+    RoundChooser rc;
+    rc.configure(&widths, &drafters, &costs, &lk, nullptr, nullptr, &cps);
+    rc.begin(false, true, true);
+    std::vector<int32_t> text = range(1, 30000);
+    int adaptive = 0;
+    for (int i = 0, k = 0; i < 400; ++i) {
+      const RoundChoice r = rc.next(text, 0);
+      int accepted = 0;
+      if (r.adaptive) {
+        ++adaptive;
+        accepted = k++ % 3 < 2 ? 1 : 0;
+      }
+      for (int t = 0; t <= accepted; ++t) text.push_back(7);
+      rc.result(r, true, accepted, text, 0, true, 0, r.adaptive ? 1 : -1, nullptr, nullptr,
+                r.adaptive ? 29.0 : r.drafter < 0 ? 12.7 : 0.0, r.adaptive);
+    }
+    check(adaptive == 400, "adaptive rounds whose time the engine's costs learned: Priced unscaled, every round (" +
+                               std::to_string(adaptive) + " of 400)");
   }
 
   return flyx::test::finish("chooser_test");

@@ -236,6 +236,8 @@ flyx_add_unit_test(chooser_test core/speculation/chooser_test.cpp)
 flyx_add_unit_test(lookup_memory_test core/speculation/lookup_memory_test.cpp)
 flyx_add_unit_test(calibrate_test core/speculation/calibrate_test.cpp)
 flyx_add_unit_test(round_costs_test core/speculation/round_costs_test.cpp)
+flyx_add_unit_test(confidence_test core/speculation/confidence_test.cpp)
+flyx_add_unit_test(decode_round_cost_test core/plan/decode_round_cost_test.cpp)
 flyx_add_unit_test(thinking_budget_test core/exec/thinking_budget_test.cpp)
 # Only the chooser test needs the retired comparison harness.
 add_library(flyx_test_plan_shadow STATIC core/exec/plan_shadow.cpp)
@@ -682,6 +684,11 @@ add_test(NAME lookup_memory COMMAND lookup_memory_test)
 add_test(NAME round_costs_plausible COMMAND calibrate_test)
 # Round costs learned from the rounds read, and the controller choosing by them at the context (no model).
 add_test(NAME round_costs_learned COMMAND round_costs_test)
+# A drafter's stopping policy: live round costs in, what it learned kept, a round's real time its throughput (no model).
+add_test(NAME confidence_stopper COMMAND confidence_test)
+# A decode round's price over the decode placement, the planner's physics: routed experts by their heat, cold experts
+# on the CPU beside the GPU's, a native indexer's sparse K/V (no model, no GPU).
+add_test(NAME decode_round_cost COMMAND decode_round_cost_test)
 # A reply's thinking counted, and closed by the format's marker once the budget is spent (no model).
 add_test(NAME thinking_budget COMMAND thinking_budget_test)
 # The memory budget: a context the caller did not ask for shrinks to what fits (no model, no GPU).

@@ -39,6 +39,7 @@ void SpecController::reset(const std::vector<int>* widths, const std::vector<int
   bonus_at_n_.assign(rounds, {});
   tok_guess_.assign(rounds, 1.0);
   tree_idle_.assign(rounds, 0);
+  since_.assign(rounds, kWiderProbe);
   for (size_t i = 0; i < rounds; ++i) tok_guess_[i] = prior_tokens((*widths)[i]);
   if (!shared) {
     own_ = std::make_unique<SharedTokens>();
@@ -167,6 +168,21 @@ int SpecController::retry_round(size_t plain, int context, int max_width, bool a
   return probe >= 0 && retry_ms_ >= probe_ms - plain_ms ? probe : -1;
 }
 
+int SpecController::wider_probe(size_t best, int max_width) const {
+  const int d = (*drafters_)[best], w = (*widths_)[best];
+  if (!costs_ || d < 0 || w <= 0 || restarts(d) || is_tree(best)) return -1;
+  int wider = -1;
+  for (size_t i = 0; i < widths_->size(); ++i)
+    if ((*drafters_)[i] == d && !is_tree(i) && (*widths_)[i] > w && (*widths_)[i] <= max_width &&
+        (wider < 0 || (*widths_)[i] < (*widths_)[size_t(wider)]))
+      wider = static_cast<int>(i);
+  if (wider < 0 || costs_->learned(size_t(wider)) || since_[size_t(wider)] < kWiderProbe) return -1;
+  const int deepest = std::min(w, kPositions) - 1;
+  if (rounds_[size_t(d)][size_t(deepest)] < kWiderSeen || accept_[size_t(d)][size_t(deepest)] < kWiderAccept)
+    return -1;
+  return wider;
+}
+
 double SpecController::worst_probe(int d, size_t i, double ms_per_token, int context) const {
   return cost(size_t(warm_up_[size_t(d)]), context) + cost(i, context) - 2 * ms_per_token;
 }
@@ -265,6 +281,14 @@ int SpecController::preview(int context, int max_width, bool allow_trees, bool* 
         probe = static_cast<int>(i);
     if (probe >= 0) {
       best = probe;
+      retrying = true;  // the tree's turn: no wider chain this round
+      if (forced) *forced = true;
+    }
+  }
+  // A wider chain whose cost no round has taught yet, where the chosen chain's acceptance makes it worth reading.
+  if (!retrying && best >= 0) {
+    if (const int wider = wider_probe(size_t(best), max_width); wider >= 0) {
+      best = wider;
       if (forced) *forced = true;
     }
   }
@@ -306,8 +330,10 @@ void SpecController::commit(size_t round, int context) {
     if (it != untried_.end()) untried_.erase(it);
   }
   context_ = context;
-  for (size_t i = 0; i < widths_->size(); ++i)
+  for (size_t i = 0; i < widths_->size(); ++i) {
     if ((tree(i) || bare(i)) && (*drafters_)[i] == drafter) tree_idle_[i] = i == round ? 0 : tree_idle_[i] + 1;
+    since_[i] = i == round ? 0 : std::min(since_[i] + 1, kWiderProbe);
+  }
   for (int d = 0; d < static_cast<int>(idle_.size()); ++d) {
     if (restarts(d)) {
       // The engine's credit: a share of every round's time, within kCreditCap probes at their worst.

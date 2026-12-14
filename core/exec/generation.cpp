@@ -902,8 +902,10 @@ bool Generation::finish_prefill() {
                     g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
   const bool adaptive = e_->options().adaptive && !every_ && g_.accept_min_p <= 0.f && g_.accept_typical <= 0.f;
   rounds.begin(e_->options().lookup && !every_ && cycle.empty(), wide, adaptive);
+  sync_device_stops();
   in_flight_ = 0;
   read_ms_ = 0;
+  trace_read_ms_ = 0;
   launching_ = more;
   if (s_->disk_cache()) next_disk_stage_ = (int64_t(n_) / kAnchorTokens + 1) * kAnchorTokens;
   phase_ = Phase::kRounds;
@@ -925,8 +927,16 @@ static bool single_allowed_token(const std::vector<uint32_t>& mask, int32_t voca
   return found == 1;
 }
 
-void Generation::prepare_round(const RoundChoice& round, bool masked, bool again, flyx_gen_params* params,
+void Generation::sync_device_stops() {
+  RoundChooser& rounds = s_->rounds();
+  const size_t drafters = e_->adaptive_checkpoints().size();
+  for (size_t d = 0; d < drafters; ++d)
+    rounds.stops_on_device(static_cast<int>(d), e_->drafter_stops_on_device(s_->seq(), static_cast<int>(d)));
+}
+
+void Generation::prepare_round(RoundChoice* chosen, bool masked, bool again, flyx_gen_params* params,
                                flyx_plan** plan) {
+  const RoundChoice& round = *chosen;
   *params = g_;
   // A token the thinking budget writes whatever the model would choose (ThinkingBudget::imposed) is chosen under the
   // mask from the start, not chosen again after: where no round is in flight, so that the budget's state is the
@@ -955,22 +965,33 @@ void Generation::prepare_round(const RoundChoice& round, bool masked, bool again
     *plan = e_->lookup_plan(round.index);
     return;
   }
-  if (round.adaptive && !masked) {
-    if (flyx_plan* ap = e_->adaptive_plan(round.drafter)) {
-      if (const flyx_stop_policy* sp = s_->rounds().stop_policy(round.drafter)) {
+  if (round.adaptive) {
+    flyx_plan* ap = masked ? nullptr : e_->adaptive_plan(round.drafter);
+    if (ap && e_->seq_stops_on_device(s_->seq(), ap)) {
+      if (const flyx_stop_policy* sp =
+              s_->rounds().stop_policy_at(round.drafter, static_cast<int>(s_->tokens().size()))) {
         params->stop_policy = sp;
         *plan = ap;
         return;
       }
     }
+    // Nothing stops it on the device: the fixed round the choice names, and the round read as that round.
+    chosen->adaptive = false;
+    chosen->width = e_->widths()[round.index];
   }
   *plan = e_->round_plan(round.index);
 }
 
-bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
+bool Generation::launch(RoundChoice round, bool masked, bool again) {
   flyx_gen_params params{};
   flyx_plan* plan = nullptr;
-  prepare_round(round, masked, again, &params, &plan);
+  prepare_round(&round, masked, again, &params, &plan);
+  auto graph_captures = [&]() -> uint64_t {
+    if (!api_->graph_stats || !s_->seq()) return 0;
+    flyx_graph_stats gs{};
+    return api_->graph_stats(s_->seq(), &gs) == 0 ? gs.captured : 0;
+  };
+  const uint64_t captures_before = graph_captures();
   const double launching = os::now_ms();  // the launch's own time is the round's (a backend may run it there)
   int launch_rc = 0;
   {
@@ -1002,7 +1023,9 @@ bool Generation::launch(const RoundChoice& round, bool masked, bool again) {
     fail(std::string("launch: ") + api_->last_error(), true);
     return false;
   }
-  launch_ms_[in_flight_] = alone_ && !batched_ ? launching : kUntimed;
+  const bool captured_graph = graph_captures() != captures_before;
+  if (captured_graph) read_ms_ = 0;  // capture stalled this launch: neither the in-flight round nor this one is timed
+  launch_ms_[in_flight_] = alone_ && !batched_ && !captured_graph ? launching : kUntimed;
   launch_at_[in_flight_] = static_cast<int>(s_->tokens().size());
   launch_idle_[in_flight_] = in_flight_ == 0;
   launched_[in_flight_++] = round;
@@ -1030,8 +1053,9 @@ bool Generation::round_ready() const {
 bool Generation::next_round(NextRound* out) {
   if (!round_ready()) return false;
   (void)ensure_decode_resource_plan();
-  const RoundChoice round = s_->rounds().next(s_->tokens(), in_flight_);
-  prepare_round(round, every_, false, &out->g, &out->plan);
+  sync_device_stops();
+  RoundChoice round = s_->rounds().next(s_->tokens(), in_flight_);
+  prepare_round(&round, every_, false, &out->g, &out->plan);
   out->round = round;
   out->rows = round.width + 1;
   return true;
@@ -1045,6 +1069,7 @@ bool Generation::ensure_decode_resource_plan(std::string* err) {
 
 bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
   if (!round_ready()) return false;
+  sync_device_stops();
   s_->rounds().candidates(s_->tokens(), in_flight_, out);
   if (g_.accept_min_p > 0.f || g_.accept_typical > 0.f)
     for (auto& c : *out) c.batchable = false;  // relaxed acceptance runs alone (launch_batch)
@@ -1053,9 +1078,10 @@ bool Generation::round_candidates(std::vector<RoundCandidate>* out) {
 
 void Generation::commit_round(const RoundChoice& choice, NextRound* out) {
   s_->rounds().commit(choice, in_flight_);
-  prepare_round(choice, every_, false, &out->g, &out->plan);
-  out->round = choice;
-  out->rows = choice.width + 1;
+  RoundChoice round = choice;
+  prepare_round(&round, every_, false, &out->g, &out->plan);
+  out->round = round;
+  out->rows = round.width + 1;
 }
 
 bool Generation::round(bool wait, bool* busy) {
@@ -1089,6 +1115,7 @@ bool Generation::round(bool wait, bool* busy) {
   }
   // Rounds in flight (two, FLYX_MAX_IN_FLIGHT): the device runs round k + 1 while the host handles round k.
   bool launched = false;
+  if (!batched_ && round_ready()) sync_device_stops();
   while (!batched_ && round_ready()) {
     if (!launch(rounds.next(s_->tokens(), in_flight_), every_, false)) return false;
     launched = true;
@@ -1132,11 +1159,15 @@ bool Generation::round(bool wait, bool* busy) {
   // The clock's time for the round (0: it tells none): the fixed rounds' costs learn it, and the chooser holds a
   // drafter's adaptive rounds to plain decoding by it (RoundChooser::result).
   const double took = timed && unshared && r.n_tokens > 0 ? read_at - (behind ? read_ms_ : launched_at) : 0.0;
+  bool costs_learned = false;  // the time taught the engine's costs the plan it ran as (RoundChooser::result)
   if (took > 0 && ran >= 0 && was.measures_fixed_cost(e_->model(), r.n_drafts))
-    if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs())
+    if (RoundCosts* costs = was.lookup ? e_->lookup_costs() : e_->round_costs()) {
       costs->observe(size_t(ran), ran_at, took);
-  const double previous_read_ms = read_ms_ > 0 ? read_ms_ : decoding_ms_;
+      costs_learned = true;
+    }
+  const double previous_read_ms = trace_read_ms_ > 0 ? trace_read_ms_ : decoding_ms_;
   read_ms_ = read_at;
+  trace_read_ms_ = read_at;
   if (r.n_tokens > 0) {
     s_->record(r, was.lookup ? -1 : static_cast<int>(was.index));
     flyx_usage& u = result_.usage;
@@ -1176,7 +1207,7 @@ bool Generation::round(bool wait, bool* busy) {
            r.drafts[trunk_accepted] == r.tokens[trunk_accepted])
       ++trunk_accepted;
   rounds.result(was, r.n_tokens > 0, r.n_accepted, s_->tokens(), in_flight_, !finish_, trunk_accepted,
-                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took);
+                was.adaptive ? r.n_drafts : -1, r.draft_prob, r.draft_margin, took, costs_learned);
   if (finish_) return true;  // the reply has ended: the rounds still in flight are read, nothing more is shown
   const int bad = rejected(r, again);
   if (bad >= 0) return choose_again(r, bad);
@@ -1348,6 +1379,15 @@ bool Generation::unified_ensure_decode_home(std::string* err) {
   unified_decode_bucket_pos_ = live_pos;
   unified_decode_replan_at_ = dec_work.decode_replan_at();
   unified_replan_due_ = false;
+  if (!prep.allocated.already_active) {
+    // A real layout publish (e.g. mid-decode expert rebalance) stalled the stream and invalidated CUDA graphs; never
+    // bill the next round across it, and drop stale pre-rebalance observations so every width re-measures cleanly.
+    read_ms_ = 0;
+    if (e_->generations() <= 1 && result_.usage.rounds > 0) {
+      if (RoundCosts* costs = e_->round_costs()) costs->clear_observations();
+      if (RoundCosts* lcosts = e_->lookup_costs()) lcosts->clear_observations();
+    }
+  }
   if (e_->options().verbose && !prep.allocated.already_active) {
     int min_exp = INT32_MAX, max_exp = 0, dense_gpu = 0, n_layers = 0, cpu_cold_layers = 0;
     for (size_t li = 1; li + 1 < prep.plan.layers.size(); ++li) {

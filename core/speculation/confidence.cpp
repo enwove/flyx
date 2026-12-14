@@ -36,13 +36,8 @@ void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vec
   if (n < 2) return;
   policy_.enabled = 1;
   policy_.n_buckets = n;
-  for (int i = 0; i < n; ++i) {
-    policy_.widths[i] = widths[size_t(i)];
-    float c = static_cast<float>(costs_ms[size_t(i)] > 1e-6 ? costs_ms[size_t(i)] : plain_ms_);
-    // Monotonic sanitization: clock jitter on fast small models must never make incremental cost <= 0.
-    if (i > 0 && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
-    policy_.costs[i] = c;
-  }
+  for (int i = 0; i < n; ++i) policy_.widths[i] = widths[size_t(i)];
+  set_costs(costs_ms, n);
   policy_.w_bias = kInitBias;
   policy_.w_margin = kInitMargin;
   policy_.w_logit_p = kInitLogitP;
@@ -50,6 +45,22 @@ void ConfidenceStopper::configure(const std::vector<int>& widths, const std::vec
   h1_ = kInitH1;
   h2_ = kInitH2;
   init_rates();
+}
+
+void ConfidenceStopper::set_costs(const std::vector<double>& costs_ms, int n) {
+  for (int i = 0; i < n; ++i) {
+    const double ms = costs_ms[size_t(i)];
+    float c = static_cast<float>(ms > 1e-6 && std::isfinite(ms) ? ms : plain_ms_);
+    // Monotonic sanitization: clock jitter on fast small models must never make incremental cost <= 0.
+    if (i > 0 && c <= policy_.costs[i - 1]) c = policy_.costs[i - 1] + 1e-3f;
+    policy_.costs[i] = c;
+  }
+}
+
+void ConfidenceStopper::update_costs(const std::vector<double>& costs_ms, double plain_ms) {
+  if (!ready() || costs_ms.size() != size_t(policy_.n_buckets)) return;
+  if (plain_ms > 1e-6 && std::isfinite(plain_ms)) plain_ms_ = plain_ms;
+  set_costs(costs_ms, policy_.n_buckets);
 }
 
 void ConfidenceStopper::refresh_pos_probs() {

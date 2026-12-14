@@ -2601,8 +2601,9 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
             "hybrid pageable_kv=auto (pinned + pageable mix, plain+MTP, stage_window=64): identical tokens and logits");
     }
     // Adaptive stopping + pageable_kv=on: adaptive plans cannot put cudaLaunchHostFunc inside conditional IF graph
-    // bodies, so they must fall back cleanly to flat CUDA graphs (from_graph > 0, without_graph == 0) with exact bits.
-    // Also verify auto mode bounds both all-pinned adaptive graphs and all-pageable flat graphs in seq_size().
+    // bodies, so the session's rounds cannot stop on the device (seq_stops_on_device 0) and the engine launches fixed
+    // widths in the adaptive plan's place, each from its CUDA graph (from_graph > 0, without_graph == 0), exact bits.
+    // Also verify auto mode bounds both all-pinned adaptive graphs and all-pageable fixed rounds' graphs in seq_size().
     {
       auto ad_pin = make(model, backend, true, "mtp", true, narrow + ",pageable_kv=off", false, 512, -1, false, 0,
                          "strata:2", 0, 64, 1);
@@ -2626,7 +2627,7 @@ void strata_rounds(const std::string& model, const std::string& backend, const s
       flyx_graph_stats gs{};
       const bool has_gs = ad_pg->api()->graph_stats && ad_pg->api()->graph_stats(sg.seq(), &gs) == 0;
       check(tp.size() == size_t(N) && tg == tp && has_gs && gs.from_graph > 0 && gs.without_graph == 0,
-            "pageable_kv=on adaptive MTP: identical tokens to pinned and runs from flat CUDA graphs (" +
+            "pageable_kv=on adaptive MTP: identical tokens to pinned and fixed widths run from CUDA graphs (" +
                 std::to_string(gs.from_graph) + " from graph, " + std::to_string(gs.without_graph) + " without)");
     }
     // Non-zero unaligned device_positions (17000 -> rounds down to 16384 VMM granule) with auto switch past it:

@@ -1631,8 +1631,8 @@ struct flyx_seq {
   flyx_stop_policy* stop_dev = nullptr;   // device copy read by adaptive conditional graph
   flyx::cuda::DevStopState* stop_state = nullptr;
   int stop_slot = 0;
-  // The driver refused this session's adaptive conditional graph: its adaptive rounds run as flat rounds of the
-  // checkpoint their policy prefers before any draft (runner.cpp: stops_on_device).
+  // The driver refused this session's adaptive conditional graph: its rounds no longer stop on the device
+  // (runner.cpp: stops_on_device), so the core launches fixed widths in their place (seq_stops_on_device).
   bool stop_graph_failed = false;
   // A wide round's relaxed acceptance (its logits held 16 rows at a time): each draft's logit in its parent's row
   // (child_logits), FLYX_MAX_WIDE_ROWS - 1 of them; null without wide rows.
@@ -2316,8 +2316,7 @@ struct Pass {
   bool draft_conf = true;  // s->draft_prob / s->draft_margin were written by this round's drafter
   int strata = 0;        // a round's attention over the caches with a copy (flyx_seq::strata_phase): kStrataNone,
                          // kStrataAll, kStrataBoth
-  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width);
-                         // a whole pass of an adaptive plan with it drafts that many (a flat round at a checkpoint)
+  int accept_width = -1; // override p->width for FLYX_NODE_ACCEPT inside adaptive verify branches (-1: p->width)
   // Multimodal prefill_ex overrides (device pointers; null/0 on pure-text passes and all rounds).
   const float* embeds = nullptr;
   const int32_t* embed_rows = nullptr;
@@ -2641,7 +2640,10 @@ int vision_room(flyx_plan* p, int32_t* out_patches);
 int encode_vision(flyx_plan* p, const flyx_vision_input* in, float* out_embeds, int32_t out_cap_rows,
                   int32_t* out_rows);
 int launch(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g);
-// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).
+// ABI 122: 1 where s runs adaptive plan p with its stopping on the device (its conditional graph), else 0.
+int seq_stops_on_device(const flyx_seq* s, const flyx_plan* p);
+// A greedy round of plan p on s, captured as launch() would and not kept: its graph's size (graph_room).  An adaptive
+// plan's: its conditional graph where s's rounds stop on the device, else none (the core runs fixed widths there).
 GraphSize round_graph_size(flyx_plan* p, flyx_seq* s);
 int graph_stats(flyx_seq* s, flyx_graph_stats* out);  // the ABI's
 int read_result(flyx_seq* s, flyx_round_result* out);

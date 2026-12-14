@@ -1019,11 +1019,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
                            std::holds_alternative<AttnBlock>(*ps.p->block[i + 1]))
                               ? &std::get<AttnBlock>(*ps.p->block[i + 1])
                               : nullptr;
-    if (nd.kind == FLYX_NODE_DRAFT && ps.round && ps.p->adaptive() && ps.accept_width >= 0) {
-      draft_step_range(ps, 0, sequential_draft(ps.p) ? ps.accept_width : ps.p->width);
-    } else {
-      ps.p->impl[i]->fn(cur, nd, blk);
-    }
+    ps.p->impl[i]->fn(cur, nd, blk);
     if (closes_step) {
       close_step();
     } else if (nd.kind == FLYX_NODE_LOOP_NEXT) {

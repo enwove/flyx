@@ -78,6 +78,12 @@ class RoundCostModel {
  public:
   virtual ~RoundCostModel() = default;
   virtual double cost(size_t round, int context) const = 0;
+  // Whether round i's cost has been read from rounds the sessions ran (false: still the load's start, which the
+  // controller may probe: SpecController::preview).  A model that learns nothing has nothing to probe.
+  virtual bool learned(size_t round) const {
+    (void)round;
+    return true;
+  }
 };
 
 // Chooses the next round among plain decoding and every drafter's widths
@@ -100,6 +106,13 @@ class RoundCostModel {
 // cost toward the extra cost of a probe. The probe verifies a fixed width so it
 // observes the chosen drafts even when the adaptive stopper is pessimistic.
 // After a gap, new acceptance evidence carries more weight than stale history.
+//
+// A wider chain whose cost no round has taught yet (RoundCostModel::learned) is priced by the load's start, which may
+// be wrong in its slope as well as its scale (a prior seeded from equations at 4.8 ms a draft where a draft cost 1: a
+// chain of 1 chosen for 148 rounds of 151 at 32K tokens).  So where the chosen chain's deepest draft is accepted at
+// least kWiderAccept of the time (by the moving average, after kWiderSeen rounds' worth of counts there: low
+// acceptance, prose, never probes), the drafter's next wider chain drafts once in its place (a forced round: a fixed
+// width), at most once every kWiderProbe rounds while its cost stays untaught.  A width never changes the output.
 //
 // A drafter's tree (FLYX_DRAFT_TREE) is its chain of `trunk` drafts and
 // branches.  Where its trunk stops (k of its drafts accepted, at the chain's
@@ -183,6 +196,8 @@ class SpecController {
   // each plain round contributes that share of its measured cost).  Initial drafting before the first fallback to
   // plain sits outside this retry budget: about 2.5% of a 256-token request at 0% acceptance.
   static constexpr double kRetryShare = 0.05;
+  static constexpr int kWiderProbe = 16;
+  static constexpr double kWiderAccept = 0.5, kWiderSeen = 4.0;
 
   // Round i verifies widths[i] drafts of drafter drafters[i] (-1: none) and costs cost_ms[i] at a context of cost_at
   // tokens, cost_per_token[i] ms more for every token of context past it (null: none); trunks (null: no trees):
@@ -253,6 +268,9 @@ class SpecController {
   int best_round(int drafter, bool with_plain, bool drafter_estimate, int context, int max_width = kAnyWidth,
                  bool allow_trees = true) const;
   int retry_round(size_t plain, int context, int max_width, bool allow_trees) const;
+  // The chain of chosen round `best`'s drafter one width wider whose cost is still the load's start, where the chosen
+  // chain's acceptance says it is worth reading (the class comment's probe); -1: none.
+  int wider_probe(size_t best, int max_width) const;
   // A restarting drafter's round at this context: its best tree (or the one whose turn it is), and the warm-up that
   // enters it when it is behind; -1 where it neither stays nor enters against `other` (tokens per ms).  *probe: the
   // warm-up is a probe's (the drafter's estimate does not say it pays).
@@ -289,6 +307,7 @@ class SpecController {
   std::unique_ptr<SharedTokens> own_;          // ... when the caller gives none
   std::vector<double> level_sum_, level_n_;    // per drafter: tokens a round / the engine's mean, counted
   std::vector<int> tree_idle_;               // per round (trees): its drafter's rounds since it last drafted
+  std::vector<int> since_;                   // per round: rounds committed since it was last launched (wider_probe)
   std::vector<PerPosition> accept_;        // per drafter: P(draft i accepted | drafts before it were), moving average
   std::vector<PerPosition> hits_, rounds_;  // per drafter: the drafter estimate's counts
   std::vector<int> idle_;                  // per drafter: rounds chosen since it last drafted

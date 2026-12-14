@@ -154,8 +154,11 @@ extern "C" {
  * flyx_strata_request, flyx_strata_report, FLYX_STRATA_WIDTHS, the FLYX_STRATA_DEFAULT/MEASURED/CACHED/PINNED
  * sources and flyx_attention_point: FLYX_STRATA_ADVISE reports the backend's rule alone, nothing measured at load. */
 /* ABI 122: flyx_tensor_view::read_batch (appended, with flyx_page_read): several aligned page reads of the shard in
- * flight at once; FLYX_PLE_HYBRID removed (FLYX_PLE_DISK keeps a row cache of ple_hot_bytes, none at 0); and
- * flyx_prefill_input::prev_tokens / n_prev_tokens (appended): the tokens just before a pass that starts past 0. */
+ * flight at once; FLYX_PLE_HYBRID removed (FLYX_PLE_DISK keeps a row cache of ple_hot_bytes, none at 0);
+ * flyx_prefill_input::prev_tokens / n_prev_tokens (appended): the tokens just before a pass that starts past 0; and
+ * flyx_backend_api::seq_stops_on_device (appended): whether a sequence runs an adaptive round plan with its stopping
+ * on the device, so the core chooses fixed widths itself where it does not (no flat checkpoint is chosen in the
+ * backend any more). */
 #define FLYX_BACKEND_ABI_VERSION 122u
 #define FLYX_BACKEND_ENTRY "flyx_backend_get_api"
 /* How a backend library exports its entry. */
@@ -2799,6 +2802,14 @@ typedef struct flyx_backend_api {
   int (*expert_prior_scores)(flyx_bmodel* m, int32_t layer, double* out, int32_t n);
   /* A read-only snapshot. end = 0 skips the projection. */
   int (*kv_pool_usage)(flyx_bmodel* m, uint64_t session_id, int64_t end, flyx_kv_pool_usage* out);
+  /* ABI 122: required, read-only, pure host (no device work, allocation or synchronization).  1 where sequence `s`
+   * runs adaptive round plan `plan` (flyx_program::n_checkpoints > 1) with its stopping decided on the device now: the
+   * round drafts and verifies only up to the checkpoint its flyx_stop_policy picks as the drafts come.  0 otherwise
+   * (no such plan, a NULL argument, a backend without adaptive plans, or a sequence whose rounds cannot stop on its
+   * device: no graphs, host calls in the round's bodies, a capture the driver refused); the answer may change between
+   * rounds of one sequence.  An adaptive round launched where it is 0 runs whole: it drafts and verifies its widest
+   * checkpoint (the output is the same; its cost is the widest's), so the core launches fixed widths there. */
+  int (*seq_stops_on_device)(const flyx_seq* s, const flyx_plan* plan);
 } flyx_backend_api;
 
 /* A backend of this ABI, its whole table: the core and its backends are built together, and a table of any other ABI

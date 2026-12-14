@@ -18,6 +18,12 @@ class ConfidenceStopper {
   // plus `plain_ms` (plain decoding round cost in ms) for scale-invariant initial lambda.
   void configure(const std::vector<int>& widths, const std::vector<double>& costs_ms, double plain_ms);
 
+  // The checkpoints' costs (ms, in configure()'s order) and plain decoding's at the context the next round runs at:
+  // the engine's learned costs (RoundCosts) in place of what they were.  Sanitized as configure() sanitizes them; what
+  // was learned (acceptance by position, the head's calibration, the throughput lambda) is kept.  A vector of
+  // another length than the checkpoints' changes nothing.
+  void update_costs(const std::vector<double>& costs_ms, double plain_ms);
+
   // Start a new reply: resets per-reply throughput and position acceptance counts while retaining
   // learned head calibration.
   void begin();
@@ -28,13 +34,15 @@ class ConfidenceStopper {
   double bucket_cost(int width) const;
 
   // Update online calibrator from one completed round of `width` drafts (`accepted` accepted)
-  // with optional per-draft confidence arrays (may be null or zero when unavailable).  `cost_ms`: what the round cost,
-  // for a fixed round of the drafter (its width may be none of the checkpoints); 0 takes its bucket's cost.
+  // with optional per-draft confidence arrays (may be null or zero when unavailable).  `cost_ms`: what the round cost
+  // (the clock's time where it tells one, else its plan's price); 0 takes its bucket's cost.
   void observe(int width, int accepted, const float* draft_prob, const float* draft_margin, double cost_ms = 0);
 
  private:
   void init_rates();
   void refresh_pos_probs();
+  // costs_ms[0, n) as policy_.costs: none at or below 0 (plain_ms_ in its place), each above the one before.
+  void set_costs(const std::vector<double>& costs_ms, int n);
 
   flyx_stop_policy policy_{};
   double plain_ms_ = 1.0;

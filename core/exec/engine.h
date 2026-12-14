@@ -480,6 +480,16 @@ class Engine {
     return nullptr;
   }
   const std::vector<std::vector<int>>& adaptive_checkpoints() const { return plans_.adaptive_checkpoints; }
+  // Whether session `s` runs adaptive plan `p` with its stopping on the device now (the backend's seq_stops_on_device):
+  // false where it cannot (no graphs, a host call in the round's bodies, a capture the driver refused), and then the
+  // chooser launches fixed widths in its place (Generation::sync_device_stops).
+  bool seq_stops_on_device(const flyx_seq* s, const flyx_plan* p) const {
+    return api_ && api_->seq_stops_on_device && s && p && api_->seq_stops_on_device(s, p) != 0;
+  }
+  // The same for drafter d's adaptive plan (false: it has none), without adaptive_plan()'s move to the decode plan.
+  bool drafter_stops_on_device(const flyx_seq* s, int d) const {
+    return d >= 0 && size_t(d) < plans_.adaptive.size() && seq_stops_on_device(s, plans_.adaptive[size_t(d)]);
+  }
   flyx_bmodel* bmodel() const { return bm_; }
   flyx_plan* prefill_plan() const { return plans_.prefill; }
   flyx_plan* vision_plan() const { return plans_.vision; }

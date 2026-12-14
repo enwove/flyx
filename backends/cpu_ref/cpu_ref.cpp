@@ -3964,6 +3964,9 @@ int set_resource_plan(flyx_bmodel* bm, const flyx_resource_plan* plan) {
   return 0;
 }
 
+// It lowers no adaptive plan (lower refuses n_checkpoints), so nothing it runs stops on a device.
+int seq_stops_on_device(const flyx_seq*, const flyx_plan*) { return 0; }
+
 // Every layer computes on the one CPU device: none splits its routed experts between devices, so none has cold
 // experts another path could take.
 int cold_layer_caps(flyx_bmodel* bm, uint32_t* out_caps, uint32_t capacity, uint32_t* out_n_layers) {
@@ -4037,6 +4040,8 @@ const flyx_backend_api kApi = {
     seq_kv_geometry,
     nullptr,  // prefill_workspace_minimum: the reference carves no device workspace, so no step needs a floor
     nullptr,  // expert_prior_scores: the reference keeps no decode expert profile
+    nullptr,  // kv_pool_usage: no paged K/V pool
+    seq_stops_on_device,
 };
 
 }  // namespace

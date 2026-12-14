@@ -1,5 +1,6 @@
 // Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
 #include "core/plan/unified_planner.h"
+#include "core/plan/decode_round_cost.h"
 #include "core/plan/host_tier_allocator.h"
 #include "core/plan/prefill_equations.h"
 #include "core/plan/prefill_pricing.h"
@@ -1521,8 +1522,6 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
     const int64_t kv_cap_tokens = std::max<int64_t>(req.work.max_ctx, active_ctx);
     const int64_t sel_tokens_one = idx_spec.expected_selected_tokens(active_ctx);
     const double kv_pin_rounds = double(amort.kv_pin_rounds);
-    constexpr double kKvHostGatherCallbackMs = 0.005;
-    constexpr double kExpertPageableLaunchMs = 0.015;
 
     // First-principles profitability filter: if pinning a full max_ctx indexed kv_exact plane has net-negative
     // wall-clock value over req.amortization.kv_pin_rounds due to OS/WDDM VMM granule churn (e.g. 512K-1M on WDDM),

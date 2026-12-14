@@ -154,6 +154,92 @@ void heat_convergence_tracks_faster_wider_round() {
             ms(c.cost(2, 64)) + " vs narrower " + ms(c.cost(1, 64)) + ")");
 }
 
+// The load priced a drafter's chains of 1 and 3 drafts at 12 and 20 ms; this machine runs the chain of 1 at 6 (its
+// experts' heat, say).  The chain of 3 nobody read is scaled down as far (about 10 ms), not held at its load's 20 above
+// the plain round's: a wider width the load overpriced is chosen, read and learned, not locked out.  At a long
+// context's knee, where the narrower round costs more than its load's, the wider one keeps the load's whole difference.
+void an_unread_wider_round_scales_down() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, -1, 1};
+  c.reset({10.0, 12.0, 20.0}, nullptr, 64, &narrower);
+  for (int k = 0; k < 60; ++k) c.observe(1, 64, 6.0);
+  const double one = c.cost(1, 64);
+  check(one < 0.65 * 12.0, "the chain of 1 read at 6 ms: well below its load's 12 (" + ms(one) + ")");
+  check(near(c.cost(2, 64), 20.0 * one / 12.0, 1e-9) && c.cost(2, 64) > one && c.cost(2, 64) < one + 8.0,
+        "  the chain of 3 never read: its load's scaled as far (" + ms(c.cost(2, 64)) + "), above the chain of 1, "
+        "below it plus the load's whole difference (" + ms(one + 8.0) + ")");
+  check(c.learned(1) && !c.learned(2) && !c.learned(0), "  learned: the chain of 1 alone");
+  RoundCosts chain;
+  const std::vector<int> three = {-1, 0, 1};
+  chain.reset({10.0, 12.0, 14.0}, nullptr, 64, &three);
+  for (int k = 0; k < 60; ++k) chain.observe(0, 64, 5.0);
+  const double scale = chain.cost(0, 64) / 10.0;
+  check(scale < 0.65 && near(chain.cost(1, 64), 12.0 * scale, 1e-9) && near(chain.cost(2, 64), 14.0 * scale, 1e-9),
+        "  the scale carried along a chain of three (" + ms(chain.cost(1, 64)) + ", " + ms(chain.cost(2, 64)) + ")");
+  RoundCosts knee;
+  knee.reset({10.0, 12.0, 20.0}, nullptr, 64, &narrower);
+  for (int k = 0; k < 60; ++k) knee.observe(1, 35000, 40.0);
+  check(knee.cost(2, 35000) >= knee.cost(1, 35000) + 8.0 - 1e-9,
+        "  past a knee (the chain of 1 dearer than its load's): the load's whole difference above it (" +
+            ms(knee.cost(2, 35000)) + " against " + ms(knee.cost(1, 35000)) + ")");
+}
+
+// The controller tries the next wider chain nobody read once its narrower chain is read often and accepts well:
+// a chain the load overpriced would otherwise never be read.  Once read it is chosen on its learned cost alone.
+void the_controller_probes_a_wider_chain() {
+  const std::vector<int> widths = {0, 1, 3}, drafters = {-1, 0, 0}, narrower = {-1, -1, 1};
+  const std::vector<double> load = {10.0, 11.0, 40.0};
+  RoundCosts costs;
+  costs.reset(load, nullptr, 64, &narrower);
+  SpecController spec;
+  spec.reset(&widths, &drafters, &load, nullptr, nullptr, 0, nullptr, &costs);
+  bool probed = false;
+  for (int k = 0; k < 40 && !probed; ++k) {
+    const int r = spec.preview(100);
+    if (r == 2) {
+      probed = true;
+      break;
+    }
+    spec.commit(size_t(r), 100);
+    if (r >= 0 && widths[size_t(r)] > 0) {
+      spec.observe(size_t(r), widths[size_t(r)]);
+      costs.observe(size_t(r), 100, 11.0);
+    } else {
+      costs.observe(size_t(r), 100, 10.0);
+    }
+  }
+  check(probed, "the chain of 3 (load 40 ms) tried once the chain of 1 is read and accepted");
+  spec.commit(2, 100);
+  spec.observe(2, 0);
+  costs.observe(2, 100, 40.0);
+  int again = 0;
+  for (int k = 0; k < 16; ++k) {
+    const int r = spec.preview(100);
+    again += r == 2;
+    spec.commit(size_t(r), 100);
+    if (r >= 0 && widths[size_t(r)] > 0) spec.observe(size_t(r), r == 2 ? 0 : widths[size_t(r)]);
+  }
+  check(again == 0, "  read at 40 ms and accepting nothing: not tried again (" + std::to_string(again) + ")");
+}
+
+void clear_observations_resets_stale_layout_costs() {
+  RoundCosts c;
+  const std::vector<int> narrower = {-1, -1, 1, 2};
+  c.reset({7.0, 8.5, 9.5, 10.5}, nullptr, 64, &narrower);
+  for (int i = 0; i < 12; ++i) {
+    c.observe(2, 32768, 12.0);
+    c.observe(3, 32768, 13.5);
+  }
+  check(c.learned(2) && c.learned(3), "pre-rebalance observations marked learned");
+  check(c.cost(2, 32768) > 10.5 && c.cost(3, 32768) > 12.0, "pre-rebalance costs reflect slow layout");
+  c.clear_observations();
+  check(!c.learned(2) && !c.learned(3), "clear_observations forgets learned flags after layout rebalance");
+  check(std::abs(c.cost(2, 32768) - 9.5) < 1e-6 && std::abs(c.cost(3, 32768) - 10.5) < 1e-6,
+        "clear_observations restores clean load priors and narrower links");
+  for (int i = 0; i < 10; ++i) c.observe(2, 32768, 10.4);
+  check(c.learned(2) && c.cost(2, 32768) < 10.5, "post-rebalance fast cost learned cleanly");
+}
+
 }  // namespace
 
 int main() {
@@ -167,5 +253,8 @@ int main() {
   untimed_rounds();
   the_controller_leaves_a_stopping_drafter();
   heat_convergence_tracks_faster_wider_round();
+  an_unread_wider_round_scales_down();
+  the_controller_probes_a_wider_chain();
+  clear_observations_resets_stale_layout_costs();
   return flyx::test::finish("round_costs_test");
 }

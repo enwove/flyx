@@ -595,13 +595,14 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
               "mtp_full PLE tier " + std::to_string(tier) + " greedy == plain");
       }
 
-      // An adaptive MTP round beside a PLE table off the GPU verifies the checkpoint its policy rates best.  Where the
-      // table is a store (disk), host calls gather its rows, and no conditional graph body may hold one: the
-      // round runs flat at the checkpoint the policy picks before any draft.  Before, such a round drafted and verified
-      // the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB under Windows, its table a
-      // store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124).  A policy whose lambda prices every draft
-      // past the first checkpoint above what it can give stops there; one at 0, at the last.  Either way the tokens
-      // are plain decoding's.
+      // An adaptive MTP plan beside a PLE table off the GPU.  Where the table is a store (disk), host calls gather its
+      // rows, and no conditional graph body may hold one: the session's rounds cannot stop on the device
+      // (seq_stops_on_device 0, ABI 122), so the engine launches fixed widths in the adaptive plan's place.  Before, such
+      // a round drafted and verified the widest checkpoint every time (Qwen4-35B-A3B UD-IQ4_XS on an RTX 5070 Ti 16 GB
+      // under Windows, its table a store: 16 rows a round for 2.2 tokens, 45 tok/s against plain's 124), then a flat
+      // round guessed the checkpoint before any draft.  Where the rounds stop on the device, a policy whose lambda
+      // prices every draft past the first checkpoint above what it can give stops there and one at 0 at the last; an
+      // adaptive plan launched anyway where they cannot runs whole, at its last.  The tokens are plain decoding's.
       if (backend == "cuda") {
         const auto want48 = fresh_generate(plain, make_text_req(prompt, 48, false));
         require(want48.size() == 48, "plain 48-token reference");
@@ -623,6 +624,16 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
                   what + ": an adaptive plan");
           const std::vector<int> cps = eng.adaptive_checkpoints()[0];
           const auto* api = eng.api();
+          bool stops = false;
+          {
+            Session s(&eng);
+            std::string serr;
+            require(s.init(&serr), serr);
+            stops = api->seq_stops_on_device(s.seq(), ap) != 0;
+            check(tier == FLYX_PLE_HOST || !stops,
+                  what + ": a session reading a PLE store with host calls cannot stop on the device");
+            check(eng.seq_stops_on_device(s.seq(), ap) == stops, what + ": the engine asks the backend");
+          }
           for (const bool first : {true, false}) {
             flyx_stop_policy pol{};
             pol.enabled = 1;
@@ -649,10 +660,12 @@ void test_drafters(const std::string& dir, const std::string& backend, bool fuse
             for (int k = 0; k < 3; ++k) {
               require(api->launch(ap, s.seq(), &g) == 0, api->last_error());
               require(api->read(s.seq(), &r) == 0, api->last_error());
-              widths_ok = widths_ok && r.n_drafts == (first ? cps.front() : cps.back());
+              widths_ok = widths_ok && r.n_drafts == (first && stops ? cps.front() : cps.back());
               tokens.insert(tokens.end(), r.tokens, r.tokens + r.n_tokens);
             }
-            const std::string how = what + (first ? " stopped at its first checkpoint" : " run to its last");
+            const std::string how =
+                what + (!stops ? " launched where it cannot stop: whole" : first ? " stopped at its first checkpoint"
+                                                                                  : " run to its last");
             check(widths_ok, how + ": the drafts each round verified");
             const size_t n = std::min(tokens.size(), want48.size());
             check(n > 3 && std::equal(tokens.begin(), tokens.begin() + long(n), want48.begin()),

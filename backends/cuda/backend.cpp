@@ -2559,6 +2559,7 @@ const flyx_backend_api kApi = {
     prefill_workspace_minimum,  // ABI 113: runtime/state.cpp, forced-split, load-made 8-bit and decode-once floors
     expert_prior_scores,
     kv_pool_usage,
+    seq_stops_on_device,  // ABI 122: runtime/runner.cpp
 };
 
 }  // namespace flyx::cuda
