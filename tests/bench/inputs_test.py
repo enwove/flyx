@@ -9,12 +9,40 @@ from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "bench" / folder) for folder in ("replay", "expert_profiles")]
+sys.path[:0] = [str(ROOT / "bench" / folder) for folder in ("replay", "expert_profiles", "ab")]
 import at_once
 import generate
+import gguf_tables
 
 
 class BenchInputs(unittest.TestCase):
+    def test_round_consensus(self):
+        header = 'sku = "rtx"\ndevices = ["GPU"]\n'
+        rule = '  { types = ["Q4_K"], rows = [1, 1], n_min = 2559, n_max = 2560, columns = 2, ahead = 0 },'
+
+        def timing(us=197, best=1, counts="2560:4"):
+            return (f"# round shape Q4_K N=2560 rows=1 active=0 200.00 us best={best} {us:.2f} us; K:count {counts}\n"
+                    f"# {rule}\n")
+
+        with tempfile.TemporaryDirectory() as folder:
+            a, b = (Path(folder) / f for f in ("round.toml", "repeat.toml"))
+            a.write_text(header + timing(), encoding="utf-8")
+
+            def select(data):
+                b.write_text(data, encoding="utf-8")
+                return gguf_tables.select_rounds(a, b)
+
+            self.assertEqual(select(header + timing(us=199)), [rule])
+            self.assertEqual(select(header + timing(us=199.5)), [])
+            self.assertEqual(select(header + timing(best=2)), [])
+            self.assertEqual(select(header + timing().replace("ahead = 0", "ahead = 2")), [])
+            self.assertEqual(select(header + timing().replace("200.00", "1000.00").replace("197.00", "998.00")), [])
+            for data in [header, header + timing(counts="2560:5"), header + timing() * 2,
+                         header + timing().replace("active=0", "active=2"),
+                         header + timing().replace("2559", "2558"), header.replace("GPU", "other") + timing()]:
+                with self.assertRaises(ValueError):
+                    select(data)
+
     def test_questions(self):
         with tempfile.TemporaryDirectory() as work:
             path = Path(work) / "questions.jsonl"

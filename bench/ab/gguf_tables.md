@@ -40,6 +40,7 @@ run_bench() {
 }
 run_bench /root/base ref
 base/cuda_bench tune blocks_round /root/model.gguf >repeat.toml
+python3 fx/bench/ab/gguf_tables.py --select-rounds round.toml repeat.toml
 base/cuda_bench tune blocks_q8 /root/model.gguf >prefill.toml
 ```
 
