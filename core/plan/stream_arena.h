@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "core/interfaces/resource_manifest.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 
 namespace flyx::plan {
@@ -65,6 +66,10 @@ struct StreamArenaOptions {
   // Optional carried prefill row-buffer prefix [0, align_up(carried_prefill_bytes, alignment_bytes)) reserved at the
   // base of the streaming arena so wide prefills allocate 0 bytes outside DevicePool.
   uint64_t carried_prefill_bytes = 0;
+  // Optional decode PoolLayout: when emit is true (plan_stream_arena), performs zero-growth in-place promotion
+  // refinement so late-step decode-resident pulls land at their exact decode slot S.offset and stay un-overwritten
+  // through the end of the pass without growing arena_bytes by a single byte.
+  const PoolLayout* decode_layout = nullptr;
 };
 
 // One live span of a streamed piece (object, slice, piece_offset, bytes) inside the streaming arena.

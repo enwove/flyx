@@ -7,7 +7,6 @@
 #include "backends/cuda/runtime/paged/object_table.h"
 #include "backends/cuda/runtime/paged/page_pool.h"
 #include "backends/cuda/runtime/paged/pageable_pool.h"
-#include "backends/cuda/runtime/paged/shared_pool_allocator.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "flyx/backend_abi.h"
 
@@ -102,7 +101,11 @@ class PagedRuntime {
   // Shared pre-mapped phase pool (prefill <-> decode zero-VMM transitions): phase-switching resident objects live
   // inside ObjectTable::stream_arena_va_ sized to max(prefill_pool_end, decode_pool_end). Decode-resident weights
   // placed at offset >= prefill_pool_end survive prefill untouched and need zero re-copy on warm requests.
-  using PoolSlot = SharedPoolSlot;
+  struct PoolSlot {
+    int tid = -1;
+    size_t offset = 0;
+    size_t bytes = 0;
+  };
   bool has_shared_phase_pool() const { return shared_phase_pool_enabled_; }
   bool is_pool_resident_object(int tid) const;
   bool is_pool_contents_valid(int tid, size_t bytes) const;
@@ -237,14 +240,6 @@ class PagedRuntime {
   void retire_resident_holds() noexcept;
   // Pool contents past `mapped_bytes` were unmapped: no entry there is valid any more.
   void drop_pool_validity_past(size_t mapped_bytes) noexcept;
-  void build_decode_pool_layout(const std::vector<StepPiece>& specs,
-                                const std::unordered_set<int>& permanent_fixed_tids,
-                                std::unordered_map<int, PoolSlot>* out_layout,
-                                size_t* out_end_bytes,
-                                const std::unordered_map<int, PoolSlot>* prev_layout = nullptr,
-                                size_t base_offset = 0,
-                                size_t ceiling_hint = 0,
-                                size_t soft_ceiling_cap = std::numeric_limits<size_t>::max()) const;
 
   PagePool dev_pool_;
   PagePool host_pool_;
@@ -286,6 +281,7 @@ class PagedRuntime {
   uint64_t next_kv_draft_epoch_ = 1;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
   std::unordered_set<int> first_pack_candidates_;         // phase-2 resident weights not yet placed in shared pool
+  std::unordered_map<int, PoolSlot> first_pack_planned_slots_;  // core-assigned offsets from place_weights
   std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
   std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
   size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes

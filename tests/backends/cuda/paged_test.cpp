@@ -22,6 +22,7 @@
 #include "backends/cuda/runtime/paged/sparse_kv_fetcher.h"
 #include "backends/cuda/runtime/paged/step_executor.h"
 #include "backends/cuda/runtime/paged/vmm.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/resource_walk.h"
 #include "core/plan/stream_arena.h"
 
@@ -997,6 +998,18 @@ void hand_finish(flyx::plan::FlatResourcePlan& flat, int pull_ahead = 1, uint64_
   flat.header.max_workspace_bytes = max_workspace;
   flat.header.stream_arena_bytes = stream_arena_bytes;
   flat.header.stream_arena_align = 256;
+  if (flat.resident_slots.empty()) {
+    for (size_t i = 0; i < flat.objects.size(); ++i) {
+      if (flat.objects[i].resident != 0 && flat.objects[i].bytes > 0) {
+        flyx_res_slot rs{};
+        rs.object = int32_t(i);
+        rs.flags = 0u;
+        rs.pool_offset = FLYX_RES_FIXED_VA;
+        rs.bytes = flat.objects[i].bytes;
+        flat.resident_slots.push_back(rs);
+      }
+    }
+  }
   flat.rebind_pointers();
 }
 
@@ -1061,6 +1074,8 @@ void test_resident_objects_pinned_at_load() {
   auto flat2 = flat;
   flat2.objects[0].resident = 0;
   flat2.objects[0].keep = FLYX_RES_KEEP_HOST_READ;
+  flat2.resident_slots.clear();
+  flat2.rebind_pointers();
   publish_flat(rt, flat2);
   EXPECT(rt.resident_pieces().empty());
   EXPECT(rt.objects().get(expert).mapped_bytes == 0);
@@ -1713,6 +1728,8 @@ void test_pin_failure_leaves_old_plan_live() {
 
   auto flat_b = flat_a;
   flat_b.objects[0].resident = 1;
+  flat_b.resident_slots.push_back(flyx_res_slot{0, 0u, FLYX_RES_FIXED_VA, 4 * g});
+  flat_b.rebind_pointers();
   flat_b.header.rows = 222;
   EXPECT(throws_type<std::logic_error>([&] { publish_flat(rt, flat_b); }));
   EXPECT(rt.plan_rows() == 111);                    // old plan still live...
@@ -1753,6 +1770,8 @@ void test_mask_gates_resident_collection() {
     auto dropped = flat;
     dropped.objects[0].resident = 0;
     dropped.objects[0].keep = FLYX_RES_KEEP_STREAMED;
+    dropped.resident_slots.clear();
+    dropped.rebind_pointers();
     rt.set_active_classes_mask(0);
     publish_flat(rt, dropped);
     EXPECT(rt.resident_pieces().size() == 1);  // inactive class: pin carried, not retired under it
@@ -2778,7 +2797,13 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   req_pre.phase = ManifestPhase::prefill;
   req_pre.rows = 8;
   req_pre.pass_rows = 8;
-  const auto flat_pre = flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre);
+  const auto ap_pre = flyx::plan::plan_stream_arena(m, wp_pre, wr_pre);
+  flyx::plan::PoolLayoutRequest pf_lreq;
+  pf_lreq.objects = {eg0};
+  pf_lreq.fixed_va.assign(m.objects.size(), 0);
+  pf_lreq.fixed_va[size_t(eg0)] = 1;
+  const auto pf_layout = flyx::plan::build_prefill_resident_slots(m, pf_lreq, ap_pre.arena_bytes);
+  const auto flat_pre = flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &ap_pre, &pf_layout);
   publish_flat(rt, flat_pre);
   const size_t arena_pre = rt.stream_arena_mapped_bytes();
   EXPECT(arena_pre > 0);
@@ -2845,7 +2870,12 @@ void test_stream_arena_mixed_resident_streamed_and_decode_retire() {
   ManifestRequest req_dec;
   req_dec.phase = ManifestPhase::decode;
   req_dec.rows = 1;
-  const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  flyx::plan::PoolLayoutRequest dec_lreq;
+  for (int i = 0; i < int(m.objects.size()); ++i) dec_lreq.objects.push_back(i);
+  dec_lreq.fixed_va.assign(m.objects.size(), 0);
+  dec_lreq.fixed_va[size_t(eg0)] = 1;
+  const auto dec_layout = flyx::plan::build_pool_layout(m, dec_lreq);
+  const auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dec_layout);
   publish_flat(rt, flat_dec);
   EXPECT(rt.stream_arena_mapped_bytes() == 4 * g);
   EXPECT(rt.objects().total_mapped_device_bytes() == 5 * g);  // 1g fixed VA (eg0) + 4g shared pool
@@ -2978,7 +3008,13 @@ void test_stream_arena_rebind_kv_and_weights_end_to_end() {
   req.phase = ManifestPhase::prefill;
   req.rows = 8;
   req.pass_rows = 8;
-  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp);
+  const auto ap = flyx::plan::plan_stream_arena(m, wp, wr);
+  flyx::plan::PoolLayoutRequest lreq;
+  lreq.objects = {eg0_0};
+  lreq.fixed_va.assign(m.objects.size(), 0);
+  lreq.fixed_va[size_t(eg0_0)] = 1;
+  const auto pf_layout = flyx::plan::build_prefill_resident_slots(m, lreq, ap.arena_bytes);
+  const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, g, nullptr, &wp, &ap, &pf_layout);
   publish_flat(rt, flat);
 
   auto tid_of = [&](int oid) { return rt.find_object_by_key(flat.objects[size_t(oid)].key); };
@@ -4274,7 +4310,12 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   req_pre.phase = ManifestPhase::prefill;
   req_pre.rows = 16;
   req_pre.pass_rows = 16;
-  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_pre, 0, nullptr, &wp_load);
+  flyx::plan::PoolLayoutRequest load_lreq;
+  load_lreq.objects = {w_sess};
+  load_lreq.fixed_va.assign(m.objects.size(), 0);
+  load_lreq.fixed_va[size_t(w_sess)] = 1;
+  const auto load_layout = flyx::plan::build_pool_layout(m, load_lreq);
+  auto flat_load = flyx::plan::flatten_resource_plan(m, wr_load, req_pre, 0, nullptr, &wp_load, nullptr, &load_layout);
   place_flat(rt, flat_load);
 
   // Bind host slabs for all weights so bind_paged_weights can populate them.
@@ -4314,15 +4355,21 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   req_dec.phase = ManifestPhase::decode;
   req_dec.rows = 1;
   req_dec.pass_rows = 1;
-  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  flyx::plan::PoolLayoutRequest dec_lreq;
+  dec_lreq.objects = {w_sess, w_d0, w_d1, w_d2, kv_dec};
+  dec_lreq.fixed_va.assign(m.objects.size(), 0);
+  dec_lreq.fixed_va[size_t(w_sess)] = 1;
+  const auto dec_layout = flyx::plan::build_pool_layout(m, dec_lreq);
+  auto flat_dec = flyx::plan::flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec, nullptr, &dec_layout);
   rt.enter_decode(*flat_dec.c_pass());
   bind_paged_weights(&bm);
   EXPECT(rt.has_shared_phase_pool());
 
-  // 3. enter_prefill: w_sess fixed VA (1g), w_pre in shared pool after stream_arena (4g -> prefill_end=5g);
-  //    shared pool stays at max(5g, 6.5g) = 7g; total mapped = 1g fixed + 7g pool = 8g!
+  // 3. enter_prefill: w_sess (1g) & kv_dec (1g granule) fixed VA, w_pre in shared pool after stream_arena (4g ->
+  //    prefill_end=5g); shared pool stays at max(5g, 6g) = 6g; total mapped = 2g fixed + 6g pool = 8g!
   flyx::plan::WalkPlan wp_pre = flyx::plan::floor_plan(m);
   wp_pre.keep[size_t(w_sess)] = flyx::plan::Keep::resident;
+  wp_pre.keep[size_t(kv_dec)] = flyx::plan::Keep::resident;
   wp_pre.keep[size_t(w_pre)] = flyx::plan::Keep::resident;
   wp_pre.pull_ahead = 1;
   flyx::plan::WalkOptions wo_pre;
@@ -4333,7 +4380,13 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   flyx::plan::StreamArenaOptions ao_pre;
   ao_pre.include_workspace = true;
   const auto ap_pre = flyx::plan::plan_stream_arena(m, wp_pre, wr_pre, ao_pre);
-  const auto flat_pre = flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &ap_pre);
+  flyx::plan::PoolLayoutRequest pre_lreq;
+  pre_lreq.objects = {w_sess, kv_dec, w_pre};
+  pre_lreq.fixed_va.assign(m.objects.size(), 0);
+  pre_lreq.fixed_va[size_t(w_sess)] = 1;
+  const auto pre_layout = flyx::plan::build_prefill_resident_slots(m, pre_lreq, ap_pre.arena_bytes, &dec_layout);
+  const auto flat_pre =
+      flyx::plan::flatten_resource_plan(m, wr_pre, req_pre, 0, nullptr, &wp_pre, &ap_pre, &pre_layout, &dec_layout);
   rt.enter_prefill(*flat_pre.c_pass());
   bind_paged_weights(&bm);
 
@@ -4344,16 +4397,16 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
   const uint8_t* sess_ptr_p0 = rt.resident_device_ptr(tid_sess);
   EXPECT(sess_ptr_p0 == rt.objects().get(tid_sess).fixed_device_ptr());
   EXPECT(rt.is_pool_resident_object(tid_pre));
-  EXPECT(rt.stream_arena_mapped_bytes() == 7 * g);
+  EXPECT(rt.stream_arena_mapped_bytes() == 6 * g);
   EXPECT(rt.objects().total_mapped_device_bytes() == 8 * g);
-  // w_d2 sits at [4.5g, 6.5g) vs prefill_end; check any high-zone weights were pre-populated at load.
+  // Check any surviving high-zone weights were pre-populated at load.
   for (const auto& hz : rt.high_zone_decode_pool_weights()) {
     EXPECT(rt.is_pool_contents_valid(hz.tid, hz.bytes));
   }
   EXPECT(read_device_u32(rt.resident_device_ptr(tid_sess)) == 0xB0B0B0B0u);
   EXPECT(read_device_u32(rt.resident_device_ptr(tid_pre)) == 0xB1B1B1B1u);
 
-  // 4. Phase-0 -> Phase-1 -> Phase-0 -> Phase-1: ZERO VMM calls on every transition; w_sess keeps exact address!
+  // 4. Phase-0 -> Phase-1 -> Phase-0 -> Phase-1: ZERO VMM calls on every transition; w_sess & kv_dec keep fixed VAs!
   rt.reset_load_vmm_stats();
   publish_flat(rt, flat_dec);
   bind_paged_weights(&bm);
@@ -4361,7 +4414,7 @@ void test_shared_phase_pool_zero_vmm_and_high_zone_preserve() {
          rt.load_vmm_stats().access_granules == 0 && rt.load_vmm_stats().create_calls == 0);
   EXPECT(rt.resident_device_ptr(tid_sess) == sess_ptr_p0);
   EXPECT(rt.is_pool_resident_object(tid_d2));
-  EXPECT(rt.is_pool_resident_object(tid_kv));
+  EXPECT(rt.is_resident_object(tid_kv) && !rt.is_pool_resident_object(tid_kv));
   EXPECT(read_device_u32(rt.resident_device_ptr(tid_d2)) == 0xB4B4B4B4u);
   const uint8_t* d2_ptr_dec1 = rt.resident_device_ptr(tid_d2);
   const uint8_t* kv_ptr_dec1 = rt.resident_device_ptr(tid_kv);
@@ -4867,6 +4920,7 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
     rt.objects().add_host_valid_range(tids[i], 0, size_t(m.objects[i].bytes));
   }
 
+  flyx::plan::PoolLayout cur_dec_layout;
   auto publish_decode = [&](const std::vector<int>& res_ids) {
     flyx::plan::WalkPlan wp = flyx::plan::floor_plan(m);
     wp.keep.assign(m.objects.size(), flyx::plan::Keep::host_read);
@@ -4882,7 +4936,13 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
     req.phase = ManifestPhase::decode;
     req.rows = 1;
     req.pass_rows = 1;
-    const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp);
+    flyx::plan::PoolLayoutRequest lreq;
+    lreq.objects = res_ids;
+    cur_dec_layout = cur_dec_layout.slots.empty()
+                         ? flyx::plan::build_pool_layout(m, lreq)
+                         : flyx::plan::update_pool_layout(m, lreq, &cur_dec_layout, rt.stream_arena_mapped_bytes());
+    EXPECT(cur_dec_layout.valid);
+    const auto flat = flyx::plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, nullptr, &cur_dec_layout);
     publish_flat(rt, flat);
   };
 
@@ -4961,6 +5021,7 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
       std::memset(rt2.objects().get(tids2[i]).host_ptr(), int(i & 0x7f), size_t(m2.objects[i].bytes));
       rt2.objects().add_host_valid_range(tids2[i], 0, size_t(m2.objects[i].bytes));
     }
+    flyx::plan::PoolLayout cur_dec2;
     auto pub2 = [&](const std::vector<int>& res) {
       auto wp = flyx::plan::floor_plan(m2);
       wp.keep.assign(m2.objects.size(), flyx::plan::Keep::host_read);
@@ -4976,7 +5037,13 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
       rq.phase = ManifestPhase::decode;
       rq.rows = 1;
       rq.pass_rows = 1;
-      auto fl = flyx::plan::flatten_resource_plan(m2, wr, rq, 0, nullptr, &wp);
+      flyx::plan::PoolLayoutRequest lreq;
+      lreq.objects = res;
+      cur_dec2 = cur_dec2.slots.empty()
+                     ? flyx::plan::build_pool_layout(m2, lreq)
+                     : flyx::plan::update_pool_layout(m2, lreq, &cur_dec2, rt2.stream_arena_mapped_bytes());
+      EXPECT(cur_dec2.valid);
+      auto fl = flyx::plan::flatten_resource_plan(m2, wr, rq, 0, nullptr, &wp, nullptr, &cur_dec2);
       publish_flat(rt2, fl);
     };
     // Initial: 24 coda + 80 core.
@@ -6812,7 +6879,14 @@ static void test_fixed_va_retire_clears_runtime_populated() {
     req.rows = phase == 1u ? 1 : 64;
     req.pass_rows = req.rows;
     req.context = 512;
-    return flatten_resource_plan(m, wr, req, 0, nullptr, &wp, nullptr);
+    PoolLayout fixed_lay;
+    if (resident) {
+      PoolLayoutRequest lreq;
+      lreq.objects = {0};
+      lreq.fixed_va = {1};
+      fixed_lay = build_pool_layout(m, lreq);
+    }
+    return flatten_resource_plan(m, wr, req, 0, nullptr, &wp, nullptr, resident ? &fixed_lay : nullptr);
   };
 
   // 1. First resident publish on fixed VA with valid host backing (phase 0 without stream arena stays fixed-VA).
@@ -7456,6 +7530,60 @@ void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
   rt.clear();
 }
 
+void test_resident_slot_validation() {
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses, {}, {}, /*register_audit=*/false);
+  const size_t g = rt.device_pool().granule();
+  auto make_base = [&](uint32_t phase) {
+    flyx::plan::FlatResourcePlan f;
+    hand_add_object(f, "w0", /*kind=*/0, /*key=*/901, g, /*resident=*/1);
+    hand_add_object(f, "w1", /*kind=*/0, /*key=*/902, g, /*resident=*/1);
+    hand_add_object(f, "kv", /*kind=*/5, /*key=*/903, g, /*resident=*/1, /*persistent=*/1);
+    hand_step(f, {}, {}, {}, {});
+    hand_finish(f, 1, 0, phase == 0u ? g : 0, phase);
+    return f;
+  };
+  // 1. Persistent KV packed in pool instead of FLYX_RES_FIXED_VA -> refused.
+  {
+    auto f = make_base(1u);
+    f.resident_slots[2].pool_offset = 2 * g;
+    f.rebind_pointers();
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, f); }));
+  }
+  // 2. Misaligned pool offset -> refused.
+  {
+    auto f = make_base(1u);
+    f.resident_slots[0].pool_offset = 128;
+    f.rebind_pointers();
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, f); }));
+  }
+  // 3. Overlapping pool slots -> refused.
+  {
+    auto f = make_base(1u);
+    f.resident_slots[0].pool_offset = 0;
+    f.resident_slots[1].pool_offset = g / 2;
+    f.rebind_pointers();
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, f); }));
+  }
+  // 4. Prefill pool slot overlapping streaming arena [0, g) -> refused.
+  {
+    auto f = make_base(0u);
+    f.pull_before_first.push_back(hand_piece(0, g, 0, 0));
+    f.objects[0].resident = 0;
+    f.objects[0].keep = FLYX_RES_KEEP_STREAMED;
+    f.resident_slots.erase(f.resident_slots.begin());
+    f.resident_slots[0].pool_offset = g / 2;  // overlaps [0, g)
+    f.rebind_pointers();
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, f); }));
+  }
+  // 5. Missing resident[] slot for a resident=1 object -> refused.
+  {
+    auto f = make_base(1u);
+    f.resident_slots.pop_back();
+    f.rebind_pointers();
+    EXPECT(throws_type<std::invalid_argument>([&] { publish_flat(rt, f); }));
+  }
+}
+
 void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
@@ -7585,6 +7713,7 @@ int main() {
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
   run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
       test_stage1_monotonic_dual_copy_and_single_copy_pool);
+  run("test_resident_slot_validation", test_resident_slot_validation);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);

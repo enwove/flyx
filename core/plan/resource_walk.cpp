@@ -2,6 +2,7 @@
 #include "core/plan/resource_walk.h"
 
 #include "core/plan/manifest_keys.h"
+#include "core/plan/pool_layout.h"
 #include "core/plan/stream_arena.h"
 
 #include <algorithm>
@@ -19,6 +20,11 @@ using interfaces::Access;
 using interfaces::ObjectKind;
 using interfaces::ResourceManifest;
 using interfaces::ResourceObject;
+
+bool is_weight_kind(ObjectKind k) {
+  return k == ObjectKind::dense_weights || k == ObjectKind::expert_group || k == ObjectKind::embed_weights ||
+         k == ObjectKind::head_weights || k == ObjectKind::drafter_weights;
+}
 
 struct SubUseRange {
   uint64_t r_begin = 0;
@@ -1493,7 +1499,9 @@ uint64_t active_state_committed_bytes(const ResourceManifest& manifest, int obj_
 FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const WalkResult& walk_result,
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes,
-                                       const WalkPlan* walk_plan, const StreamArenaPlan* arena_plan) {
+                                       const WalkPlan* walk_plan, const StreamArenaPlan* arena_plan,
+                                       const PoolLayout* active_layout, const PoolLayout* decode_layout,
+                                       bool emit_promotions) {
   const WalkPlan default_wp = walk_plan ? WalkPlan{} : floor_plan(manifest);
   const WalkPlan& wp = walk_plan ? *walk_plan : default_wp;
   StreamArenaPlan computed_arena;
@@ -1741,6 +1749,117 @@ FlatResourcePlan flatten_resource_plan(const ResourceManifest& manifest, const W
     out.resident_spans.push_back(make_plain_piece(p));
   }
   out.cold_splits = wp.cold_splits;
+
+  // Emit core-owned resident slot assignments (fixed-VA markers + 256B-aligned pool slots).
+  PoolLayout derived_layout;
+  const PoolLayout* lay = (active_layout && active_layout->valid) ? active_layout : nullptr;
+  if (!lay) {
+    PoolLayoutRequest lreq;
+    lreq.fixed_va.assign(manifest.objects.size(), 0);
+    for (size_t i = 0; i < out.objects.size(); ++i) {
+      const flyx_res_object& fo = out.objects[i];
+      if (fo.resident == 0 || fo.bytes == 0) continue;
+      lreq.objects.push_back(int(i));
+      if (!is_weight_kind(static_cast<ObjectKind>(fo.kind))) lreq.fixed_va[i] = 1;
+    }
+    if (!lreq.objects.empty()) {
+      derived_layout = (req.phase == interfaces::ManifestPhase::prefill)
+                           ? build_prefill_resident_slots(manifest, lreq, out.header.stream_arena_bytes, decode_layout)
+                           : build_pool_layout(manifest, lreq);
+      if (derived_layout.valid) lay = &derived_layout;
+    }
+  }
+  if (lay) {
+    out.resident_slots.reserve(lay->fixed_objects.size() + lay->slots.size());
+    for (int oid : lay->fixed_objects) {
+      if (oid < 0 || size_t(oid) >= out.objects.size() || out.objects[size_t(oid)].bytes == 0) continue;
+      flyx_res_slot rs{};
+      rs.object = oid;
+      rs.flags = 0u;
+      rs.pool_offset = FLYX_RES_FIXED_VA;
+      rs.bytes = out.objects[size_t(oid)].bytes;
+      out.resident_slots.push_back(rs);
+    }
+    for (const PoolSlotLayout& s : lay->slots) {
+      if (s.object_id < 0 || size_t(s.object_id) >= out.objects.size() || s.bytes == 0) continue;
+      flyx_res_slot rs{};
+      rs.object = s.object_id;
+      const bool dual = s.dual_copy ||
+                        (walk_plan && size_t(s.object_id) < walk_plan->ownership.size() &&
+                         walk_plan->ownership[size_t(s.object_id)] == OwnershipPolicy::keep_host_for_streaming);
+      rs.flags = dual ? FLYX_RES_SLOT_DUAL_COPY : 0u;
+      rs.pool_offset = s.offset;
+      rs.bytes = s.bytes;
+      out.resident_slots.push_back(rs);
+    }
+  }
+
+  // Emit prefill clobber schedule and final-pass in-place promotion flags against `decode_layout`.
+  if (req.phase == interfaces::ManifestPhase::prefill && decode_layout && decode_layout->valid &&
+      !decode_layout->slots.empty()) {
+    std::vector<StepArenaWrite> writes;
+    if (out.header.carried_prefill_bytes > 0) {
+      writes.push_back({0, 0, out.header.carried_prefill_bytes, -1});
+    }
+    for (const flyx_res_slot& rs : out.resident_slots) {
+      if (rs.pool_offset == FLYX_RES_FIXED_VA || rs.bytes == 0) continue;
+      const PoolSlotLayout* ds = decode_layout->find(rs.object);
+      if (ds && ds->offset == rs.pool_offset && ds->bytes == rs.bytes) continue;  // in-place survivor
+      writes.push_back({0, rs.pool_offset, rs.pool_offset + rs.bytes, rs.object});
+    }
+    for (const flyx_res_piece& fp : out.pull_before_first) {
+      if (fp.bytes > 0 && fp.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+        writes.push_back({0, fp.arena_offset, fp.arena_offset + fp.bytes, fp.object});
+      }
+    }
+    for (size_t si = 0; si < out.steps.size(); ++si) {
+      const flyx_res_step& st = out.steps[si];
+      if (st.workspace_bytes > 0 && st.workspace_arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+        writes.push_back({int(si), st.workspace_arena_offset, st.workspace_arena_offset + st.workspace_bytes, -1});
+      }
+      for (uint32_t k = 0; k < st.alloc_count; ++k) {
+        const flyx_res_piece& fp = out.pieces[st.alloc_offset + k];
+        if (fp.bytes > 0 && fp.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+          writes.push_back({int(si), fp.arena_offset, fp.arena_offset + fp.bytes, fp.object});
+        }
+      }
+      for (uint32_t k = 0; k < st.pull_count; ++k) {
+        const flyx_res_piece& fp = out.pieces[st.pull_offset + k];
+        if (fp.bytes > 0 && fp.arena_offset != FLYX_RES_NO_ARENA_OFFSET) {
+          writes.push_back({int(si), fp.arena_offset, fp.arena_offset + fp.bytes, fp.object});
+        }
+      }
+    }
+    const std::vector<ClobberEntry> clobs = clobber_list(*decode_layout, writes);
+    out.clobbers.reserve(clobs.size());
+    for (const ClobberEntry& ce : clobs) {
+      flyx_res_clobber fc{};
+      fc.object = ce.object_id;
+      fc.first_write_step = ce.first_write_step;
+      fc.action = (ce.action == ClobberAction::drop) ? uint8_t(FLYX_RES_CLOBBER_DROP)
+                                                     : uint8_t(FLYX_RES_CLOBBER_EVICT);
+      out.clobbers.push_back(fc);
+    }
+    if (emit_promotions) {
+      std::vector<StreamedPull> pulls;
+      std::vector<flyx_res_piece*> pull_ptrs;
+      auto collect_pull = [&](int step, flyx_res_piece& fp) {
+        if (fp.bytes == 0 || fp.arena_offset == FLYX_RES_NO_ARENA_OFFSET) return;
+        pulls.push_back({fp.object, step, fp.arena_offset, fp.offset, fp.bytes, false});
+        pull_ptrs.push_back(&fp);
+      };
+      for (flyx_res_piece& fp : out.pull_before_first) collect_pull(0, fp);
+      for (size_t si = 0; si < out.steps.size(); ++si) {
+        const flyx_res_step& st = out.steps[si];
+        for (uint32_t k = 0; k < st.pull_count; ++k) collect_pull(int(si), out.pieces[st.pull_offset + k]);
+      }
+      compute_in_place_promotions(*decode_layout, writes, pulls);
+      for (size_t i = 0; i < pulls.size(); ++i) {
+        if (pulls[i].promote_in_place) pull_ptrs[i]->flags |= FLYX_RES_PIECE_PROMOTE;
+      }
+    }
+  }
+
   out.rebind_pointers();
   return out;
 }

@@ -318,6 +318,63 @@ void promotions() {
   check(!pulls[7].promote_in_place, "an object the decode does not keep resident is not promoted");
 }
 
+void incremental_update_and_prefill_slots() {
+  // 1. Same-size & cross-size Inkling-2-Mini hole-closing update_pool_layout: 24 coda (8.07 MiB) + 80 core (4.27 MiB).
+  const uint64_t coda_nb = 8460288;
+  const uint64_t core_nb = 4478976;
+  ResourceManifest m;
+  std::vector<int> c, k;
+  for (int i = 0; i < 24; ++i)
+    c.push_back(add(m, "c" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, 23, coda_nb, uint32_t(i)));
+  for (int i = 0; i < 90; ++i)
+    k.push_back(add(m, "k" + std::to_string(i), ObjectKind::expert_group, OwnerKind::layer, 0, core_nb, uint32_t(i)));
+  const int kv = add(m, "kv", ObjectKind::kv_exact, OwnerKind::visit, 0, 4 * kMiB, 0, true);
+
+  PoolLayoutRequest r1;
+  for (int i = 0; i < 24; ++i) r1.objects.push_back(c[size_t(i)]);
+  for (int i = 0; i < 80; ++i) r1.objects.push_back(k[size_t(i)]);
+  r1.objects.push_back(kv);
+  const PoolLayout l1 = plan::build_pool_layout(m, r1);
+  check(l1.valid && plan::validate_pool_layout(m, l1).empty() && l1.fixed_objects == std::vector<int>({kv}),
+        "initial Inkling-style layout valid and keeps kv fixed");
+
+  // Evict 4 non-adjacent coda + 2 core, add 8 core -> hole closing keeps >= 90% unchanged untouched without growing.
+  PoolLayoutRequest r2;
+  for (int i = 0; i < 24; ++i)
+    if (i != 1 && i != 5 && i != 9 && i != 13) r2.objects.push_back(c[size_t(i)]);
+  for (int i = 0; i < 88; ++i)
+    if (i != 3 && i != 25) r2.objects.push_back(k[size_t(i)]);
+  r2.objects.push_back(kv);
+  const uint64_t gran = 2 * kMiB;
+  const uint64_t ceil1 = ((l1.end_bytes + gran - 1) / gran) * gran;
+  const PoolLayout l2 = plan::update_pool_layout(m, r2, &l1, ceil1);
+  check(l2.valid && plan::validate_pool_layout(m, l2).empty() && l2.end_bytes <= ceil1,
+        "incremental update fits within existing mapped ceiling");
+  int unchanged = 0, stayed = 0;
+  for (const auto& s : l2.slots) {
+    if (const auto* old = l1.find(s.object_id)) {
+      ++unchanged;
+      if (old->offset == s.offset) ++stayed;
+    }
+  }
+  check(unchanged == 98 && (unchanged - stayed) <= 8,
+        "hole-closing update relocates O(delta) slots (<= 8 of 98 unchanged)");
+
+  // 2. build_prefill_resident_slots keeps persistent state fixed and high-zone decode weights in-place.
+  const ResourceManifest m10 = ten_slots();
+  PoolLayoutRequest dreq;
+  dreq.objects = all_ids(m10);
+  const PoolLayout dec = plan::build_pool_layout(m10, dreq);
+  PoolLayoutRequest preq;
+  preq.objects = {slot_object(dec, 0), slot_object(dec, 7 * kMiB)};  // 0 is clobbered, 7 MiB survives above 5 MiB
+  const PoolLayout pf = plan::build_prefill_resident_slots(m10, preq, 5 * kMiB, &dec);
+  check(pf.valid && plan::validate_pool_layout(m10, pf).empty(), "prefill resident layout valid");
+  const auto* s7 = pf.find(slot_object(dec, 7 * kMiB));
+  const auto* s0 = pf.find(slot_object(dec, 0));
+  check(s7 && s7->offset == 7 * kMiB && s0 && s0->offset >= 5 * kMiB,
+        "high-zone weight stays in-place at 7 MiB and clobbered weight packs >= arena_bytes (5 MiB)");
+}
+
 }  // namespace
 
 int main() {
@@ -327,5 +384,6 @@ int main() {
   dual_copy_watermark();
   clobbers();
   promotions();
+  incremental_update_and_prefill_slots();
   return test::finish("pool_layout_test");
 }

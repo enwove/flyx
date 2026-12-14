@@ -66,6 +66,18 @@ bool pool_layout_fixed_kind(interfaces::ObjectKind kind);
 // (row_result, feature_tap, staging, graph).  Zero-byte objects get no slot.  No slot is dual_copy until tag_dual_copy.
 PoolLayout build_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request);
 
+// Incremental O(delta) update of a previous decode pool layout: keeps unchanged slots at their exact previous offsets,
+// closes same-size interior holes from the tail when needed, and best-fit places incoming objects within
+// `ceiling_bytes` (0 = max(prev.end_bytes, packed sum)), falling back to a fresh build_pool_layout if needed.
+PoolLayout update_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request,
+                              const PoolLayout* prev, uint64_t ceiling_bytes = 0);
+
+// Lays out prefill-resident objects: persistent state and fixed_va stay fixed; any packable resident weight already in
+// `decode_layout` at offset >= align_up(arena_bytes, alignment) stays in-place (0 copies); remaining packable weights
+// pack at aligned offsets >= arena_bytes (preferring gaps outside surviving decode slots below decode_layout.end_bytes).
+PoolLayout build_prefill_resident_slots(const interfaces::ResourceManifest& manifest, const PoolLayoutRequest& request,
+                                        uint64_t arena_bytes, const PoolLayout* decode_layout = nullptr);
+
 // Checks a layout against its manifest: sorted, aligned, disjoint slots of pool-packable kinds whose bytes match the
 // objects, end_bytes the last slot's end, dual_copy only below the boundary.  Returns an empty string when it holds.
 std::string validate_pool_layout(const interfaces::ResourceManifest& manifest, const PoolLayout& layout,

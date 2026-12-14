@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "core/plan/pool_layout.h"
 #include "core/plan/unified_planner.h"
 
 namespace flyx::plan {
@@ -58,6 +59,7 @@ struct LoadPlacementInput {
 struct LoadPlacement {
   WalkPlan plan;
   WalkResult walk;
+  PoolLayout pool_layout;
   std::unordered_set<uint64_t> pinned;
   std::unordered_set<uint64_t> pageable;
   std::unordered_set<uint64_t> dual_copy_keys;    // [0 .. D_dual): resident in GPU pool + pinned host mirror (0 D2H)

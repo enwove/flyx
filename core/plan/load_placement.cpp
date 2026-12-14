@@ -101,29 +101,7 @@ class ExpertOrder {
     return a < b;
   }
 
-  // Monotonic eviction order from offset 0 (evicted first) to Pool_End (protected suffix):
-  //   drafter -> head -> embed -> layers in reverse order (N-1 .. 0; coldest->hottest experts, then dense).
-  bool evict_earlier(int a, int b) const {
-    const auto& x = in_.manifest.objects[size_t(a)];
-    const auto& y = in_.manifest.objects[size_t(b)];
-    auto rank = [](ObjectKind k) -> int {
-      if (k == ObjectKind::drafter_weights) return 0;
-      if (k == ObjectKind::head_weights) return 1;
-      if (k == ObjectKind::embed_weights) return 2;
-      return 3;
-    };
-    const int rx = rank(x.kind), ry = rank(y.kind);
-    if (rx != ry) return rx < ry;
-    if (rx == 3) {
-      if (x.owner.index != y.owner.index) return x.owner.index > y.owner.index;  // reverse layer order
-      const bool x_exp = (x.kind == ObjectKind::expert_group);
-      const bool y_exp = (y.kind == ObjectKind::expert_group);
-      if (x_exp != y_exp) return x_exp;  // layer experts before layer dense
-      if (x_exp) return hotter(b, a);    // coldest experts first within the layer
-    }
-    if (x.part != y.part) return x.part < y.part;
-    return a < b;
-  }
+  double density_of(int id) const { return density(in_.manifest.objects[size_t(id)]); }
 
  private:
   double density(const ResourceObject& o) const {
@@ -292,6 +270,16 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       out.error = "load resource walk failed: " + std::string(out.walk.error ? out.walk.error : "invalid walk");
       return out;
     }
+    PoolLayoutRequest hreq;
+    hreq.fixed_va.assign(N, 0);
+    for (const auto& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (out.plan.keep[id] == Keep::resident && o.bytes > 0) {
+        hreq.objects.push_back(o.id);
+        if (!weight(o.kind)) hreq.fixed_va[id] = 1;
+      }
+    }
+    out.pool_layout = build_pool_layout(m, hreq);
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
       const uint64_t k = key(o);
@@ -330,7 +318,6 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
 
   // 2. Collect GPU-resident weights from the solved steady decode layout (all movable classes: drafter, head, dense,
   //    embed, expert_group — zero device_bytes/4 fixed-VA locking) ordered monotonically from offset 0 upwards.
-  std::vector<int> gpu_weights;
   if (have_decode) {
     const uint64_t gran = walk_opts.vmm ? walk_opts.vmm->granule_bytes : walk_opts.held_granule_bytes;
     ResourceManifest reservation;
@@ -384,16 +371,37 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       pool_bytes = next_pool;
       out.plan.keep[size_t(id)] = Keep::resident;
       out.plan.ownership[size_t(id)] = OwnershipPolicy::single_copy;
-      gpu_weights.push_back(id);
     }
-    // Re-sort gpu_weights in monotonic eviction order (offset 0 -> Pool_End) for dynamic D_dual prefix assignment.
-    std::sort(gpu_weights.begin(), gpu_weights.end(), [&](int a, int b) { return order.evict_earlier(a, b); });
+  }
+
+  // Build canonical reverse-layer PoolLayout (drafter < head < L_{N-1}..L_0 < embed) for all resident objects.
+  {
+    PoolLayoutRequest preq;
+    preq.fixed_va.assign(N, 0);
+    const bool use_heat = in.heat.has_any_signal();
+    if (use_heat) preq.heat.assign(N, 0.0);
+    for (const auto& o : m.objects) {
+      const size_t id = size_t(o.id);
+      if (out.plan.keep[id] != Keep::resident || !o.bytes) continue;
+      preq.objects.push_back(o.id);
+      if (!weight(o.kind)) {
+        preq.fixed_va[id] = 1;
+      } else if (use_heat && o.kind == ObjectKind::expert_group) {
+        preq.heat[id] = order.density_of(o.id);
+      }
+    }
+    out.pool_layout = build_pool_layout(m, preq);
+    if (!out.pool_layout.valid) {
+      out.error = "load pool layout failed: " + out.pool_layout.error;
+      return out;
+    }
   }
 
   // 3. Size host tiers & dynamic dual-copy prefix D_dual = min(remaining pinned, remaining RAM, optional W_max cap).
   const uint64_t pin_cap = in.budgets.pinned_bytes;
   const uint64_t ram_cap = in.budgets.ram_bytes;
   if (in.explicit_pinned_mb == 0) {
+    tag_dual_copy(out.pool_layout, 0);
     for (const auto& o : m.objects) {
       const size_t id = size_t(o.id);
       if (!weight(o.kind) || !o.bytes || out.plan.keep[id] == Keep::resident) continue;
@@ -422,17 +430,15 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
     if (in.dual_copy_cap_bytes > 0) d_dual = std::min(d_dual, in.dual_copy_cap_bytes);
     if (pin_cap == 0 && ram_cap == 0 && in.dual_copy_cap_bytes == 0) d_dual = UINT64_MAX;
 
-    uint64_t dual_bytes = 0;
+    tag_dual_copy(out.pool_layout, d_dual);
     std::vector<int> dual_assigned;
-    for (int id : gpu_weights) {
-      const uint64_t b = m.objects[size_t(id)].bytes;
-      if (b <= d_dual && dual_bytes <= d_dual - b) {
-        out.plan.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
-        out.plan.moves_off_device_in_other_phase[size_t(id)] = 1;
-        out.plan.host_pageable[size_t(id)] = 0;
-        dual_bytes += b;
-        dual_assigned.push_back(id);
-      }
+    for (const PoolSlotLayout& s : out.pool_layout.slots) {
+      if (!s.dual_copy) continue;
+      const size_t id = size_t(s.object_id);
+      out.plan.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
+      out.plan.moves_off_device_in_other_phase[id] = 1;
+      out.plan.host_pageable[id] = 0;
+      dual_assigned.push_back(s.object_id);
     }
 
     out.walk = walk(m, out.plan, walk_opts);
@@ -481,9 +487,12 @@ LoadPlacement plan_load_placement(const LoadPlacementInput& input, const Unified
       if (lo == 0) {
         out.plan = set_prefix(0);
         out.walk = walk(m, out.plan, walk_opts);
+        tag_dual_copy(out.pool_layout, 0);
       } else {
         out.plan = std::move(best_plan);
         out.walk = std::move(best_wr);
+        const PoolSlotLayout& last_dual = out.pool_layout.slots[lo - 1];
+        tag_dual_copy(out.pool_layout, last_dual.offset + last_dual.bytes);
       }
     }
     if (pin_cap > 0 && pin_over(out.walk)) {

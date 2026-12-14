@@ -30,6 +30,7 @@
 
 namespace flyx::plan {
 
+struct PoolLayout;
 struct StreamArenaPlan;
 
 enum class Keep : uint8_t { resident, streamed, lent, host_read };
@@ -401,7 +402,10 @@ FlatResourcePlan flatten_resource_plan(const interfaces::ResourceManifest& manif
                                        const interfaces::ManifestRequest& req, uint64_t max_workspace_bytes = 0,
                                        const std::unordered_map<uint64_t, uint64_t>* max_object_bytes = nullptr,
                                        const WalkPlan* walk_plan = nullptr,
-                                       const StreamArenaPlan* arena_plan = nullptr);
+                                       const StreamArenaPlan* arena_plan = nullptr,
+                                       const PoolLayout* active_layout = nullptr,
+                                       const PoolLayout* decode_layout = nullptr,
+                                       bool emit_promotions = false);
 
 // Pure-CPU mirror of device-pool peak simulation: returns the exact granule-rounded device VRAM peak
 // (resident pins + single pre-mapped transient arena + active lent pieces + any unarena'd workspace).

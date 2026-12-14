@@ -809,6 +809,82 @@ void test_g1_noncontiguous_tier_coalescing() {
   }
 }
 
+void test_zero_growth_in_place_promotion_and_clobbers() {
+  // 4 sequential layers (2 MiB each) + head (2 MiB): decode layout packs head(0) < L3(2M) < L2(4M) < L1(6M) < L0(8M).
+  // Prefill streams all 5 with pull_ahead=1 -> minimum arena is 4 MiB ([0, 4 MiB)).
+  // Zero-growth promotion must pin head at offset 0 and L3 at offset 2 MiB WITHOUT growing arena past 4 MiB, and
+  // flatten_resource_plan must emit clobbers[] for [0, 4 MiB) and FLYX_RES_PIECE_PROMOTE on head & L3!
+  const uint64_t MiB = 1ull << 20;
+  ResourceManifest m;
+  auto add = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx) {
+    ResourceObject o;
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.bytes = 2 * MiB;
+    return m.add_object(std::move(o));
+  };
+  const int l0 = add("L0", ObjectKind::dense_weights, OwnerKind::layer, 0);
+  const int l1 = add("L1", ObjectKind::dense_weights, OwnerKind::layer, 1);
+  const int l2 = add("L2", ObjectKind::dense_weights, OwnerKind::layer, 2);
+  const int l3 = add("L3", ObjectKind::dense_weights, OwnerKind::layer, 3);
+  const int hd = add("head", ObjectKind::head_weights, OwnerKind::model, 0);
+  const int seq[5] = {l0, l1, l2, l3, hd};
+  for (int i = 0; i < 5; ++i) {
+    ResourceStep s;
+    s.kind = i < 4 ? StepKind::layer : StepKind::head;
+    s.name = "s" + std::to_string(i);
+    s.visit = i;
+    s.physical_layer = i < 4 ? i : -1;
+    s.uses.push_back({seq[i], 0, 2 * MiB, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(std::move(s));
+  }
+
+  plan::PoolLayoutRequest dreq;
+  dreq.objects = {l0, l1, l2, l3, hd};
+  plan::PoolLayout dec = plan::build_pool_layout(m, dreq);
+  plan::tag_dual_copy(dec, 2 * MiB);  // head at [0, 2M) is dual-copy (DROP); L3 at [2M, 4M) is single-copy (EVICT)
+  check(dec.valid && dec.find(hd)->offset == 0 && dec.find(l3)->offset == 2 * MiB,
+        "decode layout places head at 0 and L3 at 2 MiB");
+
+  plan::WalkPlan wp = plan::floor_plan(m);
+  wp.pull_ahead = 1;
+  const auto wr = plan::walk(m, wp);
+  check(wr.valid, "promotion walk valid");
+
+  plan::StreamArenaOptions opt_base;
+  const auto ap_base = plan::plan_stream_arena(m, wp, wr, opt_base);
+  plan::StreamArenaOptions opt_prom;
+  opt_prom.decode_layout = &dec;
+  const auto ap_prom = plan::plan_stream_arena(m, wp, wr, opt_prom);
+  std::string verr;
+  check(ap_prom.valid && plan::validate_stream_arena(m, wp, wr, ap_prom, &verr),
+        "zero-growth promoted arena valid: " + verr);
+  check(ap_prom.arena_bytes == ap_base.arena_bytes && ap_prom.arena_bytes == 4 * MiB,
+        "promotion grows arena by zero bytes (stays 4 MiB)");
+
+  ManifestRequest req;
+  req.phase = ManifestPhase::prefill;
+  req.rows = req.pass_rows = 16;
+  const auto flat = plan::flatten_resource_plan(m, wr, req, 0, nullptr, &wp, &ap_prom, nullptr, &dec,
+                                                /*emit_promotions=*/true);
+  int prom_head = 0, prom_l3 = 0;
+  for (const auto& fp : flat.pieces) {
+    if ((fp.flags & FLYX_RES_PIECE_PROMOTE) != 0u) {
+      if (fp.object == hd && fp.arena_offset == 0) ++prom_head;
+      if (fp.object == l3 && fp.arena_offset == 2 * MiB) ++prom_l3;
+    }
+  }
+  check(prom_head == 1 && prom_l3 == 1,
+        "head (0 MiB) and L3 (2 MiB) both land at decode offsets and carry FLYX_RES_PIECE_PROMOTE");
+  check(flat.clobbers.size() == 2, "exactly the two decode slots inside [0, 4 MiB) appear in clobbers[]");
+  if (flat.clobbers.size() == 2) {
+    check(flat.clobbers[0].object == hd && flat.clobbers[0].action == FLYX_RES_CLOBBER_DROP &&
+              flat.clobbers[1].object == l3 && flat.clobbers[1].action == FLYX_RES_CLOBBER_EVICT,
+          "head is clobbered as DROP (dual-copy) and L3 as EVICT (single-copy); L2..L0 survive untouched");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -822,6 +898,7 @@ int main(int argc, char** argv) {
   test_lent_rows_packed_in_prefill_arena();
   test_write_back_zero_growth_anti_overlap();
   test_g1_noncontiguous_tier_coalescing();
+  test_zero_growth_in_place_promotion_and_clobbers();
 
   if (argc > 2 && argv[2][0] != '\0') {
     run_real_model_suite(plans_dir, argv[2]);

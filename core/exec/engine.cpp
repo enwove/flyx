@@ -3376,7 +3376,8 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
               placement.spilled, double(placement.walk.held_peak_bytes) / (1ull << 20),
               double(placement.walk.host_peak_bytes) / (1ull << 20));
   plan::FlatResourcePlan flat = plan::flatten_resource_plan(
-      manifest, placement.walk, primary_req, max_ws_bytes, &max_obj_bytes, &placement.plan);
+      manifest, placement.walk, primary_req, max_ws_bytes, &max_obj_bytes, &placement.plan, nullptr,
+      &placement.pool_layout);
   flyx_res_layout layout = flat.make_layout();
   plan::set_load_reservation(layout, hand_plan_ ? &hand_reservation : nullptr, pre_decode_held_peak);
   flyx_res_vmm_cost measured_vmm{};
@@ -3431,6 +3432,7 @@ bool Engine::publish_load_resource_manifest(std::string* err, bool publish_initi
   plan_allocator_.seed_host_pageable_keys(placement.pageable, calibrate_after_pack && placement.single_copy_experts);
   if (calibrate_after_pack) {
     plan_allocator_.seed_bound_weights(manifest, flat, resource_active_classes_mask_, &actual_obj_bytes);
+    plan_allocator_.seed_decode_pool_layout(manifest, placement.pool_layout, &actual_obj_bytes);
   }
   unified_manifest_ready_ = true;
   // The published plan made the paged K/V slots an OWNER build binds: B1 is priced again (before it, OWNER built as
