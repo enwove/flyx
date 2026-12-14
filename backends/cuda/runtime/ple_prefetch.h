@@ -1,0 +1,138 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cuda_runtime.h>
+
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+#include "backends/common/packed_rows.h"
+#include "flyx/backend_abi.h"
+
+struct flyx_seq;
+struct flyx_bmodel;
+
+namespace flyx::cuda {
+
+struct Pass;
+struct PleBlock;
+
+// Rows a PLE staging slot holds: a prefill pass's rows go to the device this many at a time through a session's two
+// slots, the host gathering one while the other copies and decodes; a round's rows fit in the first slot.  Heuristic:
+// 512 rows of a 16-head, 72-byte-row table are 576 KiB a slot, a copy long enough to hide its launch, small enough
+// that two slots on the host and two on the device stay a fixed few MiB a session.
+constexpr int kPleStageRows = 512;
+// The most rows a round fetches: its own rows, a wide round's included.
+constexpr int kPleRoundRows = FLYX_MAX_WIDE_ROWS;
+static_assert(kPleRoundRows <= kPleStageRows, "a round's rows stage in the first slot");
+
+// The rows of the PLE blocks whose n-gram table is off the device (PleBlock::store: host memory or the model file), for
+// one session (flyx_seq::ple_prefetch).  Every buffer it stages through is the session's (flyx_seq::alloc and
+// host_alloc, priced by seq_size's dry build), made once at the session's start.
+//
+// A prefill pass (begin_prefill .. end_prefill, around the pass) hashes its rows on the host before any of its work,
+// from the tokens and the n-gram history the caller gives (flyx_prefill_input::prev_tokens), and reads each distinct
+// table row the whole pass needs once, in one batch, while the embedding and the layers before the PLE block run.  At
+// the block (materialize), the pass's or a layer-major sub-pass's rows are gathered on the host from those distinct
+// rows into the staging slots and copied and decoded on the pass's stream: no host function on the stream, no read
+// after the pass starts.  A pass whose history the host does not have (a position past 0 without prev_tokens) or that
+// began no fetch (a probe) hashes on the device and reads its rows at the block, waiting for them there.
+//
+// A round (begin_round at the embedding, materialize_round at the block, end_pass at the pass's end) hashes its rows on
+// the device and reads them on a side stream through host functions, a capture of the round included: the read runs
+// beside the layers before the block, the round's stream waits for the rows only at the block.
+class PlePrefetcher {
+ public:
+  PlePrefetcher() = default;
+  ~PlePrefetcher() { release(); }
+  PlePrefetcher(const PlePrefetcher&) = delete;
+  PlePrefetcher& operator=(const PlePrefetcher&) = delete;
+
+  // A lane for each PLE block of m whose table is off the device; nothing for a model with none.  `failed`: the
+  // session's latch a failed read sets (flyx_seq::ple_failed).  Once a session: a later call does nothing.
+  void allocate(flyx_seq* s, const flyx_bmodel* m, std::atomic<bool>* failed);
+  // Waits for the side stream and every read in flight, then gives back the events and the stream (the session's
+  // buffers are its own to free, after this).
+  void release() noexcept;
+  bool empty() const { return lanes_.empty(); }
+  cudaStream_t side() const { return side_; }
+  // Waits for the side stream and drops what its reads left (the session's stream is idle: sync_stream).
+  void synchronize();
+
+  // A prefill pass of n rows at pos0: tokens[0 .. n), prev_tokens the n_prev tokens right before pos0 (the last at
+  // pos0 - 1; may be null).  A lane whose rows the host cannot hash (pos0 > 0 with fewer than its n-gram history) is
+  // left to materialize's device hash.
+  void begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n, const int32_t* prev_tokens,
+                     int32_t n_prev);
+  // The PLE rows of a prefill pass or sub-pass (ps.rows at the session's position) into ps.v.b.ple_embed.  A failed
+  // read sets the session's latch and leaves the rows as they were: the pass's caller reports it.
+  void materialize(const Pass& ps, const PleBlock& b);
+  // Waits for a read still in flight and gives back the pass's host memory.  Never throws.
+  void end_prefill() noexcept;
+
+  // A round's reads, from its embedding on (its rows' tokens built), of every lane.
+  void begin_round(const Pass& ps);
+  // The round's rows of block b into ps.v.b.ple_embed (begun here where begin_round did not).
+  void materialize_round(const Pass& ps, const PleBlock& b);
+  // The round's stream waits for every read the pass began and did not use (a capture must end joined).
+  void end_pass(const Pass& ps);
+
+  // A round's read for a host function on the side stream (a capture keeps its address): `count` ids into `packed`.
+  struct Op {
+    backends::PackedRows* store = nullptr;
+    const int32_t* ids = nullptr;
+    uint8_t* packed = nullptr;
+    size_t count = 0;
+    backends::PackedRows::AsyncBatch* pending = nullptr;
+    std::atomic<bool>* failed = nullptr;
+  };
+
+ private:
+  struct Slot {
+    uint8_t* host = nullptr;    // kPleStageRows rows of packed rows, page-locked
+    uint8_t* device = nullptr;  // the same on the device
+    cudaEvent_t copied = nullptr;  // the copy from `host` has been made (the host may write it again)
+  };
+  // A pass's distinct rows: the ids of positions [pos0, pos0 + rows), compacted, and the rows read for them.
+  struct PassRows {
+    bool active = false, collected = false;
+    int32_t pos0 = 0, rows = 0;
+    backends::PackedRows::CompactPlan plan;
+    std::vector<uint8_t> unique;
+    backends::PackedRows::AsyncBatch batch;
+    void reset() noexcept;
+  };
+  struct Lane {
+    int block = -1;  // flyx_bmodel::blocks index
+    int state = -1;  // the block's sconv state, which names it
+    backends::PackedRows* store = nullptr;
+    int heads = 0;
+    size_t stride = 0;
+    Slot slots[2];
+    int32_t* round_ids = nullptr;      // kPleRoundRows rows of ids, page-locked: the round's, copied from the device
+    int32_t* round_ids_dev = nullptr;  // the round's ids as the device hashes them
+    cudaEvent_t ready = nullptr;       // recorded on the side stream after the round's rows are on the device
+    backends::PackedRows::AsyncBatch pending;  // the round's read, issued and collected by host functions
+    std::vector<Op> ops;               // ops[R]: a round of R rows
+    bool round_open = false;
+    int round_rows = 0;
+    PassRows pass;
+  };
+  Lane& lane_of(const PleBlock& b);
+  void issue_round(const Pass& ps, Lane& lane, const PleBlock& b);
+  void close_round(Lane& lane, cudaStream_t st);
+  bool fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& b);
+  void stream_rows(const Pass& ps, Lane& lane, const PleBlock& b);
+
+  std::vector<std::unique_ptr<Lane>> lanes_;  // stable addresses: the ops point into them
+  flyx_seq* s_ = nullptr;
+  std::atomic<bool>* failed_ = nullptr;
+  bool allocated_ = false;
+  cudaStream_t side_ = nullptr;
+  cudaEvent_t fork_ = nullptr, join_ = nullptr;
+  std::vector<int32_t> ids_;  // a pass's ids on the host (n * heads), reused
+};
+
+}  // namespace flyx::cuda

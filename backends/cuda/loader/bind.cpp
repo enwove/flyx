@@ -2124,7 +2124,8 @@ bool shape_blocks(flyx_bmodel* m, const flyx_model_desc& d, const StateMap& sm, 
         p.state = state_of(sm.sconv, x.state, "PLE");
         p.dtype = t.dtype;
         p.stride = size_t(t.nbytes / uint64_t(std::max<int64_t>(1, t.shape[0])));
-        // Off the device a session stages the rows it reads (alloc_state: ple_stages); the store itself is host memory.
+        // Off the device a session stages the rows it reads (alloc_state: PlePrefetcher); the store itself is host
+        // memory.
         if (m->ple_placement != FLYX_PLE_GPU)
           p.store = std::shared_ptr<backends::PackedRows>(
               std::shared_ptr<void>(), reinterpret_cast<backends::PackedRows*>(const_cast<uint8_t*>(kShaped)));
@@ -3503,6 +3504,9 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
       L.upload_staged(dst, src, size_t(count) * sizeof(uint64_t));
       return dst;
     };
+    p.host_multipliers.assign(pb.multipliers, pb.multipliers + pb.ngram);
+    p.host_offsets.assign(pb.offsets, pb.offsets + p.heads());
+    p.host_moduli.assign(pb.moduli, pb.moduli + p.heads());
     p.dims.multipliers = upload(pb.multipliers, pb.ngram);
     p.dims.moduli = upload(pb.moduli, p.heads());
     p.dims.offsets = upload(pb.offsets, p.heads());
@@ -3542,10 +3546,10 @@ void bind_skeleton(flyx_bmodel* m, const flyx_model_desc& d, std::optional<uint6
         m->host_bytes += p.store->storage_bytes();
       }
       if (m->verbose) {
-        const char* where = p.table                         ? "pinned host memory, its rows read in place"
-                            : placement == FLYX_PLE_HOST    ? "a pageable copy in host memory"
-                            : placement == FLYX_PLE_HYBRID ? "its file, rows read on demand through a row cache"
-                                                            : "its file, rows read on demand";
+        const char* where = p.table                          ? "pinned host memory, its rows read in place"
+                            : !p.store->is_disk_backed()     ? "a pageable copy in host memory"
+                            : p.store->cache_capacity_rows() ? "its file, rows read on demand through a row cache"
+                                                             : "its file, rows read on demand";
         std::fprintf(stderr, "flyx-cuda: n-gram table %.2f GB in %s (%.2f GB of host memory)\n",
                      double(t.nbytes) / 1e9, where, double(p.table ? t.nbytes : p.store->storage_bytes()) / 1e9);
       }
@@ -4383,7 +4387,7 @@ static int estimate_load_impl(const flyx_model_desc* desc, const flyx_open_optio
     out->offload_pageable_bytes = size_add(out->offload_pageable_bytes,
                                            interfaces::ple_host_bytes(out->ple_placement, ple_tables, hot_bytes));
     // A table read from its file: its readers' pages (ple_io_depth), as the load counts them.
-    if (out->ple_placement == FLYX_PLE_DISK || out->ple_placement == FLYX_PLE_HYBRID)
+    if (out->ple_placement == FLYX_PLE_DISK)
       out->offload_pageable_bytes =
           size_add(out->offload_pageable_bytes, ple_reader_pages * backends::PackedRows::kPageSize);
   }

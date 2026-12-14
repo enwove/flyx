@@ -303,22 +303,7 @@ void alloc_probe_index(flyx_seq& s, const flyx_bmodel* m, const AttnBlock& a, in
 
 void alloc_probe_ple(flyx_seq& s, const flyx_bmodel* m, const PleBlock& p) {
   alloc_probe_sconv(s, m, p.state);
-  if (!p.store) return;
-  if (s.ple_stages.empty()) s.ple_stages.resize(m->states.sconv.size());
-  auto& slot = s.ple_stages.at(size_t(p.state));
-  const size_t count = size_t(flyx::cuda::kPleStage) * size_t(std::max(1, p.heads()));
-  for (int bi = 0; bi < flyx_seq::kPleBufs; ++bi) {
-    auto& buf = slot.bufs[bi];
-    buf.ids = s.host_alloc<int>(count);
-    buf.host = s.host_alloc<uint8_t>(count * std::max<size_t>(1, p.stride));
-    buf.device = s.alloc<uint8_t>(count * std::max<size_t>(1, p.stride));
-    CK(cudaEventCreateWithFlags(&buf.ready_ev, cudaEventDisableTiming));
-    CK(cudaEventCreateWithFlags(&buf.free_ev, cudaEventDisableTiming));
-    for (int n = 1; n <= flyx::cuda::kPleStage; ++n) {
-      buf.ops[n] = {p.store.get(), buf.ids, buf.host, size_t(n) * size_t(p.heads()), &buf.pending, &s.ple_failed};
-    }
-  }
-  create_side(&s.ple_side);
+  if (p.store) s.ple_prefetch.allocate(&s, m, &s.ple_failed);
 }
 
 const MoeBlock* find_moe_block(const flyx_bmodel* m, int32_t block_index) {

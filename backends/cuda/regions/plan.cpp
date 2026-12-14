@@ -917,14 +917,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
   s->qsa_stage_begin(std::move(qsa_staged), ps.v.L.st);
   ResState res_state{};
   res_state.x_cur = ps.v.b.x;
-  for (size_t i = begin; i < end; ++i) {
-    if (ps.p->nodes[i].kind == FLYX_NODE_RUN && ps.p->block[i]) {
-      if (const auto* pb = std::get_if<PleBlock>(ps.p->block[i]); pb && !pb->table && pb->store) {
-        res_state.pass_ple = pb;
-        break;
-      }
-    }
-  }
+  res_state.ple_fetch = ps.round && !s->ple_prefetch.empty();
   Pass cur = ps;
   cur.res = &res_state;
   const auto visits = ps.audit ? ps.audit->visits(ps, begin, end) : std::vector<BusBill::Visit>{};
@@ -1038,7 +1031,7 @@ void forward_nodes(const Pass& ps, size_t begin, size_t end, int copy_prefix) {
     }
     if (prof) CK(cudaEventRecord(s->prof_ev[i - begin + 1], s->st));
   }
-  if (res_state.ple_prefetched) ple_prefetch_discard(cur);
+  if (res_state.ple_fetch) s->ple_prefetch.end_pass(cur);
   if (res_state.expert_work) CK(cudaStreamWaitEvent(ps.v.L.st, s->expert_side.join, 0));
   flush_pending_hc_scatter(cur);
   flush_pending_post_conv(cur, true);
@@ -1323,11 +1316,8 @@ void run_node(const Pass& ps, const flyx_node& n, const Block* b) {
     case FLYX_NODE_RUN:
       if (const auto* e = std::get_if<EmbedBlock>(b)) {
         if (ps.round) build_rows(s->P, s->drafts, -1, rv.b.tokens, ps.rows, st);
-        if (ps.res && ps.res->pass_ple) {
-          const PleBlock* pb = ps.res->pass_ple;
-          ps.res->pass_ple = nullptr;
-          ple_prefetch_begin(ps, *pb);
-        }
+        // The round's PLE rows off the device: read on a side stream from here, beside the layers before the block.
+        if (ps.round && ps.res && ps.res->ple_fetch) s->ple_prefetch.begin_round(ps);
         if (residual16(ps)) {
           embed(rv.b.tokens, e->table, e->hidden, x16_of(rv), ps.rows, st);
           if (ps.n_embeds > 0)

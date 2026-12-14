@@ -1527,6 +1527,7 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
     for (int i = 0; i < desc->n_blocks; ++i)
       if (desc->blocks[i].kind == FLYX_BLOCK_PLE) {
         ple_placement = opts ? opts->ple_placement : FLYX_PLE_AUTO;
+        ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         if (ple_placement == FLYX_PLE_AUTO) {
           size_t free_b = 0, total_b = 0;
           if (!gpu_memory(&free_b, &total_b) && cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
@@ -1538,12 +1539,14 @@ static int open_model_impl(const flyx_model_desc* desc, const flyx_open_options*
             if (desc->weights[w].t) raw_weights += desc->weights[w].t->nbytes;
           const flyx_tensor_view* pt = desc->weights[desc->blocks[i].ple.table].t;
           const bool file_backed = pt && pt->read_at != nullptr;
+          // Off the device: whole on the host where it fits the room the core gives the load (0: unknown, none), else
+          // read from its file through a row cache of ple_hot_bytes (FLYX_PLE_DISK), as the estimate places it.
           if (free_b > raw_weights && free_b - raw_weights >= (uint64_t(4) << 30))
             ple_placement = FLYX_PLE_GPU;
           else
-            ple_placement = file_backed ? FLYX_PLE_DISK : FLYX_PLE_HOST;
+            ple_placement = interfaces::host_ple_placement(pt ? pt->nbytes : 0, file_backed,
+                                                           opts ? opts->ple_host_room : 0, ple_hot_bytes);
         }
-        ple_hot_bytes = opts ? opts->ple_hot_bytes : 0;
         break;
       }
     if (!mxfp4_inputs(*desc, resolved.packed_blocks, &err)) return fail(err);

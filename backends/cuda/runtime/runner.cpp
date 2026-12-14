@@ -334,11 +334,7 @@ void sync_stream(flyx_seq* s) {
     CK(cudaEventRecord(s->idle_ev, s->st));
     poll_event(s->idle_ev, 0);
   }
-  if (s->ple_side.st) {
-    CK(cudaStreamSynchronize(s->ple_side.st));
-    for (auto& ps : s->ple_stages)
-      for (auto& b : ps.bufs) b.pending = {};
-  }
+  s->ple_prefetch.synchronize();
 }
 
 // The session's stream does not wait for the legacy default stream, and a
@@ -540,7 +536,7 @@ void check_ple_io(flyx_seq* s) {
 // fail_exception tells a failed context), then dropped; the state is then unknown past the host's position
 // (state_unknown), which the caller recovers from.
 void check_idle(flyx_seq* s, bool recover = false) {
-  if (recover && !s->pending.empty() && !s->ple_stages.empty())
+  if (recover && !s->pending.empty() && !s->ple_prefetch.empty())
     sync_stream(s);  // the callback may not have reported its failure yet
   if (recover) drain_failed_ple(s, sync_stream);
   else check_ple_io(s);
@@ -588,6 +584,13 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     check_idle(s);  // also guarantees the staging buffer is free
     if (!flyx_room(s->position + n, s->max_ctx)) return fail("context is full");
     if (sample) set_gen(s, sample);
+    // The pass's PLE rows off the device, read from here (hashed on the host), beside everything up to their block;
+    // the pass's host memory for them given back however the call ends.
+    struct PleRows {
+      flyx_seq* s;
+      ~PleRows() { s->ple_prefetch.end_prefill(); }
+    } ple_rows{s};
+    s->ple_prefetch.begin_prefill(s->m, s->position, in->tokens, n, in->prev_tokens, in->n_prev_tokens);
     // Borrow the model's prefill buffers (or this plan's temporary loan buffers) for this pass.
     auto* m = const_cast<flyx_bmodel*>(s->m);
     std::unique_lock<std::mutex> lock(m->prefill_mu);
@@ -794,7 +797,7 @@ int prefill_ex(flyx_plan* p, flyx_seq* s, const flyx_prefill_input* in, const fl
     const int rewind_from = s->rewind_floor();
     for (auto& mt : s->meta)
       if (mt.valid && mt.start + mt.rows < rewind_from) mt.valid = false;
-    if (in->n_embeds > 0 || in->pos_3d || in->set_rope_delta || !s->ple_stages.empty()) sync_stream(s);
+    if (in->n_embeds > 0 || in->pos_3d || in->set_rope_delta) sync_stream(s);
     if (s->ple_failed.load(std::memory_order_acquire)) {
       s->position -= n;  // restore may still use a checkpoint ending before this pass
       s->head_pos = -1;
@@ -2012,13 +2015,13 @@ RoundPass round_pass(flyx_plan* p, flyx_seq* s, const flyx_gen_params* g, bool p
 // Whether an adaptive round of plan p stops on the device on this session: its conditional graph
 // (capture_adaptive_graph) needs graphs, and its bodies may hold no host calls: no pageable K/V's gathers and no PLE
 // store's.  A store's gather could go in the graph's root, ahead of the verify branches, but there nothing overlaps
-// it, where a flat round gathers on a side stream across its first layers (ple_prefetch_begin): Qwen4-35B-A3B
+// it, where a flat round gathers on a side stream across its first layers (PlePrefetcher::begin_round): Qwen4-35B-A3B
 // UD-IQ4_XS with MTP on an RTX 5070 Ti 16 GB (Linux), chat, decode tok/s with its table on disk / hybrid 64 MiB /
 // hybrid 1 GiB: 142-144 / 146-148 / 143-148 stopped in the root, 162 / 161-164 / 161 flat, 161-162 plain.
 bool stops_on_device(const flyx_seq* s, const flyx_plan* p) {
 #if CUDART_VERSION >= 12040
   return p->adaptive() && s->m->allows_graphs() && s->graphs && !s->stop_graph_failed && s->page_layers.empty() &&
-         s->ple_stages.empty() && !s->m->paged_any_pageable_decode;
+         s->ple_prefetch.empty() && !s->m->paged_any_pageable_decode;
 #else
   (void)s;
   (void)p;

@@ -3213,25 +3213,8 @@ void alloc_state(const flyx_bmodel* m, flyx_seq* s) {
        63) /
       64 * 64;
 
-  for (const auto& blk : m->blocks)
-    if (const auto* p = std::get_if<PleBlock>(&blk); p && p->store) {
-      if (s->ple_stages.empty()) s->ple_stages.resize(m->states.sconv.size());
-      auto& slot = s->ple_stages.at(p->state);
-      const size_t count = size_t(flyx::cuda::kPleStage) * p->heads();
-      for (int bi = 0; bi < flyx_seq::kPleBufs; ++bi) {
-        auto& buf = slot.bufs[bi];
-        buf.ids = s->host_alloc<int>(count);
-        buf.host = s->host_alloc<uint8_t>(count * p->stride);
-        buf.device = s->alloc<uint8_t>(count * p->stride);
-        if (!s->dry) {
-          CK(cudaEventCreateWithFlags(&buf.ready_ev, cudaEventDisableTiming));
-          CK(cudaEventCreateWithFlags(&buf.free_ev, cudaEventDisableTiming));
-        }
-        for (int n = 1; n <= flyx::cuda::kPleStage; ++n)
-          buf.ops[n] = {p->store.get(), buf.ids, buf.host, size_t(n) * p->heads(), &buf.pending, &s->ple_failed};
-      }
-    }
-  if (!s->ple_stages.empty() && !s->dry) create_side(&s->ple_side);
+  // The PLE rows off the device: the session's staging (host and device, counted by the dry build like the rest).
+  s->ple_prefetch.allocate(s, m, &s->ple_failed);
   s->ring_snap_cap = std::max(s->pass_cap, m->prefill_launch_rows);
   const size_t demand_gran = vmm_supported() ? vmm_granularity() : 0;
   auto alloc_demand_dev = [&](size_t elem_stride, int64_t max_slots, int group, int pad_slots,
@@ -4459,7 +4442,7 @@ void seq_free(flyx_seq* s) {
     if (bm->paged && (s->session_id || s->binds_paged_slots() || !s->demand_bufs.empty())) {
       try {
         for (cudaStream_t st : {s->st, s->stage_side.st, s->side.st, s->expert_side.st, s->gather_side.st,
-                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_side.st})
+                                s->qsa_side.st, s->qsa_stage_side.st, s->ple_prefetch.side()})
           if (st) CK(cudaStreamSynchronize(st));
         if (bm->paged->direct_seq() == s) bm->paged->release_direct_kv_holds();
         if (s->session_id) bm->paged->detach_session(s->session_id);

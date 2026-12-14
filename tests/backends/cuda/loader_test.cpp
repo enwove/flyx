@@ -2995,10 +2995,10 @@ void ple_beside_offload() {
   }
   opts.ple_host_room = table.size();
   opts.ple_hot_bytes = 1000;
-  flyx_load_estimate hybrid{};
-  require(estimate_load(&d, &opts, kSynthVram, 0, &hybrid) == 0 && hybrid.ple_placement == FLYX_PLE_HYBRID &&
-              hybrid.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
-          "a hybrid PLE table counts its row cache in the host storage");
+  flyx_load_estimate cached{};
+  require(estimate_load(&d, &opts, kSynthVram, 0, &cached) == 0 && cached.ple_placement == FLYX_PLE_DISK &&
+              cached.offload_pageable_bytes == cold.offload_pageable_bytes + 1000,
+          "a PLE table read from its file through a row cache counts the cache in the host storage");
 }
 
 // A PLE table beside an embedding in host memory: bind pins the embedding first (pack_host / mat_host), so AUTO pins

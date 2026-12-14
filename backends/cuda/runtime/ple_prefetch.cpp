@@ -1,0 +1,282 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+
+#include "backends/cuda/runtime/ple_prefetch.h"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <variant>
+
+#include "backends/cuda/backend.h"
+#include "backends/cuda/regions/layers.h"
+#include "ops/ple/hash.h"
+
+namespace flyx::cuda {
+namespace {
+
+// Host functions of a round's read on the side stream: they run in the order the stream gives them, a capture's too.
+void CUDART_CB issue_cb(void* data) noexcept {
+  auto& op = *static_cast<PlePrefetcher::Op*>(data);
+  if (op.failed->load(std::memory_order_acquire)) return;
+  try {
+    *op.pending = op.store->issue(op.ids, op.count, op.packed);
+  } catch (...) {
+    op.failed->store(true, std::memory_order_release);
+  }
+}
+
+void CUDART_CB collect_cb(void* data) noexcept {
+  auto& op = *static_cast<PlePrefetcher::Op*>(data);
+  try {
+    op.store->collect(*op.pending);
+  } catch (...) {
+    op.failed->store(true, std::memory_order_release);
+  }
+}
+
+PleWindow window_of(const flyx_seq* s, const PleBlock& b) {
+  const auto& sc = s->sconv.at(size_t(b.state));
+  return PleWindow{sc.win, sc.replay, sc.w_stride, sc.r_stride};
+}
+
+}  // namespace
+
+void PlePrefetcher::PassRows::reset() noexcept {
+  batch = {};  // waits for a read still in flight into `unique`
+  plan = {};
+  std::vector<uint8_t>().swap(unique);
+  active = collected = false;
+  pos0 = rows = 0;
+}
+
+void PlePrefetcher::allocate(flyx_seq* s, const flyx_bmodel* m, std::atomic<bool>* failed) {
+  if (allocated_) return;
+  allocated_ = true;
+  s_ = s;
+  failed_ = failed;
+  for (size_t i = 0; i < m->blocks.size(); ++i) {
+    const auto* p = std::get_if<PleBlock>(&m->blocks[i]);
+    if (!p || p->table || !p->store) continue;
+    auto lane = std::make_unique<Lane>();
+    lane->block = int(i);
+    lane->state = p->state;
+    lane->store = p->store.get();
+    lane->heads = p->heads();
+    lane->stride = p->stride;
+    const size_t stage = size_mul(size_mul(size_t(kPleStageRows), size_t(lane->heads)), lane->stride);
+    for (Slot& slot : lane->slots) {
+      slot.host = s->host_alloc<uint8_t>(stage);
+      slot.device = s->alloc<uint8_t>(stage);
+      if (!s->dry) CK(create_event_flags(&slot.copied, cudaEventDisableTiming));
+    }
+    const size_t round_ids = size_mul(size_t(kPleRoundRows), size_t(lane->heads));
+    lane->round_ids = s->host_alloc<int32_t>(round_ids);
+    lane->round_ids_dev = s->alloc<int32_t>(round_ids);
+    if (!s->dry) CK(create_event_flags(&lane->ready, cudaEventDisableTiming));
+    lane->ops.resize(size_t(kPleRoundRows) + 1);
+    for (int n = 1; n <= kPleRoundRows; ++n)
+      lane->ops[size_t(n)] = {lane->store, lane->round_ids, lane->slots[0].host, size_t(n) * size_t(lane->heads),
+                              &lane->pending, failed};
+    lanes_.push_back(std::move(lane));
+  }
+  if (lanes_.empty() || s->dry) return;
+  CK(create_stream_flags(&side_, cudaStreamNonBlocking));
+  CK(create_event_flags(&fork_, cudaEventDisableTiming));
+  CK(create_event_flags(&join_, cudaEventDisableTiming));
+}
+
+void PlePrefetcher::release() noexcept {
+  if (side_) cudaStreamSynchronize(side_);
+  for (auto& lane : lanes_) {
+    lane->pending = {};
+    lane->pass.reset();
+    for (Slot& slot : lane->slots)
+      if (slot.copied) cudaEventDestroy(slot.copied);
+    if (lane->ready) cudaEventDestroy(lane->ready);
+  }
+  lanes_.clear();
+  std::vector<int32_t>().swap(ids_);
+  if (fork_) cudaEventDestroy(fork_);
+  if (join_) cudaEventDestroy(join_);
+  if (side_) cudaStreamDestroy(side_);
+  fork_ = join_ = nullptr;
+  side_ = nullptr;
+}
+
+void PlePrefetcher::synchronize() {
+  if (!side_) return;
+  CK(cudaStreamSynchronize(side_));
+  for (auto& lane : lanes_) {
+    lane->pending = {};
+    lane->round_open = false;
+  }
+}
+
+PlePrefetcher::Lane& PlePrefetcher::lane_of(const PleBlock& b) {
+  for (auto& lane : lanes_)
+    if (lane->state == b.state) return *lane;
+  throw std::logic_error("cuda: a PLE block off the device without its session's staging");
+}
+
+// ---- prefill ----------------------------------------------------------------------------------
+
+void PlePrefetcher::begin_prefill(const flyx_bmodel* m, int32_t pos0, const int32_t* tokens, int32_t n,
+                                  const int32_t* prev_tokens, int32_t n_prev) {
+  if (lanes_.empty() || !tokens || n <= 0) return;
+  for (auto& lp : lanes_) {
+    Lane& lane = *lp;
+    lane.pass.reset();
+    const auto& b = std::get<PleBlock>(m->blocks[size_t(lane.block)]);
+    if (b.host_multipliers.empty()) continue;
+    // The host has the history of the pass's first rows only where the caller gave it: the ngram - 1 tokens before
+    // pos0 (fewer only where the sequence starts after fewer).  Else the block hashes on the device from its window.
+    const int32_t history = std::min(pos0, b.dims.ngram - 1);
+    const int32_t given = prev_tokens ? std::max(n_prev, 0) : 0;
+    if (given < history) continue;
+    try {
+      ids_.resize(size_mul(size_t(n), size_t(lane.heads)));
+      ops::ple::hash_pass(b.dims, b.host_multipliers.data(), b.host_offsets.data(), b.host_moduli.data(), pos0, tokens,
+                          n, prev_tokens, given, ids_.data());
+      PassRows& pass = lane.pass;
+      pass.plan = lane.store->plan_compact(ids_.data(), ids_.size());
+      pass.unique.resize(pass.plan.unique_bytes());
+      pass.batch = lane.store->issue_unique(pass.plan.unique_ids.data(), pass.plan.unique_ids.size(),
+                                            pass.unique.data());
+      pass.pos0 = pos0;
+      pass.rows = n;
+      pass.active = true;
+    } catch (...) {
+      lane.pass.reset();  // the block fetches its rows itself (materialize), and reports a failure there
+    }
+  }
+}
+
+void PlePrefetcher::end_prefill() noexcept {
+  for (auto& lane : lanes_) lane->pass.reset();
+  std::vector<int32_t>().swap(ids_);
+}
+
+// A pass's rows hashed on the device, from its window: copied to the host once the stream reaches them, then read.
+// False where the read could not be issued (the latch set).
+bool PlePrefetcher::fetch_on_device(const Pass& ps, Lane& lane, const PleBlock& b) {
+  flyx_seq* s = ps.s;
+  const auto& buf = ps.v.b;
+  const cudaStream_t st = ps.v.L.st;
+  cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
+  CK(cudaStreamIsCapturing(st, &capturing));
+  if (capturing != cudaStreamCaptureStatusNone)
+    throw std::logic_error("cuda: a captured prefill pass reads PLE rows it did not fetch ahead");
+  const int R = ps.rows;
+  ple_hash(b.dims, window_of(s, b), buf.tokens, buf.ple_ids, R, s->P, nullptr, st);
+  ids_.resize(size_mul(size_t(R), size_t(lane.heads)));
+  CK(cudaMemcpyAsync(ids_.data(), buf.ple_ids, ids_.size() * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+  CK(cudaStreamSynchronize(st));
+  PassRows& pass = lane.pass;
+  pass.reset();
+  try {
+    pass.plan = lane.store->plan_compact(ids_.data(), ids_.size());
+    pass.unique.resize(pass.plan.unique_bytes());
+    pass.batch =
+        lane.store->issue_unique(pass.plan.unique_ids.data(), pass.plan.unique_ids.size(), pass.unique.data());
+  } catch (...) {
+    pass.reset();
+    failed_->store(true, std::memory_order_release);
+    return false;
+  }
+  pass.pos0 = s->position;
+  pass.rows = R;
+  pass.active = true;
+  return true;
+}
+
+// The pass's rows from its distinct rows on the host, kPleStageRows at a time through the two slots: the host fills a
+// slot once the copy two chunks back has read it, while the stream copies and decodes the one before.
+void PlePrefetcher::stream_rows(const Pass& ps, Lane& lane, const PleBlock& b) {
+  const PassRows& pass = lane.pass;
+  const cudaStream_t st = ps.v.L.st;
+  const int R = ps.rows, heads = lane.heads, D = b.dims.row_width;
+  const size_t Z = size_t(heads) * size_t(D), stride = lane.stride;
+  const int32_t* local = pass.plan.local_ids.data() + size_t(ps.s->position - pass.pos0) * size_t(heads);
+  const uint8_t* unique = pass.unique.data();
+  for (int r = 0, c = 0; r < R; r += kPleStageRows, ++c) {
+    const int rows = std::min(kPleStageRows, R - r);
+    const size_t n = size_t(rows) * size_t(heads);
+    Slot& slot = lane.slots[c & 1];
+    CK(cudaEventSynchronize(slot.copied));
+    const int32_t* at = local + size_t(r) * size_t(heads);
+    for (size_t i = 0; i < n; ++i) std::memcpy(slot.host + i * stride, unique + size_t(at[i]) * stride, stride);
+    CK(cudaMemcpyAsync(slot.device, slot.host, n * stride, cudaMemcpyHostToDevice, st));
+    CK(cudaEventRecord(slot.copied, st));
+    ple_decode(slot.device, stride, b.dtype, D, nullptr, int(n), ps.v.b.ple_embed + size_t(r) * Z, st, b.scale);
+  }
+}
+
+void PlePrefetcher::materialize(const Pass& ps, const PleBlock& b) {
+  Lane& lane = lane_of(b);
+  const flyx_seq* s = ps.s;
+  PassRows& pass = lane.pass;
+  const bool covered = pass.active && s->position >= pass.pos0 &&
+                       int64_t(s->position) + ps.rows <= int64_t(pass.pos0) + pass.rows;
+  if (!covered && !fetch_on_device(ps, lane, b)) return;
+  if (!pass.collected) {  // the first (sub-)pass at the block waits for the whole pass's read, once
+    pass.collected = true;
+    try {
+      lane.store->collect(pass.batch);
+    } catch (...) {
+      failed_->store(true, std::memory_order_release);
+    }
+  }
+  if (failed_->load(std::memory_order_acquire)) return;
+  stream_rows(ps, lane, b);
+}
+
+// ---- rounds -----------------------------------------------------------------------------------
+
+void PlePrefetcher::issue_round(const Pass& ps, Lane& lane, const PleBlock& b) {
+  const int R = ps.rows;
+  if (R < 1 || R > kPleRoundRows) throw std::logic_error("cuda: a round of " + std::to_string(R) + " PLE rows");
+  const cudaStream_t st = ps.v.L.st;
+  ple_hash(b.dims, window_of(ps.s, b), ps.v.b.tokens, lane.round_ids_dev, R, ps.s->P, tree_of(ps), st);
+  CK(cudaEventRecord(fork_, st));
+  CK(cudaStreamWaitEvent(side_, fork_, 0));
+  CK(cudaMemcpyAsync(lane.round_ids, lane.round_ids_dev, size_t(R) * size_t(lane.heads) * sizeof(int32_t),
+                     cudaMemcpyDeviceToHost, side_));
+  CK(cudaLaunchHostFunc(side_, issue_cb, &lane.ops[size_t(R)]));
+  lane.round_open = true;
+  lane.round_rows = R;
+}
+
+void PlePrefetcher::close_round(Lane& lane, cudaStream_t st) {
+  CK(cudaLaunchHostFunc(side_, collect_cb, &lane.ops[size_t(lane.round_rows)]));
+  CK(cudaEventRecord(join_, side_));
+  CK(cudaStreamWaitEvent(st, join_, 0));
+  lane.round_open = false;
+}
+
+void PlePrefetcher::begin_round(const Pass& ps) {
+  for (auto& lane : lanes_)
+    if (!lane->round_open) issue_round(ps, *lane, std::get<PleBlock>(ps.s->m->blocks[size_t(lane->block)]));
+}
+
+void PlePrefetcher::materialize_round(const Pass& ps, const PleBlock& b) {
+  Lane& lane = lane_of(b);
+  const cudaStream_t st = ps.v.L.st;
+  if (lane.round_open && lane.round_rows != ps.rows) close_round(lane, st);
+  if (!lane.round_open) issue_round(ps, lane, b);
+  const int R = ps.rows;
+  const size_t n = size_t(R) * size_t(lane.heads);
+  Slot& slot = lane.slots[0];
+  CK(cudaLaunchHostFunc(side_, collect_cb, &lane.ops[size_t(R)]));
+  CK(cudaMemcpyAsync(slot.device, slot.host, n * lane.stride, cudaMemcpyHostToDevice, side_));
+  CK(cudaEventRecord(lane.ready, side_));
+  CK(cudaStreamWaitEvent(st, lane.ready, 0));
+  lane.round_open = false;
+  ple_decode(slot.device, lane.stride, b.dtype, b.dims.row_width, nullptr, int(n), ps.v.b.ple_embed, st, b.scale);
+}
+
+void PlePrefetcher::end_pass(const Pass& ps) {
+  for (auto& lane : lanes_)
+    if (lane->round_open) close_round(*lane, ps.v.L.st);
+}
+
+}  // namespace flyx::cuda

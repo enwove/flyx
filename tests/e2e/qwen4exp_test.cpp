@@ -2088,6 +2088,37 @@ void test_ple_long_passes(const std::string& dir, bool fused) {
       else
         check(same_bits(last, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
                                             " passes: the device table's last logits bit for bit");
+      // Also exercise prefill_ex with prev_tokens (host-hashed whole-pass PLE prefetch on continuation passes).
+      if (tier != FLYX_PLE_GPU && api->prefill_ex && passes.size() > 1) {
+        Session s_ex(&engine);
+        std::string err_ex;
+        require(s_ex.init(&err_ex), where + " (prefill_ex): session init: " + err_ex);
+        int at_ex = 0;
+        for (int n : passes) {
+          flyx_prefill_input in{};
+          in.tokens = prompt.data() + at_ex;
+          in.n = n;
+          if (at_ex > 0) {
+            const int prev_n = std::min(at_ex, 8);
+            in.prev_tokens = prompt.data() + (at_ex - prev_n);
+            in.n_prev_tokens = prev_n;
+          }
+          int rc = 0;
+          {
+            std::lock_guard<std::recursive_mutex> rlock(engine.resource_plan_mu());
+            flyx_plan* pass_plan = publish_unified_pass(engine, s_ex, at_ex, n, where + " (prefill_ex)");
+            rc = api->prefill_ex(pass_plan, s_ex.seq(), &in, &gen);
+          }
+          require_ok(rc, "prefill_ex", n);
+          flyx_round_result r{};
+          require_ok(api->read(s_ex.seq(), &r), "read(prefill_ex)", n);
+          at_ex += n;
+        }
+        std::vector<float> last_ex(static_cast<size_t>(vocab));
+        require_ok(api->logits(s_ex.seq(), 0, last_ex.data()), "logits(prefill_ex)", 0);
+        check(same_bits(last_ex, want[k]), "PLE tier " + std::to_string(tier) + ", " + std::to_string(passes.size()) +
+                                               " passes (prefill_ex prev_tokens): device table logits bit for bit");
+      }
     }
     if (tier == FLYX_PLE_GPU) {
       // Observe actual pass boundaries, not the requested chunk printed by bench. A fresh session still

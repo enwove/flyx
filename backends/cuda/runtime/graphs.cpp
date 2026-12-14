@@ -377,7 +377,7 @@ size_t graph_keep(const flyx_seq& s, bool count) {
   // When a drafter has an on-device adaptive graph that covers its verify checkpoints, flat non-adaptive plans for the
   // same drafter within that width are subsumed (if a session falls back to flat, make_room evicts the adaptive graph).
   const bool can_stop_on_device =
-      s.graphs && !s.stop_graph_failed && s.page_layers.empty() && !s.page_spill_auto && s.ple_stages.empty() &&
+      s.graphs && !s.stop_graph_failed && s.page_layers.empty() && !s.page_spill_auto && s.ple_prefetch.empty() &&
       !m->paged_any_pageable_decode;
   auto subsumed_by_adaptive = [&](const flyx_plan* plan) -> bool {
     if (!can_stop_on_device || !plan || plan->adaptive() || !plan->has_draft || plan->tree || plan->nodes.empty())

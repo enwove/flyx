@@ -50,6 +50,7 @@
 #include "backends/cuda/runtime/offload/expert_profile.h"
 #include "backends/cuda/runtime/offload/ddr_envelope.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
+#include "backends/cuda/runtime/ple_prefetch.h"
 #include "backends/cuda/runtime/vision_disk.h"
 #include "core/interfaces/options.h"
 #include "flyx/backend_abi.h"
@@ -1505,28 +1506,10 @@ constexpr int kLayerMajorAutoSubs = 3;
 }  // namespace flyx::cuda
 
 struct flyx_seq {
-  static constexpr int kPleBufs = 2;
-  struct PleOp {
-    flyx::backends::PackedRows* store = nullptr;
-    const int* ids = nullptr;
-    uint8_t* packed = nullptr;
-    size_t count = 0;
-    flyx::backends::PackedRows::AsyncBatch* pending = nullptr;
-    std::atomic<bool>* failed = nullptr;
-  };
-  struct PleBuf {
-    int* ids = nullptr;
-    uint8_t *host = nullptr, *device = nullptr;
-    flyx::backends::PackedRows::AsyncBatch pending;
-    cudaEvent_t ready_ev = nullptr;  // recorded on ple_side.st after H2D completes
-    cudaEvent_t free_ev = nullptr;   // recorded on st after ple_decode finishes reading device
-    PleOp ops[flyx::cuda::kPleStage + 1]{};
-  };
-  struct PleStage {
-    PleBuf bufs[kPleBufs]{};
-  };
-  std::vector<PleStage> ple_stages;
-  flyx::cuda::SideStream ple_side{};  // async PLE D2H / issue / collect / H2D stream overlapped with compute
+  // The rows of the PLE blocks whose table is off the device: a prefill's fetched ahead of the pass, a round's on a
+  // side stream across its first layers (runtime/ple_prefetch.h).  Its buffers are the session's (alloc_state).
+  flyx::cuda::PlePrefetcher ple_prefetch;
+  // A PLE read failed (PlePrefetcher): the rows it fed are not the model's, the state past the host's position unknown.
   std::atomic<bool> ple_failed{false};
   // Rounds a failed call left unread, dropped by the next rewind, restore or whole snapshot load (check_idle): their
   // writes may have gone past the position the host knows, which those recover from as from a failed PLE read.
@@ -1810,7 +1793,7 @@ struct flyx_seq {
     if (gather_side.st) cudaStreamSynchronize(gather_side.st);
     if (qsa_side.st) cudaStreamSynchronize(qsa_side.st);
     if (qsa_stage_side.st) cudaStreamSynchronize(qsa_stage_side.st);
-    if (ple_side.st) cudaStreamSynchronize(ple_side.st);
+    if (ple_prefetch.side()) cudaStreamSynchronize(ple_prefetch.side());
     release_prefill_pool();
     if (profile) print_profile();
     for (auto e : prof_ev)
@@ -1822,15 +1805,7 @@ struct flyx_seq {
       if (e) cudaEventDestroy(e);
     if (idle_ev) cudaEventDestroy(idle_ev);
     if (ready_ev) cudaEventDestroy(ready_ev);
-    for (auto& ps : ple_stages) {
-      for (auto& b : ps.bufs) {
-        b.pending = {};
-        if (b.ready_ev) cudaEventDestroy(b.ready_ev);
-        if (b.free_ev) cudaEventDestroy(b.free_ev);
-      }
-    }
-    ple_stages.clear();
-    flyx::cuda::destroy_side(ple_side);
+    ple_prefetch.release();  // its reads into the session's host buffers end before those are freed
     for (void* p : allocs) cudaFree(p);
     for (void* p : host_allocs) cudaFreeHost(p);
     release_host_pages();
@@ -2310,10 +2285,9 @@ struct ResState {
   PagedRowState* paged_rows = nullptr;  // Class 5 zero-copy streaming-arena / fixed-VA bank state (prefill)
   PendingPostConv pending{};         // deferred post_conv to fuse into next sublayer
   bool expert_work = false;          // this pass forked onto expert_side and must rejoin before leaving capture
-  const PleBlock* pass_ple = nullptr;  // first disk-backed PLE block in this pass for early prefetch
-  bool ple_prefetched = false;       // this pass forked onto ple_side and must rejoin before leaving capture
-  int ple_prefetched_state = -1;     // sconv state index of the prefetched PleBlock
-  int ple_prefetched_rows1 = 0;      // rows issued onto bufs[1] by ple_prefetch_begin (0 when R <= kPleStage)
+  // forward_nodes' round on a session with PLE rows off the device: its embedding begins their reads (begin_round),
+  // and the pass's end joins any it did not use (end_pass), so that a capture ends joined.
+  bool ple_fetch = false;
   // Deferred HC scatter (fused into the following HC MIX/COLLAPSE rmsnorm) and pre-staged x from hc_up_mix.
   bool pending_hc_scatter = false;
   int pending_hc_streams = 0, pending_hc_hidden = 0;
