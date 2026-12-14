@@ -645,6 +645,90 @@ void readers_that_cannot_start(const std::filesystem::path& path) {
           "the host memory counted at load covers the readers' pages the pool grows to: " + std::to_string(at_load));
   }
 }
+
+void batch_overlapped_readers(const std::filesystem::path& path) {
+  // Unaligned offset + non-page-multiple stride + non-4K file tail: exercises coalescing, straddling rows, tail page,
+  // bounded worker count (no 512-thread explosion), multi-page overlapped batch reads, and error propagation.
+  constexpr size_t kOffset = 137;
+  constexpr size_t kStride = 170;
+  constexpr int kRows = 1600;  // ~66.5 pages
+  std::vector<uint8_t> content(kOffset + size_t(kRows) * kStride);
+  for (size_t i = 0; i < content.size(); ++i) content[i] = static_cast<uint8_t>((i * 197 + 31) & 0xFFu);
+  {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    f.exceptions(std::ios::badbit | std::ios::failbit);
+    f.write(reinterpret_cast<const char*>(content.data()), std::streamsize(content.size()));
+  }
+
+  struct BatchSource {
+    flyx::os::MappedFile mapping;
+    std::atomic<uint64_t> batch_calls{0};
+    std::atomic<uint64_t> batch_pages{0};
+    std::atomic<bool> fail_batch{false};
+    static int read_one(const void* ctx, uint64_t at, void* dst, size_t n) {
+      return static_cast<const BatchSource*>(ctx)->mapping.read_direct(at, dst, n) ? 0 : -1;
+    }
+    static int read_many(const void* ctx, const flyx_page_read* reqs, size_t count) {
+      auto& self = *const_cast<BatchSource*>(static_cast<const BatchSource*>(ctx));
+      if (self.fail_batch.load(std::memory_order_acquire)) return -1;
+      self.batch_calls.fetch_add(1, std::memory_order_relaxed);
+      self.batch_pages.fetch_add(count, std::memory_order_relaxed);
+      std::vector<flyx::os::DirectFile::PageRead> page_reqs(count);
+      for (size_t i = 0; i < count; ++i) page_reqs[i] = {reqs[i].offset, reqs[i].dst, reqs[i].bytes};
+      return self.mapping.read_direct_batch(page_reqs.data(), count) ? 0 : -1;
+    }
+  } src;
+  std::string err;
+  if (!src.mapping.open(path.string(), &err)) throw std::runtime_error(err);
+
+  flyx_tensor_view table{};
+  table.file = &src;
+  table.read_at = BatchSource::read_one;
+  table.read_batch = BatchSource::read_many;
+  table.file_offset = kOffset;
+  table.ndim = 2;
+  table.shape[0] = kRows;
+  table.shape[1] = kStride;
+  table.dtype = FLYX_DT_U8;
+  table.nbytes = uint64_t(kRows) * kStride;
+
+  PackedRows::Options opts;
+  opts.io_threads = 4;
+  opts.io_depth = 512;  // mirrors Qwen4 PLE depth: must stay at 4 workers, never spawn 512 threads
+  PackedRows store(table, FLYX_PLE_DISK, 0, 0, opts);
+
+  std::vector<int32_t> ids(kRows);
+  std::iota(ids.begin(), ids.end(), 0);
+  std::reverse(ids.begin(), ids.end());
+  std::vector<uint8_t> out(size_t(kRows) * kStride, 0xCC);
+  store.gather(ids.data(), ids.size(), out.data());
+
+  bool exact = true;
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (std::memcmp(out.data() + i * kStride, content.data() + kOffset + size_t(ids[i]) * kStride, kStride) != 0) {
+      exact = false;
+      break;
+    }
+  }
+  const auto st = store.stats();
+  check(exact, "batch overlapped reader reproduces straddling and tail rows bit-exactly");
+  check(st.readers == 4, "batch overlapped reader keeps fixed 4 workers instead of growing to io_depth=512: " +
+                             std::to_string(st.readers));
+  check(st.in_flight_most > st.readers && src.batch_calls.load() > 0 && src.batch_pages.load() > 0,
+        "batch overlapped reader submits multi-page batches concurrently");
+  check(store.storage_bytes() <= opts.io_depth * PackedRows::kPageSize,
+        "batch overlapped reader stays within io_depth page memory budget");
+
+  // Error propagation on read_batch failure.
+  src.fail_batch.store(true, std::memory_order_release);
+  bool failed = false;
+  try {
+    store.gather(ids.data(), 64, out.data());
+  } catch (const std::runtime_error&) {
+    failed = true;
+  }
+  check(failed, "batch overlapped reader propagates read_batch I/O error");
+}
 }  // namespace
 
 int main() {
@@ -660,6 +744,7 @@ int main() {
   pending_batch_teardown(file);
   all_misses_in_flight(file);
   readers_that_cannot_start(file);
+  batch_overlapped_readers(file);
   std::filesystem::remove(file);
   std::filesystem::remove(big_file);
   return flyx::test::finish("packed_rows");

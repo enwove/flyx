@@ -19,6 +19,7 @@ namespace {
 const flyx_backend_api* backend;
 flyx_tensor_view table;
 decltype(table.read_at) read_row;
+decltype(table.read_batch) read_batch_row;
 std::atomic<bool> fail_next{false};
 std::atomic<int> reads{0};
 std::atomic<int> fail_after{-1};  // the reads to let through before one fails (negative: none fails)
@@ -38,6 +39,7 @@ int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, O
     if (weight.t == &table) continue;  // shared table, wrap its file reader only once
     table = *weight.t;
     read_row = table.read_at;
+    read_batch_row = table.read_batch;
     table.read_at = [](const void* file, uint64_t at, void* dst, size_t bytes) {
       ++reads;
       if (fail_next.exchange(false) || fail_after.fetch_sub(1) == 0) {
@@ -46,6 +48,18 @@ int with_table_reader(const flyx_model_desc* d, const flyx_open_options* opts, O
       }
       return read_row(file, at, dst, bytes);
     };
+    if (read_batch_row) {
+      table.read_batch = [](const void* file, const flyx_page_read* reqs, size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+          ++reads;
+          if (fail_next.exchange(false) || fail_after.fetch_sub(1) == 0) {
+            read_failed = true;
+            return -1;
+          }
+        }
+        return read_batch_row(file, reqs, count);
+      };
+    }
     weight.t = &table;
   }
   desc.weights = weights.data();

@@ -181,11 +181,7 @@ bool read_flyx(const os::MappedFile& file, const std::string& path, ModelFile::C
         return false;
       }
       v.data = p + data_start + off;
-      v.file = &file;
-      v.file_offset = data_start + off;
-      v.read_at = [](const void* f, uint64_t at, void* dst, size_t bytes) {
-        return static_cast<const os::MappedFile*>(f)->read_direct(at, dst, bytes) ? 0 : -1;
-      };
+      bind_tensor_file_readers(&v, &file, data_start + off);
       c->index[it.key()] = c->tensors.size();
       c->tensors.push_back(v);
     }

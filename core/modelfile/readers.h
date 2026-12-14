@@ -70,6 +70,32 @@ inline bool tensor_nbytes(int dtype, const std::vector<int64_t>& shape, uint64_t
   return true;
 }
 
+// Binds positioned file readers onto a tensor view backed by an open MappedFile.
+inline void bind_tensor_file_readers(flyx_tensor_view* v, const os::MappedFile* file, uint64_t offset) {
+  v->file = file;
+  v->file_offset = offset;
+  v->read_at = [](const void* f, uint64_t at, void* dst, size_t bytes) {
+    return static_cast<const os::MappedFile*>(f)->read_direct(at, dst, bytes) ? 0 : -1;
+  };
+#ifdef _WIN32
+  v->read_batch = [](const void* f, const flyx_page_read* reqs, size_t count) {
+    if (count == 0) return 0;
+    if (!reqs) return -1;
+    constexpr size_t kChunk = 64;
+    os::DirectFile::PageRead batch[kChunk];
+    const auto* mf = static_cast<const os::MappedFile*>(f);
+    for (size_t base = 0; base < count; base += kChunk) {
+      const size_t n = std::min(count - base, kChunk);
+      for (size_t i = 0; i < n; ++i) batch[i] = {reqs[base + i].offset, reqs[base + i].dst, reqs[base + i].bytes};
+      if (!mf->read_direct_batch(batch, n)) return -1;
+    }
+    return 0;
+  };
+#else
+  v->read_batch = nullptr;
+#endif
+}
+
 // .flyx (python/convert/flyx_convert/fileformat.py): magic, version, a
 // JSON header, tensors and blobs in an aligned data section.  A file packed
 // from a GGUF (flyx pack: write_packed below) requires "gguf": its header is the

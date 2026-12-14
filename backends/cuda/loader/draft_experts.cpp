@@ -203,6 +203,7 @@ bool draft_experts(const flyx_model_desc& d, const BackendOptions& o, bool fill,
     v.file = nullptr;  // no longer the file's bytes
     v.file_offset = 0;
     v.read_at = nullptr;
+    v.read_batch = nullptr;
     de.file_bytes += src.nbytes;
     de.held_bytes += v.nbytes;
     if (fill) {

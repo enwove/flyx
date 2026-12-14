@@ -53,6 +53,7 @@ class PackedRows {
   // per-set linear tag scans and CLOCK sweeps within a single cache line.
   static constexpr int kWays = 8;
   static constexpr size_t kPageSize = 4096;
+  static constexpr size_t kMaxBatchPages = 64;
   using Options = PackedRowsOptions;
 
   struct Stats {
@@ -217,6 +218,17 @@ class PackedRows {
     try {
       io_threads_ = opts.io_threads;
       io_depth_ = opts.io_threads > 0 ? std::max(opts.io_depth, opts.io_threads) : 0;
+      if (table_.read_batch) {
+        max_readers_ = io_threads_;
+        batch_pages_ = io_threads_ > 0
+                           ? std::clamp<size_t>((io_depth_ + io_threads_ - 1) / io_threads_, 1, kMaxBatchPages)
+                           : kMaxBatchPages;
+        worker_pool_pages_ = max_readers_ * batch_pages_;
+      } else {
+        max_readers_ = io_depth_;
+        batch_pages_ = 1;
+        worker_pool_pages_ = io_depth_;
+      }
       if (io_threads_ > 0) {
         std::lock_guard<std::mutex> lk(queue_mu_);
         grow_readers(io_threads_);
@@ -235,9 +247,11 @@ class PackedRows {
   PackedRows& operator=(const PackedRows&) = delete;
 
   size_t stride() const { return stride_; }
-  // The host memory the store holds or may come to hold: its copy or row cache, and a page for each reader the pool
-  // may grow to (io_depth), counted whole at load rather than as batches grow it.
-  size_t storage_bytes() const { return resident_.size() + payload_.size() + sets_ * sizeof(Set) + io_depth_ * kPageSize; }
+  // The host memory the store holds or may come to hold: its copy or row cache, and the aligned page buffers its
+  // readers may grow to (worker_pool_pages_), counted whole at load rather than as batches grow it.
+  size_t storage_bytes() const {
+    return resident_.size() + payload_.size() + sets_ * sizeof(Set) + worker_pool_pages_ * kPageSize;
+  }
   bool is_disk_backed() const { return resident_.empty(); }
   int cache_ways() const { return kWays; }
   size_t cache_sets() const { return sets_; }
@@ -386,26 +400,27 @@ class PackedRows {
       state->pages.push_back(PageTask{p, begin, s});
     }
 
-    // One reader woken per page, not every idle reader: a pool grown for a prompt's batches would otherwise wake whole
-    // for each decode round's few pages, on the cores the CPU expert path runs on.  A reader still busy takes the
-    // queue's next page before it waits again, so a wake that finds no reader waiting loses no page.  The pool grows
-    // before the batch is queued, and the batch is queued only where a reader will take it: a reader that could not
-    // start leaves nothing queued against `dst` that the caller holds no handle to wait for.
+    // One reader woken per chunk (1 page without read_batch, up to batch_pages_ overlapped pages with read_batch),
+    // not every idle reader: a pool grown for a prompt's batches would otherwise wake whole for each decode round's
+    // few pages, on the cores the CPU expert path runs on.
     const size_t n_pages = state->pages.size();
+    const size_t n_chunks = (n_pages + batch_pages_ - 1) / batch_pages_;
     size_t wake = 0;
     {
       std::lock_guard<std::mutex> lk(queue_mu_);
-      if (workers_.size() < io_depth_) grow_readers(std::min(io_depth_, n_pages));
+      if (workers_.size() < max_readers_) grow_readers(std::min(max_readers_, n_chunks));
       if (!workers_.empty()) {
         queue_.push_back(state);
-        wake = std::min(n_pages, workers_.size());
+        wake = std::min(n_chunks, workers_.size());
       }
     }
     if (wake == 0) {  // no reader (io_threads 0, or none could start): the caller's thread reads the pages
-      AlignedSlab local_page;
-      if (!local_page.allocate(kPageSize, kPageSize))
+      const size_t inline_pages = std::min(n_pages, batch_pages_);
+      AlignedSlab local_pages;
+      if (!local_pages.allocate(inline_pages * kPageSize, kPageSize))
         throw std::runtime_error("PLE: failed to allocate aligned page buffer");
-      for (size_t p = 0; p < state->pages.size(); ++p) process_page(*state, p, local_page.data());
+      for (size_t p = 0; p < n_pages; p += inline_pages)
+        process_pages(*state, p, std::min(p + inline_pages, n_pages), local_pages.data());
       return AsyncBatch(std::move(state));
     }
     for (size_t i = 0; i < wake; ++i) queue_cv_.notify_one();
@@ -452,42 +467,55 @@ class PackedRows {
         .count();
   }
 
-  void process_page(BatchState& batch, size_t page_idx, uint8_t* page_buf) {
-    const PageTask& task = batch.pages[page_idx];
+  void scatter_page(BatchState& batch, const PageTask& task, const uint8_t* page_buf) {
+    for (size_t s = task.slice_begin; s < task.slice_end; ++s) {
+      const PageSlice& sl = batch.slices[s];
+      const MissRow& mr = batch.rows[sl.miss_index];
+      uint8_t* row_dst = batch.dst + mr.first_slot * stride_;
+      std::memcpy(row_dst + sl.dst_off, page_buf + sl.src_off, sl.len);
+      if (batch.remaining[sl.miss_index].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        for (size_t dup : mr.dup_slots) std::memcpy(batch.dst + dup * stride_, row_dst, stride_);
+        insert(mr.id, row_dst);
+      }
+    }
+  }
+
+  void process_pages(BatchState& batch, size_t page_begin, size_t page_end, uint8_t* page_buf) {
+    const size_t n = page_end - page_begin;
     if (!batch.failed.load(std::memory_order_acquire)) {
-      const uint64_t page_off = task.page_index * kPageSize;
-      const size_t read_len =
-          page_off < table_end_ ? size_t(std::min<uint64_t>(kPageSize, table_end_ - page_off)) : kPageSize;
-      const uint64_t reading = reading_.fetch_add(1, std::memory_order_relaxed) + 1;
+      const uint64_t reading = reading_.fetch_add(n, std::memory_order_relaxed) + n;
       for (uint64_t most = in_flight_most_.load(std::memory_order_relaxed);
            reading > most && !in_flight_most_.compare_exchange_weak(most, reading, std::memory_order_relaxed);) {
       }
       const int64_t t0 = steady_now_ns();
-      const int rc = table_.read_at(table_.file, page_off, page_buf, read_len);
+      int rc = 0;
+      if (n > 1 && table_.read_batch) {
+        flyx_page_read reqs[kMaxBatchPages];
+        for (size_t i = 0; i < n; ++i) {
+          reqs[i] = {batch.pages[page_begin + i].page_index * kPageSize, page_buf + i * kPageSize, kPageSize};
+        }
+        rc = table_.read_batch(table_.file, reqs, n);
+      } else {
+        const uint64_t page_off = batch.pages[page_begin].page_index * kPageSize;
+        const size_t read_len =
+            page_off < table_end_ ? size_t(std::min<uint64_t>(kPageSize, table_end_ - page_off)) : kPageSize;
+        rc = table_.read_at(table_.file, page_off, page_buf, read_len);
+      }
       read_ns_.fetch_add(uint64_t(steady_now_ns() - t0), std::memory_order_relaxed);
-      reading_.fetch_sub(1, std::memory_order_relaxed);
+      reading_.fetch_sub(n, std::memory_order_relaxed);
       if (rc != 0) {
         std::lock_guard<std::mutex> lk(batch.mu);
         if (!batch.failed.exchange(true, std::memory_order_acq_rel)) {
-          const int32_t first_row = batch.rows[batch.slices[task.slice_begin].miss_index].id;
+          const int32_t first_row = batch.rows[batch.slices[batch.pages[page_begin].slice_begin].miss_index].id;
           batch.error = "PLE: failed to read packed row " + std::to_string(first_row);
         }
       } else {
-        pages_read_.fetch_add(1, std::memory_order_relaxed);
+        pages_read_.fetch_add(n, std::memory_order_relaxed);
         last_io_ns_.store(steady_now_ns(), std::memory_order_relaxed);
-        for (size_t s = task.slice_begin; s < task.slice_end; ++s) {
-          const PageSlice& sl = batch.slices[s];
-          const MissRow& mr = batch.rows[sl.miss_index];
-          uint8_t* row_dst = batch.dst + mr.first_slot * stride_;
-          std::memcpy(row_dst + sl.dst_off, page_buf + sl.src_off, sl.len);
-          if (batch.remaining[sl.miss_index].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            for (size_t dup : mr.dup_slots) std::memcpy(batch.dst + dup * stride_, row_dst, stride_);
-            insert(mr.id, row_dst);
-          }
-        }
+        for (size_t i = 0; i < n; ++i) scatter_page(batch, batch.pages[page_begin + i], page_buf + i * kPageSize);
       }
     }
-    if (batch.done_pages.fetch_add(1, std::memory_order_acq_rel) + 1 == batch.pages.size()) {
+    if (batch.done_pages.fetch_add(n, std::memory_order_acq_rel) + n == batch.pages.size()) {
       std::lock_guard<std::mutex> lk(batch.mu);
       batch.cv.notify_all();
     }
@@ -498,16 +526,15 @@ class PackedRows {
     return n;
   }
 
-  // Readers up to `n` (queue_mu_ held), each started with its own aligned page, so that every reader in workers_ runs
-  // until shutdown.  Growth stops at the first reader that cannot start (no page, no thread): the batches go to the
-  // readers there are, or to the caller's thread where there are none.
+  // Readers up to `n` (queue_mu_ held), each started with its own aligned buffer, so that every reader in workers_
+  // runs until shutdown.  Growth stops at the first reader that cannot start (no buffer, no thread).
   void grow_readers(size_t n) noexcept {
     while (workers_.size() < n) {
       if (reader_start_failures().load(std::memory_order_relaxed) > 0 &&
           reader_start_failures().fetch_sub(1, std::memory_order_relaxed) > 0)
         return;
       AlignedSlab page;
-      if (!page.allocate(kPageSize, kPageSize)) return;
+      if (!page.allocate(batch_pages_ * kPageSize, kPageSize)) return;
       try {
         workers_.emplace_back([this, page = std::move(page)]() mutable { worker_loop(page.data()); });
       } catch (...) {
@@ -520,17 +547,18 @@ class PackedRows {
   void worker_loop(uint8_t* page_buf) {
     for (;;) {
       std::shared_ptr<BatchState> batch;
-      size_t page_idx = 0;
+      size_t page_begin = 0, page_end = 0;
       {
         std::unique_lock<std::mutex> lk(queue_mu_);
         for (;;) {
           while (!queue_.empty()) {
             auto& front = queue_.front();
-            const size_t idx = front->next_page.fetch_add(1, std::memory_order_relaxed);
+            const size_t idx = front->next_page.fetch_add(batch_pages_, std::memory_order_relaxed);
             if (idx < front->pages.size()) {
               batch = front;
-              page_idx = idx;
-              if (idx + 1 >= front->pages.size()) queue_.pop_front();
+              page_begin = idx;
+              page_end = std::min(idx + batch_pages_, front->pages.size());
+              if (page_end >= front->pages.size()) queue_.pop_front();
               break;
             }
             queue_.pop_front();
@@ -541,7 +569,7 @@ class PackedRows {
           wakeups_.fetch_add(1, std::memory_order_relaxed);
         }
       }
-      process_page(*batch, page_idx, page_buf);
+      process_pages(*batch, page_begin, page_end, page_buf);
     }
   }
 
@@ -638,6 +666,9 @@ class PackedRows {
   size_t sets_ = 0;
   size_t io_threads_ = 0;
   size_t io_depth_ = 0;
+  size_t max_readers_ = 0;
+  size_t batch_pages_ = 1;
+  size_t worker_pool_pages_ = 0;
   std::vector<uint8_t> resident_;
   std::vector<uint8_t> payload_;
   std::unique_ptr<Set[]> cache_;
