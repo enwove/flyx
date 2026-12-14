@@ -15,7 +15,7 @@ CPU-only in PR 1, and default output plus default telemetry stay
 byte-identical.
 
 Related documents: [offload-plan](offload-plan.md), [architecture](architecture.md),
-[weight offload](weight-offload.md#prefill-loans), [numerics](numerics.md).
+[weight offload](https://github.com/enwove/flyx/blob/7672238f71cdd9bcd7590d9fd7bbd1231f5fb1ed/docs/design/weight-offload.md#prefill-loans), [numerics](numerics.md).
 
 > Note: [offload-plan](offload-plan.md) specifies the `OffloadPlan`, `PlanPrices`
 > (Section 5 fifth revision: direct pricing with interned programs, certified
@@ -808,12 +808,12 @@ telemetry JSON stay 100% identical with the flag off.
 | `core/exec/request_plans.cpp` | per-request moves, borrow orchestration, measured price bounds | planner + L4 entry; bounds stay in `PassPrice` |
 | `core/exec/engine.cpp` + `engine.h` | probe fits, width ladder, cost/joint fits, reopen loop, pass-compute probe | rank-ordered selector, sections 4/8, L4 entry; `unmerged_chunk_` restore kept per item 13 |
 | `core/plan/chooser.h` + `chooser.cpp` | shadow selection, hybrid seeding, calibration I/O | selector; hybrid seeding moves to section 6 load logic |
-| `core/exec/plan_shadow.h` + `plan_shadow.cpp` | old-vs-new per-request comparison | nothing (tooling); deleted last |
+| `tests/core/exec/plan_shadow.h` + `plan_shadow.cpp` | old-vs-new per-request comparison | nothing (tooling); deleted last |
 | `tools/plan_calibrate.py` | offline 19-parameter fit | nothing; replaced by L1 probes |
 | `core/plan/prefill_borrow.h` + `prefill_borrow.cpp` | borrow candidate grid + measured bounds | selector `borrowed` branch; bounds kept |
 | `core/plan/request_plan.h` + `request_plan.cpp` | per-request cost, EWMA/dwell/guards | section 4 objective (constraints only; old policy math runs in shadow) |
 | `core/plan/joint_fit.h` + `joint_fit.cpp` | decode-steady-state split | section 4 floor + margins |
-| `core/plan/load_fit.h` + `load_fit.cpp` | load-time chat/long blend | section 4 prior (same blend, one caller) |
+| retired load_fit module | load-time chat/long blend | section 4 prior (same blend, one caller) |
 | `core/plan/pass_width.h` + `pass_width.cpp` | width candidates | section 4 grid |
 | `core/plan/residency_fitter.h` | host-room trial fits | track B: MemoryTable + byte truth |
 | `core/plan/budget.h` + `budget.cpp` | fit orchestration | selector; freeze deleted, clean failure kept (section 9 item 3) |

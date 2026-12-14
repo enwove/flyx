@@ -14,7 +14,7 @@ core/                 Plain C++20 engine, zero CUDA headers
   interfaces/         Shared headers: model.h (open_model), chat.h (open_chat), options.h, vision.h
   modelfile/          Format-agnostic mmap container: .flyx (flyx_format.cpp) & GGUF container (gguf_format.cpp)
   hub/                Hugging Face Hub client (parallel range download, SHA-256, lock/resume, cache scanner)
-  plan/               Program -> backend plan lowering, VRAM/RAM/StrataFlux tier planner (budget.cpp)
+  plan/               Unified placement and pass selection (unified_planner.cpp), residency solver, memory budgets
   session/            Session state & prefix reuse rules, PrefixCache, host/disk SnapshotStore
   exec/               Engine load/unload, unified Request pipeline (request.h), Generation state machine,
                       ReplyText (UTF-8 & stop strings), Scheduler (GPU thread & queue), Telemetry, C API
@@ -50,7 +50,8 @@ backends/cuda/        CUDA 13 backend (shared library): backend.h, blocks.h, bac
   runtime/            Sequence buffers & VMM KV mapping (state.cpp), CUDA-graph rounds & rollback (runner.cpp),
                       round-graph memory and each session's room for it (graphs.cpp), disk-offloaded vision
                       weight streaming (vision_disk.cpp), adaptive host wait (sleep.cpp), NVML telemetry (device_stats.cpp)
-  runtime/offload/    Expert placement, host dot products, dense images and two-slot asynchronous transfers
+  runtime/paged/      Object residency, paged weight binding, transfers and execution of published plans
+  runtime/offload/    Expert layouts, host dot products and cold work dispatched through CpuExecution
   loader/             Block binding & stacked weight layout (bind.cpp), multithreaded pinned upload (weights.cpp)
   variants/           Compiled kernel configs (candidates.toml) and per-GPU tuning tables (<arch>/tables/<sku>.toml)
 apps/                 flyx-cli (unified `flyx` binary + terminal monitor), flyx-server (`serve`: openai_chat.cpp,
@@ -72,7 +73,9 @@ packaging/            Linux tarball + manylinux wheel (package.sh), Windows ZIP 
 
 `Engine::load` routes model loading through `load_unified`. CUDA requires a `ModelTree`. The engine
 reserves virtual addresses, checks the session budget and selects the initial weight layout before
-packing the weights. See [weight placement and context capacity](weight-offload.md).
+packing the weights. An explicit context must fit. Automatic context is bounded by hardware capacity
+and the training length when available. Sessions draw physical KV pages on demand from a shared pool.
+See [weight placement and context capacity](weight-offload.md).
 
 Every entrypoint (HTTP server via `Scheduler`, C API, Python binding, CLI) builds a `Request` (`core/exec/request.h`) and runs the same two functions—wire handlers never reimplement prompt framing or checkpoint rules:
 
