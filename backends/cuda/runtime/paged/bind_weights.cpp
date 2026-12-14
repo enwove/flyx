@@ -702,6 +702,15 @@ void sync_hybrid_planes_quiesced(PagedWeightsState& st, const ObjectTable& tbl) 
   });
 }
 
+void sync_hybrid_planes(PagedWeightsState& st, const ObjectTable& tbl) {
+  auto* pool = st.workers();
+  if (!pool) return;
+  const bool was_paused = pool->paused();
+  if (!was_paused) pool->quiesce();
+  sync_hybrid_planes_quiesced(st, tbl);
+  if (!was_paused) pool->resume();
+}
+
 // What the CPU can run of expert layer `li`'s cold experts, by shape, dtype and activation alone (no worker, scratch
 // or measurement): the one rule the pool's layer slots, cold_layer_caps (ABI 112) and set_resource_plan's check all
 // read.  gate_up: the CPU computes their gate|up; whole: also the activation and down; why: the first condition that
@@ -846,8 +855,7 @@ bool ensure_paged_hybrid_pool(flyx_bmodel* m, PagedWeightsState& st, std::string
   const CpuIsa isa = m->opt.expert_simd >= 512 ? widest
                      : m->opt.expert_simd >= 256 ? std::min(widest, CpuIsa::avx2)
                                                  : CpuIsa::scalar;
-  const int threads =
-      m->opt.expert_hybrid_threads > 0 ? m->opt.expert_hybrid_threads : hybrid_pool_threads(m->opt);
+  const int threads = effective_hybrid_threads(m->opt);
   std::unique_ptr<HybridPool> pool;
   try {
     pool = std::make_unique<HybridPool>(threads, isa);
@@ -2854,11 +2862,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
     }
     if (st.last_retier_moves > 0) {
       m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
-      if (st.workers()) {
-        st.workers()->quiesce();
-        sync_hybrid_planes_quiesced(st, tbl);
-        st.workers()->resume();
-      }
+      sync_hybrid_planes(st, tbl);
       const auto retier_t1 = std::chrono::steady_clock::now();
       st.last_retier_ms = std::chrono::duration<double, std::milli>(retier_t1 - retier_t0).count();
       if (m->verbose) {
@@ -2944,13 +2948,10 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
 
   // 2. Populate resident expert_group objects and update every MoeBlock sharing this physical layer.  Workers for
   //    CPU cold experts were prepared, or the plan refused, by prepare_cpu_cold_experts before load_plan.
-  if (st.hybrid_planes_pending && st.workers()) {
-    st.workers()->quiesce();
-    sync_hybrid_planes_quiesced(st, tbl);
-    st.workers()->resume();
-  }
+  if (st.hybrid_planes_pending) sync_hybrid_planes(st, tbl);
   st.hybrid_planes_pending = false;
   bool any_pageable_decode_model = false;
+  bool any_cpu_decode_model = false;
   bool any_host_changed = false;
   // The pageable expert stage this plan's rounds take (pageable_stage.h): the largest layer's bound for the widest
   // round a lowered plan runs, as the planner priced it (core/plan/pageable_stage.h).  set_resource_plan holds
@@ -3042,6 +3043,7 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
                                " has CPU cold experts but no CPU workers for them");
       }
       const bool effective_cpu = any_cpu_in_layer && !want_all_res;
+      if (effective_cpu) any_cpu_decode_model = true;
       // The graph captures these coefficients by value. Keep them across prefill; a changed
       // decode policy must invalidate the graph even when every weight address stays put.
       if (rt.plan_phase() == 1u) {
@@ -3223,11 +3225,8 @@ void bind_paged_weights(flyx_bmodel* m, const flyx_resource_plan* plan) {
     any_host_changed = true;
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
   }
-  if (any_host_changed && st.workers()) {
-    st.workers()->quiesce();
-    sync_hybrid_planes_quiesced(st, tbl);
-    st.workers()->resume();
-  }
+  if (any_host_changed) sync_hybrid_planes(st, tbl);
+  m->paged_any_cpu_decode = (rt.plan_phase() == 1u) && any_cpu_decode_model;
   // Always keep m->pinned_weight_bytes and paged_any_pageable_decode in sync with active ObjectTable state.
   if (!st.from_test) {
     m->pinned_weight_bytes.store(tbl.weight_pinned_host_bytes(), std::memory_order_relaxed);
@@ -4471,6 +4470,7 @@ void on_paged_plan_cleared(flyx_bmodel* m) {
   release_pageable_stage(m);
   cancel_tail_decode_preload(m);
   m->paged_any_pageable_decode = false;
+  m->paged_any_cpu_decode = false;
   m->paged_weights->resident_populated.clear();
   m->paged_weights->has_decode_sig = false;
   m->paged_weights->initial_high_zone_populated = false;

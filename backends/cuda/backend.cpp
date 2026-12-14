@@ -17,6 +17,7 @@
 #include "backends/cuda/runtime/host_link.h"
 #include "backends/cuda/runtime/offload/expert_path.h"
 #include "backends/cuda/runtime/offload/expert_store.h"
+#include "backends/cuda/runtime/offload/hybrid_pool.h"
 #include "backends/cuda/regions/layers.h"
 #include "core/interfaces/memory_policy.h"
 #include "core/interfaces/options.h"
@@ -2179,6 +2180,7 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     std::unique_lock<std::shared_mutex> residency(m->residency_mu);
     std::lock_guard<std::mutex> lock(m->prefill_mu);
     if (!plan) {
+      if (auto* pool = m->cpu_workers()) pool->quiesce();
       if (paged::has_paged_weights(m)) drain_model_weight_streams(m);
       if (m->paged) m->paged->load_plan(nullptr);
       paged::on_paged_plan_cleared(m);
@@ -2231,6 +2233,9 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
       } catch (const std::exception& e) {
         return fail_exception(e, "set_resource_plan: ");
       }
+      // Keep HybridPool workers asleep across publish, prefill (phase 0), load (phase 2), and mapped-only decode;
+      // only phase-1 decode plans that bind CPU cold experts resume them after binding completes.
+      if (auto* pool = m->cpu_workers()) pool->quiesce();
     }
     // The pageable expert stage goes before the plan maps: its budget counted these bytes as its own to place (the
     // paged pool's, memory()), and a decode plan's bind sizes the stage again for its own rounds.
@@ -2363,6 +2368,9 @@ static int set_resource_plan(flyx_bmodel* m, const flyx_resource_plan* plan) {
     const auto pub_t2 = std::chrono::steady_clock::now();
     if (plan->phase != 3u) {
       paged::bind_active_class_objects(m, &effective_plan);
+      if (plan->phase == 1u && m->paged_any_cpu_decode) {
+        if (auto* pool = m->cpu_workers()) pool->resume();
+      }
     }
     m->paged->fill_live_host_pageable(&effective_plan);
     if (plan->out_object_bytes && !probed_objects.empty()) {
