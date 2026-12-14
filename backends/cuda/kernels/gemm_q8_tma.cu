@@ -13,6 +13,8 @@
 //     the device's SMs: halves A code L2 traffic and runs 3-deep TMA prefetching.
 //   - 64 x 64 x 128 (WM=4, WN=2, MI=1, NI=4, 2 stages, 35 KiB SMEM, 2 CTAs/SM = 16 warps/SM, 128 regs/thread) for
 //     smaller grids where finer block granularity keeps SMs busy.
+// k_gemm_q8_0_tma_hc_mix: the 64 x 64 tile for a Hyper-Connection block's up projection in a prefill pass, its
+// streams' gains mixed in the epilogue (gemm_q8_0_tma_hc_mix), 107-128 regs/thread, no spills, 2 CTAs/SM.
 #include <cuda.h>
 
 #include <atomic>
@@ -280,6 +282,226 @@ __global__ void __launch_bounds__(32 * WM * WN, MIN_CTAS) k_gemm_q8_0_tma_u(cons
     }
 }
 
+// A Hyper-Connection block's up projection fused with its stream mix, for prefill passes (regions/layers.cpp
+// hc_layer): x [M][H] = (sum over c = 0, 1, ... of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, where gain
+// is column c H + i of A W^T (W [streams H][K]) and norm is hc_norm's value, or wide * inv_rms * (offset + w) rounded
+// as k_hc_scatter_rmsnorm rounds hc_norm.  The bits of k_gemm_q8_0_tma_u at the same runs (the same MMAs, the same
+// fmaf chain over K's blocks, the same runs) followed by k_hc_rows, without the gains' [M][streams H] round trip.
+struct HcMixParams {
+  TmaMap a, w;             // codes of A [M][K] and W [streams H][K], boxes of 64 rows x 128 bytes
+  const float* a_scale;    // [M][K / 32]
+  const uint16_t* w_scale; // [streams H][K / 32] binary16
+  const float* wide;       // [M][streams][H] (inv_rms non-null)
+  const float* norm_w;     // [streams][H] (inv_rms non-null)
+  const float* inv_rms;    // [M][streams], or null: norm from hc_norm
+  const float* hc_norm;    // [M][streams][H] (inv_rms null)
+  float* x;                // [M][H]
+  float norm_offset;
+  int M, streams, H, K, runs;
+};
+
+// A CTA computes a 64 x 64 tile of x (rows t0.., columns i0..) on 8 warps (WM = 4, WN = 2: a warp 16 rows x 32
+// columns, as k_gemm_q8_0_tma_u<.., 64, 64, 4, 2, 2, 2>).  For stream c it multiplies W's rows c H + i0 .. + 63: where
+// i0 + 64 > H the box reads stream c + 1's first rows (or zeros past the matrix), columns that are never stored.  The
+// tiles of every (stream, K tile) go through one 2-stage ring in that order, so stream c + 1's first tile is in flight
+// during stream c's epilogue.  KEEP_A (K = 256: A's two K tiles fill the ring's two A stages, tile (c, kt) in stage kt)
+// loads A and its scales once for every stream.  Streams add up in ascending c, each element's sum k_hc_rows's.
+template <bool RUNS, bool KEEP_A>
+__global__ void __launch_bounds__(256, 2) k_gemm_q8_0_tma_hc_mix(const __grid_constant__ HcMixParams p) {
+  constexpr int BT = 64, BN = 64, WN = 2, STAGES = 2, NI = 4, kWarps = 8, kScaleThreads = 64;
+  constexpr int kUnrollU = RUNS ? 1 : 2;
+  using Smem = SmemT<BT, BN, STAGES>;
+  extern __shared__ unsigned char raw[];
+  Smem& sm = *reinterpret_cast<Smem*>((reinterpret_cast<uintptr_t>(raw) + 1023) & ~uintptr_t(1023));
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+  const int i0 = blockIdx.x * BN, t0 = blockIdx.y * BT;
+  const int ktiles = p.K / kBK, units = p.K / 32, tiles = p.streams * ktiles;
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < STAGES; ++s) {
+      mb_init(&sm.full[s], 1 + kScaleThreads);
+      mb_init(&sm.empty[s], kWarps);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+  }
+  __syncthreads();
+  pdl_trigger();
+  pdl_wait();
+
+  // Tile q = c ktiles + kt into stage q % STAGES: W's codes and scales, and A's unless KEEP_A has them already.
+  auto issue = [&](int q, int c, int kt) {
+    const int s = q & (STAGES - 1);
+    const bool with_a = !KEEP_A || q < STAGES;
+    if (tid < kScaleThreads) {
+      if (q >= STAGES) mb_wait(&sm.empty[s], ((q / STAGES) - 1) & 1);
+      if (tid == 0) {
+        mb_expect_tx(&sm.full[s], with_a ? unsigned(BT + BN) * kBK : unsigned(BN) * kBK);
+        if (with_a) tma_2d(sm.a[s], &p.a, kt * kBK, t0, &sm.full[s]);
+        tma_2d(sm.w[s], &p.w, kt * kBK, c * p.H + i0, &sm.full[s]);
+      }
+      if (with_a) {
+        const bool ta = t0 + tid < p.M;
+        cp_async_n(sm.as[s][tid], p.a_scale + size_t(ta ? t0 + tid : 0) * units + 4 * kt, 16, ta);
+      }
+      const bool tw = i0 + tid < p.H;
+      cp_async_n(sm.ws[s][tid], p.w_scale + (tw ? size_t(c) * p.H + i0 + tid : size_t(0)) * units + 4 * kt, 8, tw);
+      cp_async_arrive_noinc(&sm.full[s]);
+    }
+  };
+  issue(0, 0, 0);
+  int next_c = ktiles > 1 ? 0 : 1, next_kt = ktiles > 1 ? 1 : 0;  // tile 1's
+
+  const int wm = warp / WN, wn = warp % WN, g = lane >> 2, t = lane & 3;
+  float acc[NI][4], total[NI][4], sum[NI][4];
+#pragma unroll
+  for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+    for (int e = 0; e < 4; ++e) acc[ni][e] = total[ni][e] = sum[ni][e] = 0.f;
+
+  const int windows = (p.K + kWindowK - 1) / kWindowK;
+  auto run_end_tile = [&](int i) { return min((i + 1) * windows / p.runs * kWindowK, p.K) / kBK; };
+  int run = 0, run_end = run_end_tile(0);
+
+  const int a_row = wm * 16 + (lane & 15), ha = lane >> 4, x7 = lane & 7;
+  const int b_row0 = wn * (8 * NI) + (lane & 7) + ((lane >> 4) << 3), hb = (lane >> 3) & 1;
+  auto load_frags = [&](int s, int u, uint32_t (&af)[4], uint32_t (&bf)[NI][2]) {
+    const int a_col = ((2 * u + ha) ^ x7) << 4;
+    const int b_col = ((2 * u + hb) ^ x7) << 4;
+    ldmatrix_x4(af, sm.a[s] + a_row * kBK + a_col);
+#pragma unroll
+    for (int np = 0; np < NI / 2; ++np) {
+      uint32_t b4[4];
+      ldmatrix_x4(b4, sm.w[s] + (b_row0 + np * 16) * kBK + b_col);
+      bf[2 * np][0] = b4[0], bf[2 * np][1] = b4[1], bf[2 * np + 1][0] = b4[2], bf[2 * np + 1][1] = b4[3];
+    }
+  };
+
+  const int r_base = t0 + wm * 16 + g, col_base = i0 + wn * (8 * NI) + 2 * t;
+  for (int q = 0, c = 0, kt = 0; q < tiles; ++q) {
+    if (q + 1 < tiles) {
+      issue(q + 1, next_c, next_kt);
+      if (++next_kt == ktiles) next_kt = 0, ++next_c;
+    }
+    const int s = q & (STAGES - 1);
+    mb_wait(&sm.full[s], (q / STAGES) & 1);
+    // The four blocks of a stage two at a time (one at a time with RUNS' running totals): 128 registers, no
+    // spills, where all four unrolled spill (the compiler hoists every scale and fragment).
+#pragma unroll kUnrollU
+    for (int u = 0; u < 4; ++u) {
+      uint32_t af[4], bf[NI][2];
+      load_frags(s, u, af, bf);
+      // The block's scales read from shared memory as they are needed (k_gemm_q8_0_tma_u holds the stage's in
+      // registers; the same values): the epilogue's sums take those registers.
+      float da[2], dw[NI][2];
+#pragma unroll
+      for (int h = 0; h < 2; ++h) da[h] = sm.as[s][wm * 16 + g + 8 * h][u];
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+          dw[ni][j] = __half2float(__ushort_as_half(sm.ws[s][wn * (8 * NI) + ni * 8 + 2 * t + j][u]));
+      // A column tile's MMA, then its adds (each element's chain over K as k_gemm_q8_0_tma_u's): four integer
+      // results live at a time.
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        int cc[4];
+        mma_s8_zero(cc, af, bf[ni][0], bf[ni][1]);
+#pragma unroll
+        for (int e = 0; e < 4; ++e)
+          acc[ni][e] = fmaf(__int2float_rn(cc[e]), da[e >> 1] * dw[ni][e & 1], acc[ni][e]);
+      }
+    }
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+    __syncwarp();
+    if (lane == 0) mb_arrive(&sm.empty[s]);
+    if (RUNS && kt + 1 == run_end) {
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          total[ni][e] = run == 0 ? acc[ni][e] : total[ni][e] + acc[ni][e];
+          acc[ni][e] = 0.f;
+        }
+      ++run;
+      if (run < p.runs) run_end = run_end_tile(run);
+    }
+    if (kt + 1 < ktiles) {
+      ++kt;
+      continue;
+    }
+    // Stream c's gains are whole: add its terms in, as k_hc_rows does (stream by stream in ascending c).
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const int r = r_base + 8 * h;
+      if (r >= p.M) continue;
+      const size_t row_at = (size_t(r) * p.streams + c) * p.H;
+      const float inv = p.inv_rms ? p.inv_rms[size_t(r) * p.streams + c] : 0.f;
+#pragma unroll
+      for (int ni = 0; ni < NI; ++ni) {
+        const int col = col_base + ni * 8;
+        if (col >= p.H) continue;
+        const bool pair = col + 1 < p.H;
+        float n0, n1 = 0.f;
+        if (p.inv_rms) {
+          const float* wr = p.wide + row_at + col;
+          const float* nw = p.norm_w + size_t(c) * p.H + col;
+          float w0, w1 = 0.f, g0, g1 = 0.f;
+          if (pair && ((reinterpret_cast<uintptr_t>(wr) | reinterpret_cast<uintptr_t>(nw)) & 7) == 0) {
+            const float2 wv = *reinterpret_cast<const float2*>(wr), gv = *reinterpret_cast<const float2*>(nw);
+            w0 = wv.x, w1 = wv.y, g0 = gv.x, g1 = gv.y;
+          } else {
+            w0 = wr[0], g0 = nw[0];
+            if (pair) w1 = wr[1], g1 = nw[1];
+          }
+          n0 = __fmul_rn(w0 * inv, p.norm_offset + g0);
+          if (pair) n1 = __fmul_rn(w1 * inv, p.norm_offset + g1);
+        } else {
+          const float* nr = p.hc_norm + row_at + col;
+          if (pair && (reinterpret_cast<uintptr_t>(nr) & 7) == 0) {
+            const float2 nv = *reinterpret_cast<const float2*>(nr);
+            n0 = nv.x, n1 = nv.y;
+          } else {
+            n0 = nr[0];
+            if (pair) n1 = nr[1];
+          }
+        }
+        const float gain0 = RUNS ? total[ni][2 * h] : acc[ni][2 * h];
+        sum[ni][2 * h] += hc_mix_term(n0, gain0);
+        if (pair) {
+          const float gain1 = RUNS ? total[ni][2 * h + 1] : acc[ni][2 * h + 1];
+          sum[ni][2 * h + 1] += hc_mix_term(n1, gain1);
+        }
+      }
+    }
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) acc[ni][e] = 0.f;
+    run = 0;
+    run_end = run_end_tile(0);
+    kt = 0;
+    ++c;
+  }
+#pragma unroll
+  for (int h = 0; h < 2; ++h) {
+    const int r = r_base + 8 * h;
+    if (r >= p.M) continue;
+#pragma unroll
+    for (int ni = 0; ni < NI; ++ni) {
+      const int col = col_base + ni * 8;
+      if (col >= p.H) continue;
+      float* dst = p.x + size_t(r) * p.H + col;
+      const float v0 = sum[ni][2 * h] / p.streams, v1 = sum[ni][2 * h + 1] / p.streams;
+      if (col + 1 < p.H && (reinterpret_cast<uintptr_t>(dst) & 7) == 0) {
+        *reinterpret_cast<float2*>(dst) = make_float2(v0, v1);
+      } else {
+        dst[0] = v0;
+        if (col + 1 < p.H) dst[1] = v1;
+      }
+    }
+  }
+}
+
 using EncodeFn = CUresult (*)(CUtensorMap*, CUtensorMapDataType, cuuint32_t, void*, const cuuint64_t*,
                               const cuuint64_t*, const cuuint32_t*, const cuuint32_t*, CUtensorMapInterleave,
                               CUtensorMapSwizzle, CUtensorMapL2promotion, CUtensorMapFloatOOBfill);
@@ -342,7 +564,10 @@ bool gemm_q8_0_tma_supported() {
           return (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>)
                          : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>)) == cudaSuccess &&
                  (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<false, 64, 128, 2, 4, 3, 1>)
-                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 64, 128, 2, 4, 3, 1>)) == cudaSuccess;
+                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_u<true, 64, 128, 2, 4, 3, 1>)) == cudaSuccess &&
+                 (i == 0 ? cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<false, false>) == cudaSuccess &&
+                               cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<false, true>) == cudaSuccess
+                         : cudaFuncGetAttributes(&a, k_gemm_q8_0_tma_hc_mix<true, false>) == cudaSuccess);
         },
         [](int i) {
           auto set = [&](auto k0, auto k1, size_t sm) {
@@ -353,7 +578,11 @@ bool gemm_q8_0_tma_supported() {
           return set(k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2>, k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2>,
                      kSmemBytes<64, 64, 2>) &&
                  set(k_gemm_q8_0_tma_u<false, 64, 128, 2, 4, 3, 1>, k_gemm_q8_0_tma_u<true, 64, 128, 2, 4, 3, 1>,
-                     kSmemBytes<64, 128, 3>);
+                     kSmemBytes<64, 128, 3>) &&
+                 set(k_gemm_q8_0_tma_hc_mix<false, false>, k_gemm_q8_0_tma_hc_mix<true, false>,
+                     kSmemBytes<64, 64, 2>) &&
+                 (i != 0 || set(k_gemm_q8_0_tma_hc_mix<false, true>, k_gemm_q8_0_tma_hc_mix<false, true>,
+                                kSmemBytes<64, 64, 2>));
         },
         [] { cudaGetLastError(); });
   }();
@@ -382,6 +611,28 @@ bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, cons
     if (runs > 1) k_gemm_q8_0_tma_u<true, 64, 64, 4, 2, 2, 2><<<grid, 256, kSmemBytes<64, 64, 2>, st>>>(p);
     else k_gemm_q8_0_tma_u<false, 64, 64, 4, 2, 2, 2><<<grid, 256, kSmemBytes<64, 64, 2>, st>>>(p);
   }
+  return true;
+}
+
+bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
+                          const float* wide, const float* norm_w, float norm_offset, const float* inv_rms,
+                          const float* hc_norm, float* x, int M, int streams, int H, int K, int runs, cudaStream_t st) {
+  const auto al16 = [](const void* v) { return (reinterpret_cast<uintptr_t>(v) & 15) == 0; };
+  const int64_t N = int64_t(streams) * H;
+  if (M < 1 || streams < 1 || H < 1 || K < kWindowK || K % kWindowK || runs < 1 || runs > K / kWindowK || !x ||
+      (inv_rms ? !wide || !norm_w : !hc_norm) || N + 64 > INT32_MAX || (M + 63) / 64 > 65535 || !al16(A) ||
+      !al16(W) || !al16(a_scale) || (reinterpret_cast<uintptr_t>(w_scale) & 7) || !gemm_q8_0_tma_supported())
+    return false;
+  HcMixParams p{};
+  if (!map_codes(&p.a, A, K, M) || !map_codes(&p.w, W, K, int(N))) return false;
+  p.a_scale = a_scale, p.w_scale = w_scale, p.wide = wide, p.norm_w = norm_w, p.inv_rms = inv_rms;
+  p.hc_norm = hc_norm, p.x = x, p.norm_offset = norm_offset;
+  p.M = M, p.streams = streams, p.H = H, p.K = K, p.runs = runs;
+  const dim3 grid((H + 63) / 64, (M + 63) / 64);
+  constexpr size_t smem = kSmemBytes<64, 64, 2>;
+  if (K == 2 * kBK) k_gemm_q8_0_tma_hc_mix<false, true><<<grid, 256, smem, st>>>(p);  // one window: runs == 1
+  else if (runs > 1) k_gemm_q8_0_tma_hc_mix<true, false><<<grid, 256, smem, st>>>(p);
+  else k_gemm_q8_0_tma_hc_mix<false, false><<<grid, 256, smem, st>>>(p);
   return true;
 }
 

@@ -1670,9 +1670,11 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
                 int streams, int hidden, cudaStream_t st);
 // Optional HC scatter (wide += (2 / (1 + exp(-inject / streams))) * x_scat; wide_copy if non-null) fused with
 // per-stream RMSNorm -> hc_norm [rows, streams * hidden], optionally staging into L.scratch (stage, q8) beside it.
+// hc_norm may be null where stage is set (the staged rows alone).  inv_rms_out (or null): each (row, stream)'s
+// 1 / rms [rows][streams], from which gemm_q8_0_tma_hc_mix recomputes hc_norm's values bit for bit.
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
-                        bool stage = false, bool q8 = false);
+                        bool stage = false, bool q8 = false, float* inv_rms_out = nullptr);
 // Fused Q8_0 HC down-projection + scaled SiLU(v / streams) + optional inject projection (stacked Q8_0, separate
 // Q8_0, or BF16 reading float32 hc_norm) for 1..16 rows (W = streams * hidden multiple of 32).  Reads pre-staged
 // Q8_0 activations from L.scratch (written by hc_scatter_rmsnorm or blocks_stage).
@@ -2253,6 +2255,16 @@ bool gemm_q8_0_tma_supported();
 // k_gemm_blocks_q8<FQ8_0> in every configuration.  false (nothing launched): the shapes or pointers do not fit it.
 bool gemm_q8_0_tma(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale, int N, int K,
                    float* y, int ldy, int M, bool accumulate, int runs, cudaStream_t st);
+// A Hyper-Connection block's up projection fused with its stream mix (FLYX_HC_MIX, FLYX_HC_COLLAPSE) for prefill
+// passes: x [M][H] = (sum over c ascending of norm[r][c][i] / (1 + exp(-gain[r][c][i]))) / streams, gain the column
+// c H + i of A W^T as gemm_q8_0_tma computes it at the same runs (W Q8_0 [streams H][K]) and norm, the row's
+// normalized stream, either hc_norm [M][streams][H] (inv_rms null) or computed as hc_scatter_rmsnorm rounds it from
+// wide [M][streams][H], norm_w [streams][H], norm_offset and inv_rms [M][streams] (its inv_rms_out): the bits of
+// gemm_q8_0_tma into [M][streams H] then hc_rows, without the gains' round trip.  false (nothing launched): the
+// shapes or pointers do not fit it.
+bool gemm_q8_0_tma_hc_mix(const int8_t* A, const float* a_scale, const uint8_t* W, const uint16_t* w_scale,
+                          const float* wide, const float* norm_w, float norm_offset, const float* inv_rms,
+                          const float* hc_norm, float* x, int M, int streams, int H, int K, int runs, cudaStream_t st);
 
 // ---- Device-side intra-round confidence stopping (CUDA conditional graphs) ----
 struct DevStopState {

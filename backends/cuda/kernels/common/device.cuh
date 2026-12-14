@@ -76,6 +76,9 @@ __device__ inline void block_sum_n(float (&v)[N]) {
 }
 
 __device__ __forceinline__ float silu(float v) { return v / (1.f + __expf(-v)); }
+// A Hyper-Connection stream's term of the mix, norm sigmoid(gain): k_hc_rows and gemm_q8_0_tma_hc_mix (another
+// translation unit, sm_120a) take this one expression, so their sums have the same bits.
+__device__ __forceinline__ float hc_mix_term(float norm, float gain) { return norm / (1.f + expf(-gain)); }
 // GELU's tanh form (Gemma's gelu_pytorch_tanh; a vision MLP's FLYX_VACT_GELU_TANH): 0.5 v (1 + tanh(sqrt(2 / pi)
 // (v + 0.044715 v^3))).
 __device__ __forceinline__ float gelu_tanh(float v) {

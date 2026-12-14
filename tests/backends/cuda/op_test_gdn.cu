@@ -2847,4 +2847,185 @@ void test_grouped_conv() {
   expect("side 1, accumulate", down(dy, want.size()), want, 1e-6);
 }
 
+
+
+// Hyper-Connection prefill up projection fused with the stream mix (gemm_q8_0_tma_hc_mix, sm_120a): the bits of
+// hc_scatter_rmsnorm + gemm_q8_0_tma into [rows][streams H] + hc_rows (gate 2), reading hc_norm or recomputing it from
+// wide and inv_rms; at the table's runs the configured block kernels' bits (the unfused layer's GEMM); each row's bits
+// whatever the pass's rows (gate 4); float64 on the rounded inputs (gate 1).  Also: a prefill pass's norm staged in 8
+// bits gives blocks_stage's rows of hc_norm (hc_layer stages hc.down's input so where it skips hc_norm).
+void test_hc_prefill_tma_mix() {
+  if (!gemm_q8_0_tma_supported()) {
+    std::printf("  skip hc prefill TMA mix: gemm_q8_0_tma does not run here (sm_120a only)\n");
+    return;
+  }
+  auto raw = [](const float* p, size_t n) {
+    CK(cudaDeviceSynchronize());
+    std::vector<float> h(n);
+    CK(cudaMemcpy(h.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost));
+    return h;
+  };
+  auto same = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+    return a.size() >= n && b.size() >= n && std::memcmp(a.data(), b.data(), n * sizeof(float)) == 0;
+  };
+  auto check_flag = [](bool ok, const std::string& label) {
+    std::printf("  %-4s %s\n", ok ? "ok" : "FAIL", label.c_str());
+    g_fail += !ok;
+  };
+  constexpr int kMaxRows = 128;
+  const double eps = 1e-6, offset = 1.0;
+  for (int streams : {2, 4})
+    for (int H : {128, 192, 99, 2048})
+      for (int rank : {256, 512}) {
+        if (H == 99 && rank == 512) continue;
+        seed("hc prefill tma mix", streams, H, rank);
+        const int W = streams * H, windows = rank / 256;
+        const std::string shape =
+            "hc prefill C=" + std::to_string(streams) + " H=" + std::to_string(H) + " rank=" + std::to_string(rank);
+        const size_t sc_bytes = scratch_bytes(kMaxRows, std::max(W, rank), true);
+        auto* sc_mem = dev<uint8_t>(sc_bytes);
+        const Scratch sc = scratch_in(sc_mem, sc_bytes, kMaxRows, std::max(W, rank), true);
+        Launch L = TL;  // the tests' generic options: gemm_blocks on the configured block kernels, not q8_tma's
+        L.scratch = &sc;
+        const int tuning = L.opt ? L.opt->tuning : -1;
+
+        const Vec wide0 = randv(size_t(kMaxRows) * W), xs = randv(size_t(kMaxRows) * H);
+        const Vec inj = randv(size_t(kMaxRows) * streams), nw = randv(W, 0.2), act = randv(size_t(kMaxRows) * rank);
+        Vec up_w = randv(size_t(W) * rank, 0.1);
+        round_bf16(up_w);
+        bf16* d_upb = up_bf16(up_w);
+        auto* d_pay = dev<uint8_t>(size_t(W) * rank);
+        auto* d_usc = dev<uint16_t>(size_t(W) * (rank / 32));
+        quantize_q8_0(d_upb, W, rank, d_pay, d_usc, 0);
+        const BlockMat upq{d_pay, d_usc, FLYX_DT_GGML_Q8_0, W, true};
+        float *d_xs = up(xs), *d_inj = up(inj), *d_nw = up(nw), *d_act = up(act);
+        const std::vector<float> wide0_f = as_f32(wide0);
+        auto* d_wide = dev<float>(wide0.size());
+        auto* d_norm = dev<float>(wide0.size());
+        auto* d_inv = dev<float>(size_t(kMaxRows) * streams);
+        auto* d_proj = dev<float>(size_t(kMaxRows) * W);
+        auto* d_proj_b = dev<float>(size_t(kMaxRows) * W);
+        auto* d_x = dev<float>(size_t(kMaxRows) * H);
+        auto reset_wide = [&] {
+          CK(cudaMemcpy(d_wide, wide0_f.data(), wide0_f.size() * sizeof(float), cudaMemcpyHostToDevice));
+        };
+        bool takes = true;
+        // The pass's x as the unfused layer leaves it, from the scattered wide (x_scat: a pending scatter folded in).
+        auto unfused = [&](int rows, int phase, int runs, bool scat) {
+          reset_wide();
+          hc_scatter_rmsnorm(scat ? d_xs : nullptr, d_inj, d_wide, nullptr, d_nw, float(offset), float(eps), d_norm,
+                             rows, streams, H, L);
+          blocks_stage(d_act, rank, rank, rows, L, true);
+          takes = gemm_q8_0_tma(sc.q8, sc.q8_scale, upq.data, upq.scales, W, rank, d_proj, W, rows, false, runs, 0) &&
+                  takes;
+          hc_rows(phase, d_x, d_wide, d_norm, nullptr, d_proj, rows, streams, H, 0);
+          return raw(d_x, size_t(rows) * H);
+        };
+        // Fused: hc_norm read (inv_rms null), or skipped (the norm staged in 8 bits where H allows, 1 / rms kept).
+        auto fused = [&](int rows, int runs, bool scat, bool skip) {
+          reset_wide();
+          const bool stage = skip && H % 32 == 0;
+          hc_scatter_rmsnorm(scat ? d_xs : nullptr, d_inj, d_wide, nullptr, d_nw, float(offset), float(eps),
+                             stage ? nullptr : d_norm, rows, streams, H, L, stage, stage, skip ? d_inv : nullptr);
+          blocks_stage(d_act, rank, rank, rows, L, true);
+          CK(cudaMemset(d_x, 0xFF, size_t(rows) * H * sizeof(float)));
+          takes = gemm_q8_0_tma_hc_mix(sc.q8, sc.q8_scale, upq.data, upq.scales, d_wide, d_nw, float(offset),
+                                       skip ? d_inv : nullptr, skip ? nullptr : d_norm, d_x, rows, streams, H, rank,
+                                       runs, 0) &&
+                  takes;
+          return raw(d_x, size_t(rows) * H);
+        };
+
+        // Gate 1's gains in float64, on the act's 8-bit rows and the Q8_0 weights (every rows' prefix of them).
+        blocks_stage(d_act, rank, rank, kMaxRows, L, true);
+        CK(cudaDeviceSynchronize());
+        std::vector<int8_t> aq(size_t(kMaxRows) * rank), wq(size_t(W) * rank);
+        std::vector<float> ad(aq.size() / 32);
+        std::vector<uint16_t> wd(wq.size() / 32);
+        CK(cudaMemcpy(aq.data(), sc.q8, aq.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ad.data(), sc.q8_scale, ad.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(wq.data(), upq.data, wq.size(), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(wd.data(), upq.scales, wd.size() * 2, cudaMemcpyDeviceToHost));
+        Vec a64(aq.size()), w64(wq.size()), gain(size_t(kMaxRows) * W);
+        for (size_t i = 0; i < aq.size(); ++i) a64[i] = double(aq[i]) * ad[i / 32];
+        for (size_t i = 0; i < wq.size(); ++i) w64[i] = double(wq[i]) * from_f16(wd[i / 32]);
+        for (int r = 0; r < kMaxRows; ++r)
+          for (int n = 0; n < W; ++n) {
+            double v = 0;
+            for (int k = 0; k < rank; ++k) v += a64[size_t(r) * rank + k] * w64[size_t(n) * rank + k];
+            gain[size_t(r) * W + n] = v;
+          }
+
+        const int table_runs = gemm_blocks_q8_runs(tuning, W, rank);
+        std::vector<int> run_set{table_runs};
+        for (int r = 1; r <= windows; ++r)
+          if (r != table_runs) run_set.push_back(r);
+        for (int runs : run_set)
+          for (int phase : {FLYX_HC_MIX, FLYX_HC_COLLAPSE})
+            for (bool scat : {false, true}) {
+              const std::string tag = shape + " runs=" + std::to_string(runs) +
+                                      (phase == FLYX_HC_MIX ? " mix" : " collapse") + (scat ? " +scatter" : "");
+              bool by_norm = true, by_inv = true, by_blocks = true, staged = true;
+              std::vector<float> full;
+              for (int rows : {32, 65, kMaxRows}) {
+                const std::vector<float> want = unfused(rows, phase, runs, scat);
+                if (runs == table_runs) {  // the layer's own GEMM (the configured kernels): the TMA kernel's bits
+                  CK(cudaMemset(d_proj_b, 0xFF, size_t(rows) * W * sizeof(float)));
+                  gemm_blocks(d_act, rank, upq, rank, d_proj_b, W, rows, false, L);
+                  by_blocks = by_blocks && same(raw(d_proj, size_t(rows) * W), raw(d_proj_b, size_t(rows) * W),
+                                                size_t(rows) * W);
+                }
+                by_norm = by_norm && same(fused(rows, runs, scat, false), want, size_t(rows) * H);
+                const std::vector<float> got = fused(rows, runs, scat, true);
+                by_inv = by_inv && same(got, want, size_t(rows) * H);
+                if (rows == kMaxRows) full = got;
+                if (rows == 65 && H % 32 == 0 && runs == table_runs && phase == FLYX_HC_MIX) {
+                  unfused(rows, phase, runs, scat);  // d_norm: the pass's hc_norm
+                  reset_wide();
+                  hc_scatter_rmsnorm(scat ? d_xs : nullptr, d_inj, d_wide, nullptr, d_nw, float(offset), float(eps),
+                                     nullptr, rows, streams, H, L, true, true, d_inv);
+                  CK(cudaDeviceSynchronize());
+                  std::vector<int8_t> q_f(size_t(rows) * W), q_b(q_f.size());
+                  std::vector<float> d_f(q_f.size() / 32), d_b(d_f.size());
+                  CK(cudaMemcpy(q_f.data(), sc.q8, q_f.size(), cudaMemcpyDeviceToHost));
+                  CK(cudaMemcpy(d_f.data(), sc.q8_scale, d_f.size() * 4, cudaMemcpyDeviceToHost));
+                  blocks_stage(d_norm, W, W, rows, L, true);
+                  CK(cudaDeviceSynchronize());
+                  CK(cudaMemcpy(q_b.data(), sc.q8, q_b.size(), cudaMemcpyDeviceToHost));
+                  CK(cudaMemcpy(d_b.data(), sc.q8_scale, d_b.size() * 4, cudaMemcpyDeviceToHost));
+                  staged = q_f == q_b && std::memcmp(d_f.data(), d_b.data(), d_f.size() * 4) == 0;
+                  check_flag(staged, tag + " the norm's staged 8-bit rows == blocks_stage(hc_norm)");
+                }
+              }
+              check_flag(takes, tag + " gemm_q8_0_tma and gemm_q8_0_tma_hc_mix take the shapes");
+              if (runs == table_runs)
+                check_flag(by_blocks, tag + " gemm_q8_0_tma == gemm_blocks (32, 65, 128 rows), bit for bit");
+              check_flag(by_norm, tag + " fused reading hc_norm == unfused (32, 65, 128 rows), bit for bit");
+              check_flag(by_inv, tag + " fused from inv_rms == unfused (32, 65, 128 rows), bit for bit");
+              // Gate 4: a row's bits whatever the pass's rows.
+              check_flag(same(fused(32, runs, scat, true), full, size_t(32) * H),
+                         tag + " rows 0..31 of a 32-row pass == of a 128-row one, bit for bit");
+              if (runs == table_runs) {  // gate 1 on the scattered wide (float32) the kernel reads
+                unfused(kMaxRows, phase, runs, scat);
+                const Vec wide_s = down(d_wide, size_t(kMaxRows) * W);
+                Vec mix(size_t(kMaxRows) * H, 0.0), norm(H);
+                for (int r = 0; r < kMaxRows; ++r)
+                  for (int c = 0; c < streams; ++c) {
+                    ops::rmsnorm(&wide_s[(size_t(r) * streams + c) * H], &nw[size_t(c) * H], H, eps, offset,
+                                 norm.data());
+                    for (int i = 0; i < H; ++i)
+                      mix[size_t(r) * H + i] += norm[i] * ops::sigmoid(gain[size_t(r) * W + c * H + i]) / streams;
+                  }
+                expect(tag + " vs float64", Vec(full.begin(), full.end()), mix, 2e-5);
+              }
+            }
+        for (void* p : {static_cast<void*>(sc_mem), static_cast<void*>(d_upb), static_cast<void*>(d_pay),
+                        static_cast<void*>(d_usc), static_cast<void*>(d_xs), static_cast<void*>(d_inj),
+                        static_cast<void*>(d_nw), static_cast<void*>(d_act), static_cast<void*>(d_wide),
+                        static_cast<void*>(d_norm), static_cast<void*>(d_inv), static_cast<void*>(d_proj),
+                        static_cast<void*>(d_proj_b), static_cast<void*>(d_x)})
+          CK(cudaFree(p));
+      }
+}
+
 }  // namespace flyx::optest

@@ -392,6 +392,7 @@ void test_pageable_kv_ops();
 void test_ring_publish();
 void test_quantize_nvfp4();
 void test_hc();
+void test_hc_prefill_tma_mix();
 void test_sparse_index();
 void test_sparse_index_wide(bool fp8, bool rotary, bool yarn = false);
 void test_sparse_index_indirection();

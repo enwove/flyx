@@ -206,6 +206,7 @@ void run_shard_blocks() {
   test_lora_kernels();
   test_moe_lora();
   test_hc();
+  test_hc_prefill_tma_mix();
   test_qsa_all();
   test_ple();
   test_grouped_conv();
@@ -287,6 +288,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[2], "qsa") == 0) filtered_test = test_qsa_all;
     if (std::strcmp(argv[2], "blocks") == 0) filtered_test = test_blocks_family;
     if (std::strcmp(argv[2], "hc") == 0) filtered_test = test_hc;
+    if (std::strcmp(argv[2], "hc_prefill") == 0) filtered_test = test_hc_prefill_tma_mix;
     if (std::strcmp(argv[2], "gpt_oss") == 0) filtered_test = test_gpt_oss;
     if (std::strcmp(argv[2], "gemma4") == 0) filtered_test = test_gemma4;
     if (std::strcmp(argv[2], "moe_lora") == 0) filtered_test = test_moe_lora;
@@ -304,7 +306,7 @@ int main(int argc, char** argv) {
                  "usage: cuda_op_test [--shard gemm|blocks|attention|models|gpt_oss|hybrid] "
                  "[--filter attention|ple|attn_res_mix|shortconv_res_mix_norm|inkling2_rel_attn|inkling2_moe|"
                  "inkling2_loop_ctrl|inkling2_shortconv|moe_prompt_fast|"
-                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|gpt_oss|gemma4|moe_lora|prefill_shapes]\n");
+                 "separate_gate_up|hybrid_gate_up|hybrid_split|qsa|blocks|hc|hc_prefill|gpt_oss|gemma4|moe_lora|prefill_shapes]\n");
     return 2;
   }
   // A nonfinite element between two matching ones must not disappear in the max-error reduction.

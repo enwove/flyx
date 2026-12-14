@@ -40,7 +40,7 @@ __global__ void k_hc_rows(int phase, float* x, float* wide, const float* norm, c
       wide[j] = v;
       if (wide_copy) wide_copy[j] = v;
     } else {
-      sum += norm[j] / (1.f + expf(-gain[j]));
+      sum += hc_mix_term(norm[j], gain[j]);
     }
   }
   if (phase == FLYX_HC_MIX || phase == FLYX_HC_COLLAPSE) x[x_at] = sum / streams;
@@ -97,7 +97,8 @@ __global__ void __launch_bounds__(512, 2)
 template <int Cache>
 __global__ void __launch_bounds__(512, 2)
     k_hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy,
-                         const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden) {
+                         const float* __restrict__ w, float offset, float eps, Out o, int streams, int hidden,
+                         float* inv_rms_out) {
   pdl_trigger();
   const int c = blockIdx.x, r = blockIdx.y;
   const int W = streams * hidden;
@@ -146,6 +147,7 @@ __global__ void __launch_bounds__(512, 2)
     }
   }
   const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  if (inv_rms_out && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
   if (o.q8) {
 #pragma unroll
     for (int u = 0; u < Cache; ++u) {
@@ -172,7 +174,7 @@ __global__ void __launch_bounds__(512, 2)
 // Multi-CTA per-stream RMSNorm when no in-place scatter writes to `wide` (race-free, bit-identical to k_hc_rmsnorm).
 __global__ void __launch_bounds__(512, 2)
     k_hc_rmsnorm_spread(const float* wide, const float* __restrict__ w, float offset, float eps, Out o, int streams,
-                        int hidden) {
+                        int hidden, float* inv_rms_out) {
   pdl_trigger();
   const int c = blockIdx.x, seg = blockIdx.y, r = blockIdx.z;
   const int i = seg * 512 + threadIdx.x;
@@ -188,6 +190,7 @@ __global__ void __launch_bounds__(512, 2)
     ss = __fmaf_rn(v, v, ss);
   }
   const float inv = rsqrtf(hc_block512_sum(ss) / hidden + eps);
+  if (inv_rms_out && seg == 0 && threadIdx.x == 0) inv_rms_out[size_t(r) * streams + c] = inv;
   if (o.q8) {
     // Launcher guarantees hidden % 32 == 0 when o.q8 is set, so every warp is wholly in-bounds or out-of-bounds.
     if (i < hidden) put_q8<false, true>(o, r, (c * hidden + i) >> 5, __fmul_rn(xval * inv, offset + wval));
@@ -699,9 +702,10 @@ void hc_rmsnorm(const float* x, int ldx, const float* w, float offset, float eps
 
 void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, float* wide_copy, const float* w,
                         float offset, float eps, float* hc_norm, int rows, int streams, int hidden, const Launch& L,
-                        bool stage, bool q8) {
+                        bool stage, bool q8, float* inv_rms_out) {
   if (stage && q8 && hidden % 32 != 0)
     throw std::runtime_error("hc_scatter_rmsnorm: Q8 staging requires hidden multiple of 32");
+  if (!stage && !hc_norm) throw std::runtime_error("hc_scatter_rmsnorm: no output (hc_norm null and nothing staged)");
   Out o{};
   if (stage) {
     o = split_out(L, rows, streams * hidden, q8);
@@ -711,15 +715,15 @@ void hc_scatter_rmsnorm(const float* x_scat, const float* inject, float* wide, f
   }
   if (!x_scat && rows <= 16) {
     launch_dependent(k_hc_rmsnorm_spread, dim3(streams, ceil_div(hidden, 512), rows), dim3(512), L, wide, w, offset,
-                     eps, o, streams, hidden);
+                     eps, o, streams, hidden, inv_rms_out);
     return;
   }
   if (hidden <= 2560) {
     launch_dependent(k_hc_scatter_rmsnorm<5>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide, wide_copy, w,
-                     offset, eps, o, streams, hidden);
+                     offset, eps, o, streams, hidden, inv_rms_out);
   } else {
     launch_dependent(k_hc_scatter_rmsnorm<kHcNormCache>, dim3(streams, rows), dim3(512), L, x_scat, inject, wide,
-                     wide_copy, w, offset, eps, o, streams, hidden);
+                     wide_copy, w, offset, eps, o, streams, hidden, inv_rms_out);
   }
 }
 

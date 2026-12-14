@@ -4,7 +4,7 @@
 //
 //   cuda_bench qwen4 [--ops a,b,...] [--rows r,r,...] [--reps N] [--list]
 //
-// --ops takes groups (q8_prefill, hc_decode, router) or the ops in them (--list); every op when left out.
+// --ops takes groups (q8_prefill, hc_decode, hc_prefill, router) or the ops in them (--list); every op when left out.
 //   q8_prefill  the seven Q8_0 dense projections of a prompt pass (inputs staged once in 8 bits, blocks_stage(..., true))
 //               on each kernel that can run them: blocks_q8 (k_gemm_blocks_q8 in the table's configuration, q8_tma
 //               off: the reference bits), q8_pass (gemm_q8_0_pass, called directly wherever K % 64 == 0, also under
@@ -13,6 +13,12 @@
 //   hc_decode   a Hyper-Connection block of a round (4 streams of 2048, rank 256, Q8_0 weights): hc_scatter_rmsnorm
 //               (scatter, staged in 8 bits), hc_down_silu_q8 (the stacked 260 x 8192 down | inject), hc_up_mix_q8
 //               (8192 x 256, the next input staged in 8 bits) and the three back to back.  Rows 1..16.
+//   hc_prefill  a Hyper-Connection block of a prompt pass (the same shapes), unfused (the layer's path off sm_120a:
+//               hc_scatter_rmsnorm into hc_norm, gemm_q8_0_tma into the [rows][8192] gains, hc_rows) against fused
+//               (gemm_q8_0_tma_hc_mix reading hc_norm, or recomputing it from wide and inv_rms): hc_up_mix the up
+//               projection and mix alone (the act staged once), hc_block also the norm and its staging in 8 bits for
+//               the down projection (unfused: hc_norm then blocks_stage of it; fused: staged by the norm, no hc_norm),
+//               the down GEMM itself left out (the same in both).  Rows > 16; bits against unfused.
 //   router      the 256-expert router over 2048 (bf16 weights, softmax, top 8, weights normalized): route_round
 //               (linear_f32 + moe_route, rows <= 16: a round's), route_pass (linear_f32_pass + moe_route),
 //               route_gemm (the bf16 GEMM + moe_route, rows > 16: a pass's, moe_route_pass takes 128 experts at most).
@@ -26,7 +32,7 @@
 // on the first copy; bits: against the op's reference path at those rows (q8_prefill: blocks_q8, which every other
 // path must match bit for bit; router: route_round at <= 16 rows, route_pass beyond, which give other bits by design,
 // numerics.md K, so there `differs` says only that their experts or weights differ somewhere).  speedup_vs_pass:
-// q8_pass's median over this path's.
+// q8_pass's median over this path's (hc_prefill: unfused's).
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -458,6 +464,120 @@ void bench_hc_decode(const Args& a, const KernelOptions& base) {
   }
 }
 
+// ---- hc_prefill ---------------------------------------------------------------------------------------------------
+
+void bench_hc_prefill(const Args& a, const KernelOptions& base) {
+  const std::vector<std::string> ops = {"hc_up_mix", "hc_block"};
+  if (!a.wants_group("hc_prefill", ops)) return;
+  if (!gemm_q8_0_tma_supported()) {
+    std::fprintf(stderr, "qwen4 hc_prefill: gemm_q8_0_tma does not run here (sm_120a only)\n");
+    return;
+  }
+  std::vector<int> rows;
+  for (int r : a.rows)
+    if (r > FLYX_MAX_ROWS) rows.push_back(r);
+    else std::fprintf(stderr, "qwen4 hc_prefill: %d rows skipped (a pass: > %d)\n", r, FLYX_MAX_ROWS);
+  if (rows.empty()) return;
+  const int most = rows.back();
+  for (const std::string& op : ops) {
+    if (!a.wants("hc_prefill", op)) continue;
+    Bench b(base, most, kWide);
+    std::vector<BlockMat> up;
+    for (int c = 0, n = copies_for(q8_bytes(kWide, kRank)); c < n; ++c)
+      up.push_back(q8_matrix(b.mem, kWide, kRank, 2u * c + 1));
+    float* wide = b.mem.floats(size_t(most) * kWide, 41u, -1.f, 2.f);
+    float* norm_w = b.mem.floats(kWide, 43u, 0.5f, 1.f);
+    float* act = b.mem.floats(size_t(most) * kRank, 53u, -1.f, 2.f);
+    float* hc_norm = b.mem.alloc<float>(size_t(most) * kWide);
+    float* inv = b.mem.alloc<float>(size_t(most) * kStreams);
+    float* gains = b.mem.alloc<float>(size_t(most) * kWide);
+    float* x = b.mem.alloc<float>(size_t(most) * H);
+    CK(cudaDeviceSynchronize());
+    const Launch L = b.launch();
+    const Scratch& sc = b.scratch;
+    const int runs = gemm_blocks_q8_runs(b.opt.tuning, kWide, kRank);
+    auto norm = [&](int R, bool skip) {
+      hc_scatter_rmsnorm(nullptr, nullptr, wide, nullptr, norm_w, 0.f, kEps, skip ? nullptr : hc_norm, R, kStreams, H,
+                         L, skip, skip, skip ? inv : nullptr);
+    };
+    // The act staged where gemm stages it, then the up projection and mix: unfused (gains through memory, hc_rows)
+    // or fused, reading hc_norm or inv_rms.
+    auto up_mix = [&](const BlockMat& W, int R, int path, bool stage_act) {
+      if (stage_act) blocks_stage(act, kRank, kRank, R, L, true);
+      if (path == 0) {
+        gemm_q8_0_tma(sc.q8, sc.q8_scale, W.data, W.scales, kWide, kRank, gains, kWide, R, false, runs, b.st);
+        hc_rows(FLYX_HC_MIX, x, wide, hc_norm, nullptr, gains, R, kStreams, H, b.st);
+      } else {
+        gemm_q8_0_tma_hc_mix(sc.q8, sc.q8_scale, W.data, W.scales, wide, norm_w, 0.f, path == 2 ? inv : nullptr,
+                             path == 2 ? nullptr : hc_norm, x, R, kStreams, H, kRank, runs, b.st);
+      }
+    };
+    struct Path {
+      const char* name;
+      std::function<void(const BlockMat&, int)> run;
+      double moved_rows;  // bytes a row moves at least (activations; the weights besides)
+    };
+    std::vector<Path> paths;
+    const double act_q8 = kRank * (1.0 + 4.0 / 32), wide_q8 = kWide * (1.0 + 4.0 / 32);
+    if (op == "hc_up_mix") {
+      paths = {{"unfused", [&](const BlockMat& W, int R) { up_mix(W, R, 0, false); },
+                act_q8 + 4.0 * (kWide + kWide + kWide + H)},
+               {"fused_norm", [&](const BlockMat& W, int R) { up_mix(W, R, 1, false); }, act_q8 + 4.0 * (kWide + H)},
+               {"fused_inv", [&](const BlockMat& W, int R) { up_mix(W, R, 2, false); },
+                act_q8 + 4.0 * (kWide + kStreams + H)}};
+    } else {
+      paths = {{"unfused",
+                [&](const BlockMat& W, int R) {
+                  norm(R, false);
+                  blocks_stage(hc_norm, kWide, kWide, R, L, true);  // hc.down's input, as gemm stages it
+                  up_mix(W, R, 0, true);
+                },
+                4.0 * (kWide + 3 * kWide) + wide_q8 + 4.0 * kRank + act_q8 + 4.0 * (kWide + kWide + kWide + H)},
+               {"fused",
+                [&](const BlockMat& W, int R) {
+                  norm(R, true);
+                  up_mix(W, R, 2, true);
+                },
+                4.0 * (kWide + kStreams) + wide_q8 + 4.0 * kRank + act_q8 + 4.0 * (kWide + kStreams + H)}};
+    }
+    // The unfused path's hc_norm for the fused_norm path, and the act staged, at the most rows.
+    norm(most, false);
+    norm(most, true);
+    blocks_stage(act, kRank, kRank, most, L, true);
+    CK(cudaStreamSynchronize(b.st));
+    size_t at = 0;
+    warm_clocks([&] { paths[0].run(up[at++ % up.size()], most); }, b.st);
+    for (const int R : rows) {
+      std::vector<Row> out;
+      uint64_t ref = 0;
+      double unfused_us = -1;
+      for (const Path& p : paths) {
+        norm(most, false);
+        norm(most, true);
+        blocks_stage(act, kRank, kRank, most, L, true);
+        CK(cudaMemsetAsync(x, 0xff, size_t(R) * H * sizeof(float), b.st));
+        p.run(up[0], R);
+        CK(cudaGetLastError());
+        Row r{"hc_prefill", op, p.name, R};
+        r.fnv = device_fnv1a(x, size_t(R) * H, b.st);
+        if (!ref) ref = r.fnv;
+        r.bits = r.fnv == ref ? (out.empty() ? "ref" : "same") : "DIFF";
+        r.s = time_op([&] { p.run(up[at++ % up.size()], R); }, b.st, a.reps);
+        CK(cudaGetLastError());
+        r.tflops = 2.0 * R * kWide * kRank / r.s.med / 1e6;
+        r.gbps = (double(q8_bytes(kWide, kRank)) + R * p.moved_rows) / r.s.med / 1e3;
+        r.model_ms = r.s.med * kHcBlocks / 1e3;
+        if (out.empty()) unfused_us = r.s.med;
+        out.push_back(r);
+      }
+      for (Row& r : out) {
+        if (unfused_us > 0) r.speedup = unfused_us / r.s.med;
+        print(r);
+      }
+    }
+  }
+}
+
 // ---- router -------------------------------------------------------------------------------------------------------
 
 void bench_router(const Args& a, const KernelOptions& base) {
@@ -559,6 +679,8 @@ void list_ops() {
   std::printf("hc_decode  %-20s Q8_0 down | inject 260x8192 + SiLU\n", "hc_down_silu_q8");
   std::printf("hc_decode  %-20s Q8_0 up 8192x256 + sigmoid mix, next input staged in 8 bits\n", "hc_up_mix_q8");
   std::printf("hc_decode  %-20s the three back to back, x80 a token\n", "hc_full_block");
+  std::printf("hc_prefill %-20s up 8192x256 + mix: unfused, fused_norm, fused_inv (> 16 rows)\n", "hc_up_mix");
+  std::printf("hc_prefill %-20s norm + down's 8-bit input + up + mix: unfused, fused, x80 a pass\n", "hc_block");
   std::printf("router     %-20s linear_f32 + moe_route, 256 experts over 2048 (<= 16 rows)\n", "route_round");
   std::printf("router     %-20s linear_f32_pass + moe_route\n", "route_pass");
   std::printf("router     %-20s bf16 gemm + moe_route (> 16 rows)\n", "route_gemm");
@@ -587,8 +709,9 @@ int bench_qwen4(int argc, char** argv, const KernelOptions& base) {
       rows_given = true;
     } else a.reps = std::max(3, std::atoi(v));
   }
-  const std::vector<std::string> known = {"q8_prefill", "hc_decode", "router", "hc_scatter_rmsnorm", "hc_down_silu_q8",
-                                          "hc_up_mix_q8", "hc_full_block", "route_round", "route_pass", "route_gemm"};
+  const std::vector<std::string> known = {"q8_prefill", "hc_decode", "hc_prefill", "router", "hc_scatter_rmsnorm",
+                                          "hc_down_silu_q8", "hc_up_mix_q8", "hc_full_block", "hc_up_mix", "hc_block",
+                                          "route_round", "route_pass", "route_gemm"};
   for (const std::string& want : a.ops) {
     const bool shape = std::any_of(std::begin(kQ8Shapes), std::end(kQ8Shapes),
                                    [&](const Q8Shape& s) { return want == s.name; });
@@ -615,14 +738,16 @@ int bench_qwen4(int argc, char** argv, const KernelOptions& base) {
   }
   blocks_init();
   print_header();
-  Args q8 = a, hc = a, rt = a;
+  Args q8 = a, hc = a, hcp = a, rt = a;
   if (!rows_given) {
     q8.rows = {256, 512, 1024, 2048, 4096, 8192, 16384};
     hc.rows = {1, 2, 4, 8, 16};
+    hcp.rows = {1024, 4096, 8192};
     rt.rows = {1, 4, 8, 1024, 4096, 8192};
   }
   bench_q8_prefill(q8, base);
   bench_hc_decode(hc, base);
+  bench_hc_prefill(hcp, base);
   bench_router(rt, base);
   return 0;
 }

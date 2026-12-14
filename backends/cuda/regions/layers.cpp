@@ -2587,9 +2587,34 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
   const Lin& down_w = stacked_di ? hc.down_inject : hc.down;
   const int down_n = stacked_di ? (hc.rank + C) : hc.rank;
   if (fused) {
-    const bool stage_down = can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
+    const bool up_bf16 = !hc.up.packed() && !hc.up.q && hc.up.w;
+    const bool up_q8 = hc.up.packed() && hc.up.blk.size() == 1 && hc.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
+                       hc.up.blk[0].q8 && hc.rank > 0 && hc.rank % 32 == 0 &&
+                       (reinterpret_cast<uintptr_t>(hc.up.blk[0].data) & 15u) == 0;
+    const bool use_up_mix = (R <= FLYX_MAX_ROWS || L.round_rows) && (up_bf16 || up_q8) && hc.rank <= 1024;
+    // A prefill pass whose up projection is Q8_0 with K in whole windows, on sm_120a: gemm_q8_0_tma_hc_mix computes
+    // the gains and mixes the streams in one kernel (the bits of the gemm into b.proj and hc_rows below).  Rounds keep
+    // the 1..16-row bits (L.round_rows), so only passes take it.
+    const Scratch* sc = L.scratch;
+    const bool pass_up = !use_up_mix && R > FLYX_MAX_ROWS && !L.round_rows && up_q8 && hc.rank % 256 == 0 && sc &&
+                         sc->q8 && sc->q8_scale && size_t(R) * size_t(hc.rank) <= sc->abuf_cap &&
+                         (reinterpret_cast<uintptr_t>(sc->q8) & 15u) == 0 &&
+                         (reinterpret_cast<uintptr_t>(sc->q8_scale) & 15u) == 0 &&
+                         (reinterpret_cast<uintptr_t>(hc.up.blk[0].scales) & 7u) == 0 && opts(L).q8_tma &&
+                         gemm_q8_0_tma_supported();
+    // That pass has the norm stage the down projection's 8-bit input as blocks_stage would (split_out's prefill rows,
+    // the same bits; the measurement options act_group and act_fp4 stage otherwise), and an inject projection in 8
+    // bits reads it too.  Then nothing reads hc_norm itself: the norm writes each row's 1 / rms per stream into its
+    // first R * C floats instead, from which the mix recomputes the normalized values bit for bit.
+    const bool pass_stage = pass_up && down_w.q8_inputs() && H % 32 == 0 && opts(L).act_group <= 32 &&
+                            opts(L).act_fp4 == 0 && size_t(R) * size_t(W) <= sc->abuf_cap;
+    const bool inject_staged = pass_stage && hc.inject.q8_inputs();
+    const bool skip_norm = pass_stage && !(hc.phase == FLYX_HC_MIX && !stacked_di && !inject_staged);
+    const bool stage_down =
+        pass_up ? pass_stage : can_stage_lin(down_w, W, R, L) && (!down_w.q8_inputs() || H % 32 == 0);
     hc_scatter_rmsnorm(do_scat ? b.x : nullptr, b.hc_inject, b.hc_wide, wide_copy, hc.norm.w, hc.norm.offset,
-                       hc.norm.eps, b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs());
+                       hc.norm.eps, skip_norm ? nullptr : b.hc_norm, R, C, H, L, stage_down, down_w.q8_inputs(),
+                       skip_norm ? b.hc_norm : nullptr);
     const bool down_q8 = stage_down && R <= FLYX_MAX_ROWS && hc.rank > 0 && W % 32 == 0 && L.scratch->q8 &&
                          L.scratch->q8_scale && L.scratch->q8_sums &&
                          (reinterpret_cast<uintptr_t>(L.scratch->q8) & 15u) == 0 && down_w.packed() &&
@@ -2628,17 +2653,29 @@ void hc_layer(const Pass& ps, const HcBlock& hc, bool fused) {
       else gemm(b.hc_norm, W, down_w, hc.rank, W, b.act, hc.rank, R, false, L);
       hc_down_silu(b.act, int64_t(R) * hc.rank, C, st);
       if (hc.phase == FLYX_HC_MIX) {
-        if (stage_down && down_w.q8_inputs() == hc.inject.q8_inputs() && can_stage_lin(hc.inject, W, R, L))
+        if (inject_staged || (stage_down && down_w.q8_inputs() == hc.inject.q8_inputs() &&
+                              can_stage_lin(hc.inject, W, R, L)))
           gemm_presplit(hc.inject, C, W, b.hc_inject, C, R, false, L);
         else
           gemm(b.hc_norm, W, hc.inject, C, W, b.hc_inject, C, R, false, L);
       }
     }
-    const bool up_bf16 = !hc.up.packed() && !hc.up.q && hc.up.w;
-    const bool up_q8 = hc.up.packed() && hc.up.blk.size() == 1 && hc.up.blk[0].dtype == FLYX_DT_GGML_Q8_0 &&
-                       hc.up.blk[0].q8 && hc.rank > 0 && hc.rank % 32 == 0 &&
-                       (reinterpret_cast<uintptr_t>(hc.up.blk[0].data) & 15u) == 0;
-    const bool use_up_mix = (R <= FLYX_MAX_ROWS || L.round_rows) && (up_bf16 || up_q8) && hc.rank <= 1024;
+    if (pass_up) {
+      // b.act staged where gemm would stage it, then gains and mix together.  Nothing written into the scratch
+      // while the kernel reads it (the next block stages b.x itself: ps.res->x_staged stays clear).
+      const BlockMat& u = hc.up.blk[0];
+      blocks_stage(b.act, hc.rank, hc.rank, R, L, true);
+      if (gemm_q8_0_tma_hc_mix(sc->q8, sc->q8_scale, u.data, u.scales, b.hc_wide, hc.norm.w, hc.norm.offset,
+                               skip_norm ? b.hc_norm : nullptr, skip_norm ? nullptr : b.hc_norm, b.x, R, C, H,
+                               hc.rank, gemm_blocks_q8_runs(opts(L).tuning, u.rows, hc.rank), st))
+        return;
+      // The kernel refused the shapes (no tensor map): the unfused GEMM and mix, hc_norm first where it was skipped
+      // (hc_rmsnorm: hc_scatter_rmsnorm's bits from the scattered wide).
+      if (skip_norm) hc_rmsnorm(b.hc_wide, W, hc.norm.w, hc.norm.offset, hc.norm.eps, b.hc_norm, W, R, C, H, st);
+      gemm(b.act, hc.rank, hc.up, W, hc.rank, b.proj, W, R, false, L);
+      hc_rows(hc.phase, b.x, b.hc_wide, b.hc_norm, b.hc_inject, b.proj, R, C, H, st);
+      return;
+    }
     if (use_up_mix) {
       bool stage_lin = false, stage_q8 = false;
       const MoeScratch* stage_moe_sc = nullptr;
