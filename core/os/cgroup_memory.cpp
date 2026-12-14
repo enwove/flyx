@@ -9,6 +9,8 @@
 namespace flyx::os {
 namespace {
 
+uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
+
 // The path of the process's cgroup in a hierarchy: v2's "0::/path" line (controller ""), or v1's line naming
 // `controller` among its comma-separated controllers.  Empty where none says.
 std::string cgroup_path(const std::string& proc_self_cgroup, const std::string& controller, bool* found) {
@@ -77,7 +79,6 @@ void take(CgroupMemory* m, uint64_t limit, uint64_t used, uint64_t reclaimable) 
 HostKernelMisc parse_meminfo_kernel_misc(const std::string& proc_meminfo) {
   HostKernelMisc out;
   if (proc_meminfo.empty()) return out;
-  const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
   uint64_t mem_total = 0, mem_free = 0, buffers = 0, cached = 0, anon_pages = 0;
   uint64_t k_reclaimable = 0, s_reclaimable = 0, s_unreclaim = 0, slab_field = 0;
   uint64_t kernel_stack = 0, page_tables = 0, sec_page_tables = 0, percpu = 0, hugetlb = 0, zswap = 0;
@@ -127,7 +128,6 @@ CgroupMemory cgroup_memory(const std::string& proc_self_cgroup,
                            const std::function<std::string(const std::string&)>& read,
                            HostKernelMisc host_kernel_misc) {
   CgroupMemory m;
-  const auto sat_add = [](uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; };
   bool v2 = false;
   const std::string unified = cgroup_path(proc_self_cgroup, "", &v2);
   if (v2) {

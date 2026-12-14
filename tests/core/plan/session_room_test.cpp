@@ -129,6 +129,13 @@ void check_steady_headroom_pad() {
   check(plan::steady_headroom_pad(256 * kMiB, false, false, true) == 0 &&
             plan::steady_headroom_pad(0, false, false, false) == 0,
         "neither paged memory nor a live floor: no pad");
+  check(plan::prefill_workspace_growth(300, 100, false, false) == 200 &&
+            plan::prefill_workspace_growth(100, 300, false, false) == 0,
+        "new workspace pays only incremental bytes");
+  check(plan::prefill_workspace_growth(300, 100, true, false) == 200 + 128 * kMiB &&
+            plan::prefill_workspace_growth(100, 300, false, true) == 128 * kMiB &&
+            plan::prefill_workspace_growth(UINT64_MAX, 0, true, true) == UINT64_MAX,
+        "remapping pad applies once and cannot wrap");
   check(plan::steady_headroom_pad(UINT64_MAX, true, true, true) == 512 * kMiB,
         "a kept reserve at the saturating top: dynamic only, never wraps");
 }

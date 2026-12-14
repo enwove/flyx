@@ -4846,18 +4846,8 @@ bool Engine::prefill_budgets(const plan::HandPlanShape& shape, plan::PrefillBudg
     } else {
       // Lowering a new temporary prefill plan releases any previously cached temporary plan first.
       const uint64_t prev_ws = unified_prefill_plans_.empty() ? 0 : unified_prefill_plan_ws_bytes_;
-      in.pending_prefill_carried_device_bytes = ws_bytes > prev_ws ? (ws_bytes - prev_ws) : 0;
-      // Under WDDM / paged GPU memory, phase=0 VMM remapping and desktop compositor fluctuations can consume
-      // 16-64 MiB of physical VRAM between prefill_budgets() and prefill_workspace allocation; reserve 128 MiB
-      // headroom so exact-packed prefill plans never trip the reserve_floor on a 2 MiB workspace grow. The
-      // fluctuation sits between the budget and the allocation, so it is kept whatever the reserve's source.
-      if (in.gpu_memory_paged || mi.reserve_floor > 0) {
-        // Saturating, like the steady pad above: a wrapped sum would read as a small carried workspace.
-        in.pending_prefill_carried_device_bytes =
-            in.pending_prefill_carried_device_bytes > UINT64_MAX - (128ull << 20)
-                ? UINT64_MAX
-                : in.pending_prefill_carried_device_bytes + (128ull << 20);
-      }
+      in.pending_prefill_carried_device_bytes =
+          plan::prefill_workspace_growth(ws_bytes, prev_ws, in.gpu_memory_paged, mi.reserve_floor > 0);
     }
   }
 

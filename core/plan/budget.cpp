@@ -11,10 +11,14 @@
 #include "flyx/kv_storage.h"
 
 namespace flyx::plan {
+namespace {
+constexpr uint64_t kWddmMallocFloor = 768ull << 20;
+constexpr uint64_t kPagedReserve = kWddmMallocFloor + (64ull << 20);
+constexpr uint64_t kPrefillRemapPad = 128ull << 20;
+}  // namespace
 
 uint64_t device_reserve(uint64_t total_vram, bool gpu_paged) {
   const uint64_t base = std::max<uint64_t>(384ull << 20, total_vram / 40);
-  constexpr uint64_t kPagedReserve = (768ull + 64ull) << 20;
   return gpu_paged ? std::max(base, kPagedReserve) : base;
 }
 
@@ -31,10 +35,16 @@ int64_t signed_device_room(uint64_t free, uint64_t reserve) {
 
 uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool has_live_floor, bool decode_shape) {
   if (!gpu_paged && !has_live_floor) return 0;
-  constexpr uint64_t kWddmMallocFloor = 768ull << 20;
   const uint64_t floor_gap = (gpu_paged && kept_reserve < kWddmMallocFloor) ? (kWddmMallocFloor - kept_reserve) : 0;
   const uint64_t dynamic_headroom = decode_shape ? (512ull << 20) : (256ull << 20);
   return floor_gap > UINT64_MAX - dynamic_headroom ? UINT64_MAX : floor_gap + dynamic_headroom;
+}
+
+uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool gpu_paged, bool has_live_floor) {
+  const uint64_t growth = requested - std::min(requested, released);
+  // Remapping and compositor allocations can consume memory between the quote and workspace allocation.
+  if (!gpu_paged && !has_live_floor) return growth;
+  return growth + std::min(UINT64_MAX - growth, kPrefillRemapPad);
 }
 
 uint64_t session_device_bill(const flyx_seq_size& size, bool manifest_ready) {

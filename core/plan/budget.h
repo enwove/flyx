@@ -96,6 +96,10 @@ int64_t signed_device_room(uint64_t free, uint64_t reserve);
 // (effective_device_reserve): this pad is priced beside the sessions, never inside that bound.
 uint64_t steady_headroom_pad(uint64_t kept_reserve, bool gpu_paged, bool has_live_floor, bool decode_shape);
 
+// Additional device room for a new prefill plan, after releasing the previous temporary workspace.
+// A plan already live in device memory needs no reservation, including the remapping pad.
+uint64_t prefill_workspace_growth(uint64_t requested, uint64_t released, bool gpu_paged, bool has_live_floor);
+
 // The device bytes one session leases (Engine::reserve_session): once the unified resource manifest is published, a
 // sequence whose K/V lives in PagedRuntime's pool takes only what it allocates outside that pool (unpaged_device,
 // ABI 106); before, or where the backend reports no such part, its whole device bill.
