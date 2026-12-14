@@ -1431,8 +1431,14 @@ void sliced_batches(const std::filesystem::path& path) {
     check(same && b.pending(), "slice 0's rows are there before any later slice is read" + how);
     // Dropping the batch: the readers held in the gate finish their reads; no page is read after.
     const size_t held = batch ? 4 * PackedRows::kBatchPages : 4;  // at most a unit a reader in flight
+    const uint64_t cancelled_before = PackedRows::cancelled_batches_for_test();
     auto drop = std::async(std::launch::async, [&] { b = {}; });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (PackedRows::cancelled_batches_for_test() == cancelled_before &&
+           std::chrono::steady_clock::now() < cancel_deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    check(PackedRows::cancelled_batches_for_test() > cancelled_before,
+          "a dropped batch marks itself cancelled before the gate opens" + how);
     gate.open();
     if (drop.wait_for(std::chrono::seconds(20)) != std::future_status::ready) {
       check(false, "a dropped batch returns once the reads in flight do (it waited 20 s)" + how);

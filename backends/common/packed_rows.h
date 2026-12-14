@@ -239,7 +239,10 @@ class PackedRows {
     void cancel() {
       if (done_pages.load(std::memory_order_acquire) >= pages.size()) return;
       std::lock_guard<std::mutex> lk(mu);
-      if (!failed.exchange(true, std::memory_order_acq_rel)) error = "PLE: batch dropped before it was collected";
+      if (!failed.exchange(true, std::memory_order_acq_rel)) {
+        error = "PLE: batch dropped before it was collected";
+        PackedRows::cancelled_batches().fetch_add(1, std::memory_order_release);
+      }
     }
   };
 
@@ -754,6 +757,8 @@ class PackedRows {
   // Test seam: the next `n` readers the pool starts fail to start, as one does where its page or its thread cannot be
   // had (tests/backends/common/packed_rows_test.cpp).
   static void fail_reader_starts_for_test(int n) { reader_start_failures().store(n, std::memory_order_relaxed); }
+  // Test seam: batches cancelled by AsyncBatch::drop() (tests/backends/common/packed_rows_test.cpp).
+  static uint64_t cancelled_batches_for_test() { return cancelled_batches().load(std::memory_order_acquire); }
 
   // Waits for an in-flight AsyncBatch and propagates any storage I/O error.
   void collect(AsyncBatch& batch) {
@@ -886,6 +891,10 @@ class PackedRows {
 
   static std::atomic<int>& reader_start_failures() {
     static std::atomic<int> n{0};
+    return n;
+  }
+  static std::atomic<uint64_t>& cancelled_batches() {
+    static std::atomic<uint64_t> n{0};
     return n;
   }
 
