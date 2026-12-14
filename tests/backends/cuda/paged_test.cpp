@@ -4091,7 +4091,8 @@ void run_tail_decode_preload(TailCase tail_case) {
   const auto pre_flat = flyx::plan::flatten_resource_plan(pre_m, pre_wr, pre_req, 0, nullptr, &pre_wp, &pre_ap);
   rt.load_plan(pre_flat.c_plan());
   // Shared pre-mapped phase pool sized to max(prefill 4g, decode 6g) = 6g using dev_pool_'s warm handles (0 creates).
-  // [0, 4g) is prefill's streaming arena; [4g, 6g) is the disjoint high zone holding w2 without ever overlapping prefill.
+  // [0, 4g) is prefill's streaming arena; [4g, 6g) is the disjoint high zone holding w0 (front layer) without ever
+  // overlapping prefill.
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
   EXPECT(rt.stream_arena_mapped_bytes() == 6 * g);
   EXPECT(rt.shared_pool_prefill_end_bytes() == 4 * g);
@@ -4126,11 +4127,11 @@ void run_tail_decode_preload(TailCase tail_case) {
     run_pass(false);
     EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()) == same_shape_changes);
     drain_paged_weight_streams(&bm);
-    EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+    EXPECT(!rt.is_pool_contents_valid(tids[0], w_bytes));
     run_pass(true);
     drain_paged_weight_streams(&bm);
-    EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
-    EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
+    EXPECT(rt.is_pool_contents_valid(tids[0], w_bytes));
+    EXPECT(read_device_u32(rt.decode_pool_ptr(tids[0])) == 0xA0A0A0A0u);
     return;
   }
   if (tail_case == TailCase::abort) {
@@ -4151,19 +4152,19 @@ void run_tail_decode_preload(TailCase tail_case) {
     EXPECT(!rt.executor().in_pass());
     EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()) == same_shape_changes);
     drain_paged_weight_streams(&bm);
-    EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+    EXPECT(!rt.is_pool_contents_valid(tids[0], w_bytes));
     run_pass(false);
     drain_paged_weight_streams(&bm);
-    EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+    EXPECT(!rt.is_pool_contents_valid(tids[0], w_bytes));
     run_pass(true);
     drain_paged_weight_streams(&bm);
-    EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
-    EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
+    EXPECT(rt.is_pool_contents_valid(tids[0], w_bytes));
+    EXPECT(read_device_u32(rt.decode_pool_ptr(tids[0])) == 0xA0A0A0A0u);
     return;
   }
 
   // 2a. A 3-pass prompt's first two passes (another prefill pass follows each), and a probe's pass (the default):
-  // none starts a preload, so high-zone w2 stays unloaded, and nothing held denies the same-shape fast path.
+  // none starts a preload, so high-zone w0 stays unloaded, and nothing held denies the same-shape fast path.
   run_pass(false);
   run_pass(false);
   {
@@ -4177,25 +4178,25 @@ void run_tail_decode_preload(TailCase tail_case) {
   }
   EXPECT(plan_changes_paged_weights(&bm, pre_flat.c_plan()) == same_shape_changes);
   drain_paged_weight_streams(&bm);
-  EXPECT(!rt.is_pool_contents_valid(tids[2], w_bytes));
+  EXPECT(!rt.is_pool_contents_valid(tids[0], w_bytes));
 
-  // 2b. Its last pass: high-zone w2 ([4g, 6g)) is preloaded asynchronously into the shared phase pool with zero VMM
+  // 2b. Its last pass: high-zone w0 ([4g, 6g)) is preloaded asynchronously into the shared phase pool with zero VMM
   // and zero extra cuMemCreate, and the stage ring stayed persistent after finish_pass.
   run_pass(true);
   EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
   drain_paged_weight_streams(&bm);
-  EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
-  EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
+  EXPECT(rt.is_pool_contents_valid(tids[0], w_bytes));
+  EXPECT(read_device_u32(rt.decode_pool_ptr(tids[0])) == 0xA0A0A0A0u);
 
-  // 3. Back-to-back prefill pass without decode publish keeps high-zone w2 valid (zero re-copy, zero VMM).
+  // 3. Back-to-back prefill pass without decode publish keeps high-zone w0 valid (zero re-copy, zero VMM).
   run_pass(true);
   EXPECT(rt.executor().stage_ring_bytes() == ring_bytes);
   drain_paged_weight_streams(&bm);
-  EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
-  EXPECT(read_device_u32(rt.decode_pool_ptr(tids[2])) == 0xA2A2A2A2u);
+  EXPECT(rt.is_pool_contents_valid(tids[0], w_bytes));
+  EXPECT(read_device_u32(rt.decode_pool_ptr(tids[0])) == 0xA0A0A0A0u);
 
-  // 4. Subsequent decode publish performs ZERO VMM calls (0 maps, 0 unmaps, 0 access, 0 creates) and preserves w2!
+  // 4. Subsequent decode publish performs ZERO VMM calls (0 maps, 0 unmaps, 0 access, 0 creates) and preserves w0!
   rt.reset_load_vmm_stats();
   rt.load_plan(dec_flat.c_plan());
   EXPECT(rt.device_pool().created_bytes() == 6 * g);
@@ -4203,8 +4204,8 @@ void run_tail_decode_preload(TailCase tail_case) {
   EXPECT(rt.load_vmm_stats().map_granules == 0);
   EXPECT(rt.load_vmm_stats().unmap_granules == 0);
   EXPECT(rt.load_vmm_stats().access_granules == 0);
-  EXPECT(rt.is_pool_contents_valid(tids[2], w_bytes));
-  EXPECT(read_device_u32(rt.resident_device_ptr(tids[2])) == 0xA2A2A2A2u);
+  EXPECT(rt.is_pool_contents_valid(tids[0], w_bytes));
+  EXPECT(read_device_u32(rt.resident_device_ptr(tids[0])) == 0xA0A0A0A0u);
 }
 
 void test_persistent_stage_ring_and_tail_decode_preload() { run_tail_decode_preload(TailCase::passes); }
@@ -4949,7 +4950,7 @@ void test_p4b_inplace_decode_pool_slot_reuse() {
   const size_t off_core0_1 = rt.objects().get(tids[size_t(o_core[0])]).resident_pool_offset;
   const size_t off_core2_1 = rt.objects().get(tids[size_t(o_core[2])]).resident_pool_offset;
   const size_t off_core3_1 = rt.objects().get(tids[size_t(o_core[3])]).resident_pool_offset;
-  EXPECT(off_head_1 >= 2 * coda_b);  // protected interior Zone 3 between coda (Zone 2) and core (Zone 4)
+  EXPECT(off_head_1 < off_coda0_1 && off_coda0_1 < off_core0_1);  // monotonic order: head < tail-layer coda < front-layer core
 
   // Decode 2 (same-size swap: coda[1]->coda[2], core[1]->core[4]): EVERY unchanged object keeps exact offset!
   publish_decode({o_head, o_coda[0], o_coda[2], o_core[0], o_core[4], o_core[2], o_core[3]});
@@ -7381,6 +7382,151 @@ static void test_high_zone_single_copy_d2d_pull_and_lifecycle() {
   rt.load_plan(nullptr);
 }
 
+void test_stage1_monotonic_dual_copy_and_single_copy_pool() {
+  using namespace flyx::interfaces;
+  using namespace flyx::plan;
+  PagedRuntime rt(/*device=*/-1, kAllObjectClasses);
+  const size_t g = rt.device_pool().granule();
+  const size_t w_b = 2 * g;
+
+  ResourceManifest m;
+  auto add_obj = [&](const char* name, ObjectKind kind, OwnerKind ok, int idx, int part) {
+    ResourceObject o;
+    o.id = int(m.objects.size());
+    o.name = name;
+    o.kind = kind;
+    o.owner = {ok, idx};
+    o.part = part;
+    o.expert_first = (kind == ObjectKind::expert_group) ? uint32_t(part) : 0u;
+    o.expert_count = (kind == ObjectKind::expert_group) ? 1u : 0u;
+    o.bytes = w_b;
+    o.key = default_object_key(kind, o.owner, part);
+    return m.add_object(o);
+  };
+  const int o_draft = add_obj("drafter", ObjectKind::drafter_weights, OwnerKind::model, 0, 0);
+  const int o_head = add_obj("head", ObjectKind::head_weights, OwnerKind::model, 0, 0);
+  const int o_l1_exp = add_obj("l1_exp", ObjectKind::expert_group, OwnerKind::layer, 1, 0);
+  const int o_l1_dense = add_obj("l1_dense", ObjectKind::dense_weights, OwnerKind::layer, 1, 0);
+  const int o_l0_exp = add_obj("l0_exp", ObjectKind::expert_group, OwnerKind::layer, 0, 0);
+  const int o_l0_dense = add_obj("l0_dense", ObjectKind::dense_weights, OwnerKind::layer, 0, 0);
+
+  m.visits = 3;
+  {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L0";
+    st.visit = 0;
+    st.physical_layer = 0;
+    st.rows = 16;
+    st.uses.push_back({o_l0_dense, 0, w_b, Access::read, 0, 0, 0, 0});
+    st.uses.push_back({o_l0_exp, 0, w_b, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+  {
+    ResourceStep st;
+    st.kind = StepKind::layer;
+    st.name = "L1";
+    st.visit = 1;
+    st.physical_layer = 1;
+    st.rows = 16;
+    st.uses.push_back({o_l1_dense, 0, w_b, Access::read, 0, 0, 0, 0});
+    st.uses.push_back({o_l1_exp, 0, w_b, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+  {
+    ResourceStep st;
+    st.kind = StepKind::head;
+    st.name = "head";
+    st.visit = 2;
+    st.physical_layer = -1;
+    st.rows = 1;
+    st.uses.push_back({o_head, 0, w_b, Access::read, 0, 0, 0, 0});
+    st.uses.push_back({o_draft, 0, w_b, Access::read, 0, 0, 0, 0});
+    m.steps.push_back(st);
+  }
+
+  // Phase 2 seed to enable shared phase pool with 14*g VA.
+  WalkPlan wp_load = floor_plan(m);
+  wp_load.keep.assign(m.objects.size(), Keep::host_read);
+  const WalkResult wr_load = walk(m, wp_load);
+  ManifestRequest req_pf{};
+  req_pf.phase = ManifestPhase::prefill;
+  req_pf.rows = req_pf.pass_rows = 16;
+  FlatResourcePlan flat_load = flatten_resource_plan(m, wr_load, req_pf, 0, nullptr, &wp_load);
+  flat_load.mutable_c_plan()->phase = 2u;
+  flat_load.mutable_c_plan()->stream_arena_bytes = 14 * g;
+  rt.load_plan(flat_load.c_plan());
+
+  std::vector<int> tids(m.objects.size(), -1);
+  for (size_t i = 0; i < m.objects.size(); ++i) {
+    tids[i] = rt.find_object_by_key(m.objects[i].key);
+    EXPECT(tids[i] >= 0);
+    rt.objects().ensure_host_backing_range(tids[i], 0, w_b, HostTier::pinned);
+    std::memset(rt.objects().get(tids[i]).host_ptr(), int(0x40 + i), w_b);
+    rt.objects().add_host_valid_range(tids[i], 0, w_b);
+  }
+
+  // Phase 1 decode: drafter/head/L1_exp/L1_dense are dual-copy pinned; L0_exp/L0_dense are single-copy.
+  WalkPlan wp_dec = floor_plan(m);
+  wp_dec.keep.assign(m.objects.size(), Keep::resident);
+  wp_dec.ownership.assign(m.objects.size(), OwnershipPolicy::single_copy);
+  wp_dec.host_tier.assign(m.objects.size(), int8_t(FLYX_RES_HOST_NONE));
+  wp_dec.moves_off_device_in_other_phase.assign(m.objects.size(), 0);
+  for (int id : {o_draft, o_head, o_l1_exp, o_l1_dense}) {
+    wp_dec.ownership[size_t(id)] = OwnershipPolicy::keep_host_for_streaming;
+    wp_dec.host_tier[size_t(id)] = int8_t(FLYX_RES_HOST_PINNED);
+    wp_dec.moves_off_device_in_other_phase[size_t(id)] = 1;
+  }
+  const WalkResult wr_dec = walk(m, wp_dec);
+  EXPECT(wr_dec.valid);
+  ManifestRequest req_dec{};
+  req_dec.phase = ManifestPhase::decode;
+  req_dec.rows = req_dec.pass_rows = 1;
+  FlatResourcePlan flat_dec = flatten_resource_plan(m, wr_dec, req_dec, 0, nullptr, &wp_dec);
+  rt.load_plan(flat_dec.c_plan());
+
+  // Monotonic layout order: drafter < head < L1_exp < L1_dense < L0_exp < L0_dense.
+  auto off_of = [&](int id) { return rt.objects().get(tids[size_t(id)]).resident_pool_offset; };
+  EXPECT(off_of(o_draft) < off_of(o_head));
+  EXPECT(off_of(o_head) < off_of(o_l1_exp));
+  EXPECT(off_of(o_l1_exp) < off_of(o_l1_dense));
+  EXPECT(off_of(o_l1_dense) < off_of(o_l0_exp));
+  EXPECT(off_of(o_l0_exp) < off_of(o_l0_dense));
+  for (int id : {o_draft, o_head, o_l1_exp, o_l1_dense}) {
+    EXPECT(rt.objects().get(tids[size_t(id)]).has_host_backing());
+  }
+  for (int id : {o_l0_exp, o_l0_dense}) {
+    EXPECT(!rt.objects().get(tids[size_t(id)]).has_host_backing());
+  }
+
+  // Phase 0 prefill whose streaming arena [0, 8*g) overlaps ALL 4 dual-copy objects (drafter + head + L1_exp + L1_dense):
+  // 0 D2H is needed while single-copy L0_exp + L0_dense at [8*g, 12*g) survive untouched in the high zone!
+  const uint64_t d2h_before = rt.executor().stats().d2h_bytes;
+  WalkPlan wp_pf = floor_plan(m);
+  wp_pf.keep.assign(m.objects.size(), Keep::streamed);
+  wp_pf.host_pageable.assign(m.objects.size(), 0);
+  wp_pf.pull_ahead = 1;
+  WalkOptions wopt{};
+  wopt.held_granule_bytes = g;
+  wopt.stream_arena_kind_mask = kAllObjectClasses;
+  const WalkResult wr_pf = walk(m, wp_pf, wopt);
+  EXPECT(wr_pf.valid);
+  const StreamArenaPlan arena_pf = plan_stream_arena(m, wp_pf, wr_pf);
+  EXPECT(arena_pf.arena_bytes == 8 * g);
+  FlatResourcePlan flat_pf = flatten_resource_plan(m, wr_pf, req_pf, 0, nullptr, &wp_pf, &arena_pf);
+  flat_pf.mutable_c_plan()->phase = 0u;
+  rt.load_plan(flat_pf.c_plan());
+
+  EXPECT(rt.executor().stats().d2h_bytes == d2h_before);
+  EXPECT(rt.last_load_diag().high_zone_surviving_count == 2u);
+  EXPECT(rt.last_load_diag().high_zone_surviving_bytes == 4 * g);
+  EXPECT(rt.is_high_zone_vram_valid(tids[size_t(o_l0_exp)], w_b));
+  EXPECT(rt.is_high_zone_vram_valid(tids[size_t(o_l0_dense)], w_b));
+  EXPECT(!rt.objects().get(tids[size_t(o_l0_exp)]).has_host_backing());
+  EXPECT(!rt.objects().get(tids[size_t(o_l0_dense)]).has_host_backing());
+  rt.load_plan(nullptr);
+}
+
 void test_hybrid_pool_quiesce_sleeps_immediately() {
   using flyx::cuda::HybridPool;
 
@@ -7509,6 +7655,8 @@ int main() {
   run("test_warm_pinned_pool_retained_across_phase1", test_warm_pinned_pool_retained_across_phase1);
   run("test_high_zone_single_copy_d2d_pull_and_lifecycle",
       test_high_zone_single_copy_d2d_pull_and_lifecycle);
+  run("test_stage1_monotonic_dual_copy_and_single_copy_pool",
+      test_stage1_monotonic_dual_copy_and_single_copy_pool);
   run("test_hybrid_pool_quiesce_sleeps_immediately", test_hybrid_pool_quiesce_sleeps_immediately);
   if (g_failed) {
     std::fprintf(stderr, "paged_test: %d checks failed\n", g_failed);

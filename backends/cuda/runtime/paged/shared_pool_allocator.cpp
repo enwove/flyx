@@ -31,11 +31,14 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
   std::vector<SharedPoolItem> ordered;
   ordered.reserve(items.size());
   std::unordered_map<int, uint8_t> zone_by_tid;
+  std::unordered_map<int, uint64_t> order_by_tid;
   zone_by_tid.reserve(items.size());
+  order_by_tid.reserve(items.size());
   for (const auto& it : items) {
     if (it.tid < 0 || it.bytes == 0) continue;
     ordered.push_back(it);
     zone_by_tid[it.tid] = it.zone;
+    order_by_tid[it.tid] = it.order_key;
   }
   if (ordered.empty()) return false;
 
@@ -43,15 +46,16 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
     const auto it = zone_by_tid.find(tid);
     return it != zone_by_tid.end() ? it->second : uint8_t(4);
   };
+  auto order_of = [&](int tid) -> uint64_t {
+    const auto it = order_by_tid.find(tid);
+    return it != order_by_tid.end() ? it->second : uint64_t(0);
+  };
 
-  // Deterministic 5-zone baseline:
-  //   Zone 0 (low, offset 0): decode-only drafter weights (overlapped by prefill's [0..needed_arena_bytes) arena).
-  //   Zone 1: KV/ShortConv (overlap zone when pool-resident).
-  //   Zone 2: large expert_group slab (e.g. coda 8.46 MiB) — absorbs short prefill arena overlap on non-drafter loads.
-  //   Zone 3 (protected interior): shared head/dense/embed weights — never touched by short prefill OR tail compaction.
-  //   Zone 4 (tail): small expert_group slab (e.g. core 4.48 MiB) — exact-fit swaps + cheap tail compaction.
+  // Monotonic cold baseline ordering: lowest-offset tiers hold cheap-to-drop dual-copy weights in reverse layer order
+  // (drafter -> head -> tail layers), while protected single-copy weights sit at the highest offsets untouched.
   std::sort(ordered.begin(), ordered.end(), [](const SharedPoolItem& a, const SharedPoolItem& b) {
     if (a.zone != b.zone) return a.zone < b.zone;
+    if (a.order_key != b.order_key) return a.order_key < b.order_key;
     if (a.bytes != b.bytes) return a.bytes > b.bytes;
     return a.tid < b.tid;
   });
@@ -94,7 +98,7 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
           clean_kept.push_back(s);
           prev_end = s.offset + s.bytes;
         } else {
-          incoming.push_back({s.tid, s.bytes, zone_of(s.tid)});
+          incoming.push_back({s.tid, s.bytes, zone_of(s.tid), order_of(s.tid)});
         }
       }
       kept.swap(clean_kept);
@@ -590,10 +594,10 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
       return false;
     }
 
-    // Stage 3 (max_stage >= 3): Fragmented-zone slab defragmentation (only after zero-pop + Stage 1/2 fail).
+    // Stage 3 (max_stage == 3): Fragmented-zone slab defragmentation (only after zero-pop + Stage 1/2 fail).
     // Compacts pinned movable expert zones (Zones 2 and 4) before touching pageable expert zones (Zones 6 and 7),
     // keeping drafter/KV/dense Zones 0, 1, 3, and 5 stationary.
-    if (!left_gaps.empty() && !kept.empty()) {
+    if (max_stage == 3 && !left_gaps.empty() && !kept.empty()) {
       struct ZoneSpan {
         size_t lo = std::numeric_limits<size_t>::max();
         size_t hi = 0;
@@ -668,6 +672,34 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
         if (try_defrag_filter(true, [](const SharedPoolSlot&, uint8_t z) { return z == 6 || z == 7; })) return true;
         if (try_defrag_filter(true, [](const SharedPoolSlot&, uint8_t) { return true; })) return true;
       }
+      return false;
+    }
+
+    // Stage 4 (max_stage == 4): Monotonic front-prefix slide (any zone or size, including drafter/head/dense)
+    // before falling back to a full-pool cold repack. When a small min_base shift overlaps zone 0/1 or tight
+    // inter-layer slack cannot close with expert-only swaps, sliding a bounded lowest-offset prefix preserves
+    // the bulk of the pool stationary in-place in O(log K) trials.
+    if (max_stage == 4 && !kept.empty()) {
+      const size_t max_pop = std::min<size_t>(kept.size() / 4u, 256u);
+      if (max_pop == 0) return false;
+      size_t pop_n = 1;
+      while (pop_n <= max_pop) {
+        std::vector<SharedPoolSlot> trial_keep;
+        std::vector<SharedPoolItem> trial_in = incoming;
+        trial_keep.reserve(kept.size() - pop_n);
+        trial_in.reserve(incoming.size() + pop_n);
+        for (size_t i = 0; i < pop_n; ++i) {
+          trial_in.push_back({kept[i].tid, kept[i].bytes, zone_of(kept[i].tid), order_of(kept[i].tid)});
+        }
+        trial_keep.insert(trial_keep.end(), kept.begin() + ptrdiff_t(pop_n), kept.end());
+        if (try_place_in_gaps(trial_keep, trial_in, &placed, &end_b)) {
+          for (const auto& s : placed) (*out_layout)[s.tid] = s;
+          *out_end_bytes = end_b;
+          return true;
+        }
+        if (pop_n == max_pop) break;
+        pop_n = std::min(pop_n * 2u, max_pop);
+      }
     }
     return false;
   };
@@ -682,7 +714,8 @@ bool SharedPoolAllocator::solve(const std::vector<SharedPoolItem>& items,
     //   Stage 1 (O(holes) local coalescing): already-mapped hint first (0 VMM, avoids churn) -> strict -> soft.
     //   Stage 2 (boundary compaction): hint -> strict -> soft.
     //   Stage 3 (zone-local expert slab defrag, Zone 0/1/3 stationary): hint -> strict -> soft.
-    for (int stage = 0; stage <= 3; ++stage) {
+    //   Stage 4 (monotonic edge-prefix compaction across all zones before full cold repack): hint -> strict -> soft.
+    for (int stage = 0; stage <= 4; ++stage) {
       if (stage == 0) {
         if (try_inplace_with_ceiling(strict_ceiling, stage)) return true;
         if (hint_ceiling > strict_ceiling && try_inplace_with_ceiling(hint_ceiling, stage)) return true;

@@ -25,8 +25,10 @@ struct SharedPoolSlot {
 struct SharedPoolItem {
   int tid = -1;
   size_t bytes = 0;
-  // 0=drafter, 1=kv/state, 2=large experts (coda), 3=shared head/dense, 4=small experts (core).
+  // Monotonic eviction tiers: 0=drafter, 1=head/kv/embed, 2..5=pinned movable, 6=pageable, 7=single_copy protected.
   uint8_t zone = 4;
+  // Secondary monotonic tie-breaker within a zone (e.g., reverse layer order so tail layers sit at low offsets).
+  uint64_t order_key = 0;
 };
 
 struct SharedPoolParams {

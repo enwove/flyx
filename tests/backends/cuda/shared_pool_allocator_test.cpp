@@ -155,11 +155,106 @@ void test_cross_size_expert_swap_and_fuzz() {
   CHECK(keep_ratio > 0.96);
 }
 
+void test_monotonic_order_key_ordering() {
+  // Dual-copy prefix (zone 0..2) precedes single-copy protected suffix (zone 7); within a zone, order_key places
+  // tail layers (higher layer index -> smaller order_key) at lower offsets than early layers.
+  std::vector<SharedPoolItem> items = {
+      {1, 1700000, 7, (4ull << 48) | (uint64_t(0xFFFFu - 0u) << 32)},  // blk.0 single-copy (highest offset)
+      {2, 1700000, 7, (4ull << 48) | (uint64_t(0xFFFFu - 10u) << 32)}, // blk.10 single-copy
+      {3, 1700000, 2, (4ull << 48) | (uint64_t(0xFFFFu - 28u) << 32)}, // blk.28 dual-copy
+      {4, 1700000, 2, (4ull << 48) | (uint64_t(0xFFFFu - 39u) << 32)}, // blk.39 dual-copy
+      {5, 515000000, 1, (1ull << 48)},                                  // head dual-copy
+      {6, 537000000, 0, (0ull << 48)},                                  // drafter dual-copy (offset 0)
+  };
+  SharedPoolParams p;
+  std::unordered_map<int, SharedPoolSlot> out;
+  size_t end_b = 0;
+  CHECK(!SharedPoolAllocator::solve(items, nullptr, p, &out, &end_b));
+  verify_layout_invariants(items, out, end_b, 0);
+  CHECK(out[6].offset == 0);
+  CHECK(out[6].offset < out[5].offset);
+  CHECK(out[5].offset < out[4].offset);
+  CHECK(out[4].offset < out[3].offset);
+  CHECK(out[3].offset < out[2].offset);
+  CHECK(out[2].offset < out[1].offset);
+}
+
+void test_stage4_front_prefix_slide_with_min_base_bump() {
+  // Reproduces Qwen4 DFlash2 stay-home short prefill: drafter parts (zone 0) at offset 0, head (zone 1) right
+  // behind them, then 40 layers of dense (>32 MiB) + uniform 1.7 MiB experts (zone 2) packed tightly.
+  // When min_base grows (0 -> 56 MiB -> 64 MiB) and ~60 cold experts are evicted, Stage 4 slides only the
+  // front prefix instead of cold-repacking the entire pool.
+  constexpr size_t kDrafterPart = size_t(86) << 20;
+  constexpr size_t kHeadBytes = size_t(520) << 20;
+  constexpr size_t kDenseBytes = size_t(42) << 20;
+  constexpr size_t kExpBytes = 1769472;
+  std::vector<SharedPoolItem> items;
+  int tid = 1;
+  for (int i = 0; i < 6; ++i) items.push_back({tid++, kDrafterPart, 0, uint64_t(i)});
+  items.push_back({tid++, kHeadBytes, 1, 1ull << 48});
+  std::vector<int> exp_tids;
+  for (int l = 39; l >= 0; --l) {
+    const uint64_t lkey = (4ull << 48) | (uint64_t(0xFFFFu - uint32_t(l)) << 32);
+    for (int e = 0; e < 30; ++e) {
+      exp_tids.push_back(tid);
+      items.push_back({tid++, kExpBytes, 2, lkey | uint64_t(e)});
+    }
+    items.push_back({tid++, kDenseBytes, 2, lkey | (1ull << 31)});
+  }
+
+  SharedPoolParams p;
+  p.granule_bytes = size_t(2) << 20;
+  std::unordered_map<int, SharedPoolSlot> layout0;
+  size_t end0 = 0;
+  CHECK(!SharedPoolAllocator::solve(items, nullptr, p, &layout0, &end0));
+  verify_layout_invariants(items, layout0, end0, 0);
+
+  // Prompt 1: min_base = 56 MiB, evict 40 cold experts scattered across layers (strict ceiling == end0).
+  std::unordered_set<int> drop1;
+  for (int i = 0; i < 40; ++i) drop1.insert(exp_tids[size_t(i * 25 + 10)]);
+  std::vector<SharedPoolItem> items1;
+  for (const auto& it : items) {
+    if (!drop1.count(it.tid)) items1.push_back(it);
+  }
+  p.base_offset = size_t(56) << 20;
+  p.ceiling_hint = end0;
+  p.max_soft_ceiling = end0;
+  std::unordered_map<int, SharedPoolSlot> layout1;
+  size_t end1 = 0;
+  CHECK(SharedPoolAllocator::solve(items1, &layout0, p, &layout1, &end1));
+  verify_layout_invariants(items1, layout1, end1, p.base_offset);
+  size_t kept_same = 0;
+  for (const auto& it : items1) {
+    if (layout1[it.tid].offset == layout0[it.tid].offset) ++kept_same;
+  }
+  CHECK(double(kept_same) / double(items1.size()) > 0.90);
+
+  // Prompt 2: min_base grows slightly (56 -> 64 MiB), 6 more cold experts evicted.
+  std::unordered_set<int> drop2 = drop1;
+  for (int i = 0; i < 6; ++i) drop2.insert(exp_tids[size_t(i * 150 + 5)]);
+  std::vector<SharedPoolItem> items2;
+  for (const auto& it : items) {
+    if (!drop2.count(it.tid)) items2.push_back(it);
+  }
+  p.base_offset = size_t(64) << 20;
+  std::unordered_map<int, SharedPoolSlot> layout2;
+  size_t end2 = 0;
+  CHECK(SharedPoolAllocator::solve(items2, &layout1, p, &layout2, &end2));
+  verify_layout_invariants(items2, layout2, end2, p.base_offset);
+  size_t kept_same2 = 0;
+  for (const auto& it : items2) {
+    if (layout2[it.tid].offset == layout1[it.tid].offset) ++kept_same2;
+  }
+  CHECK(double(kept_same2) / double(items2.size()) > 0.90);
+}
+
 }  // namespace
 
 int main() {
   test_five_zone_cold_ordering();
+  test_monotonic_order_key_ordering();
   test_cross_size_expert_swap_and_fuzz();
+  test_stage4_front_prefix_slide_with_min_base_bump();
   if (g_failed) {
     std::fprintf(stderr, "shared_pool_allocator_test: %d checks failed\n", g_failed);
     return 1;

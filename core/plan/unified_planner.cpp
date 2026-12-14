@@ -1116,8 +1116,8 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         }
       }
     }
-    cand.prev_native_kv_on_host =
-        cand.has_native_indexer && !req.state.prev_decode_resident_keys.empty() && !saw_prev_native_res;
+    cand.prev_native_kv_on_host = cand.has_native_indexer && req.work.is_decode_round && req.work.pos_begin > 0 &&
+                                  !req.state.prev_decode_resident_keys.empty() && !saw_prev_native_res;
     for (const auto& st : m.steps) {
       for (const auto& u : st.uses) {
         if (u.object < 0 || size_t(u.object) >= m.objects.size()) continue;
@@ -1805,9 +1805,12 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
       for (const ResourceObject& o : m.objects) {
         const size_t id = size_t(o.id);
         if (!is_weight_kind(o.kind) || wp_keep.keep[id] != Keep::resident) continue;
-        // A directly packed group has no host mirror to retain. Keep the same ownership on promotion
-        // after a prefill used the device space, so repeated requests do not rebuild a full host image.
-        if (req.state.single_copy_experts && o.kind == ObjectKind::expert_group) continue;
+        // A directly packed single-copy weight (expert_group or single-copy dense/head/drafter seeded pageable) has no
+        // host mirror to retain. Keep the same ownership on promotion after prefill so Step C frees any temporary spill.
+        if (req.state.single_copy_experts &&
+            (o.kind == ObjectKind::expert_group || req.state.pageable_weight(object_key_of(o)))) {
+          continue;
+        }
         if (req.state.session_resident_keys.count(object_key_of(o)) != 0) continue;
         const bool is_pg = req.state.pageable_weight(object_key_of(o));
         wp_keep.ownership[id] = OwnershipPolicy::keep_host_for_streaming;
@@ -2102,7 +2105,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         winner = std::move(hosted);
       } else if (req.speeds && req.speeds->valid() && exact.plan.exec_ms > 0.0 && hosted.plan.exec_ms > 0.0) {
         bool pick_hosted = (hosted.plan.exec_ms < exact.plan.exec_ms);
-        if (req.state.active_phase == 1 && pick_hosted != exact.prev_native_kv_on_host) {
+        if (req.work.is_decode_round && req.state.active_phase == 1 && pick_hosted != exact.prev_native_kv_on_host) {
           const uint64_t live_kv_bytes = kv_vram_freed;
           const uint64_t gran =
               (req.speeds->vmm && req.speeds->vmm->granule_bytes > 0) ? req.speeds->vmm->granule_bytes : (2ull << 20);
@@ -2134,7 +2137,7 @@ UnifiedPlan UnifiedPlanner::solve_decode_layout(const PlanRequest& req, int64_t 
         // Physics-derived mode-switch amortization when already running steady decode (active_phase == 1):
         // only flip Exact <-> Indexed mid-decode if per-round savings amortize migrating the LIVE active_ctx
         // KV bytes (never at load or prefill->decode boundaries where a fresh decode layout is published anyway).
-        if (req.state.active_phase == 1 && pick_indexed != req.state.active_kv_indexed) {
+        if (req.work.is_decode_round && req.state.active_phase == 1 && pick_indexed != req.state.active_kv_indexed) {
           const uint64_t live_kv_bytes = std::min(kv_vram_freed, exact.global_kv_active_read_bytes);
           const uint64_t gran =
               (req.speeds->vmm && req.speeds->vmm->granule_bytes > 0) ? req.speeds->vmm->granule_bytes : (2ull << 20);

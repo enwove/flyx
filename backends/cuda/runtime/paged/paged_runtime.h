@@ -74,23 +74,24 @@ class PagedRuntime {
   bool grow_resident_span(int tid, size_t offset, size_t bytes);
   bool trim_resident_object_spans(int tid, const std::vector<std::pair<size_t, size_t>>& keep_spans);
 
-  // First pack into the shared phase pool. A phase-2 plan's resident single_copy expert_group (release_source_on_move)
-  // that has no bytes anywhere yet (no host backing, no fixed-VA pages, no pool slot) is a first-pack candidate, not
-  // session-resident: the weight binding decides it. A group it packs from the file (expert_pack=publish) is placed by
-  // place_first_pack_in_pool: 256-byte slots of the shared phase pool (the streaming arena's VA, granule-mapped), a
-  // resident hold with no fixed VA, its only copy, which later executable plans keep, move (D2D) or write back to
-  // host like any other single_copy weight. Any other candidate (its layer not deferred) is adopted as session-resident,
-  // the fixed-VA path it always had; so is any candidate still open when an executable or phase-4 plan publishes.
+  // First pack into the shared phase pool. A phase-2 plan's resident weights (drafter, head, dense, embed, or
+  // expert_group — both dual-copy and single-copy) that have no fixed-VA pages yet are first-pack candidates:
+  // place_first_pack_in_pool lays them out in one monotonic pass inside the shared phase pool (low offsets: dual-copy
+  // drafter -> head -> tail layers; high offsets: single-copy early layers). Any candidate still open when an
+  // executable or phase-4 plan publishes without weight binding is adopted as session-resident.
   bool is_first_pack_candidate(int tid) const { return first_pack_candidates_.count(tid) != 0; }
   void adopt_first_pack_candidate(int tid);
   void adopt_first_pack_candidates();
-  // Places every (tid, bytes) of `items` (all candidates) in fresh 256-byte slots of the shared phase pool above every
-  // slot bound now, maps the granules they need, binds them and holds them resident. Contents are the caller's to write
-  // and then mark (mark_runtime_populated). Throws before binding anything when a candidate is missing or the pool
-  // cannot be mapped.
   void place_first_pack_in_pool(const std::vector<std::pair<int, size_t>>& items);
-  // A group place_first_pack_in_pool placed (whatever its residency now): never session-resident at a later phase 2.
   bool is_first_pack_pool_object(int tid) const { return first_pack_pool_tids_.count(tid) != 0; }
+  // Weights loaded with a dedicated dual-copy pinned host mirror in the low prefix [0 .. D_dual) of the shared pool:
+  // retain their host mirror across phase-1 decode publishes while pinned memory permits, so prefill evictions cost
+  // 0 D2H.
+  void mark_dual_copy_host(int tid) {
+    if (tid >= 0) dual_copy_host_tids_.insert(tid);
+  }
+  void clear_dual_copy_host(int tid) { dual_copy_host_tids_.erase(tid); }
+  bool is_dual_copy_host(int tid) const { return dual_copy_host_tids_.count(tid) != 0; }
 
   cudaStream_t d2h_stream() const { return d2h_stream_; }
 
@@ -272,8 +273,9 @@ class PagedRuntime {
   std::unordered_map<int, uint64_t> kv_draft_epoch_;      // bumped whenever a kv_draft object's backing changes or is clobbered
   uint64_t next_kv_draft_epoch_ = 1;
   std::unordered_set<int> session_resident_tids_;         // objects kept resident in every session phase (no host copy)
-  std::unordered_set<int> first_pack_candidates_;         // phase-2 single_copy resident expert groups not yet decided
-  std::unordered_set<int> first_pack_pool_tids_;          // groups place_first_pack_in_pool put in the shared pool
+  std::unordered_set<int> first_pack_candidates_;         // phase-2 resident weights not yet placed in shared pool
+  std::unordered_set<int> first_pack_pool_tids_;          // weights place_first_pack_in_pool put in the shared pool
+  std::unordered_set<int> dual_copy_host_tids_;           // low-prefix pool weights keeping a pinned host mirror
   size_t load_arena_bytes_ = 0;                           // the last phase-2 plan's stream_arena_bytes
   bool has_seen_phase2_ = false;
   bool shared_phase_pool_enabled_ = false;
