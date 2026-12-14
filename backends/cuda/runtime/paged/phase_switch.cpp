@@ -1,0 +1,1581 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+#include "backends/cuda/runtime/paged/phase_switch.h"
+
+#include "backends/cuda/runtime/paged/host_copy.h"
+#include "backends/cuda/runtime/paged/paged_home.h"
+#include "backends/cuda/runtime/paged/vmm.h"
+#include "backends/cuda/runtime/working_set.h"
+
+#include <algorithm>
+#include <limits>
+#include <stdexcept>
+#include <string>
+
+namespace flyx::cuda::paged {
+
+namespace {
+
+bool host_ram_pressure_high(size_t active_pageable_bytes) noexcept {
+  const ProcessMemorySample pm = sample_process_memory();
+  if (pm.total_phys_bytes > 0) {
+    const size_t quarter = size_t(pm.total_phys_bytes) / 4u;
+    return size_t(pm.avail_phys_bytes) < quarter || active_pageable_bytes > quarter;
+  }
+  return active_pageable_bytes > (size_t(8) << 30);
+}
+
+}  // namespace
+
+void preserve_and_release_direct_holds(PagedRuntime& rt, bool preserve_resident_kv) {
+  if (preserve_resident_kv && !rt.direct_holds_.empty()) {
+    cudaStream_t save_st = nullptr;
+    try {
+      for (const PagedObjectRange& held : paged_direct_ranges(rt.direct_held_end_, rt.direct_span_held_end_)) {
+        const int tid = held.object;
+        const ObjectRecord& rec = rt.table_.get(tid);
+        if (!rec.persistent || !rec.device_ptr()) continue;
+        if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state) continue;
+        const size_t lo = held.lo, hi = std::min(held.hi, rec.va_bytes);
+        if (hi <= lo || !rec.device_range_mapped(lo, hi - lo)) continue;
+        const size_t len = hi - lo;
+        rt.table_.ensure_host_backing_range(tid, lo, len, &rt.load_vmm_stats_);
+        if (!save_st) CK(cudaStreamCreateWithFlags(&save_st, cudaStreamNonBlocking));
+        const auto& saved_rec = rt.table_.get(tid);
+        copy_d2h_host_aware(saved_rec.host_ptr() + lo, saved_rec.host_tier, rec.device_ptr() + lo, len, save_st);
+        rt.table_.add_host_valid_range(tid, lo, len);
+      }
+      if (save_st) {
+        CK(cudaStreamSynchronize(save_st));
+        CK(cudaStreamDestroy(save_st));
+      }
+    } catch (...) {
+      if (save_st) (void)cudaStreamDestroy(save_st);
+      throw;
+    }
+  }
+  rt.release_direct_kv_holds();
+}
+
+void clear_active_plan(PagedRuntime& rt) {
+  rt.retire_resident_holds();
+  rt.last_decode_resident_holds_.clear();
+  rt.host_read_tids_.clear();
+  rt.kv_draft_epoch_.clear();
+  rt.session_resident_tids_.clear();
+  rt.first_pack_candidates_.clear();
+  rt.first_pack_planned_slots_.clear();
+  rt.first_pack_pool_tids_.clear();
+  rt.dual_copy_host_tids_.clear();
+  rt.load_arena_bytes_ = 0;
+  rt.decode_resident_specs_.clear();
+  rt.decode_resident_tids_.clear();
+  rt.decode_pool_layout_.clear();
+  rt.decode_pool_end_bytes_ = 0;
+  rt.prefill_pool_end_bytes_ = 0;
+  rt.prefill_arena_end_bytes_ = 0;
+  rt.carried_prefill_bytes_ = 0;
+  rt.pool_valid_va_base_ = 0;
+  rt.clear_pool_valid_contents();
+  rt.runtime_populated_.clear();
+  rt.shared_phase_pool_enabled_ = false;
+  rt.has_seen_phase2_ = false;
+  rt.table_.free_transient_host_spans();
+  (void)rt.table_.trim_host_span_pool(HostTier::pinned, 0, nullptr);
+  (void)rt.table_.trim_host_span_pool(HostTier::pageable, 0);
+  rt.executor_.release_stage_ring();
+  rt.executor_.clear_high_zone_sources();
+  rt.reserved_host_pool_bytes_ = 0;
+  rt.lists_ = {};
+  rt.manifest_to_table_.clear();
+  rt.has_plan_ = false;
+}
+
+PhaseSwitch::PhaseSwitch(PagedRuntime& rt, const PlanInput& plan, TranslatedPlan& tp, bool preserve_resident_kv,
+                         size_t live_pinned_ceiling)
+    : rt_(rt),
+      plan_(plan),
+      tp_(tp),
+      preserve_resident_kv_(preserve_resident_kv),
+      live_pinned_ceiling_(live_pinned_ceiling) {}
+
+bool PhaseSwitch::is_active(int tid) const {
+  if (tid < 0) return false;
+  const auto owner = rt_.session_of_.find(tid);
+  if (owner != rt_.session_of_.end() && owner->second != plan_.session_id) return false;
+  return (rt_.active_classes_mask_ & object_class_bit(rt_.table_.get(tid).kind)) != 0;
+}
+
+void PhaseSwitch::execute() {
+  rt_.last_load_diag_ = {};
+  rt_.last_load_diag_.high_zone_surviving_count = tp_.high_zone_surviving_count;
+  rt_.last_load_diag_.high_zone_surviving_bytes = tp_.high_zone_surviving_bytes;
+  reserve_and_evict();
+  commit_bindings();
+  issue_post_commit_copies();
+  rt_.fill_live_host_tier(plan_.objects, plan_.n_objects, plan_.out_object_host_tier);
+}
+
+void PhaseSwitch::reserve_and_evict() {
+  using PoolSlot = PagedRuntime::PoolSlot;
+  const size_t gran = rt_.dev_pool_.granule();
+  if (tp_.is_load_va_phase && plan_.stream_arena_bytes > 0 && rt_.table_.stream_arena_mapped_bytes() == 0) {
+    rt_.table_.reserve_stream_arena_va(size_t(plan_.stream_arena_bytes));
+  }
+  if (tp_.keep_resident_holds) return;
+
+  struct PendingShrink {
+    int object = -1;
+    size_t offset = 0;
+    size_t bytes = 0;
+    StepPiece old_piece;
+  };
+  std::vector<StepPiece> to_acquire;
+  std::vector<StepPiece> to_retire;
+  std::vector<PendingShrink> to_shrink;
+
+  auto merge_granule_disjoint = [&](int /*tid*/, std::vector<StepPiece>& spans) {
+    if (spans.size() <= 1) return;
+    std::sort(spans.begin(), spans.end(), [](const StepPiece& a, const StepPiece& b) {
+      return a.offset != b.offset ? a.offset < b.offset : a.bytes < b.bytes;
+    });
+    std::vector<StepPiece> out;
+    for (const StepPiece& sp : spans) {
+      if (sp.bytes == 0) continue;
+      if (!out.empty()) {
+        const size_t prev_g1 = (out.back().offset + out.back().bytes + gran - 1) / gran;
+        const size_t cur_g0 = sp.offset / gran;
+        if (cur_g0 < prev_g1) {
+          const size_t end = std::max(out.back().offset + out.back().bytes, sp.offset + sp.bytes);
+          out.back().bytes = end - out.back().offset;
+          continue;
+        }
+      }
+      out.push_back(sp);
+    }
+    spans = std::move(out);
+  };
+
+  std::unordered_map<int, std::vector<StepPiece>> old_fixed_by_tid;
+  for (const auto& sp : rt_.fixed_resident_holds_) {
+    if (sp.object < 0 || sp.bytes == 0) continue;
+    if (!is_active(sp.object)) {
+      planned_fixed_holds_.push_back(sp);
+    } else {
+      old_fixed_by_tid[sp.object].push_back(sp);
+    }
+  }
+  std::unordered_map<int, std::vector<StepPiece>> new_fixed_by_tid;
+  for (const auto& sp : tp_.fixed_resident) {
+    if (sp.object < 0 || sp.bytes == 0) continue;
+    if (rt_.table_.get(sp.object).map_mode == DeviceMapMode::whole_prefix) {
+      throw std::logic_error("paged PagedRuntime::load_plan: cannot pin object '" + rt_.table_.get(sp.object).name +
+                             "' while mapped in whole_prefix mode");
+    }
+    new_fixed_by_tid[sp.object].push_back(sp);
+  }
+  std::unordered_set<int> all_fixed_tids;
+  for (const auto& [tid, _] : old_fixed_by_tid) all_fixed_tids.insert(tid);
+  for (const auto& [tid, _] : new_fixed_by_tid) all_fixed_tids.insert(tid);
+
+  for (int tid : all_fixed_tids) {
+    const size_t va_b = rt_.table_.get(tid).va_bytes;
+    const size_t n_gran = (va_b + gran - 1) / gran;
+    std::vector<uint8_t> old_g(n_gran, 0), new_g(n_gran, 0);
+    auto oit = old_fixed_by_tid.find(tid);
+    if (oit != old_fixed_by_tid.end()) {
+      for (const auto& sp : oit->second) {
+        const size_t g0 = sp.offset / gran;
+        const size_t g1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
+        for (size_t g = g0; g < g1; ++g) old_g[g] = 1;
+      }
+    }
+    auto nit = new_fixed_by_tid.find(tid);
+    if (nit != new_fixed_by_tid.end()) {
+      merge_granule_disjoint(tid, nit->second);
+      for (const auto& sp : nit->second) {
+        planned_fixed_holds_.push_back(sp);
+        const size_t g0 = sp.offset / gran;
+        const size_t g1 = std::min(n_gran, (sp.offset + sp.bytes + gran - 1) / gran);
+        for (size_t g = g0; g < g1; ++g) new_g[g] = 1;
+      }
+    }
+    for (size_t g = 0; g < n_gran;) {
+      if (!(old_g[g] && !new_g[g])) {
+        ++g;
+        continue;
+      }
+      const size_t r0 = g;
+      while (g < n_gran && old_g[g] && !new_g[g]) ++g;
+      const size_t lo = r0 * gran;
+      const size_t hi = std::min(g * gran, va_b);
+      if (hi > lo) {
+        to_retire.push_back({tid, 0, hi - lo, lo});
+        retired_fixed_tids_.insert(tid);
+      }
+    }
+    for (size_t g = 0; g < n_gran;) {
+      if (!(new_g[g] && !old_g[g])) {
+        ++g;
+        continue;
+      }
+      const size_t r0 = g;
+      while (g < n_gran && new_g[g] && !old_g[g]) ++g;
+      const size_t lo = r0 * gran;
+      const size_t hi = std::min(g * gran, va_b);
+      if (hi > lo) to_acquire.push_back({tid, 0, hi - lo, lo});
+    }
+  }
+
+  planned_resident_holds_.clear();
+  for (const auto& sp : planned_fixed_holds_) {
+    if (is_active(sp.object)) planned_resident_holds_.push_back(sp);
+  }
+  for (const auto& slot : tp_.pool_slots) {
+    planned_resident_holds_.push_back({slot.tid, 0, slot.bytes, 0});
+  }
+  std::unordered_set<int> next_res_tids;
+  next_res_tids.reserve(planned_resident_holds_.size());
+  for (const auto& p : planned_resident_holds_) next_res_tids.insert(p.object);
+  std::vector<StepPiece> retired_from_residency;
+  for (const auto& old : rt_.resident_holds_) {
+    if (next_res_tids.count(old.object) != 0) continue;
+    if (!is_active(old.object)) {
+      planned_resident_holds_.push_back(old);
+    } else if (tp_.high_zone_surviving.count(old.object) == 0) {
+      retired_from_residency.push_back(old);
+    }
+  }
+  for (const auto& [tid, slot] : tp_.prev_high_zone_single_copy) {
+    if (next_res_tids.count(tid) == 0 && tp_.high_zone_surviving.count(tid) == 0) {
+      retired_from_residency.push_back({tid, 0, slot.bytes, 0});
+    }
+  }
+
+  const bool can_use_arena_inplace =
+      tp_.next_shared_pool_enabled && rt_.table_.stream_arena_ptr() != nullptr && tp_.prev_arena_mapped > 0 &&
+      (!tp_.simulate_pools || tp_.arena_mapped_target <= rt_.table_.stream_arena_va_bytes());
+  auto live_device_src = [&](int tid, size_t off, size_t len) -> const uint8_t* {
+    if (rt_.table_.device_range_resident_or_bound(tid, off, len)) {
+      return rt_.table_.current_device_ptr(tid, off, len);
+    }
+    const auto hz_it = tp_.prev_high_zone_single_copy.find(tid);
+    if (hz_it != tp_.prev_high_zone_single_copy.end() && off <= hz_it->second.bytes &&
+        len <= hz_it->second.bytes - off && rt_.table_.stream_arena_ptr() &&
+        hz_it->second.offset + off + len <= tp_.prev_arena_mapped) {
+      return rt_.table_.stream_arena_ptr() + hz_it->second.offset + off;
+    }
+    return nullptr;
+  };
+  std::unordered_map<int, PoolSlot> next_pool_by_tid;
+  for (const auto& slot : tp_.pool_slots) next_pool_by_tid[slot.tid] = slot;
+
+  struct PoolWaveEvict {
+    int tid = -1;
+    size_t old_off = 0;
+    size_t bytes = 0;
+  };
+  struct PoolWavePromote {
+    int tid = -1;
+    size_t new_off = 0;
+    size_t bytes = 0;
+  };
+  struct PoolD2dReloc {
+    int tid = -1;
+    size_t old_off = 0;
+    size_t new_off = 0;
+    size_t bytes = 0;
+    bool is_kv = false;
+    bool has_host_copy = false;
+    bool scratch_used = false;
+  };
+  std::vector<PoolWavePromote> wave_promote;
+  if (can_use_arena_inplace) {
+    const uintptr_t cur_va = uintptr_t(rt_.table_.stream_arena_ptr());
+    for (const auto& slot : tp_.pool_slots) {
+      if (tp_.prev_pool_by_tid.count(slot.tid) != 0) continue;
+      const auto& rec = rt_.table_.get(slot.tid);
+      if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing() ||
+          rec.external_host || rec.host_tier != HostTier::pinned) {
+        continue;
+      }
+      const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : slot.bytes;
+      if (len == 0 || len > slot.bytes || !rec.host_range_valid(0, len)) continue;
+      if (cur_va == rt_.pool_valid_va_base_) {
+        const auto vit = rt_.pool_valid_contents_.find(slot.tid);
+        if (vit != rt_.pool_valid_contents_.end() && vit->second.offset == slot.offset && vit->second.bytes == len) {
+          continue;
+        }
+      }
+      wave_promote.push_back({slot.tid, slot.offset, len});
+    }
+  }
+  const bool has_pinned_promote = !wave_promote.empty();
+  std::vector<PoolWaveEvict> wave_evict;
+  std::vector<PoolD2dReloc> d2d_reloc;
+  std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> incoming_pulls;
+  {
+    auto record_pulls = [&](const std::vector<StepPiece>& ps) {
+      for (const auto& p : ps) {
+        if (p.bytes > 0 && p.object >= 0) incoming_pulls[p.object].push_back({p.offset, p.offset + p.bytes});
+      }
+    };
+    record_pulls(tp_.lists.pull_before_first);
+    for (const auto& st : tp_.lists.steps) record_pulls(st.pull_for_next);
+  }
+  bool has_stepc_pinned_release = false;
+  for (const auto& sp : planned_resident_holds_) {
+    if (sp.object < 0 || sp.bytes == 0) continue;
+    const auto& srec = rt_.table_.get(sp.object);
+    if (is_weight_object_class(srec.kind) && srec.release_host_on_move && !srec.external_host &&
+        srec.host_tier == HostTier::pinned && srec.has_host_backing()) {
+      has_stepc_pinned_release = true;
+      break;
+    }
+  }
+  auto is_streamed_pinned_retire = [&](int tid, const ObjectRecord& rec) -> bool {
+    return plan_.phase == 0u && incoming_pulls.count(tid) != 0 && rec.planned_host_pageable == 0;
+  };
+
+  {
+    if (plan_.phase == 1u && !tp_.host_read_kv_tids.empty()) {
+      rt_.table_.free_transient_host_spans();
+      bool any_pinned_kv = false;
+      for (int tid : tp_.host_read_kv_tids) {
+        if (rt_.table_.get(tid).planned_host_pageable != 1) {
+          any_pinned_kv = true;
+          break;
+        }
+      }
+      if (any_pinned_kv) rt_.executor_.release_stage_ring();
+    }
+
+    if (plan_.phase == 0u) {
+      for (size_t i = 0; i < rt_.table_.size(); ++i) {
+        const int tid = int(i);
+        const auto& rec = rt_.table_.get(tid);
+        if (!is_active(tid) || rec.external_host || rec.host_tier != HostTier::pinned) continue;
+        if (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::kv_draft) continue;
+        if (tp_.host_read_tids.count(tid) != 0) continue;
+        const bool incoming_pinned_wb =
+            (rec.kind == ObjectClass::kv_exact && rec.planned_host_pageable != 1 &&
+             tp_.pers_wb_ranges.count(tid) != 0 &&
+             (preserve_resident_kv_ || rec.host_mapped_bytes <= (size_t(64) << 20)));
+        if (incoming_pinned_wb) continue;
+        if (rec.kind == ObjectClass::kv_draft || !preserve_resident_kv_) {
+          rt_.table_.release_host_backing(tid, &rt_.load_vmm_stats_);
+        } else if (rec.planned_host_pageable == 1) {
+          rt_.table_.retier_host_backing(tid, HostTier::pageable, &rt_.load_vmm_stats_);
+        }
+      }
+    }
+
+    const auto t_ret0 = vmm::Clock::now();
+    const size_t eff_host_cap = std::min(rt_.host_pool_.cap_bytes(), live_pinned_ceiling_);
+    std::unordered_map<int, HostTier> batched_retire_tier;
+    {
+      std::vector<std::pair<int, size_t>> pinned_batch;
+      std::vector<std::pair<int, size_t>> pageable_batch;
+      const size_t est_pinned_base = rt_.active_host_lent_bytes();
+      const size_t free_backed = rt_.table_.pinned_span_free_bytes();
+      size_t batch_pinned_raw = 0;
+      for (int pass = 0; pass < 2; ++pass) {
+        for (const auto& old : retired_from_residency) {
+          if (old.offset != 0 || old.bytes == 0) continue;
+          const ObjectRecord& rec = rt_.table_.get(old.object);
+          if (!is_weight_object_class(rec.kind) || rec.has_host_copy() || rec.external_host || rec.has_host_backing())
+            continue;
+          if (!live_device_src(old.object, 0, old.bytes)) continue;
+          const bool streamed_pin = is_streamed_pinned_retire(old.object, rec);
+          if ((pass == 0) != streamed_pin) continue;
+          const bool demoting_to_host_read = (tp_.host_read_tids.count(old.object) != 0);
+          HostTier t = resolve_retire_host_tier(rec, demoting_to_host_read);
+          if (can_use_arena_inplace && has_pinned_promote && t == HostTier::pinned) {
+            const auto pit = tp_.prev_pool_by_tid.find(old.object);
+            if (pit != tp_.prev_pool_by_tid.end() && old.bytes <= pit->second.bytes) continue;
+          }
+          const size_t aligned = vmm::round_up(std::max<size_t>(rec.logical_bytes, old.bytes), size_t(256));
+          const size_t next_raw = batch_pinned_raw + aligned;
+          const size_t net_new = next_raw > free_backed ? (next_raw - free_backed) : 0;
+          const bool may_spill_pageable = !streamed_pin || has_stepc_pinned_release;
+          if (t == HostTier::pinned && may_spill_pageable && eff_host_cap < std::numeric_limits<size_t>::max() &&
+              est_pinned_base + vmm::round_up(net_new, gran) > eff_host_cap) {
+            t = HostTier::pageable;
+          }
+          if (t == HostTier::pinned) {
+            pinned_batch.emplace_back(old.object, old.bytes);
+            batch_pinned_raw = next_raw;
+          } else {
+            pageable_batch.emplace_back(old.object, old.bytes);
+          }
+          batched_retire_tier[old.object] = t;
+        }
+      }
+      if (pinned_batch.size() > 1) {
+        rt_.table_.ensure_host_backing_batch(pinned_batch, HostTier::pinned, &rt_.load_vmm_stats_);
+      }
+      if (pageable_batch.size() > 1) {
+        rt_.table_.ensure_host_backing_batch(pageable_batch, HostTier::pageable, &rt_.load_vmm_stats_);
+      }
+    }
+    bool any_d2h_async = false;
+    size_t d2h_bounce_cap = 0;
+    uint8_t* d2h_bounce = nullptr;
+    for (const auto& old : retired_from_residency) {
+      const ObjectRecord& rec = rt_.table_.get(old.object);
+      const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.external_host;
+      if (!rec.persistent && !single_copy_weight) continue;
+      const auto it = incoming_pulls.find(old.object);
+      const bool demoting_to_host_read =
+          (tp_.host_read_tids.count(old.object) != 0) &&
+          (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state || single_copy_weight);
+      const bool save_whole =
+          single_copy_weight ||
+          ((preserve_resident_kv_ || demoting_to_host_read) &&
+           (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state));
+      if (it == incoming_pulls.end() && !save_whole) continue;
+      HostTier target_tier = resolve_retire_host_tier(rec, demoting_to_host_read);
+      if (const auto btit = batched_retire_tier.find(old.object); btit != batched_retire_tier.end()) {
+        target_tier = btit->second;
+      }
+      if (can_use_arena_inplace && has_pinned_promote && single_copy_weight && target_tier == HostTier::pinned &&
+          old.offset == 0 && !rec.has_host_backing()) {
+        const auto pit = tp_.prev_pool_by_tid.find(old.object);
+        if (pit != tp_.prev_pool_by_tid.end() && old.bytes > 0 && old.bytes <= pit->second.bytes &&
+            live_device_src(old.object, 0, old.bytes) != nullptr) {
+          wave_evict.push_back({old.object, pit->second.offset, old.bytes});
+          continue;
+        }
+      }
+      const bool may_spill_unbatched = !is_streamed_pinned_retire(old.object, rec) || has_stepc_pinned_release;
+      const size_t unbatched_free_backed = rt_.table_.pinned_span_free_bytes();
+      const size_t unbatched_net = old.bytes > unbatched_free_backed ? (old.bytes - unbatched_free_backed) : 0;
+      if (single_copy_weight && !rec.has_host_backing() && target_tier == HostTier::pinned && may_spill_unbatched &&
+          eff_host_cap < std::numeric_limits<size_t>::max() &&
+          rt_.active_host_lent_bytes() + vmm::round_up(unbatched_net, gran) > eff_host_cap) {
+        target_tier = HostTier::pageable;
+      }
+      const bool fixed_kv_gran = !rec.is_pool_resident() && is_kv_or_state_kind(rec.kind) && gran > 0;
+      const size_t mapped_lo = fixed_kv_gran ? (old.offset / gran) * gran : old.offset;
+      const size_t mapped_hi = fixed_kv_gran
+                                   ? std::min(rec.va_bytes, ((old.offset + old.bytes + gran - 1) / gran) * gran)
+                                   : (old.offset + old.bytes);
+      auto save_span = [&](size_t lo, size_t hi) {
+        const size_t clamped_lo = std::max(lo, mapped_lo);
+        const size_t clamped_hi = std::min(hi, mapped_hi);
+        if (clamped_hi <= clamped_lo) return;
+        const size_t len = clamped_hi - clamped_lo;
+        const uint8_t* dev_src = live_device_src(old.object, clamped_lo, len);
+        if (!dev_src) return;
+        if (rt_.table_.get(old.object).has_host_backing() && !rt_.table_.get(old.object).external_host &&
+            rt_.table_.get(old.object).host_tier != target_tier) {
+          rt_.table_.retier_host_backing(old.object, target_tier, &rt_.load_vmm_stats_);
+        }
+        rt_.table_.ensure_host_backing_range(old.object, clamped_lo, len, target_tier, &rt_.load_vmm_stats_);
+        rt_.ensure_transition_streams();
+        const auto& drec = rt_.table_.get(old.object);
+        if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
+          d2h_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
+              size_t(16) << 20, &d2h_bounce_cap, rt_.dev_pool_.granule(),
+              [this] { rt_.trim_host_pool_reclaiming(0); });
+        }
+        const bool synced = copy_d2h_host_aware(drec.host_ptr() + clamped_lo, drec.host_tier, dev_src, len,
+                                                rt_.d2h_stream_, d2h_bounce, d2h_bounce_cap);
+        if (!synced) any_d2h_async = true;
+        rt_.table_.add_host_valid_range(old.object, clamped_lo, len);
+      };
+      if (save_whole) {
+        save_span(mapped_lo, mapped_hi);
+      } else {
+        for (const auto& [lo, hi] : it->second) save_span(lo, hi);
+      }
+      rt_.runtime_populated_.erase(old.object);
+    }
+    if (preserve_resident_kv_) {
+      for (const auto& sp : to_retire) {
+        if (next_res_tids.count(sp.object) == 0 || sp.bytes == 0) continue;
+        const ObjectRecord& rec = rt_.table_.get(sp.object);
+        if (!rec.persistent || (rec.kind != ObjectClass::kv_exact && rec.kind != ObjectClass::recurrent_state)) continue;
+        if (!rt_.table_.device_range_resident_or_bound(sp.object, sp.offset, sp.bytes)) continue;
+        const HostTier target_tier = resolve_retire_host_tier(rec, /*demoting_to_host_read=*/false);
+        if (rec.has_host_backing() && !rec.external_host && rec.host_tier != target_tier) {
+          rt_.table_.retier_host_backing(sp.object, target_tier, &rt_.load_vmm_stats_);
+        }
+        rt_.table_.ensure_host_backing_range(sp.object, sp.offset, sp.bytes, target_tier, &rt_.load_vmm_stats_);
+        rt_.ensure_transition_streams();
+        const auto& drec = rt_.table_.get(sp.object);
+        if (drec.host_tier == HostTier::pageable && !d2h_bounce) {
+          d2h_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
+              size_t(16) << 20, &d2h_bounce_cap, rt_.dev_pool_.granule(),
+              [this] { rt_.trim_host_pool_reclaiming(0); });
+        }
+        const bool synced = copy_d2h_host_aware(drec.host_ptr() + sp.offset, drec.host_tier,
+                                                rt_.table_.current_device_ptr(sp.object, sp.offset, sp.bytes), sp.bytes,
+                                                rt_.d2h_stream_, d2h_bounce, d2h_bounce_cap);
+        if (!synced) any_d2h_async = true;
+        rt_.table_.add_host_valid_range(sp.object, sp.offset, sp.bytes);
+      }
+    }
+    if (any_d2h_async && rt_.d2h_stream_) {
+      CK(cudaStreamSynchronize(rt_.d2h_stream_));
+    }
+    rt_.last_load_diag_.retire_count = retired_from_residency.size();
+    rt_.last_load_diag_.retire_d2h_ms = vmm::elapsed_ms(t_ret0);
+  }
+
+  std::vector<StepPiece> relocated_persistent;
+  std::vector<PoolD2dReloc> dual_copy_d2d;
+  size_t single_d2d_bytes = 0;
+  size_t dual_d2d_bytes = 0;
+  const bool arena_va_valid =
+      (rt_.table_.stream_arena_ptr() != nullptr && uintptr_t(rt_.table_.stream_arena_ptr()) == rt_.pool_valid_va_base_);
+  for (const auto& sp : tp_.resident) {
+    const auto& rec = rt_.table_.get(sp.object);
+    const bool single_copy_weight = is_weight_object_class(rec.kind) && !rec.has_host_copy() && !rec.external_host;
+    const bool kv_state = (rec.persistent && is_kv_or_state_kind(rec.kind));
+    const bool dual_copy_weight = is_weight_object_class(rec.kind) && !single_copy_weight;
+    if (!kv_state && !single_copy_weight && !dual_copy_weight) continue;
+    const auto pit = tp_.prev_pool_by_tid.find(sp.object);
+    if (pit == tp_.prev_pool_by_tid.end()) continue;
+    const auto nit = next_pool_by_tid.find(sp.object);
+    const bool same_slot = (nit != next_pool_by_tid.end() && nit->second.offset == pit->second.offset &&
+                            nit->second.bytes >= pit->second.bytes);
+    if (!same_slot && pit->second.bytes > 0) {
+      const size_t move_len = std::min(sp.bytes, pit->second.bytes);
+      if (can_use_arena_inplace && nit != next_pool_by_tid.end() && nit->second.bytes >= move_len &&
+          live_device_src(sp.object, 0, move_len) != nullptr) {
+        if (dual_copy_weight) {
+          const auto vit = rt_.pool_valid_contents_.find(sp.object);
+          if (!arena_va_valid || move_len != sp.bytes || vit == rt_.pool_valid_contents_.end() ||
+              vit->second.offset != pit->second.offset || vit->second.bytes != move_len) {
+            continue;
+          }
+          dual_copy_d2d.push_back({sp.object, pit->second.offset, nit->second.offset, move_len, false, true});
+          dual_d2d_bytes += move_len;
+        } else {
+          d2d_reloc.push_back({sp.object, pit->second.offset, nit->second.offset, move_len, kv_state, false});
+          single_d2d_bytes += move_len;
+        }
+      } else if (kv_state || single_copy_weight) {
+        relocated_persistent.push_back({sp.object, 0, move_len, 0});
+      }
+    }
+  }
+  if (!dual_copy_d2d.empty() && single_d2d_bytes + dual_d2d_bytes <= tp_.prev_arena_mapped / 2u) {
+    d2d_reloc.insert(d2d_reloc.end(), dual_copy_d2d.begin(), dual_copy_d2d.end());
+  }
+  if (!relocated_persistent.empty()) {
+    const auto t_rel0 = vmm::Clock::now();
+    rt_.last_load_diag_.reloc_count += relocated_persistent.size();
+    for (const auto& rp : relocated_persistent) rt_.last_load_diag_.reloc_bytes += rp.bytes;
+    size_t reloc_bounce_cap = 0;
+    uint8_t* reloc_bounce = nullptr;
+    bool any_reloc_d2h = false;
+    for (const auto& rp : relocated_persistent) {
+      const uint8_t* dev_src = live_device_src(rp.object, 0, rp.bytes);
+      if (!dev_src) continue;
+      const auto& pre_rec = rt_.table_.get(rp.object);
+      if (is_weight_object_class(pre_rec.kind) && !pre_rec.has_host_backing() && !pre_rec.external_host) {
+        rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, HostTier::pageable, &rt_.load_vmm_stats_);
+      } else {
+        rt_.table_.ensure_host_backing_range(rp.object, 0, rp.bytes, &rt_.load_vmm_stats_);
+      }
+      rt_.ensure_transition_streams();
+      const auto& rrec = rt_.table_.get(rp.object);
+      if (rrec.host_tier == HostTier::pageable && !reloc_bounce) {
+        reloc_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
+            size_t(16) << 20, &reloc_bounce_cap, rt_.dev_pool_.granule(),
+            [this] { rt_.trim_host_pool_reclaiming(0); });
+      }
+      const bool synced = copy_d2h_host_aware(rrec.host_ptr(), rrec.host_tier, dev_src, rp.bytes, rt_.d2h_stream_,
+                                              reloc_bounce, reloc_bounce_cap);
+      if (!synced) any_reloc_d2h = true;
+      rt_.table_.add_host_valid_range(rp.object, 0, rp.bytes);
+    }
+    if (any_reloc_d2h && rt_.d2h_stream_) CK(cudaStreamSynchronize(rt_.d2h_stream_));
+    rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_rel0);
+  }
+
+  const bool run_inplace_pool_ops = can_use_arena_inplace && (!d2d_reloc.empty() || !wave_evict.empty());
+  if (!run_inplace_pool_ops) wave_promote.clear();
+
+  std::vector<StepPiece> retired_before;
+  std::vector<PendingShrink> shrunk_before;
+  std::vector<StepPiece> rollback_acquired;
+  size_t arena_mapped_floor = tp_.prev_arena_mapped;
+  try {
+    for (const auto& old : to_retire) {
+      rt_.table_.release_device_range(old.object, old.offset, old.bytes, &rt_.load_vmm_stats_);
+      rt_.runtime_populated_.erase(old.object);
+      retired_before.push_back(old);
+    }
+    for (const auto& shrink : to_shrink) {
+      rt_.table_.release_device_range(shrink.object, shrink.offset, shrink.bytes, &rt_.load_vmm_stats_);
+      rt_.runtime_populated_.erase(shrink.object);
+      shrunk_before.push_back(shrink);
+    }
+    rt_.table_.clear_all_resident_pool_bindings();
+    if (!tp_.next_shared_pool_enabled && plan_.phase == 1u && tp_.needed_arena_bytes == 0 &&
+        tp_.prev_arena_mapped > 0) {
+      rt_.table_.unmap_stream_arena_tail(0, &rt_.load_vmm_stats_);
+      arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
+    } else if (tp_.simulate_pools && tp_.arena_mapped_target > tp_.prev_arena_mapped) {
+      rt_.table_.ensure_stream_arena(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+    } else if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped && !run_inplace_pool_ops) {
+      rt_.table_.unmap_stream_arena_tail(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+      arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
+    }
+    for (const auto& acq : to_acquire) {
+      rt_.table_.acquire_device_range(acq.object, acq.offset, acq.bytes, &rt_.load_vmm_stats_);
+      rollback_acquired.push_back(acq);
+    }
+
+    if (run_inplace_pool_ops) {
+      const auto t_wave0 = vmm::Clock::now();
+      rt_.ensure_transition_streams();
+      uint8_t* const arena_base = rt_.table_.stream_arena_ptr();
+      const size_t arena_mapped = rt_.table_.stream_arena_mapped_bytes();
+
+      auto ranges_overlap = [](size_t a0, size_t alen, size_t b0, size_t blen) noexcept {
+        return a0 < b0 + blen && b0 < a0 + alen;
+      };
+      struct SrcSpan {
+        size_t lo = 0;
+        size_t hi = 0;
+        int tid = -1;
+        bool removed = false;
+      };
+      std::vector<SrcSpan> active_src;
+      std::unordered_map<int, size_t> src_idx_by_tid;
+      auto rebuild_active_src = [&]() {
+        active_src.clear();
+        active_src.reserve(wave_evict.size() + d2d_reloc.size());
+        for (const auto& ev : wave_evict) active_src.push_back({ev.old_off, ev.old_off + ev.bytes, -1, false});
+        for (const auto& d : d2d_reloc) active_src.push_back({d.old_off, d.old_off + d.bytes, d.tid, false});
+        std::sort(active_src.begin(), active_src.end(), [](const SrcSpan& a, const SrcSpan& b) { return a.lo < b.lo; });
+        src_idx_by_tid.clear();
+        src_idx_by_tid.reserve(d2d_reloc.size());
+        for (size_t i = 0; i < active_src.size(); ++i) {
+          if (active_src[i].tid >= 0) src_idx_by_tid[active_src[i].tid] = i;
+        }
+      };
+      auto dst_blocked_fast = [&](size_t off, size_t len, int ignore_tid = -1) noexcept -> bool {
+        const size_t end = off + len;
+        auto it = std::upper_bound(active_src.begin(), active_src.end(), off,
+                                   [](size_t val, const SrcSpan& s) { return val < s.hi; });
+        for (; it != active_src.end() && it->lo < end; ++it) {
+          if (!it->removed && !(ignore_tid >= 0 && it->tid == ignore_tid)) return true;
+        }
+        return false;
+      };
+      std::vector<std::pair<size_t, size_t>> stationary_live;
+      stationary_live.reserve(tp_.pool_slots.size() + tp_.high_zone_surviving.size());
+      {
+        const uintptr_t cur_va = uintptr_t(arena_base);
+        for (const auto& slot : tp_.pool_slots) {
+          const auto pit = tp_.prev_pool_by_tid.find(slot.tid);
+          const bool same_prev =
+              (pit != tp_.prev_pool_by_tid.end() && pit->second.offset == slot.offset && pit->second.bytes == slot.bytes);
+          bool valid_prev = false;
+          if (!same_prev && cur_va == rt_.pool_valid_va_base_) {
+            const auto vit = rt_.pool_valid_contents_.find(slot.tid);
+            valid_prev = (vit != rt_.pool_valid_contents_.end() && vit->second.offset == slot.offset &&
+                          vit->second.bytes == slot.bytes);
+          }
+          if (same_prev || valid_prev) stationary_live.push_back({slot.offset, slot.offset + slot.bytes});
+        }
+        for (const auto& [hz_tid, hz_slot] : tp_.high_zone_surviving) {
+          (void)hz_tid;
+          stationary_live.push_back({hz_slot.offset, hz_slot.offset + hz_slot.bytes});
+        }
+      }
+      auto build_free_gaps = [&]() -> std::vector<std::pair<size_t, size_t>> {
+        std::vector<std::pair<size_t, size_t>> busy = stationary_live;
+        busy.reserve(stationary_live.size() + inplace_valid_pool_slots_.size() + wave_evict.size() + d2d_reloc.size());
+        for (const auto& s : inplace_valid_pool_slots_) busy.push_back({s.offset, s.offset + s.bytes});
+        for (const auto& ev : wave_evict) busy.push_back({ev.old_off, ev.old_off + ev.bytes});
+        for (const auto& d : d2d_reloc) busy.push_back({d.old_off, d.old_off + d.bytes});
+        std::sort(busy.begin(), busy.end());
+        std::vector<std::pair<size_t, size_t>> free_gaps;
+        size_t cur = 0;
+        for (const auto& [lo, hi] : busy) {
+          const size_t alo = (cur + 255u) & ~size_t(255u);
+          if (lo > alo) free_gaps.push_back({alo, lo});
+          if (hi > cur) cur = hi;
+        }
+        const size_t tail_lo = (cur + 255u) & ~size_t(255u);
+        if (arena_mapped > tail_lo) free_gaps.push_back({tail_lo, arena_mapped});
+        return free_gaps;
+      };
+
+      struct StagedD2d {
+        PoolD2dReloc item;
+        bool in_wave_bounce = false;
+        std::vector<uint8_t> buf;
+      };
+      std::vector<StagedD2d> staged_d2d;
+      bool bounce_in_use = false;
+      size_t wave_bounce_cap = 0;
+      uint8_t* wave_bounce = nullptr;
+      constexpr size_t kWaveBytes = size_t(32) << 20;
+      constexpr size_t kMinSelfOverlapChunk = size_t(64) << 10;
+      bool h2d_d2d_pending = false;
+
+      if (!d2d_reloc.empty()) {
+        rt_.last_load_diag_.reloc_count += d2d_reloc.size();
+        for (const auto& d : d2d_reloc) rt_.last_load_diag_.reloc_bytes += d.bytes;
+      }
+
+      while (!d2d_reloc.empty() || !wave_evict.empty() || !wave_promote.empty() || !staged_d2d.empty()) {
+        rebuild_active_src();
+        bool d2d_progressed = true;
+        int scan_dir = 0;
+        while (d2d_progressed) {
+          d2d_progressed = false;
+          std::vector<PoolD2dReloc> ready_d2d;
+          if (!d2d_reloc.empty()) {
+            std::vector<uint8_t> taken(d2d_reloc.size(), 0);
+            const size_t n_rel = d2d_reloc.size();
+            for (size_t step = 0; step < n_rel; ++step) {
+              const size_t i = (scan_dir & 1) ? (n_rel - 1u - step) : step;
+              const PoolD2dReloc& cand = d2d_reloc[i];
+              if (!dst_blocked_fast(cand.new_off, cand.bytes, cand.tid)) {
+                const bool self_ov = ranges_overlap(cand.new_off, cand.bytes, cand.old_off, cand.bytes);
+                const size_t delta =
+                    cand.new_off < cand.old_off ? (cand.old_off - cand.new_off) : (cand.new_off - cand.old_off);
+                if (!self_ov || delta >= kMinSelfOverlapChunk) {
+                  ready_d2d.push_back(cand);
+                  taken[i] = 1;
+                  const auto sit = src_idx_by_tid.find(cand.tid);
+                  if (sit != src_idx_by_tid.end()) active_src[sit->second].removed = true;
+                }
+              }
+            }
+            if (!ready_d2d.empty()) {
+              size_t w = 0;
+              for (size_t i = 0; i < n_rel; ++i) {
+                if (!taken[i]) {
+                  if (w != i) d2d_reloc[w] = d2d_reloc[i];
+                  ++w;
+                }
+              }
+              d2d_reloc.resize(w);
+            }
+            ++scan_dir;
+          }
+          if (!ready_d2d.empty()) {
+            const auto t_d0 = vmm::Clock::now();
+            for (const auto& d : ready_d2d) {
+              if (!ranges_overlap(d.new_off, d.bytes, d.old_off, d.bytes)) {
+                CK(cudaMemcpyAsync(arena_base + d.new_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
+                                   rt_.h2d_stream_));
+              } else if (d.new_off < d.old_off) {
+                const size_t delta = d.old_off - d.new_off;
+                for (size_t off = 0; off < d.bytes; off += delta) {
+                  const size_t chunk = std::min(delta, d.bytes - off);
+                  CK(cudaMemcpyAsync(arena_base + d.new_off + off, arena_base + d.old_off + off, chunk,
+                                     cudaMemcpyDeviceToDevice, rt_.h2d_stream_));
+                }
+              } else {
+                const size_t delta = d.new_off - d.old_off;
+                for (size_t rem = d.bytes; rem > 0;) {
+                  const size_t chunk = std::min(delta, rem);
+                  rem -= chunk;
+                  CK(cudaMemcpyAsync(arena_base + d.new_off + rem, arena_base + d.old_off + rem, chunk,
+                                     cudaMemcpyDeviceToDevice, rt_.h2d_stream_));
+                }
+              }
+            }
+            h2d_d2d_pending = true;
+            rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
+            for (const auto& d : ready_d2d) {
+              if (d.is_kv) rt_.table_.clear_host_valid(d.tid);
+              inplace_valid_pool_slots_.push_back({d.tid, d.new_off, d.bytes});
+            }
+            d2d_progressed = true;
+          }
+          for (size_t i = 0; i < staged_d2d.size();) {
+            if (!dst_blocked_fast(staged_d2d[i].item.new_off, staged_d2d[i].item.bytes)) {
+              const auto t_d0 = vmm::Clock::now();
+              const auto& d = staged_d2d[i].item;
+              if (staged_d2d[i].in_wave_bounce) {
+                CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice,
+                                   rt_.h2d_stream_));
+                h2d_d2d_pending = true;
+                bounce_in_use = false;
+              } else {
+                if (h2d_d2d_pending) {
+                  CK(cudaStreamSynchronize(rt_.h2d_stream_));
+                  h2d_d2d_pending = false;
+                }
+                if (!wave_bounce) {
+                  wave_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
+                      size_t(16) << 20, &wave_bounce_cap, rt_.dev_pool_.granule(),
+                      [this] { rt_.trim_host_pool_reclaiming(0); });
+                }
+                const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
+                const size_t b_cap = wave_bounce_cap - b_off;
+                const bool synced = copy_h2d_host_aware(arena_base + d.new_off, staged_d2d[i].buf.data(),
+                                                        HostTier::pageable, d.bytes, rt_.h2d_stream_,
+                                                        wave_bounce + b_off, b_cap);
+                if (!synced) CK(cudaStreamSynchronize(rt_.h2d_stream_));
+                h2d_d2d_pending = false;
+              }
+              rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
+              if (d.is_kv) rt_.table_.clear_host_valid(d.tid);
+              inplace_valid_pool_slots_.push_back({d.tid, d.new_off, d.bytes});
+              staged_d2d.erase(staged_d2d.begin() + ptrdiff_t(i));
+              d2d_progressed = true;
+            } else {
+              ++i;
+            }
+          }
+        }
+
+        std::vector<PoolWavePromote> cur_promotes;
+        size_t promote_bytes = 0;
+        if (!wave_promote.empty()) {
+          const size_t promote_limit =
+              (wave_evict.empty() && d2d_reloc.empty() && staged_d2d.empty()) ? std::numeric_limits<size_t>::max()
+                                                                              : kWaveBytes;
+          std::vector<uint8_t> taken(wave_promote.size(), 0);
+          for (size_t i = 0; i < wave_promote.size() && promote_bytes < promote_limit; ++i) {
+            if (!dst_blocked_fast(wave_promote[i].new_off, wave_promote[i].bytes)) {
+              promote_bytes += wave_promote[i].bytes;
+              cur_promotes.push_back(wave_promote[i]);
+              taken[i] = 1;
+            }
+          }
+          if (!cur_promotes.empty()) {
+            size_t w = 0;
+            for (size_t i = 0; i < wave_promote.size(); ++i) {
+              if (!taken[i]) {
+                if (w != i) wave_promote[w] = wave_promote[i];
+                ++w;
+              }
+            }
+            wave_promote.resize(w);
+          }
+        }
+
+        std::vector<PoolWaveEvict> cur_evicts;
+        size_t evict_bytes = 0;
+        if (!wave_evict.empty()) {
+          std::vector<std::pair<size_t, size_t>> pending_dsts;
+          pending_dsts.reserve(wave_promote.size() + d2d_reloc.size());
+          for (const auto& pr : wave_promote) pending_dsts.push_back({pr.new_off, pr.new_off + pr.bytes});
+          for (const auto& d : d2d_reloc) pending_dsts.push_back({d.new_off, d.new_off + d.bytes});
+          std::sort(pending_dsts.begin(), pending_dsts.end());
+          auto overlaps_pending_dst = [&](const PoolWaveEvict& ev) noexcept -> bool {
+            const size_t end = ev.old_off + ev.bytes;
+            auto it = std::upper_bound(pending_dsts.begin(), pending_dsts.end(), ev.old_off,
+                                       [](size_t val, const std::pair<size_t, size_t>& r) { return val < r.second; });
+            return it != pending_dsts.end() && it->first < end;
+          };
+          std::vector<uint8_t> taken(wave_evict.size(), 0);
+          for (int pass = 0; pass < 2 && evict_bytes < kWaveBytes; ++pass) {
+            for (size_t i = 0; i < wave_evict.size() && evict_bytes < kWaveBytes; ++i) {
+              if (taken[i]) continue;
+              if (pass == 0 && !overlaps_pending_dst(wave_evict[i])) continue;
+              if (!cur_evicts.empty() && evict_bytes + wave_evict[i].bytes > kWaveBytes) continue;
+              evict_bytes += wave_evict[i].bytes;
+              cur_evicts.push_back(wave_evict[i]);
+              taken[i] = 1;
+            }
+          }
+          if (!cur_evicts.empty()) {
+            size_t w = 0;
+            for (size_t i = 0; i < wave_evict.size(); ++i) {
+              if (!taken[i]) {
+                if (w != i) wave_evict[w] = wave_evict[i];
+                ++w;
+              }
+            }
+            wave_evict.resize(w);
+          }
+        }
+
+        if (!cur_evicts.empty() || !cur_promotes.empty()) {
+          bool any_d2h = false;
+          for (const auto& ev : cur_evicts) {
+            HostTier dst_tier = HostTier::pinned;
+            const auto& erec = rt_.table_.get(ev.tid);
+            const bool may_spill_wave = !is_streamed_pinned_retire(ev.tid, erec) || has_stepc_pinned_release;
+            const size_t wave_host_cap = std::min(rt_.host_pool_.cap_bytes(), live_pinned_ceiling_);
+            const size_t wave_free_backed = rt_.table_.pinned_span_free_bytes();
+            const size_t wave_net = ev.bytes > wave_free_backed ? (ev.bytes - wave_free_backed) : 0;
+            if (may_spill_wave && wave_host_cap < std::numeric_limits<size_t>::max() &&
+                rt_.active_host_lent_bytes() + vmm::round_up(wave_net, gran) > wave_host_cap) {
+              dst_tier = HostTier::pageable;
+            }
+            rt_.table_.ensure_host_backing_range(ev.tid, 0, ev.bytes, dst_tier, &rt_.load_vmm_stats_);
+            const auto& drec = rt_.table_.get(ev.tid);
+            if (drec.host_tier == HostTier::pageable) {
+              if (!wave_bounce) {
+                wave_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
+                    size_t(16) << 20, &wave_bounce_cap, rt_.dev_pool_.granule(),
+                    [this] { rt_.trim_host_pool_reclaiming(0); });
+              }
+              const bool synced = copy_d2h_host_aware(drec.host_ptr(), HostTier::pageable, arena_base + ev.old_off,
+                                                      ev.bytes, rt_.d2h_stream_, wave_bounce, wave_bounce_cap);
+              if (!synced) any_d2h = true;
+            } else {
+              CK(cudaMemcpyAsync(drec.host_ptr(), arena_base + ev.old_off, ev.bytes, cudaMemcpyDeviceToHost,
+                                 rt_.d2h_stream_));
+              any_d2h = true;
+            }
+          }
+          for (const auto& pr : cur_promotes) {
+            const auto& prec = rt_.table_.get(pr.tid);
+            CK(cudaMemcpyAsync(arena_base + pr.new_off, prec.host_ptr(), pr.bytes, cudaMemcpyHostToDevice,
+                               rt_.h2d_stream_));
+          }
+          if (any_d2h) CK(cudaStreamSynchronize(rt_.d2h_stream_));
+          if (!cur_promotes.empty()) {
+            CK(cudaStreamSynchronize(rt_.h2d_stream_));
+            h2d_d2d_pending = false;
+          }
+          for (const auto& ev : cur_evicts) {
+            rt_.table_.add_host_valid_range(ev.tid, 0, ev.bytes);
+            rt_.runtime_populated_.erase(ev.tid);
+          }
+          for (const auto& pr : cur_promotes) {
+            inplace_valid_pool_slots_.push_back({pr.tid, pr.new_off, pr.bytes});
+            rt_.table_.release_host_backing(pr.tid, &rt_.load_vmm_stats_);
+            ++rt_.last_load_diag_.stepc_count;
+            rt_.last_load_diag_.stepc_bytes += pr.bytes;
+          }
+          continue;
+        }
+
+        if (!d2d_reloc.empty()) {
+          auto free_gaps = build_free_gaps();
+          size_t batched_vram = 0;
+          const auto t_d0 = vmm::Clock::now();
+          for (int pass = 0; pass < 2 && batched_vram < 32u && !free_gaps.empty(); ++pass) {
+            if (pass == 1 && batched_vram > 0) break;
+            for (size_t i = 0; i < d2d_reloc.size() && batched_vram < 32u && !free_gaps.empty(); ++i) {
+              PoolD2dReloc& d = d2d_reloc[i];
+              if (d.scratch_used) continue;
+              const bool blocked = dst_blocked_fast(d.new_off, d.bytes, d.tid);
+              if (pass == 0 && blocked) continue;
+              if (pass == 1 && batched_vram > 0) break;
+              size_t pick_gap = free_gaps.size();
+              for (size_t gi = 0; gi < free_gaps.size(); ++gi) {
+                const size_t glo = free_gaps[gi].first;
+                const size_t ghi = free_gaps[gi].second;
+                if (ghi - glo < d.bytes) continue;
+                if (ranges_overlap(glo, d.bytes, d.old_off, d.bytes) ||
+                    ranges_overlap(glo, d.bytes, d.new_off, d.bytes)) {
+                  continue;
+                }
+                pick_gap = gi;
+                break;
+              }
+              if (pick_gap == free_gaps.size()) continue;
+              const size_t scratch_off = free_gaps[pick_gap].first;
+              const size_t next_lo = (scratch_off + d.bytes + 255u) & ~size_t(255u);
+              if (next_lo < free_gaps[pick_gap].second) free_gaps[pick_gap].first = next_lo;
+              else free_gaps.erase(free_gaps.begin() + ptrdiff_t(pick_gap));
+              CK(cudaMemcpyAsync(arena_base + scratch_off, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToDevice,
+                                 rt_.h2d_stream_));
+              h2d_d2d_pending = true;
+              inplace_scratch_ranges_.push_back({scratch_off, scratch_off + d.bytes});
+              d.old_off = scratch_off;
+              d.scratch_used = true;
+              ++batched_vram;
+            }
+          }
+          if (batched_vram > 0) {
+            rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
+            continue;
+          }
+          size_t pick = d2d_reloc.size();
+          for (size_t i = 0; i < d2d_reloc.size(); ++i) {
+            if (!dst_blocked_fast(d2d_reloc[i].new_off, d2d_reloc[i].bytes, d2d_reloc[i].tid)) {
+              if (pick == d2d_reloc.size() || d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
+            }
+          }
+          const bool pick_unblocked = (pick < d2d_reloc.size());
+          if (!pick_unblocked) {
+            pick = d2d_reloc.size();
+            for (size_t i = 0; i < d2d_reloc.size(); ++i) {
+              if (!d2d_reloc[i].has_host_copy) continue;
+              if (pick == d2d_reloc.size() || d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
+            }
+            if (pick == d2d_reloc.size()) {
+              pick = 0;
+              for (size_t i = 1; i < d2d_reloc.size(); ++i) {
+                if (d2d_reloc[i].bytes < d2d_reloc[pick].bytes) pick = i;
+              }
+            }
+          }
+          PoolD2dReloc d = d2d_reloc[pick];
+          d2d_reloc.erase(d2d_reloc.begin() + ptrdiff_t(pick));
+          if (d.has_host_copy) {
+            dropped_d2d_tids_.push_back(d.tid);
+            continue;
+          }
+          const auto t_h0 = vmm::Clock::now();
+          if (!wave_bounce) {
+            wave_bounce = rt_.transfer_engine_.acquire_d2h_cached_bounce(
+                size_t(16) << 20, &wave_bounce_cap, rt_.dev_pool_.granule(),
+                [this] { rt_.trim_host_pool_reclaiming(0); });
+          }
+          if (pick_unblocked && !bounce_in_use && d.bytes <= wave_bounce_cap) {
+            CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, rt_.h2d_stream_));
+            CK(cudaMemcpyAsync(arena_base + d.new_off, wave_bounce, d.bytes, cudaMemcpyHostToDevice, rt_.h2d_stream_));
+            h2d_d2d_pending = true;
+            if (d.is_kv) rt_.table_.clear_host_valid(d.tid);
+            inplace_valid_pool_slots_.push_back({d.tid, d.new_off, d.bytes});
+            rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
+            continue;
+          }
+          if (!bounce_in_use && d.bytes <= (wave_bounce_cap / 2u)) {
+            CK(cudaMemcpyAsync(wave_bounce, arena_base + d.old_off, d.bytes, cudaMemcpyDeviceToHost, rt_.h2d_stream_));
+            h2d_d2d_pending = true;
+            bounce_in_use = true;
+            StagedD2d stg;
+            stg.item = d;
+            stg.in_wave_bounce = true;
+            rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
+            staged_d2d.push_back(std::move(stg));
+            continue;
+          }
+          if (h2d_d2d_pending) {
+            CK(cudaStreamSynchronize(rt_.h2d_stream_));
+            h2d_d2d_pending = false;
+          }
+          const size_t b_off = bounce_in_use ? (wave_bounce_cap / 2u) : 0u;
+          const size_t b_cap = wave_bounce_cap - b_off;
+          StagedD2d stg;
+          stg.item = d;
+          stg.buf.resize(d.bytes);
+          const bool synced = copy_d2h_host_aware(stg.buf.data(), HostTier::pageable, arena_base + d.old_off, d.bytes,
+                                                  rt_.d2h_stream_, wave_bounce + b_off, b_cap);
+          if (!synced) CK(cudaStreamSynchronize(rt_.d2h_stream_));
+          rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_h0);
+          staged_d2d.push_back(std::move(stg));
+          continue;
+        }
+        break;
+      }
+      if (h2d_d2d_pending) {
+        const auto t_d0 = vmm::Clock::now();
+        CK(cudaStreamSynchronize(rt_.h2d_stream_));
+        rt_.last_load_diag_.reloc_d2h_ms += vmm::elapsed_ms(t_d0);
+      }
+      rt_.last_load_diag_.retire_d2h_ms += vmm::elapsed_ms(t_wave0);
+      if (tp_.simulate_pools && tp_.arena_mapped_target < tp_.prev_arena_mapped) {
+        rt_.table_.unmap_stream_arena_tail(tp_.arena_mapped_target, &rt_.load_vmm_stats_);
+        arena_mapped_floor = std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes());
+      }
+    }
+
+    for (const auto& slot : tp_.pool_slots) {
+      rt_.table_.bind_resident_pool_range(slot.tid, slot.offset, slot.bytes);
+    }
+    if (!relocated_persistent.empty()) {
+      bool any_restore_h2d = false;
+      for (const auto& rp : relocated_persistent) {
+        if (!rt_.table_.device_range_resident_or_bound(rp.object, 0, rp.bytes)) continue;
+        const auto& rrec = rt_.table_.get(rp.object);
+        if (!rrec.has_host_backing()) continue;
+        if (is_weight_object_class(rrec.kind) && rrec.release_host_on_move && !rrec.external_host) continue;
+        rt_.ensure_transition_streams();
+        const bool synced = copy_h2d_host_aware(rt_.table_.current_device_ptr(rp.object, 0, rp.bytes), rrec.host_ptr(),
+                                                rrec.host_tier, rp.bytes, rt_.h2d_stream_);
+        if (!synced) any_restore_h2d = true;
+      }
+      if (any_restore_h2d && rt_.h2d_stream_) CK(cudaStreamSynchronize(rt_.h2d_stream_));
+      for (const auto& rp : relocated_persistent) {
+        const auto& rrec = rt_.table_.get(rp.object);
+        if (is_kv_or_state_kind(rrec.kind)) rt_.table_.clear_host_valid(rp.object);
+      }
+    }
+  } catch (...) {
+    rt_.table_.clear_all_resident_pool_bindings();
+    for (auto it = rollback_acquired.rbegin(); it != rollback_acquired.rend(); ++it) {
+      try {
+        rt_.table_.release_device_range(it->object, it->offset, it->bytes, nullptr);
+        rt_.runtime_populated_.erase(it->object);
+      } catch (...) {
+      }
+    }
+    rt_.drop_pool_validity_past(std::min(arena_mapped_floor, rt_.table_.stream_arena_mapped_bytes()));
+    try {
+      if (rt_.table_.stream_arena_mapped_bytes() > tp_.prev_arena_mapped) {
+        rt_.table_.unmap_stream_arena_tail(tp_.prev_arena_mapped);
+      } else if (rt_.table_.stream_arena_mapped_bytes() < tp_.prev_arena_mapped) {
+        rt_.table_.ensure_stream_arena(tp_.prev_arena_mapped, nullptr);
+      }
+    } catch (...) {
+    }
+    for (auto it = shrunk_before.rbegin(); it != shrunk_before.rend(); ++it) {
+      try {
+        rt_.table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
+      } catch (...) {
+      }
+    }
+    for (auto it = retired_before.rbegin(); it != retired_before.rend(); ++it) {
+      try {
+        rt_.table_.acquire_device_range(it->object, it->offset, it->bytes, nullptr);
+      } catch (...) {
+      }
+    }
+    for (const auto& prev : tp_.prev_pool_bindings) {
+      try {
+        rt_.table_.bind_resident_pool_range(prev.tid, prev.offset, prev.bytes);
+      } catch (...) {
+      }
+    }
+    throw;
+  }
+}
+
+void PhaseSwitch::commit_bindings() {
+  using PoolSlot = PagedRuntime::PoolSlot;
+  rt_.manifest_to_table_.swap(tp_.manifest_to_table);
+  rt_.lists_ = std::move(tp_.lists);
+  rt_.pull_ahead_ = tp_.pull_ahead;
+  rt_.peak_bytes_ = plan_.peak_bytes;
+  if (tp_.simulate_pools) rt_.simulated_peak_dev_bytes_ = tp_.peak_dev_bytes;
+  if (plan_.phase == 2u) {
+    rt_.reserved_host_pool_bytes_ = size_t(plan_.host_peak_bytes);
+  } else if (plan_.host_peak_bytes > rt_.reserved_host_pool_bytes_) {
+    rt_.reserved_host_pool_bytes_ = size_t(plan_.host_peak_bytes);
+  }
+  rt_.plan_rows_ = plan_.rows;
+  rt_.plan_sub_rows_ = plan_.sub_rows;
+  rt_.plan_order_ = plan_.order;
+  rt_.plan_phase_ = plan_.phase;
+  rt_.workspace_in_arena_ =
+      (!tp_.is_load_va_phase && tp_.ws_active && tp_.saw_ws_in_arena && !tp_.saw_ws_outside_arena &&
+       rt_.workspace_id_ >= 0 && tp_.needed_arena_bytes > 0);
+  rt_.carried_prefill_bytes_ = (!tp_.is_load_va_phase && plan_.phase == 0u) ? tp_.carried_bytes : 0;
+  rt_.has_plan_ = true;
+  rt_.active_session_ = plan_.session_id;
+  if (!tp_.keep_resident_holds) {
+    std::unordered_map<int, size_t> prev_fixed_draft_bytes;
+    for (const auto& sp : rt_.fixed_resident_holds_) {
+      if (sp.object >= 0 && rt_.table_.get(sp.object).kind == ObjectClass::kv_draft) {
+        prev_fixed_draft_bytes[sp.object] += sp.bytes;
+      }
+    }
+    const auto prev_host_read_tids = std::move(rt_.host_read_tids_);
+    rt_.host_read_tids_ = std::move(tp_.host_read_tids);
+
+    rt_.resident_holds_ = std::move(planned_resident_holds_);
+    rt_.rebuild_resident_bytes_index();
+    rt_.fixed_resident_holds_ = std::move(planned_fixed_holds_);
+    rt_.shared_phase_pool_enabled_ = tp_.next_shared_pool_enabled;
+    rt_.decode_pool_layout_ = std::move(tp_.next_decode_layout);
+    rt_.decode_pool_end_bytes_ = tp_.next_decode_pool_end;
+    rt_.prefill_pool_end_bytes_ = tp_.next_prefill_pool_end;
+    if (plan_.phase == 0u) rt_.prefill_arena_end_bytes_ = tp_.needed_arena_bytes;
+
+    const uintptr_t cur_va = uintptr_t(rt_.table_.stream_arena_ptr());
+    if (cur_va != rt_.pool_valid_va_base_) {
+      rt_.clear_pool_valid_contents();
+      rt_.pool_valid_va_base_ = cur_va;
+    }
+    rt_.drop_pool_validity_past(rt_.table_.stream_arena_mapped_bytes());
+    if (plan_.phase == 0u) {
+      for (auto it = rt_.pool_valid_contents_.begin(); it != rt_.pool_valid_contents_.end();) {
+        const size_t lo = it->second.offset;
+        const size_t hi = lo + it->second.bytes;
+        bool clobbered = (lo < tp_.needed_arena_bytes);
+        if (!clobbered) {
+          for (const PoolSlot& slot : tp_.pool_slots) {
+            const size_t slo = slot.offset;
+            const size_t shi = slo + slot.bytes;
+            if (hi <= slo || lo >= shi) continue;
+            if (slot.tid != it->first || slo != lo || slot.bytes != it->second.bytes) {
+              clobbered = true;
+              break;
+            }
+          }
+        }
+        if (clobbered) it = rt_.erase_pool_valid_it(it);
+        else ++it;
+      }
+    } else if (plan_.phase == 1u) {
+      for (auto it = rt_.pool_valid_contents_.begin(); it != rt_.pool_valid_contents_.end();) {
+        const auto dit = rt_.decode_pool_layout_.find(it->first);
+        if (dit == rt_.decode_pool_layout_.end() || dit->second.offset != it->second.offset ||
+            dit->second.bytes != it->second.bytes) {
+          it = rt_.erase_pool_valid_it(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    if (!inplace_scratch_ranges_.empty()) {
+      for (auto it = rt_.pool_valid_contents_.begin(); it != rt_.pool_valid_contents_.end();) {
+        const size_t lo = it->second.offset;
+        const size_t hi = lo + it->second.bytes;
+        bool clobbered = false;
+        for (const auto& [slo, shi] : inplace_scratch_ranges_) {
+          if (lo < shi && slo < hi) {
+            clobbered = true;
+            break;
+          }
+        }
+        if (clobbered) it = rt_.erase_pool_valid_it(it);
+        else ++it;
+      }
+    }
+    for (int tid : dropped_d2d_tids_) rt_.erase_pool_valid_tid(tid);
+    for (const auto& slot : inplace_valid_pool_slots_) rt_.mark_pool_contents_valid(slot.tid, slot.offset, slot.bytes);
+    if (plan_.phase == 0u && !tp_.high_zone_surviving.empty()) {
+      std::unordered_map<int, StepExecutor::HighZoneSource> hz_sources;
+      hz_sources.reserve(tp_.high_zone_surviving.size());
+      for (const auto& [tid, slot] : tp_.high_zone_surviving) hz_sources[tid] = {slot.offset, slot.bytes};
+      rt_.executor_.set_high_zone_sources(std::move(hz_sources));
+    } else {
+      rt_.executor_.clear_high_zone_sources();
+    }
+
+    std::unordered_map<int, size_t> cur_fixed_draft_bytes;
+    for (const auto& sp : rt_.fixed_resident_holds_) {
+      if (sp.object >= 0 && rt_.table_.get(sp.object).kind == ObjectClass::kv_draft) {
+        cur_fixed_draft_bytes[sp.object] += sp.bytes;
+      }
+    }
+    for (size_t i = 0; i < rt_.table_.size(); ++i) {
+      const int tid = int(i);
+      const auto& rec = rt_.table_.get(tid);
+      if (rec.kind != ObjectClass::kv_draft) continue;
+      const bool kept_fixed =
+          cur_fixed_draft_bytes.count(tid) != 0 && prev_fixed_draft_bytes.count(tid) != 0 &&
+          retired_fixed_tids_.count(tid) == 0 && cur_fixed_draft_bytes[tid] >= prev_fixed_draft_bytes[tid];
+      const bool kept_pool = rec.is_pool_resident() && rt_.pool_valid_contents_.count(tid) != 0;
+      const bool kept_host = rt_.host_read_tids_.count(tid) != 0 && prev_host_read_tids.count(tid) != 0;
+      if (!kept_fixed && !kept_pool && !kept_host) {
+        rt_.kv_draft_epoch_[tid] = rt_.next_kv_draft_epoch_++;
+      }
+    }
+  }
+  if (plan_.phase == 1u) {
+    rt_.decode_resident_specs_ = rt_.resident_holds_;
+    rt_.decode_resident_tids_.clear();
+    rt_.last_decode_resident_holds_.clear();
+    for (const auto& p : rt_.resident_holds_) {
+      if (p.object < 0 || p.bytes == 0) continue;
+      rt_.decode_resident_tids_.insert(p.object);
+      if (is_weight_object_class(rt_.table_.get(p.object).kind)) {
+        rt_.last_decode_resident_holds_.push_back(p);
+      }
+    }
+  }
+}
+
+void PhaseSwitch::issue_post_commit_copies() {
+  if (!tp_.simulate_pools) return;
+  const size_t gran = rt_.dev_pool_.granule();
+  const bool rows_paged = (rt_.active_classes_mask_ & object_class_bit(ObjectClass::row_result)) != 0u;
+  const bool keep_warm_in_prefill = rows_paged || (tp_.ws_active && tp_.next_shared_pool_enabled);
+  const size_t lent_now = rt_.dev_pool_.lent_bytes();
+  const size_t table_dev_now = rt_.table_.total_mapped_device_bytes();
+  const size_t ext_dev_lent = lent_now > table_dev_now ? (lent_now - table_dev_now) : 0;
+  const size_t total_dev_target =
+      tp_.peak_dev_bytes > std::numeric_limits<size_t>::max() - ext_dev_lent
+          ? std::numeric_limits<size_t>::max()
+          : (tp_.peak_dev_bytes + ext_dev_lent);
+  if (total_dev_target > rt_.dev_pool_.created_bytes()) {
+    rt_.dev_pool_.prewarm(total_dev_target);
+  } else if (rt_.dev_pool_.created_bytes() > total_dev_target && (plan_.phase != 0u || !keep_warm_in_prefill)) {
+    rt_.dev_pool_.trim(total_dev_target > lent_now ? (total_dev_target - lent_now) : 0);
+  }
+  const size_t host_cap = rt_.host_pool_.cap_bytes();
+  const size_t host_pool_cap_after_stage =
+      (host_cap < std::numeric_limits<size_t>::max() && host_cap > tp_.sim_stage_ring_bytes)
+          ? (host_cap - tp_.sim_stage_ring_bytes)
+          : host_cap;
+  rt_.table_.free_transient_host_spans();
+  try {
+    if (!tp_.keep_resident_holds) {
+      const auto t_sc0 = vmm::Clock::now();
+      std::vector<int> to_release_host;
+      bool any_h2d_async = false;
+      bool used_wc_ring = false;
+      for (const auto& sp : rt_.resident_holds_) {
+        const int tid = sp.object;
+        if (tid < 0 || sp.bytes == 0) continue;
+        const auto& rec = rt_.table_.get(tid);
+        if (!is_weight_object_class(rec.kind) || !rec.release_host_on_move || !rec.has_host_backing() ||
+            rec.external_host) {
+          continue;
+        }
+        const size_t len = rec.logical_bytes > 0 ? rec.logical_bytes : sp.bytes;
+        if (len == 0 || !rec.host_range_valid(0, len)) continue;
+        const bool already_valid =
+            rec.is_pool_resident() ? rt_.is_pool_contents_valid(tid, len) : rt_.is_runtime_populated(tid, len);
+        if (!already_valid) {
+          if (!rt_.table_.device_range_resident_or_bound(tid, 0, len)) continue;
+          rt_.ensure_transition_streams();
+          uint8_t* dev_dst = rt_.table_.current_device_ptr(tid, 0, len);
+          if (rec.host_tier == HostTier::pageable) {
+            rt_.transfer_engine_.copy_pageable_h2d(dev_dst, rec.host_ptr(), len, rt_.h2d_stream_, /*parallel=*/true);
+            used_wc_ring = true;
+            any_h2d_async = true;
+          } else {
+            CK(cudaMemcpyAsync(dev_dst, rec.host_ptr(), len, cudaMemcpyHostToDevice, rt_.h2d_stream_));
+            any_h2d_async = true;
+          }
+          if (rec.is_pool_resident()) {
+            rt_.mark_pool_contents_valid(tid, rec.resident_pool_offset, len);
+          } else {
+            rt_.mark_runtime_populated(tid, len);
+          }
+          ++rt_.last_load_diag_.stepc_count;
+          rt_.last_load_diag_.stepc_bytes += len;
+        }
+        to_release_host.push_back(tid);
+      }
+      if (any_h2d_async && rt_.h2d_stream_) {
+        CK(cudaStreamSynchronize(rt_.h2d_stream_));
+        if (used_wc_ring) rt_.transfer_engine_.clear_wc_ring_pending();
+      }
+      rt_.last_load_diag_.stepc_h2d_ms = vmm::elapsed_ms(t_sc0);
+      {
+        for (int tid : to_release_host) {
+          rt_.table_.release_host_backing(tid, &rt_.load_vmm_stats_);
+        }
+        const auto t_rt0 = vmm::Clock::now();
+        std::unordered_set<int> cur_res_tids;
+        cur_res_tids.reserve(rt_.resident_holds_.size());
+        for (const auto& sp : rt_.resident_holds_) cur_res_tids.insert(sp.object);
+        std::vector<int> demote_ids;
+        for (size_t i = 0; i < rt_.table_.size(); ++i) {
+          const int tid = int(i);
+          if (cur_res_tids.count(tid) != 0) continue;
+          const auto& rec = rt_.table_.get(tid);
+          if (!is_weight_object_class(rec.kind) || rec.external_host) continue;
+          if (rec.host_tier == HostTier::pinned && rec.planned_host_pageable == 1) {
+            demote_ids.push_back(tid);
+          }
+        }
+        auto batch_copy = [this](const ObjectTable::HostCopySpan* spans, size_t count) {
+          std::vector<HostTransferEngine::CopySpan> tmp(count);
+          for (size_t i = 0; i < count; ++i) tmp[i] = {spans[i].dst, spans[i].src, spans[i].bytes};
+          rt_.transfer_engine_.parallel_memcpy_batch(tmp.data(), tmp.size());
+        };
+        if (!demote_ids.empty()) {
+          rt_.table_.retier_host_backing_batch(demote_ids, HostTier::pageable, &rt_.load_vmm_stats_, batch_copy);
+        }
+        std::vector<int> promote_ids;
+        std::unordered_set<int> seen_promote;
+        const size_t hard_promote_cap = rt_.host_pool_.cap_bytes();
+        const size_t eff_promote_cap = std::min(hard_promote_cap, live_pinned_ceiling_);
+        const size_t promote_base_lent = rt_.active_host_lent_bytes();
+        const size_t promote_free_backed = rt_.table_.pinned_span_free_bytes();
+        size_t promote_raw = 0;
+        auto consider_promote = [&](int tid, bool required_streamed_pinned) {
+          if (tid < 0 || !seen_promote.insert(tid).second) return;
+          if (cur_res_tids.count(tid) != 0) return;
+          const auto& rec = rt_.table_.get(tid);
+          if (!is_weight_object_class(rec.kind) || rec.external_host) return;
+          if (rec.host_tier == HostTier::pageable && rec.planned_host_pageable == 0) {
+            const size_t aligned = vmm::round_up(rec.logical_bytes, size_t(256));
+            const size_t next_raw = promote_raw + aligned;
+            const size_t net_new = next_raw > promote_free_backed ? (next_raw - promote_free_backed) : 0;
+            const size_t cap = required_streamed_pinned ? hard_promote_cap : eff_promote_cap;
+            if (rec.kind == ObjectClass::expert_group && cap < std::numeric_limits<size_t>::max() &&
+                promote_base_lent + vmm::round_up(net_new, gran) > cap) {
+              return;
+            }
+            promote_raw = next_raw;
+            promote_ids.push_back(tid);
+          }
+        };
+        if (plan_.phase == 0u) {
+          for (const auto& p : rt_.lists_.pull_before_first) {
+            if (p.bytes > 0) consider_promote(p.object, /*required_streamed_pinned=*/true);
+          }
+          for (const auto& st : rt_.lists_.steps) {
+            for (const auto& p : st.pull_for_next) {
+              if (p.bytes > 0) consider_promote(p.object, /*required_streamed_pinned=*/true);
+            }
+          }
+        }
+        for (int tid : rt_.host_read_tids_) {
+          consider_promote(tid, /*required_streamed_pinned=*/false);
+        }
+        if (!promote_ids.empty()) {
+          rt_.table_.retier_host_backing_batch(promote_ids, HostTier::pinned, &rt_.load_vmm_stats_, batch_copy);
+        }
+        const size_t idle_pg = rt_.table_.pageable_span_idle_bytes();
+        if (idle_pg > 0) {
+          const ProcessMemorySample pm = sample_process_memory();
+          size_t keep_lim = size_t(6) << 30;
+          if (pm.total_phys_bytes > 0) {
+            keep_lim = std::min(size_t(pm.avail_phys_bytes) / 2u, size_t(pm.total_phys_bytes) / 4u);
+          } else if (rt_.table_.weight_pageable_host_bytes() > (size_t(8) << 30)) {
+            keep_lim = size_t(1) << 30;
+          }
+          if (idle_pg > keep_lim) {
+            (void)rt_.table_.reclaim_host_span_pool(HostTier::pageable, idle_pg - keep_lim);
+          }
+        }
+        rt_.last_load_diag_.retier_ms += vmm::elapsed_ms(t_rt0);
+      }
+    }
+    const size_t live_weight_pinned = rt_.table_.weight_pinned_host_bytes();
+    const size_t desired_pool = std::max(live_weight_pinned + tp_.sim_host_peak,
+                                         live_weight_pinned + tp_.pers_host_total + tp_.non_pers_host_peak);
+    const size_t eff_host_cap = std::min(host_cap, live_pinned_ceiling_);
+    const size_t plan_pin_cap =
+        (plan_.host_peak_bytes > 0) ? size_t(plan_.host_peak_bytes) : std::numeric_limits<size_t>::max();
+    const size_t warm_pin_cap =
+        (plan_pin_cap < std::numeric_limits<size_t>::max())
+            ? std::max(plan_pin_cap, rt_.reserved_host_pool_bytes_)
+            : std::numeric_limits<size_t>::max();
+    const size_t tight_pin_cap = std::min(eff_host_cap, warm_pin_cap);
+    if (plan_.phase == 0u && tp_.sim_stage_ring_bytes > 0) {
+      const size_t cur_ring = rt_.executor_.stage_ring_bytes();
+      const bool ring_fits_cap =
+          (tight_pin_cap == std::numeric_limits<size_t>::max()) || (desired_pool + cur_ring <= tight_pin_cap);
+      const bool need_realloc_ring =
+          (cur_ring < tp_.sim_stage_ring_bytes) || (cur_ring > tp_.sim_stage_ring_bytes && !ring_fits_cap);
+      if (need_realloc_ring) {
+        rt_.transfer_engine_.release_transient_bounces();
+        rt_.executor_.release_stage_ring();
+        const size_t created = rt_.host_pool_.created_bytes();
+        const size_t lent = rt_.active_host_lent_bytes();
+        const size_t unlent = created > lent ? (created - lent) : 0;
+        const size_t trim_cap =
+            (tight_pin_cap < std::numeric_limits<size_t>::max() && tight_pin_cap > tp_.sim_stage_ring_bytes)
+                ? std::min(host_pool_cap_after_stage, tight_pin_cap - tp_.sim_stage_ring_bytes)
+                : host_pool_cap_after_stage;
+        if (trim_cap < std::numeric_limits<size_t>::max()) {
+          if (created > trim_cap) {
+            rt_.trim_host_pool_reclaiming(trim_cap > lent ? (trim_cap - lent) : 0, &rt_.load_vmm_stats_);
+          }
+        } else if (unlent > 0) {
+          const size_t keep_idle =
+              host_ram_pressure_high(rt_.active_pageable_lent_bytes())
+                  ? (desired_pool > lent ? (desired_pool - lent) : 0)
+                  : (unlent > tp_.sim_stage_ring_bytes ? (unlent - tp_.sim_stage_ring_bytes) : 0);
+          rt_.trim_host_pool_reclaiming(keep_idle, &rt_.load_vmm_stats_);
+        }
+      }
+      const size_t ring_max =
+          (tight_pin_cap < std::numeric_limits<size_t>::max())
+              ? (tight_pin_cap > desired_pool ? std::max(tp_.sim_stage_ring_bytes, tight_pin_cap - desired_pool)
+                                              : tp_.sim_stage_ring_bytes)
+              : std::numeric_limits<size_t>::max();
+      try {
+        rt_.executor_.preallocate_stage_ring(rt_.lists_, ring_max);
+      } catch (...) {
+        (void)cudaGetLastError();
+        rt_.trim_host_pool_reclaiming(0, &rt_.load_vmm_stats_);
+        rt_.executor_.preallocate_stage_ring(rt_.lists_, tp_.sim_stage_ring_bytes);
+      }
+    } else if (rt_.executor_.stage_ring_bytes() > 0 &&
+               ((plan_.phase == 1u &&
+                 std::any_of(tp_.host_read_kv_tids.begin(), tp_.host_read_kv_tids.end(),
+                             [&](int tid) { return rt_.table_.get(tid).planned_host_pageable != 1; })) ||
+                (tight_pin_cap < std::numeric_limits<size_t>::max() &&
+                 desired_pool + rt_.executor_.stage_ring_bytes() > tight_pin_cap))) {
+      rt_.executor_.release_stage_ring();
+    }
+    if (rt_.transfer_engine_.transient_bounce_bytes() > 0 && tight_pin_cap < std::numeric_limits<size_t>::max() &&
+        desired_pool + rt_.executor_.stage_ring_bytes() + rt_.transfer_engine_.transient_bounce_bytes() >
+            tight_pin_cap) {
+      rt_.transfer_engine_.release_transient_bounces();
+    }
+    const size_t cur_outside_pin = rt_.executor_.stage_ring_bytes() + rt_.transfer_engine_.transient_bounce_bytes();
+    const size_t tight_pool_cap =
+        (tight_pin_cap < std::numeric_limits<size_t>::max())
+            ? (tight_pin_cap > cur_outside_pin ? (tight_pin_cap - cur_outside_pin) : 0)
+            : host_pool_cap_after_stage;
+    const size_t prewarm_target = std::min(desired_pool, host_pool_cap_after_stage);
+    if (prewarm_target > rt_.host_pool_.created_bytes()) {
+      rt_.host_pool_.prewarm(prewarm_target, &rt_.load_vmm_stats_);
+    } else if (tight_pool_cap < std::numeric_limits<size_t>::max() && rt_.host_pool_.created_bytes() > tight_pool_cap) {
+      const size_t lent = rt_.active_host_lent_bytes();
+      const size_t keep_idle = tight_pool_cap > lent ? (tight_pool_cap - lent) : 0;
+      rt_.trim_host_pool_reclaiming(keep_idle, &rt_.load_vmm_stats_);
+    } else if ((plan_.phase == 0u || plan_.phase == 1u) && host_ram_pressure_high(rt_.active_pageable_lent_bytes())) {
+      const size_t lent = rt_.active_host_lent_bytes();
+      const size_t keep_idle = prewarm_target > lent ? (prewarm_target - lent) : 0;
+      if (rt_.host_pool_.created_bytes() > lent + keep_idle + (size_t(256) << 20)) {
+        rt_.trim_host_pool_reclaiming(keep_idle, &rt_.load_vmm_stats_);
+      }
+    }
+    for (int tid : tp_.host_read_kv_tids) {
+      const auto& rec = rt_.table_.get(tid);
+      if (!rec.external_host && rec.logical_bytes > 0) {
+        const HostTier dst_tier = (rec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+        const auto sit = tp_.active_spans_by_tid.find(tid);
+        const bool has_sparse = (sit != tp_.active_spans_by_tid.end() && !sit->second.empty());
+        try {
+          if (has_sparse && !preserve_resident_kv_ && rec.has_host_backing()) {
+            size_t want_gran = 0;
+            for (const StepPiece& sp : sit->second) want_gran += vmm::round_up(sp.bytes, gran);
+            if (rec.host_mapped_bytes > want_gran + gran) {
+              rt_.table_.release_host_backing(tid, &rt_.load_vmm_stats_);
+            }
+          }
+          if (rt_.table_.get(tid).host_tier != HostTier::none && rt_.table_.get(tid).host_tier != dst_tier) {
+            rt_.table_.retier_host_backing(tid, dst_tier, &rt_.load_vmm_stats_);
+          }
+          if (has_sparse) {
+            for (const StepPiece& sp : sit->second) {
+              rt_.table_.ensure_host_backing_range(tid, sp.offset, sp.bytes, dst_tier, &rt_.load_vmm_stats_);
+              if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+                rt_.table_.add_host_valid_range(tid, sp.offset, sp.bytes);
+              }
+            }
+          } else {
+            rt_.table_.ensure_host_backing_range(tid, 0, rec.logical_bytes, dst_tier, &rt_.load_vmm_stats_);
+            if (rec.kind == ObjectClass::kv_exact || rec.kind == ObjectClass::recurrent_state) {
+              rt_.table_.add_host_valid_range(tid, 0, rec.logical_bytes);
+            }
+          }
+        } catch (const std::exception& e) {
+          throw std::runtime_error(std::string(e.what()) + " [host_read_kv=" + rec.name +
+                                   " tier=" + (dst_tier == HostTier::pageable ? "pageable" : "pinned") +
+                                   " n_kv_tids=" + std::to_string(tp_.host_read_kv_tids.size()) +
+                                   " host_lent=" + std::to_string(rt_.host_pool_.lent_bytes() >> 20) + "MiB" +
+                                   " host_created=" + std::to_string(rt_.host_pool_.created_bytes() >> 20) + "MiB" +
+                                   " w_pin=" + std::to_string(rt_.table_.weight_pinned_host_bytes() >> 20) + "MiB" +
+                                   " w_pg=" + std::to_string(rt_.table_.weight_pageable_host_bytes() >> 20) + "MiB]");
+        }
+      }
+    }
+    if (plan_.phase == 0u) {
+      const auto t_swb0 = vmm::Clock::now();
+      for (const auto& [tid, max_end] : tp_.non_pers_max_wb) rt_.table_.set_host_scratch_hint(tid, max_end);
+      if (tp_.non_pers_host_peak > 0 && live_weight_pinned + tp_.pers_host_total < host_pool_cap_after_stage) {
+        const size_t scratch_target =
+            std::min(tp_.non_pers_host_peak, host_pool_cap_after_stage - (live_weight_pinned + tp_.pers_host_total));
+        if (scratch_target > 0) rt_.table_.prewarm_transient_pinned_scratch(scratch_target, nullptr);
+      }
+      for (const auto& [tid, ranges] : tp_.pers_wb_ranges) {
+        const auto& prec = rt_.table_.get(tid);
+        const HostTier wb_tier = (prec.planned_host_pageable == 1) ? HostTier::pageable : HostTier::pinned;
+        for (const auto& [lo, hi] : ranges) {
+          if (hi > lo) rt_.table_.ensure_host_backing_range(tid, lo, hi - lo, wb_tier, nullptr);
+        }
+      }
+      rt_.last_load_diag_.scratch_wb_ms += vmm::elapsed_ms(t_swb0);
+    }
+  } catch (...) {
+    try {
+      rt_.table_.free_transient_host_spans();
+    } catch (...) {
+    }
+    try {
+      rt_.executor_.release_stage_ring();
+    } catch (...) {
+    }
+    try {
+      rt_.trim_host_pool_reclaiming(0);
+    } catch (...) {
+    }
+    throw;
+  }
+}
+
+}  // namespace flyx::cuda::paged

@@ -24,6 +24,10 @@ struct flyx_seq;
 
 namespace flyx::cuda::paged {
 
+struct PlanInput;
+struct TranslatedPlan;
+class PhaseSwitch;
+
 constexpr uint32_t object_class_bit(ObjectClass c) { return 1u << uint32_t(c); }
 constexpr uint32_t kAllObjectClasses = (1u << (kMaxObjectClass + 1)) - 1u;
 
@@ -224,9 +228,11 @@ class PagedRuntime {
   void set_direct_seq(const flyx_seq* s) { direct_seq_ = s; }
 
  private:
-  struct PlanInput;
-  static PlanInput layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char* op);
-  static PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char* op);
+  friend TranslatedPlan translate_plan(PagedRuntime&, const PlanInput&, size_t);
+  friend class PhaseSwitch;
+  friend void preserve_and_release_direct_holds(PagedRuntime&, bool);
+  friend void clear_active_plan(PagedRuntime&);
+
   void apply_plan(const PlanInput* plan, bool preserve_resident_kv, size_t phase0_pool_ceiling,
                   size_t live_pinned_ceiling);
   void probe_vmm_cost();

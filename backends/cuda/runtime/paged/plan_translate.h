@@ -1,0 +1,143 @@
+// Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+// Plan validation, ObjectTable registration, step/piece/slot/clobber translation, and O(1) peak/write-back
+// preparation for PagedRuntime (internal to backends/cuda/runtime/paged/).
+#pragma once
+
+#include "backends/cuda/runtime/paged/evict_schedule.h"
+#include "backends/cuda/runtime/paged/paged_runtime.h"
+#include "flyx/backend_abi.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace flyx::cuda::paged {
+
+struct PlanInput {
+  uint32_t phase = 0;  // 0 = prefill, 1 = decode, 2 = place_weights, 3 = reserve_resources
+  int32_t rows = 0;
+  int32_t pass_rows = 0;
+  int32_t sub_rows = 0;
+  int32_t order = 0;
+  int32_t pull_ahead = 0;
+  int32_t stage_ahead = 0;
+  uint64_t session_id = 0;
+  const flyx_res_object* objects = nullptr;
+  uint32_t n_objects = 0;
+  const flyx_res_step* steps = nullptr;
+  uint32_t n_steps = 0;
+  const flyx_res_piece* pieces = nullptr;
+  uint32_t n_pieces = 0;
+  const flyx_res_piece* pull_before_first = nullptr;
+  uint32_t n_pull_before_first = 0;
+  const flyx_res_piece* stage_before_first = nullptr;
+  uint32_t n_stage_before_first = 0;
+  const flyx_res_slot* resident = nullptr;
+  uint32_t n_resident = 0;
+  const flyx_res_clobber* clobbers = nullptr;
+  uint32_t n_clobbers = 0;
+  const flyx_res_piece* resident_spans = nullptr;
+  uint32_t n_resident_spans = 0;
+  uint64_t stream_arena_bytes = 0;
+  uint64_t carried_prefill_bytes = 0;
+  uint64_t max_workspace_bytes = 0;
+  uint64_t peak_bytes = 0;
+  uint64_t host_peak_bytes = 0;
+  uint64_t host_pageable_peak_bytes = 0;
+  uint64_t stage_ring_bytes = 0;
+  uint64_t device_budget_bytes = 0;
+  flyx_res_vmm_cost* out_vmm_cost = nullptr;
+  uint32_t* out_active_classes_mask = nullptr;
+  uint8_t* out_object_host_tier = nullptr;
+};
+
+struct TranslatedPlan {
+  int pull_ahead = 1;
+  bool is_load_va_phase = false;
+  bool simulate_pools = false;
+  bool keep_resident_holds = false;
+  bool ws_active = false;
+  bool saw_ws_in_arena = false;
+  bool saw_ws_outside_arena = false;
+  size_t carried_bytes = 0;
+  size_t needed_arena_bytes = 0;
+  size_t prev_arena_mapped = 0;
+  size_t arena_mapped_target = 0;
+  size_t peak_dev_bytes = 0;
+  size_t sim_host_peak = 0;
+  size_t sim_stage_ring_bytes = 0;
+  size_t non_pers_host_peak = 0;
+  size_t pers_host_total = 0;
+
+  std::vector<int> manifest_to_table;
+  StepLists lists;
+  std::unordered_map<int, std::vector<StepPiece>> active_spans_by_tid;
+
+  std::vector<StepPiece> resident;
+  std::vector<StepPiece> fixed_resident;
+  std::vector<PagedRuntime::PoolSlot> pool_slots;
+  std::unordered_set<int> host_read_tids;
+  std::vector<int> host_read_kv_tids;
+  std::unordered_set<int> session_resident;
+  std::unordered_set<int> first_pack_cands;
+  std::unordered_map<int, PagedRuntime::PoolSlot> first_pack_slots;
+  std::unordered_set<int> dual_copy_tids;
+  std::vector<EvictClobber> clobbers;
+
+  bool next_shared_pool_enabled = false;
+  std::unordered_map<int, PagedRuntime::PoolSlot> next_decode_layout;
+  size_t next_decode_pool_end = 0;
+  size_t next_prefill_pool_end = 0;
+  bool pool_shrunk_for_fixed = false;
+
+  std::vector<PagedRuntime::PoolSlot> prev_pool_bindings;
+  std::unordered_map<int, PagedRuntime::PoolSlot> prev_pool_by_tid;
+  std::unordered_map<int, PagedRuntime::PoolSlot> prev_high_zone_single_copy;
+  std::unordered_map<int, PagedRuntime::PoolSlot> high_zone_surviving;
+  std::unordered_map<int, size_t> non_pers_max_wb;
+  std::unordered_map<int, std::vector<std::pair<size_t, size_t>>> pers_wb_ranges;
+
+  size_t high_zone_surviving_count = 0;
+  uint64_t high_zone_surviving_bytes = 0;
+};
+
+inline uint64_t fallback_object_key(const flyx_res_object& fo) {
+  const uint64_t k = uint64_t(uint8_t(fo.kind)) & 0xFFu;
+  const uint64_t ok = uint64_t(uint8_t(fo.owner_kind)) & 0xFFu;
+  const uint64_t oi = uint64_t(uint32_t(fo.owner_index)) & 0xFFFFFFu;
+  const uint64_t pt = uint64_t(uint32_t(fo.part)) & 0xFFFFFFu;
+  return (k << 56) | (ok << 48) | (oi << 24) | pt;
+}
+
+inline bool is_kv_or_state_kind(ObjectClass k) {
+  return k == ObjectClass::kv_exact || k == ObjectClass::kv_draft || k == ObjectClass::recurrent_state;
+}
+
+inline bool is_weight_object_class(ObjectClass k) {
+  return k == ObjectClass::dense_weights || k == ObjectClass::expert_group || k == ObjectClass::embed_weights ||
+         k == ObjectClass::head_weights || k == ObjectClass::drafter_weights;
+}
+
+inline HostTier resolve_retire_host_tier(const ObjectRecord& rec, bool demoting_to_host_read) {
+  if (demoting_to_host_read) {
+    return ((rec.kind == ObjectClass::expert_group || rec.kind == ObjectClass::kv_exact) &&
+            rec.planned_host_pageable == 1)
+               ? HostTier::pageable
+               : HostTier::pinned;
+  }
+  if (rec.planned_host_pageable == 1) return HostTier::pageable;
+  if (rec.planned_host_pageable == 0) return HostTier::pinned;
+  return rec.host_pageable ? HostTier::pageable : HostTier::pinned;
+}
+
+PlanInput layout_to_input(const flyx_res_layout& lay, uint32_t phase, const char* op);
+PlanInput pass_to_input(const flyx_res_pass_plan& p, uint32_t phase, const char* op);
+
+// Validate headers/objects/steps/slots/clobbers, register objects in ObjectTable, translate StepLists,
+// detect high-zone survivors, and perform O(1) peak checks + write-back metadata scan.
+TranslatedPlan translate_plan(PagedRuntime& rt, const PlanInput& plan, size_t phase0_pool_ceiling);
+
+}  // namespace flyx::cuda::paged
