@@ -78,7 +78,8 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   oo.kv_fp8 = fp8;
   oo.lock_auto_from = lock > 0;
   oo.auto_from = lock;
-  oo.options = options;
+  const std::string skeleton = std::string("paged_skeleton=1,") + options;
+  oo.options = skeleton.c_str();
   const std::string at = name + (experts >= 0 ? " at " + std::to_string(experts) + " experts" : std::string()) +
                          " (context " + std::to_string(ctx) + (fp8 ? ", fp8 K/V" : ", bf16 K/V") +
                          (lock > 0 ? ", the open's switch at " + std::to_string(lock) : ", read exactly") +
@@ -93,6 +94,8 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
   if (est.window_kv_bytes_per_position) *windowed = true;
 
   flyx_bmodel* bm = nullptr;
+  // Only the estimate takes a hypothetical split. Skeleton opens have no residency cap.
+  oo.gpu_experts_plus_one = 0;
   if (api->open(&desc, &oo, &bm) != 0) return check(false, at + ": open: " + api->last_error());
   // When the backend quotes a global linear upper envelope over [1, w_max] (to bound every pass width up to
   // w_max without under-quoting), a convex buffer like max(R * attn_state, part_span) forces any linear upper
@@ -143,10 +146,8 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
           passes + ": the session estimated " + mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +
               mib(session - int64_t(size.device)) + ")");
   }
-  // Mapped experts: once a round of FLYX_MAX_ROWS rows is lowered (prompt lookup's widest), each session keeps the
-  // gather buffers of that many rows' cold experts; the estimate's share a row times the rows.  Freeing the round
-  // plan drops its round-graph room (which varies by compute capability and is measured after open, not estimated)
-  // while the model retains the lowered round width for gather buffers.
+  // The hypothetical split prices gathers. The unplaced skeleton has no cold groups and
+  // owns no gather buffers. Only a live round graph adds private storage here.
   if (experts >= 0 && lookup) {
     check(est.gather_row_bytes > 0, at + ": the split maps experts: the estimate sizes the gather buffers (" +
                                         std::to_string(est.gather_row_bytes) + " bytes a row)");
@@ -163,8 +164,7 @@ void one_case(const flyx_backend_api* api, const flyx_model_desc& desc, const st
       if (api->seq_size(bm, &least, &size) != 0) {
         check(false, at + ": seq_size after freeing the round: " + api->last_error());
       } else {
-        const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes) +
-                                int64_t(FLYX_MAX_ROWS) * int64_t(est.gather_row_bytes);
+        const int64_t session = int64_t(est.session_bytes) + int64_t(1024 - 256) * int64_t(est.session_row_bytes);
         check(abs64(session - int64_t(size.device)) <= kSlack,
               at + ": beside a round of " + std::to_string(FLYX_MAX_ROWS) + " rows, the session estimated " +
                   mib(session) + ", the open's " + mib(int64_t(size.device)) + " (" +

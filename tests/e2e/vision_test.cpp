@@ -33,6 +33,7 @@
 #include "ops/dtype/ref.h"
 #include "tests/common/gpu.h"
 #include "tests/common/tiny_vlm.h"
+#include "tests/common/tiny_vlm_plans.h"
 
 namespace {
 
@@ -406,6 +407,7 @@ void test_chat_json_and_media_prefix() {
 }
 
 struct BackendRun {
+  uint64_t granularity = 0;
   uint64_t estimated_gpu = 0;
   uint64_t estimated_disk = 0;
   uint64_t weights_bytes = 0;
@@ -429,11 +431,14 @@ uint64_t measure_weights_bytes(const char* name, const TinyVlm& vlm, int32_t vis
   CHECK(open_backend(eo, &lib, &api, &info, &err), std::string(name) + ": " + err);
   flyx_open_options oo{};
   oo.max_ctx = 256;
+  if (std::string(name) == "cuda") oo.options = "paged_skeleton=1";
   oo.kv_fp8 = 0;
   oo.vision_device = vision_dev;
   oo.vision_quant = vision_quant;
   flyx_bmodel* bm = nullptr;
   CHECK(api->open(&vlm.desc, &oo, &bm) == 0, std::string(name) + " open: " + api->last_error());
+  test::TinyVlmPlans plans;
+  if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm.has_gdn, name);
   flyx_memory_info mem{};
   if (api->memory) api->memory(bm, &mem);
   api->close(bm);
@@ -455,14 +460,28 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   flyx_open_options oo{};
   oo.max_ctx = 256;
   oo.kv_fp8 = 0;
-  oo.options = backend_opts && *backend_opts ? backend_opts : nullptr;
+  const std::string options = (std::string(name) == "cuda" ? "paged_skeleton=1," : "") + eo.backend_options;
+  oo.options = options.c_str();
   oo.vision_device = vision_dev;
   oo.vision_quant = vision_quant;
   flyx_bmodel* bm = nullptr;
   CHECK(api->open(&vlm.desc, &oo, &bm) == 0, std::string(name) + " open: " + api->last_error());
+  test::TinyVlmPlans plans;
+  if (std::string(name) == "cuda") plans = test::materialize_tiny_vlm(api, bm, vlm.has_gdn, name);
   flyx_memory_info mem{};
   if (api->memory) api->memory(bm, &mem);
 
+  auto publish = [&](bool decode) {
+    if (std::string(name) == "cuda")
+      CHECK(api->set_resource_plan(bm, decode ? plans.decode.c_plan() : plans.prefill.c_plan()) == 0, api->last_error());
+  };
+  auto new_seq = [&](flyx_seq** out) {
+    flyx_seq_layout layout{};
+    layout.max_ctx = 128;
+    layout.device_positions = 128;
+    layout.paged_kv = FLYX_PAGED_KV_OFF;
+    return api->seq_new_in(bm, &layout, out);
+  };
   // Programs
   std::vector<flyx_node> v_nodes = {{FLYX_NODE_RUN, 7, 0, 0}, {FLYX_NODE_RUN, 8, 0, 0},
                                     {FLYX_NODE_RUN, 9, 0, 0}, {FLYX_NODE_RUN, 10, 0, 0}};
@@ -501,6 +520,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
 
   BackendRun res;
   res.weights_bytes = mem.weights;
+  res.granularity = mem.granularity;
   if (api->estimate_load && vision_dev == FLYX_VISION_DEV_GPU) {
     auto estimate = [&](int placement, uint64_t free) {
       auto opts = oo;
@@ -561,7 +581,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
 
   auto decode_with = [&](flyx_plan* rplan, bool split_chunk) {
     flyx_seq* seq = nullptr;
-    CHECK(api->seq_new(bm, 128, &seq) == 0, "seq_new");
+    CHECK(new_seq(&seq) == 0, api->last_error());
     flyx_gen_params g{};
     g.limit = 128;
     if (!split_chunk) {
@@ -574,6 +594,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
       in.pos_3d = pos_3d.data();
       in.rope_delta = rope_delta;
       in.set_rope_delta = 1;
+      publish(false);
       CHECK(api->prefill_ex(pplan, seq, &in, &g) == 0, std::string(name) + " prefill_ex: " + api->last_error());
     } else {
       // Split RIGHT THROUGH THE MIDDLE OF THE IMAGE (chunk 1: rows 0..3, chunk 2: rows 4..63)!
@@ -585,6 +606,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
       in1.embed_rows = r1;
       in1.n_embeds = 2;
       in1.pos_3d = pos_3d.data();
+      publish(false);
       CHECK(api->prefill_ex(pplan, seq, &in1, nullptr) == 0, "prefill_ex chunk 1");
 
       const int32_t r2[2] = {0, 1};
@@ -597,12 +619,14 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
       in2.pos_3d = pos_3d.data() + 4 * 3;
       in2.rope_delta = rope_delta;
       in2.set_rope_delta = 1;
+      publish(false);
       CHECK(api->prefill_ex(pplan, seq, &in2, &g) == 0, "prefill_ex chunk 2");
     }
     flyx_round_result rr{};
     CHECK(api->read(seq, &rr) == 0, "read prefill");
     std::vector<int32_t> out = {rr.tokens[0]};
     while (out.size() < 16) {
+      publish(true);
       CHECK(api->launch(rplan, seq, &g) == 0, "launch");
       CHECK(api->read(seq, &rr) == 0, "read round");
       for (int i = 0; i < rr.n_tokens && out.size() < 16; ++i) out.push_back(rr.tokens[i]);
@@ -624,11 +648,13 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   auto decode_followup = [&](flyx_seq* seq) {
     flyx_gen_params g{};
     g.limit = 128;
+    publish(false);
     CHECK(api->prefill(pplan, seq, followup.data(), int32_t(followup.size()), &g) == 0, "followup prefill");
     flyx_round_result rr{};
     CHECK(api->read(seq, &rr) == 0, "followup read");
     std::vector<int32_t> out = {rr.tokens[0]};
     while (out.size() < 10) {
+      publish(true);
       CHECK(api->launch(rplan3, seq, &g) == 0, "followup launch");
       CHECK(api->read(seq, &rr) == 0, "followup read round");
       for (int i = 0; i < rr.n_tokens && out.size() < 10; ++i) out.push_back(rr.tokens[i]);
@@ -639,7 +665,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   // Direct uninterrupted run (multimodal prompt + followup text)
   {
     flyx_seq* seq = nullptr;
-    CHECK(api->seq_new(bm, 128, &seq) == 0, "seq_new direct");
+    CHECK(new_seq(&seq) == 0, "seq_new direct");
     flyx_prefill_input in{};
     in.tokens = prompt.data();
     in.n = int32_t(prompt.size());
@@ -649,6 +675,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     in.pos_3d = pos_3d.data();
     in.rope_delta = rope_delta;
     in.set_rope_delta = 1;
+    publish(false);
     CHECK(api->prefill_ex(pplan, seq, &in, nullptr) == 0, "direct prefill_ex");
     // Take checkpoint at end of the 64-token multimodal prompt (aligned on both cpu_ref and cuda).
     const int ck_pos = api->checkpoint(seq, 0);
@@ -676,7 +703,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
 
       // Load snapshot into a brand-new sequence (whose rope_delta starts at 0) -> must restore rope_delta == -2!
       flyx_seq* seq2 = nullptr;
-      CHECK(api->seq_new(bm, 128, &seq2) == 0, "seq_new snap");
+      CHECK(new_seq(&seq2) == 0, "seq_new snap");
       const auto* ent = store.find(prompt, prompt.size(), 0, &mv_real);
       CHECK(ent != nullptr, "snapshot missing");
       CHECK(store.load(api, seq2, *ent, followup[0], &why) == ck_pos, why);
@@ -690,7 +717,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
   // 3. Short-window rewind after multimodal turn preserves rope_delta & matches plain tokens.
   {
     flyx_seq* seq = nullptr;
-    CHECK(api->seq_new(bm, 128, &seq) == 0, "seq_new rewind");
+    CHECK(new_seq(&seq) == 0, "seq_new rewind");
     flyx_gen_params g{};
     g.limit = 128;
     flyx_prefill_input in{};
@@ -702,13 +729,16 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     in.pos_3d = pos_3d.data();
     in.rope_delta = rope_delta;
     in.set_rope_delta = 1;
+    publish(false);
     CHECK(api->prefill_ex(pplan, seq, &in, &g) == 0, "rewind prefill_ex");
     flyx_round_result rr{};
     CHECK(api->read(seq, &rr) == 0, "rewind read prefill");
     const int32_t first_tok = rr.tokens[0];
     CHECK(first_tok == res.plain_tokens[0], "rewind first_tok mismatch");
+    publish(true);
     CHECK(api->launch(rplan3, seq, &g) == 0, "rewind launch 1");
     CHECK(api->read(seq, &rr) == 0, "rewind read 1");
+    publish(true);
     CHECK(api->launch(rplan3, seq, &g) == 0, "rewind launch 2");
     CHECK(api->read(seq, &rr) == 0, "rewind read 2");
     // Rewind back into the first round's window (position 64 + 1 = 65, anchor = res.plain_tokens[1] after 1 emitted token).
@@ -716,6 +746,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
           std::string(name) + ": short-window rewind after multimodal turn failed");
     std::vector<int32_t> after_rewind = {res.plain_tokens[0], res.plain_tokens[1]};
     while (after_rewind.size() < res.plain_tokens.size()) {
+      publish(true);
       CHECK(api->launch(rplan3, seq, &g) == 0, "rewind re-launch");
       CHECK(api->read(seq, &rr) == 0, "rewind re-read");
       for (int i = 0; i < rr.n_tokens && after_rewind.size() < res.plain_tokens.size(); ++i)
@@ -748,7 +779,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     pos3d2.insert(pos3d2.end(), std::begin(tail_pos), std::end(tail_pos));
 
     flyx_seq* seq = nullptr;
-    CHECK(api->seq_new(bm, 128, &seq) == 0, "seq_new snap_delta");
+    CHECK(new_seq(&seq) == 0, "seq_new snap_delta");
     CHECK(api->prefill_snapshot(seq, 64) == 0, "prefill_snapshot 64");
     flyx_prefill_input in{};
     in.tokens = prompt2.data();
@@ -761,6 +792,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     in.set_rope_delta = 1;
     in.has_snap_rope_delta = 1;
     in.snap_rope_delta = -2;
+    publish(false);
     CHECK(api->prefill_ex(pplan, seq, &in, nullptr) == 0, "snap_delta prefill_ex");
     CHECK(api->checkpoint(seq, 0) == 64, std::string(name) + ": expected intra-pass checkpoint at 64");
     {
@@ -787,7 +819,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     api->seq_free(seq);
 
     // FLYX_PREFILL_SNAP_NONE suppresses implicit intra-pass snapshot (checkpoint() captures pass-end pos 72, not 64).
-    CHECK(api->seq_new(bm, 128, &seq) == 0, "seq_new snap_none");
+    CHECK(new_seq(&seq) == 0, "seq_new snap_none");
     CHECK(api->prefill_snapshot(seq, FLYX_PREFILL_SNAP_NONE) == 0, "prefill_snapshot NONE");
     flyx_prefill_input in_none{};
     in_none.tokens = prompt2.data();
@@ -798,6 +830,7 @@ BackendRun run_backend_vlm(const char* name, const TinyVlm& vlm, const std::vect
     in_none.pos_3d = pos3d2.data();
     in_none.rope_delta = -4;
     in_none.set_rope_delta = 1;
+    publish(false);
     CHECK(api->prefill_ex(pplan, seq, &in_none, nullptr) == 0, "snap_none prefill_ex");
     CHECK(api->checkpoint(seq, 0) == int(prompt2.size()),
           std::string(name) + ": FLYX_PREFILL_SNAP_NONE must not capture an intra-pass snapshot at 64");
@@ -832,6 +865,7 @@ void test_invalid_vision_modes(const char* backend) {
     attn.rope_mode = rope;
     flyx_open_options opts{};
     opts.max_ctx = 256;
+    if (std::string(backend) == "cuda") opts.options = "paged_skeleton=1";
     flyx_bmodel* model = nullptr;
     flyx_plan* plan = nullptr;
     CHECK(api->open(&vlm.desc, &opts, &model) == 0, api->last_error());
@@ -957,10 +991,16 @@ void test_tiny_vlm_backends() {
   CHECK(disk_preq8.vision_embeds == gpu_preq8.vision_embeds, "pre-quantized Q8_0 disk != gpu");
   CHECK(gpu_preq8.plain_tokens == ref_preq8.plain_tokens, "pre-quantized Q8_0 greedy tokens differ");
 
+  // The estimate packs text and vision in one arena. Skeletons page text separately, so
+  // the vision-only arena can cost one additional allocation granule.
   for (const BackendRun* run : {&gpu, &gpu_q8, &gpu_fp4, &gpu_preq8})
-    CHECK(run->weights_bytes >= run->estimated_gpu && text_vram >= run->estimated_disk &&
-              run->weights_bytes - text_vram == run->estimated_gpu - run->estimated_disk,
-          "resident vision weight delta matches estimate_load");
+    CHECK(run->weights_bytes >= text_vram && run->estimated_gpu >= run->estimated_disk &&
+              run->weights_bytes > text_vram && run->weights_bytes - text_vram <=
+                  run->estimated_gpu - run->estimated_disk + run->granularity &&
+              run->weights_bytes - text_vram >= run->estimated_gpu - run->estimated_disk,
+          "resident vision weight delta matches estimate_load: " + std::to_string(run->weights_bytes) + " - " +
+              std::to_string(text_vram) + " vs " + std::to_string(run->estimated_gpu) + " - " +
+              std::to_string(run->estimated_disk));
 
   // Hybrid GDN + MRoPE Attn + Vision (exercises prefill_align=64, intra-pass snap_rope_delta, FLYX_PREFILL_SNAP_NONE)
   TinyVlm hybrid(false, true, /*include_gdn=*/true);

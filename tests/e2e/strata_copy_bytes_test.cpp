@@ -41,7 +41,8 @@ void resolved_switch(const flyx_backend_api* api, const flyx_model_desc& desc, f
   auto open = [&](int lock, const char* options) {
     oo.lock_auto_from = lock >= 0;
     oo.auto_from = lock;
-    oo.options = options;
+    const std::string skeleton = std::string("paged_skeleton=1,") + options;
+    oo.options = skeleton.c_str();
     flyx_bmodel* bm = nullptr;
     if (api->open(&desc, &oo, &bm) != 0) check(false, path + ": open: " + api->last_error());
     return bm;
@@ -116,7 +117,7 @@ void one_model(const flyx_backend_api* api, const flyx_device_info& info, const 
   flyx_open_options oo{};
   oo.max_ctx = kCtx;
   oo.kv_fp8 = 1;
-  oo.options = "";
+  oo.options = "paged_skeleton=1";
 
   // The estimate's K/V a position: every full-attention target cache, FP8 with its scales; a window's apart.
   flyx_load_estimate est{};
