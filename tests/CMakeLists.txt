@@ -857,6 +857,7 @@ flyx_add_py_test(same_runs ${CMAKE_SOURCE_DIR}/tests/bench/ab/same_runs_test.py)
 flyx_add_py_test(tiers_table ${CMAKE_SOURCE_DIR}/tests/bench/tiers/tiers_table_test.py)
 # bench/tiers/host_ram.py on a /proc and cgroup made up: the RAM flyx counts as available, a cgroup's limits (v2 and its
 # ancestors, memory.high, v1) included, and the --ram-reserve that leaves fit half of a RAM size.
+flyx_add_py_test(bench_inputs ${CMAKE_SOURCE_DIR}/tests/bench/inputs_test.py LABELS tools smoke)
 flyx_add_py_test(host_ram ${CMAKE_SOURCE_DIR}/tests/bench/tiers/host_ram_test.py)
 flyx_add_py_test(dashboard_syntax ${CMAKE_CURRENT_SOURCE_DIR}/apps/flyx-server/dashboard_syntax.py SKIP_RETURN_CODE 77)
 flyx_add_py_test(layering ${CMAKE_SOURCE_DIR}/tools/check_layering.py ARGS ${CMAKE_SOURCE_DIR})

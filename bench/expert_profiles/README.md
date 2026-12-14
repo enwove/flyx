@@ -15,7 +15,7 @@ The held-out inputs include the six requests in `bench/prompts/moe_offload.jsonl
 
 ## Regenerate the table
 
-Use a CUDA build of flyx with mapped expert placement, the ggml-org NVFP4 GGUF and
+Use a CUDA build of flyx with unified placement, the ggml-org NVFP4 GGUF and
 the unsloth Q8_0 DSpark GGUF. The generator checks both files against their pinned
 SHA-256 digests and verifies the corpus manifest before training.
 
@@ -27,7 +27,7 @@ python bench/expert_profiles/generate.py --flyx build/bin/flyx \
 ```
 
 Each request generates 128 greedy tokens with DSpark width 3 in a fresh session.
-The run uses 71/128 GPU experts, exact KV, context 4096, and 1024-row prefill
+The planner selects expert placement. The run uses exact KV, context 4096 and 1024-row prefill
 chunks. A separate one-token probe identifies the physical router associated
 with each pair of projection handles. The exporter checks the local profile's
 version, shape, fingerprint, checksum and count range, then stores the observed
@@ -44,7 +44,7 @@ python bench/expert_profiles/generate.py --preset flash-next \
   --output models/qwen4exp/default_expert_scores.inc
 ```
 
-This runs plain greedy decoding (`--no-spec --no-vision --gpu-experts 148`,
+This runs plain greedy decoding (`--no-spec --no-vision`,
 context 4096, 1024-row prefill chunks, 128 output tokens per prompt) and embeds
 the resulting 48×512 counts in `models/qwen4exp/default_expert_scores.inc`,
 matched by each layer's router fingerprint (`ffn_gate_inp.weight`). Only the
@@ -65,7 +65,7 @@ python bench/expert_profiles/generate.py --preset qwen4-35b \
 ```
 
 This decodes with the file's MTP drafter at width 3 (`--drafter mtp --width 3
---no-vision --gpu-experts 128`, context 4096, 1024-row prefill chunks, 128
+--no-vision`, context 4096, 1024-row prefill chunks, 128
 output tokens per prompt). The MTP layer is trained too because the default
 16 GB load keeps MTP beside offloaded experts, and the mapped path uses the
 shipped prior only when every offloaded layer has one. The 41 rows go in
@@ -122,8 +122,8 @@ below pool 1,530 post-first tokens over the engine decode durations at 71/128.
 | UD-IQ3_XXS | 68.0 / 90.3 / 88.4 | 94.3 / 96.2 / 97.0 |
 
 Use the command below with an empty `XDG_CACHE_HOME` for embedded placement,
-add `--backend-opt expert_profile=0` for the disabled control, or point
-`expert_profile` at a fresh copy of the warm cache. The local comparison
+add `--backend-opt expert_profile=0` for the disabled control, or set the cache root to a fresh copy of the warm cache.
+On Windows use `LOCALAPPDATA` in place of `XDG_CACHE_HOME`. The local comparison
 trained one cache per quant on the 17 separate PR 70 training prompts. Set
 `--sessions 1` to measure reuse. Individual results varied. The Q2 date parser
 on one reused session took 2.42% more engine time at 69/128, and decoded 4.49%
@@ -131,7 +131,7 @@ more slowly at 74/128.
 
 ```sh
 flyx serve MODEL.gguf --backend cuda --no-browser --no-monitor --ctx 4096 \
-  --prefill-chunk 1024 --kv-method exact --no-lookup --width 3 -v --gpu-experts 71 \
+  --prefill-chunk 1024 --kv-method exact --no-lookup --width 3 -v \
   --drafter dspark --drafter-file dspark-Inkling-2-Mini-Q8_0.gguf
 ```
 

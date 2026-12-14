@@ -111,24 +111,23 @@ def main():
         if file_hash(args.model) != MODEL_SHA or file_hash(args.drafter) != DRAFT_SHA:
             parser.error("GGUF SHA-256 differs from the pinned training model or drafter")
         expected_layers, expected_experts = 24, 128
-        extra = ["--width", "3", "--drafter", "dspark", "--drafter-file", args.drafter.resolve(),
-                 "--gpu-experts", "71"]
+        extra = ["--width", "3", "--drafter", "dspark", "--drafter-file", args.drafter.resolve()]
     elif args.preset == "flash-next":
         check_shards(parser, args.model, FLASH_NEXT_SHARDS, "Flash-Next")
         expected_layers, expected_experts = 48, 512
-        extra = ["--no-spec", "--no-vision", "--gpu-experts", "148"]
+        extra = ["--no-spec", "--no-vision"]
     else:
         check_shards(parser, args.model, QWEN4_35B_SHARDS, "Qwen4-35B-A3B")
         # 40 layers and the file's own MTP layer: the default load keeps MTP beside offloaded experts, and the backend
         # takes the shipped prior only where every offloaded layer has one.
         expected_layers, expected_experts = 41, 256
-        extra = ["--drafter", "mtp", "--width", "3", "--no-vision", "--gpu-experts", "128"]
+        extra = ["--drafter", "mtp", "--width", "3", "--no-vision"]
     # The backend counts each table route as two permanent pseudo-routes beside the machine's own.  At the whole
     # corpus' weight Qwen4-35B-A3B's table outweighed about 30 requests' routes, so a run of code requests kept the
     # corpus' placement (6 requests 9% slower than without a table); at one prompt's weight the local profile leads
     # from its first request, and the first request's ranking, which ignores the table's scale, stays the same.  The
     # Inkling and Flash-Next tables keep the whole corpus' weight they were measured with.
-    prompts = sum(1 for _ in corpus()) if args.preset == "qwen4-35b" else 1
+    divisor = sum(1 for _ in corpus()) if args.preset == "qwen4-35b" else 1
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -137,15 +136,20 @@ def main():
         cmd = [args.flyx.resolve(), "bench", args.model.resolve(), "--backend", "cuda", "--kv-method", "exact",
                "--no-lookup", "--ctx", "4096", "--prefill-chunk", "1024", "-v", *extra, "--prompts", prompts,
                "--ignore-eos"]
-        env = dict(os.environ, FLYX_BACKEND_OPTIONS="", XDG_CACHE_HOME=str(work / "cache"))
-        # Ask for the runtime's tensor identities separately so kernel profiling never affects the training run.
-        probe = subprocess.run([*cmd, "--limit", "1", "-n", "1", "--backend-opt",
-                                f"profile=1,expert_profile={work / 'probe'}"], env=env, check=True,
-                               stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
+        # A skeleton load records automatic decode profiles under the platform cache root.
+        # Keep the single-token identity probe out of the training counts on Windows and Unix.
+        def environment(root):
+            return dict(os.environ, FLYX_BACKEND_OPTIONS="", XDG_CACHE_HOME=str(root), LOCALAPPDATA=str(root))
+
+        probe = subprocess.run([*cmd, "--limit", "1", "-n", "1", "--backend-opt", "profile=1"],
+                               env=environment(work / "probe"), check=True, stderr=subprocess.PIPE,
+                               text=True, encoding="utf-8", errors="replace")
         cache = work / "training"
-        subprocess.run([*cmd, "-n", "128", "--backend-opt", f"expert_profile={cache}"], env=env, check=True)
-        profile, = cache.glob("*.bin")
-        export(profile, probe.stderr, args.output, expected_layers, expected_experts, prompts)
+        subprocess.run([*cmd, "-n", "128"], env=environment(cache), check=True)
+        profiles = list((cache / "flyx" / "expert_profiles").glob("v2-*.bin"))
+        if len(profiles) != 1:
+            raise ValueError(f"expected one training profile, found {len(profiles)}")
+        export(profiles[0], probe.stderr, args.output, expected_layers, expected_experts, divisor)
 
 
 if __name__ == "__main__":

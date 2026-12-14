@@ -15,6 +15,7 @@ below.  Standard library only.
 from __future__ import annotations
 
 import argparse
+import json
 import statistics
 import threading
 import time
@@ -77,6 +78,8 @@ def main():
     if a.questions:
         with open(a.questions, encoding="utf-8") as f:
             questions = [json.loads(line)["question"] for line in f if line.strip()]
+    if not questions or any(not isinstance(q, str) or not q.strip() for q in questions):
+        ap.error("the prompt set must contain nonempty questions")
     run(a.url, 1, 16, questions)  # warm
     print(f"{'at once':>7} {'each tok/s':>11} {'all tok/s':>10}")
     for n in (int(x) for x in a.n.split(",")):
