@@ -137,7 +137,11 @@ if(NOT MSVC)
   set_source_files_properties(runtime/offload/cold_q8.cpp
                               PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
 endif()
-set(FLYX_CUDA_BIND_SOURCES loader/bind.cpp runtime/state.cpp runtime/startup_probe.cpp runtime/paged/bind_weights.cpp)
+set(FLYX_CUDA_BIND_SOURCES
+  loader/bind.cpp runtime/state.cpp runtime/startup_probe.cpp
+  runtime/paged/paged_weights_state.cpp runtime/paged/cold_cpu_experts.cpp runtime/paged/gather_probe.cpp
+  runtime/paged/weight_pack.cpp runtime/paged/weight_bind.cpp runtime/paged/phase_copies.cpp
+  runtime/paged/weight_rebind.cpp runtime/paged/weight_profile.cpp)
 add_library(flyx_cuda_host STATIC ${FLYX_CUDA_HOST_SOURCES} ${FLYX_CUDA_BIND_SOURCES})
 target_link_libraries(flyx_cuda_host PUBLIC flyx_cuda_kernels CUDA::cudart_static ${CMAKE_DL_LIBS})
 add_library(flyx-cuda MODULE backend.cpp)
