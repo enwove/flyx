@@ -1048,6 +1048,10 @@ if text is not None:
     rtx5090_gqa = [r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5090},")]
     check(bool(rtx5090_gqa) and all(r.endswith(", 0}") for r in rtx5090_gqa),
           "non-target SKU (RTX 5090) keeps partial_history = 0 on all [[flash_gqa]] rules", rtx5090_gqa)
+    sid_5060 = next(i for i, match in enumerate(skus) if match and match.group(1) == "rtx5060")
+    check([r for r in entries(text, "kFlashGqa") if r.startswith(f"{{{sid_5060},")] ==
+          [r.replace(f"{{{sid_5090},", f"{{{sid_5060},", 1) for r in rtx5090_gqa],
+          "RTX 5060's round overrides preserve the architecture's long-window attention choices")
     do_all = entries(text, "kBlocksDecodeOnce")
     do_5070 = [r for r in do_all if r.startswith(f"{{{sid},")]
     check(len(do_5070) == 48 and len(do_all) == 48,

@@ -390,6 +390,13 @@ blocks = [
 # blocks, 8 rows: 670349 us with these rules, 692110 with the defaults (-3.1%), 650194 with the best for each
 # blocks, 16 rows: 673761 us with these rules, 696251 with the defaults (-3.2%), 654309 with the best for each
 blocks_round = [
+  # Qwen3.5-4B Q4_K_M, driver 620.73.04, 360 W. See bench/ab/gguf_tables.md.
+  { types = ["Q4_K"], rows = [1, 1], n_min = 2559, n_max = 2560, columns = 1, ahead = 2 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 8191, n_max = 8192, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 9215, n_max = 9216, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q5_K"], rows = [1, 1], n_min = 8191, n_max = 8192, columns = 2, ahead = 0 },
+  { types = ["Q6_K"], rows = [1, 1], n_min = 248319, n_max = 248320, kernel = 2, columns = 4, ahead = 0 },
+
   { types = ["IQ2_XS"], rows = [1, 1], n_max = 64, kernel = 2, columns = 1, ahead = 0 },
   { types = ["Q5_1", "Q5_K"], rows = [1, 1], n_min = 64, n_max = 2048, kernel = 2, columns = 1, ahead = 0 },
   { types = ["IQ2_S", "IQ3_XXS"], rows = [1, 1], n_min = 2048, n_max = 5120, kernel = 2, columns = 4, ahead = 0 },

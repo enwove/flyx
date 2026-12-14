@@ -1,0 +1,22 @@
+# Copyright 2026 The flyx Authors. SPDX-License-Identifier: Apache-2.0
+# Qwen3.5-4B Q4_K_M, driver 580.126.09, 145 W. See bench/ab/gguf_tables.md.
+sku = "rtx5060"
+devices = ["NVIDIA GeForce RTX 5060"]
+inherit = "rtx5090"
+
+# Retain the sm_120 fallback for long windows. flash_gqa is scoped to a single SKU.
+flash_gqa = [
+  { fp8 = true, nh = 24, nkv = 4, hd = 256, rows = 256, keys = 32832, hb = 3 },
+  { fp8 = true, nh = 24, nkv = 4, hd = 256, rows = 1024, keys = 32832, hb = 2 },
+]
+
+[rules]
+blocks_round = [
+  { types = ["Q8_0"], rows = [1, 1], n_min = 31, n_max = 32, kernel = 2, columns = 4, ahead = 0, warps = 16, staged = 1 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 1023, n_max = 1024, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 2559, n_max = 2560, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 8191, n_max = 8192, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q4_K"], rows = [1, 1], n_min = 9215, n_max = 9216, kernel = 2, columns = 2, ahead = 0 },
+  { types = ["Q6_K"], rows = [1, 1], n_min = 1023, n_max = 1024, tensor_cores = "warps" },
+  { inherit = true },
+]
